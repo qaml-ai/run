@@ -1,3 +1,5 @@
+import { extractRunLimitsOverride, resolveRunLimits, type RunLimitsConfig } from "./lib/run-limits.ts";
+import { detectToolCallLoop, TOOL_LOOP_ERROR_CODE } from "./pi/tool-loop-guard.ts";
 import { assertPlatformFunds, requestsDefaultModel } from "./starter-credit.ts";
 import { withFundingReport } from "./funding-guard.ts";
 import type { ImageContent, Message as PiAiMessage, TextContent } from "@earendil-works/pi-ai";
@@ -17,14 +19,21 @@ import { gradeAnswer } from "./pi/output-grader.ts";
 import { flattenMessagesForStructuredOutput, structuredOutputFinalizationMessage } from "./pi/structured-output.ts";
 import { logSettlementFailure, settleUsageNow } from "./settlement.ts";
 import { assertByokInfraFunds, platformCreditReserve } from "./tenant/shared.ts";
-import { getTenantStub } from "./tenant-rpc.ts";
+import { codedApiError } from "./tenant/admission-queue.ts";
+import { apiError } from "./lib/error-codes.ts";
+import { logEvent, sleep, withTimeout } from "./lib/reliable.ts";
+import type { TenantDO } from "./tenant-do.ts";
+import { getTenantStub, isMissingRpcMethod } from "./tenant-rpc.ts";
 import {
   ApiError,
   emptyUsage,
+  extractApiError,
+  parseAdmissionMode,
   type CustomToolSpec,
   type Env,
   type LlmToolSchema,
   type ProviderCredentials,
+  type RpcStub,
   type ToolCallInvocation,
   type ToolCallSummary,
 } from "./types.ts";
@@ -92,7 +101,8 @@ export function parseStatelessRunImages(raw: unknown): ParsedStatelessRunImage[]
   return parsed;
 }
 
-export interface StatelessRunInput {
+export interface StatelessRunInput extends RunLimitsConfig {
+  runLimits?: RunLimitsConfig | null;
   model?: string;
   instructions?: string;
   language?: string | null;
@@ -101,9 +111,30 @@ export interface StatelessRunInput {
   outputSchema?: Record<string, unknown> | null;
   tools?: CustomToolSpec[];
   maxSteps?: number;
-  spendLimitUsd?: number;
-  /** Stateless runs only support `"reject"` (429 when over limit); `"queue"` is supported on agent runs. */
-  admission?: "reject";
+  spendLimitUsd?: number | null;
+  /** Queue by default when rate or concurrency limited. Use "reject" for an immediate 429. */
+  admission?: "reject" | "queue";
+}
+
+function validateStatelessInput(body: StatelessRunInput) {
+  if (typeof body.input !== "string") {
+    throw new ApiError(400, "invalid_request", "`input` must be a string");
+  }
+  const language = body.language !== undefined ? languageInput(body.language) : null;
+  const parsedImages = parseStatelessRunImages(body.images);
+  let runLimitsOverride: RunLimitsConfig | null | undefined;
+  try {
+    runLimitsOverride = extractRunLimitsOverride({ ...body });
+  } catch (err) {
+    if (err instanceof ApiError && err.code === "invalid_spend_limit") {
+      throw new ApiError(400, "invalid_request", err.message);
+    }
+    throw err;
+  }
+  if (runLimitsOverride?.maxCostUsd === 0) {
+    throw new ApiError(402, "spend_limit_exceeded", "Run spend limit exceeded ($0.000000 >= $0.000000)");
+  }
+  return { language, parsedImages, runLimitsOverride };
 }
 
 export async function executeStatelessRun(
@@ -114,39 +145,31 @@ export async function executeStatelessRun(
   confirmUsage = false,
   onCacheRead?: (tokens: number) => void,
   defaultModel?: string,
+  validated = validateStatelessInput(body),
+  prefetchedRunLimits?: RunLimitsConfig | null,
+  origin?: import("./admission-events.ts").AdmissionOrigin,
 ) {
-  if (typeof body.input !== "string") {
-    throw new ApiError(400, "invalid_request", "`input` must be a string");
-  }
-  const language = body.language !== undefined ? languageInput(body.language) : null;
-  const parsedImages = parseStatelessRunImages(body.images);
+  const { language, parsedImages, runLimitsOverride } = validated;
   const effectiveInstructions = composeInstructionsWithLanguage(body.instructions, language) ?? undefined;
 
   const runId = randomId("run", 8);
   const tenant = getTenantStub(env, tenantId);
-  await tenant.admitAbuseRun(runId);
+  await tenant.admitAbuseRun(runId, origin);
   const useDefault = requestsDefaultModel(body.model);
-  const profile = useDefault && !defaultModel ? await tenant.getProfile() : undefined;
+  let profilePromise: Promise<Awaited<ReturnType<typeof tenant.getProfile>> | null> | undefined;
+  const readProfile = () =>
+    (profilePromise ??= typeof tenant.getProfile === "function" ? tenant.getProfile() : Promise.resolve(null));
+  const profile = (useDefault && !defaultModel) || prefetchedRunLimits === undefined ? await readProfile() : undefined;
+  const limits = resolveRunLimits({ run: runLimitsOverride, tenant: prefetchedRunLimits !== undefined ? prefetchedRunLimits : profile?.runLimits });
+  const { maxCostUsd: spendLimitUsd, maxOutputTokens } = limits;
   const model = concreteModelId(useDefault ? defaultModel ?? profile?.effectiveDefaultModel ?? profile?.defaultModel : body.model, env);
   const parsedMaxSteps =
     body.maxSteps !== undefined && body.maxSteps !== null ? Number(body.maxSteps) : Number.NaN;
   const maxSteps = Number.isFinite(parsedMaxSteps)
     ? Math.min(MAX_STATELESS_RUN_MAX_STEPS, Math.max(1, Math.trunc(parsedMaxSteps)))
     : DEFAULT_STATELESS_RUN_MAX_STEPS;
-  let spendLimitUsd: number | null = null;
-  if (body.spendLimitUsd !== undefined && body.spendLimitUsd !== null) {
-    const parsedSpendLimit = Number(body.spendLimitUsd);
-    if (!Number.isFinite(parsedSpendLimit) || parsedSpendLimit < 0) {
-      throw new ApiError(400, "invalid_request", "`spendLimitUsd` must be a finite non-negative number");
-    }
-    if (parsedSpendLimit <= 0) {
-      throw new ApiError(
-        402,
-        "spend_limit_exceeded",
-        `Run spend limit exceeded ($0.000000 >= $${parsedSpendLimit.toFixed(6)})`,
-      );
-    }
-    spendLimitUsd = parsedSpendLimit;
+  if (spendLimitUsd === 0) {
+    throw new ApiError(402, "spend_limit_exceeded", "Run spend limit exceeded ($0.000000 >= $0.000000)");
   }
   const customTools = body.tools ?? [];
 
@@ -163,9 +186,9 @@ export async function executeStatelessRun(
     const resolved = await resolveTenantByokProvider(env, tenantId, model, undefined, null);
     isByok = resolved.isByok;
     prefetchedCredentials = { [ref.provider]: resolved.prefetchedProvider?.credentials ?? null };
-    if (isByok && !platformCreditReserve(env, tenantId)) await assertByokInfraFunds(env, tenantId, profile?.balanceUsd);
+    if (isByok && !platformCreditReserve(env, tenantId)) await assertByokInfraFunds(env, tenantId, (await readProfile())?.balanceUsd);
     if (!isByok) {
-      const billing = profile ?? await tenant.getProfile();
+      const billing = (await readProfile()) ?? null;
       admittedBalanceUsd = await withFundingReport(env, { tenantId, model, billing: "platform", surface: "stateless_run" },
         () => assertPlatformFunds(billing, model, Boolean(platformCreditReserve(env, tenantId))));
     }
@@ -207,16 +230,27 @@ export async function executeStatelessRun(
   let error: { code: string; message: string } | null = null;
   let pendingCount = 0;
   const generations: GenerationSpend = { estimates: {}, confirmedUsd: 0 };
+  const spentUsd = () => Number((usage.costUsd + generationSpendUsd(generations)).toFixed(8));
+  const getRunStreamLimits = () => ({
+    ...limits, spendLimitUsd, priorRunSpendUsd: spentUsd(), priorRunOutputTokens: usage.outputTokens,
+  });
   const overLimit = async (moreWork: boolean) => {
-    if (spendLimitUsd === null) return false;
-    if (pendingCount) await refreshGenerationSpend(env, tenantId, generations);
-    const spent = Number((usage.costUsd + generationSpendUsd(generations)).toFixed(8));
-    if (spent < spendLimitUsd || (!moreWork && spent === spendLimitUsd)) return false;
-    error = {
-      code: "spend_limit_exceeded",
-      message: `Run spend limit exceeded ($${spent.toFixed(6)} >= $${spendLimitUsd.toFixed(6)})`,
-    };
-    return true;
+    if (spendLimitUsd !== null) {
+      if (pendingCount) await refreshGenerationSpend(env, tenantId, generations);
+      const spent = spentUsd();
+      if (spent > spendLimitUsd || (moreWork && spent === spendLimitUsd)) {
+        error = {
+          code: "spend_limit_exceeded",
+          message: `Run spend limit exceeded ($${spent.toFixed(6)} >= $${spendLimitUsd.toFixed(6)})`,
+        };
+        return true;
+      }
+    }
+    if (maxOutputTokens !== null && (usage.outputTokens > maxOutputTokens || (moreWork && usage.outputTokens === maxOutputTokens))) {
+      error = { code: "output_limit_exceeded", message: `Run output limit reached (${usage.outputTokens} of ${maxOutputTokens} tokens)` };
+      return true;
+    }
+    return false;
   };
 
   const settleAccumulatedUsage = () =>
@@ -266,6 +300,11 @@ export async function executeStatelessRun(
     for (let step = 0; step < maxSteps; step++) {
       // A tool may have taken long enough for a pending generation to settle.
       if (step && pendingCount && await overLimit(true)) break;
+      const loop = detectToolCallLoop(messages, limits.maxIdenticalToolCalls);
+      if (loop) {
+        error = { code: TOOL_LOOP_ERROR_CODE, message: loop.message };
+        break;
+      }
       const stepCalls: ToolCallInvocation[] = [];
       let assistantMessage: PiAiMessage | null = null;
 
@@ -275,6 +314,7 @@ export async function executeStatelessRun(
         model,
         instructions: effectiveInstructions,
         messages,
+        getRunStreamLimits,
         tools: toolSchemas,
         outputSchema: body.outputSchema ?? null,
         signal,
@@ -323,6 +363,7 @@ export async function executeStatelessRun(
                 model,
                 instructions: effectiveInstructions,
                 messages: finalMessages,
+                getRunStreamLimits,
                 outputSchema: body.outputSchema,
                 signal,
                 prefetchedCredentials,
@@ -457,6 +498,116 @@ export async function executeStatelessRun(
   };
 }
 
+export async function withStatelessRunAdmission<T>(
+  env: Env,
+  tenantId: string,
+  opts: {
+    leaseId: string;
+    model?: string | null;
+    ttlMs?: number;
+    allowQueue: boolean;
+    maxWaitMs?: number;
+    signal?: AbortSignal;
+    waitUntil?: (p: Promise<unknown>) => void;
+    origin?: import("./admission-events.ts").AdmissionOrigin;
+    onBeforeAcquire?: (tenant: RpcStub<TenantDO>) => Promise<void>;
+  },
+  fn: (defaultModel?: string, runLimits?: RunLimitsConfig | null) => Promise<T>,
+): Promise<T> {
+  let tenant = getTenantStub(env, tenantId);
+  const { leaseId, signal } = opts;
+  const deadlineAt = opts.maxWaitMs === undefined ? Infinity : Date.now() + opts.maxWaitMs;
+  async function retryTenantRpc(err: unknown, canRetry: boolean) {
+    if (!canRetry || extractApiError(err) || signal?.aborted) throw err;
+    await sleep(50, signal);
+    tenant = getTenantStub(env, tenantId);
+  }
+
+  let acquiredOrQueued = false;
+  let mayNeedRelease = false;
+  try {
+    await opts.onBeforeAcquire?.(tenant);
+    signal?.throwIfAborted();
+    let defaultModel: string | undefined;
+    let runLimits: RunLimitsConfig | null | undefined;
+    let result;
+    try {
+      result = await tenant.acquireOrEnqueueStatelessRun({
+        runId: leaseId, model: opts.model ?? null, ttlMs: opts.ttlMs,
+        allowQueue: opts.allowQueue, maxWaitMs: opts.maxWaitMs,
+        ...(opts.origin ? { origin: opts.origin } : {}),
+      });
+    } catch (err) {
+      if (!isMissingRpcMethod(err, "acquireOrEnqueueStatelessRun")) {
+        const api = extractApiError(err);
+        // The transaction may have committed before the reply was lost.
+        mayNeedRelease = !api || api.status >= 500;
+        throw err;
+      }
+      // Deferred rollout: older TenantDOs only support immediate admission.
+      await tenant.checkRateLimit("runs", 1, opts.origin);
+      const slot = await tenant.acquireSlot(leaseId, leaseId, opts.ttlMs, undefined, { origin: opts.origin });
+      acquiredOrQueued = true;
+      signal?.throwIfAborted();
+      return await fn(slot.defaultModel, slot.runLimits);
+    }
+    if (result.status === "cancelled") throw apiError("cancelled", "Run was cancelled before admission");
+    acquiredOrQueued = true;
+    if (result.status === "admitted") {
+      defaultModel = result.defaultModel;
+      runLimits = result.runLimits;
+    } else {
+      let retries = 0;
+      for (;;) {
+        signal?.throwIfAborted();
+        const sliceMs = Math.min(15_000, Math.max(50, deadlineAt - Date.now()));
+        let outcome;
+        try {
+          outcome = await withTimeout(
+            () => tenant.waitForQueuedStatelessRun(leaseId, sliceMs),
+            sliceMs + 5_000, "wait for queued run", { signal },
+          );
+        } catch (err) {
+          await retryTenantRpc(err, retries < 2 && Date.now() < deadlineAt);
+          retries++;
+          continue;
+        }
+        if (outcome.status === "waiting") continue;
+        if (outcome.status === "admitted") {
+          // Only queued claims need confirmation. A retry may find the first ACK already committed.
+          for (let attempt = 0; ; attempt++) {
+            try {
+              await tenant.confirmStatelessAdmission(leaseId);
+              break;
+            } catch (err) {
+              if (isMissingRpcMethod(err, "confirmStatelessAdmission")) break;
+              await retryTenantRpc(err, attempt < 1);
+            }
+          }
+          defaultModel = outcome.defaultModel;
+          runLimits = outcome.runLimits;
+          break;
+        }
+        acquiredOrQueued = false;
+        if (outcome.status === "cancelled") {
+          throw apiError("cancelled", "Run was cancelled while waiting in the admission queue");
+        }
+        throw codedApiError(outcome.code, outcome.message);
+      }
+    }
+    signal?.throwIfAborted();
+    return await fn(defaultModel, runLimits);
+  } finally {
+    if (acquiredOrQueued || mayNeedRelease || signal?.aborted) {
+      const p = getTenantStub(env, tenantId).releaseSlot(leaseId).catch((error) => {
+        logEvent("stateless_run_slot_release_failed", { leaseId, error }, { level: "warn" });
+      });
+      opts.waitUntil?.(p);
+      await p;
+    }
+  }
+}
+
 /**
  * Shared rate-limit, concurrency-slot, and validation wrapper for stateless runs
  * (`POST /v2/runs` and Hosted MCP `utilities_run`).
@@ -466,43 +617,25 @@ export async function runStateless(
   tenantId: string,
   rawBody: unknown,
   signal?: AbortSignal,
+  waitUntil?: (p: Promise<unknown>) => void,
+  origin?: import("./admission-events.ts").AdmissionOrigin,
 ) {
   if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
     throw new ApiError(400, "invalid_request", "Request body must be a JSON object");
   }
   const body = { ...(rawBody as StatelessRunInput & Record<string, unknown>) };
-  const rawAdmission = body.admission as unknown;
-  if (rawAdmission === "queue") {
-    throw new ApiError(
-      400,
-      "invalid_request",
-      'Stateless runs (POST /v2/runs) do not support admission: "queue"; use an agent run (POST /v2/agents/:idOrKey/runs) or omit admission',
-    );
-  }
-  if (rawAdmission !== undefined && rawAdmission !== "reject") {
-    throw new ApiError(400, "invalid_request", '`admission` on stateless runs must be "reject"');
-  }
+  const admission = parseAdmissionMode(body.admission);
   if (body.notify !== undefined && body.notify !== null) {
     throw new ApiError(400, "invalid_request", "`notify` applies to agent runs (POST /v2/agents/:idOrKey/runs) and swarms; a stateless run answers in its response");
   }
   if (body.browserCredentials !== undefined) {
     throw new ApiError(400, "invalid_request", "`browserCredentials` apply to an agent's browser sessions (POST /v2/agents/:id/runs); a stateless run has none");
   }
-  if (body.language !== undefined) {
-    body.language = languageInput(body.language);
+  const validated = validateStatelessInput(body);
+  if (typeof body.model === "string" && !requestsDefaultModel(body.model)) {
+    assertModelNotRetired(concreteModelId(body.model, env), env);
   }
-  // Same gate as an agent run: tenant rate limit and a busy slot for the run's duration. Balance and BYOK
-  // resolution happen inside executeStatelessRun.
-  const tenant = getTenantStub(env, tenantId);
-  const leaseId = randomId("srun", 8);
-  await tenant.checkRateLimit("runs");
-  const slot = await tenant.acquireSlot(leaseId, leaseId);
-  try {
-    return await executeStatelessRun(env, tenantId, body, signal, false, undefined, slot.defaultModel);
-  } finally {
-    // The lease expires on its own (600 s) if this release is lost; nothing about money depends on it.
-    await tenant.releaseSlot(leaseId).catch((error) => {
-      console.warn(JSON.stringify({ event: "stateless_run_slot_release_failed", leaseId, error: error instanceof Error ? error.message : String(error) }));
-    });
-  }
+  return withStatelessRunAdmission(env, tenantId, {
+    leaseId: randomId("srun", 8), model: body.model, allowQueue: admission !== "reject", signal, waitUntil, origin,
+  }, (defaultModel, runLimits) => executeStatelessRun(env, tenantId, body, signal, false, undefined, defaultModel, validated, runLimits, origin));
 }

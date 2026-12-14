@@ -10,6 +10,7 @@
  * - Bounded JSON replies (`<= 40 KB`) + pagination (`limit`/`cursor`)
  * - Structural secret redaction across persistence/logging/analytics/agent-history boundaries
  */
+import { resolveRunLimits } from "../worker/src/lib/run-limits.ts";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -291,6 +292,8 @@ describe("unit: bounded JSON, pagination & structural secret redaction", () => {
         settling: true,
         settled: false,
         pausedForInput: false,
+        runLimits: resolveRunLimits({}),
+        limitError: null,
         spendLimitError: null,
         aborted: false,
         recovered: false,

@@ -2976,12 +2976,11 @@ function launchWorkflowAttempt(
                 {
                   prompt,
                   wait: false,
-                  admission: "queue",
                   ...(spendLimitUsd !== undefined ? { spendLimitUsd } : {}),
                   ...(idempotencyKey ? { idempotencyKey } : {}),
                   outputSchema,
                 },
-                { waitForQueued: true },
+                { origin: "workflow" },
               );
               if (isParentWaitSettled(startedRec.status)) {
                 return startedRec;
@@ -3011,12 +3010,11 @@ function launchWorkflowAttempt(
               {
                 prompt,
                 wait: true,
-                admission: "queue",
                 ...(spendLimitUsd !== undefined ? { spendLimitUsd } : {}),
                 ...(idempotencyKey ? { idempotencyKey } : {}),
                 outputSchema,
               },
-              { waitForQueued: true },
+              { origin: "workflow" },
             );
           });
         },

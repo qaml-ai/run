@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { ApiError, type api, type BuiltinSuite } from "@/lib/api";
-import { changedEdits, planAgentSave, saveAgentSettings, type AgentEdits } from "@/pages/agent/settings-save";
+import { changedEdits, draftEdits, draftIsDirty, planAgentSave, saveAgentSettings, type AgentEdits } from "@/pages/agent/settings-save";
 
 const agent = {
   id: "agt_1",
@@ -176,4 +176,41 @@ it("saves and clears only the web provider override", () => {
   const webProviders = { enabled: false };
   expect(planAgentSave(agent, { webProviders })[0]?.body).toEqual({ webProviders });
   expect(planAgentSave({ ...agent, webProviders }, { webProviders: null })[0]?.body).toEqual({ webProviders: null });
+});
+
+describe("own-run limits", () => {
+  const current = { ...agent, runLimits: { maxCostUsd: 2, maxOutputTokens: null } };
+
+  it("compares parsed amounts and keeps an explicit opt-out when another limit changes", () => {
+    expect(draftIsDirty(current, { runLimits: { maxCostUsd: "2.00", maxOutputTokens: "unlimited" } })).toBe(false);
+    const draft = { runLimits: { maxCostUsd: " 0.25 ", maxIdenticalToolCalls: "2" } };
+    expect(draftIsDirty(current, draft)).toBe(true);
+    expect(planAgentSave(current, draftEdits(current, draft).changed)).toEqual([{
+      method: "PUT", fields: ["runLimits"], path: putStep.path,
+      body: { runLimits: { maxCostUsd: 0.25, maxOutputTokens: null, maxIdenticalToolCalls: 2 } },
+    }]);
+  });
+
+  it("removes blank overrides, clears the last one with null and omits unchanged limits", () => {
+    expect(draftEdits(current, { runLimits: { maxCostUsd: "" } }).changed).toEqual({ runLimits: { maxOutputTokens: null } });
+    const clear = draftEdits(current, { runLimits: { maxCostUsd: "", maxOutputTokens: " " } });
+    expect(planAgentSave(current, clear.changed)[0]?.body).toEqual({ runLimits: null });
+    expect(draftEdits(agent, { runLimits: { maxCostUsd: "", maxOutputTokens: "unlimited" } }).changed)
+      .toEqual({ runLimits: { maxOutputTokens: null } });
+    expect(draftIsDirty(agent, { runLimits: { maxCostUsd: "" } })).toBe(false);
+  });
+
+  it("marks invalid limits dirty and excludes them from the save", () => {
+    for (const [key, value] of [
+      ["maxCostUsd", "0"], ["maxCostUsd", "Infinity"], ["maxOutputTokens", "10000001"],
+      ["maxTurnOutputTokens", "0"], ["streamIdleTimeoutSeconds", "3601"], ["maxTurnDurationSeconds", "7201"],
+      ["maxIdenticalToolCalls", "1"], ["maxIdenticalToolCalls", "101"], ["maxOutputTokens", "2.5"],
+    ] as const) {
+      const draft = { runLimits: { [key]: value } };
+      expect(draftIsDirty(agent, draft)).toBe(true);
+      const { problems, changed } = draftEdits(agent, draft);
+      expect(problems.runLimits?.[key]).toBeTruthy();
+      expect(changed).toEqual({});
+    }
+  });
 });

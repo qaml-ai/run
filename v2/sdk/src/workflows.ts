@@ -12,6 +12,8 @@ export interface WfRunOptions {
   spendLimitUsd?: number;
   timeoutSeconds?: number;
   branch?: SwarmBranchMode;
+  collect?: string[];
+  collectTo?: string;
   fork?: boolean;
   forkRepo?: boolean;
   keepAgent?: boolean;
@@ -34,6 +36,7 @@ export interface WfRunResult<TOutput = unknown> {
   usage: RunUsage;
   costUsd: number;
   branch: string | null;
+  collected?: string[];
   filesChanged: string[];
   error: { code: string; message: string } | null;
 }
@@ -120,6 +123,8 @@ export interface WorkflowMapScriptOptions {
   spendLimitUsd?: number;
   timeoutSeconds?: number;
   branch?: SwarmBranchMode;
+  collect?: string[];
+  collectTo?: string;
   fork?: boolean;
   keepAgent?: boolean;
   maxSteps?: number;
@@ -135,6 +140,8 @@ export function workflowMapScript(options: WorkflowMapScriptOptions): string {
   if (options.spendLimitUsd !== undefined) runOpts.spendLimitUsd = options.spendLimitUsd;
   if (options.timeoutSeconds !== undefined) runOpts.timeoutSeconds = options.timeoutSeconds;
   if (options.branch !== undefined) runOpts.branch = options.branch;
+  if (options.collect !== undefined) runOpts.collect = options.collect;
+  if (options.collectTo !== undefined) runOpts.collectTo = options.collectTo;
   if (options.fork !== undefined) runOpts.fork = options.fork;
   if (options.keepAgent !== undefined) runOpts.keepAgent = options.keepAgent;
   if (options.maxSteps !== undefined) runOpts.maxSteps = options.maxSteps;

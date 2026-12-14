@@ -6,7 +6,9 @@ import { nodeSqlStorage } from "./helpers/node-sql.ts";
 
 function setup(send: (id: string, reports: RunReport[]) => Promise<void>) {
   const sql = nodeSqlStorage();
-  sql.exec("CREATE TABLE runs (id TEXT PRIMARY KEY, batched_into TEXT, error_json TEXT)");
+  sql.exec(`CREATE TABLE config (id INTEGER PRIMARY KEY, config_json TEXT);
+    CREATE TABLE runs (id TEXT PRIMARY KEY, batched_into TEXT, error_json TEXT, started_at INTEGER,
+      ended_at INTEGER, config_hash TEXT, billing_model TEXT, usage_json TEXT, tool_calls_json TEXT, files_changed_json TEXT)`);
   sql.exec(RUN_REPORT_SCHEMA);
   const points: Array<{ blobs: string[]; doubles: number[] }> = [];
   const env = {
@@ -17,7 +19,7 @@ function setup(send: (id: string, reports: RunReport[]) => Promise<void>) {
     sql, points,
     flush: (seq: number | null, now = Date.now()) => deliverRunReports(env, sql, { tenantId: "tenant", id: "agent" }, seq, () => false, now),
     add: (id: string, leader: string | null = null, error: unknown = null) =>
-      sql.exec("INSERT INTO runs VALUES (?, ?, ?)", id, leader, error === null ? null : JSON.stringify(error)),
+      sql.exec("INSERT INTO runs (id, batched_into, error_json) VALUES (?, ?, ?)", id, leader, error === null ? null : JSON.stringify(error)),
     write: (id: string, seq: number, type: string, at = Date.now(), error?: unknown) => enqueueRunReport(sql, id, seq, type, at, error),
   };
 }
@@ -43,8 +45,8 @@ test("only leader lifecycle events report; two healthy deliveries take four outb
   await f.flush(4, at);
   assert.equal(changes() - before, 4);
   assert.deepEqual(sent, [
-    { runId: "leader", seq: 4, at, status: "running" },
-    { runId: "leader", seq: 5, at, status: "failed", errorCode: "model_error", providerError: "quota" },
+    { runId: "leader", seq: 4, at, status: "running", billingMode: "platform", toolErrorCount: 0 },
+    { runId: "leader", seq: 5, at, status: "failed", billingMode: "platform", toolErrorCount: 0, errorCode: "model_error", providerError: "quota" },
   ]);
   assert.equal(runReportDueAt(f.sql), null);
   assert.deepEqual(f.points.map(p => [p.blobs[0], p.blobs[4], p.doubles[11]]),
@@ -186,6 +188,8 @@ test("peekRunReport and ackRunReport inspect and acknowledge matching sequence o
   assert.deepEqual(peekRunReport(f.sql, "run-1"), {
     runId: "run-1",
     seq: 4,
+    billingMode: "platform",
+    toolErrorCount: 0,
     status: "failed",
     at,
     errorCode: "model_error",
@@ -196,4 +200,27 @@ test("peekRunReport and ackRunReport inspect and acknowledge matching sequence o
   assert.equal(ackRunReport(f.sql, "run-1", 4), true, "matching seq deletes outbox row");
   assert.equal(peekRunReport(f.sql, "run-1"), null);
   assert.equal(runReportDueAt(f.sql), null);
+});
+
+test("a paused report snapshots only dimensions and measurements, including zero latency", async t => {
+  const sent: RunReport[] = [];
+  const f = setup(async (_, reports) => { sent.push(...reports); });
+  t.after(() => f.sql.db.close());
+  f.add("paused");
+  const at = Date.now();
+  f.sql.exec("INSERT INTO config VALUES (1, ?)", JSON.stringify({ definition: "demo", instructions: "private" }));
+  f.sql.exec(`UPDATE runs SET billing_model = 'mock/default', started_at = ?, config_hash = '1234567890abcdef',
+    usage_json = ?, tool_calls_json = ?, files_changed_json = ?`, at - 50,
+    JSON.stringify({ byok: true, firstTokenMs: 0, firstToolMs: 10, costUsd: 0.2, inputTokens: 9, outputTokens: 3,
+      cacheReadTokens: 5, cacheWriteTokens: 1, agentMs: 30, vmMs: 4, extra: "private" }),
+    JSON.stringify([{ ok: false, name: "private" }]), JSON.stringify(["private"]));
+  f.write("paused", 1, "input_required", at);
+  f.sql.exec("UPDATE runs SET usage_json = '{}'");
+  await f.flush(1, at);
+  assert.deepEqual(sent, [{
+    runId: "paused", seq: 1, status: "input_required", at, startedAt: at - 50, configHash: "1234567890abcdef",
+    model: "mock/default", definitionSlug: "demo", billingMode: "byok", firstTokenMs: 0, firstToolMs: 10,
+    costUsd: 0.2, inputTokens: 9, outputTokens: 3, cacheReadTokens: 5, cacheWriteTokens: 1, agentMs: 30, vmMs: 4,
+    toolCallCount: 1, toolErrorCount: 1, filesChangedCount: 1,
+  }]);
 });

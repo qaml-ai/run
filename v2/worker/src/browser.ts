@@ -74,6 +74,17 @@ export function assertSafeBrowserUrl(rawUrl: unknown): URL {
   });
 }
 
+export function assertSafeFetchUrl(rawUrl: unknown): URL {
+  return assertSafePublicUrl(rawUrl, {
+    maxLength: BROWSER_LIMITS.maxUrlLength,
+    allowHttp: true,
+    allowTestLoopback: false,
+    label: "Fetch URL",
+    includeValue: true,
+    createError: (message) => new BrowserBlockedUrlError(message),
+  });
+}
+
 export function resolveBrowserEngine(
   requested: unknown,
   env?: Pick<BrowserEnv, "BROWSER_DEFAULT_ENGINE">,

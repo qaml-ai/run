@@ -1,11 +1,12 @@
 import type { Context, Hono } from "hono";
 import { isMockModel } from "./lib/runtime-env.ts";
-import { mapWithConcurrency } from "./lib/reliable.ts";
+import { admissionParams } from "./admission-events.ts";
+import { apiError, mapWithConcurrency } from "./lib/reliable.ts";
 import { useCloudflareCamelfsBackend } from "./camelfs.ts";
 import { deepHealth, type DeepHealthReport } from "./health-deep.ts";
 // Types only: production-config.ts loads settings.json, which health-deep.ts imports lazily.
 import type { PendingConfigItem } from "./production-config.ts";
-import { buildSpeedReport, speedCheck, speedReportOrThrow } from "./speed.ts";
+import { queryAnalytics, buildSpeedReport, speedCheck, speedReportOrThrow } from "./speed.ts";
 import { capChangeEffect, CAP_WARN_FRACTION, configuredFirstPartyTenantIds, isConfiguredFirstPartyTenant, type FundingHeadroom } from "./funding-guard.ts";
 import { browserLimitEffect } from "./browser.ts";
 import {
@@ -69,7 +70,7 @@ import {
   type SignupSource,
   type StoredSignupSource,
 } from "./ops-metadata.ts";
-import { getTenantStub } from "./tenant-rpc.ts";
+import { callTenantRpcOrPending, getTenantStub } from "./tenant-rpc.ts";
 import { CONSOLE_ACCOUNTS_DO_NAME, type OpsRegisteredTenant, type TenantOpsSnapshot } from "./tenant/shared.ts";
 import {
   createV1OpsTenantMatcher,
@@ -2609,6 +2610,8 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
     return opsReportJson(c, await buildHealth(c.env, tenants, registeredCount, failedCount, days, now), snapshot);
   });
 
+  app.get("/v2/admin/ops/admission-events", async c => c.json(await opsAdmissionEvents(c.env, c.req.query())));
+
   // Live from Analytics Engine, not the rollup: the speed section of the health report alone (speed.ts).
   app.get("/v2/admin/ops/speed", async (c) =>
     c.json({ schema_version: 1, generated_at: new Date().toISOString(), speed: await speedReportOrThrow(c.env) }));
@@ -2779,4 +2782,46 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
   });
 
   app.post("/v2/admin/ops/report", (c) => c.json({ error: "report_not_configured" }, 503));
+}
+
+export async function opsAdmissionEvents(env: Env, params: Record<string, string | undefined>, fetchImpl?: typeof fetch) {
+  const { tenantId, source = "wae", days = "7", kind, ...extra } = params;
+  if (Object.keys(extra).length || !["wae","live"].includes(source) ||
+      (tenantId !== undefined && !/^[A-Za-z0-9_.:@-]{1,200}$/.test(tenantId))) {
+    throw apiError("invalid_request", "Invalid admission report parameters");
+  }
+  const q = admissionParams({ days, kind }, true);
+  const live = tenantId !== undefined || source === "live";
+  if (!live && !env.CF_ANALYTICS_API_TOKEN) return { source, available: false, rows: [] };
+  const registry = await getTenantStub(env, CONSOLE_ACCOUNTS_DO_NAME).listOpsTenants();
+  const tenants = new Map(registry.map(r => [r.tenantId, r]));
+  const metadata = (id: string) => ({ tenantId: id, name: tenants.get(id)?.name ?? null, tenantKind: tenants.get(id)?.kind ?? null });
+  if (live) {
+    const failed: string[] = [];
+    const results = await mapWithConcurrency(tenantId ? [tenantId] : [...tenants.keys()], 10, async id => {
+      try {
+        const stub = getTenantStub(env, id);
+        const summary = tenantId !== undefined
+          ? await callTenantRpcOrPending("summarizeAdmissionEvents", () => stub.summarizeAdmissionEvents(q))
+          : await stub.summarizeAdmissionEvents(q);
+        return summary.groups.map(({ key, ...metrics }) => ({ ...metadata(id), kind: key, ...metrics }));
+      } catch (error) {
+        if (tenantId) throw error;
+        failed.push(id);
+        return [];
+      }
+    });
+    return { source: "live", available: true, days: Number(days), failed, rows: results.flat() };
+  }
+  // Both interpolations passed the integer range and event kind allowlist above.
+  const sql = `SELECT blob2 AS tenant, blob5 AS kind, SUM(_sample_interval) AS events,
+    quantileExactWeighted(0.9)(double1, _sample_interval) AS p90
+    FROM camelrun_runs_prod WHERE blob1 = 'admission_event'
+    AND timestamp >= NOW() - INTERVAL '${Number(days)}' DAY
+    ${q.kinds.length ? "AND blob5 IN ('" + q.kinds.join("','") + "')" : ""}
+    GROUP BY blob2, blob5 ORDER BY events DESC LIMIT 10000`;
+  const data = await queryAnalytics(env, sql, fetchImpl);
+  return { source, available: true, days: Number(days), truncated: data.length === 10000,
+    rows: data.map(row => ({ ...metadata(String(row.tenant)), kind: row.kind, events: Number(row.events),
+      p90WaitMs: row.kind === "dequeued" || row.kind === "queue_expired" ? Number(row.p90) : null })) };
 }

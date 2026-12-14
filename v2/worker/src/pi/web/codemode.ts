@@ -1,4 +1,4 @@
-import { FETCH_BYTES, photoExample } from "../../../../codemode-sandbox/src/guest.ts";
+import { guestFetch, FETCH_BYTES, photoExample } from "../../../../codemode-sandbox/src/guest.ts";
 import { bool, num, obj, opt, str } from "@earendil-works/pi-schema";
 import { BROWSER_LIMITS } from "../../browser.ts";
 import { EGRESS_DEADLINES } from "../../lib/egress.ts";
@@ -48,14 +48,14 @@ export function webDescription(name: WebTool): string {
       ].join(" ");
     case "web_fetch":
       return [
-        "Markdown or text. Use codemode fetch for bytes.",
-        call("{url, maxChars}", "pages: [Page], url: string, status: number, contentType: string, body: string, note?: string"),
-        "pages[0] repeats url, status, contentType and body. Check status.",
-        `A network policy or fetch domain list forces a direct GET with checks on every hop (up to ${WEB_FETCH_LIMITS.redirects} redirects). Timeout ${EGRESS_DEADLINES.webFetchMs / 1000}s. maxContentTokens can lower the cap to ${CHARS_PER_TOKEN} characters per token.`,
+        `Fetch a web page as Markdown or text (use for HTML pages, listings, and page content; use codemode ${guestFetch} for binaries/bytes or JSON APIs).`,
+        call("{url, maxChars}", "pages:[Page], url:string, status:number, contentType:string, body:string, note?:string"),
+        "Check status. pages[0] mirrors the page.",
+        `Network/domain rules force direct GET, checking each hop (≤${WEB_FETCH_LIMITS.redirects} redirects, ${EGRESS_DEADLINES.webFetchMs / 1000}s). maxContentTokens caps at ${CHARS_PER_TOKEN} chars/token.`,
       ].join(" ");
     case "web_extract":
       return [
-        "Supply a URL and JSON Schema to extract structured data from one page. URL-free answers are disabled.",
+        "Supply a URL and JSON Schema to extract structured data (listings, links, page fields) from one web page. URL-free answers are disabled.",
         call("{url, schema, prompt}", "data: unknown"),
         "Read the extracted JSON in data.",
         closed,
@@ -83,8 +83,11 @@ export function webInstructions(callable: ReadonlySet<string>, direct: boolean, 
   if (callable.has("web_search")) lines.push("Search can fall back to the configured search plan (Exa, Brave, Parallel or Cloudflare). An explicit agent search.provider takes priority.");
   if (callable.has("web_fetch")) lines.push("Fetch can fall back to a free direct GET. Under network or fetch domain restrictions it goes direct and checks every redirect.");
   if (direct && callable.has("web_fetch")) {
+    const pageTools = ["tools.web_fetch (Markdown)"];
+    if (callable.has("web_extract")) pageTools.push("tools.web_extract({url, schema})");
+    if (callable.has("web_screenshot")) pageTools.push("tools.web_screenshot");
     lines.push(
-      `Use fetch for raw bytes or JSON. Direct public HTTP(S) GET only, no options or scrapers. Same web_fetch access, network and domain checks at every hop. Up to ${WEB_FETCH_LIMITS.redirects} redirects, ${EGRESS_DEADLINES.webFetchMs / 1000} s, ${FETCH_BYTES / 2 ** 20} MiB. Policy, timeout and size errors reject.`,
+      `For web pages, listings, page content or page image URLs, use ${pageTools.join(", ")}. Use ${guestFetch} only for downloading binaries/bytes and JSON APIs (direct GET; HTML sites often return 403/429). Direct public HTTP(S) GET only, no options or scrapers. Same web_fetch access, network and domain checks at every hop. Up to ${WEB_FETCH_LIMITS.redirects} redirects, ${EGRESS_DEADLINES.webFetchMs / 1000} s, ${FETCH_BYTES / 2 ** 20} MiB. Policy, timeout and size errors reject.`,
       "fetch(url: string): Promise<Response>. Check response.ok, status, url and headers.get(name). Read once with await response.arrayBuffer(), blob(), text() or json().",
     );
     if (files && callable.has("read")) lines.push(

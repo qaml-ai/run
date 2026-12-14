@@ -5,7 +5,7 @@ import { ApiError } from "../types.ts";
 import { FREEBUFF_CONVERSION_JOB, type BillingMode, type FirstApiRun, type OpsAuditEntry, type OpsRegisteredTenant, type OpsRollupCapture, type OpsRollupWindow, type OpsWindowStats, type TenantOpsSnapshot, type TenantProfile, extractAgentFeatureKeys, isScanLoginTenantId } from "./shared.ts";
 import { ensureConsoleAccountTables, firstApiRunSync, readProfileOrNull, requireProfile } from "./accounts.ts";
 import { claimAndScheduleAdmissionDrainSync, executeDrainPlan, hasPendingAdmissionQueueSync, type DrainPlan } from "./admission-queue.ts";
-import { pruneExpiredLeases } from "./agents.ts";
+import { peekRateBucketSync, pruneExpiredLeases, rateLimitCapacity, RUNS_RATE_BUCKET_KEY, writeRateBucketSync } from "./agents.ts";
 import { pruneUsageLedger, readStarterCredit } from "./ledger.ts";
 import { ensureSql, neverInitialized } from "./runtime.ts";
 import { logEvent } from "../lib/reliable.ts";
@@ -782,6 +782,8 @@ export async function updateTenantLimits(t: Tenant, input: {
   const nextRpm = input.rateLimitRpm !== undefined && Number.isInteger(input.rateLimitRpm) && input.rateLimitRpm >= 1
     ? input.rateLimitRpm
     : profile.rateLimitRpm;
+  const prevRateCap = rateLimitCapacity(profile);
+  const nextRateCap = rateLimitCapacity({ rateLimitRpm: nextRpm });
   const nextName = typeof input.name === "string" && input.name.trim() ? input.name.trim().slice(0, 120) : profile.name;
   const nextBilling: BillingMode = input.billingMode === "internal" || input.billingMode === "prepaid" ? input.billingMode : profile.billingMode;
   const nextHard = typeof input.hardMonthlyCap === "boolean" ? input.hardMonthlyCap : profile.hardMonthlyCap;
@@ -823,6 +825,11 @@ export async function updateTenantLimits(t: Tenant, input: {
       now,
       nextBrowserLimit,
     );
+    if (nextRateCap > prevRateCap &&
+        t.ctx.storage.sql.exec("SELECT 1 FROM rate_buckets WHERE bucket_key = ?1", RUNS_RATE_BUCKET_KEY).toArray().length) {
+      const { tokens } = peekRateBucketSync(t, profile, RUNS_RATE_BUCKET_KEY, now);
+      writeRateBucketSync(t, RUNS_RATE_BUCKET_KEY, Math.min(nextRateCap, tokens + nextRateCap - prevRateCap), now);
+    }
     if (nextCap === 0 && profile.monthlyCapUsd !== 0) t.autoTopUp.turnOff("cap_removed");
     recordOpsAuditSync(t, changes.map(([field, oldValue, newValue]) => ({
       action: "update_limits", field, oldValue, newValue,
@@ -832,7 +839,7 @@ export async function updateTenantLimits(t: Tenant, input: {
     event: "tenant_limits_updated", tenantId: profile.id, operator: input.audit?.actor ?? "system",
     changes: changes.map(([field, oldValue, newValue]) => ({ field, oldValue, newValue })),
   }));
-  if (nextConcurrency > profile.concurrencyLimit && hasPendingAdmissionQueueSync(t)) {
+  if ((nextConcurrency > profile.concurrencyLimit || nextRateCap > prevRateCap) && hasPendingAdmissionQueueSync(t)) {
     let drainPlan: DrainPlan | null = null;
     t.ctx.storage.transactionSync(() => {
       drainPlan = claimAndScheduleAdmissionDrainSync(t, Date.now());

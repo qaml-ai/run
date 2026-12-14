@@ -305,6 +305,12 @@ describe("swarms and task control over Hosted MCP", () => {
     const byName = new Map((list.result.tools as Array<{ name: string; inputSchema: Record<string, any>; description: string }>).map((t) => [t.name, t]));
     for (const name of ["fan_out", "task_status", "task_result", "task_item", "task_cancel", "cancel_all"]) assert.ok(byName.has(name), name);
     const fanOut = byName.get("fan_out")!;
+    const { branch, collect, collectTo } = fanOut.inputSchema.properties;
+    assert.equal(branch.type, "string");
+    assert.match(branch.description, /none/);
+    assert.equal(collect.type, "array");
+    assert.equal(collect.items.type, "string");
+    assert.equal(collectTo.type, "string");
     assert.equal(fanOut.inputSchema.properties.items.maxItems, 250);
     assert.equal(fanOut.inputSchema.properties.concurrency.maximum, 100);
     assert.deepEqual(fanOut.inputSchema.required, ["prompt"]);
@@ -751,6 +757,42 @@ describe("swarms and task control over Hosted MCP", () => {
     assert.deepEqual(now.json.failures, []);
     assert.equal((await call("task_status", { taskId: again.json.taskId, waitSeconds: 0 })).json.status, "cancelled");
     await stateless;
+  });
+
+  it("fan_out collects from a shared definition only with repo:write and returns paths in both task views", async () => {
+    const repo = await api("POST", "/v2/repos", { name: "mcp-collect" });
+    assert.equal(repo.status, 201, repo.text);
+    const repoId = repo.json.repoId;
+    const def = await api("PUT", "/v2/definitions/collector", { model: "mock/default", builtins: ["files"], repoId });
+    assert.ok([200, 201].includes(def.status), def.text);
+    const args = {
+      prompt: '[CALL:write({"path":"/workspace/report.txt","content":"{{item}}"})]',
+      items: ["east"], collect: ["*.txt"], collectTo: "reports", waitSeconds: 30,
+    };
+    const fork = await call("fan_out", { ...args, repo: repoId });
+    assert.ok(fork.isError, fork.text);
+    assert.match(fork.text, /collect_cross_lineage_unsupported/);
+    const request = { ...args, definition: "collector" };
+    const mint = async (scopes: string[]) => {
+      const token = await api("POST", "/v2/tokens", { name: scopes.join("+"), scopes });
+      assert.equal(token.status, 201);
+      return token.json.token;
+    };
+    const scopes = ["agent:run", "agent:read", "mcp", "repo:read"];
+    const denied = await call("fan_out", request, await mint(scopes));
+    assert.ok(denied.isError, denied.text);
+    assert.match(denied.text, /repo:write/);
+    const writer = await mint([...scopes, "repo:write"]);
+    const fan = await call("fan_out", request, writer);
+    assert.equal(fan.isError, false, fan.text);
+    const taskId = fan.json.taskId;
+    const table = await call("task_result", { taskId }, writer);
+    const item = await call("task_item", { taskId, index: 0 }, writer);
+    assert.equal(item.json.status, "completed", item.text);
+    assert.deepEqual(item.json.collected, ["reports/report.txt"]);
+    assert.deepEqual(table.json.items[0].collected, item.json.collected);
+    const file = await api("GET", `/v2/repos/${repoId}/files?path=reports/report.txt`);
+    assert.equal(file.json.content, "east", file.text);
   });
 
   it("fan_out with camelFS repo: shallow fork per item, bounded task_item diff, and repo:read gating", async () => {

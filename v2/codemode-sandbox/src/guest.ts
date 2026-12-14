@@ -4,6 +4,7 @@ export const VM_HEAP = 32 * 1024 * 1024;
 export const CHUNK = 384 * 1024;
 
 export const FETCH_BYTES = 15 * 1024 * 1024;
+export const guestFetch = "fetch()";
 export const binaryHint = "Binary response. In codemode use await fs.writeFile(path, await (await fetch(url)).arrayBuffer()).";
 export const photoExample = `const path = "photo.jpg", response = await fetch("https://example.org/photo.jpg");
 if (!response.ok) throw Error(String(response.status));
@@ -31,6 +32,7 @@ const responseSource = `
       this.url = meta.url
       this.status = meta.status
       this.statusText = meta.statusText
+      if (meta.hint) this.hint = meta.hint
       this.ok = meta.status >= 200 && meta.status < 300
       this.headers = new Headers(meta.headers.map(([key, value]) => [key.toLowerCase(), value]))
     }

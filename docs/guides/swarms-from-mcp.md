@@ -48,6 +48,19 @@ fan_out {
 - `wait: true` or `waitSeconds` (at most 45) waits for the swarm before returning; it keeps running either way.
 - Results are kept 30 days.
 
+## Collect files on a shared repository
+
+For `fan_out`, use a definition with a shared `repoId` and a key with `repo:read` and `repo:write`.
+Workers default to `branch: "new"` on separate `refs/heads/sub/<slug>` branches. You can name a ref under
+`refs/heads/sub/` or use `"inherit"` / `"shared"` to share the source branch. `branch: "none"` skips
+inheritance and conflicts with an explicit repository.
+
+Pass `collect: ["reports/*.csv"]` to copy matching files by blob hash to the repository's default branch.
+The destination is `collected/<child>/<path>` unless `collectTo` replaces the prefix. Existing files are
+never overwritten. Both `task_result` and `task_item` report destination paths in each item's `collected` list.
+Collection requires one lineage. Top-level `repo` forks per worker and rejects nonempty `collect` with
+`collect_cross_lineage_unsupported`.
+
 ## Following a task
 
 `task_status { taskId, cursor?, waitSeconds? }` long-polls up to `waitSeconds` (default 20, at most 45 s) and never
@@ -111,9 +124,11 @@ Every swarm also raises `swarm.completed`, `swarm.failed` or `swarm.cancelled` o
 
 ## Errors
 
-A refusal names what to do. `402 insufficient_credits` and `402 monthly_cap_exceeded` say nothing was started and that
-the account's person must add credit or raise the cap; a `429` says how long to wait and, for busy-agent limits, to
-lower `concurrency` or stop some tasks. A local agent should not retry those in a loop.
+At the account's runs-per-minute or busy-agent limit, swarm workers queue automatically in FIFO order.
+Keep polling the task. A full account queue returns `429 admission_queue_full`. Run requests that explicitly
+set `"admission": "reject"` can also return `429` immediately. Avoid retry loops.
+
+For `402 insufficient_credits` or `402 monthly_cap_exceeded`, ask the account owner to add credit or raise the cap.
 
 ## Not yet
 

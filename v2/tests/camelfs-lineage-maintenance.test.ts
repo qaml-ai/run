@@ -72,4 +72,19 @@ test("lineage DO backfills legacy meta sizes once and deleteLineage clears commi
   assert.deepEqual(restores.rejectedCodes, ["cas_conflict"]);
   assert.equal(restores.usage, restores.expectedBytes, "a rejected restore leaves no nonexistent commit charged");
   assert.equal(restores.pending, 0, "both restore reservations are finished or canceled");
+
+  type Race = { accepted: number; rejectedCodes: string[]; contents: string[]; expectedBytes: number; usage: number; pending: number };
+  const photos = await call<Race>("parallel-disjoint-writes");
+  assert.deepEqual(photos.rejectedCodes, []);
+  assert.equal(photos.accepted, 20);
+  assert.deepEqual(photos.contents, Array.from({ length: 20 }, (_, i) => `photo-${i}`));
+  assert.equal(photos.usage, photos.expectedBytes);
+  assert.equal(photos.pending, 0);
+
+  const same = await call<Race>("parallel-same-path-conflict");
+  assert.equal(same.accepted, 1);
+  assert.deepEqual(same.rejectedCodes, ["cas_conflict"]);
+  assert.match(same.contents[0]!, /^same-[01]$/);
+  assert.equal(same.usage, same.expectedBytes);
+  assert.equal(same.pending, 0);
 });

@@ -1,3 +1,4 @@
+import { queryRuns, summarizeRuns } from "./runs-observability.ts";
 import {
   deleteKeyScope,
   deleteProvider,
@@ -165,7 +166,7 @@ import {
 } from "./ops-metadata.ts";
 import { requestsDefaultModel, SELF_SERVE_STARTER_CREDIT_USD } from "./starter-credit.ts";
 import { recordAccountSignedUp, recordSignupRefused, type SignupCreditOutcome } from "./funnel-analytics.ts";
-import { executeStatelessRun, parseStatelessRunImages, runStateless } from "./stateless-run.ts";
+import { executeStatelessRun, parseStatelessRunImages, runStateless, withStatelessRunAdmission } from "./stateless-run.ts";
 import { handleScanLogin, handleScanLoginAdmin, SCAN_LOGIN_ADMIN_PATH } from "./scan-login.ts";
 import { bridgeEvents } from "./sse-bridge.ts";
 import { receiveChannelEmail } from "./channels/email-inbound.ts";
@@ -186,7 +187,8 @@ import { consoleKeyCurrent } from "./console-key.ts";
 import { acceptPendingInviteOnVerified, acceptTeamInvite, assertSessionCurrent, consoleInviteStatus, consoleTeamSession, invitedSignup, listConsoleTeams, memberSession, teamInviteToken } from "./console-teams.ts";
 import { createTeamInvitesFor } from "./team-service.ts";
 import { teamRpc, teamsEnabled } from "./teams.ts";
-import { isMissingRpcMethod } from "./tenant-rpc.ts";
+import { callTenantRpcOrPending, isMissingRpcMethod } from "./tenant-rpc.ts";
+import { admissionParams } from "./admission-events.ts";
 import { readAgentDeletion, startAgentDeletion } from "./agent-deletion.ts";
 import { getCookie, setCookie } from "hono/cookie";
 import { contextTenant } from "./context-oauth.ts";
@@ -225,6 +227,7 @@ import {
   ApiError,
   errorResponse,
   extractApiError,
+  parseAdmissionMode,
   toApiErrorResponse,
   type AgentUpsertInput,
   type AuthContext,
@@ -1193,14 +1196,13 @@ export async function upsertKeyedAgent(
   const candidateSealedToken = await sealSecret(minted.token, vaultKeys(env));
 
   const hasInitialPrompt = typeof input.prompt === "string";
-  if (input.admission !== undefined && input.admission !== "reject" && input.admission !== "queue") {
-    throw new ApiError(400, "invalid_request", '`admission` must be "reject" or "queue"');
-  }
+  const admission = parseAdmissionMode(input.admission);
   const preacquireRunId =
-    hasInitialPrompt && input.whileRunning !== "steer" ? randomId("run", 8) : undefined;
+    hasInitialPrompt && input.whileRunning !== "steer" && !input.idempotencyKey?.trim() ? randomId("run", 8) : undefined;
 
   const tenantStub = getTenantStub(env, creds.tenantId);
   const params = {
+    ...(opts.compatPut && { origin: "compat" as const }),
     credKind: creds.kind,
     tokenHash: creds.kind === "admin" ? undefined : creds.tokenHash,
     agentIdFromToken: creds.kind === "agent" ? creds.agentId : undefined,
@@ -1214,7 +1216,7 @@ export async function upsertKeyedAgent(
     candidateTokenHash: minted.tokenHash,
     candidateSealedToken,
     preacquireRunId,
-    ...(input.admission === "queue" ? { allowQueue: true } : {}),
+    ...(admission !== "reject" ? { allowQueue: true } : {}),
     ...(opts.compatPut ? { compatPut: opts.compatPut } : {}),
   };
   const prep = opts.createOnly
@@ -1379,7 +1381,7 @@ export async function upsertKeyedAgent(
               prompt: input.prompt!,
               idempotencyKey: input.idempotencyKey,
               whileRunning: input.whileRunning,
-              ...(input.admission !== undefined ? { admission: input.admission } : {}),
+              admission,
               wait: input.wait,
               outputSchema: input.outputSchema,
               maxSteps: input.maxSteps,
@@ -1387,7 +1389,9 @@ export async function upsertKeyedAgent(
               ...(opts.initialRunSpendLimitUsd !== undefined ? { spendLimitUsd: opts.initialRunSpendLimitUsd } : {}),
             },
             hints: {
+              origin: params.origin,
               runId: preacquireRunId,
+              ...(input.whileRunning !== "steer" && input.wait !== false && admission !== "reject" ? { waitForQueued: true } : {}),
               preacquiredSlot: prep.slotAcquired,
               defaultModel: prep.defaultModel,
               prefetchedProvider: prep.prefetchedProvider,
@@ -1470,6 +1474,22 @@ export async function upsertKeyedAgent(
       : prep.created ? 201 : 200,
   };
 }
+
+app.get("/v2/runs", tenantRoute("agent:read", async (c, auth) =>
+  c.json(await queryRuns(c.env, auth.tenantId, c.req.query()))));
+
+app.get("/v2/runs/summary", tenantRoute("agent:read", async (c, auth) =>
+  c.json(await summarizeRuns(c.env, auth.tenantId, c.req.query()))));
+
+app.get("/v2/admission-events", tenantRoute("agent:read", async (c, auth) => {
+  const q = admissionParams(c.req.query(), false);
+  return c.json(await callTenantRpcOrPending("queryAdmissionEvents", () => getTenantStub(c.env, auth.tenantId).queryAdmissionEvents(q)));
+}));
+
+app.get("/v2/admission-events/summary", tenantRoute("agent:read", async (c, auth) => {
+  const q = admissionParams(c.req.query(), true);
+  return c.json(await callTenantRpcOrPending("summarizeAdmissionEvents", () => getTenantStub(c.env, auth.tenantId).summarizeAdmissionEvents(q)));
+}));
 
 app.get("/v2/agents", tenantRoute("agent:read", async (c, auth) => {
   const tenant = getTenantStub(c.env, auth.tenantId);
@@ -1858,7 +1878,10 @@ app.post("/v2/agents/:idOrKey/dream", agentRoute("run", async (c, { stub }) => c
 
 app.post("/v2/runs", tenantRoute("agent:run", async (c, auth) => {
   const body = await c.req.json();
-  return c.json(await runStateless(c.env, auth.tenantId, body, c.req.raw.signal));
+  const waitUntil = (p: Promise<unknown>) => {
+    try { c.executionCtx.waitUntil(p); } catch {}
+  };
+  return c.json(await runStateless(c.env, auth.tenantId, body, c.req.raw.signal, waitUntil));
 }));
 
 app.post("/v2/runs/text", tenantRoute("agent:run", async (c, auth) => {
@@ -1891,16 +1914,20 @@ app.post("/v2/runs/text", tenantRoute("agent:run", async (c, auth) => {
   const validatedImages = parseStatelessRunImages(images);
   const deadline = AbortSignal.timeout(timeoutMs);
   const signal = AbortSignal.any([c.req.raw.signal, deadline]);
-  const tenant = getTenantStub(c.env, auth.tenantId);
-  const leaseId = randomId("srun", 8);
-  let acquired = false;
+  const waitUntil = (p: Promise<unknown>) => {
+    try { c.executionCtx.waitUntil(p); } catch {}
+  };
   try {
-    await tenant.claimTextRun(key);
-    await tenant.checkRateLimit("runs");
-    const slot = await tenant.acquireSlot(leaseId, leaseId, timeoutMs);
-    acquired = true;
-    signal.throwIfAborted();
-    const reply = await executeStatelessRun(c.env, auth.tenantId, {
+    const reply = await withStatelessRunAdmission(c.env, auth.tenantId, {
+      leaseId: randomId("srun", 8),
+      ttlMs: timeoutMs,
+      maxWaitMs: timeoutMs,
+      allowQueue: true,
+      signal,
+      waitUntil,
+      model: trimmedModel ?? null,
+      onBeforeAcquire: (tenant) => tenant.claimTextRun(key),
+    }, (defaultModel, runLimits) => executeStatelessRun(c.env, auth.tenantId, {
       input,
       instructions,
       ...(validatedLanguage !== undefined ? { language: validatedLanguage } : {}),
@@ -1910,14 +1937,12 @@ app.post("/v2/runs/text", tenantRoute("agent:run", async (c, auth) => {
         ? { images: validatedImages.map(({ contentType, base64 }) => ({ mediaType: contentType, data: base64 })) }
         : {}),
       maxSteps: 1,
-    }, signal, true, undefined, slot.defaultModel);
+    }, signal, true, undefined, defaultModel, undefined, runLimits));
     signal.throwIfAborted();
     return c.json(reply);
   } catch (error) {
     if (deadline.aborted) throw new ApiError(408, "deadline_exceeded", "The model exceeded its deadline");
     throw error;
-  } finally {
-    if (acquired) await tenant.releaseSlot(leaseId).catch(() => {});
   }
 }));
 

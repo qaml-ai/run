@@ -4,14 +4,11 @@
  * Key invariants:
  * - Ephemeral workers get deterministic keys (`wfw_<hash>` or `swm_<swarmId>_i<idx>`) and deterministic run
  *   idempotency keys so retries / restarts reattach to an in-flight run instead of starting a second one.
- * - Workers sharing a repository get their own branch (`refs/heads/sw-<id>`) by default (or a forked repo when
+ * - Workers sharing a repository get their own branch (`refs/heads/sub/<slug>`) by default (or a forked repo when
  *   `fork`/`forkRepo` is true), preventing `409 ref_leased` collisions between parallel siblings. Pure-LLM
  *   workers with no repository provision zero VMs and zero lineages.
- * - Over-limit concurrency queuing: `startSwarmChildRun` passes `admission: "queue"` directly to
- *   `childStub.startRun` (backed by `#1745`'s durable per-tenant FIFO admission queue in `TenantDO`) and
- *   waits via `{ wait: true, admission: "queue" }, { waitForQueued: true }`. No pre-acquired tenant slots
- *   are held in the caller, eliminating pre-acquire slot leaks and removing an extra `TenantDO` subrequest
- *   per child.
+ * - Children queue by default on both concurrency and rate limits. Pass admission: "queue" explicitly
+ *   for deferred AgentDO rollouts. The caller starts asynchronously and waits without pre-acquiring a slot.
  * - Spend limits (AGENTS.md): budget is never reserved up front; real spend is checked as it arrives, new launches
  *   stop once `spentUsd >= totalBudgetUsd`, and in-flight children are aborted at `SWARM_RUNAWAY_SPEND_FACTOR` (2x).
  */
@@ -50,7 +47,6 @@ import {
   normalizeSwarmTarget,
   SWARM_RUNAWAY_SPEND_FACTOR,
   type NormalizedSwarmTarget,
-  type SwarmBranchMode,
   type SwarmChildResult,
   type SwarmRunOptions,
   type SwarmTarget,
@@ -346,6 +342,12 @@ async function resolveOrCreateWorkerAgent(
 }> {
   const { env, tenantId, options, parentContext } = params;
   const tenantStub = getTenantStub(env, tenantId);
+  const parentCfg = parentContext?.parentConfig;
+  const resolveLineage = async (repoId: string | null | undefined) => {
+    if (!repoId) return null;
+    if (parentCfg?.repoId === repoId && parentCfg.lineage) return parentCfg.lineage;
+    return (await tenantStub.getRepo(repoId)).lineage;
+  };
   const concreteModelFor = async (rawModel: string | undefined | null): Promise<string> =>
     requestsDefaultModel(rawModel)
       ? concreteModelId(params.cachedDefaultModel ?? (await tenantStub.getMe()).defaultModel, env)
@@ -367,7 +369,7 @@ async function resolveOrCreateWorkerAgent(
       agentKey: entry.key,
       ephemeral: false,
       repoId: entry.repoId ?? null,
-      lineage: null,
+      lineage: await resolveLineage(entry.repoId),
       branch: entry.branch ?? "refs/heads/main",
       forkCommit: null,
       forkTree: null,
@@ -404,7 +406,7 @@ async function resolveOrCreateWorkerAgent(
       agentKey: existing.key,
       ephemeral: true,
       repoId: existing.repoId ?? null,
-      lineage: null,
+      lineage: await resolveLineage(existing.repoId),
       branch: existing.branch ?? "refs/heads/main",
       forkCommit: null,
       forkTree: null,
@@ -432,7 +434,6 @@ async function resolveOrCreateWorkerAgent(
 
   const overrides: Partial<SwarmWorkerConfig> =
     normalized.kind === "definition" ? normalized.overrides : normalized.config;
-  const parentCfg = parentContext?.parentConfig;
 
   // Validate overrides and definition policies through the exact same SSRF/policy/instanceType guards as PUT /v2/agents/:key.
   validateSwarmWorkerConfig(env, overrides);
@@ -551,22 +552,17 @@ async function resolveOrCreateWorkerAgent(
   const agentId = randomId("agt", 8);
   const swarmFork = params.swarmFork;
   const wantsFork = Boolean(options?.fork || options?.forkRepo || swarmFork);
-  const requestedBranch: SwarmBranchMode | undefined = options?.branch ?? overrides.branch ?? defCfg?.branch;
-
-  // Resolve workspace repository & branch isolation.
-  // If a shared repo is configured (via top-level `swarmFork`, target/definition, or inherited from parent when fork/branch:"new" requested),
-  // default to shallow per-attempt fork (`fork: true` / `repo`) or dedicated branch `refs/heads/sw-<short>`.
-  // Pure-LLM workers with no repo stay repoId:null (0 lineages, 0 VMs).
-  let sourceRepoId: string | null =
-    swarmFork?.baseRepoId
-      ? swarmFork.baseRepoId
-      : overrides.repoId !== undefined
-        ? overrides.repoId
-        : defCfg?.repoId !== undefined
-          ? defCfg.repoId
-          : (wantsFork || options?.branch === "new") && parentCfg?.repoId
-            ? parentCfg.repoId
-            : null;
+  const requestedBranch = (options?.branch ?? overrides.branch ?? defCfg?.branch)?.trim();
+  // Explicit null clears a definition's repository or opts out of parent inheritance.
+  const explicitTargetRepoId = overrides.repoId !== undefined ? overrides.repoId : defCfg?.repoId;
+  if (requestedBranch === "none") {
+    if (wantsFork) throw apiError("invalid_request", 'Cannot combine `branch: "none"` with `fork` / `forkRepo`');
+    if (explicitTargetRepoId) {
+      throw apiError("invalid_request", "Cannot combine `branch: \"none\"` with an explicit `repoId` (pass `repoId: null` to clear a definition's repository)");
+    }
+  }
+  const sourceRepoId = requestedBranch === "none" ? null
+    : swarmFork?.baseRepoId || (explicitTargetRepoId !== undefined ? explicitTargetRepoId : parentCfg?.repoId ?? null);
   let sourceLineage: string | null = swarmFork?.baseLineage ?? null;
   let sourceBranch = swarmFork?.baseRef || "refs/heads/main";
   const sourceAtCommit = swarmFork?.baseCommit || undefined;
@@ -578,7 +574,7 @@ async function resolveOrCreateWorkerAgent(
     } else {
       const repoRec = await tenantStub.getRepo(sourceRepoId);
       sourceLineage = repoRec.lineage;
-      sourceBranch = repoRec.defaultRef || "refs/heads/main";
+      sourceBranch = (parentCfg?.repoId === sourceRepoId && parentCfg.branch) || repoRec.defaultRef || "refs/heads/main";
     }
   }
 
@@ -815,7 +811,7 @@ async function startSwarmChildRun(params: {
   if (deadlineMs - Date.now() <= 0) {
     throw apiError("swarm_timeout", "Child agent run exceeded timeoutSeconds");
   }
-  const effectiveSpendLimit = resolveChildEffectiveSpendLimit(body.spendLimitUsd, budget);
+  const effectiveSpendLimit = resolveChildEffectiveSpendLimit(body.spendLimitUsd ?? undefined, budget);
   const startBody: StartRunInput = {
     ...body,
     wait: false,
@@ -823,7 +819,7 @@ async function startSwarmChildRun(params: {
     ...(effectiveSpendLimit !== undefined ? { spendLimitUsd: effectiveSpendLimit } : {}),
   };
 
-  const started = await childStub.startRun(startBody);
+  const started = await childStub.startRun(startBody, { origin: "swarm" });
   onChildStarted?.({ agentId, agentKey, runId: started.id, ephemeral, branch });
   if (isTerminalRunStatus(started.status)) {
     return started;
@@ -854,7 +850,10 @@ async function waitForChildRun(
   signal?.addEventListener("abort", onAbort, { once: true });
   try {
     return await withTimeout(
-      () => childStub.startRun({ ...body, wait: true, admission: "queue" }, { waitForQueued: true }),
+      () => childStub.startRun(
+        { ...body, wait: true, admission: body.admission ?? "queue" },
+        { origin: "swarm", ...(body.admission !== "reject" ? { waitForQueued: true } : {}) },
+      ),
       remainingMs,
       "swarm child run",
       { signal },

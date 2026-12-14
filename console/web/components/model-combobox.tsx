@@ -65,7 +65,12 @@ export function ModelCombobox({ value, onChange, models: given, defaultOption, i
   "aria-invalid"?: boolean;
 }) {
   const loaded = useApi<Model[]>(given ? undefined : "/v2/models");
-  const models = given ?? loaded.data;
+  // Keep the name selected by the user, including aliases that can change targets.
+  const catalog = given ?? loaded.data;
+  const models = useMemo(() => catalog?.flatMap(model => [
+    model,
+    ...(model.aliases ?? []).map(id => ({ ...model, id, modelId: id })),
+  ]), [catalog]);
   const [query, setQuery] = useState("");
 
   const groups = useMemo<ModelGroup[]>(() => {

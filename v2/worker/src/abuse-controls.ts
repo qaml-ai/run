@@ -102,6 +102,17 @@ export interface AbuseControlsOptions {
   quotaDayShiftMs?: number;
 }
 
+/** Keep the decision values until the outer transaction has rolled back. */
+export class QuotaRefusal extends ApiError {
+  readonly limitValue: number;
+  readonly observedValue: number;
+  constructor(code: string, message: string, limitValue: number, observedValue: number) {
+    super(429, code, message);
+    this.limitValue = limitValue;
+    this.observedValue = observedValue;
+  }
+}
+
 /** Synchronous SQL decisions keep admissions atomic across every Worker isolate. */
 export class TenantAbuseControls {
   private storage:DurableObjectStorage;
@@ -309,7 +320,8 @@ export class TenantAbuseControls {
       if(!status.eligible) return;
       if(this.storage.sql.exec("SELECT 1 FROM abuse_runs WHERE id=?",id).toArray().length) return;
       const {day}=this.quotaDay(now);
-      if(this.dailyUsage(day).runs >= status.quotas.runsPerDay) throw new ApiError(429,"new_tenant_run_quota",`New-account daily run quota reached (${status.quotas.runsPerDay}). Purchase credits or contact support.`);
+      const runs=this.dailyUsage(day).runs;
+      if(runs >= status.quotas.runsPerDay) throw new QuotaRefusal("new_tenant_run_quota",`New-account daily run quota reached (${status.quotas.runsPerDay}). Purchase credits or contact support.`, status.quotas.runsPerDay, runs);
       this.storage.sql.exec("DELETE FROM abuse_runs WHERE day<?",this.quotaDay(now-8*DAY_MS).day);
       this.storage.sql.exec("INSERT INTO abuse_runs(id,day) VALUES(?,?)",id,day);
       this.storage.sql.exec("INSERT INTO abuse_daily(day,runs) VALUES(?,1) ON CONFLICT(day) DO UPDATE SET runs=runs+1",day);
@@ -329,7 +341,7 @@ export class TenantAbuseControls {
         const old=this.storage.sql.exec<{bytes:number}>("SELECT MAX(bytes) bytes FROM (SELECT bytes FROM abuse_storage WHERE key=? UNION ALL SELECT bytes FROM abuse_storage_writes WHERE key=?)",key,key).one().bytes??0;
         total+=Math.max(bytes-old,0);
       }
-      if(total>status.quotas.r2Bytes) throw new ApiError(429,"new_tenant_storage_quota",`New-account storage quota reached (${status.quotas.r2Bytes} bytes). Purchase credits or contact support.`);
+      if(total>status.quotas.r2Bytes) throw new QuotaRefusal("new_tenant_storage_quota",`New-account storage quota reached (${status.quotas.r2Bytes} bytes). Purchase credits or contact support.`, status.quotas.r2Bytes, total);
       for(const [key,bytes] of unique) {
         this.storage.sql.exec("INSERT INTO abuse_storage(key,bytes) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET bytes=MAX(bytes,excluded.bytes)",key,bytes);
         this.advanceStorageRevision(key);
@@ -358,7 +370,8 @@ export class TenantAbuseControls {
       // An admitted immutable object may finish uploading after suspension.
       if(bytes>old) {
         this.assertAdmission(status);
-        if(this.storageBytes()+Math.max(bytes-old,0)>status.quotas.r2Bytes) throw new ApiError(429,"new_tenant_storage_quota",`New-account storage quota reached (${status.quotas.r2Bytes} bytes). Purchase credits or contact support.`);
+        const total=this.storageBytes()+Math.max(bytes-old,0);
+        if(total>status.quotas.r2Bytes) throw new QuotaRefusal("new_tenant_storage_quota",`New-account storage quota reached (${status.quotas.r2Bytes} bytes). Purchase credits or contact support.`, status.quotas.r2Bytes, total);
       }
       const token=crypto.randomUUID();
       this.storage.sql.exec("INSERT INTO abuse_storage_writes(token,key,bytes,expires_at) VALUES(?,?,?,?)",token,key,bytes,now+3_600_000);
@@ -474,7 +487,7 @@ export class TenantAbuseControls {
         const reserved=this.storage.sql.exec<{ms:number}>("SELECT COALESCE(SUM(MAX(MAX(reserved_until,?)-accounted_at,0)),0) ms FROM abuse_vms WHERE id<>?",now,id).one().ms;
         const unconfirmed=existing?Math.max(0,now-existing.accounted_at):0;
         const available=status.quotas.vmMinutesPerDay*60_000-vmMs-reserved-unconfirmed;
-        if(available<=0) throw new ApiError(429,"new_tenant_vm_quota",`New-account daily VM quota reached or reserved (${status.quotas.vmMinutesPerDay} minutes). Purchase credits or contact support.`);
+        if(available<=0) throw new QuotaRefusal("new_tenant_vm_quota",`New-account daily VM quota reached or reserved (${status.quotas.vmMinutesPerDay} minutes). Purchase credits or contact support.`, status.quotas.vmMinutesPerDay, Math.ceil((vmMs+reserved+unconfirmed)/60_000));
         deadline=now+Math.min(60_000,available);
       }
       this.storage.sql.exec("INSERT INTO abuse_vms(id,lineage,accounted_at,reserved_until) VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET reserved_until=excluded.reserved_until",id,lineage,now,status.eligible?deadline:0);

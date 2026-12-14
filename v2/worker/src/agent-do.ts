@@ -71,7 +71,7 @@ export class AgentDO extends DurableObject<Env> {
   /** Set for good once a deletion begins: the marker is persisted (`agent_deletion`), so it survives eviction. */
   private destroying = AgentDO.deletionMarked(this.ctx.storage.sql);
   private storageGeneration = 0;
-  private runWaiters = new Map<string, Array<(rec: RunRecord) => void>>();
+  private runWaiters = new Map<string, Array<{ resolve: (rec: RunRecord) => void; reject: (err: unknown) => void }>>();
   private lastDreamedSeq = 0;
   private lastIdleCompactedSeq = 0;
   private lastEventSeq = 0;

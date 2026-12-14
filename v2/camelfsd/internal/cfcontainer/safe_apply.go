@@ -30,18 +30,63 @@ func openWorkspaceWriter(dir string, uid, gid int) (*workspaceWriter, error) {
 
 func (w *workspaceWriter) close() { _ = unix.Close(w.root) }
 
+var ErrInvalidWorkspacePath = errors.New("invalid workspace path")
+
+// ApplyOpsToDir applies live operations beneath a directory without following tenant symlinks.
+func ApplyOpsToDir(dir string, owner FileOwner, ops []LiveOp) error {
+	writer, err := openWorkspaceWriter(dir, int(owner.UID), int(owner.GID))
+	if err != nil {
+		return err
+	}
+	defer writer.close()
+	for _, op := range ops {
+		switch op.Kind {
+		case "put", "delete", "move":
+		default:
+			return fmt.Errorf("unknown operation kind %q", op.Kind)
+		}
+		clean, err := applyPath(op.Path)
+		if err != nil {
+			return err
+		}
+		switch op.Kind {
+		case "put":
+			perm := op.Mode & 0o777
+			if perm == 0 {
+				perm = 0o644
+			}
+			err = writer.put(clean, op.Data, perm)
+		case "delete":
+			err = writer.remove(clean)
+		case "move":
+			from, pathErr := applyPath(op.From)
+			if pathErr != nil {
+				return pathErr
+			}
+			if from == clean {
+				continue
+			}
+			err = writer.move(from, clean)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func applyPath(raw string) (string, error) {
 	if raw == "" || path.IsAbs(raw) || strings.ContainsRune(raw, '\x00') {
-		return "", fmt.Errorf("invalid workspace path")
+		return "", ErrInvalidWorkspacePath
 	}
 	for _, part := range strings.Split(raw, "/") {
 		if part == ".." {
-			return "", fmt.Errorf("invalid workspace path")
+			return "", ErrInvalidWorkspacePath
 		}
 	}
 	clean := path.Clean(raw)
 	if clean == "." {
-		return "", fmt.Errorf("invalid workspace path")
+		return "", ErrInvalidWorkspacePath
 	}
 	return clean, nil
 }

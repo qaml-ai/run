@@ -338,6 +338,18 @@ export function ensureSql(t: Tenant): void {
       lineage TEXT PRIMARY KEY, repo_id TEXT NOT NULL, agent_id TEXT NOT NULL, created_at INTEGER NOT NULL
     )`);
   ensureColumns(sql, "repo_lineage_deletions", [["swarm_id", "TEXT"]]);
+  sql.exec(`CREATE TABLE IF NOT EXISTS runs_index (
+    run_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, agent_key TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL, started_at INTEGER NOT NULL, ended_at INTEGER, duration_ms INTEGER,
+    model TEXT NOT NULL DEFAULT '', definition_slug TEXT NOT NULL DEFAULT '', config_hash TEXT NOT NULL DEFAULT '',
+    billing_mode TEXT NOT NULL DEFAULT '', error_code TEXT, provider_error TEXT, cost_usd REAL NOT NULL DEFAULT 0,
+    input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_read_tokens INTEGER NOT NULL DEFAULT 0, cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+    vm_ms INTEGER NOT NULL DEFAULT 0, agent_ms INTEGER NOT NULL DEFAULT 0, first_token_ms INTEGER, first_tool_ms INTEGER,
+    tool_call_count INTEGER NOT NULL DEFAULT 0, tool_error_count INTEGER NOT NULL DEFAULT 0,
+    files_changed_count INTEGER NOT NULL DEFAULT 0, last_seq INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL
+  ) WITHOUT ROWID`);
+  sql.exec("CREATE INDEX IF NOT EXISTS idx_runs_index_started ON runs_index (started_at DESC, run_id DESC)");
   ensureColumns(sql, "agents_index", [
     ["model_revision", "INTEGER NOT NULL DEFAULT 0"],
     ["key_scope", "TEXT"],
@@ -431,6 +443,17 @@ export function ensureSql(t: Tenant): void {
       CREATE INDEX IF NOT EXISTS idx_tenant_webhook_deliveries_due ON tenant_webhook_deliveries(next_attempt_at);
     `);
   ensureOpsAggregates(t);
+  sql.exec(`CREATE TABLE IF NOT EXISTS admission_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, kind TEXT NOT NULL,
+    error_code TEXT, agent_id TEXT, run_id TEXT, limit_value INTEGER, observed_value INTEGER,
+    wait_ms INTEGER, origin TEXT NOT NULL DEFAULT 'api', detail TEXT,
+    entry_kind TEXT, queue_position INTEGER, retry_after_ms INTEGER
+  );
+  CREATE INDEX IF NOT EXISTS idx_admission_events_at ON admission_events (at DESC, id DESC);
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_admission_expired_run ON admission_events(run_id) WHERE kind = 'queue_expired';`);
+  ensureColumns(sql, "admission_events", [
+    ["entry_kind", "TEXT"], ["queue_position", "INTEGER"], ["retry_after_ms", "INTEGER"],
+  ]);
   ensureAdmissionQueueSchema(sql);
   t.schemaReady = true;
   if (t.runningJobs.size === 0 && typeof t.ctx.storage.getAlarm === "function") {

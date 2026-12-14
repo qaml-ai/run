@@ -364,6 +364,7 @@ describe("workflow step models: unit", () => {
       },
       Date.now(),
       {
+        "deepseek/deepseek-v4.1-flash-1214": "priced",
         "openai/gpt-5": "priced",
         "acme/live-fast": "priced",
       },
@@ -410,6 +411,10 @@ describe("workflow step models: unit", () => {
     };
 
     const platformCtx = mkCtx({});
+    assert.deepEqual(await checkWorkflowModel("camelrun/deepseek-flash", platformCtx), {
+      ok: true,
+      model: "openrouter/deepseek/deepseek-v4.1-flash-1214",
+    });
     for (const suffix of ["nitro", "floor", "online", "exacto"] as const) {
       assert.deepEqual(await checkWorkflowModel(`openrouter/openai/gpt-5:${suffix}`, platformCtx), {
         ok: true,

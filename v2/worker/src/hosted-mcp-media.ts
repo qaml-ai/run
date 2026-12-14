@@ -9,11 +9,13 @@
  */
 import type { RegisterFn, Signal, ToolAnn } from "./lib/hosted-tool.ts";
 import { z } from "zod";
+import { pickDefined } from "./lib/pick-defined.ts";
 import { assertTenantScope } from "./auth.ts";
 import { DECISION_MODELS_DOC } from "./decision-docs.ts";
 import { runDecisionClassifier, type DecisionEndpointRequest } from "./decisions.ts";
 import { getPreset, PRESETS } from "./lib/coding-task.ts";
 import { EGRESS_DEADLINES, withDeadline } from "./lib/egress.ts";
+import { normalizeRunLimitsConfig } from "./lib/run-limits.ts";
 import { lazy } from "./lib/lazy.ts";
 import { apiError } from "./lib/reliable.ts";
 import { translateDockerfileRequest } from "./lib/sandbox-dockerfile-api.ts";
@@ -45,11 +47,17 @@ import { boundMediaJsonReply, MAX_MEDIA_REPLY_BYTES } from "./lib/media-mcp-repl
 
 export { boundMediaJsonReply, MAX_MEDIA_REPLY_BYTES };
 
-function pickDefined<T extends Record<string, unknown>>(obj: T): { [K in keyof T]?: Exclude<T[K], undefined> } {
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(obj)) if (v !== undefined) out[k] = v;
-  return out as { [K in keyof T]?: Exclude<T[K], undefined> };
-}
+const optionalCap = z.number().min(0).nullable().optional();
+export const runLimitFields = {
+  spendLimitUsd: optionalCap,
+  maxCostUsd: optionalCap,
+  maxOutputTokens: optionalCap,
+  maxTurnOutputTokens: optionalCap,
+  streamIdleTimeoutSeconds: optionalCap,
+  maxTurnDurationSeconds: optionalCap,
+  maxIdenticalToolCalls: optionalCap,
+  runLimits: z.unknown().optional().describe("Run overrides; null fields disable limits"),
+};
 
 const READ_ANN: ToolAnn = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
 const READ_OPEN_ANN: ToolAnn = { readOnlyHint: true, destructiveHint: false, openWorldHint: true };
@@ -94,15 +102,15 @@ const mediaToolSchemas = lazy(() => {
 
   return {
     voiceCallsRead: z.object({
-      action: z.enum(["list", "get"]).describe("Operation"),
+      action: z.enum(["list", "get"]),
       id: z.string().min(1).optional().describe("Voice call ID (vc_...) for get"),
       state: z.enum(["live", "ended"]).optional().describe("Filter for list"),
-      limit: z.number().int().min(1).max(100).optional().describe("Max calls for list (1-100, default 25)"),
-      cursor: z.string().optional().describe("Pagination cursor from previous list"),
+      limit: z.number().int().min(1).max(100).optional().describe("Max calls for list (default 25)"),
+      cursor: z.string().optional().describe("Previous nextCursor"),
     }),
     voiceCallsWrite: z.object({
-      action: z.enum(["create", "update", "end", "transcript"]).describe("Operation"),
-      id: z.string().min(1).optional().describe("Voice call ID (vc_...) for update, end, or transcript"),
+      action: z.enum(["create", "update", "end", "transcript"]),
+      id: z.string().min(1).optional().describe("Call ID (vc_...) except on create"),
       agent: z.string().min(1).optional().describe("Agent key or ID (agt_...) for create"),
       provider: z.enum(["openai", "elevenlabs"]).optional().describe("Voice provider for create"),
       subject: z.string().min(1).optional().describe("Caller/user identifier for create (required)"),
@@ -113,13 +121,13 @@ const mediaToolSchemas = lazy(() => {
       sdp: z.string().optional().describe("WebRTC SDP offer for create with provider=openai"),
       maxMinutes: z.number().int().min(1).max(720).optional().describe("Max duration minutes for create"),
       spendLimitUsd: z.number().min(0).optional().describe("Spend cap in USD for create"),
-      keyScope: z.string().optional().describe("Optional BYOK key scope for create"),
+      keyScope: z.string().optional().describe("BYOK key scope for create"),
       bucket: z.string().optional().describe("Usage bucket for create"),
       context: z.record(z.string(), z.unknown()).optional().describe("Context for agent asks on create"),
       interruptResponse: z.boolean().optional().describe("Interrupt active speech on barge-in (create)"),
       speakers: z.record(z.string(), z.string()).optional().describe("Speaker ID -> display name map (create/update)"),
       metadata: z.record(z.string(), z.unknown()).optional().describe("Custom call metadata <= 4 KB (create/update)"),
-      reason: z.string().optional().describe("End reason for end"),
+      reason: z.string().optional(),
       confirm: z.boolean().optional().describe("Must be true for end"),
       speaker: z.string().optional().describe("Speaker ID for transcript"),
       text: z.string().optional().describe("Utterance text for transcript"),
@@ -128,82 +136,82 @@ const mediaToolSchemas = lazy(() => {
       endedAt: z.number().min(0).optional().describe("Utterance end epoch ms for transcript"),
     }),
     mediaRead: z.object({
-      action: z.enum(["get_media", "search_voices", "moderate_image"]).describe("Operation"),
+      action: z.enum(["get_media", "search_voices", "moderate_image"]),
       id: z.string().min(1).optional().describe("Media ID (img_... or tts_...) for get_media or moderate_image"),
       mediaId: z.string().min(1).optional().describe("Alias for id"),
-      provider: z.enum(["elevenlabs", "openai", "grok", "gemini"]).optional().describe("Voice provider for search_voices"),
-      q: z.string().optional().describe("Search query for search_voices"),
-      category: z.string().optional().describe("ElevenLabs category for search_voices"),
-      limit: z.number().int().min(1).max(50).optional().describe("Max voices for search_voices (1-50, default 10)"),
-      cursor: z.string().optional().describe("Pagination cursor for search_voices"),
+      provider: z.enum(["elevenlabs", "openai", "grok", "gemini"]).optional().describe("Voice provider"),
+      q: z.string().optional().describe("Search query"),
+      category: z.string().optional().describe("ElevenLabs category"),
+      limit: z.number().int().min(1).max(50).optional().describe("Max voices (default 10)"),
+      cursor: z.string().optional().describe("Pagination cursor"),
       data: z.string().optional().describe("Base64 PNG/JPEG bytes for moderate_image (alternative to mediaId)"),
       contentType: z.string().optional().describe("MIME type (image/png or image/jpeg) for moderate_image"),
     }),
     mediaWrite: z.object({
-      action: z.enum(["transcribe", "speech", "generate_image", "upload_media", "render_svg", "delete_media"]).describe("Operation"),
+      action: z.enum(["transcribe", "speech", "generate_image", "upload_media", "render_svg", "delete_media"]),
       id: z.string().min(1).optional().describe("Media ID (img_... or tts_...) for delete_media or transcribe"),
       mediaId: z.string().min(1).optional().describe("Alias for id"),
       audioBase64: z.string().optional().describe("Base64 audio for transcribe (or pass mediaId tts_...)"),
-      filename: z.string().optional().describe("Audio filename hint for transcribe"),
+      filename: z.string().optional().describe("Audio filename hint"),
       contentType: z.string().optional().describe("MIME type for transcribe or upload_media"),
-      model: z.string().optional().describe("Model ID for transcribe, speech, or generate_image"),
+      model: z.string().optional().describe("Transcription, speech or image model ID"),
       language: z.string().optional().describe("Language code for transcribe"),
-      prompt: z.string().optional().describe("Prompt for generate_image or transcription hint"),
+      prompt: z.string().optional().describe("Prompt or transcription hint"),
       text: z.string().optional().describe("Text for speech or hint for transcribe"),
       input: z.string().optional().describe("Text for speech"),
       voice: z.string().optional().describe("Voice ID/name for speech (default alloy)"),
-      format: z.enum(["mp3", "wav", "pcm", "png"]).optional().describe("Output format: mp3|wav|pcm for speech, png for render_svg"),
-      size: z.string().optional().describe("Image size for generate_image (default 1024x1024)"),
-      quality: z.string().optional().describe("Image quality for generate_image"),
-      background: z.string().optional().describe("Background mode for generate_image"),
-      images: z.array(refImageSchema).max(4).optional().describe("Reference images for generate_image edits"),
+      format: z.enum(["mp3", "wav", "pcm", "png"]).optional().describe("Speech: mp3|wav|pcm. SVG: png"),
+      size: z.string().optional().describe("Image size (default 1024x1024)"),
+      quality: z.string().optional().describe("Image quality"),
+      background: z.string().optional().describe("Background mode"),
+      images: z.array(refImageSchema).max(4).optional().describe("Reference images for edits"),
       data: z.string().optional().describe("Base64 image bytes for upload_media"),
-      svg: z.string().optional().describe("SVG markup for render_svg"),
+      svg: z.string().optional().describe("SVG markup"),
       files: z.record(
         z.string(),
         z.union([z.string(), z.strictObject({ data: z.string() })]),
-      ).optional().describe("Referenced images for render_svg (media ID or { data })"),
+      ).optional().describe("Referenced images (media ID or { data })"),
       confirm: z.boolean().optional().describe("Must be true for delete_media"),
     }),
     utilitiesRead: z.object({
-      action: z.enum(["list_presets", "get_preset", "translate_dockerfile"]).describe("Operation"),
+      action: z.enum(["list_presets", "get_preset", "translate_dockerfile"]),
       slug: z.string().min(1).optional().describe("Preset slug (e.g. camelrun/coder) for get_preset"),
       scope: z.string().min(1).optional().describe("Preset scope (e.g. camelrun) for get_preset"),
       name: z.string().min(1).optional().describe("Preset name (e.g. coder) for get_preset"),
       detail: z.boolean().optional().describe("Include full instructions/outputSchema in list_presets"),
       limit: z.number().int().min(1).max(100).optional().describe("Page size for list_presets (default 25)"),
       cursor: z.string().optional().describe("Pagination cursor for list_presets"),
-      dockerfile: z.string().optional().describe("Dockerfile text for translate_dockerfile"),
-      buildContext: z.record(z.string(), z.string()).optional().describe("Relative file path -> UTF-8 text map for translate_dockerfile"),
-      layout: z.record(z.string(), z.unknown()).optional().describe("Optional sandbox layout for translate_dockerfile"),
+      dockerfile: z.string().optional().describe("Dockerfile text"),
+      buildContext: z.record(z.string(), z.string()).optional().describe("Relative file path -> UTF-8 text map"),
+      layout: z.record(z.string(), z.unknown()).optional().describe("Sandbox layout"),
     }),
     utilitiesRun: z.object({
-      action: z.enum(["run_stateless", "classify_decision"]).describe("Operation"),
-      input: z.string().optional().describe("Prompt/input string (run_stateless or legacy classify_decision)"),
+      action: z.enum(["run_stateless", "classify_decision"]),
+      input: z.string().optional().describe("Run prompt or legacy decision input"),
       model: z.string().optional().describe("Model ID. For classify_decision: " + DECISION_MODELS_DOC),
-      instructions: z.string().optional().describe("System prompt (run_stateless) or classification instructions (legacy classify_decision)"),
-      language: z.string().nullable().optional().describe("BCP-47 reply language for run_stateless"),
+      instructions: z.string().optional().describe("System prompt or legacy decision instructions"),
+      language: z.string().nullable().optional().describe("BCP-47 reply language"),
       images: z.array(z.strictObject({
         mediaType: z.string().min(1),
         data: z.string().min(1),
-      })).max(8).optional().describe("Base64 image attachments for run_stateless"),
-      outputSchema: z.record(z.string(), z.unknown()).optional().describe("JSON Schema for structured output (run_stateless)"),
-      tools: z.array(statelessToolSchema).optional().describe("Custom webhook tools without secret headers (run_stateless)"),
-      maxSteps: z.number().int().min(1).max(100).optional().describe("Max tool-call steps for run_stateless"),
-      spendLimitUsd: z.number().min(0).optional().describe("Run spend cap in USD for run_stateless"),
-      admission: z.string().optional().describe("Only 'reject' supported for run_stateless"),
-      choices: z.array(z.string()).optional().describe("Legacy choice labels for classify_decision"),
-      state: z.union([z.string(), z.record(z.string(), z.unknown()), z.array(z.unknown())]).optional().describe("Structured state for classify_decision"),
-      questions: z.record(z.string(), decisionQuestionSchema).optional().describe("Structured noul/choice/score questions for classify_decision"),
-      items: z.array(decisionItemSchema).max(100).optional().describe("Batch items for classify_decision"),
-      fallbackModels: z.array(z.string()).max(3).optional().describe("Fallback model IDs for classify_decision"),
-      keyScope: z.string().optional().describe("Optional BYOK key scope for classify_decision"),
-      context: z.unknown().optional().describe("Usage context for classify_decision"),
-      subject: z.string().optional().describe("Usage subject for classify_decision"),
-      actor: z.string().optional().describe("Usage actor for classify_decision"),
-      bucket: z.string().optional().describe("Usage bucket for classify_decision"),
-      maxUsd: z.number().min(0).optional().describe("Spend cap in USD for classify_decision"),
-      dataCollection: z.string().optional().describe("OpenRouter dataCollection policy for classify_decision"),
+      })).max(8).optional().describe("Base64 image attachments"),
+      outputSchema: z.record(z.string(), z.unknown()).optional().describe("JSON Schema for structured output"),
+      tools: z.array(statelessToolSchema).optional().describe("Custom webhook tools without secret headers"),
+      maxSteps: z.number().int().min(1).max(100).optional().describe("Max tool-call steps"),
+      ...runLimitFields,
+      admission: z.string().optional().describe("Queue when rate/concurrency limited ('queue', default) or fail immediately ('reject')"),
+      choices: z.array(z.string()).optional().describe("Legacy choice labels (decision)"),
+      state: z.union([z.string(), z.record(z.string(), z.unknown()), z.array(z.unknown())]).optional().describe("Structured state (decision)"),
+      questions: z.record(z.string(), decisionQuestionSchema).optional().describe("Structured noul/choice/score questions (decision)"),
+      items: z.array(decisionItemSchema).max(100).optional().describe("Batch items (decision)"),
+      fallbackModels: z.array(z.string()).max(3).optional().describe("Fallback model IDs (decision)"),
+      keyScope: z.string().optional().describe("BYOK key scope (decision)"),
+      context: z.unknown().optional().describe("Usage context (decision)"),
+      subject: z.string().optional().describe("Usage subject (decision)"),
+      actor: z.string().optional().describe("Usage actor (decision)"),
+      bucket: z.string().optional().describe("Usage bucket (decision)"),
+      maxUsd: z.number().min(0).optional().describe("Spend cap in USD (decision)"),
+      dataCollection: z.string().optional().describe("OpenRouter dataCollection policy (decision)"),
     }),
   };
 });
@@ -558,9 +566,10 @@ export function registerMediaTools(d: MediaToolDeps): void {
           outputSchema: args.outputSchema,
           tools: args.tools,
           maxSteps: args.maxSteps,
-          spendLimitUsd: args.spendLimitUsd,
+          ...pickDefined(args, Object.keys(runLimitFields)),
+          runLimits: normalizeRunLimitsConfig(args.runLimits, { allowZeroCost: true }),
           admission: args.admission,
-        }), extra.signal);
+        }), extra.signal, (p) => ctx.waitUntil(p), "mcp");
         return boundMediaJsonReply({ action: "run_stateless", ...out });
       }
       const req = pickDefined({

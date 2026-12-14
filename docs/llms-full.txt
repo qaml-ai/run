@@ -368,18 +368,21 @@ Standard error envelope:
   starter credit's model while the account has only starter credit, else the platform default. `accountDefaultModel`
   is the account default as set (`null` when none), `platformDefaultModel` the platform's.
 - `GET /v2/settings` (scope `tenant:read`) / `PATCH /v2/settings` (full access): account settings, OAuth refused as on
-  `/v2/me`. Today: the account default model (V2-L15) and Get started's state (V2-L20).
+  `/v2/me`. Includes the account default model (V2-L15) and setup state (V2-L20).
   ```json
   { "defaultModel": "anthropic/claude-sonnet-5-5", "platformDefaultModel": "azure/gpt-6-luna",
     "effectiveDefaultModel": "anthropic/claude-sonnet-5-5", "defaultModelAvailable": true,
     "agents": { "followDefault": 12, "ownModel": 430, "ownModelInKeySet": 3 },
     "setup": "done", "firstApiKeyRunAt": 1796310245000 }
   ```
+  `GET /v2/settings` includes `runLimits` when set. `PATCH /v2/settings` accepts just
+  `{"runLimits":{"maxCostUsd":2,"maxOutputTokens":20000}}`. This replaces the account's run defaults.
+  Send `{"runLimits":null}` to clear them or omit `runLimits` to keep them.
   `defaultModel: null` follows the platform default, or, while the account has only starter credit, the model that
   credit pays for (`starterCreditModel` is set then). `agents` counts every agent of the account: those that follow
   the default, those with a model of their own, and how many of those use a model key set. `PATCH` takes `{ "defaultModel": "<model id>" | null }`; a field
   left out is unchanged. The id must be in `GET /v2/models` and available to the account itself (a key in a model key
-  set does not count); `camelrun/fast` and `camelrun/strong` work, `camelrun/default` does not (use `null`). Errors:
+  set does not count); `camelrun/fast`, `camelrun/strong` and `camelrun/deepseek-flash` work, `camelrun/default` does not (use `null`). Errors:
   `400 invalid_request`, `400 model_not_found`, `400 model_unavailable` (with `unavailableReason`, as in
   `GET /v2/models`), `400 model_retired` (a model its provider retired; `replacement` names the model to use, which is
   never used for you), `503 settings_unavailable` while the account's runtime is still updating after a deploy. When the
@@ -517,9 +520,11 @@ Tenant-scoped progressive-disclosure skills stored in `TenantDO` SQLite. Slugs f
 ### Durable Keyed Agents (`/v2/agents`)
 Any `openrouter/<id>` model can be named, including ids not in `GET /v2/models` (OpenRouter entries in `GET /v2/models`
 and `list_models` show `cost: null`, `pricingNote: "At cost via OpenRouter"`, and `pricingUrl: "https://openrouter.ai/models"`).
-Platform-credit runs bill the cost OpenRouter reports for the call (`costSource: "openrouter"`), else `/api/v1/generation`
-lookup or tokens at OpenRouter's live price table (cached 6h / refreshed on cron, stale/static fallback if unreachable;
-`costSource: "estimate"`). With no known price the run fails with `400 model_price_unknown`; BYOK runs are unaffected.
+Use `camelrun/deepseek-flash` for `openrouter/deepseek/deepseek-v4.1-flash-1214` (text and image input, 1,048,576
+context, 393,216 max output, optional reasoning). Search `aliases` with `?q=deepseek-flash` or `list_models({query:"deepseek-flash"})`.
+Platform-credit runs bill OpenRouter's reported cost (`costSource: "openrouter"`), using the generation record
+when the response omits cost. Estimates use live rates, including UTC price windows.
+[OpenRouter pricing](https://openrouter.ai/deepseek/deepseek-v4.1-flash-1214) can vary by time of day.
 
 - `PUT /v2/agents/:key` (`upsert`):
   ```json
@@ -535,6 +540,7 @@ lookup or tokens at OpenRouter's live price table (cached 6h / refreshed on cron
     "repoId": "optional-repo-id",
     "branch": "refs/heads/main",
     "spendLimitUsd": 10,
+    "runLimits": { "maxCostUsd": 2 },
     "idleTtlSeconds": 86400,
     "dreaming": { "enabled": false, "idleSeconds": 3600 }
   }
@@ -640,7 +646,35 @@ lookup or tokens at OpenRouter's live price table (cached 6h / refreshed on cron
   browser sessions: sealed in the agent for the run, applied to their origin only, removed from every session
   (cookies included) when the run ends, and never logged or returned. Not with `whileRunning: "steer"`, and not on
   `POST /v2/runs` (400).
-  The optional `spendLimitUsd` stops a run when metered usage reaches the limit. Charges from a model response or VM command that crosses the limit still count. A limit of zero stops the run before calling the model. A request that supplies a limit must use `whileRunning: "queue"`. Steering an active run keeps its existing limit.
+  **Run limits.** Set `runLimits` on a definition or with `PUT /v2/agents/:key` for the agent's own runs.
+  The object replaces the saved overrides. Send `runLimits: null` to clear them. The agent's separate
+  `spendLimitUsd` applies to helper agents.
+
+  Both `POST /v2/agents/:idOrKey/runs` and stateless `POST /v2/runs` accept `runLimits` or any of its
+  fields at the top level. Each field uses the first value supplied in this order — flat run override,
+  nested run override, agent (if any), account, platform. For example, `{"prompt":"Summarize","maxOutputTokens":500}`
+  changes only the output budget. An agent's `RunRecord.runLimits` shows the overrides while queued and the
+  resolved limits once started. Use `whileRunning: "queue"` for overrides. Steering keeps the active limits.
+
+  Platform defaults and accepted values
+
+  | Field | Default | Range |
+  | --- | --- | --- |
+  | `maxCostUsd` | `null` | Positive USD, or zero on one run to stop before the model call |
+  | `maxOutputTokens` | `null` (unlimited) | 1–10000000 across all turns |
+  | `maxTurnOutputTokens` | `null` | 1–10000000 per model turn |
+  | `streamIdleTimeoutSeconds` | 300 | 1–3600 seconds without provider stream activity |
+  | `maxTurnDurationSeconds` | 600 | 1–7200 seconds per model stream |
+  | `maxIdenticalToolCalls` | 4 | 2–100 consecutive identical tool rounds |
+
+  All fields except cost take integers. A field set to `null` disables its inherited limit. Model ceilings
+  and account funding still apply. On a run, `spendLimitUsd` aliases flat `maxCostUsd` and both must agree
+  if supplied together. Use `spendLimitUsd: null` or `maxCostUsd: null` to opt out of the cost cap.
+
+  A stream can stop mid-response with `spend_limit_exceeded` (cost), `output_limit_exceeded` (run or turn
+  tokens), `model_stream_stalled` (idle or duration) or `runaway_output` (repetition or model ceiling).
+  Repeated identical or alternating tool rounds stop with `tool_loop_detected`. Usage through interruption
+  is billable, including work that crossed a cap. Missing provider token counts are estimated.
 
   **Structured output and the output grader.** With an `outputSchema`, the model is asked for JSON of that shape and the run's `output` is the parsed answer. The final answer is also graded deterministically: it must parse as JSON (one fenced block is accepted) and validate against the JSON Schema. If it does not, the validation errors are sent back to the model as a new user message in the same run and it answers again, at most `outputSchemaRetries` times (default 0, so retries are opt-in; maximum 5). A user message queued meanwhile wins over the retry. Each retry is a normal model call: it is billed, counts toward agent time and `spendLimitUsd`, and `maxSteps` is counted per attempt. An answer that is still invalid after the last retry stands as the run's `text`/`output`, and the run still ends `completed`; read `outputGrade` to tell:
   ```json
@@ -718,7 +752,9 @@ lookup or tokens at OpenRouter's live price table (cached 6h / refreshed on cron
   Other Workers AI models are `cloudflare/typesafe/jev-1.14.0`, `cloudflare/clef`, `cloudflare/clef-omni` and
   `cloudflare/clef-flash`. All require the AI binding (`503 decision_model_unavailable` without it).
   For OpenRouter, specify `openrouter/typesafe/jev-1.14` or `openrouter/typesafe/jev-1.13` (`typesafe/jev-1.x` for short).
-  Jev uses the OpenRouter key (`missing_provider_key` without one) and reported cost ($0.042 per million input tokens).
+  Jev requires an OpenRouter key (`missing_provider_key` without one). Calls are billed at the reported cost.
+  See [OpenRouter pricing](https://openrouter.ai/typesafe/jev-1.14) for Jev 1.14 and
+  [OpenRouter pricing](https://openrouter.ai/typesafe/jev-1.13) for Jev 1.13.
   Starter-only accounts without a key scope use their starter model when `model` is omitted.
   A question without a usable answer fails with `502 decision_answer_missing`.
   `fallbackModels` (opt-in, up to 3) is tried in order on a host failure; answers carry `model`, `host`,

@@ -1,9 +1,10 @@
 import { builtinAllowed } from "../lib/agent-policy.ts";
 import { approvalListMatches } from "../lib/approval.ts";
-import { binaryHint, CHUNK, VM_HEAP, FETCH_BYTES } from "../../../codemode-sandbox/src/guest.ts";
+import { guestFetch, binaryHint, CHUNK, VM_HEAP, FETCH_BYTES } from "../../../codemode-sandbox/src/guest.ts";
 import type { CodemodeGlobal } from "@earendil-works/pi-durable/codemode";
 import { CamelFsClient, normalizeRepoPath } from "../camelfs.ts";
 import { Buffer } from "node:buffer";
+import { tmpScratch, isTempScratchPath, resolveCamelEnvPath, type TmpScratchEntry } from "./camelfs-env.ts";
 import { writeRepoCommit } from "./write-repo.ts";
 import { readCapped } from "../lib/reliable.ts";
 import { imageHeader } from "../lib/image-header.ts";
@@ -33,8 +34,13 @@ export async function codemodeFetch(url: string, opts: WebOptions, sink?: (chunk
   const signal = withDeadline(opts.timeoutMs ?? EGRESS_DEADLINES.webFetchMs, opts.signal);
   const { response, finalUrl } = await directGet(url, opts, signal);
   const bytes = await readResponseBytesBounded(response, FETCH_BYTES, signal, sink);
-  return { url: finalUrl, status: response.status, statusText: response.statusText,
-    headers: [...response.headers], bytes };
+  const headers = [...response.headers];
+  const { status, statusText } = response;
+  const hint = (status === 403 || status === 429) && opts.scrapeTools?.length
+    ? `HTTP ${status} on raw ${guestFetch}; for web pages use ${opts.scrapeTools.map(t => "tools." + t).join(", ")}.` : undefined;
+  if (hint) headers.push(["x-camelrun-hint", hint]);
+  return { url: finalUrl, status, statusText: hint ? (statusText ? `${statusText} (${hint})` : hint) : statusText,
+    headers, bytes, ...(hint ? { hint } : {}) };
 }
 
 export async function executeWebFetch(
@@ -139,6 +145,9 @@ export async function executeWebhookTool(
 }
 
 export interface CodemodeFsGlobalsOptions {
+  ensureLineage?: () => Promise<{ lineage: string; branch: string }>;
+  tmpEntries?: Map<string, TmpScratchEntry>;
+  hasLiveVmSession?: () => boolean;
   env: Env;
   getConfig: () => AgentConfig;
   ensureAgentRepository: () => Promise<{ repoId: string; lineage: string; branch: string }>;
@@ -147,6 +156,8 @@ export interface CodemodeFsGlobalsOptions {
 }
 
 export function createCodemodeFsGlobals(opts: CodemodeFsGlobalsOptions): CodemodeGlobal[] {
+  const entries = opts.tmpEntries ?? new Map<string, TmpScratchEntry>();
+  const scratch = tmpScratch(entries, opts.ensureLineage ?? opts.ensureAgentRepository, opts.hasLiveVmSession);
   const assertFilesEnabled = (tool: "read" | "write" | "list_files"): AgentConfig => {
     const cfg = opts.getConfig();
     if (!(cfg.builtins ?? []).includes("files")) {
@@ -185,9 +196,20 @@ export function createCodemodeFsGlobals(opts: CodemodeFsGlobalsOptions): Codemod
       async execute(rawArgs) {
         const cfg = assertFilesEnabled("read");
         const tuple = Array.isArray(rawArgs) ? rawArgs : [rawArgs];
-        const filePath = normalizeRepoPath(String(tuple[0] ?? ""));
-        const { lineage, branch } = await opts.ensureAgentRepository();
+        const raw = String(tuple[0] ?? "");
+        const canonical = resolveCamelEnvPath(raw);
         const cfs = new CamelFsClient(opts.env, cfg.tenantId);
+        if (isTempScratchPath(canonical)) {
+          const { bytes } = await scratch.read(cfs, canonical);
+          const header = tuple[1] === "image" && imageHeader(Buffer.from(bytes));
+          if (header) return "data:" + header.mimeType + ";base64," + Buffer.from(bytes).toString("base64");
+          try {
+            if (!bytes.includes(0)) return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+          } catch { /* binary */ }
+          return Buffer.from(bytes).toString("base64");
+        }
+        const filePath = normalizeRepoPath(raw);
+        const { lineage, branch } = await opts.ensureAgentRepository();
         const res = await cfs.read(lineage, { at: branch, path: filePath });
         if (tuple[1] === "image" && res.base64) {
           const header = imageHeader(Buffer.from(res.base64, "base64"));
@@ -202,7 +224,8 @@ export function createCodemodeFsGlobals(opts: CodemodeFsGlobalsOptions): Codemod
       async execute(rawArgs) {
         const cfg = assertFilesEnabled("write");
         const tuple = Array.isArray(rawArgs) ? rawArgs : [rawArgs];
-        const filePath = normalizeRepoPath(String(tuple[0] ?? ""));
+        const raw = String(tuple[0] ?? "");
+        const canonical = resolveCamelEnvPath(raw);
         const value = tuple[1];
         const prefix = value?.id === undefined ? "" : uploads.get(value.id);
         if (prefix === undefined) throw new Error("Upload expired");
@@ -216,6 +239,12 @@ export function createCodemodeFsGlobals(opts: CodemodeFsGlobalsOptions): Codemod
         const data = value instanceof Uint8Array || value instanceof ArrayBuffer
           ? { base64: Buffer.from(new Uint8Array(value)).toString("base64") }
           : typeof value?.base64 === "string" ? { base64: prefix + value.base64 } : { content: String(value ?? "") };
+        if (isTempScratchPath(canonical)) {
+          const bytes = data.base64 !== undefined ? Buffer.from(data.base64, "base64") : new TextEncoder().encode(data.content);
+          await scratch.write(new CamelFsClient(opts.env, cfg.tenantId), canonical, bytes);
+          return { commit: "", tree: "", changed: [canonical], totalBytes: bytes.byteLength };
+        }
+        const filePath = normalizeRepoPath(raw);
         // The lineage refuses it too (every write by this agent is checked there); this names the path first.
         assertWorkspaceWritable(cfg.workspace, { puts: [{ path: filePath }] });
         const { repoId, lineage, branch } = await opts.ensureAgentRepository();
@@ -234,6 +263,11 @@ export function createCodemodeFsGlobals(opts: CodemodeFsGlobalsOptions): Codemod
         const cfg = assertFilesEnabled("list_files");
         const tuple = Array.isArray(rawArgs) ? rawArgs : [rawArgs];
         const dirPath = String(tuple[0] ?? "");
+        const dir = resolveCamelEnvPath(dirPath);
+        if (isTempScratchPath(dir)) {
+          return [...entries].filter(([path]) => path.slice(0, path.lastIndexOf("/")) === dir)
+            .map(([path, entry]) => ({ path, type: entry.kind === "directory" ? "dir" : "file", size: entry.bytes.length }));
+        }
         const { lineage, branch } = await opts.ensureAgentRepository();
         const cfs = new CamelFsClient(opts.env, cfg.tenantId);
         const out = await cfs.ls(lineage, { at: branch, path: dirPath, recursive: false });

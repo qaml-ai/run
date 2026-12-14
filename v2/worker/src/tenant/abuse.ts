@@ -1,10 +1,12 @@
+import { recordAdmissionEventSync } from "./admission-events.ts";
+import type { AdmissionOrigin } from "../admission-events.ts";
 // TenantDO abuse controls: identity, run/storage/VM admission, suspension and the abuse workflows.
 // Moved verbatim from the TenantDO class: each function takes the instance as `t` (see ./context.ts).
 import type { OAuthAccess } from "../teams.ts";
 import type { Tenant } from "./context.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
 import { deliverWebhookMessage } from "../webhooks.ts";
-import { TenantAbuseControls, assertNotManuallySuspended, isSuspensionEnforced, type AbuseIdentity, type AbuseQuotas, type AbuseStatus, type AbuseSuspendResult, type AbuseUnsuspendResult, type AbuseWorkflowRef } from "../abuse-controls.ts";
+import { QuotaRefusal, TenantAbuseControls, assertNotManuallySuspended, isSuspensionEnforced, type AbuseIdentity, type AbuseQuotas, type AbuseStatus, type AbuseSuspendResult, type AbuseUnsuspendResult, type AbuseWorkflowRef } from "../abuse-controls.ts";
 import type { AbuseStopParams, AbuseUnsuspendParams, AbuseVmOutcome, AbuseWorkflowRecord, AbuseWorkflowVm } from "../abuse-workflow-record.ts";
 import { durableTask, durableTaskEngine, durableTaskId, isDurableTaskEngine } from "../lib/durable-task.ts";
 import { recordCriticalSignal } from "../critical-signal.ts";
@@ -157,10 +159,25 @@ export function oauthGrantMayUseCredentials(t: Tenant, accountId: string | null)
   return t.ctx.storage.sql.exec("SELECT 1 FROM team_members WHERE account_id=? AND role='admin'", accountId).toArray().length > 0;
 }
 
-export async function admitAbuseRun(t: Tenant, id: string): Promise<void> { (await ensureAbuseIdentity(t)).admitRun(id); }
+// Only wrap the outermost transaction so a rollback cannot erase the event.
+export function rethrowQuota(t: Tenant, error: unknown, origin?: AdmissionOrigin, runId?: string, agentId?: string): never {
+  if (error instanceof QuotaRefusal) recordAdmissionEventSync(t, { kind: "quota_refused", errorCode: error.code,
+    limitValue: error.limitValue, observedValue: error.observedValue, origin, runId, agentId });
+  throw error;
+}
+
+function withQuotaRecording<T>(t: Tenant, fn: () => T): T {
+  try { return fn(); } catch (error) { return rethrowQuota(t, error); }
+}
+
+export async function admitAbuseRun(t: Tenant, id: string, origin?: AdmissionOrigin, agentId?: string): Promise<void> {
+  try { (await ensureAbuseIdentity(t)).admitRun(id); }
+  catch (error) { rethrowQuota(t, error, origin, id, agentId); }
+}
 
 export async function admitAbuseStorage(t: Tenant, objects: Array<{key:string;bytes:number}>): Promise<void> {
-  (await ensureAbuseIdentity(t)).admitStorage(objects);
+  const controls = await ensureAbuseIdentity(t);
+  withQuotaRecording(t, () => controls.admitStorage(objects));
 }
 
 export async function preserveAbuseStorage(t: Tenant, objects:Array<{key:string;bytes:number}>): Promise<void> {
@@ -169,7 +186,7 @@ export async function preserveAbuseStorage(t: Tenant, objects:Array<{key:string;
 
 export async function beginAbuseStorageWrite(t: Tenant, key:string, bytes:number): Promise<string> {
   const controls=await ensureAbuseIdentity(t);
-  const token=controls.beginStorageWrite(key,bytes);
+  const token=withQuotaRecording(t, () => controls.beginStorageWrite(key,bytes));
   if(token) await scheduleAbuseStorageMaintenance(t, controls);
   return token;
 }
@@ -177,7 +194,7 @@ export async function beginAbuseStorageWrite(t: Tenant, key:string, bytes:number
 export async function beginAbuseStorageWrites(t: Tenant, objects:Array<{key:string;bytes:number}>): Promise<string[]> {
   const controls=await ensureAbuseIdentity(t);
   if(!controls.status().eligible) return [];
-  const tokens=t.ctx.storage.transactionSync(()=>objects.map(object=>controls.beginStorageWrite(object.key,object.bytes)));
+  const tokens=withQuotaRecording(t, () => t.ctx.storage.transactionSync(()=>objects.map(object=>controls.beginStorageWrite(object.key,object.bytes))));
   if(tokens.length) await scheduleAbuseStorageMaintenance(t, controls);
   return tokens;
 }
@@ -234,7 +251,7 @@ export async function resetAbuseUsage(t: Tenant, reason?:string, operator?:strin
  */
 export async function admitAbuseVm(t: Tenant, id: string, lineage: string): Promise<{ vmTimeCounted: boolean }> {
   const controls=await ensureAbuseIdentity(t);
-  const deadline=controls.admitVm(id,lineage);
+  const deadline=withQuotaRecording(t, () => controls.admitVm(id,lineage));
   const status=controls.status();
   const vmTimeCounted=status.eligible || status.anomalyEligible;
   if(deadline!==null) await scheduleJob(t, TENANT_ABUSE_JOB,deadline);
@@ -493,7 +510,7 @@ export async function abuseAlarm(t: Tenant): Promise<number|null> {
       const suspensionEnforced=isSuspensionEnforced(status);
       let stop=suspensionEnforced || (status.eligible && status.usage.vmMinutes>=status.quotas.vmMinutesPerDay);
       if(!stop) {
-        try { controls.admitVm(vm.id,vm.lineage); }
+        try { withQuotaRecording(t, () => controls.admitVm(vm.id,vm.lineage)); }
         catch(error) {
           if(error instanceof ApiError && error.code==="new_tenant_vm_quota") stop=true;
           else throw error;

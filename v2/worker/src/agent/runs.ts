@@ -1,5 +1,8 @@
+import { extractRunLimitsOverride, parseStoredRunLimits } from "../lib/run-limits.ts";
+import { forwardAdmission, type AdmissionOrigin } from "../admission-events.ts";
 // AgentDO runs: rows and records, the run queue and execution, run starts, pending inputs and aborts.
 // Moved verbatim from the AgentDO class: each function takes the instance as `t` (see ./context.ts).
+import { computeConfigHash } from "../lib/config-hash.ts";
 import { normalizeRunVerify, scrubRunVerification, type RunVerification, type RunVerifySpec } from "../lib/run-verify.ts";
 import { redactVerifySpec, restoreVerifySpec } from "../lib/redact.ts";
 import type { Agent } from "./context.ts";
@@ -25,10 +28,10 @@ import { assertByokInfraFunds, platformCreditReserve } from "../tenant/shared.ts
 import { isMockModel } from "../lib/runtime-env.ts";
 import { apiError, withTimeout } from "../lib/reliable.ts";
 import { resolveTenantByokProvider } from "../pi/models.ts";
-import { ApiError, emptyUsage, extractApiError, type AgentConfig, type Env, type PendingInputView, type ProviderCredentials, type RunFile, type RunRecord, type RunStatus, type RunUsage, type StartRunHints, type StartRunInput, type ToolCallSummary } from "../types.ts";
+import { ApiError, emptyUsage, extractApiError, parseAdmissionMode, type AgentConfig, type Env, type PendingInputView, type ProviderCredentials, type RunFile, type RunRecord, type RunStatus, type RunUsage, type StartRunHints, type StartRunInput, type ToolCallSummary } from "../types.ts";
 import { needsHeaderSealing } from "../lib/tool-header-seal.ts";
 import { readWatchableRuns } from "./alarm-sources.ts";
-import { parkWatchCutoff, RUN_STALL_AFTER_MS, isParentWaitSettled } from "./shared.ts";
+import { readAdmissionOrigin, parkWatchCutoff, RUN_STALL_AFTER_MS, isParentWaitSettled } from "./shared.ts";
 import { drainParentNotifications, parentNotificationsExist, parkedWaitsExist, watchRunForParent } from "./delegation.ts";
 import { broadcastEphemeralEvent } from "./events.ts";
 import { registerRunTaskNotify } from "./delivery.ts";
@@ -38,15 +41,17 @@ import { readMemoryMounts } from "./workspace.ts";
 import { deliverWorkflowHostRunSettled } from "./workflows.ts";
 
 const EXPECTED_RUN_FAILURES = new Set([
-  "insufficient_credits", "monthly_cap_exceeded", "run_spend_limit_exceeded", "spend_limit_exceeded", "input_expired",
+  "output_limit_exceeded", "tool_loop_detected", "insufficient_credits", "monthly_cap_exceeded", "run_spend_limit_exceeded", "spend_limit_exceeded", "input_expired",
   "attachment_invalid", "attachment_size", "model_price_unknown", "recovery_crash_loop", "model_retired",
   "admission_queue_timeout",
 ]);
 
 const RUN_RECORD_COLUMNS =
-  "id, actor, idempotency_key, status, batched_into, text, output_json, output_grade_json, outcome_json, verify_json, verification_json, tool_calls_json, files_changed_json, usage_json, error_json, started_at, ended_at, admission_state, queued_at, commit_meta_json";
+  "id, config_hash, actor, idempotency_key, status, batched_into, text, output_json, output_grade_json, outcome_json, verify_json, verification_json, tool_calls_json, files_changed_json, usage_json, error_json, started_at, ended_at, admission_state, queued_at, commit_meta_json, run_limits_json";
 
 type RunRecordRow = {
+  config_hash?: string | null;
+  run_limits_json?: string | null;
   id: string;
   actor: string | null;
   idempotency_key: string | null;
@@ -134,9 +139,10 @@ function emitTerminalRunAnalytics(t: Agent, runId: string, defaultModel?: string
       error_json: string | null;
       tool_call_count: number;
       files_changed_count: number;
+      config_hash: string | null;
       billing_model: string | null;
     }>(
-      `SELECT status, billing_model, started_at, ended_at, usage_json, error_json,
+      `SELECT status, config_hash, billing_model, started_at, ended_at, usage_json, error_json,
                 json_array_length(tool_calls_json) AS tool_call_count,
                 json_array_length(files_changed_json) AS files_changed_count
          FROM runs WHERE id = ?1 AND batched_into IS NULL LIMIT 1`,
@@ -153,6 +159,7 @@ function emitTerminalRunAnalytics(t: Agent, runId: string, defaultModel?: string
       runId,
       status,
       model,
+      configHash: row.config_hash ?? undefined,
       definitionSlug: cfg.definition ?? "",
       billingMode: usage.byok ? "byok" : "platform",
       errorCode: error?.code,
@@ -230,6 +237,8 @@ function materializeRunRecordFromRow(t: Agent, row: RunRecordRow, cfg: AgentConf
 
   return {
     id: row.id,
+    ...(row.config_hash ? { configHash: row.config_hash } : {}),
+    ...(row.run_limits_json ? { runLimits: parseStoredRunLimits(row.run_limits_json) } : {}),
     agentId: cfg.id,
     ...(row.actor ? { actor: row.actor } : {}),
     idempotencyKey: row.idempotency_key,
@@ -281,9 +290,9 @@ export function waitForRunSettlement(t: Agent, runId: string): Promise<RunRecord
   if (isTerminalRunStatus(row.status) || row.status === "input_required") {
     return Promise.resolve(materializeRunRecord(t, runId));
   }
-  return new Promise<RunRecord>((resolve) => {
+  return new Promise<RunRecord>((resolve, reject) => {
     const list = t.runWaiters.get(runId) ?? [];
-    list.push(resolve);
+    list.push({ resolve, reject });
     t.runWaiters.set(runId, list);
   });
 }
@@ -306,9 +315,14 @@ export function notifyRunWaiters(t: Agent, runId: string, record?: RunRecord): v
   if (!waiters || waiters.length === 0) return;
   t.runWaiters.delete(runId);
   const rec = record ?? materializeRunRecord(t, runId);
-  for (const w of waiters) {
-    w(rec);
-  }
+  for (const w of waiters) w.resolve(rec);
+}
+
+function rejectRunWaiters(t: Agent, runId: string, err: unknown): void {
+  const waiters = t.runWaiters.get(runId);
+  if (!waiters) return;
+  t.runWaiters.delete(runId);
+  for (const w of waiters) w.reject(err);
 }
 
 const UNUSED_SLOT_RELEASE_ALARM_FALLBACK_MS = 5_000;
@@ -450,11 +464,13 @@ function insertQueuedRunTx(
     outputSchema: unknown;
     maxSteps: number;
     now: number;
+    runLimitsJson: string | null;
     spendLimitUsd: number | null;
     actor: string | null;
     outputSchemaRetries: number | null;
     keyScope: string | null;
     origin: unknown;
+    admissionOrigin?: AdmissionOrigin;
     outcome: ReturnType<typeof normalizeRunOutcome>;
     sessionBudgetUsd: number | null;
     supersedeInputs: number;
@@ -472,8 +488,8 @@ function insertQueuedRunTx(
   const verifyJson = params.verify ? JSON.stringify(params.verify) : null;
   t.ctx.storage.transactionSync(() => {
     t.ctx.storage.sql.exec(
-      `INSERT INTO runs (id, idempotency_key, status, while_running, prompt, output_schema_json, text, usage_json, max_steps, started_at, spend_limit_usd, actor, output_schema_retries, billing_key_scope, origin_json, outcome_json, session_budget_usd, supersedes_inputs, verify_json, admission_state, queued_at)
-         VALUES (?1, ?2, 'queued', ?3, ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)`,
+      `INSERT INTO runs (id, idempotency_key, status, while_running, prompt, output_schema_json, text, usage_json, max_steps, started_at, spend_limit_usd, actor, output_schema_retries, billing_key_scope, origin_json, outcome_json, session_budget_usd, supersedes_inputs, verify_json, admission_state, queued_at, config_hash, run_limits_json, admission_origin)
+         VALUES (?1, ?2, 'queued', ?3, ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)`,
       params.runId,
       params.idempotencyKey,
       params.whileRunning,
@@ -493,6 +509,9 @@ function insertQueuedRunTx(
       verifyJson,
       params.admissionState,
       params.admissionState ? params.now : null,
+      computeConfigHash(cfg),
+      params.runLimitsJson,
+      params.admissionOrigin ?? "api",
     );
     if (params.channelWatch) {
       if (params.channelWatch.tenantId !== cfg.tenantId) {
@@ -596,13 +615,17 @@ function storePreRunHints(
         runId,
       )
       .toArray().length > 0;
+  const { waitForQueued: _wfq, ...cleanHints } = hints;
   if (queuedBehind && requestsDefaultModel(cfg.model)) {
-    t.preRunHints.set(runId, { runId, preacquiredSlot: hints.preacquiredSlot, refreshSlot: true });
+    t.preRunHints.set(runId, {
+      runId, preacquiredSlot: hints.preacquiredSlot, refreshSlot: true,
+      ...(hints.queueReason !== undefined ? { queueReason: hints.queueReason, queueWaitMs: hints.queueWaitMs } : {}),
+    });
   } else if (queuedBehind) {
-    const { prefetchedBilling: _b, prefetchedBalanceUsd: _bal, ...freshBillingHints } = hints;
+    const { prefetchedBilling: _b, prefetchedBalanceUsd: _bal, ...freshBillingHints } = cleanHints;
     t.preRunHints.set(runId, freshBillingHints);
   } else {
-    t.preRunHints.set(runId, hints);
+    t.preRunHints.set(runId, cleanHints);
   }
 }
 
@@ -617,10 +640,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
   const cfg = t.requireConfig();
   const prompt = String(body.prompt ?? "");
   const whileRunning = body.whileRunning === "steer" ? "steer" : "queue";
-  if (body.admission !== undefined && body.admission !== "reject" && body.admission !== "queue") {
-    throw new ApiError(400, "invalid_request", '`admission` must be "reject" or "queue"');
-  }
-  const admission = body.admission ?? "reject";
+  const admission = parseAdmissionMode(body.admission);
   const wait = body.wait !== undefined ? Boolean(body.wait) : true;
   // 0 = unlimited turns (stored in NOT NULL max_steps column for backwards-compatible DO SQLite schema);
   // explicit positive maxSteps still enforces a per-run turn cap (any positive integer).
@@ -629,11 +649,11 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
   const maxSteps = Number.isFinite(parsedMaxSteps)
     ? Math.max(1, Math.trunc(parsedMaxSteps))
     : 0;
-  const spendLimitUsd = body.spendLimitUsd;
-  if (spendLimitUsd !== undefined && (!Number.isFinite(spendLimitUsd) || spendLimitUsd < 0)) {
-    throw new ApiError(400, "invalid_spend_limit", "spendLimitUsd must be a finite non-negative number");
-  }
-  if (spendLimitUsd !== undefined && whileRunning === "steer") {
+  const runLimitsOverride = extractRunLimitsOverride({ ...body });
+  const runLimitsJson = runLimitsOverride ? JSON.stringify(runLimitsOverride) : null;
+  const spendLimitUsd = runLimitsOverride?.maxCostUsd;
+  if (runLimitsOverride && whileRunning === "steer") {
+    if (spendLimitUsd === undefined) throw new ApiError(400, "invalid_request", "Run limits require whileRunning: queue");
     throw new ApiError(400, "invalid_spend_limit", "A run with a spend limit must use whileRunning: queue");
   }
   const actor = body.actor;
@@ -685,7 +705,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
     if (existing[0]) {
       releaseUnusedPreacquiredHint(t, cfg.tenantId, hints);
       if (
-        (!wait || (admission === "queue" && !hints?.waitForQueued)) &&
+        !wait &&
         existing[0].status === "queued" &&
         (existing[0].admission_state === "waiting_slot" || existing[0].admission_state === "enqueuing")
       ) {
@@ -735,7 +755,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
     releaseUnusedPreacquiredHint(t, cfg.tenantId, hints);
     const targetRunId = steerTarget;
     const steerRunId = randomId("run", 8);
-    await getTenantStub(t.env, cfg.tenantId).admitAbuseRun(steerRunId);
+    await getTenantStub(t.env, cfg.tenantId).admitAbuseRun(steerRunId, hints?.origin, cfg.id);
     const now = Date.now();
 
     t.ctx.storage.sql.exec(
@@ -776,9 +796,8 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
   }
 
   const runId = hints?.runId ?? randomId("run", 8);
-  const useTenantQueue = admission === "queue" && !hints?.preacquiredSlot;
-
-  if (useTenantQueue) {
+  // A steer without a target becomes a new run and has no Worker-side preacquisition.
+  if (!hints?.preacquiredSlot) {
     // Also guard BYOK runs with zero funds so an unfunded BYOK tenant cannot queue unbounded runs.
     const resolvedCfg = await engine.resolveDefaultConfig(cfg, hints?.defaultModel);
     if (!isMockModel(resolvedCfg.model) && !platformCreditReserve(t.env, cfg.tenantId)) {
@@ -797,11 +816,13 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
       outputSchema: body.outputSchema,
       maxSteps,
       now,
+      runLimitsJson,
       spendLimitUsd: spendLimitUsd ?? null,
       actor: actor ?? null,
       outputSchemaRetries,
       keyScope,
       origin: body.origin,
+      admissionOrigin: hints?.origin,
       outcome,
       sessionBudgetUsd: sessionBudgetUsd ?? null,
       supersedeInputs: body.supersedeInputs !== false ? 1 : 0,
@@ -820,6 +841,8 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
         agentId: cfg.id,
         keyScope,
         model: resolvedCfg.model,
+        ...(admission === "reject" ? { allowQueue: false } : {}),
+        origin: hints?.origin,
         skipAbuseAdmit: Boolean(hints?.runAdmitted && hints.runId === runId),
         includeProviderCredentials: !hints?.prefetchedProvider,
       });
@@ -837,9 +860,10 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
         }
         if (!(hints?.runAdmitted && hints.runId === runId)) {
           try {
-            await getTenantStub(t.env, cfg.tenantId).admitAbuseRun(runId);
+            await getTenantStub(t.env, cfg.tenantId).admitAbuseRun(runId, hints?.origin, cfg.id);
           } catch (abuseErr) {
             deleteQueuedRunTx(t, runId, "status = 'queued'");
+            rejectRunWaiters(t, runId, abuseErr);
             throw abuseErr;
           }
         }
@@ -856,6 +880,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
       }
 
       deleteQueuedRunTx(t, runId, "status = 'queued' AND admission_state = 'enqueuing'");
+      rejectRunWaiters(t, runId, err);
       throw err;
     } finally {
       t.enqueuingRuns.delete(runId);
@@ -876,7 +901,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
         const current = readRunRowOrNull(t, runId);
         if (!current || isTerminalRunStatus(current.status)) {
           releaseUnusedPreacquiredHint(t, cfg.tenantId, { runId, preacquiredSlot: true });
-        } else if (wait && hints?.waitForQueued) {
+        } else if (wait) {
           return waitForRunSettlement(t, runId);
         }
         return current ? materializeRunRecordFromRow(t, current, cfg) : materializeRunRecord(t, runId);
@@ -886,9 +911,10 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
         queueMode: cfg.queue.mode,
         queuedAt: adm.queuedAt,
         queuePosition: adm.queuePosition,
+        ...(adm.reason ? { reason: adm.reason } : {}),
       });
       if (runFollowupEnabled(t.env, cfg.tenantId)) emitRunFollowups(t, { source: "live" });
-      if (wait && hints?.waitForQueued) {
+      if (wait) {
         return waitForRunSettlement(t, runId);
       }
       const row = readRunRowOrThrow(t, runId);
@@ -939,7 +965,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
   }
 
   // The Worker's authorizeAndPrepareRun admits a run it prepared; anything else is admitted here.
-  if (!(hints?.runAdmitted && hints.runId === runId)) await getTenantStub(t.env, cfg.tenantId).admitAbuseRun(runId);
+  if (!(hints?.runAdmitted && hints.runId === runId)) await getTenantStub(t.env, cfg.tenantId).admitAbuseRun(runId, hints?.origin, cfg.id);
 
   // Supersede parked input_required runs unless explicitly suppressed
   if (body.supersedeInputs !== false) await supersedePendingInputs(t, actor);
@@ -961,11 +987,13 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
     outputSchema: body.outputSchema,
     maxSteps,
     now: Date.now(),
+    runLimitsJson,
     spendLimitUsd: spendLimitUsd ?? null,
     actor: actor ?? null,
     outputSchemaRetries,
     keyScope,
     origin: body.origin,
+    admissionOrigin: hints?.origin,
     outcome,
     sessionBudgetUsd: sessionBudgetUsd ?? null,
     supersedeInputs: body.supersedeInputs !== false ? 1 : 0,
@@ -1049,20 +1077,21 @@ export async function drainRunQueue(t: Agent): Promise<void> {
             output_schema_json: string | null;
             max_steps: number;
             billing_key_scope: string | null;
+            run_limits_json: string | null;
             spend_limit_usd: number | null;
             actor: string | null;
             has_outcome: number;
             has_verify: number;
             admission_state: string | null;
           }>(
-            `SELECT id, prompt, output_schema_json, max_steps, spend_limit_usd, actor, billing_key_scope, outcome_json IS NOT NULL AS has_outcome, verify_json IS NOT NULL AS has_verify, admission_state FROM runs WHERE status = 'queued' AND (admission_state IS NULL OR admission_state = 'admitted') ORDER BY started_at ASC`,
+            `SELECT id, prompt, output_schema_json, max_steps, spend_limit_usd, run_limits_json, actor, billing_key_scope, outcome_json IS NOT NULL AS has_outcome, verify_json IS NOT NULL AS has_verify, admission_state FROM runs WHERE status = 'queued' AND (admission_state IS NULL OR admission_state = 'admitted') ORDER BY started_at ASC`,
           )
           .toArray();
       let queued = readQueued();
       if (queued.length === 0) break;
 
       const canBatch = (run: (typeof queued)[number]) =>
-        run.spend_limit_usd === null && run.actor === null && !run.has_outcome && !run.has_verify;
+        run.spend_limit_usd === null && run.run_limits_json === null && run.actor === null && !run.has_outcome && !run.has_verify;
       if (canBatch(queued[0]!) && cfg.queue.mode === "batch" && cfg.queue.windowMs > 0) {
         await new Promise((r) => setTimeout(r, Math.min(cfg.queue.windowMs, 5_000)));
         if (t.destroying || !t.sqlReady) break;
@@ -1177,11 +1206,12 @@ export async function executeSingleRunWithLease(t: Agent, runId: string, prompt:
       .exec<{
         actor: string | null;
         spend_limit_usd: number | null;
+        run_limits_json: string | null;
         session_budget_usd: number | null;
         output_schema_retries: number | null;
         files_json: string | null;
       }>(
-        `SELECT r.actor, r.spend_limit_usd, r.session_budget_usd, r.output_schema_retries, f.files_json
+        `SELECT r.actor, r.spend_limit_usd, r.run_limits_json, r.session_budget_usd, r.output_schema_retries, f.files_json
            FROM runs r
            LEFT JOIN run_files f ON f.run_id = r.id
           WHERE r.id = ?1`,
@@ -1228,6 +1258,7 @@ export async function executeSingleRunWithLease(t: Agent, runId: string, prompt:
       outputSchema,
       maxSteps: maxSteps > 0 ? maxSteps : undefined,
       spendLimitUsd,
+      runLimitsOverride: parseStoredRunLimits(runMeta.run_limits_json),
       outputSchemaRetries: runMeta.output_schema_retries,
       keyScope,
       hints,
@@ -1583,7 +1614,7 @@ export async function startDelegatedRun(t: Agent, body: StartRunInput, parent: {
   if (parent.tenantId !== cfg.tenantId) {
     throw new ApiError(403, "cross_tenant_delegation", "A parent agent may only delegate within its own tenant");
   }
-  const rec = await t.startRun({ ...body, wait: false, admission: body.admission ?? "queue" });
+  const rec = await t.startRun({ ...body, wait: false });
   if (!isParentWaitSettled(rec.status)) watchRunForParent(t, rec.id, parent, cfg.tenantId);
   return rec;
 }
@@ -1909,6 +1940,8 @@ export async function admitQueuedRun(
   hints?: {
     defaultModel?: string;
     balanceUsd?: number;
+    queueReason?: "concurrency" | "rate_limit";
+    queueWaitMs?: number;
     prefetchedProvider?: { model: string; keyScope?: string | null; credentials: ProviderCredentials | null };
   },
 ): Promise<{ ok: true; status: "started" | "already_started" } | { ok: false; reason: "gone" | "already_terminal" }> {
@@ -1957,6 +1990,7 @@ export async function admitQueuedRun(
         preacquiredSlot: true,
         defaultModel: hints?.defaultModel,
         prefetchedBalanceUsd: hints?.balanceUsd,
+        ...(hints?.queueReason !== undefined ? { queueReason: hints.queueReason, queueWaitMs: hints.queueWaitMs } : {}),
         prefetchedProvider: hints?.prefetchedProvider,
       },
       {
@@ -2152,14 +2186,15 @@ export async function recoverEnqueuingRuns(t: Agent, now = Date.now()): Promise<
     const dueAt = Math.max(Number(row.started_at) + ENQUEUING_RECOVERY_GRACE_MS, retry?.nextRetryAt ?? 0);
     if (dueAt > now) continue;
 
+    const expireOrphan = async (message: string) => {
+      const { failed } = await failQueuedRun(t, row.id, "admission_queue_timeout", message);
+      if (failed) forwardAdmission(t, cfg.tenantId, { kind: "queue_expired", errorCode: "admission_queue_timeout",
+        agentId: cfg.id, runId: row.id, limitValue: ENQUEUING_MAX_AGE_MS, waitMs: Math.max(0, now - row.started_at),
+        origin: readAdmissionOrigin(t.ctx.storage.sql, row.id), detail: "orphan" });
+    };
     if (now - Number(row.started_at) >= ENQUEUING_MAX_AGE_MS || (retry?.attempts ?? 0) >= ENQUEUING_MAX_RECOVERY_ATTEMPTS) {
       t.enqueuingRetryState.delete(row.id);
-      await failQueuedRun(
-        t,
-        row.id,
-        "admission_queue_timeout",
-        "Run exceeded the maximum time allowed to enter the tenant admission queue.",
-      );
+      await expireOrphan("Run exceeded the maximum time allowed to enter the tenant admission queue.");
       continue;
     }
 
@@ -2171,6 +2206,7 @@ export async function recoverEnqueuingRuns(t: Agent, now = Date.now()): Promise<
         agentId: cfg.id,
         keyScope: row.billing_key_scope ?? cfg.keyScope ?? null,
         model: resolvedCfg.model,
+        origin: readAdmissionOrigin(t.ctx.storage.sql, row.id),
         skipAbuseAdmit: false,
       });
       t.enqueuingRetryState.delete(row.id);
@@ -2237,12 +2273,7 @@ export async function recoverEnqueuingRuns(t: Agent, now = Date.now()): Promise<
         const attempts = (retry?.attempts ?? 0) + 1;
         if (attempts >= ENQUEUING_MAX_RECOVERY_ATTEMPTS) {
           t.enqueuingRetryState.delete(row.id);
-          await failQueuedRun(
-            t,
-            row.id,
-            "admission_queue_timeout",
-            "Run could not be admitted to the tenant queue after repeated retries.",
-          );
+          await expireOrphan("Run could not be admitted to the tenant queue after repeated retries.");
         } else {
           const delayMs = Math.min(ENQUEUING_RETRY_BASE_MS * 2 ** (attempts - 1), ENQUEUING_RETRY_MAX_MS);
           t.enqueuingRetryState.set(row.id, { attempts, nextRetryAt: Date.now() + delayMs });

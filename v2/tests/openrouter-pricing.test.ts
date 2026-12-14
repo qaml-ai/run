@@ -6,6 +6,7 @@ import { buildBillingUsageEvent } from "../worker/src/pi/extensions.ts";
 import {
   assertPlatformModelPriced,
   calculatePiCostUsd,
+  estimatePiCostUsd,
   getModelContextWindow,
   hasKnownModelPrice,
   modelPriceStatus,
@@ -224,4 +225,68 @@ test("a models response that never ends is capped, not buffered without bound; a
   await ensureOpenRouterPrices();
   assert.equal(cancelled, true, "the error body is released, not left open");
   assert.match(warnings.join("\n"), /openrouter models: HTTP 429: Rate limit exceeded/);
+});
+
+test("1214 uses UTC windows in one cached table, and only receipts settle charges", async (t) => {
+  const id = "deepseek/deepseek-v4.1-flash-1214";
+  const model = "openrouter/" + id;
+  const alias = "camelrun/deepseek-flash";
+  const cat = lookupCatalogModel(model)!;
+  assert.deepEqual([cat.contextWindow, cat.maxTokens, cat.input, cat.reasoning, cat.cost],
+    [1_048_576, 393_216, ["text", "image"], true, null]);
+  const base = { prompt: "0.00000015", completion: "0.0000006", input_cache_read: "0.000000003" };
+  const peak = { prompt: "0.0000003", completion: "0.0000012", input_cache_read: "0.000000006" };
+  const utc_days = ["monday", "tuesday", "wednesday", "thursday", "friday"];
+  globalThis.fetch = async () => Response.json({ data: [{ id, pricing: { ...base, overrides: [
+    { utc_days: ["saturday", "sunday"], ...base },
+    { utc_days, utc_start: 0, utc_end: 100, ...base },
+    { utc_days, utc_start: 100, utc_end: 400, ...peak },
+    { utc_days, utc_start: 400, utc_end: 600, ...base },
+    { utc_days, utc_start: 600, utc_end: 1000, ...peak },
+    { utc_days, utc_start: 1000, utc_end: 0, ...base },
+  ] } }] });
+  const clock = t.mock.timers;
+  clock.enable({ apis: ["Date"], now: Date.UTC(2026, 11, 14) });
+  await ensureOpenRouterPrices();
+  for (const [time, multiplier] of [
+    ["14T00:59", 1], ["14T01:00", 2], ["14T03:59", 2], ["14T04:00", 1],
+    ["14T05:59", 1], ["14T06:00", 2], ["14T09:59", 2], ["14T10:00", 1],
+    ["18T01:30", 2], ["19T02:00", 1], ["20T07:00", 1],
+  ] as const) {
+    clock.setTime(Date.parse(`2026-12-${time}:00Z`));
+    assert.equal(estimatePiCostUsd(alias, 1e6, 0), 0.15 * multiplier, time);
+    assert.equal(calculatePiCostUsd(model, 0, 1e6), 0.6 * multiplier, time);
+    assert.equal(calculatePiCostUsd(alias, 1e6, 0, 0, 1e6), 0.003 * multiplier, time);
+  }
+  const message = { provider: "openrouter", model: id, responseId: "gen-1214", stopReason: "stop",
+    usage: { input: 1000, output: 1000, cost: { total: 0.123, totalFromProvider: true } } };
+  assert.deepEqual(responseCost(alias, message as never), { costUsd: 0.123, costSource: "openrouter" });
+  message.usage.cost.totalFromProvider = false;
+  assert.deepEqual(responseCost(alias, message as never), { costUsd: 0, pending: { generationId: "gen-1214", estimateUsd: 0.00075 } });
+});
+
+test("UTC overrides distinguish day-only, midnight, overlapping and wrapping windows from base", async (t) => {
+  const clock = t.mock.timers;
+  clock.enable({ apis: ["Date"], now: Date.UTC(2026, 11, 14) });
+  const model = "openrouter/acme/schedule";
+  globalThis.fetch = async () => Response.json({ data: [{
+    id: "acme/schedule",
+    pricing: { prompt: "0.000001", completion: "0.000002", overrides: [
+      { utc_days: ["saturday", "sunday"], prompt: "0.000003" },
+      { utc_days: ["monday"], utc_start: 1000, utc_end: 0, prompt: "0.000004" },
+      { utc_start: 1500, utc_end: 100, prompt: "0.000050", completion: "0.000250" },
+    ] },
+  }] });
+  await ensureOpenRouterPrices();
+  for (const [time, input] of [
+    ["14T09:59", 1], ["14T10:00", 4], ["14T23:59", 4], // First match wins.
+    ["15T00:00", 50], ["15T00:59", 50], ["15T01:00", 1],
+    ["15T14:59", 1], ["15T15:00", 50], ["15T23:59", 50],
+    ["19T00:00", 3], ["20T12:00", 3],
+  ] as const) {
+    clock.setTime(Date.parse(`2026-12-${time}:00Z`));
+    assert.equal(estimatePiCostUsd(model, 1e6, 0), input, time);
+  }
+  // The conservative ceiling includes windows even while they are inactive.
+  assert.equal(estimatePiCostUsd("openrouter/acme/unknown", 1e6, 1e6), 300);
 });

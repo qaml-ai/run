@@ -963,7 +963,7 @@ export function buildSessionEvents(input: {
           retry_status: { type: "terminal" },
           type: overBudget || code === "insufficient_credits"
             ? "billing_error"
-            : code === "max_output_tokens"
+            : ["max_output_tokens", "output_limit_exceeded", "runaway_output", "model_stream_stalled", "tool_loop_detected"].includes(code)
               ? "model_request_failed_error"
               : "unknown_error",
         },

@@ -1,3 +1,4 @@
+import { normalizeRunLimitsConfig } from "../lib/run-limits.ts";
 /**
  * Shared Response-free helpers for agent configuration normalization, store binding resolution,
  * native credential attachment resolution, and `initAgent` payload construction.
@@ -145,6 +146,7 @@ export function normalizeAgentUpsertInput(
   if (!opts.skipCoding && input.network !== undefined) {
     input.network = normalizeNetworkPolicy(input.network);
   }
+  if (input.runLimits !== undefined) input.runLimits = normalizeRunLimitsConfig(input.runLimits);
   if (input.webProviders !== undefined) input.webProviders = normalizeWebProviders(input.webProviders);
   if (input.webTools !== undefined) {
     input.webTools = normalizeWebTools(input.webTools);
@@ -487,6 +489,7 @@ export function buildAgentInitConfigFields(opts: {
         : defCfg?.browser !== undefined && defCfg.browser !== null
           ? normalizeBrowserConfig(defCfg.browser)
           : undefined,
+    runLimits: input.runLimits !== undefined ? input.runLimits : defCfg?.runLimits,
     webProviders: input.webProviders !== undefined ? input.webProviders : defCfg?.webProviders,
     search:
       input.search !== undefined

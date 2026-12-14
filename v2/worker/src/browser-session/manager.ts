@@ -144,12 +144,13 @@ function expiresAt(row: SessionRow): number {
 }
 
 export interface SessionManagerHost {
+  onLimitRefusal?: (runId: string | null, detail: string, limit?: number, observed?: number) => void;
   sql: SqlStorage;
   env: BrowserSessionEnv;
   now?: () => number;
   settings(): BrowserSessionSettings;
   /** The driver for the agent's provider and an engine (a `cdp` provider reads the tenant's record). */
-  driver(provider: BrowserProviderId, engine: BrowserEngine | "cdp", state?: SessionRow["providerState"], options?: BrowserUseOptions): Promise<SessionDriver>;
+  driver(provider: BrowserProviderId, engine: BrowserEngine | "cdp", state?: SessionRow["providerState"], options?: BrowserUseOptions, runId?: string | null): Promise<SessionDriver>;
   /** A tenant credential record by name (`browser-credential-<name>`), or null when there is none. */
   credentialRecord(name: string): Promise<OriginCredential | null>;
   /**
@@ -440,6 +441,7 @@ export class BrowserSessionManager {
     const openIds = [...this.store.listOpenIds(), ...this.opening.keys()];
     const max = this.maxSessions();
     if (openIds.length >= max) {
+      try { this.host.onLimitRefusal?.(ctx.runId, "agent_browser_limit", max, openIds.length); } catch { /* best effort */ }
       throw new ApiError(
         429,
         "browser_session_limit",
@@ -506,7 +508,7 @@ export class BrowserSessionManager {
     try {
       // Check credentials before starting a browser (reused during initial connect): a missing record is an error, not a session without it.
       prefetchedRecords = await this.recordCredentials();
-      driver = await this.host.driver(s.provider, engine, undefined, { ...s, ...overrides });
+      driver = await this.host.driver(s.provider, engine, undefined, { ...s, ...overrides }, ctx.runId);
       if (args.url !== undefined) this.checkUrl(args.url, driver);
       const usdPerHour = engine === "cdp" || driver.billing !== "platform" ? 0 : driver.usdPerHour ?? BROWSER_PRICE_USD_PER_HOUR[engine];
       if (usdPerHour > 0) {
@@ -525,7 +527,7 @@ export class BrowserSessionManager {
         }
       }
       const capped = countsAgainstTenantCap({ provider: driver.provider, engine });
-      if (capped) await this.acquireTenantLease(id);
+      if (capped) await this.acquireTenantLease(id, ctx.runId);
       let remoteId: string | null;
       // MONEY: a Chromium session's billed time starts when it is asked for, as Browser Run's own record does.
       const acquireStartedAt = this.now();
@@ -630,7 +632,7 @@ export class BrowserSessionManager {
   }
 
   /** Takes a lease on the tenant's open-Chromium count, or refuses the open at the tenant's cap. */
-  private async acquireTenantLease(id: string): Promise<void> {
+  private async acquireTenantLease(id: string, runId: string | null): Promise<void> {
     const tenant = this.host.tenantSessions;
     if (!tenant) return;
     let lease: { ok: boolean; open: number; limit: number };
@@ -640,6 +642,7 @@ export class BrowserSessionManager {
       throw new ApiError(503, "browser_session_unavailable", `browser_session_unavailable: could not check the account's open Chromium sessions (${err instanceof Error ? err.message : String(err)}); try again`);
     }
     if (!lease.ok) {
+      try { this.host.onLimitRefusal?.(runId, "tenant_chromium_limit", lease.limit, lease.open); } catch { /* best effort */ }
       throw new ApiError(
         429,
         "browser_session_limit",

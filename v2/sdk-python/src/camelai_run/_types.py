@@ -358,7 +358,10 @@ SwarmItemStatus = Literal["pending", "running", "completed", "failed", "cancelle
 
 
 class WorkflowRunResult(TypedDict, total=False):
-    """``POST``/``GET /v2/agents/:idOrKey/workflows...``."""
+    """``POST``/``GET /v2/agents/:idOrKey/workflows...``.
+
+    A returned ``wf.run`` result includes ``collected`` host paths when requested.
+    """
 
     workflowId: str
     scope: str
@@ -393,6 +396,23 @@ class SwarmAggregateUsage(TypedDict, total=False):
     agentMs: int
 
 
+class SwarmItemInput(TypedDict, total=False):
+    prompt: str
+    input: Any
+    target: Union[str, JSONObject]
+    metadata: Optional[JSONObject]
+    outputSchema: Optional[JSONObject]
+    spendLimitUsd: float
+    timeoutSeconds: int
+    branch: str
+    collect: List[str]
+    collectTo: str
+    fork: bool
+    forkRepo: bool
+    keepAgent: bool
+    maxSteps: int
+
+
 class SwarmItemRecord(TypedDict, total=False):
     index: int
     status: SwarmItemStatus
@@ -406,6 +426,7 @@ class SwarmItemRecord(TypedDict, total=False):
     usage: Optional[RunUsage]
     costUsd: float
     branch: Optional[str]
+    collected: List[str]
     filesChanged: List[str]
     error: Optional[RunError]
     startedAt: Optional[int]

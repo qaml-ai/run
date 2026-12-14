@@ -45,7 +45,25 @@ export interface CamelRunAdminOptions { baseUrl: string; adminKey: string; fetch
 export interface CreateTenantOptions extends CamelRunAdminOptions { name: string; initialCreditsUsd?: number; }
 export interface CreatedTenant { tenantId: string; name: string; apiKey: string; balanceUsd: number; }
 
+export interface RunLimitsConfig {
+  /** Per-run cost cap in USD (null = unlimited). */
+  maxCostUsd?: number | null;
+  /** Cumulative output tokens across the run (null = unlimited). */
+  maxOutputTokens?: number | null;
+  /** Output tokens per model turn (null = catalog ceiling only). */
+  maxTurnOutputTokens?: number | null;
+  /** Seconds without provider stream activity (null = disabled). */
+  streamIdleTimeoutSeconds?: number | null;
+  /** Wall-clock seconds per model stream (null = disabled). */
+  maxTurnDurationSeconds?: number | null;
+  /** Consecutive identical tool rounds (null = disabled). */
+  maxIdenticalToolCalls?: number | null;
+}
+
+export type AccountSettingsPatch = Partial<Pick<AccountSettings, "webProviders" | "defaultModel" | "setup" | "runLimits">>;
+
 export interface AccountSettings {
+  runLimits?: RunLimitsConfig | null;
   webProviders?: WebProviders | null;
   agents: { followDefault: number; ownModel: number; ownModelInKeySet: number };
   starterCreditModel?: string;
@@ -230,6 +248,7 @@ export interface DelegateConfig {
 }
 
 export interface AgentConfig {
+  runLimits?: RunLimitsConfig | null;
   engine?: AgentEngine;
   model?: string;
   instructions?: string;
@@ -386,6 +405,8 @@ export interface SandboxEnvStatus {
 /** `readOnly`: nothing the agent runs can change /workspace. `readOnlyPaths`: only those subtrees are read-only. */
 export interface WorkspaceAccess { readOnly?: boolean; readOnlyPaths?: string[]; }
 export type UpsertAgentInput = AgentConfig;
+export type AgentUpsertInput = AgentConfig;
+export type AgentDetail = AgentSummary;
 export interface UpsertOptions {
   /** Fail with HTTP 412 if the agent key (`agent_exists`) or definition slug (`definition_exists`) already exists. */
   createOnly?: boolean;
@@ -482,6 +503,7 @@ export interface AgentDeleteOptions {
 }
 
 export interface AgentSummary {
+  runLimits?: RunLimitsConfig | null;
   /** The default verify step of the agent's runs, when set. */
   verify?: RunVerifySpec;
   /** The model the agent runs on now; `model` is `camelrun/default` for one that follows the account default. */
@@ -542,19 +564,20 @@ export interface RunFile {
   contentType: string;
 }
 
-export interface RunOptions {
+export interface RunOptions extends RunLimitsConfig {
+  runLimits?: RunLimitsConfig | null;
   actor?: string;
   files?: RunFile[];
   idempotencyKey?: string;
   whileRunning?: "queue" | "steer";
-  /** Over the tenant's busy-agents limit: `"reject"` (default, 429) or `"queue"` (202, FIFO per tenant). */
+  /** Queue by default at the tenant rate or concurrency limit. Use `"reject"` for an immediate 429. */
   admission?: RunAdmissionMode;
   wait?: boolean;
   outputSchema?: Record<string, unknown>;
   /** Corrective retries when the answer does not match `outputSchema`: default 0 (opt-in), max 5. */
   outputSchemaRetries?: number;
   maxSteps?: number;
-  spendLimitUsd?: number;
+  spendLimitUsd?: number | null;
   supersedeInputs?: boolean;
   /** Short-lived browser tokens for this run's browser sessions, each for one exact origin; never stored past the run. */
   browserCredentials?: RunBrowserCredential[];
@@ -563,7 +586,9 @@ export interface RunOptions {
   throwOnError?: boolean;
   signal?: AbortSignal;
 }
-export interface StatelessRunOptions {
+export interface StatelessRunOptions extends RunLimitsConfig {
+  runLimits?: RunLimitsConfig | null;
+  admission?: RunAdmissionMode;
   input: string;
   model?: string;
   instructions?: string;
@@ -571,7 +596,7 @@ export interface StatelessRunOptions {
   outputSchema?: Record<string, unknown>;
   tools?: ToolDefinition[];
   maxSteps?: number;
-  spendLimitUsd?: number;
+  spendLimitUsd?: number | null;
 }
 
 export interface HumanInput {
@@ -644,6 +669,7 @@ export interface AnswerInputPayload {
 }
 
 export interface RunRecord<TOutput = unknown> {
+  runLimits?: RunLimitsConfig | null;
   actor?: string;
   id: string;
   agentId: string;
@@ -797,6 +823,7 @@ export interface ModelInfo {
   id: string;
   provider: string;
   available: boolean;
+  aliases?: string[];
   pricingNote?: string;
   pricingUrl?: string;
   unavailableReason?: string;
@@ -905,7 +932,7 @@ export interface WorkflowRunResult<TResult = unknown> {
 
 // ---- Swarms / Fan-out Batches ----
 
-export type SwarmBranchMode = "new" | "inherit" | (string & {});
+export type SwarmBranchMode = "new" | "inherit" | "shared" | "none" | (string & {});
 
 export interface SwarmWorkerConfig {
   model?: string;
@@ -943,6 +970,8 @@ export interface SwarmItemInput {
   spendLimitUsd?: number;
   timeoutSeconds?: number;
   branch?: SwarmBranchMode;
+  collect?: string[];
+  collectTo?: string;
   fork?: boolean;
   forkRepo?: boolean;
   keepAgent?: boolean;
@@ -998,6 +1027,8 @@ export interface SwarmCreateInput {
   itemSpendLimitUsd?: number;
   timeoutSeconds?: number;
   branch?: SwarmBranchMode;
+  collect?: string[];
+  collectTo?: string;
   fork?: boolean;
   forkRepo?: boolean;
   keepAgents?: boolean;
@@ -1044,6 +1075,7 @@ export interface SwarmItemRecord<TOutput = unknown> {
   usage: RunUsage | null;
   costUsd: number;
   branch: string | null;
+  collected?: string[];
   repoId?: string | null;
   forkCommit?: string | null;
   headCommit?: string | null;

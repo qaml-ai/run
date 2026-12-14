@@ -550,8 +550,6 @@ export async function deliverDueAppWebhooks(t: Agent, now: number, stopping: () 
           prompt: message.prompt,
           wait: false,
           whileRunning: "queue",
-          // A busy account queues the turn in its admission queue rather than failing the delivery.
-          admission: "queue",
           idempotencyKey: message.idempotencyKey ?? workflowWakeIdempotencyKey(message.workflowId),
         });
       } else {

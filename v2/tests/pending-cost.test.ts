@@ -78,7 +78,7 @@ async function fakeOpenRouter(request: Request): Promise<Response> {
   if (url.hostname === "tools.example.com") return Response.json({ ok: true });
   if (url.hostname !== "openrouter.ai") return new Response("not stubbed", { status: 599 });
   if (url.pathname === "/api/v1/chat/completions") {
-    const body = (await request.json()) as { messages?: Array<{ content?: unknown }> };
+    const body = (await request.json()) as { model?: string; messages?: Array<{ content?: unknown }> };
     const prompt = JSON.stringify(body.messages ?? []);
     if (prompt.includes("case:grade-twice")) {
       if (!prompt.includes("You are a grader.")) return generation("gen-agent", "stop");
@@ -110,6 +110,10 @@ async function fakeOpenRouter(request: Request): Promise<Response> {
       const id = retry[0].slice(5) + (first ? "-original" : "-retry");
       return generation(id, first ? "content_filter" : "stop", retry[first ? 1 : 2] === "inline" ? 0.23 : undefined);
     }
+    if (prompt.includes("case:flash-1214")) {
+      assert.equal(body.model, "deepseek/deepseek-v4.1-flash-1214");
+      return generation("gen-1214", "stop");
+    }
     return chatStream(prompt);
   }
   if (url.pathname === "/api/v1/generation") {
@@ -122,7 +126,7 @@ async function fakeOpenRouter(request: Request): Promise<Response> {
     if (id === "gen-drop-compact" || id === "gen-dream" || id.startsWith("image-")) {
       return Response.json({ data: { id, total_cost: 0.17 } });
     }
-    if (id === "gen-priced") return Response.json({ data: { id, total_cost: 0.37 } });
+    if (id === "gen-priced" || id === "gen-1214") return Response.json({ data: { id, total_cost: 0.37 } });
     if (id === "gen-ok" && lookups[id] >= 2) return Response.json({ data: { id, total_cost: 0.0123 } });
     return new Response(JSON.stringify({ error: { message: "Generation not found" } }), { status: 404 });
   }
@@ -134,6 +138,7 @@ async function fakeOpenRouter(request: Request): Promise<Response> {
         { id: "openai/gpt-4o-mini", pricing: { prompt: "0.00000012", completion: "0.00000048" } },
         { id: "openrouter/auto", pricing: { prompt: "-1", completion: "-1" } },
         { id: "meta/muse-ember", pricing: { prompt: "0.00000012", completion: "0.00000048" } },
+        { id: "deepseek/deepseek-v4.1-flash-1214", pricing: { prompt: "0.00000015", completion: "0.00000060" } },
         { id: "deepseek/deepseek-v4.1-flash", pricing: { prompt: "0.00000012", completion: "0.00000048" } },
       ],
     });
@@ -252,6 +257,13 @@ test("OpenRouter calls bill reported cost with costSource recorded and generatio
   assert.equal(rows.find((r) => r.refId === `srun:${reportedRun.id}`)?.costSource, "openrouter");
   assert.equal(Math.abs(rows.find((r) => r.refId === `srun:${reportedRun.id}`)!.amountUsd), 0.59);
   assert.equal(Math.abs(rows.find((r) => r.refId === `srun:${estRun.id}`)?.amountUsd ?? 0), 0);
+
+  // The alias follows the same generation lookup even with a known live rate.
+  const flash = await (await run(orTenant.apiKey, "camelrun/deepseek-flash", "case:flash-1214")).json() as { id: string; usage: { costUsd: number } };
+  assert.equal(flash.usage.costUsd, 0);
+  const flashCharge = await waitFor("1214 generation", async () => (await ledger(orTenant.apiKey)).find(r => r.refId === `cost:${flash.id}:0`));
+  assert.equal(Math.abs(flashCharge.amountUsd), 0.37);
+  assert.equal(flashCharge.costSource, "openrouter");
 
   // Durable AgentDO run with OpenRouter reported cost records costSource: "openrouter".
   const camel = new CamelRun({ baseUrl: origin, apiKey: orTenant.apiKey });

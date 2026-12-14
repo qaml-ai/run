@@ -32,6 +32,7 @@ const figure = async (label: string) => within((await screen.findByText(label, {
 /** Answers by=agent reads by range (`days`), and every plain usage read with `days`. */
 function stub(byAgent: Record<number, UsageByAgentResponse | (() => Response | Promise<Response>)>, days: UsageDay[] = [row(0, { cost: 1, platformCost: 1, responses: 1 })]) {
   const fetch = vi.fn(async (path: string) => {
+    if (path.startsWith("/console/v2/admission-events/summary?")) return json({ totals: { events: 0 }, groups: [] });
     const url = new URL(path, "http://console.test");
     if (url.searchParams.get("by") === "agent") {
       const body = byAgent[Number(url.searchParams.get("days"))];

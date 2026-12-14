@@ -23,6 +23,14 @@ const bindings = (c: Record<string, any>): Binding[] => c.durable_objects?.bindi
 const binding = (c: Record<string, any>, cls: string) => bindings(c).find((b) => b.class_name === cls);
 const app = (c: Record<string, any>) => (c.containers ?? []).find((x: { class_name?: string }) => x.class_name === "CamelfsContainerDO");
 
+it("both split Workers must bind the API Worker's ANALYTICS_PIPELINE stream", () => {
+  for (const [check, peer] of [[checkCamelfsPair, camelfs], [checkTenantPair, tenant]] as const) {
+    assert.match(check(main, { ...peer, pipelines: [] }).join("\n"), /ANALYTICS_PIPELINE stream is undefined/);
+    const pipelines = [{ binding: "ANALYTICS_PIPELINE", stream: "other" }];
+    assert.match(check(main, { ...peer, pipelines }).join("\n"), /ANALYTICS_PIPELINE stream is other/);
+  }
+});
+
 describe("DO script split configs (camelfs)", () => {
   it("the committed pair is the transfer's end state and consistent", () => {
     assert.deepEqual(checkEndState(main, camelfs, "camelfs"), []);

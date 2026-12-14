@@ -1,3 +1,4 @@
+import { resolveRunLimits, type RunLimitsConfig } from "../lib/run-limits.ts";
 // PiAgentEngine run execution, pending inputs, resume after input, abort.
 // Moved verbatim from the PiAgentEngine class: each function takes the instance as `t` (see ./engine-context.ts).
 import type { Engine } from "./engine-context.ts";
@@ -178,6 +179,7 @@ export async function executeRun(t: Engine, params: {
     outputSchemaRetries?: number | null;
     maxSteps?: number;
     spendLimitUsd: number | null;
+    runLimitsOverride?: RunLimitsConfig | null;
     keyScope?: string | null;
     hints?: StartRunHints;
     slotAcquired: boolean;
@@ -260,11 +262,18 @@ export async function executeRun(t: Engine, params: {
       }
     }
 
+    // Platform funding always needs fresh balances. Reuse that read for account defaults.
+    const prefetched = hints?.prefetchedBilling;
+    const platform = !isMockModel(cfg.model) && !isByok;
+    const billing = platform || prefetched?.runLimits === undefined ? await tenantStub.getProfile() : prefetched;
+    const runLimits = resolveRunLimits({ run: params.runLimitsOverride, agent: cfg.runLimits, tenant: billing?.runLimits });
+    spendLimitUsd ??= runLimits.maxCostUsd;
+
     if (!isMockModel(cfg.model) && isByok && !platformCreditReserve(t.host.env, cfg.tenantId)) {
       const balanceUsd =
         hints?.prefetchedBalanceUsd !== undefined
           ? hints.prefetchedBalanceUsd
-          : (await tenantStub.getProfile())?.balanceUsd;
+          : billing?.balanceUsd;
       try {
         await assertByokInfraFunds(t.host.env, cfg.tenantId, balanceUsd);
       } catch (err) {
@@ -275,10 +284,9 @@ export async function executeRun(t: Engine, params: {
       }
     }
 
-    if (!isMockModel(cfg.model) && !isByok) {
+    if (platform) {
       try {
         // Queued and scheduled runs can start after other usage has settled.
-        const billing = await tenantStub.getProfile();
         const available = assertPlatformFunds(billing, cfg.model, Boolean(platformCreditReserve(t.host.env, cfg.tenantId)));
         if (billing && Number.isFinite(available) && (billing.balanceUsd <= 0 || billing.monthlyCapUsd > 0)) {
           spendLimitUsd = Math.min(spendLimitUsd ?? available, available);
@@ -343,6 +351,8 @@ export async function executeRun(t: Engine, params: {
       outputSchema,
       outputSchemaRetries: params.outputSchemaRetries ?? null,
       spendLimitUsd,
+      runLimits: { ...runLimits, maxCostUsd: spendLimitUsd },
+      limitError: null,
       usage: isByok ? { ...emptyUsage(), byok: true } : emptyUsage(),
       delegatedCostUsd: 0,
       delegatedRunCosts: {},
@@ -381,7 +391,7 @@ export async function executeRun(t: Engine, params: {
     const started = t.host.ctx.storage.transactionSync(() => {
       const updated = t.host.ctx.storage.sql.exec(
         `UPDATE runs SET status = 'running', baseline_entry_id = ?1, usage_json = ?2, agent_seg_started_at = ?4,
-               billing_model = ?5, spend_limit_usd = ?6, billing_key_scope = ?7
+               billing_model = ?5, spend_limit_usd = ?6, billing_key_scope = ?7, run_limits_json = ?8
            WHERE id = ?3 AND status = 'queued'`,
         baselineEntryId,
         JSON.stringify(tracker.usage),
@@ -390,6 +400,7 @@ export async function executeRun(t: Engine, params: {
         tracker.billingModel,
         tracker.spendLimitUsd,
         tracker.billingKeyScope,
+        JSON.stringify(tracker.runLimits),
       );
       if (updated.rowsWritten === 0) return false;
       slotAcquired = false; // Ownership transferred to tracker
@@ -397,6 +408,10 @@ export async function executeRun(t: Engine, params: {
       t.host.setActiveRunId(runId);
       t.host.recordAndBroadcastEvent(runId, "run_started", {
         runId,
+        ...(hints?.queueReason ? {
+          queueReason: hints.queueReason,
+          ...(hints.queueWaitMs !== undefined ? { queueWaitMs: hints.queueWaitMs } : {}),
+        } : {}),
         prompt,
         ...(actor ? { actor } : {}),
       });
@@ -817,6 +832,9 @@ export async function abortRuns(t: Engine, body?: { keepQueued?: boolean; supers
   } else {
     await t.harness.abort().catch(() => {});
   }
+
+  // MONEY: the abort listener registers before the stream reports usage. Drain both before closing the row.
+  while (t.activeBillingWork.size > 0) await Promise.all([...t.activeBillingWork]);
 
   const now = Date.now();
   const settledUnwatchedRunIds: string[] = [];

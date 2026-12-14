@@ -1380,6 +1380,7 @@ export class VoiceCallDO extends DurableObject<Env> {
         current = await stub.getRun(runId);
       } else {
         current = await stub.startRun({
+          admission: "queue",
           prompt: input.prompt ?? "",
           ...(input.actor !== undefined ? { actor: input.actor } : {}),
           idempotencyKey: `voice-ask:${input.callId}:${input.n}`,

@@ -42,6 +42,7 @@ describe("camelRun v2 native Cloudflare camelFS (SDK <-> workerd <-> CamelfsLine
 
     // 2. Start real Cloudflare workerd with CAMELFS_BACKEND=cloudflare (NO external camelfsd!)
     worker = await startContainerWorker(tempDir, {
+      codemode: true,
       config: "wrangler.cf-test.json",
       name: "camelrun-v2-cf-camelfs-test",
       bucket: "camelrun-camelfs-v2-test",
@@ -70,6 +71,53 @@ describe("camelRun v2 native Cloudflare camelFS (SDK <-> workerd <-> CamelfsLine
     ["stop the camelfs daemons", () => containers?.close()],
     ["remove the temp dir", () => tempDir && rmSync(tempDir, { recursive: true, force: true, maxRetries: 3 })],
   ]));
+
+  it("shares scratch with bash, read and codemode and keeps parallel workspace writes intact", async t => {
+    const { apiKey } = await CamelRun.createTenant({ baseUrl: workerUrl, adminKey: ADMIN_SECRET, name: "shared-tmp", initialCreditsUsd: 25 });
+    const camel = new CamelRun({ baseUrl: workerUrl, apiKey });
+    t.after(() => camel.close());
+    const repo = await camel.repos.create({ name: "shared-tmp" });
+    const agent = await camel.agents.upsert("scratch", {
+      model: "mock/default", repoId: repo.repoId, builtins: ["files", "bash", "codemode", "delegate"],
+    });
+    const call = async (name: string, args: object) => {
+      const result = await agent.run(`Run [CALL:${name}(${JSON.stringify(args)})]`);
+      assert.equal(result.status, "completed", result.text);
+      return result.text;
+    };
+    const script = (code: string) => call("codemode", { code });
+    const bash = (command: string) => call("bash", { command });
+    await script('await tools.write({path:"/tmp/pre.txt", content:"pre-vm"});');
+    assert.match(await bash("cat /tmp/pre.txt"), /pre-vm/);
+    await script('await tools.write({path:"/tmp/z", content:"from-codemode"}); await fs.writeFile("/tmp/z2", "from-fs");');
+    assert.match(await bash("cat /tmp/z /tmp/z2"), /from-codemodefrom-fs/);
+
+    const jpeg = "/9j/4AAQSkZJRgABAQAAAAAAAAD/2wBDAAMCAgICAgMCAgIDAwMDBAYEBAQEBAgGBgUGCQgKCgkICQkKDA8MCgsOCwkJDRENDg8QEBEQCgwSExIQEw8QEBD/2wBDAQMDAwQDBAgEBAgQCwkLEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBD/wAARCAABAAEDAREAAhEBAxEB/8QAFAABAAAAAAAAAAAAAAAAAAAACP/EABQQAQAAAAAAAAAAAAAAAAAAAAD/xAAVAQEBAAAAAAAAAAAAAAAAAAAHCf/EABQRAQAAAAAAAAAAAAAAAAAAAAD/2gAMAwEAAhEDEQA/ADoDFU3/2Q==";
+    await bash(`echo '${jpeg}' | base64 -d > /tmp/c.jpg`);
+    assert.match(await call("read", { path: "/tmp/c.jpg" }), /Read image file \[image\/jpeg\]/);
+    const history = await agent.history({ before: "latest", limit: 8 });
+    assert.ok(history.some(m => m.role === "tool" &&
+      (m.content as { toolImages?: { contentType: string }[] }).toolImages?.some(image => image.contentType === "image/jpeg")));
+    const photo = await script('return await tools.read("/tmp/c.jpg")');
+    assert.ok(photo.includes("data:image/jpeg;base64," + jpeg), photo);
+
+    const writes = await script(`
+      const bytes = Uint8Array.fromBase64("${jpeg}");
+      await Promise.all(Array.from({length:20}, (_, i) =>
+        fs.writeFile("cm-photos/p-" + String(i+1).padStart(2,"0") + ".jpg", bytes)));
+      return "all-written";
+    `);
+    assert.match(writes, /all-written/);
+    for (let i = 1; i <= 20; i++) {
+      const path = "cm-photos/p-" + String(i).padStart(2, "0") + ".jpg";
+      assert.equal((await camel.repos.read(repo.repoId, { path })).base64, jpeg, path);
+    }
+    const child = await call("delegate", {
+      key: "scratch-child",
+      prompt: `Run [CALL:bash ${JSON.stringify({ command: `echo '${jpeg}' | base64 -d > /tmp/child.jpg` })}] [CALL:read {"path":"/tmp/child.jpg"}]`,
+    });
+    assert.match(child, /Read image file \[image\/jpeg\]/);
+  });
 
   it("V2-L3: the daemon rejects unauthenticated control requests", async () => {
     for (const [method, path] of [["GET", "/healthz"], ["POST", "/exec"], ["POST", "/mount"], ["POST", "/collect_delta"]]) {
@@ -209,6 +257,28 @@ describe("camelRun v2 native Cloudflare camelFS (SDK <-> workerd <-> CamelfsLine
     );
 
     await camel.close();
+  });
+
+  it("parallel binary writes to disjoint paths survive on the same ref", async () => {
+    const { apiKey } = await CamelRun.createTenant({
+      baseUrl: workerUrl, adminKey: ADMIN_SECRET, name: "cf-parallel-tenant", initialCreditsUsd: 25,
+    });
+    const camel = new CamelRun({ baseUrl: workerUrl, apiKey });
+    try {
+      const { repoId } = await camel.repos.create({ name: "parallel-photos" });
+      const photos = Array.from({ length: 20 }, (_, i) => ({
+        path: `refs/photo-${String(i + 1).padStart(2, "0")}.jpg`,
+        base64: Buffer.from([0xff, 0xd8, 0, i, 0xff, 0xd9]).toString("base64"),
+      }));
+      const writes = await Promise.all(photos.map(photo => camel.repos.write(repoId, { puts: [photo] })));
+      assert.equal(new Set(writes.map(write => write.commit)).size, photos.length);
+      await Promise.all(photos.map(async ({ path, base64 }) => {
+        const file = await camel.repos.read(repoId, { path });
+        assert.equal(file.base64, base64, path);
+      }));
+    } finally {
+      await camel.close();
+    }
   });
 
   it("2. Full Agent run with files + persistent bash over live Lazy FUSE, edit-while-VM-live, atomic R2 commit, and agent fork", async () => {

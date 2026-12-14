@@ -78,6 +78,7 @@ export interface AgentIndexEntry {
 }
 
 export interface PrepareAgentParams {
+  origin?: import("../admission-events.ts").AdmissionOrigin;
   credKind: "tenant" | "agent" | "admin";
   tokenHash?: string;
   agentIdFromToken?: string;

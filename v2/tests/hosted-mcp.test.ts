@@ -560,6 +560,16 @@ test("v2 hosted tenant MCP (/v2/mcp) and per-agent MCP (/v2/agents/:idOrKey/mcp)
   assert.equal(page2.total, page1.total);
   const ids = [...page1.models, ...page2.models].map((m: { id: string }) => m.id);
   assert.equal(new Set(ids).size, ids.length, "pages do not overlap");
+  const flash = (await callTenantTool("list_models", { available: false, query: "camelrun/deepseek-flash" })).json();
+  assert.equal(flash.total, 1);
+  assert.equal(flash.models[0].id, "openrouter/deepseek/deepseek-v4.1-flash-1214");
+  assert.deepEqual(flash.models[0].aliases, ["camelrun/deepseek-flash"]);
+  assert.equal(flash.models[0].cost, null);
+  assert.equal(flash.models[0].pricingNote, "At cost via OpenRouter");
+  const rest = await worker.fetch(`${origin}/v2/models?q=camelrun/deepseek-flash&available=false&detail=false`, {
+    headers: { Authorization: `Bearer ${tenant.apiKey}` },
+  });
+  assert.deepEqual(await rest.json(), flash.models);
   const luna = (await callTenantTool("list_models", { available: false, query: "gpt-6-luna", provider: "azure" })).json();
   assert.deepEqual(luna.models.map((m: { id: string }) => m.id), ["azure/gpt-6-luna"]);
   assert.equal(luna.total, 1);

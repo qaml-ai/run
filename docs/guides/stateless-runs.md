@@ -154,11 +154,14 @@ so creating runs does not count against agent creates, and it takes no place amo
 your agents. Model usage, agent time and web tools are billed as for agents. The
 run's id is the `requestId` in usage webhooks and traces.
 
-A run that cannot start (busy agents at their limit, runs per minute, no credit)
-is refused with the same errors as an agent's prompt, and leaves nothing behind.
-Busy agents and runs per minute are checked before anything is made, so a burst
-past either is turned away cheaply (429 `BUSY_AGENT_LIMIT` or `RATE_LIMITED`, with
-`Retry-After`).
+In v1, a run over either limit was refused before anything was created
+(429 `BUSY_AGENT_LIMIT` or `RATE_LIMITED`, with `Retry-After`).
+
+**In v2**, `POST /v2/runs` waits inline in the account's FIFO admission queue
+when the runs-per-minute or busy-agent limit is reached. A full queue returns
+`429 admission_queue_full`. A run still waiting after 1 hour returns
+`408 admission_queue_timeout`. Pass `"admission": "reject"` to get an immediate
+`429 rate_limited` or `429 concurrency_limit_exceeded`.
 
 ## Notes
 

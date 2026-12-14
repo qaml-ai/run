@@ -1461,7 +1461,7 @@ function firstEventPrep(events: unknown): { prep: Omit<NonNullable<AuthorizePara
   // The internal routes each event used to call, and their scope checks: POST runs (agent:run) for a message;
   // GET inputs (agent:read), then POST inputs/:id (agent:input) for a tool result or confirmation.
   if (type === "user.message" || type === "user.define_outcome") {
-    return { kind: "run", prep: { operations: ["run"], includeProviderCredentials: true, preacquireRunId: randomId("run", 8) } };
+    return { kind: "run", prep: { operations: ["run"], includeProviderCredentials: true, allowQueue: true, preacquireRunId: randomId("run", 8) } };
   }
   if (type === "user.custom_tool_result" || type === "user.tool_confirmation") return { kind: "input", prep: { operations: ["read", "input"] } };
   return undefined;
@@ -1482,13 +1482,14 @@ async function prepareEvent(cma: Cma, doc: SessionDoc, kind: PreparedKind): Prom
   for (let i = 0; i < operations.length; i++) {
     const last = i === operations.length - 1;
     run = await cma.tenant.authorizeAndPrepareRun({
+      origin: "compat",
       credKind: "tenant",
       tokenHash: cma.tokenHash,
       idOrKey: doc.camelKey,
       defaultModel: cma.env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID,
       operation: operations[i],
       includeProviderCredentials: last && kind === "run",
-      ...(last && preacquireRunId ? { preacquireRunId } : {}),
+      ...(last && preacquireRunId ? { preacquireRunId, allowQueue: true } : {}),
     });
   }
   return { kind, run: run!, ...(preacquireRunId ? { preacquireRunId } : {}) };
@@ -1595,7 +1596,7 @@ async function sendEventsPrepared(cma: Cma, doc: SessionDoc, events: unknown, ru
         // A session budget is cumulative; camelRun limits each run, so each run gets what is left: the agent sums
         // the cost of its runs and starts the run in the same call.
         const budgetUsd = budgetToUsd(doc.session.budget);
-        const body = { prompt, whileRunning: "queue" as const, wait: false, ...(files.length > 0 ? { files } : {}) };
+        const body = { prompt, whileRunning: "queue" as const, admission: "queue" as const, wait: false, ...(files.length > 0 ? { files } : {}) };
         // Memory stores: the mount takes what others wrote to the store since the last turn (memory.ts).
         if ((doc.resources ?? []).some((r) => r.resource.type === "memory_store")) {
           await getAgentStub(cma.env, doc.camelAgentId).syncMemoryMounts("turn_start");
@@ -1608,7 +1609,7 @@ async function sendEventsPrepared(cma: Cma, doc: SessionDoc, events: unknown, ru
         }
         const p = await prepFor("run");
         const run = await startPreparedRun(cma.env, cma.exec, cma.auth.tenantId, p.run, p.preacquireRunId, (stub, hints) =>
-          budgetUsd !== undefined ? stub.startSessionRun(body, hints, budgetUsd) : stub.startRun(body, hints));
+          budgetUsd !== undefined ? stub.startSessionRun(body, { ...hints, origin: "compat" }, budgetUsd) : stub.startRun(body, { ...hints, origin: "compat" }));
         timing?.mark("run");
         // Support traces an SDK request to the camelRun agent and run with this line.
         console.log({
@@ -1735,6 +1736,7 @@ async function sendEventsPrepared(cma: Cma, doc: SessionDoc, events: unknown, ru
         const body = {
           prompt: outcomePrompt(def.description, rubric),
           whileRunning: "queue" as const,
+          admission: "queue" as const,
           wait: false,
           outcome: { id: outcomeId, description: def.description, rubric, maxIterations: def.maxIterations ?? DEFAULT_MAX_ITERATIONS },
         };
@@ -1751,7 +1753,7 @@ async function sendEventsPrepared(cma: Cma, doc: SessionDoc, events: unknown, ru
         let run: RunRecord;
         try {
           run = await startPreparedRun(cma.env, cma.exec, cma.auth.tenantId, p.run, p.preacquireRunId, (stub, hints) =>
-            budgetUsd !== undefined ? stub.startSessionRun(body, hints, budgetUsd) : stub.startRun(body, hints));
+            budgetUsd !== undefined ? stub.startSessionRun(body, { ...hints, origin: "compat" }, budgetUsd) : stub.startRun(body, { ...hints, origin: "compat" }));
         } catch (err) {
           await cma.tenant.compatDelete(NS_OUTCOME, outcomeId).catch(() => false);
           throw err;

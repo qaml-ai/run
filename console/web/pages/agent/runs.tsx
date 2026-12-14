@@ -124,7 +124,9 @@ function RunRow({ run, transcript, onOpen }: { run: RunRecord; transcript?: RunT
   const asks = run.status === "input_required" ? run.inputs?.find(input => input.status === "pending") : undefined;
   const second = run.status === "failed"
     ? run.error?.message || errorLabel(run.error?.code)
-    : asks ? inputText(asks) : reply || (run.status === "running" || run.status === "queued" ? "Working…" : "No reply");
+    : run.status === "queued"
+      ? run.queuePosition !== undefined ? `Queued (#${run.queuePosition})…` : "Queued…"
+      : asks ? inputText(asks) : reply || (run.status === "running" ? "Working…" : "No reply");
   const tokens = (run.usage?.inputTokens ?? 0) + (run.usage?.outputTokens ?? 0);
   const took = runDuration(run);
   return (

@@ -3,7 +3,8 @@ import { assertModelNotRetired, expandModelAlias } from "./model-ids.ts";
 import { listV2Models } from "./models.ts";
 import type { TenantDO } from "./tenant-do.ts";
 import { callTenantRpcOrPending, getTenantStub } from "./tenant-rpc.ts";
-import { accountSettingsPatch, ApiError, type Env } from "./types.ts";
+import { parseAccountSettingsPatch } from "./lib/run-limits.ts";
+import { ApiError, type Env } from "./types.ts";
 
 async function unavailableReason(env: Env, tenantId: string, model: string) {
   if (isMockModel(model)) {
@@ -15,7 +16,7 @@ async function unavailableReason(env: Env, tenantId: string, model: string) {
     }
     return undefined;
   }
-  const id = model === "camelrun/fast" || model === "camelrun/strong" ? expandModelAlias(model, env) : model;
+  const id = model.startsWith("camelrun/") ? expandModelAlias(model, env) : model;
   const row = (await listV2Models(env, tenantId)).find(m => m.id === id);
   if (!row) return "model_not_found";
   return row.available ? undefined : row.unavailableReason ?? "model_unavailable";
@@ -40,7 +41,7 @@ export async function getAccountSettings(env: Env, tenantId: string) {
 }
 
 export async function updateAccountSettings(env: Env, tenantId: string, body: unknown) {
-  const patch = accountSettingsPatch(body);
+  const patch = parseAccountSettingsPatch(body);
   if (patch.defaultModel === "camelrun/default") {
     throw new ApiError(400, "invalid_request", "Use null to follow the platform default.");
   }
@@ -57,7 +58,9 @@ export async function updateAccountSettings(env: Env, tenantId: string, body: un
   }
   const tenant = getTenantStub(env, tenantId);
   // An older patchSettings would acknowledge the write and silently discard webProviders.
-  const settings = patch.webProviders === undefined ? await tenant.patchSettings(patch)
+  const settings = patch.runLimits !== undefined
+    ? await callTenantRpcOrPending("patchRunLimitsSettings", () => tenant.patchRunLimitsSettings(patch))
+    : patch.webProviders === undefined ? await tenant.patchSettings(patch)
     : await callTenantRpcOrPending("patchWebSettings", () => tenant.patchWebSettings(patch));
   return withAvailability(env, tenantId, settings, Boolean(patch.defaultModel));
 }

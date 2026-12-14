@@ -22,6 +22,9 @@ import {
 } from "../camelfs/github-import.ts";
 import { sha256Hex } from "../crypto.ts";
 import type { AlarmJobOutcome } from "../lib/alarm-jobs.ts";
+import {
+  assertCollectBranch, collectChildFiles, deleteCollectedChildBranch, normalizeCollectOptions, sanitizeCollectChildSlug,
+} from "../lib/child-collect.ts";
 import { API_ERROR_CODES, apiError } from "../lib/error-codes.ts";
 import { boundFilesChanged } from "../lib/files-changed.ts";
 import { redactSecretObject, redactVerifySpec } from "../lib/redact.ts";
@@ -93,6 +96,9 @@ interface SwarmStoredConfig {
   outputSchema: Record<string, unknown> | null;
   timeoutSeconds: number;
   branch?: SwarmBranchMode;
+  collect?: string[];
+  collectTo?: string;
+  hostRepo?: { repoId: string; lineage: string; branch: string };
   fork?: boolean;
   keepAgents: boolean;
   repo?: SwarmRepoConfig | null;
@@ -138,6 +144,9 @@ type SwarmItemRow = {
   spend_limit_usd: number | null;
   timeout_seconds: number | null;
   branch: string | null;
+  collect_json?: string | null;
+  collect_to?: string | null;
+  collected_json?: string | null;
   fork: number;
   keep_agent: number | null;
   child_agent_id: string | null;
@@ -193,7 +202,8 @@ function ensureSwarmColumns(t: Agent, includeItems: boolean): void {
   };
   ensure("swarm_meta", [["prepare_state", "TEXT"], ["import_vm_ms", "INTEGER NOT NULL DEFAULT 0"], ["import_cost_usd", "REAL NOT NULL DEFAULT 0"]]);
   if (includeItems) {
-    ensure("swarm_items", [["done_seq", "INTEGER"], ["repo_id", "TEXT"], ["lineage", "TEXT"], ["fork_commit", "TEXT"], ["fork_tree", "TEXT"], ["head_commit", "TEXT"], ["diff_stat_json", "TEXT"], ["skipped_json", "TEXT"]]);
+    ensure("swarm_items", [["done_seq", "INTEGER"], ["repo_id", "TEXT"], ["lineage", "TEXT"], ["fork_commit", "TEXT"], ["fork_tree", "TEXT"], ["head_commit", "TEXT"], ["diff_stat_json", "TEXT"], ["skipped_json", "TEXT"],
+      ["collect_json", "TEXT"], ["collect_to", "TEXT"], ["collected_json", "TEXT"]]);
     sql.exec("CREATE INDEX IF NOT EXISTS idx_swarm_items_done_seq ON swarm_items(done_seq)");
   }
   swarmColsReady.add(t);
@@ -234,6 +244,9 @@ function ensureSwarmSql(t: Agent): void {
       spend_limit_usd REAL,
       timeout_seconds INTEGER,
       branch TEXT,
+      collect_json TEXT,
+      collect_to TEXT,
+      collected_json TEXT,
       fork INTEGER NOT NULL DEFAULT 0,
       keep_agent INTEGER,
       child_agent_id TEXT,
@@ -344,6 +357,7 @@ function rowToItemRecord(row: SwarmItemRow): SwarmItemRecord {
   const skipped = row.skipped_json ? (JSON.parse(row.skipped_json) as SwarmItemSkippedFile[]) : undefined;
   return {
     index: row.idx,
+    ...(row.collected_json != null ? { collected: JSON.parse(row.collected_json) as string[] } : {}),
     status: row.status,
     metadata: row.metadata_json ? (JSON.parse(row.metadata_json) as Record<string, unknown>) : null,
     agentId: row.child_agent_id,
@@ -425,7 +439,12 @@ export function validateSwarmCreateInput(env: Env, input: SwarmCreateInput): {
   defaultTarget: SwarmTarget | null;
   notify: TaskNotify | null;
   repo: NormalizedSwarmRepo | null;
+  collect?: string[];
+  collectTo?: string;
+  hasCollect: boolean;
   normalizedItems: Array<{
+    collect?: string[];
+    collectTo?: string;
     idx: number;
     prompt: string;
     target: SwarmTarget | null;
@@ -469,6 +488,10 @@ export function validateSwarmCreateInput(env: Env, input: SwarmCreateInput): {
     validateSwarmTargetConfig(env, defaultTarget);
   }
 
+  const defaults = normalizeCollectOptions(input.collect, input.collectTo);
+  const branch = typeof input.branch === "string" ? input.branch.trim() : undefined;
+  const fork = Boolean(input.fork || input.forkRepo);
+  assertCollectBranch(branch, fork, defaults.collect);
   const normalizedItems = input.items.map((raw, idx) => {
     if (typeof raw === "string") {
       if (!defaultTarget) {
@@ -476,6 +499,8 @@ export function validateSwarmCreateInput(env: Env, input: SwarmCreateInput): {
       }
       return {
         idx,
+        collect: undefined,
+        collectTo: undefined,
         prompt: normalizeSwarmPrompt(raw),
         target: null as SwarmTarget | null,
         metadata: null as Record<string, unknown> | null,
@@ -497,6 +522,10 @@ export function validateSwarmCreateInput(env: Env, input: SwarmCreateInput): {
     } else if (!defaultTarget) {
       throw apiError("invalid_request", `Item ${idx} requires a \`target\` when top-level \`target\` is omitted`);
     }
+    // Validate an item prefix against inherited patterns, storing only explicit overrides.
+    const options = normalizeCollectOptions(raw.collect ?? defaults.collect, raw.collectTo);
+    const itemBranch = typeof raw.branch === "string" ? raw.branch.trim() || null : null;
+    assertCollectBranch(itemBranch ?? branch, fork || Boolean(raw.fork || raw.forkRepo), options.collect);
     const itemSpend = normalizeOptionalSpendLimit(raw.spendLimitUsd, `items[${idx}].spendLimitUsd`);
     const itemTimeout =
       raw.timeoutSeconds !== undefined ? normalizeItemTimeoutSeconds(raw.timeoutSeconds) : null;
@@ -511,7 +540,9 @@ export function validateSwarmCreateInput(env: Env, input: SwarmCreateInput): {
           : null,
       spendLimitUsd: itemSpend ?? null,
       timeoutSeconds: itemTimeout,
-      branch: typeof raw.branch === "string" && raw.branch.trim() ? raw.branch.trim() : null,
+      branch: itemBranch,
+      collect: raw.collect == null ? undefined : options.collect,
+      collectTo: options.collectTo,
       fork: Boolean(raw.fork || raw.forkRepo),
       forkExplicitFalse: raw.fork === false || raw.forkRepo === false,
       keepAgent: typeof raw.keepAgent === "boolean" ? raw.keepAgent : null,
@@ -531,6 +562,8 @@ export function validateSwarmCreateInput(env: Env, input: SwarmCreateInput): {
     defaultTarget,
     notify,
     repo,
+    ...defaults,
+    hasCollect: Boolean(defaults.collect?.length || normalizedItems.some((item) => item.collect?.length)),
     normalizedItems: normalizedItems.map(({ forkExplicitFalse: _f, ...rest }) => rest),
   };
 }
@@ -574,6 +607,7 @@ export interface StartSwarmParams {
   tenantId: string;
   input: SwarmCreateInput;
   resolvedRepo?: SwarmRepoConfig | null;
+  hostRepo?: SwarmStoredConfig["hostRepo"];
   parentContext?: SwarmParentContext | null;
 }
 
@@ -604,6 +638,8 @@ export async function startSwarm(t: Agent, params: StartSwarmParams): Promise<Sw
     defaultTarget,
     notify,
     normalizedItems,
+    collect,
+    collectTo,
   } = validateSwarmCreateInput(t.env, input);
   const resolvedRepo = params.resolvedRepo ?? null;
   const prepareState: SwarmPrepareState = resolvedRepo?.source === "github" ? "pending" : "done";
@@ -617,6 +653,9 @@ export async function startSwarm(t: Agent, params: StartSwarmParams): Promise<Sw
   const now = Date.now();
   const storedConfig: SwarmStoredConfig = {
     target: sealedDefaultTarget,
+    collect,
+    collectTo,
+    hostRepo: params.hostRepo,
     concurrency,
     outputSchema:
       input.outputSchema && typeof input.outputSchema === "object" && !Array.isArray(input.outputSchema)
@@ -674,8 +713,8 @@ export async function startSwarm(t: Agent, params: StartSwarmParams): Promise<Sw
       t.ctx.storage.sql.exec(
         `INSERT INTO swarm_items (
            idx, status, prompt, target_json, metadata_json, output_schema_json,
-           spend_limit_usd, timeout_seconds, branch, fork, keep_agent, idempotency_key
-         ) VALUES (?1, 'pending', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)`,
+           spend_limit_usd, timeout_seconds, branch, fork, keep_agent, idempotency_key, collect_json, collect_to, collected_json
+         ) VALUES (?1, 'pending', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)`,
         item.idx,
         item.prompt,
         sealedTarget ? JSON.stringify(sealedTarget) : null,
@@ -687,6 +726,10 @@ export async function startSwarm(t: Agent, params: StartSwarmParams): Promise<Sw
         item.fork ? 1 : 0,
         item.keepAgent === null ? null : item.keepAgent ? 1 : 0,
         itemKeys[i]!,
+        item.collect ? JSON.stringify(item.collect) : null,
+        item.collectTo ?? null,
+        // Preserve the empty result even for items that fail before the worker returns.
+        (item.collect ?? collect) !== undefined ? "[]" : null,
       );
     }
 
@@ -1080,12 +1123,13 @@ export interface SwarmCompactItem {
   costUsd: number;
   repoId?: string;
   branch?: string;
+  collected?: string[];
   diffStat?: SwarmItemDiffStat;
   error?: { code: string; message: string };
 }
 
 function compactItem(
-  row: Pick<SwarmItemRow, "idx" | "status" | "summary" | "text" | "output_json" | "cost_usd" | "error_json" | "repo_id" | "branch" | "diff_stat_json">,
+  row: Pick<SwarmItemRow, "idx" | "status" | "summary" | "text" | "output_json" | "cost_usd" | "error_json" | "repo_id" | "branch" | "diff_stat_json" | "collected_json">,
   maxChars: number,
 ): SwarmCompactItem {
   const error = row.error_json ? (JSON.parse(row.error_json) as { code: string; message: string }) : null;
@@ -1093,6 +1137,7 @@ function compactItem(
   const diffStat = row.diff_stat_json ? (JSON.parse(row.diff_stat_json) as SwarmItemDiffStat) : null;
   return {
     index: row.idx,
+    ...(row.collected_json != null ? { collected: JSON.parse(row.collected_json) as string[] } : {}),
     status: row.status,
     summary: truncateSummary(source, maxChars).summary,
     costUsd: Number((Number(row.cost_usd ?? 0)).toFixed(8)),
@@ -1103,7 +1148,7 @@ function compactItem(
 
 // Only the head of a long reply or output is read: a compact row shows at most a few hundred characters of it.
 const COMPACT_COLUMNS = "idx, status, summary, CASE WHEN summary IS NULL OR summary = '' THEN substr(text, 1, 1000) END AS text, "
-  + "CASE WHEN (summary IS NULL OR summary = '') AND (text IS NULL OR text = '') THEN substr(output_json, 1, 1000) END AS output_json, cost_usd, error_json, repo_id, branch, diff_stat_json";
+  + "CASE WHEN (summary IS NULL OR summary = '') AND (text IS NULL OR text = '') THEN substr(output_json, 1, 1000) END AS output_json, cost_usd, error_json, repo_id, branch, diff_stat_json, collected_json";
 /**
  * A page of compact items stays under this many JSON characters, so Hosted MCP's pretty-printed result (indentation
  * adds about a fifth) never reaches its 100,000-character cap and loses `nextCursor`.
@@ -1427,6 +1472,9 @@ export function driveSwarm(t: Agent): Promise<void> {
       const isForkItem = row.fork === 1 || cfg.fork === true || Boolean(cfg.repo);
 
       let ephemeralAgentToCleanup: { agentId: string; agentKey: string } | null = null;
+      const itemCollect = row.collect_json ? JSON.parse(row.collect_json) as string[] : cfg.collect;
+      const itemCollectTo = row.collect_to ?? cfg.collectTo;
+      let collectedBranch: Parameters<typeof deleteCollectedChildBranch>[0] | undefined;
       let emptyForkToDelete: string | null = null;
       try {
         const res = await executeSwarmChild({
@@ -1474,6 +1522,35 @@ export function driveSwarm(t: Agent): Promise<void> {
         rt.runningAgents.delete(row.idx);
         if (res.ephemeral && !keepAgent) ephemeralAgentToCleanup = { agentId: res.agentId, agentKey: res.agentKey };
 
+        let collectionError: { code: string; message: string } | null = null;
+        if (res.status === "completed" && itemCollect?.length) {
+          // Keep the settled child's spend and usage even if its file transfer fails.
+          try {
+            const parent = cfg.parentContext;
+            const host = parent?.parentConfig.repoId
+              ? { ...parent.parentConfig, agentId: parent.parentAgentId }
+              : cfg.hostRepo;
+            if (!host) throw apiError("collect_no_host_repo", "Cannot collect files: swarm has no shared repository");
+            const childBranch = res.branch || host.branch;
+            const result = await collectChildFiles({
+              env: t.env, tenantId: meta.tenant_id, host,
+              child: { agentId: res.agentId, repoId: res.repoId, lineage: res.lineage ?? null, branch: childBranch, commitPending: res.commitPending },
+              patterns: itemCollect, collectTo: itemCollectTo,
+              defaultSubdir: sanitizeCollectChildSlug(`${meta.swarm_id}-item-${row.idx}`, `item-${row.idx}`),
+              signal: abortController.signal,
+            });
+            res.collected = result.collected;
+            collectedBranch = {
+              env: t.env, tenantId: meta.tenant_id, lineage: res.lineage ?? host.lineage,
+              childBranch, hostBranch: host.branch, childAgentId: res.agentId,
+            };
+          } catch (err) {
+            if (abortController.signal.aborted || timedOut) throw err;
+            const api = extractApiError(err);
+            collectionError = { code: api?.code ?? "item_failed", message: api?.message ?? (err instanceof Error ? err.message : String(err)) };
+          }
+        }
+
         // B1 + N3 + F9: flush VM delta only when pending, compute diffStat, fail closed on branch match, drop empty forks.
         const storedFork = t.ctx.storage.sql
           .exec<{ repo_id: string | null; lineage: string | null; fork_commit: string | null; fork_tree: string | null; branch: string | null }>(
@@ -1515,7 +1592,7 @@ export function driveSwarm(t: Agent): Promise<void> {
               : "failed";
         const { summary } = truncateSummary(res.text);
         const itemError =
-          res.error ??
+          collectionError ?? res.error ??
           (itemStatus === "failed"
             ? { code: "child_run_failed", message: `Child run ended with status '${res.status}'` }
             : null);
@@ -1541,9 +1618,10 @@ export function driveSwarm(t: Agent): Promise<void> {
                     fork_commit = ?15,
                     head_commit = ?16,
                     diff_stat_json = ?17,
-                    skipped_json = ?18
-              WHERE idx = ?19 AND status = 'running'`,
-            itemStatus,
+                    skipped_json = ?18,
+                    collected_json = ?19
+              WHERE idx = ?20 AND status = 'running'`,
+            collectionError ? "failed" : itemStatus,
             res.agentId,
             res.agentKey,
             res.runId,
@@ -1561,6 +1639,7 @@ export function driveSwarm(t: Agent): Promise<void> {
             finalHeadCommit,
             finalDiffStat ? JSON.stringify(finalDiffStat) : null,
             res.skippedFiles?.length ? JSON.stringify(res.skippedFiles) : null,
+            itemCollect !== undefined ? JSON.stringify(res.collected ?? []) : null,
             row.idx,
           );
           if (!budget && res.costUsd > 0) {
@@ -1571,6 +1650,11 @@ export function driveSwarm(t: Agent): Promise<void> {
           }
         });
 
+        if (ephemeralAgentToCleanup && collectedBranch) {
+          await cleanupEphemeralAgent(t.env, meta.tenant_id, res.agentId, res.agentKey);
+          ephemeralAgentToCleanup = null;
+          await deleteCollectedChildBranch(collectedBranch);
+        }
         if (budget?.isExhausted()) {
           markRemainingSkippedBudget();
         }

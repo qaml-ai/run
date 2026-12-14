@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { createCamelFsExecutionEnv } from "../worker/src/pi/camelfs-env.ts";
+import { ApiError } from "../worker/src/types.ts";
 import { CodemodeSandbox } from "@earendil-works/pi-codemode";
 import { CHUNK, FETCH_BYTES, scriptWithBytes } from "../codemode-sandbox/src/guest.ts";
 import { fetchGlobals } from "../worker/src/pi/codemode-bytes.ts";
@@ -202,4 +205,79 @@ test("QuickJS has no ambient network and round-trips binary file writes over Pi 
   assert.equal(files.get("view"), Buffer.from(png, "base64").subarray(1).toString("base64"));
   assert.ok(files.get("big") === Buffer.alloc(FETCH_BYTES, 255).toString("base64"));
   assert.equal(files.get("hello"), Buffer.from("world").toString("base64"));
+});
+
+test("raw fetch hints are conditional and preserve response bytes", async t => {
+  const body = new Uint8Array([255, 0, 1]);
+  const scrapeTools = ["web_fetch", "web_extract"] as const;
+  const fetcher = async (input: unknown) => new Response(body, { status: Number(String(input).split("/").pop()), statusText: "Origin" });
+  for (const status of [200, 403, 429, 404]) {
+    for (const enabled of [true, false]) {
+      const res = await codemodeFetch(url + "/" + status, { fetcher, ...(enabled ? { scrapeTools } : {}) });
+      const hint = enabled && (status === 403 || status === 429)
+        ? `HTTP ${status} on raw fetch(); for web pages use tools.web_fetch, tools.web_extract.` : undefined;
+      assert.equal(res.hint, hint);
+      assert.equal(res.statusText, hint ? `Origin (${hint})` : "Origin");
+      assert.equal(new Headers(res.headers).get("x-camelrun-hint"), hint ?? null);
+      assert.deepEqual([...res.bytes], [...body]);
+    }
+  }
+  const globals = fetchGlobals(async () => ({ fetcher, scrapeTools }));
+  const vm = new CodemodeSandbox({
+    globals: globals.map(g => ({ ...g, execute: (args: unknown) => g.execute(args, {} as never, {} as never) })),
+  });
+  t.after(() => vm.close());
+  const result = await vm.execute(scriptWithBytes(`
+    return Promise.all([403, 429].map(async status => {
+      const r = await fetch("${url}/" + status)
+      return r.hint.startsWith("HTTP " + status) && r.hint === r.headers.get("x-camelrun-hint")
+    }))
+  `, true, false));
+  if (!result.ok) assert.fail(result.error.message);
+  assert.deepEqual(result.value, [true, true]);
+});
+
+test("fetch diagnoses invalid input without exposing credentials", async () => {
+  const raw = "grep: /tmp/z: No such file or directory";
+  await assert.rejects(codemodeFetch(raw, {}), { message: `Fetch URL "${raw}" is missing a hostname` });
+  await assert.rejects(codemodeFetch("x".repeat(100), {}), { message: `Fetch URL "${"x".repeat(77)}..." is invalid` });
+  await assert.rejects(codemodeFetch("https://user:secret@example.com/", {}), { message: "Fetch URLs may not contain credentials" });
+});
+
+test("scratch spills stay local until exec and flush again when the cached VM disappears", async () => {
+  const calls: string[] = [];
+  const unexpected = async (): Promise<never> => assert.fail("unexpected repo or VM read");
+  const env = createCamelFsExecutionEnv({
+    env: {} as never, tenantId: "tenant", agentId: "agent",
+    ensureRepo: async () => ({ repoId: "repo", lineage: "lineage", branch: "main" }),
+    hasLiveVmSession: () => true,
+    getVmSession: () => ({ vmId: "old", leaseExpiresAt: Date.now() + 60_000 }),
+    client: {
+      read: unexpected, write: unexpected, ls: unexpected, readVmTmp: unexpected,
+      async writeVmTmp(_, { vmId, ops }) {
+        calls.push("flush " + vmId);
+        assert.deepEqual(ops.map(op => op.base64), ["c3BpbGw="]);
+        return { applied: true };
+      },
+      async ensureVm({ lineage, ref, holder }) {
+        return { vmId: "new", lineage, ref, holder, state: "running", headCommit: "head", leaseExpiresAt: Date.now() + 60_000 };
+      },
+      async execVm(vmId, _, { execId }) {
+        calls.push("exec " + vmId);
+        if (vmId === "old") throw new ApiError(410, "vm_stopped", "gone");
+        return { execId, exitCode: 0, stdout: "", stderr: "", cwd: "/workspace", timedOut: false,
+          durationMs: 1, billableMs: 1, commit: { changed: false, commit: "head", tree: "tree", filesChanged: [] } };
+      },
+    },
+  });
+  const ctx = BACKGROUND_CONTEXT;
+  const path = await env.createTempFile(undefined, ctx);
+  assert.ok(path.ok);
+  assert.ok((await env.writeFile(path.value, "spill", ctx)).ok);
+  const read = await env.readTextFile(path.value, ctx);
+  assert.ok(read.ok && read.value === "spill");
+  assert.deepEqual(calls, []);
+  const result = await env.exec("true", undefined, ctx);
+  assert.ok(result.ok, JSON.stringify(result));
+  assert.deepEqual(calls, ["flush old", "exec old", "flush new", "exec new"]);
 });

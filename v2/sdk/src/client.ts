@@ -3,7 +3,7 @@ import { isLocalTool, toWireToolDefinition } from "./tools.ts";
 import { createChannelsApi } from "./channels.ts";
 import { verifyWebhook } from "./webhooks.ts";
 import {
-  CamelRunError, type AccountSettings, type AddCreditsInput, type AgentConfig, type AgentDeleteOptions, type AgentDeletion, type AgentDefinition, type AgentListPage, type AgentSummary, type ByteStreamLike, type ListAgentsOptions,
+  CamelRunError, type AccountSettings, type AccountSettingsPatch, type AddCreditsInput, type AgentConfig, type AgentDeleteOptions, type AgentDeletion, type AgentDefinition, type AgentListPage, type AgentSummary, type ByteStreamLike, type ListAgentsOptions,
   type ApiToken, type BillingInfo, type BillingOptions, type CamelRunAdminOptions, type CamelRunOptions, type CreatedTenant, type CreateTenantOptions, type CreateTokenInput,
   type DecisionRequest, type DecisionResult, type DefinitionConfig, type DockerfileTranslation, type FetchLike, type SandboxLayout,
   type GenerateImageInput, type ImageRecord, type ListModelsOptions, type ListSkillsOptions, type ModelInfo, type RenderImageOptions, type RenderedImage, type LocalTool, type ProviderConfig, type RepoBlobUploadData, type RepoBlobUploadOptions, type RepoBlobUploadResult, type RepoCommit,
@@ -189,7 +189,7 @@ export class CamelRun {
 
   readonly settings = {
     get: (): Promise<AccountSettings> => this.requestJson("GET", "/v2/settings"),
-    update: (patch: { webProviders?: AccountSettings["webProviders"]; defaultModel?: string | null; setup?: "skipped" | "done" | null }): Promise<AccountSettings> => this.requestJson("PATCH", "/v2/settings", patch),
+    update: (patch: AccountSettingsPatch): Promise<AccountSettings> => this.requestJson("PATCH", "/v2/settings", patch),
   };
 
   readonly models = {

@@ -4,7 +4,7 @@
 
 ## In v2 (`/v2`)
 
-These facts hold for v2 (2026-12-01); the rest of this page is v1's.
+These facts hold for v2; the rest of this page is v1's.
 
 **Browser Use.** Store a Browser Use Cloud key with `PUT /v2/providers/browser-use` and `{ "apiKey": "…" }`.
 Use `/v2/key-scopes/:scope/providers/browser-use` for a scoped agent. See [Browser sessions](browser.md#browser-use-cloud).
@@ -38,10 +38,16 @@ platform's. `?include=unavailable` (or `?available=false`) adds the rest, each w
 | `model_retired` | its provider retired it, so requests to it fail on any key; the row has `replacement` (the model to move to) and `retiredOn`. See below |
 | `context_unknown` | your own model alias with no declared context window (`models` on its provider record) |
 
-On production's keys that is 344 usable models of 794 catalogued (OpenAI 40, Anthropic 16, Gemini 19, Azure 3,
-OpenRouter 266). The console's model pickers offer the usable ones.
+**DeepSeek V4.1-Flash-1214.** Use `camelrun/deepseek-flash` or `openrouter/deepseek/deepseek-v4.1-flash-1214`.
+Both take text and images with a 1,048,576-token context and up to 393,216 output tokens. Reasoning is optional.
+OpenRouter defaults to high. camelRun requests low unless you set a level. The direct
+`deepseek/deepseek-flash` still uses your DeepSeek key.
 
-`q` (text the id must contain, e.g. `?q=luna`) and `reasoning=true|false` narrow the list, as `provider` does. The same
+[OpenRouter pricing](https://openrouter.ai/deepseek/deepseek-v4.1-flash-1214) can vary by time of day.
+Platform credits pay the amount OpenRouter reports. The console, `GET /v2/models` and `list_models` show
+**At cost via OpenRouter** and list the short name alongside the full id in `aliases`.
+
+`q` (text the id or an alias must contain, e.g. `?q=luna`) and `reasoning=true|false` narrow the list, as `provider` does. The same
 model can be listed under several providers (`azure/gpt-6-luna`, `openai/gpt-6-luna`, `openrouter/openai/gpt-6-luna`):
 each is its own route and price, so nothing is merged. `?limit=` (1–100) and `?cursor=` return a page `{ defaultModel,
 total, nextCursor?, models }`; `detail=false` gives compact entries, paged or not; Hosted MCP `list_models` always pages (30
@@ -156,7 +162,7 @@ should pick a model that says `true`.
 
 Any model OpenRouter serves can be named as `openrouter/<its id>`, including one
 released today and not in `GET /v2/models` (OpenRouter models show as **At cost via
-OpenRouter**, [openrouter.ai/models](https://openrouter.ai/models)).
+OpenRouter**, [OpenRouter pricing](https://openrouter.ai/models)).
 On platform credits every `openrouter/*` call bills what OpenRouter reports (`usage.cost`,
 or `/api/v1/generation` if omitted). A missing charge is settled separately when the
 generation record arrives. Spend limits count a provisional token estimate while a
@@ -205,7 +211,7 @@ better or cheaper model without touching agents:
 - `camelrun/strong`, for judgment (review, plan, decide, final answers):
   `openrouter/google/gemini-4-carbon` on OpenRouter's flex
   [service tier](https://openrouter.ai/docs/guides/features/service-tiers) (slower, lower cost tier; billed
-  **at cost via OpenRouter** — see [openrouter.ai/models](https://openrouter.ai/models)).
+  **at cost via OpenRouter** — see [OpenRouter pricing](https://openrouter.ai/models)).
   When flex has no capacity, a request waits for it, asking again with backoff for up to 30
   seconds, then is made on the default tier; the rest of that turn stays there. `GET /v1/models`
   lists each route's tier as `serviceTiers`.

@@ -1,3 +1,4 @@
+import { resolveRunLimits } from "../worker/src/lib/run-limits.ts";
 import assert from "node:assert/strict";
 import { workerHooks } from "./helpers/worker-hooks.ts";
 import { test, type TestContext } from "node:test";
@@ -344,9 +345,11 @@ test("owe() pre-arms scheduleNextAlarm before flushSettlement so eviction mid-RP
 
 test("queueRunReport pre-arms scheduleNextAlarm before flushRunReports so eviction mid-flush leaves alarm armed", async (t) => {
   const state = makeDoState(t);
-  state.sql.exec("CREATE TABLE runs (id TEXT PRIMARY KEY, batched_into TEXT, error_json TEXT)");
+  state.sql.exec(`CREATE TABLE config (id INTEGER PRIMARY KEY, config_json TEXT);
+    CREATE TABLE runs (id TEXT PRIMARY KEY, batched_into TEXT, error_json TEXT, started_at INTEGER,
+      ended_at INTEGER, config_hash TEXT, billing_model TEXT, usage_json TEXT, tool_calls_json TEXT, files_changed_json TEXT)`);
   state.sql.exec(RUN_REPORT_SCHEMA);
-  state.sql.exec("INSERT INTO runs VALUES ('run_1', NULL, NULL)");
+  state.sql.exec("INSERT INTO runs (id, batched_into, error_json) VALUES ('run_1', NULL, NULL)");
 
   const order: string[] = [];
   let flushEntered!: () => void;
@@ -585,6 +588,8 @@ test("watchActiveRun pre-arms scheduleNextAlarm before flushSettlement when PI_A
     outputSchema: null,
     outputSchemaRetries: undefined,
     spendLimitUsd: null,
+    runLimits: resolveRunLimits({}),
+    limitError: null,
     spendLimitError: null,
     delegatedCostUsd: 0,
     billingModel: "mock/default",

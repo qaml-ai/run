@@ -447,12 +447,15 @@ function ensureColumns(sql: SqlStorage, table: string, specs: ReadonlyArray<read
   ]);
   ensureColumns(t.ctx.storage.sql, "schedules", [["time_zone", "TEXT"]]);
   ensureColumns(t.ctx.storage.sql, "app_webhook_deliveries", [["required", "INTEGER NOT NULL DEFAULT 1"]]);
+  ensureColumns(t.ctx.storage.sql, "run_reports", [["meta_json", "TEXT"]]);
   const addedRunsCols = ensureColumns(t.ctx.storage.sql, "runs", [
+    ["config_hash", "TEXT"],
     ["spend_limit_usd", "REAL"],
     ["actor", "TEXT"],
     ["session_budget_usd", "REAL"],
     ["origin_json", "TEXT"],
     ["baseline_entry_id", "INTEGER"],
+    ["run_limits_json", "TEXT"],
     ["pi_progress_json", "TEXT"],
     ["output_schema_retries", "INTEGER"],
     // A run's verify step and its result (lib/run-verify.ts).
@@ -467,6 +470,7 @@ function ensureColumns(sql: SqlStorage, table: string, specs: ReadonlyArray<read
     ["supersedes_inputs", "INTEGER"],
     // Per-tenant admission queue state: 'enqueuing' | 'waiting_slot' | 'admitted' | NULL.
     ["admission_state", "TEXT"],
+    ["admission_origin", "TEXT NOT NULL DEFAULT 'api'"],
     // Epoch ms when the run entered the per-tenant admission queue.
     ["queued_at", "INTEGER"],
     // Workspace checkpoint state (`{ pending?: boolean; skipped?: Array<{ path, size, limit? }> }`) for swarm settle.

@@ -1,4 +1,5 @@
 import type { AssistantMessageEvent } from "@earendil-works/pi-ai";
+import { defineExtension, hook, ToolTask, type Extension } from "@earendil-works/pi-durable";
 
 /**
  * Provider-agnostic mid-stream runaway output guard.
@@ -8,9 +9,8 @@ import type { AssistantMessageEvent } from "@earendil-works/pi-ai";
  * 1. Repeated-output loop detection on `text_delta` and `thinking_delta`: aborts immediately when a text or thinking
  *    channel emits a contiguous exact periodic repetition (period 1..1024 chars, >= 6 consecutive repeats,
  *    >= 3,072 chars total). Tool arguments use stricter thresholds (CE-124).
- * 2. Model/caller output token ceiling enforcement: enforces an explicit caller `maxTokens` cap (or the model's own
- *    catalog `maxTokens`) if a provider ignores `max_tokens` and streams past it. Does not introduce any lower default
- *    cap below the model's catalog `maxTokens`.
+ * 2. Per-turn and cumulative output limits, the model/caller ceiling, and estimated spend.
+ *    Estimates supplement settled usage while the provider has yet to report the current turn.
  *
  * Runs purely on the streaming layer so normal golden request bodies remain unchanged while misbehaving upstream
  * streams are closed immediately to stop token generation and billing.
@@ -18,6 +18,29 @@ import type { AssistantMessageEvent } from "@earendil-works/pi-ai";
 
 export const RUNAWAY_OUTPUT_ERROR_CODE = "runaway_output";
 export const RUNAWAY_OUTPUT_ERROR_PREFIX = "runaway_output:";
+
+export const SPEND_LIMIT_ERROR_PREFIX = "spend_limit_exceeded:";
+export const OUTPUT_LIMIT_ERROR_PREFIX = "output_limit_exceeded:";
+export const MODEL_STREAM_STALLED_PREFIX = "model_stream_stalled:";
+
+export function classifyStreamGuardError(detail: string | undefined): { code: string; message: string } | null {
+  const text = detail?.trim();
+  if (!text) return null;
+  if (isRunawayOutputError(text)) return runawayOutputError(text);
+  for (const [prefix, fallback] of [
+    [SPEND_LIMIT_ERROR_PREFIX, "Run spend limit exceeded"],
+    [OUTPUT_LIMIT_ERROR_PREFIX, "Run output limit exceeded"],
+    [MODEL_STREAM_STALLED_PREFIX, "Model stream stalled"],
+  ] as const) {
+    if (text.startsWith(prefix)) return { code: prefix.slice(0, -1), message: text.slice(prefix.length).trim() || fallback };
+  }
+  return null;
+}
+
+// Pi retries on HTTP status substrings even inside token counts, seconds and decimal prices.
+export function guardMessage(message: string): string {
+  return message.replace(/(?=50[234]|429)(\d)/g, "$1\u2009");
+}
 
 export const REPEAT_WINDOW_CHARS = 8_192;
 export const REPEAT_MIN_SPAN_CHARS = 3_072;
@@ -37,7 +60,8 @@ export interface RepetitionMatch {
 }
 
 export interface RunawayTrip {
-  kind: "repetition_loop" | "max_turn_output_tokens";
+  errorCode: "runaway_output" | "output_limit_exceeded" | "spend_limit_exceeded";
+  kind: "repetition_loop" | "max_turn_output_tokens" | "max_run_output_tokens" | "spend_limit";
   channel: RunawayChannel;
   message: string;
   estimatedOutputTokens: number;
@@ -142,11 +166,42 @@ interface ChannelState {
   charsSinceCheck: number;
 }
 
-// CE-124: require both a long span and at least 1,024 short repeats. Check inside large deltas too,
-// since a provider may deliver an entire argument (including its closing JSON) in one event.
-const TOOL_LOOP = { minSpanChars: 32_768, maxPeriodChars: 64, minCycles: 1_024 };
-const TOOL_WINDOW = TOOL_LOOP.maxPeriodChars * TOOL_LOOP.minCycles;
-const TOOL_INTERVAL = 4_096;
+// CE-124: check inside large deltas before closing JSON obscures a repeated tail.
+const TOOL_INTERVAL = 2_048;
+type ToolTier = { window: number; minSpanChars: number; maxPeriodChars: number; minCycles: number; structured: boolean };
+const toolTiers: readonly ToolTier[] = [
+  { window: 12_288, minSpanChars: 6_144, maxPeriodChars: 256, minCycles: 24, structured: false },
+  { window: 32_768, minSpanChars: 24_576, maxPeriodChars: 1_024, minCycles: 24, structured: true },
+];
+const bashLoopTiers: readonly ToolTier[] = [
+  { window: 8_192, minSpanChars: 4_096, maxPeriodChars: 64, minCycles: 128, structured: false },
+];
+
+function exemptToolSample(sample: string, period: number, structured: boolean): boolean {
+  // Two cycles can start halfway through an escaped newline.
+  if (/^[nrt]/.test(sample) && sample.endsWith("\\")) sample = "\\" + sample.slice(0, -1);
+  if (/^[A-Za-z0-9+/=_-]+$/.test(sample) || /^(?:\s|\\[nrt])+$/.test(sample)) return true;
+  if (!structured) return /\\[nrt]|[\n\r\t{},<>]/.test(sample);
+
+  // Align one full period to a tag or row boundary, regardless of where the delta ended.
+  const tag = sample.indexOf("<");
+  if (tag >= 0 && tag < period && /^(?:<[^<>]+>|\s|\\[nrt])+$/.test(sample.slice(tag, tag + period))) return true;
+  const newline = /\r?\n|(?:\\r)?\\n/.exec(sample);
+  if (!newline || newline.index >= period) return false;
+  const start = (newline.index + newline[0].length) % period;
+  const linePeriod = sample.slice(start, start + period);
+  return /^(?:[A-Za-z0-9_.\-+ ]+(?:[,\t][A-Za-z0-9_.\-+ ]+)+(?:\r?\n|(?:\\r)?\\n))+$/.test(linePeriod);
+}
+
+function matchToolTiers(tail: string, tiers: readonly ToolTier[]): RepetitionMatch | null {
+  for (const tier of tiers) {
+    const match = detectTail(tail, tier.window, tier);
+    if (!match) continue;
+    const sample = tail.slice(-2 * match.period);
+    if (!exemptToolSample(sample, match.period, tier.structured)) return match;
+  }
+  return null;
+}
 
 function observeToolArgs(state: ChannelState, delta: string): RepetitionMatch | null {
   for (let offset = 0; offset < delta.length;) {
@@ -156,16 +211,22 @@ function observeToolArgs(state: ChannelState, delta: string): RepetitionMatch | 
     state.charsSinceCheck += size;
     if (state.charsSinceCheck < TOOL_INTERVAL) break;
     state.charsSinceCheck = 0;
-    if (state.tail.length > 2 * TOOL_WINDOW) state.tail = state.tail.slice(-TOOL_WINDOW);
-    const match = detectTail(state.tail, TOOL_WINDOW, TOOL_LOOP);
-    if (!match) continue;
-    // Even exact runs can be base64 (zero-filled files), indentation, repeated rows, JSON or markup.
-    // Inspect two cycles so an escaped newline split across the period boundary still matches.
-    const sample = state.tail.slice(-2 * match.period);
-    if (/^(?:[A-Za-z0-9+/=_-]+|\s+)$/.test(sample) || /\\[nrt]|[{},<>]/.test(sample)) continue;
-    return match;
+    if (state.tail.length > 65_536) state.tail = state.tail.slice(-32_768);
+    const match = matchToolTiers(state.tail, toolTiers);
+    if (match) return match;
   }
   return null;
+}
+
+export interface RunawayOutputGuardOptions {
+  /** Catalog or caller ceiling, separate from the explicit per-turn run limit. */
+  maxOutputTokens?: number;
+  maxTurnOutputTokens?: number | null;
+  maxRunOutputTokens?: number | null;
+  priorRunOutputTokens?: number;
+  spendLimitUsd?: number | null;
+  priorRunSpendUsd?: number;
+  outputUsdPerMillionTokens?: number | null;
 }
 
 export class RunawayOutputGuard {
@@ -177,8 +238,11 @@ export class RunawayOutputGuard {
   private readonly toolArgs = new Map<number, ChannelState>();
   private totalChars = 0;
 
-  constructor(options?: { maxOutputTokens?: number }) {
-    this.maxOutputTokens = maxTurnOutputTokens(options?.maxOutputTokens);
+  private readonly options: RunawayOutputGuardOptions;
+
+  constructor(options: RunawayOutputGuardOptions = {}) {
+    this.options = options;
+    this.maxOutputTokens = maxTurnOutputTokens(options.maxOutputTokens);
   }
 
   get estimatedOutputTokens(): number {
@@ -216,29 +280,180 @@ export class RunawayOutputGuard {
     }
     if (match) {
       return {
+        errorCode: "runaway_output",
         kind: "repetition_loop",
         channel,
         estimatedOutputTokens: this.estimatedOutputTokens,
         ...(this.maxOutputTokens !== undefined ? { maxOutputTokens: this.maxOutputTokens } : {}),
         repetition: match,
         // Avoid retryable-error substrings such as "terminated" or "timeout" so pi-durable fails cleanly once.
-        message: `${RUNAWAY_OUTPUT_ERROR_PREFIX} stopped model stream after detecting a repeated output loop (${match.cycles} consecutive repeats of a ${match.period}-char pattern across ${match.spanChars} chars in ${channel})`,
+        message: guardMessage(`${RUNAWAY_OUTPUT_ERROR_PREFIX} repeated output (${match.cycles} consecutive repeats of a ${match.period}-char pattern across ${match.spanChars} chars in ${channel})`),
       };
     }
 
-    if (this.maxOutputTokens !== undefined) {
-      const estTokens = this.estimatedOutputTokens;
-      if (estTokens > this.maxOutputTokens) {
+    const estTokens = this.estimatedOutputTokens;
+    const { maxTurnOutputTokens: turnCap, maxRunOutputTokens: runCap, spendLimitUsd, outputUsdPerMillionTokens: price } = this.options;
+    const base = { channel, estimatedOutputTokens: estTokens } as const;
+    if (turnCap != null && estTokens > turnCap) {
+      return {
+        ...base, errorCode: "output_limit_exceeded", kind: "max_turn_output_tokens", maxOutputTokens: turnCap,
+        message: guardMessage(`${OUTPUT_LIMIT_ERROR_PREFIX} turn output (${estTokens} tokens > ${turnCap} token limit)`),
+      };
+    }
+    const totalOut = (this.options.priorRunOutputTokens ?? 0) + estTokens;
+    if (runCap != null && totalOut > runCap) {
+      return {
+        ...base, errorCode: "output_limit_exceeded", kind: "max_run_output_tokens", maxOutputTokens: runCap,
+        message: guardMessage(`${OUTPUT_LIMIT_ERROR_PREFIX} run output (${totalOut} tokens > ${runCap} token limit)`),
+      };
+    }
+    if (this.maxOutputTokens !== undefined && estTokens > this.maxOutputTokens) {
+      return {
+        ...base, errorCode: "runaway_output", kind: "max_turn_output_tokens", maxOutputTokens: this.maxOutputTokens,
+        message: guardMessage(`${RUNAWAY_OUTPUT_ERROR_PREFIX} turn output (${estTokens} tokens > ${this.maxOutputTokens} token cap)`),
+      };
+    }
+    if (spendLimitUsd != null && price != null && price > 0 && estTokens > 0) {
+      const cost = (this.options.priorRunSpendUsd ?? 0) + estTokens * price / 1_000_000;
+      if (cost >= spendLimitUsd) {
         return {
-          kind: "max_turn_output_tokens",
-          channel,
-          estimatedOutputTokens: estTokens,
-          maxOutputTokens: this.maxOutputTokens,
-          message: `${RUNAWAY_OUTPUT_ERROR_PREFIX} stopped model stream at per-turn output limit (${estTokens} tokens > ${this.maxOutputTokens} token cap)`,
+          ...base, errorCode: "spend_limit_exceeded", kind: "spend_limit",
+          message: guardMessage(`${SPEND_LIMIT_ERROR_PREFIX} run spend ($${cost.toFixed(6)} >= $${spendLimitUsd.toFixed(6)})`),
         };
       }
     }
-
     return null;
   }
+}
+
+export interface DegenerateToolCallMatch {
+  kind: "repeated_shell_stage" | "repetition_loop";
+  reason: string;
+}
+
+function* unquotedPositions(text: string, state = { quote: "" }): Generator<number> {
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (ch === "\\" && state.quote !== "'") i++;
+    else if (state.quote) {
+      if (ch === state.quote) state.quote = "";
+    } else if (ch === "'" || ch === '"') state.quote = ch;
+    else yield i;
+  }
+}
+
+function stripHeredocs(command: string): string {
+  if (!command.includes("<<")) return command;
+  const lines = command.split("\n");
+  const state = { quote: "" };
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    for (const pos of unquotedPositions(line, state)) {
+      if (!line.startsWith("<<", pos) || line[pos - 1] === "<") continue;
+      const opener = /^<<(-?)\s*(?:'([A-Za-z0-9_]+)'|"([A-Za-z0-9_]+)"|([A-Za-z_][A-Za-z0-9_]*))/.exec(line.slice(pos));
+      if (!opener) continue;
+      const delim = opener[2] ?? opener[3] ?? opener[4];
+      let end = i + 1;
+      while (end < lines.length) {
+        const candidate = lines[end]!;
+        if ((opener[1] ? candidate.replace(/^\t+/, "") : candidate.trim()) === delim) break;
+        end++;
+      }
+      if (end === lines.length) return lines.join("\n");
+      lines.fill("", i + 1, end);
+      i = end;
+      state.quote = "";
+      break;
+    }
+  }
+  return lines.join("\n");
+}
+
+function repeatedShellStage(command: string): DegenerateToolCallMatch | null {
+  let start = 0;
+  let connector = "";
+  let previousConnector = "";
+  let previousStage = "";
+  let count = 0;
+  function finishStage(end: number): DegenerateToolCallMatch | null {
+    const stage = command.slice(start, end).replace(/\s+/g, " ").trim();
+    if (!stage) return null;
+    count = connector && stage.length <= 40
+      ? (connector === previousConnector && stage === previousStage ? count + 1 : 1)
+      : 0;
+    previousConnector = connector;
+    previousStage = stage;
+    return count >= 64 ? {
+      kind: "repeated_shell_stage",
+      reason: `stage "${connector}${stage}" repeated ${count} times consecutively`,
+    } : null;
+  }
+  for (const pos of unquotedPositions(command)) {
+    if (pos < start) continue;
+    const ch = command[pos]!;
+    const paired = (ch === "&" || ch === "|") && command[pos + 1] === ch;
+    if (!paired && ch !== "|" && ch !== ";" && ch !== "\n") continue;
+    const match = finishStage(pos);
+    if (match) return match;
+    connector = paired ? ch + ch : ch === "\n" ? ";" : ch;
+    start = pos + connector.length;
+  }
+  return finishStage(command.length);
+}
+
+function scanTextAtIntervals(text: string, tiers: readonly ToolTier[]): RepetitionMatch | null {
+  const minSpan = Math.min(...tiers.map(t => t.minSpanChars));
+  if (text.length < minSpan) return null;
+  const maxWindow = Math.max(...tiers.map(t => t.window));
+  for (let pos = TOOL_INTERVAL; ; pos += TOOL_INTERVAL) {
+    pos = Math.min(pos, text.length);
+    const match = matchToolTiers(text.slice(Math.max(0, pos - maxWindow), pos), tiers);
+    if (match) return match;
+    if (pos === text.length) return null;
+  }
+}
+
+function scanToolValues(args: unknown): RepetitionMatch | null {
+  const pending = [args];
+  while (pending.length) {
+    const value = pending.pop();
+    if (typeof value === "string") {
+      const match = scanTextAtIntervals(value, toolTiers);
+      if (match) return match;
+    } else if (value && typeof value === "object") {
+      for (const item of Object.values(value)) pending.push(item);
+    }
+  }
+  return null;
+}
+
+// Providers can deliver complete calls without streaming enough argument deltas for CE-124.
+export function detectDegenerateToolCall(toolName: string, args: unknown): DegenerateToolCallMatch | null {
+  let loop: RepetitionMatch | null;
+  if (toolName === "bash" && args && typeof args === "object" && "command" in args && typeof args.command === "string") {
+    const stripped = stripHeredocs(args.command);
+    const stage = repeatedShellStage(stripped);
+    if (stage) return stage;
+    loop = scanTextAtIntervals(stripped, bashLoopTiers);
+  } else {
+    loop = scanToolValues(args);
+  }
+  return loop ? {
+    kind: "repetition_loop",
+    reason: `${loop.cycles} consecutive repeats of a ${loop.period}-char pattern`,
+  } : null;
+}
+
+export function createDegenerateToolGuardExtension(): Extension {
+  return defineExtension({
+    name: "camelrun-degenerate-tool-guard",
+    hooks: [hook(ToolTask, {
+      beforeTool(call) {
+        const match = detectDegenerateToolCall(call.name, call.arguments);
+        if (match) return {
+          block: `Rejected degenerate repeated command (${match.reason}). The command was not executed; retry with a concise non-repetitive command.`,
+        };
+      },
+    })],
+  });
 }

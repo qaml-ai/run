@@ -6,18 +6,24 @@ a Basin Pipelines stream, and a pipeline writes it into the Iceberg table `camel
 `camelrun-v2-analytics` (Basin Catalog). The table keeps what we keep; nothing expires it. Setup:
 `docs/operations/deploy-your-own-cloudflare.md#long-term-analytics`.
 
+Production enables the copy on all three analytics writers, `camelrun-v2-prod`, `camelrun-v2-prod-tenant` and
+`camelrun-v2-prod-camelfs`. They send schema v5 records to `camelrun_runs_stream` (`6e46786d412f494a99a4ed8915a6921a`).
+`camelrun_runs_pipeline` forwards them to `camelrun_runs_sink`, which writes `camelrun.runs` with zstd compression
+and a 300 s roll interval in the Basin Catalog warehouse `85bbd288051330fb51ee1c86031a299b_camelrun-v2-analytics`.
+
 ## What is sent
 
 The same point Analytics Engine gets, with names instead of positions, one record per point:
 
 | Column | Analytics Engine | Type |
 | --- | --- | --- |
-| `schema_version` | (none) | int32, 4 (3 added `boot_source` and `sandbox_size`, 2026-12-04; 4 added `isolate_first` and `object_first`, 2026-12-06) |
+| `schema_version` | (none) | int32, 5 (3 added `boot_source` and `sandbox_size`, 2026-12-04; 4 added `isolate_first` and `object_first`, 2026-12-06; 5 added `config_hash`, 2026-12-14) |
 | `ts` | `timestamp` | timestamp (the Worker's clock at the write) |
 | `event`, `tenant_id`, `agent_id`, `run_id`, `status`, `model`, `error_code`, `error_summary`, `definition_slug`, `billing_mode` | `blob1`..`blob10` | string |
 | `stripe_event_id`, `stripe_event_type`, `stripe_payment_intent_id`, `stripe_object_id` | `blob11`..`blob14` | string (Stripe webhooks) |
 | `boot_source`, `sandbox_size` | `blob15`..`blob16` | string (run events: the first command's boot source and the sandbox size; `v2/docs/MONITORING.md#speed`) |
 | `isolate_first`, `object_first` | `blob17`..`blob18` | string, `true`, `false` or empty (camelFS Durable Object points: `vm_boot`, `camelfs_do_activation`; `v2/docs/COLD_BOOT.md#cold-objects`) |
+| `config_hash` | `blob19` | optional string: agent configuration digest at creation or run submission. Empty on earlier writers and points; `blob1`..`blob18` stay in place for backward compatibility. |
 | `duration_ms`, `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `cost_usd`, `vm_ms`, `tool_call_count`, `files_changed_count`, `image_count`, `agent_ms` | `double1`..`double11` | float64 |
 | `extra` | `double12`..`double20` | list of float64 (run_report_flush: `[itemCount]`; vm_boot: the phase ms; run events: `[vmBootMs, environmentWaitMs, firstToolMs, firstTokenMs]`) |
 

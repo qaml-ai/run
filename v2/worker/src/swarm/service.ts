@@ -7,6 +7,7 @@ import { getAgentStub } from "../agent/shared.ts";
 import { CamelFsClient } from "../camelfs.ts";
 import { resolveGitHubCredential } from "../credentials/github-use.ts";
 import { randomId } from "../crypto.ts";
+import { assertCollectBranch } from "../lib/child-collect.ts";
 import { apiError } from "../lib/error-codes.ts";
 import { computeRepoDiff } from "../lib/repo-diff.ts";
 import { hasScope, assertScope } from "../lib/scopes.ts";
@@ -41,29 +42,32 @@ export async function callSwarmRpc<T>(method: string, fn: () => Promise<T>): Pro
   }
 }
 
+type TargetPreflight = { model?: string; keyScope?: string | null; repoId?: string | null; branch?: string };
+
 async function preflightTarget(
   tenant: TenantStub,
   target: SwarmTarget,
   auth: AuthContext,
-): Promise<{ model?: string; keyScope?: string | null; repoId?: string | null }> {
+): Promise<TargetPreflight> {
   const norm = normalizeSwarmTarget(target);
   if (norm.kind === "agent") {
     const existing = await tenant.resolveAgent(norm.agentIdOrKey);
     if (!existing) throw apiError("agent_not_found", `Target agent '${norm.agentIdOrKey}' not found`);
-    return { model: existing.model || undefined, keyScope: existing.keyScope ?? null, repoId: existing.repoId ?? null };
+    return { model: existing.model || undefined, keyScope: existing.keyScope ?? null, repoId: existing.repoId ?? null, branch: existing.branch };
   }
   if (norm.kind === "definition") {
     const def = await tenant.getDefinition(norm.definition);
     if (!def) throw apiError("definition_not_found", `Agent definition '${norm.definition}' not found`);
     assertMayRunDefinitionWorkers(auth, norm.definition, def.config as { credentials?: unknown });
-    const defCfg = def.config as { model?: string; keyScope?: string | null; repoId?: string | null };
+    const defCfg = def.config as TargetPreflight;
     return {
       model: norm.overrides.model ?? defCfg.model,
+      branch: norm.overrides.branch ?? defCfg.branch,
       keyScope: norm.overrides.keyScope !== undefined ? norm.overrides.keyScope : (defCfg.keyScope ?? null),
       repoId: norm.overrides.repoId !== undefined ? norm.overrides.repoId : (defCfg.repoId ?? null),
     };
   }
-  return { model: norm.config.model, keyScope: norm.config.keyScope ?? null, repoId: norm.config.repoId ?? null };
+  return { model: norm.config.model, keyScope: norm.config.keyScope ?? null, repoId: norm.config.repoId ?? null, branch: norm.config.branch };
 }
 
 async function resolveBaseRepoRef(
@@ -133,12 +137,14 @@ export async function createSwarm(
 
   const fundingTargets = new Map<string, { model?: string; keyScope?: string | null }>();
   const explicitRepoIds = new Set<string>();
+  let missingRepo = false;
   if (validated.repo?.kind === "camelfs") {
     explicitRepoIds.add(validated.repo.repoId);
   }
-  const recordPreflight = (info: { model?: string; keyScope?: string | null; repoId?: string | null }, where: string) => {
+  const recordPreflight = (info: TargetPreflight, where: string) => {
     const key = `${info.model ?? ""}\0${info.keyScope ?? ""}`;
     if (!fundingTargets.has(key)) fundingTargets.set(key, { model: info.model, keyScope: info.keyScope });
+    if (!info.repoId) missingRepo = true;
     if (info.repoId) {
       if (validated.repo && (validated.repo.kind !== "camelfs" || validated.repo.repoId !== info.repoId)) {
         throw apiError("invalid_request", `${where}: \`repoId\` ('${info.repoId}') conflicts with top-level \`repo\``);
@@ -146,14 +152,33 @@ export async function createSwarm(
       explicitRepoIds.add(info.repoId);
     }
   };
-  if (validated.defaultTarget !== null) recordPreflight(await preflightTarget(tenant, validated.defaultTarget, auth), "target");
-  const checkedTargets = new Set<string>();
+  const checkedTargets = new Map<string, TargetPreflight>();
+  const checkTarget = async (target: SwarmTarget, where: string) => {
+    const key = JSON.stringify(target);
+    const cached = checkedTargets.get(key);
+    if (cached) return cached;
+    const info = await preflightTarget(tenant, target, auth);
+    recordPreflight(info, where);
+    checkedTargets.set(key, info);
+    return info;
+  };
+  const defaultInfo = validated.defaultTarget !== null ? await checkTarget(validated.defaultTarget, "target") : undefined;
+  const fork = Boolean(body.fork || body.forkRepo || validated.repo);
   for (const item of validated.normalizedItems) {
-    if (item.target === null) continue;
-    const key = JSON.stringify(item.target);
-    if (checkedTargets.has(key)) continue;
-    checkedTargets.add(key);
-    recordPreflight(await preflightTarget(tenant, item.target, auth), `items[${item.idx}].target`);
+    // Cache target lookups, but check each item's effective policy even when targets repeat.
+    const info = item.target === null ? defaultInfo : await checkTarget(item.target, `items[${item.idx}].target`);
+    const branch = item.branch ?? body.branch ?? info?.branch;
+    assertCollectBranch(branch?.trim(), fork || item.fork, item.collect ?? validated.collect);
+  }
+
+  if (validated.hasCollect) {
+    if (!explicitRepoIds.size) {
+      throw apiError("collect_no_host_repo", "Cannot collect files: swarm has no shared repository (configure `repoId` on the target or definition)");
+    }
+    if (explicitRepoIds.size > 1 || missingRepo) {
+      throw apiError("collect_cross_lineage_unsupported", "Cannot collect files across multiple distinct repositories");
+    }
+    assertScope(auth, "repo:write", "Collecting worker files requires the repo:write scope");
   }
 
   // B6: require `repo:read` whenever top-level `repo` or any target/item/definition `repoId` is given.
@@ -164,6 +189,7 @@ export async function createSwarm(
   const validatedRepos = new Map<string, RepoRecord>();
   for (const repoId of explicitRepoIds) validatedRepos.set(repoId, await tenant.getRepo(repoId));
 
+  const host = validated.hasCollect ? validatedRepos.values().next().value : undefined;
   let resolvedRepo: SwarmRepoConfig | null = null;
   if (validated.repo?.kind === "camelfs") {
     const baseRepo = validatedRepos.get(validated.repo.repoId)!;
@@ -197,6 +223,7 @@ export async function createSwarm(
   );
   const swarm = await callSwarmRpc("startSwarm", () =>
     getAgentStub(env, swarmDoName(tenantId, entry.id)).startSwarm({
+      ...(host ? { hostRepo: { repoId: host.repoId, lineage: host.lineage, branch: host.defaultRef || "refs/heads/main" } } : {}),
       swarmId: entry.id, tenantId, input: { ...body, ...(idempotencyKey ? { idempotencyKey } : {}) }, resolvedRepo,
     }),
   );
