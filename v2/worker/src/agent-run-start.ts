@@ -42,6 +42,7 @@ export async function releasePreacquiredSlot(
 
 /** What `TenantDO.authorizeAndPrepareRun` (or OAuth slot prep) returns that a run start needs. */
 export interface PreparedRun {
+  origin?: StartRunHints["origin"];
   agentId: string;
   balanceUsd?: number;
   billing?: StartRunHints["prefetchedBilling"];
@@ -52,9 +53,9 @@ export interface PreparedRun {
   runAdmitted?: boolean;
 }
 
-export type RunCredentials =
+export type RunCredentials = { origin?: import("./admission-events.ts").AdmissionOrigin } & (
   | { kind: "tenant" | "agent"; tenantId: string; tokenHash: string; agentId?: string }
-  | { kind: "oauth"; tenantId: string; grantId: string };
+  | { kind: "oauth"; tenantId: string; grantId: string });
 
 type StartFn = (stub: ReturnType<typeof getAgentStub>, hints: StartRunHints) => Promise<RunRecord>;
 
@@ -68,6 +69,7 @@ async function prepareCredsRun(
   const tenantStub = getTenantStub(env, creds.tenantId);
   if (creds.kind !== "oauth") {
     return tenantStub.authorizeAndPrepareRun({
+      origin: creds.origin,
       credKind: creds.kind,
       tokenHash: creds.tokenHash,
       agentIdFromToken: creds.kind === "agent" ? creds.agentId : undefined,
@@ -90,7 +92,7 @@ async function prepareCredsRun(
       defaultModel: profile?.effectiveDefaultModel ?? profile?.defaultModel,
     };
   }
-  const lease = await tenantStub.acquireSlot(preacquireRunId, entry.id, undefined, undefined, { consumeRateToken: true });
+  const lease = await tenantStub.acquireSlot(preacquireRunId, entry.id, undefined, undefined, { consumeRateToken: true, origin: creds.origin });
   return {
     agentId: entry.id,
     slotAcquired: true,
@@ -114,7 +116,7 @@ async function prepareAndStart(
     env,
     ctx,
     creds.tenantId,
-    prep,
+    { ...prep, origin: creds.origin },
     preacquireRunId,
     (stub, hints) => {
       // Older AgentDOs default to rejection and need an explicit opt-in to wait.
@@ -155,6 +157,7 @@ export async function startPreparedRun(
 
   try {
     return await start!(getAgentStub(env, prep.agentId), {
+      ...(prep.origin && { origin: prep.origin }),
       runId: preacquireRunId,
       preacquiredSlot: Boolean(prep.slotAcquired),
       defaultModel: prep.defaultModel,

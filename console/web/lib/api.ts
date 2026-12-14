@@ -826,3 +826,21 @@ export const formatBytes = (value: number) => {
   for (; size >= 1024 && index < units.length - 1; index++) size /= 1024;
   return `${index ? size.toFixed(1) : size} ${units[index]}`;
 };
+
+interface AdmissionCounts {
+  events: number;
+  refused: number;
+  queued: number;
+  expired: number;
+  avgWaitMs: number | null;
+  p90WaitMs: number | null;
+  maxWaitMs: number | null;
+}
+
+export interface AdmissionEventsSummary {
+  window: { since: number; until: number };
+  groupBy: "kind";
+  truncated: boolean;
+  totals: AdmissionCounts;
+  groups: Array<AdmissionCounts & { key: string }>;
+}

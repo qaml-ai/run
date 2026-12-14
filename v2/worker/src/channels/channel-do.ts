@@ -1,3 +1,4 @@
+import { forwardAdmission } from "../admission-events.ts";
 import { DurableObject } from "cloudflare:workers";
 import { bytesToBase64 } from "../camelfs/objects.ts";
 import { configJsonNeedsSealing, sealConfigJson } from "../lib/tool-header-seal.ts";
@@ -990,6 +991,8 @@ export class ChannelDO extends DurableObject<Env> {
     // A message nobody addressed to the agent gets no notice: the channel would hear about chatter it never aimed at it.
     const limit = this.overLimit(cfg, event.sender.id, event.mentionsBot);
     if (limit.over) {
+      forwardAdmission({ ctx: this.ctx, env: this.env }, cfg.tenantId,
+        { kind: "rate_limited", errorCode: "rate_limited", origin: "channel", detail: "rate_limited" });
       this.log("inbound", "rate_limited", { eventId: event.id, conversation: target.conversation, detail: limit.which, who });
       if (limit.notify) {
         this.upsertThread(tkey, target, event.meta);
@@ -1055,7 +1058,7 @@ export class ChannelDO extends DurableObject<Env> {
         ...(files.length ? { files } : {}),
         // Nor may an unaddressed turn, queued before a run asks something, supersede that question.
         ...(waitsOnOthers || signInOpen || !event.mentionsBot ? { supersedeInputs: false } : {}),
-      });
+      }, { origin: "channel" });
       const now = Date.now();
       const inserted = this.sql().exec(
         `INSERT INTO turns (run_id, agent_id, target_key, asker, asker_handle, asker_verified, status, started_at, typing_at, ack_ref, quiet_ok)
@@ -2170,7 +2173,11 @@ export class ChannelDO extends DurableObject<Env> {
     if (topLevel && !adapter.manifest.capabilities.threads) throw new ApiError(400, "invalid_request", `${adapter.manifest.label} has no threads; send to "this"`);
     if (!thread) throw new ApiError(404, "no_conversation", "This agent has no conversation yet; it can only reply where it has been spoken to");
     const day = this.overProactive(cfg);
-    if (day) throw new ApiError(429, "proactive_limit", `This channel's proactive send limit (${cfg.limits.proactivePerDay} a day) is reached`);
+    if (day) {
+      forwardAdmission({ ctx: this.ctx, env: this.env }, cfg.tenantId, { kind: "rate_limited", errorCode: "proactive_limit",
+        agentId: input.agentId, origin: "channel", limitValue: cfg.limits.proactivePerDay, detail: "proactive_limit" });
+      throw new ApiError(429, "proactive_limit", `This channel's proactive send limit (${cfg.limits.proactivePerDay} a day) is reached`);
+    }
     const base = this.threadTarget(thread);
     const target: Target = topLevel
       ? { conversation: base.conversation, meta: base.meta }

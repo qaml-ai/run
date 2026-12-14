@@ -760,7 +760,7 @@ export async function runPeriodicTasks(t: Agent): Promise<void> {
         );
       }
       try {
-        await t.startRun({ prompt: sch.prompt, wait: false, supersedeInputs: false });
+        await t.startRun({ prompt: sch.prompt, wait: false, supersedeInputs: false }, { origin: "schedule" });
       } catch (error) {
         if (stopping()) return;
         console.error({

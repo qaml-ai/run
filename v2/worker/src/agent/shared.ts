@@ -1,6 +1,27 @@
 // Types and helpers the AgentDO modules share (and agent-do.ts re-exports).
 import { ApiError, type Env, type RpcStub } from "../types.ts";
 import type { AgentDO } from "../agent-do.ts";
+import { forwardAdmission, type AdmissionOrigin } from "../admission-events.ts";
+import type { Agent } from "./context.ts";
+
+export function recordAgentBusyEvent(t: Pick<Agent, "ctx" | "env"> & Partial<Pick<Agent, "readConfigOrNull" | "activeRunId">>,
+  detail: string, origin: AdmissionOrigin = "api", config?: { tenantId: string; id: string }) {
+  try {
+    const cfg = config ?? t.readConfigOrNull?.();
+    if (cfg) forwardAdmission(t, cfg.tenantId, { kind: "agent_busy", errorCode: "agent_busy", detail,
+      origin, agentId: cfg.id, runId: t.activeRunId ?? undefined });
+  } catch { /* Config can be unavailable during deletion. */ }
+}
+
+export function readAdmissionOrigin(sql: SqlStorage, runId: string | null): AdmissionOrigin {
+  if (runId) {
+    try {
+      return sql.exec<{ admission_origin: AdmissionOrigin }>("SELECT admission_origin FROM runs WHERE id = ?", runId)
+        .toArray()[0]?.admission_origin ?? "api";
+    } catch { /* Older schema. */ }
+  }
+  return "api";
+}
 
 /** runtime_kv `import_source:<sourceAgentId>`: how far `importHistory` got appending that source agent's history. */
 export interface SourceImportProgress {

@@ -1778,7 +1778,7 @@ async function deliverExistingSession(env: Env, o: AutomationOccurrence, d: Auto
       idempotencyKey: invocationId,
       ...(format.type === "json_schema" ? { outputSchema: format.schema as Record<string, unknown> } : {}),
       ...(doc.spend_limit !== null ? { spendLimitUsd: Math.max(0, doc.spend_limit - consumed) } : {}),
-    });
+    }, { origin: "compat" });
   } catch (error) {
     const api = extractApiError(error);
     if (!api || api.status === 429 || api.status >= 500) {

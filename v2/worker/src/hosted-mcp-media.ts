@@ -569,7 +569,7 @@ export function registerMediaTools(d: MediaToolDeps): void {
           ...pickDefined(args, Object.keys(runLimitFields)),
           runLimits: normalizeRunLimitsConfig(args.runLimits, { allowZeroCost: true }),
           admission: args.admission,
-        }), extra.signal, (p) => ctx.waitUntil(p));
+        }), extra.signal, (p) => ctx.waitUntil(p), "mcp");
         return boundMediaJsonReply({ action: "run_stateless", ...out });
       }
       const req = pickDefined({

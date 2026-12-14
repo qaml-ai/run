@@ -187,7 +187,8 @@ import { consoleKeyCurrent } from "./console-key.ts";
 import { acceptPendingInviteOnVerified, acceptTeamInvite, assertSessionCurrent, consoleInviteStatus, consoleTeamSession, invitedSignup, listConsoleTeams, memberSession, teamInviteToken } from "./console-teams.ts";
 import { createTeamInvitesFor } from "./team-service.ts";
 import { teamRpc, teamsEnabled } from "./teams.ts";
-import { isMissingRpcMethod } from "./tenant-rpc.ts";
+import { callTenantRpcOrPending, isMissingRpcMethod } from "./tenant-rpc.ts";
+import { admissionParams } from "./admission-events.ts";
 import { readAgentDeletion, startAgentDeletion } from "./agent-deletion.ts";
 import { getCookie, setCookie } from "hono/cookie";
 import { contextTenant } from "./context-oauth.ts";
@@ -1201,6 +1202,7 @@ export async function upsertKeyedAgent(
 
   const tenantStub = getTenantStub(env, creds.tenantId);
   const params = {
+    ...(opts.compatPut && { origin: "compat" as const }),
     credKind: creds.kind,
     tokenHash: creds.kind === "admin" ? undefined : creds.tokenHash,
     agentIdFromToken: creds.kind === "agent" ? creds.agentId : undefined,
@@ -1387,6 +1389,7 @@ export async function upsertKeyedAgent(
               ...(opts.initialRunSpendLimitUsd !== undefined ? { spendLimitUsd: opts.initialRunSpendLimitUsd } : {}),
             },
             hints: {
+              origin: params.origin,
               runId: preacquireRunId,
               ...(input.whileRunning !== "steer" && input.wait !== false && admission !== "reject" ? { waitForQueued: true } : {}),
               preacquiredSlot: prep.slotAcquired,
@@ -1477,6 +1480,16 @@ app.get("/v2/runs", tenantRoute("agent:read", async (c, auth) =>
 
 app.get("/v2/runs/summary", tenantRoute("agent:read", async (c, auth) =>
   c.json(await summarizeRuns(c.env, auth.tenantId, c.req.query()))));
+
+app.get("/v2/admission-events", tenantRoute("agent:read", async (c, auth) => {
+  const q = admissionParams(c.req.query(), false);
+  return c.json(await callTenantRpcOrPending("queryAdmissionEvents", () => getTenantStub(c.env, auth.tenantId).queryAdmissionEvents(q)));
+}));
+
+app.get("/v2/admission-events/summary", tenantRoute("agent:read", async (c, auth) => {
+  const q = admissionParams(c.req.query(), true);
+  return c.json(await callTenantRpcOrPending("summarizeAdmissionEvents", () => getTenantStub(c.env, auth.tenantId).summarizeAdmissionEvents(q)));
+}));
 
 app.get("/v2/agents", tenantRoute("agent:read", async (c, auth) => {
   const tenant = getTenantStub(c.env, auth.tenantId);

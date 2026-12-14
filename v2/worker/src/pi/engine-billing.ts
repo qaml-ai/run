@@ -1,3 +1,5 @@
+import { forwardAdmission } from "../admission-events.ts";
+import { readAdmissionOrigin } from "../agent/shared.ts";
 // PiAgentEngine usage and billing: slots, VM time, tool and browser usage, paid-tool admission, run admission, pending costs.
 // Moved verbatim from the PiAgentEngine class: each function takes the instance as `t` (see ./engine-context.ts).
 import type { Engine } from "./engine-context.ts";
@@ -443,6 +445,12 @@ export async function cdpEndpointFor(t: Engine, cfg: AgentConfig): Promise<Retur
 /** This agent's interactive browser sessions (`browser-session/`): one manager per object. */
 export function browserSessions(t: Engine): BrowserSessionManager {
   t.browserSessionManager ??= createBrowserSessionManager({
+    onLimitRefusal(runId, detail, limitValue, observedValue) {
+      const cfg = t.host.getConfig();
+      forwardAdmission(t.host, cfg.tenantId, { kind: "browser_limit", errorCode: "browser_session_limit",
+        agentId: cfg.id, runId: runId ?? undefined, detail, limitValue, observedValue,
+        origin: runId ? readAdmissionOrigin(t.host.ctx.storage.sql, runId) : "agent" });
+    },
     env: t.host.env,
     sql: t.host.ctx.storage.sql,
     alarmJobs: t.host.alarmJobs,

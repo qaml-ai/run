@@ -9,8 +9,8 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { EmptyCell, Table, TableBody, TableCell, TableFrame, TableHead, TableHeader, TableMeta, TableName, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { api, ApiError, useApi, type AgentUsage, type UsageByAgentResponse, type UsageDay, type UsageResponse, type UsageTotals } from "@/lib/api";
-import { formatCount, formatDay, formatTokens, formatUsd } from "@/lib/format";
+import { api, ApiError, useApi, type AdmissionEventsSummary, type AgentUsage, type UsageByAgentResponse, type UsageDay, type UsageResponse, type UsageTotals } from "@/lib/api";
+import { formatCount, formatDay, formatDuration, formatTokens, formatUsd } from "@/lib/format";
 import { useSetupClosed } from "@/lib/onboarding";
 import { Link, navigate, useSearch } from "@/lib/router";
 import {
@@ -231,6 +231,7 @@ export function UsagePage() {
           </Tabs>
         </>
       )}
+      <Limits days={days} />
     </>
   );
 }
@@ -696,5 +697,57 @@ function DayGroup({ day, today }: { day: UsageDayTotals; today: boolean }) {
         </td>
       </tr>
     </Collapsible>
+  );
+}
+
+function useAdmissionEventsSummary(days: number) {
+  return useApi<AdmissionEventsSummary>(`/v2/admission-events/summary?days=${days}&groupBy=kind`);
+}
+
+function Limits({ days }: { days: number }) {
+  const { data, error } = useAdmissionEventsSummary(days);
+  const totals = data?.totals;
+  const wait = (ms: number | null) => ms === null ? <EmptyCell /> : formatDuration(ms);
+  return (
+    <Card className="mt-8">
+      <CardHeader>
+        <CardTitle>Limits</CardTitle>
+        {error ? <CardDescription>Limits are unavailable.</CardDescription> : totals?.events === 0 && (
+          <CardDescription>No concurrency, rate, queue, or browser limits hit in this window.</CardDescription>
+        )}
+      </CardHeader>
+      {!error && (!totals ? <CardContent><Skeleton className="h-5 w-full" /></CardContent> : totals.events > 0 && (
+        <CardContent>
+          <Stats items={[
+            { label: "Refused", value: formatCount(totals.refused) },
+            { label: "Queued", value: formatCount(totals.queued) },
+            { label: "Expired", value: formatCount(totals.expired) },
+            { label: "p90 wait", value: wait(totals.p90WaitMs) },
+          ]} />
+          <TableFrame>
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Kind</TableHead>
+                  <TableHead numeric>Events</TableHead>
+                  <TableHead numeric>Avg wait</TableHead>
+                  <TableHead numeric>p90 wait</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {data.groups.map(group => (
+                  <TableRow key={group.key}>
+                    <TableCell>{group.key.replaceAll("_", " ")}</TableCell>
+                    <TableCell numeric className="font-mono">{formatCount(group.events)}</TableCell>
+                    <TableCell numeric className="font-mono">{wait(group.avgWaitMs)}</TableCell>
+                    <TableCell numeric className="font-mono">{wait(group.p90WaitMs)}</TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          </TableFrame>
+        </CardContent>
+      ))}
+    </Card>
   );
 }

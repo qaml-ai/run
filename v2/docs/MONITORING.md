@@ -662,3 +662,22 @@ that cannot be lost no longer depend on it: see "Critical signals do not depend 
 (billed by CPU, receives every invocation) would also do that, but it needs another deploy and the same alert channel.
 `Idle alarm compaction errored` was still about 120k lines/day (unsampled equivalent) on 2026-12-02, from objects
 still on the code before the loop fix (deferred updates, up to 24 h).
+
+## Refusals and queue waits
+
+The read-only ops MCP tool `admission_events` calls `GET /v2/admin/ops/admission-events`.
+The default report uses Analytics Engine for seven days. Set `days` from 1 to 90 and optionally filter
+by `kind`. Without the analytics token it returns `available: false`. Each row includes tenant ID,
+registry name, tenant kind, event kind and count. WAE weights counts and p90 waits by sampling interval.
+The `admission_event` point uses blob5 for kind, blob6 for origin, blob7 for code, blob8 for an allowlisted
+detail, double1 for wait milliseconds and doubles 12 and 13 for limit and observed value.
+
+Pass `tenantId` for a live read of one tenant. `source=live` with no ID reads the registry at concurrency
+10 and lists failed tenant IDs separately. Live reads use the same best-effort records as Usage → Limits.
+The tenant rate limiter and queue producers still need to connect to the recorder after transaction commit.
+Queue entries and departures are separate events. Wait measurements include expired runs.
+
+TenantDO retains 30 days for billing reviews and at most 50,000 visible rows. At about 140 bytes per row,
+that is about 7 MiB, under 0.1% of a 10 GiB SQLite database. The count bound protects against sustained
+429 retries. Every 128th insert prunes stale rows in bounded batches. Idle objects can retain expired
+rows on disk until writes resume. The API applies both bounds on every read.

@@ -1,5 +1,6 @@
 import { parseOffsetCursor as parseMcpCursor } from "./lib/mcp-repos-bound.ts";
 import { OBSERVABILITY_MCP_DOC, OBSERVABILITY_MCP_INSTRUCTIONS, registerObservabilityTools } from "./hosted-mcp-observability.ts";
+import { ADMISSION_MCP_DOC, ADMISSION_MCP_INSTRUCTIONS, registerAdmissionTools } from "./hosted-mcp-admission.ts";
 import { tenantKeyAuth } from "./lib/scopes.ts";
 import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
@@ -119,6 +120,7 @@ const repoRefSchema = {
 
 /** Hosted MCP docs; `{{BASE_URL}}` is the deployment's public origin (`withBaseUrl`). */
 const CAMELRUN_DOCS = {
+  admission: ADMISSION_MCP_DOC,
   index: `# CamelRun v2 Documentation Index
 
 Available topics (call read_docs with topic, or read MCP resource camelrun://docs/<topic>):
@@ -129,6 +131,7 @@ Available topics (call read_docs with topic, or read MCP resource camelrun://doc
 - camelfs: Versioned CamelFS repositories and file tools
 - skills: Tenant-scoped reusable markdown skills
 - observability: Tenant runs, usage and latency
+- admission: Limits and queue waits
 - evals: User-defined eval sets, A/B eval runs, and comparisons
 - auth: API keys, agent tokens, and RFC 9728 discovery metadata
 - decisions: Classify inputs in codemode, workflows or utilities_run
@@ -288,6 +291,7 @@ Inside map, use itemWf for steps after an await. With repo, agent uses the repos
 type CamelRunDocTopic = keyof typeof CAMELRUN_DOCS;
 
 const CAMELRUN_DOC_META: Record<CamelRunDocTopic, { title: string; description: string }> = {
+  admission: { title: "Limits", description: "Inspect refusals and queue waits." },
   index: { title: "CamelRun v2 Documentation Index", description: "Topic index for CamelRun v2 docs and MCP resources." },
   overview: { title: "CamelRun v2 Overview & Quickstart", description: "Architecture, quickstart, $1 azure/gpt-6-luna starter credit, endpoints, and core concepts." },
   mcp: { title: "CamelRun v2 Hosted MCP", description: "Tenant and per-agent Hosted MCP endpoints, streaming, fan_out, and task control." },
@@ -564,6 +568,7 @@ async function authenticateMcpRequest(
       }
       if (agentIdOrKey !== undefined) {
         const prep = await getTenantStub(env, creds.tenantId).authorizeAndPrepareRun({
+          origin: "mcp",
           credKind: creds.kind,
           tokenHash: creds.tokenHash,
           agentIdFromToken: creds.kind === "agent" ? creds.agentId : undefined,
@@ -610,7 +615,7 @@ async function authenticateMcpRequest(
   }
 
   return {
-    ok: true, publicOrigin, auth, rawBearer, runCreds, agentId, trustedResponder, body, messages: parseJsonRpcMessages(body), credential, clientKind,
+    ok: true, publicOrigin, auth, rawBearer, runCreds: { ...runCreds, origin: "mcp" }, agentId, trustedResponder, body, messages: parseJsonRpcMessages(body), credential, clientKind,
   };
 }
 
@@ -1243,7 +1248,7 @@ export function createTenantMcpServer(
     { name: "camelrun", title: "CamelRun", version: MCP_SERVER_VERSION },
     {
       capabilities: { resources: {}, prompts: {}, logging: {} },
-      instructions: withBaseUrl(`${HOSTED_MCP_INSTRUCTIONS}\n${CODING_MCP_INSTRUCTIONS}\n${SWARM_MCP_INSTRUCTIONS}\n${WORKFLOW_MCP_INSTRUCTIONS}\n${EVALS_MCP_INSTRUCTIONS}\n${OBSERVABILITY_MCP_INSTRUCTIONS}`, publicOrigin),
+      instructions: withBaseUrl(`${HOSTED_MCP_INSTRUCTIONS}\n${CODING_MCP_INSTRUCTIONS}\n${SWARM_MCP_INSTRUCTIONS}\n${WORKFLOW_MCP_INSTRUCTIONS}\n${EVALS_MCP_INSTRUCTIONS}\n${OBSERVABILITY_MCP_INSTRUCTIONS}\n${ADMISSION_MCP_INSTRUCTIONS}`, publicOrigin),
     },
   );
   registerMcpDocResources(server, publicOrigin, ALL_DOC_TOPICS);
@@ -1748,6 +1753,8 @@ export function createTenantMcpServer(
       withAgent(handle.agentKey, (agentCtx) => pollRun(agentCtx, { id: handle.runId, byIdempotencyKey: false }, waitMs, cursor, extra as McpExtra)),
   });
   registerMediaTools({ env, ctx, auth, publicOrigin, register: register as never });
+
+  registerAdmissionTools({ env, auth, register: register as never });
 
   // ---- Evals and A/B tests (hosted-mcp-evals.ts) ----
   registerObservabilityTools({ env, auth, register: register as never });

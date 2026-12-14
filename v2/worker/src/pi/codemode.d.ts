@@ -106,7 +106,8 @@ export declare namespace tools {
    * Filters: agent, status, model, errorCode, configHash, definitionSlug, since, until, limit, groupBy, days.
    */
   function summarize_runs(input: import("../runs-observability.ts").SummarizeRunsInput): Promise<import("../runs-observability.ts").RunsSummaryResponse>;
-
+  function query_admission_events(args: import("../admission-events.ts").AdmissionQuery): Promise<import("../admission-events.ts").AdmissionPage>;
+  function summarize_admission_events(args: import("../admission-events.ts").AdmissionSummaryQuery): Promise<import("../admission-events.ts").AdmissionSummary>;
   function read(args: { path: string; offset?: number; limit?: number; at?: string }): Promise<string>;
   function write(args: { path: string; content: fs.Content }): Promise<string>;
   /** For a workspace image, returns a data URL suitable for image(). */

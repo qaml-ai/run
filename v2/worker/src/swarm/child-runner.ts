@@ -819,7 +819,7 @@ async function startSwarmChildRun(params: {
     ...(effectiveSpendLimit !== undefined ? { spendLimitUsd: effectiveSpendLimit } : {}),
   };
 
-  const started = await childStub.startRun(startBody);
+  const started = await childStub.startRun(startBody, { origin: "swarm" });
   onChildStarted?.({ agentId, agentKey, runId: started.id, ephemeral, branch });
   if (isTerminalRunStatus(started.status)) {
     return started;
@@ -852,7 +852,7 @@ async function waitForChildRun(
     return await withTimeout(
       () => childStub.startRun(
         { ...body, wait: true, admission: body.admission ?? "queue" },
-        body.admission !== "reject" ? { waitForQueued: true } : undefined,
+        { origin: "swarm", ...(body.admission !== "reject" ? { waitForQueued: true } : {}) },
       ),
       remainingMs,
       "swarm child run",

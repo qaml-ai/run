@@ -1,4 +1,5 @@
 import { extractRunLimitsOverride, parseStoredRunLimits } from "../lib/run-limits.ts";
+import { forwardAdmission, type AdmissionOrigin } from "../admission-events.ts";
 // AgentDO runs: rows and records, the run queue and execution, run starts, pending inputs and aborts.
 // Moved verbatim from the AgentDO class: each function takes the instance as `t` (see ./context.ts).
 import { computeConfigHash } from "../lib/config-hash.ts";
@@ -30,7 +31,7 @@ import { resolveTenantByokProvider } from "../pi/models.ts";
 import { ApiError, emptyUsage, extractApiError, parseAdmissionMode, type AgentConfig, type Env, type PendingInputView, type ProviderCredentials, type RunFile, type RunRecord, type RunStatus, type RunUsage, type StartRunHints, type StartRunInput, type ToolCallSummary } from "../types.ts";
 import { needsHeaderSealing } from "../lib/tool-header-seal.ts";
 import { readWatchableRuns } from "./alarm-sources.ts";
-import { parkWatchCutoff, RUN_STALL_AFTER_MS, isParentWaitSettled } from "./shared.ts";
+import { readAdmissionOrigin, parkWatchCutoff, RUN_STALL_AFTER_MS, isParentWaitSettled } from "./shared.ts";
 import { drainParentNotifications, parentNotificationsExist, parkedWaitsExist, watchRunForParent } from "./delegation.ts";
 import { broadcastEphemeralEvent } from "./events.ts";
 import { registerRunTaskNotify } from "./delivery.ts";
@@ -469,6 +470,7 @@ function insertQueuedRunTx(
     outputSchemaRetries: number | null;
     keyScope: string | null;
     origin: unknown;
+    admissionOrigin?: AdmissionOrigin;
     outcome: ReturnType<typeof normalizeRunOutcome>;
     sessionBudgetUsd: number | null;
     supersedeInputs: number;
@@ -486,8 +488,8 @@ function insertQueuedRunTx(
   const verifyJson = params.verify ? JSON.stringify(params.verify) : null;
   t.ctx.storage.transactionSync(() => {
     t.ctx.storage.sql.exec(
-      `INSERT INTO runs (id, idempotency_key, status, while_running, prompt, output_schema_json, text, usage_json, max_steps, started_at, spend_limit_usd, actor, output_schema_retries, billing_key_scope, origin_json, outcome_json, session_budget_usd, supersedes_inputs, verify_json, admission_state, queued_at, config_hash, run_limits_json)
-         VALUES (?1, ?2, 'queued', ?3, ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)`,
+      `INSERT INTO runs (id, idempotency_key, status, while_running, prompt, output_schema_json, text, usage_json, max_steps, started_at, spend_limit_usd, actor, output_schema_retries, billing_key_scope, origin_json, outcome_json, session_budget_usd, supersedes_inputs, verify_json, admission_state, queued_at, config_hash, run_limits_json, admission_origin)
+         VALUES (?1, ?2, 'queued', ?3, ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)`,
       params.runId,
       params.idempotencyKey,
       params.whileRunning,
@@ -509,6 +511,7 @@ function insertQueuedRunTx(
       params.admissionState ? params.now : null,
       computeConfigHash(cfg),
       params.runLimitsJson,
+      params.admissionOrigin ?? "api",
     );
     if (params.channelWatch) {
       if (params.channelWatch.tenantId !== cfg.tenantId) {
@@ -752,7 +755,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
     releaseUnusedPreacquiredHint(t, cfg.tenantId, hints);
     const targetRunId = steerTarget;
     const steerRunId = randomId("run", 8);
-    await getTenantStub(t.env, cfg.tenantId).admitAbuseRun(steerRunId);
+    await getTenantStub(t.env, cfg.tenantId).admitAbuseRun(steerRunId, hints?.origin, cfg.id);
     const now = Date.now();
 
     t.ctx.storage.sql.exec(
@@ -819,6 +822,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
       outputSchemaRetries,
       keyScope,
       origin: body.origin,
+      admissionOrigin: hints?.origin,
       outcome,
       sessionBudgetUsd: sessionBudgetUsd ?? null,
       supersedeInputs: body.supersedeInputs !== false ? 1 : 0,
@@ -838,6 +842,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
         keyScope,
         model: resolvedCfg.model,
         ...(admission === "reject" ? { allowQueue: false } : {}),
+        origin: hints?.origin,
         skipAbuseAdmit: Boolean(hints?.runAdmitted && hints.runId === runId),
         includeProviderCredentials: !hints?.prefetchedProvider,
       });
@@ -855,7 +860,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
         }
         if (!(hints?.runAdmitted && hints.runId === runId)) {
           try {
-            await getTenantStub(t.env, cfg.tenantId).admitAbuseRun(runId);
+            await getTenantStub(t.env, cfg.tenantId).admitAbuseRun(runId, hints?.origin, cfg.id);
           } catch (abuseErr) {
             deleteQueuedRunTx(t, runId, "status = 'queued'");
             rejectRunWaiters(t, runId, abuseErr);
@@ -960,7 +965,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
   }
 
   // The Worker's authorizeAndPrepareRun admits a run it prepared; anything else is admitted here.
-  if (!(hints?.runAdmitted && hints.runId === runId)) await getTenantStub(t.env, cfg.tenantId).admitAbuseRun(runId);
+  if (!(hints?.runAdmitted && hints.runId === runId)) await getTenantStub(t.env, cfg.tenantId).admitAbuseRun(runId, hints?.origin, cfg.id);
 
   // Supersede parked input_required runs unless explicitly suppressed
   if (body.supersedeInputs !== false) await supersedePendingInputs(t, actor);
@@ -988,6 +993,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
     outputSchemaRetries,
     keyScope,
     origin: body.origin,
+    admissionOrigin: hints?.origin,
     outcome,
     sessionBudgetUsd: sessionBudgetUsd ?? null,
     supersedeInputs: body.supersedeInputs !== false ? 1 : 0,
@@ -2180,14 +2186,15 @@ export async function recoverEnqueuingRuns(t: Agent, now = Date.now()): Promise<
     const dueAt = Math.max(Number(row.started_at) + ENQUEUING_RECOVERY_GRACE_MS, retry?.nextRetryAt ?? 0);
     if (dueAt > now) continue;
 
+    const expireOrphan = async (message: string) => {
+      const { failed } = await failQueuedRun(t, row.id, "admission_queue_timeout", message);
+      if (failed) forwardAdmission(t, cfg.tenantId, { kind: "queue_expired", errorCode: "admission_queue_timeout",
+        agentId: cfg.id, runId: row.id, limitValue: ENQUEUING_MAX_AGE_MS, waitMs: Math.max(0, now - row.started_at),
+        origin: readAdmissionOrigin(t.ctx.storage.sql, row.id), detail: "orphan" });
+    };
     if (now - Number(row.started_at) >= ENQUEUING_MAX_AGE_MS || (retry?.attempts ?? 0) >= ENQUEUING_MAX_RECOVERY_ATTEMPTS) {
       t.enqueuingRetryState.delete(row.id);
-      await failQueuedRun(
-        t,
-        row.id,
-        "admission_queue_timeout",
-        "Run exceeded the maximum time allowed to enter the tenant admission queue.",
-      );
+      await expireOrphan("Run exceeded the maximum time allowed to enter the tenant admission queue.");
       continue;
     }
 
@@ -2199,6 +2206,7 @@ export async function recoverEnqueuingRuns(t: Agent, now = Date.now()): Promise<
         agentId: cfg.id,
         keyScope: row.billing_key_scope ?? cfg.keyScope ?? null,
         model: resolvedCfg.model,
+        origin: readAdmissionOrigin(t.ctx.storage.sql, row.id),
         skipAbuseAdmit: false,
       });
       t.enqueuingRetryState.delete(row.id);
@@ -2265,12 +2273,7 @@ export async function recoverEnqueuingRuns(t: Agent, now = Date.now()): Promise<
         const attempts = (retry?.attempts ?? 0) + 1;
         if (attempts >= ENQUEUING_MAX_RECOVERY_ATTEMPTS) {
           t.enqueuingRetryState.delete(row.id);
-          await failQueuedRun(
-            t,
-            row.id,
-            "admission_queue_timeout",
-            "Run could not be admitted to the tenant queue after repeated retries.",
-          );
+          await expireOrphan("Run could not be admitted to the tenant queue after repeated retries.");
         } else {
           const delayMs = Math.min(ENQUEUING_RETRY_BASE_MS * 2 ** (attempts - 1), ENQUEUING_RETRY_MAX_MS);
           t.enqueuingRetryState.set(row.id, { attempts, nextRetryAt: Date.now() + delayMs });

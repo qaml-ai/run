@@ -227,3 +227,12 @@ The hosted tenant MCP server (`https://run.camelai.com/v2/mcp`, `/mcp`) also exp
 - **Once-only secrets & redaction.** Newly created or rotated tokens, AgentCore access keys, webhook signing secrets, and plaintext notify secret reads are returned once in the tool response (`Cache-Control: no-store`) and redacted at persistence/logging boundaries (`logEvent`, Analytics Engine, `tool_call_*` events, `codemode_nested_calls`, and ops transcripts). Tools marked `_meta["camelrun/sensitive"]: true` are also excluded when installing MCP tools inside camelRun agents (direct or codemode), so admin secrets never enter agent context, history, or search indexes.
 - **No self-escalation.** `create_token` enforces the REST `assertCanMintScopes` check; a key cannot mint broader scopes than it holds.
 - **Account / tenant deletion.** There is no public REST route for self-serve account or tenant deletion, so no MCP deletion tool is exposed.
+
+## Inspect limits
+
+With `agent:read`, call `summarize_admission_events({ days: 7, groupBy: "kind" })` to see this account's
+refusals, queue entries, expirations and waits. Group by `agent` or `day` to narrow the search.
+Then call `query_admission_events({ agent: "builder", kind: "browser_limit,agent_busy" })`.
+Use the same filters and pass `nextCursor` as `cursor` for the next page. Replies fit within 40 KB.
+The summary keeps full totals when it truncates groups. Both tools read the latest 50,000 events within
+30 days. Recording is best effort. Tenant rate, concurrency and queue reporting is pending integration.
