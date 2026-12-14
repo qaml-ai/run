@@ -11,6 +11,7 @@ import { BROWSER_PRICE_USD_PER_HOUR, browserCostUsd, cdpBrowserProvider, cdpEndp
 import { createBrowserSessionManager, type BrowserSessionManager } from "../browser-session/engine.ts";
 import type { SessionBill } from "../browser-session/manager.ts";
 import type { SessionUsageIdentity } from "../browser-session/store.ts";
+import { recordRunResponses } from "../agent/run-responses.ts";
 import { randomId } from "../crypto.ts";
 import { logSettlementFailure } from "../settlement.ts";
 import { assertByokInfraFunds, platformCreditReserve } from "../tenant/shared.ts";
@@ -685,16 +686,25 @@ export async function handleBillingUsage(t: Engine, ev: BillingUsageEvent): Prom
     costEstimateUsd: Number((ev.costPending ? costUsd + estimateUsd : costUsd).toFixed(8)),
     costStatus: obsCostStatus,
   });
+  // Persist the breakdown and the matching totals together, before any pending-cost RPC.
+  // A pending receipt also persists generationSpend after delivery, without a second response.
+  let recorded = false;
+  const save = () => {
+    persistTrackerProgress(t, tracker);
+    if (recorded) return;
+    recordRunResponses(t.host.ctx.storage.sql, tracker.runId, ev, !!tracker.usage.byok, costUsd, costSource);
+    recorded = true;
+  };
   if ((ev.costPending || ev.costUnknown) && !tracker.usage.byok) {
     if (tracker.spendLimitUsd !== null) tracker.generationSpend ??= { estimates: {}, confirmedUsd: 0 };
     // MONEY: make the token counts durable before the pending-cost RPC yields to cancellation.
-    persistTrackerProgress(t, tracker);
+    t.host.ctx.storage.transactionSync(save);
     await owePendingCost(t, cfg, ev, `${tracker.runId}:${ev.taskId}${response}`, tracker.actor, tracker.generationSpend);
   }
 
   if (tracker.actor) {
     t.host.ctx.storage.transactionSync(() => {
-      persistTrackerProgress(t, tracker);
+      save();
       t.host.enqueueAppWebhook(cfg.tenantId, "usage.recorded", {
         agentId: cfg.id,
         runId: tracker.runId,
@@ -710,7 +720,7 @@ export async function handleBillingUsage(t: Engine, ev: BillingUsageEvent): Prom
     });
     void t.host.scheduleNextAlarm().catch((error) => console.error("scheduleNextAlarm failed", error));
   } else {
-    persistTrackerProgress(t, tracker);
+    t.host.ctx.storage.transactionSync(save);
   }
 }
 

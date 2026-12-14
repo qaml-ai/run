@@ -80,6 +80,17 @@ For example, use `summarize_runs({ groupBy: "configHash", agent: "support", days
 then pass a hash and `status: "failed,cancelled"` to `query_runs`. Both tools accept ISO dates or epoch
 milliseconds for `since` and `until`. The default limit is 50 and the maximum is 200.
 
+## Per-response usage on Hosted MCP (v2)
+
+Call `get_run({ agent: "support", runId, include: "responses" })` or
+`task_status({ taskId, include: "responses" })` with a `run:` handle. Both require `agent:read`.
+Each entry in `responses` shows the provider, model, BYOK flag, token counts (including cache and reasoning),
+and USD cost. `totals.reconciles` checks the whole run against `usage`, including sandbox, agent time and tool costs.
+Older runs without this data return `null` for both `responses` and `totals`.
+
+If the reply has `nextResponseOffset`, repeat the call with that value as `responseOffset`.
+The event `cursor` is independent. Count `totals` only once across pages.
+
 ## Hosted MCP eval tools (v2)
 
 The tenant Hosted MCP server (`https://run.camelai.com/mcp` and `/v2/mcp`) exposes camelRun v2 evals and offline A/B

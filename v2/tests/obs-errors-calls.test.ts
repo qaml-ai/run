@@ -447,6 +447,17 @@ test("E2E Worker -> AgentDO/TenantDO outbox -> Basin SQL stand-in -> GET /v2/iss
     assert.ok(iceCalls.some((c) => c.call_kind === "model" && c.ok === true && c.user_id === "usr_canonical_alice"));
     assert.ok(iceCalls.some((c) => c.call_kind === "tool" && c.tool_name === "history_read" && c.ok === false && c.actor === "enduser-alice" && c.user_id === "usr_canonical_alice"));
 
+    // Retries of the observability outbox must neither consume nor duplicate the run's own receipts.
+    for (const { json: run } of [recoveredRun, failedRun]) {
+      const calls = iceCalls.filter(c => c.run_id === run.id && c.call_kind === "model");
+      assert.ok(calls.length > 0);
+      const detail = await api("GET", `/v2/agents/${agentId}/runs/${run.id}?include=responses`);
+      assert.equal(detail.status, 200);
+      assert.equal(detail.json.responses.length, calls.length);
+      assert.equal(detail.json.totals.reconciles, true);
+      assert.equal(detail.json.totals.outputTokens, calls.reduce((n, c) => n + Number(c.output_tokens), 0));
+    }
+
     // Check GET /v2/runs carries failedTools and normalized error, plus tool filter.
     await new Promise((r) => setTimeout(r, 150));
     const runsList = await api("GET", `/v2/runs?agent=${agentId}`);

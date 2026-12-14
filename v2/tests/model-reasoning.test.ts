@@ -174,6 +174,8 @@ test("a 400 'reasoning is mandatory' with no level set is retried once at low, a
     const billed = buildBillingUsageEvent(result, { conversationId: 1, taskId: 1 } as never, "response");
     assert.equal(billed.reasoningRetried, true);
     assert.equal(billed.inputTokens, 5);
+    assert.deepEqual(billed.attempts?.map(a => [a.inputTokens, a.outputTokens]), [[0, 0], [5, 2]]);
+    assert.equal(billed.attempts?.[0]?.costPending, undefined);
   } finally {
     console.warn = warn;
   }

@@ -176,6 +176,7 @@ Most tools accept either an agent's key or its ID (agt_...).
   A run reply is at most 40 KB with taskId, status and cursor first; filesChanged lists at most 50 paths (caches such
   as node_modules and the pnpm store left out, filesChangedCount counts all sandbox writes including .git); a shortened field is named in truncated
   with where to read the rest.
+- To audit a run, add include: "responses" to either call. Pass nextResponseOffset as responseOffset for more.
 - For long work: send_message({ ..., wait: false }), then poll task_status with the returned taskId and cursor.
 - taskId format: run:<agentKey>:<runId>, swarm:<id> or workflow:<agentKey>:<id>. Progress notifications (_meta.progressToken) keep working while a call waits.
 
@@ -1022,7 +1023,7 @@ async function readRunEventsWithin(stub: RpcStub<AgentDO>, runId: string, cursor
 export async function followAndSummarizeRun(
   stub: RpcStub<AgentDO>, agent: { id: string; key: string }, run: RunRecord, waitMs: number, extra: McpExtra,
   cursor?: number,
-  shape: { extend?: (run: RunRecord) => Record<string, unknown>; wrap?: (reply: Record<string, unknown>) => unknown } = {},
+  shape: { extend?: (run: RunRecord) => Record<string, unknown>; wrap?: (reply: Record<string, unknown>) => unknown; responseOffset?: number } = {},
 ): Promise<Record<string, unknown>> {
   let current = run;
   if (waitMs > 0) {
@@ -1039,9 +1040,11 @@ export async function followAndSummarizeRun(
     current = await stub.getRun(run.batchedInto);
   }
   const events = await readRunEventsWithin(stub, current.id, cursor);
-  if (isRunInFlight(current.status) && events.newEvents?.some((e) => TERMINAL_EVENT_TYPES.has(e.type))) {
-    // Settled between the run read and the event read: report the settled run, not "running".
-    current = await withTimeout(() => stub.getRun(current.id), DEADLINE_READ_GRACE_MS, "poll run: getRun").catch((err: unknown) => {
+  // Refresh if the run settled during the event read. After following a run or a batch, load its response page
+  // from the final run record so we don't aggregate usage on every poll.
+  if ((isRunInFlight(current.status) && events.newEvents?.some((e) => TERMINAL_EVENT_TYPES.has(e.type))) ||
+      (shape.responseOffset !== undefined && current !== run)) {
+    current = await withTimeout(() => stub.getRun(current.id, false, shape.responseOffset), DEADLINE_READ_GRACE_MS, "poll run: getRun").catch((err: unknown) => {
       if (err instanceof DeadlineError) return current;
       throw err;
     });
@@ -1080,6 +1083,9 @@ function summarizeRun(agent: { id: string; key: string }, run: RunRecord): Recor
     text: run.text || undefined,
     output: run.output ?? undefined,
     usage: run.usage,
+    responses: run.responses,
+    totals: run.totals,
+    nextResponseOffset: run.nextResponseOffset,
     toolCalls: run.toolCalls?.length ? run.toolCalls : undefined,
     ...(run.filesChanged?.length ? boundFilesChanged(run.filesChanged) : {}),
     inputs: pendingInputs.length ? pendingInputs : undefined,
@@ -1356,14 +1362,19 @@ export function createTenantMcpServer(
     });
   }
 
+  const responsePage = {
+    include: z.literal("responses").optional().describe("For a run, return per-model response tokens and costs plus whole-run totals."),
+    responseOffset: z.number().int().nonnegative().optional().describe("Pass nextResponseOffset for the next page of responses."),
+  };
+
   /** get_run and task_status: one run, optionally long-polled and resumed from an event cursor. */
   async function pollRun(
     { entry, stub }: AgentCtx,
     lookup: { id: string; byIdempotencyKey: boolean },
-    waitMs: number, cursor: number | undefined, extra: McpExtra,
+    waitMs: number, cursor: number | undefined, extra: McpExtra, responseOffset?: number,
   ) {
-    const run = await stub.getRun(lookup.id, lookup.byIdempotencyKey);
-    return followAndSummarizeRun(stub, entry, run, waitMs, extra, cursor);
+    const run = await stub.getRun(lookup.id, lookup.byIdempotencyKey, responseOffset);
+    return followAndSummarizeRun(stub, entry, run, waitMs, extra, cursor, { responseOffset });
   }
 
   function register<S extends z.ZodRawShape>(
@@ -1701,7 +1712,7 @@ export function createTenantMcpServer(
     }, "agent:run");
 
   registerAgent("get_run", "Get agent run",
-    `Fetch a run's status, reply text, structured output, usage, pending inputs, or error. To follow a run in progress (after send_message with wait: false, or a status running result), long-poll: pass waitSeconds (max ${MAX_WAIT_SECONDS}) and the cursor from the last result; each call returns newEvents since the cursor (type, seq, tool name or short text) and the next cursor, and returns status running at the deadline. Repeat until status is completed, failed, cancelled or input_required. The reply is at most 40 KB (taskId, status and cursor first; filesChanged at most 50 paths, caches left out; a shortened field is named in truncated).`,
+    `Fetch a run's status, reply text, structured output, usage, pending inputs, or error. Add include: "responses" for model usage and cost reconciliation. To follow a run in progress (after send_message with wait: false, or a status running result), long-poll: pass waitSeconds (max ${MAX_WAIT_SECONDS}) and the cursor from the last result; each call returns newEvents since the cursor (type, seq, tool name or short text) and the next cursor, and returns status running at the deadline. Repeat until status is completed, failed, cancelled or input_required. The reply is at most 40 KB (taskId, status and cursor first; filesChanged at most 50 paths, caches left out; a shortened field is named in truncated).`,
     {
       runId: z.string().min(1).optional().describe("Run ID (run_...)"),
       requestId: z.string().min(1).optional().describe("Idempotency key / requestId (alternative to runId)"),
@@ -1710,25 +1721,27 @@ export function createTenantMcpServer(
       wait: z.union([z.boolean(), z.number().min(0).max(300)]).optional().describe(`Wait for the run to settle, or pass legacy seconds capped at ${MAX_WAIT_SECONDS}`),
       waitSeconds: waitSecondsSchema.optional(),
       cursor: eventCursorSchema.optional(),
-    }, readAnn, async ({ runId, requestId, byIdempotencyKey, wait, waitSeconds, cursor }, agentCtx, extra) => {
+      ...responsePage,
+    }, readAnn, async ({ runId, requestId, byIdempotencyKey, wait, waitSeconds, cursor, include, responseOffset = 0 }, agentCtx, extra) => {
       const lookupId = (runId ?? requestId)?.trim();
       if (!lookupId) throw new ApiError(400, "invalid_request", "Provide `runId` or `requestId`");
       return pollRun(agentCtx, { id: lookupId, byIdempotencyKey: Boolean(byIdempotencyKey || (!runId && requestId)) },
-        resolveWaitMs({ wait: typeof wait === "boolean" ? wait : undefined, waitSeconds: waitSeconds ?? (typeof wait === "number" ? legacyWaitSeconds(wait) : undefined) }, 0), cursor, extra);
+        resolveWaitMs({ wait: typeof wait === "boolean" ? wait : undefined, waitSeconds: waitSeconds ?? (typeof wait === "number" ? legacyWaitSeconds(wait) : undefined) }, 0), cursor, extra, include ? responseOffset : undefined);
     }, "agent:read");
 
   register("task_status", "Task status",
-    `Status of a task by its taskId: run:<agentKey>:<runId> (send_message, start_agent, get_run, delegate_task), swarm:<id> (fan_out) or workflow:<agentKey>:<id> (run_workflow). Long-polls up to waitSeconds (default ${TASK_STATUS_DEFAULT_WAIT_SECONDS}, max ${MAX_WAIT_SECONDS}). A run returns status, the reply when settled, newEvents since cursor and the next cursor. filesChangedCount counts distinct sandbox paths written, including .git. Use task_artifacts filesCount for the Git diff. A swarm returns state, progress { done, total, completed, failed, costUsd }, newItems (index, status, short summary, cost) settled since cursor and the next cursor. Status running is normal: call again with the returned cursor until the task is completed, failed, cancelled, input_required, stopped or idle. A reply is at most 40 KB, taskId, status and cursor first; a shortened field is named in truncated.`,
+    `Status of a task by its taskId: run:<agentKey>:<runId> (send_message, start_agent, get_run, delegate_task), swarm:<id> (fan_out) or workflow:<agentKey>:<id> (run_workflow). Long-polls up to waitSeconds (default ${TASK_STATUS_DEFAULT_WAIT_SECONDS}, max ${MAX_WAIT_SECONDS}). A run returns status, the reply when settled, newEvents since cursor and the next cursor. For runs, add include: "responses" for model usage and cost reconciliation. filesChangedCount counts distinct sandbox paths written, including .git. Use task_artifacts filesCount for the Git diff. A swarm returns state, progress { done, total, completed, failed, costUsd }, newItems (index, status, short summary, cost) settled since cursor and the next cursor. Status running is normal: call again with the returned cursor until the task is completed, failed, cancelled, input_required, stopped or idle. A reply is at most 40 KB, taskId, status and cursor first; a shortened field is named in truncated.`,
     {
       taskId: z.string().min(1).max(300).describe("Task handle: run:<agentKey>:<runId>, swarm:<id> or workflow:<agentKey>:<id>"),
       waitSeconds: waitSecondsSchema.optional(),
       cursor: eventCursorSchema.optional(),
-    }, readAnn, async ({ taskId, waitSeconds, cursor }, extra) => {
+      ...responsePage,
+    }, readAnn, async ({ taskId, waitSeconds, cursor, include, responseOffset = 0 }, extra) => {
       const handle = parseTaskId(taskId);
       switch (handle.kind) {
         case "run":
           return withAgent(handle.agentKey, (agentCtx) => pollRun(agentCtx, { id: handle.runId, byIdempotencyKey: false },
-            resolveWaitMs({ waitSeconds }, TASK_STATUS_DEFAULT_WAIT_SECONDS), cursor, extra));
+            resolveWaitMs({ waitSeconds }, TASK_STATUS_DEFAULT_WAIT_SECONDS), cursor, extra, include ? responseOffset : undefined));
         case "swarm":
           return followSwarmTask(env, tenantId, handle.swarmId,
             resolveWaitMs({ waitSeconds }, TASK_STATUS_DEFAULT_WAIT_SECONDS), cursor, extra);
