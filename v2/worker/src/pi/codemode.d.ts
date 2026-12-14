@@ -94,6 +94,9 @@ export declare namespace fs {
   type Content = string | Uint8Array | ArrayBuffer;
   function writeFile(path: string, content: Content): Promise<import("../camelfs.ts").CamelFsWriteResponse>;
   function readFile(path: string): Promise<string>;
+  /** Immediate children, including live bash scratch files under /tmp. */
+  function readdir(path: string): Promise<Pick<import("../camelfs.ts").CamelFsLsEntry, "path" | "type" | "size">[]>;
+  const list: typeof readdir;
 }
 export declare namespace tools {
   /**

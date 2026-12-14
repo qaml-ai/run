@@ -291,14 +291,19 @@ func (r *Root) ReadFileRange(name string, offset, limit, maxBytes int64) (slice 
 // ReadDir snapshots metadata through the pinned directory fd, so neither a
 // symlink nor a directory replacement can redirect a walker outside this root.
 func (r *Root) ReadDir(name string) ([]fs.DirEntry, error) {
+	return r.ReadDirLimit(name, -1)
+}
+
+// ReadDirLimit examines at most n names before sorting. A nonpositive n reads all names.
+func (r *Root) ReadDirLimit(name string, n int) ([]fs.DirEntry, error) {
 	fd, err := r.openFd(name, name, unix.O_DIRECTORY)
 	if err != nil {
 		return nil, err
 	}
 	dir := os.NewFile(uintptr(fd), name)
 	defer dir.Close()
-	names, err := dir.Readdirnames(-1)
-	if err != nil {
+	names, err := dir.Readdirnames(n)
+	if err != nil && err != io.EOF {
 		return nil, err
 	}
 	infos := make([]fileInfo, 0, len(names))

@@ -27,6 +27,7 @@ import {
   type CamelFsClientEnv,
   type CamelFsLsResponse,
   type CamelFsReadResponse,
+  type CamelFsTmpListing,
   type CamelFsTmpOp,
   type CamelFsVmExecRequest,
   type CamelFsVmExecResult,
@@ -185,6 +186,7 @@ export interface CamelFsClientLike {
     services?: SandboxService[];
     servicesKey?: string;
   }): Promise<CamelFsVmInfo>;
+  listVmTmp?: CamelFsClient["listVmTmp"];
   readVmTmp?(lineage: string, params: { ref?: string; path: string; offset?: number; limit?: number }): Promise<CamelFsReadResponse | null>;
   writeVmTmp?(lineage: string, params: { ref?: string; vmId?: string; ops: CamelFsTmpOp[] }): Promise<{ applied: boolean }>;
   execVm(vmId: string, lineage: string, req: CamelFsVmExecRequest): Promise<CamelFsVmExecResult>;
@@ -524,7 +526,47 @@ export function tmpScratch(
       tmpEntries.set(path, { kind: "file", bytes, mtimeMs: Date.now(), dirty: true });
     }
   }
-  return { read, write, apply, ensureTmpParentDirs };
+
+  async function list(cfs: CamelFsClientLike, dir: string, recursive: boolean, maxEntries = 50_000): Promise<CamelFsTmpListing> {
+    const prefix = dir + "/";
+    const entries: CamelFsTmpListing["entries"] = [];
+    for (const [key, entry] of tmpEntries) {
+      if (!key.startsWith(prefix)) continue;
+      const path = key.slice(prefix.length);
+      if (!path || (!recursive && path.includes("/"))) continue;
+      if (entries.length >= maxEntries) return { entries, truncated: true };
+      entries.push({ path, kind: entry.kind, size: entry.bytes.length });
+    }
+    if (hasLiveVm?.() && cfs.listVmTmp) {
+      const { lineage, branch } = await resolveLineage();
+      try {
+        const live = await cfs.listVmTmp(lineage, { ref: branch, path: toTmpRelativePath(dir), recursive, maxEntries });
+        if (live) {
+          for (const item of live.entries) {
+            if (tmpEntries.has(prefix + item.path)) continue;
+            if (entries.length >= maxEntries) return { entries, truncated: true };
+            entries.push(item);
+          }
+          return { entries, truncated: live.truncated };
+        }
+      } catch (error) {
+        // Missing directory, older daemon, or a VM that stopped since the last exec.
+        const status = extractApiError(error)?.status;
+        if (status !== 404 && status !== 405 && status !== 410) throw error;
+      }
+    }
+    return { entries, truncated: false };
+  }
+
+  async function ls(cfs: CamelFsClientLike, dir: string, recursive: boolean, glob?: RegExp) {
+    const { entries, truncated } = await list(cfs, dir, recursive);
+    return {
+      entries: entries.filter(({ path }) => !glob || glob.test(path) || glob.test(dir + "/" + path))
+        .map(({ path, kind, size }) => ({ path: dir + "/" + path, type: kind === "directory" ? "dir" : "file", size })),
+      truncated,
+    };
+  }
+  return { read, write, list, ls, apply, ensureTmpParentDirs };
 }
 
 function tmpError(error: unknown, path: string) {
@@ -1100,20 +1142,12 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
       }
 
       if (isTempScratchPath(canonical)) {
-        const prefix = `${canonical}/`;
-        const entries: FileListEntry[] = [];
-        let truncated = false;
-        for (const [k, v] of tmpEntries.entries()) {
-          if (!k.startsWith(prefix)) continue;
-          const rel = k.slice(prefix.length);
-          if (!rel) continue;
-          if (entries.length >= maxEntries) {
-            truncated = true;
-            break;
-          }
-          entries.push({ path: rel, kind: v.kind });
+        try {
+          const { entries, truncated } = await scratch.list(cfs, canonical, true, maxEntries);
+          return ok({ entries: entries.map(({ path, kind }) => ({ path, kind })), truncated });
+        } catch (error) {
+          return err(tmpError(error, canonical));
         }
-        return ok({ entries, truncated });
       }
 
       try {

@@ -14,6 +14,7 @@ import type {
   CamelFsLsResponse,
   CamelFsReadResponse,
   CamelFsRefInfo,
+  CamelFsTmpListing,
   CamelFsTmpOp,
   CamelFsVmExecRequest,
   CamelFsVmExecResult,
@@ -3175,6 +3176,16 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         }
       }
     }
+  }
+
+  async listVmTmp(params: { ref?: string; path: string; recursive: boolean; maxEntries: number }): Promise<CamelFsTmpListing | null> {
+    this.requireLineage();
+    const refName = this.resolveRefName(params.ref);
+    const vm = refName && this.getRunningVmByRef(refName);
+    if (!vm) return null;
+    return this.vmDaemon<CamelFsTmpListing>(vm.vm_id, "/tmp_list", {
+      vmId: vm.vm_id, path: normalizeRelPath(params.path, true), recursive: params.recursive, maxEntries: params.maxEntries,
+    });
   }
 
   async readVmTmp(params: { ref?: string; path: string; offset?: number; limit?: number }): Promise<CamelFsReadResponse | null> {
