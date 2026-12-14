@@ -27,6 +27,7 @@ let graderAttempts = 0;
 let modelsCalls = 0;
 let modelsFail = false;
 let compactionAttempts = 0;
+let runawayAttempts = 0;
 
 function chatStream(prompt: string): Response {
   const id = prompt.includes("case:noid")
@@ -80,6 +81,14 @@ async function fakeOpenRouter(request: Request): Promise<Response> {
   if (url.pathname === "/api/v1/chat/completions") {
     const body = (await request.json()) as { model?: string; messages?: Array<{ content?: unknown }> };
     const prompt = JSON.stringify(body.messages ?? []);
+    if (prompt.includes("case:runaway")) {
+      const id = "gen-runaway-" + ++runawayAttempts;
+      if (runawayAttempts > 2) return generation(id, "stop");
+      const delta = { role: "assistant", content: "oops".repeat(768) };
+      // One generation reports counts before it is cut off. The other needs an estimate.
+      const usage = runawayAttempts === 1 ? { prompt_tokens: 100, completion_tokens: 941, total_tokens: 1041 } : undefined;
+      return sse([{ id, choices: [{ index: 0, delta }], usage }], false);
+    }
     if (prompt.includes("case:grade-twice")) {
       if (!prompt.includes("You are a grader.")) return generation("gen-agent", "stop");
       const text = ++graderAttempts === 1 ? "invalid verdict" : '{"result":"satisfied","explanation":"Correct"}';
@@ -123,7 +132,7 @@ async function fakeOpenRouter(request: Request): Promise<Response> {
     if (id.startsWith("spend-") && (!id.endsWith("-lag") || lookups[id] > 1)) {
       return Response.json({ data: { id, total_cost: id.endsWith("-high") ? 0.17 : 0.037 } });
     }
-    if (id === "gen-drop-compact" || id === "gen-dream" || id.startsWith("image-")) {
+    if (id === "gen-drop-compact" || id === "gen-dream" || id.startsWith("image-") || id.startsWith("gen-runaway-")) {
       return Response.json({ data: { id, total_cost: 0.17 } });
     }
     if (id === "gen-priced" || id === "gen-1214") return Response.json({ data: { id, total_cost: 0.37 } });
@@ -468,6 +477,29 @@ test("the agent and both outcome grader attempts settle three OpenRouter generat
   assert.equal(byRef.get(`${agentCharge.refId}:1`), outcomeCosts.get("gen-grader-1"));
   assert.equal(byRef.get(`${agentCharge.refId}:2`), outcomeCosts.get("gen-grader-2"));
   for (const id of outcomeCosts.keys()) assert.equal(lookups[id], 1, id);
+});
+
+test("OpenRouter bills two discarded text loops and the answer from three generation receipts", async (t) => {
+  const { tenant, origin } = await start();
+  const { apiKey } = await tenant("runaway");
+  const camel = new CamelRun({ baseUrl: origin, apiKey });
+  t.after(() => camel.close());
+  const agent = await camel.agents.upsert("runaway", { model: PRICED, builtins: [] });
+  const run = await agent.run("case:runaway");
+  assert.equal(run.text, "answer");
+  assert.equal(runawayAttempts, 3);
+  assert.equal(run.usage.outputTokens, 941 + 768 + 80);
+  assert.doesNotMatch(JSON.stringify(await agent.history()), /oopsoops/);
+  const retries = (await agent.events({ runId: run.id })).filter(e => e.type === "runaway.retry");
+  assert.deepEqual(retries.map(e => [e.attempt, e.channel]), [[2, "text"], [3, "text"]]);
+  const { responses, totals } = await agent.getRun(run.id, { include: "responses" });
+  assert.equal(totals?.reconciles, true);
+  assert.deepEqual(responses?.map(r => [r.responseId, r.outputTokens, r.costPending]), [
+    ["gen-runaway-1", 941, true], ["gen-runaway-2", 768, true], ["gen-runaway-3", 80, true],
+  ]);
+  const charges = await generationCharges(apiKey, 3);
+  assert.deepEqual(charges.map(row => row.amountUsd), [-0.17, -0.17, -0.17]);
+  for (const i of [1, 2, 3]) assert.equal(lookups["gen-runaway-" + i], 1);
 });
 
 test("an image rejection and retry each settle once with any combination of inline and pending costs", async (t) => {

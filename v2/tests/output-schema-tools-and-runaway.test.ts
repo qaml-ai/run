@@ -6,8 +6,7 @@
  *    turns and enforce `outputSchema` via a final no-tools `response_format` turn when the yielded
  *    answer does not already match the schema.
  * 2. Runaway-output guard: detects degenerate repeated-output loops and per-turn output token
- *    ceilings mid-stream, aborting the upstream stream early and failing with `runaway_output`
- *    instead of burning ~99k tokens in a single turn.
+ *    ceilings mid-stream. Only repetition gets two fresh attempts before `runaway_output`.
  */
 import { buildLocalContainers, startContainerWorker } from "./helpers/container-worker.ts";
 import assert from "node:assert/strict";
@@ -686,9 +685,9 @@ describe("outputSchema with tools + runaway-output guard (E2E with local camelfs
     }
   });
 
-  it("runaway-output guard aborts a repeated-output loop mid-stream without burning 99k tokens or retrying", async () => {
+  it("aborts all three looping reasoning streams early, then fails without a transport retry", async () => {
     capturedRequests.length = 0;
-    let upstreamDone: ReturnType<typeof streamUntilClientAborts> | undefined;
+    const streams: ReturnType<typeof streamUntilClientAborts>[] = [];
     const camel = await newClient("runaway-repeat");
     try {
       activeHandler = async (_body, res) => {
@@ -705,7 +704,7 @@ describe("outputSchema with tools + runaway-output guard (E2E with local camelfs
           }
         }
         // The guard trips by ~3.6k chars (6 repeats spanning >= 3,072 chars, checked every 512); stop at 3x that.
-        upstreamDone = streamUntilClientAborts(
+        const upstream = streamUntilClientAborts(
           res,
           loop(),
           sseChunk({
@@ -715,7 +714,8 @@ describe("outputSchema with tools + runaway-output guard (E2E with local camelfs
           }) + "data: [DONE]\n\n",
           { gateChars: 12_000 },
         );
-        await upstreamDone;
+        streams.push(upstream);
+        await upstream;
       };
 
       const agent = await camel.agents.upsert("runaway-repeat-agent", {
@@ -723,18 +723,15 @@ describe("outputSchema with tools + runaway-output guard (E2E with local camelfs
         builtins: [],
       });
       const run = await agent.run("Trigger repeated output loop", { throwOnError: false });
-      // The stub resolves once the client closes the stream (or, if the guard never aborts upstream, after its hold).
-      const upstream = await upstreamDone;
-
       assert.equal(run.status, "failed", `expected failed runaway run, got: ${JSON.stringify(run)}`);
       assert.equal(errorCodeOf(run.error), "runaway_output", JSON.stringify(run.error));
-      assert.equal(capturedRequests.length, 1, "runaway_output must not trigger transient provider retries");
+      assert.equal(capturedRequests.length, 3);
+      assert.deepEqual((await Promise.all(streams)).map(s => s.clientAborted), [true, true, true]);
+      const retries = (await agent.events({ runId: run.id })).filter(e => e.type === "runaway.retry");
+      assert.deepEqual(retries.map(e => [e.attempt, e.channel]), [[2, "thinking"], [3, "thinking"]]);
+      assert.doesNotMatch(JSON.stringify(await agent.history()), /double check the JSON/);
       assert.ok(
-        upstream?.clientAborted,
-        `expected the guard to abort the upstream stream mid-loop (upstream=${JSON.stringify(upstream)})`,
-      );
-      assert.ok(
-        (run.usage.outputTokens ?? 0) < 10_000,
+        run.usage.outputTokens >= 3 * 768 && run.usage.outputTokens < 10_000,
         `expected bounded outputTokens, got ${run.usage.outputTokens}`,
       );
     } finally {
@@ -742,13 +739,27 @@ describe("outputSchema with tools + runaway-output guard (E2E with local camelfs
     }
   });
 
-  it("aborts a bash argument loop before the provider finishes the call (CE-124)", async () => {
+  it("aborts a bash argument loop mid-call (CE-124) and executes only the clean retry", async () => {
     capturedRequests.length = 0;
     const camel = await newClient("runaway-bash");
     let upstreamDone: ReturnType<typeof streamUntilClientAborts> | undefined;
     try {
-      activeHandler = async (_body, res) => {
-        const args = JSON.stringify({ command: "echo " + "? 1".repeat(29_000) });
+      activeHandler = async (body, res) => {
+        if (capturedRequests.length > 1) {
+          const done = hasToolResultMessage(body.messages);
+          const delta = done
+            ? { role: "assistant", content: JSON.stringify({ token: "CLEAN", ranBash: true }) }
+            : { role: "assistant", tool_calls: [{ index: 0, id: "call_good", type: "function",
+                function: { name: "bash", arguments: JSON.stringify({ command: "test ! -e bad-attempt && echo CLEAN" }) } }] };
+          res.writeHead(200, { "Content-Type": "text/event-stream" });
+          res.end(sseChunk({
+            id: done ? "chatcmpl-answer" : "chatcmpl-good",
+            choices: [{ index: 0, delta, finish_reason: done ? "stop" : "tool_calls" }],
+            usage: { prompt_tokens: 100, completion_tokens: 20 },
+          }) + "data: [DONE]\n\n");
+          return;
+        }
+        const args = JSON.stringify({ command: "touch bad-attempt; echo " + "? 1".repeat(29_000) });
         function* loop() {
           for (let off = 0; off < args.length; off += 128) {
             const slice = args.slice(off, off + 128);
@@ -770,12 +781,23 @@ describe("outputSchema with tools + runaway-output guard (E2E with local camelfs
         model: "openrouter/deepseek/deepseek-v4.1-flash",
         builtins: ["bash"],
       });
-      const run = await agent.run("Trigger bash argument loop", { throwOnError: false });
-      assert.equal(run.status, "failed");
-      assert.equal(errorCodeOf(run.error), "runaway_output");
-      assert.match(JSON.stringify(run.error), /3-char pattern across \d+ chars in toolcall/);
-      assert.equal(capturedRequests.length, 1);
+      const run = await agent.run("Trigger bash argument loop", { outputSchema: VERIFY_SCHEMA, throwOnError: false });
       assert.ok((await upstreamDone)?.clientAborted);
+      assert.equal(run.status, "completed", JSON.stringify(run.error));
+      assert.equal(run.outputGrade?.status, "valid");
+      assert.equal(capturedRequests.length, 3);
+      assert.deepEqual(capturedRequests[1], capturedRequests[0]);
+      assert.equal(capturedRequests[1]!.response_format, undefined);
+      assert.deepEqual(run.toolCalls.map(tc => [tc.name, tc.ok]), [["bash", true]]);
+      const result = capturedRequests[2]!.messages?.find(m => m.role === "tool");
+      assert.match(messageText(result?.content), /CLEAN/);
+      const retries = (await agent.events({ runId: run.id })).filter(e => e.type === "runaway.retry");
+      assert.deepEqual(retries.map(e => [e.attempt, e.channel]), [[2, "toolcall"]]);
+      assert.match(String(retries[0]!.reason), /3-char pattern across \d+ chars in toolcall/);
+      const history = await agent.history();
+      assert.match(JSON.stringify(history), /CLEAN/);
+      assert.doesNotMatch(JSON.stringify([history, capturedRequests]), /call_loop|touch bad-attempt|\? 1\? 1/);
+      assert.ok(run.usage.outputTokens >= 6144 / 4 + 40);
     } finally {
       await camel.close();
     }

@@ -1090,8 +1090,13 @@ with `model_error` and is never executed. Stateless runs fail on the first empty
 
   A stream can stop mid-response with `spend_limit_exceeded` (cost), `output_limit_exceeded` (run or turn
   tokens), `model_stream_stalled` (idle or duration) or `runaway_output` (repetition or model ceiling).
-  Repeated identical or alternating tool rounds stop with `tool_loop_detected`. Usage through interruption
-  is billable, including work that crossed a cap. Missing provider token counts are estimated.
+  On repetition, camelRun discards the response and retries the same request up to twice within run
+  limits. Agent streams emit `runaway.retry` with `runId`, `attempt` (2 or 3), `channel` (`toolcall`, `text`
+  or `thinking`), `reason` and `replaceFrom`. Truncate accumulated text to `replaceFrom` UTF-16 code units
+  before appending new deltas. Only the accepted response can invoke tools. Repeated identical or
+  alternating tool rounds stop with `tool_loop_detected`. Usage includes interrupted attempts. Direct
+  model costs based on missing token counts carry `costSource: "estimate"`. Platform OpenRouter costs
+  use OpenRouter receipts.
 
   A new message normally supersedes a run parked on a pending input (`input_required`): the input is closed and the
   new run starts. With `"whileRunning": "steer"` and `"supersedeInputs": false` it joins the parked run instead: the
