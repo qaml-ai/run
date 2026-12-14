@@ -986,6 +986,10 @@ const ERROR_CODES: Record<string, string> = {
   context_length_exceeded: "context_length_exceeded",
   // The model kept stopping at its output token limit with no answer (length-guard.ts); OpenAI's own name for that stop.
   max_output_tokens: "max_output_tokens",
+  output_limit_exceeded: "max_output_tokens",
+  runaway_output: "max_output_tokens",
+  model_stream_stalled: "server_error",
+  tool_loop_detected: "server_error",
   cancelled: "internal_error",
 };
 

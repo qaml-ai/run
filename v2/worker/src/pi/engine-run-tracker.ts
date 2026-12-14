@@ -1,3 +1,4 @@
+import { resolveRunLimits } from "../lib/run-limits.ts";
 // PiAgentEngine active run trackers: rehydration, progress, the run watch, settlement tracking and run finish.
 // Moved verbatim from the PiAgentEngine class: each function takes the instance as `t` (see ./engine-context.ts).
 import type { Engine } from "./engine-context.ts";
@@ -14,7 +15,7 @@ import {
   redactSensitiveToolArgs,
 } from "../lib/sensitive-mcp.ts";
 import { extractAssistantText, maxOutputTokensError } from "./length-guard.ts";
-import { isRunawayOutputError, runawayOutputError } from "./runaway-guard.ts";
+import { classifyStreamGuardError } from "./runaway-guard.ts";
 import { buildOutputGrade, normalizeOutputSchemaRetries, countCorrections, parseStructuredAnswer, type OutputGrade } from "./output-grader.ts";
 import { readRunOutcome } from "./run-outcome.ts";
 import { ackRunReport, peekRunReport } from "./run-report-outbox.ts";
@@ -31,6 +32,8 @@ import { recordEntryMeta } from "./engine-history.ts";
 import { runVerification } from "./engine-verify.ts";
 
 interface PiRunProgress {
+  runLimits?: ActiveRunTracker["runLimits"];
+  limitError?: ActiveRunTracker["limitError"];
   lastEntryId: number;
   lastMessageEntryId: number | null;
   generationTaskId: number | null;
@@ -322,6 +325,8 @@ export function rehydrateTracker(t: Engine, row: ActiveRunRow): ActiveRunTracker
     settling: false,
     settled: false,
     pausedForInput: !isRunning,
+    runLimits: progress?.runLimits ?? resolveRunLimits({ run: existingRec.runLimits ?? { maxCostUsd: row.spend_limit_usd } }),
+    limitError: progress?.limitError ?? null,
     spendLimitError: null,
     aborted: false,
     recovered: true,
@@ -365,6 +370,8 @@ function serializeStreamProgress(tracker: ActiveRunTracker): string | null {
   const hasDelegatedRunCosts = Object.keys(tracker.delegatedRunCosts).length > 0;
   const hasReservedDelegatedCosts = Object.keys(tracker.reservedDelegatedCosts).length > 0;
   return JSON.stringify({
+    runLimits: tracker.runLimits,
+    limitError: tracker.limitError ?? tracker.spendLimitError,
     lastEntryId: tracker.lastEntryId,
     lastMessageEntryId: tracker.lastMessageEntryId,
     generationTaskId: tracker.generationTaskId,
@@ -905,8 +912,10 @@ export function trackSubmissionSettlement(t: Engine, tracker: ActiveRunTracker, 
 
       if (tracker.generationSpend) await refreshGenerationSpend(t.host.env, cfg.tenantId, tracker.generationSpend);
       const effectiveSpentUsd = runSpendUsd(tracker);
-      const postRunSpendError =
-        tracker.spendLimitError ??
+      const maxOutput = tracker.runLimits.maxOutputTokens;
+      const limitError =
+        tracker.limitError ?? tracker.spendLimitError ??
+        (result.status !== "done" && result.reason === "model_error" ? classifyStreamGuardError(result.detail) : null) ??
         (tracker.spendLimitUsd !== null &&
         tracker.spendLimitUsd >= 0 &&
         effectiveSpentUsd > tracker.spendLimitUsd
@@ -914,18 +923,21 @@ export function trackSubmissionSettlement(t: Engine, tracker: ActiveRunTracker, 
               code: "spend_limit_exceeded",
               message: `Run spend limit exceeded ($${effectiveSpentUsd.toFixed(6)} > $${tracker.spendLimitUsd.toFixed(6)})`,
             }
+          : null) ??
+        (maxOutput !== null && tracker.usage.outputTokens > maxOutput
+          ? { code: "output_limit_exceeded", message: `Run output limit exceeded (${tracker.usage.outputTokens} > ${maxOutput} tokens)` }
           : null);
 
       // The model kept stopping at its output limit with nothing to show, after the length guard's continuations:
       // a failure, never an empty `completed` (length-guard.ts).
-      const outputLimitError = result.status === "done" && !postRunSpendError && result.emptyAtOutputLimit
+      const outputLimitError = result.status === "done" && !limitError && result.emptyAtOutputLimit
         ? maxOutputTokensError()
         : null;
 
       // The run's verify step, after the agent's turns and before the run is terminal: in the same sandbox, with its
       // own timeout. Not for a cancelled run or one over its spend limit; its result never changes the run's status.
       const cancelledByCaller = tracker.aborted || (result.status !== "done" && result.reason === "aborted");
-      if (!postRunSpendError && !cancelledByCaller) {
+      if (!limitError && !cancelledByCaller) {
         // TODO(bash-cap workstream): a verifier longer than the concurrency slot's lease (600 s) is not renewed while
         // the run settles (engine-billing.ts renewConcurrencySlotIfDue skips a settling tracker).
         await runVerification(t, tracker).catch((err: unknown) => {
@@ -934,34 +946,29 @@ export function trackSubmissionSettlement(t: Engine, tracker: ActiveRunTracker, 
       }
 
       // An outcome the grader could not evaluate fails the run: the answer stood, but no verdict was made.
-      const graderError = result.status === "done" && !postRunSpendError && !outputLimitError
+      const graderError = result.status === "done" && !limitError && !outputLimitError
         ? readRunOutcome(t.host.ctx.storage.sql, tracker.runId)?.evaluations.at(-1)?.error
         : undefined;
       if (outputLimitError) {
         t.finishTrackedRun(tracker, { status: "failed", error: outputLimitError });
       } else if (graderError) {
         t.finishTrackedRun(tracker, { status: "failed", error: { code: "outcome_grader_failed", message: graderError } });
-      } else if (result.status === "done" && !postRunSpendError) {
+      } else if (result.status === "done" && !limitError) {
         const text = result.text ?? tracker.accumulatedText;
         const output = tracker.outputSchema ? tryParseStructuredOutput(text) : null;
         const outputGrade = tracker.outputSchema ? await gradeFinalAnswer(t, tracker, tracker.outputSchema, text) : undefined;
         t.finishTrackedRun(tracker, { status: "completed", text, output, outputGrade });
       } else {
         const isCancelled =
-          !postRunSpendError &&
+          !limitError &&
           (tracker.aborted || (result.status !== "done" && result.reason === "aborted"));
-        const error = postRunSpendError
-          ? postRunSpendError
-          : isCancelled
+        const error = limitError ?? (isCancelled
             ? { code: "cancelled", message: "Cancelled via abort" }
             : (() => {
                 const code = (result.status !== "done" ? result.reason : null) || "run_failed";
                 const detail = result.status !== "done" ? result.detail : undefined;
                 // The provider's own message (scrubbed, truncated), not just the reason.
                 if (code === "model_error") {
-                  if (isRunawayOutputError(detail)) {
-                    return runawayOutputError(detail!);
-                  }
                   const modelError = modelErrorFromProvider(detail);
                   // An explicit "off" the provider refuses is the caller's setting, not retried at another level.
                   if (modelError.providerError === "reasoning_required" && cfg.thinkingLevel === "off") {
@@ -975,7 +982,7 @@ export function trackSubmissionSettlement(t: Engine, tracker: ActiveRunTracker, 
                     ? `Run ended unanswered (${code}): ${scrubProviderError(detail)}`
                     : `Run ended unanswered (${code})`,
                 };
-              })();
+              })());
         t.finishTrackedRun(tracker, { status: isCancelled ? "cancelled" : "failed", error });
       }
       tracker.settled = true;

@@ -38,6 +38,19 @@ export function unwrapArray<T>(value: unknown, ...fields: string[]): T[] {
   return [];
 }
 
+function runLimitsBody(options?: RunOptions) {
+  return {
+    spendLimitUsd: options?.spendLimitUsd,
+    maxCostUsd: options?.maxCostUsd,
+    maxOutputTokens: options?.maxOutputTokens,
+    maxTurnOutputTokens: options?.maxTurnOutputTokens,
+    streamIdleTimeoutSeconds: options?.streamIdleTimeoutSeconds,
+    maxTurnDurationSeconds: options?.maxTurnDurationSeconds,
+    maxIdenticalToolCalls: options?.maxIdenticalToolCalls,
+    runLimits: options?.runLimits,
+  };
+}
+
 function runRequestBody(prompt: string, wait: boolean, options?: Omit<RunOptions, "wait">): Record<string, unknown> {
   return {
     prompt,
@@ -49,7 +62,7 @@ function runRequestBody(prompt: string, wait: boolean, options?: Omit<RunOptions
     outputSchema: options?.outputSchema,
     outputSchemaRetries: options?.outputSchemaRetries,
     maxSteps: options?.maxSteps,
-    spendLimitUsd: options?.spendLimitUsd,
+    ...runLimitsBody(options),
     actor: options?.actor,
     supersedeInputs: options?.supersedeInputs,
     ...(options?.browserCredentials ? { browserCredentials: options.browserCredentials } : {}),
@@ -157,7 +170,7 @@ export class AgentHandle {
   async steer<TOutput = unknown>(prompt: string, options?: Omit<RunOptions, "whileRunning" | "files">): Promise<RunRecord<TOutput>> {
     await this.ensureToolSession();
     return this.transport.requestJson("POST", `${this.basePath}/runs`,
-      { prompt, idempotencyKey: options?.idempotencyKey, whileRunning: "steer", ...(options?.wait !== undefined ? { wait: options.wait } : {}), outputSchema: options?.outputSchema, outputSchemaRetries: options?.outputSchemaRetries, maxSteps: options?.maxSteps, spendLimitUsd: options?.spendLimitUsd, actor: options?.actor },
+      { prompt, idempotencyKey: options?.idempotencyKey, whileRunning: "steer", ...(options?.wait !== undefined ? { wait: options.wait } : {}), outputSchema: options?.outputSchema, outputSchemaRetries: options?.outputSchemaRetries, maxSteps: options?.maxSteps, ...runLimitsBody(options), actor: options?.actor },
       { signal: options?.signal });
   }
 

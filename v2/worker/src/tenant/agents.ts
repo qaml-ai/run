@@ -1,3 +1,4 @@
+import { normalizeRunLimitsConfig, type RunLimitsConfig } from "../lib/run-limits.ts";
 // TenantDO agent index and definitions, run slots and leases, browser sessions, rate limits and run preparation.
 // Moved verbatim from the TenantDO class: each function takes the instance as `t` (see ./context.ts).
 import { indexRunReport } from "./runs-index.ts";
@@ -107,7 +108,7 @@ export async function acquireSlot(
   t: Tenant, runId: string, agentId: string, ttlMs = 600_000,
   prefetchDefaultFor?: { keyScope: string | null }, opts?: { consumeRateToken?: boolean },
 ): Promise<{
-    acquired: true; balanceUsd: number; active: number; limit: number; defaultModel?: string;
+    acquired: true; balanceUsd: number; active: number; limit: number; defaultModel?: string; runLimits?: RunLimitsConfig | null;
     prefetchedProvider?: { model: string; keyScope: string | null; credentials: ProviderCredentials | null };
   }> {
   try {
@@ -125,6 +126,7 @@ export async function acquireSlot(
   return {
     ...(opts?.consumeRateToken ? t.ctx.storage.transactionSync(acquire) : acquire()),
     defaultModel,
+    runLimits: t.ctx.storage.kv.get<RunLimitsConfig>("runLimits") ?? null,
     ...(prefetchedProvider && { prefetchedProvider }),
   };
 }
@@ -307,6 +309,7 @@ export async function checkRateLimit(t: Tenant, bucketKey = "api", cost = 1): Pr
 export function normalizeDefinitionConfig(t: Tenant, config: AgentUpsertInput): AgentUpsertInput {
   refuseGitHubRepos(config, "definitions");
   const normalizedConfig: AgentUpsertInput = { ...config };
+  if (config.runLimits !== undefined) normalizedConfig.runLimits = normalizeRunLimitsConfig(config.runLimits);
   if (normalizedConfig.language !== undefined) {
     const normalizedLanguage = languageInput(normalizedConfig.language);
     if (normalizedLanguage === null) {
@@ -956,8 +959,9 @@ export async function updateAgentRepo(t: Tenant, agentId: string, repoId: string
   );
 }
 
-function billingSnapshot(t: Tenant, profile: TenantProfile, starterCreditUsd: number): PlatformBilling {
+function billingSnapshot(t: Tenant, profile: TenantProfile, starterCreditUsd: number): PlatformBilling & { runLimits: RunLimitsConfig | null } {
   return {
+    runLimits: t.ctx.storage.kv.get<RunLimitsConfig>("runLimits") ?? null,
     balanceUsd: profile.balanceUsd,
     monthlyCapUsd: profile.monthlyCapUsd,
     billingMode: profile.billingMode,

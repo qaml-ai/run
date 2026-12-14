@@ -1,3 +1,4 @@
+import { extractRunLimitsOverride, parseStoredRunLimits } from "../lib/run-limits.ts";
 // AgentDO runs: rows and records, the run queue and execution, run starts, pending inputs and aborts.
 // Moved verbatim from the AgentDO class: each function takes the instance as `t` (see ./context.ts).
 import { computeConfigHash } from "../lib/config-hash.ts";
@@ -39,16 +40,17 @@ import { readMemoryMounts } from "./workspace.ts";
 import { deliverWorkflowHostRunSettled } from "./workflows.ts";
 
 const EXPECTED_RUN_FAILURES = new Set([
-  "insufficient_credits", "monthly_cap_exceeded", "run_spend_limit_exceeded", "spend_limit_exceeded", "input_expired",
+  "output_limit_exceeded", "tool_loop_detected", "insufficient_credits", "monthly_cap_exceeded", "run_spend_limit_exceeded", "spend_limit_exceeded", "input_expired",
   "attachment_invalid", "attachment_size", "model_price_unknown", "recovery_crash_loop", "model_retired",
   "admission_queue_timeout",
 ]);
 
 const RUN_RECORD_COLUMNS =
-  "id, config_hash, actor, idempotency_key, status, batched_into, text, output_json, output_grade_json, outcome_json, verify_json, verification_json, tool_calls_json, files_changed_json, usage_json, error_json, started_at, ended_at, admission_state, queued_at, commit_meta_json";
+  "id, config_hash, actor, idempotency_key, status, batched_into, text, output_json, output_grade_json, outcome_json, verify_json, verification_json, tool_calls_json, files_changed_json, usage_json, error_json, started_at, ended_at, admission_state, queued_at, commit_meta_json, run_limits_json";
 
 type RunRecordRow = {
-  config_hash: string | null;
+  config_hash?: string | null;
+  run_limits_json?: string | null;
   id: string;
   actor: string | null;
   idempotency_key: string | null;
@@ -235,6 +237,7 @@ function materializeRunRecordFromRow(t: Agent, row: RunRecordRow, cfg: AgentConf
   return {
     id: row.id,
     ...(row.config_hash ? { configHash: row.config_hash } : {}),
+    ...(row.run_limits_json ? { runLimits: parseStoredRunLimits(row.run_limits_json) } : {}),
     agentId: cfg.id,
     ...(row.actor ? { actor: row.actor } : {}),
     idempotencyKey: row.idempotency_key,
@@ -460,6 +463,7 @@ function insertQueuedRunTx(
     outputSchema: unknown;
     maxSteps: number;
     now: number;
+    runLimitsJson: string | null;
     spendLimitUsd: number | null;
     actor: string | null;
     outputSchemaRetries: number | null;
@@ -482,8 +486,8 @@ function insertQueuedRunTx(
   const verifyJson = params.verify ? JSON.stringify(params.verify) : null;
   t.ctx.storage.transactionSync(() => {
     t.ctx.storage.sql.exec(
-      `INSERT INTO runs (id, idempotency_key, status, while_running, prompt, output_schema_json, text, usage_json, max_steps, started_at, spend_limit_usd, actor, output_schema_retries, billing_key_scope, origin_json, outcome_json, session_budget_usd, supersedes_inputs, verify_json, admission_state, queued_at, config_hash)
-         VALUES (?1, ?2, 'queued', ?3, ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)`,
+      `INSERT INTO runs (id, idempotency_key, status, while_running, prompt, output_schema_json, text, usage_json, max_steps, started_at, spend_limit_usd, actor, output_schema_retries, billing_key_scope, origin_json, outcome_json, session_budget_usd, supersedes_inputs, verify_json, admission_state, queued_at, config_hash, run_limits_json)
+         VALUES (?1, ?2, 'queued', ?3, ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)`,
       params.runId,
       params.idempotencyKey,
       params.whileRunning,
@@ -504,6 +508,7 @@ function insertQueuedRunTx(
       params.admissionState,
       params.admissionState ? params.now : null,
       computeConfigHash(cfg),
+      params.runLimitsJson,
     );
     if (params.channelWatch) {
       if (params.channelWatch.tenantId !== cfg.tenantId) {
@@ -641,11 +646,11 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
   const maxSteps = Number.isFinite(parsedMaxSteps)
     ? Math.max(1, Math.trunc(parsedMaxSteps))
     : 0;
-  const spendLimitUsd = body.spendLimitUsd;
-  if (spendLimitUsd !== undefined && (!Number.isFinite(spendLimitUsd) || spendLimitUsd < 0)) {
-    throw new ApiError(400, "invalid_spend_limit", "spendLimitUsd must be a finite non-negative number");
-  }
-  if (spendLimitUsd !== undefined && whileRunning === "steer") {
+  const runLimitsOverride = extractRunLimitsOverride({ ...body });
+  const runLimitsJson = runLimitsOverride ? JSON.stringify(runLimitsOverride) : null;
+  const spendLimitUsd = runLimitsOverride?.maxCostUsd;
+  if (runLimitsOverride && whileRunning === "steer") {
+    if (spendLimitUsd === undefined) throw new ApiError(400, "invalid_request", "Run limits require whileRunning: queue");
     throw new ApiError(400, "invalid_spend_limit", "A run with a spend limit must use whileRunning: queue");
   }
   const actor = body.actor;
@@ -808,6 +813,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
       outputSchema: body.outputSchema,
       maxSteps,
       now,
+      runLimitsJson,
       spendLimitUsd: spendLimitUsd ?? null,
       actor: actor ?? null,
       outputSchemaRetries,
@@ -976,6 +982,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
     outputSchema: body.outputSchema,
     maxSteps,
     now: Date.now(),
+    runLimitsJson,
     spendLimitUsd: spendLimitUsd ?? null,
     actor: actor ?? null,
     outputSchemaRetries,
@@ -1064,20 +1071,21 @@ export async function drainRunQueue(t: Agent): Promise<void> {
             output_schema_json: string | null;
             max_steps: number;
             billing_key_scope: string | null;
+            run_limits_json: string | null;
             spend_limit_usd: number | null;
             actor: string | null;
             has_outcome: number;
             has_verify: number;
             admission_state: string | null;
           }>(
-            `SELECT id, prompt, output_schema_json, max_steps, spend_limit_usd, actor, billing_key_scope, outcome_json IS NOT NULL AS has_outcome, verify_json IS NOT NULL AS has_verify, admission_state FROM runs WHERE status = 'queued' AND (admission_state IS NULL OR admission_state = 'admitted') ORDER BY started_at ASC`,
+            `SELECT id, prompt, output_schema_json, max_steps, spend_limit_usd, run_limits_json, actor, billing_key_scope, outcome_json IS NOT NULL AS has_outcome, verify_json IS NOT NULL AS has_verify, admission_state FROM runs WHERE status = 'queued' AND (admission_state IS NULL OR admission_state = 'admitted') ORDER BY started_at ASC`,
           )
           .toArray();
       let queued = readQueued();
       if (queued.length === 0) break;
 
       const canBatch = (run: (typeof queued)[number]) =>
-        run.spend_limit_usd === null && run.actor === null && !run.has_outcome && !run.has_verify;
+        run.spend_limit_usd === null && run.run_limits_json === null && run.actor === null && !run.has_outcome && !run.has_verify;
       if (canBatch(queued[0]!) && cfg.queue.mode === "batch" && cfg.queue.windowMs > 0) {
         await new Promise((r) => setTimeout(r, Math.min(cfg.queue.windowMs, 5_000)));
         if (t.destroying || !t.sqlReady) break;
@@ -1192,11 +1200,12 @@ export async function executeSingleRunWithLease(t: Agent, runId: string, prompt:
       .exec<{
         actor: string | null;
         spend_limit_usd: number | null;
+        run_limits_json: string | null;
         session_budget_usd: number | null;
         output_schema_retries: number | null;
         files_json: string | null;
       }>(
-        `SELECT r.actor, r.spend_limit_usd, r.session_budget_usd, r.output_schema_retries, f.files_json
+        `SELECT r.actor, r.spend_limit_usd, r.run_limits_json, r.session_budget_usd, r.output_schema_retries, f.files_json
            FROM runs r
            LEFT JOIN run_files f ON f.run_id = r.id
           WHERE r.id = ?1`,
@@ -1243,6 +1252,7 @@ export async function executeSingleRunWithLease(t: Agent, runId: string, prompt:
       outputSchema,
       maxSteps: maxSteps > 0 ? maxSteps : undefined,
       spendLimitUsd,
+      runLimitsOverride: parseStoredRunLimits(runMeta.run_limits_json),
       outputSchemaRetries: runMeta.output_schema_retries,
       keyScope,
       hints,

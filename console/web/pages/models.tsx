@@ -1,3 +1,5 @@
+import { RunLimitFields } from "@/components/run-limits";
+import { parseLimits, type LimitDraft } from "@/lib/run-limits";
 import { WebProviderPicker } from "@/components/web-providers";
 import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { Check, ChevronDown, ChevronsUpDown, KeyRound, Loader2, Plus, Search, Trash2 } from "lucide-react";
@@ -774,6 +776,10 @@ export function ModelsPage() {
     ? `/v2/models?include=unavailable&keyScope=${encodeURIComponent(keySet)}`
     : "/v2/models?include=unavailable";
   const settings = useApi<import("@/lib/api").AccountSettings>("/v2/settings");
+  const [limitDraft, setLimitDraft] = useState<LimitDraft>({});
+  const [savingLimits, setSavingLimits] = useState(false);
+  const [limitError, setLimitError] = useState<string>();
+  const limits = parseLimits(settings.data?.runLimits, limitDraft);
   const [savingWeb, setSavingWeb] = useState(false);
   const providersRes = useApi<{ providers: ProviderEntry[] }>(providersPath);
   const modelsRes = useApi<Model[]>(modelsPath);
@@ -798,6 +804,22 @@ export function ModelsPage() {
       reload();
     } catch (caught) {
       setError((caught as Error).message);
+    }
+  }
+
+  async function saveLimits(event: FormEvent) {
+    event.preventDefault();
+    if (limits.changed === undefined || !settings.data || savingLimits) return;
+    setSavingLimits(true);
+    setLimitError(undefined);
+    try {
+      await api("/v2/settings", { method: "PATCH", body: { runLimits: limits.changed } });
+      await settings.reload();
+      setLimitDraft({});
+    } catch (caught) {
+      setLimitError((caught as Error).message);
+    } finally {
+      setSavingLimits(false);
     }
   }
 
@@ -826,6 +848,18 @@ export function ModelsPage() {
           onRemove={entry => { setRemoving(entry); setConfirming(true); }}
           onKeySet={setKeySet}
         />
+        {!keySet && <SettingsSection title="Default run limits"
+          description="Agents and individual runs can override these defaults. Leave a field blank for the platform default or type unlimited to disable that limit.">
+          <form onSubmit={saveLimits} className="grid gap-4">
+            <RunLimitFields saved={settings.data?.runLimits} draft={limitDraft} errors={limits.errors}
+              disabled={savingLimits || !settings.data} onChange={setLimitDraft} />
+            <ErrorAlert error={limitError} />
+            <Button className="justify-self-start" type="submit" disabled={savingLimits || !settings.data || limits.changed === undefined}>
+              {savingLimits && <Loader2 className="animate-spin" data-icon="inline-start" />}
+              Save run limits
+            </Button>
+          </form>
+        </SettingsSection>}
         {!keySet && <SettingsSection title="Web tools" description="Choose which connected accounts to try before standard search or direct page reads. Disabling web tools applies to every agent.">
           <WebProviderPicker value={settings.data?.webProviders} disabled={savingWeb || !settings.data}
             onChange={async webProviders => {

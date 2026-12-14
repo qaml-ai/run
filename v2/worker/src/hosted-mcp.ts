@@ -1,9 +1,11 @@
+import { parseOffsetCursor as parseMcpCursor } from "./lib/mcp-repos-bound.ts";
 import { OBSERVABILITY_MCP_DOC, OBSERVABILITY_MCP_INSTRUCTIONS, registerObservabilityTools } from "./hosted-mcp-observability.ts";
 import { tenantKeyAuth } from "./lib/scopes.ts";
 import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { ErrorCode, LATEST_PROTOCOL_VERSION, McpError, SUPPORTED_PROTOCOL_VERSIONS, type CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
+import { pickDefined } from "./lib/pick-defined.ts";
 import { getAgentStub } from "./agent/shared.ts";
 import { readAgentView } from "./agent/view.ts";
 import {
@@ -25,7 +27,8 @@ import { followWorkflowTask, registerWorkflowTools, WORKFLOW_MCP_INSTRUCTIONS, R
 import { EVALS_MCP_DOC, EVALS_MCP_INSTRUCTIONS, registerEvalTools } from "./hosted-mcp-evals.ts";
 import { registerMemoryTools } from "./hosted-mcp-memory.ts";
 import { registerReposSwarmsAgentTools } from "./hosted-mcp-repos.ts";
-import { registerMediaTools } from "./hosted-mcp-media.ts";
+import { normalizeRunLimitsConfig } from "./lib/run-limits.ts";
+import { registerMediaTools, runLimitFields } from "./hosted-mcp-media.ts";
 import { registerAdminTools } from "./hosted-mcp-admin.ts";
 import { collectSensitiveStrings, isSensitiveMcpTool, scrubSecretsFromText, SENSITIVE_MCP_META_KEY } from "./lib/sensitive-mcp.ts";
 import { errorGuidance } from "./lib/mcp-errors.ts";
@@ -99,36 +102,20 @@ const definitionIdParam = z.string().min(1).describe("Definition slug");
 const repoIdParam = z.string().min(1).describe("CamelFS repository ID");
 
 const paginationSchema = {
-  limit: z.number().int().min(1).max(200).optional().describe("Maximum items to return (default 50, max 200)"),
-  cursor: z.string().optional().describe("Pagination cursor from previous response"),
+  limit: z.number().int().min(1).max(200).optional().describe("Page size (default 50)"),
+  cursor: z.string().optional().describe("Previous nextCursor"),
 };
 
 const definitionLookupSchema = {
   idOrSlug: definitionIdParam.optional().describe("Definition slug"),
   slug: definitionIdParam.optional().describe("Alias for idOrSlug"),
-  definition: definitionIdParam.optional().describe("Alias for idOrSlug (v1 compatibility)"),
+  definition: definitionIdParam.optional().describe("Alias for idOrSlug"),
 };
 
 const repoRefSchema = {
   repoId: repoIdParam,
   at: z.string().optional().describe("Ref or commit (default repo defaultRef)"),
 };
-
-function pickDefined<T extends Record<string, unknown>>(obj: T): { [K in keyof T]?: Exclude<T[K], undefined> } {
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(obj)) if (v !== undefined) out[k] = v;
-  return out as { [K in keyof T]?: Exclude<T[K], undefined> };
-}
-
-function parseMcpCursor(cursor?: string): number {
-  if (cursor === undefined || cursor === null || cursor === "") return 0;
-  const trimmed = String(cursor).trim();
-  const parsed = /^\d+$/.test(trimmed) ? Number.parseInt(trimmed, 10) : NaN;
-  if (!Number.isSafeInteger(parsed) || parsed < 0) {
-    throw new ApiError(400, "invalid_cursor", `Invalid pagination cursor '${cursor}'`);
-  }
-  return parsed;
-}
 
 /** Hosted MCP docs; `{{BASE_URL}}` is the deployment's public origin (`withBaseUrl`). */
 const CAMELRUN_DOCS = {
@@ -1448,9 +1435,9 @@ export function createTenantMcpServer(
   if (auth.kind !== "oauth") register("get_billing", "Get billing summary",
     "Get a compact billing summary (credit balance, starter/infra credit, monthly cap, month spend, tier, rate limit, default model, active agent concurrency). Pass detail: true for 30-day daily usage rows and ledger entries, or limit/cursor to page ledger entries.",
     {
-      detail: z.boolean().optional().describe("Include 30-day daily usage rows and ledger entries (default false: compact summary only)"),
-      limit: z.number().int().min(1).max(MAX_BILLING_LIMIT).optional().describe("Ledger entries per page, 1-200 (omits daily usage unless detail: true)"),
-      cursor: z.string().min(1).optional().describe("nextCursor from the previous call, for the next page"),
+      detail: z.boolean().optional().describe("Add daily usage (30 days) and ledger to summary"),
+      limit: z.number().int().min(1).max(MAX_BILLING_LIMIT).optional().describe("Ledger page size. Daily usage requires detail"),
+      cursor: z.string().min(1).optional().describe("Previous nextCursor"),
     }, readAnn, ({ detail, limit, cursor }) => readBillingView(env, tenantId, { detail: detail === true, limit, cursor }),
     { scope: "billing:read", disallowOAuth: true, skipCap: true });
 
@@ -1460,14 +1447,14 @@ export function createTenantMcpServer(
     `List LLM models available to this account, ${MODELS_PAGE_DEFAULT} per page by default, with the account's defaultModel and the total that match. Each model is compact (id, optional aliases such as camelrun/deepseek-flash, provider, modelId, reasoning, contextWindow, cost in USD per million input/output tokens, available); OpenRouter models (\`openrouter/*\`) return cost: null with pricingNote ("At cost via OpenRouter") and pricingUrl ("https://openrouter.ai/models"). Pass detail: true for maxTokens, input types, cache and tiered prices. The same model can be listed under several providers (e.g. azure/, openai/, openrouter/openai/): filter with provider or query. You rarely need this: omit model in upsert_agent or fan_out to use the account default (fan_out with a definition uses the definition's model; delegate_task defaults to its preset's model (or azure/gpt-6-luna on starter-credit-only accounts)). Note: on platform keys, new accounts' $1 starter credit covers only starterCreditModel from whoami (azure/gpt-6-luna); other models need added balance or BYOK (on your own provider key, starter credit covers agent time and VM for any model).`,
     {
       available: z.boolean().optional()
-        .describe("Only models available to this account (default true); false adds the rest, each with its unavailableReason"),
-      provider: z.string().min(1).optional().describe("Filter by provider, e.g. azure, openai, gemini, openrouter"),
-      query: z.string().min(1).optional().describe("Case-insensitive text the model id or alias must contain, e.g. 'luna' or 'gpt-6'"),
-      reasoning: z.boolean().optional().describe("Only models with (true) or without (false) reasoning support"),
+        .describe("Default true. False includes unavailable models with unavailableReason"),
+      provider: z.string().min(1).optional().describe("Provider filter"),
+      query: z.string().min(1).optional().describe("ID or alias substring (case-insensitive)"),
+      reasoning: z.boolean().optional().describe("Filter by reasoning support"),
       limit: z.number().int().min(1).max(MODELS_PAGE_MAX).optional().describe(`Models per page, 1-${MODELS_PAGE_MAX} (default ${MODELS_PAGE_DEFAULT})`),
-      cursor: z.string().min(1).optional().describe("nextCursor from the previous call, for the next page"),
-      detail: z.boolean().optional().describe("Full model objects instead of the compact view (default false)"),
-      keyScope: z.string().min(1).optional().describe("Optional BYOK key scope"),
+      cursor: z.string().min(1).optional().describe("Previous nextCursor"),
+      detail: z.boolean().optional().describe("Full models (default compact)"),
+      keyScope: z.string().min(1).optional().describe("BYOK key scope"),
     }, readAnn, ({ available, keyScope, ...page }) =>
       listV2ModelsPage(env, tenantId, { ...page, availableOnly: available !== false, keyScope: keyScope ?? null }),
     { scope: ["models:read", "agent:read", "mcp"], skipCap: true });
@@ -1519,8 +1506,8 @@ export function createTenantMcpServer(
   register("list_skills", "List tenant skills",
     "List reusable tenant-scoped markdown skills, optionally filtered by slug prefix or tag.",
     {
-      prefix: z.string().optional().describe("Optional slug prefix filter (e.g. 'team/')"),
-      tag: z.string().optional().describe("Optional tag filter"),
+      prefix: z.string().optional().describe("Slug prefix filter (e.g. 'team/')"),
+      tag: z.string().optional(),
     }, readAnn, async ({ prefix, tag }) => ({
       skills: await skillStore.listSkills(tenantId, { prefix: prefix?.trim() || undefined, tag: tag?.trim() || undefined }),
     }), { scope: "skills:read" });
@@ -1539,10 +1526,10 @@ export function createTenantMcpServer(
     {
       slug: z.string().min(1).max(128).describe("Skill slug (lowercase segments separated by '/', '-', '_')"),
       markdown: z.string().min(1).describe("Skill markdown content (optional YAML frontmatter)"),
-      name: z.string().optional().describe("Optional display name"),
-      description: z.string().optional().describe("Optional short description"),
-      tags: z.array(z.string()).optional().describe("Optional discovery tags"),
-      files: z.record(z.string(), z.string()).optional().describe("Optional relative reference files map"),
+      name: z.string().optional(),
+      description: z.string().optional(),
+      tags: z.array(z.string()).optional().describe("Discovery tags"),
+      files: z.record(z.string(), z.string()).optional().describe("Relative reference files map"),
     }, { ...addAnn, idempotentHint: true }, ({ slug, markdown, name, description, tags, files }) =>
       skillStore.upsertSkill(tenantId, slug.trim(), { markdown, ...pickDefined({ name, description, tags, files }) }),
     { scope: "skills:write" });
@@ -1560,7 +1547,7 @@ export function createTenantMcpServer(
     "List agents associated with a given definition slug (paginated, bounded).",
     {
       definitionId: definitionIdParam.optional().describe("Definition slug to filter agents by"),
-      definition: definitionIdParam.optional().describe("Alias for definitionId (v1 compatibility)"),
+      definition: definitionIdParam.optional().describe("Alias for definitionId"),
       ...paginationSchema,
       order: listAgentsOrderField,
     }, readAnn, async ({ definitionId, definition, limit, cursor, order }) => {
@@ -1574,7 +1561,7 @@ export function createTenantMcpServer(
     {
       ...paginationSchema,
       order: listAgentsOrderField,
-      prefix: z.string().optional().describe("Filter agents whose key starts with this prefix, ignoring case, or whose id does"),
+      prefix: z.string().optional().describe("Key or ID prefix (case-insensitive)"),
       definitionId: z.string().optional().describe("Filter agents by definition slug"),
     }, readAnn, (args) => listMcpAgentsPage(tenantStub, args, parseMcpCursor), { scope: "agent:read", skipCap: true });
 
@@ -1597,7 +1584,7 @@ export function createTenantMcpServer(
       key: z.string().regex(/^[A-Za-z0-9_-]{1,80}$/).describe("Unique agent key (1–80 letters, digits, underscores, or hyphens)"),
       definition: z.string().min(1).optional().describe("Definition slug to copy settings from"),
       model: z.string().min(1).optional().describe("Model ID from list_models (omit for the account default)"),
-      name: z.string().optional().describe("Legacy display name; v2 uses the key to identify the agent"),
+      name: z.string().optional().describe("Legacy name. Identity uses key"),
       systemPrompt: z.string().optional().describe("Instructions for an agent without a definition"),
       systemPromptAppend: z.string().optional().describe("Extra instructions for an agent without a definition"),
       builtins: z.array(z.string()).optional().describe("Built-in tools for an agent without a definition"),
@@ -1641,8 +1628,8 @@ export function createTenantMcpServer(
     "Fork an existing agent into a new agent with a copy of its configuration, conversation history (optionally up to atSeq), and optionally its CamelFS repository.",
     {
       newKey: z.string().min(1).max(80).optional().describe("Durable key for the forked agent"),
-      key: z.string().min(1).max(80).optional().describe("Alias for newKey (v1 compatibility)"),
-      name: z.string().min(1).max(80).optional().describe("Optional fallback key name if newKey/key is omitted"),
+      key: z.string().min(1).max(80).optional().describe("Alias for newKey"),
+      name: z.string().min(1).max(80).optional().describe("Fallback for newKey/key"),
       atSeq: z.number().int().min(0).optional().describe("Copy messages up to this sequence number (default latest)"),
       forkRepo: z.boolean().optional().describe("Also fork the attached CamelFS repository (default true)"),
     }, addAnn, async ({ newKey, key, name, atSeq, forkRepo }, { stub }) => {
@@ -1655,7 +1642,7 @@ export function createTenantMcpServer(
   registerAgent("delete_agent", "Delete agent",
     'Permanently delete an agent, stopping any active run and purging its history. Confirm before deleting. The deletion finishes in the background: the result\'s status is "deleting" until then, and statusUrl reports it.',
     {
-      keepRepo: z.boolean().optional().describe("Keep the repository provisioned for this agent instead of deleting it (default false)"),
+      keepRepo: z.boolean().optional().describe("Keep provisioned repo (default false)"),
     }, destructiveAnn, async ({ keepRepo }, { entry }) => ({
       ...(await startAgentDeletion(env, { tenantId, agentId: entry.id, keepRepo })),
       id: entry.id, key: entry.key,
@@ -1669,12 +1656,12 @@ export function createTenantMcpServer(
   registerAgent("run_agent", "Send one prompt to an existing agent",
     "Send one user prompt to an existing agent and return its reply or run ID. This does not create, configure, or schedule an agent. The run uses account credits and the agent can use its configured tools, subject to its existing approvals. If the result is still running, use get_run to read it.",
     {
-      message: z.string().min(1).describe("Prompt to send"),
-      requestId: z.string().min(1).max(120).optional().describe("Reuse this ID to retry the same prompt without starting a duplicate run"),
+      message: z.string().min(1),
+      requestId: z.string().min(1).max(120).optional().describe("Reuse to retry the same run"),
       wait: runWaitField,
       steer: z.boolean().optional().describe("If true, deliver the prompt to the active run; otherwise queue it"),
-      from: z.string().optional().describe("Legacy sender field; v2 uses the authenticated account identity"),
-      allowDisconnected: z.boolean().optional().describe("Legacy v1 option; v2 does not support bypassing tool availability"),
+      from: z.string().optional().describe("Legacy. Sender is authenticated account"),
+      allowDisconnected: z.boolean().optional().describe("Legacy. Cannot bypass tool availability"),
     }, { ...addAnn, openWorldHint: true }, async ({ message, requestId, wait, steer, allowDisconnected }, { entry, stub }, extra) => {
       if (allowDisconnected) throw new ApiError(400, "invalid_request", "V2 does not support allowDisconnected; reconnect the agent's tools instead.");
       const run = await startPreparedRun(env, ctx, runCreds, entry.id, {
@@ -1687,20 +1674,21 @@ export function createTenantMcpServer(
   registerAgent("send_message", "Send message to agent",
     `Send one user prompt to an existing agent. Does not create, configure, or schedule an agent. A run uses account credits and can use the agent's configured tools, subject to its existing approvals. Returns reply text, structured output, usage, filesChanged, and pending inputs if status is input_required. Waits at most waitSeconds (default ${DEFAULT_WAIT_SECONDS}, max ${MAX_WAIT_SECONDS}); a turn still going then returns status running with taskId and cursor (not an error): keep polling task_status or get_run with that cursor until it settles. For long work pass wait: false and poll.`,
     {
-      message: z.string().min(1).describe("Message / prompt to send to the agent"),
+      message: z.string().min(1),
       requestId: z.string().min(1).max(120).optional()
-        .describe("Optional idempotency key; retrying with the same requestId returns the same run"),
+        .describe("Reuse to retry the same run"),
       whileRunning: z.enum(["queue", "steer"]).optional()
         .describe("Queue behind or steer an active run (default queue)"),
       wait: z.boolean().optional().describe(`Wait for the turn to settle (default true, at most ${MAX_WAIT_SECONDS} s)`),
       waitSeconds: waitSecondsSchema.optional(),
       maxSteps: z.number().int().min(1).optional(),
-      spendLimitUsd: z.number().min(0).optional(),
+      ...runLimitFields,
       outputSchema: z.record(z.string(), z.unknown()).optional(),
     }, { ...addAnn, openWorldHint: true },
-    async ({ message, requestId, whileRunning, wait, waitSeconds, maxSteps, spendLimitUsd, outputSchema }, { entry, stub }, extra) => {
+    async ({ message, requestId, whileRunning, wait, waitSeconds, runLimits, ...options }, { entry, stub }, extra) => {
       const run = await startPreparedRun(env, ctx, runCreds, entry.id, {
-        prompt: message, idempotencyKey: requestId, whileRunning, wait: false, maxSteps, spendLimitUsd, outputSchema,
+        prompt: message, idempotencyKey: requestId, whileRunning, wait: false, ...options,
+        runLimits: normalizeRunLimitsConfig(runLimits, { allowZeroCost: true }),
       });
       return followAndSummarizeRun(stub, entry, run, resolveWaitMs({ wait, waitSeconds }, DEFAULT_WAIT_SECONDS), extra);
     }, "agent:run");
@@ -1775,7 +1763,7 @@ export function createTenantMcpServer(
       limit: z.number().int().min(1).max(500).optional().describe("Maximum messages to return (default 50)"),
       after: z.number().int().min(0).optional().describe("Return messages after this sequence number"),
       before: z.union([z.literal("latest"), z.number().int().min(1)]).optional()
-        .describe("Return messages before this sequence number, or 'latest' for the most recent page (cannot be combined with after)"),
+        .describe("Before sequence or 'latest'. Excludes after"),
     }, readAnn, async ({ limit, after, before }, { entry, stub }) => {
       if (before !== undefined && after !== undefined) {
         throw new ApiError(400, "invalid_request", "Use either after or before, where before is a positive sequence or latest");
@@ -1896,13 +1884,13 @@ export function createTenantMcpServer(
   registerAgent("add_schedule", "Add agent schedule",
     "Create or upsert a scheduled wake-up on an agent using cron (5-field, UTC by default or in timeZone), intervalSeconds, or one-shot runAt.",
     {
-      id: z.string().min(1).max(80).optional().describe("Optional schedule ID to upsert"),
+      id: z.string().min(1).max(80).optional().describe("Schedule ID to upsert"),
       name: z.string().min(1).max(80).optional().describe("Alias for id"),
       prompt: z.string().min(1).optional().describe("Prompt / message to send when the schedule fires"),
-      text: z.string().min(1).optional().describe("Alias for prompt (v1 compatibility)"),
+      text: z.string().min(1).optional().describe("Alias for prompt"),
       cron: z.string().min(1).optional().describe("5-field cron expression, e.g. '0 9 * * 1-5' (UTC unless timeZone is set)"),
       cronExpr: z.string().min(1).optional().describe("Alias for cron"),
-      intervalSeconds: z.number().int().min(1).optional().describe("Repeat interval in seconds"),
+      intervalSeconds: z.number().int().min(1).optional(),
       everySeconds: z.number().int().min(1).optional().describe("Alias for intervalSeconds"),
       runAt: z.union([z.string(), z.number()]).optional().describe("One-shot ISO-8601 timestamp or Unix ms"),
       timeZone: z.string().optional().describe("IANA timezone for cron, e.g. America/Chicago (default UTC)"),
@@ -1942,7 +1930,7 @@ export function createTenantMcpServer(
 
   register("list_repos", "List repositories",
     "List the account's versioned CamelFS repositories with pagination and optional prefix filtering.",
-    { ...paginationSchema, prefix: z.string().optional().describe("Filter repositories whose repoId or name starts with this prefix") },
+    { ...paginationSchema, prefix: z.string().optional().describe("Repo ID or name prefix") },
     readAnn, ({ limit, cursor, prefix }) =>
       paginateTenantList(limit, cursor, "repos", (pageLimit, offsetCursor) =>
         tenantStub.listRepos({ limit: pageLimit, cursor: offsetCursor, prefix: prefix?.trim() || undefined }),
@@ -1952,9 +1940,9 @@ export function createTenantMcpServer(
   register("list_files", "List repository files", "List files and directories in a CamelFS repository.",
     {
       ...repoRefSchema,
-      path: z.string().optional().describe("Optional directory path prefix"),
+      path: z.string().optional().describe("Directory path prefix"),
       recursive: z.boolean().optional().describe("List recursively (default true)"),
-      glob: z.string().optional().describe("Optional glob filter"),
+      glob: z.string().optional(),
     }, readAnn, ({ repoId, path, at, recursive, glob }) =>
       withRepo(repoId, (repo) => cfs.ls(repo.lineage, { at: at || repo.defaultRef, path: path || "", recursive: recursive !== false, glob })),
     { scope: "repo:read" });
@@ -1972,8 +1960,8 @@ export function createTenantMcpServer(
       content: z.string().optional().describe("UTF-8 text file content"),
       base64: z.string().optional().describe("Base64-encoded binary content (alternative to content)"),
       ref: z.string().optional().describe("Target branch ref (default repo defaultRef)"),
-      message: z.string().optional().describe("Commit message"),
-      expectedCommit: z.string().optional().describe("Optional optimistic concurrency commit hash"),
+      message: z.string().optional(),
+      expectedCommit: z.string().optional().describe("Optimistic concurrency commit hash"),
     }, addAnn, ({ repoId, path, content, base64, ref, message, expectedCommit }) => {
       if (content === undefined && base64 === undefined) throw new ApiError(400, "invalid_request", "Provide either `content` or `base64`");
       return withRepo(repoId, async (repo) => {
@@ -1988,8 +1976,8 @@ export function createTenantMcpServer(
   register("grep_files", "Search repository files", "Search for a pattern across files in a CamelFS repository.",
     {
       ...repoRefSchema,
-      pattern: z.string().min(1).describe("Search pattern"),
-      pathPrefix: z.string().optional().describe("Optional path prefix to restrict search"),
+      pattern: z.string().min(1),
+      pathPrefix: z.string().optional().describe("Path prefix to restrict search"),
       maxMatches: z.number().int().min(1).max(500).optional(),
     }, readAnn, ({ repoId, pattern, pathPrefix, at, maxMatches }) =>
       withRepo(repoId, (repo) => cfs.grep(repo.lineage, { at: at || repo.defaultRef, pattern, pathPrefix, maxMatches })),
@@ -2082,9 +2070,9 @@ export async function servePerAgentMcp(
         "It keeps one conversation with everyone who messages it, so it remembers what was said before. A reply can take minutes.",
       ].join("\n\n"),
       inputSchema: {
-        text: z.string().min(1).describe("Your message"),
+        text: z.string().min(1),
         requestId: z.string().regex(/^[A-Za-z0-9_-]{1,80}$/).optional()
-          .describe("Sending again with the same requestId is the same message: it is not sent twice, and the call returns its reply"),
+          .describe("Reuse for the same reply without resending"),
       },
       annotations: {
         title: agentName ? `Message ${agentName}` : "Message the agent",

@@ -660,6 +660,8 @@ export async function handleBillingUsage(t: Engine, ev: BillingUsageEvent): Prom
   if (ev.reasoningRetried) tracker.usage.reasoningRetries = (tracker.usage.reasoningRetries ?? 0) + 1;
   if ((ev.costPending || ev.costUnknown) && !tracker.usage.byok) {
     if (tracker.spendLimitUsd !== null) tracker.generationSpend ??= { estimates: {}, confirmedUsd: 0 };
+    // MONEY: make the token counts durable before the pending-cost RPC yields to cancellation.
+    persistTrackerProgress(t, tracker);
     await owePendingCost(t, cfg, ev, `${tracker.runId}:${ev.taskId}${response}`, tracker.actor, tracker.generationSpend);
   }
 

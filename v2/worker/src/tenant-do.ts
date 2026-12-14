@@ -121,6 +121,7 @@ export class TenantDO extends DurableObject<Env> {
   initTenant(input: Parameters<typeof accounts.initTenant>[1]): Promise<TenantProfile> { return accounts.initTenant(tenant(this), input); }
   getMonthSpendUsd(now = Date.now()): number { return ledger.getMonthSpendUsd(tenant(this), now); }
   getSettings() { return accounts.getSettings(tenant(this)); }
+  patchRunLimitsSettings(patch: AccountSettingsPatch) { return accounts.patchSettings(tenant(this), patch); }
   patchWebSettings(patch: AccountSettingsPatch) { return accounts.patchSettings(tenant(this), patch); }
   patchSettings(patch: AccountSettingsPatch) { return accounts.patchSettings(tenant(this), patch); }
   updateSettings(patch: { defaultModel?: string | null }) { return this.patchSettings(patch); }

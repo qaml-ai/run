@@ -197,6 +197,8 @@ export async function initAgent(t: Agent, incoming: InitAgentIncoming, initialRu
     ...((incoming.network !== undefined ? incoming.network : existing?.network)
       ? { network: (incoming.network !== undefined ? incoming.network : existing?.network)! }
       : {}),
+    ...((incoming.runLimits !== undefined ? incoming.runLimits : existing?.runLimits)
+      ? { runLimits: incoming.runLimits ?? existing?.runLimits } : {}),
     ...((incoming.webProviders !== undefined ? incoming.webProviders : existing?.webProviders)
       ? { webProviders: incoming.webProviders ?? existing?.webProviders } : {}),
     ...((incoming.webTools !== undefined ? incoming.webTools : existing?.webTools)
@@ -679,6 +681,7 @@ export async function getState(t: Agent, defaultModel?: string): Promise<
     approvalRequired: cfg.approvalRequired ?? [],
     ...(cfg.builtinTools ? { builtinTools: cfg.builtinTools } : {}),
     ...(cfg.network ? { network: cfg.network } : {}),
+    ...(cfg.runLimits ? { runLimits: cfg.runLimits } : {}),
     ...(cfg.webProviders ? { webProviders: cfg.webProviders } : {}),
     ...(cfg.webTools ? { webTools: cfg.webTools } : {}),
     // Bound credentials: names, placeholders and record ids only (never a secret). For the Worker and operators: every

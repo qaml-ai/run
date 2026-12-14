@@ -812,7 +812,7 @@ async function startSwarmChildRun(params: {
   if (deadlineMs - Date.now() <= 0) {
     throw apiError("swarm_timeout", "Child agent run exceeded timeoutSeconds");
   }
-  const effectiveSpendLimit = resolveChildEffectiveSpendLimit(body.spendLimitUsd, budget);
+  const effectiveSpendLimit = resolveChildEffectiveSpendLimit(body.spendLimitUsd ?? undefined, budget);
   const startBody: StartRunInput = {
     ...body,
     wait: false,

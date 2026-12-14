@@ -1,3 +1,4 @@
+import { resolveRunLimits } from "../worker/src/lib/run-limits.ts";
 import assert from "node:assert/strict";
 import { workerHooks } from "./helpers/worker-hooks.ts";
 import { test, type TestContext } from "node:test";
@@ -587,6 +588,8 @@ test("watchActiveRun pre-arms scheduleNextAlarm before flushSettlement when PI_A
     outputSchema: null,
     outputSchemaRetries: undefined,
     spendLimitUsd: null,
+    runLimits: resolveRunLimits({}),
+    limitError: null,
     spendLimitError: null,
     delegatedCostUsd: 0,
     billingModel: "mock/default",

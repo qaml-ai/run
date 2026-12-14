@@ -1,3 +1,5 @@
+import { extractRunLimitsOverride, resolveRunLimits, type RunLimitsConfig } from "./lib/run-limits.ts";
+import { detectToolCallLoop, TOOL_LOOP_ERROR_CODE } from "./pi/tool-loop-guard.ts";
 import { assertPlatformFunds, requestsDefaultModel } from "./starter-credit.ts";
 import { withFundingReport } from "./funding-guard.ts";
 import type { ImageContent, Message as PiAiMessage, TextContent } from "@earendil-works/pi-ai";
@@ -99,7 +101,8 @@ export function parseStatelessRunImages(raw: unknown): ParsedStatelessRunImage[]
   return parsed;
 }
 
-export interface StatelessRunInput {
+export interface StatelessRunInput extends RunLimitsConfig {
+  runLimits?: RunLimitsConfig | null;
   model?: string;
   instructions?: string;
   language?: string | null;
@@ -108,7 +111,7 @@ export interface StatelessRunInput {
   outputSchema?: Record<string, unknown> | null;
   tools?: CustomToolSpec[];
   maxSteps?: number;
-  spendLimitUsd?: number;
+  spendLimitUsd?: number | null;
   /** Queue by default when rate or concurrency limited. Use "reject" for an immediate 429. */
   admission?: "reject" | "queue";
 }
@@ -119,21 +122,19 @@ function validateStatelessInput(body: StatelessRunInput) {
   }
   const language = body.language !== undefined ? languageInput(body.language) : null;
   const parsedImages = parseStatelessRunImages(body.images);
-  let spendLimitUsd: number | null = null;
-  if (body.spendLimitUsd !== undefined && body.spendLimitUsd !== null) {
-    spendLimitUsd = Number(body.spendLimitUsd);
-    if (!Number.isFinite(spendLimitUsd) || spendLimitUsd < 0) {
-      throw new ApiError(400, "invalid_request", "`spendLimitUsd` must be a finite non-negative number");
+  let runLimitsOverride: RunLimitsConfig | null | undefined;
+  try {
+    runLimitsOverride = extractRunLimitsOverride({ ...body });
+  } catch (err) {
+    if (err instanceof ApiError && err.code === "invalid_spend_limit") {
+      throw new ApiError(400, "invalid_request", err.message);
     }
-    if (spendLimitUsd <= 0) {
-      throw new ApiError(
-        402,
-        "spend_limit_exceeded",
-        `Run spend limit exceeded ($0.000000 >= $${spendLimitUsd.toFixed(6)})`,
-      );
-    }
+    throw err;
   }
-  return { language, parsedImages, spendLimitUsd };
+  if (runLimitsOverride?.maxCostUsd === 0) {
+    throw new ApiError(402, "spend_limit_exceeded", "Run spend limit exceeded ($0.000000 >= $0.000000)");
+  }
+  return { language, parsedImages, runLimitsOverride };
 }
 
 export async function executeStatelessRun(
@@ -145,21 +146,30 @@ export async function executeStatelessRun(
   onCacheRead?: (tokens: number) => void,
   defaultModel?: string,
   validated = validateStatelessInput(body),
+  prefetchedRunLimits?: RunLimitsConfig | null,
 ) {
-  const { language, parsedImages, spendLimitUsd } = validated;
+  const { language, parsedImages, runLimitsOverride } = validated;
   const effectiveInstructions = composeInstructionsWithLanguage(body.instructions, language) ?? undefined;
 
   const runId = randomId("run", 8);
   const tenant = getTenantStub(env, tenantId);
   await tenant.admitAbuseRun(runId);
   const useDefault = requestsDefaultModel(body.model);
-  const profile = useDefault && !defaultModel ? await tenant.getProfile() : undefined;
+  let profilePromise: Promise<Awaited<ReturnType<typeof tenant.getProfile>> | null> | undefined;
+  const readProfile = () =>
+    (profilePromise ??= typeof tenant.getProfile === "function" ? tenant.getProfile() : Promise.resolve(null));
+  const profile = (useDefault && !defaultModel) || prefetchedRunLimits === undefined ? await readProfile() : undefined;
+  const limits = resolveRunLimits({ run: runLimitsOverride, tenant: prefetchedRunLimits !== undefined ? prefetchedRunLimits : profile?.runLimits });
+  const { maxCostUsd: spendLimitUsd, maxOutputTokens } = limits;
   const model = concreteModelId(useDefault ? defaultModel ?? profile?.effectiveDefaultModel ?? profile?.defaultModel : body.model, env);
   const parsedMaxSteps =
     body.maxSteps !== undefined && body.maxSteps !== null ? Number(body.maxSteps) : Number.NaN;
   const maxSteps = Number.isFinite(parsedMaxSteps)
     ? Math.min(MAX_STATELESS_RUN_MAX_STEPS, Math.max(1, Math.trunc(parsedMaxSteps)))
     : DEFAULT_STATELESS_RUN_MAX_STEPS;
+  if (spendLimitUsd === 0) {
+    throw new ApiError(402, "spend_limit_exceeded", "Run spend limit exceeded ($0.000000 >= $0.000000)");
+  }
   const customTools = body.tools ?? [];
 
   // MONEY: admission, exactly as an agent run (`executeRun`). A BYOK tenant's own key is resolved once here and
@@ -175,9 +185,9 @@ export async function executeStatelessRun(
     const resolved = await resolveTenantByokProvider(env, tenantId, model, undefined, null);
     isByok = resolved.isByok;
     prefetchedCredentials = { [ref.provider]: resolved.prefetchedProvider?.credentials ?? null };
-    if (isByok && !platformCreditReserve(env, tenantId)) await assertByokInfraFunds(env, tenantId, profile?.balanceUsd);
+    if (isByok && !platformCreditReserve(env, tenantId)) await assertByokInfraFunds(env, tenantId, (await readProfile())?.balanceUsd);
     if (!isByok) {
-      const billing = profile ?? await tenant.getProfile();
+      const billing = (await readProfile()) ?? null;
       admittedBalanceUsd = await withFundingReport(env, { tenantId, model, billing: "platform", surface: "stateless_run" },
         () => assertPlatformFunds(billing, model, Boolean(platformCreditReserve(env, tenantId))));
     }
@@ -219,16 +229,27 @@ export async function executeStatelessRun(
   let error: { code: string; message: string } | null = null;
   let pendingCount = 0;
   const generations: GenerationSpend = { estimates: {}, confirmedUsd: 0 };
+  const spentUsd = () => Number((usage.costUsd + generationSpendUsd(generations)).toFixed(8));
+  const getRunStreamLimits = () => ({
+    ...limits, spendLimitUsd, priorRunSpendUsd: spentUsd(), priorRunOutputTokens: usage.outputTokens,
+  });
   const overLimit = async (moreWork: boolean) => {
-    if (spendLimitUsd === null) return false;
-    if (pendingCount) await refreshGenerationSpend(env, tenantId, generations);
-    const spent = Number((usage.costUsd + generationSpendUsd(generations)).toFixed(8));
-    if (spent < spendLimitUsd || (!moreWork && spent === spendLimitUsd)) return false;
-    error = {
-      code: "spend_limit_exceeded",
-      message: `Run spend limit exceeded ($${spent.toFixed(6)} >= $${spendLimitUsd.toFixed(6)})`,
-    };
-    return true;
+    if (spendLimitUsd !== null) {
+      if (pendingCount) await refreshGenerationSpend(env, tenantId, generations);
+      const spent = spentUsd();
+      if (spent > spendLimitUsd || (moreWork && spent === spendLimitUsd)) {
+        error = {
+          code: "spend_limit_exceeded",
+          message: `Run spend limit exceeded ($${spent.toFixed(6)} >= $${spendLimitUsd.toFixed(6)})`,
+        };
+        return true;
+      }
+    }
+    if (maxOutputTokens !== null && (usage.outputTokens > maxOutputTokens || (moreWork && usage.outputTokens === maxOutputTokens))) {
+      error = { code: "output_limit_exceeded", message: `Run output limit reached (${usage.outputTokens} of ${maxOutputTokens} tokens)` };
+      return true;
+    }
+    return false;
   };
 
   const settleAccumulatedUsage = () =>
@@ -278,6 +299,11 @@ export async function executeStatelessRun(
     for (let step = 0; step < maxSteps; step++) {
       // A tool may have taken long enough for a pending generation to settle.
       if (step && pendingCount && await overLimit(true)) break;
+      const loop = detectToolCallLoop(messages, limits.maxIdenticalToolCalls);
+      if (loop) {
+        error = { code: TOOL_LOOP_ERROR_CODE, message: loop.message };
+        break;
+      }
       const stepCalls: ToolCallInvocation[] = [];
       let assistantMessage: PiAiMessage | null = null;
 
@@ -287,6 +313,7 @@ export async function executeStatelessRun(
         model,
         instructions: effectiveInstructions,
         messages,
+        getRunStreamLimits,
         tools: toolSchemas,
         outputSchema: body.outputSchema ?? null,
         signal,
@@ -335,6 +362,7 @@ export async function executeStatelessRun(
                 model,
                 instructions: effectiveInstructions,
                 messages: finalMessages,
+                getRunStreamLimits,
                 outputSchema: body.outputSchema,
                 signal,
                 prefetchedCredentials,
@@ -482,7 +510,7 @@ export async function withStatelessRunAdmission<T>(
     waitUntil?: (p: Promise<unknown>) => void;
     onBeforeAcquire?: (tenant: RpcStub<TenantDO>) => Promise<void>;
   },
-  fn: (defaultModel?: string) => Promise<T>,
+  fn: (defaultModel?: string, runLimits?: RunLimitsConfig | null) => Promise<T>,
 ): Promise<T> {
   let tenant = getTenantStub(env, tenantId);
   const { leaseId, signal } = opts;
@@ -499,6 +527,7 @@ export async function withStatelessRunAdmission<T>(
     await opts.onBeforeAcquire?.(tenant);
     signal?.throwIfAborted();
     let defaultModel: string | undefined;
+    let runLimits: RunLimitsConfig | null | undefined;
     let result;
     try {
       result = await tenant.acquireOrEnqueueStatelessRun({
@@ -517,12 +546,13 @@ export async function withStatelessRunAdmission<T>(
       const slot = await tenant.acquireSlot(leaseId, leaseId, opts.ttlMs);
       acquiredOrQueued = true;
       signal?.throwIfAborted();
-      return await fn(slot.defaultModel);
+      return await fn(slot.defaultModel, slot.runLimits);
     }
     if (result.status === "cancelled") throw apiError("cancelled", "Run was cancelled before admission");
     acquiredOrQueued = true;
     if (result.status === "admitted") {
       defaultModel = result.defaultModel;
+      runLimits = result.runLimits;
     } else {
       let retries = 0;
       for (;;) {
@@ -552,6 +582,7 @@ export async function withStatelessRunAdmission<T>(
             }
           }
           defaultModel = outcome.defaultModel;
+          runLimits = outcome.runLimits;
           break;
         }
         acquiredOrQueued = false;
@@ -562,7 +593,7 @@ export async function withStatelessRunAdmission<T>(
       }
     }
     signal?.throwIfAborted();
-    return await fn(defaultModel);
+    return await fn(defaultModel, runLimits);
   } finally {
     if (acquiredOrQueued || mayNeedRelease || signal?.aborted) {
       const p = getTenantStub(env, tenantId).releaseSlot(leaseId).catch((error) => {
@@ -602,5 +633,5 @@ export async function runStateless(
   }
   return withStatelessRunAdmission(env, tenantId, {
     leaseId: randomId("srun", 8), model: body.model, allowQueue: admission !== "reject", signal, waitUntil,
-  }, (defaultModel) => executeStatelessRun(env, tenantId, body, signal, false, undefined, defaultModel, validated));
+  }, (defaultModel, runLimits) => executeStatelessRun(env, tenantId, body, signal, false, undefined, defaultModel, validated, runLimits));
 }

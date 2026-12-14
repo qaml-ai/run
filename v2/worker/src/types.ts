@@ -1,3 +1,4 @@
+import type { RunLimitsConfig } from "./lib/run-limits.ts";
 import type { DurableObject } from "cloudflare:workers";
 import type { AgentChange } from "@earendil-works/pi-durable";
 import type { OutputGrade } from "./pi/output-grader.ts";
@@ -549,6 +550,7 @@ export type AgentEngine = "pi";
 export interface AgentConfig {
   /** Projected by getState. */
   configHash?: string;
+  runLimits?: RunLimitsConfig | null;
   id: string;
   tenantId: string;
   key: string;
@@ -664,6 +666,7 @@ export interface AgentConfig {
 }
 
 export interface AgentUpsertInput {
+  runLimits?: RunLimitsConfig | null;
   engine?: AgentEngine;
   /**
    * Native proxied credentials (`/v2/credentials`): `[{ credential, env?, git? }]`, merged over the definition's by
@@ -863,6 +866,7 @@ export interface RunErrorShape {
 
 export interface RunRecord {
   configHash?: string;
+  runLimits?: RunLimitsConfig | null;
   id: string;
   agentId: string;
   actor?: string;
@@ -912,7 +916,8 @@ export interface RunOutcomeView {
   evaluations: OutcomeEvaluation[];
 }
 
-export interface StartRunInput {
+export interface StartRunInput extends RunLimitsConfig {
+  runLimits?: RunLimitsConfig | null;
   prompt: string;
   /**
    * Grade the agent's answers against a rubric and send it back to revise until satisfied or out of iterations
@@ -936,7 +941,7 @@ export interface StartRunInput {
   /** Corrective retries when the answer does not match `outputSchema` (default 0 = never retry, opt-in up to 5). */
   outputSchemaRetries?: number | null;
   maxSteps?: number;
-  spendLimitUsd?: number;
+  spendLimitUsd?: number | null;
   supersedeInputs?: boolean;
   /** Short-lived browser tokens for this run, each for one exact origin (`browser-session/credentials.ts`); never logged. */
   browserCredentials?: unknown;
@@ -980,7 +985,7 @@ export function normalizeWebProviders(raw: unknown): WebProviders | null {
   return v;
 }
 
-export type AccountSettingsPatch = { webProviders?: WebProviders | null; defaultModel?: string | null; setup?: SetupState | null };
+export type AccountSettingsPatch = { runLimits?: RunLimitsConfig | null; webProviders?: WebProviders | null; defaultModel?: string | null; setup?: SetupState | null };
 
 export function accountSettingsPatch(body: unknown): AccountSettingsPatch {
   if (!body || typeof body !== "object" || Array.isArray(body)) {
@@ -1018,7 +1023,7 @@ export interface StartRunHints {
    */
   prefetchedProvider?: { model: string; keyScope?: string | null; credentials: ProviderCredentials | null };
   prefetchedBalanceUsd?: number;
-  prefetchedBilling?: import("./starter-credit.ts").PlatformBilling;
+  prefetchedBilling?: import("./starter-credit.ts").PlatformBilling & { runLimits?: RunLimitsConfig | null };
   /** `runId` was admitted by `TenantDO.authorizeAndPrepareRun` (abuse controls); the agent does not admit it again. */
   runAdmitted?: boolean;
   /** Busy agent count reported by `TenantDO.acquireSlot` at run admission (used by `"auto"` VM prewarm burst gating). */

@@ -1,3 +1,4 @@
+import { detectToolCallLoop, TOOL_LOOP_ERROR_CODE } from "./tool-loop-guard.ts";
 import { writeRepoCommit } from "./write-repo.ts";
 import { Buffer } from "node:buffer";
 import type { Context } from "@earendil-works/chord/context";
@@ -1097,7 +1098,7 @@ export interface BillingUsageEvent {
    * Settlement index within a task. The agent uses 0 and outcome grader attempts use 1 and 2.
    * Compaction counts its own responses from 0, including chunks and retries (#1440).
    */
-  responseIndex?: number;
+  responseIndex?: number | string;
   /** The response was retried at reasoning "low" after a reasoning-off refusal (wasReasoningRetried). */
   reasoningRetried?: boolean;
   /** The part of the cost still owed to OpenRouter, in addition to any reported cost. */
@@ -1163,7 +1164,7 @@ type CompactionHookRuntime = HookApi & {
 
 export function buildBillingUsageEvent(
   message: AssistantMessage,
-  api: Pick<HookApi, "conversationId" | "taskId">,
+  api: Pick<BillingUsageEvent, "conversationId" | "taskId">,
   kind: "response" | "compaction",
 ): BillingUsageEvent {
   // pi-ai reports `usage.input` as UNCACHED input tokens, while CamelRun v2's usage &
@@ -1206,6 +1207,14 @@ export interface SpendLimitExceededEvent {
 }
 
 export interface CamelRunBillingExtensionOptions {
+  getRunOutputLimits?: () => { maxOutputTokens: number | null; outputTokens: number } | undefined;
+  getMaxIdenticalToolCalls?: () => number | null | undefined;
+  onRunLimitExceeded?: (event: {
+    conversationId: number;
+    taskId: number;
+    code: "spend_limit_exceeded" | "output_limit_exceeded" | "tool_loop_detected";
+    message: string;
+  }) => void | Promise<void>;
   /** Active run's spend cap in USD. Omit or return `undefined` / `<= 0` for unlimited. */
   getSpendLimitUsd?: () => number | undefined;
   /** Optional external cumulative spend (e.g. VM ms + prior steps); if omitted, reads `UsageDoc` total. */
@@ -1309,7 +1318,10 @@ export function createCamelRunBillingExtension(
       hook(GenerationTask, {
         async beforeRequest(request, api, context) {
           const check = await checkSpendExceeded(api, context);
-          if (!check.exceeded) {
+          const output = check.exceeded ? undefined : options.getRunOutputLimits?.();
+          const exhausted = output?.maxOutputTokens != null && output.outputTokens >= output.maxOutputTokens;
+          const loop = check.exceeded || exhausted ? null : detectToolCallLoop(request.messages, options.getMaxIdenticalToolCalls?.() ?? null);
+          if (!check.exceeded && !exhausted && !loop) {
             // One giant tool output (a dump, a huge file read) must not make the request larger than the window:
             // cut it, head and tail kept, with a marker. Unchanged requests are sent as they are.
             const ref = (await api.snapshot(AgentDoc, api.conversationId, context))?.model;
@@ -1318,7 +1330,14 @@ export function createCamelRunBillingExtension(
             return capped ? { messages: capped } : undefined;
           }
 
-          await emitSpendLimitExceeded(api, check);
+          if (check.exceeded) await emitSpendLimitExceeded(api, check);
+          const error = check.exceeded ? new SpendLimitExceededError(check.spentUsd, check.spendLimitUsd)
+            : new Error(loop?.message ?? `Run output limit reached (${output?.outputTokens} >= ${output?.maxOutputTokens} tokens)`);
+          await options.onRunLimitExceeded?.({
+            conversationId: api.conversationId, taskId: api.taskId,
+            code: check.exceeded ? "spend_limit_exceeded" : loop ? TOOL_LOOP_ERROR_CODE : "output_limit_exceeded",
+            message: error.message,
+          });
 
           if (options.abortTask) {
             // `abortTask` commits the abort mark (which aborts `context.abortSignal`) and then
@@ -1329,7 +1348,7 @@ export function createCamelRunBillingExtension(
             await waitForAbortOrSettle(context.abortSignal, abortPromise, 10_000);
           }
 
-          throw new SpendLimitExceededError(check.spentUsd, check.spendLimitUsd);
+          throw error;
         },
         async afterResponse(message, api) {
           await options.onUsageRecorded?.(buildBillingUsageEvent(message, api, "response"));

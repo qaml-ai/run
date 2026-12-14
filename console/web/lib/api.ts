@@ -292,8 +292,24 @@ export interface AgentSummary {
   failedRuns24h?: number;
 }
 
+export interface RunLimitsConfig {
+  /** Per-run cost cap in USD (null = unlimited). */
+  maxCostUsd?: number | null;
+  /** Cumulative output tokens across the run (null = unlimited). */
+  maxOutputTokens?: number | null;
+  /** Output tokens per model turn (null = catalog ceiling only). */
+  maxTurnOutputTokens?: number | null;
+  /** Seconds without provider stream activity (null = disabled). */
+  streamIdleTimeoutSeconds?: number | null;
+  /** Wall-clock seconds per model stream (null = disabled). */
+  maxTurnDurationSeconds?: number | null;
+  /** Consecutive identical tool rounds (null = disabled). */
+  maxIdenticalToolCalls?: number | null;
+}
+
 /** `GET` and `PATCH /v2/settings` (V2-L15). Older servers answer 503 `settings_unavailable`. */
 export interface AccountSettings {
+  runLimits?: RunLimitsConfig | null;
   /** The account default; null follows the platform default. */
   webProviders?: WebProviders | null;
   defaultModel: string | null;
@@ -343,7 +359,19 @@ export interface PendingInputView {
   expiresAt: number;
 }
 
+export interface StartRunBody extends RunLimitsConfig {
+  prompt: string;
+  wait?: boolean;
+  spendLimitUsd?: number | null;
+  runLimits?: RunLimitsConfig | null;
+}
+
+export interface AgentUpsertBody extends DefinitionConfig {
+  definition?: string;
+}
+
 export interface RunRecord {
+  runLimits?: RunLimitsConfig | null;
   id: string;
   agentId: string;
   actor?: string;
@@ -368,6 +396,7 @@ export interface RunRecord {
 }
 
 export interface AgentDetail {
+  runLimits?: RunLimitsConfig | null;
   id: string;
   key: string;
   tenantId: string;
@@ -454,6 +483,7 @@ export interface WorkspaceAccess {
 }
 
 export interface DefinitionConfig {
+  runLimits?: RunLimitsConfig | null;
   model?: string;
   /** Migrated from camelRun v1 with a model v2 doesn't offer (the v1 id); saving with a model clears it. */
   modelNeedsChoosing?: string;

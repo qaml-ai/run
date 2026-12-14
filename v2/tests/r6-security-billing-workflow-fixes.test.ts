@@ -605,6 +605,8 @@ describe("B3: stateless run default maxSteps cap, mid-run spend/balance caps, an
     const capped = await executeStatelessRun(env, "t_r6_srun", {
       model: "azure/gpt-6-luna",
       input: "loop forever",
+      // Disable the identical-tool loop guard so this test exercises DEFAULT_STATELESS_RUN_MAX_STEPS (25).
+      maxIdenticalToolCalls: null,
       tools: [{ name: "loop", url: `${origin}/tool/loop` }],
     });
     assert.equal(capped.status, "failed");

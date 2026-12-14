@@ -5,6 +5,7 @@
  * core modules; compat modules load lazily on demand to keep worker startup size low.
  */
 import { z } from "zod";
+import { pickDefined } from "./lib/pick-defined.ts";
 import { assertTenantScope } from "./auth.ts";
 import { billingPatch } from "./billing-controls.ts";
 import { changeAutoTopUpForAuth, createStripeCheckoutForAuth } from "./billing-stripe.ts";
@@ -409,10 +410,6 @@ const adminToolSchemas = lazy(() => {
     }),
   };
 });
-
-function pickDefined(obj: Record<string, unknown>): Record<string, unknown> {
-  return Object.fromEntries(Object.entries(obj).filter(([, v]) => v !== undefined));
-}
 
 export function registerAdminTools(m: AdminMcpContext): void {
   const { env, auth, tenantStub, publicOrigin } = m;
