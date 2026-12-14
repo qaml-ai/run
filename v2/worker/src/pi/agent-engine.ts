@@ -117,7 +117,7 @@ export class PiAgentEngine {
 
         await extensions.ensureExtensionsInstalled(engine(this), cfg);
 
-        return Harness.open(
+        const pi = await Harness.open(
           storage,
           {
             models: () => this.currentModels!,
@@ -182,6 +182,8 @@ export class PiAgentEngine {
           },
           BG,
         );
+        runTracker.observeToolStarts(engine(this), pi);
+        return pi;
       },
     });
   }

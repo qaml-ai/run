@@ -833,9 +833,9 @@ export interface RunUsage {
    */
   reasoningRetries?: number;
   /**
-   * Speed (`speed.ts`): ms from the run's start to the first tool call it started (`firstToolMs`) and to the first
-   * model output of any kind, text, thinking or a tool call (`firstTokenMs`). Seen through pi's live progress, so
-   * within its 250 ms partial interval. Absent: the run never got there (or ran before 2026-12-04).
+   * Milliseconds from run start to Pi starting the first top-level model tool task (`firstToolMs`) and to the
+   * first text, thinking or tool call on the root generation stream (`firstTokenMs`). Absent if never reached.
+   * Before V2-L42 these could measure progress replay at settlement.
    */
   firstToolMs?: number;
   firstTokenMs?: number;

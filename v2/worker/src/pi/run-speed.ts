@@ -16,14 +16,28 @@ export function vmBootSourceOf(booted: { reused?: boolean } | null, environment:
   return "unknown";
 }
 
-/**
- * The first time a run reaches a speed mark (RunUsage.firstToolMs, firstTokenMs): ms since the run started. Later
- * calls keep the first. Saved with the next progress write (`speedUnsaved`), so a restarted object keeps it.
- */
-export function markRunSpeed(tracker: Pick<ActiveRunTracker, "usage" | "startedAt" | "speedUnsaved">, mark: "firstToolMs" | "firstTokenMs", now = Date.now()): void {
+// Pi passes the GenerationTask's signal to its stream. Compactions and graders use the same models.
+export const generationTasks = new WeakMap<AbortSignal, { taskId: number; onOutput?: () => void }>();
+
+/** A later grader call can reuse the same signal. Only the generation takes this binding. */
+export function takeGeneration(signal?: AbortSignal) {
+  if (!signal) return;
+  const generation = generationTasks.get(signal);
+  generationTasks.delete(signal);
+  return generation;
+}
+
+/** V2-L42. Save once at the source, even if nobody ever subscribes to progress. */
+export function markRunSpeed(sql: SqlStorage, tracker: Pick<ActiveRunTracker, "runId" | "usage" | "startedAt">,
+  mark: "firstToolMs" | "firstTokenMs", now = Date.now()): void {
   if (tracker.usage[mark] !== undefined) return;
-  tracker.usage[mark] = Math.max(0, now - tracker.startedAt);
-  tracker.speedUnsaved = true;
+  const [row] = sql.exec<{ ms: number }>(
+    `UPDATE runs SET usage_json = json_insert(usage_json, ?1, ?2)
+       WHERE id = ?3 AND status IN ('running', 'input_required')
+       RETURNING json_extract(usage_json, ?1) AS ms`,
+    `$.${mark}`, Math.max(0, now - tracker.startedAt), tracker.runId,
+  ).toArray();
+  if (row) tracker.usage[mark] = row.ms;
 }
 
 /** Whether a (live or committed) assistant message holds any model output yet: text, thinking or a tool call. */

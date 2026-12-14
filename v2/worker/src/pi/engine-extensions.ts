@@ -46,7 +46,7 @@ import type { VmPrewarmMode } from "../lib/vm-prewarm.ts";
 import { domainRefusal, urlNotAllowed, webToolsNote } from "../lib/web-tool-policy.ts";
 import { admitPaidTool, browserProviderFor, recordBrowserUsage, recordCommitState, recordFilesChanged, recordFreeWebTool, recordWebSearch, renewConcurrencySlotForCommand, searchCredentials, toolKeyScope, toolTracker } from "./engine-billing.ts";
 import { prepareHistoryIndex } from "./engine-history.ts";
-import { runSpendUsd, accrueTrackerAgentTime, getOrRehydrateActiveTracker, persistTrackerProgress, trackBillingWork } from "./engine-run-tracker.ts";
+import { firstOutputCallback, runSpendUsd, accrueTrackerAgentTime, getOrRehydrateActiveTracker, persistTrackerProgress, trackBillingWork } from "./engine-run-tracker.ts";
 import { handleInputCancelled, handleInputRequired, raiseCmaThreadCreated } from "./engine-runs.ts";
 import { readySandboxEnvironment } from "../camelfs/environments.ts";
 import type { VmEnvironment } from "../camelfs/container-do.ts";
@@ -999,6 +999,7 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
   if (!snap.extension("camelrun-provider-request")) {
     t.registry.install(
       createProviderRequestExtension({
+        firstOutput: () => firstOutputCallback(t),
         getOutputSchema: () => getOrRehydrateActiveTracker(t)?.outputSchema ?? null,
       }),
     );

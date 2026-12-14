@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
+import { nodeSqlStorage } from "./helpers/node-sql.ts";
 import { doStubUrl } from "./helpers/do-stub-hooks.ts";
 import { test } from "node:test";
 import { NO_VM_BOOT_SOURCE, recordCamelRunAnalytics, runSandboxSize } from "../worker/src/analytics.ts";
@@ -96,14 +97,22 @@ test("vmBootSourceOf: a cached session or a reused VM is warm, a fresh boot is i
   assert.equal(vmBootSourceOf({}, null), "unknown");
 });
 
-test("markRunSpeed keeps the first mark and flags it for saving", () => {
-  const tracker = { startedAt: 1_000, usage: { inputTokens: 0, outputTokens: 0, costUsd: 0, vmMs: 0 } } as Parameters<typeof markRunSpeed>[0];
-  markRunSpeed(tracker, "firstTokenMs", 1_900);
-  markRunSpeed(tracker, "firstTokenMs", 5_000);
-  markRunSpeed(tracker, "firstToolMs", 4_000);
+test("markRunSpeed keeps the first mark and saves it immediately", () => {
+  const sql = nodeSqlStorage();
+  sql.exec("CREATE TABLE runs (id, status, usage_json); INSERT INTO runs VALUES ('r', 'running', '{}')");
+  const saved = () => JSON.parse(sql.exec<{ usage_json: string }>("SELECT usage_json FROM runs").one().usage_json);
+  const tracker = { runId: "r", startedAt: 1_000, usage: { inputTokens: 0, outputTokens: 0, costUsd: 0, vmMs: 0 } } as Parameters<typeof markRunSpeed>[1];
+  markRunSpeed(sql, tracker, "firstTokenMs", 1_900);
+  assert.deepEqual(saved(), { firstTokenMs: 900 });
+  markRunSpeed(sql, tracker, "firstTokenMs", 5_000);
+  markRunSpeed(sql, tracker, "firstToolMs", 4_000);
   assert.equal(tracker.usage.firstTokenMs, 900);
   assert.equal(tracker.usage.firstToolMs, 3_000);
-  assert.equal(tracker.speedUnsaved, true);
+  assert.deepEqual(saved(), { firstTokenMs: 900, firstToolMs: 3_000 });
+  delete tracker.usage.firstToolMs;
+  markRunSpeed(sql, tracker, "firstToolMs", 9_000);
+  assert.equal(tracker.usage.firstToolMs, 3_000, "the stored first mark wins even with a stale tracker");
+  sql.db.close();
   assert.equal(hasModelOutput({ content: [] } as never), false);
   assert.equal(hasModelOutput({ content: [{ type: "text", text: "" }] } as never), false);
   assert.equal(hasModelOutput({ content: [{ type: "text", text: "h" }] } as never), true);
