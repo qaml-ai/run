@@ -1,5 +1,6 @@
 // TenantDO agent index and definitions, run slots and leases, browser sessions, rate limits and run preparation.
 // Moved verbatim from the TenantDO class: each function takes the instance as `t` (see ./context.ts).
+import { indexRunReport } from "./runs-index.ts";
 import type { Tenant } from "./context.ts";
 import { isRunReport, type RunReport } from "../pi/run-report-outbox.ts";
 import { headerSealState, needsHeaderSealing, openConfigHeaders, sealConfigHeaders } from "../lib/tool-header-seal.ts";
@@ -948,6 +949,7 @@ function applyRunReportsSync(t: Tenant, agentId: string, reports: RunReport[], n
     const { runId, status, at, seq } = report;
     const code = status === "failed" || status === "cancelled" ? report.errorCode?.slice(0, 64) ?? null : null;
     const provider = status === "failed" && code === "model_error" ? report.providerError?.slice(0, 64) ?? null : null;
+    indexRunReport(sql, agentId, report, code, provider, now);
     if (status === "failed") {
       const inserted = sql.exec(
         `INSERT OR IGNORE INTO agent_run_failures (run_id, agent_id, at, error_code)
@@ -1138,6 +1140,7 @@ export async function deleteAgentIndex(t: Tenant, agentId: string): Promise<void
   let drainPlan: DrainPlan | null = null;
   t.ctx.storage.transactionSync(() => {
     const sql = t.ctx.storage.sql;
+    // Like usage and ledger records, runs_index (~250 B/row) survives deletion. Tenant purge is deferred to M10.
     sql.exec("DELETE FROM agents_index WHERE id = ?", agentId);
     sql.exec("DELETE FROM agent_run_failures WHERE agent_id = ?", agentId);
     // A channel that answered as this agent stops, and says why (#1388). Its ChannelDO learns it at its next message.

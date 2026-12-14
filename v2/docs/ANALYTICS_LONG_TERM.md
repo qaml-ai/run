@@ -12,12 +12,13 @@ The same point Analytics Engine gets, with names instead of positions, one recor
 
 | Column | Analytics Engine | Type |
 | --- | --- | --- |
-| `schema_version` | (none) | int32, 4 (3 added `boot_source` and `sandbox_size`, 2026-12-04; 4 added `isolate_first` and `object_first`, 2026-12-06) |
+| `schema_version` | (none) | int32, 5 (3 added `boot_source` and `sandbox_size`, 2026-12-04; 4 added `isolate_first` and `object_first`, 2026-12-06; 5 added `config_hash`, 2026-12-14) |
 | `ts` | `timestamp` | timestamp (the Worker's clock at the write) |
 | `event`, `tenant_id`, `agent_id`, `run_id`, `status`, `model`, `error_code`, `error_summary`, `definition_slug`, `billing_mode` | `blob1`..`blob10` | string |
 | `stripe_event_id`, `stripe_event_type`, `stripe_payment_intent_id`, `stripe_object_id` | `blob11`..`blob14` | string (Stripe webhooks) |
 | `boot_source`, `sandbox_size` | `blob15`..`blob16` | string (run events: the first command's boot source and the sandbox size; `v2/docs/MONITORING.md#speed`) |
 | `isolate_first`, `object_first` | `blob17`..`blob18` | string, `true`, `false` or empty (camelFS Durable Object points: `vm_boot`, `camelfs_do_activation`; `v2/docs/COLD_BOOT.md#cold-objects`) |
+| `config_hash` | `blob19` | optional string: agent configuration digest at creation or run submission. Empty on earlier writers and points; `blob1`..`blob18` stay in place for backward compatibility. |
 | `duration_ms`, `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `cost_usd`, `vm_ms`, `tool_call_count`, `files_changed_count`, `image_count`, `agent_ms` | `double1`..`double11` | float64 |
 | `extra` | `double12`..`double20` | list of float64 (run_report_flush: `[itemCount]`; vm_boot: the phase ms; run events: `[vmBootMs, environmentWaitMs, firstToolMs, firstTokenMs]`) |
 

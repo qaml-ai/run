@@ -1,3 +1,5 @@
+import { listRuns, summarize } from "./tenant/runs-index.ts";
+import type { RunsListQuery, RunsSummaryQuery } from "./runs-observability.ts";
 import { DurableObject } from "cloudflare:workers";
 import { recordCamelRunAnalytics } from "./analytics.ts";
 import { AutoTopUp, AUTO_TOP_UP_JOB, type AutoTopUpAction, type AutoTopUpAuth } from "./auto-top-up.ts";
@@ -350,6 +352,14 @@ export class TenantDO extends DurableObject<Env> {
   getTaskNotifySecret(): Promise<string> { return taskControl.getTaskNotifySecret(tenant(this)); }
   revealTaskNotifySecret(): Promise<{ secret: string }> { return taskControl.revealTaskNotifySecret(tenant(this)); }
   rotateTaskNotifySecret(): Promise<{ secret: string }> { return taskControl.rotateTaskNotifySecret(tenant(this)); }
+  async queryRuns(query: RunsListQuery) {
+    accounts.requireProfile(tenant(this));
+    return listRuns(this.ctx.storage.sql, query);
+  }
+  async summarizeRuns(query: RunsSummaryQuery) {
+    accounts.requireProfile(tenant(this));
+    return summarize(this.ctx.storage.sql, query);
+  }
   reportRunStates(agentId: string, reports: RunReport[]): Promise<void> { return agents.reportRunStates(tenant(this), agentId, reports); }
 
   async listAgents(): Promise<AgentListEntry[]>;

@@ -207,7 +207,7 @@ test("pipeline: the same point, named, with the stream schema's fields", async (
       run!.tool_call_count, run!.files_changed_count, run!.image_count, run!.agent_ms, ...run!.extra],
     point.doubles,
   );
-  assert.equal(run!.schema_version, 4);
+  assert.equal(run!.schema_version, 5);
   assert.ok(!Number.isNaN(Date.parse(run!.ts)));
   const schema = JSON.parse(readFileSync(new URL("../config/analytics-pipeline-schema.json", import.meta.url), "utf8")) as { fields: Array<{ name: string }> };
   assert.deepEqual(schema.fields.map((f) => f.name).sort(), Object.keys(run!).sort(), "the stream schema and the record have the same fields");
@@ -262,4 +262,18 @@ test("the long-term record names blob17..18 isolate_first and object_first", asy
   await new Promise((resolve) => setTimeout(resolve, 0));
   assert.deepEqual([p.sent[0]?.isolate_first, p.sent[0]?.object_first, p.sent[0]?.boot_source], ["false", "true", ""]);
   assert.deepEqual([p.sent[1]?.isolate_first, p.sent[1]?.object_first], ["", ""]);
+});
+
+test("configHash occupies blob19 and config_hash only when supplied", async () => {
+  const { analytics, points } = collector();
+  const p = pipeline();
+  const env = { ANALYTICS: analytics, ANALYTICS_PIPELINE: p.binding, ANALYTICS_PIPELINE_ENABLED: "true" };
+  const configHash = "0123456789abcdef";
+  recordCamelRunAnalytics(env, { ...RUN, configHash });
+  recordCamelRunAnalytics(env, { ...RUN, configHash: "" });
+  await flush();
+  assert.deepEqual(points[0]!.blobs!.slice(16), ["", "", configHash]);
+  assert.equal(p.sent[0]!.config_hash, configHash);
+  assert.equal(points[1]!.blobs!.length, 16);
+  assert.equal(p.sent[1]!.config_hash, "");
 });

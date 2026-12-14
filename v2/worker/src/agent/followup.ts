@@ -3,6 +3,7 @@
 // (`POST /v2/admin/ops/run-followup/backfill`). Only tenants in RUN_FOLLOWUP_TENANT_IDS (default empty) take part.
 //
 // Prompts are read here and nowhere else: what leaves this object is a class, booleans, a similarity and a gap.
+import { canonicalJson } from "../lib/config-hash.ts";
 import type { Agent } from "./context.ts";
 import { recordCamelRunAnalytics } from "../analytics.ts";
 import {
@@ -56,15 +57,7 @@ function readEdits(t: Agent): number[] {
   }
 }
 
-/** JSON with sorted keys, without the timestamps a write always moves. */
-function canonicalConfig(value: unknown): string {
-  const sort = (v: unknown): unknown =>
-    Array.isArray(v) ? v.map(sort)
-      : v && typeof v === "object"
-        ? Object.fromEntries(Object.keys(v).sort().filter((k) => k !== "updatedAt" && k !== "engine").map((k) => [k, sort((v as Record<string, unknown>)[k])]))
-        : v;
-  return JSON.stringify(sort(JSON.parse(JSON.stringify(value ?? null))));
-}
+const editExclusions = new Set(["updatedAt", "engine"]);
 
 /**
  * An existing agent's config was written through initAgent (an owner's update, or an upsert by key that may change
@@ -73,7 +66,7 @@ function canonicalConfig(value: unknown): string {
 export function noteConfigEdit<T extends { tenantId: string }>(t: Agent, before: unknown, after: T, at = Date.now()): void {
   try {
     if (!runFollowupEnabled(t.env, after.tenantId)) return;
-    if (canonicalConfig(before) === canonicalConfig(after)) return;
+    if (canonicalJson(before, editExclusions) === canonicalJson(after, editExclusions)) return;
     writeKv(t, FOLLOWUP_EDITS_KEY, JSON.stringify([...readEdits(t), at].slice(-EDITS_KEPT)));
   } catch (error) {
     console.warn({ message: "run_followup config edit not recorded", error: error instanceof Error ? error.message : String(error) });

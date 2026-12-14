@@ -12,6 +12,7 @@ export const RUN_REPORT_SCHEMA = `
     at INTEGER NOT NULL,
     error_code TEXT,
     provider_error TEXT,
+    meta_json TEXT,
     created_at INTEGER NOT NULL,
     next_attempt_at INTEGER NOT NULL,
     attempts INTEGER NOT NULL DEFAULT 0
@@ -25,7 +26,29 @@ export interface RunReport {
   at: number;
   errorCode?: string;
   providerError?: string;
+  startedAt?: number;
+  endedAt?: number;
+  durationMs?: number;
+  costUsd?: number;
+  inputTokens?: number;
+  outputTokens?: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+  vmMs?: number;
+  agentMs?: number;
+  firstTokenMs?: number;
+  firstToolMs?: number;
+  toolCallCount?: number;
+  toolErrorCount?: number;
+  filesChangedCount?: number;
+  model?: string;
+  definitionSlug?: string;
+  configHash?: string;
+  billingMode?: string;
 }
+
+const numericFields = ["startedAt", "endedAt", "durationMs", "costUsd", "inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens", "vmMs", "agentMs", "firstTokenMs", "firstToolMs", "toolCallCount", "toolErrorCount", "filesChangedCount"] as const;
+const textFields = ["model", "definitionSlug", "configHash", "billingMode"] as const;
 
 const lifecycle = new Map<string, RunReport["status"]>([
   ["run_started", "running"], ["run_resumed", "running"], ["input_required", "input_required"],
@@ -40,6 +63,8 @@ export function isRunReport(value: unknown): value is RunReport {
   const r = value as Partial<RunReport>;
   return typeof r.runId === "string" && typeof r.seq === "number" && Number.isSafeInteger(r.seq) && r.seq >= 1 &&
     !!r.status && statuses.has(r.status) && Number.isSafeInteger(r.at) &&
+    numericFields.every(k => r[k] === undefined || Number.isFinite(r[k])) &&
+    textFields.every(k => r[k] === undefined || typeof r[k] === "string") &&
     (r.errorCode === undefined || typeof r.errorCode === "string") &&
     (r.providerError === undefined || typeof r.providerError === "string");
 }
@@ -56,17 +81,35 @@ export function enqueueRunReport(
     ? detail.providerError.slice(0, 64) : null;
   // Claim the first attempt in the event's own write. Only this isolate can send it immediately.
   // A cancel event carries no error; its code ("cancelled", "superseded") is on the run row, written first.
+  // Project only counts, codes and configuration dimensions. Never copy raw event, error or usage JSON.
   return sql.exec(
-    `INSERT INTO run_reports (run_id, seq, status, at, error_code, provider_error, created_at, next_attempt_at)
+    `INSERT INTO run_reports (run_id, seq, status, at, error_code, provider_error, created_at, next_attempt_at, meta_json)
      SELECT ?1, ?2, ?3, ?4,
        CASE WHEN ?3 IN ('failed', 'cancelled') THEN COALESCE(?5,
          CASE WHEN json_valid(error_json) AND json_type(error_json, '$.code') = 'text'
            THEN substr(json_extract(error_json, '$.code'), 1, 64) END) END,
-       ?6, ?4, ?7
-     FROM runs WHERE id = ?1 AND batched_into IS NULL
+       ?6, ?4, ?7,
+       json_patch('{}', json_object(
+         'startedAt', started_at, 'endedAt', ended_at, 'durationMs', max(0, ended_at - started_at),
+         'model', coalesce(billing_model, json_extract(config_json, '$.model')),
+         'definitionSlug', json_extract(config_json, '$.definition'), 'configHash', config_hash,
+         'billingMode', CASE WHEN json_extract(usage_json, '$.byok') THEN 'byok' ELSE 'platform' END,
+         'costUsd', json_extract(usage_json, '$.costUsd'),
+         'inputTokens', json_extract(usage_json, '$.inputTokens'),
+         'outputTokens', json_extract(usage_json, '$.outputTokens'),
+         'cacheReadTokens', json_extract(usage_json, '$.cacheReadTokens'),
+         'cacheWriteTokens', json_extract(usage_json, '$.cacheWriteTokens'),
+         'vmMs', json_extract(usage_json, '$.vmMs'), 'agentMs', json_extract(usage_json, '$.agentMs'),
+         'firstTokenMs', json_extract(usage_json, '$.firstTokenMs'),
+         'firstToolMs', json_extract(usage_json, '$.firstToolMs'),
+         'toolCallCount', json_array_length(tool_calls_json),
+         'toolErrorCount', (SELECT count(*) FROM json_each(tool_calls_json) WHERE json_extract(value, '$.ok') = 0),
+         'filesChangedCount', json_array_length(files_changed_json)
+       ))
+     FROM runs LEFT JOIN config ON config.id = 1 WHERE runs.id = ?1 AND batched_into IS NULL
      ON CONFLICT(run_id) DO UPDATE SET seq = excluded.seq, status = excluded.status, at = excluded.at,
        error_code = excluded.error_code, provider_error = excluded.provider_error, created_at = excluded.created_at,
-       next_attempt_at = excluded.next_attempt_at, attempts = 0 WHERE excluded.seq > run_reports.seq`,
+       meta_json = excluded.meta_json, next_attempt_at = excluded.next_attempt_at, attempts = 0 WHERE excluded.seq > run_reports.seq`,
     runId, seq, status, at, code, provider, at + DEFAULT_OUTBOX_CLAIM_MS,
   ).rowsWritten > 0;
 }
@@ -77,11 +120,13 @@ export function runReportDueAt(sql: SqlStorage): number | null {
 
 type Row = {
   run_id: string; seq: number; status: RunReport["status"]; at: number;
+  meta_json: string | null;
   error_code: string | null; provider_error: string | null; next_attempt_at: number; attempts: number;
 };
 
-function rowToRunReport(row: Pick<Row, "run_id" | "seq" | "status" | "at" | "error_code" | "provider_error">): RunReport {
+function rowToRunReport(row: Row): RunReport {
   return {
+    ...(row.meta_json ? JSON.parse(row.meta_json) : {}),
     runId: row.run_id, seq: row.seq, status: row.status, at: row.at,
     ...(row.error_code ? { errorCode: row.error_code } : {}),
     ...(row.provider_error ? { providerError: row.provider_error } : {}),
@@ -89,8 +134,8 @@ function rowToRunReport(row: Pick<Row, "run_id" | "seq" | "status" | "at" | "err
 }
 
 export function peekRunReport(sql: SqlStorage, runId: string): RunReport | null {
-  const row = sql.exec<Pick<Row, "run_id" | "seq" | "status" | "at" | "error_code" | "provider_error">>(
-    "SELECT run_id, seq, status, at, error_code, provider_error FROM run_reports WHERE run_id = ?1 LIMIT 1",
+  const row = sql.exec<Row>(
+    "SELECT * FROM run_reports WHERE run_id = ?1 LIMIT 1",
     runId,
   ).toArray()[0];
   return row ? rowToRunReport(row) : null;

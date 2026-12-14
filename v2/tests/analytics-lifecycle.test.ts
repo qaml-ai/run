@@ -40,8 +40,9 @@ test("agent and terminal analytics follow committed lifecycle changes", async (t
     const result = await exercise("creation");
     assert.deepEqual(result.created, [true, false]);
     assert.equal(result.points.length, 1);
-    assert.deepEqual(result.points[0]!.blobs, [
-      "agent_created", "tenant", "agent", "", "created", "azure/gpt-6-luna", "", "", "test-definition", "",
+    assert.match(result.points[0]!.blobs[18]!, /^[a-f0-9]{16}$/);
+    assert.deepEqual(result.points[0]!.blobs.slice(0, 18), [
+      "agent_created", "tenant", "agent", "", "created", "azure/gpt-6-luna", "", "", "test-definition", "", ...Array(8).fill(""),
     ]);
     assert.deepEqual(result.points[0]!.doubles, Array(11).fill(0));
   });

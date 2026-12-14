@@ -1,0 +1,167 @@
+import type { RunReport } from "../pi/run-report-outbox.ts";
+import {
+  encodeRunsCursor, SUMMARY_MAX_ROWS, type RunIndexItem, type RunsListQuery, type RunsListResponse,
+  type RunsSummaryQuery, type RunsSummaryResponse, type SummaryEntry,
+} from "../runs-observability.ts";
+
+// Bind optional metrics twice by slot: NULL means missing on an older sender, zero is a real sample.
+export function indexRunReport(sql: SqlStorage, agentId: string, r: RunReport, code: string | null,
+  provider: string | null, now: number): void {
+  sql.exec(`INSERT INTO runs_index (
+    run_id, agent_id, agent_key, status, started_at, ended_at, duration_ms, model, definition_slug,
+    config_hash, billing_mode, error_code, provider_error, cost_usd, input_tokens, output_tokens,
+    cache_read_tokens, cache_write_tokens, vm_ms, agent_ms, first_token_ms, first_tool_ms,
+    tool_call_count, tool_error_count, files_changed_count, last_seq, updated_at
+  ) VALUES (
+    ?1, ?2, COALESCE((SELECT agent_key FROM agents_index WHERE id = ?2), ''), ?3, COALESCE(?4, ?5),
+    ?6, ?7, COALESCE(?8, ''), COALESCE(?9, ''), COALESCE(?10, ''), COALESCE(?11, ''), ?12, ?13,
+    COALESCE(?14, 0), COALESCE(?15, 0), COALESCE(?16, 0), COALESCE(?17, 0), COALESCE(?18, 0),
+    COALESCE(?19, 0), COALESCE(?20, 0), ?21, ?22, COALESCE(?23, 0), COALESCE(?24, 0), COALESCE(?25, 0), ?26, ?27
+  ) ON CONFLICT(run_id) DO UPDATE SET
+    agent_key = COALESCE(NULLIF(excluded.agent_key, ''), agent_key), status = excluded.status,
+    started_at = COALESCE(?4, started_at), ended_at = COALESCE(?6, ended_at), duration_ms = COALESCE(?7, duration_ms),
+    model = COALESCE(?8, model), definition_slug = COALESCE(?9, definition_slug),
+    config_hash = COALESCE(?10, config_hash), billing_mode = COALESCE(?11, billing_mode),
+    error_code = excluded.error_code, provider_error = excluded.provider_error,
+    cost_usd = COALESCE(?14, cost_usd), input_tokens = COALESCE(?15, input_tokens),
+    output_tokens = COALESCE(?16, output_tokens), cache_read_tokens = COALESCE(?17, cache_read_tokens),
+    cache_write_tokens = COALESCE(?18, cache_write_tokens), vm_ms = COALESCE(?19, vm_ms),
+    agent_ms = COALESCE(?20, agent_ms), first_token_ms = COALESCE(?21, first_token_ms),
+    first_tool_ms = COALESCE(?22, first_tool_ms), tool_call_count = COALESCE(?23, tool_call_count),
+    tool_error_count = COALESCE(?24, tool_error_count), files_changed_count = COALESCE(?25, files_changed_count),
+    last_seq = excluded.last_seq, updated_at = excluded.updated_at
+  WHERE excluded.last_seq >= runs_index.last_seq`,
+    r.runId, agentId, r.status, r.startedAt ?? null, r.at, r.endedAt ?? null, r.durationMs ?? null,
+    r.model ?? null, r.definitionSlug ?? null, r.configHash ?? null, r.billingMode ?? null, code, provider,
+    r.costUsd ?? null, r.inputTokens ?? null, r.outputTokens ?? null, r.cacheReadTokens ?? null,
+    r.cacheWriteTokens ?? null, r.vmMs ?? null, r.agentMs ?? null, r.firstTokenMs ?? null, r.firstToolMs ?? null,
+    r.toolCallCount ?? null, r.toolErrorCount ?? null, r.filesChangedCount ?? null, r.seq, now);
+}
+
+type ScanState = { truncated: boolean; rows: number; oldestStartedAt: number };
+
+// A left join keeps deleted agents visible without loading every live agent key into memory.
+function* matching(sql: SqlStorage, q: RunsListQuery, limit: number, scan?: ScanState): Generator<RunIndexItem> {
+  const where: string[] = [];
+  const values: (string | number)[] = [];
+  function filter(predicate: string, ...args: (string | number)[]) {
+    where.push(predicate);
+    values.push(...args);
+  }
+  if (q.agent) {
+    // Live agents win on key reuse so deleted-agent history never leaks into a live agent's key filter.
+    const live = sql.exec<{ id: string }>(
+      "SELECT id FROM agents_index WHERE id = ?1 OR agent_key = ?1 LIMIT 1",
+      q.agent,
+    ).toArray()[0];
+    if (live) filter("r.agent_id = ?", live.id);
+    else filter("(r.agent_id = ? OR r.agent_key = ?)", q.agent, q.agent);
+  }
+  if (q.status) filter("r.status IN (SELECT value FROM json_each(?))", JSON.stringify(q.status));
+  if (q.model) filter("r.model = ?", q.model);
+  if (q.errorCode) filter("r.error_code = ?", q.errorCode);
+  if (q.configHash) filter("r.config_hash = ?", q.configHash);
+  if (q.definitionSlug) filter("r.definition_slug = ?", q.definitionSlug);
+  // A selective status/model must not turn a summary into an unbounded table scan. For summaries
+  // apply those predicates to the newest window rows, keeping the time range on the ordered index.
+  const predicate = scan && where.length ? where.splice(0).join(" AND ") : "1";
+  if (q.since !== undefined) filter("r.started_at >= ?", q.since);
+  if (q.until !== undefined) filter("r.started_at <= ?", q.until);
+  if (q.cursor) filter("(r.started_at, r.run_id) < (?, ?)", q.cursor.startedAt, q.cursor.runId);
+  const rows = sql.exec<Omit<RunIndexItem, "agentDeleted"> & { agentDeleted: number; matches: number }>(`
+    SELECT (${predicate}) AS matches, r.run_id AS runId, r.agent_id AS agentId, COALESCE(a.agent_key, r.agent_key) AS agentKey,
+      a.id IS NULL AS agentDeleted, r.status, r.started_at AS startedAt, r.ended_at AS endedAt,
+      r.duration_ms AS durationMs, r.model, r.definition_slug AS definitionSlug, r.config_hash AS configHash,
+      r.billing_mode AS billingMode, r.error_code AS errorCode, r.provider_error AS providerError,
+      r.cost_usd AS costUsd, r.input_tokens AS inputTokens, r.output_tokens AS outputTokens,
+      r.cache_read_tokens AS cacheReadTokens, r.cache_write_tokens AS cacheWriteTokens,
+      r.vm_ms AS vmMs, r.agent_ms AS agentMs, r.first_token_ms AS firstTokenMs, r.first_tool_ms AS firstToolMs,
+      r.tool_call_count AS toolCallCount, r.tool_error_count AS toolErrorCount, r.files_changed_count AS filesChangedCount
+    FROM runs_index r LEFT JOIN agents_index a ON a.id = r.agent_id
+    ${where.length ? "WHERE " + where.join(" AND ") : ""}
+    ORDER BY r.started_at DESC, r.run_id DESC LIMIT ?`, ...values, limit);
+  let seen = 0;
+  for (const { matches, ...row } of rows) {
+    if (scan) {
+      if (++seen > SUMMARY_MAX_ROWS) {
+        scan.truncated = true;
+        break;
+      }
+      scan.rows = seen;
+      if (row.startedAt < scan.oldestStartedAt) scan.oldestStartedAt = row.startedAt;
+    }
+    if (matches) yield { ...row, agentDeleted: Boolean(row.agentDeleted) };
+  }
+}
+
+export function listRuns(sql: SqlStorage, q: RunsListQuery): RunsListResponse {
+  const runs = [...matching(sql, q, q.limit + 1)];
+  const more = runs.length > q.limit;
+  if (more) runs.pop();
+  return { runs, nextCursor: more ? encodeRunsCursor(runs.at(-1)!) : null };
+}
+
+/** Nearest rank. Zero is a sample, missing values are excluded. */
+export function percentiles(samples: number[]) {
+  samples.sort((a, b) => a - b);
+  return { p50: samples[Math.ceil(samples.length * 0.5) - 1] ?? null, p90: samples[Math.ceil(samples.length * 0.9) - 1] ?? null };
+}
+
+function bucket(key: string) {
+  return { key, runs: 0, completed: 0, failed: 0, cancelled: 0, active: 0, costUsd: 0,
+    inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, toolCalls: 0, toolErrors: 0,
+    durations: [] as number[], tokens: [] as number[] };
+}
+type Bucket = ReturnType<typeof bucket> & { agentKey?: string; agentDeleted?: boolean };
+
+function add(group: Bucket, run: RunIndexItem) {
+  group.runs++;
+  const { status } = run;
+  if (status === "completed" || status === "failed" || status === "cancelled") group[status]++;
+  else group.active++;
+  for (const k of ["costUsd", "inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens"] as const) {
+    group[k] += run[k];
+  }
+  group.toolCalls += run.toolCallCount;
+  group.toolErrors += run.toolErrorCount;
+  if (run.durationMs !== null) group.durations.push(run.durationMs);
+  if (run.firstTokenMs !== null) group.tokens.push(run.firstTokenMs);
+}
+
+function finish({ durations, tokens, ...counts }: Bucket): SummaryEntry {
+  return { ...counts, failureRate: counts.runs ? counts.failed / counts.runs : 0,
+    durationMs: percentiles(durations), firstTokenMs: percentiles(tokens) };
+}
+
+export function summarize(sql: SqlStorage, q: RunsSummaryQuery): RunsSummaryResponse {
+  const { since, until, groupBy } = q;
+  const totals = bucket("all");
+  const groups = new Map<string, Bucket>();
+  const scan: ScanState = { truncated: false, rows: 0, oldestStartedAt: until };
+  for (const run of matching(sql, q, SUMMARY_MAX_ROWS + 1, scan)) {
+    const key = groupBy === "agent" ? run.agentId : groupBy === "day"
+      ? new Date(run.startedAt).toISOString().slice(0, 10) : run[groupBy] ?? "";
+    let group = groups.get(key);
+    if (!group) {
+      group = bucket(key);
+      if (groupBy === "agent") {
+        group.agentKey = run.agentKey;
+        group.agentDeleted = run.agentDeleted;
+      }
+      groups.set(key, group);
+    }
+    add(totals, run);
+    add(group, run);
+  }
+  const ranked = [...groups.values()].sort((a, b) => b.runs - a.runs || a.key.localeCompare(b.key));
+  const scannedWindow = scan.truncated ? { since: Math.max(since, scan.oldestStartedAt), until } : { since, until };
+  return {
+    window: { since, until },
+    scannedWindow,
+    scannedRows: scan.rows,
+    groupBy,
+    truncated: scan.truncated,
+    totals: finish(totals),
+    groups: ranked.slice(0, q.limit).map(finish),
+  };
+}

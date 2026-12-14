@@ -249,8 +249,14 @@ test("DO SQLite rows written and read per run stay within budget", { timeout: 18
     const reportWrites = after.agent.stats.filter(s => /^(?:INSERT INTO|UPDATE|DELETE FROM) run_reports\b/i.test(s.sql))
       .reduce((sum, s) => sum + s.rowsWritten, 0);
     assert.ok(reportWrites > 0 && reportWrites <= 4, `AgentDO run_reports rows written: ${reportWrites}`);
+    // The leader has at most two reports. Account explicitly for its row and started-time index (<= 4 rows across <= 2 calls).
+    const indexed = after.tenant.stats.filter(s => /^INSERT INTO runs_index\b/i.test(s.sql));
+    const indexWrites = indexed.reduce((n, s) => n + s.rowsWritten, 0);
+    const indexCalls = indexed.reduce((n, s) => n + s.calls, 0);
+    assert.ok(indexWrites > 0 && indexWrites <= 4 && indexCalls <= 2,
+      `TenantDO runs_index writes: ${indexWrites} rows in ${indexCalls} calls`);
     // Two directory updates per healthy run. One row of slack for an API-key last-used timestamp.
-    assert.ok(after.tenant.written <= before.tenant.written + 3, `TenantDO rows before/after reports: ${before.tenant.written}/${after.tenant.written}`);
+    assert.ok(after.tenant.written - indexWrites <= before.tenant.written + 3, `TenantDO rows before/after reports: ${before.tenant.written}/${after.tenant.written}`);
     assert.ok(after.tenant.written <= 32, `TenantDO rows per run: ${after.tenant.written}`);
   }
   console.log(`SQL_BUDGET measured: text ${text.agent.written} written / ${text.agent.read} read, 5 tools ${tools.agent.written} / ${tools.agent.read}`);

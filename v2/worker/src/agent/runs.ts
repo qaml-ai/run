@@ -1,5 +1,6 @@
 // AgentDO runs: rows and records, the run queue and execution, run starts, pending inputs and aborts.
 // Moved verbatim from the AgentDO class: each function takes the instance as `t` (see ./context.ts).
+import { computeConfigHash } from "../lib/config-hash.ts";
 import { normalizeRunVerify, scrubRunVerification, type RunVerification, type RunVerifySpec } from "../lib/run-verify.ts";
 import { redactVerifySpec, restoreVerifySpec } from "../lib/redact.ts";
 import type { Agent } from "./context.ts";
@@ -44,9 +45,10 @@ const EXPECTED_RUN_FAILURES = new Set([
 ]);
 
 const RUN_RECORD_COLUMNS =
-  "id, actor, idempotency_key, status, batched_into, text, output_json, output_grade_json, outcome_json, verify_json, verification_json, tool_calls_json, files_changed_json, usage_json, error_json, started_at, ended_at, admission_state, queued_at, commit_meta_json";
+  "id, config_hash, actor, idempotency_key, status, batched_into, text, output_json, output_grade_json, outcome_json, verify_json, verification_json, tool_calls_json, files_changed_json, usage_json, error_json, started_at, ended_at, admission_state, queued_at, commit_meta_json";
 
 type RunRecordRow = {
+  config_hash: string | null;
   id: string;
   actor: string | null;
   idempotency_key: string | null;
@@ -134,9 +136,10 @@ function emitTerminalRunAnalytics(t: Agent, runId: string, defaultModel?: string
       error_json: string | null;
       tool_call_count: number;
       files_changed_count: number;
+      config_hash: string | null;
       billing_model: string | null;
     }>(
-      `SELECT status, billing_model, started_at, ended_at, usage_json, error_json,
+      `SELECT status, config_hash, billing_model, started_at, ended_at, usage_json, error_json,
                 json_array_length(tool_calls_json) AS tool_call_count,
                 json_array_length(files_changed_json) AS files_changed_count
          FROM runs WHERE id = ?1 AND batched_into IS NULL LIMIT 1`,
@@ -153,6 +156,7 @@ function emitTerminalRunAnalytics(t: Agent, runId: string, defaultModel?: string
       runId,
       status,
       model,
+      configHash: row.config_hash ?? undefined,
       definitionSlug: cfg.definition ?? "",
       billingMode: usage.byok ? "byok" : "platform",
       errorCode: error?.code,
@@ -230,6 +234,7 @@ function materializeRunRecordFromRow(t: Agent, row: RunRecordRow, cfg: AgentConf
 
   return {
     id: row.id,
+    ...(row.config_hash ? { configHash: row.config_hash } : {}),
     agentId: cfg.id,
     ...(row.actor ? { actor: row.actor } : {}),
     idempotencyKey: row.idempotency_key,
@@ -472,8 +477,8 @@ function insertQueuedRunTx(
   const verifyJson = params.verify ? JSON.stringify(params.verify) : null;
   t.ctx.storage.transactionSync(() => {
     t.ctx.storage.sql.exec(
-      `INSERT INTO runs (id, idempotency_key, status, while_running, prompt, output_schema_json, text, usage_json, max_steps, started_at, spend_limit_usd, actor, output_schema_retries, billing_key_scope, origin_json, outcome_json, session_budget_usd, supersedes_inputs, verify_json, admission_state, queued_at)
-         VALUES (?1, ?2, 'queued', ?3, ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)`,
+      `INSERT INTO runs (id, idempotency_key, status, while_running, prompt, output_schema_json, text, usage_json, max_steps, started_at, spend_limit_usd, actor, output_schema_retries, billing_key_scope, origin_json, outcome_json, session_budget_usd, supersedes_inputs, verify_json, admission_state, queued_at, config_hash)
+         VALUES (?1, ?2, 'queued', ?3, ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)`,
       params.runId,
       params.idempotencyKey,
       params.whileRunning,
@@ -493,6 +498,7 @@ function insertQueuedRunTx(
       verifyJson,
       params.admissionState,
       params.admissionState ? params.now : null,
+      computeConfigHash(cfg),
     );
     if (params.channelWatch) {
       if (params.channelWatch.tenantId !== cfg.tenantId) {

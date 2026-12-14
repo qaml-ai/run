@@ -447,7 +447,9 @@ function ensureColumns(sql: SqlStorage, table: string, specs: ReadonlyArray<read
   ]);
   ensureColumns(t.ctx.storage.sql, "schedules", [["time_zone", "TEXT"]]);
   ensureColumns(t.ctx.storage.sql, "app_webhook_deliveries", [["required", "INTEGER NOT NULL DEFAULT 1"]]);
+  ensureColumns(t.ctx.storage.sql, "run_reports", [["meta_json", "TEXT"]]);
   const addedRunsCols = ensureColumns(t.ctx.storage.sql, "runs", [
+    ["config_hash", "TEXT"],
     ["spend_limit_usd", "REAL"],
     ["actor", "TEXT"],
     ["session_budget_usd", "REAL"],

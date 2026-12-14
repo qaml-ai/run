@@ -1,5 +1,6 @@
 // AgentDO init, model and spend-limit updates, fork seeding and state.
 // Moved verbatim from the AgentDO class: each function takes the instance as `t` (see ./context.ts).
+import { computeConfigHash } from "../lib/config-hash.ts";
 import type { Agent } from "./context.ts";
 import type { EntryRecord } from "@earendil-works/pi-durable";
 import { recordCamelRunAnalytics } from "../analytics.ts";
@@ -443,6 +444,7 @@ export async function initAgent(t: Agent, incoming: InitAgentIncoming, initialRu
     const resolved = t.ensurePiEngine().resolveDefaultConfig(written, initialRun?.hints?.defaultModel ?? incoming.defaultModel);
     t.ctx.waitUntil(resolved.then(({ model }) => recordCamelRunAnalytics(t.env, {
       event: "agent_created",
+      configHash: computeConfigHash(written),
       tenantId: written.tenantId,
       agentId: written.id,
       model,
@@ -655,6 +657,7 @@ export async function getState(t: Agent, defaultModel?: string): Promise<
   const historyIndex = cfg.history?.enabled !== false ? t.ensurePiEngine().historyIndexStats() : undefined;
   const defaultMemoryStoreId = readDefaultMemoryStoreId(t);
   return {
+    configHash: computeConfigHash(stored),
     ...(historyIndex ? { historyIndex } : {}),
     ...(defaultMemoryStoreId ? { defaultMemoryStoreId } : {}),
     id: cfg.id,

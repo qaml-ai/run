@@ -488,6 +488,57 @@ credential's `allowedHosts`, and only in the parts of the request its `inject` a
 
 Run-scope credentials and `attachedTo` are deferred until live bindings exist.
 
+### Tenant run history
+
+Both reads require `agent:read` on the authenticated tenant. The index follows AgentDO lifecycle reports, so
+a new status can take a moment to appear. It covers runs that report after rollout, starting with the first
+running, input-required or terminal report. Queued work may have no row yet. Batched followers share the
+leader's execution and do not add rows. No historical backfill is performed.
+
+`GET /v2/agents/:idOrKey` returns the current `configHash`. New run records carry the hash captured at submission.
+It is the first 16 lowercase hex digits of SHA-256 over canonical agent configuration. Identity, timestamps,
+repository location, sealed credentials and secret values are excluded. Header and verification environment
+variable names still count. A model or instructions edit changes the hash. Older runs can lack it.
+
+#### GET /v2/runs
+
+Returns `{ runs, nextCursor }`, newest first by `startedAt`, then `runId`, both descending. Pass the opaque
+base64url JSON cursor (`{ startedAt, runId }`) back as `cursor` with the same filters. A null cursor ends the list.
+
+| Parameter | Meaning |
+| --- | --- |
+| `agent` | Agent ID, live key, or un-reused deleted key. If a deleted key is later reused by a live agent, filtering by that key returns only the live agent; query the deleted `agentId` directly for archived runs. |
+| `status` | One or more comma-separated values from `queued`, `running`, `input_required`, `completed`, `failed`, `cancelled`. |
+| `model`, `errorCode`, `configHash`, `definitionSlug` | Exact matches. |
+| `since`, `until` | Inclusive start-time bounds in epoch milliseconds, ISO dates or ISO timestamps with zone. No default list window. |
+| `limit` | 1–200, default 50. |
+
+Each item includes `runId`, `agentId`, `agentKey`, `agentDeleted`, `status`, `startedAt`, `endedAt`, `durationMs`,
+`model`, `definitionSlug`, `configHash`, `billingMode`, `errorCode`, `providerError`, `costUsd`, `inputTokens`,
+`outputTokens`, `cacheReadTokens`, `cacheWriteTokens`, `vmMs`, `agentMs`, `firstTokenMs`, `firstToolMs`,
+`toolCallCount`, `toolErrorCount` and `filesChangedCount`. Times are epoch milliseconds. Missing end times,
+latencies and error codes are null. Older reports may have empty dimensions or zero counters. Errors include
+only codes of up to 64 characters. Prompts, outputs, tool arguments, error messages and actors stay out of the index.
+
+TenantDO keeps `runs_index` rows (about 250 B each) after agent deletion, like usage and ledger history.
+Live agents display their latest key. Deleted agents display the recorded key and `agentDeleted: true`.
+There is no automatic expiry. Tenant-wide purge is deferred to M10.
+
+#### GET /v2/runs/summary
+
+Accepts the list filters except `cursor`. Use `days` (1–365, default 30) when neither time bound is supplied.
+With one bound, the other defaults to the epoch or now. `groupBy` accepts `model` (default), `agent` (ID),
+`configHash`, `errorCode` (empty for no error) or `day` (UTC YYYY-MM-DD). Unknown parameters and invalid
+values return HTTP 400 `invalid_request`.
+
+The response contains `window: { since, until }`, `scannedWindow: { since, until }`, `scannedRows`, `groupBy`, `truncated`, `totals` and `groups`. Only the newest
+20,000 rows in the time window are examined before other filters. When that scan cap hits, `truncated` is `true`, `scannedRows` is `20000`, and `scannedWindow` reports the covered sub-window so callers can narrow the window or re-query with `until: scannedWindow.since - 1`.
+Groups sort by descending run count, then key. The limit applies to groups only. Each group and the totals
+include `key` (`all` for totals), `runs`, `completed`, `failed`, `cancelled`, `active`, `failureRate` (failed divided
+by runs, zero for no runs), `costUsd`, the four token counts, `toolCalls`, `toolErrors` and `{ p50, p90 }` for
+both `durationMs` and `firstTokenMs`. Percentiles use nearest rank over measured samples, with null for each
+percentile when none were measured. Agent groups also include `agentKey` and `agentDeleted`.
+
 ### Durable Keyed Agents (`/v2/agents`)
 Any `openrouter/<id>` model can be named (`GET /v2/models` lists `cost: null`, `pricingNote: "At cost via OpenRouter"`,
 `pricingUrl: "https://openrouter.ai/models"`). Platform-credit runs bill OpenRouter's reported cost (`costSource:

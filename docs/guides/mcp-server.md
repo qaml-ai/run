@@ -64,6 +64,22 @@ connector, with the agent's URL. Cursor and other clients configured with JSON:
 - **Errors** (a failed run, a spend limit, a model error, a refused request)
   come back as tool errors carrying the runtime's message.
 
+## Tenant run history
+
+Both read-only tools require `agent:read`. Results are limited to the authenticated tenant and 40 KB of JSON.
+
+- `query_runs({ agent, status, model, errorCode, configHash, definitionSlug, since, until, limit, cursor })`
+  lists run metadata newest first. All arguments are optional. Pass `nextCursor` as `cursor` until it is null.
+  The recorded key still finds a deleted agent unless reused by a live agent (query `agentId` for archived runs). Prompts and tool payloads are excluded.
+- `summarize_runs({ groupBy, days, limit })` accepts the same filters except `cursor`. Group by `model` (default),
+  `agent`, `configHash`, `errorCode` or UTC `day` to compare failures, costs, token use and latency percentiles.
+  Use `days` (1–365, default 30) or explicit bounds. Narrow the window if `truncated` is true; `scannedRows` and
+  `scannedWindow` report how much of `window` the 20,000-row scan cap covered (and the reply can omit groups to fit).
+
+For example, use `summarize_runs({ groupBy: "configHash", agent: "support", days: 7 })` to compare revisions,
+then pass a hash and `status: "failed,cancelled"` to `query_runs`. Both tools accept ISO dates or epoch
+milliseconds for `since` and `until`. The default limit is 50 and the maximum is 200.
+
 ## Hosted MCP eval tools (v2)
 
 The tenant Hosted MCP server (`https://run.camelai.com/mcp` and `/v2/mcp`) exposes camelRun v2 evals and offline A/B
