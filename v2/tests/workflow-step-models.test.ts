@@ -411,7 +411,7 @@ describe("workflow step models: unit", () => {
     };
 
     const platformCtx = mkCtx({});
-    assert.deepEqual(await checkWorkflowModel("camelrun/ds-flash", platformCtx), {
+    assert.deepEqual(await checkWorkflowModel("camelrun/deepseek-flash", platformCtx), {
       ok: true,
       model: "openrouter/deepseek/deepseek-v4.1-flash-1214",
     });

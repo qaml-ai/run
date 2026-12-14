@@ -78,8 +78,8 @@ test("camelrun/default is admitted and billed as the model it runs on", async ()
   assert.notEqual(cost, calculatePiCostUsd(DEFAULT_MODEL_ID, 1_000_000, 1_000_000));
 });
 
-test("ds-flash passes both facades and selects only OpenRouter credentials", () => {
-  const alias = "camelrun/ds-flash";
+test("deepseek-flash passes both facades and selects only OpenRouter credentials", () => {
+  const alias = "camelrun/deepseek-flash";
   const modelId = "deepseek/deepseek-v4.1-flash-1214";
   for (const model of [alias, camelModel(alias), camelModelFor(alias, false), camelModelFor(alias, true)]) {
     assert.equal(expandModelAlias(model), "openrouter/" + modelId);
@@ -91,7 +91,7 @@ test("ds-flash passes both facades and selects only OpenRouter credentials", () 
     const old = "deepseek/deepseek-v4.1-flash-1017" + suffix;
     assert.deepEqual(parsePiModelRef("openrouter/" + old), { provider: "openrouter", modelId: old });
   }
-  for (const bare of ["deepseek-flash", "ds-flash", "unknown-model"]) {
+  for (const bare of ["deepseek-flash", "unknown-model"]) {
     assert.throws(() => parsePiModelRef(bare), { status: 400, code: "model_provider_required" });
   }
 });

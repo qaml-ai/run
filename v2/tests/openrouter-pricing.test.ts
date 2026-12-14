@@ -230,7 +230,7 @@ test("a models response that never ends is capped, not buffered without bound; a
 test("1214 uses UTC windows in one cached table, and only receipts settle charges", async (t) => {
   const id = "deepseek/deepseek-v4.1-flash-1214";
   const model = "openrouter/" + id;
-  const alias = "camelrun/ds-flash";
+  const alias = "camelrun/deepseek-flash";
   const cat = lookupCatalogModel(model)!;
   assert.deepEqual([cat.contextWindow, cat.maxTokens, cat.input, cat.reasoning, cat.cost],
     [1_048_576, 393_216, ["text", "image"], true, null]);
@@ -263,4 +263,30 @@ test("1214 uses UTC windows in one cached table, and only receipts settle charge
   assert.deepEqual(responseCost(alias, message as never), { costUsd: 0.123, costSource: "openrouter" });
   message.usage.cost.totalFromProvider = false;
   assert.deepEqual(responseCost(alias, message as never), { costUsd: 0, pending: { generationId: "gen-1214", estimateUsd: 0.00075 } });
+});
+
+test("UTC overrides distinguish day-only, midnight, overlapping and wrapping windows from base", async (t) => {
+  const clock = t.mock.timers;
+  clock.enable({ apis: ["Date"], now: Date.UTC(2026, 11, 14) });
+  const model = "openrouter/acme/schedule";
+  globalThis.fetch = async () => Response.json({ data: [{
+    id: "acme/schedule",
+    pricing: { prompt: "0.000001", completion: "0.000002", overrides: [
+      { utc_days: ["saturday", "sunday"], prompt: "0.000003" },
+      { utc_days: ["monday"], utc_start: 1000, utc_end: 0, prompt: "0.000004" },
+      { utc_start: 1500, utc_end: 100, prompt: "0.000050", completion: "0.000250" },
+    ] },
+  }] });
+  await ensureOpenRouterPrices();
+  for (const [time, input] of [
+    ["14T09:59", 1], ["14T10:00", 4], ["14T23:59", 4], // First match wins.
+    ["15T00:00", 50], ["15T00:59", 50], ["15T01:00", 1],
+    ["15T14:59", 1], ["15T15:00", 50], ["15T23:59", 50],
+    ["19T00:00", 3], ["20T12:00", 3],
+  ] as const) {
+    clock.setTime(Date.parse(`2026-12-${time}:00Z`));
+    assert.equal(estimatePiCostUsd(model, 1e6, 0), input, time);
+  }
+  // The conservative ceiling includes windows even while they are inactive.
+  assert.equal(estimatePiCostUsd("openrouter/acme/unknown", 1e6, 1e6), 300);
 });

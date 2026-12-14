@@ -198,6 +198,8 @@ test("account settings validate account-wide availability and override starter c
   await tenant.setProviderSecret("openrouter", "fixture-scoped", undefined, undefined, { scope: "a" });
   await invalid({ defaultModel: "camelrun/fast" }, "model_unavailable", "platform_key_missing");
   await tenant.setProviderSecret("openrouter", "fixture-account");
+  // A bare runtime alias is not a valid account default. Every advertised alias must round-trip.
+  await invalid({ defaultModel: "muse-ember" }, "model_not_found");
   const set = await sdk.settings.update({ defaultModel: " camelrun/fast " });
   assert.deepEqual(set, { ...initial, defaultModel: "camelrun/fast", effectiveDefaultModel: "openrouter/meta/muse-ember" });
   assert.deepEqual(await (await request({ unused: 1 })).json(), set);
@@ -229,6 +231,34 @@ test("account settings validate account-wide availability and override starter c
   await invalid({ defaultModel: "mock/test" }, "mock_model_disabled");
   env.ALLOW_MOCK_MODELS = "1";
   assert.equal((await sdk.settings.update({ defaultModel: "mock/test" })).defaultModelAvailable, true);
+});
+
+test("every advertised alias saves as an agent model and an account default", async t => {
+  const { tenant, env, ctx } = await setup(t, 5);
+  env.ALLOW_DEV_VAULT_SECRET = "1";
+  bindTestAgents(t, env);
+  seedOpenRouterPrices({});
+  t.after(resetOpenRouterPriceCache);
+  await tenant.setProviderSecret("openrouter", "fixture-account");
+  const key = await mintTenantApiKey("test");
+  await tenant.createApiKey({ id: key.id, name: "owner", prefix: key.prefix, keyHash: key.keyHash, scopes: ["*"] });
+  const headers = { authorization: `Bearer ${key.token}` };
+  const sdk = new CamelRun({ apiKey: key.token, baseUrl: "https://test",
+    fetch: async (input, init) => app.fetch(new Request(input, init), env, ctx as unknown as ExecutionContext) });
+  t.after(() => sdk.close());
+  const response = await app.fetch(new Request("https://test/v2/models", { headers }), env, ctx as unknown as ExecutionContext);
+  const models = await response.json() as Array<{ id: string; aliases?: string[] }>;
+  const offered = models.flatMap(m => (m.aliases ?? []).map(alias => ({ alias, target: m.id })));
+  assert.deepEqual(offered.map(m => m.alias).sort(), ["camelrun/deepseek-flash", "camelrun/fast", "camelrun/strong"]);
+  for (const { alias, target } of offered) {
+    const saved = await sdk.settings.update({ defaultModel: alias });
+    assert.equal(saved.defaultModel, alias);
+    assert.equal(saved.effectiveDefaultModel, target);
+    assert.equal(saved.defaultModelAvailable, true);
+    assert.deepEqual(await sdk.settings.get(), saved);
+    const agent = await sdk.agents.upsert("alias-test", { builtins: [], model: alias });
+    assert.equal(agent.model, alias);
+  }
 });
 
 test("default-following agent uses its scope's own key and refuses a missing scoped key", async t => {

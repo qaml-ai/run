@@ -60,10 +60,11 @@ export async function listV2Models(
   ]);
   const configured = new Set(tenantProviders.map((p) => p.provider.toLowerCase()));
 
-  // Only fixed aliases. camelrun/default depends on the account and deployment.
+  // Advertise only fixed aliases that can also be saved as account defaults.
   const aliases = new Map<string, string[]>();
   for (const [id, target] of Object.entries(VIRTUAL_MODEL_ALIASES)) {
-    if (id !== "camelrun/default") aliases.set(target, [...(aliases.get(target) ?? []), id]);
+    if (!id.startsWith("camelrun/") || id === "camelrun/default") continue;
+    aliases.set(target, [...(aliases.get(target) ?? []), id]);
   }
   const models: V2ModelView[] = v2ModelCatalog().map((m) => {
     const names = aliases.get(m.id);

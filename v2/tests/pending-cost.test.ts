@@ -259,7 +259,7 @@ test("OpenRouter calls bill reported cost with costSource recorded and generatio
   assert.equal(Math.abs(rows.find((r) => r.refId === `srun:${estRun.id}`)?.amountUsd ?? 0), 0);
 
   // The alias follows the same generation lookup even with a known live rate.
-  const flash = await (await run(orTenant.apiKey, "camelrun/ds-flash", "case:flash-1214")).json() as { id: string; usage: { costUsd: number } };
+  const flash = await (await run(orTenant.apiKey, "camelrun/deepseek-flash", "case:flash-1214")).json() as { id: string; usage: { costUsd: number } };
   assert.equal(flash.usage.costUsd, 0);
   const flashCharge = await waitFor("1214 generation", async () => (await ledger(orTenant.apiKey)).find(r => r.refId === `cost:${flash.id}:0`));
   assert.equal(Math.abs(flashCharge.amountUsd), 0.37);

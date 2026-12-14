@@ -38,7 +38,7 @@ platform's. `?include=unavailable` (or `?available=false`) adds the rest, each w
 | `model_retired` | its provider retired it, so requests to it fail on any key; the row has `replacement` (the model to move to) and `retiredOn`. See below |
 | `context_unknown` | your own model alias with no declared context window (`models` on its provider record) |
 
-**DeepSeek V4.1-Flash-1214.** Use `camelrun/ds-flash` or `openrouter/deepseek/deepseek-v4.1-flash-1214`.
+**DeepSeek V4.1-Flash-1214.** Use `camelrun/deepseek-flash` or `openrouter/deepseek/deepseek-v4.1-flash-1214`.
 Both take text and images with a 1,048,576-token context and up to 393,216 output tokens. Reasoning is optional.
 OpenRouter defaults to high. camelRun requests low unless you set a level. The direct
 `deepseek/deepseek-flash` still uses your DeepSeek key.

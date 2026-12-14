@@ -19,7 +19,7 @@ export function isUnscopedPlatformAzureModel(modelId: string, keyScope?: string 
 
 export const VIRTUAL_MODEL_ALIASES: Record<string, string> = {
   "camelrun/default": DEFAULT_MODEL_ID,
-  "camelrun/ds-flash": "openrouter/deepseek/deepseek-v4.1-flash-1214",
+  "camelrun/deepseek-flash": "openrouter/deepseek/deepseek-v4.1-flash-1214",
   "camelrun/fast": "openrouter/meta/muse-ember",
   "camelrun/strong": "openrouter/google/gemini-4-carbon",
   // Only camelrun/* and the bare name: a provider/ id is never aliased to another provider.
