@@ -362,6 +362,10 @@ npx wrangler deploy -c ingress/wrangler.mine.jsonc --secrets-file ~/camelrun-sec
   into `worker/.split/`, one ES module per lazily loaded part, and uploads those modules as they are (`no_bundle`):
   a cold isolate parses only the parts it uses. Keep the `main`, `build`, `no_bundle`, `find_additional_modules`,
   `base_dir` and `rules` lines of the example as they are.
+- The split build stamps Git `HEAD` even with uncommitted edits. Git archives carry their commit too.
+  For other source copies, set `CAMELRUN_COMMIT` to the full 40-character lowercase SHA at build time.
+  The production API config requires a commit. For a dry run without one, use
+  `SPLIT_DRY_RUN=1 wrangler deploy --dry-run` with the config. Never set this flag for an upload.
 - `wrangler deploy --dry-run -c <config> --outdir dist/<name>` builds a Worker without uploading it. For the API
   Worker it builds the container image too, so it needs Docker as well, unless you add `--containers-rollout=none`.
 
@@ -456,7 +460,7 @@ All in the example configs; you only change resource names.
 | `AI` | Workers AI | API | Web search | Cloudflare Web Search, and the `cloudflare/*` decision models (`env.AI.run`). Missing: `search_not_configured`, `decision_model_unavailable` |
 | `BROWSER` | Browser Run | API | Browser | The browser tools. Missing: `browser_not_configured` |
 | `IMAGES` | Cloudflare Images | API | Images | WebP and GIF to PNG for tool images and SVG. Missing: `image_conversion_unavailable` |
-| `CF_VERSION_METADATA` | Version metadata | API | Optional | `GET /v2/version` reports the Worker version id and its tag. Deploy with `wrangler deploy --tag <commit>` to report the commit. Missing: `/v2/version` reports `null`s |
+| `CF_VERSION_METADATA` | Version metadata | API | Optional | `GET /v2/version` reports the version id, upload time and tag (null without the binding). The commit comes from the bundle and survives secret changes. Unstamped builds fall back to a full commit tag or null. |
 | `SVG_RENDERER` | Service `camelrun-v2-svg-renderer` | API | SVG | Missing: `svg_renderer_unavailable` |
 | `ASSETS` | Static assets `console/dist` | ingress | Console | The console app, the ops dashboard and the onboarding documents (`/SKILL.md`, `/llms.txt`, `/llms-full.txt`) |
 | `V2` | Service, the API Worker | ingress, ops-mcp | Required | Everything the ingress forwards, and the ops reports and actions the ops-mcp Worker calls |

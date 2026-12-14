@@ -9,6 +9,7 @@
 import { getCloudflarePreset } from "@cloudflare/unenv-preset";
 import { build } from "esbuild";
 import { defineEnv } from "unenv";
+import { spawnSync } from "node:child_process";
 import { readFileSync, rmSync } from "node:fs";
 import { builtinModules } from "node:module";
 import { dirname, join } from "node:path";
@@ -16,6 +17,23 @@ import { fileURLToPath } from "node:url";
 
 const V2 = join(dirname(fileURLToPath(import.meta.url)), "..");
 const outdir = join(V2, "worker/.split");
+
+// V2-L39: a secret edit can drop the version tag. Stamp the code itself, including in git archives.
+function buildCommit() {
+  const archive = "$Format:%H$"; // .gitattributes export-subst
+  let sha = process.env.CAMELRUN_COMMIT?.trim() || (archive.startsWith("$") ? undefined : archive);
+  if (!sha) {
+    const git = spawnSync("git", ["rev-parse", "HEAD"], { cwd: V2, encoding: "utf8" });
+    if (git.status === 0) sha = git.stdout.trim();
+  }
+  if (sha && /^[0-9a-f]{40}$/.test(sha)) return JSON.stringify(sha);
+  // Wrangler runs the same command for deploy and --dry-run. Perf scripts can run on a plain source copy.
+  if (sha || (process.argv.includes("--require-commit") && process.env.SPLIT_DRY_RUN !== "1")) {
+    throw new Error("split-build: expected a full Git commit. Build from a checkout or set CAMELRUN_COMMIT to the 40-character SHA.");
+  }
+  return "undefined";
+}
+
 // Wrangler's own Node.js compatibility (its bundler applies the same preset for nodejs_compat): the npm packages it
 // replaces with unenv's shims (node-fetch, cross-fetch, whatwg-url, ...) are replaced here too. Node's own modules are
 // the runtime's at this compatibility date, so they stay imports.
@@ -55,7 +73,7 @@ export async function buildSplit({ entryPoints = { index: join(V2, "worker/src/i
     external: ["cloudflare:*", ...builtinModules.flatMap((m) => [m, `node:${m}`])],
     alias: npmShims,
     loader: { ".json": "json" },
-    define: { "process.env.NODE_ENV": '"production"' },
+    define: { "process.env.NODE_ENV": '"production"', __CAMELRUN_COMMIT__: buildCommit() },
     // Only deep health consumes the settings manifest in the deployed Worker. Keep the full
     // manifest (documentation, source references, deploy checks) in the Node tooling.
     plugins: [{

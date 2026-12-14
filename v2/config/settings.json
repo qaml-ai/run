@@ -371,7 +371,7 @@
       "feature": "version",
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#bindings",
-      "note": "Worker version metadata: /v2/version reports the version id and the deploy tag (the commit)"
+      "note": "Worker version id, upload time and tag for /v2/version. A commit tag is a fallback for unstamped builds."
     },
     {
       "name": "SVG_RENDERER",

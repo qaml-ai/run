@@ -368,7 +368,7 @@ jobs:
       - name: Deploy production Worker
         if: needs.plan.outputs.worker == 'true'
         working-directory: v2
-        # --tag records the commit on the Worker version; GET /v2/version reports it (public benchmarks record it).
+        # Keep the tag visible in Cloudflare. GET /v2/version reads the commit from the bundle.
         run: npx wrangler deploy -c worker/wrangler.production.jsonc --tag "$SHA"
 
       # Before the ingress: its OPS_MCP service binding needs this Worker, or /ops/mcp and /ops/scan-login/mcp answer

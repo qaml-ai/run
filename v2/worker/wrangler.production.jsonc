@@ -4,7 +4,7 @@
   // Built by scripts/split-build.mjs (run from v2/, as deploys and CI do) into separate ES modules: a cold isolate
   // parses only the modules it uses (v2/docs/COLD_BOOT.md). The source entry is src/index.ts.
   "main": ".split/index.js",
-  "build": { "command": "node scripts/split-build.mjs" },
+  "build": { "command": "node scripts/split-build.mjs --require-commit" },
   "no_bundle": true,
   "find_additional_modules": true,
   "base_dir": ".split",
@@ -64,7 +64,7 @@
   },
   "send_email": [{ "name": "EMAIL", "allowed_sender_addresses": ["no-reply@mail.camelai.com", "miguel@mail.camelai.com"] }],
   "images": { "binding": "IMAGES" },
-  // /v2/version reports this Worker version's id and its deploy tag (the commit; .github/workflows/deploy.yml sets it).
+  // /v2/version uses the version id, upload time and tag here. A full commit tag backs up the build stamp.
   "version_metadata": { "binding": "CF_VERSION_METADATA" },
   "browser": { "binding": "BROWSER" },
   // Workers AI: Cloudflare Web Search for `web_search`. Optional everywhere else (see docs/operations/self-host.md).
