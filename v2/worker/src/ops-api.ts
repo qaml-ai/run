@@ -98,6 +98,7 @@ import { durableTask, durableTaskId, isDurableTaskEngine, type DurableTaskStatus
 import { isStripePurchase, isStripeRefund, stripeFundingSummary } from "./stripe-ledger.ts";
 import { listSignupInvites, mintSignupInvite, revokeSignupInvite } from "./signup-guard.ts";
 import { OPS_ID_RE, registerOpsTranscriptRoutes } from "./ops-transcripts.ts";
+import { opsSearch } from "./ops-observability.ts";
 import { registerCustomerHealthRoutes } from "./customer-health.ts";
 import { registerRunFollowupRoutes } from "./run-followup-ops.ts";
 import { registerOpsTenantCredentialRoutes } from "./ops-tenant-credentials.ts";
@@ -2264,6 +2265,9 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
 
   // Audited, redacted transcript reads and run outcomes (`ops-transcripts.ts`).
   registerOpsTranscriptRoutes(app);
+  app.get("/v2/admin/ops/runs-search", c => opsSearch(c, "runs_search"));
+  app.get("/v2/admin/ops/failed-tool-calls", c => opsSearch(c, "failed_tool_calls"));
+  app.get("/v2/admin/ops/issues-search", c => opsSearch(c, "issues_search"));
   registerCustomerHealthRoutes(app);
   registerRunFollowupRoutes(app);
   registerOpsTenantCredentialRoutes(app);

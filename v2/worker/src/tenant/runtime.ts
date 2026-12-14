@@ -53,6 +53,22 @@ export function ensureMemberMirror(sql: SqlStorage): void {
     key_id TEXT, key_sealed TEXT, updated_at INTEGER NOT NULL)`);
 }
 
+// The console directory also records ops reads. It has its own schema (including team_members).
+export function ensureOpsAudit(sql: SqlStorage): void {
+  sql.exec(`
+      CREATE TABLE IF NOT EXISTS ops_audit (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        at INTEGER NOT NULL,
+        actor TEXT NOT NULL,
+        action TEXT NOT NULL,
+        field TEXT NOT NULL,
+        old_value TEXT,
+        new_value TEXT,
+        reason TEXT
+      );
+    `);
+}
+
 export function ensureSql(t: Tenant): void {
   if (t.schemaReady) return;
   t.ctx.storage.sql.exec(`
@@ -424,17 +440,8 @@ export function ensureSql(t: Tenant): void {
   ensureColumns(sql, "compat_timers", [["retry_at", "INTEGER"]]);
   ensureColumns(sql, "credit_ledger", [["cost_source", "TEXT"]]);
   adoptLegacyAutomationSchedules(t);
+  ensureOpsAudit(sql);
   sql.exec(`
-      CREATE TABLE IF NOT EXISTS ops_audit (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        at INTEGER NOT NULL,
-        actor TEXT NOT NULL,
-        action TEXT NOT NULL,
-        field TEXT NOT NULL,
-        old_value TEXT,
-        new_value TEXT,
-        reason TEXT
-      );
       CREATE TABLE IF NOT EXISTS funding_alerts (
         key TEXT PRIMARY KEY,
         last_at INTEGER NOT NULL
