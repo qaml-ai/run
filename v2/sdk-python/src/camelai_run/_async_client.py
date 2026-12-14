@@ -236,13 +236,21 @@ class AsyncSwarms:
         item_spend_limit_usd: Optional[float] = None,
         timeout_seconds: Optional[int] = None,
         branch: Optional[str] = None,
+        collect: Optional[Sequence[str]] = None,
+        collect_to: Optional[str] = None,
         fork: Optional[bool] = None,
         keep_agents: Optional[bool] = None,
         idempotency_key: Optional[str] = None,
         metadata: Optional[Mapping[str, Any]] = None,
         wait: Optional[bool] = None,
     ) -> Union[SwarmSummary, SwarmDetail]:
-        """``POST /v2/swarms``: start a durable fan-out across worker agents."""
+        """Start a durable swarm with ``POST /v2/swarms``.
+
+        Branch defaults to "new". Use "inherit" or "shared" for the source
+        branch, "none" to skip inheritance, or "refs/heads/sub/..." for a named branch.
+        ``collect`` copies matching paths to ``collect_to`` on the shared repo.
+        Items can override these with ``branch``, ``collect`` and ``collectTo``.
+        """
         body = b.swarm_create_body(
             items,
             target=target,
@@ -252,6 +260,8 @@ class AsyncSwarms:
             item_spend_limit_usd=item_spend_limit_usd,
             timeout_seconds=timeout_seconds,
             branch=branch,
+            collect=collect,
+            collect_to=collect_to,
             fork=fork,
             keep_agents=keep_agents,
             idempotency_key=idempotency_key,

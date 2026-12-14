@@ -102,6 +102,9 @@ export interface FanOutArgs {
   definition?: string;
   model?: string;
   repo?: SwarmRepoInput;
+  branch?: string;
+  collect?: string[];
+  collectTo?: string;
   concurrency?: number;
   budgetUsd?: number;
   itemBudgetUsd?: number;
@@ -207,6 +210,9 @@ export function fanOutSwarmInput(args: FanOutArgs): { input: SwarmCreateInput; b
     spendLimitUsd: budgetUsd,
     ...(args.itemBudgetUsd !== undefined ? { itemSpendLimitUsd: args.itemBudgetUsd } : {}),
     ...(args.repo !== undefined ? { repo: args.repo } : {}),
+    ...(args.branch !== undefined ? { branch: args.branch } : {}),
+    ...(args.collect !== undefined ? { collect: args.collect } : {}),
+    ...(args.collectTo !== undefined ? { collectTo: args.collectTo } : {}),
     ...(args.outputSchema ? { outputSchema: args.outputSchema } : {}),
     ...(args.timeoutSeconds !== undefined ? { timeoutSeconds: args.timeoutSeconds } : {}),
     ...(args.notify ? { notify: args.notify } : {}),

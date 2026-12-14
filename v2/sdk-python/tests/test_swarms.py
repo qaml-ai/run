@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from camelai_run import AsyncCamelRun, CamelRun, workflow_map_script
+from camelai_run import AsyncCamelRun, CamelRun, SwarmItemRecord, workflow_map_script
 from conftest import FakeAPI, json_response
 
 
@@ -34,7 +34,7 @@ SWARM_DONE = {
     "endedAt": 2000,
     "items": [
         {"index": 0, "status": "completed", "text": "r0", "output": {"v": 0}, "costUsd": 0.002},
-        {"index": 1, "status": "completed", "text": "r1", "output": {"v": 1}, "costUsd": 0.002},
+        {"index": 1, "status": "completed", "text": "r1", "collected": ["reports/a.txt"], "output": {"v": 1}, "costUsd": 0.002},
     ],
     "nextCursor": None,
 }
@@ -50,6 +50,8 @@ def test_sync_swarms_and_workflow_helpers(api: FakeAPI, client: CamelRun) -> Non
     created = client.swarms.create(
         ["first", {"input": {"n": 2}}],
         target={"definition": "worker"},
+        collect=["*.txt"],
+        collect_to="reports",
         concurrency=15,
         spend_limit_usd=2.0,
         item_spend_limit_usd=0.5,
@@ -60,6 +62,8 @@ def test_sync_swarms_and_workflow_helpers(api: FakeAPI, client: CamelRun) -> Non
     assert api.body(post_req) == {
         "target": {"definition": "worker"},
         "items": ["first", {"input": {"n": 2}}],
+        "collect": ["*.txt"],
+        "collectTo": "reports",
         "concurrency": 15,
         "spendLimitUsd": 2.0,
         "itemSpendLimitUsd": 0.5,
@@ -70,7 +74,8 @@ def test_sync_swarms_and_workflow_helpers(api: FakeAPI, client: CamelRun) -> Non
     assert settled["status"] == "completed"
     assert len(settled["items"]) == 2
 
-    item1 = client.swarms.get_item("swm_py1", 1)
+    item1: SwarmItemRecord = client.swarms.get_item("swm_py1", 1)
+    assert item1["collected"] == ["reports/a.txt"]
     assert item1["output"] == {"v": 1}
 
     listed = client.swarms.list(limit=10, status="completed")
@@ -82,9 +87,14 @@ def test_sync_swarms_and_workflow_helpers(api: FakeAPI, client: CamelRun) -> Non
     code = workflow_map_script(
         {"definition": "worker"},
         ["a", "b"],
+        collect=["**/*.txt"],
+        collect_to="",
         concurrency=10,
         spend_limit_usd=0.25,
     )
+    assert '"collect": ["**/*.txt"]' in code
+    assert '"collectTo": ""' in code
+    assert '"branch": "none"' in workflow_map_script({"definition": "worker"}, ["a"], branch="none")
     assert "wf.map(__items" in code
     assert '"concurrency": 10' in code
     assert '"spendLimitUsd": 0.25' in code
@@ -112,7 +122,9 @@ async def test_async_swarms_and_workflows(api: FakeAPI, aclient: AsyncCamelRun) 
     api.add("POST", "/v2/agents/agt_l/workflows", json_response({"workflowId": "wf_a1", "status": "completed", "result": "ok"}))
     api.add("GET", "/v2/agents/agt_l/workflows/wf_a1", json_response({"workflowId": "wf_a1", "status": "completed", "result": "ok"}))
 
-    created = await aclient.swarms.create(["a"], target={"definition": "worker"}, concurrency=5)
+    created = await aclient.swarms.create(["a"], target={"definition": "worker"}, concurrency=5, branch="none")
+    (req,) = api.calls("POST", "/v2/swarms")
+    assert api.body(req)["branch"] == "none"
     assert created["id"] == "swm_py1"
     settled = await aclient.swarms.wait("swm_py1", poll_interval=0.05)
     assert settled["status"] == "completed"

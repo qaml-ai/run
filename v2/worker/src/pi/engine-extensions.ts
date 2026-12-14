@@ -471,6 +471,30 @@ async function currentWebAccess(t: Engine, cfg: AgentConfig) {
   return webAccess(cfg, state, sendsInstructionsVerbatim(cfg));
 }
 
+export const RUN_WORKFLOW_PARAMETERS = obj(
+  {
+    code: str({ description: "JavaScript workflow body" }),
+    idempotencyKey: opt(str({ description: "Optional idempotency scope key" })),
+    wait: opt(bool({ description: "Wait for completion (default true) or false to run in the background" })),
+    name: opt(str({ description: "Optional workflow name (<= 128 chars)" })),
+    description: opt(str({ description: "Optional workflow description (<= 512 chars)" })),
+    phases: opt(
+      arr(
+        obj({
+          id: opt(str({ description: "Optional phase id" })),
+          name: str({ description: "Phase name" }),
+          description: opt(str({ description: "Optional phase description" })),
+        }),
+        { description: "Optional declared phases tracked by `wf.phase(nameOrId, fn)`" },
+      ),
+    ),
+    budgetUsd: opt(num({ description: "Optional workflow spend cap in USD" })),
+    timeoutSeconds: opt(num({ description: "Optional wall-clock timeout in seconds (up to 86400)" })),
+    maxChildren: opt(num({ description: "Optional maximum child runs started by this workflow" })),
+  },
+  { open: true },
+);
+
 export function buildCustomAndWebExtension(t: Engine, cfg: AgentConfig): Extension {
   const tools: ToolRegistration[] = [];
 
@@ -696,30 +720,8 @@ export function buildCustomAndWebExtension(t: Engine, cfg: AgentConfig): Extensi
     defineTool({
       name: "run_workflow",
       description:
-        "Execute a deterministic replay-cached workflow script with `wf.run`, `wf.map`, `wf.phase`, `wf.parallel`, `wf.agent`, `wf.bash`, `wf.commit`, `wf.sleep`, `wf.tool`, `wf.step`. Set `wait: false` to run in the background and receive a follow-up turn when it finishes.",
-      parameters: obj(
-        {
-          code: str({ description: "JavaScript workflow body" }),
-          idempotencyKey: opt(str({ description: "Optional idempotency scope key" })),
-          wait: opt(bool({ description: "Wait for completion (default true) or false to run in the background" })),
-          name: opt(str({ description: "Optional workflow name (<= 128 chars)" })),
-          description: opt(str({ description: "Optional workflow description (<= 512 chars)" })),
-          phases: opt(
-            arr(
-              obj({
-                id: opt(str({ description: "Optional phase id" })),
-                name: str({ description: "Phase name" }),
-                description: opt(str({ description: "Optional phase description" })),
-              }),
-              { description: "Optional declared phases tracked by `wf.phase(nameOrId, fn)`" },
-            ),
-          ),
-          budgetUsd: opt(num({ description: "Optional workflow spend cap in USD" })),
-          timeoutSeconds: opt(num({ description: "Optional wall-clock timeout in seconds (up to 86400)" })),
-          maxChildren: opt(num({ description: "Optional maximum child runs started by this workflow" })),
-        },
-        { open: true },
-      ),
+        "Execute a deterministic replay-cached workflow script with `wf.run`, `wf.map`, `wf.phase`, `wf.parallel`, `wf.agent`, `wf.bash`, `wf.commit`, `wf.sleep`, `wf.tool`, `wf.step`. Set `wait: false` to run in the background and receive a follow-up turn when it finishes. wf.run workers (including in wf.map) inherit the host repo on refs/heads/sub/<slug> at its committed head by default. Use branch: 'none' to opt out, or collect paths/globs with optional collectTo to copy files back by blob hash and return collected paths.",
+      parameters: RUN_WORKFLOW_PARAMETERS,
       async execute(args) {
         if (!host.runWorkflow) {
           throw new Error("Workflow execution is not configured on this agent");

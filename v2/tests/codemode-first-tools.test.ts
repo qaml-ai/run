@@ -1,3 +1,10 @@
+import type { Static } from "@earendil-works/pi-schema";
+import type { DELEGATE_PARAMETERS, SPAWN_AGENT_PARAMETERS, WAIT_AGENT_PARAMETERS } from "../worker/src/pi/extensions.ts";
+import type { MAP_AGENTS_PARAMETERS, RUN_AGENTS_PARAMETERS, GET_SWARM_RESULT_PARAMETERS } from "../worker/src/swarm/extension.ts";
+import type { RUN_WORKFLOW_PARAMETERS } from "../worker/src/pi/engine-extensions.ts";
+import type { SwarmDetail, SwarmItemRecord } from "../worker/src/swarm/types.ts";
+import type { WorkflowRecord } from "../worker/src/workflows.ts";
+import type { tools as GuestTypes } from "../worker/src/pi/codemode.d.ts";
 import { agentBindings } from "./helpers/agent-bindings.ts";
 import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
@@ -104,6 +111,24 @@ function assertStreamMatchesHistory(streamed: StreamEvent[], listed: StreamEvent
 
 // Compile the script-facing declarations without merging them into the Worker's native fetch.
 type Guest = typeof import("../worker/src/pi/codemode.d.ts");
+type Exact<A, B> = [A, keyof A] extends [B, keyof B] ? [B, keyof B] extends [A, keyof A] ? true : false : false;
+type Tools = Guest["tools"];
+type Contract<K extends keyof Tools, Input, Output> = [
+  Exact<Parameters<Tools[K]>, [Input]>,
+  Exact<ReturnType<Tools[K]>, Promise<Output>>,
+];
+const childContracts: [
+  Contract<"delegate", Static<typeof DELEGATE_PARAMETERS>, GuestTypes.JsonText<GuestTypes.DelegateResult>>,
+  Contract<"spawn_agent", Static<typeof SPAWN_AGENT_PARAMETERS>, GuestTypes.JsonText<GuestTypes.SpawnAgentResult>>,
+  Contract<"wait_agent", Static<typeof WAIT_AGENT_PARAMETERS>, GuestTypes.JsonText<GuestTypes.WaitAgentResult>>,
+  Contract<"map_agents", Static<typeof MAP_AGENTS_PARAMETERS>, GuestTypes.SwarmBatchResult>,
+  Contract<"run_agents", Static<typeof RUN_AGENTS_PARAMETERS>, GuestTypes.SwarmBatchResult>,
+  Contract<"get_swarm_result", Static<typeof GET_SWARM_RESULT_PARAMETERS>, SwarmItemRecord | SwarmDetail>,
+  Contract<"run_workflow", Static<typeof RUN_WORKFLOW_PARAMETERS>, WorkflowRecord>,
+] = [[true, true], [true, true], [true, true], [true, true], [true, true], [true, true], [true, true]];
+
+const childGuidance = /New workers inherit the host repo on refs\/heads\/sub\/<slug> by default .*branch: "none".*collect copies matches by blob hash.*collectTo/;
+
 async function saveBytes({ fetch, fs, tools }: Guest, url: string) {
   const response = await fetch(url);
   if (!response.ok) throw Error(String(response.status));
@@ -496,11 +521,13 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
     assert.deepEqual(toolNamesOf(modelBodies.at(-1)!), []);
     assert.doesNotMatch(systemTextOf(modelBodies.at(-1)!), /<codemode>/);
 
+    assert.doesNotMatch(systemTextOf(modelBodies.at(-1)!), childGuidance);
     const scripts = await putAgent("explicit-codemode", {
       model: "anthropic/claude-haiku-5-5", builtins: ["codemode"], history: { enabled: false },
     });
     assert.equal((await scripts.run("classify")).status, "completed");
     const scriptPrompt = systemTextOf(modelBodies.at(-1)!);
+    assert.doesNotMatch(scriptPrompt, childGuidance);
     assert.match(scriptPrompt, /<codemode>[\s\S]*camelrun\.decide[\s\S]*Default cloudflare\/clef-2[\s\S]*<\/codemode>/);
     assert.doesNotMatch(scriptPrompt, /<decisions>/);
 
@@ -559,6 +586,7 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
     assert.match(sys, /camelrun\.decide/);
     assert.match(sys, /Default cloudflare\/clef-2/);
     assert.match(sys, /<codemode>/);
+    assert.match(sys.match(/<codemode>[\s\S]*?<\/codemode>/)?.[0] ?? "", childGuidance);
     for (const ns of ["coding", "delegate", "history", "mcp", "repo"]) {
       assert.match(sys, new RegExp(`^## ${ns}$`, "m"), `missing ## ${ns} in <codemode>`);
     }

@@ -48,6 +48,19 @@ fan_out {
 - `wait: true` or `waitSeconds` (at most 45) waits for the swarm before returning; it keeps running either way.
 - Results are kept 30 days.
 
+## Collect files on a shared repository
+
+For `fan_out`, use a definition with a shared `repoId` and a key with `repo:read` and `repo:write`.
+Workers default to `branch: "new"` on separate `refs/heads/sub/<slug>` branches. You can name a ref under
+`refs/heads/sub/` or use `"inherit"` / `"shared"` to share the source branch. `branch: "none"` skips
+inheritance and conflicts with an explicit repository.
+
+Pass `collect: ["reports/*.csv"]` to copy matching files by blob hash to the repository's default branch.
+The destination is `collected/<child>/<path>` unless `collectTo` replaces the prefix. Existing files are
+never overwritten. Both `task_result` and `task_item` report destination paths in each item's `collected` list.
+Collection requires one lineage. Top-level `repo` forks per worker and rejects nonempty `collect` with
+`collect_cross_lineage_unsupported`.
+
 ## Following a task
 
 `task_status { taskId, cursor?, waitSeconds? }` long-polls up to `waitSeconds` (default 20, at most 45 s) and never

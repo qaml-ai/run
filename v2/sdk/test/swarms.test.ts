@@ -107,6 +107,7 @@ describe("@camelai/run swarms & workflow helpers", () => {
           agentKey: "swm_test1_i1",
           runId: "run_1",
           text: "full output 1",
+          collected: ["reports/a.txt"],
           output: { answer: 1 },
           summary: "full output 1",
           usage: null,
@@ -144,6 +145,8 @@ describe("@camelai/run swarms & workflow helpers", () => {
     const created = await client.swarms.create({
       target: { definition: "worker" },
       items: [{ prompt: "a", metadata: { row: 0 } }, { input: { n: 1 }, metadata: { row: 1 } }],
+      collect: ["*.txt"],
+      collectTo: "reports",
       concurrency: 10,
       spendLimitUsd: 5,
       itemSpendLimitUsd: 1,
@@ -158,6 +161,7 @@ describe("@camelai/run swarms & workflow helpers", () => {
     assert.equal(settled.nextCursor, "1");
 
     const item1 = await client.swarms.getItem("swm_test1", 1);
+    assert.deepEqual(item1.collected, ["reports/a.txt"]);
     assert.equal(item1.index, 1);
     assert.equal(item1.text, "full output 1");
 
@@ -168,6 +172,10 @@ describe("@camelai/run swarms & workflow helpers", () => {
     const cancelled = await client.swarms.cancel("swm_test1");
     assert.equal(cancelled.status, "cancelled");
 
+    assert.deepEqual((calls[0]!.body as { collect: string[] }).collect, ["*.txt"]);
+    assert.equal((calls[0]!.body as { collectTo: string }).collectTo, "reports");
+    await client.swarms.create({ target: { definition: "worker" }, items: ["a"], branch: "none" });
+    assert.equal((calls.at(-1)!.body as { branch: string }).branch, "none");
     assert.equal(calls[0]!.method, "POST");
     assert.equal((calls[0]!.body as { concurrency: number }).concurrency, 10);
   });
@@ -188,10 +196,16 @@ describe("@camelai/run swarms & workflow helpers", () => {
     const mapCode = workflowMapScript({
       target: { definition: "analyzer" },
       items: ["one", "two"],
+      collect: ["*.txt"],
+      collectTo: "reports",
       concurrency: 10,
       outputSchema: { type: "object", properties: { ok: { type: "boolean" } } },
       spendLimitUsd: 0.25,
     });
+    assert.ok(mapCode.includes('"collect":["*.txt"]'));
+    assert.ok(mapCode.includes('"collectTo":"reports"'));
+    const detached = workflowMapScript({ target: { definition: "worker" }, items: ["a"], branch: "none" });
+    assert.ok(detached.includes('"branch":"none"'));
     assert.ok(mapCode.includes("wf.map(__items"));
     assert.ok(mapCode.includes("\"concurrency\":10"));
     assert.ok(mapCode.includes("\"spendLimitUsd\":0.25"));

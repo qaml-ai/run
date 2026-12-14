@@ -41,7 +41,7 @@ export function normalizeChildBranchRef(
     throw new ApiError(
       400,
       "invalid_request",
-      `Invalid child branch '${requested}': explicit child branches must stay under ${CHILD_BRANCH_PREFIX} (or use 'new' / 'shared')`,
+      `Invalid child branch '${requested}': explicit child branches must stay under ${CHILD_BRANCH_PREFIX} (or use 'new' / 'shared' / 'none')`,
     );
   } else {
     tail = trimmed;
@@ -95,6 +95,7 @@ export interface ProvisionChildWorkspaceOptions {
    * Branch policy on the parent's repository:
    * - omitted: uses `parent.defaultBranch ?? "new"`.
    * - `"new"`: create a lightweight branch `refs/heads/sub/<slug>` at the parent's head commit.
+   * - `"none"`: start without a repository, even when the parent has one.
    * - `"shared"`: explicit opt-out sharing the parent's branch directly (subject to single-holder ref leases).
    * - explicit branch name (e.g. `"worker-1"` or `"refs/heads/sub/worker-1"`): create if missing under `refs/heads/sub/`.
    */
@@ -134,14 +135,17 @@ export async function provisionChildWorkspace(
   opts: ProvisionChildWorkspaceOptions,
 ): Promise<ProvisionChildWorkspaceResult> {
   const { env, tenantId, tenantStub, parent, childKey, handleId, existingChild, forkRepo, branch } = opts;
+  const requestedBranch = branch?.trim();
+  if (requestedBranch === "none") {
+    if (forkRepo) throw new ApiError(400, "invalid_request", 'Cannot combine `branch: "none"` with `forkRepo: true`');
+    return { repoId: null, lineage: null, branch: "refs/heads/main" };
+  }
   const parentRepoId = parent.repoId;
   let parentLineage = parent.lineage;
   if (parentRepoId && !parentLineage) {
     const repo = await tenantStub.getRepo(parentRepoId);
     parentLineage = repo.lineage;
   }
-
-  const requestedBranch = branch?.trim();
 
   // Preserve an existing child's forked repo on re-delegation / workflow resume instead of duplicating forks.
   if (existingChild && forkRepo && existingChild.repoId && existingChild.repoId !== parentRepoId) {

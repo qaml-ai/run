@@ -26,6 +26,9 @@ import { normalizeTaskNotify } from "../lib/task-notify.ts";
 import { inTransaction, queueWorkflowOutbox } from "../lib/workflow-notify.ts";
 import { armDeliveryAlarmAndDrain } from "../agent/delivery.ts";
 import { ApiError, type AgentConfig, type AuthContext, type RunRecord } from "../types.ts";
+import {
+  assertCollectBranch, collectChildFiles, deleteCollectedChildBranch, normalizeCollectOptions, sanitizeCollectChildSlug,
+} from "../lib/child-collect.ts";
 import { apiError } from "../lib/error-codes.ts";
 import { assertWorkflowModelAvailable, createWorkflowModelLookup } from "../lib/workflow-models.ts";
 import { concreteModelId, parsePiModelRef } from "../model-ids.ts";
@@ -331,6 +334,7 @@ function parseWorkflowRunOptions(raw: Record<string, unknown> | undefined): Swar
     ...(spendLimitUsd !== undefined ? { spendLimitUsd } : {}),
     ...(raw.timeoutSeconds !== undefined ? { timeoutSeconds: Number(raw.timeoutSeconds) } : {}),
     ...(typeof raw.branch === "string" && raw.branch.trim() ? { branch: raw.branch.trim() as SwarmBranchMode } : {}),
+    ...normalizeCollectOptions(raw.collect, raw.collectTo),
     ...(raw.fork === true ? { fork: true } : {}),
     ...(raw.forkRepo === true ? { forkRepo: true } : {}),
     ...(typeof raw.keepAgent === "boolean" ? { keepAgent: raw.keepAgent } : {}),
@@ -456,6 +460,10 @@ function resolveWorkflowTarget(
 function isNonRetryableChildError(err: unknown): boolean {
   if (!(err instanceof ApiError)) return false;
   return (
+    err.code === "collect_cross_lineage_unsupported" ||
+    err.code === "collect_no_host_repo" ||
+    err.code === "collect_path_conflict" ||
+    err.code === "workspace_read_only" ||
     err.code === "workflow_target_forbidden" ||
     err.code === "workflow_child_limit_exceeded" ||
     err.code === "workflow_budget_exceeded" ||
@@ -734,7 +742,10 @@ export function createWorkflowExecutionController(
       : [],
   );
   const definitionCache = new Map<string, { slug: string; config: Partial<SwarmWorkerConfig> } | null>();
-  const projectedParent = projectParentConfig({ ...cfg, keyScope: decisionKeyScope ?? cfg.keyScope });
+  const currentProjectedParent = () => {
+    const live = t.readConfigOrNull?.() ?? cfg;
+    return projectParentConfig({ ...live, keyScope: decisionKeyScope ?? live.keyScope });
+  };
   const perModel: Record<string, WorkflowPerModelUsage> = {};
   if (restored?.perModel && typeof restored.perModel === "object" && !Array.isArray(restored.perModel)) {
     for (const [m, u] of Object.entries(restored.perModel)) {
@@ -893,7 +904,11 @@ export function createWorkflowExecutionController(
 
   const modelLookup = createWorkflowModelLookup(t.env, cfg.tenantId);
 
-  const pendingCleanups = new Map<string, { agentId: string; agentKey: string }>();
+  const pendingCleanups = new Map<string, {
+    agentId: string;
+    agentKey: string;
+    collectedBranch?: Parameters<typeof deleteCollectedChildBranch>[0];
+  }>();
 
   const throwRunaway = (): never => {
     throw new ApiError(
@@ -909,8 +924,10 @@ export function createWorkflowExecutionController(
     }
   };
   const dropEphemeral = async (key: string, agentId: string, agentKey: string) => {
+    const branch = pendingCleanups.get(key)?.collectedBranch;
     pendingCleanups.delete(key);
     await cleanupEphemeralAgent(t.env, cfg.tenantId, agentId, agentKey);
+    if (branch) await deleteCollectedChildBranch(branch);
   };
   const bumpChildCount = () => {
     if (++childrenStarted > maxChildren) {
@@ -928,7 +945,7 @@ export function createWorkflowExecutionController(
       parentContext: {
         parentAgentId: cfg.id,
         parentKey: cfg.key,
-        parentConfig: projectedParent,
+        parentConfig: currentProjectedParent(),
         forbidSelfTarget: insideActiveRun,
       },
       signal: abortController.signal,
@@ -1031,10 +1048,8 @@ export function createWorkflowExecutionController(
 
   const flushPendingCleanups = async (): Promise<void> => {
     if (pendingCleanups.size === 0) return;
-    const leftovers = [...pendingCleanups.values()];
-    pendingCleanups.clear();
     await Promise.allSettled(
-      leftovers.map((c) => cleanupEphemeralAgent(t.env, cfg.tenantId, c.agentId, c.agentKey)),
+      [...pendingCleanups].map(([key, c]) => dropEphemeral(key, c.agentId, c.agentKey)),
     );
   };
 
@@ -1424,6 +1439,19 @@ export function createWorkflowExecutionController(
         }
 
         const normTarget = normalizeSwarmTarget(resolved.target);
+        const targetConfig = normTarget.kind === "config" ? normTarget.config
+          : normTarget.kind === "definition" ? normTarget.overrides : undefined;
+        const definition = normTarget.kind === "definition" ? (await loadDef(normTarget.definition))?.config : undefined;
+        const branch = opts.branch ?? targetConfig?.branch ?? definition?.branch;
+        assertCollectBranch(branch?.trim(), Boolean(opts.fork || opts.forkRepo), opts.collect);
+        if (opts.collect?.length) {
+          const liveHost = t.readConfigOrNull?.() ?? cfg;
+          if (!liveHost.repoId) throw apiError("collect_no_host_repo", "Cannot collect files: workflow host agent has no repository");
+          const repoId = targetConfig?.repoId !== undefined ? targetConfig.repoId : definition?.repoId;
+          if (repoId !== undefined && repoId !== liveHost.repoId) {
+            throw apiError("collect_cross_lineage_unsupported", "Cannot collect files from a target outside the workflow host repository");
+          }
+        }
         const cachedDefaultModel = await modelLookup.getDefaultModel();
         const concreteModelFor = (rawModel: string | undefined | null): string =>
           requestsDefaultModel(rawModel)
@@ -1537,6 +1565,25 @@ export function createWorkflowExecutionController(
             lastResult = res;
             persistDurableState();
 
+            let collectedBranch: Parameters<typeof deleteCollectedChildBranch>[0] | undefined;
+            if (res.status === "completed" && opts.collect?.length) {
+              const host = t.readConfigOrNull?.() ?? cfg;
+              const childBranch = res.branch || host.branch;
+              ({ collected: res.collected } = await collectChildFiles({
+                env: t.env, tenantId: cfg.tenantId,
+                host: { agentId: host.id, repoId: host.repoId, lineage: host.lineage, branch: host.branch, workspace: host.workspace },
+                child: { agentId: res.agentId, repoId: res.repoId, lineage: res.lineage ?? null, branch: childBranch, commitPending: res.commitPending },
+                patterns: opts.collect, collectTo: opts.collectTo,
+                defaultSubdir: sanitizeCollectChildSlug(opts.key || res.agentKey, res.agentKey),
+                signal: abortController.signal,
+              }));
+              collectedBranch = {
+                env: t.env, tenantId: cfg.tenantId, lineage: res.lineage ?? host.lineage,
+                childBranch, hostBranch: host.branch, childAgentId: res.agentId,
+              };
+            }
+            if (opts.collect !== undefined && res.collected === undefined) res.collected = [];
+            const collection = res.collected !== undefined ? { collected: res.collected } : {};
             if (keepAgent) {
               if (attempt === 0) keptChildrenCount++;
               recordWorkflowChildRow({
@@ -1544,7 +1591,7 @@ export function createWorkflowExecutionController(
                 childAgentId: res.agentId,
                 childAgentKey: res.agentKey,
                 status: res.status === "completed" ? "completed" : "failed",
-                result: res.status === "completed" ? { text: res.text, output: res.output, branch: res.branch } : res.error,
+                result: res.status === "completed" ? { text: res.text, output: res.output, branch: res.branch, ...collection } : res.error,
               });
             }
 
@@ -1557,6 +1604,7 @@ export function createWorkflowExecutionController(
               status: res.status,
               costUsd: res.costUsd,
               branch: res.branch ?? null,
+              ...collection,
               error: res.error ?? null,
               attempt,
               retained: keepAgent,
@@ -1582,13 +1630,15 @@ export function createWorkflowExecutionController(
               usage: res.usage,
               costUsd: res.costUsd,
               branch: res.branch,
+              repoId: res.repoId,
+              ...collection,
               filesChanged: res.filesChanged,
               error: res.error,
             };
 
             if (res.status === "completed") {
               if (res.ephemeral && !keepAgent) {
-                pendingCleanups.set(req.stepKey, { agentId: res.agentId, agentKey: res.agentKey });
+                pendingCleanups.set(req.stepKey, { agentId: res.agentId, agentKey: res.agentKey, collectedBranch });
               }
               return runOut;
             }

@@ -932,7 +932,7 @@ export interface WorkflowRunResult<TResult = unknown> {
 
 // ---- Swarms / Fan-out Batches ----
 
-export type SwarmBranchMode = "new" | "inherit" | (string & {});
+export type SwarmBranchMode = "new" | "inherit" | "shared" | "none" | (string & {});
 
 export interface SwarmWorkerConfig {
   model?: string;
@@ -970,6 +970,8 @@ export interface SwarmItemInput {
   spendLimitUsd?: number;
   timeoutSeconds?: number;
   branch?: SwarmBranchMode;
+  collect?: string[];
+  collectTo?: string;
   fork?: boolean;
   forkRepo?: boolean;
   keepAgent?: boolean;
@@ -1025,6 +1027,8 @@ export interface SwarmCreateInput {
   itemSpendLimitUsd?: number;
   timeoutSeconds?: number;
   branch?: SwarmBranchMode;
+  collect?: string[];
+  collectTo?: string;
   fork?: boolean;
   forkRepo?: boolean;
   keepAgents?: boolean;
@@ -1071,6 +1075,7 @@ export interface SwarmItemRecord<TOutput = unknown> {
   usage: RunUsage | null;
   costUsd: number;
   branch: string | null;
+  collected?: string[];
   repoId?: string | null;
   forkCommit?: string | null;
   headCommit?: string | null;
