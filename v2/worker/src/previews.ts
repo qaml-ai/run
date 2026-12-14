@@ -121,6 +121,7 @@ export async function previewRequest(
     )
       return result(403);
     const issued = await ledger.issue(source);
+    if (issued === "stopped") return result(503);
     return issued ? result(201, issued) : result(409);
   }
 
@@ -149,8 +150,11 @@ export async function previewRequest(
   if (pathname === "/v2/previews/browser" && post) {
     if (request.headers.get("origin") !== origin || request.headers.get("x-agent-runtime-console") !== "1")
       return result(403);
-    const { ticket, prompt, id, requestId, model, turnstileToken } = await read(request);
-    if (model !== undefined || (requestId !== undefined && !identifier(requestId))) return result(400);
+    const body = await read(request);
+    if (Object.keys(body).some((k) => !["ticket", "prompt", "id", "requestId", "turnstileToken"].includes(k)))
+      return result(400);
+    const { ticket, prompt, id, requestId, turnstileToken } = body;
+    if (requestId !== undefined && !identifier(requestId)) return result(400);
     if (identifier(ticket)) {
       const bucket = await humanGate(env, request, secret, "preview_activate", turnstileToken);
       if (bucket instanceof Response) return bucket;
@@ -195,6 +199,7 @@ export async function previewRequest(
       return result(400);
     prompt = block.text;
   }
+  if (request.headers.has("x-api-key") && request.headers.has("authorization")) return result(401);
   const reply = await ledger.events(
     session[1],
     await sha256Hex(request.headers.get("x-api-key") ?? request.headers.get("authorization")?.slice(7) ?? ""),

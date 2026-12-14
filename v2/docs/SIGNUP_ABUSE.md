@@ -142,6 +142,10 @@ authorizes a turn. No Turnstile configuration, WAF rule or production binding wa
 
 ### Optional WAF rollout after approval
 
+See the [launch checklist](../../docs/operations/claimable-preview-launch.md) and
+[disabled rule fragments](../../docs/operations/preview-rate-limits.example.json) for the proposed exact
+host, methods, paths and thresholds. No deployment consumes these examples.
+
 1. In staging, scope observations to the approved hostname and exact POST paths above. Use Security
    Analytics or log-only rules where available. Exclude OAuth, account signup, console navigation and SDK
    requests. Browser history and follow-up reads also POST to the browser path, so measure their normal

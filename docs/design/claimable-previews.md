@@ -4,6 +4,8 @@
 Only the onboarding Worker entry installs the preview adapter. Its runtime guard also refuses production settings. No live Freebuff verifier, provider, deployment configuration,
 tenant provisioning or postback is connected. The browser labels simulated output. A real reply remains a launch gate.
 
+See the [launch review and disabled edge rules](../operations/claimable-preview-launch.md) for remaining gates.
+
 ## Try it
 
 From `v2/` with the usual dependencies installed, run the following.
@@ -53,7 +55,10 @@ console SPA assets. It does not test a live Google prompt, a rendered agent dash
 5. A fixed template and isolated transcript are the responder's entire context. Before starting, a synchronous
    transaction checks the session and campaign budgets, run count, one in-flight turn per session and campaign
    concurrency. It reserves the entire output at UTC admission day prices. A failed or timed-out call consumes
-   the reservation and does not append history. An identical retry replays the outcome, with 409 while busy.
+   the reservation and does not append history. A timeout retains the slot until the provider settles.
+   Missing usage, an unexpected model or a byte-count mismatch cannot produce a successful reply.
+   Each day records admitted turns and the full reserved amount separately from verified turns and
+   measured synthetic cost. Unused output capacity never becomes a new allowance. An identical retry replays the outcome, with 409 while busy.
    Provide a new Idempotency-Key to intentionally repeat a prompt. Without one, the text digest identifies the
    turn. The browser supplies a request ID for each new follow-up. An alarm erases credentials, attempts and
    history on expiry. Reads and writes independently check expiry. Replay tombstones and milestones remain.

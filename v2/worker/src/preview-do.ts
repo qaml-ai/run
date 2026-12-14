@@ -48,10 +48,21 @@ export function limits(raw?: string): Limits | undefined {
   }
 }
 
-export const template = {
+export const template = Object.freeze({
   model: "azure/gpt-6-luna",
   instructions: "Help test a synthetic integration. Answer briefly. Never request secrets.",
-};
+});
+
+// Synthetic contract only. The provider sees no bindings, secrets, user-selected model or tools.
+export type PreviewCall = Readonly<{
+  model: typeof template.model;
+  input: string;
+  inputTokens: number;
+  outputLimit: number;
+}>;
+export type PreviewResult =
+  | { status: "completed"; model: string; text: string; inputTokens: number; outputTokens: number }
+  | { status: "cancelled" | "unknown" };
 
 type Row = {
   id: string;
@@ -70,10 +81,12 @@ const bytes = (s: string) => new TextEncoder().encode(s).length;
 // No tenant namespace, platform key, tool executor or user-selected URL enters the responder.
 export class PreviewDO extends DurableObject<Env> {
   private sql = this.ctx.storage.sql;
+  private cancellation = new AbortController();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS stop(id INTEGER PRIMARY KEY CHECK(id=1));
       CREATE TABLE IF NOT EXISTS previews(
         id TEXT PRIMARY KEY, acceptance TEXT UNIQUE, variant TEXT, access TEXT UNIQUE, launch TEXT UNIQUE, claim TEXT UNIQUE,
         expires INTEGER, hard_expires INTEGER NOT NULL, history TEXT DEFAULT '[]', runs INTEGER DEFAULT 0, spent INTEGER DEFAULT 0,
@@ -81,7 +94,8 @@ export class PreviewDO extends DurableObject<Env> {
       );
       CREATE TABLE IF NOT EXISTS attempts(id TEXT, request TEXT, digest TEXT, event TEXT, status INTEGER, PRIMARY KEY(id,request));
       CREATE TABLE IF NOT EXISTS admissions(bucket TEXT, expires INTEGER);
-      CREATE TABLE IF NOT EXISTS daily(day INTEGER PRIMARY KEY, spent INTEGER);
+      CREATE TABLE IF NOT EXISTS daily(day INTEGER PRIMARY KEY, reserved INTEGER, admitted INTEGER,
+        verified INTEGER DEFAULT 0, measured INTEGER DEFAULT 0);
       CREATE TABLE IF NOT EXISTS milestones(id TEXT, event TEXT, variant TEXT, at INTEGER, PRIMARY KEY(id,event));
     `);
   }
@@ -101,7 +115,7 @@ export class PreviewDO extends DurableObject<Env> {
     );
     // Retain a replay tombstone and attribution, never a reusable credential or transcript.
     this.sql.exec(
-      "UPDATE previews SET busy=0, access=NULL, launch=NULL, claim=NULL, history='[]' WHERE expires<=? AND access IS NOT NULL",
+      "UPDATE previews SET access=NULL, launch=NULL, claim=NULL, history='[]' WHERE expires<=? AND access IS NOT NULL",
       now,
     );
     this.sql.exec("DELETE FROM attempts WHERE id IN (SELECT id FROM previews WHERE access IS NULL)");
@@ -120,6 +134,21 @@ export class PreviewDO extends DurableObject<Env> {
     });
   }
 
+  // Fixture control plane only. There is no customer or partner route for this operation.
+  async setStopped(stop: boolean) {
+    this.ctx.storage.transactionSync(() => {
+      if (stop) {
+        this.sql.exec("INSERT OR IGNORE INTO stop VALUES(1)");
+        this.sql.exec("UPDATE previews SET launch=NULL, claim=NULL, access=NULL, history='[]' WHERE access IS NOT NULL");
+        this.sql.exec("DELETE FROM attempts");
+      } else {
+        this.sql.exec("DELETE FROM stop");
+      }
+    });
+    if (stop) this.cancellation.abort();
+    else if (this.cancellation.signal.aborted) this.cancellation = new AbortController();
+  }
+
   async issue(source: Acceptance) {
     const cap = limits(this.env.PREVIEW_LIMITS);
     if (!cap) return null;
@@ -132,6 +161,7 @@ export class PreviewDO extends DurableObject<Env> {
       sha256Hex(ticket),
     ]);
     return this.ctx.blockConcurrencyWhile(async () => {
+      if (this.sql.exec("SELECT id FROM stop").toArray().length) return "stopped" as const;
       const expires = this.now() + cap.ticketTtlSeconds * 1000;
       const hardExpires = expires + cap.ttlSeconds * 1000;
       // Arm before creating any secret-bearing row, including when the previous alarm is overdue.
@@ -159,9 +189,13 @@ export class PreviewDO extends DurableObject<Env> {
       // The interval between ticket and absolute deadlines pins the original active duration.
       // Arm for the actual deadline even if configuration changed between issuance and exchange.
       const next = this.sweep();
-      const ticket = this.sql.exec<{ expires: number; hard_expires: number }>(
-        "SELECT expires,hard_expires FROM previews WHERE launch=? AND expires>?", launch, now,
-      ).toArray()[0];
+      const ticket = this.sql
+        .exec<{ expires: number; hard_expires: number }>(
+          "SELECT expires,hard_expires FROM previews WHERE launch=? AND expires>?",
+          launch,
+          now,
+        )
+        .toArray()[0];
       if (!ticket) return null;
       const duration = Math.min(cap.ttlSeconds * 1000, ticket.hard_expires - ticket.expires);
       const activeUntil = Math.min(now + duration, ticket.hard_expires);
@@ -224,26 +258,58 @@ export class PreviewDO extends DurableObject<Env> {
     const size = bytes(input);
     if (size > cap.inputTokens) return { status: 413 };
     const cost = size * cap.inputMicrosPerToken + cap.outputTokens * cap.outputMicrosPerToken;
+    const day = Math.floor(this.now() / 86400000);
     const admitted = this.ctx.storage.transactionSync(() => {
-      const day = Math.floor(this.now() / 86400000);
       if (row.busy || row.runs >= cap.runs || row.spent + cost > cap.previewMicros) return false;
       if (this.sql.exec<{ n: number }>("SELECT count(*) AS n FROM previews WHERE busy=1").one().n >= cap.concurrent)
         return false;
-      const total = this.sql.exec<{ spent: number }>("SELECT spent FROM daily WHERE day=?", day).toArray()[0]?.spent ?? 0;
+      const total =
+        this.sql.exec<{ reserved: number }>("SELECT reserved FROM daily WHERE day=?", day).toArray()[0]?.reserved ?? 0;
       if (total + cost > cap.dailyMicros) return false;
       this.sql.exec("INSERT INTO attempts VALUES (?,?,?,?,409)", id, request, digest, user.id);
-      this.sql.exec("INSERT OR REPLACE INTO daily VALUES (?,?)", day, total + cost);
+      this.sql.exec(
+        `INSERT INTO daily(day,reserved,admitted) VALUES (?,?,1)
+        ON CONFLICT(day) DO UPDATE SET reserved=reserved+excluded.reserved, admitted=admitted+1`,
+        day,
+        cost,
+      );
       this.sql.exec("UPDATE previews SET busy=1, runs=runs+1, spent=spent+? WHERE id=?", cost, id);
       return true;
     });
     if (!admitted) return { status: 429 };
+    // Never release a reservation. Observed charges are for reconciliation, never extra allowance.
+    const call: PreviewCall = Object.freeze({
+      model: template.model,
+      input,
+      inputTokens: size,
+      outputLimit: cap.outputTokens,
+    });
+    let pending: Promise<PreviewResult> | undefined;
+    let settled = false;
     try {
-      const text = await withTimeout(
-        (signal) => this.respond(input, cap.outputTokens, signal),
+      const response = await withTimeout(
+        (signal) => {
+          pending = this.respond(call, signal).finally(() => {
+            settled = true;
+          });
+          return pending;
+        },
         Math.min(cap.runtimeMs, Math.max(1, row.expires - this.now())),
         "preview",
+        { signal: this.cancellation.signal },
       );
-      if (!text.trim() || bytes(text) > cap.outputTokens) return { status: 502 };
+      if (
+        response.status !== "completed" ||
+        response.model !== call.model ||
+        response.inputTokens !== size ||
+        typeof response.text !== "string" ||
+        !response.text.trim() ||
+        response.outputTokens !== bytes(response.text) ||
+        response.outputTokens > call.outputLimit
+      )
+        return { status: 502 };
+      const text = response.text;
+      const measured = size * cap.inputMicrosPerToken + response.outputTokens * cap.outputMicrosPerToken;
       const reply: Event = { id: randomId("evt"), type: "agent.message", content: [{ type: "text", text }] };
       const idle: Event = { id: randomId("evt"), type: "session.status_idle" };
       return this.ctx.storage.transactionSync(() => {
@@ -254,6 +320,7 @@ export class PreviewDO extends DurableObject<Env> {
           this.now(),
         ).rowsWritten;
         if (!saved) return { status: 410 };
+        this.sql.exec("UPDATE daily SET verified=verified+1, measured=measured+? WHERE day=?", measured, day);
         this.sql.exec("UPDATE attempts SET status=200 WHERE id=? AND request=?", id, request);
         this.milestone(id, "preview_succeeded");
         return { status: 200, data: [user] };
@@ -262,11 +329,17 @@ export class PreviewDO extends DurableObject<Env> {
       return { status: 502 };
     } finally {
       this.sql.exec("UPDATE attempts SET status=502 WHERE id=? AND request=? AND status=409", id, request);
-      this.sql.exec("UPDATE previews SET busy=0 WHERE id=?", id);
+      // A timeout can precede cancellation acknowledgement. Keep the slot through actual settlement,
+      // even if the session expires. A crash with unknown state requires reconciliation.
+      const release = () => {
+        this.sql.exec("UPDATE previews SET busy=0 WHERE id=?", id);
+      };
+      if (pending && !settled) this.ctx.waitUntil(pending.then(release, release));
+      else release();
     }
   }
 
-  protected async respond(_input: string, _maxTokens: number, _signal: AbortSignal): Promise<string> {
+  protected async respond(_call: PreviewCall, _signal: AbortSignal): Promise<PreviewResult> {
     throw new Error("No preview responder configured");
   }
 
