@@ -79,7 +79,7 @@ function wrangler(dir: string, wargs: string[], logName: string): string {
   const res = spawnSync(join(dir, "node_modules/.bin/wrangler"), wargs, {
     cwd: dir,
     encoding: "utf8",
-    env: { ...process.env, XDG_CONFIG_HOME: "/tmp/xdg", WRANGLER_LOG_PATH: ".wrangler/logs", NO_COLOR: "1", FORCE_COLOR: "0" },
+    env: { ...process.env, XDG_CONFIG_HOME: "/tmp/xdg", WRANGLER_LOG_PATH: ".wrangler/logs", NO_COLOR: "1", FORCE_COLOR: "0", SPLIT_DRY_RUN: "1" },
     maxBuffer: 64 * 1024 * 1024,
   });
   const log = `${res.stdout ?? ""}${res.stderr ?? ""}`;

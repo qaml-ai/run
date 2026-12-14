@@ -163,6 +163,9 @@ jobs:
           npm run build:self-host
           XDG_CONFIG_HOME=/tmp/xdg WRANGLER_LOG_PATH=.wrangler/logs \
             npx wrangler deploy --dry-run -c worker/wrangler.production.jsonc --outdir dist/worker-prod
+          # The production bundle must identify itself even without a Cloudflare version tag.
+          build_sha=$(git rev-parse HEAD)
+          grep -rFq --include='*.js' "$build_sha" dist/worker-prod
           # The camelfs and tenant scripts and every Durable Object transfer step's config Wrangler must accept
           # (docs/operations/do-script-split-runbook.md, docs/operations/tenant-do-split-runbook.md); f3 and f4 are the committed configs.
           XDG_CONFIG_HOME=/tmp/xdg WRANGLER_LOG_PATH=.wrangler/logs \
