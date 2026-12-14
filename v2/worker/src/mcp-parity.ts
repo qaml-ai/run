@@ -155,7 +155,13 @@ export const MCP_ROUTE_PARITY: Record<string, RouteParityEntry> = {
   "DELETE /v2/swarms/:swarmId": "swarms_write/delete",
   "POST /v2/cancel-all": "cancel_all",
 
-  // ---- Evals (9 mapped; 1 allowlisted delete) ----
+  // ---- Evals (15 mapped; 1 allowlisted delete) ----
+  "POST /v2/evals/suggestions": "eval_suggestions/generate",
+  "GET /v2/evals/suggestions": "eval_suggestions/list",
+  "GET /v2/evals/suggestions/:id": "eval_suggestions/get",
+  "PUT /v2/evals/suggestions/:id": "eval_suggestions/edit",
+  "POST /v2/evals/suggestions/:id/dismiss": "eval_suggestions/dismiss",
+  "POST /v2/evals/suggestions/:id/accept": "eval_suggestions/accept",
   "PUT /v2/evals/sets/:slug": "eval_set_upsert",
   "GET /v2/evals/sets": "eval_set_get",
   "GET /v2/evals/sets/:slug": "eval_set_get",
@@ -676,6 +682,13 @@ export const CONSOLE_ACTION_PARITY: Record<string, ConsoleParityEntry> = {
   "GET /v2/definitions/:slug": "GET /v2/definitions/:slug",
   "PUT /v2/definitions/:slug": "PUT /v2/definitions/:slug",
   "DELETE /v2/definitions/:slug": "DELETE /v2/definitions/:slug",
+  "GET /v2/evals/sets": "GET /v2/evals/sets",
+  "POST /v2/evals/suggestions": "POST /v2/evals/suggestions",
+  "GET /v2/evals/suggestions": "GET /v2/evals/suggestions",
+  "GET /v2/evals/suggestions/:id": "GET /v2/evals/suggestions/:id",
+  "PUT /v2/evals/suggestions/:id": "PUT /v2/evals/suggestions/:id",
+  "POST /v2/evals/suggestions/:id/dismiss": "POST /v2/evals/suggestions/:id/dismiss",
+  "POST /v2/evals/suggestions/:id/accept": "POST /v2/evals/suggestions/:id/accept",
   "GET /v2/repos": "GET /v2/repos",
   "POST /v2/repos": "POST /v2/repos",
   "GET /v2/repos/:repoId": "GET /v2/repos/:repoId",

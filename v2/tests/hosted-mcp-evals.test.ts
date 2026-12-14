@@ -448,7 +448,7 @@ describe("Evals over Hosted MCP (/v2/mcp)", () => {
     ],
   };
 
-  it("lists all 7 eval tools with object schemas, annotations, instructions, and read_docs", async () => {
+  it("lists all 8 eval tools with object schemas, annotations, instructions, and read_docs", async () => {
     const init = await rpc("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "t", version: "1" } });
     assert.match(String(init.result?.instructions ?? ""), /eval_set_upsert.*eval_run_start/);
 
@@ -456,6 +456,7 @@ describe("Evals over Hosted MCP (/v2/mcp)", () => {
     const tools = list.result.tools as Array<{ name: string; inputSchema: Record<string, any>; annotations?: Record<string, unknown> }>;
     const byName = new Map(tools.map((t) => [t.name, t]));
     const expected = [
+      "eval_suggestions",
       "eval_set_upsert",
       "eval_set_get",
       "eval_run_start",
@@ -474,6 +475,8 @@ describe("Evals over Hosted MCP (/v2/mcp)", () => {
     assert.deepEqual(byName.get("eval_run_get")!.inputSchema.required, ["id"]);
     assert.deepEqual(byName.get("eval_run_cancel")!.inputSchema.required, ["id"]);
     assert.deepEqual(byName.get("eval_compare")!.inputSchema.required, ["runs"]);
+    assert.deepEqual(byName.get("eval_suggestions")!.inputSchema.required, ["action"]);
+    assert.equal(byName.get("eval_suggestions")!.annotations?.readOnlyHint, false);
 
     for (const name of ["eval_set_get", "eval_run_get", "eval_runs_list", "eval_compare"]) {
       assert.equal(byName.get(name)!.annotations?.readOnlyHint, true, `${name} readOnlyHint`);
@@ -487,6 +490,7 @@ describe("Evals over Hosted MCP (/v2/mcp)", () => {
     assert.ok(!docs.isError, docs.text);
     assert.match(docs.text, /eval_set_upsert/);
     assert.match(docs.text, /eval_compare/);
+    assert.match(docs.text, /eval_suggestions/);
   });
 
   it("eval_set_upsert and eval_set_get: versions sets, lists sets, and validates slug/version", async () => {
@@ -521,6 +525,51 @@ describe("Evals over Hosted MCP (/v2/mcp)", () => {
     const versionOnly = await call("eval_set_get", { version: 1 });
     assert.ok(versionOnly.isError);
     assert.match(versionOnly.text, /invalid_request/);
+  });
+
+  it("generates and reviews suggested evals from indexed runs through one tool", async () => {
+    const agent = "suggest-source";
+    const path = `/v2/agents/${agent}`;
+    assert.equal((await api("PUT", path, { model: "mock/default" })).status, 201);
+    const ok = await api("POST", path + "/runs", { prompt: "Confirm order 412.", wait: true });
+    assert.equal(ok.json.status, "completed");
+    const failed = await api("POST", path + "/runs", { prompt: "[CALL:history_list({})]", maxSteps: 1, wait: true });
+    assert.equal(failed.json.status, "failed");
+    const deadline = Date.now() + 30_000;
+    while ((await api("GET", `/v2/runs?agent=${agent}&status=completed,failed`)).json.runs.length < 2) {
+      assert.ok(Date.now() < deadline, "waiting for both run reports");
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    const suggest = async (action: string, args: Record<string, unknown>) => {
+      const result = await call("eval_suggestions", { action, ...args });
+      assert.ok(!result.isError, result.text);
+      assert.ok(utf8Bytes(result.json) <= MAX_EVAL_REPLY_BYTES);
+      return result.json;
+    };
+    const generated = await suggest("generate", { agent });
+    assert.equal(generated.coverage.scanned, 2);
+    const { suggestions } = await suggest("list", { agent });
+    const preserve = suggestions.find((s: { direction: string }) => s.direction === "preserve");
+    const prevent = suggestions.find((s: { direction: string }) => s.direction === "prevent");
+    assert.ok(preserve && prevent);
+    const { id, revision } = preserve;
+    const detail = await suggest("get", { id });
+    assert.equal(detail.evidence[0].runId, ok.json.id);
+    assert.match((await call("eval_suggestions", { action: "get", id }, otherKey)).text, /404/);
+    const edited = await suggest("edit", { id, revision, case: {
+      ...detail.case, input: { prompt: "Confirm order 413." }, graders: [{ type: "contains", value: "413" }],
+    } });
+    assert.ok(edited.revision > revision);
+    const slug = "reviewed-orders";
+    const args = { id, slug, expectedVersion: 0 };
+    assert.match((await call("eval_suggestions", { action: "accept", ...args, revision })).text, /409/);
+    const accepted = await suggest("accept", { ...args, revision: edited.revision });
+    assert.deepEqual(accepted.accepted, { slug, version: 1, caseId: detail.case.id });
+    assert.equal((await call("eval_set_get", { slug })).json.cases[0].input.prompt, "Confirm order 413.");
+    const dismissed = await suggest("dismiss", { id: prevent.id, revision: prevent.revision });
+    assert.equal(dismissed.state, "dismissed");
+    await suggest("generate", { agent });
+    assert.deepEqual((await suggest("list", { agent })).suggestions, []);
   });
 
   it("never exposes code-grader env values and keeps them when round-tripped", async () => {
@@ -717,11 +766,13 @@ describe("Evals over Hosted MCP (/v2/mcp)", () => {
     const readOnlyKey = String(readOnlyRes.json.token);
 
     assert.ok(!(await call("eval_set_get", { slug: "triage" }, readOnlyKey)).isError);
+    assert.ok(!(await call("eval_suggestions", { action: "list" }, readOnlyKey)).isError);
     assert.ok(!(await call("eval_runs_list", { evalSet: "triage" }, readOnlyKey)).isError);
     assert.ok(!(await call("eval_run_get", { id: abRunId, results: false }, readOnlyKey)).isError);
     assert.ok(!(await call("eval_compare", { runs: [abRunId, abRunId], variants: ["echo", "default"] }, readOnlyKey)).isError);
 
     for (const [name, args] of [
+      ["eval_suggestions", { action: "generate", agent: "triage-bot" }],
       ["eval_set_upsert", { slug: "denied", cases: [{ id: "a", input: { prompt: "x" }, graders: [{ type: "contains", value: "x" }] }] }],
       ["eval_run_start", { evalSet: "triage", budget: { maxSpendUsd: 1 }, variants: [{ name: "a", config: { model: "mock/echo" } }] }],
       ["eval_run_cancel", { id: abRunId }],

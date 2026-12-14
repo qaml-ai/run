@@ -14,6 +14,7 @@
  * Every step is idempotent on the stored state, so an eviction, deploy or failed call resumes where it stopped. A run
  * that keeps failing (or fails permanently) is failed on its own; other runs keep advancing.
  */
+import { createHash } from "node:crypto";
 import type { Agent } from "../agent/context.ts";
 import { getAgentStub } from "../agent/shared.ts";
 import { sha256Hex } from "../crypto.ts";
@@ -24,7 +25,7 @@ import { validateSwarmCreateInput } from "../swarm/batch-engine.ts";
 import { cleanupEphemeralAgent } from "../swarm/child-runner.ts";
 import { isTerminalSwarmStatus, swarmDoName, type SwarmCreateInput, type SwarmItemRecord, type SwarmSummary } from "../swarm/types.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
-import { extractApiError, type RunRecord } from "../types.ts";
+import { extractApiError, type Env, type RunRecord } from "../types.ts";
 import { compareVariants, summarizeVariant } from "./aggregate.ts";
 import { combineCase, effectiveGraders, gradeDeterministic, graderError, judgeResult } from "./graders.ts";
 import { buildJudgeItems, chunkJudgeItems, judgeKey, judgeMetadataOf, planJudges, type PendingJudgeRow } from "./judging.ts";
@@ -60,6 +61,10 @@ const QUEUED_TIMEOUT_MS = 10 * 60_000;
 
 export function evalsDoName(tenantId: string): string {
   return `evals:${tenantId}`;
+}
+
+export function evalsStub(env: Env, tenantId: string) {
+  return getAgentStub(env, evalsDoName(tenantId));
 }
 
 /** A variant as the runner keeps it. */
@@ -228,10 +233,11 @@ function setFromVersion(row: SetVersionRow, head: { created_at: number; updated_
 }
 
 /** Upserts a set (validated, secrets restored, by the route). Same content keeps the version; changes bump it. */
-export async function putEvalSet(t: Agent, slug: string, input: EvalSetInput): Promise<{ set: EvalSet; created: boolean }> {
+export function putEvalSet(t: Agent, slug: string, input: EvalSetInput, onVersion?: (version: number) => void): { set: EvalSet; created: boolean } {
   ensureEvalSql(t);
   const body = JSON.stringify(input);
-  const hash = (await sha256Hex(body)).slice(0, 32);
+  // Stay synchronous from a suggestion's revision checks through its receipt and the set write.
+  const hash = createHash("sha256").update(body).digest("hex").slice(0, 32);
   const sql = t.ctx.storage.sql;
   const now = Date.now();
   const created = t.ctx.storage.transactionSync(() => {
@@ -244,9 +250,9 @@ export async function putEvalSet(t: Agent, slug: string, input: EvalSetInput): P
         throw apiError("invalid_request", `An account holds at most ${EVAL_MAX_SETS} eval sets; delete one first`);
       }
     }
-    const lastVersion = sql.exec<{ v: number | null }>(`SELECT MAX(version) AS v FROM eval_set_versions WHERE slug = ?1`, slug)
-      .toArray()[0]?.v ?? 0;
-    const version = lastVersion + 1;
+    // Deletion may have pruned every version. Never reuse a stale reviewer's version number.
+    const version = (head?.version ?? 0) + 1;
+    onVersion?.(version);
     sql.exec(`INSERT INTO eval_set_versions (slug, version, content_hash, body_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5)`,
       slug, version, hash, body, now);
     const cols = [input.name ?? null, input.description ?? null, input.cases.length] as const;

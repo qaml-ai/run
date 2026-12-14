@@ -445,6 +445,11 @@ export class TenantDO extends DurableObject<Env> {
     accounts.requireProfile(tenant(this));
     return goals.listEvents(this.ctx.storage.sql, query);
   }
+  async liveAgentIds(ids: string[]): Promise<string[]> {
+    accounts.requireProfile(tenant(this));
+    return this.ctx.storage.sql.exec<{ id: string }>(
+      "SELECT id FROM agents_index WHERE id IN (SELECT value FROM json_each(?))", JSON.stringify(ids)).toArray().map(r => r.id);
+  }
   // Keep listing and aggregation off the cold path. Report ingestion imports only the synchronous writer.
   async queryRuns(query: RunsListQuery) {
     accounts.requireProfile(tenant(this));

@@ -52,6 +52,7 @@ const AgentsPage = lazyNamed(() => import("@/pages/agents"), "AgentsPage");
 const BillingPage = lazyNamed(() => import("@/pages/billing"), "BillingPage");
 const ChannelsPage = lazyNamed(() => import("@/pages/channels"), "ChannelsPage");
 const DefinitionsPage = lazyNamed(() => import("@/pages/definitions"), "DefinitionsPage");
+const EvalsPage = lazyNamed(() => import("@/pages/evals"), "EvalsPage");
 const DevGallery = lazyNamed(() => import("@/pages/dev-gallery"), "DevGallery");
 const InvitePage = lazyNamed(() => import("@/pages/invite"), "InvitePage");
 const ModelsPage = lazyNamed(() => import("@/pages/models"), "ModelsPage");
@@ -245,6 +246,8 @@ function Console({ me }: { me: Me }) {
     <AgentsPage />
   ) : route.page === "agent" ? (
     <AgentPage id={route.id!} />
+  ) : route.page === "evals" ? (
+    <EvalsPage />
   ) : route.page === "usage" ? (
     <UsagePage />
   ) : route.page === "definitions" ? (

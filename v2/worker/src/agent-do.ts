@@ -28,6 +28,8 @@ import * as workspace from "./agent/workspace.ts";
 import type { HeldWorkflowCall, LiveChildWaiter } from "./agent/workflow-waits.ts";
 import * as swarmBatch from "./swarm/batch-engine.ts";
 import type { GitArtifactInput } from "./lib/run-artifacts.ts";
+import { readSamples } from "./evals/mine.ts";
+import * as suggestions from "./evals/suggestion-store.ts";
 import * as evalStore from "./evals/store.ts";
 
 export { getAgentStub } from "./agent/shared.ts";
@@ -244,7 +246,12 @@ export class AgentDO extends DurableObject<Env> {
   getSwarmTable(opts: Parameters<typeof swarmBatch.getSwarmTable>[1]): ReturnType<typeof swarmBatch.getSwarmTable> { return swarmBatch.getSwarmTable(agent(this), opts); }
   deleteSwarm(tenantId: string): ReturnType<typeof swarmBatch.deleteSwarm> { return swarmBatch.deleteSwarm(agent(this), tenantId); }
   // Evals (evals/store.ts), on the tenant's `evals:<tenantId>` instance.
-  evalPutSet(slug: string, input: Parameters<typeof evalStore.putEvalSet>[2]): ReturnType<typeof evalStore.putEvalSet> { return evalStore.putEvalSet(agent(this), slug, input); }
+  async evalSamples(tenantId: string, ids: string[]) { return readSamples(agent(this), tenantId, ids); }
+  async evalSaveDrafts(drafts: Parameters<typeof suggestions.saveDrafts>[1]) { return suggestions.saveDrafts(agent(this), drafts); }
+  async evalListDrafts(...args: [target?: Parameters<typeof suggestions.listDrafts>[1], cursor?: string]) { return suggestions.listDrafts(agent(this), ...args); }
+  async evalGetDraft(id: string, writing: boolean) { return suggestions.getDraft(agent(this), id, writing); }
+  async evalReviewDraft(id: string, decision: suggestions.Decision) { return suggestions.reviewDraft(agent(this), id, decision); }
+  async evalPutSet(slug: string, input: Parameters<typeof evalStore.putEvalSet>[2]) { return evalStore.putEvalSet(agent(this), slug, input); }
   evalGetSet(slug: string, version?: number): ReturnType<typeof evalStore.getEvalSet> { return evalStore.getEvalSet(agent(this), slug, version); }
   evalListSets(): ReturnType<typeof evalStore.listEvalSets> { return evalStore.listEvalSets(agent(this)); }
   evalDeleteSet(slug: string): ReturnType<typeof evalStore.deleteEvalSet> { return evalStore.deleteEvalSet(agent(this), slug); }

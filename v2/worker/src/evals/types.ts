@@ -105,6 +105,8 @@ export interface EvalCase {
   /** 1-128 of [A-Za-z0-9_.-], unique in the set. */
   id: string;
   input: EvalCaseInput;
+  /** Advisory provenance only. Does not authorize access or change prompt execution. */
+  source?: { agentId: string; runId: string; turn: number };
   expected?: EvalCaseExpected;
   /** This case's graders; replace the set's `defaults.graders` when given. */
   graders?: GraderSpec[];
