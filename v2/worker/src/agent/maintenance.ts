@@ -432,7 +432,7 @@ export async function failRunsForCrashLoop(t: Agent, strikes: number): Promise<v
     if (cfg) slotReleaseScheduled = true;
     t.recordAndBroadcastEvent(id, "run_failed", { runId: id, error });
     t.recordTerminalRunAnalytics(id);
-    if (cfg) {
+    if (cfg && t.env.ANALYTICS_PIPELINE_ENABLED === "true") {
       finalizeRunObsRecords(t.ctx.storage.sql, {
         tenantId: cfg.tenantId,
         agentId: cfg.id,

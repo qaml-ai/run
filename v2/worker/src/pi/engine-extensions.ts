@@ -1541,7 +1541,7 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
   if (!snap.extension("camelrun-codemode-attach-output")) {
     t.registry.install(createCodemodeAttachOutputExtension({ store: codemodeAttachmentStore }));
   }
-  if (!snap.extension("camelrun-observability")) {
+  if (t.obsCapture && !snap.extension("camelrun-observability")) {
     t.registry.install(createCamelRunObservabilityExtension(t.obsCapture));
   }
   // The output limit and the answer headroom under it, for an adaptive-thinking Claude model at xhigh or max

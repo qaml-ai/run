@@ -66,12 +66,12 @@ export class PiAgentEngine {
   private vmPrewarm: Promise<void> | null = null;
   private prewarmBootSource: import("../types.ts").VmBootSource | null = null;
   private vmWarmUntil = 0;
-  readonly obsCapture: ObsCaptureCoordinator;
+  readonly obsCapture?: ObsCaptureCoordinator;
 
   constructor(host: PiAgentHost) {
     this.host = host;
     const configHashByRun = new Map<string, string>();
-    this.obsCapture = new ObsCaptureCoordinator({
+    if (host.env.ANALYTICS_PIPELINE_ENABLED === "true") this.obsCapture = new ObsCaptureCoordinator({
       sql: host.ctx.storage.sql,
       getRunContext: () => {
         const tracker = this.activeTracker;

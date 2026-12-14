@@ -37,6 +37,9 @@ export type ObsDeliveryCoverage = {
 
 type OutboxRow = { id: number; stream: ObsPipelineStream; payload_json: string; attempts: number };
 
+// SqlStorage is stable per DO. Only fall back to lazy setup if initialization hasn't succeeded.
+const initialized = new WeakSet<SqlStorage>();
+
 export function ensureObsOutboxSchema(sql: SqlStorage): void {
   sql.exec(`CREATE TABLE IF NOT EXISTS obs_pipeline_outbox (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -64,6 +67,7 @@ export function ensureObsOutboxSchema(sql: SqlStorage): void {
     user_id TEXT NOT NULL,
     linked_at INTEGER NOT NULL
   ) WITHOUT ROWID`);
+  initialized.add(sql);
 }
 
 export function resolveActorUserIdSync(sql: SqlStorage, actor: string | null | undefined): string {
@@ -89,7 +93,7 @@ export async function enqueueObsRecords(
   t: Tenant, envelopes: ObsOutboxEnvelope[], options?: { now?: number; flushNow?: boolean; force?: boolean },
 ): Promise<{ enqueued: number; deduplicated: number; dropped: number }> {
   const sql = t.ctx.storage.sql;
-  ensureObsOutboxSchema(sql);
+  if (!initialized.has(sql)) ensureObsOutboxSchema(sql);
   const result = { enqueued: 0, deduplicated: 0, dropped: 0 };
   if (!envelopes.length || (t.env.ANALYTICS_PIPELINE_ENABLED !== "true" && !options?.force)) return result;
 
@@ -145,7 +149,7 @@ function recordSent(sql: SqlStorage, stream: ObsPipelineStream, count: number, n
 
 export function recordObsSentDirect(t: Tenant, stream: ObsPipelineStream, count: number, now = Date.now()): void {
   const sql = t.ctx.storage.sql;
-  ensureObsOutboxSchema(sql);
+  if (!initialized.has(sql)) ensureObsOutboxSchema(sql);
   if (count > 0) recordSent(sql, stream, count, now);
 }
 
@@ -181,7 +185,7 @@ export async function drainObsOutbox(t: Tenant, options?: { now?: number }): Pro
 
 async function drainBatch(t: Tenant, now: number): Promise<number | null> {
   const sql = t.ctx.storage.sql;
-  ensureObsOutboxSchema(sql);
+  if (!initialized.has(sql)) ensureObsOutboxSchema(sql);
   const due = sql.exec<OutboxRow>(`SELECT id, stream, payload_json, attempts FROM obs_pipeline_outbox
     WHERE next_attempt_at <= ? ORDER BY next_attempt_at ASC, id ASC LIMIT ?`, now, OBS_OUTBOX_BATCH_SIZE).toArray();
 
@@ -225,7 +229,7 @@ async function drainBatch(t: Tenant, now: number): Promise<number | null> {
 
 export function readObsDeliveryCoverage(t: Tenant, options?: { now?: number }): ObsDeliveryCoverage {
   const sql = t.ctx.storage.sql;
-  ensureObsOutboxSchema(sql);
+  if (!initialized.has(sql)) ensureObsOutboxSchema(sql);
   const now = options?.now ?? Date.now();
   const stats = sql.exec<Omit<ObsStreamDeliveryStats, "queueDepth" | "oldestQueuedAt">>(`
     SELECT stream, sent_count AS sentCount, failed_count AS failedCount, dropped_count AS droppedCount,

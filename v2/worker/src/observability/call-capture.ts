@@ -28,6 +28,9 @@ CREATE INDEX IF NOT EXISTS idx_obs_pending_due ON obs_pending_records(ready, nex
 CREATE INDEX IF NOT EXISTS idx_obs_pending_run ON obs_pending_records(run_id, stream);`;
 export const OBS_PENDING_RECORDS_SCHEMA = table + indexes;
 
+// SqlStorage is stable per DO. Only fall back to lazy setup if initialization hasn't succeeded.
+const initialized = new WeakSet<SqlStorage>();
+
 export function ensureObsPendingSchema(sql: SqlStorage): void {
   try {
     sql.exec(table);
@@ -35,6 +38,7 @@ export function ensureObsPendingSchema(sql: SqlStorage): void {
       sql.exec("ALTER TABLE obs_pending_records ADD COLUMN ready INTEGER NOT NULL DEFAULT 1");
     }
     sql.exec(indexes);
+    initialized.add(sql);
   } catch { /* Capture is best effort. */ }
 }
 
@@ -113,7 +117,7 @@ export class ObsCaptureCoordinator {
       if (!ctx) return;
       let state = this.runs.get(ctx.runId);
       if (!state) {
-        ensureObsPendingSchema(this.sql);
+        if (!initialized.has(this.sql)) ensureObsPendingSchema(this.sql);
         state = new RunState(this.sql, ctx.runId);
         this.runs.set(ctx.runId, state);
       }
@@ -270,7 +274,7 @@ export function finalizeRunObsRecords(sql: SqlStorage, input: {
   model?: string; actor?: string; configHash?: string; definitionSlug?: string; ts?: string;
 }): void {
   try {
-    ensureObsPendingSchema(sql);
+    if (!initialized.has(sql)) ensureObsPendingSchema(sql);
     const cause = input.status === "failed" ? normalizeRunFailure(input.errorCode, input.errorMessage, input.providerError) : undefined;
     const toolCode = extractToolErrorCode(input.errorMessage ?? undefined);
     let matched = false;
@@ -301,7 +305,7 @@ export async function drainAgentObsRecords(opts: { sql: SqlStorage; env: Env; te
   const { sql, env, tenantId, now = Date.now() } = opts;
   if (env.ANALYTICS_PIPELINE_ENABLED !== "true" || !env.TENANT_DO) return null;
   try {
-    ensureObsPendingSchema(sql);
+    if (!initialized.has(sql)) ensureObsPendingSchema(sql);
     sql.exec("UPDATE obs_pending_records SET ready = 1 WHERE stream = 'errors' AND ready = 0 AND created_at <= ?", now - 3 * 3600_000);
     const rows = sql.exec<{ id: number; stream: "calls" | "errors"; payload_json: string; attempts: number }>(
       `SELECT id, stream, payload_json, attempts FROM obs_pending_records WHERE ready = 1 AND next_attempt_at <= ?

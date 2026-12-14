@@ -101,7 +101,7 @@ export function enqueueRunReport(
         }
       } catch { /* Ignore malformed tool_calls_json. */ }
     }
-    if (sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'obs_pending_records'").toArray().length > 0) {
+    try {
       for (const row of sql.exec<{ payload_json: string }>(
         "SELECT payload_json FROM obs_pending_records WHERE run_id = ? AND stream = 'errors'",
         runId,
@@ -111,6 +111,9 @@ export function enqueueRunReport(
           if (typeof toolName === "string" && toolName) failed.add(toolName.slice(0, 128));
         } catch { /* Ignore malformed pending error payload. */ }
       }
+    } catch (err) {
+      // Older agents may not have the optional capture table.
+      if (!/no such table: obs_pending_records\b/i.test(String(err))) throw err;
     }
     if (failed.size > 0) failedToolsJson = JSON.stringify([...failed].slice(0, 64));
   }

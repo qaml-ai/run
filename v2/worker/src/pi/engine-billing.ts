@@ -235,7 +235,7 @@ export function recordWebSearch(t: Engine, outcome: Pick<SearchOutcome, "provide
   tracker.usage.webSearches = (tracker.usage.webSearches ?? 0) + 1;
   tracker.usage.webSearchUsd = Number(((tracker.usage.webSearchUsd ?? 0) + priceUsd).toFixed(8));
   tracker.usage.costUsd = Number((tracker.usage.costUsd + priceUsd).toFixed(8));
-  t.obsCapture.onToolCost(callId, priceUsd);
+  t.obsCapture?.onToolCost(callId, priceUsd);
   renewConcurrencySlotIfDue(t, tracker);
   persistTrackerProgress(t, tracker);
 }
@@ -314,7 +314,7 @@ export function recordBrowserUsage(t: Engine, usage: BrowserUsage, callId: strin
   if (priceUsd > 0) {
     tracker.usage.browserUsd = Number(((tracker.usage.browserUsd ?? 0) + priceUsd).toFixed(8));
     tracker.usage.costUsd = Number((tracker.usage.costUsd + priceUsd).toFixed(8));
-    t.obsCapture.onToolCost(callId, priceUsd);
+    t.obsCapture?.onToolCost(callId, priceUsd);
   }
   renewConcurrencySlotIfDue(t, tracker);
   persistTrackerProgress(t, tracker);
@@ -680,7 +680,7 @@ export async function handleBillingUsage(t: Engine, ev: BillingUsageEvent): Prom
           : costUsd > 0
             ? "billed"
             : "free";
-  t.obsCapture.recordModelBilling({
+  t.obsCapture?.recordModelBilling({
     costUsd: tracker.usage.byok || obsCostStatus === "pending" ? 0 : costUsd,
     costEstimateUsd: Number((ev.costPending ? costUsd + estimateUsd : costUsd).toFixed(8)),
     costStatus: obsCostStatus,

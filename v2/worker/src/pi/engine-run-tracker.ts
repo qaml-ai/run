@@ -1239,7 +1239,7 @@ export function finishTrackedRun(t: Engine, tracker: ActiveRunTracker, terminal:
       );
     }
   });
-  if (didFinish && billingCfg) {
+  if (didFinish && billingCfg && t.host.env.ANALYTICS_PIPELINE_ENABLED === "true") {
     let runConfigHash = "";
     try {
       runConfigHash = t.host.ctx.storage.sql.exec<{ config_hash: string | null }>(
@@ -1247,7 +1247,7 @@ export function finishTrackedRun(t: Engine, tracker: ActiveRunTracker, terminal:
       ).one().config_hash ?? "";
     } catch {}
     const obsErr = completed ? null : terminal.error;
-    t.obsCapture.clearRun(tracker.runId);
+    t.obsCapture?.clearRun(tracker.runId);
     finalizeRunObsRecords(t.host.ctx.storage.sql, {
       tenantId: billingCfg.tenantId,
       agentId: billingCfg.id,
@@ -1261,7 +1261,7 @@ export function finishTrackedRun(t: Engine, tracker: ActiveRunTracker, terminal:
       configHash: runConfigHash,
       definitionSlug: billingCfg.definition ?? "",
     });
-    if (t.host.env.ANALYTICS_PIPELINE_ENABLED === "true" && t.host.env.TENANT_DO) {
+    if (t.host.env.TENANT_DO) {
       t.host.ctx.waitUntil((async () => {
         const next = await drainAgentObsRecords({ sql: t.host.ctx.storage.sql, env: t.host.env, tenantId: billingCfg.tenantId });
         if (next != null) {
