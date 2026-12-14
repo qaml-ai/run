@@ -15,7 +15,7 @@ npm ci --no-audit --no-fund
 CHROMIUM_PATH=/usr/bin/chromium npm run test:preview-staging
 ```
 
-Require exit zero, including both Chromium journeys. This launches loopback workerd with temporary
+Require exit zero, including all three Chromium journeys. This launches loopback workerd with temporary
 SQLite state. It checks the manifests, proposed WAF paths, normal signup, signed admission, SDK and
 browser runs, the **Keep this agent** redirect, step-up denial and retry, budget races, cancellation
 and shutdown. The widget, Siteverify, Google, acceptance and provider are simulated. No live secrets
@@ -23,11 +23,12 @@ are needed. Never expose the onboarding wrapper or its test admin routes.
 
 The harness sets `PREVIEW_ENABLED=fixture`, `CAMELFS_BACKEND=http`, `TEAMS_ENABLED=true`,
 `PREVIEW_CAMPAIGN=demo` (browser) or `pilot` (API), with live Stripe disabled.
-It injects `PREVIEW_DO=FixturePreviewDO`, `PREVIEW_PARTNER_SECRET`, `PREVIEW_FIXTURE_PUBLIC_KEY`
-(public JWK), and `PREVIEW_LIMITS` (JSON with the fields below, smaller values for boundary tests).
+It injects `PREVIEW_DO=FixturePreviewDO`, `PREVIEW_IP_SECRET`, `PREVIEW_INVITE_PUBLIC_KEY`
+(public JWK) and `PREVIEW_LIMITS` (JSON with the fields below, smaller values for boundary tests).
 It supplies local `SIGNUP_GUARD_DO`, `TENANT_DO`, `AGENT_DO`, fake `TURNSTILE_SITE_KEY`,
 `TURNSTILE_SECRET` and console OAuth through `tests/helpers/onboarding.ts`.
-Only the test issuer holds the ephemeral private key. No fixture setting belongs in a deployment.
+Only the test issuer holds the ephemeral private key. The separate partner tests use
+`PREVIEW_PARTNER_SECRET` and `PREVIEW_FIXTURE_PUBLIC_KEY` instead of the invite key. No fixture setting belongs in a deployment.
 
 ## Shortest route to a hosted test
 
@@ -49,10 +50,11 @@ is an isolated staging channel. Never dispatch Deploy for this check.
 
 ## Pilot decision
 
-Proposal only for Freebuff **claimable-v1** (internal label pending confirmed campaign ID).
+Proposal only for the first-party **invite-v1** campaign. Leave partner settings absent.
+A trusted issuer must privately deliver one scoped invite per selected integration. No Freebuff dependency.
 Admit ten distinct verified accepts total, including unactivated tickets. Use only `azure/gpt-6-luna`,
-one smoke reply and two follow-ups, with no fallback. Allow 60 minutes to activate and 30 minutes
-after activation, capped at 90 minutes from issuance. Proposed limits in microdollars use conservative
+one smoke reply and two follow-ups, with no fallback. Allow 60 minutes to redeem and 30 minutes
+from redemption to run and save. The partner-only ticket TTL field stays required by the shared fixture. Proposed limits in microdollars use conservative
 [illustrative token costs](../design/claimable-previews.md). Claim grants no further allowance.
 
 ```json
@@ -68,13 +70,50 @@ after activation, capped at 90 minutes from issuance. Proposed limits in microdo
 | Gate | Go only when |
 | --- | --- |
 | Free offline | The command above passes. Only the synthetic ledger enforces the $0.15 lifetime model reserve today. |
-| Hosted acceptance, inference disabled | Isolation is approved. Freebuff confirms authenticated pre-grant validation, stable variant and private delivery. Verify real host/action, OAuth and revocation. Keep advertiser postbacks disabled. |
+| Hosted acceptance, inference disabled | Isolation is approved. Test private invite delivery and issuer key rotation, including replay and revocation. Verify real host/action, OAuth and revocation. Keep advertiser postbacks disabled. |
 | Billable probe | Separately approve one bounded synthetic prompt and its cost. Verify upstream hard limits and reconcile actual usage against the reservation before allowing traffic. |
 | Pilot | Explicit production and campaign approval, audited stop drill, independent provider cap, metrics and named operator. Stop on any unreserved call, model mismatch or uncertain settlement. |
 
+## One billable probe, only after approval
+
+The catalog lists `azure/gpt-6-luna` at $0.10/$0.50 per million input/output tokens. At 4,096/512
+the modeled maximum is **$0.0006656** for one turn. This is an estimate. Require an enforceable
+**$0.004608** total provider ceiling including fees and hidden tokens, or skip the probe. Use a fresh
+isolated campaign with `maxSignups=runs=concurrent=1`, all three microdollar limits set to 4608,
+no retries, tools or fallback, and no other consumers. Verify the deployed price and tokenizer first.
+Only the approved provider boundary can hold `AZURE_OPENAI_LUNA_ENDPOINT` and
+`AZURE_OPENAI_LUNA_API_KEY`. There is no such live preview adapter today.
+
+After those gates, from `v2/` use the approved staging origin and a one-time invite via private
+process injection. This planned command makes one send and one history read. Do not enable SDK logging.
+Reconcile exactly one metered reply against the independent provider ledger, then stop the campaign.
+
+```sh
+node --input-type=module <<'JS'
+import Anthropic from "@anthropic-ai/sdk"
+try {
+  const { STAGING_ORIGIN: origin, ONE_TIME_INVITE: token } = process.env
+  if (!token || !origin || new URL(origin).origin !== origin || !origin.startsWith("https://")) throw Error()
+  const r = await fetch(origin + "/v2/previews/redeem", {
+    method: "POST", redirect: "error", headers: { Authorization: "Bearer " + token }
+  })
+  if (r.status !== 201) throw Error()
+  const { id, apiKey } = await r.json()
+  if (!apiKey?.startsWith("preview_") || !id?.startsWith("sesn_")) throw Error()
+  const client = new Anthropic({ baseURL: origin + "/anthropic", apiKey, authToken: null,
+    maxRetries: 0, timeout: 20000, logLevel: "off", fetchOptions: { redirect: "error" } })
+  await client.beta.sessions.events.send(id, { events: [{ type: "user.message",
+    content: [{ type: "text", text: "Order 1042 shipped. Reply with the order number." }] }] })
+  const page = await client.beta.sessions.events.list(id)
+  if (!page.data.some(e => e.type === "agent.message" && e.content?.[0]?.text?.includes("1042"))) throw Error()
+  console.log("Reply received. Reconcile the meter before any further use.")
+} catch { console.error("Stop and reconcile. Do not retry."); process.exitCode = 1 }
+JS
+```
+
 ## Evidence to collect before launch
 
-- [ ] Confirm a server-side acceptance verifier with the partner. Bind partner, authorized campaign,
+- [ ] **Only for a later partner launch**, confirm a server-side acceptance verifier with the partner. Bind partner, authorized campaign,
   immutable accepted run, original variant, audience, freshness and revocation. Confirm direct, private
   link delivery that keeps the fragment out of transcripts, scanners and analytics. Never use a click,
   signup conversion or Turnstile pass as authorization. Verify duplicate, missing and expired proofs.
@@ -113,6 +152,7 @@ The file is a review list, not an API payload to replace a ruleset.
 | --- | --- |
 | `/v2/previews/browser` | Above 240 requests per 60 seconds, return 429 for 60 seconds |
 | `/console/v2/previews/claim` | Above 60 requests per 60 seconds, return 429 for 60 seconds |
+| `/v2/previews/redeem` | Observe only at WAF. Application limits by trusted IP and one-time signed invite. Never challenge an SDK. |
 | `/v2/previews/issue` | Observe only. Authenticate first, then limit by partner and campaign inside the application. No IP block or challenge on the partner proxy. |
 
 These are high burst thresholds for evaluation. The browser endpoint also handles follow-ups and history.
@@ -156,7 +196,7 @@ Run `node --experimental-strip-types --test --test-name-pattern="stopping the ca
 from `v2/` to reproduce. No operator endpoint ships with the Worker.
 
 **Live recovery requirements.** Before a pilot, require an audited operator control for the same transaction.
-Deny all four surfaces, stop the private handoff, cancel in-flight work and verify credential revocation. Preserve alarms, budget records and replay tombstones. Confirm
+Deny redemption, issuance, browser exchange, preview events and claim, stop the private handoff, cancel in-flight work and verify credential revocation. Preserve alarms, budget records and replay tombstones. Confirm
 no new reservations and no disruption to tenant SDK calls, normal signup or already claimed agents.
 Reconcile any in-flight claim by its locked tenant and deterministic agent key. Restore only after
 independent reconciliation and explicit approval. Old capabilities must stay revoked after restart.

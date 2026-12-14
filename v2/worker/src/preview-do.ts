@@ -94,7 +94,7 @@ export class PreviewDO extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS previews(
         id TEXT PRIMARY KEY, acceptance TEXT UNIQUE, variant TEXT, access TEXT UNIQUE, launch TEXT UNIQUE, claim TEXT UNIQUE,
         expires INTEGER, hard_expires INTEGER NOT NULL, history TEXT DEFAULT '[]', runs INTEGER DEFAULT 0, spent INTEGER DEFAULT 0,
-        busy INTEGER DEFAULT 0, tenant TEXT, agent TEXT
+        busy INTEGER DEFAULT 0, tenant TEXT, agent TEXT, agent_first INTEGER DEFAULT 0
       );
       CREATE TABLE IF NOT EXISTS attempts(id TEXT, request TEXT, digest TEXT, event TEXT, status INTEGER, PRIMARY KEY(id,request));
       CREATE TABLE IF NOT EXISTS admissions(bucket TEXT, expires INTEGER);
@@ -114,7 +114,7 @@ export class PreviewDO extends DurableObject<Env> {
     this.sql.exec(
       `INSERT OR IGNORE INTO milestones
       SELECT id,'expired_before_activation',variant,expires FROM previews
-      WHERE expires<=? AND launch IS NOT NULL`,
+      WHERE expires<=? AND launch IS NOT NULL AND agent_first=0`,
       now,
     );
     // Retain a replay tombstone and attribution, never a reusable credential or transcript.
@@ -153,14 +153,21 @@ export class PreviewDO extends DurableObject<Env> {
     else if (this.cancellation.signal.aborted) this.cancellation = new AbortController();
   }
 
-  async issue(source: Acceptance) {
+  private atIpLimit(bucket: string, now: number, limit: number) {
+    return (
+      this.sql.exec<{ n: number }>("SELECT count(*) n FROM admissions WHERE bucket=? AND expires>?", bucket, now).one().n >=
+      limit
+    );
+  }
+
+  async issue(source: Acceptance, bucket?: string) {
     const cap = limits(this.env.PREVIEW_LIMITS);
     if (!cap) return null;
     const id = randomId("sesn");
     const apiKey = randomId("preview", 32);
     const ticket = randomId("open", 32);
     const [acceptance, access, launch] = await Promise.all([
-      sha256Hex(JSON.stringify(["freebuff", source.campaign, source.acceptedRun])),
+      sha256Hex(JSON.stringify([bucket ? "camelrun" : "freebuff", source.campaign, source.acceptedRun])),
       sha256Hex(apiKey),
       sha256Hex(ticket),
     ]);
@@ -169,21 +176,30 @@ export class PreviewDO extends DurableObject<Env> {
       // Replay tombstones also keep expired or claimed signups in the lifetime cohort.
       if (this.sql.exec<{ n: number }>("SELECT count(*) AS n FROM previews").one().n >= cap.maxSignups)
         return "full" as const;
-      const expires = this.now() + cap.ticketTtlSeconds * 1000;
-      const hardExpires = expires + cap.ttlSeconds * 1000;
+      const now = this.now();
+      const until = now + 600_000;
+      if (bucket && this.atIpLimit(bucket, now, cap.perIp)) return "full" as const;
+      const expires = now + (bucket ? cap.ttlSeconds : cap.ticketTtlSeconds) * 1000;
+      const hardExpires = bucket ? expires : expires + cap.ttlSeconds * 1000;
       // Arm before creating any secret-bearing row, including when the previous alarm is overdue.
-      await this.ctx.storage.setAlarm(Math.min(this.sweep() ?? expires, expires));
-      const inserted = this.sql.exec(
-        "INSERT OR IGNORE INTO previews(id,acceptance,variant,access,launch,expires,hard_expires) VALUES (?,?,?,?,?,?,?)",
-        id,
-        acceptance,
-        source.variant,
-        access,
-        launch,
-        expires,
-        hardExpires,
-      ).rowsWritten;
-      return inserted ? { id, apiKey, ticketExpires: expires, hardExpires, launchUrl: "/console/preview#" + ticket } : null;
+      await this.ctx.storage.setAlarm(Math.min(this.sweep() ?? expires, expires, bucket ? until : expires));
+      return this.ctx.storage.transactionSync(() => {
+        const inserted = this.sql.exec(
+          "INSERT OR IGNORE INTO previews(id,acceptance,variant,access,launch,expires,hard_expires,agent_first) VALUES (?,?,?,?,?,?,?,?)",
+          id,
+          acceptance,
+          source.variant,
+          access,
+          launch,
+          expires,
+          hardExpires,
+          bucket ? 1 : 0,
+        ).rowsWritten;
+        if (inserted && bucket) this.sql.exec("INSERT INTO admissions VALUES (?,?)", bucket, until);
+        return inserted
+          ? { id, apiKey, ticketExpires: expires, hardExpires, launchUrl: "/console/preview#" + ticket }
+          : null;
+      });
     });
   }
 
@@ -197,21 +213,21 @@ export class PreviewDO extends DurableObject<Env> {
       // Arm for the actual deadline even if configuration changed between issuance and exchange.
       const next = this.sweep();
       const ticket = this.sql
-        .exec<{ expires: number; hard_expires: number }>(
-          "SELECT expires,hard_expires FROM previews WHERE launch=? AND expires>?",
+        .exec<{ expires: number; hard_expires: number; agent_first: number }>(
+          // The invite holder must prove a successful agent turn before the human can open the link.
+          `SELECT expires,hard_expires,agent_first FROM previews
+           WHERE launch=? AND expires>? AND (agent_first=0 OR history!='[]')`,
           launch,
           now,
         )
         .toArray()[0];
       if (!ticket) return null;
       const duration = Math.min(cap.ttlSeconds * 1000, ticket.hard_expires - ticket.expires);
-      const activeUntil = Math.min(now + duration, ticket.hard_expires);
+      const activeUntil = ticket.agent_first ? ticket.expires : Math.min(now + duration, ticket.hard_expires);
       await this.ctx.storage.setAlarm(Math.min(next ?? until, until, activeUntil));
       return this.ctx.storage.transactionSync(() => {
-        const count = this.sql
-          .exec<{ n: number }>("SELECT count(*) n FROM admissions WHERE bucket=? AND expires>?", bucket, now)
-          .one().n;
-        if (count >= cap.perIp) return "limited" as const;
+        // A first-party invite already consumed its IP admission and started its active clock.
+        if (!ticket.agent_first && this.atIpLimit(bucket, now, cap.perIp)) return "limited" as const;
         const opened = this.sql
           .exec<{ id: string; expires: number }>(
             "UPDATE previews SET launch=NULL, claim=?, expires=? WHERE launch=? AND expires>? RETURNING id,expires",
@@ -221,7 +237,7 @@ export class PreviewDO extends DurableObject<Env> {
             this.now(),
           )
           .toArray()[0];
-        if (opened) this.sql.exec("INSERT INTO admissions VALUES (?,?)", bucket, until);
+        if (opened && !ticket.agent_first) this.sql.exec("INSERT INTO admissions VALUES (?,?)", bucket, until);
         return opened && { ...opened, maxAge: Math.ceil((opened.expires - now) / 1000) };
       });
     });
@@ -238,7 +254,7 @@ export class PreviewDO extends DurableObject<Env> {
     const request = key ? await sha256Hex("key:" + key) : digest;
     const row = this.sql
       .exec<Row>(
-        "SELECT * FROM previews WHERE id=? AND claim IS NOT NULL AND (access=? OR claim=?) AND expires>?",
+        "SELECT * FROM previews WHERE id=? AND (agent_first=1 OR claim IS NOT NULL) AND (access=? OR claim=?) AND expires>?",
         id,
         access,
         access,

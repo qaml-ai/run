@@ -20,3 +20,24 @@ export function signAcceptance(source: Acceptance, overrides: JWTPayload = {}) {
     .setProtectedHeader({ alg: "ES256", typ: "preview-fixture+jwt" })
     .sign(privateKey);
 }
+
+const issuer = await generateKeyPair("ES256");
+export const invitePublicKey = JSON.stringify(await exportJWK(issuer.publicKey));
+
+// A channel can deliver an invite privately. Neither channel nor client chooses its allowance.
+export function signInvite(campaign: string, overrides: JWTPayload = {}) {
+  return new SignJWT({
+    partner: "camelrun",
+    campaign,
+    acceptedRun: crypto.randomUUID(),
+    variant: "invite",
+    scope: "preview:redeem",
+    ...overrides,
+  })
+    .setProtectedHeader({ alg: "ES256", typ: "preview-invite+jwt" })
+    .setIssuer("urn:camelrun:invites")
+    .setAudience("urn:camelrun:preview")
+    .setIssuedAt()
+    .setExpirationTime(overrides.exp ?? "1h")
+    .sign(issuer.privateKey);
+}

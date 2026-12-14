@@ -13,21 +13,23 @@ type Verifier = (proof: string) => Promise<Acceptance | undefined>;
 const identifier = (v: unknown): v is string => typeof v === "string" && /^[a-zA-Z0-9_-]{1,96}$/.test(v);
 
 // Internal synthetic protocol only. A live partner verifier needs a separately confirmed contract.
-function fixtures(raw: string): Verifier {
+function fixtures(raw: string, invite = false): Verifier {
   return async (proof) => {
     try {
       const key = JSON.parse(raw);
       if (key.kty !== "EC" || key.crv !== "P-256" || "d" in key) return;
       const { payload } = await jwtVerify(proof, await importJWK(key, "ES256"), {
         algorithms: ["ES256"],
-        typ: "preview-fixture+jwt",
-        issuer: "urn:camelrun:fixture",
+        typ: invite ? "preview-invite+jwt" : "preview-fixture+jwt",
+        issuer: invite ? "urn:camelrun:invites" : "urn:camelrun:fixture",
         audience: "urn:camelrun:preview",
         requiredClaims: ["iat", "exp"],
-        maxTokenAge: 120,
+        maxTokenAge: invite ? 3600 : 120,
       });
       const { partner, accepted, campaign, acceptedRun, variant } = payload;
-      if (partner !== "freebuff" || accepted !== true) return;
+      if (invite) {
+        if (payload.scope !== "preview:redeem" || partner !== "camelrun") return;
+      } else if (partner !== "freebuff" || accepted !== true) return;
       if (identifier(campaign) && identifier(acceptedRun) && identifier(variant)) return { campaign, acceptedRun, variant };
     } catch {
       // Missing, invalid, or stale fixture evidence cannot open a grant.
@@ -48,6 +50,12 @@ async function allowed(env: Env, key: string, limit: number, windowMs = 60_000) 
   return (await env.SIGNUP_GUARD_DO.getByName("preview:" + key).take(limit, windowMs)).allowed;
 }
 
+async function edgeBucket(request: Request, secret: string) {
+  const ip = request.headers.get("x-internal-preview-ip");
+  if (!ip || !/^[a-fA-F0-9:.]{3,45}$/.test(ip)) return;
+  return computeRawHmacHex("preview-ip:" + authRateLimitIp(ip), secret);
+}
+
 async function humanGate(
   env: Env,
   request: Request,
@@ -55,9 +63,9 @@ async function humanGate(
   action: "preview_activate" | "preview_claim",
   token: unknown,
 ): Promise<Response | string> {
-  const ip = request.headers.get("x-internal-preview-ip");
-  if (!ip || !/^[a-fA-F0-9:.]{3,45}$/.test(ip)) return result(403);
-  const bucket = await computeRawHmacHex("preview-ip:" + authRateLimitIp(ip), secret);
+  const bucket = await edgeBucket(request, secret);
+  if (!bucket) return result(403);
+  const ip = request.headers.get("x-internal-preview-ip")!;
   if (!(await allowed(env, action + ":hard:" + bucket, 12))) return result(429);
   const routine = await allowed(env, action + ":routine:" + bucket, 3);
   if (routine && token === undefined) return bucket;
@@ -108,7 +116,7 @@ export async function previewRequest(
   verify?: Verifier,
 ) {
   const { pathname, origin } = new URL(request.url);
-  const secret = env.PREVIEW_PARTNER_SECRET;
+  const secret = env.PREVIEW_IP_SECRET;
   if (
     isProductionRuntime(env) ||
     env.PREVIEW_ENABLED !== "fixture" ||
@@ -116,22 +124,42 @@ export async function previewRequest(
     !identifier(env.PREVIEW_CAMPAIGN) ||
     !secret ||
     secret.trim().length < 32 ||
-    (!env.PREVIEW_FIXTURE_PUBLIC_KEY && !verify) ||
+    (!env.PREVIEW_INVITE_PUBLIC_KEY && !env.PREVIEW_FIXTURE_PUBLIC_KEY && !verify) ||
     !limits(env.PREVIEW_LIMITS)
   )
     return result(404);
-  const ledger = env.PREVIEW_DO.getByName("freebuff:" + env.PREVIEW_CAMPAIGN);
+  const ledger = env.PREVIEW_DO.getByName("preview:" + env.PREVIEW_CAMPAIGN);
   const post = request.method === "POST";
   if (pathname === "/v2/previews/page" && request.method === "GET") return previewPage();
-  if (pathname === "/v2/previews/issue" && post) {
-    if (!constantTimeEqual(request.headers.get("authorization") ?? "", "Bearer " + secret)) return result(401);
-    if (!(await allowed(env, "issue:freebuff:" + env.PREVIEW_CAMPAIGN, 20))) return result(429);
-    const { proof, model } = await read(request);
-    if (model !== undefined && model !== template.model) return result(400);
-    const source =
-      typeof proof === "string" &&
-      proof.length <= 2048 &&
-      (await (verify ?? fixtures(env.PREVIEW_FIXTURE_PUBLIC_KEY!))(proof));
+  const redeem = pathname === "/v2/previews/redeem";
+  if ((redeem || pathname === "/v2/previews/issue") && post) {
+    const auth = request.headers.get("authorization") ?? "";
+    let bucket: string | undefined;
+    let source: Acceptance | undefined;
+    if (redeem) {
+      if (!env.PREVIEW_INVITE_PUBLIC_KEY) return result(404);
+      bucket = await edgeBucket(request, secret);
+      if (!bucket) return result(403);
+      if (!(await allowed(env, "redeem:" + bucket, 12))) return result(429);
+      if (!auth.startsWith("Bearer ") || auth.length > 2055) return result(401);
+      if (request.headers.has("x-api-key")) return result(400);
+      try {
+        // A bodyless POST can arrive at the service binding as an empty stream.
+        await readStreamBounded(request.body, request.headers.get("content-length"), 0);
+      } catch {
+        return result(400);
+      }
+      source = await fixtures(env.PREVIEW_INVITE_PUBLIC_KEY, true)(auth.slice(7));
+    } else {
+      const partner = env.PREVIEW_PARTNER_SECRET;
+      if (!partner || partner.trim().length < 32 || (!env.PREVIEW_FIXTURE_PUBLIC_KEY && !verify)) return result(404);
+      if (!constantTimeEqual(auth, "Bearer " + partner)) return result(401);
+      if (!(await allowed(env, "issue:freebuff:" + env.PREVIEW_CAMPAIGN, 20))) return result(429);
+      const { proof, model } = await read(request);
+      if (model !== undefined && model !== template.model) return result(400);
+      if (typeof proof === "string" && proof.length <= 2048)
+        source = await (verify ?? fixtures(env.PREVIEW_FIXTURE_PUBLIC_KEY!))(proof);
+    }
     if (
       !source ||
       source.campaign !== env.PREVIEW_CAMPAIGN ||
@@ -139,7 +167,7 @@ export async function previewRequest(
       !identifier(source.acceptedRun)
     )
       return result(403);
-    const issued = await ledger.issue(source);
+    const issued = await ledger.issue(source, bucket);
     if (issued === "full") return result(429);
     if (issued === "stopped") return result(503);
     return issued ? result(201, issued) : result(409);

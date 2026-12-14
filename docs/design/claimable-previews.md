@@ -1,4 +1,4 @@
-# A temporary agent signup for Freebuff
+# Agent-first onboarding with one-time invites
 
 **Local prototype only.** The onboarding harness supplies the only SQLite binding, accepted receipts and responder.
 Only the onboarding Worker entry installs the preview adapter. Its runtime guard also refuses production settings. No live Freebuff verifier, provider, deployment configuration,
@@ -11,18 +11,46 @@ See the [launch review and disabled edge rules](../operations/claimable-preview-
 From `v2/` with the usual dependencies installed, run the following.
 
 ```sh
-node --experimental-strip-types --test tests/onboarding-previews.test.ts
-# Full readiness check including both browser journeys
+# First-party API and SDK proof without Chromium or partner credentials
+NODE_ENV=test WRANGLER_SEND_METRICS=false XDG_CONFIG_HOME=/tmp/xdg WRANGLER_LOG_PATH=.wrangler/logs \
+  node --experimental-strip-types --test --test-name-pattern="first-party|headless" tests/onboarding-previews.test.ts
+# Full readiness check including all three browser journeys
 CHROMIUM_PATH=/usr/bin/chromium npm run test:preview-staging
 ```
 
-The second test drives the page in Chromium twice, once with no widget and once with a mocked expired
-challenge and a successful retry. It intercepts every page request and uses the local ingress and
+The second command tests the invite path plus two optional partner journeys, one routine and one with a
+mocked expired challenge and a successful retry. It intercepts every page request and uses the local ingress and
 Worker. It opens the one-use link, sees an order update, asks which order, clicks **Keep this agent**, substitutes
 the onboarding Google flow for the sign-in screen and checks navigation to the created agent. The harness stubs
 console SPA assets. It does not test a live Google prompt, a rendered agent dashboard or a Freebuff surface.
 
-## Boundaries and sequence
+## First-party path
+
+Following [Claimable Neon](https://neon.com/claimable-neon) and its
+[implementation](https://github.com/neondatabase/claimable-neon), the integration uses a revocable,
+resource-scoped credential before the human gets a separate handoff. The preview adapter checks each
+call. An invite link cannot open until a successful SDK/API reply exists. The integration holds the
+fragment privately until that point. The limits below are specific to this experiment.
+
+1. A trusted issuer signs a random invite ID, campaign and original variant for one hour with
+   `preview:redeem` scope. Give the invite privately to the integration. Never paste it into chat,
+   a command line, a URL, telemetry or a model context. The local issuer generates a fresh key pair.
+   Future docs or CLI entry points can use the same admission policy. Visiting a page grants nothing.
+2. Send an empty POST to `/v2/previews/redeem` with the invite as the bearer. Trusted ingress
+   supplies the IP. The Worker checks the attempt window, signature, type, issuer, audience, age,
+   expiry, scope, campaign and source. The campaign object serializes the one-time ID with cohort
+   and IP admission. Rotating IPs cannot restore an invite. Shared NAT users can wait for a slot
+   while their invite remains valid. No browser, widget, partner or account is needed.
+3. Use the response's scoped `apiKey` and session `id` in memory for the Managed Agents SDK below.
+   Redemption starts the fixed active window. A useful first reply must be visible in the SDK history
+   and the meter before opening a browser. Return the private `launchUrl` only to the invite holder
+   via trusted UI. Whoever opens that one-use fragment can see this temporary synthetic conversation.
+   Redacted logs and an isolated handoff are essential. Losing the response requires operator review.
+4. Opening the link neither repeats a successful smoke turn nor resets admission, clock or budget.
+   **Keep this agent** signs the human in to save the fixed template only. No transcript, preview
+   credit or credential moves to the workspace. Normal signup protections and entitlements apply.
+
+## Optional partner path and shared session behavior
 
 1. Console signup normally creates a tenant, enforces signup protections and handles starter credit.
    The preview never invokes these paths. A server with the dedicated synthetic partner secret posts a proof
@@ -30,9 +58,9 @@ console SPA assets. It does not test a live Google prompt, a rendered agent dash
    The test issuer signs a two-minute ES256 acceptance with an ephemeral key. The Worker checks the
    configured public key, issuer, audience, type, age, expiry, partner and acceptance before issuance.
    Re-signing a run cannot refresh its ticket. This synthetic format makes no assumption about Freebuff. Neither a click ID, UTM, a run ID nor a
-   conversion can open an allowance. The only partner is Freebuff and exactly one campaign is configured.
+   conversion can open an allowance. The only partner fixture is Freebuff. Leave its secret and verification key absent for the invite pilot.
 2. One SQLite Durable Object per campaign reserves a pending record keyed by a digest of partner, campaign
-   and accepted run. Replay, including a changed variant, gets 409 and cannot recover a secret or reset usage.
+   and accepted run. Replay, including a changed variant, is refused and cannot recover a secret or reset usage.
    The server gets an inactive scoped integration credential and a browser launch link. Keep the former in
    trusted integration storage. Deliver the latter directly to the visitor outside any model transcript.
    The issue response includes the last activation time (`ticketExpires`) and the absolute cutoff
@@ -41,12 +69,12 @@ console SPA assets. It does not test a live Google prompt, a rendered agent dash
 3. The page removes the fragment and exchanges it with a same-origin POST. Public ingress strips internal
    headers and attaches the platform client IP. The campaign object atomically limits activations by keyed
    IP digest over ten minutes and consumes the ticket. It stores no raw IP. The partner server IP is irrelevant.
-   Only now can either the integration or the HttpOnly, Secure, SameSite=Strict browser cookie run a turn.
+   Only now can either the partner integration or the HttpOnly, Secure, SameSite=Strict browser cookie run a turn.
    Repeated activation or claim attempts trigger a Turnstile step-up. The referral itself never triggers one.
    See `v2/docs/SIGNUP_ABUSE.md` for the fixture thresholds and optional WAF rollout.
    The first successful exchange atomically consumes the ticket and sets the browser and integration
    deadline to activation time plus the shorter of the original and current active windows, capped at
-   `hardExpires`. This is the only transition that starts the active clock. Retry, sign-in, refresh, claim
+   `hardExpires`. This starts the active clock for partner tickets only. Retry, sign-in, refresh, claim
    and API calls cannot renew the acceptance, reset the allowance or extend this deadline.
    One active browser preview per origin is supported. The user can refresh in that browser.
 4. The usual Managed Agents facade requires a tenant key. Only a preview-prefixed bearer or x-api-key on
@@ -93,7 +121,8 @@ lost handoff recovery, IPv6 rotation, shared NAT and link scanners. Require a tr
 
 ### Delivery and expiry
 
-Proposed fixture timings are **60 minutes to open** from issue (`ticketTtlSeconds=3600`) and **30 minutes
+For first-party invites, use one hour to redeem and 30 minutes from redemption, including claim.
+For optional partner tickets, proposed fixture timings are **60 minutes to open** from issue (`ticketTtlSeconds=3600`) and **30 minutes
 to use and claim** from first activation (`ttlSeconds=1800`). A link first opened at minute 54 works until
 minute 84. Even a last-second activation ends by minute 90. An unopened ticket is unusable at minute 60.
 Both durations must be positive and together must fit within 24 hours. The existing alarm clears access,

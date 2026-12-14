@@ -209,7 +209,7 @@ export default {
     // public hostname. Forward with the host, path and body unchanged (SigV4-signed AgentCore requests keep verifying),
     // minus the internal headers only the ingress may set.
     if (isApiHost(hostname) && isV2Path(pathname)) {
-      if (pathname === "/v2/previews/browser") {
+      if (pathname === "/v2/previews/browser" || pathname === "/v2/previews/redeem") {
         const edge = new Request(withoutInternalHeaders(request));
         const ip = request.headers.get("cf-connecting-ip");
         if (ip) edge.headers.set("x-internal-preview-ip", ip);

@@ -389,7 +389,7 @@ export default {
     const preview = handlePreviewRequest(request, env, ctx, upsertKeyedAgent);
     if (preview) return preview;
     if (url.pathname === "/_onboarding/preview" && request.headers.get("x-admin-key") === env.ADMIN_SECRET) {
-      const fixture = env.PREVIEW_DO.getByName("freebuff:" + env.PREVIEW_CAMPAIGN);
+      const fixture = env.PREVIEW_DO.getByName("preview:" + env.PREVIEW_CAMPAIGN);
       if (request.method === "POST") {
         const {tenant, agent, advanceSeconds, providerFault, stopped} = await request.json();
         if (typeof stopped === "boolean") await fixture.setStopped(stopped);

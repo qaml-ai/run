@@ -1,8 +1,8 @@
-import { fixturePublicKey, signAcceptance } from "./helpers/preview-acceptance.ts";
+import { fixturePublicKey, signAcceptance, invitePublicKey, signInvite } from "./helpers/preview-acceptance.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import Anthropic from "@anthropic-ai/sdk";
+import { previewClient, redeem } from "./helpers/preview-client.ts";
 import { browse, ORIGIN, TURNSTILE_PASS, startOnboardingStack, teamBrowser, type Stack } from "./helpers/onboarding.ts";
 
 const secret = "local-fixture-only-not-a-partner-key";
@@ -28,6 +28,7 @@ const vars = {
   PREVIEW_CAMPAIGN: "pilot",
   TEAMS_ENABLED: "true",
   PREVIEW_LIMITS: JSON.stringify(caps),
+  PREVIEW_IP_SECRET: crypto.randomUUID(),
   PREVIEW_PARTNER_SECRET: secret,
   PREVIEW_FIXTURE_PUBLIC_KEY: fixturePublicKey,
 };
@@ -83,20 +84,7 @@ test("preview: accepted receipt to SDK events, console OAuth and one new workspa
   assert.equal((await send(stack, p, message("x".repeat(3000)))).status, 413);
   assert.equal((await send(stack, p, { events: [{ type: "user.tool_result", content: [] }] })).status, 400);
   assert.equal((await stack.ingress("/v2/me", { headers: { Authorization: "Bearer " + p.apiKey } })).status, 401);
-  const client = new Anthropic({
-    baseURL: ORIGIN + "/anthropic",
-    apiKey: p.apiKey,
-    maxRetries: 0,
-    fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const req = new Request(input, init);
-      const url = new URL(req.url);
-      return stack.ingress(url.pathname + url.search, {
-        method: req.method,
-        headers: req.headers,
-        body: req.method === "GET" ? undefined : await req.arrayBuffer(),
-      });
-    }) as typeof fetch,
-  });
+  const client = previewClient(stack, p.apiKey);
   await client.beta.sessions.events.send(p.id, message("synthetic-blue") as never);
   await client.beta.sessions.events.send(p.id, message("synthetic-blue") as never);
   const list = await client.beta.sessions.events.list(p.id);
@@ -545,4 +533,75 @@ test("preview: stopping the campaign revokes outstanding grants without resettin
   assert.equal((await issue(stack, "one")).status, 409);
   assert.equal((await issue(stack, "two")).status, 409);
   assert.equal((await issue(stack, "third")).status, 201);
+});
+
+test("preview: first-party invites require a trusted IP and one scoped redemption across rotated addresses", async (t) => {
+  const { PREVIEW_FIXTURE_PUBLIC_KEY, PREVIEW_PARTNER_SECRET, ...common } = vars;
+  const stack = await startOnboardingStack(t, {
+    vars: { ...common, PREVIEW_INVITE_PUBLIC_KEY: invitePublicKey, PREVIEW_LIMITS: JSON.stringify({ ...caps, perIp: 1 }) },
+  });
+  const token = await signInvite("pilot");
+  assert.equal((await issue(stack, "one")).status, 404);
+  assert.equal((await redeem(stack, token, "", "192.0.2.99")).status, 403);
+  const override = await stack.ingress("/v2/previews/redeem", {
+    method: "POST",
+    headers: { Authorization: "Bearer " + token },
+    body: JSON.stringify({ model: "other" }),
+  });
+  assert.equal(override.status, 400);
+  for (const invalid of [
+    "click",
+    await signAcceptance(receipts.one),
+    await signInvite("other"),
+    await signInvite("pilot", { exp: 1 }),
+    await signInvite("pilot", { scope: "agent:admin" }),
+  ])
+    assert.equal((await redeem(stack, invalid)).status, 403);
+  assert.equal((await audit(stack)).usage.pending, 0);
+  const ips = ["192.0.2.11", "192.0.2.12"];
+  const results = await Promise.all(ips.map((ip) => redeem(stack, token, ip)));
+  assert.deepEqual(results.map((r) => r.status).sort(), [201, 409]);
+  const i = results.findIndex((r) => r.ok);
+  const p = await results[i].json<Issued>();
+  assert.equal((await redeem(stack, await signInvite("pilot"), ips[i], "198.51.100.2")).status, 429);
+  assert.equal((await redeem(stack, token, "192.0.2.13")).status, 409);
+  assert.equal((await stack.ingress("/v2/me", { headers: { Authorization: "Bearer " + p.apiKey } })).status, 401);
+  const client = previewClient(stack, p.apiKey);
+  const prompt = message("Show me a sample order update.");
+  await client.beta.sessions.events.send(p.id, prompt as never);
+  await client.beta.sessions.events.send(p.id, prompt as never);
+  const history = await client.beta.sessions.events.list(p.id);
+  assert.match(JSON.stringify(history.data), /agent.message.*Order #1042 shipped/);
+  const { ledger } = await audit(stack);
+  assert.equal(ledger.admitted, 1);
+  assert.equal(ledger.verified, 1);
+  assert.ok(ledger.measured > 0 && ledger.measured <= ledger.reserved);
+  await stack.admin("/_onboarding/preview", { method: "POST", body: { advanceSeconds: 60 } });
+  const opened = await teamBrowser(stack).call("/v2/previews/browser", { ticket: p.launchUrl.split("#")[1] });
+  assert.equal(opened.status, 200);
+  assert.equal((await opened.json<{ expires: number }>()).expires, p.hardExpires);
+  assert.equal((await send(stack, p, message("second"))).status, 200);
+  assert.equal((await send(stack, p, message("third"))).status, 429);
+  await stack.admin("/_onboarding/preview", { method: "POST", body: { advanceSeconds: 61 } });
+  assert.equal((await send(stack, p)).status, 401);
+  assert.equal((await redeem(stack, token, "192.0.2.14")).status, 409);
+  assert.ok((await audit(stack)).clean);
+  assert.equal(stack.turnstile.calls, 0);
+});
+
+test("preview: headless redemption throttles invalid requests and honors the campaign stop", async (t) => {
+  const stack = await startOnboardingStack(t, { vars: { ...vars, PREVIEW_INVITE_PUBLIC_KEY: invitePublicKey } });
+  const token = await signInvite("pilot");
+  for (let i = 1; i <= 12; i++) assert.equal((await redeem(stack, "invalid", "2001:db8::" + i)).status, 403);
+  assert.equal((await redeem(stack, token, "2001:db8::ff")).status, 429);
+  const active = await redeem(stack, token);
+  assert.equal(active.status, 201);
+  const p = await active.json<Issued>();
+  const premature = await teamBrowser(stack).call("/v2/previews/browser", { ticket: p.launchUrl.split("#")[1] });
+  assert.equal(premature.status, 410);
+  await stack.admin("/_onboarding/preview", { method: "POST", body: { stopped: true } });
+  assert.equal((await send(stack, p)).status, 401);
+  assert.equal((await redeem(stack, await signInvite("pilot"))).status, 503);
+  assert.equal((await audit(stack)).ledger.admitted, 0);
+  assert.equal(stack.turnstile.calls, 0);
 });

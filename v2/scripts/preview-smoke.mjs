@@ -1,11 +1,13 @@
 // Optional local click-through. All requests go to the onboarding fixture, including the sign-in redirect.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { fixturePublicKey, signAcceptance } from "../tests/helpers/preview-acceptance.ts";
+import { fixturePublicKey, signAcceptance, invitePublicKey, signInvite } from "../tests/helpers/preview-acceptance.ts";
+import { previewClient, redeem } from "../tests/helpers/preview-client.ts";
 import { chromium } from "playwright-core";
 import { ORIGIN, browse, cookieJar, startOnboardingStack } from "../tests/helpers/onboarding.ts";
 
-for (const elevated of [false, true]) test(`Keep this agent through synthetic Google sign-in (step-up ${elevated})`, async (t) => {
+for (const mode of ["invite", "partner", "step-up"]) test(`Keep this agent through synthetic Google sign-in (${mode})`, async (t) => {
+  const elevated = mode === "step-up";
   const secret = crypto.randomUUID();
   const stack = await startOnboardingStack(t, {
     vars: {
@@ -13,8 +15,10 @@ for (const elevated of [false, true]) test(`Keep this agent through synthetic Go
       CAMELFS_BACKEND: "http",
       PREVIEW_CAMPAIGN: "demo",
       TEAMS_ENABLED: "true",
-      PREVIEW_PARTNER_SECRET: secret,
-      PREVIEW_FIXTURE_PUBLIC_KEY: fixturePublicKey,
+      PREVIEW_IP_SECRET: crypto.randomUUID(),
+      ...(mode === "invite"
+        ? { PREVIEW_INVITE_PUBLIC_KEY: invitePublicKey }
+        : { PREVIEW_PARTNER_SECRET: secret, PREVIEW_FIXTURE_PUBLIC_KEY: fixturePublicKey }),
       PREVIEW_LIMITS: JSON.stringify({
         perIp: 1,
         runs: 3,
@@ -33,12 +37,25 @@ for (const elevated of [false, true]) test(`Keep this agent through synthetic Go
       }),
     },
   });
-  const issued = await stack.ingress("/v2/previews/issue", {
+  const issued = mode === "invite" ? await redeem(stack, await signInvite("demo")) : await stack.ingress("/v2/previews/issue", {
     method: "POST",
     headers: { Authorization: "Bearer " + secret },
     body: JSON.stringify({ proof: await signAcceptance({ campaign: "demo", acceptedRun: "sample", variant: "A" }) }),
   });
   assert.equal(issued.status, 201);
+  const grant = await issued.json();
+  if (mode === "invite") {
+    const client = previewClient(stack, grant.apiKey);
+    await client.beta.sessions.events.send(grant.id, {
+      events: [{ type: "user.message", content: [{ type: "text", text: "Show me a sample order update." }] }],
+    });
+    const history = await client.beta.sessions.events.list(grant.id);
+    assert.match(JSON.stringify(history.data), /agent.message.*Order #1042 shipped/);
+    const { ledger } = await (await stack.admin("/_onboarding/preview")).json();
+    assert.equal(ledger.verified, 1);
+    assert.ok(ledger.measured > 0 && ledger.measured <= ledger.reserved);
+    assert.equal(stack.turnstile.calls, 0);
+  }
   if (elevated) {
     for (let i = 0; i < 3; i++) await stack.ingress("/v2/previews/browser", {
       method: "POST", headers: { Origin: ORIGIN, "X-Agent-Runtime-Console": "1" },
@@ -96,7 +113,7 @@ for (const elevated of [false, true]) test(`Keep this agent through synthetic Go
       body: await response.text(),
     });
   });
-  await page.goto(ORIGIN + (await issued.json()).launchUrl);
+  await page.goto(ORIGIN + grant.launchUrl);
   if (elevated) await page.getByRole("button", {name:"Retry security check"}).click();
   await page.getByText(/Order #1042 shipped/).waitFor();
   assert.equal(page.url(), ORIGIN + "/console/preview");
@@ -106,6 +123,11 @@ for (const elevated of [false, true]) test(`Keep this agent through synthetic Go
   await page.getByText(/Latest: Which order.*#1042/).waitFor();
   await page.getByRole("button", { name: "Keep this agent" }).click();
   await page.waitForURL(/\/console\/agents\/agt_/);
+  const audit = await (await stack.admin("/_onboarding/preview")).json();
+  assert.equal(audit.ledger.admitted, 2);
+  assert.equal(audit.clean, true);
+  assert.deepEqual(audit.events.map(e => [e.event, e.variant]).sort(),
+    ["claim_completed", "preview_succeeded"].map(event => [event, mode === "invite" ? "invite" : "A"]));
   assert.equal(widgetLoads, elevated ? 1 : 0);
   assert.equal(stack.turnstile.calls, elevated ? 2 : 0);
   assert.equal(stack.luna.calls, 0);

@@ -2668,6 +2668,30 @@
       "note": "Ephemeral public JWK for signed synthetic acceptances"
     },
     {
+      "name": "PREVIEW_IP_SECRET",
+      "kind": "secret",
+      "workers": [
+        "api"
+      ],
+      "required": "test-only",
+      "feature": "claimable previews",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#tests-only",
+      "note": "HMAC key for temporary preview IP buckets"
+    },
+    {
+      "name": "PREVIEW_INVITE_PUBLIC_KEY",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "test-only",
+      "feature": "claimable previews",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#tests-only",
+      "note": "Ephemeral public JWK for first-party invites"
+    },
+    {
       "name": "PREVIEW_PARTNER_SECRET",
       "kind": "secret",
       "workers": [

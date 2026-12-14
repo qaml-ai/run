@@ -33,6 +33,8 @@ export interface Env {
   PREVIEW_LIMITS?: string;
   PREVIEW_FIXTURE_PUBLIC_KEY?: string;
   PREVIEW_PARTNER_SECRET?: string;
+  PREVIEW_IP_SECRET?: string;
+  PREVIEW_INVITE_PUBLIC_KEY?: string;
   PREVIEW_CAMPAIGN?: string;
   PREVIEW_ENABLED?: string;
   SIGNUP_GUARD_DO?: DurableObjectNamespace<SignupGuardDO>;

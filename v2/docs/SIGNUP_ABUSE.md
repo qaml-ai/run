@@ -121,8 +121,9 @@ cannot satisfy signup or substitute for workspace authorization. See `docs/desig
 
 | Surface | Local enforcement |
 | --- | --- |
+| Invite POST `/v2/previews/redeem` | Require trusted ingress. Limit attempts to 12 per IP per minute before signature checks. Serialize successful redemptions with the ten-minute IP limit, signed invite ID, campaign and cohort. No browser challenge or partner setting needed. |
 | Partner POST `/v2/previews/issue` | Require the partner bearer, then limit to 20 requests per rolling minute per Freebuff campaign before reading the receipt or reserving a pending record. Invalid authentication consumes no partner quota. Never serve a browser challenge here. |
-| Activation POST `/v2/previews/browser` with a launch ticket | Require same-origin console headers and trusted ingress IP. Step up on attempt four within one minute. Block beyond 12 attempts per minute, including challenge retries. A separate configurable ten-minute admission cap still applies after verification. History and follow-ups use the existing session and run limits. |
+| Activation POST `/v2/previews/browser` with a launch ticket | Require same-origin console headers and trusted ingress IP. Step up on attempt four within one minute. Block beyond 12 attempts per minute, including challenge retries. The ten-minute admission cap applies to partner activations. Headless invites already consumed admission at redemption. History and follow-ups use the existing session and run limits. |
 | Claim POST `/console/v2/previews/claim` | Require the current console session, CSRF protection, matching workspace and session, and agent administration rights. Apply a separate attempt window with the same thresholds before consuming the claim. |
 
 These thresholds are test choices only. Each action uses a separate SignupGuardDO sliding window.
