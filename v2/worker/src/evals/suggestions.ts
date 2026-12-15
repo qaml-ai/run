@@ -40,7 +40,7 @@ async function generate(env: Env, tenantId: string, target: Target, goal?: strin
   const coverage: Coverage = {
     since, until, scanned: page.runs.length, analyzed: samples.length, truncated: !!page.nextCursor,
     admissionRefusals: admission?.totals.refused, issues: report ? "available" : "unavailable",
-    issuesTruncated: report?.truncated, freshnessLagMs: report?.coverage.freshnessLagMs, deliveryDrops: report?.coverage.deliveryDrops,
+    issuesTruncated: report?.truncated, freshnessLagMs: report?.coverage.freshnessLagMs, deliveryDrops: report?.coverage.deliveryDrops ?? undefined,
   };
   const host = primaryHostname(env);
   const drafts = mine(target, goal, runs, samples, issues, coverage, host ? "https://" + host : "", goals);
