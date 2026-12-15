@@ -4,6 +4,7 @@ import { KV_MAX_AGE_MS, KV_MAX_DEPTH } from "../../worker/src/tenant/admission-q
 import { RUNS_RATE_BUCKET_KEY, writeRateBucketSync } from "../../worker/src/tenant/agents.ts";
 import { opsAdmissionEvents } from "../../worker/src/ops-api.ts";
 import { extractApiError, type Env } from "../../worker/src/types.ts";
+import { withTimeout } from "../../worker/src/lib/reliable.ts";
 import type { Tenant } from "../../worker/src/tenant/context.ts";
 import type { AdmissionInput } from "../../worker/src/admission-events.ts";
 export { AgentDO, SignupGuardDO } from "../../worker/src/index.ts";
@@ -21,9 +22,38 @@ export class TenantDO extends Base {
     this.points = points;
   }
 
+  // Keep the real lease until the test has observed rejection, queueing or expiry.
+  // Only the selected agent waits. Other agents and the queue alarm continue normally.
+  private slotGate?: { agentId: string; held: PromiseWithResolvers<string>; resume: PromiseWithResolvers<void> };
+
+  override async releaseSlot(...args: Parameters<Base["releaseSlot"]>) {
+    const gate = this.slotGate;
+    if (gate && this.ctx.storage.sql.exec(
+      "SELECT 1 FROM active_leases WHERE run_id=? AND agent_id=?", args[0], gate.agentId,
+    ).toArray().length) {
+      gate.held.resolve(args[0]);
+      await gate.resume.promise;
+    }
+    return super.releaseSlot(...args);
+  }
+
   async exercise(action: string, payload?: any) {
     const tenant = this as unknown as Tenant;
     const sql = this.ctx.storage.sql;
+    if (action === "hold-slot") {
+      if (this.slotGate) throw new Error("Slot gate already armed");
+      this.slotGate = { agentId: payload.agentId, held: Promise.withResolvers<string>(), resume: Promise.withResolvers<void>() };
+      return true;
+    }
+    if (action === "slot-held") {
+      if (!this.slotGate) throw new Error("Slot gate not armed");
+      return withTimeout(this.slotGate.held.promise, 10_000, "waiting for blocker to release its slot");
+    }
+    if (action === "resume-slot") {
+      this.slotGate?.resume.resolve();
+      this.slotGate = undefined;
+      return true;
+    }
     if (action === "points") return this.points;
     if (action === "fund") {
       await this.addCredits({ amountUsd: 10, refId: "stripe:fixture_funded", kind: "topup" });
