@@ -6,7 +6,7 @@ import { evalsStub } from "./evals/store.ts";
 import { configOverrides } from "./lib/config-overrides.ts";
 import { apiError } from "./lib/error-codes.ts";
 import { assertModelNotRetired, parsePiModelRef } from "./model-ids.ts";
-import { callTenantRpcOrPending, getTenantStub } from "./tenant-rpc.ts";
+import { callTenantRpcOrPending, getTenantStub, omitWhileUpdating } from "./tenant-rpc.ts";
 import type { AuthContext, Env } from "./types.ts";
 
 export async function experiment(env: Env, auth: AuthContext, action: string, id?: string, input?: unknown) {
@@ -25,7 +25,8 @@ export async function experiment(env: Env, auth: AuthContext, action: string, id
       assertModelNotRetired(candidate.model, env);
       parsePiModelRef(candidate.model, env);
     }
-    return callTenantRpcOrPending("experiment", () => tenant.experiment(action, undefined, { ...parsed.data, candidate }));
+    const saved = await callTenantRpcOrPending("experiment", () => tenant.experiment(action, undefined, { ...parsed.data, candidate }));
+    return { ...saved, lifecycle: "Draft" };
   }
   if (!id && action !== "list") throw apiError("invalid_request", "Supply an experiment id");
   if (action === "test") {
@@ -50,8 +51,9 @@ export async function experiment(env: Env, auth: AuthContext, action: string, id
   if (!("experiments" in result || "state" in result)) return result;
   const items = "experiments" in result ? result.experiments! : [result];
   const ids = items.flatMap(e => e.evalRunId && !e.stoppedAt && (e.state === "draft" || e.state === "discarded") ? [e.evalRunId] : []);
+  // V2-L72: an older eval store can't confirm completion yet. Keep the test link and the state-based label.
   const done = new Set(ids.length ? await callTenantRpcOrPending("evalCompleted", () =>
-    evalsStub(env, tenantId).evalCompleted(ids), "Eval store") : []);
+    evalsStub(env, tenantId).evalCompleted(ids), "Eval store").catch(omitWhileUpdating) : []);
   const views = items.map(e => ({ ...e, lifecycle: e.state === "running" ? "Live" : e.state === "promoted" ? "Applied"
     : e.state === "stopped" || e.stoppedAt || (e.evalRunId && done.has(e.evalRunId)) ? "Tested" : "Draft" }));
   return "experiments" in result ? { experiments: views } : views[0]!;

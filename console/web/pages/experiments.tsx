@@ -196,7 +196,9 @@ function ExperimentDetail({ id }: { id: string }) {
                 Restore the previous settings for all actors on future runs. This reverses these changes and leaves traffic stopped.
               </ConfirmChange>}
             </>} />
-          {state === "promoted" && !data.canUndo &&
+          {(state === "draft" || state === "stopped" || state === "promoted") && !data.confirmation &&
+            <p className="mb-4">camelRun is updating. Refresh to review changes to live traffic.</p>}
+          {state === "promoted" && data.canUndo === false &&
             <p className="mb-4">There is no matching previous configuration to restore. Review the current settings before making another change.</p>}
           {testing && <TestDialog experiment={id} close={() => setTesting(false)} />}
           {data.evalRunId && <Link className="mb-4 block break-all underline" to={`evals?set=${encodeURIComponent(data.evalSet ?? "")}&run=${encodeURIComponent(data.evalRunId)}`}>Test results · {data.evalRunId}</Link>}

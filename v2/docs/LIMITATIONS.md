@@ -5,6 +5,7 @@ ledger remains in `docs/design/camel-fs-v0-limitations.md`.
 
 | ID | Recorded | Limitation | Fix |
 | --- | --- | --- | --- |
+| V2-L72 | 2026-12-15 | During a deferred update, a missing completion lookup blocked experiment reads and discard replies. A missing confirmation preview blocked detail reads. Improvement edits and dismissals also required the new review RPC. | Keep the experiment and its test link available while those reads update. Use the previous review RPC only for compatible draft changes. Keep confirmation and undo checks mandatory. |
 | V2-L70 | 2026-12-15 | During deferred updates the eval store returned 503 for about 15 minutes and TenantDO for longer. The console showed a red error. | CE-162 gives clients a shared retry delay and the console a neutral update notice with automatic and manual retry. |
 | V2-L1 | 2026-11-29 | The v1 deletion removed Stripe checkout and webhook handling. The v2 console could not sell credit, and only administrative grants could fund tenants. | Restore authenticated checkout, signature-verified payment events and idempotent reversals in `v2/worker/src/billing-stripe.ts`. Deployment and Stripe endpoint registration remain operator work. |
 | V2-L2 | 2026-11-29 | Ops revenue classified every `topup` ledger row as a purchase, including migrated v1 balances and administrative adjustments. First-party reserve replenishment already uses `grant`. | Count purchase revenue only for positive `topup` rows whose `ref_id` starts with `stripe:`. Historical balances and ledger rows are unchanged. |

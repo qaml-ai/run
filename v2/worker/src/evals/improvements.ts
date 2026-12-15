@@ -8,7 +8,7 @@ import { listV2Models } from "../models.ts";
 import { redactTranscriptText } from "../ops-transcripts.ts";
 import { getSkillStore, selectSkillsBySelectors } from "../skills.ts";
 import { requestsDefaultModel } from "../starter-credit.ts";
-import { callTenantRpcOrPending, getTenantStub } from "../tenant-rpc.ts";
+import { callTenantRpcOrPending, getTenantStub, isMissingRpcMethod } from "../tenant-rpc.ts";
 import type { AuthContext, Env } from "../types.ts";
 import type { Base, Improvement, Patch, Ref, Review } from "./improvement-store.ts";
 import type { Suggestion, Target } from "./mine.ts";
@@ -213,7 +213,16 @@ export async function handleImprovements(env: Env, auth: AuthContext, action: ke
   let d = await load(args);
   const liveIds = new Set(d.evidence.map(e => e.runId));
   const { id, revision, target } = d;
-  const review = (input: Review) => callTenantRpcOrPending("confirmReview", () => store.confirmReview(input), "Eval store");
+  const review = (input: Review) => callTenantRpcOrPending("confirmReview", async () => {
+    try {
+      return await store.confirmReview(input);
+    } catch (err) {
+      // V2-L72: the old store checked the same draft revision, but cannot guard Apply or Undo.
+      if ((input.action !== "edit" && input.action !== "dismiss") || !isMissingRpcMethod(err, "confirmReview")) throw err;
+      const legacy = store as typeof store & { reviewImprovement(draft: typeof input): Promise<Improvement> };
+      return legacy.reviewImprovement(input);
+    }
+  }, "Eval store");
   if (action === "get" && d.canUndo) {
     d.canUndo = target.agent ? await getAgentStub(env, target.agent).canUndoApply(id)
       : await tenant.canUndoDefinitionApply(target.definitionSlug!, id);
