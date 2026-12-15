@@ -238,7 +238,7 @@ GROUP BY tenant, what ORDER BY n DESC LIMIT 50
 
 | Event | Sent when | `data` |
 |---|---|---|
-| `ops.canary_failed` | a canary tick had a failed check | `tick`, `failed: [{ check, model, httpStatus, code, detail }]`, `passed` |
+| `ops.canary_failed` | a canary tick had a failed check | `tick`, `failed: [{ check, model, httpStatus, code, detail, diagnostics? }]`, `passed` |
 | `ops.analytics_alert` | a failure class reached its threshold in the last 15 minutes | `tick`, `window`, `spikes: [{ class, count, threshold, models }]` |
 | `ops.speed_alert` | time to first tool crossed the p90 threshold | `tick`, `window`, `metric`, `threshold_ms`, `runs`, `p50_ms`, `p90_ms`, `p99_ms`, `by_boot_source_and_size` |
 | `ops.funding_blocked` | an operator tenant got a 402 `monthly_cap_exceeded` or `insufficient_credits`; at once, at most once an hour per tenant | `tenantId`, `code`, `message`, `model`, `billing`, `surface`, `headroom` |
@@ -403,6 +403,9 @@ it never falls back to the default.
 runs one `echo` with bash, and records `canary_check` with `blob3 = 'canary:first_command'`: `double12` is create
 to first command (the agent's PUT to the start of its first tool call), `double13` `firstToolMs`, `double14`
 `vmBootMs`, `double15` `firstTokenMs`, and `blob15`/`blob16` the boot source and size. The agent is deleted afterwards.
+If the check fails after the run returns, the alert includes `diagnostics.finalText` and up to four
+`diagnostics.toolCalls` with `name`, `ok` and `output` when available from history. Final text and each output
+are redacted and clipped to 300 characters before delivery.
 Each check costs one cheap model call and one cold VM boot. It needs `CANARY_TENANT_KEY`.
 
 By hand:
