@@ -28,7 +28,7 @@ import { concreteModelId } from "../model-ids.ts";
 import { modelErrorFromProvider, scrubProviderError } from "./provider-errors.ts";
 import { type ActiveRunRow, type ActiveRunTracker, BG, type RunProgressEvent } from "./engine-shared.ts";
 import { markFirstOutput, readFirstToolMs } from "./run-speed.ts";
-import { flushSettlement } from "./engine-billing.ts";
+import { flushSettlement, renewConcurrencySlotIfDue } from "./engine-billing.ts";
 import { recordEntryMeta } from "./engine-history.ts";
 import { captureTool } from "../agent/otel-tools.ts";
 import { runVerification } from "./engine-verify.ts";
@@ -177,6 +177,8 @@ export function getOrRehydrateActiveTracker(t: Engine): ActiveRunTracker | null 
 export async function reattachActiveTracker(t: Engine): Promise<void> {
   if (t.host.isDestroying() || !t.harness.isOpen()) return;
   const tracker = getOrRehydrateActiveTracker(t);
+  // V2-L58. The 30s pi:active alarm comes through here even during a long gap between deltas.
+  if (tracker?.slotAcquired && !tracker.aborted && t.harness.isActive()) renewConcurrencySlotIfDue(t, tracker);
   if (!canAttachTracker(t, tracker)) return;
 
   const statusRow = t.host.ctx.storage.sql
@@ -758,7 +760,10 @@ export function streamPartial(t: Engine, taskId: number, message: AssistantMessa
     }
     return;
   }
-  if (!tracker.watchHandle || tracker.aborted || tracker.settling) return;
+  if (tracker.aborted || tracker.settling) return;
+  // Thinking and tool arguments can progress without a text event or a live subscriber.
+  t.host.noteRunActivity?.(tracker.runId);
+  if (!tracker.watchHandle) return;
   const events: RunProgressEvent[] = [];
   appendPartial(t, tracker, taskId, message.timestamp, message, events);
   if (events.length && persistStreamProgress(t, tracker, events)) {

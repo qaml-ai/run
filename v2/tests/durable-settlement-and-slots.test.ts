@@ -14,7 +14,8 @@ const { alarm, failRunsForCrashLoop } = await import("../worker/src/agent/mainte
 const { ensureSql } = await import("../worker/src/agent/storage.ts");
 const { SLOT_RELEASE_JOB_FN } = await import("../worker/src/pi/agent-engine.ts");
 const { runDecisionClassifier } = await import("../worker/src/decisions.ts");
-const { executeStatelessRun } = await import("../worker/src/stateless-run.ts");
+const { reattachActiveTracker, streamPartial } = await import("../worker/src/pi/engine-run-tracker.ts");
+const { executeStatelessRun, withStatelessRunAdmission } = await import("../worker/src/stateless-run.ts");
 hooks.deregister();
 
 interface AnalyticsPoint {
@@ -471,4 +472,39 @@ test("failRunsForCrashLoop schedules durable SLOT_RELEASE_JOB_FN alarm jobs that
   assert.deepEqual(released.sort(), ["run-crash-paused", "run-crash-running"]);
   const remainingJobs = db.prepare(`SELECT id FROM camelrun_alarm_jobs WHERE fn = ?1`).all(SLOT_RELEASE_JOB_FN);
   assert.deepEqual(remainingJobs, [], "slot-release jobs are cleared once TenantDO acknowledges release");
+});
+
+test("long model turns keep their slots and signal agent progress without subscribers", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setInterval"] });
+  const events: string[] = [];
+  const tenant = {
+    async acquireOrEnqueueStatelessRun() { return { status: "admitted" }; },
+    async renewSlot(id: string, agent: string) { events.push(`renew ${id} ${agent}`); },
+    async releaseSlot(id: string) { events.push(`release ${id}`); },
+  };
+  const env = { TENANT_DO: { idFromName: (id: string) => id, get: () => tenant } } as unknown as Env;
+  const work: Promise<void>[] = [];
+  const engine = {
+    activeTracker: { runId: "run", slotAcquired: true, slotExpiresAt: Date.now() + 600_000, watchPromise: Promise.resolve() },
+    harness: { isOpen: () => true, isActive: () => true },
+    host: {
+      isDestroying: () => false,
+      env, getConfig: () => ({ id: "agent", tenantId: "tenant" }),
+      noteRunActivity: (id: string) => events.push(`progress ${id}`),
+      ctx: { waitUntil: (p: Promise<void>) => work.push(p) },
+    },
+  } as unknown as Parameters<typeof streamPartial>[0];
+  for (const ms of [300_000, 30_000, 280_000]) {
+    t.mock.timers.tick(ms);
+    await reattachActiveTracker(engine);
+  }
+  streamPartial(engine, 1, { content: [{ type: "thinking", thinking: "still working" }] } as never);
+  await Promise.all(work);
+  assert.deepEqual(events, ["renew run agent", "renew run agent", "progress run"]);
+  events.length = 0;
+  await withStatelessRunAdmission(env, "tenant", { leaseId: "srun", allowQueue: false }, async () => {
+    t.mock.timers.tick(610_000);
+  });
+  t.mock.timers.tick(600_000);
+  assert.deepEqual(events, ["renew srun srun", "renew srun srun", "release srun"]);
 });

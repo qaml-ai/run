@@ -19,7 +19,7 @@ import { gradeAnswer } from "./pi/output-grader.ts";
 import { flattenMessagesForStructuredOutput, structuredOutputFinalizationMessage } from "./pi/structured-output.ts";
 import { logSettlementFailure, settleUsageNow } from "./settlement.ts";
 import { assertByokInfraFunds, platformCreditReserve } from "./tenant/shared.ts";
-import { codedApiError } from "./tenant/admission-queue.ts";
+import { ADMISSION_SLOT_TTL_MS, codedApiError } from "./tenant/admission-queue.ts";
 import { apiError } from "./lib/error-codes.ts";
 import { logEvent, sleep, withTimeout } from "./lib/reliable.ts";
 import type { TenantDO } from "./tenant-do.ts";
@@ -563,6 +563,21 @@ export async function withStatelessRunAdmission<T>(
 
   let acquiredOrQueued = false;
   let mayNeedRelease = false;
+  let renewal: ReturnType<typeof setInterval> | undefined;
+  function admitted(defaultModel?: string, limits?: RunLimitsConfig | null) {
+    signal?.throwIfAborted();
+    // V2-L58. A streaming request can outlive its slot. Text runs supply their own short deadline.
+    if (opts.ttlMs === undefined) {
+      renewal = setInterval(async () => {
+        try {
+          await getTenantStub(env, tenantId).renewSlot(leaseId, leaseId);
+        } catch (error) {
+          logEvent("stateless_run_slot_renew_failed", { leaseId, error }, { level: "warn" });
+        }
+      }, ADMISSION_SLOT_TTL_MS / 2);
+    }
+    return fn(defaultModel, limits);
+  }
   try {
     await opts.onBeforeAcquire?.(tenant);
     signal?.throwIfAborted();
@@ -586,8 +601,7 @@ export async function withStatelessRunAdmission<T>(
       await tenant.checkRateLimit("runs", 1, opts.origin);
       const slot = await tenant.acquireSlot(leaseId, leaseId, opts.ttlMs, undefined, { origin: opts.origin });
       acquiredOrQueued = true;
-      signal?.throwIfAborted();
-      return await fn(slot.defaultModel, slot.runLimits);
+      return await admitted(slot.defaultModel, slot.runLimits);
     }
     if (result.status === "cancelled") throw apiError("cancelled", "Run was cancelled before admission");
     acquiredOrQueued = true;
@@ -633,9 +647,9 @@ export async function withStatelessRunAdmission<T>(
         throw codedApiError(outcome.code, outcome.message);
       }
     }
-    signal?.throwIfAborted();
-    return await fn(defaultModel, runLimits);
+    return await admitted(defaultModel, runLimits);
   } finally {
+    clearInterval(renewal);
     if (acquiredOrQueued || mayNeedRelease || signal?.aborted) {
       const p = getTenantStub(env, tenantId).releaseSlot(leaseId).catch((error) => {
         logEvent("stateless_run_slot_release_failed", { leaseId, error }, { level: "warn" });
