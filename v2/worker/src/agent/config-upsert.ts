@@ -32,6 +32,7 @@ import {
   normalizeSandboxInput,
   type AgentPolicy,
 } from "../lib/agent-policy.ts";
+import { assertToolLists } from "../lib/agent-tool-lists.ts";
 import { normalizeDelegateRoster } from "../lib/delegate-roster.ts";
 import type { EgressSecretBinding } from "../lib/egress-secrets.ts";
 import {
@@ -107,6 +108,7 @@ export function normalizeAgentUpsertInput(
   input: AgentUpsertInput,
   opts: { skipGitHubRepos?: boolean; skipCoding?: boolean } = {},
 ): NormalizedAgentUpsertFields {
+  assertToolLists(input);
   if (input.engine !== undefined && input.engine !== "pi") {
     throw new ApiError(400, "invalid_request", "`engine` must be 'pi'");
   }

@@ -1,0 +1,1 @@
+Agent and definition PUTs now return `400 invalid_request` if `tools` or `mcpServers` is not an array. Use the top-level `builtins` field for suites like `bash`. Agents with previously stored malformed lists can run and finish deleting. If a deletion already reached `failed`, repeat the DELETE.

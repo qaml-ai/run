@@ -718,6 +718,8 @@ with `model_error` and is never executed. Stateless runs fail on the first empty
   }
   ```
   Returns `{ id, key, agentToken, repoId, branch, model, effectiveModel, created: boolean }`.
+  - `tools` and `mcpServers` must be arrays when supplied on agents or definitions. Other values return
+    `400 invalid_request`. Enable suites like `bash` with top-level `builtins`.
   - `If-None-Match: *` makes the `PUT` create-only (V2-L22). When an agent has that key (or that id) it is
     `412 agent_exists` and nothing changes: not the agent's config, not its entry in `GET /v2/agents`, and no run
     starts. Otherwise the agent is created and the answer is the same as a plain `PUT`'s (`201`, `created: true`).
