@@ -109,9 +109,10 @@ test("checkWorkerConfig: a missing required name is an error, a pending one a wa
   assert.ok(gap.notices.some((n) => n.includes(`${testOnly} is a test-only setting`)));
   assert.ok(gap.notices.some((n) => n.includes("LEGACY_FLAG is set but no code reads it")));
 
-  const ingress = checkWorkerConfig("camelrun-v2-ingress", []);
-  assert.ok(ingress.errors.some((e) => /CONSOLE_SESSION_SECRET is missing/.test(e)), "required per Worker: the ingress needs it");
-  assert.ok(!gap.errors.some((e) => /CONSOLE_SESSION_SECRET/.test(e)), "pending only on the production Worker");
+  for (const worker of ["camelrun-v2-prod", "camelrun-v2-prod-tenant", "camelrun-v2-ingress"]) {
+    const { errors } = checkWorkerConfig(worker, []);
+    assert.ok(errors.some((e) => /secret CONSOLE_SESSION_SECRET is missing/.test(e)), worker);
+  }
 
   assert.deepEqual(checkWorkerConfig("camelrun-v2-unknown", []).errors, ["camelrun-v2-unknown is not a production Worker (worker/src/production-config.ts)"]);
 });

@@ -530,12 +530,10 @@
       "feature": "console",
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#secrets",
-      "note": "Seals console session cookies; the same value on both Workers",
+      "note": "Seals console session cookies; the same value on all three Workers",
       "production": {
         "api": {
-          "pending": "missing: scan login on this Worker stays off without it although SCAN_LOGIN_* are set",
-          "owner": "Vercantez",
-          "since": "2026-12-01",
+          "required": true,
           "source": "same-as:ingress"
         },
         "ingress": {
@@ -544,9 +542,7 @@
           "note": "no copy outside the Worker (Varlock spike #1693)"
         },
         "tenant": {
-          "pending": "missing: TenantDO.redeemScanLoginToken needs it once scan login is enabled on the API Worker",
-          "owner": "Vercantez",
-          "since": "2026-12-01",
+          "required": true,
           "source": "same-as:ingress"
         }
       }

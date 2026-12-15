@@ -87,6 +87,7 @@ source into a file outside the repository, readable only by you, and never print
 
 | Name | Kind on `camelrun-v2-prod-tenant` | Source | Why |
 |---|---|---|---|
+| `CONSOLE_SESSION_SECRET` | secret (required) | same value as on `camelrun-v2-ingress` and `camelrun-v2-prod` | `TenantDO.redeemScanLoginToken` |
 | `VAULT_SECRET` | secret (required) | AWS Secrets Manager `camelrun/v2/production/worker` (us-west-2) | seals/opens provider keys, channel/webhook secrets, agent tokens and vault credentials |
 | `OPENROUTER_API_KEY` | secret (required) | same value as `camelrun-v2-prod`'s `OPENROUTER_API_KEY` | `TenantDO` alarm resolves pending OpenRouter generation costs (`tenant/ledger.ts`) |
 | `STRIPE_SECRET_KEY` | secret (required) | AWS Secrets Manager `camelai/agent-runtime/stripe#secretKey` (us-west-2) | `TenantDO` auto top-up Stripe API calls (`auto-top-up.ts`) |
@@ -95,7 +96,6 @@ source into a file outside the repository, readable only by you, and never print
 | `APP_RUNTIME_CREDIT_TENANT_IDS` | secret (required; dashboard var on main) | `camelrun-v2-prod`'s Cloudflare dashboard var | first-party tenant exemptions and credit checks |
 
 Pending (not set on `camelrun-v2-prod` yet; add to both Workers when enabled):
-- `CONSOLE_SESSION_SECRET` (same as `camelrun-v2-ingress`; needed by `TenantDO.redeemScanLoginToken`)
 - `OPS_ABUSE_ALERT_TENANT_ID` (dashboard var; needed by `TenantDO` abuse alert delivery)
 
 Note: if `STRIPE_AUTO_TOP_UP="on"` is ever enabled as a dashboard var on `camelrun-v2-prod`, set it on

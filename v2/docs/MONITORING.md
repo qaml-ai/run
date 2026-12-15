@@ -58,7 +58,7 @@ above. `npm run check:config` (CI) runs it, and `tests/production-config.test.ts
   setting present in production, and a kind mismatch on a name with no `production` need.
 - Run it by hand with a read-only token: `cd v2 && CLOUDFLARE_ACCOUNT_ID=85bbd288051330fb51ee1c86031a299b node
   --experimental-strip-types scripts/check-deployed-config.ts camelrun-v2-prod camelrun-v2-ingress camelrun-v2-prod-camelfs`.
-- `worker/wrangler.production.jsonc` and `ingress/wrangler.jsonc` also list their required secrets in Wrangler's
+- `worker/wrangler.production.jsonc`, `worker/wrangler.production-tenant.jsonc` and `ingress/wrangler.jsonc` list their required secrets in Wrangler’s
   `secrets.required`, so `wrangler deploy` refuses to ship while one is unset, including a deploy by hand outside
   deploy.yml. The test keeps those lists equal to the manifest's required names held as secrets. Dashboard vars are
   not in it, since Wrangler would type them as secrets. Self-hosters are unaffected, since they deploy from the
@@ -72,10 +72,9 @@ These are pending. Each warns in the deploy and, after 3 days, in the ops Health
 | prod | `OPS_ABUSE_ALERT_TENANT_ID` | missing: no abuse, canary or analytics alert reaches anyone. The tenant exists (2026-12-09); it has no receiver webhook yet | a receiver webhook is subscribed and the var is set (below) |
 | prod | `CANARY_TENANT_KEY` | missing: the canary does not run | the canary tenant exists (below) |
 | prod | `EXA_API_KEY` | missing (account out of credit); search falls through to Brave | the Exa account has credit again |
-| prod | `CONSOLE_SESSION_SECRET` | missing: scan login on this Worker stays off although `SCAN_LOGIN_*` are set | scan login is meant to work |
 
 `GEMINI_API_KEY` was pending although production had it since 2026-12-01, so it is now required. `CF_ANALYTICS_API_TOKEN`
-was set on 2026-12-09 and is required since.
+was set on 2026-12-09 and is required since. Ingress, API and tenant all require `CONSOLE_SESSION_SECRET`.
 
 Production holds these vars as secrets (`deployedAs: "secret"`). They are public or not secret, so a var would do.
 Changing the kind is a production change (delete the secret, then deploy the var), so they stay as they are for now:
