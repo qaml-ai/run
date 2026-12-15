@@ -3,7 +3,7 @@ import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
 import { imageHeader, imageIntact, RASTER_IMAGE_MIME_TYPES } from "./lib/image-header.ts";
 import { toolImageKey, type ToolImageRef } from "./tool-images.ts";
-import { z } from "zod";
+import * as z from "zod";
 import { fitImage } from "@earendil-works/pi-durable/images/fit";
 import type { ImageLimits, ImageProcessor } from "@earendil-works/pi-durable/tools";
 import { lazy } from "./lib/lazy.ts";

@@ -11,7 +11,6 @@ import { replayTeamSync, TEAM_SYNC_JOB } from "./team-members.ts";
 import { END_SESSIONS_JOB, retryAccountSessionsEnd, type SessionRotation } from "./account-sessions.ts";
 import { abuseAlarm } from "./abuse.ts";
 import { readProfileOrNull } from "./accounts.ts";
-import { startTraceDrain } from "./otel.ts";
 import { ensureOtelSchema } from "./otel-outbox.ts";
 import { drainTenantWebhookOutbox } from "./cma-webhooks.ts";
 import { adoptLegacyAutomationSchedules, fireCompatTimers } from "./compat.ts";
@@ -570,7 +569,7 @@ export async function runAlarmJob(t: Tenant, job:AlarmJob): Promise<AlarmJobOutc
     else if (id === AUTO_TOP_UP_JOB) next = await t.autoTopUp.run();
     else if(id===TENANT_PENDING_COSTS_JOB) next=await resolvePendingCosts(t);
     else if(id===TENANT_COMPAT_TIMERS_JOB) next=await fireCompatTimers(t);
-    else if(id===TENANT_OTEL_JOB) next=startTraceDrain(t);
+    else if(id===TENANT_OTEL_JOB) next=(await import("./otel.ts")).startTraceDrain(t);
     else if(id===TENANT_WEBHOOK_OUTBOX_JOB) next=await drainTenantWebhookOutbox(t);
     else if(id===TENANT_ADMISSION_QUEUE_JOB) next=await runAdmissionQueueAlarm(t);
     else if(id===TENANT_OBS_OUTBOX_JOB) next=await drainObsOutbox(t);

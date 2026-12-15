@@ -2,7 +2,7 @@
  * Hosted MCP agent and definition configuration schemas, sanitization, thin adapters over core
  * normalization/lifecycle helpers, and UTF-8 byte-bounded `list_agents` / `definition_agents`.
  */
-import { z } from "zod";
+import * as z from "zod";
 import { pickDefined } from "./lib/pick-defined.ts";
 import type { AgentDO } from "./agent-do.ts";
 import { startAgentDeletion } from "./agent-deletion.ts";

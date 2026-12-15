@@ -7,7 +7,6 @@ import { recordCamelRunAnalytics } from "./analytics.ts";
 import { AutoTopUp, AUTO_TOP_UP_JOB, type AutoTopUpAction, type AutoTopUpAuth } from "./auto-top-up.ts";
 import { vaultKeyStatus } from "./crypto.ts";
 import { newActivation } from "./lib/isolate-first.ts";
-import { otelExport } from "./tenant/otel.ts";
 import type { RunReport } from "./pi/run-report-outbox.ts";
 import type { ChannelRuntimeConfig } from "./channels/types.ts";
 import * as cmaWebhooks from "./compat/anthropic/webhook-store.ts";
@@ -397,8 +396,8 @@ export class TenantDO extends DurableObject<Env> {
     accounts.requireProfile(tenant(this));
     return summarize(this.ctx.storage.sql, query);
   }
-  otelExport(action: "get" | "set" | "delete" | "test", agentId?: string, input?: unknown) {
-    return otelExport(tenant(this), action, agentId, input);
+  async otelExport(action: "get" | "set" | "delete" | "test", agentId?: string, input?: unknown) {
+    return (await import("./tenant/otel.ts")).otelExport(tenant(this), action, agentId, input);
   }
   reportRunStates(agentId: string, reports: RunReport[]): Promise<void> { return agents.reportRunStates(tenant(this), agentId, reports); }
 

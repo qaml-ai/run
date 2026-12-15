@@ -8,7 +8,7 @@
  * and `lib/sandbox-dockerfile-api.ts`.
  */
 import type { RegisterFn, Signal, ToolAnn } from "./lib/hosted-tool.ts";
-import { z } from "zod";
+import * as z from "zod";
 import { pickDefined } from "./lib/pick-defined.ts";
 import { assertTenantScope } from "./auth.ts";
 import { DECISION_MODELS_DOC } from "./decision-docs.ts";

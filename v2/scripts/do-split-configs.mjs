@@ -148,6 +148,9 @@ export function rebindPeerConfig(peer, ownerScript, split = "tenant") {
 export function stepConfig(step, main, target, split = "camelfs") {
   const spec = resolveSplit(split);
   const { moved, containerClass, script: targetScript } = spec;
+  // The production API entry omits classes owned by the split Workers. When main hosts
+  // or receives a class, build the full index.ts entry, including the container gateways.
+  const fullBuild = { ...main.build, command: "node scripts/split-build.mjs --require-commit" };
   const live = () => ({ type: "durable-object", storage: "sqlite" });
   const containersOf = (config) => (config.containers ?? []).filter((c) => !(c.class_name in moved));
   const app = containerClass ? (target.containers ?? []).filter((c) => c.class_name in moved) : [];
@@ -163,6 +166,7 @@ export function stepConfig(step, main, target, split = "camelfs") {
     case "r4": {
       const base = {
         ...main,
+        build: fullBuild,
         exports: withExports(main, moved, live),
         durable_objects: bindingsWith(main, moved, pointAt(undefined)),
       };
@@ -194,6 +198,7 @@ export function stepConfig(step, main, target, split = "camelfs") {
       const bindings = bindingsWith(main, moved, pointAt(target.name)).bindings.filter((b) => !containerClass || b.class_name !== containerClass);
       const base = {
         ...main,
+        build: fullBuild,
         exports: withExports(main, moved, () => ({ type: "durable-object", state: "expecting-transfer", storage: "sqlite", transfer_from: target.name })),
         durable_objects: { ...main.durable_objects, bindings },
       };

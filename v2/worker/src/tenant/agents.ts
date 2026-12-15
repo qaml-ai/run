@@ -1,8 +1,7 @@
 import { normalizeRunLimitsConfig, type RunLimitsConfig } from "../lib/run-limits.ts";
 // TenantDO agent index and definitions, run slots and leases, browser sessions, rate limits and run preparation.
 // Moved verbatim from the TenantDO class: each function takes the instance as `t` (see ./context.ts).
-import { deleteDestination, enqueueTrace } from "./otel.ts";
-import { isOtelEnabled } from "./otel-outbox.ts";
+import { deleteDestination, enqueueTrace, isOtelEnabled } from "./otel-outbox.ts";
 import { indexRunReport } from "./runs-index.ts";
 import type { AdmissionOrigin } from "../admission-events.ts";
 import { markRefusal, recordAdmissionEventSync, recordRefusalOnThrow } from "./admission-events.ts";

@@ -2,7 +2,7 @@
  * MCP Tasks extension (`io.modelcontextprotocol/tasks`, spec 2026-07-28) client protocol and unified
  * Streamable HTTP / stateless JSON-RPC transport helpers for camelRun v2.
  */
-import { z } from "zod";
+import * as z from "zod";
 import { authorizationAfter401, askVaultOAuthToken, tenantOAuthStub, vaultOAuthRefOf } from "../compat/vault-oauth.ts";
 import { mcpUrlKey } from "../compat/vaults.ts";
 import { vaultWagRefOf, wagAuthorization } from "../credentials/wag-exchange.ts";

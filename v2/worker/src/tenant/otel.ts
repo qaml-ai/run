@@ -2,13 +2,12 @@ import { getAgentStub } from "../agent/shared.ts";
 import { openSecretBound, sealSecretBound, vaultKeys } from "../crypto.ts";
 import { apiError } from "../lib/error-codes.ts";
 import { maskedHeaders, parseOtelConfig, traceUrl } from "../lib/otel-config.ts";
-import { fetchChecked, retry, withTimeout } from "../lib/reliable.ts";
+import { fetchChecked, withTimeout } from "../lib/reliable.ts";
 import { DEFAULT_OUTBOX_CLAIM_MS } from "../lib/sql-outbox.ts";
 import { encodeTestTrace } from "../otel-encoder.ts";
-import type { RunReport } from "../pi/run-report-outbox.ts";
 import { requireProfile } from "./accounts.ts";
 import type { Tenant } from "./context.ts";
-import { deliveryError, drainTraces, PartialRejection, queueTrace } from "./otel-outbox.ts";
+import { deleteDestination, deliveryError, drainTraces, PartialRejection } from "./otel-outbox.ts";
 import { scheduleJob } from "./runtime.ts";
 import { TENANT_OTEL_JOB } from "./shared.ts";
 
@@ -96,26 +95,6 @@ export async function otelExport(t: Tenant, action: "get" | "set" | "delete" | "
     },
     ...(test && { test }),
   };
-}
-
-export function deleteDestination(sql: SqlStorage, scope: string) {
-  sql.exec("DELETE FROM otel_outbox WHERE scope=?", scope);
-  sql.exec("DELETE FROM otel_config WHERE scope=?", scope);
-}
-
-export function enqueueTrace(t: Tenant, agentId: string, report: RunReport, now: number) {
-  try {
-    if (!queueTrace(t.ctx.storage.sql, agentId, report, now)) return;
-    // Persist the wake with the report. Re-arm after the enclosing transaction, outside the run's RPC.
-    if ((t.alarmJobs.dueAt(TENANT_OTEL_JOB) ?? Infinity) > now) {
-      t.alarmJobs.pushSync({ id: TENANT_OTEL_JOB, fn: TENANT_OTEL_JOB, time: now, retry: "retry" });
-    }
-    t.ctx.waitUntil(retry(() => t.alarmJobs.rearm(), {
-      attempts: 3, baseMs: 25, retryOn: () => true, label: "OTLP alarm rearm",
-    }).catch(() => console.warn("OTLP rearm failed")));
-  } catch {
-    console.warn("OTLP enqueue failed");
-  }
 }
 
 // The shared alarm dispatches jobs serially. Leave a recovery wake for a dead isolate, but never

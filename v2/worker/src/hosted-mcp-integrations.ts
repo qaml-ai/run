@@ -12,7 +12,7 @@
  */
 import { headOf, jsonBytes, largestField, replyParts } from "./lib/mcp-reply.ts";
 import type { RegisterFn, ToolAnn } from "./lib/hosted-tool.ts";
-import { z } from "zod";
+import * as z from "zod";
 import {
   channelEmailDomain,
   channelEvents,

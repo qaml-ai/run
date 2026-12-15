@@ -16,7 +16,7 @@
  */
 import { DECIDE_DOC } from "./decision-docs.ts";
 import type { WorkflowRegister } from "./lib/hosted-tool.ts";
-import { z } from "zod";
+import * as z from "zod";
 import { getAgentStub } from "./agent/shared.ts";
 import { FAN_OUT_MAX_BUDGET_USD } from "./lib/fan-out.ts";
 import { DeadlineError, withTimeout } from "./lib/reliable.ts";

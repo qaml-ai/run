@@ -2,9 +2,9 @@
   "$schema": "../node_modules/wrangler/config-schema.json",
   "name": "camelrun-v2-prod",
   // Built by scripts/split-build.mjs (run from v2/, as deploys and CI do) into separate ES modules: a cold isolate
-  // parses only the modules it uses (v2/docs/COLD_BOOT.md). The source entry is src/index.ts.
+  // parses only the modules it uses (v2/docs/COLD_BOOT.md). The production entry is src/entry-api.ts.
   "main": ".split/index.js",
-  "build": { "command": "node scripts/split-build.mjs --require-commit" },
+  "build": { "command": "node scripts/split-build.mjs --entry worker/src/entry-api.ts --require-commit" },
   "no_bundle": true,
   "find_additional_modules": true,
   "base_dir": ".split",
@@ -183,8 +183,8 @@
   },
   // Durable Object classes, declaratively (`exports`; `migrations` until 2026-12, which a script cannot go back to).
   // CamelfsLineageDO and CamelfsContainerDO were transferred to camelrun-v2-prod-camelfs; TenantDO and SignupGuardDO
-  // were transferred to camelrun-v2-prod-tenant. Their tombstones stay, and so does their class code in src/index.ts,
-  // which a rollback (the reverse transfer) needs. Never a "deleted" state.
+  // were transferred to camelrun-v2-prod-tenant. Keep their tombstones. For a reverse transfer, do-split-configs.mjs
+  // builds src/index.ts with the classes included. Never a "deleted" state.
   // The container application (camelrun-v2-prod) moved with the CamelfsContainerDO namespace.
   "exports": {
     "TenantDO": { "type": "durable-object", "state": "transferred", "transferred_to": "camelrun-v2-prod-tenant" },
