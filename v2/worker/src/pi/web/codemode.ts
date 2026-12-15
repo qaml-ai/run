@@ -8,7 +8,7 @@ import { WEB_FETCH_LIMITS } from "../tool-guards.ts";
 import { webNames, type WebTool } from "./availability.ts";
 import { SEARCH_LIMITS } from "./search.ts";
 
-// Pi generates both inline and describeTool() declarations from these registration schemas.
+// Pi generates inline declarations and api() signatures from these registration schemas.
 // Keep the legacy open search/fetch inputs. No web tool accepts a provider selection.
 export const webParameters = {
   web_search: obj({
@@ -75,9 +75,7 @@ export function webInstructions(callable: ReadonlySet<string>, direct: boolean, 
   const names = webNames.filter(name => callable.has(name));
   if (!names.length) return undefined;
   const lines = [
-    "Available web calls include " + names.map(name => "tools." + name).join(", ") + ". Calls reject on failure.",
-    `Use await describeTool("${names[0]}") to inspect a signature. Check truncated and cite sources.`,
-    "Pass one object. Use JSON.parse on the returned string. Default order is Context.dev then Firecrawl, subject to configuration and credentials. The provider field identifies who answered. A possible charge stops further paid attempts.",
+    "Web tools return JSON text. Use JSON.parse, check truncated and cite sources. Default order is Context.dev then Firecrawl, subject to configuration and credentials. The provider field identifies who answered. A possible charge stops further paid attempts.",
     `Input and returned URLs must pass public HTTP(S), network and tool domain checks (URL limit ${BROWSER_LIMITS.maxUrlLength} characters). Text response cap ${EGRESS_DEADLINES.webFetchMaxBytes / 2 ** 20} MiB.`,
   ];
   if (callable.has("web_search")) lines.push("Search can fall back to the configured search plan (Exa, Brave, Parallel or Cloudflare). An explicit agent search.provider takes priority.");

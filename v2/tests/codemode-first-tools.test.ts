@@ -786,6 +786,11 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
     const calls = mcpCalls.length;
     scriptedReplies.push(
       [{ type: "tool_use", name: "codemode", input: { code: `
+        const name = "crm__lookup";
+        if (!ALL_TOOLS.some(t => t.name === name) || !(await describeNamespace("mcp")).tools.includes(name)
+            || !(await describeTool(name)).includes(name) || !(await searchTools("lookup")).some(t => t.name === name))
+          throw Error("MCP tool missing from discovery");
+        if (tools.CRM.Lookup !== tools.crm__lookup) throw Error("alternate spelling resolved differently");
         const byName = await api("crm.lookup");
         const byPrefix = await api("mcp__crm__lookup");
         const group = await api("mcp");
