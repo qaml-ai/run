@@ -1560,6 +1560,7 @@ export function wrapStreamsWithOverrides(
           let failedResponseEvent: unknown;
           let repetition: RunawayTrip | undefined;
           let partialTimer: ReturnType<typeof setTimeout> | undefined;
+          let sentText = false;
           let chatRefusal = false;
           const callerStreamEvent = attemptOptions?.onProviderStreamEvent;
           const turnAbort = new AbortController();
@@ -1695,10 +1696,15 @@ export function wrapStreamsWithOverrides(
               // Pi converts its last live partial to an assistant entry on interruption. Keep it out of
               // that document entirely. Only the run's live subscribers need the provisional text.
               if (taskId !== undefined && imageStorage.onPartial) {
+                // V2-L72. Keep the first frame fast. Coalesce later text in memory at the
+                // source so replay never sees a prefix ahead of the durable retry cursor.
+                // Finishing the attempt cancels the timer and commits the full message.
                 partialTimer ??= setTimeout(() => {
                   partialTimer = undefined;
-                  if (lastPartial && !turnAbort.signal.aborted) imageStorage.onPartial!(taskId, lastPartial);
-                }, 250);
+                  if (!lastPartial || turnAbort.signal.aborted) return;
+                  imageStorage.onPartial!(taskId, lastPartial);
+                  sentText ||= lastPartial.content.some(block => block.type === "text" && block.text.length > 0);
+                }, sentText ? 750 : 250);
                 continue;
               }
               // Hold the preamble (start) until output arrives, so a retried request emits it once.

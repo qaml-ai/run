@@ -168,7 +168,10 @@ export function recordEntryMeta(t: Engine, entryId: number, runId: string | null
          ON CONFLICT(entry_id) DO UPDATE SET
            run_id = COALESCE(pi_entry_meta.run_id, excluded.run_id),
            meta_json = COALESCE(excluded.meta_json, pi_entry_meta.meta_json),
-           repo_commit = COALESCE(excluded.repo_commit, pi_entry_meta.repo_commit)`,
+           repo_commit = COALESCE(excluded.repo_commit, pi_entry_meta.repo_commit)
+         WHERE (pi_entry_meta.run_id IS NULL AND excluded.run_id IS NOT NULL)
+            OR (excluded.meta_json IS NOT NULL AND excluded.meta_json IS NOT pi_entry_meta.meta_json)
+            OR (excluded.repo_commit IS NOT NULL AND excluded.repo_commit IS NOT pi_entry_meta.repo_commit)`,
       entryId,
       runId,
       meta ? JSON.stringify(meta) : null,

@@ -24,7 +24,7 @@ export const SETTLEMENT_OUTBOX_SCHEMA = `
     created_at INTEGER NOT NULL,
     next_attempt_at INTEGER NOT NULL,
     attempts INTEGER NOT NULL DEFAULT 0
-  );
+  ) WITHOUT ROWID;
   CREATE INDEX IF NOT EXISTS idx_settlements_due ON settlements(next_attempt_at);
 `;
 

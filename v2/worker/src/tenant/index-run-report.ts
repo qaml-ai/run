@@ -7,9 +7,12 @@ import { normalizeIndexedRunError } from "../runs-observability.ts";
 
 // Bind optional metrics twice by slot: NULL means missing on an older sender, zero is a real sample.
 export function indexRunReport(sql: SqlStorage, agentId: string, r: RunReport, code: string | null,
-  provider: string | null, now: number, actor: string | null = null, userId: string | null = null): boolean {
+  provider: string | null, now: number, actor: string | null = null, userId: string | null = null,
+  previousStart?: number): boolean {
   const cause = normalizeIndexedRunError(r.status, code, provider);
   const identity = actor || userId;
+  // Naming started_at in SET rewrites the time index even when the value is unchanged.
+  const changeStart = r.startedAt != null && r.startedAt !== previousStart;
   return sql.exec(`INSERT INTO runs_index (
     run_id, agent_id, agent_key, status, started_at, ended_at, duration_ms, model, definition_slug,
     config_hash, billing_mode, error_code, provider_error, error_layer, error_category, cost_usd, input_tokens, output_tokens,
@@ -24,7 +27,8 @@ export function indexRunReport(sql: SqlStorage, agentId: string, r: RunReport, c
     ?31, ?32${identity ? ", ?33, ?34" : ""}
   ) ON CONFLICT(run_id) DO UPDATE SET
     agent_key = COALESCE(NULLIF(excluded.agent_key, ''), agent_key), status = excluded.status,
-    started_at = COALESCE(?4, started_at), ended_at = COALESCE(?6, ended_at), duration_ms = COALESCE(?7, duration_ms),
+    ${changeStart ? "started_at = ?4," : ""}
+    ended_at = COALESCE(?6, ended_at), duration_ms = COALESCE(?7, duration_ms),
     model = COALESCE(?8, model), definition_slug = COALESCE(?9, definition_slug),
     config_hash = COALESCE(?10, config_hash), billing_mode = COALESCE(?11, billing_mode),
     error_code = excluded.error_code, provider_error = excluded.provider_error,
@@ -71,10 +75,10 @@ export function applyRunReportsSync(t: Tenant, tenantId: string, agentId: string
     const actor = normalizeActorValue(report.actor);
     const userId = actor ? observeActorSync(sql, actor, at, now) : null;
     const terminal = status === "completed" || status === "failed" || status === "cancelled";
-    const previous = terminal && analytics
-      ? sql.exec<{ status: string }>("SELECT status FROM runs_index WHERE run_id = ?", runId).toArray()[0]?.status
+    const previous = terminal
+      ? sql.exec<{ status: string; started_at: number }>("SELECT status, started_at FROM runs_index WHERE run_id = ?", runId).toArray()[0]
       : undefined;
-    if (indexRunReport(sql, agentId, report, code, provider, now, actor, userId) && terminal) {
+    if (indexRunReport(sql, agentId, report, code, provider, now, actor, userId, previous?.started_at) && terminal) {
       const run = sql.exec<{ agent_key: string; actor: string }>(
         "SELECT agent_key, actor FROM runs_index WHERE run_id = ?", runId).one();
       const owner = userId ?? (run.actor ? resolveUserIdSync(sql, run.actor) : null);
@@ -82,7 +86,7 @@ export function applyRunReportsSync(t: Tenant, tenantId: string, agentId: string
       pending.push(...pendingToolGoals);
       hits.push(...newHits);
       // Equal-sequence retries can refresh the index. Count only the first terminal transition.
-      if (analytics && previous !== "completed" && previous !== "failed" && previous !== "cancelled") {
+      if (analytics && previous?.status !== "completed" && previous?.status !== "failed" && previous?.status !== "cancelled") {
         const goalHits = t.env.ANALYTICS_PIPELINE && sql.exec<{ goal_hits_json: string }>(
           "SELECT goal_hits_json FROM runs_index WHERE run_id = ?", runId).one().goal_hits_json;
         indexed.push({

@@ -359,10 +359,11 @@ test("DO SQLite rows written and read per run stay within budget", { timeout: 18
   assert.equal(customCalls - beforeLoop, 3);
 
   // One submission through settlement, including storage operations. Measured
-  // 257 / 107 / 110 / 254 / 237, with jitter from alarms and the first-run setup.
+  // 255 / 103 / 106 / 250 / 230 with jitter from alarms and the first-run setup.
   for (const [name, written, limit] of [
-    ["first", firstWrites, 267], ["second", secondWrites, 112], ["warm", warmWrites, 115],
-    ["custom", toolWrites, 263], ["bash", bashWrites, 246],
+    ["first", firstWrites, 261], ["second", secondWrites, 106], ["warm", warmWrites, 109],
+    ["custom", toolWrites, 257], ["bash", bashWrites, 239],
+    ["watched", watchedWrites, 141], ["loop", loopWrites, 534],
   ] as const) {
     assert.ok(written <= limit, `${name} wrote ${written} rows across DOs (limit ${limit})`);
   }
@@ -383,20 +384,20 @@ test("DO SQLite rows written and read per run stay within budget", { timeout: 18
   // Re-measured 2026-12-07 after durable webhook outbox (#1688), browser reap (#1685) and alarm pre-arming:
   // text 105 written / 284 read, 5 tools 610 / 1219 read (~10% read slack restored for pi_submissions jitter; write budgets unchanged).
   // V2-L71, Pi 1.10.0. AgentDO SQL only, warm text 84/276 and five direct tool attempts 364/1160.
-  const BUDGET = { text: 87, tools: 374, textRead: 300, toolsRead: 1220 };
+  const BUDGET = { text: 84, tools: 368, textRead: 300, toolsRead: 1220 };
   for (const [before, after] of [[textBefore, text], [toolsBefore, tools]]) {
     const reportWrites = after.agent.stats.filter(s => /^(?:INSERT INTO|UPDATE|DELETE FROM) run_reports\b/i.test(s.sql))
       .reduce((sum, s) => sum + s.rowsWritten, 0);
     assert.ok(reportWrites > 0 && reportWrites <= 4, `AgentDO run_reports rows written: ${reportWrites}`);
-    // The leader has at most two reports. Account explicitly for its row and started-time index (<= 4 rows across <= 2 calls).
+    // Only the first report needs to insert the started-time index entry.
     const indexed = after.tenant.stats.filter(s => /^INSERT INTO runs_index\b/i.test(s.sql));
     const indexWrites = indexed.reduce((n, s) => n + s.rowsWritten, 0);
     const indexCalls = indexed.reduce((n, s) => n + s.calls, 0);
-    assert.ok(indexWrites > 0 && indexWrites <= 4 && indexCalls <= 2,
+    assert.ok(indexWrites > 0 && indexWrites <= 3 && indexCalls <= 2,
       `TenantDO runs_index writes: ${indexWrites} rows in ${indexCalls} calls`);
     // Two directory updates per healthy run. One row of slack for an API-key last-used timestamp.
     assert.ok(after.tenant.written - indexWrites <= before.tenant.written + 3, `TenantDO rows before/after reports: ${before.tenant.written}/${after.tenant.written}`);
-    assert.ok(after.tenant.written <= 32, `TenantDO rows per run: ${after.tenant.written}`);
+    assert.ok(after.tenant.written <= 21, `TenantDO rows per run: ${after.tenant.written}`);
   }
   console.log(`SQL_BUDGET measured: text ${text.agent.written} written / ${text.agent.read} read, 5 tools ${tools.agent.written} / ${tools.agent.read}`);
   assert.ok(text.agent.written <= BUDGET.text, `text turn agent rows written: ${text.agent.written}`);

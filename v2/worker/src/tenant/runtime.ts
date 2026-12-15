@@ -248,12 +248,14 @@ export function ensureSql(t: Tenant): void {
         created_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_channel_deliveries_created ON channel_deliveries(created_at);
+      -- New tenants store leases and credit receipts under their single lookup key.
+      -- Keep existing tables in place, including receipts for past settlements.
       CREATE TABLE IF NOT EXISTS active_leases (
         run_id TEXT PRIMARY KEY,
         agent_id TEXT NOT NULL,
         acquired_at INTEGER NOT NULL,
         expires_at INTEGER NOT NULL
-      );
+      ) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS browser_session_leases (
         agent_id TEXT NOT NULL,
         session_id TEXT NOT NULL,
@@ -291,7 +293,7 @@ export function ensureSql(t: Tenant): void {
         kind TEXT NOT NULL,
         amount_usd REAL NOT NULL,
         created_at INTEGER NOT NULL
-      );
+      ) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS infra_credit (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         granted_usd REAL NOT NULL DEFAULT 0,
@@ -305,7 +307,7 @@ export function ensureSql(t: Tenant): void {
         kind TEXT NOT NULL,
         amount_usd REAL NOT NULL,
         created_at INTEGER NOT NULL
-      );
+      ) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS tenant_kv (
         k TEXT PRIMARY KEY,
         v TEXT NOT NULL
