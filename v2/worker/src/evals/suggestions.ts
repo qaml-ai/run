@@ -13,7 +13,7 @@ import { mine, type Coverage, type Issue, type Target } from "./mine.ts";
 import { assertEvalSlug } from "./graders.ts";
 import { evalsStub } from "./store.ts";
 
-async function generate(env: Env, tenantId: string, target: Target, goal?: string) {
+export async function collectSuggestions(env: Env, tenantId: string, target: Target, goal?: string) {
   const until = Date.now();
   const since = until - 7 * 86_400_000;
   const { agent } = target;
@@ -44,13 +44,18 @@ async function generate(env: Env, tenantId: string, target: Target, goal?: strin
   };
   const host = primaryHostname(env);
   const drafts = mine(target, goal, runs, samples, issues, coverage, host ? "https://" + host : "", goals);
+  return { drafts, coverage };
+}
+
+async function generate(env: Env, tenantId: string, target: Target, goal?: string) {
+  const { drafts, coverage } = await collectSuggestions(env, tenantId, target, goal);
   const created = await callTenantRpcOrPending("evalSaveDrafts", () => evalsStub(env, tenantId).evalSaveDrafts(drafts), "Eval store");
   return { coverage, created };
 }
 
 type Action = "generate" | "list" | "get" | "edit" | "dismiss" | "accept";
 
-function required(value: unknown, name: string) {
+export function required(value: unknown, name: string) {
   if (typeof value !== "string" || !value.trim() || value.length > 512) {
     throw apiError("invalid_request", `Expected ${name} (1-512 characters)`);
   }
@@ -71,23 +76,12 @@ export async function handleSuggestions(env: Env, auth: AuthContext, action: Act
   const store = evalsStub(env, tenantId);
   const live = async (ids: string[]) => new Set(await callTenantRpcOrPending("liveRunIds", () => tenant.liveRunIds(ids)));
   if (action === "generate" || action === "list") {
-    let target: Target | undefined;
-    if (args.agent !== undefined) {
-      if (args.definitionSlug !== undefined) throw apiError("invalid_request", "Choose one target");
-      const agent = await tenant.resolveAgent(required(args.agent, "agent"));
-      if (!agent) throw apiError("agent_not_found", "Agent not found");
-      target = { agent: agent.id };
-    } else if (args.definitionSlug !== undefined) {
-      target = { definitionSlug: required(args.definitionSlug, "definitionSlug") };
-    }
+    const target = await suggestionTarget(env, tenantId, args);
     if (action === "generate") {
       if (!target) throw apiError("invalid_request", "Choose an agent or definitionSlug");
       return generate(env, tenantId, target, args.goal === undefined ? undefined : redactTranscriptText(required(args.goal, "goal")));
     }
-    const cursor = args.cursor;
-    if (cursor !== undefined && (typeof cursor !== "string" || !/^[1-9]\d*$/.test(cursor) || !Number.isSafeInteger(+cursor))) {
-      throw apiError("invalid_request", "Invalid suggestion cursor");
-    }
+    const cursor = suggestionCursor(args);
     const page = await callTenantRpcOrPending("evalListDrafts", () => store.evalListDrafts(target, cursor), "Eval store");
     const runs = await live(page.suggestions.map(d => d.exampleRunId));
     return { ...page, suggestions: page.suggestions.filter(d => runs.has(d.exampleRunId)) };
@@ -113,4 +107,26 @@ export async function handleSuggestions(env: Env, auth: AuthContext, action: Act
   };
   const result = await review();
   return { ...result, evidence: result.evidence.filter(r => runs.has(r.runId)) };
+}
+
+export async function suggestionTarget(env: Env, tenantId: string, args: Record<string, unknown>) {
+  const tenant = getTenantStub(env, tenantId);
+  let target: Target | undefined;
+  if (args.agent !== undefined) {
+    if (args.definitionSlug !== undefined) throw apiError("invalid_request", "Choose one target");
+    const agent = await tenant.resolveAgent(required(args.agent, "agent"));
+    if (!agent) throw apiError("agent_not_found", "Agent not found");
+    target = { agent: agent.id };
+  } else if (args.definitionSlug !== undefined) {
+    target = { definitionSlug: required(args.definitionSlug, "definitionSlug") };
+  }
+  return target;
+}
+
+export function suggestionCursor(args: Record<string, unknown>) {
+  const cursor = args.cursor;
+  if (cursor !== undefined && (typeof cursor !== "string" || !/^[1-9]\d*$/.test(cursor) || !Number.isSafeInteger(+cursor))) {
+    throw apiError("invalid_request", "Invalid suggestion cursor");
+  }
+  return cursor;
 }

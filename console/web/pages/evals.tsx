@@ -11,9 +11,11 @@ import { Sheet, SheetBody, SheetContent, SheetDescription, SheetFooter, SheetHea
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableFrame, TableHead, TableHeader, TableMeta, TableName, TableRow } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { api, ApiError, useApi } from "@/lib/api";
 import { formatDateTime, formatDuration, plural } from "@/lib/format";
-import { Link, useSearch } from "@/lib/router";
+import { Link, navigate, usePath, useSearch } from "@/lib/router";
+import { ImprovementSheet, type ChangeSummary, type Improvement } from "./improve";
 
 interface Target { agent?: string; definitionSlug?: string }
 interface Coverage {
@@ -62,25 +64,48 @@ export function EvalsPage() {
   const definitionSlug = new URLSearchParams(useSearch()).get("definitionSlug") || undefined;
   return (
     <>
-      <PageHeader title="Suggested evals" description={definitionSlug
+      <PageHeader title="Evals" description={definitionSlug
         ? <>From agents using <code className="break-all">{definitionSlug}</code>.</>
-        : <>Review draft cases from across your account.</>} />
+        : <>Review draft cases and proposed changes from across your account.</>} />
       <SuggestedEvals key={definitionSlug} definitionSlug={definitionSlug} />
     </>
   );
 }
 
-export function SuggestedEvals({ agent, definitionSlug }: Target) {
+export function SuggestedEvals(target: Target) {
+  const path = usePath();
+  const params = new URLSearchParams(useSearch());
+  const improve = params.get("view") === "improve";
+  function changeView(view: string) {
+    if (view === "improve") params.set("view", view);
+    else params.delete("view");
+    navigate(params.size ? `${path}?${params}` : path);
+  }
+  return (
+    <>
+      <ToggleGroup className="mb-4" aria-label="Evals view" value={[improve ? "improve" : "cases"]} onValueChange={v => changeView(v[0])}>
+        <ToggleGroupItem value="cases">Suggested evals</ToggleGroupItem>
+        <ToggleGroupItem value="improve">Improve</ToggleGroupItem>
+      </ToggleGroup>
+      <Inbox key={improve ? "improve" : "cases"} {...target} improve={improve} />
+    </>
+  );
+}
+
+function Inbox({ agent, definitionSlug, improve }: Target & { improve: boolean }) {
   const target: Target = agent ? { agent } : definitionSlug ? { definitionSlug } : {};
   const [goal, setGoal] = useState("");
   const [notice, setNotice] = useState<string>();
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState(false);
-  const [draft, setDraft] = useState<Draft>();
+  const [draft, setDraft] = useState<Draft | Improvement>();
   const [pages, setPages] = useState<string[]>([]);
   const query = new URLSearchParams({ ...target });
   if (pages.length) query.set("cursor", pages.at(-1)!);
-  const list = useApi<{ suggestions: Summary[]; nextCursor: string | null }>(`/v2/evals/suggestions?${query}`);
+  const list = useApi<{ suggestions?: Summary[]; improvements?: ChangeSummary[]; nextCursor: string | null }>(
+    improve ? `/v2/improvements?${query}` : `/v2/evals/suggestions?${query}`,
+  );
+  const items = list.data?.improvements ?? list.data?.suggestions ?? [];
   const next = list.data?.nextCursor;
 
   function refresh(message: string) {
@@ -95,10 +120,10 @@ export function SuggestedEvals({ agent, definitionSlug }: Target) {
     setNotice(undefined);
     setBusy(true);
     try {
-      const result = await api<{ coverage: Coverage; created: number }>("/v2/evals/suggestions", {
+      const result = await api<{ coverage: Coverage; created: number }>(improve ? "/v2/improvements/generate" : "/v2/evals/suggestions", {
         method: "POST", body: { ...target, goal: goal.trim() || undefined },
       });
-      refresh(`${plural(result.created, "new draft")}. ${coverage(result.coverage)}`);
+      refresh(`${plural(result.created, improve ? "new change" : "new draft")}. ${coverage(result.coverage)}`);
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -111,9 +136,9 @@ export function SuggestedEvals({ agent, definitionSlug }: Target) {
     setBusy(true);
     setError(undefined);
     try {
-      const detail = await api<Draft>(`/v2/evals/suggestions/${encodeURIComponent(id)}`);
-      if (detail.state === "draft") setDraft(detail);
-      else refresh(`This case was already ${detail.state}.`);
+      const detail = await api<Draft | Improvement>(improve ? `/v2/improvements/${encodeURIComponent(id)}` : `/v2/evals/suggestions/${encodeURIComponent(id)}`);
+      if (detail.state === "draft" || detail.state === "applied") setDraft(detail);
+      else refresh(`This ${improve ? "change" : "case"} was already ${detail.state}.`);
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -126,8 +151,8 @@ export function SuggestedEvals({ agent, definitionSlug }: Target) {
       <WorkBreakdown agent={agent} definitionSlug={definitionSlug} />
       {agent || definitionSlug ? (
         <>
-          <TabIntro action={<Link to="evals" className="text-[13px]/8 underline underline-offset-4">All suggested evals</Link>}>
-            Look for problems to prevent and successes to preserve in up to 50 runs from the last 7 days.
+          <TabIntro action={<Link to={improve ? "evals?view=improve" : "evals"} className="text-[13px]/8 underline underline-offset-4">{improve ? "All changes" : "All suggested evals"}</Link>}>
+            {improve ? "Suggest changes from recent problems and suggested evals." : "Look for problems to prevent and successes to preserve in up to 50 runs from the last 7 days."}{" "}
             Scanning makes no model calls and leaves agents unchanged.
           </TabIntro>
           <form className="mb-6 flex flex-wrap items-end gap-3" onSubmit={event => { event.preventDefault(); void scan(); }}>
@@ -135,34 +160,36 @@ export function SuggestedEvals({ agent, definitionSlug }: Target) {
               <Label htmlFor="eval-goal" optional>Agent goal</Label>
               <Input id="eval-goal" placeholder="Confirm a refund only after a successful lookup" value={goal} disabled={busy} onChange={event => setGoal(event.target.value)} />
             </div>
-            <Button disabled={busy}>Suggest evals</Button>
+            <Button disabled={busy}>{improve ? "Suggest changes" : "Suggest evals"}</Button>
           </form>
         </>
       ) : (
         <TabIntro>
           To scan recent runs, open an <Link to="agents" className="underline underline-offset-4">agent’s Evals tab</Link> or
-          choose Suggested evals from a <Link to="definitions" className="underline underline-offset-4">definition’s menu</Link>.
+          choose Suggested evals from a <Link to="definitions" className="underline underline-offset-4">definition’s menu</Link>{improve && ", then select Improve"}.
         </TabIntro>
       )}
       {notice && <p role="status" className="bg-card mb-4 border px-3.5 py-2.5 text-[13px]/5">{notice}</p>}
       <ErrorAlert error={error ?? list.error} />
       {list.loading ? <Skeleton className="h-36 w-full" /> : list.data && (
-        list.data.suggestions.length ? (
+        items.length ? (
           <TableFrame>
             <Table>
               <TableHeader>
-                <TableRow><TableHead>Draft case</TableHead><TableHead numeric>Runs</TableHead><TableHead><span className="sr-only">Review</span></TableHead></TableRow>
+                <TableRow><TableHead>{improve ? "Proposed change" : "Draft case"}</TableHead><TableHead numeric>{improve ? "Status" : "Runs"}</TableHead><TableHead><span className="sr-only">Review</span></TableHead></TableRow>
               </TableHeader>
               <TableBody>
-                {list.data.suggestions.map(item => (
+                {items.map(item => (
                   <TableRow key={item.id} lines={2} className="cursor-pointer" onClick={() => void inspect(item.id)}>
                     <TableCell className="w-full max-w-0">
                       <TableName>{item.reason}</TableName>
                       <TableMeta>
-                        {direction(item)} · <code>{item.exampleRunId}</code> · {item.target.agent ?? item.target.definitionSlug}{item.goal && ` · ${item.goal}`}
+                        {"kind" in item
+                          ? <>{item.kind} · <code>{item.id}</code> · {item.target.agent ?? item.target.definitionSlug}</>
+                          : <>{direction(item)} · <code>{item.exampleRunId}</code> · {item.target.agent ?? item.target.definitionSlug}{item.goal && ` · ${item.goal}`}</>}
                       </TableMeta>
                     </TableCell>
-                    <TableCell numeric>{item.sampleSize}</TableCell>
+                    <TableCell numeric>{"kind" in item ? (item.state === "applied" ? "Applied" : item.evalRunId ? "Test started" : "Draft") : item.sampleSize}</TableCell>
                     <TableCell>
                       <Button size="sm" variant="outline" disabled={busy} aria-label={`Review ${item.reason}`}>Review</Button>
                     </TableCell>
@@ -171,7 +198,7 @@ export function SuggestedEvals({ agent, definitionSlug }: Target) {
               </TableBody>
             </Table>
           </TableFrame>
-        ) : <EmptyState title="No drafts to review" icon={<ListChecks />}>New suggestions will appear here. Dismissed cases stay dismissed.</EmptyState>
+        ) : <EmptyState title={improve ? "No changes to review" : "No drafts to review"} icon={<ListChecks />}>New suggestions will appear here. Dismissed suggestions stay dismissed.</EmptyState>
       )}
       {(pages.length > 0 || next) && (
         <div className="mt-3 flex justify-end gap-2">
@@ -179,7 +206,9 @@ export function SuggestedEvals({ agent, definitionSlug }: Target) {
           <Button variant="outline" disabled={!next || busy || list.loading} onClick={() => next && setPages([...pages, next])}>Next</Button>
         </div>
       )}
-      {draft && <Review draft={draft} onClose={() => setDraft(undefined)} onSaved={setDraft} onDone={refresh} />}
+      {draft && ("kind" in draft
+        ? <ImprovementSheet draft={draft} candidates={list.data?.improvements ?? []} onClose={() => { setDraft(undefined); void list.reload(); }} onDone={refresh} />
+        : <Review draft={draft} onClose={() => setDraft(undefined)} onSaved={setDraft} onDone={refresh} />)}
     </>
   );
 }

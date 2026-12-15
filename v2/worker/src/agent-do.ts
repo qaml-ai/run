@@ -31,6 +31,7 @@ import type { HeldWorkflowCall, LiveChildWaiter } from "./agent/workflow-waits.t
 import * as swarmBatch from "./swarm/batch-engine.ts";
 import type { GitArtifactInput } from "./lib/run-artifacts.ts";
 import { readSamples } from "./evals/mine.ts";
+import * as improvements from "./evals/improvement-store.ts";
 import * as suggestions from "./evals/suggestion-store.ts";
 import * as evalStore from "./evals/store.ts";
 
@@ -256,6 +257,18 @@ export class AgentDO extends DurableObject<Env> {
   deleteSwarm(tenantId: string): ReturnType<typeof swarmBatch.deleteSwarm> { return swarmBatch.deleteSwarm(agent(this), tenantId); }
   // Evals (evals/store.ts), on the tenant's `evals:<tenantId>` instance.
   async evalSamples(tenantId: string, ids: string[]) { return readSamples(agent(this), tenantId, ids); }
+  async applyImprovement(tenantId: string, base: improvements.Base, patch: improvements.Patch) {
+    const t = agent(this);
+    t.ensureSql();
+    const cfg = t.requireConfig();
+    await lifecycle.initAgent(t, { id: cfg.id, tenantId, key: cfg.key, ...patch }, undefined, base);
+  }
+  async evalObservations(target: improvements.Improvement["target"], goal?: string) { return suggestions.observations(agent(this), target, goal); }
+  async saveImprovements(items: improvements.Improvement[]) { return improvements.saveImprovements(agent(this), items); }
+  async listImprovements(target?: improvements.Improvement["target"], cursor?: string) { return improvements.listImprovements(agent(this), target, cursor); }
+  async getImprovement(id: string, revision?: number) { return improvements.readImprovement(agent(this), id, revision); }
+  async improvementResult(id: string, runId: string) { return improvements.improvementResult(agent(this), id, runId); }
+  reviewImprovement(review: improvements.Review) { return improvements.reviewImprovement(agent(this), review); }
   async evalSaveDrafts(drafts: Parameters<typeof suggestions.saveDrafts>[1]) { return suggestions.saveDrafts(agent(this), drafts); }
   async evalListDrafts(...args: [target?: Parameters<typeof suggestions.listDrafts>[1], cursor?: string]) { return suggestions.listDrafts(agent(this), ...args); }
   async evalGetDraft(id: string, writing: boolean) { return suggestions.getDraft(agent(this), id, writing); }

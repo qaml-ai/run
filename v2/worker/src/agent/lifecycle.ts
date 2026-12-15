@@ -147,13 +147,18 @@ async function sealGitHubRepoTokens(t: Agent, merged: AgentConfig, existing: Age
 
 // ---- Native Durable Object RPC Methods ----
 
-export async function initAgent(t: Agent, incoming: InitAgentIncoming, initialRun?: { input: StartRunInput; hints?: StartRunHints }): Promise<{ config: AgentConfig; created: boolean; previousHistoryStores?: AgentConfig["historyStores"]; run?: RunRecord }> {
+export async function initAgent(t: Agent, incoming: InitAgentIncoming, initialRun?: { input: StartRunInput; hints?: StartRunHints }, expected?: { configHash: string; updatedAt: number }): Promise<{ config: AgentConfig; created: boolean; previousHistoryStores?: AgentConfig["historyStores"]; run?: RunRecord }> {
   assertNotDeleting(t);
   t.ensureSql();
   // Headers are sealed before the config is read, so nothing awaits between the read and the write below.
   await sealStoredHeaders(t);
   incoming = await sealConfigHeaders(t.env, incoming.tenantId, incoming);
   const existing = t.readConfigOrNull();
+  // Improvement patches cannot contain githubRepos. No await from this comparison to writeConfig.
+  if (expected && (!existing || existing.tenantId !== incoming.tenantId || existing.updatedAt !== expected.updatedAt ||
+      computeConfigHash(existing) !== expected.configHash || incoming.githubRepos !== undefined)) {
+    throw new ApiError(409, "conflict", "Agent changed since suggestion");
+  }
   // GitHub repos are planned now (no await); their tokens are sealed once the whole config is valid, below.
   const repoPlan = incoming.githubRepos !== undefined ? planAgentGitHubRepos(incoming.githubRepos, existing?.githubRepos, existing?.egressSecrets) : null;
   const requestedModel = incoming.model ?? (existing ? undefined : incoming.initialModel);

@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import { routeFor } from "@/lib/nav";
@@ -137,4 +137,118 @@ it("plans from a pasted change and copies only the returned breakdown", async ()
   expect(JSON.parse(await navigator.clipboard.readText())).toEqual(plan);
   await user.clear(screen.getByLabelText("Version"));
   expect(screen.queryByText("/instructions")).toBeNull();
+});
+
+const changes = "/console/v2/improvements";
+const item = changes + "/chg_1";
+const suggestion = {
+  id: "chg_1", kind: "instructions", state: "draft", revision: 1, configHash: "hash",
+  reason: "Order lookup failed", risk: "Extra questions", benefit: "Fewer unsupported claims",
+  patch: { instructions: "Verify the order first." },
+  evidence: [{ ...evidence[0], suggestionId: "sg_1", accepted: { slug: "refunds", version: 5, caseId: "sg_1" } }],
+};
+const result = {
+  status: "completed", evalSet: "refunds", version: 5, canApply: true,
+  ranking: [{
+    name: "chg_1", verdict: "inconclusive", passed: 2, planned: 2, diverged: 0, errored: 0, skipped: 0,
+    lift: 0.5, protectedRegressions: [], costUsd: 0.02, latencyMs: 40,
+  }],
+  experimentDraft: { evalRunId: "evr_1", control: {}, candidate: suggestion.patch },
+};
+
+it("requires explicit generation, testing and confirmed apply of the reviewed revision and eval run", async () => {
+  const writes: unknown[] = [];
+  const target = { agent: "agt_1" };
+  let draft = { ...suggestion, target };
+  const other = { ...draft, id: "chg_2", kind: "model", reason: "Repeated failure" };
+  vi.stubGlobal("fetch", vi.fn(async (path: string, init: RequestInit) => {
+    if (init.method === "GET") {
+      if (path === api + "?agent=agt_1") return json({ suggestions: [] });
+      if (path === changes + "?agent=agt_1") return json({ improvements: writes.length ? [draft, other] : [] });
+      if (path === item) return json(writes.length < 3 ? draft : { ...draft, revision: 3, evalRunId: "evr_1", result });
+      if (path === api + "/sg_1") return json({ case: proposal });
+      if (path === "/console/v2/evals/sets") return json({ sets: [{ slug: "refunds", version: 5, caseCount: 2 }] });
+    } else {
+      const body = JSON.parse(String(init.body));
+      writes.push([init.method, path, body]);
+      if (path === changes + "/generate") return json({ coverage, created: 2 });
+      if (path === item + "/edit") {
+        draft = { ...draft, patch: body.patch, revision: 2 };
+        return json(draft);
+      }
+      if (path === item + "/test") return json({ ...draft, revision: 3, evalRunId: "evr_1", result: { ...result, status: "queued", canApply: false, ranking: [] } });
+      if (path === item + "/apply") return new Response(JSON.stringify({ error: "Configuration changed" }), { status: 409 });
+    }
+    throw new Error(`Unexpected ${init.method} ${path}`);
+  }));
+  history.replaceState(null, "", "/console/agents/agt_1/evals");
+  render(<SuggestedEvals {...target} />);
+  fireEvent.click(await screen.findByText("Improve"));
+  await screen.findByText("No changes to review");
+  expect(writes).toEqual([]);
+  fireEvent.click(screen.getByText("Suggest changes"));
+  fireEvent.click(await screen.findByText("Order lookup failed"));
+  expect((await screen.findByRole("link", { name: "Run run_1" })).getAttribute("href")).toBe(evidence[0].url);
+  expect(screen.getByText(/Accepted in refunds v5/)).toBeTruthy();
+  fireEvent.click(screen.getByText(/Suggested eval · sg_1/));
+  await screen.findByText(/Was the order refunded/);
+  expect(screen.queryByText("Apply")).toBeNull();
+  const patch = { instructions: "Explain a failed order lookup." };
+  fireEvent.change(screen.getByLabelText("Proposed patch (JSON)"), { target: { value: JSON.stringify(patch) } });
+  expect(screen.queryByText("Run comparison")).toBeNull();
+  fireEvent.click(screen.getByText("Save change"));
+  await userEvent.click(await screen.findByLabelText("Test against the unchanged configuration"));
+  await userEvent.click(await screen.findByRole("option", { name: /refunds · v5/ }));
+  fireEvent.click(screen.getByText("Compare other changes"));
+  await userEvent.click(await screen.findByRole("checkbox", { name: /Repeated failure/ }));
+  fireEvent.change(screen.getByLabelText("Total budget (USD)"), { target: { value: "2" } });
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  try {
+    fireEvent.click(screen.getByText("Run comparison"));
+    await screen.findByText("refunds v5 · queued");
+    expect(screen.queryByText("Apply")).toBeNull();
+    await act(() => vi.advanceTimersByTimeAsync(3000));
+  } finally {
+    vi.useRealTimers();
+  }
+  await screen.findByText("This change · inconclusive");
+  expect(screen.getByText("Live A/B draft")).toBeTruthy();
+  fireEvent.click(screen.getByText("Apply"));
+  expect(writes).toHaveLength(3);
+  fireEvent.click(await screen.findByText("Apply change"));
+  await screen.findByText(/Configuration changed/);
+  expect(writes).toEqual([
+    ["POST", changes + "/generate", target],
+    ["POST", item + "/edit", { revision: 1, patch }],
+    ["POST", item + "/test", { revision: 2, evalSet: "refunds", version: 5, trials: 1, budget: { maxSpendUsd: 2 }, others: [{ id: "chg_2", revision: 1 }] }],
+    ["POST", item + "/apply", { revision: 3, evalRunId: "evr_1" }],
+  ]);
+});
+
+it("shows protected regressions and dismisses a definition change without offering apply", async () => {
+  const writes: unknown[] = [];
+  const draft = {
+    ...suggestion, target: { definitionSlug: "shop" }, evalRunId: "evr_1",
+    result: { ...result, canApply: false, ranking: [{ ...result.ranking[0], verdict: "regressed", protectedRegressions: ["good-order"] }] },
+  };
+  vi.stubGlobal("fetch", vi.fn(async (path: string, init: RequestInit) => {
+    if (path === changes + "?definitionSlug=shop") return json({ improvements: writes.length ? [] : [draft] });
+    if (path === item) return json(draft);
+    if (path === "/console/v2/evals/sets") return json({ sets: [] });
+    if (path === item + "/dismiss") {
+      writes.push([init.method, path, JSON.parse(String(init.body))]);
+      return json({ ...draft, state: "dismissed" });
+    }
+    throw new Error(`Unexpected ${init.method} ${path}`);
+  }));
+  history.replaceState(null, "", "/console/evals?definitionSlug=shop&view=improve");
+  render(<EvalsPage />);
+  fireEvent.click(await screen.findByText("Order lookup failed"));
+  await screen.findByText("Protected cases regressed · good-order");
+  expect(screen.queryByText("Apply")).toBeNull();
+  fireEvent.click(screen.getByText("Dismiss"));
+  expect(writes).toEqual([]);
+  fireEvent.click(await screen.findByText("Dismiss change"));
+  await screen.findByText("Change dismissed.");
+  expect(writes).toEqual([["POST", item + "/dismiss", { revision: 1 }]]);
 });
