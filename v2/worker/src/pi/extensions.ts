@@ -112,7 +112,7 @@ import type {
   RpcStub,
 } from "../types.ts";
 import { compileGlob } from "../camelfs/objects.ts";
-import { tmpScratch, type TmpScratchEntry, createCloudflareImageProcessor, isTempScratchPath, isVirtualSkillsPath, resolveCamelEnvPath } from "./camelfs-env.ts";
+import { tmpScratch, type TmpScratchEntry, createCloudflareImageProcessor, isTempScratchPath, isVirtualSkillsPath, resolveCamelEnvPath, vmExecTimeoutS } from "./camelfs-env.ts";
 import { persistPiImage } from "./image-storage.ts";
 import { assertWorkspaceWritable, deniesWrite, hasWorkspacePolicy, isRestricted, type WorkspaceAccess } from "../lib/workspace-access.ts";
 import { createProviderRequestHook, responseCost, wasReasoningRetried, type RetriedUsage, type PendingCost } from "./models.ts";
@@ -386,7 +386,18 @@ export function createCamelRunCodingExtension(
       name: "coding",
       description: "Read, write, edit files and run bash commands in the workspace",
     },
-    tools: baseTools.map(tool => tool.name === "write" ? {
+    tools: baseTools.map((tool): ToolRegistration => tool.name === "bash" ? {
+      ...tool,
+      // V2-L48: Pi formats timeout errors from its input. Leave invalid values for Pi to reject.
+      execute(args, api, context) {
+        const bash = args as { command: string; timeout?: number };
+        const { timeout } = bash;
+        if (timeout !== undefined && !(timeout > 0 && timeout <= 2_147_483_647 / 1000)) {
+          return tool.execute(args, api, context);
+        }
+        return tool.execute({ ...bash, timeout: vmExecTimeoutS(timeout) } as never, api, context);
+      },
+    } : tool.name === "write" ? {
       ...tool, description: "Create or overwrite a file and create parent directories. Codemode also accepts Uint8Array or ArrayBuffer content.",
     } : tool),
     sections: baseCoding.sections as Extension["sections"],

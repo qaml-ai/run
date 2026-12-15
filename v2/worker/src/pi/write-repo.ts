@@ -3,7 +3,7 @@ import { normalizeRelPath } from "../camelfs/objects.ts";
 import { createKeyedSerializer } from "../lib/reliable.ts";
 import { ApiError } from "../types.ts";
 
-// V2-L48: a deferred lineage may still reject every stale head, even for disjoint paths.
+// V2-L49: a deferred lineage may still reject every stale head, even for disjoint paths.
 // Share the queue between Pi and codemode without turning same-path races into silent overwrites.
 export function createFileWriter() {
   const writes = createKeyedSerializer();
