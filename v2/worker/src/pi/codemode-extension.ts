@@ -7,7 +7,8 @@
  * `quickjs.wasm` (623 KiB) stays exclusively inside the dedicated
  * `camelrun-v2-codemode-sandbox` Worker.
  */
-import { guestFetch, scriptWithBytes, VM_HEAP } from "../../../codemode-sandbox/src/guest.ts";
+import { Buffer } from "node:buffer";
+import { guestFetch, scriptPrefix, scriptWithBytes, VM_HEAP } from "../../../codemode-sandbox/src/guest.ts";
 import { webInstructions } from "./web/codemode.ts";
 import { DECIDE_DOC } from "../decision-docs.ts";
 import { withAbortSignal, type Context } from "@earendil-works/chord/context";
@@ -281,8 +282,36 @@ function notCallableHint(text: string, code: string): string {
   return "";
 }
 
+// V2-L66: QuickJS counts UTF-8 bytes. Pi (pi-codemode/dist/runtime/vm.js)
+// and scriptWithBytes both prepend ASCII on line one. Only match a direct
+// compiler frame. A later codemode.js frame can be the caller of JSON.parse.
+function syntaxHint(text: string, code: string, files?: boolean): string {
+  const frame = /^Script error:\nSyntaxError: Unexpected (identifier|token) '([^'\n]+)'\s+at codemode\.js:(\d+):(\d+)/.exec(
+    text.slice(text.lastIndexOf("Script error:\n")),
+  );
+  if (!frame) return "";
+  const [, kind, token, row, column] = frame;
+  const line = code.split(/\r\n?|[\n\u2028\u2029]/)[Number(row) - 1];
+  if (!line) return "";
+  let index = Number(column) - 1;
+  if (row === "1") {
+    if (files === undefined) return "";
+    index -= "(async () => {".length + scriptPrefix(files).length;
+  }
+  if (index < 0) return "";
+  const before = Buffer.from(line).toString("utf8", 0, index);
+  if (!line.startsWith(token, before.length)) return "";
+  const position = [...before].length + 1;
+  const quote = before.at(-1);
+  const location = `\nHint: In your script this is line ${row}, column ${position}.`;
+  if (kind === "identifier" && quote && /['"`]/.test(quote)) {
+    return location + ` Check whether the preceding quote ended the string early. Escape it as \\${quote} in JavaScript (one backslash) or use a different delimiter.`;
+  }
+  return position === Number(column) ? "" : location;
+}
+
 export function rewriteCodemodeFailureOutput(
-  result: ToolExecutionResult, code?: string, storeValues?: Readonly<Record<string, unknown>>,
+  result: ToolExecutionResult, code?: string, storeValues?: Readonly<Record<string, unknown>>, files?: boolean,
 ): ToolExecutionResult {
   if (result.isError !== true || !result.output?.length) return result;
   const output = result.output.map(block => block.type !== "text" ? block : {
@@ -292,7 +321,7 @@ export function rewriteCodemodeFailureOutput(
   const text = output.map(b => b.type === "text" ? b.text : "").join("\n");
   const note = "Note: Any store() changes made during this failed script were discarded.";
   let suffix = text.includes(note) ? "" : "\n" + note;
-  if (code) suffix += notCallableHint(text, code);
+  if (code) suffix += notCallableHint(text, code) || syntaxHint(text, code, files);
   if (/Intl.*not defined/.test(text)) suffix += "\n" + DATE_HINT;
   if (/ReferenceError: ['"]?fs['"]? is not defined/.test(text)) {
     suffix += '\nHint: fs needs the files builtin. Use searchTools("file") to find registered file tools.';
@@ -325,13 +354,14 @@ async function executeParkableCodemode(
     barrierPollMs: number;
   },
 ): Promise<ToolExecutionResult | ToolPark> {
+  let files: boolean | undefined;
   const finish = async (result: ToolExecutionResult | ToolPark) => {
     logIfResumeIncompatible(result, api);
     if (result.kind !== undefined || result.isError !== true) return result;
     const code = typeof args.code === "string" ? args.code : undefined;
     const values = code && /\bload\s*\(/.test(code)
       ? (await api.snapshot(CodemodeStoreDoc, api.conversationId, context).catch(() => undefined))?.values : undefined;
-    return rewriteCodemodeFailureOutput(result, code, values);
+    return rewriteCodemodeFailureOutput(result, code, values, files);
   };
   const stripped = typeof args.code === "string" ? stripTimeoutOption(args.code) : { code: args.code };
   const sanitizedArgs = stripped.code === args.code ? args : { ...args, code: stripped.code };
@@ -535,7 +565,8 @@ async function executeParkableCodemode(
         groups.get(namespace)!.push(tool.jsName ?? tool.name);
       }
       if (directMcp.length && !groups.has("mcp")) groups.set("mcp", []);
-      const script = scriptWithBytes(code, names.has("__get"), names.has("__part"), [...groups], directMcp);
+      files = names.has("__part");
+      const script = scriptWithBytes(code, names.has("__get"), files, [...groups], directMcp);
       const innerRun = opts.sandbox.start(script, {
         ...runOptions,
         onCall(call) {

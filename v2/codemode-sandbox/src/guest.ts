@@ -92,10 +92,14 @@ const fileSource = `(() => {
   return Object.freeze({...fs, writeFile})
 })()`;
 
+export function scriptPrefix(files: boolean) {
+  return `return (async (tools${files ? ", fs" : ""}) => {`;
+}
+
 // Put setup in the argument expression so user lines keep their codemode.js
 // numbers, including scripts with // @options. Pi's globals stay read-only.
 export function scriptWithBytes(code: string, web: boolean, files: boolean, groups: [string, string[]][] = [], directMcp: string[] = []) {
-  return `return (async (tools${files ? ", fs" : ""}) => {${code}
+  return `${scriptPrefix(files)}${code}
 })(...(() => {
   ${codecSource}
   ${urlSource}

@@ -752,6 +752,23 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
     assert.doesNotMatch(limitedPrompt, /web_search|web_extract|web_screenshot/);
   });
 
+  it("locates the mismatched bracket before a files script runs", async () => {
+    const agent = await putAgent("script-syntax", {
+      model: "anthropic/claude-haiku-5-5", builtins: ["codemode", "files"],
+    });
+    const code = 'const s = await tools.read({path:"bot.ts"}); text(s.slice(s.indexOf("const rows = await ctx.sql.query<{buyer:string;product"),s.indexOf("const rows = await ctx.sql.query<{buyer:string;product")+350]);';
+    const before = modelBodies.length;
+    scriptedReplies.push(
+      [{ type: "tool_use", name: "codemode", input: { code } }],
+      [{ type: "text", text: "Done" }],
+    );
+    assert.equal((await agent.run("Locate the syntax error")).status, "completed");
+    const failure = JSON.stringify(modelBodies[before + 1]!.messages?.at(-1));
+    assert.match(failure, /Unexpected token '\]'.*codemode\.js:1:242.*No registered tools called/);
+    assert.match(failure, /Hint: .*line 1, column 198\b/);
+    assert.doesNotMatch(failure, /TypeScript|backslash/);
+  });
+
   it("explains failed script side effects and missing store keys on the next call", async () => {
     const agent = await putAgent("store-failure", {
       model: "anthropic/claude-haiku-5-5", builtins: ["codemode", "web_fetch"],

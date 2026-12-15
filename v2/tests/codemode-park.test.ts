@@ -174,7 +174,7 @@ function createSqliteShim(t: TestContext): SqlStorage {
 
 const wasmPromise = loadQuickJSWasm();
 
-test("codemode explains non-callable values and keeps the record of completed tools", async t => {
+async function hintHarness(t: TestContext) {
   const models = await buildPiModels({ env: makeBaseEnv(), tenantId: "tnt_hints", credentialLookup: async () => null });
   const registry = createRegistry();
   const posts: string[] = [];
@@ -195,6 +195,37 @@ test("codemode explains non-callable values and keeps the record of completed to
     await sub.wait(BACKGROUND_CONTEXT);
     return lastToolResultText((await root.context(BACKGROUND_CONTEXT)).messages);
   };
+  return { run, posts };
+}
+
+test("codemode locates premature quotes in the submitted JavaScript", async t => {
+  const { run } = await hintHarness(t);
+  const escaped = await run(String.raw`text('🎫 اختر it\\'s private')`);
+  assert.ok(escaped.isError);
+  assert.match(escaped.text, /SyntaxError: Unexpected identifier 's'\s+at codemode\.js:1:66/);
+  assert.match(escaped.text, /Hint: .*line 1, column 19\b.*\\'.*one backslash/i);
+  assert.doesNotMatch(escaped.text, /private/);
+
+  const template = await run('// @options: {"timeout_ms": 10000}\ntext(`Click `open` here`)');
+  assert.match(template.text, /Unexpected identifier 'open'[\s\S]*Hint: .*line 2, column 14\b.*\\`/);
+  const retry = await run(String.raw`text('🎫 اختر it\'s private')`);
+  assert.equal(retry.isError, false);
+  assert.match(retry.text, /it's private/);
+});
+
+test("codemode keeps nested parse failures separate from script syntax errors", async t => {
+  const { run, posts } = await hintHarness(t);
+  const json = await run('JSON.parse(await tools.bot__post_in_chat({text:"hello"}))');
+  assert.match(json.text, /SyntaxError: .*\s+at <input>:[\d:]+\s+at parse \(native\)/);
+  assert.match(json.text, /bot__post_in_chat \(ok\)/);
+  assert.deepEqual(posts, ["hello"]);
+  const dynamic = await run('Function("text(1])")');
+  assert.match(dynamic.text, /Unexpected token '\]'\s+at <input>:[\d:]+\s+at Function \(native\)/);
+  for (const result of [json, dynamic]) assert.doesNotMatch(result.text, /Hint:/);
+});
+
+test("codemode explains non-callable values and keeps the record of completed tools", async t => {
+  const { run, posts } = await hintHarness(t);
 
   const missingFs = await run('return await fs.readdir("/workspace")');
   assert.ok(missingFs.isError);
