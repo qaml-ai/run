@@ -126,6 +126,7 @@ export interface EvalSetInput {
 }
 
 export interface EvalSet {
+  lifecycle?: "Draft" | "Tested";
   slug: string;
   name: string | null;
   description: string | null;
@@ -139,6 +140,7 @@ export interface EvalSet {
 }
 
 export interface EvalSetSummary {
+  lifecycle?: "Draft" | "Tested";
   slug: string;
   name: string | null;
   description: string | null;
@@ -296,6 +298,7 @@ export interface EvalComparison {
 }
 
 export interface EvalRunView {
+  lifecycle?: "Draft" | "Tested";
   replay?: ReplaySource;
   id: string;
   evalSet: string;

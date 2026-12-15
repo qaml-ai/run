@@ -4,7 +4,7 @@ import type { Agent } from "../agent/context.ts";
 import { apiError } from "../lib/error-codes.ts";
 import { normalizeEvalSetInput } from "./graders.ts";
 import type { Suggestion, Target } from "./mine.ts";
-import { getEvalSet, putEvalSet } from "./store.ts";
+import { getEvalSet, putEvalSet, setLifecycle } from "./store.ts";
 
 function storage(t: Agent) {
   t.ensureSql();
@@ -85,14 +85,16 @@ export function listDrafts(t: Agent, target?: Target, cursor?: string) {
   const suggestions = rows.slice(0, 10).map(row => {
     const draft = JSON.parse(row.body) as Suggestion;
     const { id, revision, direction, reason, sampleSize, target, goal, evidence } = draft;
-    return { id, revision, direction, reason, sampleSize, target, goal, ...preview(draft),
+    return { lifecycle: "Draft", id, revision, direction, reason, sampleSize, target, goal, ...preview(draft),
       exampleRunId: evidence[0].runId, sourceAgentId: evidence[0].agentId };
   });
   return { suggestions, nextCursor: rows.length > 10 ? String(rows[9].rowid) : null };
 }
 
-export function getDraft(t: Agent, id: string, writing: boolean): Suggestion {
-  return read(storage(t), id, writing).draft;
+export function getDraft(t: Agent, id: string, writing: boolean) {
+  const { draft } = read(storage(t), id, writing);
+  const saved = draft.accepted;
+  return { ...draft, lifecycle: saved ? setLifecycle(t, saved.slug, saved.version) : "Draft" };
 }
 
 export type Decision = { revision: number } & (

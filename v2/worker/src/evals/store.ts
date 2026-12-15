@@ -151,6 +151,7 @@ type ResultRow = {
 };
 
 type SetVersionRow = {
+  tested: number;
   slug: string;
   version: number;
   content_hash: string;
@@ -240,9 +241,28 @@ const parse = <T>(json: string | null): T | null => (json ? (JSON.parse(json) as
 
 // ---- Eval sets ----
 
+// A completed run is evidence only for its exact, immutable version.
+export function completedRuns(t: Agent, ids: string[]) {
+  ensureEvalSql(t);
+  return t.ctx.storage.sql.exec<{ id: string }>(
+    "SELECT id FROM eval_runs WHERE status = 'completed' AND id IN (SELECT value FROM json_each(?))",
+    JSON.stringify(ids)).toArray().map(r => r.id);
+}
+
+const testedVersion = `EXISTS (SELECT 1 FROM eval_runs
+  WHERE set_slug = slug AND set_version = version AND status = 'completed') AS tested`;
+
+export function setLifecycle(t: Agent, slug: string, version: number) {
+  ensureEvalSql(t);
+  return t.ctx.storage.sql.exec(
+    "SELECT 1 FROM eval_runs WHERE set_slug = ? AND set_version = ? AND status = 'completed' LIMIT 1",
+    slug, version).toArray().length ? "Tested" as const : "Draft" as const;
+}
+
 function setFromVersion(row: SetVersionRow, head: { created_at: number; updated_at: number }): EvalSet {
   const body = JSON.parse(row.body_json) as EvalSetInput;
   return {
+    lifecycle: row.tested ? "Tested" : "Draft",
     slug: row.slug,
     name: body.name ?? null,
     description: body.description ?? null,
@@ -256,7 +276,7 @@ function setFromVersion(row: SetVersionRow, head: { created_at: number; updated_
 }
 
 /** Upserts a set (validated, secrets restored, by the route). Same content keeps the version; changes bump it. */
-export function putEvalSet(t: Agent, slug: string, input: EvalSetInput, onVersion?: (version: number) => void): { set: EvalSet; created: boolean } {
+export function putEvalSet(t: Agent, slug: string, input: EvalSetInput, onVersion?: (version: number) => void, expectedVersion?: number): { set: EvalSet; created: boolean } {
   ensureEvalSql(t);
   const body = JSON.stringify(input);
   // Stay synchronous from a suggestion's revision checks through its receipt and the set write.
@@ -266,6 +286,9 @@ export function putEvalSet(t: Agent, slug: string, input: EvalSetInput, onVersio
   const created = t.ctx.storage.transactionSync(() => {
     const head = sql.exec<{ version: number; content_hash: string; deleted_at: number | null }>(
       `SELECT version, content_hash, deleted_at FROM eval_sets WHERE slug = ?1`, slug).toArray()[0];
+    if (expectedVersion !== undefined && expectedVersion !== (head?.deleted_at === null ? head.version : 0)) {
+      throw apiError("eval_set_version_mismatch", "Set changed. Review the current version before saving.");
+    }
     if (head && head.deleted_at === null && head.content_hash === hash) return false;
     if (!head || head.deleted_at !== null) {
       const live = sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM eval_sets WHERE deleted_at IS NULL`).toArray()[0]?.n ?? 0;
@@ -313,7 +336,7 @@ export function getEvalSet(t: Agent, slug: string, version?: number, opts: { inc
   const head = sql.exec<{ version: number; created_at: number; updated_at: number; deleted_at: number | null }>(
     `SELECT version, created_at, updated_at, deleted_at FROM eval_sets WHERE slug = ?1`, slug).toArray()[0];
   if (!head || (head.deleted_at !== null && !opts.includeDeleted)) return null;
-  const row = sql.exec<SetVersionRow>(`SELECT * FROM eval_set_versions WHERE slug = ?1 AND version = ?2`, slug, version ?? head.version)
+  const row = sql.exec<SetVersionRow>(`SELECT *, ${testedVersion} FROM eval_set_versions WHERE slug = ?1 AND version = ?2`, slug, version ?? head.version)
     .toArray()[0];
   return row ? setFromVersion(row, head) : null;
 }
@@ -321,10 +344,12 @@ export function getEvalSet(t: Agent, slug: string, version?: number, opts: { inc
 /** Set summaries from their own columns: no case bodies are read. */
 export function listEvalSets(t: Agent): EvalSetSummary[] {
   ensureEvalSql(t);
-  return t.ctx.storage.sql.exec<{ slug: string; version: number; name: string | null; description: string | null; case_count: number; created_at: number; updated_at: number }>(
-    `SELECT slug, version, name, description, case_count, created_at, updated_at FROM eval_sets WHERE deleted_at IS NULL ORDER BY slug`,
+  return t.ctx.storage.sql.exec<{ tested: number; slug: string; version: number; name: string | null; description: string | null; case_count: number; created_at: number; updated_at: number }>(
+    `SELECT slug, version, name, description, case_count, created_at, updated_at,
+      ${testedVersion}
+      FROM eval_sets WHERE deleted_at IS NULL ORDER BY slug`,
   ).toArray().map((r) => ({
-    slug: r.slug, name: r.name, description: r.description, version: r.version,
+    lifecycle: r.tested ? "Tested" : "Draft", slug: r.slug, name: r.name, description: r.description, version: r.version,
     caseCount: r.case_count, createdAt: r.created_at, updatedAt: r.updated_at,
   }));
 }
@@ -515,6 +540,7 @@ function view(row: RunRow): EvalRunView {
     ...(variants[0]?.replay && { replay: variants[0].replay }),
     evalSet: row.set_slug,
     evalSetVersion: row.set_version,
+    lifecycle: row.status === "completed" ? "Tested" : "Draft",
     status: row.status,
     partial: row.status === "budget_exhausted" || row.status === "cancelled",
     label: row.label,

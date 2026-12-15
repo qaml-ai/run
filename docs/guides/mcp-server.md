@@ -161,11 +161,15 @@ tests with the same scope checks (`agent:read`, `agent:run`, and `agent:admin` w
 `env` redaction (`"***"`) as `/v2/evals`:
 
 - `eval_suggestions` with `action: "work_breakdown"` plans parallel edits for a proposed change. Pass `target` (agent or definitionSlug), variant `patch`, `evalSet`, `version`, optional change `id` and optional `caseIds`. Follow `nextCursor` with `cursor`. Requires `agent:read`. No work is dispatched.
+- `experiments` controls [live A/B experiments](experiments.md). Save a draft with `save` and Test
+  with `test`. For Go live (`go_live`), Apply (`apply`) and Undo (`undo`), call `get`, confirm the patch
+  and audience with the user and pass `confirmation` as `confirm`. Use `stop` to end live assignment.
 - `improvements` suggests config changes with `{"action":"generate","agent":"support"}` or
   `definitionSlug`. Use `list` and `get` to review evidence. With `id` and `revision`, choose
-  `edit` with a replacement `patch`, `dismiss` or `test` with `evalSet` and `budget.maxSpendUsd`.
-  Tests can invoke live tools. Poll `get` for the ranking and live A/B draft. Only `apply` with
-  the current revision and matching `evalRunId` writes a change.
+  `save` with a replacement `patch`, `dismiss` or `test` with `evalSet` and `budget.maxSpendUsd`.
+  Tests can invoke live tools. Poll `get` for the ranking and live A/B draft. Before Apply or Undo,
+  confirm the patch and audience. Use `apply` or `undo` with the current revision, matching
+  `evalRunId` and the latest `confirmation` as `confirm`.
   See [scopes and examples](../../v2/docs/EVALS.md#improve-an-agent-or-definition).
 - `eval_suggestions` drafts cases from live traffic. Call with `{"action":"generate","agent":"support"}` or
   substitute `definitionSlug` for `agent`. Scans include declared goal hits and misses. Optionally add a
@@ -173,11 +177,13 @@ tests with the same scope checks (`agent:read`, `agent:run`, and `agent:admin` w
   evidence and untrusted case text. For `edit`, `dismiss` or `accept`, include `id` and `revision`. Edit with a
   complete `case` to change `source.turn` or `graders`. Check `summary` for the replay source and graders.
   Accept appends to `defaultSlug` unless you specify `slug`. Optional `expectedVersion` pins the version
-  (0 requires a new set). Reads need `agent:read` and
-  writes also need `agent:run`. No action runs a model or changes an agent.
-- `eval_set_upsert` (`PUT /v2/evals/sets/:slug`, `agent:run`): create or update a versioned eval set.
+  (0 requires a new set). The `save` action is an alias for `accept`. Reads need `agent:read` and writes
+  also need `agent:run`. No action runs a model or changes an agent. Test the returned set version
+  separately with `eval_run_start`.
+- `eval_set_upsert` (`PUT /v2/evals/sets/:slug`, `agent:run`): Save a versioned eval set. Optional `expectedVersion` rejects stale edits.
+- `eval_set_delete` deletes a set by `slug` with `agent:run` and preserves past runs.
 - `eval_set_get` (`GET /v2/evals/sets/:slug` or `GET /v2/evals/sets`, `agent:read`): read a set (`version?`, `limit?`, `cursor?`) or omit `slug` to list sets.
-- `eval_run_start` (`POST /v2/evals/runs`, `agent:run`, plus `agent:admin` for `agent` variants): run 1–5 variants with a required `budget: { maxSpendUsd }`.
+- `eval_run_start` (`POST /v2/evals/runs`, `agent:run`, plus `agent:admin` for `agent` variants): Test 1–5 variants with a required `budget: { maxSpendUsd }`.
 - `eval_run_get` (`GET /v2/evals/runs/:id`, `agent:read`): poll run status (`results: false` while running), read `summary`, `comparison`, and page `results` with `resultsLimit` / `resultsCursor`.
 - `eval_runs_list` (`GET /v2/evals/runs`, `agent:read`): list runs newest first (`evalSet?`, `limit?`, `cursor?`).
 - `eval_run_cancel` (`POST /v2/evals/runs/:id/cancel`, `agent:run`): cancel an active run while keeping finished trials.

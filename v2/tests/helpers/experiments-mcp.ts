@@ -23,12 +23,22 @@ export async function testExperimentsMcp(stack: Stack, token: string, agentKey: 
   const denied = await call("experiments", { action: "start", id }, readOnly);
   assert.ok(denied.isError);
   assert.match(denied.text, /403 \(forbidden\)/);
-  assert.equal((await invoke("start", { id })).state, "running");
+  const review = async (id: string) => ({ id, confirm: (await invoke("get", { id })).confirmation });
+  assert.ok((await call("experiments", { action: "start", id })).isError);
+  assert.equal((await invoke("start", await review(id))).state, "running");
   assert.equal((await invoke("results", { id }, readOnly)).candidate.runs, 0);
   assert.equal((await invoke("stop", { id })).state, "stopped");
-  assert.equal((await invoke("promote", { id })).state, "promoted");
+  assert.equal((await invoke("promote", await review(id))).state, "promoted");
   const agent = await stack.api(token, `/v2/agents/${agentKey}`);
   assert.equal(((await agent.json()) as { instructions: string }).instructions, input.candidate.instructions);
+  assert.equal((await invoke("undo", await review(id))).state, "stopped");
+  const saved = await invoke("save", input);
+  assert.equal(saved.lifecycle, "Draft");
+  const trial = await invoke("test", { id: saved.id, evalSet: "smoke", budget: { maxSpendUsd: 1 } });
+  assert.equal((await invoke("get", { id: saved.id })).evalRunId, trial.id);
+  assert.equal((await invoke("go_live", await review(saved.id))).lifecycle, "Live");
+  assert.equal((await invoke("stop", { id: saved.id })).state, "stopped");
+  assert.equal((await invoke("apply", await review(saved.id))).lifecycle, "Applied");
   const draft = await invoke("create", { ...input, candidate: { instructions: "Write one sentence." } });
   assert.equal((await invoke("discard", { id: draft.id })).state, "discarded");
 }

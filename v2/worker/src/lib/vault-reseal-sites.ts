@@ -13,6 +13,7 @@ export const vaultSites: Record<VaultNamespace, Record<string, readonly string[]
     cma_webhook_endpoints: ["sealed_secret"],
     channels: ["sealed_secret", "sealed_credentials", "sealed_webhook_secret", "agent_config_json"],
     definitions: ["config_json"],
+    apply_undo: ["config_json"],
     team_members: ["key_sealed"],
     team_invites: ["token_sealed"],
     console_accounts: ["sealed_console_key"],
@@ -23,6 +24,7 @@ export const vaultSites: Record<VaultNamespace, Record<string, readonly string[]
   },
   AgentDO: {
     config: ["config_json"],
+    apply_undo: ["config_json"],
     browser_sessions: ["sealed_state"],
     browser_profiles: ["sealed"],
     browser_run_credentials: ["sealed"],
@@ -73,7 +75,7 @@ export function fieldsOf(table: string, col: string, row: SiteRow, tenant: strin
     const doc = object(JSON.parse(value));
     encode = () => JSON.stringify(doc);
     if (col === "config_json" || col === "agent_config_json") {
-      headers(doc, table === "config" ? String(doc.tenantId) : tenant);
+      headers(doc, table === "config" || (table === "apply_undo" && !tenant) ? String(doc.tenantId) : tenant);
     } else if (table === "kv") {
       for (const name of ["sealedSecret", "sealedCredentials", "sealedWebhookSecret"]) field(doc, name, []);
       if (typeof doc.agentConfigJson === "string") {

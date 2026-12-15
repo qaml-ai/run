@@ -124,6 +124,10 @@ describe("/v2/evals: eval sets, A/B runs, comparisons", () => {
     const created = await api("PUT", "/v2/evals/sets/triage", triageSet);
     assert.equal(created.status, 201, JSON.stringify(created.body));
     assert.equal(created.body.version, 1);
+    assert.equal(created.body.lifecycle, "Draft");
+    const stale = await api("PUT", "/v2/evals/sets/triage", { ...triageSet, expectedVersion: 0 });
+    assert.equal(stale.status, 409);
+    assert.equal(stale.body.error.code, "eval_set_version_mismatch");
     assert.equal(created.body.cases.length, 3);
 
     const same = await api("PUT", "/v2/evals/sets/triage", triageSet);
@@ -221,6 +225,10 @@ describe("/v2/evals: eval sets, A/B runs, comparisons", () => {
     const run = await waitForRun(abRunId);
     assert.equal(run.status, "completed", JSON.stringify(run).slice(0, 3000));
     assert.equal(run.partial, false);
+    assert.equal(run.lifecycle, "Tested");
+    assert.equal((await api("GET", "/v2/evals/sets")).body.sets[0].lifecycle, "Tested");
+    assert.equal((await api("GET", "/v2/evals/sets/triage?version=1")).body.lifecycle, "Draft");
+    assert.equal((await api("GET", "/v2/evals/sets/triage")).body.lifecycle, "Tested");
     assert.equal(run.results.length, 12, "3 cases x 2 variants x 2 trials");
 
     const [echo, def] = run.summary;

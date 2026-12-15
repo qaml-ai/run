@@ -8,9 +8,9 @@ import { listV2Models } from "../models.ts";
 import { redactTranscriptText } from "../ops-transcripts.ts";
 import { getSkillStore, selectSkillsBySelectors } from "../skills.ts";
 import { requestsDefaultModel } from "../starter-credit.ts";
-import { getTenantStub } from "../tenant-rpc.ts";
+import { callTenantRpcOrPending, getTenantStub } from "../tenant-rpc.ts";
 import type { AuthContext, Env } from "../types.ts";
-import type { Base, Improvement, Patch, Ref } from "./improvement-store.ts";
+import type { Base, Improvement, Patch, Ref, Review } from "./improvement-store.ts";
 import type { Suggestion, Target } from "./mine.ts";
 import { replayOverrides } from "./replay.ts";
 import { createEvalRun, evalConfig } from "./routes.ts";
@@ -158,9 +158,18 @@ export function propose(target: Target, { base, config, available }: Snapshot,
 
 const fields = {
   generate: ["agent", "definitionSlug", "goal"], list: ["agent", "definitionSlug", "cursor"], get: ["id"],
-  edit: ["id", "revision", "patch"], dismiss: ["id", "revision"], apply: ["id", "revision", "evalRunId"],
+  edit: ["id", "revision", "patch"], dismiss: ["id", "revision"], apply: ["id", "revision", "evalRunId", "confirm"],
+  undo: ["id", "revision", "evalRunId", "confirm"],
   test: ["id", "revision", "evalSet", "version", "trials", "budget", "others"],
 };
+
+function confirmation(d: Improvement) {
+  const action = d.state === "applied" ? "Undo" : "Apply";
+  const audience = d.target.agent ? `all future runs of agent ${d.target.agent}`
+    : `new agents using definition ${d.target.definitionSlug} (existing agents unchanged)`;
+  const digest = computeConfigHash({ change: [d.id, d.revision, d.evalRunId, d.patch] });
+  return `${action} ${d.kind} for ${audience} [${digest}]`;
+}
 
 export async function handleImprovements(env: Env, auth: AuthContext, action: keyof typeof fields, args: Record<string, unknown>) {
   const { tenantId } = auth;
@@ -180,7 +189,8 @@ export async function handleImprovements(env: Env, auth: AuthContext, action: ke
     }
     const page = await store.listImprovements(target, suggestionCursor(args));
     const live = new Set(await tenant.liveRunIds(page.improvements.map(d => d.runId)));
-    return { ...page, improvements: page.improvements.filter(d => live.has(d.runId)) };
+    return { ...page, improvements: page.improvements.filter(d => live.has(d.runId) || d.canUndo).map(({ canUndo, runId, ...d }) =>
+      ({ ...d, runId: live.has(runId) ? runId : undefined })) };
   }
 
   async function load(input: unknown) {
@@ -188,13 +198,14 @@ export async function handleImprovements(env: Env, auth: AuthContext, action: ke
     const id = required(ref?.id, "id");
     const revision = action === "get" ? undefined : ref.revision;
     if (action !== "get" && (!Number.isSafeInteger(revision) || !revision || revision < 1)) throw invalid("A positive revision is required");
-    const d = await store.getImprovement(id, revision);
+    const d = await store.getImprovement(id, action === "undo" ? undefined : revision);
+    if (action === "undo" && (d.revision !== revision || !d.canUndo)) throw apiError("conflict", "Review the latest application");
     if (d.target.definitionSlug) {
       scope("definitions:read");
-      if (action === "apply" || action === "test") scope("definitions:write");
+      if (action === "apply" || action === "undo" || action === "test") scope("definitions:write");
     }
     const live = new Set(await tenant.liveRunIds(d.evidence.map(e => e.runId)));
-    if (!live.has(d.evidence[0].runId)) throw apiError("not_found", "Improvement source unavailable");
+    if (!d.canUndo && !live.has(d.evidence[0].runId)) throw apiError("not_found", "Improvement source unavailable");
     d.evidence = d.evidence.filter(e => live.has(e.runId));
     return d;
   }
@@ -202,9 +213,17 @@ export async function handleImprovements(env: Env, auth: AuthContext, action: ke
   let d = await load(args);
   const liveIds = new Set(d.evidence.map(e => e.runId));
   const { id, revision, target } = d;
+  const review = (input: Review) => callTenantRpcOrPending("confirmReview", () => store.confirmReview(input), "Eval store");
+  if (action === "get" && d.canUndo) {
+    d.canUndo = target.agent ? await getAgentStub(env, target.agent).canUndoApply(id)
+      : await tenant.canUndoDefinitionApply(target.definitionSlug!, id);
+  }
+  if (action === "apply" || action === "undo") {
+    if (args.confirm !== confirmation(d)) throw apiError("conflict", "Review the patch and target. Pass the current confirmation in confirm.");
+  }
   if (action === "dismiss") {
-    d = await store.reviewImprovement({ id, revision, action });
-  } else if (action !== "get") {
+    d = await review({ id, revision, action });
+  } else if (action !== "get" && action !== "undo") {
     const current = await snapshot(env, tenantId, target);
     function check(item: Improvement) {
       if (canonicalJson(item.target) !== canonicalJson(target) || canonicalJson(item.base) !== canonicalJson(current.base) ||
@@ -212,7 +231,8 @@ export async function handleImprovements(env: Env, auth: AuthContext, action: ke
     }
     check(d);
     if (action === "edit") {
-      d = await store.reviewImprovement({ id, revision, action, ...await edit(env, tenantId, d, current, args.patch) });
+      const replacement = await edit(env, tenantId, d, current, args.patch);
+      d = await review({ id, revision, action, ...replacement });
     } else if (action === "test") {
       const others = args.others ?? [];
       if (!Array.isArray(others) || others.length > EVAL_MAX_VARIANTS - 2) throw invalid("Too many candidates");
@@ -223,14 +243,18 @@ export async function handleImprovements(env: Env, auth: AuthContext, action: ke
         variants: [{ name: "baseline", config: {} }, ...items.map(i => ({ name: i.id, config: i.patch }))],
       }, { base: current.config, refs: items.map(({ id, revision }) => ({ id, revision })) });
       d = { ...d, revision: revision + 1, evalRunId: run.id };
-    } else {
-      d = await store.reviewImprovement({ id, revision, action, tenantId, evalRunId: required(args.evalRunId, "evalRunId") });
     }
+  }
+  if (action === "apply" || action === "undo") {
+    const evalRunId = required(args.evalRunId, "evalRunId");
+    d = await review({ id, revision, action, tenantId, evalRunId });
   }
   d.evidence = d.evidence.filter(e => liveIds.has(e.runId));
   const { base, skillHash, ...detail } = d;
-  if (!d.evalRunId || d.state === "dismissed") return detail;
+  if (!d.evalRunId || d.state === "dismissed") return { ...detail, lifecycle: "Draft" };
   const result = await store.improvementResult(id, d.evalRunId);
-  return { ...detail, result: { ...result, canApply: result.canApply && d.state === "draft",
+  const canApply = result.canApply && d.state === "draft";
+  return { ...detail, lifecycle: d.state === "applied" ? "Applied" : result.status === "completed" ? "Tested" : "Draft",
+    confirmation: canApply || d.canUndo ? confirmation(d) : undefined, result: { ...result, canApply,
     experimentDraft: { target, configHash: d.configHash, control: {}, candidate: d.patch, evalRunId: d.evalRunId } } };
 }

@@ -61,8 +61,9 @@ function tenant(self: TenantDO): Tenant {
 
 export class TenantDO extends DurableObject<Env> {
   private readonly changingExperiments = new Set<string>();
-  async experiment(action: string, id?: string, draft?: import("./tenant/experiments.ts").Draft) {
-    return (await import("./tenant/experiments.ts")).experiment(tenant(this), this.changingExperiments, action, id, draft);
+  async experiment(action: string, id?: string, draft?: import("./tenant/experiments.ts").Draft,
+    change?: import("./tenant/experiments.ts").Change) {
+    return (await import("./tenant/experiments.ts")).experiment(tenant(this), this.changingExperiments, action, id, draft, change);
   }
   async runningExperiment(agentId: string) {
     return (await import("./tenant/experiments.ts")).runningExperiment(tenant(this), agentId);
@@ -343,9 +344,17 @@ export class TenantDO extends DurableObject<Env> {
   openBrowserSessions(): Promise<{ open: number; limit: number }> { return agents.openBrowserSessions(tenant(this)); }
   claimTextRun(key: string): Promise<void> { return agents.claimTextRun(tenant(this), key); }
   checkRateLimit(bucketKey = "api", cost = 1, origin?: AdmissionOrigin): Promise<void> { return agents.checkRateLimit(tenant(this), bucketKey, cost, origin); }
-  async applyDefinitionImprovement(slug: string, base: ImprovementBase, patch: ImprovementPatch) {
-    const { applyDefinitionImprovement } = await import("./tenant/definition-improvement.ts");
-    return applyDefinitionImprovement(tenant(this), slug, base, patch);
+  async confirmDefinitionImprovement(slug: string, base: ImprovementBase, patch: ImprovementPatch, id: string) {
+    const { changeDefinition } = await import("./tenant/definition-improvement.ts");
+    return changeDefinition(tenant(this), slug, id, { base, patch });
+  }
+  async canUndoDefinitionApply(slug: string, id: string) {
+    const { hasUndo } = await import("./agent/config-undo.ts");
+    return hasUndo(this.ctx.storage.sql, id, slug);
+  }
+  async undoDefinitionApply(slug: string, id: string) {
+    const { changeDefinition } = await import("./tenant/definition-improvement.ts");
+    return changeDefinition(tenant(this), slug, id);
   }
   upsertDefinition(slug: string, config: AgentUpsertInput): Promise<{ slug: string; config: AgentUpsertInput; updatedAt: number }> { return agents.upsertDefinition(tenant(this), slug, config); }
   createDefinition(slug: string, config: AgentUpsertInput): Promise<{ slug: string; config: AgentUpsertInput; updatedAt: number }> { return agents.createDefinition(tenant(this), slug, config); }

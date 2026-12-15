@@ -10,6 +10,15 @@ results. An offline A/B test runs the same cases against two to five variants, w
 Prompt cases run in ephemeral agents, one swarm per variant. Recorded cases replay the selected turn
 without invoking live tools. Both paths grade the final answer and retain a text excerpt and metrics.
 
+## Save and Test
+
+**Save** writes a draft or a versioned set. **Test** runs a saved version without changing
+the original agent or assigning traffic. Tests cost money and prompt cases can invoke live tools.
+The `lifecycle` label is **Tested** while a completed run is retained for that version. Otherwise it is **Draft**.
+A completed test can include failing cases. Inspect the run’s `status` and per-case results.
+An edited improvement needs a fresh test. **Apply** changes its target and marks it **Applied**.
+Only **Go live** on an [experiment](../../docs/guides/experiments.md) assigns live traffic.
+
 ## Authentication
 
 Use the base URL `https://run.camelai.com` and the header `Authorization: Bearer <API key>`. All routes are
@@ -87,7 +96,7 @@ with nested codemode calls, the check uses the outer codemode call. A failed cal
 the test. Add a rubric to check how the agent explains the failure. Drafts keep explicit goals,
 outcome rubrics and missed-goal checks, and can suggest a judge when no deterministic check fits.
 
-Each draft's `summary` shows the agent, run, turn and graders. **Accept** adds it to `defaultSlug`
+Each draft’s one-line `summary` shows the agent, run, turn and graders. Click **Accept** to add it to `defaultSlug`
 (`suggested-<source agent ID>`), creating the set if needed. **Edit** lets you choose a different set,
 edit graders or change **Start at** from turn 1 to a later decision. Only calls from the selected turn
 onward count. Check the graders when changing turns and save edits before accepting. Editing the prompt
@@ -106,15 +115,18 @@ cases and defaults. The reply includes `accepted: {slug,version,caseId}`. Repeat
 a lost reply to get the same receipt. A stale revision, version mismatch or case ID collision returns 409.
 Review both the draft and set again before retrying.
 
+**Accept** only adds the case. Select **Test** to run the entire set at that version or pass the
+returned slug and version to `POST /v2/evals/runs` as `evalSet` and `version`.
+
 ## Improve an agent or definition
 
 Open **Evals → Improve** on an agent, or **Suggested evals → Improve** from a definition.
-Select **Suggest changes**. Review the risk, expected benefit, source runs and patch. Accepting
-a suggested eval only saves a case. Changing the agent takes a separate test and apply.
+Select **Suggest changes**. Review the risk, expected benefit, source runs and patch. Choose **Test**
+to compare saved changes and **Apply** to write a reviewed change.
 
 All improvement calls require a tenant key with `agent:admin` and `agent:read`. Testing also needs
-`agent:run`. Definition access and listing across targets need `definitions:read`. Testing or
-applying to a definition also needs `definitions:write`. Hosted MCP uses the same actions with
+`agent:run`. Definition access and listing across targets need `definitions:read`. Test, Apply or
+Undo on a definition also needs `definitions:write`. Hosted MCP uses the same actions with
 `id` at the top level and the usual agent-management grant for OAuth.
 
 1. `POST /v2/improvements/generate` with `{"agent":"support"}` or `{"definitionSlug":"support"}`.
@@ -129,7 +141,7 @@ applying to a definition also needs `definitions:write`. Hosted MCP uses the sam
    `GET /v2/improvements/:id` includes `revision`, `configHash`, `kind`, `patch`, `reason`,
    `benefit`, `risk` and up to five run links. Where available, `evidence[].suggestionId`
    points to `GET /v2/evals/suggestions/:id` and `accepted` gives the set, version and case.
-3. `POST /v2/improvements/:id/edit` with `revision` and `patch` replaces the proposed override
+3. `POST /v2/improvements/:id/save` with `revision` and `patch` replaces the proposed override
    and clears its test. Use one field of the original kind. Arrays replace the whole field.
    Change instructions, edit one description in a schema-only tool list, append one existing
    skill when skills are enabled, or choose another available catalog model from the same
@@ -171,12 +183,20 @@ at least six independent cases for one challenger. A tie describes observed resu
 Tests on mined cases measure those regressions. They cannot establish lift on live traffic.
 
 Review `result.experimentDraft` for the target, base hash, unchanged `control` override,
-`candidate` patch and `evalRunId`. No traffic is assigned. To write the tested patch directly,
-`POST /v2/improvements/:id/apply` with the latest `revision` and matching `evalRunId`.
+`candidate` patch and `evalRunId`. No traffic is assigned. Select **New experiment** to prefill a draft.
+For **Apply**, confirm the replacement and audience shown in the detail, then send
+`POST /v2/improvements/:id/apply` with the latest `revision`, matching `evalRunId`
+and the returned `confirmation` as `confirm`.
 The run must have completed with both arms fully graded and no protected regression.
 You can explicitly apply an inconclusive result. Review the ranking before deciding.
 A stale revision, changed configuration or expired test returns 409. Regenerate and retest
-after drift. Applying to a definition leaves existing agents unchanged.
+after drift. Applying to a definition affects new agents only. Applying to one agent affects
+future runs for all its users.
+
+When `canUndo` is true, **Undo** restores just the settings replaced by the last Apply.
+Send `POST /v2/improvements/:id/undo` with the latest `revision`, `evalRunId` and
+`confirm` from the applied change. An intervening edit invalidates Undo. Prior runs and
+agents already created from a definition keep their results and configuration.
 
 To [plan parallel work](#plan-parallel-work-for-a-proposed-change) from a tested suggestion,
 pass its `id`, `target` and `patch` with `result.evalSet` and `result.version` to the planner.
@@ -188,7 +208,7 @@ pass its `id`, `target` and `patch` with `result.evalSet` and `result.version` t
 Use a slug of 1–100 characters from `[A-Za-z0-9._-]`, starting with a letter or digit. Case IDs must be unique
 within the set and use 1–128 characters from `[A-Za-z0-9_.-]`.
 
-The request requires `cases`. The set can also have a `name`, `description` and `defaults.graders`. Each case
+The request requires `cases`. Supply `expectedVersion` for a conditional Save (0 creates, stale version returns 409). The set can also have a `name`, `description` and `defaults.graders`. Each case
 requires `id` and `input.prompt`, and can include `source`, `expected.text`, `expected.output`, `graders` and `tags`.
 When a case supplies `graders`, that list replaces the set's defaults.
 
@@ -675,11 +695,12 @@ and code-grader `env` redaction (`"***"`) as the REST routes:
 
 | Tool | Core route | Scope | Notes |
 | --- | --- | --- | --- |
-| `improvements` | `/v2/improvements` | [Improvement scopes](#improve-an-agent-or-definition) | Choose `generate`, `list`, `get`, `edit`, `dismiss`, `test` or `apply` with `action`. |
-| `eval_suggestions` | `/v2/evals/suggestions` | `agent:read`, plus `agent:run` for writes | Choose `generate`, `list`, `get`, `edit`, `dismiss` or `accept` with `action`. Pass the route fields and any `id` at top level. |
-| `eval_set_upsert` | `PUT /v2/evals/sets/:slug` | `agent:run` | Creates or versions a set (`cases` paged if > 40 KB) |
+| `improvements` | `/v2/improvements` | [Improvement scopes](#improve-an-agent-or-definition) | Choose `generate`, `list`, `get`, `save`, `dismiss`, `test`, `apply` or `undo` with `action`. The `edit` alias for `save` still works. |
+| `eval_suggestions` | `/v2/evals/suggestions` | `agent:read`, plus `agent:run` for writes | Choose `generate`, `list`, `get`, `edit`, `dismiss` or `accept` with `action`. Pass the route fields and any `id` at top level. The `save` alias for `accept` also works. |
+| `eval_set_upsert` | `PUT /v2/evals/sets/:slug` | `agent:run` | Save a set (`cases` paged if > 40 KB) |
+| `eval_set_delete` | `DELETE /v2/evals/sets/:slug` | `agent:run` | Delete a set and keep run history |
 | `eval_set_get` | `GET /v2/evals/sets/:slug` / `GET /v2/evals/sets` | `agent:read` | Reads a set (`version?`, `cursor?`) or lists sets when `slug` is omitted |
-| `eval_run_start` | `POST /v2/evals/runs` | `agent:run` (`agent:admin` for `agent` variants, plus replay scopes for recordings) | Starts 1–5 variants with required `budget: { maxSpendUsd }` |
+| `eval_run_start` | `POST /v2/evals/runs` | `agent:run` (`agent:admin` for `agent` variants, plus replay scopes for recordings) | Test 1–5 variants with required `budget: { maxSpendUsd }` |
 | `eval_run_get` | `GET /v2/evals/runs/:id` | `agent:read` | Returns status, spend, summary, comparison, and paged `results` (`results: false` while polling) |
 | `eval_runs_list` | `GET /v2/evals/runs` | `agent:read` | Lists runs newest first (`evalSet?`, `limit?`, `cursor?`) |
 | `eval_run_cancel` | `POST /v2/evals/runs/:id/cancel` | `agent:run` | Cancels an in-flight run (keeps finished trials) |

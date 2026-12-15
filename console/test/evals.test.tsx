@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import { routeFor } from "@/lib/nav";
@@ -8,7 +8,7 @@ import { json } from "./agent-fixtures";
 const api = "/console/v2/evals/suggestions";
 const prompt = "Was the order refunded?";
 const summary = {
-  id: "sg_1", direction: "prevent", sampleSize: 2, reason: "Lookup failed", exampleRunId: "run_1", revision: 2,
+  id: "sg_1", lifecycle: "Draft", direction: "prevent", sampleSize: 2, reason: "Lookup failed", exampleRunId: "run_1", revision: 2,
   summary: "Replay agt_1 / run_1 / turn 1 · lookup (failed), not_contains", defaultSlug: "suggested-agt_1",
 };
 const source = { agentId: "agt_1", runId: "run_1", turn: 1 };
@@ -66,8 +66,11 @@ it("shows the replay and grader and accepts from the inbox with only the display
   await screen.findByText("No drafts to review");
   fireEvent.click(screen.getByText("Suggest evals"));
   await screen.findByText(`Prevent · ${summary.summary}`);
+  expect(screen.getByText("Draft")).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "Accept Lookup failed" }));
   await screen.findByText(`Added the case to ${summary.defaultSlug} v6.`);
+  fireEvent.click(screen.getByRole("button", { name: "Test" }));
+  await screen.findByText(`Test ${summary.defaultSlug} v6`);
   expect(fetch).not.toHaveBeenCalledWith(api + "/sg_1", expect.anything());
   expect(fetch).not.toHaveBeenCalledWith("/console/v2/evals/sets", expect.anything());
   expect(writes.at(-1)).toEqual(["POST", api + "/sg_1/accept", { revision: 2 }]);
@@ -104,12 +107,15 @@ it("only scans on request and accepts the saved edit at the reviewed draft and s
   fireEvent.change(screen.getByLabelText("Prompt"), { target: { value: input.prompt } });
   fireEvent.change(screen.getByLabelText("Graders (JSON)"), { target: { value: JSON.stringify({ graders }) } });
   expect(screen.queryByText("Accept case")).toBeNull();
-  fireEvent.click(screen.getByText("Save draft"));
+  expect(screen.queryByLabelText("Add to eval set")).toBeNull();
+  fireEvent.click(screen.getByText("Save"));
   await screen.findByText("Draft saved.");
   await userEvent.click(await screen.findByLabelText("Add to eval set"));
   await userEvent.click(await screen.findByRole("option", { name: /refunds · v5/ }));
   fireEvent.click(screen.getByText("Accept case"));
   await screen.findByText("Added the case to refunds v6.");
+  fireEvent.click(screen.getByRole("button", { name: "Test" }));
+  await screen.findByText("Test refunds v6");
   expect(writes).toEqual([
     ["POST", api, { agent: "agt_1", goal: "Check orders" }],
     ["PUT", api + "/sg_1", { revision: 2, case: { ...proposal, input, graders } }],
@@ -131,7 +137,8 @@ it("lets reviewers save a later turn of the source run before accepting", async 
   expect(screen.getByRole("link", { name: /run_2.*Turn 3/ }).getAttribute("href")).toBe(evidence[1].url + "&turn=3");
   expect(screen.getByText(/Only calls from turn 2 onward count/)).toBeTruthy();
   expect(screen.queryByText("Accept case")).toBeNull();
-  fireEvent.click(screen.getByText("Save draft"));
+  expect(screen.queryByLabelText("Add to eval set")).toBeNull();
+  fireEvent.click(screen.getByText("Save"));
   await screen.findByText("Draft saved.");
   expect(writes.at(-1)).toEqual(["PUT", api + "/sg_1", {
     revision: 2, case: { ...proposal, source: { ...source, turn: 2 } },
@@ -144,10 +151,10 @@ it("lets reviewers save a later turn of the source run before accepting", async 
 
 it("starts variants on the reviewed set version and separates diverged trials from grades and source errors", async () => {
   history.replaceState(null, "", "/console/evals?set=refunds");
-  const set = { slug: "refunds", version: 5, cases: [proposal, { ...proposal, id: "plain", source: undefined }] };
+  const set = { lifecycle: "Tested", slug: "refunds", version: 5, cases: [proposal, { ...proposal, id: "plain", source: undefined }] };
   const writes: unknown[] = [];
   const variants = [{ name: "base", config: {} }, { name: "new", config: { instructions: "Verify first" } }];
-  const run = { id: "evr_1", evalSet: set.slug, evalSetVersion: set.version, variants, status: "completed_with_errors",
+  const run = { lifecycle: "Draft", id: "evr_1", evalSet: set.slug, evalSetVersion: set.version, variants, status: "completed_with_errors",
     spend: { totalUsd: 0.04 }, createdAt: 100, summary: [
       { name: "base", passed: 2, failed: 0, diverged: 0, runErrors: 0, graderErrors: 0, skipped: 0 },
       { name: "new", passed: 0, failed: 0, diverged: 1, runErrors: 1, graderErrors: 0, skipped: 0 },
@@ -174,11 +181,12 @@ it("starts variants on the reviewed set version and separates diverged trials fr
   expect((await screen.findByRole("link", { name: "run_1" })).getAttribute("href")).toBe(evidence[0].url);
   expect(screen.getByText(/Replay from turn 1/)).toBeTruthy();
   expect(screen.getByText("Prompt only")).toBeTruthy();
+  expect(screen.getByText("plain · Tested")).toBeTruthy();
   expect(writes).toEqual([]);
-  fireEvent.click(screen.getByText("Run eval"));
+  fireEvent.click(screen.getByRole("button", { name: "Test" }));
   fireEvent.change(await screen.findByLabelText("Variants (JSON)"), { target: { value: JSON.stringify(variants) } });
   fireEvent.change(screen.getByLabelText("Total budget (USD)"), { target: { value: "0.5" } });
-  fireEvent.click(screen.getByText("Start eval"));
+  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Test" }));
   await screen.findByText(/Turn 2 had no match.*lookup.*search/);
   expect(screen.getAllByRole("link", { name: "run_1" }).map(link => link.getAttribute("href"))).toEqual([
     "/console/agents/agt_1/runs?run=run_1&turn=2", "/console/agents/agt_1/runs?run=run_1&turn=3",
@@ -212,13 +220,14 @@ it("keeps a paid start ready for manual retry during an update", async () => {
     return json(path.endsWith("/refunds") ? set : { runs: [] });
   });
   render(<EvalsPage />);
-  fireEvent.click(await screen.findByText("Run eval"));
+  fireEvent.click(await screen.findByRole("button", { name: "Test" }));
   fireEvent.change(await screen.findByLabelText("Total budget (USD)"), { target: { value: "0.5" } });
-  fireEvent.click(screen.getByText("Start eval"));
+  const dialog = within(screen.getByRole("dialog"));
+  fireEvent.click(dialog.getByRole("button", { name: "Test" }));
   expect((await screen.findByText(/Updating, back in a minute/)).getAttribute("role")).toBe("status");
   expect(screen.queryByRole("alert")).toBeNull();
   expect(start).toHaveBeenCalledTimes(1);
-  expect(screen.getByRole<HTMLButtonElement>("button", { name: "Start eval" }).disabled).toBe(false);
+  expect(dialog.getByRole<HTMLButtonElement>("button", { name: "Test" }).disabled).toBe(false);
 });
 
 it("confirms dismissal of a definition draft and refreshes the list", async () => {
@@ -285,7 +294,7 @@ it("plans from a pasted change and copies only the returned breakdown", async ()
 const changes = "/console/v2/improvements";
 const item = changes + "/chg_1";
 const suggestion = {
-  id: "chg_1", kind: "instructions", state: "draft", revision: 1, configHash: "hash",
+  id: "chg_1", kind: "instructions", state: "draft", lifecycle: "Draft", revision: 1, configHash: "hash",
   reason: "Order lookup failed", risk: "Extra questions", benefit: "Fewer unsupported claims",
   patch: { instructions: "Verify the order first." },
   evidence: [{ ...evidence[0], suggestionId: "sg_1", accepted: { slug: "refunds", version: 5, caseId: "sg_1" } }],
@@ -308,14 +317,14 @@ it("requires explicit generation, testing and confirmed apply of the reviewed re
     if (init.method === "GET") {
       if (path === api + "?agent=agt_1") return json({ suggestions: [] });
       if (path === changes + "?agent=agt_1") return json({ improvements: writes.length ? [draft, other] : [] });
-      if (path === item) return json(writes.length < 3 ? draft : { ...draft, revision: 3, evalRunId: "evr_1", result });
+      if (path === item) return json(writes.length < 3 ? draft : { ...draft, lifecycle: "Tested", confirmation: "review-3", revision: 3, evalRunId: "evr_1", result });
       if (path === api + "/sg_1") return json({ summary: summary.summary, case: proposal });
       if (path === "/console/v2/evals/sets") return json({ sets: [{ slug: "refunds", version: 5, caseCount: 2 }] });
     } else {
       const body = JSON.parse(String(init.body));
       writes.push([init.method, path, body]);
       if (path === changes + "/generate") return json({ coverage, created: 2 });
-      if (path === item + "/edit") {
+      if (path === item + "/save") {
         draft = { ...draft, patch: body.patch, revision: 2 };
         return json(draft);
       }
@@ -339,8 +348,8 @@ it("requires explicit generation, testing and confirmed apply of the reviewed re
   expect(screen.queryByText("Apply")).toBeNull();
   const patch = { instructions: "Explain a failed order lookup." };
   fireEvent.change(screen.getByLabelText("Proposed patch (JSON)"), { target: { value: JSON.stringify(patch) } });
-  expect(screen.queryByText("Run comparison")).toBeNull();
-  fireEvent.click(screen.getByText("Save change"));
+  expect(screen.queryByText("Test")).toBeNull();
+  fireEvent.click(screen.getByText("Save"));
   await userEvent.click(await screen.findByLabelText("Test against the unchanged configuration"));
   await userEvent.click(await screen.findByRole("option", { name: /refunds · v5/ }));
   fireEvent.click(screen.getByText("Compare other changes"));
@@ -348,7 +357,7 @@ it("requires explicit generation, testing and confirmed apply of the reviewed re
   fireEvent.change(screen.getByLabelText("Total budget (USD)"), { target: { value: "2" } });
   vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
   try {
-    fireEvent.click(screen.getByText("Run comparison"));
+    fireEvent.click(screen.getByText("Test"));
     await screen.findByText("refunds v5 · queued");
     expect(screen.queryByText("Apply")).toBeNull();
     await act(() => vi.advanceTimersByTimeAsync(3000));
@@ -357,22 +366,31 @@ it("requires explicit generation, testing and confirmed apply of the reviewed re
   }
   await screen.findByText("This change · inconclusive");
   expect(screen.getByText("Live A/B draft")).toBeTruthy();
+  fireEvent.click(screen.getByText("Live A/B draft"));
+  fireEvent.click(await screen.findByText("New experiment"));
+  const candidate = await screen.findByLabelText("Candidate changes (JSON)") as HTMLTextAreaElement;
+  expect(JSON.parse(candidate.value)).toEqual(patch);
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
   fireEvent.click(screen.getByText("Apply"));
   expect(writes).toHaveLength(3);
-  fireEvent.click(await screen.findByText("Apply change"));
+  const dialog = within(await screen.findByRole("alertdialog"));
+  expect(dialog.getByText(/Apply for agent agt_1/)).toBeTruthy();
+  expect(dialog.getByText(/all users of this agent/)).toBeTruthy();
+  expect(dialog.getByText(/Explain a failed order lookup/)).toBeTruthy();
+  fireEvent.click(dialog.getByRole("button", { name: "Apply" }));
   await screen.findByText(/Configuration changed/);
   expect(writes).toEqual([
     ["POST", changes + "/generate", target],
-    ["POST", item + "/edit", { revision: 1, patch }],
+    ["POST", item + "/save", { revision: 1, patch }],
     ["POST", item + "/test", { revision: 2, evalSet: "refunds", version: 5, trials: 1, budget: { maxSpendUsd: 2 }, others: [{ id: "chg_2", revision: 1 }] }],
-    ["POST", item + "/apply", { revision: 3, evalRunId: "evr_1" }],
+    ["POST", item + "/apply", { revision: 3, evalRunId: "evr_1", confirm: "review-3" }],
   ]);
 });
 
 it("shows protected regressions and dismisses a definition change without offering apply", async () => {
   const writes: unknown[] = [];
   const draft = {
-    ...suggestion, target: { definitionSlug: "shop" }, evalRunId: "evr_1",
+    ...suggestion, target: { definitionSlug: "shop" }, evalRunId: "evr_1", confirmation: "protected-test",
     result: { ...result, canApply: false, ranking: [{ ...result.ranking[0], verdict: "regressed", protectedRegressions: ["good-order"] }] },
   };
   vi.stubGlobal("fetch", vi.fn(async (path: string, init: RequestInit) => {
@@ -395,4 +413,76 @@ it("shows protected regressions and dismisses a definition change without offeri
   fireEvent.click(await screen.findByText("Dismiss change"));
   await screen.findByText("Change dismissed.");
   expect(writes).toEqual([["POST", item + "/dismiss", { revision: 1 }]]);
+});
+
+it("saves a reviewed set as a draft without testing and confirms deletion", async () => {
+  history.replaceState(null, "", "/console/evals?set=orders");
+  let set = { lifecycle: "Tested", slug: "orders", version: 4, cases: [proposal] };
+  let deleted = false;
+  const writes: unknown[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (path: string, init: RequestInit) => {
+    if (path === "/console/v2/evals/sets") return json({ sets: deleted ? [] : [set] });
+    if (path === "/console/v2/evals/runs?evalSet=orders") return json({ runs: [] });
+    if (path !== "/console/v2/evals/sets/orders") throw new Error(`Unexpected ${init.method} ${path}`);
+    if (init.method === "PUT") {
+      const body = JSON.parse(String(init.body));
+      writes.push([init.method, body]);
+      set = { ...set, cases: body.cases, version: 5, lifecycle: "Draft" };
+    } else if (init.method === "DELETE") {
+      writes.push([init.method]);
+      deleted = true;
+      return json({ deleted });
+    }
+    return json(set);
+  }));
+  render(<EvalsPage />);
+  fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
+  const cases = [{ ...proposal, input: { prompt: "Where is my order?" } }];
+  fireEvent.change(await screen.findByLabelText("Set and cases (JSON)"), { target: { value: JSON.stringify({ cases }) } });
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  await screen.findByText("Draft");
+  expect(writes).toEqual([["PUT", { cases, expectedVersion: 4 }]]);
+  fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+  const dialog = within(await screen.findByRole("alertdialog"));
+  expect(dialog.getByText("Delete orders?")).toBeTruthy();
+  expect(writes).toHaveLength(1);
+  fireEvent.click(dialog.getByRole("button", { name: "Delete set" }));
+  await screen.findByText("No eval sets");
+  expect(writes.at(-1)).toEqual(["DELETE"]);
+});
+
+it("offers Undo immediately after applying a definition and confirms the reviewed revision", async () => {
+  history.replaceState(null, "", "/console/evals?definitionSlug=shop&view=improve");
+  const tested = { ...suggestion, lifecycle: "Tested", target: { definitionSlug: "shop" },
+    confirmation: "review-3", revision: 3, evalRunId: "evr_1", result };
+  const applied = { ...tested, state: "applied", lifecycle: "Applied",
+    confirmation: "review-4", revision: 4, canUndo: true, result: { ...result, canApply: false } };
+  const writes: unknown[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (path: string, init: RequestInit) => {
+    if (path === changes + "?definitionSlug=shop") return json({ improvements: [tested] });
+    if (path === "/console/v2/evals/sets") return json({ sets: [] });
+    if (path === item) return json(tested);
+    if (path === item + "/apply" || path === item + "/undo") {
+      writes.push([init.method, path, JSON.parse(String(init.body))]);
+      return json(path === item + "/apply" ? applied : { ...tested, lifecycle: "Draft" });
+    }
+    throw new Error(`Unexpected ${init.method} ${path}`);
+  }));
+  render(<EvalsPage />);
+  fireEvent.click(await screen.findByText("Order lookup failed"));
+  fireEvent.click(await screen.findByRole("button", { name: "Apply" }));
+  const review = within(await screen.findByRole("alertdialog"));
+  expect(review.getByText(/Apply for definition shop/)).toBeTruthy();
+  expect(review.getByText(/Existing agents keep their settings/)).toBeTruthy();
+  expect(writes).toEqual([]);
+  fireEvent.click(review.getByRole("button", { name: "Apply" }));
+  await screen.findByText("Applied · definition shop");
+  fireEvent.click(await screen.findByRole("button", { name: "Undo" }));
+  const dialog = within(await screen.findByRole("alertdialog"));
+  expect(dialog.getByText(/Undo for definition shop/)).toBeTruthy();
+  expect(dialog.getByText(/Existing agents keep their settings/)).toBeTruthy();
+  expect(writes).toEqual([["POST", item + "/apply", { revision: 3, evalRunId: "evr_1", confirm: "review-3" }]]);
+  fireEvent.click(dialog.getByRole("button", { name: "Undo" }));
+  await screen.findByText("Restored the previous settings for definition shop.");
+  expect(writes.at(-1)).toEqual(["POST", item + "/undo", { revision: 4, evalRunId: "evr_1", confirm: "review-4" }]);
 });

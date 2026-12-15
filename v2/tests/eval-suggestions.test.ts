@@ -161,10 +161,12 @@ test("suggested evals from indexed traffic through review, versioned acceptance 
   const receipts = await Promise.all(pending.map(acceptDefault));
   assert.deepEqual(receipts.map(r => r.accepted.version).sort(), [1, 2]);
   for (const [i, d] of pending.entries()) {
+    assert.equal(d.lifecycle, "Draft");
     assert.equal(d.defaultSlug, defaultSlug);
     assert.match(d.summary, /turn 1 .*LLM rubric/);
     assert.equal(receipts[i].accepted.slug, defaultSlug);
     assert.deepEqual((await acceptDefault(d)).accepted, receipts[i].accepted);
+    assert.deepEqual(await api("POST", suggestions + "/" + d.id + "/save", { revision: d.revision }), receipts[i]);
   }
   const saved = await get("/v2/evals/sets/" + defaultSlug);
   assert.equal(saved.version, 2);

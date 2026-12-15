@@ -1053,8 +1053,7 @@ test("every console/web API call maps to a public REST route or ratcheted CONSOL
   }
 
   const v2Candidates = registeredAppRoutes()
-    .filter((r) => r.method !== "OPTIONS" && r.path.startsWith("/v2"))
-    .map((r) => ({ method: r.method, path: r.path }));
+    .filter((r) => r.method !== "OPTIONS" && r.path.startsWith("/v2"));
   const consoleOnlyV2Routes = detectConsoleOnlyV2Routes();
   assert.equal(consoleOnlyV2Routes.size > 0 || Number(CONSOLE_ALLOWLIST_RATCHET.console_only_bug) === 0, true);
 
@@ -1076,17 +1075,34 @@ test("every console/web API call maps to a public REST route or ratcheted CONSOL
   }
 
   assert.ok(discoveredEndpoints.has("POST /v2/analytics/sql"), "The console must support tenant SQL.");
+
+  // Legacy URLs must be exact aliases of a console action, with the same validation and authorization.
+  const coveredByAlias = new Set<string>();
+  for (const [legacy, canonical] of [
+    ["/v2/experiments/:id/start", "/v2/experiments/:id/go-live"],
+    ["/v2/experiments/:id/promote", "/v2/experiments/:id/apply"],
+    ["/v2/improvements/:id/edit", "/v2/improvements/:id/save"],
+    ["/v2/evals/suggestions/:id/save", "/v2/evals/suggestions/:id/accept"],
+  ] as const) {
+    const post = (path: string) => v2Candidates.find(r => r.path === path && r.method === "POST")?.handler;
+    assert.ok(post(legacy));
+    assert.equal(post(legacy), post(canonical), legacy);
+    assert.ok(discoveredEndpoints.has(`POST ${canonical}`), canonical);
+    coveredByAlias.add(`POST ${legacy}`);
+  }
   for (const { method, path } of v2Candidates) {
+    const covered = discoveredEndpoints.has(`${method} ${path}`) || coveredByAlias.has(`${method} ${path}`);
+    if (path.startsWith("/v2/evals/sets") && !covered) problems.push(`Missing console action for ${method} ${path}`);
     if (path === "/v2/evals/work-breakdown" && !discoveredEndpoints.has(`${method} ${path}`)) {
       problems.push("The console must support eval work breakdowns.");
     }
-    if (path.startsWith("/v2/experiments") && !discoveredEndpoints.has(`${method} ${path}`)) {
+    if (path.startsWith("/v2/experiments") && !covered) {
       problems.push(`Live experiments must support ${method} ${path} in the console.`);
     }
-    if (path.startsWith("/v2/evals/suggestions") && !discoveredEndpoints.has(`${method} ${path}`)) {
+    if (path.startsWith("/v2/evals/suggestions") && !covered) {
       problems.push(`Suggested evals must support ${method} ${path} in the console.`);
     }
-    if (path.startsWith("/v2/improvements") && !discoveredEndpoints.has(`${method} ${path}`)) {
+    if (path.startsWith("/v2/improvements") && !covered) {
       problems.push(`Improvements must support ${method} ${path} in the console.`);
     }
   }

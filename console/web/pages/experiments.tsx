@@ -1,6 +1,7 @@
 import { useState, type FormEvent, type ReactNode } from "react";
 import { FlaskConical, Plus } from "lucide-react";
 import { CodeBlock, ConfirmButton, EmptyState, ErrorAlert, PageHeader } from "@/components/common";
+import { ConfirmChange, TestDialog } from "@/components/eval-actions";
 import { useSheetGuard } from "@/components/sheet-guard";
 import { StatusBadge } from "@/components/status";
 import { Button } from "@/components/ui/button";
@@ -17,6 +18,8 @@ import { Link, navigate, useSearch } from "@/lib/router";
 type Experiment = {
   id: string; agentKey: string; candidate: object; candidatePercent: number; createdAt: number;
   state: "draft" | "running" | "stopped" | "promoted" | "discarded";
+  lifecycle: "Draft" | "Tested" | "Live" | "Applied";
+  confirmation?: string; canUndo?: boolean; evalRunId?: string; evalSet?: string;
 };
 type Rate = { rate: number | null; low: number | null; high: number | null };
 type Arm = {
@@ -27,9 +30,11 @@ type Arm = {
 type Results = { control: Arm; candidate: Arm; significance: string };
 const detail = (id: string) => `experiments?id=${encodeURIComponent(id)}`;
 
-function State({ state }: Pick<Experiment, "state">) {
-  return state === "running" ? <StatusBadge tone="live">Running</StatusBadge>
-    : <span className="text-muted-foreground text-[13px] capitalize">{state}</span>;
+function State({ state, lifecycle }: Experiment) {
+  return lifecycle === "Live" ? <StatusBadge tone="live">Live</StatusBadge>
+    : <span className="text-muted-foreground text-[13px]">{lifecycle}
+      {(state === "stopped" || state === "discarded") && ` · ${state}`}
+    </span>;
 }
 
 export function ExperimentsPage() {
@@ -64,7 +69,7 @@ function Experiments() {
                     <TableName to={detail(item.id)}>{item.agentKey}</TableName>
                     <TableMeta>{item.id}</TableMeta>
                   </TableCell>
-                  <TableCell><State state={item.state} /></TableCell>
+                  <TableCell><State {...item} /></TableCell>
                   <TableCell numeric>{item.candidatePercent}%</TableCell>
                   <TableCell numeric className="hidden sm:table-cell">{formatDateTime(item.createdAt)}</TableCell>
                 </TableRow>
@@ -75,7 +80,7 @@ function Experiments() {
         </TableFrame>
       ) : (
         <EmptyState title="No experiments yet" icon={<FlaskConical />} action={create}>
-          Draft a change to one agent, then start the experiment when you’re ready for live traffic.
+          Save a change to one agent. Test it on an eval set before you choose Go live.
         </EmptyState>
       ))}
       {creating && <CreateExperiment close={() => setCreating(false)} />}
@@ -83,13 +88,13 @@ function Experiments() {
   );
 }
 
-function CreateExperiment({ close }: { close: () => void }) {
+export function CreateExperiment({ close, initialPatch = "" }: { close: () => void; initialPatch?: string }) {
   const [agent, setAgent] = useState("");
   const [percent, setPercent] = useState("50");
-  const [patch, setPatch] = useState("");
+  const [patch, setPatch] = useState(initialPatch);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
-  const guard = useSheetGuard(!!(agent || patch || percent !== "50"), close, "Your draft hasn’t been saved.", { busy });
+  const guard = useSheetGuard(!!agent || patch !== initialPatch || percent !== "50", close, "Your draft hasn’t been saved.", { busy });
 
   async function save(event: FormEvent) {
     event.preventDefault();
@@ -136,7 +141,7 @@ function CreateExperiment({ close }: { close: () => void }) {
           <ErrorAlert error={error} />
           <DialogFooter>
             <Button variant="outline" type="button" onClick={() => guard.confirm(close)}>Cancel</Button>
-            <Button disabled={busy}>Save draft</Button>
+            <Button disabled={busy}>Save</Button>
           </DialogFooter>
         </form>
       </DialogContent>
@@ -149,6 +154,7 @@ function ExperimentDetail({ id }: { id: string }) {
   const results = useApi<Results>(`/v2/experiments/${id}/results`);
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<string>();
+  const [testing, setTesting] = useState(false);
 
   async function refresh(write?: () => Promise<unknown>) {
     setBusy(true);
@@ -159,27 +165,41 @@ function ExperimentDetail({ id }: { id: string }) {
   }
 
   const state = data?.state;
+  function confirm(action: "go-live" | "apply" | "undo") {
+    return refresh(() => api(action === "go-live" ? `/v2/experiments/${id}/go-live` :
+      action === "apply" ? `/v2/experiments/${id}/apply` : `/v2/experiments/${id}/undo`,
+      { method: "POST", body: { confirm: data?.confirmation } }));
+  }
   return (
     <>
       <Link to="experiments" className="text-muted-foreground mb-2 inline-block text-[13px] hover:underline">← Experiments</Link>
       <ErrorAlert error={failure ?? error} />
       {!data ? !error && <Skeleton className="h-36" /> : (
         <>
-          <PageHeader title={data.agentKey} status={<State state={data.state} />}
+          <PageHeader title={data.agentKey} status={<State {...data} />}
             description={<><code>{data.id}</code> · {100 - data.candidatePercent}% control · {data.candidatePercent}% candidate</>}
             actions={busy ? <span role="status">Updating…</span> : <>
               {(state === "draft" || state === "stopped") &&
                 <ConfirmButton size="default" label="Discard" title="Discard this experiment?" confirm="Discard experiment"
                   description="The agent’s settings will stay unchanged. You can still see the results."
                   onConfirm={() => refresh(() => api(`/v2/experiments/${id}/discard`, { method: "POST" }))} />}
-              {state === "draft" && <ConfirmButton size="default" label="Start" title="Start on live traffic?" confirm="Start experiment"
-                description={`Assign ${data.candidatePercent}% of actors to the candidate. Runs without an actor all get the same arm.`}
-                onConfirm={() => refresh(() => api(`/v2/experiments/${id}/start`, { method: "POST" }))} />}
+              {state === "draft" && <Button onClick={() => setTesting(true)}>Test</Button>}
+              {state === "draft" && data.confirmation && <ConfirmChange action="Go live" subject={data.agentKey} patch={data.candidate} onConfirm={() => confirm("go-live")}>
+                Assign {data.candidatePercent}% of actors to these changes on new live runs. The other {100 - data.candidatePercent}% keep current settings.
+                Runs without an actor share one assignment. Stop ends new assignments.
+              </ConfirmChange>}
               {state === "running" && <Button onClick={() => refresh(() => api(`/v2/experiments/${id}/stop`, { method: "POST" }))}>Stop</Button>}
-              {state === "stopped" && <ConfirmButton size="default" label="Promote" title="Promote the candidate?" confirm="Apply to agent"
-                description={`This will write the candidate settings to ${data.agentKey} for all future runs.`}
-                onConfirm={() => refresh(() => api(`/v2/experiments/${id}/promote`, { method: "POST" }))} />}
+              {state === "stopped" && data.confirmation && <ConfirmChange action="Apply" subject={data.agentKey} patch={data.candidate} onConfirm={() => confirm("apply")}>
+                Replace these settings on the stored agent for all actors on future runs. Other settings stay unchanged.
+              </ConfirmChange>}
+              {data.canUndo && data.confirmation && <ConfirmChange action="Undo" subject={data.agentKey} patch={data.candidate} onConfirm={() => confirm("undo")}>
+                Restore the previous settings for all actors on future runs. This reverses these changes and leaves traffic stopped.
+              </ConfirmChange>}
             </>} />
+          {state === "promoted" && !data.canUndo &&
+            <p className="mb-4">There is no matching previous configuration to restore. Review the current settings before making another change.</p>}
+          {testing && <TestDialog experiment={id} close={() => setTesting(false)} />}
+          {data.evalRunId && <Link className="mb-4 block break-all underline" to={`evals?set=${encodeURIComponent(data.evalSet ?? "")}&run=${encodeURIComponent(data.evalRunId)}`}>Test results · {data.evalRunId}</Link>}
           <CodeBlock filename="Candidate changes" language="JSON" code={JSON.stringify(data.candidate, null, 2)} />
           <div className="mt-6 mb-3 flex items-center justify-between">
             <h2 className="font-semibold">Results</h2>

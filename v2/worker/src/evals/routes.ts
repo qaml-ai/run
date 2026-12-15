@@ -289,7 +289,7 @@ export async function startReplay(env: Env, auth: AuthContext, agentId: string, 
 }
 
 export async function createEvalRun(env: Env, auth: AuthContext, raw: Record<string, unknown>,
-  frozen?: { base: SwarmWorkerConfig; refs: Ref[] }): Promise<EvalRunView> {
+  frozen?: { base: SwarmWorkerConfig; refs?: Ref[] }): Promise<EvalRunView> {
   const input = normalizeEvalRunInput(raw);
   // An `agent` variant runs a copy of that agent with its credentials (MCP and tool headers) under new settings: the
   // same power as editing or forking it, so it needs the scope those need.
@@ -442,9 +442,19 @@ export async function upsertEvalSet(
 ): Promise<{ set: EvalSet; created: boolean }> {
   const cleanSlug = assertEvalSlug(slug);
   const evals = evalsStub(env, tenantId);
-  const input = restoreEvalSetSecrets(normalizeEvalSetInput(raw), await evals.evalGetSet(cleanSlug));
-  const { set, created } = await evals.evalPutSet(cleanSlug, input);
+  // A client may send back the read-only label. Only completed runs determine it.
+  const { expectedVersion, lifecycle: _lifecycle, ...body } = raw;
+  const input = restoreEvalSetSecrets(normalizeEvalSetInput(body), await evals.evalGetSet(cleanSlug));
+  const { set, created } = expectedVersion === undefined ? await evals.evalPutSet(cleanSlug, input)
+    : await callTenantRpcOrPending("evalSaveSet", () => evals.evalSaveSet(cleanSlug, input,
+      intField(expectedVersion, "expectedVersion", 0, Number.MAX_SAFE_INTEGER, 0)), "Eval store");
   return { set: redactEvalSet(set), created };
+}
+
+export async function deleteEvalSetForTenant(env: Env, tenantId: string, slug: string) {
+  const deleted = await evalsStub(env, tenantId).evalDeleteSet(assertEvalSlug(slug));
+  if (!deleted) throw apiError("eval_set_not_found", `Eval set '${slug}' not found`);
+  return { deleted };
 }
 
 export async function listEvalSetsForTenant(env: Env, tenantId: string): Promise<{ sets: EvalSetSummary[] }> {
@@ -545,9 +555,11 @@ export function registerEvalRoutes(app: Hono<{ Bindings: Env }>, tenantRoute: Te
     c.json(await handleImprovements(c.env, auth, "get", c.req.param()))));
   app.post("/v2/improvements/generate", tenantRoute("agent:admin", async (c, auth) =>
     c.json(await handleImprovements(c.env, auth, "generate", await readBody(c)))));
-  for (const action of ["edit", "dismiss", "test", "apply"] as const) {
-    app.post(`/v2/improvements/:id/${action}`, tenantRoute("agent:admin", async (c, auth) =>
-      c.json(await handleImprovements(c.env, auth, action, { ...await readBody(c), id: c.req.param("id") }), action === "test" ? 202 : 200)));
+  for (const action of ["edit", "dismiss", "test", "apply", "undo"] as const) {
+    const review = tenantRoute("agent:admin", async (c, auth) =>
+      c.json(await handleImprovements(c.env, auth, action, { ...await readBody(c), id: c.req.param("id") }), action === "test" ? 202 : 200));
+    app.post(`/v2/improvements/:id/${action}`, review);
+    if (action === "edit") app.post("/v2/improvements/:id/save", review);
   }
 
   app.post("/v2/evals/suggestions", tenantRoute("agent:run", async (c, auth) =>
@@ -560,8 +572,10 @@ export function registerEvalRoutes(app: Hono<{ Bindings: Env }>, tenantRoute: Te
     c.json(await handleSuggestions(c.env, auth, "edit", { ...await readBody(c), id: c.req.param("id") }))));
   app.post("/v2/evals/suggestions/:id/dismiss", tenantRoute("agent:run", async (c, auth) =>
     c.json(await handleSuggestions(c.env, auth, "dismiss", { ...await readBody(c), id: c.req.param("id") }))));
-  app.post("/v2/evals/suggestions/:id/accept", tenantRoute("agent:run", async (c, auth) =>
-    c.json(await handleSuggestions(c.env, auth, "accept", { ...await readBody(c), id: c.req.param("id") }))));
+  const accept = tenantRoute("agent:run", async (c, auth) =>
+    c.json(await handleSuggestions(c.env, auth, "accept", { ...await readBody(c), id: c.req.param("id") })));
+  app.post("/v2/evals/suggestions/:id/accept", accept);
+  app.post("/v2/evals/suggestions/:id/save", accept);
 
   app.put("/v2/evals/sets/:slug", tenantRoute("agent:run", async (c, auth) => {
     const { set, created } = await upsertEvalSet(c.env, auth.tenantId, slugParam(c), await readBody(c));
@@ -577,12 +591,8 @@ export function registerEvalRoutes(app: Hono<{ Bindings: Env }>, tenantRoute: Te
     return c.json(await getEvalSetForTenant(c.env, auth.tenantId, slug, version));
   }));
 
-  app.delete("/v2/evals/sets/:slug", tenantRoute("agent:run", async (c, auth) => {
-    const slug = slugParam(c);
-    const deleted = await evalsStub(c.env, auth.tenantId).evalDeleteSet(slug);
-    if (!deleted) throw apiError("eval_set_not_found", `Eval set '${slug}' not found`);
-    return c.json({ deleted: true });
-  }));
+  app.delete("/v2/evals/sets/:slug", tenantRoute("agent:run", async (c, auth) =>
+    c.json(await deleteEvalSetForTenant(c.env, auth.tenantId, slugParam(c)))));
 
   app.post("/v2/agents/:idOrKey/runs/:runId/replay", tenantRoute("agent:run", async (c, auth) => {
     const entry = await getTenantStub(c.env, auth.tenantId).resolveAgent(c.req.param("idOrKey")!);
