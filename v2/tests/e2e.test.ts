@@ -2294,6 +2294,16 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
     assert.equal(nested.status, "completed");
     assert.match(nested.text, /2: const b = 2; \| 2: const b = 20; \| const d = 4;/);
 
+    // A replacement sent as a key is ambiguous. Reject the entire batch without echoing file content.
+    const misplaced = { oldText: "line-2: val", "line-2: val\n## Proposed changes\n": "Oops" };
+    for (const edits of [[misplaced], [{ oldText: "line-3: val", newText: "changed" }, misplaced]]) {
+      const rejected = await agent.run(`Try edit [CALL:edit(${JSON.stringify({ path: "big.txt", edits })})]`);
+      assert.equal(rejected.status, "completed");
+      assert.ok(rejected.text.includes(`edits.${edits.length - 1}.newText: missing`), rejected.text);
+      assert.match(rejected.text, /replacement text.*key.*\{oldText, newText\}/i);
+      assert.doesNotMatch(rejected.text, /Proposed changes|Oops/);
+    }
+
     // edit with multiple matches must return an actionable uniqueness error.
     const multiMatchRun = await agent.run(
       `Try ambiguous edit [CALL:edit({"path":"big.txt","edits":[{"oldText":"DUP_TOKEN","newText":"FIXED"}]})]`,
