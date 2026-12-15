@@ -622,7 +622,12 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
     assert.match(sys, /<codemode>/);
     assert.match(sys.match(/<codemode>[\s\S]*?<\/codemode>/)?.[0] ?? "", childGuidance);
     for (const ns of ["coding", "delegate", "history", "mcp", "repo"]) {
-      assert.match(sys, new RegExp(`^## ${ns}$`, "m"), `missing ## ${ns} in <codemode>`);
+      assert.match(sys, new RegExp(`^- ${ns}(?::|$)`, "m"), `missing namespace ${ns} in <codemode>`);
+    }
+    // Pi 1.10 omits duplicate declarations for tools already offered directly.
+    for (const direct of ["delegate", "lookup_ticket", "async_job", "ws_ping"]) {
+      assert.ok(fullReq.tools?.find(t => t.name === direct)?.description, direct);
+      assert.ok(!sys.includes("### `" + direct + "`"), direct);
     }
     for (const callable of [
       "web_fetch",
@@ -630,10 +635,6 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
       "send_message",
       "sync_crm",
       "history_search",
-      "delegate",
-      "lookup_ticket",
-      "async_job",
-      "ws_ping",
     ]) {
       assert.match(sys, new RegExp(`### \`${callable}\``), `missing ${callable} in <codemode>`);
     }
@@ -684,7 +685,8 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
     for (const [, signature] of declarations) {
       assert.ok(discovery.includes(JSON.stringify(signature).slice(1, -1)), signature);
     }
-    const signatures = declarations
+    // web_search is offered directly. Check its script signature through discovery too.
+    const signatures = [...discovery.replaceAll("\\n", "\n").matchAll(/(web_\w+\(args:[\s\S]*?\): Promise<.*?>;)/g)]
       .map(m => m[1]!.replace(/\/\/[^\n]*/g, "").replace(/\s+/g, " ")).sort();
     assert.deepEqual(signatures, [
       "web_extract(args: { prompt?: string; schema: { [key: string]: unknown; }; url?: string; }): Promise<string>;",
@@ -695,7 +697,7 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
     for (const text of ["JSON.parse(await tools.web_search", "Promise.all", "JSON.parse(await tools.web_extract",
       "fetch(url: string): Promise<Response>", "Uint8Array or ArrayBuffer", "await fs.writeFile(path, await response.arrayBuffer())",
       "image(await tools.read(path))", "512000", "15 MiB", "usage: {credits?: number}", "Context.dev then Firecrawl", "checks every redirect"]) {
-      assert.ok(prompt.includes(text), text);
+      assert.ok(prompt.includes(text) || modelBodies[before]!.tools?.some(tool => tool.description?.includes(text)), text);
     }
     const limited = await client.agents.upsert("web-limited", {
       model: "anthropic/claude-haiku-5-5", builtins: ["codemode"], builtinTools: ["codemode", "web_fetch"],
@@ -1258,7 +1260,7 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
     ]);
     const sys = systemTextOf(inspectReq);
     assert.match(sys, /<codemode>/);
-    assert.match(sys, /^## mcp$/m);
+    assert.match(sys, /^- mcp:/m);
     assert.doesNotMatch(sys, /### `camel__delete_app`/);
 
     // Invoking camel__delete_app directly triggers McpInputRequired and parks at top level without running codemode.

@@ -53,13 +53,12 @@ import { FILE_LIMITS } from "../lib/limits.ts";
 import { sleep, untilAborted } from "../lib/reliable.ts";
 import { DEFAULT_VM_SIZE, vmUsdPerSecond, type VmSize } from "../lib/vm-size.ts";
 import { lookupJevCost } from "../decision-classifiers.ts";
-import { catalogThinkingLevelMap, declaredModelCatalogBase, lookupCatalogModel, v2ModelCatalog, type ModelCostSpec } from "../model-catalog-data.ts";
+import { catalogContextWindow, catalogThinkingLevelMap, declaredModelCatalogBase, lookupCatalogModel, v2ModelCatalog, type ModelCostSpec } from "../model-catalog-data.ts";
 import {
   concreteModelId,
   DEFAULT_MODEL_ID,
   expandModelAlias,
   getProviderLookupCandidates,
-  inferBareProvider,
   isUnscopedPlatformAzureModel,
   modelRetiredError,
   modelRetirement,
@@ -130,10 +129,6 @@ function lookupPiAiModel(resolved: string): Model<Api> | undefined {
   return PI_AI_CATALOGS[ref.provider]?.[ref.modelId];
 }
 
-function lookupStaticModel(resolved: string) {
-  return lookupCatalogModel(inferBareProvider(resolved) === "openai" ? `openai/${resolved}` : resolved);
-}
-
 /** Fetched OpenRouter price for `openrouter/<id>` (overrides static catalog when warmed via `ensureOpenRouterPrices`). */
 function lookupDynamicOpenRouter(resolved: string): DynamicOpenRouterPrice | undefined {
   if (!resolved.startsWith("openrouter/")) return undefined;
@@ -144,7 +139,7 @@ export function isReasoningModel(rawModel: string): boolean {
   const resolved = VIRTUAL_MODEL_ALIASES[rawModel] ?? rawModel;
   const piModel = lookupPiAiModel(resolved);
   if (piModel) return Boolean(piModel.reasoning);
-  const cat = lookupStaticModel(resolved);
+  const cat = lookupCatalogModel(resolved);
   if (cat) return Boolean(cat.reasoning);
   return Boolean(lookupDynamicOpenRouter(resolved)?.reasoning);
 }
@@ -303,7 +298,7 @@ export function calculatePiCostUsd(
   }
 
   const dynamicEntry = lookupDynamicOpenRouter(resolved);
-  const catalogEntry = dynamicEntry ? undefined : lookupStaticModel(resolved);
+  const catalogEntry = dynamicEntry ? undefined : lookupCatalogModel(resolved);
   const pickTier = (cost: ModelCostSpec) => {
     if (cost.tiers && cost.tiers.length > 0) {
       let active: { input: number; output: number; cacheRead?: number; cacheWrite?: number } = cost;
@@ -355,7 +350,7 @@ export function estimateModelOutputPricePerMillion(rawModel: string, piModel?: M
     return Math.max(OPENROUTER_CONSERVATIVE_ESTIMATE_COST.output, getMaxOpenRouterPrice()?.output ?? 0);
   }
   const price = lookupPiAiModel(id)?.cost.output ?? lookupDynamicOpenRouter(id)?.output ??
-    lookupStaticModel(id)?.cost?.output ?? piModel?.cost?.output ?? lookupJevCost(id)?.output;
+    lookupCatalogModel(id)?.cost?.output ?? piModel?.cost?.output ?? lookupJevCost(id)?.output;
   return price && price > 0 ? price : null;
 }
 
@@ -391,7 +386,7 @@ export function modelPriceStatus(rawModel: string): ModelPriceStatus {
   const isOpenRouter = ref.provider === "openrouter";
   const live = isOpenRouter ? getOpenRouterListing(ref.modelId) : undefined;
   if (isOpenRouter && live === "variable") return "cost_reported";
-  const cat = lookupStaticModel(resolved);
+  const cat = lookupCatalogModel(resolved);
   const cost = lookupPiAiModel(resolved)?.cost ?? lookupDynamicOpenRouter(resolved) ?? cat?.cost ?? lookupJevCost(resolved);
   if (!cost) return isOpenRouter && cat ? (ref.modelId.endsWith(":free") && (live === undefined || live === "free") ? "free" : "cost_reported") : "unknown";
   if (cost.input > 0 || cost.output > 0) return "priced";
@@ -593,8 +588,8 @@ export function addModelUsage(
 export function getModelContextWindow(rawModel: string): number | null {
   const resolved = VIRTUAL_MODEL_ALIASES[rawModel] ?? rawModel;
   const piModel = lookupPiAiModel(resolved);
-  if (piModel && piModel.contextWindow > 0) return piModel.contextWindow;
-  const catalogEntry = lookupStaticModel(resolved);
+  if (piModel && piModel.contextWindow > 0) return catalogContextWindow(piModel.provider, piModel.id, piModel.contextWindow);
+  const catalogEntry = lookupCatalogModel(resolved);
   if (catalogEntry) return catalogEntry.contextWindow;
   const dynamicEntry = lookupDynamicOpenRouter(resolved);
   if (dynamicEntry) return dynamicEntry.contextWindow;
@@ -2264,6 +2259,7 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
       list = spec.catalog
         ? Object.values(spec.catalog).map((m) => ({
             ...m,
+            contextWindow: catalogContextWindow(spec.id, m.id, m.contextWindow),
             ...(spec.id === "gemini" ? { provider: "gemini" } : {}),
             ...(spec.allowApiStyle !== false && initialByok?.apiStyle ? { api: defaultApi } : {}),
             baseUrl: defaultBaseUrl,

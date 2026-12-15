@@ -14,7 +14,7 @@ test("the generated pi-ai catalog files match the installed @earendil-works/pi-a
   }
 });
 
-test("every pi-ai model is priced, sized and thinking-mapped exactly as pi-ai's own catalog says", async () => {
+test("every pi-ai model matches upstream except the documented OpenAI Astra context window", async () => {
   const seen = new Set<string>();
   let checked = 0;
   for (const [provider, models] of await loadPiAiCatalogs()) {
@@ -39,7 +39,7 @@ test("every pi-ai model is priced, sized and thinking-mapped exactly as pi-ai's 
         provider,
         modelId: m.id,
         reasoning: Boolean(m.reasoning),
-        contextWindow: m.contextWindow,
+        contextWindow: id === "openai/gpt-6.3-astra" ? 1_050_000 : m.contextWindow,
         maxTokens: m.maxTokens,
         input: m.input.includes("image") ? ["text", "image"] : ["text"],
         cost,

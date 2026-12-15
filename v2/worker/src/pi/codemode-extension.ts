@@ -141,7 +141,8 @@ export function createCamelRunCodemodeExtension(
   const getGlobals = typeof globals === "function" ? globals : () => globals ?? [];
   const baseToolOptions: Omit<CodemodeToolOptions, "sandbox"> = {
     models: options.models ?? false,
-    ...(options.inlineBudget !== undefined ? { inlineBudget: options.inlineBudget } : {}),
+    // Preserve the inline declarations camelRun offered before Pi 1.10 defaulted to namespace names only.
+    inlineBudget: options.inlineBudget ?? 3000,
   };
   const extension = createCodemodeExtension({ sandbox, ...baseToolOptions });
   const shouldPark = options.shouldParkNestedCall ?? isClassAParkedCall;
@@ -159,10 +160,9 @@ export function createCamelRunCodemodeExtension(
     tool.name === CODEMODE_TOOL_NAME
       ? ({
           ...tool,
-          description: tool.description.replace(
-            "`store(key, value)` and `load(key)` keep JSON values across codemode calls.",
-            "`store(key, value)` and `load(key)` keep JSON values across codemode calls (max 262,144 characters of JSON per value; store only extracted data; changes commit only if the script succeeds).",
-          ).replace("No Node, file system, network, or timers.", "No Node, raw network or timers. See enabled fetch and file helpers in the system prompt."),
+          description: tool.description +
+            "\nStore at most 262,144 characters of JSON per value, store only extracted data. Changes commit only if the script succeeds." +
+            " No Node, raw network or timers. See enabled fetch and file helpers in the system prompt.",
           execute: (args, api, context) =>
             executeParkableCodemode(args as CodemodeToolInput, api, context, {
               sandbox,

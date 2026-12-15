@@ -5,7 +5,9 @@ import { fileURLToPath } from "node:url";
 import { lookupCatalogModel, v2ModelCatalog, type ModelCostSpec } from "../worker/src/model-catalog-data.ts";
 import {
   assertPlatformModelPriced,
+  buildPiModels,
   calculatePiCostUsd,
+  compactReserveTokens,
   getModelContextWindow,
   hasKnownModelPrice,
   isReasoningModel,
@@ -14,7 +16,8 @@ import {
   responseCostUsd,
 } from "../worker/src/pi/models.ts";
 import { buildBillingUsageEvent } from "../worker/src/pi/extensions.ts";
-import { ApiError } from "../worker/src/types.ts";
+import { DEFAULT_COMPACTION_POLICY } from "@earendil-works/pi-durable";
+import { ApiError, type Env } from "../worker/src/types.ts";
 
 // Providers camelRun prices statically in the catalog (see `platformHas` in worker/src/models.ts).
 // OpenRouter (`openrouter/*`) models have `cost: null` in the catalog (billed at cost via OpenRouter).
@@ -84,6 +87,20 @@ test("bare Grok and retired Gemini ids do not inherit provider-qualified static 
     assert.equal(getModelContextWindow(model), null, model);
     assert.equal(isReasoningModel(model), false, model);
   }
+});
+
+test("Pi compacts OpenAI Astra against the full window, independently of its 272k price tier", async () => {
+  const registry = await buildPiModels({
+    env: {} as Env, tenantId: "test", rawModel: "gpt-6.3-astra",
+    prefetchedCredentials: { openai: null, "openai-responses": null },
+  });
+  const model = registry.getModel("openai", "gpt-6.3-astra")!;
+  assert.equal(model.api, "openai-responses");
+  assert.equal(model.contextWindow, 1_050_000);
+  assert.equal(model.contextWindow, lookupCatalogModel("openai/gpt-6.3-astra")!.contextWindow);
+  const blocking = model.contextWindow - compactReserveTokens(model.contextWindow);
+  assert.equal(blocking, 892_500);
+  assert.ok(blocking - DEFAULT_COMPACTION_POLICY.backgroundTokens > 272_000);
 });
 
 test("OpenAI gpt-6.3-astra prices the whole request by total input including cached tokens", () => {

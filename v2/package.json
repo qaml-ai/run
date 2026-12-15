@@ -22,12 +22,12 @@
     "bench:cf": "node scripts/bench-cloudflare.mjs"
   },
   "dependencies": {
-    "@earendil-works/chord": "^1.7.0",
-    "@earendil-works/pi-ai": "^1.7.0",
-    "@earendil-works/pi-codemode": "^1.7.0",
-    "@earendil-works/pi-durable": "^1.7.0",
-    "@earendil-works/pi-mcp": "^1.7.0",
-    "@earendil-works/pi-schema": "^1.7.0",
+    "@earendil-works/chord": "^1.10.0",
+    "@earendil-works/pi-ai": "^1.10.0",
+    "@earendil-works/pi-codemode": "^1.10.0",
+    "@earendil-works/pi-durable": "^1.10.0",
+    "@earendil-works/pi-mcp": "^1.10.0",
+    "@earendil-works/pi-schema": "^1.10.0",
     "@modelcontextprotocol/sdk": "1.32.2",
     "@resvg/resvg-wasm": "2.6.2",
     "bidi-js": "1.1.0",

@@ -44,16 +44,17 @@ export function markFirstOutput(sql: SqlStorage, tracker: Pick<ActiveRunTracker,
  * Pi commit and our usage write). Pi mints task and entry IDs in one sequence. Restrict the scan
  * to tasks after this prompt. Only a placed submission can still issue calls without an answer. */
 export function readFirstToolMs(sql: SqlStorage, runId: string, startedAt: number): number | undefined {
+  // Settlement can run before Pi migrates the old JSON-encoded indexes to plain text.
   const { start } = sql.exec<{ start: number | null }>(
     `SELECT min(json_extract(t.record, '$.startedAt')) AS start
        FROM pi_submissions s CROSS JOIN pi_tasks t
-      WHERE s.conversation_id = ? AND s.request_id = ?
-        AND t.conversation_id = s.conversation_id AND t.kind = ? AND t.abort_requested = 0
+      WHERE s.conversation_id = ? AND s.request_id IN (?, ?)
+        AND t.conversation_id = s.conversation_id AND t.kind IN (?, ?) AND t.abort_requested = 0
         AND t.id > json_extract(s.record, '$.entry')
         AND json_extract(t.record, '$.input.kind') = 'model'
         AND json_extract(t.record, '$.input.assistant') > json_extract(s.record, '$.entry')
         AND (s.status = 'placed' OR json_extract(t.record, '$.input.assistant') <= json_extract(s.record, '$.answer'))`,
-    ROOT_CONVERSATION_ID, JSON.stringify(runId), JSON.stringify(ToolTask.definition.name),
+    ROOT_CONVERSATION_ID, runId, JSON.stringify(runId), ToolTask.definition.name, JSON.stringify(ToolTask.definition.name),
   ).one();
   return start === null ? undefined : Math.max(0, start - startedAt);
 }

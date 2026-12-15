@@ -108,9 +108,9 @@ function scanRun(sql: SqlStorage, runId: string) {
     unavailable("Cannot replay a batched or steered run");
   }
   if (!sql.exec("SELECT 1 FROM sqlite_master WHERE name = 'pi_submissions'").toArray().length) unavailable();
-  // Pi SQLite indexes request IDs as JSON strings (encodeIndexedString).
+  // Replay can read before Pi opens the database and migrates JSON-encoded request IDs to plain text.
   const row = sql.exec<{ record: string }>(
-    "SELECT record FROM pi_submissions WHERE conversation_id = 1 AND request_id = ?", JSON.stringify(runId),
+    "SELECT record FROM pi_submissions WHERE conversation_id = 1 AND request_id IN (?, ?)", runId, JSON.stringify(runId),
   ).toArray()[0];
   if (!row) unavailable();
   const sub = JSON.parse(row.record) as SubmissionRecord;

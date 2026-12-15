@@ -55,8 +55,6 @@ export type CompactModelRow = readonly [
 
 // Custom/legacy non-pi-ai entries + compact OpenRouter table (avoids 307 KiB openrouter.json bundle bloat).
 const STATIC_CATALOG_ROWS: readonly CompactModelRow[] = [
-  // OpenAI Standard rates, including 30-minute cache writes. Not yet in pi-ai 1.7.0.
-  ["openai","gpt-6.3-astra",1,1050000,128000,1,8,40,0.4,10,[[272000,16,60,0.8,20]]],
   // Retired from pi-ai 1.7.0 (it dropped these from its openai and azure catalogs, and two Gemini previews)
   // but still named by existing agents, which keep running. Prices, context windows and output limits are
   // pi-ai 1.6.0 verbatim. Without these rows a retired model silently priced at the $0.50/$2 per Mtok default
@@ -85,6 +83,8 @@ const STATIC_CATALOG_ROWS: readonly CompactModelRow[] = [
   ["gemini","gemini-3.1-flash-lite-preview",1,1048576,65536,1,0.25,1.5,0.025,0],
   ["azure","deepseek-v4.1-flash",1,1048576,131072,1,0.3,1.2,0.006],
   // Retired by Anthropic (PROVIDER_RETIRED_MODELS below): kept only so past usage and receipts keep their price.
+  ["anthropic","claude-sonnet-4-5",1,200000,64000,1,3,15,0.3,3.75],
+  ["anthropic","claude-sonnet-4-5-20250929",1,200000,64000,1,3,15,0.3,3.75],
   ["anthropic","claude-3-5-haiku-latest",0,200000,8192,1,0.8,4,0.08,1.0],
   ["anthropic","claude-sonnet-4-0",1,200000,64000,1,3,15,0.3,3.75],
   ["openrouter","meta/muse-ember",0,1048576,32768,1,0.1,0.5,0.004,0.125],
@@ -477,6 +477,13 @@ export function catalogThinkingLevelMap(id: string): Model<Api>["thinkingLevelMa
   return catalog().thinkingLevelMaps.get(id.toLowerCase());
 }
 
+// pi-ai 1.10 mistakes Astra's long-context price boundary for the OpenAI context window.
+// Correct both the public catalog and the model Pi uses for compaction. Remove when upstream fixes it.
+// https://developers.openai.com/api/docs/models/gpt-6.3-astra
+export function catalogContextWindow(provider: string, id: string, tokens: number): number {
+  return provider === "openai" && id === "gpt-6.3-astra" && tokens === 272_000 ? 1_050_000 : tokens;
+}
+
 function expandRow(row: CompactModelRow): V2ModelCatalogEntry {
   const [provider, modelId, reasoning, contextWindow, maxTokens, hasImage, input, output, cacheRead, cacheWrite, rawTiers] = row;
   const cost: ModelCostSpec | null = provider === "openrouter" ? null : { input, output };
@@ -496,7 +503,7 @@ function expandRow(row: CompactModelRow): V2ModelCatalogEntry {
     provider,
     modelId,
     reasoning: reasoning === 1,
-    contextWindow,
+    contextWindow: catalogContextWindow(provider, modelId, contextWindow),
     maxTokens,
     input: hasImage === 1 ? ["text", "image"] : ["text"],
     cost,

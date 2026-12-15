@@ -59,7 +59,7 @@ export function inferBareProvider(modelId: string): string | undefined {
   if (modelId.startsWith("claude-")) return "anthropic";
   if (modelId.startsWith("gemini-") || modelId.startsWith("gemma-")) return "gemini";
   if (modelId.startsWith("grok-")) return "xai";
-  if (modelId === "gpt-6.3-astra" || PI_AI_OPENAI_MODEL_IDS.has(modelId)) return "openai";
+  if (PI_AI_OPENAI_MODEL_IDS.has(modelId)) return "openai";
   return undefined;
 }
 

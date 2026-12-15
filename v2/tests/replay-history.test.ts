@@ -51,6 +51,8 @@ function recording() {
 test("replay cuts are local to one settled root submission, after input and complete rounds only", () => {
   const { sql } = recording();
   const points = replayPoints(sql, "test");
+  sql.exec("UPDATE pi_submissions SET request_id = 'test'");
+  assert.deepEqual(replayPoints(sql, "test"), points);
   assert.deepEqual(points.map(p => [p.turn, p.atSeq]), [[1, 10], [2, 18], [3, 23]]);
   for (const cut of [{}, { turn: 0 }, { turn: 4 }, { turn: 2, atSeq: 18 }, ...[6, 13, 14, 17, 25, 28].map(atSeq => ({ atSeq }))]) {
     assert.throws(() => replayFixture(sql, "test", cut), { code: "invalid_request" });

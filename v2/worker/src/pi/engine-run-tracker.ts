@@ -464,13 +464,13 @@ export function persistTrackerProgress(t: Engine, tracker: ActiveRunTracker): vo
 }
 
 /** A placed root input belongs to the generation in progress. A late steer can start a different run
- * while the old tracker is still settling. Pi JSON-encodes indexed strings, including request IDs. */
+ * while the old tracker is still settling. */
 export function firstOutputCallback(t: Engine): (() => void) | undefined {
   const tracker = t.activeTracker;
   if (!tracker || tracker.usage.firstTokenMs !== undefined) return;
   const sql = t.host.ctx.storage.sql;
   if (!sql.exec(`SELECT 1 FROM pi_submissions WHERE conversation_id = ? AND request_id = ? AND status = 'placed'`,
-    ROOT_CONVERSATION_ID, JSON.stringify(tracker.runId)).toArray().length) return;
+    ROOT_CONVERSATION_ID, tracker.runId).toArray().length) return;
   return () => {
     if (t.activeTracker === tracker && !tracker.settled) markFirstOutput(sql, tracker);
   };
