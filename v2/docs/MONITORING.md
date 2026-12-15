@@ -65,16 +65,15 @@ above. `npm run check:config` (CI) runs it, and `tests/production-config.test.ts
   `wrangler.example.jsonc` configs, which have no `secrets` key. Adding a name to `required` therefore means adding it
   to `secrets.required` in the same change, once production has it.
 
-These are pending. Each warns in the deploy and, after 3 days, in the ops Health tab ("Pending config"):
+The following setting is pending. It warns in the deploy and, after 3 days, in the ops Health tab ("Pending config"):
 
 | Worker | Name | State | Make it required when |
 |---|---|---|---|
-| prod and tenant | `OPS_ABUSE_ALERT_TENANT_ID` | Without this ID, ops alerts reach no receiver | the var is set and an email or webhook receiver is configured (below) |
-| prod | `CANARY_TENANT_KEY` | missing: the canary does not run | the canary tenant exists (below) |
 | prod | `EXA_API_KEY` | missing (account out of credit); search falls through to Brave | the Exa account has credit again |
 
 `GEMINI_API_KEY` was pending although production had it since 2026-12-01, so it is now required. `CF_ANALYTICS_API_TOKEN`
 was set on 2026-12-09 and is required since. Ingress, API and tenant all require `CONSOLE_SESSION_SECRET`.
+The API and tenant Workers require the same `OPS_ABUSE_ALERT_TENANT_ID` dashboard var. `OPS_ALERT_EMAIL` is optional.
 
 Production holds these vars as secrets (`deployedAs: "secret"`). They are public or not secret, so a var would do.
 Changing the kind is a production change (delete the secret, then deploy the var), so they stay as they are for now:
@@ -100,10 +99,10 @@ Set but unread (remove when convenient): prod `CAMELFS_INTERNAL_SECRET`, `CAMELF
   ],
   "bindings": { "BROWSER": true, "IMAGES": true, "CAMELFS_CONTAINER_DO": true, "CODEMODE_SANDBOX": true, "EVENTS_QUEUE": true },
   "config": {
-    "missingRequired": [],
-    "missingPending": ["OPS_ABUSE_ALERT_TENANT_ID"],
+    "missingRequired": ["OPS_ABUSE_ALERT_TENANT_ID"],
+    "missingPending": ["EXA_API_KEY"],
     "pending": [
-      { "worker": "camelrun-v2-prod", "name": "OPS_ABUSE_ALERT_TENANT_ID", "why": "missing: no alert is delivered anywhere; ...",
+      { "worker": "camelrun-v2-prod", "name": "EXA_API_KEY", "why": "missing (account out of credit): search falls through to Brave; make required once Exa has credit",
         "owner": "Vercantez", "since": "2026-12-01", "ageDays": 6, "overdue": true, "set": false }
     ],
     "pendingOverdueDays": 3

@@ -1668,15 +1668,11 @@
       "note": "Operator tenant for ops and abuse alerts by webhook or email",
       "production": {
         "api": {
-          "pending": "missing: no alert is delivered anywhere; the tenant exists (aws:camelrun/v2/production/ops-alerts), make required once a receiver is configured and the var is set",
-          "owner": "Vercantez",
-          "since": "2026-12-01",
+          "required": true,
           "source": "dashboard"
         },
         "tenant": {
-          "pending": "missing: TenantDO needs the ops alert tenant ID to send abuse alerts",
-          "owner": "Vercantez",
-          "since": "2026-12-01",
+          "required": true,
           "source": "same-as:api"
         }
       }

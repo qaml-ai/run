@@ -95,8 +95,8 @@ source into a file outside the repository, readable only by you, and never print
 | `BUILDER_CUTOVER_CREDIT_TENANT_ID` | secret (required; dashboard var on main) | `camelrun-v2-prod`'s Cloudflare dashboard var | first-party tenant exemptions and credit checks (`abuse-controls.ts`, `tenant/shared.ts`) |
 | `APP_RUNTIME_CREDIT_TENANT_IDS` | secret (required; dashboard var on main) | `camelrun-v2-prod`'s Cloudflare dashboard var | first-party tenant exemptions and credit checks |
 
-Pending (not set on `camelrun-v2-prod` yet; add to both Workers when enabled):
-- `OPS_ABUSE_ALERT_TENANT_ID` (dashboard var; needed by `TenantDO` abuse alert delivery)
+Set the required dashboard var `OPS_ABUSE_ALERT_TENANT_ID` on `camelrun-v2-prod-tenant` to the same value as on
+`camelrun-v2-prod`. `TenantDO` uses it to deliver abuse alerts.
 
 Note: if `STRIPE_AUTO_TOP_UP="on"` is ever enabled as a dashboard var on `camelrun-v2-prod`, set it on
 `camelrun-v2-prod-tenant` too (`AutoTopUp` reads it inside `TenantDO`).
