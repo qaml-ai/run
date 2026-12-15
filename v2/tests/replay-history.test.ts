@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { matchRound } from "../worker/src/evals/replay.ts";
 import { replayFixture, replayPoints } from "../worker/src/pi/replay-history.ts";
+import { CORRECTION_MARKER, STRUCTURED_OUTPUT_MARKER } from "../worker/src/pi/run-input-markers.ts";
 import { nodeSqlStorage } from "./helpers/node-sql.ts";
 
 function recording() {
@@ -79,6 +80,33 @@ test("prefix uses the visible compaction window, renders system deltas at the cu
   }
   assert.doesNotMatch(JSON.stringify(second.rounds), /usage/);
   assert.deepEqual(replayFixture(sql, "test", { turn: 3 }).rounds, []);
+  sql.db.close();
+});
+
+test("schema finalization and corrections never leak the old draft into the replay prefix", () => {
+  const { sql, add } = recording();
+  const before = replayFixture(sql, "test", { turn: 3 });
+  sql.exec("DELETE FROM pi_entries WHERE id > 25");
+  sql.exec("UPDATE pi_submissions SET record=json_set(record, '$.answer', 29)");
+  const answer = { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "corrected" }] };
+  add(26, "pi.user", { role: "user", content: STRUCTURED_OUTPUT_MARKER + " finalize" });
+  add(27, "pi.assistant", answer);
+  add(28, "pi.user", { role: "user", content: CORRECTION_MARKER + " fix errors" });
+  add(29, "pi.assistant", answer);
+  assert.deepEqual(replayFixture(sql, "test", { turn: 3 }), before);
+  assert.equal(replayPoints(sql, "test").length, 3);
+  for (const edit of [
+    "UPDATE pi_entries SET record=json_set(record, '$.kind', 'camelrun.user') WHERE id=26",
+    "UPDATE pi_entries SET record=json_set(record, '$.model[0].content', 'next input') WHERE id=26",
+    "UPDATE pi_entries SET record=json_set(record, '$.model', json_extract((SELECT record FROM pi_entries WHERE id=21), '$.model')) WHERE id=27",
+    "DELETE FROM pi_entries WHERE id=28",
+  ]) {
+    sql.exec("SAVEPOINT invalid");
+    sql.exec(edit);
+    assert.throws(() => replayPoints(sql, "test"), { code: "conflict" });
+    sql.exec("ROLLBACK TO invalid");
+    sql.exec("RELEASE invalid");
+  }
   sql.db.close();
 });
 

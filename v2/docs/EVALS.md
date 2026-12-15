@@ -277,7 +277,7 @@ Use the agent ID and run ID from your tenant. Choose a one-based `turn` from
 }
 ```
 
-In the console open **Suggested evals → Sets and runs**, select the set and choose **Run eval**.
+In the console open **Evals → Sets and runs**, select the set and choose **Run eval**.
 For a self-improvement test, run a control and a proposed change together. The equivalent
 `POST /v2/evals/runs` or hosted MCP `eval_run_start` request is:
 
@@ -295,7 +295,9 @@ For a self-improvement test, run a control and a proposed change together. The e
 
 - Every variant starts from the same visible transcript through the cut. Turn 1 includes the original
   user input. Turn 2 also includes the first tool round. The trial can only consume matching recorded
-  results after the cut. No trial writes to the source agent or applies a proposed change.
+  results after the cut. When the original answer needed automatic schema corrections, the cut
+  stays before the first draft. The case grades the new answer without feeding the model errors
+  from the original draft. No trial writes to the source agent or applies a proposed change.
 - The variant supplies the model (account default for an inline config without a model). Recorded
   instructions and tool declarations stay in effect unless explicitly replaced in `overrides` or
   inline `config`. For sets with recordings, use only `model`, `instructions`, `thinkingLevel`, `skills`,
