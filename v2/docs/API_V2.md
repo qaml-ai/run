@@ -1483,6 +1483,29 @@ with `model_error` and is never executed. Stateless runs fail on the first empty
   `files`, `bash` or `codemode` get one constant system prompt line naming it. Before 2026-12, a pass read only the
   newest 100 messages and the last compaction summary.
 
+### Live experiments
+
+[Compare two configurations on live runs](../../docs/guides/experiments.md). Tenant keys need
+`agent:read` for reads and `agent:admin` for writes. Hosted MCP exposes one `experiments` tool.
+Use the action below and supply `id` for paths containing `:id`.
+
+| REST | MCP action | Result |
+| --- | --- | --- |
+| `POST /v2/experiments` | `create` | Draft (201). Supply `agentKey`, a nonempty `candidate` patch and `candidatePercent` (0–100). |
+| `GET /v2/experiments` | `list` | `{ experiments }` newest first, omitting patches. |
+| `GET /v2/experiments/:id` | `get` | Experiment including patch, ID, agent ID and key, split, creation time and state. |
+| `POST /v2/experiments/:id/start` | `start` | Draft becomes running. One running experiment per agent. |
+| `GET /v2/experiments/:id/results` | `results` | `{ control, candidate, significance }` from finished runs in the tenant index. |
+| `POST /v2/experiments/:id/stop` | `stop` | Running becomes stopped. New runs use the stored agent configuration. |
+| `POST /v2/experiments/:id/promote` | `promote` | Write a stopped candidate to the target agent and mark promoted. |
+| `POST /v2/experiments/:id/discard` | `discard` | Close a draft or stopped experiment without applying it. |
+
+Invalid transitions return 409. Assignment uses `actor` or the agent ID. Participating runs carry
+`experimentId` and `experimentArm` (`control` or `candidate`), nullable in `GET /v2/runs`.
+Each arm returns `runs`, `completed`, `failed`, `goalHits`, `costUsd`, `p50Ms`, `p90Ms` and
+`completionRate`, `failureRate`, `goalRate` as `{ rate, low, high }` fractions with Wilson 95% bounds.
+A goal hit counts once per run across all goals. Rates are null without samples.
+
 ### Evals (`/v2/evals`)
 
 An eval runs a versioned set of cases against an agent config. Use two to five variants for an offline A/B

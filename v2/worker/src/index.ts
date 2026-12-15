@@ -1,3 +1,4 @@
+import { experiment } from "./experiments.ts";
 import { normalizeHostedOrigin } from "../../shared/public-hosts.ts";
 import { queryIssues } from "./observability/issues.ts";
 import { registerObsUsersGoalsRoutes } from "./obs-users-goals.ts";
@@ -1502,6 +1503,23 @@ export async function upsertKeyedAgent(
       : prep.created ? 201 : 200,
   };
 }
+
+app.post("/v2/experiments", tenantRoute("agent:admin", async (c, a) =>
+  c.json(await experiment(c.env, a.tenantId, "create", undefined, await c.req.json().catch(() => null)), 201)));
+app.get("/v2/experiments", tenantRoute("agent:read", async (c, a) =>
+  c.json(await experiment(c.env, a.tenantId, "list"))));
+app.get("/v2/experiments/:id", tenantRoute("agent:read", async (c, a) =>
+  c.json(await experiment(c.env, a.tenantId, "get", c.req.param("id")))));
+app.get("/v2/experiments/:id/results", tenantRoute("agent:read", async (c, a) =>
+  c.json(await experiment(c.env, a.tenantId, "results", c.req.param("id")))));
+app.post("/v2/experiments/:id/start", tenantRoute("agent:admin", async (c, a) =>
+  c.json(await experiment(c.env, a.tenantId, "start", c.req.param("id")))));
+app.post("/v2/experiments/:id/stop", tenantRoute("agent:admin", async (c, a) =>
+  c.json(await experiment(c.env, a.tenantId, "stop", c.req.param("id")))));
+app.post("/v2/experiments/:id/promote", tenantRoute("agent:admin", async (c, a) =>
+  c.json(await experiment(c.env, a.tenantId, "promote", c.req.param("id")))));
+app.post("/v2/experiments/:id/discard", tenantRoute("agent:admin", async (c, a) =>
+  c.json(await experiment(c.env, a.tenantId, "discard", c.req.param("id")))));
 
 registerObsUsersGoalsRoutes(app, (scope, opts, fn) => tenantRoute(scope, opts, fn));
 

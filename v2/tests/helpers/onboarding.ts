@@ -81,7 +81,7 @@ export interface Stack {
     googleAuthorizations: number;
   };
   turnstile: { calls: number; failNext: boolean };
-  luna: { calls: number; failWith: number | null };
+  luna: { calls: number; failWith: number | null; onRequest?: (body: string) => void | Promise<void> };
   /** Fake upstreams for a tenant's own provider keys; `calls` counts each one's model requests. */
   byok: { openrouterBaseUrl: string; anthropicBaseUrl: string; calls: { openrouter: number; anthropic: number } };
   /** Outbound requests the Worker made to hosts the stack does not fake. Each test asserts this stays empty. */
@@ -251,7 +251,7 @@ export async function startOnboardingStack(t: TestContext, options: {
   const ghTokens = new Map<string, IdpIdentity>();
   const stackState = {
     idp: { googleAuthorizations: 0 },
-    luna: { calls: 0, failWith: null as number | null },
+    luna: { calls: 0, failWith: null } as Stack["luna"],
     turnstile: { calls: 0, failNext: false },
     byok: { openrouter: 0, anthropic: 0 },
   };
@@ -324,6 +324,7 @@ export async function startOnboardingStack(t: TestContext, options: {
     // Azure OpenAI Luna (Responses API)
     if (url.pathname.endsWith("/openai/v1/responses")) {
       stackState.luna.calls++;
+      await stackState.luna.onRequest?.(body);
       if (stackState.luna.failWith) {
         return json(stackState.luna.failWith, { error: { code: "test_failure", message: "Luna failure injected by the test" } });
       }

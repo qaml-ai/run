@@ -45,6 +45,7 @@ type Usage = {
   costUsd: number; inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number;
 };
 export type RunIndexItem = Usage & Cursor & {
+  experimentId: string | null; experimentArm: "control" | "candidate" | null;
   actor: string; userId: string; goals: RunGoalHit[]; consoleUrl?: string | null;
   agentId: string; agentKey: string; agentDeleted: boolean; status: RunStatus;
   endedAt: number | null; durationMs: number | null; model: string; definitionSlug: string;

@@ -53,7 +53,7 @@ edited; motifs pause offscreen and paint a still frame under reduced motion.
 
 ## Structure
 
-- **Sidebar** (`web/lib/nav.ts`, `components/app-sidebar.tsx`): what you watch (Overview, Agents, Usage), a rule, then
+- **Sidebar** (`web/lib/nav.ts`, `components/app-sidebar.tsx`): what you watch (Overview, Agents, Usage, Experiments), a rule, then
   the building blocks (API keys, Models, Definitions, Repositories, Integrations). At the foot: Docs, Settings, the Credit row, the
   account menu. The Credit row (and the phone top bar's credit chip) is one link to Billing in every state, with the
   red pixel when credit is low or gone; it never holds an Add credit button. While setup is open, Get started's

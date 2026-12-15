@@ -1,13 +1,12 @@
 // V2-L47. The source supplies model-visible data. The trial has no agent, workspace or executable tools.
 import type { Message, ToolCall, ToolResultMessage } from "@earendil-works/pi-ai";
 import { getCurrentSystemPrompt } from "@earendil-works/pi-ai/utils/transcript";
-import * as z from "zod";
 import type { Agent } from "../agent/context.ts";
 import { getAgentStub } from "../agent/shared.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
 import { randomId } from "../crypto.ts";
-import { BUILTIN_SUITES, normalizeBuiltinTools, THINKING_LEVELS } from "../lib/agent-policy.ts";
 import { canonicalJson } from "../lib/config-hash.ts";
+import { configOverrides as replayOverrides, type ConfigOverrides as ReplayOverrides } from "../lib/config-overrides.ts";
 import { apiError } from "../lib/error-codes.ts";
 import { composeInstructionsWithLanguage } from "../lib/language.ts";
 import { redactSecretPatterns } from "../lib/secret-patterns.ts";
@@ -15,34 +14,12 @@ import { parsePiModelRef } from "../model-ids.ts";
 import { sendsInstructionsVerbatim } from "../pi/agent-change.ts";
 import { replayFixture, type ReplayFixture } from "../pi/replay-history.ts";
 import { filterEnabledToolEntries } from "../pi/workflow-guards.ts";
-import { getSkillStore, normalizeSkillSelectors } from "../skills.ts";
+import { getSkillStore } from "../skills.ts";
 import { executeStatelessRun, withStatelessRunAdmission } from "../stateless-run.ts";
 import { extractApiError, type AgentConfig, type Env, type LlmToolSchema } from "../types.ts";
 import { EVAL_OUTPUT_EXCERPT_CHARS, type CaseResult, type EvalCase, type ReplaySource } from "./types.ts";
 
-export type ReplayOverrides = Partial<Pick<AgentConfig,
-  "instructions" | "model" | "thinkingLevel" | "skills" | "builtins" | "tools">> & { builtinTools?: string[] | null };
-
-export function replayOverrides(raw: unknown): ReplayOverrides {
-  const result = z.strictObject({
-    instructions: z.string().optional(),
-    model: z.string().trim().min(1).optional(),
-    thinkingLevel: z.enum(THINKING_LEVELS).optional(),
-    builtins: z.array(z.enum(BUILTIN_SUITES)).optional(),
-    builtinTools: z.array(z.string()).nullable().optional(),
-    skills: z.array(z.string()).optional(),
-    tools: z.array(z.strictObject({
-      name: z.string().regex(/^[\w.-]{1,128}$/),
-      description: z.string().optional(),
-      parameters: z.record(z.string(), z.unknown()).optional(),
-    })).optional(),
-  }).safeParse(raw === undefined ? {} : raw);
-  if (!result.success) throw apiError("invalid_request", "Replay accepts instructions, model, thinkingLevel, builtins, builtinTools, skills and tools. Custom tools accept only name, description and parameters.");
-  const o = result.data;
-  if (o.skills) o.skills = normalizeSkillSelectors(o.skills);
-  if (o.builtinTools !== undefined) o.builtinTools = normalizeBuiltinTools(o.builtinTools);
-  return o;
-}
+export { replayOverrides, type ReplayOverrides };
 
 export function assertReplayModel(env: Env, model: string) {
   // Server-side search cannot be intercepted by a recorded tool dispatcher. Require a concrete

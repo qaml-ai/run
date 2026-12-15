@@ -165,6 +165,7 @@ export const API_ERROR_CODES = {
   definition_exists: { status: 412 },
   definition_not_found: { status: 404 },
   eval_set_not_found: { status: 404 },
+  experiment_not_found: { status: 404 },
   eval_run_not_found: { status: 404 },
   eval_set_version_mismatch: { status: 409 },
   eval_comparison_unavailable: { status: 409 },

@@ -1,3 +1,4 @@
+import { assignExperiment, candidateConfig } from "./experiments.ts";
 import { extractRunLimitsOverride, parseStoredRunLimits } from "../lib/run-limits.ts";
 import { forwardAdmission, type AdmissionOrigin } from "../admission-events.ts";
 // AgentDO runs: rows and records, the run queue and execution, run starts, pending inputs and aborts.
@@ -49,10 +50,12 @@ const EXPECTED_RUN_FAILURES = new Set([
 ]);
 
 const RUN_RECORD_COLUMNS =
-  "id, config_hash, actor, idempotency_key, status, batched_into, text, output_json, output_grade_json, outcome_json, verify_json, verification_json, tool_calls_json, files_changed_json, usage_json, error_json, started_at, ended_at, admission_state, queued_at, commit_meta_json, run_limits_json";
+  "id, config_hash, experiment_id, experiment_arm, actor, idempotency_key, status, batched_into, text, output_json, output_grade_json, outcome_json, verify_json, verification_json, tool_calls_json, files_changed_json, usage_json, error_json, started_at, ended_at, admission_state, queued_at, commit_meta_json, run_limits_json";
 
 type RunRecordRow = {
   config_hash?: string | null;
+  experiment_id?: string | null;
+  experiment_arm?: "candidate" | "control" | null;
   run_limits_json?: string | null;
   id: string;
   actor: string | null;
@@ -245,6 +248,7 @@ function materializeRunRecordFromRow(t: Agent, row: RunRecordRow, cfg: AgentConf
 
   return {
     id: row.id,
+    ...(row.experiment_id && row.experiment_arm ? { experimentId: row.experiment_id, experimentArm: row.experiment_arm } : {}),
     ...(row.config_hash ? { configHash: row.config_hash } : {}),
     ...(row.run_limits_json ? { runLimits: parseStoredRunLimits(row.run_limits_json) } : {}),
     agentId: cfg.id,
@@ -469,6 +473,7 @@ function insertQueuedRunTx(
   cfg: AgentConfig,
   params: {
     runId: string;
+    assignment: Awaited<ReturnType<typeof assignExperiment>>;
     backgroundInputId?: string;
     idempotencyKey: string | null;
     whileRunning: string;
@@ -500,8 +505,8 @@ function insertQueuedRunTx(
   const verifyJson = params.verify ? JSON.stringify(params.verify) : null;
   t.ctx.storage.transactionSync(() => {
     t.ctx.storage.sql.exec(
-      `INSERT INTO runs (id, idempotency_key, status, while_running, prompt, output_schema_json, text, usage_json, max_steps, started_at, spend_limit_usd, actor, output_schema_retries, billing_key_scope, origin_json, outcome_json, session_budget_usd, supersedes_inputs, verify_json, admission_state, queued_at, config_hash, run_limits_json, admission_origin, records_responses)
-         VALUES (?1, ?2, 'queued', ?3, ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, 1)`,
+      `INSERT INTO runs (id, idempotency_key, status, while_running, prompt, output_schema_json, text, usage_json, max_steps, started_at, spend_limit_usd, actor, output_schema_retries, billing_key_scope, origin_json, outcome_json, session_budget_usd, supersedes_inputs, verify_json, admission_state, queued_at, config_hash, run_limits_json, admission_origin, records_responses, experiment_id, experiment_arm, experiment_patch)
+         VALUES (?1, ?2, 'queued', ?3, ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, 1, ?23, ?24, ?25)`,
       params.runId,
       params.idempotencyKey,
       params.whileRunning,
@@ -524,6 +529,9 @@ function insertQueuedRunTx(
       computeConfigHash(cfg),
       params.runLimitsJson,
       params.admissionOrigin ?? "api",
+      params.assignment?.id ?? null,
+      params.assignment?.arm ?? null,
+      params.assignment?.patch ? JSON.stringify(params.assignment.patch) : null,
     );
     if (params.backgroundInputId) {
       const claim = t.ctx.storage.sql.exec(
@@ -656,7 +664,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
   // A run is the read that seals a config from before header sealing (awaited only when there is something to seal).
   const unsealed = t.readConfigOrNull();
   if (unsealed && needsHeaderSealing(t.env, unsealed)) await sealStoredHeaders(t);
-  const cfg = t.requireConfig();
+  let cfg = t.requireConfig();
   const prompt = String(body.prompt ?? "");
   const whileRunning = body.whileRunning === "steer" ? "steer" : "queue";
   const admission = parseAdmissionMode(body.admission);
@@ -747,7 +755,12 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
 
   const engine = t.ensurePiEngine();
   const keyScope = (body.keyScope !== undefined ? body.keyScope : cfg.keyScope)?.trim() || null;
+  let assignment;
   try {
+    if (t.hasExperiments) {
+      assignment = await assignExperiment(t, cfg, actor);
+      if (assignment?.patch) cfg = candidateConfig(cfg, assignment.patch);
+    }
     await engine.assertRunAdmission(cfg, keyScope, hints);
   } catch (error) {
     releaseUnusedPreacquiredHint(t, cfg.tenantId, hints);
@@ -828,6 +841,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
 
     const now = Date.now();
     insertQueuedRunTx(t, cfg, {
+      assignment,
       backgroundInputId: hints?.backgroundInputId,
       runId,
       idempotencyKey,
@@ -1000,6 +1014,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
   }
 
   insertQueuedRunTx(t, cfg, {
+    assignment,
     backgroundInputId: hints?.backgroundInputId,
     runId,
     idempotencyKey,
@@ -1103,16 +1118,17 @@ export async function drainRunQueue(t: Agent): Promise<void> {
             actor: string | null;
             has_outcome: number;
             has_verify: number;
+            experiment_id: string | null;
             admission_state: string | null;
           }>(
-            `SELECT id, prompt, output_schema_json, max_steps, spend_limit_usd, run_limits_json, actor, billing_key_scope, outcome_json IS NOT NULL AS has_outcome, verify_json IS NOT NULL AS has_verify, admission_state FROM runs WHERE status = 'queued' AND (admission_state IS NULL OR admission_state = 'admitted') ORDER BY started_at ASC`,
+            `SELECT id, prompt, output_schema_json, max_steps, spend_limit_usd, run_limits_json, actor, billing_key_scope, outcome_json IS NOT NULL AS has_outcome, verify_json IS NOT NULL AS has_verify, experiment_id, admission_state FROM runs WHERE status = 'queued' AND (admission_state IS NULL OR admission_state = 'admitted') ORDER BY started_at ASC`,
           )
           .toArray();
       let queued = readQueued();
       if (queued.length === 0) break;
 
       const canBatch = (run: (typeof queued)[number]) =>
-        run.spend_limit_usd === null && run.run_limits_json === null && run.actor === null && !run.has_outcome && !run.has_verify;
+        run.spend_limit_usd === null && run.run_limits_json === null && run.actor === null && !run.experiment_id && !run.has_outcome && !run.has_verify;
       if (canBatch(queued[0]!) && cfg.queue.mode === "batch" && cfg.queue.windowMs > 0) {
         await new Promise((r) => setTimeout(r, Math.min(cfg.queue.windowMs, 5_000)));
         if (t.destroying || !t.sqlReady) break;

@@ -51,6 +51,7 @@ export interface PiAgentHost {
   readonly ctx: DurableObjectState;
   getConfig(): AgentConfig;
   readConfigOrNull(): AgentConfig | null;
+  runConfig?(cfg: AgentConfig): AgentConfig;
   /** A channel turn's origin, stored with the run (absent for every other run). */
   runOrigin?(runId: string): Record<string, unknown> | undefined;
   isDestroying(): boolean;

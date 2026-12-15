@@ -26,6 +26,7 @@ export interface AgentInternals {
   readonly ctx: DurableObjectState;
   readonly env: Env;
   sqlReady: boolean;
+  hasExperiments: boolean;
   cachedConfig: AgentConfig | null;
   preRunHints: Map<string, StartRunHints & { refreshSlot?: boolean }>;
   /** Runs currently awaiting `TenantDO.acquireOrEnqueueRun` in this isolate (skip in `recoverEnqueuingRuns`). */

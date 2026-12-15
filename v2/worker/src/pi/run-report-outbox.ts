@@ -47,6 +47,8 @@ export interface RunReport {
   billingMode?: string;
   failedTools?: string[];
   actor?: string;
+  experimentId?: string;
+  experimentArm?: "control" | "candidate";
   outcomeId?: string;
   outcomeResult?: string;
   succeededTools?: string[];
@@ -77,6 +79,8 @@ export function isRunReport(value: unknown): value is RunReport {
     (r.failedTools === undefined || (Array.isArray(r.failedTools) && r.failedTools.length <= 64 &&
       r.failedTools.every(name => bounded(name, 128)))) &&
     (r.actor === undefined || bounded(r.actor, 200)) &&
+    ((r.experimentId === undefined && r.experimentArm === undefined) ||
+      (typeof r.experimentId === "string" && (r.experimentArm === "control" || r.experimentArm === "candidate"))) &&
     (r.outcomeId === undefined || bounded(r.outcomeId, 128)) &&
     (r.outcomeResult === undefined || bounded(r.outcomeResult, 32)) &&
     (r.succeededTools === undefined || (Array.isArray(r.succeededTools) && r.succeededTools.length <= 64 &&
@@ -142,6 +146,7 @@ export function enqueueRunReport(
        ?6, ?4, ?7,
        json_patch('{}', json_object(
          'actor', CASE WHEN actor IS NOT NULL AND trim(actor) != '' THEN substr(trim(actor), 1, 200) END,
+         'experimentId', experiment_id, 'experimentArm', experiment_arm,
          'outcomeId', CASE WHEN outcome_json IS NOT NULL AND json_valid(outcome_json) AND json_type(outcome_json, '$.id') = 'text'
            THEN substr(json_extract(outcome_json, '$.id'), 1, 128) END,
          'outcomeResult', CASE WHEN outcome_json IS NOT NULL AND json_valid(outcome_json)
@@ -170,7 +175,8 @@ export function enqueueRunReport(
          'filesChangedCount', json_array_length(files_changed_json)
        ))
      -- SQLite keeps the first column of each name. Older runs schemas get NULL defaults.
-     FROM (SELECT *, NULL AS actor, NULL AS outcome_json FROM runs) runs LEFT JOIN config ON config.id = 1 WHERE runs.id = ?1 AND batched_into IS NULL
+     FROM (SELECT *, NULL AS actor, NULL AS outcome_json, NULL AS experiment_id, NULL AS experiment_arm FROM runs) runs
+     LEFT JOIN config ON config.id = 1 WHERE runs.id = ?1 AND batched_into IS NULL
      ON CONFLICT(run_id) DO UPDATE SET seq = excluded.seq, status = excluded.status, at = excluded.at,
        error_code = excluded.error_code, provider_error = excluded.provider_error, created_at = excluded.created_at,
        meta_json = excluded.meta_json, next_attempt_at = excluded.next_attempt_at, attempts = 0 WHERE excluded.seq > run_reports.seq`,

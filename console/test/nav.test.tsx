@@ -9,12 +9,12 @@ afterEach(() => cleanup());
 
 describe("v2 console navigation", () => {
   it("lists the main nav in two fixed groups", () => {
-    expect(WATCH_NAV.map(item => item.label)).toEqual(["Overview", "Agents", "Usage"]);
+    expect(WATCH_NAV.map(item => item.label)).toEqual(["Overview", "Agents", "Usage", "Experiments"]);
     expect(BUILD_NAV.map(item => item.label)).toEqual(["API keys", "Models", "Definitions", "Repositories", "Integrations"]);
     expect(SETTINGS_NAV.map(item => item.label)).toEqual(["Billing", "Team", "Account"]);
     expect(SETTINGS_ITEM.label).toBe("Settings");
 
-    expect(WATCH_NAV.map(item => item.to)).toEqual(["", "agents", "usage"]);
+    expect(WATCH_NAV.map(item => item.to)).toEqual(["", "agents", "usage", "experiments"]);
     expect(BUILD_NAV.map(item => item.to)).toEqual(["api-keys", "models", "definitions", "repos", "integrations/channels"]);
     expect(SETTINGS_NAV.map(item => item.to)).toEqual(["settings/billing", "settings/team", "settings/account"]);
     expect(SETTINGS_ITEM.to).toBe("settings/billing");
@@ -35,6 +35,7 @@ describe("v2 console navigation", () => {
       "agents/agt_1/nope": notFound,
       "agents/agt_1/runs/x": notFound,
       usage: { page: "usage", area: "console", nav: "usage" },
+      experiments: { page: "experiments", area: "console", nav: "experiments" },
       definitions: { page: "definitions", area: "console", nav: "definitions" },
       repos: { page: "repos", area: "console", nav: "repos" },
       "repos/repo_1": { page: "repo", area: "console", nav: "repos", id: "repo_1" },
@@ -146,6 +147,7 @@ describe("v2 console navigation", () => {
     expect(link("Agents").getAttribute("href")).toBe("/console/agents");
     expect(link("Agents").getAttribute("aria-current")).toBe("page");
     expect(link("Usage").getAttribute("href")).toBe("/console/usage");
+    expect(link("Experiments").getAttribute("href")).toBe("/console/experiments");
     expect(link("Usage").hasAttribute("aria-current")).toBe(false);
     expect(link("Definitions").getAttribute("href")).toBe("/console/definitions");
     expect(link("Repositories").getAttribute("href")).toBe("/console/repos");
