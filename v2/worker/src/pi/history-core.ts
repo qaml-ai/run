@@ -43,7 +43,13 @@ export function ensureHistoryTables(sql: HistorySql): void {
     up_to INTEGER
   )`);
   sql.exec(`CREATE VIRTUAL TABLE IF NOT EXISTS camelrun_history_fts USING fts5(body, content='', tokenize='porter unicode61')`);
-  sql.exec(`CREATE TABLE IF NOT EXISTS camelrun_history_state (k TEXT PRIMARY KEY, v INTEGER NOT NULL)`);
+  sql.exec(`CREATE TABLE IF NOT EXISTS camelrun_history_state (
+    k TEXT PRIMARY KEY, v INTEGER NOT NULL, messages INTEGER NOT NULL DEFAULT 0, writes INTEGER NOT NULL DEFAULT 0
+  ) WITHOUT ROWID`);
+  const columns = sql.exec<{ name: string }>("SELECT name FROM pragma_table_info('camelrun_history_state')").toArray();
+  for (const name of ["messages", "writes"]) {
+    if (!columns.some(c => c.name === name)) sql.exec(`ALTER TABLE camelrun_history_state ADD COLUMN ${name} INTEGER NOT NULL DEFAULT 0`);
+  }
 }
 
 /** The newest pi entry id the indexer has read (indexed or skipped); 0 before the first pass. */
@@ -87,20 +93,28 @@ export function indexDocs(sql: HistorySql, docs: readonly HistoryDoc[], through:
     run(`INSERT INTO camelrun_history_fts (rowid, body) VALUES (?, ?)`, doc.entryId, text);
     n++;
   }
-  // The state statement's own rows are counted in the total of the next page.
+  // V2-L72. Advance all three counters in one row in the page transaction.
+  // Keep the original high-water key so older readers can resume after rollback.
   sql.exec(
-    `INSERT INTO camelrun_history_state (k, v) VALUES ('scanned_through', ?), ('messages', ?), ('rows_written', ?)
-     ON CONFLICT (k) DO UPDATE SET v = CASE WHEN k = 'scanned_through' THEN MAX(v, excluded.v) ELSE v + excluded.v END`,
-    through, n, rows + 3,
+    `INSERT INTO camelrun_history_state (k, v, messages, writes) VALUES ('scanned_through', ?, ?, ?)
+     ON CONFLICT (k) DO UPDATE SET v = MAX(v, excluded.v), messages = messages + excluded.messages,
+       writes = writes + excluded.writes`,
+    through, n, rows + 1,
   ).toArray();
-  return { indexed: n, rowsWritten: rows + 3 };
+  return { indexed: n, rowsWritten: rows + 1 };
 }
 
 /** What the index holds and what writing it cost, for `GET /v2/agents/:id`. */
 export function historyIndexStats(sql: HistorySql): { messages: number; scannedThrough: number; rowsWritten: number } {
-  const rows = sql.exec<{ k: string; v: number }>(`SELECT k, v FROM camelrun_history_state`).toArray();
+  // Legacy counters contain the pages indexed by earlier releases, including during rollback.
+  const rows = sql.exec<{ k: string; v: number; messages: number; writes: number }>(`SELECT * FROM camelrun_history_state`).toArray();
   const get = (k: string) => Number(rows.find((r) => r.k === k)?.v ?? 0);
-  return { messages: get("messages"), scannedThrough: get("scanned_through"), rowsWritten: get("rows_written") };
+  const page = rows.find(r => r.k === "scanned_through");
+  return {
+    messages: get("messages") + (page?.messages ?? 0),
+    scannedThrough: get("scanned_through"),
+    rowsWritten: get("rows_written") + (page?.writes ?? 0),
+  };
 }
 
 // ---- Tools ----

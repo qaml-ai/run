@@ -146,6 +146,19 @@ test("indexing is idempotent per entry and keeps the high-water mark and run", (
   assert.equal(stats.scannedThrough, 10);
 });
 
+test("history page counters compose across upgrades and repeated pages", () => {
+  const sql = sqlOf(new DatabaseSync(":memory:"));
+  sql.exec("CREATE TABLE camelrun_history_state (k TEXT PRIMARY KEY, v INTEGER NOT NULL)");
+  sql.exec("INSERT INTO camelrun_history_state VALUES ('scanned_through', 1), ('messages', 1), ('rows_written', 5)");
+  ensureHistoryTables(sql);
+  const page = indexDocs(sql, docs, 10);
+  const retry = indexDocs(sql, docs, 10);
+  assert.equal(retry.indexed, 0);
+  assert.equal(page.rowsWritten, 1); // This adapter counts just the state statement.
+  ensureHistoryTables(sql);
+  assert.deepEqual(historyIndexStats(sql), { scannedThrough: 10, messages: 1 + docs.length, rowsWritten: 7 });
+});
+
 test("snippets centre on the first matching word", () => {
   const text = `${"filler ".repeat(100)}The user moved to Lisbon. ${"tail ".repeat(100)}`;
   const s = snippet(text, ["moving"]);

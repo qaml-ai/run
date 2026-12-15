@@ -359,11 +359,11 @@ test("DO SQLite rows written and read per run stay within budget", { timeout: 18
   assert.equal(customCalls - beforeLoop, 3);
 
   // One submission through settlement, including storage operations. Measured
-  // 255 / 103 / 106 / 250 / 230 with jitter from alarms and the first-run setup.
+  // 249 / 101 / 104 / 248 / 228 with jitter from alarms and the first-run setup.
   for (const [name, written, limit] of [
-    ["first", firstWrites, 261], ["second", secondWrites, 106], ["warm", warmWrites, 109],
-    ["custom", toolWrites, 257], ["bash", bashWrites, 239],
-    ["watched", watchedWrites, 141], ["loop", loopWrites, 534],
+    ["first", firstWrites, 255], ["second", secondWrites, 104], ["warm", warmWrites, 107],
+    ["custom", toolWrites, 255], ["bash", bashWrites, 237],
+    ["watched", watchedWrites, 139], ["loop", loopWrites, 532],
   ] as const) {
     assert.ok(written <= limit, `${name} wrote ${written} rows across DOs (limit ${limit})`);
   }
@@ -384,7 +384,7 @@ test("DO SQLite rows written and read per run stay within budget", { timeout: 18
   // Re-measured 2026-12-07 after durable webhook outbox (#1688), browser reap (#1685) and alarm pre-arming:
   // text 105 written / 284 read, 5 tools 610 / 1219 read (~10% read slack restored for pi_submissions jitter; write budgets unchanged).
   // V2-L71, Pi 1.10.0. AgentDO SQL only, warm text 84/276 and five direct tool attempts 364/1160.
-  const BUDGET = { text: 84, tools: 368, textRead: 300, toolsRead: 1220 };
+  const BUDGET = { text: 82, tools: 366, textRead: 300, toolsRead: 1220 };
   for (const [before, after] of [[textBefore, text], [toolsBefore, tools]]) {
     const reportWrites = after.agent.stats.filter(s => /^(?:INSERT INTO|UPDATE|DELETE FROM) run_reports\b/i.test(s.sql))
       .reduce((sum, s) => sum + s.rowsWritten, 0);
