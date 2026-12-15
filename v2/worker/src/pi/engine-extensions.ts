@@ -1534,10 +1534,11 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
     t.registry.install(createToolSearchExtension());
   }
 
-  // The web tools' descriptions name their domain lists: a change to those reinstalls the extension too.
+  // V2-L67. Deletion needs parked tools' cancel hooks, but no web provider lookup.
   const noWebGrant = (cfg.parentAgentId || sendsInstructionsVerbatim(cfg)) && !cfg.builtins.some(name => name.startsWith("web_"));
-  t.webToolsEnabled = noWebGrant || cfg.webProviders?.enabled === false || cfg.builtinTools?.every(name => !name.startsWith("web_"))
+  t.webToolsEnabled = t.host.isDestroying() || noWebGrant || cfg.webProviders?.enabled === false || cfg.builtinTools?.every(name => !name.startsWith("web_"))
     ? [] : (await currentWebAccess(t, cfg)).tools;
+  // The web tools' descriptions name their domain lists: a change to those reinstalls the extension too.
   const customFp = JSON.stringify([cfg.tools ?? [], cfg.webTools ?? null]);
   if (customFp !== t.installedCustomFingerprint || !snap.extension("camelrun-custom-and-web")) {
     const directCustomTools = new Set((cfg.tools ?? []).filter(isParkingCustomTool).map((c) => c.name));
