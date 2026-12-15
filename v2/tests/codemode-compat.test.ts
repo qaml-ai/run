@@ -58,6 +58,30 @@ test("tools.mcp describes a resolved name and executes only with arguments", asy
   }
 });
 
+test("tools.mcp.call accepts positional and MCP arguments without becoming a tool", async t => {
+  const { value, calls, run } = sandbox(t, [["mcp", ["bot__list_installs"]]]);
+  assert.deepEqual(await value(`
+    return [await tools.mcp.call("list_installs", {bot:"a"}),
+      await tools.mcp.call({name:"bot__list_installs", arguments:{bot:"b"}}),
+      await tools.mcp.call("mcp__bot__list_installs"), Object.keys(tools.mcp)]
+  `), ["bot__list_installs", "bot__list_installs", "api", ["bot__list_installs"]]);
+  const missing = await run('return tools.mcp("call", {name:"bot__list_installs", arguments:{}})');
+  assert.ok(!missing.ok);
+  assert.match(missing.error.message, /does not exist/);
+  assert.deepEqual(calls, [["bot__list_installs", {bot:"a"}], ["bot__list_installs", {bot:"b"}], ["api", ["bot__list_installs"]]]);
+});
+
+test("tools.mcp.call respects real and ambiguous call tools", async t => {
+  const { value, calls } = sandbox(t, [["mcp", ["bot__call", "bot__list"]]]);
+  const args = {name:"bot__list", arguments:{}};
+  assert.equal(await value('return tools.mcp.call({name:"bot__list", arguments:{}})'), "bot__call");
+  assert.deepEqual(calls, [["bot__call", args]]);
+  const ambiguous = sandbox(t, [["mcp", ["bot__call", "crm__call", "bot__list"]]]);
+  const result = await ambiguous.run('return tools.mcp.call("bot__list", {})');
+  assert.ok(!result.ok);
+  assert.deepEqual(ambiguous.calls, []);
+});
+
 test("tools.mcp keeps short names that are also function properties", async t => {
   const { value } = sandbox(t, [["mcp", ["bot__name", "bot__length", "bot__call", "mcp__admin__save"]]]);
   assert.deepEqual(await value(`

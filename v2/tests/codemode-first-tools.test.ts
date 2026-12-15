@@ -1441,6 +1441,46 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
     ]);
   });
 
+  it("directs scripts to top-level MCP calls without invoking interactive tools or hiding unknown names", async () => {
+    const agent = await putAgent("signed-mcp-guidance", {
+      model: "anthropic/claude-haiku-5-5", builtins: ["codemode"],
+      mcpServers: [{ name: "camel", url: `${fakeUrl}/runtime-mcp`, auth: { type: "runtime" } }],
+      toolIdentity: { subject: "user_1" },
+    });
+    const before = modelBodies.length;
+    const calls = runtimeMcpCalls.length;
+    scriptedReplies.push(
+      [{ type: "tool_use", name: "codemode", input: { code: `
+        const errors = []
+        for (const call of [() => tools.camel__delete_app({}), () => tools.mcp.camel__publish_bot({}),
+          () => tools.mcp.call({name:"camel__delete_app", arguments:{}}), () => tools.camel__project_deploy({})]) {
+          try { await call() } catch (e) { errors.push(String(e)) }
+        }
+        return errors
+      ` } }],
+      [{ type: "text", text: "Done" }],
+    );
+    assert.equal((await agent.run("Check tool names")).status, "completed");
+    assert.equal(runtimeMcpCalls.length, calls);
+    const result = JSON.stringify(modelBodies[before + 1]!.messages?.at(-1));
+    assert.equal(result.match(/camel__delete_app[^"]*direct top-level tool call/g)?.length, 2, result);
+    assert.match(result, /camel__publish_bot[^"]*direct top-level tool call[^"]*approval/);
+    assert.match(result, /does not exist\. Did you mean tools\.camel__deploy_project/);
+
+    const directOnly = await putAgent("signed-mcp-only-direct", {
+      model: "anthropic/claude-haiku-5-5", builtins: ["codemode"],
+      mcpServers: [{ name: "camel", url: `${fakeUrl}/runtime-mcp`, auth: { type: "runtime" }, allowTools: ["delete_app"] }],
+      toolIdentity: { subject: "user_1" },
+    });
+    scriptedReplies.push(
+      [{ type: "tool_use", name: "codemode", input: { code: 'return tools.mcp("camel__delete_app", {})' } }],
+      [{ type: "text", text: "Done" }],
+    );
+    assert.equal((await directOnly.run("Check direct call")).status, "completed");
+    assert.match(JSON.stringify(modelBodies.at(-1)!.messages?.at(-1)), /camel__delete_app.*direct top-level tool call/);
+    assert.equal(runtimeMcpCalls.length, calls);
+  });
+
   it("exposes signed runtime MCP _meta direct tools to model without triggering tool_search and parks approvals outside codemode", async () => {
     const signedAgent = await putAgent("signed-mcp-direct", {
       model: "anthropic/claude-haiku-5-5",

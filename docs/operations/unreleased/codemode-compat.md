@@ -5,6 +5,8 @@ and `tools.mcp__bot__list_bots` call `tools.bot__list_bots`. A short MCP name su
 `tools.mcp__list_bots` works when it identifies one tool.
 Use `await tools.mcp("bot__list_bots")` to see its signature and
 `await tools.mcp("bot__list_bots", {})` to run it.
+Codemode also accepts `tools.mcp.call(name, args)` and `tools.mcp.call({name, arguments: args})`
+unless an MCP tool owns `call`. Errors for direct-only tools now tell the model to call them outside the script.
 
 When `tools.camel__list_connections` is missing, codemode prefers `tools.camel__connections_list`
 on the same server. It falls back to `tools.camel__analysis_list_connections` only when that is the
