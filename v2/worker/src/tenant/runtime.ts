@@ -360,6 +360,7 @@ export function ensureSql(t: Tenant): void {
   ensureColumns(sql, "repo_lineage_deletions", [["swarm_id", "TEXT"]]);
   sql.exec(`CREATE TABLE IF NOT EXISTS runs_index (
     run_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, agent_key TEXT NOT NULL DEFAULT '',
+    experiment_id TEXT, experiment_arm TEXT,
     status TEXT NOT NULL, started_at INTEGER NOT NULL, ended_at INTEGER, duration_ms INTEGER,
     model TEXT NOT NULL DEFAULT '', definition_slug TEXT NOT NULL DEFAULT '', config_hash TEXT NOT NULL DEFAULT '',
     billing_mode TEXT NOT NULL DEFAULT '', error_code TEXT, provider_error TEXT, error_layer TEXT NOT NULL DEFAULT '', error_category TEXT NOT NULL DEFAULT '', cost_usd REAL NOT NULL DEFAULT 0,
@@ -376,7 +377,10 @@ export function ensureSql(t: Tenant): void {
     ["error_category", "TEXT NOT NULL DEFAULT ''"],
     ["actor", "TEXT NOT NULL DEFAULT ''"], ["user_id", "TEXT NOT NULL DEFAULT ''"],
     ["goal_hits_json", "TEXT NOT NULL DEFAULT '[]'"],
+    ["experiment_id", "TEXT"], ["experiment_arm", "TEXT"],
   ]);
+  sql.exec(`CREATE INDEX IF NOT EXISTS idx_runs_index_experiment ON runs_index(experiment_id, experiment_arm, duration_ms)
+    WHERE experiment_id IS NOT NULL`);
   sql.exec("CREATE INDEX IF NOT EXISTS idx_runs_index_started ON runs_index (started_at DESC, run_id DESC)");
   ensureUsersSchema(sql);
   ensureGoalsSchema(sql);

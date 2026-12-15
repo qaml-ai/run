@@ -1079,6 +1079,9 @@ test("every console/web API call maps to a public REST route or ratcheted CONSOL
     if (path === "/v2/evals/work-breakdown" && !discoveredEndpoints.has(`${method} ${path}`)) {
       problems.push("The console must support eval work breakdowns.");
     }
+    if (path.startsWith("/v2/experiments") && !discoveredEndpoints.has(`${method} ${path}`)) {
+      problems.push(`Live experiments must support ${method} ${path} in the console.`);
+    }
     if (path.startsWith("/v2/evals/suggestions") && !discoveredEndpoints.has(`${method} ${path}`)) {
       problems.push(`Suggested evals must support ${method} ${path} in the console.`);
     }

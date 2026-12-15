@@ -682,7 +682,8 @@ shortened fields with where to read the full data (`GET /v2/evals/...`).
 
 ## Follow-ups
 
-Config versions, online traffic splitting, the optimizer, the self-improving loop, confidence intervals and
+See [live experiments](../../docs/guides/experiments.md) for sticky traffic splitting and Wilson intervals.
+Config versions, the optimizer, the self-improving loop, offline confidence intervals and
 judge agreement are follow-ups. Promptfoo and JSONL import, trajectory, file and
 budget graders, human labels, per-case workspace seeds, CLI commands, SSE
 progress and eval-agent transcript retention are also follow-ups.

@@ -82,6 +82,7 @@ function* matching(sql: SqlStorage, q: RunsListQuery, limit: number, scan?: Scan
   };
   const rows = sql.exec<Row>(`
     SELECT (${predicate}) AS matches, r.run_id AS runId, r.agent_id AS agentId, COALESCE(a.agent_key, r.agent_key) AS agentKey,
+      r.experiment_id AS experimentId, r.experiment_arm AS experimentArm,
       ${identities ? `r.actor, ${identity},
         u.first_seen AS firstSeen, u.last_seen AS lastSeen` :
         "'' AS actor, '' AS userId, '[]' AS goalHitsJson, NULL AS firstSeen, NULL AS lastSeen"},

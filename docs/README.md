@@ -20,6 +20,7 @@ Guides marked **Retired v1 API** describe the API retired on 2026-11-21.
    - [Moving from OpenAI's Agents API](guides/migrate-from-openai-agents.md): the `openai` SDK against camelRun, and importing agents and sessions
    - [Incoming webhook triggers](guides/triggers.md)
    - [Monitors](guides/monitors.md)
+   - [Live A/B experiments](guides/experiments.md)
    - [OpenTelemetry export](guides/otel.md) for agent runs, model calls and tools
    - [Scheduled agents and email reports](guides/schedules.md)
    - [Application metadata](guides/agents.md): project data in agent lists and indexed filtering

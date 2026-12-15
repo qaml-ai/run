@@ -165,6 +165,16 @@ export const MCP_ROUTE_PARITY: Record<string, RouteParityEntry> = {
   "POST /v2/improvements/:id/test": "improvements/test",
   "POST /v2/improvements/:id/apply": "improvements/apply",
 
+  // ---- Live experiments ----
+  "POST /v2/experiments": "experiments/create",
+  "GET /v2/experiments": "experiments/list",
+  "GET /v2/experiments/:id": "experiments/get",
+  "POST /v2/experiments/:id/start": "experiments/start",
+  "POST /v2/experiments/:id/stop": "experiments/stop",
+  "GET /v2/experiments/:id/results": "experiments/results",
+  "POST /v2/experiments/:id/promote": "experiments/promote",
+  "POST /v2/experiments/:id/discard": "experiments/discard",
+
   // ---- Evals (15 mapped; 1 allowlisted delete) ----
   "POST /v2/evals/work-breakdown": "eval_suggestions/work_breakdown",
   "POST /v2/evals/suggestions": "eval_suggestions/generate",
@@ -696,6 +706,14 @@ export const CONSOLE_ACTION_PARITY: Record<string, ConsoleParityEntry> = {
   "GET /v2/definitions/:slug": "GET /v2/definitions/:slug",
   "PUT /v2/definitions/:slug": "PUT /v2/definitions/:slug",
   "DELETE /v2/definitions/:slug": "DELETE /v2/definitions/:slug",
+  "POST /v2/experiments": "POST /v2/experiments",
+  "GET /v2/experiments": "GET /v2/experiments",
+  "GET /v2/experiments/:id": "GET /v2/experiments/:id",
+  "POST /v2/experiments/:id/start": "POST /v2/experiments/:id/start",
+  "POST /v2/experiments/:id/stop": "POST /v2/experiments/:id/stop",
+  "GET /v2/experiments/:id/results": "GET /v2/experiments/:id/results",
+  "POST /v2/experiments/:id/promote": "POST /v2/experiments/:id/promote",
+  "POST /v2/experiments/:id/discard": "POST /v2/experiments/:id/discard",
   "GET /v2/evals/sets": "GET /v2/evals/sets",
   "POST /v2/evals/work-breakdown": "POST /v2/evals/work-breakdown",
   "POST /v2/improvements/generate": "POST /v2/improvements/generate",

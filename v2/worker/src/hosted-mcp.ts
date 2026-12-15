@@ -135,7 +135,7 @@ Available topics (call read_docs with topic, or read MCP resource camelrun://doc
 - skills: Tenant-scoped reusable markdown skills
 - observability: Tenant runs, usage and latency
 - admission: Limits and queue waits
-- evals: User-defined eval sets, A/B eval runs, and comparisons
+- evals: User-defined eval sets, offline comparisons and live experiments
 - auth: API keys, agent tokens, and RFC 9728 discovery metadata
 - decisions: Classify inputs in codemode, workflows or utilities_run
 - workflows: run_workflow
@@ -306,7 +306,7 @@ const CAMELRUN_DOC_META: Record<CamelRunDocTopic, { title: string; description: 
   decisions: { title: "Decisions", description: "Classify inputs in codemode, workflows, hosted MCP and REST." },
   workflows: { title: "CamelRun Workflows", description: "Asynchronous durable cloud workflows (run_workflow)." },
   observability: { title: "Run observability", description: "Query runs, users, goal conversions and customer events." },
-  evals: { title: "Evals and Offline A/B Tests", description: "Versioned eval sets, A/B eval runs, and comparisons." },
+  evals: { title: "Evals and A/B Tests", description: "Versioned eval sets, offline comparisons and live experiments." },
   auth: { title: "Authentication & Discovery", description: "API keys, agent tokens, OAuth 2.1, and RFC 9728 metadata." },
 };
 
@@ -330,6 +330,7 @@ const DOC_ALIASES: Partial<Record<CamelRunDocTopic, string[]>> = {
   ],
   camelfs: ["repos", "files", "computers"],
   observability: ["otel", "users", "goals", "customer-events"],
+  evals: ["experiments"],
   schedules: ["monitors", "triggers"],
   auth: ["vault", "github-apps", "models-and-keys", "proxied-credentials", "workload-authorization-grants"],
   workflows: ["camelrun-workflows/skill"],

@@ -69,7 +69,16 @@ export class PiAgentEngine {
   readonly obsCapture?: ObsCaptureCoordinator;
 
   constructor(host: PiAgentHost) {
-    this.host = host;
+    // Standalone tools (including concurrent workflow steps) always use the stored agent.
+    const config = (cfg: AgentConfig) => this.standaloneTool.getStore() ? cfg : host.runConfig?.(cfg) ?? cfg;
+    this.host = {
+      ...host,
+      getConfig: () => config(host.getConfig()),
+      readConfigOrNull: () => {
+        const cfg = host.readConfigOrNull();
+        return cfg && config(cfg);
+      },
+    };
     const configHashByRun = new Map<string, string>();
     if (host.env.ANALYTICS_PIPELINE_ENABLED === "true") this.obsCapture = new ObsCaptureCoordinator({
       sql: host.ctx.storage.sql,
@@ -303,11 +312,14 @@ export class PiAgentEngine {
   executeSetupCommand(command: string, timeoutSeconds: number): ReturnType<typeof steps.executeSetupCommand> { return steps.executeSetupCommand(engine(this), command, timeoutSeconds); }
   executeCommitStep(message: string): Promise<{ ref: string; commit: string }> { return steps.executeCommitStep(engine(this), message); }
   getWorkflowToolExtension(toolName: string): string | undefined {
-    const cfg = this.host.readConfigOrNull();
+    const cfg = this.standaloneTool.run(true, () => this.host.readConfigOrNull());
     if (!cfg) return undefined;
     return extensions.resolveEnabledTools(engine(this), cfg).find((e) => e.tool.name === toolName)?.extension.name;
   }
-  executeRegisteredTool(toolName: string, args: Record<string, unknown>, callId = randomId("tool", 6), insideActiveRun = false, signal?: AbortSignal, workflowInteractive?: steps.WorkflowToolInteractiveOptions): Promise<unknown> { return steps.executeRegisteredTool(engine(this), toolName, args, callId, insideActiveRun, signal, workflowInteractive); }
+  executeRegisteredTool(toolName: string, args: Record<string, unknown>, callId = randomId("tool", 6), insideActiveRun = false, signal?: AbortSignal, workflowInteractive?: steps.WorkflowToolInteractiveOptions): Promise<unknown> {
+    return this.standaloneTool.run(!insideActiveRun, () =>
+      steps.executeRegisteredTool(engine(this), toolName, args, callId, insideActiveRun, signal, workflowInteractive));
+  }
   consolidateDream(): ReturnType<typeof compaction.consolidateDream> { return compaction.consolidateDream(engine(this)); }
   memoryFileWritten(): boolean { return compaction.memoryFileWritten(engine(this)); }
 }

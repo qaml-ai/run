@@ -157,6 +157,10 @@ export class AgentDO extends DurableObject<Env> {
   private runDreamJob(payload?: unknown): Promise<void> { return maintenance.runDreamJob(agent(this), payload); }
   private runIdleCompactionJob(payload: unknown): Promise<void> { return maintenance.runIdleCompactionJob(agent(this), payload); }
   private runPeriodicTasks(): Promise<void> { return maintenance.runPeriodicTasks(agent(this)); }
+  private hasExperiments = false;
+  enableExperiment(tenantId: string, key: string, patch: import("./lib/config-overrides.ts").ConfigOverrides, promote: boolean) {
+    return lifecycle.enableExperiment(agent(this), tenantId, key, patch, promote);
+  }
   initAgent(incoming: lifecycle.InitAgentIncoming, initialRun?: { input: StartRunInput; hints?: StartRunHints }): ReturnType<typeof lifecycle.initAgent> { return lifecycle.initAgent(agent(this), incoming, initialRun); }
   updateModelIfIdle(concreteModel: string, expectedModel: string, keyScope?: string | null, followsDefault?: boolean): Promise<{ model: string; keyScope?: string | null; changed: boolean }> { return lifecycle.updateModelIfIdle(agent(this), concreteModel, expectedModel, keyScope, followsDefault); }
   updateSpendLimitIfIdle(scope: { tenantId: string; agentId: string }, spendLimitUsd: number, expectedSpendLimitUsd: number) { return lifecycle.updateSpendLimitIfIdle(agent(this), scope, spendLimitUsd, expectedSpendLimitUsd); }

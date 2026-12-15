@@ -60,6 +60,13 @@ function tenant(self: TenantDO): Tenant {
 }
 
 export class TenantDO extends DurableObject<Env> {
+  private readonly changingExperiments = new Set<string>();
+  async experiment(action: string, id?: string, draft?: import("./tenant/experiments.ts").Draft) {
+    return (await import("./tenant/experiments.ts")).experiment(tenant(this), this.changingExperiments, action, id, draft);
+  }
+  async runningExperiment(agentId: string) {
+    return (await import("./tenant/experiments.ts")).runningExperiment(tenant(this), agentId);
+  }
   vaultKeyStatus() { return vaultKeyStatus(this.env); }
 
   async vaultResealStep(input: import("./lib/vault-reseal.ts").ResealInput) {

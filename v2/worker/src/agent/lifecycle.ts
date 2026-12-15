@@ -1,5 +1,8 @@
 // AgentDO init, model and spend-limit updates, fork seeding and state.
 // Moved verbatim from the AgentDO class: each function takes the instance as `t` (see ./context.ts).
+import { assertBrowserNetwork, candidateConfig } from "./experiments.ts";
+import type { ConfigOverrides } from "../lib/config-overrides.ts";
+import { extractAgentFeatureKeys } from "../tenant/shared.ts";
 import { computeConfigHash } from "../lib/config-hash.ts";
 import type { Agent } from "./context.ts";
 import type { EntryRecord } from "@earendil-works/pi-durable";
@@ -147,15 +150,33 @@ async function sealGitHubRepoTokens(t: Agent, merged: AgentConfig, existing: Age
 
 // ---- Native Durable Object RPC Methods ----
 
-export async function initAgent(t: Agent, incoming: InitAgentIncoming, initialRun?: { input: StartRunInput; hints?: StartRunHints }, expected?: { configHash: string; updatedAt: number }): Promise<{ config: AgentConfig; created: boolean; previousHistoryStores?: AgentConfig["historyStores"]; run?: RunRecord }> {
+export async function enableExperiment(t: Agent, tenantId: string, key: string, patch: ConfigOverrides, promote: boolean) {
+  t.ensureSql();
+  assertNotDeleting(t);
+  const cfg = t.requireConfig();
+  if (tenantId !== cfg.tenantId || key !== cfg.key) throw new ApiError(404, "agent_not_found", "Experiment target not found");
+  candidateConfig(cfg, patch);
+  if (promote) {
+    const saved = await initAgent(t, { id: cfg.id, key, tenantId, ...patch }, undefined, "existing");
+    return extractAgentFeatureKeys(saved.config);
+  }
+  // Only agents enrolled at least once need a TenantDO lookup on submission.
+  t.ctx.storage.sql.exec("INSERT OR IGNORE INTO runtime_kv(k, v) VALUES ('experiments', '1')");
+  t.hasExperiments = true;
+}
+
+export async function initAgent(t: Agent, incoming: InitAgentIncoming, initialRun?: { input: StartRunInput; hints?: StartRunHints }, expected?: "existing" | { configHash: string; updatedAt: number }): Promise<{ config: AgentConfig; created: boolean; previousHistoryStores?: AgentConfig["historyStores"]; run?: RunRecord }> {
   assertNotDeleting(t);
   t.ensureSql();
   // Headers are sealed before the config is read, so nothing awaits between the read and the write below.
   await sealStoredHeaders(t);
   incoming = await sealConfigHeaders(t.env, incoming.tenantId, incoming);
   const existing = t.readConfigOrNull();
+  if (expected === "existing" && (!existing || existing.id !== incoming.id || t.destroying)) {
+    throw new ApiError(404, "agent_not_found", "Experiment target no longer exists");
+  }
   // Improvement patches cannot contain githubRepos. No await from this comparison to writeConfig.
-  if (expected && (!existing || existing.tenantId !== incoming.tenantId || existing.updatedAt !== expected.updatedAt ||
+  if (expected && expected !== "existing" && (!existing || existing.tenantId !== incoming.tenantId || existing.updatedAt !== expected.updatedAt ||
       computeConfigHash(existing) !== expected.configHash || incoming.githubRepos !== undefined)) {
     throw new ApiError(409, "conflict", "Agent changed since suggestion");
   }
@@ -366,15 +387,7 @@ export async function initAgent(t: Agent, incoming: InitAgentIncoming, initialRu
   // An environment that installs packages under a limited network needs the package-manager hosts (as Claude
   // Managed Agents requires allow_package_managers): the build runs under the agent's network policy.
   assertEnvironmentNetwork(merged.sandbox, merged.network);
-  if (merged.network && merged.builtins.includes("browser") && (!merged.builtinTools || merged.builtinTools.some((t) => t.startsWith("browser")))) {
-    // A browser loads pages, scripts and subresources from any host and can be the account's own (cdp); checking
-    // the navigation URL would not keep it to the allowed hosts. Refused rather than enforced in part.
-    throw new ApiError(
-      400,
-      "invalid_request",
-      "`network` cannot limit the `browser` builtin yet; remove `browser` from `builtins` or clear `network`",
-    );
-  }
+  assertBrowserNetwork(merged);
   // A credential's git helper is set for the whole shell (GIT_CONFIG_*, lib/egress-secrets.ts gitHelperShellEnv), which
   // git ranks above a clone's own `.git/config`: on github.com it would answer every fetch and push in place of the
   // repos' tokens. Refused rather than one silently winning (the clone itself resets it: lib/github-repos.ts).

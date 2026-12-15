@@ -878,6 +878,8 @@ export interface RunErrorShape {
 }
 
 export interface RunRecord {
+  experimentId?: string;
+  experimentArm?: "control" | "candidate";
   configHash?: string;
   runLimits?: RunLimitsConfig | null;
   id: string;

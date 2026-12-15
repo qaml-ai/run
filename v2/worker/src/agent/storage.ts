@@ -1,5 +1,6 @@
 // AgentDO schema (ensureSql), config, the pi engine and alarm-job failure reporting.
 // Moved verbatim from the AgentDO class: each function takes the instance as `t` (see ./context.ts).
+import { runConfigReader } from "./experiments.ts";
 import type { Agent } from "./context.ts";
 import { drainParentNotifications, parkedWaitsExist } from "./delegation.ts";
 import { activeRunStreamsToChannel, enqueueAppWebhook, enqueueCmaWebhooks, flushPendingChannelReply, flushPendingChannelReplyInTx } from "./delivery.ts";
@@ -60,7 +61,9 @@ export function reportAlarmJobFailure(t: Agent, event: "alarm_job_dropped" | "al
 
 export function ensurePiEngine(t: Agent): PiAgentEngine {
   if (!t.piEngine) {
+    const runConfig = runConfigReader(t);
     t.piEngine = new PiAgentEngine({
+      runConfig,
       alarmJobs: t.alarmJobs,
       env: t.env,
       ctx: t.ctx,
@@ -460,6 +463,7 @@ function ensureColumns(sql: SqlStorage, table: string, specs: ReadonlyArray<read
   ensureColumns(t.ctx.storage.sql, "run_reports", [["meta_json", "TEXT"]]);
   const addedRunsCols = ensureColumns(t.ctx.storage.sql, "runs", [
     ["config_hash", "TEXT"],
+    ["experiment_id", "TEXT"], ["experiment_arm", "TEXT"], ["experiment_patch", "TEXT"],
     ["spend_limit_usd", "REAL"],
     ["actor", "TEXT"],
     ["session_budget_usd", "REAL"],
@@ -517,6 +521,7 @@ function ensureColumns(sql: SqlStorage, table: string, specs: ReadonlyArray<read
     `CREATE INDEX IF NOT EXISTS idx_step_cache_delivery ON step_cache(scope, delivery_seq) WHERE delivery_seq IS NOT NULL`,
   );
   ensureObsPendingSchema(t.ctx.storage.sql);
+  t.hasExperiments = t.ctx.storage.sql.exec("SELECT 1 FROM runtime_kv WHERE k = 'experiments'").toArray().length > 0;
   t.sqlReady = true;
   startAlarmJobs(t);
 

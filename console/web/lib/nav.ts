@@ -5,6 +5,7 @@ import {
   Cpu,
   CreditCard,
   FileCode,
+  FlaskConical,
   FolderGit2,
   KeyRound,
   LayoutGrid,
@@ -26,6 +27,7 @@ export const WATCH_NAV: NavItem[] = [
   { to: "", label: "Overview", icon: LayoutGrid },
   { to: "agents", label: "Agents", icon: Bot },
   { to: "usage", label: "Usage", icon: ChartColumn },
+  { to: "experiments", label: "Experiments", icon: FlaskConical },
 ];
 
 /** The second group: the building blocks you attach to agents. */
@@ -60,7 +62,7 @@ export const AGENT_TABS = ["runs", "evals", "files", "schedules", "settings"] as
 export const REPO_TABS = ["files", "history"] as const;
 
 export type Page =
-  | "overview" | "start" | "agents" | "agent" | "evals" | "usage" | "definitions" | "repos" | "repo"
+  | "overview" | "start" | "agents" | "agent" | "evals" | "usage" | "experiments" | "definitions" | "repos" | "repo"
   | "channels" | "webhooks" | "account" | "api-keys" | "models" | "billing" | "team" | "not-found";
 
 export interface Route {
@@ -118,6 +120,8 @@ export function routeFor(path: string): Route {
       return one("evals", "agents", "Suggested evals");
     case "usage":
       return one("usage", "usage", "Usage");
+    case "experiments":
+      return one("experiments", "experiments", "Experiments");
     case "api-keys":
       return one("api-keys", "api-keys", "API keys");
     case "models":
