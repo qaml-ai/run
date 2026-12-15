@@ -16,9 +16,10 @@ import { createSwarm } from "../swarm/service.ts";
 import type { SwarmItemInput, SwarmWorkerConfig } from "../swarm/types.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
 import { normalizeWebProviders, extractApiError, type AuthContext, type Env } from "../types.ts";
+import { handleSuggestions } from "./suggestions.ts";
 import { compareRuns } from "./aggregate.ts";
-import { codeVerifySpec, effectiveGraders, normalizeEvalSetInput } from "./graders.ts";
-import { evalsDoName, type StoredVariant } from "./store.ts";
+import { assertEvalSlug, SLUG_RE, codeVerifySpec, effectiveGraders, normalizeEvalSetInput } from "./graders.ts";
+import { evalsStub, type StoredVariant } from "./store.ts";
 import {
   EVAL_DEFAULT_CONCURRENCY,
   EVAL_DEFAULT_TRIAL_TIMEOUT_S,
@@ -38,6 +39,8 @@ import {
   type GraderSpec,
 } from "./types.ts";
 
+export { assertEvalSlug, evalsStub };
+
 type C = Context<{ Bindings: Env }>;
 type TenantRouteFn = (
   scope: string | readonly string[],
@@ -46,7 +49,6 @@ type TenantRouteFn = (
 
 /** Request bodies: 200 cases of up to 64 KiB each, plus room. */
 const EVAL_MAX_REQUEST_BYTES = 16 * 1024 * 1024;
-const SLUG_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
 const VARIANT_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 /** With LLM judges, this share of the budget is held back from trials for the judges (they run after the trials). */
 const JUDGE_BUDGET_SHARE = 0.2;
@@ -55,10 +57,6 @@ const VARIANT_CONFIG_KEYS: ReadonlySet<string> = new Set([
   "model", "instructions", "builtins", "builtinTools", "skills", "tools", "mcpServers", "thinkingLevel", "network",
   "webTools", "webProviders", "sandbox", "instanceType", "keyScope", "language", "browser", "search",
 ]);
-
-export function evalsStub(env: Env, tenantId: string) {
-  return getAgentStub(env, evalsDoName(tenantId));
-}
 
 async function readBody(c: C): Promise<Record<string, unknown>> {
   const text = await c.req.text();
@@ -72,13 +70,6 @@ async function readBody(c: C): Promise<Record<string, unknown>> {
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw apiError("invalid_request", "Request body must be a JSON object");
   return parsed as Record<string, unknown>;
-}
-
-export function assertEvalSlug(raw: unknown): string {
-  if (typeof raw !== "string" || !SLUG_RE.test(raw)) {
-    throw apiError("invalid_request", "Eval set slug must be 1-100 of [A-Za-z0-9._-], starting with a letter or digit");
-  }
-  return raw;
 }
 
 function slugParam(c: C): string {
@@ -479,6 +470,19 @@ export async function compareEvalRunsForTenant(
 }
 
 export function registerEvalRoutes(app: Hono<{ Bindings: Env }>, tenantRoute: TenantRouteFn): void {
+  app.post("/v2/evals/suggestions", tenantRoute("agent:run", async (c, auth) =>
+    c.json(await handleSuggestions(c.env, auth, "generate", await readBody(c)))));
+  app.get("/v2/evals/suggestions", tenantRoute("agent:read", async (c, auth) =>
+    c.json(await handleSuggestions(c.env, auth, "list", c.req.query()))));
+  app.get("/v2/evals/suggestions/:id", tenantRoute("agent:read", async (c, auth) =>
+    c.json(await handleSuggestions(c.env, auth, "get", c.req.param()))));
+  app.put("/v2/evals/suggestions/:id", tenantRoute("agent:run", async (c, auth) =>
+    c.json(await handleSuggestions(c.env, auth, "edit", { ...await readBody(c), id: c.req.param("id") }))));
+  app.post("/v2/evals/suggestions/:id/dismiss", tenantRoute("agent:run", async (c, auth) =>
+    c.json(await handleSuggestions(c.env, auth, "dismiss", { ...await readBody(c), id: c.req.param("id") }))));
+  app.post("/v2/evals/suggestions/:id/accept", tenantRoute("agent:run", async (c, auth) =>
+    c.json(await handleSuggestions(c.env, auth, "accept", { ...await readBody(c), id: c.req.param("id") }))));
+
   app.put("/v2/evals/sets/:slug", tenantRoute("agent:run", async (c, auth) => {
     const { set, created } = await upsertEvalSet(c.env, auth.tenantId, slugParam(c), await readBody(c));
     return c.json(set, created ? 201 : 200);

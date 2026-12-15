@@ -80,8 +80,9 @@ edited; motifs pause offscreen and paint a still frame under reduced motion.
   a failed row's Last run reads "Model error · 2m ago". Model ids on Overview drop their provider
   ("claude-sonnet-4-5"). With nothing run in 60 days and no failure, one empty state stands in for the figures and
   charts.
-- **URLs:** an agent's tabs (`/agents/:id/runs|files|schedules|settings`, none is Chat), a repository's
+- **URLs:** an agent's tabs (`/agents/:id/runs|evals|files|schedules|settings`, none is Chat), a repository's
   (`/repos/:id/files|history`) and Integrations' (`/integrations/channels|webhooks`) are link tabs with their own URLs.
+  Suggested evals opens from Agents at `evals` or from a definition at `evals?definitionSlug=`.
   A run opens as `?run=`, a definition as `definitions?edit=`, a channel as `integrations/channels?channel=<id>`,
   New agent as `agents?new=1`, Add credit as `settings/billing?add=credit`. Every old URL keeps working through
   `redirectFor`; unknown paths are a 404.

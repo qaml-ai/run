@@ -127,6 +127,12 @@ The tenant Hosted MCP server (`https://run.camelai.com/mcp` and `/v2/mcp`) expos
 tests with the same scope checks (`agent:read`, `agent:run`, and `agent:admin` when copying an agent) and code-grader
 `env` redaction (`"***"`) as `/v2/evals`:
 
+- `eval_suggestions` drafts cases from live traffic. Call with `{"action":"generate","agent":"support"}` or
+  substitute `definitionSlug` for `agent`. Scans include declared goal hits and misses. Optionally add a
+  free-text `goal` as a proposed rubric. Use `list` then `get` with `id` to review
+  evidence and untrusted case text. For `edit`, `dismiss` or `accept`, include `id` and `revision`. Edit with a
+  complete `case`. Accept with `slug` and `expectedVersion` (0 creates a set). Reads need `agent:read` and
+  writes also need `agent:run`. No action runs a model or changes an agent.
 - `eval_set_upsert` (`PUT /v2/evals/sets/:slug`, `agent:run`): create or update a versioned eval set.
 - `eval_set_get` (`GET /v2/evals/sets/:slug` or `GET /v2/evals/sets`, `agent:read`): read a set (`version?`, `limit?`, `cursor?`) or omit `slug` to list sets.
 - `eval_run_start` (`POST /v2/evals/runs`, `agent:run`, plus `agent:admin` for `agent` variants): run 1–5 variants with a required `budget: { maxSpendUsd }`.

@@ -1457,6 +1457,12 @@ require `agent:run`.
 
 | Route | Result |
 | --- | --- |
+| `POST /v2/evals/suggestions` | Generate [drafts from recent runs](EVALS.md#suggested-evals-from-traffic) for `agent` or `definitionSlug` with optional `goal`. All suggestion writes require both read and run scopes. |
+| `GET /v2/evals/suggestions` | List drafts. Optional `agent`, `definitionSlug` or `cursor`. |
+| `GET /v2/evals/suggestions/:id` | Inspect evidence, case and revision. |
+| `PUT /v2/evals/suggestions/:id` | Save an edited `case` at `revision`. |
+| `POST /v2/evals/suggestions/:id/dismiss` | Dismiss at `revision`. |
+| `POST /v2/evals/suggestions/:id/accept` | Append at `revision` to `slug` with `expectedVersion` (0 creates). A stale review returns 409. |
 | `PUT /v2/evals/sets/:slug` | Store cases and optional grader defaults. Returns the set (`201` on create, `200` on update). Identical content keeps the version. |
 | `GET /v2/evals/sets` | List current set summaries. |
 | `GET /v2/evals/sets/:slug?version=N` | Read a set. Omit `version` for the latest. |

@@ -55,12 +55,12 @@ export const TABS = {
 } satisfies Record<string, { to: string; label: string }[]>;
 
 /** An agent's page has URL tabs; no tab is Chat. The agent page reads its tab from the path. */
-export const AGENT_TABS = ["runs", "files", "schedules", "settings"] as const;
+export const AGENT_TABS = ["runs", "evals", "files", "schedules", "settings"] as const;
 /** A repository's page has URL tabs; no tab is Files. */
 export const REPO_TABS = ["files", "history"] as const;
 
 export type Page =
-  | "overview" | "start" | "agents" | "agent" | "usage" | "definitions" | "repos" | "repo"
+  | "overview" | "start" | "agents" | "agent" | "evals" | "usage" | "definitions" | "repos" | "repo"
   | "channels" | "webhooks" | "account" | "api-keys" | "models" | "billing" | "team" | "not-found";
 
 export interface Route {
@@ -114,6 +114,8 @@ export function routeFor(path: string): Route {
         return { page: "agent", area: "console", nav: "agents", id, tab, title: "Agents" };
       }
       return NOT_FOUND;
+    case "evals":
+      return one("evals", "agents", "Suggested evals");
     case "usage":
       return one("usage", "usage", "Usage");
     case "api-keys":
@@ -210,7 +212,7 @@ export function documentTitle(path: string, home = false, name?: string) {
   return [tab, name, home ? "Get started" : route.title, "camelRun"].filter(Boolean).join(" · ");
 }
 
-const TAB_TITLES: Record<string, string> = { runs: "Runs", files: "Files", schedules: "Schedules", settings: "Settings", history: "History" };
+const TAB_TITLES: Record<string, string> = { runs: "Runs", evals: "Evals", files: "Files", schedules: "Schedules", settings: "Settings", history: "History" };
 
 export const PageNameContext = createContext<((name?: string) => void) | undefined>(undefined);
 

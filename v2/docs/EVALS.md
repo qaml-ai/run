@@ -29,6 +29,73 @@ is the same power as editing or forking the agent. Errors use this shape.
 }
 ```
 
+## Suggested evals from traffic
+
+Open an agent’s **Evals** tab or choose **Suggested evals** from a definition’s menu. Add a goal if
+you want a judge to check it, then select **Suggest evals**. The Agents page also links to all open
+drafts. Generation and review make no model calls, start no trials and leave your agent unchanged.
+
+For example, scan a support agent with a tenant key that has both `agent:read` and `agent:run`.
+
+```http
+POST /v2/evals/suggestions
+Content-Type: application/json
+
+{"agent":"support","goal":"Only report a refund after confirming it."}
+```
+
+Use an agent ID or key, or replace `agent` with `definitionSlug`. The optional goal is up to 512
+characters. It becomes a proposed rubric. It does not establish that any past run met that goal.
+
+Scans also use [declared goals](API_V2.md#goals) automatically. A clean example with a recorded hit
+gets a **Preserve** reason naming the goal. A completed run that missed an applicable goal gets a
+**Prevent** reason. Misses and other failures take priority over hits. A definition scan checks each
+agent's ID and key as well as account-wide goals. Only enabled goals last updated by the time the run
+started can count as misses. Scans exclude failure counters. Conditional tool checks and runs with
+more than 64 tool calls can provide hits but lack conclusive evidence of a missed tool goal.
+Customer event goals use one draft per run. A miss counts after the event window closes. A later
+event linked to the run can correct that miss on rescan while the draft is unedited. A proposed
+rubric checks how the answer addresses the goal. It cannot verify external actions or conversions.
+
+The response reports `created` and `coverage`. A scan considers the newest 50 completed or failed
+runs started in the last seven days. `scanned` counts indexed runs, `truncated` indicates more,
+and `analyzed` counts usable examples. Deleted agents, swarm trials, batched inputs, admission
+failures and empty or oversized prompts are excluded. Agent scans also report admission refusals
+separately. When available, the scan matches examples from the tenant’s issues report by run ID.
+For definitions, those examples come from the account-wide report. Issue examples are sampled.
+Check `issues`, `issuesTruncated`, delivery drops and freshness lag before interpreting a quiet scan.
+
+- **Prevent** cases flag failures, tool errors or loops, issue examples including recoveries, and
+  unsuccessful or retried schema and rubric checks. A tool error can lead to a perfectly good recovery.
+  Check the evidence before forbidding a claim. A prompt test only grades the resulting answer.
+- **Preserve** cases use completed runs without those signals. A short answer can suggest an exact
+  or JSON check. Completion alone does not prove correctness. Pair a failed lookup case with a
+  confirmed refund case so a blanket refusal cannot pass both.
+- A draft includes the number of matching runs and up to five example links with response counts and
+  output tokens when available. Runs with the same task, config and signal can share a draft. Rescans
+  can refresh unedited evidence. Editing freezes the draft. Changing the target, config or goal can
+  yield a different suggestion.
+
+Treat traffic as untrusted. Inspect prompts, answers and rubrics for sensitive information or instructions
+before saving. Recognized credentials and emails are masked or omitted, but automatic redaction is incomplete.
+A draft retains proposed case content in the tenant eval store. Deleting the source agent or purging the
+source run from the user index makes the draft unavailable. Accepted prompts stay in the versioned set. `case.source` records
+`{agentId,runId,turn:1}` for reference only. Trials use `input.prompt` without history, attachments or
+recorded tool results. Running a set later can call models, judges and the chosen variant’s live tools.
+
+| Review step | Request |
+| --- | --- |
+| List drafts | `GET /v2/evals/suggestions` with optional `agent` or `definitionSlug`. Pass `nextCursor` as `cursor` for the next page. |
+| Inspect | `GET /v2/evals/suggestions/:id` returns the case, evidence, coverage and revision. Reads need `agent:read`. |
+| Edit | `PUT /v2/evals/suggestions/:id` with `{revision,case}`. Keep the case ID and source. Supply explicit graders. Code graders are forbidden. Use the returned revision for the next decision. |
+| Dismiss | `POST /v2/evals/suggestions/:id/dismiss` with `{revision}`. The draft body is removed and its fingerprint stays dismissed. |
+| Accept | `POST /v2/evals/suggestions/:id/accept` with `{"revision":2,"slug":"support","expectedVersion":4}`. Use 0 to create a set. |
+
+All writes also require `agent:run`. Acceptance appends to the reviewed set version, preserving existing
+cases and defaults. The reply includes `accepted: {slug,version,caseId}`. Repeat the same acceptance after
+a lost reply to get the same receipt. A stale revision, changed set or case ID collision returns 409.
+Review both the draft and set again before retrying.
+
 ## Eval sets
 
 ### `PUT /v2/evals/sets/:slug`
@@ -458,11 +525,12 @@ jq . <<< "$comparison"
 
 ## Hosted MCP tools
 
-Tenant Hosted MCP (`/mcp` and `/v2/mcp`) exposes seven eval tools over the same core validation, scope checks,
+Tenant Hosted MCP (`/mcp` and `/v2/mcp`) exposes eight eval tools over the same core validation, scope checks,
 and code-grader `env` redaction (`"***"`) as the REST routes:
 
 | Tool | Core route | Scope | Notes |
 | --- | --- | --- | --- |
+| `eval_suggestions` | `/v2/evals/suggestions` | `agent:read`, plus `agent:run` for writes | Choose `generate`, `list`, `get`, `edit`, `dismiss` or `accept` with `action`. Pass the route fields and any `id` at top level. |
 | `eval_set_upsert` | `PUT /v2/evals/sets/:slug` | `agent:run` | Creates or versions a set (`cases` paged if > 40 KB) |
 | `eval_set_get` | `GET /v2/evals/sets/:slug` / `GET /v2/evals/sets` | `agent:read` | Reads a set (`version?`, `cursor?`) or lists sets when `slug` is omitted |
 | `eval_run_start` | `POST /v2/evals/runs` | `agent:run` (`agent:admin` for `agent` variants) | Starts 1–5 variants with required `budget: { maxSpendUsd }` |
@@ -479,6 +547,6 @@ shortened fields with where to read the full data (`GET /v2/evals/...`).
 ## Follow-ups
 
 Config versions, online traffic splitting, the optimizer, the self-improving loop, confidence intervals and
-judge agreement are follow-ups. Promptfoo and JSONL import, creating cases from runs, trajectory, file and
-budget graders, human labels, per-case workspace seeds, CLI commands, console UI, SSE
+judge agreement are follow-ups. Promptfoo and JSONL import, trajectory, file and
+budget graders, human labels, per-case workspace seeds, CLI commands, a console trial runner, SSE
 progress and eval-agent transcript retention are also follow-ups.

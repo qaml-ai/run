@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { AlertTriangle, Copy, FileCode, Loader2, Pencil, Plus, Trash2, X } from "lucide-react";
+import { AlertTriangle, Copy, FileCode, ListChecks, Loader2, Pencil, Plus, Trash2, X } from "lucide-react";
 import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
   AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
@@ -31,7 +31,7 @@ import {
 } from "@/lib/api";
 import { revealSoon } from "@/lib/focus";
 import { plural } from "@/lib/format";
-import { useSearch } from "@/lib/router";
+import { navigate, useSearch } from "@/lib/router";
 import { useAccountDefault } from "@/lib/default-model";
 import { DEFAULT_TOOLS } from "@/lib/tools";
 import { cn, isHttpUrl, sameItems } from "@/lib/utils";
@@ -855,6 +855,7 @@ export function DefinitionsPage() {
                         label={`Actions for ${definition.slug}`}
                         items={[
                           { label: "Edit", icon: <Pencil />, onSelect: open },
+                          { label: "Suggested evals", icon: <ListChecks />, onSelect: () => navigate(`evals?definitionSlug=${encodeURIComponent(definition.slug)}`) },
                           { label: "Duplicate", icon: <Copy />, onSelect: () => setEditing({ mode: "copy", definition }) },
                           { label: "Delete definition", icon: <Trash2 />, destructive: true, onSelect: () => setDeleting(definition) },
                         ]}
