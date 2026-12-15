@@ -17,7 +17,7 @@ on the runtime Worker.
 | --- | --- |
 | `SCAN_LOGIN_USER` | The dedicated `tnt_scan_<32 lowercase hex>` tenant ID. |
 | `SCAN_LOGIN_ADMIN_TOKEN` | A fresh, high-entropy bearer secret for the scan admin MCP. Set the same secret on ingress. |
-| `CONSOLE_SESSION_SECRET` | The existing console session secret from ingress. Put the same value in the runtime Worker secret store. |
+| `CONSOLE_SESSION_SECRET` | The existing console session secret from ingress. Use the same value on the API and tenant Workers. |
 | `SCAN_LOGIN_IPS` | Comma-separated exact scanner egress addresses. IPv4 `/32` and IPv6 `/128` are accepted. For the current scanner use `50.112.220.127` after confirming the engagement's egress IP. |
 | `SCAN_LOGIN_SECRET` | A fresh random secret of at least 32 bytes. Set the same secret on the dedicated scan edge Worker. |
 
@@ -80,9 +80,8 @@ the keyed token hash.
    The tenant data and redemption audit remain stored. Remove
    `SCAN_LOGIN_USER`, `SCAN_LOGIN_IPS`, `SCAN_LOGIN_SECRET` and
    `SCAN_LOGIN_ADMIN_TOKEN` from their scan deployments. Remove the dedicated
-   edge route if it is no longer needed. Remove the runtime copy of
-   `CONSOLE_SESSION_SECRET` if it was added for this door. Regular sign-in
-   uses the ingress copy.
+   edge route if it is no longer needed. Keep `CONSOLE_SESSION_SECRET` on ingress,
+   API and tenant. Production requires it on all three Workers.
 
 ## Edge and storage
 
