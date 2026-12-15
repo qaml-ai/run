@@ -874,6 +874,15 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
         const result = await query('{"sessionId":"abc","ok":true}');
         const lookup = await tools.crm__lookup({id: result.sessionId});
         const values = await Promise.all(["[1,\\n2]", "0", "false", "null", "plain text", '"false"'].map(query));
+        const parsed = JSON.parse(await tools.camel__connections_query({connection: '{"sessionId":"abc","ok":true}'}));
+        if (JSON.stringify(parsed) !== JSON.stringify(result)) throw Error("legacy JSON.parse changed the result");
+        for (const [value, expected] of [[result, {sessionId:"abc", ok:true}], [lookup, {record:{id:"abc"}, status:"active"}], [values[0], [1,2]]]) {
+          const json = JSON.stringify(expected);
+          if (JSON.stringify(value) !== json || JSON.stringify({...value}) !== JSON.stringify({...expected}) ||
+              JSON.stringify(Object.keys(value)) !== JSON.stringify(Object.keys(expected))) throw Error("changed data");
+          if (Object.getOwnPropertyDescriptor(value, "toString")?.enumerable !== false ||
+              String(value) !== json || \`\${value}\` !== json || JSON.stringify(JSON.parse(value)) !== json) throw Error("string coercion");
+        }
         const denied = p => p.then(() => false, e => String(e).includes("denied"));
         if (!await denied(query("denied"))) throw Error("expected signed MCP rejection");
         if (!await denied(tools.crm__lookup({id: "denied"}))) throw Error("expected Streamable HTTP rejection");
@@ -899,6 +908,7 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
         const id = "x".repeat(60_000);
         const result = await tools.mcp.crm__lookup({id});
         const {record, status} = result;
+        if (JSON.parse(result).record.id !== id || String(result) !== JSON.stringify(result)) throw Error("lost full JSON");
         console.log("received " + record.id.length + " characters");
         await tools.web_fetch({url: "https://example.org/403", maxChars: 100});
         return "lookup=" + status + "|" + (record.id === id) + "|" + typeof result;
