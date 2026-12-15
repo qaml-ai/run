@@ -1072,6 +1072,12 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
 
     const grepRes = await camel.repos.grep(repo.repoId, { pattern: "camel_v2" });
     assert.ok(grepRes.matches.some((m) => m.path === "src/app.txt"));
+    const folded = await camel.repos.grep(repo.repoId, { pattern: "(?i)CAMEL_V2" });
+    assert.deepEqual(folded.matches, grepRes.matches);
+    assert.equal(folded.warning, undefined);
+    const literal = await camel.repos.grep(repo.repoId, { pattern: "camel_v2(" });
+    assert.deepEqual(literal.matches, []);
+    assert.match(literal.warning!, /searched literally/);
 
     const hist = await camel.repos.history(repo.repoId, { limit: 10 });
     assert.ok(hist.commits.length >= 4, `expected >= 4 commits, got ${hist.commits.length}`);

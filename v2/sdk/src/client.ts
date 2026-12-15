@@ -420,7 +420,7 @@ export class CamelRun {
       const res = await this.requestJson<unknown>("GET", `/v2/repos/${encodeURIComponent(repoId)}/ls${q}`);
       return Array.isArray(res) ? { commit: "", entries: res as RepoEntry[] } : (res as { commit: string; entries: RepoEntry[] });
     },
-    grep: (repoId: string, input: { pattern: string; at?: string; pathPrefix?: string; maxMatches?: number }): Promise<{ commit: string; matches: RepoGrepMatch[] }> =>
+    grep: (repoId: string, input: { pattern: string; at?: string; pathPrefix?: string; maxMatches?: number }): Promise<{ commit: string; matches: RepoGrepMatch[]; warning?: string }> =>
       this.requestJson("POST", `/v2/repos/${encodeURIComponent(repoId)}/grep`, input),
     history: async (repoId: string, options?: { ref?: string; limit?: number }): Promise<{ commits: RepoCommit[] }> => {
       const res = await this.requestJson<unknown>("GET", `/v2/repos/${encodeURIComponent(repoId)}/history${buildQuery(options ?? {})}`);

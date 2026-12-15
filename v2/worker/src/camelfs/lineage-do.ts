@@ -79,6 +79,7 @@ import {
 import {
   base64ToBytes,
   buildReadResponse,
+  compileGrepPattern,
   READ_MANY_MAX_PATHS,
   bytesToBase64,
   isBinary,
@@ -93,6 +94,7 @@ import {
   getObject,
   getTree,
   grepTextLines,
+  grepWithDaemon,
   hashObject,
   normalizeRelPath,
   objectKey,
@@ -3382,12 +3384,6 @@ export class CamelfsLineageDO extends DurableObject<Env> {
   }): Promise<CamelFsGrepResponse> {
     this.requireLineage();
     if (!req.pattern) throw new ApiError(400, "invalid_request", "pattern is required");
-    let re: RegExp;
-    try {
-      re = new RegExp(req.pattern);
-    } catch (err) {
-      throw new ApiError(400, "invalid_request", `invalid regex pattern: ${String(err)}`);
-    }
     const prefix = normalizeRelPath(req.pathPrefix ?? "", true);
     const dirOnly = Boolean(req.pathPrefix?.trim().endsWith("/")) && prefix !== "";
     const maxMatches = req.maxMatches && req.maxMatches > 0 ? req.maxMatches : 100;
@@ -3396,16 +3392,18 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     if (refName) {
       const vm = this.getRunningVmByRef(refName);
       if (vm) {
-        const live = await this.vmDaemon<{ matches: GrepMatch[] }>(vm.vm_id, "/grep_files", {
+        const search = (pattern: string) => this.vmDaemon<{ matches: GrepMatch[] }>(vm.vm_id, "/grep_files", {
           vmId: vm.vm_id,
-          pattern: req.pattern,
+          pattern,
           path: req.pathPrefix ?? "",
           maxMatches,
-        }).catch((err) => (isVmLostError(err) ? null : Promise.reject(err)));
-        if (live) return { commit: vm.head_commit, matches: live.matches ?? [] };
+        });
+        const live = await grepWithDaemon(req.pattern, search).catch((err) => (isVmLostError(err) ? null : Promise.reject(err)));
+        if (live) return { commit: vm.head_commit, matches: live.matches ?? [], ...(live.warning && { warning: live.warning }) };
       }
     }
 
+    const { re, warning } = compileGrepPattern(req.pattern);
     const { hash: commitHash, commit } = await this.resolveCommit(req.at);
     const entries = await this.getTreeFast(commit.tree);
     const targets = entries.filter((ent) => {
@@ -3426,7 +3424,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         }
       }
     }
-    return { commit: commitHash, matches };
+    return { commit: commitHash, matches, ...(warning && { warning }) };
   }
 
   async history(params: { ref?: string; limit?: number }): Promise<{ commits: CamelFsCommitInfo[] }> {

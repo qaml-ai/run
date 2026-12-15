@@ -1,3 +1,7 @@
+import { codecSource } from "./codecs.ts";
+import { aliasSource } from "./tool-aliases.ts";
+import { urlSource } from "./url.ts";
+
 // Pi's QuickJS RPC is JSON only. Keep each base64 message small enough that the encoded
 // string, JSON copies and a 15 MiB destination can coexist on the 32 MiB VM heap.
 export const VM_HEAP = 32 * 1024 * 1024;
@@ -49,7 +53,7 @@ const responseSource = `
   }
   async function fetch(url, init) {
     if (init !== undefined) throw new TypeError("Only fetch(url) is supported")
-    const meta = await __get(url)
+    const meta = await __get(url instanceof URL ? url.href : url)
     let response
     try {
       const bytes = new Uint8Array(meta.size)
@@ -67,12 +71,7 @@ const responseSource = `
 
 // Pi freezes the tool and fs namespaces. Adapt script arguments before Pi serializes
 // them, retaining the original tool for text writes and object-form reads.
-export function scriptWithBytes(code: string, web: boolean, files: boolean) {
-  if (!files) return web ? responseSource + code : code;
-  return (web ? responseSource : "") + `
-return (async (tools, fs) => {
-${code}
-})(...(() => {
+const fileSource = `(() => {
   const binary = value => value instanceof Uint8Array || value instanceof ArrayBuffer
   const writeFile = async (path, value) => {
     if (!binary(value)) return fs.writeFile(path, value)
@@ -84,14 +83,27 @@ ${code}
     }
     return fs.writeFile(path, {id, base64: bytes.toBase64()})
   }
-  const adapted = {...tools}
   if ("write" in tools) adapted.write = async args => {
     if (!binary(args.content)) return tools.write(args)
     await writeFile(args.path, args.content)
     return "Successfully wrote to " + args.path
   }
   if ("read" in tools) adapted.read = args => typeof args === "string" ? fs.readFile(args, "image") : tools.read(args)
-  return [Object.freeze(Object.setPrototypeOf(adapted, tools)), Object.freeze({...fs, writeFile})]
+  return Object.freeze({...fs, writeFile})
+})()`;
+
+// Put setup in the argument expression so user lines keep their codemode.js
+// numbers, including scripts with // @options. Pi's globals stay read-only.
+export function scriptWithBytes(code: string, web: boolean, files: boolean, groups: [string, string[]][] = []) {
+  return `return (async (tools${files ? ", fs" : ""}) => {${code}
+})(...(() => {
+  ${codecSource}
+  ${urlSource}
+  ${web ? responseSource : ""}
+  ${aliasSource}
+  const adapted = Object.assign(Object.create(null), tools)
+  const fileApi = ${files ? fileSource : "undefined"}
+  return [exposeTools(adapted, ${JSON.stringify(groups)}), fileApi]
 })())
 `;
 }

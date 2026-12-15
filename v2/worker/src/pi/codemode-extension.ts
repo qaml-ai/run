@@ -24,6 +24,7 @@ import {
   createCodemodeExtension,
   CodemodeStoreDoc,
   createCodemodeTool,
+  namespacesOf,
   type CodemodeGlobal,
   type CodemodeToolInput,
   type CodemodeToolOptions,
@@ -127,6 +128,23 @@ export function createCamelRunCodemodeSandbox(
   });
 }
 
+const DATE_HINT = 'No Intl in QuickJS. Use await formatDateTime(date, "en-GB", {timeZone: "Europe/Madrid", timeStyle: "short"}) for zoned times.';
+
+// The bridge is asynchronous. Use the host IANA rules and let Pi journal the
+// answer, so a tzdata update during a park cannot change a replayed value.
+export const formatDateTimeGlobal: CodemodeGlobal = {
+  name: "formatDateTime",
+  spread: true,
+  async execute(args) {
+    if (!Array.isArray(args)) throw new TypeError(DATE_HINT);
+    const [value, locales, options] = args;
+    if (typeof value !== "string" && typeof value !== "number") throw new TypeError("Expected a Date, ISO string or epoch milliseconds");
+    const date = new Date(value);
+    if (!Number.isFinite(date.getTime())) throw new RangeError("Invalid date");
+    return new Intl.DateTimeFormat(locales, options).format(date);
+  },
+};
+
 const EXTRACT_DOC = 'Clairic extracts typed values from text, images or PDFs (platform credits): await camelrun.extract({state, fields: {id: {type: "text"}}}).';
 const WORKFLOW_ALIAS = " In workflows, wf.decide is an alias.";
 
@@ -161,11 +179,11 @@ export function createCamelRunCodemodeExtension(
           ...tool,
           description: tool.description +
             "\nStore at most 262,144 characters of JSON per value, store only extracted data. Changes commit only if the script succeeds." +
-            " No Node, raw network or timers. See enabled fetch and file helpers in the system prompt.",
+            " No Node, raw network or timers. See enabled fetch and file helpers in the system prompt. " + DATE_HINT,
           execute: (args, api, context) =>
             executeParkableCodemode(args as CodemodeToolInput, api, context, {
               sandbox,
-              baseToolOptions: { ...baseToolOptions, globals: getGlobals() },
+              baseToolOptions: { ...baseToolOptions, globals: [...getGlobals(), formatDateTimeGlobal] },
               shouldPark,
               maxActiveMs,
               barrierPollMs,
@@ -248,6 +266,7 @@ export function rewriteCodemodeFailureOutput(
   const text = output.map(b => b.type === "text" ? b.text : "").join("\n");
   const note = "Note: Any store() changes made during this failed script were discarded.";
   let suffix = text.includes(note) ? "" : "\n" + note;
+  if (/Intl.*not defined/.test(text)) suffix += "\n" + DATE_HINT;
   if (code && /\bundefined\b/i.test(text) && !text.includes("Missing store() key(s):")) {
     const missing = new Set<string>();
     for (const match of code.matchAll(/\bload\s*\(\s*(?:"([^"\\]+)"|'([^'\\]+)')\s*\)/g)) {
@@ -471,10 +490,20 @@ async function executeParkableCodemode(
       });
   };
 
+  // Pi snapshots the tools on first execution but omits their discovery
+  // namespaces. Keep the same grouping across restarts and approval parks.
+  let namespaces: Map<string, string> | undefined;
   const instrumentedSandbox = {
     start(code: string, runOptions: CodemodeRunOptions): CodemodeRun {
       const names = new Set(runOptions.globals?.map(g => g.name));
-      const script = scriptWithBytes(code, names.has("__get"), names.has("__part"));
+      const groups = new Map<string, string[]>();
+      for (const tool of runOptions.tools ?? []) {
+        const namespace = namespaces?.get(tool.name);
+        if (!namespace) continue;
+        if (!groups.has(namespace)) groups.set(namespace, []);
+        groups.get(namespace)!.push(tool.jsName ?? tool.name);
+      }
+      const script = scriptWithBytes(code, names.has("__get"), names.has("__part"), [...groups]);
       const innerRun = opts.sandbox.start(script, {
         ...runOptions,
         onCall(call) {
@@ -512,6 +541,19 @@ async function executeParkableCodemode(
 
   const wrappedApi: ToolExecutionApi = {
     ...api,
+    async agent(ctx) {
+      const agent = await api.agent(ctx);
+      if (!namespaces) {
+        const declared = namespacesOf(agent.extensions);
+        const pairs: [string, string][] = [];
+        for (const { name } of agent.callable) {
+          const namespace = declared.get(name)?.name;
+          if (namespace) pairs.push([name, namespace]);
+        }
+        namespaces = new Map(await api.memo("codemode.namespaces", pairs, ctx));
+      }
+      return agent;
+    },
     commit(change, commitContext, commitOptions) {
       inFlightCommits++;
       stateVersion++;
