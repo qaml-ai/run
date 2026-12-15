@@ -803,6 +803,7 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
             tools.ALL_TOOLS !== ALL_TOOLS) throw Error("deferred MCP aliases missing");
         const byName = await tools.api("crm.lookup");
         const byPrefix = await api("mcp__crm__lookup");
+        if (await tools.mcp("lookup") !== byName) throw Error("MCP discovery returned a different signature");
         const group = await api("mcp");
         const search = await api({query: "lookup", namespace: "mcp"});
         const typed = await api("get_swarm_result");
@@ -897,6 +898,13 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
     const before = modelBodies.length;
     scriptedReplies.push(
       [{ type: "tool_use", name: "codemode", input: { code: `
+        const fmt = new Intl.DateTimeFormat("en-GB", {
+          timeZone: "Europe/Madrid", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", hourCycle: "h23"
+        })
+        const date = new Date("2026-07-01T12:00Z")
+        return [fmt.format(date), fmt.formatToParts(date)]
+      ` } }],
+      [{ type: "tool_use", name: "codemode", input: { code: `
         const madrid = await formatDateTime(new Date("2026-07-01T12:00Z"), "en-GB", {timeZone:"Europe/Madrid", timeStyle:"short"})
         if (tools.coding.write !== tools.write) throw Error("file wrapper missing")
         await tools.coding.write({path:"example.ts", content:new TextEncoder().encode("ctx.agent()")})
@@ -906,7 +914,10 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
       [{ type: "text", text: "Done" }],
     );
     assert.equal((await agent.run("Search a file")).status, "completed");
-    const message = JSON.stringify(modelBodies[before + 1]!.messages?.at(-1));
+    const failure = JSON.stringify(modelBodies[before + 1]!.messages?.at(-1));
+    assert.match(failure, /Intl.*not defined/);
+    assert.match(failure, /await formatDateTime/);
+    const message = JSON.stringify(modelBodies[before + 2]!.messages?.at(-1));
     assert.match(message, /14:00\|ctx\.agent\(\)\|pattern is not a valid regex.*searched literally/);
   });
 

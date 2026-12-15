@@ -45,6 +45,11 @@ export declare namespace camelrun {
  * Routing is automatic. Network and domain limits apply to input URLs, redirects and returned links.
  */
 export declare namespace tools {
+  /** Describe an MCP tool by its full name or an unambiguous short name. */
+  function mcp(name: string): Promise<string>;
+  /** Run the tool. Pass {} for a tool without parameters. */
+  function mcp(name: string, args: Record<string, unknown>): Promise<unknown>;
+
   type WebParameters = typeof import("./web/codemode.ts").webParameters;
   type WebInput<K extends keyof WebParameters> = import("@earendil-works/pi-schema").Static<WebParameters[K]>;
   type Scraper = import("../types.ts").WebProvider;

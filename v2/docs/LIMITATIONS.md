@@ -60,3 +60,4 @@ ledger remains in `docs/design/camel-fs-v0-limitations.md`.
 | V2-L56 | 2026-12-15 | Empty tool arguments could mask a child definition's model and instructions or request a collection destination without any files. | Drop empty options before validating delegate and spawn calls. |
 | V2-L57 | 2026-12-15 | The tool loop guard stopped a scan while identical polls reported increasing progress. | Match each call’s output and error state in both identical and alternating rounds. |
 | V2-L58 | 2026-12-15 | The default 600-second deadline stops a model still writing a tool call. A single stream can outlast its concurrency lease. | Keep explicit deadlines, bound idle and output-free streams, and renew active leases. |
+| V2-L59 | 2026-12-15 | Codemode failed with “not a function” when a script called `tools.mcp("bot__list_bots")`. | Resolve the same members as property access. Describe a tool by name and run it when given arguments. |
