@@ -837,7 +837,7 @@ with `model_error` and is never executed. Stateless runs fail on the first empty
     can change the workspace, it is never checkpointed and no command produces a commit. `readOnlyPaths` (at most
     16, workspace-relative, e.g. `["ref", "vendor/lib"]`): only those subtrees are read-only, the rest is
     writable and committed as usual; a missing path is an empty read-only directory. Writes fail in `bash` with
-    `EROFS` (`Read-only file system`) and from the file tools (`write`, `edit`, `delete_file`, `render_image`,
+    `EROFS` (`Read-only file system`) and from the file tools (`write`, `edit`, `apply_patch`, `delete_file`, `render_image`,
     screenshots; `repo_restore` and `repo_checkpoint` under any read-only policy) with `workspace_read_only`.
     `/tmp` stays writable and container-local, and with `readOnly` `$HOME` is a scratch directory beside the
     workspace; neither is ever persisted. Package managers' download caches (`$XDG_CACHE_HOME`, which pip, uv and Go
@@ -1056,11 +1056,16 @@ with `model_error` and is never executed. Stateless runs fail on the first empty
     Web Search needs the `AI` binding, or `WEB_SEARCH_DEFAULT_PROVIDER` is not a provider). Cloudflare Web Search
     runs through the account's `default` AI Gateway unless `CF_AI_GATEWAY_ID` names another. The `cloudflare-*`
     providers are billed to the platform for every agent, key-scoped ones included (they have no tenant key).
-  - `builtinTools: string[] | null` (up to 256) narrows the tools the `builtins` suites add: a builtin tool not in the
-    list is not registered (the model does not see it; direct and workflow calls cannot reach it). Custom, MCP and
+  - `builtinTools: string[] | null` (up to 256) narrows the tools the `builtins` suites add. Workflows use the exact
+    list. Models and codemode use the same list with the `edit` mapping below. Custom, MCP and
     skill tools are not affected. `null` clears it. It selects tools; it is not a sandbox (`bash` can still write).
     When codemode is active, this list also governs `camelrun.decide` (including `wf.decide`) and `camelrun.extract`.
     Include each full helper name you want. Both are enabled by default. There is no per-run override.
+    The `files` suite offers `apply_patch` in place of `edit` to GPT-5 and newer on OpenAI and Azure Responses.
+    Listing `edit` enables patches to existing files. Adds also require `write`, deletes require `delete_file`,
+    and moves require both. Listing `apply_patch` explicitly enables every patch operation.
+    The tool accepts V4A patch text. Stored calls and codemode use `{ patch: string }`. Existing `edit` calls
+    remain executable when switching models.
   - MCP tools are deferred by default: a server's tools are not in the model request up front, and the model finds
     them with `tool_search` (each found tool then joins the request). Any deferred tool turns `tool_search` on, with
     or without `builtins: ["tool_search"]`, so **every agent with an `mcpServers` entry gets the `tool_search` tool**.
@@ -1103,6 +1108,7 @@ with `model_error` and is never executed. Stateless runs fail on the first empty
     asks for every `docs` tool but `search`, including tools the server adds later). An exact entry always asks, even
     when the same name is exempted. It is the same `beforeTool` gate as a custom tool's `requiresApproval`, with
     its deadline memoized at the first gate. `GET /v2/agents/:idOrKey` returns it.
+    A rule that gates `write`, `edit` or `delete_file` also gates the entire `apply_patch` call.
   - A custom tool with `client: true` and no `url` is run by the caller. When no WebSocket client registered it, the
     call parks on a pending `question` input whose `prompt` is `{ clientTool: true, tool, args }`. The run reads
     `input_required` and releases its concurrency slot. Answer with `POST /v2/agents/:idOrKey/inputs/:inputId`

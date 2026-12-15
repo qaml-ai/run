@@ -18,6 +18,7 @@ export const DIRECT_MODEL_TOOL_NAMES: ReadonlySet<string> = new Set([
   "read",
   "write",
   "edit",
+  "apply_patch",
   "bash",
   "web_search",
   "memory_read",
@@ -72,6 +73,7 @@ export const FILES_TOOL_NAMES = new Set([
   "read",
   "write",
   "edit",
+  "apply_patch",
   "list_files",
   "grep_files",
   "delete_file",
@@ -92,18 +94,24 @@ export function filterEnabledToolEntries<
 >(
   registeredTools: readonly T[],
   cfg: Pick<AgentConfig, "builtins" | "tools" | "skills" | "mcpServers" | "builtinTools"> & Partial<Pick<AgentConfig, "channel" | "history" | "memoryStores" | "historyStores">>,
+  model?: { applyPatch: boolean },
 ): T[] {
   const builtins = new Set(cfg.builtins ?? []);
   const customNames = new Set((cfg.tools ?? []).map((t) => t.name));
   const hasSkills = builtins.has("skills") || (cfg.skills?.length ?? 0) > 0;
   const hasMcp = (cfg.mcpServers?.length ?? 0) > 0;
 
-  // `builtinTools` narrows what the builtin suites add, so a tool left out is never registered.
+  // Workflows use the literal allowlist. On Responses, patch is also an interface to edit.
+  // The execution env checks each operation against the original list before applying it.
   const onlyBuiltins = cfg.builtinTools ? new Set(cfg.builtinTools) : null;
   const builtin = (name: string) => !onlyBuiltins || onlyBuiltins.has(name);
   const baseEnabled = registeredTools.filter(
-    ({ extension, tool: { name } }) =>
-      name !== "codemode" &&
+    ({ extension, tool: { name } }) => {
+      if (name === "apply_patch" && extension.name === "coding-tools") {
+        return !customNames.has(name) && builtins.has("files") &&
+          (model ? model.applyPatch && (builtin(name) || builtin("edit")) : builtin(name));
+      }
+      return name !== "codemode" &&
       name !== TOOL_SEARCH_TOOL_NAME &&
       (customNames.has(name) ||
         (extension.name === "camelrun-mcp" && hasMcp) ||
@@ -114,7 +122,8 @@ export function filterEnabledToolEntries<
         (extension.name === "camelrun-history" && (cfg.history?.enabled !== false || (cfg.historyStores?.length ?? 0) > 0)) ||
         // Attached memory stores give the agent memory_list/read/write/delete tools.
         (extension.name === "camelrun-memory" && (cfg.memoryStores?.length ?? 0) > 0) ||
-        (builtin(name) && enabledBySuite(extension.name, name, builtins))),
+        (builtin(name) && enabledBySuite(extension.name, name, builtins)));
+    },
   );
   const hasCallableTools = baseEnabled.some(({ tool }) => !tool.callers || tool.callers.includes("tools"));
   const codemodeEntry =

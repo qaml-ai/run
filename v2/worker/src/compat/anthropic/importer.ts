@@ -21,6 +21,7 @@
  */
 import type { StoredMessage } from "../../types.ts";
 import { normalizeSandboxEnvironment } from "../../lib/sandbox-env.ts";
+import { parsePatch } from "../../pi/apply-patch.ts";
 import { fetchBounded, paginate, RemoteHttpError, SAFE_ID, safeId, Scrubber, testOrigin, toBase64 } from "../import-core.ts";
 import { CompatError, invalid } from "./errors.ts";
 import { DOCS, fileNextStep, ReportBuilder, type ImportReport, type ReportItem, type ToolDifference } from "./import-report.ts";
@@ -260,7 +261,7 @@ export function toolDifferences(subject: string, agent: Json, drops: Drop[]): To
           subject,
           kind: "permission",
           status: "honoured",
-          detail: `always_ask honoured for ${asked.join(", ")}${writes ? "; camelRun also asks before delete_file, repo_checkpoint and repo_restore" : ""}`,
+          detail: `always_ask honoured for ${asked.join(", ")}${writes ? ". camelRun also asks before apply_patch, delete_file, repo_checkpoint and repo_restore" : ""}`,
         });
       }
     } else if (t.type === "mcp_toolset") {
@@ -453,14 +454,25 @@ export function parseImportRequest(body: Json): {
   };
 }
 
-/** Paths the transcript shows the agent writing with the toolset's write or edit tool. */
+/** Paths the transcript shows the agent writing. A move writes its destination. */
 export function writtenPaths(events: Json[]): string[] {
   const out = new Set<string>();
-  for (const ev of events) {
-    if (ev.type !== "agent.tool_use" || (ev.name !== "write" && ev.name !== "edit")) continue;
-    const input = (ev.input ?? {}) as Json;
-    const p = input.file_path ?? input.path;
+  const add = (p: unknown) => {
     if (typeof p === "string" && p.length > 0 && p.length <= 1024) out.add(p);
+  };
+  for (const ev of events) {
+    if (ev.type !== "agent.tool_use") continue;
+    const input = (ev.input ?? {}) as Json;
+    if (ev.name === "write" || ev.name === "edit") add(input.file_path ?? input.path);
+    if (ev.name === "apply_patch" && typeof input.patch === "string") {
+      try {
+        for (const file of parsePatch(input.patch)) {
+          if (file.kind !== "delete") add(file.moveTo ?? file.path);
+        }
+      } catch {
+        // A malformed tool call in history wrote nothing. Keep importing the rest of the session.
+      }
+    }
   }
   return [...out];
 }

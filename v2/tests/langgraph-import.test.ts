@@ -321,7 +321,7 @@ describe("POST /v2/import/langgraph", () => {
     has(r.actionRequired, "tool", `${RESEARCH}:critic:lookup_paper`, /subagent custom tool/);
     has(r.actionRequired, "tool", `${RESEARCH}:mcp:local`, /stdio/);
     // interrupt_on -> approvalRequired on the definition: builtins by their camelRun names, other tools by name.
-    assert.deepEqual(cfg.approvalRequired, ["write", "delete_file", "repo_restore", "repo_checkpoint", "send_email"]);
+    assert.deepEqual(cfg.approvalRequired, ["write", "delete_file", "repo_restore", "repo_checkpoint", "send_email", "apply_patch"]);
     assert.ok(!r.actionRequired.some((n: any) => n.kind === "approval"), "interrupt_on is imported, not left to the customer");
     has(r.notImported, "approval", `${RESEARCH}:write_file`, /approve or decline/);
     assert.ok(!r.notImported.some((n: any) => n.id === `${RESEARCH}:send_email` && n.kind === "approval"), "approve/reject decisions map fully");

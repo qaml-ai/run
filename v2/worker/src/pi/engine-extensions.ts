@@ -188,6 +188,7 @@ function executionEnvOptions(t: Engine, opts?: Parameters<typeof buildExecutionE
     getEgressSecrets: () => t.host.getConfig().egressSecrets,
     // Read per call: a config change takes effect at the next command (the VM is replaced, never reused).
     getWorkspaceAccess: () => t.host.getConfig().workspace,
+    getBuiltinTools: () => t.host.getConfig().builtinTools,
     resolveEnvironment: () => t.resolveSandboxEnvironment(ENVIRONMENT_COMMAND_WAIT_MS),
     getInstanceType: () => t.host.getConfig().instanceType,
     getIdleTimeoutS: () => t.host.getConfig().vmIdleTimeoutS,
@@ -1689,8 +1690,8 @@ export async function ensureMcpExtensionReady(t: Engine, cfg: AgentConfig): Prom
   }
 }
 
-export function resolveEnabledTools(t: Engine, cfg: AgentConfig) {
-  return filterEnabledToolEntries(t.registry.snapshot().tools(), { ...cfg, builtins: effectiveBuiltins(cfg.builtins, t.webToolsEnabled ?? []) });
+export function resolveEnabledTools(t: Engine, cfg: AgentConfig, model?: { applyPatch: boolean }) {
+  return filterEnabledToolEntries(t.registry.snapshot().tools(), { ...cfg, builtins: effectiveBuiltins(cfg.builtins, t.webToolsEnabled ?? []) }, model);
 }
 
 export async function resolveDefaultConfig(t: Engine, cfg: AgentConfig, defaultModel?: string): Promise<AgentConfig> {

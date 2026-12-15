@@ -5,7 +5,7 @@
  */
 import { ApiError, type AgentUpsertInput, type BuiltinSuite, type CustomToolSpec, type McpServerSpec, type RunRecord } from "../../types.ts";
 import { REDACTED, redactUrl } from "../../lib/redact.ts";
-import { approvalListMatches } from "../../lib/approval.ts";
+import { approvalListMatches, FILES_WRITE_EXTRAS, importedApprovals } from "../../lib/approval.ts";
 export { REDACTED, redactUrl };
 import { invalid, notSupported } from "./errors.ts";
 import { canonicalDomain, domainEntryProblem, pickUserLocation, userLocationProblem } from "../../lib/web-tool-policy.ts";
@@ -153,9 +153,6 @@ const CAMEL_TO_TOOLSET: Record<string, string> = Object.fromEntries(
 );
 
 type Policy = { type: "always_allow" | "always_ask" };
-
-/** Tools the camelRun `files` suite adds that write, with no Managed Agents counterpart to configure them. */
-const FILES_WRITE_EXTRAS = ["delete_file", "repo_restore", "repo_checkpoint"];
 
 function policy(input: unknown, fallback: Policy): Policy {
   if (input === null || input === undefined) return fallback;
@@ -508,6 +505,8 @@ export function camelConfigFor(agent: Json, opts: { model: ModelRoute; skills?: 
       });
     }
   }
+  // A patch can both edit and create files. Never give an edit-only agent the ability to create or delete.
+  if (builtinTools.has("edit") && builtinTools.has("write")) builtinTools.add("apply_patch");
   const mcpServerNames = ((agent.mcp_servers as Json[]) ?? []).map((s) => s.name as string);
   for (const s of (agent.mcp_servers as Json[]) ?? []) {
     const server = s.name as string;
@@ -564,7 +563,7 @@ export function camelConfigFor(agent: Json, opts: { model: ModelRoute; skills?: 
     builtins: [...builtins],
     // Only the enabled tools exist for the model; a disabled one is not registered (not merely refused).
     builtinTools: [...builtinTools],
-    approvalRequired: [...new Set(approvalRequired)],
+    approvalRequired: importedApprovals(approvalRequired),
     tools,
     mcpServers,
     skills: opts.skills ?? ((agent.skills as Json[]) ?? []).map((s) => s.skill_id as string),

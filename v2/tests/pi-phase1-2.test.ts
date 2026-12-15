@@ -37,6 +37,7 @@ import {
   createCamelFsExecutionEnv,
   type CamelFsClientLike,
 } from "../worker/src/pi/camelfs-env.ts";
+import { applyCodemodeCallers } from "../worker/src/pi/workflow-guards.ts";
 import { createCamelRunCodemodeExtension } from "../worker/src/pi/codemode-extension.ts";
 import {
   createCamelRunBillingExtension,
@@ -77,6 +78,10 @@ class MockCamelFsClient implements CamelFsClientLike {
     }
   }
 
+  async listRefs() {
+    return { refs: [{ name: "refs/heads/main", commit: `commit_${this.commitSeq}`, tree: "tree", updatedAt: 1 }] };
+  }
+
   async read(
     _lineage: string,
     params: { at?: string; path: string },
@@ -98,6 +103,7 @@ class MockCamelFsClient implements CamelFsClientLike {
   }
 
   async write(_lineage: string, req: CamelFsWriteRequest): Promise<CamelFsWriteResponse> {
+    if (req.message === "apply_patch") assert.equal(req.expectedCommit, `commit_${this.commitSeq}`);
     const changed: string[] = [];
     for (const put of req.puts ?? []) {
       const clean = put.path.replace(/^\/+/, "");
@@ -698,6 +704,162 @@ test("Phase 2: pi/models.ts resolves Azure Luna vs Sol endpoints, BYOK overrides
 // =============================================================================
 // 4. Full `pi-durable` Harness Integration Tests
 // =============================================================================
+
+test("apply_patch locks the whole edit, checks workspace policy and reports one repository commit", async t => {
+  const client = new MockCamelFsClient({ a: "old", "locked/x": "private" });
+  const changed: string[][] = [];
+  const commits: string[][] = [];
+  let readOnly = true;
+  let provisioned = false;
+  const env = createCamelFsExecutionEnv({
+    env: makeBaseEnv(), tenantId: "tenant", agentId: "agent", client,
+    ensureRepo: async () => {
+      provisioned = true;
+      return { repoId: "repo", lineage: "lin", branch: "refs/heads/main" };
+    },
+    getWorkspaceAccess: () => ({ readOnly, readOnlyPaths: ["locked"] }),
+    onFilesChanged: files => changed.push(files),
+    onRepoCommit: (repo, commit) => { commits.push([repo, commit]); },
+  });
+  const coding = applyCodemodeCallers(createCamelRunCodingExtension());
+  const call = (name: string, args: object) =>
+    coding.tools!.find(tool => tool.name === name)!.execute(args as never, { env } as never, BACKGROUND_CONTEXT);
+  const patch = (body: string) => call("apply_patch", { patch: `*** Begin Patch\n${body}\n*** End Patch` });
+  await assert.rejects(patch("*** Update File: a\n-mismatch\n+x"), /workspace_read_only/);
+  readOnly = false;
+  for (const path of ["../out", "/workspace/../out", "a\\..\\out", "/tmp/out", "/etc/out", " /etc/out", "./.skills/x", "/bot/.skills/x"]) {
+    await assert.rejects(patch(`*** Update File: a\n*** Move to: ${path}\n old`), /Invalid patch path/);
+  }
+  for (const body of ["*** Add File: locked/b\n+b", "*** Delete File: locked/x", "*** Update File: a\n*** Move to: /bot/locked/y\n old"]) {
+    await assert.rejects(patch("*** Add File: allowed\n+x\n" + body), /workspace_read_only/);
+  }
+  assert.equal(provisioned, false);
+  assert.equal(client.commits.length, 0);
+  assert.deepEqual(changed, []);
+
+  const reading = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const read = client.read.bind(client);
+  t.mock.method(client, "read", async (...args: Parameters<typeof read>) => {
+    if (args[1].path === "a" && args[1].at === "commit_0") {
+      reading.resolve();
+      await release.promise;
+    }
+    return read(...args);
+  });
+  const first = patch("*** Update File: ./a\n-old\n+new\n*** Add File: b\n+b");
+  await reading.promise;
+  const edit = call("edit", { path: "/bot/a", edits: [{ oldText: "new", newText: "last" }] });
+  release.resolve();
+  await Promise.all([first, edit]);
+  assert.equal(client.files.get("a"), "last\n");
+  assert.deepEqual(changed, [["a", "b"], ["a"]]);
+  assert.deepEqual(commits, [["repo", "commit_1"], ["repo", "commit_2"]]);
+});
+
+test("apply_patch reports Codex verification errors and overwrites Add and Move targets", async () => {
+  const client = new MockCamelFsClient({ "dir/x": "keep", a: "before", b: "replace", c: "replace" });
+  const env = createCamelFsExecutionEnv({
+    env: makeBaseEnv(), tenantId: "tenant", agentId: "agent", client,
+    ensureRepo: async () => ({ repoId: "repo", lineage: "lin", branch: "refs/heads/main" }),
+  });
+  const patch = (body: string) => env.applyPatch(`*** Begin Patch\n${body}\n*** End Patch`, BACKGROUND_CONTEXT);
+  for (const [body, message] of [
+    ["*** Update File: a", "invalid hunk at line 2, Update file hunk for path 'a' is empty"],
+    ["*** Update File: missing\n+x", "Failed to read file to update /workspace/missing: No such file or directory (os error 2)"],
+    ["*** Delete File: dir", "Failed to read /workspace/dir: Is a directory (os error 21)"],
+    ["*** Update File: a\n@@ unknown\n+x", "Failed to find context 'unknown' in /workspace/a"],
+    ["*** Add File: b\n+bad\n*** Update File: a\n-missing", "Failed to find expected lines in /workspace/a:\nmissing"],
+  ]) await assert.rejects(patch(body), { message: "apply_patch verification failed: " + message });
+  await assert.rejects(patch("*** Environment ID: other\n*** Delete File: a"), { message: "unknown turn environment id `other`" });
+  await assert.rejects(patch("*** Add File: dir\n+x"), { message: "Failed to write file /workspace/dir" });
+  assert.equal(client.commits.length, 0);
+  assert.equal(client.files.get("b"), "replace");
+  const result = await patch("*** Update File: a\n*** Move to: b\n-before\n+after\n*** Add File: c\n+new");
+  assert.equal(result, "Success. Updated the following files:\nA c\nM b\n");
+  assert.deepEqual(Object.fromEntries(client.files), { "dir/x": "keep", b: "after\n", c: "new\n" });
+  assert.equal(client.commits.length, 1);
+});
+
+test("apply_patch reads UTF-8 with a BOM or NUL and refuses lossy camelFS reads", async t => {
+  const client = new MockCamelFsClient({ a: "\uFEFFold", b: "old\0", bad: "x", lossy: "x" });
+  const read = client.read.bind(client);
+  t.mock.method(client, "read", async (...args: Parameters<typeof read>) => {
+    const file = await read(...args);
+    switch (file.path) {
+      case "a": return { ...file, content: "old", base64: null };
+      case "b": return { ...file, binary: true, content: null };
+      case "bad": return { ...file, binary: true, content: null, base64: "/w==" };
+      default: return { ...file, content: "\uFFFD", base64: null };
+    }
+  });
+  const env = createCamelFsExecutionEnv({
+    env: makeBaseEnv(), tenantId: "tenant", agentId: "agent", client,
+    ensureRepo: async () => ({ repoId: "repo", lineage: "lin", branch: "refs/heads/main" }),
+  });
+  const patch = (body: string) => env.applyPatch(`*** Begin Patch\n${body}\n*** End Patch`, BACKGROUND_CONTEXT);
+  await assert.rejects(patch("*** Delete File: bad"), /Failed to read \/workspace\/bad: invalid UTF-8/);
+  await assert.rejects(patch("*** Update File: lossy\n+x"), /different UTF-8 byte count/);
+  assert.equal(client.commits.length, 0);
+  await patch("*** Update File: a\n \uFEFFold\n+new\n*** Update File: b\n old\0\n+new");
+  assert.equal(client.files.get("a"), "\uFEFFold\nnew\n");
+  assert.equal(client.files.get("b"), "old\0\nnew\n");
+});
+
+test("an inherited patch can only perform operations granted by the original builtinTools", async () => {
+  const client = new MockCamelFsClient({ a: "old" });
+  const builtinTools = ["edit"];
+  const env = createCamelFsExecutionEnv({
+    env: makeBaseEnv(), tenantId: "tenant", agentId: "agent", client,
+    ensureRepo: async () => ({ repoId: "repo", lineage: "lin", branch: "refs/heads/main" }),
+    getBuiltinTools: () => builtinTools,
+  });
+  const patch = (body: string) => env.applyPatch(`*** Begin Patch\n${body}\n*** End Patch`, BACKGROUND_CONTEXT);
+  await patch("*** Update File: a\n-old\n+updated");
+  await assert.rejects(patch("*** Add File: b\n+b"), /write is disabled/);
+  await assert.rejects(patch("*** Delete File: a"), /delete_file is disabled/);
+  const move = "*** Update File: a\n*** Move to: b\n updated";
+  await assert.rejects(patch(move), /write is disabled/);
+  builtinTools.push("write");
+  await assert.rejects(patch(move), /delete_file is disabled/);
+  assert.equal(client.commits.length, 1);
+  assert.equal(client.files.get("a"), "updated\n");
+  builtinTools.push("delete_file");
+  await patch(move);
+  assert.equal(client.files.get("b"), "updated\n");
+  builtinTools.splice(0, builtinTools.length, "apply_patch");
+  await patch("*** Delete File: b");
+  assert.equal(client.files.has("b"), false);
+});
+
+test("codemode executes tools.apply_patch with a single patch string", async t => {
+  const env = makeBaseEnv();
+  const client = new MockCamelFsClient();
+  const models = await buildPiModels({ env, tenantId: "tenant", credentialLookup: async () => null });
+  const registry = createRegistry();
+  registry.install(applyCodemodeCallers(createCamelRunCodingExtension()));
+  const wasm = await loadQuickJSWasm();
+  registry.install(createCamelRunCodemodeExtension({
+    remote: () => ({
+      async execute(request, exchange) { await serveCodemodeRemote(request, exchange, { wasm }); },
+    }),
+    models: false,
+  }));
+  const harness = await Harness.open(new MemoryStorage(), {
+    models, registry,
+    env: () => createCamelFsExecutionEnv({
+      env, tenantId: "tenant", agentId: "agent", client,
+      ensureRepo: async () => ({ repoId: "repo", lineage: "lin", branch: "refs/heads/main" }),
+    }),
+  }, BACKGROUND_CONTEXT);
+  t.after(() => harness.close(BACKGROUND_CONTEXT));
+  const root = await harness.root(BACKGROUND_CONTEXT, { agent: { model: { provider: "mock", modelId: "default" } } });
+  const patch = "*** Begin Patch\n*** Add File: result\n+created\n*** End Patch";
+  const code = `return await tools.apply_patch(${JSON.stringify({ patch })})`;
+  const sub = await root.submit({ type: "input", content: `[CALL:codemode(${JSON.stringify({ code })})]` }, BACKGROUND_CONTEXT);
+  assert.equal((await sub.wait(BACKGROUND_CONTEXT)).status, "done");
+  assert.equal(client.files.get("result"), "created\n");
+});
 
 test("Phase 2: pi-durable Harness runs coding tools (write -> edit -> read) and skills section", async (t) => {
   const env = makeBaseEnv();

@@ -254,7 +254,7 @@ export function createCodemodeFsGlobals(opts: CodemodeFsGlobalsOptions): Codemod
         const out = await writeFile({
           cfs, repoId, lineage, branch, agentId: cfg.id, onFilesChanged: opts.onFilesChanged,
           onRepoCommit: (id, commit) => opts.onRepoCommit(cfg.tenantId, id, commit),
-        }, { path: filePath, ...data, mode: 0o644 }, `codemode write ${filePath}`);
+        }, [filePath], () => ({ puts: [{ path: filePath, ...data, mode: 0o644 }], message: `codemode write ${filePath}` }));
         return JSON.parse(JSON.stringify(out));
       },
     },

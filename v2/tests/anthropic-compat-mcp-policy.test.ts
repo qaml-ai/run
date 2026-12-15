@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { camelConfigFor, normalizeTools, toolClassifier } from "../worker/src/compat/anthropic/mapping.ts";
-import { approvalListMatches } from "../worker/src/lib/approval.ts";
+import { approvalListMatches, importedApprovals } from "../worker/src/lib/approval.ts";
 
 /**
  * Managed Agents MCP toolset permissions, mapped onto camelRun's `approvalRequired` and MCP allow/deny lists.
@@ -169,6 +169,19 @@ describe("Managed Agents MCP permission mapping", () => {
     assert.equal(approvalListMatches(cfg.approvalRequired, "read"), false);
   });
 
+  it("only grants apply_patch with both edit and write, and honours either approval", () => {
+    for (const name of ["edit", "write"]) {
+      const type = "agent_toolset_20260401";
+      const restricted = config([{ type, configs: [{ name, enabled: false }] }], []);
+      assert.ok(!restricted.builtinTools?.includes("apply_patch"));
+      const tools = [{ type, configs: [{ name, permission_policy: ask }] }];
+      const cfg = config(tools, []);
+      assert.ok(cfg.builtinTools?.includes("apply_patch"));
+      assert.ok(cfg.approvalRequired?.includes("apply_patch"));
+      assert.equal(toolClassifier(agentWith(tools, [])).askTools("apply_patch"), true);
+    }
+  });
+
   it("the event classifier agrees with the engine's gate", () => {
     const tools = [{ type: "mcp_toolset", mcp_server_name: "docs", configs: [{ name: "search", permission_policy: allow }] }];
     const c = toolClassifier(agentWith(tools));
@@ -178,6 +191,17 @@ describe("Managed Agents MCP permission mapping", () => {
 });
 
 describe("approvalListMatches", () => {
+  it("gates a patch under existing file mutation rules, even without an explicit apply_patch entry", () => {
+    for (const name of ["edit", "write", "delete_file", "apply_patch", "wri*"]) {
+      assert.equal(approvalListMatches([name], "apply_patch"), true, name);
+    }
+    assert.equal(approvalListMatches(["read", "wri*", "!write"], "apply_patch"), false);
+    assert.equal(approvalListMatches(["edit", "!apply_patch"], "apply_patch"), true);
+    const full = ["write", ...Array.from({ length: 255 }, (_, i) => `tool_${i}`)];
+    assert.deepEqual(importedApprovals(full), full, "a full approval list keeps every existing rule");
+    assert.equal(approvalListMatches(importedApprovals(full), "apply_patch"), true);
+  });
+
   it("exact entries ask; prefixes ask unless the exact name is exempted; an exemption never lifts an exact entry", () => {
     assert.equal(approvalListMatches(undefined, "x"), false);
     assert.equal(approvalListMatches(["bash"], "bash"), true);

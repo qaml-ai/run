@@ -54,7 +54,10 @@ async function stream(res: ServerResponse, turn: Turn, index: number) {
   attempts.push(state);
   const start = Date.now();
   const { tool, data, tokens = 40, chunkSize = 512 } = turn;
-  const item = tool
+  const custom = tool === "apply_patch";
+  const item = custom
+    ? { type: "custom_tool_call", id: "ctc_" + index, call_id: "call_" + index, name: tool, input: "" }
+    : tool
     ? { type: "function_call", id: "fc_" + index, call_id: "call_" + index, name: tool, arguments: "" }
     : { type: "message", id: "msg_" + index, role: "assistant", status: "in_progress", content: [] };
   res.writeHead(200, { "content-type": "text/event-stream" });
@@ -64,7 +67,7 @@ async function stream(res: ServerResponse, turn: Turn, index: number) {
   function delta(value: string) {
     state.chars += value.length;
     state.chunks++;
-    event(tool ? "response.function_call_arguments.delta" : "response.output_text.delta", { content_index: 0, delta: value });
+    event(custom ? "response.custom_tool_call_input.delta" : tool ? "response.function_call_arguments.delta" : "response.output_text.delta", { content_index: 0, delta: value });
   }
   event("response.output_item.added", { item });
   for (let i = 0; !turn.finalOnly && i < data.length; i += chunkSize) {
@@ -82,7 +85,7 @@ async function stream(res: ServerResponse, turn: Turn, index: number) {
     });
     return;
   }
-  event("response.output_item.done", { item: tool ? { ...item, arguments: data }
+  event("response.output_item.done", { item: custom ? { ...item, input: data } : tool ? { ...item, arguments: data }
     : { ...item, status: "completed", content: [{ type: "output_text", text: data }] } });
   event("response.completed", { response: { id: "resp_" + index, status: "completed",
     usage: { input_tokens: 100, output_tokens: tokens, total_tokens: 100 + tokens } } });
@@ -381,6 +384,66 @@ for (const [name, command, gate] of [
     assert.ok(upstream.elapsed < 15_000);
   });
 }
+
+test("camelrun/default retains patch access after history import and fork with a pre-patch allowlist", async () => {
+  const { agent, apiKey, camel } = await tenant("patch-default");
+  const builtinTools = ["read", "edit", "write"];
+  const a = await agent("original", { model: "camelrun/default", builtinTools });
+  const imported = await fetch(`${origin}/v2/agents/${a.id}/import-history`, {
+    method: "POST", headers: { authorization: "Bearer " + apiKey, "content-type": "application/json" },
+    body: JSON.stringify({ messages: [
+      { seq: 1, runId: null, role: "user", content: { text: "An old message" }, tokensEst: 3, createdAt: 1700000001000 },
+      { seq: 2, runId: null, role: "assistant", content: { text: "OK" }, tokensEst: 1, createdAt: 1700000002000 },
+    ] }),
+  });
+  assert.equal(imported.status, 200);
+  const patch = (body: string) => ({ tool: "apply_patch", data: `*** Begin Patch\n${body}\n*** End Patch` });
+  const check = async (handle: typeof a, body: string) => {
+    script(patch(body), patch("*** Add File: unwanted\n+x\n*** Delete File: source"), answer);
+    const run = await handle.run("Change source");
+    assert.equal(run.status, "completed", JSON.stringify(run.error));
+    const { tools, model } = JSON.parse(capturedRequests[0]);
+    assert.equal(model, "gpt-6.2-sol");
+    assert.equal(tools.find((t: { name: string }) => t.name === "apply_patch")?.type, "custom");
+    assert.ok(!tools.some((t: { name: string }) => t.name === "edit"));
+    assert.deepEqual(run.toolCalls.map(tc => [tc.name, tc.ok]), [["apply_patch", true], ["apply_patch", false]]);
+    assert.match(capturedRequests.at(-1)!, /delete_file is disabled by builtinTools/);
+    const { summary } = await camel.agents.get(handle.id);
+    assert.equal(summary.model, "camelrun/default");
+    await assert.rejects(camel.repos.read(summary.repoId!, { path: "unwanted" }), { status: 404 });
+  };
+  await check(a, "*** Add File: source\n+one");
+  await check(await a.fork({ key: "child" }), "*** Update File: source\n-one\n+two");
+});
+
+test("Azure Terra streams a patch, executes an unadvertised edit and commits only complete patches", async () => {
+  const { agent, camel } = await tenant("patch");
+  const a = await agent("patch", { model: "azure/gpt-6.1-terra" });
+  const patch = (body: string) => ({ tool: "apply_patch", data: `*** Begin Patch\n${body}\n*** End Patch`, chunkSize: 7 });
+  script(
+    patch("*** Add File: source\n+one\n*** Add File: old\n+remove"),
+    { tool: "edit", data: JSON.stringify({ path: "source", edits: [{ oldText: "one", newText: "two" }] }) },
+    patch("*** Update File: source\n*** Move to: dest\n@@\n-two\n+three\n*** Delete File: old"),
+    patch("*** Add File: unwanted\n+bad\n*** Update File: dest\n-missing\n+four"),
+    answer,
+  );
+  const run = await a.run("Update files");
+  assert.equal(run.status, "completed", JSON.stringify(run.error));
+  const { tools } = JSON.parse(capturedRequests[0]);
+  assert.equal(tools.find((t: { name: string }) => t.name === "apply_patch")?.type, "custom");
+  assert.ok(!tools.some((t: { name: string }) => t.name === "edit"));
+  assert.deepEqual(run.toolCalls.map(tc => [tc.name, tc.ok]), [
+    ["apply_patch", true], ["edit", true], ["apply_patch", true], ["apply_patch", false],
+  ]);
+  assert.ok(capturedRequests.at(-1)!.includes("apply_patch verification failed: Failed to find expected lines in /workspace/dest:\\nmissing"));
+  const repo = (await camel.agents.get(a.id)).repoId!;
+  assert.equal((await camel.repos.read(repo, { path: "dest" })).content, "three\n");
+  for (const path of ["old", "source", "unwanted"]) {
+    await assert.rejects(camel.repos.read(repo, { path }), { status: 404 });
+  }
+  const history = await camel.repos.history(repo, { limit: 10 });
+  assert.equal(history.commits.filter(c => c.message === "apply_patch").length, 2);
+});
 
 test("the shots.py bash loop is cut off and the retry can write a larger non-repeating file", async () => {
   const { agent, camel } = await tenant("shots-loop");

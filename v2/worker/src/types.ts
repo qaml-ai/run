@@ -582,8 +582,8 @@ export interface AgentConfig {
   toolIdentity?: ToolIdentity;
   builtins: BuiltinSuite[];
   /**
-   * When set, a builtin tool (one a `builtins` suite adds) is registered only if its name is listed: the others do not
-   * exist for the model or for direct and workflow tool calls. Includes camelrun.decide and camelrun.extract.
+   * Selects builtin tools by name, including camelrun.decide and camelrun.extract. Workflows use the exact list.
+   * GPT Responses models can also use apply_patch for edit, subject to the listed file permissions.
    * Custom, MCP and skill tools are not affected.
    */
   builtinTools?: string[];

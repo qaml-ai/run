@@ -15,6 +15,7 @@ import { createCloudflareImageProcessor } from "./camelfs-env.ts";
 import { persistPiImage, storedPiImage } from "./image-storage.ts";
 import { importChunks, importLegacyTranscriptToPi, type ImportedEntryMeta, type LegacyCompactionRow } from "./migrate.ts";
 import { buildPiModels, refreshGenerationSpend, agentThinkingLevel, prefetchedCredentialsFor, resolveTenantByokProvider } from "./models.ts";
+import { supportsApplyPatch } from "./responses-code-tools.ts";
 import { parsePiModelRef } from "../model-ids.ts";
 import { type ActiveRunTracker, BG } from "./engine-shared.ts";
 import { ensureExtensionsInstalled, getBlockedImagesStore, resolveEnabledTools, warnImagesOmitted } from "./engine-extensions.ts";
@@ -46,10 +47,11 @@ export async function dispose(t: Engine): Promise<void> {
 }
 
 export function buildAgentChange(t: Engine, cfg: AgentConfig, maxTurns?: number): AgentChange {
-  const enabledTools = resolveEnabledTools(t, cfg).map(({ tool }) => tool);
-
   const modelRef = parsePiModelRef(cfg.model, t.host.env);
   const resolvedModel = t.currentModels?.getModel(modelRef.provider, modelRef.modelId);
+  // Keep edit executable across model switches. Only the Responses request hides its declaration.
+  const applyPatch = !!resolvedModel && supportsApplyPatch(resolvedModel);
+  const enabledTools = resolveEnabledTools(t, cfg, { applyPatch }).map(({ tool }) => tool);
   // A reasoning model with no thinking level gets "low", never "off": pi-ai sends "off" as `reasoning: none` (or
   // thinking disabled), which about a third of OpenRouter's reasoning models and OpenAI's chat-latest refuse with a
   // 400 ("Reasoning is mandatory"). An explicit "off" is kept; the provider wrapper retries it once at "low".
@@ -296,7 +298,7 @@ export async function refreshModels(t: Engine, cfg: AgentConfig, opts?: {
     getOutputSchema: () => getOrRehydrateActiveTracker(t)?.outputSchema ?? null,
     // A mock directive can target an advertised namespace (including deferred MCP).
     // Unlisted deferred custom tools still require explicit discovery in a script.
-    getMockCallableTools: () => resolveEnabledTools(t, t.host.getConfig())
+    getMockCallableTools: () => resolveEnabledTools(t, t.host.getConfig(), { applyPatch: false })
       .filter(({ extension, tool }) => (!tool.callers || tool.callers.includes("tools")) &&
         (!tool.deferred || tool.namespace || extension.namespace))
       .map(({ tool }) => tool),
