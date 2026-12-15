@@ -7,6 +7,7 @@ import {
   AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
 import { DocsLink } from "@/components/info-tip";
+import { isUpdating } from "@/lib/api";
 import type { DocsPage } from "@/lib/docs";
 import { cn, PIXEL_STYLE } from "@/lib/utils";
 
@@ -36,6 +37,9 @@ export function Stats({ items, columns = 4 }: {
 
 export function ErrorAlert({ error, title = "Something went wrong", className }: { error?: { message: string } | string; title?: string; className?: string }) {
   if (!error) return null;
+  if (isUpdating(error)) {
+    return <p role="status" className={cn("text-muted-foreground mb-4 text-sm", className)}>Updating, back in a minute. Please try again shortly.</p>;
+  }
   return (
     <Alert variant="destructive" className={cn("mb-4", className)}>
       <AlertCircle />

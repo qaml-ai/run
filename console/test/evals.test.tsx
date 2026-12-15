@@ -189,6 +189,38 @@ it("starts variants on the reviewed set version and separates diverged trials fr
   expect(writes).toEqual([{ evalSet: "refunds", version: 5, variants, trials: 1, budget: { maxSpendUsd: 0.5 } }]);
 });
 
+it("shows a stored rollout error on an eval as a neutral status", async () => {
+  history.replaceState(null, "", "/console/evals?set=refunds&run=evr_old");
+  const set = { slug: "refunds", version: 5 };
+  vi.stubGlobal("fetch", async (path: string) => path.endsWith("/sets") ? json({ sets: [set] }) : json({
+    id: "evr_old", evalSet: set.slug, evalSetVersion: set.version, status: "failed", summary: [], spend: { totalUsd: 0 },
+    error: { code: "agent_update_pending", message: "Old agent" },
+  }));
+  render(<EvalsPage />);
+  expect((await screen.findByText(/Updating, back in a minute/)).getAttribute("role")).toBe("status");
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.getByText(/evr_old.*failed/)).toBeTruthy();
+});
+
+it("keeps a paid start ready for manual retry during an update", async () => {
+  history.replaceState(null, "", "/console/evals?set=refunds");
+  const set = { slug: "refunds", version: 5, cases: [proposal] };
+  const start = vi.fn(() => Response.json({ error: { code: "do_update_pending" } }, { status: 503 }));
+  vi.stubGlobal("fetch", async (path: string, init: RequestInit) => {
+    if (init.method === "POST") return start();
+    if (path.endsWith("/sets")) return json({ sets: [set] });
+    return json(path.endsWith("/refunds") ? set : { runs: [] });
+  });
+  render(<EvalsPage />);
+  fireEvent.click(await screen.findByText("Run eval"));
+  fireEvent.change(await screen.findByLabelText("Total budget (USD)"), { target: { value: "0.5" } });
+  fireEvent.click(screen.getByText("Start eval"));
+  expect((await screen.findByText(/Updating, back in a minute/)).getAttribute("role")).toBe("status");
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(start).toHaveBeenCalledTimes(1);
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "Start eval" }).disabled).toBe(false);
+});
+
 it("confirms dismissal of a definition draft and refreshes the list", async () => {
   expect(routeFor("evals").page).toBe("evals");
   history.replaceState(null, "", "/console/evals?definitionSlug=help");

@@ -589,11 +589,13 @@ test("admission queue: deferred DO rollout isMissingRpcMethod fallbacks on deleg
   assert.equal(soloRes.json.status, "completed");
   assert.match(soloRes.json.text, /fallback-solo-ok/);
 
-  // 3. /cancel against an older AgentDO missing cancelRun returns 503 do_update_pending.
+  // 3. /cancel against an older AgentDO missing cancelRun returns 503 updating.
   assert.equal((await agentFixture(solo.json.id, "setMissingCancel", { missingCancel: true })).status, 200);
   const cancelRes = await api(owner.apiKey, `/v2/agents/rpc-solo/runs/${soloRes.json.id}/cancel`, { method: "POST" });
   assert.equal(cancelRes.status, 503, JSON.stringify(cancelRes.json));
-  assert.equal(cancelRes.json.error?.code, "do_update_pending");
+  assert.equal(cancelRes.json.error?.legacyCode, "do_update_pending");
+  assert.equal(cancelRes.json.error?.code, "updating");
+  assert.equal(cancelRes.json.error?.retryAfterSeconds, 5);
 });
 
 test("admission queue: send_message(wait: true) waits for child reply and idempotencyKey wait: true blocks until settlement", { timeout: 60_000 }, async (t) => {

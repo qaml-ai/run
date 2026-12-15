@@ -25,7 +25,9 @@ type Body = {
   authContext?: { ip?: unknown; asn?: unknown; hostname?: unknown };
 };
 
-function unavailable() { return apiError("account_email_unavailable", "account_email_unavailable"); }
+function unavailable(unavailableReason?: "updating") {
+  return apiError("account_email_unavailable", "account_email_unavailable", { unavailableReason });
+}
 
 function newPassword(value: unknown) {
   if (typeof value !== "string" || value.length < 8 || value.length > 256) throw apiError("invalid_password", "invalid_password");
@@ -70,7 +72,7 @@ export function registerAccountEmailRoutes(app: Hono<{ Bindings: Env }>, helpers
       try {
         return await handler(c, body, consoleAuthContext(body.authContext));
       } catch (error) {
-        if (isMissingRpcMethod(error)) throw unavailable();
+        if (isMissingRpcMethod(error)) throw unavailable("updating");
         throw error;
       }
     }));

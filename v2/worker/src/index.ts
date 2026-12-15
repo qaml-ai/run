@@ -286,7 +286,7 @@ export { AgentCoreDO } from "./compat/agentcore/store.ts";
 
 const app = new Hono<{ Bindings: Env }>();
 
-const defaultCors = cors();
+const defaultCors = cors({ exposeHeaders: ["Retry-After"] });
 function isHostedMcpPath(path: string): boolean {
   return (
     path === "/mcp" ||
@@ -309,9 +309,6 @@ app.use("*", async (c, next) => {
 
 app.onError((err) => {
   rethrowNonErrorThrow(err);
-  if (isMissingRpcMethod(err)) {
-    return errorResponse(503, "do_update_pending", "Service is completing an upgrade; retry shortly.");
-  }
   return toApiErrorResponse(err);
 });
 

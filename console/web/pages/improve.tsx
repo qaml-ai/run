@@ -9,6 +9,7 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Sheet, SheetBody, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Textarea } from "@/components/ui/textarea";
+import { waitingForUpdate } from "@/lib/updating";
 import { api, ApiError, pollWhileVisible, useApi } from "@/lib/api";
 import { formatDuration, formatUsd, plural } from "@/lib/format";
 
@@ -108,7 +109,7 @@ export function ImprovementSheet({ draft, candidates, onTest, onClose, onDone }:
   const [budget, setBudget] = useState("");
   const [others, setOthers] = useState<ChangeSummary[]>([]);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string>();
+  const [error, setError] = useState<string | Error>();
   const applied = change.state === "applied";
   const sets = useApi<{ sets: { slug: string; version: number; caseCount: number }[] }>(applied ? undefined : "/v2/evals/sets");
   const selected = sets.data?.sets.find(item => item.slug === slug);
@@ -135,6 +136,7 @@ export function ImprovementSheet({ draft, candidates, onTest, onClose, onDone }:
     if (!running) return;
     const controller = new AbortController();
     const stop = pollWhileVisible(async () => {
+      if (waitingForUpdate(controller.signal)) return;
       try {
         const next = await api<Improvement>(`/v2/improvements/${id}`, { signal: controller.signal });
         if (next.revision !== revision || next.evalRunId !== evalRunId) throw new Error("Change updated. Close and reopen it to review.");
@@ -170,7 +172,7 @@ export function ImprovementSheet({ draft, candidates, onTest, onClose, onDone }:
         if (!selected) throw new Error("Choose an eval set.");
         if (!(Number(budget) > 0)) throw new Error("Enter a positive total budget.");
         setChange(await api<Improvement>(`/v2/improvements/${id}/test`, {
-          method: "POST",
+          method: "POST", manualRetry: true,
           body: {
             revision, evalSet: selected.slug, version: Number(version || selected.version), trials: Number(trials),
             budget: { maxSpendUsd: Number(budget) },
@@ -181,7 +183,7 @@ export function ImprovementSheet({ draft, candidates, onTest, onClose, onDone }:
         onTest();
       }
     } catch (e) {
-      setError((e as Error).message + (e instanceof ApiError && e.status === 409 ? " Review the latest revision or generate fresh suggestions." : ""));
+      setError(e instanceof ApiError && e.status === 409 ? e.message + " Review the latest revision or generate fresh suggestions." : e as Error);
     } finally {
       setBusy(false);
     }

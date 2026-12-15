@@ -318,7 +318,7 @@ async function cas(ctx: NativeCtx, expected: NativeCredentialRecord, next: Nativ
     return await (ctx.tenant as unknown as CasTenant).vaultCredentialCas(NS_CREDENTIAL, expected.id, expected.updated_at, next as unknown as Record<string, unknown>, null, [expected.sealed, null, null]);
   } catch (err) {
     if (err instanceof Error && /not a vault credential namespace/.test(err.message)) {
-      throw new ApiError(503, "sandbox_policy_unconfirmed", "The account's object runs code from before native credentials; retry: a rollout may be in progress");
+      throw credentialsUnconfirmed("The account's object");
     }
     throw err;
   }
@@ -410,7 +410,7 @@ async function atomic(fn: () => Promise<boolean>): Promise<boolean> {
     return await fn();
   } catch (err) {
     if (err instanceof Error && /nativeCredential(Create|Delete)|does not (exist|implement)|not a function|no such method/i.test(err.message)) {
-      throw new ApiError(503, "sandbox_policy_unconfirmed", "The account's object runs code from before native credentials; retry: a rollout may be in progress");
+      throw credentialsUnconfirmed("The account's object");
     }
     throw err;
   }

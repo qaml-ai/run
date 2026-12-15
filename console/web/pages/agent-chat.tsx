@@ -14,6 +14,7 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import {
   api,
   ApiError,
+  fetchConsole,
   v2Path,
   type AgentEventRecord,
   type PendingInputView,
@@ -631,17 +632,21 @@ export function ConsoleAgentChat({
   const agentChanged = useRef(onAgentChanged);
   agentChanged.current = onAgentChanged;
 
+  const stream = useRef<AbortController | null>(null);
   const loadSnapshot = useCallback(async () => {
+    const signal = stream.current?.signal;
+    if (!signal || signal.aborted) return;
     try {
       const [history, runState, inputsRes] = await Promise.all([
         api<{ messages: StoredMessage[]; compaction: { id: string; upToSeq: number; summary: string } | null }>(
-          `/v2/agents/${encodeURIComponent(agentId)}/history?before=latest&limit=200`,
+          `/v2/agents/${encodeURIComponent(agentId)}/history?before=latest&limit=200`, { signal },
         ),
         api<{ cursor: number; activeRunId: string | null; runs: RunRecord[] }>(
-          `/v2/agents/${encodeURIComponent(agentId)}/runs`,
+          `/v2/agents/${encodeURIComponent(agentId)}/runs`, { signal },
         ),
-        api<{ runs: RunRecord[] }>(`/v2/agents/${encodeURIComponent(agentId)}/inputs`),
+        api<{ runs: RunRecord[] }>(`/v2/agents/${encodeURIComponent(agentId)}/inputs`, { signal }),
       ]);
+      if (signal.aborted) return;
       setMessages(history.messages ?? []);
       setCompaction(history.compaction ?? null);
       const activeRuns = (runState.runs ?? []).filter(r => r.status === "running");
@@ -657,15 +662,15 @@ export function ConsoleAgentChat({
       if (runState.cursor > cursorRef.current) cursorRef.current = runState.cursor;
       setLoadError(undefined);
     } catch (caught) {
-      setLoadError((caught as Error).message);
+      if (!signal.aborted) setLoadError((caught as Error).message);
     } finally {
-      setLoading(false);
+      if (!signal.aborted) setLoading(false);
     }
   }, [agentId]);
 
   // Initial load + live SSE subscription via /console/v2/agents/:id/events?after=...&follow=1
   useEffect(() => {
-    const controller = new AbortController();
+    const controller = stream.current = new AbortController();
     let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
 
     const handleEvent = (ev: AgentEventRecord) => {
@@ -729,7 +734,7 @@ export function ConsoleAgentChat({
       await loadSnapshot();
       while (!controller.signal.aborted) {
         try {
-          const res = await fetch(
+          const res = await fetchConsole(
             v2Path(`/v2/agents/${encodeURIComponent(agentId)}/events?after=${cursorRef.current}&follow=1`),
             {
               headers: { Accept: "text/event-stream" },

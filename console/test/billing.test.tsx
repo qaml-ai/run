@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BalanceAlert, CreditChip, CreditRow, creditState, lasts, spendRate } from "../web/components/billing-banner";
 import { useApi, type Billing, type MonthlyCapControl } from "../web/lib/api";
@@ -526,9 +526,29 @@ describe("the monthly cap", () => {
       expect(JSON.parse(String(fetch.mock.calls[0][1].body))).toEqual({ monthlyCapUsd, confirm });
     });
 
+    it("keeps the edited cap through an account update, then retries the same save", async () => {
+      vi.useRealTimers();
+      vi.useFakeTimers({ now });
+      const fetch = vi.fn()
+        .mockResolvedValueOnce(Response.json({ error: { code: "billing_settings_unavailable", message: unavailable } }, { status: 503 }))
+        .mockResolvedValueOnce(Response.json({ monthlyCapUsd: 450, monthlyCapControl: capControl() }));
+      vi.stubGlobal("fetch", fetch);
+      open(capAccount());
+      enter("450");
+      submit("Lower to $450.00");
+      await act(() => vi.advanceTimersByTimeAsync(4999));
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect((field() as HTMLInputElement).value).toBe("450");
+      expect(dialog().queryByText("The monthly cap wasn't changed")).toBeNull();
+      await act(() => vi.advanceTimersByTimeAsync(1));
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(fetch.mock.calls[1]).toEqual(fetch.mock.calls[0]);
+      expect(screen.queryByRole("dialog")).toBeNull();
+    });
+
     it("shows the API message in the error alert and leaves the dialog open", async () => {
       const fetch = vi.fn(async () => Response.json({
-        error: { code: "billing_settings_unavailable", message: unavailable },
+        error: { code: "billing_unavailable", message: unavailable },
       }, { status: 503 }));
       vi.stubGlobal("fetch", fetch);
       open(capAccount());

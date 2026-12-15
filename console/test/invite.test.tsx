@@ -220,6 +220,13 @@ describe("Team invitation", () => {
     expect(new URL(document.URL).search).toBe("");
   });
 
+  it("keeps the invite usable during an OAuth rollout without showing a red alert", async () => {
+    renderInvite(validInvite, { search: "?error=do_update_pending" });
+    await screen.findByRole("button", { name: "Join with Google" });
+    expect(screen.getByRole("status").textContent).toContain("Updating, back in a minute");
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
   it.each(limits)("offers to retry $code when OAuth returns signed in", async ({ code, title, message }) => {
     const { assign } = renderInvite(matchingInvite, { search: `?error=${code}` });
     const alert = within(await screen.findByRole("alert"));
