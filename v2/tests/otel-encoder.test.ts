@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { recordRunResponses } from "../worker/src/agent/run-responses.ts";
-import { captureTool, encodeRunTrace, encodeTestTrace, OTEL_TOOLS_SCHEMA } from "../worker/src/otel-encoder.ts";
+import { captureTool, OTEL_TOOLS_SCHEMA } from "../worker/src/agent/otel-tools.ts";
+import { encodeRunTrace, encodeTestTrace } from "../worker/src/otel-encoder.ts";
 import { nodeSqlStorage } from "./helpers/node-sql.ts";
 
 type Span = {

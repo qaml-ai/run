@@ -17,7 +17,7 @@ import { PARENT_NOTIFY_SCHEMA } from "../pi/parent-notify-outbox.ts";
 import { PiAgentEngine } from "../pi/agent-engine.ts";
 import { hasRunningVerification } from "../pi/engine-verify.ts";
 import { ensureRunSettlementColumn, SETTLEMENT_OUTBOX_SCHEMA } from "../pi/settlement-outbox.ts";
-import { OTEL_TOOLS_SCHEMA } from "../otel-encoder.ts";
+import { OTEL_TOOLS_SCHEMA } from "./otel-tools.ts";
 import { RUN_REPORT_SCHEMA } from "../pi/run-report-outbox.ts";
 import { ApiError, type AgentConfig } from "../types.ts";
 import { headerSealState, needsHeaderSealing, openConfigHeaders, sealConfigHeaders } from "../lib/tool-header-seal.ts";

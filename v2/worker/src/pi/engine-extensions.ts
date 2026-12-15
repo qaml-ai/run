@@ -1,6 +1,6 @@
 // PiAgentEngine tools and extensions: execution env, skills, custom/web/codemode/MCP extensions, enabled tools.
 // Moved verbatim from the PiAgentEngine class: each function takes the instance as `t` (see ./engine-context.ts).
-import { captureTool } from "../otel-encoder.ts";
+import { captureTool } from "../agent/otel-tools.ts";
 import { builtinAllowed } from "../lib/agent-policy.ts";
 import { runCodemodeDecision } from "../decisions.ts";
 import { readReusedGitHubRepos } from "../lib/github-repos.ts";

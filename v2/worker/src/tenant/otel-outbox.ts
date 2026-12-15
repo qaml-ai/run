@@ -1,5 +1,6 @@
 import type { RunReport } from "../pi/run-report-outbox.ts";
 import type { Tenant } from "./context.ts";
+import { isTerminalReport } from "./otel-storage.ts";
 import { TENANT_OTEL_JOB } from "./shared.ts";
 import { FetchError, retry } from "../lib/reliable.ts";
 import { drainSqlOutbox, outboxBackoffMs } from "../lib/sql-outbox.ts";
@@ -7,27 +8,12 @@ import { drainSqlOutbox, outboxBackoffMs } from "../lib/sql-outbox.ts";
 export const OTEL_QUEUE_SIZE = 1024;
 export const OTEL_ATTEMPTS = 8;
 
-export function ensureOtelSchema(sql: SqlStorage) {
-  sql.exec(`
-    CREATE TABLE IF NOT EXISTS otel_config (
-      scope TEXT PRIMARY KEY, revision TEXT NOT NULL, configured_at INTEGER NOT NULL, endpoint TEXT NOT NULL, names TEXT NOT NULL,
-      sealed_headers TEXT NOT NULL, failed INTEGER DEFAULT 0, dropped INTEGER DEFAULT 0,
-      last_error TEXT, last_success INTEGER
-    );
-    CREATE TABLE IF NOT EXISTS otel_outbox (
-      run_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, scope TEXT NOT NULL, revision TEXT NOT NULL,
-      attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at INTEGER NOT NULL
-    ) WITHOUT ROWID;
-    CREATE INDEX IF NOT EXISTS otel_due ON otel_outbox(next_attempt_at);
-  `);
-}
-
 type Delivery = { run_id: string; agent_id: string; scope: string; revision: string; attempts: number };
 
 // Called *before* the runs_index upsert, in its transaction. Both the slot release and report replay
 // deliver terminal reports. Only the first terminal transition schedules a trace.
 export function queueTrace(sql: SqlStorage, agent: string, report: RunReport, now: number): boolean {
-  if (!["completed", "cancelled", "failed"].includes(report.status)) return false;
+  if (!isTerminalReport(report)) return false;
   const config = sql.exec<{ scope: string; revision: string; configured_at: number }>(
     `SELECT scope, revision, configured_at FROM otel_config WHERE scope IN ('', ?1)
       AND NOT EXISTS (SELECT 1 FROM runs_index WHERE run_id = ?2
@@ -71,19 +57,6 @@ export async function drainTraces(sql: SqlStorage, send: (row: Delivery) => Prom
     },
   });
   return sql.exec<{ due: number | null }>("SELECT min(next_attempt_at) due FROM otel_outbox").one().due;
-}
-
-export function isOtelEnabled(sql: SqlStorage, agentId: string): boolean {
-  try {
-    return sql.exec("SELECT 1 FROM otel_config WHERE scope IN ('', ?) LIMIT 1", agentId).toArray().length > 0;
-  } catch {
-    return false;
-  }
-}
-
-export function deleteDestination(sql: SqlStorage, scope: string) {
-  sql.exec("DELETE FROM otel_outbox WHERE scope=?", scope);
-  sql.exec("DELETE FROM otel_config WHERE scope=?", scope);
 }
 
 export function enqueueTrace(t: Tenant, agentId: string, report: RunReport, now: number) {

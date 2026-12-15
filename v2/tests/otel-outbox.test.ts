@@ -2,8 +2,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { maskedHeaders, parseOtelConfig, traceUrl } from "../worker/src/lib/otel-config.ts";
 import { FetchError } from "../worker/src/lib/reliable.ts";
+import { ensureOtelSchema, isOtelEnabled } from "../worker/src/tenant/otel-storage.ts";
 import {
-  drainTraces, ensureOtelSchema, isOtelEnabled, OTEL_ATTEMPTS, OTEL_QUEUE_SIZE, PartialRejection, queueTrace,
+  drainTraces, OTEL_ATTEMPTS, OTEL_QUEUE_SIZE, PartialRejection, queueTrace,
 } from "../worker/src/tenant/otel-outbox.ts";
 import { nodeSqlStorage } from "./helpers/node-sql.ts";
 
@@ -39,7 +40,11 @@ function fixture() {
 
 test("queue picks one scope, ignores repeated terminal reports and counts overflow", () => {
   const { sql, add, queue, status } = fixture();
+  const changes = () => sql.exec("SELECT total_changes() AS n").one().n;
+  const before = changes();
+  assert.equal(isOtelEnabled(sql, "a"), false);
   assert.equal(queue("disabled"), false);
+  assert.equal(changes(), before, "disabled export must not write any rows");
   add("a");
   assert.equal(isOtelEnabled(sql, "b"), false);
   add("");
