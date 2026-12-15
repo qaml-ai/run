@@ -157,7 +157,7 @@ function Inbox({ agent, definitionSlug, improve }: Target & { improve: boolean }
           </TabIntro>
           <form className="mb-6 flex flex-wrap items-end gap-3" onSubmit={event => { event.preventDefault(); void scan(); }}>
             <div className="grid min-w-0 flex-1 basis-60 gap-1.5">
-              <Label htmlFor="eval-goal" optional>Agent goal</Label>
+              <Label htmlFor="eval-goal" optional>{improve ? "Filter saved cases by goal" : "Agent goal"}</Label>
               <Input id="eval-goal" placeholder="Confirm a refund only after a successful lookup" value={goal} disabled={busy} onChange={event => setGoal(event.target.value)} />
             </div>
             <Button disabled={busy}>{improve ? "Suggest changes" : "Suggest evals"}</Button>
@@ -189,7 +189,7 @@ function Inbox({ agent, definitionSlug, improve }: Target & { improve: boolean }
                           : <>{direction(item)} · <code>{item.exampleRunId}</code> · {item.target.agent ?? item.target.definitionSlug}{item.goal && ` · ${item.goal}`}</>}
                       </TableMeta>
                     </TableCell>
-                    <TableCell numeric>{"kind" in item ? (item.state === "applied" ? "Applied" : item.evalRunId ? "Test started" : "Draft") : item.sampleSize}</TableCell>
+                    <TableCell numeric>{"kind" in item ? (item.state === "applied" ? "Applied" : item.evalRunId ? "View test" : "Draft") : item.sampleSize}</TableCell>
                     <TableCell>
                       <Button size="sm" variant="outline" disabled={busy} aria-label={`Review ${item.reason}`}>Review</Button>
                     </TableCell>
@@ -207,7 +207,7 @@ function Inbox({ agent, definitionSlug, improve }: Target & { improve: boolean }
         </div>
       )}
       {draft && ("kind" in draft
-        ? <ImprovementSheet draft={draft} candidates={list.data?.improvements ?? []} onClose={() => { setDraft(undefined); void list.reload(); }} onDone={refresh} />
+        ? <ImprovementSheet draft={draft} candidates={list.data?.improvements ?? []} onTest={list.reload} onClose={() => { setDraft(undefined); void list.reload(); }} onDone={refresh} />
         : <Review draft={draft} onClose={() => setDraft(undefined)} onSaved={setDraft} onDone={refresh} />)}
     </>
   );

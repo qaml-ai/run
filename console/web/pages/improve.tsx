@@ -90,9 +90,10 @@ function Comparison({ change }: { change: Improvement }) {
   );
 }
 
-export function ImprovementSheet({ draft, candidates, onClose, onDone }: {
+export function ImprovementSheet({ draft, candidates, onTest, onClose, onDone }: {
   draft: Improvement;
   candidates: ChangeSummary[];
+  onTest: () => void;
   onClose: () => void;
   onDone: (message: string) => void;
 }) {
@@ -174,6 +175,7 @@ export function ImprovementSheet({ draft, candidates, onClose, onDone }: {
           },
         }));
         clearSettings();
+        onTest();
       }
     } catch (e) {
       setError((e as Error).message + (e instanceof ApiError && e.status === 409 ? " Review the latest revision or generate fresh suggestions." : ""));

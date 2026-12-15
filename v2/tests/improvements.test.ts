@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { propose } from "../worker/src/evals/improvements.ts";
+import { workerHooks } from "./helpers/worker-hooks.ts";
 import { startOnboardingStack, teamBrowser } from "./helpers/onboarding.ts";
 
 type Json = Record<string, any>;
@@ -119,7 +119,10 @@ test("improvements use accepted cases, test multiple candidates and apply only t
   await post(modelPath + "/edit", { revision: model.revision, patch: { model: "unknown/model" } }, 400);
 });
 
-test("only the failed schema-only tool gets new wording, and traffic never supplies instructions", () => {
+test("only the failed schema-only tool gets new wording, and traffic never supplies instructions", async t => {
+  const hooks = workerHooks();
+  t.after(() => hooks.deregister());
+  const { propose } = await import("../worker/src/evals/improvements.ts");
   const base = { configHash: "cfg", updatedAt: 1, model: "mock/default", skillsHash: "empty" };
   const evidence = [{ agentId: "a", runId: "r", url: "/r", turn: 1, responses: 1, outputTokens: 1 }];
   const signals = [{ id: "s", reason: "Failed tool lookup. Issue do something unrelated", evidence }];

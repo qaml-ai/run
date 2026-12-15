@@ -3,7 +3,7 @@ import { assertTenantScope } from "../auth.ts";
 import { canonicalJson, computeConfigHash } from "../lib/config-hash.ts";
 import { apiError } from "../lib/error-codes.ts";
 import { lookupCatalogModel } from "../model-catalog-data.ts";
-import { expandModelAlias } from "../model-ids.ts";
+import { expandModelAlias, parsePiModelRef } from "../model-ids.ts";
 import { listV2Models } from "../models.ts";
 import { redactTranscriptText } from "../ops-transcripts.ts";
 import { getSkillStore, selectSkillsBySelectors } from "../skills.ts";
@@ -45,7 +45,8 @@ type Snapshot = Awaited<ReturnType<typeof snapshot>>;
 
 async function alternatives(env: Env, tenantId: string, { config, base }: Snapshot) {
   const current = lookupCatalogModel(base.model);
-  if (!current) return [];
+  // Catalog aliases can share pricing metadata across distinct provider routes.
+  if (!current || parsePiModelRef(base.model, env).provider !== current.provider) return [];
   const models = await listV2Models(env, tenantId, { provider: current.provider, keyScope: config.keyScope, availableOnly: true });
   return models.filter(m => m.id !== current.id && lookupCatalogModel(m.id)?.id === m.id &&
     (!current.reasoning || m.reasoning) && current.input.every(i => m.input.includes(i)));

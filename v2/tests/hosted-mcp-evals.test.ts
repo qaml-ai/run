@@ -715,6 +715,14 @@ describe("Evals over Hosted MCP (/v2/mcp)", () => {
     const review = await improve("get", { id });
     assert.equal(review.result.ranking.length, 2);
     assert.equal(review.result.experimentDraft.evalRunId, tested.evalRunId);
+    const plan = await call("eval_suggestions", {
+      action: "work_breakdown", id: review.id, target: review.target, patch: review.patch,
+      evalSet: review.result.evalSet, version: review.result.version,
+    });
+    assert.ok(!plan.isError, plan.text);
+    assert.deepEqual(plan.json.chunks.map((chunk: { id: string }) => chunk.id), ["instructions", "integrate"]);
+    assert.deepEqual(plan.json.chunks[0].acceptance.caseIds, ["check"]);
+    assert.ok(!plan.text.includes(patch.instructions));
     assert.equal((await api("GET", path)).json.instructions, instructions);
     const applied = await improve("apply", { id, revision: review.revision, evalRunId: tested.evalRunId });
     assert.equal(applied.state, "applied");
