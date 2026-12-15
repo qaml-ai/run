@@ -5,7 +5,7 @@ import { nodeSqlStorage } from "./helpers/node-sql.ts";
 import { doStubUrl } from "./helpers/do-stub-hooks.ts";
 import { test } from "node:test";
 import { NO_VM_BOOT_SOURCE, recordCamelRunAnalytics, runSandboxSize } from "../worker/src/analytics.ts";
-import { hasModelOutput, markRunSpeed, vmBootSourceOf } from "../worker/src/pi/run-speed.ts";
+import { hasModelOutput, markFirstOutput, vmBootSourceOf } from "../worker/src/pi/run-speed.ts";
 import type { Env } from "../worker/src/types.ts";
 
 // canary.ts (sendOpsAlert) reaches TenantDO only to deliver without a queue; these tests always give a queue.
@@ -97,21 +97,18 @@ test("vmBootSourceOf: a cached session or a reused VM is warm, a fresh boot is i
   assert.equal(vmBootSourceOf({}, null), "unknown");
 });
 
-test("markRunSpeed keeps the first mark and saves it immediately", () => {
+test("markFirstOutput keeps the first mark and saves it immediately", () => {
   const sql = nodeSqlStorage();
   sql.exec("CREATE TABLE runs (id, status, usage_json); INSERT INTO runs VALUES ('r', 'running', '{}')");
   const saved = () => JSON.parse(sql.exec<{ usage_json: string }>("SELECT usage_json FROM runs").one().usage_json);
-  const tracker = { runId: "r", startedAt: 1_000, usage: { inputTokens: 0, outputTokens: 0, costUsd: 0, vmMs: 0 } } as Parameters<typeof markRunSpeed>[1];
-  markRunSpeed(sql, tracker, "firstTokenMs", 1_900);
+  const tracker = { runId: "r", startedAt: 1_000, usage: { inputTokens: 0, outputTokens: 0, costUsd: 0, vmMs: 0 } } as Parameters<typeof markFirstOutput>[1];
+  markFirstOutput(sql, tracker, 1_900);
   assert.deepEqual(saved(), { firstTokenMs: 900 });
-  markRunSpeed(sql, tracker, "firstTokenMs", 5_000);
-  markRunSpeed(sql, tracker, "firstToolMs", 4_000);
+  markFirstOutput(sql, tracker, 5_000);
   assert.equal(tracker.usage.firstTokenMs, 900);
-  assert.equal(tracker.usage.firstToolMs, 3_000);
-  assert.deepEqual(saved(), { firstTokenMs: 900, firstToolMs: 3_000 });
-  delete tracker.usage.firstToolMs;
-  markRunSpeed(sql, tracker, "firstToolMs", 9_000);
-  assert.equal(tracker.usage.firstToolMs, 3_000, "the stored first mark wins even with a stale tracker");
+  delete tracker.usage.firstTokenMs;
+  markFirstOutput(sql, tracker, 9_000);
+  assert.equal(tracker.usage.firstTokenMs, 900, "the stored first mark wins even with a stale tracker");
   sql.db.close();
   assert.equal(hasModelOutput({ content: [] } as never), false);
   assert.equal(hasModelOutput({ content: [{ type: "text", text: "" }] } as never), false);

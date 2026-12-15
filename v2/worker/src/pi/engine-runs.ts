@@ -9,7 +9,7 @@ import type { JsonObject, TaskId } from "@earendil-works/pi-durable";
 import { assertByokInfraFunds, platformCreditReserve } from "../tenant/shared.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
 import { ApiError, emptyUsage, extractApiError, type AgentConfig, type RunFile, type RunRecord, type StartRunHints } from "../types.ts";
-import { closeRunAgentSegmentSql } from "./settlement-outbox.ts";
+import { closedSegmentUsage, closeRunAgentSegmentSql } from "./settlement-outbox.ts";
 import { MAX_PARKED_RESULT_BYTES } from "./custom-tool-parks.ts";
 import { HumanInputSignal, type HumanInputRequiredEvent } from "./extensions.ts";
 import { CamelRunUserEntry } from "./migrate.ts";
@@ -838,6 +838,15 @@ export async function abortRuns(t: Engine, body?: { keepQueued?: boolean; supers
   if (!stoppedRunId) {
     await stopActiveTrackerForAbort(t);
   }
+  // V2-L44. Pi marks cancelled tasks abort_requested, indistinguishable from tasks
+  // started only to abort. Preserve an uncheckpointed start before losing that evidence.
+  if (t.activeTracker?.usage.firstToolMs !== undefined) {
+    t.host.ctx.storage.sql.exec(
+      `UPDATE runs SET usage_json = json_insert(usage_json, '$.firstToolMs', ?1)
+        WHERE id = ?2 AND status = 'running' AND json_type(usage_json, '$.firstToolMs') IS NULL`,
+      t.activeTracker.usage.firstToolMs, t.activeTracker.runId,
+    );
+  }
   if (body?.keepQueued && t.activeTracker) {
     await t.harness.abort(t.activeTracker.runId).catch(() => {});
   } else {
@@ -860,13 +869,17 @@ export async function abortRuns(t: Engine, body?: { keepQueued?: boolean; supers
         status: inputStatus,
       });
     }
-    closeRunAgentSegmentSql(t.host.ctx.storage.sql, row.id, now);
+    // MONEY: close the segment with the terminal transition, after all interrupted usage landed.
+    const usage = closedSegmentUsage(t.host.ctx.storage.sql, row.id, now);
     const res = t.host.ctx.storage.sql.exec(
-      `UPDATE runs SET status = ?4, error_json = ?1, ended_at = ?2 WHERE id = ?3 AND status IN ('running', 'input_required')`,
+      `UPDATE runs SET status = ?4, error_json = ?1, ended_at = ?2,
+              usage_json = COALESCE(?5, usage_json), agent_seg_started_at = NULL
+        WHERE id = ?3 AND status IN ('running', 'input_required')`,
       JSON.stringify(errorObj),
       now,
       row.id,
       endStatus,
+      usage,
     );
     if (res.rowsWritten > 0) {
       t.host.recordTerminalRunAnalytics(row.id);
