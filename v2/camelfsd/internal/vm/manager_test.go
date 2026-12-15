@@ -85,6 +85,8 @@ func TestVMPersistentShellTimeoutAndIdleReaper(t *testing.T) {
 		Holder:  "agt_2",
 	}); !apperr.IsCode(err, apperr.CodeRefLeased) {
 		t.Fatalf("expected ref_leased for second holder, got %v", err)
+	} else if conflict, _ := apperr.As(err); conflict.Status != 409 || conflict.Message != "The workspace VM is currently in use by another agent. Retry shortly or use a separate branch or workspace." {
+		t.Fatalf("unexpected VM lease conflict: %+v", conflict)
 	}
 
 	// Exec 1: verify pre-materialized seed.txt, cd into nested dir, export variable, and spawn background job.

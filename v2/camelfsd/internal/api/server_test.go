@@ -217,6 +217,10 @@ func TestHTTPContractEndToEndRepoVMAndSSE(t *testing.T) {
 		t.Fatalf("expected 409 ref_leased for different holder during active VM, got %d %+v", code, errEnv)
 	}
 
+	if errEnv.Error.Message != "The workspace VM is currently in use by another agent. Retry shortly or use a separate branch or workspace." {
+		t.Fatalf("unexpected lease conflict message: %q", errEnv.Error.Message)
+	}
+
 	// - SAME holder -> writes directly into live VM /workspace AND commits to ref!
 	var liveWriteRes repo.WriteResponse
 	if code := doJSON(t, "POST", base+"/v1/lineages/lin_e2e/write", fullTok, repo.WriteRequest{

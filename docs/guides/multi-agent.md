@@ -47,6 +47,8 @@ signals the parent when its run settles or needs input. `delegate` gives up afte
   `delegate.defaultBranch: "shared"` so child writes land on the session branch for output/artifact publishing. When
   the parent has no repository yet, pure-LLM children create no repo and bash children lazily provision their own
   independent repos.
+  If another agent is using the workspace VM on a shared branch, `bash` and file writes can return
+  `409 ref_leased`. Retry shortly or use a separate branch or workspace.
 - **Budget**: the child's spend limit is the smaller of its configured `spendLimitUsd` and what is left of the parent
   run's limit. What the child spends counts toward the parent run's spend limit.
 

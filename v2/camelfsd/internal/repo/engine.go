@@ -632,7 +632,7 @@ func (e *Engine) Write(ctx context.Context, lineage string, req WriteRequest) (*
 			return err
 		}
 		if curRef.Lease != nil && curRef.Lease.Holder != req.Holder {
-			return apperr.RefLeasedf("ref %q is leased by %q", refName, curRef.Lease.Holder)
+			return apperr.WorkspaceInUse(lineage, refName, curRef.Lease.Holder, "")
 		}
 		if req.ExpectedCommit != "" && curRef.Commit != req.ExpectedCommit {
 			return apperr.CASConflictf("expected commit %q on ref %q, got %q", req.ExpectedCommit, refName, curRef.Commit)
@@ -1157,7 +1157,7 @@ func (e *Engine) Restore(ctx context.Context, lineage string, req RestoreRequest
 			return err
 		}
 		if curRef.Lease != nil && curRef.Lease.Holder != req.Holder {
-			return apperr.RefLeasedf("ref %q is leased by %q", refName, curRef.Lease.Holder)
+			return apperr.WorkspaceInUse(lineage, refName, curRef.Lease.Holder, "")
 		}
 		if req.ExpectedCommit != "" && curRef.Commit != req.ExpectedCommit {
 			return apperr.CASConflictf("expected commit %q on ref %q, got %q", req.ExpectedCommit, refName, curRef.Commit)
