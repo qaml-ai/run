@@ -27,8 +27,9 @@ async function request(id: string, transcript = context, deltas = commands) {
     { type: "response.output_item.done", output_index: 0, item: { ...item, input } },
     { type: "response.completed", response: { id: "resp_test", status: "completed", output: [], usage: { input_tokens: 10, output_tokens: 5 } } },
   ];
-  let body!: { tools: Array<{ type: string; name: string; format?: { syntax: string }; input_schema?: unknown; function?: { name: string } }>;
-    input: Array<{ type: string; call_id: string; id?: string; input?: string }> };
+  type Declaration = { type: string; name: string; format?: { syntax: string }; input_schema?: unknown; function?: { name: string } };
+  let body!: { tools?: Declaration[];
+    input: Array<{ type: string; tools?: Declaration[]; call_id: string; id?: string; input?: string }> };
   const stream = models.streamSimple(model, transcript, {
     onPayload: payload => { body = payload as typeof body; },
     fetch: (async () => model.api.endsWith("responses")
@@ -39,13 +40,19 @@ async function request(id: string, transcript = context, deltas = commands) {
   for await (const ev of stream) if (ev.type === "toolcall_delta") parts.push(ev.delta);
   const result = await stream.result();
   assert.ok(body, result.errorMessage);
-  return { body, result, parts };
+  // Native Astra declares tools in the transcript so subsequent turns can add or replace them.
+  const declarations = id === "openai/gpt-6.3-astra"
+    ? body.input.filter(item => item.type === "additional_tools").flatMap(item => item.tools!)
+    : body.tools;
+  if (id === "openai/gpt-6.3-astra") assert.equal(body.tools, undefined);
+  assert.ok(declarations);
+  return { body, declarations, result, parts };
 }
 
 for (const id of ["openai/gpt-6.3-astra", "azure/gpt-6.2-sol", "azure/gpt-6-luna"]) {
   it(`${id} streams custom input and replays stored custom and legacy calls with matching results`, async () => {
-    const { body, result, parts } = await request(id);
-    assert.deepEqual(body.tools.map(t => [t.name, t.type, t.format?.syntax]), [
+    const { declarations, result, parts } = await request(id);
+    assert.deepEqual(declarations.map(t => [t.name, t.type, t.format?.syntax]), [
       ["bash", "custom", "lark"], ["codemode", "custom", "lark"], ["lookup", "function", undefined],
     ]);
     assert.equal(result.stopReason, "toolUse", result.errorMessage);
@@ -81,9 +88,9 @@ it("keeps the guard on custom input deltas", async () => {
 
 it("preserves JSON tools on other models, Chat Completions, OpenRouter and Anthropic", async () => {
   for (const id of ["openai/gpt-4.1", "openrouter/openai/gpt-6-luna", "anthropic/claude-sonnet-5-5"]) {
-    const { body } = await request(id);
+    const { declarations } = await request(id);
     for (const { name } of tools) {
-      const actual = body.tools.find(t => (t.name ?? t.function?.name) === name);
+      const actual = declarations.find(t => (t.name ?? t.function?.name) === name);
       assert.ok(id.startsWith("anthropic/") ? actual?.input_schema : actual?.type === "function", id + "/" + name);
     }
   }
@@ -98,8 +105,8 @@ it("keeps unrelated bash schemas and incompatible historical calls on JSON, even
     { role: "toolResult" as const, toolCallId: "call_bash|ctc_bash", toolName: "bash", content: [{ type: "text" as const, text: "a b" }], isError: false, timestamp: 3 },
   ];
   const replaced = normalizeContext({ tools: [tool("bash", "script"), tools[1]], messages });
-  const { body } = await request(id, replaced);
-  assert.deepEqual(body.tools.map(t => t.type), ["function", "custom"]);
+  const { body, declarations } = await request(id, replaced);
+  assert.deepEqual(declarations.map(t => t.type), ["function", "custom"]);
   const call = body.input.find(i => i.type === "function_call") as unknown as { arguments: string };
   assert.deepEqual(JSON.parse(call.arguments), { command: "printf 'a b'", timeout: 5 });
   assert.ok(body.input.some(i => i.type === "function_call_output" && i.call_id === "call_bash"));
@@ -109,7 +116,7 @@ it("keeps unrelated bash schemas and incompatible historical calls on JSON, even
   assert.ok(prior.type === "toolCall");
   prior.arguments = {};
   const retry = await request(id, bad);
-  assert.deepEqual(retry.body.tools.map(t => t.type), ["function", "custom", "function"]);
+  assert.deepEqual(retry.declarations.map(t => t.type), ["function", "custom", "function"]);
 });
 
 it("preserves literal timeout comments outside the valid first line", async () => {
