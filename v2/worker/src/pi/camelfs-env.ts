@@ -35,6 +35,7 @@ import {
   type CamelFsWriteRequest,
   type CamelFsWriteResponse,
 } from "../camelfs.ts";
+import { createFileWriter } from "./write-repo.ts";
 import { randomId } from "../crypto.ts";
 import { imageHeader, imageIntact } from "../lib/image-header.ts";
 import { type NetworkPolicy } from "../lib/network-policy.ts";
@@ -249,6 +250,7 @@ export interface CamelFsExecutionEnvOptions {
   getResolvedSkills?: () => Promise<SkillRecord[]>;
   /** Optional pre-built or mocked CamelFS client (defaults to `new CamelFsClient(env, tenantId)`). */
   client?: CamelFsClientLike;
+  writeFile?: ReturnType<typeof createFileWriter>;
   hasLiveVmSession?: () => boolean;
   /** Optional shared `/tmp` scratch store persisted across tool invocations within a DO isolate. */
   tmpEntries?: Map<string, TmpScratchEntry>;
@@ -857,6 +859,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
     }
   };
 
+  const writeFile = opts.writeFile ?? createFileWriter();
   const writeCamelFile = async (
     canonicalPath: string,
     content: string | Uint8Array,
@@ -896,15 +899,10 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
         typeof content === "string"
           ? { path: repoPath, content, mode: 0o644 }
           : { path: repoPath, base64: Buffer.from(content).toString("base64"), mode: 0o644 };
-      const out = await cfs.write(lineage, {
-        ref: branch,
-        holder: opts.agentId,
-        author: `agent:${opts.agentId}`,
-        message: message ?? `write ${repoPath}`,
-        puts: [put],
-      });
-      opts.onFilesChanged?.(out.changed);
-      await opts.onRepoCommit?.(repoId, out.commit);
+      await writeFile({
+        cfs, repoId, lineage, branch, agentId: opts.agentId,
+        onFilesChanged: opts.onFilesChanged, onRepoCommit: opts.onRepoCommit,
+      }, put, message ?? `write ${repoPath}`);
       return ok(undefined);
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);

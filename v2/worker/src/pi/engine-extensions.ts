@@ -56,7 +56,7 @@ import { isParkingCustomTool } from "../lib/codemode-park-policy.ts";
 import { applyCodemodeCallers, filterEnabledToolEntries } from "./workflow-guards.ts";
 import { resolveSearchPlan, webSearch } from "./web/search.ts";
 import { fetchGlobals } from "./codemode-bytes.ts";
-import { writeRepoCommit } from "./write-repo.ts";
+import { createFileWriter, writeRepoCommit } from "./write-repo.ts";
 import { createCamelRunBillingExtension, createCamelRunBrowserExtension, createCamelRunCodingExtension, createCamelRunDelegateExtension, createCamelRunHumanExtension, createCamelRunImageStorageExtension, createCamelRunMcpExtension, createCamelRunRepoExtension, createCamelRunSkillsExtension, buildBillingUsageEvent, formatToolOutput, HumanInputSignal } from "./extensions.ts";
 import { compactionHistoryHint } from "./history-core.ts";
 import { createCamelRunHistoryExtension } from "./history-extension.ts";
@@ -179,6 +179,7 @@ function executionEnvOptions(t: Engine, opts?: Parameters<typeof buildExecutionE
     env: t.host.env,
     tenantId: cfg.tenantId,
     agentId: cfg.id,
+    writeFile: t.writeFile ??= createFileWriter(),
     tmpEntries: t.tmpEntries,
     hasLiveVmSession: () => hasLiveVmSession(t),
     ensureRepo: () => t.host.ensureAgentRepository(),
@@ -937,6 +938,7 @@ function buildCodemodeFetch(t: Engine) {
 
 export function buildCodemodeFsGlobals(t: Engine): CodemodeGlobal[] {
   return createCodemodeFsGlobals({
+    writeFile: t.writeFile ??= createFileWriter(),
     tmpEntries: t.tmpEntries,
     hasLiveVmSession: () => hasLiveVmSession(t),
     ...(t.host.ensureAgentLineage ? { ensureLineage: () => t.host.ensureAgentLineage!() } : {}),
