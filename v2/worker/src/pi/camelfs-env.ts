@@ -233,6 +233,7 @@ export interface CamelFsExecutionEnvOptions {
    * everything the command runs); the file tools here refuse writes to read-only paths with `workspace_read_only`.
    */
   getWorkspaceAccess?: () => WorkspaceAccess | undefined;
+  getBuiltinTools?: () => readonly string[] | undefined;
   /**
    * The ready environment bash boots from (lib/sandbox-env.ts), resolved per command: waits for a pending build and
    * throws on a failed one, never falls back to the bare image. Absent or resolving to null: the bare image.
@@ -1020,6 +1021,21 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Cam
   const envObj: CamelFsExecutionEnv = {
     async applyPatch(patch, context) {
       const hunks = parsePatch(patch);
+      // An explicit grant covers the whole patch. A model using patch in place of edit
+      // can only perform operations the agent could already do with its file tools.
+      const checkTools = () => {
+        const allowed = opts.getBuiltinTools?.();
+        if (!allowed || allowed.includes("apply_patch")) return;
+        const requireTool = (name: string) => {
+          if (!allowed.includes(name)) throw new ApiError(403, "tool_not_enabled", name + " is disabled by builtinTools");
+        };
+        requireTool("edit");
+        for (const h of hunks) {
+          if (h.kind === "add" || h.moveTo) requireTool("write");
+          if (h.kind === "delete" || h.moveTo) requireTool("delete_file");
+        }
+      };
+      checkTools();
       const base = cwd;
       const resolve = (path: string) => patchPath(path, base);
       // Refuse a protected source or destination before provisioning the repo or reading any files.
@@ -1066,6 +1082,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Cam
             if (content === null) deletes.push(path);
             else puts.push({ path, content, mode: modes.get(path) ?? 0o644 });
           }
+          checkTools();
           assertWorkspaceWritable(opts.getWorkspaceAccess?.(), { puts, deletes });
           context.abortSignal?.throwIfAborted();
           summary = plan.summary;

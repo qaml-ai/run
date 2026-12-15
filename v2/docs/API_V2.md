@@ -1041,12 +1041,14 @@ with `model_error` and is never executed. Stateless runs fail on the first empty
     Web Search needs the `AI` binding, or `WEB_SEARCH_DEFAULT_PROVIDER` is not a provider). Cloudflare Web Search
     runs through the account's `default` AI Gateway unless `CF_AI_GATEWAY_ID` names another. The `cloudflare-*`
     providers are billed to the platform for every agent, key-scoped ones included (they have no tenant key).
-  - `builtinTools: string[] | null` (up to 256) narrows the tools the `builtins` suites add: a builtin tool not in the
-    list is not registered (the model does not see it; direct and workflow calls cannot reach it). Custom, MCP and
+  - `builtinTools: string[] | null` (up to 256) narrows the tools the `builtins` suites add. Workflows use the exact
+    list. Models and codemode use the same list with the `edit` mapping below. Custom, MCP and
     skill tools are not affected. `null` clears it. It selects tools; it is not a sandbox (`bash` can still write).
     When codemode is active, this list also governs `camelrun.decide` (including `wf.decide`) and `camelrun.extract`.
     Include each full helper name you want. Both are enabled by default. There is no per-run override.
     The `files` suite offers `apply_patch` in place of `edit` to GPT-5 and newer on OpenAI and Azure Responses.
+    Listing `edit` enables patches to existing files. Adds also require `write`, deletes require `delete_file`,
+    and moves require both. Listing `apply_patch` explicitly enables every patch operation.
     The tool accepts V4A patch text. Stored calls and codemode use `{ patch: string }`. Existing `edit` calls
     remain executable when switching models.
   - MCP tools are deferred by default: a server's tools are not in the model request up front, and the model finds

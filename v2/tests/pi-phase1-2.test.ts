@@ -757,6 +757,31 @@ test("apply_patch locks the whole edit, checks workspace policy and reports one 
   assert.deepEqual(commits, [["repo", "commit_1"], ["repo", "commit_2"]]);
 });
 
+test("an inherited patch can only perform operations granted by the original builtinTools", async () => {
+  const client = new MockCamelFsClient({ a: "old" });
+  const builtinTools = ["edit"];
+  const env = createCamelFsExecutionEnv({
+    env: makeBaseEnv(), tenantId: "tenant", agentId: "agent", client,
+    ensureRepo: async () => ({ repoId: "repo", lineage: "lin", branch: "refs/heads/main" }),
+    getBuiltinTools: () => builtinTools,
+  });
+  const patch = (body: string) => env.applyPatch(`*** Begin Patch\n${body}\n*** End Patch`, BACKGROUND_CONTEXT);
+  await patch("*** Update File: a\n-old\n+updated");
+  await assert.rejects(patch("*** Add File: b\n+b"), /write is disabled/);
+  await assert.rejects(patch("*** Delete File: a"), /delete_file is disabled/);
+  await assert.rejects(patch("*** Update File: a\n*** Move to: b"), /write is disabled/);
+  builtinTools.push("write");
+  await assert.rejects(patch("*** Update File: a\n*** Move to: b"), /delete_file is disabled/);
+  assert.equal(client.commits.length, 1);
+  assert.equal(client.files.get("a"), "updated");
+  builtinTools.push("delete_file");
+  await patch("*** Update File: a\n*** Move to: b");
+  assert.equal(client.files.get("b"), "updated");
+  builtinTools.splice(0, builtinTools.length, "apply_patch");
+  await patch("*** Delete File: b");
+  assert.equal(client.files.has("b"), false);
+});
+
 test("codemode executes tools.apply_patch with a single patch string", async t => {
   const env = makeBaseEnv();
   const client = new MockCamelFsClient();

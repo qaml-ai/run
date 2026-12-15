@@ -23,7 +23,7 @@ test("filterEnabledToolEntries registers only the builtin tools listed in builti
     "view_image",
     "bash",
     "web_fetch",
-  ].map((name) => ({ extension: { name: name === "web_fetch" ? "camelrun-custom-and-web" : "coding" }, tool: { name } }));
+  ].map((name) => ({ extension: { name: name === "web_fetch" ? "camelrun-custom-and-web" : "coding-tools" }, tool: { name } }));
   registered.push({ extension: { name: "camelrun-custom-and-web" }, tool: { name: "lookup" } });
   registered.push({ extension: { name: "camelrun-mcp" }, tool: { name: "docs__search" } });
   registered.push({ extension: { name: "pi.codemode" }, tool: { name: "codemode" } });
@@ -41,6 +41,26 @@ test("filterEnabledToolEntries registers only the builtin tools listed in builti
   // A listed tool still needs its suite.
   const noSuite = filterEnabledToolEntries(registered, { ...cfg, builtins: ["bash"], builtinTools: ["read", "bash"] });
   assert.deepEqual(noSuite.map((t) => t.tool.name).sort(), ["bash", "codemode", "docs__search", "lookup"]);
+});
+
+test("only selected models inherit patch from edit and workflows keep the literal list", () => {
+  const registered = ["edit", "write", "apply_patch"].map(name => ({ extension: { name: "coding-tools" }, tool: { name } }));
+  const enabled = (builtinTools: string[], applyPatch?: boolean, files = true) => filterEnabledToolEntries(
+    registered, { builtins: files ? ["files"] : [], builtinTools, tools: [], mcpServers: [] },
+    applyPatch === undefined ? undefined : { applyPatch },
+  ).map(t => t.tool.name);
+  assert.deepEqual(enabled(["edit", "write"], true), ["edit", "write", "apply_patch"]);
+  assert.deepEqual(enabled(["edit"], true), ["edit", "apply_patch"]);
+  assert.deepEqual(enabled(["write"], true), ["write"]);
+  assert.deepEqual(enabled(["edit"], true, false), []);
+  assert.deepEqual(enabled(["edit", "apply_patch"], false), ["edit"]);
+  assert.deepEqual(enabled(["edit", "write"]), ["edit", "write"]);
+  assert.deepEqual(enabled(["apply_patch"], true), ["apply_patch"]);
+  assert.deepEqual(enabled(["apply_patch"]), ["apply_patch"]);
+  const custom = { extension: { name: "camelrun-custom-and-web" }, tool: { name: "apply_patch" } };
+  assert.deepEqual(filterEnabledToolEntries([...registered, custom], {
+    builtins: [], tools: [{ name: "apply_patch" }], mcpServers: [],
+  }, { applyPatch: false }), [custom]);
 });
 
 test("filterEnabledToolEntries enforces builtins, custom tools, skills, MCP, codemode, and deferred tool_search", () => {

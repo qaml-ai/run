@@ -244,16 +244,17 @@ for existing custom tools, wait for the session to be idle and resolve outstandi
 ### Tool selection
 
 Each toolset tool's `enabled` flag (the `default_config` baseline, then each `configs` entry) decides whether the
-tool exists for the model. The session agent gets `builtinTools`, the camelRun tool names of the enabled entries, and
-a builtin tool that is not listed is never registered: the model does not see it, and a direct or workflow call
-cannot reach it. Nothing is checked at run time; the tool list is the whole mechanism.
+tool exists for the model. The session agent gets `builtinTools`, the camelRun tool names of the enabled entries.
+GPT-5 and newer on OpenAI and Azure Responses use `apply_patch` for `edit` even on older sessions.
+With only `edit` enabled, a patch can update existing files. Adding, deleting or moving files also requires
+the Managed Agents `write` tool. A disallowed operation rejects the whole patch.
 
 | Managed Agents tool | camelRun builtin and tools |
 |---|---|
 | `bash` | `bash`: `bash` |
 | `read` | `files`: `read`, plus `view_image`, `repo_history`, `repo_diff` (read-only, no Managed Agents counterpart) |
 | `write` | `files`: `write`, plus `delete_file`, `repo_checkpoint`, `repo_restore` (writing, no Managed Agents counterpart) |
-| `edit` | `files`: `edit`, plus `apply_patch` when `write` is also enabled (GPT-5 and newer on OpenAI and Azure Responses) |
+| `edit` | `files`: `edit` or `apply_patch`, depending on the model |
 | `glob` | `files`: `list_files` |
 | `grep` | `files`: `grep_files` |
 | `web_fetch` | `web_fetch` |

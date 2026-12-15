@@ -385,6 +385,37 @@ for (const [name, command, gate] of [
   });
 }
 
+test("camelrun/default retains patch access after history import and fork with a pre-patch allowlist", async () => {
+  const { agent, apiKey, camel } = await tenant("patch-default");
+  const builtinTools = ["read", "edit", "write"];
+  const a = await agent("original", { model: "camelrun/default", builtinTools });
+  const imported = await fetch(`${origin}/v2/agents/${a.id}/import-history`, {
+    method: "POST", headers: { authorization: "Bearer " + apiKey, "content-type": "application/json" },
+    body: JSON.stringify({ messages: [
+      { seq: 1, runId: null, role: "user", content: { text: "An old message" }, tokensEst: 3, createdAt: 1700000001000 },
+      { seq: 2, runId: null, role: "assistant", content: { text: "OK" }, tokensEst: 1, createdAt: 1700000002000 },
+    ] }),
+  });
+  assert.equal(imported.status, 200);
+  const patch = (body: string) => ({ tool: "apply_patch", data: `*** Begin Patch\n${body}\n*** End Patch` });
+  const check = async (handle: typeof a, body: string) => {
+    script(patch(body), patch("*** Add File: unwanted\n+x\n*** Delete File: source"), answer);
+    const run = await handle.run("Change source");
+    assert.equal(run.status, "completed", JSON.stringify(run.error));
+    const { tools, model } = JSON.parse(capturedRequests[0]);
+    assert.equal(model, "gpt-6.2-sol");
+    assert.equal(tools.find((t: { name: string }) => t.name === "apply_patch")?.type, "custom");
+    assert.ok(!tools.some((t: { name: string }) => t.name === "edit"));
+    assert.deepEqual(run.toolCalls.map(tc => [tc.name, tc.ok]), [["apply_patch", true], ["apply_patch", false]]);
+    assert.match(capturedRequests.at(-1)!, /delete_file is disabled by builtinTools/);
+    const { summary } = await camel.agents.get(handle.id);
+    assert.equal(summary.model, "camelrun/default");
+    await assert.rejects(camel.repos.read(summary.repoId!, { path: "unwanted" }), { status: 404 });
+  };
+  await check(a, "*** Add File: source\n+one");
+  await check(await a.fork({ key: "child" }), "*** Update File: source\n-one\n+two");
+});
+
 test("Azure Terra streams a patch, executes an unadvertised edit and commits only complete patches", async () => {
   const { agent, camel } = await tenant("patch");
   const a = await agent("patch", { model: "azure/gpt-6.1-terra" });

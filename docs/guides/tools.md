@@ -235,8 +235,7 @@ a pending input on the run, and the call resumes when it is answered. Plain MCP 
 in a VM with it mounted at `/workspace`. `read` also reads attached skills' files under `/.skills/<slug>/`. `codemode` needs the deployment's code mode sandbox; without it the tool is not offered.
 
 GPT-5 and newer models on the OpenAI and Azure Responses APIs see [`apply_patch`](files.md#the-agents-file-tools)
-in place of `edit`. Other models see `edit`. Both keep `write`. If you narrow `files` with `builtinTools`,
-include both `apply_patch` and `edit` to support switching models.
+in place of `edit`. Other models see `edit`. Both keep `write` when enabled.
 
 ### History
 
@@ -271,9 +270,13 @@ hours), the agent simply has no history tools yet; setting `history` explicitly 
 
 ### Narrowing: `builtinTools`
 
-`builtinTools` (up to 256 names, `null` to clear) keeps only the listed tools of the enabled suites. A builtin tool not
-in the list is not registered: the model does not see it, and scripts and workflows cannot call it. Custom, MCP and
-skill tools, and `tool_search`, are not affected.
+`builtinTools` (up to 256 names, `null` to clear) selects tools from the enabled suites. Custom, MCP and
+skill tools, and `tool_search`, are not affected. Workflows use the exact names in the list.
+
+With `files` enabled, listing `edit` also gives supported GPT models `apply_patch`, including in codemode.
+An edit-only agent can update existing files. Adding a file requires `write`, deleting one requires
+`delete_file`, and moving one requires both. If any operation is disallowed, the whole patch fails.
+Listing `apply_patch` explicitly grants all four operations. Workspace policies and approval rules still apply.
 
 Codemode exposes `camelrun.decide` and `camelrun.extract` by default. An agent or definition with a
 `builtinTools` allowlist gets only the helpers it lists. For example, `{"builtins":["codemode"],"builtinTools":["camelrun.extract"]}`
