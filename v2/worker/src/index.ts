@@ -230,12 +230,11 @@ import {
 } from "./voice-api.ts";
 import { toolIdentityKeys, verifyToolCallbackToken } from "./tool-identity.ts";
 import { verifyConsoleOAuthProof } from "./console-oauth-proof.ts";
+import { errorResponse, toApiErrorResponse } from "./lib/api-error-response.ts";
 import {
   ApiError,
-  errorResponse,
   extractApiError,
   parseAdmissionMode,
-  toApiErrorResponse,
   type AgentUpsertInput,
   type AuthContext,
   type Env,

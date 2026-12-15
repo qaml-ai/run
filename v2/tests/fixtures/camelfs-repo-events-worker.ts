@@ -7,7 +7,8 @@ import { bytesToBase64, DEFAULT_FILE_MODE, DEFAULT_REF, hashObject } from "../..
 import type { ContainerDeltaResponse } from "../../worker/src/camelfs/delta-wire.ts";
 import type { EmitRepoEventsResult, SealedRepoEvent } from "../../worker/src/camelfs/repo-events.ts";
 import { TENANT_WEBHOOK_OUTBOX_JOB } from "../../worker/src/tenant/shared.ts";
-import { toApiErrorResponse, type Env } from "../../worker/src/types.ts";
+import { toApiErrorResponse } from "../../worker/src/lib/api-error-response.ts";
+import type { Env } from "../../worker/src/types.ts";
 
 export * from "../../worker/src/index.ts";
 

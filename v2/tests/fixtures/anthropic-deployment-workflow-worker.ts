@@ -4,7 +4,8 @@ import { registerDeploymentInternalFetch } from "../../worker/src/compat/anthrop
 import { onDeploymentEvent, type DeploymentEvent } from "../../worker/src/compat/anthropic/deployment-events.ts";
 import { deploymentSlotTaskId, fireAnthropicDeployment } from "../../worker/src/compat/anthropic/deployments.ts";
 import { durableTask, registerDurableWorkflow } from "../../worker/src/lib/durable-task.ts";
-import { toApiErrorResponse, type Env } from "../../worker/src/types.ts";
+import { toApiErrorResponse } from "../../worker/src/lib/api-error-response.ts";
+import type { Env } from "../../worker/src/types.ts";
 import { EvictableDurableTaskDO, evictBeforeStep, evictionCount, stepAttempts } from "../helpers/evictable-durable-task-do.ts";
 
 export { AgentDO };

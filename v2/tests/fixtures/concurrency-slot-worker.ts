@@ -1,5 +1,6 @@
 import app, { AgentDO, TenantDO as RuntimeTenantDO } from "../../worker/src/index.ts";
-import { toApiErrorResponse, type Env } from "../../worker/src/types.ts";
+import { toApiErrorResponse } from "../../worker/src/lib/api-error-response.ts";
+import type { Env } from "../../worker/src/types.ts";
 
 /** Exposes the TenantDO concurrency lease RPCs so a test can drive them with short TTLs. */
 export class TenantDO extends RuntimeTenantDO {

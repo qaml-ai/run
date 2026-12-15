@@ -1,5 +1,6 @@
 import app, { TenantDO as RuntimeTenantDO } from "../../worker/src/index.ts";
-import { toApiErrorResponse, type Env } from "../../worker/src/types.ts";
+import { toApiErrorResponse } from "../../worker/src/lib/api-error-response.ts";
+import type { Env } from "../../worker/src/types.ts";
 import { sealSecret, vaultKeys } from "../../worker/src/crypto.ts";
 
 export { AgentDO, ChannelDO, SignupGuardDO, VoiceCallDO } from "../../worker/src/index.ts";

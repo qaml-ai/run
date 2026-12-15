@@ -1,5 +1,6 @@
 import app, { AgentDO as RuntimeAgentDO, TenantDO as RuntimeTenantDO } from "../../worker/src/index.ts";
-import { toApiErrorResponse, type Env } from "../../worker/src/types.ts";
+import { toApiErrorResponse } from "../../worker/src/lib/api-error-response.ts";
+import type { Env } from "../../worker/src/types.ts";
 
 export class TenantDO extends RuntimeTenantDO {
   override async updateAgentModel(): Promise<void> { throw new Error("Spend CAS must not write the tenant model index"); }

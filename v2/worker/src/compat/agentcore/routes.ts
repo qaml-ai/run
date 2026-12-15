@@ -18,7 +18,8 @@
  */
 import { authenticateRequest } from "../../auth.ts";
 import { createTenantToken, deleteTenantToken } from "../../tokens.ts";
-import { ApiError, errorResponse, extractApiError, type AuthContext, type Env } from "../../types.ts";
+import { errorResponse } from "../../lib/api-error-response.ts";
+import { ApiError, extractApiError, type AuthContext, type Env } from "../../types.ts";
 import {
   agentCoreStub,
   identifyCaller,

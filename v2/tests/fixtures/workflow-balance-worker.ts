@@ -1,6 +1,7 @@
 import app, { AgentDO as RuntimeAgentDO, TenantDO as RuntimeTenantDO } from "../../worker/src/index.ts";
 import type { PiAgentEngine } from "../../worker/src/pi/agent-engine.ts";
-import { toApiErrorResponse, type Env } from "../../worker/src/types.ts";
+import { toApiErrorResponse } from "../../worker/src/lib/api-error-response.ts";
+import type { Env } from "../../worker/src/types.ts";
 
 export class TenantDO extends RuntimeTenantDO {
   ledgerRows(): Array<{ refId: string; amountUsd: number; kind: string }> {

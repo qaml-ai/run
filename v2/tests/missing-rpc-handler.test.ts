@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { workerHooks } from "./helpers/worker-hooks.ts";
 import { test } from "node:test";
 import { isRetryableApiCode } from "../worker/src/lib/error-codes.ts";
-import { toApiErrorResponse, type Env } from "../worker/src/types.ts";
+import { toApiErrorResponse } from "../worker/src/lib/api-error-response.ts";
+import type { Env } from "../worker/src/types.ts";
 
 const hooks = workerHooks();
 const { default: app } = await import("../worker/src/index.ts");

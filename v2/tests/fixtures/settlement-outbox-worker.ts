@@ -1,6 +1,7 @@
 import app, { AgentDO as RuntimeAgentDO, AgentDeletionWorkflow as RuntimeAgentDeletionWorkflow, TenantDO as RuntimeTenantDO } from "../../worker/src/index.ts";
 import { enqueueSettlement, ensureRunSettlementColumn, settlementBackoffMs } from "../../worker/src/pi/settlement-outbox.ts";
-import { toApiErrorResponse, type Env } from "../../worker/src/types.ts";
+import { toApiErrorResponse } from "../../worker/src/lib/api-error-response.ts";
+import type { Env } from "../../worker/src/types.ts";
 import { runDeletionSteps } from "../helpers/agent-deletion-steps.ts";
 
 /** TenantDO whose settleUsage can be made to fail N times, counting every attempt. */

@@ -14,7 +14,8 @@ import app, {
 export { TenantDO };
 import { durableTask, durableTaskStub, registerDurableWorkflow } from "../../worker/src/lib/durable-task.ts";
 import { DurableWorkflow } from "../../worker/src/lib/durable-workflow.ts";
-import { toApiErrorResponse, type Env } from "../../worker/src/types.ts";
+import { toApiErrorResponse } from "../../worker/src/lib/api-error-response.ts";
+import type { Env } from "../../worker/src/types.ts";
 import { EvictableDurableTaskDO, evictBeforeStep, evictionCount, stepAttempts } from "../helpers/evictable-durable-task-do.ts";
 
 

@@ -8,7 +8,8 @@ import { stepDreamJob } from "../../worker/src/agent/dreams.ts";
 import { CamelFsClient } from "../../worker/src/camelfs.ts";
 import { loadStoreDoc } from "../../worker/src/memory-stores.ts";
 import { getTenantStub } from "../../worker/src/tenant-rpc.ts";
-import { toApiErrorResponse, type Env } from "../../worker/src/types.ts";
+import { toApiErrorResponse } from "../../worker/src/lib/api-error-response.ts";
+import type { Env } from "../../worker/src/types.ts";
 
 export class CamelfsLineageDO extends RuntimeCamelfsLineageDO {}
 export class VoiceCallDO extends RuntimeVoiceCallDO {}

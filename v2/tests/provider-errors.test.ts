@@ -8,7 +8,8 @@ import {
   modelErrorFromProvider,
   scrubProviderError,
 } from "../worker/src/pi/provider-errors.ts";
-import { ApiError, emptyUsage, toApiErrorResponse, type RunRecord } from "../worker/src/types.ts";
+import { toApiErrorResponse } from "../worker/src/lib/api-error-response.ts";
+import { ApiError, emptyUsage, type RunRecord } from "../worker/src/types.ts";
 
 const realFetch = globalThis.fetch;
 afterEach(() => {

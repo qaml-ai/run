@@ -1,7 +1,8 @@
 import app, { AgentDO, TenantDO, SignupGuardDO } from "../../worker/src/index.ts";
 import { getTenantStub } from "../../worker/src/tenant-do.ts";
 import { mintSignupInvite, revokeSignupInvite } from "../../worker/src/signup-guard.ts";
-import { toApiErrorResponse, type Env } from "../../worker/src/types.ts";
+import { toApiErrorResponse } from "../../worker/src/lib/api-error-response.ts";
+import type { Env } from "../../worker/src/types.ts";
 export { AgentDO, TenantDO, SignupGuardDO };
 const realFetch = globalThis.fetch;
 globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
