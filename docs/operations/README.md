@@ -21,7 +21,7 @@ with the [Quickstart](../quickstart.md) and [Concepts](../concepts.md) instead.
 - [Backups and restore](backup-restore.md): what is kept and for how long, the restore drill, restoring production
 - [Batching queued prompts](batching.md): how an agent whose queue batches runs a burst as one turn, on Node and Workers, exactly once
 - [Pi durable sessions](pi-durable.md): the execution engine, importing legacy sessions, storage, recovery and billing
-- [Billing](billing.md): prepaid credit, the ledger, storage metering, Stripe, which keys a tenant's calls use
+- [Billing](billing.md): prepaid credit, the ledger, storage quotas, Stripe, which keys a tenant's calls use
 - [Tenants](tenants.md): admin tenants and `infra/tenant.sh`: tokens, keys, agent and spend limits, other limits
 - [Account data](privacy.md): export, deletion, what is kept and for how long; handling requests by email
 - [Ops dashboard](admin-analytics.md): the team's dashboard at run.camelai.com/ops: Cloudflare Access, deployment, and what each figure counts

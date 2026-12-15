@@ -555,9 +555,12 @@ when the response omits cost. Estimates use live rates, including UTC price wind
     scope follows only if its scope holds a key for the default's provider (a scope never falls back to the account's
     or camelRun's keys): otherwise `409 model_unavailable` with `unavailableReason: "no_tenant_key"`. The change is
     stored at once and applies from the agent's next run.
-  - `idleTtlSeconds` (agents and definitions) is accepted and stored for compatibility with v1 clients, and has no
-    effect: v2 never expires or deletes an idle agent. An idle agent costs nothing: its Durable Object hibernates, and
-    its workspace container stops after `CAMELFS_VM_IDLE_TIMEOUT_S` (60 seconds by default).
+  - Agents and definitions accept and store `idleTtlSeconds` for v1 compatibility. It has no effect in v2.
+    Idle agents never expire. camelRun keeps the agent and its committed `/workspace` files regardless of inactivity.
+    Pending human inputs expire after 14 days by default.
+  - After the last command, the workspace container stops after 60 seconds for new and unfunded accounts or
+    300 seconds for funded, staff and operator accounts. The agent's `sandbox.idleTimeoutSeconds` overrides
+    these defaults (60–540 seconds at the default size, less at larger sizes).
   - `browser: { provider: "cloudflare", engine?: "kitesurf" | "chromium" } | { provider: "cdp" } | { provider: "browser-use" }` (or `null` to
     clear) says where the `browser_*` tools run. The default is Cloudflare Browser Run with Kitesurf (a deployment
     can change its default with `BROWSER_DEFAULT_ENGINE`; production sets `kitesurf`); `engine` sets this agent's default, and a tool call's

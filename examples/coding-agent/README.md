@@ -84,7 +84,9 @@ The model works silently and writes its text only at the end, so "first text tok
 - **A local tool runs only while your process is connected**, and a call waits for it at most 5 minutes. For runs
   started by schedules or other clients, use a webhook tool (`url`).
 - **Commands**: a `bash` command times out after 60 seconds unless the call asks for longer (at most 1,170 seconds).
-- **The container is not a VM you keep.** It starts on the first command and stops after about 60 seconds idle. Only
+- **The container is temporary.** It starts on the first command. The default idle timeout after the last command
+  is 60 seconds for new and unfunded accounts or 300 seconds for funded, staff and operator accounts.
+  Set `sandbox.idleTimeoutSeconds` to override this (60–540 seconds at the default size, less at larger sizes). Only
   `/workspace` persists (it is the repo, and a command's changes to it are committed to the branch); processes and
   `/tmp` do not. The first command of a run can wait for a container to boot: in our runs that was 1 to 56 seconds.
 - **No GitHub integration in v2.** GitHub Apps were a v1 feature and are not in v2, so the PR step belongs in your own
