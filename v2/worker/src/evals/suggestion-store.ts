@@ -37,7 +37,7 @@ export function saveDrafts(t: Agent, drafts: Suggestion[]): number {
         const prev = JSON.parse(prior.body) as Suggestion;
         // Keep reviewed text and its source together. Never refresh an edited or closed draft.
         if (prev.state === "draft" && !prev.edited && prev.coverage.until <= d.coverage.until &&
-            !(prev.direction === "prevent" && d.direction === "preserve") &&
+            !(prev.direction === "prevent" && d.direction === "preserve" && !prev.eventMissOnly) &&
             (prev.reason !== d.reason || prev.sampleSize !== d.sampleSize || JSON.stringify(prev.evidence) !== JSON.stringify(d.evidence))) {
           d.revision = prev.revision + 1;
           sql.exec("UPDATE eval_suggestions SET body = ? WHERE id = ?", JSON.stringify(d), d.id);

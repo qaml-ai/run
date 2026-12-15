@@ -128,7 +128,8 @@ tests with the same scope checks (`agent:read`, `agent:run`, and `agent:admin` w
 `env` redaction (`"***"`) as `/v2/evals`:
 
 - `eval_suggestions` drafts cases from live traffic. Call with `{"action":"generate","agent":"support"}` or
-  substitute `definitionSlug` for `agent`. Optionally add a `goal`. Use `list` then `get` with `id` to review
+  substitute `definitionSlug` for `agent`. Scans include declared goal hits and misses. Optionally add a
+  free-text `goal` as a proposed rubric. Use `list` then `get` with `id` to review
   evidence and untrusted case text. For `edit`, `dismiss` or `accept`, include `id` and `revision`. Edit with a
   complete `case`. Accept with `slug` and `expectedVersion` (0 creates a set). Reads need `agent:read` and
   writes also need `agent:run`. No action runs a model or changes an agent.

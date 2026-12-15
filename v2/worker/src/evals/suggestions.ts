@@ -6,7 +6,7 @@ import { apiError } from "../lib/error-codes.ts";
 import { mapWithConcurrency } from "../lib/reliable.ts";
 import { queryIssues } from "../observability/issues.ts";
 import { redactTranscriptText } from "../ops-transcripts.ts";
-import { queryRuns } from "../runs-observability.ts";
+import { listTenantGoals, queryRuns } from "../runs-observability.ts";
 import { callTenantRpcOrPending, getTenantStub } from "../tenant-rpc.ts";
 import type { AuthContext, Env } from "../types.ts";
 import { mine, type Coverage, type Issue, type Target } from "./mine.ts";
@@ -18,8 +18,9 @@ async function generate(env: Env, tenantId: string, target: Target, goal?: strin
   const since = until - 7 * 86_400_000;
   const { agent } = target;
   const tenant = getTenantStub(env, tenantId);
-  const [page, admission, report] = await Promise.all([
+  const [page, { goals }, admission, report] = await Promise.all([
     queryRuns(env, tenantId, { ...target, since, until, limit: 50, status: "completed,failed" }),
+    listTenantGoals(env, tenantId, { enabled: true }),
     agent ? tenant.summarizeAdmissionEvents(admissionParams({ agent, since, until }, true)) : null,
     // An unconfigured warehouse or a late pipeline must not block index-only suggestions.
     queryIssues(env, tenantId, { since, until, ...(agent && { agentId: agent }) }).catch(() => null),
@@ -42,7 +43,7 @@ async function generate(env: Env, tenantId: string, target: Target, goal?: strin
     issuesTruncated: report?.truncated, freshnessLagMs: report?.coverage.freshnessLagMs, deliveryDrops: report?.coverage.deliveryDrops,
   };
   const host = primaryHostname(env);
-  const drafts = mine(target, goal, runs, samples, issues, coverage, host ? "https://" + host : "");
+  const drafts = mine(target, goal, runs, samples, issues, coverage, host ? "https://" + host : "", goals);
   const created = await callTenantRpcOrPending("evalSaveDrafts", () => evalsStub(env, tenantId).evalSaveDrafts(drafts), "Eval store");
   return { coverage, created };
 }
@@ -68,7 +69,7 @@ export async function handleSuggestions(env: Env, auth: AuthContext, action: Act
   const { tenantId } = auth;
   const tenant = getTenantStub(env, tenantId);
   const store = evalsStub(env, tenantId);
-  const live = async (ids: string[]) => new Set(await callTenantRpcOrPending("liveAgentIds", () => tenant.liveAgentIds(ids)));
+  const live = async (ids: string[]) => new Set(await callTenantRpcOrPending("liveRunIds", () => tenant.liveRunIds(ids)));
   if (action === "generate" || action === "list") {
     let target: Target | undefined;
     if (args.agent !== undefined) {
@@ -88,14 +89,14 @@ export async function handleSuggestions(env: Env, auth: AuthContext, action: Act
       throw apiError("invalid_request", "Invalid suggestion cursor");
     }
     const page = await callTenantRpcOrPending("evalListDrafts", () => store.evalListDrafts(target, cursor), "Eval store");
-    const agents = await live(page.suggestions.map(d => d.sourceAgentId));
-    return { ...page, suggestions: page.suggestions.filter(d => agents.has(d.sourceAgentId)) };
+    const runs = await live(page.suggestions.map(d => d.exampleRunId));
+    return { ...page, suggestions: page.suggestions.filter(d => runs.has(d.exampleRunId)) };
   }
 
   const id = required(args.id, "id");
   const draft = await callTenantRpcOrPending("evalGetDraft", () => store.evalGetDraft(id, action !== "get"), "Eval store");
-  const agents = await live(draft.evidence.map(r => r.agentId));
-  if (!agents.has(draft.evidence[0].agentId)) throw apiError("not_found", "Suggestion source no longer available");
+  const runs = await live(draft.evidence.map(r => r.runId));
+  if (!runs.has(draft.evidence[0].runId)) throw apiError("not_found", "Suggestion source no longer available");
   const review = async () => {
     if (action === "get") return draft;
     const { revision, expectedVersion } = args;
@@ -111,5 +112,5 @@ export async function handleSuggestions(env: Env, auth: AuthContext, action: Act
     return store.evalReviewDraft(id, action === "edit" ? { action, revision, case: args.case } : { action, revision });
   };
   const result = await review();
-  return { ...result, evidence: result.evidence.filter(r => agents.has(r.agentId)) };
+  return { ...result, evidence: result.evidence.filter(r => runs.has(r.runId)) };
 }

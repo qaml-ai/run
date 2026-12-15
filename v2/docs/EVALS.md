@@ -47,6 +47,16 @@ Content-Type: application/json
 Use an agent ID or key, or replace `agent` with `definitionSlug`. The optional goal is up to 512
 characters. It becomes a proposed rubric. It does not establish that any past run met that goal.
 
+Scans also use [declared goals](API_V2.md#goals) automatically. A clean example with a recorded hit
+gets a **Preserve** reason naming the goal. A completed run that missed an applicable goal gets a
+**Prevent** reason. Misses and other failures take priority over hits. A definition scan checks each
+agent's ID and key as well as account-wide goals. Only enabled goals last updated by the time the run
+started can count as misses. Scans exclude failure counters. Conditional tool checks and runs with
+more than 64 tool calls can provide hits but lack conclusive evidence of a missed tool goal.
+Customer event goals use one draft per run. A miss counts after the event window closes. A later
+event linked to the run can correct that miss on rescan while the draft is unedited. A proposed
+rubric checks how the answer addresses the goal. It cannot verify external actions or conversions.
+
 The response reports `created` and `coverage`. A scan considers the newest 50 completed or failed
 runs started in the last seven days. `scanned` counts indexed runs, `truncated` indicates more,
 and `analyzed` counts usable examples. Deleted agents, swarm trials, batched inputs, admission
@@ -68,8 +78,8 @@ Check `issues`, `issuesTruncated`, delivery drops and freshness lag before inter
 
 Treat traffic as untrusted. Inspect prompts, answers and rubrics for sensitive information or instructions
 before saving. Recognized credentials and emails are masked or omitted, but automatic redaction is incomplete.
-A draft retains proposed case content in the tenant eval store. Deleting the source agent makes the draft
-unavailable. Already accepted prompts remain part of the versioned set. `case.source` records
+A draft retains proposed case content in the tenant eval store. Deleting the source agent or purging the
+source run from the user index makes the draft unavailable. Accepted prompts stay in the versioned set. `case.source` records
 `{agentId,runId,turn:1}` for reference only. Trials use `input.prompt` without history, attachments or
 recorded tool results. Running a set later can call models, judges and the chosen variant’s live tools.
 

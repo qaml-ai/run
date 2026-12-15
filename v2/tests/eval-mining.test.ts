@@ -2,17 +2,69 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { gradeDeterministic, normalizeEvalSetInput } from "../worker/src/evals/graders.ts";
 import { mine, type Coverage, type Sample } from "../worker/src/evals/mine.ts";
+import type { GoalDefinition } from "../worker/src/lib/goal-matcher.ts";
 
 const target = { definitionSlug: "support" };
 const coverage: Coverage = { since: 0, until: 1, scanned: 3, analyzed: 3, truncated: true, issues: "available" };
 const run = {
-  agentId: "a", runId: "one", configHash: "hash", status: "completed" as const,
+  agentId: "a", agentKey: "desk", runId: "one", startedAt: 10, endedAt: 20, goals: [], configHash: "hash", status: "completed" as const,
   failedTools: [], toolCallCount: 0, toolErrorCount: 0, errorCode: null,
 };
 const sample: Sample = {
   id: run.runId, prompt: "Was my order refunded?", answer: "Your refund was processed.",
   responses: 2, outputTokens: 100,
 };
+
+test("definition scans separate a missed goal from a hit and keep failures ahead of hits", () => {
+  const lookup: GoalDefinition = {
+    slug: "verify", agent: "desk", enabled: true, name: "Verify", description: "", createdAt: 1, updatedAt: 1,
+    source: "runtime", matcher: { kind: "tool_call", tool: "lookup" },
+  };
+  const hit = { ...run, runId: "hit", goals: [{ goal: "verify", at: 20, source: "runtime" as const }] };
+  const [good, bad] = mine(target, undefined, [run, hit], [sample, { ...sample, id: "hit" }], new Map(), coverage, "", [lookup]);
+  assert.equal(good.direction, "preserve");
+  assert.match(good.reason, /hit goal verify/);
+  assert.equal(good.case.graders![0].type, "exact");
+  assert.equal(bad.direction, "prevent");
+  assert.match(bad.reason, /Missed goal verify/);
+  assert.equal(bad.case.graders![0].type, "llm");
+  assert.equal(bad.sampleSize, 1);
+  const [structured] = mine(target, undefined, [run], [{ ...sample, schema: { type: "object" } }], new Map(), coverage, "", [lookup]);
+  const [schema, check] = structured.case.graders!;
+  assert.equal(schema.type, "output_schema");
+  assert.ok(check.type === "llm" && check.rubric.includes("verify"));
+  const [recovery] = mine(target, undefined, [hit], [{ ...sample, id: "hit", corrected: true }], new Map(), coverage, "", [lookup]);
+  assert.equal(recovery.direction, "prevent");
+  assert.match(recovery.reason, /correction/);
+});
+
+test("ignore out-of-scope, changed, pending and failure-counting goals when inferring misses", () => {
+  const paid: GoalDefinition = {
+    slug: "paid", agent: null, enabled: true, name: "Paid", description: "", createdAt: 1, updatedAt: 1,
+    source: "customer", matcher: { kind: "customer_event", event: "paid", windowMs: 60_000 },
+  };
+  const goals: GoalDefinition[] = [
+    paid, { ...paid, agent: "other", slug: "other" }, { ...paid, updatedAt: 11, slug: "new" },
+    { ...paid, slug: "disabled", enabled: false },
+    { ...paid, slug: "review", matcher: { kind: "rubric_outcome", outcomeId: "unrelated" } },
+    { ...paid, slug: "fail", matcher: { kind: "run_status", status: "failed" } },
+    { ...paid, slug: "async", matcher: { kind: "tool_call", tool: "buy", argConditions: [{ path: "item", op: "exists" }] } },
+  ];
+  const scan = (until: number, hits: string[] = []) => mine(target, undefined,
+    [{ ...run, goals: hits.map(goal => ({ goal, source: paid.source, at: 30 })) }], [sample], new Map(), { ...coverage, until }, "", goals)[0];
+  const pending = scan(50);
+  assert.equal(pending.direction, "preserve");
+  const hit = scan(100, ["paid"]);
+  assert.equal(hit.id, pending.id, "a late event cannot reopen a dismissed completion");
+  assert.match(hit.reason, /hit goal paid/);
+  const missed = scan(60_021);
+  assert.equal(missed.reason, "Missed goal paid");
+  assert.equal(missed.id, pending.id);
+  assert.equal(missed.eventMissOnly, true);
+  const direct = scan(70_000, ["paid"]);
+  assert.equal(direct.id, missed.id);
+  assert.equal(direct.direction, "preserve");
+});
 
 test("an unsupported success claim and a confirmed refund score in opposite directions", () => {
   const failed = { ...run, failedTools: ["lookup"], toolCallCount: 2, toolErrorCount: 2 };

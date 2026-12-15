@@ -29,6 +29,9 @@ test("suggested evals from indexed traffic through review, versioned acceptance 
   const target = { agent: "desk" };
   await api("PUT", "/v2/definitions/help", { instructions: "Check refunds." });
   const created = await api("PUT", agent, { definition: "help" }, 201);
+  await api("PUT", "/v2/goals/done", { agent: "desk", matcher: { kind: "run_status", status: "completed" } }, 201);
+  await api("PUT", "/v2/goals/paid", { agent: created.id, matcher: { kind: "customer_event", event: "paid" } }, 201);
+  await api("PUT", "/v2/goals/lookup", { agent: "returns", matcher: { kind: "tool_call", tool: "lookup" } }, 201);
   assert.equal((await generate(target)).created, 0);
   const good = await api("POST", agent + "/runs", { prompt: "Confirm receipt R42.", wait: true });
   const schema = { type: "object", properties: { status: { type: "string" } }, required: ["status"], additionalProperties: false };
@@ -39,11 +42,11 @@ test("suggested evals from indexed traffic through review, versioned acceptance 
   const calls = stack.luna.calls;
   assert.ok(calls >= 2);
   const config = (await get(agent)).configHash;
-  async function waitForIndex(deleted: boolean) {
+  async function waitForIndex(deleted: boolean, id = created.id, count = 2) {
     const deadline = Date.now() + 30_000;
     do {
-      const { runs } = await get("/v2/runs?agent=" + created.id);
-      if (runs.length === 2 && runs.every((r: Json) => r.endedAt && r.agentDeleted === deleted)) return;
+      const { runs } = await get("/v2/runs?agent=" + id);
+      if (runs.length === count && runs.every((r: Json) => r.endedAt && r.agentDeleted === deleted)) return;
       await new Promise(resolve => setTimeout(resolve, 100));
     } while (Date.now() < deadline);
     assert.fail("Run index did not converge");
@@ -66,7 +69,13 @@ test("suggested evals from indexed traffic through review, versioned acceptance 
   const preserve = path("preserve");
   await api("GET", prevent, undefined, 404, other);
   const failure = await get(prevent);
+  const beforeEvent = await get(preserve);
+  assert.match(beforeEvent.reason, /hit goal done/);
+  await api("POST", "/v2/events", { actor: "shopper", name: "paid", runId: good.id }, 201);
+  assert.equal((await generate(target)).created, 0);
   const success = await get(preserve);
+  assert.equal(success.revision, beforeEvent.revision + 1);
+  assert.match(success.reason, /paid/);
   for (const [draft, run] of [[failure, bad], [success, good]]) {
     assert.equal(draft.sampleSize, 1);
     assert.ok(draft.reason);
@@ -76,6 +85,8 @@ test("suggested evals from indexed traffic through review, versioned acceptance 
     assert.ok(draft.case.graders.every((g: Json) => g.type !== "code"));
   }
   assert.match(success.case.input.prompt, /receipt R42/);
+  assert.match(success.reason, /hit goal done/);
+  assert.match(failure.reason, /Invalid structured output/);
   assert.match(failure.case.input.prompt, /\[redacted\]/);
   assert.ok(!JSON.stringify([success, failure]).includes("owner@example.org"));
   assert.ok(success.evidence[0].responses > 0);
@@ -143,5 +154,21 @@ test("suggested evals from indexed traffic through review, versioned acceptance 
   await api("GET", removed, undefined, 404);
   await api("POST", removed + "/accept", { revision: byDefinition.revision, slug: "gone", expectedVersion: 0 }, 404);
   assert.equal((await generate({ definitionSlug: "help" })).coverage.analyzed, 0);
+
+  // A clean completion missed its own agent's goal. Purging the actor removes its run, leaving the agent live.
+  const returns = await api("PUT", "/v2/agents/returns", { definition: "help" }, 201);
+  const result = await api("POST", "/v2/agents/returns/runs", { actor: "buyer", prompt: "Look up R43.", wait: true });
+  assert.equal(result.status, "completed");
+  await waitForIndex(false, returns.id, 1);
+  await generate({ definitionSlug: "help" });
+  const inbox = suggestions + "?definitionSlug=help";
+  const [miss] = (await get(inbox)).suggestions;
+  assert.equal(miss.direction, "prevent");
+  assert.equal(miss.reason, "Missed goal lookup");
+  assert.equal(miss.exampleRunId, result.id);
+  assert.equal((await api("DELETE", "/v2/users/buyer")).deletedRuns, 1);
+  assert.deepEqual((await get(inbox)).suggestions, []);
+  await api("GET", suggestions + "/" + miss.id, undefined, 404);
+  await get("/v2/agents/returns");
   assert.deepEqual(stack.unexpectedOutbound, []);
 });
