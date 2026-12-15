@@ -259,6 +259,7 @@ test("Fix 3 (unit): web_fetch blocks SSRF URLs, redirect-to-loopback, excess hop
   assert.deepEqual(visited, ["https://public.example.com/old", "https://public.example.com/new"]);
   assert.equal(okRes.url, "https://public.example.com/new");
   assert.equal(okRes.body, "hello world");
+  assert.equal(okRes.truncated, false);
 
   // Excessive redirects (> 5 hops) rejected
   await assert.rejects(
@@ -303,6 +304,7 @@ test("Fix 3 (unit): web_fetch blocks SSRF URLs, redirect-to-loopback, excess hop
   assert.equal(truncRes.status, 200);
   assert.equal(truncRes.body.length, 100);
   assert.equal(truncRes.body, "a".repeat(100));
+  assert.equal(truncRes.truncated, true);
   assert.equal(cancelled, true, "stream must be cancelled once maxBytes is reached");
   assert.ok(pulls <= 2, `Expected stream to cancel early, got ${pulls} pulls`);
 
@@ -314,6 +316,7 @@ test("Fix 3 (unit): web_fetch blocks SSRF URLs, redirect-to-loopback, excess hop
   );
   assert.equal(pageRes.status, 200);
   assert.equal(pageRes.body.length, 16_000);
+  assert.equal(pageRes.truncated, true);
 });
 
 test("Fix 3 (unit): custom HTTP webhook tools block SSRF in prod, block redirects, and bound response bodies", async () => {

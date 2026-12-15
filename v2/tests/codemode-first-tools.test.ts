@@ -21,6 +21,7 @@ import { checkWorkerConfig } from "../scripts/check-worker-config.ts";
 import { CamelRun } from "../sdk/src/index.ts";
 import {
   CODEMODE_MAX_TIMEOUT_MS,
+  createCodemodeAttachOutputExtension,
   createCodemodeAttachmentsExtension,
   memoryAttachmentStore,
 } from "../worker/src/pi/codemode-attachments.ts";
@@ -187,6 +188,22 @@ describe("codemode-first unit invariants", () => {
       arguments: { code: "return 1;" },
     });
     assert.equal(allowed, undefined);
+  });
+
+  it("keeps model and typed output intact and rejects text too large for durable replay", () => {
+    const ext = createCodemodeAttachOutputExtension({ store: memoryAttachmentStore() });
+    const { afterTool } = (ext.hooks![0] as unknown as {
+      handlers: { afterTool(call: unknown, result: unknown): { isError?: boolean; output: { text: string }[] } | undefined };
+    }).handlers;
+    const output = [{ type: "text", text: "雪".repeat(700_000) }];
+    const call = { id: "c1", name: "web_search" };
+    const nested = { ...call, parent: { callId: "outer" } };
+    assert.equal(afterTool(call, { output }), undefined);
+    assert.equal(afterTool(nested, { output, structuredOutput: { ok: true } }), undefined);
+    assert.equal(afterTool(nested, { output, isError: true }), undefined);
+    const result = afterTool(nested, { output });
+    assert.equal(result?.isError, true);
+    assert.match(result!.output[0]!.text, /exceeds the SQLite replay limit/);
   });
 
   it("checkWorkerConfig rejects API Worker configs that bind AGENT_DO without CODEMODE_SANDBOX", () => {
@@ -468,7 +485,9 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
       const original = globalThis.fetch;
       globalThis.fetch = (input, init) => {
         for (const status of [403, 429]) {
-          if (String(input) === "https://example.org/" + status) return Promise.resolve(new Response("blocked", {status}));
+          if (String(input) === "https://example.org/" + status) {
+            return Promise.resolve(Response.json({message: "blocked".repeat(6000)}, {status}));
+          }
         }
         return original(input, init);
       };
@@ -734,6 +753,54 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
       for (const status of [403, 429]) assert.ok(message.includes(status + "=" +
         (enabled ? "HTTP " + status + " on raw fetch(); for web pages use tools.web_fetch" : "absent")), message);
     }
+  });
+
+  it("parses complete nested MCP JSON beyond the model's 50 KiB output limit across an approval", async () => {
+    const agent = await putAgent("large-nested-json", {
+      model: "anthropic/claude-haiku-5-5", builtins: ["codemode", "web_fetch"], approvalRequired: ["web_fetch"],
+      mcpServers: [{ name: "crm", url: mcpUrl }],
+    });
+    const before = modelBodies.length;
+    const calls = mcpCalls.length;
+    scriptedReplies.push(
+      [{ type: "tool_use", name: "codemode", input: { code: `
+        const id = "x".repeat(60_000);
+        const raw = await tools.crm__lookup({id});
+        console.log("received " + raw.length + " characters");
+        const {record, status} = JSON.parse(raw);
+        await tools.web_fetch({url: "https://example.org/403", maxChars: 100});
+        return "lookup=" + status + "|" + (record.id === id);
+      ` } }],
+      [{ type: "text", text: "Done" }],
+    );
+    const paused = await agent.run("Check a large record");
+    assert.equal(paused.status, "input_required");
+    assert.equal((await agent.answerInput(paused.inputs[0]!.id, { approved: true })).status, "completed");
+    assert.equal(mcpCalls.length - calls, 1, "replay must reuse the stored result");
+    const message = JSON.stringify(modelBodies[before + 1]!.messages?.at(-1));
+    assert.ok(message.includes("lookup=active|true"), message.slice(0, 1000));
+    assert.ok(!message.includes("x".repeat(1000)));
+  });
+
+  it("keeps web_fetch JSON parseable when maxChars clips only the mirrored body", async () => {
+    const agent = await putAgent("large-web-fetch", {
+      model: "anthropic/claude-haiku-5-5", builtins: ["codemode", "web_fetch"],
+    });
+    const before = modelBodies.length;
+    scriptedReplies.push(
+      [{ type: "tool_use", name: "codemode", input: { code: `
+        const url = "https://example.org/403";
+        const clipped = JSON.parse(await tools.web_fetch({url, maxChars: 40000}));
+        const full = JSON.parse(await tools.web_fetch({url, maxChars: 52000}));
+        return [clipped.status, clipped.body.length, clipped.truncated,
+          clipped.body === clipped.pages[0].body, full.body.startsWith(clipped.body),
+          full.truncated, JSON.parse(full.body).message.length].join("|");
+      ` } }],
+      [{ type: "text", text: "Done" }],
+    );
+    assert.equal((await agent.run("Read a long response")).status, "completed");
+    const message = JSON.stringify(modelBodies[before + 1]!.messages?.at(-1));
+    assert.ok(message.includes("403|40000|true|true|true|false|42000"), message.slice(0, 1000));
   });
 
   it("downloads bytes through the sandbox DO and commits both write forms to camelFS", async () => {

@@ -2270,6 +2270,24 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
     assert.equal(readCompatRun.status, "completed");
     assert.match(readCompatRun.text, /delete me/);
 
+    // Nested reads return text to the script, including ranges from a different commit.
+    const reader = await camel.agents.upsert("git-codemode-reader", {
+      model: "mock/default",
+      repoId: repo.repoId,
+      builtins: ["files", "codemode"],
+    });
+    const code = [
+      'const path = "src/app.ts";',
+      `const at = "${w2.commit}";`,
+      'const current = await tools.read({ path, start_line: 2, end_line: 2 });',
+      'const historical = await tools.read({ path, at, start_line: 2, end_line: 2 });',
+      'const whole = await tools.read({ path, at });',
+      'return [current, historical, whole.trim().split("\\n").pop()].join(" | ");',
+    ].join(" ");
+    const nested = await reader.run(`Read via codemode [CALL:codemode ${JSON.stringify({ code })}]`);
+    assert.equal(nested.status, "completed");
+    assert.match(nested.text, /2: const b = 2; \| 2: const b = 20; \| const d = 4;/);
+
     // edit with multiple matches must return an actionable uniqueness error.
     const multiMatchRun = await agent.run(
       `Try ambiguous edit [CALL:edit({"path":"big.txt","edits":[{"oldText":"DUP_TOKEN","newText":"FIXED"}]})]`,

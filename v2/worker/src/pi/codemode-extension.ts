@@ -548,7 +548,13 @@ async function executeParkableCodemode(
           scheduleBarrierCheck();
         }
         try {
-          return await nested.result(callContext);
+          const result = await nested.result(callContext);
+          const details = result.details;
+          if (!result.isError && result.structuredOutput === "" && details && typeof details === "object" &&
+              "camelRunNestedText" in details && typeof details.camelRunNestedText === "string") {
+            return { ...result, structuredOutput: details.camelRunNestedText, details: details.original };
+          }
+          return result;
         } finally {
           if (vmCallId !== undefined) {
             activeNested.delete(vmCallId);
