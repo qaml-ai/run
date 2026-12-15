@@ -54,13 +54,12 @@ function staticClosure(outputs: Outputs): { loaded: Set<string>; inputs: string[
 }
 
 function readEnvNames(outputs: Outputs): string[] {
-  // worker/src and shared/ (e.g. shared/public-hosts.ts reads PUBLIC_HOSTNAMES); inputs are relative to the cwd.
-  const local = (i: string) => /(?:^|\/)((?:worker\/src|shared)\/.*)$/.exec(i)?.[1];
+  // Keep esbuild's cwd-relative paths so shared/ at the repo root and v2/shared/ stay distinct.
   const sources = new Set(Object.values(outputs).flatMap((o) => Object.keys(o.inputs))
-    .filter((i) => !i.includes("node_modules")).flatMap((i) => local(i) ?? []));
+    .filter((i) => !i.includes("node_modules") && /(?:^|\/)(?:worker\/src|shared)\//.test(i)));
   const read = new Set<string>();
   for (const file of sources) {
-    const text = readFileSync(join(import.meta.dirname, "..", file), "utf8")
+    const text = readFileSync(file, "utf8")
       .replace(/\/\*[\s\S]*?\*\//g, "")
       .replace(/(^|[^:"'`\\])\/\/.*$/gm, "$1");
     for (const m of text.matchAll(/(?<!\bprocess\.)\benv\??\.([A-Z][A-Z0-9_]+)\b/g)) read.add(m[1]!);
