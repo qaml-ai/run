@@ -123,7 +123,7 @@ export function recordTerminalRunAnalytics(t: Agent, runId: string, defaultModel
   // Terminal paths outside pi's run settlement (admission failures, cancellations) also keep the object resident while
   // the agent's VM is up (maintenance.ts); pi's settled runs do it in onRunSettled.
   scheduleKeepResident(t);
-  if (!t.env.ANALYTICS) return;
+  if (!t.env.ANALYTICS && !t.env.ANALYTICS_PIPELINE) return;
   const pending = emitTerminalRunAnalytics(t, runId, defaultModel);
   if (pending) t.ctx.waitUntil(pending);
 }
@@ -136,6 +136,7 @@ function emitTerminalRunAnalytics(t: Agent, runId: string, defaultModel?: string
     // Followers mirror another run's usage. Count only the run that executed it.
     const row = t.ctx.storage.sql.exec<{
       status: string;
+      actor: string | null;
       started_at: number;
       ended_at: number | null;
       usage_json: string;
@@ -145,7 +146,7 @@ function emitTerminalRunAnalytics(t: Agent, runId: string, defaultModel?: string
       config_hash: string | null;
       billing_model: string | null;
     }>(
-      `SELECT status, config_hash, billing_model, started_at, ended_at, usage_json, error_json,
+      `SELECT status, actor, config_hash, billing_model, started_at, ended_at, usage_json, error_json,
                 json_array_length(tool_calls_json) AS tool_call_count,
                 json_array_length(files_changed_json) AS files_changed_count
          FROM runs WHERE id = ?1 AND batched_into IS NULL LIMIT 1`,
@@ -162,6 +163,7 @@ function emitTerminalRunAnalytics(t: Agent, runId: string, defaultModel?: string
       runId,
       status,
       model,
+      actor: row.actor ?? undefined,
       configHash: row.config_hash ?? undefined,
       definitionSlug: cfg.definition ?? "",
       billingMode: usage.byok ? "byok" : "platform",
@@ -772,7 +774,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
     releaseUnusedPreacquiredHint(t, cfg.tenantId, hints);
     const targetRunId = steerTarget;
     const steerRunId = randomId("run", 8);
-    await getTenantStub(t.env, cfg.tenantId).admitAbuseRun(steerRunId, hints?.origin, cfg.id);
+    await getTenantStub(t.env, cfg.tenantId).admitAbuseRun(steerRunId, hints?.origin, cfg.id, actor);
     const now = Date.now();
 
     t.ctx.storage.sql.exec(
@@ -855,7 +857,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
     t.enqueuingRuns.add(runId);
     try {
       adm = await getTenantStub(t.env, cfg.tenantId).acquireOrEnqueueRun({
-        runId,
+        runId, actor,
         agentId: cfg.id,
         keyScope,
         model: resolvedCfg.model,
@@ -878,7 +880,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
         }
         if (!(hints?.runAdmitted && hints.runId === runId)) {
           try {
-            await getTenantStub(t.env, cfg.tenantId).admitAbuseRun(runId, hints?.origin, cfg.id);
+            await getTenantStub(t.env, cfg.tenantId).admitAbuseRun(runId, hints?.origin, cfg.id, actor);
           } catch (abuseErr) {
             deleteQueuedRunTx(t, runId, "status = 'queued'", hints?.backgroundInputId);
             rejectRunWaiters(t, runId, abuseErr);
@@ -983,7 +985,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
   }
 
   // The Worker's authorizeAndPrepareRun admits a run it prepared; anything else is admitted here.
-  if (!(hints?.runAdmitted && hints.runId === runId)) await getTenantStub(t.env, cfg.tenantId).admitAbuseRun(runId, hints?.origin, cfg.id);
+  if (!(hints?.runAdmitted && hints.runId === runId)) await getTenantStub(t.env, cfg.tenantId).admitAbuseRun(runId, hints?.origin, cfg.id, actor);
 
   // Supersede parked input_required runs unless explicitly suppressed
   if (body.supersedeInputs !== false) await supersedePendingInputs(t, actor);
@@ -1201,9 +1203,8 @@ export async function executeSingleRunWithLease(t: Agent, runId: string, prompt:
     if (readMemoryMounts(t)) await syncMemoryMounts(t, "turn_start", runId);
     if (!slotAcquired || hints?.refreshSlot) {
       try {
-        const slot = hints?.refreshSlot
-          ? await tenantStub.acquireSlot(runId, cfg.id, undefined, { keyScope })
-          : await tenantStub.acquireSlot(runId, cfg.id);
+        const slot = await tenantStub.acquireSlot(runId, cfg.id, undefined,
+          hints?.refreshSlot ? { keyScope } : undefined, { actor: runActor(t, runId) });
         hints = {
           ...hints,
           defaultModel: slot.defaultModel,
@@ -2230,7 +2231,7 @@ export async function recoverEnqueuingRuns(t: Agent, now = Date.now()): Promise<
     const expireOrphan = async (message: string) => {
       const { failed } = await failQueuedRun(t, row.id, "admission_queue_timeout", message);
       if (failed) forwardAdmission(t, cfg.tenantId, { kind: "queue_expired", errorCode: "admission_queue_timeout",
-        agentId: cfg.id, runId: row.id, limitValue: ENQUEUING_MAX_AGE_MS, waitMs: Math.max(0, now - row.started_at),
+        agentId: cfg.id, runId: row.id, actor: row.actor ?? undefined, limitValue: ENQUEUING_MAX_AGE_MS, waitMs: Math.max(0, now - row.started_at),
         origin: readAdmissionOrigin(t.ctx.storage.sql, row.id), detail: "orphan" });
     };
     if (now - Number(row.started_at) >= ENQUEUING_MAX_AGE_MS || (retry?.attempts ?? 0) >= ENQUEUING_MAX_RECOVERY_ATTEMPTS) {
@@ -2243,7 +2244,7 @@ export async function recoverEnqueuingRuns(t: Agent, now = Date.now()): Promise<
     try {
       resolvedCfg ??= await t.ensurePiEngine().resolveDefaultConfig(cfg).catch(() => cfg);
       const adm = await tenantStub.acquireOrEnqueueRun({
-        runId: row.id,
+        runId: row.id, actor: row.actor ?? undefined,
         agentId: cfg.id,
         keyScope: row.billing_key_scope ?? cfg.keyScope ?? null,
         model: resolvedCfg.model,

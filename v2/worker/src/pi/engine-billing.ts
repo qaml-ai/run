@@ -451,7 +451,7 @@ export function browserSessions(t: Engine): BrowserSessionManager {
     onLimitRefusal(runId, detail, limitValue, observedValue) {
       const cfg = t.host.getConfig();
       forwardAdmission(t.host, cfg.tenantId, { kind: "browser_limit", errorCode: "browser_session_limit",
-        agentId: cfg.id, runId: runId ?? undefined, detail, limitValue, observedValue,
+        agentId: cfg.id, runId: runId ?? undefined, actor: sessionUsageIdentity(t, runId)?.actor, detail, limitValue, observedValue,
         origin: runId ? readAdmissionOrigin(t.host.ctx.storage.sql, runId) : "agent" });
     },
     env: t.host.env,

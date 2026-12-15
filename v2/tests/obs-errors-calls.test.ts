@@ -467,6 +467,10 @@ test("E2E Worker -> AgentDO/TenantDO outbox -> Basin SQL stand-in -> GET /v2/iss
     assert.ok(Array.isArray(failedSummary.failedTools) && failedSummary.failedTools.includes("history_read"),
       `expected history_read in failedTools: ${JSON.stringify(failedSummary.failedTools)}`);
     assert.equal(failedSummary.error?.layer, "harness");
+    assert.equal(failedSummary.actor, "enduser-alice");
+    assert.equal(failedSummary.userId, "usr_canonical_alice");
+    const scoped = await api("GET", "/v2/runs?tool=history_read&errorLayer=harness&userId=usr_canonical_alice");
+    assert.deepEqual(scoped.json.runs.map((r: { runId: string }) => r.runId), [failedRun.json.id]);
     const byTool = await api("GET", "/v2/runs?tool=history_read");
     assert.ok((byTool.json.runs as Array<unknown>).length >= 1);
 
@@ -497,7 +501,7 @@ test("E2E Worker -> AgentDO/TenantDO outbox -> Basin SQL stand-in -> GET /v2/iss
     // The admission transaction rolls back. Both telemetry records must survive it.
     const runId = crypto.randomUUID();
     const model = "mock/default";
-    const refusal = await api("POST", "/__obs-test/refuse", { tenantId: created.tenantId, agentId, runId, model });
+    const refusal = await api("POST", "/__obs-test/refuse", { tenantId: created.tenantId, agentId, runId, model, actor: "enduser-alice" });
     assert.equal(refusal.status, 429);
     assert.equal(refusal.json.code, "rate_limited");
     const events = await api("GET", "/v2/admission-events?kind=rate_limited");
@@ -510,6 +514,8 @@ test("E2E Worker -> AgentDO/TenantDO outbox -> Basin SQL stand-in -> GET /v2/iss
     assert.equal(errors[0].issue_key, "admission:rate_limit");
     assert.equal(errors[0].raw_code, "rate_limited");
     assert.equal(errors[0].model, model);
+    assert.equal(errors[0].actor, "enduser-alice");
+    assert.equal(errors[0].user_id, "usr_canonical_alice");
 
     // Check Basin SQL 80013 Unauthorized and 503 Unavailable return strict 503 analytics_backend_unavailable (never silent fallback).
     standin.setFailMode("unauthorized");

@@ -1,4 +1,3 @@
-import { listRuns, scanOpsRuns, summarize } from "./tenant/runs-index.ts";
 import type { RunsListQuery, RunsSummaryQuery } from "./runs-observability.ts";
 import * as admission from "./tenant/admission-events.ts";
 import type { AdmissionInput, AdmissionOrigin, AdmissionParams } from "./admission-events.ts";
@@ -29,6 +28,8 @@ import * as accountEmail from "./tenant/account-email.ts";
 import * as accountSessions from "./tenant/account-sessions.ts";
 import * as accounts from "./tenant/accounts.ts";
 import * as admissionQueue from "./tenant/admission-queue.ts";
+import type * as users from "./tenant/users.ts";
+import type * as goals from "./tenant/goals.ts";
 import * as agents from "./tenant/agents.ts";
 import * as channels from "./tenant/channels.ts";
 import * as cmaEndpoints from "./tenant/cma-webhooks.ts";
@@ -151,7 +152,7 @@ export class TenantDO extends DurableObject<Env> {
   async checkOAuthAccess(input: OAuthAccess) { return abuse.checkOAuthAccess(tenant(this), input); }
   oauthGrantMayUseCredentials(accountId: string | null) { return abuse.oauthGrantMayUseCredentials(tenant(this), accountId); }
   assertAccountAccess(): Promise<void> { return abuse.assertAccountAccess(tenant(this)); }
-  admitAbuseRun(id: string, origin?: AdmissionOrigin, agentId?: string): Promise<void> { return abuse.admitAbuseRun(tenant(this), id, origin, agentId); }
+  admitAbuseRun(id: string, origin?: AdmissionOrigin, agentId?: string, actor?: string): Promise<void> { return abuse.admitAbuseRun(tenant(this), id, origin, agentId, actor); }
   admitAbuseStorage(objects: Array<{key:string;bytes:number}>): Promise<void> { return abuse.admitAbuseStorage(tenant(this), objects); }
   preserveAbuseStorage(objects:Array<{key:string;bytes:number}>): Promise<void> { return abuse.preserveAbuseStorage(tenant(this), objects); }
   beginAbuseStorageWrite(key:string, bytes:number): Promise<string> { return abuse.beginAbuseStorageWrite(tenant(this), key, bytes); }
@@ -308,14 +309,14 @@ export class TenantDO extends DurableObject<Env> {
   getInfraCredit(): Promise<InfraCreditRecord | null> { return ledger.getInfraCredit(tenant(this)); }
   grantInfraCredit(input: Parameters<typeof ledger.grantInfraCredit>[1]): Promise<InfraCreditRecord> { return ledger.grantInfraCredit(tenant(this), input); }
   settleUsage(input: Parameters<typeof ledger.settleUsage>[1]): Promise<{ settled: true; infraCoveredUsd?: number }> { return ledger.settleUsage(tenant(this), input); }
-  acquireSlot(runId: string, agentId: string, ttlMs = 600_000, prefetchDefaultFor?: { keyScope: string | null }, opts?: { consumeRateToken?: boolean; origin?: AdmissionOrigin }): ReturnType<typeof agents.acquireSlot> { return agents.acquireSlot(tenant(this), runId, agentId, ttlMs, prefetchDefaultFor, opts); }
+  acquireSlot(runId: string, agentId: string, ttlMs = 600_000, prefetchDefaultFor?: { keyScope: string | null }, opts?: { consumeRateToken?: boolean; origin?: AdmissionOrigin; actor?: string }): ReturnType<typeof agents.acquireSlot> { return agents.acquireSlot(tenant(this), runId, agentId, ttlMs, prefetchDefaultFor, opts); }
   renewSlot(runId: string, agentId: string, ttlMs = 600_000): Promise<{ expiresAt: number }> { return agents.renewSlot(tenant(this), runId, agentId, ttlMs); }
   releaseSlot(runId: string, reportOpts?: agents.ReleaseSlotReportOpts): Promise<agents.ReleaseSlotResult> {
     return agents.releaseSlot(tenant(this), runId, reportOpts);
   }
   acquireOrEnqueueRun(input: Parameters<typeof admissionQueue.acquireOrEnqueueRun>[1] & { origin?: AdmissionOrigin }): ReturnType<typeof admissionQueue.acquireOrEnqueueRun> {
     return admissionQueue.acquireOrEnqueueRun(tenant(this), input)
-      .catch(error => abuse.rethrowQuota(tenant(this), error, input.origin, input.runId, input.agentId));
+      .catch(error => abuse.rethrowQuota(tenant(this), error, input.origin, input.runId, input.agentId, input.actor));
   }
   acquireOrEnqueueStatelessRun(input: Parameters<typeof admissionQueue.acquireOrEnqueueStatelessRun>[1]) {
     return admissionQueue.acquireOrEnqueueStatelessRun(tenant(this), input);
@@ -363,7 +364,7 @@ export class TenantDO extends DurableObject<Env> {
   authorizeAndPrepareNewAgent(params: PrepareAgentParams): Promise<PreparedAgent> { return agents.authorizeAndPrepareNewAgent(tenant(this), params); }
   authorizeAndPrepareRun(params: agents.AuthorizeAndPrepareRunParams & { origin?: AdmissionOrigin }): Promise<agents.AuthorizeAndPrepareRunResult> {
     return agents.authorizeAndPrepareRun(tenant(this), params)
-      .catch(error => abuse.rethrowQuota(tenant(this), error, params.origin, params.preacquireRunId));
+      .catch(error => abuse.rethrowQuota(tenant(this), error, params.origin, params.preacquireRunId, undefined, params.actor));
   }
   upsertAgentIndex(entry: Parameters<typeof agents.upsertAgentIndex>[1]): Promise<void> { return agents.upsertAgentIndex(tenant(this), entry); }
   updateAgentModel(agentId: string, model: string, revision: number, keyScope?: string | null): Promise<void> { return agents.updateAgentModel(tenant(this), agentId, model, revision, keyScope); }
@@ -382,18 +383,77 @@ export class TenantDO extends DurableObject<Env> {
   getTaskNotifySecret(): Promise<string> { return taskControl.getTaskNotifySecret(tenant(this)); }
   revealTaskNotifySecret(): Promise<{ secret: string }> { return taskControl.revealTaskNotifySecret(tenant(this)); }
   rotateTaskNotifySecret(): Promise<{ secret: string }> { return taskControl.rotateTaskNotifySecret(tenant(this)); }
-  async scanOpsRuns(q: Parameters<typeof scanOpsRuns>[2]) {
+  async scanOpsRuns(q: Parameters<typeof import("./tenant/runs-index.ts").scanOpsRuns>[2]) {
+    const { scanOpsRuns } = await import("./tenant/runs-index.ts");
     if (runtime.neverInitialized(tenant(this))) return null;
     const { id } = accounts.requireProfile(tenant(this));
     const sql = this.ctx.storage.sql;
     return { ...scanOpsRuns(sql, id, q), admission: q.failures ? null : admission.opsAdmissionCounts(sql, q) };
   }
+  async listUsers(query: users.UsersListQuery = {}) {
+    const users = await import("./tenant/users.ts");
+    accounts.requireProfile(tenant(this));
+    return users.listUsers(this.ctx.storage.sql, query);
+  }
+  async getUser(id: string) {
+    const users = await import("./tenant/users.ts");
+    accounts.requireProfile(tenant(this));
+    return users.getUser(this.ctx.storage.sql, id);
+  }
+  async linkUserAliases(userId: string, aliases: string[]) {
+    const users = await import("./tenant/users.ts");
+    accounts.requireProfile(tenant(this));
+    return this.ctx.storage.transactionSync(() => users.linkUserAliases(this.ctx.storage.sql, userId, aliases));
+  }
+  async unlinkUserAlias(userId: string, alias: string) {
+    const users = await import("./tenant/users.ts");
+    accounts.requireProfile(tenant(this));
+    return this.ctx.storage.transactionSync(() => users.unlinkUserAlias(this.ctx.storage.sql, userId, alias));
+  }
+  async purgeUser(userId: string) {
+    const users = await import("./tenant/users.ts");
+    accounts.requireProfile(tenant(this));
+    return this.ctx.storage.transactionSync(() => users.purgeUser(this.ctx.storage.sql, userId));
+  }
+  async listGoals(opts?: Parameters<typeof goals.listGoals>[1]) {
+    const goals = await import("./tenant/goals.ts");
+    accounts.requireProfile(tenant(this));
+    return goals.listGoals(this.ctx.storage.sql, opts);
+  }
+  async getGoal(slug: string) {
+    const goals = await import("./tenant/goals.ts");
+    accounts.requireProfile(tenant(this));
+    return goals.getGoal(this.ctx.storage.sql, slug);
+  }
+  async upsertGoal(slug: string, raw: unknown) {
+    const goals = await import("./tenant/goals.ts");
+    accounts.requireProfile(tenant(this));
+    return this.ctx.storage.transactionSync(() => goals.upsertGoal(this.ctx.storage.sql, slug, raw));
+  }
+  async deleteGoal(slug: string) {
+    const goals = await import("./tenant/goals.ts");
+    accounts.requireProfile(tenant(this));
+    return goals.deleteGoal(this.ctx.storage.sql, slug);
+  }
+  async recordCustomerEvent(input: unknown) {
+    const goals = await import("./tenant/goals.ts");
+    accounts.requireProfile(tenant(this));
+    return goals.recordCustomerEvent(tenant(this), input);
+  }
+  async listCustomerEvents(query: goals.EventsListQuery = {}) {
+    const goals = await import("./tenant/goals.ts");
+    accounts.requireProfile(tenant(this));
+    return goals.listEvents(this.ctx.storage.sql, query);
+  }
+  // Keep listing and aggregation off the cold path. Report ingestion imports only the synchronous writer.
   async queryRuns(query: RunsListQuery) {
     accounts.requireProfile(tenant(this));
+    const { listRuns } = await import("./tenant/runs-index.ts");
     return listRuns(this.ctx.storage.sql, query);
   }
   async summarizeRuns(query: RunsSummaryQuery) {
     accounts.requireProfile(tenant(this));
+    const { summarize } = await import("./tenant/runs-index.ts");
     return summarize(this.ctx.storage.sql, query);
   }
   async otelExport(action: "get" | "set" | "delete" | "test", agentId?: string, input?: unknown) {

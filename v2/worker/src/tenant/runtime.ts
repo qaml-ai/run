@@ -1,5 +1,6 @@
 // TenantDO schema (ensureSql) and alarm jobs.
 // Moved verbatim from the TenantDO class: each function takes the instance as `t` (see ./context.ts).
+import { ensureGoalsSchema, ensureUsersSchema } from "./obs-schema.ts";
 import type { Tenant } from "./context.ts";
 import { AUTO_TOP_UP_JOB } from "../auto-top-up.ts";
 import * as cmaWebhooks from "../compat/anthropic/webhook-store.ts";
@@ -373,8 +374,14 @@ export function ensureSql(t: Tenant): void {
     ["failed_tools_json", "TEXT NOT NULL DEFAULT '[]'"],
     ["error_layer", "TEXT NOT NULL DEFAULT ''"],
     ["error_category", "TEXT NOT NULL DEFAULT ''"],
+    ["actor", "TEXT NOT NULL DEFAULT ''"], ["user_id", "TEXT NOT NULL DEFAULT ''"],
+    ["goal_hits_json", "TEXT NOT NULL DEFAULT '[]'"],
   ]);
   sql.exec("CREATE INDEX IF NOT EXISTS idx_runs_index_started ON runs_index (started_at DESC, run_id DESC)");
+  ensureUsersSchema(sql);
+  ensureGoalsSchema(sql);
+  sql.exec("CREATE INDEX IF NOT EXISTS idx_runs_index_actor ON runs_index(actor, started_at DESC, run_id DESC) WHERE actor != ''");
+  sql.exec("CREATE INDEX IF NOT EXISTS idx_runs_index_user ON runs_index(user_id, started_at DESC, run_id DESC) WHERE user_id != ''");
   ensureColumns(sql, "agents_index", [
     ["model_revision", "INTEGER NOT NULL DEFAULT 0"],
     ["key_scope", "TEXT"],
@@ -463,12 +470,12 @@ export function ensureSql(t: Tenant): void {
     id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, kind TEXT NOT NULL,
     error_code TEXT, agent_id TEXT, run_id TEXT, limit_value INTEGER, observed_value INTEGER,
     wait_ms INTEGER, origin TEXT NOT NULL DEFAULT 'api', detail TEXT,
-    entry_kind TEXT, queue_position INTEGER, retry_after_ms INTEGER
+    entry_kind TEXT, queue_position INTEGER, retry_after_ms INTEGER, actor TEXT
   );
   CREATE INDEX IF NOT EXISTS idx_admission_events_at ON admission_events (at DESC, id DESC);
   CREATE UNIQUE INDEX IF NOT EXISTS idx_admission_expired_run ON admission_events(run_id) WHERE kind = 'queue_expired';`);
   ensureColumns(sql, "admission_events", [
-    ["entry_kind", "TEXT"], ["queue_position", "INTEGER"], ["retry_after_ms", "INTEGER"],
+    ["entry_kind", "TEXT"], ["queue_position", "INTEGER"], ["retry_after_ms", "INTEGER"], ["actor", "TEXT"],
   ]);
   ensureAdmissionQueueSchema(sql);
   ensureObsOutboxSchema(sql);

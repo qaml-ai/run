@@ -160,9 +160,9 @@ export function oauthGrantMayUseCredentials(t: Tenant, accountId: string | null)
 }
 
 // Only wrap the outermost transaction so a rollback cannot erase the event.
-export function rethrowQuota(t: Tenant, error: unknown, origin?: AdmissionOrigin, runId?: string, agentId?: string): never {
+export function rethrowQuota(t: Tenant, error: unknown, origin?: AdmissionOrigin, runId?: string, agentId?: string, actor?: string): never {
   if (error instanceof QuotaRefusal) recordAdmissionEventSync(t, { kind: "quota_refused", errorCode: error.code,
-    limitValue: error.limitValue, observedValue: error.observedValue, origin, runId, agentId });
+    limitValue: error.limitValue, observedValue: error.observedValue, origin, runId, agentId, actor });
   throw error;
 }
 
@@ -170,9 +170,9 @@ function withQuotaRecording<T>(t: Tenant, fn: () => T): T {
   try { return fn(); } catch (error) { return rethrowQuota(t, error); }
 }
 
-export async function admitAbuseRun(t: Tenant, id: string, origin?: AdmissionOrigin, agentId?: string): Promise<void> {
+export async function admitAbuseRun(t: Tenant, id: string, origin?: AdmissionOrigin, agentId?: string, actor?: string): Promise<void> {
   try { (await ensureAbuseIdentity(t)).admitRun(id); }
-  catch (error) { rethrowQuota(t, error, origin, id, agentId); }
+  catch (error) { rethrowQuota(t, error, origin, id, agentId, actor); }
 }
 
 export async function admitAbuseStorage(t: Tenant, objects: Array<{key:string;bytes:number}>): Promise<void> {

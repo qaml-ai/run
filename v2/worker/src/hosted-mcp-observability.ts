@@ -1,4 +1,8 @@
 import * as z from "zod";
+import { boundJsonReply } from "./hosted-mcp-integrations.ts";
+import type { RegisterFn } from "./lib/hosted-tool.ts";
+import { jsonBytes } from "./lib/mcp-reply.ts";
+import * as obs from "./runs-observability.ts";
 import { apiError } from "./lib/error-codes.ts";
 import { queryIssues, type IssuesResponse } from "./observability/issues.ts";
 import { MAX_RUN_REPLY_BYTES } from "./run-poll.ts";
@@ -8,17 +12,27 @@ import {
 import type { AuthContext, Env } from "./types.ts";
 
 export const OBSERVABILITY_MCP_INSTRUCTIONS =
-  "- Use query_runs for run metadata, summarize_runs for failure rates/spend, and query_issues for normalized errors grouped by issue key.";
+  "- Use query_runs for tenant run metadata and summarize_runs for failure rates, spend, latency and goal conversion. Use query_issues for normalized errors grouped by issue key. See observability for users, goals and customer events.";
 export const OBSERVABILITY_MCP_DOC = `# Run observability
 query_runs lists tenant runs newest first. Pass nextCursor back as cursor to continue.
-summarize_runs groups by model, agent, configHash, errorCode or UTC day (default 30d).
+summarize_runs groups by model, agent, configHash, errorCode, UTC day, actor or userId. The default window is 30 days.
+Both accept agent, status (comma-separated), model, errorCode, errorLayer, errorCategory, tool, configHash, definitionSlug, actor, userId, userFirstSeenSince, userFirstSeenUntil, goal, goalHit, since, until and limit.
+A goal alone filters query_runs to hits and gives conversion rates in summarize_runs. Set goalHit to filter either.
 query_issues queries Iceberg errors grouped by issueKey, layer, category, and tool (default 7d).
-Filters include agent, status, model, errorCode, errorLayer, errorCategory, tool, since, until, and limit. These queries require agent:read and cap replies at 40 KB.
+Times are ISO dates or epoch milliseconds. All three require agent:read and return at most 40 KB of JSON.
+Use goals_read and events_list to inspect goals and customer events. Tenant keys can also use users_read, users_write, goals_write and events_record.
+Goal matcher kinds are run_status, tool_call, rubric_outcome and customer_event.
+Issue filters include agent, status, model, errorCode, errorLayer, errorCategory, tool, since, until, and limit.
 With an admin API key, use get_otel_export for OTLP status, set_otel_export to replace the endpoint and headers,
 test_otel_export to send a test span and delete_otel_export to remove it. Pass agentId for an override.
 Set confirm to true for writes and test sends. Header values are masked on reads.`;
 
 const time = z.union([z.string(), z.number().int()]).optional();
+const text = z.string().optional();
+const bool = z.boolean().optional();
+const paging = { limit: z.number().int().min(1).max(200).optional(), cursor: text };
+const identity = { actor: text, userId: text };
+const goal = { goal: text, goalHit: bool };
 const filters = {
   agent: z.string().optional().describe("Agent ID or key, including deleted agents"),
   status: z.string().optional().describe("Comma-separated run statuses"),
@@ -29,9 +43,10 @@ const filters = {
   tool: z.string().optional().describe("Failed tool name"),
   configHash: z.string().optional(),
   definitionSlug: z.string().optional(),
+  ...identity, ...goal, userFirstSeenSince: time, userFirstSeenUntil: time,
   since: time,
   until: time,
-  limit: z.number().int().min(1).max(200).optional(),
+  limit: paging.limit,
 };
 export const observabilityToolSchemas = {
   query_runs: z.strictObject({ ...filters, cursor: z.string().optional() }),
@@ -56,17 +71,17 @@ export const observabilityToolSchemas = {
 
 export const observabilityDescriptions = {
   query_runs: "List tenant runs newest first with status, configuration, usage and timing. Continue with nextCursor.",
-  summarize_runs: "Summarize tenant runs by model, agent, configHash, errorCode or UTC day over the last 30 days by default.",
+  summarize_runs: "Summarize tenant runs by model, agent, configHash, errorCode, UTC day, actor or userId over the last 30 days by default.",
   query_issues: "Group tenant errors across api, admission, model, tool, harness and delivery layers with recovered counts and example runs.",
 };
 
 const utf8 = new TextEncoder();
-export function boundRunsReply<T extends RunsListResponse | RunsSummaryResponse>(page: T): T {
+export function boundRunsReply<T extends Pick<RunsListResponse, "runs" | "nextCursor"> | RunsSummaryResponse>(page: T): T {
   const items = "runs" in page ? page.runs : page.groups;
   const prefix = (n: number) => {
     if (n === items.length) return page;
-    if ("runs" in page) return { runs: page.runs.slice(0, n), nextCursor: encodeRunsCursor(page.runs[n - 1]!) };
-    return { ...page, groups: page.groups.slice(0, n), truncated: true };
+    if ("runs" in page) return { ...page, count: n, truncated: true, runs: page.runs.slice(0, n), nextCursor: encodeRunsCursor(page.runs[n - 1]!) };
+    return { ...page, ...(page.counts && { counts: { ...page.counts, groupsReturned: n } }), groups: page.groups.slice(0, n), truncated: true };
   };
   const fits = (n: number) => utf8.encode(JSON.stringify(prefix(n), null, 2)).length <= MAX_RUN_REPLY_BYTES;
   if (fits(items.length)) return page;
@@ -105,14 +120,72 @@ export function boundIssuesReply(page: IssuesResponse): IssuesResponse {
 
 const read = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
 const options = { scope: "agent:read", skipCap: true };
-type Register = <S extends z.ZodType>(name: string, title: string, description: string, schema: S,
-  annotations: typeof read, handler: (args: z.infer<S>) => Promise<unknown>, opts: typeof options) => void;
+const get = z.enum(["list", "get"]);
+const object = z.record(z.string(), z.unknown()).optional();
+export const usersGoalsToolSchemas = {
+  users_read: z.strictObject({ action: get, userId: text, firstSeenSince: time, firstSeenUntil: time,
+    lastSeenSince: time, lastSeenUntil: time, ...goal, ...paging }),
+  users_write: z.strictObject({ action: z.enum(["link", "unlink", "purge"]), userId: z.string(),
+    aliases: z.array(z.string()).optional(), alias: text, confirm: bool }),
+  goals_read: z.strictObject({ action: get, slug: text, agent: text, enabled: bool }),
+  goals_write: z.strictObject({ action: z.enum(["set", "delete"]), slug: z.string(), name: text,
+    description: text, agent: text, enabled: bool, matcher: object }),
+  events_list: z.strictObject({ name: text, ...identity, agent: text, runId: text, since: time, until: time, ...paging }),
+  events_record: z.strictObject({ name: z.string(), actor: z.string(), agent: text, runId: text,
+    timestamp: z.number().int().optional(), properties: object, dedupeId: text }),
+};
 
-export function registerObservabilityTools({ env, auth, publicOrigin, register }: { env: Env; auth: AuthContext; publicOrigin?: string; register: Register }) {
+export const usersGoalsDescriptions = {
+  users_read: "List users by activity or conversion, or get one user by userId.",
+  users_write: "Link aliases, unlink one alias or purge a user and their observability data with confirm=true.",
+  goals_read: "List goal definitions or get one by slug.",
+  goals_write: "Set a goal with a matcher or delete it by slug.",
+  events_list: "List customer events newest first. Continue with nextCursor.",
+  events_record: "Record a customer event for an actor. Use dedupeId for retries.",
+};
+
+// Preserve the storage cursor, including the sort key for users with no activity.
+async function boundedPage(load: (limit?: number) => Promise<{ count: number }>) {
+  let result = await load();
+  while (jsonBytes(result) > MAX_RUN_REPLY_BYTES) {
+    if (result.count <= 1) throw apiError("invalid_request", "Entry exceeds MCP reply size");
+    result = await load(Math.floor(result.count / 2));
+  }
+  return result;
+}
+
+export function registerObservabilityTools({ env, auth, publicOrigin, register }: {
+  env: Env; auth: AuthContext; publicOrigin?: string; register: RegisterFn;
+}) {
+  const id = auth.tenantId;
   register("query_runs", "Query runs", observabilityDescriptions.query_runs, observabilityToolSchemas.query_runs, read,
-    async args => boundRunsReply(await queryRuns(env, auth.tenantId, args)), options);
+    async args => boundRunsReply(await queryRuns(env, id, args, publicOrigin)), options);
   register("summarize_runs", "Summarize runs", observabilityDescriptions.summarize_runs, observabilityToolSchemas.summarize_runs, read,
-    async args => boundRunsReply(await summarizeRuns(env, auth.tenantId, args)), options);
+    async args => boundRunsReply(await summarizeRuns(env, id, args, publicOrigin)), options);
   register("query_issues", "Query issues", observabilityDescriptions.query_issues, observabilityToolSchemas.query_issues, read,
-    async args => boundIssuesReply(await queryIssues(env, auth.tenantId, args, { publicOrigin })), options);
+    async args => boundIssuesReply(await queryIssues(env, id, args, { publicOrigin })), options);
+
+  const s = usersGoalsToolSchemas, d = usersGoalsDescriptions;
+  register("goals_read", "Read goals", d.goals_read, s.goals_read, read, async ({ action, slug, ...q }) =>
+    boundJsonReply(action === "get" ? await obs.getTenantGoal(env, id, slug ?? "") : await obs.listTenantGoals(env, id, q)), options);
+  register("events_list", "List events", d.events_list, s.events_list, read, q =>
+    boundedPage((limit = q.limit) => obs.listTenantEvents(env, id, { ...q, limit })), options);
+
+  if (auth.kind === "oauth") return;
+  const write = { scope: ["agent:write", "agent:admin"], disallowOAuth: true, skipCap: true };
+  const destructive = { ...read, readOnlyHint: false, destructiveHint: true };
+  register("users_read", "Read users", d.users_read, s.users_read, read, async ({ action, userId, ...q }) =>
+    action === "get" ? boundJsonReply(await obs.getTenantUser(env, id, userId ?? "")) :
+      boundedPage((limit = q.limit) => obs.listTenantUsers(env, id, { ...q, limit })), { ...options, disallowOAuth: true });
+  register("users_write", "Manage users", d.users_write, s.users_write, destructive,
+    async ({ action, userId, aliases, alias, confirm }) => {
+      if (action === "link") return boundJsonReply(await obs.linkTenantUserAliases(env, id, userId, aliases ?? []));
+      if (action === "unlink") return boundJsonReply(await obs.unlinkTenantUserAlias(env, id, userId, alias ?? ""));
+      if (confirm !== true) throw apiError("invalid_request", "Purge requires confirm=true");
+      return obs.purgeTenantUser(env, id, userId);
+    }, write);
+  register("goals_write", "Manage goals", d.goals_write, s.goals_write, destructive, async ({ action, slug, ...body }) =>
+    action === "set" ? obs.upsertTenantGoal(env, id, slug, body) : obs.deleteTenantGoal(env, id, slug), write);
+  register("events_record", "Record event", d.events_record, s.events_record, { ...read, readOnlyHint: false },
+    async args => boundJsonReply(await obs.recordTenantEvent(env, id, args)), write);
 }

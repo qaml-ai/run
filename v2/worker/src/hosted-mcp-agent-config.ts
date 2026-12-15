@@ -136,6 +136,7 @@ export const agentUpsertFields = {
 };
 
 export const startAgentFields = {
+  actor: z.string().min(1).max(200).optional().describe("End-user actor ID (tenant API keys only)"),
   key: z.string().min(1).max(80).describe("Agent key"),
   message: z.string().min(1).describe("First prompt"),
   definition: z.string().optional().describe("Definition slug"),

@@ -14,6 +14,7 @@ import * as delivery from "./agent/delivery.ts";
 import * as dreams from "./agent/dreams.ts";
 import * as events from "./agent/events.ts";
 import * as followup from "./agent/followup.ts";
+import * as goalEval from "./agent/goal-eval.ts";
 import * as history from "./agent/history.ts";
 import * as lifecycle from "./agent/lifecycle.ts";
 import * as maintenance from "./agent/maintenance.ts";
@@ -36,6 +37,10 @@ function agent(self: AgentDO): Agent {
 }
 
 export class AgentDO extends DurableObject<Env> {
+  evaluateToolGoals(runId: string, specs: Parameters<typeof goalEval.evaluateToolGoals>[2]): ReturnType<typeof goalEval.evaluateToolGoals> {
+    return goalEval.evaluateToolGoals(agent(this), runId, specs);
+  }
+
   async vaultResealStep(input: import("./lib/vault-reseal.ts").ResealInput) {
     const { vaultResealStep } = await import("./lib/vault-reseal.ts");
     return vaultResealStep(this.ctx.storage, this.env, "AgentDO", input, table => { if (table === "config") this.cachedConfig = null; });

@@ -1,5 +1,6 @@
 import { normalizeHostedOrigin } from "../../shared/public-hosts.ts";
 import { queryIssues } from "./observability/issues.ts";
+import { registerObsUsersGoalsRoutes } from "./obs-users-goals.ts";
 import { queryRuns, summarizeRuns } from "./runs-observability.ts";
 import {
   deleteKeyScope,
@@ -1500,11 +1501,13 @@ export async function upsertKeyedAgent(
   };
 }
 
+registerObsUsersGoalsRoutes(app, (scope, opts, fn) => tenantRoute(scope, opts, fn));
+
 app.get("/v2/runs", tenantRoute("agent:read", async (c, auth) =>
-  c.json(await queryRuns(c.env, auth.tenantId, c.req.query()))));
+  c.json(await queryRuns(c.env, auth.tenantId, c.req.query(), new URL(c.req.url).origin))));
 
 app.get("/v2/runs/summary", tenantRoute("agent:read", async (c, auth) =>
-  c.json(await summarizeRuns(c.env, auth.tenantId, c.req.query()))));
+  c.json(await summarizeRuns(c.env, auth.tenantId, c.req.query(), new URL(c.req.url).origin))));
 
 app.get("/v2/admission-events", tenantRoute("agent:read", async (c, auth) => {
   const q = admissionParams(c.req.query(), false);
