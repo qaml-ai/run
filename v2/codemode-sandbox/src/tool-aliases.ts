@@ -2,14 +2,40 @@
 // api()'s extension namespaces without changing the discovery list or RPCs.
 export const aliasSource = String.raw`
 function exposeTools(adapted, groups) {
-  const hint = " Call tools.<name>(args) using the name shown by api(). Namespaces are for api() discovery."
+  const hint = ' Check "name" in tools before calling tools.<name>(args). Use api() discovery for the registered name.'
+  // V2-L60: word order and suffixes can suggest a tool, but aren't safe
+  // dispatch rules (delete_list_entries is not a way to list entries).
+  const mcp = groups.find(([group]) => group === "mcp")?.[1] ?? []
+  const lookups = ["connections_list", "list_connections", "connections_find", "find_connections"]
+  function alternatives(namespace, key) {
+    if (typeof key !== "string" || (namespace && namespace !== "mcp")) return {}
+    const parts = (namespace ? key : key.replace(/^mcp__/, "")).split("__")
+    const leaf = parts.pop()
+    const [a, b, extra] = leaf.split("_")
+    if (parts.length > 1 || !a || !b || extra !== undefined) return {}
+    const reversed = b + "_" + a
+    const exact = [], close = []
+    for (const name of mcp) {
+      const [server, tool, nested] = name.split("__")
+      if (!server || !tool || nested !== undefined || (parts.length && parts[0] !== server)) continue
+      if (tool === leaf) exact.push(name)
+      else if (tool === reversed || tool.endsWith("_" + leaf) || tool.endsWith("_" + reversed)) close.push(name)
+    }
+    const names = exact.length ? exact : close
+    if (names.length === 1 && lookups.includes(leaf)) {
+      const tool = names[0].split("__")[1]
+      if (lookups.includes(tool) || tool === "analysis_list_connections") return { fn: adapted[names[0]] }
+    }
+    return { names }
+  }
   function guard(target, namespace, aliases) {
     return new Proxy(target, {
-      has(obj, key) { return key in obj || aliases.has(key) },
+      has(obj, key) { return key in obj || aliases.has(key) || !!alternatives(namespace, key).fn },
       get(obj, key) {
         if (typeof key !== "string" || key in obj || key === "then" || key === "toJSON") return obj[key]
         // Prefer Pi's own namespaces, including a server still connecting.
-        let message = "tools." + namespace + "." + key + " does not exist."
+        const missing = "tools." + (namespace ? namespace + "." : "") + key + " does not exist."
+        let message = missing
         try {
           const parent = namespace ? tools[namespace] : tools
           // Pi's own namespace functions also have non-tool properties like name and call.
@@ -22,6 +48,9 @@ function exposeTools(adapted, groups) {
           if (!namespace) message = error.message
         }
         if (aliases.has(key)) return aliases.get(key)
+        const { fn, names } = alternatives(namespace, key)
+        if (fn) return fn
+        if (names?.length) message = missing + " Did you mean " + names.slice(0, 5).map(name => "tools." + name).join(", ") + "?"
         throw new TypeError(message + hint)
       }
     })

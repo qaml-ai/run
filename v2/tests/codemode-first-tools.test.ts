@@ -325,6 +325,11 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
                 inputSchema: { type: "object", properties: { project: { type: "string" } }, required: ["project"] },
               },
               {
+                name: "analysis_list_connections",
+                description: "List analytics connections.",
+                inputSchema: { type: "object", properties: {} },
+              },
+              {
                 name: "connections_query",
                 description: "Query a warehouse connection.",
                 _meta: { "agent-runtime/exposure": "codemode" },
@@ -1341,6 +1346,24 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
     assert.ok(spanAttrs("gen_ai.tool.type").includes("mcp"), JSON.stringify(spans));
     assert.ok(spanAttrs("gen_ai.tool.type").includes("function"), JSON.stringify(spans));
     assert.ok(spanAttrs("openai.agents.agent_type").includes("subagent"), JSON.stringify(spans));
+  });
+
+  it("sends the canonical MCP name for a short lookup and keeps direct tools out of codemode", async () => {
+    const agent = await putAgent("signed-mcp-lookup", {
+      model: "anthropic/claude-haiku-5-5", builtins: ["codemode"],
+      mcpServers: [{ name: "camel", url: `${fakeUrl}/runtime-mcp`, auth: { type: "runtime" } }],
+      toolIdentity: { subject: "user_1" },
+    });
+    const before = runtimeMcpCalls.length;
+    scriptedReplies.push(
+      [{ type: "tool_use", name: "codemode", input: { code: `
+        if ("camel__publish_bot" in tools || "camel__delete_app" in tools) throw Error("direct tool in codemode")
+        return await tools.camel__list_connections ? await tools.camel__list_connections({}) : null
+      ` } }],
+      [{ type: "text", text: "Done" }],
+    );
+    assert.equal((await agent.run("List connections")).status, "completed");
+    assert.deepEqual(runtimeMcpCalls.slice(before).map(c => [c.name, c.arguments]), [["analysis_list_connections", {}]]);
   });
 
   it("exposes signed runtime MCP _meta direct tools to model without triggering tool_search and parks approvals outside codemode", async () => {
