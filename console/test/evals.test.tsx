@@ -109,3 +109,32 @@ it("sends version zero for a new set and leaves a conflicting draft open for rev
   expect(screen.getByDisplayValue(prompt)).toBeTruthy();
   expect(writes.at(-1)).toEqual(["POST", api + "/sg_1/accept", { revision: 2, slug: "fresh", expectedVersion: 0 }]);
 });
+
+it("plans from a pasted change and copies only the returned breakdown", async () => {
+  const user = userEvent.setup();
+  const change = { id: "chg_1", target: { agent: "desk" }, patch: { instructions: "Private" } };
+  const plan = { id: change.id, target: change.target, chunks: [{
+    id: "instructions", paths: ["/instructions"], scope: "Update instructions.", dependsOn: [],
+    modelClass: "fast-small", deliverable: "patch plus eval run ID",
+    acceptance: { evalSet: "support", version: 2, caseIds: ["refund"], check: "No regression on protected cases." },
+  }] };
+  const writes: unknown[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (path: string, init: RequestInit) => {
+    if (init.method === "GET") return json({ suggestions: [] });
+    writes.push([path, JSON.parse(String(init.body))]);
+    return json(plan);
+  }));
+  render(<EvalsPage />);
+  await user.click(screen.getByText("Plan parallel work"));
+  fireEvent.change(screen.getByLabelText("Proposed change (JSON)"), { target: { value: JSON.stringify({ ...change, evidence: "omit" }) } });
+  await user.type(screen.getByLabelText("Eval set"), "support");
+  await user.type(screen.getByLabelText("Version"), "2");
+  await user.type(screen.getByLabelText("Case IDs"), "refund");
+  await user.click(screen.getByText("Create breakdown"));
+  await screen.findByText("/instructions");
+  expect(writes).toEqual([["/console/v2/evals/work-breakdown", { ...change, evalSet: "support", version: 2, caseIds: ["refund"] }]]);
+  await user.click(screen.getByText("Copy as JSON"));
+  expect(JSON.parse(await navigator.clipboard.readText())).toEqual(plan);
+  await user.clear(screen.getByLabelText("Version"));
+  expect(screen.queryByText("/instructions")).toBeNull();
+});

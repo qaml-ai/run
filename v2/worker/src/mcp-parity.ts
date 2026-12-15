@@ -156,6 +156,7 @@ export const MCP_ROUTE_PARITY: Record<string, RouteParityEntry> = {
   "POST /v2/cancel-all": "cancel_all",
 
   // ---- Evals (15 mapped; 1 allowlisted delete) ----
+  "POST /v2/evals/work-breakdown": "eval_suggestions/work_breakdown",
   "POST /v2/evals/suggestions": "eval_suggestions/generate",
   "GET /v2/evals/suggestions": "eval_suggestions/list",
   "GET /v2/evals/suggestions/:id": "eval_suggestions/get",
@@ -686,6 +687,7 @@ export const CONSOLE_ACTION_PARITY: Record<string, ConsoleParityEntry> = {
   "PUT /v2/definitions/:slug": "PUT /v2/definitions/:slug",
   "DELETE /v2/definitions/:slug": "DELETE /v2/definitions/:slug",
   "GET /v2/evals/sets": "GET /v2/evals/sets",
+  "POST /v2/evals/work-breakdown": "POST /v2/evals/work-breakdown",
   "POST /v2/evals/suggestions": "POST /v2/evals/suggestions",
   "GET /v2/evals/suggestions": "GET /v2/evals/suggestions",
   "GET /v2/evals/suggestions/:id": "GET /v2/evals/suggestions/:id",
