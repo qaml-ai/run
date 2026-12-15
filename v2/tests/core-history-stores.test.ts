@@ -212,9 +212,16 @@ describe("Core history stores (v2 API, folded FTS5 tools, lifecycle, and OpenAI 
       }),
     });
     assert.equal(runSearchStores.status, 200);
-    const analystHist1 = JSON.stringify((await req("/v2/agents/hist-analyst/history")).body);
-    assert.match(analystHist1, /ZEPHYR-4291/);
-    assert.match(analystHist1, new RegExp(`store ${storeId} · agent ${agentAId}`));
+    const lastSearch = async (agent: string) => {
+      const { messages } = (await req(`/v2/agents/${agent}/history`)).body;
+      const text = messages.at(-1).content.text;
+      assert.match(text, /history_search=/);
+      return JSON.parse(text.replace(/^.*?history_search=/s, ""));
+    };
+    const storeResult = await lastSearch("hist-analyst");
+    assert.match(storeResult.hits[0].snippet, /ZEPHYR-4291/);
+    assert.equal(storeResult.hits[0].storeId, storeId);
+    assert.equal(storeResult.hits[0].agentId, agentAId);
 
     // Folded history_read reads Agent A's verbatim turns in aligned plain-text format.
     const runReadStore = await req("/v2/agents/hist-analyst/runs", {
@@ -250,8 +257,20 @@ describe("Core history stores (v2 API, folded FTS5 tools, lifecycle, and OpenAI 
       }),
     });
     assert.equal(runSearchAll.status, 200);
-    const analystHist4 = JSON.stringify((await req("/v2/agents/hist-analyst/history")).body);
-    assert.match(analystHist4, /self · position/);
+    const combined = await lastSearch("hist-analyst");
+    assert.ok(combined.hits.some((h: any) => h.source === "self" && Number.isInteger(h.position)));
+    assert.ok(combined.hits.some((h: any) => h.source === "store" && h.agentId === agentAId));
+
+    const noMatches = await req("/v2/agents/hist-analyst/runs", {
+      method: "POST",
+      body: JSON.stringify({ prompt: '[CALL:history_search {"query":"ceramic fixtures","scope":"all"}]', wait: true }),
+    });
+    assert.equal(noMatches.status, 200);
+    const empty = await lastSearch("hist-analyst");
+    assert.deepEqual(empty, {
+      query: "ceramic fixtures", hits: [], storeIds: [storeId], searchedAgents: 1, skippedAgents: 0,
+      coverage: { scannedThrough: empty.coverage.newest, newest: empty.coverage.newest },
+    });
 
     // Old duplicate tool name history_store_search is no longer registered (mock/default does not invoke unregistered tools).
     const runOldTool = await req("/v2/agents/hist-analyst/runs", {
@@ -273,8 +292,9 @@ describe("Core history stores (v2 API, folded FTS5 tools, lifecycle, and OpenAI 
       }),
     });
     assert.equal(runSelfExclude.status, 200);
-    const histA = JSON.stringify((await req("/v2/agents/hist-agent-a/history")).body);
-    assert.match(histA, /No messages match \\"ZEPHYR-4291\\" across 0 agents/);
+    assert.deepEqual(await lastSearch("hist-agent-a"), {
+      query: "ZEPHYR-4291", hits: [], storeIds: [storeId], searchedAgents: 0, skippedAgents: 0,
+    });
 
     // Config detach: clearing historyStores on Agent A detaches it from core.histstore_member.
     const clearA = await req("/v2/agents/hist-agent-a", {

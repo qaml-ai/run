@@ -20,6 +20,7 @@ import type { AgentHistoryStoreBinding, Env } from "../types.ts";
 import {
   HISTORY_PROMPT_LINE,
   HISTORY_TOOLS,
+  formatHistorySearch,
   historyList,
   historyRead,
   historySearch,
@@ -28,13 +29,8 @@ import {
   isoDate,
   type HistoryCoverage,
   type HistoryDocReader,
-  type HistorySearchHit,
   type HistorySql,
 } from "./history-core.ts";
-
-function formatStoreHit(h: CrossSessionSearchHit, i: number): string {
-  return `${i + 1}. store ${h.storeId} · agent ${h.agentId} · position ${h.position} · ${h.role} · ${isoDate(h.createdAt)} · run ${h.runId ?? "none"}\n   ${h.snippet}`;
-}
 
 export interface CamelRunHistoryExtensionOptions {
   /**
@@ -115,12 +111,6 @@ function makeStoreCtx(options: CamelRunHistoryExtensionOptions): { ctx: HistoryC
   };
 }
 
-function formatCoverageNote(coverage: HistoryCoverage): string {
-  return coverage.scannedThrough < coverage.newest
-    ? `(Note: history index covers through position ${coverage.scannedThrough} of ${coverage.newest}; newer turns are still being indexed.)\n`
-    : "";
-}
-
 function clampLimit(raw: unknown, def: number, min: number, max: number): number {
   if (raw === undefined || raw === null) return def;
   const n = Number(raw);
@@ -169,7 +159,7 @@ export function createCamelRunHistoryExtension(options: CamelRunHistoryExtension
         const targets = scope === "stores" || storeId ? resolveTargetBindings(attached, storeId) : attached;
 
         const storeHits: CrossSessionSearchHit[] = [];
-        let searchedAgents = 0;
+        const stores = { storeIds: targets.map((t) => t.storeId), searchedAgents: 0, skippedAgents: 0 };
         if (targets.length > 0) {
           const { ctx, agentId } = makeStoreCtx(options);
           for (const b of targets) {
@@ -183,43 +173,25 @@ export function createCamelRunHistoryExtension(options: CamelRunHistoryExtension
               excludeAgentId: agentId,
             });
             storeHits.push(...out.hits);
-            searchedAgents += out.searchedAgents;
+            stores.searchedAgents += out.searchedAgents;
+            stores.skippedAgents += out.skippedAgents;
           }
         }
 
         if (scope === "stores") {
           storeHits.sort((a, b) => a.score - b.score || b.createdAt - a.createdAt);
-          const top = storeHits.slice(0, limit);
-          const names = targets.map((t) => t.storeId).join(", ");
-          if (top.length === 0) {
-            return `No messages match ${JSON.stringify(query)} across ${searchedAgents} agent${searchedAgents === 1 ? "" : "s"} in ${names}.`;
-          }
-          const lines = top.map(formatStoreHit);
-          return `${top.length} result${top.length === 1 ? "" : "s"} for ${JSON.stringify(query)} across ${searchedAgents} agent${searchedAgents === 1 ? "" : "s"} in ${names}, best first (use history_read with storeId, agentId and position for full turns):\n${lines.join("\n")}`;
+          return formatHistorySearch(query, storeHits.slice(0, limit), undefined, stores);
         }
 
         // scope === "all": merge local self hits and cross-session store hits by BM25 score.
         const { sql, read, coverage } = await options.prepare();
         const selfRes = await historySearchStructured(sql, args, read, coverage);
-        type CombinedHit =
-          | ({ source: "self" } & HistorySearchHit)
-          | ({ source: "store" } & CrossSessionSearchHit);
-        const combined: CombinedHit[] = [
-          ...selfRes.hits.map((h) => ({ source: "self" as const, ...h })),
-          ...storeHits.map((h) => ({ source: "store" as const, ...h })),
+        const combined = [
+          ...selfRes.hits.map((h) => ({ source: "self", ...h })),
+          ...storeHits.map((h) => ({ source: "store", ...h })),
         ];
         combined.sort((a, b) => a.score - b.score || b.createdAt - a.createdAt);
-        const top = combined.slice(0, limit);
-        const head = formatCoverageNote(coverage);
-        if (top.length === 0) {
-          return `${head}No messages match ${JSON.stringify(query)} in this agent or attached history stores.`;
-        }
-        const lines = top.map((h, i) =>
-          h.source === "self"
-            ? `${i + 1}. self · position ${h.position} · ${h.role} · ${isoDate(h.createdAt)} · run ${h.runId ?? "none"}\n   ${h.snippet}`
-            : formatStoreHit(h, i),
-        );
-        return `${head}${top.length} result${top.length === 1 ? "" : "s"} for ${JSON.stringify(query)} across self and ${searchedAgents} store agent${searchedAgents === 1 ? "" : "s"}, best first:\n${lines.join("\n")}`;
+        return formatHistorySearch(query, combined.slice(0, limit), coverage, stores);
       });
     },
   });

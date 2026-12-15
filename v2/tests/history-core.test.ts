@@ -3,6 +3,7 @@
  * syntax from the model), ranking, snippets, verbatim reads, run and compaction listing, and the compaction hint.
  */
 import assert from "node:assert/strict";
+import { createCamelRunHistoryExtension } from "../worker/src/pi/history-extension.ts";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import {
@@ -63,28 +64,49 @@ test("search terms are quoted words and phrases only", () => {
 
 test("history_search ranks, stems, filters and snippets; FTS syntax in the query is inert", async () => {
   const { sql } = setup();
-  const r = await historySearch(sql, { query: "moving Lisbon" }, reader(docs), full);
-  assert.match(r, /^3 results for "moving Lisbon", best first:/);
-  assert.match(r, /1\. position 2 · user · 2023-05-20T10:00Z · run run_a\n   I just moved to Lisbon/);
-  const phrase = await historySearch(sql, { query: '"ramen place"' }, reader(docs), full);
-  assert.match(phrase, /position 5/);
-  assert.doesNotMatch(phrase, /position 2/);
-  const filtered = await historySearch(sql, { query: "lisbon", role: "assistant" }, reader(docs), full);
-  assert.match(filtered, /^1 result/);
-  const dated = await historySearch(sql, { query: "lisbon OR teal", after: "2023-05-21" }, reader(docs), full);
-  assert.doesNotMatch(dated, /position 2 /);
-  assert.match(dated, /position 5|position 9/);
-  assert.match(await historySearch(sql, { query: "NEAR(lisbon tram) AND col:body" }, reader(docs), full), /results? for/);
-  assert.equal(await historySearch(sql, { query: "zebra" }, reader(docs), full), 'No messages match "zebra".');
+  const positions = async (query: string, filters = {}) => {
+    const result = JSON.parse(await historySearch(sql, { query, ...filters }, reader(docs), full));
+    assert.equal(result.query, query);
+    assert.deepEqual(result.coverage, full);
+    return result.hits.map((h: { position: number }) => h.position);
+  };
+  const r = JSON.parse(await historySearch(sql, { query: "moving Lisbon" }, reader(docs), full));
+  assert.equal(r.query, "moving Lisbon");
+  assert.equal(r.hits.length, 3);
+  assert.deepEqual(r.hits[0], {
+    position: 2, role: "user", createdAt: T0, runId: "run_a", snippet: docs[0]!.text, score: r.hits[0].score,
+  });
+  assert.ok(Number.isFinite(r.hits[0].score));
+  assert.deepEqual(await positions('"ramen place"'), [5]);
+  assert.deepEqual(await positions("lisbon", { role: "assistant" }), [3]);
+  assert.deepEqual((await positions("lisbon OR teal", { after: "2023-05-21" })).sort(), [5, 9]);
+  assert.deepEqual((await positions("NEAR(lisbon tram) AND col:body")).sort(), [2, 3, 9]);
+  assert.deepEqual(JSON.parse(await historySearch(sql, { query: "zebra" }, reader(docs), full)), {
+    query: "zebra", hits: [], coverage: full,
+  });
   await assert.rejects(historySearch(sql, { query: "  " }, reader(docs), full), HistoryToolError);
   await assert.rejects(historySearch(sql, { query: "x", role: "system" }, reader(docs), full), HistoryToolError);
   await assert.rejects(historySearch(sql, { query: "x", after: "last week" }, reader(docs), full), /ISO 8601/);
 });
 
+test("direct history_search returns JSON text even with no hits and partial coverage", async () => {
+  const { sql } = setup();
+  const coverage = { scannedThrough: 10, newest: 500 };
+  const ext = createCamelRunHistoryExtension({
+    promptLine: () => true,
+    prepare: async () => ({ sql, read: reader(docs), coverage: { ...coverage, currentRunId: "run_c" } }),
+  });
+  const search = ext.tools?.find((tool) => tool.name === "history_search");
+  assert.ok(search);
+  const query = "ceramic fixtures";
+  const result = await search.execute({ query, role: "assistant" }, {} as never, {} as never);
+  assert.deepEqual(result, { output: [{ type: "text", text: JSON.stringify({ query, hits: [], coverage }) }] });
+});
+
 test("an incomplete index says so in every result", async () => {
   const { sql } = setup();
   const r = await historySearch(sql, { query: "lisbon" }, reader(docs), { scannedThrough: 10, newest: 500 });
-  assert.match(r, /^Note: the history index is still being built \(indexed through position 10 of 500\)/);
+  assert.deepEqual(JSON.parse(r).coverage, { scannedThrough: 10, newest: 500 });
   assert.match(historyList(sql, {}, { scannedThrough: 10, newest: 500 }), /still being built/);
 });
 

@@ -140,9 +140,17 @@ test("history tools: on without builtins and with a list, opted out, backfill, s
   assert.equal(search.status, 200, JSON.stringify(search.json));
   const searchText = String(search.json.text ?? search.json.run?.text);
   // Its own run (the prompt and the call) is left out; the history tools' calls and results are never indexed.
-  assert.match(searchText, /history_search=2 results for "plumber quote", best first:\n1\. position \d+ · assistant · 2023-05-21T10:00Z · run run_old2\n {3}Noted: plumber quote 340 euros\.\n2\. position \d+ · user · 2023-05-21T10:00Z · run run_old2\n {3}Remind me: the plumber's quote was 340 euros\./);
-  assert.doesNotMatch(searchText, /still being built/);
-  const position = Number(/position (\d+) · user/.exec(searchText)![1]);
+  const searchResult = (text: string) => JSON.parse(text.replace(/^.*?history_search=/s, ""));
+  const { query, hits, coverage } = searchResult(searchText);
+  assert.equal(query, "plumber quote");
+  assert.equal(coverage.scannedThrough, coverage.newest);
+  assert.deepEqual(hits.map(({ role, createdAt, runId, snippet }: Record<string, unknown>) =>
+    [role, createdAt, runId, snippet]), [
+    ["assistant", T0 + 86_401_000, "run_old2", "Noted: plumber quote 340 euros."],
+    ["user", T0 + 86_400_000, "run_old2", "Remind me: the plumber's quote was 340 euros."],
+  ]);
+  for (const hit of hits) assert.ok(Number.isInteger(hit.position) && hit.position >= 0);
+  const position = hits[1].position;
   assert.doesNotMatch(searchText, /compaction/, "the compaction summary is indexed without its hint");
 
   const read = await call("POST", "/v2/agents/with-history/runs", {
@@ -160,7 +168,22 @@ test("history tools: on without builtins and with a list, opted out, backfill, s
   // A run's own turns are indexed after it settles: the search run's prompt is found by a later search.
   const later = await call("POST", "/v2/agents/with-history/runs", { prompt: '[CALL:history_search({"query":"history_list","role":"user"})]', wait: true });
   const laterText = String(later.json.text ?? later.json.run?.text);
-  assert.match(laterText, /history_search=1 result for "history_list"/);
+  assert.equal(searchResult(laterText).query, "history_list");
+  assert.equal(searchResult(laterText).hits.length, 1);
+
+  const code = `return JSON.stringify(JSON.parse(await tools.history_search({query:"ceramic fixtures", role:"assistant"})));`;
+  const empty = await call("POST", "/v2/agents/with-history/runs", {
+    prompt: `[CALL:codemode ${JSON.stringify({ code })}]`, wait: true,
+  });
+  assert.equal(empty.status, 200);
+  const emptyText = String(empty.json.text ?? empty.json.run?.text);
+  assert.match(emptyText, /codemode=Script completed/);
+  const parsed = JSON.parse(emptyText.split("Output:")[1]!);
+  assert.ok(parsed.coverage.newest > 0);
+  assert.deepEqual(parsed, {
+    query: "ceramic fixtures", hits: [],
+    coverage: { scannedThrough: parsed.coverage.newest, newest: parsed.coverage.newest },
+  });
 
   // GET /v2/agents/:id reports the index and the rows its writes cost (two per message, plus three per page).
   const state = await call("GET", "/v2/agents/with-history");
@@ -172,7 +195,9 @@ test("history tools: on without builtins and with a list, opted out, backfill, s
 
   // An explicit builtins list that does not name history: the tools are there.
   const listed = await call("POST", "/v2/agents/listed-builtins/runs", { prompt: '[CALL:history_search({"query":"plumber quote"})]', wait: true });
-  assert.match(String(listed.json.text ?? listed.json.run?.text), /history_search=2 results for "plumber quote"/);
+  const listedResult = searchResult(String(listed.json.text ?? listed.json.run?.text));
+  assert.equal(listedResult.query, "plumber quote");
+  assert.equal(listedResult.hits.length, 2);
   assert.deepEqual((await call("GET", "/v2/agents/listed-builtins")).json.history, { enabled: true });
   assert.deepEqual((await call("GET", "/v2/agents/without-history")).json.history, { enabled: false });
   // `builtins: ["history"]` is still accepted, as a no-op.
