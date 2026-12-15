@@ -59,6 +59,9 @@ function seq(...parts: (string | Expr)[]): Expr {
 
 export function guardAndRewriteSql(rawSql: string, opts: GuardedSqlOptions): GuardedSqlResult {
   const ts = tokenize(rawSql), oauth = opts.oauthTotalsOnly === true;
+  // Avoid reading run_indexed for terminal-only queries. The tokenizer
+  // normalizes quoted identifiers and case before any column binding.
+  const needsIndex = ts.some((t, i) => t === "user_id" || t === "goal_hits" || (t === "*" && ts[i - 1] !== "("));
   const refs = new Set<Table>(), ctes = new Map<string, { name: string; output: Columns }>();
   const max = Math.min(opts.maxLimit ?? SQL_MAX_LIMIT, SQL_MAX_LIMIT);
   let pos = 0, level = 0, limit = 0, probeLimit = 0, hasAggregate = false;
@@ -290,8 +293,10 @@ export function guardAndRewriteSql(rawSql: string, opts: GuardedSqlOptions): Gua
         const spec = getSqlTableSpec(name) ?? reject();
         refs.add(spec.logicalName);
         cols = new Map(spec.columns.map(c => [c, spec.restricted.includes(c)]));
-        render = () => tenantLeaf(spec, spec.columns.filter(c =>
-          !oauth || !spec.restricted.includes(c) || (spend && c === "cost_usd")), opts.tenantId);
+        render = () => tenantLeaf(spec, spec.columns.filter(c => {
+          if (name === "runs" && !needsIndex && (c === "user_id" || c === "goal_hits")) return false;
+          return !oauth || !spec.restricted.includes(c) || (spend && c === "cost_usd");
+        }), opts.tenantId);
       }
       scope.set(a, cols);
       return () => render() + " AS " + a;

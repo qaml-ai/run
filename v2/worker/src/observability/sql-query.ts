@@ -125,7 +125,7 @@ export async function executeAnalyticsSql(
     const unavailableTables: ObsUnavailableTableNote[] = guarded.unavailableTables.map((table) => ({
       table,
       status: "not_available_yet",
-      reason: `${SQL_TABLE_SPECS[table].physicalName} is defined in the SQL catalog but is not materialized in R2 Iceberg yet.`,
+      reason: `${table} is defined in the SQL catalog but is not materialized in R2 Iceberg yet.`,
     }));
     const note = `Table(s) not available in Iceberg yet: ${guarded.unavailableTables.join(", ")}.`;
     return boundSqlReply({
@@ -160,13 +160,10 @@ export async function executeAnalyticsSql(
   const rowTruncated = basin.rows.length > guarded.limit;
   const origin = normalizeHostedOrigin(opts.publicOrigin ?? "", env);
   const rows = attachConsoleUrls(basin.rows.slice(0, guarded.limit), origin);
-  const missingStreams = guarded.referencedTables.filter((t) =>
-    (t === "runs" && delivery && !delivery.pipelineConfigured.runs)
-    || (t === "calls" && delivery && !delivery.pipelineConfigured.calls)
-    || (t === "errors" && delivery && !delivery.pipelineConfigured.errors),
-  );
-  const note = missingStreams.length
-    ? `Pipeline binding(s) not configured yet for: ${missingStreams.map((t) => `camelrun.${t}`).join(", ")}.`
+  const missingStreams = new Set(guarded.referencedTables.map(t => SQL_TABLE_SPECS[t].stream)
+    .filter(stream => delivery && !delivery.pipelineConfigured[stream]));
+  const note = missingStreams.size
+    ? `Pipeline binding(s) not configured yet for: ${[...missingStreams].map(t => "camelrun." + t).join(", ")}.`
     : undefined;
 
   return boundSqlReply({

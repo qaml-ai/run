@@ -17,7 +17,7 @@ A tool can fail more than once in a run. The second count gives the number of di
 ```
 
 For an issue ranking with an affected-user count, group errors by normalized cause and tool.
-Users are end users identified by an actor. Skip unknown identities when counting users.
+Linked actors share a user ID. Skip unknown identities when counting users.
 
 ```sql
 SELECT issue_key, layer, category, tool_name, COUNT(*) AS error_count,
@@ -34,20 +34,23 @@ authenticated tenant ID. Each reference has its own filter, including references
 
 | Table | What one row means | Columns |
 | --- | --- | --- |
-| `runs` | A terminal run event (`run_completed`, `run_failed`, `run_cancelled`) | `schema_version`, `ts`, `event`, `tenant_id`, `agent_id`, `run_id`, `status`, `model`, `error_code`, `error_summary`, `definition_slug`, `billing_mode`, `boot_source`, `sandbox_size`, `isolate_first`, `object_first`, `config_hash`, `duration_ms`, `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `cost_usd`, `vm_ms`, `tool_call_count`, `files_changed_count`, `image_count`, `agent_ms`, `extra` |
+| `runs` | A terminal run event (`run_completed`, `run_failed`, `run_cancelled`) | `schema_version`, `ts`, `event`, `tenant_id`, `agent_id`, `run_id`, `status`, `model`, `error_code`, `error_summary`, `definition_slug`, `billing_mode`, `boot_source`, `sandbox_size`, `isolate_first`, `object_first`, `config_hash`, `duration_ms`, `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `cost_usd`, `vm_ms`, `tool_call_count`, `files_changed_count`, `image_count`, `agent_ms`, `extra`, `actor`, `user_id`, `goal_hits` |
 | `calls` | A model attempt or tool call, with retries linked by `retry_of` | `schema_version`, `record_id`, `ts`, `tenant_id`, `agent_id`, `run_id`, `call_id`, `parent_call_id`, `retry_of`, `attempt`, `call_kind`, `provider`, `model`, `tool_name`, `started_at`, `ended_at`, `duration_ms`, `ok`, `error_layer`, `error_category`, `error_retryable`, `error_raw_code`, `error_summary`, `stop_reason`, `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `cost_usd`, `cost_estimate_usd`, `cost_status`, `billing_mode`, `actor`, `user_id`, `config_hash`, `definition_slug` |
 | `errors` | A recorded failure in the API, admission, model, tool, harness or delivery layer | `schema_version`, `record_id`, `ts`, `tenant_id`, `agent_id`, `run_id`, `call_id`, `issue_key`, `layer`, `category`, `retryable`, `raw_code`, `provider_error`, `error_summary`, `tool_name`, `provider`, `model`, `recovered`, `run_status`, `actor`, `user_id`, `config_hash`, `definition_slug` |
-| `admission_events` | Planned admission decision | `ts`, `tenant_id`, `agent_id`, `run_id`, `kind`, `decision`, `reason`, `code`, `actor`, `user_id`, `model`, `queue_depth`, `wait_ms` |
-| `outcomes` | Planned goal hit | `ts`, `tenant_id`, `goal_slug`, `run_id`, `agent_id`, `actor`, `user_id`, `source`, `hit_at`, `event_id`, `created_at` |
-| `events` | Planned customer event | `ts`, `tenant_id`, `id`, `name`, `actor`, `user_id`, `agent`, `run_id`, `timestamp`, `properties_json`, `dedupe_id`, `created_at` |
+| `admission_events` | An admission decision or queue event | `schema_version`, `ts`, `event`, `tenant_id`, `agent_id`, `run_id`, `status`, `actor`, `user_id`, `model`, `error_code`, `error_summary`, `duration_ms`, `extra` |
+| `outcomes` | One goal hit for a run | `schema_version`, `ts`, `event`, `tenant_id`, `agent_id`, `run_id`, `status`, `actor`, `user_id`, `goal_slug`, `goal_source`, `event_id` |
+| `events` | One recorded customer event | `schema_version`, `ts`, `event`, `tenant_id`, `agent_id`, `run_id`, `status`, `actor`, `user_id`, `event_name`, `event_id`, `event_properties` |
 
-The last three tables have no Iceberg stream yet. Any valid query referencing one returns HTTP 200
-with `rows: []` and `coverage.unavailableTables[].status = "not_available_yet"`, even for a join or count.
-Report that data as unavailable. For refusals and waits use `query_admission_events` and
-`summarize_admission_events`, which read the tenant's recent admission log.
+These three tables filter the runs stream to `admission_event`, `goal_hit` and `customer_event` respectively.
+Coverage uses each table's own events. For admissions, `status` holds the kind, `model` the origin,
+`duration_ms` the wait and `extra` the limit and observed value. Use `query_admission_events`
+for recent decisions with current aliases.
 
-Actor and user IDs in calls and errors follow Iceberg retention. They have no automatic expiry.
-Deleting an agent keeps its historical records. These tools cannot delete data for an actor. See [long-term analytics](ANALYTICS_LONG_TERM.md).
+`actor` is the raw identity. `user_id` is the tenant's linked `userId` at write time, or the actor itself
+when unlinked. Iceberg history survives alias changes, user purges and agent deletion. Use `query_runs`
+for current aliases. In `runs`, `user_id` and `goal_hits` come from the first terminal `run_indexed`
+snapshot. They can be null on older runs or while indexing catches up. Later hits appear in `outcomes`.
+JSON strings in `goal_hits` and `event_properties` may be clipped. See [long-term analytics](ANALYTICS_LONG_TERM.md).
 
 ## Limits and SQL subset
 

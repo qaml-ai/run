@@ -86,9 +86,9 @@ issue to inspect it.
 - `query_issues({ layer, category, tool, model, agentId, actor, userId, recovered, since, until, limit, offset })`
   groups Iceberg errors by normalized cause and tool. A run can contain multiple errors and still
   complete. Compare `failedRunCount` with `recoveredCount` and inspect `exampleRuns`.
-- `query_sql({ sql, limit })` runs a single `SELECT` over terminal `runs`, `calls` and `errors` in Iceberg
-  (default 100 rows, maximum 1,000). Check `coverage.unavailableTables` before interpreting an empty
-  page. The planned `admission_events`, `outcomes` and `events` tables report `not_available_yet`.
+- `query_sql({ sql, limit })` runs a single `SELECT` over terminal `runs`, `calls`, `errors`,
+  `admission_events`, `outcomes` (goal hits) and `events` in Iceberg (default 100 rows, maximum 1,000).
+  SQL returns the raw `actor` and the linked `user_id` at write time. Check `coverage` for each query.
   See [Analytics SQL](../../v2/docs/ANALYTICS_SQL.md) for columns and example queries.
 
 For example, use `summarize_runs({ groupBy: "configHash", agent: "support", days: 7 })` to compare revisions,

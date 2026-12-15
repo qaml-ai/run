@@ -597,7 +597,8 @@ by the authenticated tenant. The response includes `columns`, `rows`, `countName
 a maximum of 1,000 rows and 256 KiB per HTTP reply (40,000 bytes over MCP).
 
 Use `runs` for terminal events, `calls` for attempts and `errors` for failures. `admission_events`,
-`outcomes` and `events` return an empty page with `coverage.unavailableTables[].status = "not_available_yet"`.
+`outcomes` and `events` select admission records, goal hits and customer events from the same stream as `runs`.
+SQL exposes the raw `actor` and the linked `user_id` at write time. Alias changes do not rewrite Iceberg.
 Queries fail with `400 sql_query_rejected` for unsupported SQL, `403 forbidden` for restricted spend
 reads, or `503 analytics_backend_unavailable` for an unavailable or unauthorized backend.
 See [Analytics SQL](ANALYTICS_SQL.md) for the catalog, accepted syntax, spend rules and examples.
@@ -1899,6 +1900,4 @@ Both reads require `agent:read` and use the authenticated tenant. Unknown or inv
   `queue_expired`. They are null without samples. One run may have several events.
 
 Coverage describes this tenant's retained admission log. Admission events carry no charges
-(`coverage.costs` is null). Reads cover at most 30 days and the latest 50,000 events. The tenant rate,
-concurrency and queue producers are pending integration. Channel rate refusals and orphan queue
-expirations can already appear.
+(`coverage.costs` is null). Reads cover at most 30 days and the latest 50,000 events. Recording is best effort.

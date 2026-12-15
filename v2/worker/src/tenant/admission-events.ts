@@ -3,7 +3,7 @@ import { recordCamelRunAnalytics } from "../analytics.ts";
 import { buildIssueKey, normalizeError } from "../observability/error-normalizer.ts";
 import { buildErrorRecord } from "../observability/records.ts";
 import { enqueueObsRecords } from "./obs-outbox.ts";
-import { normalizeActorValue } from "./obs-schema.ts";
+import { normalizeActorValue, resolveUserIdSync } from "./obs-schema.ts";
 import { ensureSql } from "./runtime.ts";
 import type { Tenant } from "./context.ts";
 
@@ -80,7 +80,9 @@ export function recordAdmissionEventSync(t: Tenant, input: AdmissionInput, conte
     }
     const tenantId = sql.exec<{ tenant_id: string }>("SELECT tenant_id FROM tenant_profile LIMIT 1").toArray()[0]?.tenant_id;
     if (tenantId) recordCamelRunAnalytics(t.env, { event: "admission_event", tenantId, agentId: agentId ?? "", runId,
-      status: kind, actor: actor ?? undefined, model: origin, errorCode, errorSummary: detail, durationMs: waitMs ?? 0, phaseMs: [limitValue ?? 0, observedValue ?? 0] });
+      status: kind, actor: actor ?? undefined,
+      userId: actor && t.env.ANALYTICS_PIPELINE && t.env.ANALYTICS_PIPELINE_ENABLED === "true" ? resolveUserIdSync(sql, actor) : undefined,
+      model: origin, errorCode, errorSummary: detail, durationMs: waitMs ?? 0, phaseMs: [limitValue ?? 0, observedValue ?? 0] });
 
     // Record after the admission transaction has unwound so a refusal cannot roll back its outbox row.
     if (tenantId && errorCode && kind !== "queued" && kind !== "dequeued" && t.env.ANALYTICS_PIPELINE_ENABLED === "true") {

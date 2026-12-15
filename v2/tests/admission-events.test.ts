@@ -90,7 +90,9 @@ test("admission events in workerd", { timeout: 90000 }, async t => {
     assert.equal(quota.observedValue, 2);
     assert.equal(quota.actor, undefined);
     await request("/v2/agents/limits/runs", apiKey, { prompt: "over", actor: "over-quota" }, 429);
-    assert.equal((await list("?actor=over-quota")).events[0]?.kind, "quota_refused");
+    const filtered = await list("?actor=over-quota");
+    assert.equal(filtered.events[0]?.kind, "quota_refused");
+    assert.equal(filtered.scope.filters.actor, "over-quota");
     assert.deepEqual(await request(fixture + "storage"), { n: 0 });
     const storage = (await list("?errorCode=new_tenant_storage_quota")).events;
     assert.equal(storage.length, 1);

@@ -401,7 +401,7 @@ test("E2E Worker -> AgentDO/TenantDO outbox -> Basin SQL stand-in -> GET /v2/iss
     ],
   }));
 
-  const worker = await startTestWorker({ config: join(tempDir, "wrangler.json"), dev: { persist: false, server: { logLevel: "none" } } });
+  const worker = await startTestWorker({ config: join(tempDir, "wrangler.json"), dev: { persist: false, inspector: false, logLevel: "none" } });
   try {
     const origin = (await worker.url).origin;
     await waitForWorkerHealth(origin);
@@ -422,12 +422,7 @@ test("E2E Worker -> AgentDO/TenantDO outbox -> Basin SQL stand-in -> GET /v2/iss
       return { status: res.status, json: (await res.json()) as Record<string, any> };
     };
 
-    // Map actor -> user_id in TenantDO obs_user_aliases.
-    const linkRes = await fetch(`${origin}/__obs-test/link-user`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ tenantId: created.tenantId, actor: "enduser-alice", userId: "usr_canonical_alice" }),
-    });
+    const linkRes = await api("POST", "/v2/users/usr_canonical_alice/aliases", { aliases: ["enduser-alice"] });
     assert.equal(linkRes.status, 200);
 
     const putAgent = await api("PUT", "/v2/agents/e2e-obs", { model: "mock/default", instructions: "test agent" });
@@ -553,6 +548,14 @@ test("E2E Worker -> AgentDO/TenantDO outbox -> Basin SQL stand-in -> GET /v2/iss
     assert.equal(errors[0].model, model);
     assert.equal(errors[0].actor, "enduser-alice");
     assert.equal(errors[0].user_id, "usr_canonical_alice");
+    const admissions = await api("POST", "/v2/analytics/sql", {
+      sql: `SELECT actor, user_id, status FROM admission_events WHERE run_id = '${runId}'`,
+    });
+    assert.equal(admissions.status, 200);
+    assert.equal(admissions.json.count, 1);
+    assert.equal(admissions.json.rows[0].actor, "enduser-alice");
+    assert.equal(admissions.json.rows[0].user_id, "usr_canonical_alice");
+    assert.equal(admissions.json.rows[0].status, "rate_limited");
 
     // Check Basin SQL 80013 Unauthorized and 503 Unavailable return strict 503 analytics_backend_unavailable (never silent fallback).
     standin.setFailMode("unauthorized");

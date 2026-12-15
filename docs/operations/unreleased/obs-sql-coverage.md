@@ -1,8 +1,8 @@
 # Read-only analytics SQL and coverage
 
 Use Hosted MCP `query_sql` or `POST /v2/analytics/sql` for custom counts over your tenant's terminal
-runs, calls and errors in R2 Iceberg. See `v2/docs/ANALYTICS_SQL.md` for examples and limits.
-Queries referencing `admission_events`, `outcomes` or `events` report `not_available_yet`.
+runs, calls, errors, admission events, goal hits and customer events in R2 Iceberg.
+See `v2/docs/ANALYTICS_SQL.md` for examples and limits.
 
 Run, issue, admission and SQL results report source coverage and truncation. Check cost coverage
 for pending charges. OAuth analytics reads expose account spend totals only.

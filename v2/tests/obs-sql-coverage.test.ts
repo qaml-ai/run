@@ -204,7 +204,7 @@ test("guardAndRewriteSql rejects adversarial injection, comments, multi-statemen
     "SELECT " + "ts,".repeat(1000) + "ts FROM calls AS " + "a".repeat(4000),
     // Nesting depth > 4:
     `SELECT run_id FROM runs WHERE run_id IN (SELECT run_id FROM calls WHERE run_id IN (SELECT run_id FROM calls WHERE run_id IN (SELECT run_id FROM calls WHERE run_id IN (SELECT run_id FROM errors WHERE run_id IN (SELECT run_id FROM runs)))))`,
-    // Even unavailable tables enforce the full SQL grammar guard:
+    // Event families enforce the same SQL grammar:
     "SELECT sqlite_version() FROM outcomes",
     "DROP TABLE events",
   ];
@@ -408,7 +408,7 @@ async function mintOAuthToken(origin: string, adminSecret: string, tenantId: str
   return tokJson.access_token;
 }
 
-test("E2E Worker -> SQL tenant isolation, not_available_yet, Ask 7 coverage, byte/row caps, and OAuth spend totals", { timeout: 120_000 }, async () => {
+test("E2E Worker -> SQL tenant isolation, v7 event coverage, byte/row caps, and OAuth spend totals", { timeout: 120_000 }, async () => {
   const standin = await startBasinSqlStandin({ authToken: "basin-secret", warehouse: "testacc_camelrun-v2-analytics" });
   const tempDir = mkdtempSync(join(tmpdir(), "camelrun-oec-sql-e2e-"));
   const adminSecret = "oec-sql-admin-secret";
@@ -450,7 +450,7 @@ test("E2E Worker -> SQL tenant isolation, not_available_yet, Ask 7 coverage, byt
     ],
   }));
 
-  const worker = await startTestWorker({ config: join(tempDir, "wrangler.json"), dev: { persist: false, server: { logLevel: "none" } } });
+  const worker = await startTestWorker({ config: join(tempDir, "wrangler.json"), dev: { persist: false, inspector: false, logLevel: "none" } });
   try {
     const origin = (await worker.url).origin;
     await waitForWorkerHealth(origin);
@@ -489,7 +489,7 @@ test("E2E Worker -> SQL tenant isolation, not_available_yet, Ask 7 coverage, byt
     const t1 = "2026-06-01T10:00:00.000Z";
     const t2 = "2026-06-01T10:15:00.000Z";
     standin.ingestRuns([
-      { schema_version: 1, ts: t1, event: "run_completed", tenant_id: tenantA.tenantId, agent_id: agentId, run_id: runId, status: "completed", model: "mock/default", cost_usd: 0.25 },
+      { schema_version: 1, ts: t1, event: "run_completed", tenant_id: tenantA.tenantId, agent_id: agentId, run_id: runId, actor: "alice", status: "completed", model: "mock/default", cost_usd: 0.25 },
       { schema_version: 1, ts: t2, event: "run_completed", tenant_id: tenantA.tenantId, agent_id: agentId, run_id: "run_z2", status: "completed", model: "openrouter/test", cost_usd: 0.75 },
       { schema_version: 1, ts: t1, event: "run_completed", tenant_id: tenantB.tenantId, agent_id: "agt_b", run_id: "run_b1", status: "completed", model: "mock/default", cost_usd: 99.0 },
     ]);
@@ -548,16 +548,49 @@ test("E2E Worker -> SQL tenant isolation, not_available_yet, Ask 7 coverage, byt
       assert.equal(r.json.error.code, "sql_query_rejected", bad);
     }
 
-    // 4. Unavailable tables return "not_available_yet" without hitting Basin SQL!
-    const queryCountBefore = standin.recordedQueries.length;
-    for (const tbl of ["admission_events", "outcomes", "events"] as const) {
-      const unavail = await req("POST", "/v2/analytics/sql", { sql: `SELECT * FROM ${tbl} LIMIT 5` });
-      assert.equal(unavail.status, 200);
-      assert.equal(unavail.json.count, 0);
-      assert.equal(unavail.json.coverage.unavailableTables[0].table, tbl);
-      assert.equal(unavail.json.coverage.unavailableTables[0].status, "not_available_yet");
+    // 4. All three logical tables now exist in the runs pipeline. An empty
+    // family has no coverage bounds even when the tenant has terminal runs.
+    const identity = { schema_version: 7, tenant_id: tenantA.tenantId, agent_id: agentId, run_id: runId,
+      actor: "alice", user_id: "usr_alice", ts: t2 };
+    const foreign = { ...identity, tenant_id: tenantB.tenantId, ts: t1, user_id: "zzz" };
+    for (const [table, event, fields] of [
+      ["admission_events", "admission_event", { status: "queued", model: "api", duration_ms: 23 }],
+      ["outcomes", "goal_hit", { goal_slug: "paid", goal_source: "customer", event_id: "purchase" }],
+      ["events", "customer_event", { event_name: "paid", event_id: "purchase", event_properties: "{}" }],
+    ] as const) {
+      const query = { sql: `SELECT * FROM ${table} LIMIT 5` };
+      standin.ingestRuns([{ ...foreign, event, ...fields }]);
+      const empty = await req("POST", "/v2/analytics/sql", query);
+      assert.equal(empty.status, 200);
+      assert.equal(empty.json.count, 0);
+      assert.equal(empty.json.coverage.dataStartAt, null);
+      assert.equal(empty.json.coverage.unavailableTables, undefined);
+      const queryCountBefore = standin.recordedQueries.length;
+      standin.ingestRuns([{ ...identity, event, ...fields }]);
+      const page = await req("POST", "/v2/analytics/sql", query);
+      assert.equal(page.status, 200);
+      assert.equal(page.json.count, 1);
+      assert.deepEqual(page.json.scope.tables, [table]);
+      assert.equal(page.json.coverage.dataStartAt, t2);
+      assert.match(page.json.coverage.note, /camelrun\.runs/);
+      for (const [col, value] of Object.entries({ ...identity, event, ...fields })) assert.equal(page.json.rows[0][col], value, col);
+      assert.equal(standin.recordedQueries.length, queryCountBefore + 2);
     }
-    assert.equal(standin.recordedQueries.length, queryCountBefore);
+    // Duplicate delivery and a second tenant with identical run and agent IDs
+    // cannot inflate spend or change the resolved user. A legacy run survives.
+    const snapshot = { ...identity, event: "run_indexed", goal_hits: "[]", cost_usd: 0.25 };
+    standin.ingestRuns([snapshot, snapshot, { ...snapshot, ...foreign }]);
+    const runs = await req("POST", "/v2/analytics/sql", {
+      sql: "SELECT actor, user_id, goal_hits, cost_usd FROM runs ORDER BY ts",
+    });
+    assert.equal(runs.status, 200);
+    assert.equal(runs.json.count, 2);
+    assert.equal(runs.json.coverage.dataStartAt, t1);
+    assert.equal(runs.json.rows[0].actor, "alice");
+    assert.equal(runs.json.rows[0].user_id, "usr_alice");
+    assert.equal(runs.json.rows[0].goal_hits, "[]");
+    assert.equal(runs.json.rows[0].cost_usd, 0.25);
+    assert.equal(runs.json.rows[1].user_id, null);
 
     // 5. MCP client: verify query_sql works, byte cap (40 KB) sets cut=true, and all 4 tools carry Ask 7 coverage + scope.
     const { rpc, call } = createMcpClient({
@@ -697,6 +730,13 @@ test("E2E Worker -> SQL tenant isolation, not_available_yet, Ask 7 coverage, byt
     const oauthSumFiltered = await oauthMcp.call("summarize_runs", { groupBy: "model", model: "mock/default" });
     assert.equal(oauthSumFiltered.isError, false);
     assert.equal("costUsd" in oauthSumFiltered.json.totals, false);
+
+    for (const filter of [{ actor: "alice" }, { userId: "usr_alice" }, { goalHit: false }, { userFirstSeenSince: 0 }]) {
+      const narrowed = await oauthMcp.call("summarize_runs", { groupBy: "userId", ...filter });
+      assert.equal(narrowed.isError, false);
+      assert.equal("costUsd" in narrowed.json.totals, false);
+      assert.deepEqual(narrowed.json.scope.filters, filter);
+    }
 
     const day = 86_400_000;
     const midnight = Math.floor(oauthRuns.json.runs[0].startedAt / day) * day;

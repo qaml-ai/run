@@ -121,6 +121,7 @@ test("older senders and stale deliveries preserve metrics, tied cursors and boun
   const groups = Array.from({ length: 200 }, (_, i) => ({ ...summary.totals, key: String(i) }));
   const limited = boundRunsReply({ ...summary, truncated: false, groups });
   assert.ok(limited.truncated && limited.groups.length > 0 && limited.groups.length < groups.length);
+  assert.equal(limited.counts.groupsReturned, limited.groups.length);
   assert.ok(Buffer.byteLength(JSON.stringify(limited, null, 2)) <= 40_000);
 });
 
