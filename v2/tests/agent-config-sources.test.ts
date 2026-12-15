@@ -12,7 +12,7 @@ import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
 import { CamelRun } from "../sdk/src/index.ts";
-import { childPolicy, resolveAgentPolicy } from "../worker/src/lib/agent-policy.ts";
+import { childPolicy, delegateSandbox, resolveAgentPolicy } from "../worker/src/lib/agent-policy.ts";
 import type { BuiltinSuite } from "../worker/src/types.ts";
 
 const ADMIN_SECRET = "agent-config-sources-admin";
@@ -47,6 +47,16 @@ describe("resolveAgentPolicy", () => {
   // A deployment without instance types (the default only), and one with them (Cloudflare Containers, sizes on).
   const NO_SIZES = {};
   const SIZES = { CAMELFS_VM_SIZES: "on", CAMELFS_CONTAINER_DO: {} as never };
+  it("a delegate replaces a Dockerfile build as a unit and validates overrides against inherited settings", () => {
+    const dockerfile = "FROM python:3.12-slim\nRUN pip install requests";
+    const parent = { vmIdleTimeoutS: 400, sandbox: { packages: { system: ["chromium"] } } };
+    const next = delegateSandbox(SIZES, parent, { dockerfile });
+    assert.deepEqual(next.sandbox, { dockerfile, packages: { pip: ["requests"] } });
+    assert.deepEqual(delegateSandbox(SIZES, { sandbox: next.sandbox! }, { packages: { pip: ["playwright"] } }).sandbox,
+      { packages: { pip: ["playwright"] } });
+    assert.throws(() => delegateSandbox(SIZES, parent, { instanceType: "standard-4" }), /60 to 318 at standard-4/);
+    assert.throws(() => delegateSandbox(NO_SIZES, {}, parent.sandbox), /Cloudflare Containers/);
+  });
   it("takes each field from the last layer that sets it, keeping an empty list and null", () => {
     assert.deepEqual(resolveAgentPolicy(NO_SIZES, { ...LIMITED, sandbox: { packages: { pip: ["requests"] } } }, null, {}), {
       builtinTools: [],
@@ -289,6 +299,35 @@ describe("agents made from definitions, channels and imports", () => {
     const child = await call("GET", "/v2/agents/scoped-child");
     assert.equal(child.status, 200, run.body.text);
     assert.equal(child.body.keyScope, "restricted");
+  });
+
+  it("a delegate applies definition and call overrides, then restores the parent's settings on key reuse", async () => {
+    const parent = { model: "mock/echo", thinkingLevel: "medium", sandbox: { idleTimeoutSeconds: 120, prewarm: "never" } };
+    assert.equal((await call("PUT", "/v2/agents/lead", { ...parent, builtins: ["delegate"] })).status, 201);
+    assert.equal((await call("PUT", "/v2/definitions/helper", {
+      model: "mock/default", thinkingLevel: "high", sandbox: { prewarm: "auto" },
+    })).status, 200);
+    const delegate = async (overrides: object) => {
+      const args = { key: "helper-child", prompt: "hello", ...overrides };
+      const run = await call("POST", "/v2/agents/lead/runs", {
+        wait: true, prompt: `Delegate [CALL:delegate ${JSON.stringify(args)}]`,
+      });
+      assert.equal(run.body.toolCalls?.find((t: { name: string }) => t.name === "delegate")?.ok, true, run.text);
+      const child = await call("GET", "/v2/agents/helper-child");
+      assert.equal(child.status, 200, child.text);
+      const { model, thinkingLevel, sandbox } = child.body;
+      return { model, thinkingLevel, sandbox };
+    };
+    const inherited = { instanceType: "standard-2", ...parent.sandbox };
+    assert.deepEqual(await delegate({ definition: "helper" }), {
+      model: "mock/default", thinkingLevel: "high", sandbox: { ...inherited, prewarm: "auto" },
+    });
+    const overrides = { model: "mock/fast", thinkingLevel: "off", sandbox: { idleTimeoutSeconds: 60 } };
+    assert.deepEqual(await delegate({ definition: "helper", ...overrides }), {
+      ...overrides, sandbox: { ...inherited, prewarm: "auto", ...overrides.sandbox },
+    });
+    assert.deepEqual(await delegate({ sandbox: null }), { ...parent, sandbox: { instanceType: "standard-2" } });
+    assert.deepEqual(await delegate({}), { ...parent, sandbox: inherited });
   });
 
   it("applies and clears both web settings on repeat channel deliveries", async () => {

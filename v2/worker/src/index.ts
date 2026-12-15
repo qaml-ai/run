@@ -1698,12 +1698,16 @@ app.get("/v2/agents/:idOrKey/runs", agentRoute("read", async (c, { stub }) => {
   return c.json({ ...state, runs: state.runs.map(publicRunRecord) });
 }));
 
-app.get("/v2/agents/:idOrKey/runs/:runId", agentRoute("read", async (c, { stub }) => {
+app.get("/v2/agents/:idOrKey/runs/:runId", agentRoute("read", async (c, { auth, stub }) => {
   const offset = c.req.query("include") === "responses" ? Number(c.req.query("responseOffset") ?? 0) : undefined;
   if (offset !== undefined && (!Number.isSafeInteger(offset) || offset < 0)) {
     throw new ApiError(400, "invalid_request", "responseOffset must be a non-negative integer");
   }
   const run = publicRunRecord(await stub.getRun(param(c, "runId"), c.req.query("by") === "idempotency-key", offset));
+  if (c.req.query("include") === "children") {
+    assertTenantScope(auth, "agent:read");
+    return c.json({ ...run, ...await stub.getRunChildren(run.id, run.usage.costUsd) });
+  }
   return c.json(c.req.query("include") === "replayPoints" ? { ...run, replayPoints: await stub.replayPoints(run.id) } : run);
 }));
 

@@ -26,7 +26,7 @@ import { registerAccountTools } from "./hosted-mcp-account.ts";
 import { registerIntegrationTools } from "./hosted-mcp-integrations.ts";
 import { DECIDE_DOC } from "./decision-docs.ts";
 import { followWorkflowTask, registerWorkflowTools, WORKFLOW_MCP_INSTRUCTIONS, RUN_WORKFLOW_DOC } from "./hosted-mcp-workflows.ts";
-import { boundReplayPointsReply, EVALS_MCP_DOC, EVALS_MCP_INSTRUCTIONS, registerEvalTools } from "./hosted-mcp-evals.ts";
+import { boundReplayPointsReply, fitPrefix, prettyBytes, EVALS_MCP_DOC, EVALS_MCP_INSTRUCTIONS, registerEvalTools } from "./hosted-mcp-evals.ts";
 import { startReplay } from "./evals/routes.ts";
 import { EVAL_MAX_TRIALS } from "./evals/types.ts";
 import { registerMemoryTools } from "./hosted-mcp-memory.ts";
@@ -779,9 +779,9 @@ function withoutItemSpend(value: unknown): unknown {
   if (!value || typeof value !== "object") return value;
   const row: Record<string, unknown> = { ...value };
   for (const key of Object.keys(row)) {
-    if (/^(?:costUsd|costPending|costSource|modelTokensCostUsd|vmUsd|agentTimeUsd|toolCostUsd|browserUsd|webSearchUsd|spentUsd|judgeCostUsd|costUsdMean|reconciles|spend)$/.test(key)) {
+    if (/^(?:treeCostUsd|costUsd|costPending|costSource|modelTokensCostUsd|vmUsd|agentTimeUsd|toolCostUsd|browserUsd|webSearchUsd|spentUsd|judgeCostUsd|costUsdMean|reconciles|spend)$/.test(key)) {
       delete row[key];
-    } else if (/^(?:run|runs|usage|responses|totals|progress|items|newItems|newEvents|error|metrics|summary|comparison|deltas|results|graders)$/.test(key)) {
+    } else if (/^(?:run|runs|children|usage|responses|totals|progress|items|newItems|newEvents|error|metrics|summary|comparison|deltas|results|graders)$/.test(key)) {
       row[key] = withoutItemSpend(row[key]);
     }
     if ((key === "message" || key === "error" || key === "text" && row.type === "run_failed") && typeof row[key] === "string") {
@@ -1756,12 +1756,22 @@ export function createTenantMcpServer(
       waitSeconds: waitSecondsSchema.optional(),
       cursor: eventCursorSchema.optional(),
       responseOffset: responsePage.responseOffset,
-      include: z.enum(["responses", "replayPoints"]).optional().describe("responses adds usage and costs. replayPoints lists decision boundaries for replay_run on a settled run."),
+      childOffset: z.number().int().nonnegative().optional().describe("Pass nextChildOffset for more children."),
+      include: z.enum(["responses", "replayPoints", "children"]).optional().describe("children lists delegate runs and treeCostUsd (costs require a tenant key). responses adds usage and costs. replayPoints lists decision boundaries for replay_run on a settled run."),
       replayOffset: z.number().int().nonnegative().optional().describe("Pass nextReplayOffset for more replay points."),
-    }, readAnn, async ({ runId, requestId, byIdempotencyKey, wait, waitSeconds, cursor, include, responseOffset = 0, replayOffset }, agentCtx, extra) => {
+    }, readAnn, async ({ runId, requestId, byIdempotencyKey, wait, waitSeconds, cursor, include, responseOffset = 0, replayOffset, childOffset = 0 }, agentCtx, extra) => {
       const lookupId = (runId ?? requestId)?.trim();
       if (!lookupId) throw new ApiError(400, "invalid_request", "Provide `runId` or `requestId`");
       const byKey = Boolean(byIdempotencyKey || (!runId && requestId));
+      if (include === "children") {
+        const run = await agentCtx.stub.getRun(lookupId, byKey);
+        const { children, treeCostUsd } = await agentCtx.stub.getRunChildren(run.id, run.usage.costUsd);
+        const page = (n: number) => ({
+          runId: run.id, costUsd: run.usage.costUsd, treeCostUsd, children: children.slice(childOffset, childOffset + n),
+          nextChildOffset: childOffset + n < children.length ? childOffset + n : null,
+        });
+        return page(fitPrefix(children.slice(childOffset), 1, n => prettyBytes(page(n)) <= MAX_RUN_REPLY_BYTES));
+      }
       if (include === "replayPoints") {
         const id = byKey ? (await agentCtx.stub.getRun(lookupId, true)).id : lookupId;
         return boundReplayPointsReply(id, await agentCtx.stub.replayPoints(id), replayOffset);

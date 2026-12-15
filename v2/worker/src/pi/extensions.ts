@@ -47,7 +47,7 @@ import {
   StreamableHttpTransport,
   toLlmContent,
 } from "@earendil-works/pi-mcp";
-import { arr, bool, map, num, obj, opt, str, unknown } from "@earendil-works/pi-schema";
+import { arr, bool, map, nullable, num, obj, oneOf, opt, str, unknown, type Static } from "@earendil-works/pi-schema";
 import { SVG_RENDER_LIMITS } from "../../../svg-renderer/limits.ts";
 import type { AgentDO } from "../agent-do.ts";
 import {
@@ -79,7 +79,6 @@ import {
 import { computeRepoDiff } from "../lib/repo-diff.ts";
 import { assertSafeWebhookUrl } from "../lib/webhook-url.ts";
 import { openToolHeaders } from "../lib/tool-header-seal.ts";
-import { normalizeVmPrewarm } from "../lib/vm-prewarm.ts";
 import { splitAuthorization, vaultOAuthRefOf, VaultOAuthProvider } from "../compat/vault-oauth.ts";
 import { VaultWagProvider, vaultWagRefOf } from "../credentials/wag-exchange.ts";
 import { mcpUrlKey } from "../compat/vaults.ts";
@@ -117,9 +116,10 @@ import { persistPiImage } from "./image-storage.ts";
 import { assertWorkspaceWritable, deniesWrite, hasWorkspacePolicy, isRestricted, type WorkspaceAccess } from "../lib/workspace-access.ts";
 import { createProviderRequestHook, responseCost, wasReasoningRetried, type RetriedUsage, type PendingCost } from "./models.ts";
 import { concreteModelId } from "../model-ids.ts";
-import { assertDelegateAllowed, delegateHandleId, rosterChildKey } from "../lib/delegate-roster.ts";
+import { assertDelegateAllowed, DELEGATE_TOOL_NAMES, delegateHandleId, rosterChildKey } from "../lib/delegate-roster.ts";
 import { DEFAULT_HUMAN_INPUT_TTL_MS } from "../lib/codemode-park-policy.ts";
-import { childPolicy, resolveDelegateMaxParallel } from "../lib/agent-policy.ts";
+import { childPolicy, delegateSandbox, resolveDelegateMaxParallel, THINKING_LEVELS } from "../lib/agent-policy.ts";
+import { assertEnvironmentNetwork } from "../lib/sandbox-env.ts";
 import {
   assertCollectBranch, collectChildFiles, normalizeCollectOptions, sanitizeCollectChildSlug, type CollectChildFilesParams,
 } from "../lib/child-collect.ts";
@@ -2175,6 +2175,7 @@ export interface CamelRunDelegateExtensionOptions {
     childRunId?: string,
     opts?: { terminal?: boolean },
   ) => void;
+  recordChildRun?: (parentRunId: string, handleId: string, runId: string) => void;
   recordChildAgent?: (entry: {
     id: string;
     childAgentId: string;
@@ -2199,16 +2200,7 @@ export interface CamelRunDelegateExtensionOptions {
   /** How long `wait_agent` waits for the child's run (default 30 s, as its former polling loop did). */
   waitAgentTimeoutMs?: number;
   /** Optional custom handler for tests or specialized delegation routing. */
-  onDelegate?: (args: {
-    synchronous: boolean;
-    prompt: string;
-    definition?: string;
-    key?: string;
-    model?: string;
-    instructions?: string;
-    forkRepo?: boolean;
-    branch?: string;
-  }) => Promise<unknown>;
+  onDelegate?: (args: DelegateArgs & { synchronous: boolean }) => Promise<unknown>;
   /**
    * Acquires or queues a `delegate.maxParallel` concurrency slot in durable storage.
    * Returns `true` when the call may start its child immediately, or `false` when the call must park on
@@ -2273,7 +2265,7 @@ async function upsertChildAgent(
 
 const DELEGATE_WAIT_TIMEOUT_MS = 6 * 60 * 60 * 1000;
 /** A child cannot delegate further, so none of the delegate tools are listed for it. */
-const DELEGATE_TOOLS = new Set<string>(["delegate", "spawn_agent", "send_message", "wait_agent"]);
+const DELEGATE_TOOLS = new Set<string>(DELEGATE_TOOL_NAMES);
 const WAIT_AGENT_TIMEOUT_MS = 30_000;
 
 type RunRecordLike = {
@@ -2321,6 +2313,8 @@ const spawnFields = {
   definition: opt(str({ description: "Optional named agent definition slug" })),
   key: opt(str({ description: "Optional child agent key" })),
   model: opt(str({ description: "Optional model override" })),
+  thinkingLevel: opt(oneOf(THINKING_LEVELS)),
+  sandbox: opt(nullable(map(unknown()), { description: "Override inherited sandbox fields (packages, instanceType, etc.). Null resets all." })),
   instructions: opt(str({ description: "Optional system instructions override" })),
   forkRepo: opt(bool({ description: "Whether to fork the parent repository into a separate repo" })),
   branch: opt(
@@ -2331,6 +2325,7 @@ const spawnFields = {
 };
 
 export const SPAWN_AGENT_PARAMETERS = obj(spawnFields, { open: true });
+type DelegateArgs = Static<typeof SPAWN_AGENT_PARAMETERS>;
 export const DELEGATE_PARAMETERS = obj({ ...spawnFields, ...collectFields }, { open: true });
 export const WAIT_AGENT_PARAMETERS = obj({
   childId: str({ description: "Child handle ID or child agent ID" }),
@@ -2461,16 +2456,6 @@ export function createCamelRunDelegateExtension(
     return child;
   };
 
-  type DelegateArgs = {
-    prompt: string;
-    definition?: string;
-    key?: string;
-    model?: string;
-    instructions?: string;
-    forkRepo?: boolean;
-    branch?: string;
-  };
-
   /** What a parked `delegate` call decides before it touches anything outside, memoized so a rerun finds the same child. */
   type DelegatePlan = {
     handleId: string;
@@ -2550,6 +2535,7 @@ export function createCamelRunDelegateExtension(
   ) => {
     const { env } = options;
     const config = requireConfig();
+    const parentRunId = options.getRunId?.() ?? "";
     // Checked again here: a roster set after the plan was memoized still applies.
     if (config.delegateRoster) assertDelegateAllowed(config.delegateRoster, args);
     const tenantStub = getTenantStub(env, config.tenantId);
@@ -2574,20 +2560,15 @@ export function createCamelRunDelegateExtension(
       }
       if (!park && ids?.idempotencyKey) {
         const handleId = ids.handleId;
-        const parentRunId = options.getRunId?.() ?? "";
         try {
           const existingRun = await getAgentStub(env, existingTarget.id).getRun(ids.idempotencyKey, true);
-          recordChildResult(
-            { id: handleId, childAgentId: existingTarget.id, childAgentKey: childKey },
-            existingRun,
-          );
+          options.recordChildRun?.(parentRunId, handleId, existingRun.id);
           recordChildSpend(existingRun, isTerminalChildStatus(existingRun.status));
           return {
             handleId,
             childAgentId: existingTarget.id,
             childKey,
             runRecord: existingRun,
-            parentRunId,
             branch: existingTarget.branch || config.branch,
             repoId: existingTarget.repoId ?? config.repoId,
           };
@@ -2597,6 +2578,13 @@ export function createCamelRunDelegateExtension(
       }
     }
 
+    const thinkingLevel = args.thinkingLevel ?? defCfg?.thinkingLevel ?? config.thinkingLevel ?? null;
+    if (thinkingLevel !== null && !THINKING_LEVELS.includes(thinkingLevel)) {
+      throw apiError("invalid_request", "Invalid thinkingLevel");
+    }
+    const vm = delegateSandbox(env, config, defCfg?.sandbox, args.sandbox);
+    const network = config.network ?? defCfg?.network ?? null;
+    assertEnvironmentNetwork(vm.sandbox, network);
     const handleId = park?.plan.handleId ?? ids?.handleId ?? randomId("sub", 6);
     // CMA/OpenAI facade sessions keep `defaultBranch: "shared"` so child writes land on the session branch for
     // output/artifact publishing. `delegateRoster` also implies `"shared"` for warm CMA sessions created before
@@ -2639,18 +2627,11 @@ export function createCamelRunDelegateExtension(
     const browser = (defCfg?.browser ?? undefined) || config.browser;
     const search = (defCfg?.search ?? undefined) || config.search;
 
-    const defPrewarm =
-      defCfg?.sandbox && typeof defCfg.sandbox === "object" && !Array.isArray(defCfg.sandbox) && "prewarm" in defCfg.sandbox
-        ? normalizeVmPrewarm((defCfg.sandbox as Record<string, unknown>).prewarm)
-        : undefined;
-    // Delegated children skip speculative prewarm in "auto" mode via `parentAgentId` unless their own definition
-    // explicitly sets `sandbox.prewarm`; a parent's explicit `"never"` is inherited when the definition sets none.
-    const childVmPrewarm = defPrewarm !== undefined ? defPrewarm : config.vmPrewarm === "never" ? "never" : null;
-
     const childAgent = await upsertChildAgent(env, tenantStub, existingTarget?.id ?? null, {
       tenantId: config.tenantId,
       key: childKey,
       model: args.model ?? defCfg?.model ?? config.model,
+      thinkingLevel,
       keyScope: policy.keyScope,
       instructions: args.instructions ?? defCfg?.instructions ?? config.instructions,
       ...(language !== undefined ? { language } : {}),
@@ -2659,14 +2640,11 @@ export function createCamelRunDelegateExtension(
       // A child keeps its parent's (or its definition's) opt-out of the history tools.
       ...((defCfg?.history ?? config.history)?.enabled === false ? { history: { enabled: false as const } } : {}),
       ...(builtinTools ? { builtinTools } : {}),
-      network: config.network ?? defCfg?.network ?? null,
+      network,
       webTools: policy.webTools,
       webProviders: policy.webProviders,
       workspace,
-      instanceType: config.instanceType ?? null,
-      // A child's VM idles as long as its parent's does.
-      vmIdleTimeoutS: config.vmIdleTimeoutS ?? null,
-      vmPrewarm: childVmPrewarm,
+      ...vm,
       parentAgentId: config.id,
       // Inline children inherit the parent's credentials, definition children use their definition's (plus the
       // session's vault bindings); either way with their own placeholders (credentials/native.ts).
@@ -2675,8 +2653,8 @@ export function createCamelRunDelegateExtension(
         config.egressSecrets,
         // A child named for a definition that is gone is not an inline child: none of the parent's native credentials.
         defSlug ? (defCfg ?? {}) : null,
-        config.network ?? defCfg?.network ?? null,
-        null,
+        network,
+        vm.sandbox?.env,
         (config.githubRepos ?? []).map((r) => r.id),
         // Session GitHub bindings go to a definition child only from a CMA session (its roster).
         Boolean(config.delegateRoster),
@@ -2696,7 +2674,6 @@ export function createCamelRunDelegateExtension(
       branch: childBranch,
     });
 
-    const parentRunId = options.getRunId?.() ?? "";
     if (park || ids?.idempotencyKey) {
       // Recorded before the run starts: the child's notification is only accepted for an agent in this table,
       // and a rerun after a crash finds the child it already made.
@@ -2724,8 +2701,9 @@ export function createCamelRunDelegateExtension(
           tenantId: config.tenantId,
         })
       : await childStub.startRun(startBody);
+    options.recordChildRun?.(parentRunId, handleId, runRecord.id);
     recordChildSpend(runRecord, isTerminalChildStatus(runRecord.status));
-    return { handleId, childAgentId: childAgent.id, childKey, runRecord, parentRunId, branch: childBranch, repoId: childRepoId };
+    return { handleId, childAgentId: childAgent.id, childKey, runRecord, branch: childBranch, repoId: childRepoId };
   };
 
   const buildChildBranchNote = (
@@ -3074,6 +3052,7 @@ export function createCamelRunDelegateExtension(
     ),
     async execute(args, api) {
       const child = requireChild(args.childId, "messaged");
+      const parentRunId = options.getRunId?.() ?? "";
       if (child.status === "archived") {
         throw new Error(`Child agent '${args.childId}' is archived and cannot receive messages`);
       }
@@ -3103,6 +3082,7 @@ export function createCamelRunDelegateExtension(
       });
       recordChildSpend(out, isTerminalChildStatus(out.status));
       if (!out.batchedInto) {
+        options.recordChildRun?.(parentRunId, child.id, out.id);
         recordChildResult(child, out);
       }
       return formatToolOutput(out);

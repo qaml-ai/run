@@ -3,11 +3,12 @@
 import type { Agent } from "./context.ts";
 import { ChildRunSettled } from "../pi/park-signals.ts";
 import { deliverDueParentNotifications, enqueueParentNotification, hasParentNotifications, type ParentDeliveryOutcome, type ParentNotification } from "../pi/parent-notify-outbox.ts";
+import { mapWithConcurrency } from "../lib/reliable.ts";
 import { ApiError, type RunRecord } from "../types.ts";
 import { cmaSessionIdOfKey, cmaThreadIdOfHandle } from "../compat/anthropic/webhook-events.ts";
 import { armDeliveryAlarmAndDrain, enqueueCmaWebhooksInTx } from "./delivery.ts";
 import { getAgentStub, isParentWaitSettled } from "./shared.ts";
-import { materializeRunRecord } from "./runs.ts";
+import { materializeRunRecord, materializeRunRecordOrNull } from "./runs.ts";
 import { deliverWorkflowChildSignal } from "./workflows.ts";
 
 /** Register `parent` for a run this agent already has (`wait_agent`): returns the run's current record. */
@@ -82,6 +83,37 @@ async function deliverParentNotification(t: Agent, row: ParentNotification): Pro
     childAgentId: cfg.id,
     status: row.status,
   });
+}
+
+/** Read current usage even for spawn_agent without wait_agent. Keep prompts and outputs inside the child. */
+export async function childRunUsage(t: Agent, runId: string) {
+  t.ensureSql();
+  const run = materializeRunRecordOrNull(t, runId);
+  if (!run) return { status: "unavailable" as const, costUsd: null };
+  // A batched follower mirrors the executing run's usage.
+  return { status: run.status, costUsd: run.batchedInto ? 0 : run.usage.costUsd };
+}
+
+/** V2-L55. Delegates have no delegation tools, so this one level is the whole delegate tree. */
+export async function getRunChildren(t: Agent, runId: string, costUsd: number) {
+  t.ensureSql();
+  // Before child_runs, only the last result on a handle survives. Never reattribute a linked follow-up.
+  const links = t.ctx.storage.sql.exec<{ agentId: string; agentKey: string; runId: string }>(
+    `SELECT agentId, agentKey, runId FROM (
+       SELECT c.child_agent_id AS agentId, c.child_agent_key AS agentKey, r.run_id AS runId, r.rowid AS seq
+         FROM child_runs r JOIN children c ON c.id = r.handle_id WHERE r.parent_run_id = ?1
+       UNION ALL
+       SELECT child_agent_id, child_agent_key, json_extract(result_json, '$.id'), -rowid
+         FROM children WHERE parent_run_id = ?1 AND workflow_run_id IS NULL
+           AND NOT EXISTS (SELECT 1 FROM child_runs WHERE handle_id = children.id)
+     ) WHERE runId IS NOT NULL ORDER BY seq`, runId,
+  ).toArray();
+  const children = await mapWithConcurrency(links, 6, async link => ({
+    ...link, ...await getAgentStub(t.env, link.agentId).childRunUsage(link.runId),
+  }));
+  const treeCostUsd = children.some(c => c.costUsd === null) ? null
+    : Number(children.reduce((sum, c) => sum + c.costUsd!, costUsd).toFixed(8));
+  return { children, treeCostUsd };
 }
 
 /**

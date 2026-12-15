@@ -701,7 +701,7 @@ export interface RunResponseTotals extends ResponseTokens {
   reconciles: boolean;
 }
 
-export type RunReadOptions = { include: "responses"; responseOffset?: number };
+export type RunReadOptions = { include: "responses"; responseOffset?: number } | { include: "children" };
 
 export interface RunRecord<TOutput = unknown> {
   runLimits?: RunLimitsConfig | null;
@@ -739,6 +739,9 @@ export interface RunRecord<TOutput = unknown> {
   /** True when more paths outside cache directories changed than `filesChanged` lists. */
   filesChangedTruncated?: boolean;
   usage: RunUsage;
+  /** Opt in with include: "children". Usage stays per run. A deleted child's cost and tree total are null. */
+  children?: Array<{ agentId: string; agentKey: string; runId: string; status: RunStatus | "unavailable"; costUsd: number | null }>;
+  treeCostUsd?: number | null;
   /** Opt in with include: "responses". Null when response usage is unavailable. */
   responses?: RunResponseUsage[] | null;
   totals?: RunResponseTotals | null;

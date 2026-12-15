@@ -781,6 +781,13 @@ test("E2E Worker -> SQL tenant isolation, v7 event coverage, byte/row caps, and 
       assert.equal("costUsd" in partial.json.totals, false);
     }
 
+    await req("PUT", "/v2/agents/parent", { model: "mock/default", builtins: ["delegate"] });
+    const parent = await req("POST", "/v2/agents/parent/runs", { prompt: '[CALL:delegate {"prompt":"hello"}]', wait: true });
+    const tree = await oauthMcp.call("get_run", { agent: "parent", runId: parent.json.id, include: "children" });
+    assert.equal(tree.isError, false, tree.text);
+    assert.equal(tree.json.children.length, 1);
+    assert.doesNotMatch(tree.text, /costUsd/i);
+
     // 7. Basin SQL 80013 unauthorized and 503 unavailable return strict 503 analytics_backend_unavailable.
     standin.setFailMode("unauthorized");
     const err80013 = await req("POST", "/v2/analytics/sql", { sql: "SELECT COUNT(*) FROM runs" });

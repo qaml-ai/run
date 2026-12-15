@@ -1450,6 +1450,10 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
             persistTrackerProgress(t, tracker);
           }
         },
+        // V2-L55. A handle's result changes on wait and send_message. Keep the launching run immutable.
+        recordChildRun: (parentRunId, handleId, runId) => {
+          if (parentRunId) sql.exec("INSERT OR IGNORE INTO child_runs (run_id, parent_run_id, handle_id) VALUES (?, ?, ?)", runId, parentRunId, handleId);
+        },
         recordChildAgent: (entry) => {
           const isNew = sql.exec(`SELECT 1 FROM children WHERE id = ?1`, entry.id).toArray().length === 0;
           if (isNew) raiseCmaThreadCreated(t, entry.id);
