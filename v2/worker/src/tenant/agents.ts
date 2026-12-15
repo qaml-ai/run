@@ -1,8 +1,7 @@
 import { normalizeRunLimitsConfig, type RunLimitsConfig } from "../lib/run-limits.ts";
 // TenantDO agent index and definitions, run slots and leases, browser sessions, rate limits and run preparation.
 // Moved verbatim from the TenantDO class: each function takes the instance as `t` (see ./context.ts).
-import { deleteDestination, enqueueTrace, isOtelEnabled } from "./otel-outbox.ts";
-import { indexRunReport } from "./runs-index.ts";
+import { deleteDestination, isOtelEnabled } from "./otel-outbox.ts";
 import type { AdmissionOrigin } from "../admission-events.ts";
 import { markRefusal, recordAdmissionEventSync, recordRefusalOnThrow } from "./admission-events.ts";
 import type { Tenant } from "./context.ts";
@@ -120,7 +119,7 @@ export function acquireSlotSync(
 
 export async function acquireSlot(
   t: Tenant, runId: string, agentId: string, ttlMs = 600_000,
-  prefetchDefaultFor?: { keyScope: string | null }, opts?: { consumeRateToken?: boolean; origin?: AdmissionOrigin },
+  prefetchDefaultFor?: { keyScope: string | null }, opts?: { consumeRateToken?: boolean; origin?: AdmissionOrigin; actor?: string },
 ): Promise<{
     acquired: true; balanceUsd: number; active: number; limit: number; defaultModel?: string; runLimits?: RunLimitsConfig | null;
     prefetchedProvider?: { model: string; keyScope: string | null; credentials: ProviderCredentials | null };
@@ -145,7 +144,7 @@ export async function acquireSlot(
       ...(prefetchedProvider && { prefetchedProvider }),
     };
   } catch (err) {
-    recordRefusalOnThrow(t, err, { origin: opts?.origin, runId, agentId });
+    recordRefusalOnThrow(t, err, { origin: opts?.origin, actor: opts?.actor, runId, agentId });
   }
 }
 
@@ -180,9 +179,12 @@ export async function releaseSlot(
   runId: string,
   reportOpts?: ReleaseSlotReportOpts,
 ): Promise<ReleaseSlotResult> {
+  // Load before reading any state. Slot release and report indexing must commit together.
+  const writer = reportOpts ? await import("./index-run-report.ts") : null;
   ensureSql(t);
   const now = Date.now();
-  const canApplyReport = Boolean(reportOpts && !neverInitialized(t) && readProfileOrNull(t));
+  const reportProfile = reportOpts && !neverInitialized(t) ? readProfileOrNull(t) : null;
+  let afterCommit: (() => void) | undefined;
   let reportAckSeq: number | undefined;
   let drainPlan: DrainPlan | null = null;
   t.ctx.storage.transactionSync(() => {
@@ -193,14 +195,15 @@ export async function releaseSlot(
     for (const [k, v] of t.ctx.storage.kv.list<number>({ prefix: "slot_released:" })) {
       if (v <= now) t.ctx.storage.kv.delete(k);
     }
-    if (canApplyReport && reportOpts) {
-      applyRunReportsSync(t, reportOpts.agentId, [reportOpts.report], now);
+    if (writer && reportProfile && reportOpts) {
+      afterCommit = writer.applyRunReportsSync(t, reportProfile.id, reportOpts.agentId, [reportOpts.report], now);
       reportAckSeq = reportOpts.report.seq;
     }
     if (hasPendingAdmissionQueueSync(t)) {
       drainPlan = claimAndScheduleAdmissionDrainSync(t, now);
     }
   });
+  afterCommit?.();
   wakeStatelessWaiter(t, runId, { status: "cancelled" });
   if (drainPlan) {
     t.ctx.waitUntil(executeDrainPlan(t, drainPlan));
@@ -778,6 +781,7 @@ export async function prepareAgentUpsert(t: Tenant, params: PrepareAgentParams, 
  * pre-acquires a concurrency slot, and loads provider credentials in one TenantDO call.
  */
 export interface AuthorizeAndPrepareRunParams {
+  actor?: string;
   origin?: AdmissionOrigin;
   credKind: "tenant" | "agent" | "admin";
   tokenHash?: string;
@@ -902,7 +906,7 @@ export async function authorizeAndPrepareRun(t: Tenant, params: AuthorizeAndPrep
       if (runAdmitted && auth.kind === "agent") recordFirstApiKeyRun(t, "agent_token");
       else if (runAdmitted && verifiedKey) recordFirstApiKeyRun(t, verifiedKey);
     } catch (err) {
-      recordRefusalOnThrow(t, err, { origin: params.origin, runId, agentId, entryKind: "agent" });
+      recordRefusalOnThrow(t, err, { origin: params.origin, actor: params.actor, runId, agentId, entryKind: "agent" });
     }
   }
 
@@ -1007,51 +1011,16 @@ function billingSnapshot(t: Tenant, profile: TenantProfile, starterCreditUsd: nu
   };
 }
 
-/**
- * Each agent's latest run (V2-L14). A report needs a newer seq, or a time more than a minute newer: an agent
- * destroyed and recreated under the same id (a delete whose index step failed) starts its seq again.
- */
-function applyRunReportsSync(t: Tenant, agentId: string, reports: RunReport[], now = Date.now()): void {
-  const sql = t.ctx.storage.sql;
-  let anyFailureInserted = false;
-  for (const report of reports.slice().sort((a, b) => a.seq - b.seq)) {
-    const { runId, status, at, seq } = report;
-    const code = status === "failed" || status === "cancelled" ? report.errorCode?.slice(0, 64) ?? null : null;
-    const provider = status === "failed" && code === "model_error" ? report.providerError?.slice(0, 64) ?? null : null;
-    enqueueTrace(t, agentId, report, now);
-    indexRunReport(sql, agentId, report, code, provider, now);
-    if (status === "failed") {
-      const inserted = sql.exec(
-        `INSERT OR IGNORE INTO agent_run_failures (run_id, agent_id, at, error_code)
-           SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM agents_index WHERE id = ?2)`,
-        runId, agentId, at, code,
-      );
-      if (inserted.rowsWritten) anyFailureInserted = true;
-    }
-    sql.exec(
-      `UPDATE agents_index SET last_run_id = ?1, last_run_status = ?2, last_run_at = ?3, last_run_error_code = ?4,
-           last_run_provider_error = ?5, last_run_seq = ?6, updated_at = MAX(updated_at, ?3)
-         WHERE id = ?7 AND (last_run_seq < ?6 OR ?3 > last_run_at + 60000)`,
-      runId, status, at, code, provider, seq, agentId,
-    );
-  }
-  if (anyFailureInserted) {
-    sql.exec(
-      `DELETE FROM agent_run_failures WHERE rowid IN (
-           SELECT rowid FROM agent_run_failures WHERE at < ? ORDER BY at LIMIT 500
-         )`,
-      now - 48 * 3_600_000,
-    );
-  }
-}
-
 export async function reportRunStates(t: Tenant, agentId: string, reports: RunReport[]): Promise<void> {
-  if (!Array.isArray(reports) || !reports.length || reports.length > 50 || neverInitialized(t) || !readProfileOrNull(t)) return;
+  if (!Array.isArray(reports) || !reports.length || reports.length > 50) return;
+  const { applyRunReportsSync } = await import("./index-run-report.ts");
+  if (neverInitialized(t)) return;
+  const profile = readProfileOrNull(t);
+  if (!profile) return;
   const validReports = reports.filter(isRunReport);
   if (!validReports.length) return;
-  t.ctx.storage.transactionSync(() => {
-    applyRunReportsSync(t, agentId, validReports);
-  });
+  const afterCommit = t.ctx.storage.transactionSync(() => applyRunReportsSync(t, profile.id, agentId, validReports));
+  afterCommit();
 }
 
 export async function listAgents(t: Tenant, opts?: AgentListOptions): Promise<AgentListEntry[] | AgentListPage> {

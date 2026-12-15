@@ -6,6 +6,7 @@ import type { VmBootSource } from "./types.ts";
 
 export type CamelRunAnalyticsEventName =
   | "admission_event"
+  | "run_indexed" | "goal_hit" | "customer_event"
   | "run_completed"
   | "run_failed"
   | "run_cancelled"
@@ -105,7 +106,7 @@ export type CamelRunAnalyticsEventName =
   | "codemode_resume_incompatible_total";
 
 export type CamelRunAnalyticsStatus =
-  | import("./admission-events.ts").AdmissionKind | "recorded"
+  | import("./admission-events.ts").AdmissionKind | "recorded" | "hit"
   | "completed" | "failed" | "cancelled" | "error" | "quarantined" | "created"
   | "cold" | "limited" | "environment" | "blocked"
   /** compat_request: the HTTP status. */
@@ -166,6 +167,15 @@ export interface CamelRunAnalyticsEvent {
    */
   isolateFirst?: boolean;
   objectFirst?: boolean;
+  /** Iceberg only. Never appended to Analytics Engine blobs. */
+  actor?: string;
+  userId?: string;
+  goalSlug?: string;
+  goalSource?: string;
+  goalHits?: string;
+  eventName?: string;
+  eventId?: string;
+  eventProperties?: string;
 }
 
 /** Terminal run events, which carry the speed columns (double12..15, blob15..16). */
@@ -193,6 +203,9 @@ function msOrNone(value: number | undefined): number {
 
 const STATUS_BY_EVENT: Record<CamelRunAnalyticsEventName, CamelRunAnalyticsStatus> = {
   admission_event: "recorded",
+  run_indexed: "completed",
+  goal_hit: "hit",
+  customer_event: "recorded",
   run_completed: "completed",
   run_failed: "failed",
   run_cancelled: "cancelled",
@@ -259,9 +272,7 @@ export function redactSecretText(msg: string): string {
 /** Redact before clipping so a truncated credential can never escape redaction. */
 export function sanitizeAnalyticsError(msg: string | undefined): string {
   if (!msg) return "";
-  const redacted = redactSecretText(msg)
-    .replace(/\bcr_live_[A-Za-z0-9_.-]+\b/g, "[redacted]")
-    .replace(/[\u0000-\u001f\u007f]/g, " ");
+  const redacted = scrubAnalyticsText(msg);
   if (redacted.length <= 240) return redacted;
   let characters = 0;
   let end = 0;
@@ -270,6 +281,12 @@ export function sanitizeAnalyticsError(msg: string | undefined): string {
     end += character.length;
   }
   return end === redacted.length ? redacted : redacted.slice(0, end);
+}
+
+function scrubAnalyticsText(msg: string): string {
+  return redactSecretText(msg)
+    .replace(/\bcr_live_[A-Za-z0-9_.-]+\b/g, "[redacted]")
+    .replace(/[\u0000-\u001f\u007f]/g, " ");
 }
 
 function boolBlob(value: boolean | undefined): string {
@@ -338,9 +355,17 @@ export type CamelRunAnalyticsRecord = {
   agent_ms: number;
   /** double12..double20 in order (event-specific: run_report_flush itemCount, vm_boot phaseMs, run events' speed). */
   extra: number[];
+  actor: string;
+  user_id: string;
+  goal_slug: string;
+  goal_source: string;
+  goal_hits: string;
+  event_name: string;
+  event_id: string;
+  event_properties: string;
 };
 
-export const ANALYTICS_RECORD_SCHEMA_VERSION = 5;
+export const ANALYTICS_RECORD_SCHEMA_VERSION = 7;
 
 /** This isolate's long-term copy sends (`analyticsPipelineStats`); failures are also written to Analytics Engine. */
 const pipelineStats = { sent: 0, failed: 0, lastError: "" as string };
@@ -479,11 +504,11 @@ export function recordCamelRunAnalytics(target: AnalyticsTarget, input: CamelRun
   } catch {
     // Analytics is best-effort and must never affect execution or settlement.
   }
-  if (pipeline && input.event !== "analytics_pipeline_failed") sendToPipeline(pipeline, analytics, point, tenantDo);
+  if (pipeline && input.event !== "analytics_pipeline_failed") sendToPipeline(pipeline, analytics, point, input, tenantDo);
 }
 
 /** The Analytics Engine point as a named record (`CamelRunAnalyticsRecord`). */
-export function analyticsRecordOf(point: { blobs: string[]; doubles: number[] }, now = Date.now()): CamelRunAnalyticsRecord {
+export function analyticsRecordOf(point: { blobs: string[]; doubles: number[] }, now = Date.now(), input?: CamelRunAnalyticsEvent): CamelRunAnalyticsRecord {
   const [event, tenant, agent, run, status, model, code, summary, slug, billing,
     stripeEventId, stripeEventType, stripePaymentIntentId, stripeObjectId, bootSource, sandboxSize, isolateFirst, objectFirst] = point.blobs;
   const d = point.doubles;
@@ -521,6 +546,14 @@ export function analyticsRecordOf(point: { blobs: string[]; doubles: number[] },
     image_count: d[9] ?? 0,
     agent_ms: d[10] ?? 0,
     extra: d.slice(11),
+    actor: input?.actor ?? "",
+    user_id: input?.userId ?? "",
+    goal_slug: input?.goalSlug ?? "",
+    goal_source: input?.goalSource ?? "",
+    goal_hits: clipUtf8(input?.goalHits, 1024),
+    event_name: input?.eventName ?? "",
+    event_id: input?.eventId ?? "",
+    event_properties: input?.eventProperties ? clipUtf8(scrubAnalyticsText(input.eventProperties), 2048) : "",
   };
 }
 
@@ -528,9 +561,10 @@ function sendToPipeline(
   pipeline: Pipeline<CamelRunAnalyticsRecord>,
   analytics: AnalyticsEngineDataset | undefined,
   point: { blobs: string[]; doubles: number[] },
-  tenantDo?: DurableObjectNamespace<import("./tenant-do.ts").TenantDO>,
+  input: CamelRunAnalyticsEvent,
+  tenantDo?: AnalyticsSinks["TENANT_DO"],
 ): void {
-  const record = analyticsRecordOf(point);
+  const record = analyticsRecordOf(point, Date.now(), input);
   const failed = (error: unknown) => {
     pipelineStats.failed++;
     const message = sanitizeAnalyticsError(error instanceof Error ? error.message : String(error));
@@ -563,17 +597,24 @@ async function enqueueRunPipelineFallback(
       enqueueObsRecords?: (envelopes: unknown[]) => Promise<unknown>;
     };
     if (typeof stub?.enqueueObsRecords !== "function") return;
+    // A run can hit several goals or receive several events in the same millisecond.
+    // TenantDO keeps this key in SQLite only, outside the runs stream schema.
+    const id = record.goal_slug || record.event_id
+      ? JSON.stringify([record.run_id, record.event, record.ts, record.goal_slug, record.event_id])
+      : undefined;
     await stub.enqueueObsRecords([
-      { stream: "runs", record },
+      { stream: "runs", record: id ? { ...record, record_id: id } : record },
       {
         stream: "errors",
         record: buildErrorRecord({
           source: "analytics_pipeline",
-          source_id: `${record.run_id}:${record.event}:${record.ts}`,
+          source_id: id ?? `${record.run_id}:${record.event}:${record.ts}`,
           ts: record.ts,
           tenant_id: record.tenant_id,
           agent_id: record.agent_id,
           run_id: record.run_id,
+          actor: record.actor,
+          user_id: record.user_id,
           issue_key: "delivery:delivery_failed",
           layer: "delivery",
           category: "delivery_failed",

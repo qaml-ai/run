@@ -74,7 +74,7 @@ test("admission events in workerd", { timeout: 90000 }, async t => {
 
   await t.test("real browser, busy history import and rolled-back quota refusals", async () => {
     await request(fixture + "browser");
-    const run = await request("/v2/agents/limits/runs", apiKey, { prompt: "[CALL:browser_open({})]", wait: true });
+    const run = await request("/v2/agents/limits/runs", apiKey, { prompt: "[CALL:browser_open({})]", actor: "browser-user", wait: true });
     assert.match(run.text, /browser_session_limit/);
     await request("/v2/agents/limits/runs", apiKey, { prompt: "[DELAY:2500] busy", wait: false });
     await request("/v2/agents/limits/import-history", apiKey, { messages: [{ role: "user", content: "hello" }] }, 409);
@@ -82,10 +82,15 @@ test("admission events in workerd", { timeout: 90000 }, async t => {
     const events = (await list()).events;
     assert.equal(events.find(e => e.kind === "agent_busy")?.detail, "history_import");
     assert.equal(events.find(e => e.kind === "browser_limit")?.observedValue, 1);
+    assert.equal(events.find(e => e.kind === "browser_limit")?.actor, "browser-user");
+    assert.equal(events.find(e => e.kind === "agent_busy")?.actor, undefined);
     const quota = events.find(e => e.kind === "quota_refused");
     assert.equal(quota?.errorCode, "new_tenant_run_quota");
     assert.equal(quota.limitValue, 2);
     assert.equal(quota.observedValue, 2);
+    assert.equal(quota.actor, undefined);
+    await request("/v2/agents/limits/runs", apiKey, { prompt: "over", actor: "over-quota" }, 429);
+    assert.equal((await list("?actor=over-quota")).events[0]?.kind, "quota_refused");
     assert.deepEqual(await request(fixture + "storage"), { n: 0 });
     const storage = (await list("?errorCode=new_tenant_storage_quota")).events;
     assert.equal(storage.length, 1);
@@ -223,22 +228,24 @@ test("admission events in workerd", { timeout: 90000 }, async t => {
     // 2. Concurrency queue: reject -> concurrency_refused, queue -> queued, overflow -> queue_full, drain -> dequeued.
     await request(qfix + "set-limits", undefined, { concurrencyLimit: 1, rateLimitRpm: 600, maxDepth: 1 });
     const blocker = await request("/v2/agents/alpha/runs", q.apiKey, { prompt: "[DELAY:500] hold slot", wait: false }, 200);
-    const rejectedConc = await request("/v2/agents/beta/runs", q.apiKey, { prompt: "reject me", admission: "reject", wait: true }, 429);
+    const rejectedConc = await request("/v2/agents/beta/runs", q.apiKey, { prompt: "reject me", actor: "reject-user", admission: "reject", wait: true }, 429);
     assert.equal(rejectedConc.error.code, "concurrency_limit_exceeded");
     const concEvs = (await qList("?kind=concurrency_refused")).events;
     assert.equal(concEvs.length, 1);
     assert.equal(concEvs[0]!.agentId, a2.id);
+    assert.equal(concEvs[0]!.actor, "reject-user");
+    assert.equal(concEvs[0]!.userId, "reject-user");
     assert.equal(concEvs[0]!.detail, "at_capacity");
     assert.equal(concEvs[0]!.limitValue, 1);
     assert.equal(concEvs[0]!.observedValue, 1);
     assert.equal((await qList("?kind=queued")).events.length, 0);
 
-    const queuedBeta = await request("/v2/agents/beta/runs", q.apiKey, { prompt: "queue me", wait: false }, 202);
+    const queuedBeta = await request("/v2/agents/beta/runs", q.apiKey, { prompt: "queue me", actor: "chat-7", wait: false }, 202);
     const replayQueued = await request(qfix + "replay-queue", undefined, { runId: queuedBeta.id, agentId: a2.id });
     assert.equal(replayQueued.status, "queued");
-    const overflowGamma = await request("/v2/agents/gamma/runs", q.apiKey, { prompt: "full queue", wait: false }, 429);
+    const overflowGamma = await request("/v2/agents/gamma/runs", q.apiKey, { prompt: "full queue", actor: "overflow", wait: false }, 429);
     assert.equal(overflowGamma.error.code, "admission_queue_full");
-    const overflowGammaDirect = await request("/v2/agents/gamma/runs", q.apiKey, { prompt: "direct full queue", idempotencyKey: "direct-qfull", wait: false }, 429);
+    const overflowGammaDirect = await request("/v2/agents/gamma/runs", q.apiKey, { prompt: "direct full queue", actor: "direct", idempotencyKey: "direct-qfull", wait: false }, 429);
     assert.equal(overflowGammaDirect.error.code, "admission_queue_full");
 
     assert.equal((await pollRun("alpha", blocker.id)).status, "completed");
@@ -261,13 +268,21 @@ test("admission events in workerd", { timeout: 90000 }, async t => {
 
     const fullEvs = (await qList("?kind=queue_full")).events;
     assert.equal(fullEvs.length, 2);
+    assert.deepEqual(fullEvs.map(e => e.actor).sort(), ["direct", "overflow"]);
     assert.ok(fullEvs.every(e => e.agentId === a3.id && e.errorCode === "admission_queue_full" && e.limitValue === 1 && e.observedValue === 1));
     assert.equal((await qList("?kind=queued&agent=gamma")).events.length, 0);
+
+    const byActor = (await qList("?actor=chat-7")).events;
+    assert.deepEqual(byActor.map(e => [e.kind, e.actor, e.userId]),
+      [["dequeued", "chat-7", "chat-7"], ["queued", "chat-7", "chat-7"]]);
+    await request("/v2/users/customer/aliases", q.apiKey, { aliases: ["chat-7"] });
+    assert.deepEqual((await qList("?actor=chat-7")).events.map(e => e.userId), ["customer", "customer"]);
+    assert.equal((await qList("?actor=customer")).events.length, 0);
 
     // 3. Rate limit refusal + MCP stateless queue + confirm replay does not double-emit.
     await request(qfix + "set-limits", undefined, { concurrencyLimit: 5, rateLimitRpm: 120, maxDepth: 10 });
     await request(qfix + "drain-runs-bucket", undefined, { tokens: 0.1 });
-    const rlReject = await request("/v2/agents/beta/runs", q.apiKey, { prompt: "rl reject", admission: "reject", wait: true }, 429);
+    const rlReject = await request("/v2/agents/beta/runs", q.apiKey, { prompt: "rl reject", actor: "limited", admission: "reject", wait: true }, 429);
     assert.equal(rlReject.error.code, "rate_limited");
     assert.deepEqual(await request(qfix + "check-api-limit", undefined, {}), { status: 429, code: "rate_limited" });
 
@@ -275,9 +290,11 @@ test("admission events in workerd", { timeout: 90000 }, async t => {
     assert.equal(rlEvs.length, 2);
     const apiRl = rlEvs.find(e => e.detail === "api")!;
     assert.equal(apiRl.origin, "mcp");
+    assert.equal(apiRl.actor, undefined);
     assert.ok((apiRl.retryAfterMs ?? 0) > 0);
     const runsRl = rlEvs.find(e => e.detail === "runs")!;
     assert.equal(runsRl.errorCode, "rate_limited");
+    assert.equal(runsRl.actor, "limited");
     assert.ok((runsRl.retryAfterMs ?? 0) > 0);
 
     await request(qfix + "drain-runs-bucket", undefined, { tokens: 0.1 });
@@ -305,7 +322,7 @@ test("admission events in workerd", { timeout: 90000 }, async t => {
     // 4. Queue expiry (`queue_expired`) with real timeout.
     await request(qfix + "set-limits", undefined, { concurrencyLimit: 1, rateLimitRpm: 600, maxAgeMs: 150 });
     const holder = await request("/v2/agents/alpha/runs", q.apiKey, { prompt: "[DELAY:1000] hold for expiry", wait: false }, 200);
-    const expiring = await request("/v2/agents/beta/runs", q.apiKey, { prompt: "expire me", wait: false }, 202);
+    const expiring = await request("/v2/agents/beta/runs", q.apiKey, { prompt: "expire me", actor: "expiring", wait: false }, 202);
     const failed = await pollRun("beta", expiring.id);
     assert.equal(failed.status, "failed");
     assert.equal(failed.error.code, "admission_queue_timeout");
@@ -313,6 +330,7 @@ test("admission events in workerd", { timeout: 90000 }, async t => {
 
     const expiredEvs = (await qList("?kind=queue_expired")).events.filter(e => e.runId === expiring.id);
     assert.equal(expiredEvs.length, 1);
+    assert.equal(expiredEvs[0]!.actor, "expiring");
     assert.equal(expiredEvs[0]!.errorCode, "admission_queue_timeout");
     assert.equal(expiredEvs[0]!.detail, "concurrency");
     assert.ok((expiredEvs[0]!.waitMs ?? 0) >= 100);
@@ -322,6 +340,15 @@ test("admission events in workerd", { timeout: 90000 }, async t => {
     for (const k of ["queued", "dequeued", "queue_expired", "queue_full", "rate_limited", "concurrency_refused"]) {
       assert.ok((await qMcp.call("query_admission_events", { kind: k })).json.events.length >= 1, "expected MCP events for " + k);
     }
+    const linked = (await qMcp.call("query_admission_events", { actor: "chat-7" })).json as AdmissionPage;
+    assert.deepEqual(linked.events.map(e => [e.kind, e.actor, e.userId]),
+      [["dequeued", "chat-7", "customer"], ["queued", "chat-7", "customer"]]);
+    assert.equal((await qMcp.call("summarize_admission_events", { actor: "chat-7" })).json.totals.events, 2);
+    await request("/v2/users/customer", q.apiKey, undefined, 200, "DELETE");
+    assert.equal((await qList("?actor=chat-7")).events.length, 0);
+    const afterPurge = (await qList()).events.filter(e => e.runId === queuedBeta.id);
+    assert.equal(afterPurge.length, 2);
+    assert.ok(afterPurge.every(e => e.actor === undefined && e.userId === undefined));
     const qMcpSum = (await qMcp.call("summarize_admission_events", { groupBy: "kind" })).json as AdmissionSummary;
     assert.deepEqual(
       { events: qMcpSum.totals.events, queued: qMcpSum.totals.queued, refused: qMcpSum.totals.refused, expired: qMcpSum.totals.expired },

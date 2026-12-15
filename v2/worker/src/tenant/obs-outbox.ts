@@ -1,3 +1,4 @@
+import { ensureAliasesSchema, resolveUserIdSync } from "./obs-schema.ts";
 import { recordCamelRunAnalytics, sanitizeAnalyticsError } from "../analytics.ts";
 import { outboxBackoffMs } from "../lib/sql-outbox.ts";
 import type { ObsOutboxEnvelope, ObsPipelineStream } from "../observability/records.ts";
@@ -62,18 +63,14 @@ export function ensureObsOutboxSchema(sql: SqlStorage): void {
     last_failed_at INTEGER,
     last_error TEXT
   ) WITHOUT ROWID`);
-  sql.exec(`CREATE TABLE IF NOT EXISTS obs_user_aliases (
-    actor TEXT PRIMARY KEY,
-    user_id TEXT NOT NULL,
-    linked_at INTEGER NOT NULL
-  ) WITHOUT ROWID`);
+  ensureAliasesSchema(sql);
   initialized.add(sql);
 }
 
 export function resolveActorUserIdSync(sql: SqlStorage, actor: string | null | undefined): string {
   const key = actor?.trim();
   if (!key) return "";
-  return sql.exec<{ user_id: string }>("SELECT user_id FROM obs_user_aliases WHERE actor = ?", key).toArray()[0]?.user_id ?? key;
+  return resolveUserIdSync(sql, key);
 }
 
 function recordDrop(sql: SqlStorage, stream: ObsPipelineStream, reason: string): void {

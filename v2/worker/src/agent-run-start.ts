@@ -70,6 +70,7 @@ async function prepareCredsRun(
   if (creds.kind !== "oauth") {
     return tenantStub.authorizeAndPrepareRun({
       origin: creds.origin,
+      actor: body.actor,
       credKind: creds.kind,
       tokenHash: creds.tokenHash,
       agentIdFromToken: creds.kind === "agent" ? creds.agentId : undefined,

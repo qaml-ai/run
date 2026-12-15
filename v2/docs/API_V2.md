@@ -511,7 +511,7 @@ variable names still count. A model or instructions edit changes the hash. Older
 
 #### GET /v2/runs
 
-Returns `{ runs, nextCursor }`, newest first by `startedAt`, then `runId`, both descending. Pass the opaque
+Returns `{ runs, nextCursor, count, truncated, scope }`, newest first by `startedAt`, then `runId`, both descending. Pass the opaque
 base64url JSON cursor (`{ startedAt, runId }`) back as `cursor` with the same filters. A null cursor ends the list.
 
 | Parameter | Meaning |
@@ -519,6 +519,10 @@ base64url JSON cursor (`{ startedAt, runId }`) back as `cursor` with the same fi
 | `agent` | Agent ID, live key, or un-reused deleted key. If a deleted key is later reused by a live agent, filtering by that key returns only the live agent; query the deleted `agentId` directly for archived runs. |
 | `status` | One or more comma-separated values from `queued`, `running`, `input_required`, `completed`, `failed`, `cancelled`. |
 | `model`, `errorCode`, `configHash`, `definitionSlug` | Exact matches. |
+| `actor` | Exact caller-supplied identity. |
+| `userId` or `user` | One end user across linked actors. Supply only one spelling. |
+| `userFirstSeenSince`, `userFirstSeenUntil` | Inclusive bounds on the user's first observation, independent of the run window. |
+| `goal`, `goalHit` | A goal slug alone lists runs that hit it. Use `goalHit=false` for misses or `true` for hits. Without a slug the flag tests whether any goal was hit. |
 | `since`, `until` | Inclusive start-time bounds in epoch milliseconds, ISO dates or ISO timestamps with zone. No default list window. |
 | `limit` | 1–200, default 50. |
 | `tool`, `errorLayer`, `errorCategory` | Filter by failed tool name, normalized error layer (`api`, `admission`, `model`, `tool`, `harness`, `delivery`), or normalized error category. |
@@ -528,9 +532,14 @@ Each item includes `runId`, `agentId`, `agentKey`, `agentDeleted`, `status`, `st
 `cacheReadTokens`, `cacheWriteTokens`, `vmMs`, `agentMs`, `firstTokenMs`, `firstToolMs`,
 `toolCallCount`, `toolErrorCount` and `filesChangedCount`. Times are epoch milliseconds. Missing end times,
 latencies and error codes are null. Older reports may have empty dimensions or zero counters. Errors include
-only codes of up to 64 characters. Prompts, outputs, tool arguments, error messages and actors stay out of the index.
+only codes of up to 64 characters. Prompts, outputs, tool arguments and error messages stay out of the index.
 
-TenantDO keeps `runs_index` rows (about 250 B each) after agent deletion, like usage and ledger history.
+Each row also has `actor`, resolved `userId`, `goals` (an array of `{ goal, source, at }`) and `consoleUrl`
+(the agent's runs page, null for deleted agents). Missing identities are empty strings. `count` is the page
+size and `truncated` indicates more results. `scope` reports the applied `filters` and
+`timeRange: { since, untilExclusive }` in milliseconds, with null for open bounds.
+
+TenantDO keeps `runs_index` rows after agent deletion, like usage and ledger history.
 Live agents display their latest key. Deleted agents display the recorded key and `agentDeleted: true`.
 There is no automatic expiry. Tenant-wide purge is deferred to M10.
 
@@ -538,7 +547,7 @@ There is no automatic expiry. Tenant-wide purge is deferred to M10.
 
 Accepts the list filters except `cursor`. Use `days` (1–365, default 30) when neither time bound is supplied.
 With one bound, the other defaults to the epoch or now. `groupBy` accepts `model` (default), `agent` (ID),
-`configHash`, `errorCode` (empty for no error) or `day` (UTC YYYY-MM-DD). Unknown parameters and invalid
+`configHash`, `errorCode` (empty for no error), `actor`, `userId` or `day` (UTC YYYY-MM-DD). Unknown parameters and invalid
 values return HTTP 400 `invalid_request`.
 
 The response contains `window: { since, until }`, `scannedWindow: { since, until }`, `scannedRows`, `groupBy`, `truncated`, `totals` and `groups`. Only the newest
@@ -548,6 +557,17 @@ include `key` (`all` for totals), `runs`, `completed`, `failed`, `cancelled`, `a
 by runs, zero for no runs), `costUsd`, the four token counts, `toolCalls`, `toolErrors` and `{ p50, p90 }` for
 both `durationMs` and `firstTokenMs`. Percentiles use nearest rank over measured samples, with null for each
 percentile when none were measured. Agent groups also include `agentKey` and `agentDeleted`.
+
+Summary `scope` includes the effective time range, filters and `groupBy`. `counts` reports `matchedRuns`,
+`failedRuns`, `distinctUsers`, `goalHits`, `groupsReturned` and `groupsTotal`. Groups and totals also include
+`distinctUsers`, `distinctActors` and `goalHits`. Agent groups include `consoleUrl`. User groups include
+`firstSeen`, `lastSeen` and `aliasCount`.
+
+Use `GET /v2/runs/summary?goal=paid&groupBy=userId` to measure conversion. A summary with `goal` alone
+keeps misses in the denominator. Groups and totals include `conversion` with `goal`, `eligibleRuns`,
+`convertedRuns`, `runConversionRate`, `eligibleUsers`, `convertedUsers`, `userConversionRate` and
+`hitsBySource`. Eligibility follows the goal's agent scope. Users count once per group and require a user ID.
+Rates are fractions, zero for an empty denominator. Adding `goalHit` filters the population and omits conversion.
 
 #### GET /v2/issues
 
@@ -565,6 +585,62 @@ another store.
 
 Each issue includes `count`, `failedRunCount`, `recoveredCount`, `firstSeen`, `lastSeen`, `affectedUsers`,
 `exampleRuns` (with `consoleUrl`), `consoleUrl`, plus top-level `countName`, `scope` and delivery `coverage`.
+
+### End users, goals and customer events
+
+Reads require `agent:read`. All user endpoints and all writes here require a tenant credential. OAuth
+can read goals and events. Writes require `agent:write` or `agent:admin`.
+
+Use an opaque `actor` on runs and events. By default its value is the end user's ID. Link multiple actors to
+one user to group activity across channels. URL-encode each path component. User and event lists take
+`limit` (1–200, default 50) and `cursor`, and return `count`, `scope`, `truncated` and `nextCursor`.
+
+#### End users
+
+- `GET /v2/users` lists `users` by recent activity with `userId`, `aliases`, `firstSeen` and `lastSeen`.
+  Filter with `firstSeenSince`, `firstSeenUntil`, `lastSeenSince`, `lastSeenUntil`. A `goal` adds
+  `converted` and `firstConvertedAt`. Use `goalHit=true|false` with that goal to filter users.
+- `GET /v2/users/:userId` resolves aliases and adds `runsCount`, `failedRunsCount`, `goalHitsCount`
+  and, for an alias lookup, `resolvedFromAlias`.
+- `POST /v2/users/:userId/aliases` links or moves 1–50 distinct actors, for example
+  `{"aliases":["web-42","chat-7"]}`. Alias chains are rejected.
+- `DELETE /v2/users/:userId/aliases/:alias` detaches one actor. Both alias operations return the updated
+  user, `reboundRows` and `rebindTruncated`. Queries resolve current aliases even if stored rows lag.
+- `DELETE /v2/users/:userId` purges the user, aliases, indexed runs, events, goal hits and daily actor rows
+  from TenantDO and returns deletion counts. It also clears the actor on matching admission events and queue
+  entries. Agent histories, billing records and exported analytics remain.
+
+#### Goals
+
+- `GET /v2/goals` returns `{ goals }` in slug order. Filter by `enabled` or `agent` (includes global goals).
+- `GET /v2/goals/:slug` reads one definition.
+- `PUT /v2/goals/:slug` creates (201) or replaces (200) a definition and returns `{ goal, created }`. Supply `matcher` and optionally `name`,
+  `description`, `agent` (ID or key, default global) and `enabled` (default true). Up to 50 goals per tenant.
+  Slugs match `^[a-z0-9][a-z0-9._-]{0,63}$`.
+- `DELETE /v2/goals/:slug` removes the definition. Recorded hits remain.
+
+Each enabled goal can hit once per run. Choose a declarative matcher.
+
+| Matcher example | Source and outcome |
+| --- | --- |
+| `{"kind":"run_status","status":"completed"}` | Runtime terminal status, also `failed` or `cancelled`. |
+| `{"kind":"tool_call","tool":"checkout"}` | Runtime successful tool call. Optional `argConditions` and `outputConditions` are checked asynchronously. |
+| `{"kind":"rubric_outcome","result":"satisfied"}` | Model rubric result, optionally restricted by `outcomeId`. |
+| `{"kind":"customer_event","event":"paid"}` | Customer event with optional `propertyConditions` and `windowMs`. |
+
+Condition arrays use dotted paths and `eq`, `contains` or `exists`, for example
+`[{"path":"plan","op":"eq","value":"pro"}]`.
+
+#### Customer events
+
+- `POST /v2/events` accepts `{"name":"paid","actor":"web-42","properties":{"plan":"pro"},"dedupeId":"order-9"}`.
+  Only `name` and `actor` are required. Optional `timestamp` is epoch milliseconds (default now).
+  `properties` is a JSON object up to 8 KiB. Keep secrets and personal data out of it.
+  Supply `runId` to attribute directly or let a matching goal select the user's latest eligible run within
+  its window (default 24 hours). Optional `agent` limits attribution. Reusing a tenant's `dedupeId` returns
+  the stored event (200). New events return 201. The response includes `event`, `deduplicated` and `goalHits`.
+- `GET /v2/events` lists `events` newest first. Filter by `name`, `actor`, `userId`, `agent`, `runId`,
+  `since` and `until`.
 
 ### Durable Keyed Agents (`/v2/agents`)
 Any `openrouter/<id>` model can be named (`GET /v2/models` lists `cost: null`, `pricingNote: "At cost via OpenRouter"`,
@@ -1769,12 +1845,15 @@ Both reads require `agent:read` and use the authenticated tenant. Unknown or inv
   ends now and begins `days` days earlier (1–90, default 30). Explicit bounds override those defaults.
   Groups have a `key` and the same metrics as totals. Groups sort by descending event count. Totals cover
   the full filtered window even when `truncated` is true.
-- Both accept `kind` (one or comma-separated), `agent` (ID or key), `origin`, inclusive `since` and `until`
+- Both accept `kind` (one or comma-separated), `agent` (ID or key), `actor` (exact), `origin`, inclusive `since` and `until`
   (ISO 8601 or Unix milliseconds), and `limit` (1–200, default 50).
 - Each event has `id`, `tenantId`, `at` (Unix milliseconds), `kind` and `origin`. Optional fields are
   `agentId`, `runId`, `errorCode`, `limitValue`, `observedValue`, `waitMs`, `detail`, `entryKind` (agent or stateless),
   `queuePosition` and `retryAfterMs`. Queue details distinguish `concurrency` and `rate_limit`. Origins are
   `api`, `mcp`, `compat`, `channel`, `schedule`, `swarm`, `workflow`, `internal` and `agent`.
+- When the request has an actor, the event includes `actor` and the current `userId` (the actor itself
+  unless linked). Both fields are omitted for older rows and when the actor is unavailable, including
+  rate limits checked before the request body is read.
 - `events` counts all rows. `refused` counts `concurrency_refused`, `rate_limited`, `queue_full`, `browser_limit`,
   `agent_busy` and `quota_refused`. `queued` counts queue entries and `expired` counts `queue_expired`.
   `avgWaitMs`, `p90WaitMs` (nearest rank) and `maxWaitMs` use measured waits, including `dequeued` and

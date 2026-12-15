@@ -8,7 +8,7 @@ import type { unstable_startWorker } from "wrangler";
 import type { z } from "zod";
 import { CamelRun } from "../sdk/src/index.ts";
 import { canonicalJson, computeConfigHash } from "../worker/src/lib/config-hash.ts";
-import { boundRunsReply, observabilityDescriptions, observabilityToolSchemas } from "../worker/src/hosted-mcp-observability.ts";
+import { boundRunsReply, observabilityDescriptions, observabilityToolSchemas, usersGoalsToolSchemas, usersGoalsDescriptions } from "../worker/src/hosted-mcp-observability.ts";
 import {
   decodeRunsCursor, encodeRunsCursor, parseRunsList, parseRunsSummary, SUMMARY_MAX_ROWS,
   type QueryRunsInput, type SummarizeRunsInput, type RunIndexItem,
@@ -21,6 +21,12 @@ import { createMcpClient } from "./helpers/mcp-client.ts";
 
 type Tools = typeof import("../worker/src/pi/codemode.d.ts").tools;
 type Exact<A, B> = [A, keyof A] extends [B, keyof B] ? [B, keyof B] extends [A, keyof A] ? true : false : false;
+const schemas = { ...observabilityToolSchemas, ...usersGoalsToolSchemas };
+const descriptions = { ...observabilityDescriptions, ...usersGoalsDescriptions };
+const parity: { [K in keyof typeof schemas]: Exact<Parameters<Tools[K]>[0], z.infer<typeof schemas[K]>> } = {
+  query_runs: true, summarize_runs: true, query_issues: true, users_read: true, users_write: true,
+  goals_read: true, goals_write: true, events_list: true, events_record: true,
+};
 type List = Parameters<Tools["query_runs"]>[0];
 type Summary = Parameters<Tools["summarize_runs"]>[0];
 const matches: [
@@ -32,13 +38,13 @@ const matches: [
 test("codemode parameter names and descriptions match hosted MCP", () => {
   assert.ok(matches.every(Boolean));
   const source = readFileSync(new URL("../worker/src/pi/codemode.d.ts", import.meta.url), "utf8");
-  for (const name of ["query_runs", "summarize_runs"] as const) {
+  for (const name of Object.keys(parity) as (keyof typeof schemas)[]) {
     const end = source.indexOf("function " + name + "(");
     assert.ok(end > 0);
     const docs = source.slice(source.lastIndexOf("/**", end), end);
-    assert.ok(docs.includes(observabilityDescriptions[name]));
+    assert.ok(docs.includes(descriptions[name]));
     assert.deepEqual(docs.match(/Filters: (.+)\./)?.[1]?.split(", ").sort(),
-      Object.keys(observabilityToolSchemas[name].shape).sort());
+      Object.keys(schemas[name].shape).sort());
   }
 });
 
@@ -171,7 +177,7 @@ describe("Tenant run observability", () => {
         { tag: "codemode-sandbox-v1", new_classes: ["CodemodeSandbox"] },
       ],
     }));
-    worker = await startTestWorker({ config: configPath, dev: { persist: false, server: { logLevel: "none" } } });
+    worker = await startTestWorker({ config: configPath, dev: { persist: false, logLevel: "none", inspector: false } });
     base = (await worker.url).origin;
     await waitForWorkerHealth(base);
     key = (await CamelRun.createTenant({ baseUrl: base, adminKey: ADMIN_SECRET, name: "runs-index-a", initialCreditsUsd: 25 })).apiKey;
@@ -230,8 +236,10 @@ describe("Tenant run observability", () => {
     await api("POST", agent + "/runs/" + pending.id + "/cancel", {});
     const runs = await eventually(list, rows => rows.length === 3 && rows.every(r => r.endedAt !== null));
     assert.deepEqual(runs.map(r => r.status).sort(), ["cancelled", "completed", "failed"]);
-    assert.doesNotMatch(JSON.stringify(runs), /private-prompt|private-actor|private-failure|history_list/);
+    assert.doesNotMatch(JSON.stringify(runs), /private-prompt|private-failure|history_list/);
     const done = runs.find(r => r.runId === completed.id)!;
+    assert.equal(done.actor, "private-actor");
+    assert.equal(done.userId, "private-actor");
     assert.ok(done.inputTokens > 0 && done.outputTokens > 0 && done.costUsd > 0);
     assert.ok(done.durationMs !== null && done.firstTokenMs !== null && done.toolCallCount > 0);
     assert.equal(done.configHash, state.configHash);
@@ -297,6 +305,7 @@ describe("Tenant run observability", () => {
     await eventually(list + "?agent=observed", rows => rows.length === 3 && rows.every(r => r.agentDeleted));
     const deleted = await read(list + "/summary?groupBy=agent&agent=" + id);
     assert.equal(deleted.groups[0].agentDeleted, true);
+    assert.equal(deleted.groups[0].consoleUrl, null);
     assert.equal(deleted.groups[0].agentKey, "observed");
     // Reusing the deleted agent key must isolate live queries from deleted-agent runs.
     const recreated = await api("PUT", agent, { definition: "observer" });
@@ -312,6 +321,7 @@ describe("Tenant run observability", () => {
     const byOldId = await read(list + "?agent=" + id);
     assert.equal(byOldId.runs.length, 3);
     assert.ok(byOldId.runs.every((r: RunIndexItem) => r.agentDeleted && r.agentId === id));
+    assert.ok(byOldId.runs.every((r: RunIndexItem) => r.consoleUrl === null));
     const byAgentSummary = await read(list + "/summary?groupBy=agent");
     assert.equal(byAgentSummary.groups.length, 2);
   });

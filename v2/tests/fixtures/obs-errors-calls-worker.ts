@@ -79,9 +79,9 @@ export class TenantDO extends RuntimeTenantDO {
     super(ctx, withTestPipelines(env));
   }
 
-  async testRefuseRun(agentId: string, runId: string, model: string) {
+  async testRefuseRun(agentId: string, runId: string, model: string, actor?: string) {
     this.ctx.storage.sql.exec("UPDATE rate_buckets SET tokens = 0, updated_at = ? WHERE bucket_key = 'runs'", Date.now());
-    return this.acquireOrEnqueueRun({ agentId, runId, model, allowQueue: false });
+    return this.acquireOrEnqueueRun({ agentId, runId, model, actor, allowQueue: false });
   }
 
   async testLinkActorUser(actor: string, userId: string): Promise<void> {
@@ -117,10 +117,10 @@ export default {
       return Response.json({ ok: true });
     }
     if (url.pathname === "/__obs-test/refuse" && request.method === "POST") {
-      const { tenantId, agentId, runId, model } = await request.json<{ tenantId: string; agentId: string; runId: string; model: string }>();
+      const { tenantId, agentId, runId, model, actor } = await request.json<{ tenantId: string; agentId: string; runId: string; model: string; actor?: string }>();
       const tenant = getTenantStub(wrappedEnv, tenantId) as unknown as TenantDO;
       try {
-        return Response.json(await tenant.testRefuseRun(agentId, runId, model));
+        return Response.json(await tenant.testRefuseRun(agentId, runId, model, actor));
       } catch (error) {
         const api = extractApiError(error);
         if (!api) throw error;

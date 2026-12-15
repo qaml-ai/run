@@ -167,6 +167,46 @@
       "items": {
         "type": "float64"
       }
+    },
+    {
+      "name": "actor",
+      "type": "string",
+      "required": false
+    },
+    {
+      "name": "user_id",
+      "type": "string",
+      "required": false
+    },
+    {
+      "name": "goal_slug",
+      "type": "string",
+      "required": false
+    },
+    {
+      "name": "goal_source",
+      "type": "string",
+      "required": false
+    },
+    {
+      "name": "goal_hits",
+      "type": "string",
+      "required": false
+    },
+    {
+      "name": "event_name",
+      "type": "string",
+      "required": false
+    },
+    {
+      "name": "event_id",
+      "type": "string",
+      "required": false
+    },
+    {
+      "name": "event_properties",
+      "type": "string",
+      "required": false
     }
   ]
 }

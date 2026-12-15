@@ -12,6 +12,8 @@ export interface AdmissionEvent {
   tenantId: string;
   kind: AdmissionKind;
   origin: AdmissionOrigin;
+  actor?: string;
+  userId?: string;
   agentId?: string;
   runId?: string;
   errorCode?: string;
@@ -23,9 +25,9 @@ export interface AdmissionEvent {
   queuePosition?: number;
   retryAfterMs?: number;
 }
-export type AdmissionInput = Omit<AdmissionEvent, "id" | "tenantId" | "at" | "origin"> & { origin?: AdmissionOrigin };
+export type AdmissionInput = Omit<AdmissionEvent, "id" | "tenantId" | "at" | "origin" | "userId"> & { origin?: AdmissionOrigin };
 
-// Fixed operational labels only. Never store provider text, user input or exception messages.
+// Keep detail limited to fixed operational labels, separate from the run actor.
 const details = new Set(["at_capacity", "queued_ahead", "runs", "api", "mcp", "rate_limited", "proactive_limit",
   "tenant_chromium_limit", "agent_browser_limit", "browser_use_limit", "history_import", "agent_config",
   "coding_task", "compaction", "orphan", "concurrency", "rate_limit"]);
@@ -35,7 +37,7 @@ export function normalizeAdmissionEvent(input: AdmissionInput): AdmissionInput &
 }
 export type AdmissionPage = { events: AdmissionEvent[]; nextCursor: string | null };
 export type AdmissionQuery = {
-  kind?: string; agent?: string; origin?: AdmissionOrigin; since?: string | number; until?: string | number;
+  kind?: string; agent?: string; actor?: string; origin?: AdmissionOrigin; since?: string | number; until?: string | number;
   limit?: number; errorCode?: string; cursor?: string;
 };
 export type AdmissionSummaryQuery = Omit<AdmissionQuery, "cursor" | "errorCode"> & { days?: number; groupBy?: "kind" | "agent" | "day" };
@@ -81,7 +83,7 @@ function timestamp(value: string | number | undefined, fallback: number) {
 }
 
 export function admissionParams(raw: Record<string, string | number | undefined>, summary: boolean) {
-  const allowed = ["agent", "kind", "origin", "limit", "since", "until", ...(summary ? ["days", "groupBy"] : ["cursor", "errorCode"])];
+  const allowed = ["agent", "actor", "kind", "origin", "limit", "since", "until", ...(summary ? ["days", "groupBy"] : ["cursor", "errorCode"])];
   for (const [k, v] of Object.entries(raw)) {
     if (!allowed.includes(k) || (v !== undefined && !String(v).trim())) invalid(k);
   }
@@ -102,6 +104,6 @@ export function admissionParams(raw: Record<string, string | number | undefined>
   const since = timestamp(q.since, summary ? Math.max(0, until - days * 86400000) : 0);
   if (since > until) invalid("since");
   return { since, until, groupBy, kinds: [...new Set(kinds)], limit: integer("limit", 50, 200),
-    origin: q.origin, agent: q.agent, errorCode: q.errorCode, cursor: q.cursor ? decodeAdmissionCursor(q.cursor) : undefined };
+    origin: q.origin, agent: q.agent, actor: q.actor?.trim(), errorCode: q.errorCode, cursor: q.cursor ? decodeAdmissionCursor(q.cursor) : undefined };
 }
 export type AdmissionParams = ReturnType<typeof admissionParams>;
