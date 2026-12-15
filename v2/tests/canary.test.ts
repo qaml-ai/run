@@ -103,6 +103,7 @@ test("the first tick of each hour adds web_search, bash and a Managed Agents tur
   assert.ok(by.web_search?.ok && by.bash?.ok && by.managed_agents?.ok, JSON.stringify(results));
   const put = w.requests.find((r) => r.method === "PUT" && r.path === "/v2/agents/canary-bash")!;
   assert.deepEqual(put.body!.builtins, ["bash"]);
+  assert.ok(!w.requests.some((r) => r.path === `${put.path}/history`));
   assert.equal(put.body!.model, canary.CANARY_AGENT_MODEL);
   const run = w.requests.find((r) => r.path === "/v2/agents/canary-bash/runs")!;
   assert.equal(run.body!.wait, true);
@@ -259,12 +260,51 @@ test("the fresh-agent check times create to first command, records the speed col
   assert.ok(check.speed!.createToFirstCommandMs >= 5_000 && check.speed!.createToFirstCommandMs < 6_000, `${check.speed!.createToFirstCommandMs}`);
   const put = w.requests.find((r) => r.method === "PUT" && r.path.startsWith("/v2/agents/canary-first-command-"))!;
   assert.deepEqual(put.body!.builtins, ["bash"]);
+  assert.ok(!w.requests.some((r) => r.path === `${put.path}/history`));
   assert.ok(w.requests.some((r) => r.method === "DELETE" && r.path === put.path), "the fresh agent is deleted");
   const point = points.find((p) => p.blobs[2] === "canary:first_command")!;
   assert.equal(point.blobs.length, 16);
   assert.deepEqual(point.blobs.slice(10), ["", "", "", "", "image", "standard-2"]);
   assert.equal(point.doubles[11], check.speed!.createToFirstCommandMs);
   assert.deepEqual(point.doubles.slice(12), [4_000, 2_500, 900]);
+});
+
+test("a failed first command alerts with redacted tool results and final text before cleanup", async () => {
+  const { env, sent } = harness({ CANARY_FIRST_COMMAND_MINUTES: "15" });
+  const w = worker();
+  const methods: string[] = [];
+  const call = async (request: Request) => {
+    const path = new URL(request.url).pathname;
+    if (!path.startsWith("/v2/agents/canary-first-command-")) return w.call(request);
+    methods.push(request.method);
+    if (path.endsWith("/runs")) return Response.json({
+      status: "completed", text: `Failed. Bearer ${KEY}`,
+      toolCalls: [{ id: "a", name: "bash", ok: false }, { id: "b", name: "tool_search", ok: true }],
+    });
+    if (path.endsWith("/history")) return Response.json({ messages: [
+      { role: "tool", content: { toolCallId: "b", text: "found bash" } },
+      { role: "tool", content: { toolCallId: "a", text: `error: ${KEY} ${"x".repeat(400)}` } },
+    ] });
+    return w.call(request);
+  };
+  const logged: string[] = [];
+  const errors = console.error;
+  console.error = (line: string) => logged.push(line);
+  try { await canary.runCanary(env, call, QUARTER_PAST); } finally { console.error = errors; }
+  assert.deepEqual(methods, ["PUT", "POST", "GET", "DELETE"]);
+  const log = JSON.parse(logged[0]!);
+  assert.equal(log.event, "ops_alert");
+  assert.equal(log.eventType, "ops.canary_failed");
+  assert.deepEqual(log.failed, JSON.parse(JSON.stringify(sent[0])).payload.failed);
+  assert.equal(log.failed[0].code, "tool_failed");
+  const { finalText, toolCalls } = log.failed[0].diagnostics;
+  assert.match(finalText, /^Failed/);
+  assert.match(toolCalls[0].output, /^error:/);
+  assert.equal(toolCalls[0].output.length, 300);
+  assert.equal(toolCalls[0].name, "bash");
+  assert.equal(toolCalls[0].ok, false);
+  assert.deepEqual(toolCalls[1], { name: "tool_search", ok: true, output: "found bash" });
+  assert.ok(!JSON.stringify([sent, logged]).includes("secretsecret"));
 });
 
 test("the fresh-agent check runs every CANARY_FIRST_COMMAND_MINUTES; a bad value fails the check instead of being ignored", async () => {
