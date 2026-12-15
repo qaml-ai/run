@@ -6,6 +6,39 @@ function exposeTools(adapted, groups) {
   // V2-L60: word order and suffixes can suggest a tool, but aren't safe
   // dispatch rules (delete_list_entries is not a way to list entries).
   const mcp = groups.find(([group]) => group === "mcp")?.[1] ?? []
+  // V2-L63: functions can't cross Pi's JSON bridge. Restore string coercion on
+  // the guest value, including on replay. Never replace a tool's own data field.
+  function jsonText() { return JSON.stringify(this) }
+  function mcpValue(value) {
+    if (value !== null && typeof value === "object") {
+      const key = Object.hasOwn(value, "toString") ? Symbol.toPrimitive : "toString"
+      Object.defineProperty(value, key, { value: jsonText, writable: true, configurable: true })
+    }
+    return value
+  }
+  const views = new Map()
+  for (const name of mcp) {
+    const call = adapted[name]
+    views.set(call, (...args) => call(...args).then(mcpValue))
+  }
+  if (mcp.length) for (const name of Object.keys(adapted)) {
+    adapted[name] = views.get(adapted[name]) ?? adapted[name]
+  }
+  // Pi also resolves alternate spellings and dotted names. Its namespace
+  // functions are frozen, so mirror their members with the same wrappers.
+  function piMember(fn) {
+    if (!mcp.length || typeof fn !== "function") return fn
+    if (views.has(fn)) return views.get(fn)
+    const keys = Object.keys(fn)
+    if (!keys.length) return fn
+    const target = (...args) => fn(...args)
+    for (const key of keys) Object.defineProperty(target, key, { value: views.get(fn[key]) ?? fn[key], enumerable: true })
+    const view = new Proxy(Object.freeze(target), {
+      get(obj, key) { return key in obj ? obj[key] : piMember(fn[key]) }
+    })
+    views.set(fn, view)
+    return view
+  }
   const lookups = ["connections_list", "list_connections", "connections_find", "find_connections"]
   function alternatives(namespace, key) {
     if (typeof key !== "string" || (namespace && namespace !== "mcp")) return {}
@@ -44,7 +77,7 @@ function exposeTools(adapted, groups) {
           // Pi's own namespace functions also have non-tool properties like name and call.
           if (namespace !== "mcp" || !(key in Function.prototype) || Object.getOwnPropertyDescriptor(parent, key)?.enumerable) {
             const value = parent[key]
-            if (value !== undefined) return value
+            if (value !== undefined) return piMember(value)
           }
         } catch (error) {
           if (!(error instanceof TypeError && error.message.includes("does not exist"))) throw error

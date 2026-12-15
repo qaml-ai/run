@@ -180,5 +180,5 @@ export async function invokeMcpTool(
     );
   }
   throwIfMcpInputRequired(result, tool.remoteName, tool.server.auth?.type === "runtime");
-  return extractMcpCallToolOutput(result);
+  return extractMcpCallToolOutput(result, { parseJoinedText: true });
 }

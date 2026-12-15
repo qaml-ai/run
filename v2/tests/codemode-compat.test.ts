@@ -25,6 +25,26 @@ function sandbox(t: TestContext, groups: [string, string[]][] = []) {
   } };
 }
 
+test("MCP aliases stringify the current value without replacing data or changing other tools", async t => {
+  const groups: [string, string[]][] = [["mcp", ["bot__get_record"]], ["repo", ["get_file"]]];
+  const vm = new CodemodeSandbox({
+    tools: [
+      { name: "bot__get_record", execute: async () => ({ toString: "data", count: 1 }) },
+      { name: "get_file", execute: async () => ({ count: 1 }) },
+    ],
+  });
+  t.after(() => vm.close());
+  const result = await vm.execute(scriptWithBytes(`
+    const record = await tools.Bot.GetRecord({})
+    record.count++
+    const file = await tools.repo.get_file({})
+    return [record.toString, {...record}, JSON.parse(record), String(file), Object.keys(tools.Bot)]
+  `, false, false, groups));
+  if (!result.ok) assert.fail(result.error.stack ?? result.error.message);
+  const expected = { toString: "data", count: 2 };
+  assert.deepEqual(result.value, ["data", expected, expected, "[object Object]", ["get_record"]]);
+});
+
 test("tools.mcp describes a resolved name and executes only with arguments", async t => {
   const { value, calls } = sandbox(t, [["mcp", ["bot__list_bots"]]]);
   for (const name of ["bot__list_bots", "list_bots", "mcp__bot__list_bots", "mcp__list_bots"]) {

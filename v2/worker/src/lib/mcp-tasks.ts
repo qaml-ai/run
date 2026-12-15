@@ -3,6 +3,7 @@
  * Streamable HTTP / stateless JSON-RPC transport helpers for camelRun v2.
  */
 import * as z from "zod";
+import type { JsonValue } from "@earendil-works/chord/json";
 import { authorizationAfter401, askVaultOAuthToken, tenantOAuthStub, vaultOAuthRefOf } from "../compat/vault-oauth.ts";
 import { mcpUrlKey } from "../compat/vaults.ts";
 import { vaultWagRefOf, wagAuthorization } from "../credentials/wag-exchange.ts";
@@ -803,6 +804,14 @@ export function throwIfMcpInputRequired(
   throw new McpInputRequired(entry[0], entry[1], state);
 }
 
+export function parseMcpText(text: string): JsonValue {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
+  }
+}
+
 /**
  * Shared `CallToolResult` extractor used by both standard `invokeMcpTool` and completed MCP Tasks.
  * - Sync path (`!opts?.structuredTaskError`): keeps original text/image-first extraction order.
@@ -812,6 +821,7 @@ export function throwIfMcpInputRequired(
 export function extractMcpCallToolOutput(
   result: Record<string, unknown>,
   opts?: {
+    parseJoinedText?: boolean;
     structuredTaskError?: { toolName: string; taskId: string; statusMessage?: string };
   },
 ): unknown {
@@ -842,14 +852,11 @@ export function extractMcpCallToolOutput(
   if (Array.isArray(result.content)) {
     if (toolImageContent(result)) return result;
     if (isTaskPath && result.structuredContent !== undefined) return result.structuredContent;
-    if (texts.length === 1) {
-      try {
-        return JSON.parse(texts[0]!);
-      } catch {
-        return texts[0]!;
-      }
+    if (texts.length === 1) return parseMcpText(texts[0]!);
+    if (texts.length > 1) {
+      const text = texts.join("\n");
+      return opts?.parseJoinedText ? parseMcpText(text) : text;
     }
-    if (texts.length > 1) return texts.join("\n");
   }
 
   if (isTaskPath && result.structuredContent !== undefined) return result.structuredContent;
