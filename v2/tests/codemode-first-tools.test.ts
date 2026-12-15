@@ -25,6 +25,7 @@ import {
   createCodemodeAttachmentsExtension,
   memoryAttachmentStore,
 } from "../worker/src/pi/codemode-attachments.ts";
+import { mockCodemodeLookup } from "../worker/src/pi/mock-codemode.ts";
 import { DIRECT_MODEL_TOOL_NAMES } from "../worker/src/pi/workflow-guards.ts";
 
 const ADMIN_SECRET = "test-admin-secret-codemode-first";
@@ -755,6 +756,54 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
       for (const status of [403, 429]) assert.ok(message.includes(status + "=" +
         (enabled ? "HTTP " + status + " on raw fetch(); for web pages use tools.web_fetch" : "absent")), message);
     }
+  });
+
+  it("uses Pi naming for mock directives and leaves ambiguous or unavailable tools alone", () => {
+    const lookup = mockCodemodeLookup([
+      "<codemode>",
+      "Tools scripts can call: custom_lookup",
+      "- repo: Files",
+      "### `list_files`",
+      "- mcp: Remote tools",
+      "### `crm__read_item` (`crm__read-item`)",
+      "### `crm__readItem`",
+      "</codemode>",
+    ].join("\n"));
+    assert.equal(lookup("customLookup"), "custom_lookup");
+    assert.equal(lookup("listFiles"), "list_files");
+    assert.equal(lookup("crm__read-item"), "crm__read_item");
+    assert.equal(lookup("crm__read_item"), "crm__read_item");
+    assert.equal(lookup("crmReadItem"), undefined);
+    assert.equal(lookup("delete_file"), undefined);
+  });
+
+  it("discovers deferred MCP tools and typed results through Pi's api() in the sandbox", async () => {
+    const agent = await putAgent("codemode-api", {
+      model: "anthropic/claude-haiku-5-5", builtins: ["codemode", "swarm", "human"],
+      mcpServers: [{ name: "crm", url: mcpUrl, deferred: true }],
+    });
+    const before = modelBodies.length;
+    const calls = mcpCalls.length;
+    scriptedReplies.push(
+      [{ type: "tool_use", name: "codemode", input: { code: `
+        const byName = await api("crm.lookup");
+        const byPrefix = await api("mcp__crm__lookup");
+        const group = await api("mcp");
+        const search = await api({query: "lookup", namespace: "mcp"});
+        const typed = await api("get_swarm_result");
+        const excluded = await api("ask_human");
+        return { byName, same: byName === byPrefix, group, search, typed, excluded };
+      ` } }],
+      [{ type: "text", text: "Done" }],
+    );
+    assert.equal((await agent.run("Inspect the APIs")).status, "completed");
+    assert.equal(mcpCalls.length, calls, "discovery must not execute the MCP tool");
+    const result = JSON.stringify(modelBodies[before + 1]!.messages?.at(-1));
+    assert.equal(result.match(/tools\.crm__lookup\(args: .*?Promise<string>/g)?.length, 3, result);
+    assert.match(result, /same.*?true/);
+    assert.match(result, /tools\.get_swarm_result\(args:/);
+    assert.match(result, /nextCursor/);
+    assert.doesNotMatch(result, /tools\.ask_human/);
   });
 
   it("parses complete nested MCP JSON beyond the model's 50 KiB output limit across an approval", async () => {

@@ -1,3 +1,4 @@
+import { mockCodemodeLookup } from "./mock-codemode.ts";
 import {
   createAssistantMessageEventStream,
   createProvider,
@@ -114,41 +115,7 @@ function stripMockDirectives(text: string): string {
     .trim();
 }
 
-function toCodemodeIdentifier(name: string): string {
-  const cleaned = name.replace(/[^A-Za-z0-9_$]/g, "_");
-  return !cleaned || !/^[A-Za-z_$]/.test(cleaned) ? `_${cleaned}` : cleaned;
-}
-
 const MOCK_CALL_PREFIX = "// mock-call:";
-const REPO_CODEMODE_TOOLS = new Set([
-  "list_files",
-  "grep_files",
-  "delete_file",
-  "repo_checkpoint",
-  "repo_restore",
-  "repo_history",
-  "repo_diff",
-  "view_image",
-  "render_image",
-]);
-const DELEGATE_CODEMODE_TOOLS = new Set(["delegate", "spawn_agent", "send_message", "wait_agent"]);
-const SWARM_CODEMODE_TOOLS = new Set(["map_agents", "run_agents", "get_swarm_result"]);
-const SKILLS_CODEMODE_TOOLS = new Set(["read_skill", "search_skills"]);
-const HISTORY_CODEMODE_TOOLS = new Set(["history_search", "history_read", "history_list"]);
-const MEMORY_CODEMODE_TOOLS = new Set(["memory_list", "memory_read", "memory_write", "memory_delete"]);
-
-function inferredCodemodeNamespace(name: string): string | undefined {
-  if (name.includes("__") || name.includes(":")) return "mcp";
-  if (name.startsWith("browser_")) return "browser";
-  if (REPO_CODEMODE_TOOLS.has(name)) return "repo";
-  if (DELEGATE_CODEMODE_TOOLS.has(name)) return "delegate";
-  if (SWARM_CODEMODE_TOOLS.has(name)) return "swarm";
-  if (SKILLS_CODEMODE_TOOLS.has(name)) return "skills";
-  if (HISTORY_CODEMODE_TOOLS.has(name)) return "history";
-  if (MEMORY_CODEMODE_TOOLS.has(name)) return "memory";
-  if (name === "send_channel_message") return "channel";
-  return undefined;
-}
 
 function unwrapMockCodemodeOutput(text: string): string {
   const completed = /^Script completed\nWall time [^\n]+\nOutput:\n\n?([\s\S]*)$/.exec(text);
@@ -161,51 +128,6 @@ function unwrapMockCodemodeOutput(text: string): string {
     return body.trim() || text;
   }
   return text;
-}
-
-function parseCodemodeSection(systemText: string): {
-  declaredTools: Map<string, string>;
-  presentNamespaces: Set<string>;
-  namespaceHasInlinedTools: Set<string>;
-  hasTruncatedCatalog: boolean;
-} {
-  const declaredTools = new Map<string, string>();
-  const presentNamespaces = new Set<string>();
-  const namespaceHasInlinedTools = new Set<string>();
-  let hasTruncatedCatalog = false;
-  for (const match of systemText.matchAll(/<codemode>([\s\S]*?)<\/codemode>/g)) {
-    const body = match[1] ?? "";
-    let currentNamespace: string | null = null;
-    for (const rawLine of body.split("\n")) {
-      const line = rawLine.trim();
-      if (line === "Some tools are not listed: find them with `searchTools()`.") {
-        hasTruncatedCatalog = true;
-        continue;
-      }
-      const ns = /^- ([A-Za-z0-9_.-]+)(?:: |$)/.exec(line);
-      if (ns) {
-        currentNamespace = ns[1]!;
-        presentNamespaces.add(currentNamespace);
-        continue;
-      }
-      const aliased = /^### `([^`]+)` \(`([^`]+)`\)$/.exec(line);
-      if (aliased) {
-        const id = aliased[1]!;
-        const raw = aliased[2]!;
-        declaredTools.set(id, id);
-        declaredTools.set(raw, id);
-        declaredTools.set(toCodemodeIdentifier(raw), id);
-        if (currentNamespace) namespaceHasInlinedTools.add(currentNamespace);
-        continue;
-      }
-      const plain = /^### `([^`]+)`$/.exec(line);
-      if (plain) {
-        declaredTools.set(plain[1]!, plain[1]!);
-        if (currentNamespace) namespaceHasInlinedTools.add(currentNamespace);
-      }
-    }
-  }
-  return { declaredTools, presentNamespaces, namespaceHasInlinedTools, hasTruncatedCatalog };
 }
 
 function extractText(content: string | readonly (TextContent | { type: string })[]): string {
@@ -375,17 +297,8 @@ function buildMockAssistantMessage(
     for (const added of m.toolsAdded ?? []) if (added?.name) availableToolNames.add(added.name);
   }
   for (const text of activeSections.values()) systemTexts.push(text);
-  const { declaredTools, presentNamespaces, namespaceHasInlinedTools, hasTruncatedCatalog } = parseCodemodeSection(systemTexts.join("\n"));
-  const isNamespaceSummarized = (ns: string) =>
-    presentNamespaces.has(ns) && (hasTruncatedCatalog || !namespaceHasInlinedTools.has(ns));
+  const codemodeIdentFor = availableToolNames.has("codemode") ? mockCodemodeLookup(systemTexts.join("\n")) : undefined;
   const canCallDirect = (name: string) => availableToolNames.size === 0 || availableToolNames.has(name);
-  const codemodeIdentFor = (name: string): string | undefined => {
-    if (!availableToolNames.has("codemode")) return undefined;
-    const declared = declaredTools.get(name);
-    if (declared) return declared;
-    const ns = inferredCodemodeNamespace(name);
-    return ns && isNamespaceSummarized(ns) ? toCodemodeIdentifier(name) : undefined;
-  };
 
   const toToolCall = (d: ParsedMockDirective): ToolCall => ({
     type: "toolCall",
@@ -415,7 +328,7 @@ function buildMockAssistantMessage(
         if (canCallDirect(d.name)) {
           directCalls.push(toToolCall(d));
         } else {
-          const ident = codemodeIdentFor(d.name);
+          const ident = codemodeIdentFor?.(d.name);
           if (ident) codemodeCalls.push({ name: d.name, ident, args: d.args });
         }
       }
@@ -429,7 +342,7 @@ function buildMockAssistantMessage(
       if (canCallDirect(nextDirective.name)) {
         return reply([toToolCall(nextDirective)], "toolUse", 12);
       }
-      const ident = codemodeIdentFor(nextDirective.name);
+      const ident = codemodeIdentFor?.(nextDirective.name);
       if (ident) {
         return reply([toCodemodeCall([{ name: nextDirective.name, ident, args: nextDirective.args }])], "toolUse", 12);
       }

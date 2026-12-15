@@ -5,6 +5,7 @@
  * points at the same fake, so OpenAI sessions' turns run as well. Wrangler comes from
  * `v2/node_modules`: the Worker is bundled from `v2/worker/src` with v2's dependencies.
  */
+import { mockCodemodeLookup } from "../../v2/worker/src/pi/mock-codemode.ts";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import { createRequire } from "node:module";
@@ -72,94 +73,17 @@ function parseToolCalls(text: string): Array<{ name: string; input: Record<strin
   return out;
 }
 
-/**
- * A fake model server speaking both the Anthropic Messages API (`/v1/messages`) and OpenAI Chat Completions
- * (`/chat/completions`). Answers every request with one short streamed text reply, or with tool calls when the
- * latest user message carries `[CALL:<tool> <json>]` directives (and no tool result yet).
- */
-function toCodemodeIdentifier(name: string): string {
-  const cleaned = name.replace(/[^A-Za-z0-9_$]/g, "_");
-  return !cleaned || !/^[A-Za-z_$]/.test(cleaned) ? `_${cleaned}` : cleaned;
-}
-
-const REPO_CODEMODE_TOOLS = new Set([
-  "list_files",
-  "grep_files",
-  "delete_file",
-  "repo_checkpoint",
-  "repo_restore",
-  "repo_history",
-  "repo_diff",
-  "view_image",
-  "render_image",
-]);
-const DELEGATE_CODEMODE_TOOLS = new Set(["delegate", "spawn_agent", "send_message", "wait_agent"]);
-const SKILLS_CODEMODE_TOOLS = new Set(["read_skill", "search_skills"]);
-const HISTORY_CODEMODE_TOOLS = new Set(["history_search", "history_read", "history_list"]);
-const MEMORY_CODEMODE_TOOLS = new Set(["memory_list", "memory_read", "memory_write", "memory_delete"]);
-
-function inferredCodemodeNamespace(name: string): string | undefined {
-  if (name.includes("__") || name.includes(":")) return "mcp";
-  if (name.startsWith("browser_")) return "browser";
-  if (REPO_CODEMODE_TOOLS.has(name)) return "repo";
-  if (DELEGATE_CODEMODE_TOOLS.has(name)) return "delegate";
-  if (SKILLS_CODEMODE_TOOLS.has(name)) return "skills";
-  if (HISTORY_CODEMODE_TOOLS.has(name)) return "history";
-  if (MEMORY_CODEMODE_TOOLS.has(name)) return "memory";
-  if (name === "send_channel_message") return "channel";
-  return undefined;
-}
-
-function parseCodemodeSection(systemText: string): {
-  declaredTools: Map<string, string>;
-  presentNamespaces: Set<string>;
-  namespaceHasInlinedTools: Set<string>;
-  hasTruncatedCatalog: boolean;
-} {
-  const declaredTools = new Map<string, string>();
-  const presentNamespaces = new Set<string>();
-  const namespaceHasInlinedTools = new Set<string>();
-  let hasTruncatedCatalog = false;
-  for (const match of systemText.matchAll(/<codemode>([\s\S]*?)<\/codemode>/g)) {
-    let currentNamespace: string | null = null;
-    for (const rawLine of (match[1] ?? "").split("\n")) {
-      const line = rawLine.trim();
-      if (line === "Some tools are not listed: find them with `searchTools()`.") {
-        hasTruncatedCatalog = true;
-        continue;
-      }
-      const ns = /^- ([A-Za-z0-9_.-]+)(?:: |$)/.exec(line);
-      if (ns) {
-        currentNamespace = ns[1]!;
-        presentNamespaces.add(currentNamespace);
-        continue;
-      }
-      const aliased = /^### `([^`]+)` \(`([^`]+)`\)$/.exec(line);
-      if (aliased) {
-        const id = aliased[1]!;
-        const raw = aliased[2]!;
-        declaredTools.set(id, id);
-        declaredTools.set(raw, id);
-        declaredTools.set(toCodemodeIdentifier(raw), id);
-        if (currentNamespace) namespaceHasInlinedTools.add(currentNamespace);
-        continue;
-      }
-      const plain = /^### `([^`]+)`$/.exec(line);
-      if (plain) {
-        declaredTools.set(plain[1]!, plain[1]!);
-        if (currentNamespace) namespaceHasInlinedTools.add(currentNamespace);
-      }
-    }
-  }
-  return { declaredTools, presentNamespaces, namespaceHasInlinedTools, hasTruncatedCatalog };
-}
-
 function textOfContent(content: string | Array<{ type?: string; text?: string }> | undefined): string {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
   return content.filter((b) => b?.type === "text" && typeof b.text === "string").map((b) => b.text!).join("\n");
 }
 
+/**
+ * A fake model server speaking both the Anthropic Messages API (`/v1/messages`) and OpenAI Chat Completions
+ * (`/chat/completions`). Answers every request with one short streamed text reply, or with tool calls when the
+ * latest user message carries `[CALL:<tool> <json>]` directives (and no tool result yet).
+ */
 function fakeMessagesApi(): { server: Server; calls: () => number } {
   let calls = 0;
   const server = createServer((req: IncomingMessage, res) => {
@@ -192,7 +116,7 @@ function fakeMessagesApi(): { server: Server; calls: () => number } {
         for (const m of body.messages ?? []) {
           if (m?.role === "system") systemParts.push(textOfContent(m.content));
         }
-        const { declaredTools, presentNamespaces, namespaceHasInlinedTools, hasTruncatedCatalog } = parseCodemodeSection(systemParts.join("\n"));
+        const lookup = mockCodemodeLookup(systemParts.join("\n"));
 
         // Ignore trailing mid-conversation system/output_config messages sent by the Anthropic SDK.
         const last = [...(body.messages ?? [])].reverse().find((m) => m?.role !== "system");
@@ -204,12 +128,7 @@ function fakeMessagesApi(): { server: Server; calls: () => number } {
             toolCalls = parsed.flatMap((tc) => {
               if (availableTools.size === 0 || availableTools.has(tc.name)) return [tc];
               if (availableTools.has("codemode")) {
-                const ns = inferredCodemodeNamespace(tc.name);
-                const nsSummarized =
-                  ns !== undefined &&
-                  presentNamespaces.has(ns) &&
-                  (hasTruncatedCatalog || !namespaceHasInlinedTools.has(ns));
-                const ident = declaredTools.get(tc.name) ?? (nsSummarized ? toCodemodeIdentifier(tc.name) : undefined);
+                const ident = lookup(tc.name);
                 if (ident) {
                   return [{ name: "codemode", input: { code: `return await tools.${ident}(${JSON.stringify(tc.input)});` } }];
                 }
