@@ -404,7 +404,7 @@ export function createCamelRunCodingExtension(
     } : tool.name === "edit" ? {
       ...tool,
       prepareArguments(input) {
-        // V2-L65: Keep Pi's legacy edit forms. An unexpected key could also be a typo, so never guess the replacement.
+        // V2-L68: Keep Pi's legacy edit forms. An unexpected key could also be a typo, so never guess the replacement.
         const args = tool.prepareArguments ? tool.prepareArguments(input) : input;
         const edits = (args as { edits?: unknown } | null)?.edits;
         if (!Array.isArray(edits)) return args;
