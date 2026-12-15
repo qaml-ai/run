@@ -45,6 +45,7 @@ export interface TenantInternals {
   /** Fast-path flag: false once a probe found `admission_queue` empty; set true on every enqueue. */
   mayHaveAdmissionQueue: boolean;
   admissionAlarmDirty?: boolean;
+  nextSlotSweepAt?: number;
   readonly statelessAdmissionWaiters: Map<string, Set<(outcome: StatelessWaitOutcome) => void>>;
   readonly statelessAdmissionFailures: Map<string, { code: string; message: string }>;
 }

@@ -83,7 +83,7 @@ export function nextEventSeq(t: Agent): number {
     // A recycled isolate must advance past even the ephemeral events sent before the reset.
     t.eventSeqReservedUntil = t.lastEventSeq + 128;
     sql.exec(
-      "INSERT OR REPLACE INTO runtime_kv (k, v) VALUES ('event_seq_reserved_until', ?1)",
+      "INSERT INTO runtime_kv (k, v) VALUES ('event_seq_reserved_until', ?1) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
       String(t.eventSeqReservedUntil),
     );
   }

@@ -1,4 +1,10 @@
-import app, { AgentDO as RuntimeAgentDO, TenantDO as RuntimeTenantDO } from "../../worker/src/index.ts";
+import app, {
+  AgentDO as RuntimeAgentDO, TenantDO as RuntimeTenantDO,
+  CamelfsLineageDO as RuntimeLineageDO, CamelfsContainerDO as RuntimeContainerDO,
+  CamelfsObjectIndexDO as RuntimeObjectIndexDO,
+} from "../../worker/src/index.ts";
+import { GC_CONTROL_NAME, gcShardNames } from "../../worker/src/camelfs/object-index.ts";
+export { CodemodeSandbox } from "../../codemode-sandbox/src/index.ts";
 export { VoiceCallDO } from "../../worker/src/index.ts";
 import type { Env } from "../../worker/src/types.ts";
 
@@ -17,7 +23,33 @@ export interface StatementStats {
 class SqlMeter {
   private cursors: Array<{ sql: string; cursor: { rowsRead: number; rowsWritten: number } }> = [];
 
-  constructor(sql: SqlStorage) {
+  constructor(storage: DurableObjectStorage) {
+    // The hidden KV table has no cursors. Track successful API operations separately
+    // (keys requested, entries listed, keys put/deleted) and one write per setAlarm.
+    for (const target of [storage, storage.kv]) {
+      for (const method of ["get", "put", "list", "delete", "setAlarm"] as const) {
+        const original = Reflect.get(target, method);
+        if (!original) continue;
+        Object.assign(target, { [method]: (...args: unknown[]) => {
+          const record = (result: unknown) => {
+            const key = args[0];
+            if (method === "list" && !(result instanceof Map)) result = new Map(result as Iterable<[string, unknown]>);
+            const rowsRead = method === "list" && result instanceof Map ? result.size
+              : method === "get" ? (Array.isArray(key) ? key.length : 1) : 0;
+            const rowsWritten = method === "setAlarm" ? 1
+              : method === "delete" ? Number(result)
+              : method === "put" ? (typeof key === "string" ? 1 : Object.keys(key as object).length) : 0;
+            const sql = method === "list" && (key as SyncKvListOptions | undefined)?.prefix === "slot_released:"
+              ? "storage.list.slot_released" : "storage." + method;
+            this.cursors.push({ sql, cursor: { rowsRead, rowsWritten } });
+            return result;
+          };
+          const result = Reflect.apply(original, target, args);
+          return result instanceof Promise ? result.then(record) : record(result);
+        } });
+      }
+    }
+    const sql = storage.sql;
     const exec = sql.exec.bind(sql);
     sql.exec = <T extends Record<string, SqlStorageValue>>(query: string, ...bindings: SqlStorageValue[]) => {
       const cursor = exec<T>(query, ...bindings);
@@ -29,14 +61,7 @@ class SqlMeter {
   snapshot(): StatementStats[] {
     const by = new Map<string, StatementStats>();
     for (const { sql, cursor } of this.cursors) {
-      let rowsRead = 0;
-      let rowsWritten = 0;
-      try {
-        rowsRead = cursor.rowsRead;
-        rowsWritten = cursor.rowsWritten;
-      } catch {
-        // cursor already released
-      }
+      const { rowsRead, rowsWritten } = cursor;
       const row = by.get(sql) ?? { sql, calls: 0, rowsRead: 0, rowsWritten: 0 };
       row.calls++;
       row.rowsRead += rowsRead;
@@ -55,7 +80,7 @@ export class AgentDO extends RuntimeAgentDO {
   private readonly meter: SqlMeter;
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
-    this.meter = new SqlMeter(ctx.storage.sql);
+    this.meter = new SqlMeter(ctx.storage);
   }
   private reportsEnabled = true;
   disableReports() { this.reportsEnabled = false; }
@@ -64,6 +89,11 @@ export class AgentDO extends RuntimeAgentDO {
   }
   meterSnapshot() { return this.meter.snapshot(); }
   meterReset() { this.meter.reset(); }
+  seedSettledRuns() {
+    this.ctx.storage.sql.exec(`WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<1000)
+      INSERT INTO runs(id, prompt, status, started_at, ended_at, settlement_enqueued_at)
+      SELECT 'old-'||n, 'old', 'completed', n, n, n FROM ids`);
+  }
   schemaIndexes() {
     return this.ctx.storage.sql
       .exec<{ name: string; tbl_name: string; sql: string | null }>("SELECT name, tbl_name, sql FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_%' ORDER BY tbl_name, name")
@@ -82,22 +112,70 @@ export class TenantDO extends RuntimeTenantDO {
   private readonly meter: SqlMeter;
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
-    this.meter = new SqlMeter(ctx.storage.sql);
+    this.meter = new SqlMeter(ctx.storage);
   }
   meterSnapshot() { return this.meter.snapshot(); }
   meterReset() { this.meter.reset(); }
+}
+
+export class CamelfsContainerDO extends RuntimeContainerDO {
+  private readonly meter = new SqlMeter(this.ctx.storage);
+  meterSnapshot() { return this.meter.snapshot(); }
+  meterReset() { this.meter.reset(); }
+}
+
+export class CamelfsObjectIndexDO extends RuntimeObjectIndexDO {
+  private readonly meter = new SqlMeter(this.ctx.storage);
+  meterSnapshot() { return this.meter.snapshot(); }
+  meterReset() { this.meter.reset(); }
+}
+
+export class CamelfsLineageDO extends RuntimeLineageDO {
+  private readonly meter = new SqlMeter(this.ctx.storage);
+  // Inspect the VM list and outbox outside the measured interval.
+  private vmIds() {
+    return this.ctx.storage.sql.exec<{ vm_id: string }>("SELECT vm_id FROM vms").toArray().map(row => row.vm_id);
+  }
+  async meterSnapshot() {
+    const lineage = this.meter.snapshot();
+    return { lineage, ids: this.vmIds(), pending: (await this.outboxStatus()).pending };
+  }
+  async meterReset() {
+    const ids = this.vmIds();
+    if ((await this.outboxStatus()).pending) throw new Error("Repo setup still flushing to R2");
+    this.meter.reset();
+    return ids;
+  }
 }
 
 export default {
   ...app,
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
-    const match = /^\/test-sql\/(agent|tenant)\/([^/]+)\/([^/]+)$/.exec(url.pathname);
+    const blob = /^\/_test\/container-blobs\/([^/]+)\/([a-f0-9]{64})$/.exec(url.pathname);
+    if (blob) return env.CAMELFS_CONTAINER_DO!.getByName(decodeURIComponent(blob[1]!)).readBlob(blob[2]!);
+    const match = /^\/test-sql\/(agent|tenant|lineage)\/([^/]+)\/([^/]+)$/.exec(url.pathname);
     if (!match) return app.fetch(request, env, ctx);
+    if (match[1] === "lineage") {
+      const stub = env.CAMELFS_LINEAGE_DO!.getByName(match[2]!) as unknown as CamelfsLineageDO;
+      const containers = (ids: string[]) => ids.map(id => env.CAMELFS_CONTAINER_DO!.getByName(id) as unknown as CamelfsContainerDO);
+      const index = [GC_CONTROL_NAME, ...gcShardNames()].map(id => env.CAMELFS_OBJECT_INDEX_DO!.getByName(id) as unknown as CamelfsObjectIndexDO);
+      if (match[3] === "reset") {
+        await Promise.all([...index, ...containers(await stub.meterReset())].map(obj => obj.meterReset()));
+        return new Response(null, { status: 204 });
+      }
+      const { ids, lineage, pending } = await stub.meterSnapshot();
+      const container = (await Promise.all(containers(ids).map(obj => obj.meterSnapshot()))).flat();
+      const objectIndex = (await Promise.all(index.map(obj => obj.meterSnapshot()))).flat();
+      return Response.json({ lineage, pending, container, objectIndex });
+    }
     const stub = (match[1] === "agent"
       ? env.AGENT_DO.getByName(match[2]!)
       : env.TENANT_DO.get(env.TENANT_DO.idFromName(match[2]!))) as unknown as AgentDO;
     switch (match[3]) {
+      case "seed":
+        await stub.seedSettledRuns();
+        return new Response(null, { status: 204 });
       case "disable-reports":
         await stub.disableReports();
         return new Response(null, { status: 204 });

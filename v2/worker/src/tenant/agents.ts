@@ -186,6 +186,7 @@ export async function releaseSlot(
   const outbox = reportOpts && isTerminalReport(reportOpts.report) && isOtelEnabled(t.ctx.storage.sql, reportOpts.agentId)
     ? await loadTraceOutbox() : undefined;
   const now = Date.now();
+  const sweep = now >= (t.nextSlotSweepAt ?? 0);
   const reportProfile = reportOpts && !neverInitialized(t) ? readProfileOrNull(t) : null;
   let afterCommit: (() => void) | undefined;
   let reportAckSeq: number | undefined;
@@ -194,9 +195,12 @@ export async function releaseSlot(
     t.ctx.storage.sql.exec(`DELETE FROM active_leases WHERE run_id = ?1`, runId);
     t.ctx.storage.sql.exec(`DELETE FROM admission_queue WHERE run_id = ?1`, runId);
     t.ctx.storage.kv.put(`slot_released:${runId}`, now + SLOT_RELEASE_TOMBSTONE_MS);
-    // Drop expired tombstones so the kv doesn't grow without bound.
-    for (const [k, v] of t.ctx.storage.kv.list<number>({ prefix: "slot_released:" })) {
-      if (v <= now) t.ctx.storage.kv.delete(k);
+    // V2-L71. Admission always checks the stored expiry. Reclaim space once per
+    // tombstone lifetime and on the first release after eviction.
+    if (sweep) {
+      for (const [k, v] of t.ctx.storage.kv.list<number>({ prefix: "slot_released:" })) {
+        if (v <= now) t.ctx.storage.kv.delete(k);
+      }
     }
     if (writer && reportProfile && reportOpts) {
       afterCommit = writer.applyRunReportsSync(t, reportProfile.id, reportOpts.agentId, [reportOpts.report], outbox, now);
@@ -206,6 +210,7 @@ export async function releaseSlot(
       drainPlan = claimAndScheduleAdmissionDrainSync(t, now);
     }
   });
+  if (sweep) t.nextSlotSweepAt = now + SLOT_RELEASE_TOMBSTONE_MS;
   afterCommit?.();
   wakeStatelessWaiter(t, runId, { status: "cancelled" });
   if (drainPlan) {
