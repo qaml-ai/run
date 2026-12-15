@@ -312,7 +312,11 @@ Search deferred tools with `await api({ query: "lookup", namespace: "mcp" })`. T
 The shorter `tools.mcp__lookup` works when only one server exposes `lookup`. Use the full name to pick a server.
 For a name held in a variable, `await tools.mcp(name)` describes the tool and `await tools.mcp(name, args)`
 calls it. Pass `{}` to run a tool without parameters. The same full and unambiguous short names work with
-or without the `mcp__` prefix.
+or without the `mcp__` prefix. You can also use `tools.mcp.call(name, args)` or
+`tools.mcp.call({name, arguments: args})` unless a server provides a tool named `call`.
+
+Some MCP tools wait for user input or approval. When codemode says a tool is direct-only,
+call it by its full name as a top-level tool outside the script.
 
 For connection lookups, codemode also recognizes `list_connections` and `connections_list`,
 or `find_connections` and `connections_find`. Exact names win. If `tools.camel__list_connections` is missing,

@@ -94,7 +94,7 @@ const fileSource = `(() => {
 
 // Put setup in the argument expression so user lines keep their codemode.js
 // numbers, including scripts with // @options. Pi's globals stay read-only.
-export function scriptWithBytes(code: string, web: boolean, files: boolean, groups: [string, string[]][] = []) {
+export function scriptWithBytes(code: string, web: boolean, files: boolean, groups: [string, string[]][] = [], directMcp: string[] = []) {
   return `return (async (tools${files ? ", fs" : ""}) => {${code}
 })(...(() => {
   ${codecSource}
@@ -103,7 +103,7 @@ export function scriptWithBytes(code: string, web: boolean, files: boolean, grou
   ${aliasSource}
   const adapted = Object.assign(Object.create(null), tools)
   const fileApi = ${files ? fileSource : "undefined"}
-  return [exposeTools(adapted, ${JSON.stringify(groups)}), fileApi]
+  return [exposeTools(adapted, ${JSON.stringify(groups)}, ${JSON.stringify(directMcp)}), fileApi]
 })())
 `;
 }

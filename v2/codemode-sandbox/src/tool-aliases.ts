@@ -1,7 +1,7 @@
 // Pi's frozen tools proxy understands __ segments and pending servers. Add
 // api()'s extension namespaces without changing the discovery list or RPCs.
 export const aliasSource = String.raw`
-function exposeTools(adapted, groups) {
+function exposeTools(adapted, groups, directMcp) {
   const hint = ' Check "name" in tools before calling tools.<name>(args). Use api() discovery for the registered name.'
   // V2-L60: word order and suffixes can suggest a tool, but aren't safe
   // dispatch rules (delete_list_entries is not a way to list entries).
@@ -42,7 +42,9 @@ function exposeTools(adapted, groups) {
   const lookups = ["connections_list", "list_connections", "connections_find", "find_connections"]
   function alternatives(namespace, key) {
     if (typeof key !== "string" || (namespace && namespace !== "mcp")) return {}
-    const parts = (namespace ? key : key.replace(/^mcp__/, "")).split("__")
+    const name = namespace ? key : key.replace(/^mcp__/, "")
+    if (directMcp.includes(name)) return { direct: name }
+    const parts = name.split("__")
     const leaf = parts.pop()
     const [a, b, extra] = leaf.split("_")
     if (parts.length > 1 || !a || !b || extra !== undefined) return {}
@@ -84,7 +86,8 @@ function exposeTools(adapted, groups) {
           if (!namespace) message = error.message
         }
         if (aliases.has(key)) return aliases.get(key)
-        const { fn, names } = alternatives(namespace, key)
+        const { fn, names, direct } = alternatives(namespace, key)
+        if (direct) throw new TypeError(direct + " is only available as a direct top-level tool call outside codemode. It may wait for user input or approval.")
         if (fn) return fn
         if (names?.length) message = missing + " Did you mean " + names.slice(0, 5).map(name => "tools." + name).join(", ") + "?"
         throw new TypeError(message + hint)
@@ -100,12 +103,14 @@ function exposeTools(adapted, groups) {
     const call = adapted[namespace]
     let members = call ? (...args) => call(...args) : Object.create(null)
     if (namespace === "mcp" && !call) {
+      const callMcp = (name, args) => name && typeof name === "object"
+        ? members(name.name, name.arguments) : members(name, args)
       // V2-L59: resolve through the property view before discovery or execution.
       members = (name, args) => {
         if (typeof name !== "string" || !name) throw new TypeError("tools.mcp needs a tool name." + hint)
         const key = Object.hasOwn(members, name) ? name : name.replace(/^mcp__/, "")
         const fn = view[key]
-        if (typeof fn !== "function") throw new TypeError("tools.mcp." + key + " does not exist." + hint)
+        if (typeof fn !== "function" || fn === callMcp) throw new TypeError("tools.mcp." + key + " does not exist." + hint)
         if (args !== undefined) return fn(args)
         // Pi's own members (including pending servers) use the mcp__ prefix.
         return api(names.find(n => members[n] === fn) ?? "mcp__" + key)
@@ -114,6 +119,10 @@ function exposeTools(adapted, groups) {
       Object.setPrototypeOf(members, null)
       delete members.name
       delete members.length
+      // V2-L64: a registered call (even an ambiguous one) owns the short name.
+      if (![...names, ...directMcp].some(name => name === "call" || name.endsWith("__call"))) {
+        Object.defineProperty(members, "call", { value: callMcp })
+      }
     }
     const short = new Map()
     const view = guard(members, namespace, short)

@@ -523,6 +523,7 @@ async function executeParkableCodemode(
   // Pi snapshots the tools on first execution but omits their discovery
   // namespaces. Keep the same grouping across restarts and approval parks.
   let namespaces: Map<string, string> | undefined;
+  const directMcp: string[] = [];
   const instrumentedSandbox = {
     start(code: string, runOptions: CodemodeRunOptions): CodemodeRun {
       const names = new Set(runOptions.globals?.map(g => g.name));
@@ -533,7 +534,8 @@ async function executeParkableCodemode(
         if (!groups.has(namespace)) groups.set(namespace, []);
         groups.get(namespace)!.push(tool.jsName ?? tool.name);
       }
-      const script = scriptWithBytes(code, names.has("__get"), names.has("__part"), [...groups]);
+      if (directMcp.length && !groups.has("mcp")) groups.set("mcp", []);
+      const script = scriptWithBytes(code, names.has("__get"), names.has("__part"), [...groups], directMcp);
       const innerRun = opts.sandbox.start(script, {
         ...runOptions,
         onCall(call) {
@@ -575,12 +577,20 @@ async function executeParkableCodemode(
       const agent = await api.agent(ctx);
       if (!namespaces) {
         const declared = namespacesOf(agent.extensions);
-        const pairs: [string, string][] = [];
+        const pairs: [string, string | null][] = [];
         for (const { name } of agent.callable) {
           const namespace = declared.get(name)?.name;
           if (namespace) pairs.push([name, namespace]);
         }
-        namespaces = new Map(await api.memo("codemode.namespaces", pairs, ctx));
+        // V2-L64: snapshot model-only MCP names for diagnostics, never as nested calls.
+        for (const { name, callers } of agent.tools) {
+          if (callers && !callers.includes("tools") && declared.get(name)?.name === "mcp") pairs.push([name, null]);
+        }
+        namespaces = new Map();
+        for (const [name, namespace] of await api.memo("codemode.namespaces", pairs, ctx)) {
+          if (namespace === null) directMcp.push(name);
+          else namespaces.set(name, namespace);
+        }
       }
       return agent;
     },
