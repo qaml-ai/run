@@ -519,7 +519,9 @@ describe("swarm primitive fixes E2E (workflow delegate/wait_agent, child branche
       assert.equal(sharedWf.status, "completed", JSON.stringify(sharedWf.error));
       assert.equal(sharedWf.output?.branch, "refs/heads/main");
       assert.equal(sharedWf.output?.repoId, repo.repoId);
-      assert.match(sharedWf.output?.text ?? "", /ref_leased|leased by/i);
+      const conflict = sharedWf.output?.text ?? "";
+      assert.ok(conflict.includes("The workspace VM is currently in use by another agent. Retry shortly or use a separate branch or workspace."), conflict);
+      assert.doesNotMatch(conflict, /agt_|vm_|lin_|refs\/heads\/|leased by/i);
 
       // Finding 2: explicit branch outside refs/heads/sub/ is rejected (cannot hijack another agent's branch).
       await assert.rejects(

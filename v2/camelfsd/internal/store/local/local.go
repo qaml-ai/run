@@ -483,10 +483,10 @@ func (s *LocalStore) SetRef(ctx context.Context, p store.SetRefParams) (*store.R
 		// Enforce lease check if active.
 		if curHolder != "" && curExpiry > p.NowMs {
 			if p.Holder != curHolder {
-				return nil, apperr.RefLeasedf("ref %q is leased by %q", p.Ref, curHolder)
+				return nil, apperr.WorkspaceInUse(p.Lineage, p.Ref, curHolder, "")
 			}
 			if p.ExpectedEpoch > 0 && curEpoch != p.ExpectedEpoch {
-				return nil, apperr.RefLeasedf("stale lease epoch %d on ref %q (current %d)", p.ExpectedEpoch, p.Ref, curEpoch)
+				return nil, apperr.StaleLease(p.Lineage, p.Ref, p.ExpectedEpoch, curEpoch)
 			}
 		}
 		if p.ExpectedCommit != "" && curCommit != p.ExpectedCommit {
@@ -573,7 +573,7 @@ func (s *LocalStore) LeaseRef(ctx context.Context, p store.LeaseRefParams) (*sto
 		return &store.LeaseResult{Ref: p.Ref, Commit: commit, Tree: tree, Holder: curHolder, Epoch: curEpoch, ExpiresAt: curExpiry}, nil
 	}
 	if curHolder != "" && curExpiry > p.NowMs && curHolder != p.Holder {
-		return nil, apperr.RefLeasedf("ref %q is currently leased by %q", p.Ref, curHolder)
+		return nil, apperr.WorkspaceInUse(p.Lineage, p.Ref, curHolder, "")
 	}
 
 	if p.Release {
@@ -729,7 +729,7 @@ func (s *LocalStore) CreateRunningVM(ctx context.Context, vm *store.VMRecord) er
 		vm.Lineage, vm.Ref,
 	).Scan(&existingID, &existingHolder)
 	if err == nil {
-		return apperr.RefLeasedf("running VM %q already exists on (%s, %s) held by %q", existingID, vm.Lineage, vm.Ref, existingHolder)
+		return apperr.WorkspaceInUse(vm.Lineage, vm.Ref, existingHolder, existingID)
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return apperr.Internal("check existing running vm", err)

@@ -3,6 +3,7 @@ package apperr
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 )
 
@@ -64,12 +65,17 @@ func CASConflictf(format string, args ...any) *Error {
 	return CASConflict(fmt.Sprintf(format, args...))
 }
 
-func RefLeased(msg string) *Error {
-	return &Error{Code: CodeRefLeased, Status: http.StatusConflict, Message: msg}
+func WorkspaceInUse(lineage, ref, holder, vmID string) *Error {
+	slog.Info("camelfs_ref_leased", "lineage", lineage, "ref", ref, "holder", holder, "vmId", vmID)
+	return &Error{
+		Code: CodeRefLeased, Status: http.StatusConflict,
+		Message: "The workspace VM is currently in use by another agent. Retry shortly or use a separate branch or workspace.",
+	}
 }
 
-func RefLeasedf(format string, args ...any) *Error {
-	return RefLeased(fmt.Sprintf(format, args...))
+func StaleLease(lineage, ref string, expected, current int64) *Error {
+	slog.Info("camelfs_stale_lease", "lineage", lineage, "ref", ref, "expected", expected, "current", current)
+	return &Error{Code: CodeRefLeased, Status: http.StatusConflict, Message: "The workspace lease changed. Refresh the lease before retrying."}
 }
 
 func InvalidRequest(msg string) *Error {

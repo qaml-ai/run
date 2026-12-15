@@ -18,6 +18,10 @@ Errors always return JSON:
 { "error": { "code": "not_found | cas_conflict | ref_leased | invalid_request | unauthorized | timeout | internal", "message": "..." } }
 ```
 
+When another holder owns the workspace, VM boot and conflicting writes return `409 ref_leased` with the message
+"The workspace VM is currently in use by another agent. Retry shortly or use a separate branch or workspace."
+The holder, VM, lineage and ref stay in logs.
+
 ---
 
 ## 2. Repository / Lineage Endpoints

@@ -1523,6 +1523,11 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
         if (execRes.timedOut && timeoutHint) {
           execRes = { ...execRes, stderr: `${execRes.stderr ?? ""}${timeoutHint}\n` };
         }
+        // PEP 668 also blocks uv pip install --system on the Debian image.
+        if (!execRes.timedOut && execRes.exitCode !== 0 && /^error: externally-managed-environment$/im.test(execRes.stderr)) {
+          const hint = "Use .venv/bin/python for scripts after running: python3 -m venv .venv && .venv/bin/python -m pip install PACKAGE";
+          execRes = { ...execRes, stderr: `${execRes.stderr}\n${hint}\n` };
+        }
         if (execRes.stdout) {
           options?.onOutput?.(execRes.stdout, context, { stream: "stdout" });
         }

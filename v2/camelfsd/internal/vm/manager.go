@@ -203,7 +203,7 @@ func (m *Manager) WithRefWriteLock(
 	}
 
 	if running.Holder != holder {
-		return apperr.RefLeasedf("ref %q has an active VM (%s) leased by %q", ref, running.VMID, running.Holder)
+		return apperr.WorkspaceInUse(lineage, ref, running.Holder, running.VMID)
 	}
 
 	vmLk := m.getVMLock(running.VMID)
@@ -320,7 +320,7 @@ func (m *Manager) BootOrReuse(ctx context.Context, req BootVMRequest) (*BootVMRe
 			}
 		} else {
 			if existing.LeaseExpiresAt > now {
-				return nil, apperr.RefLeasedf("running VM %q on (%s, %s) is leased by %q", existing.VMID, lineage, ref, existing.Holder)
+				return nil, apperr.WorkspaceInUse(lineage, ref, existing.Holder, existing.VMID)
 			}
 			// Expired VM held by previous holder: stop & reap cleanly first.
 			vmLk := m.getVMLock(existing.VMID)

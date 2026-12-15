@@ -638,9 +638,11 @@ describe("repo-scoped tokens E2E on Cloudflare camelFS backend", () => {
     const hijackRelease = await req("POST", `/v2/repos/${repoA}/lease`, writeTok, { ref: "refs/heads/ci-branch", holder: "agent-lease", release: true });
     assert.equal(hijackRelease.status, 409, hijackRelease.text);
     assert.equal(hijackRelease.body?.error?.code, "ref_leased");
+    assert.equal(hijackRelease.body?.error?.message, "The workspace VM is currently in use by another agent. Retry shortly or use a separate branch or workspace.");
     const hijackWrite = await req("POST", `/v2/repos/${repoA}/write`, writeTok, { ref: "refs/heads/ci-branch", holder: "agent-lease", puts: [{ path: "hijack.txt", content: "no" }] });
     assert.equal(hijackWrite.status, 409, hijackWrite.text);
     assert.equal(hijackWrite.body?.error?.code, "ref_leased");
+    assert.equal(hijackWrite.body?.error?.message, "The workspace VM is currently in use by another agent. Retry shortly or use a separate branch or workspace.");
     const agentLeaseRel = await req("POST", `/v2/repos/${repoA}/lease`, key1, { ref: "refs/heads/ci-branch", holder: "agent-lease", release: true });
     assert.equal(agentLeaseRel.status, 200, agentLeaseRel.text);
 

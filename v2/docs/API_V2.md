@@ -840,6 +840,10 @@ with `model_error` and is never executed. Stateless runs fail on the first empty
     VM of the agent boots from the snapshot. `env` (not secret) is set for the build and every command; `PATH`, `HOME`,
     `CAMELFS_*` and the layout's variables are refused. `gem` is refused (the image has no Ruby). Under a limited `network`
     pip, npm, cargo and go packages need `packageManagers: true`.
+  - `sandbox.packages.pip` creates a venv at `/opt/camelrun/env/python` and sets `VIRTUAL_ENV` and `PATH` for each
+    command. Without it, Debian protects system Python (PEP 668). If bash fails with pip's
+    `externally-managed-environment` error on stderr, the tool suggests a workspace venv. For example, run
+    `python3 -m venv .venv && .venv/bin/python -m pip install requests`, then use `.venv/bin/python` for scripts.
   - `sandbox.packages.system` installs Debian packages (`"units"`, or pinned `"units=2.24-1"`; Debian's name and version
     grammar, nothing else: no `:arch`, `/release`, URL, `.deb`, PPA or option, `400` otherwise; at most 500). They come
     only from Debian trixie's signed archive on the Debian CDN (`deb.debian.org`: trixie, trixie-updates and
