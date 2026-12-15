@@ -304,8 +304,13 @@ the `codemode` result, so the model sees them.
 
 ### Tools in codemode
 
-A script calls the agent's enabled tools as `await tools.<name>(args)` (custom, MCP and builtin alike) and finds
-deferred ones with `searchTools()`. With `files` enabled it also has `fs.readFile`, `fs.writeFile` and `fs.readdir`
+A script calls enabled tools with `await tools.<name>(args)`. Use `return await api("mcp")` to see MCP signatures
+or an index of names for a large namespace. For a server named `crm`, `api("crm.lookup")` and
+`api("mcp__crm__lookup")` describe the same tool. Call it with `await tools.crm__lookup(args)`.
+Search deferred tools with `await api({ query: "lookup", namespace: "mcp" })`. The result is TypeScript text.
+Existing scripts can still use `searchTools()`, `describeTool()` and `describeNamespace()`.
+
+With `files` enabled it also has `fs.readFile`, `fs.writeFile` and `fs.readdir`
 on the repository. `await fs.list("/tmp")` (an alias for `fs.readdir`) lists immediate children, including files
 created by bash while the VM is running. Use `list_files` for recursive listings. Large listings can be truncated.
 

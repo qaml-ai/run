@@ -74,8 +74,6 @@ export interface CamelRunCodemodeOptions {
   interruptBudget?: number;
   /** Maximum QuickJS heap memory in bytes (default 32 MiB). */
   memoryLimitBytes?: number;
-  /** Estimated token budget for inline tool declarations in the `codemode` prompt section. */
-  inlineBudget?: number;
   /** Whether to expose `models.*` inside codemode scripts (default `false`). */
   models?: boolean;
   /** Optional host globals exposed to scripts. */
@@ -141,8 +139,9 @@ export function createCamelRunCodemodeExtension(
   const getGlobals = typeof globals === "function" ? globals : () => globals ?? [];
   const baseToolOptions: Omit<CodemodeToolOptions, "sandbox"> = {
     models: options.models ?? false,
-    // Preserve the inline declarations camelRun offered before Pi 1.10 defaulted to namespace names only.
-    inlineBudget: options.inlineBudget ?? 3000,
+    // Keep callable schemas in the first prompt, including history on Managed Agents.
+    // Pi's default of zero requires a separate api() call to see them.
+    inlineBudget: 3000,
   };
   const extension = createCodemodeExtension({ sandbox, ...baseToolOptions });
   const shouldPark = options.shouldParkNestedCall ?? isClassAParkedCall;
@@ -623,7 +622,7 @@ async function executeParkableCodemode(
  * `## browser`, `## delegate` and `## skills`, and models answered with made-up `await tools.coding({cmd: ...})` calls.
  *
  * Gated: the section renders only when the request offers the codemode tool, and then names only the namespaces with
- * at least one tool a script can call (deferred ones included: `searchTools()` finds those).
+ * at least one tool a script can call (including deferred tools found via `api()`).
  */
 export function gateCodemodeSection<T extends PromptSection>(
   section: T,
