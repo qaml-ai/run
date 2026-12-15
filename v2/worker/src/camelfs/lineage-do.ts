@@ -888,17 +888,17 @@ export class CamelfsLineageDO extends DurableObject<Env> {
 
       -- Every commit hash that belongs to this lineage (64-byte rows, never pruned). Membership
       -- checks for "read at commit X" are a point lookup instead of a BFS over the whole history.
-      CREATE TABLE IF NOT EXISTS commit_index (
-        hash TEXT PRIMARY KEY
-      );
+      -- V2-L71. On new lineages these four sets store each hash once. Existing
+      -- layouts stay readable without rebuilding a repository's entire history.
+      CREATE TABLE IF NOT EXISTS commit_index (hash TEXT PRIMARY KEY) WITHOUT ROWID;
 
       -- V2-L1: durable ownership, independent of the prunable blob/tree caches.
-      CREATE TABLE IF NOT EXISTS blob_index (hash TEXT PRIMARY KEY);
-      CREATE TABLE IF NOT EXISTS indexed_blob_trees (hash TEXT PRIMARY KEY);
+      CREATE TABLE IF NOT EXISTS blob_index (hash TEXT PRIMARY KEY) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS indexed_blob_trees (hash TEXT PRIMARY KEY) WITHOUT ROWID;
 
       -- Objects whose owner (this lineage's tenant) the object index has recorded (object-index.ts): a hash here
       -- needs no register call before its next put. Cleared with the lineage.
-      CREATE TABLE IF NOT EXISTS gc_registered (hash TEXT PRIMARY KEY);
+      CREATE TABLE IF NOT EXISTS gc_registered (hash TEXT PRIMARY KEY) WITHOUT ROWID;
 
       -- The read-only workspace policy each holder (an agent id) writes under: workspaceAccessKey, never "".
       CREATE TABLE IF NOT EXISTS holder_access (
@@ -4278,7 +4278,6 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     if (req.requestedIdleTimeoutS && req.requestedIdleTimeoutS > 0) {
       const size = isVmSize(vm.size_key) ? vm.size_key : effectiveVmSize(null, this.env);
       requestedIdleS = clampVmIdleTimeoutS(req.requestedIdleTimeoutS, size);
-      this.sql.exec(`UPDATE vms SET active_idle_timeout_s = MAX(active_idle_timeout_s, ?) WHERE vm_id = ?`, requestedIdleS, vmId);
     }
     // The leases outlive the command by the VM's idle window, so the reaper stops an idle VM at its idle timeout, not
     // at its lease: a lease ran 600 s from the VM's boot or reuse, so past that a VM with a 300 s or 540 s window was
@@ -4287,16 +4286,17 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const leaseUntil = keepAliveUntil + idleS * 1000;
     // A command ran: a prewarmed VM's short idle timeout becomes the active one (activeIdleTimeoutS).
     this.sql.exec(
-      `UPDATE vms SET last_active_at = ?, lease_expires_at = MAX(lease_expires_at, ?), busy_until = MAX(busy_until, ?),
-         idle_timeout_s = MAX(idle_timeout_s, active_idle_timeout_s)
-       WHERE vm_id = ?`,
+      `UPDATE vms SET last_active_at = ?1, lease_expires_at = MAX(lease_expires_at, ?2), busy_until = MAX(busy_until, ?3),
+         active_idle_timeout_s = MAX(active_idle_timeout_s, ?4), idle_timeout_s = MAX(idle_timeout_s, active_idle_timeout_s, ?4)
+       WHERE vm_id = ?5`,
       startedAt,
       leaseUntil,
       keepAliveUntil,
+      requestedIdleS,
       vmId,
     );
     this.sql.exec(
-      `UPDATE refs SET lease_expires_at = MAX(lease_expires_at, ?) WHERE name = ? AND lease_holder = ? AND lease_epoch = ?`,
+      `UPDATE refs SET lease_expires_at = ?1 WHERE name = ?2 AND lease_holder = ?3 AND lease_epoch = ?4 AND lease_expires_at < ?1`,
       leaseUntil,
       vm.ref,
       vm.holder,

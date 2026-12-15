@@ -124,6 +124,7 @@ export class AgentDO extends RuntimeAgentDO {
 
   /** Re-run the schema step that adds the stamp column, as a deploy onto a pre-outbox object would. */
   dropAndMigrateSettlementColumn(): void {
+    this.ctx.storage.sql.exec("DROP INDEX IF EXISTS idx_runs_unsettled");
     this.ctx.storage.sql.exec("ALTER TABLE runs DROP COLUMN settlement_enqueued_at");
     ensureRunSettlementColumn(this.ctx.storage.sql);
   }

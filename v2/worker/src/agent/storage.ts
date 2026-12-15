@@ -272,8 +272,9 @@ export function ensureSql(t: Agent): void {
         run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
         files_json TEXT NOT NULL
       );
+      -- nextEventSeq reserves and supplies every ID, including across eviction.
       CREATE TABLE IF NOT EXISTS events (
-        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        seq INTEGER PRIMARY KEY,
         run_id TEXT,
         type TEXT NOT NULL,
         data_json TEXT NOT NULL,
@@ -505,6 +506,10 @@ function ensureColumns(sql: SqlStorage, table: string, specs: ReadonlyArray<read
         WHERE status IN ('queued', 'running', 'input_required')`);
   }
   ensureRunSettlementColumn(t.ctx.storage.sql);
+  // V2-L71. The alarm probes for missing settlements several times per turn. A normal
+  // completion stamps the run in the terminal UPDATE, so never enters this index.
+  t.ctx.storage.sql.exec(`CREATE INDEX IF NOT EXISTS idx_runs_unsettled ON runs(settlement_enqueued_at, status)
+    WHERE status IN ('completed', 'failed', 'cancelled') AND settlement_enqueued_at IS NULL`);
   ensureColumns(t.ctx.storage.sql, "pi_entry_meta", [["repo_commit", "TEXT"]]);
   ensureColumns(t.ctx.storage.sql, "workflow_runs", [
     ["code", "TEXT"],

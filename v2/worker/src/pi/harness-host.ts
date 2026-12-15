@@ -296,6 +296,20 @@ export class PiHarnessHost {
     await this.lastClose.catch(() => {});
     // The same storage and prefix the agents package opened, so existing objects open unchanged.
     const storage = await openDurableObjectSqliteStorage(this.ctx.storage, { prefix: PI_STORAGE_PREFIX });
+    // V2-L71. Pi 1.10 upserts every indexed column even for a progress update. Its scheduler
+    // and recovery scan by status, submissions also by request. readFirstToolMs seeks task
+    // IDs after the prompt (INTEGER PRIMARY KEY). Document scans use scope or address.
+    // materializeDocument can walk (document_id, seq) backwards to the base, crossing
+    // only the deltas it then replays. Leave Pi's tables and commit boundaries intact.
+    this.ctx.storage.sql.exec(`
+      DROP INDEX IF EXISTS pi_tasks_by_background;
+      DROP INDEX IF EXISTS pi_tasks_by_abort_requested;
+      DROP INDEX IF EXISTS pi_tasks_by_conversation;
+      DROP INDEX IF EXISTS pi_tasks_by_kind;
+      DROP INDEX IF EXISTS pi_submissions_by_conversation;
+      DROP INDEX IF EXISTS pi_documents_by_scope_kind;
+      DROP INDEX IF EXISTS pi_document_revisions_by_kind;
+    `);
     // pi may call onWake before `open` resolves (its first wake, in a microtask after open).
     let current: Harness | undefined;
     const pi = await this.openPi(storage, (wake) => this.onWake(current, wake));
