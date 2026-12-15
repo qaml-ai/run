@@ -75,10 +75,24 @@ const messages: StoredMessage[] = [
   { seq: 3, runId: failedKnown.id, role: "user", content: { text: "Run the same cleanup on leads.csv.", files: [attachment] }, tokensEst: 9, createdAt: startedAt + 5000 },
 ];
 
+const multiple: RunRecord = { ...base, id: "run_multi", text: "Order confirmed." };
+const turnMessages = ([
+  ["user", { text: "Check my order" }],
+  ["assistant", { toolCalls: [{ id: "aborted", name: "aborted" }] }],
+  ["assistant", { text: "Checking the account.", toolCalls: [{ id: "a", name: "customer" }, { id: "b", name: "orders" }] }],
+  ["tool", { toolCallId: "b", text: "Order 84" }],
+  ["tool", { toolCallId: "a", text: "Sally" }],
+  ["assistant", { toolCalls: [{ id: "c/2", name: "verify", args: { id: 84 } }] }],
+  ["tool", { toolCallId: "c/2", text: "Timed out", isError: true }],
+  ["assistant", { text: multiple.text }],
+] as [StoredMessage["role"], StoredMessage["content"]][]).map(([role, content], i) => ({
+  seq: i + 20, role, content, createdAt: startedAt + i, runId: multiple.id, tokensEst: 2,
+}));
+
 function renderRuns(suffix: string, overrides: Partial<AgentDetail> = {}) {
   history.replaceState(null, "", `${agentUrl}/runs${suffix}`);
-  const runs = [failedOld, tableFirst, failedKnown];
-  const historyMessages = [...messages];
+  const runs = [failedOld, tableFirst, failedKnown, multiple];
+  const historyMessages = [...messages, ...turnMessages];
   if (overrides.lastRun) {
     runs.push(overrides.lastRun);
     historyMessages.push({
@@ -98,16 +112,25 @@ function renderRuns(suffix: string, overrides: Partial<AgentDetail> = {}) {
       }
       return json({ ...base, id: "run_new", status: "queued" });
     }
+    if (path === `${agentApi}/runs/run_archive`) return json({ ...multiple, id: "run_archive", historyAfter: 19 });
+    if (path === `${agentApi}/history?after=19&limit=200`) return json({
+      messages: [...turnMessages.slice(0, 5), ...Array.from({ length: 195 }, (_, i) => ({
+        ...turnMessages[0], seq: 25 + i, role: "system", content: {},
+      }))].map(m => ({ ...m, runId: "run_archive" })), nextAfter: 219,
+    });
+    if (path === `${agentApi}/history?after=219&limit=200`) return json({
+      messages: turnMessages.slice(5).map(m => ({ ...m, seq: m.seq + 195, runId: "run_archive" })),
+    });
     if (path === agentApi) return json({ ...agent, ...overrides });
     if (path === `${agentApi}/runs`) return json({ cursor: 1, activeRunId: null, runs });
     if (path === `${agentApi}/history?before=latest&limit=200`) return json({ messages: historyMessages });
     if (path === "/console/v2/models") return json([{ id: "openai/gpt-5", provider: "openai", modelId: "gpt-5", input: ["text"], available: true, cost: null }]);
-    if (path === `${agentApi}/runs/run_table?include=replayPoints`) return json({ replayPoints: [
+    if (path === `${agentApi}/runs/run_table?include=replayPoints` || path === `${agentApi}/runs/run_multi?include=replayPoints`) return json({ replayPoints: [
       { turn: 1, atSeq: 7, after: "user" }, { turn: 2, atSeq: 10, after: "lookup" },
     ] });
     if (path.startsWith("/console/v2/evals/runs/evr_")) return json({
       status: path.endsWith("running") && replayStatus !== "cancelled" ? "running" : replayStatus,
-      replay: { agentId: agent.id, runId: tableFirst.id, turn: 2, original: { text: "Original answer", calls: ["read"] } },
+      replay: { agentId: agent.id, runId: path.endsWith("multi") ? multiple.id : tableFirst.id, turn: 2, original: { text: "Original answer", calls: ["read"] } },
       results: path.endsWith("running") ? [] : [
         { trial: 1, status: "completed", outputExcerpt: "Alternative answer", metrics: { costUsd: 0.01, costPending: true }, replay: { calls: ["read"] } },
         { trial: 2, status: "diverged", metrics: { costUsd: 0.01 }, replay: {
@@ -184,6 +207,53 @@ describe("transcriptsByRun", () => {
   });
 });
 
+describe("Run sheet turns", () => {
+  it("opens at the latest decision, folds parallel tools together, and supports sharing an earlier turn", async () => {
+    const user = userEvent.setup();
+    renderRuns("?run=run_multi");
+    const sheet = within(await screen.findByRole("dialog", { name: "Run" }));
+    expect(sheet.getByRole("region", { name: "Turn 3" }).textContent).toContain(multiple.text);
+    expect(sheet.queryByText("Check my order")).toBeNull();
+    expect(sheet.queryByText("verify")).toBeNull();
+    await user.click(sheet.getByRole("button", { name: "Copy link" }));
+    expect(await navigator.clipboard.readText()).toBe(location.href + "&turn=3");
+    await user.click(sheet.getByRole("button", { name: "+2 earlier turns" }));
+    const first = within(sheet.getByRole("region", { name: "Turn 1" }));
+    expect(first.getByText("Check my order")).toBeTruthy();
+    expect(first.getByText("Checking the account.")).toBeTruthy();
+    expect(first.queryByText("aborted")).toBeNull();
+    await user.click(first.getByText("customer"));
+    expect(await first.findByText("Sally")).toBeTruthy();
+    await user.click(first.getByText("orders"));
+    expect(await first.findByText("Order 84")).toBeTruthy();
+    await user.click(sheet.getByRole("link", { name: "Turn 2" }));
+    expect(location.search).toBe("?run=run_multi&turn=2");
+    expect(sheet.getByRole("button", { name: "+1 earlier turn" })).toBeTruthy();
+    expect(sheet.queryByText("Check my order")).toBeNull();
+  });
+
+  it.each(["?run=run_multi&call=c%2F2&issueAt=1", `?run=run_multi&issueAt=${startedAt + 5}`,
+    "?run=run_multi&failedTool=verify", "?run=run_archive&turn=2", "?run=run_multi&replay=evr_multi"])("opens the failing or linked turn and keeps the recovery below it (%s)", async suffix => {
+    renderRuns(suffix);
+    const sheet = within(await screen.findByRole("dialog", { name: "Run" }));
+    await sheet.findByRole("button", { name: "+1 earlier turn" });
+    expect(sheet.getAllByRole("region").map(r => r.getAttribute("aria-label"))).toEqual(["Turn 2", "Turn 3"]);
+    fireEvent.click(sheet.getByText("verify"));
+    expect(await sheet.findByText("Timed out")).toBeTruthy();
+  });
+
+  it.each(["0", "2.5", "4", "bad"])("falls back to the latest turn for %s", async turn => {
+    renderRuns(`?run=run_multi&turn=${turn}`);
+    expect(await screen.findByRole("button", { name: "+2 earlier turns" })).toBeTruthy();
+  });
+
+  it("preselects the linked decision for replay", async () => {
+    renderRuns("?run=run_multi&turn=2");
+    await userEvent.click(await screen.findByRole("button", { name: "Replay from a turn" }));
+    expect((await screen.findByLabelText("Start at")).textContent).toContain("Turn 2");
+  });
+});
+
 describe("Runs tab, round 3", () => {
   it("starts an isolated replay at a server-provided turn and compares each trial with the original", async () => {
     const writes = renderRuns("?run=run_table");
@@ -213,7 +283,8 @@ describe("Runs tab, round 3", () => {
     expect(screen.getByRole("button", { name: "Refresh costs" })).toBeTruthy();
     expect(screen.getByText(/Different tool calls/)).toBeTruthy();
     expect(screen.getByText(/Turn 2 had no match.*read.*search/)).toBeTruthy();
-    expect(location.search).toBe("?run=run_table&replay=evr_test");
+    expect(location.search).toBe("?run=run_table&turn=2&replay=evr_test");
+    expect(screen.getByRole("link", { name: "View turn 2" }).getAttribute("href")).toBe(location.pathname + location.search);
     expect(writes).toEqual([{
       method: "POST", path: `${agentApi}/runs/run_table/replay`,
       body: { turn: 2, trials: 2, tools: "recorded", budget: { maxSpendUsd: 0.5 },

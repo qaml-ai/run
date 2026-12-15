@@ -66,7 +66,7 @@ For live traffic, experiments({ action: "create", agentKey, candidate: { instruc
 - eval_set_upsert({ slug, name?, description?, defaults?, cases }): creates or updates a versioned eval set (same content keeps version). Code-grader env values are redacted as "***" on read; sending "***" back keeps the saved value (same case, grader id, command and cwd).
 - eval_set_get({ slug?, version?, limit?, cursor? }): reads a set (paged) or lists all sets when slug is omitted.
 - eval_run_start({ evalSet, version?, variants, trials?, budget: { maxSpendUsd }, maxConcurrency?, trialSpendLimitUsd?, trialTimeoutSeconds?, label? }): starts 1-5 variants (inline config or existing agent + overrides; agent variants require agent:admin).
-- Cases with source {agentId, runId, turn} replay that recorded prefix with variant overrides (requires agent:read, agent:run and agent:admin). See results[].source, replay.divergence and summary[].diverged. Unmatched calls receive no grade. A grader {type:"tool_call",name:"lookup",status:"ok"} checks calls replayed from the selected turn onward. Status can be "ok", "failed" or "absent". LLM judges see a bounded log of replayed calls and results.
+- Cases with source {agentId, runId, turn} replay that recorded prefix with variant overrides (requires agent:read, agent:run and agent:admin). See results[].source, replay.lastTurn (absolute turn reached), replay.divergence and summary[].diverged. Unmatched calls receive no grade. A grader {type:"tool_call",name:"lookup",status:"ok"} checks calls replayed from the selected turn onward. Status can be "ok", "failed" or "absent". A failed check with an offending call includes its turn in the grader result. LLM judges see a bounded log of replayed calls and results.
 - get_run({ agent, runId, include: "replayPoints" }) lists decision boundaries. replay_run({ agent, runId, turn, overrides?, trials?, budget: { maxSpendUsd } }) uses the recorded prompt and tools with the current model by default. Compare replay.original with results in eval_run_get.
 - eval_run_get({ id, results?, resultsLimit?, resultsCursor? }): returns status, spend, summary, comparison and paged trial results. Pass results: false while polling.
 - eval_runs_list({ evalSet?, limit?, cursor? }), eval_run_cancel({ id }), eval_compare({ runs, variants?, limit?, cursor? }).
@@ -197,7 +197,7 @@ export function boundEvalRunReply(
     const mergedNotes = { ...notes, ...extraNotes };
     const results = notes.replay ? keptResults.map(r => {
       const divergence = r.replay?.divergence;
-      return { ...r, replay: divergence ? { divergence: { turn: divergence.turn } } : undefined };
+      return { ...r, replay: r.replay && { lastTurn: r.replay.lastTurn, ...(divergence && { divergence: { turn: divergence.turn } }) } };
     }) : keptResults;
     return {
       id: run.id,

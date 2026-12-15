@@ -79,11 +79,13 @@ test("replay uses recorded web results, stops on changed arguments and sends onl
   const same = await replay(1);
   assert.deepEqual(same.replay?.calls, ["web_search"]);
   assert.equal(same.outputExcerpt, run.text);
+  assert.equal(same.replay?.lastTurn, 2);
   assert.deepEqual(outbound, [search]);
 
   const model = "openai/gpt-4o-mini";
   const changed = await replay(1, { model });
   assert.equal(changed.status, "diverged");
+  assert.equal(changed.replay?.lastTurn, 1);
   assert.deepEqual(changed.replay?.divergence, {
     turn: 1, expected: ["web_search"], actual: ["web_search"], reason: "Tool arguments changed.",
   });
@@ -129,6 +131,7 @@ test("replay uses recorded web results, stops on changed arguments and sends onl
   assert.deepEqual(result("control", 1).replay?.calls, ["web_search"]);
   assert.equal(result("control", 1).status, "pass");
   assert.equal(result("control", 2).status, "fail");
+  assert.equal(result("control", 2).replay?.lastTurn, 2);
   assert.equal(result("control", 2).outputExcerpt, run.text);
   const diverged = result("candidate", 1);
   assert.equal(diverged.status, "diverged");

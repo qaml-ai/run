@@ -105,10 +105,17 @@ test("ignore out-of-scope, changed, pending and failure-counting goals when infe
 test("an unsupported success claim and a confirmed refund score in opposite directions", () => {
   const failed = { ...run, failedTools: ["lookup"], toolCallCount: 2, toolErrorCount: 2 };
   const confirmed = { ...run, runId: "two" };
+  const consoleUrl = "/console/agents/a/runs?run=one&issueAt=12&call=tc";
   const [bad, good] = mine(target, undefined, [failed, failed, confirmed],
-    [sample, { ...sample, id: "two" }], new Map([["one", { key: "tool:timeout:lookup", recovered: true }]]), coverage, "");
+    [sample, { ...sample, id: "two" }], new Map([["one", { key: "tool:timeout:lookup", recovered: true, consoleUrl }]]), coverage, "");
   assert.equal(bad.direction, "prevent");
   const [indexOnly] = mine(target, undefined, [failed], [sample], new Map(), coverage, "");
+  assert.equal(bad.evidence[0].url, consoleUrl);
+  assert.equal(indexOnly.evidence[0].url, "/console/agents/a/runs?run=one&failedTool=lookup");
+  const [redacted] = mine(target, undefined, [{ ...failed, failedTools: ["owner@example.org"] }], [sample], new Map(), coverage, "");
+  assert.equal(redacted.evidence[0].url, "/console/agents/a/runs?run=one&issueAt=20");
+  const [terminal] = mine(target, undefined, [{ ...run, status: "failed", toolCallCount: 2 }], [sample], new Map(), coverage, "");
+  assert.equal(terminal.evidence[0].url, "/console/agents/a/runs?run=one&issueAt=20");
   assert.equal(indexOnly.id, bad.id, "optional issue coverage cannot reopen a dismissed example");
   const [mixed] = mine(target, undefined, [{ ...failed, toolErrorCount: 1 }], [sample], new Map(), coverage, "");
   assert.deepEqual(mixed.case.graders?.map(g => g.type), ["llm"], "a successful retry may have confirmed the refund");

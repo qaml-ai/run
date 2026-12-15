@@ -1,3 +1,4 @@
+import { evidenceUrl } from "../../../v2/shared/run-link.ts";
 import { WorkBreakdown } from "./work-breakdown";
 import { useState } from "react";
 import { ListChecks } from "lucide-react";
@@ -315,15 +316,19 @@ function Review({ draft, onClose, onSaved, onDone }: {
             <h3 className="font-medium">Example runs</h3>
             <p className="text-muted-foreground">{formatDateTime(draft.coverage.since)} – {formatDateTime(draft.coverage.until)}</p>
             <p className="text-muted-foreground">{coverage(draft.coverage)}</p>
-            {draft.evidence.map(run => (
-              <div key={run.runId}>
-                <a href={run.url} target="_blank" rel="noreferrer" className="break-all underline underline-offset-4">
-                  <code>{run.runId}</code> · {run.runId === source.runId ? `Replay from turn ${turn}` : `Turn ${run.turn}`}
-                </a>
-                {run.responses != null && <span className="text-muted-foreground"> · {plural(run.responses, "response")}</span>}
-                {run.outputTokens != null && <span className="text-muted-foreground"> · {plural(run.outputTokens, "output token")}</span>}
-              </div>
-            ))}
+            {draft.evidence.map(run => {
+              const selected = run.runId === source.runId;
+              const href = evidenceUrl(run, selected ? Number(turn) : run.turn);
+              return (
+                <div key={run.runId}>
+                  <a href={href} target="_blank" rel="noreferrer" className="break-all underline underline-offset-4">
+                    <code>{run.runId}</code> · {!href.includes("&turn=") ? "View failure" : selected ? `Replay from turn ${turn}` : `Turn ${run.turn}`}
+                  </a>
+                  {run.responses != null && <span className="text-muted-foreground"> · {plural(run.responses, "response")}</span>}
+                  {run.outputTokens != null && <span className="text-muted-foreground"> · {plural(run.outputTokens, "output token")}</span>}
+                </div>
+              );
+            })}
           </section>
           <div className="grid gap-1.5">
             {!!points.data?.replayPoints?.length &&

@@ -371,6 +371,7 @@ export interface AgentUpsertBody extends DefinitionConfig {
 }
 
 export interface RunRecord {
+  historyAfter?: number;
   runLimits?: RunLimitsConfig | null;
   id: string;
   agentId: string;
@@ -442,7 +443,7 @@ export interface StoredMessage {
   content: {
     text?: string;
     files?: { path: string; commit: string; contentType: string; size?: number }[];
-    toolCalls?: { id: string; name: string; argumentsJson?: string; args?: Record<string, unknown> }[];
+    toolCalls?: { id: string; name: string; argumentsJson?: string; args?: Record<string, unknown>; nestedCalls?: { id: string }[] }[];
     toolCallId?: string;
     toolName?: string;
     isError?: boolean;

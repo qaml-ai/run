@@ -202,6 +202,8 @@ function useLocationPart<T>(read: () => T) {
 export const usePath = () => useLocationPart(current);
 export const useSearch = () => useLocationPart(() => location.search);
 
+export { runPath } from "../../../v2/shared/run-link.ts";
+
 export function Link({ to, onClick, ...props }: AnchorHTMLAttributes<HTMLAnchorElement> & { to: string }) {
   return (
     <a

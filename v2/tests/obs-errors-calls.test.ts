@@ -518,6 +518,11 @@ test("E2E Worker -> AgentDO/TenantDO outbox -> Basin SQL stand-in -> GET /v2/iss
     assert.ok(historyIssue.recoveredCount >= 1);
     assert.ok(historyIssue.affectedUsers === 1);
     assert.match(historyIssue.consoleUrl, /\/console\/agents\/.+\/runs\?run=/);
+    const recovered = historyIssue.exampleRuns.find((r: { runId: string }) => r.runId === recoveredRun.json.id);
+    const params = new URL(recovered.consoleUrl).searchParams;
+    assert.equal(recovered.callId, iceCalls.find(c => c.run_id === recovered.runId && c.call_kind === "tool")!.call_id);
+    assert.equal(params.get("call"), recovered.callId);
+    assert.equal(params.get("issueAt"), String(Date.parse(recovered.ts)));
     assert.ok(standin.recordedQueries.every((q) => q.includes("tenant_id = '")));
 
     // Check MCP query_issues tool returns the same grouped result.
@@ -529,6 +534,30 @@ test("E2E Worker -> AgentDO/TenantDO outbox -> Basin SQL stand-in -> GET /v2/iss
     assert.equal(parsedMcp.isError, false);
     assert.equal(parsedMcp.json.countName, "issues");
     assert.ok((parsedMcp.json.issues as Array<unknown>).length >= 1);
+
+    assert.deepEqual(parsedMcp.json.issues[0].exampleRuns, historyIssue.exampleRuns);
+
+    // Seek directly to the second run and match the failed call on both surfaces.
+    const base = `/v2/agents/${agentId}`;
+    const after = (await api("GET", `${base}/runs/${failedRun.json.id}`)).json.historyAfter;
+    assert.ok(Number.isSafeInteger(after) && after > 0);
+    const listed = (await api("GET", `${base}/runs`)).json.runs;
+    assert.equal(listed.find((r: { id: string }) => r.id === failedRun.json.id).historyAfter, after);
+    const detail = await call("get_run", { agent: agentId, runId: failedRun.json.id });
+    assert.equal(detail.json.historyAfter, after);
+    const messages = (await api("GET", `${base}/history?after=${after}`)).json.messages;
+    assert.equal(messages[0].runId, failedRun.json.id);
+    assert.equal(messages[0].role, "user");
+    const failedCall = messages.find((m: { role: string }) => m.role === "tool");
+    assert.equal(failedCall.content.isError, true);
+    const history = await call("get_history", { agent: agentId, after });
+    assert.equal(history.json.messages[0].seq, messages[0].seq);
+    assert.equal(history.json.messages.find((m: { seq: number }) => m.seq === failedCall.seq).toolCallId, failedCall.content.toolCallId);
+
+    const modelFailure = await api("POST", `${base}/runs`, { prompt: "[FAIL:deliberate failure]", wait: true });
+    assert.equal(modelFailure.json.status, "failed");
+    const stopped = await call("get_history", { agent: agentId, after: modelFailure.json.historyAfter });
+    assert.equal(stopped.json.messages.at(-1).stopReason, "error");
 
     // The admission transaction rolls back. Both telemetry records must survive it.
     const runId = crypto.randomUUID();

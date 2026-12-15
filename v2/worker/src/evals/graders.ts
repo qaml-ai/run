@@ -305,7 +305,7 @@ export function codeVerifySpec(graders: GraderSpec[]): RunVerifySpec | null {
 export interface TrialAnswer {
   text: string;
   output: unknown;
-  calls?: { name: string; ok: boolean }[];
+  calls?: { name: string; ok: boolean; turn?: number }[];
   verification?: RunVerification | null;
 }
 
@@ -430,10 +430,11 @@ export function gradeDeterministic(
       }
       case "tool_call": {
         if (!answer.calls) return graderError(g, "tool_call requires a recorded trial");
-        const pass = g.status === "absent"
-          ? !answer.calls.some(call => call.name === g.name)
-          : answer.calls.some(call => call.name === g.name && call.ok === (g.status === "ok"));
-        return checked(g, pass, `Expected ${g.name} (${g.status}) in replay`);
+        const calls = answer.calls.filter(call => call.name === g.name);
+        const pass = g.status === "absent" ? !calls.length : calls.some(call => call.ok === (g.status === "ok"));
+        const grade = checked(g, pass, `Expected ${g.name} (${g.status}) in replay`);
+        if (!pass && calls[0]?.turn) grade.turn = calls[0].turn;
+        return grade;
       }
       case "code": {
         const verification = answer.verification;

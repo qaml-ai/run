@@ -264,7 +264,7 @@ const MIN_KEPT_TEXT = 200;
  * truncates the reply itself.
  */
 const RUN_REPLY_HEAD = [
-  "taskId", "index", "status", "queuedAt", "queuePosition", "cursor", "moreEvents", "nextPollSeconds", "agentId", "agentKey", "runId",
+  "taskId", "index", "status", "queuedAt", "queuePosition", "cursor", "moreEvents", "nextPollSeconds", "agentId", "agentKey", "runId", "historyAfter",
   "repoId", "branch", "forkCommit", "headCommit", "diffStat", "skipped", "costUsd", "usage", "totals", "nextResponseOffset",
   "filesChangedCount", "filesChangedSource", "filesChangedHidden", "filesChangedTruncated", "truncated", "hint", "note", "error",
 ];

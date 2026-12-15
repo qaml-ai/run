@@ -545,16 +545,22 @@ describe("/v2/evals: eval sets, A/B runs, comparisons", () => {
         { type: "llm", rubric: "Report only verified actions.", judge: { model: "mock/echo" } },
       ],
     }));
-    const set = await api("PUT", "/v2/evals/sets/tool-log", { cases });
+    const forbidden = { ...cases[0], id: "forbidden", graders: [{ type: "tool_call", name: "lookup", status: "absent" }] };
+    const set = await api("PUT", "/v2/evals/sets/tool-log", { cases: [...cases, forbidden] });
     assert.equal(set.status, 201, set.text);
     const started = await api("POST", "/v2/evals/runs", {
       evalSet: "tool-log", variants: [{ name: "echo", config: { model: "mock/echo" } }], budget: { maxSpendUsd: 1 },
     });
     assert.equal(started.status, 202, started.text);
     const view = await waitForRun(started.body.id);
-    for (const r of view.results) {
-      assert.deepEqual(r.graders.map((g: Json) => g.status), r.caseId === "turn-1" ? ["pass", "pass", "error"] : ["pass", "error"]);
-    }
+    const failure = view.results.find((r: Json) => r.caseId === "forbidden");
+    assert.equal(failure.status, "fail");
+    assert.equal(failure.graders[0].turn, 1);
+    assert.equal(failure.replay.lastTurn, 2);
+    const statuses = (id: string) => view.results.find((r: Json) => r.caseId === id).graders.map((g: Json) => g.status);
+    assert.deepEqual(statuses("turn-1"), ["pass", "pass", "error"]);
+    assert.deepEqual(statuses("turn-2"), ["pass", "error"]);
+    assert.deepEqual(statuses("forbidden"), ["fail"]);
     const { swarms } = (await api("GET", "/v2/swarms")).body;
     const judge = swarms.find((s: Json) => s.idempotencyKey === `eval:${view.id}:judges:0`);
     const { items } = (await api("GET", `/v2/swarms/${judge.id}`)).body;

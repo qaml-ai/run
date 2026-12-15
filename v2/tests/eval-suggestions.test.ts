@@ -81,7 +81,7 @@ test("suggested evals from indexed traffic through review, versioned acceptance 
     assert.ok(draft.reason);
     assert.deepEqual(draft.case.source, { agentId: created.id, runId: run.id, turn: 1 });
     assert.equal(draft.evidence[0].runId, run.id);
-    assert.ok(draft.evidence[0].url.includes("run=" + run.id));
+    assert.ok(draft.evidence[0].url.endsWith("run=" + run.id + "&turn=1"));
     assert.ok(draft.case.graders.every((g: Json) => g.type !== "code"));
   }
   assert.match(success.case.input.prompt, /receipt R42/);
@@ -101,6 +101,8 @@ test("suggested evals from indexed traffic through review, versioned acceptance 
   const edit = await api("PUT", prevent, { revision, case: revised });
   assert.equal(edit.revision, revision + 1);
   assert.deepEqual(edit.case.source, revised.source);
+  assert.equal(edit.evidence[0].turn, 2);
+  assert.ok(edit.evidence[0].url.endsWith("run=" + bad.id + "&turn=2"));
   assert.equal(edit.summary, `Replay ${created.id} / ${bad.id} / turn 2 · output_schema`);
   assert.equal((await get(list)).suggestions.find((d: Json) => d.id === edit.id).summary, edit.summary);
   assert.equal((await generate(target)).created, 0);

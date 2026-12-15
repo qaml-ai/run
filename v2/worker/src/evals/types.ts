@@ -82,6 +82,8 @@ export interface GraderResult {
   id: string;
   type: GraderType;
   status: "pass" | "fail" | "error";
+  /** First recorded turn with a call that failed this tool_call check. */
+  turn?: number;
   /** 0..1 (0 on error). */
   score: number;
   required: boolean;
@@ -225,7 +227,7 @@ export interface TrialMetrics {
 
 export interface CaseResult {
   source?: EvalCase["source"];
-  replay?: { calls: string[]; divergence?: { turn: number; expected: string[]; actual: string[]; reason?: string } };
+  replay?: { calls: string[]; lastTurn?: number; divergence?: { turn: number; expected: string[]; actual: string[]; reason?: string } };
   variant: string;
   caseId: string;
   trial: number;

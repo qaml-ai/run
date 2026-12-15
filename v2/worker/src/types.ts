@@ -892,6 +892,8 @@ export interface RunRecord {
   queuedAt?: number;
   /** 1-based FIFO position in the per-tenant admission queue while `status === "queued"`. */
   queuePosition?: number;
+  /** Pass as history's `after` cursor to read from the start of this run. */
+  historyAfter?: number;
   status: RunStatus;
   text: string;
   output: unknown;

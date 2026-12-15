@@ -14,13 +14,13 @@ import { EmptyCell, Table, TableBody, TableCell, TableFrame, TableHead, TableHea
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { api, useApi, type AgentDetail, type RunRecord, type StoredMessage } from "@/lib/api";
 import { formatDateTime, formatDuration, formatTokens, formatUsd, formatUsdPrecise } from "@/lib/format";
-import { Link, navigate, useSearch } from "@/lib/router";
+import { Link, navigate, runPath, useSearch } from "@/lib/router";
 import { inputText } from "@/lib/inputs";
 import { runStatus } from "@/lib/status";
 import { cn } from "@/lib/utils";
 import { errorLabel } from "./errors";
-import { Replay } from "./replay";
-import { firstLine, newestFirst, runDuration, transcriptsByRun, type RunToolCall, type RunTranscript } from "./run-history";
+import { Replay, useReplay } from "./replay";
+import { firstLine, focusTurn, newestFirst, readRunTranscript, runDuration, transcriptsByRun, type RunToolCall, type RunTranscript, type RunTurn } from "./run-history";
 
 type RunList = { cursor: number; activeRunId: string | null; runs: RunRecord[] };
 
@@ -33,24 +33,25 @@ export function AgentRuns({ agent }: { agent: AgentDetail }) {
   const base = `/v2/agents/${encodeURIComponent(agent.id)}`;
   const running = agent.status === "running";
   const list = useApi<RunList>(`${base}/runs`, running ? 5_000 : 30_000);
-  // One read of the recent conversation gives each run its prompt and tool calls (a run record has neither).
+  // Share one page of prompts and tool results across the list and sheet.
   const history = useApi<{ messages: StoredMessage[] }>(`${base}/history?before=latest&limit=200`);
   const [filter, setFilter] = useState<"all" | "failed">("all");
-  const openId = new URLSearchParams(useSearch()).get("run") ?? undefined;
+  const search = useSearch();
+  const openId = new URLSearchParams(search).get("run") ?? undefined;
 
   const runs = useMemo(() => newestFirst(list.data?.runs ?? []), [list.data]);
   const transcripts = useMemo(() => transcriptsByRun(history.data?.messages ?? []), [history.data]);
   const failed = runs.filter(run => run.status === "failed").length;
   const shown = filter === "failed" ? runs.filter(run => run.status === "failed") : runs;
 
-  // A run that finishes adds to the history: read it again when the newest run changes state.
-  const newest = runs[0] ? `${runs[0].id}:${runs[0].status}` : "";
+  // Refresh when a new tool round arrives or the newest run changes state.
+  const newest = runs[0] ? `${runs[0].id}:${runs[0].status}:${runs[0].toolCalls.length}` : "";
   const { reload: reloadHistory } = history;
   useEffect(() => {
     if (newest) void reloadHistory();
   }, [newest, reloadHistory]);
 
-  const open = (runId?: string) => navigate(`agents/${agent.id}/runs${runId ? `?run=${encodeURIComponent(runId)}` : ""}`, { replace: true });
+  const open = (runId?: string) => navigate(runId ? runPath(agent.id, runId) : `agents/${agent.id}/runs`, { replace: true });
 
   if (list.error && !list.data) return <ErrorAlert error={list.error} />;
   if (!list.data) return <RunsSkeleton />;
@@ -106,6 +107,9 @@ export function AgentRuns({ agent }: { agent: AgentDetail }) {
         </>
       )}
       <RunSheet
+        key={openId}
+        search={search}
+        historyReady={!!history.data || !!history.error}
         agent={agent}
         runId={openId}
         listed={runs.find(run => run.id === openId)}
@@ -120,7 +124,7 @@ function RunRow({ run, transcript, onOpen }: { run: RunRecord; transcript?: RunT
   // Line one is the prompt and line two the reply, or the error when it failed. Runs older than the recent history
   // have no prompt to show: their reply (or error) is the only line.
   const prompt = firstLine(transcript?.prompt);
-  const reply = firstLine(run.text || transcript?.reply);
+  const reply = firstLine(run.text || transcript?.turns.at(-1)?.reply);
   // A run waiting for a reply has none yet: what it asks is its second line.
   const asks = run.status === "input_required" ? run.inputs?.find(input => input.status === "pending") : undefined;
   const second = run.status === "failed"
@@ -174,37 +178,39 @@ function RunRow({ run, transcript, onOpen }: { run: RunRecord; transcript?: RunT
   );
 }
 
-/**
- * One run, in full: the error first when it failed, then the prompt, the reply as the chat renders it, each tool call
- * (open one to see what went in and came out), files it changed, and the numbers. A failed run can be run again.
- */
-function RunSheet({ agent, runId, listed, transcript, onClose }: {
+function RunSheet({ agent, runId, listed, transcript, historyReady, search, onClose }: {
+  search: string;
   agent: AgentDetail;
   runId?: string;
   listed?: RunRecord;
   transcript?: RunTranscript;
+  historyReady: boolean;
   onClose: () => void;
 }) {
-  const agentId = agent.id;
-  // A shared link can name a run older than the recent list: read that one by its id.
-  const [fetched, setFetched] = useState<RunRecord>();
-  const [error, setError] = useState<string>();
+  const { data, error } = useApi<RunRecord>(runId && !listed
+    ? `/v2/agents/${encodeURIComponent(agent.id)}/runs/${encodeURIComponent(runId)}` : undefined);
+  const run = listed ?? data;
+  const [older, setOlder] = useState<RunTranscript | null>();
+  const [historyError, setHistoryError] = useState<string>();
+  const after = historyReady && !transcript?.prompt && !transcript?.attachments.length ? run?.historyAfter : undefined;
   useEffect(() => {
-    setFetched(undefined);
-    setError(undefined);
-    if (!runId || listed) return;
-    let cancelled = false;
-    api<RunRecord>(`/v2/agents/${encodeURIComponent(agentId)}/runs/${encodeURIComponent(runId)}`)
-      .then(run => { if (!cancelled) setFetched(run); })
-      .catch(caught => { if (!cancelled) setError((caught as Error).message); });
-    return () => { cancelled = true; };
-  }, [agentId, runId, listed]);
-  const run = listed ?? fetched;
+    if (!runId || after === undefined) return;
+    const controller = new AbortController();
+    setHistoryError(undefined);
+    readRunTranscript(agent.id, runId, after, controller.signal)
+      .then(value => { if (!controller.signal.aborted) setOlder(value ?? null); })
+      .catch(e => { if (!controller.signal.aborted) setHistoryError(e.message); });
+    return () => controller.abort();
+  }, [agent.id, runId, after, run?.status, run?.toolCalls.length]);
+  const ready = historyReady && (after === undefined || older !== undefined || historyError);
 
   return (
     <Sheet open={!!runId} onOpenChange={open => { if (!open) onClose(); }}>
       <SheetContent className="sm:max-w-[560px]">
-        {run ? <RunDetail agent={agent} run={run} transcript={transcript} /> : (
+        {run && ready ? (
+          <RunDetail key={search} agent={agent} run={run} transcript={after === undefined ? transcript : older ?? undefined}
+            historyError={historyError} search={search} />
+        ) : (
           <>
             <SheetHeader>
               <SheetTitle>Run</SheetTitle>
@@ -220,15 +226,24 @@ function RunSheet({ agent, runId, listed, transcript, onClose }: {
   );
 }
 
-function RunDetail({ agent, run, transcript }: { agent: AgentDetail; run: RunRecord; transcript?: RunTranscript }) {
+function RunDetail({ agent, run, transcript, historyError, search }: {
+  agent: AgentDetail; search: string; run: RunRecord; transcript?: RunTranscript; historyError?: string;
+}) {
   const status = runStatus(run.status);
   const took = runDuration(run);
   const failed = run.status === "failed";
   const live = run.status === "running" || run.status === "queued" || run.status === "input_required";
-  const reply = run.text || transcript?.reply;
-  const tools: RunToolCall[] = transcript?.toolCalls.length
-    ? transcript.toolCalls
-    : run.toolCalls.map(call => ({ id: call.id, name: call.name, failed: !call.ok }));
+  const query = new URLSearchParams(search);
+  // A run without recorded tool rounds still has a reply and may have tool summaries.
+  const turns = transcript?.turns[0]?.toolCalls.length ? transcript.turns : [{
+    reply: transcript?.turns[0]?.reply,
+    toolCalls: run.toolCalls.map(call => ({ id: call.id, name: call.name, failed: !call.ok })),
+  }];
+  const replay = useReplay(live ? null : query.get("replay"), agent.id, run.id);
+  // Comparisons shared before turn links were introduced only carry the replay ID.
+  if (!query.has("turn") && replay.turn) query.set("turn", String(replay.turn));
+  const focus = focusTurn(turns, query);
+  const [expanded, setExpanded] = useState(false);
   const usage = run.usage ?? { inputTokens: 0, outputTokens: 0, costUsd: 0, vmMs: 0 };
 
   return (
@@ -237,7 +252,7 @@ function RunDetail({ agent, run, transcript }: { agent: AgentDetail; run: RunRec
         <div className="flex items-center gap-2.5">
           <SheetTitle>Run</SheetTitle>
           <Status status={status} />
-          <CopyLink />
+          <CopyLink turn={focus + 1} />
         </div>
         <SheetDescription>
           {formatDateTime(run.startedAt)}
@@ -245,46 +260,17 @@ function RunDetail({ agent, run, transcript }: { agent: AgentDetail; run: RunRec
         </SheetDescription>
       </SheetHeader>
       <SheetBody className="gap-7">
-        {!live && <Replay key={run.id} agent={agent} runId={run.id} />}
-        {run.status === "failed" && (
-          <Alert variant="destructive">
-            <AlertTriangle />
-            <AlertTitle>{errorLabel(run.error?.code)}</AlertTitle>
-            <AlertDescription className="break-words">{run.error?.message || "The run failed without a message."}</AlertDescription>
-          </Alert>
+        <ErrorAlert error={historyError} />
+        {focus > 0 && (
+          <Button variant="outline" size="sm" className="self-start" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+            {expanded ? "Hide" : `+${focus}`} earlier {focus === 1 ? "turn" : "turns"}
+          </Button>
         )}
-
-        {/* A failed run shows only what it has: the footer says why a prompt it doesn't know can't be sent again. */}
-        {(transcript?.prompt || transcript?.files.length || !failed) && (
-          <Part label="Prompt">
-            {transcript?.prompt ? (
-              <div className="bg-card border px-3.5 py-3 text-sm/5 break-words whitespace-pre-wrap">{transcript.prompt}</div>
-            ) : !transcript?.files.length && (
-              <p className="text-muted-foreground text-[13px]/5">Not in the agent's recent history.</p>
-            )}
-            {transcript && transcript.files.length > 0 && (
-              <div className={cn("flex flex-wrap gap-1.5", transcript.prompt && "mt-2")}>{transcript.files.map(path => <Tag key={path}>{path}</Tag>)}</div>
-            )}
-          </Part>
-        )}
-
-        {(reply || !failed) && (
-          <Part label="Reply">
-            {reply ? (
-              <AgentMarkdown text={reply} />
-            ) : (
-              <p className="text-muted-foreground text-[13px]/5">{live ? "No reply yet." : "No reply."}</p>
-            )}
-          </Part>
-        )}
-
-        {tools.length > 0 && (
-          <Part label={`Tool calls · ${tools.length}`}>
-            <div className="divide-y border">
-              {tools.map(tool => <ToolCallRow key={tool.id} tool={tool} />)}
-            </div>
-          </Part>
-        )}
+        {turns.map((turn, index) => (expanded || index >= focus) && (
+          <Turn key={index} turn={turn} index={index} last={index === turns.length - 1}
+            run={run} transcript={transcript} live={live} replayId={replay.id} />
+        ))}
+        {!live && <Replay agent={agent} runId={run.id} turn={focus + 1} replay={replay} />}
 
         {run.filesChanged.length > 0 && (
           <Part label="Files changed">
@@ -332,6 +318,59 @@ function RunDetail({ agent, run, transcript }: { agent: AgentDetail; run: RunRec
       </SheetBody>
       {failed && <RunAgain agent={agent} transcript={transcript} />}
     </>
+  );
+}
+
+function Turn({ turn, index, last, run, transcript, live, replayId }: {
+  replayId: string | null;
+  turn: RunTurn; index: number; last: boolean; run: RunRecord; transcript?: RunTranscript; live: boolean;
+}) {
+  const failed = last && run.status === "failed";
+  const reply = (last && run.text) || turn.reply;
+  const tools = turn.toolCalls;
+  return (
+    <section className="grid shrink-0 gap-4" aria-label={`Turn ${index + 1}`}>
+      <Link className="w-fit text-sm font-medium underline-offset-4 hover:underline" to={runPath(run.agentId, run.id, index + 1, replayId)}>
+        Turn {index + 1}
+      </Link>
+      {failed && (
+        <Alert variant="destructive">
+          <AlertTriangle />
+          <AlertTitle>{errorLabel(run.error?.code)}</AlertTitle>
+          <AlertDescription className="break-words">{run.error?.message || "The run failed without a message."}</AlertDescription>
+        </Alert>
+      )}
+      {index === 0 && (transcript?.prompt || transcript?.files.length || !failed) && (
+        <Part label="Prompt">
+          {transcript?.prompt ? (
+            <div className="bg-card border px-3.5 py-3 text-sm/5 break-words whitespace-pre-wrap">{transcript.prompt}</div>
+          ) : !transcript?.files.length && (
+            <p className="text-muted-foreground text-[13px]/5">Not in the agent's recent history.</p>
+          )}
+          {transcript && transcript.files.length > 0 && (
+            <div className={cn("flex flex-wrap gap-1.5", transcript.prompt && "mt-2")}>{transcript.files.map(path => <Tag key={path}>{path}</Tag>)}</div>
+          )}
+        </Part>
+      )}
+
+      {(reply || (last && !failed && !tools.length)) && (
+        <Part label="Reply">
+          {reply ? (
+            <AgentMarkdown text={reply} />
+          ) : (
+            <p className="text-muted-foreground text-[13px]/5">{live ? "No reply yet." : "No reply."}</p>
+          )}
+        </Part>
+      )}
+
+      {tools.length > 0 && (
+        <Part label={`Tool calls · ${tools.length}`}>
+          <div className="divide-y border">
+            {tools.map(tool => <ToolCallRow key={tool.id} tool={tool} />)}
+          </div>
+        </Part>
+      )}
+    </section>
   );
 }
 
@@ -401,15 +440,19 @@ function RunAgain({ agent, transcript }: { agent: AgentDetail; transcript?: RunT
   );
 }
 
-/** Copies this page's address, which opens this same run for whoever follows it. */
-function CopyLink() {
+/** Pin the focused turn even when the run is still advancing. */
+function CopyLink({ turn }: { turn: number }) {
   const { copied, copy } = useCopyFeedback();
   return (
     <Button
       variant="outline"
       size="sm"
       className="ml-auto"
-      onClick={() => void copy(location.href)}
+      onClick={() => {
+        const url = new URL(location.href);
+        url.searchParams.set("turn", String(turn));
+        void copy(url.href);
+      }}
     >
       {copied ? <Check data-icon="inline-start" /> : <Link2 data-icon="inline-start" />}
       {copied ? "Copied" : "Copy link"}

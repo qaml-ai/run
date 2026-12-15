@@ -141,7 +141,7 @@ export function matchRound(expected: RecordedCase["rounds"][number], calls: Tool
 }
 
 // Private grading inputs. Only names go in the public replay trace, including any divergent round.
-export type ReplayedCall = { name: string; ok: boolean; result: string };
+export type ReplayedCall = { name: string; ok: boolean; result: string; turn?: number };
 export type ReplayTrial = CaseResult & { estimates?: Record<string, number>; answer?: string; calls?: ReplayedCall[] };
 type CaseReplay = { source: NonNullable<EvalCase["source"]>; overrides: ReplayOverrides };
 
@@ -194,7 +194,6 @@ export async function runRecordedTrial(
   result.calls = matched;
   result.status = "run_error";
   result.replay = replay;
-  let index = 0;
   let loading = "overrides" in recording;
   try {
     const input = "overrides" in recording ? await loadCase(env, tenantId, recording) : recording;
@@ -208,7 +207,10 @@ export async function runRecordedTrial(
       input: "", model, instructions, tools, spendLimitUsd,
     }, signal, false, undefined, defaultModel, undefined, limits, "internal", {
       prefix, keyScope, thinkingLevel, rounds: input.rounds.length,
-      dispatch(calls) {
+      startTurn(step) {
+        replay.lastTurn = input.source.turn + step;
+      },
+      dispatch(calls, index) {
         const expected = input.rounds[index] ?? [];
         const actual = calls.map(c => redactSecretPatterns(c.name).slice(0, 128));
         replay.calls.push(...actual);
@@ -216,7 +218,7 @@ export async function runRecordedTrial(
         const answers = available ? matchRound(expected, calls) : null;
         if (answers) {
           for (const answer of answers) matched.push({
-            name: answer.toolName, ok: !answer.isError,
+            name: answer.toolName, ok: !answer.isError, turn: input.source.turn + index,
             result: extractTextContent(answer.content),
           });
         } else {
@@ -228,7 +230,6 @@ export async function runRecordedTrial(
             : "Tool arguments changed.";
           replay.divergence = { turn: input.source.turn + index, expected: names, actual, reason };
         }
-        index++;
         return answers;
       },
       metered({ inputTokens, outputTokens, cacheReadTokens, costUsd }, estimates) {

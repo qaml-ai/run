@@ -1109,6 +1109,7 @@ function summarizeRun(agent: { id: string; key: string }, run: RunRecord): Recor
     status: run.status,
     queuedAt: run.queuedAt,
     queuePosition: run.status === "queued" ? run.queuePosition : undefined,
+    historyAfter: run.historyAfter,
     text: run.text || undefined,
     output: run.output ?? undefined,
     usage: run.usage,
@@ -1133,9 +1134,13 @@ function flattenHistoryMessage(msg: {
     runId: msg.runId,
     role: msg.role,
     tool: content.toolName || undefined,
+    toolCallId: content.toolCallId,
+    stopReason: content.stopReason,
     text: (text && msg.role === "tool" && text.length > 2_000 ? `${text.slice(0, 2_000)}…` : text) || undefined,
     toolCalls: content.toolCalls?.length
-      ? content.toolCalls.map((tc) => ({ id: tc.id, name: tc.name, args: tc.args }))
+      ? content.toolCalls.map(tc => ({
+          id: tc.id, name: tc.name, args: tc.args, nestedCalls: tc.nestedCalls?.map(({ id }) => ({ id })),
+        }))
       : undefined,
     isError: content.isError || undefined,
     createdAt: msg.createdAt,
@@ -1848,7 +1853,7 @@ export function createTenantMcpServer(
     "Read an agent's conversation messages (role, text, tool calls, tool results).",
     {
       limit: z.number().int().min(1).max(500).optional().describe("Maximum messages to return (default 50)"),
-      after: z.number().int().min(0).optional().describe("Return messages after this sequence number"),
+      after: z.number().int().min(0).optional().describe("Return messages after this sequence number. Pass historyAfter from get_run to start at a run."),
       before: z.union([z.literal("latest"), z.number().int().min(1)]).optional()
         .describe("Before sequence or 'latest'. Excludes after"),
     }, readAnn, async ({ limit, after, before }, { entry, stub }) => {

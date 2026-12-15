@@ -142,7 +142,8 @@ export interface RecordedContinuation {
   prefix: PiAiMessage[];
   keyScope?: string | null;
   thinkingLevel?: import("./types.ts").AgentConfig["thinkingLevel"];
-  dispatch(calls: import("@earendil-works/pi-ai").ToolCall[]): PiAiMessage[] | null;
+  startTurn(step: number): void;
+  dispatch(calls: import("@earendil-works/pi-ai").ToolCall[], step: number): PiAiMessage[] | null;
   rounds: number;
   metered(usage: ReturnType<typeof emptyUsage>, estimates: Record<string, number>): void;
 }
@@ -327,6 +328,7 @@ export async function executeStatelessRun(
         error = { code: TOOL_LOOP_ERROR_CODE, message: loop.message };
         break;
       }
+      recorded?.startTurn(step);
       const stepCalls: ToolCallInvocation[] = [];
       let assistantMessage: PiAiMessage | null = null;
 
@@ -366,7 +368,7 @@ export async function executeStatelessRun(
       if (recorded && assistantMessage?.role === "assistant") {
         const calls = assistantMessage.content.filter(b => b.type === "toolCall");
         if (calls.length) {
-          const results = recorded.dispatch(calls);
+          const results = recorded.dispatch(calls, step);
           if (!results) {
             await overLimit(false);
             break;

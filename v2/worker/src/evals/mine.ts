@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { runPath } from "../../../shared/run-link.ts";
 import type { Agent } from "../agent/context.ts";
 import { DEFAULT_EVENT_WINDOW_MS, matchesAgentScope, type GoalDefinition } from "../lib/goal-matcher.ts";
 import { isSensitiveMcpTool } from "../lib/sensitive-mcp.ts";
@@ -31,6 +32,10 @@ export type Sample = {
 // An opaque value in a credential field can lack any recognizable token prefix.
 const sensitive = /["'](?:authorization|cookie|password|secret|token|api_?key)["']\s*:/i;
 
+function safeToolName(name?: string) {
+  return name?.trim() && name.length <= 128 && !isSensitiveMcpTool(name) && name === redactTranscriptText(name) ? name : undefined;
+}
+
 // A late call also checks that replay consumed the preceding rounds. The run summary
 // mixes codemode with its nested calls, but only the outer call can be replayed.
 function recordedTool(json: string): Sample["tool"] {
@@ -38,7 +43,7 @@ function recordedTool(json: string): Sample["tool"] {
   const call = calls.findLast(c => c.name === "codemode") ?? calls.at(-1);
   if (!call || typeof call.ok !== "boolean") return;
   const { name, ok } = call;
-  if (name?.trim() && name.length <= 128 && !isSensitiveMcpTool(name) && name === redactTranscriptText(name)) return { name, ok };
+  if (safeToolName(name)) return { name, ok };
 }
 
 // Only the source agent reads message content. Return short, redacted examples, never history, tool
@@ -78,7 +83,7 @@ export function readSamples(t: Agent, tenantId: string, ids: string[]): Sample[]
 
 type Signal = Pick<RunIndexItem, "runId" | "agentId" | "agentKey" | "startedAt" | "endedAt" | "goals" |
   "configHash" | "status" | "failedTools" | "toolCallCount" | "toolErrorCount" | "errorCode" | "error">;
-export type Issue = { key: string; recovered: boolean };
+export type Issue = { key: string; recovered: boolean; consoleUrl?: string };
 
 // Compare each run to the goals that applied to its agent, even in a definition-wide scan.
 function goalSignals(r: Signal, s: Sample, goals: GoalDefinition[], until: number) {
@@ -176,10 +181,14 @@ export function mine(target: Target, goal: string | undefined, runs: Signal[], s
     // count that clean run as evidence of failure.
     if (draft.direction !== direction) continue;
     draft.sampleSize++;
-    if (draft.evidence.length < 5) draft.evidence.push({
-      ...source, responses: s.responses, outputTokens: s.outputTokens,
-      url: `${origin}/console/agents/${encodeURIComponent(r.agentId)}/runs?run=${encodeURIComponent(r.runId)}`,
-    });
+    if (draft.evidence.length < 5) {
+      // Replay starts at the prompt. Evidence opens at the failure, even on recovered runs.
+      const failed = safeToolName(r.failedTools[0]);
+      const focus = failed ? `&failedTool=${encodeURIComponent(failed)}`
+        : direction === "prevent" && r.toolCallCount && r.endedAt ? `&issueAt=${r.endedAt}` : `&turn=${source.turn}`;
+      const path = issues.get(r.runId)?.consoleUrl ?? "/console/" + runPath(r.agentId, r.runId) + focus;
+      draft.evidence.push({ ...source, responses: s.responses, outputTokens: s.outputTokens, url: origin + path });
+    }
     groups.set(id, draft);
   }
   return [...groups.values()].sort((a, b) => b.sampleSize - a.sampleSize);

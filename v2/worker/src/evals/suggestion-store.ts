@@ -1,4 +1,5 @@
 // All review decisions and set versions live in the same evals:<tenant> object.
+import { evidenceUrl } from "../../../shared/run-link.ts";
 import type { Agent } from "../agent/context.ts";
 import { apiError } from "../lib/error-codes.ts";
 import { normalizeEvalSetInput } from "./graders.ts";
@@ -15,12 +16,22 @@ function storage(t: Agent) {
   return sql;
 }
 
+function linkEvidence(draft: Suggestion) {
+  const source = draft.case.source;
+  for (const run of draft.evidence) {
+    const turn = run.runId === source?.runId ? source.turn : run.turn;
+    run.url = evidenceUrl(run, turn);
+    run.turn = turn;
+  }
+  return draft;
+}
+
 function read(sql: SqlStorage, id: string, writing = false) {
   const row = sql.exec<{ body: string | null; expected_version: number | null }>(
     "SELECT body, expected_version FROM eval_suggestions WHERE id = ?", id).toArray()[0];
   if (writing && row?.body === null) throw apiError("conflict", "Suggestion already dismissed");
   if (!row?.body) throw apiError("not_found", "No such suggestion");
-  return { draft: JSON.parse(row.body) as Suggestion, expectedVersion: row.expected_version };
+  return { draft: linkEvidence(JSON.parse(row.body)), expectedVersion: row.expected_version };
 }
 
 export function saveDrafts(t: Agent, drafts: Suggestion[]): number {
@@ -128,6 +139,7 @@ export function reviewDraft(t: Agent, id: string, decision: Decision): Suggestio
         throw apiError("invalid_request", "Keep the case id, agent and run. Code graders are unavailable.");
       }
       draft.case = { ...c, source: c.source ?? draft.case.source };
+      linkEvidence(draft);
       draft.edited = true;
     } else {
       draft.state = "dismissed";
@@ -145,7 +157,7 @@ export function observations(t: Agent, target: Target, goal?: string) {
     AND (?2 IS NULL OR json_extract(body,'$.goal') = ?2) ORDER BY rowid DESC LIMIT 50`,
     JSON.stringify(target), goal ?? null);
   return Array.from(rows, row => {
-    const { id, reason, evidence, accepted } = JSON.parse(row.body) as Suggestion;
+    const { id, reason, evidence, accepted } = linkEvidence(JSON.parse(row.body));
     return { id, reason, evidence, accepted };
   });
 }

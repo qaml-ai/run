@@ -241,6 +241,7 @@ class RunRecord(_RunRecordRequired, total=False):
     actor: str
     idempotencyKey: Optional[str]
     startedAt: int
+    historyAfter: int
     text: str
     output: Any
     outputGrade: OutputGrade
