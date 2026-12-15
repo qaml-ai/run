@@ -542,6 +542,29 @@ test("Phase 2: ExecutionEnv over mock CamelFS + R2 Skills supports read/write/ed
   assert.deepEqual(outputs, ["ran:echo hi\n"]);
 });
 
+test("bash reports the timeout sent to the VM when Pi rebuilds the error", async () => {
+  const client = new MockCamelFsClient();
+  const exec = client.execVm.bind(client);
+  let sent: number | undefined;
+  client.execVm = async (id, lineage, req) => {
+    sent = req.timeoutS;
+    return { ...await exec(id, lineage, req), timedOut: true, exitCode: 124 };
+  };
+  const env = createCamelFsExecutionEnv({
+    env: makeBaseEnv(), tenantId: "tnt_test", agentId: "agt_test", client,
+    ensureRepo: async () => ({ repoId: "repo_1", lineage: "lin_1", branch: "refs/heads/main" }),
+    getResolvedSkills: async () => [],
+  });
+  const bash = createCamelRunCodingExtension().tools!.find(tool => tool.name === "bash")!;
+  for (const [args, seconds] of [[{}, 60], [{ timeout: 7 }, 7], [{ timeout: 1.5 }, 2], [{ timeout: 1200 }, 1170]] as const) {
+    await assert.rejects(
+      bash.execute({ command: "sleep 2000", ...args } as never, { env, output() {} } as never, BACKGROUND_CONTEXT),
+      { message: `Command timed out after ${seconds} seconds` },
+    );
+    assert.equal(sent, seconds);
+  }
+});
+
 // =============================================================================
 // 3. `pi/models.ts`: Azure Dual-Endpoint, BYOK Override, Hooks, and `mock/*`
 // =============================================================================
