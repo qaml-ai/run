@@ -1,12 +1,12 @@
+import { SQL_MAX_LIMIT, SQL_MAX_QUERY_CHARS } from "../../../shared/observability.ts";
 import { apiError } from "../lib/error-codes.ts";
-import { getSqlTableSpec, tenantLeaf, type LogicalSqlTableName as Table } from "./sql-tables.ts";
+import { type ALL_TENANTS, getSqlTableSpec, tenantLeaf, type LogicalSqlTableName as Table } from "./sql-tables.ts";
 
 export const SQL_DEFAULT_LIMIT = 100;
-export const SQL_MAX_LIMIT = 1_000;
-export const SQL_MAX_QUERY_CHARS = 8_192;
+export { SQL_MAX_LIMIT, SQL_MAX_QUERY_CHARS };
 
 export interface GuardedSqlOptions {
-  tenantId: string;
+  tenantId: string | typeof ALL_TENANTS;
   defaultLimit?: number;
   maxLimit?: number;
   oauthTotalsOnly?: boolean;

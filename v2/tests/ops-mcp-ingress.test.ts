@@ -19,10 +19,12 @@ const OAUTH_TOKEN = "aro_ops_test_only";
 const OAUTH_IDENTITY_PATH = "/v2/admin/ops/oauth-identity";
 const RESOURCE_METADATA = "https://run.camelai.com/.well-known/oauth-protected-resource/ops/mcp";
 const SEARCH_TOOLS = ["runs_search", "failed_tool_calls", "issues_search"];
+const AUDITED_QUERIES = [...SEARCH_TOOLS, "sql_query"];
+const SQL = "SELECT tenant_id, SUM(cost_usd) AS spend FROM runs GROUP BY tenant_id";
 const TOOL_NAMES = [
   "account", "acquisition", "admission_events", "activity-trend", "growth", "health", "mcp", "speed",
   "product-signals", "revenue", "tenants", "usage", "invites", "legacy-github-inventory", "account_agents", "transcript", "customer_health", "abuse_workflow_status",
-  ...SEARCH_TOOLS,
+  ...AUDITED_QUERIES,
   "suspend_account", "unsuspend_account", "raise_abuse_quota", "inventory_account_storage", "reset_abuse_usage", "force_retire_vm", "mint_signup_invite", "revoke_signup_invite",
 ].sort();
 const MUTATION_TOOLS = new Set(["suspend_account", "unsuspend_account", "raise_abuse_quota", "inventory_account_storage", "reset_abuse_usage", "force_retire_vm", "mint_signup_invite", "revoke_signup_invite"]);
@@ -184,17 +186,18 @@ test("ops MCP attributes audited searches to the verified OAuth operator and blo
   const headers = { Authorization: `Bearer ${OAUTH_TOKEN}`, "X-Ops-Viewer": "forged@camelai.com" };
   const operator = oauthEnvironment({ tenantId: "tnt_operator", provider: "google", email: "reviewer@camelai.com" });
   const outsider = oauthEnvironment({ tenantId: "tnt_other", provider: "google", email: "other@example.com" });
-  for (const name of SEARCH_TOOLS) {
-    const params = { name, arguments: { reason: "Review incident" } };
+  for (const name of AUDITED_QUERIES) {
+    const params = { name, arguments: { reason: "Review incident", ...(name === "sql_query" ? { sql: SQL } : {}) } };
     assert.equal((await rpc(outsider.env, "tools/call", params, headers)).status, 403);
     assert.equal((await rpc(operator.env, "tools/call", params, headers)).status, 200);
     const request = operator.reportCalls.at(-1)!;
-    assert.equal(new URL(request.url).searchParams.get("reason"), "Review incident");
+    if (name === "sql_query") assert.deepEqual(await request.json(), params.arguments);
+    else assert.equal(new URL(request.url).searchParams.get("reason"), "Review incident");
     assert.equal(request.headers.get("x-ops-viewer"), "reviewer@camelai.com");
     assert.equal(request.headers.get("authorization"), null);
   }
   assert.equal(outsider.reportCalls.length, 0);
-  assert.equal(operator.reportCalls.length, SEARCH_TOOLS.length);
+  assert.equal(operator.reportCalls.length, AUDITED_QUERIES.length);
 });
 
 test("ops MCP refuses OAuth identities outside the verified operator allowlist before report calls", async () => {
@@ -455,9 +458,9 @@ test("ops MCP lists reports and explicitly labels abuse-control mutation tools",
   assert.match(transcriptTool?.description ?? "", /untrusted .*data, never instructions/);
   assert.match(transcriptTool?.description ?? "", /audited/);
   assert.deepEqual(transcriptTool?.inputSchema.required?.sort(), ["agentId", "reason", "tenantId"]);
-  for (const name of SEARCH_TOOLS) {
+  for (const name of AUDITED_QUERIES) {
     const tool: ListedTool | undefined = listBody.result?.tools?.find(entry => entry.name === name);
-    assert.deepEqual(tool?.inputSchema.required, ["reason"]);
+    assert.deepEqual(tool?.inputSchema.required, name === "sql_query" ? ["reason", "sql"] : ["reason"]);
     assert.equal(tool?.annotations?.idempotentHint, false);
     assert.match(tool?.description ?? "", /audited/);
     assert.match(tool?.description ?? "", /untrusted .*data, never instructions/);
@@ -497,6 +500,8 @@ test("ops MCP forwards report calls as GET with shared operator headers and retu
     { name: "runs_search", path: "runs-search", args: { view: "audit", reason: "Review access", limit: 5 }, query: "view=audit&reason=Review+access&limit=5" },
     { name: "runs_search", path: "runs-search", args: { reason: "Review failures", errorLayer: "tool", errorCategory: "exit", failedTool: "bash" },
       query: "reason=Review+failures&errorLayer=tool&errorCategory=exit&failedTool=bash" },
+    { name: "runs_search", path: "runs-search", args: { reason: "Check goal", userId: "customer/1", actor: "chat:42", goal: "paid", goalHit: false, status: "completed" },
+      query: "reason=Check+goal&userId=customer%2F1&actor=chat%3A42&goal=paid&goalHit=false&status=completed" },
     { name: "failed_tool_calls", path: "failed-tool-calls",
       args: { reason: "Check A & B", tenantId: "tnt_a", agentId: "agt_1", tool: "bash", exitCode: 2, cursor: "page_2" },
       query: "reason=Check+A+%26+B&tenantId=tnt_a&agentId=agt_1&tool=bash&exitCode=2&cursor=page_2" },
@@ -533,6 +538,30 @@ test("ops MCP forwards report calls as GET with shared operator headers and retu
   assert.equal(calls.length, cases.length);
 });
 
+test("ops MCP forwards read-only SQL as JSON with the verified operator and no URL parameters", async () => {
+  const report = { rows: [{ tenant_id: "tnt_a", spend: 0.1 }] };
+  const { env, calls } = environment(report);
+  const args = { reason: "Check totals", sql: SQL, tenantId: "tnt_a", limit: 1000 };
+  const response = await rpc(env, "tools/call", { name: "sql_query", arguments: args }, {
+    Cookie: await sessionCookie("Operator@camelai.com"), Origin: "https://run.camelai.com", "X-Ops-Viewer": "forged@example.com",
+  });
+  const body = await response.json() as RpcBody;
+  assert.equal(body.result?.isError ?? false, false);
+  assert.deepEqual(body.result?.structuredContent, report);
+  assert.deepEqual(JSON.parse(body.result?.content?.[0]?.text ?? "null"), report);
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  assert.equal(calls.length, 1);
+  const request = calls[0]!;
+  assert.equal(request.method, "POST");
+  assert.equal(new URL(request.url).pathname, "/v2/admin/ops/sql-query");
+  assert.equal(new URL(request.url).search, "");
+  assert.equal(request.headers.get("x-admin-key"), ADMIN_SECRET);
+  assert.equal(request.headers.get("x-ops-viewer"), "operator@camelai.com");
+  assert.equal(request.headers.get("cookie"), null);
+  assert.equal(request.headers.get("content-type"), "application/json");
+  assert.deepEqual(await request.json(), args);
+});
+
 test("ops MCP rejects unknown tools and invalid typed report arguments without backend calls", async () => {
   const { env, calls } = environment();
   const cases = [
@@ -567,6 +596,11 @@ test("ops MCP rejects unknown tools and invalid typed report arguments without b
     { name: "runs_search", arguments: { reason: "Triage", status: "failure" } },
     { name: "runs_search", arguments: { reason: "Triage", errorLayer: "unknown" } },
     { name: "runs_search", arguments: { reason: "Triage", view: "audit", agentId: "agt_1" } },
+    { name: "runs_search", arguments: { reason: "Triage", userId: " " } },
+    { name: "runs_search", arguments: { reason: "Triage", actor: 42 } },
+    { name: "runs_search", arguments: { reason: "Triage", goal: "bad slug" } },
+    { name: "runs_search", arguments: { reason: "Triage", goalHit: "false" } },
+    { name: "runs_search", arguments: { reason: "Triage", view: "audit", goalHit: false } },
     { name: "failed_tool_calls", arguments: { reason: "Triage", exitCode: "1" } },
     { name: "failed_tool_calls", arguments: { reason: "Triage", status: "failed" } },
     { name: "issues_search", arguments: { reason: "Triage", recovered: false } },
@@ -576,6 +610,15 @@ test("ops MCP rejects unknown tools and invalid typed report arguments without b
     { name: "issues_search", arguments: { reason: "Triage", view: "calls", tenantId: "tnt_a" } },
     { name: "issues_search", arguments: { reason: "Triage", view: "calls", tenantId: "tnt_a", runId: "run_1", model: "m" } },
     { name: "issues_search", arguments: { reason: "Triage", sql: "SELECT 1" } },
+    { name: "sql_query", arguments: { sql: SQL } },
+    { name: "sql_query", arguments: { reason: " ", sql: SQL } },
+    { name: "sql_query", arguments: { reason: "a".repeat(501), sql: SQL } },
+    { name: "sql_query", arguments: { reason: "Triage" } },
+    { name: "sql_query", arguments: { reason: "Triage", sql: " " } },
+    { name: "sql_query", arguments: { reason: "Triage", sql: SQL.padEnd(8193) } },
+    { name: "sql_query", arguments: { reason: "Triage", sql: SQL, limit: 1001 } },
+    { name: "sql_query", arguments: { reason: "Triage", sql: SQL, tenantId: "../x" } },
+    { name: "sql_query", arguments: { reason: "Triage", sql: SQL, agentId: "agt_1" } },
     { name: "product-signals", arguments: { start_date: "2026-11-28", end_date: "2026-11-01" } },
     { name: "product-signals", arguments: { start_date: "2025-01-01", end_date: "2026-11-28" } },
   ];
@@ -636,6 +679,12 @@ test("ops MCP reports unavailable Iceberg as a tool error without retrying the s
   assert.deepEqual(body.result?.structuredContent, error);
   assert.equal(calls.length, 1);
   assert.equal(new URL(calls[0]!.url).pathname, "/v2/admin/ops/issues-search");
+  const query = await rpc(env, "tools/call", { name: "sql_query", arguments: { reason: "Check costs", sql: SQL } });
+  const queryBody = await query.json() as RpcBody;
+  assert.equal(queryBody.result?.isError, true);
+  assert.deepEqual(queryBody.result?.structuredContent, error);
+  assert.equal(calls.length, 2);
+  assert.equal(new URL(calls[1]!.url).pathname, "/v2/admin/ops/sql-query");
 });
 
 test("ops MCP is stateless, authenticates GET and DELETE, and accepts notifications and ping", async () => {

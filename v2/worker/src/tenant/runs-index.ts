@@ -18,16 +18,43 @@ function parseStringArray(raw: string | null | undefined): string[] {
 export { indexRunReport } from "./index-run-report.ts";
 
 const resolvedUser = "CASE WHEN r.actor != '' THEN COALESCE(ua.user_id, r.actor) ELSE r.user_id END";
+const aliases = "LEFT JOIN obs_user_aliases ua ON ua.actor = r.actor";
+const identity = `${resolvedUser} AS userId, r.goal_hits_json AS goalHitsJson`;
 type ScanState = { firstSeen?: number | null; lastSeen?: number | null; truncated: boolean; rows: number; oldestStartedAt: number };
 
-// A left join keeps deleted agents visible without loading every live agent key into memory.
-function* matching(sql: SqlStorage, q: RunsListQuery, limit: number, scan?: ScanState): Generator<RunIndexItem> {
+type IndexFilters = Pick<RunsListQuery, "model" | "errorCode" | "errorLayer" | "errorCategory" | "actor" | "userId" | "goal" | "goalHit">;
+
+function runFilters(sql: SqlStorage, q: IndexFilters & { tool?: string }, scan?: ScanState) {
   const where: string[] = [];
   const values: (string | number)[] = [];
   function filter(predicate: string, ...args: (string | number)[]) {
     where.push(predicate);
     values.push(...args);
   }
+  if (q.model) filter("r.model = ?", q.model);
+  if (q.errorCode) filter("r.error_code = ?", q.errorCode);
+  if (q.errorLayer) filter("r.error_layer = ?", q.errorLayer);
+  if (q.errorCategory) filter("r.error_category = ?", q.errorCategory);
+  if (q.tool) filter("EXISTS (SELECT 1 FROM json_each(r.failed_tools_json) WHERE value = ?)", q.tool);
+  if (q.actor) filter("r.actor = ?", q.actor);
+  if (q.userId) {
+    const actors = actorsForUserSync(sql, q.userId);
+    if (!actors.length) return;
+    filter("(r.actor IN (SELECT value FROM json_each(?)) OR (r.actor = '' AND r.user_id = ?))", JSON.stringify(actors), q.userId);
+  }
+  if (q.goal && (!scan || q.goalHit !== undefined)) {
+    filter(`${q.goalHit === false ? "NOT " : ""}EXISTS (SELECT 1 FROM obs_run_goal_hits gh WHERE gh.run_id = r.run_id AND gh.goal_slug = ?)`, q.goal);
+  } else if (!q.goal && q.goalHit !== undefined) {
+    filter(q.goalHit ? "r.goal_hits_json != '[]'" : "r.goal_hits_json = '[]'");
+  }
+  return { where, values, filter };
+}
+
+// A left join keeps deleted agents visible without loading every live agent key into memory.
+function* matching(sql: SqlStorage, q: RunsListQuery, limit: number, scan?: ScanState): Generator<RunIndexItem> {
+  const predicates = runFilters(sql, q, scan);
+  if (!predicates) return;
+  const { where, values, filter } = predicates;
   if (q.agent) {
     // Live agents win on key reuse so deleted-agent history never leaks into a live agent's key filter.
     const live = sql.exec<{ id: string }>(
@@ -38,26 +65,10 @@ function* matching(sql: SqlStorage, q: RunsListQuery, limit: number, scan?: Scan
     else filter("(r.agent_id = ? OR r.agent_key = ?)", q.agent, q.agent);
   }
   if (q.status) filter("r.status IN (SELECT value FROM json_each(?))", JSON.stringify(q.status));
-  if (q.model) filter("r.model = ?", q.model);
-  if (q.errorCode) filter("r.error_code = ?", q.errorCode);
-  if (q.errorLayer) filter("r.error_layer = ?", q.errorLayer);
-  if (q.errorCategory) filter("r.error_category = ?", q.errorCategory);
-  if (q.tool) filter("EXISTS (SELECT 1 FROM json_each(r.failed_tools_json) WHERE value = ?)", q.tool);
   if (q.configHash) filter("r.config_hash = ?", q.configHash);
   if (q.definitionSlug) filter("r.definition_slug = ?", q.definitionSlug);
-  if (q.actor) filter("r.actor = ?", q.actor);
-  if (q.userId) {
-    const actors = actorsForUserSync(sql, q.userId);
-    if (!actors.length) return;
-    filter("(r.actor IN (SELECT value FROM json_each(?)) OR (r.actor = '' AND r.user_id = ?))", JSON.stringify(actors), q.userId);
-  }
   if (q.userFirstSeenSince !== undefined) filter("u.first_seen >= ?", q.userFirstSeenSince);
   if (q.userFirstSeenUntil !== undefined) filter("u.first_seen <= ?", q.userFirstSeenUntil);
-  if (q.goal && (!scan || q.goalHit !== undefined)) {
-    filter(`${q.goalHit === false ? "NOT " : ""}EXISTS (SELECT 1 FROM obs_run_goal_hits gh WHERE gh.run_id = r.run_id AND gh.goal_slug = ?)`, q.goal);
-  } else if (!q.goal && q.goalHit !== undefined) {
-    filter(q.goalHit ? "r.goal_hits_json != '[]'" : "r.goal_hits_json = '[]'");
-  }
   // A selective status/model must not turn a summary into an unbounded table scan. For summaries
   // apply those predicates to the newest window rows, keeping the time range on the ordered index.
   const predicate = scan && where.length ? where.splice(0).join(" AND ") : "1";
@@ -71,7 +82,7 @@ function* matching(sql: SqlStorage, q: RunsListQuery, limit: number, scan?: Scan
   };
   const rows = sql.exec<Row>(`
     SELECT (${predicate}) AS matches, r.run_id AS runId, r.agent_id AS agentId, COALESCE(a.agent_key, r.agent_key) AS agentKey,
-      ${identities ? `r.actor, ${resolvedUser} AS userId, r.goal_hits_json AS goalHitsJson,
+      ${identities ? `r.actor, ${identity},
         u.first_seen AS firstSeen, u.last_seen AS lastSeen` :
         "'' AS actor, '' AS userId, '[]' AS goalHitsJson, NULL AS firstSeen, NULL AS lastSeen"},
       a.id IS NULL AS agentDeleted, r.status, r.started_at AS startedAt, r.ended_at AS endedAt,
@@ -83,7 +94,7 @@ function* matching(sql: SqlStorage, q: RunsListQuery, limit: number, scan?: Scan
       r.tool_call_count AS toolCallCount, r.tool_error_count AS toolErrorCount,
       r.failed_tools_json AS failedToolsJson, r.files_changed_count AS filesChangedCount
     FROM runs_index r LEFT JOIN agents_index a ON a.id = r.agent_id
-    ${identities ? `LEFT JOIN obs_user_aliases ua ON ua.actor = r.actor
+    ${identities ? `${aliases}
       LEFT JOIN obs_users u ON u.user_id = ${resolvedUser}` : ""}
     ${where.length ? "WHERE " + where.join(" AND ") : ""}
     ORDER BY r.started_at DESC, r.run_id DESC LIMIT ?`, ...values, limit);
@@ -231,41 +242,33 @@ type OpsRun = Pick<RunIndexItem, "runId" | "agentId" | "startedAt" | "endedAt" |
   "status" | "errorCode" | "providerError" | "costUsd" | "toolCallCount" | "toolErrorCount">;
 
 /** OPS-1. Apply selective filters on the indexed time range before taking the newest 500 matches. */
-export function scanOpsRuns(sql: SqlStorage, tenantId: string, q: {
-  since: number; until: number; after?: OpsRunKey; agentId?: string; model?: string;
-  status?: string; errorCode?: string; errorLayer?: string; errorCategory?: string; failedTool?: string; failures: boolean;
+export function scanOpsRuns(sql: SqlStorage, tenantId: string, q: IndexFilters & {
+  since: number; until: number; after?: OpsRunKey; agentId?: string; status?: string; failedTool?: string; failures: boolean;
 }) {
   const { after } = q;
-  const where = ["r.started_at BETWEEN ? AND ?"];
-  const args: (string | number)[] = [q.since, q.until];
+  const predicates = runFilters(sql, { ...q, tool: q.failedTool });
+  if (!predicates) return { runs: [], boundary: undefined, scanned: 0 };
+  const { where, values, filter } = predicates;
+  filter("r.started_at BETWEEN ? AND ?", q.since, q.until);
   if (after) {
     // The merge orders all three keys descending. Tied rows in lower tenant ids are still due.
-    where.push(`(r.started_at, r.run_id) ${tenantId < after.tenantId ? "<=" : "<"} (?, ?)`);
-    args.push(after.startedAt, after.runId);
+    filter(`(r.started_at, r.run_id) ${tenantId < after.tenantId ? "<=" : "<"} (?, ?)`, after.startedAt, after.runId);
   }
-  const match = (condition: string, value?: string) => {
-    if (value !== undefined) {
-      where.push(condition);
-      args.push(value);
-    }
-  };
-  match("r.agent_id = ?", q.agentId);
-  match("r.model = ?", q.model);
-  match("r.status = ?", q.status);
-  match("r.error_code = ?", q.errorCode);
-  match("r.error_layer = ?", q.errorLayer);
-  match("r.error_category = ?", q.errorCategory);
-  match("EXISTS (SELECT 1 FROM json_each(r.failed_tools_json) WHERE value = ?)", q.failedTool);
+  if (q.agentId) filter("r.agent_id = ?", q.agentId);
+  if (q.status) filter("r.status = ?", q.status);
   if (q.failures) where.push("r.tool_error_count > 0");
-  const rows = sql.exec<OpsRun & { deleted: number; model: string | null; layer: string; category: string }>(`
+  const rows = sql.exec<OpsRun & { deleted: number; model: string | null; layer: string; category: string;
+    userId?: string; goalHitsJson?: string }>(`
     SELECT r.run_id AS runId, r.agent_id AS agentId, a.id IS NULL AS deleted,
+      ${q.failures ? "" : identity + ","}
       r.started_at AS startedAt, r.ended_at AS endedAt, r.duration_ms AS durationMs,
       CASE WHEN length(r.model) <= 200 THEN r.model END AS model, r.status, r.error_code AS errorCode,
       r.provider_error AS providerError, r.error_layer AS layer, r.error_category AS category,
       r.cost_usd AS costUsd, r.tool_call_count AS toolCallCount, r.tool_error_count AS toolErrorCount
     FROM runs_index r LEFT JOIN agents_index a ON a.id = r.agent_id
+    ${q.failures ? "" : aliases}
     WHERE ${where.join(" AND ")}
-    ORDER BY r.started_at DESC, r.run_id DESC LIMIT 501`, ...args).toArray();
+    ORDER BY r.started_at DESC, r.run_id DESC LIMIT 501`, ...values).toArray();
   const more = rows.length > 500;
   if (more) rows.pop();
   const last = rows.at(-1);

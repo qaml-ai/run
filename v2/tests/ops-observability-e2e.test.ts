@@ -24,7 +24,7 @@ test("operator searches reach real run indexes and failed tool results across te
   const baseUrl = (await worker.url).origin;
   await waitForWorkerHealth(baseUrl);
 
-  async function seed(name: string) {
+  async function seed(name: string, trackGoal = false) {
     const { tenantId, apiKey } = await CamelRun.createTenant({ baseUrl, adminKey, name, initialCreditsUsd: 5 });
     const headers = { authorization: `Bearer ${apiKey}`, "content-type": "application/json" };
     // With no tools registered the mock model attempts the missing tool, then completes the run.
@@ -33,8 +33,14 @@ test("operator searches reach real run indexes and failed tool results across te
     });
     assert.equal(agent.status, 201);
     const { id: agentId } = await agent.json() as { id: string };
+    if (trackGoal) {
+      const goal = await fetch(`${baseUrl}/v2/goals/done`, {
+        method: "PUT", headers, body: JSON.stringify({ matcher: { kind: "run_status", status: "completed" } }),
+      });
+      assert.equal(goal.status, 201);
+    }
     const result = await fetch(`${baseUrl}/v2/agents/${agentId}/runs`, {
-      method: "POST", headers, body: JSON.stringify({ prompt: 'Private plan [CALL:no_such_tool {"x":1}]', wait: true }),
+      method: "POST", headers, body: JSON.stringify({ prompt: 'Private plan [CALL:no_such_tool {"x":1}]', wait: true, actor: "visitor" }),
     });
     assert.equal(result.status, 200);
     const { id: runId, status } = await result.json() as { id: string; status: string };
@@ -45,14 +51,16 @@ test("operator searches reach real run indexes and failed tool results across te
     do {
       const page = await fetch(`${baseUrl}/v2/runs`, { headers });
       assert.equal(page.status, 200);
-      const { runs } = await page.json() as { runs: { runId: string; toolErrorCount: number }[] };
-      if (runs.some(r => r.runId === runId && r.toolErrorCount === 1)) return { tenantId, agentId, runId, headers };
+      const { runs } = await page.json() as { runs: { runId: string; status: string; toolErrorCount: number }[] };
+      if (runs.some(r => r.runId === runId && r.status === "completed" && r.toolErrorCount === 1)) {
+        return { tenantId, agentId, runId, headers };
+      }
       await sleep(100);
     } while (Date.now() < deadline);
     assert.fail("Tool failure did not reach the tenant run index");
   }
 
-  const a = await seed("team-a");
+  const a = await seed("team-a", true);
   const b = await seed("team-b");
   const actor = "operator@camelai.com";
   const headers = { "X-Admin-Key": adminKey, "X-Ops-Viewer": actor };
@@ -88,4 +96,18 @@ test("operator searches reach real run indexes and failed tool results across te
     [actor, "Investigate failed-tool-calls"],
     [actor, "Investigate runs-search"],
   ]);
+
+  const link = await fetch(`${baseUrl}/v2/users/member/aliases`, {
+    method: "POST", headers: a.headers, body: JSON.stringify({ aliases: ["visitor"] }),
+  });
+  assert.equal(link.status, 200);
+  const query = new URLSearchParams({ reason: "Verify conversion", userId: "member", actor: "visitor",
+    status: "completed", goal: "done", goalHit: "true" });
+  const filtered = await fetch(`${baseUrl}/v2/admin/ops/runs-search?${query}`, { headers });
+  assert.equal(filtered.status, 200);
+  const page = await filtered.json() as { matchedRuns: number; rows: { runId: string; userId: string; goals: { goal: string }[] }[] };
+  assert.equal(page.matchedRuns, 1);
+  assert.equal(page.rows[0]!.runId, a.runId);
+  assert.equal(page.rows[0]!.userId, "member");
+  assert.deepEqual(page.rows[0]!.goals.map(g => g.goal), ["done"]);
 });

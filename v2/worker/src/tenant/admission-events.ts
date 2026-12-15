@@ -177,7 +177,9 @@ export function summarizeAdmissionEvents(t: Tenant, q: AdmissionParams) {
 
 /** Ops searches use the exact agent id even if another agent has that id as its key. */
 export function opsAdmissionCounts(sql: SqlStorage, q: { since: number; until: number; agentId?: string; errorCode?: string }) {
-  const { where, args } = filter(q);
+  // The RPC also carries run-only filters such as actor. Keep these counts scoped separately.
+  const { since, until, errorCode } = q;
+  const { where, args } = filter({ since, until, errorCode });
   const counts = sql.exec<{ kind: string; events: number }>(`
     SELECT kind, COUNT(*) AS events FROM admission_events WHERE ${where}
     ${q.agentId ? "AND agent_id = ?" : ""} GROUP BY kind`, ...args, ...(q.agentId ? [q.agentId] : [])).toArray();

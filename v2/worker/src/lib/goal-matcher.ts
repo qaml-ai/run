@@ -1,3 +1,4 @@
+import { GOAL_SLUG_RE } from "../../../shared/observability.ts";
 import { apiError } from "./error-codes.ts";
 
 export const MAX_GOALS_PER_TENANT = 50;
@@ -7,7 +8,7 @@ export const DEFAULT_EVENT_WINDOW_MS = 86_400_000;
 export const MIN_EVENT_WINDOW_MS = 60_000;
 export const MAX_EVENT_WINDOW_MS = 2_592_000_000;
 export const GOAL_SOURCES = ["runtime", "customer", "model", "unknown"] as const;
-export const GOAL_SLUG_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+export { GOAL_SLUG_RE };
 export const JSON_PATH_RE = /^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+){0,7}$/;
 
 export type GoalSource = (typeof GOAL_SOURCES)[number];
