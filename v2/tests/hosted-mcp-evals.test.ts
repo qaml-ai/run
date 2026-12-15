@@ -161,6 +161,12 @@ describe("Hosted MCP eval reply bounds (hosted-mcp-evals.ts)", () => {
     assert.ok((out.truncated as Record<string, string>).replay);
     assert.equal((out.results as CaseResult[])[0]!.replay?.divergence?.turn, 3);
     assert.ok(utf8Bytes(boundEvalRunsListReply({ runs: [run], nextCursor: null })) <= MAX_EVAL_REPLY_BYTES);
+    const source = { agentId: "agt_1", runId: "run_1", turn: 2 };
+    const graded = boundEvalRunReply({ ...run, replay: undefined, results: [{ ...run.results![0], source }] });
+    assert.ok(utf8Bytes(graded) <= MAX_EVAL_REPLY_BYTES);
+    const [result] = graded.results as CaseResult[];
+    assert.deepEqual(result.source, source);
+    assert.equal(result.replay?.divergence?.turn, 3);
   });
 
   it("keeps small eval runs untouched without truncated metadata and orders head fields before results", () => {
@@ -669,6 +675,22 @@ describe("Evals over Hosted MCP (/v2/mcp)", () => {
     const accepted = await suggest("accept", { ...args, revision: edited.revision });
     assert.deepEqual(accepted.accepted, { slug, version: 1, caseId: detail.case.id });
     assert.equal((await call("eval_set_get", { slug })).json.cases[0].input.prompt, "Confirm order 413.");
+    const started = await call("eval_run_start", {
+      evalSet: slug, variants: [{ name: "control", agent, overrides: { model: "mock/echo" } }], budget: { maxSpendUsd: 1 },
+    });
+    assert.ok(!started.isError, started.text);
+    await waitForRun(started.json.id);
+    const view = await call("eval_run_get", { id: started.json.id });
+    assert.ok(!view.isError, view.text);
+    const rest = await api("GET", "/v2/evals/runs/" + started.json.id);
+    assert.deepEqual(view.json.results, rest.json.results);
+    assert.deepEqual(view.json.summary, rest.json.summary);
+    const [trial] = view.json.results;
+    assert.deepEqual(trial.source, detail.case.source);
+    assert.deepEqual(trial.replay.calls, []);
+    assert.equal(trial.outputExcerpt, "Confirm order 412.");
+    assert.equal(trial.status, "fail", "the edited description does not replace the recorded prefix");
+    assert.equal(view.json.summary[0].diverged, 0);
     const dismissed = await suggest("dismiss", { id: prevent.id, revision: prevent.revision });
     assert.equal(dismissed.state, "dismissed");
     await suggest("generate", { agent });

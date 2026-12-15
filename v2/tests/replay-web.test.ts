@@ -53,10 +53,7 @@ test("replay uses recorded web results, stops on changed arguments and sends onl
   const search = "api.context.dev/v1/web/search";
   assert.deepEqual(outbound, [search]);
 
-  async function replay(turn: number, overrides?: object) {
-    const start = await h.fetch(`/v2/agents/source/runs/${run.id}/replay`, {
-      method: "POST", bearer, body: JSON.stringify({ turn, overrides, budget: { maxSpendUsd: 1 } }),
-    });
+  async function settled(start: Response) {
     assert.equal(start.status, 202, await start.clone().text());
     const { id } = await start.json() as { id: string };
     for (let i = 0; i < 300; i++) {
@@ -65,11 +62,18 @@ test("replay uses recorded web results, stops on changed arguments and sends onl
       const view = await result.json() as EvalRunView;
       if (view.endedAt) {
         assert.equal(view.status, "completed", JSON.stringify(view.error ?? view.results?.[0]?.error));
-        return view.results![0]!;
+        return view;
       }
       await new Promise(resolve => setTimeout(resolve, 100));
     }
     assert.fail("replay did not settle");
+  }
+
+  async function replay(turn: number, overrides?: object) {
+    const start = await h.fetch(`/v2/agents/source/runs/${run.id}/replay`, {
+      method: "POST", bearer, body: JSON.stringify({ turn, overrides, budget: { maxSpendUsd: 1 } }),
+    });
+    return (await settled(start)).results![0]!;
   }
 
   const same = await replay(1);
@@ -86,10 +90,11 @@ test("replay uses recorded web results, stops on changed arguments and sends onl
   assert.doesNotMatch(JSON.stringify(requests[0]), /Snapshot evidence/);
   assert.match(JSON.stringify(requests[0]), /Original instructions/);
 
-  const next = await replay(2, {
+  const overrides = {
     model, instructions: "Revised guidance", skills: ["support/lookup"], builtins: ["files", "bash"], builtinTools: ["read"],
     tools: [{ name: "lookup", description: "Lookup order" }],
-  });
+  };
+  const next = await replay(2, overrides);
   assert.equal(next.outputExcerpt, "Updated answer");
   assert.equal(next.metrics.inputTokens, 100);
   assert.ok(next.metrics.costUsd > 0);
@@ -105,4 +110,47 @@ test("replay uses recorded web results, stops on changed arguments and sends onl
   const names = body.tools.map(tool => tool.name);
   assert.ok(names.includes("read") && names.includes("lookup"));
   for (const excluded of ["bash", "write", "web_search"]) assert.ok(!names.includes(excluded));
+
+  // Both variants see the same two cuts. Only the first needs to match a recorded tool call.
+  const cases = [1, 2].map(turn => ({
+    id: `turn-${turn}`, input: { prompt: "review annotation" }, source: { agentId: agent.id, runId: run.id, turn },
+    graders: [{ type: "contains", value: turn === 1 ? "Snapshot evidence" : "Updated answer" }],
+  }));
+  const put = await h.fetch("/v2/evals/sets/web", { method: "PUT", bearer, body: JSON.stringify({ cases }) });
+  assert.equal(put.status, 201, await put.clone().text());
+  const view = await settled(await h.fetch("/v2/evals/runs", {
+    method: "POST", bearer, body: JSON.stringify({
+      evalSet: "web", budget: { maxSpendUsd: 1 },
+      variants: [{ name: "control", config: { model: "mock/default" } }, { name: "candidate", agent: "source", overrides }],
+    }),
+  }));
+  assert.equal(view.results!.length, 4);
+  const result = (variant: string, turn: number) => view.results!.find(r => r.variant === variant && r.caseId === `turn-${turn}`)!;
+  assert.deepEqual(result("control", 1).replay?.calls, ["web_search"]);
+  assert.equal(result("control", 1).status, "pass");
+  assert.equal(result("control", 2).status, "fail");
+  assert.equal(result("control", 2).outputExcerpt, run.text);
+  const diverged = result("candidate", 1);
+  assert.equal(diverged.status, "diverged");
+  assert.equal(diverged.replay?.divergence?.turn, 1);
+  assert.deepEqual(diverged.replay?.divergence?.actual, ["web_search"]);
+  assert.equal(diverged.score, null);
+  assert.deepEqual(diverged.graders, []);
+  const passed = result("candidate", 2);
+  assert.equal(passed.status, "pass");
+  assert.equal(passed.outputExcerpt, "Updated answer");
+  assert.deepEqual(passed.replay?.calls, []);
+  assert.deepEqual(view.summary.map(s => [s.n, s.passed, s.failed, s.diverged]), [[2, 1, 1, 0], [1, 1, 0, 1]]);
+  assert.deepEqual(view.comparison!.ungradedCases, ["turn-1"]);
+  assert.deepEqual(view.comparison!.disagreements.map(d => d.caseId), ["turn-2"]);
+  assert.equal(outbound.filter(url => url === search).length, 1, "only the source searched live");
+  assert.equal(requests.length, 4);
+  for (const req of requests.slice(2)) {
+    assert.equal(req.model, body.model);
+    assert.deepEqual(req.tools.map(tool => tool.name), names);
+    assert.match(JSON.stringify(req), /Revised guidance/);
+    assert.match(JSON.stringify(req), /Consult evidence first/);
+    assert.doesNotMatch(JSON.stringify(req), /review annotation|Original instructions/);
+  }
+  assert.equal(requests.slice(2).filter(req => JSON.stringify(req).includes("Snapshot evidence")).length, 1);
 });

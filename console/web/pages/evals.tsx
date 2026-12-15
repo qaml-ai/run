@@ -2,6 +2,7 @@ import { WorkBreakdown } from "./work-breakdown";
 import { useState } from "react";
 import { ListChecks } from "lucide-react";
 import { ConfirmButton, EmptyState, ErrorAlert, PageHeader, TabIntro } from "@/components/common";
+import { ReplayTurnPicker, type ReplayPoint } from "@/components/replay";
 import { useSheetGuard } from "@/components/sheet-guard";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -16,6 +17,7 @@ import { api, ApiError, useApi } from "@/lib/api";
 import { formatDateTime, formatDuration, plural } from "@/lib/format";
 import { Link, navigate, usePath, useSearch } from "@/lib/router";
 import { ImprovementSheet, type ChangeSummary, type Improvement } from "./improve";
+import { EvalSets } from "./eval-sets";
 
 interface Target { agent?: string; definitionSlug?: string }
 interface Coverage {
@@ -61,10 +63,12 @@ const coverage = (c: Coverage) => [
 ].filter(Boolean).join(" · ");
 
 export function EvalsPage() {
-  const definitionSlug = new URLSearchParams(useSearch()).get("definitionSlug") || undefined;
+  const query = new URLSearchParams(useSearch());
+  const definitionSlug = query.get("definitionSlug") || undefined;
   return (
     <>
-      <PageHeader title="Evals" description={definitionSlug
+      <PageHeader title="Evals" description={query.has("set")
+        ? "Review cases and compare variants on the same set version." : definitionSlug
         ? <>From agents using <code className="break-all">{definitionSlug}</code>.</>
         : <>Review draft cases and proposed changes from across your account.</>} />
       <SuggestedEvals key={definitionSlug} definitionSlug={definitionSlug} />
@@ -76,18 +80,25 @@ export function SuggestedEvals(target: Target) {
   const path = usePath();
   const params = new URLSearchParams(useSearch());
   const improve = params.get("view") === "improve";
+  const sets = !target.agent && params.has("set");
   function changeView(view: string) {
+    if (view === "sets") return navigate("evals?set");
+    if (sets) {
+      params.delete("set");
+      params.delete("run");
+    }
     if (view === "improve") params.set("view", view);
     else params.delete("view");
     navigate(params.size ? `${path}?${params}` : path);
   }
   return (
     <>
-      <ToggleGroup className="mb-4" aria-label="Evals view" value={[improve ? "improve" : "cases"]} onValueChange={v => changeView(v[0])}>
+      <ToggleGroup className="mb-4" aria-label="Evals view" value={[sets ? "sets" : improve ? "improve" : "cases"]} onValueChange={v => changeView(v[0])}>
         <ToggleGroupItem value="cases">Suggested evals</ToggleGroupItem>
         <ToggleGroupItem value="improve">Improve</ToggleGroupItem>
+        {!target.agent && <ToggleGroupItem value="sets">Sets and runs</ToggleGroupItem>}
       </ToggleGroup>
-      <Inbox key={improve ? "improve" : "cases"} {...target} improve={improve} />
+      {sets ? <EvalSets query={params} /> : <Inbox key={improve ? "improve" : "cases"} {...target} improve={improve} />}
     </>
   );
 }
@@ -186,7 +197,7 @@ function Inbox({ agent, definitionSlug, improve }: Target & { improve: boolean }
                       <TableMeta>
                         {"kind" in item
                           ? <>{item.kind} · <code>{item.id}</code> · {item.target.agent ?? item.target.definitionSlug}</>
-                          : <>{direction(item)} · <code>{item.exampleRunId}</code> · {item.target.agent ?? item.target.definitionSlug}{item.goal && ` · ${item.goal}`}</>}
+                          : <>{direction(item)} · Replay <code>{item.exampleRunId}</code> · {item.target.agent ?? item.target.definitionSlug}{item.goal && ` · ${item.goal}`}</>}
                       </TableMeta>
                     </TableCell>
                     <TableCell numeric>{"kind" in item ? (item.state === "applied" ? "Applied" : item.evalRunId ? "View test" : "Draft") : item.sampleSize}</TableCell>
@@ -224,6 +235,10 @@ function Review({ draft, onClose, onSaved, onDone }: {
   onDone: (message: string) => void;
 }) {
   const sets = useApi<{ sets: { slug: string; version: number; caseCount: number }[] }>("/v2/evals/sets");
+  const { source } = draft.case;
+  const points = useApi<{ replayPoints: ReplayPoint[] }>(
+    `/v2/agents/${encodeURIComponent(source.agentId)}/runs/${encodeURIComponent(source.runId)}?include=replayPoints`);
+  const [turn, setTurn] = useState(String(source.turn));
   const [existing, setExisting] = useState("");
   const [slug, setSlug] = useState("");
   const [prompt, setPrompt] = useState(draft.case.input.prompt);
@@ -231,7 +246,7 @@ function Review({ draft, onClose, onSaved, onDone }: {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
   const [saved, setSaved] = useState(false);
-  const dirty = prompt !== draft.case.input.prompt || grading !== checks(draft.case);
+  const dirty = Number(turn) !== source.turn || prompt !== draft.case.input.prompt || grading !== checks(draft.case);
   const guard = useSheetGuard(dirty, onClose, "Your edits to this case haven't been saved.", { busy });
   const id = encodeURIComponent(draft.id);
   const revision = draft.revision;
@@ -244,8 +259,9 @@ function Review({ draft, onClose, onSaved, onDone }: {
         let parsed: Record<string, unknown>;
         try { parsed = JSON.parse(grading); } catch { throw new Error("Enter valid JSON for the graders."); }
         const result = await api<Draft>(`/v2/evals/suggestions/${id}`, {
-          method: "PUT", body: { revision, case: { ...parsed, id: draft.case.id, input: { prompt }, source: draft.case.source } },
+          method: "PUT", body: { revision, case: { ...parsed, id: draft.case.id, input: { prompt }, source: { ...source, turn: Number(turn) } } },
         });
+        setTurn(String(result.case.source.turn));
         setPrompt(result.case.input.prompt);
         setGrading(checks(result.case));
         onSaved(result);
@@ -285,7 +301,7 @@ function Review({ draft, onClose, onSaved, onDone }: {
             {draft.evidence.map(run => (
               <div key={run.runId}>
                 <a href={run.url} target="_blank" rel="noreferrer" className="break-all underline underline-offset-4">
-                  <code>{run.runId}</code> · Turn {run.turn}{run.runId === draft.case.source.runId && " · Source"}
+                  <code>{run.runId}</code> · {run.runId === source.runId ? `Replay from turn ${turn}` : `Turn ${run.turn}`}
                 </a>
                 {run.responses != null && <span className="text-muted-foreground"> · {plural(run.responses, "response")}</span>}
                 {run.outputTokens != null && <span className="text-muted-foreground"> · {plural(run.outputTokens, "output token")}</span>}
@@ -293,9 +309,20 @@ function Review({ draft, onClose, onSaved, onDone }: {
             ))}
           </section>
           <div className="grid gap-1.5">
+            {!!points.data?.replayPoints?.length &&
+              <ReplayTurnPicker points={points.data.replayPoints} value={turn} onChange={setTurn} disabled={busy} />}
+            {points.error ? <ErrorAlert title="Couldn’t load replay turns" error={points.error} /> :
+              points.data && !points.data.replayPoints?.some(p => p.turn === Number(turn)) &&
+                <p className="text-destructive">Turn {turn} is unavailable. Trials will report a run error.</p>}
+            <p className="text-muted-foreground">
+              Each variant continues the recorded conversation from turn {turn} and reuses recorded tool results.
+              A call without a match ends the trial as diverged.
+            </p>
+          </div>
+          <div className="grid gap-1.5">
             <Label htmlFor="case-prompt">Prompt</Label>
             <Textarea id="case-prompt" value={prompt} disabled={busy} onChange={event => setPrompt(event.target.value)} />
-            <p className="text-muted-foreground">Check for sensitive or misleading text. The case uses only this prompt, without the conversation history.</p>
+            <p className="text-muted-foreground">Check for sensitive or misleading text. Editing this prompt leaves the recorded conversation unchanged.</p>
           </div>
           <div className="grid gap-1.5">
             <Label htmlFor="case-graders">Graders (JSON)</Label>

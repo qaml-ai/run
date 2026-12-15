@@ -320,7 +320,9 @@ export async function executeStatelessRun(
     for (let step = 0; step < maxSteps; step++) {
       // A tool may have taken long enough for a pending generation to settle.
       if (step && pendingCount && await overLimit(true)) break;
-      const loop = detectToolCallLoop(recorded ? messages.slice(recorded.prefix.length) : messages, limits.maxIdenticalToolCalls);
+      // A replay may only recover an answer from its own continuation, never from before the cut.
+      const continuation = recorded ? messages.slice(recorded.prefix.length) : messages;
+      const loop = detectToolCallLoop(continuation, limits.maxIdenticalToolCalls);
       if (loop) {
         error = { code: TOOL_LOOP_ERROR_CODE, message: loop.message };
         break;
@@ -356,7 +358,7 @@ export async function executeStatelessRun(
       }
 
       if (assistantMessage?.role === "assistant") {
-        finalText = isBlankStop(assistantMessage) ? answerAfterTools(messages) ?? "" : extractAssistantText(assistantMessage);
+        finalText = isBlankStop(assistantMessage) ? answerAfterTools(continuation) ?? "" : extractAssistantText(assistantMessage);
         messages.push(assistantMessage);
       }
 

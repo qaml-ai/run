@@ -8,7 +8,7 @@ import { ToolPicker } from "@/components/tool-picker";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { callNames, ReplayTurnPicker, TrialDetails, type ReplayPoint } from "@/components/replay";
 import { Sheet, SheetBody, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
@@ -16,22 +16,15 @@ import { api, pollWhileVisible, useApi, type AgentDetail } from "@/lib/api";
 import { formatUsdPrecise } from "@/lib/format";
 import { navigate, useSearch } from "@/lib/router";
 import { sameItems } from "@/lib/utils";
+import type { CaseResult, ReplaySource } from "../../../../v2/worker/src/evals/types";
 
 type Source = { agent: AgentDetail; runId: string };
-type Point = { turn: number; atSeq: number; after: string };
 type ReplayRun = {
   status: string;
   cancelling?: boolean;
   error?: { message: string };
-  replay: { agentId: string; runId: string; turn: number; original: { text: string; calls: string[] } };
-  results: {
-    trial: number;
-    status: string;
-    outputExcerpt: string | null;
-    metrics: { costUsd: number; costPending?: boolean };
-    error?: { message: string };
-    replay?: { calls: string[]; divergence?: { turn: number; expected: string[]; actual: string[]; reason?: string } };
-  }[];
+  replay: ReplaySource;
+  results: CaseResult[];
 };
 
 /** Keep the eval ID in the run link so refreshing or sharing it reopens the comparison. */
@@ -51,7 +44,7 @@ export function Replay({ agent, runId }: Source) {
 
 function ReplaySheet({ agent, runId, close }: Source & { close: () => void }) {
   const path = `/v2/agents/${encodeURIComponent(agent.id)}/runs/${encodeURIComponent(runId)}`;
-  const points = useApi<{ replayPoints: Point[] }>(`${path}?include=replayPoints`);
+  const points = useApi<{ replayPoints: ReplayPoint[] }>(`${path}?include=replayPoints`);
   const [turn, setTurn] = useState("");
   const first = String(points.data?.replayPoints?.[0]?.turn ?? "");
   const selected = turn || first;
@@ -113,17 +106,7 @@ function ReplaySheet({ agent, runId, close }: Source & { close: () => void }) {
             {points.error ? <ErrorAlert error={points.error} /> : !points.data ? <p>Loading turns…</p> :
               !selected ? <p>This run has no turns available for replay.</p> : (
               <>
-                <div className="grid grid-cols-[minmax(0,1fr)] gap-2">
-                  <Label htmlFor="replay-turn">Start at</Label>
-                  <Select value={selected} onValueChange={setTurn}>
-                    <SelectTrigger id="replay-turn" className="w-full"><SelectValue /></SelectTrigger>
-                    <SelectContent>
-                      {points.data.replayPoints.map(point => (
-                        <SelectItem key={point.atSeq} value={String(point.turn)}>Turn {point.turn} · after {point.after}</SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </div>
+                <ReplayTurnPicker points={points.data.replayPoints} value={selected} onChange={setTurn} />
                 <div className="grid gap-2">
                   <div className="flex items-center justify-between">
                     <Label htmlFor="replace-instructions">Replace recorded instructions</Label>
@@ -178,8 +161,6 @@ function ReplaySheet({ agent, runId, close }: Source & { close: () => void }) {
   );
 }
 
-const callNames = (calls: string[]) => calls.join(" → ") || "No calls";
-
 function Comparison({ agent, runId, id }: Source & { id: string }) {
   const { data, error, reload } = useApi<ReplayRun>(`/v2/evals/runs/${encodeURIComponent(id)}`);
   const [cancelling, setCancelling] = useState(false);
@@ -222,20 +203,14 @@ function Comparison({ agent, runId, id }: Source & { id: string }) {
           <p className="text-muted-foreground font-mono">{callNames(original.calls)}</p>
           <p className="whitespace-pre-wrap">{original.text || "No reply"}</p>
         </div>
-        {data.results.map(trial => {
-          const mismatch = trial.replay?.divergence;
-          return (
-            <div className="grid gap-1 p-3" key={trial.trial}>
-              <h4 className="font-medium">
-                Trial {trial.trial} · {trial.status.replaceAll("_", " ")} · {trial.metrics.costPending ? "Cost pending" : formatUsdPrecise(trial.metrics.costUsd)}
-              </h4>
-              {trial.replay && <p className="text-muted-foreground font-mono">{callNames(trial.replay.calls)}</p>}
-              {mismatch && <p>Turn {mismatch.turn} had no match. {mismatch.reason} Recorded calls · {callNames(mismatch.expected)}. Trial calls · {callNames(mismatch.actual)}.</p>}
-              {trial.error && <p className="text-destructive">{trial.error.message}</p>}
-              {trial.outputExcerpt && <p className="whitespace-pre-wrap">{trial.outputExcerpt}</p>}
-            </div>
-          );
-        })}
+        {data.results.map(trial => (
+          <div className="grid gap-1 p-3" key={trial.trial}>
+            <h4 className="font-medium">
+              Trial {trial.trial} · {trial.status.replaceAll("_", " ")} · {trial.metrics.costPending ? "Cost pending" : formatUsdPrecise(trial.metrics.costUsd)}
+            </h4>
+            <TrialDetails trial={trial} />
+          </div>
+        ))}
       </div>
     </section>
   );

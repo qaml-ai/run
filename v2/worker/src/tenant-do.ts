@@ -451,10 +451,10 @@ export class TenantDO extends DurableObject<Env> {
     return goals.listEvents(this.ctx.storage.sql, query);
   }
   // A user purge removes the indexed run even when the agent still exists.
-  async liveRunIds(ids: string[]): Promise<string[]> {
+  async liveRunIds(ids: string[], agentId?: string): Promise<string[]> {
     accounts.requireProfile(tenant(this));
     return this.ctx.storage.sql.exec<{ run_id: string }>(`SELECT run_id FROM runs_index r JOIN agents_index a ON a.id = r.agent_id
-      WHERE run_id IN (SELECT value FROM json_each(?))`, JSON.stringify(ids)).toArray().map(r => r.run_id);
+      WHERE run_id IN (SELECT value FROM json_each(?1)) AND (?2 IS NULL OR r.agent_id = ?2)`, JSON.stringify(ids), agentId ?? null).toArray().map(r => r.run_id);
   }
   // Keep listing and aggregation off the cold path. Report ingestion imports only the synchronous writer.
   async queryRuns(query: RunsListQuery) {
