@@ -27,6 +27,21 @@ func newTestRepoEngine(t *testing.T) *repo.Engine {
 	return repo.NewEngine(st, time.Now)
 }
 
+func TestMissingPathHint(t *testing.T) {
+	ctx := context.Background()
+	eng := newTestRepoEngine(t)
+	lin, err := eng.CreateLineage(ctx, repo.CreateLineageRequest{TenantID: "ten_1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, hint := range map[string]string{"NOTES.md": "List the repository root", "uploads/web/photo.jpg": `List the parent folder "uploads/web"`} {
+		_, err := eng.Read(ctx, lin.Lineage, repo.ReadParams{At: lin.Commit, Path: name})
+		if !apperr.IsCode(err, apperr.CodeNotFound) || !strings.Contains(err.Error(), hint) || strings.Contains(err.Error(), lin.Commit) {
+			t.Errorf("missing %s: %v", name, err)
+		}
+	}
+}
+
 func TestRepoLifecycleWriteReadLsGrepRestore(t *testing.T) {
 	ctx := context.Background()
 	eng := newTestRepoEngine(t)

@@ -633,6 +633,13 @@ function isVmTmpUnavailable(err: unknown): boolean {
   return isVmLostError(err) || (err instanceof ApiError && err.status === 404 && err.code !== "not_found");
 }
 
+// V2-L48: a missing read should not implicitly list names that require separate access.
+function missingPath(path: string): ApiError {
+  const slash = path.lastIndexOf("/");
+  const folder = slash < 0 ? 'repository root ("")' : `parent folder ${JSON.stringify(path.slice(0, slash))}`;
+  return new ApiError(404, "not_found", `path ${JSON.stringify(path)} not found. List the ${folder} at the same revision to check the exact name.`);
+}
+
 function sameTreeEntry(a: TreeEntry | undefined, b: TreeEntry | undefined): boolean {
   if (!a || !b) return a === b;
   return a.type === b.type && a.hash === b.hash && a.mode === b.mode && a.size === b.size;
@@ -3261,7 +3268,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const entries = await this.getTreeFast(commit.tree);
     const ent = entries.find((e) => e.path === normPath);
     if (!ent) {
-      throw new ApiError(404, "not_found", `path "${normPath}" not found at "${commitHash}"`);
+      throw missingPath(normPath);
     }
     if (ent.size > READ_WHOLE_MAX_BYTES) return this.readLargeRange(commitHash, normPath, ent, offset, limit);
     const data = await this.getBlobFast(ent.hash, Boolean(params.bypassCache));
@@ -3325,7 +3332,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       while (next < paths.length) {
         const i = next++;
         const ent = byPath.get(paths[i]!);
-        if (!ent) throw new ApiError(404, "not_found", `path "${paths[i]}" not found at "${commitHash}"`);
+        if (!ent) throw missingPath(paths[i]!);
         files[i] = buildReadResponse(commitHash, paths[i]!, await this.getBlobFast(ent.hash), ent.mode);
       }
     };

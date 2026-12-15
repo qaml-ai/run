@@ -309,6 +309,10 @@ deferred ones with `searchTools()`. With `files` enabled it also has `fs.readFil
 on the repository. `await fs.list("/tmp")` (an alias for `fs.readdir`) lists immediate children, including files
 created by bash while the VM is running. Use `list_files` for recursive listings. Large listings can be truncated.
 
+If `read` or `fs.readFile` cannot find `uploads/web/photo.jpg`, check the exact name with
+`await fs.readdir("uploads/web")`. Use `await fs.readdir("")` for the repository root. For a historical read,
+use `await tools.list_files({ path: "uploads/web", recursive: false, at })` with the same ref or commit.
+
 For classification, call `await camelrun.decide({ input: "refund", choices: ["billing", "support"] })`.
 Read `choice`, `confidence` and `scores` from the result. The default is `cloudflare/clef-2`. Alternatives include `cloudflare/clef`, `cloudflare/clef-omni`,
 `cloudflare/clef-flash`, `cloudflare/typesafe/jev-1.14.0`, `openrouter/typesafe/jev-1.14` and `openrouter/typesafe/jev-1.13`.

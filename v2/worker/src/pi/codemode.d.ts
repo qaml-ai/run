@@ -93,6 +93,7 @@ export interface CodemodeResponse extends Pick<Response, "ok" | "status" | "stat
 export declare namespace fs {
   type Content = string | Uint8Array | ArrayBuffer;
   function writeFile(path: string, content: Content): Promise<import("../camelfs.ts").CamelFsWriteResponse>;
+  /** For a missing repo file, check the parent with await fs.readdir("uploads/web") or await fs.readdir("") for the root. */
   function readFile(path: string): Promise<string>;
   /** Immediate children, including live bash scratch files under /tmp. */
   function readdir(path: string): Promise<Pick<import("../camelfs.ts").CamelFsLsEntry, "path" | "type" | "size">[]>;

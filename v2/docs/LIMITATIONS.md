@@ -51,3 +51,4 @@ ledger remains in `docs/design/camel-fs-v0-limitations.md`.
 | V2-L47 | 2026-12-14 | A history fork cannot test a changed decision without running the agent's tools again. | Seed stateless inference at complete recorded rounds and match tool results in isolation (V2-L47 in `evals/replay.ts`). |
 | V2-L48 | 2026-12-15 | Pi rebuilt bash timeout errors from an omitted argument and reported `undefined seconds`. | Give Pi the same duration CamelFS sends to the VM. |
 | V2-L49 | 2026-12-15 | Parallel codemode file writes can race on a lineage still running the pre-#1954 ref CAS during deferred updates. | Serialize workspace writes per agent and ref. Reject overlapping writes to the same path. |
+| V2-L50 | 2026-12-15 | A missing repository path showed agents a resolved commit hash without a recovery step. | Suggest listing the parent at the same revision. Keep the 404 and avoid listing files on the reader's behalf. |

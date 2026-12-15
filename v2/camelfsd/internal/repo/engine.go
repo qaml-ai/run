@@ -801,7 +801,11 @@ func (e *Engine) Read(ctx context.Context, lineage string, p ReadParams) (*ReadR
 	}
 	ent, ok := treeMap[normPath]
 	if !ok {
-		return nil, apperr.NotFoundf("path %q not found at %q", normPath, commitHash)
+		folder := `repository root ("")`
+		if parent := path.Dir(normPath); parent != "." {
+			folder = fmt.Sprintf("parent folder %q", parent)
+		}
+		return nil, apperr.NotFoundf("path %q not found. List the %s at the same revision to check the exact name.", normPath, folder)
 	}
 	data, err := e.GetBlob(ctx, ent.Hash)
 	if err != nil {

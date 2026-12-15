@@ -803,6 +803,27 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
     assert.ok(message.includes("403|40000|true|true|true|false|42000"), message.slice(0, 1000));
   });
 
+  it("guides native and codemode reads to the missing path's parent without exposing a commit", async () => {
+    const repo = await camel.repos.create({ name: "missing-path" });
+    const agent = await putAgent("missing-path", {
+      model: "anthropic/claude-haiku-5-5", repoId: repo.repoId, builtins: ["files", "codemode"],
+    });
+    const before = modelBodies.length;
+    scriptedReplies.push(
+      [{ type: "tool_use", name: "read", input: { path: "NOTES.md" } }],
+      [{ type: "tool_use", name: "codemode", input: { code: 'return await fs.readFile("uploads/web/photo.jpg");' } }],
+      [{ type: "text", text: "Done" }],
+    );
+    assert.equal((await agent.run("Read two missing files")).status, "completed");
+    const native = JSON.stringify(modelBodies[before + 1]!.messages?.at(-1));
+    const script = JSON.stringify(modelBodies[before + 2]!.messages?.at(-1));
+    assert.match(native, /NOTES\.md.*not found.*List the repository root/);
+    assert.match(script, /uploads\/web\/photo\.jpg.*not found.*List the parent folder .*uploads\/web/);
+    assert.ok(systemTextOf(modelBodies[before]!).includes("await fs.readdir(parent)"));
+    assert.doesNotMatch(native + script, /not found at|[a-f0-9]{40}/);
+    await assert.rejects(camel.repos.read(repo.repoId, { path: "NOTES.md" }), { status: 404, code: "not_found" });
+  });
+
   it("downloads bytes through the sandbox DO and commits both write forms to camelFS", async () => {
     const agent = await putAgent("fetch-bytes", {
       model: "anthropic/claude-haiku-5-5", builtins: ["codemode", "files", "web_fetch"],
