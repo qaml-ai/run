@@ -1547,6 +1547,9 @@ Supply `id` for paths containing `:id`. For **Go live**, **Apply** and **Undo**,
 Confirm the candidate fields, agent and affected actors with the user and send the returned
 `confirmation` as `confirm`. A missing or stale confirmation returns 409. Legacy `start` and
 `promote` aliases require the same confirmation. The `lifecycle` label supplements the stored `state`.
+During an update a tested draft may temporarily show `Draft`. Its `evalRunId` still links to the test.
+If the agent cannot provide a preview yet, the detail omits `confirmation` and `canUndo`.
+Read the detail again after the update before making a live change.
 
 | REST | MCP action | Result |
 | --- | --- | --- |

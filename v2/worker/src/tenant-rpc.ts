@@ -19,6 +19,13 @@ export async function callTenantRpcOrPending<T>(
   }
 }
 
+/** For optional reads only, after callTenantRpcOrPending has matched the missing method. */
+export function omitWhileUpdating(error: unknown): undefined {
+  const api = extractApiError(error);
+  if (api?.status === 503 && (api.code === "do_update_pending" || api.code === "updating")) return undefined;
+  throw error;
+}
+
 /** Workerd names the absent method when a deferred object is still on an older release. */
 export function isMissingRpcMethod(error: unknown, method?: string): boolean {
   const api = extractApiError(error);

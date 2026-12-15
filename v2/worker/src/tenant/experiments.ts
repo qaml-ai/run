@@ -3,7 +3,7 @@ import { randomId } from "../crypto.ts";
 import { computeConfigHash } from "../lib/config-hash.ts";
 import type { ConfigOverrides } from "../lib/config-overrides.ts";
 import { apiError } from "../lib/error-codes.ts";
-import { callTenantRpcOrPending } from "../tenant-rpc.ts";
+import { callTenantRpcOrPending, omitWhileUpdating } from "../tenant-rpc.ts";
 import { requireProfile } from "./accounts.ts";
 import type { Tenant } from "./context.ts";
 import { experimentResults } from "./experiment-results.ts";
@@ -66,8 +66,10 @@ export async function experiment(t: Tenant, changing: Set<string>, action: strin
   if (action === "get") {
     // Stop must stay available even when the target cannot be read.
     if (exp.state === "running" || exp.state === "discarded") return exp;
-    const { confirmation, canUndo } = await preview();
-    return { ...exp, confirmation, canUndo: exp.state === "promoted" && canUndo };
+    // V2-L72: only GET can omit the preview. Live changes below still require a current review.
+    const review = await preview().catch(omitWhileUpdating);
+    if (!review) return exp;
+    return { ...exp, confirmation: review.confirmation, canUndo: exp.state === "promoted" && review.canUndo };
   }
 
   const state = action === "go_live" && exp.state === "draft" ? "running"

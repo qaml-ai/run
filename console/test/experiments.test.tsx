@@ -14,7 +14,7 @@ const draft = { agentKey: "support", candidate: { instructions: "Be brief." }, c
 const base = "/console/v2/experiments";
 const item = base + "/exp_1";
 
-function serve(state = "") {
+function serve(state = "", updating = false) {
   const writes: unknown[] = [];
   const rate = { rate: 0.5, low: 0.095, high: 0.905 };
   const arm = { runs: 2, completed: 1, failed: 1, goalHits: 1, costUsd: 0.21, p50Ms: 550, p90Ms: 850,
@@ -22,7 +22,7 @@ function serve(state = "") {
   vi.stubGlobal("fetch", vi.fn(async (path: string, init: RequestInit) => {
     const lifecycle = state === "running" ? "Live" : state === "promoted" ? "Applied" : state === "stopped" ? "Tested" : "Draft";
     const experiment = () => ({ id: "exp_1", createdAt: 1, state, ...draft, lifecycle,
-      confirmation: "review-" + state, canUndo: state === "promoted" });
+      ...(!updating && { confirmation: "review-" + state, canUndo: state === "promoted" }) });
     if (init.method === "GET") {
       if (path === base) return json({ experiments: state ? [experiment()] : [] });
       if (path === item) return json(experiment());
@@ -81,6 +81,16 @@ it("saves without sending traffic, compares rates, stops and only applies or und
   await confirm("Undo", /Restore the previous settings/);
   await screen.findByText(/Tested · stopped/);
   expect(writes.at(-1)).toEqual([item + "/undo", { confirm: "review-promoted" }]);
+});
+
+it("keeps results visible while the agent cannot confirm undo availability", async () => {
+  serve("promoted", true);
+  render(<ExperimentsPage />);
+  fireEvent.click(await screen.findByRole("link", { name: "support" }));
+  await screen.findByText(/camelRun is updating/);
+  await screen.findByText("Not significant yet");
+  expect(screen.queryByRole("button", { name: "Undo" })).toBeNull();
+  expect(screen.queryByText(/no matching previous configuration/)).toBeNull();
 });
 
 it("opens an existing draft and discards it without starting", async () => {
