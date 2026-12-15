@@ -3,6 +3,7 @@ import { WorkBreakdown } from "./work-breakdown";
 import { useState } from "react";
 import { ListChecks } from "lucide-react";
 import { ConfirmButton, EmptyState, ErrorAlert, PageHeader, TabIntro } from "@/components/common";
+import { TestDialog } from "@/components/eval-actions";
 import { ReplayTurnPicker, type ReplayPoint } from "@/components/replay";
 import { useSheetGuard } from "@/components/sheet-guard";
 import { Button } from "@/components/ui/button";
@@ -36,6 +37,7 @@ interface Coverage {
 }
 interface Summary {
   id: string;
+  lifecycle: "Draft" | "Tested";
   direction: "prevent" | "preserve";
   target: Target;
   reason: string;
@@ -45,6 +47,7 @@ interface Summary {
   summary: string;
   defaultSlug: string;
 }
+type SavedSet = { slug: string; version: number };
 interface Draft extends Summary {
   state: "draft" | "accepted" | "dismissed";
   case: {
@@ -107,16 +110,17 @@ export function SuggestedEvals(target: Target) {
 }
 
 async function accept({ id, revision }: Summary, destination?: { slug: string; expectedVersion: number }) {
-  const { accepted } = await api<{ accepted: { slug: string; version: number } }>(`/v2/evals/suggestions/${encodeURIComponent(id)}/accept`, {
+  const { accepted } = await api<{ accepted: SavedSet }>(`/v2/evals/suggestions/${encodeURIComponent(id)}/accept`, {
     method: "POST", body: { revision, ...destination },
   });
-  return `Added the case to ${accepted.slug} v${accepted.version}.`;
+  return accepted;
 }
 
 function Inbox({ agent, definitionSlug, improve }: Target & { improve: boolean }) {
   const target: Target = agent ? { agent } : definitionSlug ? { definitionSlug } : {};
   const [goal, setGoal] = useState("");
-  const [notice, setNotice] = useState<string>();
+  const [notice, setNotice] = useState<string | SavedSet>();
+  const [testing, setTesting] = useState<SavedSet>();
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState(false);
   const [draft, setDraft] = useState<Draft | Improvement>();
@@ -129,7 +133,7 @@ function Inbox({ agent, definitionSlug, improve }: Target & { improve: boolean }
   const items = list.data?.improvements ?? list.data?.suggestions ?? [];
   const next = list.data?.nextCursor;
 
-  function refresh(message: string) {
+  function refresh(message: string | SavedSet) {
     setNotice(message);
     setDraft(undefined);
     if (pages.length) setPages([]);
@@ -187,14 +191,20 @@ function Inbox({ agent, definitionSlug, improve }: Target & { improve: boolean }
           choose Suggested evals from a <Link to="definitions" className="underline underline-offset-4">definition’s menu</Link>{improve && ", then select Improve"}.
         </TabIntro>
       )}
-      {notice && <p role="status" className="bg-card mb-4 border px-3.5 py-2.5 text-[13px]/5">{notice}</p>}
+      {notice && <div role="status" className="bg-card mb-4 flex flex-wrap items-center gap-3 border px-3.5 py-2.5 text-[13px]/5">
+        {typeof notice === "string" ? notice : <>
+          <span>Added the case to {notice.slug} v{notice.version}.</span>
+          <Button size="sm" onClick={() => setTesting(notice)}>Test</Button>
+        </>}
+      </div>}
+      {testing && <TestDialog set={testing} close={() => setTesting(undefined)} />}
       <ErrorAlert error={error ?? list.error} />
       {list.loading ? <Skeleton className="h-36 w-full" /> : list.data && (
         items.length ? (
           <TableFrame>
             <Table>
               <TableHeader>
-                <TableRow><TableHead>{improve ? "Proposed change" : "Draft case"}</TableHead><TableHead numeric>{improve ? "Status" : "Runs"}</TableHead><TableHead><span className="sr-only">Review</span></TableHead></TableRow>
+                <TableRow><TableHead>{improve ? "Proposed change" : "Suggested case"}</TableHead><TableHead>State</TableHead><TableHead><span className="sr-only">Review</span></TableHead></TableRow>
               </TableHeader>
               <TableBody>
                 {items.map(item => (
@@ -212,7 +222,10 @@ function Inbox({ agent, definitionSlug, improve }: Target & { improve: boolean }
                         </span>
                       </>}
                     </TableCell>
-                    <TableCell numeric>{"kind" in item ? (item.state === "applied" ? "Applied" : item.evalRunId ? "View test" : "Draft") : item.sampleSize}</TableCell>
+                    <TableCell>
+                      {item.lifecycle}
+                      {"sampleSize" in item && <TableMeta>{plural(item.sampleSize, "run")}</TableMeta>}
+                    </TableCell>
                     <TableCell>
                       {"kind" in item
                         ? <Button size="sm" variant="outline" disabled={busy} aria-label={`Review ${item.reason}`}>Review</Button>
@@ -253,7 +266,7 @@ function Review({ draft, onClose, onSaved, onDone }: {
   draft: Draft;
   onClose: () => void;
   onSaved: (draft: Draft) => void;
-  onDone: (message: string) => void;
+  onDone: (message: string | SavedSet) => void;
 }) {
   const sets = useApi<{ sets: { slug: string; version: number; caseCount: number }[] }>("/v2/evals/sets");
   const { source } = draft.case;
@@ -306,7 +319,7 @@ function Review({ draft, onClose, onSaved, onDone }: {
       <SheetContent>
         {guard.prompt}
         <SheetHeader>
-          <SheetTitle>{direction(draft)} · {plural(draft.sampleSize, "run")}</SheetTitle>
+          <SheetTitle>{draft.lifecycle} · {direction(draft)} · {plural(draft.sampleSize, "run")}</SheetTitle>
           <SheetDescription className="break-words">{draft.reason}</SheetDescription>
         </SheetHeader>
         <SheetBody>
@@ -369,17 +382,18 @@ function Review({ draft, onClose, onSaved, onDone }: {
                 <Label htmlFor="eval-new-set" optional>New set name</Label>
                 <Input id="eval-new-set" aria-label="New set name" placeholder={`Default · ${draft.defaultSlug}`} value={slug} disabled={busy} onChange={event => setSlug(event.target.value)} />
               </>}
-              <p className="text-muted-foreground">Accepting saves a new version and keeps existing cases. It doesn’t run the eval.</p>
+              <p className="text-muted-foreground">Accept adds the case to a new version and keeps existing cases. Test runs the entire set separately.</p>
             </div>
           )}
         </SheetBody>
         <ErrorAlert error={error ?? sets.error} className="mx-5 w-auto" />
-        {saved && !dirty && <p role="status" className="px-5 pb-3">Draft saved.</p>}
+        {dirty ? <p className="px-5 pb-3">Save updates this draft only.</p> :
+          saved && <p role="status" className="px-5 pb-3">Draft saved.</p>}
         <SheetFooter>
           <Button variant="outline" disabled={busy} onClick={() => guard.confirm(onClose)}>Cancel</Button>
           {!busy && !dirty && <ConfirmButton size="default" label="Dismiss" title="Dismiss this draft?" description="It won’t appear again when you scan." confirm="Dismiss draft" onConfirm={() => update("dismiss")} />}
           {dirty
-            ? <Button disabled={busy} onClick={() => void update("save")}>Save draft</Button>
+            ? <Button disabled={busy} onClick={() => void update("save")}>Save</Button>
             : <Button disabled={busy} onClick={() => void update("accept")}>Accept case</Button>}
         </SheetFooter>
       </SheetContent>

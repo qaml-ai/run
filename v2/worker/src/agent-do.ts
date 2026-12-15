@@ -158,9 +158,17 @@ export class AgentDO extends DurableObject<Env> {
   private runIdleCompactionJob(payload: unknown): Promise<void> { return maintenance.runIdleCompactionJob(agent(this), payload); }
   private runPeriodicTasks(): Promise<void> { return maintenance.runPeriodicTasks(agent(this)); }
   private hasExperiments = false;
-  enableExperiment(tenantId: string, key: string, patch: import("./lib/config-overrides.ts").ConfigOverrides, promote: boolean) {
-    return lifecycle.enableExperiment(agent(this), tenantId, key, patch, promote);
+  async canUndoApply(id: string) {
+    const { hasUndo } = await import("./agent/config-undo.ts");
+    return hasUndo(this.ctx.storage.sql, id);
   }
+  async reviewExperiment(tenantId: string, key: string, id?: string) {
+    return lifecycle.reviewExperiment(agent(this), tenantId, key, id);
+  }
+  confirmExperiment(tenantId: string, key: string, patch: import("./lib/config-overrides.ts").ConfigOverrides, promote: boolean, id: string, base: lifecycle.Revision) {
+    return lifecycle.confirmExperiment(agent(this), tenantId, key, patch, promote, id, base);
+  }
+  undoApply(tenantId: string, id: string) { return lifecycle.undoApply(agent(this), tenantId, id); }
   initAgent(incoming: lifecycle.InitAgentIncoming, initialRun?: { input: StartRunInput; hints?: StartRunHints }): ReturnType<typeof lifecycle.initAgent> { return lifecycle.initAgent(agent(this), incoming, initialRun); }
   updateModelIfIdle(concreteModel: string, expectedModel: string, keyScope?: string | null, followsDefault?: boolean): Promise<{ model: string; keyScope?: string | null; changed: boolean }> { return lifecycle.updateModelIfIdle(agent(this), concreteModel, expectedModel, keyScope, followsDefault); }
   updateSpendLimitIfIdle(scope: { tenantId: string; agentId: string }, spendLimitUsd: number, expectedSpendLimitUsd: number) { return lifecycle.updateSpendLimitIfIdle(agent(this), scope, spendLimitUsd, expectedSpendLimitUsd); }
@@ -263,22 +271,26 @@ export class AgentDO extends DurableObject<Env> {
   deleteSwarm(tenantId: string): ReturnType<typeof swarmBatch.deleteSwarm> { return swarmBatch.deleteSwarm(agent(this), tenantId); }
   // Evals (evals/store.ts), on the tenant's `evals:<tenantId>` instance.
   async evalSamples(tenantId: string, ids: string[]) { return readSamples(agent(this), tenantId, ids); }
-  async applyImprovement(tenantId: string, base: improvements.Base, patch: improvements.Patch) {
+  async confirmImprovement(tenantId: string, base: improvements.Base, patch: improvements.Patch, id: string) {
     const t = agent(this);
     t.ensureSql();
     const cfg = t.requireConfig();
-    await lifecycle.initAgent(t, { id: cfg.id, tenantId, key: cfg.key, ...patch }, undefined, base);
+    await lifecycle.initAgent(t, { id: cfg.id, tenantId, key: cfg.key, ...patch }, undefined, { id, base, patch });
   }
   async evalObservations(target: improvements.Improvement["target"], goal?: string) { return suggestions.observations(agent(this), target, goal); }
   async saveImprovements(items: improvements.Improvement[]) { return improvements.saveImprovements(agent(this), items); }
   async listImprovements(target?: improvements.Improvement["target"], cursor?: string) { return improvements.listImprovements(agent(this), target, cursor); }
   async getImprovement(id: string, revision?: number) { return improvements.readImprovement(agent(this), id, revision); }
   async improvementResult(id: string, runId: string) { return improvements.improvementResult(agent(this), id, runId); }
-  reviewImprovement(review: improvements.Review) { return improvements.reviewImprovement(agent(this), review); }
+  confirmReview(review: improvements.Review) { return improvements.reviewImprovement(agent(this), review); }
   async evalSaveDrafts(drafts: Parameters<typeof suggestions.saveDrafts>[1]) { return suggestions.saveDrafts(agent(this), drafts); }
   async evalListDrafts(...args: [target?: Parameters<typeof suggestions.listDrafts>[1], cursor?: string]) { return suggestions.listDrafts(agent(this), ...args); }
   async evalGetDraft(id: string, writing: boolean) { return suggestions.getDraft(agent(this), id, writing); }
   async evalReviewDraft(id: string, decision: suggestions.Decision) { return suggestions.reviewDraft(agent(this), id, decision); }
+  async evalCompleted(ids: string[]) { return evalStore.completedRuns(agent(this), ids); }
+  async evalSaveSet(slug: string, input: Parameters<typeof evalStore.putEvalSet>[2], expectedVersion: number) {
+    return evalStore.putEvalSet(agent(this), slug, input, undefined, expectedVersion);
+  }
   async evalPutSet(slug: string, input: Parameters<typeof evalStore.putEvalSet>[2]) { return evalStore.putEvalSet(agent(this), slug, input); }
   evalGetSet(slug: string, version?: number): ReturnType<typeof evalStore.getEvalSet> { return evalStore.getEvalSet(agent(this), slug, version); }
   evalListSets(): ReturnType<typeof evalStore.listEvalSets> { return evalStore.listEvalSets(agent(this)); }

@@ -485,7 +485,7 @@ describe("Evals over Hosted MCP (/v2/mcp)", () => {
     ],
   };
 
-  it("lists all 9 eval tools with object schemas, annotations, instructions, and read_docs", async () => {
+  it("lists all 10 eval tools with object schemas, annotations, instructions, and read_docs", async () => {
     const init = await rpc("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "t", version: "1" } });
     assert.match(String(init.result?.instructions ?? ""), /eval_set_upsert.*eval_run_start/);
 
@@ -496,6 +496,7 @@ describe("Evals over Hosted MCP (/v2/mcp)", () => {
       "improvements",
       "eval_suggestions",
       "eval_set_upsert",
+      "eval_set_delete",
       "eval_set_get",
       "eval_run_start",
       "eval_run_get",
@@ -519,7 +520,7 @@ describe("Evals over Hosted MCP (/v2/mcp)", () => {
     assert.equal(byName.get("eval_suggestions")!.annotations?.readOnlyHint, false);
     const improvements = byName.get("improvements")!;
     assert.deepEqual(improvements.inputSchema.required, ["action"]);
-    assert.deepEqual(improvements.inputSchema.properties.action.enum, ["generate", "list", "get", "edit", "dismiss", "test", "apply"]);
+    assert.deepEqual(improvements.inputSchema.properties.action.enum, ["generate", "list", "get", "save", "edit", "dismiss", "test", "apply", "undo"]);
     assert.equal(improvements.annotations?.destructiveHint, true);
     assert.equal(improvements.annotations?.openWorldHint, true);
 
@@ -527,6 +528,7 @@ describe("Evals over Hosted MCP (/v2/mcp)", () => {
       assert.equal(byName.get(name)!.annotations?.readOnlyHint, true, `${name} readOnlyHint`);
       assert.equal(byName.get(name)!.annotations?.destructiveHint, false, `${name} destructiveHint`);
     }
+    assert.equal(byName.get("eval_set_delete")!.annotations?.destructiveHint, true);
     assert.equal(byName.get("eval_set_upsert")!.annotations?.destructiveHint, false);
     assert.equal(byName.get("eval_run_start")!.annotations?.destructiveHint, false);
     assert.equal(byName.get("eval_run_cancel")!.annotations?.destructiveHint, true);
@@ -538,6 +540,15 @@ describe("Evals over Hosted MCP (/v2/mcp)", () => {
     assert.match(docs.text, /eval_compare/);
     assert.match(docs.text, /eval_suggestions/);
     assert.match(docs.text, /improvements/);
+  });
+
+  it("Save checks the reviewed version and delete requires write access", async () => {
+    const input = { slug: "disposable", expectedVersion: 0, ...triageSet };
+    assert.equal((await call("eval_set_upsert", input)).json.lifecycle, "Draft");
+    assert.match((await call("eval_set_upsert", input)).text, /409/);
+    const ref = { slug: input.slug };
+    assert.equal((await call("eval_set_delete", ref)).json.deleted, true);
+    assert.match((await call("eval_set_get", ref)).text, /404/);
   });
 
   it("eval_set_upsert and eval_set_get: versions sets, lists sets, and validates slug/version", async () => {
@@ -674,7 +685,9 @@ describe("Evals over Hosted MCP (/v2/mcp)", () => {
     const slug = "reviewed-orders";
     const args = { id, slug, expectedVersion: 0 };
     assert.match((await call("eval_suggestions", { action: "accept", ...args, revision })).text, /409/);
-    const accepted = await suggest("accept", { ...args, revision: edited.revision });
+    const accepted = await suggest("save", { ...args, revision: edited.revision });
+    assert.equal(accepted.lifecycle, "Draft");
+    assert.deepEqual(await suggest("accept", { ...args, revision: edited.revision }), accepted);
     assert.deepEqual(accepted.accepted, { slug, version: 1, caseId: detail.case.id });
     assert.equal((await call("eval_set_get", { slug })).json.cases[0].input.prompt, "Confirm order 413.");
     const started = await call("eval_run_start", {
@@ -685,6 +698,9 @@ describe("Evals over Hosted MCP (/v2/mcp)", () => {
     const view = await call("eval_run_get", { id: started.json.id });
     assert.ok(!view.isError, view.text);
     const rest = await api("GET", "/v2/evals/runs/" + started.json.id);
+    assert.equal(view.json.lifecycle, "Tested");
+    assert.equal((await suggest("get", { id })).lifecycle, "Tested");
+    assert.equal((await call("eval_set_get", { slug })).json.lifecycle, "Tested");
     assert.deepEqual(view.json.results, rest.json.results);
     assert.deepEqual(view.json.summary, rest.json.summary);
     const [trial] = view.json.results;
@@ -712,6 +728,8 @@ describe("Evals over Hosted MCP (/v2/mcp)", () => {
     assert.equal(draft.summary, saved.summary);
     const receipt = await suggest("accept", { id: draft.id, revision: draft.revision });
     assert.deepEqual(receipt.accepted, { slug: draft.defaultSlug, version: 1, caseId: draft.id });
+    assert.equal(receipt.lifecycle, "Draft");
+    assert.equal(receipt.summary, draft.summary);
     const replay = await call("eval_run_start", {
       evalSet: draft.defaultSlug, variants: [{ name: "same", agent }], budget: { maxSpendUsd: 1 },
     });
@@ -720,6 +738,7 @@ describe("Evals over Hosted MCP (/v2/mcp)", () => {
     const result = await call("eval_run_get", { id: replay.json.id });
     assert.equal(result.json.results[0].status, "pass", result.text);
     assert.deepEqual(result.json.results[0].replay.calls, ["codemode"]);
+    assert.equal((await suggest("get", { id: draft.id })).lifecycle, "Tested");
   });
 
   it("tests an improvement without changing the agent until explicit apply", async () => {
@@ -748,7 +767,8 @@ describe("Evals over Hosted MCP (/v2/mcp)", () => {
     const detail = await improve("get", { id });
     assert.equal(detail.evidence[0].runId, failed.json.id);
     const patch = { instructions: detail.patch.instructions + " Check the order number." };
-    const edited = await improve("edit", { id, revision, patch });
+    const edited = await improve("save", { id, revision, patch });
+    assert.equal(edited.lifecycle, "Draft");
     assert.ok(edited.revision > revision);
     assert.match((await call("improvements", { action: "dismiss", id, revision })).text, /409/);
     const evalSet = "order-check";
@@ -771,9 +791,19 @@ describe("Evals over Hosted MCP (/v2/mcp)", () => {
     assert.deepEqual(plan.json.chunks[0].acceptance.caseIds, ["check"]);
     assert.ok(!plan.text.includes(patch.instructions));
     assert.equal((await api("GET", path)).json.instructions, instructions);
-    const applied = await improve("apply", { id, revision: review.revision, evalRunId: tested.evalRunId });
+    const apply = { id, revision: review.revision, evalRunId: tested.evalRunId };
+    assert.equal(review.lifecycle, "Tested");
+    assert.match((await call("improvements", { action: "apply", ...apply })).text, /409/);
+    const applied = await improve("apply", { ...apply, confirm: review.confirmation });
     assert.equal(applied.state, "applied");
     assert.equal((await api("GET", path)).json.instructions, patch.instructions);
+    assert.equal(applied.lifecycle, "Applied");
+    const undo = { ...apply, revision: applied.revision, confirm: applied.confirmation };
+    assert.match((await call("improvements", { action: "undo", ...undo, confirm: review.confirmation })).text, /409/);
+    const restored = await improve("undo", undo);
+    assert.equal(restored.lifecycle, "Tested");
+    assert.equal((await api("GET", path)).json.instructions, instructions);
+    assert.match((await call("improvements", { action: "undo", ...undo })).text, /409/);
   });
 
   it("never exposes code-grader env values and keeps them when round-tripped", async () => {
@@ -1007,6 +1037,7 @@ describe("Evals over Hosted MCP (/v2/mcp)", () => {
     for (const [name, args] of [
       ["improvements", { action: "list" }],
       ["eval_suggestions", { action: "generate", agent: "triage-bot" }],
+      ["eval_set_delete", { slug: "triage" }],
       ["eval_set_upsert", { slug: "denied", cases: [{ id: "a", input: { prompt: "x" }, graders: [{ type: "contains", value: "x" }] }] }],
       ["eval_run_start", { evalSet: "triage", budget: { maxSpendUsd: 1 }, variants: [{ name: "a", config: { model: "mock/echo" } }] }],
       ["replay_run", { agent: "triage-bot", runId: "run_any", turn: 1, budget: { maxSpendUsd: 1 } }],

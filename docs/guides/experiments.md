@@ -4,11 +4,11 @@ Use **Experiments** in the console to compare a keyed agent's current settings (
 with a patch (candidate). Both arms take real turns, can call real tools and incur normal charges.
 For an isolated comparison on fixed cases, use [offline evals](../../v2/docs/EVALS.md).
 
-## Start a split
+## Save and Test
 
 Choose **New experiment**, enter the agent key, set the candidate percentage and paste a JSON patch.
-Save the draft, review it, then choose **Start**. With Hosted MCP, call `experiments` with the same fields
-and `action: "create"`, then `{ "action": "start", "id": "<returned id>" }`.
+Choose **Save**. The **Draft** receives no traffic. On hosted MCP, call `experiments` with
+the same fields and `action: "save"`.
 
 The equivalent REST draft request is `POST /v2/experiments` with this body.
 
@@ -25,7 +25,19 @@ The patch replaces supplied fields. It accepts `instructions`, `model`, `thinkin
 Custom tools accept only `name`, `description` and `parameters`. Keep credentials out of patches.
 The control follows the current agent configuration. Avoid editing the agent while comparing arms.
 
-Call `POST /v2/experiments/:id/start`. Only one experiment can run on the agent at a time.
+To **Test**, choose a saved eval set and enter a budget. This runs control and candidate
+on separate workers. Tests are billed and prompt cases may call real tools. Traffic and stored
+settings stay unchanged. Use `POST /v2/experiments/:id/test` or MCP action `test` with
+`{"evalSet":"support","version":4,"budget":{"maxSpendUsd":1}}`. Follow the returned run ID
+in Evals. A completed run marks the draft **Tested**, even if some cases failed their checks.
+
+## Go live
+
+Review the agent, replacement fields and share of actors, then confirm **Go live**.
+Only one experiment can be **Live** on the agent. With REST, read `GET /v2/experiments/:id`
+and send the returned `confirmation` as `confirm` to `POST /v2/experiments/:id/go-live`.
+With MCP, use `get` then `go_live` with the same ID and confirmation. A stale review returns 409.
+
 Send a stable `actor` on each `POST /v2/agents/support/runs` with a tenant key, for example
 `{"actor":"session-42","prompt":"How do I change my plan?"}`. Use opaque identifiers.
 
@@ -51,7 +63,16 @@ Rates use finished runs and show 95% Wilson intervals. Empty samples have no rat
 are descriptive too. Repeated actors and shared history can correlate observations.
 Check the sample counts and goals before deciding.
 
-Choose **Stop** to return new runs to the agent's settings. **Promote** explicitly writes the patch to
-the current agent after stopping. It can overwrite later edits to those fields. **Discard** closes a
-draft or stopped experiment without changing the agent. Results stay readable. Nothing promotes automatically.
-See the [API reference](../../v2/docs/API_V2.md#live-experiments) for all actions.
+Choose **Stop** to end live assignment for new runs. Turns already submitted keep their arm.
+A stopped experiment shows **Tested**. Check the sample counts before deciding whether to use it.
+**Discard** closes a draft or stopped experiment and keeps results available.
+
+## Apply or Undo
+
+After Stop, **Apply** replaces the listed settings on this agent for all actors on future runs.
+The experiment now shows **Applied**. **Undo** restores the replaced settings and leaves the
+experiment stopped. Later edits invalidate Undo. Neither action reverses completed work or tool calls.
+
+Read the experiment again before each action and confirm the exact patch and audience.
+Send `confirm` as above with `POST /v2/experiments/:id/apply` or `POST /v2/experiments/:id/undo`
+(MCP actions `apply` and `undo`). See the [API reference](../../v2/docs/API_V2.md#live-experiments).

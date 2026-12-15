@@ -1,6 +1,7 @@
 // AgentDO init, model and spend-limit updates, fork seeding and state.
 // Moved verbatim from the AgentDO class: each function takes the instance as `t` (see ./context.ts).
 import { assertBrowserNetwork, candidateConfig } from "./experiments.ts";
+import { hasUndo, readUndo, saveUndo } from "./config-undo.ts";
 import type { ConfigOverrides } from "../lib/config-overrides.ts";
 import { extractAgentFeatureKeys } from "../tenant/shared.ts";
 import { computeConfigHash } from "../lib/config-hash.ts";
@@ -150,35 +151,60 @@ async function sealGitHubRepoTokens(t: Agent, merged: AgentConfig, existing: Age
 
 // ---- Native Durable Object RPC Methods ----
 
-export async function enableExperiment(t: Agent, tenantId: string, key: string, patch: ConfigOverrides, promote: boolean) {
+export type Revision = { configHash: string; updatedAt: number };
+type Change = { id: string; base: Revision; patch: ConfigOverrides; undo?: boolean };
+
+function checkRevision(cfg: AgentConfig, base: Revision) {
+  if (cfg.updatedAt !== base.updatedAt || computeConfigHash(cfg) !== base.configHash) {
+    throw new ApiError(409, "conflict", "Agent changed since review");
+  }
+}
+
+export function reviewExperiment(t: Agent, tenantId: string, key: string, id?: string) {
+  const cfg = t.requireConfig();
+  if (tenantId !== cfg.tenantId || key !== cfg.key) throw new ApiError(404, "agent_not_found", "Experiment target not found");
+  const canUndo = !!id && hasUndo(t.ctx.storage.sql, id);
+  return { configHash: computeConfigHash(cfg), updatedAt: cfg.updatedAt, canUndo };
+}
+
+export async function confirmExperiment(t: Agent, tenantId: string, key: string, patch: ConfigOverrides, promote: boolean, id: string, base: Revision) {
   t.ensureSql();
   assertNotDeleting(t);
   const cfg = t.requireConfig();
   if (tenantId !== cfg.tenantId || key !== cfg.key) throw new ApiError(404, "agent_not_found", "Experiment target not found");
-  candidateConfig(cfg, patch);
   if (promote) {
-    const saved = await initAgent(t, { id: cfg.id, key, tenantId, ...patch }, undefined, "existing");
+    const saved = await initAgent(t, { id: cfg.id, key, tenantId, ...patch }, undefined, { id, base, patch });
     return extractAgentFeatureKeys(saved.config);
   }
+  checkRevision(cfg, base);
+  candidateConfig(cfg, patch);
   // Only agents enrolled at least once need a TenantDO lookup on submission.
   t.ctx.storage.sql.exec("INSERT OR IGNORE INTO runtime_kv(k, v) VALUES ('experiments', '1')");
   t.hasExperiments = true;
 }
 
-export async function initAgent(t: Agent, incoming: InitAgentIncoming, initialRun?: { input: StartRunInput; hints?: StartRunHints }, expected?: "existing" | { configHash: string; updatedAt: number }): Promise<{ config: AgentConfig; created: boolean; previousHistoryStores?: AgentConfig["historyStores"]; run?: RunRecord }> {
+export async function undoApply(t: Agent, tenantId: string, id: string) {
+  t.ensureSql();
+  const cfg = t.requireConfig();
+  const patch = readUndo(t.ctx.storage.sql, id, cfg.updatedAt);
+  const base = { updatedAt: cfg.updatedAt, configHash: computeConfigHash(cfg) };
+  const { config } = await initAgent(t, { id: cfg.id, tenantId, key: cfg.key, ...patch }, undefined, { id, base, patch, undo: true });
+  return { updatedAt: config.updatedAt, features: extractAgentFeatureKeys(config) };
+}
+
+export async function initAgent(t: Agent, incoming: InitAgentIncoming, initialRun?: { input: StartRunInput; hints?: StartRunHints }, change?: Change): Promise<{ config: AgentConfig; created: boolean; previousHistoryStores?: AgentConfig["historyStores"]; run?: RunRecord }> {
   assertNotDeleting(t);
   t.ensureSql();
   // Headers are sealed before the config is read, so nothing awaits between the read and the write below.
   await sealStoredHeaders(t);
   incoming = await sealConfigHeaders(t.env, incoming.tenantId, incoming);
   const existing = t.readConfigOrNull();
-  if (expected === "existing" && (!existing || existing.id !== incoming.id || t.destroying)) {
-    throw new ApiError(404, "agent_not_found", "Experiment target no longer exists");
-  }
-  // Improvement patches cannot contain githubRepos. No await from this comparison to writeConfig.
-  if (expected && expected !== "existing" && (!existing || existing.tenantId !== incoming.tenantId || existing.updatedAt !== expected.updatedAt ||
-      computeConfigHash(existing) !== expected.configHash || incoming.githubRepos !== undefined)) {
-    throw new ApiError(409, "conflict", "Agent changed since suggestion");
+  // Reversible patches cannot contain githubRepos. No await from this comparison to writeConfig.
+  if (change) {
+    if (!existing || existing.id !== incoming.id || existing.tenantId !== incoming.tenantId || t.destroying || incoming.githubRepos !== undefined) {
+      throw new ApiError(409, "conflict", "Agent changed since review");
+    }
+    checkRevision(existing, change.base);
   }
   // GitHub repos are planned now (no await); their tokens are sealed once the whole config is valid, below.
   const repoPlan = incoming.githubRepos !== undefined ? planAgentGitHubRepos(incoming.githubRepos, existing?.githubRepos, existing?.egressSecrets) : null;
@@ -384,6 +410,12 @@ export async function initAgent(t: Agent, incoming: InitAgentIncoming, initialRu
     createdAt: existing?.createdAt ?? now,
     updatedAt: now,
   };
+  // Ordinary upserts interpret undefined as "keep". Undo can explicitly restore an absent field.
+  if (change?.undo) {
+    for (const [name, value] of Object.entries(change.patch)) {
+      if (value === undefined) delete merged[name as keyof ConfigOverrides];
+    }
+  }
   // An environment that installs packages under a limited network needs the package-manager hosts (as Claude
   // Managed Agents requires allow_package_managers): the build runs under the agent's network policy.
   assertEnvironmentNetwork(merged.sandbox, merged.network);
@@ -406,14 +438,15 @@ export async function initAgent(t: Agent, incoming: InitAgentIncoming, initialRu
   }
   const needsIndexSync = Boolean(existing && (incoming.model !== undefined || incoming.keyScope !== undefined));
   let written: AgentConfig;
-  if (needsIndexSync) {
+  if (needsIndexSync || change) {
     // Commit config and the durable retry job together so an eviction or transient TenantDO failure cannot leave
     // TenantDO.agents_index permanently stale behind AgentDO.config.
     try {
       written = t.ctx.storage.transactionSync(() => {
         t.writeConfig(merged);
         const saved = t.requireConfig();
-        t.alarmJobs.pushSync({
+        if (change && !change.undo) saveUndo(t.ctx.storage.sql, change.id, saved.updatedAt, existing!, change.patch);
+        if (needsIndexSync) t.alarmJobs.pushSync({
           id: INDEX_MODEL_SYNC_JOB,
           fn: INDEX_MODEL_SYNC_FN,
           time: Date.now() + INDEX_MODEL_SYNC_FALLBACK_MS,

@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { CodeBlock, ConfirmButton, ErrorAlert } from "@/components/common";
 import { Disclosure } from "@/components/disclosure";
+import { ConfirmChange } from "@/components/eval-actions";
 import { useSheetGuard } from "@/components/sheet-guard";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -12,11 +13,13 @@ import { Textarea } from "@/components/ui/textarea";
 import { waitingForUpdate } from "@/lib/updating";
 import { api, ApiError, pollWhileVisible, useApi } from "@/lib/api";
 import { formatDuration, formatUsd, plural } from "@/lib/format";
+import { CreateExperiment } from "./experiments";
 
 export interface ChangeSummary {
   id: string;
   revision: number;
   state: "draft" | "dismissed" | "applied";
+  lifecycle: "Draft" | "Tested" | "Applied";
   target: { agent?: string; definitionSlug?: string };
   configHash: string;
   kind: "instructions" | "tools" | "skills" | "model";
@@ -37,6 +40,8 @@ interface Result {
 }
 
 export interface Improvement extends ChangeSummary {
+  confirmation?: string;
+  canUndo?: boolean;
   patch: Record<string, unknown>;
   benefit: string;
   risk: string;
@@ -68,6 +73,7 @@ function SourceCase({ id }: { id: string }) {
 
 function Comparison({ change }: { change: Improvement }) {
   const { result, evalRunId, id } = change;
+  const [creating, setCreating] = useState(false);
   if (!evalRunId) return null;
   return (
     <section className="grid min-w-0 gap-2 break-words border-t pt-4">
@@ -84,9 +90,11 @@ function Comparison({ change }: { change: Improvement }) {
       ))}
       {result?.ranking?.some(row => row.verdict === "inconclusive") &&
         <p>Small samples, mixed results or incomplete data can leave a comparison inconclusive.</p>}
-      {result?.experimentDraft != null && (
+      {result?.experimentDraft != null && change.lifecycle === "Tested" && (
         <Disclosure title="Live A/B draft" reveal>
-          <p>Copy the draft to plan an experiment. No traffic has been assigned.</p>
+          <p>Choose an agent key and Save this candidate as an experiment. Only Go live assigns traffic.</p>
+          <Button variant="outline" onClick={() => setCreating(true)}>New experiment</Button>
+          {creating && <CreateExperiment initialPatch={pretty(change.patch)} close={() => setCreating(false)} />}
           <CodeBlock code={pretty(result.experimentDraft)} language="json" />
         </Disclosure>
       )}
@@ -116,6 +124,8 @@ export function ImprovementSheet({ draft, candidates, onTest, onClose, onDone }:
   const { target, configHash, revision, result, evalRunId } = change;
   const id = encodeURIComponent(change.id);
   const subject = target.agent ? `agent ${target.agent}` : `definition ${target.definitionSlug}`;
+  const audience = target.agent ? "This affects future runs for all users of this agent."
+    : "This affects agents created from this definition. Existing agents keep their settings.";
   const alternatives = candidates.filter(c => c.id !== change.id && c.state === "draft" && c.configHash === configHash
     && c.target.agent === target.agent && c.target.definitionSlug === target.definitionSlug);
   const running = result?.status === "queued" || result?.status === "running";
@@ -151,7 +161,7 @@ export function ImprovementSheet({ draft, candidates, onTest, onClose, onDone }:
     return () => { controller.abort(); stop(); };
   }, [id, revision, evalRunId, running]);
 
-  async function update(action: "edit" | "dismiss" | "test" | "apply") {
+  async function update(action: "save" | "dismiss" | "test" | "apply" | "undo") {
     if (busy) return;
     setBusy(true);
     setError(undefined);
@@ -159,13 +169,15 @@ export function ImprovementSheet({ draft, candidates, onTest, onClose, onDone }:
       if (action === "dismiss") {
         await api(`/v2/improvements/${id}/dismiss`, { method: "POST", body: { revision } });
         onDone("Change dismissed.");
-      } else if (action === "apply") {
-        await api(`/v2/improvements/${id}/apply`, { method: "POST", body: { revision, evalRunId } });
-        onDone(`Applied the change to ${subject}.`);
-      } else if (action === "edit") {
+      } else if (action === "apply" || action === "undo") {
+        const updated = await api<Improvement>(action === "apply" ? `/v2/improvements/${id}/apply` : `/v2/improvements/${id}/undo`,
+          { method: "POST", body: { revision, evalRunId, confirm: change.confirmation } });
+        if (action === "apply") setChange(updated);
+        else onDone(`Restored the previous settings for ${subject}.`);
+      } else if (action === "save") {
         let parsed: unknown;
         try { parsed = JSON.parse(patch); } catch { throw new Error("Enter a valid JSON patch."); }
-        const saved = await api<Improvement>(`/v2/improvements/${id}/edit`, { method: "POST", body: { revision, patch: parsed } });
+        const saved = await api<Improvement>(`/v2/improvements/${id}/save`, { method: "POST", body: { revision, patch: parsed } });
         setChange(saved);
         setPatch(pretty(saved.patch));
       } else {
@@ -194,7 +206,7 @@ export function ImprovementSheet({ draft, candidates, onTest, onClose, onDone }:
       <SheetContent>
         {guard.prompt}
         <SheetHeader>
-          <SheetTitle className="break-words">{applied ? "Applied to" : "Improve"} {subject}</SheetTitle>
+          <SheetTitle className="break-words">{change.lifecycle} · {subject}</SheetTitle>
           <SheetDescription className="break-words">{change.reason}</SheetDescription>
         </SheetHeader>
         <SheetBody>
@@ -216,6 +228,7 @@ export function ImprovementSheet({ draft, candidates, onTest, onClose, onDone }:
               readOnly={applied} disabled={busy || running} onChange={e => setPatch(e.target.value)} />
             {!applied && <p className="text-muted-foreground">{hints[change.kind]} Saving requires a new test before applying.</p>}
           </div>
+          {applied && !change.canUndo && <p>There is no matching previous configuration to restore.</p>}
           {!dirty && <Comparison change={change} />}
           {!applied && !dirty && !running && (
             <form className="grid gap-3 border-t pt-4" onSubmit={e => { e.preventDefault(); void update("test"); }}>
@@ -257,9 +270,9 @@ export function ImprovementSheet({ draft, candidates, onTest, onClose, onDone }:
                   <Input id="improve-budget" type="number" step="any" required min={0} disabled={busy} value={budget} onChange={e => setBudget(e.target.value)} />
                 </div>
               </div>
-              <p className="text-muted-foreground">New calls are billed. Ordinary evals can invoke live tools and code graders. Cases tagged <code>protected</code> must not regress.</p>
+              <p className="text-muted-foreground">Test leaves agent settings and live traffic unchanged. New calls are billed. Ordinary evals can invoke live tools and code graders. Cases tagged <code>protected</code> must not regress.</p>
               <div className="flex flex-wrap gap-2">
-                <Button disabled={busy || !sets.data?.sets.length} type="submit">Run comparison</Button>
+                <Button disabled={busy || !sets.data?.sets.length} type="submit">Test</Button>
                 {configuring && <Button type="button" variant="outline" disabled={busy} onClick={clearSettings}>Reset test settings</Button>}
               </div>
             </form>
@@ -268,13 +281,18 @@ export function ImprovementSheet({ draft, candidates, onTest, onClose, onDone }:
         <ErrorAlert error={error ?? sets.error} className="mx-5 w-auto" />
         <SheetFooter>
           <Button variant="outline" disabled={busy} onClick={() => guard.confirm(onClose)}>Close</Button>
-          {dirty ? <Button disabled={busy} onClick={() => void update("edit")}>Save change</Button>
+          {applied && !busy && change.canUndo && change.confirmation &&
+            <ConfirmChange action="Undo" subject={subject} patch={change.patch} onConfirm={() => update("undo")}>
+              Restore the settings from before these changes. {audience}
+            </ConfirmChange>}
+          {dirty ? <Button disabled={busy} onClick={() => void update("save")}>Save</Button>
             : !applied && !busy && !running && !configuring && <>
               <ConfirmButton size="default" label="Dismiss" title="Dismiss this change?" description="Scanning again won’t reopen it."
                 confirm="Dismiss change" onConfirm={() => update("dismiss")} />
-              {result?.canApply && evalRunId && <ConfirmButton size="default" label="Apply" title={`Apply to ${subject}?`}
-                description={`Write revision ${revision} tested in ${evalRunId} (${verdict}). This updates only this ${target.agent ? "agent" : "definition"}. No experiment starts.`}
-                confirm="Apply change" onConfirm={() => update("apply")} />}
+              {result?.canApply && evalRunId && change.confirmation &&
+                <ConfirmChange action="Apply" subject={subject} patch={change.patch} onConfirm={() => update("apply")}>
+                  Replace the stored {change.kind} with revision {revision} tested in {evalRunId} ({verdict}). {audience} No experiment starts.
+                </ConfirmChange>}
             </>}
         </SheetFooter>
       </SheetContent>

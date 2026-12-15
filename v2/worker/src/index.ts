@@ -1501,21 +1501,24 @@ export async function upsertKeyedAgent(
 }
 
 app.post("/v2/experiments", tenantRoute("agent:admin", async (c, a) =>
-  c.json(await experiment(c.env, a.tenantId, "create", undefined, await c.req.json().catch(() => null)), 201)));
+  c.json(await experiment(c.env, a, "save", undefined, await c.req.json().catch(() => null)), 201)));
 app.get("/v2/experiments", tenantRoute("agent:read", async (c, a) =>
-  c.json(await experiment(c.env, a.tenantId, "list"))));
+  c.json(await experiment(c.env, a, "list"))));
 app.get("/v2/experiments/:id", tenantRoute("agent:read", async (c, a) =>
-  c.json(await experiment(c.env, a.tenantId, "get", c.req.param("id")))));
+  c.json(await experiment(c.env, a, "get", c.req.param("id")))));
 app.get("/v2/experiments/:id/results", tenantRoute("agent:read", async (c, a) =>
-  c.json(await experiment(c.env, a.tenantId, "results", c.req.param("id")))));
-app.post("/v2/experiments/:id/start", tenantRoute("agent:admin", async (c, a) =>
-  c.json(await experiment(c.env, a.tenantId, "start", c.req.param("id")))));
-app.post("/v2/experiments/:id/stop", tenantRoute("agent:admin", async (c, a) =>
-  c.json(await experiment(c.env, a.tenantId, "stop", c.req.param("id")))));
-app.post("/v2/experiments/:id/promote", tenantRoute("agent:admin", async (c, a) =>
-  c.json(await experiment(c.env, a.tenantId, "promote", c.req.param("id")))));
-app.post("/v2/experiments/:id/discard", tenantRoute("agent:admin", async (c, a) =>
-  c.json(await experiment(c.env, a.tenantId, "discard", c.req.param("id")))));
+  c.json(await experiment(c.env, a, "results", c.req.param("id")))));
+const experimentAction = (action: string) => tenantRoute("agent:admin", async (c, a) =>
+  c.json(await experiment(c.env, a, action, c.req.param("id"), await c.req.json().catch(() => null)), action === "test" ? 202 : 200));
+const goLive = experimentAction("go_live"), applyExperiment = experimentAction("apply");
+app.post("/v2/experiments/:id/test", experimentAction("test"));
+app.post("/v2/experiments/:id/go-live", goLive);
+app.post("/v2/experiments/:id/start", goLive);
+app.post("/v2/experiments/:id/stop", experimentAction("stop"));
+app.post("/v2/experiments/:id/apply", applyExperiment);
+app.post("/v2/experiments/:id/promote", applyExperiment);
+app.post("/v2/experiments/:id/undo", experimentAction("undo"));
+app.post("/v2/experiments/:id/discard", experimentAction("discard"));
 
 registerObsUsersGoalsRoutes(app, (scope, opts, fn) => tenantRoute(scope, opts, fn));
 
@@ -3179,10 +3182,11 @@ onDeploymentEvent((env, e) => e.data.type === "deployment_run"
   : cmaDeploymentWebhook(env, e.tenantId, e.type as DeploymentLifecycleType, e.data.id, e.id));
 
 /** Registered Hono routes and whether each explicitly opted into repo-scoped tokens (for default-deny tests). */
-export function registeredAppRoutes(): Array<{ method: string; path: string; allowRepoToken: boolean }> {
+export function registeredAppRoutes(): Array<{ method: string; path: string; allowRepoToken: boolean; handler: unknown }> {
   return app.routes.map((r) => ({
     method: r.method,
     path: r.path,
+    handler: r.handler,
     allowRepoToken: repoTokenAllowedHandlers.has(r.handler),
   }));
 }

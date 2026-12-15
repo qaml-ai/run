@@ -110,7 +110,7 @@ export async function handleSuggestions(env: Env, auth: AuthContext, action: Act
     return store.evalReviewDraft(id, action === "edit" ? { action, revision, case: args.case } : { action, revision });
   };
   const result = await review();
-  return { ...result, ...preview(result), evidence: result.evidence.filter(r => runs.has(r.runId)) };
+  return { lifecycle: draft.lifecycle, ...result, ...preview(result), evidence: result.evidence.filter(r => runs.has(r.runId)) };
 }
 
 export async function suggestionTarget(env: Env, tenantId: string, args: Record<string, unknown>) {

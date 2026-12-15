@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { EmptyState, ErrorAlert, TabIntro } from "@/components/common";
+import { TestDialog } from "@/components/eval-actions";
+import { ConfirmButton, EmptyState, ErrorAlert, TabIntro } from "@/components/common";
 import { Disclosure } from "@/components/disclosure";
 import { failedTurn, TrialDetails } from "@/components/replay";
 import { useSheetGuard } from "@/components/sheet-guard";
@@ -28,26 +29,104 @@ function CaseSource({ source, failedAt }: { source: EvalCase["source"]; failedAt
 }
 
 export function EvalSets({ query }: { query: URLSearchParams }) {
-  const { data, error } = useApi<{ sets: EvalSetSummary[] }>("/v2/evals/sets");
+  const { data, error, reload } = useApi<{ sets: EvalSetSummary[] }>("/v2/evals/sets");
+  const [editing, setEditing] = useState<EvalSet | "new">();
   if (!data) return error ? <ErrorAlert error={error} /> : <Skeleton className="h-36" />;
-  if (!data.sets.length) return <EmptyState title="No eval sets">Accept a suggestion to create your first set.</EmptyState>;
-  const slug = query.get("set") || data.sets[0].slug;
+  const slug = query.get("set") || data.sets[0]?.slug;
+  const item = data.sets.find(s => s.slug === slug);
   const run = query.get("run");
+
+  async function refresh(target?: string) {
+    setEditing(undefined);
+    await reload();
+    navigate(`evals?set${target ? "=" + encodeURIComponent(target) : ""}`);
+  }
+
   return (
     <div className="grid gap-5 text-sm/5">
-      <Select value={slug} onValueChange={s => navigate(`evals?set=${encodeURIComponent(s)}`)}>
-        <SelectTrigger aria-label="Eval set" className="max-w-full"><SelectValue /></SelectTrigger>
-        <SelectContent>
-          {data.sets.map(set => <SelectItem key={set.slug} value={set.slug}>{set.slug} · v{set.version}</SelectItem>)}
-        </SelectContent>
-      </Select>
-      {run && /^evr_\w+$/.test(run) ? <Results key={run} id={run} /> :
-        data.sets.some(s => s.slug === slug) ? <SetDetail key={slug} slug={slug} /> : <ErrorAlert error="Eval set unavailable." />}
+      <div className="flex flex-wrap gap-2">
+        {!!data.sets.length && <Select value={slug} onValueChange={s => navigate(`evals?set=${encodeURIComponent(s)}`)}>
+          <SelectTrigger aria-label="Eval set" className="max-w-full"><SelectValue /></SelectTrigger>
+          <SelectContent>
+            {data.sets.map(set => <SelectItem key={set.slug} value={set.slug}>{set.slug} · v{set.version} · {set.lifecycle}</SelectItem>)}
+          </SelectContent>
+        </Select>}
+        <Button variant="outline" onClick={() => setEditing("new")}>New set</Button>
+      </div>
+      <ErrorAlert error={error} />
+      {run && /^evr_\w+$/.test(run) ? <Results key={run} id={run} refreshSets={reload} /> :
+        item ? <SetDetail key={item.slug + ":" + item.version} slug={item.slug} edit={setEditing} refresh={refresh} /> :
+        !data.sets.length ? <EmptyState title="No eval sets">Accept a suggestion or create a set here.</EmptyState> : <ErrorAlert error="Eval set unavailable." />}
+      {editing && <EditSet set={editing === "new" ? undefined : editing} close={() => setEditing(undefined)} saved={refresh} />}
     </div>
   );
 }
 
-function SetDetail({ slug }: { slug: string }) {
+function EditSet({ set, close, saved }: { set?: EvalSet; close: () => void; saved: (slug: string) => void }) {
+  const initial = JSON.stringify(set
+    ? { name: set.name, description: set.description, defaults: set.defaults, cases: set.cases }
+    : { cases: [{ id: "example", input: { prompt: "Say hello" }, graders: [{ type: "contains", value: "hello" }] }] }, null, 2);
+  const [slug, setSlug] = useState(set?.slug ?? "");
+  const [input, setInput] = useState(initial);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string>();
+  const guard = useSheetGuard(input !== initial || (!set && !!slug), close, "Your eval set has unsaved changes.", { busy });
+
+  async function save(event: FormEvent) {
+    event.preventDefault();
+    if (busy) return;
+    let body;
+    try { body = JSON.parse(input); } catch { return setError("Enter a valid JSON object."); }
+    setBusy(true);
+    try {
+      const result = await api<EvalSet>(`/v2/evals/sets/${encodeURIComponent(slug.trim())}`, {
+        method: "PUT", body: { ...body, expectedVersion: set?.version ?? 0 },
+      });
+      guard.release();
+      saved(result.slug);
+    } catch (e) {
+      setError((e as Error).message);
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Dialog open onOpenChange={guard.onOpenChange}>
+      <DialogContent mobile="sheet">
+        {guard.prompt}
+        <DialogHeader>
+          <DialogTitle>{set ? `Edit ${set.slug} v${set.version}` : "New eval set"}</DialogTitle>
+          <DialogDescription>Save writes the complete set. Test runs separately. Neither action changes agent settings.</DialogDescription>
+        </DialogHeader>
+        <form className="grid gap-3" onSubmit={save}>
+          {!set && <><Label htmlFor="set-slug">Set slug</Label>
+            <Input id="set-slug" required value={slug} disabled={busy} onChange={e => setSlug(e.target.value)} /></>}
+          <Label htmlFor="set-json">Set and cases (JSON)</Label>
+          <Textarea id="set-json" required className="max-h-[45vh] font-mono" spellCheck={false} value={input} disabled={busy} onChange={e => setInput(e.target.value)} />
+          <ErrorAlert error={error} />
+          <DialogFooter>
+            <Button type="button" variant="outline" disabled={busy} onClick={() => guard.confirm(close)}>Cancel</Button>
+            <Button disabled={busy || !slug.trim()}>Save</Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function SetDetail({ slug, edit, refresh }: { slug: string; edit: (set: EvalSet) => void; refresh: () => void }) {
+  const [failure, setFailure] = useState<string>();
+  const [deleting, setDeleting] = useState(false);
+  async function remove() {
+    setDeleting(true);
+    try {
+      await api(`/v2/evals/sets/${encodeURIComponent(slug)}`, { method: "DELETE" });
+      refresh();
+    } catch (e) {
+      setFailure((e as Error).message);
+      setDeleting(false);
+    }
+  }
   const { data: set, error } = useApi<EvalSet>(`/v2/evals/sets/${encodeURIComponent(slug)}`);
   const [starting, setStarting] = useState(false);
   const [pages, setPages] = useState<string[]>([]);
@@ -58,13 +137,19 @@ function SetDetail({ slug }: { slug: string }) {
   return (
     <>
       <section>
-        <TabIntro action={<Button onClick={() => setStarting(true)}>Run eval</Button>}>
-          {plural(set.cases.length, "case")} · Replays use recorded tool results. Prompt cases can call live tools.
+        <ErrorAlert error={failure} />
+        <TabIntro action={!deleting && <div className="flex flex-wrap gap-2">
+          <ConfirmButton size="default" label="Delete" title={`Delete ${set.slug}?`} confirm="Delete set"
+            description="Everyone on this account will lose access to the set. This can’t be undone." onConfirm={remove} />
+          <Button variant="outline" onClick={() => edit(set)}>Edit</Button>
+          <Button onClick={() => setStarting(true)}>Test</Button>
+        </div>}>
+          <strong>{set.lifecycle}</strong> · {plural(set.cases.length, "case")} · Replays use recorded tool results. Prompt cases can call live tools.
         </TabIntro>
         <TableFrame className="divide-y">
           {set.cases.map(c => (
             <div key={c.id} className="grid gap-1 break-words px-3 py-2">
-              <p className="font-medium">{c.id}</p>
+              <p className="font-medium">{c.id} · {set.lifecycle}</p>
               <p className="text-muted-foreground text-[13px]/5"><CaseSource source={c.source} /></p>
               <Disclosure title="Prompt and graders" meta={c.input.prompt}>
                 <p className="whitespace-pre-wrap">{c.input.prompt}</p>
@@ -81,7 +166,7 @@ function SetDetail({ slug }: { slug: string }) {
           runs.data.runs.length ? <TableFrame className="divide-y">
             {runs.data.runs.map(r => (
               <Link key={r.id} to={`evals?set=${encodeURIComponent(slug)}&run=${encodeURIComponent(r.id)}`} className="hover:bg-muted/50 block px-3 py-2 break-words">
-                <p className="font-medium">{r.label || r.id} · v{r.evalSetVersion} · {r.status.replaceAll("_", " ")}</p>
+                <p className="font-medium">{r.lifecycle} · {r.label || r.id} · v{r.evalSetVersion} · {r.status.replaceAll("_", " ")}</p>
                 <p className="text-muted-foreground text-[13px]/5">{formatDateTime(r.createdAt)} · {r.variants.map(v => v.name).join(", ")}
                   {!!r.summary.length && ` · ${r.summary.reduce((n, v) => n + (v.diverged ?? 0), 0)} diverged`}</p>
               </Link>
@@ -90,80 +175,12 @@ function SetDetail({ slug }: { slug: string }) {
         )}
         <Pager pages={pages} setPages={setPages} next={runs.data?.nextCursor} loading={runs.loading} />
       </section>
-      {starting && <StartEval set={set} close={() => setStarting(false)} />}
+      {starting && <TestDialog set={set} close={() => setStarting(false)} />}
     </>
   );
 }
 
-const baseline = '[{"name":"baseline","config":{}}]';
-
-function StartEval({ set, close }: { set: EvalSet; close: () => void }) {
-  const [variants, setVariants] = useState(baseline);
-  const [budget, setBudget] = useState("");
-  const [trials, setTrials] = useState("1");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | Error>();
-  const guard = useSheetGuard(!!budget || trials !== "1" || variants !== baseline, close, "Your eval hasn’t started.", { busy });
-
-  async function start(event: FormEvent) {
-    event.preventDefault();
-    if (busy) return;
-    let configs: unknown;
-    try { configs = JSON.parse(variants); } catch { /* Show the expected format below. */ }
-    if (!Array.isArray(configs) || !configs.length) return setError("Enter a JSON array of variants.");
-    if (!(Number(budget) > 0)) return setError("Enter a budget above zero.");
-    setBusy(true);
-    try {
-      const { id } = await api<EvalRunView>("/v2/evals/runs", {
-        method: "POST", manualRetry: true, body: { evalSet: set.slug, version: set.version, variants: configs, trials: Number(trials), budget: { maxSpendUsd: Number(budget) } },
-      });
-      guard.release();
-      navigate(`evals?set=${encodeURIComponent(set.slug)}&run=${encodeURIComponent(id)}`);
-    } catch (e) {
-      setError(e as Error);
-      setBusy(false);
-    }
-  }
-
-  return (
-    <Dialog open onOpenChange={guard.onOpenChange}>
-      <DialogContent mobile="sheet">
-        {guard.prompt}
-        <DialogHeader>
-          <DialogTitle className="break-words">Run {set.slug} v{set.version}</DialogTitle>
-          <DialogDescription>
-            Each variant sends the recorded conversation through the selected turn to its model.
-            Use providers approved for this data. Prompt cases can use live tools. New model calls and judges are billed.
-          </DialogDescription>
-        </DialogHeader>
-        <form onSubmit={start} className="grid gap-4">
-          <div className="grid gap-2">
-            <Label htmlFor="eval-variants">Variants (JSON)</Label>
-            <Textarea id="eval-variants" className="font-mono" value={variants} onChange={event => setVariants(event.target.value)} spellCheck={false} />
-            <p className="text-muted-foreground">Give each variant a name and either config or agent with overrides. The first is the baseline. Replays use the variant model and recorded settings. Set instructions, skills or tools explicitly to compare changes.</p>
-          </div>
-          <div className="grid grid-cols-2 gap-3">
-            <div className="grid gap-2">
-              <Label htmlFor="eval-trials">Trials per case</Label>
-              <Input id="eval-trials" type="number" required min={1} max={10} value={trials} onChange={event => setTrials(event.target.value)} />
-            </div>
-            <div className="grid gap-2">
-              <Label htmlFor="eval-budget">Total budget (USD)</Label>
-              <Input id="eval-budget" type="number" required min={0} step="any" value={budget} onChange={event => setBudget(event.target.value)} />
-            </div>
-          </div>
-          <ErrorAlert error={error} />
-          <DialogFooter>
-            <Button type="button" variant="outline" disabled={busy} onClick={() => guard.confirm(close)}>Cancel</Button>
-            <Button type="submit" disabled={busy}>{busy ? "Starting…" : "Start eval"}</Button>
-          </DialogFooter>
-        </form>
-      </DialogContent>
-    </Dialog>
-  );
-}
-
-function Results({ id }: { id: string }) {
+function Results({ id, refreshSets }: { id: string; refreshSets: () => Promise<void> }) {
   const [pages, setPages] = useState<string[]>([]);
   const query = new URLSearchParams();
   if (pages.length) query.set("resultsCursor", pages.at(-1)!);
@@ -172,12 +189,15 @@ function Results({ id }: { id: string }) {
   useEffect(() => {
     if (active) return pollWhileVisible(reload, 2_000);
   }, [active, reload]);
+  useEffect(() => {
+    if (data?.lifecycle === "Tested") void refreshSets();
+  }, [data?.lifecycle, refreshSets]);
   if (!data) return error ? <ErrorAlert error={error} /> : <Skeleton className="h-36" />;
 
   return (
     <section className="grid gap-3 break-words">
       <Link className="w-fit underline underline-offset-4" to={`evals?set=${encodeURIComponent(data.evalSet)}`}>Back to cases and runs</Link>
-      <h2 className="font-medium">{data.label || data.id} · {data.evalSet} v{data.evalSetVersion} · {data.status.replaceAll("_", " ")} · {formatUsdPrecise(data.spend.totalUsd)}</h2>
+      <h2 className="font-medium">{data.lifecycle} · {data.label || data.id} · {data.evalSet} v{data.evalSetVersion} · {data.status.replaceAll("_", " ")} · {formatUsdPrecise(data.spend.totalUsd)}</h2>
       {!active && data.results?.some(t => t.metrics?.costPending) &&
         <Button className="w-fit" variant="outline" size="sm" onClick={() => void reload()}>Costs pending · Refresh</Button>}
       <ErrorAlert error={error ?? data.error ?? undefined} />

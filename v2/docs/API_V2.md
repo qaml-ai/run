@@ -1543,17 +1543,22 @@ with `model_error` and is never executed. Stateless runs fail on the first empty
 
 [Compare two configurations on live runs](../../docs/guides/experiments.md). Tenant keys need
 `agent:read` for reads and `agent:admin` for writes. Hosted MCP exposes one `experiments` tool.
-Use the action below and supply `id` for paths containing `:id`.
+Supply `id` for paths containing `:id`. For **Go live**, **Apply** and **Undo**, read the detail first.
+Confirm the candidate fields, agent and affected actors with the user and send the returned
+`confirmation` as `confirm`. A missing or stale confirmation returns 409. Legacy `start` and
+`promote` aliases require the same confirmation. The `lifecycle` label supplements the stored `state`.
 
 | REST | MCP action | Result |
 | --- | --- | --- |
-| `POST /v2/experiments` | `create` | Draft (201). Supply `agentKey`, a nonempty `candidate` patch and `candidatePercent` (0–100). |
+| `POST /v2/experiments` | `save` | **Save** a draft (201). Supply `agentKey`, a nonempty `candidate` patch and `candidatePercent` (0–100). |
 | `GET /v2/experiments` | `list` | `{ experiments }` newest first, omitting patches. |
 | `GET /v2/experiments/:id` | `get` | Experiment including patch, ID, agent ID and key, split, creation time and state. |
-| `POST /v2/experiments/:id/start` | `start` | Draft becomes running. One running experiment per agent. |
+| `POST /v2/experiments/:id/test` | `test` | **Test** a draft offline (202) with `evalSet`, optional `version`, and `budget.maxSpendUsd`. Also requires `agent:read` and `agent:run`. |
+| `POST /v2/experiments/:id/go-live` | `go_live` | **Go live** with this split. One live experiment per agent. |
 | `GET /v2/experiments/:id/results` | `results` | `{ control, candidate, significance }` from finished runs in the tenant index. |
 | `POST /v2/experiments/:id/stop` | `stop` | Running becomes stopped. New runs use the stored agent configuration. |
-| `POST /v2/experiments/:id/promote` | `promote` | Write a stopped candidate to the target agent and mark promoted. |
+| `POST /v2/experiments/:id/apply` | `apply` | **Apply** the stopped candidate to the stored agent for all actors. |
+| `POST /v2/experiments/:id/undo` | `undo` | **Undo** the last Apply if unchanged. Traffic remains stopped. |
 | `POST /v2/experiments/:id/discard` | `discard` | Close a draft or stopped experiment without applying it. |
 
 Invalid transitions return 409. Assignment uses `actor` or the agent ID. Participating runs carry
@@ -1576,21 +1581,22 @@ require `agent:run`.
 | `POST /v2/improvements/generate` | [Suggest changes](EVALS.md#improve-an-agent-or-definition) for `agent` or `definitionSlug`. All improvement actions need `agent:read` and `agent:admin`. |
 | `GET /v2/improvements` | List changes with optional `agent`, `definitionSlug` and `cursor`. |
 | `GET /v2/improvements/:id` | Review evidence, override and any test result and experiment draft. |
-| `POST /v2/improvements/:id/edit` | Save a replacement `patch` at `revision`. Clears the test. |
+| `POST /v2/improvements/:id/save` | Save a replacement `patch` at `revision`. Clears the test. The `/edit` alias still works. |
 | `POST /v2/improvements/:id/dismiss` | Dismiss at `revision`. |
-| `POST /v2/improvements/:id/test` | Start an eval at `revision` with `evalSet`, `budget.maxSpendUsd` and optional `version`, `trials`, `others` (202). |
-| `POST /v2/improvements/:id/apply` | Write only the tested patch with `revision` and `evalRunId`. Drift returns 409. |
+| `POST /v2/improvements/:id/test` | Test at `revision` with `evalSet`, `budget.maxSpendUsd` and optional `version`, `trials`, `others` (202). |
+| `POST /v2/improvements/:id/apply` | Apply the tested patch with `revision`, `evalRunId` and `confirm` from the reviewed detail’s `confirmation`. Drift returns 409. |
+| `POST /v2/improvements/:id/undo` | Restore prior settings if `canUndo`. Supply the latest `revision`, `evalRunId` and `confirm`. |
 | `POST /v2/evals/suggestions` | Generate [drafts from recent runs](EVALS.md#suggested-evals-from-traffic) for `agent` or `definitionSlug` with optional `goal`. All suggestion writes require both read and run scopes. |
 | `GET /v2/evals/suggestions` | List drafts with replay and grader `summary`, `defaultSlug` and `revision`. Optional `agent`, `definitionSlug` or `cursor`. |
 | `GET /v2/evals/suggestions/:id` | Inspect summary, defaultSlug, evidence, case and revision. |
 | `PUT /v2/evals/suggestions/:id` | Save an edited `case` at `revision`, including changes to `source.turn` or `graders`. |
 | `POST /v2/evals/suggestions/:id/dismiss` | Dismiss at `revision`. |
-| `POST /v2/evals/suggestions/:id/accept` | Send `{revision}` to append to the source agent’s default set. Optional `slug` selects another set and `expectedVersion` pins the version (0 requires a new set). A stale review returns 409. |
-| `PUT /v2/evals/sets/:slug` | Store cases and optional grader defaults. Returns the set (`201` on create, `200` on update). Identical content keeps the version. |
+| `POST /v2/evals/suggestions/:id/accept` | Accept with `{revision}` to append to the source agent’s default set. Optional `slug` selects another set and `expectedVersion` pins the version (0 requires a new set). A stale review returns 409. The `/save` alias accepts the same fields. |
+| `PUT /v2/evals/sets/:slug` | Save cases and optional grader defaults. Optional `expectedVersion` rejects stale edits. Returns the set (`201` on create, `200` on update). Identical content keeps the version. |
 | `GET /v2/evals/sets` | List current set summaries. |
 | `GET /v2/evals/sets/:slug?version=N` | Read a set. Omit `version` for the latest. |
 | `DELETE /v2/evals/sets/:slug` | Delete the set. Past runs stay readable. |
-| `POST /v2/evals/runs` | Start an eval (`202`). Supply `evalSet`, `variants` and `budget.maxSpendUsd`. |
+| `POST /v2/evals/runs` | Test a set (`202`). Supply `evalSet`, `variants` and `budget.maxSpendUsd`. |
 | `GET /v2/evals/runs?evalSet=<slug>&limit=&cursor=` | List run history newest first, with `nextCursor`. |
 | `GET /v2/evals/runs/:id` | Read status, spend, variant summaries and trial results. Use `?results=false` to omit trial results. |
 | `GET /v2/evals/runs/:id/comparison` | Read baseline deltas, case disagreements and ungraded cases. Requires at least two variants. |

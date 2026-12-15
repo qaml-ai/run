@@ -88,21 +88,34 @@ test("improvements use accepted cases, test multiple candidates and apply only t
   assert.equal(detail.result.ranking.find((row: Json) => row.name === detail.id).verdict, "inconclusive");
   assert.deepEqual(detail.result.experimentDraft.candidate, change.patch);
   assert.deepEqual((await get(def)).config, original);
-  const apply = { revision: tested.revision, evalRunId: tested.evalRunId };
+  assert.equal(detail.lifecycle, "Tested");
+  assert.equal((await get(root + "?definitionSlug=orders")).improvements.find((v: Json) => v.id === detail.id).lifecycle, "Tested");
+  const apply = { revision: tested.revision, evalRunId: tested.evalRunId, confirm: detail.confirmation };
   await post(path + "/apply", { ...apply, evalRunId: "wrong" }, 409);
   const skillPath = root + "/" + skill.id;
-  const edited = await post(path + "/edit", { revision: tested.revision, patch: { instructions: "Check every field." } });
+  const edited = await post(path + "/save", { revision: tested.revision, patch: { instructions: "Check every field." } });
   assert.equal(edited.evalRunId, undefined);
+  assert.equal(edited.lifecycle, "Draft");
   await post(path + "/apply", { ...apply, revision: edited.revision }, 409);
   const skillReview = await get(skillPath);
   assert.equal(skillReview.evalRunId, tested.evalRunId);
-  const applied = await post(skillPath + "/apply", { ...apply, revision: skillReview.revision });
+  await post(skillPath + "/apply", { ...apply, revision: skillReview.revision }, 409);
+  assert.match(skillReview.confirmation, /new agents using definition orders/);
+  const applied = await post(skillPath + "/apply", { ...apply, revision: skillReview.revision, confirm: skillReview.confirmation });
   assert.equal(applied.state, "applied");
   assert.deepEqual((await get(def)).config, { ...original, skills: ["team/schema"] });
   assert.deepEqual((await get(agent)).skills, []);
   await post(path + "/test", { ...options, revision: edited.revision }, 409);
   await post(path + "/dismiss", { revision: edited.revision });
   await api("GET", path, undefined, 404);
+  const restored = await post(skillPath + "/undo", { ...apply, revision: applied.revision, confirm: applied.confirmation });
+  assert.deepEqual((await get(def)).config, original);
+  assert.equal(restored.lifecycle, "Tested");
+  const again = await post(skillPath + "/apply", { ...apply, revision: restored.revision, confirm: restored.confirmation });
+  await api("PUT", def, { ...original, instructions: "Keep this edit." });
+  assert.equal((await get(skillPath)).canUndo, false);
+  await post(skillPath + "/undo", { ...apply, revision: again.revision, confirm: again.confirmation }, 409);
+  assert.equal((await get(def)).config.instructions, "Keep this edit.");
 
   await post(root + "/generate", { agent: "desk" });
   const changes = (await get(root + "?agent=desk")).improvements;
@@ -113,7 +126,7 @@ test("improvements use accepted cases, test multiple candidates and apply only t
   const done = await finish(agentPath);
   assert.equal(done.result.canApply, true);
   await api("PUT", agent, { instructions: "Updated while testing." });
-  await post(agentPath + "/apply", { revision: done.revision, evalRunId: done.evalRunId }, 409);
+  await post(agentPath + "/apply", { revision: done.revision, evalRunId: done.evalRunId, confirm: done.confirmation }, 409);
   assert.equal((await get(agent)).instructions, "Updated while testing.");
 
   // Only the test stack's Luna deployment is available to replace this model.
