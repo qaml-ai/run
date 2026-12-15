@@ -10,7 +10,7 @@ export interface GuardedSqlOptions {
   tenantId: string | typeof ALL_TENANTS;
   defaultLimit?: number;
   maxLimit?: number;
-  oauthTotalsOnly?: boolean;
+  oauth?: boolean;
 }
 export interface GuardedSqlResult {
   sql: string;
@@ -25,9 +25,7 @@ function reject(message: string): never {
   throw apiError("sql_query_rejected", redactSecretPatterns(message.slice(0, SQL_MAX_QUERY_CHARS)));
 }
 function forbidden(): never {
-  throw apiError("forbidden", "OAuth sessions may only query ungrouped account spend totals. " +
-    "Omit restricted fields or use SELECT SUM(cost_usd) FROM runs. " +
-    "Filter spend only by UTC midnight bounds on one time column (>= start, < end).");
+  throw apiError("forbidden", "OAuth cannot read free-form diagnostics. Omit restricted fields or use SELECT * for permitted columns.");
 }
 
 const keyword = /^(select|distinct|from|as|where|group|by|having|order|asc|desc|nulls|first|last|limit|offset|inner|left|outer|right|full|cross|natural|join|on|with|true|false|null|case|when|then|else|end|exists|and|or|not|is|like|in|between)$/;
@@ -56,18 +54,16 @@ function tokenize(raw: string) {
   return ts;
 }
 
-// Bind expression nodes after FROM. Only outer SUM can grant cost access.
-type Mode = "" | "select" | "wrap" | "cost" | "agg" | "order";
-type Expr = ((mode?: Mode) => string) & { col?: string; ordinal?: number };
+// Bind expression nodes after FROM. Ordering may also refer to output aliases.
+type Expr = ((mode?: "order") => string) & { col?: string; ordinal?: number };
 type Columns = Map<string, boolean>; // true for OAuth-restricted columns
 type Scope = Map<string, Columns>;
-const child = (m?: Mode) => m === "agg" ? m : "";
 function seq(...parts: (string | Expr)[]): Expr {
-  return m => parts.map(p => typeof p === "string" ? p : p(child(m))).join(" ");
+  return () => parts.map(p => typeof p === "string" ? p : p()).join(" ");
 }
 
 export function guardAndRewriteSql(rawSql: string, opts: GuardedSqlOptions): GuardedSqlResult {
-  const ts = tokenize(rawSql), oauth = opts.oauthTotalsOnly === true;
+  const ts = tokenize(rawSql), oauth = opts.oauth === true;
   // Avoid reading run_indexed for terminal-only queries. The tokenizer
   // normalizes quoted identifiers and case before any column binding.
   const needsIndex = ts.some((t, i) => t === "user_id" || t === "goal_hits" || (t === "*" && ts[i - 1] !== "("));
@@ -106,8 +102,7 @@ export function guardAndRewriteSql(rawSql: string, opts: GuardedSqlOptions): Gua
     need("select");
     let sql = take("distinct") ? "SELECT DISTINCT " : "SELECT ";
     const scope = new Map<string, Columns>(), output: Columns = new Map();
-    let spend = false, width = 0;
-    let unsafeForSpend = false;
+    let width = 0;
 
     function unknownSource(a: string): never {
       reject(`Unknown source '${a}'. Use one of these table names or aliases: ${[...scope.keys()].join(", ")}.`);
@@ -150,11 +145,7 @@ export function guardAndRewriteSql(rawSql: string, opts: GuardedSqlOptions): Gua
         }
         if (!key && a) unknownSource(a);
         if (!key) unknownColumn(n, scope);
-        if (oauth && restricted) {
-          if (m !== "cost" || n !== "cost_usd" || depth) forbidden();
-          spend = true;
-        }
-        unsafeForSpend ||= m !== "agg" && m !== "cost";
+        if (oauth && restricted) forbidden();
         // Only generated wildcard labels contain dots, e.g. sub."runs.status".
         return expand(key + "." + (n.includes(".") ? `"${n}"` : n));
       };
@@ -166,7 +157,6 @@ export function guardAndRewriteSql(rawSql: string, opts: GuardedSqlOptions): Gua
     // range and bind it when the enclosing expression is rendered. Derived
     // tables and CTEs, unlike expression subqueries, never inherit scope.
     function nested(): Expr {
-      unsafeForSpend = true;
       const start = pos;
       for (let open = 1; open;) {
         const token = ts[pos++] ?? reject("Close the subquery with ')'.");
@@ -220,7 +210,7 @@ export function guardAndRewriteSql(rawSql: string, opts: GuardedSqlOptions): Gua
         if (!castTypes.includes(peek())) reject(`Cast to one of these types: ${castTypes.join(", ").toUpperCase()}.`);
         const type = ts[pos++];
         need(")");
-        return m => "CAST(" + arg(child(m)) + " AS " + type.toUpperCase() + ")";
+        return () => "CAST(" + arg() + " AS " + type.toUpperCase() + ")";
       }
       const agg = aggregates.includes(fn);
       hasAggregate ||= agg;
@@ -238,12 +228,7 @@ export function guardAndRewriteSql(rawSql: string, opts: GuardedSqlOptions): Gua
       if (fn === "date_trunc" && (args.length !== 2 || !/^'(year|quarter|month|week|day|hour|minute|second)'$/i.test(unit))) {
         reject("Use DATE_TRUNC('day', ts) with year, quarter, month, week, day, hour, minute or second.");
       }
-      return m => {
-        const sum = m === "select" || m === "wrap";
-        const mode = sum && fn === "sum" ? "cost" : agg ? "agg" : child(m);
-        return fn.toUpperCase() + "(" + (uniq ? "DISTINCT " : "") +
-          args.map((arg, i) => arg(!i && sum && /^(round|coalesce)$/.test(fn) ? "wrap" : mode)).join(", ") + ")";
-      };
+      return () => fn.toUpperCase() + "(" + (uniq ? "DISTINCT " : "") + args.map(arg => arg()).join(", ") + ")";
     }
 
     // Keep expression tokens separate when emitting unary signs and operators.
@@ -323,7 +308,7 @@ export function guardAndRewriteSql(rawSql: string, opts: GuardedSqlOptions): Gua
       }
       const value = expr(), as = alias();
       return () => {
-        const sql = value(depth ? "" : "select");
+        const sql = value();
         return emit(as || value.col || "", sql + (as ? " AS " + as : ""));
       };
     });
@@ -338,7 +323,6 @@ export function guardAndRewriteSql(rawSql: string, opts: GuardedSqlOptions): Gua
       const cte = ctes.get(name);
       let render = () => sub ? `(${sub.sql})` : cte!.name;
       let cols = sub ? sub.output : cte?.output;
-      if (cols) unsafeForSpend = true;
       if (!cols) {
         const spec = getSqlTableSpec(name) ??
           reject(`Unknown table '${name}'. Use one of: ${[...Object.keys(SQL_TABLE_SPECS), ...ctes.keys()].join(", ")}.`);
@@ -346,7 +330,7 @@ export function guardAndRewriteSql(rawSql: string, opts: GuardedSqlOptions): Gua
         cols = new Map(spec.columns.map(c => [c, spec.restricted.includes(c)]));
         render = () => tenantLeaf(spec, spec.columns.filter(c => {
           if (name === "runs" && !needsIndex && (c === "user_id" || c === "goal_hits")) return false;
-          return !oauth || !spec.restricted.includes(c) || (spend && c === "cost_usd");
+          return !oauth || !spec.restricted.includes(c);
         }), opts.tenantId);
       }
       scope.set(a, cols);
@@ -359,40 +343,12 @@ export function guardAndRewriteSql(rawSql: string, opts: GuardedSqlOptions): Gua
       take(left ? "outer" : "inner");
       need("join");
       joins += (left ? " LEFT JOIN " : " JOIN ") + source()() + " " + need("on") + " " + expr()();
-      unsafeForSpend = true;
     }
     if (/^(,|cross|right|full|natural)$/.test(peek())) reject("Combine tables with JOIN or LEFT JOIN and an ON condition.");
     sql += items.map(p => p()).join(", ") + " FROM " + from() + joins;
-    if (spend && (unsafeForSpend || ctes.size)) forbidden();
-    if (take("where")) {
-      sql += " WHERE ";
-      if (!spend) sql += expr()();
-      else {
-        // OAuth permits only an account time window. General WHERE
-        // expressions can isolate individual charges, even without GROUP BY.
-        const terms: string[] = [];
-        let timeColumn = "";
-        do {
-          const first = ident() || forbidden();
-          const qualified = take(".");
-          const name = qualified ? id() : first;
-          if (!/^(ts|started_at|ended_at)$/.test(name)) forbidden();
-          if (timeColumn && name !== timeColumn) forbidden();
-          timeColumn = name;
-          const ref = column(name, qualified ? first : "")();
-          const op = match(/^(>=|<)$/) || forbidden();
-          const value = match(/^'\d{4}-\d\d-\d\dT00:00:00(?:\.000)?Z'$/) || forbidden();
-          const instant = new Date(value.slice(1, -1)).toJSON();
-          if (instant?.slice(0, 10) !== value.slice(1, 11)) forbidden();
-          terms.push(ref + " " + op + " '" + instant + "'");
-        } while (take("and"));
-        if (peek() && !/^(limit|offset)$/.test(peek())) forbidden();
-        sql += terms.join(" AND ");
-      }
-    }
+    if (take("where")) sql += " WHERE " + expr()();
     for (const key of ["group", "having", "order"]) {
       if (!take(key)) continue;
-      if (spend) forbidden();
       sql += " " + key.toUpperCase() + " ";
       if (key === "having") sql += expr()("order");
       else sql += need("by") + " " + list(() => {

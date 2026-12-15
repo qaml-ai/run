@@ -437,6 +437,44 @@ describe("overview & usage v2", () => {
     expect(new URLSearchParams(location.search).get("days")).toBe("7");
   });
 
+  it("loads run and tool spend on demand for the selected UTC days and flags incomplete results", async () => {
+    history.replaceState(null, "", "/console/usage?days=7&tab=model");
+    const queries: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (path: string, init: RequestInit) => {
+      if (path.startsWith("/console/v2/usage?")) return json({ days: usageDays });
+      if (path.startsWith("/console/v2/admission-events/summary?")) return json({ totals: { events: 0 } });
+      if (path !== "/console/v2/analytics/sql" || init.method !== "POST") throw new Error(path);
+      const { sql } = JSON.parse(String(init.body));
+      queries.push(sql);
+      const tool = sql.includes("tool_name");
+      return json({
+        rows: [{ label: tool ? "web_search" : sql.includes("user_id") ? "usr_alice" : "support", spend: tool ? 0.003 : 1.25 }],
+        cut: tool,
+        coverage: { dataStartAt: "2026-09-01T00:00:00Z", costs: { pendingCount: tool ? 1 : 0 } },
+      });
+    }));
+    render(<UsagePage />);
+    await screen.findByRole("tabpanel", { name: "By model" });
+    expect(queries).toEqual([]);
+
+    const select = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
+    select("Definition");
+    expect(await screen.findByRole("row", { name: /support.*\$1\.25/ })).toBeTruthy();
+    expect(queries[0]).toMatch(/definition_slug.*SUM\(cost_usd\)[\s\S]*FROM runs WHERE/);
+    expect(queries[0]).toContain("ts >= '2026-11-15T00:00:00.000Z' AND ts < '2026-11-22T00:00:00.000Z'");
+    select("Tool");
+    expect(await screen.findByRole("row", { name: /web_search.*\$0\.003/ })).toBeTruthy();
+    expect(queries[1]).toContain("FROM calls WHERE call_kind = 'tool'");
+    expect(screen.getByText(/Only the highest spending groups.*provisional costs/)).toBeTruthy();
+    select("User");
+    expect(await screen.findByRole("row", { name: /usr_alice.*\$1\.25/ })).toBeTruthy();
+    expect(queries[2]).toMatch(/user_id.*SUM\(cost_usd\)[\s\S]*FROM runs WHERE/);
+    select("Today");
+    await screen.findByRole("row", { name: /usr_alice.*\$1\.25/ });
+    expect(queries[3]).toContain("ts >= '2026-11-21T00:00:00.000Z'");
+    for (const sql of queries) expect(sql).toContain("GROUP BY 1 ORDER BY spend DESC");
+  });
+
   it("reads the Usage range and day tab from the URL and opens a day breakdown", async () => {
     history.replaceState(null, "", "/console/usage?days=7&tab=day");
     const fetch = stubUsage(usageDays);

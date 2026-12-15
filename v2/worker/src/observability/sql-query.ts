@@ -36,7 +36,7 @@ export type SqlQueryResponse = {
 type SqlQueryEnv = BasinSqlEnv & PublicHostsEnv & Partial<Pick<Env, "TENANT_DO">>;
 
 /** Validate and rewrite without reading any data. Ops must audit the resulting scope before execution. */
-export function prepareAnalyticsSql(raw: unknown, tenantId: GuardedSqlOptions["tenantId"], oauthTotalsOnly = false) {
+export function prepareAnalyticsSql(raw: unknown, tenantId: GuardedSqlOptions["tenantId"], oauth = false) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     throw apiError("invalid_request", "Expected a JSON object with sql");
   }
@@ -56,7 +56,7 @@ export function prepareAnalyticsSql(raw: unknown, tenantId: GuardedSqlOptions["t
     }
     limit = obj.limit;
   }
-  const guarded = guardAndRewriteSql(obj.sql, { tenantId, defaultLimit: limit, maxLimit: limit, oauthTotalsOnly });
+  const guarded = guardAndRewriteSql(obj.sql, { tenantId, defaultLimit: limit, maxLimit: limit, oauth });
   return { sql: obj.sql, guarded };
 }
 
@@ -115,17 +115,16 @@ export async function executeAnalyticsSql(
   env: SqlQueryEnv,
   tenantId: string,
   raw: unknown,
-  opts: { publicOrigin?: string; oauthTotalsOnly?: boolean; maxBytes?: number } = {},
+  opts: { publicOrigin?: string; oauth?: boolean; maxBytes?: number } = {},
 ): Promise<SqlQueryResponse> {
-  const oauthTotalsOnly = opts.oauthTotalsOnly === true;
-  const { sql, guarded } = prepareAnalyticsSql(raw, tenantId, oauthTotalsOnly);
+  const { sql, guarded } = prepareAnalyticsSql(raw, tenantId, opts.oauth);
 
   const scope = {
     tenantId,
     tables: guarded.referencedTables,
     limit: guarded.limit,
     sql,
-    oauthTotalsOnly,
+    oauthTotalsOnly: false, // Keep the existing SQL response shape for API keys.
   };
 
   if (guarded.unavailableTables.length > 0) {
@@ -149,7 +148,6 @@ export async function executeAnalyticsSql(
         source: "iceberg",
         truncated: false,
         delivery,
-        oauthTotalsOnly,
         unavailableTables,
         note,
       }),
@@ -187,7 +185,6 @@ export async function executeAnalyticsSql(
       truncated: rowTruncated,
       delivery,
       iceberg,
-      oauthTotalsOnly,
       note,
     }),
   }, opts.maxBytes);

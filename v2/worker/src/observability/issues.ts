@@ -124,7 +124,7 @@ function groupKey(row: Record<string, unknown>): string {
 }
 
 async function coverage(
-  env: IssuesEnv, tenantId: string, truncated: boolean, first: Record<string, unknown> | undefined, oauthTotalsOnly?: boolean,
+  env: IssuesEnv, tenantId: string, truncated: boolean, first: Record<string, unknown> | undefined,
 ): Promise<IssuesCoverage> {
   const [cov, iceberg] = await Promise.all([
     readTenantObsDelivery(env, tenantId),
@@ -137,7 +137,6 @@ async function coverage(
     truncated,
     delivery: cov,
     iceberg,
-    oauthTotalsOnly,
     note: cov && !cov.pipelineConfigured.errors ? "camelrun.errors stream binding is not configured yet in this environment." : undefined,
   });
 }
@@ -145,13 +144,13 @@ async function coverage(
 // Only the audited ops entry point can omit the tenant predicate. A single aggregate keeps
 // sample ids and text from the same event. Generated tenant, agent and run ids contain no slash.
 async function issueGroups(env: IssuesEnv, q: ParsedIssuesQuery,
-  scope: { ops: false; tenantId: string; oauthTotalsOnly?: boolean } | { ops: true; tenantId?: string }) {
+  scope: { ops: false; tenantId: string; oauth?: boolean } | { ops: true; tenantId?: string }) {
   const since = new Date(q.since).toISOString();
   const until = new Date(q.until).toISOString();
   const filters: Record<string, string> = {};
   let where = `ts >= ${sqlLit(since)} AND ts < ${sqlLit(until)}`;
   const spec = SQL_TABLE_SPECS.errors;
-  const hideSummary = !scope.ops && scope.oauthTotalsOnly;
+  const hideSummary = !scope.ops && scope.oauth;
   const cols = hideSummary ? spec.columns.filter(c => !spec.restricted.includes(c)) : spec.columns;
   const source = scope.ops ? spec.physicalName : tenantLeaf(spec, cols, scope.tenantId) + " AS errors";
   if (scope.ops && scope.tenantId !== undefined) where = `tenant_id = ${sqlLit(scope.tenantId)} AND ${where}`;
@@ -204,10 +203,10 @@ export async function queryOpsCalls(env: IssuesEnv, q: ParsedIssuesQuery, tenant
 }
 
 export async function queryIssues(
-  env: IssuesEnv, tenantId: string, raw: Raw, opts: { publicOrigin?: string; now?: number; oauthTotalsOnly?: boolean } = {},
+  env: IssuesEnv, tenantId: string, raw: Raw, opts: { publicOrigin?: string; now?: number; oauth?: boolean } = {},
 ): Promise<IssuesResponse> {
   const q = parseIssuesQuery(raw, opts.now);
-  const { rows, source, where, since, until, filters } = await issueGroups(env, q, { ops: false, tenantId, oauthTotalsOnly: opts.oauthTotalsOnly });
+  const { rows, source, where, since, until, filters } = await issueGroups(env, q, { ops: false, tenantId, oauth: opts.oauth });
   const origin = normalizeHostedOrigin(opts.publicOrigin ?? "", env);
   const agents = `${origin}/console/agents`;
   const truncated = rows.length > q.limit;
@@ -250,13 +249,12 @@ export async function queryIssues(
       count: Number(row.error_count), failedRunCount: Number(row.failed_run_count), recoveredCount: Number(row.recovered_count),
       firstSeen: String(row.first_seen), lastSeen: String(row.last_seen), affectedUsers: Number(row.affected_users),
       exampleRuns, consoleUrl: exampleRuns[0]?.consoleUrl ?? agents,
-      // Spend-limit errors can include the actual dollar amount for one run.
-      ...(!opts.oauthTotalsOnly && { sampleSummary: String(row.sample_summary ?? "") }),
+      ...(!opts.oauth && { sampleSummary: String(row.sample_summary ?? "") }),
     };
   });
   return {
     countName: "issues", count: issues.length, totalErrors: issues.reduce((sum, issue) => sum + issue.count, 0),
     scope: { tenantId, since, until, halfOpen: true, groupBy: ["issueKey", "layer", "category", "tool"], filters },
-    limit: q.limit, offset: q.offset, truncated, cut: truncated, issues, coverage: await coverage(env, tenantId, truncated, page[0], opts.oauthTotalsOnly),
+    limit: q.limit, offset: q.offset, truncated, cut: truncated, issues, coverage: await coverage(env, tenantId, truncated, page[0]),
   };
 }

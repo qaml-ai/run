@@ -616,8 +616,8 @@ With a join, `SELECT *` uses the source name or alias in every column name and r
 Use `runs` for terminal events, `calls` for attempts and `errors` for failures. `admission_events`,
 `outcomes` and `events` select admission records, goal hits and customer events from the same stream as `runs`.
 SQL exposes the raw `actor` and the linked `user_id` at write time. Alias changes do not rewrite Iceberg.
-Queries fail with `400 sql_query_rejected` for unsupported SQL, `403 forbidden` for restricted spend
-reads, or `503 analytics_backend_unavailable` for an unavailable or unauthorized backend.
+Queries fail with `400 sql_query_rejected` for unsupported SQL, `403 forbidden` for OAuth requests
+for `extra` or `error_summary`, or `503 analytics_backend_unavailable` for an unavailable or unauthorized backend.
 See [Analytics SQL](ANALYTICS_SQL.md) for the catalog, accepted syntax, spend rules and examples.
 
 #### Coverage and OAuth spend
@@ -629,10 +629,10 @@ millisecond added to the inclusive end. Check `coverage.truncated` for omitted r
 with null for unknown values. Runs use indexed start times. Issues and SQL use Iceberg timestamps.
 Check `coverage.costs` before reporting spend. OpenRouter's billed data determines the final charge.
 
-Over OAuth, `costUsd` is omitted on individual runs and summary groups. `totals.costUsd` is available
-only on a complete account scan with no filters beyond time. Use the default window, `days`, or whole
-UTC days (`since` at 00:00:00.000Z and inclusive `until` at 23:59:59.999Z). SQL allows an ungrouped
-account `SUM(cost_usd)` with optional UTC midnight bounds.
+OAuth sessions see `costUsd` for their tenant's runs, summary groups and totals, including filtered
+results. Group summaries by `model` or `userId`. For spend by definition or tool, group SQL results
+by `runs.definition_slug` or `calls.tool_name` (filter to `call_kind = 'tool'`).
+OAuth sessions cannot access the ledger, invoices, payment methods or credit purchases.
 
 ### End users, goals and customer events
 
@@ -1389,7 +1389,7 @@ with `model_error` and is never executed. Stateless runs fail on the first empty
     is the last turn attempted, and `replay.divergence.turn` identifies a mismatch. Both are absolute
     turn numbers in the source run. When a tool call fails a `tool_call` check, the grader result's
     `turn` points to the offending call. Suggestion evidence URLs can point directly at a failed tool.
-  - Add `?include=children` with a tenant key (`agent:read`) for `children: [{ agentId, agentKey, runId, status, costUsd }]`
+  - Add `?include=children` with tenant access (`agent:read`) for `children: [{ agentId, agentKey, runId, status, costUsd }]`
     and `treeCostUsd`. TypeScript accepts `agent.getRun(runId, { include: "children" })`. Each run started by
     `delegate`, `spawn_agent` or a follow-up `send_message` appears under its launching run. A wait or steer adds
     no new run. Before per-run tracking, only the last result on each handle may be available.

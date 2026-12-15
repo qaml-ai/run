@@ -28,7 +28,8 @@ Goal matcher kinds are run_status, tool_call, rubric_outcome and customer_event.
 query_sql({sql: "SELECT tool_name, COUNT(*) AS failures FROM calls WHERE call_kind = 'tool' AND ok = FALSE GROUP BY 1 ORDER BY failures DESC"})
 SELECT * with JOIN returns keys like "runs.status" or "r.status" for runs AS r. Qualify shared columns in ON and WHERE.
 Use ts >= '2026-01-01T00:00:00Z' AND ts < '2026-02-01T00:00:00Z' for a UTC month. runs contains terminal run events only.
-Read tools require agent:read. Check cut and coverage. OAuth spend reads allow account totals only. Replies fit 40 KB.
+OAuth includes tenant spend. Use query_sql to sum cost_usd by definition_slug on runs or by tool_name on calls where call_kind = 'tool'.
+Read tools require agent:read. Check cut and coverage. Replies fit 40 KB.
 With an admin API key, use get_otel_export for OTLP status, set_otel_export to replace the endpoint and headers,
 test_otel_export to send a test span and delete_otel_export to remove it. Pass agentId for an override.
 Set confirm to true for writes and test sends. Header values are masked on reads.`;
@@ -163,15 +164,15 @@ export function registerObservabilityTools({ env, auth, publicOrigin, register }
   env: Env; auth: AuthContext; publicOrigin?: string; register: RegisterFn;
 }) {
   const id = auth.tenantId;
-  const oauthTotalsOnly = auth.kind === "oauth";
+  const oauth = auth.kind === "oauth";
   register("query_runs", "Query runs", observabilityDescriptions.query_runs, observabilityToolSchemas.query_runs, read,
-    async args => boundRunsReply(await queryRuns(env, id, args, { publicOrigin, oauthTotalsOnly })), options);
+    async args => boundRunsReply(await queryRuns(env, id, args, { publicOrigin })), options);
   register("summarize_runs", "Summarize runs", observabilityDescriptions.summarize_runs, observabilityToolSchemas.summarize_runs, read,
-    async args => boundRunsReply(await summarizeRuns(env, id, args, { publicOrigin, oauthTotalsOnly })), options);
+    async args => boundRunsReply(await summarizeRuns(env, id, args, { publicOrigin })), options);
   register("query_issues", "Query issues", observabilityDescriptions.query_issues, observabilityToolSchemas.query_issues, read,
-    async args => boundIssuesReply(await queryIssues(env, id, args, { publicOrigin, oauthTotalsOnly })), options);
+    async args => boundIssuesReply(await queryIssues(env, id, args, { publicOrigin, oauth })), options);
   register("query_sql", "Query SQL", observabilityDescriptions.query_sql, observabilityToolSchemas.query_sql, read,
-    async args => executeAnalyticsSql(env, id, args, { publicOrigin, oauthTotalsOnly, maxBytes: SQL_MCP_MAX_BYTES }), options);
+    async args => executeAnalyticsSql(env, id, args, { publicOrigin, oauth, maxBytes: SQL_MCP_MAX_BYTES }), options);
 
   const s = usersGoalsToolSchemas, d = usersGoalsDescriptions;
   register("goals_read", "Read goals", d.goals_read, s.goals_read, read, async ({ action, slug, ...q }) =>
@@ -179,7 +180,7 @@ export function registerObservabilityTools({ env, auth, publicOrigin, register }
   register("events_list", "List events", d.events_list, s.events_list, read, q =>
     boundedPage((limit = q.limit) => obs.listTenantEvents(env, id, { ...q, limit })), options);
 
-  if (auth.kind === "oauth") return;
+  if (oauth) return;
   const write = { scope: ["agent:write", "agent:admin"], disallowOAuth: true, skipCap: true };
   const destructive = { ...read, readOnlyHint: false, destructiveHint: true };
   register("users_read", "Read users", d.users_read, s.users_read, read, async ({ action, userId, ...q }) =>

@@ -18,8 +18,8 @@ function table(logicalName: LogicalSqlTableName, columns: string, event?: string
   return {
     logicalName, event, columns: names, available: true,
     stream, physicalName: "camelrun." + stream,
-    // A failure message can include the actual spend at the time a limit was hit.
-    restricted: names.filter(c => c.startsWith("cost_") || c === "error_summary" || c === "extra"),
+    // OAuth can read structured spend, but not free-form diagnostics.
+    restricted: names.filter(c => c === "error_summary" || c === "extra"),
   };
 }
 

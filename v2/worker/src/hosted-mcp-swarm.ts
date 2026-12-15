@@ -120,7 +120,7 @@ const sleep = (ms: number, signal: AbortSignal) => new Promise<void>((resolve) =
  * running at the deadline is a normal result with `nextPollSeconds` and a hint.
  */
 export async function followSwarmTask(
-  env: Env, tenantId: string, swarmId: string, waitMs: number, cursor: number | undefined, extra: McpExtraLike, oauth = false,
+  env: Env, tenantId: string, swarmId: string, waitMs: number, cursor: number | undefined, extra: McpExtraLike,
 ): Promise<Record<string, unknown>> {
   const stub: RpcStub<AgentDO> = await swarmStubFor(env, tenantId, swarmId);
   const read = () => callSwarmRpc("getSwarmCompletions", () =>
@@ -131,7 +131,7 @@ export async function followSwarmTask(
   // Waits end when the swarm settles, at the deadline, on cancel, or as soon as a full page of new items is ready.
   while (!isTerminal(page.summary.status) && !(cursor !== undefined && page.more) && Date.now() < deadline && !extra.signal.aborted) {
     const p = swarmProgress(page.summary);
-    sendProgress(extra, ++notified, `${p.done}/${p.total} items done` + (oauth ? "" : `, $${p.costUsd.toFixed(4)}`));
+    sendProgress(extra, ++notified, `${p.done}/${p.total} items done, $${p.costUsd.toFixed(4)}`);
     await sleep(Math.min(SWARM_POLL_MS, Math.max(0, deadline - Date.now())), extra.signal);
     if (extra.signal.aborted) break;
     // A slow read near the deadline keeps the last page rather than overshooting the wait cap.
@@ -215,7 +215,7 @@ export function registerSwarmTools(d: SwarmToolDeps): void {
       const { input, budgetUsd, concurrency, preset } = fanOutSwarmInput(args);
       const { swarm, created } = await createSwarm(d.env, d.auth, input, { publicOrigin: d.publicOrigin });
       const followed = await followSwarmTask(d.env, tenantId, swarm.id,
-        resolveWaitMs({ wait: args.wait, waitSeconds: args.waitSeconds }, 0), 0, extra, d.auth.kind === "oauth");
+        resolveWaitMs({ wait: args.wait, waitSeconds: args.waitSeconds }, 0), 0, extra);
       return {
         ...followed,
         concurrency: swarm.concurrency ?? concurrency,

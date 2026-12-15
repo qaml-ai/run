@@ -5,7 +5,7 @@ runs, calls, errors, admission events, goal hits and customer events in R2 Icebe
 See `v2/docs/ANALYTICS_SQL.md` for examples and limits.
 
 Run, issue, admission and SQL results report source coverage and truncation. Check cost coverage
-for pending charges. OAuth analytics reads expose account spend totals only.
+for pending charges.
 
 Config changes: none. SQL uses the existing warehouse and R2 SQL read token described in
 `docs/operations/unreleased/obs-errors-calls.md`. A missing or unauthorized backend, including

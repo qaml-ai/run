@@ -163,10 +163,10 @@ Most tools accept either an agent's key or its ID (agt_...).
 
 ## Endpoints
 - Tenant MCP: POST {{BASE_URL}}/mcp (and /v2/mcp)
-  Requires a tenant API key (Authorization: Bearer cr_live_...).
+  Accepts a tenant API key or a tenant OAuth grant.
   Exposes account, billing, models, definitions, skills, agents, runs, inputs, schedules, and CamelFS tools.
 - Per-Agent MCP: POST {{BASE_URL}}/v2/agents/:idOrKey/mcp
-  Accepts a tenant key or the agent's scoped token (agt_tok_...).
+  Accepts a tenant key, an OAuth grant for this agent or tenant, or the agent's scoped token (agt_tok_...).
   Exposes one tool: message({ text, requestId? }) with SSE progress notifications and MCP elicitation support.
 
 ## Streaming & Long Runs
@@ -198,7 +198,7 @@ Most tools accept either an agent's key or its ID (agt_...).
 - task_status({ taskId: "swarm:...", cursor }) returns progress and newItems settled since cursor (each item once);
   task_result({ taskId, cursor?, limit? }) pages the table; task_item({ taskId, index, includeDiff?, diffMaxBytes? })
   reads one item and its bounded diff (capped at 40 KB, with filesChanged capped at 50 non-cache paths).
-- get_billing returns a compact summary by default; pass detail: true for daily usage rows and ledger entries, or limit/cursor for ledger entries.
+- get_billing requires a tenant key with billing:read. Pass detail: true for daily usage and ledger entries, or limit/cursor for ledger entries.
 - task_cancel({ taskId }) stops one run or swarm; cancel_all({ confirm: true }) stops every running swarm and run.
 - delegate_task({ repo: "owner/name", task, mode?, budgetUsd? }): mode "pr" (default) opens a PR (stored token required); mode "patch" clones read-only (public repos need no token), commits locally, and serves changes via task_artifacts.
 - notify: { webhook } on delegate_task and fan_out POSTs one signed task.* event when the task settles (signed with
@@ -404,7 +404,7 @@ const waitingElicitations = new Map<string, WaitingElicitation>();
 
 const HOSTED_MCP_INSTRUCTIONS = `First time? Create an agent with create_agent({ key }), then send one prompt with run_agent({ agent: key, message }). Omit model to use the account default. For new accounts the $1 starter credit covers azure/gpt-6-luna on platform keys; use whoami to check the default model and credit. Use the returned run status or get_run to read the result. Existing agents are not changed by create_agent. On clients exposing start_agent, it creates or updates an agent and sends a prompt in one call; upsert_agent changes configuration and send_message sends a prompt to an existing agent.
 
-Manage durable agents, definitions, skills, schedules, CamelFS repositories, and account billing on CamelRun v2 ({{BASE_URL}}).
+Track spend and manage durable agents, definitions, skills, schedules, and CamelFS repositories on CamelRun v2 ({{BASE_URL}}).
 
 - An agent is durable and keyed: the same key refers to the same agent and its conversation history until deleted. Agent tools accept either the agent's key or its id (agt_...).
 - Use start_agent to create an agent and send its first message in one call, upsert_agent to create or update an agent, configure_agent to patch specific settings, fork_agent to branch an agent's history/repo, and send_message to run a prompt. No call here waits on a run longer than 45 s: a run still going returns status "running" with a taskId and cursor; keep polling task_status({ taskId, cursor }) until it settles (or pass wait: false and poll from the start).
@@ -772,30 +772,6 @@ function cappedResultText(value: unknown, skipCap = false): string {
   const text = typeof value === "string" ? value : JSON.stringify(value, null, 2);
   if (skipCap || text.length <= MAX_RESULT) return text;
   return `${text.slice(0, MAX_RESULT)}\n\n[Cut at ${MAX_RESULT} characters of ${text.length}: ask for less, such as a smaller limit.]`;
-}
-
-// Account totals are authorized in summarize_runs and query_sql. Other
-// runtime envelopes (including nested task pages) must not re-expose a
-// run's charges. Leave customer output, tool arguments and schemas alone.
-function withoutItemSpend(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(withoutItemSpend);
-  if (!value || typeof value !== "object") return value;
-  const row: Record<string, unknown> = { ...value };
-  for (const key of Object.keys(row)) {
-    if (/^(?:treeCostUsd|costUsd|costPending|costSource|modelTokensCostUsd|vmUsd|agentTimeUsd|toolCostUsd|browserUsd|webSearchUsd|spentUsd|judgeCostUsd|costUsdMean|reconciles|spend)$/.test(key)) {
-      delete row[key];
-    } else if (/^(?:run|runs|children|usage|responses|totals|progress|items|newItems|newEvents|error|metrics|summary|comparison|deltas|results|graders)$/.test(key)) {
-      row[key] = withoutItemSpend(row[key]);
-    }
-    if ((key === "message" || key === "error" || key === "text" && row.type === "run_failed") && typeof row[key] === "string") {
-      row[key] = hideSpendLimitAmounts(row[key]);
-    }
-  }
-  return row;
-}
-
-function hideSpendLimitAmounts(text: string) {
-  return text.replace(/(spend limit exceeded) \(\$[^)]*\)/gi, "$1");
 }
 
 function errorText(err: unknown): string {
@@ -1440,16 +1416,14 @@ export function createTenantMcpServer(
           // non-billing Hosted MCP tools accept those scopes for OAuth sessions while tenant
           // API keys retain strict per-tool scope checks and disallowOAuth blocks get_billing.
           assertTenantScope(auth, auth.kind === "oauth" ? ["agents", "mcp"] : options.scope, options.disallowOAuth ? { disallowOAuth: true } : undefined);
-          const raw = await handler(args, extra);
-          const result = auth.kind === "oauth" && name !== "summarize_runs" && name !== "query_sql"
-            ? withoutItemSpend(raw) : raw;
+          const result = await handler(args, extra);
           return toolTextResult(options.skipCap ? JSON.stringify(result) : cappedResultText(result));
         } catch (err) {
           const update = updatingToolResult(err);
           if (update) return update;
           const rawErr = errorText(err);
           const safeErr = options.sensitive ? scrubSecretsFromText(rawErr, collectSensitiveStrings(args)) : rawErr;
-          return toolTextResult(auth.kind === "oauth" ? hideSpendLimitAmounts(safeErr) : safeErr, true);
+          return toolTextResult(safeErr, true);
         }
       }) as any,
     );
@@ -1772,7 +1746,7 @@ export function createTenantMcpServer(
       cursor: eventCursorSchema.optional(),
       responseOffset: responsePage.responseOffset,
       childOffset: z.number().int().nonnegative().optional().describe("Pass nextChildOffset for more children."),
-      include: z.enum(["responses", "replayPoints", "children"]).optional().describe("children lists delegate runs and treeCostUsd (costs require a tenant key). responses adds usage and costs. replayPoints lists decision boundaries for replay_run on a settled run."),
+      include: z.enum(["responses", "replayPoints", "children"]).optional().describe("children lists delegate runs and treeCostUsd. responses adds usage and costs. replayPoints lists decision boundaries for replay_run on a settled run."),
       replayOffset: z.number().int().nonnegative().optional().describe("Pass nextReplayOffset for more replay points."),
     }, readAnn, async ({ runId, requestId, byIdempotencyKey, wait, waitSeconds, cursor, include, responseOffset = 0, replayOffset, childOffset = 0 }, agentCtx, extra) => {
       const lookupId = (runId ?? requestId)?.trim();
@@ -1824,7 +1798,7 @@ export function createTenantMcpServer(
             resolveWaitMs({ waitSeconds }, TASK_STATUS_DEFAULT_WAIT_SECONDS), cursor, extra, include ? responseOffset : undefined));
         case "swarm":
           return followSwarmTask(env, tenantId, handle.swarmId,
-            resolveWaitMs({ waitSeconds }, TASK_STATUS_DEFAULT_WAIT_SECONDS), cursor, extra, auth.kind === "oauth");
+            resolveWaitMs({ waitSeconds }, TASK_STATUS_DEFAULT_WAIT_SECONDS), cursor, extra);
         case "workflow":
           return followWorkflowTask(env, tenantStub, handle, resolveWaitMs({ waitSeconds }, TASK_STATUS_DEFAULT_WAIT_SECONDS), cursor, extra);
       }
@@ -2217,10 +2191,10 @@ export async function servePerAgentMcp(
           return toolTextResult(
             replyText,
             false,
-            pickDefined({ status: "completed", runId: settled.id, requestId: effectiveRequestId, usage: auth.kind === "oauth" ? withoutItemSpend(settled.usage) : settled.usage, output: settled.output ?? undefined }),
+            pickDefined({ status: "completed", runId: settled.id, requestId: effectiveRequestId, usage: settled.usage, output: settled.output ?? undefined }),
           );
         }
-        const error = auth.kind === "oauth" ? withoutItemSpend(settled.error) as typeof settled.error : settled.error;
+        const { error } = settled;
         const msg = error?.message ?? (settled.status === "cancelled" ? "The run was cancelled" : "The run failed");
         return toolTextResult(
           msg,

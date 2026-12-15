@@ -10,11 +10,11 @@ import { EmptyCell, Table, TableBody, TableCell, TableFrame, TableHead, TableHea
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { api, ApiError, useApi, type AdmissionEventsSummary, type AgentUsage, type UsageByAgentResponse, type UsageDay, type UsageResponse, type UsageTotals } from "@/lib/api";
-import { formatCount, formatDay, formatDuration, formatTokens, formatUsd } from "@/lib/format";
+import { formatCount, formatDay, formatDuration, formatTokens, formatUsd, formatUsdPrecise } from "@/lib/format";
 import { useSetupClosed } from "@/lib/onboarding";
 import { Link, navigate, useSearch } from "@/lib/router";
 import {
-  agentPriorSpend, agentUsageCsv, callsChangeWords, changeWords, hasAgentSplit, rangeStart, shortChange, summarizeUsage, usageCsv,
+  agentPriorSpend, agentUsageCsv, callsChangeWords, changeWords, hasAgentSplit, rangeStart, shortChange, summarizeUsage, usageCsv, utcDay,
   type UsageDayTotals, type UsageLine, type UsageSummary,
 } from "@/lib/usage";
 import { cn } from "@/lib/utils";
@@ -230,6 +230,7 @@ export function UsagePage() {
           </Tabs>
         </>
       )}
+      {!fresh && <SpendBreakdown days={days} />}
       <Limits days={days} />
       <AnalyticsSql />
     </>
@@ -697,6 +698,80 @@ function DayGroup({ day, today }: { day: UsageDayTotals; today: boolean }) {
         </td>
       </tr>
     </Collapsible>
+  );
+}
+
+const spendColumns = { Definition: "definition_slug", Tool: "tool_name", User: "user_id" };
+type SpendGroup = keyof typeof spendColumns;
+
+function SpendBreakdown({ days }: { days: number }) {
+  const [group, setGroup] = useState<SpendGroup>();
+  return (
+    <section className="mt-8 space-y-3">
+      <div>
+        <h2 className="text-[15px]/[22px] font-semibold">Spend breakdown</h2>
+        <Meta>Definition and user show the full cost of finished runs. Tool shows only direct tool charges.</Meta>
+      </div>
+      <ToggleGroup aria-label="Group spend by" value={group ? [group] : []} onValueChange={value => setGroup(value[0] as SpendGroup)}>
+        {Object.keys(spendColumns).map(name => <ToggleGroupItem key={name} value={name}>{name}</ToggleGroupItem>)}
+      </ToggleGroup>
+      {group && <SpendRows key={group + days} group={group} days={days} />}
+    </section>
+  );
+}
+
+interface SpendResult {
+  rows: { label: string | null; spend: number | null }[];
+  cut: boolean;
+  coverage: {
+    note?: string; dataStartAt: string | null; queueDepth: number | null; deliveryFailures: number | null; deliveryDrops: number | null;
+    costs: { pendingCount: number | null; unresolvedCount: number | null; unpricedCount: number | null; estimatedCount: number | null };
+  };
+}
+
+function SpendRows({ group, days }: { group: SpendGroup; days: number }) {
+  const [result, setResult] = useState<SpendResult>();
+  const [error, setError] = useState<string>();
+  const now = Date.now();
+  const start = utcDay(now, days - 1);
+  const sql = `SELECT NULLIF(${spendColumns[group]}, '') AS label, SUM(cost_usd) AS spend
+    FROM ${group === "Tool" ? "calls WHERE call_kind = 'tool' AND" : "runs WHERE"}
+    ts >= '${start}T00:00:00.000Z' AND ts < '${utcDay(now, -1)}T00:00:00.000Z'
+    GROUP BY 1 ORDER BY spend DESC NULLS LAST, label`;
+  useEffect(() => {
+    const controller = new AbortController();
+    void api<SpendResult>("/v2/analytics/sql", { body: { sql }, signal: controller.signal })
+      .then(setResult, err => { if (!controller.signal.aborted) setError(String(err)); });
+    return () => controller.abort();
+  }, [sql]);
+
+  if (error) return <ErrorAlert title="Spend breakdown unavailable" error={error} />;
+  if (!result) return <Skeleton className="h-10 w-full" />;
+  const { rows, cut, coverage: c } = result;
+  const incomplete = !c.dataStartAt || c.dataStartAt.slice(0, 10) > start || c.queueDepth || c.deliveryFailures || c.deliveryDrops
+    || c.costs.pendingCount || c.costs.unresolvedCount || c.costs.unpricedCount || c.costs.estimatedCount;
+  return (
+    <>
+      <Meta>
+        {cut && `Only the highest spending groups are shown (${rows.length}). `}
+        {c.note || (incomplete ? "Coverage may be incomplete or include provisional costs." : "Recent activity may still be arriving.")}
+      </Meta>
+      {!rows.length ? <Meta>No records for this range.</Meta> : (
+        <TableFrame>
+          <Table>
+            <TableHeader><TableRow><TableHead>{group}</TableHead><TableHead numeric>Spend</TableHead></TableRow></TableHeader>
+            <TableBody>
+              {rows.map(({ label, spend }) => (
+                <TableRow key={label ?? ""}>
+                  <TableCell className="max-w-0"><TableName>{label || "Unattributed"}</TableName></TableCell>
+                  <TableCell numeric className="w-28 font-mono">{formatUsdPrecise(spend)}</TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        </TableFrame>
+      )}
+    </>
   );
 }
 

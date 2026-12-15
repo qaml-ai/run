@@ -1523,13 +1523,11 @@ registerObsUsersGoalsRoutes(app, (scope, opts, fn) => tenantRoute(scope, opts, f
 app.get("/v2/runs", tenantRoute("agent:read", async (c, auth) =>
   c.json(await queryRuns(c.env, auth.tenantId, c.req.query(), {
     publicOrigin: normalizeHostedOrigin(c.req.url, c.env),
-    oauthTotalsOnly: auth.kind === "oauth",
   }))));
 
 app.get("/v2/runs/summary", tenantRoute("agent:read", async (c, auth) =>
   c.json(await summarizeRuns(c.env, auth.tenantId, c.req.query(), {
     publicOrigin: normalizeHostedOrigin(c.req.url, c.env),
-    oauthTotalsOnly: auth.kind === "oauth",
   }))));
 
 app.get("/v2/admission-events", tenantRoute("agent:read", async (c, auth) => {
@@ -1545,13 +1543,13 @@ app.get("/v2/admission-events/summary", tenantRoute("agent:read", async (c, auth
 app.get("/v2/issues", tenantRoute("agent:read", async (c, auth) =>
   c.json(await queryIssues(c.env, auth.tenantId, c.req.query(), {
     publicOrigin: normalizeHostedOrigin(c.req.url, c.env),
-    oauthTotalsOnly: auth.kind === "oauth",
+    oauth: auth.kind === "oauth",
   }))));
 
 app.post("/v2/analytics/sql", tenantRoute("agent:read", async (c, auth) =>
   c.json(await executeAnalyticsSql(c.env, auth.tenantId, await c.req.json().catch(() => null), {
     publicOrigin: normalizeHostedOrigin(c.req.url, c.env),
-    oauthTotalsOnly: auth.kind === "oauth",
+    oauth: auth.kind === "oauth",
   }))));
 
 app.get("/v2/agents", tenantRoute("agent:read", async (c, auth) => {
