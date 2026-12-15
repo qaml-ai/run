@@ -1,4 +1,5 @@
 import { detectToolCallLoop, TOOL_LOOP_ERROR_CODE } from "./tool-loop-guard.ts";
+import { APPLY_PATCH_DESCRIPTION, APPLY_PATCH_INSTRUCTIONS } from "./apply-patch-grammar.ts";
 import { writeRepoCommit } from "./write-repo.ts";
 import { Buffer } from "node:buffer";
 import type { Context } from "@earendil-works/chord/context";
@@ -312,8 +313,8 @@ export function createCamelRunCodingExtension(
   // V2-L70: keep edit registered for replay. Responses hides it on the request copy only.
   baseTools.push(defineTool({
     name: "apply_patch",
-    description: "Apply a V4A patch to workspace text files. Use relative paths. Prefix context with a space, removals with - and additions with +. Use @@ anchors or more context to distinguish repeated lines. The first matching block wins.",
-    parameters: obj({ patch: str({ description: "Literal patch from *** Begin Patch through *** End Patch" }) }),
+    description: APPLY_PATCH_DESCRIPTION,
+    parameters: obj({ patch: str({ description: APPLY_PATCH_INSTRUCTIONS }) }),
     async execute({ patch }, api, context) {
       const env = api.env as CamelFsExecutionEnv | undefined;
       if (!env?.applyPatch) throw new Error("apply_patch requires a camelFS workspace");

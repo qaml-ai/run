@@ -35,7 +35,8 @@ import {
   type CamelFsWriteRequest,
   type CamelFsWriteResponse,
 } from "../camelfs.ts";
-import { parsePatch, planPatch } from "./apply-patch.ts";
+import { parsePatchArgs, type Hunk } from "./apply-patch-parser.ts";
+import { PatchApplyError, planPatch } from "./apply-patch.ts";
 import { normalizeRelPath } from "../camelfs/objects.ts";
 import { createKeyedSerializer } from "../lib/reliable.ts";
 import { createFileWriter } from "./write-repo.ts";
@@ -663,7 +664,7 @@ export function withCodingMutations<T>(env: ExecutionEnv, paths: string[], execu
 }
 
 function patchPath(raw: string, cwd: string): string {
-  const path = raw.replaceAll("\\", "/");
+  const path = raw.trim().replaceAll("\\", "/");
   const full = resolveCamelEnvPath(path, cwd);
   // A patch is one repository commit. Scratch and virtual files cannot participate.
   if (path.includes("\0") || path.split("/").includes("..") ||
@@ -672,6 +673,74 @@ function patchPath(raw: string, cwd: string): string {
     throw new Error(`Invalid patch path '${raw}': expected a file inside /workspace`);
   }
   return normalizeRelPath(full, false);
+}
+
+// Codex core's handlers/apply_patch.rs reports parsing and verification failures to the model.
+function patchVerificationError(error: unknown) {
+  return new Error(`apply_patch verification failed: ${error instanceof Error ? error.message : error}`);
+}
+
+async function preparePatch(
+  cfs: CamelFsClientLike, lineage: string, at: string, hunks: Hunk[],
+  resolve: (path: string) => string, context: Context,
+) {
+  const modes = new Map<string, number>();
+  const absolute = (path: string) => `/workspace/${path}`;
+  // A write preserves an existing destination's mode. Do not require readable
+  // contents for Add File or a move destination (they can overwrite a binary).
+  const stat = async (path: string) => {
+    try {
+      const { entries } = await cfs.ls(lineage, { at, path });
+      const entry = entries[0];
+      if (entry && (entry.path !== path || entry.type === "dir")) return "dir";
+      if (entry) modes.set(path, entry.mode);
+      return entry?.type;
+    } catch (error) {
+      if (extractApiError(error)?.status !== 404) throw error;
+    }
+  };
+  const plan = await planPatch(hunks, resolve, async (path, kind) => {
+    context.abortSignal?.throwIfAborted();
+    const prefix = kind === "delete" ? "Failed to read" : "Failed to read file to update";
+    let file: CamelFsReadResponse;
+    try {
+      file = await cfs.read(lineage, { at, path });
+    } catch (error) {
+      if (extractApiError(error)?.status !== 404) throw error;
+      if (await stat(path) !== "dir") return undefined;
+      throw new Error(`${prefix} ${absolute(path)}: Is a directory (os error 21)`);
+    }
+    modes.set(path, file.mode);
+    // Codex read_file_text accepts any valid UTF-8, including NUL (sent as base64
+    // by camelFS). Preserve the BOM and refuse a known lossy text conversion.
+    if (file.content != null) {
+      const bytes = Buffer.byteLength(file.content);
+      if (file.size === bytes) return file.content;
+      if (file.size === bytes + 3) return "\uFEFF" + file.content;
+    }
+    if (file.base64 != null) {
+      try {
+        return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(decodeCamelReadBytes(file));
+      } catch {
+        throw new Error(`${prefix} ${absolute(path)}: invalid UTF-8 in camelFS blob`);
+      }
+    }
+    throw new Error(`${prefix} ${absolute(path)}: camelFS returned a different UTF-8 byte count`);
+  }, absolute).catch(error => {
+    if (error instanceof PatchApplyError || extractApiError(error) || context.abortSignal?.aborted) throw error;
+    throw patchVerificationError(error);
+  });
+  const puts = [];
+  const deletes = [];
+  for (const [path, content] of plan.changes) {
+    if (content === null) {
+      deletes.push(path);
+      continue;
+    }
+    if (!modes.has(path) && await stat(path) === "dir") throw new Error(`Failed to write file ${absolute(path)}`);
+    puts.push({ path, content, mode: modes.get(path) ?? 0o644 });
+  }
+  return { puts, deletes, summary: plan.summary };
 }
 
 function toRepoRelativePath(canonicalPath: string): string {
@@ -1020,7 +1089,15 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Cam
 
   const envObj: CamelFsExecutionEnv = {
     async applyPatch(patch, context) {
-      const hunks = parsePatch(patch);
+      let args;
+      try {
+        args = parsePatchArgs(patch);
+      } catch (error) {
+        throw patchVerificationError(error);
+      }
+      const { hunks, environmentId } = args;
+      if (environmentId && environmentId !== envObj.id) throw new Error(`unknown turn environment id \`${environmentId}\``);
+      if (!hunks.length) throw new Error("No files were modified.");
       // An explicit grant covers the whole patch. A model using patch in place of edit
       // can only perform operations the agent could already do with its file tools.
       const checkTools = () => {
@@ -1062,30 +1139,11 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Cam
           const refs = await cfs.listRefs?.(lineage, branch);
           const expectedCommit = refs?.refs.find(ref => ref.name === branch)?.commit;
           if (!expectedCommit) throw new Error(`Branch '${branch}' not found`);
-          const modes = new Map<string, number>();
-          const plan = await planPatch(hunks, resolve, async path => {
-            context.abortSignal?.throwIfAborted();
-            try {
-              const file = await cfs.read(lineage, { at: expectedCommit, path });
-              if (file.binary || file.content == null) throw new Error(`Cannot patch binary file: ${path}`);
-              modes.set(path, file.mode);
-              return file.content;
-            } catch (error) {
-              if (extractApiError(error)?.status === 404) return undefined;
-              throw error;
-            }
-          });
-          for (const h of hunks) if (h.moveTo) modes.set(resolve(h.moveTo), modes.get(resolve(h.path))!);
-          const puts = [];
-          const deletes = [];
-          for (const [path, content] of plan.changes) {
-            if (content === null) deletes.push(path);
-            else puts.push({ path, content, mode: modes.get(path) ?? 0o644 });
-          }
+          const { puts, deletes, summary: output } = await preparePatch(cfs, lineage, expectedCommit, hunks, resolve, context);
           checkTools();
           assertWorkspaceWritable(opts.getWorkspaceAccess?.(), { puts, deletes });
           context.abortSignal?.throwIfAborted();
-          summary = plan.summary;
+          summary = output;
           return { puts, deletes, expectedCommit, message: "apply_patch" };
         });
         return summary;

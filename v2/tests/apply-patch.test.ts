@@ -28,7 +28,8 @@ test("V4A plans additions, edits, deletions and moves together", async () => {
 -old
 +moved
 *** Update File: untouched
-*** Move to: renamed`);
+*** Move to: renamed
+ original`);
   const files = new Map(Object.entries({
     existing: "old\n", empty: "", before: "title\nold\n", untouched: "original",
   }));
@@ -41,14 +42,15 @@ test("V4A plans additions, edits, deletions and moves together", async () => {
     before: null,
     after: "title\nmoved\n",
     untouched: null,
-    renamed: "original",
+    renamed: "original\n",
   });
-  assert.equal(summary, "Success. Updated the following files:\nA new file\nM ./existing\nD empty\nR before -> after\nR untouched -> renamed");
+  assert.equal(summary, "Success. Updated the following files:\nA new file\nM ./existing\nM after\nM renamed\nD empty\n");
 });
 
-test("V4A handles successive anchors, multiple chunks and EOF", async () => {
+test("V4A requires a body between anchors and handles multiple chunks and EOF", async () => {
+  await assert.rejects(update("two\nf\nx\n", "@@ two\n@@ f\n-x\n+y"), /Unexpected line found in update hunk: '@@ f'/);
   const result = await update("one\nf\nx\ntwo\nf\nx\nx\nx\n", `@@ two
-@@ f
+ f
 -x
 +first
 @@
@@ -56,8 +58,8 @@ test("V4A handles successive anchors, multiple chunks and EOF", async () => {
 +last
 *** End of File`);
   assert.equal(result, "one\nf\nx\ntwo\nf\nfirst\nx\nlast\n");
-  await assert.rejects(update("a\nb\n", "-a\n+c\n*** End of File"), /end of file in file:\na/);
-  await assert.rejects(update("a\nb\n", "@@ missing\n-a\n+c"), /file:\nmissing/);
+  await assert.rejects(update("a\nb\n", "-a\n+c\n*** End of File"), /Failed to find expected lines in file:\na/);
+  await assert.rejects(update("a\nb\n", "@@ missing\n-a\n+c"), /Failed to find context 'missing' in file/);
 });
 
 test("V4A takes the first exact match before allowing whitespace and punctuation differences", async () => {
@@ -66,10 +68,11 @@ test("V4A takes the first exact match before allowing whitespace and punctuation
   assert.equal(await update("  “it’s” — here\t\nold\n", ' "it\'s" - here\n-old\n+new'), "  “it’s” — here\t\nnew\n");
 });
 
-test("V4A preserves CRLF, mixed context, BOM and missing trailing newline", async () => {
-  assert.equal(await update("\uFEFFa\r\nb\r\n", "-a\n+c\n b"), "\uFEFFc\r\nb\r\n");
-  assert.equal(await update("a\r\nb\nc", " a\n b\n-c\n+d\n+e"), "a\r\nb\nd\r\ne");
-  assert.equal(await update("old", "-old\n+new"), "new");
+test("V4A preserves mixed context, treats a BOM as text and terminates the last line", async () => {
+  await assert.rejects(update("\uFEFFa\r\nb\r\n", "-a\n+c\n b"), /Failed to find expected lines/);
+  assert.equal(await update("\uFEFFa\r\nb\r\n", " \uFEFFa\n-b\n+c"), "\uFEFFa\r\nc\r\n");
+  assert.equal(await update("a\r\nb\nc", " a\n b\n-c\n+d\n+e"), "a\r\nb\nd\r\ne\r\n");
+  assert.equal(await update("old", "-old\n+new"), "new\n");
   assert.equal(await update("old", "-old"), "");
   assert.equal(await update("", "@@\n+first"), "first\n");
   assert.equal(await update("a\n", "@@\n+b"), "a\nb\n");
@@ -87,22 +90,31 @@ test("a later mismatch leaves earlier files and chunks untouched and names the u
 @@
  end
 -absent`;
-  await assert.rejects(plan(patch, files), /context in b:\nend\nabsent/);
+  await assert.rejects(plan(patch, files), /Failed to find expected lines in b:\nend\nabsent/);
   assert.deepEqual(files, { a: "old\n", b: "start\nend\n" });
 });
 
-test("V4A checks for collisions and missing files before returning changes", async () => {
+test("V4A overwrites destinations, rejects duplicate sources and requires existing files for delete and update", async () => {
   const files = { a: "", b: "b" };
-  await assert.rejects(plan("*** Add File: a\n+new", files), /already exists: a/);
-  await assert.rejects(plan("*** Update File: b\n*** Move to: a", files), /already exists: a/);
-  await assert.rejects(plan("*** Delete File: a\n*** Update File: ./a\n+x", files), /Repeated path/);
-  await assert.rejects(plan("*** Update File: b\n*** Move to: ./b", files), /Repeated path/);
-  await assert.rejects(plan("*** Delete File: missing", files), /not found: missing/);
-  await assert.rejects(plan("*** Update File: missing\n+x", files), /not found: missing/);
+  assert.equal((await plan("*** Add File: a\n+new", files)).changes.get("a"), "new\n");
+  assert.equal((await plan("*** Update File: b\n*** Move to: a\n b", files)).changes.get("a"), "b\n");
+  await assert.rejects(plan("*** Delete File: a\n*** Update File: ./a\n+x", files), /multiple operations target a/);
+  await assert.rejects(plan("*** Update File: b\n*** Move to: ./b", files), /Update file hunk for path 'b' is empty/);
+  await assert.rejects(plan("*** Delete File: missing", files), /Failed to read missing: No such file or directory/);
+  await assert.rejects(plan("*** Update File: missing\n+x", files), /Failed to read file to update missing: No such file or directory/);
+});
+
+test("Codex verifies every original source before applying an update to a move destination", async () => {
+  const files = { a: "a\n", b: "b\n" };
+  const move = "*** Update File: a\n*** Move to: b\n-a\n+c\n*** Update File: b";
+  const update = move + "\n-b\n+d";
+  await assert.rejects(plan(update + "\n*** Delete File: missing", files), /Failed to read missing/);
+  await assert.rejects(plan(update, files), /Failed to find expected lines in b:\nb/);
+  assert.deepEqual(Object.fromEntries((await plan(move + "\n+tail", files)).changes), { a: null, b: "c\ntail\n" });
 });
 
 test("V4A uses the workspace resolver before reading a source or move destination", async () => {
-  for (const operation of ["*** Delete File: ../outside", "*** Update File: a\n*** Move to: ../../outside"]) {
+  for (const operation of ["*** Delete File: ../outside", "*** Update File: a\n*** Move to: ../../outside\n a"]) {
     await assert.rejects(planPatch(wrap(operation), path => {
       if (path.includes("..")) throw new Error("outside workspace");
       return path;
@@ -112,9 +124,10 @@ test("V4A uses the workspace resolver before reading a source or move destinatio
 
 test("V4A rejects malformed patches", () => {
   assert.throws(() => parsePatch("*** Begin Patch\n*** Delete File: file"), /End Patch/);
-  assert.throws(() => parsePatch("*** Begin Patch\n*** End Patch"), /no file operations/);
+  assert.deepEqual(parsePatch("*** Begin Patch\n*** End Patch"), []);
+  assert.deepEqual(parsePatch(wrap("*** Add File: a")), [{ kind: "add", path: "a", content: "" }]);
   for (const body of [
-    "*** Delete File: ", "*** Add File: a", "*** Add File: a\ntext", "*** Update File: a",
+    "*** Delete File: ", "*** Add File: a\ntext", "*** Update File: a",
     "*** Update File: a\n@@", "*** Update File: a\n-b\ninvalid", "*** Move to: a",
     "*** Update File: a\n-a\n*** End of File\n+b",
   ]) assert.throws(() => parsePatch(wrap(body)), Error, body);

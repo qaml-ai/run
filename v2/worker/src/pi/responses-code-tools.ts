@@ -1,6 +1,6 @@
 import type { Api, Model, Tool, ToolCall, TranscriptContext } from "@earendil-works/pi-ai";
 import { CODEMODE_SOURCE_GRAMMAR } from "@earendil-works/pi-codemode/source";
-import { APPLY_PATCH_GRAMMAR } from "./apply-patch-grammar.ts";
+import { APPLY_PATCH_DESCRIPTION, APPLY_PATCH_GRAMMAR, APPLY_PATCH_INSTRUCTIONS } from "./apply-patch-grammar.ts";
 
 // Pi maps one required string to Responses custom input, including history, results and streamed deltas.
 // Its codemode grammar accepts JavaScript with an optional // @options line. Round-trip the optional
@@ -35,15 +35,21 @@ export function responsesCodeTools(model: Model<Api>, context: TranscriptContext
   }
   if (patchModel) candidates.set("apply_patch", { field: "patch", grammar: APPLY_PATCH_GRAMMAR });
   const enabled = new Set<string>();
-  let sawPatch = false;
-  let activePatch = false;
+  // Pi persists declarations without their extension names. Track only the built-in and its
+  // removals so a tenant's own apply_patch({ patch }) stays a regular function after a switch.
+  const patchDeclarations = new Set<{ name: string }>();
+  let activePatch: Tool | undefined;
   for (const message of context.messages) {
     if (message.role === "system") {
-      if (message.toolsRemoved?.some(t => t.name === "apply_patch")) activePatch = false;
+      for (const removed of message.toolsRemoved ?? []) if (removed.name === "apply_patch" && activePatch) {
+        patchDeclarations.add(removed);
+        activePatch = undefined;
+      }
       for (const tool of message.toolsAdded ?? []) {
         if (tool.name === "apply_patch") {
-          activePatch = matches(tool, "patch");
-          sawPatch ||= activePatch;
+          activePatch = tool.description === APPLY_PATCH_DESCRIPTION && matches(tool, "patch") ? tool : undefined;
+          if (activePatch) patchDeclarations.add(tool);
+          else candidates.delete(tool.name);
         }
         const candidate = candidates.get(tool.name);
         if (candidate && matches(tool, candidate.field)) enabled.add(tool.name);
@@ -58,11 +64,12 @@ export function responsesCodeTools(model: Model<Api>, context: TranscriptContext
   }
   // Astra can send every historical declaration in place. Filter both additions and removals on the
   // request copy only, keeping edit registered for execution and leaving prior calls/results paired.
-  const hidden = patchModel && activePatch ? "edit" : sawPatch ? "apply_patch" : undefined;
+  const hideEdit = patchModel && !!activePatch;
+  const visible = (tool: { name: string }) => hideEdit ? tool.name !== "edit" : !patchDeclarations.has(tool);
   const customBash = enabled.has("bash") && candidates.has("bash");
   const customSource = customBash || (enabled.has("codemode") && candidates.has("codemode"));
-  const custom = customSource || (hidden === "edit" && candidates.has("apply_patch"));
-  if (!custom && !hidden) return { model, context };
+  const custom = customSource || (hideEdit && candidates.has("apply_patch"));
+  if (!custom && !patchDeclarations.size) return { model, context };
 
   // Enabling grammar for patch must neither opt other tools in nor disable pi's native codemode
   // grammar on models whose catalog already enabled it (including Terra).
@@ -86,8 +93,12 @@ export function responsesCodeTools(model: Model<Api>, context: TranscriptContext
   const messages = context.messages.map(message => {
     if (message.role === "system") return {
       ...message,
-      toolsAdded: message.toolsAdded?.filter(t => t.name !== hidden).map(codeTool),
-      toolsRemoved: message.toolsRemoved?.filter(t => t.name !== hidden),
+      // Responses custom tools have no parameter descriptions. Put the Codex prompt section
+      // alongside the active declaration, before any caller-supplied instructions.
+      ...(hideEdit && candidates.has("apply_patch") && message.toolsAdded?.some(t => t === activePatch)
+        ? { sections: { apply_patch: APPLY_PATCH_INSTRUCTIONS, ...message.sections } } : {}),
+      toolsAdded: message.toolsAdded?.filter(visible).map(codeTool),
+      toolsRemoved: message.toolsRemoved?.filter(visible),
     };
     if (!customBash || message.role !== "assistant" || !message.content.some(b => b.type === "toolCall" && b.name === "bash" && b.arguments.timeout != null)) return message;
     return { ...message, content: message.content.map(b => {

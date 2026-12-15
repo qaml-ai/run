@@ -435,7 +435,7 @@ test("Azure Terra streams a patch, executes an unadvertised edit and commits onl
   assert.deepEqual(run.toolCalls.map(tc => [tc.name, tc.ok]), [
     ["apply_patch", true], ["edit", true], ["apply_patch", true], ["apply_patch", false],
   ]);
-  assert.match(capturedRequests.at(-1)!, /Could not match context in dest/);
+  assert.ok(capturedRequests.at(-1)!.includes("apply_patch verification failed: Failed to find expected lines in /workspace/dest:\\nmissing"));
   const repo = (await camel.agents.get(a.id)).repoId!;
   assert.equal((await camel.repos.read(repo, { path: "dest" })).content, "three\n");
   for (const path of ["old", "source", "unwanted"]) {

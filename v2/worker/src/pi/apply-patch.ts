@@ -1,153 +1,154 @@
-// V4A as used by OpenAI Codex (Apache-2.0), codex-rs/apply-patch.
-// Keep the original prefixes so fuzzy matching never rewrites context lines.
-interface Chunk {
-  anchors: string[];
-  lines: string[];
-  eof: boolean;
-}
+// Port of OpenAI Codex (Copyright 2025 OpenAI, Apache-2.0) at
+// 709e721fb1c718dc7c5d126693015fa08b3497b7, codex-rs/apply-patch/src/
+// seek_sequence.rs, file_update.rs, text_file.rs, invocation.rs and lib.rs.
+// camelRun stages the result for a single camelFS commit.
+import { parsePatch, trimPatchEnd, trimPatchWhitespace, type Chunk, type Hunk } from "./apply-patch-parser.ts";
 
-type Hunk =
-  | { kind: "add"; path: string; moveTo?: never; content: string }
-  | { kind: "delete"; path: string; moveTo?: never }
-  | { kind: "update"; path: string; moveTo?: string; chunks: Chunk[] };
-
-export function parsePatch(patch: string): Hunk[] {
-  const lines = patch.split(/\r?\n/);
-  if (lines.at(-1) === "") lines.pop();
-  if (lines[0] !== "*** Begin Patch" || lines.pop() !== "*** End Patch") {
-    throw new Error("Expected *** Begin Patch and *** End Patch on separate lines.");
-  }
-  const hunks: Hunk[] = [];
-  let i = 1;
-  while (i < lines.length) {
-    const header = /^\*\*\* (Add|Delete|Update) File: (.+)$/.exec(lines[i]);
-    const path = header?.[2].trim();
-    if (!header || !path) throw new Error(`Expected a file operation and path on line ${i + 1}.`);
-    i++;
-    if (header[1] === "Add") {
-      const added: string[] = [];
-      while (lines[i]?.startsWith("+")) added.push(lines[i++].slice(1));
-      if (!added.length) throw new Error(`Expected '+' lines to add ${path}.`);
-      hunks.push({ kind: "add", path, content: added.join("\n") + "\n" });
-    } else if (header[1] === "Delete") {
-      hunks.push({ kind: "delete", path });
-    } else {
-      let moveTo: string | undefined;
-      if (lines[i]?.startsWith("*** Move to: ")) {
-        moveTo = lines[i++].slice("*** Move to: ".length).trim();
-        if (!moveTo) throw new Error(`Missing move destination for ${path}.`);
-      }
-      const chunks: Chunk[] = [];
-      while (i < lines.length && !lines[i].startsWith("*** ")) {
-        const anchors: string[] = [];
-        while (lines[i] === "@@" || lines[i]?.startsWith("@@ ")) {
-          const anchor = lines[i++].slice(3);
-          if (anchor) anchors.push(anchor);
-        }
-        const start = i;
-        while (i < lines.length && /^[ +\-]/.test(lines[i])) i++;
-        if (start === i) throw new Error(`Expected context, '-' or '+' in ${path} on line ${i + 1}.`);
-        const eof = lines[i] === "*** End of File";
-        chunks.push({ anchors, lines: lines.slice(start, i), eof });
-        if (eof) {
-          i++;
-          break;
-        }
-      }
-      if (!moveTo && !chunks.length) throw new Error(`Empty update for ${path}.`);
-      hunks.push({ kind: "update", path, moveTo, chunks });
-    }
-  }
-  if (!hunks.length) throw new Error("Patch contains no file operations.");
-  return hunks;
-}
+export { parsePatch } from "./apply-patch-parser.ts";
 
 function punctuation(line: string): string {
-  return line.trim()
+  return trimPatchWhitespace(line)
     .replace(/[\u2010-\u2015\u2212]/g, "-")
     .replace(/[\u2018-\u201b]/g, "'")
     .replace(/[\u201c-\u201f]/g, '"')
     .replace(/[\u00a0\u2002-\u200a\u202f\u205f\u3000]/g, " ");
 }
 
-// Like Codex, take the first forward match at the strongest matching level.
-function locate(path: string, source: string[], expected: string[], start: number, eof: boolean): number {
-  const last = source.length - expected.length;
+// First forward match at the strongest matching level. EOF cannot rewind past a prior chunk.
+export function seekSequence(lines: string[], pattern: string[], start: number, eof: boolean): number | undefined {
+  if (!pattern.length) return start;
+  const last = lines.length - pattern.length;
+  if (last < 0) return undefined;
   if (eof) start = Math.max(start, last);
-  for (const normalize of [(s: string) => s, (s: string) => s.trimEnd(), (s: string) => s.trim(), punctuation]) {
-    const pattern = expected.map(normalize);
+  for (const normalize of [(s: string) => s, trimPatchEnd, trimPatchWhitespace, punctuation]) {
+    const expected = pattern.map(normalize);
     for (let i = start; i <= last; i++) {
-      if (pattern.every((s, j) => normalize(source[i + j]) === s)) return i;
+      if (expected.every((s, j) => normalize(lines[i + j]) === s)) return i;
     }
   }
-  throw new Error(`Could not match ${eof ? "end of file" : "context"} in ${path}:\n${expected.join("\n")}`);
+}
+
+function computeReplacements(lines: string[], path: string, chunks: Chunk[]) {
+  const replacements: [start: number, oldLength: number, newLines: string[]][] = [];
+  let cursor = 0;
+  for (const chunk of chunks) {
+    const { changeContext, oldLines, newLines, eof } = chunk;
+    if (changeContext !== undefined) {
+      const anchor = seekSequence(lines, [changeContext], cursor, false);
+      if (anchor === undefined) throw new Error(`Failed to find context '${changeContext}' in ${path}`);
+      cursor = anchor + 1;
+    }
+    if (!oldLines.length) {
+      // A pure addition appends, even before a later chunk that edits an earlier line.
+      replacements.push([lines.length, 0, newLines]);
+      continue;
+    }
+
+    let pattern = oldLines;
+    let replacement = newLines;
+    let start = seekSequence(lines, pattern, cursor, eof);
+    // A trailing empty line can stand for the preceding line's terminator.
+    if (start === undefined && pattern.at(-1) === "") {
+      pattern = pattern.slice(0, -1);
+      if (replacement.at(-1) === "") replacement = replacement.slice(0, -1);
+      start = seekSequence(lines, pattern, cursor, eof);
+    }
+    if (start === undefined) {
+      throw new Error(`Failed to find expected lines in ${path}:\n${oldLines.join("\n")}`);
+    }
+
+    // Replace only the runs between context lines. The original context may differ
+    // in whitespace, punctuation and line endings from the patch's spelling.
+    let oldStart = 0;
+    let newStart = 0;
+    for (const [oldIndex, newIndex] of chunk.contextLineIndices) {
+      if (oldIndex >= pattern.length || newIndex >= replacement.length) break;
+      if (oldStart !== oldIndex || newStart !== newIndex) {
+        replacements.push([start + oldStart, oldIndex - oldStart, replacement.slice(newStart, newIndex)]);
+      }
+      oldStart = oldIndex + 1;
+      newStart = newIndex + 1;
+    }
+    if (oldStart !== pattern.length || newStart !== replacement.length) {
+      replacements.push([start + oldStart, pattern.length - oldStart, replacement.slice(newStart)]);
+    }
+    cursor = start + pattern.length;
+  }
+  return replacements.sort(([a], [b]) => a - b);
 }
 
 function update(path: string, original: string, chunks: Chunk[]): string {
-  if (!chunks.length) return original;
-  const bom = original.startsWith("\uFEFF") ? "\uFEFF" : "";
-  const text = original.slice(bom.length);
-  const source = text.split(/\r?\n/);
-  const endings = text.match(/\r?\n/g) ?? [];
-  if (source.at(-1) === "") source.pop();
-  const eol = endings[0] ?? "\n";
+  const lines = original.split(/\r\n|[\r\n]/);
+  const endings = original.match(/\r\n|[\r\n]/g) ?? [];
+  if (lines.at(-1) === "") lines.pop();
+  const preferred = endings[0] ?? "\n";
   const output: string[] = [];
-  let cursor = 0;
+  let index = 0;
   const copyUntil = (end: number) => {
-    for (; cursor < end; cursor++) output.push(source[cursor] + (endings[cursor] ?? eol));
+    for (; index < end; index++) output.push(lines[index] + (endings[index] ?? preferred));
   };
-  for (const { anchors, lines, eof } of chunks) {
-    let start = cursor;
-    for (const anchor of anchors) start = locate(path, source, [anchor], start, false) + 1;
-    const expected = lines.filter(line => line[0] !== "+").map(line => line.slice(1));
-    // A chunk of only additions appends, including when the file is empty.
-    copyUntil(expected.length ? locate(path, source, expected, start, eof) : source.length);
-    for (const line of lines) {
-      if (line[0] === "+") output.push(line.slice(1) + eol);
-      else if (line[0] === "-") cursor++;
-      else copyUntil(cursor + 1);
-    }
+  for (const [start, oldLength, newLines] of computeReplacements(lines, path, chunks)) {
+    copyUntil(start);
+    index = start + oldLength;
+    for (const line of newLines) output.push(line + preferred);
   }
-  copyUntil(source.length);
-  if (output.length && text && !text.endsWith("\n")) {
-    output[output.length - 1] = output[output.length - 1].replace(/\r?\n$/, "");
-  }
-  return bom + output.join("");
+  copyUntil(lines.length);
+  return output.join("");
 }
 
-/** Resolve and check every source and destination before handing off a single batch to camelFS. */
+/** The core handler only prefixes errors from the verification pass. */
+export class PatchApplyError extends Error {}
+
+/** Verify against the original snapshot as Codex core does, then apply in source order in memory. */
 export async function planPatch(
   patch: string | Hunk[],
   resolvePath: (path: string) => string,
-  read: (path: string) => Promise<string | undefined>,
+  read: (path: string, kind: "delete" | "update") => Promise<string | undefined>,
+  display: (path: string) => string = path => path,
 ) {
   const hunks = typeof patch === "string" ? parsePatch(patch) : patch;
-  const changes = new Map<string, string | null>();
-  const summary = ["Success. Updated the following files:"];
+  if (!hunks.length) throw new PatchApplyError("No files were modified.");
+  const verified = new Map<string, { hunk: Hunk; destination: string; content: string | null }>();
+  const added: string[] = [];
+  const modified: string[] = [];
+  const deleted: string[] = [];
   for (const hunk of hunks) {
     const path = resolvePath(hunk.path);
     const destination = hunk.moveTo ? resolvePath(hunk.moveTo) : path;
-    if (changes.has(path) || changes.has(destination) || (hunk.moveTo && path === destination)) {
-      throw new Error(`Repeated path in patch: ${changes.has(path) ? path : destination}`);
-    }
-    if ((hunk.kind === "add" || hunk.moveTo) && await read(destination) !== undefined) {
-      throw new Error(`File already exists: ${destination}`);
-    }
+    const name = display(path);
+    if (verified.has(path)) throw new Error(`invalid patch: multiple operations target ${name}`);
     if (hunk.kind === "add") {
-      changes.set(path, hunk.content);
-      summary.push(`A ${hunk.path}`);
+      verified.set(path, { hunk, destination, content: hunk.content });
+      added.push(`A ${hunk.path}`);
       continue;
     }
-    const original = await read(path);
-    if (original === undefined) throw new Error(`File not found: ${path}`);
+    const original = await read(path, hunk.kind);
+    if (original === undefined) {
+      const prefix = hunk.kind === "delete" ? "Failed to read" : "Failed to read file to update";
+      throw new Error(`${prefix} ${name}: No such file or directory (os error 2)`);
+    }
     if (hunk.kind === "delete") {
-      changes.set(path, null);
-      summary.push(`D ${hunk.path}`);
+      verified.set(path, { hunk, destination, content: null });
+      deleted.push(`D ${hunk.path}`);
     } else {
-      changes.set(destination, update(path, original, hunk.chunks));
-      if (hunk.moveTo) changes.set(path, null);
-      summary.push(hunk.moveTo ? `R ${hunk.path} -> ${hunk.moveTo}` : `M ${hunk.path}`);
+      verified.set(path, { hunk, destination, content: update(name, original, hunk.chunks) });
+      modified.push(`M ${hunk.moveTo ?? hunk.path}`);
     }
   }
-  return { changes, summary: summary.join("\n") };
+  const changes = new Map<string, string | null>();
+  for (const [path, { hunk, destination, content }] of verified) {
+    // When an earlier move overwrote this source, lib.rs applies the update to
+    // that new text, but only after every original passed verification.
+    const staged = changes.get(path);
+    if (staged != null && hunk.kind === "update") {
+      try {
+        changes.set(destination, update(display(path), staged, hunk.chunks));
+      } catch (error) {
+        throw new PatchApplyError(error instanceof Error ? error.message : String(error));
+      }
+    } else changes.set(destination, content);
+    if (hunk.moveTo) changes.set(path, null);
+  }
+  const summary = ["Success. Updated the following files:", ...added, ...modified, ...deleted, ""].join("\n");
+  return { changes, summary };
 }

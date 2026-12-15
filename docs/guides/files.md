@@ -89,8 +89,11 @@ await tools.apply_patch({ patch: `*** Begin Patch
 ```
 
 One patch can add, update, move and delete files under `/workspace`. Use `write` for scratch files in `/tmp`.
-All chunks must match before any files change. Use one file operation per path. Add and move destinations
-must be new paths.
+All chunks must match before any files change. Use one operation per source path.
+**Add and Move overwrite existing destinations.** To move a file, put `*** Move to: newpath` after its
+`*** Update File:` header and include a chunk, even if it contains only context.
+Updates keep existing line endings on unchanged lines. Inserted lines use the first ending in the file
+or LF by default. Nonempty updates end in a newline.
 Matching tries exact lines first, then tolerates whitespace and common Unicode punctuation differences.
 If several locations match equally well, the first match after the preceding chunk wins. Use `@@ context`
 to anchor the search to a line above the change, or `*** End of File` to require a match at the end.

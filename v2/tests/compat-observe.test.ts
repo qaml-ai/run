@@ -65,7 +65,7 @@ describe("pure mapping", () => {
     ].join("\n") };
     const name = "apply_patch";
     const id = "call_1|ctc_1";
-    const text = "Success. Updated the following files:\nA a\nM b\nR c -> d\nD e";
+    const text = "Success. Updated the following files:\nA a\nM b\nM d\nD e\n";
     const history: CmaHistoryMessage[] = [
       { seq: 1, runId: "run_t", role: "assistant", content: { toolCalls: [{ id, name, args }] }, createdAt: 1 },
       { seq: 2, runId: "run_t", role: "tool", content: { toolCallId: id, toolName: name, text }, createdAt: 2 },
