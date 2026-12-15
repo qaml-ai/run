@@ -27,10 +27,10 @@ import { accrueAgentTime, generationSpendUsd, refreshGenerationSpend } from "./m
 import { concreteModelId } from "../model-ids.ts";
 import { modelErrorFromProvider, scrubProviderError } from "./provider-errors.ts";
 import { type ActiveRunRow, type ActiveRunTracker, BG, type RunProgressEvent } from "./engine-shared.ts";
-import { markRunSpeed } from "./run-speed.ts";
+import { markFirstOutput, readFirstToolMs } from "./run-speed.ts";
 import { flushSettlement } from "./engine-billing.ts";
 import { recordEntryMeta } from "./engine-history.ts";
-import { captureTool } from "../otel-encoder.ts";
+import { captureTool } from "../agent/otel-tools.ts";
 import { runVerification } from "./engine-verify.ts";
 
 interface PiRunProgress {
@@ -472,28 +472,17 @@ export function firstOutputCallback(t: Engine): (() => void) | undefined {
   if (!sql.exec(`SELECT 1 FROM pi_submissions WHERE conversation_id = ? AND request_id = ? AND status = 'placed'`,
     ROOT_CONVERSATION_ID, JSON.stringify(tracker.runId)).toArray().length) return;
   return () => {
-    if (t.activeTracker === tracker && !tracker.settled) markRunSpeed(sql, tracker, "firstTokenMs");
+    if (t.activeTracker === tracker && !tracker.settled) markFirstOutput(sql, tracker);
   };
 }
 
-/** Read the first tool task's original start on dispatch and on reopen (a crash can split the
- * Pi commit and our usage write). Pi mints task and entry IDs in one sequence. Restrict the scan
- * to tasks after this prompt. Only a placed submission can still issue calls without an answer. */
 export function observeToolStarts(t: Engine, pi: Harness): void {
   const sql = t.host.ctx.storage.sql;
   const recordStart = (tracker: ActiveRunTracker) => {
-    const { start } = sql.exec<{ start: number | null }>(
-      `SELECT min(json_extract(t.record, '$.startedAt')) AS start
-         FROM pi_submissions s CROSS JOIN pi_tasks t
-        WHERE s.conversation_id = ? AND s.request_id = ?
-          AND t.conversation_id = s.conversation_id AND t.kind = ? AND t.abort_requested = 0
-          AND t.id > json_extract(s.record, '$.entry')
-          AND json_extract(t.record, '$.input.kind') = 'model'
-          AND json_extract(t.record, '$.input.assistant') > json_extract(s.record, '$.entry')
-          AND (s.status = 'placed' OR json_extract(t.record, '$.input.assistant') <= json_extract(s.record, '$.answer'))`,
-      ROOT_CONVERSATION_ID, JSON.stringify(tracker.runId), JSON.stringify(ToolTask.definition.name),
-    ).one();
-    if (start !== null) markRunSpeed(sql, tracker, "firstToolMs", start);
+    // V2-L44. Pi already saved the clock. The next usage checkpoint (or settlement) saves
+    // it on the run, and the same query restores it if the object reopens first.
+    const ms = readFirstToolMs(sql, tracker.runId, tracker.startedAt);
+    if (ms !== undefined) tracker.usage.firstToolMs = ms;
   };
   if (t.activeTracker && t.activeTracker.usage.firstToolMs === undefined) recordStart(t.activeTracker);
   pi.observeCommits({
@@ -709,6 +698,10 @@ function processCommittedEntry(t: Engine, tracker: ActiveRunTracker, entry: Entr
     }
   } else if (CamelRunUserEntry.is(entry) && entry.data.runId === tracker.runId) {
     tracker.lastMessageEntryId = entryNum;
+    // V2-L44. Use the prompt's write for first output instead. Pi already persisted the
+    // prompt and it emits no progress, so its cursor can ride the next checkpoint.
+    if (tracker.lastRepoCommit) recordEntryMeta(t, entryNum, tracker.runId, undefined, tracker.lastRepoCommit);
+    return;
   }
 
   // Pi persists transcript entries before publishing them. Save our delivery cursor

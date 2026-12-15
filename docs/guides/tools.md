@@ -244,7 +244,10 @@ its parent's opt-out. `builtins: ["history"]` is accepted and changes nothing, a
 
 - `history_search` (`{ query, limit?, role?, run_id?, after?, before? }`): full-text search (words, stemmed, or
   `"quoted phrases"`), best matches first, each with a snippet, its position (the history `seq`), run id, role and
-  date. The run making the call is left out.
+  date. The run making the call is left out. The tool returns JSON text with `query` and `hits`. With no matches,
+  `hits` is an empty array. Searches including this agent report index `coverage` (`scannedThrough` and `newest`).
+  Searches including stores report `storeIds`, `searchedAgents` and `skippedAgents`. With `scope: "all"`, each
+  hit has a `source` of `self` or `store`.
 - `history_read` (`{ position | run_id, before?, limit?, max_chars_per_message? }`): the messages around a position,
   or a run from its start, verbatim. A message longer than `max_chars_per_message` (default 4,000) is cut and says so.
 - `history_list` (`{ limit?, before_position? }`): runs and compactions, newest first, with positions, dates and
@@ -305,6 +308,10 @@ A script calls the agent's enabled tools as `await tools.<name>(args)` (custom, 
 deferred ones with `searchTools()`. With `files` enabled it also has `fs.readFile`, `fs.writeFile` and `fs.readdir`
 on the repository. `await fs.list("/tmp")` (an alias for `fs.readdir`) lists immediate children, including files
 created by bash while the VM is running. Use `list_files` for recursive listings. Large listings can be truncated.
+
+If `read` or `fs.readFile` cannot find `uploads/web/photo.jpg`, check the exact name with
+`await fs.readdir("uploads/web")`. Use `await fs.readdir("")` for the repository root. For a historical read,
+use `await tools.list_files({ path: "uploads/web", recursive: false, at })` with the same ref or commit.
 
 For classification, call `await camelrun.decide({ input: "refund", choices: ["billing", "support"] })`.
 Read `choice`, `confidence` and `scores` from the result. The default is `cloudflare/clef-2`. Alternatives include `cloudflare/clef`, `cloudflare/clef-omni`,

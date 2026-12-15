@@ -29,6 +29,73 @@ is the same power as editing or forking the agent. Errors use this shape.
 }
 ```
 
+## Suggested evals from traffic
+
+Open an agent’s **Evals** tab or choose **Suggested evals** from a definition’s menu. Add a goal if
+you want a judge to check it, then select **Suggest evals**. The Agents page also links to all open
+drafts. Generation and review make no model calls, start no trials and leave your agent unchanged.
+
+For example, scan a support agent with a tenant key that has both `agent:read` and `agent:run`.
+
+```http
+POST /v2/evals/suggestions
+Content-Type: application/json
+
+{"agent":"support","goal":"Only report a refund after confirming it."}
+```
+
+Use an agent ID or key, or replace `agent` with `definitionSlug`. The optional goal is up to 512
+characters. It becomes a proposed rubric. It does not establish that any past run met that goal.
+
+Scans also use [declared goals](API_V2.md#goals) automatically. A clean example with a recorded hit
+gets a **Preserve** reason naming the goal. A completed run that missed an applicable goal gets a
+**Prevent** reason. Misses and other failures take priority over hits. A definition scan checks each
+agent's ID and key as well as account-wide goals. Only enabled goals last updated by the time the run
+started can count as misses. Scans exclude failure counters. Conditional tool checks and runs with
+more than 64 tool calls can provide hits but lack conclusive evidence of a missed tool goal.
+Customer event goals use one draft per run. A miss counts after the event window closes. A later
+event linked to the run can correct that miss on rescan while the draft is unedited. A proposed
+rubric checks how the answer addresses the goal. It cannot verify external actions or conversions.
+
+The response reports `created` and `coverage`. A scan considers the newest 50 completed or failed
+runs started in the last seven days. `scanned` counts indexed runs, `truncated` indicates more,
+and `analyzed` counts usable examples. Deleted agents, swarm trials, batched inputs, admission
+failures and empty or oversized prompts are excluded. Agent scans also report admission refusals
+separately. When available, the scan matches examples from the tenant’s issues report by run ID.
+For definitions, those examples come from the account-wide report. Issue examples are sampled.
+Check `issues`, `issuesTruncated`, delivery drops and freshness lag before interpreting a quiet scan.
+
+- **Prevent** cases flag failures, tool errors or loops, issue examples including recoveries, and
+  unsuccessful or retried schema and rubric checks. A tool error can lead to a perfectly good recovery.
+  Check the evidence before forbidding a claim. A prompt test only grades the resulting answer.
+- **Preserve** cases use completed runs without those signals. A short answer can suggest an exact
+  or JSON check. Completion alone does not prove correctness. Pair a failed lookup case with a
+  confirmed refund case so a blanket refusal cannot pass both.
+- A draft includes the number of matching runs and up to five example links with response counts and
+  output tokens when available. Runs with the same task, config and signal can share a draft. Rescans
+  can refresh unedited evidence. Editing freezes the draft. Changing the target, config or goal can
+  yield a different suggestion.
+
+Treat traffic as untrusted. Inspect prompts, answers and rubrics for sensitive information or instructions
+before saving. Recognized credentials and emails are masked or omitted, but automatic redaction is incomplete.
+A draft retains proposed case content in the tenant eval store. Deleting the source agent or purging the
+source run from the user index makes the draft unavailable. Accepted prompts stay in the versioned set. `case.source` records
+`{agentId,runId,turn:1}` for reference only. Trials use `input.prompt` without history, attachments or
+recorded tool results. Running a set later can call models, judges and the chosen variant’s live tools.
+
+| Review step | Request |
+| --- | --- |
+| List drafts | `GET /v2/evals/suggestions` with optional `agent` or `definitionSlug`. Pass `nextCursor` as `cursor` for the next page. |
+| Inspect | `GET /v2/evals/suggestions/:id` returns the case, evidence, coverage and revision. Reads need `agent:read`. |
+| Edit | `PUT /v2/evals/suggestions/:id` with `{revision,case}`. Keep the case ID and source. Supply explicit graders. Code graders are forbidden. Use the returned revision for the next decision. |
+| Dismiss | `POST /v2/evals/suggestions/:id/dismiss` with `{revision}`. The draft body is removed and its fingerprint stays dismissed. |
+| Accept | `POST /v2/evals/suggestions/:id/accept` with `{"revision":2,"slug":"support","expectedVersion":4}`. Use 0 to create a set. |
+
+All writes also require `agent:run`. Acceptance appends to the reviewed set version, preserving existing
+cases and defaults. The reply includes `accepted: {slug,version,caseId}`. Repeat the same acceptance after
+a lost reply to get the same receipt. A stale revision, changed set or case ID collision returns 409.
+Review both the draft and set again before retrying.
+
 ## Eval sets
 
 ### `PUT /v2/evals/sets/:slug`
@@ -458,11 +525,12 @@ jq . <<< "$comparison"
 
 ## Hosted MCP tools
 
-Tenant Hosted MCP (`/mcp` and `/v2/mcp`) exposes seven eval tools over the same core validation, scope checks,
+Tenant Hosted MCP (`/mcp` and `/v2/mcp`) exposes eight eval tools over the same core validation, scope checks,
 and code-grader `env` redaction (`"***"`) as the REST routes:
 
 | Tool | Core route | Scope | Notes |
 | --- | --- | --- | --- |
+| `eval_suggestions` | `/v2/evals/suggestions` | `agent:read`, plus `agent:run` for writes | Choose `generate`, `list`, `get`, `edit`, `dismiss` or `accept` with `action`. Pass the route fields and any `id` at top level. |
 | `eval_set_upsert` | `PUT /v2/evals/sets/:slug` | `agent:run` | Creates or versions a set (`cases` paged if > 40 KB) |
 | `eval_set_get` | `GET /v2/evals/sets/:slug` / `GET /v2/evals/sets` | `agent:read` | Reads a set (`version?`, `cursor?`) or lists sets when `slug` is omitted |
 | `eval_run_start` | `POST /v2/evals/runs` | `agent:run` (`agent:admin` for `agent` variants) | Starts 1–5 variants with required `budget: { maxSpendUsd }` |
@@ -479,6 +547,114 @@ shortened fields with where to read the full data (`GET /v2/evals/...`).
 ## Follow-ups
 
 Config versions, online traffic splitting, the optimizer, the self-improving loop, confidence intervals and
-judge agreement are follow-ups. Promptfoo and JSONL import, creating cases from runs, trajectory, file and
-budget graders, human labels, per-case workspace seeds, CLI commands, console UI, SSE
+judge agreement are follow-ups. Promptfoo and JSONL import, trajectory, file and
+budget graders, human labels, per-case workspace seeds, CLI commands, a console trial runner, SSE
 progress and eval-agent transcript retention are also follow-ups.
+
+## Replay a decision from a recorded run
+
+A replay asks a model to continue a transcript with different instructions, tools, skills or a different model.
+For example, choose the turn after a refund lookup timed out to see whether revised instructions keep the
+agent from claiming the refund succeeded. Choose the turn before the lookup to test tool selection.
+
+1. Read `GET /v2/agents/:idOrKey/runs/:runId?include=replayPoints`. The run includes a `replayPoints` array.
+   Turn 1 follows this run's user input. Later turns follow all results of a tool round, including parallel calls.
+   Use the returned `turn` or the corresponding `atSeq` exactly as given.
+2. Send `POST /v2/agents/:idOrKey/runs/:runId/replay`. Starting a replay requires tenant scopes
+   `agent:read`, `agent:run` and `agent:admin`. Selecting skills also requires `skills:read` on an API key.
+
+```json
+{
+  "turn": 2,
+  "overrides": {
+    "instructions": "Only confirm a refund when the lookup succeeded. Explain a timeout.",
+    "builtins": [],
+    "builtinTools": [],
+    "tools": [{"name": "lookup", "description": "Read refund status", "parameters": {"type": "object"}}],
+    "skills": ["support/refunds"],
+    "model": "openrouter/deepseek/deepseek-v4.1-flash-1214"
+  },
+  "tools": "recorded",
+  "trials": 2,
+  "budget": {"maxSpendUsd": 1}
+}
+```
+
+3. The response is HTTP 202 with `{"id":"evr_…"}`. Read `GET /v2/evals/runs/:id` until `endedAt` is set.
+   Cancel with `POST /v2/evals/runs/:id/cancel`. Completed trials stay readable. Each POST starts a separate replay.
+4. Compare `replay.original.text` and `replay.original.calls` with each trial's `outputExcerpt` and `replay.calls`.
+   Text excerpts contain up to 2,000 characters. Calls are ordered names from the selected point onward.
+   The run uses `evalSet: "@replay"` and has no graders. Check each result's status even when the run completed.
+
+In hosted MCP, use `get_run` with `include: "replayPoints"` and pass any `nextReplayOffset` as `replayOffset`.
+Call `replay_run` with `agent`, `runId` and the same body fields. Read or cancel with `eval_run_get` or
+`eval_run_cancel`. In the console, open the agent's Runs tab, select a settled run and choose **Replay from a turn**.
+The resulting link reopens the comparison.
+
+### What changes in a trial
+
+- Exactly one of `turn` and `atSeq` is required. Each trial starts with the visible text history through that point,
+  including any active compaction summary. The continuation never sees future answers or tool results in advance.
+- By default the trial uses the recorded prompt and tool declarations at the cut, with the agent's current
+  model, thinking level and key scope. Set `overrides.instructions`, `model` or `thinkingLevel` to replace them.
+  Arrays replace whole lists. A `skills` override resolves current skill markdown once and puts it in the prompt.
+- Changing `builtins`, `builtinTools` or `overrides.tools` rebuilds a flat catalog from current agent settings
+  and the supplied lists. There is no MCP discovery. Custom tools accept only `name`, `description` and
+  `parameters`. Use empty arrays to clear lists. Top-level `tools` defaults to `"recorded"`. Live mode returns HTTP 400.
+- The next recorded round must match by namespace, tool name and arguments. Object key order and parallel call
+  order can differ. Array order matters. Duplicate calls consume distinct results in source order. Recorded
+  errors and web results replay like any other result. Codemode matches only the complete recorded call with
+  an unchanged catalog. An unmatched call, changed schema or incomplete batch ends the trial as `diverged`.
+  `replay.divergence` gives the turn, reason and expected and actual call names. A direct answer can finish early.
+- The trial runs through stateless model inference. It cannot invoke tools, mount a workspace, create an agent,
+  or append to the original history or customer run index. The eval owner discards the private fixture on completion.
+  Use only a model provider authorized to receive the transcript.
+- A positive total `budget.maxSpendUsd` is required. Trials run sequentially, from 1 (default) to 10, with a
+  600-second timeout per trial. New model responses incur normal charges, including the input tokens in the
+  prefix. Reused results incur no tool charges. A response can cross the budget. For the example model see
+  [OpenRouter pricing](https://openrouter.ai/deepseek/deepseek-v4.1-flash-1214). While `metrics.costPending` is
+  true, read the eval run again later. Final OpenRouter cost comes from OpenRouter's billed data.
+
+Replay supports settled, unbatched root runs with a complete text transcript. It rejects mixed or incomplete
+rounds, sensitive calls, detected secrets and media. The run and active context scans each allow 1,500,000 bytes.
+The complete private fixture must fit in one SQLite row (1,900,000 bytes with headroom). Provider-side search,
+automatic model routers and custom model endpoints are unsupported. If the eval owner loses an in-flight
+trial, the replay fails with `replay_interrupted` to avoid automatically charging for a second attempt.
+
+## Plan parallel work for a proposed change
+
+Send a proposal to `POST /v2/evals/work-breakdown` with `agent:read`. Pin the eval set version so
+everyone checks the same cases. Use the same fields with hosted MCP `eval_suggestions` and
+`action: "work_breakdown"`. Repeat with `cursor` set to `nextCursor` until it is null.
+
+```json
+{
+  "id": "change_7",
+  "target": { "agent": "support" },
+  "patch": {
+    "instructions": "Check the order status before promising a refund.",
+    "skills": ["order-lookup"]
+  },
+  "evalSet": "support",
+  "version": 4,
+  "caseIds": ["timeout", "confirmed"]
+}
+```
+
+In **Suggested evals → Plan parallel work**, paste the change with its `target`, `patch` and optional
+`id`. Enter the set, version and optional comma-separated case IDs, then choose **Create breakdown**
+and **Copy as JSON**. Use `{"definitionSlug":"support"}` as the target for a definition. Target and
+change ID are labels supplied by the caller. The planner reads only the tenant's eval set and checks
+case membership. Omit `caseIds` to require every case. Use public identifiers and omit credentials.
+
+The response contains `target`, optional `id` and ordered `chunks`. The example yields independent
+`instructions` and `skills` edits. Each has a scope, config paths, suggested model class, acceptance
+check and deliverable. Give each worker access to the relevant source separately. The export omits
+patch values, case contents and evidence. Return a patch and eval run ID per chunk. Compare cases
+tagged `protected` against the baseline and reject any regression. The final `integrate` chunk
+depends on all edits and requires the full set to pass.
+
+The patch uses eval variant overrides. Arrays replace whole lists, so one worker owns `tools` and
+another owns `skills`, including removals. Review `builtins` and `builtinTools` together as one access
+policy. Policy and `model` tradeoffs and integration call for a stronger model. The planner never
+dispatches work, runs evals, shares credentials, merges patches or changes the target.

@@ -28,11 +28,13 @@ import { draftIsDirty, type SettingsDraft } from "./agent/settings-save";
 const AgentSchedules = lazyNamed(() => import("./agent-schedules"), "AgentSchedules");
 const AgentFiles = lazyNamed(() => import("./agent/files"), "AgentFiles");
 const AgentRuns = lazyNamed(() => import("./agent/runs"), "AgentRuns");
+const SuggestedEvals = lazyNamed(() => import("./evals"), "SuggestedEvals");
 const AgentSettings = lazyNamed(() => import("./agent/settings"), "AgentSettings");
 
 const TABS = [
   { tab: undefined, label: "Chat" },
   { tab: "runs", label: "Runs" },
+  { tab: "evals", label: "Evals" },
   { tab: "files", label: "Files" },
   { tab: "schedules", label: "Schedules" },
   { tab: "settings", label: "Settings" },
@@ -41,7 +43,7 @@ const TABS = [
 type Dialog = "code" | "duplicate" | "summarize" | "clear" | "delete" | "stop";
 
 /**
- * One agent, as a page with URL tabs: Chat (no tab), Runs, Files, Schedules and Settings. The header names it, says
+ * One agent, as a page with URL tabs: Chat (no tab), Runs, Evals, Files, Schedules and Settings. The header names it, says
  * whether it's running, and holds the actions: Stop run while it runs, the rest in the `…` menu, Call from code first.
  * An agent a channel made is named by its channel and conversation; a channel's test agent says so, with the way back.
  */
@@ -237,6 +239,10 @@ export function AgentPage({ id }: { id: string }) {
       {current === "runs" ? (
         <Suspense fallback={<Skeleton className="h-64 w-full" />}>
           <AgentRuns agent={data} />
+        </Suspense>
+      ) : current === "evals" ? (
+        <Suspense fallback={<Skeleton className="h-64 w-full" />}>
+          <SuggestedEvals key={data.id} agent={data.id} />
         </Suspense>
       ) : current === "files" ? (
         <Suspense fallback={<Skeleton className="h-64 w-full" />}>

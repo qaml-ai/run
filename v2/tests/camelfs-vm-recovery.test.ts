@@ -143,6 +143,48 @@ describe("camelRun v2 camelFS VM recovery (reaper vs running command, lost conta
 
 
   describe("independent lineage recovery cases", { concurrency: 4 }, () => {
+  it("suggests a venv only for failed bash commands with pip's PEP 668 diagnostic on stderr", async () => {
+    const { apiKey } = await CamelRun.createTenant({
+      baseUrl: workerUrl, adminKey: ADMIN_SECRET, name: "cf-pip-tenant", initialCreditsUsd: 50,
+    });
+    const camel = new CamelRun({ baseUrl: workerUrl, apiKey });
+    const repo = await camel.repos.create({ name: "pip-repo" });
+    const agent = await camel.agents.upsert("cf-pip", {
+      model: "mock/default", repoId: repo.repoId, builtins: ["bash"],
+    });
+    const run = (command: string) => agent.run(`Run [CALL:bash ${JSON.stringify({ command })}]`);
+    const diagnostic = "echo 'error: externally-managed-environment'";
+    const failed = await run(`echo started; ${diagnostic} >&2; echo details >&2; exit 7`);
+    assert.match(failed.text, /started[\s\S]*error: externally-managed-environment[\s\S]*details/);
+    assert.match(failed.text, /Command exited with code 7/);
+    assert.match(failed.text, /details[\s\S]*python3 -m venv \.venv && \.venv\/bin\/python -m pip install/);
+
+    for (const command of [`${diagnostic} >&2`, `${diagnostic}; exit 1`, "echo 'ERROR: No matching distribution' >&2; exit 1"]) {
+      assert.doesNotMatch((await run(command)).text, /python3 -m venv/);
+    }
+  });
+
+  it("explains a malformed heredoc on timeout and leaves ordinary timeouts alone", async () => {
+    const { apiKey } = await CamelRun.createTenant({
+      baseUrl: workerUrl, adminKey: ADMIN_SECRET, name: "cf-heredoc-tenant", initialCreditsUsd: 50,
+    });
+    const camel = new CamelRun({ baseUrl: workerUrl, apiKey });
+    const repo = await camel.repos.create({ name: "heredoc-repo" });
+    const agent = await camel.agents.upsert("cf-heredoc", {
+      model: "mock/default", repoId: repo.repoId, builtins: ["bash"],
+    });
+    const run = (command: string) => agent.run(`Run [CALL:bash ${JSON.stringify({ command, timeout: 1 })}]`);
+    const broken = await run("cat <<'PY'\nbody\nPY > /dev/null");
+    assert.match(broken.text, /Command timed out after 1 seconds/);
+    assert.match(broken.text, /heredoc opened with <<'PY'/);
+    assert.match(broken.text, /PY > \/dev\/null/);
+    assert.match(broken.text, /must be alone on its line/);
+
+    const slow = await run("cat <<'PY'\nPY data\nPY\nsleep 30");
+    assert.match(slow.text, /Command timed out after 1 seconds/);
+    assert.doesNotMatch(slow.text, /heredoc|stdin/);
+  });
+
   it("keeps a running command alive past the idle timeout, reaps the idle VM with its late changes, and boots a fresh shell next", async () => {
     const { apiKey } = await CamelRun.createTenant({
       baseUrl: workerUrl,

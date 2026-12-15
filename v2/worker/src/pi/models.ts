@@ -2384,6 +2384,7 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
 // ---- `beforeProviderRequest` Hook (outputSchema, OpenRouter privacy) ----
 
 export interface ProviderRequestHookOptions {
+  recorded?: boolean;
   firstOutput?: () => (() => void) | undefined;
   /** Returns the active run's JSON Schema for structured output, if any. */
   getOutputSchema?: () => Record<string, unknown> | null | undefined;
@@ -2479,6 +2480,7 @@ export function createProviderRequestHook(
     // 2. OpenRouter zero-data-retention privacy flag
     if (model.provider === "openrouter") {
       ensureClone();
+      if (options?.recorded) next.plugins = [{ id: "web", enabled: false }];
       const existingProvider =
         next.provider && typeof next.provider === "object" && !Array.isArray(next.provider)
           ? (next.provider as Record<string, unknown>)
@@ -2514,6 +2516,8 @@ export function createProviderRequestExtension(options?: ProviderRequestHookOpti
 // ---- Stateless Pi Model Streaming (`POST /v2/runs`, `POST /v2/decisions`, dreaming) ----
 
 export interface StreamPiModelRequest {
+  recorded?: boolean;
+  thinkingLevel?: import("../types.ts").AgentConfig["thinkingLevel"];
   getRunStreamLimits?: StreamHooks["getRunStreamLimits"];
   onDiscard?: (usage: MeteredResponse) => Promise<void>;
   env: Env;
@@ -2657,6 +2661,7 @@ export async function* streamPiModel(
   }
 
   const requestHook = createProviderRequestHook({
+    recorded: req.recorded,
     getOutputSchema: () => req.outputSchema ?? null,
   });
 
@@ -2680,7 +2685,7 @@ export async function* streamPiModel(
     (model.api === "azure-openai-responses" ||
       model.api === "openai-responses" ||
       (model.api === "openai-completions" && model.provider === "openai"));
-  const defaultReasoning = defaultThinkingLevel(model.reasoning, model.provider) ?? undefined;
+  const defaultReasoning = req.thinkingLevel === "off" ? undefined : req.thinkingLevel ?? defaultThinkingLevel(model.reasoning, model.provider);
 
   const eventStream = models.streamSimple(model, piContext, {
     ...(req.signal ? { signal: req.signal } : {}),

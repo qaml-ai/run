@@ -1,7 +1,7 @@
 import { normalizeRunLimitsConfig, type RunLimitsConfig } from "../lib/run-limits.ts";
 // TenantDO agent index and definitions, run slots and leases, browser sessions, rate limits and run preparation.
 // Moved verbatim from the TenantDO class: each function takes the instance as `t` (see ./context.ts).
-import { deleteDestination, isOtelEnabled } from "./otel-outbox.ts";
+import { deleteDestination, isOtelEnabled, isTerminalReport } from "./otel-storage.ts";
 import type { AdmissionOrigin } from "../admission-events.ts";
 import { markRefusal, recordAdmissionEventSync, recordRefusalOnThrow } from "./admission-events.ts";
 import type { Tenant } from "./context.ts";
@@ -182,6 +182,8 @@ export async function releaseSlot(
   // Load before reading any state. Slot release and report indexing must commit together.
   const writer = reportOpts ? await import("./index-run-report.ts") : null;
   ensureSql(t);
+  const outbox = reportOpts && isTerminalReport(reportOpts.report) && isOtelEnabled(t.ctx.storage.sql, reportOpts.agentId)
+    ? await loadTraceOutbox() : undefined;
   const now = Date.now();
   const reportProfile = reportOpts && !neverInitialized(t) ? readProfileOrNull(t) : null;
   let afterCommit: (() => void) | undefined;
@@ -196,7 +198,7 @@ export async function releaseSlot(
       if (v <= now) t.ctx.storage.kv.delete(k);
     }
     if (writer && reportProfile && reportOpts) {
-      afterCommit = writer.applyRunReportsSync(t, reportProfile.id, reportOpts.agentId, [reportOpts.report], now);
+      afterCommit = writer.applyRunReportsSync(t, reportProfile.id, reportOpts.agentId, [reportOpts.report], outbox, now);
       reportAckSeq = reportOpts.report.seq;
     }
     if (hasPendingAdmissionQueueSync(t)) {
@@ -1011,15 +1013,28 @@ function billingSnapshot(t: Tenant, profile: TenantProfile, starterCreditUsd: nu
   };
 }
 
+// Load before transactionSync. The enqueue itself must still check the current destination
+// and commit with the run index, whether the report arrives at slot release or on replay.
+async function loadTraceOutbox() {
+  try {
+    return await import("./otel-outbox.ts");
+  } catch {
+    console.warn("OTLP outbox load failed");
+  }
+}
+
 export async function reportRunStates(t: Tenant, agentId: string, reports: RunReport[]): Promise<void> {
   if (!Array.isArray(reports) || !reports.length || reports.length > 50) return;
   const { applyRunReportsSync } = await import("./index-run-report.ts");
   if (neverInitialized(t)) return;
-  const profile = readProfileOrNull(t);
-  if (!profile) return;
   const validReports = reports.filter(isRunReport);
   if (!validReports.length) return;
-  const afterCommit = t.ctx.storage.transactionSync(() => applyRunReportsSync(t, profile.id, agentId, validReports));
+  ensureSql(t);
+  const outbox = validReports.some(isTerminalReport) && isOtelEnabled(t.ctx.storage.sql, agentId)
+    ? await loadTraceOutbox() : undefined;
+  const profile = readProfileOrNull(t);
+  if (!profile) return;
+  const afterCommit = t.ctx.storage.transactionSync(() => applyRunReportsSync(t, profile.id, agentId, validReports, outbox));
   afterCommit();
 }
 

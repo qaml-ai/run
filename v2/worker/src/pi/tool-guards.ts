@@ -5,7 +5,7 @@ import type { CodemodeGlobal } from "@earendil-works/pi-durable/codemode";
 import { CamelFsClient, normalizeRepoPath } from "../camelfs.ts";
 import { Buffer } from "node:buffer";
 import { tmpScratch, isTempScratchPath, resolveCamelEnvPath, type TmpScratchEntry } from "./camelfs-env.ts";
-import { writeRepoCommit } from "./write-repo.ts";
+import { createFileWriter } from "./write-repo.ts";
 import { readCapped } from "../lib/reliable.ts";
 import { imageHeader } from "../lib/image-header.ts";
 import { EGRESS_DEADLINES, withDeadline, readResponseBytesBounded } from "../lib/egress.ts";
@@ -146,6 +146,7 @@ export async function executeWebhookTool(
 
 export interface CodemodeFsGlobalsOptions {
   ensureLineage?: () => Promise<{ lineage: string; branch: string }>;
+  writeFile?: ReturnType<typeof createFileWriter>;
   tmpEntries?: Map<string, TmpScratchEntry>;
   hasLiveVmSession?: () => boolean;
   env: Env;
@@ -156,6 +157,7 @@ export interface CodemodeFsGlobalsOptions {
 }
 
 export function createCodemodeFsGlobals(opts: CodemodeFsGlobalsOptions): CodemodeGlobal[] {
+  const writeFile = opts.writeFile ?? createFileWriter();
   const entries = opts.tmpEntries ?? new Map<string, TmpScratchEntry>();
   const scratch = tmpScratch(entries, opts.ensureLineage ?? opts.ensureAgentRepository, opts.hasLiveVmSession);
   const assertFilesEnabled = (tool: "read" | "write" | "list_files"): AgentConfig => {
@@ -249,10 +251,10 @@ export function createCodemodeFsGlobals(opts: CodemodeFsGlobalsOptions): Codemod
         assertWorkspaceWritable(cfg.workspace, { puts: [{ path: filePath }] });
         const { repoId, lineage, branch } = await opts.ensureAgentRepository();
         const cfs = new CamelFsClient(opts.env, cfg.tenantId);
-        const out = await writeRepoCommit({
+        const out = await writeFile({
           cfs, repoId, lineage, branch, agentId: cfg.id, onFilesChanged: opts.onFilesChanged,
           onRepoCommit: (id, commit) => opts.onRepoCommit(cfg.tenantId, id, commit),
-        }, { message: `codemode write ${filePath}`, puts: [{ path: filePath, ...data, mode: 0o644 }] });
+        }, { path: filePath, ...data, mode: 0o644 }, `codemode write ${filePath}`);
         return JSON.parse(JSON.stringify(out));
       },
     },

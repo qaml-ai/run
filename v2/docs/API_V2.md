@@ -583,8 +583,39 @@ another store.
 | `since`, `until` | Half-open `[since, until)` time bounds (default last 7 days), in epoch ms or ISO-8601 timestamps. |
 | `limit`, `offset` | Page size (1–200, default 50) and offset (0–10,000). |
 
-Each issue includes `count`, `failedRunCount`, `recoveredCount`, `firstSeen`, `lastSeen`, `affectedUsers`,
-`exampleRuns` (with `consoleUrl`), `consoleUrl`, plus top-level `countName`, `scope` and delivery `coverage`.
+The top-level `count` is the number of issues on the page. `totalErrors` counts their errors.
+Each issue includes an error `count`, distinct `failedRunCount`, `recoveredCount` (errors on runs that
+completed), `firstSeen`, `lastSeen`, `affectedUsers`, `exampleRuns` with console links and a `consoleUrl`.
+OAuth sessions omit the sample error message.
+
+#### POST /v2/analytics/sql
+
+Send a single read-only query such as `{"sql":"SELECT model, COUNT(*) AS run_count FROM runs GROUP BY 1","limit":25}`.
+A tenant API key needs `agent:read`. SQL reads R2 Iceberg through Basin SQL and always filters each table
+by the authenticated tenant. The response includes `columns`, `rows`, `countName: "rows"`, `count`,
+`scope` with the submitted SQL, `limit`, `cut`, `truncated` and `coverage`. The default is 100 rows, with
+a maximum of 1,000 rows and 256 KiB per HTTP reply (40,000 bytes over MCP).
+
+Use `runs` for terminal events, `calls` for attempts and `errors` for failures. `admission_events`,
+`outcomes` and `events` select admission records, goal hits and customer events from the same stream as `runs`.
+SQL exposes the raw `actor` and the linked `user_id` at write time. Alias changes do not rewrite Iceberg.
+Queries fail with `400 sql_query_rejected` for unsupported SQL, `403 forbidden` for restricted spend
+reads, or `503 analytics_backend_unavailable` for an unavailable or unauthorized backend.
+See [Analytics SQL](ANALYTICS_SQL.md) for the catalog, accepted syntax, spend rules and examples.
+
+#### Coverage and OAuth spend
+
+Run, issue, admission and SQL reads include `countName`, `scope`, `cut` and `coverage`. Run and admission
+requests still take inclusive millisecond bounds. Their scope echoes a half-open interval with one
+millisecond added to the inclusive end. Check `coverage.truncated` for omitted rows or groups and
+`coverage.sampled` for sampling. `dataStartAt` and `freshnessLagMs` describe the tenant's source,
+with null for unknown values. Runs use indexed start times. Issues and SQL use Iceberg timestamps.
+Check `coverage.costs` before reporting spend. OpenRouter's billed data determines the final charge.
+
+Over OAuth, `costUsd` is omitted on individual runs and summary groups. `totals.costUsd` is available
+only on a complete account scan with no filters beyond time. Use the default window, `days`, or whole
+UTC days (`since` at 00:00:00.000Z and inclusive `until` at 23:59:59.999Z). SQL allows an ungrouped
+account `SUM(cost_usd)` with optional UTC midnight bounds.
 
 ### End users, goals and customer events
 
@@ -809,6 +840,10 @@ with `model_error` and is never executed. Stateless runs fail on the first empty
     VM of the agent boots from the snapshot. `env` (not secret) is set for the build and every command; `PATH`, `HOME`,
     `CAMELFS_*` and the layout's variables are refused. `gem` is refused (the image has no Ruby). Under a limited `network`
     pip, npm, cargo and go packages need `packageManagers: true`.
+  - `sandbox.packages.pip` creates a venv at `/opt/camelrun/env/python` and sets `VIRTUAL_ENV` and `PATH` for each
+    command. Without it, Debian protects system Python (PEP 668). If bash fails with pip's
+    `externally-managed-environment` error on stderr, the tool suggests a workspace venv. For example, run
+    `python3 -m venv .venv && .venv/bin/python -m pip install requests`, then use `.venv/bin/python` for scripts.
   - `sandbox.packages.system` installs Debian packages (`"units"`, or pinned `"units=2.24-1"`; Debian's name and version
     grammar, nothing else: no `:arch`, `/release`, URL, `.deb`, PPA or option, `400` otherwise; at most 500). They come
     only from Debian trixie's signed archive on the Debian CDN (`deb.debian.org`: trixie, trixie-updates and
@@ -1457,6 +1492,12 @@ require `agent:run`.
 
 | Route | Result |
 | --- | --- |
+| `POST /v2/evals/suggestions` | Generate [drafts from recent runs](EVALS.md#suggested-evals-from-traffic) for `agent` or `definitionSlug` with optional `goal`. All suggestion writes require both read and run scopes. |
+| `GET /v2/evals/suggestions` | List drafts. Optional `agent`, `definitionSlug` or `cursor`. |
+| `GET /v2/evals/suggestions/:id` | Inspect evidence, case and revision. |
+| `PUT /v2/evals/suggestions/:id` | Save an edited `case` at `revision`. |
+| `POST /v2/evals/suggestions/:id/dismiss` | Dismiss at `revision`. |
+| `POST /v2/evals/suggestions/:id/accept` | Append at `revision` to `slug` with `expectedVersion` (0 creates). A stale review returns 409. |
 | `PUT /v2/evals/sets/:slug` | Store cases and optional grader defaults. Returns the set (`201` on create, `200` on update). Identical content keeps the version. |
 | `GET /v2/evals/sets` | List current set summaries. |
 | `GET /v2/evals/sets/:slug?version=N` | Read a set. Omit `version` for the latest. |
@@ -1528,6 +1569,9 @@ See [Evals and offline A/B tests](EVALS.md) for request and response examples, g
   written per indexed message plus three per page. An object on code from before the tools has none until it updates;
   an explicit `history` sent to it (upsert, MCP `upsert_agent`/`configure_agent`, a channel, a delegated child) is
   `503 history_unconfirmed`, nothing stored.
+- `POST /v2/ops-alerts/test` sends one `ops.test` inline to the configured ops email recipients and matching webhooks.
+  Only the ops alert tenant may call it (`403 forbidden` otherwise). Returns `200 { eventId }` or
+  `503 ops_alert_test_failed` if no receiver matches or delivery fails. See [Monitoring](MONITORING.md#alerts).
 - `POST /v2/webhooks` / `GET /v2/webhooks` / `PATCH /v2/webhooks/:id` / `DELETE /v2/webhooks/:id` /
   `POST /v2/webhooks/:id/test` (HMAC-SHA256 `X-CamelRun-Signature` via Cloudflare Queue). An endpoint's `events` lists the types it gets; none (the default, or `null`, or `[]`) is `["*"]`, every type except opt-in ones.
   - `POST /v2/webhooks` is idempotent. If the account already has an enabled webhook with the same `url` and the
@@ -1859,5 +1903,5 @@ Both reads require `agent:read` and use the authenticated tenant. Unknown or inv
   `avgWaitMs`, `p90WaitMs` (nearest rank) and `maxWaitMs` use measured waits, including `dequeued` and
   `queue_expired`. They are null without samples. One run may have several events.
 
-Reads cover at most 30 days and the latest 50,000 events. The tenant rate, concurrency and queue producers
-are pending integration. Channel rate refusals and orphan queue expirations can already appear.
+Coverage describes this tenant's retained admission log. Admission events carry no charges
+(`coverage.costs` is null). Reads cover at most 30 days and the latest 50,000 events. Recording is best effort.

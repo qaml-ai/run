@@ -46,6 +46,7 @@ const {
   boundEvalRunsListReply,
   boundEvalSetReply,
   boundEvalSetsListReply,
+  boundReplayPointsReply,
   MAX_EVAL_REPLY_BYTES,
   MCP_ERROR_CHARS,
   MCP_EXCERPT_CHARS,
@@ -133,6 +134,35 @@ function makeRun(overrides: Partial<EvalRunView> = {}): EvalRunView {
 }
 
 describe("Hosted MCP eval reply bounds (hosted-mcp-evals.ts)", () => {
+  it("pages replay points without dropping a turn or splitting JSON", () => {
+    const points = Array.from({ length: 800 }, (_, i) => ({ turn: i + 1, atSeq: 2 * i + 1, after: "read" }));
+    const seen: unknown[] = [];
+    while (seen.length < points.length) {
+      const page = boundReplayPointsReply("run_1", points, seen.length);
+      assert.ok(utf8Bytes(page) <= MAX_EVAL_REPLY_BYTES);
+      assert.ok(page.replayPoints.length > 0);
+      seen.push(...page.replayPoints);
+      assert.equal(page.nextReplayOffset, seen.length < points.length ? seen.length : null);
+    }
+    assert.deepEqual(seen, points);
+  });
+
+  it("keeps the divergence turn when a replay's call lists exceed the reply budget", () => {
+    const calls = Array<string>(5_000).fill("lookup");
+    const run = makeRun({
+      replay: { agentId: "agt_1", runId: "run_1", turn: 2, atSeq: 4, original: { calls, text: "Done" } },
+      results: [{
+        ...makeResult(1), status: "diverged", score: null, graders: [],
+        replay: { calls, divergence: { turn: 3, expected: calls, actual: ["new_tool"] } },
+      }],
+    });
+    const out = boundEvalRunReply(run);
+    assert.ok(utf8Bytes(out) <= MAX_EVAL_REPLY_BYTES);
+    assert.ok((out.truncated as Record<string, string>).replay);
+    assert.equal((out.results as CaseResult[])[0]!.replay?.divergence?.turn, 3);
+    assert.ok(utf8Bytes(boundEvalRunsListReply({ runs: [run], nextCursor: null })) <= MAX_EVAL_REPLY_BYTES);
+  });
+
   it("keeps small eval runs untouched without truncated metadata and orders head fields before results", () => {
     const small = makeRun();
     const out = boundEvalRunReply(small, { includeResults: true });
@@ -448,7 +478,7 @@ describe("Evals over Hosted MCP (/v2/mcp)", () => {
     ],
   };
 
-  it("lists all 7 eval tools with object schemas, annotations, instructions, and read_docs", async () => {
+  it("lists all 8 eval tools with object schemas, annotations, instructions, and read_docs", async () => {
     const init = await rpc("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "t", version: "1" } });
     assert.match(String(init.result?.instructions ?? ""), /eval_set_upsert.*eval_run_start/);
 
@@ -456,6 +486,7 @@ describe("Evals over Hosted MCP (/v2/mcp)", () => {
     const tools = list.result.tools as Array<{ name: string; inputSchema: Record<string, any>; annotations?: Record<string, unknown> }>;
     const byName = new Map(tools.map((t) => [t.name, t]));
     const expected = [
+      "eval_suggestions",
       "eval_set_upsert",
       "eval_set_get",
       "eval_run_start",
@@ -469,11 +500,15 @@ describe("Evals over Hosted MCP (/v2/mcp)", () => {
       assert.ok(tool, `Missing tool ${name}`);
       assert.equal(tool.inputSchema.type, "object", `${name} inputSchema.type`);
     }
+    assert.deepEqual(byName.get("replay_run")!.inputSchema.required, ["agent", "runId", "budget"]);
+    assert.ok(byName.get("get_run")!.inputSchema.properties.include.enum.includes("replayPoints"));
     assert.deepEqual(byName.get("eval_set_upsert")!.inputSchema.required, ["slug", "cases"]);
     assert.deepEqual(byName.get("eval_run_start")!.inputSchema.required, ["evalSet", "variants", "budget"]);
     assert.deepEqual(byName.get("eval_run_get")!.inputSchema.required, ["id"]);
     assert.deepEqual(byName.get("eval_run_cancel")!.inputSchema.required, ["id"]);
     assert.deepEqual(byName.get("eval_compare")!.inputSchema.required, ["runs"]);
+    assert.deepEqual(byName.get("eval_suggestions")!.inputSchema.required, ["action"]);
+    assert.equal(byName.get("eval_suggestions")!.annotations?.readOnlyHint, false);
 
     for (const name of ["eval_set_get", "eval_run_get", "eval_runs_list", "eval_compare"]) {
       assert.equal(byName.get(name)!.annotations?.readOnlyHint, true, `${name} readOnlyHint`);
@@ -485,8 +520,10 @@ describe("Evals over Hosted MCP (/v2/mcp)", () => {
 
     const docs = await call("read_docs", { topic: "evals" });
     assert.ok(!docs.isError, docs.text);
+    assert.match(docs.text, /replay_run/);
     assert.match(docs.text, /eval_set_upsert/);
     assert.match(docs.text, /eval_compare/);
+    assert.match(docs.text, /eval_suggestions/);
   });
 
   it("eval_set_upsert and eval_set_get: versions sets, lists sets, and validates slug/version", async () => {
@@ -521,6 +558,114 @@ describe("Evals over Hosted MCP (/v2/mcp)", () => {
     const versionOnly = await call("eval_set_get", { version: 1 });
     assert.ok(versionOnly.isError);
     assert.match(versionOnly.text, /invalid_request/);
+  });
+
+  it("exports disjoint work in stable order with identical REST and MCP acceptance checks", async () => {
+    const path = "/v2/evals/work-breakdown";
+    const patch = {
+      model: "private-model", instructions: "private transcript", skills: ["private-skill"],
+      tools: [{ name: "private", description: "private details", headers: { authorization: "private" } }],
+      builtins: [], builtinTools: [],
+    };
+    const input = { id: "chg_1", target: { agent: "desk" }, patch, evalSet: "triage", version: 1, caseIds: ["never"] };
+    const rest = await api("POST", path, input);
+    assert.equal(rest.status, 200);
+    assert.doesNotMatch(rest.text, /private|refund please|zebra|Refund order/);
+    const reordered = Object.fromEntries(Object.entries(patch).reverse());
+    const mcp = await call("eval_suggestions", { action: "work_breakdown", ...input, patch: reordered });
+    assert.deepEqual(mcp.json, { ...rest.json, nextCursor: null });
+    const chunks = rest.json.chunks as Record<string, any>[];
+    const edits = chunks.slice(0, -1);
+    const integration = chunks.at(-1)!;
+    assert.deepEqual(edits.flatMap(c => c.paths).sort(), Object.keys(patch).map(k => "/" + k).sort());
+    assert.equal(new Set(chunks.map(c => c.id)).size, chunks.length);
+    assert.equal(edits.find(c => c.id === "model")?.modelClass, "stronger");
+    assert.equal(edits.find(c => c.id === "instructions")?.modelClass, "fast-small");
+    for (const c of chunks) {
+      assert.equal(c.acceptance.evalSet, "triage");
+      assert.equal(c.acceptance.version, 1);
+      assert.match(c.acceptance.check, /no regression on protected cases/);
+      assert.match(c.deliverable, /patch plus eval run ID/);
+      if (c !== integration) {
+        assert.deepEqual(c.dependsOn, []);
+        assert.deepEqual(c.acceptance.caseIds, ["never"]);
+      }
+    }
+    assert.deepEqual(integration.dependsOn, edits.map(c => c.id));
+    assert.equal(integration.acceptance.fullSet, true);
+    assert.deepEqual(integration.acceptance.caseIds, triageSet.cases.map(c => c.id));
+    assert.equal((await api("POST", path, input, otherKey)).status, 404);
+    for (const invalid of [{ patch: {} }, { patch: { network: true } }, { caseIds: ["missing"] },
+      { patch: { skills: "private" } }, { target: { agent: "sk-private" } }]) {
+      const bad = await api("POST", path, { ...input, ...invalid });
+      assert.equal(bad.status, 400);
+      assert.doesNotMatch(bad.text, /private/);
+    }
+  });
+
+  it("pages whole chunks without dropping acceptance IDs on large sets", async () => {
+    const ids = Array.from({ length: 200 }, (_, i) => `case-${i}-${"x".repeat(115)}`);
+    const cases = ids.map(id => ({ id, input: { prompt: "example" } }));
+    const saved = await call("eval_set_upsert", { slug: "work", defaults: triageSet.defaults, cases });
+    assert.ok(!saved.isError, saved.text);
+    const args = { action: "work_breakdown", target: { definitionSlug: "help" }, evalSet: "work",
+      version: 1, patch: { instructions: "", skills: [] } };
+    let cursor: string | null = null;
+    for (const id of ["instructions", "skills", "integrate"]) {
+      const result = await call("eval_suggestions", { ...args, cursor: cursor ?? undefined });
+      assert.ok(!result.isError);
+      assert.ok(utf8Bytes(result.json) <= MAX_EVAL_REPLY_BYTES);
+      assert.equal(result.json.chunks.length, 1);
+      assert.equal(result.json.chunks[0].id, id);
+      assert.deepEqual(result.json.chunks[0].acceptance.caseIds, ids);
+      cursor = result.json.nextCursor;
+    }
+    assert.equal(cursor, null);
+  });
+
+  it("generates and reviews suggested evals from indexed runs through one tool", async () => {
+    const agent = "suggest-source";
+    const path = `/v2/agents/${agent}`;
+    assert.equal((await api("PUT", path, { model: "mock/default" })).status, 201);
+    const ok = await api("POST", path + "/runs", { prompt: "Confirm order 412.", wait: true });
+    assert.equal(ok.json.status, "completed");
+    const failed = await api("POST", path + "/runs", { prompt: "[CALL:history_list({})]", maxSteps: 1, wait: true });
+    assert.equal(failed.json.status, "failed");
+    const deadline = Date.now() + 30_000;
+    while ((await api("GET", `/v2/runs?agent=${agent}&status=completed,failed`)).json.runs.length < 2) {
+      assert.ok(Date.now() < deadline, "waiting for both run reports");
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    const suggest = async (action: string, args: Record<string, unknown>) => {
+      const result = await call("eval_suggestions", { action, ...args });
+      assert.ok(!result.isError, result.text);
+      assert.ok(utf8Bytes(result.json) <= MAX_EVAL_REPLY_BYTES);
+      return result.json;
+    };
+    const generated = await suggest("generate", { agent });
+    assert.equal(generated.coverage.scanned, 2);
+    const { suggestions } = await suggest("list", { agent });
+    const preserve = suggestions.find((s: { direction: string }) => s.direction === "preserve");
+    const prevent = suggestions.find((s: { direction: string }) => s.direction === "prevent");
+    assert.ok(preserve && prevent);
+    const { id, revision } = preserve;
+    const detail = await suggest("get", { id });
+    assert.equal(detail.evidence[0].runId, ok.json.id);
+    assert.match((await call("eval_suggestions", { action: "get", id }, otherKey)).text, /404/);
+    const edited = await suggest("edit", { id, revision, case: {
+      ...detail.case, input: { prompt: "Confirm order 413." }, graders: [{ type: "contains", value: "413" }],
+    } });
+    assert.ok(edited.revision > revision);
+    const slug = "reviewed-orders";
+    const args = { id, slug, expectedVersion: 0 };
+    assert.match((await call("eval_suggestions", { action: "accept", ...args, revision })).text, /409/);
+    const accepted = await suggest("accept", { ...args, revision: edited.revision });
+    assert.deepEqual(accepted.accepted, { slug, version: 1, caseId: detail.case.id });
+    assert.equal((await call("eval_set_get", { slug })).json.cases[0].input.prompt, "Confirm order 413.");
+    const dismissed = await suggest("dismiss", { id: prevent.id, revision: prevent.revision });
+    assert.equal(dismissed.state, "dismissed");
+    await suggest("generate", { agent });
+    assert.deepEqual((await suggest("list", { agent })).suggestions, []);
   });
 
   it("never exposes code-grader env values and keeps them when round-tripped", async () => {
@@ -650,6 +795,35 @@ describe("Evals over Hosted MCP (/v2/mcp)", () => {
     assert.equal(agent.json.model, "mock/echo");
   });
 
+  it("discovers a run's cut, replays it with a model override and reads both outputs", async () => {
+    const agent = "replay-bot";
+    const created = await call("upsert_agent", { key: agent, model: "mock/echo", builtins: [] });
+    assert.ok(!created.isError, created.text);
+    const original = await call("send_message", { agent, message: "support ticket" });
+    assert.ok(!original.isError, original.text);
+    const runId = original.json.runId;
+    const points = await call("get_run", { agent, runId, include: "replayPoints" });
+    assert.ok(!points.isError, points.text);
+    assert.equal(points.json.replayPoints.length, 1);
+    const detail = await api("GET", `/v2/agents/${agent}/runs/${runId}?include=replayPoints`);
+    assert.deepEqual(points.json.replayPoints, detail.json.replayPoints);
+    const { turn, atSeq } = points.json.replayPoints[0];
+    assert.equal(turn, 1);
+    const input = { agent, runId, atSeq, budget: { maxSpendUsd: 1 }, overrides: { model: "mock/default" } };
+    assert.ok((await call("replay_run", input, otherKey)).isError);
+    assert.ok((await call("replay_run", { ...input, turn })).isError);
+    const started = await call("replay_run", input);
+    assert.ok(!started.isError, started.text);
+    const { id } = started.json;
+    await waitForRun(id);
+    const result = await call("eval_run_get", { id });
+    assert.ok(!result.isError, result.text);
+    assert.equal(result.json.replay.atSeq, atSeq);
+    assert.equal(result.json.replay.original.text, "support ticket");
+    assert.equal(result.json.results[0].outputExcerpt, "[mock/default] support ticket");
+    assert.deepEqual(result.json.results[0].replay.calls, []);
+  });
+
   it("cancels an in-flight run via eval_run_cancel", async () => {
     const up = await call("eval_set_upsert", {
       slug: "slow",
@@ -717,13 +891,16 @@ describe("Evals over Hosted MCP (/v2/mcp)", () => {
     const readOnlyKey = String(readOnlyRes.json.token);
 
     assert.ok(!(await call("eval_set_get", { slug: "triage" }, readOnlyKey)).isError);
+    assert.ok(!(await call("eval_suggestions", { action: "list" }, readOnlyKey)).isError);
     assert.ok(!(await call("eval_runs_list", { evalSet: "triage" }, readOnlyKey)).isError);
     assert.ok(!(await call("eval_run_get", { id: abRunId, results: false }, readOnlyKey)).isError);
     assert.ok(!(await call("eval_compare", { runs: [abRunId, abRunId], variants: ["echo", "default"] }, readOnlyKey)).isError);
 
     for (const [name, args] of [
+      ["eval_suggestions", { action: "generate", agent: "triage-bot" }],
       ["eval_set_upsert", { slug: "denied", cases: [{ id: "a", input: { prompt: "x" }, graders: [{ type: "contains", value: "x" }] }] }],
       ["eval_run_start", { evalSet: "triage", budget: { maxSpendUsd: 1 }, variants: [{ name: "a", config: { model: "mock/echo" } }] }],
+      ["replay_run", { agent: "triage-bot", runId: "run_any", turn: 1, budget: { maxSpendUsd: 1 } }],
       ["eval_run_cancel", { id: abRunId }],
     ] as const) {
       const denied = await call(name, args as Record<string, unknown>, readOnlyKey);

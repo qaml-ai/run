@@ -530,12 +530,10 @@
       "feature": "console",
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#secrets",
-      "note": "Seals console session cookies; the same value on both Workers",
+      "note": "Seals console session cookies; the same value on all three Workers",
       "production": {
         "api": {
-          "pending": "missing: scan login on this Worker stays off without it although SCAN_LOGIN_* are set",
-          "owner": "Vercantez",
-          "since": "2026-12-01",
+          "required": true,
           "source": "same-as:ingress"
         },
         "ingress": {
@@ -544,9 +542,7 @@
           "note": "no copy outside the Worker (Varlock spike #1693)"
         },
         "tenant": {
-          "pending": "missing: TenantDO.redeemScanLoginToken needs it once scan login is enabled on the API Worker",
-          "owner": "Vercantez",
-          "since": "2026-12-01",
+          "required": true,
           "source": "same-as:ingress"
         }
       }
@@ -1669,21 +1665,30 @@
       "feature": "signup",
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#sign-up-and-abuse-controls",
-      "note": "Operator tenant whose webhooks get abuse alerts",
+      "note": "Operator tenant for ops and abuse alerts by webhook or email",
       "production": {
         "api": {
-          "pending": "missing: no alert is delivered anywhere; the tenant exists (aws:camelrun/v2/production/ops-alerts), make required once its receiver webhook is subscribed and the var is set",
-          "owner": "Vercantez",
-          "since": "2026-12-01",
+          "required": true,
           "source": "dashboard"
         },
         "tenant": {
-          "pending": "missing: TenantDO abuse alerts need it once the ops alert tenant exists",
-          "owner": "Vercantez",
-          "since": "2026-12-01",
+          "required": true,
           "source": "same-as:api"
         }
       }
+    },
+    {
+      "name": "OPS_ALERT_EMAIL",
+      "kind": "var",
+      "workers": [
+        "api",
+        "tenant"
+      ],
+      "required": "optional",
+      "feature": "signup",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#sign-up-and-abuse-controls",
+      "note": "Comma-separated recipients for all ops alerts. Requires OPS_ABUSE_ALERT_TENANT_ID and the EMAIL binding"
     },
     {
       "name": "OPS_INTERNAL_DOMAINS",

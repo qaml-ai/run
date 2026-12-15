@@ -1,7 +1,8 @@
+import type { Env } from "./types.ts";
+
 /**
- * Every event type camelRun sends to the ops alert tenant (`OPS_ABUSE_ALERT_TENANT_ID`): `sendOpsAlert` (canary.ts) and
- * the abuse events (tenant/abuse.ts). The ops `health` report checks that the tenant's enabled webhooks subscribe to all
- * of them, and delivery logs `ops_alert_undelivered` when none does. Add a type here when adding an ops alert.
+ * Automatic alerts from sendOpsAlert and tenant/abuse.ts. Health checks receiver coverage for all of them.
+ * The manual ops.test uses the same delivery path without requiring existing webhooks to subscribe to it.
  */
 export const OPS_ALERT_EVENT_TYPES = [
   "ops.canary_failed",
@@ -20,8 +21,12 @@ export const OPS_ALERT_EVENT_TYPES = [
   "tenant.vms_resumed",
 ] as const;
 
-const OPS_ALERT_EVENTS: ReadonlySet<string> = new Set(OPS_ALERT_EVENT_TYPES);
+const OPS_ALERT_EVENTS: ReadonlySet<string> = new Set([...OPS_ALERT_EVENT_TYPES, "ops.test"]);
 
 export function isOpsAlertEvent(eventType: string): boolean {
   return OPS_ALERT_EVENTS.has(eventType);
+}
+
+export function opsEmailRecipients(env: Pick<Env, "OPS_ALERT_EMAIL">): string[] {
+  return [...new Set((env.OPS_ALERT_EMAIL ?? "").split(",").map((s) => s.trim()).filter(Boolean))];
 }

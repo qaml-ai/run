@@ -141,14 +141,17 @@ describe("Hosted MCP channels & webhooks (hosted-mcp-integrations.ts)", { timeou
     return { status: res.status, json, text };
   }
 
-  const { rpc, call } = createMcpClient({
-    send: (init) => fetch(`${base}/v2/mcp`, { method: "POST", ...init }),
+  const client = (headers: Record<string, string> = {}) => createMcpClient({
+    send: (init) => fetch(`${base}/v2/mcp`, {
+      method: "POST", ...init, headers: { ...init.headers, ...headers },
+    }),
     defaultBearer: () => tenantA.apiKey,
     onRawText: (raw) => {
       allTexts.push(raw);
       mcpTexts.push(raw);
     },
   });
+  const { rpc, call } = client();
 
   before(async () => {
     const readBody = async (req: IncomingMessage) => {
@@ -226,6 +229,8 @@ describe("Hosted MCP channels & webhooks (hosted-mcp-integrations.ts)", { timeou
         ADMIN_SECRET: ADMIN,
         VAULT_SECRET: VAULT,
         DEFAULT_MODEL: "mock/echo",
+        EMAIL_OUTBOX: "memory",
+        OPS_ALERT_EMAIL: "ops@example.invalid",
         CHANNEL_TELEGRAM_API_URL: `${stubOrigin}/tg`,
         CHANNEL_SLACK_API_URL: `${stubOrigin}/slack/api`,
         CHANNEL_PUBLIC_URL: "https://run.example",
@@ -352,7 +357,7 @@ describe("Hosted MCP channels & webhooks (hosted-mcp-integrations.ts)", { timeou
     assert.equal(byName.get("webhooks_write")!.annotations?.destructiveHint, true);
     assert.deepEqual(byName.get("channels_read")!.inputSchema.properties.action.enum, ["list", "get", "events"]);
     assert.deepEqual(byName.get("channels_write")!.inputSchema.properties.action.enum, ["create", "update", "delete", "pair", "test"]);
-    assert.deepEqual(byName.get("webhooks_write")!.inputSchema.properties.action.enum, ["create", "update", "delete", "test"]);
+    assert.deepEqual(byName.get("webhooks_write")!.inputSchema.properties.action.enum, ["create", "update", "delete", "test", "test_ops_alert"]);
     for (const tool of tools) {
       assert.ok(!/notify.?secret/i.test(tool.name), `notify-secret must be held back: ${tool.name}`);
     }
@@ -574,6 +579,34 @@ describe("Hosted MCP channels & webhooks (hosted-mcp-integrations.ts)", { timeou
     const delAgain = await call("channels_write", { action: "delete", channelId: tgId, confirm: true });
     assert.ok(delAgain.isError);
     assert.match(delAgain.text, /404 \(not_found\)/);
+  });
+
+  it("only the ops tenant can send a test alert via REST or MCP, even without webhooks", async () => {
+    const path = "/v2/ops-alerts/test";
+    const headers = { "x-test-ops-tenant": tenantA.tenantId };
+    const { call } = client(headers);
+    const args = { action: "test_ops_alert" };
+    assert.equal((await api("POST", path)).status, 403, "no ops tenant configured");
+    assert.equal((await api("POST", path, undefined, tenantB.apiKey, headers)).status, 403);
+    const denied = await call("webhooks_write", args, tenantB.apiKey);
+    assert.ok(denied.isError);
+    assert.match(denied.text, /403/);
+
+    const rest = await api("POST", path, undefined, tenantA.apiKey, headers);
+    assert.equal(rest.status, 200);
+    const mcp = await call("webhooks_write", args);
+    assert.ok(!mcp.isError, mcp.text);
+    assert.notEqual(rest.json.eventId, mcp.json.eventId);
+    const outbox = await api("GET", "/v2/admin/email/outbox", undefined, "", { "X-Admin-Key": ADMIN });
+    assert.equal(outbox.status, 200);
+    assert.equal(outbox.json.messages.length, 2);
+    for (const [index, id] of [rest.json.eventId, mcp.json.eventId].entries()) {
+      assert.ok(typeof id === "string" && id);
+      const message = outbox.json.messages[index];
+      assert.equal(message.to, "ops@example.invalid");
+      assert.match(message.subject, /ops\.test/);
+      assert.ok(message.text.includes(id));
+    }
   });
 
   it("covers full webhooks lifecycle, SSRF, secret redaction, secretCredential, and signed test delivery", async () => {

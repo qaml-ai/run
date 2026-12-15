@@ -218,6 +218,11 @@ export type ExecCommitTiming = CommitTiming & {
   totalMs?: number;
 };
 
+function workspaceInUse(ref: string, holder: string | null, vmId?: string, lineage?: string): ApiError {
+  logEvent("camelfs_ref_leased", { ref, holder, vmId, lineage });
+  return new ApiError(409, "ref_leased", "The workspace VM is currently in use by another agent. Retry shortly or use a separate branch or workspace.");
+}
+
 function newCommitTiming(): CommitTiming {
   return { daemonCollectMs: 0, daemonEncodeMs: 0, collectWaitMs: 0, decodeHashMs: 0, admitMs: 0, largePutMs: 0, blobCopyMs: 0, hotWriteMs: 0, blobUploads: 0, blobParts: 0, files: 0, bytes: 0, blobs: 0, blobBytes: 0 };
 }
@@ -631,6 +636,13 @@ function isVmLostError(err: unknown): boolean {
 // Older daemons return container_404 for an unknown endpoint. A missing file is a real error.
 function isVmTmpUnavailable(err: unknown): boolean {
   return isVmLostError(err) || (err instanceof ApiError && err.status === 404 && err.code !== "not_found");
+}
+
+// V2-L48: a missing read should not implicitly list names that require separate access.
+function missingPath(path: string): ApiError {
+  const slash = path.lastIndexOf("/");
+  const folder = slash < 0 ? 'repository root ("")' : `parent folder ${JSON.stringify(path.slice(0, slash))}`;
+  return new ApiError(404, "not_found", `path ${JSON.stringify(path)} not found. List the ${folder} at the same revision to check the exact name.`);
 }
 
 function sameTreeEntry(a: TreeEntry | undefined, b: TreeEntry | undefined): boolean {
@@ -2667,12 +2679,12 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     // A read-only agent moves no ref: a checkpoint or a branch reset is a write it must not make.
     if (this.holderPolicies((req.holder ?? "").trim(), runningVm).length > 0) throw workspaceReadOnlyError();
     if (runningVm && runningVm.lease_expires_at > now && runningVm.holder !== (req.holder ?? "")) {
-      throw new ApiError(409, "ref_leased", `ref "${refName}" has an active VM leased by "${runningVm.holder}"`);
+      throw workspaceInUse(refName, runningVm.holder, runningVm.vm_id);
     }
 
     const existing = this.getRefRow(refName);
     if (existing && existing.lease_holder && existing.lease_expires_at > now && existing.lease_holder !== (req.holder ?? "")) {
-      throw new ApiError(409, "ref_leased", `ref "${refName}" is leased by "${existing.lease_holder}"`);
+      throw workspaceInUse(refName, existing.lease_holder);
     }
     if (req.expectedCommit && (!existing || existing.commit_hash !== req.expectedCommit)) {
       throw new ApiError(
@@ -2741,7 +2753,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const activeLease = row.lease_holder && row.lease_expires_at > now;
     if (req.release) {
       if (activeLease && row.lease_holder !== holder) {
-        throw new ApiError(409, "ref_leased", `ref "${refName}" is leased by "${row.lease_holder}"`);
+        throw workspaceInUse(refName, row.lease_holder);
       }
       if (!req.expectedEpoch || row.lease_epoch === req.expectedEpoch) {
         this.sql.exec(`UPDATE refs SET lease_holder = NULL, lease_expires_at = 0 WHERE name = ?`, refName);
@@ -2757,7 +2769,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     }
 
     if (activeLease && row.lease_holder !== holder) {
-      throw new ApiError(409, "ref_leased", `ref "${refName}" is leased by "${row.lease_holder}"`);
+      throw workspaceInUse(refName, row.lease_holder);
     }
 
     const nextEpoch = row.lease_epoch + 1;
@@ -2880,7 +2892,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const curRef = this.getRefRow(refName);
     if (!curRef) throw new ApiError(404, "not_found", `ref "${refName}" not found`);
     if (curRef.lease_holder && curRef.lease_expires_at > now && curRef.lease_holder !== holder) {
-      throw new ApiError(409, "ref_leased", `ref "${refName}" is leased by "${curRef.lease_holder}"`);
+      throw workspaceInUse(refName, curRef.lease_holder);
     }
     if (req.expectedCommit && curRef.commit_hash !== req.expectedCommit) {
       throw new ApiError(
@@ -2900,11 +2912,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       if (runningVm.lease_expires_at <= now) {
         await this.stopVmInternal(runningVm.vm_id, true, { force: true });
       } else {
-        throw new ApiError(
-          409,
-          "ref_leased",
-          `ref "${refName}" has an active VM (${runningVm.vm_id}) leased by "${runningVm.holder}"`,
-        );
+        throw workspaceInUse(refName, runningVm.holder, runningVm.vm_id);
       }
     }
 
@@ -3044,7 +3052,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         const rebasing = before.commit_hash !== latestRef.commit_hash;
         if (rebasing) {
           if (before.lease_holder && before.lease_expires_at > now && before.lease_holder !== holder) {
-            throw new ApiError(409, "ref_leased", `ref "${refName}" is leased by "${before.lease_holder}"`);
+            throw workspaceInUse(refName, before.lease_holder);
           }
           const currentEntries = await this.getTreeFast(before.tree_hash);
           const currentTreeMap = new Map<string, TreeEntry>(currentEntries.map((e) => [e.path, e]));
@@ -3261,7 +3269,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const entries = await this.getTreeFast(commit.tree);
     const ent = entries.find((e) => e.path === normPath);
     if (!ent) {
-      throw new ApiError(404, "not_found", `path "${normPath}" not found at "${commitHash}"`);
+      throw missingPath(normPath);
     }
     if (ent.size > READ_WHOLE_MAX_BYTES) return this.readLargeRange(commitHash, normPath, ent, offset, limit);
     const data = await this.getBlobFast(ent.hash, Boolean(params.bypassCache));
@@ -3325,7 +3333,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       while (next < paths.length) {
         const i = next++;
         const ent = byPath.get(paths[i]!);
-        if (!ent) throw new ApiError(404, "not_found", `path "${paths[i]}" not found at "${commitHash}"`);
+        if (!ent) throw missingPath(paths[i]!);
         files[i] = buildReadResponse(commitHash, paths[i]!, await this.getBlobFast(ent.hash), ent.mode);
       }
     };
@@ -3477,11 +3485,11 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       throw new ApiError(409, "cas_conflict", `ref "${refName}" moved from "${opts.parentCommit}" to "${ref.commit_hash}" during restore`);
     }
     if (ref.lease_holder && ref.lease_expires_at > now && ref.lease_holder !== holder) {
-      throw new ApiError(409, "ref_leased", `ref "${refName}" is leased by "${ref.lease_holder}"`);
+      throw workspaceInUse(refName, ref.lease_holder);
     }
     if (opts?.requireNoVm) {
       const vm = this.getRunningVmByRef(refName);
-      if (vm) throw new ApiError(409, "ref_leased", `ref "${refName}" has an active VM leased by "${vm.holder}"`);
+      if (vm) throw workspaceInUse(refName, vm.holder, vm.vm_id);
     }
     return ref;
   }
@@ -3510,7 +3518,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     }
     if (runningVm) {
       if (runningVm.holder !== holder && runningVm.lease_expires_at > Date.now()) {
-        throw new ApiError(409, "ref_leased", `ref "${refName}" has an active VM leased by "${runningVm.holder}"`);
+        throw workspaceInUse(refName, runningVm.holder, runningVm.vm_id);
       }
       await this.stopVmInternal(runningVm.vm_id, false, { force: true });
     }
@@ -3702,11 +3710,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         await this.markVmLost(existing.vm_id, "session missing on reuse probe");
       } else {
         if (existing.lease_expires_at > now) {
-          throw new ApiError(
-            409,
-            "ref_leased",
-            `running VM "${existing.vm_id}" on (${meta.lineage}, ${refName}) is leased by "${existing.holder}"`,
-          );
+          throw workspaceInUse(refName, existing.holder, existing.vm_id, meta.lineage);
         }
         await this.stopVmInternal(existing.vm_id, true, { force: true });
       }
@@ -4969,7 +4973,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
           }
           const curRef = this.getRefRow(freshVm.ref);
           if (!curRef || curRef.lease_epoch !== freshVm.lease_epoch) {
-            throw new ApiError(409, "ref_leased", `ref "${freshVm.ref}" lease changed during exec`);
+            logEvent("camelfs_exec_lease_changed", { vmId, ref: freshVm.ref, holder: freshVm.holder });
+            throw new ApiError(409, "ref_leased", "The workspace lease changed during execution. Check the workspace before retrying.");
           }
           if (curRef.commit_hash !== base || freshVm.head_commit !== base) {
             throw new ApiError(409, "cas_conflict", `ref "${freshVm.ref}" head changed during exec`);

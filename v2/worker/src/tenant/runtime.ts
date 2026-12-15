@@ -12,7 +12,7 @@ import { replayTeamSync, TEAM_SYNC_JOB } from "./team-members.ts";
 import { END_SESSIONS_JOB, retryAccountSessionsEnd, type SessionRotation } from "./account-sessions.ts";
 import { abuseAlarm } from "./abuse.ts";
 import { readProfileOrNull } from "./accounts.ts";
-import { ensureOtelSchema } from "./otel-outbox.ts";
+import { ensureOtelSchema } from "./otel-storage.ts";
 import { drainTenantWebhookOutbox } from "./cma-webhooks.ts";
 import { adoptLegacyAutomationSchedules, fireCompatTimers } from "./compat.ts";
 import { resolvePendingCosts } from "./ledger.ts";

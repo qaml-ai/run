@@ -90,7 +90,8 @@ test("checkWorkerConfig: a missing required name is an error, a pending one a wa
   assert.ok(required.includes("OPENROUTER_API_KEY") && required.includes("ADMIN_SECRET") && required.includes("VAULT_SECRET"));
   // Only what production already has is required, so the gate cannot block a deploy on a name nobody has set yet.
   const pending = api.filter((s) => s.production?.api?.pending).map((s) => s.name);
-  for (const name of ["OPS_ABUSE_ALERT_TENANT_ID"]) assert.ok(pending.includes(name), `${name} is pending`);
+  assert.ok(required.includes("OPS_ABUSE_ALERT_TENANT_ID"));
+  assert.ok(pending.includes("EXA_API_KEY"));
   // cloudflare-ceramic is the default search provider: Brave's key is optional.
   assert.ok(!required.includes("BRAVE_SEARCH_API_KEY") && !pending.includes("BRAVE_SEARCH_API_KEY"));
 
@@ -104,14 +105,17 @@ test("checkWorkerConfig: a missing required name is an error, a pending one a wa
   const gap = checkWorkerConfig("camelrun-v2-prod", required.filter((n) => n !== "OPENROUTER_API_KEY").concat(testOnly, "LEGACY_FLAG"));
   assert.equal(gap.errors.length, 1);
   assert.match(gap.errors[0]!, /secret OPENROUTER_API_KEY is missing/);
-  assert.ok(gap.warnings.some((w) => w.includes("OPS_ABUSE_ALERT_TENANT_ID")));
+  assert.ok(gap.warnings.some((w) => w.includes("EXA_API_KEY")));
   assert.ok(gap.warnings.every((w) => api.find((s) => s.name === / (?:secret|var) (\w+) is missing/.exec(w)![1])!.production!.api!.pending));
   assert.ok(gap.notices.some((n) => n.includes(`${testOnly} is a test-only setting`)));
   assert.ok(gap.notices.some((n) => n.includes("LEGACY_FLAG is set but no code reads it")));
 
-  const ingress = checkWorkerConfig("camelrun-v2-ingress", []);
-  assert.ok(ingress.errors.some((e) => /CONSOLE_SESSION_SECRET is missing/.test(e)), "required per Worker: the ingress needs it");
-  assert.ok(!gap.errors.some((e) => /CONSOLE_SESSION_SECRET/.test(e)), "pending only on the production Worker");
+  for (const worker of ["camelrun-v2-prod", "camelrun-v2-prod-tenant", "camelrun-v2-ingress"]) {
+    const { errors } = checkWorkerConfig(worker, []);
+    assert.ok(errors.some((e) => /secret CONSOLE_SESSION_SECRET is missing/.test(e)), worker);
+    assert.equal(errors.some((e) => /var OPS_ABUSE_ALERT_TENANT_ID is missing/.test(e)), worker !== "camelrun-v2-ingress", worker);
+    assert.ok(!errors.some((e) => e.includes("OPS_ALERT_EMAIL")), worker);
+  }
 
   assert.deepEqual(checkWorkerConfig("camelrun-v2-unknown", []).errors, ["camelrun-v2-unknown is not a production Worker (worker/src/production-config.ts)"]);
 });
@@ -120,7 +124,8 @@ test("missingWorkerConfig names the required and pending gaps in a Worker env, n
   const missing = missingWorkerConfig({ ADMIN_SECRET: "x", OPENROUTER_API_KEY: "  ", ANTHROPIC_API_KEY: "sk-ant-secret" });
   assert.ok(missing.required.includes("OPENROUTER_API_KEY"), "a blank value is missing");
   assert.ok(!missing.required.includes("ADMIN_SECRET") && !missing.required.includes("ANTHROPIC_API_KEY"));
-  assert.ok(missing.optional.includes("OPS_ABUSE_ALERT_TENANT_ID"));
+  assert.ok(missing.required.includes("OPS_ABUSE_ALERT_TENANT_ID"));
+  assert.ok(missing.optional.includes("EXA_API_KEY"));
   assert.ok(!missing.optional.includes("SIGNUP_IP_LIMIT"), "a defaulted tunable is not a gap");
   assert.ok(!JSON.stringify(missing).includes("sk-ant"));
 });

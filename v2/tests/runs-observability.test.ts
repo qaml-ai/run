@@ -24,7 +24,7 @@ type Exact<A, B> = [A, keyof A] extends [B, keyof B] ? [B, keyof B] extends [A, 
 const schemas = { ...observabilityToolSchemas, ...usersGoalsToolSchemas };
 const descriptions = { ...observabilityDescriptions, ...usersGoalsDescriptions };
 const parity: { [K in keyof typeof schemas]: Exact<Parameters<Tools[K]>[0], z.infer<typeof schemas[K]>> } = {
-  query_runs: true, summarize_runs: true, query_issues: true, users_read: true, users_write: true,
+  query_runs: true, summarize_runs: true, query_issues: true, query_sql: true, users_read: true, users_write: true,
   goals_read: true, goals_write: true, events_list: true, events_record: true,
 };
 type List = Parameters<Tools["query_runs"]>[0];
@@ -121,6 +121,7 @@ test("older senders and stale deliveries preserve metrics, tied cursors and boun
   const groups = Array.from({ length: 200 }, (_, i) => ({ ...summary.totals, key: String(i) }));
   const limited = boundRunsReply({ ...summary, truncated: false, groups });
   assert.ok(limited.truncated && limited.groups.length > 0 && limited.groups.length < groups.length);
+  assert.equal(limited.counts.groupsReturned, limited.groups.length);
   assert.ok(Buffer.byteLength(JSON.stringify(limited, null, 2)) <= 40_000);
 });
 
@@ -245,6 +246,20 @@ describe("Tenant run observability", () => {
     assert.equal(done.configHash, state.configHash);
     assert.equal(done.definitionSlug, "observer");
     assert.equal(done.model, "mock/default");
+    const exact = await read(list + "?since=" + done.startedAt + "&until=" + done.startedAt + "&status=completed");
+    assert.equal(exact.count, 1);
+    assert.equal(exact.scope.since, new Date(done.startedAt).toISOString());
+    assert.equal(exact.scope.until, new Date(done.startedAt + 1).toISOString());
+    assert.deepEqual(exact.scope.filters, { status: ["completed"] });
+    assert.equal(exact.coverage.dataStartAt, exact.scope.since);
+    assert.equal((await read(list, otherKey)).coverage.dataStartAt, null);
+    const partial = await read(list + "/summary?groupBy=configHash&limit=1");
+    assert.equal(partial.groups.length, 1);
+    assert.equal(partial.totals.runs, 3);
+    assert.equal(partial.truncated, false);
+    assert.equal(partial.cut, true);
+    assert.equal(partial.coverage.truncated, true);
+    assert.equal(partial.scope.until, new Date(partial.window.until + 1).toISOString());
     assert.equal(runs.find(r => r.runId === failed.id)?.configHash, edited.configHash);
     for (const [param, expected] of [
       ["agent=observed", 3], ["agent=" + id, 3], ["model=mock%2Fdefault", 3], ["definitionSlug=observer", 3],
@@ -258,6 +273,8 @@ describe("Tenant run observability", () => {
       const page = await read(list + "?limit=1" + (cursor ? "&cursor=" + cursor : ""));
       seen.push(page.runs[0].runId);
       cursor = page.nextCursor;
+      assert.equal(page.coverage.truncated, Boolean(cursor));
+      assert.equal(page.cut, Boolean(cursor));
       assert.ok(seen.length <= 3);
     } while (cursor);
     assert.deepEqual(seen, runs.map(r => r.runId));

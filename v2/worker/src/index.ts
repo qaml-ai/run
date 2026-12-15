@@ -1,6 +1,7 @@
 import { normalizeHostedOrigin } from "../../shared/public-hosts.ts";
 import { queryIssues } from "./observability/issues.ts";
 import { registerObsUsersGoalsRoutes } from "./obs-users-goals.ts";
+import { executeAnalyticsSql } from "./observability/sql-query.ts";
 import { queryRuns, summarizeRuns } from "./runs-observability.ts";
 import {
   deleteKeyScope,
@@ -193,7 +194,7 @@ import { acceptPendingInviteOnVerified, acceptTeamInvite, assertSessionCurrent, 
 import { createTeamInvitesFor } from "./team-service.ts";
 import { teamRpc, teamsEnabled } from "./teams.ts";
 import { callTenantRpcOrPending, isMissingRpcMethod } from "./tenant-rpc.ts";
-import { admissionParams } from "./admission-events.ts";
+import { admissionParams, queryAdmissionEvents, summarizeAdmissionEvents } from "./admission-events.ts";
 import { readAgentDeletion, startAgentDeletion } from "./agent-deletion.ts";
 import { getCookie, setCookie } from "hono/cookie";
 import { contextTenant } from "./context-oauth.ts";
@@ -244,6 +245,7 @@ import {
   createWebhookRecord,
   deleteWebhookRecord,
   listWebhookRecords,
+  sendOpsAlertTest,
   sendWebhookTest,
   updateWebhookRecord,
   processEventsQueueBatch,
@@ -1504,23 +1506,38 @@ export async function upsertKeyedAgent(
 registerObsUsersGoalsRoutes(app, (scope, opts, fn) => tenantRoute(scope, opts, fn));
 
 app.get("/v2/runs", tenantRoute("agent:read", async (c, auth) =>
-  c.json(await queryRuns(c.env, auth.tenantId, c.req.query(), new URL(c.req.url).origin))));
+  c.json(await queryRuns(c.env, auth.tenantId, c.req.query(), {
+    publicOrigin: normalizeHostedOrigin(c.req.url, c.env),
+    oauthTotalsOnly: auth.kind === "oauth",
+  }))));
 
 app.get("/v2/runs/summary", tenantRoute("agent:read", async (c, auth) =>
-  c.json(await summarizeRuns(c.env, auth.tenantId, c.req.query(), new URL(c.req.url).origin))));
+  c.json(await summarizeRuns(c.env, auth.tenantId, c.req.query(), {
+    publicOrigin: normalizeHostedOrigin(c.req.url, c.env),
+    oauthTotalsOnly: auth.kind === "oauth",
+  }))));
 
 app.get("/v2/admission-events", tenantRoute("agent:read", async (c, auth) => {
   const q = admissionParams(c.req.query(), false);
-  return c.json(await callTenantRpcOrPending("queryAdmissionEvents", () => getTenantStub(c.env, auth.tenantId).queryAdmissionEvents(q)));
+  return c.json(await queryAdmissionEvents(c.env, auth.tenantId, q, c.req.url));
 }));
 
 app.get("/v2/admission-events/summary", tenantRoute("agent:read", async (c, auth) => {
   const q = admissionParams(c.req.query(), true);
-  return c.json(await callTenantRpcOrPending("summarizeAdmissionEvents", () => getTenantStub(c.env, auth.tenantId).summarizeAdmissionEvents(q)));
+  return c.json(await summarizeAdmissionEvents(c.env, auth.tenantId, q, c.req.url));
 }));
 
 app.get("/v2/issues", tenantRoute("agent:read", async (c, auth) =>
-  c.json(await queryIssues(c.env, auth.tenantId, c.req.query(), { publicOrigin: normalizeHostedOrigin(c.req.url, c.env) }))));
+  c.json(await queryIssues(c.env, auth.tenantId, c.req.query(), {
+    publicOrigin: normalizeHostedOrigin(c.req.url, c.env),
+    oauthTotalsOnly: auth.kind === "oauth",
+  }))));
+
+app.post("/v2/analytics/sql", tenantRoute("agent:read", async (c, auth) =>
+  c.json(await executeAnalyticsSql(c.env, auth.tenantId, await c.req.json().catch(() => null), {
+    publicOrigin: normalizeHostedOrigin(c.req.url, c.env),
+    oauthTotalsOnly: auth.kind === "oauth",
+  }))));
 
 app.get("/v2/agents", tenantRoute("agent:read", async (c, auth) => {
   const tenant = getTenantStub(c.env, auth.tenantId);
@@ -1668,7 +1685,8 @@ app.get("/v2/agents/:idOrKey/runs/:runId", agentRoute("read", async (c, { stub }
   if (offset !== undefined && (!Number.isSafeInteger(offset) || offset < 0)) {
     throw new ApiError(400, "invalid_request", "responseOffset must be a non-negative integer");
   }
-  return c.json(publicRunRecord(await stub.getRun(param(c, "runId"), c.req.query("by") === "idempotency-key", offset)));
+  const run = publicRunRecord(await stub.getRun(param(c, "runId"), c.req.query("by") === "idempotency-key", offset));
+  return c.json(c.req.query("include") === "replayPoints" ? { ...run, replayPoints: await stub.replayPoints(run.id) } : run);
 }));
 
 // A settled run's changes in the agent's git working copy: a diff or a format-patch mbox, paged (lib/run-artifacts.ts).
@@ -2299,6 +2317,10 @@ app.patch("/v2/webhooks/:id", tenantRoute(async (c, auth) => {
 
 app.post("/v2/webhooks/:id/test", tenantRoute(async (c, auth) =>
   c.json({ delivery: await sendWebhookTest(c.env, auth.tenantId, param(c, "id")) }),
+));
+
+app.post("/v2/ops-alerts/test", tenantRoute(async (c, auth) =>
+  c.json(await sendOpsAlertTest(c.env, auth.tenantId)),
 ));
 
 app.delete("/v2/webhooks/:id", tenantRoute(async (c, auth) => {

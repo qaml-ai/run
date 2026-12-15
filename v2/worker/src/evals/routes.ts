@@ -16,9 +16,11 @@ import { createSwarm } from "../swarm/service.ts";
 import type { SwarmItemInput, SwarmWorkerConfig } from "../swarm/types.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
 import { normalizeWebProviders, extractApiError, type AuthContext, type Env } from "../types.ts";
+import { parseWorkRequest, workBreakdown } from "./work-breakdown.ts";
+import { handleSuggestions } from "./suggestions.ts";
 import { compareRuns } from "./aggregate.ts";
-import { codeVerifySpec, effectiveGraders, normalizeEvalSetInput } from "./graders.ts";
-import { evalsDoName, type StoredVariant } from "./store.ts";
+import { assertEvalSlug, SLUG_RE, codeVerifySpec, effectiveGraders, normalizeEvalSetInput } from "./graders.ts";
+import { evalsStub, type StoredVariant } from "./store.ts";
 import {
   EVAL_DEFAULT_CONCURRENCY,
   EVAL_DEFAULT_TRIAL_TIMEOUT_S,
@@ -37,6 +39,9 @@ import {
   type EvalVariantConfig,
   type GraderSpec,
 } from "./types.ts";
+import { assertReplayModel, replayOverrides } from "./replay.ts";
+
+export { assertEvalSlug, evalsStub };
 
 type C = Context<{ Bindings: Env }>;
 type TenantRouteFn = (
@@ -46,7 +51,6 @@ type TenantRouteFn = (
 
 /** Request bodies: 200 cases of up to 64 KiB each, plus room. */
 const EVAL_MAX_REQUEST_BYTES = 16 * 1024 * 1024;
-const SLUG_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
 const VARIANT_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 /** With LLM judges, this share of the budget is held back from trials for the judges (they run after the trials). */
 const JUDGE_BUDGET_SHARE = 0.2;
@@ -55,10 +59,6 @@ const VARIANT_CONFIG_KEYS: ReadonlySet<string> = new Set([
   "model", "instructions", "builtins", "builtinTools", "skills", "tools", "mcpServers", "thinkingLevel", "network",
   "webTools", "webProviders", "sandbox", "instanceType", "keyScope", "language", "browser", "search",
 ]);
-
-export function evalsStub(env: Env, tenantId: string) {
-  return getAgentStub(env, evalsDoName(tenantId));
-}
 
 async function readBody(c: C): Promise<Record<string, unknown>> {
   const text = await c.req.text();
@@ -72,13 +72,6 @@ async function readBody(c: C): Promise<Record<string, unknown>> {
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw apiError("invalid_request", "Request body must be a JSON object");
   return parsed as Record<string, unknown>;
-}
-
-export function assertEvalSlug(raw: unknown): string {
-  if (typeof raw !== "string" || !SLUG_RE.test(raw)) {
-    throw apiError("invalid_request", "Eval set slug must be 1-100 of [A-Za-z0-9._-], starting with a letter or digit");
-  }
-  return raw;
 }
 
 function slugParam(c: C): string {
@@ -252,6 +245,35 @@ function judgeModels(set: EvalSet): string[] {
     for (const g of effectiveGraders(set.defaults, c)) if (g.type === "llm") out.add(g.judge.model);
   }
   return [...out];
+}
+
+/** Shared REST and hosted MCP entry. Both resolve the source in the caller's tenant first. */
+export async function startReplay(env: Env, auth: AuthContext, agentId: string, runId: string, raw: Record<string, unknown>) {
+  for (const scope of ["agent:read", "agent:run", "agent:admin"]) assertTenantScope(auth, scope);
+  if (raw.tools !== undefined && raw.tools !== "recorded") throw apiError("invalid_request", "Live replay is not supported yet. Use recorded tools.");
+  if (Object.keys(raw).some(k => !["turn", "atSeq", "tools", "overrides", "trials", "budget"].includes(k))) {
+    throw apiError("invalid_request", "Unknown replay field");
+  }
+  const trials = intField(raw.trials, "trials", 1, EVAL_MAX_TRIALS, 1);
+  const maxSpendUsd = positiveNumber((raw.budget as { maxSpendUsd?: unknown })?.maxSpendUsd, "budget.maxSpendUsd");
+  const { tenantId } = auth;
+  const overrides = replayOverrides(raw.overrides);
+  if (overrides.skills?.length) assertTenantScope(auth, auth.kind === "oauth" ? ["agents", "mcp"] : "skills:read");
+  const input = await getAgentStub(env, agentId).recordedCase(tenantId, runId, {
+    turn: raw.turn as number | undefined, atSeq: raw.atSeq as number | undefined,
+  }, overrides);
+  const defaultModel = (await getTenantStub(env, tenantId).getMe()).defaultModel;
+  if (requestsDefaultModel(input.model)) input.model = defaultModel;
+  input.model = expandModelAlias(input.model, env);
+  assertReplayModel(env, input.model);
+  await assertPriced(env, input.model, defaultModel, "Replay");
+  const id = randomId("evr", 10);
+  await evalsStub(env, tenantId).evalRegisterRun({
+    id, tenantId, evalSet: "@replay", evalSetVersion: 0, trials, maxConcurrency: 1, maxSpendUsd, label: null,
+    variants: [{ name: "replay", model: input.model, agent: agentId, swarmId: null, budgetUsd: maxSpendUsd, replay: input.source }],
+    recorded: input,
+  });
+  return { id };
 }
 
 export async function createEvalRun(env: Env, auth: AuthContext, raw: Record<string, unknown>): Promise<EvalRunView> {
@@ -478,7 +500,27 @@ export async function compareEvalRunsForTenant(
   );
 }
 
+export async function planEvalWork(env: Env, tenantId: string, raw: unknown) {
+  const input = parseWorkRequest(raw);
+  return workBreakdown(input, await getEvalSetForTenant(env, tenantId, input.evalSet, input.version));
+}
+
 export function registerEvalRoutes(app: Hono<{ Bindings: Env }>, tenantRoute: TenantRouteFn): void {
+  app.post("/v2/evals/work-breakdown", tenantRoute("agent:read", async (c, auth) =>
+    c.json(await planEvalWork(c.env, auth.tenantId, await readBody(c)))));
+  app.post("/v2/evals/suggestions", tenantRoute("agent:run", async (c, auth) =>
+    c.json(await handleSuggestions(c.env, auth, "generate", await readBody(c)))));
+  app.get("/v2/evals/suggestions", tenantRoute("agent:read", async (c, auth) =>
+    c.json(await handleSuggestions(c.env, auth, "list", c.req.query()))));
+  app.get("/v2/evals/suggestions/:id", tenantRoute("agent:read", async (c, auth) =>
+    c.json(await handleSuggestions(c.env, auth, "get", c.req.param()))));
+  app.put("/v2/evals/suggestions/:id", tenantRoute("agent:run", async (c, auth) =>
+    c.json(await handleSuggestions(c.env, auth, "edit", { ...await readBody(c), id: c.req.param("id") }))));
+  app.post("/v2/evals/suggestions/:id/dismiss", tenantRoute("agent:run", async (c, auth) =>
+    c.json(await handleSuggestions(c.env, auth, "dismiss", { ...await readBody(c), id: c.req.param("id") }))));
+  app.post("/v2/evals/suggestions/:id/accept", tenantRoute("agent:run", async (c, auth) =>
+    c.json(await handleSuggestions(c.env, auth, "accept", { ...await readBody(c), id: c.req.param("id") }))));
+
   app.put("/v2/evals/sets/:slug", tenantRoute("agent:run", async (c, auth) => {
     const { set, created } = await upsertEvalSet(c.env, auth.tenantId, slugParam(c), await readBody(c));
     return c.json(set, created ? 201 : 200);
@@ -498,6 +540,12 @@ export function registerEvalRoutes(app: Hono<{ Bindings: Env }>, tenantRoute: Te
     const deleted = await evalsStub(c.env, auth.tenantId).evalDeleteSet(slug);
     if (!deleted) throw apiError("eval_set_not_found", `Eval set '${slug}' not found`);
     return c.json({ deleted: true });
+  }));
+
+  app.post("/v2/agents/:idOrKey/runs/:runId/replay", tenantRoute("agent:run", async (c, auth) => {
+    const entry = await getTenantStub(c.env, auth.tenantId).resolveAgent(c.req.param("idOrKey")!);
+    if (!entry) throw apiError("agent_not_found", "Agent not found");
+    return c.json(await startReplay(c.env, auth, entry.id, c.req.param("runId")!, await readBody(c)), 202);
   }));
 
   app.post("/v2/evals/runs", tenantRoute("agent:run", async (c, auth) =>

@@ -1075,12 +1075,29 @@ test("every console/web API call maps to a public REST route or ratcheted CONSOL
     }
   }
 
+  for (const { method, path } of v2Candidates) {
+    if (path === "/v2/evals/work-breakdown" && !discoveredEndpoints.has(`${method} ${path}`)) {
+      problems.push("The console must support eval work breakdowns.");
+    }
+    if (path.startsWith("/v2/evals/suggestions") && !discoveredEndpoints.has(`${method} ${path}`)) {
+      problems.push(`Suggested evals must support ${method} ${path} in the console.`);
+    }
+  }
   for (const endpoint of discoveredEndpoints) {
     if (!Object.hasOwn(CONSOLE_ACTION_PARITY, endpoint)) {
       problems.push(
         `Unmapped console endpoint "${endpoint}": prefer calling a public /v2 REST route (and map "${endpoint}": "<METHOD /v2/...>" in CONSOLE_ACTION_PARITY), or add an explicit { allow, category: "policy_human_auth" } entry in v2/worker/src/mcp-parity.ts if human browser auth only.`,
       );
     }
+  }
+
+  for (const endpoint of [
+    "GET /v2/agents/:idOrKey/runs/:runId",
+    "POST /v2/agents/:idOrKey/runs/:runId/replay",
+    "GET /v2/evals/runs/:id",
+    "POST /v2/evals/runs/:id/cancel",
+  ]) {
+    if (!discoveredEndpoints.has(endpoint)) problems.push(`Missing console action for replay: ${endpoint}`);
   }
 
   let publicCount = 0;

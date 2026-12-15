@@ -43,7 +43,7 @@ import {
   prepareMcpCodingFields,
   type McpCodingFields,
 } from "./hosted-mcp-coding.ts";
-import { resolveAgentPolicy } from "./lib/agent-policy.ts";
+import { BUILTIN_SUITES, resolveAgentPolicy, THINKING_LEVELS } from "./lib/agent-policy.ts";
 import { isPreNativeBindingRejection, type EgressSecretBinding } from "./lib/egress-secrets.ts";
 import { resolveUpsertLanguage } from "./lib/language.ts";
 import { sandboxBuildSpec } from "./lib/sandbox-env.ts";
@@ -57,19 +57,13 @@ import {
   extractApiError,
   type AgentUpsertInput,
   type AuthContext,
-  type BuiltinSuite,
   type Env,
   type RpcStub,
 } from "./types.ts";
 
 type TenantStub = ReturnType<typeof getTenantStub>;
 
-export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
-
-export const BUILTIN_SUITES = [
-  "files", "images", "browser", "bash", "codemode", "delegate", "swarm", "workflows",
-  "web_search", "web_fetch", "web_extract", "web_screenshot", "human", "skills", "tool_search", "history",
-] as const satisfies readonly BuiltinSuite[];
+export { BUILTIN_SUITES, THINKING_LEVELS };
 
 const utf8 = new TextEncoder();
 

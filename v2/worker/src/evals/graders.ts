@@ -31,6 +31,15 @@ import {
   type LlmGrader,
 } from "./types.ts";
 
+export const SLUG_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+
+export function assertEvalSlug(raw: unknown): string {
+  if (typeof raw !== "string" || !SLUG_RE.test(raw)) {
+    throw apiError("invalid_request", "Eval set slug must be 1-100 of [A-Za-z0-9._-], starting with a letter or digit");
+  }
+  return raw;
+}
+
 const GRADER_FIELDS: Record<GraderType, readonly string[]> = {
   exact: ["value", "caseSensitive", "trim"],
   contains: ["value", "caseSensitive"],
@@ -207,7 +216,7 @@ export function normalizeGraders(raw: unknown, field: string): GraderSpec[] {
 
 function normalizeCase(item: unknown, field: string): EvalCase {
   const raw = object(item, field);
-  checkKeys(raw, field, ["id", "input", "expected", "graders", "tags"]);
+  checkKeys(raw, field, ["id", "input", "expected", "graders", "tags", "source"]);
   if (typeof raw.id !== "string" || !CASE_ID.test(raw.id)) {
     invalid(`${field}.id`, "must be 1 to 128 letters, digits, underscores, dots, or hyphens");
   }
@@ -215,6 +224,15 @@ function normalizeCase(item: unknown, field: string): EvalCase {
   checkKeys(input, `${field}.input`, ["prompt"]);
   if (!isNonEmptyString(input.prompt)) invalid(`${field}.input.prompt`, "must be a non-empty string");
   const c: EvalCase = { id: raw.id, input: { prompt: input.prompt } };
+  if (raw.source !== undefined) {
+    const source = object(raw.source, `${field}.source`);
+    checkKeys(source, `${field}.source`, ["agentId", "runId", "turn"]);
+    const { agentId, runId, turn } = source;
+    if (!isNonEmptyString(agentId) || !isNonEmptyString(runId) || typeof turn !== "number" || !Number.isSafeInteger(turn) || turn < 1) {
+      invalid(`${field}.source`, "requires agentId, runId and a positive turn");
+    }
+    c.source = { agentId, runId, turn };
+  }
   if (raw.expected !== undefined) {
     const expected = object(raw.expected, `${field}.expected`);
     checkKeys(expected, `${field}.expected`, ["text", "output"]);

@@ -155,7 +155,14 @@ export const MCP_ROUTE_PARITY: Record<string, RouteParityEntry> = {
   "DELETE /v2/swarms/:swarmId": "swarms_write/delete",
   "POST /v2/cancel-all": "cancel_all",
 
-  // ---- Evals (9 mapped; 1 allowlisted delete) ----
+  // ---- Evals (15 mapped; 1 allowlisted delete) ----
+  "POST /v2/evals/work-breakdown": "eval_suggestions/work_breakdown",
+  "POST /v2/evals/suggestions": "eval_suggestions/generate",
+  "GET /v2/evals/suggestions": "eval_suggestions/list",
+  "GET /v2/evals/suggestions/:id": "eval_suggestions/get",
+  "PUT /v2/evals/suggestions/:id": "eval_suggestions/edit",
+  "POST /v2/evals/suggestions/:id/dismiss": "eval_suggestions/dismiss",
+  "POST /v2/evals/suggestions/:id/accept": "eval_suggestions/accept",
   "PUT /v2/evals/sets/:slug": "eval_set_upsert",
   "GET /v2/evals/sets": "eval_set_get",
   "GET /v2/evals/sets/:slug": "eval_set_get",
@@ -184,7 +191,7 @@ export const MCP_ROUTE_PARITY: Record<string, RouteParityEntry> = {
   "DELETE /v2/otel": "delete_otel_export",
   "POST /v2/otel/test": "test_otel_export",
 
-  // ---- CamelFS Repos, Tokens & Webhooks (26) ----
+  // ---- CamelFS Repos, Tokens & Webhooks (27) ----
   "POST /v2/repos": "repos_write/create",
   "GET /v2/repos": "list_repos",
   "GET /v2/repos/:repoId": "repos_read/get",
@@ -210,6 +217,7 @@ export const MCP_ROUTE_PARITY: Record<string, RouteParityEntry> = {
   "GET /v2/webhooks": "webhooks_read/list",
   "PATCH /v2/webhooks/:id": "webhooks_write/update",
   "POST /v2/webhooks/:id/test": "webhooks_write/test",
+  "POST /v2/ops-alerts/test": "webhooks_write/test_ops_alert",
   "DELETE /v2/webhooks/:id": "webhooks_write/delete",
 
   // ---- Agents & Config (18) ----
@@ -233,6 +241,7 @@ export const MCP_ROUTE_PARITY: Record<string, RouteParityEntry> = {
   "GET /v2/runs": "query_runs",
   "GET /v2/runs/summary": "summarize_runs",
   "GET /v2/issues": "query_issues",
+  "POST /v2/analytics/sql": "query_sql",
   "GET /v2/agents/:idOrKey": "get_agent",
   "PATCH /v2/agents/:idOrKey/model": "configure_agent",
   "PATCH /v2/agents/:idOrKey/spend-limit": "configure_agent",
@@ -250,6 +259,7 @@ export const MCP_ROUTE_PARITY: Record<string, RouteParityEntry> = {
   "POST /v2/agents/:idOrKey/runs": ["send_message","start_agent"],
   "GET /v2/agents/:idOrKey/runs": "agent_maintenance_read/list_runs",
   "GET /v2/agents/:idOrKey/runs/:runId": ["get_run","task_status","task_result"],
+  "POST /v2/agents/:idOrKey/runs/:runId/replay": "replay_run",
   "GET /v2/agents/:idOrKey/runs/:runId/artifacts": "task_artifacts",
   "POST /v2/agents/:idOrKey/runs/:runId/cancel": "task_cancel",
   "POST /v2/agents/:idOrKey/abort": "abort_agent",
@@ -676,6 +686,14 @@ export const CONSOLE_ACTION_PARITY: Record<string, ConsoleParityEntry> = {
   "GET /v2/definitions/:slug": "GET /v2/definitions/:slug",
   "PUT /v2/definitions/:slug": "PUT /v2/definitions/:slug",
   "DELETE /v2/definitions/:slug": "DELETE /v2/definitions/:slug",
+  "GET /v2/evals/sets": "GET /v2/evals/sets",
+  "POST /v2/evals/work-breakdown": "POST /v2/evals/work-breakdown",
+  "POST /v2/evals/suggestions": "POST /v2/evals/suggestions",
+  "GET /v2/evals/suggestions": "GET /v2/evals/suggestions",
+  "GET /v2/evals/suggestions/:id": "GET /v2/evals/suggestions/:id",
+  "PUT /v2/evals/suggestions/:id": "PUT /v2/evals/suggestions/:id",
+  "POST /v2/evals/suggestions/:id/dismiss": "POST /v2/evals/suggestions/:id/dismiss",
+  "POST /v2/evals/suggestions/:id/accept": "POST /v2/evals/suggestions/:id/accept",
   "GET /v2/repos": "GET /v2/repos",
   "POST /v2/repos": "POST /v2/repos",
   "GET /v2/repos/:repoId": "GET /v2/repos/:repoId",
@@ -697,6 +715,9 @@ export const CONSOLE_ACTION_PARITY: Record<string, ConsoleParityEntry> = {
   "POST /v2/agents/:idOrKey/runs": "POST /v2/agents/:idOrKey/runs",
   "GET /v2/agents/:idOrKey/runs": "GET /v2/agents/:idOrKey/runs",
   "GET /v2/agents/:idOrKey/runs/:runId": "GET /v2/agents/:idOrKey/runs/:runId",
+  "POST /v2/agents/:idOrKey/runs/:runId/replay": "POST /v2/agents/:idOrKey/runs/:runId/replay",
+  "GET /v2/evals/runs/:id": "GET /v2/evals/runs/:id",
+  "POST /v2/evals/runs/:id/cancel": "POST /v2/evals/runs/:id/cancel",
   "POST /v2/agents/:idOrKey/abort": "POST /v2/agents/:idOrKey/abort",
   "GET /v2/agents/:idOrKey/events": "GET /v2/agents/:idOrKey/events",
   "GET /v2/agents/:idOrKey/history": "GET /v2/agents/:idOrKey/history",

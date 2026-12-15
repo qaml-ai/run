@@ -35,6 +35,7 @@ import {
   type CamelFsWriteRequest,
   type CamelFsWriteResponse,
 } from "../camelfs.ts";
+import { createFileWriter } from "./write-repo.ts";
 import { randomId } from "../crypto.ts";
 import { imageHeader, imageIntact } from "../lib/image-header.ts";
 import { type NetworkPolicy } from "../lib/network-policy.ts";
@@ -64,10 +65,15 @@ export function billedInstanceType(
 import type { SkillRecord } from "../skills.ts";
 import { deniesRemove, deniesWrite, hasWorkspacePolicy, isRestricted, workspaceAccessKey, type WorkspaceAccess } from "../lib/workspace-access.ts";
 import { ApiError, extractApiError, type Env, type VmBootSource } from "../types.ts";
+import { heredocTimeoutHint } from "./bash-heredoc.ts";
 import { vmBootSourceOf } from "./run-speed.ts";
 
 /** Longest bash command the platform runs (matches camelfs/lineage-do.ts MAX_EXEC_TIMEOUT_S); bounds what a model can ask for. */
 const MAX_VM_EXEC_TIMEOUT_S = 1170;
+
+export function vmExecTimeoutS(timeout?: number): number {
+  return timeout ? Math.min(Math.ceil(timeout), MAX_VM_EXEC_TIMEOUT_S) : 60;
+}
 
 const INLINE_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
 const encoder = new TextEncoder();
@@ -244,6 +250,7 @@ export interface CamelFsExecutionEnvOptions {
   getResolvedSkills?: () => Promise<SkillRecord[]>;
   /** Optional pre-built or mocked CamelFS client (defaults to `new CamelFsClient(env, tenantId)`). */
   client?: CamelFsClientLike;
+  writeFile?: ReturnType<typeof createFileWriter>;
   hasLiveVmSession?: () => boolean;
   /** Optional shared `/tmp` scratch store persisted across tool invocations within a DO isolate. */
   tmpEntries?: Map<string, TmpScratchEntry>;
@@ -852,6 +859,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
     }
   };
 
+  const writeFile = opts.writeFile ?? createFileWriter();
   const writeCamelFile = async (
     canonicalPath: string,
     content: string | Uint8Array,
@@ -891,15 +899,10 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
         typeof content === "string"
           ? { path: repoPath, content, mode: 0o644 }
           : { path: repoPath, base64: Buffer.from(content).toString("base64"), mode: 0o644 };
-      const out = await cfs.write(lineage, {
-        ref: branch,
-        holder: opts.agentId,
-        author: `agent:${opts.agentId}`,
-        message: message ?? `write ${repoPath}`,
-        puts: [put],
-      });
-      opts.onFilesChanged?.(out.changed);
-      await opts.onRepoCommit?.(repoId, out.commit);
+      await writeFile({
+        cfs, repoId, lineage, branch, agentId: opts.agentId,
+        onFilesChanged: opts.onFilesChanged, onRepoCommit: opts.onRepoCommit,
+      }, put, message ?? `write ${repoPath}`);
       return ok(undefined);
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
@@ -1347,12 +1350,14 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
           }));
         }
 
+        const timeoutHint = heredocTimeoutHint(commandStr);
+        const timeoutS = vmExecTimeoutS(options?.timeout);
         const execRequest: CamelFsVmExecRequest = {
           execId: opts.execId || randomId("exec", 8),
           command: commandStr,
           ...(options?.cwd && options.cwd !== WORKSPACE_ROOT ? { cwd: options.cwd } : {}),
           ...(options?.env && Object.keys(options.env).length > 0 ? { env: options.env } : {}),
-          timeoutS: options?.timeout ? Math.min(Math.ceil(options.timeout), MAX_VM_EXEC_TIMEOUT_S) : 60,
+          timeoutS,
           networkKey: vmEgressKey(network, egressSecrets),
           accessKey: workspaceAccessKey(access),
           envKey: environment?.envKey ?? "",
@@ -1369,7 +1374,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
         const repoWaitAt = Date.now();
         const { repoId } = await repoInfo;
         const repoWaitMs = Date.now() - repoWaitAt;
-        opts.onVmExecStart?.(execRequest.timeoutS ?? 60);
+        opts.onVmExecStart?.(timeoutS);
         let execRes: CamelFsVmExecResult;
         const execStartedAt = Date.now();
         let execVmId = session.vmId;
@@ -1513,6 +1518,16 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
           execRes = { ...execRes, stderr: `${execRes.stderr ?? ""}${note}` };
         }
 
+        // Pi's bash tool rebuilds timeout errors from the duration alone. Keep the hint in
+        // stderr for the model as well as in the ExecutionError for direct exec callers.
+        if (execRes.timedOut && timeoutHint) {
+          execRes = { ...execRes, stderr: `${execRes.stderr ?? ""}${timeoutHint}\n` };
+        }
+        // PEP 668 also blocks uv pip install --system on the Debian image.
+        if (!execRes.timedOut && execRes.exitCode !== 0 && /^error: externally-managed-environment$/im.test(execRes.stderr)) {
+          const hint = "Use .venv/bin/python for scripts after running: python3 -m venv .venv && .venv/bin/python -m pip install PACKAGE";
+          execRes = { ...execRes, stderr: `${execRes.stderr}\n${hint}\n` };
+        }
         if (execRes.stdout) {
           options?.onOutput?.(execRes.stdout, context, { stream: "stdout" });
         }
@@ -1543,7 +1558,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
         if (execRes.timedOut) {
           const timeoutErr = new ExecutionError(
             "timeout",
-            `Command timed out after ${execRequest.timeoutS} seconds`,
+            `Command timed out after ${timeoutS} seconds${timeoutHint}`,
           );
           if (spillPath) timeoutErr.spillPath = spillPath;
           return err(timeoutErr);

@@ -5,7 +5,7 @@ import type { AdmissionOrigin } from "../admission-events.ts";
 import type { OAuthAccess } from "../teams.ts";
 import type { Tenant } from "./context.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
-import { deliverWebhookMessage } from "../webhooks.ts";
+import { dispatchOpsAlert } from "../webhooks.ts";
 import { QuotaRefusal, TenantAbuseControls, assertNotManuallySuspended, isSuspensionEnforced, type AbuseIdentity, type AbuseQuotas, type AbuseStatus, type AbuseSuspendResult, type AbuseUnsuspendResult, type AbuseWorkflowRef } from "../abuse-controls.ts";
 import type { AbuseStopParams, AbuseUnsuspendParams, AbuseVmOutcome, AbuseWorkflowRecord, AbuseWorkflowVm } from "../abuse-workflow-record.ts";
 import { durableTask, durableTaskEngine, durableTaskId, isDurableTaskEngine } from "../lib/durable-task.ts";
@@ -423,7 +423,8 @@ export async function getAbuseWorkflow(t: Tenant, instanceId:string): Promise<Ab
 /** The ops alerts of abuse events not yet delivered (OPS_ABUSE_ALERT_TENANT_ID). Returns whether any remain. */
 export async function deliverAbuseAlerts(t: Tenant): Promise<boolean> {
   t.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS abuse_alert_deliveries(id TEXT PRIMARY KEY)");
-  if(!t.env.OPS_ABUSE_ALERT_TENANT_ID) return false;
+  const destination=t.env.OPS_ABUSE_ALERT_TENANT_ID?.trim();
+  if(!destination) return false;
   const kinds="('suspended','would_suspend','vm_recovery_required','vms_stopped','vms_resumed')";
   const pending=t.ctx.storage.sql.exec<{id:string;at:number;kind:string;reason:string}>(`SELECT id,at,kind,reason FROM abuse_events WHERE kind IN ${kinds} AND id NOT IN (SELECT id FROM abuse_alert_deliveries)`).toArray();
   if(!pending.length) return false;
@@ -432,9 +433,8 @@ export async function deliverAbuseAlerts(t: Tenant): Promise<boolean> {
   let anyFailed=false;
   for(const event of pending) {
     try {
-      const message={kind:"webhook" as const,tenantId:t.env.OPS_ABUSE_ALERT_TENANT_ID,eventType:types[event.kind]??"tenant.suspended",eventId:event.id,createdAt:event.at,payload:{tenantId,reason:event.reason}};
-      if(t.env.EVENTS_QUEUE) await t.env.EVENTS_QUEUE.send(message);
-      else await deliverWebhookMessage(t.env,message,true);
+      const message={kind:"webhook" as const,tenantId:destination,eventType:types[event.kind]??"tenant.suspended",eventId:event.id,createdAt:event.at,payload:{tenantId,reason:event.reason}};
+      await dispatchOpsAlert(t.env,message);
       t.ctx.storage.sql.exec("INSERT OR IGNORE INTO abuse_alert_deliveries(id) VALUES(?)",event.id);
     } catch {
       anyFailed=true;

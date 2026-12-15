@@ -47,6 +47,7 @@ export interface EngineInternals {
   mcpToolsFingerprint: string;
   readonly mcpToolMeta: Map<string, DiscoveredMcpToolMeta>;
   lastAppliedAgentConfigFp: string;
+  writeFile?: ReturnType<typeof import("./write-repo.ts").createFileWriter>;
   readonly tmpEntries: Map<string, TmpScratchEntry>;
   readonly activeBillingWork: Set<Promise<unknown>>;
   resolvedSkillsCache: { key: string; skills: SkillRecord[]; expiresAt: number } | null;

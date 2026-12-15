@@ -112,7 +112,7 @@ import type {
   RpcStub,
 } from "../types.ts";
 import { compileGlob } from "../camelfs/objects.ts";
-import { tmpScratch, type TmpScratchEntry, createCloudflareImageProcessor, isTempScratchPath, isVirtualSkillsPath, resolveCamelEnvPath } from "./camelfs-env.ts";
+import { tmpScratch, type TmpScratchEntry, createCloudflareImageProcessor, isTempScratchPath, isVirtualSkillsPath, resolveCamelEnvPath, vmExecTimeoutS } from "./camelfs-env.ts";
 import { persistPiImage } from "./image-storage.ts";
 import { assertWorkspaceWritable, deniesWrite, hasWorkspacePolicy, isRestricted, type WorkspaceAccess } from "../lib/workspace-access.ts";
 import { createProviderRequestHook, responseCost, wasReasoningRetried, type RetriedUsage, type PendingCost } from "./models.ts";
@@ -232,7 +232,7 @@ function formatBoundedLineRange(
   startLineArg: number | undefined,
   endLineArg: number | undefined,
   byteLimitArg: number | undefined,
-): ToolExecutionResult {
+) {
   const rawLines =
     fullText.length === 0
       ? []
@@ -246,14 +246,14 @@ function formatBoundedLineRange(
     throw new Error(`read: end_line (${requestedEnd}) must be >= start_line (${startLine})`);
   }
   if (totalLines === 0 || startLine > totalLines) {
-    return formatToolOutput({
+    return {
       path,
       content: "",
       totalLines,
       startLine: totalLines === 0 ? 0 : startLine,
       endLine: totalLines === 0 ? 0 : totalLines,
       truncated: false,
-    });
+    };
   }
   const MAX_LINES = 500;
   const MAX_BYTES =
@@ -289,14 +289,14 @@ function formatBoundedLineRange(
     usedBytes += chunkBytes;
     actualEndLine = lineNo;
   }
-  return formatToolOutput({
+  return {
     path,
     content: formattedLines.join("\n"),
     totalLines,
     startLine,
     endLine: actualEndLine,
     truncated: byteTruncated || actualEndLine < clampedEnd,
-  });
+  };
 }
 
 export function createCamelRunCodingExtension(
@@ -358,7 +358,9 @@ export function createCamelRunCodingExtension(
           (env === api.env ? api : { ...api, env }) as never, context);
       }
       const fullText = new TextDecoder("utf-8").decode(bytes);
-      return formatBoundedLineRange(args.path, fullText, args.start_line, args.end_line, args.limit);
+      const range = formatBoundedLineRange(args.path, fullText, args.start_line, args.end_line, args.limit);
+      // Direct calls keep the range metadata. Pi's nested read contract expects the text itself.
+      return { ...formatToolOutput(range), structuredOutput: range.content };
     }
     return base.execute(args as never, (env === api.env ? api : { ...api, env }) as never, context);
   };
@@ -384,7 +386,18 @@ export function createCamelRunCodingExtension(
       name: "coding",
       description: "Read, write, edit files and run bash commands in the workspace",
     },
-    tools: baseTools.map(tool => tool.name === "write" ? {
+    tools: baseTools.map((tool): ToolRegistration => tool.name === "bash" ? {
+      ...tool,
+      // V2-L48: Pi formats timeout errors from its input. Leave invalid values for Pi to reject.
+      execute(args, api, context) {
+        const bash = args as { command: string; timeout?: number };
+        const { timeout } = bash;
+        if (timeout !== undefined && !(timeout > 0 && timeout <= 2_147_483_647 / 1000)) {
+          return tool.execute(args, api, context);
+        }
+        return tool.execute({ ...bash, timeout: vmExecTimeoutS(timeout) } as never, api, context);
+      },
+    } : tool.name === "write" ? {
       ...tool, description: "Create or overwrite a file and create parent directories. Codemode also accepts Uint8Array or ArrayBuffer content.",
     } : tool),
     sections: baseCoding.sections as Extension["sections"],

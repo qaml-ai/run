@@ -26,7 +26,9 @@ import { registerAccountTools } from "./hosted-mcp-account.ts";
 import { registerIntegrationTools } from "./hosted-mcp-integrations.ts";
 import { DECIDE_DOC } from "./decision-docs.ts";
 import { followWorkflowTask, registerWorkflowTools, WORKFLOW_MCP_INSTRUCTIONS, RUN_WORKFLOW_DOC } from "./hosted-mcp-workflows.ts";
-import { EVALS_MCP_DOC, EVALS_MCP_INSTRUCTIONS, registerEvalTools } from "./hosted-mcp-evals.ts";
+import { boundReplayPointsReply, EVALS_MCP_DOC, EVALS_MCP_INSTRUCTIONS, registerEvalTools } from "./hosted-mcp-evals.ts";
+import { startReplay } from "./evals/routes.ts";
+import { EVAL_MAX_TRIALS } from "./evals/types.ts";
 import { registerMemoryTools } from "./hosted-mcp-memory.ts";
 import { registerReposSwarmsAgentTools } from "./hosted-mcp-repos.ts";
 import { normalizeRunLimitsConfig } from "./lib/run-limits.ts";
@@ -768,6 +770,30 @@ function cappedResultText(value: unknown, skipCap = false): string {
   return `${text.slice(0, MAX_RESULT)}\n\n[Cut at ${MAX_RESULT} characters of ${text.length}: ask for less, such as a smaller limit.]`;
 }
 
+// Account totals are authorized in summarize_runs and query_sql. Other
+// runtime envelopes (including nested task pages) must not re-expose a
+// run's charges. Leave customer output, tool arguments and schemas alone.
+function withoutItemSpend(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(withoutItemSpend);
+  if (!value || typeof value !== "object") return value;
+  const row: Record<string, unknown> = { ...value };
+  for (const key of Object.keys(row)) {
+    if (/^(?:costUsd|costPending|costSource|modelTokensCostUsd|vmUsd|agentTimeUsd|toolCostUsd|browserUsd|webSearchUsd|spentUsd|judgeCostUsd|costUsdMean|reconciles|spend)$/.test(key)) {
+      delete row[key];
+    } else if (/^(?:run|runs|usage|responses|totals|progress|items|newItems|newEvents|error|metrics|summary|comparison|deltas|results|graders)$/.test(key)) {
+      row[key] = withoutItemSpend(row[key]);
+    }
+    if ((key === "message" || key === "error" || key === "text" && row.type === "run_failed") && typeof row[key] === "string") {
+      row[key] = hideSpendLimitAmounts(row[key]);
+    }
+  }
+  return row;
+}
+
+function hideSpendLimitAmounts(text: string) {
+  return text.replace(/(spend limit exceeded) \(\$[^)]*\)/gi, "$1");
+}
+
 function errorText(err: unknown): string {
   const apiErr = extractApiError(err);
   if (apiErr) return `${apiErr.status} (${apiErr.code}): ${apiErr.message}${errorGuidance(apiErr)}`;
@@ -1365,7 +1391,7 @@ export function createTenantMcpServer(
   }
 
   const responsePage = {
-    include: z.literal("responses").optional().describe("For a run, return per-model response tokens and costs plus whole-run totals."),
+    include: z.literal("responses").optional().describe("Return response tokens and run totals. Per-response and run costs require a tenant key."),
     responseOffset: z.number().int().nonnegative().optional().describe("Pass nextResponseOffset for the next page of responses."),
   };
 
@@ -1400,12 +1426,14 @@ export function createTenantMcpServer(
           // non-billing Hosted MCP tools accept those scopes for OAuth sessions while tenant
           // API keys retain strict per-tool scope checks and disallowOAuth blocks get_billing.
           assertTenantScope(auth, auth.kind === "oauth" ? ["agents", "mcp"] : options.scope, options.disallowOAuth ? { disallowOAuth: true } : undefined);
-          const result = await handler(args, extra);
+          const raw = await handler(args, extra);
+          const result = auth.kind === "oauth" && name !== "summarize_runs" && name !== "query_sql"
+            ? withoutItemSpend(raw) : raw;
           return toolTextResult(options.skipCap ? JSON.stringify(result) : cappedResultText(result));
         } catch (err) {
           const rawErr = errorText(err);
           const safeErr = options.sensitive ? scrubSecretsFromText(rawErr, collectSensitiveStrings(args)) : rawErr;
-          return toolTextResult(safeErr, true);
+          return toolTextResult(auth.kind === "oauth" ? hideSpendLimitAmounts(safeErr) : safeErr, true);
         }
       }) as any,
     );
@@ -1726,13 +1754,34 @@ export function createTenantMcpServer(
       wait: z.union([z.boolean(), z.number().min(0).max(300)]).optional().describe(`Wait for the run to settle, or pass legacy seconds capped at ${MAX_WAIT_SECONDS}`),
       waitSeconds: waitSecondsSchema.optional(),
       cursor: eventCursorSchema.optional(),
-      ...responsePage,
-    }, readAnn, async ({ runId, requestId, byIdempotencyKey, wait, waitSeconds, cursor, include, responseOffset = 0 }, agentCtx, extra) => {
+      responseOffset: responsePage.responseOffset,
+      include: z.enum(["responses", "replayPoints"]).optional().describe("responses adds usage and costs. replayPoints lists decision boundaries for replay_run on a settled run."),
+      replayOffset: z.number().int().nonnegative().optional().describe("Pass nextReplayOffset for more replay points."),
+    }, readAnn, async ({ runId, requestId, byIdempotencyKey, wait, waitSeconds, cursor, include, responseOffset = 0, replayOffset }, agentCtx, extra) => {
       const lookupId = (runId ?? requestId)?.trim();
       if (!lookupId) throw new ApiError(400, "invalid_request", "Provide `runId` or `requestId`");
-      return pollRun(agentCtx, { id: lookupId, byIdempotencyKey: Boolean(byIdempotencyKey || (!runId && requestId)) },
+      const byKey = Boolean(byIdempotencyKey || (!runId && requestId));
+      if (include === "replayPoints") {
+        const id = byKey ? (await agentCtx.stub.getRun(lookupId, true)).id : lookupId;
+        return boundReplayPointsReply(id, await agentCtx.stub.replayPoints(id), replayOffset);
+      }
+      return pollRun(agentCtx, { id: lookupId, byIdempotencyKey: byKey },
         resolveWaitMs({ wait: typeof wait === "boolean" ? wait : undefined, waitSeconds: waitSeconds ?? (typeof wait === "number" ? legacyWaitSeconds(wait) : undefined) }, 0), cursor, extra, include ? responseOffset : undefined);
     }, "agent:read");
+
+  registerAgent("replay_run", "Replay agent run",
+    "Continue a settled run in isolated trials using the recorded prompt and tools with the current model. Choose turn or atSeq from get_run with include replayPoints. New model calls consume budget. Only recorded tool results are used. Unmatched calls diverge. Read or cancel by id with eval_run_get or eval_run_cancel.",
+    {
+      runId: z.string().min(1),
+      turn: z.number().int().positive().optional(),
+      atSeq: z.number().int().positive().optional(),
+      overrides: z.record(z.string(), z.unknown()).optional().describe("Replace instructions, model, thinkingLevel, skills, builtins, builtinTools or custom tools. Tool changes rebuild from current settings. Arrays replace in full."),
+      tools: z.literal("recorded").optional(),
+      trials: z.number().int().min(1).max(EVAL_MAX_TRIALS).optional(),
+      budget: z.object({ maxSpendUsd: z.number().positive() }),
+    }, { ...addAnn, openWorldHint: true },
+    async ({ runId, ...body }, { entry }) => startReplay(env, auth, entry.id, runId, pickDefined(body)),
+    "agent:run");
 
   register("task_status", "Task status",
     `Status of a task by its taskId: run:<agentKey>:<runId> (send_message, start_agent, get_run, delegate_task), swarm:<id> (fan_out) or workflow:<agentKey>:<id> (run_workflow). Long-polls up to waitSeconds (default ${TASK_STATUS_DEFAULT_WAIT_SECONDS}, max ${MAX_WAIT_SECONDS}). A run returns status, the reply when settled, newEvents since cursor and the next cursor. For runs, add include: "responses" for model usage and cost reconciliation. filesChangedCount counts distinct sandbox paths written, including .git. Use task_artifacts filesCount for the Git diff. A swarm returns state, progress { done, total, completed, failed, costUsd }, newItems (index, status, short summary, cost) settled since cursor and the next cursor. Status running is normal: call again with the returned cursor until the task is completed, failed, cancelled, input_required, stopped or idle. A reply is at most 40 KB, taskId, status and cursor first; a shortened field is named in truncated.`,
@@ -1749,7 +1798,7 @@ export function createTenantMcpServer(
             resolveWaitMs({ waitSeconds }, TASK_STATUS_DEFAULT_WAIT_SECONDS), cursor, extra, include ? responseOffset : undefined));
         case "swarm":
           return followSwarmTask(env, tenantId, handle.swarmId,
-            resolveWaitMs({ waitSeconds }, TASK_STATUS_DEFAULT_WAIT_SECONDS), cursor, extra);
+            resolveWaitMs({ waitSeconds }, TASK_STATUS_DEFAULT_WAIT_SECONDS), cursor, extra, auth.kind === "oauth");
         case "workflow":
           return followWorkflowTask(env, tenantStub, handle, resolveWaitMs({ waitSeconds }, TASK_STATUS_DEFAULT_WAIT_SECONDS), cursor, extra);
       }
@@ -1772,7 +1821,7 @@ export function createTenantMcpServer(
   });
   registerMediaTools({ env, ctx, auth, publicOrigin, register: register as never });
 
-  registerAdmissionTools({ env, auth, register: register as never });
+  registerAdmissionTools({ env, auth, publicOrigin, register: register as never });
 
   // ---- Evals and A/B tests (hosted-mcp-evals.ts) ----
   registerObservabilityTools({ env, auth, publicOrigin, register: register as never });
@@ -2142,14 +2191,15 @@ export async function servePerAgentMcp(
           return toolTextResult(
             replyText,
             false,
-            pickDefined({ status: "completed", runId: settled.id, requestId: effectiveRequestId, usage: settled.usage, output: settled.output ?? undefined }),
+            pickDefined({ status: "completed", runId: settled.id, requestId: effectiveRequestId, usage: auth.kind === "oauth" ? withoutItemSpend(settled.usage) : settled.usage, output: settled.output ?? undefined }),
           );
         }
-        const msg = settled.error?.message ?? (settled.status === "cancelled" ? "The run was cancelled" : "The run failed");
+        const error = auth.kind === "oauth" ? withoutItemSpend(settled.error) as typeof settled.error : settled.error;
+        const msg = error?.message ?? (settled.status === "cancelled" ? "The run was cancelled" : "The run failed");
         return toolTextResult(
           msg,
           true,
-          pickDefined({ status: settled.status, runId: settled.id, requestId: effectiveRequestId, error: settled.error ?? undefined }),
+          pickDefined({ status: settled.status, runId: settled.id, requestId: effectiveRequestId, error: error ?? undefined }),
         );
       } catch (err) {
         const apiErr = extractApiError(err);

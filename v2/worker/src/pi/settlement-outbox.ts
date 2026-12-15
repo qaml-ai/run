@@ -4,6 +4,7 @@ import { requestsDefaultModel } from "../starter-credit.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
 import type { CostSource, Env } from "../types.ts";
 import { accrueAgentTime, calculateAgentTimeCostUsd, calculateVmCostUsd } from "./models.ts";
+import { readFirstToolMs } from "./run-speed.ts";
 import { concreteModelId } from "../model-ids.ts";
 
 /**
@@ -74,22 +75,36 @@ export function settlementBackoffMs(attempts: number): number {
  * Call it immediately before such an UPDATE; a no-op when no segment is open (queued, input_required, already closed).
  */
 export function closeRunAgentSegmentSql(sql: SqlStorage, runId: string, now = Date.now()): void {
+  const usage = closedSegmentUsage(sql, runId, now);
+  if (usage !== null) sql.exec("UPDATE runs SET usage_json = ?1, agent_seg_started_at = NULL WHERE id = ?2", usage, runId);
+}
+
+/** MONEY: compute the same closed segment for callers that can save it in their terminal UPDATE. */
+export function closedSegmentUsage(sql: SqlStorage, runId: string, now: number): string | null {
   const row = sql
-    .exec<{ usage_json: string; agent_seg_started_at: number | null }>(
-      "SELECT usage_json, agent_seg_started_at FROM runs WHERE id = ?1 AND status = 'running' AND agent_seg_started_at IS NOT NULL",
+    .exec<{ usage_json: string; started_at: number; agent_seg_started_at: number | null }>(
+      "SELECT usage_json, started_at, agent_seg_started_at FROM runs WHERE id = ?1 AND status = 'running' AND agent_seg_started_at IS NOT NULL",
       runId,
     )
     .toArray()[0];
-  if (!row || row.agent_seg_started_at === null) return;
-  let usage: { agentMs?: number; costUsd: number };
+  if (!row || row.agent_seg_started_at === null) return null;
+  let usage: { agentMs?: number; costUsd: number; firstTokenMs?: number; firstToolMs?: number };
   try {
     usage = JSON.parse(row.usage_json) as typeof usage;
   } catch {
     usage = { costUsd: 0 };
   }
+  // V2-L44. The crash-loop breaker can close a run before the tracker reopens.
+  if (usage.firstToolMs === undefined && usage.firstTokenMs !== undefined) {
+    try {
+      usage.firstToolMs = readFirstToolMs(sql, runId, row.started_at);
+    } catch {
+      // Unavailable Pi state must never block settlement.
+    }
+  }
   usage.costUsd = Number(usage.costUsd ?? 0);
   accrueAgentTime(usage, row.agent_seg_started_at, now);
-  sql.exec("UPDATE runs SET usage_json = ?1, agent_seg_started_at = NULL WHERE id = ?2", JSON.stringify(usage), runId);
+  return JSON.stringify(usage);
 }
 
 /** Write a charge-owed row. Call it inside the transaction that commits the terminal state it bills. */

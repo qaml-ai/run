@@ -81,6 +81,7 @@ test("the production API exports just its local classes and restores transferred
   const local = Object.keys(main.exports).filter(name => main.exports[name].state !== "transferred");
   const workflows = main.workflows.map((w: { class_name: string }) => w.class_name);
   const api = await build("api", entry);
+  assert.ok(!staticClosure(api).inputs.some(i => i.endsWith("worker/src/otel-encoder.ts")), "trace encoding should load on demand");
   assert.deepEqual([...exportsOf(api)].sort(), ["default", ...local, ...workflows].sort());
 
   const full = exportsOf(await build("full"));
@@ -136,6 +137,10 @@ test("the tenant script's cold isolate loads only tenant/signup code, within the
     "worker/src/agent-do.ts",
     "worker/src/pi/models.ts",
     "worker/src/model-catalog-data.ts",
+    "worker/src/tenant/otel.ts",
+    "worker/src/tenant/otel-outbox.ts",
+    "worker/src/lib/otel-config.ts",
+    "worker/src/otel-encoder.ts",
     "worker/src/camelfs/lineage-do.ts",
     "worker/src/camelfs/container-do.ts",
   ]) {

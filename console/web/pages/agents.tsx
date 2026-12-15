@@ -9,7 +9,7 @@ import { PageHeader } from "@/components/page-header";
 import { RelativeTime } from "@/components/relative-time";
 import { RowMenu } from "@/components/row-menu";
 import { Status } from "@/components/status";
-import { Button } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
@@ -132,7 +132,10 @@ export function AgentsPage() {
         docs="concepts"
         docsLabel="Agents docs"
         description={`${AGENT_IS} ${AGENT_PATTERNS}`}
-        actions={!empty && <Button onClick={() => setCreating(true)}><Plus data-icon="inline-start" />New agent</Button>}
+        actions={<>
+          <Link to="evals" className={buttonVariants({ variant: "outline" })}>Suggested evals</Link>
+          {!empty && <Button onClick={() => setCreating(true)}><Plus data-icon="inline-start" />New agent</Button>}
+        </>}
       />
       <ErrorAlert error={index.error} />
       {!all ? (

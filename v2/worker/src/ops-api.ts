@@ -103,6 +103,7 @@ import { registerCustomerHealthRoutes } from "./customer-health.ts";
 import { registerRunFollowupRoutes } from "./run-followup-ops.ts";
 import { registerOpsTenantCredentialRoutes } from "./ops-tenant-credentials.ts";
 import { OPS_ALERT_NOT_CONFIGURED, opsAlertDestination } from "./canary.ts";
+import { opsEmailConfigured } from "./ops-alert-email.ts";
 import { OPS_ALERT_EVENT_TYPES } from "./ops-alert-events.ts";
 import { webhookSubscribes } from "./webhooks.ts";
 
@@ -1356,10 +1357,10 @@ export async function probeOpsAlertReceivers(env: Env): Promise<OpsAlertReceiver
 
 /**
  * Whether ops alerts (canary, analytics, funding, abuse, customer attention, new customers) reach a receiver: the
- * variable is set, names a tenant that exists, and that tenant's enabled webhooks subscribe to every ops alert type
+ * variable is set, names a tenant that exists, and email or enabled webhooks cover every ops alert type
  * (`OPS_ALERT_EVENT_TYPES`). An alert with no receiver is only a Workers Logs line (`ops_alert_undelivered`), which is sampled.
  */
-export function opsAlertCheck(env: Pick<Env, "OPS_ABUSE_ALERT_TENANT_ID">, receivers: OpsAlertReceivers): AdminCheck {
+export function opsAlertCheck(env: Partial<Env>, receivers: OpsAlertReceivers): AdminCheck {
   const label = "Ops alert delivery";
   const setup = "Setup: v2/docs/MONITORING.md#set-up-the-ops-alert-tenant-a-human-once.";
   const destination = opsAlertDestination(env);
@@ -1376,7 +1377,11 @@ export function opsAlertCheck(env: Pick<Env, "OPS_ABUSE_ALERT_TENANT_ID">, recei
   }
   if (!receivers.tenantExists) {
     return { key: "ops_alerts", label, status: "bad", value: "Tenant missing",
-      detail: `OPS_ABUSE_ALERT_TENANT_ID is ${destination}, which is not a tenant: every ops alert logs ops_alert_undelivered. ${setup}` };
+      detail: `OPS_ABUSE_ALERT_TENANT_ID is ${destination}, which is not a tenant. ${setup}` };
+  }
+  if (opsEmailConfigured(env)) {
+    return { key: "ops_alerts", label, status: "ok", value: "Configured",
+      detail: `Email is configured for every ops alert type for tenant ${destination}.` };
   }
   const missing = OPS_ALERT_EVENT_TYPES.filter((type) => !receivers.webhookEvents.some((events) => webhookSubscribes(events, type)));
   if (missing.length === OPS_ALERT_EVENT_TYPES.length) {

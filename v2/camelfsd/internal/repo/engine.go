@@ -632,7 +632,7 @@ func (e *Engine) Write(ctx context.Context, lineage string, req WriteRequest) (*
 			return err
 		}
 		if curRef.Lease != nil && curRef.Lease.Holder != req.Holder {
-			return apperr.RefLeasedf("ref %q is leased by %q", refName, curRef.Lease.Holder)
+			return apperr.WorkspaceInUse(lineage, refName, curRef.Lease.Holder, "")
 		}
 		if req.ExpectedCommit != "" && curRef.Commit != req.ExpectedCommit {
 			return apperr.CASConflictf("expected commit %q on ref %q, got %q", req.ExpectedCommit, refName, curRef.Commit)
@@ -801,7 +801,11 @@ func (e *Engine) Read(ctx context.Context, lineage string, p ReadParams) (*ReadR
 	}
 	ent, ok := treeMap[normPath]
 	if !ok {
-		return nil, apperr.NotFoundf("path %q not found at %q", normPath, commitHash)
+		folder := `repository root ("")`
+		if parent := path.Dir(normPath); parent != "." {
+			folder = fmt.Sprintf("parent folder %q", parent)
+		}
+		return nil, apperr.NotFoundf("path %q not found. List the %s at the same revision to check the exact name.", normPath, folder)
 	}
 	data, err := e.GetBlob(ctx, ent.Hash)
 	if err != nil {
@@ -1153,7 +1157,7 @@ func (e *Engine) Restore(ctx context.Context, lineage string, req RestoreRequest
 			return err
 		}
 		if curRef.Lease != nil && curRef.Lease.Holder != req.Holder {
-			return apperr.RefLeasedf("ref %q is leased by %q", refName, curRef.Lease.Holder)
+			return apperr.WorkspaceInUse(lineage, refName, curRef.Lease.Holder, "")
 		}
 		if req.ExpectedCommit != "" && curRef.Commit != req.ExpectedCommit {
 			return apperr.CASConflictf("expected commit %q on ref %q, got %q", req.ExpectedCommit, refName, curRef.Commit)

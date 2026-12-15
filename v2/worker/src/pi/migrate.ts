@@ -57,7 +57,7 @@ const COMPACTION_PREFIX =
   "The conversation history before this point was compacted into the following summary:\n\n<summary>\n";
 const COMPACTION_SUFFIX = "\n</summary>";
 
-const ZERO_USAGE: Usage = {
+export const ZERO_USAGE: Usage = {
   input: 0,
   output: 0,
   cacheRead: 0,

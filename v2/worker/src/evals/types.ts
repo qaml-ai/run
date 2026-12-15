@@ -105,6 +105,8 @@ export interface EvalCase {
   /** 1-128 of [A-Za-z0-9_.-], unique in the set. */
   id: string;
   input: EvalCaseInput;
+  /** Advisory provenance only. Does not authorize access or change prompt execution. */
+  source?: { agentId: string; runId: string; turn: number };
   expected?: EvalCaseExpected;
   /** This case's graders; replace the set's `defaults.graders` when given. */
   graders?: GraderSpec[];
@@ -199,9 +201,18 @@ export type EvalRunStatus =
  * A trial's status: `pass` / `fail` from its graders; `grader_error` when a grader could not grade; `run_error` when
  * the agent run itself failed (or timed out); `skipped` when it never ran (budget reached or cancelled).
  */
-export type CaseStatus = "pass" | "fail" | "grader_error" | "run_error" | "skipped";
+export type CaseStatus = "pass" | "fail" | "grader_error" | "run_error" | "skipped" | "completed" | "diverged";
+
+export interface ReplaySource {
+  agentId: string;
+  runId: string;
+  turn: number;
+  atSeq: number;
+  original: { text: string; calls: string[] };
+}
 
 export interface TrialMetrics {
+  costPending?: boolean;
   durationMs: number | null;
   costUsd: number;
   inputTokens: number;
@@ -210,6 +221,7 @@ export interface TrialMetrics {
 }
 
 export interface CaseResult {
+  replay?: { calls: string[]; divergence?: { turn: number; expected: string[]; actual: string[]; reason?: string } };
   variant: string;
   caseId: string;
   trial: number;
@@ -276,6 +288,7 @@ export interface EvalComparison {
 }
 
 export interface EvalRunView {
+  replay?: ReplaySource;
   id: string;
   evalSet: string;
   evalSetVersion: number;

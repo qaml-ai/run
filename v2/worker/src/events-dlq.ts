@@ -3,7 +3,7 @@
  * (`EVENTS_QUEUE_MAX_RETRIES`, `webhooks.ts`) lands on `<events queue>-dlq`. Each one is logged at error level, written
  * to Analytics Engine and raised as an `ops.event_dead_lettered` alert.
  *
- * No loop: the alert is delivered inline to the ops alert tenant's webhooks, never through either queue. A dead-lettered
+ * No loop: the alert is delivered inline to the ops alert tenant's receivers, never through either queue. A dead-lettered
  * message that was itself for the ops alert tenant is logged and counted but not alerted again, since the receiver
  * that just failed it is the one the alert would go to.
  */

@@ -12,14 +12,14 @@
  *   A class at or over its threshold sends one `ops.analytics_alert`.
  * - The funding monitor (`funding-guard.ts`): each operator tenant's cap and spend, `ops.funding_warning`.
  *
- * Alerts go where abuse alerts go: the webhooks of the `OPS_ABUSE_ALERT_TENANT_ID` tenant, through the events queue.
+ * Alerts go where abuse alerts go: the email and webhooks of the `OPS_ABUSE_ALERT_TENANT_ID` tenant, through the events queue.
  * Every alert is also a structured `console.error` line (`event: "ops_alert"`), so a Workers Logs alert or a
  * Logpush filter can page without that tenant. Setup and cost: `v2/docs/MONITORING.md`.
  */
 import { recordCamelRunAnalytics } from "./analytics.ts";
 import { randomId } from "./crypto.ts";
 import { isCriticalSignal, recordCriticalSignal, type CriticalSignal } from "./critical-signal.ts";
-import { deliverWebhookMessage } from "./webhooks.ts";
+import { deliverWebhookMessage, dispatchOpsAlert } from "./webhooks.ts";
 import { runFundingMonitor } from "./funding-guard.ts";
 import { VM_BOOT_SOURCES, type Env, type QueueMessagePayload, type VmBootSource } from "./types.ts";
 
@@ -298,14 +298,14 @@ function managedAgentsCheck(api: Api): Promise<CanaryResult> {
 
 export const OPS_ALERT_NOT_CONFIGURED = "OPS_ABUSE_ALERT_TENANT_ID is not set: ops alerts reach no receiver, only Workers Logs";
 
-/** The tenant whose webhooks receive ops alerts, or null when none is configured. */
+/** The tenant that receives ops alerts, or null when none is configured. */
 export function opsAlertDestination(env: Pick<Env, "OPS_ABUSE_ALERT_TENANT_ID">): string | null {
   return env.OPS_ABUSE_ALERT_TENANT_ID?.trim() || null;
 }
 
 /**
- * Sends one ops alert: a structured error line always, and the ops alert tenant's webhooks when it is configured.
- * `inline` delivers to those webhooks now instead of through the events queue, and throws when that fails: the
+ * Sends one ops alert: a structured error line always, and delivery to the configured ops receivers.
+ * `inline` delivers now instead of through the events queue, and throws when that fails: the
  * dead-letter consumer uses it so an alert about a lost message can never be lost into the same queue.
  */
 export async function sendOpsAlert(
@@ -328,8 +328,7 @@ export async function sendOpsAlert(
     return;
   }
   try {
-    if (env.EVENTS_QUEUE) await env.EVENTS_QUEUE.send(message);
-    else await deliverWebhookMessage(env, message, true);
+    await dispatchOpsAlert(env, message);
   } catch {
     console.error(JSON.stringify({ event: "ops_alert_delivery_failed", eventType, eventId }));
     recordCriticalSignal(env.ANALYTICS, "ops_alert_delivery_failed", { detail: `${eventType} ${eventId}` });
