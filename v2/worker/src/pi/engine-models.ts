@@ -294,6 +294,12 @@ export async function refreshModels(t: Engine, cfg: AgentConfig, opts?: {
     prefetchedCredentials,
     ...(platformPinned ? { credentialLookup: async () => null } : {}),
     getOutputSchema: () => getOrRehydrateActiveTracker(t)?.outputSchema ?? null,
+    // A mock directive can target an advertised namespace (including deferred MCP).
+    // Unlisted deferred custom tools still require explicit discovery in a script.
+    getMockCallableTools: () => resolveEnabledTools(t, t.host.getConfig())
+      .filter(({ extension, tool }) => (!tool.callers || tool.callers.includes("tools")) &&
+        (!tool.deferred || tool.namespace || extension.namespace))
+      .map(({ tool }) => tool),
     blockedImages: getBlockedImagesStore(t),
     onImagesOmitted: (reasons) => warnImagesOmitted(t, reasons),
     onToolCallStart: (toolName) => {

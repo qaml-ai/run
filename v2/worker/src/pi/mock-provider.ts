@@ -10,6 +10,7 @@ import {
   type ToolCall,
   type TranscriptContext,
 } from "@earendil-works/pi-ai";
+import { findToolNamed, toCodemodeIdentifier } from "@earendil-works/pi-codemode/names";
 import type { JsonObject } from "@earendil-works/pi-durable";
 import { hasModelOutput, takeGeneration } from "./run-speed.ts";
 import { randomId } from "../crypto.ts";
@@ -114,42 +115,7 @@ function stripMockDirectives(text: string): string {
     .trim();
 }
 
-function toCodemodeIdentifier(name: string): string {
-  const cleaned = name.replace(/[^A-Za-z0-9_$]/g, "_");
-  return !cleaned || !/^[A-Za-z_$]/.test(cleaned) ? `_${cleaned}` : cleaned;
-}
-
 const MOCK_CALL_PREFIX = "// mock-call:";
-const REPO_CODEMODE_TOOLS = new Set([
-  "list_files",
-  "grep_files",
-  "delete_file",
-  "repo_checkpoint",
-  "repo_restore",
-  "repo_history",
-  "repo_diff",
-  "view_image",
-  "render_image",
-]);
-const DELEGATE_CODEMODE_TOOLS = new Set(["delegate", "spawn_agent", "send_message", "wait_agent"]);
-const SWARM_CODEMODE_TOOLS = new Set(["map_agents", "run_agents", "get_swarm_result"]);
-const SKILLS_CODEMODE_TOOLS = new Set(["read_skill", "search_skills"]);
-const HISTORY_CODEMODE_TOOLS = new Set(["history_search", "history_read", "history_list"]);
-const MEMORY_CODEMODE_TOOLS = new Set(["memory_list", "memory_read", "memory_write", "memory_delete"]);
-
-function inferredCodemodeNamespace(name: string): string | undefined {
-  if (name.includes("__") || name.includes(":")) return "mcp";
-  if (name.startsWith("browser_")) return "browser";
-  if (REPO_CODEMODE_TOOLS.has(name)) return "repo";
-  if (DELEGATE_CODEMODE_TOOLS.has(name)) return "delegate";
-  if (SWARM_CODEMODE_TOOLS.has(name)) return "swarm";
-  if (SKILLS_CODEMODE_TOOLS.has(name)) return "skills";
-  if (HISTORY_CODEMODE_TOOLS.has(name)) return "history";
-  if (MEMORY_CODEMODE_TOOLS.has(name)) return "memory";
-  if (name === "send_channel_message") return "channel";
-  return undefined;
-}
-
 function unwrapMockCodemodeOutput(text: string): string {
   const completed = /^Script completed\nWall time [^\n]+\nOutput:\n\n?([\s\S]*)$/.exec(text);
   if (completed) return completed[1]!;
@@ -161,51 +127,6 @@ function unwrapMockCodemodeOutput(text: string): string {
     return body.trim() || text;
   }
   return text;
-}
-
-function parseCodemodeSection(systemText: string): {
-  declaredTools: Map<string, string>;
-  presentNamespaces: Set<string>;
-  namespaceHasInlinedTools: Set<string>;
-  hasTruncatedCatalog: boolean;
-} {
-  const declaredTools = new Map<string, string>();
-  const presentNamespaces = new Set<string>();
-  const namespaceHasInlinedTools = new Set<string>();
-  let hasTruncatedCatalog = false;
-  for (const match of systemText.matchAll(/<codemode>([\s\S]*?)<\/codemode>/g)) {
-    const body = match[1] ?? "";
-    let currentNamespace: string | null = null;
-    for (const rawLine of body.split("\n")) {
-      const line = rawLine.trim();
-      if (line === "Some tools are not listed: find them with `searchTools()`.") {
-        hasTruncatedCatalog = true;
-        continue;
-      }
-      const ns = /^- ([A-Za-z0-9_.-]+)(?:: |$)/.exec(line);
-      if (ns) {
-        currentNamespace = ns[1]!;
-        presentNamespaces.add(currentNamespace);
-        continue;
-      }
-      const aliased = /^### `([^`]+)` \(`([^`]+)`\)$/.exec(line);
-      if (aliased) {
-        const id = aliased[1]!;
-        const raw = aliased[2]!;
-        declaredTools.set(id, id);
-        declaredTools.set(raw, id);
-        declaredTools.set(toCodemodeIdentifier(raw), id);
-        if (currentNamespace) namespaceHasInlinedTools.add(currentNamespace);
-        continue;
-      }
-      const plain = /^### `([^`]+)`$/.exec(line);
-      if (plain) {
-        declaredTools.set(plain[1]!, plain[1]!);
-        if (currentNamespace) namespaceHasInlinedTools.add(currentNamespace);
-      }
-    }
-  }
-  return { declaredTools, presentNamespaces, namespaceHasInlinedTools, hasTruncatedCatalog };
 }
 
 function extractText(content: string | readonly (TextContent | { type: string })[]): string {
@@ -240,7 +161,7 @@ function synthesizeFromJsonSchema(schema: Record<string, unknown>, seedText: str
 function buildMockAssistantMessage(
   model: Model<Api>,
   context: TranscriptContext | PiAiContext,
-  options?: { outputSchema?: Record<string, unknown> | null; mockCostPerCallUsd?: number },
+  options?: { getMockCallableTools?: () => readonly { name: string }[]; outputSchema?: Record<string, unknown> | null; mockCostPerCallUsd?: number },
 ): AssistantMessage {
   const messages = context.messages;
   const userTextAt = (idx: number): string => {
@@ -346,11 +267,6 @@ function buildMockAssistantMessage(
     return reply([{ type: "text", text: `Summary of prior conversation (${Math.max(1, latestUserText.length)} chars summarized).` }], "stop", 12);
   }
 
-  const systemTexts: string[] = [];
-  const activeSections = new Map<string, string>();
-  if ("systemPrompt" in context && typeof context.systemPrompt === "string") {
-    systemTexts.push(context.systemPrompt);
-  }
   const directives = extractMockDirectives(directiveText);
   const availableToolNames = new Set<string>();
   if ("tools" in context && Array.isArray(context.tools)) {
@@ -358,33 +274,19 @@ function buildMockAssistantMessage(
   }
   for (const m of messages) {
     if (m.role !== "system") continue;
-    const content = m.content as unknown;
-    if (typeof content === "string" || Array.isArray(content)) {
-      systemTexts.push(extractText(content as string | readonly (TextContent | { type: string })[]));
-    }
-    if ("sections" in m && m.sections && typeof m.sections === "object") {
-      for (const [k, v] of Object.entries(m.sections as Record<string, string | null>)) {
-        if (v === null) activeSections.delete(k);
-        else if (typeof v === "string") activeSections.set(k, v);
-      }
-    }
     for (const removed of m.toolsRemoved ?? []) {
       const name = typeof removed === "string" ? removed : (removed as { name?: unknown } | null)?.name;
       if (typeof name === "string") availableToolNames.delete(name);
     }
     for (const added of m.toolsAdded ?? []) if (added?.name) availableToolNames.add(added.name);
   }
-  for (const text of activeSections.values()) systemTexts.push(text);
-  const { declaredTools, presentNamespaces, namespaceHasInlinedTools, hasTruncatedCatalog } = parseCodemodeSection(systemTexts.join("\n"));
-  const isNamespaceSummarized = (ns: string) =>
-    presentNamespaces.has(ns) && (hasTruncatedCatalog || !namespaceHasInlinedTools.has(ns));
+  // Pi 1.10 samples declarations within each namespace. Only the live registry can
+  // distinguish an omitted tool from one disabled by the agent's allowlist.
+  const callable = availableToolNames.has("codemode") && directives.length ? options?.getMockCallableTools?.() ?? [] : [];
   const canCallDirect = (name: string) => availableToolNames.size === 0 || availableToolNames.has(name);
   const codemodeIdentFor = (name: string): string | undefined => {
-    if (!availableToolNames.has("codemode")) return undefined;
-    const declared = declaredTools.get(name);
-    if (declared) return declared;
-    const ns = inferredCodemodeNamespace(name);
-    return ns && isNamespaceSummarized(ns) ? toCodemodeIdentifier(name) : undefined;
+    const tool = findToolNamed(callable, name);
+    return tool && toCodemodeIdentifier(tool.name);
   };
 
   const toToolCall = (d: ParsedMockDirective): ToolCall => ({
@@ -559,6 +461,7 @@ function streamMockAssistantMessage(
 
 export function createMockProvider(options?: {
   extraModelIds?: string[];
+  getMockCallableTools?: () => readonly { name: string }[];
   getOutputSchema?: () => Record<string, unknown> | null | undefined;
   mockCostPerCallUsd?: number;
   onToolCallStart?: (toolName: string) => void;
@@ -601,6 +504,7 @@ export function createMockProvider(options?: {
     }
     const msg = buildMockAssistantMessage(model, context, {
       outputSchema: options?.getOutputSchema?.(),
+      getMockCallableTools: options?.getMockCallableTools,
       mockCostPerCallUsd: options?.mockCostPerCallUsd,
     });
     return streamMockAssistantMessage(

@@ -1997,6 +1997,7 @@ export interface BuildPiModelsOptions extends StreamHooks {
   credentialLookup?: ProviderCredentialLookup;
   /** Optional getter for active run's structured `outputSchema` (used by `mock/*` provider). */
   getOutputSchema?: () => Record<string, unknown> | null | undefined;
+  getMockCallableTools?: () => readonly { name: string }[];
   /** Optional synthetic cost per mock model call (for spend-limit testing). */
   mockCostPerCallUsd?: number;
   /** Persistent per-agent quarantine store for images rejected by provider content/format policies. */
@@ -2097,6 +2098,7 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
         extraModelIds: requestedRef?.provider === "mock" ? [requestedRef.modelId] : [],
         getOutputSchema: options.getOutputSchema,
         mockCostPerCallUsd: options.mockCostPerCallUsd,
+        getMockCallableTools: options.getMockCallableTools,
         onToolCallStart: options.onToolCallStart,
       }),
     );
