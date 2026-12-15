@@ -6,9 +6,9 @@ and `tools.mcp__bot__list_bots` call `tools.bot__list_bots`. A short MCP name su
 Use `await tools.mcp("bot__list_bots")` to see its signature and
 `await tools.mcp("bot__list_bots", {})` to run it.
 
-Codemode resolves short connection lookups such as `tools.camel__list_connections` when
-there is one match. Ambiguous guesses suggest registered names. Use `"camel__list_connections" in tools`
-to check availability.
+When `tools.camel__list_connections` is missing, codemode prefers `tools.camel__connections_list`
+on the same server. It falls back to `tools.camel__analysis_list_connections` only when that is the
+sole match. Use `"camel__list_connections" in tools` to check availability.
 
 Scripts now have `URL`, `URLSearchParams`, UTF-8 `TextEncoder` and `TextDecoder`, and
 `structuredClone` for common data types. Use `await formatDateTime(date, locale, options)`

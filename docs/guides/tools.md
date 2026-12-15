@@ -315,9 +315,9 @@ calls it. Pass `{}` to run a tool without parameters. The same full and unambigu
 or without the `mcp__` prefix.
 
 For connection lookups, codemode also recognizes `list_connections` and `connections_list`,
-or `find_connections` and `connections_find`. Exact names win. For example, `tools.camel__list_connections`
-can call `tools.camel__analysis_list_connections` if that is the only match on `camel`. If the server also
-offers `camel__connections_list`, use the full name of the one you want. A bare name must identify one tool
+or `find_connections` and `connections_find`. Exact names win. If `tools.camel__list_connections` is missing,
+codemode tries `tools.camel__connections_list` on the same server first. It falls back to
+`tools.camel__analysis_list_connections` only if that is the sole match. A bare name must identify one tool
 across servers. Check availability with `"camel__list_connections" in tools`. Reading a missing member throws
 before a truthiness check or optional call can run.
 

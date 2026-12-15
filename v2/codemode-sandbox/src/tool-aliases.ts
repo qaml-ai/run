@@ -18,6 +18,9 @@ function exposeTools(adapted, groups) {
     for (const name of mcp) {
       const [server, tool, nested] = name.split("__")
       if (!server || !tool || nested !== undefined || (parts.length && parts[0] !== server)) continue
+      // Exact registrations already won. Only a named server can prefer
+      // connections_list over a longer match like analysis_list_connections.
+      if (parts.length && tool === reversed && lookups.includes(leaf)) return { fn: adapted[name] }
       if (tool === leaf) exact.push(name)
       else if (tool === reversed || tool.endsWith("_" + leaf) || tool.endsWith("_" + reversed)) close.push(name)
     }
