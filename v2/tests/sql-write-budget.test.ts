@@ -13,7 +13,7 @@ import { teardownAll } from "./helpers/local-camelfs.ts";
 /**
  * Durable Object SQLite billing budget. Cloudflare bills $1.00 per million rows written (index updates
  * count) and $0.001 per million rows read beyond the free tier. This test runs agents against a
- * mock model, counts `rowsRead` / `rowsWritten` per statement in AgentDO and TenantDO, and fails when a
+ * mock model, counts SQL rows and storage calls across AgentDO, TenantDO and camelFS, and fails when a
  * change pushes rows written or read per run above the budget. Set SQL_BUDGET_VERBOSE=1 to print every statement.
  */
 
@@ -188,8 +188,8 @@ test("DO SQLite rows written and read per run stay within budget", { timeout: 18
     };
   };
   const verbose = process.env.SQL_BUDGET_VERBOSE === "1";
-  const top = (label: string, stats: Stat[], n = 14) => {
-    const rows = [...stats].sort((a, b) => b.rowsWritten - a.rowsWritten).slice(0, n)
+  const printStatements = (label: string, stats: Stat[]) => {
+    const rows = [...stats].sort((a, b) => b.rowsWritten - a.rowsWritten)
       .map((s) => `  w=${String(s.rowsWritten).padStart(4)} r=${String(s.rowsRead).padStart(5)} calls=${String(s.calls).padStart(3)}  ${s.sql.slice(0, 110)}`);
     console.log(`${label}\n${rows.join("\n")}`);
   };
@@ -213,7 +213,7 @@ test("DO SQLite rows written and read per run stay within budget", { timeout: 18
       const extra = (field: "rowsRead" | "rowsWritten") => storage.reduce((n, s) => n + s[field], 0);
       writes += written + extra("rowsWritten");
       console.log(`SQL_BUDGET ${label} ${name} turns=${turns} sql=${written}/${read} storage=${extra("rowsWritten")}/${extra("rowsRead")} ${byTable([...stats, ...storage])}`);
-      if (verbose) top(`${label} ${name}`, stats, stats.length);
+      if (verbose) printStatements(`${label} ${name}`, stats);
     }
     return writes;
   };
@@ -234,7 +234,7 @@ test("DO SQLite rows written and read per run stay within budget", { timeout: 18
   await warm(agent);
 
   const text = await measure("one plain text turn");
-  report("text-1turn", 1, text);
+  const warmWrites = report("text-1turn", 1, text);
 
   const tools = await measure("use tools:5 please");
   report("tools-5", 6, tools); // 5 tool calls + the final answer = 6 model turns
@@ -259,6 +259,27 @@ test("DO SQLite rows written and read per run stay within budget", { timeout: 18
   await call("agent", fresh.id, "seed");
   const long = await measure("after 1000 settled runs", fresh);
   report("long", 1, long);
+  assert.ok(long.agent.read <= 305, `AgentDO reads with 1,000 settled runs: ${long.agent.read}`);
+  assert.ok(!long.tenant.storage.some(s => s.sql === "storage.list.slot_released"), "slot release rescanned recent releases");
+
+  // V2-L71. Recheck Pi's SQLite readers if upstream changes its schema. Verify
+  // scheduler/recovery lookups, first-tool timing and backwards base seeks in workerd.
+  const schema = await call<{ version: number }[]>("agent", fresh.id, "select", "?q=SELECT+version+FROM+pi_durable_schema");
+  assert.equal(schema[0]?.version, 3, "audit Pi indexes in harness-host.ts for the new schema");
+  const checkPlan = async (query: string, plan: RegExp) => {
+    const lines = await call<string[]>("agent", fresh.id, "explain", "?q=" + encodeURIComponent(query));
+    assert.match(lines.join(" "), plan);
+  };
+  await checkPlan("SELECT record FROM pi_tasks WHERE status = 'running' ORDER BY id", /pi_tasks_by_status/);
+  await checkPlan("SELECT record FROM pi_submissions WHERE status = 'queued' ORDER BY id", /pi_submissions_by_status/);
+  await checkPlan(`SELECT min(json_extract(t.record, '$.startedAt')) FROM pi_submissions s CROSS JOIN pi_tasks t
+    WHERE s.conversation_id = 1 AND s.request_id IN ('a','b') AND t.conversation_id = s.conversation_id
+    AND t.kind IN ('a','b') AND t.abort_requested = 0 AND t.id > json_extract(s.record, '$.entry')`,
+    /pi_submissions_by_request.*SEARCH t USING INTEGER PRIMARY KEY/);
+  await checkPlan(`SELECT content FROM pi_document_revisions WHERE document_id = 1 AND kind = 'base'
+    AND seq <= 100 ORDER BY seq DESC LIMIT 1`, /SEARCH .*document_id=.*seq</);
+
+
   // A delegation: the parent's `delegate` call runs a child agent and returns its answer. Both objects are metered
   // (the parent, and the child, which a first run created and warmed). Reported, not budgeted: the point is the
   // before/after of how the parent waits.
@@ -290,11 +311,21 @@ test("DO SQLite rows written and read per run stay within budget", { timeout: 18
   const shellRun = await measure("bash-run", shell);
   const fs = await call<{ lineage: Stat[]; objectIndex: Stat[]; container: Stat[]; pending: number }>("lineage", repo.lineage, "snapshot");
   const bash = { ...shellRun, lineage: sum(fs.lineage), objectIndex: sum(fs.objectIndex), container: sum(fs.container) };
-  report("bash-1", 2, bash);
+  const bashWrites = report("bash-1", 2, bash);
   assert.equal((await camel.repos.read(repo.repoId, { path: "budget.txt" })).content, "measured");
   assert.equal(fs.pending, 0, "R2 archival finished");
   assert.ok(fs.lineage.some(s => s.sql.includes("r2_outbox") && s.rowsWritten > 0), "checkpoint went through the R2 outbox");
   assert.ok(fs.objectIndex.some(s => s.sql.includes("gc_owners") && s.rowsWritten > 0), "the object index recorded ownership");
+
+  // One submission through settlement, including storage operations. Measured
+  // 257 / 107 / 110 / 254 / 237, with jitter from alarms and the first-run setup.
+  for (const [name, written, limit] of [
+    ["first", firstWrites, 267], ["second", secondWrites, 112], ["warm", warmWrites, 115],
+    ["custom", toolWrites, 263], ["bash", bashWrites, 246],
+  ] as const) {
+    assert.ok(written <= limit, `${name} wrote ${written} rows across DOs (limit ${limit})`);
+  }
+  assert.ok(bash.lineage.written <= 41, `lineage SQL writes: ${bash.lineage.written}`);
 
   // camelRun's scheduler table, never the agents package's job queue.
   assert.ok(!text.agent.stats.some((s) => s.sql.includes("cf_agents_jobs")), "cf_agents_jobs is no longer used");
@@ -310,7 +341,8 @@ test("DO SQLite rows written and read per run stay within budget", { timeout: 18
   // index's own share: 7 rows written per text run (2 messages, 2 rows each, plus 3 state rows), 27 per 5-tool run.
   // Re-measured 2026-12-07 after durable webhook outbox (#1688), browser reap (#1685) and alarm pre-arming:
   // text 105 written / 284 read, 5 tools 610 / 1219 read (~10% read slack restored for pi_submissions jitter; write budgets unchanged).
-  const BUDGET = { text: 107, tools: 660, textRead: 312, toolsRead: 1300 };
+  // V2-L71, Pi 1.10.0. AgentDO SQL only, warm text 84/276 and five direct tool attempts 364/1160.
+  const BUDGET = { text: 87, tools: 374, textRead: 300, toolsRead: 1220 };
   for (const [before, after] of [[textBefore, text], [toolsBefore, tools]]) {
     const reportWrites = after.agent.stats.filter(s => /^(?:INSERT INTO|UPDATE|DELETE FROM) run_reports\b/i.test(s.sql))
       .reduce((sum, s) => sum + s.rowsWritten, 0);

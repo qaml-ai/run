@@ -39,7 +39,9 @@ class SqlMeter {
             const rowsWritten = method === "setAlarm" ? 1
               : method === "delete" ? Number(result)
               : method === "put" ? (typeof key === "string" ? 1 : Object.keys(key as object).length) : 0;
-            this.cursors.push({ sql: "storage." + method, cursor: { rowsRead, rowsWritten } });
+            const sql = method === "list" && (key as SyncKvListOptions | undefined)?.prefix === "slot_released:"
+              ? "storage.list.slot_released" : "storage." + method;
+            this.cursors.push({ sql, cursor: { rowsRead, rowsWritten } });
             return result;
           };
           const result = Reflect.apply(original, target, args);
