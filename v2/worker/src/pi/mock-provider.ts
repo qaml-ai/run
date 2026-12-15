@@ -1,4 +1,3 @@
-import { mockCodemodeLookup } from "./mock-codemode.ts";
 import {
   createAssistantMessageEventStream,
   createProvider,
@@ -11,6 +10,7 @@ import {
   type ToolCall,
   type TranscriptContext,
 } from "@earendil-works/pi-ai";
+import { findToolNamed, toCodemodeIdentifier } from "@earendil-works/pi-codemode/names";
 import type { JsonObject } from "@earendil-works/pi-durable";
 import { hasModelOutput, takeGeneration } from "./run-speed.ts";
 import { randomId } from "../crypto.ts";
@@ -116,7 +116,6 @@ function stripMockDirectives(text: string): string {
 }
 
 const MOCK_CALL_PREFIX = "// mock-call:";
-
 function unwrapMockCodemodeOutput(text: string): string {
   const completed = /^Script completed\nWall time [^\n]+\nOutput:\n\n?([\s\S]*)$/.exec(text);
   if (completed) return completed[1]!;
@@ -162,7 +161,7 @@ function synthesizeFromJsonSchema(schema: Record<string, unknown>, seedText: str
 function buildMockAssistantMessage(
   model: Model<Api>,
   context: TranscriptContext | PiAiContext,
-  options?: { outputSchema?: Record<string, unknown> | null; mockCostPerCallUsd?: number },
+  options?: { getMockCallableTools?: () => readonly { name: string }[]; outputSchema?: Record<string, unknown> | null; mockCostPerCallUsd?: number },
 ): AssistantMessage {
   const messages = context.messages;
   const userTextAt = (idx: number): string => {
@@ -268,11 +267,6 @@ function buildMockAssistantMessage(
     return reply([{ type: "text", text: `Summary of prior conversation (${Math.max(1, latestUserText.length)} chars summarized).` }], "stop", 12);
   }
 
-  const systemTexts: string[] = [];
-  const activeSections = new Map<string, string>();
-  if ("systemPrompt" in context && typeof context.systemPrompt === "string") {
-    systemTexts.push(context.systemPrompt);
-  }
   const directives = extractMockDirectives(directiveText);
   const availableToolNames = new Set<string>();
   if ("tools" in context && Array.isArray(context.tools)) {
@@ -280,25 +274,20 @@ function buildMockAssistantMessage(
   }
   for (const m of messages) {
     if (m.role !== "system") continue;
-    const content = m.content as unknown;
-    if (typeof content === "string" || Array.isArray(content)) {
-      systemTexts.push(extractText(content as string | readonly (TextContent | { type: string })[]));
-    }
-    if ("sections" in m && m.sections && typeof m.sections === "object") {
-      for (const [k, v] of Object.entries(m.sections as Record<string, string | null>)) {
-        if (v === null) activeSections.delete(k);
-        else if (typeof v === "string") activeSections.set(k, v);
-      }
-    }
     for (const removed of m.toolsRemoved ?? []) {
       const name = typeof removed === "string" ? removed : (removed as { name?: unknown } | null)?.name;
       if (typeof name === "string") availableToolNames.delete(name);
     }
     for (const added of m.toolsAdded ?? []) if (added?.name) availableToolNames.add(added.name);
   }
-  for (const text of activeSections.values()) systemTexts.push(text);
-  const codemodeIdentFor = availableToolNames.has("codemode") ? mockCodemodeLookup(systemTexts.join("\n")) : undefined;
+  // Pi 1.10 samples declarations within each namespace. Only the live registry can
+  // distinguish an omitted tool from one disabled by the agent's allowlist.
+  const callable = availableToolNames.has("codemode") && directives.length ? options?.getMockCallableTools?.() ?? [] : [];
   const canCallDirect = (name: string) => availableToolNames.size === 0 || availableToolNames.has(name);
+  const codemodeIdentFor = (name: string): string | undefined => {
+    const tool = findToolNamed(callable, name);
+    return tool && toCodemodeIdentifier(tool.name);
+  };
 
   const toToolCall = (d: ParsedMockDirective): ToolCall => ({
     type: "toolCall",
@@ -328,7 +317,7 @@ function buildMockAssistantMessage(
         if (canCallDirect(d.name)) {
           directCalls.push(toToolCall(d));
         } else {
-          const ident = codemodeIdentFor?.(d.name);
+          const ident = codemodeIdentFor(d.name);
           if (ident) codemodeCalls.push({ name: d.name, ident, args: d.args });
         }
       }
@@ -342,7 +331,7 @@ function buildMockAssistantMessage(
       if (canCallDirect(nextDirective.name)) {
         return reply([toToolCall(nextDirective)], "toolUse", 12);
       }
-      const ident = codemodeIdentFor?.(nextDirective.name);
+      const ident = codemodeIdentFor(nextDirective.name);
       if (ident) {
         return reply([toCodemodeCall([{ name: nextDirective.name, ident, args: nextDirective.args }])], "toolUse", 12);
       }
@@ -472,6 +461,7 @@ function streamMockAssistantMessage(
 
 export function createMockProvider(options?: {
   extraModelIds?: string[];
+  getMockCallableTools?: () => readonly { name: string }[];
   getOutputSchema?: () => Record<string, unknown> | null | undefined;
   mockCostPerCallUsd?: number;
   onToolCallStart?: (toolName: string) => void;
@@ -514,6 +504,7 @@ export function createMockProvider(options?: {
     }
     const msg = buildMockAssistantMessage(model, context, {
       outputSchema: options?.getOutputSchema?.(),
+      getMockCallableTools: options?.getMockCallableTools,
       mockCostPerCallUsd: options?.mockCostPerCallUsd,
     });
     return streamMockAssistantMessage(

@@ -2,9 +2,9 @@ import { findToolNamed, toCodemodeIdentifier } from "@earendil-works/pi-codemode
 import { DELEGATE_TOOL_NAMES } from "../lib/delegate-roster.ts";
 import { HISTORY_TOOL_NAMES } from "./history-core.ts";
 
-// The mock model and the vendor conformance server see only the rendered prompt. They have no
-// Harness agent to query. For a namespace with no inline declarations, recognize camelRun's
-// [CALL:...] directives without treating an arbitrary disabled tool as available.
+// The vendor conformance server sees only the rendered prompt. It cannot query the live
+// registry like the Worker mock. Infer names only for namespaces with no inline declarations
+// so an unlisted disabled tool is not assumed available alongside explicitly listed ones.
 const groups: Record<string, readonly string[]> = {
   repo: ["list_files", "grep_files", "delete_file", "repo_checkpoint", "repo_restore", "repo_history", "repo_diff", "view_image", "render_image"],
   delegate: DELEGATE_TOOL_NAMES,

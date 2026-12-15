@@ -1434,7 +1434,7 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
     const system = (call.body.system as Array<{ type: string; text: string }>).map((b) => b.text);
     assert.equal(system.length, 1);
     assert.ok(system[0]!.startsWith("<codemode>\n"), system[0]);
-    assert.ok(system[0]!.includes("## history"), system[0]);
+    assert.match(system[0]!, /^- history: /m);
     assert.ok(system[0]!.endsWith("</codemode>\n\nBe brief."), system[0]);
     // An agent with no effort runs as on Managed Agents: adaptive thinking at the model's default effort (Haiku 5.5:
     // medium), set by the mid-conversation effort marker after the user's text.
