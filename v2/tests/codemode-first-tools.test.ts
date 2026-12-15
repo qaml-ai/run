@@ -325,6 +325,26 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
                 inputSchema: { type: "object", properties: { project: { type: "string" } }, required: ["project"] },
               },
               {
+                name: "analysis_list_connections",
+                description: "List analytics connections.",
+                _meta: { "agent-runtime/exposure": "both" },
+                inputSchema: { type: "object", properties: {} },
+              },
+              {
+                name: "connections_list",
+                description: "List workspace connections.",
+                _meta: { "agent-runtime/exposure": "codemode" },
+                inputSchema: { type: "object", properties: {} },
+              },
+              {
+                name: "grep",
+                description: "Search project files.",
+                _meta: { "agent-runtime/exposure": "codemode" },
+                inputSchema: { type: "object", properties: {
+                  location: { type: "string" }, project: { type: "string" }, pattern: { type: "string" }, path: { type: "string" },
+                } },
+              },
+              {
                 name: "connections_query",
                 description: "Query a warehouse connection.",
                 _meta: { "agent-runtime/exposure": "codemode" },
@@ -1341,6 +1361,29 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
     assert.ok(spanAttrs("gen_ai.tool.type").includes("mcp"), JSON.stringify(spans));
     assert.ok(spanAttrs("gen_ai.tool.type").includes("function"), JSON.stringify(spans));
     assert.ok(spanAttrs("openai.agents.agent_type").includes("subagent"), JSON.stringify(spans));
+  });
+
+  it("runs the connection probe and project search with both signed Camel list tools available", async () => {
+    const agent = await putAgent("signed-mcp-lookup", {
+      model: "anthropic/claude-haiku-5-5", builtins: ["codemode"],
+      mcpServers: [{ name: "camel", url: `${fakeUrl}/runtime-mcp`, auth: { type: "runtime" } }],
+      toolIdentity: { subject: "user_1" },
+    });
+    const before = runtimeMcpCalls.length;
+    scriptedReplies.push(
+      [{ type: "tool_use", name: "codemode", input: { code: `
+        if ("camel__publish_bot" in tools || "camel__delete_app" in tools) throw Error("direct tool in codemode")
+        if (!("camel__analysis_list_connections" in tools && "camel__connections_list" in tools)) throw Error("missing list tool")
+        const c = await tools.camel__list_connections ? await tools.camel__list_connections({}) : null
+        const s = await tools.camel__grep({location:"project", project:"holiday-index-2026", pattern:"Syndicated", path:"/"}).catch(e => String(e))
+        return {c, s}
+      ` } }],
+      [{ type: "text", text: "Done" }],
+    );
+    assert.equal((await agent.run("List connections")).status, "completed");
+    assert.deepEqual(runtimeMcpCalls.slice(before).map(c => [c.name, c.arguments]), [
+      ["connections_list", {}], ["grep", { location: "project", project: "holiday-index-2026", pattern: "Syndicated", path: "/" }],
+    ]);
   });
 
   it("exposes signed runtime MCP _meta direct tools to model without triggering tool_search and parks approvals outside codemode", async () => {

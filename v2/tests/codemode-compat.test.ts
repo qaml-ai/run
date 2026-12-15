@@ -99,6 +99,93 @@ test("unknown, wrong-server and ambiguous shortcuts fail with guidance, exact na
   `), ["api", "mcp__create_bot", "grep_files", ...Array(11).fill(true)]);
 });
 
+test("shortened and reordered MCP lookups call the registered tool and preserve discovery", async t => {
+  const list = "camel__analysis_list_connections";
+  const names = [list, "camel__connections_find"];
+  const { value, calls } = sandbox(t, [["mcp", names]]);
+  assert.deepEqual(await value(`
+    const fn = tools.camel.analysis_list_connections
+    return [await tools.camel__list_connections({}), "camel__list_connections" in tools, "connections_list" in tools.mcp,
+      [tools.camel__connections_list, tools.connections_list, tools.mcp__list_connections,
+       tools.mcp.camel__list_connections, tools.mcp__camel__connections_list].every(f => f === fn),
+      await tools.mcp("connections_list"), await tools.mcp("camel__connections_list", {}),
+      await tools.camel__find_connections({query:"db"}), Object.keys(tools), Object.keys(tools.mcp),
+      ALL_TOOLS.map(t => t.name)]
+  `), [list, true, true, true, "api", list, "camel__connections_find", names, names, names]);
+  assert.deepEqual(calls, [
+    [list, {}], ["api", [list]], [list, {}], ["camel__connections_find", { query: "db" }],
+  ]);
+});
+
+test("exact names, existing MCP shortcuts and Pi pending servers precede inferred names", async t => {
+  const { value } = sandbox(t, [["mcp", ["camel__analysis_list_connections", "camel__connections_list",
+    "other__list_connections", "other__data_list_connections"]], ["repo", ["connections_list"]]]);
+  assert.deepEqual(await value(`
+    return [await tools.connections_list({}), await tools.camel__connections_list({}),
+      await tools.other__list_connections({}), await tools.mcp__list_connections({}),
+      await tools.mcp("connections_list", {}), await tools.future__list_connections({})]
+  `, { pendingNamespaces: ["future"], executePending: async name => name }),
+  ["connections_list", "camel__connections_list", "other__list_connections", "other__list_connections",
+    "camel__connections_list", "future__list_connections"]);
+});
+
+test("a named server prefers the reversed lookup to its longer suffix, regardless of registration order", async t => {
+  const analysis = "camel__analysis_list_connections", catalog = "camel__connections_list";
+  for (const names of [[analysis, catalog], [catalog, analysis]]) {
+    const { value, calls } = sandbox(t, [["mcp", [...names, "crm__analysis_list_connections"]]]);
+    assert.deepEqual(await value(`
+      const fn = tools.camel__connections_list
+      return ["camel__list_connections" in tools, "list_connections" in tools.mcp,
+        [tools.camel__list_connections, tools.mcp.camel__list_connections, tools.mcp__camel__list_connections,
+          tools.connections_list].every(f => f === fn),
+        await tools.mcp("camel__list_connections"), await tools.mcp("camel__list_connections", {}),
+        await tools.crm__list_connections({})]
+    `), [true, false, true, "api", catalog, "crm__analysis_list_connections"]);
+    assert.deepEqual(calls, [["api", [catalog]], [catalog, {}], ["crm__analysis_list_connections", {}]]);
+  }
+});
+
+test("an exact registration wins even when the same server also has a reversal and suffix", async t => {
+  const exact = "camel__list_connections";
+  const { value, calls } = sandbox(t, [["mcp", ["camel__connections_list", "camel__analysis_list_connections", exact]]]);
+  assert.deepEqual(await value(`
+    return [await tools.camel__list_connections({}), await tools.mcp("camel__list_connections", {})]
+  `), [exact, exact]);
+  assert.deepEqual(calls, [[exact, {}], [exact, {}]]);
+});
+
+test("multiple suffix matches still suggest registered tools without dispatching", async t => {
+  const { value, calls } = sandbox(t, [["mcp", [
+    "camel__analysis_list_connections", "crm__analysis_list_connections", "crm__warehouse_list_connections",
+  ]]]);
+  assert.deepEqual(await value(`
+    return ["connections_list", "mcp__list_connections", "crm__list_connections", "mcp__crm__list_connections"].map(key => {
+      if (key in tools) return false
+      try { tools[key]({}) } catch (e) { return e.message.includes("tools.crm__analysis_list_connections") &&
+        e.message.includes("tools.crm__warehouse_list_connections") }
+    })
+  `), [true, true, true, true]);
+  assert.deepEqual(calls, []);
+});
+
+test("short names do not cross servers or infer nested, native or action tools", async t => {
+  const { value, calls } = sandbox(t, [["mcp", ["camel__analysis_list_connections", "camel__project_deploy",
+    "bot__admin_publish_bot", "bot__db__list_rows", "crm__delete_list_connections", "crm__delete_list"]],
+    ["repo", ["repo_history", "analysis_list_files"]]]);
+  assert.deepEqual(await value(`
+    return [["bot__list_connections"], ["camel__deploy_project", "camel__project_deploy"],
+      ["bot__publish_bot"], ["bot__list_rows"], ["list_files"], ["bot__repo_history", "repo_history"],
+      ["crm__list_connections"], ["crm__list_delete"]].map(([key, suggestion]) => {
+        if (key in tools) return false
+        try { tools[key]({}) } catch (e) {
+          return e instanceof TypeError && e.message.includes("api() discovery") &&
+            (!suggestion || e.message.includes("tools." + suggestion))
+        }
+      })
+  `), Array(8).fill(true));
+  assert.deepEqual(calls, []);
+});
+
 test("QuickJS fills missing globals and preserves native base64, microtasks and source lines", async t => {
   const { vm, value } = sandbox(t);
   const probe = "return [typeof URL, typeof URLSearchParams, typeof TextEncoder, typeof TextDecoder, typeof structuredClone, typeof atob, typeof btoa, typeof queueMicrotask, typeof Intl, typeof fetch]";

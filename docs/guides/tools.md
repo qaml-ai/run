@@ -313,6 +313,14 @@ The shorter `tools.mcp__lookup` works when only one server exposes `lookup`. Use
 For a name held in a variable, `await tools.mcp(name)` describes the tool and `await tools.mcp(name, args)`
 calls it. Pass `{}` to run a tool without parameters. The same full and unambiguous short names work with
 or without the `mcp__` prefix.
+
+For connection lookups, codemode also recognizes `list_connections` and `connections_list`,
+or `find_connections` and `connections_find`. Exact names win. If `tools.camel__list_connections` is missing,
+codemode tries `tools.camel__connections_list` on the same server first. It falls back to
+`tools.camel__analysis_list_connections` only if that is the sole match. A bare name must identify one tool
+across servers. Check availability with `"camel__list_connections" in tools`. Reading a missing member throws
+before a truthiness check or optional call can run.
+
 `tools.api`, `tools.searchTools` and `tools.ALL_TOOLS` alias the discovery globals. Existing scripts can still use
 `searchTools()`, `describeTool()` and `describeNamespace()`.
 
