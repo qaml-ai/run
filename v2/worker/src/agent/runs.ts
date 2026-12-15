@@ -50,7 +50,7 @@ const EXPECTED_RUN_FAILURES = new Set([
 ]);
 
 const RUN_RECORD_COLUMNS =
-  "id, config_hash, experiment_id, experiment_arm, actor, idempotency_key, status, batched_into, text, output_json, output_grade_json, outcome_json, verify_json, verification_json, tool_calls_json, files_changed_json, usage_json, error_json, started_at, ended_at, admission_state, queued_at, commit_meta_json, run_limits_json";
+  "id, config_hash, experiment_id, experiment_arm, actor, idempotency_key, status, batched_into, text, output_json, output_grade_json, outcome_json, verify_json, verification_json, tool_calls_json, files_changed_json, usage_json, error_json, started_at, ended_at, baseline_entry_id, admission_state, queued_at, commit_meta_json, run_limits_json";
 
 type RunRecordRow = {
   config_hash?: string | null;
@@ -74,6 +74,7 @@ type RunRecordRow = {
   error_json: string | null;
   started_at: number;
   ended_at: number | null;
+  baseline_entry_id: number | null;
   admission_state?: string | null;
   queued_at?: number | null;
   commit_meta_json?: string | null;
@@ -256,6 +257,7 @@ function materializeRunRecordFromRow(t: Agent, row: RunRecordRow, cfg: AgentConf
     idempotencyKey: row.idempotency_key,
     startedAt: row.started_at,
     ...(row.ended_at === null ? {} : { endedAt: row.ended_at }),
+    ...(row.baseline_entry_id != null ? { historyAfter: row.baseline_entry_id } : {}),
     ...(queuedAt !== undefined ? { queuedAt } : {}),
     ...(status === "queued" && queuePosition !== undefined ? { queuePosition } : {}),
     status,

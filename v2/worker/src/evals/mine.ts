@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { runPath } from "../../../shared/run-link.ts";
 import type { Agent } from "../agent/context.ts";
 import { DEFAULT_EVENT_WINDOW_MS, matchesAgentScope, type GoalDefinition } from "../lib/goal-matcher.ts";
 import { redactTranscriptText } from "../ops-transcripts.ts";
@@ -64,7 +65,7 @@ export function readSamples(t: Agent, tenantId: string, ids: string[]): Sample[]
 
 type Signal = Pick<RunIndexItem, "runId" | "agentId" | "agentKey" | "startedAt" | "endedAt" | "goals" |
   "configHash" | "status" | "failedTools" | "toolCallCount" | "toolErrorCount" | "errorCode" | "error">;
-export type Issue = { key: string; recovered: boolean };
+export type Issue = { key: string; recovered: boolean; consoleUrl?: string };
 
 // Compare each run to the goals that applied to its agent, even in a definition-wide scan.
 function goalSignals(r: Signal, s: Sample, goals: GoalDefinition[], until: number) {
@@ -160,10 +161,14 @@ export function mine(target: Target, goal: string | undefined, runs: Signal[], s
     // count that clean run as evidence of failure.
     if (draft.direction !== direction) continue;
     draft.sampleSize++;
-    if (draft.evidence.length < 5) draft.evidence.push({
-      ...source, responses: s.responses, outputTokens: s.outputTokens,
-      url: `${origin}/console/agents/${encodeURIComponent(r.agentId)}/runs?run=${encodeURIComponent(r.runId)}`,
-    });
+    if (draft.evidence.length < 5) {
+      // Replay starts at the prompt. Evidence opens at the failure, even on recovered runs.
+      const failed = r.failedTools[0];
+      const focus = failed ? `&failedTool=${encodeURIComponent(failed)}`
+        : direction === "prevent" && r.toolCallCount && r.endedAt ? `&issueAt=${r.endedAt}` : `&turn=${source.turn}`;
+      const path = issues.get(r.runId)?.consoleUrl ?? "/console/" + runPath(r.agentId, r.runId) + focus;
+      draft.evidence.push({ ...source, responses: s.responses, outputTokens: s.outputTokens, url: origin + path });
+    }
     groups.set(id, draft);
   }
   return [...groups.values()].sort((a, b) => b.sampleSize - a.sampleSize);

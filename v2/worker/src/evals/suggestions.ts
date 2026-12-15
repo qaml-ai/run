@@ -29,7 +29,9 @@ export async function collectSuggestions(env: Env, tenantId: string, target: Tar
   for (const item of report?.issues ?? []) {
     if (item.layer === "admission") continue;
     for (const r of item.exampleRuns) {
-      if (!issues.has(r.runId)) issues.set(r.runId, { key: redactTranscriptText(item.issueKey).slice(0, 200), recovered: r.recovered });
+      if (!issues.has(r.runId)) issues.set(r.runId, {
+        key: redactTranscriptText(item.issueKey).slice(0, 200), recovered: r.recovered, consoleUrl: r.agentId ? r.consoleUrl : undefined,
+      });
     }
   }
   // Definition scans may span many agents. Only ids from the tenant index can select a source.

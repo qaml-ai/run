@@ -222,7 +222,7 @@ export interface TrialMetrics {
 
 export interface CaseResult {
   source?: EvalCase["source"];
-  replay?: { calls: string[]; divergence?: { turn: number; expected: string[]; actual: string[]; reason?: string } };
+  replay?: { calls: string[]; lastTurn?: number; divergence?: { turn: number; expected: string[]; actual: string[]; reason?: string } };
   variant: string;
   caseId: string;
   trial: number;

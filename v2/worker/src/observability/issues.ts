@@ -1,3 +1,4 @@
+import { runPath } from "../../../shared/run-link.ts";
 import { normalizeHostedOrigin, type PublicHostsEnv } from "../../../shared/public-hosts.ts";
 import { apiError } from "../lib/error-codes.ts";
 import type { Env } from "../types.ts";
@@ -35,7 +36,7 @@ export type ParsedIssuesQuery = IssueFilters & {
   offset: number;
 };
 export type IssueExampleRun = {
-  runId: string; agentId: string; ts: string; recovered: boolean; runStatus: string; consoleUrl: string;
+  runId: string; agentId: string; callId?: string; ts: string; recovered: boolean; runStatus: string; consoleUrl: string;
 };
 export type IssueItem = {
   issueKey: string; layer: string; category: string; toolName: string; rawCodes: string[];
@@ -216,7 +217,7 @@ export async function queryIssues(
     const keys = [...new Set(page.map(row => sqlLit(String(row.issue_key))))];
     const runs = await executeBasinSql(env, `
       SELECT issue_key, layer, category, tool_name, run_id, agent_id,
-        MAX(ts) AS ts,
+        MAX(ts) AS ts, MAX(ts || '/' || COALESCE(call_id, '')) AS latest_call,
         MAX(CASE WHEN recovered = true THEN 1 ELSE 0 END) AS recovered,
         MAX(run_status) AS run_status
       FROM ${source} WHERE ${where} AND issue_key IN (${keys.join(", ")}) AND run_id <> ''
@@ -228,10 +229,14 @@ export async function queryIssues(
       const runId = String(row.run_id);
       if (list.length >= 5 || list.some(run => run.runId === runId)) continue;
       const agentId = String(row.agent_id ?? "");
+      // ISO timestamps sort chronologically. Keep the call ID from that same event.
+      const ts = String(row.ts);
+      const callId = String(row.latest_call ?? "").slice(ts.length + 1);
+      const focus = `&issueAt=${Date.parse(ts)}` + (callId ? `&call=${encodeURIComponent(callId)}` : "");
       list.push({
-        runId, agentId, ts: String(row.ts), recovered: row.recovered === true || row.recovered === 1 || row.recovered === "true",
+        runId, agentId, ts, ...(callId && { callId }), recovered: row.recovered === true || row.recovered === 1 || row.recovered === "true",
         runStatus: String(row.run_status ?? ""),
-        consoleUrl: agentId ? `${agents}/${encodeURIComponent(agentId)}/runs?run=${encodeURIComponent(runId)}` : agents,
+        consoleUrl: agentId ? `${origin}/console/${runPath(agentId, runId)}${focus}` : agents,
       });
       examples.set(key, list);
     }

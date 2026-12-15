@@ -165,7 +165,6 @@ export async function runRecordedTrial(
   const result = emptyTrial("replay", recording.source.runId, trial);
   result.status = "run_error";
   result.replay = replay;
-  let index = 0;
   let loading = "overrides" in recording;
   try {
     const input = "overrides" in recording ? await loadCase(env, tenantId, recording) : recording;
@@ -179,7 +178,10 @@ export async function runRecordedTrial(
       input: "", model, instructions, tools, spendLimitUsd,
     }, signal, false, undefined, defaultModel, undefined, limits, "internal", {
       prefix, keyScope, thinkingLevel, rounds: input.rounds.length,
-      dispatch(calls) {
+      startTurn(step) {
+        replay.lastTurn = input.source.turn + step;
+      },
+      dispatch(calls, index) {
         const expected = input.rounds[index] ?? [];
         const actual = calls.map(c => redactSecretPatterns(c.name).slice(0, 128));
         replay.calls.push(...actual);
@@ -194,7 +196,6 @@ export async function runRecordedTrial(
             : "Tool arguments changed.";
           replay.divergence = { turn: input.source.turn + index, expected: names, actual, reason };
         }
-        index++;
         return answers;
       },
       metered({ inputTokens, outputTokens, cacheReadTokens, costUsd }, estimates) {

@@ -8,17 +8,17 @@ import { ToolPicker } from "@/components/tool-picker";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { callNames, ReplayTurnPicker, TrialDetails, type ReplayPoint } from "@/components/replay";
+import { callNames, failedTurn, ReplayTurnPicker, TrialDetails, type ReplayPoint } from "@/components/replay";
 import { Sheet, SheetBody, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { api, pollWhileVisible, useApi, type AgentDetail } from "@/lib/api";
 import { formatUsdPrecise } from "@/lib/format";
-import { navigate, useSearch } from "@/lib/router";
+import { Link, navigate, runPath } from "@/lib/router";
 import { sameItems } from "@/lib/utils";
 import type { CaseResult, ReplaySource } from "../../../../v2/worker/src/evals/types";
 
-type Source = { agent: AgentDetail; runId: string };
+type Source = { agent: AgentDetail; runId: string; turn: number };
 type ReplayRun = {
   status: string;
   cancelling?: boolean;
@@ -27,27 +27,35 @@ type ReplayRun = {
   results: CaseResult[];
 };
 
+export function useReplay(value: string | null, agentId: string, runId: string) {
+  const id = value && /^evr_\w+$/.test(value) ? value : null;
+  const result = useApi<ReplayRun>(id ? `/v2/evals/runs/${encodeURIComponent(id)}` : undefined);
+  const source = result.data?.replay;
+  const turn = source?.agentId === agentId && source.runId === runId ? source.turn : undefined;
+  return { ...result, turn, id };
+}
+
 /** Keep the eval ID in the run link so refreshing or sharing it reopens the comparison. */
-export function Replay({ agent, runId }: Source) {
+export function Replay({ agent, runId, turn, replay }: Source & { replay: ReturnType<typeof useReplay> }) {
   const [editing, setEditing] = useState(false);
-  const id = new URLSearchParams(useSearch()).get("replay");
   return (
     <div className="grid gap-3">
       <Button variant="outline" className="justify-self-start" onClick={() => setEditing(true)}>
         <GitFork data-icon="inline-start" />Replay from a turn
       </Button>
-      {editing && <ReplaySheet agent={agent} runId={runId} close={() => setEditing(false)} />}
-      {id && /^evr_\w+$/.test(id) && <Comparison key={id} id={id} agent={agent} runId={runId} />}
+      {editing && <ReplaySheet turn={turn} agent={agent} runId={runId} close={() => setEditing(false)} />}
+      {replay.id && <Comparison id={replay.id} replay={replay} />}
     </div>
   );
 }
 
-function ReplaySheet({ agent, runId, close }: Source & { close: () => void }) {
+function ReplaySheet({ agent, runId, turn: focused, close }: Source & { close: () => void }) {
   const path = `/v2/agents/${encodeURIComponent(agent.id)}/runs/${encodeURIComponent(runId)}`;
   const points = useApi<{ replayPoints: ReplayPoint[] }>(`${path}?include=replayPoints`);
   const [turn, setTurn] = useState("");
-  const first = String(points.data?.replayPoints?.[0]?.turn ?? "");
-  const selected = turn || first;
+  const choices = points.data?.replayPoints;
+  const initial = String(choices?.find(p => p.turn === focused)?.turn ?? choices?.[0]?.turn ?? "");
+  const selected = turn || initial;
   const [replaceInstructions, setReplaceInstructions] = useState(false);
   const [instructions, setInstructions] = useState("");
   const [model, setModel] = useState(agent.model);
@@ -62,7 +70,7 @@ function ReplaySheet({ agent, runId, close }: Source & { close: () => void }) {
     ...(model !== agent.model && { model }),
     ...(!sameItems(builtins, agent.builtins) && { builtins }),
   };
-  const dirty = !!(selected !== first || instructions || extra || budget || trials !== "1" || Object.keys(overrides).length);
+  const dirty = !!(selected !== initial || instructions || extra || budget || trials !== "1" || Object.keys(overrides).length);
   const guard = useSheetGuard(dirty, close, "Your replay hasn't started.", { busy });
 
   async function start(event: FormEvent) {
@@ -84,7 +92,7 @@ function ReplaySheet({ agent, runId, close }: Source & { close: () => void }) {
       });
       guard.release();
       close();
-      navigate(`agents/${agent.id}/runs?run=${encodeURIComponent(runId)}&replay=${encodeURIComponent(id)}`, { replace: true });
+      navigate(runPath(agent.id, runId, Number(selected), id), { replace: true });
     } catch (caught) {
       setError((caught as Error).message);
       setBusy(false);
@@ -161,12 +169,11 @@ function ReplaySheet({ agent, runId, close }: Source & { close: () => void }) {
   );
 }
 
-function Comparison({ agent, runId, id }: Source & { id: string }) {
-  const { data, error, reload } = useApi<ReplayRun>(`/v2/evals/runs/${encodeURIComponent(id)}`);
+function Comparison({ replay, id }: { replay: ReturnType<typeof useReplay>; id: string }) {
+  const { data, error, reload, turn } = replay;
   const [cancelling, setCancelling] = useState(false);
   const [cancelError, setCancelError] = useState<string>();
-  const matches = data?.replay?.agentId === agent.id && data.replay.runId === runId;
-  const active = matches && (data.status === "queued" || data.status === "running");
+  const active = turn && (data?.status === "queued" || data?.status === "running");
   useEffect(() => {
     if (active) return pollWhileVisible(reload, 2_000);
   }, [active, reload]);
@@ -184,7 +191,7 @@ function Comparison({ agent, runId, id }: Source & { id: string }) {
   }
 
   if (!data) return error ? <ErrorAlert error={error} /> : <p>Loading replay…</p>;
-  if (!matches) return <ErrorAlert error="This replay belongs to a different run." />;
+  if (!turn) return <ErrorAlert error="This replay belongs to a different run." />;
   const original = data.replay.original;
   return (
     <section className="grid gap-3 break-words">
@@ -203,14 +210,20 @@ function Comparison({ agent, runId, id }: Source & { id: string }) {
           <p className="text-muted-foreground font-mono">{callNames(original.calls)}</p>
           <p className="whitespace-pre-wrap">{original.text || "No reply"}</p>
         </div>
-        {data.results.map(trial => (
-          <div className="grid gap-1 p-3" key={trial.trial}>
+        {data.results.map(trial => {
+          const failure = failedTurn(trial);
+          return <div className="grid gap-1 p-3" key={trial.trial}>
             <h4 className="font-medium">
               Trial {trial.trial} · {trial.status.replaceAll("_", " ")} · {trial.metrics.costPending ? "Cost pending" : formatUsdPrecise(trial.metrics.costUsd)}
             </h4>
             <TrialDetails trial={trial} />
-          </div>
-        ))}
+            {failure && (
+              <Link className="w-fit underline" to={runPath(data.replay.agentId, data.replay.runId, failure, id)}>
+                View turn {failure}
+              </Link>
+            )}
+          </div>;
+        })}
       </div>
     </section>
   );

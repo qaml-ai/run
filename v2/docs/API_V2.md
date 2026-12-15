@@ -586,7 +586,10 @@ another store.
 The top-level `count` is the number of issues on the page. `totalErrors` counts their errors.
 Each issue includes an error `count`, distinct `failedRunCount`, `recoveredCount` (errors on runs that
 completed), `firstSeen`, `lastSeen`, `affectedUsers`, `exampleRuns` with console links and a `consoleUrl`.
-OAuth sessions omit the sample error message.
+OAuth sessions omit the sample error message. In REST and hosted MCP `query_issues`, an example's
+`consoleUrl` opens the failure even if the run recovered. The link carries the example's `ts` in
+epoch milliseconds as `issueAt` and its optional `callId` as `call`. The console matches a tool call
+ID first, then uses the time of the error relative to completed tool rounds.
 
 #### POST /v2/analytics/sql
 
@@ -1356,6 +1359,15 @@ with `model_error` and is never executed. Stateless runs fail on the first empty
   agent's `browser_close` joins that run's usage; a close outside a run (idle timeout, maximum lifetime, agent delete)
   is the agent's own settlement. Sessions persist across runs unless opened with `ephemeral: true`.
 - `GET /v2/agents/:idOrKey/runs/:runId` (while `status` is `"queued"` in the tenant admission queue, includes `queuedAt` and live 1-based `queuePosition`)
+  - When present, `historyAfter` is the history cursor just before this run. Pass it as `after` to the
+    agent's history endpoint or use hosted MCP `get_run` followed by `get_history`. Match messages by
+    `runId` and tool results by `toolCallId`.
+  - For a replayable run, `?include=replayPoints` or `get_run` with `include: "replayPoints"` lists the
+    one-based turns. Link to `/console/agents/{agentId}/runs?run={runId}&turn={turn}`. Each round of
+    parallel tool calls belongs to one turn. Without a turn the sheet opens at the latest decision.
+    In eval results (`eval_run_get`), `source.turn` is the start. A recorded trial's `replay.lastTurn`
+    is the last turn attempted, and `replay.divergence.turn` identifies a mismatch. Both are absolute
+    turn numbers in the source run. Suggestion evidence URLs can point directly at a failed tool.
   - Add `?include=children` with a tenant key (`agent:read`) for `children: [{ agentId, agentKey, runId, status, costUsd }]`
     and `treeCostUsd`. TypeScript accepts `agent.getRun(runId, { include: "children" })`. Each run started by
     `delegate`, `spawn_agent` or a follow-up `send_message` appears under its launching run. A wait or steer adds

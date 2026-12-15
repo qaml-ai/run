@@ -1,7 +1,7 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { EmptyState, ErrorAlert, TabIntro } from "@/components/common";
 import { Disclosure } from "@/components/disclosure";
-import { TrialDetails } from "@/components/replay";
+import { failedTurn, TrialDetails } from "@/components/replay";
 import { useSheetGuard } from "@/components/sheet-guard";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -13,14 +13,17 @@ import { RefLink, TableFrame } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
 import { api, pollWhileVisible, useApi } from "@/lib/api";
 import { formatDateTime, formatUsdPrecise, plural } from "@/lib/format";
-import { Link, navigate } from "@/lib/router";
+import { Link, navigate, runPath } from "@/lib/router";
 import type { EvalCase, EvalRunView, EvalSet, EvalSetSummary } from "../../../v2/worker/src/evals/types";
 
-function CaseSource({ source }: { source: EvalCase["source"] }) {
+function CaseSource({ source, failedAt }: { source: EvalCase["source"]; failedAt?: number }) {
   if (!source) return <>Prompt only</>;
   const { agentId, runId, turn } = source;
   return (
-    <>Replay from turn {turn} · <RefLink to={`agents/${encodeURIComponent(agentId)}/runs?run=${encodeURIComponent(runId)}`}>{runId}</RefLink></>
+    <>
+      Replay from turn {turn} · {failedAt && failedAt !== turn && `Failed at turn ${failedAt} · `}
+      <RefLink to={runPath(agentId, runId, failedAt ?? turn)}>{runId}</RefLink>
+    </>
   );
 }
 
@@ -187,7 +190,7 @@ function Results({ id }: { id: string }) {
         {data.results.map(trial => (
           <div key={JSON.stringify([trial.variant, trial.caseId, trial.trial])} className="grid gap-1 p-3">
             <h3 className="font-medium">{trial.caseId} · {trial.variant} · Trial {trial.trial} · {trial.status.replaceAll("_", " ")}</h3>
-            <p className="text-muted-foreground text-[13px]/5"><CaseSource source={trial.source} /></p>
+            <p className="text-muted-foreground text-[13px]/5"><CaseSource source={trial.source} failedAt={failedTurn(trial)} /></p>
             <TrialDetails trial={trial} />
             {trial.graders.map(g => <p className="text-muted-foreground" key={g.id}>{g.id} · {g.status} {g.explanation}</p>)}
           </div>

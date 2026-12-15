@@ -1,5 +1,5 @@
 import { previewText } from "@/lib/agent-previews";
-import type { RunRecord, StoredMessage } from "@/lib/api";
+import { api, type RunRecord, type StoredMessage } from "@/lib/api";
 import { parseMarkdown } from "@/lib/markdown";
 
 /** A file sent with a prompt, as the runs API takes it back. */
@@ -15,8 +15,13 @@ export interface RunTranscript {
   files: string[];
   /** The files sent with the prompt, whole, so the prompt can be sent again with them. */
   attachments: RunAttachment[];
+  turns: RunTurn[];
+}
+
+export interface RunTurn {
   toolCalls: RunToolCall[];
-  /** The run's last assistant text, for runs whose record has none yet. */
+  /** Last tool result in this round, for issues without a matching tool call ID. */
+  endedAt?: number;
   reply?: string;
 }
 
@@ -27,20 +32,21 @@ export interface RunToolCall {
   args?: string;
   result?: string;
   failed?: boolean;
+  nestedCalls?: { id: string }[];
 }
 
 /** Group history messages by the run they belong to. Messages without a run id are skipped. */
 export function transcriptsByRun(messages: StoredMessage[]): Map<string, RunTranscript> {
   const byRun = new Map<string, RunTranscript>();
-  const calls = new Map<string, RunToolCall>();
   for (const message of messages) {
     if (!message.runId) continue;
     let entry = byRun.get(message.runId);
     if (!entry) {
-      entry = { files: [], attachments: [], toolCalls: [] };
+      entry = { files: [], attachments: [], turns: [] };
       byRun.set(message.runId, entry);
     }
     const { text, files, toolCalls, toolCallId, isError } = message.content ?? {};
+    let turn = entry.turns.at(-1);
     if (message.role === "user") {
       if (text?.trim()) entry.prompt = entry.prompt ? `${entry.prompt}\n\n${text}` : text;
       for (const file of files ?? []) {
@@ -48,21 +54,64 @@ export function transcriptsByRun(messages: StoredMessage[]): Map<string, RunTran
         entry.attachments.push(file);
       }
     } else if (message.role === "assistant") {
-      for (const call of toolCalls ?? []) {
-        const tool: RunToolCall = { id: call.id, name: call.name, args: prettyArgs(call.argumentsJson, call.args) };
-        calls.set(call.id, tool);
-        entry.toolCalls.push(tool);
+      // Like replay, count a parallel batch as one decision. Retries before a tool round
+      // and tools-free schema corrections replace the answer at the same decision.
+      if (!turn || turn.endedAt !== undefined) {
+        turn = { toolCalls: [] };
+        entry.turns.push(turn);
       }
-      if (text?.trim()) entry.reply = text;
-    } else if (message.role === "tool" && toolCallId) {
-      const tool = calls.get(toolCallId);
+      turn.reply = text?.trim() ? text : undefined;
+      turn.toolCalls = (toolCalls ?? []).map(call => ({
+        id: call.id, name: call.name, args: prettyArgs(call.argumentsJson, call.args), nestedCalls: call.nestedCalls,
+      }));
+    } else if (message.role === "tool" && toolCallId && turn) {
+      const tool = turn.toolCalls.find(t => t.id === toolCallId);
       if (tool) {
+        turn.endedAt = Math.max(turn.endedAt ?? 0, message.createdAt);
         tool.result = text ?? "";
         tool.failed = Boolean(isError);
       }
     }
   }
   return byRun;
+}
+
+/** Seek straight to a run that fell outside the recent window, including a partial first run. */
+export async function readRunTranscript(agentId: string, id: string, after: number, signal: AbortSignal) {
+  const messages: StoredMessage[] = [];
+  while (!signal.aborted) {
+    const page = await api<{ messages: StoredMessage[]; nextAfter: number }>(
+      `/v2/agents/${encodeURIComponent(agentId)}/history?after=${after}&limit=200`, { signal });
+    for (const message of page.messages) {
+      if (message.runId === id) messages.push(message);
+      else if (message.role === "user" && message.runId) return transcriptsByRun(messages).get(id);
+    }
+    if (page.messages.length < 200 || !(page.nextAfter > after)) break;
+    after = page.nextAfter;
+  }
+  return transcriptsByRun(messages).get(id);
+}
+
+/** Return a zero-based index. Issue events keep the original call ID, even on recovered runs. */
+export function focusTurn(turns: RunTurn[], query: URLSearchParams) {
+  const turn = query.get("turn");
+  if (turn && /^[1-9]\d*$/.test(turn) && Number(turn) <= turns.length) return Number(turn) - 1;
+  const call = query.get("call");
+  if (call) {
+    const index = turns.findIndex(t => t.toolCalls.some(c => c.id === call || c.nestedCalls?.some(n => n.id === call)));
+    if (index >= 0) return index;
+  }
+  const failedTool = query.get("failedTool");
+  if (failedTool) {
+    const index = turns.findIndex(t => t.toolCalls.some(c => c.failed && c.name === failedTool));
+    if (index >= 0) return index;
+  }
+  const at = Number(query.get("issueAt"));
+  if (at > 0) {
+    const index = turns.findIndex(t => t.endedAt !== undefined && t.endedAt >= at);
+    if (index >= 0) return index;
+  }
+  return turns.length - 1;
 }
 
 function prettyArgs(json: string | undefined, args: Record<string, unknown> | undefined): string | undefined {

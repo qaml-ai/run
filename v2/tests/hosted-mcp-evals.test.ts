@@ -153,7 +153,7 @@ describe("Hosted MCP eval reply bounds (hosted-mcp-evals.ts)", () => {
       replay: { agentId: "agt_1", runId: "run_1", turn: 2, atSeq: 4, original: { calls, text: "Done" } },
       results: [{
         ...makeResult(1), status: "diverged", score: null, graders: [],
-        replay: { calls, divergence: { turn: 3, expected: calls, actual: ["new_tool"] } },
+        replay: { calls, lastTurn: 3, divergence: { turn: 3, expected: calls, actual: ["new_tool"] } },
       }],
     });
     const out = boundEvalRunReply(run);
@@ -167,6 +167,7 @@ describe("Hosted MCP eval reply bounds (hosted-mcp-evals.ts)", () => {
     const [result] = graded.results as CaseResult[];
     assert.deepEqual(result.source, source);
     assert.equal(result.replay?.divergence?.turn, 3);
+    assert.equal(result.replay?.lastTurn, 3);
   });
 
   it("keeps small eval runs untouched without truncated metadata and orders head fields before results", () => {
