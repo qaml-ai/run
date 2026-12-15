@@ -3,6 +3,7 @@ import app, {
   CamelfsLineageDO as RuntimeLineageDO, CamelfsContainerDO as RuntimeContainerDO,
   CamelfsObjectIndexDO as RuntimeObjectIndexDO,
 } from "../../worker/src/index.ts";
+import { mintTenantApiKey, randomId } from "../../worker/src/crypto.ts";
 import { GC_CONTROL_NAME, gcShardNames } from "../../worker/src/camelfs/object-index.ts";
 export { CodemodeSandbox } from "../../codemode-sandbox/src/index.ts";
 export { VoiceCallDO } from "../../worker/src/index.ts";
@@ -152,6 +153,14 @@ export default {
   ...app,
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
+    if (url.pathname === "/test-sql/init") {
+      const tenantId = randomId("tnt", 8);
+      const key = await mintTenantApiKey(tenantId);
+      await env.TENANT_DO.getByName(tenantId).initTenant({
+        tenantId, name: "SQL budget", initialCreditsUsd: 5, keyId: key.id, keyPrefix: key.prefix, keyHash: key.keyHash,
+      });
+      return Response.json({ tenantId, apiKey: key.token });
+    }
     const blob = /^\/_test\/container-blobs\/([^/]+)\/([a-f0-9]{64})$/.exec(url.pathname);
     if (blob) return env.CAMELFS_CONTAINER_DO!.getByName(decodeURIComponent(blob[1]!)).readBlob(blob[2]!);
     const match = /^\/test-sql\/(agent|tenant|lineage)\/([^/]+)\/([^/]+)$/.exec(url.pathname);

@@ -6,7 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
-import { CamelRun } from "../sdk/src/index.ts";
+import { CamelRun, streamAgentEvents } from "../sdk/src/index.ts";
 import { buildLocalContainers } from "./helpers/container-worker.ts";
 import { teardownAll } from "./helpers/local-camelfs.ts";
 
@@ -17,7 +17,6 @@ import { teardownAll } from "./helpers/local-camelfs.ts";
  * change pushes rows written or read per run above the budget. Set SQL_BUDGET_VERBOSE=1 to print every statement.
  */
 
-const ADMIN_SECRET = "test-admin-secret-sql-budget";
 const TOOL_NAME = "budget_tool";
 
 interface Stat { sql: string; calls: number; rowsRead: number; rowsWritten: number }
@@ -88,10 +87,19 @@ test("DO SQLite rows written and read per run stay within budget", { timeout: 18
     }
     const wanted = /tools:(\d+)/.exec(userText);
     const done = messages.slice(lastUser + 1).filter((m) => m.role === "tool").length;
-    if (/custom-run/.test(userText) && !done) {
+    if (/watched-run/.test(userText)) {
+      sendChunk(res, body.model, { role: "assistant", content: "" }, null);
+      for (let i = 0; i < 125; i++) {
+        await new Promise((r) => setTimeout(r, 160));
+        sendChunk(res, body.model, { content: `${i} ` }, null);
+      }
+      sendChunk(res, body.model, {}, "stop");
+      return;
+    }
+    if ((/custom-run/.test(userText) && !done) || (/tool-loop/.test(userText) && done < 3)) {
       sendChunk(res, body.model, { role: "assistant", tool_calls: [{
-        index: 0, id: "call_custom", type: "function",
-        function: { name: "codemode", arguments: JSON.stringify({ code: `return await tools.${TOOL_NAME}({ n: 1 });` }) },
+        index: 0, id: `call_custom_${done}`, type: "function",
+        function: { name: "codemode", arguments: JSON.stringify({ code: `return await tools.${TOOL_NAME}({ n: ${done + 1} });` }) },
       }] }, "tool_calls");
       return;
     }
@@ -131,7 +139,7 @@ test("DO SQLite rows written and read per run stay within budget", { timeout: 18
     compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
     // The bindings without CAMELFS_URL select native camelFS and keep the loopback tool fixture usable.
     vars: {
-      ADMIN_SECRET, VAULT_SECRET: "test-vault-secret-32-bytes-minimum!!", DEFAULT_MODEL: "openrouter/openai/gpt-4o-mini",
+      VAULT_SECRET: "test-vault-secret-32-bytes-minimum!!", DEFAULT_MODEL: "openrouter/openai/gpt-4o-mini",
       CAMELFS_CONTAINER_URL: containers.controlUrl, CAMELFS_CONTAINER_TOKEN: daemonToken,
     },
     r2_buckets: [{ binding: "CAMELFS_BUCKET", bucket_name: "sql-budget" }],
@@ -153,7 +161,7 @@ test("DO SQLite rows written and read per run stay within budget", { timeout: 18
   const worker = await unstable_startWorker({ config, dev: { persist: false, logLevel: "none", server: { hostname: "127.0.0.1", port: 0 }, inspector: false } });
   t.after(() => worker.dispose());
   const baseUrl = (await worker.url).origin;
-  const { apiKey, tenantId } = await CamelRun.createTenant({ baseUrl, adminKey: ADMIN_SECRET, name: "SQL budget", initialCreditsUsd: 5 });
+  const { apiKey, tenantId } = await (await fetch(`${baseUrl}/test-sql/init`)).json() as { apiKey: string; tenantId: string };
   const camel = new CamelRun({ baseUrl, apiKey });
   t.after(() => camel.close());
   await camel.providers.set("openrouter", { apiKey: "fixture-provider-key", baseUrl: `${providerUrl}/v1` });
@@ -177,15 +185,41 @@ test("DO SQLite rows written and read per run stay within budget", { timeout: 18
     await call("agent", agentId, "reset");
     await call("tenant", tenantId, "reset");
   };
-  const measure = async (prompt: string, target = agent) => {
+  const measure = async (prompt: string, target = agent, watch = false) => {
     await resetMeters(target.id);
-    const run = await target.run(prompt);
+    const stream = watch && target.stream(prompt);
+    const deltas: [number, string][] = [];
+    if (stream) {
+      for await (const event of stream) {
+        if (event.type === "text_delta") deltas.push([event.seq, (event.data as { delta: string }).delta]);
+      }
+    }
+    const run = await (stream ? stream.result : target.run(prompt));
     assert.equal(run.status, "completed");
+    if (prompt === "watched-run") {
+      console.log("SQL_BUDGET watched text frames", deltas.length);
+      assert.ok(deltas.length >= 20, "expected live text deltas throughout the stream");
+      assert.equal(deltas.map(([, text]) => text).join(""), Array.from({ length: 125 }, (_, i) => `${i} `).join(""));
+    }
     await new Promise((r) => setTimeout(r, 1_500)); // end-of-run alarm work (settlement) lands first
-    return {
+    const snapshot = {
       agent: sum(await call<Stat[]>("agent", target.id, "snapshot")),
       tenant: sum(await call<Stat[]>("tenant", tenantId, "snapshot")),
     };
+    if (prompt === "watched-run") {
+      // Resume the actual SSE feed from inside the answer. Exclude this verification from the meter.
+      const mid = Math.floor(deltas.length / 2);
+      const replay = await fetch(`${baseUrl}/v2/agents/${target.id}/events?runId=${run.id}`, {
+        headers: { Authorization: `Bearer ${apiKey}`, Accept: "text/event-stream", "Last-Event-ID": String(deltas[mid]![0]) },
+      });
+      assert.ok(replay.ok && replay.body);
+      const suffix = [];
+      for await (const event of streamAgentEvents(replay.body)) {
+        if (event.type === "text_delta") suffix.push([event.seq, (event.data as { delta: string }).delta]);
+      }
+      assert.deepEqual(suffix, deltas.slice(mid + 1));
+    }
+    return snapshot;
   };
   const verbose = process.env.SQL_BUDGET_VERBOSE === "1";
   const printStatements = (label: string, stats: Stat[]) => {
@@ -316,6 +350,13 @@ test("DO SQLite rows written and read per run stay within budget", { timeout: 18
   assert.equal(fs.pending, 0, "R2 archival finished");
   assert.ok(fs.lineage.some(s => s.sql.includes("r2_outbox") && s.rowsWritten > 0), "checkpoint went through the R2 outbox");
   assert.ok(fs.objectIndex.some(s => s.sql.includes("gc_owners") && s.rowsWritten > 0), "the object index recorded ownership");
+
+  const watched = await makeAgent("sql-budget-watched");
+  await warm(watched);
+  const watchedWrites = report("watched", 1, await measure("watched-run", watched, true));
+  const beforeLoop = customCalls;
+  const loopWrites = report("loop", 4, await measure("tool-loop", watched, true));
+  assert.equal(customCalls - beforeLoop, 3);
 
   // One submission through settlement, including storage operations. Measured
   // 257 / 107 / 110 / 254 / 237, with jitter from alarms and the first-run setup.
