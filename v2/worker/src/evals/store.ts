@@ -26,6 +26,7 @@ import { cleanupEphemeralAgent } from "../swarm/child-runner.ts";
 import { isTerminalSwarmStatus, swarmDoName, type SwarmCreateInput, type SwarmItemRecord, type SwarmSummary } from "../swarm/types.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
 import { extractApiError, type Env, type RunRecord } from "../types.ts";
+import { linkTest, type Ref } from "./improvement-store.ts";
 import { compareVariants, summarizeVariant } from "./aggregate.ts";
 import { combineCase, effectiveGraders, gradeDeterministic, graderError, judgeResult } from "./graders.ts";
 import { buildJudgeItems, chunkJudgeItems, judgeKey, judgeMetadataOf, planJudges, type PendingJudgeRow } from "./judging.ts";
@@ -80,6 +81,7 @@ export interface StoredVariant {
 }
 
 export interface RegisterRunInput {
+  improvements?: Ref[];
   recorded?: RecordedCase;
   id: string;
   tenantId: string;
@@ -330,11 +332,14 @@ export function deleteEvalSet(t: Agent, slug: string): boolean {
 export async function registerEvalRun(t: Agent, input: RegisterRunInput): Promise<EvalRunView> {
   ensureEvalSql(t);
   if (!input.recorded && !getEvalSet(t, input.evalSet, input.evalSetVersion)) throw apiError("eval_set_not_found", `Eval set '${input.evalSet}' version ${input.evalSetVersion} not found`);
-  t.ctx.storage.sql.exec(
-    `INSERT INTO eval_runs (id, tenant_id, set_slug, set_version, status, phase, label, trials, max_concurrency, max_spend_usd,
-       trial_timeout_s, variants_json, created_at) VALUES (?1, ?2, ?3, ?4, 'queued', 'trials', ?5, ?6, ?7, ?8, ?9, ?10, ?11)`,
-    input.id, input.tenantId, input.evalSet, input.evalSetVersion, input.label, input.trials, input.maxConcurrency,
-    input.maxSpendUsd, input.trialTimeoutSeconds ?? EVAL_DEFAULT_TRIAL_TIMEOUT_S, JSON.stringify(input.variants), Date.now());
+  t.ctx.storage.transactionSync(() => {
+    if (input.improvements) linkTest(t, input.improvements, input.id);
+    t.ctx.storage.sql.exec(
+      `INSERT INTO eval_runs (id, tenant_id, set_slug, set_version, status, phase, label, trials, max_concurrency, max_spend_usd,
+         trial_timeout_s, variants_json, created_at) VALUES (?1, ?2, ?3, ?4, 'queued', 'trials', ?5, ?6, ?7, ?8, ?9, ?10, ?11)`,
+      input.id, input.tenantId, input.evalSet, input.evalSetVersion, input.label, input.trials, input.maxConcurrency,
+      input.maxSpendUsd, input.trialTimeoutSeconds ?? EVAL_DEFAULT_TRIAL_TIMEOUT_S, JSON.stringify(input.variants), Date.now());
+  });
   if (input.recorded) {
     t.ctx.storage.sql.exec("INSERT INTO eval_replays (id, input) VALUES (?, ?)", input.id, JSON.stringify(input.recorded));
     return startEvalRun(t, input.id, {});
@@ -462,7 +467,7 @@ function readResultsPage(t: Agent, runId: string, limit: number, cursor?: string
 }
 
 /** Every result of a run (or one variant) without output excerpts: what aggregation and comparison read. */
-function readSlimResults(t: Agent, runId: string, variant?: string): CaseResult[] {
+export function readSlimResults(t: Agent, runId: string, variant?: string): CaseResult[] {
   return t.ctx.storage.sql.exec<ResultRow>(
     `SELECT ${RESULT_COLUMNS.replace("excerpt", "NULL AS excerpt")} FROM eval_results
       WHERE run_id = ?1 AND (?2 IS NULL OR variant = ?2) ORDER BY variant, case_id, trial`,

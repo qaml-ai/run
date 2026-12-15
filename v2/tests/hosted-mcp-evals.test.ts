@@ -478,7 +478,7 @@ describe("Evals over Hosted MCP (/v2/mcp)", () => {
     ],
   };
 
-  it("lists all 8 eval tools with object schemas, annotations, instructions, and read_docs", async () => {
+  it("lists all 9 eval tools with object schemas, annotations, instructions, and read_docs", async () => {
     const init = await rpc("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "t", version: "1" } });
     assert.match(String(init.result?.instructions ?? ""), /eval_set_upsert.*eval_run_start/);
 
@@ -486,6 +486,7 @@ describe("Evals over Hosted MCP (/v2/mcp)", () => {
     const tools = list.result.tools as Array<{ name: string; inputSchema: Record<string, any>; annotations?: Record<string, unknown> }>;
     const byName = new Map(tools.map((t) => [t.name, t]));
     const expected = [
+      "improvements",
       "eval_suggestions",
       "eval_set_upsert",
       "eval_set_get",
@@ -509,6 +510,11 @@ describe("Evals over Hosted MCP (/v2/mcp)", () => {
     assert.deepEqual(byName.get("eval_compare")!.inputSchema.required, ["runs"]);
     assert.deepEqual(byName.get("eval_suggestions")!.inputSchema.required, ["action"]);
     assert.equal(byName.get("eval_suggestions")!.annotations?.readOnlyHint, false);
+    const improvements = byName.get("improvements")!;
+    assert.deepEqual(improvements.inputSchema.required, ["action"]);
+    assert.deepEqual(improvements.inputSchema.properties.action.enum, ["generate", "list", "get", "edit", "dismiss", "test", "apply"]);
+    assert.equal(improvements.annotations?.destructiveHint, true);
+    assert.equal(improvements.annotations?.openWorldHint, true);
 
     for (const name of ["eval_set_get", "eval_run_get", "eval_runs_list", "eval_compare"]) {
       assert.equal(byName.get(name)!.annotations?.readOnlyHint, true, `${name} readOnlyHint`);
@@ -524,6 +530,7 @@ describe("Evals over Hosted MCP (/v2/mcp)", () => {
     assert.match(docs.text, /eval_set_upsert/);
     assert.match(docs.text, /eval_compare/);
     assert.match(docs.text, /eval_suggestions/);
+    assert.match(docs.text, /improvements/);
   });
 
   it("eval_set_upsert and eval_set_get: versions sets, lists sets, and validates slug/version", async () => {
@@ -666,6 +673,60 @@ describe("Evals over Hosted MCP (/v2/mcp)", () => {
     assert.equal(dismissed.state, "dismissed");
     await suggest("generate", { agent });
     assert.deepEqual((await suggest("list", { agent })).suggestions, []);
+  });
+
+  it("tests an improvement without changing the agent until explicit apply", async () => {
+    const agent = "improve-source", path = `/v2/agents/${agent}`;
+    const instructions = "Help with orders.";
+    assert.equal((await api("PUT", path, { model: "mock/default", instructions })).status, 201);
+    const failed = await api("POST", path + "/runs", { prompt: "[CALL:history_list({})]", maxSteps: 1, wait: true });
+    assert.equal(failed.json.status, "failed");
+    const deadline = Date.now() + 30_000;
+    while (!(await api("GET", `/v2/runs?agent=${agent}&status=failed`)).json.runs.length) {
+      assert.ok(Date.now() < deadline, "waiting for failed run report");
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    const improve = async (action: string, args: Record<string, unknown>) => {
+      const result = await call("improvements", { action, ...args });
+      assert.ok(!result.isError, result.text);
+      assert.ok(utf8Bytes(result.json) <= MAX_EVAL_REPLY_BYTES);
+      return result.json;
+    };
+    await improve("generate", { agent });
+    const { improvements } = await improve("list", { agent });
+    const proposal = improvements.find((p: { kind: string }) => p.kind === "instructions");
+    assert.ok(proposal);
+    const { id, revision } = proposal;
+    assert.match((await call("improvements", { action: "get", id }, otherKey)).text, /404/);
+    const detail = await improve("get", { id });
+    assert.equal(detail.evidence[0].runId, failed.json.id);
+    const patch = { instructions: detail.patch.instructions + " Check the order number." };
+    const edited = await improve("edit", { id, revision, patch });
+    assert.ok(edited.revision > revision);
+    assert.match((await call("improvements", { action: "dismiss", id, revision })).text, /409/);
+    const evalSet = "order-check";
+    const set = await call("eval_set_upsert", {
+      slug: evalSet,
+      cases: [{ id: "check", input: { prompt: "order 12" }, tags: ["protected"], graders: [{ type: "contains", value: "12" }] }],
+    });
+    assert.ok(!set.isError, set.text);
+    const tested = await improve("test", { id, revision: edited.revision, evalSet, version: 1, trials: 1, budget: { maxSpendUsd: 1 } });
+    assert.equal((await waitForRun(tested.evalRunId)).status, "completed");
+    const review = await improve("get", { id });
+    assert.equal(review.result.ranking.length, 2);
+    assert.equal(review.result.experimentDraft.evalRunId, tested.evalRunId);
+    const plan = await call("eval_suggestions", {
+      action: "work_breakdown", id: review.id, target: review.target, patch: review.patch,
+      evalSet: review.result.evalSet, version: review.result.version,
+    });
+    assert.ok(!plan.isError, plan.text);
+    assert.deepEqual(plan.json.chunks.map((chunk: { id: string }) => chunk.id), ["instructions", "integrate"]);
+    assert.deepEqual(plan.json.chunks[0].acceptance.caseIds, ["check"]);
+    assert.ok(!plan.text.includes(patch.instructions));
+    assert.equal((await api("GET", path)).json.instructions, instructions);
+    const applied = await improve("apply", { id, revision: review.revision, evalRunId: tested.evalRunId });
+    assert.equal(applied.state, "applied");
+    assert.equal((await api("GET", path)).json.instructions, patch.instructions);
   });
 
   it("never exposes code-grader env values and keeps them when round-tripped", async () => {
@@ -897,6 +958,7 @@ describe("Evals over Hosted MCP (/v2/mcp)", () => {
     assert.ok(!(await call("eval_compare", { runs: [abRunId, abRunId], variants: ["echo", "default"] }, readOnlyKey)).isError);
 
     for (const [name, args] of [
+      ["improvements", { action: "list" }],
       ["eval_suggestions", { action: "generate", agent: "triage-bot" }],
       ["eval_set_upsert", { slug: "denied", cases: [{ id: "a", input: { prompt: "x" }, graders: [{ type: "contains", value: "x" }] }] }],
       ["eval_run_start", { evalSet: "triage", budget: { maxSpendUsd: 1 }, variants: [{ name: "a", config: { model: "mock/echo" } }] }],

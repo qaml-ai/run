@@ -82,7 +82,7 @@ edited; motifs pause offscreen and paint a still frame under reduced motion.
   charts.
 - **URLs:** an agent's tabs (`/agents/:id/runs|evals|files|schedules|settings`, none is Chat), a repository's
   (`/repos/:id/files|history`) and Integrations' (`/integrations/channels|webhooks`) are link tabs with their own URLs.
-  Suggested evals opens from Agents at `evals` or from a definition at `evals?definitionSlug=`.
+  Suggested evals opens from Agents at `evals` or from a definition at `evals?definitionSlug=`. Use `view=improve` on any Evals page to review and test proposed changes.
   A run opens as `?run=`, a definition as `definitions?edit=`, a channel as `integrations/channels?channel=<id>`,
   New agent as `agents?new=1`, Add credit as `settings/billing?add=credit`. Every old URL keeps working through
   `redirectFor`; unknown paths are a 404.

@@ -156,6 +156,15 @@ export const MCP_ROUTE_PARITY: Record<string, RouteParityEntry> = {
   "DELETE /v2/swarms/:swarmId": "swarms_write/delete",
   "POST /v2/cancel-all": "cancel_all",
 
+  // ---- Improvements (7) ----
+  "POST /v2/improvements/generate": "improvements/generate",
+  "GET /v2/improvements": "improvements/list",
+  "GET /v2/improvements/:id": "improvements/get",
+  "POST /v2/improvements/:id/edit": "improvements/edit",
+  "POST /v2/improvements/:id/dismiss": "improvements/dismiss",
+  "POST /v2/improvements/:id/test": "improvements/test",
+  "POST /v2/improvements/:id/apply": "improvements/apply",
+
   // ---- Evals (15 mapped; 1 allowlisted delete) ----
   "POST /v2/evals/work-breakdown": "eval_suggestions/work_breakdown",
   "POST /v2/evals/suggestions": "eval_suggestions/generate",
@@ -689,6 +698,13 @@ export const CONSOLE_ACTION_PARITY: Record<string, ConsoleParityEntry> = {
   "DELETE /v2/definitions/:slug": "DELETE /v2/definitions/:slug",
   "GET /v2/evals/sets": "GET /v2/evals/sets",
   "POST /v2/evals/work-breakdown": "POST /v2/evals/work-breakdown",
+  "POST /v2/improvements/generate": "POST /v2/improvements/generate",
+  "GET /v2/improvements": "GET /v2/improvements",
+  "GET /v2/improvements/:id": "GET /v2/improvements/:id",
+  "POST /v2/improvements/:id/edit": "POST /v2/improvements/:id/edit",
+  "POST /v2/improvements/:id/dismiss": "POST /v2/improvements/:id/dismiss",
+  "POST /v2/improvements/:id/test": "POST /v2/improvements/:id/test",
+  "POST /v2/improvements/:id/apply": "POST /v2/improvements/:id/apply",
   "POST /v2/evals/suggestions": "POST /v2/evals/suggestions",
   "GET /v2/evals/suggestions": "GET /v2/evals/suggestions",
   "GET /v2/evals/suggestions/:id": "GET /v2/evals/suggestions/:id",

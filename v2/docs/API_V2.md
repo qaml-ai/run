@@ -1492,6 +1492,13 @@ require `agent:run`.
 
 | Route | Result |
 | --- | --- |
+| `POST /v2/improvements/generate` | [Suggest changes](EVALS.md#improve-an-agent-or-definition) for `agent` or `definitionSlug`. All improvement actions need `agent:read` and `agent:admin`. |
+| `GET /v2/improvements` | List changes with optional `agent`, `definitionSlug` and `cursor`. |
+| `GET /v2/improvements/:id` | Review evidence, override and any test result and experiment draft. |
+| `POST /v2/improvements/:id/edit` | Save a replacement `patch` at `revision`. Clears the test. |
+| `POST /v2/improvements/:id/dismiss` | Dismiss at `revision`. |
+| `POST /v2/improvements/:id/test` | Start an eval at `revision` with `evalSet`, `budget.maxSpendUsd` and optional `version`, `trials`, `others` (202). |
+| `POST /v2/improvements/:id/apply` | Write only the tested patch with `revision` and `evalRunId`. Drift returns 409. |
 | `POST /v2/evals/suggestions` | Generate [drafts from recent runs](EVALS.md#suggested-evals-from-traffic) for `agent` or `definitionSlug` with optional `goal`. All suggestion writes require both read and run scopes. |
 | `GET /v2/evals/suggestions` | List drafts. Optional `agent`, `definitionSlug` or `cursor`. |
 | `GET /v2/evals/suggestions/:id` | Inspect evidence, case and revision. |

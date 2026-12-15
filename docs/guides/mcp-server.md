@@ -153,6 +153,12 @@ tests with the same scope checks (`agent:read`, `agent:run`, and `agent:admin` w
 `env` redaction (`"***"`) as `/v2/evals`:
 
 - `eval_suggestions` with `action: "work_breakdown"` plans parallel edits for a proposed change. Pass `target` (agent or definitionSlug), variant `patch`, `evalSet`, `version`, optional change `id` and optional `caseIds`. Follow `nextCursor` with `cursor`. Requires `agent:read`. No work is dispatched.
+- `improvements` suggests config changes with `{"action":"generate","agent":"support"}` or
+  `definitionSlug`. Use `list` and `get` to review evidence. With `id` and `revision`, choose
+  `edit` with a replacement `patch`, `dismiss` or `test` with `evalSet` and `budget.maxSpendUsd`.
+  Tests can invoke live tools. Poll `get` for the ranking and live A/B draft. Only `apply` with
+  the current revision and matching `evalRunId` writes a change.
+  See [scopes and examples](../../v2/docs/EVALS.md#improve-an-agent-or-definition).
 - `eval_suggestions` drafts cases from live traffic. Call with `{"action":"generate","agent":"support"}` or
   substitute `definitionSlug` for `agent`. Scans include declared goal hits and misses. Optionally add a
   free-text `goal` as a proposed rubric. Use `list` then `get` with `id` to review

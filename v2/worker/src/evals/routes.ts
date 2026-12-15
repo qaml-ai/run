@@ -15,8 +15,10 @@ import { modelPriceStatus, warmOpenRouterPrice } from "../pi/models.ts";
 import { createSwarm } from "../swarm/service.ts";
 import type { SwarmItemInput, SwarmWorkerConfig } from "../swarm/types.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
-import { normalizeWebProviders, extractApiError, type AuthContext, type Env } from "../types.ts";
+import { normalizeWebProviders, extractApiError, type AgentConfig, type AgentUpsertInput, type AuthContext, type Env } from "../types.ts";
 import { parseWorkRequest, workBreakdown } from "./work-breakdown.ts";
+import type { Ref } from "./improvement-store.ts";
+import { handleImprovements } from "./improvements.ts";
 import { handleSuggestions } from "./suggestions.ts";
 import { compareRuns } from "./aggregate.ts";
 import { assertEvalSlug, SLUG_RE, codeVerifySpec, effectiveGraders, normalizeEvalSetInput } from "./graders.ts";
@@ -201,9 +203,16 @@ async function resolveVariant(env: Env, tenantId: string, v: NormalizedRunInput[
   const entry = await tenant.resolveAgent(v.agent);
   if (!entry) throw apiError("agent_not_found", `Agent '${v.agent}' not found`);
   const state = await getAgentStub(env, entry.id).getState(defaultModel);
-  const base: SwarmWorkerConfig = {
-    model: state.followsDefault ? "camelrun/default" : state.model,
+  const base = evalConfig(state, state.followsDefault ? "camelrun/default" : state.model);
+  return { ...base, ...(v.config as SwarmWorkerConfig),
+    ...(state.webProviders?.enabled === false ? { webProviders: state.webProviders } : {}) };
+}
+
+export function evalConfig(state: AgentUpsertInput | AgentConfig, model: string): SwarmWorkerConfig {
+  return {
+    model,
     instructions: state.instructions,
+    ...(state.history?.enabled === false ? { history: state.history } : {}),
     keyScope: state.keyScope ?? null,
     language: state.language ?? null,
     ...(state.thinkingLevel !== undefined ? { thinkingLevel: state.thinkingLevel } : {}),
@@ -220,10 +229,8 @@ async function resolveVariant(env: Env, tenantId: string, v: NormalizedRunInput[
     ...(state.browser ? { browser: state.browser } : {}),
     ...(state.search ? { search: state.search } : {}),
     ...(state.sandbox ? { sandbox: state.sandbox } : {}),
-    ...(state.instanceType ? { instanceType: state.instanceType } : {}),
+    ...("instanceType" in state && state.instanceType ? { instanceType: state.instanceType } : {}),
   } as SwarmWorkerConfig;
-  return { ...base, ...(v.config as SwarmWorkerConfig),
-    ...(state.webProviders?.enabled === false ? { webProviders: state.webProviders } : {}) };
 }
 
 /** Every model the run calls must have a price: an unpriced one is refused up front, never counted as $0. */
@@ -276,7 +283,8 @@ export async function startReplay(env: Env, auth: AuthContext, agentId: string, 
   return { id };
 }
 
-export async function createEvalRun(env: Env, auth: AuthContext, raw: Record<string, unknown>): Promise<EvalRunView> {
+export async function createEvalRun(env: Env, auth: AuthContext, raw: Record<string, unknown>,
+  frozen?: { base: SwarmWorkerConfig; refs: Ref[] }): Promise<EvalRunView> {
   const input = normalizeEvalRunInput(raw);
   // An `agent` variant runs a copy of that agent with its credentials (MCP and tool headers) under new settings: the
   // same power as editing or forking it, so it needs the scope those need.
@@ -293,7 +301,8 @@ export async function createEvalRun(env: Env, auth: AuthContext, raw: Record<str
   const defaultModel = (await tenant.getMe()).defaultModel;
   const configs: SwarmWorkerConfig[] = [];
   for (const v of input.variants) {
-    const cfg = await resolveVariant(env, tenantId, v, defaultModel);
+    // Resolve the control once. A concurrent edit cannot change one arm between lookups.
+    const cfg = frozen ? { ...frozen.base, ...v.config } as SwarmWorkerConfig : await resolveVariant(env, tenantId, v, defaultModel);
     if (!cfg.model) cfg.model = defaultModel;
     await assertPriced(env, cfg.model, defaultModel, `Variant '${v.name}'`);
     configs.push(cfg);
@@ -327,7 +336,7 @@ export async function createEvalRun(env: Env, auth: AuthContext, raw: Record<str
   await evals.evalRegisterRun({
     id: runId, tenantId, evalSet: set.slug, evalSetVersion: set.version, trials: input.trials,
     maxConcurrency: input.maxConcurrency, maxSpendUsd: input.maxSpendUsd, trialTimeoutSeconds: input.trialTimeoutSeconds,
-    label: input.label, variants: stored,
+    label: input.label, variants: stored, improvements: frozen?.refs,
   });
 
   const swarmIds: Record<string, string> = {};
@@ -508,6 +517,17 @@ export async function planEvalWork(env: Env, tenantId: string, raw: unknown) {
 export function registerEvalRoutes(app: Hono<{ Bindings: Env }>, tenantRoute: TenantRouteFn): void {
   app.post("/v2/evals/work-breakdown", tenantRoute("agent:read", async (c, auth) =>
     c.json(await planEvalWork(c.env, auth.tenantId, await readBody(c)))));
+  app.get("/v2/improvements", tenantRoute("agent:admin", async (c, auth) =>
+    c.json(await handleImprovements(c.env, auth, "list", c.req.query()))));
+  app.get("/v2/improvements/:id", tenantRoute("agent:admin", async (c, auth) =>
+    c.json(await handleImprovements(c.env, auth, "get", c.req.param()))));
+  app.post("/v2/improvements/generate", tenantRoute("agent:admin", async (c, auth) =>
+    c.json(await handleImprovements(c.env, auth, "generate", await readBody(c)))));
+  for (const action of ["edit", "dismiss", "test", "apply"] as const) {
+    app.post(`/v2/improvements/:id/${action}`, tenantRoute("agent:admin", async (c, auth) =>
+      c.json(await handleImprovements(c.env, auth, action, { ...await readBody(c), id: c.req.param("id") }), action === "test" ? 202 : 200)));
+  }
+
   app.post("/v2/evals/suggestions", tenantRoute("agent:run", async (c, auth) =>
     c.json(await handleSuggestions(c.env, auth, "generate", await readBody(c)))));
   app.get("/v2/evals/suggestions", tenantRoute("agent:read", async (c, auth) =>

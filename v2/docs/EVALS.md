@@ -96,6 +96,78 @@ cases and defaults. The reply includes `accepted: {slug,version,caseId}`. Repeat
 a lost reply to get the same receipt. A stale revision, changed set or case ID collision returns 409.
 Review both the draft and set again before retrying.
 
+## Improve an agent or definition
+
+Open **Evals → Improve** on an agent, or **Suggested evals → Improve** from a definition.
+Select **Suggest changes**. Review the risk, expected benefit, source runs and patch. Accepting
+a suggested eval only saves a case. Changing the agent takes a separate test and apply.
+
+All improvement calls require a tenant key with `agent:admin` and `agent:read`. Testing also needs
+`agent:run`. Definition access and listing across targets need `definitions:read`. Testing or
+applying to a definition also needs `definitions:write`. Hosted MCP uses the same actions with
+`id` at the top level and the usual agent-management grant for OAuth.
+
+1. `POST /v2/improvements/generate` with `{"agent":"support"}` or `{"definitionSlug":"support"}`.
+   Returns `created` and the same recent traffic `coverage` as suggested evals. The scan also
+   checks the newest 50 saved **Prevent** drafts and accepted suggestions for that target.
+   Optional `goal` filters these saved suggestions by their original free-text goal. Each
+   scan is explicit and uses fixed templates without model calls. One failed tool call can
+   suggest checking arguments before a retry. An output schema miss can suggest an existing
+   skill tagged for JSON. A suggestion is a hypothesis, even when it links to several failures.
+2. `GET /v2/improvements?agent=support` lists drafts and applied changes. Substitute
+   `definitionSlug` or omit both for the account. Pass `nextCursor` as `cursor` to continue.
+   `GET /v2/improvements/:id` includes `revision`, `configHash`, `kind`, `patch`, `reason`,
+   `benefit`, `risk` and up to five run links. Where available, `evidence[].suggestionId`
+   points to `GET /v2/evals/suggestions/:id` and `accepted` gives the set, version and case.
+3. `POST /v2/improvements/:id/edit` with `revision` and `patch` replaces the proposed override
+   and clears its test. Use one field of the original kind. Arrays replace the whole field.
+   Change instructions, edit one description in a schema-only tool list, append one existing
+   skill when skills are enabled, or choose another available catalog model from the same
+   provider with compatible inputs and reasoning support. The generator skips unsafe patches
+   including URLs and recognized secrets. Keep credentials, endpoints, permissions and limits
+   out of edits. To drop the suggestion, POST `{"revision":1}` to `/v2/improvements/:id/dismiss`.
+4. Add `"protected"` to the `tags` array of each case that must keep working.
+   Pick a set, version, trial count and total budget. For example, to test two changes independently
+   against the unchanged baseline, send the following request.
+
+```http
+POST /v2/improvements/imp_123/test
+Content-Type: application/json
+
+{"revision":2,"evalSet":"support","version":4,"trials":2,
+ "budget":{"maxSpendUsd":1},"others":[{"id":"imp_456","revision":1}]}
+```
+
+Testing returns 202 with `evalRunId` and advances the revision of every candidate. Omit
+`others` for one change or include up to three more from the same target and base. Version
+defaults to the latest and trials to one. **Tests are billed and may invoke live tools and code
+graders.** These are ordinary eval variants with one shared snapshot of the target's eval
+settings. Each trial starts fresh. A source link alone supplies no recorded history.
+As with inline evals, trials omit recursive delegation suites and do not inherit the target's
+repository or native credential bindings. Configured tool and MCP headers can still be used.
+Inspect or cancel the run with the ordinary eval run routes.
+
+Poll `GET /v2/improvements/:id`. The finished `result.ranking` compares each candidate by
+improvement ID to `baseline`. Fewer passes on any protected case puts a candidate last and
+blocks apply. Next come pass-rate lift (a fraction), lower mean agent cost and lower median
+latency. Check `passed`, `planned`, `diverged`, `errored` and `skipped`. Missing grades give
+null lift. Incomplete results, pending costs and small samples can be `inconclusive`. Each case
+gets one vote for the direction of change, grouping cases from the same source agent together.
+The two-sided sign test uses 5% divided by the number of challengers. Even unanimous wins need
+at least six independent cases for one challenger. A tie describes observed results only.
+Tests on mined cases measure those regressions. They cannot establish lift on live traffic.
+
+Review `result.experimentDraft` for the target, base hash, unchanged `control` override,
+`candidate` patch and `evalRunId`. No traffic is assigned. To write the tested patch directly,
+`POST /v2/improvements/:id/apply` with the latest `revision` and matching `evalRunId`.
+The run must have completed with both arms fully graded and no protected regression.
+You can explicitly apply an inconclusive result. Review the ranking before deciding.
+A stale revision, changed configuration or expired test returns 409. Regenerate and retest
+after drift. Applying to a definition leaves existing agents unchanged.
+
+To [plan parallel work](#plan-parallel-work-for-a-proposed-change) from a tested suggestion,
+pass its `id`, `target` and `patch` with `result.evalSet` and `result.version` to the planner.
+
 ## Eval sets
 
 ### `PUT /v2/evals/sets/:slug`
@@ -525,11 +597,12 @@ jq . <<< "$comparison"
 
 ## Hosted MCP tools
 
-Tenant Hosted MCP (`/mcp` and `/v2/mcp`) exposes eight eval tools over the same core validation, scope checks,
+Tenant Hosted MCP (`/mcp` and `/v2/mcp`) exposes these eval tools over the same core validation, scope checks,
 and code-grader `env` redaction (`"***"`) as the REST routes:
 
 | Tool | Core route | Scope | Notes |
 | --- | --- | --- | --- |
+| `improvements` | `/v2/improvements` | [Improvement scopes](#improve-an-agent-or-definition) | Choose `generate`, `list`, `get`, `edit`, `dismiss`, `test` or `apply` with `action`. |
 | `eval_suggestions` | `/v2/evals/suggestions` | `agent:read`, plus `agent:run` for writes | Choose `generate`, `list`, `get`, `edit`, `dismiss` or `accept` with `action`. Pass the route fields and any `id` at top level. |
 | `eval_set_upsert` | `PUT /v2/evals/sets/:slug` | `agent:run` | Creates or versions a set (`cases` paged if > 40 KB) |
 | `eval_set_get` | `GET /v2/evals/sets/:slug` / `GET /v2/evals/sets` | `agent:read` | Reads a set (`version?`, `cursor?`) or lists sets when `slug` is omitted |

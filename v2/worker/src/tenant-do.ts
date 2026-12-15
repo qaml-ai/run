@@ -1,3 +1,4 @@
+import type { Base as ImprovementBase, Patch as ImprovementPatch } from "./evals/improvement-store.ts";
 import type { RunsListQuery, RunsSummaryQuery } from "./runs-observability.ts";
 import * as admission from "./tenant/admission-events.ts";
 import type { AdmissionInput, AdmissionOrigin, AdmissionParams } from "./admission-events.ts";
@@ -335,6 +336,10 @@ export class TenantDO extends DurableObject<Env> {
   openBrowserSessions(): Promise<{ open: number; limit: number }> { return agents.openBrowserSessions(tenant(this)); }
   claimTextRun(key: string): Promise<void> { return agents.claimTextRun(tenant(this), key); }
   checkRateLimit(bucketKey = "api", cost = 1, origin?: AdmissionOrigin): Promise<void> { return agents.checkRateLimit(tenant(this), bucketKey, cost, origin); }
+  async applyDefinitionImprovement(slug: string, base: ImprovementBase, patch: ImprovementPatch) {
+    const { applyDefinitionImprovement } = await import("./tenant/definition-improvement.ts");
+    return applyDefinitionImprovement(tenant(this), slug, base, patch);
+  }
   upsertDefinition(slug: string, config: AgentUpsertInput): Promise<{ slug: string; config: AgentUpsertInput; updatedAt: number }> { return agents.upsertDefinition(tenant(this), slug, config); }
   createDefinition(slug: string, config: AgentUpsertInput): Promise<{ slug: string; config: AgentUpsertInput; updatedAt: number }> { return agents.createDefinition(tenant(this), slug, config); }
   getDefinition(slug: string): ReturnType<typeof agents.getDefinition> { return agents.getDefinition(tenant(this), slug); }

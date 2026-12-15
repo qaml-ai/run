@@ -117,3 +117,16 @@ export function reviewDraft(t: Agent, id: string, decision: Decision): Suggestio
   }
   return draft;
 }
+
+// Project just the observation and any link to an accepted case. Never transfer prompts or graders.
+export function observations(t: Agent, target: Target, goal?: string) {
+  const sql = storage(t);
+  const rows = sql.exec<{ body: string }>(`SELECT body FROM eval_suggestions
+    WHERE target = ? AND state IN ('accepted','draft') AND json_extract(body,'$.direction') = 'prevent'
+    AND (?2 IS NULL OR json_extract(body,'$.goal') = ?2) ORDER BY rowid DESC LIMIT 50`,
+    JSON.stringify(target), goal ?? null);
+  return Array.from(rows, row => {
+    const { id, reason, evidence, accepted } = JSON.parse(row.body) as Suggestion;
+    return { id, reason, evidence, accepted };
+  });
+}
