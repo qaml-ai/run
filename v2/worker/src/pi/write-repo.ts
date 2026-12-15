@@ -10,19 +10,21 @@ export function createFileWriter() {
   const pending = new Set<string>();
   return async (
     opts: Parameters<typeof writeRepoCommit>[0],
-    put: NonNullable<CamelFsWriteRequest["puts"]>[number],
-    message: string,
+    paths: string[],
+    prepare: () => Promise<Parameters<typeof writeRepoCommit>[1]> | Parameters<typeof writeRepoCommit>[1],
   ) => {
     const ref = JSON.stringify([opts.lineage, opts.branch]);
-    const key = ref + normalizeRelPath(put.path, false);
-    if (pending.has(key)) {
-      throw new ApiError(409, "cas_conflict", `concurrent write on ref "${opts.branch}" (path "${put.path}" modified concurrently)`);
+    const keys = paths.map(path => ref + normalizeRelPath(path, false));
+    const conflict = keys.findIndex(key => pending.has(key));
+    if (conflict !== -1) {
+      throw new ApiError(409, "cas_conflict", `concurrent write on ref "${opts.branch}" (path "${paths[conflict]}" modified concurrently)`);
     }
-    pending.add(key);
+    for (const key of keys) pending.add(key);
     try {
-      return await writes.run(ref, () => writeRepoCommit(opts, { message, puts: [put] }));
+      // Read a patch's base after earlier writes on this ref have landed.
+      return await writes.run(ref, async () => writeRepoCommit(opts, await prepare()));
     } finally {
-      pending.delete(key);
+      for (const key of keys) pending.delete(key);
     }
   };
 }
@@ -37,7 +39,7 @@ export async function writeRepoCommit(
     onFilesChanged?: (files: string[]) => void;
     onRepoCommit?: (repoId: string, commit: string) => void | Promise<void>;
   },
-  write: Pick<CamelFsWriteRequest, "puts" | "deletes"> & { message: string },
+  write: Pick<CamelFsWriteRequest, "puts" | "deletes" | "expectedCommit"> & { message: string },
 ) {
   const out = await opts.cfs.write(opts.lineage, {
     ref: opts.branch,

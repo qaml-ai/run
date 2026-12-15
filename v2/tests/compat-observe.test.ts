@@ -20,6 +20,7 @@ import { after, before, describe, it } from "node:test";
 import Anthropic from "@anthropic-ai/sdk";
 import OpenAI from "openai";
 import { unstable_startWorker } from "wrangler";
+import { writtenPaths } from "../worker/src/compat/anthropic/importer.ts";
 import { buildSessionEvents, type HistoryMessage as CmaHistoryMessage } from "../worker/src/compat/anthropic/mapping.ts";
 import { ItemBuilder, parseEnvironmentFiles, parseInput } from "../worker/src/compat/openai/mapping.ts";
 import type { RunRecord } from "../worker/src/types.ts";
@@ -57,6 +58,31 @@ const attrOf = (s: Span, key: string) => {
 };
 
 describe("pure mapping", () => {
+  it("preserves patch arguments and results in both facades and finds the written paths on import", () => {
+    const args = { patch: [
+      "*** Begin Patch", "*** Add File: a", "+new", "*** Update File: b", "@@", "-old", "+new",
+      "*** Update File: c", "*** Move to: d", "@@", "-x", "+y", "*** Delete File: e", "*** End Patch",
+    ].join("\n") };
+    const name = "apply_patch";
+    const id = "call_1|ctc_1";
+    const text = "Success. Updated the following files:\nA a\nM b\nR c -> d\nD e";
+    const history: CmaHistoryMessage[] = [
+      { seq: 1, runId: "run_t", role: "assistant", content: { toolCalls: [{ id, name, args }] }, createdAt: 1 },
+      { seq: 2, runId: "run_t", role: "tool", content: { toolCallId: id, toolName: name, text }, createdAt: 2 },
+    ];
+    const builder = new ItemBuilder(new Set(), new Set());
+    for (const msg of history) builder.add(msg);
+    const item = builder.items[0]!.item;
+    assert.deepEqual([item.type, item.server_label, item.name, item.arguments, item.output], ["mcp_call", "camelrun", name, args, text]);
+
+    const agent = { model: { id: "mock/echo" }, tools: [] };
+    const events = buildSessionEvents({ history, runs: [], pending: [], logged: [], agent });
+    const call = events.find(e => e.type === "agent.tool_use")!;
+    assert.deepEqual([call.name, call.input], [name, args]);
+    assert.deepEqual(events.find(e => e.type === "agent.tool_result")?.content, [{ type: "text", text }]);
+    assert.deepEqual(writtenPaths([{ ...call, input: { patch: "incomplete" } }, ...events]), ["a", "b", "d"]);
+  });
+
   it("parses the audit's input_image request and refuses what camelRun cannot attach", () => {
     const parsed = parseInput(
       [{ role: "user", content: [{ type: "input_text", text: "Name only the dominant color." }, { type: "input_image", image_url: BLUE_URL, detail: "auto" }] }],

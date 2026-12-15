@@ -37,6 +37,7 @@ import {
   createCamelFsExecutionEnv,
   type CamelFsClientLike,
 } from "../worker/src/pi/camelfs-env.ts";
+import { applyCodemodeCallers } from "../worker/src/pi/workflow-guards.ts";
 import { createCamelRunCodemodeExtension } from "../worker/src/pi/codemode-extension.ts";
 import {
   createCamelRunBillingExtension,
@@ -77,6 +78,10 @@ class MockCamelFsClient implements CamelFsClientLike {
     }
   }
 
+  async listRefs() {
+    return { refs: [{ name: "refs/heads/main", commit: `commit_${this.commitSeq}`, tree: "tree", updatedAt: 1 }] };
+  }
+
   async read(
     _lineage: string,
     params: { at?: string; path: string },
@@ -98,6 +103,7 @@ class MockCamelFsClient implements CamelFsClientLike {
   }
 
   async write(_lineage: string, req: CamelFsWriteRequest): Promise<CamelFsWriteResponse> {
+    if (req.message === "apply_patch") assert.equal(req.expectedCommit, `commit_${this.commitSeq}`);
     const changed: string[] = [];
     for (const put of req.puts ?? []) {
       const clean = put.path.replace(/^\/+/, "");
@@ -698,6 +704,87 @@ test("Phase 2: pi/models.ts resolves Azure Luna vs Sol endpoints, BYOK overrides
 // =============================================================================
 // 4. Full `pi-durable` Harness Integration Tests
 // =============================================================================
+
+test("apply_patch locks the whole edit, checks workspace policy and reports one repository commit", async t => {
+  const client = new MockCamelFsClient({ a: "old", "locked/x": "private" });
+  const changed: string[][] = [];
+  const commits: string[][] = [];
+  let readOnly = true;
+  let provisioned = false;
+  const env = createCamelFsExecutionEnv({
+    env: makeBaseEnv(), tenantId: "tenant", agentId: "agent", client,
+    ensureRepo: async () => {
+      provisioned = true;
+      return { repoId: "repo", lineage: "lin", branch: "refs/heads/main" };
+    },
+    getWorkspaceAccess: () => ({ readOnly, readOnlyPaths: ["locked"] }),
+    onFilesChanged: files => changed.push(files),
+    onRepoCommit: (repo, commit) => { commits.push([repo, commit]); },
+  });
+  const coding = applyCodemodeCallers(createCamelRunCodingExtension());
+  const call = (name: string, args: object) =>
+    coding.tools!.find(tool => tool.name === name)!.execute(args as never, { env } as never, BACKGROUND_CONTEXT);
+  const patch = (body: string) => call("apply_patch", { patch: `*** Begin Patch\n${body}\n*** End Patch` });
+  await assert.rejects(patch("*** Update File: a\n-mismatch\n+x"), /workspace_read_only/);
+  readOnly = false;
+  for (const path of ["../out", "/workspace/../out", "a\\..\\out", "/tmp/out", "/etc/out", "./.skills/x", "/bot/.skills/x"]) {
+    await assert.rejects(patch(`*** Update File: a\n*** Move to: ${path}`), /Invalid patch path/);
+  }
+  for (const body of ["*** Add File: locked/b\n+b", "*** Delete File: locked/x", "*** Update File: a\n*** Move to: /bot/locked/y"]) {
+    await assert.rejects(patch("*** Add File: allowed\n+x\n" + body), /workspace_read_only/);
+  }
+  assert.equal(provisioned, false);
+  assert.equal(client.commits.length, 0);
+  assert.deepEqual(changed, []);
+
+  const reading = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const read = client.read.bind(client);
+  t.mock.method(client, "read", async (...args: Parameters<typeof read>) => {
+    if (args[1].path === "a" && args[1].at === "commit_0") {
+      reading.resolve();
+      await release.promise;
+    }
+    return read(...args);
+  });
+  const first = patch("*** Update File: ./a\n-old\n+new\n*** Add File: b\n+b");
+  await reading.promise;
+  const edit = call("edit", { path: "/bot/a", edits: [{ oldText: "new", newText: "last" }] });
+  release.resolve();
+  await Promise.all([first, edit]);
+  assert.equal(client.files.get("a"), "last");
+  assert.deepEqual(changed, [["a", "b"], ["a"]]);
+  assert.deepEqual(commits, [["repo", "commit_1"], ["repo", "commit_2"]]);
+});
+
+test("codemode executes tools.apply_patch with a single patch string", async t => {
+  const env = makeBaseEnv();
+  const client = new MockCamelFsClient();
+  const models = await buildPiModels({ env, tenantId: "tenant", credentialLookup: async () => null });
+  const registry = createRegistry();
+  registry.install(applyCodemodeCallers(createCamelRunCodingExtension()));
+  const wasm = await loadQuickJSWasm();
+  registry.install(createCamelRunCodemodeExtension({
+    remote: () => ({
+      async execute(request, exchange) { await serveCodemodeRemote(request, exchange, { wasm }); },
+    }),
+    models: false,
+  }));
+  const harness = await Harness.open(new MemoryStorage(), {
+    models, registry,
+    env: () => createCamelFsExecutionEnv({
+      env, tenantId: "tenant", agentId: "agent", client,
+      ensureRepo: async () => ({ repoId: "repo", lineage: "lin", branch: "refs/heads/main" }),
+    }),
+  }, BACKGROUND_CONTEXT);
+  t.after(() => harness.close(BACKGROUND_CONTEXT));
+  const root = await harness.root(BACKGROUND_CONTEXT, { agent: { model: { provider: "mock", modelId: "default" } } });
+  const patch = "*** Begin Patch\n*** Add File: result\n+created\n*** End Patch";
+  const code = `return await tools.apply_patch(${JSON.stringify({ patch })})`;
+  const sub = await root.submit({ type: "input", content: `[CALL:codemode(${JSON.stringify({ code })})]` }, BACKGROUND_CONTEXT);
+  assert.equal((await sub.wait(BACKGROUND_CONTEXT)).status, "done");
+  assert.equal(client.files.get("result"), "created\n");
+});
 
 test("Phase 2: pi-durable Harness runs coding tools (write -> edit -> read) and skills section", async (t) => {
   const env = makeBaseEnv();

@@ -225,8 +225,9 @@ Both are ordinary `/v2` agent config, usable without the facade (`v2/docs/API_V2
 - **`approvalRequired`** for builtin and MCP tools. It widens the predicate of the existing approval `beforeTool`
   gate (`createCamelRunHumanExtension` in `v2/worker/src/pi/extensions.ts`), whose deadline is memoized at the first
   gate (`approval.until:<call id>`), so pi re-running the gate on wake, registry change or open never slides it.
-  Asking for `write` or `edit` also asks for camelRun's other writing file tools (`delete_file`, `repo_restore`,
-  `repo_checkpoint`). A direct tool call of a gated or client tool is refused (`409 tool_requires_input`).
+  Asking for `write` or `edit` also asks for camelRun's other writing file tools (`apply_patch`, `delete_file`, `repo_restore`,
+  `repo_checkpoint`). Either rule gates every patch, regardless of which operations it contains.
+  A direct tool call of a gated or client tool is refused (`409 tool_requires_input`).
 
 ### Async tools
 
@@ -252,7 +253,7 @@ cannot reach it. Nothing is checked at run time; the tool list is the whole mech
 | `bash` | `bash`: `bash` |
 | `read` | `files`: `read`, plus `view_image`, `repo_history`, `repo_diff` (read-only, no Managed Agents counterpart) |
 | `write` | `files`: `write`, plus `delete_file`, `repo_checkpoint`, `repo_restore` (writing, no Managed Agents counterpart) |
-| `edit` | `files`: `edit` |
+| `edit` | `files`: `edit`, plus `apply_patch` when `write` is also enabled (GPT-5 and newer on OpenAI and Azure Responses) |
 | `glob` | `files`: `list_files` |
 | `grep` | `files`: `grep_files` |
 | `web_fetch` | `web_fetch` |
@@ -932,8 +933,8 @@ to. A dry run lists the files and downloads nothing.
 - `items`: one per agent, agent version, environment, session, vault, vault reference, file, mounted repository and
   memory store, with `status` `imported`, `imported_with_changes`, `skipped` or `needs_action`, a `reason`, and
   `changes`, `next_step` and `docs` where they apply. Files come from the session's Files API listing
-  (`source: "session_outputs"`), its mounted resources (`mounted_resource`) and the paths its transcript shows the
-  toolset's write and edit tools writing (`transcript`); files written any other way cannot be seen.
+  (`source: "session_outputs"`), its mounted resources (`mounted_resource`) and the paths written by `write`, `edit`
+  or `apply_patch` in its transcript (`transcript`). The report misses files written any other way.
 - `sessions_ready`: per session, `ready_to_use` and its `blockers` (its needs-action items, an unmappable model, a
   custom skill to upload, environment packages).
 - `models`: each model id, the camelRun ref it runs as (from `camelModelFor` for this tenant's route), and who uses

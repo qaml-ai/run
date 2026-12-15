@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
 import { normalizeContext, type Tool } from "@earendil-works/pi-ai";
+import { CODEMODE_SOURCE_GRAMMAR } from "@earendil-works/pi-codemode/source";
+import { APPLY_PATCH_GRAMMAR } from "../worker/src/pi/apply-patch-grammar.ts";
+import { responsesCodeTools } from "../worker/src/pi/responses-code-tools.ts";
 import { modelsFor } from "./helpers/request-bodies.ts";
 
 function tool(name: string, field: string): Tool {
@@ -16,9 +19,9 @@ const tools = [tool("bash", "command"), tool("codemode", "code"), tool("lookup",
 const context = normalizeContext({ tools, messages: [{ role: "user", content: "hi", timestamp: 1 }] });
 const commands = ["# @camelrun-timeout 5\n", "printf 'a", " b'"];
 
-async function request(id: string, transcript = context, deltas = commands) {
+async function request(id: string, transcript = context, deltas = commands, name = "bash") {
   const { models, model } = await modelsFor(id, !id.startsWith("azure/"));
-  const item = { type: "custom_tool_call", id: "ctc_bash", call_id: "call_bash", name: "bash" };
+  const item = { type: "custom_tool_call", id: "ctc_" + name, call_id: "call_" + name, name };
   const input = deltas.join("");
   const events = [
     { type: "response.output_item.added", output_index: 0, item: { ...item, input: "" } },
@@ -48,6 +51,92 @@ async function request(id: string, transcript = context, deltas = commands) {
   assert.ok(declarations);
   return { body, declarations, result, parts };
 }
+
+const editors = [tool("edit", "path"), tool("write", "path"), tool("apply_patch", "patch")];
+const coding = normalizeContext({ tools: [...tools, ...editors], messages: [{ role: "user", content: "hi", timestamp: 1 }] });
+const patch = ["*** Begin Patch\n*** Add File: hello.txt\n", "+\"hi\"\n*** End Patch"];
+
+it("keeps pi's native codemode grammar on Terra when patch becomes available", async () => {
+  const codemode: Tool = { ...tools[1], constrainedSampling: { type: "grammar", variants: { openai_lark: CODEMODE_SOURCE_GRAMMAR } } };
+  const { declarations } = await request("azure/gpt-6.1-terra",
+    normalizeContext({ tools: [tools[0], codemode, ...editors], messages: [] }), patch, "apply_patch");
+  assert.deepEqual(declarations.map(t => [t.name, t.type]), [
+    ["bash", "function"], ["codemode", "custom"], ["write", "function"], ["apply_patch", "custom"],
+  ]);
+});
+
+for (const id of ["azure/gpt-6.1-terra", "azure/gpt-6-luna", "azure/gpt-6.2-sol", "openai/gpt-6.3-astra", "openai/gpt-5.5"]) {
+  it(`${id} offers V4A instead of edit, keeps write and streams a single patch string`, async () => {
+    const { declarations, result, parts } = await request(id, coding, patch, "apply_patch");
+    const source = /-(astra|sol|luna)$/.test(id) ? "custom" : "function";
+    assert.deepEqual(declarations.map(t => [t.name, t.type]), [
+      ["bash", source], ["codemode", source], ["lookup", "function"], ["write", "function"], ["apply_patch", "custom"],
+    ]);
+    assert.deepEqual(declarations.at(-1)?.format, { type: "grammar", syntax: "lark", definition: APPLY_PATCH_GRAMMAR });
+    assert.equal(result.stopReason, "toolUse", result.errorMessage);
+    assert.deepEqual(JSON.parse(parts.join("")), { patch: patch.join("") });
+    assert.deepEqual(result.content, [{
+      type: "toolCall", id: "call_apply_patch|ctc_apply_patch", name: "apply_patch", arguments: { patch: patch.join("") },
+    }]);
+  });
+}
+
+it("selects GPT-5 and later only on OpenAI or Azure Responses, with edit on every other route", async () => {
+  const { model } = await modelsFor("openai/gpt-5.5", true);
+  for (const [id, provider, api, editor] of [
+    ["gpt-5", "openai", "openai-responses", "apply_patch"],
+    ["gpt-5.1-codex", "azure", "azure-openai-responses", "apply_patch"],
+    ["gpt-6", "openai", "openai-responses", "apply_patch"],
+    ["gpt-4.1", "openai", "openai-responses", "edit"],
+    ["gpt-oss-120b", "openai", "openai-responses", "edit"],
+    ["claude-sonnet-5-5", "azure", "azure-openai-responses", "edit"],
+    ["gpt-6.1-terra", "openai", "openai-completions", "edit"],
+    ["gpt-6-luna", "openrouter", "openai-responses", "edit"],
+    ["gpt-6-luna", "openai-codex", "openai-codex-responses", "edit"],
+  ] as const) {
+    const { context } = responsesCodeTools({ ...model, id, provider, api }, coding);
+    const [head] = context.messages;
+    assert.ok(head.role === "system");
+    assert.deepEqual(head.toolsAdded?.map(t => t.name).sort(), ["bash", "codemode", "lookup", "write", editor].sort(), id);
+  }
+});
+
+it("replays an edit from Claude, a GPT patch, then switches back with calls and results paired", async () => {
+  const id = "openai/gpt-6.3-astra";
+  const { result } = await request(id, coding, patch, "apply_patch");
+  const edit = { path: "a", edits: [{ oldText: "a", newText: "b" }] };
+  const history = normalizeContext({ tools: editors.slice(0, 2), messages: [{ role: "user", content: "edit", timestamp: 1 }] });
+  const stored = JSON.parse(JSON.stringify({ messages: [
+    ...history.messages,
+    { ...result, api: "anthropic-messages", provider: "anthropic", model: "claude-sonnet-5-5",
+      content: [{ type: "toolCall", name: "edit", id: "call_old", arguments: edit }] },
+    { role: "toolResult", toolName: "edit", toolCallId: "call_old", content: [{ type: "text", text: "ok" }], timestamp: 2 },
+    { role: "system", content: "", toolsAdded: [editors[2]], timestamp: 3 },
+    result,
+    { role: "toolResult", toolName: "apply_patch", toolCallId: "call_apply_patch|ctc_apply_patch",
+      content: [{ type: "text", text: "ok" }], timestamp: 4 },
+  ] }));
+  const snapshot = structuredClone(stored);
+  const replay = await request(id, stored);
+  assert.deepEqual(replay.declarations.map(t => t.name), ["write", "apply_patch"]);
+  assert.deepEqual(replay.body.input.filter(i => i.call_id).map(i => [i.type, i.call_id, i.input]), [
+    ["function_call", "call_old", undefined], ["function_call_output", "call_old", undefined],
+    ["custom_tool_call", "call_apply_patch", patch.join("")], ["custom_tool_call_output", "call_apply_patch", undefined],
+  ]);
+  assert.deepEqual(stored, snapshot);
+  stored.messages.push({ role: "system", content: "", toolsRemoved: [{ name: "apply_patch" }], timestamp: 5 });
+  const back = await request("anthropic/claude-sonnet-5-5", stored);
+  // Pi appends a deferred placeholder for Anthropic's in-conversation tool updates.
+  assert.deepEqual(back.declarations.map(t => t.name), ["edit", "write", "__pi_deferred_placeholder__"]);
+  const { messages } = back.body as unknown as { messages: { content: { type: string; id: string; input: object; tool_use_id: string }[] }[] };
+  const blocks = messages.flatMap(m => m.content);
+  assert.ok(!blocks.some(b => b.type === "tool_addition" || b.type === "tool_removal"));
+  const uses = blocks.filter(b => b.type === "tool_use");
+  assert.deepEqual(uses.map(b => b.input), [edit, { patch: patch.join("") }]);
+  assert.deepEqual(blocks.filter(b => b.type === "tool_result").map(b => b.tool_use_id), uses.map(b => b.id));
+  // A narrower toolset can also remove apply_patch without changing models.
+  assert.deepEqual((await request(id, stored)).declarations.map(t => t.name), ["edit", "write"]);
+});
 
 for (const id of ["openai/gpt-6.3-astra", "azure/gpt-6.2-sol", "azure/gpt-6-luna"]) {
   it(`${id} streams custom input and replays stored custom and legacy calls with matching results`, async () => {

@@ -216,7 +216,7 @@ a pending input on the run, and the call resumes when it is answered. Plain MCP 
 
 | Suite | Tools |
 | --- | --- |
-| `files` | `read`, `write`, `edit`, `list_files`, `grep_files`, `delete_file`, `repo_checkpoint`, `repo_restore`, `repo_history`, `repo_diff`, `view_image` |
+| `files` | `read`, `write`, `edit` or `apply_patch`, `list_files`, `grep_files`, `delete_file`, `repo_checkpoint`, `repo_restore`, `repo_history`, `repo_diff`, `view_image` |
 | `bash` | `bash` (a command in the agent's sandbox VM, in `/workspace`) |
 | `images` | `render_image` (an SVG rendered to a PNG in the workspace, shown to the model) |
 | `browser` | the `browser_*` tools: interactive sessions and one-shot `browser_markdown`, `browser_screenshot`, `browser_snapshot`, `browser_extract`. See [Browser sessions](browser.md) |
@@ -233,6 +233,10 @@ a pending input on the run, and the call resumes when it is answered. Plain MCP 
 
 `files` and `bash` work on the same workspace: the file tools read and write the agent's repository, and `bash` runs
 in a VM with it mounted at `/workspace`. `read` also reads attached skills' files under `/.skills/<slug>/`. `codemode` needs the deployment's code mode sandbox; without it the tool is not offered.
+
+GPT-5 and newer models on the OpenAI and Azure Responses APIs see [`apply_patch`](files.md#the-agents-file-tools)
+in place of `edit`. Other models see `edit`. Both keep `write`. If you narrow `files` with `builtinTools`,
+include both `apply_patch` and `edit` to support switching models.
 
 ### History
 
@@ -421,6 +425,8 @@ An exact entry always asks, even when the same name is also exempted: `!name` on
 in the same way. A client tool (`client: true`, no `url`) asks only when its own `requiresApproval` is set, since the
 client answering it is already deciding.
 
+An approval rule for `write`, `edit` or `delete_file` also gates `apply_patch`. One approval covers the whole patch.
+
 A gated call creates an input of kind `approval` with `prompt: { tool, args, message }`, and the run reads
 `input_required`. Answer with `POST /v2/agents/:idOrKey/inputs/:inputId`:
 
@@ -524,7 +530,7 @@ only those subtrees; the rest is writable and committed as usual.
 | Tool | Under a read-only policy |
 | --- | --- |
 | `bash` | writes fail with `EROFS` (`Read-only file system`) |
-| `write`, `edit` | refused before they run: `workspace_read_only: … Write to /tmp instead.` |
+| `write`, `edit`, `apply_patch` | `workspace_read_only` if any destination or source to change is read-only |
 | `delete_file`, `render_image`, browser screenshots saved to a `path` | `workspace_read_only` (removing a parent of a read-only path counts as a write) |
 | `repo_checkpoint`, `repo_restore` | `workspace_read_only` under any read-only policy |
 

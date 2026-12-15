@@ -15,6 +15,7 @@ test("filterEnabledToolEntries registers only the builtin tools listed in builti
     "read",
     "write",
     "edit",
+    "apply_patch",
     "list_files",
     "grep_files",
     "delete_file",

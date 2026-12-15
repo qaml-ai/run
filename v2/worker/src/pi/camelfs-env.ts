@@ -35,6 +35,9 @@ import {
   type CamelFsWriteRequest,
   type CamelFsWriteResponse,
 } from "../camelfs.ts";
+import { parsePatch, planPatch } from "./apply-patch.ts";
+import { normalizeRelPath } from "../camelfs/objects.ts";
+import { createKeyedSerializer } from "../lib/reliable.ts";
 import { createFileWriter } from "./write-repo.ts";
 import { randomId } from "../crypto.ts";
 import { imageHeader, imageIntact } from "../lib/image-header.ts";
@@ -63,7 +66,7 @@ export function billedInstanceType(
   return VM_SIZES[0];
 }
 import type { SkillRecord } from "../skills.ts";
-import { deniesRemove, deniesWrite, hasWorkspacePolicy, isRestricted, workspaceAccessKey, type WorkspaceAccess } from "../lib/workspace-access.ts";
+import { assertWorkspaceWritable, deniesRemove, deniesWrite, hasWorkspacePolicy, isRestricted, workspaceAccessKey, type WorkspaceAccess } from "../lib/workspace-access.ts";
 import { ApiError, extractApiError, type Env, type VmBootSource } from "../types.ts";
 import { heredocTimeoutHint } from "./bash-heredoc.ts";
 import { vmBootSourceOf } from "./run-speed.ts";
@@ -165,6 +168,7 @@ export function createCloudflareImageProcessor(images?: ImagesBinding): ImagePro
 
 /** Narrow CamelFS client surface used by `CamelFsExecutionEnv` (injectable for unit tests). */
 export interface CamelFsClientLike {
+  listRefs?: CamelFsClient["listRefs"];
   read(
     lineage: string,
     params: { at?: string; path: string; offset?: number; limit?: number },
@@ -647,6 +651,28 @@ export function isTempScratchPath(canonicalPath: string): boolean {
   return canonicalPath === TMP_ROOT || canonicalPath.startsWith(`${TMP_ROOT}/`);
 }
 
+// Pi's per-file queue is private. Take the same outer locks around edit/write and the
+// complete patch read-modify-write, in a stable order even for overlapping patches.
+const codingMutations = createKeyedSerializer();
+export function withCodingMutations<T>(env: ExecutionEnv, paths: string[], execute: () => Promise<T>): Promise<T> {
+  const sorted = [...new Set(paths)].sort();
+  const next = (i: number): Promise<T> => i === sorted.length ? execute()
+    : codingMutations.run(env.id + "\0" + sorted[i], () => next(i + 1));
+  return next(0);
+}
+
+function patchPath(raw: string, cwd: string): string {
+  const path = raw.replaceAll("\\", "/");
+  const full = resolveCamelEnvPath(path, cwd);
+  // A patch is one repository commit. Scratch and virtual files cannot participate.
+  if (path.includes("\0") || path.split("/").includes("..") ||
+      (path.startsWith("/") && !/^\/(workspace|bot)\//.test(path)) ||
+      !full.startsWith("/workspace/") || isVirtualSkillsPath(resolveCamelEnvPath(full))) {
+    throw new Error(`Invalid patch path '${raw}': expected a file inside /workspace`);
+  }
+  return normalizeRelPath(full, false);
+}
+
 function toRepoRelativePath(canonicalPath: string): string {
   if (canonicalPath === WORKSPACE_ROOT) return "";
   if (canonicalPath.startsWith(`${WORKSPACE_ROOT}/`)) {
@@ -702,6 +728,10 @@ function unsupported<T>(op: string): Promise<Result<T, FileError>> {
   return Promise.resolve(err(new FileError("not_supported", `${op} is not supported on CamelFS`)));
 }
 
+export interface CamelFsExecutionEnv extends ExecutionEnv {
+  applyPatch(patch: string, context: Context): Promise<string>;
+}
+
 /**
  * Full `@earendil-works/pi-durable/env` `ExecutionEnv` over:
  * 1. CamelFS repository workspace (`/workspace/...`)
@@ -709,7 +739,7 @@ function unsupported<T>(op: string): Promise<Result<T, FileError>> {
  * 3. Ephemeral scratch (`/tmp/...`) for codemode & bash output spills
  * 4. Firecracker session VM execution (`exec`) with `vm_stopped` (410) auto-retry & billing callback
  */
-export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): ExecutionEnv {
+export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): CamelFsExecutionEnv {
   const cfs: CamelFsClientLike = opts.client ?? new CamelFsClient(opts.env, opts.tenantId);
   let repoInfoPromise: Promise<{ repoId: string; lineage: string; branch: string }> | null = null;
   let cwd = WORKSPACE_ROOT;
@@ -902,7 +932,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
       await writeFile({
         cfs, repoId, lineage, branch, agentId: opts.agentId,
         onFilesChanged: opts.onFilesChanged, onRepoCommit: opts.onRepoCommit,
-      }, put, message ?? `write ${repoPath}`);
+      }, [repoPath], () => ({ puts: [put], message: message ?? `write ${repoPath}` }));
       return ok(undefined);
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
@@ -987,7 +1017,63 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
     return loaded;
   };
 
-  const envObj: ExecutionEnv = {
+  const envObj: CamelFsExecutionEnv = {
+    async applyPatch(patch, context) {
+      const hunks = parsePatch(patch);
+      const base = cwd;
+      const resolve = (path: string) => patchPath(path, base);
+      // Refuse a protected source or destination before provisioning the repo or reading any files.
+      // Check again against the final batch in case policy changed while we waited.
+      const target = (raw: string, removing = false) => {
+        const path = resolve(raw);
+        const denial = readOnlyDenial(`/workspace/${path}`, removing);
+        if (denial) throw denial;
+        return path;
+      };
+      const paths = hunks.flatMap(h => h.moveTo
+        ? [target(h.path, true), target(h.moveTo)]
+        : [target(h.path, h.kind === "delete")]);
+      return withCodingMutations(envObj, paths.map(p => `/workspace/${p}`), async () => {
+        context.abortSignal?.throwIfAborted();
+        const repo = await getRepoInfo();
+        const { branch, lineage } = repo;
+        let summary = "";
+        await writeFile({
+          cfs, ...repo, agentId: opts.agentId,
+          onFilesChanged: opts.onFilesChanged, onRepoCommit: opts.onRepoCommit,
+        }, paths, async () => {
+          // Pin every read (including absence checks) and reject a stale plan if bash or another writer intervenes.
+          const refs = await cfs.listRefs?.(lineage, branch);
+          const expectedCommit = refs?.refs.find(ref => ref.name === branch)?.commit;
+          if (!expectedCommit) throw new Error(`Branch '${branch}' not found`);
+          const modes = new Map<string, number>();
+          const plan = await planPatch(hunks, resolve, async path => {
+            context.abortSignal?.throwIfAborted();
+            try {
+              const file = await cfs.read(lineage, { at: expectedCommit, path });
+              if (file.binary || file.content == null) throw new Error(`Cannot patch binary file: ${path}`);
+              modes.set(path, file.mode);
+              return file.content;
+            } catch (error) {
+              if (extractApiError(error)?.status === 404) return undefined;
+              throw error;
+            }
+          });
+          for (const h of hunks) if (h.moveTo) modes.set(resolve(h.moveTo), modes.get(resolve(h.path))!);
+          const puts = [];
+          const deletes = [];
+          for (const [path, content] of plan.changes) {
+            if (content === null) deletes.push(path);
+            else puts.push({ path, content, mode: modes.get(path) ?? 0o644 });
+          }
+          assertWorkspaceWritable(opts.getWorkspaceAccess?.(), { puts, deletes });
+          context.abortSignal?.throwIfAborted();
+          summary = plan.summary;
+          return { puts, deletes, expectedCommit, message: "apply_patch" };
+        });
+        return summary;
+      });
+    },
     id: `camelfs:${opts.tenantId}:${opts.agentId}`,
     get cwd() {
       return cwd;

@@ -11,6 +11,7 @@
  * - Crons become agent schedules.
  */
 
+import { FILES_WRITE_EXTRAS, importedApprovals } from "../../lib/approval.ts";
 import type { AgentUpsertInput, BuiltinSuite, McpServerSpec, StoredMessage } from "../../types.ts";
 
 export const LIMITS = {
@@ -279,14 +280,13 @@ const DEEP_AGENT_TOOLS = new Set(["write_todos", "ls", "read_file", "write_file"
  * an edit also gates the other `files` tools that write (as the Claude Managed Agents facade does). `write_todos` has
  * no camelRun tool: todos are TODOS.md, written with `write` and `edit`.
  */
-const FILES_WRITE_TOOLS = ["delete_file", "repo_restore", "repo_checkpoint"];
 const DEEP_AGENT_APPROVALS: Record<string, string[]> = {
   ls: ["list_files"],
   glob: ["list_files"],
   grep: ["grep_files"],
   read_file: ["read"],
-  write_file: ["write", ...FILES_WRITE_TOOLS],
-  edit_file: ["edit", ...FILES_WRITE_TOOLS],
+  write_file: ["write", ...FILES_WRITE_EXTRAS],
+  edit_file: ["edit", ...FILES_WRITE_EXTRAS],
   delete: ["delete_file"],
   execute: ["bash"],
   task: ["delegate", "spawn_agent"],
@@ -460,7 +460,7 @@ export function translateAssistant(
     builtins: [...builtins],
     ...(mcpServers.length ? { mcpServers } : {}),
     ...(skillSelectors.length ? { skills: skillSelectors } : {}),
-    ...(approvalRequired.size ? { approvalRequired: [...approvalRequired].slice(0, 256) } : {}),
+    ...(approvalRequired.size ? { approvalRequired: importedApprovals(approvalRequired).slice(0, 256) } : {}),
   };
   const subInterrupts = (Array.isArray(src.subagents) ? src.subagents : []).some((x) => isObj(x) && isObj(x.interrupt_on ?? x.interruptOn));
   if (subagents.length && (approvalRequired.size || subInterrupts)) {

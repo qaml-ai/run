@@ -148,6 +148,7 @@ describe("codemode-first unit invariants", () => {
     assert.deepEqual(
       [...DIRECT_MODEL_TOOL_NAMES].sort(),
       [
+        "apply_patch",
         "ask_human",
         "bash",
         "codemode",

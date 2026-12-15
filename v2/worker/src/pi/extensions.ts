@@ -112,7 +112,7 @@ import type {
   RpcStub,
 } from "../types.ts";
 import { compileGlob } from "../camelfs/objects.ts";
-import { tmpScratch, type TmpScratchEntry, createCloudflareImageProcessor, isTempScratchPath, isVirtualSkillsPath, resolveCamelEnvPath, vmExecTimeoutS } from "./camelfs-env.ts";
+import { withCodingMutations, type CamelFsExecutionEnv, tmpScratch, type TmpScratchEntry, createCloudflareImageProcessor, isTempScratchPath, isVirtualSkillsPath, resolveCamelEnvPath, vmExecTimeoutS } from "./camelfs-env.ts";
 import { persistPiImage } from "./image-storage.ts";
 import { extractNestedResultText } from "./codemode-attachments.ts";
 import { assertWorkspaceWritable, deniesWrite, hasWorkspacePolicy, isRestricted, type WorkspaceAccess } from "../lib/workspace-access.ts";
@@ -220,7 +220,7 @@ export function createCamelRunImageStorageExtension(tenantId: string, bucket?: R
   });
 }
 
-// ---- 1. Coding Tools Extension (`read`, `write`, `edit`, `bash`) ----
+// ---- 1. Coding Tools Extension (`read`, `write`, `edit`, `apply_patch`, `bash`) ----
 
 export interface CamelRunCodingExtensionOptions {
   images?: ImagesBinding;
@@ -308,6 +308,25 @@ export function createCamelRunCodingExtension(
   const baseCoding = createCodingTools({ images: imageProcessor });
   const baseTools = [...(baseCoding.tools ?? [])] as ToolRegistration[];
   const readBase = baseTools.find((t) => t.name === "read");
+
+  // V2-L70: keep edit registered for replay. Responses hides it on the request copy only.
+  baseTools.push(defineTool({
+    name: "apply_patch",
+    description: "Apply a V4A patch to workspace text files. Use relative paths. Prefix context with a space, removals with - and additions with +. Use @@ anchors or more context to distinguish repeated lines. The first matching block wins.",
+    parameters: obj({ patch: str({ description: "Literal patch from *** Begin Patch through *** End Patch" }) }),
+    async execute({ patch }, api, context) {
+      const env = api.env as CamelFsExecutionEnv | undefined;
+      if (!env?.applyPatch) throw new Error("apply_patch requires a camelFS workspace");
+      return { output: [{ type: "text", text: await env.applyPatch(patch, context) }] };
+    },
+  }));
+
+  const locked = (tool: ToolRegistration): ToolRegistration["execute"] => (args, api, context) => {
+    if (!api.env) return tool.execute(args, api, context);
+    // Mirror pi-durable/tools/path-utils before taking the shared lock.
+    const path = (args as { path: string }).path.replace(/^@/, "").replace(/[\u00a0\u2000-\u200a\u202f\u205f\u3000]/g, " ");
+    return withCodingMutations(api.env, [resolveCamelEnvPath(path, api.env.cwd)], () => tool.execute(args, api, context));
+  };
 
   const readParams = obj(
     {
@@ -400,9 +419,9 @@ export function createCamelRunCodingExtension(
         return tool.execute({ ...bash, timeout: vmExecTimeoutS(timeout) } as never, api, context);
       },
     } : tool.name === "write" ? {
-      ...tool, description: "Create or overwrite a file and create parent directories. Codemode also accepts Uint8Array or ArrayBuffer content.",
+      ...tool, execute: locked(tool), description: "Create or overwrite a file and create parent directories. Codemode also accepts Uint8Array or ArrayBuffer content.",
     } : tool.name === "edit" ? {
-      ...tool,
+      ...tool, execute: locked(tool),
       prepareArguments(input) {
         // V2-L68: Keep Pi's legacy edit forms. An unexpected key could also be a typo, so never guess the replacement.
         const args = tool.prepareArguments ? tool.prepareArguments(input) : input;
@@ -468,6 +487,7 @@ export function normalizeCheckpointRef(name?: string): string {
 export function createCamelRunRepoExtension(options: CamelRunRepoExtensionOptions): Extension {
   const getCfs = () => options.client ?? new CamelFsClient(options.env, options.tenantId);
 
+  // apply_patch checks every affected path in the execution env and surfaces the full refusal.
   // pi's write/edit tools report a failed write by its code only (`permission_denied`). Refuse a write into
   // read-only content before it runs, so the model reads why: the execution env refuses it too, and bash's mounts.
   const readOnlyWriteHook = hook(ToolTask, {

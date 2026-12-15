@@ -74,7 +74,28 @@ the agent is made): the model then has only `present_file`, and its code still
 calls the others (`tools.read`, `tools.write`, …) for its attachments and tool
 outputs.
 
-Text tools use Pi's implementations. `read({ path, offset?, limit? })` uses a
+GPT-5 and newer models on the OpenAI and Azure Responses APIs get `apply_patch` for edits. The model sends
+V4A patch text directly. In codemode, pass the same text as `patch`.
+
+```js
+await tools.apply_patch({ patch: `*** Begin Patch
+*** Update File: notes.md
+@@
+-Status: draft
++Status: final
+*** Add File: done.txt
++Ready for review.
+*** End Patch` });
+```
+
+One patch can add, update, move and delete files under `/workspace`. Use `write` for scratch files in `/tmp`.
+All chunks must match before any files change. Use one file operation per path. Add and move destinations
+must be new paths.
+Matching tries exact lines first, then tolerates whitespace and common Unicode punctuation differences.
+If several locations match equally well, the first match after the preceding chunk wins. Use `@@ context`
+to anchor the search to a line above the change, or `*** End of File` to require a match at the end.
+
+The other text tools use Pi's implementations. `read({ path, offset?, limit? })` uses a
 1-based line offset and a maximum number of lines, with bounded output and a
 continuation hint. `write({ path, content })` creates or replaces text, including
 files under new directories. `edit` takes one or more replacements against the
