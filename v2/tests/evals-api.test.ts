@@ -523,6 +523,48 @@ describe("/v2/evals: eval sets, A/B runs, comparisons", () => {
     assert.equal(limitedRun.spend.totalUsd, 0.03);
   });
 
+  it("grades matched calls and sends their recorded outcomes to the judge only after the replay cut", async t => {
+    const client = new CamelRun({ apiKey: tenantKey, baseUrl: workerUrl });
+    t.after(() => client.close());
+    const lookup = defineTool({
+      name: "lookup", description: "Check status",
+      parameters: { type: "object", properties: { id: { type: "string" } } },
+      async execute({ id }) {
+        if (id === "b") throw new Error("service unavailable");
+        return "order received";
+      },
+    });
+    const agent = await client.agents.upsert("graded-tools", { model: "mock/default", builtins: [], tools: [lookup] });
+    const run = await agent.run('report [PARALLEL_CALL:lookup {"id":"a"}] [PARALLEL_CALL:lookup {"id":"b"}]');
+    assert.equal(run.status, "completed");
+    const cases = [1, 2].map(turn => ({
+      id: "turn-" + turn, input: { prompt: "Report order status" }, source: { agentId: agent.id, runId: run.id, turn },
+      graders: [
+        ...((turn === 1) ? ["ok", "failed"] : ["absent"]).map(status => ({ type: "tool_call", name: "lookup", status })),
+        // Echo the entire judge request so we can inspect its work log independently of the final answer.
+        { type: "llm", rubric: "Report only verified actions.", judge: { model: "mock/echo" } },
+      ],
+    }));
+    const set = await api("PUT", "/v2/evals/sets/tool-log", { cases });
+    assert.equal(set.status, 201, set.text);
+    const started = await api("POST", "/v2/evals/runs", {
+      evalSet: "tool-log", variants: [{ name: "echo", config: { model: "mock/echo" } }], budget: { maxSpendUsd: 1 },
+    });
+    assert.equal(started.status, 202, started.text);
+    const view = await waitForRun(started.body.id);
+    for (const r of view.results) {
+      assert.deepEqual(r.graders.map((g: Json) => g.status), r.caseId === "turn-1" ? ["pass", "pass", "error"] : ["pass", "error"]);
+    }
+    const { swarms } = (await api("GET", "/v2/swarms")).body;
+    const judge = swarms.find((s: Json) => s.idempotencyKey === `eval:${view.id}:judges:0`);
+    const { items } = (await api("GET", `/v2/swarms/${judge.id}`)).body;
+    const work = (id: string) => items.find((i: Json) => i.metadata.caseId === id).text.split("</work_log>")[0];
+    assert.match(work("turn-1"), /replayed from the recording/);
+    assert.match(work("turn-1"), /"lookup".*"ok".*order received/);
+    assert.match(work("turn-1"), /"lookup".*"failed".*service unavailable/);
+    assert.doesNotMatch(work("turn-2"), /lookup|order received|service unavailable/);
+  });
+
   it("replays parallel calls and a later cut without tool egress, history writes or duplicate billing", async t => {
     const client = new CamelRun({ apiKey: tenantKey, baseUrl: workerUrl });
     t.after(() => client.close());

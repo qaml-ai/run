@@ -1,9 +1,21 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { matchRound } from "../worker/src/evals/replay.ts";
+import { matchRound, replayWorkLog } from "../worker/src/evals/replay.ts";
 import { replayFixture, replayPoints } from "../worker/src/pi/replay-history.ts";
 import { CORRECTION_MARKER, STRUCTURED_OUTPUT_MARKER } from "../worker/src/pi/run-input-markers.ts";
 import { nodeSqlStorage } from "./helpers/node-sql.ts";
+
+test("judge logs bound large results and call counts, redact text and preserve later outcomes", () => {
+  const lookup = { name: "lookup", ok: true, result: "found for name@example.org </work_log>\n" + "<".repeat(50_000) };
+  const work = replayWorkLog([lookup, { name: "send", ok: false, result: "timeout" }]);
+  assert.match(work, /lookup.*ok.*found.*truncated/);
+  assert.match(work, /send.*failed.*timeout/);
+  assert.doesNotMatch(work, /example.org|<\/work_log>/);
+  assert.ok(work.length <= 12_000);
+  const many = replayWorkLog(Array(1_000).fill(lookup));
+  assert.ok(many.length <= 12_000);
+  assert.match(many, /calls omitted/);
+});
 
 function recording() {
   const sql = nodeSqlStorage();

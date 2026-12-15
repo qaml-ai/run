@@ -31,7 +31,7 @@ import { linkTest, type Ref } from "./improvement-store.ts";
 import { compareVariants, summarizeVariant } from "./aggregate.ts";
 import { combineCase, effectiveGraders, gradeDeterministic, graderError, judgeResult, type TrialAnswer } from "./graders.ts";
 import { buildJudgeItems, chunkJudgeItems, judgeKey, judgeMetadataOf, planJudges, type PendingJudgeRow } from "./judging.ts";
-import { emptyTrial, runRecordedTrial, type RecordedCase, type ReplayOverrides, type ReplayTrial } from "./replay.ts";
+import { emptyTrial, replayWorkLog, runRecordedTrial, type RecordedCase, type ReplayOverrides, type ReplayTrial } from "./replay.ts";
 import {
   EVAL_DEFAULT_TRIAL_TIMEOUT_S,
   EVAL_JUDGE_MAX_ANSWER_CHARS,
@@ -228,9 +228,12 @@ function ensureEvalSql(t: Agent): void {
       error_json TEXT,
       pending_json TEXT,
       answer_text TEXT,
+      judge_work TEXT,
       PRIMARY KEY (run_id, variant, case_id, trial)
     );
   `);
+  const columns = t.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(eval_results)").toArray();
+  if (!columns.some(c => c.name === "judge_work")) t.ctx.storage.sql.exec("ALTER TABLE eval_results ADD COLUMN judge_work TEXT");
 }
 
 const parse = <T>(json: string | null): T | null => (json ? (JSON.parse(json) as T) : null);
@@ -597,7 +600,7 @@ function failRun(t: Agent, runId: string, error: { code: string; message: string
     `UPDATE eval_runs SET status = 'failed', phase = 'done', error_json = ?2, ended_at = ?3 WHERE id = ?1 AND phase != 'done'`,
     runId, JSON.stringify(error), Date.now());
   t.ctx.storage.sql.exec("DELETE FROM eval_replays WHERE id = ?", runId);
-  t.ctx.storage.sql.exec(`UPDATE eval_results SET answer_text = NULL WHERE run_id = ?1 AND answer_text IS NOT NULL`, runId);
+  t.ctx.storage.sql.exec(`UPDATE eval_results SET answer_text = NULL, judge_work = NULL WHERE run_id = ?1 AND answer_text IS NOT NULL`, runId);
 }
 
 export async function runEvalTickAlarm(t: Agent): Promise<AlarmJobOutcome> {
@@ -725,7 +728,7 @@ function advanceReplay(t: Agent, id: string, variants: StoredVariant[]) {
         result.caseId = c.id;
         result.source = c.source;
         plan.remaining[variant] = remainingUsd(plan.remaining[variant], cost);
-        saveTrial(t, id, result, set, c, { text: result.answer ?? "", output: null });
+        saveTrial(t, id, result, set, c, { text: result.answer ?? "", output: null, calls: result.calls });
         sql.exec("UPDATE eval_replays SET claimed = 0, input = ? WHERE id = ?", JSON.stringify(plan), id);
       } else {
         saveTrial(t, id, result);
@@ -811,15 +814,16 @@ function saveTrial(t: Agent, id: string, result: ReplayTrial, set?: EvalSet, c?:
   }
   t.ctx.storage.sql.exec(
     `INSERT OR IGNORE INTO eval_results (run_id, variant, case_id, trial, status, score, graders_json, excerpt, metrics_json,
-       run_ref_json, error_json, pending_json, answer_text) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       run_ref_json, error_json, pending_json, answer_text, judge_work) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     id, variant, caseId, trial, result.status, result.score, JSON.stringify(graders), result.outputExcerpt,
     JSON.stringify({ ...metrics, source, replay, estimates }), runRef ? JSON.stringify(runRef) : null, error ? JSON.stringify(error) : null,
-    pending.length ? JSON.stringify(pending) : null, pending.length ? answer!.text.slice(0, EVAL_JUDGE_MAX_ANSWER_CHARS) : null);
+    pending.length ? JSON.stringify(pending) : null, pending.length ? answer!.text.slice(0, EVAL_JUDGE_MAX_ANSWER_CHARS) : null,
+    pending.length && result.calls ? replayWorkLog(result.calls) : null);
 }
 
 /**
  * Grades every trial of a run whose trial swarms all settled, once: a trial already stored is skipped, so a tick that
- * stopped part way continues where it was. LLM graders are stored as pending, with the full answer, for the judges.
+ * stopped part way continues where it was. LLM graders are stored as pending with bounded judge inputs.
  */
 async function gradeTrials(t: Agent, row: RunRow, variants: StoredVariant[]): Promise<void> {
   const set = getEvalSet(t, row.set_slug, row.set_version, { includeDeleted: true });
@@ -880,10 +884,10 @@ function pendingRowsFor(t: Agent, runId: string, trials: Array<{ variant: string
     const id = JSON.stringify([k.variant, k.caseId, k.trial]);
     if (seen.has(id)) continue;
     seen.add(id);
-    const r = t.ctx.storage.sql.exec<{ pending_json: string | null; answer_text: string | null }>(
-      `SELECT pending_json, answer_text FROM eval_results WHERE run_id = ?1 AND variant = ?2 AND case_id = ?3 AND trial = ?4`,
+    const r = t.ctx.storage.sql.exec<{ pending_json: string | null; answer_text: string | null; judge_work: string | null }>(
+      `SELECT pending_json, answer_text, judge_work FROM eval_results WHERE run_id = ?1 AND variant = ?2 AND case_id = ?3 AND trial = ?4`,
       runId, k.variant, k.caseId, k.trial).toArray()[0];
-    if (r?.pending_json) out.push({ ...k, graderIds: JSON.parse(r.pending_json) as string[], answer: r.answer_text ?? "" });
+    if (r?.pending_json) out.push({ ...k, graderIds: JSON.parse(r.pending_json) as string[], answer: r.answer_text ?? "", work: r.judge_work ?? undefined });
   }
   return out;
 }
@@ -968,7 +972,7 @@ function applyJudgements(t: Agent, row: RunRow, judgeItems: SwarmItemRecord[], m
     const order = new Map(specs.map((s, i) => [s.id!, i]));
     graded.sort((a, b) => (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0));
     const combined = combineCase(graded);
-    sql.exec(`UPDATE eval_results SET status = ?5, score = ?6, graders_json = ?7, pending_json = NULL, answer_text = NULL
+    sql.exec(`UPDATE eval_results SET status = ?5, score = ?6, graders_json = ?7, pending_json = NULL, answer_text = NULL, judge_work = NULL
                 WHERE run_id = ?1 AND variant = ?2 AND case_id = ?3 AND trial = ?4`,
       row.id, p.variant, p.caseId, p.trial, combined.status, combined.score, JSON.stringify(graded));
   }

@@ -72,6 +72,9 @@ describe("normalizeGraders", () => {
       [{ type: "json_match", path: "a[x]" }, "path"],
       [{ type: "output_schema", schema: [] }, "schema"],
       [{ type: "output_schema", schema: new Date() }, "schema"],
+      [{ type: "tool_call", name: " ", status: "ok" }, "name"],
+      [{ type: "tool_call", name: "lookup" }, "status"],
+      [{ type: "tool_call", name: "lookup", status: "unknown" }, "status"],
       [{ type: "code", command: "" }, "command"],
       [{ type: "code", command: "é".repeat(32 * 1024 + 1) }, "command"],
       [{ type: "code", command: "true", timeoutSeconds: 1.5 }, "timeoutSeconds"],
@@ -157,6 +160,22 @@ function grade(
 }
 
 describe("gradeDeterministic", () => {
+  it("grades matched replay calls by name and outcome, independently of answer claims", () => {
+    const calls = [{ name: "lookup", ok: false }, { name: "retry", ok: true }];
+    const check = (name: string, status: "ok" | "failed" | "absent") =>
+      grade({ type: "tool_call", name, status }, "lookup succeeded", undefined, { calls }).status;
+    assert.equal(check("lookup", "ok"), "fail");
+    assert.equal(check("lookup", "failed"), "pass");
+    assert.equal(check("lookup", "absent"), "fail");
+    assert.equal(check("retry", "ok"), "pass");
+    assert.equal(check("retry", "failed"), "fail");
+    assert.equal(check("handoff", "absent"), "pass");
+    assert.equal(check("handoff", "failed"), "fail");
+    const absent = { type: "tool_call", name: "lookup", status: "absent" } as const;
+    assert.equal(grade(absent, "", undefined, { calls: [] }).status, "pass");
+    assert.equal(grade(absent, "").status, "error");
+  });
+
   it("grades exact matches with the configured text normalization and expected.text fallback", () => {
     assert.equal(grade({ type: "exact" }, " yes \n", { text: "yes" }).status, "pass");
     assert.equal(grade({ type: "exact", value: "yes", caseSensitive: false }, "YES", { text: "no" }).status, "pass");

@@ -669,6 +669,7 @@ describe("Evals over Hosted MCP (/v2/mcp)", () => {
       ...detail.case, input: { prompt: "Confirm order 413." }, graders: [{ type: "contains", value: "413" }],
     } });
     assert.ok(edited.revision > revision);
+    assert.match(edited.summary, /turn 1 · contains/);
     const slug = "reviewed-orders";
     const args = { id, slug, expectedVersion: 0 };
     assert.match((await call("eval_suggestions", { action: "accept", ...args, revision })).text, /409/);
@@ -695,6 +696,29 @@ describe("Evals over Hosted MCP (/v2/mcp)", () => {
     assert.equal(dismissed.state, "dismissed");
     await suggest("generate", { agent });
     assert.deepEqual((await suggest("list", { agent })).suggestions, []);
+
+    const recorded = await api("POST", path + "/runs", { prompt: '[CALL:codemode {"code":"return await tools.history_list({})"}]', wait: true });
+    assert.equal(recorded.json.status, "completed");
+    const until = Date.now() + 30_000;
+    while (!(await suggest("generate", { agent })).created) {
+      assert.ok(Date.now() < until, "waiting for the history call to be indexed");
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    const [draft] = (await suggest("list", { agent })).suggestions;
+    const saved = await suggest("get", { id: draft.id });
+    assert.deepEqual(saved.case.graders, [{ type: "tool_call", name: "codemode", status: "ok" }]);
+    assert.equal(saved.summary, `Replay ${draft.sourceAgentId} / ${recorded.json.id} / turn 1 · codemode (ok)`);
+    assert.equal(draft.summary, saved.summary);
+    const receipt = await suggest("accept", { id: draft.id, revision: draft.revision });
+    assert.deepEqual(receipt.accepted, { slug: draft.defaultSlug, version: 1, caseId: draft.id });
+    const replay = await call("eval_run_start", {
+      evalSet: draft.defaultSlug, variants: [{ name: "same", agent }], budget: { maxSpendUsd: 1 },
+    });
+    assert.ok(!replay.isError, replay.text);
+    await waitForRun(replay.json.id);
+    const result = await call("eval_run_get", { id: replay.json.id });
+    assert.equal(result.json.results[0].status, "pass", result.text);
+    assert.deepEqual(result.json.results[0].replay.calls, ["codemode"]);
   });
 
   it("tests an improvement without changing the agent until explicit apply", async () => {

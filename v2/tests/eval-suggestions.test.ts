@@ -101,6 +101,8 @@ test("suggested evals from indexed traffic through review, versioned acceptance 
   const edit = await api("PUT", prevent, { revision, case: revised });
   assert.equal(edit.revision, revision + 1);
   assert.deepEqual(edit.case.source, revised.source);
+  assert.equal(edit.summary, `Replay ${created.id} / ${bad.id} / turn 2 · output_schema`);
+  assert.equal((await get(list)).suggestions.find((d: Json) => d.id === edit.id).summary, edit.summary);
   assert.equal((await generate(target)).created, 0);
   assert.equal((await get(prevent)).case.input.prompt, revised.input.prompt);
   await api("POST", prevent + "/dismiss", { revision }, 409);
@@ -142,6 +144,29 @@ test("suggested evals from indexed traffic through review, versioned acceptance 
   await api("POST", preserve + "/accept", { ...append, expectedVersion: replacement.version }, 409);
   assert.equal((await generate(target)).created, 0);
   assert.deepEqual((await get(list)).suggestions, []);
+
+  // Default accepts serialize in the store. Retrying after another append returns the original receipt.
+  await generate({ ...target, goal: "Check receipts." });
+  const pending: Json[] = (await get(list)).suggestions;
+  assert.equal(pending.length, 2);
+  const defaultSlug = "suggested-" + created.id;
+  const acceptDefault = (d: Json) => api("POST", suggestions + "/" + d.id + "/accept", { revision: d.revision });
+  const firstPath = suggestions + "/" + pending[0].id + "/accept";
+  const current = { revision: pending[0].revision };
+  await api("POST", firstPath, { ...current, expectedVersion: 1 }, 409);
+  await api("POST", firstPath, { ...current, expectedVersion: null }, 400);
+  await api("POST", firstPath, { ...current, slug: "" }, 400);
+  const receipts = await Promise.all(pending.map(acceptDefault));
+  assert.deepEqual(receipts.map(r => r.accepted.version).sort(), [1, 2]);
+  for (const [i, d] of pending.entries()) {
+    assert.equal(d.defaultSlug, defaultSlug);
+    assert.match(d.summary, /turn 1 .*LLM rubric/);
+    assert.equal(receipts[i].accepted.slug, defaultSlug);
+    assert.deepEqual((await acceptDefault(d)).accepted, receipts[i].accepted);
+  }
+  const saved = await get("/v2/evals/sets/" + defaultSlug);
+  assert.equal(saved.version, 2);
+  assert.deepEqual(saved.cases.map((c: Json) => c.id).sort(), pending.map(d => d.id).sort());
 
   const goal = "Report verified refunds only.";
   await generate({ definitionSlug: "help", goal });

@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { gradeDeterministic, normalizeEvalSetInput } from "../worker/src/evals/graders.ts";
-import { mine, type Coverage, type Sample } from "../worker/src/evals/mine.ts";
+import { mine, readSamples, type Coverage, type Sample } from "../worker/src/evals/mine.ts";
 import type { GoalDefinition } from "../worker/src/lib/goal-matcher.ts";
+import { nodeSqlStorage } from "./helpers/node-sql.ts";
 
 const target = { definitionSlug: "support" };
 const coverage: Coverage = { since: 0, until: 1, scanned: 3, analyzed: 3, truncated: true, issues: "available" };
@@ -14,6 +15,41 @@ const sample: Sample = {
   id: run.runId, prompt: "Was my order refunded?", answer: "Your refund was processed.",
   responses: 2, outputTokens: 100,
 };
+
+test("suggestions grade the recorded tool outcome, including retries, without copying call details", t => {
+  const sql = nodeSqlStorage();
+  t.after(() => sql.db.close());
+  sql.db.exec(`
+    CREATE TABLE runs(id, prompt, text, status, admission_origin, tool_calls_json, output_json,
+      output_schema_json, output_grade_json, outcome_json, records_responses, batched_into);
+    CREATE TABLE run_responses(run_id, usage_json);
+    INSERT INTO runs(id,prompt,text,status,admission_origin) VALUES ('one','Find order','Order found','completed','api');
+  `);
+  const agent = {
+    ensureSql() {}, readConfigOrNull: () => ({ tenantId: "tenant" }), ctx: { storage: { sql } },
+  } as unknown as Parameters<typeof readSamples>[0];
+  function draft(calls: { name: string; ok: boolean }[], goal?: string) {
+    sql.exec("UPDATE runs SET tool_calls_json = ?", JSON.stringify(calls.map(c => ({ ...c, id: "private-call-id" }))));
+    const samples = readSamples(agent, "tenant", ["one"]);
+    assert.ok(!JSON.stringify(samples).includes("private-call-id"));
+    const failed = calls.filter(c => !c.ok);
+    const [d] = mine(target, goal, [{
+      ...run, toolCallCount: calls.length, toolErrorCount: failed.length, failedTools: failed.map(c => c.name),
+    }], samples, new Map(), coverage, "");
+    normalizeEvalSetInput({ cases: [d.case] });
+    return d.case.graders!;
+  }
+  const failure = { name: "lookup", ok: false };
+  const success = { name: "lookup", ok: true };
+  const check = { type: "tool_call", name: "lookup", status: "ok" };
+  assert.deepEqual(draft([success]), [check]);
+  assert.deepEqual(draft([failure]), [{ ...check, status: "failed" }]);
+  assert.deepEqual(draft([failure, success]), [check]);
+  assert.deepEqual(draft([{ name: "codemode", ok: true }, success]), [{ ...check, name: "codemode" }]);
+  const goal = "Explain the refund policy.";
+  assert.deepEqual(draft([success], goal), [check, { type: "llm", rubric: goal, judge: { model: "camelrun/default" } }]);
+  assert.deepEqual(draft([{ name: "owner@example.org", ok: true }]), [{ type: "exact", value: "Order found" }]);
+});
 
 test("definition scans separate a missed goal from a hit and keep failures ahead of hits", () => {
   const lookup: GoalDefinition = {

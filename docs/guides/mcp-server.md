@@ -170,7 +170,9 @@ tests with the same scope checks (`agent:read`, `agent:run`, and `agent:admin` w
   substitute `definitionSlug` for `agent`. Scans include declared goal hits and misses. Optionally add a
   free-text `goal` as a proposed rubric. Use `list` then `get` with `id` to review
   evidence and untrusted case text. For `edit`, `dismiss` or `accept`, include `id` and `revision`. Edit with a
-  complete `case`. Accept with `slug` and `expectedVersion` (0 creates a set). Reads need `agent:read` and
+  complete `case` to change `source.turn` or `graders`. Check `summary` for the replay source and graders.
+  Accept appends to `defaultSlug` unless you specify `slug`. Optional `expectedVersion` pins the version
+  (0 requires a new set). Reads need `agent:read` and
   writes also need `agent:run`. No action runs a model or changes an agent.
 - `eval_set_upsert` (`PUT /v2/evals/sets/:slug`, `agent:run`): create or update a versioned eval set.
 - `eval_set_get` (`GET /v2/evals/sets/:slug` or `GET /v2/evals/sets`, `agent:read`): read a set (`version?`, `limit?`, `cursor?`) or omit `slug` to list sets.

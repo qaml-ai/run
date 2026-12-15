@@ -13,6 +13,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableFrame, TableHead, TableHeader, TableMeta, TableName, TableRow } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { api, ApiError, useApi } from "@/lib/api";
 import { formatDateTime, formatDuration, plural } from "@/lib/format";
 import { Link, navigate, usePath, useSearch } from "@/lib/router";
@@ -39,10 +40,11 @@ interface Summary {
   reason: string;
   goal?: string;
   sampleSize: number;
-  exampleRunId: string;
+  revision: number;
+  summary: string;
+  defaultSlug: string;
 }
 interface Draft extends Summary {
-  revision: number;
   state: "draft" | "accepted" | "dismissed";
   case: {
     id: string; input: { prompt: string }; source: { agentId: string; runId: string; turn: number };
@@ -103,6 +105,13 @@ export function SuggestedEvals(target: Target) {
   );
 }
 
+async function accept({ id, revision }: Summary, destination?: { slug: string; expectedVersion: number }) {
+  const { accepted } = await api<{ accepted: { slug: string; version: number } }>(`/v2/evals/suggestions/${encodeURIComponent(id)}/accept`, {
+    method: "POST", body: { revision, ...destination },
+  });
+  return `Added the case to ${accepted.slug} v${accepted.version}.`;
+}
+
 function Inbox({ agent, definitionSlug, improve }: Target & { improve: boolean }) {
   const target: Target = agent ? { agent } : definitionSlug ? { definitionSlug } : {};
   const [goal, setGoal] = useState("");
@@ -126,35 +135,32 @@ function Inbox({ agent, definitionSlug, improve }: Target & { improve: boolean }
     else void list.reload();
   }
 
-  async function scan() {
+  async function run(action: () => Promise<void>) {
+    if (busy) return;
     setError(undefined);
     setNotice(undefined);
     setBusy(true);
     try {
-      const result = await api<{ coverage: Coverage; created: number }>(improve ? "/v2/improvements/generate" : "/v2/evals/suggestions", {
-        method: "POST", body: { ...target, goal: goal.trim() || undefined },
-      });
-      refresh(`${plural(result.created, improve ? "new change" : "new draft")}. ${coverage(result.coverage)}`);
+      await action();
     } catch (e) {
       setError((e as Error).message);
+      if (e instanceof ApiError && e.status === 409) void list.reload();
     } finally {
       setBusy(false);
     }
   }
 
+  async function scan() {
+    const result = await api<{ coverage: Coverage; created: number }>(improve ? "/v2/improvements/generate" : "/v2/evals/suggestions", {
+      method: "POST", body: { ...target, goal: goal.trim() || undefined },
+    });
+    refresh(`${plural(result.created, improve ? "new change" : "new draft")}. ${coverage(result.coverage)}`);
+  }
+
   async function inspect(id: string) {
-    if (busy) return;
-    setBusy(true);
-    setError(undefined);
-    try {
-      const detail = await api<Draft | Improvement>(improve ? `/v2/improvements/${encodeURIComponent(id)}` : `/v2/evals/suggestions/${encodeURIComponent(id)}`);
-      if (detail.state === "draft" || detail.state === "applied") setDraft(detail);
-      else refresh(`This ${improve ? "change" : "case"} was already ${detail.state}.`);
-    } catch (e) {
-      setError((e as Error).message);
-    } finally {
-      setBusy(false);
-    }
+    const detail = await api<Draft | Improvement>(improve ? `/v2/improvements/${encodeURIComponent(id)}` : `/v2/evals/suggestions/${encodeURIComponent(id)}`);
+    if (detail.state === "draft" || detail.state === "applied") setDraft(detail);
+    else refresh(`This ${improve ? "change" : "case"} was already ${detail.state}.`);
   }
 
   return (
@@ -166,7 +172,7 @@ function Inbox({ agent, definitionSlug, improve }: Target & { improve: boolean }
             {improve ? "Suggest changes from recent problems and suggested evals." : "Look for problems to prevent and successes to preserve in up to 50 runs from the last 7 days."}{" "}
             Scanning makes no model calls and leaves agents unchanged.
           </TabIntro>
-          <form className="mb-6 flex flex-wrap items-end gap-3" onSubmit={event => { event.preventDefault(); void scan(); }}>
+          <form className="mb-6 flex flex-wrap items-end gap-3" onSubmit={event => { event.preventDefault(); void run(scan); }}>
             <div className="grid min-w-0 flex-1 basis-60 gap-1.5">
               <Label htmlFor="eval-goal" optional>{improve ? "Filter saved cases by goal" : "Agent goal"}</Label>
               <Input id="eval-goal" placeholder="Confirm a refund only after a successful lookup" value={goal} disabled={busy} onChange={event => setGoal(event.target.value)} />
@@ -191,18 +197,32 @@ function Inbox({ agent, definitionSlug, improve }: Target & { improve: boolean }
               </TableHeader>
               <TableBody>
                 {items.map(item => (
-                  <TableRow key={item.id} lines={2} className="cursor-pointer" onClick={() => void inspect(item.id)}>
+                  <TableRow key={item.id} lines={2} className="cursor-pointer" onClick={() => void run(() => inspect(item.id))}>
                     <TableCell className="w-full max-w-0">
-                      <TableName>{item.reason}</TableName>
-                      <TableMeta>
-                        {"kind" in item
-                          ? <>{item.kind} · <code>{item.id}</code> · {item.target.agent ?? item.target.definitionSlug}</>
-                          : <>{direction(item)} · Replay <code>{item.exampleRunId}</code> · {item.target.agent ?? item.target.definitionSlug}{item.goal && ` · ${item.goal}`}</>}
-                      </TableMeta>
+                      {"kind" in item ? <>
+                        <TableName>{item.reason}</TableName>
+                        <TableMeta>{item.kind} · <code>{item.id}</code> · {item.target.agent ?? item.target.definitionSlug}</TableMeta>
+                      </> : <>
+                        <Button variant="link" className="block h-auto max-w-full p-0" disabled={busy} aria-label={`Review ${item.reason}`}>
+                          <TableName>{item.reason}</TableName>
+                        </Button>
+                        <span className="text-muted-foreground block text-[13px]/[18px] whitespace-normal wrap-anywhere">
+                          {direction(item)} · {item.summary}{item.goal && ` · ${item.goal}`}
+                        </span>
+                      </>}
                     </TableCell>
                     <TableCell numeric>{"kind" in item ? (item.state === "applied" ? "Applied" : item.evalRunId ? "View test" : "Draft") : item.sampleSize}</TableCell>
                     <TableCell>
-                      <Button size="sm" variant="outline" disabled={busy} aria-label={`Review ${item.reason}`}>Review</Button>
+                      {"kind" in item
+                        ? <Button size="sm" variant="outline" disabled={busy} aria-label={`Review ${item.reason}`}>Review</Button>
+                        : <div className="flex gap-2 max-sm:flex-col">
+                          <Button size="sm" variant="ghost" disabled={busy} aria-label={`Edit ${item.reason}`}>Edit</Button>
+                          <Tooltip>
+                            <TooltipTrigger render={<Button size="sm" variant="outline" disabled={busy} aria-label={`Accept ${item.reason}`} />}
+                              onClick={event => { event.stopPropagation(); void run(async () => refresh(await accept(item))); }}>Accept</TooltipTrigger>
+                            <TooltipContent className="break-all">Add to {item.defaultSlug}</TooltipContent>
+                          </Tooltip>
+                        </div>}
                     </TableCell>
                   </TableRow>
                 ))}
@@ -219,7 +239,7 @@ function Inbox({ agent, definitionSlug, improve }: Target & { improve: boolean }
       )}
       {draft && ("kind" in draft
         ? <ImprovementSheet draft={draft} candidates={list.data?.improvements ?? []} onTest={list.reload} onClose={() => { setDraft(undefined); void list.reload(); }} onDone={refresh} />
-        : <Review draft={draft} onClose={() => setDraft(undefined)} onSaved={setDraft} onDone={refresh} />)}
+        : <Review draft={draft} onClose={() => setDraft(undefined)} onSaved={saved => { setDraft(saved); void list.reload(); }} onDone={refresh} />)}
     </>
   );
 }
@@ -268,11 +288,7 @@ function Review({ draft, onClose, onSaved, onDone }: {
         setSaved(true);
       } else if (action === "accept") {
         const set = sets.data?.sets.find(item => item.slug === existing);
-        if (!set && !slug.trim()) throw new Error("Choose a set or enter a new set name.");
-        const { accepted } = await api<{ accepted: { slug: string; version: number } }>(`/v2/evals/suggestions/${id}/accept`, {
-          method: "POST", body: { revision, slug: set?.slug ?? slug.trim(), expectedVersion: set?.version ?? 0 },
-        });
-        onDone(`Added the case to ${accepted.slug} v${accepted.version}.`);
+        onDone(await accept(draft, set || slug.trim() ? { slug: set?.slug ?? slug.trim(), expectedVersion: set?.version ?? 0 } : undefined));
       } else {
         await api(`/v2/evals/suggestions/${id}/dismiss`, { method: "POST", body: { revision } });
         onDone("Draft dismissed.");
@@ -293,6 +309,7 @@ function Review({ draft, onClose, onSaved, onDone }: {
           <SheetDescription className="break-words">{draft.reason}</SheetDescription>
         </SheetHeader>
         <SheetBody>
+          {!dirty && <p className="break-words">{draft.summary}</p>}
           <section className="grid gap-1">
             {draft.goal && <p className="mb-2 break-words">{draft.goal}</p>}
             <h3 className="font-medium">Example runs</h3>
@@ -327,6 +344,10 @@ function Review({ draft, onClose, onSaved, onDone }: {
           <div className="grid gap-1.5">
             <Label htmlFor="case-graders">Graders (JSON)</Label>
             <Textarea id="case-graders" className="font-mono" spellCheck={false} value={grading} disabled={busy} onChange={event => setGrading(event.target.value)} />
+            <p className="text-muted-foreground">
+              A <code>tool_call</code> grader checks a tool’s <code>name</code> and <code>status</code> (<code>ok</code>, <code>failed</code> or <code>absent</code>).
+              Only calls from turn {turn} onward count. Review the graders if you change turns.
+            </p>
             <p className="text-muted-foreground">Check the expected answer. Code graders are unavailable. Model judges cost money when you run the eval.</p>
           </div>
           {!dirty && sets.data && (
@@ -335,11 +356,14 @@ function Review({ draft, onClose, onSaved, onDone }: {
               <Select value={existing} onValueChange={setExisting} disabled={busy}>
                 <SelectTrigger id="eval-set" className="w-full"><SelectValue /></SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="">New set</SelectItem>
+                  <SelectItem value="">Default or new set</SelectItem>
                   {sets.data.sets.map(set => <SelectItem key={set.slug} value={set.slug}>{set.slug} · v{set.version} · {plural(set.caseCount, "case")}</SelectItem>)}
                 </SelectContent>
               </Select>
-              {!existing && <Input aria-label="New set name" placeholder="support-regressions" value={slug} disabled={busy} onChange={event => setSlug(event.target.value)} />}
+              {!existing && <>
+                <Label htmlFor="eval-new-set" optional>New set name</Label>
+                <Input id="eval-new-set" aria-label="New set name" placeholder={`Default · ${draft.defaultSlug}`} value={slug} disabled={busy} onChange={event => setSlug(event.target.value)} />
+              </>}
               <p className="text-muted-foreground">Accepting saves a new version and keeps existing cases. It doesn’t run the eval.</p>
             </div>
           )}
@@ -351,7 +375,7 @@ function Review({ draft, onClose, onSaved, onDone }: {
           {!busy && !dirty && <ConfirmButton size="default" label="Dismiss" title="Dismiss this draft?" description="It won’t appear again when you scan." confirm="Dismiss draft" onConfirm={() => update("dismiss")} />}
           {dirty
             ? <Button disabled={busy} onClick={() => void update("save")}>Save draft</Button>
-            : <Button disabled={busy || !sets.data} onClick={() => void update("accept")}>Accept case</Button>}
+            : <Button disabled={busy} onClick={() => void update("accept")}>Accept case</Button>}
         </SheetFooter>
       </SheetContent>
     </Sheet>
