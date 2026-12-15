@@ -5,7 +5,10 @@ import { getAgentStub } from "./agent/shared.ts";
 import { sha256Hex } from "./crypto.ts";
 import { apiError, mapWithConcurrency } from "./lib/reliable.ts";
 import { capTranscriptText, intParam, OPS_ID_RE, redactTranscriptText, UNTRUSTED_NOTICE } from "./ops-transcripts.ts";
-import { parseRunsList } from "./runs-observability.ts";
+import { parseRunsList, type RunIndexItem } from "./runs-observability.ts";
+import { buildObsCoverage, readTenantObsDelivery } from "./observability/coverage.ts";
+import { executeGuardedSql, prepareAnalyticsSql } from "./observability/sql-query.ts";
+import { ALL_TENANTS } from "./observability/sql-tables.ts";
 import { parseIssuesQuery, queryOpsCalls, queryOpsIssues, type ParsedIssuesQuery } from "./observability/issues.ts";
 import { getRawTenantStub, getTenantStub } from "./tenant-rpc.ts";
 import type { OpsRunKey, scanOpsRuns } from "./tenant/runs-index.ts";
@@ -104,13 +107,55 @@ function fits(body: unknown) {
 type OpsContext = Context<{ Bindings: Env }>;
 type Search = "runs_search" | "failed_tool_calls" | "issues_search";
 
+function searchReason(value: unknown) {
+  const reason = typeof value === "string" && value.trim();
+  if (!reason) throw apiError("reason_required", "Give a reason for the search");
+  if (reason.length > 500 || reason.includes("\0")) invalid();
+  return reason;
+}
+
+async function auditSearch(c: OpsContext, action: string, reason: string, scope: object) {
+  const actor = (c.req.header("x-ops-viewer")?.trim() || "operator").slice(0, 200);
+  const directory = getTenantStub(c.env, CONSOLE_ACCOUNTS_DO_NAME);
+  const { at } = await directory.recordOpsRead({ action, field: "observability", actor, reason, detail: JSON.stringify(scope) })
+    .catch(() => { throw apiError("analytics_unavailable", "Cannot record search audit"); });
+  return { directory, audit: { at: new Date(at).toISOString(), actor, reason } };
+}
+
+/** OPS-2. Use the tenant SQL grammar. Only this audited route can select ALL_TENANTS. */
+export async function opsSqlQuery(c: OpsContext, { reason, tenantId, ...input }: Record<string, unknown>) {
+  const why = searchReason(reason);
+  if (tenantId !== undefined && (typeof tenantId !== "string" || !OPS_ID_RE.test(tenantId))) invalid();
+  const { sql, guarded } = prepareAnalyticsSql(input, tenantId ?? ALL_TENANTS);
+  const scope = { tenantId: tenantId ?? null, tables: guarded.referencedTables, limit: guarded.limit, sqlHash: await sha256Hex(sql) };
+  const { audit } = await auditSearch(c, "sql_query", why, scope);
+  const basin = await executeGuardedSql(c.env, guarded);
+  // A single tenant is one RPC. Avoid a directory-wide scan for every SQL query.
+  const delivery = tenantId ? await readTenantObsDelivery(c.env, tenantId) : undefined;
+  // Column labels may contain literals from expressions. Redact both labels and values, including aliased text.
+  const columns = basin.schema.map(({ name, type }) => ({ name: redactTranscriptText(name), type }));
+  const rows = basin.rows.slice(0, guarded.limit).map(row => Object.fromEntries(basin.schema.map(({ name }, i) => {
+    const value = row[name];
+    return [columns[i].name, typeof value === "string" ? redactTranscriptText(value) : value];
+  })));
+  for (;;) {
+    const truncated = rows.length < basin.rows.length;
+    // The live run index's earliest start is not an Iceberg coverage bound.
+    const coverage = buildObsCoverage({ source: "iceberg", truncated, delivery: delivery && { ...delivery, dataStartAt: null },
+      note: "Delivered records only. Iceberg may lag. Delivery counters cover all streams and are available only with tenantId." });
+    const body = { audit, scope, notice: UNTRUSTED_NOTICE, columns, rows, countName: "rows", count: rows.length,
+      limit: guarded.limit, truncated, cut: truncated, coverage };
+    if (fits(body)) return c.json(body);
+    if (rows.length <= 1) throw apiError("payload_too_large", "Search row exceeds response budget");
+    rows.length >>= 1;
+  }
+}
+
 export async function opsSearch(c: OpsContext, kind: Search) {
   const failures = kind === "failed_tool_calls";
   const iceberg = kind === "issues_search";
   const raw = c.req.query();
-  const reason = raw.reason?.trim();
-  if (!reason) throw apiError("reason_required", "Give a reason for the search");
-  if (reason.length > 500) invalid();
+  const reason = searchReason(raw.reason);
   const auditView = kind === "runs_search" && raw.view === "audit";
   const calls = iceberg && raw.view === "calls";
   const allowed = ["reason", "limit"];
@@ -122,13 +167,13 @@ export async function opsSearch(c: OpsContext, kind: Search) {
       if (calls) allowed.push("runId");
       else allowed.push("layer", "category", "tool", "recovered");
     } else if (failures) allowed.push("tool", "exitCode");
-    else allowed.push("status", "errorCode", "errorLayer", "errorCategory", "failedTool");
+    else allowed.push("status", "errorCode", "errorLayer", "errorCategory", "failedTool", "userId", "actor", "goal", "goalHit");
   }
   for (const [k, v] of Object.entries(raw)) {
     if (!allowed.includes(k) || !v?.trim() || v.includes("\0") || (k !== "reason" && k !== "cursor" && v.length > 200)) invalid();
   }
   const limit = intParam(raw.limit, "limit", 50, 1, 100);
-  const { tenantId, agentId, model, status, errorCode, errorLayer, errorCategory, failedTool, tool,
+  const { tenantId, agentId, model, status, errorCode, errorCategory, failedTool, tool,
     layer, category, recovered, runId } = raw;
   if ((tenantId && !OPS_ID_RE.test(tenantId)) || (agentId && !OPS_ID_RE.test(agentId)) ||
       (calls && (!tenantId || !runId || !OPS_ID_RE.test(runId))) ||
@@ -136,12 +181,15 @@ export async function opsSearch(c: OpsContext, kind: Search) {
   const exitCode = raw.exitCode === undefined ? undefined : Number(raw.exitCode);
   if (exitCode !== undefined && !Number.isSafeInteger(exitCode)) invalid();
   const cursor = raw.cursor ? decode(raw.cursor) : null;
-  const window = parseRunsList({ since: raw.since, until: raw.until, status, errorLayer });
+  const window = parseRunsList({ since: raw.since, until: raw.until, status, errorLayer: raw.errorLayer,
+    userId: raw.userId, actor: raw.actor, goal: raw.goal, goalHit: raw.goalHit });
+  const { errorLayer, userId, actor, goal, goalHit } = window;
+  const needsIdentity = userId || actor || goal || goalHit !== undefined;
   const until = window.until ?? cursor?.until ?? Date.now();
   const since = window.since ?? Math.max(0, until - DAY);
   if (since < 0 || since > until || until - since > 7 * DAY) invalid();
-  const filters = { tenantId, agentId, model, status, errorCode, errorLayer, errorCategory, failedTool, tool, exitCode,
-    layer, category, recovered, runId };
+  const runFilters = { agentId, model, status, errorCode, errorLayer, errorCategory, failedTool, userId, actor, goal, goalHit };
+  const filters = { tenantId, ...runFilters, tool, exitCode, layer, category, recovered, runId };
   const action = auditView ? "observability_audit" : kind;
   const scope = auditView ? { view: "audit" } : { since, until, filters,
     ...(iceberg ? { view: calls ? "calls" : "issues", halfOpen: true } : {}) };
@@ -151,12 +199,8 @@ export async function opsSearch(c: OpsContext, kind: Search) {
   const q = iceberg ? parseIssuesQuery({ since, until, limit, offset, model, agentId, tool, layer, category, recovered }) : null;
   const next = (pos: Pick<Cursor, "start" | "after" | "width">, offset = 0) =>
     Buffer.from(JSON.stringify({ hash, until, ...pos, offset })).toString("base64url");
-  const actor = (c.req.header("x-ops-viewer")?.trim() || "operator").slice(0, 200);
-  const directory = getTenantStub(c.env, CONSOLE_ACCOUNTS_DO_NAME);
-  const detail = JSON.stringify({ start, width, after, offset, limit, ...scope });
-  const { at } = await directory.recordOpsRead({ action, field: "observability", actor, reason, detail })
-    .catch(() => { throw apiError("analytics_unavailable", "Cannot record search audit"); });
-  const base = { audit: { at: new Date(at).toISOString(), actor, reason }, scope, limit, notice: UNTRUSTED_NOTICE };
+  const { directory, audit } = await auditSearch(c, action, reason, { start, width, after, offset, limit, ...scope });
+  const base = { audit, scope, limit, notice: UNTRUSTED_NOTICE };
   if (auditView) {
     const entries = await directory.listOpsAudit(limit + 1);
     const body = { ...base, rows: entries.slice(0, limit), truncated: entries.length > limit };
@@ -178,9 +222,10 @@ export async function opsSearch(c: OpsContext, kind: Search) {
   for (let i = 0; i < batch.ids.length; i += 16) {
     const wave = await mapWithConcurrency(batch.ids.slice(i, i + 16), CONCURRENCY, async id => {
       try {
-        return await getRawTenantStub(c.env, id).scanOpsRuns({
-          since, until, agentId, model, status, errorCode, errorLayer, errorCategory, failedTool, failures, after,
-        });
+        const page = await getRawTenantStub(c.env, id).scanOpsRuns({ since, until, ...runFilters, failures, after });
+        // A TenantDO still on the previous release ignores these filters. Count it as unreadable.
+        if (needsIdentity && page?.runs[0] && page.runs[0].goalHitsJson === undefined) return null;
+        return page;
       } catch { return null; }
     });
     pages.push(...wave);
@@ -201,12 +246,16 @@ export async function opsSearch(c: OpsContext, kind: Search) {
     const { startedAt, runId, tenantId } = runs.at(-1)!;
     boundary = { startedAt, runId, tenantId };
   }
-  // The same model often occurs on thousands of runs. Only scrub labels we will send.
-  for (const run of runs.slice(failures ? 0 : offset, failures ? runs.length : offset + limit)) {
-    run.model = redactTranscriptText(run.model);
-  }
   const history = failures ? await failedCalls(c.env, runs, tool, exitCode) : null;
   const rows = history?.rows ?? runs;
+  // Only expand goal lists and scrub labels for this page, not thousands of matches.
+  const pageRows = history?.rows.slice(offset, offset + limit) ??
+    runs.slice(offset, offset + limit).map(({ userId, goalHitsJson, ...run }) => {
+      const goals: RunIndexItem["goals"] | undefined = goalHitsJson ? JSON.parse(goalHitsJson) : undefined;
+      for (const hit of goals ?? []) hit.goal = redactTranscriptText(hit.goal);
+      return { ...run, userId: userId && redactTranscriptText(userId), goals };
+    });
+  for (const row of pageRows) row.model = redactTranscriptText(row.model);
   const admissionEventsByKind: Record<string, number> = Object.create(null);
   for (const page of scanned) for (const { kind, events } of page.admission?.counts ?? []) {
     admissionEventsByKind[kind] = (admissionEventsByKind[kind] ?? 0) + events;
@@ -244,7 +293,7 @@ export async function opsSearch(c: OpsContext, kind: Search) {
         : { matchedRuns: runs.length, runsByStatus, runsByErrorLayer, runsByErrorCategory, errorCodeCount: groups, runsByErrorCode: Object.fromEntries(codes.slice(0, show)),
           admissionEventsByKind }),
       groupsTruncated: show < groups, truncated: incomplete || show < groups || moreRows, nextScanCursor: nextScan,
-      rows: rows.slice(offset, offset + take), nextCursor: moreRows ? next(position, offset + take) : nextScan };
+      rows: pageRows.slice(0, take), nextCursor: moreRows ? next(position, offset + take) : nextScan };
     if (fits(body)) return c.json(body);
     if (show > 1 && (show >= take || take <= 1)) show >>= 1;
     else if (take > 1) take >>= 1;

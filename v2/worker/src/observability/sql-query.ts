@@ -4,7 +4,7 @@ import { apiError } from "../lib/error-codes.ts";
 import type { Env } from "../types.ts";
 import { executeBasinSql, type BasinSqlColumn, type BasinSqlEnv } from "./basin-sql.ts";
 import { buildObsCoverage, readIcebergCoverage, readTenantObsDelivery, type ObsCoverage, type ObsUnavailableTableNote } from "./coverage.ts";
-import { guardAndRewriteSql, SQL_MAX_LIMIT, SQL_MAX_QUERY_CHARS } from "./sql-guard.ts";
+import { guardAndRewriteSql, type GuardedSqlOptions, type GuardedSqlResult, SQL_MAX_LIMIT, SQL_MAX_QUERY_CHARS } from "./sql-guard.ts";
 import { SQL_TABLE_SPECS, type LogicalSqlTableName } from "./sql-tables.ts";
 
 export const SQL_MCP_MAX_BYTES = 40_000;
@@ -35,7 +35,8 @@ export type SqlQueryResponse = {
 
 type SqlQueryEnv = BasinSqlEnv & PublicHostsEnv & Partial<Pick<Env, "TENANT_DO">>;
 
-function parseSqlInput(raw: unknown): SqlQueryInput {
+/** Validate and rewrite without reading any data. Ops must audit the resulting scope before execution. */
+export function prepareAnalyticsSql(raw: unknown, tenantId: GuardedSqlOptions["tenantId"], oauthTotalsOnly = false) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     throw apiError("invalid_request", "Expected a JSON object with sql");
   }
@@ -55,7 +56,8 @@ function parseSqlInput(raw: unknown): SqlQueryInput {
     }
     limit = obj.limit;
   }
-  return { sql: obj.sql, limit };
+  const guarded = guardAndRewriteSql(obj.sql, { tenantId, defaultLimit: limit, maxLimit: limit, oauthTotalsOnly });
+  return { sql: obj.sql, guarded };
 }
 
 function attachConsoleUrls(rows: Array<Record<string, unknown>>, origin: string): Array<Record<string, unknown>> {
@@ -97,20 +99,22 @@ export function boundSqlReply(res: SqlQueryResponse, maxBytes = SQL_HTTP_MAX_BYT
   return prefix(lo);
 }
 
+export function executeGuardedSql(env: BasinSqlEnv, { sql }: GuardedSqlResult) {
+  return executeBasinSql(env, sql).catch(error => {
+    // Warehouse diagnostics can contain physical schema details or values from failed casts.
+    if (error?.code === "sql_query_rejected") throw apiError("sql_query_rejected", "Basin SQL rejected the query");
+    throw error;
+  });
+}
+
 export async function executeAnalyticsSql(
   env: SqlQueryEnv,
   tenantId: string,
   raw: unknown,
   opts: { publicOrigin?: string; oauthTotalsOnly?: boolean; maxBytes?: number } = {},
 ): Promise<SqlQueryResponse> {
-  const { sql, limit } = parseSqlInput(raw);
   const oauthTotalsOnly = opts.oauthTotalsOnly === true;
-  const guarded = guardAndRewriteSql(sql, {
-    tenantId,
-    defaultLimit: limit,
-    maxLimit: limit,
-    oauthTotalsOnly,
-  });
+  const { sql, guarded } = prepareAnalyticsSql(raw, tenantId, oauthTotalsOnly);
 
   const scope = {
     tenantId,
@@ -149,11 +153,7 @@ export async function executeAnalyticsSql(
   }
 
   const [basin, delivery, iceberg] = await Promise.all([
-    executeBasinSql(env, guarded.sql).catch(error => {
-      // Warehouse diagnostics can contain physical schema details or values from failed casts.
-      if (error?.code === "sql_query_rejected") throw apiError("sql_query_rejected", "Basin SQL rejected the query");
-      throw error;
-    }),
+    executeGuardedSql(env, guarded),
     readTenantObsDelivery(env, tenantId),
     readIcebergCoverage(env, tenantId, guarded.referencedTables),
   ]);

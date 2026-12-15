@@ -579,7 +579,7 @@ test("E2E Worker -> SQL tenant isolation, v7 event coverage, byte/row caps, and 
     // Duplicate delivery and a second tenant with identical run and agent IDs
     // cannot inflate spend or change the resolved user. A legacy run survives.
     const snapshot = { ...identity, event: "run_indexed", goal_hits: "[]", cost_usd: 0.25 };
-    standin.ingestRuns([snapshot, snapshot, { ...snapshot, ...foreign }]);
+    standin.ingestRuns([snapshot, snapshot, { ...snapshot, ...foreign, goal_hits: '["paid"]' }]);
     const runs = await req("POST", "/v2/analytics/sql", {
       sql: "SELECT actor, user_id, goal_hits, cost_usd FROM runs ORDER BY ts",
     });
@@ -591,6 +591,37 @@ test("E2E Worker -> SQL tenant isolation, v7 event coverage, byte/row caps, and 
     assert.equal(runs.json.rows[0].goal_hits, "[]");
     assert.equal(runs.json.rows[0].cost_usd, 0.25);
     assert.equal(runs.json.rows[1].user_id, null);
+
+    // The operator route can see both tenants, but snapshots still belong to one tenant
+    // even for identical agent/run IDs. Neither internal events nor retries add spend.
+    standin.ingestRuns([
+      { ...foreign, event: "run_failed", cost_usd: 7 },
+      { ...foreign, event: "credential_injection", cost_usd: 100 },
+    ]);
+    const opsSql = async (sql: string, tenantId?: string) => {
+      const response = await fetch(origin + "/v2/admin/ops/sql-query", {
+        method: "POST",
+        headers: { "X-Admin-Key": adminSecret, "X-Ops-Viewer": "analyst", "Content-Type": "application/json" },
+        body: JSON.stringify({ reason: "Investigate spend", sql, tenantId }),
+      });
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get("cache-control"), "no-store");
+      return (await response.json() as { rows: Record<string, unknown>[] }).rows;
+    };
+    const byCost = "SELECT tenant_id, user_id, goal_hits, cost_usd FROM runs ORDER BY cost_usd";
+    assert.equal((await req("POST", "/v2/admin/ops/sql-query", { reason: "Triage", sql: byCost })).status, 401);
+    const all = await opsSql(byCost);
+    assert.deepEqual(all, [
+      { tenant_id: tenantA.tenantId, user_id: "usr_alice", goal_hits: "[]", cost_usd: 0.25 },
+      { tenant_id: tenantA.tenantId, user_id: null, goal_hits: null, cost_usd: 0.75 },
+      { tenant_id: tenantB.tenantId, user_id: "zzz", goal_hits: '["paid"]', cost_usd: 7 },
+      { tenant_id: tenantB.tenantId, user_id: null, goal_hits: null, cost_usd: 99 },
+    ]);
+    assert.deepEqual(await opsSql(byCost, tenantB.tenantId), all.slice(2));
+    for (const [table, event] of [["admission_events", "admission_event"], ["outcomes", "goal_hit"], ["events", "customer_event"]]) {
+      assert.deepEqual(await opsSql(`SELECT event, COUNT(*) AS n FROM ${table} GROUP BY event`), [{ event, n: 2 }]);
+    }
+    assert.deepEqual(await opsSql("SELECT event FROM runs WHERE event = 'credential_injection'"), []);
 
     // 5. MCP client: verify query_sql works, byte cap (40 KB) sets cut=true, and all 4 tools carry Ask 7 coverage + scope.
     const { rpc, call } = createMcpClient({

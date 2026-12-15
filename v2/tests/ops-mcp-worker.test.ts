@@ -84,13 +84,14 @@ test("ops MCP runs in workerd behind the ingress over the OPS_MCP service bindin
               "stub.js": {
                 type: "esm",
                 contents: `export default {
-                  fetch(request, env) {
+                  async fetch(request, env) {
                     const url = new URL(request.url);
                     return Response.json({
                       method: request.method,
                       path: url.pathname + url.search,
                       viewer: request.headers.get("x-ops-viewer"),
                       authorized: request.headers.get("x-admin-key") === env.ADMIN_SECRET,
+                      body: url.pathname === "/v2/admin/ops/sql-query" ? await request.json() : undefined,
                     });
                   }
                 };`,
@@ -131,7 +132,7 @@ test("ops MCP runs in workerd behind the ingress over the OPS_MCP service bindin
   });
   assert.equal(initialized.result.serverInfo?.name, "camelrun-ops");
   const listed = await rpc("tools/list");
-  assert.equal(listed.result.tools?.length, 29);
+  assert.equal(listed.result.tools?.length, 30);
   assert.ok(listed.result.tools?.some((tool) => tool.name === "suspend_account"));
   for (const [name, path] of [["runs_search", "runs-search"], ["failed_tool_calls", "failed-tool-calls"], ["issues_search", "issues-search"]]) {
     assert.ok(listed.result.tools?.some(tool => tool.name === name));
@@ -141,6 +142,21 @@ test("ops MCP runs in workerd behind the ingress over the OPS_MCP service bindin
       method: "GET", path: `/v2/admin/ops/${path}?reason=Check+deploy+%26+queue`, viewer: "workerd-operator", authorized: true,
     });
   }
+  const runs = await rpc("tools/call", { name: "runs_search", arguments: {
+    reason: "Check goal", userId: "customer/1", actor: "chat:42", goal: "paid", goalHit: true,
+  } });
+  assert.equal(runs.result.isError ?? false, false);
+  assert.deepEqual(runs.result.structuredContent, {
+    method: "GET", path: "/v2/admin/ops/runs-search?reason=Check+goal&userId=customer%2F1&actor=chat%3A42&goal=paid&goalHit=true",
+    viewer: "workerd-operator", authorized: true,
+  });
+  assert.ok(listed.result.tools?.some(tool => tool.name === "sql_query"));
+  const args = { reason: "Check spend", sql: "SELECT SUM(cost_usd) FROM runs", tenantId: "tnt_fixture", limit: 1 };
+  const query = await rpc("tools/call", { name: "sql_query", arguments: args });
+  assert.equal(query.result.isError ?? false, false);
+  assert.deepEqual(query.result.structuredContent, {
+    method: "POST", path: "/v2/admin/ops/sql-query", body: args, viewer: "workerd-operator", authorized: true,
+  });
   // Both suspension actions forward the admin key and the operator identity as an explicit POST.
   for (const [name, path] of [["suspend_account", "/v2/admin/ops/account/suspend"], ["unsuspend_account", "/v2/admin/ops/account/unsuspend"]]) {
     const action = await rpc("tools/call", { name, arguments: { tenantId: "tnt_fixture", reason: "Reviewed" } });

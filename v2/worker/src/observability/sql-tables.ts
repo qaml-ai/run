@@ -23,11 +23,15 @@ function table(logicalName: LogicalSqlTableName, columns: string, event?: string
   };
 }
 
+// Missing or malformed tenant IDs must never opt a caller into cross-tenant reads.
+export const ALL_TENANTS = Symbol("ops");
+
 // The physical runs stream also carries internal telemetry (including credential and billing events).
 // Use the same leaf for user queries and server-side coverage.
-export function tenantLeaf(spec: SqlTableSpec, columns: readonly string[], tenantId: string) {
-  if (!tenantId || /[\\\0]/.test(tenantId)) throw apiError("sql_query_rejected", "Invalid tenant");
-  const tenant = "tenant_id = '" + tenantId.replaceAll("'", "''") + "'";
+export function tenantLeaf(spec: SqlTableSpec, columns: readonly string[], tenantId: string | typeof ALL_TENANTS) {
+  const all = tenantId === ALL_TENANTS;
+  if (!all && (!tenantId || /[\\\0]/.test(tenantId))) throw apiError("sql_query_rejected", "Invalid tenant");
+  const tenant = all ? "TRUE" : "tenant_id = '" + tenantId.replaceAll("'", "''") + "'";
   const filter = spec.logicalName === "runs" ? " AND event IN ('run_completed', 'run_failed', 'run_cancelled')"
     : spec.event ? ` AND event = '${spec.event}'` : "";
   const leaf = (cols: readonly string[]) =>
@@ -38,11 +42,13 @@ export function tenantLeaf(spec: SqlTableSpec, columns: readonly string[], tenan
   // AgentDO emits terminal metrics. TenantDO emits the resolved identity and
   // goals separately. Keep older terminals and never multiply spend on retry.
   const terminal = leaf(columns.filter(c => !indexed(c)));
-  const snapshots = `(SELECT agent_id, run_id, user_id, goal_hits FROM ${spec.physicalName} WHERE ${tenant} AND event = 'run_indexed')`;
+  // Agent and run IDs can coincide across accounts. Scope both deduplication and the join.
+  const keys = all ? "tenant_id, agent_id, run_id" : "agent_id, run_id";
+  const snapshots = `(SELECT ${keys}, user_id, goal_hits FROM ${spec.physicalName} WHERE ${tenant} AND event = 'run_indexed')`;
   return `(SELECT ${columns.map(c => (indexed(c) ? "i." : "r.") + c).join(", ")} FROM ${terminal} AS r
-    LEFT JOIN (SELECT agent_id, run_id, MAX(user_id) AS user_id, MAX(goal_hits) AS goal_hits
-               FROM ${snapshots} AS snapshots GROUP BY agent_id, run_id) AS i
-    ON r.agent_id = i.agent_id AND r.run_id = i.run_id)`;
+    LEFT JOIN (SELECT ${keys}, MAX(user_id) AS user_id, MAX(goal_hits) AS goal_hits
+               FROM ${snapshots} AS snapshots GROUP BY ${keys}) AS i
+    ON ${all ? "r.tenant_id = i.tenant_id AND " : ""}r.agent_id = i.agent_id AND r.run_id = i.run_id)`;
 }
 
 const eventFields = "schema_version,ts,event,tenant_id,agent_id,run_id,status,actor,user_id";
