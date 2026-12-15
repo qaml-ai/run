@@ -12,6 +12,7 @@ import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
 import { CamelRun, defineTool } from "../sdk/src/index.ts";
+import { calculateAgentTimeCostUsd } from "../worker/src/pi/models.ts";
 
 const ADMIN_SECRET = "test-admin-secret-evals-api";
 const VAULT_SECRET = "test-vault-secret-32-bytes-minimum!!";
@@ -490,8 +491,23 @@ describe("/v2/evals: eval sets, A/B runs, comparisons", () => {
     assert.equal(plain.replay, undefined);
     assert.equal(view.summary[0].n, 2);
     assert.equal(view.summary[0].runErrors, 3);
-    assert.equal(view.spend.agentUsd, 0.03);
-    assert.equal(view.spend.judgeUsd, 0.03);
+    // Both swarms meter agent time. The stateless replay only pays for its continuation.
+    const { swarms } = (await api("GET", "/v2/swarms")).body;
+    const judge = swarms.find((s: Json) => s.idempotencyKey === `eval:${view.id}:judges:0`);
+    assert.ok(judge);
+    async function swarmCost(id: string, modelUsd: number) {
+      const { usage } = (await api("GET", `/v2/swarms/${id}`)).body;
+      return Number((modelUsd + calculateAgentTimeCostUsd(usage.agentMs)).toFixed(8));
+    }
+    assert.equal(replay.metrics.costUsd, 0.01);
+    assert.equal(plain.metrics.costUsd, await swarmCost(view.variants[0].swarmId, 0.02));
+    assert.equal(replay.graders[1].costUsd, await swarmCost(judge.id, 0.03));
+    const round6 = (usd: number) => Math.round(usd * 1e6) / 1e6;
+    const agentUsd = replay.metrics.costUsd + plain.metrics.costUsd;
+    const judgeUsd = replay.graders[1].costUsd;
+    assert.equal(view.spend.agentUsd, round6(agentUsd));
+    assert.equal(view.spend.judgeUsd, round6(judgeUsd));
+    assert.equal(view.spend.totalUsd, round6(agentUsd + judgeUsd));
 
     const capped = await api("PUT", "/v2/evals/sets/recorded-budget", {
       cases: [{ id: "recording", input, source, graders: [{ type: "contains", value: "refund" }] }],
