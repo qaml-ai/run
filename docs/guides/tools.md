@@ -244,7 +244,10 @@ its parent's opt-out. `builtins: ["history"]` is accepted and changes nothing, a
 
 - `history_search` (`{ query, limit?, role?, run_id?, after?, before? }`): full-text search (words, stemmed, or
   `"quoted phrases"`), best matches first, each with a snippet, its position (the history `seq`), run id, role and
-  date. The run making the call is left out.
+  date. The run making the call is left out. The tool returns JSON text with `query` and `hits`. With no matches,
+  `hits` is an empty array. Searches including this agent report index `coverage` (`scannedThrough` and `newest`).
+  Searches including stores report `storeIds`, `searchedAgents` and `skippedAgents`. With `scope: "all"`, each
+  hit has a `source` of `self` or `store`.
 - `history_read` (`{ position | run_id, before?, limit?, max_chars_per_message? }`): the messages around a position,
   or a run from its start, verbatim. A message longer than `max_chars_per_message` (default 4,000) is cut and says so.
 - `history_list` (`{ limit?, before_position? }`): runs and compactions, newest first, with positions, dates and

@@ -116,7 +116,7 @@ export const HISTORY_TOOLS = {
   history_search: {
     description:
       "Full-text search over this agent's complete conversation history, including turns removed from context by " +
-      "compaction. Every turn is kept verbatim. Returns the best-matching messages, best first, with a snippet, " +
+      "compaction. Every turn is kept verbatim. Returns JSON with a hits array (empty if none), best first, with a snippet, " +
       "their position, run id, role and date. Use history_read on a position to see the turns around it. Matching " +
       "is by words (stemmed: 'moved' finds 'moving'); put a phrase in double quotes.",
     parameters: {
@@ -307,14 +307,22 @@ export async function historySearch(
   read: HistoryDocReader,
   coverage: HistoryCoverage,
 ): Promise<string> {
-  const query = typeof args.query === "string" ? args.query : "";
   const { hits } = await historySearchStructured(sql, args, read, coverage);
-  const head = coverageNote(coverage);
-  if (hits.length === 0) return `${head}No messages match ${JSON.stringify(query)}.`;
-  const lines = hits.map(
-    (h, i) => `${i + 1}. position ${h.position} · ${h.role} · ${isoDate(h.createdAt)} · run ${h.runId ?? "none"}\n   ${h.snippet}`,
-  );
-  return `${head}${hits.length} result${hits.length === 1 ? "" : "s"} for ${JSON.stringify(query)}, best first:\n${lines.join("\n")}`;
+  return formatHistorySearch(args.query, hits, coverage);
+}
+
+export function formatHistorySearch(
+  query: unknown,
+  hits: HistorySearchHit[],
+  coverage?: HistoryCoverage,
+  stores?: { storeIds: string[]; searchedAgents: number; skippedAgents: number },
+): string {
+  return JSON.stringify({
+    query,
+    hits,
+    coverage: coverage && { scannedThrough: coverage.scannedThrough, newest: coverage.newest },
+    ...stores,
+  });
 }
 
 export async function historyRead(
