@@ -47,6 +47,7 @@ const GRADER_FIELDS: Record<GraderType, readonly string[]> = {
   regex: ["pattern", "flags"],
   json_match: ["path", "equals"],
   output_schema: ["schema"],
+  tool_call: ["name", "status"],
   code: ["command", "timeoutSeconds", "env", "cwd"],
   llm: ["rubric", "judge", "passThreshold"],
 };
@@ -161,6 +162,10 @@ function validateGrader(g: Record<string, unknown>, field: string, type: GraderT
     }
     case "output_schema":
       object(g.schema, `${field}.schema`);
+      break;
+    case "tool_call":
+      if (!isNonEmptyString(g.name)) invalid(`${field}.name`, "must be a non-empty tool name");
+      if (g.status !== "ok" && g.status !== "failed" && g.status !== "absent") invalid(`${field}.status`, "must be ok, failed or absent");
       break;
     case "code":
       validateCode(g, field);
@@ -300,6 +305,7 @@ export function codeVerifySpec(graders: GraderSpec[]): RunVerifySpec | null {
 export interface TrialAnswer {
   text: string;
   output: unknown;
+  calls?: { name: string; ok: boolean; turn?: number }[];
   verification?: RunVerification | null;
 }
 
@@ -422,6 +428,14 @@ export function gradeDeterministic(
         const explanation = grade.errors.join("; ");
         return grade.status === "invalid" ? result(g, "fail", explanation) : graderError(g, explanation);
       }
+      case "tool_call": {
+        if (!answer.calls) return graderError(g, "tool_call requires a recorded trial");
+        const calls = answer.calls.filter(call => call.name === g.name);
+        const pass = g.status === "absent" ? !calls.length : calls.some(call => call.ok === (g.status === "ok"));
+        const grade = checked(g, pass, `Expected ${g.name} (${g.status}) in replay`);
+        if (!pass && calls[0]?.turn) grade.turn = calls[0].turn;
+        return grade;
+      }
       case "code": {
         const verification = answer.verification;
         if (!verification) return graderError(g, "no verification result");
@@ -441,8 +455,8 @@ export const JUDGE_INSTRUCTIONS = `${OUTCOME_GRADER_SYSTEM_PROMPT}
 
 Also include "score": <number from 0 to 1> in the same JSON object, reflecting how fully the work meets the rubric.`;
 
-export function judgePrompt(g: LlmGrader, casePrompt: string, answer: string): string {
-  return outcomeGraderPrompt({ description: casePrompt, rubric: g.rubric }, 1, "", answer.slice(0, EVAL_JUDGE_MAX_ANSWER_CHARS));
+export function judgePrompt(g: LlmGrader, casePrompt: string, answer: string, work = ""): string {
+  return outcomeGraderPrompt({ description: casePrompt, rubric: g.rubric }, 1, work, answer.slice(0, EVAL_JUDGE_MAX_ANSWER_CHARS));
 }
 
 export function judgeResult(g: LlmGrader & { id: string }, judgeText: string, costUsd: number): GraderResult {

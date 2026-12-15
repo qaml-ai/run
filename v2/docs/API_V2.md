@@ -598,6 +598,8 @@ A tenant API key needs `agent:read`. SQL reads R2 Iceberg through Basin SQL and 
 by the authenticated tenant. The response includes `columns`, `rows`, `countName: "rows"`, `count`,
 `scope` with the submitted SQL, `limit`, `cut`, `truncated` and `coverage`. The default is 100 rows, with
 a maximum of 1,000 rows and 256 KiB per HTTP reply (40,000 bytes over MCP).
+With a join, `SELECT *` uses the source name or alias in every column name and row key, such as
+`runs.status` or `r.status` for `runs AS r`. Single-table results keep their original names.
 
 Use `runs` for terminal events, `calls` for attempts and `errors` for failures. `admission_events`,
 `outcomes` and `events` select admission records, goal hits and customer events from the same stream as `runs`.
@@ -1367,7 +1369,8 @@ with `model_error` and is never executed. Stateless runs fail on the first empty
     parallel tool calls belongs to one turn. Without a turn the sheet opens at the latest decision.
     In eval results (`eval_run_get`), `source.turn` is the start. A recorded trial's `replay.lastTurn`
     is the last turn attempted, and `replay.divergence.turn` identifies a mismatch. Both are absolute
-    turn numbers in the source run. Suggestion evidence URLs can point directly at a failed tool.
+    turn numbers in the source run. When a tool call fails a `tool_call` check, the grader result's
+    `turn` points to the offending call. Suggestion evidence URLs can point directly at a failed tool.
   - Add `?include=children` with a tenant key (`agent:read`) for `children: [{ agentId, agentKey, runId, status, costUsd }]`
     and `treeCostUsd`. TypeScript accepts `agent.getRun(runId, { include: "children" })`. Each run started by
     `delegate`, `spawn_agent` or a follow-up `send_message` appears under its launching run. A wait or steer adds
@@ -1560,11 +1563,11 @@ require `agent:run`.
 | `POST /v2/improvements/:id/test` | Start an eval at `revision` with `evalSet`, `budget.maxSpendUsd` and optional `version`, `trials`, `others` (202). |
 | `POST /v2/improvements/:id/apply` | Write only the tested patch with `revision` and `evalRunId`. Drift returns 409. |
 | `POST /v2/evals/suggestions` | Generate [drafts from recent runs](EVALS.md#suggested-evals-from-traffic) for `agent` or `definitionSlug` with optional `goal`. All suggestion writes require both read and run scopes. |
-| `GET /v2/evals/suggestions` | List drafts. Optional `agent`, `definitionSlug` or `cursor`. |
-| `GET /v2/evals/suggestions/:id` | Inspect evidence, case and revision. |
-| `PUT /v2/evals/suggestions/:id` | Save an edited `case` at `revision`. |
+| `GET /v2/evals/suggestions` | List drafts with replay and grader `summary`, `defaultSlug` and `revision`. Optional `agent`, `definitionSlug` or `cursor`. |
+| `GET /v2/evals/suggestions/:id` | Inspect summary, defaultSlug, evidence, case and revision. |
+| `PUT /v2/evals/suggestions/:id` | Save an edited `case` at `revision`, including changes to `source.turn` or `graders`. |
 | `POST /v2/evals/suggestions/:id/dismiss` | Dismiss at `revision`. |
-| `POST /v2/evals/suggestions/:id/accept` | Append at `revision` to `slug` with `expectedVersion` (0 creates). A stale review returns 409. |
+| `POST /v2/evals/suggestions/:id/accept` | Send `{revision}` to append to the source agent’s default set. Optional `slug` selects another set and `expectedVersion` pins the version (0 requires a new set). A stale review returns 409. |
 | `PUT /v2/evals/sets/:slug` | Store cases and optional grader defaults. Returns the set (`201` on create, `200` on update). Identical content keeps the version. |
 | `GET /v2/evals/sets` | List current set summaries. |
 | `GET /v2/evals/sets/:slug?version=N` | Read a set. Omit `version` for the latest. |

@@ -18,6 +18,7 @@ import {
   type UsageDayTotals, type UsageLine, type UsageSummary,
 } from "@/lib/usage";
 import { cn } from "@/lib/utils";
+import { AnalyticsSql } from "./analytics-sql";
 
 /** Four short choices, so a segmented toggle rather than a menu. Days are UTC days, as the chart caption says. */
 export const RANGES = [
@@ -232,6 +233,7 @@ export function UsagePage() {
         </>
       )}
       <Limits days={days} />
+      <AnalyticsSql />
     </>
   );
 }

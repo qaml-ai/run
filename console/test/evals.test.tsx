@@ -7,14 +7,20 @@ import { json } from "./agent-fixtures";
 
 const api = "/console/v2/evals/suggestions";
 const prompt = "Was the order refunded?";
-const summary = { id: "sg_1", direction: "prevent", sampleSize: 2, reason: "Lookup failed", exampleRunId: "run_1" };
+const summary = {
+  id: "sg_1", direction: "prevent", sampleSize: 2, reason: "Lookup failed", exampleRunId: "run_1", revision: 2,
+  summary: "Replay agt_1 / run_1 / turn 1 · lookup (failed), not_contains", defaultSlug: "suggested-agt_1",
+};
 const source = { agentId: "agt_1", runId: "run_1", turn: 1 };
 const evidence = [
   { ...source, url: "/console/agents/agt_1/runs?run=run_1&turn=1", responses: 2, outputTokens: 127 },
   { agentId: "agt_2", runId: "run_2", turn: 3, url: "https://example.org/console/agents/agt_2/runs?run=run_2", responses: 4, outputTokens: 98 },
 ];
 const coverage = { since: 1, until: 2, scanned: 5, analyzed: 4, issues: "unavailable", truncated: true };
-const proposal = { id: "case_1", input: { prompt }, graders: [{ type: "not_contains", value: "Refunded" }], source };
+const proposal = {
+  id: "case_1", input: { prompt }, source,
+  graders: [{ type: "tool_call", name: "lookup", status: "failed" }, { type: "not_contains", value: "Refunded" }],
+};
 
 afterEach(() => {
   cleanup();
@@ -27,7 +33,7 @@ function serve(target: { agent?: string; definitionSlug?: string }, stale = fals
   const writes: unknown[] = [];
   const list = api + "?" + new URLSearchParams(target);
   const item = api + "/" + summary.id;
-  const draft = { ...summary, target, case: proposal, revision: 2, state: "draft", coverage, evidence: examples };
+  const draft = { ...summary, target, case: proposal, state: "draft", coverage, evidence: examples };
   vi.stubGlobal("fetch", vi.fn(async (path: string, init: RequestInit) => {
     if (init.method === "GET") {
       if (path === list) return json({ suggestions: available ? [{ ...summary, target }] : [] });
@@ -46,13 +52,40 @@ function serve(target: { agent?: string; definitionSlug?: string }, stale = fals
       if (path === item) return json({ ...draft, revision: 3, case: body.case });
       if (stale) return new Response(JSON.stringify({ error: "Stale version" }), { status: 409 });
       available = false;
-      if (path === item + "/accept") return json({ accepted: { slug: body.slug, version: 6 } });
+      if (path === item + "/accept") return json({ accepted: { slug: body.slug ?? summary.defaultSlug, version: 6 } });
       if (path === item + "/dismiss") return json({ state: "dismissed" });
     }
     throw new Error(`Unexpected ${init.method} ${path}`);
   }));
   return writes;
 }
+
+it("shows the replay and grader and accepts from the inbox with only the displayed revision", async () => {
+  const writes = serve({ agent: "agt_1" });
+  render(<SuggestedEvals agent="agt_1" />);
+  await screen.findByText("No drafts to review");
+  fireEvent.click(screen.getByText("Suggest evals"));
+  await screen.findByText(`Prevent · ${summary.summary}`);
+  fireEvent.click(screen.getByRole("button", { name: "Accept Lookup failed" }));
+  await screen.findByText(`Added the case to ${summary.defaultSlug} v6.`);
+  expect(fetch).not.toHaveBeenCalledWith(api + "/sg_1", expect.anything());
+  expect(fetch).not.toHaveBeenCalledWith("/console/v2/evals/sets", expect.anything());
+  expect(writes.at(-1)).toEqual(["POST", api + "/sg_1/accept", { revision: 2 }]);
+});
+
+it("opens the turn and grader editor and keeps the default destination optional", async () => {
+  const writes = serve({ agent: "agt_1" });
+  render(<SuggestedEvals agent="agt_1" />);
+  await screen.findByText("No drafts to review");
+  fireEvent.click(screen.getByText("Suggest evals"));
+  fireEvent.click(await screen.findByRole("button", { name: "Edit Lookup failed" }));
+  await screen.findByText(summary.summary);
+  await screen.findByLabelText("Start at");
+  expect(JSON.parse((screen.getByLabelText("Graders (JSON)") as HTMLTextAreaElement).value).graders).toEqual(proposal.graders);
+  fireEvent.click(screen.getByText("Accept case"));
+  await screen.findByText(`Added the case to ${summary.defaultSlug} v6.`);
+  expect(writes.at(-1)).toEqual(["POST", api + "/sg_1/accept", { revision: 2 }]);
+});
 
 it("only scans on request and accepts the saved edit at the reviewed draft and set versions", async () => {
   expect(routeFor("agents/agt_1/evals").tab).toBe("evals");
@@ -96,6 +129,7 @@ it("lets reviewers save a later turn of the source run before accepting", async 
   await userEvent.click(await screen.findByRole("option", { name: /Turn 2 · after lookup/ }));
   expect(screen.getByRole("link", { name: /run_1.*Replay from turn 2/ }).getAttribute("href")).toBe("/console/agents/agt_1/runs?run=run_1&turn=2");
   expect(screen.getByRole("link", { name: /run_2.*Turn 3/ }).getAttribute("href")).toBe(evidence[1].url + "&turn=3");
+  expect(screen.getByText(/Only calls from turn 2 onward count/)).toBeTruthy();
   expect(screen.queryByText("Accept case")).toBeNull();
   fireEvent.click(screen.getByText("Save draft"));
   await screen.findByText("Draft saved.");
@@ -130,6 +164,8 @@ it("starts variants on the reviewed set version and separates diverged trials fr
       { caseId: "case_1", variant: "new", trial: 1, source, status: "diverged", graders: [],
         replay: { calls: ["search"], divergence: { turn: 2, expected: ["lookup"], actual: ["search"] } } },
       { caseId: "bad_answer", variant: "new", trial: 1, source, status: "fail", graders: [], replay: { calls: ["lookup"], lastTurn: 3 } },
+      { caseId: "forbidden", variant: "new", trial: 1, source, status: "fail", replay: { calls: ["read", "lookup"], lastTurn: 3 },
+        graders: [{ id: "no_lookup", type: "tool_call", status: "fail", required: true, turn: 2 }] },
       { caseId: "missing", variant: "new", trial: 1, source, status: "run_error", graders: [], error: { message: "Source unavailable" } },
     ] });
     throw new Error(`Unexpected ${init.method} ${path}`);
@@ -145,7 +181,8 @@ it("starts variants on the reviewed set version and separates diverged trials fr
   fireEvent.click(screen.getByText("Start eval"));
   await screen.findByText(/Turn 2 had no match.*lookup.*search/);
   expect(screen.getAllByRole("link", { name: "run_1" }).map(link => link.getAttribute("href"))).toEqual([
-    "/console/agents/agt_1/runs?run=run_1&turn=2", "/console/agents/agt_1/runs?run=run_1&turn=3", evidence[0].url,
+    "/console/agents/agt_1/runs?run=run_1&turn=2", "/console/agents/agt_1/runs?run=run_1&turn=3",
+    "/console/agents/agt_1/runs?run=run_1&turn=2", evidence[0].url,
   ]);
   expect(screen.getByText(/0 passed · 0 failed · 1 diverged · 1 error/)).toBeTruthy();
   expect(screen.getByText("Source unavailable")).toBeTruthy();
@@ -240,7 +277,7 @@ it("requires explicit generation, testing and confirmed apply of the reviewed re
       if (path === api + "?agent=agt_1") return json({ suggestions: [] });
       if (path === changes + "?agent=agt_1") return json({ improvements: writes.length ? [draft, other] : [] });
       if (path === item) return json(writes.length < 3 ? draft : { ...draft, revision: 3, evalRunId: "evr_1", result });
-      if (path === api + "/sg_1") return json({ case: proposal });
+      if (path === api + "/sg_1") return json({ summary: summary.summary, case: proposal });
       if (path === "/console/v2/evals/sets") return json({ sets: [{ slug: "refunds", version: 5, caseCount: 2 }] });
     } else {
       const body = JSON.parse(String(init.body));
@@ -265,6 +302,7 @@ it("requires explicit generation, testing and confirmed apply of the reviewed re
   expect((await screen.findByRole("link", { name: "Run run_1" })).getAttribute("href")).toBe(evidence[0].url);
   expect(screen.getByText(/Accepted in refunds v5/)).toBeTruthy();
   fireEvent.click(screen.getByText(/Suggested eval · sg_1/));
+  await screen.findByText(summary.summary);
   await screen.findByText(/Was the order refunded/);
   expect(screen.queryByText("Apply")).toBeNull();
   const patch = { instructions: "Explain a failed order lookup." };

@@ -25,7 +25,8 @@ export function ReplayTurnPicker({ points, value, onChange, disabled }: {
 export const callNames = (calls: string[]) => calls.join(" → ") || "No calls";
 
 export function failedTurn(trial: CaseResult) {
-  return trial.replay?.divergence?.turn ?? (trial.status !== "pass" && trial.status !== "completed" ? trial.replay?.lastTurn : undefined);
+  if (trial.status === "pass" || trial.status === "completed") return;
+  return trial.replay?.divergence?.turn ?? trial.graders.find(g => g.required && g.status === "fail" && g.turn)?.turn ?? trial.replay?.lastTurn;
 }
 
 export function TrialDetails({ trial }: { trial: CaseResult }) {

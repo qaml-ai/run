@@ -1,7 +1,8 @@
 # Analytics SQL
 
-Use Hosted MCP `query_sql` or `POST /v2/analytics/sql` to read your tenant's R2 Iceberg data.
-Both accept the same JSON object. A tenant API key needs `agent:read`. OAuth limits spend reads to
+Open **Usage → Analytics SQL** in the console to read your tenant's R2 Iceberg data.
+Hosted MCP `query_sql` and `POST /v2/analytics/sql` accept the same JSON object.
+A tenant API key needs `agent:read`. OAuth limits spend reads to
 account totals. Prefer `query_runs` for live run metadata and `query_issues` for the grouped inbox.
 
 ## Count failures
@@ -26,6 +27,30 @@ FROM errors
 GROUP BY 1, 2, 3, 4
 ORDER BY error_count DESC
 ```
+
+## Join runs and calls
+
+This returns one row per matching call. A run with no calls has one row with null call fields.
+
+```sql
+SELECT *
+FROM runs
+LEFT JOIN calls ON runs.agent_id = calls.agent_id AND runs.run_id = calls.run_id
+ORDER BY runs.ts DESC
+LIMIT 10
+```
+
+With a join, `*` prefixes every permitted column with its source, even if the name is unique.
+The names in `columns` are literal keys in each row, such as `row["runs.status"]`,
+`row["runs.run_id"]` and `row["calls.run_id"]`. With `runs AS r` and `calls AS c`, the prefixes
+are `r.` and `c.`. This also applies to `r.*` and `c.*` in a join. A single source keeps its
+original column names.
+
+Use `JOIN … ON` or `LEFT JOIN … ON` to combine sources. If `run_id` is ambiguous, write
+`runs.run_id` or `calls.run_id` (use the alias if you gave the table one). To select both
+explicitly, give them distinct names with `AS`, such as `runs.run_id AS terminal_id` and
+`calls.run_id AS call_run_id`. Use this approach inside a subquery when you need to refer
+to those columns by name in the outer query.
 
 ## Tables and columns
 
@@ -61,13 +86,13 @@ JSON strings in `goal_hits` and `event_properties` may be clipped. See [long-ter
 - The parser accepts `DISTINCT`, non-recursive `WITH`, inner and left joins with `ON`, `WHERE`,
   `GROUP BY`, `HAVING`, `ORDER BY`, and scalar, `IN` and `EXISTS` subqueries. Use one-based result
   positions in `GROUP BY` and `ORDER BY`. Name expressions with `AS` and qualify ambiguous columns.
-  Projection wildcards expand to permitted columns.
 - Aggregates include `COUNT`, `SUM`, `AVG`, `MIN`, `MAX` and `APPROX_DISTINCT`. Scalar expressions
   include `CASE WHEN`, `CAST`, `COALESCE`, `NULLIF`, `LOWER`, `UPPER`, `SUBSTR`, `SUBSTRING`,
   `LENGTH`, `TRIM`, `ABS`, `ROUND` and `DATE_TRUNC`.
 - The parser rejects writes, multiple statements, comments, schema-qualified names, system tables,
   table functions, window functions, set operations and unlisted functions. Basin SQL may reject
-  additional syntax. A rejected query returns `400 sql_query_rejected`. A missing, unauthorized or
+  additional syntax. A rejected query returns `400 sql_query_rejected`. Check the message for a fix,
+  such as a list of available columns or the aliases to use. A missing, unauthorized or
   unavailable backend returns `503 analytics_backend_unavailable`. Queries never switch stores.
 
 ## Coverage and spend

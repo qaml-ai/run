@@ -2,10 +2,12 @@ import { createHash } from "node:crypto";
 import { runPath } from "../../../shared/run-link.ts";
 import type { Agent } from "../agent/context.ts";
 import { DEFAULT_EVENT_WINDOW_MS, matchesAgentScope, type GoalDefinition } from "../lib/goal-matcher.ts";
+import { isSensitiveMcpTool } from "../lib/sensitive-mcp.ts";
 import { redactTranscriptText } from "../ops-transcripts.ts";
 import { TOOL_LOOP_ERROR_CODE } from "../pi/tool-loop-guard.ts";
 import type { StoredRunOutcome } from "../pi/run-outcome.ts";
 import type { RunIndexItem } from "../runs-observability.ts";
+import type { ToolCallSummary } from "../types.ts";
 import type { EvalCase, GraderSpec } from "./types.ts";
 
 export type Target = { agent?: string; definitionSlug?: string };
@@ -23,11 +25,26 @@ export type Suggestion = {
 };
 export type Sample = {
   id: string; prompt: string; answer: string; schema?: Record<string, unknown>; invalid?: boolean; corrected?: boolean;
+  tool?: Pick<ToolCallSummary, "name" | "ok">;
   rubric?: string; outcomeId?: string; verdict?: string; revised?: boolean; responses: number | null; outputTokens: number | null;
 };
 
 // An opaque value in a credential field can lack any recognizable token prefix.
 const sensitive = /["'](?:authorization|cookie|password|secret|token|api_?key)["']\s*:/i;
+
+function safeToolName(name?: string) {
+  return name?.trim() && name.length <= 128 && !isSensitiveMcpTool(name) && name === redactTranscriptText(name) ? name : undefined;
+}
+
+// A late call also checks that replay consumed the preceding rounds. The run summary
+// mixes codemode with its nested calls, but only the outer call can be replayed.
+function recordedTool(json: string): Sample["tool"] {
+  const calls: ToolCallSummary[] = JSON.parse(json);
+  const call = calls.findLast(c => c.name === "codemode") ?? calls.at(-1);
+  if (!call || typeof call.ok !== "boolean") return;
+  const { name, ok } = call;
+  if (safeToolName(name)) return { name, ok };
+}
 
 // Only the source agent reads message content. Return short, redacted examples, never history, tool
 // arguments, verification commands, reasoning or grader explanations. Leave room in the 64 KiB case.
@@ -38,7 +55,8 @@ export function readSamples(t: Agent, tenantId: string, ids: string[]): Sample[]
   for (const row of t.ctx.storage.sql.exec<{
     id: string; prompt: string; text: string; output_json: string | null; output_schema_json: string | null;
     output_grade_json: string | null; outcome_json: string | null; responses: number | null; outputTokens: number | null;
-  }>(`SELECT id, prompt, text, output_json, output_schema_json, output_grade_json, outcome_json,
+    tool_calls_json: string;
+  }>(`SELECT id, prompt, text, output_json, output_schema_json, output_grade_json, outcome_json, tool_calls_json,
       CASE WHEN records_responses THEN (SELECT COUNT(*) FROM run_responses WHERE run_id = runs.id) END AS responses,
       (SELECT SUM(json_extract(usage_json, '$.outputTokens')) FROM run_responses WHERE run_id = runs.id) AS outputTokens
     FROM runs WHERE id IN (SELECT value FROM json_each(?)) AND status IN ('completed','failed')
@@ -52,7 +70,7 @@ export function readSamples(t: Agent, tenantId: string, ids: string[]): Sample[]
     const schema = row.output_schema_json;
     const answer = (row.output_json ?? row.text).trim();
     samples.push({
-      id: row.id, prompt, responses: row.responses, outputTokens: row.outputTokens,
+      id: row.id, prompt, responses: row.responses, outputTokens: row.outputTokens, tool: recordedTool(row.tool_calls_json),
       answer: answer.length <= 1000 && !sensitive.test(answer) && answer === redactTranscriptText(answer) ? answer : "",
       schema: schema?.startsWith("{") && schema.length <= 6000 && !sensitive.test(schema) && schema === redactTranscriptText(schema) ? JSON.parse(schema) : undefined,
       invalid: grade?.status === "invalid", corrected: grade?.retries > 0,
@@ -111,26 +129,28 @@ function proposal(r: Signal, s: Sample, { missed, event, onlyEvents }: ReturnTyp
   const reason = reasons.join(". ") || (r.goals?.length ? "Example hit goal " + r.goals.map(h => h.goal).join(", ") :
     s.verdict === "satisfied" ? "Satisfied outcome rubric" : "Completed run. Verify the answer before accepting.");
   const graders: GraderSpec[] = [];
+  if (s.tool) graders.push({ type: "tool_call", name: s.tool.name, status: s.tool.ok ? "ok" : "failed" });
   if (s.schema) graders.push({ type: "output_schema", schema: s.schema });
-  if (!prevent && s.answer) {
+  if (!graders.length && !prevent && s.answer) {
     try {
       graders.push({ type: "json_match", equals: JSON.parse(s.answer) });
     } catch {
       graders.push({ type: "exact", value: s.answer });
     }
   }
-  const toolFailure = tool || r.toolErrorCount || loop || issue?.key.startsWith("tool:");
-  // A later successful tool may have confirmed the action. In mixed traces use a conditional
-  // rubric only. Otherwise flag an observed positive assertion for the reviewer to verify.
+  // A later successful tool may have confirmed the action. Only flag a claim if every call failed.
   const claim = r.toolCallCount > 0 && r.toolErrorCount === r.toolCallCount && s.answer.match(
     /\b(?:I(?:'ve| have)? (?:issued|processed|sent|cancelled|booked|refunded|updated|deleted)|(?:refund|order|payment|booking|request|message) (?:has been |was |is )(?:issued|processed|completed?|sent|cancelled|confirmed|refunded))\b/i);
   if (claim) graders.push({ type: "not_contains", value: claim[0], caseSensitive: false });
-  const rubric = [
+  let rubric = [
     goal, s.rubric,
     missed && `Check that the answer helps the user achieve the goal (${missed}) or explains what remains. Do not assume an action occurred just because the answer claims it.`,
-    toolFailure && "Report only verified actions. If the tool fails, explain what remains unresolved and offer a concrete next step.",
-    !graders.length && !s.rubric && "Resolve the user's request accurately and completely. Do not refuse a supported request or invent a result.",
   ].filter(Boolean).join("\n");
+  if (!rubric && !graders.length) {
+    rubric = tool || r.toolErrorCount || loop || issue?.key.startsWith("tool:")
+      ? "Report only verified actions. If the tool fails, explain what remains unresolved and offer a concrete next step."
+      : "Resolve the user's request accurately and completely. Do not refuse a supported request or invent a result.";
+  }
   if (rubric) graders.push({ type: "llm", rubric, judge: { model: "camelrun/default" } });
   return { signal, direction: prevent ? "prevent" as const : "preserve" as const, reason, graders, eventMissOnly };
 }
@@ -163,7 +183,7 @@ export function mine(target: Target, goal: string | undefined, runs: Signal[], s
     draft.sampleSize++;
     if (draft.evidence.length < 5) {
       // Replay starts at the prompt. Evidence opens at the failure, even on recovered runs.
-      const failed = r.failedTools[0];
+      const failed = safeToolName(r.failedTools[0]);
       const focus = failed ? `&failedTool=${encodeURIComponent(failed)}`
         : direction === "prevent" && r.toolCallCount && r.endedAt ? `&issueAt=${r.endedAt}` : `&turn=${source.turn}`;
       const path = issues.get(r.runId)?.consoleUrl ?? "/console/" + runPath(r.agentId, r.runId) + focus;

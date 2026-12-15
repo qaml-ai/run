@@ -118,6 +118,32 @@ test("guardAndRewriteSql allows safe queries, wraps tenant subqueries, and expan
   assert.equal(scalarSub.probeLimit, 26);
 });
 
+test("SQL errors name the fix using only visible names and no literal values", () => {
+  const join = "FROM runs r JOIN calls c ON r.run_id = c.run_id";
+  for (const [sql, message] of [
+    [`SELECT run_id ${join}`, /run_id.*ambiguous.*r\.run_id or c\.run_id/],
+    [`SELECT * ${join} ORDER BY ts`, /ts.*ambiguous.*r\.ts or c\.ts/],
+    [`SELECT r.run_id, c.run_id ${join}`, /Duplicate.*run_id.*AS/],
+    [`SELECT x.* ${join}`, /Unknown source 'x'.*r, c/],
+    [`SELECT c.status ${join}`, /Unknown column 'c\.status'.*call_id.*ok/],
+    [`WITH x AS (SELECT * ${join}) SELECT x.run_id FROM x`, /x\.run_id.*AS.*inner SELECT/],
+    ["SELECT bad FROM runs", /Unknown column 'bad'.*runs.*status.*goal_hits/],
+    ["SELECT * FROM logs", /Unknown table 'logs'.*runs, calls, errors.*events/],
+    ["SELECT * FROM runs, calls", /JOIN.*ON/],
+    ["SELECT * FROM runs LIMIT 0", /1 to 1000.*LIMIT/],
+    ["SELECT median(ts) FROM runs", /median.*AVG/],
+    ["SELECT * FROM runs WHERE 'a private value' = 'x' 'another private value'", /before the text literal/],
+    ["DELETE FROM runs", /DELETE.*read-only SELECT/],
+  ] as const) {
+    assert.throws(() => guardAndRewriteSql(sql, { tenantId: "ours", oauthTotalsOnly: true }), (err: any) => {
+      assert.equal(err.code, "sql_query_rejected");
+      assert.match(err.message, message);
+      assert.doesNotMatch(err.message, /camelrun\.|cost_|error_summary|extra|private value/);
+      return true;
+    }, sql);
+  }
+});
+
 test("guardAndRewriteSql rejects adversarial injection, comments, multi-statements, DDL, set-ops, introspection, and depth > 4", () => {
   const rejectedQueries = [
     "",
@@ -259,6 +285,7 @@ test("guardAndRewriteSql enforces OAuth read-only spend totals policy", () => {
     "WITH x AS (SELECT cost_usd AS c, run_id FROM runs) SELECT c FROM x",
     "SELECT SUM(cost_usd) FROM (SELECT cost_usd FROM runs) x",
     "SELECT SUM(r.cost_usd) FROM runs AS r JOIN calls AS c ON r.run_id = c.run_id",
+    "SELECT cost_usd FROM runs r JOIN calls c ON r.run_id = c.run_id",
     "SELECT SUM(cost_usd) FROM runs WHERE EXISTS (SELECT 1 FROM calls)",
     'SELECT "COST_USD" AS model FROM "Runs"',
     "SELECT cost_usd + 0 AS total FROM calls",
@@ -305,6 +332,25 @@ test("nested and joined queries bind every physical table to the tenant, includi
   basin.ingestRuns([{ ...own, event: "credential_injection", ts: other.ts }]);
   basin.ingestCalls([own, other].map(row => buildCallRecord({ ...row, call_id: "c", call_kind: "model", cost_status: "pending" })));
   basin.ingestErrors([own, other].map(row => buildErrorRecord({ ...row, call_id: "c", source: "call", source_id: "c" })));
+  const join = "FROM runs r LEFT JOIN calls c ON r.run_id = c.run_id";
+  const expected = [SQL_TABLE_SPECS.runs, SQL_TABLE_SPECS.calls].flatMap((spec, i) =>
+    spec.columns.filter(n => !spec.restricted.includes(n)).map(n => (i ? "c." : "r.") + n));
+  for (const sql of [`SELECT * ${join}`, `SELECT r.*, c.* ${join}`, `WITH x AS (SELECT * ${join}) SELECT * FROM x`]) {
+    const result = await executeAnalyticsSql(env, "ours", { sql }, { oauthTotalsOnly: true });
+    assert.deepEqual(result.columns.map(col => col.name), expected);
+    assert.equal(result.count, 1);
+    assert.deepEqual(Object.keys(result.rows[0]), expected);
+    assert.equal(result.rows[0]["r.tenant_id"], "ours");
+    assert.equal(result.rows[0]["c.tenant_id"], "ours");
+    assert.equal(result.rows[0]["r.event"], "run_completed");
+    assert.equal(result.rows[0]["c.call_id"], "c");
+  }
+  const self = await executeAnalyticsSql(env, "ours", {
+    sql: "WITH t AS (SELECT run_id FROM runs) SELECT * FROM t a LEFT JOIN t b ON a.run_id <> b.run_id",
+  });
+  assert.deepEqual(self.rows, [{ "a.run_id": "same", "b.run_id": null }]);
+  await assert.rejects(executeAnalyticsSql(env, "ours", { sql: "SELECT LOWER(model, 'private') FROM runs" }),
+    { code: "sql_query_rejected", message: /Check the number and types of arguments/ });
   for (const sql of [
     `SELECT "R"."tenant_id" AS tenant_id FROM "RUNS" AS "R" WHERE "R".tenant_id = 'other' OR TRUE`,
     "SELECT r.tenant_id FROM runs r JOIN runs b ON r.run_id = b.run_id",
@@ -631,6 +677,25 @@ test("E2E Worker -> SQL tenant isolation, v7 event coverage, byte/row caps, and 
     const tenantTools = ((await rpc("tools/list", {})).result?.tools ?? []) as Array<{ name: string }>;
     assert.ok(tenantTools.some((t) => t.name === "query_sql"));
     assert.ok(tenantTools.some((t) => t.name === "get_billing"));
+
+    const join = { sql: "SELECT * FROM runs JOIN calls ON runs.run_id = calls.run_id ORDER BY calls.call_id" };
+    const http = await req("POST", "/v2/analytics/sql", join);
+    const mcp = await call("query_sql", join);
+    assert.equal(http.status, 200);
+    assert.equal(mcp.isError, false);
+    assert.deepEqual(mcp.json.columns, http.json.columns);
+    assert.deepEqual(mcp.json.rows, http.json.rows);
+    assert.equal(http.json.count, 3);
+    assert.equal(http.json.rows[0]["runs.status"], "completed");
+    assert.equal(http.json.rows[0]["runs.run_id"], runId);
+    assert.equal(http.json.rows[0]["calls.run_id"], runId);
+    assert.equal(http.json.rows[0]["calls.ok"], true);
+    const ambiguous = { sql: join.sql.replace("*", "run_id") };
+    const badHttp = await req("POST", "/v2/analytics/sql", ambiguous);
+    const badMcp = await call("query_sql", ambiguous);
+    assert.equal(badHttp.status, 400);
+    assert.match(badHttp.json.error.message, /ambiguous.*runs\.run_id or calls\.run_id/);
+    assert.ok(badMcp.isError && badMcp.text.includes(badHttp.json.error.message));
 
     // Seed many large rows in stand-in errors table to verify MCP 40 KB byte truncation.
     const bigSummary = "界".repeat(600);

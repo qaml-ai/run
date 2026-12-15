@@ -89,6 +89,7 @@ issue to inspect it.
 - `query_sql({ sql, limit })` runs a single `SELECT` over terminal `runs`, `calls`, `errors`,
   `admission_events`, `outcomes` (goal hits) and `events` in Iceberg (default 100 rows, maximum 1,000).
   SQL returns the raw `actor` and the linked `user_id` at write time. Check `coverage` for each query.
+  With a join, `SELECT *` returns keys like `runs.status` or `r.status` for `runs AS r`.
   See [Analytics SQL](../../v2/docs/ANALYTICS_SQL.md) for columns and example queries.
 
 For example, use `summarize_runs({ groupBy: "configHash", agent: "support", days: 7 })` to compare revisions,
@@ -170,7 +171,9 @@ tests with the same scope checks (`agent:read`, `agent:run`, and `agent:admin` w
   substitute `definitionSlug` for `agent`. Scans include declared goal hits and misses. Optionally add a
   free-text `goal` as a proposed rubric. Use `list` then `get` with `id` to review
   evidence and untrusted case text. For `edit`, `dismiss` or `accept`, include `id` and `revision`. Edit with a
-  complete `case`. Accept with `slug` and `expectedVersion` (0 creates a set). Reads need `agent:read` and
+  complete `case` to change `source.turn` or `graders`. Check `summary` for the replay source and graders.
+  Accept appends to `defaultSlug` unless you specify `slug`. Optional `expectedVersion` pins the version
+  (0 requires a new set). Reads need `agent:read` and
   writes also need `agent:run`. No action runs a model or changes an agent.
 - `eval_set_upsert` (`PUT /v2/evals/sets/:slug`, `agent:run`): create or update a versioned eval set.
 - `eval_set_get` (`GET /v2/evals/sets/:slug` or `GET /v2/evals/sets`, `agent:read`): read a set (`version?`, `limit?`, `cursor?`) or omit `slug` to list sets.

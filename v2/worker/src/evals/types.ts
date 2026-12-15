@@ -35,6 +35,8 @@ export interface RegexGrader extends GraderCommon { type: "regex"; pattern: stri
 export interface JsonMatchGrader extends GraderCommon { type: "json_match"; path?: string; equals?: unknown }
 /** The answer as JSON validates against a JSON Schema (pi/output-grader.ts `gradeAnswer`). */
 export interface OutputSchemaGrader extends GraderCommon { type: "output_schema"; schema: Record<string, unknown> }
+/** Check a matched call after the replay cut, or require that the trial never called this tool. */
+export interface ToolCallGrader extends GraderCommon { type: "tool_call"; name: string; status: "ok" | "failed" | "absent" }
 /**
  * A command run in the trial's own sandbox after the agent finishes (the run's `verify` step, lib/run-verify.ts).
  * Exit 0 passes. A last stdout line of `{"score": 0.7}` sets the score (else 1 on pass, 0 on fail).
@@ -65,13 +67,14 @@ export type GraderSpec =
   | RegexGrader
   | JsonMatchGrader
   | OutputSchemaGrader
+  | ToolCallGrader
   | CodeGrader
   | LlmGrader;
 
 export type GraderType = GraderSpec["type"];
 
 export const GRADER_TYPES: readonly GraderType[] = [
-  "exact", "contains", "not_contains", "regex", "json_match", "output_schema", "code", "llm",
+  "exact", "contains", "not_contains", "regex", "json_match", "output_schema", "tool_call", "code", "llm",
 ];
 
 /** One grader's verdict on one trial. `error` means it could not grade: never a pass or a fail. */
@@ -79,6 +82,8 @@ export interface GraderResult {
   id: string;
   type: GraderType;
   status: "pass" | "fail" | "error";
+  /** First recorded turn with a call that failed this tool_call check. */
+  turn?: number;
   /** 0..1 (0 on error). */
   score: number;
   required: boolean;
@@ -342,7 +347,7 @@ export const EVAL_OUTPUT_EXCERPT_CHARS = 2_000;
 export const EVAL_MAX_TOTAL_TRIALS = 2_000;
 /** LLM judgements per run (trials × LLM graders), for the same reasons. */
 export const EVAL_MAX_JUDGEMENTS = 2_000;
-/** Judge items per judge swarm: 100 prompts of at most ~60 KiB stay far under the swarm's 16 MiB request cap. */
+/** Judge items per swarm. Load only one chunk of bounded answers and replay logs at a time. */
 export const EVAL_JUDGE_CHUNK_ITEMS = 100;
 /** Per-trial results per page of `GET /v2/evals/runs/:id` (default and max). */
 export const EVAL_RESULTS_PAGE_DEFAULT = 200;

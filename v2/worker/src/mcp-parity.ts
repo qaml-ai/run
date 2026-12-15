@@ -694,6 +694,7 @@ export const CONSOLE_ACTION_PARITY: Record<string, ConsoleParityEntry> = {
   "DELETE /v2/key-scopes/:scope/providers/:provider": "DELETE /v2/key-scopes/:scope/providers/:provider",
   "GET /v2/models": "GET /v2/models",
   "GET /v2/admission-events/summary": "GET /v2/admission-events/summary",
+  "POST /v2/analytics/sql": "POST /v2/analytics/sql",
   "GET /v2/usage": "GET /v2/usage",
   "GET /v2/billing": "GET /v2/billing",
   "PATCH /v2/billing": "PATCH /v2/billing",
