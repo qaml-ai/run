@@ -305,6 +305,7 @@ test("DO SQLite rows written and read per run stay within budget", { timeout: 18
     assert.match(lines.join(" "), plan);
   };
   await checkPlan("SELECT record FROM pi_tasks WHERE status = 'running' ORDER BY id", /pi_tasks_by_status/);
+  await checkPlan("SELECT id FROM runs WHERE idempotency_key = 'replayed' LIMIT 1", /SEARCH runs USING INDEX idx_runs_idempotency/);
   await checkPlan("SELECT record FROM pi_submissions WHERE status = 'queued' ORDER BY id", /pi_submissions_by_status/);
   await checkPlan(`SELECT min(json_extract(t.record, '$.startedAt')) FROM pi_submissions s CROSS JOIN pi_tasks t
     WHERE s.conversation_id = 1 AND s.request_id IN ('a','b') AND t.conversation_id = s.conversation_id
@@ -357,6 +358,10 @@ test("DO SQLite rows written and read per run stay within budget", { timeout: 18
   const beforeLoop = customCalls;
   const loopWrites = report("loop", 4, await measure("tool-loop", watched, true));
   assert.equal(customCalls - beforeLoop, 3);
+  const key = { idempotencyKey: "replayed" };
+  const keyed = await watched.run("keyed", key);
+  assert.equal((await watched.run("keyed", key)).id, keyed.id);
+  assert.equal((await watched.getRunByKey(key.idempotencyKey)).id, keyed.id);
 
   // One submission through settlement, including storage operations. Measured
   // 243 / 98 / 101 / 230 / 223 with jitter from alarms and the first-run setup.
