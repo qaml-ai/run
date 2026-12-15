@@ -11,8 +11,12 @@ function exposeTools(adapted, groups) {
         // Prefer Pi's own namespaces, including a server still connecting.
         let message = "tools." + namespace + "." + key + " does not exist."
         try {
-          const value = namespace ? tools[namespace][key] : tools[key]
-          if (value !== undefined) return value
+          const parent = namespace ? tools[namespace] : tools
+          // Pi's own namespace functions also have non-tool properties like name and call.
+          if (namespace !== "mcp" || !(key in Function.prototype) || Object.getOwnPropertyDescriptor(parent, key)?.enumerable) {
+            const value = parent[key]
+            if (value !== undefined) return value
+          }
         } catch (error) {
           if (!(error instanceof TypeError && error.message.includes("does not exist"))) throw error
           if (!namespace) message = error.message
@@ -29,7 +33,23 @@ function exposeTools(adapted, groups) {
   for (const [namespace, names] of groups) {
     // A tool like delegate is itself callable as well as a namespace.
     const call = adapted[namespace]
-    const members = call ? (...args) => call(...args) : Object.create(null)
+    let members = call ? (...args) => call(...args) : Object.create(null)
+    if (namespace === "mcp" && !call) {
+      // V2-L59: resolve through the property view before discovery or execution.
+      members = (name, args) => {
+        if (typeof name !== "string" || !name) throw new TypeError("tools.mcp needs a tool name." + hint)
+        const key = Object.hasOwn(members, name) ? name : name.replace(/^mcp__/, "")
+        const fn = view[key]
+        if (typeof fn !== "function") throw new TypeError("tools.mcp." + key + " does not exist." + hint)
+        if (args !== undefined) return fn(args)
+        // Pi's own members (including pending servers) use the mcp__ prefix.
+        return api(names.find(n => members[n] === fn) ?? "mcp__" + key)
+      }
+      // Keep short names like call, name and length available as before.
+      Object.setPrototypeOf(members, null)
+      delete members.name
+      delete members.length
+    }
     const short = new Map()
     const view = guard(members, namespace, short)
     Object.defineProperty(adapted, namespace, { value: view, enumerable: !!call })

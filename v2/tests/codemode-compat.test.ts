@@ -5,21 +5,55 @@ import { scriptWithBytes } from "../codemode-sandbox/src/guest.ts";
 import { formatDateTimeGlobal, rewriteCodemodeFailureOutput } from "../worker/src/pi/codemode-extension.ts";
 
 function sandbox(t: TestContext, groups: [string, string[]][] = []) {
+  const calls: [string, unknown][] = [];
   const vm = new CodemodeSandbox({
-    tools: groups.flatMap(([, names]) => names.map(name => ({ name, execute: async () => name }))),
+    tools: groups.flatMap(([, names]) => names.map(name => ({
+      name, execute: async (args: unknown) => { calls.push([name, args]); return name; },
+    }))),
     globals: [
       { ...formatDateTimeGlobal, execute: (args: unknown) => formatDateTimeGlobal.execute(args, {} as never, {} as never) },
-      ...["api", "searchTools"].map(name => ({ name, execute: async () => name })),
+      { name: "api", spread: true, execute: async (args: unknown) => { calls.push(["api", args]); return "api"; } },
+      { name: "searchTools", execute: async () => "searchTools" },
     ],
   });
   t.after(() => vm.close());
   const run = (code: string, options?: CodemodeExecuteOptions) => vm.execute(scriptWithBytes(code, false, false, groups), options);
-  return { vm, run, async value(code: string, options?: CodemodeExecuteOptions) {
+  return { vm, run, calls, async value(code: string, options?: CodemodeExecuteOptions) {
     const result = await run(code, options);
     if (!result.ok) assert.fail(result.error.stack ?? result.error.message);
     return result.value;
   } };
 }
+
+test("tools.mcp describes a resolved name and executes only with arguments", async t => {
+  const { value, calls } = sandbox(t, [["mcp", ["bot__list_bots"]]]);
+  for (const name of ["bot__list_bots", "list_bots", "mcp__bot__list_bots", "mcp__list_bots"]) {
+    assert.deepEqual(await value(`
+      const name = ${JSON.stringify(name)}
+      return [await tools.mcp(name), await tools.mcp(name, {limit: 2}), await tools.mcp(name, {})]
+    `), ["api", "bot__list_bots", "bot__list_bots"]);
+    assert.deepEqual(calls.splice(0), [
+      ["api", ["bot__list_bots"]], ["bot__list_bots", { limit: 2 }], ["bot__list_bots", {}],
+    ]);
+  }
+});
+
+test("tools.mcp keeps short names that are also function properties", async t => {
+  const { value } = sandbox(t, [["mcp", ["bot__name", "bot__length", "bot__call", "mcp__admin__save"]]]);
+  assert.deepEqual(await value(`
+    return [await tools.mcp.name({}), await tools.mcp("length", {}), await tools.mcp("call", {}),
+      await tools.mcp("mcp__admin__save", {}), await tools.mcp("admin__save", {})]
+  `), ["bot__name", "bot__length", "bot__call", "mcp__admin__save", "mcp__admin__save"]);
+});
+
+test("tools.mcp needs a name and is absent without an MCP namespace", async t => {
+  const missing = await sandbox(t, [["mcp", ["bot__list_bots"]]]).run("await tools.mcp()");
+  assert.ok(!missing.ok);
+  assert.match(missing.error.message, /needs a tool name/);
+  const { value } = sandbox(t, [["delegate", ["delegate", "spawn_agent"]]]);
+  assert.deepEqual(await value('return ["mcp" in tools, await tools.delegate({}), await tools.delegate.spawn_agent({})]'),
+    [false, "delegate", "spawn_agent"]);
+});
 
 test("namespace aliases share registered functions and keep Pi's segment and pending lookups", async t => {
   const { value } = sandbox(t, [["mcp", ["bot__list_bots", "bot__create_bot"]], ["delegate", ["delegate", "spawn_agent"]]]);
@@ -41,22 +75,28 @@ test("MCP shortcuts leave existing and pending namespace prefixes intact", async
   const { value } = sandbox(t, [["mcp", ["other__future", "other__admin", "mcp__admin__save", "bot__db__delete"]]]);
   assert.deepEqual(await value(`
     return [await tools.mcp.future.search({}), await tools.mcp__future.search({}),
-      await tools.mcp.admin.save({}), await tools.mcp__admin.save({}), "mcp__delete" in tools]
+      await tools.mcp.admin.save({}), await tools.mcp__admin.save({}), "mcp__delete" in tools,
+      await tools.mcp("mcp__future__search", {})]
   `, { pendingNamespaces: ["mcp__future"], executePending: async name => name }),
-  ["mcp__future__search", "mcp__future__search", "mcp__admin__save", "mcp__admin__save", false]);
+  ["mcp__future__search", "mcp__future__search", "mcp__admin__save", "mcp__admin__save", false, "mcp__future__search"]);
 });
 
 test("unknown, wrong-server and ambiguous shortcuts fail with guidance, exact names win", async t => {
-  const { value } = sandbox(t, [["mcp", ["bot__list_bots", "other__list_bots", "bot__create_bot"]],
+  const { value, calls } = sandbox(t, [["mcp", ["bot__list_bots", "other__list_bots", "bot__create_bot"]],
     ["repo", ["grep_files", "api", "mcp__create_bot"]]]);
+  assert.deepEqual(await value('return [await tools.mcp("create_bot"), await tools.mcp("create_bot", {})]'),
+    ["api", "mcp__create_bot"]);
+  assert.deepEqual(calls, [["api", ["mcp__create_bot"]], ["mcp__create_bot", {}]]);
   assert.deepEqual(await value(`
     return [await tools.api(), await tools.mcp__create_bot(), await tools.repo.grep_files({}),
       ...[() => tools.mcp__list_bots, () => tools.mcp.list_bots, () => tools.mcp__missing__create_bot,
+          () => tools.mcp("list_bots"), () => tools.mcp("mcp__list_bots", {}), () => tools.mcp("grep_files", {}),
+          () => tools.mcp("constructor", {}), () => tools.mcp("missing"), () => tools.mcp("missing__create_bot", {}),
           () => tools.mcp.grep_files, () => tools.missing].map(fn => {
         try { fn() } catch (e) { return e instanceof TypeError && e.message.includes("does not exist")
           && e.message.includes("tools.<name>(args)") && e.message.includes("api() discovery") }
       })]
-  `), ["api", "mcp__create_bot", "grep_files", true, true, true, true, true]);
+  `), ["api", "mcp__create_bot", "grep_files", ...Array(11).fill(true)]);
 });
 
 test("QuickJS fills missing globals and preserves native base64, microtasks and source lines", async t => {

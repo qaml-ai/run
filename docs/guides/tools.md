@@ -310,6 +310,9 @@ or an index of names for a large namespace. For a server named `crm`, `api("crm.
 Search deferred tools with `await api({ query: "lookup", namespace: "mcp" })`. The result is TypeScript text.
 `tools.mcp.crm__lookup` and `tools.mcp__crm__lookup` call the same function as `tools.crm__lookup`.
 The shorter `tools.mcp__lookup` works when only one server exposes `lookup`. Use the full name to pick a server.
+For a name held in a variable, `await tools.mcp(name)` describes the tool and `await tools.mcp(name, args)`
+calls it. Pass `{}` to run a tool without parameters. The same full and unambiguous short names work with
+or without the `mcp__` prefix.
 `tools.api`, `tools.searchTools` and `tools.ALL_TOOLS` alias the discovery globals. Existing scripts can still use
 `searchTools()`, `describeTool()` and `describeNamespace()`.
 
