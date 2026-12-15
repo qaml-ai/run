@@ -68,9 +68,9 @@ import { getSkillStore } from "./skills.ts";
 import { getTenantStub, isMissingRpcMethod } from "./tenant-rpc.ts";
 import { readMeView } from "./tenant/me-view.ts";
 import type { RepoRecord } from "./tenant/shared.ts";
+import { asUpdatingError } from "./lib/api-error-response.ts";
 import {
   ApiError,
-  asUpdatingError,
   extractApiError,
   type AuthContext,
   type Env,

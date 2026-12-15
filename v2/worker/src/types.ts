@@ -1,4 +1,3 @@
-import { isUpdatingCode, updatingError } from "../../shared/updating.ts";
 import type { RunLimitsConfig } from "./lib/run-limits.ts";
 import type { DurableObject } from "cloudflare:workers";
 import type { AgentChange } from "@earendil-works/pi-durable";
@@ -1283,25 +1282,6 @@ export function extractApiError(
   return null;
 }
 
-/** Workerd names the absent method when a deferred object is still on an older release. */
-export function isMissingRpcMethod(error: unknown, method?: string): boolean {
-  const api = extractApiError(error);
-  if (api) return api.code === "method_not_found" || api.code === "rpc_method_not_found";
-  const match = error instanceof Error
-    ? /RPC receiver does not implement the method ["']([^"']+)["']/i.exec(error.message)
-    : null;
-  return match !== null && (!method || match[1] === method);
-}
-
-/** Only normalize at the client boundary. Inside the Worker these codes can have distinct recovery paths. */
-export function asUpdatingError(err: unknown) {
-  const api = extractApiError(err);
-  if (api?.status === 503 && (isUpdatingCode(api.code, api.message) || api.unavailableReason === "updating")) {
-    return updatingError(api.code, api.retryAfterSeconds);
-  }
-  if (isMissingRpcMethod(err)) return updatingError("do_update_pending");
-}
-
 export function jsonResponse(data: unknown, status = 200, extraHeaders?: Record<string, string>): Response {
   return new Response(JSON.stringify(data), {
     status,
@@ -1310,22 +1290,6 @@ export function jsonResponse(data: unknown, status = 200, extraHeaders?: Record<
       ...(extraHeaders ?? {}),
     },
   });
-}
-
-export function errorResponse(status: number, code: string, message: string, providerError?: string): Response {
-  return toApiErrorResponse({ status, code, message, providerError });
-}
-
-export function toApiErrorResponse(err: unknown): Response {
-  const update = asUpdatingError(err);
-  if (update) return jsonResponse({ error: update }, 503, { "Retry-After": String(update.retryAfterSeconds) });
-  const apiErr = extractApiError(err);
-  if (apiErr) {
-    const { status, ...error } = apiErr;
-    return jsonResponse({ error }, status);
-  }
-  const message = err instanceof Error ? err.message : String(err);
-  return jsonResponse({ error: { code: "internal_error", message } }, 500);
 }
 
 export function estimateTokens(text: string): number {

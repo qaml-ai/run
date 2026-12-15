@@ -1,7 +1,8 @@
 import { ensureAbuseIdentity } from "../../worker/src/tenant/abuse.ts";
 import type { Tenant } from "../../worker/src/tenant/context.ts";
 import app, { AgentDO, SignupGuardDO, TenantDO as RuntimeTenantDO } from "../../worker/src/index.ts";
-import { toApiErrorResponse, type Env } from "../../worker/src/types.ts";
+import { toApiErrorResponse } from "../../worker/src/lib/api-error-response.ts";
+import type { Env } from "../../worker/src/types.ts";
 import { middayQuotaDayShift } from "../helpers/quota-day.ts";
 
 export { AgentDO, SignupGuardDO };

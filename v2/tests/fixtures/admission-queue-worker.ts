@@ -8,7 +8,8 @@ import { nextEnqueuingRecoveryAt } from "../../worker/src/agent/runs.ts";
 import { mintTenantApiKey } from "../../worker/src/crypto.ts";
 import { getTenantStub } from "../../worker/src/tenant-do.ts";
 import { apiError } from "../../worker/src/lib/reliable.ts";
-import { toApiErrorResponse, type AgentConfig, type Env } from "../../worker/src/types.ts";
+import { toApiErrorResponse } from "../../worker/src/lib/api-error-response.ts";
+import type { AgentConfig, Env } from "../../worker/src/types.ts";
 
 /** Exposes TenantDO concurrency & admission-queue controls so E2E tests can test tight limits, bounds, races and restarts. */
 export class TenantDO extends RuntimeTenantDO {

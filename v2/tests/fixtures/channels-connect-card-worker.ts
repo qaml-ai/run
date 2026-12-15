@@ -1,6 +1,7 @@
 import app, { AgentDO as RuntimeAgentDO, ChannelDO as RuntimeChannelDO } from "../../worker/src/index.ts";
 import type { ChannelRunEvent } from "../../worker/src/channels/types.ts";
-import { ApiError, toApiErrorResponse, type Env } from "../../worker/src/types.ts";
+import { toApiErrorResponse } from "../../worker/src/lib/api-error-response.ts";
+import { ApiError, type Env } from "../../worker/src/types.ts";
 
 export { SignupGuardDO, TenantDO, VoiceCallDO } from "../../worker/src/index.ts";
 

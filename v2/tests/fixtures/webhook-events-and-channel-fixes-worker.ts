@@ -1,5 +1,6 @@
 import app, { ChannelDO as RuntimeChannelDO, TenantDO as RuntimeTenantDO } from "../../worker/src/index.ts";
-import { toApiErrorResponse, type Env } from "../../worker/src/types.ts";
+import { toApiErrorResponse } from "../../worker/src/lib/api-error-response.ts";
+import type { Env } from "../../worker/src/types.ts";
 import { deliverWebhookMessage } from "../../worker/src/webhooks.ts";
 
 export { AgentDO, SignupGuardDO, VoiceCallDO } from "../../worker/src/index.ts";

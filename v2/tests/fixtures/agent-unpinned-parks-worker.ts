@@ -5,7 +5,8 @@ import app, { AgentDO as RuntimeAgentDO, TenantDO, VoiceCallDO } from "../../wor
 import { AlarmJobs } from "../../worker/src/lib/alarm-jobs.ts";
 import { PiHarnessHost } from "../../worker/src/pi/harness-host.ts";
 import { buildPiModels } from "../../worker/src/pi/models.ts";
-import { toApiErrorResponse, type Env } from "../../worker/src/types.ts";
+import { toApiErrorResponse } from "../../worker/src/lib/api-error-response.ts";
+import type { Env } from "../../worker/src/types.ts";
 
 export { TenantDO, VoiceCallDO };
 export { CodemodeSandbox } from "../../codemode-sandbox/src/index.ts";

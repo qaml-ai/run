@@ -4,7 +4,8 @@ import { registerAutomationInternalFetch } from "../../worker/src/compat/openai/
 import { automationOccurrenceId, fireOpenAIAutomation } from "../../worker/src/compat/openai/routes.ts";
 import { registerCompatTimer } from "../../worker/src/lib/compat-timers.ts";
 import { durableTask, registerDurableWorkflow } from "../../worker/src/lib/durable-task.ts";
-import { toApiErrorResponse, type Env, type StartRunInput } from "../../worker/src/types.ts";
+import { toApiErrorResponse } from "../../worker/src/lib/api-error-response.ts";
+import type { Env, StartRunInput } from "../../worker/src/types.ts";
 import { EvictableDurableTaskDO, evictBeforeStep, evictionCount, stepAttempts } from "../helpers/evictable-durable-task-do.ts";
 
 export { AgentDeletionWorkflow } from "../../worker/src/index.ts";

@@ -1,6 +1,7 @@
 import { TenantDO, getTenantStub } from "../../worker/src/tenant-do.ts";
 import { abuseMeteredBucket } from "../../worker/src/abuse-storage.ts";
-import { extractApiError, toApiErrorResponse, type Env } from "../../worker/src/types.ts";
+import { toApiErrorResponse } from "../../worker/src/lib/api-error-response.ts";
+import { extractApiError, type Env } from "../../worker/src/types.ts";
 
 export { TenantDO };
 

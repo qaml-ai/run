@@ -9,7 +9,8 @@ import {
   PLATFORM_AZURE_MODELS,
   streamPiModel,
 } from "../../worker/src/pi/models.ts";
-import { ApiError, toApiErrorResponse, type Env, type ProviderCredentials } from "../../worker/src/types.ts";
+import { toApiErrorResponse } from "../../worker/src/lib/api-error-response.ts";
+import { ApiError, type Env, type ProviderCredentials } from "../../worker/src/types.ts";
 
 export { AgentDO, TenantDO };
 

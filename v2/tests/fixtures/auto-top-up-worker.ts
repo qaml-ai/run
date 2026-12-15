@@ -1,7 +1,8 @@
 import app, { TenantDO as BaseTenantDO } from "../../worker/src/index.ts";
 import { AUTO_TOP_UP_JOB, type AutoTopUp, type AutoTopUpAuth } from "../../worker/src/auto-top-up.ts";
 import { mintTenantApiKey, openSecret, vaultKeys } from "../../worker/src/crypto.ts";
-import { extractApiError, toApiErrorResponse, type Env } from "../../worker/src/types.ts";
+import { toApiErrorResponse } from "../../worker/src/lib/api-error-response.ts";
+import { extractApiError, type Env } from "../../worker/src/types.ts";
 
 export { AgentDO, VoiceCallDO } from "../../worker/src/index.ts";
 export class TenantDO extends BaseTenantDO {
