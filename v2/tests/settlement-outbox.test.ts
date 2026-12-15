@@ -389,4 +389,27 @@ test("AgentDO settlement outbox: charges are committed with the terminal state a
     assert.equal(rows.filter((r) => r.refId === refId).length, 1, "dream settlement enqueued during destroy must be delivered to TenantDO");
     assert.equal(Number((before - (await camel.billing.get()).balanceUsd).toFixed(8)), 0.011);
   });
+
+  await t.test("DELETE settles a paused run after its model declaration is removed", async () => {
+    const provider = "/v2/providers/openai";
+    assert.equal((await api("PUT", provider, {
+      apiKey: "fixture-key", models: { "custom-model": { contextWindow: 128_000, maxTokens: 8192 } },
+    })).status, 200);
+    // Open Pi, then invalidate its model registry so abort would normally refresh it.
+    const saved = await camel.agents.upsert("removed-model", { model: "mock/echo" });
+    assert.equal((await saved.run("hello")).status, "completed");
+    assert.equal((await api("PATCH", `/v2/agents/${saved.id}/model`, {
+      model: "openai/custom-model", expectedModel: "mock/echo",
+    })).status, 200);
+    // A legacy run with no billing_model needs the saved model ID for settlement.
+    await fixture(`agent/${saved.id}/seed-run`, {
+      method: "POST",
+      body: JSON.stringify({ id: "run_removed_model", status: "input_required", costUsd: 0.008, endedAt: null }),
+    });
+    assert.equal((await api("DELETE", provider)).status, 200);
+    assert.equal((await api("DELETE", `/v2/agents/${saved.id}`)).status, 202);
+    assert.equal((await waitDeleted(saved.id, 15_000)).status, "deleted");
+    const charges = (await ledger()).filter((r) => r.refId === "run:run_removed_model");
+    assert.deepEqual(charges.map((r) => r.amountUsd), [-0.008]);
+  });
 });

@@ -10,6 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { Miniflare } from "miniflare";
+import { CamelRun } from "../sdk/src/index.ts";
 
 const ADMIN = "mock-production-admin-secret";
 
@@ -20,7 +21,7 @@ test.after(async () => {
   if (dir) rmSync(dir, { recursive: true, force: true });
 });
 
-test("production runtime: mock/default runs for an operator-made account only", async () => {
+test("production runtime: mock/default runs for an operator-made account only", async (t) => {
   dir = mkdtempSync(join(tmpdir(), "camelrun-mock-production-"));
   const out = join(dir, "worker");
   bundleWorkers(out);
@@ -36,11 +37,15 @@ test("production runtime: mock/default runs for an operator-made account only", 
           TenantDO: { type: "durable-object", storage: "sqlite" },
           AgentDO: { type: "durable-object", storage: "sqlite" },
           VoiceCallDO: { type: "durable-object", storage: "sqlite" },
+          AgentDeletionWorkflow: { type: "workflow", name: "mock-production-deletion" },
         },
         env: {
           ADMIN_SECRET: { type: "text", value: ADMIN },
           VAULT_SECRET: { type: "text", value: "mock-production-vault-secret-32b!!" },
           CAMELFS_BACKEND: { type: "text", value: "cloudflare" },
+          MEDIA_BUCKET: { type: "r2", name: "mock-production-media" },
+          DURABLE_TASK_ENGINE: { type: "text", value: "cloudflare_workflows" },
+          AGENT_DELETION_WORKFLOW: { type: "workflow", name: "mock-production-deletion", worker: "camelrun-worker-v2", exportName: "AgentDeletionWorkflow" },
           TENANT_DO: { type: "durable-object", worker: "camelrun-worker-v2", exportName: "TenantDO" },
           AGENT_DO: { type: "durable-object", worker: "camelrun-worker-v2", exportName: "AgentDO" },
           VOICE_CALL_DO: { type: "durable-object", worker: "camelrun-worker-v2", exportName: "VoiceCallDO" },
@@ -79,4 +84,13 @@ test("production runtime: mock/default runs for an operator-made account only", 
 
   // And the operator-made one still works afterwards: per tenant, not a runtime switch.
   assert.equal((await run(smoke.apiKey)).status, 200);
+
+  await t.test("a self-serve account can delete an agent whose mock model cannot run", async (t) => {
+    const camel = new CamelRun({ baseUrl: origin, apiKey: customer.apiKey });
+    t.after(() => camel.close());
+    const agent = await camel.agents.upsert("disabled-mock", { model: "mock/default" });
+    await assert.rejects(agent.run("hello"), { code: "mock_model_disabled" });
+    const deletion = await camel.agents.delete(agent.id, { wait: true, timeoutMs: 15_000 });
+    assert.equal(deletion.status, "deleted", JSON.stringify(deletion));
+  });
 });

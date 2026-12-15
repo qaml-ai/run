@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { createModels } from "@earendil-works/pi-ai";
 import { createRegistry, Harness, type Conversation, type EntryId, type EntryRecord, type Registry } from "@earendil-works/pi-durable";
 import type { BrowserSessionManager } from "../browser-session/engine.ts";
 import { randomId } from "../crypto.ts";
@@ -120,7 +121,10 @@ export class PiAgentEngine {
       onCrashLoop: (strikes) => host.failRunsForCrashLoop(strikes),
       open: async (storage, onWake) => {
         const cfg = this.host.getConfig();
-        if (!this.currentModels || this.modelsNeedRefresh) {
+        // V2-L65. After eviction, abort still needs the parked tools' cancel hooks. Open
+        // with no providers or model-dependent compaction settings during deletion.
+        const deleting = this.host.isDestroying();
+        if (!deleting && (!this.currentModels || this.modelsNeedRefresh)) {
           await models.refreshModels(engine(this), cfg);
         }
 
@@ -129,10 +133,11 @@ export class PiAgentEngine {
         const pi = await Harness.open(
           storage,
           {
-            models: () => this.currentModels!,
+            models: deleting ? createModels() : () => this.currentModels!,
             registry: this.registry,
             onWake,
             settings: () => {
+              if (deleting) return {};
               const cur = this.host.readConfigOrNull();
               const override = cur?.compactThresholdTokens;
               if (typeof override === "number" && Number.isFinite(override) && override > 0) {
