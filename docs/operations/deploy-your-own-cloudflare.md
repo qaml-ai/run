@@ -623,7 +623,7 @@ boot without that confirmation fails with `503 sandbox_policy_unconfirmed` (expe
 | `AUTO_SUSPEND_ENABLED` | `true` | Workspace anomaly detection for unpaid self-serve tenants |
 | `AUTO_SUSPEND_MODE` | `log` | `log` records and alerts; `enforce` also suspends and stops VMs |
 | `ABUSE_VM_QUOTA_MULTIPLIER`, `ABUSE_EGRESS_BYTES_PER_MINUTE`, `ABUSE_EGRESS_SUSTAINED_MINUTES` | `4`, `1073741824`, `5` | Anomaly thresholds |
-| `OPS_ABUSE_ALERT_TENANT_ID` | none | Operator tenant for ops and abuse alerts. Set the same ID on the API and tenant Workers. Its enabled webhooks receive matching alerts |
+| `OPS_ABUSE_ALERT_TENANT_ID` | none | Operator tenant for ops and abuse alerts. camelRun production requires the same ID on the API and tenant Workers. Its enabled webhooks receive matching alerts |
 | `OPS_ALERT_EMAIL` | none | Comma-separated recipients for every ops alert, even without webhooks. Set on both Workers with `OPS_ABUSE_ALERT_TENANT_ID`, `EMAIL` and `EMAIL_FROM`. See `v2/docs/MONITORING.md` for a delivery test |
 | `OPS_INTERNAL_DOMAINS` | none | Staff email domains, comma separated: exempt from quotas and counted as staff in ops. camelAI's production sets its own |
 
