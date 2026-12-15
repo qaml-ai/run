@@ -211,6 +211,33 @@ describe("child repository inheritance and collection", { timeout: 240_000 }, ()
     return { host, camel, api, seed, commit, repoId, refs, workflow, evaluate, failure, swarm };
   }
 
+  it("direct delegate forks with empty collection fields and inherits the model", async t => {
+    const { api, repoId } = await setup(t, "delegate-options");
+    await api("PUT", "definitions/helper", { model: "mock/echo", instructions: "Use the seed file." });
+    const args = { prompt: "Inspect the seed", definition: "helper", collect: [], collectTo: ".", forkRepo: true, model: "" };
+    const turn = async (params: object) => {
+      const run = await api("POST", "agents/leader/runs", { prompt: directive("delegate", params), wait: true });
+      assert.equal(run.status, "completed", JSON.stringify(run.error));
+      assert.equal(run.toolCalls.length, 1);
+      assert.equal(run.toolCalls[0].name, "delegate");
+      const tree = await api("GET", `agents/leader/runs/${run.id}?include=children`);
+      return { run, children: tree.children };
+    };
+    const { run, children } = await turn(args);
+    assert.equal(run.toolCalls[0].ok, true, run.text);
+    assert.equal(children.length, 1);
+    assert.equal(children[0].status, "completed");
+    const child = await api("GET", "agents/" + children[0].agentId);
+    assert.ok(child.repoId && child.repoId !== repoId);
+    assert.equal(child.model, "mock/echo");
+    assert.equal(child.instructions, "Use the seed file.");
+
+    const invalid = await turn({ ...args, collect: ["seed.txt"] });
+    assert.equal(invalid.run.toolCalls[0].ok, false);
+    assert.match(invalid.run.text, /Cannot collect files when/);
+    assert.deepEqual(invalid.children, []);
+  });
+
   it("wf.run, wf.map and both leader tools branch at the committed head and isolate writes", async t => {
     const { camel, repoId, seed, commit, refs, workflow, evaluate, swarm } = await setup(t, "inherit");
     const prompt = write("child.txt", "private") + readSeed;

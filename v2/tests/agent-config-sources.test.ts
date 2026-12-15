@@ -322,6 +322,9 @@ describe("agents made from definitions, channels and imports", () => {
     assert.deepEqual(await delegate({ definition: "helper" }), {
       model: "mock/default", thinkingLevel: "high", sandbox: { ...inherited, prewarm: "auto" },
     });
+    assert.deepEqual(await delegate({ definition: "helper", model: " ", thinkingLevel: "", instructions: "", branch: "", collectTo: "" }), {
+      model: "mock/default", thinkingLevel: "high", sandbox: { ...inherited, prewarm: "auto" },
+    });
     const overrides = { model: "mock/fast", thinkingLevel: "off", sandbox: { idleTimeoutSeconds: 60 } };
     assert.deepEqual(await delegate({ definition: "helper", ...overrides }), {
       ...overrides, sandbox: { ...inherited, prewarm: "auto", ...overrides.sandbox },

@@ -128,7 +128,9 @@ export function delegateSandbox(
   ...layers: unknown[]
 ) {
   // Explicit nulls clear an earlier override on a reused child key.
-  const { sandbox = null, instanceType = null, vmIdleTimeoutS = null, vmPrewarm = null } = parent;
+  const { sandbox = null, instanceType = null, vmIdleTimeoutS = null } = parent;
+  // Only a child definition or call can opt into speculative boots. In auto, parentAgentId suppresses them.
+  const vmPrewarm = parent.vmPrewarm === "never" ? parent.vmPrewarm : null;
   if (layers.every(layer => layer === undefined)) return { sandbox, instanceType, vmIdleTimeoutS, vmPrewarm };
   let raw: Record<string, unknown> = { ...sandbox, instanceType, idleTimeoutSeconds: vmIdleTimeoutS, prewarm: vmPrewarm };
   for (const layer of layers) {

@@ -46,13 +46,16 @@ image=$(docker commit "$builder")
 for key in $(jq -r '.[].agentKey' <<<"$children"); do
   docker run --rm --entrypoint runuser "$image" -u node -- /opt/camelrun/env/python/bin/python -c '
 from playwright.sync_api import sync_playwright
-import sys
+from PIL import Image
+import io, sys
 with sync_playwright() as p:
     b = p.chromium.launch(executable_path="/usr/bin/chromium")
     page = b.new_page()
     page.set_content("<title>" + sys.argv[1] + "</title>")
     assert page.title() == sys.argv[1]
-    print(page.title(), "Playwright launched Chromium", b.version)
+    screenshot = Image.open(io.BytesIO(page.screenshot()))
+    screenshot.verify()
+    print(page.title(), "Playwright launched Chromium", b.version, "and Pillow verified the screenshot")
     b.close()
 ' "$key"
 done

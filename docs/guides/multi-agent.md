@@ -33,6 +33,8 @@ signals the parent when its run settles or needs input. `delegate` gives up afte
   the child definition, then the parent. For example, `tools.spawn_agent({ key: "upper", prompt: "Inspect upper",
   thinkingLevel: "high", sandbox: { instanceType: "standard-3" } })` keeps the parent's packages and model.
   A supplied `packages` replaces the whole package map. A new Dockerfile replaces the previous build recipe.
+  Children inherit `prewarm: "never"` and otherwise default to `"auto"`, which skips speculative child boots.
+  Set `prewarm: "always"` on the child definition or call to opt in.
   Use `sandbox: null` for the bare image and default VM settings. A `delegateRoster` disallows these call overrides.
 - **Policies**: the parent's `network` and read-only `workspace` policies are inherited (else the definition's).
 - **Workspace**: when the parent has a repository, each child gets its own lightweight branch
@@ -74,7 +76,8 @@ Pass `collect: ["reports/**/*.csv"]` to `delegate` or `wait_agent`. After succes
 blob hash within the same repository lineage and returns the parent paths in `collected`. The default path is
 `collected/<child>/<path>`. Set `collectTo` to replace the prefix. Existing destinations fail with
 `collect_path_conflict`. Forks and `branch: "none"` cannot collect. For asynchronous work, pass both options to
-`wait_agent` because `spawn_agent` accepts neither.
+`wait_agent` because `spawn_agent` accepts neither. Omit unused options. A blank model keeps the inherited model.
+An empty `collect` list leaves collection off even with `collectTo: "."`. An explicit `forkRepo: true` still forks.
 
 ## Parallel children and `delegate.maxParallel`
 

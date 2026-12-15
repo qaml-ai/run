@@ -77,6 +77,7 @@ describe("delegate.maxParallel validation (unit)", () => {
       0,
       "16",
       [],
+      { maxDepth: 2 },
       { maxParallel: 0 },
       { maxParallel: -3 },
       { maxParallel: 101 },

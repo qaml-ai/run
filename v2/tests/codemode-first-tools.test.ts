@@ -34,7 +34,10 @@ const VAULT_SECRET = "test-vault-secret-codemode-first-32b!";
 interface MessagesBody {
   model?: string;
   system?: string | Array<{ type: string; text?: string }>;
-  tools?: Array<{ name: string; description?: string; defer_loading?: boolean }>;
+  tools?: Array<{
+    name: string; description?: string; defer_loading?: boolean;
+    input_schema?: { required?: string[]; properties: Record<string, object> };
+  }>;
   messages?: Array<{ role: string; content: unknown }>;
 }
 
@@ -617,6 +620,10 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
       "write",
       "ws_ping",
     ]);
+    const delegate = fullReq.tools?.find(t => t.name === "delegate")?.input_schema;
+    assert.ok(delegate);
+    assert.deepEqual(delegate.required, ["prompt"]);
+    for (const field of Object.values(delegate.properties)) assert.ok(!("default" in field));
     const sys = systemTextOf(fullReq);
     assert.match(sys, /camelrun\.decide/);
     assert.match(sys, /Default cloudflare\/clef-2/);

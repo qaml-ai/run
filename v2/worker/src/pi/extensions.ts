@@ -2304,22 +2304,22 @@ function isSettledChildStatus(status: unknown): boolean {
 }
 
 const collectFields = {
-  collect: opt(arr(str(), { description: "Child-relative paths/globs to copy back to parent" })),
-  collectTo: opt(str({ description: "Parent destination dir (default collected/<child>, '.' for root)" })),
+  collect: opt(arr(str(), { description: "Child paths or globs to copy back within the same repository" })),
+  collectTo: opt(str({ description: "Override the destination directory only when collecting files" })),
 };
 
 const spawnFields = {
   prompt: str({ description: "Task prompt for the child agent" }),
   definition: opt(str({ description: "Optional named agent definition slug" })),
   key: opt(str({ description: "Optional child agent key" })),
-  model: opt(str({ description: "Optional model override" })),
+  model: opt(str({ description: "Omit to use the definition or parent model" })),
   thinkingLevel: opt(oneOf(THINKING_LEVELS)),
   sandbox: opt(nullable(map(unknown()), { description: "Override inherited sandbox fields (packages, instanceType, etc.). Null resets all." })),
   instructions: opt(str({ description: "Optional system instructions override" })),
-  forkRepo: opt(bool({ description: "Whether to fork the parent repository into a separate repo" })),
+  forkRepo: opt(bool({ description: "Set true only for a separate repository. Cannot collect files from a fork." })),
   branch: opt(
     str({
-      description: "Child branch: 'new' (default sub branch), 'shared', 'none' (no repo), or 'refs/heads/sub/<name>'",
+      description: "Override branch policy with 'new', 'shared', 'none' (no repo), or 'refs/heads/sub/<name>'",
     }),
   ),
 };
@@ -2332,6 +2332,18 @@ export const WAIT_AGENT_PARAMETERS = obj({
   runId: opt(str({ description: "Optional specific run ID to wait for" })),
   ...collectFields,
 }, { open: true });
+
+/** V2-L56. Pi runs this for direct and nested calls before validating the schema and recording intent. */
+function prepareDelegateArgs(input: unknown) {
+  const args = { ...input as Record<string, unknown> };
+  for (const [field, value] of Object.entries(args)) {
+    if (field !== "prompt" && typeof value === "string" && !value.trim()) delete args[field];
+  }
+  if (Array.isArray(args.collect) && !args.collect.length) delete args.collect;
+  // Root only has meaning with patterns. Keep other destinations so a missing list still reports an error.
+  if (args.collect === undefined && typeof args.collectTo === "string" && args.collectTo.trim() === ".") delete args.collectTo;
+  return args as Static<typeof DELEGATE_PARAMETERS>;
+}
 
 export function createCamelRunDelegateExtension(
   options: CamelRunDelegateExtensionOptions,
@@ -2889,8 +2901,9 @@ export function createCamelRunDelegateExtension(
   const delegateTool = defineTool<typeof DELEGATE_PARAMETERS, JsonValue, DelegateCheckpoint>({
     name: "delegate",
     description:
-      "Run a child agent and wait. Copies matching files to parent when collect is set; otherwise read({ path, at: branch }) or repo_diff. Children default to refs/heads/sub/<slug>; branch 'shared', 'none', or forkRepo overrides.",
+      "Run a child and wait. Pass prompt and omit unused options. Children normally use refs/heads/sub/<slug>. Use collect for files, or read({ path, at: branch }) or repo_diff.",
     parameters: DELEGATE_PARAMETERS,
+    prepareArguments: prepareDelegateArgs,
     // A rerun finds the same child and run through the memoized plan and the run's idempotency key.
     replay: "safe",
     async execute(args, api, context): Promise<ToolExecutionResult | ToolPark<DelegateCheckpoint>> {
@@ -3027,8 +3040,9 @@ export function createCamelRunDelegateExtension(
   const spawnAgentTool = defineTool({
     name: "spawn_agent",
     description:
-      "Start an async child and return its handle and branch. Rejects collect/collectTo (pass them to wait_agent or use delegate).",
+      "Start an async child and return its handle and branch. Omit unused options. Pass collect/collectTo to wait_agent or delegate.",
     parameters: SPAWN_AGENT_PARAMETERS,
+    prepareArguments: prepareDelegateArgs,
     async execute(args, api) {
       const rawArgs = args as { collect?: unknown; collectTo?: unknown };
       if (rawArgs.collect !== undefined || rawArgs.collectTo !== undefined) {
