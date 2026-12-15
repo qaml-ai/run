@@ -195,9 +195,9 @@ describe("codemode-first unit invariants", () => {
   });
 
   it("keeps model and typed output intact and rejects text too large for durable replay", () => {
-    const ext = createCodemodeAttachOutputExtension({ store: memoryAttachmentStore() });
+    const ext = createCodemodeAttachOutputExtension({ store: memoryAttachmentStore(), mcpTools: new Map([["crm__lookup", {}]]) });
     const { afterTool } = (ext.hooks![0] as unknown as {
-      handlers: { afterTool(call: unknown, result: unknown): { isError?: boolean; output: { text: string }[] } | undefined };
+      handlers: { afterTool(call: unknown, result: unknown): { isError?: boolean; structuredOutput?: unknown; output: { text: string }[] } | undefined };
     }).handlers;
     const output = [{ type: "text", text: "雪".repeat(700_000) }];
     const call = { id: "c1", name: "web_search" };
@@ -208,6 +208,10 @@ describe("codemode-first unit invariants", () => {
     const result = afterTool(nested, { output });
     assert.equal(result?.isError, true);
     assert.match(result!.output[0]!.text, /exceeds the SQLite replay limit/);
+    const mcp = afterTool({ ...nested, name: "crm__lookup" }, { output, structuredOutput: { record: output[0]!.text } });
+    assert.equal(mcp?.isError, true);
+    assert.equal(mcp.structuredOutput, undefined);
+    assert.match(mcp.output[0]!.text, /exceeds the SQLite replay limit/);
   });
 
   it("checkWorkerConfig rejects API Worker configs that bind AGENT_DO without CODEMODE_SANDBOX", () => {
@@ -255,7 +259,7 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
       const raw = Buffer.concat(chunks).toString("utf8");
       const url = new URL(req.url ?? "/", "http://127.0.0.1");
 
-      if (url.pathname === "/mcp") {
+      if (url.pathname === "/mcp" || url.pathname === "/streamable-mcp") {
         const rpc = JSON.parse(raw || "{}") as {
           id?: number | string;
           method: string;
@@ -266,6 +270,9 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
           res.end(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result }));
         };
         if (rpc.method === "initialize") {
+          if (url.pathname === "/streamable-mcp") {
+            return reply({ protocolVersion: "2025-11-25", capabilities: { tools: {} }, serverInfo: { name: "crm", version: "1" } });
+          }
           return reply({ protocolVersion: "2025-03-26", capabilities: { tools: {} } });
         }
         if (rpc.method === "tools/list") {
@@ -281,6 +288,9 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
         }
         if (rpc.method === "tools/call") {
           mcpCalls.push({ name: String(rpc.params?.name), arguments: rpc.params?.arguments });
+          if ((rpc.params?.arguments as { id?: string })?.id === "denied") {
+            return reply({ isError: true, content: [{ type: "text", text: '{"error":"denied"}' }] });
+          }
           return reply({ content: [{ type: "text", text: JSON.stringify({ record: rpc.params?.arguments, status: "active" }) }] });
         }
         res.writeHead(202).end();
@@ -360,6 +370,10 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
             authHeader: String(req.headers.authorization ?? ""),
             arguments: rpc.params?.arguments,
           });
+          if (toolName === "connections_query") {
+            const { connection } = rpc.params?.arguments as { connection: string };
+            return reply({ isError: connection === "denied", content: connection.split("\n").map(text => ({ type: "text", text })) });
+          }
           if (toolName === "delete_app") {
             deleteAppCallCount++;
             if (deleteAppCallCount === 1) {
@@ -836,11 +850,41 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
     assert.equal((await agent.run("Inspect the APIs")).status, "completed");
     assert.equal(mcpCalls.length, calls, "discovery must not execute the MCP tool");
     const result = JSON.stringify(modelBodies[before + 1]!.messages?.at(-1));
-    assert.equal(result.match(/tools\.crm__lookup\(args: .*?Promise<string>/g)?.length, 3, result);
+    assert.equal(result.match(/tools\.crm__lookup\(args: .*?Promise<unknown>/g)?.length, 3, result);
+    assert.match(systemTextOf(modelBodies[before]!), /JSON results are already parsed/);
     assert.match(result, /same.*?true/);
     assert.match(result, /tools\.get_swarm_result\(args:/);
     assert.match(result, /nextCursor/);
     assert.doesNotMatch(result, /tools\.ask_human/);
+  });
+
+  it("passes a signed MCP result field to a Streamable HTTP tool, preserves text and rejects errors", async () => {
+    const agent = await putAgent("signed-mcp-json", {
+      model: "anthropic/claude-haiku-5-5", builtins: ["codemode"],
+      mcpServers: [
+        { name: "camel", url: `${fakeUrl}/runtime-mcp`, auth: { type: "runtime" } },
+        { name: "crm", url: `${fakeUrl}/streamable-mcp` },
+      ],
+      toolIdentity: { subject: "user_1" },
+    });
+    const before = modelBodies.length;
+    scriptedReplies.push(
+      [{ type: "tool_use", name: "codemode", input: { code: `
+        const query = connection => tools.camel__connections_query({connection});
+        const result = await query('{"sessionId":"abc","ok":true}');
+        const lookup = await tools.crm__lookup({id: result.sessionId});
+        const values = await Promise.all(["[1,\\n2]", "0", "false", "null", "plain text", '"false"'].map(query));
+        const denied = p => p.then(() => false, e => String(e).includes("denied"));
+        if (!await denied(query("denied"))) throw Error("expected signed MCP rejection");
+        if (!await denied(tools.crm__lookup({id: "denied"}))) throw Error("expected Streamable HTTP rejection");
+        return JSON.stringify([typeof result, result.sessionId, result.ok, lookup.record.id, ...values]);
+      ` } }],
+      [{ type: "text", text: "Done" }],
+    );
+    assert.equal((await agent.run("Check result types")).status, "completed");
+    const blocks = modelBodies[before + 1]!.messages!.at(-1)!.content as { content: string }[];
+    const expected = ["object", "abc", true, "abc", [1, 2], 0, false, null, "plain text", "false"];
+    assert.ok(blocks[0]!.content.includes(JSON.stringify(expected)), blocks[0]!.content);
   });
 
   it("parses complete nested MCP JSON beyond the model's 50 KiB output limit across an approval", async () => {
@@ -853,11 +897,11 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
     scriptedReplies.push(
       [{ type: "tool_use", name: "codemode", input: { code: `
         const id = "x".repeat(60_000);
-        const raw = await tools.mcp.crm__lookup({id});
-        console.log("received " + raw.length + " characters");
-        const {record, status} = JSON.parse(raw);
+        const result = await tools.mcp.crm__lookup({id});
+        const {record, status} = result;
+        console.log("received " + record.id.length + " characters");
         await tools.web_fetch({url: "https://example.org/403", maxChars: 100});
-        return "lookup=" + status + "|" + (record.id === id);
+        return "lookup=" + status + "|" + (record.id === id) + "|" + typeof result;
       ` } }],
       [{ type: "text", text: "Done" }],
     );
@@ -866,7 +910,7 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
     assert.equal((await agent.answerInput(paused.inputs[0]!.id, { approved: true })).status, "completed");
     assert.equal(mcpCalls.length - calls, 1, "replay must reuse the stored result");
     const message = JSON.stringify(modelBodies[before + 1]!.messages?.at(-1));
-    assert.ok(message.includes("lookup=active|true"), message.slice(0, 1000));
+    assert.ok(message.includes("lookup=active|true|object"), message.slice(0, 1000));
     assert.ok(!message.includes("x".repeat(1000)));
   });
 

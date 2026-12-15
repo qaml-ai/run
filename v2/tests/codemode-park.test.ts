@@ -196,6 +196,10 @@ test("codemode explains non-callable values and keeps the record of completed to
     return lastToolResultText((await root.context(BACKGROUND_CONTEXT)).messages);
   };
 
+  const missingFs = await run('return await fs.readdir("/workspace")');
+  assert.ok(missingFs.isError);
+  assert.match(missingFs.text, /ReferenceError: .*fs.*not defined[\s\S]*Hint: fs needs the files builtin.*searchTools/);
+
   const tagged = await run('const r = await tools.bot__post_in_chat({text:`### Bot\nFichier `.env` local.\nFin.`});\nreturn r');
   assert.ok(tagged.isError);
   assert.match(tagged.text, /Script error:\nTypeError: not a function\s+at .*codemode\.js:2:/);

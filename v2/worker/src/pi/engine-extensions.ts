@@ -1560,7 +1560,7 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
     t.registry.install(createCamelRunImageStorageExtension(cfg.tenantId, mediaBucket));
   }
   if (!snap.extension("camelrun-codemode-attach-output")) {
-    t.registry.install(createCodemodeAttachOutputExtension({ store: codemodeAttachmentStore }));
+    t.registry.install(createCodemodeAttachOutputExtension({ store: codemodeAttachmentStore, mcpTools: t.mcpToolMeta }));
   }
   if (t.obsCapture && !snap.extension("camelrun-observability")) {
     t.registry.install(createCamelRunObservabilityExtension(t.obsCapture));

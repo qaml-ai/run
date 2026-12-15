@@ -264,7 +264,7 @@ function asArgsObject(raw: unknown): Record<string, unknown> {
   return raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
 }
 
-function extractNestedResultText(result: ToolExecutionResult): string {
+export function extractNestedResultText(result: ToolExecutionResult): string {
   const parts = (result.output ?? [])
     .filter((b): b is Extract<Block, { type: "text" }> => b.type === "text" && typeof b.text === "string")
     .map((b) => b.text);
@@ -402,16 +402,22 @@ export function createCodemodeAttachmentsExtension(options: {
  * waiter restores it on first delivery and replay. Do this last, after history and images
  * saw the original blocks. Match Pi's textOf (newlines between text blocks, no images).
  */
-function nestedTextResult(result: ToolExecutionResult): ToolExecutionResult | undefined {
-  if (result.isError || result.structuredOutput !== undefined || !result.output?.length) return;
-  const text = extractNestedResultText(result);
-  if (!text) return;
-  const details = { camelRunNestedText: text, ...(result.details === undefined ? {} : { original: result.details }) };
+function nestedTextResult(result: ToolExecutionResult, mcp: boolean): ToolExecutionResult | undefined {
+  if (result.isError) return;
+  const { structuredOutput } = result;
+  let { details } = result;
+  if (structuredOutput === undefined) {
+    const text = extractNestedResultText(result);
+    if (!text) return;
+    details = { camelRunNestedText: text, ...(details === undefined ? {} : { original: details }) };
+  } else if (!mcp) return;
+  // V2-L63: Pi stores MCP values directly. Apply the same replay guard to them.
   // Pi writes NestedCallDoc as one JSON row. Leave room in the 2 MiB DO SQLite row
   // for the revision envelope and count JSON escaping as well as UTF-8.
-  if (Buffer.byteLength(JSON.stringify({ details, diagnostics: result.diagnostics, usage: result.usage })) > 2_000_000) {
+  if (Buffer.byteLength(JSON.stringify({ details, structuredOutput, diagnostics: result.diagnostics, usage: result.usage })) > 2_000_000) {
     return {
       ...result,
+      structuredOutput: undefined,
       isError: true,
       output: [{ type: "text", text: "Tool succeeded but its result exceeds the SQLite replay limit. Request fewer fields or smaller pages." }],
     };
@@ -426,6 +432,7 @@ function nestedTextResult(result: ToolExecutionResult): ToolExecutionResult | un
  */
 export function createCodemodeAttachOutputExtension(options: {
   store: CodemodeAttachmentStore;
+  mcpTools?: ReadonlyMap<string, unknown>;
   codemodeToolName?: string;
 }): Extension {
   const codemode = options.codemodeToolName ?? "codemode";
@@ -434,7 +441,7 @@ export function createCodemodeAttachOutputExtension(options: {
     hooks: [
       hook(ToolTask, {
         afterTool(call: ToolHookCall, result: ToolExecutionResult) {
-          if (call.parent) return nestedTextResult(result);
+          if (call.parent) return nestedTextResult(result, options.mcpTools?.has(call.name) === true);
           if (call.name !== codemode) return;
           return attachCodemodeImages(call.id, result, options.store);
         },

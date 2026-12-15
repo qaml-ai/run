@@ -72,6 +72,7 @@ import type { McpCredentialsDropped } from "../lib/mcp-redirect.ts";
 import {
   createSafeMcpFetch,
   hasServerTasksCapability,
+  parseMcpText,
   parseToolTaskSupport,
   probeMcpServerCapabilities,
   type DiscoveredMcpToolMeta,
@@ -113,6 +114,7 @@ import type {
 import { compileGlob } from "../camelfs/objects.ts";
 import { tmpScratch, type TmpScratchEntry, createCloudflareImageProcessor, isTempScratchPath, isVirtualSkillsPath, resolveCamelEnvPath, vmExecTimeoutS } from "./camelfs-env.ts";
 import { persistPiImage } from "./image-storage.ts";
+import { extractNestedResultText } from "./codemode-attachments.ts";
 import { assertWorkspaceWritable, deniesWrite, hasWorkspacePolicy, isRestricted, type WorkspaceAccess } from "../lib/workspace-access.ts";
 import { createProviderRequestHook, responseCost, wasReasoningRetried, type RetriedUsage, type PendingCost } from "./models.ts";
 import { concreteModelId } from "../model-ids.ts";
@@ -1624,6 +1626,15 @@ export function createCamelRunBillingExtension(
 
 // ---- 6. CamelRun MCP Extension (`@earendil-works/pi-mcp` + signed-runtime elicitation via ToolPark) ----
 
+// V2-L63: Pi gives scripts only text unless the tool declares a result schema.
+// Keep the blocks for the model and image capture. Only the value goes to the script.
+function mcpResult(value: unknown, isError = false): ToolExecutionResult {
+  // invokeMcpTool already decodes text. Only parse remaining content blocks.
+  const result = formatToolOutput(value, { structuredOutput: !isError, isError });
+  if (isError || result.structuredOutput !== undefined) return result;
+  return { ...result, structuredOutput: parseMcpText(extractNestedResultText(result)) };
+}
+
 export { createSafeMcpFetch };
 
 export interface CamelRunMcpExtensionOptions {
@@ -1775,6 +1786,7 @@ async function discoverStandardMcpTools(
           name: qualifiedName,
           description: remoteTool.description || `MCP tool ${remoteName} from ${server.name}`,
           parameters,
+          structuredOutputSchema: unknown(),
           ...(deferred ? { deferred: true as const } : {}),
           async execute(args, _api, context) {
             const decision = decideMcpTaskAugmentation({
@@ -1818,7 +1830,7 @@ async function discoverStandardMcpTools(
                   `MCP tool '${remoteName}' returned a task for a non-task-augmented call`,
                 );
               }
-              return formatToolOutput({ content: toLlmContent(result) }, { isError: Boolean(result.isError) });
+              return mcpResult({ content: toLlmContent(result) }, Boolean(result.isError));
             } finally {
               await callClient.close().catch(() => {});
             }
@@ -1900,6 +1912,7 @@ function buildStatelessMcpTool(
     name: discovered.qualifiedName,
     description: discovered.schema.description,
     parameters: discovered.schema.parameters,
+    structuredOutputSchema: unknown(),
     ...(isDirectOnly ? { callers: ["model"] as const } : {}),
     ...(deferred ? { deferred: true as const } : {}),
     async execute(
@@ -1982,7 +1995,7 @@ function buildStatelessMcpTool(
           context.abortSignal,
           mcpInput,
         );
-        return formatToolOutput(res);
+        return mcpResult(res);
       } catch (error) {
         if (!(error instanceof McpInputRequired)) throw error;
 

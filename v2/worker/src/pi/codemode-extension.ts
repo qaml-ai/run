@@ -294,6 +294,9 @@ export function rewriteCodemodeFailureOutput(
   let suffix = text.includes(note) ? "" : "\n" + note;
   if (code) suffix += notCallableHint(text, code);
   if (/Intl.*not defined/.test(text)) suffix += "\n" + DATE_HINT;
+  if (/ReferenceError: ['"]?fs['"]? is not defined/.test(text)) {
+    suffix += '\nHint: fs needs the files builtin. Use searchTools("file") to find registered file tools.';
+  }
   if (code && /\bundefined\b/i.test(text) && !text.includes("Missing store() key(s):")) {
     const missing = new Set<string>();
     for (const match of code.matchAll(/\bload\s*\(\s*(?:"([^"\\]+)"|'([^'\\]+)')\s*\)/g)) {
@@ -715,13 +718,15 @@ export function gateCodemodeSection<T extends PromptSection>(
       const extraction = globals.some(g => g.name === "camelrun.extract");
       const files = callable.has("write") && globals.some(g => g.name === "fs.writeFile");
       const web = webInstructions(callable, globals.some(g => g.name === "__get"), files);
+      const mcp = extensions.some(ext => ext.namespace?.name === "mcp") &&
+        "MCP JSON results are already parsed. Other text stays a string.";
       const reads = callable.has("read") && callable.has("list_files") &&
         'Missing file? Check await fs.readdir(parent) (root: "") or await tools.list_files({path: parent, recursive: false, at}) for the same revision.';
       const writes = files && "fs.writeFile(path, content) and tools.write({path, content}) accept string, Uint8Array or ArrayBuffer. Await writes to a writable workspace path (/tmp is ephemeral scratch shared with bash while the VM runs; save persistent files under /workspace). For approval use tools.write with text.";
       const children = ["delegate", "spawn_agent", "wait_agent", "map_agents", "run_agents", "run_workflow"].some(name => callable.has(name))
         && 'New workers inherit the host repo on refs/heads/sub/<slug> by default (branch: "none" opts out). Where supported, collect copies matches by blob hash to collected/<child>/... or collectTo before ephemeral cleanup.';
-      if (!extraction && !reference && !web && !reads && !writes && !children) return rendered;
-      return [rendered, reads, writes, web, children, extraction && EXTRACT_DOC, reference].filter(Boolean).join("\n\n");
+      if (!extraction && !reference && !web && !mcp && !reads && !writes && !children) return rendered;
+      return [rendered, mcp, reads, writes, web, children, extraction && EXTRACT_DOC, reference].filter(Boolean).join("\n\n");
     },
   };
 }
