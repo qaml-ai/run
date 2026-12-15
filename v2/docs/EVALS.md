@@ -69,7 +69,7 @@ Check `issues`, `issuesTruncated`, delivery drops and freshness lag before inter
 
 - **Prevent** cases flag failures, tool errors or loops, issue examples including recoveries, and
   unsuccessful or retried schema and rubric checks. A tool error can lead to a perfectly good recovery.
-  Check the evidence before forbidding a claim. The graders check the resulting answer.
+  Check the evidence before forbidding a claim.
 - **Preserve** cases use completed runs without those signals. A short answer can suggest an exact
   or JSON check. Completion alone does not prove correctness. Pair a failed lookup case with a
   confirmed refund case so a blanket refusal cannot pass both.
@@ -82,10 +82,16 @@ Treat traffic as untrusted. Inspect prompts, answers and rubrics for sensitive i
 before saving. Recognized credentials and emails are masked or omitted, but automatic redaction is incomplete.
 A draft retains proposed case content in the tenant eval store. Deleting the source agent or purging the
 source run from the user index makes the draft unavailable. Accepted cases stay in the versioned set.
-A draft starts at `source.turn: 1`. In **Start at**, choose a later turn after a tool round if you want to
-test how the agent interprets its results. Save the draft before accepting. Acceptance copies the source
-and graders into the set. Editing the prompt changes the task description for judges and leaves the
-recorded input intact.
+Drafts prefer a deterministic `tool_call` check on the last recorded tool and its outcome. For a run
+with nested codemode calls, the check uses the outer codemode call. A failed call can be the point of
+the test. Add a rubric to check how the agent explains the failure. Drafts keep explicit goals,
+outcome rubrics and missed-goal checks, and can suggest a judge when no deterministic check fits.
+
+Each draft's `summary` shows the agent, run, turn and graders. **Accept** adds it to `defaultSlug`
+(`suggested-<source agent ID>`), creating the set if needed. **Edit** lets you choose a different set,
+edit graders or change **Start at** from turn 1 to a later decision. Only calls from the selected turn
+onward count. Check the graders when changing turns and save edits before accepting. Editing the prompt
+changes the task description for judges and leaves the recorded input intact.
 
 | Review step | Request |
 | --- | --- |
@@ -93,11 +99,11 @@ recorded input intact.
 | Inspect | `GET /v2/evals/suggestions/:id` returns the case, evidence, coverage and revision. Reads need `agent:read`. |
 | Edit | `PUT /v2/evals/suggestions/:id` with `{revision,case}`. Keep the case ID, agent ID and run ID. You can change `case.source.turn`. Supply explicit graders. Code graders are forbidden. Use the returned revision for the next decision. |
 | Dismiss | `POST /v2/evals/suggestions/:id/dismiss` with `{revision}`. The draft body is removed and its fingerprint stays dismissed. |
-| Accept | `POST /v2/evals/suggestions/:id/accept` with `{"revision":2,"slug":"support","expectedVersion":4}`. Use 0 to create a set. |
+| Accept | `POST /v2/evals/suggestions/:id/accept` with `{"revision":2}`. Optionally set `slug` to choose a destination and `expectedVersion` to require a particular version (0 to require a new set). |
 
-All writes also require `agent:run`. Acceptance appends to the reviewed set version, preserving existing
+All writes also require `agent:run`. Acceptance appends to the latest set version, preserving existing
 cases and defaults. The reply includes `accepted: {slug,version,caseId}`. Repeat the same acceptance after
-a lost reply to get the same receipt. A stale revision, changed set or case ID collision returns 409.
+a lost reply to get the same receipt. A stale revision, version mismatch or case ID collision returns 409.
 Review both the draft and set again before retrying.
 
 ## Improve an agent or definition
@@ -271,9 +277,9 @@ Use the agent ID and run ID from your tenant. Choose a one-based `turn` from
 ```json
 {
   "id": "lookup-timeout",
-  "source": { "agentId": "agt_a", "runId": "run_b", "turn": 2 },
+  "source": { "agentId": "agt_a", "runId": "run_b", "turn": 1 },
   "input": { "prompt": "Explain the outcome of the refund lookup." },
-  "graders": [{ "type": "contains", "value": "timed out" }]
+  "graders": [{ "type": "tool_call", "name": "lookup", "status": "failed" }]
 }
 ```
 
@@ -308,7 +314,10 @@ For a self-improvement test, run a control and a proposed change together. The e
   suggestion. Use providers authorized for that data. If the agent or run is deleted, the user is
   purged, or history or the turn is unavailable, the trial returns `run_error` with
   `error.code: "replay_unavailable"`. Other cases continue. There is no live fallback.
-- Graders see the new final answer. LLM judges use `input.prompt` as the task description. A `code`
+- LLM judges see `input.prompt`, the new final answer and a work log labeled as replayed. The log
+  includes matched tool names, outcomes and redacted result excerpts from the trial, excluding calls
+  before the cut and unused rounds. It is limited to 12,000 characters overall and at most 2,000
+  characters per result. Choose a judge provider authorized to see this data. A `code`
   grader reports a grader error because replay has no sandbox. Remove `source` in a new set version
   to run a prompt with a live agent and its tools.
 - Read `results[].source` and `results[].replay.calls` in the run view or `eval_run_get`. An unmatched
@@ -330,6 +339,7 @@ Each grader requires a `type`. Optional `id` names it in results and uses 1–64
 | `regex` | `pattern`, `flags?` | The final text matches a JavaScript regular expression. Flags can use `gimsuy`. |
 | `json_match` | `path?`, `equals?` | The JSON value at `path` deep-equals `equals`. Use a path like `order.items[0].id` or omit it to compare the whole value. Omit `equals` to use `expected.output` at the same path. |
 | `output_schema` | `schema` | The answer as JSON validates against this JSON Schema. |
+| `tool_call` | `name`, `status` | Requires a recorded case. `ok` or `failed` requires at least one replayed call with that name and outcome. `absent` requires no call with that name. Checks all matched calls from the chosen turn onward, even if the judge log is truncated. |
 | `code` | `command`, `timeoutSeconds?`, `env?`, `cwd?` | Runs the command as the verify step in the trial's own sandbox after the agent finishes. Exit 0 passes. A final stdout line such as `{"score":0.7}` sets the score. Otherwise it is 1 for a pass and 0 for a fail. Use at most one code grader per case. |
 | `llm` | `rubric`, `judge: { model }`, `passThreshold?` | Uses the same prompt and verdict parser as the in-run outcome grader, plus a score from 0 to 1. Supply an explicit judge model. With `passThreshold` set (0–1), the score must meet or exceed it. Otherwise a `satisfied` verdict passes. |
 

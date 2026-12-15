@@ -7,6 +7,8 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { normalizeEvalSetInput } from "../worker/src/evals/graders.ts";
 import { buildJudgeItems, chunkJudgeItems, judgeKey, judgeMetadataOf, type PendingJudgeRow } from "../worker/src/evals/judging.ts";
+import { nodeSqlStorage } from "./helpers/node-sql.ts";
+import { workerHooks } from "./helpers/worker-hooks.ts";
 
 const set = normalizeEvalSetInput({
   defaults: { graders: [{ type: "llm", rubric: "Polite", judge: { model: "mock/echo" } }] },
@@ -31,6 +33,22 @@ const rows: PendingJudgeRow[] = [
 ];
 
 describe("evals judge planning", () => {
+  it("adds replay evidence storage without rewriting answers pending from an older worker", async t => {
+    const hooks = workerHooks();
+    t.after(() => hooks.deregister());
+    const { listEvalSets } = await import("../worker/src/evals/store.ts");
+    const sql = nodeSqlStorage();
+    t.after(() => sql.db.close());
+    const agent = { ensureSql() {}, ctx: { storage: { sql } } } as unknown as Parameters<typeof listEvalSets>[0];
+    sql.exec("CREATE TABLE eval_results (answer_text TEXT, pending_json TEXT)");
+    sql.exec(`INSERT INTO eval_results VALUES ('previous answer', '["llm"]')`);
+    listEvalSets(agent);
+    listEvalSets(agent);
+    const row = sql.exec("SELECT judge_work, answer_text FROM eval_results").one();
+    assert.equal(row.judge_work, null);
+    assert.equal(row.answer_text, "previous answer");
+  });
+
   it("builds one item per pending judge, with its own model, prompt and metadata", () => {
     const items = buildJudgeItems(set, rows);
     assert.equal(items.length, 4);
@@ -51,6 +69,15 @@ describe("evals judge planning", () => {
     assert.deepEqual(again, first);
     assert.deepEqual(chunkJudgeItems(again, 3), chunkJudgeItems(first, 3));
     assert.deepEqual(first.map((i) => judgeKey(i.metadata)), [...first.map((i) => judgeKey(i.metadata))].sort());
+  });
+
+  it("keeps replay evidence on its own trial when rebuilding pending judge prompts", () => {
+    const work = "Tool calls replayed from the recording in this trial. lookup failed";
+    const [first, second] = buildJudgeItems(set, [rows[1], { ...rows[2], work }]);
+    assert.match(first.prompt, /<work_log[^>]*>\nTool calls replayed.*lookup failed\n<\/work_log>/);
+    assert.doesNotMatch(first.prompt, /no tool calls/);
+    assert.match(second.prompt, /no tool calls/);
+    assert.doesNotMatch(second.prompt, /lookup/);
   });
 
   it("matches verdicts by trial and grader from item metadata, never by position", () => {

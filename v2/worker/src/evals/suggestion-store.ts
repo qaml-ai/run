@@ -38,7 +38,8 @@ export function saveDrafts(t: Agent, drafts: Suggestion[]): number {
         // Keep reviewed text and its source together. Never refresh an edited or closed draft.
         if (prev.state === "draft" && !prev.edited && prev.coverage.until <= d.coverage.until &&
             !(prev.direction === "prevent" && d.direction === "preserve" && !prev.eventMissOnly) &&
-            (prev.reason !== d.reason || prev.sampleSize !== d.sampleSize || JSON.stringify(prev.evidence) !== JSON.stringify(d.evidence))) {
+            (prev.reason !== d.reason || prev.sampleSize !== d.sampleSize || JSON.stringify(prev.evidence) !== JSON.stringify(d.evidence) ||
+             JSON.stringify(prev.case.graders) !== JSON.stringify(d.case.graders))) {
           d.revision = prev.revision + 1;
           sql.exec("UPDATE eval_suggestions SET body = ? WHERE id = ?", JSON.stringify(d), d.id);
         }
@@ -48,14 +49,32 @@ export function saveDrafts(t: Agent, drafts: Suggestion[]): number {
   });
 }
 
+export function defaultSlug(draft: Suggestion) {
+  return "suggested-" + draft.evidence[0].agentId;
+}
+
+export function preview(draft: Suggestion) {
+  const { source, graders = [] } = draft.case;
+  const task = source ? `Replay ${source.agentId} / ${source.runId} / turn ${source.turn}` : "Run prompt";
+  const checks = graders.map(g => {
+    const check = g.type === "tool_call" ? `${g.name} (${g.status})` : g.type === "llm" ? "LLM rubric" : g.type;
+    return g.required === false ? check + " (optional)" : check;
+  }).join(", ").replace(/\s+/g, " ");
+  return {
+    summary: `${task} · ${checks.length > 200 ? checks.slice(0, 199) + "…" : checks}`,
+    defaultSlug: defaultSlug(draft),
+  };
+}
+
 export function listDrafts(t: Agent, target?: Target, cursor?: string) {
   const sql = storage(t);
   const rows = sql.exec<{ rowid: number; body: string }>(`SELECT rowid, body FROM eval_suggestions
     WHERE state = 'draft' AND (?1 IS NULL OR target = ?1) AND rowid < ?2 ORDER BY rowid DESC LIMIT 11`,
     target ? JSON.stringify(target) : null, cursor ? Number(cursor) : Number.MAX_SAFE_INTEGER).toArray();
   const suggestions = rows.slice(0, 10).map(row => {
-    const { id, revision, direction, reason, sampleSize, target, goal, evidence } = JSON.parse(row.body) as Suggestion;
-    return { id, revision, direction, reason, sampleSize, target, goal,
+    const draft = JSON.parse(row.body) as Suggestion;
+    const { id, revision, direction, reason, sampleSize, target, goal, evidence } = draft;
+    return { id, revision, direction, reason, sampleSize, target, goal, ...preview(draft),
       exampleRunId: evidence[0].runId, sourceAgentId: evidence[0].agentId };
   });
   return { suggestions, nextCursor: rows.length > 10 ? String(rows[9].rowid) : null };
@@ -66,7 +85,7 @@ export function getDraft(t: Agent, id: string, writing: boolean): Suggestion {
 }
 
 export type Decision = { revision: number } & (
-  | { action: "accept"; slug: string; expectedVersion: number }
+  | { action: "accept"; slug: string; expectedVersion?: number }
   | { action: "edit"; case: unknown }
   | { action: "dismiss" }
 );
@@ -75,7 +94,7 @@ export function reviewDraft(t: Agent, id: string, decision: Decision): Suggestio
   const sql = storage(t);
   const { draft, expectedVersion } = read(sql, id, true);
   if (decision.action === "accept" && draft.accepted?.slug === decision.slug &&
-      decision.expectedVersion === expectedVersion && decision.revision === draft.revision - 1) return draft;
+      (decision.expectedVersion ?? null) === expectedVersion && decision.revision === draft.revision - 1) return draft;
   if (draft.state !== "draft" || decision.revision !== draft.revision) {
     throw apiError("conflict", "Suggestion changed. Review the latest revision.");
   }
@@ -88,7 +107,7 @@ export function reviewDraft(t: Agent, id: string, decision: Decision): Suggestio
   if (decision.action === "accept") {
     const { slug, expectedVersion } = decision;
     const set = getEvalSet(t, slug);
-    if ((set?.version ?? 0) !== expectedVersion || set?.cases.some(c => c.id === id)) {
+    if ((expectedVersion !== undefined && (set?.version ?? 0) !== expectedVersion) || set?.cases.some(c => c.id === id)) {
       throw apiError("eval_set_version_mismatch", "Set changed or case already exists. Review the current set.");
     }
     // Read the actual stored graders, including any masked env, inside the object. Nothing is

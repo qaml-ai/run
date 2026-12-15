@@ -53,11 +53,14 @@ const hints = {
 
 function SourceCase({ id }: { id: string }) {
   const [show, setShow] = useState(false);
-  const source = useApi<{ case: unknown }>(show ? `/v2/evals/suggestions/${encodeURIComponent(id)}` : undefined);
+  const source = useApi<{ summary: string; case: unknown }>(show ? `/v2/evals/suggestions/${encodeURIComponent(id)}` : undefined);
   return (
     <Disclosure title={`Suggested eval · ${id}`} open={show} onOpenChange={setShow}>
       <ErrorAlert error={source.error} />
-      {source.data && <CodeBlock code={pretty(source.data.case)} language="json" />}
+      {source.data && <>
+        <p className="break-words">{source.data.summary}</p>
+        <CodeBlock code={pretty(source.data.case)} language="json" />
+      </>}
     </Disclosure>
   );
 }

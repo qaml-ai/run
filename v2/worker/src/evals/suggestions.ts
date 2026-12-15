@@ -12,6 +12,7 @@ import type { AuthContext, Env } from "../types.ts";
 import { mine, type Coverage, type Issue, type Target } from "./mine.ts";
 import { assertEvalSlug } from "./graders.ts";
 import { evalsStub } from "./store.ts";
+import { defaultSlug, preview } from "./suggestion-store.ts";
 
 export async function collectSuggestions(env: Env, tenantId: string, target: Target, goal?: string) {
   const until = Date.now();
@@ -98,15 +99,16 @@ export async function handleSuggestions(env: Env, auth: AuthContext, action: Act
       throw apiError("invalid_request", "A positive suggestion revision is required");
     }
     if (action === "accept") {
-      if (typeof expectedVersion !== "number" || !Number.isSafeInteger(expectedVersion) || expectedVersion < 0) {
-        throw apiError("invalid_request", "Provide expectedVersion (0 for a new set)");
+      if (expectedVersion !== undefined && (typeof expectedVersion !== "number" || !Number.isSafeInteger(expectedVersion) || expectedVersion < 0)) {
+        throw apiError("invalid_request", "expectedVersion must be a non-negative integer (0 for a new set)");
       }
-      return store.evalReviewDraft(id, { action, revision, slug: assertEvalSlug(args.slug), expectedVersion });
+      const slug = assertEvalSlug(args.slug === undefined ? defaultSlug(draft) : args.slug);
+      return store.evalReviewDraft(id, { action, revision, slug, expectedVersion });
     }
     return store.evalReviewDraft(id, action === "edit" ? { action, revision, case: args.case } : { action, revision });
   };
   const result = await review();
-  return { ...result, evidence: result.evidence.filter(r => runs.has(r.runId)) };
+  return { ...result, ...preview(result), evidence: result.evidence.filter(r => runs.has(r.runId)) };
 }
 
 export async function suggestionTarget(env: Env, tenantId: string, args: Record<string, unknown>) {

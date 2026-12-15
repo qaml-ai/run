@@ -14,8 +14,9 @@ export interface PendingJudgeRow {
   trial: number;
   /** Ids of the trial's LLM graders still to run. */
   graderIds: string[];
-  /** The agent's full final answer (kept only while judges are pending). */
+  /** Bounded final answer and replay evidence, kept only while judges are pending. */
   answer: string;
+  work?: string;
 }
 
 export type JudgeMetadata = {
@@ -55,7 +56,7 @@ export function buildJudgeItems(set: Pick<EvalSet, "defaults" | "cases">, rows: 
       const g = graders.find((x) => x.id === graderId);
       if (!g || g.type !== "llm") continue;
       items.push({
-        prompt: judgePrompt(g as LlmGrader, c.input.prompt, row.answer),
+        prompt: judgePrompt(g as LlmGrader, c.input.prompt, row.answer, row.work),
         target: { config: { model: g.judge.model, builtins: [], instructions: JUDGE_INSTRUCTIONS } },
         metadata: { variant: row.variant, caseId: row.caseId, trial: row.trial, graderId },
       });
