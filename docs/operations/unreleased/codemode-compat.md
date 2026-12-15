@@ -16,3 +16,7 @@ for time zones and daylight saving.
 
 `grep_files` accepts leading `(?i)`, `(?m)` and `(?s)` flags. An invalid regular expression
 returns literal matches and a `warning`, including when nothing matches.
+
+When QuickJS reports “not a function”, codemode now suggests escaping backticks in
+template literals or renaming a local variable that shadows a helper like `text()`.
+Check the list of completed tool calls before retrying a failed script.

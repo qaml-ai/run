@@ -584,6 +584,7 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
     assert.equal((await scripts.run("classify")).status, "completed");
     const description = modelBodies.at(-1)!.tools?.find(tool => tool.name === "codemode")?.description ?? "";
     assert.match(description, /262,144.*store only extracted data/);
+    assert.match(description, /Escape backticks in template literals.*shadowing globals like text\(\)/);
     const scriptPrompt = systemTextOf(modelBodies.at(-1)!);
     assert.doesNotMatch(scriptPrompt, childGuidance);
     assert.match(scriptPrompt, /<codemode>[\s\S]*camelrun\.decide[\s\S]*Default cloudflare\/clef-2[\s\S]*<\/codemode>/);

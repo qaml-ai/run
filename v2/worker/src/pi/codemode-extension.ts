@@ -179,6 +179,7 @@ export function createCamelRunCodemodeExtension(
           ...tool,
           description: tool.description +
             "\nStore at most 262,144 characters of JSON per value, store only extracted data. Changes commit only if the script succeeds." +
+            " Escape backticks in template literals and avoid shadowing globals like text()." +
             " No Node, raw network or timers. See enabled fetch and file helpers in the system prompt. " + DATE_HINT,
           execute: (args, api, context) =>
             executeParkableCodemode(args as CodemodeToolInput, api, context, {
@@ -255,6 +256,31 @@ function logIfResumeIncompatible(result: ToolExecutionResult | ToolPark, api: To
   }
 }
 
+// V2-L62: QuickJS can report the argument's column instead of the callee's.
+// Look only on the first stack frame's line. Keep template boundaries and
+// line numbers, but ignore calls and declarations in comments and strings.
+function notCallableHint(text: string, code: string): string {
+  const frame = /(?:^|\nScript error:\n)TypeError: not a function\s+at [^\n]*?\(codemode\.js:(\d+):\d+\)/.exec(text);
+  if (!frame) return "";
+  const source = code.replace(/\/\/[^\r\n]*|\/\*.*?\*\/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`/gs, token => {
+    const lines = token.replace(/[^\r\n]/g, "");
+    return token.startsWith("`") ? "`" + lines + "`" : " " + lines;
+  });
+  const line = source.split(/\r\n?|\n/)[Number(frame[1]) - 1] ?? "";
+  if (/`\.?[\w$]+(?:\.[\w$]+)*`/.test(line)) {
+    return "\nHint: Unescaped backticks end a template literal early and turn the next part into a tagged template call. Escape them as \\` or use single or double quotes.";
+  }
+  const declarations = source.matchAll(/\b(?:const|let|var|function)\s+(text|image|store|load|exit|api|searchTools|describeTool|describeNamespace|formatDateTime)\b(?!\$)/g);
+  const shadowed = new Set(Array.from(declarations, m => m[1]));
+  for (const [, name] of line.matchAll(/\b(?<!\$|\.\s*|\bfunction\s+)(\w+)\s*\(/g)) {
+    if (shadowed.has(name)) {
+      return `\nHint: The local declaration of ${name} shadows the codemode ${name}() function. Rename it` +
+        (name === "text" ? " or return the value instead." : ".");
+    }
+  }
+  return "";
+}
+
 export function rewriteCodemodeFailureOutput(
   result: ToolExecutionResult, code?: string, storeValues?: Readonly<Record<string, unknown>>,
 ): ToolExecutionResult {
@@ -266,6 +292,7 @@ export function rewriteCodemodeFailureOutput(
   const text = output.map(b => b.type === "text" ? b.text : "").join("\n");
   const note = "Note: Any store() changes made during this failed script were discarded.";
   let suffix = text.includes(note) ? "" : "\n" + note;
+  if (code) suffix += notCallableHint(text, code);
   if (/Intl.*not defined/.test(text)) suffix += "\n" + DATE_HINT;
   if (code && /\bundefined\b/i.test(text) && !text.includes("Missing store() key(s):")) {
     const missing = new Set<string>();
