@@ -244,6 +244,7 @@ import {
   createWebhookRecord,
   deleteWebhookRecord,
   listWebhookRecords,
+  sendOpsAlertTest,
   sendWebhookTest,
   updateWebhookRecord,
   processEventsQueueBatch,
@@ -2300,6 +2301,10 @@ app.patch("/v2/webhooks/:id", tenantRoute(async (c, auth) => {
 
 app.post("/v2/webhooks/:id/test", tenantRoute(async (c, auth) =>
   c.json({ delivery: await sendWebhookTest(c.env, auth.tenantId, param(c, "id")) }),
+));
+
+app.post("/v2/ops-alerts/test", tenantRoute(async (c, auth) =>
+  c.json(await sendOpsAlertTest(c.env, auth.tenantId)),
 ));
 
 app.delete("/v2/webhooks/:id", tenantRoute(async (c, auth) => {

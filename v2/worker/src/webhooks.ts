@@ -8,7 +8,8 @@ import type { WebhookCreateResult, WebhookDelivery, WebhookDeliveryResult, Webho
 import { getTenantStub } from "./tenant-rpc.ts";
 import { ApiError, type Env, type QueueMessagePayload } from "./types.ts";
 import { recordCriticalSignal } from "./critical-signal.ts";
-import { isOpsAlertEvent } from "./ops-alert-events.ts";
+import { apiError } from "./lib/error-codes.ts";
+import { isOpsAlertEvent, opsEmailRecipients } from "./ops-alert-events.ts";
 import type { TaskNotifyMessage } from "./lib/task-notify.ts";
 
 export type { WebhookCreateResult, WebhookView };
@@ -343,19 +344,52 @@ export async function sendWebhookTest(env: Env, tenantId: string, webhookId: str
   return delivery;
 }
 
+/** Queue both channels together, with separate retries. Recipient addresses stay in Worker config. */
+export async function dispatchOpsAlert(env: Env, item: WebhookMessage): Promise<void> {
+  if (!env.EVENTS_QUEUE) return deliverWebhookMessage(env, item, true);
+  if (!opsEmailRecipients(env).length) {
+    await env.EVENTS_QUEUE.send(item);
+    return;
+  }
+  await env.EVENTS_QUEUE.sendBatch([
+    { body: { ...item, opsDelivery: "webhooks" } },
+    { body: { ...item, opsDelivery: "email" } },
+  ]);
+}
+
+/** One fixed event, inline so the caller knows whether the receivers accepted it. */
+export async function sendOpsAlertTest(env: Env, tenantId: string): Promise<{ eventId: string }> {
+  if (tenantId !== env.OPS_ABUSE_ALERT_TENANT_ID?.trim()) throw apiError("forbidden", "Only the ops alert tenant can test alerts");
+  const eventId = randomId("evt", 16);
+  try {
+    await deliverWebhookMessage(env, { kind: "webhook", tenantId, eventType: "ops.test", eventId, createdAt: Date.now(), payload: {} }, true);
+  } catch {
+    throw apiError("ops_alert_test_failed", `Check receivers and delivery logs for ${eventId}`);
+  }
+  return { eventId };
+}
+
 export async function deliverWebhookMessage(
   env: Env, item: WebhookMessage, required = false, attempt = 1,
 ): Promise<void> {
+  const ops = isOpsAlertEvent(item.eventType) && item.tenantId === env.OPS_ABUSE_ALERT_TENANT_ID?.trim();
+  const recipients = ops ? opsEmailRecipients(env) : [];
+  // Keep the email sender and templates out of the tenant Worker's cold start.
+  const email = recipients.length ? await import("./ops-alert-email.ts") : null;
+  if (item.opsDelivery === "email") {
+    if (email) return email.sendOpsEmail(env, item, recipients);
+    console.error(JSON.stringify({ event: "ops_alert_email_failed", eventType: item.eventType, eventId: item.eventId, reason: "configuration_changed" }));
+    return;
+  }
   const tenant = getTenantStub(env, item.tenantId);
   // Re-read on every attempt: a webhook paused since the event was raised gets neither it nor its retries (V2-L19).
   const hooks = await tenant.listEnabledWebhookTargets();
-  if (isOpsAlertEvent(item.eventType) && item.tenantId === env.OPS_ABUSE_ALERT_TENANT_ID?.trim()
-    && !hooks.some((hook) => webhookSubscribes(hook.events, item.eventType))) {
-    // An ops alert with no receiver is an error, never a quiet drop: the tenant is missing, or none of its enabled
-    // webhooks subscribes to this type. The ops `health` report's `ops_alerts` check says which.
+  if (ops && !email?.opsEmailConfigured(env, recipients) && !hooks.some((hook) => webhookSubscribes(hook.events, item.eventType))) {
     console.error(JSON.stringify({ event: "ops_alert_undelivered", eventType: item.eventType, eventId: item.eventId, reason: OPS_ALERT_NO_RECEIVER }));
+    if (item.eventType === "ops.test" && !email) throw new Error(OPS_ALERT_NO_RECEIVER);
   }
-  if (hooks.length === 0) return;
+  const inlineEmail = item.opsDelivery ? null : email;
+  if (!hooks.length && !inlineEmail) return;
 
   const envelope = webhookEnvelope(item);
   const results: WebhookDeliveryResult[] = [];
@@ -384,7 +418,9 @@ export async function deliverWebhookMessage(
     const retryAfterMs = res.status === 429 || res.status === 503 ? parseRetryAfterMs(res.headers.get("retry-after")) : undefined;
     throw new WebhookRetryableError(`Webhook ${hook.id} failed with HTTP ${res.status}`, res.status, retryAfterMs);
   };
-  await Promise.allSettled(hooks.map((hook) => sendOne(hook).catch((error: unknown) => {
+  const sends = hooks.map(sendOne);
+  if (inlineEmail) sends.push(inlineEmail.sendOpsEmail(env, item, recipients));
+  await Promise.allSettled(sends.map((send) => send.catch((error: unknown) => {
     first ??= { error };
   })));
 
@@ -432,7 +468,7 @@ export async function deliverTaskNotifyMessage(env: Env, item: TaskNotifyMessage
   throw new WebhookRetryableError(`Task notification ${item.eventId} failed with HTTP ${res.status}`, res.status, retryAfterMs);
 }
 
-export const OPS_ALERT_NO_RECEIVER = "No enabled webhook of the ops alert tenant (OPS_ABUSE_ALERT_TENANT_ID) subscribes to this event";
+export const OPS_ALERT_NO_RECEIVER = "No ops alert email or enabled webhook subscribes to this event";
 
 /** How often a webhook that keeps working has its success recorded (V2-L12). */
 export const WEBHOOK_SUCCESS_RECORD_MS = 60_000;

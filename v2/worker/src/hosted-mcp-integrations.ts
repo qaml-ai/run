@@ -46,6 +46,7 @@ import {
   deleteWebhookRecord,
   listWebhookRecords,
   parseWebhookEvents,
+  sendOpsAlertTest,
   sendWebhookTest,
   updateWebhookRecord,
 } from "./webhooks.ts";
@@ -438,7 +439,7 @@ const integrationToolSchemas = lazy(() => {
       cursor: z.string().min(1).optional().describe("Previous nextCursor"),
     }),
     webhooksWrite: z.object({
-      action: z.enum(["create", "update", "delete", "test"]),
+      action: z.enum(["create", "update", "delete", "test", "test_ops_alert"]),
       webhookId: z.string().min(1).optional().describe("Webhook ID (wh_...); required for update, delete, and test"),
       url: z.string().min(1).optional().describe("HTTPS webhook destination URL (SSRF-checked)"),
       events: z.array(z.string()).nullable().optional()
@@ -792,7 +793,7 @@ export function registerIntegrationTools(d: IntegrationsToolDeps): void {
   d.register(
     "webhooks_write",
     "Configure or test webhooks",
-    "Create, update, delete, or test account webhooks. Plaintext secrets are never accepted or returned; creating, deleting, or changing URL/events requires confirm: true.",
+    "Create, update, delete, or test account webhooks. No plaintext secrets. Creating, deleting, or changing URL/events requires confirm: true. Only the ops alert tenant can send test_ops_alert.",
     schemas.webhooksWrite,
     WRITE_ANN,
     async (args) => {
@@ -841,6 +842,7 @@ export function registerIntegrationTools(d: IntegrationsToolDeps): void {
         });
       }
 
+      if (args.action === "test_ops_alert") return sendOpsAlertTest(d.env, tenantId);
       const id = args.webhookId?.trim();
       if (!id) throw new ApiError(400, "invalid_request", `webhookId is required for action '${args.action}'`);
 

@@ -7,11 +7,13 @@ type OutboxMessage = Omit<EmailMessage, "from"> & { from: Sender };
 type Entry = OutboxMessage & { messageId: string };
 const messages: Entry[] = [];
 
-export function emailConfigured(env: Env): boolean {
+type OutboxEnv = Pick<Env, "EMAIL" | "EMAIL_OUTBOX" | "CAMELFS_BACKEND" | "STRIPE_MODE">;
+
+export function emailConfigured(env: OutboxEnv): boolean {
   return Boolean(env.EMAIL || memoryOutbox(env));
 }
 
-export function memoryOutbox(env: Env): Entry[] | undefined {
+export function memoryOutbox(env: OutboxEnv): Entry[] | undefined {
   return env.EMAIL_OUTBOX === "memory" && !isProductionRuntime(env) ? messages : undefined;
 }
 

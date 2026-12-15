@@ -69,7 +69,7 @@ These are pending. Each warns in the deploy and, after 3 days, in the ops Health
 
 | Worker | Name | State | Make it required when |
 |---|---|---|---|
-| prod | `OPS_ABUSE_ALERT_TENANT_ID` | missing: no abuse, canary or analytics alert reaches anyone. The tenant exists (2026-12-09); it has no receiver webhook yet | a receiver webhook is subscribed and the var is set (below) |
+| prod and tenant | `OPS_ABUSE_ALERT_TENANT_ID` | Without this ID, ops alerts reach no receiver | the var is set and an email or webhook receiver is configured (below) |
 | prod | `CANARY_TENANT_KEY` | missing: the canary does not run | the canary tenant exists (below) |
 | prod | `EXA_API_KEY` | missing (account out of credit); search falls through to Brave | the Exa account has credit again |
 | prod | `CONSOLE_SESSION_SECRET` | missing: scan login on this Worker stays off although `SCAN_LOGIN_*` are set | scan login is meant to work |
@@ -205,23 +205,31 @@ tenant (`index1`) from product queries; its runs are real runs.
 
 ## Alerts
 
-Canary and analytics alerts go where abuse alerts go: the webhooks of the ops alert tenant (`OPS_ABUSE_ALERT_TENANT_ID`),
-delivered through the events queue with retries and signed like every camelRun webhook (`X-CamelRun-Signature`). Each
-alert is also a `console.error` JSON line with `event: "ops_alert"` in Workers Logs. Without `OPS_ABUSE_ALERT_TENANT_ID`,
-or when it names no tenant, or when none of that tenant's enabled webhooks subscribes to the alert's type, each alert
-also logs `ops_alert_undelivered`: an alert with no receiver is an error, never a quiet drop. The ops `health` report's
-`ops_alerts` check reads the tenant and its webhooks: `bad` when the variable is unset, the tenant does not exist or no
-enabled webhook subscribes to any ops alert; `warn` naming the types no webhook subscribes to; `ok` when every type in
-`OPS_ALERT_EVENT_TYPES` (`worker/src/ops-alert-events.ts`) has a receiver.
+Set `OPS_ABUSE_ALERT_TENANT_ID` to the ops alert tenant's ID for both email and webhook delivery. All alert types in
+`OPS_ALERT_EVENT_TYPES` (`worker/src/ops-alert-events.ts`), including abuse and dead-letter alerts, can use both channels.
+
+- `OPS_ALERT_EMAIL` lists recipients separated by commas. Each gets a separate email through Cloudflare Email Service
+  (`EMAIL`, `EMAIL_FROM`) with the event type, ID, time and JSON payload in plain text and HTML. No webhook is needed.
+- Enabled webhooks on the ops alert tenant receive the events they subscribe to, signed with `X-CamelRun-Signature`.
+
+`sendOpsAlert` writes an `ops_alert` line to Workers Logs. Email failures log `ops_alert_email_failed` with the event
+type, ID and reason. An alert with no receiver logs `ops_alert_undelivered`.
+
+The ops `health` report's `ops_alerts` check is `bad` if the tenant ID is unset, the tenant is missing or no alert has
+a receiver. Partial webhook coverage without email gives `warn` and lists the uncovered types. Email or full webhook
+coverage gives `ok`. Test delivery below to verify receipt.
 
 ### Events queue retries and the dead-letter queue
+
+Email and webhook deliveries use separate queue messages. A webhook retry cannot repeat a successful email. The queue
+retries transient email failures for all recipients together, so a recipient can get the same event ID twice.
 
 The events consumer tries a message 6 times (`max_retries: 5`), 30 s apart and doubling (30 s, 1, 2, 4 and 8 minutes;
 a receiver's `Retry-After` wins, at most 5 minutes). The last failure logs `event_delivery_exhausted` at error level, and
 the platform moves the message to `<queue>-dlq` (`camelrun-v2-prod-events-dlq` in production). The Worker consumes that
 queue too (`events-dlq.ts`): it logs `event_dead_lettered`, writes an `event_dead_lettered` point to Analytics Engine
-and sends `ops.event_dead_lettered` inline. If that inline alert fails 4 times, it logs `event_dead_letter_alert_failed`
-and drops the message. The dead-lettered message's payload is never logged.
+and sends `ops.event_dead_lettered` inline. Its retries repeat both channels. If that inline alert fails 4 times,
+it logs `event_dead_letter_alert_failed` and drops the message. The dead-lettered message's payload is never logged.
 
 ```sql
 SELECT blob2 AS tenant, blob7 AS what, count() AS n
@@ -234,36 +242,53 @@ GROUP BY tenant, what ORDER BY n DESC LIMIT 50
 |---|---|---|
 | `ops.canary_failed` | a canary tick had a failed check | `tick`, `failed: [{ check, model, httpStatus, code, detail }]`, `passed` |
 | `ops.analytics_alert` | a failure class reached its threshold in the last 15 minutes | `tick`, `window`, `spikes: [{ class, count, threshold, models }]` |
+| `ops.speed_alert` | time to first tool crossed the p90 threshold | `tick`, `window`, `metric`, `threshold_ms`, `runs`, `p50_ms`, `p90_ms`, `p99_ms`, `by_boot_source_and_size` |
 | `ops.funding_blocked` | an operator tenant got a 402 `monthly_cap_exceeded` or `insufficient_credits`; at once, at most once an hour per tenant | `tenantId`, `code`, `message`, `model`, `billing`, `surface`, `headroom` |
 | `ops.funding_warning` | the cron found an operator tenant at 80% or 100% of its cap (once per month per cap value), a day's spend over 3x its trailing rate (once a day), or an operator tenant on prepaid billing (once a day) | `tenantId`, `warnings: [{ kind, detail }]`, `headroom` |
 | `ops.customer_attention` | the hourly cron found an account that signed up in the last 14 days (not staff, not an operator account) whose first 3 finished runs include a failure, or whose runs failed twice in a row; at most once a day per account and never twice for the same evidence | `tenantId`, `signedUpAt`, `reasons`, `runs`, `firstRuns: [{ status, errorCode }]`, `consecutiveFailures`, `failedByCode`, `toolFailures`, `endedAfterToolFailure`, `lastRunAt`; no names or content (`docs/operations/customer-health.md`) |
 | `ops.new_customer` | every cron tick: an account (not staff, not an operator account) signed up in the last 6 hours, or made its first run with its own API key or an agent token within 14 days of signup; each event once ever, one alert per account per tick, at most 5 a tick | `tenantId`, `events` (`signup`, `first_api_run`), `kind`, `signIn`, `signedUpAt`, `firstApiRun: { at, credential }`; no names or content (`docs/operations/customer-health.md`) |
 | `ops.new_customer_digest` | more than 5 `ops.new_customer` alerts were due in one tick: the rest, together | `tick`, `count`, `signups`, `firstApiRuns`, `accounts: [{ tenantId, events }]` (at most 50) |
-| `tenant.suspension_detected`, `tenant.suspended`, `tenant.vm_recovery_required` | abuse controls (`docs/SIGNUP_ABUSE.md`) | as before |
+| `tenant.suspension_detected`, `tenant.suspended`, `tenant.vm_recovery_required`, `tenant.vms_stopped`, `tenant.vms_resumed` | abuse controls (`docs/SIGNUP_ABUSE.md`) | `tenantId`, `reason` |
 | `ops.event_dead_lettered` | an events-queue message (any webhook, an abuse or ops alert, a channel reply) failed all 6 attempts and reached the dead-letter queue. Delivered inline, never through the queue; not raised for a message to the ops alert tenant itself | `queue`, `messageId`, `kind`, `tenantId`, and `eventType` and `eventId` (webhook) or `channelId` and `runId` (channel reply) |
 
 ### Set up the ops alert tenant (a human, once)
 
-Production's tenant `camelrun-ops-alerts` was created on 2026-12-09 (step 1). Its tenant id and API key are in AWS
-Secrets Manager `camelrun/v2/production/ops-alerts` (`tenantId`, `apiKey`); use that key for steps 2 and 4.
+Production's tenant `camelrun-ops-alerts` already exists. Its ID and API key are in AWS Secrets Manager
+`camelrun/v2/production/ops-alerts` (`tenantId`, `apiKey`). For a new deployment, substitute your own hostname in these
+commands and create a dedicated operator tenant once.
 
 ```sh
-# 1. A tenant whose only job is to own the alert webhooks.
 curl -fsS -X POST https://run.camelai.com/ops/v2/admin/tenants -H "CF-Access-Client-Id: $CF_ACCESS_CLIENT_ID" -H "CF-Access-Client-Secret: $CF_ACCESS_CLIENT_SECRET" \
   -H 'content-type: application/json' -d '{"name":"camelrun-ops-alerts","kind":"operator","initialCreditsUsd":0}' \
   > "$TMPDIR/ops.json"
-# 2. Subscribe the receiver (a PagerDuty/Opsgenie/Slack-workflow webhook URL) to every event: leave `events` out.
-#    The tenant gets nothing but ops alerts, and new alert types then arrive without another change.
-curl -fsS -X POST https://run.camelai.com/v2/webhooks -H "Authorization: Bearer $(jq -r .apiKey "$TMPDIR/ops.json")" \
-  -H 'content-type: application/json' -d '{"url":"https://<receiver>"}'
-# 3. Point the Worker at it (a dashboard var, kept by keep_vars), then remove the temp file.
-#    Dashboard: Workers > camelrun-v2-prod > Settings > Variables > OPS_ABUSE_ALERT_TENANT_ID = <tenantId>
-rm -f "$TMPDIR/ops.json"
-# 4. Check: the ops `health` report's `ops_alerts` check is `ok`, and POST /v2/webhooks/<id>/test reaches the receiver.
 ```
 
-The receiver gets camelRun's envelope (`{ id, type, tenantId, createdAt, data }`), not a Slack message. Slack's
-incoming webhooks need a `text` field, so put a Slack workflow or a small relay in between.
+Save the ID and key securely and remove the temporary file. In the Cloudflare dashboard, set `OPS_ABUSE_ALERT_TENANT_ID`
+on both `camelrun-v2-prod` and `camelrun-v2-prod-tenant`. For email, set `OPS_ALERT_EMAIL` on both Workers too.
+`keep_vars` preserves these dashboard variables on deploy.
+
+Use the ops alert tenant's API key as `OPS_TENANT_API_KEY`. For an optional webhook, omit `events` to subscribe to
+every alert, including future types.
+
+```sh
+curl -fsS -X POST https://run.camelai.com/v2/webhooks -H "Authorization: Bearer $OPS_TENANT_API_KEY" \
+  -H 'content-type: application/json' -d '{"url":"https://<receiver>"}'
+```
+
+The webhook gets camelRun's envelope (`{ id, type, tenantId, createdAt, data }`). Slack's incoming webhooks need a
+`text` field, so put a Slack workflow or a small relay in between.
+
+To send one `ops.test` alert inline, use the same tenant key or the hosted MCP tool `webhooks_write` with
+`action: "test_ops_alert"`. No admin access is needed. This manual event is excluded from the automatic alert
+coverage check.
+
+```sh
+curl -fsS -X POST https://run.camelai.com/v2/ops-alerts/test \
+  -H "Authorization: Bearer $OPS_TENANT_API_KEY"
+```
+
+Match the returned `eventId` to `[camelRun ops] ops.test` in each inbox and to the event at any subscribed webhook.
+Other tenants get 403. A missing receiver or a delivery failure returns 503.
 
 ### Backstop that does not depend on the Worker: a Cloudflare custom alert
 

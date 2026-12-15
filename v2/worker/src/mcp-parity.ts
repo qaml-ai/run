@@ -190,7 +190,7 @@ export const MCP_ROUTE_PARITY: Record<string, RouteParityEntry> = {
   "DELETE /v2/otel": "delete_otel_export",
   "POST /v2/otel/test": "test_otel_export",
 
-  // ---- CamelFS Repos, Tokens & Webhooks (26) ----
+  // ---- CamelFS Repos, Tokens & Webhooks (27) ----
   "POST /v2/repos": "repos_write/create",
   "GET /v2/repos": "list_repos",
   "GET /v2/repos/:repoId": "repos_read/get",
@@ -216,6 +216,7 @@ export const MCP_ROUTE_PARITY: Record<string, RouteParityEntry> = {
   "GET /v2/webhooks": "webhooks_read/list",
   "PATCH /v2/webhooks/:id": "webhooks_write/update",
   "POST /v2/webhooks/:id/test": "webhooks_write/test",
+  "POST /v2/ops-alerts/test": "webhooks_write/test_ops_alert",
   "DELETE /v2/webhooks/:id": "webhooks_write/delete",
 
   // ---- Agents & Config (18) ----

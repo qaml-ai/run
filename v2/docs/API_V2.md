@@ -1534,6 +1534,9 @@ See [Evals and offline A/B tests](EVALS.md) for request and response examples, g
   written per indexed message plus three per page. An object on code from before the tools has none until it updates;
   an explicit `history` sent to it (upsert, MCP `upsert_agent`/`configure_agent`, a channel, a delegated child) is
   `503 history_unconfirmed`, nothing stored.
+- `POST /v2/ops-alerts/test` sends one `ops.test` inline to the configured ops email recipients and matching webhooks.
+  Only the ops alert tenant may call it (`403 forbidden` otherwise). Returns `200 { eventId }` or
+  `503 ops_alert_test_failed` if no receiver matches or delivery fails. See [Monitoring](MONITORING.md#alerts).
 - `POST /v2/webhooks` / `GET /v2/webhooks` / `PATCH /v2/webhooks/:id` / `DELETE /v2/webhooks/:id` /
   `POST /v2/webhooks/:id/test` (HMAC-SHA256 `X-CamelRun-Signature` via Cloudflare Queue). An endpoint's `events` lists the types it gets; none (the default, or `null`, or `[]`) is `["*"]`, every type except opt-in ones.
   - `POST /v2/webhooks` is idempotent. If the account already has an enabled webhook with the same `url` and the

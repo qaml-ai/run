@@ -64,6 +64,7 @@ export interface Env {
   ABUSE_EGRESS_BYTES_PER_MINUTE?: string;
   ABUSE_EGRESS_SUSTAINED_MINUTES?: string;
   OPS_ABUSE_ALERT_TENANT_ID?: string;
+  OPS_ALERT_EMAIL?: string;
   /** The synthetic canary tenant's API key (`canary.ts`); unset, the canary does not run. */
   CANARY_TENANT_KEY?: string;
   /** Account Analytics: Read, for the analytics alerts in `canary.ts`; unset, they do not run. */
@@ -1159,6 +1160,8 @@ export interface LlmToolSchema {
 export type QueueMessagePayload =
   | {
       kind: "webhook";
+      /** Separate queue messages let ops email and webhooks retry independently. Omitted for inline delivery. */
+      opsDelivery?: "email" | "webhooks";
       tenantId: string;
       eventType: string;
       eventId: string;

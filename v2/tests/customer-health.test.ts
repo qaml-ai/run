@@ -20,7 +20,9 @@ const hooks = registerHooks({
 const ch = await import("../worker/src/customer-health.ts");
 const nca = await import("../worker/src/new-customer-alerts.ts");
 const { opsAlertCheck, probeOpsAlertReceivers } = await import("../worker/src/ops-api.ts");
-const { deliverWebhookMessage, OPS_ALERT_NO_RECEIVER } = await import("../worker/src/webhooks.ts");
+const { memoryOutbox } = await import("../worker/src/email/outbox.ts");
+const { abuseControls, deliverAbuseAlerts } = await import("../worker/src/tenant/abuse.ts");
+const { deliverWebhookMessage, OPS_ALERT_NO_RECEIVER, sendOpsAlertTest } = await import("../worker/src/webhooks.ts");
 const { OPS_ALERT_EVENT_TYPES } = await import("../worker/src/ops-alert-events.ts");
 const { TenantDO } = await import("../worker/src/tenant-do.ts");
 const { recordFirstApiKeyRun } = await import("../worker/src/tenant/accounts.ts");
@@ -405,6 +407,75 @@ test("an ops alert that no webhook of the ops tenant subscribes to logs ops_aler
   assert.deepEqual(logged, [], "not an ops alert");
 });
 
+
+test("email alone covers every automatic ops alert, without leaking recipients or mailing unrelated events", async (t) => {
+  const env = opsTenantEnv({ id: "tnt_ops" }, []);
+  env.EMAIL_OUTBOX = "memory";
+  env.OPS_ALERT_EMAIL = " a@example.invalid,, b@example.invalid, a@example.invalid ";
+  const outbox = memoryOutbox(env)!;
+  t.after(() => { outbox.length = 0; });
+  const logged: unknown[] = [];
+  for (const level of ["log", "error"] as const) t.mock.method(console, level, (line: unknown) => logged.push(line));
+  const receivers = await probeOpsAlertReceivers(env);
+  const check = opsAlertCheck(env, receivers);
+  assert.equal(check.status, "ok");
+  assert.equal(opsAlertCheck({ ...env, OPS_ALERT_EMAIL: " , " }, receivers).status, "bad");
+  assert.equal(opsAlertCheck({ ...env, OPS_ALERT_EMAIL: "invalid" }, receivers).status, "bad");
+  assert.equal(opsAlertCheck({ ...env, EMAIL_OUTBOX: undefined }, receivers).status, "bad");
+
+  const item = { kind: "webhook" as const, tenantId: "tnt_ops", eventId: "evt_1", createdAt: NOW, payload: { reason: "<tag>&" } };
+  for (const eventType of OPS_ALERT_EVENT_TYPES) {
+    await deliverWebhookMessage(env, { ...item, eventType });
+    const messages = outbox.splice(0);
+    assert.deepEqual(messages.map(m => m.to), ["a@example.invalid", "b@example.invalid"]);
+    for (const m of messages) {
+      assert.equal(m.subject, `[camelRun ops] ${eventType}`);
+      for (const body of [m.text, m.html]) {
+        assert.ok(body.includes(eventType) && body.includes(item.eventId) && body.includes(new Date(NOW).toISOString()));
+      }
+      assert.ok(m.text.includes(JSON.stringify(item.payload, null, 2)));
+      assert.match(m.html, /&lt;tag&gt;&amp;/);
+      assert.doesNotMatch(m.html, /<tag>/);
+    }
+  }
+  // The queue's webhooks-only half must count email as a receiver without sending a second copy.
+  await deliverWebhookMessage(env, { ...item, eventType: "ops.canary_failed", opsDelivery: "webhooks" });
+  await deliverWebhookMessage(env, { ...item, eventType: "run.completed" });
+  await deliverWebhookMessage({ ...env, OPS_ABUSE_ALERT_TENANT_ID: "another" }, { ...item, eventType: "tenant.suspended" });
+  assert.equal(outbox.length, 0);
+  assert.doesNotMatch(JSON.stringify({ check, logged }), /ops_alert_undelivered|@example/);
+});
+
+test("abuse delivery uses the original event time and emails each pending suspension once", async t => {
+  const env = opsTenantEnv({ id: "tnt_ops" }, []);
+  env.EMAIL_OUTBOX = "memory";
+  env.OPS_ALERT_EMAIL = "ops@example.invalid";
+  const outbox = memoryOutbox(env)!;
+  t.after(() => { outbox.length = 0; });
+  const state = objectState(t);
+  const tenant = new TenantDO(state, env);
+  await tenant.initTenant({ tenantId: "tnt_a", name: "a", keyId: "k", keyPrefix: "k", keyHash: "h" });
+  const context = tenant as unknown as Tenant;
+  abuseControls(context);
+  state.storage.sql.exec("INSERT INTO abuse_events(id, at, kind, reason) VALUES('ab_1', ?, 'suspended', 'fixture')", NOW);
+  assert.equal(await deliverAbuseAlerts(context), false);
+  assert.equal(await deliverAbuseAlerts(context), false);
+  assert.equal(outbox.length, 1);
+  assert.equal(outbox[0]!.subject, "[camelRun ops] tenant.suspended");
+  for (const value of ["ab_1", new Date(NOW).toISOString(), "tnt_a", "fixture"]) assert.ok(outbox[0]!.text.includes(value));
+});
+
+test("the manual test reports a missing receiver or rejected email", async t => {
+  const env = opsTenantEnv({ id: "tnt_ops" }, []);
+  const errors: string[] = [];
+  t.mock.method(console, "error", (line: string) => errors.push(line));
+  await assert.rejects(sendOpsAlertTest(env, "tnt_ops"), { code: "ops_alert_test_failed" });
+  env.OPS_ALERT_EMAIL = "ops@example.invalid";
+  env.EMAIL = { async send() { throw new Error("E_RECIPIENT_SUPPRESSED ops@example.invalid"); } };
+  await assert.rejects(sendOpsAlertTest(env, "tnt_ops"), { code: "ops_alert_test_failed" });
+  assert.match(errors.join(" "), /ops_alert_email_failed.*E_RECIPIENT_SUPPRESSED/);
+  assert.doesNotMatch(errors.join(" "), /@example/);
+});
 
 test("a missing alert destination is a bad health check, and the attention monitor claims nothing and logs the loss", async () => {
   assert.equal(opsAlertCheck({}, null).status, "bad");

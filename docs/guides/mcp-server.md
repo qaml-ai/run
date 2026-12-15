@@ -241,7 +241,7 @@ The tenant Hosted MCP server (`/mcp`, `/v2/mcp`) also exposes channels and webho
 | `channels_read` | `list`, `get`, `events` | `*` / `admin` API key, or OAuth (`agents` / `mcp`) |
 | `channels_write` | `create`, `update`, `delete`, `pair`, `test` | `*` / `admin` API key, or OAuth (`agents` / `mcp`) |
 | `webhooks_read` | `list` | `*` / `admin` API key, or OAuth (`agents` / `mcp`) |
-| `webhooks_write` | `create`, `update`, `delete`, `test` | `*` / `admin` API key, or OAuth (`agents` / `mcp`) |
+| `webhooks_write` | `create`, `update`, `delete`, `test`, `test_ops_alert` (ops alert tenant only) | `*` / `admin` API key, or OAuth (`agents` / `mcp`) |
 
 Security and bounding rules:
 

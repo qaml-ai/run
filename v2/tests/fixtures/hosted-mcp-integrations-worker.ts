@@ -101,6 +101,8 @@ export default {
       return Response.json({ ok: true });
     }
 
-    return app.fetch(request, env, ctx);
+    // The ops tenant ID is allocated by createTenant after this fixture starts.
+    const opsTenant = request.headers.get("x-test-ops-tenant");
+    return app.fetch(request, opsTenant ? { ...env, OPS_ABUSE_ALERT_TENANT_ID: opsTenant } : env, ctx);
   },
 };
