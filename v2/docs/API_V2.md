@@ -595,6 +595,8 @@ A tenant API key needs `agent:read`. SQL reads R2 Iceberg through Basin SQL and 
 by the authenticated tenant. The response includes `columns`, `rows`, `countName: "rows"`, `count`,
 `scope` with the submitted SQL, `limit`, `cut`, `truncated` and `coverage`. The default is 100 rows, with
 a maximum of 1,000 rows and 256 KiB per HTTP reply (40,000 bytes over MCP).
+With a join, `SELECT *` uses the source name or alias in every column name and row key, such as
+`runs.status` or `r.status` for `runs AS r`. Single-table results keep their original names.
 
 Use `runs` for terminal events, `calls` for attempts and `errors` for failures. `admission_events`,
 `outcomes` and `events` select admission records, goal hits and customer events from the same stream as `runs`.

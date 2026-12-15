@@ -99,11 +99,15 @@ export function boundSqlReply(res: SqlQueryResponse, maxBytes = SQL_HTTP_MAX_BYT
   return prefix(lo);
 }
 
-export function executeGuardedSql(env: BasinSqlEnv, { sql }: GuardedSqlResult) {
+export function executeGuardedSql(env: BasinSqlEnv, { sql, referencedTables }: GuardedSqlResult) {
   return executeBasinSql(env, sql).catch(error => {
     // Warehouse diagnostics can contain physical schema details or values from failed casts.
-    if (error?.code === "sql_query_rejected") throw apiError("sql_query_rejected", "Basin SQL rejected the query");
-    throw error;
+    if (error?.code !== "sql_query_rejected") throw error;
+    const fix = /group by|non-aggregate/i.test(error.message) ? "Add each non-aggregate column to GROUP BY or remove it from SELECT."
+      : /cast|convert|type mismatch/i.test(error.message) ? "Check the input types. Remove casts that cannot convert every value."
+      : /argument|arity/i.test(error.message) ? "Check the number and types of arguments to each function."
+      : `Start with SELECT * FROM ${referencedTables[0]} LIMIT 1 and add one expression or clause at a time.`;
+    throw apiError("sql_query_rejected", "Basin SQL rejected the query. " + fix);
   });
 }
 
@@ -155,7 +159,10 @@ export async function executeAnalyticsSql(
   const [basin, delivery, iceberg] = await Promise.all([
     executeGuardedSql(env, guarded),
     readTenantObsDelivery(env, tenantId),
-    readIcebergCoverage(env, tenantId, guarded.referencedTables),
+    readIcebergCoverage(env, tenantId, guarded.referencedTables).catch(error => {
+      if (error?.code !== "sql_query_rejected") throw error;
+      throw apiError("sql_query_rejected", "Could not read table coverage. Retry later or query one table at a time.");
+    }),
   ]);
   const rowTruncated = basin.rows.length > guarded.limit;
   const origin = normalizeHostedOrigin(opts.publicOrigin ?? "", env);

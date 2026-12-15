@@ -361,6 +361,39 @@ describe("overview & usage v2", () => {
     expect(create.getAttribute("href")).toBe("/console/agents?new=1");
   });
 
+  it("runs tenant SQL on demand, keeping dotted columns distinct and showing query fixes", async () => {
+    const sql = "SELECT * FROM runs JOIN calls ON runs.run_id = calls.run_id";
+    const message = "Column 'run_id' is ambiguous. Use runs.run_id or calls.run_id.";
+    const queries: unknown[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (path: string, init: RequestInit) => {
+      if (path.startsWith("/console/v2/admission-events/summary?")) return json({ totals: { events: 0 }, groups: [] });
+      if (path !== "/console/v2/analytics/sql") return json({ days: [] });
+      queries.push([init.method, JSON.parse(String(init.body))]);
+      if (queries.length > 1) return Response.json({ error: { code: "sql_query_rejected", message } }, { status: 400 });
+      return json({
+        columns: [{ name: "runs.model" }, { name: "calls.model" }],
+        rows: [{ "calls.model": "attempt", "runs.model": "default" }],
+        cut: true, coverage: { note: "Data delayed." },
+      });
+    }));
+    render(<UsagePage />);
+    fireEvent.click(screen.getByText("Analytics SQL"));
+    const editor = screen.getByLabelText("SQL query");
+    fireEvent.change(editor, { target: { value: sql } });
+    fireEvent.change(screen.getByLabelText(/Row limit/), { target: { value: "1" } });
+    expect(queries).toEqual([]);
+    fireEvent.click(screen.getByText("Run query"));
+    const table = within(await screen.findByRole("table", { name: "SQL results" }));
+    expect(queries).toEqual([["POST", { sql, limit: 1 }]]);
+    expect(table.getAllByRole("columnheader").map(cell => cell.textContent)).toEqual(["runs.model", "calls.model"]);
+    expect(table.getAllByRole("cell").map(cell => cell.textContent)).toEqual(["default", "attempt"]);
+    expect(screen.getByText(/Results truncated.*Data delayed/)).toBeTruthy();
+    fireEvent.change(editor, { target: { value: sql.replace("*", "run_id") } });
+    fireEvent.click(screen.getByText("Run query"));
+    expect(await screen.findByText(message)).toBeTruthy();
+    expect(screen.queryByRole("table", { name: "SQL results" })).toBeNull();
+  });
+
   it("shows Usage by model with image renders excluded from model calls", async () => {
     history.replaceState(null, "", "/console/usage?tab=model");
     stubUsage(usageDays);
