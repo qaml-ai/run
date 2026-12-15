@@ -238,6 +238,47 @@ test("TenantDO calls alarmJobs.start() on cold wake to re-arm orphaned camelrun_
   );
 });
 
+test("postponed jobs reuse an earlier wake across a restart and never run early", async (t) => {
+  const state = makeDoState(t);
+  let now = 10;
+  const open = () => new AlarmJobs(state.ctx.storage, { now: () => now });
+  const jobs = open();
+  const job = { id: "delayed", fn: "f", time: 100 };
+  await jobs.push(job);
+  await jobs.push({ ...job, time: 200 });
+  const restarted = open();
+  await restarted.start();
+  await restarted.rearm();
+  assert.equal(restarted.dueAt(job.id), 200);
+  assert.equal(state.alarm(), 100);
+  assert.equal(state.setAlarmCalls(), 1);
+
+  now = 100;
+  state.setAlarmValue(null);
+  restarted.noteAlarmFired();
+  assert.deepEqual(await restarted.runDue(async () => assert.fail("early dispatch")), []);
+  assert.equal(state.alarm(), 200);
+  await restarted.push({ ...job, time: 150 });
+  assert.equal(state.alarm(), 150);
+  assert.equal(state.setAlarmCalls(), 3);
+});
+
+test("rearming during a dispatch preserves its deadman until the job finishes", async (t) => {
+  const state = makeDoState(t);
+  const jobs = new AlarmJobs(state.ctx.storage, { now: () => 100, deadmanMs: 10 });
+  jobs.pushSync({ id: "due", fn: "f", time: 100 });
+  jobs.noteAlarmFired();
+  await jobs.runDue(async () => {
+    await jobs.rearm();
+    assert.equal(state.alarm(), 110);
+    await jobs.push({ id: "later", fn: "f", time: 500 });
+    assert.equal(state.alarm(), 110);
+  });
+  assert.equal(state.alarm(), 500);
+  assert.equal(state.setAlarmCalls(), 2);
+  assert.equal(state.deleteAlarmCalls(), 0);
+});
+
 test("TenantDO.alarm() running ensureSql inside a job does not delete the active deadman alarm", async (t) => {
   const first = makeDoState(t);
   const env = {} as Env;

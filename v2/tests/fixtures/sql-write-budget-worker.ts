@@ -90,6 +90,8 @@ export class AgentDO extends RuntimeAgentDO {
   }
   meterSnapshot() { return this.meter.snapshot(); }
   meterReset() { this.meter.reset(); }
+  evict() { this.ctx.abort("test interrupted text"); }
+  async wake() { await this.ctx.storage.setAlarm(Date.now()); }
   seedSettledRuns() {
     this.ctx.storage.sql.exec(`WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<1000)
       INSERT INTO runs(id, prompt, status, started_at, ended_at, settlement_enqueued_at)
@@ -182,6 +184,14 @@ export default {
       ? env.AGENT_DO.getByName(match[2]!)
       : env.TENANT_DO.get(env.TENANT_DO.idFromName(match[2]!))) as unknown as AgentDO;
     switch (match[3]) {
+      case "evict":
+        try {
+          await stub.evict();
+        } catch {
+          await (env.AGENT_DO.getByName(match[2]!) as unknown as AgentDO).wake();
+          return new Response(null, { status: 204 });
+        }
+        throw new Error("Expected a durable object reset");
       case "seed":
         await stub.seedSettledRuns();
         return new Response(null, { status: 204 });

@@ -1,7 +1,7 @@
 /**
  * camelRun's alarm scheduler: a few durable jobs multiplexed onto a Durable Object's one alarm.
  *
- * Jobs live in `camelrun_alarm_jobs` in the object's SQLite database. The alarm is always armed at the
+ * Jobs live in `camelrun_alarm_jobs` in the object's SQLite database. The alarm is armed no later than the
  * earliest due job. A job is an id, a function name, a due time and an optional JSON payload. A one-shot
  * job is deleted after it runs, unless it was pushed again while it ran. An interval job (`intervalMs`)
  * stays until it is cancelled: after each run its next time is the next multiple of the interval, kept in
@@ -9,8 +9,8 @@
  * interval row is due at its stored time, which is in the past after a crash, so a restart runs it at once.
  *
  * The table is tiny (a handful of rows), so it is read once per isolate and then served from memory;
- * every write goes through to SQLite. Pushes and cancels that change nothing write nothing. The physical
- * alarm is re-armed only when the earliest time moves.
+ * every write goes through to SQLite. Pushes and cancels that change nothing write nothing. Postponing
+ * work can leave an earlier alarm in place. That wake checks the durable times before dispatch.
  *
  * This replaces the `agents` package's Lifecycle job queue (`cf_agents_jobs`). See
  * `migrateLegacyAgentsJobs` for the one-time carry-over.
@@ -240,7 +240,7 @@ export class AlarmJobs {
 
   async cancel(id: string): Promise<boolean> {
     const removed = this.cancelSync(id);
-    if (removed) await this.rearm();
+    if (removed) await this.rearm("exact");
     return removed;
   }
 
@@ -266,23 +266,26 @@ export class AlarmJobs {
   }
 
   /**
-   * Arm the alarm at the earliest job, or delete it when none waits. Serialized, so a later
-   * calculation lands last; skips the storage call when the alarm is already there.
+   * Reuse a wake that already covers the earliest job. After an explicit cancellation or a
+   * completed dispatch, move to the exact next job so a cancelled wake or deadman can retire.
+   * Serialized so the last calculation wins.
    */
-  rearm(): Promise<void> {
+  rearm(mode?: "exact"): Promise<void> {
     const next = this.rearmQueue.catch(() => {}).then(async () => {
       if (this.armedAt === undefined) this.armedAt = await this.storage.getAlarm();
       const due = this.nextAlarmTime();
       if (due === null) {
-        if (this.armedAt !== null) {
+        if (this.armedAt !== null && !this.running.size) {
           await this.storage.deleteAlarm();
           this.armedAt = null;
         }
         return;
       }
-      const at = Math.max(due, this.now() + 1);
-      // An alarm already set at or before a due job that is already overdue would fire anyway.
-      if (this.armedAt === at || (this.armedAt !== null && due <= this.now() && this.armedAt <= at)) return;
+      const now = this.now();
+      const at = Math.max(due, now + 1);
+      // Keep the deadman until dispatch returns, including during a job's own rearm.
+      if (this.armedAt === at) return;
+      if (this.armedAt !== null && this.armedAt < at && (mode !== "exact" || due <= now || this.running.size)) return;
       await this.storage.setAlarm(at);
       this.armedAt = at;
     });
@@ -376,7 +379,7 @@ export class AlarmJobs {
       }
       this.cancelSync(current.id);
     }
-    await this.rearm();
+    await this.rearm("exact");
     return ran;
   }
 

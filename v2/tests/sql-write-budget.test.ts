@@ -50,6 +50,7 @@ test("DO SQLite rows written and read per run stay within budget", { timeout: 18
   const directory = mkdtempSync(join(tmpdir(), "camelrun-sql-budget-"));
   const config = join(directory, "wrangler.json");
   let customCalls = 0;
+  const attempts = new Map<string, number>();
   const provider = createServer(async (req, res) => {
     const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(chunk as Buffer);
@@ -87,6 +88,18 @@ test("DO SQLite rows written and read per run stay within budget", { timeout: 18
     }
     const wanted = /tools:(\d+)/.exec(userText);
     const done = messages.slice(lastUser + 1).filter((m) => m.role === "tool").length;
+    if (/evict-run/.test(userText)) {
+      attempts.set(userText, (attempts.get(userText) ?? 0) + 1);
+      if (attempts.get(userText) === 1) {
+        sendChunk(res, body.model, { role: "assistant", content: "first " }, null);
+        await new Promise(r => setTimeout(r, 650));
+        sendChunk(res, body.model, { content: "draft" }, null);
+      } else {
+        sendChunk(res, body.model, { role: "assistant", content: /diverge/.test(userText) ? "revised" : "first draft" }, null);
+        sendChunk(res, body.model, { content: " done" }, "stop");
+      }
+      return;
+    }
     if (/watched-run/.test(userText)) {
       sendChunk(res, body.model, { role: "assistant", content: "" }, null);
       for (let i = 0; i < 125; i++) {
@@ -198,7 +211,7 @@ test("DO SQLite rows written and read per run stay within budget", { timeout: 18
     assert.equal(run.status, "completed");
     if (prompt === "watched-run") {
       console.log("SQL_BUDGET watched text frames", deltas.length);
-      assert.ok(deltas.length >= 20, "expected live text deltas throughout the stream");
+      assert.ok(deltas.length >= 50, "expected live text deltas throughout the stream");
       assert.equal(deltas.map(([, text]) => text).join(""), Array.from({ length: 125 }, (_, i) => `${i} `).join(""));
     }
     await new Promise((r) => setTimeout(r, 1_500)); // end-of-run alarm work (settlement) lands first
@@ -354,7 +367,11 @@ test("DO SQLite rows written and read per run stay within budget", { timeout: 18
 
   const watched = await makeAgent("sql-budget-watched");
   await warm(watched);
-  const watchedWrites = report("watched", 1, await measure("watched-run", watched, true));
+  const live = await measure("watched-run", watched, true);
+  const watchedWrites = report("watched", 1, live);
+  const progress = live.agent.stats.filter(s => s.sql.startsWith("UPDATE runs SET pi_progress_json"))
+    .reduce((n, s) => n + s.rowsWritten, 0);
+  assert.ok(progress <= 6, `watched stream checkpoints: ${progress}`);
   const beforeLoop = customCalls;
   const loopWrites = report("loop", 4, await measure("tool-loop", watched, true));
   assert.equal(customCalls - beforeLoop, 3);
@@ -363,12 +380,46 @@ test("DO SQLite rows written and read per run stay within budget", { timeout: 18
   assert.equal((await watched.run("keyed", key)).id, keyed.id);
   assert.equal((await watched.getRunByKey(key.idempotencyKey)).id, keyed.id);
 
+  // Reset between prefix checkpoints, then resume the real SSE stream from
+  // the last provisional delta. Exercise identical and different retry output.
+  for (const [mode, answer] of [["same", "first draft done"], ["diverge", "revised done"]]) {
+    const run = await watched.submit(`evict-run ${mode}`);
+    let preview = "";
+    let cursor = 0;
+    let resets = 0;
+    const signal = AbortSignal.timeout(20_000);
+    for await (const event of watched.eventStream({ runId: run.id, signal })) {
+      if (event.type !== "text_delta") continue;
+      preview += event.delta;
+      cursor = event.seq;
+      if (preview === "first draft") break;
+    }
+    assert.equal(preview, "first draft");
+    await call("agent", watched.id, "evict");
+    const resumed = await fetch(`${baseUrl}/v2/agents/${watched.id}/events?runId=${run.id}`, {
+      signal, headers: { Authorization: `Bearer ${apiKey}`, Accept: "text/event-stream", "Last-Event-ID": String(cursor) },
+    });
+    assert.ok(resumed.ok && resumed.body);
+    for await (const event of streamAgentEvents(resumed.body, signal)) {
+      assert.ok(event.seq > cursor);
+      cursor = event.seq;
+      if (event.type === "text_reset") {
+        preview = String(event.text);
+        resets++;
+      } else if (event.type === "text_delta") preview += event.delta;
+    }
+    assert.ok(resets > 0);
+    assert.equal(preview, answer);
+    assert.equal((await watched.getRun(run.id)).text, answer);
+  }
+  assert.deepEqual([...attempts.values()], [2, 2]);
+
   // One submission through settlement, including storage operations. Measured
-  // 243 / 98 / 101 / 230 / 223 with jitter from alarms and the first-run setup.
+  // 237 / 94 / 97 / 224 / 220 with jitter from alarms and the first-run setup.
   for (const [name, written, limit] of [
-    ["first", firstWrites, 249], ["second", secondWrites, 101], ["warm", warmWrites, 104],
-    ["custom", toolWrites, 237], ["bash", bashWrites, 230],
-    ["watched", watchedWrites, 136], ["loop", loopWrites, 486],
+    ["first", firstWrites, 245], ["second", secondWrites, 99], ["warm", warmWrites, 102],
+    ["custom", toolWrites, 231], ["bash", bashWrites, 227],
+    ["watched", watchedWrites, 113], ["loop", loopWrites, 483],
   ] as const) {
     assert.ok(written <= limit, `${name} wrote ${written} rows across DOs (limit ${limit})`);
   }
@@ -389,7 +440,7 @@ test("DO SQLite rows written and read per run stay within budget", { timeout: 18
   // Re-measured 2026-12-07 after durable webhook outbox (#1688), browser reap (#1685) and alarm pre-arming:
   // text 105 written / 284 read, 5 tools 610 / 1219 read (~10% read slack restored for pi_submissions jitter; write budgets unchanged).
   // V2-L71, Pi 1.10.0. AgentDO SQL only, warm text 84/276 and five direct tool attempts 364/1160.
-  const BUDGET = { text: 79, tools: 343, textRead: 300, toolsRead: 1220 };
+  const BUDGET = { text: 78, tools: 342, textRead: 300, toolsRead: 1220 };
   for (const [before, after] of [[textBefore, text], [toolsBefore, tools]]) {
     const reportWrites = after.agent.stats.filter(s => /^(?:INSERT INTO|UPDATE|DELETE FROM) run_reports\b/i.test(s.sql))
       .reduce((sum, s) => sum + s.rowsWritten, 0);
