@@ -238,32 +238,44 @@ test("AgentDO isolates runs from old entries across repeated recovery", { timeou
       await eventually(async () => await responseCount() === beforeResponses + (name === "legacy" ? 1 : 2),
         "a two-response tool run must count both responses once after recovery");
     };
-    let early: RecoveryState["speed"];
-    const start = async () => {
+    let expectedSpeed: RecoveryState["speed"];
+    const startTool = async () => {
       const queued = await agent.submit(turn);
       // The partial call is output, but cannot start a tool until the model finishes it.
       await eventually(async () => (await state(queued.id)).speed?.firstTokenMs != null, "no durable first output during streaming");
       const partial = (await state(queued.id)).speed!;
       assert.equal(partial.firstToolMs, null);
+      if (name === "reset-on-partial") {
+        await control("reset");
+        await wake();
+        assert.deepEqual((await state(queued.id)).speed, partial, "eviction before the first response lost the stream clock");
+      }
       answer.finishCall.resolve();
       await eventually(() => toolExecutions.includes(turn), "the tool did not start");
-      early = (await state(queued.id)).speed!;
+      const early = (await state(queued.id)).speed!;
       assert.equal(early.firstTokenMs, partial.firstTokenMs);
       assert.ok(early.firstTokenMs !== null && early.firstTokenMs >= 0);
       assert.ok(early.taskMs !== null && early.taskMs >= early.firstTokenMs);
-      assert.equal(early.firstToolMs, early.taskMs, "use Pi's top-level task clock before the webhook replies");
+      // Pi owns the durable start until the next usage checkpoint. The live run already exposes it.
+      const usage = (await agent.getRun(queued.id)).usage as { firstToolMs?: number };
+      assert.equal(usage.firstToolMs, early.taskMs, "use Pi's top-level task clock before the webhook replies");
+      expectedSpeed = { ...early, firstToolMs: usage.firstToolMs };
+      return queued.id;
+    };
+    const start = async () => {
+      const runId = await startTool();
       answer.finishTool.resolve();
       await eventually(() => answer.attempts === 1, "provider did not receive the committed tool response");
-      const running = (await state(queued.id)).run;
+      const running = (await state(runId)).run;
       assert.equal(running?.status, "running");
       assert.equal(running?.baseline_entry_id, oldHistory.tail);
-      return queued.id;
+      return runId;
     };
     const waitForCompleted = async (runId: string) => {
       await eventually(async () => ["completed", "failed", "cancelled"].includes((await state(runId)).run?.status ?? ""),
         "recovered run did not reach a terminal status");
       const record = await agent.getRun(runId);
-      assert.deepEqual((await state(runId)).speed, early, "replay and resumed generation must preserve the original marks");
+      assert.deepEqual((await state(runId)).speed, expectedSpeed, "replay and resumed generation must preserve the original marks");
       assert.equal(record.status, "completed", JSON.stringify(record.error));
       assert.equal(record.text, REPLY_PREFIX + turn);
       assertNoOldTurn(record);
@@ -278,6 +290,7 @@ test("AgentDO isolates runs from old entries across repeated recovery", { timeou
     };
     return {
       agent, start, state, control, oldHistory, previousMessages, waitForCompleted, wake, assertResponses,
+      startTool, releaseTool: answer.finishTool.resolve,
       wsUrl: buildAgentWsUrl(baseUrl, agent.id, apiKey),
       toolCallId: `call_new_${turn}`,
       finalText: REPLY_PREFIX + turn,
@@ -286,7 +299,7 @@ test("AgentDO isolates runs from old entries across repeated recovery", { timeou
     };
   }
 
-  for (const mode of ["unwatched", "late-subscriber"]) {
+  for (const mode of ["unwatched", "late-subscriber", "reset-on-partial"]) {
     await t.test(`run speed is durable before the tool result and final answer (${mode})`, async (t) => {
       const fixture = await prepare(mode);
       const runId = await fixture.start();
@@ -299,6 +312,18 @@ test("AgentDO isolates runs from old entries across repeated recovery", { timeou
       await fixture.waitForCompleted(runId);
     });
   }
+
+  await t.test("cancelling during the first tool saves its original start", async (t) => {
+    const fixture = await prepare("cancel-tool");
+    t.after(() => fixture.releaseTool());
+    const runId = await fixture.startTool();
+    const before = (await fixture.state(runId)).speed!;
+    assert.equal(before.firstToolMs, null, "tool dispatch must not write the run just for timing");
+    await fixture.agent.abort();
+    const after = await fixture.state(runId);
+    assert.equal(after.run?.status, "cancelled");
+    assert.deepEqual(after.speed, { ...before, firstToolMs: before.taskMs });
+  });
 
   await t.test("WebSocket reconnects twice while the run is active", async (t) => {
     const fixture = await prepare("reconnect");
