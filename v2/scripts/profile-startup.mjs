@@ -95,7 +95,7 @@ console.log(`\n## Self time by function (mean per startup)\n${top(byFn, 40)}`);
 
 // ---- What a cold isolate loads. ----
 const { buildSplit } = await import(resolve("scripts/split-build.mjs"));
-const result = await buildSplit({ outdir: join(OUT, "split") });
+const result = await buildSplit({ entryPoints: { index: resolve("worker/src/entry-api.ts") }, outdir: join(OUT, "split") });
 const outputs = result.metafile.outputs;
 const entry = Object.keys(outputs).find((k) => k.endsWith("/index.js"));
 const loaded = new Set();

@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { CAMELFS_SCRIPT_ENV, TENANT_SCRIPT_ENV } from "../scripts/check-worker-config.ts";
+import { parseJsonc, stepConfig } from "../scripts/do-split-configs.mjs";
 
 /** Static closure budgets in KiB (264 camelfs on 2026-12-05; 324 tenant on 2026-12-06). Raise only with a measurement. */
 const CAMELFS_BUDGET_KIB = 400;
@@ -19,15 +20,15 @@ const TENANT_BUDGET_KIB = 450;
 const out = mkdtempSync(join(tmpdir(), "camelrun-do-split-"));
 after(() => rmSync(out, { recursive: true, force: true }));
 
-type Outputs = Record<string, { bytes: number; imports: Array<{ path: string; kind: string }>; inputs: Record<string, unknown> }>;
+type Outputs = import("esbuild").Metafile["outputs"];
 const built = new Map<string, Promise<Outputs>>();
-function build(name: string, entryRel: string): Promise<Outputs> {
+function build(name: string, entryRel?: string): Promise<Outputs> {
   let p = built.get(name);
   if (!p) {
     p = (async () => {
       const { buildSplit } = await import("../scripts/split-build.mjs");
       const result = await buildSplit({
-        entryPoints: { index: join(import.meta.dirname, "..", entryRel) },
+        entryPoints: entryRel ? { index: join(import.meta.dirname, "..", entryRel) } : undefined,
         outdir: join(out, name),
       });
       return result.metafile.outputs as Outputs;
@@ -66,6 +67,48 @@ function readEnvNames(outputs: Outputs): string[] {
   }
   return [...read].sort();
 }
+
+test("the production API exports just its local classes and restores transferred classes for rollback", async () => {
+  const config = (suffix: string) => parseJsonc(readFileSync(join(import.meta.dirname, `../worker/wrangler.production${suffix}.jsonc`), "utf8"));
+  const main = config("");
+  const entry = "worker/src/entry-api.ts";
+  assert.equal(main.build.command, `node scripts/split-build.mjs --entry ${entry} --require-commit`);
+  const exportsOf = (outputs: Outputs) => {
+    const entry = Object.keys(outputs).find(k => k.endsWith("/index.js"));
+    assert.ok(entry);
+    return outputs[entry]!.exports;
+  };
+  const local = Object.keys(main.exports).filter(name => main.exports[name].state !== "transferred");
+  const workflows = main.workflows.map((w: { class_name: string }) => w.class_name);
+  const api = await build("api", entry);
+  assert.deepEqual([...exportsOf(api)].sort(), ["default", ...local, ...workflows].sort());
+
+  const full = exportsOf(await build("full"));
+  for (const split of ["camelfs", "tenant"] as const) {
+    const target = config(`-${split}`);
+    for (const step of ["f1", "r2", "r4"]) {
+      const { config: restored } = stepConfig(step, main, target, split);
+      assert.equal(restored.build.command, "node scripts/split-build.mjs --require-commit");
+      for (const name of Object.keys(restored.exports)) {
+        if (restored.exports[name].state !== "transferred") assert.ok(full.includes(name), `${step} needs ${name}`);
+      }
+    }
+  }
+  for (const gateway of ["CamelfsEgressGateway", "CamelfsBlobGateway"]) assert.ok(full.includes(gateway));
+});
+
+test("the production API includes only Zod's default English error messages", async () => {
+  // Use import * as z from "zod". The named { z } re-export pulls in the whole locales namespace.
+  const api = await build("api", "worker/src/entry-api.ts");
+  const locales = new Set<string>();
+  for (const output of Object.values(api)) {
+    for (const [path, input] of Object.entries(output.inputs)) {
+      const locale = /\/zod\/v4\/locales\/([^/]+)\.js$/.exec(path);
+      if (locale && input.bytesInOutput > 0) locales.add(locale[1]!);
+    }
+  }
+  assert.deepEqual([...locales], ["en"]);
+});
 
 test("the camelfs script's cold isolate loads only camelfs code, within the budget", async () => {
   const { inputs, kib } = staticClosure(await build("camelfs", "worker/src/entry-camelfs.ts"));

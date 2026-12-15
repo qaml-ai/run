@@ -11,7 +11,7 @@
  * - A task handle is a string naming what it points at: `run:<agentKey>:<runId>` or `swarm:<swarmId>` (hosted-mcp-swarm.ts
  *   serves swarm handles; their cursor is the swarm's completion sequence, not an event seq).
  */
-import { z } from "zod";
+import * as z from "zod";
 import { ApiError, type AgentEventRecord, type RunRecord } from "./types.ts";
 
 /** Hard server-side cap on one wait. Below Codex's 60 s default tool timeout (see the module comment). */

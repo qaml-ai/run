@@ -4,7 +4,7 @@
  * `confirm: true` on all mutations and plaintext secret reads. Thin adapters over shared REST
  * core modules; compat modules load lazily on demand to keep worker startup size low.
  */
-import { z } from "zod";
+import * as z from "zod";
 import { pickDefined } from "./lib/pick-defined.ts";
 import { assertTenantScope } from "./auth.ts";
 import { billingPatch } from "./billing-controls.ts";

@@ -1,4 +1,4 @@
-import { z } from "zod";
+import * as z from "zod";
 import { apiError } from "./lib/error-codes.ts";
 import { queryIssues, type IssuesResponse } from "./observability/issues.ts";
 import { MAX_RUN_REPLY_BYTES } from "./run-poll.ts";

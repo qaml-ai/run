@@ -1,5 +1,5 @@
 import { Buffer } from "node:buffer";
-import { z } from "zod";
+import * as z from "zod";
 import { browserRunQuickAction, type QuickActionName } from "./bindings/browser.ts";
 import { BROWSER_TENANT_SESSION_LIMIT_DEFAULT } from "./lib/browser-defaults.ts";
 import { cdpQuickAction, type CdpEndpoint, type CdpSocketOpener } from "./lib/cdp.ts";
