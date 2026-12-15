@@ -159,8 +159,10 @@ test("no request is ever made to a retired model, and none to another model in i
   // A request on a retired model through models built for another one (compaction, a caller's fallback list, any
   // path that names it directly) is refused per request: no fetch, and the error says why.
   const models = await buildPiModels({ env: ENV, tenantId: "t", rawModel: HAIKU_55, prefetchedCredentials: { anthropic: null } });
-  const retired = models.getModel("anthropic", "claude-sonnet-4-5");
-  assert.ok(retired, "pi-ai still registers claude-sonnet-4-5");
+  // Pi 1.10 dropped Sonnet 4.5. A caller can still hold its prior model descriptor.
+  assert.equal(models.getModel("anthropic", "claude-sonnet-4-5"), undefined);
+  const haiku = models.getModel("anthropic", "claude-haiku-5-5")!;
+  const retired = { ...haiku, id: lookupCatalogModel("anthropic/claude-sonnet-4-5")!.modelId };
   let fetches = 0;
   const fetchSpy = (async () => {
     fetches++;
@@ -174,7 +176,6 @@ test("no request is ever made to a retired model, and none to another model in i
   assert.equal(fetches, 0, "nothing was sent");
   assert.equal(error, "Claude Sonnet 4.5 (`anthropic/claude-sonnet-4-5`) was retired by Anthropic; use `anthropic/claude-sonnet-5-5`");
   // The replacement itself is untouched: its request is made, to its own id.
-  const haiku = models.getModel("anthropic", "claude-haiku-5-5")!;
   let sentModel: unknown;
   const ctl = new AbortController();
   for await (const _ of models.streamSimple(haiku, normalizeContext({ messages: [{ role: "user", content: "hi", timestamp: 1 }] }), {

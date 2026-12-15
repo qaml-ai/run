@@ -182,7 +182,7 @@ function parseCodemodeSection(systemText: string): {
         hasTruncatedCatalog = true;
         continue;
       }
-      const ns = /^## ([A-Za-z0-9_.:-]+)$/.exec(line);
+      const ns = /^- ([A-Za-z0-9_.-]+)(?:: |$)/.exec(line);
       if (ns) {
         currentNamespace = ns[1]!;
         presentNamespaces.add(currentNamespace);

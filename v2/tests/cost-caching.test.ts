@@ -296,10 +296,10 @@ test("cost accounting discounts cacheReadTokens, sends prompt_cache_key, and tig
     // 2k * 3 + 18k * 0.3 + 1k * 15 = 0.006 + 0.0054 + 0.015 = 0.0264
     assert.equal(claude.costUsd, 0.0264);
 
-    // gemini/gemini-2.5-pro: uncached $1.25/1M, cacheRead $0.125/1M, output $10/1M
+    // gemini/gemini-2.5-pro: uncached $0.75/1M, cacheRead $0.075/1M, output $3.75/1M
     const gemini = await calcCost("gemini/gemini-2.5-pro", 40_000, 1_000, 30_000);
-    // 10k * 1.25 + 30k * 0.125 + 1k * 10 = 0.0125 + 0.00375 + 0.01 = 0.02625
-    assert.equal(gemini.costUsd, 0.02625);
+    // 10k * 0.75 + 30k * 0.075 + 1k * 3.75 = 0.0135
+    assert.equal(gemini.costUsd, 0.0135);
 
     // Clamps cacheReadTokens > inputTokens and leaves cacheReadTokens unset when 0
     const clamped = await calcCost("azure/gpt-6.2-sol", 10_000, 0, 50_000);

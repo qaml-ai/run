@@ -632,11 +632,11 @@ Always verify typecheck before releasing.
         req0!.instructions.indexOf("- camel-bots/sql-storage:"),
     );
 
-    // Verify read_skill and search_skills live in <codemode> (## skills) with codemode exposed upfront even when builtins was []
+    // Verify read_skill and search_skills live in <codemode> (skills namespace) with codemode exposed upfront even when builtins was []
     assert.ok(req0!.toolNames.includes("codemode"));
     assert.ok(!req0!.toolNames.includes("read_skill"));
     assert.ok(!req0!.toolNames.includes("search_skills"));
-    assert.match(req0!.instructions, /^## skills$/m);
+    assert.match(req0!.instructions, /^- skills:/m);
     assert.match(req0!.instructions, /^### `read_skill`$/m);
     assert.match(req0!.instructions, /^### `search_skills`$/m);
 
@@ -704,7 +704,7 @@ Always verify typecheck before releasing.
     assert.equal(capturedRequests.length, 1);
     assert.ok(capturedRequests[0]!.instructions.includes("Plain agent instructions."));
     assert.ok(!capturedRequests[0]!.instructions.includes("<skills>"));
-    assert.ok(!capturedRequests[0]!.instructions.includes("## skills"));
+    assert.ok(!capturedRequests[0]!.instructions.includes("- skills:"));
     assert.ok(!capturedRequests[0]!.instructions.includes("read_skill"));
     assert.ok(!capturedRequests[0]!.toolNames.includes("read_skill"));
     assert.ok(!capturedRequests[0]!.toolNames.includes("search_skills"));

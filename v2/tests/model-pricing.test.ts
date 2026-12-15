@@ -89,7 +89,7 @@ test("bare Grok and retired Gemini ids do not inherit provider-qualified static 
 test("OpenAI gpt-6.3-astra prices the whole request by total input including cached tokens", () => {
   for (const model of ["openai/gpt-6.3-astra", "gpt-6.3-astra"]) {
     assert.equal(modelPriceStatus(model), "priced");
-    assert.equal(getModelContextWindow(model), 1_050_000);
+    assert.equal(getModelContextWindow(model), 272_000);
     // 200k uncached, 50k read, 22k written and 10k output. One more input token changes all four rates.
     assert.equal(calculatePiCostUsd(model, 272_000, 10_000, 0, 50_000, 22_000), 2.24);
     assert.equal(calculatePiCostUsd(model, 272_001, 10_000, 0, 50_000, 22_000), 4.280016);

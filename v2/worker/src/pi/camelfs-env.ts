@@ -1051,6 +1051,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
     appendFile: () => unsupported<void>("appendFile"),
     truncateFile: () => unsupported<void>("truncateFile"),
     flushFile: () => unsupported<void>("flushFile"),
+    flushDir: () => unsupported<void>("flushDir"),
 
     async renameFile(
       sourcePath: string,

@@ -69,7 +69,7 @@ const toolsOf = (body: MessagesBody): string[] => {
 
 const assertHistoryInCodemode = (system: string | undefined) => {
   assert.ok(system, "expected system prompt");
-  assert.match(system, /^## history\nSearch and read this agent's full conversation history$/m);
+  assert.match(system, /^- history: Search and read this agent's full conversation history$/m);
   for (const tool of HISTORY_TOOL_NAMES) assert.match(system, new RegExp(`^### \\\`${tool}\\\``, "m"), tool);
 };
 
@@ -293,12 +293,12 @@ test("facade agents: the model gets the user's system prompt verbatim and only t
     assert.ok(system!.endsWith(`\n</codemode>\n\n${HISTORY_PROMPT_LINE}\n\n<instructions>\n${SYSTEM}\n</instructions>`), system);
     // The codemode section lists the tools a script can call and the mcp and history namespaces; none of the
     // namespaces of tools this agent does not have.
-    for (const tool of ["web_search", "web_fetch"]) assert.match(system!, new RegExp(`^### \`${tool}\``, "m"), tool);
+    assert.match(system!, /^### `web_fetch`/m);
     // ask_human is model-only (not callable inside codemode) until UI/chat flow handles codemode-nested ask_human.
     assert.doesNotMatch(system!, /^### `ask_human`/m);
     assertHistoryInCodemode(system);
-    assert.match(system!, /^## mcp\nRemote Model Context Protocol \(MCP\) tools$/m);
-    for (const ns of ["browser", "coding", "delegate", "repo", "skills"]) assert.doesNotMatch(system!, new RegExp(`^## ${ns}$`, "m"), ns);
+    assert.match(system!, /^- mcp: Remote Model Context Protocol \(MCP\) tools$/m);
+    for (const ns of ["browser", "coding", "delegate", "repo", "skills"]) assert.doesNotMatch(system!, new RegExp(`^- ${ns}(?::|$)`, "m"), ns);
     // Only direct model-callable tools (and codemode) appear directly; web_fetch and MCP tools run through codemode.
     assert.deepEqual(toolsOf(body).sort(), ["ask_human", "codemode", "web_search"]);
     assert.deepEqual(calls[before + 1]!.system, body.system, "the system prompt is stable across the run");
@@ -335,8 +335,8 @@ test("facade agents: the model gets the user's system prompt verbatim and only t
     const [system] = systemOf(body);
     assert.equal(systemOf(body).length, 1);
     assert.ok(system!.endsWith(`</codemode>\n\n${SYSTEM}`), system);
-    assert.match(system!, /^### `get_reference`/m);
-    assert.ok(system!.includes(GET_REFERENCE.description), system);
+    assert.deepEqual(body.tools?.find(t => t.name === "get_reference")?.input_schema, GET_REFERENCE.schema);
+    assert.equal(body.tools?.find(t => t.name === "get_reference")?.description, GET_REFERENCE.description);
     assertHistoryInCodemode(system);
     assert.deepEqual(toolsOf(body).sort(), ["codemode", "get_reference"]);
   });
@@ -353,7 +353,7 @@ test("facade agents: the model gets the user's system prompt verbatim and only t
     const [system] = systemOf(body);
     assert.equal(systemOf(body).length, 1);
     assert.ok(system!.endsWith(`</codemode>\n\n${SYSTEM}`), system);
-    assert.match(system!, /^### `bash`/m);
+    assert.ok(body.tools?.find(t => t.name === "bash")?.input_schema);
     assertHistoryInCodemode(system);
     assert.deepEqual(toolsOf(body).sort(), ["bash", "codemode"]);
   });
@@ -490,10 +490,9 @@ test("facade agents: the model gets the user's system prompt verbatim and only t
     const [system] = systemOf(body);
     assert.equal(systemOf(body).length, 1);
     assert.ok(system!.endsWith(`</codemode>\n\n${SYSTEM}`), system);
-    assert.match(system!, /^### `get_reference`/m);
+    assert.deepEqual(body.tools?.find(t => t.name === "get_reference")?.input_schema, GET_REFERENCE.schema);
     assertHistoryInCodemode(system);
     assert.deepEqual(toolsOf(body).sort(), ["codemode", "get_reference"]);
-    assert.deepEqual(body.tools?.find((tl) => tl.name === "get_reference")?.input_schema, GET_REFERENCE.schema);
   });
 
   await t.test("OpenAI Agents, hosted environment (files and bash): direct tools + codemode in tools, full files/repo/history in codemode", async () => {
@@ -516,11 +515,12 @@ test("facade agents: the model gets the user's system prompt verbatim and only t
     const [system] = systemOf(body);
     assert.equal(systemOf(body).length, 1, JSON.stringify(systemOf(body)));
     assert.ok(system!.endsWith(`</codemode>\n\n${SYSTEM}`), system);
-    assert.match(system!, /^<codemode>\nTools scripts can call \(`await tools\.<name>\(args\)`\):\n\n### `get_reference`\n/);
+    assert.match(system!, /^<codemode>\n/);
+    assert.deepEqual(body.tools?.find(t => t.name === "get_reference")?.input_schema, GET_REFERENCE.schema);
     // No namespace of a tool the agent does not have.
     // The only namespace is the history tools' (every agent's; scripts can call them too).
-    assert.match(system!, /^## history\nSearch and read this agent's full conversation history$/m);
-    assert.doesNotMatch(system!, /^## (?!history$)/m, system);
+    assert.match(system!, /^- history: Search and read this agent's full conversation history$/m);
+    assert.doesNotMatch(system!, /^- (?!history:)/m, system);
     assert.deepEqual(toolsOf(body).sort(), ["codemode", "get_reference"]);
   });
 });
