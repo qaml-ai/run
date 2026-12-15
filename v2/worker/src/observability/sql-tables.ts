@@ -30,7 +30,7 @@ export const ALL_TENANTS = Symbol("ops");
 // Use the same leaf for user queries and server-side coverage.
 export function tenantLeaf(spec: SqlTableSpec, columns: readonly string[], tenantId: string | typeof ALL_TENANTS) {
   const all = tenantId === ALL_TENANTS;
-  if (!all && (!tenantId || /[\\\0]/.test(tenantId))) throw apiError("sql_query_rejected", "Invalid tenant");
+  if (!all && (!tenantId || /[\\\0]/.test(tenantId))) throw apiError("sql_query_rejected", "Invalid tenant. Sign in again or use a valid tenant API key.");
   const tenant = all ? "TRUE" : "tenant_id = '" + tenantId.replaceAll("'", "''") + "'";
   const filter = spec.logicalName === "runs" ? " AND event IN ('run_completed', 'run_failed', 'run_cancelled')"
     : spec.event ? ` AND event = '${spec.event}'` : "";

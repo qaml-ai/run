@@ -1075,6 +1075,7 @@ test("every console/web API call maps to a public REST route or ratcheted CONSOL
     }
   }
 
+  assert.ok(discoveredEndpoints.has("POST /v2/analytics/sql"), "The console must support tenant SQL.");
   for (const { method, path } of v2Candidates) {
     if (path === "/v2/evals/work-breakdown" && !discoveredEndpoints.has(`${method} ${path}`)) {
       problems.push("The console must support eval work breakdowns.");

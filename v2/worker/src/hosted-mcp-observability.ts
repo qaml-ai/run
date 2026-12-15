@@ -26,6 +26,7 @@ Times are ISO dates or epoch milliseconds.
 Use goals_read and events_list to inspect goals and customer events. Tenant keys can also use users_read, users_write, goals_write and events_record.
 Goal matcher kinds are run_status, tool_call, rubric_outcome and customer_event.
 query_sql({sql: "SELECT tool_name, COUNT(*) AS failures FROM calls WHERE call_kind = 'tool' AND ok = FALSE GROUP BY 1 ORDER BY failures DESC"})
+SELECT * with JOIN returns keys like "runs.status" or "r.status" for runs AS r. Qualify shared columns in ON and WHERE.
 Use ts >= '2026-01-01T00:00:00Z' AND ts < '2026-02-01T00:00:00Z' for a UTC month. runs contains terminal run events only.
 Read tools require agent:read. Check cut and coverage. OAuth spend reads allow account totals only. Replies fit 40 KB.
 With an admin API key, use get_otel_export for OTLP status, set_otel_export to replace the endpoint and headers,

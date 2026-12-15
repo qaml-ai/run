@@ -1,6 +1,7 @@
 import { SQL_MAX_LIMIT, SQL_MAX_QUERY_CHARS } from "../../../shared/observability.ts";
 import { apiError } from "../lib/error-codes.ts";
-import { type ALL_TENANTS, getSqlTableSpec, tenantLeaf, type LogicalSqlTableName as Table } from "./sql-tables.ts";
+import { redactSecretPatterns } from "../lib/secret-patterns.ts";
+import { type ALL_TENANTS, getSqlTableSpec, SQL_TABLE_SPECS, tenantLeaf, type LogicalSqlTableName as Table } from "./sql-tables.ts";
 
 export const SQL_DEFAULT_LIMIT = 100;
 export { SQL_MAX_LIMIT, SQL_MAX_QUERY_CHARS };
@@ -20,28 +21,36 @@ export interface GuardedSqlResult {
   hasAggregate: boolean;
 }
 
-function reject(): never {
-  throw apiError("sql_query_rejected", "Invalid SQL query");
+function reject(message: string): never {
+  throw apiError("sql_query_rejected", redactSecretPatterns(message.slice(0, SQL_MAX_QUERY_CHARS)));
 }
 function forbidden(): never {
-  throw apiError("forbidden", "OAuth sessions may only query ungrouped account spend totals");
+  throw apiError("forbidden", "OAuth sessions may only query ungrouped account spend totals. " +
+    "Omit restricted fields or use SELECT SUM(cost_usd) FROM runs. " +
+    "Filter spend only by UTC midnight bounds on one time column (>= start, < end).");
 }
 
 const keyword = /^(select|distinct|from|as|where|group|by|having|order|asc|desc|nulls|first|last|limit|offset|inner|left|outer|right|full|cross|natural|join|on|with|true|false|null|case|when|then|else|end|exists|and|or|not|is|like|in|between)$/;
 const blocked = /^(union|intersect|except|recursive|insert|update|delete|drop|alter|create|replace|merge|truncate|pragma|attach|detach|vacuum|explain|analyze|copy|call|execute|prepare|grant|revoke|begin|commit|rollback|savepoint|release|set|use|show|describe|values|returning|into|outfile|dumpfile|load_extension|randomblob|zeroblob|information_schema|sqlite_master|sqlite_temp_master|sqlite_schema|pg_catalog|sys)$/;
 
+const aggregates = ["count", "sum", "avg", "min", "max", "approx_distinct"];
+const scalars = ["coalesce", "nullif", "lower", "upper", "substr", "substring", "length", "trim", "abs", "round", "date_trunc"];
+const castTypes = ["text", "varchar", "integer", "int", "bigint", "real", "double", "float", "boolean", "timestamp"];
+
 function tokenize(raw: string) {
-  if (typeof raw !== "string" || raw.length > SQL_MAX_QUERY_CHARS) reject();
+  if (typeof raw !== "string" || raw.length > SQL_MAX_QUERY_CHARS) reject(`Send one SELECT of up to ${SQL_MAX_QUERY_CHARS} characters.`);
   const s = raw.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, ""), ts: string[] = [];
-  if (!s || s.includes("\0")) reject();
+  if (!s || s.includes("\0")) reject("Send one SELECT without null characters.");
   const lex = /[ \t\r\n]+|'(?:[^']|'')*'|"[a-z_]\w*"|[a-z_]\w*|\d+(?:\.\d+)?|--|\/\*|\*\/|<>|!=|<=|>=|\|\||[(),.+*\/%=<>-]/iy;
   for (let i = 0; i < s.length; i = lex.lastIndex) {
     if (s[i] === ";" && i === s.length - 1) break;
-    const t = lex.exec(s)?.[0] ?? reject();
+    if (s[i] === ";") reject("Send one SELECT at a time. Only the final semicolon is allowed.");
+    const t = lex.exec(s)?.[0] ?? reject(`Check character ${i + 1}. Use simple names and single quotes around text.`);
     if (/^\s/.test(t)) continue;
-    if (/^(--|\/\*|\*\/)$|\\/.test(t)) reject();
+    if (/^(--|\/\*|\*\/)$|\\/.test(t)) reject("Remove SQL comments and backslashes. Use two single quotes to escape a quote in text.");
     const id = t[0] === "'" ? t : t.toLowerCase().replaceAll('"', "");
-    if (blocked.test(id) || t[0] === '"' && keyword.test(id)) reject();
+    if (blocked.test(id)) reject(`${id.toUpperCase()} is not allowed. Use one read-only SELECT over tenant tables.`);
+    if (t[0] === '"' && keyword.test(id)) reject(`${id} is reserved. Choose another name or use single quotes for text.`);
     ts.push(id);
   }
   return ts;
@@ -67,31 +76,53 @@ export function guardAndRewriteSql(rawSql: string, opts: GuardedSqlOptions): Gua
   let pos = 0, level = 0, limit = 0, probeLimit = 0, hasAggregate = false;
   const peek = () => ts[pos] ?? "";
   const take = (s: string) => peek() === s && !!ts[pos++];
-  const need = (s: string) => take(s) ? s.toUpperCase() : reject();
+  const where = () => !peek() ? "at the end of the query" : peek().startsWith("'") ? "before the text literal" : `before '${peek()}'`;
+  const need = (s: string) => take(s) ? s.toUpperCase() : reject(`Expected ${s.toUpperCase()} ${where()}.`);
   const match = (re: RegExp) => re.test(peek()) ? ts[pos++] : "";
   const ident = () => !keyword.test(peek()) && match(/^[a-z_]/);
-  const id = () => ident() || reject();
+  const id = () => ident() || reject(`Add a column, table or alias name ${where()}.`);
   const alias = () => take("as") ? id() : ident() || "";
   function list<T>(parse: () => T) {
     const out = [parse()];
     while (take(",")) out.push(parse());
     return out;
   }
-  function uint(min: number, cap: number) {
-    const n = Number(match(/^\d+$/) || reject());
-    return n >= min && n <= cap ? n : reject();
+  function uint(clause: string, min: number, cap: number) {
+    const n = Number(match(/^\d+$/) || NaN);
+    return n >= min && n <= cap ? n : reject(`Use a whole number from ${min} to ${cap} for ${clause}.`);
   }
-  if (!Number.isSafeInteger(max) || max < 1) reject();
+  if (!Number.isSafeInteger(max) || max < 1) reject(`Use a limit from 1 to ${SQL_MAX_LIMIT}.`);
   // Bound growth from repeating long qualifiers during wildcard expansion.
   let expanded = 0;
+  function expand(text: string) {
+    expanded += text.length;
+    if (expanded > 256 * 1024) reject("The expanded query is too long. Select fewer columns or shorten aliases.");
+    return text;
+  }
+  const visible = (cols: Columns) => [...cols].filter(([, restricted]) => !oauth || !restricted).map(([n]) => n);
 
   function select(depth: number, parents: Scope[] = []): { sql: string; output: Columns } {
-    if (depth > 4) reject();
+    if (depth > 4) reject("Use at most four levels of nested queries.");
     need("select");
     let sql = take("distinct") ? "SELECT DISTINCT " : "SELECT ";
     const scope = new Map<string, Columns>(), output: Columns = new Map();
     let spend = false, width = 0;
     let unsafeForSpend = false;
+
+    function unknownSource(a: string): never {
+      reject(`Unknown source '${a}'. Use one of these table names or aliases: ${[...scope.keys()].join(", ")}.`);
+    }
+    function unknownColumn(n: string, sources: Iterable<[string, Columns]>): never {
+      let message = `Unknown column '${n}'.`;
+      for (const [key, cols] of sources) {
+        const names = visible(cols);
+        const available = names.filter(name => name && !name.includes("."));
+        if (available.length < names.length) message += ` Give columns in '${key}' simple names with AS in the inner SELECT to reference them here.`;
+        if (available.length) message += ` Available columns in ${key}: ${available.join(", ")}.`;
+        if (message.length >= SQL_MAX_QUERY_CHARS) break;
+      }
+      reject(message);
+    }
 
     function column(n: string, a = ""): Expr {
       const ref: Expr = m => {
@@ -105,24 +136,27 @@ export function guardAndRewriteSql(rawSql: string, opts: GuardedSqlOptions): Gua
           for (const [alias, cols] of frame) {
             if (a && alias !== a) continue;
             if (!cols.has(n)) {
-              if (a) reject();
+              if (a) unknownColumn(a + "." + n, [[a, cols]]);
               continue;
             }
-            if (key) reject();
+            if (key) {
+              if (oauth && (restricted || cols.get(n))) forbidden();
+              reject(`Column '${n}' is ambiguous. Use ${key}.${n} or ${alias}.${n}.`);
+            }
             key = alias;
             restricted = cols.get(n)!;
           }
           if (key) break;
         }
-        if (!key) reject();
+        if (!key && a) unknownSource(a);
+        if (!key) unknownColumn(n, scope);
         if (oauth && restricted) {
           if (m !== "cost" || n !== "cost_usd" || depth) forbidden();
           spend = true;
         }
         unsafeForSpend ||= m !== "agg" && m !== "cost";
-        expanded += key.length + n.length + 1;
-        if (expanded > 256 * 1024) reject();
-        return key + "." + n;
+        // Only generated wildcard labels contain dots, e.g. sub."runs.status".
+        return expand(key + "." + (n.includes(".") ? `"${n}"` : n));
       };
       ref.col = n;
       return ref;
@@ -135,7 +169,7 @@ export function guardAndRewriteSql(rawSql: string, opts: GuardedSqlOptions): Gua
       unsafeForSpend = true;
       const start = pos;
       for (let open = 1; open;) {
-        const token = ts[pos++] ?? reject();
+        const token = ts[pos++] ?? reject("Close the subquery with ')'.");
         if (token === "(") open++;
         if (token === ")") open--;
       }
@@ -145,7 +179,7 @@ export function guardAndRewriteSql(rawSql: string, opts: GuardedSqlOptions): Gua
         pos = start;
         const q = select(depth + 1, [scope, ...parents]);
         need(")");
-        if (pos !== end) reject();
+        if (pos !== end) reject("Check the parentheses around the subquery.");
         pos = resume;
         return "(" + q.sql + ")";
       };
@@ -183,13 +217,16 @@ export function guardAndRewriteSql(rawSql: string, opts: GuardedSqlOptions): Gua
       if (fn === "cast") {
         const arg = expr();
         need("as");
-        const type = match(/^(text|varchar|integer|int|bigint|real|double|float|boolean|timestamp)$/) || reject();
+        if (!castTypes.includes(peek())) reject(`Cast to one of these types: ${castTypes.join(", ").toUpperCase()}.`);
+        const type = ts[pos++];
         need(")");
         return m => "CAST(" + arg(child(m)) + " AS " + type.toUpperCase() + ")";
       }
-      const agg = /^(count|sum|avg|min|max|approx_distinct)$/.test(fn);
+      const agg = aggregates.includes(fn);
       hasAggregate ||= agg;
-      if (!agg && !/^(coalesce|nullif|lower|upper|substr|substring|length|trim|abs|round|date_trunc)$/.test(fn)) reject();
+      if (!agg && !scalars.includes(fn)) {
+        reject(`Unknown function '${fn}'. Use one of: ${[...aggregates, "cast", ...scalars].join(", ").toUpperCase()}.`);
+      }
       if (fn === "count" && take("*")) {
         need(")");
         return () => "COUNT(*)";
@@ -197,8 +234,10 @@ export function guardAndRewriteSql(rawSql: string, opts: GuardedSqlOptions): Gua
       const uniq = fn === "count" && take("distinct");
       const unit = ts[pos + 1] === "," ? peek() : "", args = list(expr);
       need(")");
-      if (agg && args.length !== 1 || fn === "date_trunc" &&
-        (args.length !== 2 || !/^'(year|quarter|month|week|day|hour|minute|second)'$/i.test(unit))) reject();
+      if (agg && args.length !== 1) reject(`Pass one argument to ${fn.toUpperCase()}.`);
+      if (fn === "date_trunc" && (args.length !== 2 || !/^'(year|quarter|month|week|day|hour|minute|second)'$/i.test(unit))) {
+        reject("Use DATE_TRUNC('day', ts) with year, quarter, month, week, day, hour, minute or second.");
+      }
       return m => {
         const sum = m === "select" || m === "wrap";
         const mode = sum && fn === "sum" ? "cost" : agg ? "agg" : child(m);
@@ -209,7 +248,7 @@ export function guardAndRewriteSql(rawSql: string, opts: GuardedSqlOptions): Gua
 
     // Keep expression tokens separate when emitting unary signs and operators.
     function expr(): Expr {
-      if (++level > 128) reject();
+      if (++level > 128) reject("Reduce expression nesting to 128 levels or fewer.");
       const parts: (Expr | string)[] = [];
       let between = false;
       do {
@@ -220,7 +259,7 @@ export function guardAndRewriteSql(rawSql: string, opts: GuardedSqlOptions): Gua
           need("null");
         }
         if (take("not")) {
-          if (!/^(in|like|between)$/.test(peek())) reject();
+          if (!/^(in|like|between)$/.test(peek())) reject("After a value, use NOT IN, NOT LIKE or NOT BETWEEN.");
           parts.push("NOT");
         }
         if (take("in")) {
@@ -233,7 +272,7 @@ export function guardAndRewriteSql(rawSql: string, opts: GuardedSqlOptions): Gua
             parts.push(m => "(" + args.map(a => a(m)).join(", ") + ")");
           }
         } else if (take("between")) {
-          if (between) reject();
+          if (between) reject("Use BETWEEN lower_bound AND upper_bound.");
           between = true;
           parts.push("BETWEEN");
           continue;
@@ -243,7 +282,7 @@ export function guardAndRewriteSql(rawSql: string, opts: GuardedSqlOptions): Gua
         if (op === "and") between = false;
         parts.push(op.toUpperCase());
       } while (true);
-      if (between) reject();
+      if (between) reject("Use BETWEEN lower_bound AND upper_bound.");
       level--;
       if (parts.length === 1) return parts[0] as Expr;
       const result = seq(...parts);
@@ -256,7 +295,10 @@ export function guardAndRewriteSql(rawSql: string, opts: GuardedSqlOptions): Gua
 
     function emit(name: string, value: string) {
       width++;
-      if (output.has(name) && (depth || name)) reject();
+      if (output.has(name) && (depth || name)) {
+        if (!name) reject("Give each expression in the subquery a name with AS.");
+        reject(`Duplicate output column '${name}'. Select it once or give each expression a different name with AS.`);
+      }
       output.set(name, false);
       return value;
     }
@@ -266,11 +308,17 @@ export function guardAndRewriteSql(rawSql: string, opts: GuardedSqlOptions): Gua
         if (a) need(".");
         need("*");
         return () => {
-          const key = a || (scope.size === 1 && [...scope.keys()][0]) || reject();
-          const cols = scope.get(key) ?? reject();
-          if (cols.has("")) reject();
-          return [...cols].filter(([, restricted]) => !oauth || !restricted)
-            .map(([n]) => emit(n, column(n, key)())).join(", ") || reject();
+          const fields: string[] = [];
+          for (const key of a ? [a] : scope.keys()) {
+            const cols = scope.get(key) ?? unknownSource(key);
+            if (cols.has("")) reject(`Name each expression in '${key}' with AS before selecting *.`);
+            for (const n of visible(cols)) {
+              const ref = column(n, key)();
+              const name = scope.size > 1 ? key + "." + n : n;
+              fields.push(emit(name, name === n ? ref : ref + expand(` AS "${name}"`)));
+            }
+          }
+          return fields.join(", ") || reject("Select at least one permitted column.");
         };
       }
       const value = expr(), as = alias();
@@ -284,13 +332,16 @@ export function guardAndRewriteSql(rawSql: string, opts: GuardedSqlOptions): Gua
       const sub = take("(") && select(depth + 1);
       if (sub) need(")");
       const name = sub ? "" : id(), a = alias() || name;
-      if (!a || scope.has(a) || peek() === "(") reject();
+      if (!a) reject("Give the subquery a name, for example FROM (SELECT run_id FROM runs) AS r.");
+      if (scope.has(a)) reject(`Source '${a}' appears twice. Give each table a different alias with AS.`);
+      if (peek() === "(" || peek() === ".") reject(`Use a short table name without a schema or function: ${Object.keys(SQL_TABLE_SPECS).join(", ")}.`);
       const cte = ctes.get(name);
       let render = () => sub ? `(${sub.sql})` : cte!.name;
       let cols = sub ? sub.output : cte?.output;
       if (cols) unsafeForSpend = true;
       if (!cols) {
-        const spec = getSqlTableSpec(name) ?? reject();
+        const spec = getSqlTableSpec(name) ??
+          reject(`Unknown table '${name}'. Use one of: ${[...Object.keys(SQL_TABLE_SPECS), ...ctes.keys()].join(", ")}.`);
         refs.add(spec.logicalName);
         cols = new Map(spec.columns.map(c => [c, spec.restricted.includes(c)]));
         render = () => tenantLeaf(spec, spec.columns.filter(c => {
@@ -310,6 +361,7 @@ export function guardAndRewriteSql(rawSql: string, opts: GuardedSqlOptions): Gua
       joins += (left ? " LEFT JOIN " : " JOIN ") + source()() + " " + need("on") + " " + expr()();
       unsafeForSpend = true;
     }
+    if (/^(,|cross|right|full|natural)$/.test(peek())) reject("Combine tables with JOIN or LEFT JOIN and an ON condition.");
     sql += items.map(p => p()).join(", ") + " FROM " + from() + joins;
     if (spend && (unsafeForSpend || ctes.size)) forbidden();
     if (take("where")) {
@@ -345,24 +397,26 @@ export function guardAndRewriteSql(rawSql: string, opts: GuardedSqlOptions): Gua
       if (key === "having") sql += expr()("order");
       else sql += need("by") + " " + list(() => {
         const value = expr();
-        if (value.ordinal !== undefined && (value.ordinal < 1 || value.ordinal > width)) reject();
+        if (value.ordinal !== undefined && (value.ordinal < 1 || value.ordinal > width)) {
+          reject(`Use a column name or a position from 1 to ${width} in ${key.toUpperCase()} BY.`);
+        }
         let term = value("order");
         if (key === "order") {
           const dir = match(/^(asc|desc)$/);
           if (dir) term += " " + dir.toUpperCase();
-          if (take("nulls")) term += " NULLS " + (match(/^(first|last)$/) || reject()).toUpperCase();
+          if (take("nulls")) term += " NULLS " + (match(/^(first|last)$/) || reject("Use NULLS FIRST or NULLS LAST.")).toUpperCase();
         }
         return term;
       }).join(", ");
     }
-    let n = take("limit") ? uint(1, SQL_MAX_LIMIT) : 0;
+    let n = take("limit") ? uint("LIMIT", 1, SQL_MAX_LIMIT) : 0;
     if (!depth) {
       limit = Math.min(n || (opts.defaultLimit ?? SQL_DEFAULT_LIMIT), max);
-      if (!Number.isSafeInteger(limit) || limit < 1 || limit > max) reject();
+      if (!Number.isSafeInteger(limit) || limit < 1 || limit > max) reject(`Use a limit from 1 to ${max}.`);
       n = probeLimit = limit + 1;
     }
     if (n) sql += " LIMIT " + n;
-    if (take("offset")) sql += " OFFSET " + uint(0, 10_000);
+    if (take("offset")) sql += " OFFSET " + uint("OFFSET", 0, 10_000);
     return { sql, output };
   }
 
@@ -370,7 +424,7 @@ export function guardAndRewriteSql(rawSql: string, opts: GuardedSqlOptions): Gua
   if (take("with")) {
     sql = "WITH " + list(() => {
       const name = id();
-      if (ctes.has(name) || getSqlTableSpec(name)) reject();
+      if (ctes.has(name) || getSqlTableSpec(name)) reject(`'${name}' already names a table. Choose another name in WITH.`);
       need("as");
       need("(");
       const q = select(1);
@@ -382,7 +436,7 @@ export function guardAndRewriteSql(rawSql: string, opts: GuardedSqlOptions): Gua
     }).join(", ") + " ";
   }
   sql += select(0).sql;
-  if (peek()) reject();
+  if (peek()) reject(`End the query ${where()} or put clauses in this order: WHERE, GROUP BY, HAVING, ORDER BY, LIMIT, OFFSET.`);
   const referencedTables = [...refs];
   const unavailableTables = referencedTables.filter(t => !getSqlTableSpec(t)!.available);
   return { sql, limit, probeLimit, referencedTables, unavailableTables, hasAggregate };
