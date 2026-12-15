@@ -252,7 +252,7 @@ came in.
   bought is bought credit, and only the rest is free. (The console says the same when an account is deleted.)
 - **By day** in the window, and **by month** for the last 12 UTC calendar months: purchases, amount, refunds, buyers.
 - **Charged and cost** in the window, for accounts that have bought credit and accounts that have not: what they were
-  charged (`usage` and `storage` entries in the ledger: model calls, agent hours, tools, storage), and what their
+  charged for usage (model calls, agent hours and tools), and what their
   calls cost the platform (`usage.platform_cost`, prepaid accounts). An account is paying or not by whether it has
   bought credit now, not when it was charged.
 
@@ -309,7 +309,6 @@ Each check reads the runtime's own tables. Work that waits longer than it should
 | Model charges settled | model calls over an hour old whose final cost the provider has not confirmed | warn with any |
 | Get Help requests | requests that could not be mailed, and requests pending over an hour | bad, warn |
 | Billing mail | mail failed in the last 7 days, and mail due over an hour ago | warn |
-| Daily storage charge | the last UTC day the storage job charged for | warn when before yesterday; info when it never ran |
 | Account deletions | deletions asked for over an hour ago and unfinished | warn with any |
 | Journey events | events over an hour old the store has not taken; events it refused | warn; refused is info |
 | Running now | busy agents and live voice calls | info |

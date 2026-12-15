@@ -4,7 +4,7 @@
 
 A definition is a reusable agent configuration: name, model, system prompt,
 thinking level, tool sources (built-ins, remote MCP servers and OpenAPI specs),
-limits (`ttlSeconds`, or `idleTtlSeconds`: a lifetime from each agent's latest run), run limits (`runLimits`, see [Run limits](models-and-keys.md#run-limits)), its queue (`queue`, see [Batching](../concepts.md#runs)) and mounts. Manage them with the SDKs
+run limits (`runLimits`, see [Run limits](models-and-keys.md#run-limits)), its queue (`queue`, see [Batching](../concepts.md#runs)) and mounts. Manage them with the SDKs
 (`agents.runtime.upsertDefinition`, `createDefinition`, `updateDefinition`,
 `definition(s)`, `deleteDefinition`; `upsert_definition` and so on in Python),
 `/v1/definitions`, or the console's Definitions page, and make agents from one.
@@ -52,9 +52,11 @@ A code mode script can coordinate these agents with `tools.delegate`. See
 
 The definition supplies the model, prompt, thinking level, `maxOutputTokens`,
 `temperature` and tool sources;
-`name`, `ttlSeconds` (or `idleTtlSeconds`), `mounts` and `initialMessages` given alongside it override
-its defaults, and tools of your process (`tools`) are added as its attached
-server.
+`name`, `mounts` and `initialMessages` given alongside it override its defaults.
+Tools of your process (`tools`) are added as its attached server.
+
+camelRun v2 accepts and stores `idleTtlSeconds` for v1 compatibility. It has no effect.
+Idle agents never expire.
 
 An agent can also have configuration of its own, which applying its definition
 leaves alone:

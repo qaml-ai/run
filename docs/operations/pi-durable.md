@@ -214,5 +214,4 @@ node --experimental-strip-types --disable-warning=ExperimentalWarning --test tes
 See the [integrated comparison](../../benchmarks/session-memory/INTEGRATED-NATIVE.md)
 for the actual host workload and raw trials.
 
-Storage metering is deferred at the operator's request; the current object-storage
-meter does not measure the new Postgres bodies.
+In v2, storage is currently unmetered ($0).

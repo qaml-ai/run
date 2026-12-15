@@ -346,9 +346,7 @@ A **prepaid tenant** pays for:
   Azure key only, so every response is a platform response, billed like any: from the tokens Azure reports, at the
   catalog's price for that model, which is OpenAI's of the same id (Azure's Global Standard prices are OpenAI's, long
   context included; Pi's own `azure` entries lack the long-context tier). Usage rows name the provider `azure`.
-- **Storage**, $0.10 per GB-month of what its agents and volumes keep in Storage
-  (transcripts, journals, volume trees and snapshots, file chunks, each chunk once
-  however many files share it), charged once a UTC day, on one node, for that day.
+- **Storage** is $0 right now. camelFS repositories and conversation history are unmetered.
 
 **OpenRouter billing in v2 (no multiplier).** OpenRouter calls on platform keys bill
 **at cost via OpenRouter** from OpenRouter's `usage.cost` (or `/api/v1/generation?id=`,
@@ -356,7 +354,7 @@ else `/api/v1/models` estimates; `costSource: "openrouter" | "estimate"`). The r
 `AGENT_OPENROUTER_CREDIT_MULTIPLIER` setting has no effect in v2; only the 5.5% Stripe
 processing fee applies when purchasing account credit. See [OpenRouter pricing](https://openrouter.ai/models).
 
-Every movement is an entry in `credit_ledger` (grant, purchase, usage, storage,
+Every movement is an entry in `credit_ledger` (grant, purchase, usage,
 adjustment, refund), in integer micro-USD, under an idempotency key naming its
 cause; the same statement moves the balance in `credit_accounts`, so the ledger
 always sums to the balance.
@@ -415,21 +413,6 @@ balance before any of them settles. The existing busy-agent and run-concurrency
 limits bound concurrent calls. The existing run, agent and tenant spend limits
 still apply. End-user credit holds still apply where enabled.
 
-**Metering storage.** Storage is not listed to charge it. Every object Storage
-creates or deletes (log segments, snapshots and blobs, volume snapshot file maps,
-chunks) is reported with its size, and each node adds these up per owner (an agent, a
-volume, or a tenant for its chunks) and writes them to `storage_usage` every few
-seconds; a chunk that exists already is not created again, so it counts once. The
-daily job charges from that table: agents' logs (not purged agents'), volumes'
-objects (deleted volumes' too, since their objects stay) and chunks. Deltas a node
-dies holding, deletes that fail halfway and writes by nodes from before metering are
-drift, which a full listing corrects: the daily job reconciles when nothing has been
-reconciled yet (so tracking starts from one), every `AGENT_STORAGE_RECONCILE_DAYS`
-(default 7; 0 for only that first time), and always on single-host `file` storage,
-whose logs are appended files and not metered. `npm run reconcile:storage`
-(`-- --dry-run` to only report) does it by hand with the runtime's database and
-storage settings, printing each tenant whose total changed.
-
 **Sign-up.** Console sign-in with GitHub admits members of `GITHUB_ORG`, or with
 `AGENT_OPEN_SIGNUP=true` anyone with a GitHub account (asking only for the public
 profile). A self-serve tenant is tied to the GitHub account's numeric id, so a
@@ -484,18 +467,11 @@ tier: an admin tenant's `maxAgents` in the tenants file, or for a self-serve ten
 the tier's), read with the tier, so it applies at once on every node. `GET /v1/billing` reports it as `busyAgents: {busy, limit, source, tier, paid,
 next}`, and the console's Billing page shows the tier, the limit and the next threshold.
 
-Storage is limited too. A prepaid tenant at a zero balance stores nothing more: uploads,
-volume and file writes and tool outputs get 402 `INSUFFICIENT_CREDIT` (reads and deletes
-work), since storage is charged daily and a spent balance cannot pay for more. A tenant
-may store `AGENT_FREE_MAX_STORAGE_GB` (1) GB in all on free credit and
-`AGENT_MAX_STORAGE_GB` (100) GB once it has bought credit, counted from the same tracked
-totals as the storage charge (`storage_usage`: its file chunks, its live agents' logs and
-its live volumes' trees, plus chunk bytes the node has not flushed yet). A write that
-would pass the limit gets 507 `STORAGE_LIMIT` with `{limit, used}` in bytes. A
-billing-admin operator sets another limit for a self-serve tenant with
-`PUT /v1/tenants/{id}/limits` `{maxStorageGb}` (null returns to the plan's; other nodes
-apply it within a minute); an admin tenant's is `maxStorageGb` in the tenants file, and
-an unbilled tenant has none unless that sets one. The same call takes the tenant's
+Storage quotas are separate from billing. Production disables new-account quotas.
+When enabled, the R2 quota defaults to 1 GiB (`NEW_TENANT_R2_BYTES`) for the first
+seven days. Buying credit exempts the account from this quota.
+
+In v1, `PUT /v1/tenants/{id}/limits` also took the tenant's
 [rate limits](../reference/limits.md#rate-limits), `{agentCreatesPerMinute, runsPerMinute}`,
 and its [codemode limits](../reference/limits.md#codemode-code-the-model-writes-and-execute),
 `{codeCpuMs, codeMaxTimeoutMs, codeConcurrency}`, and its decision calls at once per node, `decisionConcurrency`, in place of its usage tier's (null returns to it). codemode

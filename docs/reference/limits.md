@@ -207,7 +207,7 @@ Cancel queued agent runs with `POST /v2/agents/:idOrKey/runs/:runId/cancel` or `
 | Signed links (`POST …/links`) | `expiresIn` 1 to 86,400 s, default 900 |
 | A volume | 100,000 files, 100 snapshots and 10,000 pinned ones; the change feed keeps the last 1,000 changes; a listing page is at most 1,000 files |
 | Channel attachments | 10 files a message, 25 MiB each, 100 MiB in all |
-| Storage per tenant | 1 GB (10^9 bytes) on free credit, 100 GB once it has bought credit; an operator can set another per tenant. Counted as the storage charge counts it: file contents (each distinct content once), agents' history logs and volumes' file trees. A write that would pass it is refused with 507 `STORAGE_LIMIT`, its body carrying `limit` and `used` in bytes: delete files or volumes to make room. Uploads, file writes and tool outputs all count |
+| Storage per tenant | Hosted v2 storage is currently unmetered. The optional new-account R2 quota defaults to 1 GiB and is disabled in production. |
 | Storing on spent credit | a prepaid tenant at a zero balance cannot store more: uploads, file writes and tool outputs get 402 `INSUFFICIENT_CREDIT`. Reading and deleting still work |
 
 

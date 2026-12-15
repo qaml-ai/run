@@ -107,12 +107,13 @@ what stays out; `docs/perf/worker-profile-2026-12-05.md` has the profile).
 ## Idle timeout after a command
 
 A VM stops after its idle timeout. It boots with `CAMELFS_VM_IDLE_TIMEOUT_S` (60 s; a prewarm with 30 s), and its first
-command raises it to its active idle timeout (`vms.active_idle_timeout_s`). For accounts whose VM time no abuse quota
+command raises it to its active idle timeout (`vms.active_idle_timeout_s`). The agent's `sandbox.idleTimeoutSeconds`
+takes precedence (60–540 s at the default size, less at larger sizes). Otherwise, for accounts whose VM time no abuse quota
 counts (funded, staff and operator accounts: the TenantDO's admission answers `vmTimeCounted: false`) that is
 `CAMELFS_VM_ACTIVE_IDLE_TIMEOUT_S` (300 s, at most 540 for the ref lease and the container's orphan alarm), so a run
 within five minutes finds its VM running (first command about 1.2 s instead of a boot). New and unfunded accounts keep
-60 s: their idle VM time counts toward their daily VM minutes and anomaly checks, which stay as they are. Idle time is
-the platform's cost, up to about $0.0038 per idle period at `standard-2`.
+60 s by default. Their idle VM time counts toward any applicable daily VM quota and anomaly checks.
+The platform pays for idle time.
 
 ## Keeping a just-used agent resident
 
@@ -241,6 +242,7 @@ From `wrangler tail camelrun-v2-prod --format json`:
 
 The tail that remains is the first boot on a host that has not pulled the image yet (6-13 s with the 709 MB image).
 
-**Cost.** Containers bill memory and disk for every second they run, and CPU only for active use. No container runs
-while no workspace is in use: a VM stops `CAMELFS_VM_IDLE_TIMEOUT_S` (60) seconds after its last command. Tenants are
-billed VM time per command (each exec's `billableMs`), never for boots or idle time.
+**Cost.** Containers bill memory and disk for every second they run, and CPU only for active use. After the last
+command, a VM stops after `sandbox.idleTimeoutSeconds` or the account default (60 s for new and unfunded accounts,
+300 s for funded, staff and operator accounts). Tenants are billed VM time per command (each exec's `billableMs`),
+never for boots or idle time.

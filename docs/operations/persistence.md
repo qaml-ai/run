@@ -186,7 +186,7 @@ refers to any more, so they stop being stored and billed:
 - **Scheduling.** Each tenant is collected every `AGENT_GC_INTERVAL_MS` (6 h) by
   whichever node claims it; a node looks for due tenants every `AGENT_GC_POLL_MS`
   (60 s). Two collections of one tenant at once each claim a chunk by its candidate
-  row, so it is deleted, and taken off the storage meter, once.
+  row, so it is deleted once.
 - **Volumes.** A deleted volume's tree and snapshot maps are removed after the grace
   period; a deleted snapshot's map at once.
 - **Switches.** Off unless `AGENT_GC_ENABLED=true` (the hosted runtime, run.camelai.com, has collected since

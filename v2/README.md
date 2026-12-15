@@ -57,8 +57,10 @@ fresh VM from the committed head on the next command (reads fall back to the com
 A command in flight keeps its VM out of every reaper for `timeoutS + 120 s` (`timeoutS` is
 capped at 1170 s so the container call always outlasts it): the dispatch stamps
 `vms.busy_until` in SQLite, so a reaper on a fresh isolate after an eviction honours it too, and
-a VM is only reaped when no command is running. An idle VM is reaped after
-`CAMELFS_VM_IDLE_TIMEOUT_S` (default 60), counted from the end of its last command.
+a VM is only reaped when no command is running. After the last command, the default idle timeout is
+60 seconds for new and unfunded accounts (`CAMELFS_VM_IDLE_TIMEOUT_S`) or 300 seconds for funded, staff
+and operator accounts (`CAMELFS_VM_ACTIVE_IDLE_TIMEOUT_S`). An agent can override the default with
+`sandbox.idleTimeoutSeconds` (60–540 seconds at the default size, less at larger sizes).
 A bash agent's first command boots its VM: a cold boot, about 1 s on our side
 (`v2/docs/COLD_BOOT.md`). Booting is not billed VM time.
 
