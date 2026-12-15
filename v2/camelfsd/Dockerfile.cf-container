@@ -9,8 +9,8 @@ FROM node:24-trixie-slim
 # Match backends/workers/computers/Dockerfile toolchain + fuse3/util-linux for RO Lazy FUSE + kernel overlayfs.
 # libnss-myhostname resolves container hostname without DNS stall when offline.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    bash ca-certificates curl file fuse3 git gh jq libnss-myhostname procps \
-    python3 python3-pip python3-venv build-essential ripgrep unzip util-linux \
+    bash ca-certificates curl file fonts-urw-base35 fuse3 git gh imagemagick jq libnss-myhostname procps \
+    python3 python3-pil python3-pip python3-venv build-essential ripgrep unzip util-linux \
     && ln -sf "$(command -v python3)" /usr/local/bin/python \
     && rm -rf /var/lib/apt/lists/*
 # apt in a limited-network sandbox: the platform's DNS leaves SRV queries unanswered, and apt's SRV lookup before each
@@ -22,6 +22,11 @@ RUN echo 'Acquire::EnableSrvRecords "false";' > /etc/apt/apt.conf.d/99camelrun-n
 # fixtures), so the check is that os.py's bytecode is there.
 RUN PYTHONPYCACHEPREFIX=/opt/camelrun/pycache python3 -m compileall -q -j0 /usr/lib/python3/dist-packages /usr/lib/python3.[0-9]* >/dev/null; \
     PYTHONPYCACHEPREFIX=/opt/camelrun/pycache python -c 'import importlib.util, os, sys; p = importlib.util.cache_from_source(os.__file__); assert p.startswith("/opt/camelrun/pycache/") and os.path.isfile(p), p'
+# montage needs a default font even for tiles without labels.
+RUN python3 -c 'from PIL import Image' && python -c 'from PIL import Image' \
+    && montage -size 8x8 xc:white -geometry +0+0 /tmp/tile.png \
+    && convert /tmp/tile.png /tmp/tile.jpg && identify /tmp/tile.jpg \
+    && rm /tmp/tile.png /tmp/tile.jpg
 # The Node base image supplies the unprivileged node user/group at UID/GID 1000.
 RUN test "$(id -u node)" = 1000 && test "$(id -g node)" = 1000
 # uv: environment builds install pip packages with it (environment.go), several times faster than pip; tenants can use it too.
