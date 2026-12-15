@@ -24,7 +24,7 @@ import { getOrRehydrateActiveTracker, accrueTrackerAgentTime, reattachActiveTrac
 
 export async function ensureStarted(t: Engine): Promise<void> {
   if (!t.harness.isOpen()) await t.harness.pi();
-  else if (t.modelsNeedRefresh) await refreshModels(t, t.host.getConfig());
+  else if (t.modelsNeedRefresh && !t.host.isDestroying()) await refreshModels(t, t.host.getConfig());
   // Rehydrate and attach the active run tracker whenever pi is active or already settled
   // (e.g., alarm wake after DO eviction or sleep/park in the same isolate).
   await reattachActiveTracker(t);
