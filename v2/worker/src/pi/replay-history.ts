@@ -5,6 +5,7 @@ import type { EntryRecord, SubmissionRecord } from "@earendil-works/pi-durable";
 import { apiError } from "../lib/error-codes.ts";
 import { isSensitiveMcpTool } from "../lib/sensitive-mcp.ts";
 import { CamelRunUserEntry, ZERO_USAGE } from "./migrate.ts";
+import { isStructuredOutputTurn } from "./structured-output.ts";
 
 export interface ReplayPoint {
   turn: number;
@@ -121,23 +122,34 @@ function scanRun(sql: SqlStorage, runId: string) {
   const rounds: ReplayFixture["rounds"] = [];
   const pending = new ToolRound();
   let answered = false;
+  // Schema retries follow a draft with a synthetic prompt and a tools-free answer.
+  // Validate that tail, but keep the cut before the draft. Its errors belong to the old answer.
+  let schemaRetry: "prompt" | "answer" | undefined;
   for (const e of entries(sql, sub.entry, Number.MAX_SAFE_INTEGER, sub.status === "unanswered")) {
     const raw = e.model?.[0];
     if (e.id === sub.entry) {
       if (!CamelRunUserEntry.is(e) || e.data?.runId !== runId || raw?.role !== "user") unavailable();
       points.push({ turn: 1, atSeq: e.id, after: "User input" });
-    } else if (raw?.role === "user" && e.head === undefined) unavailable();
+    } else if (raw?.role === "user" && e.head === undefined) {
+      if (schemaRetry !== "prompt" || e.kind !== "pi.user" || !isStructuredOutputTurn([raw])) unavailable();
+      schemaRetry = "answer";
+    }
     if (!points.length || (e.model?.length ?? 0) > 1) unavailable();
     const message = raw && visible(raw);
     if (raw?.role === "assistant") {
       // Pi writes its system prompt and tool deltas *after* the input, just before generation.
       // Retries replace this cutoff for the same turn, including the last failed attempt.
-      cutoffs[points.length - 1] = e.id - 1;
+      if (schemaRetry === "prompt") unavailable();
+      if (!schemaRetry) cutoffs[points.length - 1] = e.id - 1;
       answered = message !== undefined && e.id === sub.answer;
     }
     if (e.head !== undefined) continue;
     const round = message && pending.accept(message);
-    if (message?.role === "assistant" && !answered && !pending.calls.length) unavailable();
+    if (schemaRetry && pending.calls.length) unavailable();
+    if (message?.role === "assistant" && !answered && !pending.calls.length) {
+      if (!sub.answer) unavailable();
+      schemaRetry = "prompt";
+    }
     if (round) {
       rounds.push(round);
       if (!answered) points.push({ turn: points.length + 1, atSeq: e.id, after: round.map(r => r.call.name).join(", ") });

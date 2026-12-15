@@ -12,6 +12,7 @@ import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
 import { CamelRun, defineTool } from "../sdk/src/index.ts";
+import { calculateAgentTimeCostUsd } from "../worker/src/pi/models.ts";
 
 const ADMIN_SECRET = "test-admin-secret-evals-api";
 const VAULT_SECRET = "test-vault-secret-32-bytes-minimum!!";
@@ -434,6 +435,92 @@ describe("/v2/evals: eval sets, A/B runs, comparisons", () => {
     assert.equal(run.partial, true);
     const one = await api("GET", `/v2/evals/runs/${started.body.id}/comparison`);
     assert.equal(one.body.error.code, "eval_comparison_unavailable");
+  });
+
+  it("grades the full replay alongside a prompt and isolates unavailable sources without falling back to prompts", async t => {
+    const client = new CamelRun({ apiKey: tenantKey, baseUrl: workerUrl });
+    t.after(() => client.close());
+    const agent = await client.agents.upsert("mixed-source", { model: "mock/echo", builtins: [] });
+    const run = await agent.run(`${"x".repeat(2100)} refund [COST:0.01]`);
+    assert.equal(run.status, "completed");
+    const source = { agentId: agent.id, runId: run.id, turn: 1 };
+    const input = { prompt: "case description only" };
+    const set = await api("PUT", "/v2/evals/sets/mixed", {
+      defaults: { graders: [{ type: "contains", value: "refund" }] },
+      cases: [
+        { id: "missing-agent", input, source: { ...source, agentId: "agt_gone" } },
+        { id: "missing-run", input, source: { ...source, runId: "run_gone" } },
+        { id: "missing-turn", input, source: { ...source, turn: 2 } },
+        { id: "recording", input, source, graders: [
+          { type: "contains", value: "refund" },
+          { type: "llm", rubric: `Names a refund. [COST:0.03] ${VERDICT}`, judge: { model: "mock/echo" } },
+        ] },
+        { id: "plain", input: { prompt: "refund today [COST:0.02]" } },
+      ],
+    });
+    assert.equal(set.status, 201, set.text);
+    assert.deepEqual(set.body.cases[3].source, source);
+    const body = { evalSet: "mixed", variants: [{ name: "echo", config: { model: "mock/echo" } }], budget: { maxSpendUsd: 1 } };
+    const limited = await api("POST", "/v2/tokens", { name: "mixed", scopes: ["agent:read", "agent:run"] });
+    assert.equal(limited.status, 201);
+    assert.equal((await api("POST", "/v2/evals/runs", body, limited.body.token)).status, 403);
+    const started = await api("POST", "/v2/evals/runs", body);
+    assert.equal(started.status, 202, started.text);
+    const view = await waitForRun(started.body.id);
+    assert.equal(view.status, "completed_with_errors", JSON.stringify(view.error));
+    assert.equal(view.results.length, 5);
+    const result = (id: string) => view.results.find((r: Json) => r.caseId === id);
+    for (const c of set.body.cases.slice(0, 3)) {
+      const error = result(c.id);
+      assert.equal(error.status, "run_error", JSON.stringify(error));
+      assert.deepEqual(error.source, c.source);
+      assert.ok(error.error?.message);
+      assert.equal(error.score, null);
+      assert.deepEqual(error.graders, []);
+      assert.equal(error.outputExcerpt, null);
+    }
+    const replay = result("recording");
+    assert.deepEqual(replay.source, source);
+    assert.equal(replay.status, "pass", JSON.stringify(replay));
+    assert.equal(replay.outputExcerpt, "x".repeat(2000));
+    assert.deepEqual(replay.graders.map((g: Json) => g.score), [1, 0.8]);
+    const plain = result("plain");
+    assert.equal(plain.status, "pass");
+    assert.equal(plain.outputExcerpt, "refund today");
+    assert.equal(plain.source, undefined);
+    assert.equal(plain.replay, undefined);
+    assert.equal(view.summary[0].n, 2);
+    assert.equal(view.summary[0].runErrors, 3);
+    // Both swarms meter agent time. The stateless replay only pays for its continuation.
+    const { swarms } = (await api("GET", "/v2/swarms")).body;
+    const judge = swarms.find((s: Json) => s.idempotencyKey === `eval:${view.id}:judges:0`);
+    assert.ok(judge);
+    async function swarmCost(id: string, modelUsd: number) {
+      const { usage } = (await api("GET", `/v2/swarms/${id}`)).body;
+      return Number((modelUsd + calculateAgentTimeCostUsd(usage.agentMs)).toFixed(8));
+    }
+    assert.equal(replay.metrics.costUsd, 0.01);
+    assert.equal(plain.metrics.costUsd, await swarmCost(view.variants[0].swarmId, 0.02));
+    assert.equal(replay.graders[1].costUsd, await swarmCost(judge.id, 0.03));
+    const round6 = (usd: number) => Math.round(usd * 1e6) / 1e6;
+    const agentUsd = replay.metrics.costUsd + plain.metrics.costUsd;
+    const judgeUsd = replay.graders[1].costUsd;
+    assert.equal(view.spend.agentUsd, round6(agentUsd));
+    assert.equal(view.spend.judgeUsd, round6(judgeUsd));
+    assert.equal(view.spend.totalUsd, round6(agentUsd + judgeUsd));
+
+    const capped = await api("PUT", "/v2/evals/sets/recorded-budget", {
+      cases: [{ id: "recording", input, source, graders: [{ type: "contains", value: "refund" }] }],
+    });
+    assert.equal(capped.status, 201);
+    const start = await api("POST", "/v2/evals/runs", {
+      ...body, evalSet: "recorded-budget", trials: 4, budget: { maxSpendUsd: 0.03 },
+    });
+    assert.equal(start.status, 202, start.text);
+    const limitedRun = await waitForRun(start.body.id);
+    assert.equal(limitedRun.status, "budget_exhausted");
+    assert.deepEqual(limitedRun.results.map((r: Json) => r.status), ["pass", "pass", "pass", "skipped"]);
+    assert.equal(limitedRun.spend.totalUsd, 0.03);
   });
 
   it("replays parallel calls and a later cut without tool egress, history writes or duplicate billing", async t => {

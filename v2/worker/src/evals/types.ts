@@ -105,7 +105,7 @@ export interface EvalCase {
   /** 1-128 of [A-Za-z0-9_.-], unique in the set. */
   id: string;
   input: EvalCaseInput;
-  /** Advisory provenance only. Does not authorize access or change prompt execution. */
+  /** Replay from this recorded turn. The prompt remains the task description for judges. */
   source?: { agentId: string; runId: string; turn: number };
   expected?: EvalCaseExpected;
   /** This case's graders; replace the set's `defaults.graders` when given. */
@@ -221,6 +221,7 @@ export interface TrialMetrics {
 }
 
 export interface CaseResult {
+  source?: EvalCase["source"];
   replay?: { calls: string[]; divergence?: { turn: number; expected: string[]; actual: string[]; reason?: string } };
   variant: string;
   caseId: string;
@@ -248,6 +249,8 @@ export interface VariantSummary {
   failed: number;
   graderErrors: number;
   runErrors: number;
+  /** Unmatched recorded calls, excluded from n. Present for replay-backed sets. */
+  diverged?: number;
   skipped: number;
   /** passed / n (null when n is 0). */
   passRate: number | null;

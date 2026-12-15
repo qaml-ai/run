@@ -105,10 +105,10 @@ export function reviewDraft(t: Agent, id: string, decision: Decision): Suggestio
     if (decision.action === "edit") {
       const c = normalizeEvalSetInput({ cases: [decision.case] }).cases[0];
       if (c.id !== id || c.graders?.some(g => g.type === "code") ||
-          (c.source && JSON.stringify(c.source) !== JSON.stringify(draft.case.source))) {
-        throw apiError("invalid_request", "Keep the case id and source. Code graders are unavailable.");
+          (c.source && (c.source.agentId !== draft.case.source?.agentId || c.source.runId !== draft.case.source.runId))) {
+        throw apiError("invalid_request", "Keep the case id, agent and run. Code graders are unavailable.");
       }
-      draft.case = { ...c, source: draft.case.source };
+      draft.case = { ...c, source: c.source ?? draft.case.source };
       draft.edited = true;
     } else {
       draft.state = "dismissed";

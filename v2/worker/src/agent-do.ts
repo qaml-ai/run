@@ -278,6 +278,7 @@ export class AgentDO extends DurableObject<Env> {
   evalListSets(): ReturnType<typeof evalStore.listEvalSets> { return evalStore.listEvalSets(agent(this)); }
   evalDeleteSet(slug: string): ReturnType<typeof evalStore.deleteEvalSet> { return evalStore.deleteEvalSet(agent(this), slug); }
   evalRegisterRun(input: Parameters<typeof evalStore.registerEvalRun>[1]): ReturnType<typeof evalStore.registerEvalRun> { return evalStore.registerEvalRun(agent(this), input); }
+  evalRegisterReplayRun(input: Parameters<typeof evalStore.registerEvalRun>[1]): ReturnType<typeof evalStore.registerEvalRun> { return evalStore.registerEvalRun(agent(this), input); }
   evalStartRun(runId: string, swarmIds: Record<string, string>): ReturnType<typeof evalStore.startEvalRun> { return evalStore.startEvalRun(agent(this), runId, swarmIds); }
   evalFailRun(runId: string, error: { code: string; message: string }, swarmIds: string[]): ReturnType<typeof evalStore.failEvalRun> { return evalStore.failEvalRun(agent(this), runId, error, swarmIds); }
   evalCancelRun(runId: string): ReturnType<typeof evalStore.cancelEvalRun> { return evalStore.cancelEvalRun(agent(this), runId); }

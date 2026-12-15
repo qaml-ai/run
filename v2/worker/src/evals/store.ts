@@ -8,6 +8,7 @@
  * (`camelrun_eval_tick`) drives each run through its phases:
  *   trials   → every variant's swarm settles; each trial is graded once (deterministic graders; `code` graders from the
  *              run's verify step on a kept worker, deleted afterwards) and stored with its pending LLM graders;
+ *   replay   → sourced cases run serially against the remaining variant budgets, using the same graders;
  *   judging  → judge swarms of at most `EVAL_JUDGE_CHUNK_ITEMS` items, rebuilt from the stored pending rows in a fixed
  *              order (evals/judging.ts), each started idempotently; verdicts are matched back by (trial, grader);
  *   finalize → status, per-variant summary and comparison are written once; old runs past the retention cap go.
@@ -28,9 +29,9 @@ import { getTenantStub } from "../tenant-rpc.ts";
 import { extractApiError, type Env, type RunRecord } from "../types.ts";
 import { linkTest, type Ref } from "./improvement-store.ts";
 import { compareVariants, summarizeVariant } from "./aggregate.ts";
-import { combineCase, effectiveGraders, gradeDeterministic, graderError, judgeResult } from "./graders.ts";
+import { combineCase, effectiveGraders, gradeDeterministic, graderError, judgeResult, type TrialAnswer } from "./graders.ts";
 import { buildJudgeItems, chunkJudgeItems, judgeKey, judgeMetadataOf, planJudges, type PendingJudgeRow } from "./judging.ts";
-import { runRecordedTrial, type RecordedCase, type ReplayTrial } from "./replay.ts";
+import { emptyTrial, runRecordedTrial, type RecordedCase, type ReplayOverrides, type ReplayTrial } from "./replay.ts";
 import {
   EVAL_DEFAULT_TRIAL_TIMEOUT_S,
   EVAL_JUDGE_MAX_ANSWER_CHARS,
@@ -83,6 +84,8 @@ export interface StoredVariant {
 export interface RegisterRunInput {
   improvements?: Ref[];
   recorded?: RecordedCase;
+  replays?: ReplayOverrides[];
+  trialSpendLimitUsd?: number;
   id: string;
   tenantId: string;
   evalSet: string;
@@ -95,7 +98,14 @@ export interface RegisterRunInput {
   variants: StoredVariant[];
 }
 
-type Phase = "trials" | "judging" | "done";
+type Phase = "trials" | "replay" | "judging" | "done";
+
+interface ReplayPlan {
+  overrides: ReplayOverrides[];
+  trialSpendLimitUsd?: number;
+  remaining: number[];
+  next: number;
+}
 
 type RunRow = {
   id: string;
@@ -331,9 +341,22 @@ export function deleteEvalSet(t: Agent, slug: string): boolean {
 
 export async function registerEvalRun(t: Agent, input: RegisterRunInput): Promise<EvalRunView> {
   ensureEvalSql(t);
-  if (!input.recorded && !getEvalSet(t, input.evalSet, input.evalSetVersion)) throw apiError("eval_set_not_found", `Eval set '${input.evalSet}' version ${input.evalSetVersion} not found`);
+  if (!input.recorded) {
+    const set = getEvalSet(t, input.evalSet, input.evalSetVersion);
+    if (!set) throw apiError("eval_set_not_found", `Eval set '${input.evalSet}' version ${input.evalSetVersion} not found`);
+    if (!input.replays && set.cases.some(c => c.source)) throw apiError("do_update_pending", "Eval replay is updating. Retry in a moment.");
+  }
   t.ctx.storage.transactionSync(() => {
     if (input.improvements) linkTest(t, input.improvements, input.id);
+    if (input.replays) {
+      const plan: ReplayPlan = {
+        overrides: input.replays, trialSpendLimitUsd: input.trialSpendLimitUsd,
+        remaining: input.variants.map(v => v.budgetUsd), next: 0,
+      };
+      const json = JSON.stringify(plan);
+      if (new TextEncoder().encode(json).length > 1_900_000) throw apiError("payload_too_large", "Replay overrides exceed the SQLite row limit");
+      t.ctx.storage.sql.exec("INSERT INTO eval_replays (id, input) VALUES (?, ?)", input.id, json);
+    }
     t.ctx.storage.sql.exec(
       `INSERT INTO eval_runs (id, tenant_id, set_slug, set_version, status, phase, label, trials, max_concurrency, max_spend_usd,
          trial_timeout_s, variants_json, created_at) VALUES (?1, ?2, ?3, ?4, 'queued', 'trials', ?5, ?6, ?7, ?8, ?9, ?10, ?11)`,
@@ -371,8 +394,7 @@ export async function failEvalRun(t: Agent, runId: string, error: { code: string
   for (const id of swarmIds) {
     await getAgentStub(t.env, swarmDoName(row.tenant_id, id)).cancelSwarm(row.tenant_id).catch(() => {});
   }
-  t.ctx.storage.sql.exec(`UPDATE eval_runs SET status = 'failed', phase = 'done', error_json = ?2, ended_at = ?3 WHERE id = ?1`,
-    runId, JSON.stringify(error), Date.now());
+  failRun(t, runId, error);
 }
 
 function runSwarmIds(row: RunRow): string[] {
@@ -402,20 +424,21 @@ function readRun(t: Agent, runId: string): RunRow | null {
 
 const RESULT_COLUMNS = `run_id, variant, case_id, trial, status, score, graders_json, excerpt, metrics_json, run_ref_json, error_json`;
 
-type StoredMetrics = Pick<ReplayTrial, "replay" | "estimates"> & CaseResult["metrics"];
+type StoredMetrics = Pick<ReplayTrial, "source" | "replay" | "estimates"> & CaseResult["metrics"];
 
 /** MONEY: update provisional replay costs from billed generation receipts. A concurrent read can win the update. */
 export async function readEvalRun(t: Agent, id: string, opts: Parameters<typeof getEvalRun>[2]) {
   const run = getEvalRun(t, id, opts);
-  if (run?.evalSet === "@replay" && run.endedAt !== null) {
+  if (run && run.endedAt !== null && (run.evalSet === "@replay" || run.status === "failed" || run.summary.some(s => s.diverged !== undefined))) {
     const sql = t.ctx.storage.sql;
-    const pending = sql.exec<{ trial: number; metrics_json: string }>(
-      "SELECT trial, metrics_json FROM eval_results WHERE run_id = ? AND json_extract(metrics_json, '$.costPending') = 1", id,
+    const pending = sql.exec<Pick<ResultRow, "variant" | "case_id" | "trial" | "metrics_json">>(
+      "SELECT variant, case_id, trial, metrics_json FROM eval_results WHERE run_id = ? AND json_extract(metrics_json, '$.costPending') = 1", id,
     ).toArray().map(r => ({ ...r, metrics: JSON.parse(r.metrics_json) as StoredMetrics }));
     if (pending.length) {
       const refs = pending.flatMap(p => Object.keys(p.metrics.estimates ?? {}));
       const costs = await getTenantStub(t.env, readRun(t, id)!.tenant_id).runGenerationCosts(refs).catch(() => null);
-      if (costs) for (const { trial, metrics_json, metrics } of pending) {
+      let changed = false;
+      if (costs) for (const { variant, case_id, trial, metrics_json, metrics } of pending) {
         const estimates = metrics.estimates!;
         const previous = metrics.costUsd;
         for (const ref of Object.keys(estimates)) {
@@ -426,10 +449,16 @@ export async function readEvalRun(t: Agent, id: string, opts: Parameters<typeof 
         metrics.costPending = Object.keys(estimates).length > 0;
         const next = JSON.stringify(metrics);
         if (next !== metrics_json && sql.exec(
-          "UPDATE eval_results SET metrics_json = ? WHERE run_id = ? AND trial = ? AND metrics_json = ?", next, id, trial, metrics_json,
+          "UPDATE eval_results SET metrics_json = ? WHERE run_id = ? AND variant = ? AND case_id = ? AND trial = ? AND metrics_json = ?",
+          next, id, variant, case_id, trial, metrics_json,
         ).rowsWritten) {
+          changed = true;
           sql.exec("UPDATE eval_runs SET agent_spend_usd = agent_spend_usd + ? WHERE id = ?", metrics.costUsd - previous, id);
         }
+      }
+      if (changed && run.summary.length) {
+        const { summary, comparison } = aggregate(run.summary, run.summary[0].planned, readSlimResults(t, id));
+        sql.exec("UPDATE eval_runs SET summary_json = ?, comparison_json = ? WHERE id = ?", summary, comparison, id);
       }
       if (costs) return getEvalRun(t, id, opts);
     }
@@ -438,7 +467,7 @@ export async function readEvalRun(t: Agent, id: string, opts: Parameters<typeof 
 }
 
 function toCaseResult(r: Omit<ResultRow, "pending_json" | "answer_text">, opts: { excerpt: boolean } = { excerpt: true }): CaseResult {
-  const { replay, estimates: _pending, ...metrics } = JSON.parse(r.metrics_json) as StoredMetrics;
+  const { source, replay, estimates: _pending, ...metrics } = JSON.parse(r.metrics_json) as StoredMetrics;
   return {
     variant: r.variant,
     caseId: r.case_id,
@@ -447,7 +476,7 @@ function toCaseResult(r: Omit<ResultRow, "pending_json" | "answer_text">, opts: 
     score: r.score,
     graders: JSON.parse(r.graders_json) as GraderResult[],
     outputExcerpt: opts.excerpt ? r.excerpt : null,
-    metrics, ...(replay && { replay }),
+    metrics, ...(source && { source }), ...(replay && { replay }),
     runRef: parse(r.run_ref_json),
     ...(r.error_json ? { error: parse(r.error_json) } : {}),
   };
@@ -468,8 +497,10 @@ function readResultsPage(t: Agent, runId: string, limit: number, cursor?: string
 
 /** Every result of a run (or one variant) without output excerpts: what aggregation and comparison read. */
 export function readSlimResults(t: Agent, runId: string, variant?: string): CaseResult[] {
+  const slim = RESULT_COLUMNS.replace("excerpt", "NULL AS excerpt")
+    .replace("metrics_json", "json_remove(metrics_json, '$.replay', '$.estimates') AS metrics_json");
   return t.ctx.storage.sql.exec<ResultRow>(
-    `SELECT ${RESULT_COLUMNS.replace("excerpt", "NULL AS excerpt")} FROM eval_results
+    `SELECT ${slim} FROM eval_results
       WHERE run_id = ?1 AND (?2 IS NULL OR variant = ?2) ORDER BY variant, case_id, trial`,
     runId, variant ?? null).toArray().map((r) => toCaseResult(r, { excerpt: false }));
 }
@@ -572,9 +603,10 @@ function failRun(t: Agent, runId: string, error: { code: string; message: string
 export async function runEvalTickAlarm(t: Agent): Promise<AlarmJobOutcome> {
   ensureEvalSql(t);
   const now = Date.now();
-  t.ctx.storage.sql.exec(
+  const expired = t.ctx.storage.sql.exec(
     `UPDATE eval_runs SET status = 'failed', phase = 'done', ended_at = ?1, error_json = ?2 WHERE status = 'queued' AND created_at < ?3`,
     now, JSON.stringify({ code: "eval_run_not_started", message: "The run's trials never started" }), now - QUEUED_TIMEOUT_MS);
+  if (expired.rowsWritten) t.ctx.storage.sql.exec("DELETE FROM eval_replays WHERE id IN (SELECT id FROM eval_runs WHERE phase = 'done')");
   const active = t.ctx.storage.sql.exec<RunRow>(`SELECT * FROM eval_runs WHERE phase != 'done' AND status != 'queued'`).toArray();
   // Each run advances on its own: one run's error never holds up another's.
   for (const row of active) {
@@ -624,47 +656,94 @@ async function swarmItems(t: Agent, tenantId: string, swarmId: string): Promise<
 // during inference. A lost in-flight trial is never automatically resubmitted for another charge.
 const activeReplays = new WeakMap<Agent, Map<string, AbortController>>();
 
-function advanceReplay(t: Agent, id: string) {
-  // The tick may have awaited another eval while this replay was cancelled or settled.
+// Match stateless-run's spentUsd precision when a trial lands exactly on the limit.
+function remainingUsd(budget: number, spent: number) {
+  return spent ? Number((budget - spent).toFixed(8)) : budget;
+}
+
+// V2-L53. A standalone replay holds a prepared fixture. A set keeps only a cursor and the
+// variant overrides. Load one recording at a time, checking that the source is still live.
+function advanceReplay(t: Agent, id: string, variants: StoredVariant[]) {
   const row = readRun(t, id);
   if (!row || row.phase === "done") return;
   const sql = t.ctx.storage.sql;
   const active = activeReplays.get(t) ?? new Map<string, AbortController>();
-  if (active.has(row.id)) return;
-  const trial = sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM eval_results WHERE run_id = ?", row.id).one().n + 1;
-  const remaining = row.max_spend_usd - row.agent_spend_usd;
-  if (row.cancelled_at !== null || trial > row.trials || remaining <= 0 || row.budget_hit) {
-    sql.exec("DELETE FROM eval_replays WHERE id = ?", row.id);
-    finalizeRun(t, row.id);
-    return;
-  }
-  const claim = sql.exec<{ input: string }>("UPDATE eval_replays SET claimed = 1 WHERE id = ? AND claimed = 0 RETURNING input", row.id).toArray()[0];
+  if (active.has(id)) return;
+  const claim = sql.exec<{ input: string }>("UPDATE eval_replays SET claimed = 1 WHERE id = ? AND claimed = 0 RETURNING input", id).toArray()[0];
   if (!claim) {
-    failRun(t, row.id, { code: "replay_interrupted", message: "Replay interrupted during inference" });
+    failRun(t, id, { code: "replay_interrupted", message: "Replay interrupted during inference" });
     return;
   }
+
+  const set = row.phase === "replay" ? getEvalSet(t, row.set_slug, row.set_version, { includeDeleted: true }) : null;
+  if (!set && row.phase === "replay") throw apiError("eval_set_not_found", "Replay set version is gone");
+  const plan: ReplayPlan | null = set ? JSON.parse(claim.input) : null;
+  const cases = set?.cases.filter(c => c.source) ?? [];
+  const remaining = remainingUsd(row.max_spend_usd, row.agent_spend_usd);
+  let trial: number;
+  let limit = remaining;
+  let input: Parameters<typeof runRecordedTrial>[2];
+  let c: EvalCase | undefined;
+  let variant = 0;
+  if (plan) {
+    // Case first so each variant gets the same cut before moving on to the next case.
+    for (;;) {
+      variant = plan.next % variants.length;
+      const index = Math.floor(plan.next / variants.length);
+      c = cases[Math.floor(index / row.trials)];
+      if (!c) {
+        sql.exec("DELETE FROM eval_replays WHERE id = ?", id);
+        sql.exec("UPDATE eval_runs SET phase = 'judging' WHERE id = ?", id);
+        return startJudges(t, row);
+      }
+      trial = index % row.trials + 1;
+      plan.next++;
+      limit = Math.min(remaining, plan.remaining[variant], plan.trialSpendLimitUsd ?? Infinity);
+      if (row.cancelled_at === null && limit > 0) break;
+      saveTrial(t, id, { ...emptyTrial(variants[variant].name, c.id, trial), source: c.source });
+    }
+    input = { source: c.source!, overrides: plan.overrides[variant] };
+  } else {
+    trial = sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM eval_results WHERE run_id = ?", id).one().n + 1;
+    if (row.cancelled_at !== null || trial > row.trials || remaining <= 0 || row.budget_hit) {
+      sql.exec("DELETE FROM eval_replays WHERE id = ?", id);
+      finalizeRun(t, id);
+      return;
+    }
+    input = JSON.parse(claim.input);
+  }
+
   activeReplays.set(t, active);
   const controller = new AbortController();
-  active.set(row.id, controller);
+  active.set(id, controller);
   const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(row.trial_timeout_s * 1000)]);
-  t.ctx.waitUntil(runRecordedTrial(t.env, row.tenant_id, JSON.parse(claim.input), trial, remaining, signal).then(result => {
+  t.ctx.waitUntil(runRecordedTrial(t.env, row.tenant_id, input, trial, limit, signal).then(result => {
     t.ctx.storage.transactionSync(() => {
-      sql.exec(`INSERT INTO eval_results (run_id, variant, case_id, trial, status, graders_json, excerpt, metrics_json, run_ref_json, error_json)
-        VALUES (?, ?, ?, ?, ?, '[]', ?, ?, ?, ?)`, row.id, result.variant, result.caseId, trial, result.status, result.outputExcerpt,
-        JSON.stringify({ ...result.metrics, replay: result.replay, estimates: result.estimates }), JSON.stringify(result.runRef), result.error ? JSON.stringify(result.error) : null);
-      sql.exec("UPDATE eval_replays SET claimed = 0 WHERE id = ?", row.id);
-      sql.exec("UPDATE eval_runs SET agent_spend_usd = agent_spend_usd + ?, budget_hit = ? WHERE id = ?",
-        result.metrics.costUsd, Number(result.metrics.costUsd >= remaining || result.error?.code === "spend_limit_exceeded"), row.id);
+      const cost = result.metrics.costUsd;
+      if (plan && c && set) {
+        result.variant = variants[variant].name;
+        result.caseId = c.id;
+        result.source = c.source;
+        plan.remaining[variant] = remainingUsd(plan.remaining[variant], cost);
+        saveTrial(t, id, result, set, c, { text: result.answer ?? "", output: null });
+        sql.exec("UPDATE eval_replays SET claimed = 0, input = ? WHERE id = ?", JSON.stringify(plan), id);
+      } else {
+        saveTrial(t, id, result);
+        sql.exec("UPDATE eval_replays SET claimed = 0 WHERE id = ?", id);
+      }
+      const exhausted = cost >= remaining || (plan ? plan.remaining[variant] <= 0 : result.error?.code === "spend_limit_exceeded");
+      sql.exec("UPDATE eval_runs SET agent_spend_usd = agent_spend_usd + ?, budget_hit = MAX(budget_hit, ?) WHERE id = ?",
+        cost, Number(exhausted), id);
     });
   }).finally(() => {
-    active.delete(row.id);
+    active.delete(id);
     return armTick(t, 1);
   }));
 }
 
 async function advanceRun(t: Agent, row: RunRow): Promise<void> {
-  if (row.set_slug === "@replay") return advanceReplay(t, row.id);
   const variants = JSON.parse(row.variants_json) as StoredVariant[];
+  if (row.set_slug === "@replay" || row.phase === "replay") return advanceReplay(t, row.id, variants);
   if (row.phase === "trials") {
     const summaries: SwarmSummary[] = [];
     for (const v of variants) if (v.swarmId) summaries.push(await swarmSummary(t, row.tenant_id, v.swarmId));
@@ -675,8 +754,17 @@ async function advanceRun(t: Agent, row: RunRow): Promise<void> {
     const budgetHit = summaries.some((s) => s.budgetExceeded || s.progress.skipped > 0) || agentSpend >= row.max_spend_usd;
     if (budgetHit) t.ctx.storage.sql.exec(`UPDATE eval_runs SET budget_hit = 1 WHERE id = ?1`, row.id);
     await gradeTrials(t, row, variants);
-    await startJudges(t, row);
-    return;
+    const sql = t.ctx.storage.sql;
+    const pending = sql.exec<{ input: string }>("SELECT input FROM eval_replays WHERE id = ?", row.id).toArray()[0];
+    if (pending) {
+      const plan = JSON.parse(pending.input) as ReplayPlan;
+      summaries.forEach((s, i) => { plan.remaining[i] = s.budgetExceeded ? 0 : remainingUsd(plan.remaining[i], s.costUsd); });
+      sql.exec("UPDATE eval_replays SET input = ? WHERE id = ?", JSON.stringify(plan), row.id);
+      sql.exec("UPDATE eval_runs SET phase = 'replay' WHERE id = ?", row.id);
+      return advanceReplay(t, row.id, variants);
+    }
+    sql.exec("UPDATE eval_runs SET phase = 'judging' WHERE id = ?", row.id);
+    return startJudges(t, row);
   }
   if (row.phase === "judging") {
     // Resumes a start that stopped part way (idempotent per chunk), then waits for every judge swarm to settle.
@@ -708,6 +796,27 @@ function metricsOf(item: SwarmItemRecord): CaseResult["metrics"] {
   };
 }
 
+/** Grade the full continuation before clipping the excerpt. Keep judge inputs only while pending. */
+function saveTrial(t: Agent, id: string, result: ReplayTrial, set?: EvalSet, c?: EvalCase, answer?: TrialAnswer) {
+  const { variant, caseId, trial, metrics, source, replay, estimates, runRef, error, graders } = result;
+  const pending: string[] = [];
+  if (result.status === "completed" && set && c && answer) {
+    for (const g of effectiveGraders(set.defaults, c)) {
+      if (g.type === "llm") pending.push(g.id!);
+      else if (source && g.type === "code") graders.push(graderError(g, "Recorded replay has no sandbox for code graders"));
+      else graders.push(gradeDeterministic(g, answer, c.expected));
+    }
+    if (pending.length) result.status = "grader_error";
+    else Object.assign(result, combineCase(graders));
+  }
+  t.ctx.storage.sql.exec(
+    `INSERT OR IGNORE INTO eval_results (run_id, variant, case_id, trial, status, score, graders_json, excerpt, metrics_json,
+       run_ref_json, error_json, pending_json, answer_text) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    id, variant, caseId, trial, result.status, result.score, JSON.stringify(graders), result.outputExcerpt,
+    JSON.stringify({ ...metrics, source, replay, estimates }), runRef ? JSON.stringify(runRef) : null, error ? JSON.stringify(error) : null,
+    pending.length ? JSON.stringify(pending) : null, pending.length ? answer!.text.slice(0, EVAL_JUDGE_MAX_ANSWER_CHARS) : null);
+}
+
 /**
  * Grades every trial of a run whose trial swarms all settled, once: a trial already stored is skipped, so a tick that
  * stopped part way continues where it was. LLM graders are stored as pending, with the full answer, for the judges.
@@ -730,20 +839,15 @@ async function gradeTrials(t: Agent, row: RunRow, variants: StoredVariant[]): Pr
       if (!c || stored.has(`${caseId}\0${trial}`)) continue;
       const specs = effectiveGraders(set.defaults, c);
       const hasCode = specs.some((g) => g.type === "code");
-      const metrics = metricsOf(item);
-      const runRef = item.runId || item.agentId ? { agentId: item.agentId, agentKey: item.agentKey, runId: item.runId } : null;
-      const excerpt = item.text !== null ? item.text.slice(0, EVAL_OUTPUT_EXCERPT_CHARS) : null;
-      const insert = (status: CaseResult["status"], score: number | null, graders: GraderResult[], error: unknown, pending: string[] | null) =>
-        sql.exec(
-          `INSERT OR IGNORE INTO eval_results (run_id, variant, case_id, trial, status, score, graders_json, excerpt, metrics_json,
-             run_ref_json, error_json, pending_json, answer_text) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)`,
-          row.id, v.name, caseId, trial, status, score, JSON.stringify(graders), excerpt, JSON.stringify(metrics),
-          runRef ? JSON.stringify(runRef) : null, error ? JSON.stringify(error) : null,
-          pending ? JSON.stringify(pending) : null, pending ? (item.text ?? "").slice(0, EVAL_JUDGE_MAX_ANSWER_CHARS) : null);
-
+      const result = emptyTrial(v.name, caseId, trial);
+      result.metrics = metricsOf(item);
+      result.runRef = item.runId || item.agentId ? { agentId: item.agentId, agentKey: item.agentKey, runId: item.runId } : null;
+      result.outputExcerpt = item.text !== null ? item.text.slice(0, EVAL_OUTPUT_EXCERPT_CHARS) : null;
       if (item.status !== "completed") {
         const skipped = item.status === "skipped" || item.status === "cancelled" || item.status === "pending";
-        insert(skipped ? "skipped" : "run_error", null, [], item.error ?? { code: `trial_${item.status}`, message: `The trial ${item.status}` }, null);
+        result.status = skipped ? "skipped" : "run_error";
+        result.error = item.error ?? { code: `trial_${item.status}`, message: `The trial ${item.status}` };
+        saveTrial(t, row.id, result);
       } else {
         let verification: RunRecord["verification"] | null = null;
         if (hasCode && item.agentId && item.runId) {
@@ -753,24 +857,12 @@ async function gradeTrials(t: Agent, row: RunRow, variants: StoredVariant[]): Pr
             logEvent("eval_verification_read_failed", { runId: row.id, error: err }, { level: "warn" });
           }
         }
-        const answer = { text: item.text ?? "", output: item.output ?? null, verification };
-        const graded: GraderResult[] = [];
-        const pending: string[] = [];
-        for (const g of specs) {
-          if (g.type === "llm") pending.push(g.id!);
-          else graded.push(gradeDeterministic(g, answer, c.expected));
-        }
-        if (pending.length > 0) {
-          insert("grader_error", null, graded, null, pending);
-        } else {
-          const combined = combineCase(graded);
-          insert(combined.status, combined.score, graded, null, null);
-        }
+        result.status = "completed";
+        saveTrial(t, row.id, result, set, c, { text: item.text ?? "", output: item.output ?? null, verification });
       }
       if (hasCode && item.agentId && item.agentKey) await cleanupEphemeralAgent(t.env, row.tenant_id, item.agentId, item.agentKey);
     }
   }
-  sql.exec(`UPDATE eval_runs SET phase = 'judging' WHERE id = ?1 AND phase = 'trials'`, row.id);
 }
 
 /** The pending judges' trials and grader ids, without their answers. */
@@ -882,6 +974,12 @@ function applyJudgements(t: Agent, row: RunRow, judgeItems: SwarmItemRecord[], m
   }
 }
 
+function aggregate(variants: Pick<StoredVariant, "name" | "model">[], planned: number, results: CaseResult[]) {
+  const summary = variants.map(v => summarizeVariant(v.name, v.model, planned, results.filter(r => r.variant === v.name)));
+  const comparison = compareVariants(summary, results);
+  return { summary: JSON.stringify(summary), comparison: comparison ? JSON.stringify(comparison) : null };
+}
+
 function finalizeRun(t: Agent, runId: string): void {
   const row = readRun(t, runId);
   if (!row || row.phase === "done") return;
@@ -889,8 +987,7 @@ function finalizeRun(t: Agent, runId: string): void {
   const results = readSlimResults(t, runId);
   const set = getEvalSet(t, row.set_slug, row.set_version, { includeDeleted: true });
   const planned = (set?.cases.length ?? 0) * row.trials;
-  const summary = row.set_slug === "@replay" ? [] : variants.map((v) => summarizeVariant(v.name, v.model, planned, results.filter((r) => r.variant === v.name)));
-  const comparison = compareVariants(summary, results);
+  const { summary, comparison } = aggregate(row.set_slug === "@replay" ? [] : variants, planned, results);
   const anyErrors = results.some((r) => r.status === "grader_error" || r.status === "run_error");
   const status: EvalRunStatus = row.cancelled_at !== null
     ? "cancelled"
@@ -901,7 +998,7 @@ function finalizeRun(t: Agent, runId: string): void {
         : "completed";
   t.ctx.storage.sql.exec(
     `UPDATE eval_runs SET status = ?2, phase = 'done', summary_json = ?3, comparison_json = ?4, ended_at = ?5 WHERE id = ?1`,
-    runId, status, JSON.stringify(summary), comparison ? JSON.stringify(comparison) : null, Date.now());
+    runId, status, summary, comparison, Date.now());
   logEvent("eval_run_finished", { runId, status, variants: variants.length, trials: results.length });
   pruneRuns(t);
 }

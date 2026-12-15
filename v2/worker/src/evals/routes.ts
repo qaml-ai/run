@@ -14,7 +14,7 @@ import { expandModelAlias } from "../model-ids.ts";
 import { modelPriceStatus, warmOpenRouterPrice } from "../pi/models.ts";
 import { createSwarm } from "../swarm/service.ts";
 import type { SwarmItemInput, SwarmWorkerConfig } from "../swarm/types.ts";
-import { getTenantStub } from "../tenant-rpc.ts";
+import { callTenantRpcOrPending, getTenantStub } from "../tenant-rpc.ts";
 import { normalizeWebProviders, extractApiError, type AgentConfig, type AgentUpsertInput, type AuthContext, type Env } from "../types.ts";
 import { parseWorkRequest, workBreakdown } from "./work-breakdown.ts";
 import type { Ref } from "./improvement-store.ts";
@@ -41,7 +41,7 @@ import {
   type EvalVariantConfig,
   type GraderSpec,
 } from "./types.ts";
-import { assertReplayModel, replayOverrides } from "./replay.ts";
+import { assertReplayModel, replayOverrides, type ReplayOverrides } from "./replay.ts";
 
 export { assertEvalSlug, evalsStub };
 
@@ -254,9 +254,16 @@ function judgeModels(set: EvalSet): string[] {
   return [...out];
 }
 
+function checkedReplayOverrides(auth: AuthContext, raw: unknown) {
+  for (const scope of ["agent:read", "agent:run", "agent:admin"]) assertTenantScope(auth, scope);
+  const overrides = replayOverrides(raw);
+  if (overrides.skills?.length) assertTenantScope(auth, auth.kind === "oauth" ? ["agents", "mcp"] : "skills:read");
+  return overrides;
+}
+
 /** Shared REST and hosted MCP entry. Both resolve the source in the caller's tenant first. */
 export async function startReplay(env: Env, auth: AuthContext, agentId: string, runId: string, raw: Record<string, unknown>) {
-  for (const scope of ["agent:read", "agent:run", "agent:admin"]) assertTenantScope(auth, scope);
+  const overrides = checkedReplayOverrides(auth, raw.overrides);
   if (raw.tools !== undefined && raw.tools !== "recorded") throw apiError("invalid_request", "Live replay is not supported yet. Use recorded tools.");
   if (Object.keys(raw).some(k => !["turn", "atSeq", "tools", "overrides", "trials", "budget"].includes(k))) {
     throw apiError("invalid_request", "Unknown replay field");
@@ -264,8 +271,6 @@ export async function startReplay(env: Env, auth: AuthContext, agentId: string, 
   const trials = intField(raw.trials, "trials", 1, EVAL_MAX_TRIALS, 1);
   const maxSpendUsd = positiveNumber((raw.budget as { maxSpendUsd?: unknown })?.maxSpendUsd, "budget.maxSpendUsd");
   const { tenantId } = auth;
-  const overrides = replayOverrides(raw.overrides);
-  if (overrides.skills?.length) assertTenantScope(auth, auth.kind === "oauth" ? ["agents", "mcp"] : "skills:read");
   const input = await getAgentStub(env, agentId).recordedCase(tenantId, runId, {
     turn: raw.turn as number | undefined, atSeq: raw.atSeq as number | undefined,
   }, overrides);
@@ -299,12 +304,21 @@ export async function createEvalRun(env: Env, auth: AuthContext, raw: Record<str
   }
   const tenant = getTenantStub(env, tenantId);
   const defaultModel = (await tenant.getMe()).defaultModel;
+  const prompts = set.cases.filter(c => !c.source);
+  const replays: ReplayOverrides[] = [];
   const configs: SwarmWorkerConfig[] = [];
   for (const v of input.variants) {
     // Resolve the control once. A concurrent edit cannot change one arm between lookups.
     const cfg = frozen ? { ...frozen.base, ...v.config } as SwarmWorkerConfig : await resolveVariant(env, tenantId, v, defaultModel);
     if (!cfg.model) cfg.model = defaultModel;
     await assertPriced(env, cfg.model, defaultModel, `Variant '${v.name}'`);
+    if (prompts.length !== set.cases.length) {
+      // The recording supplies the system prompt and declarations. Only deliberate overrides replace them.
+      const overrides = checkedReplayOverrides(auth, v.config);
+      overrides.model = expandModelAlias(requestsDefaultModel(cfg.model) ? defaultModel : cfg.model, env);
+      assertReplayModel(env, overrides.model);
+      replays.push(overrides);
+    }
     configs.push(cfg);
   }
   const totalTrials = set.cases.length * input.trials * input.variants.length;
@@ -333,19 +347,27 @@ export async function createEvalRun(env: Env, auth: AuthContext, raw: Record<str
   const stored: StoredVariant[] = input.variants.map((v, i) => ({
     name: v.name, ...(v.agent ? { agent: v.agent } : {}), model: configs[i]!.model ?? null, swarmId: null, budgetUsd: variantBudget,
   }));
-  await evals.evalRegisterRun({
+  const registration = {
     id: runId, tenantId, evalSet: set.slug, evalSetVersion: set.version, trials: input.trials,
     maxConcurrency: input.maxConcurrency, maxSpendUsd: input.maxSpendUsd, trialTimeoutSeconds: input.trialTimeoutSeconds,
     label: input.label, variants: stored, improvements: frozen?.refs,
-  });
+  };
+  // A pre-update eval DO would ignore the replay plan and report a successful run with missing cases.
+  if (replays.length) {
+    await callTenantRpcOrPending("evalRegisterReplayRun", () => evals.evalRegisterReplayRun({
+      ...registration, replays, trialSpendLimitUsd: input.trialSpendLimitUsd,
+    }), "Eval store");
+  } else {
+    await evals.evalRegisterRun(registration);
+  }
 
   const swarmIds: Record<string, string> = {};
   try {
     for (const [i, v] of input.variants.entries()) {
-      const cfg = configs[i]!;
-      const workerCfg = cfg;
+      if (!prompts.length) break;
+      const workerCfg = configs[i]!;
       const items: SwarmItemInput[] = [];
-      for (const c of set.cases) {
+      for (const c of prompts) {
         const verify = codeVerifySpec(effectiveGraders(set.defaults, c));
         for (let trial = 1; trial <= input.trials; trial++) {
           items.push({

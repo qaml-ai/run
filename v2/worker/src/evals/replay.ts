@@ -3,6 +3,8 @@ import type { Message, ToolCall, ToolResultMessage } from "@earendil-works/pi-ai
 import { getCurrentSystemPrompt } from "@earendil-works/pi-ai/utils/transcript";
 import * as z from "zod";
 import type { Agent } from "../agent/context.ts";
+import { getAgentStub } from "../agent/shared.ts";
+import { getTenantStub } from "../tenant-rpc.ts";
 import { randomId } from "../crypto.ts";
 import { BUILTIN_SUITES, normalizeBuiltinTools, THINKING_LEVELS } from "../lib/agent-policy.ts";
 import { canonicalJson } from "../lib/config-hash.ts";
@@ -16,7 +18,7 @@ import { filterEnabledToolEntries } from "../pi/workflow-guards.ts";
 import { getSkillStore, normalizeSkillSelectors } from "../skills.ts";
 import { executeStatelessRun, withStatelessRunAdmission } from "../stateless-run.ts";
 import { extractApiError, type AgentConfig, type Env, type LlmToolSchema } from "../types.ts";
-import { EVAL_OUTPUT_EXCERPT_CHARS, type CaseResult, type ReplaySource } from "./types.ts";
+import { EVAL_OUTPUT_EXCERPT_CHARS, type CaseResult, type EvalCase, type ReplaySource } from "./types.ts";
 
 export type ReplayOverrides = Partial<Pick<AgentConfig,
   "instructions" | "model" | "thinkingLevel" | "skills" | "builtins" | "tools">> & { builtinTools?: string[] | null };
@@ -35,7 +37,7 @@ export function replayOverrides(raw: unknown): ReplayOverrides {
       parameters: z.record(z.string(), z.unknown()).optional(),
     })).optional(),
   }).safeParse(raw === undefined ? {} : raw);
-  if (!result.success) throw apiError("invalid_request", "Invalid replay overrides. Custom tools accept only name, description and parameters.");
+  if (!result.success) throw apiError("invalid_request", "Replay accepts instructions, model, thinkingLevel, builtins, builtinTools, skills and tools. Custom tools accept only name, description and parameters.");
   const o = result.data;
   if (o.skills) o.skills = normalizeSkillSelectors(o.skills);
   if (o.builtinTools !== undefined) o.builtinTools = normalizeBuiltinTools(o.builtinTools);
@@ -71,7 +73,7 @@ export async function prepareRecordedCase(
 ): Promise<RecordedCase> {
   t.ensureSql();
   const cfg = t.requireConfig();
-  if (cfg.tenantId !== tenantId) throw apiError("agent_not_found", "Agent not found");
+  if (t.destroying || cfg.tenantId !== tenantId) throw apiError("agent_not_found", "Agent not found");
   const { point, system, prefix, rounds } = replayFixture(t.ctx.storage.sql, runId, cut);
   const sections = { ...system?.sections };
   if (overrides.instructions !== undefined) {
@@ -159,22 +161,40 @@ export function matchRound(expected: RecordedCase["rounds"][number], calls: Tool
   return answers;
 }
 
-export type ReplayTrial = CaseResult & { estimates?: Record<string, number> };
+export type ReplayTrial = CaseResult & { estimates?: Record<string, number>; answer?: string };
+type CaseReplay = { source: NonNullable<EvalCase["source"]>; overrides: ReplayOverrides };
 
-export async function runRecordedTrial(
-  env: Env, tenantId: string, input: RecordedCase, trial: number, spendLimitUsd: number, signal: AbortSignal,
-): Promise<ReplayTrial> {
-  const started = Date.now();
-  const replay: NonNullable<CaseResult["replay"]> = { calls: [] };
-  const result: ReplayTrial = {
-    variant: "replay", caseId: input.source.runId, trial, score: null, graders: [], status: "run_error", replay,
+export function emptyTrial(variant: string, caseId: string, trial: number): ReplayTrial {
+  return {
+    variant, caseId, trial, score: null, graders: [], status: "skipped",
     metrics: { durationMs: null, costUsd: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 },
     runRef: null, outputExcerpt: null,
   };
+}
+
+// The set stores an untrusted pointer. A user purge removes the index row even if Pi history survives.
+async function loadCase(env: Env, tenantId: string, { source, overrides }: CaseReplay) {
+  const { agentId, runId, turn } = source;
+  const live = await getTenantStub(env, tenantId).liveRunIds([runId], agentId);
+  if (!live.length) throw apiError("run_not_found", "Recorded run or agent is no longer available");
+  return getAgentStub(env, agentId).recordedCase(tenantId, runId, { turn }, overrides);
+}
+
+export async function runRecordedTrial(
+  env: Env, tenantId: string, recording: RecordedCase | CaseReplay, trial: number, spendLimitUsd: number, signal: AbortSignal,
+): Promise<ReplayTrial> {
+  const started = Date.now();
+  const replay: NonNullable<CaseResult["replay"]> = { calls: [] };
+  const result = emptyTrial("replay", recording.source.runId, trial);
+  result.status = "run_error";
+  result.replay = replay;
   let index = 0;
-  const { model, prefix, instructions, tools, keyScope, thinkingLevel } = input;
-  const allowed = new Set(tools.map(t => t.name).filter(name => !input.changed.includes(name)));
+  let loading = "overrides" in recording;
   try {
+    const input = "overrides" in recording ? await loadCase(env, tenantId, recording) : recording;
+    loading = false;
+    const { model, prefix, instructions, tools, keyScope, thinkingLevel } = input;
+    const allowed = new Set(tools.map(t => t.name).filter(name => !input.changed.includes(name)));
     assertReplayModel(env, model);
     const run = await withStatelessRunAdmission(env, tenantId, {
       leaseId: randomId("srun", 8), model, allowQueue: true, signal, origin: "internal",
@@ -208,11 +228,17 @@ export async function runRecordedTrial(
     }));
     result.status = replay.divergence ? "diverged" : run.error ? "run_error" : "completed";
     result.runRef = { agentId: null, agentKey: null, runId: run.id };
-    result.outputExcerpt = redactSecretPatterns(run.text).slice(0, EVAL_OUTPUT_EXCERPT_CHARS);
+    result.answer = redactSecretPatterns(run.text);
+    result.outputExcerpt = result.answer.slice(0, EVAL_OUTPUT_EXCERPT_CHARS);
     result.error = run.error;
   } catch (err) {
     const api = extractApiError(err);
-    result.error = { code: api?.code ?? "replay_failed", message: redactSecretPatterns(api?.message ?? "Replay interrupted").slice(0, 500) };
+    const message = loading ? `Cannot replay recorded turn ${recording.source.turn}: ${api?.message ?? "source unavailable"}`
+      : api?.message ?? "Replay interrupted";
+    result.error = {
+      code: loading ? "replay_unavailable" : api?.code ?? "replay_failed",
+      message: redactSecretPatterns(message).slice(0, 500),
+    };
   }
   result.metrics.durationMs = Date.now() - started;
   return result;

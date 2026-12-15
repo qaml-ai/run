@@ -44,4 +44,24 @@ test("delayed generation receipts replace replay estimates once, even on concurr
   const count = requests.length;
   assert.deepEqual(await read(), final);
   assert.equal(requests.length, count);
+
+  // Multiple variants have the same trial number. Refresh both the graded summary and its comparison.
+  const summary = ["a", "b"].map(name => ({ name, planned: 1, diverged: 0 }));
+  sql.exec("UPDATE eval_runs SET set_slug = 'mixed', summary_json = ?, agent_spend_usd = 2", JSON.stringify(summary));
+  sql.exec("DELETE FROM eval_results");
+  for (const { name } of summary) {
+    sql.exec(`INSERT INTO eval_results (run_id, variant, case_id, trial, status, score, graders_json, metrics_json)
+      VALUES ('id', ?, 'case', 1, 'pass', 1, '[]', ?)`, name, JSON.stringify({
+      source: { agentId: "agt_1", runId: "run_1", turn: 1 }, replay: { calls: [] },
+      durationMs: 10, inputTokens: 2, outputTokens: 1, costUsd: 1, costPending: true, estimates: { [name]: 1 },
+    }));
+  }
+  costs.a = 0.4;
+  costs.b = 1.6;
+  await Promise.all([read(), read()]);
+  const settled = await read();
+  assert.deepEqual(settled?.summary.map(s => s.costUsd.total), [0.4, 1.6]);
+  assert.equal(settled?.comparison?.deltas[0].costUsdMean, 1.2);
+  assert.deepEqual(settled?.results?.map(r => r.metrics.costPending), [false, false]);
+  assert.equal(settled?.spend.totalUsd, 2);
 });

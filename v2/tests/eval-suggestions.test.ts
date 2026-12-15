@@ -95,11 +95,12 @@ test("suggested evals from indexed traffic through review, versioned acceptance 
   assert.deepEqual(failure.case.graders[0].schema, schema);
 
   const revision = failure.revision;
-  const revised = { ...failure.case, input: { prompt: "Report order status in JSON." } };
+  const revised = { ...failure.case, source: { ...failure.case.source, turn: 2 }, input: { prompt: "Report order status in JSON." } };
   await api("PUT", prevent, { revision, case: { ...revised, graders: [{ type: "code", command: "true" }] } }, 400);
   await api("PUT", prevent, { revision, case: { ...revised, source: success.case.source } }, 400);
   const edit = await api("PUT", prevent, { revision, case: revised });
   assert.equal(edit.revision, revision + 1);
+  assert.deepEqual(edit.case.source, revised.source);
   assert.equal((await generate(target)).created, 0);
   assert.equal((await get(prevent)).case.input.prompt, revised.input.prompt);
   await api("POST", prevent + "/dismiss", { revision }, 409);
@@ -166,7 +167,23 @@ test("suggested evals from indexed traffic through review, versioned acceptance 
   assert.equal(miss.direction, "prevent");
   assert.equal(miss.reason, "Missed goal lookup");
   assert.equal(miss.exampleRunId, result.id);
+  const draft = await get(suggestions + "/" + miss.id);
+  await api("PUT", "/v2/evals/sets/purged", { cases: [{ ...draft.case, graders: [{ type: "contains", value: "R43" }] }] }, 201);
   assert.equal((await api("DELETE", "/v2/users/buyer")).deletedRuns, 1);
+  const before = stack.luna.calls;
+  const started = await api("POST", "/v2/evals/runs", {
+    evalSet: "purged", variants: [{ name: "baseline", config: {} }], budget: { maxSpendUsd: 1 },
+  }, 202);
+  const deadline = Date.now() + 30_000;
+  let view = await get("/v2/evals/runs/" + started.id);
+  while (!view.endedAt && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 100));
+    view = await get("/v2/evals/runs/" + started.id);
+  }
+  assert.equal(view.status, "completed_with_errors");
+  assert.equal(view.results[0].status, "run_error");
+  assert.equal(view.results[0].error.code, "replay_unavailable");
+  assert.equal(stack.luna.calls, before, "purged recordings never reach the model");
   assert.deepEqual((await get(inbox)).suggestions, []);
   await api("GET", suggestions + "/" + miss.id, undefined, 404);
   await get("/v2/agents/returns");

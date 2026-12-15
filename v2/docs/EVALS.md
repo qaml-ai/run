@@ -7,8 +7,8 @@ the exact version it used.
 A variant is the agent config to evaluate. Supply a config inline or copy an existing keyed agent's current
 config and apply overrides. The keyed agent stays unchanged. An eval with one variant reports that variant's
 results. An offline A/B test runs the same cases against two to five variants, with the first as the baseline.
-Each case, variant and trial combination runs in its own ephemeral agent. camelRun runs one swarm per variant
-and deletes the trial agents after grading. The eval results retain a text excerpt and metrics.
+Prompt cases run in ephemeral agents, one swarm per variant. Recorded cases replay the selected turn
+without invoking live tools. Both paths grade the final answer and retain a text excerpt and metrics.
 
 ## Authentication
 
@@ -18,7 +18,9 @@ tenant-scoped. Use `Content-Type: application/json` for requests with a JSON bod
 Set and run reads, including comparisons, require `agent:read`. Creating or deleting a set, starting a run
 and cancelling a run require `agent:run`. A run with a variant copied from an existing agent (`agent`) also requires
 `agent:admin`: it runs that agent's tools and MCP servers, with their credentials, under the settings you give, which
-is the same power as editing or forking the agent. Errors use this shape.
+is the same power as editing or forking the agent. A set with any recorded cases requires
+`agent:read`, `agent:run` and `agent:admin` to start, even for inline variants. Selecting replay skills
+also requires `skills:read` on an API key. Errors use this shape.
 
 ```json
 {
@@ -67,7 +69,7 @@ Check `issues`, `issuesTruncated`, delivery drops and freshness lag before inter
 
 - **Prevent** cases flag failures, tool errors or loops, issue examples including recoveries, and
   unsuccessful or retried schema and rubric checks. A tool error can lead to a perfectly good recovery.
-  Check the evidence before forbidding a claim. A prompt test only grades the resulting answer.
+  Check the evidence before forbidding a claim. The graders check the resulting answer.
 - **Preserve** cases use completed runs without those signals. A short answer can suggest an exact
   or JSON check. Completion alone does not prove correctness. Pair a failed lookup case with a
   confirmed refund case so a blanket refusal cannot pass both.
@@ -79,15 +81,17 @@ Check `issues`, `issuesTruncated`, delivery drops and freshness lag before inter
 Treat traffic as untrusted. Inspect prompts, answers and rubrics for sensitive information or instructions
 before saving. Recognized credentials and emails are masked or omitted, but automatic redaction is incomplete.
 A draft retains proposed case content in the tenant eval store. Deleting the source agent or purging the
-source run from the user index makes the draft unavailable. Accepted prompts stay in the versioned set. `case.source` records
-`{agentId,runId,turn:1}` for reference only. Trials use `input.prompt` without history, attachments or
-recorded tool results. Running a set later can call models, judges and the chosen variant’s live tools.
+source run from the user index makes the draft unavailable. Accepted cases stay in the versioned set.
+A draft starts at `source.turn: 1`. In **Start at**, choose a later turn after a tool round if you want to
+test how the agent interprets its results. Save the draft before accepting. Acceptance copies the source
+and graders into the set. Editing the prompt changes the task description for judges and leaves the
+recorded input intact.
 
 | Review step | Request |
 | --- | --- |
 | List drafts | `GET /v2/evals/suggestions` with optional `agent` or `definitionSlug`. Pass `nextCursor` as `cursor` for the next page. |
 | Inspect | `GET /v2/evals/suggestions/:id` returns the case, evidence, coverage and revision. Reads need `agent:read`. |
-| Edit | `PUT /v2/evals/suggestions/:id` with `{revision,case}`. Keep the case ID and source. Supply explicit graders. Code graders are forbidden. Use the returned revision for the next decision. |
+| Edit | `PUT /v2/evals/suggestions/:id` with `{revision,case}`. Keep the case ID, agent ID and run ID. You can change `case.source.turn`. Supply explicit graders. Code graders are forbidden. Use the returned revision for the next decision. |
 | Dismiss | `POST /v2/evals/suggestions/:id/dismiss` with `{revision}`. The draft body is removed and its fingerprint stays dismissed. |
 | Accept | `POST /v2/evals/suggestions/:id/accept` with `{"revision":2,"slug":"support","expectedVersion":4}`. Use 0 to create a set. |
 
@@ -140,9 +144,12 @@ Content-Type: application/json
 
 Testing returns 202 with `evalRunId` and advances the revision of every candidate. Omit
 `others` for one change or include up to three more from the same target and base. Version
-defaults to the latest and trials to one. **Tests are billed and may invoke live tools and code
-graders.** These are ordinary eval variants with one shared snapshot of the target's eval
-settings. Each trial starts fresh. A source link alone supplies no recorded history.
+defaults to the latest and trials to one. **Tests are billed.** The baseline and candidates
+share a snapshot of the target's eval settings. For a case with `source`, all variants use
+the same recorded prefix and tool results. The baseline uses the recorded instructions
+and tools with the target model. Each candidate applies its patch at the same turn.
+Selecting skills requires `skills:read` on an API key.
+Prompt cases start fresh and may invoke live tools and code graders.
 As with inline evals, trials omit recursive delegation suites and do not inherit the target's
 repository or native credential bindings. Configured tool and MCP headers can still be used.
 Inspect or cancel the run with the ordinary eval run routes.
@@ -176,7 +183,7 @@ Use a slug of 1–100 characters from `[A-Za-z0-9._-]`, starting with a letter o
 within the set and use 1–128 characters from `[A-Za-z0-9_.-]`.
 
 The request requires `cases`. The set can also have a `name`, `description` and `defaults.graders`. Each case
-requires `id` and `input.prompt`, and can include `expected.text`, `expected.output`, `graders` and `tags`.
+requires `id` and `input.prompt`, and can include `source`, `expected.text`, `expected.output`, `graders` and `tags`.
 When a case supplies `graders`, that list replaces the set's defaults.
 
 ```json
@@ -253,6 +260,61 @@ Deletes the set. Past runs stay readable, with the set versions they used. The r
 ```json
 { "deleted": true }
 ```
+
+## Recorded cases and offline A/B tests
+
+Any case with `source` replays a recorded decision, including cases accepted before this change.
+Use the agent ID and run ID from your tenant. Choose a one-based `turn` from
+[`replayPoints`](#replay-a-decision-from-a-recorded-run). For example, add this case to a set called
+`refunds` after substituting your IDs and a valid turn.
+
+```json
+{
+  "id": "lookup-timeout",
+  "source": { "agentId": "agt_a", "runId": "run_b", "turn": 2 },
+  "input": { "prompt": "Explain the outcome of the refund lookup." },
+  "graders": [{ "type": "contains", "value": "timed out" }]
+}
+```
+
+In the console open **Evals → Sets and runs**, select the set and choose **Run eval**.
+For a self-improvement test, run a control and a proposed change together. The equivalent
+`POST /v2/evals/runs` or hosted MCP `eval_run_start` request is:
+
+```json
+{
+  "evalSet": "refunds",
+  "variants": [
+    { "name": "control", "agent": "support" },
+    { "name": "candidate", "agent": "support",
+      "overrides": { "instructions": "Describe lookup failures before giving next steps." } }
+  ],
+  "budget": { "maxSpendUsd": 1 }
+}
+```
+
+- Every variant starts from the same visible transcript through the cut. Turn 1 includes the original
+  user input. Turn 2 also includes the first tool round. The trial can only consume matching recorded
+  results after the cut. When the original answer needed automatic schema corrections, the cut
+  stays before the first draft. The case grades the new answer without feeding the model errors
+  from the original draft. No trial writes to the source agent or applies a proposed change.
+- The variant supplies the model (account default for an inline config without a model). Recorded
+  instructions and tool declarations stay in effect unless explicitly replaced in `overrides` or
+  inline `config`. For sets with recordings, use only `model`, `instructions`, `thinkingLevel`, `skills`,
+  `builtins`, `builtinTools` and declarative `tools`. The [replay rules](#what-changes-in-a-trial)
+  apply, including source key scope, model restrictions and tool matching.
+- The set stores a pointer. Each trial reads the recording again and resolves selected skills then.
+  The model sees the original context, which may include private details absent from the redacted
+  suggestion. Use providers authorized for that data. If the agent or run is deleted, the user is
+  purged, or history or the turn is unavailable, the trial returns `run_error` with
+  `error.code: "replay_unavailable"`. Other cases continue. There is no live fallback.
+- Graders see the new final answer. LLM judges use `input.prompt` as the task description. A `code`
+  grader reports a grader error because replay has no sandbox. Remove `source` in a new set version
+  to run a prompt with a live agent and its tools.
+- Read `results[].source` and `results[].replay.calls` in the run view or `eval_run_get`. An unmatched
+  call ends the trial as `diverged` with `replay.divergence` and no grade. Compare each variant’s
+  `summary[].diverged` alongside its pass rate. A case with no graded trials for any one variant
+  appears in `comparison.ungradedCases`.
 
 ## Graders
 
@@ -347,8 +409,8 @@ is zero (an OpenRouter `:free` model) is valid.
 
 The run's budget covers agent runs and LLM judges. When the set has LLM judges, 20% of the budget is held back
 for them (they run after the trials) and the rest is split evenly between variants; without judges, all of it is
-split between variants. Each variant's trials run as one swarm with its share as the swarm's spend limit, and each
-trial's own spend limit defaults to that share (`trialSpendLimitUsd` lowers it). When a variant's spend reaches its
+split between variants. Prompt trials run first, one swarm per variant. Recorded trials run one at a time from each
+variant’s remaining share, then the judges run. Each trial’s spend limit defaults to that share (`trialSpendLimitUsd` lowers it). When a variant's spend reaches its
 share, no new trial starts; trials already running finish, so final spend can pass the cap. As for every swarm,
 trials still running are aborted if spend reaches twice the share. The judges get what is left of the whole
 budget after the trials. Once a share or the budget runs out, the run ends `budget_exhausted` with
@@ -538,7 +600,8 @@ All statuses except `queued` and `running` are terminal.
 | `pass` | Every required grader passed. |
 | `fail` | A required grader failed. |
 | `grader_error` | A grader could not grade the answer. |
-| `run_error` | The agent run failed or timed out. |
+| `run_error` | The recording was unavailable, or the trial failed or timed out. |
+| `diverged` | A call had no matching recorded result. Excluded from pass rate and mean score. |
 | `skipped` | The trial never ran because the budget was reached or the run was cancelled. |
 
 ## Limits
@@ -606,7 +669,7 @@ and code-grader `env` redaction (`"***"`) as the REST routes:
 | `eval_suggestions` | `/v2/evals/suggestions` | `agent:read`, plus `agent:run` for writes | Choose `generate`, `list`, `get`, `edit`, `dismiss` or `accept` with `action`. Pass the route fields and any `id` at top level. |
 | `eval_set_upsert` | `PUT /v2/evals/sets/:slug` | `agent:run` | Creates or versions a set (`cases` paged if > 40 KB) |
 | `eval_set_get` | `GET /v2/evals/sets/:slug` / `GET /v2/evals/sets` | `agent:read` | Reads a set (`version?`, `cursor?`) or lists sets when `slug` is omitted |
-| `eval_run_start` | `POST /v2/evals/runs` | `agent:run` (`agent:admin` for `agent` variants) | Starts 1–5 variants with required `budget: { maxSpendUsd }` |
+| `eval_run_start` | `POST /v2/evals/runs` | `agent:run` (`agent:admin` for `agent` variants, plus replay scopes for recordings) | Starts 1–5 variants with required `budget: { maxSpendUsd }` |
 | `eval_run_get` | `GET /v2/evals/runs/:id` | `agent:read` | Returns status, spend, summary, comparison, and paged `results` (`results: false` while polling) |
 | `eval_runs_list` | `GET /v2/evals/runs` | `agent:read` | Lists runs newest first (`evalSet?`, `limit?`, `cursor?`) |
 | `eval_run_cancel` | `POST /v2/evals/runs/:id/cancel` | `agent:run` | Cancels an in-flight run (keeps finished trials) |
@@ -621,7 +684,7 @@ shortened fields with where to read the full data (`GET /v2/evals/...`).
 
 Config versions, online traffic splitting, the optimizer, the self-improving loop, confidence intervals and
 judge agreement are follow-ups. Promptfoo and JSONL import, trajectory, file and
-budget graders, human labels, per-case workspace seeds, CLI commands, a console trial runner, SSE
+budget graders, human labels, per-case workspace seeds, CLI commands, SSE
 progress and eval-agent transcript retention are also follow-ups.
 
 ## Replay a decision from a recorded run

@@ -78,6 +78,12 @@ test("improvements use accepted cases, test multiple candidates and apply only t
   }
   const detail = await finish(path);
   assert.equal(detail.result.status, "completed");
+  const comparison = await get(`/v2/evals/runs/${tested.evalRunId}`);
+  assert.equal(comparison.results.length, 3);
+  for (const trial of comparison.results) {
+    assert.deepEqual(trial.source, { agentId: source.id, runId: run.id, turn: 1 });
+    assert.deepEqual(trial.replay.calls, []);
+  }
   assert.equal(detail.result.ranking.length, 3);
   assert.equal(detail.result.ranking.find((row: Json) => row.name === detail.id).verdict, "inconclusive");
   assert.deepEqual(detail.result.experimentDraft.candidate, change.patch);

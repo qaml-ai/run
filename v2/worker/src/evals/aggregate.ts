@@ -37,6 +37,7 @@ export function summarizeVariant(name: string, model: string | null, planned: nu
   const { n, passed, failed, passRate, meanScore } = gradedStats(results);
   let graderErrors = 0;
   let runErrors = 0;
+  let diverged = 0;
   let skipped = 0;
   let totalCost = 0;
   let ranCost = 0;
@@ -48,6 +49,7 @@ export function summarizeVariant(name: string, model: string | null, planned: nu
     const { status, metrics } = trial;
     if (status === "grader_error") graderErrors++;
     if (status === "run_error") runErrors++;
+    if (status === "diverged") diverged++;
     if (status === "skipped") {
       skipped++;
     } else {
@@ -62,6 +64,7 @@ export function summarizeVariant(name: string, model: string | null, planned: nu
   const ran = results.length - skipped;
   return {
     name, model, planned, n, passed, failed, graderErrors, runErrors, skipped,
+    ...(diverged || results.some(r => r.source) ? { diverged } : {}),
     passRate: roundMetric(passRate, 4),
     meanScore: roundMetric(meanScore, 4),
     costUsd: { total: round(totalCost, 6), mean: ran ? round(ranCost / ran, 6) : null },
