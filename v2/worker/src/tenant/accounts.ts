@@ -13,7 +13,7 @@ import { parseAccountSettingsPatch } from "../lib/run-limits.ts";
 import { ApiError, CONSOLE_SESSION_KEY_NAME, SCAN_LOGIN_SESSION_KEY_NAME, type AccountSettingsPatch, type SetupState } from "../types.ts";
 import { applyInfraCreditGrantSync, starterModelSettings, starterOnly } from "./ledger.ts";
 import { abuseControls } from "./abuse.ts";
-import { isOtelEnabled } from "./otel-outbox.ts";
+import { isOtelEnabled } from "./otel-storage.ts";
 import { countBusyAgents } from "./agents.ts";
 import { countQueuedRuns } from "./admission-queue.ts";
 import { findSealedProviderRow, insertApiKey } from "./keys.ts";

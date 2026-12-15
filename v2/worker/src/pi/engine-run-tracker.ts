@@ -30,7 +30,7 @@ import { type ActiveRunRow, type ActiveRunTracker, BG, type RunProgressEvent } f
 import { markRunSpeed } from "./run-speed.ts";
 import { flushSettlement } from "./engine-billing.ts";
 import { recordEntryMeta } from "./engine-history.ts";
-import { captureTool } from "../otel-encoder.ts";
+import { captureTool } from "../agent/otel-tools.ts";
 import { runVerification } from "./engine-verify.ts";
 
 interface PiRunProgress {

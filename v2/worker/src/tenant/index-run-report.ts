@@ -1,4 +1,3 @@
-import { enqueueTrace } from "./otel-outbox.ts";
 import { normalizeActorValue, observeActorSync, resolveUserIdSync } from "./users.ts";
 import { recordCamelRunAnalytics, type CamelRunAnalyticsEvent } from "../analytics.ts";
 import { emitGoalHits, evaluatePendingToolGoalsAsync, evaluateRunGoalsSync, type PendingToolGoalEval } from "./goals.ts";
@@ -52,7 +51,8 @@ export function indexRunReport(sql: SqlStorage, agentId: string, r: RunReport, c
  * Each agent's latest run (V2-L14). A report needs a newer seq, or a time more than a minute newer: an agent
  * destroyed and recreated under the same id (a delete whose index step failed) starts its seq again.
  */
-export function applyRunReportsSync(t: Tenant, tenantId: string, agentId: string, reports: RunReport[], now = Date.now()) {
+export function applyRunReportsSync(t: Tenant, tenantId: string, agentId: string, reports: RunReport[],
+  outbox: typeof import("./otel-outbox.ts") | undefined, now = Date.now()) {
   const analytics = t.env.ANALYTICS || t.env.ANALYTICS_PIPELINE;
   const indexed: CamelRunAnalyticsEvent[] = [];
   const hits: ReturnType<typeof evaluateRunGoalsSync>["newHits"] = [];
@@ -63,7 +63,7 @@ export function applyRunReportsSync(t: Tenant, tenantId: string, agentId: string
     const { runId, status, at, seq } = report;
     const code = status === "failed" || status === "cancelled" ? report.errorCode?.slice(0, 64) ?? null : null;
     const provider = status === "failed" && code === "model_error" ? report.providerError?.slice(0, 64) ?? null : null;
-    enqueueTrace(t, agentId, report, now);
+    outbox?.enqueueTrace(t, agentId, report, now);
     const actor = normalizeActorValue(report.actor);
     const userId = actor ? observeActorSync(sql, actor, at, now) : null;
     const terminal = status === "completed" || status === "failed" || status === "cancelled";

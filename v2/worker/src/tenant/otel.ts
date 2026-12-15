@@ -7,7 +7,8 @@ import { DEFAULT_OUTBOX_CLAIM_MS } from "../lib/sql-outbox.ts";
 import { encodeTestTrace } from "../otel-encoder.ts";
 import { requireProfile } from "./accounts.ts";
 import type { Tenant } from "./context.ts";
-import { deleteDestination, deliveryError, drainTraces, PartialRejection } from "./otel-outbox.ts";
+import { deleteDestination } from "./otel-storage.ts";
+import { deliveryError, drainTraces, PartialRejection } from "./otel-outbox.ts";
 import { scheduleJob } from "./runtime.ts";
 import { TENANT_OTEL_JOB } from "./shared.ts";
 
