@@ -3,8 +3,8 @@
  *
  * Without a roster (`AgentConfig.delegateRoster` absent) `delegate` and `spawn_agent` take any definition, or none (a
  * copy of the parent), and any model or instructions override, as before. With one, every child is made from a listed
- * definition: `definition` is required and must be listed, `model` and `key` are refused, and `instructions` is
- * accepted only for the `inline` definition (where it is required: it is the inline agent's system prompt). The Claude
+ * definition. The roster refuses `model`, `thinkingLevel`, `sandbox` and `key` overrides. It accepts `instructions`
+ * only for the `inline` definition, which requires them as the inline agent's system prompt. The Claude
  * Managed Agents facade sets it from an agent's `multiagent` roster.
  *
  * Under a roster a child's key is `<definition>__<handle suffix>` and its handle is `sub_<hash of the run and tool call>`,
@@ -76,7 +76,7 @@ export function definitionOfChildKey(childKey: string): string | null {
  */
 export function assertDelegateAllowed(
   roster: DelegateRoster,
-  args: { definition?: string; model?: string; instructions?: string; key?: string },
+  args: { definition?: string; model?: string; thinkingLevel?: string; sandbox?: unknown; instructions?: string; key?: string },
 ): string {
   const listed = roster.definitions.join(", ") || "(none)";
   const def = args.definition?.trim();
@@ -85,6 +85,9 @@ export function assertDelegateAllowed(
   }
   if (args.model !== undefined && args.model !== null && String(args.model).trim()) {
     throw new Error("'model' is not accepted here: each agent runs on its own model");
+  }
+  for (const key of ["thinkingLevel", "sandbox"] as const) {
+    if (args[key] !== undefined) throw new Error(`'${key}' is not accepted here: the roster fixes the agent settings`);
   }
   if (args.key !== undefined && args.key !== null && String(args.key).trim()) {
     throw new Error("'key' is not accepted here; use send_message with the handle to follow up with an agent");

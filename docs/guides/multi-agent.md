@@ -13,8 +13,8 @@ account, made (or found) by the parent, with its own history and runs. The proto
 | `wait_agent` | `{ childId, runId?, collect?, collectTo? }`: waits for a child's run (its latest one by default). |
 | `send_message` | `{ childId, prompt, whileRunning?: "queue" \| "steer", wait? }`: another prompt to a child, or a steer of its current run. |
 
-`delegate` accepts `{ prompt, definition?, key?, model?, instructions?, branch?, forkRepo?, collect?, collectTo? }`,
-and `spawn_agent` takes `{ prompt, definition?, key?, model?, instructions?, branch?, forkRepo? }`. `wait_agent` and
+`delegate` accepts `{ prompt, definition?, key?, model?, thinkingLevel?, sandbox?, instructions?, branch?, forkRepo?, collect?, collectTo? }`,
+and `spawn_agent` takes `{ prompt, definition?, key?, model?, thinkingLevel?, sandbox?, instructions?, branch?, forkRepo? }`. `wait_agent` and
 `send_message` accept only children this agent made.
 
 `delegate` and `wait_agent` do not hold the parent's Durable Object while they wait: the call parks and the child
@@ -29,6 +29,13 @@ signals the parent when its run settles or needs input. `delegate` gives up afte
 - **Configuration**: from `definition` when given, else the parent's: model, instructions, key scope, language,
   skills, compaction, `browser` and `search`. Its builtins are the definition's or the parent's, without `delegate`, so
   a child does not delegate further. Custom `tools` and `mcpServers` come only from the definition.
+- A call can override `model`, `thinkingLevel` and individual `sandbox` fields. The call takes precedence over
+  the child definition, then the parent. For example, `tools.spawn_agent({ key: "upper", prompt: "Inspect upper",
+  thinkingLevel: "high", sandbox: { instanceType: "standard-3" } })` keeps the parent's packages and model.
+  A supplied `packages` replaces the whole package map. A new Dockerfile replaces the previous build recipe.
+  Children inherit `prewarm: "never"` and otherwise default to `"auto"`, which skips speculative child boots.
+  Set `prewarm: "always"` on the child definition or call to opt in.
+  Use `sandbox: null` for the bare image and default VM settings. A `delegateRoster` disallows these call overrides.
 - **Policies**: the parent's `network` and read-only `workspace` policies are inherited (else the definition's).
 - **Workspace**: when the parent has a repository, each child gets its own lightweight branch
   (`refs/heads/sub/<childKey>`) on the parent's repository/lineage starting at the parent's current branch head, so
@@ -52,13 +59,25 @@ signals the parent when its run settles or needs input. `delegate` gives up afte
 - **Budget**: the child's spend limit is the smaller of its configured `spendLimitUsd` and what is left of the parent
   run's limit. What the child spends counts toward the parent run's spend limit.
 
+### Find child runs and their cost
+
+Read `GET /v2/agents/:parent/runs/:runId?include=children` or call Hosted MCP
+`get_run({ agent: "tour", runId, include: "children" })`. Each entry in `children` identifies a run by
+`agentId`, `agentKey` and `runId`, even if you chose a key like `kitchen`. Check `status` again if a child is still running.
+A follow-up `send_message` that starts another run belongs to the turn that sent it. Waiting adds no cost to the list.
+
+With a tenant key, `treeCostUsd` sums the parent's own cost and each child's `costUsd` once. Each run's
+`usage.costUsd` stays separate. Never add the tree total to those charges. If a child has been deleted,
+its cost and the tree total are `null`. Older handles retain only their last recorded result.
+
 ### Bring files back to the parent
 
 Pass `collect: ["reports/**/*.csv"]` to `delegate` or `wait_agent`. After success, camelRun copies matches by
 blob hash within the same repository lineage and returns the parent paths in `collected`. The default path is
 `collected/<child>/<path>`. Set `collectTo` to replace the prefix. Existing destinations fail with
 `collect_path_conflict`. Forks and `branch: "none"` cannot collect. For asynchronous work, pass both options to
-`wait_agent` because `spawn_agent` accepts neither.
+`wait_agent` because `spawn_agent` accepts neither. Omit unused options. A blank model keeps the inherited model.
+An empty `collect` list leaves collection off even with `collectTo: "."`. An explicit `forkRepo: true` still forks.
 
 ## Parallel children and `delegate.maxParallel`
 

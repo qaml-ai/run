@@ -334,6 +334,14 @@ export function ensureSql(t: Agent): void {
         status TEXT NOT NULL,
         result_json TEXT
       );
+      CREATE INDEX IF NOT EXISTS children_parent ON children(parent_run_id);
+      CREATE TABLE IF NOT EXISTS child_runs (
+        run_id TEXT PRIMARY KEY,
+        parent_run_id TEXT NOT NULL,
+        handle_id TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS child_runs_handle ON child_runs(handle_id);
+      CREATE INDEX IF NOT EXISTS child_runs_parent ON child_runs(parent_run_id);
       CREATE TABLE IF NOT EXISTS delegate_slots (
         slot_id TEXT PRIMARY KEY,
         task_id INTEGER NOT NULL,

@@ -911,7 +911,7 @@ with `model_error` and is never executed. Stateless runs fail on the first empty
     moved from `standard-1` to `standard-2` when the default did; name `standard-1` to keep the cheaper size. The size
     is pinned when a VM boots (a VM booted at an earlier default is replaced, never reused): a change applies at the agent's
     next command, which syncs the running VM's workspace, stops it (its processes end) and boots one at the new size;
-    a command already running finishes at the old size. Delegated children run at their parent's size. VM time is
+    a command already running finishes at the old size. Delegated children inherit their parent's size by default. VM time is
     billed per command at the size's Cloudflare cost with no margin (`docs/pricing.md`): per second $0.00002056 at
     `standard-1`, $0.00003584 at `standard-2`, $0.00006112 at `standard-3`, $0.0001114 at `standard-4`. Run usage
     itemizes it as `vmUsd` and `vmMsByInstanceType`.
@@ -925,7 +925,7 @@ with `model_error` and is never executed. Stateless runs fail on the first empty
     for the size, not a whole number) is `400 invalid_idle_timeout`. It is replaced with the rest of `sandbox` (one
     without it returns to the default), is reported on the upsert response and `GET /v2/agents/:idOrKey` only when set,
     and is not part of the VM's policy: a longer window applies to a running VM at the agent's next command, a shorter
-    one at its next VM. Delegated children idle as long as their parent.
+    one at its next VM. Delegated children inherit this setting by default.
   - `sandbox.prewarm` controls when a `bash`-enabled agent boots its workspace VM ahead of its first command:
     `"auto"` (the default when absent), `"always"`, or `"never"` (`400 invalid_prewarm_mode` for any other value).
     - `"auto"` skips speculative `upsert` prewarms, skips speculative run-start prewarms for delegated and workflow/swarm
@@ -937,8 +937,7 @@ with `model_error` and is never executed. Stateless runs fail on the first empty
       `CAMELFS_PREWARM !== "off"` and whether the `bash` tool is enabled in `builtins` and `builtinTools`).
     - `"never"` disables all prewarm (`upsert`, `run`, and streamed `toolcall`); the VM boots only when a command runs.
     It is replaced with the rest of `sandbox`, is reported on the upsert response and `GET /v2/agents/:idOrKey` only
-    when explicitly set, and is not part of the VM's policy. Delegated children use `"auto"` (which skips speculative
-    prewarm for children) unless their definition explicitly sets `sandbox.prewarm` or the parent sets `"never"`.
+    when explicitly set, and is not part of the VM's policy. Delegated children inherit this setting by default.
   - `sandbox.layout: { paths: { "<abs path>": { source: "workspace" | "env" | "tmp", path? } }, workdir? }` gives every
     command of the sandbox absolute directories, as a Docker image has them (`/app`, `/logs`, `/opt/venv`): the agent's
     `bash`, workflow `wf.bash` steps, setup commands, `sandbox.services` (started after the layout is made, so a service may use `/app` as its `cwd`) and a run's `verify` all see them, as uid 1000 (owned by it, so
@@ -1050,7 +1049,7 @@ with `model_error` and is never executed. Stateless runs fail on the first empty
     the agent has no `tool_search`. A custom tool's `deferred: true` does the same for that tool.
   - `delegateRoster: { definitions: string[], inline?: string | null } | null` restricts the `delegate` builtin:
     `delegate` and `spawn_agent` must name one of `definitions` (or `inline`, which also requires `instructions`);
-    `model` and `key` are refused, and `instructions` is refused for the listed definitions. Under a roster a child's
+    `model`, `thinkingLevel`, `sandbox` and `key` are refused, and `instructions` is refused for the listed definitions. Under a roster a child's
     handle is `sub_<16 hex>` from the run and tool call, and its key `<definition>__<handle suffix>`. The Claude
     Managed Agents facade sets it from an agent's `multiagent` roster. `null` clears it.
   - `network: { allowedHosts: string[], packageManagers?: boolean } | null` limits egress. The workspace sandbox
@@ -1348,6 +1347,13 @@ with `model_error` and is never executed. Stateless runs fail on the first empty
   agent's `browser_close` joins that run's usage; a close outside a run (idle timeout, maximum lifetime, agent delete)
   is the agent's own settlement. Sessions persist across runs unless opened with `ephemeral: true`.
 - `GET /v2/agents/:idOrKey/runs/:runId` (while `status` is `"queued"` in the tenant admission queue, includes `queuedAt` and live 1-based `queuePosition`)
+  - Add `?include=children` with a tenant key (`agent:read`) for `children: [{ agentId, agentKey, runId, status, costUsd }]`
+    and `treeCostUsd`. TypeScript accepts `agent.getRun(runId, { include: "children" })`. Each run started by
+    `delegate`, `spawn_agent` or a follow-up `send_message` appears under its launching run. A wait or steer adds
+    no new run. Before per-run tracking, only the last result on each handle may be available.
+    `treeCostUsd` adds the parent's `usage.costUsd` and the children's current run charges. Read again after they
+    settle. Batched followers contribute zero. A missing child run has status `unavailable` and makes its cost and
+    the total `null`. Billing, response reconciliation and `usage` remain per run.
   - Add `?include=responses` for the model usage behind `usage`. Hosted MCP accepts `include: "responses"` on
     `get_run` and `task_status` for runs. In the TypeScript SDK use `agent.getRun(runId, { include: "responses" })`.
     Without this option the run has no extra fields. Runs from before recording began return `responses: null`
@@ -1402,6 +1408,14 @@ with `model_error` and is never executed. Stateless runs fail on the first empty
   - `202`: the call parks on pi signal `camelrun.webhook_tool_callback` keyed by the call id, until the callback or the deadline (`callbackTimeoutMs`, default 1 hour, 1 second to 24 hours). Any other 2xx is the result at once (an async tool may still answer synchronously); any other status fails the call, as for a plain webhook tool. Without `async`, a `202` is an ordinary result, as before.
   - `POST /v2/tool-callbacks/:callId` with `Authorization: Bearer <token>` and body `{"result": <json>}` or `{"error": "message"}` (at most 1 MiB; a result over 1 MB fails the call). `200 {"status":"accepted"}` the first time and `200 {"status":"duplicate"}` for any repeat (retries are safe; the first result wins). `401` bad, foreign or expired token; `403` token for another call; `400` malformed body; `413` too large; `410 tool_call_closed` the call timed out, was cancelled or never existed.
   - The webhook URL goes through the same SSRF guard, no-redirect fetch, deadline and 1 MiB response bound as every webhook tool. A runtime without `TOOL_IDENTITY_*` configured fails an async tool's call (`503 tool_identity_unavailable`) instead of sending it without a callback. Stateless runs have no durable waits: `async` is ignored there.
+- Both `delegate` and `spawn_agent` inherit `model`, `thinkingLevel` and the `sandbox` environment. A named definition
+  overrides the parent and explicit tool parameters override both. Sandbox fields replace individually, including
+  the whole `packages` map. Replacing a Dockerfile or its packages, files or setup replaces that build recipe.
+  `sandbox: null` resets the environment and VM settings. The same build spec and network policy reuse the same
+  account snapshot across branches. Children inherit `prewarm: "never"` and otherwise default to `"auto"`.
+  Only an explicit `"always"` in the definition or call enables speculative child boots.
+  Omit unused options. Blank strings and empty collection lists are ignored. With no patterns, `collectTo: "."`
+  is ignored and `forkRepo: true` still requests a separate repository.
 - **Delegation parks & concurrency**: the `delegate` and `wait_agent` tools start or watch the child run without waiting and sleep on pi signal `camelrun.child_run_settled` (keyed by the child run id). The child's AgentDO keeps a durable outbox row per waiting parent task (`parent_notifications`) and, when its run settles or needs input, calls the parent's `deliverChildRunSettled`, which accepts it only for its own tenant and a child it created and delivers it with `harness.signal` (or to the in-DO waiter for workflow `wf.tool` calls, `parentTaskId: 0`). `delegate` gives up after 6 hours (and aborts the child), `wait_agent` after 30 seconds; aborting the parent aborts the child. Concurrent in-flight `delegate` calls per parent are capped by `delegate.maxParallel` (default `16`, range `1–100`, configurable on the agent or definition; `null` resets to default); excess calls queue durably in `delegate_slots` and park on `camelrun.delegate_slot_available` in FIFO order. By default for native `/v2` agents (`delegate.defaultBranch: "new"`), when the parent has a writable repository, each delegated/spawned child gets its own branch (`refs/heads/sub/<childKey>`) on the parent's lineage at the parent's branch head so parallel children using bash/files never hit `409 ref_leased` (pass `branch: "shared"` to share the parent's branch, a branch name under `refs/heads/sub/`, or `forkRepo: true` for a full repo fork; parents with a read-only workspace policy reuse the parent's branch; CMA and OpenAI facade sessions default to `delegate.defaultBranch: "shared"` so child writes land on the session branch). `delegate` and `spawn_agent` include `branch`, `repoId` (when attached), and a concise `branchNote` explaining how to inspect child files when the child ran on a separate branch.
 - `GET /v2/agents/:idOrKey/history?after=0&limit=50`
 - `POST /v2/agents/:idOrKey/import-history`: `{ messages?: StoredMessage[], append?: boolean, compaction?, appendFromAgentId?: string | null }` -> `{ imported, appendedFromSource, alreadyImported, messageCount, sourceAppend }`. Writes `messages` into the agent's history; without `append: true` a call onto existing history writes nothing and answers `alreadyImported: true`, so a retry is safe. `appendFromAgentId` (an id or key) then appends that agent's history. It is resolved before anything is written: an unknown source is `404 not_found` with the destination unchanged. The source append is tracked on its own, per source: `sourceAppend` is `appended` (this call appended it, or finished an interrupted append from where it stopped), `already_appended` (an earlier call did; nothing is appended twice), `skipped_existing_history` (the agent had history before this call and no import recorded appending that source, so it is not guessed; send `append: true` to append it) or `null` (no source). `409 agent_busy` while a run or another import is in progress; `409 import_source_conflict` when an interrupted source append can't resume because the agent's history changed since.

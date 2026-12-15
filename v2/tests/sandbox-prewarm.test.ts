@@ -490,6 +490,18 @@ describe("sandbox.prewarm & zero-VM workers (E2E with local camelfsd)", () => {
     await sleep(800);
     assert.deepEqual(proxy.stats(), { uniqueVms: 1, mounts: 1, execs: 1 }, "only the single child that exec'd should boot a VM");
 
+    // A parent's eager mode must not boot each delegated VM. The leader itself has no bash.
+    proxy.reset();
+    assert.equal((await call("PUT", "/v2/agents/eager", {
+      model: "mock/default", builtins: ["delegate"], sandbox: { prewarm: "always" },
+    })).status, 201);
+    const eager = await call("POST", "/v2/agents/eager/runs", {
+      prompt: '[CALL:delegate {"definition":"bash-child","prompt":"just answer"}]', wait: true,
+    });
+    assert.equal(eager.body.toolCalls[0].ok, true, eager.body.text);
+    await sleep(800);
+    assert.deepEqual(proxy.stats(), { uniqueVms: 0, mounts: 0, execs: 0 });
+
     // A definition that explicitly opts into sandbox.prewarm: "always" overrides child suppression.
     proxy.reset();
     assert.equal((await call("PUT", "/v2/definitions/bash-always", { model: "mock/default", builtins: ["files", "bash"], sandbox: { prewarm: "always" } })).status, 200);

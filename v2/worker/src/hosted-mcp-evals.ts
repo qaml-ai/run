@@ -73,7 +73,7 @@ For live traffic, experiments({ action: "create", agentKey, candidate: { instruc
 - Replies are capped at 40 KB (cursor, summary and comparison first; excerpts/explanations clipped and results paged). Full records are on GET /v2/evals/*.`;
 
 const utf8 = new TextEncoder();
-const prettyBytes = (value: unknown): number => utf8.encode(JSON.stringify(value, null, 2)).byteLength;
+export const prettyBytes = (value: unknown): number => utf8.encode(JSON.stringify(value, null, 2)).byteLength;
 const isHighSurrogate = (code: number): boolean => code >= 0xd800 && code <= 0xdbff;
 const headOf = (s: string, n: number): string => (n > 0 && isHighSurrogate(s.charCodeAt(n - 1)) ? s.slice(0, n - 1) : s.slice(0, n));
 
@@ -93,7 +93,7 @@ function parseOffsetCursor(raw: string | undefined): number {
 }
 
 /** Binary-searches the largest prefix length in `[minKeep..items.length]` where `fits(k)` holds (or `minKeep`). */
-function fitPrefix<T>(items: readonly T[], minKeep: number, fits: (k: number) => boolean): number {
+export function fitPrefix<T>(items: readonly T[], minKeep: number, fits: (k: number) => boolean): number {
   if (items.length <= minKeep || fits(items.length)) return items.length;
   let lo = minKeep;
   let hi = items.length - 1;

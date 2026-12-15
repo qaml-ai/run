@@ -93,20 +93,24 @@ export function splitSandboxInput(
   };
 }
 
+function sandboxPolicy(env: InstanceTypeEnv, raw: unknown) {
+  const split = splitSandboxInput(raw);
+  const environment = normalizeSandboxEnvironment(split.environment);
+  const instanceType = normalizeInstanceType(split.instanceType, env);
+  const idleTimeoutSeconds = normalizeVmIdleTimeout(split.idleTimeoutSeconds, effectiveVmSize(instanceType, env));
+  if (sandboxBuildSpec(environment) && (env.CAMELFS_CONTAINER_URL || !env.CAMELFS_CONTAINER_DO)) {
+    throw new ApiError(501, "environment_unsupported", "Sandbox environments (packages, setup) need the Cloudflare Containers backend with snapshots");
+  }
+  return { sandbox: environment, instanceType, vmIdleTimeoutS: idleTimeoutSeconds, vmPrewarm: split.prewarm };
+}
+
 /**
  * A request's `sandbox` as an agent stores it (`PUT /v2/agents/:key` and Hosted MCP alike): the environment, the VM's
  * instance type, its idle window, and its prewarm mode, set together (`splitSandboxInput`); `null` when it names none
  * of them. An environment that builds (packages, setup) needs the Cloudflare Containers backend: `501` otherwise.
  */
 export function normalizeSandboxInput(env: Env, raw: unknown): NonNullable<AgentUpsertInput["sandbox"]> | null {
-  const split = splitSandboxInput(raw);
-  const environment = normalizeSandboxEnvironment(split.environment);
-  const instanceType = normalizeInstanceType(split.instanceType, env);
-  const idleTimeoutSeconds = normalizeVmIdleTimeout(split.idleTimeoutSeconds, effectiveVmSize(instanceType, env));
-  const prewarm = split.prewarm;
-  if (sandboxBuildSpec(environment) && (env.CAMELFS_CONTAINER_URL || !env.CAMELFS_CONTAINER_DO)) {
-    throw new ApiError(501, "environment_unsupported", "Sandbox environments (packages, setup) need the Cloudflare Containers backend with snapshots");
-  }
+  const { sandbox: environment, instanceType, vmIdleTimeoutS: idleTimeoutSeconds, vmPrewarm: prewarm } = sandboxPolicy(env, raw);
   return environment || instanceType || idleTimeoutSeconds || prewarm
     ? ({
         ...environment,
@@ -115,6 +119,32 @@ export function normalizeSandboxInput(env: Env, raw: unknown): NonNullable<Agent
         ...(prewarm ? { prewarm } : {}),
       } as NonNullable<AgentUpsertInput["sandbox"]>)
     : null;
+}
+
+/** V2-L55. Inherit the normalized environment unchanged unless the definition or call overrides it. */
+export function delegateSandbox(
+  env: InstanceTypeEnv,
+  parent: Pick<AgentConfig, "sandbox" | "instanceType" | "vmIdleTimeoutS" | "vmPrewarm">,
+  ...layers: unknown[]
+) {
+  // Explicit nulls clear an earlier override on a reused child key.
+  const { sandbox = null, instanceType = null, vmIdleTimeoutS = null } = parent;
+  // Only a child definition or call can opt into speculative boots. In auto, parentAgentId suppresses them.
+  const vmPrewarm = parent.vmPrewarm === "never" ? parent.vmPrewarm : null;
+  if (layers.every(layer => layer === undefined)) return { sandbox, instanceType, vmIdleTimeoutS, vmPrewarm };
+  let raw: Record<string, unknown> = { ...sandbox, instanceType, idleTimeoutSeconds: vmIdleTimeoutS, prewarm: vmPrewarm };
+  for (const layer of layers) {
+    if (layer === undefined) continue;
+    if (layer === null) { raw = {}; continue; }
+    if (typeof layer !== "object" || Array.isArray(layer)) throw new ApiError(400, "invalid_request", "sandbox must be an object or null");
+    // A Dockerfile and its translation are one build recipe. Never mix two recipes.
+    if ("dockerfile" in layer || (raw.dockerfile && ("packages" in layer || "setup" in layer || "files" in layer))) {
+      for (const key of ["dockerfile", "dockerfileStrict", "dockerfileUnmapped", "buildContext", "packages", "setup", "env", "files"]) delete raw[key];
+    }
+    raw = { ...raw, ...layer };
+  }
+  // Validate the inherited idle window against the final VM size.
+  return sandboxPolicy(env, raw);
 }
 
 /**

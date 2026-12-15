@@ -79,6 +79,15 @@ test("a delegate whose child fails is ok:false with the child's error, end to en
   assert.match(child.text, /"status":"failed"/, `the helper's run failed: ${child.text}`);
   assert.match(child.text, /spend_limit_exceeded/);
 
+  const treePath = `/v2/agents/parent/runs/${run.json.id}?include=children`;
+  assert.ok(parent.json.agentToken);
+  assert.equal((await call(treePath, { key: parent.json.agentToken })).status, 403);
+  const tree = (await call(treePath, { key })).json;
+  assert.equal(tree.children.length, 1);
+  assert.equal(tree.children[0].status, "failed");
+  assert.equal(tree.children[0].runId, child.json.runs[0].id);
+  assert.equal(tree.treeCostUsd, Number((run.json.usage.costUsd + child.json.runs[0].usage.costUsd).toFixed(8)));
+
   const delegateCall = (run.json.toolCalls ?? []).find((c: { name: string }) => c.name === "delegate");
   assert.ok(delegateCall, `the parent called delegate: ${run.text}`);
   assert.equal(delegateCall.ok, false, `a failed helper is a failed delegate call: ${JSON.stringify(delegateCall)}`);

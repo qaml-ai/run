@@ -134,6 +134,13 @@ require a tenant key. Writes need `agent:write` or `agent:admin`.
 - `events_list({ userId: "u42" })` lists recent events. Other filters are `name`, `actor`, `agent`, `runId`,
   `since` and `until`. Both user and event lists accept `limit` and `cursor`.
 
+## Delegate runs on Hosted MCP (v2)
+
+`get_run({ agent: "tour", runId, include: "children" })` returns a snapshot of child runs with their
+`agentId`, `agentKey`, `runId` and `status`. Pass `nextChildOffset` as `childOffset` for another page.
+With a tenant key (`agent:read`), the reply also includes each child's `costUsd`, the parent's `costUsd`
+and `treeCostUsd` for the parent and all pages combined. OAuth omits these costs.
+
 ## Per-response usage on Hosted MCP (v2)
 
 Call `get_run({ agent: "support", runId, include: "responses" })` or
