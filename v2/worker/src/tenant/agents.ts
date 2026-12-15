@@ -6,6 +6,7 @@ import type { AdmissionOrigin } from "../admission-events.ts";
 import { markRefusal, recordAdmissionEventSync, recordRefusalOnThrow } from "./admission-events.ts";
 import type { Tenant } from "./context.ts";
 import { isRunReport, type RunReport } from "../pi/run-report-outbox.ts";
+import { normalizeStoredToolLists } from "../lib/agent-tool-lists.ts";
 import { headerSealState, needsHeaderSealing, openConfigHeaders, sealConfigHeaders } from "../lib/tool-header-seal.ts";
 import { languageInput } from "../lib/language.ts";
 import { tenantKeyAuth, assertScope, canReceiveAgentToken, CREDENTIAL_SCOPES } from "../lib/scopes.ts";
@@ -384,6 +385,7 @@ export async function upsertDefinition(t: Tenant, slug: string, config: AgentUps
  */
 async function definitionForRpc(t: Tenant, tenantId: string, row: { slug: string; config_json: string; updated_at: number }): Promise<AgentUpsertInput> {
   const config = JSON.parse(row.config_json) as AgentUpsertInput;
+  normalizeStoredToolLists(config);
   if (needsHeaderSealing(t.env, config)) {
     const sealed = await sealConfigHeaders(t.env, tenantId, config);
     t.ctx.storage.sql.exec(
@@ -588,6 +590,7 @@ export async function prepareAgentUpsert(t: Tenant, params: PrepareAgentParams, 
         );
       }
       defCfg = JSON.parse(defRow.config_json) as AgentUpsertInput;
+      normalizeStoredToolLists(defCfg);
     }
 
     const existing = resolveAgentSync(t, profile, params.key);

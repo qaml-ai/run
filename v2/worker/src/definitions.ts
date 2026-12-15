@@ -12,6 +12,7 @@ import {
   recordAudit,
 } from "./credentials/native.ts";
 import { normalizeDelegateConfig } from "./lib/agent-policy.ts";
+import { assertToolLists } from "./lib/agent-tool-lists.ts";
 import { refuseGitHubRepos } from "./lib/github-repos.ts";
 import { languageInput } from "./lib/language.ts";
 import { redactDefinition, restoreDefinitionForWrite } from "./lib/redact.ts";
@@ -50,6 +51,7 @@ export async function upsertDefinitionFor(
   opts: UpsertDefinitionOptions = {},
 ) {
   const config: AgentUpsertInput = { ...rawConfig };
+  assertToolLists(config);
   refuseGitHubRepos(config, "definitions");
   const normalizeField = <K extends keyof AgentUpsertInput>(
     key: K,

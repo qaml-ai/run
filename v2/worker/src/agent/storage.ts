@@ -11,6 +11,7 @@ import { applyMemoryMountMutation, prepareGitHubRepos, readMemoryMounts } from "
 import { deliverWorkflowDelegateSlot, resumeInterruptedWorkflows } from "./workflows.ts";
 import { recordCamelRunAnalytics } from "../analytics.ts";
 import { BROWSER_REAP_JOB } from "../browser-session/engine.ts";
+import { normalizeStoredToolLists } from "../lib/agent-tool-lists.ts";
 import type { AlarmJob } from "../lib/alarm-jobs.ts";
 import { ensureObsPendingSchema } from "../observability/call-capture.ts";
 import { PARENT_NOTIFY_SCHEMA } from "../pi/parent-notify-outbox.ts";
@@ -586,6 +587,7 @@ export function readConfigOrNull(t: Agent): AgentConfig | null {
     .toArray();
   if (!rows[0]) return null;
   const parsed = JSON.parse(rows[0].config_json) as AgentConfig;
+  normalizeStoredToolLists(parsed);
   // Normalize legacy config rows transparently onto Pi without rejecting existing prod agents
   t.cachedConfig = { ...parsed, engine: "pi" };
   return t.cachedConfig;
