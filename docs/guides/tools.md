@@ -308,7 +308,19 @@ A script calls enabled tools with `await tools.<name>(args)`. Use `return await 
 or an index of names for a large namespace. For a server named `crm`, `api("crm.lookup")` and
 `api("mcp__crm__lookup")` describe the same tool. Call it with `await tools.crm__lookup(args)`.
 Search deferred tools with `await api({ query: "lookup", namespace: "mcp" })`. The result is TypeScript text.
-Existing scripts can still use `searchTools()`, `describeTool()` and `describeNamespace()`.
+`tools.mcp.crm__lookup` and `tools.mcp__crm__lookup` call the same function as `tools.crm__lookup`.
+The shorter `tools.mcp__lookup` works when only one server exposes `lookup`. Use the full name to pick a server.
+`tools.api`, `tools.searchTools` and `tools.ALL_TOOLS` alias the discovery globals. Existing scripts can still use
+`searchTools()`, `describeTool()` and `describeNamespace()`.
+
+Scripts can build URLs with `URL` (use ASCII or punycode hosts), encode forms with `URLSearchParams`, convert
+UTF-8 with `TextEncoder` and `TextDecoder`, and copy data with `structuredClone` (without transfers).
+QuickJS has no `Intl`. For IANA time zones with daylight saving, use
+`await formatDateTime(new Date(), "en-GB", {timeZone: "Europe/Madrid", timeStyle: "short"})`.
+
+`grep_files` searches one line at a time. A pattern can start with `(?i)` for case-insensitive matching,
+`(?m)` for multiline anchors or `(?s)` for dot-all mode. If the regex is invalid, the result includes a
+`warning` and matches for the literal text.
 
 With `files` enabled it also has `fs.readFile`, `fs.writeFile` and `fs.readdir`
 on the repository. `await fs.list("/tmp")` (an alias for `fs.readdir`) lists immediate children, including files

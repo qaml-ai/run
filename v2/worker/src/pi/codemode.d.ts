@@ -1,5 +1,13 @@
 import type { Static } from "@earendil-works/pi-schema";
 
+/**
+ * QuickJS has no Intl. The host formats an instant using IANA time zones and DST.
+ * @example await formatDateTime(new Date(), "en-GB", {timeZone: "Europe/Madrid", timeStyle: "short"})
+ */
+export declare function formatDateTime(
+  date: Date | string | number, locales?: string | string[], options?: Intl.DateTimeFormatOptions,
+): Promise<string>;
+
 /** Available by default in codemode. An agent's builtinTools allowlist must include each full helper name. */
 export declare namespace camelrun {
   type ScriptInput<T> = Omit<T, "keyScope" | "actor" | "subject">;
@@ -84,7 +92,7 @@ export declare namespace tools {
  * await fs.writeFile(path, await response.arrayBuffer());
  * image(await tools.read(path));
  */
-export declare function fetch(url: string): Promise<CodemodeResponse>;
+export declare function fetch(url: string | URL): Promise<CodemodeResponse>;
 export interface CodemodeResponse extends Pick<Response, "ok" | "status" | "statusText" | "url" | "bodyUsed" | "arrayBuffer" | "text" | "json"> {
   readonly hint?: string;
   readonly headers: Pick<Headers, "get" | "has" | "entries" | "keys" | "values" | typeof Symbol.iterator>;

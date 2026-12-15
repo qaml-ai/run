@@ -1,0 +1,128 @@
+import assert from "node:assert/strict";
+import { test, type TestContext } from "node:test";
+import { CodemodeSandbox, type CodemodeExecuteOptions } from "@earendil-works/pi-codemode";
+import { scriptWithBytes } from "../codemode-sandbox/src/guest.ts";
+import { formatDateTimeGlobal, rewriteCodemodeFailureOutput } from "../worker/src/pi/codemode-extension.ts";
+
+function sandbox(t: TestContext, groups: [string, string[]][] = []) {
+  const vm = new CodemodeSandbox({
+    tools: groups.flatMap(([, names]) => names.map(name => ({ name, execute: async () => name }))),
+    globals: [
+      { ...formatDateTimeGlobal, execute: (args: unknown) => formatDateTimeGlobal.execute(args, {} as never, {} as never) },
+      ...["api", "searchTools"].map(name => ({ name, execute: async () => name })),
+    ],
+  });
+  t.after(() => vm.close());
+  const run = (code: string, options?: CodemodeExecuteOptions) => vm.execute(scriptWithBytes(code, false, false, groups), options);
+  return { vm, run, async value(code: string, options?: CodemodeExecuteOptions) {
+    const result = await run(code, options);
+    if (!result.ok) assert.fail(result.error.stack ?? result.error.message);
+    return result.value;
+  } };
+}
+
+test("namespace aliases share registered functions and keep Pi's segment and pending lookups", async t => {
+  const { value } = sandbox(t, [["mcp", ["bot__list_bots", "bot__create_bot"]], ["delegate", ["delegate", "spawn_agent"]]]);
+  assert.deepEqual(await value(`
+    const same = tools.bot__list_bots
+    return [
+      [tools.mcp.bot__list_bots, tools.mcp__bot__list_bots, tools.mcp__list_bots, tools.Bot.ListBots].every(fn => fn === same),
+      await tools.mcp.bot__list_bots({}), await tools.mcp__bot__create_bot({}),
+      tools.api === api && tools.ALL_TOOLS === ALL_TOOLS && tools.searchTools === searchTools,
+      await tools.delegate({}), tools.delegate.delegate === tools.delegate, await tools.delegate.spawn_agent({}),
+      Object.keys(tools), Object.keys(tools.mcp), await tools.mcp.future.search({})
+    ]
+  `, { pendingNamespaces: ["mcp__future"], executePending: async name => name }),
+  [true, "bot__list_bots", "bot__create_bot", true, "delegate", true, "spawn_agent",
+    ["bot__list_bots", "bot__create_bot", "delegate", "spawn_agent"], ["bot__list_bots", "bot__create_bot"], "mcp__future__search"]);
+});
+
+test("MCP shortcuts leave existing and pending namespace prefixes intact", async t => {
+  const { value } = sandbox(t, [["mcp", ["other__future", "other__admin", "mcp__admin__save", "bot__db__delete"]]]);
+  assert.deepEqual(await value(`
+    return [await tools.mcp.future.search({}), await tools.mcp__future.search({}),
+      await tools.mcp.admin.save({}), await tools.mcp__admin.save({}), "mcp__delete" in tools]
+  `, { pendingNamespaces: ["mcp__future"], executePending: async name => name }),
+  ["mcp__future__search", "mcp__future__search", "mcp__admin__save", "mcp__admin__save", false]);
+});
+
+test("unknown, wrong-server and ambiguous shortcuts fail with guidance, exact names win", async t => {
+  const { value } = sandbox(t, [["mcp", ["bot__list_bots", "other__list_bots", "bot__create_bot"]],
+    ["repo", ["grep_files", "api", "mcp__create_bot"]]]);
+  assert.deepEqual(await value(`
+    return [await tools.api(), await tools.mcp__create_bot(), await tools.repo.grep_files({}),
+      ...[() => tools.mcp__list_bots, () => tools.mcp.list_bots, () => tools.mcp__missing__create_bot,
+          () => tools.mcp.grep_files, () => tools.missing].map(fn => {
+        try { fn() } catch (e) { return e instanceof TypeError && e.message.includes("does not exist")
+          && e.message.includes("tools.<name>(args)") && e.message.includes("api() discovery") }
+      })]
+  `), ["api", "mcp__create_bot", "grep_files", true, true, true, true, true]);
+});
+
+test("QuickJS fills missing globals and preserves native base64, microtasks and source lines", async t => {
+  const { vm, value } = sandbox(t);
+  const probe = "return [typeof URL, typeof URLSearchParams, typeof TextEncoder, typeof TextDecoder, typeof structuredClone, typeof atob, typeof btoa, typeof queueMicrotask, typeof Intl, typeof fetch]";
+  const bare = await vm.execute(probe);
+  assert.deepEqual(bare.ok && bare.value, [...Array(5).fill("undefined"), ...Array(3).fill("function"), "undefined", "undefined"]);
+  assert.deepEqual(await value(probe), [...Array(8).fill("function"), "undefined", "undefined"]);
+  assert.equal(await value('return new Promise(resolve => queueMicrotask(() => resolve(atob(btoa("abc")))))'), "abc");
+  const result = await vm.execute(scriptWithBytes('const x = 1;\nthrow Error("line two")', true, false));
+  assert.ok(!result.ok);
+  assert.match(result.error.stack!, /codemode\.js:2\b/);
+});
+
+test("URL resolves relative paths and keeps a live query through mutations", async t => {
+  const { value } = sandbox(t);
+  assert.equal(await value(`
+    const u = new URL("http://[::1]:8080/a/b")
+    u.protocol = "https"
+    u.hostname = "EXAMPLE.NET"
+    u.port = "443"
+    u.pathname = "/c/../d"
+    return u.href
+  `), "https://example.net/d");
+  assert.deepEqual(await value(`
+    const u = new URL("../雪 a?q=a%20b#p q", "HTTPS://EXAMPLE.org:443/catalog/items/1")
+    const p = u.searchParams, first = [u.href, u.origin, u.host, u.protocol, u.hash, p.get("q")]
+    p.append("q", "+&")
+    const second = u.toJSON()
+    u.search = "?foo=1"
+    const third = p.get("foo")
+    u.href = "https://user:pw@example.org:8443/path"
+    p.set("x", "1")
+    return [...first, second, third, u, u.username, u.password, u.port, new URL("#f", u).href,
+      URL.canParse("relative"), URL.parse("https://bad host/"), URL.parse("https://host:99999")]
+  `), ["https://example.org/catalog/%E9%9B%AA%20a?q=a%20b#p%20q", "https://example.org", "example.org", "https:", "#p%20q", "a b",
+    "https://example.org/catalog/%E9%9B%AA%20a?q=a+b&q=%2B%26#p%20q", "1", "https://user:pw@example.org:8443/path?x=1",
+    "user", "pw", "8443", "https://user:pw@example.org:8443/path?x=1#f", false, null, null]);
+});
+
+test("URLSearchParams encodes forms, preserves duplicates, and tolerates malformed UTF-8", async t => {
+  const { value } = sandbox(t);
+  assert.deepEqual(await value(`
+    const p = new URLSearchParams({q:"a b+&=~!", lang:"雪"})
+    const q = new URLSearchParams([["x","1"],["a","+"],["x","2"]])
+    const dup = q.getAll("x")
+    q.delete("x","1")
+    q.sort()
+    let invalid
+    try { new URLSearchParams([["no value"]]) } catch (e) { invalid = e.name }
+    return [String(p), dup, [...q], q.size, q.has("x","1"), invalid, [...new URLSearchParams("?a=%FF+%zz&b&c=1=2")]]
+  `), ["q=a+b%2B%26%3D%7E%21&lang=%E9%9B%AA", ["1","2"], [["a","+"],["x","2"]], 2, false, "TypeError",
+    [["a","� %zz"],["b",""],["c","1=2"]]]);
+});
+
+test("formatDateTime uses IANA DST transitions and reports unsupported zones and Intl", async t => {
+  const { value, run } = sandbox(t);
+  assert.deepEqual(await value(`
+    const fmt = d => formatDateTime(d, "en-GB", {timeZone:"Europe/Madrid", timeStyle:"short"})
+    return [await fmt(new Date("2026-03-29T00:59Z")), await fmt("2026-03-29T01:00Z")]
+  `), ["01:59", "03:00"]);
+  for (const code of ['await formatDateTime(0,"en",{timeZone:"Bad/Zone"})', 'await formatDateTime("bad")']) {
+    assert.equal((await run(code)).ok, false);
+  }
+  const missing = await run("new Intl.DateTimeFormat()");
+  assert.ok(!missing.ok);
+  const failure = rewriteCodemodeFailureOutput({ isError: true, output: [{ type: "text", text: missing.error.message }] });
+  assert.match(JSON.stringify(failure), /await formatDateTime/);
+});

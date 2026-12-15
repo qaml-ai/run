@@ -1,6 +1,6 @@
 import { mintCamelfsToken, randomId } from "./crypto.ts";
 import type { CamelfsLineageDO, CamelFsVmRow } from "./camelfs/lineage-do.ts";
-import { decodeVmLineage, READ_MANY_MAX_PATHS } from "./camelfs/objects.ts";
+import { decodeVmLineage, grepWithDaemon, READ_MANY_MAX_PATHS } from "./camelfs/objects.ts";
 import { ApiError, type Env, type RpcStub } from "./types.ts";
 import { isMissingRpcMethod } from "./tenant-rpc.ts";
 import type { NetworkPolicy } from "./lib/network-policy.ts";
@@ -114,6 +114,7 @@ export interface CamelFsGrepMatch {
 export interface CamelFsGrepResponse {
   commit: string;
   matches: CamelFsGrepMatch[];
+  warning?: string;
 }
 
 export interface CamelFsCommitInfo {
@@ -747,16 +748,17 @@ export class CamelFsClient {
         bypassCache: req.bypassCache,
       });
     }
-    return this.request("POST", `/v1/lineages/${encodeURIComponent(lineage)}/grep`, {
+    const path = `/v1/lineages/${encodeURIComponent(lineage)}/grep`;
+    return grepWithDaemon(req.pattern, (pattern) => this.request<CamelFsGrepResponse>("POST", path, {
       lineage,
       scopes: ["repo:read"],
       body: {
         at: req.at ?? "refs/heads/main",
-        pattern: req.pattern,
+        pattern,
         pathPrefix: req.pathPrefix ? normalizeRepoPath(req.pathPrefix) : undefined,
         maxMatches: req.maxMatches ?? 100,
       },
-    });
+    }));
   }
 
   async history(

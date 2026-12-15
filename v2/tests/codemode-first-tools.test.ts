@@ -798,7 +798,10 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
             || !(await describeTool(name)).includes(name) || !(await searchTools("lookup")).some(t => t.name === name))
           throw Error("MCP tool missing from discovery");
         if (tools.CRM.Lookup !== tools.crm__lookup) throw Error("alternate spelling resolved differently");
-        const byName = await api("crm.lookup");
+        if (tools.mcp.crm__lookup !== tools[name] || tools.mcp__crm__lookup !== tools[name] ||
+            tools.mcp__lookup !== tools[name] || tools.api !== api || tools.searchTools !== searchTools ||
+            tools.ALL_TOOLS !== ALL_TOOLS) throw Error("deferred MCP aliases missing");
+        const byName = await tools.api("crm.lookup");
         const byPrefix = await api("mcp__crm__lookup");
         const group = await api("mcp");
         const search = await api({query: "lookup", namespace: "mcp"});
@@ -828,7 +831,7 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
     scriptedReplies.push(
       [{ type: "tool_use", name: "codemode", input: { code: `
         const id = "x".repeat(60_000);
-        const raw = await tools.crm__lookup({id});
+        const raw = await tools.mcp.crm__lookup({id});
         console.log("received " + raw.length + " characters");
         const {record, status} = JSON.parse(raw);
         await tools.web_fetch({url: "https://example.org/403", maxChars: 100});
@@ -885,6 +888,26 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
     assert.ok(systemTextOf(modelBodies[before]!).includes("await fs.readdir(parent)"));
     assert.doesNotMatch(native + script, /not found at|[a-f0-9]{40}/);
     await assert.rejects(camel.repos.read(repo.repoId, { path: "NOTES.md" }), { status: 404, code: "not_found" });
+  });
+
+  it("formats zoned times and returns grep fallback warnings to scripts through the Worker", async () => {
+    const agent = await putAgent("codemode-compat", {
+      model: "anthropic/claude-haiku-5-5", builtins: ["codemode", "files"],
+    });
+    const before = modelBodies.length;
+    scriptedReplies.push(
+      [{ type: "tool_use", name: "codemode", input: { code: `
+        const madrid = await formatDateTime(new Date("2026-07-01T12:00Z"), "en-GB", {timeZone:"Europe/Madrid", timeStyle:"short"})
+        if (tools.coding.write !== tools.write) throw Error("file wrapper missing")
+        await tools.coding.write({path:"example.ts", content:new TextEncoder().encode("ctx.agent()")})
+        const {matches, warning} = JSON.parse(await tools.repo.grep_files({pattern:"(?i)CTX.agent("}))
+        return [madrid, matches[0].text, warning].join("|")
+      ` } }],
+      [{ type: "text", text: "Done" }],
+    );
+    assert.equal((await agent.run("Search a file")).status, "completed");
+    const message = JSON.stringify(modelBodies[before + 1]!.messages?.at(-1));
+    assert.match(message, /14:00\|ctx\.agent\(\)\|pattern is not a valid regex.*searched literally/);
   });
 
   it("downloads bytes through the sandbox DO and commits both write forms to camelFS", async () => {

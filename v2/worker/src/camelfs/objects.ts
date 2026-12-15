@@ -824,6 +824,46 @@ export function filterListEntries(
   return out;
 }
 
+// Go's regexp accepts leading (?i), (?m) and (?s) directly. JS needs the flags separately.
+function grepParts(pattern: string) {
+  const prefix = /^(?:\(\?[ims]+\))+/.exec(pattern)?.[0] ?? "";
+  const flags = [...new Set(prefix.replace(/[^ims]/g, ""))].join("");
+  return { prefix, flags, source: pattern.slice(prefix.length) };
+}
+
+function literalGrep(source: string, error: Error) {
+  return {
+    escaped: source.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"),
+    warning: `pattern is not a valid regex (${error.message}); searched literally`,
+  };
+}
+
+export function compileGrepPattern(pattern: string): { re: RegExp; warning?: string } {
+  const { flags, source } = grepParts(pattern);
+  try {
+    return { re: new RegExp(source, flags) };
+  } catch (err) {
+    if (!(err instanceof SyntaxError)) throw err;
+    const { escaped, warning } = literalGrep(source, err);
+    return { re: new RegExp(escaped, flags), warning };
+  }
+}
+
+// Live workspaces and the HTTP backend use Go's regex dialect. Let that engine decide which patterns are valid.
+export async function grepWithDaemon<T extends { matches: GrepMatch[]; warning?: string }>(
+  pattern: string,
+  search: (pattern: string) => Promise<T>,
+): Promise<T & { warning?: string }> {
+  try {
+    return await search(pattern);
+  } catch (err) {
+    if (!(err instanceof ApiError) || err.code !== "invalid_request" || !err.message.startsWith("invalid regex pattern:")) throw err;
+    const { prefix, source } = grepParts(pattern);
+    const { escaped, warning } = literalGrep(source, err);
+    return { ...(await search(prefix + escaped)), warning };
+  }
+}
+
 export function grepTextLines(
   re: RegExp,
   filePath: string,
