@@ -1199,15 +1199,20 @@ with `model_error` and is never executed. Stateless runs fail on the first empty
   | `maxOutputTokens` | `null` (unlimited) | 1–10000000 across all turns |
   | `maxTurnOutputTokens` | `null` | 1–10000000 per model turn |
   | `streamIdleTimeoutSeconds` | 300 | 1–3600 seconds without provider stream activity |
-  | `maxTurnDurationSeconds` | 600 | 1–7200 seconds per model stream |
+  | `maxTurnDurationSeconds` | `null` | 1–7200 seconds per model stream, even while producing output |
   | `maxIdenticalToolCalls` | 4 | 2–100 consecutive identical tool rounds |
 
   All fields except cost take integers. A field set to `null` disables its inherited limit. Model ceilings
   and account funding still apply. On a run, `spendLimitUsd` aliases flat `maxCostUsd` and both must agree
   if supplied together. Use `spendLimitUsd: null` or `maxCostUsd: null` to opt out of the cost cap.
 
+  By default a turn can run past 600 seconds while it produces output. Provider events reset the idle
+  timer. With idle detection enabled and no fixed duration, the stream also stops after 600 seconds
+  without new text, thinking or tool argument deltas (or the idle timeout if longer). Keepalives alone
+  cannot extend that window. Set `maxTurnDurationSeconds: 600` for the previous hard deadline.
+
   A stream can stop mid-response with `spend_limit_exceeded` (cost), `output_limit_exceeded` (run or turn
-  tokens), `model_stream_stalled` (idle or duration) or `runaway_output` (repetition or model ceiling).
+  tokens), `model_stream_stalled` (idle, no output or duration) or `runaway_output` (repetition or model ceiling).
   On repetition, camelRun discards the response and retries the same request up to twice within run
   limits. Agent streams emit `runaway.retry` with `runId`, `attempt` (2 or 3), `channel` (`toolcall`, `text`
   or `thinking`), `reason` and `replaceFrom`. Truncate accumulated text to `replaceFrom` UTF-16 code units

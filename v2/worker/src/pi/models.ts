@@ -1302,10 +1302,12 @@ export function applyEstimatedStreamUsage(
 function streamTimers(limits: RunStreamLimitsSnapshot | null | undefined, controller: AbortController, waitAbort: AbortController) {
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
   let durationTimer: ReturnType<typeof setTimeout> | undefined;
-  let trip: { reason: "idle" | "duration"; seconds: number; message: string } | undefined;
-  const stall = (reason: "idle" | "duration", seconds: number) => {
+  type Reason = "idle" | "duration" | "no_output";
+  let trip: { reason: Reason; seconds: number; message: string } | undefined;
+  const stall = (reason: Reason, seconds: number) => {
     if (controller.signal.aborted) return;
     const detail = reason === "idle" ? `Model stream stalled without activity for ${seconds}s`
+      : reason === "no_output" ? `Model stream stalled without output for ${seconds}s`
       : `Single model turn exceeded ${seconds}s stream limit`;
     trip = { reason, seconds, message: guardMessage(`${MODEL_STREAM_STALLED_PREFIX} ${detail}`) };
     controller.abort(new Error(trip.message));
@@ -1318,10 +1320,19 @@ function streamTimers(limits: RunStreamLimitsSnapshot | null | undefined, contro
     clearTimeout(idleTimer);
     idleTimer = setTimeout(() => stall("idle", idle), idle * 1000);
   };
+  // V2-L58. Pings reset idle but cannot keep a stream alive forever. Only output
+  // counted by RunawayOutputGuard buys more time. An explicit deadline never moves.
+  const noOutput = !duration && idle ? Math.max(600, idle) : 0;
+  const resetOutput = () => {
+    if (!noOutput || controller.signal.aborted) return;
+    clearTimeout(durationTimer);
+    durationTimer = setTimeout(() => stall("no_output", noOutput), noOutput * 1000);
+  };
   resetIdle();
   if (duration) durationTimer = setTimeout(() => stall("duration", duration), duration * 1000);
+  else resetOutput();
   return {
-    resetIdle,
+    resetIdle, resetOutput,
     get trip() { return trip; },
     clear() { clearTimeout(idleTimer); clearTimeout(durationTimer); },
   };
@@ -1631,6 +1642,7 @@ export function wrapStreamsWithOverrides(
                 break;
               }
               const trip = runawayGuard.observe(ev);
+              if ("delta" in ev && ev.delta.length) timers.resetOutput();
               if (trip) {
                 turnAbort.abort(new Error(trip.message));
                 // Give queued terminal usage a turn to arrive even if the transport never settles.

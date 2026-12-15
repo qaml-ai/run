@@ -7,7 +7,7 @@ export const limitFields = [
   { key: "maxOutputTokens", label: "Output tokens per run", fallback: "unlimited", min: 1, max: 10_000_000 },
   { key: "maxTurnOutputTokens", label: "Output tokens per turn", fallback: "unlimited", min: 1, max: 10_000_000 },
   { key: "streamIdleTimeoutSeconds", label: "Stream idle timeout (seconds)", fallback: "300", min: 1, max: 3600 },
-  { key: "maxTurnDurationSeconds", label: "Turn duration (seconds)", fallback: "600", min: 1, max: 7200 },
+  { key: "maxTurnDurationSeconds", label: "Turn duration (seconds)", fallback: "unlimited", min: 1, max: 7200 },
   { key: "maxIdenticalToolCalls", label: "Identical tool rounds", fallback: "4", min: 2, max: 100 },
 ] as const;
 

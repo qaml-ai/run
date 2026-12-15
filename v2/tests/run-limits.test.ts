@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createAssistantMessageEventStream, normalizeContext, type Api, type Message, type Model, type ToolCall } from "@earendil-works/pi-ai";
-import { extractRunLimitsOverride, normalizeRunLimitsConfig, parseAccountSettingsPatch, resolveRunLimits } from "../worker/src/lib/run-limits.ts";
+import { createAssistantMessageEventStream, normalizeContext, type Api, type Message, type Model, type ProviderStreams, type ToolCall } from "@earendil-works/pi-ai";
+import * as azure from "@earendil-works/pi-ai/api/azure-openai-responses";
+import { extractRunLimitsOverride, normalizeRunLimitsConfig, parseAccountSettingsPatch, resolveRunLimits, type RunLimitsConfig } from "../worker/src/lib/run-limits.ts";
 import { classifyStreamGuardError, guardMessage, RunawayOutputGuard } from "../worker/src/pi/runaway-guard.ts";
 import { applyEstimatedStreamUsage, estimateContextInputTokens, wrapStreamsWithOverrides } from "../worker/src/pi/models.ts";
 import { detectToolCallLoop } from "../worker/src/pi/tool-loop-guard.ts";
@@ -18,6 +19,7 @@ test("run defaults inherit by field and explicit null disables a higher default"
   assert.equal(limits.maxOutputTokens, null);
   assert.equal(limits.maxTurnOutputTokens, 500);
   assert.equal(limits.streamIdleTimeoutSeconds, 300);
+  assert.equal(limits.maxTurnDurationSeconds, null);
   assert.equal(resolveRunLimits({}).maxOutputTokens, null);
   assert.deepEqual(extractRunLimitsOverride({ spendLimitUsd: 0 }), { maxCostUsd: 0 });
   assert.throws(() => normalizeRunLimitsConfig({ maxCostUsd: 0 }), { code: "invalid_spend_limit" });
@@ -339,10 +341,10 @@ test("estimated output preserves reported input and only reprices direct provide
   }
 });
 
-test("raw provider pings keep an otherwise silent stream alive until activity stops", async t => {
-  t.mock.timers.enable({ apis: ["setTimeout"] });
+async function silentStream(run: RunLimitsConfig = {}) {
   const started = Promise.withResolvers<void>();
   const model = { id: "default", provider: "mock", api: "openai-responses", input: ["text"], maxTokens: 8192 } as Model<Api>;
+  const provider = createAssistantMessageEventStream();
   let ping!: () => unknown;
   let signal!: AbortSignal;
   const streams = wrapStreamsWithOverrides({
@@ -351,16 +353,22 @@ test("raw provider pings keep an otherwise silent stream alive until activity st
       signal = opts!.signal!;
       ping = () => opts!.onProviderStreamEvent!({ type: "ping" }, model);
       started.resolve();
-      return createAssistantMessageEventStream();
+      return provider;
     },
   }, () => ({}), {
     tenantId: "test", mediaBucket: undefined as never,
     getRunStreamLimits: () => ({
-      ...resolveRunLimits({}), streamIdleTimeoutSeconds: 1, spendLimitUsd: null, priorRunSpendUsd: 0, priorRunOutputTokens: 0,
+      ...resolveRunLimits({ run }), spendLimitUsd: null, priorRunSpendUsd: 0, priorRunOutputTokens: 0,
     }),
   });
   const stream = streams.streamSimple(model, normalizeContext({ messages: [] }));
   await started.promise;
+  return { stream, provider, signal, ping };
+}
+
+test("raw provider pings keep an otherwise silent stream alive until activity stops", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { stream, signal, ping } = await silentStream({ streamIdleTimeoutSeconds: 1 });
   for (let i = 0; i < 5; i++) {
     t.mock.timers.tick(500);
     await ping();
@@ -369,4 +377,123 @@ test("raw provider pings keep an otherwise silent stream alive until activity st
   t.mock.timers.tick(1000);
   assert.equal(signal.aborted, true);
   assert.match((await stream.result()).errorMessage!, /^model_stream_stalled:/);
+});
+
+test("Azure summary and argument deltas keep a default turn alive past 600s", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const model: Model<Api> = {
+    provider: "azure", api: "azure-openai-responses", id: "gpt-6-luna", name: "Luna",
+    baseUrl: "https://fixture.invalid/v1", input: ["text"], reasoning: true, contextWindow: 1050000,
+    maxTokens: 128000, cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 },
+  };
+  const streams = wrapStreamsWithOverrides(azure as unknown as ProviderStreams, () => ({
+    apiKey: "fixture", baseUrl: model.baseUrl,
+  }), {
+    tenantId: "test", mediaBucket: undefined as never,
+    getRunStreamLimits: () => ({
+      ...resolveRunLimits({}), spendLimitUsd: null, priorRunSpendUsd: 0, priorRunOutputTokens: 0,
+    }),
+  });
+  const reasoning = { type: "reasoning", id: "rs_1", summary: [] };
+  const tool = { type: "function_call", id: "fc_1", call_id: "call_1", name: "delegate", arguments: "" };
+  const frames = [
+    { type: "response.output_item.added", item: reasoning },
+    { type: "response.reasoning_summary_part.added", part: { type: "summary_text", text: "" } },
+    ...["Check ", "the ", "latest scan"].map(delta => ({ type: "response.reasoning_summary_text.delta", delta })),
+    { type: "response.output_item.done", item: reasoning },
+    { type: "response.output_item.added", item: tool },
+    ...['{"prompt":"', "Audit ", 'this scan"}'].map(delta => ({ type: "response.function_call_arguments.delta", delta })),
+    { type: "response.output_item.done", item: { ...tool, arguments: '{"prompt":"Audit this scan"}' } },
+    { type: "response.completed", response: { status: "completed", usage: { input_tokens: 5, output_tokens: 20 } } },
+  ];
+  let elapsed = 0;
+  const stream = streams.streamSimple(model, normalizeContext({ messages: [] }), {
+    reasoning: "low", maxRetries: 0,
+    fetch: async () => new Response(frames.map(f => `event: ${f.type}\ndata: ${JSON.stringify(f)}\n\n`).join(""),
+      { headers: { "content-type": "text/event-stream" } }),
+    onProviderStreamEvent(event) {
+      if ((event as { type: string }).type.endsWith(".delta")) {
+        t.mock.timers.tick(220_000);
+        elapsed += 220;
+      }
+    },
+  });
+  const deltas = [];
+  for await (const event of stream) if ("delta" in event) deltas.push(event.type);
+  const result = await stream.result();
+  assert.equal(result.stopReason, "toolUse", result.errorMessage);
+  assert.equal(elapsed, 1320);
+  assert.deepEqual(deltas, [...Array(3).fill("thinking_delta"), ...Array(3).fill("toolcall_delta")]);
+  assert.deepEqual((result.content.at(-1) as ToolCall).arguments, { prompt: "Audit this scan" });
+});
+
+test("default idle stops silence at 300s and keepalives alone cannot buy more than 600s", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const silent = await silentStream();
+  t.mock.timers.tick(300_000);
+  assert.match((await silent.stream.result()).errorMessage!, /without activity for 300s/);
+  const live = await silentStream();
+  for (let i = 0; i < 2; i++) {
+    t.mock.timers.tick(240_000);
+    await live.ping();
+    assert.equal(live.signal.aborted, false);
+  }
+  t.mock.timers.tick(120_000);
+  assert.match((await live.stream.result()).errorMessage!, /without output for 600s/);
+});
+
+test("an explicit 600s duration still cuts progressing output and retains the partial", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { stream, signal, provider } = await silentStream({ maxTurnDurationSeconds: 600 });
+  const it = stream[Symbol.asyncIterator]();
+  for (const [delta, text] of [["one", "one"], [" two", "one two"]] as const) {
+    t.mock.timers.tick(240_000);
+    provider.push({ type: "text_delta", contentIndex: 0, delta, partial: { content: [{ type: "text", text }] } as never });
+    assert.equal((await it.next()).value.type, "text_delta");
+  }
+  t.mock.timers.tick(120_000);
+  assert.equal(signal.aborted, true);
+  const result = await stream.result();
+  assert.match(result.errorMessage!, /Single model turn exceeded 600s/);
+  assert.deepEqual(result.content, [{ type: "text", text: "one two" }]);
+});
+
+test("only nonempty text extends the output window through keepalives", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { stream, provider, signal, ping } = await silentStream();
+  const it = stream[Symbol.asyncIterator]();
+  for (const delta of ["text", ""]) {
+    t.mock.timers.tick(240_000);
+    provider.push({ type: "text_delta", contentIndex: 0, delta, partial: {} as never });
+    assert.equal((await it.next()).value.type, "text_delta");
+  }
+  t.mock.timers.tick(240_000);
+  await ping();
+  t.mock.timers.tick(119_999);
+  assert.equal(signal.aborted, false);
+  t.mock.timers.tick(1);
+  assert.match((await stream.result()).errorMessage!, /without output for 600s/);
+});
+
+test("repetition and the model ceiling still cut a progressing stream past 600s", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const [type, delta, detail] of [
+    ["thinking_delta", "oops".repeat(768), /repeated output/],
+    ["toolcall_delta", JSON.stringify(Array.from({ length: 8000 }, (_, i) => i)), /8192 token cap/],
+  ] as const) {
+    const { stream, provider, signal } = await silentStream();
+    const it = stream[Symbol.asyncIterator]();
+    for (const prefix of ["abc", "def", "ghi"]) {
+      t.mock.timers.tick(220_000);
+      provider.push({ type, contentIndex: 0, delta: prefix, partial: {} as never });
+      assert.equal((await it.next()).value.type, type);
+    }
+    provider.push({ type, contentIndex: 0, delta, partial: {} as never });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(signal.aborted, true);
+    t.mock.timers.tick(0);
+    const result = await stream.result();
+    assert.match(result.errorMessage!, /^runaway_output:/);
+    assert.match(result.errorMessage!, detail);
+  }
 });

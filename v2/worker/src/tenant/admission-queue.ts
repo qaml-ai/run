@@ -50,7 +50,7 @@ export const DEFAULT_MAX_ADMISSION_QUEUE_DEPTH = 2_000;
 export const DEFAULT_MAX_ADMISSION_QUEUE_AGE_MS = 60 * 60_000;
 
 /** Default concurrency slot lease TTL when claiming a queued run (matches acquireSlotSync). */
-const ADMISSION_SLOT_TTL_MS = 600_000;
+export const ADMISSION_SLOT_TTL_MS = 600_000;
 /** Retry a claimed `'dispatching'` row if its AgentDO ACK did not land within this window (e.g. isolate crash). */
 export const ADMISSION_QUEUE_DISPATCH_RETRY_MS = 5_000;
 /** After this many failed dispatch attempts, release the slot and fail/drop the row so the queue never stalls. */

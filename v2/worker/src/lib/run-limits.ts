@@ -22,7 +22,7 @@ export const PLATFORM_DEFAULT_RUN_LIMITS: ResolvedRunLimits = {
   maxOutputTokens: null,
   maxTurnOutputTokens: null,
   streamIdleTimeoutSeconds: 300,
-  maxTurnDurationSeconds: 600,
+  maxTurnDurationSeconds: null,
   maxIdenticalToolCalls: 4,
 };
 
