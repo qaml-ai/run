@@ -59,25 +59,66 @@ function call(args: ToolCall["arguments"], stopReason: "toolUse" | "aborted" | "
   };
 }
 
+function result(toolCallId: string, text = "ok", isError = false, timestamp = 1): Message {
+  return { role: "toolResult", toolCallId, toolName: "read", content: [{ type: "text", text }], isError, timestamp };
+}
+
 test("tool rounds ignore key order and internal markers but stop at a new user prompt", () => {
-  const a = call({ path: "a", options: { y: 1, x: 2 } });
-  const same = call({ options: { x: 2, y: 1 }, path: "a" });
-  const b = call({ path: "b" });
+  const a = [call({ path: "a", options: { y: 1, x: 2 } }), result("read")];
+  const same = [call({ options: { x: 2, y: 1 }, path: "a" }), result("read")];
   const user = (content: string): Message => ({ role: "user", content, timestamp: 0 });
-  assert.equal(detectToolCallLoop([a, user("[output limit] continue"), same], 2)?.kind, "identical");
-  assert.equal(detectToolCallLoop([a, user("again"), same], 2), null);
-  const rounds = [a, user("[structured output] retry"), same, user("[outcome grader] retry"), a, same];
-  assert.equal(detectToolCallLoop(rounds.slice(0, -1), 4), null);
-  for (const tail of [rounds, [...rounds, a]]) {
-    const match = detectToolCallLoop(tail, 4);
+  assert.equal(detectToolCallLoop([...a, user("[output limit] continue"), ...same], 2)?.kind, "identical");
+  assert.equal(detectToolCallLoop([...a, user("again"), ...same], 2), null);
+  const rounds = [...a, user("[structured output] retry"), ...same, user("[outcome grader] retry"), ...a];
+  assert.equal(detectToolCallLoop(rounds, 4), null);
+  for (const [count, tail] of [[4, same], [5, [...same, ...a]]] as const) {
+    const match = detectToolCallLoop([...rounds, ...tail], 4);
     assert.ok(match?.kind === "identical");
-    assert.equal(match.count, tail.length - 2);
+    assert.equal(match.count, count);
   }
-  assert.equal(detectToolCallLoop([a, b, a, b], 4), null);
-  const cycle = detectToolCallLoop([a, b, a, b, same, b], 4);
+  assert.equal(detectToolCallLoop([...a, ...a, ...a, ...a], null), null);
+});
+
+test("identical polls count only consecutive unchanged results, regardless of call ID and timestamp", () => {
+  const polls = (...progress: number[]) => progress.flatMap((percent, i) => [
+    call({ path: "scan" }, "toolUse", String(i)), result(String(i), percent + "%", false, i),
+  ]);
+  assert.equal(detectToolCallLoop(polls(6, 9, 11, 15, 18, 24), 4), null);
+  assert.equal(detectToolCallLoop(polls(6, 9, 6, 9, 6, 9), 4), null);
+  assert.equal(detectToolCallLoop(polls(6, 9, 9, 9), 4), null);
+  const match = detectToolCallLoop(polls(6, 9, 9, 9, 9), 4);
+  assert.ok(match?.kind === "identical");
+  assert.equal(match.count, 4);
+});
+
+test("alternating calls must repeat each side's result for three cycles", () => {
+  const a = [call({ path: "a" }), result("read", "one")];
+  const b = [call({ path: "b" }), result("read", "two")];
+  const rounds = [...a, ...b, ...a, ...b, ...a];
+  assert.equal(detectToolCallLoop(rounds, 4), null);
+  assert.equal(detectToolCallLoop([...rounds, call({ path: "b" }), result("read", "three")], 4), null);
+  const cycle = detectToolCallLoop([...rounds, ...b], 4);
   assert.ok(cycle?.kind === "alternating");
   assert.equal(cycle.cycles, 3);
-  assert.equal(detectToolCallLoop([a, a, a, a], null), null);
+});
+
+test("repeated errors must match both output and error state", () => {
+  const read = call({ path: "a" });
+  const pair = [read, result("read", "busy", true), read];
+  assert.equal(detectToolCallLoop([...pair, result("read", "busy")], 2), null);
+  assert.equal(detectToolCallLoop([...pair, result("read", "offline", true)], 2), null);
+  assert.equal(detectToolCallLoop([...pair, result("read", "busy", true)], 2)?.kind, "identical");
+});
+
+test("parallel results match by call ID even when they finish out of order", () => {
+  const pair = call({ path: "a" });
+  assert.ok(pair.role === "assistant");
+  pair.content.push({ type: "toolCall", name: "read", id: "second", arguments: { path: "b" } });
+  const prefix = "x".repeat(8192);
+  const rounds = [pair, result("read"), result("second", prefix + "1"), pair, result("second", prefix + "1")];
+  assert.equal(detectToolCallLoop(rounds, 2), null);
+  assert.equal(detectToolCallLoop([...rounds, result("read")], 2)?.kind, "identical");
+  assert.equal(detectToolCallLoop([...rounds.slice(0, -1), result("second", prefix + "2"), result("read")], 2), null);
 });
 
 test("flat limits override validated nested fields, including explicit opt-outs", () => {
@@ -261,14 +302,11 @@ test("turn, run, catalog and spend trips preserve their distinct non-retryable e
 
 test("interrupted tool calls only count with a matching execution result", () => {
   for (const stopReason of ["error", "aborted"] as const) {
-    const first = call({ path: "a" });
+    const first = [call({ path: "a" }), result("read")];
     const partial = call({ path: "a" }, stopReason, "partial");
-    const result = (toolCallId: string): Message => ({
-      role: "toolResult", toolCallId, toolName: "read", content: [], isError: false, timestamp: 1,
-    });
-    assert.equal(detectToolCallLoop([first, partial], 2), null);
-    assert.equal(detectToolCallLoop([first, partial, result("other")], 2), null);
-    assert.equal(detectToolCallLoop([first, partial, result("partial")], 2)?.kind, "identical");
+    assert.equal(detectToolCallLoop([...first, partial], 2), null);
+    assert.equal(detectToolCallLoop([...first, partial, result("other")], 2), null);
+    assert.equal(detectToolCallLoop([...first, partial, result("partial")], 2)?.kind, "identical");
   }
 });
 

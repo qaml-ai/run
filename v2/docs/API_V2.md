@@ -1212,7 +1212,8 @@ with `model_error` and is never executed. Stateless runs fail on the first empty
   limits. Agent streams emit `runaway.retry` with `runId`, `attempt` (2 or 3), `channel` (`toolcall`, `text`
   or `thinking`), `reason` and `replaceFrom`. Truncate accumulated text to `replaceFrom` UTF-16 code units
   before appending new deltas. Only the accepted response can invoke tools. Repeated identical or
-  alternating tool rounds stop with `tool_loop_detected`. Usage includes interrupted attempts. Direct
+  alternating tool rounds stop with `tool_loop_detected` only when each repeated call matches the
+  tool name, arguments, output and error state. Usage includes interrupted attempts. Direct
   model costs based on missing token counts carry `costSource: "estimate"`. Platform OpenRouter costs
   use OpenRouter receipts.
 
