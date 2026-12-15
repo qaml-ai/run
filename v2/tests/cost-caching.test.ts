@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
 import { CamelRun } from "../sdk/src/index.ts";
 import { calculateAgentTimeCostUsd } from "../worker/src/pi/models.ts";
+import { createMcpClient } from "./helpers/mcp-client.ts";
 
 test("cost accounting discounts cacheReadTokens, sends prompt_cache_key, and tightens autoCompactThreshold", async (t) => {
   const recordedRequests: Array<{ path: string; body: Record<string, unknown> }> = [];
@@ -70,6 +71,7 @@ test("cost accounting discounts cacheReadTokens, sends prompt_cache_key, and tig
                   input_tokens: 100_000,
                   output_tokens: 500,
                   input_tokens_details: { cached_tokens: 90_000 },
+                  output_tokens_details: { reasoning_tokens: 60 },
                 },
               },
             },
@@ -107,6 +109,7 @@ test("cost accounting discounts cacheReadTokens, sends prompt_cache_key, and tig
                   input_tokens: 100_000,
                   output_tokens: 500,
                   input_tokens_details: { cached_tokens: 90_000 },
+                  output_tokens_details: { reasoning_tokens: 300 },
                 },
               },
             },
@@ -117,8 +120,9 @@ test("cost accounting discounts cacheReadTokens, sends prompt_cache_key, and tig
 
     if (pathname === "/v1/chat/completions") {
       res.writeHead(200, { "content-type": "text/event-stream" });
-      res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "hi" }, finish_reason: "stop" }] })}\n\n`);
+      res.write(`data: ${JSON.stringify({ id: "gen-byok", choices: [{ index: 0, delta: { content: "hi" }, finish_reason: "stop" }] })}\n\n`);
       res.write(`data: ${JSON.stringify({
+        id: "gen-byok",
         choices: [],
         usage: {
           prompt_tokens: 50_000,
@@ -360,7 +364,7 @@ test("cost accounting discounts cacheReadTokens, sends prompt_cache_key, and tig
     assert.equal(lastAzure.body.prompt_cache_key, "a".repeat(64));
   });
 
-  await t.test("turn-loop & agent-do pass prompt_cache_key, discount costUsd for spendLimitUsd, and record cacheRead", async () => {
+  await t.test("turn-loop & agent-do pass prompt_cache_key, discount costUsd for spendLimitUsd, and record cacheRead", async (t) => {
     const owner = await CamelRun.createTenant({
       baseUrl: origin,
       fetch: fetcher,
@@ -391,7 +395,7 @@ test("cost accounting discounts cacheReadTokens, sends prompt_cache_key, and tig
     // With cache discount each step costs 10k*$2/1M + 90k*$0.10/1M + 500*$10/1M = 0.02 + 0.009 + 0.005 = $0.034.
     // Total for 2 steps = $0.068 <= $0.10, so the run completes!
     const beforeReqs = recordedRequests.length;
-    const run = await agent.run("Call echo and summarize", { actor: "user-1", spendLimitUsd: 0.1 });
+    const run = await agent.run("Call echo and summarize", { actor: "user-1", spendLimitUsd: 0.1, idempotencyKey: "cached" });
     assert.equal(run.status, "completed", JSON.stringify(run.error));
     assert.equal(run.text, "Done after tool");
     assert.equal(run.usage.inputTokens, 200_000);
@@ -401,6 +405,66 @@ test("cost accounting discounts cacheReadTokens, sends prompt_cache_key, and tig
     const agentCostUsd = calculateAgentTimeCostUsd(run.usage.agentMs ?? 0);
     assert.ok((run.usage.agentMs ?? 0) > 0);
     assert.equal(run.usage.costUsd, Number((0.068 + agentCostUsd).toFixed(8)));
+
+    await t.test("per-response usage is opt-in, reconciles, and agrees across REST and hosted MCP", async () => {
+      const key = "cached-sol-agent";
+      const plain = await agent.getRun(run.id);
+      assert.equal("responses" in plain || "totals" in plain, false);
+      const { responses, totals, ...record } = await agent.getRun(run.id, { include: "responses" });
+      assert.deepEqual(record, plain);
+      assert.ok(responses && totals);
+      assert.equal(responses.length, 2);
+      for (const [index, row] of responses.entries()) {
+        assert.equal(row.index, index);
+        assert.equal(row.kind, "response");
+        assert.equal(row.provider, "azure");
+        assert.equal(row.model, "gpt-6.2-sol");
+        assert.equal(row.byok, false);
+        assert.equal(row.inputTokens, 100_000);
+        assert.equal(row.cachedInputTokens, 90_000);
+        assert.equal(row.cacheWriteTokens, 0);
+        assert.equal(row.uncachedInputTokens, 10_000);
+        assert.equal(row.outputTokens, 500);
+        assert.equal(row.reasoningTokens, [300, 60][index]);
+        assert.equal(row.costUsd, 0.034);
+      }
+      const [first, second] = responses;
+      for (const field of ["inputTokens", "cachedInputTokens", "cacheWriteTokens", "uncachedInputTokens", "outputTokens", "reasoningTokens"] as const) {
+        assert.equal(totals[field], first[field] + second[field], field);
+      }
+      assert.equal(totals.inputTokens, run.usage.inputTokens);
+      assert.equal(totals.cachedInputTokens, run.usage.cacheReadTokens);
+      assert.equal(totals.outputTokens, run.usage.outputTokens);
+      assert.equal(totals.modelTokensCostUsd, first.costUsd + second.costUsd);
+      assert.equal(totals.agentTimeUsd, agentCostUsd);
+      assert.equal(Number((totals.modelTokensCostUsd + totals.vmUsd + totals.agentTimeUsd + totals.toolCostUsd).toFixed(8)), run.usage.costUsd);
+      assert.equal(totals.costUsd, run.usage.costUsd);
+      assert.equal(totals.reconciles, true);
+      const page = await agent.getRunByKey("cached", { include: "responses", responseOffset: 1 });
+      assert.deepEqual(page.responses, [second]);
+      assert.deepEqual(page.totals, totals);
+
+      const mcp = createMcpClient({
+        defaultBearer: owner.apiKey,
+        send: init => fetcher(`${origin}/mcp`, { method: "POST", ...init }),
+      });
+      const lookup = { agent: key, runId: run.id, include: "responses" };
+      const got = await mcp.call("get_run", lookup);
+      const polled = await mcp.call("task_status", { taskId: `run:${key}:${run.id}`, include: "responses" });
+      for (const result of [got, polled]) {
+        assert.equal(result.isError, false, result.text);
+        assert.deepEqual(result.json.responses, responses);
+        assert.deepEqual(result.json.totals, totals);
+      }
+      const other = await CamelRun.createTenant({ baseUrl: origin, fetch: fetcher, adminKey, name: "other-owner" });
+      const denied = await fetcher(`${origin}/v2/agents/${key}/runs/${run.id}?include=responses`, {
+        headers: { authorization: `Bearer ${other.apiKey}` },
+      });
+      assert.equal(denied.status, 404);
+      const foreign = await mcp.call("get_run", lookup, other.apiKey);
+      assert.equal(foreign.isError, true);
+      assert.match(foreign.text, /agent_not_found/);
+    });
 
     const azureCalls = recordedRequests.slice(beforeReqs).filter((r) => r.path === "/openai/v1/responses");
     assert.equal(azureCalls.length, 2);
@@ -435,5 +499,26 @@ test("cost accounting discounts cacheReadTokens, sends prompt_cache_key, and tig
       assert.equal(data.cacheRead, 90_000);
       assert.deepEqual(data.cost, { usd: 0.034, source: "catalog" });
     }
+  });
+
+  await t.test("OpenRouter BYOK responses without a receipt use the same informational estimate as the run", async () => {
+    const { apiKey } = await CamelRun.createTenant({ baseUrl: origin, fetch: fetcher, adminKey, name: "byok", initialCreditsUsd: 5 });
+    const camel = new CamelRun({ baseUrl: origin, fetch: fetcher, apiKey });
+    t.after(() => camel.close());
+    await camel.providers.set("openrouter", { apiKey: "fixture-key", baseUrl: `${mockUrl}/v1` });
+    const agent = await camel.agents.upsert("byok-test", { model: "openrouter/openai/gpt-4o-mini", builtins: [] });
+    const run = await agent.run("hello");
+    assert.equal(run.status, "completed", JSON.stringify(run.error));
+    const { responses, totals } = await agent.getRun(run.id, { include: "responses" });
+    assert.ok(responses && totals);
+    assert.equal(responses.length, 1);
+    assert.equal(responses[0].byok, true);
+    assert.equal(responses[0].responseId, "gen-byok");
+    assert.equal(responses[0].costSource, "estimate");
+    assert.equal(responses[0].costUsd, 0.00462); // 10k uncached, 40k cached, 200 output
+    assert.equal(totals.modelTokensCostUsd, responses[0].costUsd);
+    assert.equal(Number((responses[0].costUsd + calculateAgentTimeCostUsd(run.usage.agentMs ?? 0)).toFixed(8)), run.usage.costUsd);
+    assert.equal(totals.costUsd, run.usage.costUsd);
+    assert.equal(totals.reconciles, true);
   });
 });

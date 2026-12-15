@@ -2,7 +2,8 @@
  * Hosted MCP agent and definition configuration schemas, sanitization, thin adapters over core
  * normalization/lifecycle helpers, and UTF-8 byte-bounded `list_agents` / `definition_agents`.
  */
-import { z } from "zod";
+import * as z from "zod";
+import { pickDefined } from "./lib/pick-defined.ts";
 import type { AgentDO } from "./agent-do.ts";
 import { startAgentDeletion } from "./agent-deletion.ts";
 import type { RunCredentials } from "./agent-run-start.ts";
@@ -22,6 +23,7 @@ import {
   withoutGitHubRepos,
 } from "./agent/config-upsert.ts";
 import { getAgentStub } from "./agent/shared.ts";
+import { normalizeRunLimitsConfig } from "./lib/run-limits.ts";
 import { readAgentView } from "./agent/view.ts";
 import { assertTenantScope } from "./auth.ts";
 import { browserConfigSchema } from "./browser.ts";
@@ -86,20 +88,20 @@ export const sharedAgentConfigFields = {
   builtins: z.array(z.string()).optional(),
   builtinTools: z.array(z.string()).nullable().optional().describe("Allowlist incl. camelrun.decide and camelrun.extract. Null clears."),
   skills: z.array(z.string()).optional(),
-  tools: z.array(z.unknown()).optional().describe("Custom tools"),
+  tools: z.array(z.unknown()).optional(),
   mcpServers: z.array(z.unknown()).optional(),
-  approvalRequired: z.array(z.string()).optional().describe("Approval tools"),
+  approvalRequired: z.array(z.string()).optional(),
   toolIdentity: z.unknown().optional(),
   queue: z.unknown().optional(),
   dreaming: z.unknown().optional(),
   compactThresholdTokens: z.number().min(1).optional(),
   compactOnIdle: z.unknown().optional(),
-  history: z.unknown().optional().describe("History tools"),
+  history: z.unknown().optional(),
   browser: browserConfigSchema.optional(),
-  search: z.unknown().optional().describe("Web search"),
+  search: z.unknown().optional(),
   webProviders: z.unknown().optional().describe("enabled, order (context/firecrawl)"),
   webTools: z.unknown().optional().describe("Web domain policy"),
-  workspace: z.unknown().optional().describe("Workspace access"),
+  workspace: z.unknown().optional(),
   sandbox: codingAgentFieldsSchema.sandbox,
   network: codingAgentFieldsSchema.network,
   memoryStores: z.unknown().optional(),
@@ -109,6 +111,7 @@ export const sharedAgentConfigFields = {
   workflowRoster: z.unknown().optional(),
   verify: z.unknown().optional(),
   credentials: z.unknown().optional().describe("Native credentials (API key only)"),
+  runLimits: z.unknown().optional().describe("Run limits; null clears"),
   spendLimitUsd: z.number().min(0).optional(),
   idleTtlSeconds: z.number().min(0).optional()
     .describe("Accepted for compatibility; has no effect. Idle agents are never expired"),
@@ -133,6 +136,7 @@ export const agentUpsertFields = {
 };
 
 export const startAgentFields = {
+  actor: z.string().min(1).max(200).optional().describe("End-user actor ID (tenant API keys only)"),
   key: z.string().min(1).max(80).describe("Agent key"),
   message: z.string().min(1).describe("First prompt"),
   definition: z.string().optional().describe("Definition slug"),
@@ -208,15 +212,10 @@ function parseRuntime<T>(schema: z.ZodType<T>, value: unknown, field: string): T
   return parsed.data;
 }
 
-function pickDefinedValues<T extends Record<string, unknown>>(obj: T): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(obj)) if (v !== undefined) out[k] = v;
-  return out;
-}
-
 /** Validates and sanitizes MCP config inputs before core normalization / persistence. */
 export function sanitizeMcpConfigInput(raw: Record<string, unknown>): AgentUpsertInput {
-  const cleaned = pickDefinedValues(raw) as Record<string, unknown>;
+  const cleaned = pickDefined(raw) as Record<string, unknown>;
+  if (cleaned.runLimits !== undefined) cleaned.runLimits = normalizeRunLimitsConfig(cleaned.runLimits);
   if (cleaned.builtins !== undefined) {
     cleaned.builtins = parseRuntime(z.array(z.enum(BUILTIN_SUITES)), cleaned.builtins, "builtins");
   }
@@ -397,6 +396,7 @@ export async function upsertMcpAgent(
   const candidateSealedToken = await sealSecret(minted.token, vaultKeys(env));
 
   const prepareParams = {
+    origin: "mcp" as const,
     credKind: "tenant" as const,
     tokenHash: runCreds.kind === "tenant" ? runCreds.tokenHash : undefined,
     key: trimmedKey,

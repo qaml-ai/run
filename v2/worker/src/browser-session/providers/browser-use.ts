@@ -25,7 +25,7 @@ const lost = () => apiError("browser_session_lost", "browser_session_lost: Brows
 const unavailable = () => apiError("browser_session_unavailable", "browser_session_unavailable: Browser Use did not return a valid response");
 
 /** Never propagate transport errors or upstream bodies. Either may include signed URLs or authentication headers. */
-export function browserUseClient(apiKey: string, transport?: Transport) {
+export function browserUseClient(apiKey: string, transport?: Transport, onLimitRefusal?: () => void) {
   async function request<T = BrowserUseSession>(method: "GET" | "PATCH" | "POST", id?: string, body?: object, query = ""): Promise<T | null> {
     try {
       const res = await fetchChecked(id ? BROWSERS + "/" + encodeURIComponent(id) : BROWSERS + query, {
@@ -58,7 +58,9 @@ export function browserUseClient(apiKey: string, transport?: Transport) {
             if (method === "GET") throw lost();
             throw apiError("invalid_request", "invalid_request: Browser Use profile not found");
           case 422: throw apiError("invalid_request", "invalid_request: Browser Use rejected the browser settings");
-          case 429: throw apiError("browser_session_limit", "browser_session_limit: Browser Use concurrency limit reached");
+          case 429:
+            try { onLimitRefusal?.(); } catch { /* best effort */ }
+            throw apiError("browser_session_limit", "browser_session_limit: Browser Use concurrency limit reached");
         }
       }
       throw unavailable();
@@ -127,6 +129,7 @@ export async function browserUseDriver(
   lookup: (scope: string | null) => Promise<{ apiKey: string } | null>,
   previous?: ProviderState,
   test: { transport?: Transport; openSocket?: CdpSocketOpener } = {},
+  onLimitRefusal?: () => void,
 ): Promise<SessionDriver> {
   const keyScope = previous ? previous.keyScope : scope;
   let record;
@@ -146,7 +149,7 @@ export async function browserUseDriver(
   if (!previous && billing === "platform" && options.profileId) {
     throw apiError("invalid_request", "Browser Use profileId requires your own Browser Use key. Use profile for agent-local storage.");
   }
-  const client = browserUseClient(apiKey, test.transport);
+  const client = browserUseClient(apiKey, test.transport, onLimitRefusal);
   const state = previous ?? {
     billing, keyScope,
     expiresAt: Date.now() + (options.timeoutMinutes ?? 60) * 60_000,

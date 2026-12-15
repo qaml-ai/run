@@ -108,7 +108,7 @@ const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const ns = (kind: string) => `oai.${kind}`;
 const docGet = (ctx: Ctx, kind: string, id: string) => ctx.tenant.compatGet(ns(kind), id);
 const docPut = (
-  ctx: Ctx,
+  ctx: Pick<Ctx, "tenant">,
   kind: string,
   id: string,
   doc: Record<string, unknown>,
@@ -169,6 +169,9 @@ export interface SessionDoc extends Json {
   metadata: Record<string, string>;
   spend_limit: number | null;
   review: string;
+  access_programs?: { cyber: "standard" };
+  expires_after?: { anchor: "last_active_at"; minutes: number } | null;
+  expired?: boolean;
   prompt_cache_options: Json | null;
   camel: { agentId: string; key: string };
   last_active_at: number;
@@ -535,7 +538,7 @@ async function environmentSessions(ctx: Ctx, envId: string, max = 2, scanOld = t
   const page = await docList(ctx, KIND_ENV_SESSION, { parent: envId, limit: 50, order: "asc" });
   for (const entry of page.docs) {
     const session = (await docGet(ctx, KIND_SESSION, String(entry.session_id))) as SessionDoc | null;
-    if (session && (session.environment as Json).id === envId) out.push(session);
+    if (session && (session.environment as Json).id === envId && !(await expired(ctx, session))) out.push(session);
     if (out.length >= max) return out;
   }
   if (page.docs.length > 0 || !scanOld) return out;
@@ -545,7 +548,7 @@ async function environmentSessions(ctx: Ctx, envId: string, max = 2, scanOld = t
     const scan = await docList(ctx, KIND_SESSION, { after, limit: 250, order: "asc" });
     for (const d of scan.docs) {
       const session = d as SessionDoc;
-      if ((session.environment as Json | undefined)?.id === envId) {
+      if ((session.environment as Json | undefined)?.id === envId && !(await expired(ctx, session))) {
         out.push(session);
         await indexSessionEnvironment(ctx, session).catch(() => {});
       }
@@ -885,15 +888,15 @@ async function environmentBuild(ctx: Ctx, env: EnvironmentResource, opts: { star
 
 async function loadSession(ctx: Ctx, id: string): Promise<SessionDoc> {
   const doc = (await docGet(ctx, KIND_SESSION, id)) as SessionDoc | null;
-  if (!doc) throw notFound("session", id);
+  if (!doc || (await expired(ctx, doc))) throw notFound("session", id);
   return doc;
 }
 
-async function saveSession(ctx: Ctx, doc: SessionDoc): Promise<void> {
+async function saveSession(ctx: Pick<Ctx, "tenant">, doc: SessionDoc): Promise<void> {
   await docPut(ctx, KIND_SESSION, doc.id, doc, { parent: doc.agent_id, createdAt: doc.created_at });
 }
 
-function stubOf(ctx: Ctx, doc: SessionDoc) {
+function stubOf(ctx: Pick<Ctx, "env">, doc: SessionDoc) {
   return getAgentStub(ctx.env, doc.camel.agentId);
 }
 
@@ -915,8 +918,28 @@ function consumedUsd(doc: SessionDoc, runs: RunRecord[]): number {
   return Object.values(costs).reduce((a, b) => a + b, 0);
 }
 
-function busy(state: StreamState): boolean {
+type SessionRuns = Pick<StreamState, "runs" | "activeRunId">;
+
+function busy(state: SessionRuns): boolean {
   return Boolean(state.activeRunId) || state.runs.some((r) => r.status === "running" || r.status === "queued");
+}
+
+// The same clock drives last_active_at and expiration. A long turn starts the idle window when it ends.
+function lastActive(doc: SessionDoc, state: SessionRuns): number {
+  return state.runs.reduce((m, r) => Math.max(m, r.endedAt ?? r.startedAt), doc.last_active_at);
+}
+
+// Check the agent only when the document could have expired. Once observed, expiry is final even if
+// the backing camelRun agent later gets work through the native API.
+async function expired(ctx: Pick<Ctx, "tenant" | "env">, doc: SessionDoc, known?: SessionRuns): Promise<boolean> {
+  if (doc.expired) return true;
+  if (!doc.expires_after) return false;
+  const timeout = doc.expires_after.minutes * 60_000;
+  if (Date.now() - doc.last_active_at < timeout) return false;
+  const state = known ?? await stubOf(ctx, doc).getRunState();
+  if (busy(state) || Date.now() - lastActive(doc, state) < timeout) return false;
+  await saveSession(ctx, { ...doc, expired: true });
+  return true;
 }
 
 export function renderSession(doc: SessionDoc, state: StreamState): Json {
@@ -926,7 +949,6 @@ export function renderSession(doc: SessionDoc, state: StreamState): Json {
   if (actions.length > 0) status = "requires_action";
   else if (busy(state)) status = "in_progress";
   else if (doc.spend_limit !== null && consumed >= doc.spend_limit) status = "budget_reached";
-  const lastRun = state.runs.reduce((m, r) => Math.max(m, r.endedAt ?? r.startedAt), 0);
   return {
     id: doc.id,
     object: "agent.session",
@@ -938,7 +960,9 @@ export function renderSession(doc: SessionDoc, state: StreamState): Json {
     created_at: nowSec(doc.created_at),
     environment: doc.environment,
     error: null,
-    last_active_at: nowSec(Math.max(doc.last_active_at, lastRun)),
+    last_active_at: nowSec(lastActive(doc, state)),
+    expires_after: doc.expires_after ?? null,
+    access_programs: doc.access_programs,
     metadata: doc.metadata,
     required_actions: actions,
     spend_control: { consumed: Number(consumed.toFixed(6)), limit: doc.spend_limit },
@@ -1104,7 +1128,7 @@ async function startTurn(
 }
 
 /** The parameters `POST /agents/sessions/{id}` takes (OpenAI's update reference). */
-const SESSION_UPDATE_PARAMS = new Set(["access_programs", "agent", "metadata", "prompt_cache_options", "review", "spend_control", "vault_ids"]);
+const SESSION_UPDATE_PARAMS = new Set(["access_programs", "agent", "expires_after", "metadata", "prompt_cache_options", "review", "spend_control", "vault_ids"]);
 const SESSION_AGENT_PARAMS = new Set(["model", "reasoning", "service_tier", "tools"]);
 
 /** OpenAI's error for a parameter a request does not take: `unknown_parameter`, naming it. */
@@ -1116,6 +1140,29 @@ function rejectUnknownParams(body: Json, allowed: ReadonlySet<string>, prefix = 
 
 function parseEnvironmentAndAgent(body: Json) {
   if (body.review !== undefined && body.review !== "none") throw unsupported("review 'auto_review'", "review");
+}
+
+function sessionExpiration(raw: unknown): SessionDoc["expires_after"] {
+  if (raw == null) return null;
+  const { anchor, minutes } = raw as Json;
+  if (anchor !== "last_active_at") throw invalid("`expires_after.anchor` must be last_active_at.", "expires_after.anchor");
+  if (typeof minutes !== "number" || !Number.isInteger(minutes) || minutes <= 0) {
+    throw invalid("`expires_after.minutes` must be a positive integer.", "expires_after.minutes");
+  }
+  rejectUnknownParams(raw as Json, new Set(["anchor", "minutes"]), "expires_after.");
+  return { anchor, minutes };
+}
+
+// The normal model path is standard. No elevated access program is available.
+function accessPrograms(raw: unknown, previous?: SessionDoc["access_programs"]): SessionDoc["access_programs"] {
+  if (raw == null) return undefined;
+  if (typeof raw !== "object" || Array.isArray(raw)) throw invalid("`access_programs` must be an object.", "access_programs");
+  rejectUnknownParams(raw as Json, new Set(["cyber"]), "access_programs.");
+  const { cyber } = raw as Json;
+  if (cyber === undefined) return previous;
+  if (cyber === null) return undefined;
+  if (cyber !== "standard") throw unsupported("Access programs (access_programs)", "access_programs");
+  return { cyber };
 }
 
 function spendLimitOf(raw: unknown): number | null {
@@ -1205,6 +1252,8 @@ async function buildSessionDoc(
     metadata: normalizeMetadata(body.metadata),
     spend_limit: spendLimitOf(body.spend_control),
     review: "none",
+    access_programs: accessPrograms(body.access_programs),
+    expires_after: sessionExpiration(body.expires_after),
     prompt_cache_options: (body.prompt_cache_options as Json | null | undefined) ?? null,
     camel: { agentId: "", key: `oai_${id}` },
     last_active_at: now,
@@ -1259,6 +1308,13 @@ function streamDeps(ctx: Ctx, doc: SessionDoc) {
       return { messages: await withImageUrls(ctx, doc, res.messages as unknown as HistoryMessage[]) };
     },
     renderSession: (state: StreamState) => renderSession(doc, state),
+    // A timeout can be set, cleared or extended while the stream is open. Recheck the current document
+    // only when the shortest legal idle timeout (one minute) could have elapsed.
+    expiredSession: async (state: StreamState) => {
+      if (busy(state) || Date.now() - lastActive(doc, state) < 60_000) return null;
+      const current = (await docGet(ctx, KIND_SESSION, doc.id)) as SessionDoc | null;
+      return current && await expired(ctx, current, state) ? renderSession(current, state) : null;
+    },
     settle: (state: StreamState) => settleCosts(ctx, doc, state),
     // The children the session agent delegates to, as subagents with their own turns (only its own `children` table).
     subagents: doc.config.multi_agent.enabled
@@ -1758,11 +1814,15 @@ function automationParent(d: AutomationDoc): string | null {
  */
 async function deliverExistingSession(env: Env, o: AutomationOccurrence, d: AutomationDoc, invocationId: string): Promise<{ status: "completed" | "failed"; session_id: string | null; error: Json | null }> {
   const sessionId = String((d.automation.target as Json).session_id);
-  const doc = (await getTenantStub(env, o.tenantId).compatGet(ns(KIND_SESSION), sessionId)) as SessionDoc | null;
-  if (!doc) return { status: "failed", session_id: sessionId, error: { code: "session_not_found", message: `No session found with id '${sessionId}'.` } };
+  const tenant = getTenantStub(env, o.tenantId);
+  const doc = (await tenant.compatGet(ns(KIND_SESSION), sessionId)) as SessionDoc | null;
+  const missing = { status: "failed" as const, session_id: sessionId, error: { code: "session_not_found", message: `No session found with id '${sessionId}'.` } };
+  if (!doc) return missing;
   const stub = getAgentStub(env, doc.camel.agentId);
-  const runs = (await stub.getRunState()).runs as RunRecord[];
+  const state = await stub.getRunState();
+  const runs = state.runs as RunRecord[];
   if (runs.some((r) => r.idempotencyKey === invocationId)) return { status: "completed", session_id: sessionId, error: null };
+  if (await expired({ tenant, env }, doc, state)) return missing;
   const consumed = consumedUsd(doc, runs);
   if (doc.spend_limit !== null && consumed >= doc.spend_limit) {
     return { status: "failed", session_id: sessionId, error: { code: "session_budget_exceeded", message: `The session has reached its spend limit (${doc.spend_limit}).` } };
@@ -1770,6 +1830,7 @@ async function deliverExistingSession(env: Env, o: AutomationOccurrence, d: Auto
   const format = doc.config.text.format;
   try {
     await stub.startRun({
+      admission: "queue",
       prompt: String((d.automation.target as Json).instructions),
       wait: false,
       whileRunning: "queue",
@@ -1777,7 +1838,7 @@ async function deliverExistingSession(env: Env, o: AutomationOccurrence, d: Auto
       idempotencyKey: invocationId,
       ...(format.type === "json_schema" ? { outputSchema: format.schema as Record<string, unknown> } : {}),
       ...(doc.spend_limit !== null ? { spendLimitUsd: Math.max(0, doc.spend_limit - consumed) } : {}),
-    });
+    }, { origin: "compat" });
   } catch (error) {
     const api = extractApiError(error);
     if (!api || api.status === 429 || api.status >= 500) {
@@ -1892,6 +1953,7 @@ async function replayIdempotentSession(
   startFirstTurn: ((doc: SessionDoc, state: StreamState) => Promise<unknown>) | null,
 ): Promise<Response> {
   let state = await readState(ctx, doc);
+  if (await expired(ctx, doc, state)) throw notFound("session", doc.id);
   if (startFirstTurn && !state.runs.some((r) => r.idempotencyKey === idem)) {
     await startFirstTurn(doc, state);
     await saveSession(ctx, doc);
@@ -2374,7 +2436,8 @@ export function createOpenAICompatApp(internal: InternalFetch, direct: DirectHan
   registerHistoryStoreRoutes(app, h, readBody, async (ctx, sessionId) => {
     const doc = (await docGet(ctx, KIND_SESSION, sessionId)) as SessionDoc | null;
     if (!doc) return null;
-    return renderSession(doc, await readState(ctx, doc));
+    const state = await readState(ctx, doc);
+    return await expired(ctx, doc, state) ? null : renderSession(doc, state);
   });
   // -- Environments --
   app.post("/agents/environments", h(async (ctx, c) => {
@@ -2443,14 +2506,7 @@ export function createOpenAICompatApp(internal: InternalFetch, direct: DirectHan
       if (m?.[1] && first !== undefined) metaFilter[m[1]] = first;
     }
     const filters = Object.entries(metaFilter);
-    if (filters.length === 0) {
-      // Unfiltered: one storage page of exactly `limit`, and its continuation is `has_more`.
-      const page = await docList(ctx, KIND_SESSION, { ...q, parent: agentId });
-      const out: Json[] = [];
-      for (const d of page.docs) out.push(renderSession(d as SessionDoc, await readState(ctx, d as SessionDoc)));
-      return json(listOf(out, page.hasMore));
-    }
-    // Filtered by metadata: scan storage pages of 100 until `limit` matches, then look ahead for one more match before
+    // Filtered by expiration and metadata: scan storage pages until `limit` matches, then look ahead for one more before
     // calling the page final. The scan reads at most 20 storage pages (2,000 sessions) per request; when it stops
     // there with storage left, `has_more` is true (the next page continues after the last session returned).
     const out: Json[] = [];
@@ -2462,12 +2518,14 @@ export function createOpenAICompatApp(internal: InternalFetch, direct: DirectHan
       for (const d of page.docs) {
         const doc = d as SessionDoc;
         after = doc.id;
-        if (filters.some(([k, v]) => doc.metadata[k] !== v)) continue;
+        if (doc.expired || filters.some(([k, v]) => doc.metadata[k] !== v)) continue;
+        const state = await readState(ctx, doc);
+        if (await expired(ctx, doc, state)) continue;
         if (out.length >= q.limit) {
           hasMore = true;
           break scan;
         }
-        out.push(renderSession(doc, await readState(ctx, doc)));
+        out.push(renderSession(doc, state));
       }
       if (!page.hasMore) {
         exhausted = true;
@@ -2487,7 +2545,8 @@ export function createOpenAICompatApp(internal: InternalFetch, direct: DirectHan
     // As OpenAI: a field the update does not take is an unknown parameter (also agent fields fixed for the session,
     // such as `agent.instructions`), never ignored.
     rejectUnknownParams(body, SESSION_UPDATE_PARAMS);
-    if (body.access_programs !== undefined && body.access_programs !== null) throw unsupported("Access programs (access_programs)", "access_programs");
+    if (body.access_programs !== undefined) doc.access_programs = accessPrograms(body.access_programs, doc.access_programs);
+    if (body.expires_after !== undefined) doc.expires_after = sessionExpiration(body.expires_after);
     parseEnvironmentAndAgent(body);
     let pushAgent = false;
     if (body.agent === null) throw invalid("`agent` cannot be null.", "agent");

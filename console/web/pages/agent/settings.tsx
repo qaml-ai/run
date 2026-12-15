@@ -1,3 +1,4 @@
+import { RunLimitFields } from "@/components/run-limits";
 import { WebProviderPicker } from "@/components/web-providers";
 import { useEffect, useState, type Dispatch, type ReactNode, type SetStateAction } from "react";
 import { Check, ChevronRight, Loader2 } from "lucide-react";
@@ -11,7 +12,7 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/component
 import { Input } from "@/components/ui/input";
 import { EmptyCell, RefLink } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
-import { ApiError, useApi, type AgentDetail, type Model } from "@/lib/api";
+import { ApiError, useApi, type AccountSettings, type AgentDetail, type Model } from "@/lib/api";
 import { FOLLOW_DEFAULT, useAccountDefault } from "@/lib/default-model";
 import { formatDate } from "@/lib/format";
 import { providerName } from "@/lib/providers";
@@ -42,6 +43,7 @@ export function AgentSettings({ agent, draft, onDraftChange, onSaved, onClear, o
   const [error, setError] = useState<string>();
   const [saved, setSaved] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  const account = useApi<AccountSettings>("/v2/settings");
   const accountDefault = useAccountDefault();
   // An agent in a model key set calls providers with that set's keys only: its picker shows what the set can run, and
   // the account default isn't offered when the set has no key for it.
@@ -68,8 +70,8 @@ export function AgentSettings({ agent, draft, onDraftChange, onSaved, onClear, o
   const spendLimit = draft.spendLimit ?? amountText(agent.spendLimitUsd);
 
   const { changed, problems } = draftEdits(agent, draft);
-  const dirty = Object.keys(changed).length > 0 || !!problems.model || !!problems.spendLimit;
-  const invalid = !!problems.model || !!problems.spendLimit;
+  const invalid = !!problems.model || !!problems.spendLimit || !!problems.runLimits;
+  const dirty = Object.keys(changed).length > 0 || invalid;
   // The model and spend limit only change between runs; the API refuses while one is active.
   const waiting = agent.lastRun?.status === "input_required";
   // What the run waits on: an approval unless every open input is a question.
@@ -202,6 +204,12 @@ export function AgentSettings({ agent, draft, onDraftChange, onSaved, onClear, o
                 </ul>
               </div>
             )}
+          </Section>
+
+          <Section title="Run limits" description="For this agent’s own runs. Leave a field blank to inherit the account default or type unlimited to disable that limit.">
+            <RunLimitFields saved={agent.runLimits} inherited={account.data?.runLimits} draft={draft.runLimits}
+              errors={problems.runLimits} onChange={runLimits => set({ runLimits })} />
+            {account.error && <p className="mt-2 text-sm text-muted-foreground">Account defaults unavailable. Hints show platform defaults.</p>}
           </Section>
 
           <Card className="gap-0 py-0">
@@ -417,7 +425,7 @@ function connectedExtras(agent: AgentDetail) {
 
 /** Why a save stopped, in plain words, and what did save before it. */
 function failureText(agent: AgentDetail, saved: SettingsField[], error: Error) {
-  const names: Record<SettingsField, string> = { model: "the model", spendLimitUsd: "the helper agent spend limit", instructions: "the instructions", builtins: "the tools", webProviders: "the web providers" };
+  const names: Record<SettingsField, string> = { runLimits: "the run limits", model: "the model", spendLimitUsd: "the helper agent spend limit", instructions: "the instructions", builtins: "the tools", webProviders: "the web providers" };
   const before = saved.length ? `Saved ${saved.map(field => names[field]).join(" and ")}. ` : "";
   const code = error instanceof ApiError ? error.code : undefined;
   const status = error instanceof ApiError ? error.status : undefined;

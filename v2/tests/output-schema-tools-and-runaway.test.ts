@@ -6,8 +6,7 @@
  *    turns and enforce `outputSchema` via a final no-tools `response_format` turn when the yielded
  *    answer does not already match the schema.
  * 2. Runaway-output guard: detects degenerate repeated-output loops and per-turn output token
- *    ceilings mid-stream, aborting the upstream stream early and failing with `runaway_output`
- *    instead of burning ~99k tokens in a single turn.
+ *    ceilings mid-stream. Only repetition gets two fresh attempts before `runaway_output`.
  */
 import { buildLocalContainers, startContainerWorker } from "./helpers/container-worker.ts";
 import assert from "node:assert/strict";
@@ -22,6 +21,7 @@ import type { Api, Model } from "@earendil-works/pi-ai";
 import { CamelRun } from "../sdk/src/index.ts";
 import { createProviderRequestHook } from "../worker/src/pi/models.ts";
 import {
+  detectDegenerateToolCall,
   detectRepetitionLoop,
   maxTurnOutputTokens,
   RunawayOutputGuard,
@@ -216,7 +216,7 @@ describe("unit: provider-agnostic outputSchema withholding & runaway-output guar
     }
   });
 
-  for (const [type, blockSize] of [["text_delta", 3072], ["thinking_delta", 3071], ["toolcall_delta", 32768]] as const) {
+  for (const [type, blockSize] of [["text_delta", 3072], ["thinking_delta", 3071], ["toolcall_delta", 6144]] as const) {
     it(`handles 1 MiB of near-repetitions in ${type} without tripping`, () => {
       const guard = new RunawayOutputGuard();
       const block = "b" + "!".repeat(blockSize - 1);
@@ -242,7 +242,7 @@ describe("unit: provider-agnostic outputSchema withholding & runaway-output guar
     const guard = new RunawayOutputGuard();
     const observe = (contentIndex: number, delta: string) =>
       guard.observe({ type: "toolcall_delta", contentIndex, delta, partial: {} as never });
-    const half = "? 1".repeat(7000);
+    const half = "? 1".repeat(1500);
     assert.equal(observe(0, half), null);
     assert.equal(observe(1, half), null);
     assert.equal(observe(1, "unrelated"), null);
@@ -262,6 +262,7 @@ describe("unit: provider-agnostic outputSchema withholding & runaway-output guar
     };
     for (const [path, content] of Object.entries(fixtures)) {
       assert.ok(content.length > 80_000, path);
+      assert.equal(detectDegenerateToolCall("write", { path, content }), null, path);
       const guard = new RunawayOutputGuard();
       const args = JSON.stringify({ path, content });
       for (let off = 0; off < args.length; off += 113) {
@@ -269,6 +270,39 @@ describe("unit: provider-agnostic outputSchema withholding & runaway-output guar
         assert.equal(guard.observe({ type: "toolcall_delta", contentIndex: 0, delta, partial: {} as never }), null, path);
       }
     }
+  });
+
+  it("blocks repeated shell stages and periodic final arguments even without deltas", () => {
+    const bash = (command: string) => detectDegenerateToolCall("bash", { command })?.kind;
+    const incident = "grep -oE ... /tmp/z; head starter.js; git status --short | head -30 | cut -c1-120 | head"
+      + "|cat".repeat(450) + "; pwd" + " | cat".repeat(120);
+    assert.equal(bash(incident), "repeated_shell_stage");
+    assert.equal(bash("; true".repeat(100)), "repeated_shell_stage");
+    for (const connector of ["|", "&&", "||", ";\n\n"]) {
+      assert.equal(bash("true" + (connector + " true").repeat(64) + "; pwd"), "repeated_shell_stage");
+    }
+    for (const opener of ["cat <<EOF", "echo $((1 << 4))", "echo '<<EOF'"]) {
+      assert.equal(bash(opener + "\nhead" + "|cat".repeat(100)), "repeated_shell_stage");
+    }
+    assert.equal(bash("echo " + "? 1".repeat(2000)), "repetition_loop");
+    const content = "? 1".repeat(12000);
+    assert.equal(detectDegenerateToolCall("write", { content })?.kind, "repetition_loop");
+    assert.equal(detectDegenerateToolCall("custom", { items: [{ content: content.repeat(2) + "done" }] })?.kind, "repetition_loop");
+  });
+
+  it("allows quoted shell data, closed heredocs, base64 and varied commands", () => {
+    const body = "repeat me\n".repeat(6000) + "|cat".repeat(450);
+    for (const command of [
+      "cat <<'EOF'\n" + body + "\nEOF",
+      'cat <<-"END"\n' + body + "\n\tEND",
+      "echo '" + "|cat".repeat(100) + "'",
+      'echo "escaped \\"' + "|cat".repeat(100) + '"',
+      "echo " + "\\|cat".repeat(100),
+      "echo x" + "|cat".repeat(63),
+      Array.from({ length: 200 }, (_, i) => "echo " + i).join("\n"),
+      'echo "' + Buffer.alloc(45_000).toString("base64") + '" | base64 -d > out.bin',
+      "cat a | grep x | sort | uniq | head -20 | awk '{print $1}' | cut -c1-10 | wc -l",
+    ]) assert.equal(detectDegenerateToolCall("bash", { command }), null);
   });
 
   it("detectRepetitionLoop catches degenerate cycles, ignores normal varied prose/code, and allows modest tool argument repetition", () => {
@@ -651,9 +685,9 @@ describe("outputSchema with tools + runaway-output guard (E2E with local camelfs
     }
   });
 
-  it("runaway-output guard aborts a repeated-output loop mid-stream without burning 99k tokens or retrying", async () => {
+  it("aborts all three looping reasoning streams early, then fails without a transport retry", async () => {
     capturedRequests.length = 0;
-    let upstreamDone: ReturnType<typeof streamUntilClientAborts> | undefined;
+    const streams: ReturnType<typeof streamUntilClientAborts>[] = [];
     const camel = await newClient("runaway-repeat");
     try {
       activeHandler = async (_body, res) => {
@@ -670,7 +704,7 @@ describe("outputSchema with tools + runaway-output guard (E2E with local camelfs
           }
         }
         // The guard trips by ~3.6k chars (6 repeats spanning >= 3,072 chars, checked every 512); stop at 3x that.
-        upstreamDone = streamUntilClientAborts(
+        const upstream = streamUntilClientAborts(
           res,
           loop(),
           sseChunk({
@@ -680,7 +714,8 @@ describe("outputSchema with tools + runaway-output guard (E2E with local camelfs
           }) + "data: [DONE]\n\n",
           { gateChars: 12_000 },
         );
-        await upstreamDone;
+        streams.push(upstream);
+        await upstream;
       };
 
       const agent = await camel.agents.upsert("runaway-repeat-agent", {
@@ -688,18 +723,15 @@ describe("outputSchema with tools + runaway-output guard (E2E with local camelfs
         builtins: [],
       });
       const run = await agent.run("Trigger repeated output loop", { throwOnError: false });
-      // The stub resolves once the client closes the stream (or, if the guard never aborts upstream, after its hold).
-      const upstream = await upstreamDone;
-
       assert.equal(run.status, "failed", `expected failed runaway run, got: ${JSON.stringify(run)}`);
       assert.equal(errorCodeOf(run.error), "runaway_output", JSON.stringify(run.error));
-      assert.equal(capturedRequests.length, 1, "runaway_output must not trigger transient provider retries");
+      assert.equal(capturedRequests.length, 3);
+      assert.deepEqual((await Promise.all(streams)).map(s => s.clientAborted), [true, true, true]);
+      const retries = (await agent.events({ runId: run.id })).filter(e => e.type === "runaway.retry");
+      assert.deepEqual(retries.map(e => [e.attempt, e.channel]), [[2, "thinking"], [3, "thinking"]]);
+      assert.doesNotMatch(JSON.stringify(await agent.history()), /double check the JSON/);
       assert.ok(
-        upstream?.clientAborted,
-        `expected the guard to abort the upstream stream mid-loop (upstream=${JSON.stringify(upstream)})`,
-      );
-      assert.ok(
-        (run.usage.outputTokens ?? 0) < 10_000,
+        run.usage.outputTokens >= 3 * 768 && run.usage.outputTokens < 10_000,
         `expected bounded outputTokens, got ${run.usage.outputTokens}`,
       );
     } finally {
@@ -707,13 +739,27 @@ describe("outputSchema with tools + runaway-output guard (E2E with local camelfs
     }
   });
 
-  it("aborts a bash argument loop before the provider finishes the call (CE-124)", async () => {
+  it("aborts a bash argument loop mid-call (CE-124) and executes only the clean retry", async () => {
     capturedRequests.length = 0;
     const camel = await newClient("runaway-bash");
     let upstreamDone: ReturnType<typeof streamUntilClientAborts> | undefined;
     try {
-      activeHandler = async (_body, res) => {
-        const args = JSON.stringify({ command: "echo " + "? 1".repeat(29_000) });
+      activeHandler = async (body, res) => {
+        if (capturedRequests.length > 1) {
+          const done = hasToolResultMessage(body.messages);
+          const delta = done
+            ? { role: "assistant", content: JSON.stringify({ token: "CLEAN", ranBash: true }) }
+            : { role: "assistant", tool_calls: [{ index: 0, id: "call_good", type: "function",
+                function: { name: "bash", arguments: JSON.stringify({ command: "test ! -e bad-attempt && echo CLEAN" }) } }] };
+          res.writeHead(200, { "Content-Type": "text/event-stream" });
+          res.end(sseChunk({
+            id: done ? "chatcmpl-answer" : "chatcmpl-good",
+            choices: [{ index: 0, delta, finish_reason: done ? "stop" : "tool_calls" }],
+            usage: { prompt_tokens: 100, completion_tokens: 20 },
+          }) + "data: [DONE]\n\n");
+          return;
+        }
+        const args = JSON.stringify({ command: "touch bad-attempt; echo " + "? 1".repeat(29_000) });
         function* loop() {
           for (let off = 0; off < args.length; off += 128) {
             const slice = args.slice(off, off + 128);
@@ -735,16 +781,84 @@ describe("outputSchema with tools + runaway-output guard (E2E with local camelfs
         model: "openrouter/deepseek/deepseek-v4.1-flash",
         builtins: ["bash"],
       });
-      const run = await agent.run("Trigger bash argument loop", { throwOnError: false });
-      assert.equal(run.status, "failed");
-      assert.equal(errorCodeOf(run.error), "runaway_output");
-      assert.match(JSON.stringify(run.error), /3-char pattern across \d+ chars in toolcall/);
-      assert.equal(capturedRequests.length, 1);
+      const run = await agent.run("Trigger bash argument loop", { outputSchema: VERIFY_SCHEMA, throwOnError: false });
       assert.ok((await upstreamDone)?.clientAborted);
+      assert.equal(run.status, "completed", JSON.stringify(run.error));
+      assert.equal(run.outputGrade?.status, "valid");
+      assert.equal(capturedRequests.length, 3);
+      assert.deepEqual(capturedRequests[1], capturedRequests[0]);
+      assert.equal(capturedRequests[1]!.response_format, undefined);
+      assert.deepEqual(run.toolCalls.map(tc => [tc.name, tc.ok]), [["bash", true]]);
+      const result = capturedRequests[2]!.messages?.find(m => m.role === "tool");
+      assert.match(messageText(result?.content), /CLEAN/);
+      const retries = (await agent.events({ runId: run.id })).filter(e => e.type === "runaway.retry");
+      assert.deepEqual(retries.map(e => [e.attempt, e.channel]), [[2, "toolcall"]]);
+      assert.match(String(retries[0]!.reason), /3-char pattern across \d+ chars in toolcall/);
+      const history = await agent.history();
+      assert.match(JSON.stringify(history), /CLEAN/);
+      assert.doesNotMatch(JSON.stringify([history, capturedRequests]), /call_loop|touch bad-attempt|\? 1\? 1/);
+      assert.ok(run.usage.outputTokens >= 6144 / 4 + 40);
     } finally {
       await camel.close();
     }
   });
+
+  async function checkPipelineRecovery(delivery: "fragmented" | "single-chunk") {
+    capturedRequests.length = 0;
+    const camel = await newClient("guard-recovery-" + delivery);
+    try {
+      // Even on regression, leave evidence and exit before spawning hundreds of processes.
+      const commands = [
+        "touch guard-marker; exit 0; echo x" + "|cat".repeat(450) + "; pwd",
+        "test ! -e guard-marker && echo RECOVERED",
+      ];
+      activeHandler = (_, res) => {
+        const turn = capturedRequests.length;
+        const command = commands[turn - 1];
+        const id = "chatcmpl-guard-" + turn;
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        if (command) {
+          const args = JSON.stringify({ command });
+          const chunkSize = delivery === "single-chunk" ? args.length : 100;
+          for (let i = 0; i < args.length; i += chunkSize) {
+            const delta = {
+              ...(i === 0 ? { role: "assistant" } : {}),
+              tool_calls: [{
+                index: 0, ...(i === 0 ? { id: "call_guard_" + turn, type: "function" } : {}),
+                function: { ...(i === 0 ? { name: "bash" } : {}), arguments: args.slice(i, i + chunkSize) },
+              }],
+            };
+            res.write(sseChunk({ id, choices: [{ index: 0, delta, finish_reason: null }] }));
+          }
+        }
+        res.end(sseChunk({
+          id, choices: [{
+            index: 0, delta: command ? {} : { role: "assistant", content: "Done." },
+            finish_reason: command ? "tool_calls" : "stop",
+          }],
+          usage: { prompt_tokens: 100, completion_tokens: 500 },
+        }) + "data: [DONE]\n\n");
+      };
+      const agent = await camel.agents.upsert("guard-recovery", {
+        model: "openrouter/deepseek/deepseek-v4.1-flash",
+        builtins: ["bash"],
+      });
+      const run = await agent.run("Check the workspace with bash.", { throwOnError: false });
+      assert.equal(run.status, "completed", JSON.stringify(run.error));
+      assert.equal(capturedRequests.length, 3);
+      const lastTool = (turn: number) => messageText(capturedRequests[turn - 1]!.messages?.findLast(m => m.role === "tool")?.content);
+      assert.match(lastTool(2), /degenerate repeated command.*not executed/);
+      assert.match(lastTool(3), /RECOVERED/);
+    } finally {
+      await camel.close();
+    }
+  }
+
+  it("rejects a fragmented repeated pipeline before dispatch and recovers on turn 2", () =>
+    checkPipelineRecovery("fragmented"));
+
+  it("rejects a repeated pipeline delivered in a single argument chunk before dispatch and recovers on turn 2", () =>
+    checkPipelineRecovery("single-chunk"));
 
   it("write tool call with ~10 KB of repeated lines is NOT aborted by the repetition guard", async () => {
     capturedRequests.length = 0;

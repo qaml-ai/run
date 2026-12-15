@@ -4,7 +4,8 @@
  * `confirm: true` on all mutations and plaintext secret reads. Thin adapters over shared REST
  * core modules; compat modules load lazily on demand to keep worker startup size low.
  */
-import { z } from "zod";
+import * as z from "zod";
+import { pickDefined } from "./lib/pick-defined.ts";
 import { assertTenantScope } from "./auth.ts";
 import { billingPatch } from "./billing-controls.ts";
 import { changeAutoTopUpForAuth, createStripeCheckoutForAuth } from "./billing-stripe.ts";
@@ -38,7 +39,7 @@ import {
   revokeTeamInviteFor,
   updateTeamMemberRoleFor,
 } from "./team-service.ts";
-import type { getTenantStub } from "./tenant-rpc.ts";
+import { callTenantRpcOrPending, type getTenantStub } from "./tenant-rpc.ts";
 import {
   createRepoToken,
   createTenantToken,
@@ -240,12 +241,23 @@ const WRITE_ANN: AdminToolAnn = { readOnlyHint: false, destructiveHint: true, op
 const WRITE_OPEN_ANN: AdminToolAnn = { readOnlyHint: false, destructiveHint: true, openWorldHint: true };
 
 const adminToolSchemas = lazy(() => {
+  const otelScope = {
+    agentId: z.string().min(1).optional().describe("Agent ID for an override. Omit for the account default."),
+  };
+  const otelWrite = { ...otelScope, confirm: z.boolean().optional() };
   const paginationFields = {
     limit: z.number().int().min(1).max(200).optional(),
     cursor: z.string().min(1).optional(),
   };
 
   return {
+    otelRead: z.strictObject(otelScope),
+    otelWrite: z.strictObject(otelWrite),
+    otelSet: z.strictObject({
+      ...otelWrite,
+      endpoint: z.string().min(1),
+      headers: z.record(z.string(), z.string()).optional(),
+    }),
     adminKeysRead: z.object({
       action: z.enum(["list_tokens", "list_repo_tokens", "list_agentcore_access_keys"]),
       repoId: z.string().min(1).optional(),
@@ -410,10 +422,6 @@ const adminToolSchemas = lazy(() => {
   };
 });
 
-function pickDefined(obj: Record<string, unknown>): Record<string, unknown> {
-  return Object.fromEntries(Object.entries(obj).filter(([, v]) => v !== undefined));
-}
-
 export function registerAdminTools(m: AdminMcpContext): void {
   const { env, auth, tenantStub, publicOrigin } = m;
   const schemas = adminToolSchemas();
@@ -463,6 +471,30 @@ export function registerAdminTools(m: AdminMcpContext): void {
       internal: (req: Request) => dispatch(req),
     };
   };
+
+  const otel = (...args: Parameters<TenantStub["otelExport"]>) =>
+    callTenantRpcOrPending("otelExport", () => tenantStub.otelExport(...args));
+  reg("get_otel_export", "Get OpenTelemetry export",
+    "Read this scope's OTLP endpoint, masked headers, queue depth, failures, drops and latest delivery status.",
+    schemas.otelRead, READ_ANN, ({ agentId }) => otel("get", agentId), { scope: "admin" });
+  reg("set_otel_export", "Set OpenTelemetry export",
+    "Replace the OTLP/HTTP endpoint and all headers. Sends run traces to this destination. Requires confirm: true.",
+    schemas.otelSet, WRITE_OPEN_ANN, async ({ agentId, confirm, endpoint, headers }) => {
+      assertConfirmed(confirm, "set_otel_export");
+      return otel("set", agentId, { endpoint, headers });
+    }, { scope: "admin", sensitive: true });
+  reg("delete_otel_export", "Delete OpenTelemetry export",
+    "Remove the account destination or an agent override. Removing an override restores inheritance. Requires confirm: true.",
+    schemas.otelWrite, WRITE_ANN, async ({ agentId, confirm }) => {
+      assertConfirmed(confirm, "delete_otel_export");
+      return otel("delete", agentId);
+    }, { scope: "admin" });
+  reg("test_otel_export", "Test OpenTelemetry export",
+    "Send a test span using this scope's stored OTLP endpoint and headers. Requires confirm: true.",
+    schemas.otelWrite, { ...WRITE_OPEN_ANN, destructiveHint: false }, async ({ agentId, confirm }) => {
+      assertConfirmed(confirm, "test_otel_export");
+      return otel("test", agentId);
+    }, { scope: "admin" });
 
   // 1. admin_keys_read
   reg(

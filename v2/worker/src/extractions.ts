@@ -1,4 +1,4 @@
-import { z } from "zod";
+import * as z from "zod";
 import { runWorkersAi } from "./decision-classifiers.ts";
 import {
   checkEstimatedCost, decisionId, mapDecisionHostError, platformBudgetUsd, validateCommonOptions, withDecisionSettlement,

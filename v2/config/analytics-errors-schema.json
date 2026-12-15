@@ -1,0 +1,119 @@
+{
+  "fields": [
+    {
+      "name": "schema_version",
+      "type": "int32",
+      "required": true
+    },
+    {
+      "name": "record_id",
+      "type": "string",
+      "required": true
+    },
+    {
+      "name": "ts",
+      "type": "timestamp",
+      "required": true
+    },
+    {
+      "name": "tenant_id",
+      "type": "string",
+      "required": true
+    },
+    {
+      "name": "agent_id",
+      "type": "string",
+      "required": false
+    },
+    {
+      "name": "run_id",
+      "type": "string",
+      "required": false
+    },
+    {
+      "name": "call_id",
+      "type": "string",
+      "required": false
+    },
+    {
+      "name": "issue_key",
+      "type": "string",
+      "required": true
+    },
+    {
+      "name": "layer",
+      "type": "string",
+      "required": true
+    },
+    {
+      "name": "category",
+      "type": "string",
+      "required": true
+    },
+    {
+      "name": "retryable",
+      "type": "boolean",
+      "required": true
+    },
+    {
+      "name": "raw_code",
+      "type": "string",
+      "required": false
+    },
+    {
+      "name": "provider_error",
+      "type": "string",
+      "required": false
+    },
+    {
+      "name": "error_summary",
+      "type": "string",
+      "required": false
+    },
+    {
+      "name": "tool_name",
+      "type": "string",
+      "required": false
+    },
+    {
+      "name": "provider",
+      "type": "string",
+      "required": false
+    },
+    {
+      "name": "model",
+      "type": "string",
+      "required": false
+    },
+    {
+      "name": "recovered",
+      "type": "boolean",
+      "required": true
+    },
+    {
+      "name": "run_status",
+      "type": "string",
+      "required": false
+    },
+    {
+      "name": "actor",
+      "type": "string",
+      "required": false
+    },
+    {
+      "name": "user_id",
+      "type": "string",
+      "required": false
+    },
+    {
+      "name": "config_hash",
+      "type": "string",
+      "required": false
+    },
+    {
+      "name": "definition_slug",
+      "type": "string",
+      "required": false
+    }
+  ]
+}

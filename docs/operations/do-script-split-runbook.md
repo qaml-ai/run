@@ -113,8 +113,8 @@ Nothing has moved. To stop here, see "Cancel before step 3".
 npx wrangler deploy -c worker/wrangler.production.jsonc --tag "$SHA"
 ```
 
-Expect `Transferred (committed): CamelfsContainerDO → camelrun-v2-prod-camelfs`, the same for `CamelfsLineageDO`, and
-`[tombstone_class_still_in_code]` for both (the supported pattern: the classes stay in `src/index.ts`).
+Expect `Transferred (committed): CamelfsContainerDO → camelrun-v2-prod-camelfs` and the same for `CamelfsLineageDO`.
+The original transfer also reported `[tombstone_class_still_in_code]` for both. The production API entry now omits them.
 
 ### Step 4: camelfs binds the classes (immediately after step 3)
 
@@ -188,8 +188,9 @@ If step 1 went out, main's committed config must stay on `exports`: land the f1 
 
 ## Rollback after step 3: the reverse transfer
 
-The same four-deploy flow, camelfs → main. It needs no code change: main still has the classes in its code.
-Rehearsed: zero failed requests under load, data intact.
+The same four-deploy flow, camelfs → main. The generated r2 and r4 configs build the full `src/index.ts` entry
+with both classes and their outbound gateways. The normal production entry `src/entry-api.ts` omits them.
+The original rehearsal had zero failed requests under load and kept the data intact.
 
 ```sh
 npx wrangler deploy -c "$(step r2)" --tag "$SHA"   # main receives; expect the same "settings were not fully applied" error as step 2

@@ -220,6 +220,7 @@ export interface ClientToolInputs {
  * committed, or a registry change) keeps the first ones, and `INSERT OR IGNORE` keeps the row it wrote.
  */
 export async function executeClientTool(opts: {
+  background?: boolean;
   name: string;
   args: Record<string, unknown>;
   api: Api;
@@ -244,9 +245,16 @@ export async function executeClientTool(opts: {
       toolCallId: api.callId,
       toolName: name,
       kind: "question",
-      prompt: { clientTool: true, tool: name, args: opts.args },
+      prompt: { clientTool: true, tool: name, args: opts.args, ...(opts.background ? { background: true } : {}) },
       expiresAt,
     });
+    if (opts.background) {
+      // One result per tool use on every provider. The actual answer arrives on its own queued turn.
+      return {
+        output: [{ type: "text", text: JSON.stringify({ status: "running", call_id: api.callId, message: "Continue other work or end this turn. The tool result will arrive later." }) }],
+        details: { backgroundClientTool: true },
+      };
+    }
     return {
       kind: "sleep",
       checkpoint: { inputId },

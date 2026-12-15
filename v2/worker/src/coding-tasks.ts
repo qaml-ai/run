@@ -1,3 +1,4 @@
+import { forwardAdmission } from "./admission-events.ts";
 /**
  * Core service for starting coding handoff tasks (`POST /v2/coding-tasks` and Hosted MCP's `delegate_task`).
  *
@@ -178,6 +179,8 @@ export async function startCodingTask(deps: StartCodingTaskDeps, raw: StartCodin
   const state = await getState();
   if (!state || !coderAgentMatches(state, want)) {
     if (state && (state.status === "running" || state.activeRunId)) {
+      forwardAdmission(deps, deps.auth.tenantId, { kind: "agent_busy", errorCode: "agent_busy", detail: "coding_task",
+        origin: deps.runCreds.origin, agentId, runId: state.activeRunId ?? undefined });
       throw new ApiError(409, "agent_busy",
         `Another task is running on ${key}, and this one needs a different model or credential (${state.model} -> ${want.model}). Retry once it finishes (get_run { agent: "${key}", runId: "${state.activeRunId ?? ""}" }), or leave model and credential as they are to queue behind it.`);
     }

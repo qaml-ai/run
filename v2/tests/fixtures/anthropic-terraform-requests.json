@@ -491,6 +491,9 @@
           "version": 1
         },
         "archived_at": null,
+        "async_tools": {
+          "type": "disabled"
+        },
         "created_at": "2026-12-04T21:13:38.783Z",
         "description": null,
         "environment_id": "env_01e0NGHqVQVHydGFS2m4r1zz",
@@ -834,6 +837,9 @@
           "version": 1
         },
         "archived_at": null,
+        "async_tools": {
+          "type": "disabled"
+        },
         "created_at": "2026-12-04T21:13:38.783Z",
         "description": null,
         "environment_id": "env_01e0NGHqVQVHydGFS2m4r1zz",
@@ -1202,6 +1208,9 @@
           "version": 1
         },
         "archived_at": null,
+        "async_tools": {
+          "type": "disabled"
+        },
         "created_at": "2026-12-04T21:13:38.783Z",
         "description": null,
         "environment_id": "env_01e0NGHqVQVHydGFS2m4r1zz",
@@ -1545,6 +1554,9 @@
           "version": 1
         },
         "archived_at": null,
+        "async_tools": {
+          "type": "disabled"
+        },
         "created_at": "2026-12-04T21:13:38.783Z",
         "description": null,
         "environment_id": "env_01e0NGHqVQVHydGFS2m4r1zz",
@@ -1913,6 +1925,9 @@
           "version": 1
         },
         "archived_at": null,
+        "async_tools": {
+          "type": "disabled"
+        },
         "created_at": "2026-12-04T21:13:38.783Z",
         "description": null,
         "environment_id": "env_01e0NGHqVQVHydGFS2m4r1zz",
@@ -2307,6 +2322,9 @@
           "version": 1
         },
         "archived_at": null,
+        "async_tools": {
+          "type": "disabled"
+        },
         "created_at": "2026-12-04T21:13:38.783Z",
         "description": null,
         "environment_id": "env_01e0NGHqVQVHydGFS2m4r1zz",
@@ -2650,6 +2668,9 @@
           "version": 1
         },
         "archived_at": null,
+        "async_tools": {
+          "type": "disabled"
+        },
         "created_at": "2026-12-04T21:13:38.783Z",
         "description": null,
         "environment_id": "env_01e0NGHqVQVHydGFS2m4r1zz",
@@ -3093,6 +3114,9 @@
           "version": 1
         },
         "archived_at": null,
+        "async_tools": {
+          "type": "disabled"
+        },
         "created_at": "2026-12-04T21:13:38.783Z",
         "description": null,
         "environment_id": "env_01e0NGHqVQVHydGFS2m4r1zz",
@@ -3423,6 +3447,9 @@
               "version": 1
             },
             "archived_at": null,
+            "async_tools": {
+              "type": "disabled"
+            },
             "created_at": "2026-12-04T21:13:38.783Z",
             "description": null,
             "environment_id": "env_01e0NGHqVQVHydGFS2m4r1zz",
@@ -3917,6 +3944,9 @@
           "version": 1
         },
         "archived_at": null,
+        "async_tools": {
+          "type": "disabled"
+        },
         "created_at": "2026-12-04T21:13:38.783Z",
         "description": null,
         "environment_id": "env_01e0NGHqVQVHydGFS2m4r1zz",
@@ -4685,6 +4715,9 @@
           "version": 1
         },
         "archived_at": null,
+        "async_tools": {
+          "type": "disabled"
+        },
         "created_at": "2026-12-04T21:13:38.783Z",
         "description": null,
         "environment_id": "env_01e0NGHqVQVHydGFS2m4r1zz",
@@ -4765,6 +4798,9 @@
           "version": 1
         },
         "archived_at": null,
+        "async_tools": {
+          "type": "disabled"
+        },
         "created_at": "2026-12-04T21:13:38.783Z",
         "description": null,
         "environment_id": "env_01e0NGHqVQVHydGFS2m4r1zz",
@@ -5398,6 +5434,9 @@
               "version": 1
             },
             "archived_at": null,
+            "async_tools": {
+              "type": "disabled"
+            },
             "created_at": "2026-12-04T21:13:38.783Z",
             "description": null,
             "environment_id": "env_01e0NGHqVQVHydGFS2m4r1zz",
@@ -5827,6 +5866,9 @@
           "version": 1
         },
         "archived_at": null,
+        "async_tools": {
+          "type": "disabled"
+        },
         "created_at": "2026-12-04T21:13:38.783Z",
         "description": null,
         "environment_id": "env_01e0NGHqVQVHydGFS2m4r1zz",
@@ -5909,6 +5951,9 @@
           "version": 1
         },
         "archived_at": null,
+        "async_tools": {
+          "type": "disabled"
+        },
         "created_at": "2026-12-04T21:13:38.783Z",
         "description": null,
         "environment_id": "env_01e0NGHqVQVHydGFS2m4r1zz",
@@ -6173,6 +6218,9 @@
               "version": 1
             },
             "archived_at": null,
+            "async_tools": {
+              "type": "disabled"
+            },
             "created_at": "2026-12-04T21:13:38.783Z",
             "description": null,
             "environment_id": "env_01e0NGHqVQVHydGFS2m4r1zz",
@@ -6970,6 +7018,9 @@
           "version": 1
         },
         "archived_at": null,
+        "async_tools": {
+          "type": "disabled"
+        },
         "created_at": "2026-12-04T21:13:38.783Z",
         "description": null,
         "environment_id": "env_01e0NGHqVQVHydGFS2m4r1zz",
@@ -7076,6 +7127,9 @@
           "version": 1
         },
         "archived_at": null,
+        "async_tools": {
+          "type": "disabled"
+        },
         "created_at": "2026-12-04T21:13:38.783Z",
         "description": null,
         "environment_id": "env_01e0NGHqVQVHydGFS2m4r1zz",
@@ -7244,6 +7298,9 @@
           "version": 1
         },
         "archived_at": "2026-12-04T21:13:44.400Z",
+        "async_tools": {
+          "type": "disabled"
+        },
         "created_at": "2026-12-04T21:13:38.783Z",
         "description": null,
         "environment_id": "env_01e0NGHqVQVHydGFS2m4r1zz",
@@ -7450,6 +7507,9 @@
           "version": 1
         },
         "archived_at": "2026-12-04T21:13:44.400Z",
+        "async_tools": {
+          "type": "disabled"
+        },
         "created_at": "2026-12-04T21:13:38.783Z",
         "description": null,
         "environment_id": "env_01e0NGHqVQVHydGFS2m4r1zz",

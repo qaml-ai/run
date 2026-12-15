@@ -1,3 +1,6 @@
+import type { RunsListQuery, RunsSummaryQuery } from "./runs-observability.ts";
+import * as admission from "./tenant/admission-events.ts";
+import type { AdmissionInput, AdmissionOrigin, AdmissionParams } from "./admission-events.ts";
 import { DurableObject } from "cloudflare:workers";
 import { recordCamelRunAnalytics } from "./analytics.ts";
 import { AutoTopUp, AUTO_TOP_UP_JOB, type AutoTopUpAction, type AutoTopUpAuth } from "./auto-top-up.ts";
@@ -25,6 +28,8 @@ import * as accountEmail from "./tenant/account-email.ts";
 import * as accountSessions from "./tenant/account-sessions.ts";
 import * as accounts from "./tenant/accounts.ts";
 import * as admissionQueue from "./tenant/admission-queue.ts";
+import type * as users from "./tenant/users.ts";
+import type * as goals from "./tenant/goals.ts";
 import * as agents from "./tenant/agents.ts";
 import * as channels from "./tenant/channels.ts";
 import * as cmaEndpoints from "./tenant/cma-webhooks.ts";
@@ -35,6 +40,7 @@ import * as members from "./tenant/team-members.ts";
 import type { MemberRevision, MembershipChange, OAuthAccess, OAuthCutoffs } from "./teams.ts";
 import * as keys from "./tenant/keys.ts";
 import * as ledger from "./tenant/ledger.ts";
+import * as obsOutbox from "./tenant/obs-outbox.ts";
 import * as ops from "./tenant/ops.ts";
 import * as repos from "./tenant/repos.ts";
 import * as runtime from "./tenant/runtime.ts";
@@ -90,6 +96,16 @@ export class TenantDO extends DurableObject<Env> {
   disputeAutoTopUp() { return ledger.disputeAutoTopUp(tenant(this)); }
   unlockAutoTopUp(actor: string, reason: string, attemptId: string | undefined, revision: number) { return ledger.unlockAutoTopUp(tenant(this), actor, reason, attemptId, revision); }
 
+  async recordAdmissionEvent(input: AdmissionInput) { admission.recordAdmissionEventSync(tenant(this), input); }
+  async queryAdmissionEvents(input: AdmissionParams) {
+    accounts.requireProfile(tenant(this));
+    return admission.queryAdmissionEvents(tenant(this), input);
+  }
+  async summarizeAdmissionEvents(input: AdmissionParams) {
+    accounts.requireProfile(tenant(this));
+    return admission.summarizeAdmissionEvents(tenant(this), input);
+  }
+
   private schemaReady = false;
   protected readonly alarmJobs = new AlarmJobs(this.ctx.storage);
   /** Jobs running in this isolate, with the earliest time a caller asked for while each ran. */
@@ -112,15 +128,19 @@ export class TenantDO extends DurableObject<Env> {
   /** Vault `wag` credentials' access tokens, per (credential, agent), in memory only (credentials/wag-exchange.ts). */
   private wagBroker: WagTokenBroker | null = null;
   private mayHaveAdmissionQueue = true;
+  private admissionAlarmDirty = false;
+  private readonly statelessAdmissionWaiters = new Map<string, Set<(outcome: admissionQueue.StatelessWaitOutcome) => void>>();
+  private readonly statelessAdmissionFailures = new Map<string, { code: string; message: string }>();
   private ensureSql(): void { return runtime.ensureSql(tenant(this)); }
   initTenant(input: Parameters<typeof accounts.initTenant>[1]): Promise<TenantProfile> { return accounts.initTenant(tenant(this), input); }
   getMonthSpendUsd(now = Date.now()): number { return ledger.getMonthSpendUsd(tenant(this), now); }
   getSettings() { return accounts.getSettings(tenant(this)); }
+  patchRunLimitsSettings(patch: AccountSettingsPatch) { return accounts.patchSettings(tenant(this), patch); }
   patchWebSettings(patch: AccountSettingsPatch) { return accounts.patchSettings(tenant(this), patch); }
   patchSettings(patch: AccountSettingsPatch) { return accounts.patchSettings(tenant(this), patch); }
   updateSettings(patch: { defaultModel?: string | null }) { return this.patchSettings(patch); }
   getMe(): ReturnType<typeof accounts.getMe> { return accounts.getMe(tenant(this)); }
-  getProfile(): ReturnType<typeof accounts.getProfile> { return accounts.getProfile(tenant(this)); }
+  getProfile(agentId?: string): ReturnType<typeof accounts.getProfile> { return accounts.getProfile(tenant(this), agentId); }
   protected makeAlarmJobsDue(): Promise<void> { return runtime.makeAlarmJobsDue(tenant(this)); }
   mockModelsAllowed(): Promise<boolean> { return abuse.mockModelsAllowed(tenant(this)); }
   getAbuseRegistration(tenantId:string): Promise<AbuseIdentity|null|undefined> { return abuse.getAbuseRegistration(tenant(this), tenantId); }
@@ -132,7 +152,7 @@ export class TenantDO extends DurableObject<Env> {
   async checkOAuthAccess(input: OAuthAccess) { return abuse.checkOAuthAccess(tenant(this), input); }
   oauthGrantMayUseCredentials(accountId: string | null) { return abuse.oauthGrantMayUseCredentials(tenant(this), accountId); }
   assertAccountAccess(): Promise<void> { return abuse.assertAccountAccess(tenant(this)); }
-  admitAbuseRun(id: string): Promise<void> { return abuse.admitAbuseRun(tenant(this), id); }
+  admitAbuseRun(id: string, origin?: AdmissionOrigin, agentId?: string, actor?: string): Promise<void> { return abuse.admitAbuseRun(tenant(this), id, origin, agentId, actor); }
   admitAbuseStorage(objects: Array<{key:string;bytes:number}>): Promise<void> { return abuse.admitAbuseStorage(tenant(this), objects); }
   preserveAbuseStorage(objects:Array<{key:string;bytes:number}>): Promise<void> { return abuse.preserveAbuseStorage(tenant(this), objects); }
   beginAbuseStorageWrite(key:string, bytes:number): Promise<string> { return abuse.beginAbuseStorageWrite(tenant(this), key, bytes); }
@@ -289,13 +309,23 @@ export class TenantDO extends DurableObject<Env> {
   getInfraCredit(): Promise<InfraCreditRecord | null> { return ledger.getInfraCredit(tenant(this)); }
   grantInfraCredit(input: Parameters<typeof ledger.grantInfraCredit>[1]): Promise<InfraCreditRecord> { return ledger.grantInfraCredit(tenant(this), input); }
   settleUsage(input: Parameters<typeof ledger.settleUsage>[1]): Promise<{ settled: true; infraCoveredUsd?: number }> { return ledger.settleUsage(tenant(this), input); }
-  acquireSlot(runId: string, agentId: string, ttlMs = 600_000, prefetchDefaultFor?: { keyScope: string | null }): ReturnType<typeof agents.acquireSlot> { return agents.acquireSlot(tenant(this), runId, agentId, ttlMs, prefetchDefaultFor); }
+  acquireSlot(runId: string, agentId: string, ttlMs = 600_000, prefetchDefaultFor?: { keyScope: string | null }, opts?: { consumeRateToken?: boolean; origin?: AdmissionOrigin; actor?: string }): ReturnType<typeof agents.acquireSlot> { return agents.acquireSlot(tenant(this), runId, agentId, ttlMs, prefetchDefaultFor, opts); }
   renewSlot(runId: string, agentId: string, ttlMs = 600_000): Promise<{ expiresAt: number }> { return agents.renewSlot(tenant(this), runId, agentId, ttlMs); }
   releaseSlot(runId: string, reportOpts?: agents.ReleaseSlotReportOpts): Promise<agents.ReleaseSlotResult> {
     return agents.releaseSlot(tenant(this), runId, reportOpts);
   }
-  acquireOrEnqueueRun(input: Parameters<typeof admissionQueue.acquireOrEnqueueRun>[1]): ReturnType<typeof admissionQueue.acquireOrEnqueueRun> {
-    return admissionQueue.acquireOrEnqueueRun(tenant(this), input);
+  acquireOrEnqueueRun(input: Parameters<typeof admissionQueue.acquireOrEnqueueRun>[1] & { origin?: AdmissionOrigin }): ReturnType<typeof admissionQueue.acquireOrEnqueueRun> {
+    return admissionQueue.acquireOrEnqueueRun(tenant(this), input)
+      .catch(error => abuse.rethrowQuota(tenant(this), error, input.origin, input.runId, input.agentId, input.actor));
+  }
+  acquireOrEnqueueStatelessRun(input: Parameters<typeof admissionQueue.acquireOrEnqueueStatelessRun>[1]) {
+    return admissionQueue.acquireOrEnqueueStatelessRun(tenant(this), input);
+  }
+  confirmStatelessAdmission(runId: string) {
+    return admissionQueue.confirmStatelessAdmission(tenant(this), runId);
+  }
+  waitForQueuedStatelessRun(runId: string, waitSliceMs?: number) {
+    return admissionQueue.waitForQueuedStatelessRun(tenant(this), runId, waitSliceMs);
   }
   getAdmissionQueuePosition(runId: string): ReturnType<typeof admissionQueue.getAdmissionQueuePosition> {
     return admissionQueue.getAdmissionQueuePosition(tenant(this), runId);
@@ -304,7 +334,7 @@ export class TenantDO extends DurableObject<Env> {
   releaseBrowserSessionLease(agentId: string, sessionId: string): Promise<void> { return agents.releaseBrowserSessionLease(tenant(this), agentId, sessionId); }
   openBrowserSessions(): Promise<{ open: number; limit: number }> { return agents.openBrowserSessions(tenant(this)); }
   claimTextRun(key: string): Promise<void> { return agents.claimTextRun(tenant(this), key); }
-  checkRateLimit(bucketKey = "api", cost = 1): Promise<void> { return agents.checkRateLimit(tenant(this), bucketKey, cost); }
+  checkRateLimit(bucketKey = "api", cost = 1, origin?: AdmissionOrigin): Promise<void> { return agents.checkRateLimit(tenant(this), bucketKey, cost, origin); }
   upsertDefinition(slug: string, config: AgentUpsertInput): Promise<{ slug: string; config: AgentUpsertInput; updatedAt: number }> { return agents.upsertDefinition(tenant(this), slug, config); }
   createDefinition(slug: string, config: AgentUpsertInput): Promise<{ slug: string; config: AgentUpsertInput; updatedAt: number }> { return agents.createDefinition(tenant(this), slug, config); }
   getDefinition(slug: string): ReturnType<typeof agents.getDefinition> { return agents.getDefinition(tenant(this), slug); }
@@ -332,7 +362,10 @@ export class TenantDO extends DurableObject<Env> {
   resolveAgent(idOrKey: string): Promise<AgentIndexEntry | null> { return agents.resolveAgent(tenant(this), idOrKey); }
   authorizeAndPrepareAgent(params: PrepareAgentParams): Promise<PreparedAgent> { return agents.authorizeAndPrepareAgent(tenant(this), params); }
   authorizeAndPrepareNewAgent(params: PrepareAgentParams): Promise<PreparedAgent> { return agents.authorizeAndPrepareNewAgent(tenant(this), params); }
-  authorizeAndPrepareRun(params: agents.AuthorizeAndPrepareRunParams): Promise<agents.AuthorizeAndPrepareRunResult> { return agents.authorizeAndPrepareRun(tenant(this), params); }
+  authorizeAndPrepareRun(params: agents.AuthorizeAndPrepareRunParams & { origin?: AdmissionOrigin }): Promise<agents.AuthorizeAndPrepareRunResult> {
+    return agents.authorizeAndPrepareRun(tenant(this), params)
+      .catch(error => abuse.rethrowQuota(tenant(this), error, params.origin, params.preacquireRunId, undefined, params.actor));
+  }
   upsertAgentIndex(entry: Parameters<typeof agents.upsertAgentIndex>[1]): Promise<void> { return agents.upsertAgentIndex(tenant(this), entry); }
   updateAgentModel(agentId: string, model: string, revision: number, keyScope?: string | null): Promise<void> { return agents.updateAgentModel(tenant(this), agentId, model, revision, keyScope); }
   updateAgentRepo(agentId: string, repoId: string | null, branch: string): Promise<void> { return agents.updateAgentRepo(tenant(this), agentId, repoId, branch); }
@@ -350,6 +383,82 @@ export class TenantDO extends DurableObject<Env> {
   getTaskNotifySecret(): Promise<string> { return taskControl.getTaskNotifySecret(tenant(this)); }
   revealTaskNotifySecret(): Promise<{ secret: string }> { return taskControl.revealTaskNotifySecret(tenant(this)); }
   rotateTaskNotifySecret(): Promise<{ secret: string }> { return taskControl.rotateTaskNotifySecret(tenant(this)); }
+  async scanOpsRuns(q: Parameters<typeof import("./tenant/runs-index.ts").scanOpsRuns>[2]) {
+    const { scanOpsRuns } = await import("./tenant/runs-index.ts");
+    if (runtime.neverInitialized(tenant(this))) return null;
+    const { id } = accounts.requireProfile(tenant(this));
+    const sql = this.ctx.storage.sql;
+    return { ...scanOpsRuns(sql, id, q), admission: q.failures ? null : admission.opsAdmissionCounts(sql, q) };
+  }
+  async listUsers(query: users.UsersListQuery = {}) {
+    const users = await import("./tenant/users.ts");
+    accounts.requireProfile(tenant(this));
+    return users.listUsers(this.ctx.storage.sql, query);
+  }
+  async getUser(id: string) {
+    const users = await import("./tenant/users.ts");
+    accounts.requireProfile(tenant(this));
+    return users.getUser(this.ctx.storage.sql, id);
+  }
+  async linkUserAliases(userId: string, aliases: string[]) {
+    const users = await import("./tenant/users.ts");
+    accounts.requireProfile(tenant(this));
+    return this.ctx.storage.transactionSync(() => users.linkUserAliases(this.ctx.storage.sql, userId, aliases));
+  }
+  async unlinkUserAlias(userId: string, alias: string) {
+    const users = await import("./tenant/users.ts");
+    accounts.requireProfile(tenant(this));
+    return this.ctx.storage.transactionSync(() => users.unlinkUserAlias(this.ctx.storage.sql, userId, alias));
+  }
+  async purgeUser(userId: string) {
+    const users = await import("./tenant/users.ts");
+    accounts.requireProfile(tenant(this));
+    return this.ctx.storage.transactionSync(() => users.purgeUser(this.ctx.storage.sql, userId));
+  }
+  async listGoals(opts?: Parameters<typeof goals.listGoals>[1]) {
+    const goals = await import("./tenant/goals.ts");
+    accounts.requireProfile(tenant(this));
+    return goals.listGoals(this.ctx.storage.sql, opts);
+  }
+  async getGoal(slug: string) {
+    const goals = await import("./tenant/goals.ts");
+    accounts.requireProfile(tenant(this));
+    return goals.getGoal(this.ctx.storage.sql, slug);
+  }
+  async upsertGoal(slug: string, raw: unknown) {
+    const goals = await import("./tenant/goals.ts");
+    accounts.requireProfile(tenant(this));
+    return this.ctx.storage.transactionSync(() => goals.upsertGoal(this.ctx.storage.sql, slug, raw));
+  }
+  async deleteGoal(slug: string) {
+    const goals = await import("./tenant/goals.ts");
+    accounts.requireProfile(tenant(this));
+    return goals.deleteGoal(this.ctx.storage.sql, slug);
+  }
+  async recordCustomerEvent(input: unknown) {
+    const goals = await import("./tenant/goals.ts");
+    accounts.requireProfile(tenant(this));
+    return goals.recordCustomerEvent(tenant(this), input);
+  }
+  async listCustomerEvents(query: goals.EventsListQuery = {}) {
+    const goals = await import("./tenant/goals.ts");
+    accounts.requireProfile(tenant(this));
+    return goals.listEvents(this.ctx.storage.sql, query);
+  }
+  // Keep listing and aggregation off the cold path. Report ingestion imports only the synchronous writer.
+  async queryRuns(query: RunsListQuery) {
+    accounts.requireProfile(tenant(this));
+    const { listRuns } = await import("./tenant/runs-index.ts");
+    return listRuns(this.ctx.storage.sql, query);
+  }
+  async summarizeRuns(query: RunsSummaryQuery) {
+    accounts.requireProfile(tenant(this));
+    const { summarize } = await import("./tenant/runs-index.ts");
+    return summarize(this.ctx.storage.sql, query);
+  }
+  async otelExport(action: "get" | "set" | "delete" | "test", agentId?: string, input?: unknown) {
+    return (await import("./tenant/otel.ts")).otelExport(tenant(this), action, agentId, input);
+  }
   reportRunStates(agentId: string, reports: RunReport[]): Promise<void> { return agents.reportRunStates(tenant(this), agentId, reports); }
 
   async listAgents(): Promise<AgentListEntry[]>;
@@ -500,6 +609,7 @@ export class TenantDO extends DurableObject<Env> {
   saveConsoleAccount(input: Parameters<typeof accounts.saveConsoleAccount>[1]): ReturnType<typeof accounts.saveConsoleAccount> { return accounts.saveConsoleAccount(tenant(this), input); }
   linkConsoleAccountToTenant(input: Parameters<typeof accounts.linkConsoleAccountToTenant>[1]): ReturnType<typeof accounts.linkConsoleAccountToTenant> { return accounts.linkConsoleAccountToTenant(tenant(this), input); }
   registerOpsTenant(input: Parameters<typeof ops.registerOpsTenant>[1]): Promise<OpsRegisteredTenant> { return ops.registerOpsTenant(tenant(this), input); }
+  listOpsSearchTenants(start: string, limit: number) { return ops.listOpsSearchTenants(tenant(this), start, limit); }
   listOpsTenants(): Promise<OpsRegisteredTenant[]> { return ops.listOpsTenants(tenant(this)); }
   getOpsRollup(req: { lookbackDays: number; usageSinceDay: string; windows: OpsRollupWindow[] }): Promise<OpsRollupCapture | null> { return ops.getOpsRollup(tenant(this), req); }
   getOpsSnapshot(lookbackDays = 400, opts?: { currentFromMs?: number; currentUntilMs?: number; previousFromMs?: number }): ReturnType<typeof ops.getOpsSnapshot> { return ops.getOpsSnapshot(tenant(this), lookbackDays, opts); }
@@ -512,4 +622,17 @@ export class TenantDO extends DurableObject<Env> {
   claimNewCustomerAlerts(input: { signup: boolean; now?: number; dryRun?: boolean }): Promise<{ signup: boolean; firstApiRun: FirstApiRun | null }> { return ops.claimNewCustomerAlerts(tenant(this), input); }
   checkFundingAlerts(options: { operator?: boolean; now?: number } = {}): Promise<FundingHeadroom | null> { return ledger.checkFundingAlerts(tenant(this), options); }
   noteFundingBlocked(input: Parameters<typeof ledger.noteFundingBlocked>[1]): Promise<{ alerted: boolean }> { return ledger.noteFundingBlocked(tenant(this), input); }
+  async enqueueObsRecords(envelopes: import("./observability/records.ts").ObsOutboxEnvelope[], options?: { now?: number; flushNow?: boolean }): Promise<{ enqueued: number; deduplicated: number; dropped: number }> {
+    const res = await obsOutbox.enqueueObsRecords(tenant(this), envelopes, options);
+    if (res.enqueued > 0 && !options?.flushNow) {
+      this.ctx.waitUntil(obsOutbox.drainObsOutbox(tenant(this)).catch(() => {}));
+    }
+    return res;
+  }
+  flushObsOutbox(options?: { now?: number }): Promise<number | null> {
+    return obsOutbox.drainObsOutbox(tenant(this), options);
+  }
+  getObsCoverage(options?: { now?: number }): Promise<ReturnType<typeof obsOutbox.readObsDeliveryCoverage>> {
+    return Promise.resolve(obsOutbox.readObsDeliveryCoverage(tenant(this), options));
+  }
 }

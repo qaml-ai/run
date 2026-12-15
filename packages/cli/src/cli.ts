@@ -28,7 +28,10 @@ Agents (an agent is its key or its id, agt_…)
   agents upsert <key> [--model m] [--instructions text] [--builtins a,b] [--config file.json]
                                    Create the agent, or bring it to this configuration
   agents delete <agent> --yes      Delete it with its history and files
-  run <agent> <prompt…> [--no-wait] [--steer] [--idempotency-key k] [--max-steps n] [--spend-limit usd]
+  run <agent> <prompt…> [--no-wait] [--steer] [--idempotency-key k] [--max-steps n]
+      [--spend-limit <usd|none|unlimited>] [--max-output-tokens <n|none|unlimited>]
+      [--max-turn-output-tokens <n|none|unlimited>] [--stream-idle-timeout <s|none|unlimited>]
+      [--max-turn-duration <s|none|unlimited>] [--max-identical-tool-calls <n|none|unlimited>]
                                    Run and print the reply
   stream <agent> <prompt…>         Run and print the reply as it is written
   history <agent> [--limit n] [--after seq]
@@ -81,6 +84,9 @@ const OPTIONS = {
   all: { type: "boolean" }, provider: { type: "string" },
   model: { type: "string" }, instructions: { type: "string" }, builtins: { type: "string" }, config: { type: "string" },
   "no-wait": { type: "boolean" }, steer: { type: "boolean" }, "idempotency-key": { type: "string" },
+  "max-output-tokens": { type: "string" }, "max-turn-output-tokens": { type: "string" },
+  "stream-idle-timeout": { type: "string" }, "max-turn-duration": { type: "string" },
+  "max-identical-tool-calls": { type: "string" },
   "max-steps": { type: "string" }, "spend-limit": { type: "string" },
   limit: { type: "string" }, after: { type: "string" }, name: { type: "string" },
   run: { type: "boolean" }, "with-api-key": { type: "boolean" },
@@ -443,13 +449,15 @@ async function task(args: string[], flags: Flags, io: Io, api: () => CamelRun, p
   const usage = "Usage: camelrun task start|status|wait|logs|result|cancel (camelrun --help)";
   if (sub === "start") {
     if (!target || !rest.length) throw new UsageError("Usage: camelrun task start <agent> <prompt…> [--budget usd]");
-    const budget = flags.budget !== undefined ? usd(flags.budget, "--budget", { positive: true })! : usd(flags["spend-limit"], "--spend-limit", { positive: true }) ?? 1;
+    const options = runOptions(flags);
+    const budget = flags.budget !== undefined ? usd(flags.budget, "--budget", { positive: true })!
+      : options.spendLimitUsd === null ? null : usd(flags["spend-limit"], "--spend-limit", { positive: true }) ?? 1;
     const handle = await api().agents.get(target);
     // A handed-off task queues behind the account's busy-agents limit instead of failing with 429.
-    const run = await handle.submit(rest.join(" "), { ...runOptions(flags), spendLimitUsd: budget, admission: "queue" });
+    const run = await handle.submit(rest.join(" "), { ...options, spendLimitUsd: budget, admission: "queue" });
     const taskId = formatTaskId(handle.key, run.id);
     print({ taskId, agent: handle.key, runId: run.id, status: run.status, budgetUsd: budget, ...(run.queuePosition ? { queuePosition: run.queuePosition } : {}) },
-      () => `${taskId}\n${run.status}${run.queuePosition ? ` (queue position ${run.queuePosition})` : ""}, budget $${budget}. Follow it: camelrun task logs -f ${taskId}`);
+      () => `${taskId}\n${run.status}${run.queuePosition ? ` (queue position ${run.queuePosition})` : ""}, budget ${budget === null ? "unlimited" : `$${budget}`}. Follow it: camelrun task logs -f ${taskId}`);
     return 0;
   }
   if (!["status", "wait", "logs", "result", "cancel"].includes(sub ?? "")) throw new UsageError(usage);
@@ -607,10 +615,28 @@ function defaultReadSecret(prompt: string) {
 }
 
 function runOptions(flags: Flags): RunOptions {
-  const spend = usd(flags["spend-limit"], "--spend-limit");
+  const unlimited = (value?: string) => value === "none" || value === "unlimited";
+  const spend = unlimited(flags["spend-limit"]) ? null : usd(flags["spend-limit"], "--spend-limit");
+  const caps: RunOptions = {};
+  for (const [flag, field, min, max] of [
+    ["max-output-tokens", "maxOutputTokens", 1, 10_000_000],
+    ["max-turn-output-tokens", "maxTurnOutputTokens", 1, 10_000_000],
+    ["stream-idle-timeout", "streamIdleTimeoutSeconds", 1, 3600],
+    ["max-turn-duration", "maxTurnDurationSeconds", 1, 7200],
+    ["max-identical-tool-calls", "maxIdenticalToolCalls", 2, 100],
+  ] as const) {
+    const value = flags[flag];
+    if (value === undefined) continue;
+    const cap = unlimited(value) ? null : Number(value);
+    if (cap !== null && (!Number.isInteger(cap) || cap < min || cap > max)) {
+      throw new UsageError(`--${flag} takes an integer from ${min} to ${max}, none or unlimited`);
+    }
+    caps[field] = cap;
+  }
   return {
     ...(flags["idempotency-key"] ? { idempotencyKey: flags["idempotency-key"] } : {}),
     ...(flags["max-steps"] ? { maxSteps: num(flags["max-steps"], "--max-steps") } : {}),
+    ...caps,
     ...(spend !== undefined ? { spendLimitUsd: spend } : {}),
   };
 }

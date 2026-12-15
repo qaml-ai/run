@@ -11,7 +11,7 @@ export function outboxBackoffMs(attempts: number, maxMs = DEFAULT_OUTBOX_MAX_BAC
 
 export interface SqlOutboxOptions<Row extends { attempts: number }> {
   sql: SqlStorage;
-  table: "settlements" | "parent_notifications" | "app_webhook_deliveries" | "tenant_webhook_deliveries";
+  table: "settlements" | "parent_notifications" | "app_webhook_deliveries" | "tenant_webhook_deliveries" | "otel_outbox";
   keyWhere: string;
   keyParams: (row: Row) => SqlStorageValue[];
   rows: Row[];

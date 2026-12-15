@@ -5,7 +5,8 @@
  * `agent/import-history-input.ts`, and `AgentDO`, returning cursor-bounded JSON <= 40-48 KB.
  */
 import type { RegisterFn, Signal, ToolAnn } from "./lib/hosted-tool.ts";
-import { z } from "zod";
+import * as z from "zod";
+import { pickDefined } from "./lib/pick-defined.ts";
 import { readAgentDeletionForTenant } from "./agent-deletion.ts";
 import { normalizeImportHistoryInput } from "./agent/import-history-input.ts";
 import { getAgentStub } from "./agent/shared.ts";
@@ -44,8 +45,8 @@ const DESTRUCTIVE_ANN: ToolAnn = { readOnlyHint: false, destructiveHint: true, o
 
 const reposToolSchemas = lazy(() => ({
   reposRead: z.object({
-    action: z.enum(["get", "history", "diff", "read_all", "list_tokens"]).describe("Operation"),
-    repoId: z.string().min(1).describe("Repository ID"),
+    action: z.enum(["get", "history", "diff", "read_all", "list_tokens"]),
+    repoId: z.string().min(1),
     ref: z.string().min(1).optional().describe("Branch ref for history"),
     at: z.string().min(1).optional().describe("Ref or commit for read_all"),
     from: z.string().min(1).optional().describe("Base ref/commit for diff"),
@@ -59,7 +60,7 @@ const reposToolSchemas = lazy(() => ({
     cursor: z.string().optional().describe("Pagination cursor"),
   }),
   reposWrite: z.object({
-    action: z.enum(["create", "delete", "fork", "refs", "lease", "restore", "write_batch", "upload_blob"]).describe("Operation"),
+    action: z.enum(["create", "delete", "fork", "refs", "lease", "restore", "write_batch", "upload_blob"]),
     repoId: z.string().min(1).optional().describe("Repository ID (required except for create)"),
     name: z.string().min(1).optional().describe("Repository name (create, fork)"),
     confirm: z.boolean().optional().describe("Required true for delete, restore, and refs delete"),
@@ -75,7 +76,7 @@ const reposToolSchemas = lazy(() => ({
     release: z.boolean().optional().describe("Release lease"),
     targetCommit: z.string().min(1).optional().describe("Commit hash to restore"),
     author: z.string().min(1).optional().describe("Commit author for write_batch"),
-    message: z.string().optional().describe("Commit message"),
+    message: z.string().optional(),
     puts: z
       .array(
         z.object({
@@ -92,35 +93,35 @@ const reposToolSchemas = lazy(() => ({
     moves: z.array(z.object({ from: z.string().min(1), to: z.string().min(1) })).optional().describe("Paths to move for write_batch"),
     content: z.string().optional().describe("UTF-8 content for upload_blob"),
     base64: z.string().optional().describe("Base64 bytes for upload_blob"),
-    hash: z.string().optional().describe("Optional expected sha256 object hash for upload_blob"),
+    hash: z.string().optional().describe("Expected sha256 object hash for upload_blob"),
   }),
   swarmsRead: z.object({
     action: z.enum(["list"]).optional().describe("Operation (default list)"),
-    status: z.enum(["running", "completed", "failed", "cancelled"]).optional().describe("Filter by status"),
-    limit: z.number().int().min(1).max(100).optional().describe("Swarms per page (1-100, default 25)"),
+    status: z.enum(["running", "completed", "failed", "cancelled"]).optional(),
+    limit: z.number().int().min(1).max(100).optional().describe("Swarms per page (default 25)"),
     cursor: z.string().optional().describe("Pagination cursor"),
   }),
   swarmsWrite: z.object({
-    action: z.enum(["delete"]).describe("Operation"),
+    action: z.enum(["delete"]),
     swarmId: z.string().min(1).describe("Swarm ID (swm_... or swarm:swm_...)"),
     confirm: z.boolean().optional().describe("Must be true to delete the swarm"),
   }),
   agentMaintenanceRead: z.object({
-    action: z.enum(["list_runs", "get_deletion"]).describe("Operation"),
+    action: z.enum(["list_runs", "get_deletion"]),
     agent: z.string().min(1).describe("Agent key or id (agt_...)"),
-    status: z.enum(["queued", "running", "input_required", "completed", "failed", "cancelled"]).optional().describe("Filter runs by status"),
+    status: z.enum(["queued", "running", "input_required", "completed", "failed", "cancelled"]).optional(),
     limit: z.number().int().min(1).max(64).optional().describe("Runs per page (1-64, default 25)"),
     cursor: z.string().optional().describe("Pagination cursor for list_runs"),
-    detail: z.boolean().optional().describe("Return full run records instead of compact summaries (default false)"),
+    detail: z.boolean().optional().describe("Full runs (default compact)"),
   }),
   agentMaintenanceWrite: z.object({
-    action: z.enum(["ensure_repo", "compact", "reset_context", "import_history"]).describe("Operation"),
+    action: z.enum(["ensure_repo", "compact", "reset_context", "import_history"]),
     agent: z.string().min(1).describe("Agent key or id (agt_...)"),
     confirm: z.boolean().optional().describe("Required true for reset_context and import_history"),
     summary: z.string().optional().describe("Custom summary for compact or reset_context"),
     keepLast: z.number().int().min(0).optional().describe("Recent entries to keep uncompacted"),
     messages: z.array(z.record(z.string(), z.unknown())).optional().describe("Stored messages for import_history"),
-    append: z.boolean().optional().describe("Append to existing history instead of requiring empty history"),
+    append: z.boolean().optional().describe("Allow nonempty history and append"),
     compaction: z
       .object({ id: z.string(), upToSeq: z.number(), summary: z.string(), createdAt: z.number() })
       .nullable()
@@ -136,12 +137,6 @@ export interface ReposSwarmsAgentToolDeps {
   tenantStub: TenantStub;
   cfs: CamelFsClient;
   register: RegisterFn<[Signal]>;
-}
-
-function pickDefined<T extends Record<string, unknown>>(obj: T): { [K in keyof T]?: Exclude<T[K], undefined> } {
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(obj)) if (v !== undefined) out[k] = v;
-  return out as { [K in keyof T]?: Exclude<T[K], undefined> };
 }
 
 function decodeBase64Strict(raw: string): Uint8Array {

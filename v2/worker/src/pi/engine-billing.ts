@@ -1,3 +1,5 @@
+import { forwardAdmission } from "../admission-events.ts";
+import { readAdmissionOrigin } from "../agent/shared.ts";
 // PiAgentEngine usage and billing: slots, VM time, tool and browser usage, paid-tool admission, run admission, pending costs.
 // Moved verbatim from the PiAgentEngine class: each function takes the instance as `t` (see ./engine-context.ts).
 import type { Engine } from "./engine-context.ts";
@@ -9,6 +11,7 @@ import { BROWSER_PRICE_USD_PER_HOUR, browserCostUsd, cdpBrowserProvider, cdpEndp
 import { createBrowserSessionManager, type BrowserSessionManager } from "../browser-session/engine.ts";
 import type { SessionBill } from "../browser-session/manager.ts";
 import type { SessionUsageIdentity } from "../browser-session/store.ts";
+import { recordRunResponses } from "../agent/run-responses.ts";
 import { randomId } from "../crypto.ts";
 import { logSettlementFailure } from "../settlement.ts";
 import { assertByokInfraFunds, platformCreditReserve } from "../tenant/shared.ts";
@@ -233,6 +236,7 @@ export function recordWebSearch(t: Engine, outcome: Pick<SearchOutcome, "provide
   tracker.usage.webSearches = (tracker.usage.webSearches ?? 0) + 1;
   tracker.usage.webSearchUsd = Number(((tracker.usage.webSearchUsd ?? 0) + priceUsd).toFixed(8));
   tracker.usage.costUsd = Number((tracker.usage.costUsd + priceUsd).toFixed(8));
+  t.obsCapture?.onToolCost(callId, priceUsd);
   renewConcurrencySlotIfDue(t, tracker);
   persistTrackerProgress(t, tracker);
 }
@@ -311,6 +315,7 @@ export function recordBrowserUsage(t: Engine, usage: BrowserUsage, callId: strin
   if (priceUsd > 0) {
     tracker.usage.browserUsd = Number(((tracker.usage.browserUsd ?? 0) + priceUsd).toFixed(8));
     tracker.usage.costUsd = Number((tracker.usage.costUsd + priceUsd).toFixed(8));
+    t.obsCapture?.onToolCost(callId, priceUsd);
   }
   renewConcurrencySlotIfDue(t, tracker);
   persistTrackerProgress(t, tracker);
@@ -443,6 +448,12 @@ export async function cdpEndpointFor(t: Engine, cfg: AgentConfig): Promise<Retur
 /** This agent's interactive browser sessions (`browser-session/`): one manager per object. */
 export function browserSessions(t: Engine): BrowserSessionManager {
   t.browserSessionManager ??= createBrowserSessionManager({
+    onLimitRefusal(runId, detail, limitValue, observedValue) {
+      const cfg = t.host.getConfig();
+      forwardAdmission(t.host, cfg.tenantId, { kind: "browser_limit", errorCode: "browser_session_limit",
+        agentId: cfg.id, runId: runId ?? undefined, actor: sessionUsageIdentity(t, runId)?.actor, detail, limitValue, observedValue,
+        origin: runId ? readAdmissionOrigin(t.host.ctx.storage.sql, runId) : "agent" });
+    },
     env: t.host.env,
     sql: t.host.ctx.storage.sql,
     alarmJobs: t.host.alarmJobs,
@@ -658,14 +669,42 @@ export async function handleBillingUsage(t: Engine, ev: BillingUsageEvent): Prom
   tracker.usage.costUsd = Number((tracker.usage.costUsd + costUsd).toFixed(8));
   tracker.usage.costSource = mergeCostSource(tracker.usage.costSource, costSource);
   if (ev.reasoningRetried) tracker.usage.reasoningRetries = (tracker.usage.reasoningRetries ?? 0) + 1;
+  const estimateUsd = (ev.costPending?.estimateUsd ?? 0) + (ev.costPending?.retry?.estimateUsd ?? 0);
+  const obsCostStatus: import("../observability/records.ts").CostStatus = tracker.usage.byok
+    ? "free"
+    : ev.costPending
+      ? "pending"
+      : ev.costUnknown
+        ? "unpriced"
+        : ev.costSource === "estimate"
+          ? "estimated"
+          : costUsd > 0
+            ? "billed"
+            : "free";
+  t.obsCapture?.recordModelBilling({
+    costUsd: tracker.usage.byok || obsCostStatus === "pending" ? 0 : costUsd,
+    costEstimateUsd: Number((ev.costPending ? costUsd + estimateUsd : costUsd).toFixed(8)),
+    costStatus: obsCostStatus,
+  });
+  // Persist the breakdown and the matching totals together, before any pending-cost RPC.
+  // A pending receipt also persists generationSpend after delivery, without a second response.
+  let recorded = false;
+  const save = () => {
+    persistTrackerProgress(t, tracker);
+    if (recorded) return;
+    recordRunResponses(t.host.ctx.storage.sql, tracker.runId, ev, !!tracker.usage.byok, costUsd, costSource, tracker.otel);
+    recorded = true;
+  };
   if ((ev.costPending || ev.costUnknown) && !tracker.usage.byok) {
     if (tracker.spendLimitUsd !== null) tracker.generationSpend ??= { estimates: {}, confirmedUsd: 0 };
+    // MONEY: make the token counts durable before the pending-cost RPC yields to cancellation.
+    t.host.ctx.storage.transactionSync(save);
     await owePendingCost(t, cfg, ev, `${tracker.runId}:${ev.taskId}${response}`, tracker.actor, tracker.generationSpend);
   }
 
   if (tracker.actor) {
     t.host.ctx.storage.transactionSync(() => {
-      persistTrackerProgress(t, tracker);
+      save();
       t.host.enqueueAppWebhook(cfg.tenantId, "usage.recorded", {
         agentId: cfg.id,
         runId: tracker.runId,
@@ -681,7 +720,7 @@ export async function handleBillingUsage(t: Engine, ev: BillingUsageEvent): Prom
     });
     void t.host.scheduleNextAlarm().catch((error) => console.error("scheduleNextAlarm failed", error));
   } else {
-    persistTrackerProgress(t, tracker);
+    t.host.ctx.storage.transactionSync(save);
   }
 }
 

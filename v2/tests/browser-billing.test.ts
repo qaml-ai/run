@@ -80,6 +80,9 @@ describe("browser billing in a run", () => {
     assert.equal(chromium.usage.browserCalls, 1);
     assert.equal(chromium.usage.browserMs, 30000);
     assert.equal(chromium.usage.browserUsd, 0.001);
+    const { totals } = await agent.getRun(chromium.id, { include: "responses" });
+    assert.equal(totals?.toolCostUsd, 0.001);
+    assert.equal(totals?.reconciles, true);
     assert.ok(chromium.usage.costUsd >= 0.001, `costUsd ${chromium.usage.costUsd}`);
 
     const kitesurf = await agent.run('[CALL:browser_markdown {"url":"https://example.com/b?ms=40000"}]');

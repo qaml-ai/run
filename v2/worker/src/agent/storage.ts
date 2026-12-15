@@ -12,10 +12,12 @@ import { deliverWorkflowDelegateSlot, resumeInterruptedWorkflows } from "./workf
 import { recordCamelRunAnalytics } from "../analytics.ts";
 import { BROWSER_REAP_JOB } from "../browser-session/engine.ts";
 import type { AlarmJob } from "../lib/alarm-jobs.ts";
+import { ensureObsPendingSchema } from "../observability/call-capture.ts";
 import { PARENT_NOTIFY_SCHEMA } from "../pi/parent-notify-outbox.ts";
 import { PiAgentEngine } from "../pi/agent-engine.ts";
 import { hasRunningVerification } from "../pi/engine-verify.ts";
 import { ensureRunSettlementColumn, SETTLEMENT_OUTBOX_SCHEMA } from "../pi/settlement-outbox.ts";
+import { OTEL_TOOLS_SCHEMA } from "../otel-encoder.ts";
 import { RUN_REPORT_SCHEMA } from "../pi/run-report-outbox.ts";
 import { ApiError, type AgentConfig } from "../types.ts";
 import { headerSealState, needsHeaderSealing, openConfigHeaders, sealConfigHeaders } from "../lib/tool-header-seal.ts";
@@ -257,6 +259,11 @@ export function ensureSql(t: Agent): void {
         billing_key_scope TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status, started_at ASC);
+      CREATE TABLE IF NOT EXISTS run_responses (
+        run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+        usage_json TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_run_responses ON run_responses(run_id);
       CREATE TABLE IF NOT EXISTS run_files (
         run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
         files_json TEXT NOT NULL
@@ -393,6 +400,7 @@ export function ensureSql(t: Agent): void {
     `);
   t.ctx.storage.sql.exec(SETTLEMENT_OUTBOX_SCHEMA);
   t.ctx.storage.sql.exec(RUN_REPORT_SCHEMA);
+  t.ctx.storage.sql.exec(OTEL_TOOLS_SCHEMA);
   t.ctx.storage.sql.exec(PARENT_NOTIFY_SCHEMA);
   t.ctx.storage.sql.exec(PARKED_WAITS_SCHEMA);
   // Close any orphaned open rows from the retired #1820 async_tool_calls path on pre-existing DOs.
@@ -447,12 +455,16 @@ function ensureColumns(sql: SqlStorage, table: string, specs: ReadonlyArray<read
   ]);
   ensureColumns(t.ctx.storage.sql, "schedules", [["time_zone", "TEXT"]]);
   ensureColumns(t.ctx.storage.sql, "app_webhook_deliveries", [["required", "INTEGER NOT NULL DEFAULT 1"]]);
+  ensureColumns(t.ctx.storage.sql, "run_responses", [["trace_json", "TEXT"]]);
+  ensureColumns(t.ctx.storage.sql, "run_reports", [["meta_json", "TEXT"]]);
   const addedRunsCols = ensureColumns(t.ctx.storage.sql, "runs", [
+    ["config_hash", "TEXT"],
     ["spend_limit_usd", "REAL"],
     ["actor", "TEXT"],
     ["session_budget_usd", "REAL"],
     ["origin_json", "TEXT"],
     ["baseline_entry_id", "INTEGER"],
+    ["run_limits_json", "TEXT"],
     ["pi_progress_json", "TEXT"],
     ["output_schema_retries", "INTEGER"],
     // A run's verify step and its result (lib/run-verify.ts).
@@ -460,6 +472,8 @@ function ensureColumns(sql: SqlStorage, table: string, specs: ReadonlyArray<read
     ["verification_json", "TEXT"],
     ["output_grade_json", "TEXT"],
     ["outcome_json", "TEXT"],
+    // NULL on runs created before per-response metering.
+    ["records_responses", "INTEGER"],
     ["billing_model", "TEXT"],
     ["billing_key_scope", "TEXT"],
     ["agent_seg_started_at", "INTEGER"],
@@ -467,6 +481,7 @@ function ensureColumns(sql: SqlStorage, table: string, specs: ReadonlyArray<read
     ["supersedes_inputs", "INTEGER"],
     // Per-tenant admission queue state: 'enqueuing' | 'waiting_slot' | 'admitted' | NULL.
     ["admission_state", "TEXT"],
+    ["admission_origin", "TEXT NOT NULL DEFAULT 'api'"],
     // Epoch ms when the run entered the per-tenant admission queue.
     ["queued_at", "INTEGER"],
     // Workspace checkpoint state (`{ pending?: boolean; skipped?: Array<{ path, size, limit? }> }`) for swarm settle.
@@ -500,6 +515,7 @@ function ensureColumns(sql: SqlStorage, table: string, specs: ReadonlyArray<read
   t.ctx.storage.sql.exec(
     `CREATE INDEX IF NOT EXISTS idx_step_cache_delivery ON step_cache(scope, delivery_seq) WHERE delivery_seq IS NOT NULL`,
   );
+  ensureObsPendingSchema(t.ctx.storage.sql);
   t.sqlReady = true;
   startAlarmJobs(t);
 

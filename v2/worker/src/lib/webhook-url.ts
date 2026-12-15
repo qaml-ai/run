@@ -173,8 +173,15 @@ export interface SafePublicUrlOptions {
   allowTestLoopback?: boolean;
   /** Subject label used in error messages (default: `"Webhook URL"`). */
   label?: string;
+  includeValue?: boolean;
   /** Error factory for blocked or invalid URLs (default: `ApiError(400, "invalid_webhook_url", msg)`). */
   createError?: (message: string) => Error;
+}
+
+function formatUrlSubject(label: string, rawUrl: unknown, includeValue?: boolean) {
+  if (!includeValue || typeof rawUrl !== "string") return label;
+  const value = rawUrl.replace(/[\r\n\t]+/g, " ");
+  return label + " " + JSON.stringify(value.length > 80 ? value.slice(0, 77) + "..." : value);
 }
 
 /**
@@ -198,11 +205,12 @@ export function assertSafePublicUrl(rawUrl: unknown, opts: SafePublicUrlOptions 
     throw createError(`${label} exceeds ${maxLength} characters`);
   }
 
+  const subject = formatUrlSubject(label, rawUrl, opts.includeValue && !trimmed.includes("@"));
   let parsed: URL;
   try {
     parsed = new URL(trimmed);
   } catch {
-    throw createError(`${label} is invalid`);
+    throw createError(`${subject} is invalid`);
   }
 
   // Checked before allowTestLoopback so http://user:pass@127.0.0.1/ is always rejected.
@@ -212,13 +220,13 @@ export function assertSafePublicUrl(rawUrl: unknown, opts: SafePublicUrlOptions 
 
   const rawHost = parsed.hostname;
   if (!rawHost) {
-    throw createError(`${label} is missing a hostname`);
+    throw createError(`${subject} is missing a hostname`);
   }
 
   // Strip IPv6 brackets and trailing FQDN dots.
   const host = rawHost.replace(/^\[(.*)\]$/, "$1").replace(/\.+$/, "").toLowerCase();
   if (!host) {
-    throw createError(`${label} hostname is empty`);
+    throw createError(`${subject} hostname is empty`);
   }
 
   if (opts.allowTestLoopback && parsed.protocol === "http:" && host === "127.0.0.1") {
@@ -230,25 +238,25 @@ export function assertSafePublicUrl(rawUrl: unknown, opts: SafePublicUrlOptions 
       throw createError(`Only http:// and https:// URLs are allowed (got ${parsed.protocol})`);
     }
   } else if (parsed.protocol !== "https:") {
-    throw createError(`${label}s must use https://`);
+    throw createError(`${subject === label ? label + "s" : subject} must use https://`);
   }
 
   // Check IP literals (WHATWG URL has already canonicalized decimal/octal/hex/short IPv4 spellings).
   const ipBytes = parseIpBytes(host);
   if (ipBytes) {
     if (isBlockedIpBytes(ipBytes)) {
-      throw createError(`${label} targets a blocked private or reserved IP address`);
+      throw createError(`${subject} targets a blocked private or reserved IP address`);
     }
     return parsed;
   }
 
   if (BLOCKED_HOSTNAMES.has(host) || BLOCKED_HOST_SUFFIXES.some((suffix) => host.endsWith(suffix))) {
-    throw createError(`${label} targets a blocked internal or local hostname`);
+    throw createError(`${subject} targets a blocked internal or local hostname`);
   }
 
   // Reject single-label non-IP hostnames (e.g. "http://redis/", "http://camelfsd:8790/").
   if (!host.includes(".")) {
-    throw createError(`${label} must use a public hostname`);
+    throw createError(`${subject} must use a public hostname`);
   }
 
   return parsed;

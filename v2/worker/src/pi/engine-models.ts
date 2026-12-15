@@ -14,12 +14,13 @@ import { agentChangeFingerprint as computeAgentChangeFingerprint, buildAgentChan
 import { createCloudflareImageProcessor } from "./camelfs-env.ts";
 import { persistPiImage, storedPiImage } from "./image-storage.ts";
 import { importChunks, importLegacyTranscriptToPi, type ImportedEntryMeta, type LegacyCompactionRow } from "./migrate.ts";
-import { buildPiModels, agentThinkingLevel, prefetchedCredentialsFor, resolveTenantByokProvider } from "./models.ts";
+import { buildPiModels, refreshGenerationSpend, agentThinkingLevel, prefetchedCredentialsFor, resolveTenantByokProvider } from "./models.ts";
 import { parsePiModelRef } from "../model-ids.ts";
 import { type ActiveRunTracker, BG } from "./engine-shared.ts";
 import { ensureExtensionsInstalled, getBlockedImagesStore, resolveEnabledTools, warnImagesOmitted } from "./engine-extensions.ts";
 import { hasPiRootConversation, recordEntryMeta } from "./engine-history.ts";
-import { getOrRehydrateActiveTracker, reattachActiveTracker } from "./engine-run-tracker.ts";
+import { buildBillingUsageEvent } from "./extensions.ts";
+import { getOrRehydrateActiveTracker, accrueTrackerAgentTime, reattachActiveTracker, streamPartial, runSpendUsd, trackBillingWork } from "./engine-run-tracker.ts";
 
 export async function ensureStarted(t: Engine): Promise<void> {
   if (!t.harness.isOpen()) await t.harness.pi();
@@ -250,6 +251,43 @@ export async function refreshModels(t: Engine, cfg: AgentConfig, opts?: {
     agentId: cfg.id,
     definitionSlug: cfg.definition ?? "",
     getRunId: () => t.activeTracker?.runId,
+    getRunStreamLimits: () => {
+      const tracker = getOrRehydrateActiveTracker(t);
+      if (!tracker) return null;
+      const { maxOutputTokens, maxTurnOutputTokens, streamIdleTimeoutSeconds, maxTurnDurationSeconds } = tracker.runLimits;
+      return {
+        spendLimitUsd: tracker.spendLimitUsd, priorRunSpendUsd: runSpendUsd(tracker),
+        maxOutputTokens, priorRunOutputTokens: tracker.usage.outputTokens,
+        maxTurnOutputTokens, streamIdleTimeoutSeconds, maxTurnDurationSeconds,
+      };
+    },
+    onAbortSettling: (done) => { trackBillingWork(t, done); },
+    onPartial: (taskId, message) => streamPartial(t, taskId, message),
+    onRunawayRetry: retry => {
+      const tracker = t.activeTracker;
+      if (tracker) t.host.recordAndBroadcastEvent(tracker.runId, "runaway.retry", {
+        runId: tracker.runId, ...retry, replaceFrom: tracker.accumulatedText.length,
+      });
+    },
+    onAbortedUsage: async (message, discarded) => {
+      const tracker = getOrRehydrateActiveTracker(t);
+      if (!tracker) return;
+      // MONEY: discarded attempts have no transcript entry. Count and settle each generation separately.
+      if (discarded) tracker.discardedResponses = (tracker.discardedResponses ?? 0) + 1;
+      await trackBillingWork(t, t.handleBillingUsage({
+        ...buildBillingUsageEvent(message, { conversationId: 0, taskId: tracker.generationTaskId ?? 0 }, "response"),
+        responseIndex: discarded ? `runaway-${tracker.discardedResponses}`
+          : tracker.generationAttempt > 0 ? `aborted-${tracker.generationAttempt}` : "aborted",
+      }));
+      if (discarded) {
+        // The terminal response will have only its own usage. Close this call before the next one starts.
+        const id = tracker.generationTaskId ?? 0;
+        t.obsCapture?.onAfterResponse(message, id);
+        if (tracker.generationSpend) await refreshGenerationSpend(t.host.env, cfg.tenantId, tracker.generationSpend);
+        accrueTrackerAgentTime(tracker);
+        t.obsCapture?.onBeforeRequest(id);
+      }
+    },
     getBillingMode: () => t.activeTracker ? (t.activeTracker.usage.byok ? "byok" : "platform") : "",
     keyScope,
     rawModel: cfg.model,
@@ -261,6 +299,7 @@ export async function refreshModels(t: Engine, cfg: AgentConfig, opts?: {
     onToolCallStart: (toolName) => {
       if (toolName === "bash") t.prewarmVm(t.host.getConfig(), "toolcall");
     },
+    onModelRetryAttempt: (event) => t.obsCapture?.recordModelRetryAttempt(event),
   });
   t.currentModelId = cfg.model;
   t.modelsNeedRefresh = false;

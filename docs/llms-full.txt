@@ -368,13 +368,16 @@ Standard error envelope:
   starter credit's model while the account has only starter credit, else the platform default. `accountDefaultModel`
   is the account default as set (`null` when none), `platformDefaultModel` the platform's.
 - `GET /v2/settings` (scope `tenant:read`) / `PATCH /v2/settings` (full access): account settings, OAuth refused as on
-  `/v2/me`. Today: the account default model (V2-L15) and Get started's state (V2-L20).
+  `/v2/me`. Includes the account default model (V2-L15) and setup state (V2-L20).
   ```json
   { "defaultModel": "anthropic/claude-sonnet-5-5", "platformDefaultModel": "azure/gpt-6-luna",
     "effectiveDefaultModel": "anthropic/claude-sonnet-5-5", "defaultModelAvailable": true,
     "agents": { "followDefault": 12, "ownModel": 430, "ownModelInKeySet": 3 },
     "setup": "done", "firstApiKeyRunAt": 1796310245000 }
   ```
+  `GET /v2/settings` includes `runLimits` when set. `PATCH /v2/settings` accepts just
+  `{"runLimits":{"maxCostUsd":2,"maxOutputTokens":20000}}`. This replaces the account's run defaults.
+  Send `{"runLimits":null}` to clear them or omit `runLimits` to keep them.
   `defaultModel: null` follows the platform default, or, while the account has only starter credit, the model that
   credit pays for (`starterCreditModel` is set then). `agents` counts every agent of the account: those that follow
   the default, those with a model of their own, and how many of those use a model key set. `PATCH` takes `{ "defaultModel": "<model id>" | null }`; a field
@@ -537,6 +540,7 @@ when the response omits cost. Estimates use live rates, including UTC price wind
     "repoId": "optional-repo-id",
     "branch": "refs/heads/main",
     "spendLimitUsd": 10,
+    "runLimits": { "maxCostUsd": 2 },
     "idleTtlSeconds": 86400,
     "dreaming": { "enabled": false, "idleSeconds": 3600 }
   }
@@ -642,7 +646,40 @@ when the response omits cost. Estimates use live rates, including UTC price wind
   browser sessions: sealed in the agent for the run, applied to their origin only, removed from every session
   (cookies included) when the run ends, and never logged or returned. Not with `whileRunning: "steer"`, and not on
   `POST /v2/runs` (400).
-  The optional `spendLimitUsd` stops a run when metered usage reaches the limit. Charges from a model response or VM command that crosses the limit still count. A limit of zero stops the run before calling the model. A request that supplies a limit must use `whileRunning: "queue"`. Steering an active run keeps its existing limit.
+  **Run limits.** Set `runLimits` on a definition or with `PUT /v2/agents/:key` for the agent's own runs.
+  The object replaces the saved overrides. Send `runLimits: null` to clear them. The agent's separate
+  `spendLimitUsd` applies to helper agents.
+
+  Both `POST /v2/agents/:idOrKey/runs` and stateless `POST /v2/runs` accept `runLimits` or any of its
+  fields at the top level. Each field uses the first value supplied in this order — flat run override,
+  nested run override, agent (if any), account, platform. For example, `{"prompt":"Summarize","maxOutputTokens":500}`
+  changes only the output budget. An agent's `RunRecord.runLimits` shows the overrides while queued and the
+  resolved limits once started. Use `whileRunning: "queue"` for overrides. Steering keeps the active limits.
+
+  Platform defaults and accepted values
+
+  | Field | Default | Range |
+  | --- | --- | --- |
+  | `maxCostUsd` | `null` | Positive USD, or zero on one run to stop before the model call |
+  | `maxOutputTokens` | `null` (unlimited) | 1–10000000 across all turns |
+  | `maxTurnOutputTokens` | `null` | 1–10000000 per model turn |
+  | `streamIdleTimeoutSeconds` | 300 | 1–3600 seconds without provider stream activity |
+  | `maxTurnDurationSeconds` | 600 | 1–7200 seconds per model stream |
+  | `maxIdenticalToolCalls` | 4 | 2–100 consecutive identical tool rounds |
+
+  All fields except cost take integers. A field set to `null` disables its inherited limit. Model ceilings
+  and account funding still apply. On a run, `spendLimitUsd` aliases flat `maxCostUsd` and both must agree
+  if supplied together. Use `spendLimitUsd: null` or `maxCostUsd: null` to opt out of the cost cap.
+
+  A stream can stop mid-response with `spend_limit_exceeded` (cost), `output_limit_exceeded` (run or turn
+  tokens), `model_stream_stalled` (idle or duration) or `runaway_output` (repetition or model ceiling).
+  On repetition, camelRun discards the response and retries the same request up to twice within run
+  limits. Agent streams emit `runaway.retry` with `runId`, `attempt` (2 or 3), `channel` (`toolcall`, `text`
+  or `thinking`), `reason` and `replaceFrom`. Truncate accumulated text to `replaceFrom` UTF-16 code units
+  before appending new deltas. Only the accepted response can invoke tools. Repeated identical or
+  alternating tool rounds stop with `tool_loop_detected`. Usage includes interrupted attempts. Direct
+  model costs based on missing token counts carry `costSource: "estimate"`. Platform OpenRouter costs
+  use OpenRouter receipts.
 
   **Structured output and the output grader.** With an `outputSchema`, the model is asked for JSON of that shape and the run's `output` is the parsed answer. The final answer is also graded deterministically: it must parse as JSON (one fenced block is accepted) and validate against the JSON Schema. If it does not, the validation errors are sent back to the model as a new user message in the same run and it answers again, at most `outputSchemaRetries` times (default 0, so retries are opt-in; maximum 5). A user message queued meanwhile wins over the retry. Each retry is a normal model call: it is billed, counts toward agent time and `spendLimitUsd`, and `maxSteps` is counted per attempt. An answer that is still invalid after the last retry stands as the run's `text`/`output`, and the run still ends `completed`; read `outputGrade` to tell:
   ```json
@@ -795,7 +832,7 @@ when the response omits cost. Estimates use live rates, including UTC price wind
     webhook's `lastDelivery` (a failure adds to `consecutiveFailures`, a success resets it); recording it is best
     effort and never changes the answer. No other event has the type `webhook.test`, so `*` never gets it.
     `404 not_found`; `503 webhook_test_unavailable` while the account's runtime is still updating after a deploy.
-  - `usage.recorded` (for a run with an `actor`, from the agent's durable outbox: signed, retried on any non-2xx without a cap) comes once per model response: `agentId`, `runId`, `actor`, `context`, `model`, `kind` (`response` or `compaction`), `input`, `output`, `cacheRead`, `cost: { usd, source }` (`source` is `"openrouter"` when billed from OpenRouter's request data, `"estimate"` when OpenRouter omitted cost and fell back to estimates, or `"catalog"` for other providers). It never includes a web search's or browser call's cost.
+  - `usage.recorded` (for a run with an `actor`, from the agent's durable outbox: signed, retried on any non-2xx without a cap) comes once per model response: `agentId`, `runId`, `actor`, `context`, `model`, `kind` (`response` or `compaction`), `input`, `output`, `cacheRead`, `cost: { usd, source }` (`source` is `"openrouter"` for OpenRouter-reported costs, `"estimate"` for direct model costs based on missing token counts or informational BYOK estimates when OpenRouter omitted cost, and `"catalog"` for direct model costs based on provider-reported token counts). It never includes a web search's or browser call's cost.
   - `usage.tool_recorded` (opt-in: only an endpoint whose `events` names it gets it; `*` does not) comes once per answered web search, per browser tool call of a run with an `actor`, and once per interactive browser session opened by a run with an `actor` (its browser time, billed when it closes, wherever it closes), from the same outbox and signing. It is retried on 5xx, 429 and transport failures without a cap; any other 4xx is final (logged, not retried). `data`:
     - `kind: "search"`: `agentId`, `runId`, `actor`, `context`, `keyScope?`, `model` (`web_search:<provider>`), `provider` (the one that answered), `fallbackFrom?` (`[{ provider, code }]`: what failed first when a listed fallback answered), `searches: 1`, `billingMode` (`platform`; `byok` when the tenant's own search key answered, at `costUsd: 0`), `costUsd`, `callId`, `cost: { usd: costUsd, source: "catalog" }`. A search that failed on every provider is no event.
     - `kind: "browser"`: the same identity, `model` (`browser:<engine>`), `provider` (`cloudflare`, `browser-use` or `cdp`), `engine`, `browserMs` (`null` when Browser Run sent no `X-Browser-Ms-Used`; billed nothing), `billingMode` (`platform`; `byok` for tenant CDP or Browser Use keys at $0), `costUsd`, `callId` (`session:<sessionId>` for a session's time), `cost`. Browser Use adds `providerSessionId`, `proxyCountryCode` and, when available, `proxyUsedMb` and `browserCost`. A session's event carries the identity of the run that opened it (`runId`, `actor`, `context`, `keyScope?`, stored when it opened), `closedBy`: `close` (`browser_close`), `idle` (its idle timeout), `run_end` (an ephemeral session at its run's end), `agent_delete` or `max_lifetime` (4 hours after it opened), and `idleMs` (its open time with no browser call in flight); `closedInRunId` names the later run it was closed in, when that is not the opening run. Its time joins the opening run's `usage` only when it closes in that run; otherwise it is settled on its own. A session opened by a run without an `actor` (or outside a run) sends no event.

@@ -45,6 +45,10 @@ describe("swarm-repos unit checks", () => {
     const repo = normalizeSwarmRepoInput("repo_base1")!;
     assert.throws(() => assertNoSwarmRepoConflicts({ items: ["a"] }, repo, { agent: "a1" }, []), /cannot target an existing agent/i);
     assert.throws(() => assertNoSwarmRepoConflicts({ items: ["a"], branch: "inherit" }, repo, null, []), /conflicts/i);
+    assert.throws(() => assertNoSwarmRepoConflicts({ items: ["a"], branch: "none" }, repo, null, []),
+      { status: 400, code: "invalid_request" });
+    assert.throws(() => assertNoSwarmRepoConflicts({ items: ["a"], collect: ["a"] }, repo, null, []),
+      { status: 400, code: "collect_cross_lineage_unsupported" });
     assert.throws(() => assertNoSwarmRepoConflicts({ items: ["a"], fork: false }, repo, null, []), /conflicts/i);
     assert.throws(() => assertNoSwarmRepoConflicts({ items: ["a"], keepAgents: true }, repo, null, []), /conflicts/i);
     assert.throws(() => assertNoSwarmRepoConflicts({ items: ["a"] }, repo, { config: { repoId: "repo_other" } }, []), /conflicts/i);
@@ -574,6 +578,12 @@ export default {
 
     assert.equal((await api("POST", "/v2/swarms", { repo: srcRepoId, target: { config: { model: "mock/default" } }, items: ["x"] }, noRepoReadKey)).status, 403);
     assert.equal((await api("POST", "/v2/swarms", { repo: { id: srcRepoId, ref: "0".repeat(64) }, target: { config: { model: "mock/default" } }, items: ["x"] }, readWriteKey)).status, 404);
+
+    const incompatible = await api("POST", "/v2/swarms", {
+      repo: srcRepoId, target: { config: { model: "mock/default" } }, items: ["x"], collect: ["src/**"],
+    }, readWriteKey);
+    assert.equal(incompatible.status, 400, incompatible.text);
+    assert.equal(incompatible.json.error.code, "collect_cross_lineage_unsupported", incompatible.text);
 
     // F1: 64-hex historical commit pin resolves and forks cleanly at c1.
     const pinSwarm = await api("POST", "/v2/swarms", {

@@ -41,7 +41,7 @@ import { ApiError, type AuthContext, type Env } from "../../types.ts";
 import { emitDeploymentEvent, type DeploymentLifecycleType, type DeploymentRunEventType } from "./deployment-events.ts";
 import { CompatError, invalid, notFound } from "./errors.ts";
 import { NS_FILE } from "./files.ts";
-import { assertManagedModelNotRetired, isObj, normalizeMetadata, type Json } from "./mapping.ts";
+import { assertManagedModelNotRetired, isObj, normalizeAsyncTools, normalizeMetadata, type Json } from "./mapping.ts";
 import { NS_MEMSTORE } from "./memory.ts";
 import { rosterOf } from "./multiagent.ts";
 import { checkInitialOutcomes } from "./outcomes.ts";
@@ -135,6 +135,7 @@ export function renderDeployment(d: DeploymentDoc, state: StateDoc | null, now =
     id: p.id,
     agent: p.agent,
     archived_at: p.archived_at ?? null,
+    async_tools: p.async_tools ?? { type: "disabled" },
     created_at: p.created_at,
     description: p.description ?? null,
     environment_id: p.environment_id,
@@ -189,7 +190,7 @@ function lifecycle(env: Env, tenantId: string, d: DeploymentDoc, type: Deploymen
 
 // ---- Validation --------------------------------------------------------------------------------------------------
 
-const CREATE_FIELDS = new Set(["agent", "environment_id", "initial_events", "name", "budget", "description", "metadata", "resources", "schedule", "vault_ids"]);
+const CREATE_FIELDS = new Set(["agent", "async_tools", "environment_id", "initial_events", "name", "budget", "description", "metadata", "resources", "schedule", "vault_ids"]);
 
 function rejectUnknown(body: Json, allowed: ReadonlySet<string>, where = ""): void {
   for (const k of Object.keys(body)) if (!allowed.has(k)) throw invalid(`Failed to parse request body: unknown field "${where}${k}"`);
@@ -574,6 +575,7 @@ export async function createRunSession(
   const resources = d.camel.resourcesSealed ? JSON.parse(await openSecret(d.camel.resourcesSealed, vaultKeys(env))) as Json[] : [];
   const body: Json = {
     agent: p.agent,
+    async_tools: p.async_tools,
     environment_id: p.environment_id,
     ...(resources.length ? { resources } : {}),
     ...((p.vault_ids as string[] | undefined)?.length ? { vault_ids: p.vault_ids } : {}),
@@ -752,6 +754,7 @@ export function registerDeploymentRoutes(app: Hono<{ Bindings: Env }>, h: Deploy
     const description = checkDescription(body.description);
     const initialEvents = checkInitialEvents(body.initial_events);
     const schedule = checkSchedule(body.schedule);
+    const asyncTools = normalizeAsyncTools(body.async_tools);
     const budget = checkBudget(body.budget);
     const metadata = checkMetadata(body.metadata);
     const agent = await resolveAgentRef(cma.tenant, body.agent);
@@ -772,7 +775,7 @@ export function registerDeploymentRoutes(app: Hono<{ Bindings: Env }>, h: Deploy
       scopes: cma.auth.scopes });
     const d: DeploymentDoc = {
       deployment: {
-        id, agent, archived_at: null, budget, created_at: now, description, environment_id: environmentId, initial_events: initialEvents,
+        id, agent, archived_at: null, async_tools: asyncTools, budget, created_at: now, description, environment_id: environmentId, initial_events: initialEvents,
         metadata, name, paused_reason: null, resources: resources.public, schedule, updated_at: now, vault_ids: vaultIds,
       },
       camel: { keyId: key.id, keySealed: await sealSecret(key.token, vaultKeys(cma.env)), origin: cma.origin, resourcesSealed: resources.sealed },
@@ -830,6 +833,7 @@ export function registerDeploymentRoutes(app: Hono<{ Bindings: Env }>, h: Deploy
     if (body.description !== undefined) p.description = checkDescription(body.description);
     if (body.initial_events !== undefined) p.initial_events = checkInitialEvents(body.initial_events);
     if (body.schedule !== undefined) p.schedule = checkSchedule(body.schedule);
+    if (body.async_tools !== undefined) p.async_tools = normalizeAsyncTools(body.async_tools);
     if (body.budget !== undefined) p.budget = checkBudget(body.budget);
     if (body.metadata !== undefined) p.metadata = body.metadata === null ? {} : checkMetadata(body.metadata, p.metadata as Record<string, string>);
     if (body.agent !== undefined) {

@@ -11,6 +11,7 @@ import {
   type TranscriptContext,
 } from "@earendil-works/pi-ai";
 import type { JsonObject } from "@earendil-works/pi-durable";
+import { hasModelOutput, takeGeneration } from "./run-speed.ts";
 import { randomId } from "../crypto.ts";
 import { estimateTokens } from "../types.ts";
 import { LENGTH_CONTINUATION_MARKER, STRUCTURED_OUTPUT_MARKER } from "./run-input-markers.ts";
@@ -155,7 +156,8 @@ function unwrapMockCodemodeOutput(text: string): string {
   const failed = /^Script failed\nWall time [^\n]+\nOutput:\n\n?([\s\S]*)$/.exec(text);
   if (failed) {
     let body = failed[1]!.replace(/^\s*Script error:\n/, "");
-    body = body.replace(/\n\n(?:No tool calls were made\.|Tool calls made before the failure[\s\S]*)$/, "");
+    body = body.replace(/\n(?:Note: Any store\(\) changes made during this failed script were discarded\.|Missing store\(\) key\(s\):.*)(?:\nMissing store\(\) key\(s\):.*)?\s*$/, "");
+    body = body.replace(/\n+(?:No tool calls were made\.|No registered tools called;.*|Tool calls made before the failure[\s\S]*)\s*$/, "");
     return body.trim() || text;
   }
   return text;
@@ -496,6 +498,7 @@ function streamMockAssistantMessage(
   onToolCallStart?: (toolName: string) => void,
 ) {
   const stream = createAssistantMessageEventStream();
+  const generation = takeGeneration(signal);
   const begin = (fn: () => void | Promise<void>) => (delayMs > 0 ? setTimeout(fn, delayMs) : queueMicrotask(() => void fn()));
   begin(async () => {
     const partial: AssistantMessage = { ...message, content: [], stopReason: "stop" };
@@ -507,6 +510,7 @@ function streamMockAssistantMessage(
     }
 
     stream.push({ type: "start", partial: { ...partial } });
+    if (generation?.onOutput && hasModelOutput(message)) generation.onOutput();
 
     for (let i = 0; i < message.content.length; i++) {
       const block = message.content[i]!;
@@ -608,6 +612,7 @@ export function createMockProvider(options?: {
     );
   };
 
+  const streams = { stream: runStream, streamSimple: runStream };
   return createProvider({
     id: "mock",
     name: "Mock",
@@ -621,6 +626,6 @@ export function createMockProvider(options?: {
       },
     },
     models,
-    api: { stream: runStream, streamSimple: runStream },
+    api: streams,
   });
 }

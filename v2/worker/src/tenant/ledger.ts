@@ -11,6 +11,8 @@ import { expandModelAlias } from "../model-ids.ts";
 import { recordCamelRunAnalytics } from "../analytics.ts";
 import { recordCriticalSignal } from "../critical-signal.ts";
 import { BLOCK_ALERT_INTERVAL_MS, computeFundingHeadroom, fundingWarnings, isConfiguredFirstPartyTenant, type FundingHeadroom } from "../funding-guard.ts";
+import { buildErrorRecord } from "../observability/records.ts";
+import { enqueueObsRecords } from "./obs-outbox.ts";
 import { isProductionRuntime } from "../lib/runtime-env.ts";
 import { ApiError, type CostSource } from "../types.ts";
 import { TENANT_PENDING_COSTS_JOB, type TenantProfile, platformCreditReserve, roundUsd } from "./shared.ts";
@@ -1126,6 +1128,26 @@ export async function noteFundingBlocked(t: Tenant, input: { tenantId: string; c
     billingMode: input.billing,
   });
   console.warn(JSON.stringify({ event: "funding_blocked", tenantId: input.tenantId, code: input.code, model: input.model ?? null, billing: input.billing, surface: input.surface }));
+  if (t.env.ANALYTICS_PIPELINE_ENABLED === "true" && input.tenantId) {
+    try {
+      await enqueueObsRecords(t, [{
+        stream: "errors",
+        record: buildErrorRecord({
+          source: "admission",
+          source_id: `funding:${input.surface}:${input.code}:${Date.now()}`,
+          tenant_id: input.tenantId,
+          agent_id: "",
+          issue_key: "admission:quota_or_budget",
+          layer: "admission",
+          category: "quota_or_budget",
+          retryable: false,
+          raw_code: input.code,
+          error_summary: input.message,
+          model: input.model ?? "",
+        }),
+      }]);
+    } catch { /* Non-blocking admission telemetry. */ }
+  }
   const profile = neverInitialized(t) ? null : readProfileOrNull(t);
   if (!profile) return { alerted: false };
   const now = Date.now();

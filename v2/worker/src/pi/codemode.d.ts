@@ -1,3 +1,5 @@
+import type { Static } from "@earendil-works/pi-schema";
+
 /** Available by default in codemode. An agent's builtinTools allowlist must include each full helper name. */
 export declare namespace camelrun {
   type ScriptInput<T> = Omit<T, "keyScope" | "actor" | "subject">;
@@ -71,7 +73,9 @@ export declare namespace tools {
 
 /**
  * Available with web_fetch. Direct public GET, 5 validated redirects, 30 s and 15 MiB.
- * Check ok and read the body once. Use tools.web_fetch for rendered Markdown.
+ * For web pages, listings, page content or page image URLs use tools.web_fetch (Markdown),
+ * tools.web_extract({url, schema}) or tools.web_screenshot when enabled.
+ * Use plain fetch for downloading binaries/bytes and JSON APIs. Check ok and read the body once.
  * @example
  * const getPhoto = fetch;
  * const response = await getPhoto("https://example.org/photo.jpg");
@@ -82,6 +86,7 @@ export declare namespace tools {
  */
 export declare function fetch(url: string): Promise<CodemodeResponse>;
 export interface CodemodeResponse extends Pick<Response, "ok" | "status" | "statusText" | "url" | "bodyUsed" | "arrayBuffer" | "text" | "json"> {
+  readonly hint?: string;
   readonly headers: Pick<Headers, "get" | "has" | "entries" | "keys" | "values" | typeof Symbol.iterator>;
   blob(): Promise<Pick<Blob, "size" | "type" | "arrayBuffer" | "text">>;
 }
@@ -89,10 +94,133 @@ export declare namespace fs {
   type Content = string | Uint8Array | ArrayBuffer;
   function writeFile(path: string, content: Content): Promise<import("../camelfs.ts").CamelFsWriteResponse>;
   function readFile(path: string): Promise<string>;
+  /** Immediate children, including live bash scratch files under /tmp. */
+  function readdir(path: string): Promise<Pick<import("../camelfs.ts").CamelFsLsEntry, "path" | "type" | "size">[]>;
+  const list: typeof readdir;
 }
 export declare namespace tools {
+  /**
+   * List tenant runs newest first with status, configuration, usage and timing. Continue with nextCursor.
+   * Filters: agent, status, model, errorCode, errorLayer, errorCategory, tool, configHash, definitionSlug, actor, userId, goal, goalHit, userFirstSeenSince, userFirstSeenUntil, since, until, limit, cursor.
+   */
+  function query_runs(input: import("../runs-observability.ts").QueryRunsInput): Promise<import("../runs-observability.ts").RunsListResponse>;
+  /**
+   * Summarize tenant runs by model, agent, configHash, errorCode, UTC day, actor or userId over the last 30 days by default.
+   * Filters: agent, status, model, errorCode, errorLayer, errorCategory, tool, configHash, definitionSlug, actor, userId, goal, goalHit, userFirstSeenSince, userFirstSeenUntil, since, until, limit, groupBy, days.
+   */
+  function summarize_runs(input: import("../runs-observability.ts").SummarizeRunsInput): Promise<import("../runs-observability.ts").RunsSummaryResponse>;
+  function query_admission_events(args: import("../admission-events.ts").AdmissionQuery): Promise<import("../admission-events.ts").AdmissionPage>;
+  function summarize_admission_events(args: import("../admission-events.ts").AdmissionSummaryQuery): Promise<import("../admission-events.ts").AdmissionSummary>;
+
+  /**
+   * Group tenant errors across api, admission, model, tool, harness and delivery layers with recovered counts and example runs.
+   * Filters: layer, category, tool, model, agentId, actor, userId, recovered, since, until, limit, offset.
+   */
+  function query_issues(input: import("../observability/issues.ts").IssuesQueryInput): Promise<import("../observability/issues.ts").IssuesResponse>;
+
+  type ObservabilityReply<K extends keyof typeof import("../runs-observability.ts")> =
+    (typeof import("../runs-observability.ts"))[K] extends (...args: never[]) => infer R ? R : never;
+  /**
+   * List users by activity or conversion, or get one user by userId.
+   * Filters: action, userId, firstSeenSince, firstSeenUntil, lastSeenSince, lastSeenUntil, goal, goalHit, limit, cursor.
+   */
+  function users_read(input: {
+    action: "list" | "get"; userId?: string; firstSeenSince?: string | number; firstSeenUntil?: string | number;
+    lastSeenSince?: string | number; lastSeenUntil?: string | number;
+    goal?: string; goalHit?: boolean; limit?: number; cursor?: string;
+  }): ObservabilityReply<"listTenantUsers" | "getTenantUser">;
+  /**
+   * Link aliases, unlink one alias or purge a user and their observability data with confirm=true.
+   * Filters: action, userId, aliases, alias, confirm.
+   */
+  function users_write(input: {
+    action: "link" | "unlink" | "purge"; userId: string; aliases?: string[]; alias?: string; confirm?: boolean;
+  }): ObservabilityReply<"linkTenantUserAliases" | "unlinkTenantUserAlias" | "purgeTenantUser">;
+  /**
+   * List goal definitions or get one by slug.
+   * Filters: action, slug, agent, enabled.
+   */
+  function goals_read(input: {
+    action: "list" | "get"; slug?: string; agent?: string; enabled?: boolean;
+  }): ObservabilityReply<"listTenantGoals" | "getTenantGoal">;
+  /**
+   * Set a goal with a matcher or delete it by slug.
+   * Filters: action, slug, name, description, agent, enabled, matcher.
+   */
+  function goals_write(input: {
+    action: "set" | "delete"; slug: string; name?: string; description?: string; agent?: string; enabled?: boolean;
+    matcher?: import("../lib/goal-matcher.ts").GoalMatcher | Record<string, unknown>;
+  }): ObservabilityReply<"upsertTenantGoal" | "deleteTenantGoal">;
+  /**
+   * List customer events newest first. Continue with nextCursor.
+   * Filters: name, actor, userId, agent, runId, since, until, limit, cursor.
+   */
+  function events_list(input: {
+    name?: string; actor?: string; userId?: string; agent?: string; runId?: string;
+    since?: string | number; until?: string | number; limit?: number; cursor?: string;
+  }): ObservabilityReply<"listTenantEvents">;
+  /**
+   * Record a customer event for an actor. Use dedupeId for retries.
+   * Filters: name, actor, agent, runId, timestamp, properties, dedupeId.
+   */
+  function events_record(input: {
+    name: string; actor: string; agent?: string; runId?: string; timestamp?: number;
+    properties?: Record<string, unknown>; dedupeId?: string;
+  }): ObservabilityReply<"recordTenantEvent">;
+
   function read(args: { path: string; offset?: number; limit?: number; at?: string }): Promise<string>;
   function write(args: { path: string; content: fs.Content }): Promise<string>;
   /** For a workspace image, returns a data URL suitable for image(). */
   function read(path: string): Promise<string>;
 }
+
+export declare namespace tools {
+  /** Delegation tools return JSON text. Parse it with JSON.parse to read the indicated result. */
+  type JsonText<T> = string & { readonly __parsedType?: T };
+  interface SpawnAgentResult {
+    id: string;
+    childAgentId: string;
+    childKey: string;
+    runId: string;
+    status: import("../types.ts").RunStatus;
+    branch: string;
+    repoId?: string;
+    branchNote?: string;
+  }
+  interface DelegateResult extends SpawnAgentResult {
+    text: string;
+    output: unknown;
+    filesChanged: string[];
+    collected?: string[];
+    error?: import("../types.ts").RunErrorShape;
+  }
+  type WaitAgentResult = import("../types.ts").RunRecord & { collected?: string[] };
+  function delegate(args: Static<typeof import("./extensions.ts").DELEGATE_PARAMETERS>): Promise<JsonText<DelegateResult>>;
+  function spawn_agent(args: Static<typeof import("./extensions.ts").SPAWN_AGENT_PARAMETERS>): Promise<JsonText<SpawnAgentResult>>;
+  function wait_agent(args: Static<typeof import("./extensions.ts").WAIT_AGENT_PARAMETERS>): Promise<JsonText<WaitAgentResult>>;
+
+  type CompactSwarmItem = import("../swarm/extension.ts").CompactSwarmItem;
+  interface SwarmBatchResult {
+    swarmId: string;
+    status: import("../swarm/types.ts").SwarmStatus;
+    counts: import("../swarm/types.ts").SwarmProgress;
+    costUsd: number;
+    budgetExceeded: boolean;
+    results: CompactSwarmItem[];
+    compacted?: boolean;
+    omittedResults?: number;
+    note?: string;
+  }
+  function map_agents(args: Static<typeof import("../swarm/extension.ts").MAP_AGENTS_PARAMETERS>): Promise<SwarmBatchResult>;
+  function run_agents(args: Static<typeof import("../swarm/extension.ts").RUN_AGENTS_PARAMETERS>): Promise<SwarmBatchResult>;
+  type SwarmResultArgs = Static<typeof import("../swarm/extension.ts").GET_SWARM_RESULT_PARAMETERS>;
+  function get_swarm_result(args: SwarmResultArgs & { index: number }): Promise<import("../swarm/types.ts").SwarmItemRecord>;
+  function get_swarm_result(args: SwarmResultArgs & { index?: undefined }): Promise<import("../swarm/types.ts").SwarmDetail>;
+  function get_swarm_result(args: SwarmResultArgs): Promise<import("../swarm/types.ts").SwarmItemRecord | import("../swarm/types.ts").SwarmDetail>;
+  function run_workflow(args: Static<typeof import("./engine-extensions.ts").RUN_WORKFLOW_PARAMETERS>): Promise<import("../workflows.ts").WorkflowRecord>;
+}
+
+/** Max 262,144 characters of JSON per value. Store only extracted data. Changes commit on success. */
+export declare function store(key: string, value: unknown): void;
+/** Missing keys return undefined. Max 262,144 characters of JSON per value, store only extracted data. */
+export declare function load(key: string): unknown;

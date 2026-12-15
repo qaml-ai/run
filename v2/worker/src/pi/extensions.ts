@@ -1,3 +1,4 @@
+import { detectToolCallLoop, TOOL_LOOP_ERROR_CODE } from "./tool-loop-guard.ts";
 import { writeRepoCommit } from "./write-repo.ts";
 import { Buffer } from "node:buffer";
 import type { Context } from "@earendil-works/chord/context";
@@ -110,14 +111,18 @@ import type {
   McpServerSpec,
   RpcStub,
 } from "../types.ts";
-import { createCloudflareImageProcessor, isTempScratchPath, isVirtualSkillsPath, resolveCamelEnvPath } from "./camelfs-env.ts";
+import { compileGlob } from "../camelfs/objects.ts";
+import { tmpScratch, type TmpScratchEntry, createCloudflareImageProcessor, isTempScratchPath, isVirtualSkillsPath, resolveCamelEnvPath } from "./camelfs-env.ts";
 import { persistPiImage } from "./image-storage.ts";
 import { assertWorkspaceWritable, deniesWrite, hasWorkspacePolicy, isRestricted, type WorkspaceAccess } from "../lib/workspace-access.ts";
-import { createProviderRequestHook, responseCost, wasReasoningRetried, type PendingCost } from "./models.ts";
+import { createProviderRequestHook, responseCost, wasReasoningRetried, type RetriedUsage, type PendingCost } from "./models.ts";
 import { concreteModelId } from "../model-ids.ts";
 import { assertDelegateAllowed, delegateHandleId, rosterChildKey } from "../lib/delegate-roster.ts";
 import { DEFAULT_HUMAN_INPUT_TTL_MS } from "../lib/codemode-park-policy.ts";
 import { childPolicy, resolveDelegateMaxParallel } from "../lib/agent-policy.ts";
+import {
+  assertCollectBranch, collectChildFiles, normalizeCollectOptions, sanitizeCollectChildSlug, type CollectChildFilesParams,
+} from "../lib/child-collect.ts";
 import { provisionChildWorkspace } from "../lib/child-branch.ts";
 
 function getTenantStub(env: Env, tenantId: string): RpcStub<TenantDO> {
@@ -333,9 +338,27 @@ export function createCamelRunCodingExtension(
       if (!env) throw new Error("No execution environment available");
       const absRes = await env.absolutePath(args.path, context);
       if (!absRes.ok) throw absRes.error;
-      const readRes = await env.readTextFile(absRes.value, context);
-      if (!readRes.ok) throw readRes.error;
-      return formatBoundedLineRange(args.path, readRes.value, args.start_line, args.end_line, args.limit);
+      const readerRes = await env.openBinaryReader(absRes.value, undefined, context);
+      if (!readerRes.ok) throw readerRes.error;
+      const reader = readerRes.value;
+      let bytes: Uint8Array;
+      try {
+        const info = await reader.info(context);
+        if (!info.ok) throw info.error;
+        const read = await reader.read(0, info.value.size, context);
+        if (!read.ok) throw read.error;
+        bytes = read.value;
+      } finally {
+        await reader.close(context);
+      }
+      // JPEG frame headers can follow large EXIF segments. Inspect the full file before decoding text.
+      const hdr = imageHeader(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength));
+      if (hdr !== undefined) {
+        return base.execute({ path: args.path, ...(at ? { at } : {}) } as never,
+          (env === api.env ? api : { ...api, env }) as never, context);
+      }
+      const fullText = new TextDecoder("utf-8").decode(bytes);
+      return formatBoundedLineRange(args.path, fullText, args.start_line, args.end_line, args.limit);
     }
     return base.execute(args as never, (env === api.env ? api : { ...api, env }) as never, context);
   };
@@ -374,6 +397,9 @@ export function createCamelRunCodingExtension(
 // ---- 2. CamelFS Repo Extension (`list_files`, `grep_files`, `delete_file`, checkpoints, `view_image`, `render_image`) ----
 
 export interface CamelRunRepoExtensionOptions {
+  tmpEntries?: Map<string, TmpScratchEntry>;
+  hasLiveVmSession?: () => boolean;
+  ensureLineage?: () => Promise<{ lineage: string; branch: string }>;
   env: Env;
   tenantId: string;
   agentId: string;
@@ -432,7 +458,7 @@ export function createCamelRunRepoExtension(options: CamelRunRepoExtensionOption
 
   const listFilesTool = defineTool({
     name: "list_files",
-    description: "List files and directories in the repository.",
+    description: "List files and directories in the repository or current /tmp scratch shared with bash.",
     parameters: obj(
       {
         path: opt(str({ description: "Subdirectory path prefix" })),
@@ -443,6 +469,12 @@ export function createCamelRunRepoExtension(options: CamelRunRepoExtensionOption
       { open: true },
     ),
     async execute(args) {
+      const dir = resolveCamelEnvPath(args.path || "");
+      if (isTempScratchPath(dir)) {
+        const scratch = tmpScratch(options.tmpEntries ?? new Map(), options.ensureLineage ?? options.ensureRepo, options.hasLiveVmSession);
+        const glob = args.glob?.trim();
+        return formatToolOutput(await scratch.ls(getCfs(), dir, args.recursive ?? true, glob ? compileGlob(glob) : undefined));
+      }
       const { lineage, branch } = await options.ensureRepo();
       const out = await getCfs().ls(lineage, {
         at: args.at || branch,
@@ -1080,6 +1112,11 @@ export class SpendLimitExceededError extends Error {
 }
 
 export interface BillingUsageEvent {
+  responseId?: string;
+  reasoningTokens?: number;
+  attempts?: BillingUsageEvent[];
+  startedAt?: number;
+  endedAt?: number;
   conversationId: number;
   taskId: number;
   provider: string;
@@ -1097,7 +1134,7 @@ export interface BillingUsageEvent {
    * Settlement index within a task. The agent uses 0 and outcome grader attempts use 1 and 2.
    * Compaction counts its own responses from 0, including chunks and retries (#1440).
    */
-  responseIndex?: number;
+  responseIndex?: number | string;
   /** The response was retried at reasoning "low" after a reasoning-off refusal (wasReasoningRetried). */
   reasoningRetried?: boolean;
   /** The part of the cost still owed to OpenRouter, in addition to any reported cost. */
@@ -1163,7 +1200,7 @@ type CompactionHookRuntime = HookApi & {
 
 export function buildBillingUsageEvent(
   message: AssistantMessage,
-  api: Pick<HookApi, "conversationId" | "taskId">,
+  api: Pick<BillingUsageEvent, "conversationId" | "taskId">,
   kind: "response" | "compaction",
 ): BillingUsageEvent {
   // pi-ai reports `usage.input` as UNCACHED input tokens, while CamelRun v2's usage &
@@ -1177,12 +1214,19 @@ export function buildBillingUsageEvent(
   // wins. Missing cost goes to generation lookup. See responseCost().
   const cost = responseCost(`${message.provider}/${message.model}`, message);
   const costUsd = cost.costUsd;
+  const attempts = (message.usage as RetriedUsage | undefined)?.attempts;
 
   return {
+    responseId: message.responseId,
+    ...(attempts ? { attempts: attempts.map(part => ({
+      ...buildBillingUsageEvent({ ...message, ...part }, api, kind), endedAt: part.endedAt,
+    })) } : {}),
     conversationId: api.conversationId,
     taskId: api.taskId,
     provider: message.provider,
     model: message.model,
+    startedAt: message.timestamp,
+    reasoningTokens: message.usage?.reasoning,
     inputTokens,
     outputTokens,
     cacheReadTokens,
@@ -1206,6 +1250,14 @@ export interface SpendLimitExceededEvent {
 }
 
 export interface CamelRunBillingExtensionOptions {
+  getRunOutputLimits?: () => { maxOutputTokens: number | null; outputTokens: number } | undefined;
+  getMaxIdenticalToolCalls?: () => number | null | undefined;
+  onRunLimitExceeded?: (event: {
+    conversationId: number;
+    taskId: number;
+    code: "spend_limit_exceeded" | "output_limit_exceeded" | "tool_loop_detected";
+    message: string;
+  }) => void | Promise<void>;
   /** Active run's spend cap in USD. Omit or return `undefined` / `<= 0` for unlimited. */
   getSpendLimitUsd?: () => number | undefined;
   /** Optional external cumulative spend (e.g. VM ms + prior steps); if omitted, reads `UsageDoc` total. */
@@ -1219,6 +1271,8 @@ export interface CamelRunBillingExtensionOptions {
    */
   abortTask?: (taskId: number) => Promise<unknown> | void;
   standaloneCompactionBilling?: (provider: string, modelId: string) => Promise<{ isByok: boolean } | undefined>;
+  /** Direct and nested tool timing, even when no client is watching the run. */
+  onTool?: (callId: string, name: string, ok?: boolean) => void;
   /** Called in `afterResponse` for every terminal provider response. */
   onUsageRecorded?: (event: BillingUsageEvent) => void | Promise<void>;
   /**
@@ -1306,10 +1360,17 @@ export function createCamelRunBillingExtension(
   return defineExtension({
     name: "camelrun-billing",
     hooks: [
+      hook(ToolTask, {
+        beforeTool(call) { options.onTool?.(call.id, call.name); return undefined; },
+        afterTool(call, result) { options.onTool?.(call.id, call.name, !result.isError); return undefined; },
+      }),
       hook(GenerationTask, {
         async beforeRequest(request, api, context) {
           const check = await checkSpendExceeded(api, context);
-          if (!check.exceeded) {
+          const output = check.exceeded ? undefined : options.getRunOutputLimits?.();
+          const exhausted = output?.maxOutputTokens != null && output.outputTokens >= output.maxOutputTokens;
+          const loop = check.exceeded || exhausted ? null : detectToolCallLoop(request.messages, options.getMaxIdenticalToolCalls?.() ?? null);
+          if (!check.exceeded && !exhausted && !loop) {
             // One giant tool output (a dump, a huge file read) must not make the request larger than the window:
             // cut it, head and tail kept, with a marker. Unchanged requests are sent as they are.
             const ref = (await api.snapshot(AgentDoc, api.conversationId, context))?.model;
@@ -1318,7 +1379,14 @@ export function createCamelRunBillingExtension(
             return capped ? { messages: capped } : undefined;
           }
 
-          await emitSpendLimitExceeded(api, check);
+          if (check.exceeded) await emitSpendLimitExceeded(api, check);
+          const error = check.exceeded ? new SpendLimitExceededError(check.spentUsd, check.spendLimitUsd)
+            : new Error(loop?.message ?? `Run output limit reached (${output?.outputTokens} >= ${output?.maxOutputTokens} tokens)`);
+          await options.onRunLimitExceeded?.({
+            conversationId: api.conversationId, taskId: api.taskId,
+            code: check.exceeded ? "spend_limit_exceeded" : loop ? TOOL_LOOP_ERROR_CODE : "output_limit_exceeded",
+            message: error.message,
+          });
 
           if (options.abortTask) {
             // `abortTask` commits the abort mark (which aborts `context.abortSignal`) and then
@@ -1329,7 +1397,7 @@ export function createCamelRunBillingExtension(
             await waitForAbortOrSettle(context.abortSignal, abortPromise, 10_000);
           }
 
-          throw new SpendLimitExceededError(check.spentUsd, check.spendLimitUsd);
+          throw error;
         },
         async afterResponse(message, api) {
           await options.onUsageRecorded?.(buildBillingUsageEvent(message, api, "response"));
@@ -2196,6 +2264,7 @@ const DELEGATE_TOOLS = new Set<string>(["delegate", "spawn_agent", "send_message
 const WAIT_AGENT_TIMEOUT_MS = 30_000;
 
 type RunRecordLike = {
+  commitPending?: boolean;
   id?: string;
   status?: string;
   usage?: { costUsd?: number };
@@ -2229,37 +2298,36 @@ function isSettledChildStatus(status: unknown): boolean {
   return status === "completed" || status === "failed" || status === "cancelled" || status === "input_required";
 }
 
-function waitAgentSchema() {
-  return obj(
-    {
-      childId: str({ description: "Child handle ID or child agent ID" }),
-      runId: opt(str({ description: "Optional specific run ID to wait for" })),
-    },
-    { open: true },
-  );
-}
+const collectFields = {
+  collect: opt(arr(str(), { description: "Child-relative paths/globs to copy back to parent" })),
+  collectTo: opt(str({ description: "Parent destination dir (default collected/<child>, '.' for root)" })),
+};
+
+const spawnFields = {
+  prompt: str({ description: "Task prompt for the child agent" }),
+  definition: opt(str({ description: "Optional named agent definition slug" })),
+  key: opt(str({ description: "Optional child agent key" })),
+  model: opt(str({ description: "Optional model override" })),
+  instructions: opt(str({ description: "Optional system instructions override" })),
+  forkRepo: opt(bool({ description: "Whether to fork the parent repository into a separate repo" })),
+  branch: opt(
+    str({
+      description: "Child branch: 'new' (default sub branch), 'shared', 'none' (no repo), or 'refs/heads/sub/<name>'",
+    }),
+  ),
+};
+
+export const SPAWN_AGENT_PARAMETERS = obj(spawnFields, { open: true });
+export const DELEGATE_PARAMETERS = obj({ ...spawnFields, ...collectFields }, { open: true });
+export const WAIT_AGENT_PARAMETERS = obj({
+  childId: str({ description: "Child handle ID or child agent ID" }),
+  runId: opt(str({ description: "Optional specific run ID to wait for" })),
+  ...collectFields,
+}, { open: true });
 
 export function createCamelRunDelegateExtension(
   options: CamelRunDelegateExtensionOptions,
 ): Extension {
-  const delegateParams = obj(
-    {
-      prompt: str({ description: "Task prompt for the child agent" }),
-      definition: opt(str({ description: "Optional named agent definition slug" })),
-      key: opt(str({ description: "Optional child agent key" })),
-      model: opt(str({ description: "Optional model override" })),
-      instructions: opt(str({ description: "Optional system instructions override" })),
-      forkRepo: opt(bool({ description: "Whether to fork the parent repository into a separate repo" })),
-      branch: opt(
-        str({
-          description:
-            "Branch on the parent repository: 'new' (default, creates refs/heads/sub/<key>), 'shared' (reuse parent branch), or a name under refs/heads/sub/ (e.g. 'worker-1')",
-        }),
-      ),
-    },
-    { open: true },
-  );
-
   const getConfig = () => options.getConfig?.() ?? options.config;
   const requireConfig = (message = "Agent configuration is not available for delegation") => {
     const config = getConfig();
@@ -2629,10 +2697,10 @@ export function createCamelRunDelegateExtension(
     const childStub = getAgentStub(env, childAgent.id);
     const stepIdempotencyKey = park ? park.plan.idempotencyKey : ids?.idempotencyKey;
     const startBody = {
+      admission: "queue" as const,
       ...(policy.keyScope ? { keyScope: policy.keyScope } : {}),
       prompt: args.prompt,
       wait: false,
-      admission: "queue" as const,
       ...(stepIdempotencyKey ? { idempotencyKey: stepIdempotencyKey } : {}),
       ...(childSpendLimit !== undefined ? { spendLimitUsd: childSpendLimit } : {}),
     };
@@ -2759,10 +2827,33 @@ export function createCamelRunDelegateExtension(
     };
   };
 
+  type CollectRequest = ReturnType<typeof normalizeCollectOptions>;
+  const validateCollection = (args: { collect?: string[]; collectTo?: string }) => {
+    const request = normalizeCollectOptions(args.collect, args.collectTo);
+    if (request.collect?.length && !requireConfig().repoId) {
+      throw apiError("collect_no_host_repo", "Cannot collect files: parent agent has no repository");
+    }
+    return request;
+  };
+  const collectForParent = async (
+    request: CollectRequest,
+    child: CollectChildFilesParams["child"],
+    defaultSubdir: string,
+  ) => {
+    const cfg = requireConfig();
+    const { collected } = await collectChildFiles({
+      env: options.env, tenantId: cfg.tenantId,
+      host: { agentId: cfg.id, repoId: cfg.repoId, lineage: cfg.lineage, branch: cfg.branch, workspace: cfg.workspace },
+      child, patterns: request.collect ?? [], collectTo: request.collectTo, defaultSubdir,
+    });
+    return collected;
+  };
+
   const finishDelegate = async (
     api: ToolExecutionApi<JsonValue, JsonValue>,
     started: DelegateStarted,
     rec: RunRecordLike,
+    request: CollectRequest & { key?: string },
   ): Promise<ToolExecutionResult> => {
     unparkRow(api);
     options.releaseDelegateSlot?.(started.handleId);
@@ -2772,7 +2863,15 @@ export function createCamelRunDelegateExtension(
       rec.status === "completed" ? "completed" : "failed",
       true,
     );
-    const branchNote = buildChildBranchNote(started.branch, started.repoId, rec.filesChanged);
+    const collected = rec.status === "completed" && request.collect?.length
+      ? await collectForParent(request, {
+          agentId: started.childAgentId, repoId: started.repoId ?? null, lineage: null,
+          branch: started.branch, commitPending: rec.commitPending,
+        }, sanitizeCollectChildSlug(request.key?.trim() || started.handleId, started.handleId))
+      : request.collect ? [] : undefined;
+    const branchNote = collected?.length
+      ? `Collected files are available on the parent branch. The child branch '${started.branch}' remains available.`
+      : buildChildBranchNote(started.branch, started.repoId, rec.filesChanged);
     return childRunToolResult(rec, {
       id: started.handleId,
       childAgentId: started.childAgentId,
@@ -2785,6 +2884,7 @@ export function createCamelRunDelegateExtension(
       text: rec.text,
       output: rec.output,
       filesChanged: rec.filesChanged,
+      ...(collected !== undefined ? { collected } : {}),
       ...(rec.error ? { error: rec.error } : {}),
     }, started.childKey);
   };
@@ -2795,14 +2895,16 @@ export function createCamelRunDelegateExtension(
       .catch(() => undefined);
   };
 
-  const delegateTool = defineTool<typeof delegateParams, JsonValue, DelegateCheckpoint>({
+  const delegateTool = defineTool<typeof DELEGATE_PARAMETERS, JsonValue, DelegateCheckpoint>({
     name: "delegate",
     description:
-      "Synchronously delegate a task to a child agent and return its result. By default on a shared repo, the child works on its own branch (refs/heads/sub/<key>); inspect child files with read/list_files/grep_files({ at: branch }) or repo_diff({ from, to: branch }). Pass branch:'shared' to share the parent's branch or forkRepo:true for a separate repo.",
-    parameters: delegateParams,
+      "Run a child agent and wait. Copies matching files to parent when collect is set; otherwise read({ path, at: branch }) or repo_diff. Children default to refs/heads/sub/<slug>; branch 'shared', 'none', or forkRepo overrides.",
+    parameters: DELEGATE_PARAMETERS,
     // A rerun finds the same child and run through the memoized plan and the run's idempotency key.
     replay: "safe",
     async execute(args, api, context): Promise<ToolExecutionResult | ToolPark<DelegateCheckpoint>> {
+      const request = { ...validateCollection(args), key: args.key };
+      assertCollectBranch(args.branch?.trim(), Boolean(args.forkRepo), request.collect);
       if (options.onDelegate) {
         return formatToolOutput(await runDelegation(true, args));
       }
@@ -2878,7 +2980,7 @@ export function createCamelRunDelegateExtension(
         );
         // A child that settled before the park (it failed to start, or was instant): no wait.
         if (isSettledChildStatus(first.runRecord.status)) {
-          return finishDelegate(api, started, first.runRecord);
+          return finishDelegate(api, started, first.runRecord, request);
         }
       } else {
         deadline = (await api.memo<DelegatePlan>("delegate.plan", context))?.deadline ?? api.now();
@@ -2893,7 +2995,7 @@ export function createCamelRunDelegateExtension(
         kind: "delegate",
         checkpoint: current,
         checkWake: wasAlreadyStarted,
-        onSettled: (rec) => finishDelegate(api, current, rec),
+        onSettled: (rec) => finishDelegate(api, current, rec, request),
         onError: () => {
           unparkRow(api);
           options.releaseDelegateSlot?.(current.handleId);
@@ -2934,9 +3036,13 @@ export function createCamelRunDelegateExtension(
   const spawnAgentTool = defineTool({
     name: "spawn_agent",
     description:
-      "Start an asynchronous child agent run and return its handle (including its branch). By default on a shared repo, the child works on its own branch (refs/heads/sub/<key>); inspect child files with read/list_files/grep_files({ at: branch }) or repo_diff({ from, to: branch }).",
-    parameters: delegateParams,
+      "Start an async child and return its handle and branch. Rejects collect/collectTo (pass them to wait_agent or use delegate).",
+    parameters: SPAWN_AGENT_PARAMETERS,
     async execute(args, api) {
+      const rawArgs = args as { collect?: unknown; collectTo?: unknown };
+      if (rawArgs.collect !== undefined || rawArgs.collectTo !== undefined) {
+        throw apiError("invalid_request", "`collect` / `collectTo` is not supported on `spawn_agent`: pass them to `delegate` or `wait_agent`");
+      }
       return formatToolOutput(await runDelegation(false, args, api?.callId));
     },
   });
@@ -2972,7 +3078,8 @@ export function createCamelRunDelegateExtension(
         prompt: args.prompt,
         ...(parent?.keyScope ? { keyScope: parent.keyScope } : {}),
         whileRunning,
-        ...(args.wait ? {} : { admission: "queue" as const }),
+        // An inline wait holds the parent's slot and could otherwise wait on itself.
+        admission: args.wait ? "reject" : "queue",
         wait: Boolean(args.wait ?? false),
         ...(typeof api?.callId === "string" && api.callId.startsWith("wftool_")
           ? { idempotencyKey: `wf:${api.callId}` }
@@ -2992,19 +3099,20 @@ export function createCamelRunDelegateExtension(
   type WaitCheckpoint = { runId: string; childAgentId: string };
 
   const waitAgentTool = defineTool<
-    ReturnType<typeof waitAgentSchema>,
+    typeof WAIT_AGENT_PARAMETERS,
     JsonValue,
     WaitCheckpoint
   >({
     name: "wait_agent",
-    description: "Wait for an asynchronous child agent run to finish and return its output.",
-    parameters: waitAgentSchema(),
+    description: "Wait for a child run; copies collect globs onto parent branch on completion.",
+    parameters: WAIT_AGENT_PARAMETERS,
     replay: "safe",
     async execute(args, api, context): Promise<ToolExecutionResult | ToolPark<WaitCheckpoint>> {
+      const request = validateCollection(args);
       const child = requireChild(args.childId, "awaited");
       const agentId = child.childAgentId;
       const stub = getAgentStub(options.env, agentId);
-      const finish = (rec: RunRecordLike): ToolExecutionResult => {
+      const finish = async (rec: RunRecordLike): Promise<ToolExecutionResult> => {
         unparkRow(api);
         recordChildResult(
           child,
@@ -3012,7 +3120,14 @@ export function createCamelRunDelegateExtension(
           rec.status === "completed" ? "completed" : rec.status === "input_required" ? "running" : "failed",
           true,
         );
-        return childRunToolResult(rec, rec, child.childAgentKey);
+        let collected = request.collect ? [] as string[] : undefined;
+        if (rec.status === "completed" && request.collect?.length) {
+          const { repoId, lineage, branch } = await stub.getState();
+          collected = await collectForParent(request, {
+            agentId, repoId, lineage, branch, commitPending: rec.commitPending,
+          }, sanitizeCollectChildSlug(child.childAgentKey || child.id, child.id));
+        }
+        return childRunToolResult(rec, collected === undefined ? rec : { ...rec, collected }, child.childAgentKey);
       };
 
       // The run to wait for is fixed on the first call; a wake or rerun reads the same one.

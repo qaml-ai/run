@@ -7,7 +7,8 @@
  * code-grader `env` redaction/restoration all run in the core. Every MCP reply is bounded to 40 KB of pretty-printed
  * JSON (`MAX_RUN_REPLY_BYTES`), with identifiers, cursors, summary, and comparison before paged items.
  */
-import { z } from "zod";
+import * as z from "zod";
+import { pickDefined } from "./lib/pick-defined.ts";
 import {
   cancelEvalRunForTenant,
   compareEvalRunsForTenant,
@@ -64,12 +65,6 @@ function clipText(s: string, max: number): { text: string; clipped: boolean } {
   if (s.length <= max) return { text: s, clipped: false };
   if (max <= 1) return { text: headOf(s, max), clipped: true };
   return { text: `${headOf(s, max - 1)}…`, clipped: true };
-}
-
-function pickDefined<T extends Record<string, unknown>>(obj: T): { [K in keyof T]?: Exclude<T[K], undefined> } {
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(obj)) if (v !== undefined) out[k] = v;
-  return out as { [K in keyof T]?: Exclude<T[K], undefined> };
 }
 
 function parseOffsetCursor(raw: string | undefined): number {
@@ -549,27 +544,27 @@ const CANCEL_ANN: ToolAnn = { readOnlyHint: false, destructiveHint: true, openWo
 const evalToolSchemas = lazy(() => ({
   evalSetUpsert: z.object({
     slug: z.string().min(1).max(100).describe("Eval set slug (1-100 of [A-Za-z0-9._-], starting with a letter or digit)"),
-    name: z.string().nullable().optional().describe("Optional display name"),
-    description: z.string().nullable().optional().describe("Optional short description"),
+    name: z.string().nullable().optional(),
+    description: z.string().nullable().optional(),
     defaults: z.looseObject({
       graders: z.array(z.record(z.string(), z.unknown())).optional().describe("Default graders for cases without their own"),
-    }).optional().describe("Optional set-level defaults"),
+    }).optional(),
     cases: z.array(z.looseObject({
       id: z.string().min(1).describe("Case ID (1-128 of [A-Za-z0-9_.-], unique in the set)"),
       input: z.looseObject({ prompt: z.string().min(1) }).describe("Case input { prompt }"),
       expected: z.looseObject({
         text: z.string().optional(),
         output: z.unknown().optional(),
-      }).optional().describe("Optional expected text / structured output"),
+      }).optional().describe("Expected text / structured output"),
       graders: z.array(z.record(z.string(), z.unknown())).optional().describe("Case graders (replaces defaults.graders when set)"),
-      tags: z.array(z.string()).optional().describe("Optional tags (up to 20)"),
+      tags: z.array(z.string()).optional().describe("Tags (up to 20)"),
     })).min(1).max(EVAL_MAX_CASES).describe(`Eval cases (1-${EVAL_MAX_CASES})`),
   }),
   evalSetGet: z.object({
     slug: z.string().min(1).max(100).optional().describe("Eval set slug (omit to list all eval sets)"),
-    version: z.number().int().min(1).optional().describe("Optional set version (requires slug; default: latest)"),
+    version: z.number().int().min(1).optional().describe("Set version (requires slug; default: latest)"),
     limit: z.number().int().min(1).max(EVAL_MAX_CASES).optional().describe(`Max cases (or sets when listing) per page (1-${EVAL_MAX_CASES})`),
-    cursor: z.string().min(1).optional().describe("Pagination cursor (nextCursor from a previous reply)"),
+    cursor: z.string().min(1).optional().describe("Previous nextCursor"),
   }),
   evalRunStart: z.object({
     evalSet: z.string().min(1).max(100).describe("Eval set slug"),
@@ -585,30 +580,30 @@ const evalToolSchemas = lazy(() => ({
       maxSpendUsd: z.number().positive().describe("Required total spend cap in USD across agent runs and LLM judges"),
     }).describe("Run spend budget: { maxSpendUsd }"),
     maxConcurrency: z.number().int().min(1).max(EVAL_MAX_CONCURRENCY).optional().describe(`Concurrent trials across the run (1-${EVAL_MAX_CONCURRENCY}, default 4)`),
-    trialSpendLimitUsd: z.number().positive().optional().describe("Optional per-trial spend cap in USD (at most a variant's budget share)"),
+    trialSpendLimitUsd: z.number().positive().optional().describe("Per-trial spend cap in USD (at most a variant's budget share)"),
     trialTimeoutSeconds: z.number().int().min(5).max(6 * 3600).optional().describe("Per-trial timeout in seconds (5-21600, default 600)"),
-    label: z.string().max(200).optional().describe("Optional label (at most 200 characters)"),
+    label: z.string().max(200).optional(),
   }),
   evalRunGet: z.object({
     id: z.string().min(1).describe("Eval run ID (evr_...)"),
-    results: z.boolean().optional().describe("Include a page of per-trial results (default true; pass false while polling)"),
+    results: z.boolean().optional().describe("Include trials (default true). Disable while polling"),
     resultsLimit: z.number().int().min(1).max(EVAL_RESULTS_PAGE_MAX).optional()
-      .describe(`Per-trial results per page (1-${EVAL_RESULTS_PAGE_MAX}, default ${MCP_RESULTS_DEFAULT_LIMIT})`),
-    resultsCursor: z.string().min(1).optional().describe("Pagination cursor (resultsNextCursor from a previous reply)"),
+      .describe(`Trials per page (1-${EVAL_RESULTS_PAGE_MAX}, default ${MCP_RESULTS_DEFAULT_LIMIT})`),
+    resultsCursor: z.string().min(1).optional().describe("Previous resultsNextCursor"),
   }),
   evalRunsList: z.object({
     evalSet: z.string().min(1).max(100).optional().describe("Filter runs to this eval set slug"),
     limit: z.number().int().min(1).max(100).optional().describe(`Max runs per page (1-100, default ${MCP_RUNS_LIST_DEFAULT_LIMIT})`),
-    cursor: z.string().min(1).optional().describe("Pagination cursor (nextCursor from a previous reply)"),
+    cursor: z.string().min(1).optional().describe("Previous nextCursor"),
   }),
   evalRunCancel: z.object({
     id: z.string().min(1).describe("Eval run ID (evr_...) to cancel"),
   }),
   evalCompare: z.object({
-    runs: z.array(z.string().min(1)).length(2).describe("Two eval run IDs [baselineRunId, candidateRunId] on the same eval set version"),
-    variants: z.array(z.string().min(1)).length(2).optional().describe("Optional variant name per run [variantA, variantB] (default: first variant of each run)"),
+    runs: z.array(z.string().min(1)).length(2).describe("Run IDs [baseline, candidate] on same set version"),
+    variants: z.array(z.string().min(1)).length(2).optional().describe("Variant names [A, B] (default first in each run)"),
     limit: z.number().int().min(1).max(200).optional().describe("Max disagreements per page (1-200)"),
-    cursor: z.string().min(1).optional().describe("Pagination cursor for disagreements (nextCursor from a previous reply)"),
+    cursor: z.string().min(1).optional().describe("Previous nextCursor"),
   }),
 }));
 

@@ -14,7 +14,7 @@ import { verifyAdminHeader } from "./auth.ts";
 import { isSensitiveMcpTool, redactSensitiveToolArgs, redactSensitiveToolResultText } from "./lib/sensitive-mcp.ts";
 import { mapWithConcurrency } from "./lib/reliable.ts";
 import { getTenantStub } from "./tenant-rpc.ts";
-import { ApiError, type Env, type RunRecord } from "./types.ts";
+import { ApiError, type Env, type RunRecord, type StoredMessageContent } from "./types.ts";
 
 /** Characters of one tool result's output returned before the truncation marker. */
 export const TRANSCRIPT_TOOL_OUTPUT_CHARS = 4_000;
@@ -128,6 +128,24 @@ export interface OpsTranscriptMessage {
   };
 }
 
+function opsTool(content: { toolName?: unknown; toolCallId?: unknown; isError?: unknown; toolImages?: unknown[] },
+  text: string, max: number) {
+  const name = typeof content.toolName === "string" ? content.toolName : "unknown";
+  const safeText = isSensitiveMcpTool(name)
+    ? redactSensitiveToolResultText(text, content.isError === true)
+    : text;
+  const capped = capTranscriptText(safeText, max);
+  return {
+    callId: typeof content.toolCallId === "string" ? content.toolCallId : "",
+    name,
+    ...toolOutcome(name, safeText, content.isError === true),
+    output: capped.text,
+    outputChars: capped.chars,
+    outputTruncated: capped.truncated,
+    ...(Array.isArray(content.toolImages) && content.toolImages.length ? { images: content.toolImages.length } : {}),
+  };
+}
+
 /** One history message as operators see it: redacted, capped, and without stored metadata. */
 export function toOpsMessage(message: HistoryMessage): OpsTranscriptMessage {
   const content = message.content as {
@@ -137,20 +155,7 @@ export function toOpsMessage(message: HistoryMessage): OpsTranscriptMessage {
   const out: OpsTranscriptMessage = { seq: message.seq, runId: message.runId, role: message.role, createdAt: message.createdAt };
   const text = typeof content.text === "string" ? content.text : "";
   if (message.role === "tool") {
-    const name = typeof content.toolName === "string" ? content.toolName : "unknown";
-    const safeText = isSensitiveMcpTool(name)
-      ? redactSensitiveToolResultText(text, content.isError === true)
-      : text;
-    const capped = capTranscriptText(safeText, TRANSCRIPT_TOOL_OUTPUT_CHARS);
-    out.tool = {
-      callId: typeof content.toolCallId === "string" ? content.toolCallId : "",
-      name,
-      ...toolOutcome(name, safeText, content.isError === true),
-      output: capped.text,
-      outputChars: capped.chars,
-      outputTruncated: capped.truncated,
-      ...(Array.isArray(content.toolImages) && content.toolImages.length ? { images: content.toolImages.length } : {}),
-    };
+    out.tool = opsTool(content, text, TRANSCRIPT_TOOL_OUTPUT_CHARS);
     return out;
   }
   if (text) {
@@ -415,4 +420,52 @@ export function registerOpsTranscriptRoutes(app: Hono<{ Bindings: Env }>): void 
       audit: auditView,
     }, 200, { "Cache-Control": "no-store" });
   });
+}
+
+/** OPS-1. Do the reduction inside AgentDO. Never transfer whole histories to the fan-out worker. */
+export async function readFailedCalls(agent: Pick<import("./agent-do.ts").AgentDO, "getOpsTranscriptPage">,
+  tenantId: string, runId: string) {
+  const calls: { time: number; tool: string; exitCode: number | null; error: string | null; errorTruncated: boolean }[] = [];
+  const seen = new Set<string>();
+  function collect(content: StoredMessageContent, time: number) {
+    const text = typeof content.text === "string" ? content.text : "";
+    if (!content.isError && !text.includes("<harness>")) return;
+    const result = opsTool(content, text, 500);
+    if (result.ok || (result.callId && seen.has(result.callId))) return;
+    seen.add(result.callId);
+    calls.push({ time, tool: capTranscriptText(result.name, 200).text,
+      exitCode: result.exitCode, error: result.output, errorTruncated: result.outputTruncated });
+  }
+  let after = 0;
+  for (let i = 0; i < SUMMARY_PAGES_PER_RUN; i++) {
+    const page = await agent.getOpsTranscriptPage({ runId, after, limit: 200 });
+    if (page.tenantId !== tenantId || page.run?.id !== runId) notInTenant();
+    if (page.run.batchedInto) return { calls, incomplete: false, follower: true };
+    for (const message of page.messages) {
+      if (message.role !== "tool" || message.runId !== runId) continue;
+      const content = message.content as StoredMessageContent;
+      // Codemode can succeed even when a nested command fails. Its assistant entry mirrors these results.
+      for (const nested of content.nestedCalls ?? []) {
+        if (nested.status !== "done") continue;
+        collect({ toolName: nested.name, toolCallId: nested.id, text: nested.text, isError: nested.isError },
+          nested.finishedAt ?? nested.createdAt);
+        if (calls.length === 100) return { calls, incomplete: true };
+      }
+      collect(content, message.createdAt);
+      if (calls.length === 100) return { calls, incomplete: true };
+    }
+    if (page.done) {
+      // A reset or older run may leave only recorded outcomes. Never invent an exit code or error text.
+      for (const call of page.run.toolCalls) {
+        if (call.ok || seen.has(call.id)) continue;
+        if (calls.length === 100) return { calls, incomplete: true };
+        calls.push({ time: page.run.startedAt, tool: capTranscriptText(call.name, 200).text,
+          exitCode: null, error: null, errorTruncated: false });
+      }
+      return { calls, incomplete: false };
+    }
+    if (page.nextAfter === after) break;
+    after = page.nextAfter;
+  }
+  return { calls, incomplete: true };
 }

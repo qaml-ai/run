@@ -14,10 +14,12 @@ import * as delivery from "./agent/delivery.ts";
 import * as dreams from "./agent/dreams.ts";
 import * as events from "./agent/events.ts";
 import * as followup from "./agent/followup.ts";
+import * as goalEval from "./agent/goal-eval.ts";
 import * as history from "./agent/history.ts";
 import * as lifecycle from "./agent/lifecycle.ts";
 import * as maintenance from "./agent/maintenance.ts";
 import * as ops from "./agent/ops.ts";
+import { readFailedCalls } from "./ops-transcripts.ts";
 import * as runs from "./agent/runs.ts";
 import * as schedules from "./agent/schedules.ts";
 import * as storage from "./agent/storage.ts";
@@ -35,6 +37,10 @@ function agent(self: AgentDO): Agent {
 }
 
 export class AgentDO extends DurableObject<Env> {
+  evaluateToolGoals(runId: string, specs: Parameters<typeof goalEval.evaluateToolGoals>[2]): ReturnType<typeof goalEval.evaluateToolGoals> {
+    return goalEval.evaluateToolGoals(agent(this), runId, specs);
+  }
+
   async vaultResealStep(input: import("./lib/vault-reseal.ts").ResealInput) {
     const { vaultResealStep } = await import("./lib/vault-reseal.ts");
     return vaultResealStep(this.ctx.storage, this.env, "AgentDO", input, table => { if (table === "config") this.cachedConfig = null; });
@@ -71,7 +77,7 @@ export class AgentDO extends DurableObject<Env> {
   /** Set for good once a deletion begins: the marker is persisted (`agent_deletion`), so it survives eviction. */
   private destroying = AgentDO.deletionMarked(this.ctx.storage.sql);
   private storageGeneration = 0;
-  private runWaiters = new Map<string, Array<(rec: RunRecord) => void>>();
+  private runWaiters = new Map<string, Array<{ resolve: (rec: RunRecord) => void; reject: (err: unknown) => void }>>();
   private lastDreamedSeq = 0;
   private lastIdleCompactedSeq = 0;
   private lastEventSeq = 0;
@@ -159,7 +165,7 @@ export class AgentDO extends DurableObject<Env> {
   notifyCompatWatchers(): Promise<number> { return events.notifyCompatWatchers(agent(this)); }
   warm(persist = false): Promise<{ configured: boolean }> { return lifecycle.warm(agent(this), persist); }
   startSessionRun(body: StartRunInput, hints: StartRunHints | undefined, sessionBudgetUsd: number): Promise<RunRecord> { return runs.startSessionRun(agent(this), body, hints, sessionBudgetUsd); }
-  respondToToolCall(toolCallId: string, expect: "client_result" | "approval", body: { approved?: boolean; answer?: unknown; wait?: boolean; message?: string } | null): Promise<{ ok: true; run: RunRecord } | { ok: false; reason: "not_waiting" | "not_client" | "no_confirmation" | "refused" }> { return runs.respondToToolCall(agent(this), toolCallId, expect, body); }
+  respondToToolCall(toolCallId: string, expect: "client_result" | "approval", body: { approved?: boolean; answer?: unknown; wait?: boolean; message?: string } | null, budgetUsd?: number | null): Promise<{ ok: true; run: RunRecord } | { ok: false; reason: "not_waiting" | "not_client" | "no_confirmation" | "refused" }> { return runs.respondToToolCall(agent(this), toolCallId, expect, body, budgetUsd); }
   startRun(body: StartRunInput, hints?: StartRunHints, sessionBudgetUsd?: number): Promise<RunRecord> { return runs.startRun(agent(this), body, hints, sessionBudgetUsd); }
   startDelegatedRun(body: StartRunInput, parent: { agentId: string; taskId: number; tenantId: string }): Promise<RunRecord> { return runs.startDelegatedRun(agent(this), body, parent); }
   watchChildRun(runId: string, parent: { agentId: string; taskId: number; tenantId: string }): Promise<RunRecord> { return delegation.watchChildRun(agent(this), runId, parent); }
@@ -176,7 +182,13 @@ export class AgentDO extends DurableObject<Env> {
   archiveChildAgent(handleId: string): ReturnType<typeof delegation.archiveChildAgent> { return delegation.archiveChildAgent(agent(this), handleId); }
   deliverChildRunSettled(msg: Parameters<typeof delegation.deliverChildRunSettled>[1]): ReturnType<typeof delegation.deliverChildRunSettled> { return delegation.deliverChildRunSettled(agent(this), msg); }
   appendPassiveNote(text: string, meta?: Record<string, unknown>): Promise<{ ok: true }> { return runs.appendPassiveNote(agent(this), text, meta); }
-  getRun(runId: string, byIdempotencyKey = false): Promise<RunRecord> { return runs.getRun(agent(this), runId, byIdempotencyKey); }
+  async otelTrace(tenantId: string, runId: string): Promise<string> {
+    const cfg = this.requireConfig();
+    if (cfg.tenantId !== tenantId) throw new Error("Invalid trace scope");
+    const { encodeRunTrace } = await import("./otel-encoder.ts");
+    return encodeRunTrace(this.ctx.storage.sql, tenantId, cfg.id, runId);
+  }
+  getRun(runId: string, byIdempotencyKey = false, responseOffset?: number): Promise<RunRecord> { return runs.getRun(agent(this), runId, byIdempotencyKey, responseOffset); }
   getRunState(opts?: { since?: string }): Promise<runs.RunStateRead> { return runs.getRunState(agent(this), opts); }
   getRunRepoCommits(runIds: string[]): Promise<Record<string, string>> { return runs.getRunRepoCommits(agent(this), runIds); }
   getRunsWithPendingInputs(): Promise<RunRecord[]> { return runs.getRunsWithPendingInputs(agent(this)); }
@@ -196,6 +208,7 @@ export class AgentDO extends DurableObject<Env> {
   async runFollowupBackfill(opts: { sample?: number } = {}): Promise<followup.FollowupPass | null> {
     return followup.emitRunFollowups(agent(this), { source: "backfill", sample: opts.sample });
   }
+  getOpsFailedCalls(tenantId: string, runId: string) { return readFailedCalls(this, tenantId, runId); }
   getOpsTranscriptPage(opts: Parameters<typeof ops.getOpsTranscriptPage>[1]): ReturnType<typeof ops.getOpsTranscriptPage> { return ops.getOpsTranscriptPage(agent(this), opts); }
   compactHistory(body?: Parameters<typeof history.compactHistory>[1]): ReturnType<typeof history.compactHistory> { return history.compactHistory(agent(this), body); }
   resetContext(body?: Parameters<typeof history.resetContext>[1]): ReturnType<typeof history.resetContext> { return history.resetContext(agent(this), body); }

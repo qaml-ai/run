@@ -18,7 +18,7 @@ const hooks = registerHooks({
   },
 });
 const { default: app, TenantDO } = await import("../worker/src/index.ts");
-const { capTranscriptText, redactArgs, redactTranscriptText, toolOutcome, TRANSCRIPT_TOOL_OUTPUT_CHARS } = await import("../worker/src/ops-transcripts.ts");
+const { readFailedCalls, capTranscriptText, redactArgs, redactTranscriptText, toolOutcome, TRANSCRIPT_TOOL_OUTPUT_CHARS } = await import("../worker/src/ops-transcripts.ts");
 hooks.deregister();
 
 const ADMIN = "test-admin-ops-transcripts";
@@ -156,7 +156,7 @@ async function setup(t: TestContext) {
   const get = (path: string, query: Record<string, string>, headers: Record<string, string> = { "X-Admin-Key": ADMIN, "X-Ops-Viewer": "operator-a@camelai.com" }) =>
     app.fetch(new Request(`https://test/v2/admin/ops/${path}?${new URLSearchParams(query)}`, { headers }), env, { waitUntil() {} } as unknown as ExecutionContext);
   const auditRows = (tenantId: string) => dbs.get(tenantId)!.prepare("SELECT * FROM ops_audit ORDER BY id").all() as Array<Record<string, unknown>>;
-  return { get, auditRows, agentCalls, logs, tenants, env };
+  return { get, auditRows, agentCalls, logs, tenants, env, dbs, agents };
 }
 
 test("transcript redaction covers bearer tokens, keys, URL credentials, emails and secret assignments", () => {
@@ -344,4 +344,570 @@ test("account agents lists run counts and outcomes without content", async (t) =
   const b = await (await get("account/agents", { tenantId: "b" })).json() as { agents: Array<{ id: string; runs: unknown }> };
   assert.deepEqual(b.agents.map((a) => [a.id, a.runs === null]).sort(), [["agt_b", false], ["agt_liar", true]]);
   assert.deepEqual(auditRows("a"), []);
+});
+
+async function searchSetup(t: TestContext) {
+  const fixture = await setup(t);
+  const { db, ctx } = objectState(t);
+  const directory = new TenantDO(ctx, fixture.env);
+  fixture.tenants.set("__console_accounts__", directory);
+  fixture.dbs.set("__console_accounts__", db);
+  for (const tenantId of ["a", "b"]) await directory.registerOpsTenant({ tenantId });
+  return { ...fixture, directory };
+}
+
+function seedRun(dbs: Map<string, DatabaseSync>, tenantId: string, runId: string, startedAt: number,
+  { agentId = "agt_" + tenantId, model = "mock/default", errorCode, toolErrors = 0 }:
+  { agentId?: string; model?: string; errorCode?: string; toolErrors?: number } = {}) {
+  dbs.get(tenantId)!.prepare(`INSERT INTO runs_index
+    (run_id, agent_id, status, started_at, ended_at, duration_ms, updated_at, model, error_code, cost_usd, tool_call_count, tool_error_count)
+    VALUES (?, ?, ?, ?, ?, 5, ?, ?, ?, 0.01, ?, ?)`).run(runId, agentId, errorCode ? "failed" : "completed",
+    startedAt, startedAt + 5, startedAt + 5, model, errorCode ?? null, toolErrors + 1, toolErrors);
+}
+
+async function readSearch(get: Awaited<ReturnType<typeof setup>>["get"], path: string, query: Record<string, string> = {}) {
+  const response = await get(path, { reason: "Triage", ...query });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  return await response.json() as Record<string, any>;
+}
+
+test("searches require admin, a reason and a durable audit before reading the directory or any history", async t => {
+  const { get, dbs, directory, agentCalls, auditRows } = await searchSetup(t);
+  seedRun(dbs, "a", "run_1", Date.now() - 1000, { toolErrors: 1 });
+  const registry = t.mock.method(directory, "listOpsSearchTenants");
+  const write = t.mock.method(directory, "recordOpsRead");
+  const paths = ["runs-search", "failed-tool-calls"];
+  for (const path of paths) {
+    assert.equal((await get(path, { reason: "Triage" }, { Authorization: "Bearer tenant", "X-Ops-Viewer": "fake" })).status, 401);
+    for (const reason of [undefined, "", "   "]) {
+      const res = await get(path, reason === undefined ? {} : { reason });
+      assert.equal(res.status, 400);
+      assert.equal((await res.json() as { error: { code: string } }).error.code, "reason_required");
+    }
+    const invalid: Record<string, string>[] = [{ reason: "x".repeat(501) }, { limit: "101" }, { cursor: "!" },
+      { since: "bogus" }, { since: "2026-01-01T00:00:00Z", until: "2026-01-08T00:00:01Z" }];
+    for (const query of invalid) {
+      assert.equal((await get(path, { reason: "Triage", ...query })).status, 400);
+    }
+  }
+  assert.equal(write.mock.callCount(), 0);
+  assert.equal(registry.mock.callCount(), 0);
+  assert.deepEqual(agentCalls, []);
+
+  const report = await readSearch(get, "runs-search", { reason: "  Check a spike  " });
+  assert.deepEqual([report.audit.actor, report.audit.reason], ["operator-a@camelai.com", "Check a spike"]);
+  assert.equal(registry.mock.callCount(), 1);
+  const audit = auditRows("__console_accounts__");
+  assert.deepEqual(audit.map(r => [r.actor, r.reason]), [["operator-a@camelai.com", "Check a spike"]]);
+  dbs.get("__console_accounts__")!.exec(`CREATE TRIGGER fail_audit BEFORE INSERT ON ops_audit
+    BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END`);
+  for (const path of paths) {
+    const res = await get(path, { reason: "Must fail" });
+    assert.ok(res.status >= 500);
+    assert.doesNotMatch(await res.text(), /run_1|agt_a|"rows"|"clusters"|"coverage"/);
+  }
+  assert.equal(write.mock.callCount(), 3);
+  assert.equal(registry.mock.callCount(), 1);
+  assert.deepEqual(agentCalls, []);
+  assert.deepEqual(auditRows("__console_accounts__"), audit);
+});
+
+test("runs_search aggregates across tenants, scopes M2 separately and pages tied starts without losing rows", async t => {
+  const { get, dbs, agentCalls } = await searchSetup(t);
+  const at = Date.now() - 10_000;
+  const iso = (n: number) => new Date(n).toISOString();
+  const search = (query: Record<string, string> = {}) => readSearch(get, "runs-search", { since: iso(at), until: iso(at + 1000), ...query });
+  seedRun(dbs, "a", "run_1", at, { errorCode: "runaway_output" });
+  seedRun(dbs, "b", "run_2", at, { errorCode: "runaway_output", model: "mock/other" });
+  seedRun(dbs, "b", "run_3", at + 1000, { agentId: "deleted", errorCode: "tool_loop_detected" });
+  seedRun(dbs, "a", "run_4", at, { toolErrors: 1 });
+  seedRun(dbs, "a", "too_early", at - 1);
+  seedRun(dbs, "b", "too_late", at + 1001);
+  for (const id of ["a", "b"]) {
+    dbs.get(id)!.prepare(`INSERT INTO admission_events (at,kind,error_code,agent_id)
+      VALUES (?, 'queue_full', 'admission_queue_full', ?), (?, 'queued', NULL, ?)`).run(at, "agt_" + id, at - 1, "agt_" + id);
+  }
+  dbs.get("a")!.prepare("INSERT INTO admission_events (at,kind,error_code,agent_id) VALUES (?, 'rate_limited', 'rate_limited', 'agt_a')").run(at);
+  const all = await search();
+  assert.deepEqual(all.runsByStatus, { completed: 1, failed: 3 });
+  assert.deepEqual(all.runsByErrorCode, { runaway_output: 2, tool_loop_detected: 1 });
+  assert.deepEqual(all.admissionEventsByKind, { queue_full: 2, rate_limited: 1 });
+  assert.deepEqual([all.coverage.tenantsScanned, all.coverage.tenantsTotal, all.incomplete, all.truncated], [2, 2, false, false]);
+  assert.equal(all.rows.find((row: { runId: string }) => row.runId === "run_3").agentDeleted, true);
+  const ids = (page: Record<string, any>) => page.rows.map((r: { runId: string }) => r.runId);
+  const first = await search({ limit: "2" });
+  assert.equal(first.rows.length, 2);
+  assert.deepEqual(first.runsByStatus, all.runsByStatus);
+  assert.ok(first.nextCursor);
+  const second = await search({ limit: "2", cursor: first.nextCursor });
+  assert.equal(second.nextCursor, null);
+  assert.deepEqual([...ids(first), ...ids(second)].sort(), ["run_1", "run_2", "run_3", "run_4"]);
+  assert.deepEqual(ids(await search({ errorCode: "runaway_output" })).sort(), ["run_1", "run_2"]);
+  assert.deepEqual(ids(await search({ tenantId: "b", model: "mock/default" })), ["run_3"]);
+  assert.deepEqual(ids(await search({ agentId: "agt_b" })), ["run_2"]);
+  const completed = await search({ status: "completed", model: "mock/default", agentId: "agt_a" });
+  assert.deepEqual(ids(completed), ["run_4"]);
+  assert.deepEqual(completed.admissionEventsByKind, { queue_full: 1, rate_limited: 1 });
+  const refused = await search({ errorCode: "admission_queue_full" });
+  assert.deepEqual(refused.rows, []);
+  assert.deepEqual(refused.admissionEventsByKind, { queue_full: 2 });
+  assert.deepEqual(agentCalls, []);
+});
+
+test("a rare run error behind 500 newer runs is found and counted on the first page", async t => {
+  const { get, dbs } = await searchSetup(t);
+  const at = Date.now() - 10_000;
+  seedRun(dbs, "a", "rare", at, { errorCode: "output_limit_exceeded" });
+  dbs.get("a")!.prepare(`WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n < 500)
+    INSERT INTO runs_index(run_id, agent_id, status, started_at, updated_at)
+    SELECT 'run_' || n, 'agt_a', 'completed', ?, ? FROM ids`).run(at + 1, at + 1);
+  const query = { errorCode: "output_limit_exceeded" };
+  const first = await readSearch(get, "runs-search", query);
+  assert.equal(first.rows.length, 1);
+  assert.deepEqual(first.runsByErrorCode, { output_limit_exceeded: 1 });
+  assert.equal(first.rows[0].runId, "rare");
+  assert.equal(first.nextCursor, null);
+  assert.equal(first.incomplete, false);
+  assert.equal(first.truncated, false);
+  assert.equal(first.coverage.indexMatchesRead, 1);
+});
+
+test("search cursors continue past the 2048-tenant scan cap even after an empty page", async t => {
+  const { get, directory, dbs, tenants } = await searchSetup(t);
+  // Reuse an empty SQLite shard for the empty accounts instead of opening thousands of databases.
+  for (let i = 0; i < 2047; i++) {
+    const tenantId = "0" + i;
+    tenants.set(tenantId, tenants.get("a")!);
+    await directory.registerOpsTenant({ tenantId });
+  }
+  seedRun(dbs, "b", "last", Date.now() - 1000);
+  const first = await readSearch(get, "runs-search");
+  assert.deepEqual(first.rows, []);
+  assert.deepEqual([first.coverage.tenantsScanned, first.coverage.tenantsTotal, first.incomplete, first.truncated], [2048, 2049, true, true]);
+  assert.ok(first.nextCursor);
+  const next = await readSearch(get, "runs-search", { cursor: first.nextCursor });
+  assert.equal(next.rows.length, 1);
+  assert.equal(next.rows[0].runId, "last");
+  assert.equal(next.nextCursor, null);
+});
+
+// Exercise the production AgentDO reduction with a controllable history RPC, including missing results.
+function toolHistory(fixture: Awaited<ReturnType<typeof searchSetup>>, tenantId: string,
+  texts: (id: string) => string[], claimedTenant = tenantId) {
+  const agent = fakeAgent(claimedTenant, fixture.agentCalls);
+  const history = {
+    async getOpsTranscriptPage({ runId }: { runId?: string | null }) {
+      const id = runId!;
+      fixture.agentCalls.push(id);
+      const messages = texts(id).map((text, i) => ({
+        seq: i + 1, runId: id, role: "tool" as const, createdAt: tenantId === "a" ? 100 : 200,
+        content: { text, toolName: "bash", toolCallId: "c" + (i + 1), isError: true }, tokensEst: 1,
+      }));
+      return { tenantId: claimedTenant, run: runRecord(id), messages, nextAfter: messages.length, done: true };
+    },
+  };
+  fixture.agents.set("agt_" + tenantId, Object.assign(agent, {
+    getOpsFailedCalls: (tenant: string, run: string) => readFailedCalls(history, tenant, run),
+  }));
+}
+
+test("failed_tool_calls clusters redacted outcomes across tenants and filters before counting", async t => {
+  const fixture = await searchSetup(t);
+  const { get, dbs, agentCalls, logs } = fixture;
+  const now = Date.now() - 100;
+  for (const [tenant, n, hash] of [["a", 1, "babad00d"], ["b", 2, "c0ffeeff"]] as const) {
+    seedRun(dbs, tenant, "run_" + n, now, { toolErrors: 1 });
+    seedRun(dbs, tenant, "clean", now);
+    toolHistory(fixture, tenant, () => [
+      `Missing /tmp/${tenant}/file "${tenant}" ${hash} run_${tenant} at line ${n} alice@example.com DB_PASSWORD=s3cr3tvalue\n` +
+      "<harness>\n[error] Command exited with code 2\n</harness>",
+    ]);
+  }
+  const search = (q: Record<string, string> = {}) => readSearch(get, "failed-tool-calls", q);
+  const result = await search({ limit: "1" });
+  assert.deepEqual(agentCalls.sort(), ["run_1", "run_2"]);
+  assert.equal(result.failedCalls, 2);
+  assert.equal(result.clusterCount, 1);
+  const [group] = result.clusters;
+  assert.deepEqual([group.tool, group.failedCalls, group.tenants, group.agents, group.runs, group.firstSeen, group.lastSeen],
+    ["bash", 2, 2, 2, 2, 100, 200]);
+  assert.match(group.signature, /missing/);
+  assert.doesNotMatch(group.signature, /tmp|run_[ab]|babad00d|c0ffeeff|"[ab]"|line [12]/);
+  assert.match(result.notice, /untrusted/);
+  assert.equal(result.rows.length, 1);
+  assert.equal(result.rows[0].ok, false);
+  assert.equal(result.rows[0].exitCode, 2);
+  assert.match(result.rows[0].error, /redacted/);
+  assert.doesNotMatch(JSON.stringify(result) + logs.join(""), /alice@example.com|s3cr3tvalue/);
+  const next = await search({ cursor: result.nextCursor });
+  assert.notEqual(next.rows[0].tenantId, result.rows[0].tenantId);
+  assert.deepEqual(result.scope, next.scope);
+  assert.equal(next.nextCursor, null);
+  assert.equal((await get("failed-tool-calls", { reason: "Triage", cursor: result.nextCursor, exitCode: "3" })).status, 400);
+  assert.equal((await search({ exitCode: "3" })).failedCalls, 0);
+  assert.equal((await search({ tool: "exec" })).failedCalls, 0);
+  assert.equal((await search({ model: "other" })).failedCalls, 0);
+  const scoped = await search({ agentId: "agt_b", model: "mock/default", tool: "bash", exitCode: "2" });
+  assert.equal(scoped.failedCalls, 1);
+  assert.equal(scoped.rows[0].tenantId, "b");
+  assert.equal(scoped.scope.filters.exitCode, 2);
+});
+
+test("failed_tool_calls counts lost history and deleted agents, and drops mismatched tenants", async t => {
+  const fixture = await searchSetup(t);
+  const { get, dbs } = fixture;
+  const now = Date.now() - 100;
+  seedRun(dbs, "a", "run_1", now, { toolErrors: 1 });
+  seedRun(dbs, "b", "run_2", now, { toolErrors: 1 });
+  seedRun(dbs, "b", "deleted", now, { toolErrors: 1, agentId: "gone" });
+  toolHistory(fixture, "a", () => []);
+  toolHistory(fixture, "b", () => ["wrong tenant result"], "a");
+  const result = await readSearch(get, "failed-tool-calls");
+  assert.doesNotMatch(JSON.stringify(result), /wrong tenant result/);
+  assert.equal(result.incomplete, true);
+  assert.equal(result.failedCalls, 1);
+  assert.equal(result.rows[0].error, null);
+  assert.equal(result.rows[0].exitCode, null);
+  assert.equal(result.coverage.deletedRuns, 1);
+  assert.equal(result.coverage.unreadableRuns, 1);
+  assert.equal(result.coverage.incompleteRuns, 1);
+});
+
+test("failed_tool_calls bounds agents, redacts before cutting and pages through the UTF-8 MCP budget", async t => {
+  const fixture = await searchSetup(t);
+  const { get, dbs } = fixture;
+  const now = Date.now() - 100;
+  for (let i = 0; i < 65; i++) seedRun(dbs, "a", "run_" + i, now, { toolErrors: 1 });
+  toolHistory(fixture, "a", () => ["界".repeat(490) + " cr_live_abcdefghijklmnop1234" + " ".repeat(100)]);
+  const seen = new Set<string>();
+  let cursor = "";
+  do {
+    const result = await readSearch(get, "failed-tool-calls", { limit: "100", ...(cursor ? { cursor } : {}) });
+    if (!cursor) {
+      assert.ok(result.incomplete && result.truncated && result.nextCursor);
+      assert.equal(result.coverage.historyRuns, 64);
+      assert.ok(result.rows.length < 64);
+    }
+    const json = JSON.stringify(result);
+    assert.doesNotMatch(json, /cr_live/);
+    const mcp = JSON.stringify({ content: [{ type: "text", text: json }], structuredContent: result });
+    assert.ok(Buffer.byteLength(mcp) < 40 * 1024);
+    assert.ok(result.rows.length);
+    for (const row of result.rows) {
+      assert.equal(row.errorTruncated, true);
+      assert.match(row.error, /truncated/);
+      assert.equal(seen.has(row.runId), false);
+      seen.add(row.runId);
+    }
+    cursor = result.nextCursor;
+  } while (cursor);
+  assert.equal(seen.size, 65);
+});
+
+test("failed_tool_calls reads nested failures under a successful codemode result and fills only absent outcomes", async () => {
+  const run = runRecord("nested");
+  run.toolCalls = [{ id: "child", name: "bash", ok: false }, { id: "missing", name: "read", ok: false }];
+  const nested = { id: "child", name: "bash", seq: 1, status: "done", args: {}, createdAt: 1, finishedAt: 2,
+    text: "failed for alice@example.com\n<harness>\n[error] Command exited with code 127\n</harness>", isError: true };
+  const result = await readFailedCalls({ async getOpsTranscriptPage() {
+    return { tenantId: "a", run, messages: [{ role: "tool", seq: 1, createdAt: 3, runId: "nested", tokensEst: 1,
+      content: { toolName: "codemode", toolCallId: "parent", nestedCalls: [nested], text: "ok" } }], done: true, nextAfter: 1 };
+  } }, "a", "nested");
+  assert.deepEqual(result.calls.map(c => [c.tool, c.exitCode, c.time]), [["bash", 127, 2], ["read", null, run.startedAt]]);
+  assert.doesNotMatch(JSON.stringify(result), /alice@example.com/);
+});
+
+test("oversized or sensitive model labels cannot exhaust the budget or leak in indexed rows", async t => {
+  const { get, dbs } = await searchSetup(t);
+  seedRun(dbs, "a", "huge", Date.now() - 100, { model: "x".repeat(100000) });
+  seedRun(dbs, "a", "sensitive", Date.now() - 100, { model: "mock/alice@example.com" });
+  const report = await readSearch(get, "runs-search");
+  assert.equal(report.rows.length, 2);
+  assert.match(JSON.stringify(report), /oversized model/);
+  assert.doesNotMatch(JSON.stringify(report), /alice@example.com/);
+});
+
+test("a busy tenant sets the scan boundary for all tenants, including a tied run ID", async t => {
+  const { get, dbs } = await searchSetup(t);
+  const at = Date.now() - 10_000;
+  for (const tenant of ["a", "b"]) {
+    seedRun(dbs, tenant, "shared", at, { errorCode: "tool_loop_detected" });
+    seedRun(dbs, tenant, "older", at - 1, { errorCode: "tool_loop_detected" });
+    dbs.get(tenant)!.prepare("INSERT INTO admission_events(at,kind) VALUES (?, 'queued')").run(at);
+  }
+  dbs.get("b")!.prepare(`WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n < 499)
+    INSERT INTO runs_index(run_id, agent_id, status, started_at, updated_at)
+    SELECT 'run_' || n, 'agt_b', 'completed', ?, ? FROM ids`).run(at + 1, at + 1);
+  const first = await readSearch(get, "runs-search", { limit: "1" });
+  assert.equal(first.matchedRuns, 500);
+  assert.deepEqual(first.runsByErrorCode, { tool_loop_detected: 1 });
+  assert.deepEqual(first.admissionEventsByKind, { queued: 2 });
+  assert.ok(first.nextScanCursor && first.nextScanCursor !== first.nextCursor);
+  const second = await readSearch(get, "runs-search", { cursor: first.nextScanCursor });
+  assert.equal(second.nextCursor, null);
+  assert.deepEqual(second.admissionEventsByKind, { queued: 2 });
+  assert.deepEqual(second.rows.map((r: { tenantId: string; runId: string }) => [r.tenantId, r.runId]),
+    [["a", "shared"], ["b", "older"], ["a", "older"]]);
+});
+
+test("audit reads preserve full search scope and never initialize the tenant schema in the directory", async t => {
+  const { get, dbs } = await searchSetup(t);
+  const filters = { tool: "x".repeat(200), model: "y".repeat(200), agentId: "a".repeat(200) };
+  await readSearch(get, "failed-tool-calls", filters);
+  const report = await readSearch(get, "runs-search", { view: "audit" });
+  assert.equal(report.rows[1].action, "failed_tool_calls");
+  assert.deepEqual(JSON.parse(report.rows[1].newValue).filters, filters);
+  const tables = dbs.get("__console_accounts__")!.prepare("SELECT name FROM sqlite_master WHERE name = 'tenant_profile'").all();
+  assert.deepEqual(tables, []);
+});
+
+async function issuesSetup(t: TestContext) {
+  const { startBasinSqlStandin } = await import("./helpers/basin-sql-standin.ts");
+  const fixture = await searchSetup(t);
+  const authToken = crypto.randomUUID();
+  const basin = await startBasinSqlStandin({ authToken });
+  t.after(() => basin.close());
+  Object.assign(fixture.env, {
+    BASIN_SQL_ENDPOINT: basin.url, BASIN_SQL_WAREHOUSE: basin.warehouse, BASIN_SQL_AUTH_TOKEN: authToken,
+    ANALYTICS_PIPELINE_ENABLED: "true", ANALYTICS_ERRORS_PIPELINE: {}, ANALYTICS_CALLS_PIPELINE: {},
+  });
+  const search = (query: Record<string, string> = {}) => readSearch(fixture.get, "issues-search", query);
+  return { ...fixture, basin, search };
+}
+
+test("issues_search audits before reading either the directory or Iceberg, even when Basin is unavailable", async t => {
+  const { basin, get, directory, dbs, auditRows } = await issuesSetup(t);
+  const registry = t.mock.method(directory, "listOpsSearchTenants");
+  const views: Record<string, string>[] = [{}, { view: "calls", tenantId: "a", runId: "run_a" }];
+  for (const view of views) {
+    assert.equal((await get("issues-search", { ...view, reason: "Triage" }, { Authorization: "Bearer tenant" })).status, 401);
+    for (const reason of [undefined, "", "   "]) {
+      const response = await get("issues-search", reason === undefined ? view : { ...view, reason });
+      assert.equal(response.status, 400);
+      assert.equal((await response.json() as { error: { code: string } }).error.code, "reason_required");
+    }
+  }
+  const invalid: Record<string, string>[] = [{ layer: "bad" }, { recovered: "yes" }, { view: "calls", runId: "r" },
+    { view: "calls", tenantId: "a" }, { view: "calls", tenantId: "a", runId: "r", layer: "model" }];
+  for (const query of invalid) assert.equal((await get("issues-search", { reason: "Triage", ...query })).status, 400);
+  assert.equal(registry.mock.callCount(), 0);
+  assert.equal(basin.recordedQueries.length, 0);
+  assert.deepEqual(await directory.listOpsAudit(), []);
+  for (const mode of ["unauthorized", "unavailable"] as const) {
+    basin.setFailMode(mode);
+    for (const view of views) {
+      const res = await get("issues-search", { ...view, reason: mode });
+      assert.equal(res.status, 503);
+      assert.equal((await res.json() as { error: { code: string } }).error.code, "analytics_backend_unavailable");
+    }
+  }
+  const audit = auditRows("__console_accounts__");
+  assert.deepEqual(audit.map(r => r.reason), ["unauthorized", "unauthorized", "unavailable", "unavailable"]);
+  assert.ok(audit.every(r => r.actor === "operator-a@camelai.com"));
+  const reads = registry.mock.callCount();
+  const queries = basin.recordedQueries.length;
+  assert.ok(queries >= 4);
+  basin.setFailMode("none");
+  dbs.get("__console_accounts__")!.exec(`CREATE TRIGGER deny_issues_audit BEFORE INSERT ON ops_audit
+    BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END`);
+  for (const view of views) {
+    const res = await get("issues-search", { ...view, reason: "Audit must succeed" });
+    assert.ok(res.status >= 500);
+    assert.doesNotMatch(await res.text(), /"rows"|"coverage"/);
+  }
+  assert.equal(registry.mock.callCount(), reads);
+  assert.equal(basin.recordedQueries.length, queries);
+  assert.deepEqual(auditRows("__console_accounts__"), audit);
+});
+
+test("issues_search groups errors across tenants, counts tenant-local users and reports delivery loss", async t => {
+  const { basin, search, dbs, logs } = await issuesSetup(t);
+  const now = Date.now() - 10_000;
+  const ts = (delta: number) => new Date(now + delta).toISOString();
+  const error = { schema_version: 1, tenant_id: "a", agent_id: "agt_a", run_id: "run_z", model: "mock/default",
+    issue_key: "tool:tool_execution:bash", layer: "tool", category: "tool_execution", tool_name: "bash",
+    error_summary: "failed for alice@example.com DB_PASSWORD=s3cr3tvalue", retryable: false, recovered: false, user_id: "shared" };
+  basin.ingestErrors([
+    { ...error, record_id: "1", ts: ts(0) },
+    { ...error, record_id: "2", ts: ts(1), recovered: true },
+    { ...error, record_id: "3", ts: ts(2), tenant_id: "b", agent_id: "agt_b", run_id: "run_a", model: "mock/other" },
+    { ...error, record_id: "4", ts: ts(3), issue_key: "model:rate_limit", layer: "model", category: "rate_limit", tool_name: "" },
+    { ...error, record_id: "5", ts: ts(-86_400_000 * 8) },
+  ]);
+  for (const db of [dbs.get("a")!, dbs.get("b")!]) {
+    db.exec("INSERT INTO obs_delivery_stats(stream, failed_count, dropped_count) VALUES ('errors', 3, 1)");
+    db.prepare(`INSERT INTO obs_pipeline_outbox(stream, record_id, payload_json, enqueued_at, next_attempt_at)
+      VALUES ('errors', 'queued', '{}', ?, ?)`).run(now, now);
+  }
+  const first = await search({ limit: "1" });
+  assert.equal(first.rows.length, 1);
+  assert.deepEqual([first.audit.actor, first.audit.reason], ["operator-a@camelai.com", "Triage"]);
+  const [issue] = first.rows;
+  assert.deepEqual([issue.issueKey, issue.layer, issue.category, issue.toolName], [error.issue_key, "tool", "tool_execution", "bash"]);
+  assert.deepEqual([issue.errorCount, issue.affectedTenants, issue.affectedUsers, issue.firstSeen, issue.lastSeen], [3, 2, 2, ts(0), ts(2)]);
+  const { tenantId, agentId, runId } = issue.sample;
+  assert.ok(["a/agt_a/run_z", "b/agt_b/run_a"].includes([tenantId, agentId, runId].join("/")));
+  assert.match(issue.sampleSummary, /redacted/);
+  assert.doesNotMatch(JSON.stringify(first) + logs.join(""), /alice@example.com|s3cr3tvalue/);
+  const cov = first.coverage;
+  assert.deepEqual([cov.tenantsScanned, cov.tenantsTotal, cov.queueDepth, cov.deliveryFailures, cov.deliveryDrops], [2, 2, 2, 6, 2]);
+  assert.ok(first.nextCursor);
+  const second = await search({ limit: "1", cursor: first.nextCursor });
+  assert.equal(second.rows[0].issueKey, "model:rate_limit");
+  assert.equal(second.nextCursor, null);
+  for (const [field, value, count] of [
+    ["layer", "tool", 3], ["category", "tool_execution", 3], ["tool", "bash", 3], ["model", "mock/other", 1],
+    ["tenantId", "b", 1], ["agentId", "agt_b", 1], ["recovered", "true", 1], ["since", ts(2), 1],
+  ] as const) {
+    const report = await search({ [field]: value });
+    assert.equal(report.rows.find((r: { issueKey: string }) => r.issueKey === error.issue_key)?.errorCount, count, field);
+    if (field !== "since") assert.equal(report.rows.length, 1, field);
+  }
+  assert.equal((await search({ tool: "bash", recovered: "false" })).rows[0].errorCount, 2);
+  assert.equal((await search({ tool: "bash", recovered: "all" })).rows[0].errorCount, 3);
+  assert.deepEqual((await search({ tool: "bash' OR '1'='1" })).rows, []);
+});
+
+test("issues_search calls pages one exact tenant and run and redacts tool failures", async t => {
+  const { basin, search, logs } = await issuesSetup(t);
+  const call = { schema_version: 1, tenant_id: "a", agent_id: "agt_a", run_id: "run_a", ok: true,
+    call_kind: "model", ts: new Date(Date.now() - 1000).toISOString() };
+  basin.ingestCalls([
+    { ...call, record_id: "1", call_id: "parent" },
+    { ...call, record_id: "2", call_id: "child", parent_call_id: "parent", ok: false, call_kind: "tool",
+      tool_name: "bash", error_summary: "failure for alice@example.com DB_PASSWORD=s3cr3tvalue" },
+    { ...call, record_id: "3", call_id: "wrong_tenant", tenant_id: "b" },
+    { ...call, record_id: "4", call_id: "wrong_run", run_id: "run_b" },
+  ]);
+  const query = { view: "calls", tenantId: "a", runId: "run_a", limit: "1" };
+  const first = await search(query);
+  assert.ok(first.nextCursor);
+  const next = await search({ ...query, cursor: first.nextCursor });
+  assert.equal(next.nextCursor, null);
+  const calls = [...first.rows, ...next.rows].sort((a, b) => a.callId.localeCompare(b.callId));
+  assert.deepEqual(calls.map(c => [c.callId, c.ok]), [["child", false], ["parent", true]]);
+  assert.equal(calls[0].parentCallId, "parent");
+  assert.match(calls[0].errorSummary, /redacted/);
+  assert.doesNotMatch(JSON.stringify([first, next]) + logs.join(""), /alice@example.com|s3cr3tvalue/);
+});
+
+test("runs_search applies indexed error and failed tool dimensions before limiting, and binds cursors to filters", async t => {
+  const { dbs, get } = await searchSetup(t);
+  const at = Date.now() - 1000;
+  for (const tenant of ["a", "b"]) {
+    seedRun(dbs, tenant, "observed", at, { errorCode: "runaway_output", toolErrors: 1 });
+    dbs.get(tenant)!.exec(`UPDATE runs_index SET error_layer = 'model', error_category = 'runaway_output',
+      failed_tools_json = '["bash"]' WHERE run_id = 'observed'`);
+    dbs.get(tenant)!.prepare(`WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n < 500)
+      INSERT INTO runs_index(run_id, agent_id, status, started_at, updated_at)
+      SELECT 'run_' || n, 'agt_' || ?, 'completed', ?, ? FROM ids`).run(tenant, at + 1, at + 1);
+  }
+  const filters = { errorLayer: "model", errorCategory: "runaway_output", failedTool: "bash" };
+  for (const [key, value] of Object.entries(filters)) {
+    const result = await readSearch(get, "runs-search", { [key]: value });
+    assert.equal(result.matchedRuns, 2);
+    assert.equal(result.coverage.indexMatchesRead, 2);
+    assert.equal(result.nextScanCursor, null);
+  }
+  const first = await readSearch(get, "runs-search", { ...filters, limit: "1" });
+  assert.deepEqual(first.scope.filters, filters);
+  assert.deepEqual(first.runsByErrorLayer, { model: 2 });
+  assert.deepEqual(first.runsByErrorCategory, { runaway_output: 2 });
+  assert.equal(first.rows[0].error.layer, "model");
+  assert.equal(first.rows[0].error.category, "runaway_output");
+  assert.equal(first.rows[0].error.rawCode, "runaway_output");
+  assert.ok(first.nextCursor);
+  const second = await readSearch(get, "runs-search", { ...filters, cursor: first.nextCursor });
+  assert.notEqual(first.rows[0].tenantId, second.rows[0].tenantId);
+  for (const [key, value] of Object.entries({ errorLayer: "tool", errorCategory: "timeout", failedTool: "sh" })) {
+    const query = { ...filters, [key]: value };
+    assert.equal((await readSearch(get, "runs-search", query)).matchedRuns, 0);
+    assert.equal((await get("runs-search", { ...query, cursor: first.nextCursor, reason: "Triage" })).status, 400);
+  }
+  assert.equal((await get("runs-search", { errorLayer: "invalid", reason: "Triage" })).status, 400);
+});
+
+test("issues_search cuts multibyte summaries within the shared MCP budget and continues at the first omitted group", async t => {
+  const { basin, search } = await issuesSetup(t);
+  basin.ingestErrors(Array.from({ length: 60 }, (_, i) => ({
+    record_id: String(i), tenant_id: "a", ts: new Date(Date.now() - 1000).toISOString(),
+    issue_key: "tool:tool_execution:t" + i, tool_name: "t" + i, layer: "tool", category: "tool_execution",
+    error_summary: "界".repeat(490) + " cr_live_abcdefghijklmnop1234" + "界".repeat(100),
+  })));
+  const seen = new Set();
+  let cursor = "";
+  do {
+    const page = await search({ limit: "100", ...(cursor ? { cursor } : {}) });
+    assert.ok(page.rows.length > 0 && page.rows.length < 60);
+    const json = JSON.stringify(page);
+    assert.doesNotMatch(json, /cr_live/);
+    assert.ok(Buffer.byteLength(JSON.stringify({ content: [{ type: "text", text: json }], structuredContent: page })) < 40 * 1024);
+    for (const row of page.rows) {
+      assert.equal(row.summaryTruncated, true);
+      assert.equal(seen.has(row.issueKey), false);
+      seen.add(row.issueKey);
+    }
+    cursor = page.nextCursor;
+  } while (cursor);
+  assert.equal(seen.size, 60);
+});
+
+test("the shared issue query keeps both customer aggregations and examples tenant-scoped", async t => {
+  const { env, basin } = await issuesSetup(t);
+  const { queryIssues } = await import("../worker/src/observability/issues.ts");
+  basin.ingestErrors(["a", "b"].map(tenant => ({
+    tenant_id: tenant, record_id: tenant, ts: new Date(Date.now() - 1000).toISOString(),
+    agent_id: "agt_" + tenant, run_id: "run_" + tenant, error_summary: "summary_" + tenant,
+    issue_key: "model:rate_limit", layer: "model", category: "rate_limit", tool_name: "", recovered: false,
+  })));
+  const result = await queryIssues(env, "a", {});
+  assert.equal(result.totalErrors, 1);
+  assert.equal(result.issues[0].sampleSummary, "summary_a");
+  assert.deepEqual(result.issues[0].exampleRuns.map(r => r.runId), ["run_a"]);
+  assert.equal(basin.recordedQueries.length, 2);
+  assert.ok(basin.recordedQueries.every(sql => sql.includes("tenant_id = 'a'")));
+});
+
+test("the live searches stay available with an unavailable SQL backend", async t => {
+  const { basin, get, dbs, env } = await issuesSetup(t);
+  basin.setFailMode("unauthorized");
+  seedRun(dbs, "a", "r", Date.now() - 1000);
+  assert.equal((await readSearch(get, "runs-search")).matchedRuns, 1);
+  assert.equal((await readSearch(get, "failed-tool-calls")).failedCalls, 0);
+  assert.equal(basin.recordedQueries.length, 0);
+  delete env.BASIN_SQL_WAREHOUSE;
+  const denied = await get("issues-search", { reason: "investigate" });
+  assert.equal(denied.status, 503);
+  assert.equal((await denied.json() as { error: { code: string } }).error.code, "analytics_backend_unavailable");
+});
+
+test("a dense scan stops at the match budget, pins its tenant batch and resumes at the next tenant", async t => {
+  const { get, dbs, directory, tenants, env } = await searchSetup(t);
+  const at = Date.now() - 1000;
+  for (let i = 0; i < 16; i++) {
+    const tenantId = "0" + i;
+    await directory.registerOpsTenant({ tenantId });
+    const { db, ctx } = objectState(t);
+    const tenant = new TenantDO(ctx, env);
+    tenants.set(tenantId, tenant);
+    await tenant.initTenant({ tenantId, name: tenantId, initialCreditsUsd: 0, monthlyCapUsd: 0, keyId: tenantId,
+      keyPrefix: tenantId, keyHash: "hash-" + tenantId, billingMode: "prepaid" });
+    db.prepare(`WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n < 500)
+      INSERT INTO runs_index(run_id, agent_id, status, started_at, updated_at)
+      SELECT 'run_' || n, 'agt_' || ?, 'completed', ?, ? FROM ids`).run(tenantId, at, at);
+  }
+  seedRun(dbs, "a", "remaining", at);
+  const first = await readSearch(get, "runs-search", { limit: "1" });
+  assert.equal(first.coverage.tenantsScanned, 16);
+  assert.equal(first.coverage.tenantsTotal, 18);
+  assert.equal(first.matchedRuns, 8000);
+  assert.ok(first.nextScanCursor && first.nextCursor && first.incomplete);
+  const page = await readSearch(get, "runs-search", { cursor: first.nextCursor });
+  assert.equal(page.matchedRuns, first.matchedRuns);
+  assert.equal(page.nextScanCursor, first.nextScanCursor);
+  const tail = await readSearch(get, "runs-search", { cursor: first.nextScanCursor });
+  assert.equal(tail.matchedRuns, 1);
+  assert.equal(tail.rows[0].runId, "remaining");
+  assert.equal(tail.nextCursor, null);
 });

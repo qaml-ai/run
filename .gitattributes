@@ -1,0 +1,2 @@
+# Keep the build commit in git archives (including the Sprite test pool).
+v2/scripts/split-build.mjs export-subst

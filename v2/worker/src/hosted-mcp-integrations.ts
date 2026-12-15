@@ -12,7 +12,7 @@
  */
 import { headOf, jsonBytes, largestField, replyParts } from "./lib/mcp-reply.ts";
 import type { RegisterFn, ToolAnn } from "./lib/hosted-tool.ts";
-import { z } from "zod";
+import * as z from "zod";
 import {
   channelEmailDomain,
   channelEvents,
@@ -394,7 +394,7 @@ const integrationToolSchemas = lazy(() => {
 
   return {
     channelsRead: z.object({
-      action: z.enum(["list", "get", "events"]).describe("Read operation: list, get, or events"),
+      action: z.enum(["list", "get", "events"]),
       channelId: z.string().min(1).optional().describe("Channel ID (ch_...); required for get and events"),
       limit: z.number().int().min(1).max(EVENTS_MAX_LIMIT).optional()
         .describe("Page size (default 50; list max 100, events max 200)"),
@@ -403,24 +403,24 @@ const integrationToolSchemas = lazy(() => {
       detail: z.boolean().optional().describe("List only: include full setup.manifestJson (default false)"),
     }),
     channelsWrite: z.object({
-      action: z.enum(["create", "update", "delete", "pair", "test"]).describe("Write operation"),
-      channelId: z.string().min(1).optional().describe("Channel ID (required for update, delete, pair, test)"),
+      action: z.enum(["create", "update", "delete", "pair", "test"]),
+      channelId: z.string().min(1).optional().describe("Channel ID required except on create"),
       kind: z.enum(["telegram", "slack", "email", "http", "slack-webhook", "email-webhook"]).optional()
         .describe("Channel kind (create; default 'http')"),
-      name: z.string().optional().describe("Display name"),
+      name: z.string().optional(),
       definition: z.string().nullable().optional().describe("Agent definition slug (null on update clears)"),
       agent: z.string().nullable().optional().describe("Existing agent id or key to answer as (null on update reverts)"),
       agentConfig: z.record(z.string(), z.unknown()).optional().describe("Inline agent config overrides (no githubRepos)"),
       scope: z.enum(["user", "chat", "thread", "shared", "key"]).optional().describe("Conversation isolation scope"),
       keyTemplate: z.string().optional().describe("Agent key template when scope is 'key'"),
       access: channelAccessSchema.optional()
-        .describe("Access policy; mode 'anyone' (open) requires confirm: true; sharedAgent: true required when sharing an existing agent"),
-      limits: channelLimitsSchema.optional().describe("Rate limits"),
-      settings: z.record(z.string(), z.unknown()).optional().describe("Adapter settings (e.g. email address/fromName, slack trigger/conversation)"),
+        .describe("Open mode 'anyone' requires confirm. Sharing an agent requires sharedAgent"),
+      limits: channelLimitsSchema.optional(),
+      settings: z.record(z.string(), z.unknown()).optional().describe("Adapter settings (email, Slack, etc.)"),
       outboundUrl: z.string().optional().describe("HTTPS reply URL for HTTP/legacy channels (requires confirm: true)"),
       webhookSettings: channelWebhookSettingsSchema.optional().describe("Inbound HTTP verification and mapping settings"),
       credentialRefs: z.record(z.string(), z.string()).optional()
-        .describe("Map of adapter secret names (e.g. { botToken: 'tg-bot' } or { botToken, signingSecret }) to stored credential keys"),
+        .describe("Secret name to credential key (e.g. { botToken: 'tg-bot' })"),
       secretCredential: z.string().min(1).max(128).optional()
         .describe("Stored credential key for an HTTP or legacy webhook channel's signing secret"),
       status: z.enum(["active", "disabled"]).optional().describe("Update only: enable or disable adapter channel"),
@@ -428,17 +428,17 @@ const integrationToolSchemas = lazy(() => {
       text: z.string().optional().describe("Test only: message text (1-8,000 chars)"),
       confirm: z.boolean().optional().describe("Required true for delete, access.mode 'anyone', or outboundUrl"),
       credentials: z.record(z.string(), z.unknown()).optional()
-        .describe("Not accepted over MCP (plaintext secret); use credentialRefs instead"),
+        .describe("Plaintext forbidden. Use credentialRefs instead"),
       secret: z.string().optional()
-        .describe("Not accepted over MCP (plaintext secret); use secretCredential instead"),
+        .describe("Plaintext forbidden. Use secretCredential instead"),
     }),
     webhooksRead: z.object({
       action: z.enum(["list"]).optional().describe("Read operation (default 'list')"),
       limit: z.number().int().min(1).max(LIST_MAX_LIMIT).optional().describe("Webhooks per page, 1-100 (default 50)"),
-      cursor: z.string().min(1).optional().describe("nextCursor from a previous call"),
+      cursor: z.string().min(1).optional().describe("Previous nextCursor"),
     }),
     webhooksWrite: z.object({
-      action: z.enum(["create", "update", "delete", "test"]).describe("Write operation"),
+      action: z.enum(["create", "update", "delete", "test"]),
       webhookId: z.string().min(1).optional().describe("Webhook ID (wh_...); required for update, delete, and test"),
       url: z.string().min(1).optional().describe("HTTPS webhook destination URL (SSRF-checked)"),
       events: z.array(z.string()).nullable().optional()

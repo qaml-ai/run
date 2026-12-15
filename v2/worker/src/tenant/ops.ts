@@ -5,9 +5,9 @@ import { ApiError } from "../types.ts";
 import { FREEBUFF_CONVERSION_JOB, type BillingMode, type FirstApiRun, type OpsAuditEntry, type OpsRegisteredTenant, type OpsRollupCapture, type OpsRollupWindow, type OpsWindowStats, type TenantOpsSnapshot, type TenantProfile, extractAgentFeatureKeys, isScanLoginTenantId } from "./shared.ts";
 import { ensureConsoleAccountTables, firstApiRunSync, readProfileOrNull, requireProfile } from "./accounts.ts";
 import { claimAndScheduleAdmissionDrainSync, executeDrainPlan, hasPendingAdmissionQueueSync, type DrainPlan } from "./admission-queue.ts";
-import { pruneExpiredLeases } from "./agents.ts";
+import { peekRateBucketSync, pruneExpiredLeases, rateLimitCapacity, RUNS_RATE_BUCKET_KEY, writeRateBucketSync } from "./agents.ts";
 import { pruneUsageLedger, readStarterCredit } from "./ledger.ts";
-import { ensureSql, neverInitialized } from "./runtime.ts";
+import { ensureSql, ensureOpsAudit, neverInitialized } from "./runtime.ts";
 import { logEvent } from "../lib/reliable.ts";
 
 export function parseAgentUsageNote(note: string): { agentKey: string; agentId: string } | null {
@@ -246,6 +246,18 @@ export async function registerOpsTenant(t: Tenant, input: {
     createdAt,
     updatedAt: now,
   };
+}
+
+/** Same directory membership as listOpsTenants, without loading identities or signup metadata. */
+export async function listOpsSearchTenants(t: Tenant, start: string, limit: number) {
+  ensureConsoleAccountTables(t);
+  const sql = t.ctx.storage.sql;
+  const registry = "SELECT tenant_id FROM ops_tenants UNION SELECT tenant_id FROM console_accounts WHERE tenant_id <> ''";
+  const { total } = sql.exec<{ total: number }>(`SELECT count(*) AS total FROM (${registry})`).one();
+  const ids = sql.exec<{ tenant_id: string }>(
+    `SELECT tenant_id FROM (${registry}) WHERE tenant_id >= ? ORDER BY tenant_id LIMIT ?`, start, limit + 1,
+  ).toArray().map(r => r.tenant_id);
+  return { total, ids: ids.slice(0, limit), next: ids[limit] };
 }
 
 export async function listOpsTenants(t: Tenant): Promise<OpsRegisteredTenant[]> {
@@ -782,6 +794,8 @@ export async function updateTenantLimits(t: Tenant, input: {
   const nextRpm = input.rateLimitRpm !== undefined && Number.isInteger(input.rateLimitRpm) && input.rateLimitRpm >= 1
     ? input.rateLimitRpm
     : profile.rateLimitRpm;
+  const prevRateCap = rateLimitCapacity(profile);
+  const nextRateCap = rateLimitCapacity({ rateLimitRpm: nextRpm });
   const nextName = typeof input.name === "string" && input.name.trim() ? input.name.trim().slice(0, 120) : profile.name;
   const nextBilling: BillingMode = input.billingMode === "internal" || input.billingMode === "prepaid" ? input.billingMode : profile.billingMode;
   const nextHard = typeof input.hardMonthlyCap === "boolean" ? input.hardMonthlyCap : profile.hardMonthlyCap;
@@ -823,6 +837,11 @@ export async function updateTenantLimits(t: Tenant, input: {
       now,
       nextBrowserLimit,
     );
+    if (nextRateCap > prevRateCap &&
+        t.ctx.storage.sql.exec("SELECT 1 FROM rate_buckets WHERE bucket_key = ?1", RUNS_RATE_BUCKET_KEY).toArray().length) {
+      const { tokens } = peekRateBucketSync(t, profile, RUNS_RATE_BUCKET_KEY, now);
+      writeRateBucketSync(t, RUNS_RATE_BUCKET_KEY, Math.min(nextRateCap, tokens + nextRateCap - prevRateCap), now);
+    }
     if (nextCap === 0 && profile.monthlyCapUsd !== 0) t.autoTopUp.turnOff("cap_removed");
     recordOpsAuditSync(t, changes.map(([field, oldValue, newValue]) => ({
       action: "update_limits", field, oldValue, newValue,
@@ -832,7 +851,7 @@ export async function updateTenantLimits(t: Tenant, input: {
     event: "tenant_limits_updated", tenantId: profile.id, operator: input.audit?.actor ?? "system",
     changes: changes.map(([field, oldValue, newValue]) => ({ field, oldValue, newValue })),
   }));
-  if (nextConcurrency > profile.concurrencyLimit && hasPendingAdmissionQueueSync(t)) {
+  if ((nextConcurrency > profile.concurrencyLimit || nextRateCap > prevRateCap) && hasPendingAdmissionQueueSync(t)) {
     let drainPlan: DrainPlan | null = null;
     t.ctx.storage.transactionSync(() => {
       drainPlan = claimAndScheduleAdmissionDrainSync(t, Date.now());
@@ -857,16 +876,17 @@ export function recordOpsAuditSync(t: Tenant, rows: Array<{ action: string; fiel
  * same `ops_audit` table as changes. `detail` names what was read (agent, run, page), never its content.
  */
 export async function recordOpsRead(t: Tenant, input: { action: string; field: string; detail: string; actor: string; reason: string }): Promise<{ at: number }> {
-  requireProfile(t);
+  if (input.field === "observability") ensureOpsAudit(t.ctx.storage.sql);
+  else requireProfile(t);
   const at = Date.now();
-  recordOpsAuditSync(t, [{ action: input.action, field: input.field, oldValue: null, newValue: input.detail.slice(0, 500) }],
+  recordOpsAuditSync(t, [{ action: input.action, field: input.field, oldValue: null, newValue: input.field === "observability" ? input.detail : input.detail.slice(0, 500) }],
     input.actor, input.reason, at);
   return { at };
 }
 
 /** The newest operator changes to (and reads of) this tenant's billing, cap, limits, credit and transcripts. */
 export async function listOpsAudit(t: Tenant, limit = 50): Promise<OpsAuditEntry[]> {
-  ensureSql(t);
+  ensureOpsAudit(t.ctx.storage.sql);
   return t.ctx.storage.sql
     .exec<{ id: number; at: number; actor: string; action: string; field: string; old_value: string | null; new_value: string | null; reason: string | null }>(
       `SELECT * FROM ops_audit ORDER BY id DESC LIMIT ?1`, Math.max(1, Math.min(500, Math.floor(limit))),

@@ -362,6 +362,10 @@ npx wrangler deploy -c ingress/wrangler.mine.jsonc --secrets-file ~/camelrun-sec
   into `worker/.split/`, one ES module per lazily loaded part, and uploads those modules as they are (`no_bundle`):
   a cold isolate parses only the parts it uses. Keep the `main`, `build`, `no_bundle`, `find_additional_modules`,
   `base_dir` and `rules` lines of the example as they are.
+- The split build stamps Git `HEAD` even with uncommitted edits. Git archives carry their commit too.
+  For other source copies, set `CAMELRUN_COMMIT` to the full 40-character lowercase SHA at build time.
+  The production API config requires a commit. For a dry run without one, use
+  `SPLIT_DRY_RUN=1 wrangler deploy --dry-run` with the config. Never set this flag for an upload.
 - `wrangler deploy --dry-run -c <config> --outdir dist/<name>` builds a Worker without uploading it. For the API
   Worker it builds the container image too, so it needs Docker as well, unless you add `--containers-rollout=none`.
 
@@ -456,7 +460,7 @@ All in the example configs; you only change resource names.
 | `AI` | Workers AI | API | Web search | Cloudflare Web Search, and the `cloudflare/*` decision models (`env.AI.run`). Missing: `search_not_configured`, `decision_model_unavailable` |
 | `BROWSER` | Browser Run | API | Browser | The browser tools. Missing: `browser_not_configured` |
 | `IMAGES` | Cloudflare Images | API | Images | WebP and GIF to PNG for tool images and SVG. Missing: `image_conversion_unavailable` |
-| `CF_VERSION_METADATA` | Version metadata | API | Optional | `GET /v2/version` reports the Worker version id and its tag. Deploy with `wrangler deploy --tag <commit>` to report the commit. Missing: `/v2/version` reports `null`s |
+| `CF_VERSION_METADATA` | Version metadata | API | Optional | `GET /v2/version` reports the version id, upload time and tag (null without the binding). The commit comes from the bundle and survives secret changes. Unstamped builds fall back to a full commit tag or null. |
 | `SVG_RENDERER` | Service `camelrun-v2-svg-renderer` | API | SVG | Missing: `svg_renderer_unavailable` |
 | `ASSETS` | Static assets `console/dist` | ingress | Console | The console app, the ops dashboard and the onboarding documents (`/SKILL.md`, `/llms.txt`, `/llms-full.txt`) |
 | `V2` | Service, the API Worker | ingress, ops-mcp | Required | Everything the ingress forwards, and the ops reports and actions the ops-mcp Worker calls |
@@ -682,7 +686,12 @@ Basin Pipelines (formerly Cloudflare Pipelines) stream, and a pipeline writes it
 | Name | Kind | What it does |
 | --- | --- | --- |
 | `ANALYTICS_PIPELINE` | Pipelines binding | `"pipelines": [{ "binding": "ANALYTICS_PIPELINE", "stream": "<stream id>" }]` |
-| `ANALYTICS_PIPELINE_ENABLED` | var | `true` sends each point to the stream too. Default `false`. `true` without the binding logs `analytics_pipeline_unbound` once and writes Analytics Engine only |
+| `ANALYTICS_CALLS_PIPELINE` | Pipelines binding | Basin Pipelines binding for `camelrun.calls` per-call model and tool records |
+| `ANALYTICS_ERRORS_PIPELINE` | Pipelines binding | Basin Pipelines binding for `camelrun.errors` normalized failure and recovered error records |
+| `ANALYTICS_PIPELINE_ENABLED` | var | `true` sends each point (plus `calls`/`errors` records) to Basin Pipelines with TenantDO outbox fallback. Default `false` |
+| `BASIN_SQL_ENDPOINT` | var | Optional full Basin SQL query endpoint URL override (used for self-hosted or test query gateways) |
+| `BASIN_SQL_WAREHOUSE` | var | Basin R2 Data Catalog warehouse UUID passed in Basin SQL query requests |
+| `BASIN_SQL_AUTH_TOKEN` | secret | API token with Cloudflare R2 SQL read permission for Basin SQL queries |
 
 The send is not awaited: it never delays or fails a run. A failed send is counted, logged as
 `analytics_pipeline_failed` (the first, then every 100th in an isolate) and written to Analytics Engine as the event

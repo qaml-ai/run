@@ -81,7 +81,7 @@ describe("camelRun v2 read-only workspaces (SDK <-> workerd <-> CamelfsLineageDO
     let agent = await camel.agents.upsert("ro-reader", {
       model: "mock/default",
       repoId: repo.repoId,
-      builtins: ["files", "bash"],
+      builtins: ["files", "bash", "codemode"],
       workspace: { readOnly: true },
     });
     agent = await camel.agents.get("ro-reader");
@@ -112,6 +112,12 @@ describe("camelRun v2 read-only workspaces (SDK <-> workerd <-> CamelfsLineageDO
     const r2 = await agent.run(`Write scratch [CALL:write {"path":"/tmp/notes.txt","content":"scratch ok"}]`);
     assert.doesNotMatch(r2.text, /workspace_read_only/);
 
+    const scratch = await agent.run(`Try [CALL:codemode ${JSON.stringify({
+      code: 'await fs.writeFile("/tmp/ro-scratch.txt", "ok"); return "scratch-written";',
+    })}]`);
+    assert.match(scratch.text, /scratch-written/);
+    const check = await agent.run('Check [CALL:bash {"command":"cat /tmp/ro-scratch.txt"}]');
+    assert.match(check.text, /\bok\b/);
     assert.equal(await commits(), before, "a read-only workspace produced a commit");
     assert.equal(await read("README.md"), "seed readme\n");
 

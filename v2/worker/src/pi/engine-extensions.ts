@@ -1,5 +1,6 @@
 // PiAgentEngine tools and extensions: execution env, skills, custom/web/codemode/MCP extensions, enabled tools.
 // Moved verbatim from the PiAgentEngine class: each function takes the instance as `t` (see ./engine-context.ts).
+import { captureTool } from "../otel-encoder.ts";
 import { builtinAllowed } from "../lib/agent-policy.ts";
 import { runCodemodeDecision } from "../decisions.ts";
 import { readReusedGitHubRepos } from "../lib/github-repos.ts";
@@ -21,7 +22,7 @@ import { parsePiModelRef } from "../model-ids.ts";
 import { assertWorkspaceWritable } from "../lib/workspace-access.ts";
 import { assertScreenshotPathExtension } from "../browser.ts";
 import { effectiveBuiltins, webAccess, type WebTool } from "./web/availability.ts";
-import type { WebOptions } from "./web/registry.ts";
+import { restricted, type WebOptions } from "./web/registry.ts";
 import { webDescription, webParameters } from "./web/codemode.ts";
 import { webExtract, webScreenshot } from "./web/pages.ts";
 import { CamelFsClient, normalizeRepoPath, defaultVmIdleTimeoutS } from "../camelfs.ts";
@@ -33,6 +34,7 @@ import { sendsInstructionsVerbatim, systemPromptExtension } from "./agent-change
 import { createCamelFsExecutionEnv, createCloudflareImageProcessor, prewarmCamelFsVm, prewarmIdleTimeoutS, type CamelFsExecutionEnvOptions } from "./camelfs-env.ts";
 import { createCamelRunCodemodeExtension } from "./codemode-extension.ts";
 import { createCamelRunLengthGuardExtension } from "./length-guard.ts";
+import { createDegenerateToolGuardExtension } from "./runaway-guard.ts";
 import { outputHeadroomExtension } from "./output-headroom.ts";
 import { createCamelRunOutputGraderExtension, normalizeOutputSchemaRetries } from "./output-grader.ts";
 import { createCamelRunOutcomeGraderExtension, type OutcomeEvaluation } from "./outcome-grader.ts";
@@ -44,7 +46,7 @@ import type { VmPrewarmMode } from "../lib/vm-prewarm.ts";
 import { domainRefusal, urlNotAllowed, webToolsNote } from "../lib/web-tool-policy.ts";
 import { admitPaidTool, browserProviderFor, recordBrowserUsage, recordCommitState, recordFilesChanged, recordFreeWebTool, recordWebSearch, renewConcurrencySlotForCommand, searchCredentials, toolKeyScope, toolTracker } from "./engine-billing.ts";
 import { prepareHistoryIndex } from "./engine-history.ts";
-import { runSpendUsd, accrueTrackerAgentTime, getOrRehydrateActiveTracker, persistTrackerProgress, trackBillingWork } from "./engine-run-tracker.ts";
+import { firstOutputCallback, runSpendUsd, accrueTrackerAgentTime, getOrRehydrateActiveTracker, persistTrackerProgress, trackBillingWork } from "./engine-run-tracker.ts";
 import { handleInputCancelled, handleInputRequired, raiseCmaThreadCreated } from "./engine-runs.ts";
 import { readySandboxEnvironment } from "../camelfs/environments.ts";
 import type { VmEnvironment } from "../camelfs/container-do.ts";
@@ -58,6 +60,7 @@ import { writeRepoCommit } from "./write-repo.ts";
 import { createCamelRunBillingExtension, createCamelRunBrowserExtension, createCamelRunCodingExtension, createCamelRunDelegateExtension, createCamelRunHumanExtension, createCamelRunImageStorageExtension, createCamelRunMcpExtension, createCamelRunRepoExtension, createCamelRunSkillsExtension, buildBillingUsageEvent, formatToolOutput, HumanInputSignal } from "./extensions.ts";
 import { compactionHistoryHint } from "./history-core.ts";
 import { createCamelRunHistoryExtension } from "./history-extension.ts";
+import { createCamelRunObservabilityExtension } from "../observability/call-capture.ts";
 import { createCamelRunMemoryExtension } from "./memory-extension.ts";
 import { docsFromEntries } from "./history-index.ts";
 import { MEMORY_FILE_PROMPT_LINE } from "./dream-core.ts";
@@ -162,6 +165,12 @@ export function buildExecutionEnv(t: Engine, opts?: {
   return createCamelFsExecutionEnv(executionEnvOptions(t, opts));
 }
 
+function hasLiveVmSession(t: Engine) {
+  try {
+    return t.host.ctx.storage.sql.exec("SELECT 1 FROM vm_session WHERE lease_expires_at > ?1 LIMIT 1", Date.now()).toArray().length > 0;
+  } catch { return false; }
+}
+
 /** The options of the agent's camelFS execution env (`buildExecutionEnv`), also what a prewarm boots with. */
 function executionEnvOptions(t: Engine, opts?: Parameters<typeof buildExecutionEnv>[1]): CamelFsExecutionEnvOptions {
   const cfg = t.host.getConfig();
@@ -171,6 +180,7 @@ function executionEnvOptions(t: Engine, opts?: Parameters<typeof buildExecutionE
     tenantId: cfg.tenantId,
     agentId: cfg.id,
     tmpEntries: t.tmpEntries,
+    hasLiveVmSession: () => hasLiveVmSession(t),
     ensureRepo: () => t.host.ensureAgentRepository(),
     ...(t.host.ensureAgentLineage ? { ensureLineage: () => t.host.ensureAgentLineage!() } : {}),
     getNetwork: () => t.host.getConfig().network,
@@ -471,6 +481,30 @@ async function currentWebAccess(t: Engine, cfg: AgentConfig) {
   return webAccess(cfg, state, sendsInstructionsVerbatim(cfg));
 }
 
+export const RUN_WORKFLOW_PARAMETERS = obj(
+  {
+    code: str({ description: "JavaScript workflow body" }),
+    idempotencyKey: opt(str({ description: "Optional idempotency scope key" })),
+    wait: opt(bool({ description: "Wait for completion (default true) or false to run in the background" })),
+    name: opt(str({ description: "Optional workflow name (<= 128 chars)" })),
+    description: opt(str({ description: "Optional workflow description (<= 512 chars)" })),
+    phases: opt(
+      arr(
+        obj({
+          id: opt(str({ description: "Optional phase id" })),
+          name: str({ description: "Phase name" }),
+          description: opt(str({ description: "Optional phase description" })),
+        }),
+        { description: "Optional declared phases tracked by `wf.phase(nameOrId, fn)`" },
+      ),
+    ),
+    budgetUsd: opt(num({ description: "Optional workflow spend cap in USD" })),
+    timeoutSeconds: opt(num({ description: "Optional wall-clock timeout in seconds (up to 86400)" })),
+    maxChildren: opt(num({ description: "Optional maximum child runs started by this workflow" })),
+  },
+  { open: true },
+);
+
 export function buildCustomAndWebExtension(t: Engine, cfg: AgentConfig): Extension {
   const tools: ToolRegistration[] = [];
 
@@ -670,6 +704,8 @@ export function buildCustomAndWebExtension(t: Engine, cfg: AgentConfig): Extensi
           }
           if (spec.client) {
             return executeClientTool({
+              // Nested pi calls (parent/key) must return the value to the calling program.
+              background: spec.background && api.taskId !== 0 && !api.callId.includes("/"),
               name: spec.name,
               args: (args ?? {}) as Record<string, unknown>,
               api,
@@ -696,30 +732,8 @@ export function buildCustomAndWebExtension(t: Engine, cfg: AgentConfig): Extensi
     defineTool({
       name: "run_workflow",
       description:
-        "Execute a deterministic replay-cached workflow script with `wf.run`, `wf.map`, `wf.phase`, `wf.parallel`, `wf.agent`, `wf.bash`, `wf.commit`, `wf.sleep`, `wf.tool`, `wf.step`. Set `wait: false` to run in the background and receive a follow-up turn when it finishes.",
-      parameters: obj(
-        {
-          code: str({ description: "JavaScript workflow body" }),
-          idempotencyKey: opt(str({ description: "Optional idempotency scope key" })),
-          wait: opt(bool({ description: "Wait for completion (default true) or false to run in the background" })),
-          name: opt(str({ description: "Optional workflow name (<= 128 chars)" })),
-          description: opt(str({ description: "Optional workflow description (<= 512 chars)" })),
-          phases: opt(
-            arr(
-              obj({
-                id: opt(str({ description: "Optional phase id" })),
-                name: str({ description: "Phase name" }),
-                description: opt(str({ description: "Optional phase description" })),
-              }),
-              { description: "Optional declared phases tracked by `wf.phase(nameOrId, fn)`" },
-            ),
-          ),
-          budgetUsd: opt(num({ description: "Optional workflow spend cap in USD" })),
-          timeoutSeconds: opt(num({ description: "Optional wall-clock timeout in seconds (up to 86400)" })),
-          maxChildren: opt(num({ description: "Optional maximum child runs started by this workflow" })),
-        },
-        { open: true },
-      ),
+        "Execute a deterministic replay-cached workflow script with `wf.run`, `wf.map`, `wf.phase`, `wf.parallel`, `wf.agent`, `wf.bash`, `wf.commit`, `wf.sleep`, `wf.tool`, `wf.step`. Set `wait: false` to run in the background and receive a follow-up turn when it finishes. wf.run workers (including in wf.map) inherit the host repo on refs/heads/sub/<slug> at its committed head by default. Use branch: 'none' to opt out, or collect paths/globs with optional collectTo to copy files back by blob hash and return collected paths.",
+      parameters: RUN_WORKFLOW_PARAMETERS,
       async execute(args) {
         if (!host.runWorkflow) {
           throw new Error("Workflow execution is not configured on this agent");
@@ -910,15 +924,22 @@ export async function promoteWaitingDelegateSlots(t: Engine): Promise<void> {
 function buildCodemodeFetch(t: Engine) {
   return fetchGlobals(async signal => {
     const cfg = t.host.getConfig();
-    if (approvalListMatches(cfg.approvalRequired, "web_fetch") || !(await currentWebAccess(t, cfg)).tools.includes("web_fetch")) {
+    const access = await currentWebAccess(t, cfg);
+    if (approvalListMatches(cfg.approvalRequired, "web_fetch") || !access.tools.includes("web_fetch")) {
       throw new Error("Use tools.web_fetch for this agent");
     }
-    return { signal, network: cfg.network, webTools: cfg.webTools?.fetch };
+    const webTools = cfg.webTools?.fetch;
+    const scrapeTools = access.order.length && !restricted({ network: cfg.network, webTools })
+      ? access.tools.filter(n => n !== "web_search") : undefined;
+    return { signal, network: cfg.network, webTools, ...(scrapeTools?.length ? { scrapeTools } : {}) };
   }, id => recordFreeWebTool(t, "web_fetch", "direct", id, toolTracker(t)));
 }
 
 export function buildCodemodeFsGlobals(t: Engine): CodemodeGlobal[] {
   return createCodemodeFsGlobals({
+    tmpEntries: t.tmpEntries,
+    hasLiveVmSession: () => hasLiveVmSession(t),
+    ...(t.host.ensureAgentLineage ? { ensureLineage: () => t.host.ensureAgentLineage!() } : {}),
     env: t.host.env,
     getConfig: () => t.host.getConfig(),
     ensureAgentRepository: () => t.host.ensureAgentRepository(),
@@ -978,12 +999,14 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
   if (!snap.extension("camelrun-provider-request")) {
     t.registry.install(
       createProviderRequestExtension({
+        firstOutput: () => firstOutputCallback(t),
         getOutputSchema: () => getOrRehydrateActiveTracker(t)?.outputSchema ?? null,
       }),
     );
   }
 
   // Before the graders: `onYield` takes the first result, and an empty answer at the output limit is not one to grade.
+  if (!snap.extension("camelrun-degenerate-tool-guard")) t.registry.install(createDegenerateToolGuardExtension());
   if (!snap.extension("camelrun-length-guard")) {
     t.registry.install(
       createCamelRunLengthGuardExtension({
@@ -1036,6 +1059,14 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
   if (!snap.extension("camelrun-billing")) {
     t.registry.install(
       createCamelRunBillingExtension({
+        onTool(callId, name, ok) {
+          try {
+            const tracker = toolTracker(t);
+            if (tracker?.otel) captureTool(t.host.ctx.storage.sql, tracker.runId, { callId, name, ok });
+          } catch {
+            console.warn({ event: "otel_tool_tracker_unavailable" });
+          }
+        },
         getSpendLimitUsd: () => {
           const limit = getOrRehydrateActiveTracker(t)?.spendLimitUsd;
           return limit === null || limit === undefined ? undefined : limit;
@@ -1045,6 +1076,18 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
           if (tracker?.generationSpend) await refreshGenerationSpend(t.host.env, t.host.getConfig().tenantId, tracker.generationSpend);
           if (tracker) accrueTrackerAgentTime(tracker);
           return tracker ? runSpendUsd(tracker) : 0;
+        },
+        getRunOutputLimits: () => {
+          const tracker = getOrRehydrateActiveTracker(t);
+          if (tracker) return { maxOutputTokens: tracker.runLimits.maxOutputTokens, outputTokens: tracker.usage.outputTokens };
+        },
+        getMaxIdenticalToolCalls: () => getOrRehydrateActiveTracker(t)?.runLimits.maxIdenticalToolCalls,
+        onRunLimitExceeded: ({ code, message }) => {
+          const tracker = getOrRehydrateActiveTracker(t);
+          if (tracker) {
+            tracker.limitError = { code, message };
+            persistTrackerProgress(t, tracker);
+          }
         },
         onSpendLimitExceeded: (ev) => {
           const tracker = getOrRehydrateActiveTracker(t);
@@ -1153,6 +1196,9 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
     t.registry.install(
       applyCodemodeCallers(
         createCamelRunRepoExtension({
+          tmpEntries: t.tmpEntries,
+          hasLiveVmSession: () => hasLiveVmSession(t),
+          ...(t.host.ensureAgentLineage ? { ensureLineage: () => t.host.ensureAgentLineage!() } : {}),
           env: t.host.env,
           tenantId: cfg.tenantId,
           agentId: cfg.id,
@@ -1509,6 +1555,9 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
   }
   if (!snap.extension("camelrun-codemode-attach-output")) {
     t.registry.install(createCodemodeAttachOutputExtension({ store: codemodeAttachmentStore }));
+  }
+  if (t.obsCapture && !snap.extension("camelrun-observability")) {
+    t.registry.install(createCamelRunObservabilityExtension(t.obsCapture));
   }
   // The output limit and the answer headroom under it, for an adaptive-thinking Claude model at xhigh or max
   // (output-headroom.ts). Facade agents get it too: camelRun, not their system prompt, sets the request's max_tokens.

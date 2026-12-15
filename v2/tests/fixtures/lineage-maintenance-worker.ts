@@ -86,6 +86,32 @@ export class CamelfsLineageDO extends RuntimeLineageDO {
           pending: await tenant.pendingStorageWrites(),
         };
       }
+      case "parallel-disjoint-writes":
+      case "parallel-same-path-conflict": {
+        // Continue on the quota-enabled lineage created by cas-reservations.
+        const tenant = this.env.TENANT_DO.getByName("t") as unknown as TenantDO;
+        const disjoint = action === "parallel-disjoint-writes";
+        const puts = Array.from({ length: disjoint ? 20 : 2 }, (_, i) => ({
+          path: disjoint ? `photos/p-${i}.jpg` : "same.txt", content: disjoint ? `photo-${i}` : `same-${i}`,
+        }));
+        await tenant.armStorageBarrier(puts.length);
+        const results = await Promise.allSettled(puts.map(put => this.write({ ref: DEFAULT_REF, puts: [put] })));
+        await this.flushOutboxToR2();
+        const contents = await Promise.all(puts.map(async ({ path }) => (await this.read({ path })).content));
+        const metadata = self.sql.exec<{kind: string; json_body: string}>("SELECT kind,json_body FROM meta_objects").toArray();
+        const expectedBytes = metadata.reduce((sum, row) => sum + (row.kind === "tree"
+          ? encodeTreeBytes(JSON.parse(row.json_body) as TreeEntry[]).byteLength
+          : encodeCommitBytes(JSON.parse(row.json_body) as CommitObject).byteLength), 0)
+          + self.sql.exec<{bytes: number}>("SELECT COALESCE(SUM(size),0) bytes FROM hot_blobs").one().bytes;
+        return {
+          contents,
+          accepted: results.filter(result => result.status === "fulfilled").length,
+          rejectedCodes: results.flatMap(result => result.status === "rejected"
+            ? [result.reason instanceof ApiError ? result.reason.code : String(result.reason)] : []),
+          expectedBytes, usage: (await tenant.getAbuseStatus()).usage.r2Bytes,
+          pending: await tenant.pendingStorageWrites(),
+        };
+      }
       case "seed-legacy": {
         self.sql.exec(`INSERT OR IGNORE INTO lineage_meta (id, lineage, tenant_id, default_ref, created_at) VALUES (1, 'l', 't', 'main', 1)`);
         for (let i = 0; i < Number(body.rows); i++) {

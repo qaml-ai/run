@@ -1,25 +1,30 @@
-### Durable per-tenant admission queue for over-limit runs
+### Runs queue by default at the account's rate and concurrency limits
 
-Agent runs past an account's busy-agents concurrency limit can now queue durably instead of failing with
-`429 concurrency_limit_exceeded`. Pass `"admission": "queue"` on `POST /v2/agents/:idOrKey/runs` or
-`PUT /v2/agents/:key` (with `prompt`). Over the limit, the API answers `202` with `status: "queued"`, `queuedAt`
-and a 1-based `queuePosition`, stores the entry in `TenantDO` SQLite (`admission_queue`), and starts queued runs in
-FIFO order as busy slots free (with an alarm safety net across restarts and deploys). Without `"admission": "queue"`,
-over-limit calls keep returning `429`. Stateless runs (`POST /v2/runs`) stay on the reject (`429`) path for now and
-return `400 invalid_request` if passed `"admission": "queue"`.
+Agent runs, stateless runs (`POST /v2/runs`) and Builder text runs (`POST /v2/runs/text`) now share a durable
+FIFO queue when the account reaches its runs-per-minute limit (`rateLimitRpm`) or busy-agent limit
+(`concurrencyLimit`). `TenantDO` stores the queue in SQLite (`admission_queue`) and admits runs as tokens refill
+and slots open. Delegated children, workflows, swarms and turns in Claude Managed Agents and OpenAI Agents
+sessions use the same default (`"admission": "queue"`).
 
-Delegated child runs (`delegate`, `spawn_agent`, async `send_message` with `wait: false`, and
-`AgentDO.startDelegatedRun`) use `admission: "queue"` by default so large fan-outs drain cleanly through the account's
-concurrency limit, with safe `isMissingRpcMethod` fallbacks during deferred Durable Object rollouts.
+**Migration.** Agent calls that previously sent `"admission": "queue"` without `"wait"` now wait for settlement
+by default. Pass `"wait": false` to get an immediate `202` with the queued run record.
 
-Bounds and guards:
-- Up to 2,000 queued runs per account (`429 admission_queue_full`).
-- Maximum queued wait of 1 hour (`failed` with `admission_queue_timeout`).
-- Funding and `spendLimitUsd` rules apply at enqueue time and again on dequeue: unfunded accounts are refused with
-  `402` and cannot queue, and runs whose account runs out of credit while queued fail with `insufficient_credits`
-  or `monthly_cap_exceeded` before calling a model.
+Pass `"admission": "reject"` on `POST /v2/agents/:idOrKey/runs`, `PUT /v2/agents/:key` with a `prompt`, or
+`POST /v2/runs` for an immediate `429 rate_limited` or `429 concurrency_limit_exceeded`.
 
-Visibility and cancellation:
+- With `wait: false`, a queued agent run returns `202` with `status: "queued"`, `queuedAt` (epoch ms) and
+  `queuePosition` (1-based). Synchronous calls wait for admission and settlement.
+- The queue holds 2,000 runs per account (`429 admission_queue_full`). After 1 hour in the queue, agent runs
+  fail with `admission_queue_timeout` and stateless requests return `408 admission_queue_timeout`. Builder text
+  runs wait within `timeoutMs` and return `408 deadline_exceeded` if it elapses.
+- Funding checks apply at enqueue (`402` if refused) and again before starting. Queued runs keep their `spendLimitUsd`.
+
+The Console shows queued runs and their positions. Hosted MCP `send_message` and `get_run` report the queue
+fields and a `Queued.` hint when `waitSeconds` elapses. Live SSE emits an ephemeral `run_queued` with
+`reason` (`rate_limit` or `concurrency`). The durable `run_started` event includes `queueReason` and `queueWaitMs`
+for runs admitted from the queue. `TenantDO` logs `admission_queue_enqueued`, `admission_queue_dequeued` and
+`admission_queue_expired` with `reason` and reports `waitMs` on dequeue and expiry.
+
 - `GET /v2/agents/:idOrKey/runs/:runId` shows `status: "queued"`, `queuedAt` and live `queuePosition`.
 - `GET /v2/me` and `GET /v2/billing` report `busyAgents.queued`.
 - `POST /v2/agents/:idOrKey/runs/:runId/cancel` and `POST /v2/agents/:idOrKey/abort` cancel queued runs and remove

@@ -470,6 +470,7 @@ export interface CompatAuthorizeParams {
     operations: Array<"read" | "run" | "input">;
     includeProviderCredentials?: boolean;
     preacquireRunId?: string;
+    allowQueue?: boolean;
   };
 }
 
@@ -510,12 +511,14 @@ export async function compatAuthorize(t: Tenant, params: CompatAuthorizeParams):
     for (let i = 0; i < run.operations.length; i++) {
       const last = i === run.operations.length - 1;
       out.run = await t.authorizeAndPrepareRun({
+        origin: "compat",
         credKind: "tenant",
         tokenHash: params.tokenHash,
         idOrKey: run.idOrKey,
         defaultModel: run.defaultModel,
         operation: run.operations[i],
         includeProviderCredentials: last ? (run.includeProviderCredentials ?? false) : false,
+        ...(last && run.allowQueue ? { allowQueue: true } : {}),
         ...(last && run.preacquireRunId ? { preacquireRunId: run.preacquireRunId } : {}),
       });
     }

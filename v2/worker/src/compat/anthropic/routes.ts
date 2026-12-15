@@ -12,7 +12,7 @@
  *   session            → camelRun keyed agent `cma_<session id>` + facade document ("cma.session")
  *   memory store       → a camelFS repo + facade documents (`memory.ts`), copied into a session's workspace at
  *                        `mnt/memory/<slug>` and synced back when each turn ends
- *   user.message       → run (queue mode); custom tools → client tools parked on a pending input;
+ *   user.message       → run (queue mode); custom tools → client inputs (blocking by default);
  *   always_ask tools   → `approvalRequired` gate; events are rebuilt from camelRun history, runs and inputs.
  *
  * Security:
@@ -76,6 +76,7 @@ import {
   camelModelFor,
   MAX_TOOL_RESULT_CHARS,
   newId,
+  normalizeAsyncTools,
   normalizeMcpServers,
   normalizeMetadata,
   normalizeModel,
@@ -255,7 +256,7 @@ interface SessionDoc extends Json {
 const SESSION_POLICY = 2;
 
 /** The fields `POST /v1/sessions/{id}` takes; anything else is refused, as Managed Agents refuses it. */
-const SESSION_UPDATE_FIELDS = new Set(["agent", "budget", "metadata", "title", "vault_ids"]);
+const SESSION_UPDATE_FIELDS = new Set(["agent", "async_tools", "budget", "metadata", "title", "vault_ids"]);
 /** The session-local agent fields an update may replace; model, system and skills are fixed for the session. */
 const SESSION_AGENT_FIELDS = new Set(["mcp_servers", "tools"]);
 
@@ -282,6 +283,15 @@ function rejectUnknownFields(body: Json, allowed: ReadonlySet<string>, where = "
   }
 }
 
+/** The session owns the mode. The runtime schedules client tools independently of the model provider. */
+function applyAsyncTools(tools: AgentUpsertInput["tools"], mode: unknown): void {
+  for (const tool of tools ?? []) {
+    if (!tool.client) continue;
+    if ((mode as Json | undefined)?.type === "enabled") tool.background = true;
+    else delete tool.background;
+  }
+}
+
 /**
  * Replaces a session's `agent.tools` and/or `agent.mcp_servers` (full replacement of each array given), a
  * session-local override that does not touch the agent object. As in Managed Agents the session must be idle; the
@@ -294,10 +304,11 @@ function rejectUnknownFields(body: Json, allowed: ReadonlySet<string>, where = "
  * approval rules are recomputed from the new toolsets.
  */
 async function updateSessionAgent(cma: Cma, doc: SessionDoc, raw: unknown): Promise<Json> {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw invalid("agent: expected an object");
-  const patch = raw as Json;
+  if (raw !== undefined && (!raw || typeof raw !== "object" || Array.isArray(raw))) throw invalid("agent: expected an object");
+  const patch = (raw ?? {}) as Json;
   rejectUnknownFields(patch, SESSION_AGENT_FIELDS, "agent.");
   const current = doc.session.agent as Json;
+  if (raw === undefined && !(current.tools as Json[] | undefined)?.some((t) => t.type === "custom")) return current;
   const state = await readSessionState(cma, doc);
   if (isActive(state)) {
     throw invalid("The session must be idle to update the agent: send a user.interrupt event and wait for session.status_idle");
@@ -320,6 +331,15 @@ async function updateSessionAgent(cma: Cma, doc: SessionDoc, raw: unknown): Prom
       );
     }
   }
+  const key = encodeURIComponent(doc.camelKey);
+  if (raw === undefined) {
+    // Keep changes made through /v2, including tools and policies absent from the Managed Agents snapshot.
+    const native = await getAgentStub(cma.env, doc.camelAgentId).getState();
+    if (native.tenantId !== cma.auth.tenantId || native.key !== doc.camelKey) throw notFound("Session", doc.session.id as string);
+    applyAsyncTools(native.tools, doc.session.async_tools);
+    await v2(cma, "PUT", `/v2/agents/${key}`, { tools: native.tools });
+    return current;
+  }
   // Read while the session is idle: every message so far ran under the current tools.
   const lastSeq = await historyLastSeq(cma, doc);
   const merged = buildAgent(cma.env, patch, current);
@@ -332,7 +352,6 @@ async function updateSessionAgent(cma: Cma, doc: SessionDoc, raw: unknown): Prom
       throw notSupported(`the session's {type: "self"} copies and inline agents would run ${blocker}; camelRun's delegated threads cannot hand custom tool calls or confirmations to the session's client yet`);
     }
   }
-  const key = encodeURIComponent(doc.camelKey);
   type CamelState = { network?: NetworkPolicy; workspace?: WorkspaceAccess; mcpServers?: McpServerSpec[] };
   const before = await v2<CamelState>(cma, "GET", `/v2/agents/${key}`);
   if (before.network) {
@@ -356,6 +375,7 @@ async function updateSessionAgent(cma: Cma, doc: SessionDoc, raw: unknown): Prom
   // A limited session's web tools stay within its allowed hosts (the copies run the same tools).
   if (before.network) assertWebDomainsWithinHosts(next, before.network.allowedHosts);
   const cfg = camelConfigFor(next, { model: { anthropicDirect: true } });
+  applyAsyncTools(cfg.tools, doc.session.async_tools);
   if (doc.roster?.length) {
     // The coordinator keeps its delegate tools (`camelConfigFor` maps only the toolsets).
     cfg.builtins = [...new Set([...(cfg.builtins ?? []), "delegate" as const])];
@@ -1291,6 +1311,7 @@ function renderSession(doc: SessionDoc, state: SessionState, outcomes: Map<strin
     id: s.id,
     agent: redactAgentForRead(s.agent as Json),
     archived_at: s.archived_at ?? null,
+    async_tools: s.async_tools ?? { type: "disabled" },
     budget: s.budget ?? null,
     created_at: s.created_at,
     environment_id: s.environment_id,
@@ -1461,7 +1482,7 @@ function firstEventPrep(events: unknown): { prep: Omit<NonNullable<AuthorizePara
   // The internal routes each event used to call, and their scope checks: POST runs (agent:run) for a message;
   // GET inputs (agent:read), then POST inputs/:id (agent:input) for a tool result or confirmation.
   if (type === "user.message" || type === "user.define_outcome") {
-    return { kind: "run", prep: { operations: ["run"], includeProviderCredentials: true, preacquireRunId: randomId("run", 8) } };
+    return { kind: "run", prep: { operations: ["run"], includeProviderCredentials: true, allowQueue: true, preacquireRunId: randomId("run", 8) } };
   }
   if (type === "user.custom_tool_result" || type === "user.tool_confirmation") return { kind: "input", prep: { operations: ["read", "input"] } };
   return undefined;
@@ -1482,13 +1503,14 @@ async function prepareEvent(cma: Cma, doc: SessionDoc, kind: PreparedKind): Prom
   for (let i = 0; i < operations.length; i++) {
     const last = i === operations.length - 1;
     run = await cma.tenant.authorizeAndPrepareRun({
+      origin: "compat",
       credKind: "tenant",
       tokenHash: cma.tokenHash,
       idOrKey: doc.camelKey,
       defaultModel: cma.env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID,
       operation: operations[i],
       includeProviderCredentials: last && kind === "run",
-      ...(last && preacquireRunId ? { preacquireRunId } : {}),
+      ...(last && preacquireRunId ? { preacquireRunId, allowQueue: true } : {}),
     });
   }
   return { kind, run: run!, ...(preacquireRunId ? { preacquireRunId } : {}) };
@@ -1595,7 +1617,7 @@ async function sendEventsPrepared(cma: Cma, doc: SessionDoc, events: unknown, ru
         // A session budget is cumulative; camelRun limits each run, so each run gets what is left: the agent sums
         // the cost of its runs and starts the run in the same call.
         const budgetUsd = budgetToUsd(doc.session.budget);
-        const body = { prompt, whileRunning: "queue" as const, wait: false, ...(files.length > 0 ? { files } : {}) };
+        const body = { prompt, whileRunning: "queue" as const, admission: "queue" as const, wait: false, ...(files.length > 0 ? { files } : {}) };
         // Memory stores: the mount takes what others wrote to the store since the last turn (memory.ts).
         if ((doc.resources ?? []).some((r) => r.resource.type === "memory_store")) {
           await getAgentStub(cma.env, doc.camelAgentId).syncMemoryMounts("turn_start");
@@ -1608,7 +1630,7 @@ async function sendEventsPrepared(cma: Cma, doc: SessionDoc, events: unknown, ru
         }
         const p = await prepFor("run");
         const run = await startPreparedRun(cma.env, cma.exec, cma.auth.tenantId, p.run, p.preacquireRunId, (stub, hints) =>
-          budgetUsd !== undefined ? stub.startSessionRun(body, hints, budgetUsd) : stub.startRun(body, hints));
+          budgetUsd !== undefined ? stub.startSessionRun(body, { ...hints, origin: "compat" }, budgetUsd) : stub.startRun(body, { ...hints, origin: "compat" }));
         timing?.mark("run");
         // Support traces an SDK request to the camelRun agent and run with this line.
         console.log({
@@ -1650,7 +1672,7 @@ async function sendEventsPrepared(cma: Cma, doc: SessionDoc, events: unknown, ru
         // One agent call finds the pending input and answers it; the checks and their order are the ones the
         // facade made around separate GET inputs and POST inputs/:id calls.
         const answerOrRefusal = async (expect: "client_result" | "approval", body: Checked<{ approved?: boolean; answer?: unknown; wait: false; message?: string }>) => {
-          const res = await stub.respondToToolCall(callId, expect, body.ok ? body.value : null);
+          const res = await stub.respondToToolCall(callId, expect, body.ok ? body.value : null, budgetToUsd(doc.session.budget) ?? null);
           timing?.mark("input");
           if (res.ok) return res.run;
           if (res.reason === "not_waiting") throw invalid(`Tool use '${String(ref)}' is not waiting for a ${what}`);
@@ -1735,6 +1757,7 @@ async function sendEventsPrepared(cma: Cma, doc: SessionDoc, events: unknown, ru
         const body = {
           prompt: outcomePrompt(def.description, rubric),
           whileRunning: "queue" as const,
+          admission: "queue" as const,
           wait: false,
           outcome: { id: outcomeId, description: def.description, rubric, maxIterations: def.maxIterations ?? DEFAULT_MAX_ITERATIONS },
         };
@@ -1751,7 +1774,7 @@ async function sendEventsPrepared(cma: Cma, doc: SessionDoc, events: unknown, ru
         let run: RunRecord;
         try {
           run = await startPreparedRun(cma.env, cma.exec, cma.auth.tenantId, p.run, p.preacquireRunId, (stub, hints) =>
-            budgetUsd !== undefined ? stub.startSessionRun(body, hints, budgetUsd) : stub.startRun(body, hints));
+            budgetUsd !== undefined ? stub.startSessionRun(body, { ...hints, origin: "compat" }, budgetUsd) : stub.startRun(body, { ...hints, origin: "compat" }));
         } catch (err) {
           await cma.tenant.compatDelete(NS_OUTCOME, outcomeId).catch(() => false);
           throw err;
@@ -2565,7 +2588,7 @@ async function streamSession(
       const fresh = (await cma.tenant.compatGet(NS_SESSION, sessionId)) as SessionDoc | null;
       if (!fresh) return null;
       if (opts.child) return { logged: childLogged(fresh, opts.child.view.threadId), agent: opts.child.agent, childView: opts.child.view };
-      return { logged: fresh.logged, agent: fresh.session.agent as Json, toolRevisions: fresh.toolRevisions, ...(await rosterView(cma, fresh)) };
+      return { logged: fresh.logged, asyncTools: (fresh.session.async_tools as Json | undefined)?.type === "enabled", agent: fresh.session.agent as Json, toolRevisions: fresh.toolRevisions, ...(await rosterView(cma, fresh)) };
     },
     // Re-read on every lifecycle event: only the changed runs cross the RPC.
     readState: (() => { const readRuns = runStateReader(getAgentStub(cma.env, doc.camelAgentId)); return () => readSessionState(cma, doc, readRuns); })(),
@@ -2784,6 +2807,7 @@ async function executeAnthropicImport(cma: Cma, body: Json): Promise<Json> {
         ...(workspace ? { workspace } : {}),
         ...(sandbox ? { sandbox } : {}),
       };
+      applyAsyncTools(config.tools, session.async_tools);
       // Its system messages go on at the end of the instructions, as for a session's own (`system-message.ts`).
       const systemTexts = systemMessages.map((m) => systemMessageText(m.content));
       if (systemTexts.length > 0) config.instructions = [config.instructions, ...systemTexts].filter(Boolean).join("\n\n");
@@ -3154,7 +3178,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
       if (body.title !== undefined && body.title !== null && (typeof body.title !== "string" || body.title.length > 1000)) {
         throw invalid("title must be a string of at most 1000 characters");
       }
-      return { body, agentId, version, overrides, resourceInputs, memoryInputs, githubInputs, environmentId: body.environment_id };
+      return { body, agentId, version, overrides, resourceInputs, memoryInputs, githubInputs, environmentId: body.environment_id, asyncTools: normalizeAsyncTools(body.async_tools) };
     });
     const wanted = input.ok && typeof input.value.version === "number" && Number.isInteger(input.value.version) && input.value.version >= 1
       ? input.value.version
@@ -3182,7 +3206,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
       : null;
     // Whatever happens next, leave a spare for the next session: the fresh object when the spare was used.
     cma.exec.waitUntil(refillSpare(cma, spare ? freshAgentId : null, freshWarm));
-    const { body, agentId, version, overrides, resourceInputs, memoryInputs, githubInputs } = unwrap(input);
+    const { body, agentId, version, overrides, resourceInputs, memoryInputs, githubInputs, asyncTools } = unwrap(input);
     // `Idempotency-Key`: the key names the session, so a retried create (a deployment run's, `deployments.ts`) returns
     // the session the first attempt made instead of making a second one.
     const idem = c.req.header("idempotency-key") || undefined;
@@ -3275,6 +3299,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
       ...(sandbox || idleTimeoutSeconds ? { sandbox: { ...sandbox, ...(idleTimeoutSeconds ? { idleTimeoutSeconds } : {}) } } : {}),
       ...(memoryStores.length > 0 ? { memoryStores } : {}),
     };
+    applyAsyncTools(config.tools, asyncTools);
     // A model this account cannot pay for (no cash, not the starter credit's model, no key of its own) is refused now,
     // with the run's own 402, before the session, its agent or anything else exists.
     await assertSetupFunding(cma.env, cma.auth.tenantId, String(config.model ?? ""), { surface: "cma_session_create", keyScope: config.keyScope ?? null });
@@ -3368,6 +3393,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
         id,
         agent: snapshot,
         archived_at: null,
+        async_tools: asyncTools,
         budget: body.budget ?? null,
         created_at: now,
         environment_id: env.id,
@@ -3484,13 +3510,17 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     const doc = await loadSession(cma, pid(c, "Session"));
     const body = await readJson(c);
     rejectUnknownFields(body, SESSION_UPDATE_FIELDS);
-    const fieldsOf = (s: Json): SessionUpdateFields => structuredClone({ title: s.title ?? null, metadata: s.metadata ?? {}, budget: s.budget ?? null, agent: s.agent });
+    const fieldsOf = (s: Json): SessionUpdateFields => structuredClone({
+      title: s.title ?? null, metadata: s.metadata ?? {}, budget: s.budget ?? null, agent: s.agent, async_tools: s.async_tools ?? { type: "disabled" },
+    });
     const before = fieldsOf(doc.session);
     // Create-only at Anthropic too (the SDK: "Not yet supported; requests setting this field are rejected").
     if (Array.isArray(body.vault_ids) && body.vault_ids.length > 0) throw notSupported("vault_ids on a session update (set them when the session is created)");
     // The whole patch is validated before anything is written: the agent update changes the native agent, so a field
     // refused after it would leave the native agent changed under a 400 (#1447).
-    if (body.agent !== undefined && doc.session.archived_at) throw invalid("Archived sessions cannot be updated");
+    if ((body.agent !== undefined || body.async_tools !== undefined) && doc.session.archived_at) throw invalid("Archived sessions cannot be updated");
+    const mode = body.async_tools === undefined ? undefined : normalizeAsyncTools(body.async_tools);
+    if (mode) doc.session.async_tools = mode;
     if (body.title !== undefined && body.title !== null && (typeof body.title !== "string" || body.title.length > 1000)) {
       throw invalid("title must be a string of at most 1000 characters");
     }
@@ -3499,7 +3529,9 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
       if (body.budget !== null && !doc.session.budget) throw invalid("A budget cannot be added to a session created without one");
       budgetToUsd(body.budget); // validates; applied to each later run
     }
-    if (body.agent !== undefined) doc.session.agent = await updateSessionAgent(cma, doc, body.agent);
+    if (body.agent !== undefined || (mode && mode.type !== (before.async_tools as Json).type)) {
+      doc.session.agent = await updateSessionAgent(cma, doc, body.agent);
+    }
     if (body.title !== undefined) doc.session.title = body.title ?? null;
     if (metadata !== undefined) doc.session.metadata = metadata;
     if (body.budget !== undefined) {

@@ -328,6 +328,7 @@ test("Hosted MCP agent/definition/whoami parity, OAuth boundaries, and bounded p
     const modifiedChars = tools
       .filter((tool) => modifiedNames.has(tool.name))
       .reduce((sum, tool) => sum + JSON.stringify(tool).length, 0);
+    t.diagnostic(`Agent config schema chars: ${modifiedChars}`);
     assert.ok(modifiedChars <= 21_407, `modified tools/list entries grew beyond baseline 21407: ${modifiedChars}`);
 
     for (const name of ["upsert_definition", "upsert_agent", "configure_agent", "start_agent"]) {
@@ -348,6 +349,22 @@ test("Hosted MCP agent/definition/whoami parity, OAuth boundaries, and bounded p
     });
     assert.equal(tokenRejected.isError, true);
     assert.match(tokenRejected.text, /never accepted over MCP/);
+  });
+
+  await t.test("account and agent run limits round trip and clear independently", async () => {
+    const runLimits = { maxCostUsd: 2, maxOutputTokens: null };
+    const update = (value: unknown) => mcpCall(h.origin, apiKey, "account_settings_write", { action: "update_settings", confirm: true, runLimits: value });
+    const read = () => mcpCall(h.origin, apiKey, "account_read", { action: "get_settings" });
+    assert.equal((await update(runLimits)).isError, false);
+    assert.deepEqual((await read()).json.runLimits, runLimits);
+    const key = "limits-config";
+    const get = () => mcpCall(h.origin, apiKey, "get_agent", { agent: key });
+    assert.equal((await mcpCall(h.origin, apiKey, "upsert_agent", { key, runLimits })).isError, false);
+    assert.deepEqual((await get()).json.runLimits, runLimits);
+    assert.equal((await mcpCall(h.origin, apiKey, "configure_agent", { agent: key, runLimits: null })).isError, false);
+    assert.equal((await get()).json.runLimits ?? null, null);
+    assert.equal((await update(null)).isError, false);
+    assert.equal((await read()).json.runLimits ?? null, null);
   });
 
   await t.test("account and agent web provider settings round trip and reject unknown providers", async () => {

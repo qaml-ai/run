@@ -28,6 +28,7 @@ interface RecoveryState {
   syncReads: Array<{ query: string; rowsRead: number }>;
   history: { count: number; tail: number };
   run: { status: string; baseline_entry_id: number | null } | null;
+  speed: { firstTokenMs: number | null; firstToolMs: number | null; taskMs: number | null } | null;
 }
 
 function priorHistory(): StoredMessage[] {
@@ -94,7 +95,10 @@ test("AgentDO isolates runs from old entries across repeated recovery", { timeou
   const warnings: string[] = [];
   const missingBoundaryWarnings = (agentId: string, runId: string) => warnings.filter((warning) =>
     warning.includes("run_recovery_boundary_missing") && warning.includes(runId) && warning.includes(agentId));
-  const pendingAnswers = new Map<string, { attempts: number; finish?: () => void; released: boolean }>();
+  const pendingAnswers = new Map<string, {
+    attempts: number; finish?: () => void; released: boolean;
+    finishCall: PromiseWithResolvers<void>; finishTool: PromiseWithResolvers<void>;
+  }>();
   const toolExecutions: string[] = [];
   const provider = createServer(async (req, res) => {
     const chunks: Buffer[] = [];
@@ -102,6 +106,7 @@ test("AgentDO isolates runs from old entries across repeated recovery", { timeou
     const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
     if (req.url === "/tool") {
       toolExecutions.push(body.args.turn);
+      await pendingAnswers.get(body.args.turn)!.finishTool.promise;
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ receipt: body.args.turn }));
       return;
@@ -122,9 +127,13 @@ test("AgentDO isolates runs from old entries across repeated recovery", { timeou
     if (last.role === "user") {
       send({ role: "assistant", tool_calls: [{
         index: 0, id: toolCallId, type: "function",
+        function: { name: "codemode", arguments: "{" },
+      }] }, null);
+      await answer.finishCall.promise;
+      send({ tool_calls: [{
+        index: 0,
         function: {
-          name: "codemode",
-          arguments: JSON.stringify({ code: `return await tools.${TOOL_NAME}(${JSON.stringify({ turn })});` }),
+          arguments: JSON.stringify({ code: `return await tools.${TOOL_NAME}(${JSON.stringify({ turn })});` }).slice(1),
         },
       }] }, "tool_calls");
       return;
@@ -178,7 +187,10 @@ test("AgentDO isolates runs from old entries across repeated recovery", { timeou
 
   async function prepare(name: string) {
     const turn = `CURRENT_${name}`;
-    const answer = { attempts: 0, finish: undefined as (() => void) | undefined, released: false };
+    const answer = {
+      attempts: 0, finish: undefined as (() => void) | undefined, released: false,
+      finishCall: Promise.withResolvers<void>(), finishTool: Promise.withResolvers<void>(),
+    };
     pendingAnswers.set(turn, answer);
     const agent = await camel.agents.upsert(name, {
       model: "openrouter/openai/gpt-4o-mini",
@@ -226,8 +238,21 @@ test("AgentDO isolates runs from old entries across repeated recovery", { timeou
       await eventually(async () => await responseCount() === beforeResponses + (name === "legacy" ? 1 : 2),
         "a two-response tool run must count both responses once after recovery");
     };
+    let early: RecoveryState["speed"];
     const start = async () => {
       const queued = await agent.submit(turn);
+      // The partial call is output, but cannot start a tool until the model finishes it.
+      await eventually(async () => (await state(queued.id)).speed?.firstTokenMs != null, "no durable first output during streaming");
+      const partial = (await state(queued.id)).speed!;
+      assert.equal(partial.firstToolMs, null);
+      answer.finishCall.resolve();
+      await eventually(() => toolExecutions.includes(turn), "the tool did not start");
+      early = (await state(queued.id)).speed!;
+      assert.equal(early.firstTokenMs, partial.firstTokenMs);
+      assert.ok(early.firstTokenMs !== null && early.firstTokenMs >= 0);
+      assert.ok(early.taskMs !== null && early.taskMs >= early.firstTokenMs);
+      assert.equal(early.firstToolMs, early.taskMs, "use Pi's top-level task clock before the webhook replies");
+      answer.finishTool.resolve();
       await eventually(() => answer.attempts === 1, "provider did not receive the committed tool response");
       const running = (await state(queued.id)).run;
       assert.equal(running?.status, "running");
@@ -238,6 +263,7 @@ test("AgentDO isolates runs from old entries across repeated recovery", { timeou
       await eventually(async () => ["completed", "failed", "cancelled"].includes((await state(runId)).run?.status ?? ""),
         "recovered run did not reach a terminal status");
       const record = await agent.getRun(runId);
+      assert.deepEqual((await state(runId)).speed, early, "replay and resumed generation must preserve the original marks");
       assert.equal(record.status, "completed", JSON.stringify(record.error));
       assert.equal(record.text, REPLY_PREFIX + turn);
       assertNoOldTurn(record);
@@ -258,6 +284,20 @@ test("AgentDO isolates runs from old entries across repeated recovery", { timeou
       attempts: () => answer.attempts,
       finish: () => { answer.released = true; answer.finish?.(); },
     };
+  }
+
+  for (const mode of ["unwatched", "late-subscriber"]) {
+    await t.test(`run speed is durable before the tool result and final answer (${mode})`, async (t) => {
+      const fixture = await prepare(mode);
+      const runId = await fixture.start();
+      assert.equal((await fixture.state()).subscribers, 0);
+      if (mode === "late-subscriber") {
+        const socket = openEventSocket(t, fixture.wsUrl, []);
+        await eventually(() => socket.readyState === 1, "late WebSocket did not open");
+      }
+      fixture.finish();
+      await fixture.waitForCompleted(runId);
+    });
   }
 
   await t.test("WebSocket reconnects twice while the run is active", async (t) => {
@@ -323,6 +363,10 @@ test("AgentDO isolates runs from old entries across repeated recovery", { timeou
     assert.ok(rowsRead > 0 && rowsRead < beforeReset.history.count - fixture.oldHistory.count + 16, JSON.stringify(beforeReset.syncReads));
 
     const before = await fixture.agent.events({ runId });
+    // Simulate a missing usage write with the Pi task and the entire delivery cursor already durable.
+    assert.ok(beforeReset.speed?.firstToolMs != null);
+    await fixture.control("drop-tool-mark", { runId });
+    assert.equal((await fixture.state(runId)).speed?.firstToolMs, null);
     await fixture.control("reset");
     await fixture.wake();
     const record = await fixture.waitForCompleted(runId);

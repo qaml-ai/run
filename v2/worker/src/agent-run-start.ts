@@ -5,7 +5,7 @@ import { logEvent, withTimeout } from "./lib/reliable.ts";
 import { normalizeRunVerify } from "./lib/run-verify.ts";
 import { DEFAULT_MODEL_ID } from "./model-ids.ts";
 import { getTenantStub } from "./tenant-rpc.ts";
-import { ApiError, type Env, type RunRecord, type StartRunHints, type StartRunInput } from "./types.ts";
+import { ApiError, parseAdmissionMode, type Env, type RunRecord, type StartRunHints, type StartRunInput } from "./types.ts";
 
 /** Bound for awaiting a preacquired concurrency slot release on an error/refusal path before falling back to the 600 s TTL. */
 const PREACQUIRED_SLOT_RELEASE_TIMEOUT_MS = 2_000;
@@ -42,6 +42,7 @@ export async function releasePreacquiredSlot(
 
 /** What `TenantDO.authorizeAndPrepareRun` (or OAuth slot prep) returns that a run start needs. */
 export interface PreparedRun {
+  origin?: StartRunHints["origin"];
   agentId: string;
   balanceUsd?: number;
   billing?: StartRunHints["prefetchedBilling"];
@@ -52,9 +53,9 @@ export interface PreparedRun {
   runAdmitted?: boolean;
 }
 
-export type RunCredentials =
+export type RunCredentials = { origin?: import("./admission-events.ts").AdmissionOrigin } & (
   | { kind: "tenant" | "agent"; tenantId: string; tokenHash: string; agentId?: string }
-  | { kind: "oauth"; tenantId: string; grantId: string };
+  | { kind: "oauth"; tenantId: string; grantId: string });
 
 type StartFn = (stub: ReturnType<typeof getAgentStub>, hints: StartRunHints) => Promise<RunRecord>;
 
@@ -68,6 +69,8 @@ async function prepareCredsRun(
   const tenantStub = getTenantStub(env, creds.tenantId);
   if (creds.kind !== "oauth") {
     return tenantStub.authorizeAndPrepareRun({
+      origin: creds.origin,
+      actor: body.actor,
       credKind: creds.kind,
       tokenHash: creds.tokenHash,
       agentIdFromToken: creds.kind === "agent" ? creds.agentId : undefined,
@@ -77,12 +80,12 @@ async function prepareCredsRun(
       operation: "run",
       includeProviderCredentials: true,
       preacquireRunId,
-      ...(body.admission === "queue" ? { allowQueue: true } : {}),
+      ...(body.admission !== "reject" ? { allowQueue: true } : {}),
     });
   }
   const entry = await tenantStub.resolveAgent(idOrKey);
   if (!entry) throw new ApiError(404, "agent_not_found", `Agent '${idOrKey}' not found`);
-  if (!preacquireRunId || body.admission === "queue") {
+  if (!preacquireRunId || body.admission !== "reject") {
     const profile = await tenantStub.getProfile();
     return {
       agentId: entry.id,
@@ -90,7 +93,7 @@ async function prepareCredsRun(
       defaultModel: profile?.effectiveDefaultModel ?? profile?.defaultModel,
     };
   }
-  const lease = await tenantStub.acquireSlot(preacquireRunId, entry.id);
+  const lease = await tenantStub.acquireSlot(preacquireRunId, entry.id, undefined, undefined, { consumeRateToken: true, origin: creds.origin });
   return {
     agentId: entry.id,
     slotAcquired: true,
@@ -108,15 +111,21 @@ async function prepareAndStart(
   body: StartRunInput,
   startFn?: StartFn,
 ): Promise<RunRecord> {
-  const preacquireRunId = body.whileRunning !== "steer" ? randomId("run", 8) : undefined;
+  const preacquireRunId = body.whileRunning !== "steer" && !body.idempotencyKey?.trim() ? randomId("run", 8) : undefined;
   const prep = await prepareCredsRun(env, creds, idOrKey, body, preacquireRunId);
   return startPreparedRun(
     env,
     ctx,
     creds.tenantId,
-    prep,
+    { ...prep, origin: creds.origin },
     preacquireRunId,
-    startFn ?? ((stub, hints) => stub.startRun(body, hints)),
+    (stub, hints) => {
+      // Older AgentDOs default to rejection and need an explicit opt-in to wait.
+      if (body.whileRunning !== "steer" && body.wait !== false && body.admission !== "reject") {
+        hints.waitForQueued = true;
+      }
+      return startFn ? startFn(stub, hints) : stub.startRun({ ...body, admission: body.admission ?? "queue" }, hints);
+    },
   );
 }
 
@@ -149,6 +158,7 @@ export async function startPreparedRun(
 
   try {
     return await start!(getAgentStub(env, prep.agentId), {
+      ...(prep.origin && { origin: prep.origin }),
       runId: preacquireRunId,
       preacquiredSlot: Boolean(prep.slotAcquired),
       defaultModel: prep.defaultModel,
@@ -180,9 +190,7 @@ export async function startAgentRun(
   idOrKey: string,
   body: StartRunInput,
 ): Promise<RunRecord> {
-  if (body.admission !== undefined && body.admission !== "reject" && body.admission !== "queue") {
-    throw new ApiError(400, "invalid_request", '`admission` must be "reject" or "queue"');
-  }
+  const admission = parseAdmissionMode(body.admission);
   if (body.actor !== undefined && creds.kind !== "tenant") {
     throw new ApiError(403, "forbidden", "A tenant credential is required to set the run actor");
   }
@@ -198,6 +206,6 @@ export async function startAgentRun(
         runBody = { ...body, verify: restoreVerifySpec(normalized, [current.verify], { requireSameCommandAndCwd: true }) };
       }
     }
-    return stub.startRun(runBody, hints);
+    return stub.startRun({ ...runBody, admission }, hints);
   });
 }

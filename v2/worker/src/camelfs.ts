@@ -1,5 +1,5 @@
 import { mintCamelfsToken, randomId } from "./crypto.ts";
-import type { CamelfsLineageDO } from "./camelfs/lineage-do.ts";
+import type { CamelfsLineageDO, CamelFsVmRow } from "./camelfs/lineage-do.ts";
 import { decodeVmLineage, READ_MANY_MAX_PATHS } from "./camelfs/objects.ts";
 import { ApiError, type Env, type RpcStub } from "./types.ts";
 import { isMissingRpcMethod } from "./tenant-rpc.ts";
@@ -66,6 +66,19 @@ export interface CamelFsWriteResponse {
   tree: string;
   changed: string[];
   totalBytes: number;
+}
+
+export interface CamelFsTmpListing {
+  entries: { path: string; kind: "file" | "directory"; size: number }[];
+  truncated: boolean;
+}
+
+export interface CamelFsTmpOp {
+  kind: "put" | "delete" | "move";
+  path: string;
+  from?: string;
+  mode?: number;
+  base64?: string;
 }
 
 export interface CamelFsReadResponse {
@@ -595,6 +608,45 @@ export class CamelFsClient {
     });
   }
 
+  async listVmTmp(
+    lineage: string,
+    params: { ref?: string; path: string; recursive: boolean; maxEntries: number },
+  ): Promise<CamelFsTmpListing | null> {
+    if (!this.nativeCloudflare) return null;
+    try {
+      return await this.lineageStub(lineage).listVmTmp(params);
+    } catch (err) {
+      if (isMissingRpcMethod(err, "listVmTmp")) return null;
+      throw err;
+    }
+  }
+
+  async readVmTmp(
+    lineage: string,
+    params: { ref?: string; path: string; offset?: number; limit?: number },
+  ): Promise<CamelFsReadResponse | null> {
+    if (!this.nativeCloudflare) return null;
+    try {
+      return await this.lineageStub(lineage).readVmTmp(params);
+    } catch (err) {
+      if (isMissingRpcMethod(err, "readVmTmp")) return null;
+      throw err;
+    }
+  }
+
+  async writeVmTmp(
+    lineage: string,
+    params: { ref?: string; vmId?: string; ops: CamelFsTmpOp[] },
+  ): Promise<{ applied: boolean }> {
+    if (!this.nativeCloudflare) return { applied: false };
+    try {
+      return await this.lineageStub(lineage).writeVmTmp(params);
+    } catch (err) {
+      if (isMissingRpcMethod(err, "writeVmTmp")) return { applied: false };
+      throw err;
+    }
+  }
+
   async read(
     lineage: string,
     params: { at?: string; path: string; offset?: number; limit?: number; bypassCache?: boolean },
@@ -881,6 +933,10 @@ export class CamelFsClient {
       scopes: ["vm:exec"],
       body: { leaseS },
     });
+  }
+
+  async listVms(lineage: string, opts?: { limit?: number }): Promise<CamelFsVmRow[]> {
+    return this.nativeCloudflare ? this.lineageStub(lineage).listVms(opts) : [];
   }
 
   async stopVm(

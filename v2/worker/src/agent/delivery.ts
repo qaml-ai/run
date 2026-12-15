@@ -10,6 +10,7 @@ import { ApiError, extractApiError, type AgentConfig, type QueueMessagePayload }
 import { deliverChannelReplyMessage, deliverCmaWebhookMessage, deliverTaskNotifyMessage, deliverWebhookMessage, WebhookRetryableError } from "../webhooks.ts";
 import { runNotifyEventId, runNotifyEventType, runNotifyPayload, taskNotifyMessage } from "../lib/task-notify.ts";
 import { recordCriticalSignal } from "../critical-signal.ts";
+import { emitObsError } from "../observability/emit-error.ts";
 import { retry } from "../lib/reliable.ts";
 import { drainSqlOutbox, outboxBackoffMs } from "../lib/sql-outbox.ts";
 import { materializeRunRecordOrNull } from "./runs.ts";
@@ -550,8 +551,6 @@ export async function deliverDueAppWebhooks(t: Agent, now: number, stopping: () 
           prompt: message.prompt,
           wait: false,
           whileRunning: "queue",
-          // A busy account queues the turn in its admission queue rather than failing the delivery.
-          admission: "queue",
           idempotencyKey: message.idempotencyKey ?? workflowWakeIdempotencyKey(message.workflowId),
         });
       } else {
@@ -578,6 +577,18 @@ export async function deliverDueAppWebhooks(t: Agent, now: number, stopping: () 
           agentId: cfg?.id ?? "",
           detail: `app delivery ${id} after ${delivery.attempt} attempts${delivery.code ? `: ${delivery.code}` : ""}`,
         });
+        const deliveryTenantId = cfg?.tenantId ?? (typeof messageTenant === "string" ? messageTenant : "");
+        if (deliveryTenantId) {
+          emitObsError(t.env, {
+            source: "delivery",
+            sourceId: `app_delivery:${id}`,
+            tenantId: deliveryTenantId,
+            agentId: cfg?.id ?? "",
+            code: delivery.code ?? "outbound_delivery_dropped",
+            message: `app delivery ${id} dropped after ${delivery.attempt} attempts`,
+            errorLayer: "delivery",
+          }, (p) => t.ctx.waitUntil(p));
+        }
         return "drop";
       }
       if (attempts === 2) {

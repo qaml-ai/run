@@ -1,5 +1,9 @@
+import { normalizeRunLimitsConfig, type RunLimitsConfig } from "../lib/run-limits.ts";
 // TenantDO agent index and definitions, run slots and leases, browser sessions, rate limits and run preparation.
 // Moved verbatim from the TenantDO class: each function takes the instance as `t` (see ./context.ts).
+import { deleteDestination, isOtelEnabled } from "./otel-outbox.ts";
+import type { AdmissionOrigin } from "../admission-events.ts";
+import { markRefusal, recordAdmissionEventSync, recordRefusalOnThrow } from "./admission-events.ts";
 import type { Tenant } from "./context.ts";
 import { isRunReport, type RunReport } from "../pi/run-report-outbox.ts";
 import { headerSealState, needsHeaderSealing, openConfigHeaders, sealConfigHeaders } from "../lib/tool-header-seal.ts";
@@ -15,7 +19,10 @@ import { referencesGitHubCredential, refuseGitHubRepos } from "../lib/github-rep
 import { type AgentIndexEntry, type AgentListEntry, type AgentListOptions, type AgentListPage, type PrepareAgentParams, type PreparedAgent, type SealedProviderRow, type TenantProfile, type VerifiedApiKey, extractAgentFeatureKeys, parsePaginationCursor } from "./shared.ts";
 import { ensureAbuseIdentity } from "./abuse.ts";
 import { readProfileOrNull, recordFirstApiKeyRun, requireProfile } from "./accounts.ts";
-import { claimAndScheduleAdmissionDrainSync, executeDrainPlan, hasPendingAdmissionQueueSync, hasQueuedAdmissionRowsSync, tryAcquireSlotFastPathSync, type DrainPlan } from "./admission-queue.ts";
+import {
+  assertAdmissionQueueNotFullSync, claimAndScheduleAdmissionDrainSync, executeDrainPlan, hasPendingAdmissionQueueSync,
+  admissionHeadSync, holdsAgentLease, refundRunTokenSync, tryAcquireSlotFastPathSync, wakeStatelessWaiter, type DrainPlan,
+} from "./admission-queue.ts";
 import { compatPutSync } from "./compat.ts";
 import { findSealedProviderRow, openProviderCredentials, verifyAgentTokenSync, verifyApiKeySync } from "./keys.ts";
 import { starterModelSettings } from "./ledger.ts";
@@ -54,10 +61,20 @@ export function upsertActiveLeaseSync(t: Tenant, runId: string, agentId: string,
   );
 }
 
-export function acquireSlotSync(t: Tenant, profile: TenantProfile | null, runId: string, agentId: string, ttlMs = 600_000): { acquired: true; balanceUsd: number; active: number; limit: number } {
+export function acquireSlotSync(
+  t: Tenant, profile: TenantProfile | null, runId: string, agentId: string, ttlMs = 600_000,
+  opts?: { consumeRateToken?: boolean },
+): { acquired: true; balanceUsd: number; active: number; limit: number } {
   const limit = profile?.concurrencyLimit ?? 25;
   const balanceUsd = profile?.balanceUsd ?? 0;
   const now = Date.now();
+  const rate = opts?.consumeRateToken ? peekRateBucketSync(t, profile, RUNS_RATE_BUCKET_KEY, now) : null;
+  if (rate && rate.tokens < 1) {
+    throw markRefusal(new ApiError(429, "rate_limited", "Tenant rate limit exceeded"), {
+      kind: "rate_limited", errorCode: "rate_limited", detail: RUNS_RATE_BUCKET_KEY,
+      limitValue: rate.capacity, retryAfterMs: Math.max(1, Math.ceil((1 - rate.tokens) / rate.refillPerMs)), runId, agentId,
+    });
+  }
   pruneExpiredLeases(t, now);
 
   const existingAgentLease = t.ctx.storage.sql
@@ -68,14 +85,28 @@ export function acquireSlotSync(t: Tenant, profile: TenantProfile | null, runId:
     .toArray();
 
   const currentActive = countBusyAgentsUnprunedSync(t);
-  if (existingAgentLease.length === 0 && (currentActive >= limit || hasQueuedAdmissionRowsSync(t, now))) {
-    throw new ApiError(
+  const head = admissionHeadSync(t, now);
+  const headCanUseSlot = Boolean(head && (currentActive < limit || holdsAgentLease(t, head.kind, head.agent_id)));
+  if (rate && headCanUseSlot && (existingAgentLease.length > 0 || currentActive < limit)) {
+    throw markRefusal(new ApiError(429, "rate_limited", "Tenant rate limit exceeded"), {
+      kind: "rate_limited", errorCode: "rate_limited", detail: "queued_ahead", limitValue: rate.capacity, runId, agentId,
+    });
+  }
+  if (existingAgentLease.length === 0 && (currentActive >= limit || head)) {
+    throw markRefusal(new ApiError(
       429,
       "concurrency_limit_exceeded",
       `Busy agent concurrency limit reached (${currentActive}/${limit})`,
-    );
+    ), {
+      kind: "concurrency_refused", errorCode: "concurrency_limit_exceeded",
+      detail: currentActive >= limit ? "at_capacity" : "queued_ahead",
+      limitValue: limit, observedValue: currentActive, runId, agentId,
+    });
   }
 
+  if (rate) {
+    writeRateBucketSync(t, RUNS_RATE_BUCKET_KEY, rate.tokens - 1, now);
+  }
   upsertActiveLeaseSync(t, runId, agentId, now, now + ttlMs);
 
   return {
@@ -86,8 +117,11 @@ export function acquireSlotSync(t: Tenant, profile: TenantProfile | null, runId:
   };
 }
 
-export async function acquireSlot(t: Tenant, runId: string, agentId: string, ttlMs = 600_000, prefetchDefaultFor?: { keyScope: string | null }): Promise<{
-    acquired: true; balanceUsd: number; active: number; limit: number; defaultModel?: string;
+export async function acquireSlot(
+  t: Tenant, runId: string, agentId: string, ttlMs = 600_000,
+  prefetchDefaultFor?: { keyScope: string | null }, opts?: { consumeRateToken?: boolean; origin?: AdmissionOrigin; actor?: string },
+): Promise<{
+    acquired: true; balanceUsd: number; active: number; limit: number; defaultModel?: string; runLimits?: RunLimitsConfig | null;
     prefetchedProvider?: { model: string; keyScope: string | null; credentials: ProviderCredentials | null };
   }> {
   try {
@@ -101,11 +135,17 @@ export async function acquireSlot(t: Tenant, runId: string, agentId: string, ttl
   const defaultModel = profile ? starterModelSettings(t, profile).defaultModel : concreteModelId("camelrun/default", t.env);
   // A delayed turn needs the credential for its scope at execution time. Read it with the lease.
   const prefetchedProvider = prefetchDefaultFor && await prefetchProvider(t, defaultModel, prefetchDefaultFor.keyScope);
-  return {
-    ...acquireSlotSync(t, profile, runId, agentId, ttlMs),
-    defaultModel,
-    ...(prefetchedProvider && { prefetchedProvider }),
-  };
+  const acquire = () => acquireSlotSync(t, profile, runId, agentId, ttlMs, opts);
+  try {
+    return {
+      ...(opts?.consumeRateToken ? t.ctx.storage.transactionSync(acquire) : acquire()),
+      defaultModel,
+      runLimits: t.ctx.storage.kv.get<RunLimitsConfig>("runLimits") ?? null,
+      ...(prefetchedProvider && { prefetchedProvider }),
+    };
+  } catch (err) {
+    recordRefusalOnThrow(t, err, { origin: opts?.origin, actor: opts?.actor, runId, agentId });
+  }
 }
 
 /**
@@ -139,9 +179,12 @@ export async function releaseSlot(
   runId: string,
   reportOpts?: ReleaseSlotReportOpts,
 ): Promise<ReleaseSlotResult> {
+  // Load before reading any state. Slot release and report indexing must commit together.
+  const writer = reportOpts ? await import("./index-run-report.ts") : null;
   ensureSql(t);
   const now = Date.now();
-  const canApplyReport = Boolean(reportOpts && !neverInitialized(t) && readProfileOrNull(t));
+  const reportProfile = reportOpts && !neverInitialized(t) ? readProfileOrNull(t) : null;
+  let afterCommit: (() => void) | undefined;
   let reportAckSeq: number | undefined;
   let drainPlan: DrainPlan | null = null;
   t.ctx.storage.transactionSync(() => {
@@ -152,14 +195,16 @@ export async function releaseSlot(
     for (const [k, v] of t.ctx.storage.kv.list<number>({ prefix: "slot_released:" })) {
       if (v <= now) t.ctx.storage.kv.delete(k);
     }
-    if (canApplyReport && reportOpts) {
-      applyRunReportsSync(t, reportOpts.agentId, [reportOpts.report], now);
+    if (writer && reportProfile && reportOpts) {
+      afterCommit = writer.applyRunReportsSync(t, reportProfile.id, reportOpts.agentId, [reportOpts.report], now);
       reportAckSeq = reportOpts.report.seq;
     }
     if (hasPendingAdmissionQueueSync(t)) {
       drainPlan = claimAndScheduleAdmissionDrainSync(t, now);
     }
   });
+  afterCommit?.();
+  wakeStatelessWaiter(t, runId, { status: "cancelled" });
   if (drainPlan) {
     t.ctx.waitUntil(executeDrainPlan(t, drainPlan));
   }
@@ -234,12 +279,15 @@ export async function claimTextRun(t: Tenant, key: string): Promise<void> {
   if (rows.length === 0) throw new ApiError(409, "duplicate_request", "This text run has already been requested");
 }
 
-export async function checkRateLimit(t: Tenant, bucketKey = "api", cost = 1): Promise<void> {
-  const profile = readProfileOrNull(t);
-  const capacity = Math.max(10, profile?.rateLimitRpm ?? 600);
-  const refillPerMs = capacity / 60_000;
-  const now = Date.now();
+export const RUNS_RATE_BUCKET_KEY = "runs";
 
+export function rateLimitCapacity(profile: Pick<TenantProfile, "rateLimitRpm"> | null): number {
+  return Math.max(10, profile?.rateLimitRpm ?? 600);
+}
+
+export function peekRateBucketSync(t: Tenant, profile: TenantProfile | null, bucketKey = "api", now = Date.now()) {
+  const capacity = rateLimitCapacity(profile);
+  const refillPerMs = capacity / 60_000;
   const row = t.ctx.storage.sql
     .exec<{ tokens: number; updated_at: number }>(
       `SELECT tokens, updated_at FROM rate_buckets WHERE bucket_key = ?1`,
@@ -247,25 +295,38 @@ export async function checkRateLimit(t: Tenant, bucketKey = "api", cost = 1): Pr
     )
     .toArray()[0];
 
-  let tokens = capacity;
-  if (row) {
-    const elapsed = Math.max(0, now - row.updated_at);
-    tokens = Math.min(capacity, row.tokens + elapsed * refillPerMs);
-  }
+  const tokens = row ? Math.min(capacity, row.tokens + Math.max(0, now - row.updated_at) * refillPerMs) : capacity;
+  return { tokens, capacity, refillPerMs };
+}
 
-  if (tokens < cost) {
-    throw new ApiError(429, "rate_limited", "Tenant rate limit exceeded");
-  }
-
-  tokens -= cost;
+export function writeRateBucketSync(t: Tenant, bucketKey: string, tokens: number, now: number): void {
   t.ctx.storage.sql.exec(
     `INSERT INTO rate_buckets (bucket_key, tokens, updated_at)
        VALUES (?1, ?2, ?3)
        ON CONFLICT(bucket_key) DO UPDATE SET tokens = excluded.tokens, updated_at = excluded.updated_at`,
     bucketKey,
-    tokens,
+    Math.max(0, tokens),
     now,
   );
+}
+
+export function nextRateTokenAtSync(t: Tenant, profile: TenantProfile | null, bucketKey = RUNS_RATE_BUCKET_KEY, cost = 1, now = Date.now()): number {
+  const { tokens, refillPerMs } = peekRateBucketSync(t, profile, bucketKey, now);
+  return tokens >= cost ? now : now + Math.ceil((cost - tokens) / refillPerMs);
+}
+
+export async function checkRateLimit(t: Tenant, bucketKey = "api", cost = 1, origin?: AdmissionOrigin): Promise<void> {
+  const profile = readProfileOrNull(t);
+  const now = Date.now();
+  const { tokens, capacity, refillPerMs } = peekRateBucketSync(t, profile, bucketKey, now);
+  if (tokens < cost) {
+    recordAdmissionEventSync(t, {
+      kind: "rate_limited", errorCode: "rate_limited", detail: bucketKey,
+      limitValue: capacity, retryAfterMs: Math.max(1, Math.ceil((cost - tokens) / refillPerMs)), origin,
+    });
+    throw new ApiError(429, "rate_limited", "Tenant rate limit exceeded");
+  }
+  writeRateBucketSync(t, bucketKey, tokens - cost, now);
 }
 
 // ---- 4. Definitions ----
@@ -273,6 +334,7 @@ export async function checkRateLimit(t: Tenant, bucketKey = "api", cost = 1): Pr
 export function normalizeDefinitionConfig(t: Tenant, config: AgentUpsertInput): AgentUpsertInput {
   refuseGitHubRepos(config, "definitions");
   const normalizedConfig: AgentUpsertInput = { ...config };
+  if (config.runLimits !== undefined) normalizedConfig.runLimits = normalizeRunLimitsConfig(config.runLimits);
   if (normalizedConfig.language !== undefined) {
     const normalizedLanguage = languageInput(normalizedConfig.language);
     if (normalizedLanguage === null) {
@@ -444,7 +506,7 @@ export async function resolveAgent(t: Tenant, idOrKey: string): Promise<AgentInd
 /**
  * Single-RPC fast path for `PUT /v2/agents/:key`:
  * verifies tenant API key + loads optional definition & repo + upserts `agents_index`
- * inside one `transactionSync()`, plus pre-reads provider secret if `preacquireRunId` is set.
+ * inside one `transactionSync()`, plus pre-reads the provider secret for prompted runs.
  */
 export async function authorizeAndPrepareAgent(t: Tenant, params: PrepareAgentParams): Promise<PreparedAgent> {
   return prepareAgentUpsert(t, params, false);
@@ -504,7 +566,10 @@ export async function prepareAgentUpsert(t: Tenant, params: PrepareAgentParams, 
   }
 
   const settings = starterModelSettings(t, profile, params.defaultModel);
-  const txResult = t.ctx.storage.transactionSync(() => {
+  let resolvedAgentId: string | undefined;
+  const txResult = (() => {
+    try {
+      return t.ctx.storage.transactionSync(() => {
     let defCfg: AgentUpsertInput | null = null;
     if (params.input.definition) {
       const defRow = t.ctx.storage.sql
@@ -622,15 +687,18 @@ export async function prepareAgentUpsert(t: Tenant, params: PrepareAgentParams, 
     let sealedProviderRow: SealedProviderRow | null = null;
 
     if (params.preacquireRunId) {
+      resolvedAgentId = agentId;
       if (params.allowQueue) {
         const fast = tryAcquireSlotFastPathSync(t, profile, params.preacquireRunId, agentId);
         slotAcquired = fast.acquired;
         if (fast.acquired) activeBusyAgents = fast.active;
       } else {
-        const slot = acquireSlotSync(t, profile, params.preacquireRunId, agentId);
+        const slot = acquireSlotSync(t, profile, params.preacquireRunId, agentId, undefined, { consumeRateToken: true });
         slotAcquired = true;
         activeBusyAgents = slot.active;
       }
+    }
+    if (params.preacquireRunId || typeof params.input.prompt === "string") {
       const lookup = getProviderLookupCandidates(t.env, concrete, keyScope);
       if (!lookup.isMock) {
         sealedProviderRow = findSealedProviderRow(t, lookup.candidates, keyScope);
@@ -655,22 +723,34 @@ export async function prepareAgentUpsert(t: Tenant, params: PrepareAgentParams, 
       concrete,
     };
   });
+    } catch (err) {
+      recordRefusalOnThrow(t, err, { origin: params.origin, runId: params.preacquireRunId, agentId: resolvedAgentId, entryKind: "agent" });
+    }
+  })();
   if (txResult.slotAcquired && verifiedKey) recordFirstApiKeyRun(t, verifiedKey);
 
   let prefetchedProvider: { model: string; keyScope?: string | null; credentials: ProviderCredentials | null } | undefined;
-  if (params.preacquireRunId) {
+  if (params.preacquireRunId || typeof params.input.prompt === "string") {
     const row = txResult.sealedProviderRow;
-    prefetchedProvider = {
-      model: txResult.concrete,
-      keyScope: txResult.keyScope,
-      credentials: row && await openProviderCredentials(t, row),
-    };
+    try {
+      prefetchedProvider = {
+        model: txResult.concrete,
+        keyScope: txResult.keyScope,
+        credentials: row && await openProviderCredentials(t, row),
+      };
+    } catch (err) {
+      if (txResult.slotAcquired && params.preacquireRunId) {
+        refundRunTokenSync(t);
+        await releaseSlot(t, params.preacquireRunId).catch(() => {});
+      }
+      throw err;
+    }
   }
 
   return {
     tenantId: profile.id,
     balanceUsd: profile.balanceUsd,
-    ...(typeof params.input.prompt === "string" ? { billing: billingSnapshot(t, profile, settings.starterCreditUsd) } : {}),
+    ...(typeof params.input.prompt === "string" ? { billing: billingSnapshot(t, profile, settings.starterCreditUsd, txResult.agentId) } : {}),
     created: txResult.created,
     agentId: txResult.agentId,
     canReceiveAgentToken: allowAgentToken,
@@ -701,6 +781,8 @@ export async function prepareAgentUpsert(t: Tenant, params: PrepareAgentParams, 
  * pre-acquires a concurrency slot, and loads provider credentials in one TenantDO call.
  */
 export interface AuthorizeAndPrepareRunParams {
+  actor?: string;
+  origin?: AdmissionOrigin;
   credKind: "tenant" | "agent" | "admin";
   tokenHash?: string;
   agentIdFromToken?: string;
@@ -797,53 +879,43 @@ export async function authorizeAndPrepareRun(t: Tenant, params: AuthorizeAndPrep
     keyScope = params.keyScopeOverride?.trim() || null;
   }
 
+  const wantProvider = params.includeProviderCredentials ?? Boolean(params.preacquireRunId);
+  const concrete = concreteModelId(model, { DEFAULT_MODEL: params.defaultModel });
+  const prefetchedProvider = wantProvider ? await prefetchProvider(t, concrete, keyScope) : undefined;
+
   // A run start is admitted here, in the same call, instead of by the agent's own admitAbuseRun round trip. Before
   // the slot: a refused run must not hold one. When allowQueue is true, check queue capacity first so a full queue
   // doesn't consume daily run quota.
   let slotAcquired = false;
   let activeBusyAgents: number | undefined;
   let runAdmitted = false;
-  if (params.preacquireRunId && params.allowQueue) {
-    const fast = tryAcquireSlotFastPathSync(t, profile, params.preacquireRunId, agentId);
-    slotAcquired = fast.acquired;
-    if (fast.acquired) activeBusyAgents = fast.active;
-    if (params.operation === "run") {
-      try {
-        (await ensureAbuseIdentity(t)).admitRun(params.preacquireRunId);
+  const runId = params.preacquireRunId;
+  if (runId) {
+    try {
+      const abuse = params.operation === "run" ? await ensureAbuseIdentity(t) : null;
+      if (params.allowQueue) assertAdmissionQueueNotFullSync(t);
+      if (abuse) {
+        abuse.admitRun(runId);
         runAdmitted = true;
-      } catch (err) {
-        if (slotAcquired) {
-          t.ctx.storage.sql.exec(`DELETE FROM active_leases WHERE run_id = ?1`, params.preacquireRunId);
-        }
-        throw err;
       }
-    }
-    if (runAdmitted && auth.kind === "agent") recordFirstApiKeyRun(t, "agent_token");
-    else if (runAdmitted && verifiedKey) recordFirstApiKeyRun(t, verifiedKey);
-  } else {
-    if (params.operation === "run" && params.preacquireRunId) {
-      (await ensureAbuseIdentity(t)).admitRun(params.preacquireRunId);
-      runAdmitted = true;
-    }
-    if (params.preacquireRunId) {
-      const slot = acquireSlotSync(t, profile, params.preacquireRunId, agentId);
+      const slot = t.ctx.storage.transactionSync(() => params.allowQueue
+        ? tryAcquireSlotFastPathSync(t, profile, runId, agentId)
+        : acquireSlotSync(t, profile, runId, agentId, undefined, { consumeRateToken: true }));
+      slotAcquired = slot.acquired;
+      if (slot.acquired) activeBusyAgents = slot.active;
       if (runAdmitted && auth.kind === "agent") recordFirstApiKeyRun(t, "agent_token");
       else if (runAdmitted && verifiedKey) recordFirstApiKeyRun(t, verifiedKey);
-      slotAcquired = true;
-      activeBusyAgents = slot.active;
+    } catch (err) {
+      recordRefusalOnThrow(t, err, { origin: params.origin, actor: params.actor, runId, agentId, entryKind: "agent" });
     }
   }
-
-  const wantProvider = params.includeProviderCredentials ?? Boolean(params.preacquireRunId);
-  const concrete = concreteModelId(model, { DEFAULT_MODEL: params.defaultModel });
-  const prefetchedProvider = wantProvider ? await prefetchProvider(t, concrete, keyScope) : undefined;
 
   return {
     auth,
     agentId,
     defaultModel: settings.defaultModel,
     balanceUsd: profile.balanceUsd,
-    ...(params.operation === "run" ? { billing: billingSnapshot(t, profile, settings.starterCreditUsd) } : {}),
+    ...(params.operation === "run" ? { billing: billingSnapshot(t, profile, settings.starterCreditUsd, agentId) } : {}),
     slotAcquired,
     ...(activeBusyAgents !== undefined ? { activeBusyAgents } : {}),
     prefetchedProvider,
@@ -926,8 +998,10 @@ export async function updateAgentRepo(t: Tenant, agentId: string, repoId: string
   );
 }
 
-function billingSnapshot(t: Tenant, profile: TenantProfile, starterCreditUsd: number): PlatformBilling {
+function billingSnapshot(t: Tenant, profile: TenantProfile, starterCreditUsd: number, agentId: string): PlatformBilling & { runLimits: RunLimitsConfig | null; otel?: boolean } {
   return {
+    ...(isOtelEnabled(t.ctx.storage.sql, agentId) ? { otel: true } : {}),
+    runLimits: t.ctx.storage.kv.get<RunLimitsConfig>("runLimits") ?? null,
     balanceUsd: profile.balanceUsd,
     monthlyCapUsd: profile.monthlyCapUsd,
     billingMode: profile.billingMode,
@@ -937,49 +1011,16 @@ function billingSnapshot(t: Tenant, profile: TenantProfile, starterCreditUsd: nu
   };
 }
 
-/**
- * Each agent's latest run (V2-L14). A report needs a newer seq, or a time more than a minute newer: an agent
- * destroyed and recreated under the same id (a delete whose index step failed) starts its seq again.
- */
-function applyRunReportsSync(t: Tenant, agentId: string, reports: RunReport[], now = Date.now()): void {
-  const sql = t.ctx.storage.sql;
-  let anyFailureInserted = false;
-  for (const report of reports.slice().sort((a, b) => a.seq - b.seq)) {
-    const { runId, status, at, seq } = report;
-    const code = status === "failed" || status === "cancelled" ? report.errorCode?.slice(0, 64) ?? null : null;
-    const provider = status === "failed" && code === "model_error" ? report.providerError?.slice(0, 64) ?? null : null;
-    if (status === "failed") {
-      const inserted = sql.exec(
-        `INSERT OR IGNORE INTO agent_run_failures (run_id, agent_id, at, error_code)
-           SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM agents_index WHERE id = ?2)`,
-        runId, agentId, at, code,
-      );
-      if (inserted.rowsWritten) anyFailureInserted = true;
-    }
-    sql.exec(
-      `UPDATE agents_index SET last_run_id = ?1, last_run_status = ?2, last_run_at = ?3, last_run_error_code = ?4,
-           last_run_provider_error = ?5, last_run_seq = ?6, updated_at = MAX(updated_at, ?3)
-         WHERE id = ?7 AND (last_run_seq < ?6 OR ?3 > last_run_at + 60000)`,
-      runId, status, at, code, provider, seq, agentId,
-    );
-  }
-  if (anyFailureInserted) {
-    sql.exec(
-      `DELETE FROM agent_run_failures WHERE rowid IN (
-           SELECT rowid FROM agent_run_failures WHERE at < ? ORDER BY at LIMIT 500
-         )`,
-      now - 48 * 3_600_000,
-    );
-  }
-}
-
 export async function reportRunStates(t: Tenant, agentId: string, reports: RunReport[]): Promise<void> {
-  if (!Array.isArray(reports) || !reports.length || reports.length > 50 || neverInitialized(t) || !readProfileOrNull(t)) return;
+  if (!Array.isArray(reports) || !reports.length || reports.length > 50) return;
+  const { applyRunReportsSync } = await import("./index-run-report.ts");
+  if (neverInitialized(t)) return;
+  const profile = readProfileOrNull(t);
+  if (!profile) return;
   const validReports = reports.filter(isRunReport);
   if (!validReports.length) return;
-  t.ctx.storage.transactionSync(() => {
-    applyRunReportsSync(t, agentId, validReports);
-  });
+  const afterCommit = t.ctx.storage.transactionSync(() => applyRunReportsSync(t, profile.id, agentId, validReports));
+  afterCommit();
 }
 
 export async function listAgents(t: Tenant, opts?: AgentListOptions): Promise<AgentListEntry[] | AgentListPage> {
@@ -1138,7 +1179,12 @@ export async function deleteAgentIndex(t: Tenant, agentId: string): Promise<void
   let drainPlan: DrainPlan | null = null;
   t.ctx.storage.transactionSync(() => {
     const sql = t.ctx.storage.sql;
+    // Like usage and ledger records, runs_index (~250 B/row) survives deletion. Tenant purge is deferred to M10.
     sql.exec("DELETE FROM agents_index WHERE id = ?", agentId);
+    deleteDestination(sql, agentId);
+    // The outbox reads calls from the agent. Its account deliveries can no longer be retried.
+    const lost = sql.exec("DELETE FROM otel_outbox WHERE agent_id=?", agentId).rowsWritten;
+    if (lost) sql.exec("UPDATE otel_config SET dropped=dropped+?, last_error='agent deleted' WHERE scope=''", lost);
     sql.exec("DELETE FROM agent_run_failures WHERE agent_id = ?", agentId);
     // A channel that answered as this agent stops, and says why (#1388). Its ChannelDO learns it at its next message.
     disableAgentChannelsSync(t, agentId);

@@ -1,7 +1,6 @@
 /**
  * Hosted Tenant MCP Admin Tools (`hosted-mcp-admin.ts`):
- * - All 10 resource-grouped tools, every action's happy path
- * - OAuth rejection: omitted from `tools/list` AND refused on `tools/call` for all 10 tools
+ * - Admin tools and OAuth rejection. OAuth sessions neither list nor run any of these tools.
  * - Scope enforcement: admin-only + strictest REST scope per action + no self-escalation
  * - Explicit `confirm: true` required on every write action and plaintext notify secret read
  * - Shared provider `baseUrl` SSRF checks + LangGraph URL SSRF check
@@ -10,6 +9,7 @@
  * - Bounded JSON replies (`<= 40 KB`) + pagination (`limit`/`cursor`)
  * - Structural secret redaction across persistence/logging/analytics/agent-history boundaries
  */
+import { resolveRunLimits } from "../worker/src/lib/run-limits.ts";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -88,9 +88,16 @@ const ALL_ADMIN_TOOLS = [
   "admin_team_write",
   "admin_billing_write",
   "admin_import",
+  "get_otel_export",
+  "set_otel_export",
+  "delete_otel_export",
+  "test_otel_export",
 ] as const;
 
 const WRITE_CONFIRM_CASES: Array<{ tool: string; args: Record<string, unknown> }> = [
+  { tool: "set_otel_export", args: { endpoint: "https://collector.example.com" } },
+  { tool: "delete_otel_export", args: {} },
+  { tool: "test_otel_export", args: {} },
   { tool: "admin_keys_write", args: { action: "create_token", name: "k" } },
   { tool: "admin_keys_write", args: { action: "revoke_token", id: "key_1" } },
   { tool: "admin_keys_write", args: { action: "create_repo_token", repoId: "repo_1" } },
@@ -291,6 +298,8 @@ describe("unit: bounded JSON, pagination & structural secret redaction", () => {
         settling: true,
         settled: false,
         pausedForInput: false,
+        runLimits: resolveRunLimits({}),
+        limitError: null,
         spendLimitError: null,
         aborted: false,
         recovered: false,
@@ -649,7 +658,7 @@ describe("E2E: Hosted Tenant MCP admin tools", () => {
     await world.dispose();
   });
 
-  it("lists all 10 admin tools for admin keys with sensitivity _meta and excludes/refuses ALL 10 for OAuth", async () => {
+  it("lists all admin tools for admin keys with sensitivity _meta and excludes/refuses all for OAuth", async () => {
     const adminList = await mcpCallRaw("tools/list", {}, adminKey);
     const adminTools = (adminList.body.result?.tools ?? []) as Array<{ name: string; _meta?: Record<string, unknown> }>;
     const adminByName = new Map(adminTools.map((t) => [t.name, t]));
@@ -667,7 +676,7 @@ describe("E2E: Hosted Tenant MCP admin tools", () => {
     );
     assert.deepEqual(flaggedSensitive, SENSITIVE_MCP_TOOLS, "registered _meta['camelrun/sensitive'] set must match SENSITIVE_MCP_TOOLS");
 
-    // OAuth tools/list omits all 10 admin tools
+    // OAuth tools/list omits all admin tools
     const oauthList = await mcpCallRaw("tools/list", {}, oauthToken);
     const oauthNames = new Set(((oauthList.body.result?.tools ?? []) as Array<{ name: string }>).map((t) => t.name));
     for (const name of ALL_ADMIN_TOOLS) {
@@ -694,6 +703,10 @@ describe("E2E: Hosted Tenant MCP admin tools", () => {
 
     // Narrow key lacks admin -> refused on admin tools (pass schema-valid args per tool so auth/scope runs first)
     const validArgsByTool: Record<(typeof ALL_ADMIN_TOOLS)[number], Record<string, unknown>> = {
+      get_otel_export: {},
+      set_otel_export: { endpoint: "https://collector.example.com", confirm: true },
+      delete_otel_export: { confirm: true },
+      test_otel_export: { confirm: true },
       admin_keys_read: { action: "list_tokens" },
       admin_keys_write: { action: "create_token", name: "x", confirm: true },
       admin_credentials_read: { action: "list_credentials" },

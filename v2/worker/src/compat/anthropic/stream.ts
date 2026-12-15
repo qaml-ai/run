@@ -51,6 +51,7 @@ export interface StreamSessionState {
 
 /** The session document fields a rebuild needs (null: the session was deleted). */
 export interface StreamSessionDoc {
+  asyncTools?: boolean;
   logged: LoggedEvent[];
   agent: Json;
   /** The tools earlier messages ran under (`ToolRevision`). */
@@ -215,6 +216,13 @@ export class SessionEventCursor {
     for (const ev of all) {
       const id = ev.id as string;
       if (this.seen.has(id) || batch.has(id)) continue;
+      // Async clients answer on the use event itself. The assistant entry can land just before
+      // the input row. Keep the cursor here until the client can answer or a result already exists.
+      if (doc.asyncTools && ev.type === "agent.custom_tool_use" && state.activeRunId &&
+          !state.pending.some((p) => id === `sevt_t${encodeCallId(p.toolCallId)}`) &&
+          !tools.some((m) => id === `sevt_t${encodeCallId(String(m.content.toolCallId))}`)) {
+        return { deleted: false, state, events, held: false };
+      }
       const needs = (ev.stop_reason as { event_ids?: unknown } | null | undefined)?.event_ids;
       const missing = Array.isArray(needs) ? needs.filter((n): n is string => typeof n === "string" && !sent(n) && !this.waited.has(n)) : [];
       if (missing.length > 0) {

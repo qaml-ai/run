@@ -9,7 +9,7 @@ FROM node:24-trixie-slim
 # Match backends/workers/computers/Dockerfile toolchain + fuse3/util-linux for RO Lazy FUSE + kernel overlayfs.
 # libnss-myhostname resolves container hostname without DNS stall when offline.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    bash ca-certificates curl fuse3 git gh jq libnss-myhostname procps \
+    bash ca-certificates curl file fuse3 git gh jq libnss-myhostname procps \
     python3 python3-pip python3-venv build-essential ripgrep unzip util-linux \
     && ln -sf "$(command -v python3)" /usr/local/bin/python \
     && rm -rf /var/lib/apt/lists/*

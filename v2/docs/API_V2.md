@@ -105,6 +105,9 @@ older grants and unused codes that predate the change and have no account ID.
     "agents": { "followDefault": 12, "ownModel": 430, "ownModelInKeySet": 3 },
     "setup": "done", "firstApiKeyRunAt": 1796310245000 }
   ```
+  `GET /v2/settings` includes `runLimits` when set. `PATCH /v2/settings` accepts just
+  `{"runLimits":{"maxCostUsd":2,"maxOutputTokens":20000}}`. This replaces the account's run defaults.
+  Send `{"runLimits":null}` to clear them or omit `runLimits` to keep them.
   `defaultModel: null` follows the platform default, or, while the account has only starter credit, the model that
   credit pays for (`starterCreditModel` is set then). `agents` counts every agent of the account: those that follow
   the default, those with a model of their own, and how many of those use a model key set. `PATCH` takes `{ "defaultModel": "<model id>" | null }`; a field
@@ -488,6 +491,157 @@ credential's `allowedHosts`, and only in the parts of the request its `inject` a
 
 Run-scope credentials and `attachedTo` are deferred until live bindings exist.
 
+### OpenTelemetry trace export
+
+Use an account API key with `admin` scope for `GET`, `PUT`, and `DELETE /v2/otel` and `POST /v2/otel/test`.
+Add `?agentId=<id>` for an agent override. PUT takes `{ endpoint, headers? }`. Every response masks header
+values and includes delivery status. See the [guide](../../docs/guides/otel.md) and [OpenAPI](../../docs/reference/otel.openapi.yaml).
+
+### Tenant run history
+
+Both reads require `agent:read` on the authenticated tenant. The index follows AgentDO lifecycle reports, so
+a new status can take a moment to appear. It covers runs that report after rollout, starting with the first
+running, input-required or terminal report. Queued work may have no row yet. Batched followers share the
+leader's execution and do not add rows. No historical backfill is performed.
+
+`GET /v2/agents/:idOrKey` returns the current `configHash`. New run records carry the hash captured at submission.
+It is the first 16 lowercase hex digits of SHA-256 over canonical agent configuration. Identity, timestamps,
+repository location, sealed credentials and secret values are excluded. Header and verification environment
+variable names still count. A model or instructions edit changes the hash. Older runs can lack it.
+
+#### GET /v2/runs
+
+Returns `{ runs, nextCursor, count, truncated, scope }`, newest first by `startedAt`, then `runId`, both descending. Pass the opaque
+base64url JSON cursor (`{ startedAt, runId }`) back as `cursor` with the same filters. A null cursor ends the list.
+
+| Parameter | Meaning |
+| --- | --- |
+| `agent` | Agent ID, live key, or un-reused deleted key. If a deleted key is later reused by a live agent, filtering by that key returns only the live agent; query the deleted `agentId` directly for archived runs. |
+| `status` | One or more comma-separated values from `queued`, `running`, `input_required`, `completed`, `failed`, `cancelled`. |
+| `model`, `errorCode`, `configHash`, `definitionSlug` | Exact matches. |
+| `actor` | Exact caller-supplied identity. |
+| `userId` or `user` | One end user across linked actors. Supply only one spelling. |
+| `userFirstSeenSince`, `userFirstSeenUntil` | Inclusive bounds on the user's first observation, independent of the run window. |
+| `goal`, `goalHit` | A goal slug alone lists runs that hit it. Use `goalHit=false` for misses or `true` for hits. Without a slug the flag tests whether any goal was hit. |
+| `since`, `until` | Inclusive start-time bounds in epoch milliseconds, ISO dates or ISO timestamps with zone. No default list window. |
+| `limit` | 1–200, default 50. |
+| `tool`, `errorLayer`, `errorCategory` | Filter by failed tool name, normalized error layer (`api`, `admission`, `model`, `tool`, `harness`, `delivery`), or normalized error category. |
+
+Each item includes `runId`, `agentId`, `agentKey`, `agentDeleted`, `status`, `startedAt`, `endedAt`, `durationMs`,
+`model`, `definitionSlug`, `configHash`, `billingMode`, `errorCode`, `providerError`, `error` (`{ layer, category, retryable, rawCode, providerError? }` or null), `failedTools`, `costUsd`, `inputTokens`, `outputTokens`,
+`cacheReadTokens`, `cacheWriteTokens`, `vmMs`, `agentMs`, `firstTokenMs`, `firstToolMs`,
+`toolCallCount`, `toolErrorCount` and `filesChangedCount`. Times are epoch milliseconds. Missing end times,
+latencies and error codes are null. Older reports may have empty dimensions or zero counters. Errors include
+only codes of up to 64 characters. Prompts, outputs, tool arguments and error messages stay out of the index.
+
+Each row also has `actor`, resolved `userId`, `goals` (an array of `{ goal, source, at }`) and `consoleUrl`
+(the agent's runs page, null for deleted agents). Missing identities are empty strings. `count` is the page
+size and `truncated` indicates more results. `scope` reports the applied `filters` and
+`timeRange: { since, untilExclusive }` in milliseconds, with null for open bounds.
+
+TenantDO keeps `runs_index` rows after agent deletion, like usage and ledger history.
+Live agents display their latest key. Deleted agents display the recorded key and `agentDeleted: true`.
+There is no automatic expiry. Tenant-wide purge is deferred to M10.
+
+#### GET /v2/runs/summary
+
+Accepts the list filters except `cursor`. Use `days` (1–365, default 30) when neither time bound is supplied.
+With one bound, the other defaults to the epoch or now. `groupBy` accepts `model` (default), `agent` (ID),
+`configHash`, `errorCode` (empty for no error), `actor`, `userId` or `day` (UTC YYYY-MM-DD). Unknown parameters and invalid
+values return HTTP 400 `invalid_request`.
+
+The response contains `window: { since, until }`, `scannedWindow: { since, until }`, `scannedRows`, `groupBy`, `truncated`, `totals` and `groups`. Only the newest
+20,000 rows in the time window are examined before other filters. When that scan cap hits, `truncated` is `true`, `scannedRows` is `20000`, and `scannedWindow` reports the covered sub-window so callers can narrow the window or re-query with `until: scannedWindow.since - 1`.
+Groups sort by descending run count, then key. The limit applies to groups only. Each group and the totals
+include `key` (`all` for totals), `runs`, `completed`, `failed`, `cancelled`, `active`, `failureRate` (failed divided
+by runs, zero for no runs), `costUsd`, the four token counts, `toolCalls`, `toolErrors` and `{ p50, p90 }` for
+both `durationMs` and `firstTokenMs`. Percentiles use nearest rank over measured samples, with null for each
+percentile when none were measured. Agent groups also include `agentKey` and `agentDeleted`.
+
+Summary `scope` includes the effective time range, filters and `groupBy`. `counts` reports `matchedRuns`,
+`failedRuns`, `distinctUsers`, `goalHits`, `groupsReturned` and `groupsTotal`. Groups and totals also include
+`distinctUsers`, `distinctActors` and `goalHits`. Agent groups include `consoleUrl`. User groups include
+`firstSeen`, `lastSeen` and `aliasCount`.
+
+Use `GET /v2/runs/summary?goal=paid&groupBy=userId` to measure conversion. A summary with `goal` alone
+keeps misses in the denominator. Groups and totals include `conversion` with `goal`, `eligibleRuns`,
+`convertedRuns`, `runConversionRate`, `eligibleUsers`, `convertedUsers`, `userConversionRate` and
+`hitsBySource`. Eligibility follows the goal's agent scope. Users count once per group and require a user ID.
+Rates are fractions, zero for an empty denominator. Adding `goalHit` filters the population and omits conversion.
+
+#### GET /v2/issues
+
+Queries `camelrun.errors` in R2 Iceberg via Basin SQL, grouped by normalized `(issueKey, layer, category, toolName)`.
+Returns `503 analytics_backend_unavailable` when Basin SQL is unconfigured or unreachable rather than falling back to
+another store.
+
+| Parameter | Meaning |
+| --- | --- |
+| `layer` | One of `api`, `admission`, `model`, `tool`, `harness`, `delivery`. |
+| `category`, `tool`, `model`, `agentId`, `actor`, `userId` | Exact filter values. |
+| `recovered` | `true`, `false`, or `all` (default). Recovered failures are call errors where the run still completed. |
+| `since`, `until` | Half-open `[since, until)` time bounds (default last 7 days), in epoch ms or ISO-8601 timestamps. |
+| `limit`, `offset` | Page size (1–200, default 50) and offset (0–10,000). |
+
+Each issue includes `count`, `failedRunCount`, `recoveredCount`, `firstSeen`, `lastSeen`, `affectedUsers`,
+`exampleRuns` (with `consoleUrl`), `consoleUrl`, plus top-level `countName`, `scope` and delivery `coverage`.
+
+### End users, goals and customer events
+
+Reads require `agent:read`. All user endpoints and all writes here require a tenant credential. OAuth
+can read goals and events. Writes require `agent:write` or `agent:admin`.
+
+Use an opaque `actor` on runs and events. By default its value is the end user's ID. Link multiple actors to
+one user to group activity across channels. URL-encode each path component. User and event lists take
+`limit` (1–200, default 50) and `cursor`, and return `count`, `scope`, `truncated` and `nextCursor`.
+
+#### End users
+
+- `GET /v2/users` lists `users` by recent activity with `userId`, `aliases`, `firstSeen` and `lastSeen`.
+  Filter with `firstSeenSince`, `firstSeenUntil`, `lastSeenSince`, `lastSeenUntil`. A `goal` adds
+  `converted` and `firstConvertedAt`. Use `goalHit=true|false` with that goal to filter users.
+- `GET /v2/users/:userId` resolves aliases and adds `runsCount`, `failedRunsCount`, `goalHitsCount`
+  and, for an alias lookup, `resolvedFromAlias`.
+- `POST /v2/users/:userId/aliases` links or moves 1–50 distinct actors, for example
+  `{"aliases":["web-42","chat-7"]}`. Alias chains are rejected.
+- `DELETE /v2/users/:userId/aliases/:alias` detaches one actor. Both alias operations return the updated
+  user, `reboundRows` and `rebindTruncated`. Queries resolve current aliases even if stored rows lag.
+- `DELETE /v2/users/:userId` purges the user, aliases, indexed runs, events, goal hits and daily actor rows
+  from TenantDO and returns deletion counts. It also clears the actor on matching admission events and queue
+  entries. Agent histories, billing records and exported analytics remain.
+
+#### Goals
+
+- `GET /v2/goals` returns `{ goals }` in slug order. Filter by `enabled` or `agent` (includes global goals).
+- `GET /v2/goals/:slug` reads one definition.
+- `PUT /v2/goals/:slug` creates (201) or replaces (200) a definition and returns `{ goal, created }`. Supply `matcher` and optionally `name`,
+  `description`, `agent` (ID or key, default global) and `enabled` (default true). Up to 50 goals per tenant.
+  Slugs match `^[a-z0-9][a-z0-9._-]{0,63}$`.
+- `DELETE /v2/goals/:slug` removes the definition. Recorded hits remain.
+
+Each enabled goal can hit once per run. Choose a declarative matcher.
+
+| Matcher example | Source and outcome |
+| --- | --- |
+| `{"kind":"run_status","status":"completed"}` | Runtime terminal status, also `failed` or `cancelled`. |
+| `{"kind":"tool_call","tool":"checkout"}` | Runtime successful tool call. Optional `argConditions` and `outputConditions` are checked asynchronously. |
+| `{"kind":"rubric_outcome","result":"satisfied"}` | Model rubric result, optionally restricted by `outcomeId`. |
+| `{"kind":"customer_event","event":"paid"}` | Customer event with optional `propertyConditions` and `windowMs`. |
+
+Condition arrays use dotted paths and `eq`, `contains` or `exists`, for example
+`[{"path":"plan","op":"eq","value":"pro"}]`.
+
+#### Customer events
+
+- `POST /v2/events` accepts `{"name":"paid","actor":"web-42","properties":{"plan":"pro"},"dedupeId":"order-9"}`.
+  Only `name` and `actor` are required. Optional `timestamp` is epoch milliseconds (default now).
+  `properties` is a JSON object up to 8 KiB. Keep secrets and personal data out of it.
+  Supply `runId` to attribute directly or let a matching goal select the user's latest eligible run within
+  its window (default 24 hours). Optional `agent` limits attribution. Reusing a tenant's `dedupeId` returns
+  the stored event (200). New events return 201. The response includes `event`, `deduplicated` and `goalHits`.
+- `GET /v2/events` lists `events` newest first. Filter by `name`, `actor`, `userId`, `agent`, `runId`,
+  `since` and `until`.
+
 ### Durable Keyed Agents (`/v2/agents`)
 Any `openrouter/<id>` model can be named (`GET /v2/models` lists `cost: null`, `pricingNote: "At cost via OpenRouter"`,
 `pricingUrl: "https://openrouter.ai/models"`). Platform-credit runs bill OpenRouter's reported cost (`costSource:
@@ -526,6 +680,7 @@ with `model_error` and is never executed. Stateless runs fail on the first empty
     "branch": "refs/heads/main",
     "githubRepos": [{ "url": "https://github.com/acme/app", "token": "github_pat_...", "mountPath": "/workspace/app", "checkout": { "type": "branch", "name": "main" } }],
     "spendLimitUsd": 10,
+    "runLimits": { "maxCostUsd": 2 },
     "idleTtlSeconds": 86400,
     "delegate": { "maxParallel": 16 },
     "dreaming": { "enabled": false, "idleSeconds": 3600 }
@@ -972,7 +1127,7 @@ with `model_error` and is never executed. Stateless runs fail on the first empty
     "actor": "optional-app-user-id",
     "idempotencyKey": "optional",
     "whileRunning": "queue | steer",
-    "admission": "reject | queue",
+    "admission": "queue | reject",
     "wait": true,
     "outputSchema": { ... },
     "outputSchemaRetries": 0,
@@ -990,7 +1145,40 @@ with `model_error` and is never executed. Stateless runs fail on the first empty
   URL (`task.completed`, `task.failed`, `task.cancelled`, `task.input_required`; see "Task notifications" under
   Webhooks). The URL passes the same SSRF check as account webhooks when the run is created (`400
   invalid_webhook_url`) and again at each send. Not with `whileRunning: "steer"` (400).
-  The optional `spendLimitUsd` stops a run when metered usage reaches the limit. Charges from a model response or VM command that crosses the limit still count. A limit of zero stops the run before calling the model. A request that supplies a limit must use `whileRunning: "queue"`. Steering an active run keeps its existing limit.
+  **Run limits.** Set `runLimits` on a definition or with `PUT /v2/agents/:key` for the agent's own runs.
+  The object replaces the saved overrides. Send `runLimits: null` to clear them. The agent's separate
+  `spendLimitUsd` applies to helper agents.
+
+  Both `POST /v2/agents/:idOrKey/runs` and stateless `POST /v2/runs` accept `runLimits` or any of its
+  fields at the top level. Each field uses the first value supplied in this order — flat run override,
+  nested run override, agent (if any), account, platform. For example, `{"prompt":"Summarize","maxOutputTokens":500}`
+  changes only the output budget. An agent's `RunRecord.runLimits` shows the overrides while queued and the
+  resolved limits once started. Use `whileRunning: "queue"` for overrides. Steering keeps the active limits.
+
+  Platform defaults and accepted values
+
+  | Field | Default | Range |
+  | --- | --- | --- |
+  | `maxCostUsd` | `null` | Positive USD, or zero on one run to stop before the model call |
+  | `maxOutputTokens` | `null` (unlimited) | 1–10000000 across all turns |
+  | `maxTurnOutputTokens` | `null` | 1–10000000 per model turn |
+  | `streamIdleTimeoutSeconds` | 300 | 1–3600 seconds without provider stream activity |
+  | `maxTurnDurationSeconds` | 600 | 1–7200 seconds per model stream |
+  | `maxIdenticalToolCalls` | 4 | 2–100 consecutive identical tool rounds |
+
+  All fields except cost take integers. A field set to `null` disables its inherited limit. Model ceilings
+  and account funding still apply. On a run, `spendLimitUsd` aliases flat `maxCostUsd` and both must agree
+  if supplied together. Use `spendLimitUsd: null` or `maxCostUsd: null` to opt out of the cost cap.
+
+  A stream can stop mid-response with `spend_limit_exceeded` (cost), `output_limit_exceeded` (run or turn
+  tokens), `model_stream_stalled` (idle or duration) or `runaway_output` (repetition or model ceiling).
+  On repetition, camelRun discards the response and retries the same request up to twice within run
+  limits. Agent streams emit `runaway.retry` with `runId`, `attempt` (2 or 3), `channel` (`toolcall`, `text`
+  or `thinking`), `reason` and `replaceFrom`. Truncate accumulated text to `replaceFrom` UTF-16 code units
+  before appending new deltas. Only the accepted response can invoke tools. Repeated identical or
+  alternating tool rounds stop with `tool_loop_detected`. Usage includes interrupted attempts. Direct
+  model costs based on missing token counts carry `costSource: "estimate"`. Platform OpenRouter costs
+  use OpenRouter receipts.
 
   A new message normally supersedes a run parked on a pending input (`input_required`): the input is closed and the
   new run starts. With `"whileRunning": "steer"` and `"supersedeInputs": false` it joins the parked run instead: the
@@ -1023,7 +1211,49 @@ with `model_error` and is never executed. Stateless runs fail on the first empty
 
   A tenant credential can set `actor` to an application user it has authenticated. Signed tool calls (calls to MCP servers with `auth: { type: "runtime" }`, the only tool calls that carry the tool identity token) include that actor in `act` and keep the configured agent subject in `sub`. Webhook tool calls are not signed: they carry `X-CamelRun-Agent` and `X-CamelRun-Run` and the tool's own `headers`, so authenticate them with a secret in `headers`. Runs with a limit or an actor execute individually in batch mode. A steer from a different actor queues as its own run.
 
-  **Admission queue (`admission: "queue"`).** By default (`admission: "reject"`), a run that would push the account past its busy-agents concurrency limit fails with `429 concurrency_limit_exceeded`. With `"admission": "queue"` on `POST /v2/agents/:idOrKey/runs` or `PUT /v2/agents/:key` with a `prompt` (and enabled by default for delegated sub-agents via `delegate`, `spawn_agent`, and async `send_message`), an over-limit run is accepted with HTTP **`202`** and `status: "queued"`, carrying `queuedAt` (epoch ms) and `queuePosition` (1-based FIFO position). The queue is durable in the tenant's Durable Object SQLite storage (`admission_queue`), survives deploys/restarts, and drains FIFO as busy slots free (with an alarm safety net). Funding and `spendLimitUsd` checks apply at enqueue time (unfunded accounts get `402` and cannot queue) and again when dequeued (if balance or monthly cap runs out while queued, the run fails with `insufficient_credits` or `monthly_cap_exceeded`). Bounds: at most **2,000** queued runs per tenant (`429 admission_queue_full`) and a **1-hour** maximum wait (`failed` with `admission_queue_timeout`). Stateless runs (`POST /v2/runs`) remain on the reject (`429`) path for now and return `400 invalid_request` if passed `admission: "queue"`.
+  **Admission queue (default).** With `"admission": "queue"`, runs wait in FIFO order when the account runs out
+  of tokens in its runs-per-minute bucket (`rateLimitRpm`, `reason: "rate_limit"`) or reaches its busy-agent limit
+  (`concurrencyLimit`, `reason: "concurrency"`). New accounts default to 6,000 runs/min. The bucket falls back to
+  600 runs/min if the profile has no rate. `TenantDO` stores the queue in SQLite (`admission_queue`) across restarts
+  and deploys. A token refill alarm or a slot release wakes the queue.
+
+  This applies to `POST /v2/agents/:idOrKey/runs`, `PUT /v2/agents/:key` with a `prompt`, `POST /v2/runs` and
+  Builder's `POST /v2/runs/text`. Delegated runs (`delegate`, `spawn_agent`, async `send_message`), workflows, `/v2/swarms`,
+  Hosted MCP, the Console and session turns under `/anthropic/v1/sessions` and `/openai/v1/agents/sessions` share
+  the queue. It holds **2,000 runs per account**. A full queue returns `429 admission_queue_full`.
+
+  The in-run `send_message` tool with `wait: true` returns `429` at either limit so the child cannot wait on
+  a slot held by its parent.
+
+  **Migration.** Agent calls that previously sent `"admission": "queue"` without `"wait"` now wait for settlement
+  by default. Pass `"wait": false` to get the run record immediately.
+
+  - With `wait: false`, the agent runs POST returns **`200`** with `status: "running"` when the agent starts
+    the turn immediately. A turn waiting behind another turn or in a batch window returns **`200`** with
+    `status: "queued"` and no tenant queue position.
+  - With `wait: false`, an agent run waiting for admission returns **`202`**. The run record (under `run` for PUT)
+    has `status: "queued"`, `queuedAt` (epoch ms) and `queuePosition` (1-based FIFO position).
+  - With `wait: true` (the default on the agent runs POST), the request waits for admission and settlement.
+    After **1 hour** in the queue the run fails. The POST returns `200` with `status: "failed"` and
+    `error.code: "admission_queue_timeout"`.
+  - Stateless runs wait inline and return `408 admission_queue_timeout` after 1 hour in the queue.
+    Builder text runs count the wait against `timeoutMs` and return `408 deadline_exceeded` if it elapses.
+
+  Live SSE (`GET /v2/agents/:idOrKey/events?runId=...`) emits an ephemeral `run_queued` with
+  `{ runId, queueMode, queuedAt, queuePosition, reason? }`. When the run starts, the durable `run_started` event
+  can include `queueReason` and `queueWaitMs`. Hosted MCP `send_message` and `get_run` report the queue fields
+  and a hint beginning `Queued.` if the run is still waiting after `waitSeconds`. The Console shows the queue position.
+
+  To fail immediately, pass `"admission": "reject"` on either agent endpoint above or `POST /v2/runs`.
+  The response is `429 rate_limited` or `429 concurrency_limit_exceeded`. For `rate_limited`, back off before
+  retrying and honor `Retry-After` if present. Resuming an `input_required` run
+  (`POST /v2/agents/:idOrKey/inputs`, `resumeRunAfterInput`) still returns `429 concurrency_limit_exceeded`
+  immediately if no slot is available. The input stays pending so you can retry. Internal GitHub imports also
+  request a slot directly, so batch callers must handle immediate `429` responses.
+
+  Funding is checked on enqueue (`402` for insufficient credit or a monthly cap) and again before dispatch.
+  A run can fail with `insufficient_credits` or `monthly_cap_exceeded` while waiting. The run keeps its
+  `spendLimitUsd` through admission. Queuing reserves no spend.
 
   Returns `RunRecord`:
   ```json
@@ -1081,6 +1311,19 @@ with `model_error` and is never executed. Stateless runs fail on the first empty
   agent's `browser_close` joins that run's usage; a close outside a run (idle timeout, maximum lifetime, agent delete)
   is the agent's own settlement. Sessions persist across runs unless opened with `ephemeral: true`.
 - `GET /v2/agents/:idOrKey/runs/:runId` (while `status` is `"queued"` in the tenant admission queue, includes `queuedAt` and live 1-based `queuePosition`)
+  - Add `?include=responses` for the model usage behind `usage`. Hosted MCP accepts `include: "responses"` on
+    `get_run` and `task_status` for runs. In the TypeScript SDK use `agent.getRun(runId, { include: "responses" })`.
+    Without this option the run has no extra fields. Runs from before recording began return `responses: null`
+    and `totals: null`. Stateless `POST /v2/runs` has no stored agent run to read.
+  - `responses` lists up to 50 model responses in billing order, including compactions and failed attempts with
+    metered usage. An unmetered retry attempt has zero tokens and cost. Each has a zero-based `index`, `kind` (`response` or `compaction`), `provider`, `model`, `byok`,
+    `costUsd` and, when available, `responseId` and `costSource` (`openrouter` or `estimate`). BYOK model costs
+    use the run's valuation. For more, pass `nextResponseOffset` as `responseOffset` with the same `include`.
+  - In each response and the whole-run `totals`, `inputTokens` equals `uncachedInputTokens` + `cachedInputTokens`
+    (cache reads) + `cacheWriteTokens`. `outputTokens` includes `reasoningTokens` (zero if unreported).
+    `totals.costUsd` adds `modelTokensCostUsd`, `vmUsd`, `agentTimeUsd` and `toolCostUsd` (web and browser).
+    `totals.reconciles` checks the tokens and cost against `usage`. A response and its totals carry
+    `costPending: true` when the platform settles a provider cost separately from `usage.costUsd`.
 - `GET /v2/agents/:idOrKey/runs/:runId/artifacts?kind=diff|patch&base=&branch=&mountPath=&offset=&limit=` (scope
   `agent:read`): a settled run's changes in its agent's git working copy, for any run (not only `delegate_task`), so
   repository work done in the cloud comes back without a push. The working copy is the agent's `githubRepos`
@@ -1138,6 +1381,13 @@ with `model_error` and is never executed. Stateless runs fail on the first empty
   - Cron schedules accept `timeZone?: string` (IANA, for example `America/Chicago`). Omit it for UTC. Local times skipped by DST do not fire; repeated local times are distinct instants. MCP `add_schedule` accepts `timeZone` and the compatibility alias `timezone`.
 - `POST /v2/agents/:idOrKey/workflows`: `{ code, idempotencyKey?, wait?, name?, description?, phases?, budgetUsd?, spendLimitUsd?, timeoutSeconds?, maxChildren?, pauseOnBudget? }` -> deterministic replay workflow execution with parallel fan-out (`wf.run`, `wf.map`, `wf.phase`, bounded `wf.parallel`).
   Answers `{ workflowId, scope, name?, description?, phases?, status, result, output, logs, stepsExecuted, cachedSteps, costUsd, error, startedAt, endedAt, resumeCount, resumedAt }`:
+  New `wf.run` workers (including in `wf.map`) inherit the host repository at its committed head on
+  `refs/heads/sub/<slug>`. Use `branch: "none"` to opt out or `"shared"` / `"inherit"` to share the branch.
+  Run options `collect?: string[]` (child-relative paths or globs without `..`) and `collectTo?: string`
+  copy files by blob hash to the host branch before cleanup. The result includes `collected?: string[]`
+  with destination paths under `collected/<child>/` or the specified directory. Existing destinations fail
+  with `409 collect_path_conflict`. Forks and separate lineages fail with `400 collect_cross_lineage_unsupported`.
+
   `200` completed or stopped, `202` running or idle (`wait: false`), `422` failed (`413 payload_too_large` if `code` exceeds 512 KiB UTF-8). `wait` (default `true`; a non-boolean is `400`) `false` answers `202` immediately with `status: "running"` and runs in the background; a waited (`wait: true`) call also keeps running in the agent if the caller's HTTP connection drops. With the `idempotencyKey` of a workflow still `running` or `idle`, returns that workflow (`wait: false`) or awaits it (`wait: true`). Ephemeral `wf.run` workers default to minimal `builtins: []` and empty `instructions` (no parent bloat), isolate writes on per-child branches (`refs/heads/sub/*`) via `provisionChildWorkspace` when sharing a repo, retry once automatically on failure, queue on busy-agent concurrency limits, and are cleaned up after caching unless `keepAgent: true` (caller-supplied `options.key` is never ephemeral and refuses existing keys with `409 agent_exists`). Background workflows pause (`status: "idle"`) when `budgetUsd` is reached and resume on `POST .../resume` or agent spend-limit raise; `2×` runaway spend aborts siblings and fails (`workflow_budget_exceeded`). Emits `workflow_created`, `workflow_status_running`, `workflow_status_idle`, `workflow_phase_started`, `workflow_phase_ended`, `workflow_child_started`, `workflow_child_ended`, `workflow_error`, and `workflow_status_ended` (lifecycle events persisted to `workflow_events`, capped at 2,000 rows). Agents with `builtins: ["workflows"]` receive `run_workflow` (including `wait: false` with completion wake turn), `get_workflow`, and `stop_workflow`, optionally constrained by `workflowRoster: { definitions, inline }`.
 - `GET /v2/agents/:idOrKey/workflows`: list workflows on this agent (`?limit=50&status=...`).
 - `GET /v2/agents/:idOrKey/workflows/:workflowId` -> that record (`404 workflow_not_found`). A `running` workflow whose
@@ -1154,7 +1404,12 @@ with `model_error` and is never executed. Stateless runs fail on the first empty
 - `GET /v2/workflows/:taskId?cursor=&waitSeconds=` -> the record after waiting up to `waitSeconds` (0-45) for it to leave `running`; with `cursor`, `newEvents` from `workflow_events` after it (at most 50 / 20 KB), the next `cursor` and `moreEvents`. `POST /v2/workflows/:taskId/cancel` stops it.
 - `POST /v2/workflows/validate` -> `{ valid, errors[{ line?, code, message, fixHint }], warnings[], plan: { hostAgentKey, wfRunCallSites, methods, definitions, budget } }`: compiles the script in the codemode sandbox without running it, lints `wf.*` method names, `Date.now`/`Math.random` and secret-looking literals (a footgun guard, not a security control), and preflights the budget, `notify` URL, `{ definition }` targets and repository credential. No spend.
 - **Swarms (Batch / Fan-out API)**: durable parallel fan-out hosted on an unconfigured `AgentDO` (`swarm:<tenantId>:<swarmId>`) sharing the core `executeSwarmChild` engine:
-  - `POST /v2/swarms`: `{ target?, items (or inputs), concurrency?, outputSchema?, spendLimitUsd?, itemSpendLimitUsd?, timeoutSeconds?, branch?, fork?, keepAgents?, idempotencyKey?, metadata?, notify?, wait? }` -> `202` (`wait: false`) or `200` (`wait: true`) with `SwarmSummary` / `SwarmDetail`. Up to 2,000 items (chunked 250 items per `AlarmJobs` wave; `wait: true` capped at 250 items), concurrency `1–100` (default `25`), total request body <= 16 MiB. Runs upfront validation and funding (`402 insufficient_credits`) before indexing, seals tool/MCP auth headers in SQLite, and redacts them on reads.
+  - `POST /v2/swarms`: `{ target?, items (or inputs), concurrency?, outputSchema?, spendLimitUsd?, itemSpendLimitUsd?, timeoutSeconds?, branch?, collect?, collectTo?, fork?, keepAgents?, idempotencyKey?, metadata?, notify?, wait? }` -> `202` (`wait: false`) or `200` (`wait: true`) with `SwarmSummary` / `SwarmDetail`. Up to 2,000 items (chunked 250 items per `AlarmJobs` wave; `wait: true` capped at 250 items), concurrency `1–100` (default `25`), total request body <= 16 MiB. Runs upfront validation and funding (`402 insufficient_credits`) before indexing, seals tool/MCP auth headers in SQLite, and redacts them on reads.
+  - Set `branch`, `collect` and `collectTo` on the batch or individual items as for `wf.run`. New workers
+    default to separate child branches. `branch: "none"` skips inheritance. A nonempty `collect` requires
+    one shared target or definition `repoId` and `repo:read` plus `repo:write`. Items report `collected`
+    paths on the repository's default branch. Top-level `repo` forks each worker and rejects collection
+    with `collect_cross_lineage_unsupported`.
   - `GET /v2/swarms`: list recent swarms (`?limit=50&status=...`; retains up to 500 newest terminal rows per tenant).
   - `GET /v2/swarms/:swarmId`: progress counts, aggregate `usage` / `costUsd`, and paginated `items` (`?limit=50&cursor=...&status=...&includeItems=true`; `filesChanged` bounded per item with counts).
   - `GET /v2/swarms/:swarmId/items/:index`: read a single item's full text/output, branch, usage, and bounded `filesChanged`.
@@ -1220,7 +1475,11 @@ covers agent and judge spend. When it runs out, new trials stop launching. The r
 See [Evals and offline A/B tests](EVALS.md) for request and response examples, graders, limits and a curl walkthrough.
 
 ### Stateless Runs, Decisions, Voice, Channels, Media & Webhooks
-- `POST /v2/runs`: `{ model?, instructions?, input, outputSchema?, tools? }` -> one-shot stateless run without persisting an agent. Stateless runs remain on the reject (`429 concurrency_limit_exceeded`) path when over the busy-agents limit (`admission: "queue"` returns `400 invalid_request`; use agent runs for queued fan-out).
+- `POST /v2/runs`: `{ model?, instructions?, input, outputSchema?, tools?, admission? }` -> one-shot stateless run
+  without persisting an agent. The request waits inline by default when the account reaches its runs-per-minute
+  or busy-agent limit. Hosted MCP `utilities_run` with `action: "run_stateless"` uses the same queue. A full queue
+  returns `429 admission_queue_full` and a 1-hour wait returns `408 admission_queue_timeout`. Pass `"admission": "reject"`
+  for an immediate `429 rate_limited` or `429 concurrency_limit_exceeded`.
 - `POST /v2/decisions`: `{ input, choices: ["billing", "technical", "spam"], instructions?, model? }` -> `{ choice, confidence, scores, costUsd }`.
   Also `{ state, questions }` and `{ items }` (structured; a batch settles as one charge whose `/v2/usage` `responses` is the number of items the model answered, an answer that then fails validation included).
   In agent codemode or a workflow, use `await camelrun.decide({ input: "refund", choices: ["billing", "support"] })`.
@@ -1327,7 +1586,7 @@ See [Evals and offline A/B tests](EVALS.md) for request and response examples, g
     webhook's `lastDelivery` (a failure adds to `consecutiveFailures`, a success resets it); recording it is best
     effort and never changes the answer. No other event has the type `webhook.test`, so `*` never gets it.
     `404 not_found`; `503 webhook_test_unavailable` while the account's runtime is still updating after a deploy.
-  - `usage.recorded` (for a run with an `actor`, from the agent's durable outbox: signed, retried on any non-2xx without a cap) comes once per model response: `agentId`, `runId`, `actor`, `context`, `model`, `kind` (`response` or `compaction`), `input`, `output`, `cacheRead`, `cost: { usd, source }` (`source` is `"openrouter"` when billed from OpenRouter's request data, `"estimate"` for informational BYOK estimates when OpenRouter omitted cost, or `"catalog"` for other providers). Platform charges missing inline cost settle from the OpenRouter generation record. The event excludes web search and browser costs.
+  - `usage.recorded` (for a run with an `actor`, from the agent's durable outbox: signed, retried on any non-2xx without a cap) comes once per model response: `agentId`, `runId`, `actor`, `context`, `model`, `kind` (`response` or `compaction`), `input`, `output`, `cacheRead`, `cost: { usd, source }` (`source` is `"openrouter"` for OpenRouter-reported costs, `"estimate"` for direct model costs based on missing token counts or informational BYOK estimates when OpenRouter omitted cost, and `"catalog"` for direct model costs based on provider-reported token counts). Platform charges missing inline cost settle from the OpenRouter generation record. The event excludes web search and browser costs.
   - `usage.tool_recorded` (opt-in: only an endpoint whose `events` names it gets it; `*` does not) comes once per answered web search, per browser tool call of a run with an `actor`, and once per interactive browser session opened by a run with an `actor` (its browser time, billed when it closes, wherever it closes), from the same outbox and signing. It is retried on 5xx, 429 and transport failures without a cap; any other 4xx is final (logged, not retried). `data`:
     - `kind` is `web_fetch`, `web_extract` or `web_screenshot` for the other web tools.
       These calls have `costUsd: 0`. BYOK calls including search carry `billingMode: "byok"` and `credits` when
@@ -1573,3 +1832,32 @@ Telegram, Slack (one workspace, your own app), email (Cloudflare Email Service) 
 - `GET /v2/me/v1-migration`: the one-time notice of what moved from a previous (v1) camelRun account, or
   `{ "notice": null }`. `POST /v2/me/v1-migration/dismiss` hides it.
 - Operators: `GET` (dry run) and `POST` (claim) `/v2/admin/ops/v1-migration/:v1tenant`. See `docs/V1_MIGRATION.md`.
+
+## Admission events
+
+Both reads require `agent:read` and use the authenticated tenant. Unknown or invalid parameters return
+`400 invalid_request`. Recording is best effort. A missing event does not prove a request succeeded.
+
+- `GET /v2/admission-events` returns `{ events, nextCursor }` in descending `(at,id)` order. Pass the opaque
+  `nextCursor` as `cursor` with the same filters. A null cursor ends the list. Filter by `errorCode` or the common filters below.
+- `GET /v2/admission-events/summary` returns `{ window: { since, until }, groupBy, truncated, totals, groups }`.
+  Choose `groupBy=kind` (default), `agent` (ID, empty for tenant-wide events) or `day` (UTC). The default window
+  ends now and begins `days` days earlier (1–90, default 30). Explicit bounds override those defaults.
+  Groups have a `key` and the same metrics as totals. Groups sort by descending event count. Totals cover
+  the full filtered window even when `truncated` is true.
+- Both accept `kind` (one or comma-separated), `agent` (ID or key), `actor` (exact), `origin`, inclusive `since` and `until`
+  (ISO 8601 or Unix milliseconds), and `limit` (1–200, default 50).
+- Each event has `id`, `tenantId`, `at` (Unix milliseconds), `kind` and `origin`. Optional fields are
+  `agentId`, `runId`, `errorCode`, `limitValue`, `observedValue`, `waitMs`, `detail`, `entryKind` (agent or stateless),
+  `queuePosition` and `retryAfterMs`. Queue details distinguish `concurrency` and `rate_limit`. Origins are
+  `api`, `mcp`, `compat`, `channel`, `schedule`, `swarm`, `workflow`, `internal` and `agent`.
+- When the request has an actor, the event includes `actor` and the current `userId` (the actor itself
+  unless linked). Both fields are omitted for older rows and when the actor is unavailable, including
+  rate limits checked before the request body is read.
+- `events` counts all rows. `refused` counts `concurrency_refused`, `rate_limited`, `queue_full`, `browser_limit`,
+  `agent_busy` and `quota_refused`. `queued` counts queue entries and `expired` counts `queue_expired`.
+  `avgWaitMs`, `p90WaitMs` (nearest rank) and `maxWaitMs` use measured waits, including `dequeued` and
+  `queue_expired`. They are null without samples. One run may have several events.
+
+Reads cover at most 30 days and the latest 50,000 events. The tenant rate, concurrency and queue producers
+are pending integration. Channel rate refusals and orphan queue expirations can already appear.

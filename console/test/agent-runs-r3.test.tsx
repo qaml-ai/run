@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentDetail, RunRecord, StoredMessage } from "@/lib/api";
 import { AgentPage } from "@/pages/agent";
+import { errorLabel } from "@/pages/agent/errors";
 import { firstLine, transcriptsByRun } from "@/pages/agent/run-history";
 import { json, pendingRun } from "./agent-fixtures";
 
@@ -103,6 +104,22 @@ afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
   history.replaceState(null, "", "/");
+});
+
+describe("admission queue", () => {
+  it.each([
+    [{ queuePosition: 3 }, "Queued (#3)…"],
+    [{}, "Queued…"],
+  ] as const)("shows a queued run with %o", async (position, label) => {
+    renderRuns("", { lastRun: { ...base, status: "queued", endedAt: undefined, queuedAt: startedAt, ...position } });
+    const row = await screen.findByRole("row", { name: "Open run: Review my changes" });
+    expect(within(row).getByText(label)).toBeTruthy();
+  });
+
+  it("distinguishes queue expiry from a full queue", () => {
+    expect(errorLabel("admission_queue_timeout")).toBe("Queue wait timed out");
+    expect(errorLabel("admission_queue_full")).toBe("Queue full");
+  });
 });
 
 describe("firstLine (O16)", () => {

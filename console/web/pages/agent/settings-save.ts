@@ -1,3 +1,4 @@
+import { parseLimits, sameLimits, type LimitDraft } from "@/lib/run-limits";
 import { api as defaultApi, ApiError, type AgentDetail, type BuiltinSuite } from "@/lib/api";
 
 /**
@@ -19,12 +20,13 @@ import { api as defaultApi, ApiError, type AgentDetail, type BuiltinSuite } from
  * save; whatever saved before it stays saved and is reported.
  */
 
-export type SettingsField = "model" | "spendLimitUsd" | "instructions" | "builtins" | "webProviders";
+export type SettingsField = "model" | "spendLimitUsd" | "instructions" | "builtins" | "webProviders" | "runLimits";
 
 /** The fields a person changed, already parsed. Leave a field out when it's unchanged. */
 export interface AgentEdits {
   model?: string;
   spendLimitUsd?: number;
+  runLimits?: AgentDetail["runLimits"];
   instructions?: string;
   builtins?: BuiltinSuite[];
   webProviders?: AgentDetail["webProviders"];
@@ -37,6 +39,7 @@ export interface SettingsDraft {
   builtins?: BuiltinSuite[];
   webProviders?: AgentDetail["webProviders"];
   spendLimit?: string;
+  runLimits?: LimitDraft;
 }
 
 const DRAFT_KEY: Record<SettingsField, keyof SettingsDraft> = {
@@ -45,6 +48,7 @@ const DRAFT_KEY: Record<SettingsField, keyof SettingsDraft> = {
   builtins: "builtins",
   webProviders: "webProviders",
   spendLimitUsd: "spendLimit",
+  runLimits: "runLimits",
 };
 
 /**
@@ -69,9 +73,11 @@ function parseAmount(text: string): number | undefined {
 }
 
 /** The edits a draft asks for, parsed; and whether every edited field is valid. */
-export function draftEdits(agent: AgentDetail, draft: SettingsDraft) {
+export function draftEdits(agent: AgentForSave, draft: SettingsDraft) {
   const spend = draft.spendLimit === undefined ? undefined : parseAmount(draft.spendLimit);
+  const limits = parseLimits(agent.runLimits, draft.runLimits ?? {});
   const edits: AgentEdits = {
+    runLimits: limits.changed,
     instructions: draft.instructions,
     model: draft.model,
     builtins: draft.builtins,
@@ -79,6 +85,7 @@ export function draftEdits(agent: AgentDetail, draft: SettingsDraft) {
     spendLimitUsd: spend,
   };
   const problems = {
+    runLimits: limits.errors,
     model: draft.model !== undefined && !draft.model.trim() ? "Pick a model." : undefined,
     spendLimit: draft.spendLimit !== undefined && spend === undefined ? "Use an amount of $0 or more, like 10 or 2.50." : undefined,
   };
@@ -86,9 +93,9 @@ export function draftEdits(agent: AgentDetail, draft: SettingsDraft) {
 }
 
 /** True when the draft has anything to save or to fix. */
-export function draftIsDirty(agent: AgentDetail, draft: SettingsDraft) {
+export function draftIsDirty(agent: AgentForSave, draft: SettingsDraft) {
   const { changed, problems } = draftEdits(agent, draft);
-  return Object.keys(changed).length > 0 || !!problems.model || !!problems.spendLimit;
+  return Object.keys(changed).length > 0 || !!problems.model || !!problems.spendLimit || !!problems.runLimits;
 }
 
 export interface SaveStep {
@@ -103,7 +110,7 @@ export interface SaveResult {
   failed?: { fields: SettingsField[]; error: Error };
 }
 
-type AgentForSave = Pick<AgentDetail, "id" | "key" | "model" | "spendLimitUsd" | "instructions" | "builtins" | "webProviders">;
+type AgentForSave = Pick<AgentDetail, "id" | "key" | "model" | "spendLimitUsd" | "instructions" | "builtins" | "webProviders" | "runLimits">;
 
 /** Same tools, whatever the order or repeats. */
 const sameTools = (a: readonly string[], b: readonly string[]) => {
@@ -118,6 +125,7 @@ export function changedEdits(agent: AgentForSave, edits: AgentEdits): AgentEdits
   const model = edits.model?.trim();
   if (model && model !== agent.model) out.model = model;
   if (edits.spendLimitUsd !== undefined && edits.spendLimitUsd !== agent.spendLimitUsd) out.spendLimitUsd = edits.spendLimitUsd;
+  if (edits.runLimits !== undefined && !sameLimits(agent.runLimits, edits.runLimits)) out.runLimits = edits.runLimits;
   if (edits.instructions !== undefined && edits.instructions !== agent.instructions) out.instructions = edits.instructions;
   if (edits.webProviders !== undefined && JSON.stringify(edits.webProviders) !== JSON.stringify(agent.webProviders ?? null)) out.webProviders = edits.webProviders;
   if (edits.builtins !== undefined && !sameTools(edits.builtins, agent.builtins)) out.builtins = edits.builtins;
@@ -142,6 +150,10 @@ export function planAgentSave(agent: AgentForSave, edits: AgentEdits): SaveStep[
   }
   const put: Record<string, unknown> = {};
   const putFields: SettingsField[] = [];
+  if (changed.runLimits !== undefined) {
+    put.runLimits = changed.runLimits;
+    putFields.push("runLimits");
+  }
   if (changed.instructions !== undefined) {
     put.instructions = changed.instructions;
     putFields.push("instructions");

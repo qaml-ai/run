@@ -1,3 +1,4 @@
+import type { ResolvedRunLimits } from "../lib/run-limits.ts";
 // Types and helpers the engine modules share (and agent-engine.ts re-exports).
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { ConversationWatch, EntryId, EntryRecord, SubmissionId } from "@earendil-works/pi-durable";
@@ -162,6 +163,7 @@ export type RunProgressEvent =
   | { type: "tool_call_start" | "tool_call_end"; data: Record<string, unknown> };
 
 export interface ActiveRunTracker {
+  otel?: boolean;
   runId: string;
   billingModel: string;
   needsLegacyDefault?: boolean;
@@ -175,8 +177,6 @@ export interface ActiveRunTracker {
   outputSchemaRetries: number | null;
   spendLimitUsd: number | null;
   usage: RunUsage;
-  /** A speed mark (`markRunSpeed`) is in `usage` but not yet in the run row; the next progress write saves it. */
-  speedUnsaved?: boolean;
   /** Settled/reported USD spend from delegated child runs; counted against spendLimitUsd without double-billing TenantDO. */
   delegatedCostUsd: number;
   generationSpend?: import("./models.ts").GenerationSpend;
@@ -202,6 +202,7 @@ export interface ActiveRunTracker {
   lastMessageEntryId: number | null;
   generationTaskId: number | null;
   generationAttempt: number;
+  discardedResponses?: number;
   generationTextStart: number;
   attemptTextStart: number;
   partialTextLen: number;
@@ -216,6 +217,8 @@ export interface ActiveRunTracker {
   settled: boolean;
   submitting?: boolean;
   pausedForInput: boolean;
+  runLimits: ResolvedRunLimits;
+  limitError: { code: string; message: string } | null;
   spendLimitError: { code: "spend_limit_exceeded"; message: string } | null;
   aborted: boolean;
   recovered: boolean;

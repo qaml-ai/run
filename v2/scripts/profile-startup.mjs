@@ -31,7 +31,7 @@ const CONFIG = "worker/wrangler.production.jsonc";
 rmSync(OUT, { recursive: true, force: true });
 mkdirSync(OUT, { recursive: true });
 
-const env = { ...process.env, XDG_CONFIG_HOME: "/tmp/xdg", WRANGLER_LOG_PATH: ".wrangler/logs", NO_COLOR: "1", SPLIT_SOURCEMAP: "1" };
+const env = { ...process.env, XDG_CONFIG_HOME: "/tmp/xdg", WRANGLER_LOG_PATH: ".wrangler/logs", NO_COLOR: "1", SPLIT_SOURCEMAP: "1", SPLIT_DRY_RUN: "1" };
 const wrangler = (wargs) => {
   const r = spawnSync("node_modules/.bin/wrangler", wargs, { env, encoding: "utf8", maxBuffer: 64 << 20 });
   if (r.status !== 0) throw new Error(`wrangler ${wargs.join(" ")} failed:\n${(r.stdout + r.stderr).split("\n").slice(-20).join("\n")}`);
@@ -95,7 +95,7 @@ console.log(`\n## Self time by function (mean per startup)\n${top(byFn, 40)}`);
 
 // ---- What a cold isolate loads. ----
 const { buildSplit } = await import(resolve("scripts/split-build.mjs"));
-const result = await buildSplit({ outdir: join(OUT, "split") });
+const result = await buildSplit({ entryPoints: { index: resolve("worker/src/entry-api.ts") }, outdir: join(OUT, "split") });
 const outputs = result.metafile.outputs;
 const entry = Object.keys(outputs).find((k) => k.endsWith("/index.js"));
 const loaded = new Set();

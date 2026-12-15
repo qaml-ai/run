@@ -95,7 +95,7 @@ describe("Managed Agents deployments (SDK)", () => {
     });
     assert.match(d.id, /^depl_01[A-Za-z0-9]{22}$/);
     assert.deepEqual(Object.keys(d).sort(), [
-      "agent", "archived_at", "budget", "created_at", "description", "environment_id", "id", "initial_events", "metadata", "name",
+      "agent", "archived_at", "async_tools", "budget", "created_at", "description", "environment_id", "id", "initial_events", "metadata", "name",
       "paused_reason", "resources", "schedule", "status", "type", "updated_at", "vault_ids",
     ]);
     assert.equal(d.type, "deployment");
@@ -103,6 +103,7 @@ describe("Managed Agents deployments (SDK)", () => {
     assert.equal(d.status, "active");
     assert.equal(d.paused_reason, null);
     assert.equal(d.archived_at, null);
+    assert.deepEqual(Reflect.get(d, "async_tools"), { type: "disabled" });
     assert.deepEqual(d.resources, []);
     assert.deepEqual(d.vault_ids, []);
     assert.deepEqual(d.metadata, { team: "risk" });
@@ -130,6 +131,61 @@ describe("Managed Agents deployments (SDK)", () => {
     const manual = await client.beta.deployments.create(base());
     assert.equal(manual.schedule, null);
     assert.equal("budget" in manual, false);
+  });
+
+  it("async_tools applies to future deployment runs and survives pause, unpause and archive", async () => {
+    const enabled = { type: "enabled" };
+    const disabled = { type: "disabled" };
+    const d = (await raw("POST", "/v1/deployments", { ...base(), async_tools: enabled })).body;
+    assert.deepEqual(d.async_tools, enabled);
+    const path = `/v1/deployments/${d.id}`;
+    assert.deepEqual((await raw("POST", path, { name: "renamed" })).body.async_tools, enabled);
+    assert.deepEqual((await raw("GET", "/v1/deployments")).body.data.find((x: { id: string }) => x.id === d.id).async_tools, enabled);
+    for (const action of ["pause", "unpause"]) assert.deepEqual((await raw("POST", `${path}/${action}`)).body.async_tools, enabled);
+    const first = await client.beta.deployments.run(d.id);
+    assert.deepEqual((await raw("POST", path, { async_tools: disabled })).body.async_tools, disabled);
+    const second = await client.beta.deployments.run(d.id);
+    assert.deepEqual((await raw("GET", `/v1/sessions/${first.session_id}`)).body.async_tools, enabled);
+    assert.deepEqual((await raw("GET", `/v1/sessions/${second.session_id}`)).body.async_tools, disabled);
+    assert.deepEqual((await raw("POST", `${path}/archive`)).body.async_tools, disabled);
+  });
+
+  it("async_tools validates the whole patch and follows the session's custom tools", async () => {
+    const enabled = { type: "enabled" };
+    const disabled = { type: "disabled" };
+    const spec = { agent: agentId, environment_id: envId };
+    const s = (await raw("POST", "/v1/sessions", spec)).body;
+    assert.deepEqual(s.async_tools, disabled);
+    const path = `/v1/sessions/${s.id}`;
+    const d = await client.beta.deployments.create(base());
+    for (const async_tools of [null, "enabled", [], {}, { type: "auto" }, { type: "enabled", extra: true }]) {
+      for (const [url, body] of [
+        ["/v1/sessions", spec], ["/v1/deployments", base()], [path, { title: "bad" }], [`/v1/deployments/${d.id}`, { name: "bad" }],
+      ] as const) {
+        const r = await raw("POST", url, { ...body, async_tools });
+        assert.equal(r.status, 400, url);
+        assert.match(r.body.error.message, /async_tools/);
+      }
+    }
+    assert.equal((await client.beta.sessions.retrieve(s.id)).title, null);
+    assert.equal((await client.beta.deployments.retrieve(d.id)).name, base().name);
+    const tool = { type: "custom", name: "scan", description: "Scan", input_schema: { type: "object" } };
+    const nativeTools = async () => {
+      const res = await fetch(`${origin}/v2/agents/${s.camelrun_agent_key}`, { headers: { authorization: `Bearer ${tenantKey}` } });
+      return ((await res.json()) as { tools: Array<{ name: string; client: boolean; background?: boolean }> }).tools;
+    };
+    assert.deepEqual((await raw("POST", path, { agent: { tools: [tool] }, async_tools: enabled })).body.async_tools, enabled);
+    assert.equal((await nativeTools())[0]!.background, true);
+    assert.deepEqual((await raw("POST", path, { async_tools: disabled })).body.async_tools, disabled);
+    const [kept] = await nativeTools();
+    assert.equal(kept!.name, tool.name);
+    assert.equal(kept!.client, true);
+    assert.equal(kept!.background, undefined);
+    assert.deepEqual((await raw("POST", path, { async_tools: enabled })).body.async_tools, enabled);
+    assert.deepEqual((await raw("POST", path, { agent: { tools: [{ ...tool, name: "scan2" }] } })).body.async_tools, enabled);
+    assert.equal((await nativeTools())[0]!.background, true);
+    assert.deepEqual((await raw("GET", "/v1/sessions")).body.data.find((x: { id: string }) => x.id === s.id).async_tools, enabled);
+    assert.deepEqual((await raw("POST", `${path}/archive`)).body.async_tools, enabled);
   });
 
   it("refuses what the vendor refuses", async () => {

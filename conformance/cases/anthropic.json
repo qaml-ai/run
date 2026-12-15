@@ -1,9 +1,9 @@
 {
  "vendor": "anthropic",
  "sdk": "@anthropic-ai/sdk",
- "version": "1.17.0",
- "tag": "sdk-v1.17.0",
- "commit": "e63850c48d2718df49897f5767f754b91d3d45c2",
+ "version": "1.20.0",
+ "tag": "sdk-v1.20.0",
+ "commit": "9d82dcc9543ea0772980ba8aa00ded6f878b02f6",
  "cases": [
   {
    "id": "beta.agents.create#create-only-required-params",
@@ -327,6 +327,9 @@
       }
      ],
      "name": "Daily order report",
+     "async_tools": {
+      "type": "enabled"
+     },
      "budget": {
       "max_list_cost": {
        "amount": "2500",
@@ -1835,6 +1838,9 @@
     {
      "agent": "agent_011CZkYpogX7uDKUyvBTophP",
      "environment_id": "env_011CZkZ9X2dpNyB7HsEFoRfW",
+     "async_tools": {
+      "type": "enabled"
+     },
      "budget": {
       "max_list_cost": {
        "amount": "2500",

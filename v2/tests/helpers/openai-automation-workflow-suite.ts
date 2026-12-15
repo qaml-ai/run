@@ -180,6 +180,52 @@ export function automationWorkflowSuite(engine: DurableTaskEngine): void {
     assert.equal((await call<{ status: string }>("GET", `/openai/v1/agents/automations/${partial.id}`, undefined, key)).status, "completed");
   });
 
+  await t.test("an idle session expires for open streams, new requests and scheduled turns", async () => {
+    const sessions = "/openai/v1/agents/sessions";
+    const expires = { anchor: "last_active_at", minutes: 2 };
+    const create = { agent_id: agent.id, environment: { type: "none" }, expires_after: expires };
+    const { id } = await call<{ id: string }>("POST", sessions, create, key);
+    const path = `${sessions}/${id}`;
+    const runAt = Math.ceil(Date.now() / 1000) + 3600;
+    const auto = await call<{ id: string }>("POST", "/openai/v1/agents/automations", {
+      name: "reminder", type: "once", run_at: runAt, target: { type: "existing_session", session_id: id, instructions: "Status?" },
+    }, key);
+    await call("POST", `/_fixture/age-session?tenant=${tenant}&id=${id}`);
+    const request = (route: string, body?: unknown) => worker.fetch(`${origin}${route}`, {
+      headers: { authorization: `Bearer ${key}`, "content-type": "application/json" },
+      ...(body === undefined ? {} : { method: "POST", body: JSON.stringify(body) }),
+      signal: AbortSignal.timeout(15_000),
+    });
+    // Already idle for 65 seconds. Shorten the timeout while the stream is open.
+    const events = await request(`${path}/events`);
+    assert.equal(events.status, 200);
+    await call("POST", path, { expires_after: { ...expires, minutes: 1 } }, key);
+    const data = await events.text();
+    assert.match(data, /event: agent\.session\.expired/);
+    assert.match(data, /data: \[DONE\]\s*$/);
+    const final = JSON.parse(data.split("data: ")[1]!.split("\n")[0]!);
+    assert.equal(final.session.id, id);
+    assert.equal(final.session.expires_after.minutes, 1);
+    assert.equal(final.session.status, "idle");
+    assert.equal((await request(path)).status, 404);
+    await call("POST", `/v2/agents/oai_${id}/runs`, { prompt: "native activity", wait: true }, key);
+    assert.equal((await request(path)).status, 404, "a native run cannot reopen an expired session");
+    assert.equal((await request(path, { expires_after: null })).status, 404);
+    assert.equal((await request(`${path}/events`, { events: [{ type: "agent.session.input.message", input: "hi" }] })).status, 404);
+    const page = await call<{ data: { id: string }[] }>("GET", sessions, undefined, key);
+    assert.ok(!page.data.some((s) => s.id === id));
+    await call("POST", `/_fixture/fire?tenant=${tenant}&id=${auto.id}&dueAt=${runAt * 1000}`);
+    const [inv] = await until(() => invocations(auto.id), (l) => l.length > 0 && l[0]!.status !== "queued");
+    assert.equal(inv!.status, "failed");
+    assert.equal((inv!.error as { code: string }).code, "session_not_found");
+
+    // A recent turn is activity even if the facade document has an older timestamp.
+    const active = await call<{ id: string }>("POST", sessions, { ...create, input: "hi", expires_after: { ...expires, minutes: 1 } }, key);
+    await call("POST", `/_fixture/age-session?tenant=${tenant}&id=${active.id}`);
+    const current = await until(() => call<{ status: string; last_active_at: number }>("GET", `${sessions}/${active.id}`, undefined, key), (s) => s.status === "idle");
+    assert.ok(current.last_active_at > Date.now() / 1000 - 60);
+  });
+
   if (engine === "durable_object") {
     await t.test("an eviction mid-flow: the occurrence resumes, the recorded invocation is not recorded again, one session", async () => {
       const runAt = Math.ceil(Date.now() / 1000) + 10_800;

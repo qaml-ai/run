@@ -11,7 +11,7 @@
  * - A task handle is a string naming what it points at: `run:<agentKey>:<runId>` or `swarm:<swarmId>` (hosted-mcp-swarm.ts
  *   serves swarm handles; their cursor is the swarm's completion sequence, not an event seq).
  */
-import { z } from "zod";
+import * as z from "zod";
 import { ApiError, type AgentEventRecord, type RunRecord } from "./types.ts";
 
 /** Hard server-side cap on one wait. Below Codex's 60 s default tool timeout (see the module comment). */
@@ -236,13 +236,13 @@ export const isRunInFlight = (status: RunRecord["status"]): boolean => status ==
  * Fields added to a result whose run is still going (at the wait deadline, or when the caller did not wait): where to
  * poll next. `nextPollSeconds` is 0 when the caller can long-poll again right away, else a modest interval.
  */
-export function stillRunningFields(agentKey: string, runId: string, waitedMs: number): {
+export function stillRunningFields(agentKey: string, runId: string, waitedMs: number, status?: RunRecord["status"]): {
   taskId: string; nextPollSeconds: number; hint: string;
 } {
   return {
     taskId: runTaskId(agentKey, runId),
     nextPollSeconds: waitedMs > 0 ? 0 : 5,
-    hint: `Still running. Call get_run (agent, runId, cursor, waitSeconds up to ${MAX_WAIT_SECONDS}) or task_status (taskId, cursor) to keep waiting; each call returns within ${MAX_WAIT_SECONDS} s.`,
+    hint: `${status === "queued" ? "Queued." : "Still running."} Call get_run (agent, runId, cursor, waitSeconds up to ${MAX_WAIT_SECONDS}) or task_status (taskId, cursor) to keep waiting; each call returns within ${MAX_WAIT_SECONDS} s.`,
   };
 }
 
@@ -264,8 +264,8 @@ const MIN_KEPT_TEXT = 200;
  * truncates the reply itself.
  */
 const RUN_REPLY_HEAD = [
-  "taskId", "index", "status", "cursor", "moreEvents", "nextPollSeconds", "agentId", "agentKey", "runId",
-  "repoId", "branch", "forkCommit", "headCommit", "diffStat", "skipped", "costUsd", "usage",
+  "taskId", "index", "status", "queuedAt", "queuePosition", "cursor", "moreEvents", "nextPollSeconds", "agentId", "agentKey", "runId",
+  "repoId", "branch", "forkCommit", "headCommit", "diffStat", "skipped", "costUsd", "usage", "totals", "nextResponseOffset",
   "filesChangedCount", "filesChangedSource", "filesChangedHidden", "filesChangedTruncated", "truncated", "hint", "note", "error",
 ];
 /** Where a trimmed field can be read in full. */
@@ -276,6 +276,7 @@ export const RUN_REPLY_REST: Record<string, string> = {
   text: "get_history, or GET /v2/agents/<agent>/runs/<runId>, returns the full reply",
   inputs: "list_inputs lists every pending input",
   newEvents: "poll again with the returned cursor for the rest",
+  responses: "pass nextResponseOffset as responseOffset for the rest",
 };
 
 const prettyBytes = (value: unknown) => utf8.encode(JSON.stringify(value, null, 2)).byteLength;
@@ -333,7 +334,8 @@ export function boundRunReply(
   };
   const original: Record<string, number> = {};
   while (prettyBytes(wrap(assemble())) > maxBytes) {
-    const others = Object.keys(body).filter((k) => k !== "newEvents");
+    const others = Object.keys(body).filter((k) => k !== "newEvents" &&
+      (k !== "responses" || (Array.isArray(body.responses) && body.responses.length > 1)));
     const key = others.length
       ? others.reduce((a, b) => (prettyBytes(body[b]) > prettyBytes(body[a]) ? b : a))
       : "newEvents";
@@ -365,6 +367,8 @@ export function boundRunReply(
     } else if (Array.isArray(value) && value.length > 1) {
       original[key] ??= value.length;
       body[key] = value.slice(0, Math.floor(value.length / 2));
+      // Resume at the first omitted response, even when the original page had no successor.
+      if (key === "responses") head.nextResponseOffset = value[Math.floor(value.length / 2)].index;
       // The file list is already the first 50 of a longer list: name the total outside caches, not 50.
       const of = key === "filesChanged" && typeof head.filesChangedCount === "number"
         ? `${head.filesChangedCount - Number(head.filesChangedHidden ?? 0)} paths outside caches`

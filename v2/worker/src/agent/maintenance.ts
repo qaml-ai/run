@@ -25,6 +25,7 @@ import { deliverDueAppWebhooks } from "./delivery.ts";
 import { syncIndexedModel } from "./lifecycle.ts";
 import { finalizeFollowers, followerIdsFor, materializeRunRecord, nextEnqueuingRecoveryAt, notifyRunWaiters, queuedRunSupersedingInput, recoverEnqueuingRuns, reportStalledRuns, supersedeTickAt, unstickRunQueue, watchableRuns } from "./runs.ts";
 import { reportAlarmJobFailure } from "./storage.ts";
+import { drainAgentObsRecords, finalizeRunObsRecords, OBS_FLUSH_FN, OBS_FLUSH_JOB } from "../observability/call-capture.ts";
 import { expireDueWorkflowWaits, pollDueMcpTasks, processDueWorkflowCallTimers, resumeInterruptedWorkflows, WF_CALL_TIMER_FN, WORKFLOW_ACTIVE_FN, WORKFLOW_MCP_TASK_POLL_FN, WORKFLOW_WAIT_EXPIRY_FN } from "./workflows.ts";
 
 /**
@@ -431,6 +432,16 @@ export async function failRunsForCrashLoop(t: Agent, strikes: number): Promise<v
     if (cfg) slotReleaseScheduled = true;
     t.recordAndBroadcastEvent(id, "run_failed", { runId: id, error });
     t.recordTerminalRunAnalytics(id);
+    if (cfg && t.env.ANALYTICS_PIPELINE_ENABLED === "true") {
+      finalizeRunObsRecords(t.ctx.storage.sql, {
+        tenantId: cfg.tenantId,
+        agentId: cfg.id,
+        runId: id,
+        status: "failed",
+        errorCode: error.code,
+        errorMessage: error.message,
+      });
+    }
     const rec = materializeRunRecord(t, id);
     const followerIds = followerIdsFor(t, id);
     finalizeFollowers(t, rec, followerIds);
@@ -439,6 +450,9 @@ export async function failRunsForCrashLoop(t: Agent, strikes: number): Promise<v
   }
   t.activeRunId = null;
   if (slotReleaseScheduled) {
+    if (t.env.ANALYTICS_PIPELINE_ENABLED === "true") {
+      await t.alarmJobs.push({ id: OBS_FLUSH_JOB, fn: OBS_FLUSH_FN, time: Date.now() }).catch(() => {});
+    }
     await t.alarmJobs.rearm();
   }
 }
@@ -542,6 +556,12 @@ export async function runAlarmJob(t: Agent, job: AlarmJob, generation: number): 
         return { rescheduleAt: Date.now() };
       }
       return;
+    }
+    case OBS_FLUSH_FN: {
+      const cfg = t.readConfigOrNull();
+      if (!cfg) return;
+      const next = await drainAgentObsRecords({ sql: t.ctx.storage.sql, env: t.env, tenantId: cfg.tenantId });
+      return next !== null ? { rescheduleAt: Math.max(next, Date.now() + 1_000) } : undefined;
     }
   }
   console.warn(`alarm job ${job.id}: unknown fn ${job.fn}; dropping it`);
@@ -760,7 +780,7 @@ export async function runPeriodicTasks(t: Agent): Promise<void> {
         );
       }
       try {
-        await t.startRun({ prompt: sch.prompt, wait: false, supersedeInputs: false });
+        await t.startRun({ prompt: sch.prompt, wait: false, supersedeInputs: false }, { origin: "schedule" });
       } catch (error) {
         if (stopping()) return;
         console.error({

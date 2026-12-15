@@ -1,3 +1,4 @@
+import type { RunLimitsConfig } from "../lib/run-limits.ts";
 // TenantDO profile and settings, the first API run, v1 migration, scan-login and console accounts.
 // Moved verbatim from the TenantDO class: each function takes the instance as `t` (see ./context.ts).
 import { ensureAccountEmailTables, lookupAddress } from "./account-email.ts";
@@ -8,9 +9,11 @@ import { constantTimeEqual, mintTenantApiKey, openSecret, randomId, vaultKeys } 
 import { STARTER_CREDIT_MODEL, isStarterCreditModel, type PlatformBilling } from "../starter-credit.ts";
 import { assertModelNotRetired, getProviderLookupCandidates } from "../model-ids.ts";
 import { BROWSER_TENANT_SESSION_LIMIT_DEFAULT } from "../lib/browser-defaults.ts";
-import { ApiError, CONSOLE_SESSION_KEY_NAME, SCAN_LOGIN_SESSION_KEY_NAME, accountSettingsPatch, type AccountSettingsPatch, type SetupState } from "../types.ts";
+import { parseAccountSettingsPatch } from "../lib/run-limits.ts";
+import { ApiError, CONSOLE_SESSION_KEY_NAME, SCAN_LOGIN_SESSION_KEY_NAME, type AccountSettingsPatch, type SetupState } from "../types.ts";
 import { applyInfraCreditGrantSync, starterModelSettings, starterOnly } from "./ledger.ts";
 import { abuseControls } from "./abuse.ts";
+import { isOtelEnabled } from "./otel-outbox.ts";
 import { countBusyAgents } from "./agents.ts";
 import { countQueuedRuns } from "./admission-queue.ts";
 import { findSealedProviderRow, insertApiKey } from "./keys.ts";
@@ -225,6 +228,7 @@ export async function getSettings(t: Tenant) {
   const meta = readProfileWithMeta(t);
   if (!meta) throw new ApiError(404, "tenant_not_found", "Tenant not found");
   const { profile, setupState: setup, firstApiKeyRunAt } = meta;
+  const runLimits = t.ctx.storage.kv.get<RunLimitsConfig>("runLimits");
   const webProviders = t.ctx.storage.kv.get<import("../types.ts").WebProviders>("webProviders");
   const settings = starterModelSettings(t, profile);
   const isStarterOnly = starterOnly(t, profile, settings.starterCreditUsd);
@@ -239,6 +243,7 @@ export async function getSettings(t: Tenant) {
   ).one();
   return {
     agents,
+    ...(runLimits ? { runLimits } : {}),
     ...(webProviders ? { webProviders } : {}),
     defaultModelBlockedByStarterCredit,
     ...(isStarterOnly && { starterCreditModel: settings.starterCreditModel }),
@@ -252,12 +257,14 @@ export async function getSettings(t: Tenant) {
 
 export async function patchSettings(t: Tenant, patch: AccountSettingsPatch) {
   requireProfile(t);
-  const { defaultModel, setup, webProviders } = accountSettingsPatch(patch);
+  const { defaultModel, setup, webProviders, runLimits } = parseAccountSettingsPatch(patch);
   assertModelNotRetired(defaultModel, t.env);
   t.ctx.storage.transactionSync(() => {
     if (defaultModel !== undefined) {
       t.ctx.storage.sql.exec("UPDATE tenant_profile SET default_model = ?1 WHERE id = 1", defaultModel);
     }
+    if (runLimits === null) t.ctx.storage.kv.delete("runLimits");
+    else if (runLimits !== undefined) t.ctx.storage.kv.put("runLimits", runLimits);
     if (webProviders === null) t.ctx.storage.kv.delete("webProviders");
     else if (webProviders !== undefined) t.ctx.storage.kv.put("webProviders", webProviders);
     if (setup !== undefined) {
@@ -296,7 +303,9 @@ export async function getMe(t: Tenant): Promise<{
   };
 }
 
-export async function getProfile(t: Tenant): Promise<(TenantProfile & PlatformBilling & {
+export async function getProfile(t: Tenant, agentId?: string): Promise<(TenantProfile & PlatformBilling & {
+    otel?: boolean;
+    runLimits?: RunLimitsConfig | null;
     defaultModel: string;
     effectiveDefaultModel?: string;
     starterCreditModel: string;
@@ -310,6 +319,8 @@ export async function getProfile(t: Tenant): Promise<(TenantProfile & PlatformBi
   return {
     ...profile,
     ...settings,
+    ...(agentId && isOtelEnabled(t.ctx.storage.sql, agentId) ? { otel: true } : {}),
+    runLimits: t.ctx.storage.kv.get<RunLimitsConfig>("runLimits") ?? null,
     // A rolled-back Decisions Worker uses this field for its starter/platform routing.
     defaultModel: starterOnly(t, profile, settings.starterCreditUsd) ? settings.starterCreditModel : settings.platformDefaultModel,
     effectiveDefaultModel: settings.defaultModel,

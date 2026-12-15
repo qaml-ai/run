@@ -4,6 +4,7 @@ import { createServer } from "node:http";
 import test from "node:test";
 import {
   assertSafeBrowserUrl,
+  assertSafeFetchUrl,
   assertScreenshotPathExtension,
   BROWSER_TOOL_NAMES,
   BROWSER_TOOL_SCHEMAS,
@@ -496,4 +497,12 @@ test("builtins: ['browser'] schemas, inline image storage, and CamelFS screensho
     cfsServer.closeAllConnections();
     await new Promise<void>((resolve) => cfsServer.close(() => resolve()));
   }
+});
+
+test("browser URLs retain their label and only fetch previews invalid input", () => {
+  const raw = "grep:\n\t" + "a".repeat(90);
+  assert.throws(() => assertSafeBrowserUrl(raw), (e: Error) =>
+    e instanceof BrowserBlockedUrlError && e.message === "Browser URL is missing a hostname");
+  assert.throws(() => assertSafeFetchUrl(raw), (e: Error) =>
+    e instanceof BrowserBlockedUrlError && e.message === `Fetch URL "grep: ${"a".repeat(71)}..." is missing a hostname`);
 });

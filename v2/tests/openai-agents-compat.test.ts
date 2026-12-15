@@ -513,6 +513,33 @@ test("OpenAI Agents API compatibility: the official SDK runs against camelRun", 
     assert.ok(at(/^user:.*STEERED-9147/) < at(/^assistant:.*STEERED-9147/), kinds.join(" | "));
   });
 
+  await t.test("sessions validate, preserve and clear inactivity timeouts", async () => {
+    // These fields are new in 7.74.0, ahead of the SDK pinned in v2.
+    type Fields = { expires_after?: unknown; access_programs?: unknown };
+    const expires_after = { anchor: "last_active_at", minutes: 10 };
+    const create = { agent_id: agentId, environment: { type: "none" }, expires_after } as const;
+    const session = await agents.sessions.create(create);
+    assert.deepEqual((session as Fields).expires_after, expires_after);
+    const one = { ...expires_after, minutes: 1 };
+    const update = { expires_after: one, access_programs: { cyber: "standard" } };
+    const changed = await agents.sessions.update(session.id, update as never);
+    assert.deepEqual((changed as Fields).access_programs, update.access_programs);
+    assert.deepEqual((changed as Fields).expires_after, one);
+    await agents.sessions.update(session.id, { metadata: { kept: "true" } });
+    const listed = (await agents.sessions.list({ agent_id: agentId })).data.find((s) => s.id === session.id);
+    assert.deepEqual((listed as Fields).expires_after, one);
+    for (const bad of [{ ...one, anchor: "created_at" }, ...[null, 0, -1, 1.5, "2"].map((minutes) => ({ ...one, minutes }))]) {
+      const invalid = (e: unknown) => e instanceof OpenAI.BadRequestError && e.param === `expires_after.${bad.anchor === one.anchor ? "minutes" : "anchor"}`;
+      await assert.rejects(agents.sessions.create({ ...create, expires_after: bad } as never), invalid);
+      await assert.rejects(agents.sessions.update(session.id, { expires_after: bad } as never), invalid);
+    }
+    await assert.rejects(agents.sessions.update(session.id, { access_programs: { cyber: "daybreak_red" } } as never), OpenAI.BadRequestError);
+    assert.deepEqual((await agents.sessions.retrieve(session.id) as Fields).expires_after, one);
+    await agents.sessions.update(session.id, { expires_after: null } as never);
+    assert.equal((await agents.sessions.retrieve(session.id) as Fields).expires_after, null);
+    await agents.sessions.delete(session.id);
+  });
+
   await t.test("session update refuses unknown parameters with OpenAI's unknown_parameter error", async () => {
     const update = (body: unknown) =>
       fetch(`${base}/openai/v1/agents/sessions/${sessionId}`, {

@@ -365,6 +365,14 @@ export function normalizeModel(raw: unknown): Json {
   throw invalid("model: expected a model id or { id }");
 }
 
+export function normalizeAsyncTools(raw: unknown): { type: "enabled" | "disabled" } {
+  if (raw === undefined) return { type: "disabled" };
+  if (!isObj(raw) || (raw.type !== "enabled" && raw.type !== "disabled") || Object.keys(raw).length !== 1) {
+    throw invalid('async_tools must be { type: "enabled" } or { type: "disabled" }');
+  }
+  return { type: raw.type };
+}
+
 export function normalizeMetadata(raw: unknown, base: Record<string, string> = {}): Record<string, string> {
   if (raw === undefined) return { ...base };
   if (raw === null) return {};
@@ -632,6 +640,7 @@ export interface LoggedEvent {
   result?: "allow" | "deny";
   deny_message?: string | null;
   /** `session.updated`: only the fields the update changed (`session-updated.ts`). */
+  async_tools?: Json;
   title?: string | null;
   metadata?: Record<string, string>;
   budget?: Json | null;
@@ -880,6 +889,11 @@ export function buildSessionEvents(input: {
   let currentRun: string | null = null;
   const seenRuns = new Set<string>();
   const userMessageRuns = new Set<string>();
+  // Lists reconstruct outstanding calls in order. A live cursor can start after the call's history.
+  const background = new Set<string>();
+  if (input.sinceMs !== undefined) {
+    for (const p of input.pending) if (p.prompt.background === true) background.add(p.toolCallId);
+  }
   /** Outcome evaluation events already placed (`outcomes.ts`). */
   const emittedOutcome = new Set<string>();
   let tail: HistoryTail | null = input.tail ?? null;
@@ -922,6 +936,7 @@ export function buildSessionEvents(input: {
       const t = Date.parse(intr.processed_at);
       if (t >= (run.startedAt ?? 0) - 1000 && t <= (run.endedAt ?? Date.now()) + 1000) {
         usedInterrupts.add(intr.id);
+        background.clear();
         events.push({ ...intr });
       }
     }
@@ -963,7 +978,7 @@ export function buildSessionEvents(input: {
           retry_status: { type: "terminal" },
           type: overBudget || code === "insufficient_credits"
             ? "billing_error"
-            : code === "max_output_tokens"
+            : ["max_output_tokens", "output_limit_exceeded", "runaway_output", "model_stream_stalled", "tool_loop_detected"].includes(code)
               ? "model_request_failed_error"
               : "unknown_error",
         },
@@ -972,6 +987,10 @@ export function buildSessionEvents(input: {
         // camelRun extension: the native run that failed (GET /v2/agents/<key>/runs/<id>).
         camelrun_run_id: runId,
       });
+    }
+    if (status === "completed" && background.size) {
+      idle(`i_${runId}`, iso(endedAt), { type: "requires_action", event_ids: [...background].map((id) => `sevt_t${encodeCallId(id)}`) }, runId);
+      return;
     }
     idle(`i_${runId}`, iso(endedAt), { type: overBudget ? "budget_reached" : status === "failed" ? "retries_exhausted" : "end_turn" }, runId);
   };
@@ -1074,6 +1093,21 @@ export function buildSessionEvents(input: {
         closeRun(currentRun);
         tail = t;
         currentRun = null;
+      }
+      // Only the runtime assigns these run ids. A normal user prompt cannot forge a client result.
+      if (firstOfRun && msg.runId?.startsWith("run_tool_")) {
+        const { call_id: callId, result } = JSON.parse(String(msg.content.text));
+        background.delete(callId);
+        const key = encodeCallId(callId);
+        events.push({
+          id: `sevt_r${key}`, type: "user.custom_tool_result", custom_tool_use_id: `sevt_t${key}`,
+          content: Array.isArray(result?.content) ? result.content.map((block: Json) =>
+            block?.type === "image" ? { type: "image", source: { type: "base64", data: block.data, media_type: block.mimeType } } : block,
+          ) : textBlocks(result?.error ?? result),
+          is_error: result?.is_error === true, processed_at: iso(at),
+        });
+        enterRun(msg.runId, at, true);
+        continue;
       }
       // Anthropic: the session is running before the user.message echo.
       enterRun(msg.runId, at, true);
@@ -1183,6 +1217,10 @@ export function buildSessionEvents(input: {
       continue;
     }
     if (kind === "custom") {
+      if (msg.content.backgroundClientTool === true) {
+        background.add(callId);
+        continue;
+      }
       idle(`a${encodeCallId(callId)}`, iso(at), { event_ids: [`sevt_t${encodeCallId(callId)}`], type: "requires_action" }, msg.runId);
       events.push({
         id: `sevt_r${encodeCallId(callId)}`,
@@ -1216,7 +1254,7 @@ export function buildSessionEvents(input: {
     if (tail?.runId === run.id && tail.role === "assistant" && tail.openCalls.length === 0) events.push(...outcomeEvents(run, emittedOutcome));
   }
   const tailRun = tail?.runId ? runsById.get(tail.runId) : undefined;
-  if (tailRun?.status === "running" && !input.pending.some((p) => p.runId === tailRun.id) && awaitingModel(tail, tailRun.id)) {
+  if (tailRun?.status === "running" && !input.pending.some((p) => p.runId === tailRun.id && !p.prompt.background) && awaitingModel(tail, tailRun.id)) {
     events.push(spanStart(tail!));
   }
   if (currentRun) closeRun(currentRun);

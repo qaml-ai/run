@@ -1,3 +1,4 @@
+import { resolveRunLimits, type RunLimitsConfig } from "../lib/run-limits.ts";
 // PiAgentEngine run execution, pending inputs, resume after input, abort.
 // Moved verbatim from the PiAgentEngine class: each function takes the instance as `t` (see ./engine-context.ts).
 import type { Engine } from "./engine-context.ts";
@@ -18,7 +19,7 @@ import { cmaSessionIdOfKey, cmaThreadIdOfHandle } from "../compat/anthropic/webh
 import { type ActiveRunRow, type ActiveRunTracker, type PiPendingInputMetadata, SLOT_LEASE_TTL_MS } from "./engine-shared.ts";
 import { ensureMcpExtensionReady, provisionRepoEarly } from "./engine-extensions.ts";
 import { buildUserInputWithFiles, pinLegacyModel, refreshModels, syncConversationConfig } from "./engine-models.ts";
-import { accrueTrackerAgentTime, getOrRehydrateActiveTracker, latestRootEntryId, persistTrackerProgress, reattachActiveTracker, rehydrateTracker, runHasParkedWaits, startWatchForTracker } from "./engine-run-tracker.ts";
+import { accrueTrackerAgentTime, getOrRehydrateActiveTracker, latestRootEntryId, persistTrackerProgress, reattachActiveTracker, rehydrateTracker, runHasParkedWaits, serializeStreamProgress, startWatchForTracker } from "./engine-run-tracker.ts";
 
 function isPiPendingInputMetadata(value: unknown): value is PiPendingInputMetadata {
   return Boolean(
@@ -54,6 +55,7 @@ export async function handleInputRequired(t: Engine, ev: HumanInputRequiredEvent
     ...(ev.mcpInput ? { mcpInput: ev.mcpInput } : {}),
   };
 
+  const background = ev.prompt.clientTool === true && ev.prompt.background === true;
   const inserted = t.host.ctx.storage.sql.exec(
     `INSERT OR IGNORE INTO inputs (id, run_id, tool_call_id, kind, prompt_json, status, answer_json, pending_turn_json, expires_at)
        VALUES (?1, ?2, ?3, ?4, ?5, 'pending', NULL, ?6, ?7)`,
@@ -62,10 +64,11 @@ export async function handleInputRequired(t: Engine, ev: HumanInputRequiredEvent
     ev.toolCallId,
     ev.kind,
     JSON.stringify(ev.prompt),
-    JSON.stringify(meta),
+    background ? null : JSON.stringify(meta),
     ev.expiresAt,
   );
-  if (!inserted.rowsWritten) return;
+  // A background call has no sleeping pi task. Leave the turn, its time meter and slot alone.
+  if (!inserted.rowsWritten || background) return;
 
   // MONEY: close the running segment (agent time stops while waiting on a human) in the same synchronous block as
   // the status flip: accrue, clear the marker and persist usage first, no await in between.
@@ -178,6 +181,7 @@ export async function executeRun(t: Engine, params: {
     outputSchemaRetries?: number | null;
     maxSteps?: number;
     spendLimitUsd: number | null;
+    runLimitsOverride?: RunLimitsConfig | null;
     keyScope?: string | null;
     hints?: StartRunHints;
     slotAcquired: boolean;
@@ -260,11 +264,18 @@ export async function executeRun(t: Engine, params: {
       }
     }
 
+    // Platform funding always needs fresh balances. Reuse that read for account defaults.
+    const prefetched = hints?.prefetchedBilling;
+    const platform = !isMockModel(cfg.model) && !isByok;
+    const billing = platform || prefetched?.runLimits === undefined ? await tenantStub.getProfile(cfg.id) : prefetched;
+    const runLimits = resolveRunLimits({ run: params.runLimitsOverride, agent: cfg.runLimits, tenant: billing?.runLimits });
+    spendLimitUsd ??= runLimits.maxCostUsd;
+
     if (!isMockModel(cfg.model) && isByok && !platformCreditReserve(t.host.env, cfg.tenantId)) {
       const balanceUsd =
         hints?.prefetchedBalanceUsd !== undefined
           ? hints.prefetchedBalanceUsd
-          : (await tenantStub.getProfile())?.balanceUsd;
+          : billing?.balanceUsd;
       try {
         await assertByokInfraFunds(t.host.env, cfg.tenantId, balanceUsd);
       } catch (err) {
@@ -275,10 +286,9 @@ export async function executeRun(t: Engine, params: {
       }
     }
 
-    if (!isMockModel(cfg.model) && !isByok) {
+    if (platform) {
       try {
         // Queued and scheduled runs can start after other usage has settled.
-        const billing = await tenantStub.getProfile();
         const available = assertPlatformFunds(billing, cfg.model, Boolean(platformCreditReserve(t.host.env, cfg.tenantId)));
         if (billing && Number.isFinite(available) && (billing.balanceUsd <= 0 || billing.monthlyCapUsd > 0)) {
           spendLimitUsd = Math.min(spendLimitUsd ?? available, available);
@@ -335,6 +345,7 @@ export async function executeRun(t: Engine, params: {
     const baselineEntryId = latestRootEntryId(t);
     const tracker: ActiveRunTracker = {
       runId,
+      otel: billing?.otel,
       billingModel: cfg.model,
       billingKeyScope: effectiveScope,
       startedAt: runRow?.started_at ?? Date.now(),
@@ -343,6 +354,8 @@ export async function executeRun(t: Engine, params: {
       outputSchema,
       outputSchemaRetries: params.outputSchemaRetries ?? null,
       spendLimitUsd,
+      runLimits: { ...runLimits, maxCostUsd: spendLimitUsd },
+      limitError: null,
       usage: isByok ? { ...emptyUsage(), byok: true } : emptyUsage(),
       delegatedCostUsd: 0,
       delegatedRunCosts: {},
@@ -381,7 +394,8 @@ export async function executeRun(t: Engine, params: {
     const started = t.host.ctx.storage.transactionSync(() => {
       const updated = t.host.ctx.storage.sql.exec(
         `UPDATE runs SET status = 'running', baseline_entry_id = ?1, usage_json = ?2, agent_seg_started_at = ?4,
-               billing_model = ?5, spend_limit_usd = ?6, billing_key_scope = ?7
+               billing_model = ?5, spend_limit_usd = ?6, billing_key_scope = ?7, run_limits_json = ?8,
+               pi_progress_json = coalesce(?9, pi_progress_json)
            WHERE id = ?3 AND status = 'queued'`,
         baselineEntryId,
         JSON.stringify(tracker.usage),
@@ -390,6 +404,9 @@ export async function executeRun(t: Engine, params: {
         tracker.billingModel,
         tracker.spendLimitUsd,
         tracker.billingKeyScope,
+        JSON.stringify(tracker.runLimits),
+        // Preserve call capture if the isolate disappears before the first response.
+        tracker.otel ? serializeStreamProgress(tracker) : null,
       );
       if (updated.rowsWritten === 0) return false;
       slotAcquired = false; // Ownership transferred to tracker
@@ -397,6 +414,10 @@ export async function executeRun(t: Engine, params: {
       t.host.setActiveRunId(runId);
       t.host.recordAndBroadcastEvent(runId, "run_started", {
         runId,
+        ...(hints?.queueReason ? {
+          queueReason: hints.queueReason,
+          ...(hints.queueWaitMs !== undefined ? { queueWaitMs: hints.queueWaitMs } : {}),
+        } : {}),
         prompt,
         ...(actor ? { actor } : {}),
       });
@@ -551,13 +572,13 @@ export async function supersedePendingInputRuns(t: Engine, actor?: string): Prom
   for (const paused of matching) {
     const pendingInputs = t.host.ctx.storage.sql
       .exec<{ id: string; tool_call_id: string; prompt_json: string | null }>(
-        `SELECT id, tool_call_id, prompt_json FROM inputs WHERE run_id = ?1 AND status = 'pending'`,
+        `SELECT id, tool_call_id, prompt_json FROM inputs WHERE run_id = ?1 AND status = 'pending' AND pending_turn_json IS NOT NULL`,
         paused.id,
       )
       .toArray();
     pendingByRun.set(paused.id, pendingInputs);
     t.host.ctx.storage.sql.exec(
-      `UPDATE inputs SET status = 'superseded', pending_turn_json = NULL WHERE run_id = ?1 AND status = 'pending'`,
+      `UPDATE inputs SET status = 'superseded', pending_turn_json = NULL WHERE run_id = ?1 AND status = 'pending' AND pending_turn_json IS NOT NULL`,
       paused.id,
     );
     await stopActiveTrackerForAbort(t, paused.id);
@@ -778,6 +799,11 @@ export async function abortRuns(t: Engine, body?: { keepQueued?: boolean; supers
   // `failWith`: the open runs end `failed` with that error (the stalled-run backstop), not `cancelled`.
   const endStatus = body?.failWith ? "failed" : "cancelled";
 
+  // A background client call can outlive the run that issued it. An interrupt cancels it too.
+  t.host.ctx.storage.sql.exec(
+    `UPDATE inputs SET status = ?1 WHERE status = 'pending' AND pending_turn_json IS NULL AND json_extract(prompt_json, '$.background') = 1`,
+    inputStatus,
+  );
   const activeOrPaused = t.host.ctx.storage.sql
     .exec<{ id: string }>(
       `SELECT id FROM runs WHERE status IN ('running', 'input_required')`,
@@ -817,6 +843,9 @@ export async function abortRuns(t: Engine, body?: { keepQueued?: boolean; supers
   } else {
     await t.harness.abort().catch(() => {});
   }
+
+  // MONEY: the abort listener registers before the stream reports usage. Drain both before closing the row.
+  while (t.activeBillingWork.size > 0) await Promise.all([...t.activeBillingWork]);
 
   const now = Date.now();
   const settledUnwatchedRunIds: string[] = [];

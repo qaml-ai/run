@@ -1,8 +1,13 @@
+import { parseOffsetCursor as parseMcpCursor } from "./lib/mcp-repos-bound.ts";
+import { apiError } from "./lib/error-codes.ts";
+import { OBSERVABILITY_MCP_DOC, OBSERVABILITY_MCP_INSTRUCTIONS, registerObservabilityTools } from "./hosted-mcp-observability.ts";
+import { ADMISSION_MCP_DOC, ADMISSION_MCP_INSTRUCTIONS, registerAdmissionTools } from "./hosted-mcp-admission.ts";
 import { tenantKeyAuth } from "./lib/scopes.ts";
 import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { ErrorCode, LATEST_PROTOCOL_VERSION, McpError, SUPPORTED_PROTOCOL_VERSIONS, type CallToolResult } from "@modelcontextprotocol/sdk/types.js";
-import { z } from "zod";
+import * as z from "zod";
+import { pickDefined } from "./lib/pick-defined.ts";
 import { getAgentStub } from "./agent/shared.ts";
 import { readAgentView } from "./agent/view.ts";
 import {
@@ -24,7 +29,8 @@ import { followWorkflowTask, registerWorkflowTools, WORKFLOW_MCP_INSTRUCTIONS, R
 import { EVALS_MCP_DOC, EVALS_MCP_INSTRUCTIONS, registerEvalTools } from "./hosted-mcp-evals.ts";
 import { registerMemoryTools } from "./hosted-mcp-memory.ts";
 import { registerReposSwarmsAgentTools } from "./hosted-mcp-repos.ts";
-import { registerMediaTools } from "./hosted-mcp-media.ts";
+import { normalizeRunLimitsConfig } from "./lib/run-limits.ts";
+import { registerMediaTools, runLimitFields } from "./hosted-mcp-media.ts";
 import { registerAdminTools } from "./hosted-mcp-admin.ts";
 import { collectSensitiveStrings, isSensitiveMcpTool, scrubSecretsFromText, SENSITIVE_MCP_META_KEY } from "./lib/sensitive-mcp.ts";
 import { errorGuidance } from "./lib/mcp-errors.ts";
@@ -98,14 +104,14 @@ const definitionIdParam = z.string().min(1).describe("Definition slug");
 const repoIdParam = z.string().min(1).describe("CamelFS repository ID");
 
 const paginationSchema = {
-  limit: z.number().int().min(1).max(200).optional().describe("Maximum items to return (default 50, max 200)"),
-  cursor: z.string().optional().describe("Pagination cursor from previous response"),
+  limit: z.number().int().min(1).max(200).optional().describe("Page size (default 50)"),
+  cursor: z.string().optional().describe("Previous nextCursor"),
 };
 
 const definitionLookupSchema = {
   idOrSlug: definitionIdParam.optional().describe("Definition slug"),
   slug: definitionIdParam.optional().describe("Alias for idOrSlug"),
-  definition: definitionIdParam.optional().describe("Alias for idOrSlug (v1 compatibility)"),
+  definition: definitionIdParam.optional().describe("Alias for idOrSlug"),
 };
 
 const repoRefSchema = {
@@ -113,24 +119,9 @@ const repoRefSchema = {
   at: z.string().optional().describe("Ref or commit (default repo defaultRef)"),
 };
 
-function pickDefined<T extends Record<string, unknown>>(obj: T): { [K in keyof T]?: Exclude<T[K], undefined> } {
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(obj)) if (v !== undefined) out[k] = v;
-  return out as { [K in keyof T]?: Exclude<T[K], undefined> };
-}
-
-function parseMcpCursor(cursor?: string): number {
-  if (cursor === undefined || cursor === null || cursor === "") return 0;
-  const trimmed = String(cursor).trim();
-  const parsed = /^\d+$/.test(trimmed) ? Number.parseInt(trimmed, 10) : NaN;
-  if (!Number.isSafeInteger(parsed) || parsed < 0) {
-    throw new ApiError(400, "invalid_cursor", `Invalid pagination cursor '${cursor}'`);
-  }
-  return parsed;
-}
-
 /** Hosted MCP docs; `{{BASE_URL}}` is the deployment's public origin (`withBaseUrl`). */
 const CAMELRUN_DOCS = {
+  admission: ADMISSION_MCP_DOC,
   index: `# CamelRun v2 Documentation Index
 
 Available topics (call read_docs with topic, or read MCP resource camelrun://docs/<topic>):
@@ -140,6 +131,8 @@ Available topics (call read_docs with topic, or read MCP resource camelrun://doc
 - schedules: Cron, interval, and one-shot agent schedules
 - camelfs: Versioned CamelFS repositories and file tools
 - skills: Tenant-scoped reusable markdown skills
+- observability: Tenant runs, usage and latency
+- admission: Limits and queue waits
 - evals: User-defined eval sets, A/B eval runs, and comparisons
 - auth: API keys, agent tokens, and RFC 9728 discovery metadata
 - decisions: Classify inputs in codemode, workflows or utilities_run
@@ -184,15 +177,18 @@ Most tools accept either an agent's key or its ID (agt_...).
   A run reply is at most 40 KB with taskId, status and cursor first; filesChanged lists at most 50 paths (caches such
   as node_modules and the pnpm store left out, filesChangedCount counts all sandbox writes including .git); a shortened field is named in truncated
   with where to read the rest.
+- To audit a run, add include: "responses" to either call. Pass nextResponseOffset as responseOffset for more.
 - For long work: send_message({ ..., wait: false }), then poll task_status with the returned taskId and cursor.
 - taskId format: run:<agentKey>:<runId>, swarm:<id> or workflow:<agentKey>:<id>. Progress notifications (_meta.progressToken) keep working while a call waits.
 
 ## Parallel work (fan_out) and task control
-- fan_out({ prompt: "... {{item}} ...", items, repo?, budgetUsd?, concurrency?, preset?|definition?, model?, outputSchema?,
+- fan_out({ prompt: "... {{item}} ...", items, repo?, branch?, collect?, collectTo?, budgetUsd?, concurrency?, preset?|definition?, model?, outputSchema?,
   notify?: { webhook }, requestId? }) runs one worker per item (at most 250; concurrency 10 and a $5 budget by
   default) and returns taskId swarm:<id>.
 - Pass repo ("repo_*", GitHub "owner/name", or { id?, github?, ref?, credential? }; requires repo:read) to mount each
   worker's own shallow fork at /workspace (no .git or credentials; edits return as branch, diffStat and bounded diff).
+  These forks reject collect. With a shared definition repoId and repo:write, collect copies paths/globs to the
+  default branch under collectTo or collected/<child>. task_result and task_item report collected paths.
   Push local folders first with \`camelrun repo push\`.
 - Presets: camelrun/shell (default: bash and files in its Linux sandbox plus web tools, for items that run commands; the
   VM boots only on a command), camelrun/research (web only, cheapest for lookups), camelrun/plain (no tools).
@@ -280,6 +276,7 @@ return rows.map(row => row.text);
 
 Inside map, use itemWf for steps after an await. With repo, agent uses the repository's coding agent.`,
 
+  observability: OBSERVABILITY_MCP_DOC,
   evals: EVALS_MCP_DOC,
 
   auth: `# Authentication & Discovery
@@ -296,6 +293,7 @@ Inside map, use itemWf for steps after an await. With repo, agent uses the repos
 type CamelRunDocTopic = keyof typeof CAMELRUN_DOCS;
 
 const CAMELRUN_DOC_META: Record<CamelRunDocTopic, { title: string; description: string }> = {
+  admission: { title: "Limits", description: "Inspect refusals and queue waits." },
   index: { title: "CamelRun v2 Documentation Index", description: "Topic index for CamelRun v2 docs and MCP resources." },
   overview: { title: "CamelRun v2 Overview & Quickstart", description: "Architecture, quickstart, $1 azure/gpt-6-luna starter credit, endpoints, and core concepts." },
   mcp: { title: "CamelRun v2 Hosted MCP", description: "Tenant and per-agent Hosted MCP endpoints, streaming, fan_out, and task control." },
@@ -305,6 +303,7 @@ const CAMELRUN_DOC_META: Record<CamelRunDocTopic, { title: string; description: 
   skills: { title: "Tenant Skills", description: "Tenant-scoped reusable markdown skills and attachment." },
   decisions: { title: "Decisions", description: "Classify inputs in codemode, workflows, hosted MCP and REST." },
   workflows: { title: "CamelRun Workflows", description: "Asynchronous durable cloud workflows (run_workflow)." },
+  observability: { title: "Run observability", description: "Query runs, users, goal conversions and customer events." },
   evals: { title: "Evals and Offline A/B Tests", description: "Versioned eval sets, A/B eval runs, and comparisons." },
   auth: { title: "Authentication & Discovery", description: "API keys, agent tokens, OAuth 2.1, and RFC 9728 metadata." },
 };
@@ -328,6 +327,7 @@ const DOC_ALIASES: Partial<Record<CamelRunDocTopic, string[]>> = {
     "voice-calls", "voice", "webhooks",
   ],
   camelfs: ["repos", "files", "computers"],
+  observability: ["otel", "users", "goals", "customer-events"],
   schedules: ["monitors", "triggers"],
   auth: ["vault", "github-apps", "models-and-keys", "proxied-credentials", "workload-authorization-grants"],
   workflows: ["camelrun-workflows/skill"],
@@ -571,6 +571,7 @@ async function authenticateMcpRequest(
       }
       if (agentIdOrKey !== undefined) {
         const prep = await getTenantStub(env, creds.tenantId).authorizeAndPrepareRun({
+          origin: "mcp",
           credKind: creds.kind,
           tokenHash: creds.tokenHash,
           agentIdFromToken: creds.kind === "agent" ? creds.agentId : undefined,
@@ -617,7 +618,7 @@ async function authenticateMcpRequest(
   }
 
   return {
-    ok: true, publicOrigin, auth, rawBearer, runCreds, agentId, trustedResponder, body, messages: parseJsonRpcMessages(body), credential, clientKind,
+    ok: true, publicOrigin, auth, rawBearer, runCreds: { ...runCreds, origin: "mcp" }, agentId, trustedResponder, body, messages: parseJsonRpcMessages(body), credential, clientKind,
   };
 }
 
@@ -1024,7 +1025,7 @@ async function readRunEventsWithin(stub: RpcStub<AgentDO>, runId: string, cursor
 export async function followAndSummarizeRun(
   stub: RpcStub<AgentDO>, agent: { id: string; key: string }, run: RunRecord, waitMs: number, extra: McpExtra,
   cursor?: number,
-  shape: { extend?: (run: RunRecord) => Record<string, unknown>; wrap?: (reply: Record<string, unknown>) => unknown } = {},
+  shape: { extend?: (run: RunRecord) => Record<string, unknown>; wrap?: (reply: Record<string, unknown>) => unknown; responseOffset?: number } = {},
 ): Promise<Record<string, unknown>> {
   let current = run;
   if (waitMs > 0) {
@@ -1041,9 +1042,11 @@ export async function followAndSummarizeRun(
     current = await stub.getRun(run.batchedInto);
   }
   const events = await readRunEventsWithin(stub, current.id, cursor);
-  if (isRunInFlight(current.status) && events.newEvents?.some((e) => TERMINAL_EVENT_TYPES.has(e.type))) {
-    // Settled between the run read and the event read: report the settled run, not "running".
-    current = await withTimeout(() => stub.getRun(current.id), DEADLINE_READ_GRACE_MS, "poll run: getRun").catch((err: unknown) => {
+  // Refresh if the run settled during the event read. After following a run or a batch, load its response page
+  // from the final run record so we don't aggregate usage on every poll.
+  if ((isRunInFlight(current.status) && events.newEvents?.some((e) => TERMINAL_EVENT_TYPES.has(e.type))) ||
+      (shape.responseOffset !== undefined && current !== run)) {
+    current = await withTimeout(() => stub.getRun(current.id, false, shape.responseOffset), DEADLINE_READ_GRACE_MS, "poll run: getRun").catch((err: unknown) => {
       if (err instanceof DeadlineError) return current;
       throw err;
     });
@@ -1053,7 +1056,7 @@ export async function followAndSummarizeRun(
     ...summarizeRun(agent, current),
     taskId: runTaskId(agent.key, current.id),
     ...pickDefined(events),
-    ...(isRunInFlight(current.status) ? stillRunningFields(agent.key, current.id, waitMs) : {}),
+    ...(isRunInFlight(current.status) ? stillRunningFields(agent.key, current.id, waitMs, current.status) : {}),
     ...shape.extend?.(current),
   }, MAX_RUN_REPLY_BYTES, shape.wrap);
 }
@@ -1077,9 +1080,14 @@ function summarizeRun(agent: { id: string; key: string }, run: RunRecord): Recor
     agentKey: agent.key,
     runId: run.id,
     status: run.status,
+    queuedAt: run.queuedAt,
+    queuePosition: run.status === "queued" ? run.queuePosition : undefined,
     text: run.text || undefined,
     output: run.output ?? undefined,
     usage: run.usage,
+    responses: run.responses,
+    totals: run.totals,
+    nextResponseOffset: run.nextResponseOffset,
     toolCalls: run.toolCalls?.length ? run.toolCalls : undefined,
     ...(run.filesChanged?.length ? boundFilesChanged(run.filesChanged) : {}),
     inputs: pendingInputs.length ? pendingInputs : undefined,
@@ -1248,7 +1256,7 @@ export function createTenantMcpServer(
     { name: "camelrun", title: "CamelRun", version: MCP_SERVER_VERSION },
     {
       capabilities: { resources: {}, prompts: {}, logging: {} },
-      instructions: withBaseUrl(`${HOSTED_MCP_INSTRUCTIONS}\n${CODING_MCP_INSTRUCTIONS}\n${SWARM_MCP_INSTRUCTIONS}\n${WORKFLOW_MCP_INSTRUCTIONS}\n${EVALS_MCP_INSTRUCTIONS}`, publicOrigin),
+      instructions: withBaseUrl(`${HOSTED_MCP_INSTRUCTIONS}\n${CODING_MCP_INSTRUCTIONS}\n${SWARM_MCP_INSTRUCTIONS}\n${WORKFLOW_MCP_INSTRUCTIONS}\n${EVALS_MCP_INSTRUCTIONS}\n${OBSERVABILITY_MCP_INSTRUCTIONS}\n${ADMISSION_MCP_INSTRUCTIONS}`, publicOrigin),
     },
   );
   registerMcpDocResources(server, publicOrigin, ALL_DOC_TOPICS);
@@ -1356,14 +1364,19 @@ export function createTenantMcpServer(
     });
   }
 
+  const responsePage = {
+    include: z.literal("responses").optional().describe("For a run, return per-model response tokens and costs plus whole-run totals."),
+    responseOffset: z.number().int().nonnegative().optional().describe("Pass nextResponseOffset for the next page of responses."),
+  };
+
   /** get_run and task_status: one run, optionally long-polled and resumed from an event cursor. */
   async function pollRun(
     { entry, stub }: AgentCtx,
     lookup: { id: string; byIdempotencyKey: boolean },
-    waitMs: number, cursor: number | undefined, extra: McpExtra,
+    waitMs: number, cursor: number | undefined, extra: McpExtra, responseOffset?: number,
   ) {
-    const run = await stub.getRun(lookup.id, lookup.byIdempotencyKey);
-    return followAndSummarizeRun(stub, entry, run, waitMs, extra, cursor);
+    const run = await stub.getRun(lookup.id, lookup.byIdempotencyKey, responseOffset);
+    return followAndSummarizeRun(stub, entry, run, waitMs, extra, cursor, { responseOffset });
   }
 
   function register<S extends z.ZodRawShape>(
@@ -1442,9 +1455,9 @@ export function createTenantMcpServer(
   if (auth.kind !== "oauth") register("get_billing", "Get billing summary",
     "Get a compact billing summary (credit balance, starter/infra credit, monthly cap, month spend, tier, rate limit, default model, active agent concurrency). Pass detail: true for 30-day daily usage rows and ledger entries, or limit/cursor to page ledger entries.",
     {
-      detail: z.boolean().optional().describe("Include 30-day daily usage rows and ledger entries (default false: compact summary only)"),
-      limit: z.number().int().min(1).max(MAX_BILLING_LIMIT).optional().describe("Ledger entries per page, 1-200 (omits daily usage unless detail: true)"),
-      cursor: z.string().min(1).optional().describe("nextCursor from the previous call, for the next page"),
+      detail: z.boolean().optional().describe("Add daily usage (30 days) and ledger to summary"),
+      limit: z.number().int().min(1).max(MAX_BILLING_LIMIT).optional().describe("Ledger page size. Daily usage requires detail"),
+      cursor: z.string().min(1).optional().describe("Previous nextCursor"),
     }, readAnn, ({ detail, limit, cursor }) => readBillingView(env, tenantId, { detail: detail === true, limit, cursor }),
     { scope: "billing:read", disallowOAuth: true, skipCap: true });
 
@@ -1454,14 +1467,14 @@ export function createTenantMcpServer(
     `List LLM models available to this account, ${MODELS_PAGE_DEFAULT} per page by default, with the account's defaultModel and the total that match. Each model is compact (id, optional aliases such as camelrun/deepseek-flash, provider, modelId, reasoning, contextWindow, cost in USD per million input/output tokens, available); OpenRouter models (\`openrouter/*\`) return cost: null with pricingNote ("At cost via OpenRouter") and pricingUrl ("https://openrouter.ai/models"). Pass detail: true for maxTokens, input types, cache and tiered prices. The same model can be listed under several providers (e.g. azure/, openai/, openrouter/openai/): filter with provider or query. You rarely need this: omit model in upsert_agent or fan_out to use the account default (fan_out with a definition uses the definition's model; delegate_task defaults to its preset's model (or azure/gpt-6-luna on starter-credit-only accounts)). Note: on platform keys, new accounts' $1 starter credit covers only starterCreditModel from whoami (azure/gpt-6-luna); other models need added balance or BYOK (on your own provider key, starter credit covers agent time and VM for any model).`,
     {
       available: z.boolean().optional()
-        .describe("Only models available to this account (default true); false adds the rest, each with its unavailableReason"),
-      provider: z.string().min(1).optional().describe("Filter by provider, e.g. azure, openai, gemini, openrouter"),
-      query: z.string().min(1).optional().describe("Case-insensitive text the model id or alias must contain, e.g. 'luna' or 'gpt-6'"),
-      reasoning: z.boolean().optional().describe("Only models with (true) or without (false) reasoning support"),
+        .describe("Default true. False includes unavailable models with unavailableReason"),
+      provider: z.string().min(1).optional().describe("Provider filter"),
+      query: z.string().min(1).optional().describe("ID or alias substring (case-insensitive)"),
+      reasoning: z.boolean().optional().describe("Filter by reasoning support"),
       limit: z.number().int().min(1).max(MODELS_PAGE_MAX).optional().describe(`Models per page, 1-${MODELS_PAGE_MAX} (default ${MODELS_PAGE_DEFAULT})`),
-      cursor: z.string().min(1).optional().describe("nextCursor from the previous call, for the next page"),
-      detail: z.boolean().optional().describe("Full model objects instead of the compact view (default false)"),
-      keyScope: z.string().min(1).optional().describe("Optional BYOK key scope"),
+      cursor: z.string().min(1).optional().describe("Previous nextCursor"),
+      detail: z.boolean().optional().describe("Full models (default compact)"),
+      keyScope: z.string().min(1).optional().describe("BYOK key scope"),
     }, readAnn, ({ available, keyScope, ...page }) =>
       listV2ModelsPage(env, tenantId, { ...page, availableOnly: available !== false, keyScope: keyScope ?? null }),
     { scope: ["models:read", "agent:read", "mcp"], skipCap: true });
@@ -1469,7 +1482,7 @@ export function createTenantMcpServer(
   register("read_docs", "Read CamelRun docs",
     "Read concise CamelRun v2 API and Hosted MCP documentation. Omit topic for the documentation index.",
     {
-      topic: z.string().optional().describe("Topic name: overview, quickstart, mcp, agents, codemode, decisions, workflows, schedules, camelfs, skills, evals, auth (default: index)"),
+      topic: z.string().optional().describe("Topic name: overview, quickstart, mcp, agents, codemode, decisions, workflows, schedules, camelfs, skills, evals, observability, auth (default: index)"),
       path: z.string().optional().describe("Alias for topic (v1 compatibility, e.g. 'llms.txt' or 'guides/definitions.md')"),
     }, readAnn, async ({ topic, path }) => {
       const raw = (topic ?? path ?? "index").trim().toLowerCase();
@@ -1513,8 +1526,8 @@ export function createTenantMcpServer(
   register("list_skills", "List tenant skills",
     "List reusable tenant-scoped markdown skills, optionally filtered by slug prefix or tag.",
     {
-      prefix: z.string().optional().describe("Optional slug prefix filter (e.g. 'team/')"),
-      tag: z.string().optional().describe("Optional tag filter"),
+      prefix: z.string().optional().describe("Slug prefix filter (e.g. 'team/')"),
+      tag: z.string().optional(),
     }, readAnn, async ({ prefix, tag }) => ({
       skills: await skillStore.listSkills(tenantId, { prefix: prefix?.trim() || undefined, tag: tag?.trim() || undefined }),
     }), { scope: "skills:read" });
@@ -1533,10 +1546,10 @@ export function createTenantMcpServer(
     {
       slug: z.string().min(1).max(128).describe("Skill slug (lowercase segments separated by '/', '-', '_')"),
       markdown: z.string().min(1).describe("Skill markdown content (optional YAML frontmatter)"),
-      name: z.string().optional().describe("Optional display name"),
-      description: z.string().optional().describe("Optional short description"),
-      tags: z.array(z.string()).optional().describe("Optional discovery tags"),
-      files: z.record(z.string(), z.string()).optional().describe("Optional relative reference files map"),
+      name: z.string().optional(),
+      description: z.string().optional(),
+      tags: z.array(z.string()).optional().describe("Discovery tags"),
+      files: z.record(z.string(), z.string()).optional().describe("Relative reference files map"),
     }, { ...addAnn, idempotentHint: true }, ({ slug, markdown, name, description, tags, files }) =>
       skillStore.upsertSkill(tenantId, slug.trim(), { markdown, ...pickDefined({ name, description, tags, files }) }),
     { scope: "skills:write" });
@@ -1554,7 +1567,7 @@ export function createTenantMcpServer(
     "List agents associated with a given definition slug (paginated, bounded).",
     {
       definitionId: definitionIdParam.optional().describe("Definition slug to filter agents by"),
-      definition: definitionIdParam.optional().describe("Alias for definitionId (v1 compatibility)"),
+      definition: definitionIdParam.optional().describe("Alias for definitionId"),
       ...paginationSchema,
       order: listAgentsOrderField,
     }, readAnn, async ({ definitionId, definition, limit, cursor, order }) => {
@@ -1568,7 +1581,7 @@ export function createTenantMcpServer(
     {
       ...paginationSchema,
       order: listAgentsOrderField,
-      prefix: z.string().optional().describe("Filter agents whose key starts with this prefix, ignoring case, or whose id does"),
+      prefix: z.string().optional().describe("Key or ID prefix (case-insensitive)"),
       definitionId: z.string().optional().describe("Filter agents by definition slug"),
     }, readAnn, (args) => listMcpAgentsPage(tenantStub, args, parseMcpCursor), { scope: "agent:read", skipCap: true });
 
@@ -1591,7 +1604,7 @@ export function createTenantMcpServer(
       key: z.string().regex(/^[A-Za-z0-9_-]{1,80}$/).describe("Unique agent key (1–80 letters, digits, underscores, or hyphens)"),
       definition: z.string().min(1).optional().describe("Definition slug to copy settings from"),
       model: z.string().min(1).optional().describe("Model ID from list_models (omit for the account default)"),
-      name: z.string().optional().describe("Legacy display name; v2 uses the key to identify the agent"),
+      name: z.string().optional().describe("Legacy name. Identity uses key"),
       systemPrompt: z.string().optional().describe("Instructions for an agent without a definition"),
       systemPromptAppend: z.string().optional().describe("Extra instructions for an agent without a definition"),
       builtins: z.array(z.string()).optional().describe("Built-in tools for an agent without a definition"),
@@ -1615,11 +1628,12 @@ export function createTenantMcpServer(
 
   register("start_agent", "Start an agent",
     `Create or update a keyed agent (omit model for account default, azure/gpt-6-luna unless overridden; $1 starter credit covers only azure/gpt-6-luna) and send its first prompt. Waits at most waitSeconds (default ${DEFAULT_WAIT_SECONDS}, max ${MAX_WAIT_SECONDS}); running returns taskId/cursor for task_status.`,
-    startAgentFields, { ...destructiveAnn, openWorldHint: true }, async ({ key, message, wait, waitSeconds, ...config }, extra) => {
+    startAgentFields, { ...destructiveAnn, openWorldHint: true }, async ({ key, message, actor, wait, waitSeconds, ...config }, extra) => {
       // Creating needs agent:admin (checked by register) and the first message agent:run; OAuth sessions hold both.
       if (auth.kind !== "oauth") assertTenantScope(auth, "agent:run");
+      if (actor !== undefined && runCreds.kind !== "tenant") throw apiError("forbidden", "A tenant credential is required to set the run actor");
       const agent = await upsertAgent({ key, ...config });
-      const run = await startPreparedRun(env, ctx, runCreds, agent.id, { prompt: message, wait: false });
+      const run = await startPreparedRun(env, ctx, runCreds, agent.id, { prompt: message, wait: false, ...(actor !== undefined ? { actor } : {}) });
       const waitMs = resolveWaitMs({ wait, waitSeconds }, DEFAULT_WAIT_SECONDS);
       const wrap = (r: Record<string, unknown>) => ({ agent, run: r });
       return wrap(await followAndSummarizeRun(getAgentStub(env, agent.id), { id: agent.id, key: agent.key }, run, waitMs, extra, undefined, { wrap }));
@@ -1635,8 +1649,8 @@ export function createTenantMcpServer(
     "Fork an existing agent into a new agent with a copy of its configuration, conversation history (optionally up to atSeq), and optionally its CamelFS repository.",
     {
       newKey: z.string().min(1).max(80).optional().describe("Durable key for the forked agent"),
-      key: z.string().min(1).max(80).optional().describe("Alias for newKey (v1 compatibility)"),
-      name: z.string().min(1).max(80).optional().describe("Optional fallback key name if newKey/key is omitted"),
+      key: z.string().min(1).max(80).optional().describe("Alias for newKey"),
+      name: z.string().min(1).max(80).optional().describe("Fallback for newKey/key"),
       atSeq: z.number().int().min(0).optional().describe("Copy messages up to this sequence number (default latest)"),
       forkRepo: z.boolean().optional().describe("Also fork the attached CamelFS repository (default true)"),
     }, addAnn, async ({ newKey, key, name, atSeq, forkRepo }, { stub }) => {
@@ -1649,7 +1663,7 @@ export function createTenantMcpServer(
   registerAgent("delete_agent", "Delete agent",
     'Permanently delete an agent, stopping any active run and purging its history. Confirm before deleting. The deletion finishes in the background: the result\'s status is "deleting" until then, and statusUrl reports it.',
     {
-      keepRepo: z.boolean().optional().describe("Keep the repository provisioned for this agent instead of deleting it (default false)"),
+      keepRepo: z.boolean().optional().describe("Keep provisioned repo (default false)"),
     }, destructiveAnn, async ({ keepRepo }, { entry }) => ({
       ...(await startAgentDeletion(env, { tenantId, agentId: entry.id, keepRepo })),
       id: entry.id, key: entry.key,
@@ -1663,12 +1677,12 @@ export function createTenantMcpServer(
   registerAgent("run_agent", "Send one prompt to an existing agent",
     "Send one user prompt to an existing agent and return its reply or run ID. This does not create, configure, or schedule an agent. The run uses account credits and the agent can use its configured tools, subject to its existing approvals. If the result is still running, use get_run to read it.",
     {
-      message: z.string().min(1).describe("Prompt to send"),
-      requestId: z.string().min(1).max(120).optional().describe("Reuse this ID to retry the same prompt without starting a duplicate run"),
+      message: z.string().min(1),
+      requestId: z.string().min(1).max(120).optional().describe("Reuse to retry the same run"),
       wait: runWaitField,
       steer: z.boolean().optional().describe("If true, deliver the prompt to the active run; otherwise queue it"),
-      from: z.string().optional().describe("Legacy sender field; v2 uses the authenticated account identity"),
-      allowDisconnected: z.boolean().optional().describe("Legacy v1 option; v2 does not support bypassing tool availability"),
+      from: z.string().optional().describe("Legacy. Sender is authenticated account"),
+      allowDisconnected: z.boolean().optional().describe("Legacy. Cannot bypass tool availability"),
     }, { ...addAnn, openWorldHint: true }, async ({ message, requestId, wait, steer, allowDisconnected }, { entry, stub }, extra) => {
       if (allowDisconnected) throw new ApiError(400, "invalid_request", "V2 does not support allowDisconnected; reconnect the agent's tools instead.");
       const run = await startPreparedRun(env, ctx, runCreds, entry.id, {
@@ -1681,26 +1695,29 @@ export function createTenantMcpServer(
   registerAgent("send_message", "Send message to agent",
     `Send one user prompt to an existing agent. Does not create, configure, or schedule an agent. A run uses account credits and can use the agent's configured tools, subject to its existing approvals. Returns reply text, structured output, usage, filesChanged, and pending inputs if status is input_required. Waits at most waitSeconds (default ${DEFAULT_WAIT_SECONDS}, max ${MAX_WAIT_SECONDS}); a turn still going then returns status running with taskId and cursor (not an error): keep polling task_status or get_run with that cursor until it settles. For long work pass wait: false and poll.`,
     {
-      message: z.string().min(1).describe("Message / prompt to send to the agent"),
+      actor: startAgentFields.actor,
+      message: z.string().min(1),
       requestId: z.string().min(1).max(120).optional()
-        .describe("Optional idempotency key; retrying with the same requestId returns the same run"),
+        .describe("Reuse to retry the same run"),
       whileRunning: z.enum(["queue", "steer"]).optional()
         .describe("Queue behind or steer an active run (default queue)"),
       wait: z.boolean().optional().describe(`Wait for the turn to settle (default true, at most ${MAX_WAIT_SECONDS} s)`),
       waitSeconds: waitSecondsSchema.optional(),
       maxSteps: z.number().int().min(1).optional(),
-      spendLimitUsd: z.number().min(0).optional(),
+      ...runLimitFields,
       outputSchema: z.record(z.string(), z.unknown()).optional(),
     }, { ...addAnn, openWorldHint: true },
-    async ({ message, requestId, whileRunning, wait, waitSeconds, maxSteps, spendLimitUsd, outputSchema }, { entry, stub }, extra) => {
+    async ({ message, actor, requestId, whileRunning, wait, waitSeconds, runLimits, ...options }, { entry, stub }, extra) => {
+      if (actor !== undefined && runCreds.kind !== "tenant") throw apiError("forbidden", "A tenant credential is required to set the run actor");
       const run = await startPreparedRun(env, ctx, runCreds, entry.id, {
-        prompt: message, idempotencyKey: requestId, whileRunning, wait: false, maxSteps, spendLimitUsd, outputSchema,
+        prompt: message, ...(actor !== undefined ? { actor } : {}), idempotencyKey: requestId, whileRunning, wait: false, ...options,
+        runLimits: normalizeRunLimitsConfig(runLimits, { allowZeroCost: true }),
       });
       return followAndSummarizeRun(stub, entry, run, resolveWaitMs({ wait, waitSeconds }, DEFAULT_WAIT_SECONDS), extra);
     }, "agent:run");
 
   registerAgent("get_run", "Get agent run",
-    `Fetch a run's status, reply text, structured output, usage, pending inputs, or error. To follow a run in progress (after send_message with wait: false, or a status running result), long-poll: pass waitSeconds (max ${MAX_WAIT_SECONDS}) and the cursor from the last result; each call returns newEvents since the cursor (type, seq, tool name or short text) and the next cursor, and returns status running at the deadline. Repeat until status is completed, failed, cancelled or input_required. The reply is at most 40 KB (taskId, status and cursor first; filesChanged at most 50 paths, caches left out; a shortened field is named in truncated).`,
+    `Fetch a run's status, reply text, structured output, usage, pending inputs, or error. Add include: "responses" for model usage and cost reconciliation. To follow a run in progress (after send_message with wait: false, or a status running result), long-poll: pass waitSeconds (max ${MAX_WAIT_SECONDS}) and the cursor from the last result; each call returns newEvents since the cursor (type, seq, tool name or short text) and the next cursor, and returns status running at the deadline. Repeat until status is completed, failed, cancelled or input_required. The reply is at most 40 KB (taskId, status and cursor first; filesChanged at most 50 paths, caches left out; a shortened field is named in truncated).`,
     {
       runId: z.string().min(1).optional().describe("Run ID (run_...)"),
       requestId: z.string().min(1).optional().describe("Idempotency key / requestId (alternative to runId)"),
@@ -1709,25 +1726,27 @@ export function createTenantMcpServer(
       wait: z.union([z.boolean(), z.number().min(0).max(300)]).optional().describe(`Wait for the run to settle, or pass legacy seconds capped at ${MAX_WAIT_SECONDS}`),
       waitSeconds: waitSecondsSchema.optional(),
       cursor: eventCursorSchema.optional(),
-    }, readAnn, async ({ runId, requestId, byIdempotencyKey, wait, waitSeconds, cursor }, agentCtx, extra) => {
+      ...responsePage,
+    }, readAnn, async ({ runId, requestId, byIdempotencyKey, wait, waitSeconds, cursor, include, responseOffset = 0 }, agentCtx, extra) => {
       const lookupId = (runId ?? requestId)?.trim();
       if (!lookupId) throw new ApiError(400, "invalid_request", "Provide `runId` or `requestId`");
       return pollRun(agentCtx, { id: lookupId, byIdempotencyKey: Boolean(byIdempotencyKey || (!runId && requestId)) },
-        resolveWaitMs({ wait: typeof wait === "boolean" ? wait : undefined, waitSeconds: waitSeconds ?? (typeof wait === "number" ? legacyWaitSeconds(wait) : undefined) }, 0), cursor, extra);
+        resolveWaitMs({ wait: typeof wait === "boolean" ? wait : undefined, waitSeconds: waitSeconds ?? (typeof wait === "number" ? legacyWaitSeconds(wait) : undefined) }, 0), cursor, extra, include ? responseOffset : undefined);
     }, "agent:read");
 
   register("task_status", "Task status",
-    `Status of a task by its taskId: run:<agentKey>:<runId> (send_message, start_agent, get_run, delegate_task), swarm:<id> (fan_out) or workflow:<agentKey>:<id> (run_workflow). Long-polls up to waitSeconds (default ${TASK_STATUS_DEFAULT_WAIT_SECONDS}, max ${MAX_WAIT_SECONDS}). A run returns status, the reply when settled, newEvents since cursor and the next cursor. filesChangedCount counts distinct sandbox paths written, including .git. Use task_artifacts filesCount for the Git diff. A swarm returns state, progress { done, total, completed, failed, costUsd }, newItems (index, status, short summary, cost) settled since cursor and the next cursor. Status running is normal: call again with the returned cursor until the task is completed, failed, cancelled, input_required, stopped or idle. A reply is at most 40 KB, taskId, status and cursor first; a shortened field is named in truncated.`,
+    `Status of a task by its taskId: run:<agentKey>:<runId> (send_message, start_agent, get_run, delegate_task), swarm:<id> (fan_out) or workflow:<agentKey>:<id> (run_workflow). Long-polls up to waitSeconds (default ${TASK_STATUS_DEFAULT_WAIT_SECONDS}, max ${MAX_WAIT_SECONDS}). A run returns status, the reply when settled, newEvents since cursor and the next cursor. For runs, add include: "responses" for model usage and cost reconciliation. filesChangedCount counts distinct sandbox paths written, including .git. Use task_artifacts filesCount for the Git diff. A swarm returns state, progress { done, total, completed, failed, costUsd }, newItems (index, status, short summary, cost) settled since cursor and the next cursor. Status running is normal: call again with the returned cursor until the task is completed, failed, cancelled, input_required, stopped or idle. A reply is at most 40 KB, taskId, status and cursor first; a shortened field is named in truncated.`,
     {
       taskId: z.string().min(1).max(300).describe("Task handle: run:<agentKey>:<runId>, swarm:<id> or workflow:<agentKey>:<id>"),
       waitSeconds: waitSecondsSchema.optional(),
       cursor: eventCursorSchema.optional(),
-    }, readAnn, async ({ taskId, waitSeconds, cursor }, extra) => {
+      ...responsePage,
+    }, readAnn, async ({ taskId, waitSeconds, cursor, include, responseOffset = 0 }, extra) => {
       const handle = parseTaskId(taskId);
       switch (handle.kind) {
         case "run":
           return withAgent(handle.agentKey, (agentCtx) => pollRun(agentCtx, { id: handle.runId, byIdempotencyKey: false },
-            resolveWaitMs({ waitSeconds }, TASK_STATUS_DEFAULT_WAIT_SECONDS), cursor, extra));
+            resolveWaitMs({ waitSeconds }, TASK_STATUS_DEFAULT_WAIT_SECONDS), cursor, extra, include ? responseOffset : undefined));
         case "swarm":
           return followSwarmTask(env, tenantId, handle.swarmId,
             resolveWaitMs({ waitSeconds }, TASK_STATUS_DEFAULT_WAIT_SECONDS), cursor, extra);
@@ -1753,7 +1772,10 @@ export function createTenantMcpServer(
   });
   registerMediaTools({ env, ctx, auth, publicOrigin, register: register as never });
 
+  registerAdmissionTools({ env, auth, register: register as never });
+
   // ---- Evals and A/B tests (hosted-mcp-evals.ts) ----
+  registerObservabilityTools({ env, auth, publicOrigin, register: register as never });
   registerEvalTools({ env, auth, register: register as never });
 
   // ---- CamelFS repos, swarm list/delete, and agent maintenance (hosted-mcp-repos.ts) ----
@@ -1768,7 +1790,7 @@ export function createTenantMcpServer(
       limit: z.number().int().min(1).max(500).optional().describe("Maximum messages to return (default 50)"),
       after: z.number().int().min(0).optional().describe("Return messages after this sequence number"),
       before: z.union([z.literal("latest"), z.number().int().min(1)]).optional()
-        .describe("Return messages before this sequence number, or 'latest' for the most recent page (cannot be combined with after)"),
+        .describe("Before sequence or 'latest'. Excludes after"),
     }, readAnn, async ({ limit, after, before }, { entry, stub }) => {
       if (before !== undefined && after !== undefined) {
         throw new ApiError(400, "invalid_request", "Use either after or before, where before is a positive sequence or latest");
@@ -1889,13 +1911,13 @@ export function createTenantMcpServer(
   registerAgent("add_schedule", "Add agent schedule",
     "Create or upsert a scheduled wake-up on an agent using cron (5-field, UTC by default or in timeZone), intervalSeconds, or one-shot runAt.",
     {
-      id: z.string().min(1).max(80).optional().describe("Optional schedule ID to upsert"),
+      id: z.string().min(1).max(80).optional().describe("Schedule ID to upsert"),
       name: z.string().min(1).max(80).optional().describe("Alias for id"),
       prompt: z.string().min(1).optional().describe("Prompt / message to send when the schedule fires"),
-      text: z.string().min(1).optional().describe("Alias for prompt (v1 compatibility)"),
+      text: z.string().min(1).optional().describe("Alias for prompt"),
       cron: z.string().min(1).optional().describe("5-field cron expression, e.g. '0 9 * * 1-5' (UTC unless timeZone is set)"),
       cronExpr: z.string().min(1).optional().describe("Alias for cron"),
-      intervalSeconds: z.number().int().min(1).optional().describe("Repeat interval in seconds"),
+      intervalSeconds: z.number().int().min(1).optional(),
       everySeconds: z.number().int().min(1).optional().describe("Alias for intervalSeconds"),
       runAt: z.union([z.string(), z.number()]).optional().describe("One-shot ISO-8601 timestamp or Unix ms"),
       timeZone: z.string().optional().describe("IANA timezone for cron, e.g. America/Chicago (default UTC)"),
@@ -1935,7 +1957,7 @@ export function createTenantMcpServer(
 
   register("list_repos", "List repositories",
     "List the account's versioned CamelFS repositories with pagination and optional prefix filtering.",
-    { ...paginationSchema, prefix: z.string().optional().describe("Filter repositories whose repoId or name starts with this prefix") },
+    { ...paginationSchema, prefix: z.string().optional().describe("Repo ID or name prefix") },
     readAnn, ({ limit, cursor, prefix }) =>
       paginateTenantList(limit, cursor, "repos", (pageLimit, offsetCursor) =>
         tenantStub.listRepos({ limit: pageLimit, cursor: offsetCursor, prefix: prefix?.trim() || undefined }),
@@ -1945,9 +1967,9 @@ export function createTenantMcpServer(
   register("list_files", "List repository files", "List files and directories in a CamelFS repository.",
     {
       ...repoRefSchema,
-      path: z.string().optional().describe("Optional directory path prefix"),
+      path: z.string().optional().describe("Directory path prefix"),
       recursive: z.boolean().optional().describe("List recursively (default true)"),
-      glob: z.string().optional().describe("Optional glob filter"),
+      glob: z.string().optional(),
     }, readAnn, ({ repoId, path, at, recursive, glob }) =>
       withRepo(repoId, (repo) => cfs.ls(repo.lineage, { at: at || repo.defaultRef, path: path || "", recursive: recursive !== false, glob })),
     { scope: "repo:read" });
@@ -1965,8 +1987,8 @@ export function createTenantMcpServer(
       content: z.string().optional().describe("UTF-8 text file content"),
       base64: z.string().optional().describe("Base64-encoded binary content (alternative to content)"),
       ref: z.string().optional().describe("Target branch ref (default repo defaultRef)"),
-      message: z.string().optional().describe("Commit message"),
-      expectedCommit: z.string().optional().describe("Optional optimistic concurrency commit hash"),
+      message: z.string().optional(),
+      expectedCommit: z.string().optional().describe("Optimistic concurrency commit hash"),
     }, addAnn, ({ repoId, path, content, base64, ref, message, expectedCommit }) => {
       if (content === undefined && base64 === undefined) throw new ApiError(400, "invalid_request", "Provide either `content` or `base64`");
       return withRepo(repoId, async (repo) => {
@@ -1981,8 +2003,8 @@ export function createTenantMcpServer(
   register("grep_files", "Search repository files", "Search for a pattern across files in a CamelFS repository.",
     {
       ...repoRefSchema,
-      pattern: z.string().min(1).describe("Search pattern"),
-      pathPrefix: z.string().optional().describe("Optional path prefix to restrict search"),
+      pattern: z.string().min(1),
+      pathPrefix: z.string().optional().describe("Path prefix to restrict search"),
       maxMatches: z.number().int().min(1).max(500).optional(),
     }, readAnn, ({ repoId, pattern, pathPrefix, at, maxMatches }) =>
       withRepo(repoId, (repo) => cfs.grep(repo.lineage, { at: at || repo.defaultRef, pattern, pathPrefix, maxMatches })),
@@ -2075,9 +2097,9 @@ export async function servePerAgentMcp(
         "It keeps one conversation with everyone who messages it, so it remembers what was said before. A reply can take minutes.",
       ].join("\n\n"),
       inputSchema: {
-        text: z.string().min(1).describe("Your message"),
+        text: z.string().min(1),
         requestId: z.string().regex(/^[A-Za-z0-9_-]{1,80}$/).optional()
-          .describe("Sending again with the same requestId is the same message: it is not sent twice, and the call returns its reply"),
+          .describe("Reuse for the same reply without resending"),
       },
       annotations: {
         title: agentName ? `Message ${agentName}` : "Message the agent",

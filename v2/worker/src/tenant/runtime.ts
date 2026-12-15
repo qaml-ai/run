@@ -1,5 +1,6 @@
 // TenantDO schema (ensureSql) and alarm jobs.
 // Moved verbatim from the TenantDO class: each function takes the instance as `t` (see ./context.ts).
+import { ensureGoalsSchema, ensureUsersSchema } from "./obs-schema.ts";
 import type { Tenant } from "./context.ts";
 import { AUTO_TOP_UP_JOB } from "../auto-top-up.ts";
 import * as cmaWebhooks from "../compat/anthropic/webhook-store.ts";
@@ -11,12 +12,14 @@ import { replayTeamSync, TEAM_SYNC_JOB } from "./team-members.ts";
 import { END_SESSIONS_JOB, retryAccountSessionsEnd, type SessionRotation } from "./account-sessions.ts";
 import { abuseAlarm } from "./abuse.ts";
 import { readProfileOrNull } from "./accounts.ts";
+import { ensureOtelSchema } from "./otel-outbox.ts";
 import { drainTenantWebhookOutbox } from "./cma-webhooks.ts";
 import { adoptLegacyAutomationSchedules, fireCompatTimers } from "./compat.ts";
 import { resolvePendingCosts } from "./ledger.ts";
 import { ensureOpsAggregates } from "./ops.ts";
 import { ensureAdmissionQueueSchema, runAdmissionQueueAlarm } from "./admission-queue.ts";
-import { FREEBUFF_CONVERSION_JOB, TENANT_ABUSE_JOB, TENANT_ADMISSION_QUEUE_JOB, TENANT_ALARM_JOBS, TENANT_COMPAT_TIMERS_JOB, TENANT_PENDING_COSTS_JOB, TENANT_REPO_DELETIONS_JOB, TENANT_REPO_TOKENS_SWEEP_JOB, TENANT_WEBHOOK_OUTBOX_JOB, type TenantAlarmJobId } from "./shared.ts";
+import { drainObsOutbox, ensureObsOutboxSchema } from "./obs-outbox.ts";
+import { FREEBUFF_CONVERSION_JOB, TENANT_ABUSE_JOB, TENANT_ADMISSION_QUEUE_JOB, TENANT_OBS_OUTBOX_JOB, TENANT_OTEL_JOB, TENANT_ALARM_JOBS, TENANT_COMPAT_TIMERS_JOB, TENANT_PENDING_COSTS_JOB, TENANT_REPO_DELETIONS_JOB, TENANT_REPO_TOKENS_SWEEP_JOB, TENANT_WEBHOOK_OUTBOX_JOB, type TenantAlarmJobId } from "./shared.ts";
 import { drainPendingRepoLineageDeletions } from "./repos.ts";
 import { isTenantBindingPending } from "../lib/transfer-window.ts";
 
@@ -50,6 +53,22 @@ export function ensureMemberMirror(sql: SqlStorage): void {
   sql.exec(`CREATE TABLE IF NOT EXISTS team_members (
     account_id TEXT PRIMARY KEY, role TEXT NOT NULL, rev INTEGER NOT NULL,
     key_id TEXT, key_sealed TEXT, updated_at INTEGER NOT NULL)`);
+}
+
+// The console directory also records ops reads. It has its own schema (including team_members).
+export function ensureOpsAudit(sql: SqlStorage): void {
+  sql.exec(`
+      CREATE TABLE IF NOT EXISTS ops_audit (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        at INTEGER NOT NULL,
+        actor TEXT NOT NULL,
+        action TEXT NOT NULL,
+        field TEXT NOT NULL,
+        old_value TEXT,
+        new_value TEXT,
+        reason TEXT
+      );
+    `);
 }
 
 export function ensureSql(t: Tenant): void {
@@ -304,6 +323,7 @@ export function ensureSql(t: Tenant): void {
     ["consecutive_failures", "INTEGER NOT NULL DEFAULT 0"],
   ]);
   cmaWebhooks.ensureCmaWebhookSchema(sql);
+  ensureOtelSchema(sql);
   // `headerSealState` of each stored config (V2-L16): the key ids that sealed its MCP and webhook header values,
   // "plain" while any is plain, "" none. NULL: written by code from before sealing, not yet checked.
   ensureColumns(sql, "definitions", [["headers_sealed_by", "TEXT"]]);
@@ -338,6 +358,30 @@ export function ensureSql(t: Tenant): void {
       lineage TEXT PRIMARY KEY, repo_id TEXT NOT NULL, agent_id TEXT NOT NULL, created_at INTEGER NOT NULL
     )`);
   ensureColumns(sql, "repo_lineage_deletions", [["swarm_id", "TEXT"]]);
+  sql.exec(`CREATE TABLE IF NOT EXISTS runs_index (
+    run_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, agent_key TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL, started_at INTEGER NOT NULL, ended_at INTEGER, duration_ms INTEGER,
+    model TEXT NOT NULL DEFAULT '', definition_slug TEXT NOT NULL DEFAULT '', config_hash TEXT NOT NULL DEFAULT '',
+    billing_mode TEXT NOT NULL DEFAULT '', error_code TEXT, provider_error TEXT, error_layer TEXT NOT NULL DEFAULT '', error_category TEXT NOT NULL DEFAULT '', cost_usd REAL NOT NULL DEFAULT 0,
+    input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_read_tokens INTEGER NOT NULL DEFAULT 0, cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+    vm_ms INTEGER NOT NULL DEFAULT 0, agent_ms INTEGER NOT NULL DEFAULT 0, first_token_ms INTEGER, first_tool_ms INTEGER,
+    tool_call_count INTEGER NOT NULL DEFAULT 0, tool_error_count INTEGER NOT NULL DEFAULT 0,
+    failed_tools_json TEXT NOT NULL DEFAULT '[]',
+    files_changed_count INTEGER NOT NULL DEFAULT 0, last_seq INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL
+  ) WITHOUT ROWID`);
+  ensureColumns(sql, "runs_index", [
+    ["failed_tools_json", "TEXT NOT NULL DEFAULT '[]'"],
+    ["error_layer", "TEXT NOT NULL DEFAULT ''"],
+    ["error_category", "TEXT NOT NULL DEFAULT ''"],
+    ["actor", "TEXT NOT NULL DEFAULT ''"], ["user_id", "TEXT NOT NULL DEFAULT ''"],
+    ["goal_hits_json", "TEXT NOT NULL DEFAULT '[]'"],
+  ]);
+  sql.exec("CREATE INDEX IF NOT EXISTS idx_runs_index_started ON runs_index (started_at DESC, run_id DESC)");
+  ensureUsersSchema(sql);
+  ensureGoalsSchema(sql);
+  sql.exec("CREATE INDEX IF NOT EXISTS idx_runs_index_actor ON runs_index(actor, started_at DESC, run_id DESC) WHERE actor != ''");
+  sql.exec("CREATE INDEX IF NOT EXISTS idx_runs_index_user ON runs_index(user_id, started_at DESC, run_id DESC) WHERE user_id != ''");
   ensureColumns(sql, "agents_index", [
     ["model_revision", "INTEGER NOT NULL DEFAULT 0"],
     ["key_scope", "TEXT"],
@@ -405,17 +449,8 @@ export function ensureSql(t: Tenant): void {
   ensureColumns(sql, "compat_timers", [["retry_at", "INTEGER"]]);
   ensureColumns(sql, "credit_ledger", [["cost_source", "TEXT"]]);
   adoptLegacyAutomationSchedules(t);
+  ensureOpsAudit(sql);
   sql.exec(`
-      CREATE TABLE IF NOT EXISTS ops_audit (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        at INTEGER NOT NULL,
-        actor TEXT NOT NULL,
-        action TEXT NOT NULL,
-        field TEXT NOT NULL,
-        old_value TEXT,
-        new_value TEXT,
-        reason TEXT
-      );
       CREATE TABLE IF NOT EXISTS funding_alerts (
         key TEXT PRIMARY KEY,
         last_at INTEGER NOT NULL
@@ -431,7 +466,19 @@ export function ensureSql(t: Tenant): void {
       CREATE INDEX IF NOT EXISTS idx_tenant_webhook_deliveries_due ON tenant_webhook_deliveries(next_attempt_at);
     `);
   ensureOpsAggregates(t);
+  sql.exec(`CREATE TABLE IF NOT EXISTS admission_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, kind TEXT NOT NULL,
+    error_code TEXT, agent_id TEXT, run_id TEXT, limit_value INTEGER, observed_value INTEGER,
+    wait_ms INTEGER, origin TEXT NOT NULL DEFAULT 'api', detail TEXT,
+    entry_kind TEXT, queue_position INTEGER, retry_after_ms INTEGER, actor TEXT
+  );
+  CREATE INDEX IF NOT EXISTS idx_admission_events_at ON admission_events (at DESC, id DESC);
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_admission_expired_run ON admission_events(run_id) WHERE kind = 'queue_expired';`);
+  ensureColumns(sql, "admission_events", [
+    ["entry_kind", "TEXT"], ["queue_position", "INTEGER"], ["retry_after_ms", "INTEGER"], ["actor", "TEXT"],
+  ]);
   ensureAdmissionQueueSchema(sql);
+  ensureObsOutboxSchema(sql);
   t.schemaReady = true;
   if (t.runningJobs.size === 0 && typeof t.ctx.storage.getAlarm === "function") {
     t.ctx.waitUntil(t.alarmJobs.start().catch((error: unknown) => {
@@ -529,8 +576,10 @@ export async function runAlarmJob(t: Tenant, job:AlarmJob): Promise<AlarmJobOutc
     else if (id === AUTO_TOP_UP_JOB) next = await t.autoTopUp.run();
     else if(id===TENANT_PENDING_COSTS_JOB) next=await resolvePendingCosts(t);
     else if(id===TENANT_COMPAT_TIMERS_JOB) next=await fireCompatTimers(t);
+    else if(id===TENANT_OTEL_JOB) next=(await import("./otel.ts")).startTraceDrain(t);
     else if(id===TENANT_WEBHOOK_OUTBOX_JOB) next=await drainTenantWebhookOutbox(t);
     else if(id===TENANT_ADMISSION_QUEUE_JOB) next=await runAdmissionQueueAlarm(t);
+    else if(id===TENANT_OBS_OUTBOX_JOB) next=await drainObsOutbox(t);
     else if(id===TENANT_REPO_TOKENS_SWEEP_JOB) next=neverInitialized(t)||!readProfileOrNull(t)?null:(await import("./repo-tokens.ts")).sweepExpiredRepoTokens(t);
     else if(id===TENANT_REPO_DELETIONS_JOB) next=neverInitialized(t)||!readProfileOrNull(t)?null:await drainPendingRepoLineageDeletions(t);
     else {

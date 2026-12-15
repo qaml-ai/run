@@ -508,6 +508,19 @@ describe("bounded run replies (task_status, get_run, REST run reads)", () => {
     assert.equal(boundRunReply({ status: "failed", error: small }).error, small, "a small error is kept as it was");
   });
 
+  it("a shortened response page resumes at the first omitted response and keeps whole-run totals", () => {
+    const responses = Array.from({ length: 50 }, (_, i) => ({ index: 50 + i, model: "m".repeat(190) }));
+    const totals = { inputTokens: 100, reconciles: true };
+    const reply = boundRunReply({ responses, totals, nextResponseOffset: 100, cursor: 10 }, 2_000);
+    const kept = reply.responses as typeof responses;
+    assert.ok(kept.length > 0 && kept.length < responses.length);
+    assert.deepEqual(kept, responses.slice(0, kept.length));
+    assert.equal(reply.nextResponseOffset, responses[kept.length].index);
+    assert.equal(reply.cursor, 10);
+    assert.deepEqual(reply.totals, totals);
+    assert.ok(bytes(sent(reply)) <= 2_000);
+  });
+
   it("a single oversized event is cut to its seq and type", () => {
     const reply = boundRunReply({ taskId: "run:a:r", status: "running", cursor: 9, newEvents: [{ seq: 9, type: "text", text: "x".repeat(5_000) }] }, 1_000);
     assert.deepEqual(reply.newEvents, [{ seq: 9, type: "text" }]);

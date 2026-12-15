@@ -1,3 +1,4 @@
+import type { RunLimitsConfig } from "./lib/run-limits.ts";
 import type { DurableObject } from "cloudflare:workers";
 import type { AgentChange } from "@earendil-works/pi-durable";
 import type { OutputGrade } from "./pi/output-grader.ts";
@@ -23,6 +24,8 @@ import type { BrowserConfig } from "./browser.ts";
 import type { SearchConfig } from "./pi/web/search.ts";
 import type { NetworkPolicy } from "./lib/network-policy.ts";
 import type { WebToolsPolicy } from "./lib/web-tool-policy.ts";
+import type { RunResponseUsage, RunResponseTotals } from "../../sdk/src/types.ts";
+export type { RunResponseUsage, RunResponseTotals };
 
 export type RpcStub<T extends DurableObject<Env>> = DurableObjectStub<undefined> & {
   [K in Exclude<keyof T, keyof DurableObject<Env>>]: T[K];
@@ -84,8 +87,16 @@ export interface Env {
   ANALYTICS?: AnalyticsEngineDataset;
   /** Basin Pipelines stream for the long-term copy of every ANALYTICS point (`analytics.ts`, docs/ANALYTICS_LONG_TERM.md). */
   ANALYTICS_PIPELINE?: import("cloudflare:pipelines").Pipeline<import("./analytics.ts").CamelRunAnalyticsRecord>;
+  /** Basin Pipelines stream for per-call model & tool analytics (`camelrun.calls`). */
+  ANALYTICS_CALLS_PIPELINE?: import("cloudflare:pipelines").Pipeline<import("./observability/records.ts").CallAnalyticsRecord>;
+  /** Basin Pipelines stream for normalized error analytics (`camelrun.errors`). */
+  ANALYTICS_ERRORS_PIPELINE?: import("cloudflare:pipelines").Pipeline<import("./observability/records.ts").ErrorAnalyticsRecord>;
   /** "true": send each ANALYTICS point to ANALYTICS_PIPELINE as well. Off by default and when unbound. */
   ANALYTICS_PIPELINE_ENABLED?: string;
+  /** Basin SQL warehouse / account-bucket endpoint overrides for analytics queries. */
+  BASIN_SQL_ENDPOINT?: string;
+  BASIN_SQL_WAREHOUSE?: string;
+  BASIN_SQL_AUTH_TOKEN?: string;
   /** The ops rollup's D1 database (`ops-rollup.ts`, schema in worker/migrations/ops). */
   OPS_DB?: D1Database;
   /** The Workflow `ops-rollup` (`OpsRollupWorkflow`), started by the 15-minute cron. */
@@ -368,6 +379,8 @@ export interface CustomToolSpec {
    * `{ is_error: true, error }` makes `error` the result text, `{ is_error: true, content }` keeps its content.
    */
   client?: boolean;
+  /** A client result arrives in a follow-up turn. The model may continue while the client works. */
+  background?: boolean;
   /**
    * Owner-asserted mutating marker for `wf.tool`: marks this tool as non-idempotent so a mid-call
    * Durable Object restart fails closed with `workflow_step_interrupted` rather than re-running it.
@@ -555,6 +568,9 @@ export interface DelegateConfig {
 export type AgentEngine = "pi";
 
 export interface AgentConfig {
+  /** Projected by getState. */
+  configHash?: string;
+  runLimits?: RunLimitsConfig | null;
   id: string;
   tenantId: string;
   key: string;
@@ -670,6 +686,7 @@ export interface AgentConfig {
 }
 
 export interface AgentUpsertInput {
+  runLimits?: RunLimitsConfig | null;
   engine?: AgentEngine;
   /**
    * Native proxied credentials (`/v2/credentials`): `[{ credential, env?, git? }]`, merged over the definition's by
@@ -739,7 +756,7 @@ export interface AgentUpsertInput {
   prompt?: string;
   idempotencyKey?: string;
   whileRunning?: "queue" | "steer";
-  /** Over the tenant's busy-agents limit: `"reject"` (default, 429) or `"queue"` (202, FIFO per tenant). */
+  /** Queue by default at the tenant rate or concurrency limit. Use `"reject"` for an immediate 429. */
   admission?: RunAdmissionMode;
   wait?: boolean;
   outputSchema?: Record<string, unknown> | null;
@@ -755,6 +772,12 @@ export interface AgentUpsertInput {
 }
 
 export type RunAdmissionMode = "reject" | "queue";
+
+export function parseAdmissionMode(raw: unknown): RunAdmissionMode {
+  if (raw === undefined || raw === "queue") return "queue";
+  if (raw === "reject") return "reject";
+  throw new ApiError(400, "invalid_request", '`admission` must be "reject" or "queue"');
+}
 
 export type RunStatus =
   | "queued"
@@ -814,13 +837,13 @@ export interface RunUsage {
   byok?: boolean;
   /**
    * Responses whose provider refused reasoning off and were retried once at "low" (same model and provider). The
-   * refused request carried no usage, so each counts once in the tokens and cost above.
+   * usual unmetered refusal adds no tokens or cost. A metered refusal counts alongside the retry.
    */
   reasoningRetries?: number;
   /**
-   * Speed (`speed.ts`): ms from the run's start to the first tool call it started (`firstToolMs`) and to the first
-   * model output of any kind, text, thinking or a tool call (`firstTokenMs`). Seen through pi's live progress, so
-   * within its 250 ms partial interval. Absent: the run never got there (or ran before 2026-12-04).
+   * Milliseconds from run start to Pi starting the first top-level model tool task (`firstToolMs`) and to the
+   * first text, thinking or tool call on the root generation stream (`firstTokenMs`). Absent if never reached.
+   * Before V2-L42 these could measure progress replay at settlement.
    */
   firstToolMs?: number;
   firstTokenMs?: number;
@@ -862,6 +885,8 @@ export interface RunErrorShape {
 }
 
 export interface RunRecord {
+  configHash?: string;
+  runLimits?: RunLimitsConfig | null;
   id: string;
   agentId: string;
   actor?: string;
@@ -889,6 +914,9 @@ export interface RunRecord {
   commitPending?: boolean;
   skippedFiles?: Array<{ path: string; size: number; limit?: number }>;
   usage: RunUsage;
+  responses?: RunResponseUsage[] | null;
+  totals?: RunResponseTotals | null;
+  nextResponseOffset?: number;
   error: RunErrorShape | null;
 }
 
@@ -911,7 +939,8 @@ export interface RunOutcomeView {
   evaluations: OutcomeEvaluation[];
 }
 
-export interface StartRunInput {
+export interface StartRunInput extends RunLimitsConfig {
+  runLimits?: RunLimitsConfig | null;
   prompt: string;
   /**
    * Grade the agent's answers against a rubric and send it back to revise until satisfied or out of iterations
@@ -928,14 +957,14 @@ export interface StartRunInput {
   files?: RunFile[];
   idempotencyKey?: string;
   whileRunning?: "queue" | "steer";
-  /** Over the tenant's busy-agents limit: `"reject"` (default, 429) or `"queue"` (202, FIFO per tenant). */
+  /** Queue by default at the tenant rate or concurrency limit. Use `"reject"` for an immediate 429. */
   admission?: RunAdmissionMode;
   wait?: boolean;
   outputSchema?: Record<string, unknown> | null;
   /** Corrective retries when the answer does not match `outputSchema` (default 0 = never retry, opt-in up to 5). */
   outputSchemaRetries?: number | null;
   maxSteps?: number;
-  spendLimitUsd?: number;
+  spendLimitUsd?: number | null;
   supersedeInputs?: boolean;
   /** Short-lived browser tokens for this run, each for one exact origin (`browser-session/credentials.ts`); never logged. */
   browserCredentials?: unknown;
@@ -979,7 +1008,7 @@ export function normalizeWebProviders(raw: unknown): WebProviders | null {
   return v;
 }
 
-export type AccountSettingsPatch = { webProviders?: WebProviders | null; defaultModel?: string | null; setup?: SetupState | null };
+export type AccountSettingsPatch = { runLimits?: RunLimitsConfig | null; webProviders?: WebProviders | null; defaultModel?: string | null; setup?: SetupState | null };
 
 export function accountSettingsPatch(body: unknown): AccountSettingsPatch {
   if (!body || typeof body !== "object" || Array.isArray(body)) {
@@ -1005,6 +1034,11 @@ export function accountSettingsPatch(body: unknown): AccountSettingsPatch {
 }
 
 export interface StartRunHints {
+  /** Claim this client input atomically with its result turn. Only set by the agent itself. */
+  backgroundInputId?: string;
+  /** Deferred rollout compatibility. New AgentDOs always wait for queued runs when wait is true. */
+  waitForQueued?: boolean;
+  origin?: import("./admission-events.ts").AdmissionOrigin;
   /** Concrete account default at admission. Older TenantDOs omit it. */
   defaultModel?: string;
   runId?: string;
@@ -1015,13 +1049,13 @@ export interface StartRunHints {
    */
   prefetchedProvider?: { model: string; keyScope?: string | null; credentials: ProviderCredentials | null };
   prefetchedBalanceUsd?: number;
-  prefetchedBilling?: import("./starter-credit.ts").PlatformBilling;
+  prefetchedBilling?: import("./starter-credit.ts").PlatformBilling & { runLimits?: RunLimitsConfig | null; otel?: boolean };
   /** `runId` was admitted by `TenantDO.authorizeAndPrepareRun` (abuse controls); the agent does not admit it again. */
   runAdmitted?: boolean;
   /** Busy agent count reported by `TenantDO.acquireSlot` at run admission (used by `"auto"` VM prewarm burst gating). */
   activeBusyAgents?: number;
-  /** Internal: when `admission: "queue"` and `wait: true`, await settlement instead of returning `queued` (used by `wf.agent`). */
-  waitForQueued?: boolean;
+  queueReason?: "concurrency" | "rate_limit";
+  queueWaitMs?: number;
 }
 
 export type ChatRole = "system" | "user" | "assistant" | "tool";

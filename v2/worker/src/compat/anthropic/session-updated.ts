@@ -7,6 +7,7 @@ import type { Json, LoggedEvent } from "./mapping.ts";
 
 /** The session fields an update can change, as the session object shows them. */
 export interface SessionUpdateFields {
+  async_tools: unknown;
   title: unknown;
   metadata: unknown;
   budget: unknown;
@@ -39,6 +40,10 @@ function same(a: unknown, b: unknown): boolean {
 export function sessionUpdatedEvent(id: string, at: string, before: SessionUpdateFields, after: SessionUpdateFields): LoggedEvent | null {
   const ev: LoggedEvent = { id, processed_at: at, type: "session.updated" };
   let changed = false;
+  if (!same(before.async_tools, after.async_tools)) {
+    changed = true;
+    ev.async_tools = after.async_tools as Json;
+  }
   if (!same(before.title, after.title)) {
     changed = true;
     ev.title = (after.title as string | null | undefined) ?? null;

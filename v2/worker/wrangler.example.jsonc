@@ -70,7 +70,7 @@
   },
   "send_email": [{ "name": "EMAIL", "allowed_sender_addresses": ["no-reply@mail.example.com"] }],
   "images": { "binding": "IMAGES" },
-  // /v2/version reports this Worker version's id and its deploy tag (the commit; .github/workflows/deploy.yml sets it).
+  // /v2/version uses the version id, upload time and tag here. A full commit tag backs up the build stamp.
   "version_metadata": { "binding": "CF_VERSION_METADATA" },
   "browser": { "binding": "BROWSER" },
   "ai": { "binding": "AI" },

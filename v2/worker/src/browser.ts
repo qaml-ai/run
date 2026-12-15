@@ -1,5 +1,5 @@
 import { Buffer } from "node:buffer";
-import { z } from "zod";
+import * as z from "zod";
 import { browserRunQuickAction, type QuickActionName } from "./bindings/browser.ts";
 import { BROWSER_TENANT_SESSION_LIMIT_DEFAULT } from "./lib/browser-defaults.ts";
 import { cdpQuickAction, type CdpEndpoint, type CdpSocketOpener } from "./lib/cdp.ts";
@@ -70,6 +70,17 @@ export function assertSafeBrowserUrl(rawUrl: unknown): URL {
     allowHttp: true,
     allowTestLoopback: false,
     label: "Browser URL",
+    createError: (message) => new BrowserBlockedUrlError(message),
+  });
+}
+
+export function assertSafeFetchUrl(rawUrl: unknown): URL {
+  return assertSafePublicUrl(rawUrl, {
+    maxLength: BROWSER_LIMITS.maxUrlLength,
+    allowHttp: true,
+    allowTestLoopback: false,
+    label: "Fetch URL",
+    includeValue: true,
     createError: (message) => new BrowserBlockedUrlError(message),
   });
 }

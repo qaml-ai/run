@@ -1,10 +1,12 @@
+import { resolveRunLimits } from "../lib/run-limits.ts";
 // PiAgentEngine active run trackers: rehydration, progress, the run watch, settlement tracking and run finish.
 // Moved verbatim from the PiAgentEngine class: each function takes the instance as `t` (see ./engine-context.ts).
 import type { Engine } from "./engine-context.ts";
 import { requestsDefaultModel } from "../starter-credit.ts";
 import type { AssistantMessage, ToolCall } from "@earendil-works/pi-ai";
-import { AssistantEntry, CompactionEntry, LiveDoc, ROOT_CONVERSATION_ID, ToolResultEntry, type EntryId, type EntryRecord, type LiveState } from "@earendil-works/pi-durable";
+import { AssistantEntry, CompactionEntry, LiveDoc, ROOT_CONVERSATION_ID, ToolResultEntry, ToolTask, type Harness, type EntryId, type EntryRecord, type LiveState } from "@earendil-works/pi-durable";
 import { recordCamelRunAnalytics } from "../analytics.ts";
+import { drainAgentObsRecords, finalizeRunObsRecords, OBS_FLUSH_FN, OBS_FLUSH_JOB } from "../observability/call-capture.ts";
 import { logSettlementFailure } from "../settlement.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
 import { extractApiError, type RunErrorShape, type RunUsage, type ToolCallSummary } from "../types.ts";
@@ -14,7 +16,7 @@ import {
   redactSensitiveToolArgs,
 } from "../lib/sensitive-mcp.ts";
 import { extractAssistantText, maxOutputTokensError } from "./length-guard.ts";
-import { isRunawayOutputError, runawayOutputError } from "./runaway-guard.ts";
+import { classifyStreamGuardError } from "./runaway-guard.ts";
 import { buildOutputGrade, normalizeOutputSchemaRetries, countCorrections, parseStructuredAnswer, type OutputGrade } from "./output-grader.ts";
 import { readRunOutcome } from "./run-outcome.ts";
 import { ackRunReport, peekRunReport } from "./run-report-outbox.ts";
@@ -25,16 +27,21 @@ import { accrueAgentTime, generationSpendUsd, refreshGenerationSpend } from "./m
 import { concreteModelId } from "../model-ids.ts";
 import { modelErrorFromProvider, scrubProviderError } from "./provider-errors.ts";
 import { type ActiveRunRow, type ActiveRunTracker, BG, type RunProgressEvent } from "./engine-shared.ts";
-import { hasModelOutput, markRunSpeed } from "./run-speed.ts";
+import { markRunSpeed } from "./run-speed.ts";
 import { flushSettlement } from "./engine-billing.ts";
 import { recordEntryMeta } from "./engine-history.ts";
+import { captureTool } from "../otel-encoder.ts";
 import { runVerification } from "./engine-verify.ts";
 
 interface PiRunProgress {
+  otel?: boolean;
+  runLimits?: ActiveRunTracker["runLimits"];
+  limitError?: ActiveRunTracker["limitError"];
   lastEntryId: number;
   lastMessageEntryId: number | null;
   generationTaskId: number | null;
   generationAttempt: number;
+  discardedResponses?: number;
   generationTextStart: number;
   attemptTextStart: number;
   partialTextLen: number;
@@ -205,7 +212,7 @@ async function pauseTrackerForPendingInputIfParked(
 ): Promise<boolean> {
   if (tracker.settled || tracker.pausedForInput || t.harness.isActive()) return false;
   const rows = t.host.ctx.storage.sql
-    .exec<{ id: string }>(`SELECT id FROM inputs WHERE run_id = ?1 AND status = 'pending'`, tracker.runId)
+    .exec<{ id: string }>(`SELECT id FROM inputs WHERE run_id = ?1 AND status = 'pending' AND pending_turn_json IS NOT NULL`, tracker.runId)
     .toArray();
   if (!rows.some((r) => !t.answeringInputs.has(r.id))) return false;
 
@@ -283,6 +290,7 @@ export function rehydrateTracker(t: Engine, row: ActiveRunRow): ActiveRunTracker
   }
   return {
     runId: row.id,
+    otel: progress?.otel,
     billingKeyScope: row.billing_key_scope,
     billingModel: concreteModelId(row.billing_model ?? t.host.getConfig().model, t.host.env),
     needsLegacyDefault: requestsDefaultModel(row.billing_model ?? t.host.getConfig().model),
@@ -311,6 +319,7 @@ export function rehydrateTracker(t: Engine, row: ActiveRunRow): ActiveRunTracker
     lastEntryId: progress?.lastEntryId ?? row.baseline_entry_id,
     lastMessageEntryId: progress?.lastMessageEntryId ?? null,
     generationTaskId: progress?.generationTaskId ?? null,
+    discardedResponses: progress?.discardedResponses,
     generationAttempt: progress?.generationAttempt ?? -1,
     generationTextStart: progress?.generationTextStart ?? 0,
     attemptTextStart: progress?.attemptTextStart ?? 0,
@@ -322,6 +331,8 @@ export function rehydrateTracker(t: Engine, row: ActiveRunRow): ActiveRunTracker
     settling: false,
     settled: false,
     pausedForInput: !isRunning,
+    runLimits: progress?.runLimits ?? resolveRunLimits({ run: existingRec.runLimits ?? { maxCostUsd: row.spend_limit_usd } }),
+    limitError: progress?.limitError ?? null,
     spendLimitError: null,
     aborted: false,
     recovered: true,
@@ -360,15 +371,19 @@ export async function waitForActiveSettlement(t: Engine): Promise<void> {
   }
 }
 
-function serializeStreamProgress(tracker: ActiveRunTracker): string | null {
+export function serializeStreamProgress(tracker: ActiveRunTracker): string | null {
   if (tracker.lastEntryId === null) return null;
   const hasDelegatedRunCosts = Object.keys(tracker.delegatedRunCosts).length > 0;
   const hasReservedDelegatedCosts = Object.keys(tracker.reservedDelegatedCosts).length > 0;
   return JSON.stringify({
+    otel: tracker.otel,
+    runLimits: tracker.runLimits,
+    limitError: tracker.limitError ?? tracker.spendLimitError,
     lastEntryId: tracker.lastEntryId,
     lastMessageEntryId: tracker.lastMessageEntryId,
     generationTaskId: tracker.generationTaskId,
     generationAttempt: tracker.generationAttempt,
+    discardedResponses: tracker.discardedResponses,
     generationTextStart: tracker.generationTextStart,
     attemptTextStart: tracker.attemptTextStart,
     partialTextLen: tracker.partialTextLen,
@@ -448,24 +463,64 @@ export function persistTrackerProgress(t: Engine, tracker: ActiveRunTracker): vo
   );
 }
 
+/** A placed root input belongs to the generation in progress. A late steer can start a different run
+ * while the old tracker is still settling. Pi JSON-encodes indexed strings, including request IDs. */
+export function firstOutputCallback(t: Engine): (() => void) | undefined {
+  const tracker = t.activeTracker;
+  if (!tracker || tracker.usage.firstTokenMs !== undefined) return;
+  const sql = t.host.ctx.storage.sql;
+  if (!sql.exec(`SELECT 1 FROM pi_submissions WHERE conversation_id = ? AND request_id = ? AND status = 'placed'`,
+    ROOT_CONVERSATION_ID, JSON.stringify(tracker.runId)).toArray().length) return;
+  return () => {
+    if (t.activeTracker === tracker && !tracker.settled) markRunSpeed(sql, tracker, "firstTokenMs");
+  };
+}
+
+/** Read the first tool task's original start on dispatch and on reopen (a crash can split the
+ * Pi commit and our usage write). Pi mints task and entry IDs in one sequence. Restrict the scan
+ * to tasks after this prompt. Only a placed submission can still issue calls without an answer. */
+export function observeToolStarts(t: Engine, pi: Harness): void {
+  const sql = t.host.ctx.storage.sql;
+  const recordStart = (tracker: ActiveRunTracker) => {
+    const { start } = sql.exec<{ start: number | null }>(
+      `SELECT min(json_extract(t.record, '$.startedAt')) AS start
+         FROM pi_submissions s CROSS JOIN pi_tasks t
+        WHERE s.conversation_id = ? AND s.request_id = ?
+          AND t.conversation_id = s.conversation_id AND t.kind = ? AND t.abort_requested = 0
+          AND t.id > json_extract(s.record, '$.entry')
+          AND json_extract(t.record, '$.input.kind') = 'model'
+          AND json_extract(t.record, '$.input.assistant') > json_extract(s.record, '$.entry')
+          AND (s.status = 'placed' OR json_extract(t.record, '$.input.assistant') <= json_extract(s.record, '$.answer'))`,
+      ROOT_CONVERSATION_ID, JSON.stringify(tracker.runId), JSON.stringify(ToolTask.definition.name),
+    ).one();
+    if (start !== null) markRunSpeed(sql, tracker, "firstToolMs", start);
+  };
+  if (t.activeTracker && t.activeTracker.usage.firstToolMs === undefined) recordStart(t.activeTracker);
+  pi.observeCommits({
+    advance({ changes }) {
+      const tracker = t.activeTracker;
+      if (!tracker || tracker.settled || tracker.usage.firstToolMs !== undefined) return;
+      if (changes.some(c => c.type === "task" && c.value.kind === ToolTask.definition.name &&
+        c.value.state.status === "running" && !c.value.abortRequested)) recordStart(tracker);
+    },
+    end() {},
+  });
+}
+
 function persistStreamProgress(t: Engine, tracker: ActiveRunTracker, events: RunProgressEvent[]): boolean {
   const text = events.find((event) => event.type === "text_delta")?.data.delta ?? "";
   const toolsChanged = events.some((event) => event.type === "tool_call_end");
-  const speedUnsaved = tracker.speedUnsaved === true;
   const updated = t.host.ctx.storage.sql.exec(
     `UPDATE runs
        SET pi_progress_json = ?1,
            text = CASE WHEN ?2 = '' THEN text ELSE text || ?2 END,
-           tool_calls_json = COALESCE(?3, tool_calls_json),
-           usage_json = COALESCE(?5, usage_json)
+           tool_calls_json = COALESCE(?3, tool_calls_json)
        WHERE id = ?4 AND status IN ('running', 'input_required')`,
     serializeStreamProgress(tracker),
     text,
     toolsChanged ? JSON.stringify(tracker.toolCalls) : null,
     tracker.runId,
-    speedUnsaved ? JSON.stringify(tracker.usage) : null,
   );
-  if (updated.rowsWritten > 0 && speedUnsaved) tracker.speedUnsaved = false;
   return updated.rowsWritten > 0;
 }
 
@@ -534,8 +589,8 @@ function isBeforeFollowingRun(tracker: ActiveRunTracker, entry: EntryRecord): bo
 
 export function addToolStart(t: Engine, tracker: ActiveRunTracker, events: RunProgressEvent[], data: { callId: string; name: string; parentCallId?: string; args?: unknown }): void {
   if (tracker.openToolCalls.has(data.callId) || tracker.seenToolEnds.has(data.callId)) return;
-  markRunSpeed(tracker, "firstToolMs");
   tracker.openToolCalls.add(data.callId);
+  if (tracker.otel) captureTool(t.host.ctx.storage.sql, tracker.runId, data);
   const sensitive = isSensitiveMcpTool(data.name);
   const safeData = sensitive && data.args !== undefined
     ? { ...data, args: redactSensitiveToolArgs(data.args) }
@@ -554,6 +609,7 @@ export function addToolEnd(t: Engine, tracker: ActiveRunTracker, events: RunProg
   if (tracker.seenToolEnds.has(data.callId)) return;
   tracker.seenToolEnds.add(data.callId);
   tracker.openToolCalls.delete(data.callId);
+  if (tracker.otel) captureTool(t.host.ctx.storage.sql, tracker.runId, data);
   tracker.toolCalls.push({ id: data.callId, name: data.name, ok: data.ok });
   const sensitive = isSensitiveMcpTool(data.name);
   const safeData = sensitive && data.error !== undefined
@@ -628,7 +684,6 @@ function processCommittedEntry(t: Engine, tracker: ActiveRunTracker, entry: Entr
     tracker.lastMessageEntryId = entryNum;
     const msg = entry.model?.[0];
     if (msg?.role === "assistant") {
-      if (hasModelOutput(msg)) markRunSpeed(tracker, "firstTokenMs");
       const taskId = Number(entry.byTaskId ?? entry.id);
       if (taskId !== tracker.generationTaskId) startGenerationAttempt(tracker, taskId, -1);
       appendGenerationText(tracker, extractAssistantText(msg), events, true);
@@ -698,6 +753,32 @@ export async function syncRunEntriesFromPi(t: Engine, tracker: ActiveRunTracker,
   } while (cursor && !tracker.settled);
 }
 
+// A looping attempt can be replaced even after clients saw its prefix. Keep the same
+// cursor as the Pi watch for reconnects, but never make this partial a transcript entry.
+export function streamPartial(t: Engine, taskId: number, message: AssistantMessage | null): void {
+  const tracker = t.activeTracker;
+  if (!tracker || tracker.settled) return;
+  if (!message) {
+    if (tracker.generationTaskId === taskId) {
+      tracker.accumulatedText = tracker.accumulatedText.slice(0, tracker.attemptTextStart);
+      tracker.partialTextLen = 0;
+    }
+    return;
+  }
+  if (!tracker.watchHandle || tracker.aborted || tracker.settling) return;
+  const events: RunProgressEvent[] = [];
+  appendPartial(t, tracker, taskId, message.timestamp, message, events);
+  if (events.length && persistStreamProgress(t, tracker, events)) {
+    broadcastRunProgress(t, tracker, events);
+  }
+}
+
+function appendPartial(t: Engine, tracker: ActiveRunTracker, taskId: number, attempt: number, message: AssistantMessage, events: RunProgressEvent[]) {
+  startGenerationAttempt(tracker, taskId, attempt);
+  signalThinking(t, tracker, taskId, tracker.generationAttempt, message);
+  appendGenerationText(tracker, extractAssistantText(message), events, false);
+}
+
 function processLiveProgress(t: Engine, tracker: ActiveRunTracker, live: LiveState | undefined): void {
   if (tracker.submissionId === null || !live?.run?.inputs.includes(tracker.submissionId)) return;
   const events: RunProgressEvent[] = [];
@@ -705,10 +786,7 @@ function processLiveProgress(t: Engine, tracker: ActiveRunTracker, live: LiveSta
   if (live.generation?.message) {
     const taskId = Number(live.run.taskId);
     const { attempt, message } = live.generation;
-    startGenerationAttempt(tracker, taskId, attempt);
-    if (hasModelOutput(message as unknown as AssistantMessage)) markRunSpeed(tracker, "firstTokenMs");
-    signalThinking(t, tracker, taskId, attempt, message as unknown as AssistantMessage);
-    appendGenerationText(tracker, extractAssistantText(message as unknown as AssistantMessage), events, false);
+    appendPartial(t, tracker, taskId, attempt, message as unknown as AssistantMessage, events);
   }
 
   for (const slot of live.tools ?? []) {
@@ -732,7 +810,7 @@ function processLiveProgress(t: Engine, tracker: ActiveRunTracker, live: LiveSta
 
   // Pi can publish live documents before persisting them. Claim only new output from
   // this generation attempt so its next publication can resume without re-emitting it.
-  if ((events.length > 0 || tracker.speedUnsaved) && persistStreamProgress(t, tracker, events)) {
+  if (events.length > 0 && persistStreamProgress(t, tracker, events)) {
     broadcastRunProgress(t, tracker, events);
   }
 }
@@ -818,7 +896,7 @@ function countRunModelResponses(t: Engine, tracker: ActiveRunTracker): number | 
          )`,
     ROOT_CONVERSATION_ID, tracker.baselineEntryId, until,
   ).one();
-  return Number(row.responses);
+  return Number(row.responses) + (tracker.discardedResponses ?? 0);
 }
 
 export function trackSubmissionSettlement(t: Engine, tracker: ActiveRunTracker, attachWatch = false): Promise<void> {
@@ -905,8 +983,10 @@ export function trackSubmissionSettlement(t: Engine, tracker: ActiveRunTracker, 
 
       if (tracker.generationSpend) await refreshGenerationSpend(t.host.env, cfg.tenantId, tracker.generationSpend);
       const effectiveSpentUsd = runSpendUsd(tracker);
-      const postRunSpendError =
-        tracker.spendLimitError ??
+      const maxOutput = tracker.runLimits.maxOutputTokens;
+      const limitError =
+        tracker.limitError ?? tracker.spendLimitError ??
+        (result.status !== "done" && result.reason === "model_error" ? classifyStreamGuardError(result.detail) : null) ??
         (tracker.spendLimitUsd !== null &&
         tracker.spendLimitUsd >= 0 &&
         effectiveSpentUsd > tracker.spendLimitUsd
@@ -914,18 +994,21 @@ export function trackSubmissionSettlement(t: Engine, tracker: ActiveRunTracker, 
               code: "spend_limit_exceeded",
               message: `Run spend limit exceeded ($${effectiveSpentUsd.toFixed(6)} > $${tracker.spendLimitUsd.toFixed(6)})`,
             }
+          : null) ??
+        (maxOutput !== null && tracker.usage.outputTokens > maxOutput
+          ? { code: "output_limit_exceeded", message: `Run output limit exceeded (${tracker.usage.outputTokens} > ${maxOutput} tokens)` }
           : null);
 
       // The model kept stopping at its output limit with nothing to show, after the length guard's continuations:
       // a failure, never an empty `completed` (length-guard.ts).
-      const outputLimitError = result.status === "done" && !postRunSpendError && result.emptyAtOutputLimit
+      const outputLimitError = result.status === "done" && !limitError && result.emptyAtOutputLimit
         ? maxOutputTokensError()
         : null;
 
       // The run's verify step, after the agent's turns and before the run is terminal: in the same sandbox, with its
       // own timeout. Not for a cancelled run or one over its spend limit; its result never changes the run's status.
       const cancelledByCaller = tracker.aborted || (result.status !== "done" && result.reason === "aborted");
-      if (!postRunSpendError && !cancelledByCaller) {
+      if (!limitError && !cancelledByCaller) {
         // TODO(bash-cap workstream): a verifier longer than the concurrency slot's lease (600 s) is not renewed while
         // the run settles (engine-billing.ts renewConcurrencySlotIfDue skips a settling tracker).
         await runVerification(t, tracker).catch((err: unknown) => {
@@ -934,34 +1017,29 @@ export function trackSubmissionSettlement(t: Engine, tracker: ActiveRunTracker, 
       }
 
       // An outcome the grader could not evaluate fails the run: the answer stood, but no verdict was made.
-      const graderError = result.status === "done" && !postRunSpendError && !outputLimitError
+      const graderError = result.status === "done" && !limitError && !outputLimitError
         ? readRunOutcome(t.host.ctx.storage.sql, tracker.runId)?.evaluations.at(-1)?.error
         : undefined;
       if (outputLimitError) {
         t.finishTrackedRun(tracker, { status: "failed", error: outputLimitError });
       } else if (graderError) {
         t.finishTrackedRun(tracker, { status: "failed", error: { code: "outcome_grader_failed", message: graderError } });
-      } else if (result.status === "done" && !postRunSpendError) {
+      } else if (result.status === "done" && !limitError) {
         const text = result.text ?? tracker.accumulatedText;
         const output = tracker.outputSchema ? tryParseStructuredOutput(text) : null;
         const outputGrade = tracker.outputSchema ? await gradeFinalAnswer(t, tracker, tracker.outputSchema, text) : undefined;
         t.finishTrackedRun(tracker, { status: "completed", text, output, outputGrade });
       } else {
         const isCancelled =
-          !postRunSpendError &&
+          !limitError &&
           (tracker.aborted || (result.status !== "done" && result.reason === "aborted"));
-        const error = postRunSpendError
-          ? postRunSpendError
-          : isCancelled
+        const error = limitError ?? (isCancelled
             ? { code: "cancelled", message: "Cancelled via abort" }
             : (() => {
                 const code = (result.status !== "done" ? result.reason : null) || "run_failed";
                 const detail = result.status !== "done" ? result.detail : undefined;
                 // The provider's own message (scrubbed, truncated), not just the reason.
                 if (code === "model_error") {
-                  if (isRunawayOutputError(detail)) {
-                    return runawayOutputError(detail!);
-                  }
                   const modelError = modelErrorFromProvider(detail);
                   // An explicit "off" the provider refuses is the caller's setting, not retried at another level.
                   if (modelError.providerError === "reasoning_required" && cfg.thinkingLevel === "off") {
@@ -975,7 +1053,7 @@ export function trackSubmissionSettlement(t: Engine, tracker: ActiveRunTracker, 
                     ? `Run ended unanswered (${code}): ${scrubProviderError(detail)}`
                     : `Run ended unanswered (${code})`,
                 };
-              })();
+              })());
         t.finishTrackedRun(tracker, { status: isCancelled ? "cancelled" : "failed", error });
       }
       tracker.settled = true;
@@ -1231,14 +1309,50 @@ export function finishTrackedRun(t: Engine, tracker: ActiveRunTracker, terminal:
       );
     }
   });
-  if (didFinish && t.host.env.ANALYTICS) {
+  if (!didFinish || !billingCfg) return;
+  const { env } = t.host;
+  const capture = env.ANALYTICS_PIPELINE_ENABLED === "true";
+  if (!capture && !env.ANALYTICS && !env.ANALYTICS_PIPELINE) return;
+  let runConfigHash = "";
+  try {
+    runConfigHash = t.host.ctx.storage.sql.exec<{ config_hash: string | null }>(
+      "SELECT config_hash FROM runs WHERE id = ?", tracker.runId,
+    ).one().config_hash ?? "";
+  } catch {}
+  if (capture) {
+    const obsErr = completed ? null : terminal.error;
+    t.obsCapture?.clearRun(tracker.runId);
+    finalizeRunObsRecords(t.host.ctx.storage.sql, {
+      tenantId: billingCfg.tenantId,
+      agentId: billingCfg.id,
+      runId: tracker.runId,
+      status: terminal.status,
+      errorCode: obsErr?.code ?? null,
+      errorMessage: obsErr?.message ?? null,
+      providerError: obsErr && "providerError" in obsErr ? (obsErr as { providerError?: string }).providerError ?? null : null,
+      model: tracker.billingModel,
+      actor: tracker.actor,
+      configHash: runConfigHash,
+      definitionSlug: billingCfg.definition ?? "",
+    });
+    if (t.host.env.TENANT_DO) {
+      t.host.ctx.waitUntil((async () => {
+        const next = await drainAgentObsRecords({ sql: t.host.ctx.storage.sql, env: t.host.env, tenantId: billingCfg.tenantId });
+        if (next != null) {
+          await t.host.alarmJobs.push({ id: OBS_FLUSH_JOB, fn: OBS_FLUSH_FN, time: Math.max(next, Date.now() + 1_000) });
+        }
+      })().catch(() => {}));
+    }
+  }
+  if (env.ANALYTICS || env.ANALYTICS_PIPELINE) {
     try {
-      if (!billingCfg) return;
       recordCamelRunAnalytics(t.host.env, {
         event: completed ? "run_completed" : terminal.status === "cancelled" ? "run_cancelled" : "run_failed",
         tenantId: billingCfg.tenantId,
         agentId: billingCfg.id,
         runId: tracker.runId,
+        actor: tracker.actor,
+        configHash: runConfigHash || undefined,
         status: terminal.status,
         model: tracker.billingModel,
         errorCode: completed ? "" : terminal.error.code,

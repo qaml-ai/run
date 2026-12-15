@@ -4,7 +4,7 @@ camelRun serves the Claude Managed Agents API (beta `managed-agents-2026-04-01`)
 keeps their code and the official SDK. They change the base URL and the key.
 
 <!-- conformance:start -->
-**Measured compatibility:** Claude Managed Agents API: 162/200 (81.0%). The vendors' own SDK tests (`@anthropic-ai/sdk` 1.17.0) run against camelRun; [results and gaps](../../../docs/compatibility.md).
+**Measured compatibility:** Claude Managed Agents API: 162/200 (81.0%). The vendors' own SDK tests (`@anthropic-ai/sdk` 1.20.0) run against camelRun; [results and gaps](../../../docs/compatibility.md).
 <!-- conformance:end -->
 
 ## Quickstart: the two-line swap
@@ -171,7 +171,7 @@ and provider binaries, and with `CAMELRUN_TERRAFORM_RECORD=1` it rewrites the re
 | `model.effort` | `thinkingLevel` (`xhigh` and `max` map to `high`) |
 | `agent_toolset_20260401` | builtins `bash`, `files`, `web_fetch`, `web_search`, narrowed by `builtinTools` to exactly the enabled tools (see Tool selection below) |
 | `permission_policy: always_ask` | agent config `approvalRequired` (tool names, `server__*` for a whole MCP server, `!server__tool` for an `always_allow` exception under it). The run parks on an approval input; `user.tool_confirmation` answers it, and `deny_message` reaches the model. `auto` is refused (camelRun has no server-side evaluator) |
-| `custom` tools | camelRun custom tools with `client: true`. The run parks on a `question` input (`prompt.clientTool`); `user.custom_tool_result` answers it and its content (text, base64 images) becomes the tool result |
+| `custom` tools | camelRun custom tools with `client: true`. By default the run parks on a `question` input (`prompt.clientTool`). With `async_tools: { type: "enabled" }` the agent can continue while the client works. Send `user.custom_tool_result` in either mode. |
 | `mcp_servers` + `mcp_toolset` | `mcpServers` (`name`, `url`). `default_config.enabled: false` with per-tool `enabled` → `allowTools`; a tool with `enabled: false` under an enabled default → `denyTools` (never registered). MCP tools default to `always_ask`, as in Managed Agents. A `configs` entry overrides `default_config` for that tool only; every other tool, including ones the server reports later or `tool_search` loads, gets the default: an `always_ask` default is `server__*` plus a `!server__tool` exemption per `always_allow` tool, an `always_allow` default lists only the `always_ask` tools. An exemption another server's name could also claim (server `a` tool `b__c` and server `a__b` tool `c`) is not emitted, so that name keeps asking. A per-tool policy on a tool name outside `[A-Za-z0-9_.:-]` is refused |
 | Skills API (`/v1/skills`) | a `cma.skill` facade document per skill and a `cma.skill_version` document per version; each version's files are their own camelRun tenant skill, slug `cma/<name>/<version id>` (see Skills) |
 | Memory store (`/v1/memory_stores`) | a camelFS repo of the tenant (`memory-store-<id>`) plus `cma.memstore`, `cma.mempath`, `cma.memory` and `cma.memver` documents; copied into a session's workspace at `mnt/memory/<slug>` and synced back at turn end (see Memory stores) |
@@ -227,6 +227,18 @@ Both are ordinary `/v2` agent config, usable without the facade (`v2/docs/API_V2
   gate (`approval.until:<call id>`), so pi re-running the gate on wake, registry change or open never slides it.
   Asking for `write` or `edit` also asks for camelRun's other writing file tools (`delete_file`, `repo_restore`,
   `repo_checkpoint`). A direct tool call of a gated or client tool is refused (`409 tool_requires_input`).
+
+### Async tools
+
+Sessions and deployments default to `async_tools: { type: "disabled" }`. Set `{ type: "enabled" }` to let the
+agent keep working and respond to new messages during client-executed custom calls. Watch for
+`agent.custom_tool_use` and answer each call id once, even if the session is still running. The model sees a
+running receipt and receives the result in a queued turn under the session budget.
+
+This mode runs in camelRun and works across providers. It does not use Anthropic's native `wait_20261101` tool
+or check its model capability flag. Builtins, MCP tools and permission checks still block. To change the mode
+for existing custom tools, wait for the session to be idle and resolve outstanding inputs first. Omitting
+`async_tools` on update keeps the current mode. A null value returns HTTP 400.
 
 ### Tool selection
 
@@ -310,7 +322,7 @@ The SDK's `stop_reason.event_ids` then point at the right `agent.custom_tool_use
 
 `POST /v1/sessions/:id` emits `session.updated` when it changed at least one field, as Managed Agents does, with only
 the fields that changed: `title` (null when cleared), `metadata` (the full bag after the patch; left out when the bag
-was cleared to empty), `budget` (null when removed) and `agent` (the full session agent after a `tools` or
+was cleared to empty), `async_tools`, `budget` (null when removed) and `agent` (the full session agent after a `tools` or
 `mcp_servers` change, MCP URLs masked as on a session read). An update that changes nothing emits nothing. Its id is
 `sevt_g<random>` and its `processed_at` is the session's new `updated_at`. camelRun history has no trace of it, so
 the facade keeps it in the session document and places it among the turns by its time, in the list and the stream
@@ -1335,8 +1347,8 @@ events are raised by the session's AgentDO once it runs this code; until then it
 ## Deployments
 
 A deployment (`client.beta.deployments`) runs an agent on a cron schedule: each run creates a session with the
-deployment's agent version, environment, resources, vaults and `budget`, and sends its `initial_events`. The shapes
-are `@anthropic-ai/sdk` 1.14.0's (`depl_…`, `drun_…`); the code is `worker/src/compat/anthropic/deployments.ts`.
+deployment's agent version, environment, resources, vaults, `async_tools` and `budget`, and sends its `initial_events`.
+Changing `async_tools` affects future sessions only. See `worker/src/compat/anthropic/deployments.ts`.
 
 - **Schedule.** `schedule: { type: "cron", expression, timezone }`: a 5-field POSIX cron (`0`–`7` day-of-week, no
   seconds, `L`, `W`, `#`, `?` or `@daily`) and an IANA timezone, matched on wall-clock time: a time a spring-forward day
@@ -1355,8 +1367,11 @@ are `@anthropic-ai/sdk` 1.14.0's (`depl_…`, `drun_…`); the code is `worker/s
   (`anthropic-deployment:<id>`, created with the deployment and deleted when it is archived or deleted), through the
   same routes as a client: the same admission, slots, billing and the deployment's `budget` copied onto the session.
   A month at its monthly cap records `session_creation_rejected_error` (`monthly_cap_exceeded: …`) before any session
-  is made; a suspended account records `organization_disabled_error` and pauses the deployment; a rate limit records
-  `session_rate_limited_error`. A session whose first turn is refused is removed, so a run has a `session_id` or an
+  is made. A suspended account records `organization_disabled_error` and pauses the deployment. Turns that hit the
+  account's runs-per-minute or busy-agent limit enter the FIFO admission queue by default. A full queue returns
+  `429 admission_queue_full`, which the deployment records as `session_rate_limited_error`. If an accepted turn
+  waits an hour in the queue, the turn fails with `admission_queue_timeout`.
+  A session whose first turn is refused is removed, so a run has a `session_id` or an
   `error`, never both. Exhausted credits are the session's own: its turn fails with `insufficient_credits`, as for
   any session.
 - **Failures, as at Anthropic.** An archived or deleted agent archives the deployment and records no run. An archived
@@ -1388,9 +1403,9 @@ are `@anthropic-ai/sdk` 1.14.0's (`depl_…`, `drun_…`); the code is `worker/s
 | `GET /v1/agents/:id/versions` | Supported | Newest first, paged |
 | `POST/GET /v1/environments`, `GET/POST/DELETE /v1/environments/:id`, `…/archive` | Supported | The list pages up to 1,000 (`limit`), as at Anthropic. `cloud` only (`self_hosted` is a 400); `limited` networking enforced; `packages` installed (apt from Debian trixie, pip, npm, cargo, go) |
 | `/v1/environments/:id/work/*` | Not supported | Self-hosted workers |
-| `POST /v1/sessions` | Partial | `agent` as id, `{type:"agent",version}` or `agent_with_overrides`; `initial_events`, `budget`, `metadata`, `title`, file, `memory_store` and `github_repository` `resources` (GitHub repositories above). `vault_ids` (Vaults above). `Idempotency-Key` names the session: a retried create returns the session the first one made. `deployment_id` is rejected |
+| `POST /v1/sessions` | Partial | `agent` as id, `{type:"agent",version}` or `agent_with_overrides`; `initial_events`, `async_tools`, `budget`, `metadata`, `title`, file, `memory_store` and `github_repository` `resources` (GitHub repositories above). `vault_ids` (Vaults above). `Idempotency-Key` names the session: a retried create returns the session the first one made. `deployment_id` is rejected |
 | `GET /v1/sessions/:id`, `GET /v1/sessions` | Supported | `agent_id`, `agent_version` (with `agent_id`), `created_at[gt\|gte\|lt\|lte]`, `memory_store_id`, `include_archived`, `statuses`, `order`. `deployment_id` (the sessions a deployment's runs created; each such session has `deployment_id`). `usage` covers camelRun's recent runs (last 64) |
-| `POST /v1/sessions/:id` (update) | Supported | `title`, `metadata`, `budget`, and `agent.tools` / `agent.mcp_servers` (session-local, below). `vault_ids` is rejected (create-only at Anthropic too). Any other field, top level or in `agent`, is `400 invalid_request_error` `Failed to parse request body: unknown field "<field>"`, as at Anthropic. Emits `session.updated` with the changed fields |
+| `POST /v1/sessions/:id` (update) | Supported | `title`, `metadata`, `async_tools`, `budget`, and `agent.tools` / `agent.mcp_servers` (session-local, below). `vault_ids` is rejected (create-only at Anthropic too). Any other field, top level or in `agent`, is `400 invalid_request_error` `Failed to parse request body: unknown field "<field>"`, as at Anthropic. Emits `session.updated` with the changed fields |
 | `DELETE /v1/sessions/:id`, `…/archive` | Supported | A running session is refused (400) for both, as at Anthropic: interrupt it first. Archiving ends the session: its status (and its primary thread's) is `terminated` and `session.status_terminated` is logged. Delete removes the camelRun agent |
 | `POST /v1/sessions/:id/events` | Partial | `user.message` (text, images: base64, URL, file), `user.interrupt` (with `session_thread_id`), `user.custom_tool_result` (text, base64 images), `user.tool_confirmation` (with `deny_message`), `user.define_outcome` (Outcomes below), `system.message` (System messages above). Not supported: `user.tool_result` (self-hosted environments only) |
 | `GET /v1/sessions/:id/events` | Supported | `types`, `order`, `created_at[...]`, `limit`, `page` |
@@ -1478,7 +1493,7 @@ field).
   binding. The facade reads the stored values from the agent's object (sealed headers are opened for the write and
   sealed again), never the masked `***` of a `/v2` read. A stored header that can no longer be decrypted refuses the
   update by name, and nothing is changed.
-- **All or nothing.** The whole update (`title`, `metadata`, `budget` and `agent`) is validated before anything is
+- **All or nothing.** The whole update (`title`, `metadata`, `async_tools`, `budget` and `agent`) is validated before anything is
   written, so a refused update (`400`) leaves the native agent and the session as they were.
 - **Earlier events do not change.** Events already in the transcript keep the type, shape and permission they had:
   a `lookup` custom tool removed by an update still shows its past calls as `agent.custom_tool_use` and

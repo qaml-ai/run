@@ -54,7 +54,7 @@ export type ConsoleParityEntry =
 export const MCP_ROUTE_PARITY: Record<string, RouteParityEntry> = {
   // ---- Account & Settings (5) ----
   "GET /v2/me": "whoami",
-  // Both account settings actions include webProviders. Agent overrides use the agent config actions.
+  // Both account settings actions include webProviders and runLimits. Agent overrides use the agent config actions.
   "GET /v2/settings": "account_read/get_settings",
   "PATCH /v2/settings": "account_settings_write/update_settings",
   "GET /v2/me/v1-migration": "account_read/v1_migration",
@@ -80,6 +80,12 @@ export const MCP_ROUTE_PARITY: Record<string, RouteParityEntry> = {
   "GET /v2/models": "list_models",
 
   // ---- Usage & Billing (9) ----
+  "GET /v2/admission-events": "query_admission_events",
+  "GET /v2/admission-events/summary": "summarize_admission_events",
+  "GET /v2/admin/ops/admission-events": { allow: "N/A: Operator /ops admin route (X-Admin-Key + CF Access).", category: "na" },
+  "GET /v2/admin/ops/runs-search": { allow: "N/A: Operator /ops admin route (X-Admin-Key + CF Access).", category: "na" },
+  "GET /v2/admin/ops/issues-search": { allow: "N/A: Operator /ops admin route (X-Admin-Key + CF Access).", category: "na" },
+  "GET /v2/admin/ops/failed-tool-calls": { allow: "N/A: Operator /ops admin route (X-Admin-Key + CF Access).", category: "na" },
   "GET /v2/usage": "account_read/get_usage",
   "GET /v2/billing": "get_billing",
   "PATCH /v2/billing": "admin_billing_write/update_billing",
@@ -172,6 +178,12 @@ export const MCP_ROUTE_PARITY: Record<string, RouteParityEntry> = {
   "GET /v2/workflows/:handle": ["task_status","task_result"],
   "POST /v2/workflows/:handle/cancel": "task_cancel",
 
+  // ---- OpenTelemetry trace export ----
+  "GET /v2/otel": "get_otel_export",
+  "PUT /v2/otel": "set_otel_export",
+  "DELETE /v2/otel": "delete_otel_export",
+  "POST /v2/otel/test": "test_otel_export",
+
   // ---- CamelFS Repos, Tokens & Webhooks (26) ----
   "POST /v2/repos": "repos_write/create",
   "GET /v2/repos": "list_repos",
@@ -207,6 +219,20 @@ export const MCP_ROUTE_PARITY: Record<string, RouteParityEntry> = {
   "POST /v2/sandbox/dockerfile": "utilities_read/translate_dockerfile",
   "PUT /v2/agents/:key": ["upsert_agent","start_agent","configure_agent"],
   "GET /v2/agents": ["list_agents","definition_agents"],
+  "GET /v2/users": "users_read/list",
+  "GET /v2/users/:userId": "users_read/get",
+  "POST /v2/users/:userId/aliases": "users_write/link",
+  "DELETE /v2/users/:userId/aliases/:alias": "users_write/unlink",
+  "DELETE /v2/users/:userId": "users_write/purge",
+  "GET /v2/goals": "goals_read/list",
+  "GET /v2/goals/:slug": "goals_read/get",
+  "PUT /v2/goals/:slug": "goals_write/set",
+  "DELETE /v2/goals/:slug": "goals_write/delete",
+  "POST /v2/events": "events_record",
+  "GET /v2/events": "events_list",
+  "GET /v2/runs": "query_runs",
+  "GET /v2/runs/summary": "summarize_runs",
+  "GET /v2/issues": "query_issues",
   "GET /v2/agents/:idOrKey": "get_agent",
   "PATCH /v2/agents/:idOrKey/model": "configure_agent",
   "PATCH /v2/agents/:idOrKey/spend-limit": "configure_agent",
@@ -637,6 +663,7 @@ export const CONSOLE_ACTION_PARITY: Record<string, ConsoleParityEntry> = {
   "PUT /v2/key-scopes/:scope/providers/:provider": "PUT /v2/key-scopes/:scope/providers/:provider",
   "DELETE /v2/key-scopes/:scope/providers/:provider": "DELETE /v2/key-scopes/:scope/providers/:provider",
   "GET /v2/models": "GET /v2/models",
+  "GET /v2/admission-events/summary": "GET /v2/admission-events/summary",
   "GET /v2/usage": "GET /v2/usage",
   "GET /v2/billing": "GET /v2/billing",
   "PATCH /v2/billing": "PATCH /v2/billing",

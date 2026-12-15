@@ -228,6 +228,25 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
             : Array.isArray(rawLastContent)
               ? rawLastContent.map((b) => b.text ?? "").join("\n")
               : undefined;
+        if (last === "custom-code-fixture") {
+          const events = [
+            ["bash", "printf 'shell-%s' ok"],
+            ["codemode", "return 'js-' + 'ok'"],
+          ].flatMap(([name, input], output_index) => {
+            const item = { type: "custom_tool_call", name, id: "ctc_" + name, call_id: "call_" + name };
+            return [
+              { type: "response.output_item.added", output_index, item: { ...item, input: "" } },
+              ...[input.slice(0, 4), input.slice(4)].map(delta => ({ type: "response.custom_tool_call_input.delta", output_index, delta })),
+              { type: "response.output_item.done", output_index, item: { ...item, input } },
+            ];
+          });
+          res.writeHead(200, { "Content-Type": "text/event-stream" });
+          res.end([...events, {
+            type: "response.completed",
+            response: { id: "resp_code", status: "completed", output: [], usage: { input_tokens: 10, output_tokens: 12 } },
+          }].map(event => `data: ${JSON.stringify(event)}\n\n`).join(""));
+          return;
+        }
         if (last === "native-text-timeout") {
           res.writeHead(200, { "Content-Type": "text/event-stream" });
           res.flushHeaders();
@@ -571,6 +590,30 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
     ));
   });
 
+  it("executes streamed Azure Responses custom calls through the regular bash and codemode tools", async () => {
+    const { apiKey } = await CamelRun.createTenant({
+      baseUrl: workerUrl, adminKey: ADMIN_SECRET, name: "custom tools", initialCreditsUsd: 20,
+    });
+    const client = new CamelRun({ baseUrl: workerUrl, apiKey });
+    try {
+      const agent = await client.agents.upsert("custom-code", { model: "azure/gpt-6.2-sol", builtins: ["bash", "codemode", "files"] });
+      const before = azureRequests.length;
+      const run = await agent.run("custom-code-fixture");
+      assert.equal(run.status, "completed", JSON.stringify(run.error));
+      assert.equal(azureRequests.length, before + 2);
+      const tools = azureRequests[before].body.tools as Array<{ name: string; type: string }>;
+      const input = azureRequests.at(-1)!.body.input as Array<{ type: string; call_id: string; output?: unknown }>;
+      for (const [name, expected] of [["bash", /shell-ok/], ["codemode", /js-ok/]] as const) {
+        assert.equal(tools.find(t => t.name === name)?.type, "custom", name);
+        const items = input.filter(i => i.call_id === "call_" + name);
+        assert.deepEqual(items.map(i => i.type), ["custom_tool_call", "custom_tool_call_output"]);
+        assert.match(JSON.stringify(items[1].output), expected);
+      }
+    } finally {
+      await client.close();
+    }
+  });
+
   it("sends images from MCP, SDK, webhook and repo tools in Azure Responses tool output", async () => {
     const { apiKey } = await CamelRun.createTenant({
       baseUrl: workerUrl, adminKey: ADMIN_SECRET, name: "vision tools", initialCreditsUsd: 20,
@@ -670,10 +713,16 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
     assert.deepEqual(await new CamelRun({ baseUrl: workerUrl, apiKey }).billing.get(), billing);
     const entered = new Promise<void>(resolve => { textTimeoutEntered = resolve; });
     const timed = call("native-text-timeout", 1000);
-    await Promise.race([entered, timed]);
-    assert.equal((await call("native-text-fixture", 2000)).status, 429, "the admitted call holds the single tenant slot");
+    await Promise.race([entered, timed.then(() => assert.fail("timeout finished before provider entry"))]);
+    let queuedDone = false;
+    const queued = call("native-text-fixture", 3000).finally(() => { queuedDone = true; });
+    await new Promise(resolve => setTimeout(resolve, 150));
+    assert.equal(queuedDone, false, "the admitted call holds the single tenant slot");
+    const me = await new CamelRun({ baseUrl: workerUrl, apiKey }).me();
+    assert.equal(me.busyAgents.active, 1);
+    assert.equal(me.busyAgents.queued, 1);
     assert.equal((await timed).status, 408);
-    assert.equal((await call("native-text-fixture", 2000)).status, 200, "the timed out run releases its slot");
+    assert.equal((await queued).status, 200, "the timed out run releases its slot");
   });
 
   it("runs Chiridion chat at zero shared balance and records usage", async t => {
@@ -871,8 +920,9 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
       input: capped.usage.inputTokens,
       output: capped.usage.outputTokens,
       cacheRead: 0,
-      // The event is the response alone; the run total also carries agent time.
-      cost: { usd: Number((capped.usage.costUsd - calculateAgentTimeCostUsd(capped.usage.agentMs ?? 0)).toFixed(8)), source: "catalog" },
+      // The spend cap interrupts the stream before response.completed reports token counts.
+      // The event covers the response alone. The run total also includes agent time.
+      cost: { usd: Number((capped.usage.costUsd - calculateAgentTimeCostUsd(capped.usage.agentMs ?? 0)).toFixed(8)), source: "estimate" },
     });
     const failures = () => receivedWebhooks.filter(({ headers, body }) =>
       headers["x-camelrun-event"] === "run.failed" && JSON.parse(body).data.runId === capped.id);

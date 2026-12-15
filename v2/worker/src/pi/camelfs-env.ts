@@ -27,6 +27,8 @@ import {
   type CamelFsClientEnv,
   type CamelFsLsResponse,
   type CamelFsReadResponse,
+  type CamelFsTmpListing,
+  type CamelFsTmpOp,
   type CamelFsVmExecRequest,
   type CamelFsVmExecResult,
   type CamelFsVmInfo,
@@ -184,12 +186,16 @@ export interface CamelFsClientLike {
     services?: SandboxService[];
     servicesKey?: string;
   }): Promise<CamelFsVmInfo>;
+  listVmTmp?: CamelFsClient["listVmTmp"];
+  readVmTmp?(lineage: string, params: { ref?: string; path: string; offset?: number; limit?: number }): Promise<CamelFsReadResponse | null>;
+  writeVmTmp?(lineage: string, params: { ref?: string; vmId?: string; ops: CamelFsTmpOp[] }): Promise<{ applied: boolean }>;
   execVm(vmId: string, lineage: string, req: CamelFsVmExecRequest): Promise<CamelFsVmExecResult>;
   /** Throws when the backend cannot limit a VM's network (see `CamelFsClient.assertCanLimitNetwork`). */
   assertCanLimitNetwork?(): void;
 }
 
 export interface TmpScratchEntry {
+  dirty?: boolean;
   kind: "file" | "directory";
   bytes: Uint8Array;
   mtimeMs: number;
@@ -238,6 +244,7 @@ export interface CamelFsExecutionEnvOptions {
   getResolvedSkills?: () => Promise<SkillRecord[]>;
   /** Optional pre-built or mocked CamelFS client (defaults to `new CamelFsClient(env, tenantId)`). */
   client?: CamelFsClientLike;
+  hasLiveVmSession?: () => boolean;
   /** Optional shared `/tmp` scratch store persisted across tool invocations within a DO isolate. */
   tmpEntries?: Map<string, TmpScratchEntry>;
   onFilesChanged?: (files: string[]) => void;
@@ -450,6 +457,123 @@ export async function prewarmCamelFsVm(
 const WORKSPACE_ROOT = "/workspace";
 const SKILLS_ROOT = "/.skills";
 const TMP_ROOT = "/tmp";
+const DIRECTORY_ERROR = "is_directory";
+
+function toTmpRelativePath(path: string) {
+  return path.slice("/tmp/".length);
+}
+
+function decodeCamelReadBytes(res: CamelFsReadResponse) {
+  return res.base64 !== null ? new Uint8Array(Buffer.from(res.base64, "base64"))
+    : res.content !== null ? encoder.encode(res.content) : new Uint8Array(0);
+}
+
+function tmpPut(path: string, bytes: Uint8Array): CamelFsTmpOp {
+  return { kind: "put", path: toTmpRelativePath(path), mode: 0o644, base64: Buffer.from(bytes).toString("base64") };
+}
+
+export function tmpScratch(
+  tmpEntries: Map<string, TmpScratchEntry>,
+  resolveLineage: NonNullable<CamelFsExecutionEnvOptions["ensureLineage"]>,
+  hasLiveVm?: () => boolean,
+) {
+  const ensureTmpParentDirs = (canonicalPath: string) => {
+    const parts = canonicalPath.split("/").filter(Boolean);
+    let cur = "";
+    const now = Date.now();
+    for (let i = 0; i < parts.length - 1; i++) {
+      cur += `/${parts[i]}`;
+      if (!tmpEntries.has(cur)) {
+        tmpEntries.set(cur, { kind: "directory", bytes: new Uint8Array(0), mtimeMs: now });
+      }
+    }
+  };
+
+  async function apply(cfs: CamelFsClientLike, op: () => CamelFsTmpOp) {
+    if (!hasLiveVm?.() || !cfs.writeVmTmp) return false;
+    const { lineage, branch } = await resolveLineage();
+    return (await cfs.writeVmTmp(lineage, { ref: branch, ops: [op()] })).applied;
+  }
+
+  function directory(path: string, message = `'${path}' is a directory`) {
+    return new ApiError(400, DIRECTORY_ERROR, message);
+  }
+
+  async function read(cfs: CamelFsClientLike, path: string): Promise<TmpScratchEntry> {
+    if (path === TMP_ROOT) throw directory(path);
+    let entry = tmpEntries.get(path);
+    if (!entry?.dirty && hasLiveVm?.() && cfs.readVmTmp) {
+      const { lineage, branch } = await resolveLineage();
+      try {
+        const res = await cfs.readVmTmp(lineage, { ref: branch, path: toTmpRelativePath(path) });
+        if (res) return { kind: "file", bytes: decodeCamelReadBytes(res), mtimeMs: Date.now() };
+      } catch (error) {
+        if (extractApiError(error)?.status !== 404) throw error;
+        entry = undefined;
+      }
+    }
+    if (!entry) throw new ApiError(404, "not_found", `File '${path}' not found (note: /tmp is ephemeral and cleared when the VM stops; use /workspace for persistent files)`);
+    if (entry.kind === "directory") throw directory(path);
+    return entry;
+  }
+
+  async function write(cfs: CamelFsClientLike, path: string, bytes: Uint8Array, spill = false) {
+    if (path === TMP_ROOT) throw directory(path, "Cannot write directly to /tmp");
+    if (!spill && await apply(cfs, () => tmpPut(path, bytes))) {
+      tmpEntries.delete(path);
+    } else {
+      ensureTmpParentDirs(path);
+      tmpEntries.set(path, { kind: "file", bytes, mtimeMs: Date.now(), dirty: true });
+    }
+  }
+
+  async function list(cfs: CamelFsClientLike, dir: string, recursive: boolean, maxEntries = 50_000): Promise<CamelFsTmpListing> {
+    const prefix = dir + "/";
+    const entries: CamelFsTmpListing["entries"] = [];
+    for (const [key, entry] of tmpEntries) {
+      if (!key.startsWith(prefix)) continue;
+      const path = key.slice(prefix.length);
+      if (!path || (!recursive && path.includes("/"))) continue;
+      if (entries.length >= maxEntries) return { entries, truncated: true };
+      entries.push({ path, kind: entry.kind, size: entry.bytes.length });
+    }
+    if (hasLiveVm?.() && cfs.listVmTmp) {
+      const { lineage, branch } = await resolveLineage();
+      try {
+        const live = await cfs.listVmTmp(lineage, { ref: branch, path: toTmpRelativePath(dir), recursive, maxEntries });
+        if (live) {
+          for (const item of live.entries) {
+            if (tmpEntries.has(prefix + item.path)) continue;
+            if (entries.length >= maxEntries) return { entries, truncated: true };
+            entries.push(item);
+          }
+          return { entries, truncated: live.truncated };
+        }
+      } catch (error) {
+        // Missing directory, older daemon, or a VM that stopped since the last exec.
+        const status = extractApiError(error)?.status;
+        if (status !== 404 && status !== 405 && status !== 410) throw error;
+      }
+    }
+    return { entries, truncated: false };
+  }
+
+  async function ls(cfs: CamelFsClientLike, dir: string, recursive: boolean, glob?: RegExp) {
+    const { entries, truncated } = await list(cfs, dir, recursive);
+    return {
+      entries: entries.filter(({ path }) => !glob || glob.test(path) || glob.test(dir + "/" + path))
+        .map(({ path, kind, size }) => ({ path: dir + "/" + path, type: kind === "directory" ? "dir" : "file", size })),
+      truncated,
+    };
+  }
+  return { read, write, list, ls, apply, ensureTmpParentDirs };
+}
+
+function tmpError(error: unknown, path: string) {
+  const api = extractApiError(error);
+  return new FileError(api?.status === 404 ? "not_found" : api?.status === 400 || api?.code === DIRECTORY_ERROR
+    ? DIRECTORY_ERROR : "unknown", error instanceof Error ? error.message : String(error), path);
+}
 
 function posixNormalize(raw: string): string {
   const cleaned = raw.replace(/\\/g, "/");
@@ -589,6 +713,23 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
     tmpEntries.set(TMP_ROOT, { kind: "directory", bytes: new Uint8Array(0), mtimeMs: Date.now() });
   }
 
+  const spillPaths = new Set<string>();
+  const spillDirs = new Set<string>();
+  const resolveLineage = () => (opts.ensureLineage ?? opts.ensureRepo)();
+  const hasLiveVm = () => Boolean(opts.hasLiveVmSession?.());
+  const scratch = tmpScratch(tmpEntries, resolveLineage, hasLiveVm);
+  const collectDirtyTmpOps = () => {
+    const entries = [...tmpEntries].filter(([path, e]) => isTempScratchPath(path) && e.kind === "file" && e.dirty);
+    return { entries, ops: entries.map(([path, e]) => tmpPut(path, e.bytes)) };
+  };
+  const flushDirtyTmpToVm = async (lineage: string, branch: string, vmId?: string) => {
+    if (!cfs.writeVmTmp) return null;
+    const { entries, ops } = collectDirtyTmpOps();
+    if (!ops.length || !(await cfs.writeVmTmp(lineage, { ref: branch, vmId, ops })).applied) return null;
+    for (const [path, entry] of entries) if (tmpEntries.get(path) === entry) tmpEntries.delete(path);
+    return entries;
+  };
+
   const getRepoInfo = () => {
     repoInfoPromise ??= opts.ensureRepo();
     return repoInfoPromise;
@@ -608,18 +749,6 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
         : `workspace_read_only: '${canonicalPath}' is in a read-only part of the workspace`,
       canonicalPath,
     );
-  };
-
-  const ensureTmpParentDirs = (canonicalPath: string) => {
-    const parts = canonicalPath.split("/").filter(Boolean);
-    let cur = "";
-    const now = Date.now();
-    for (let i = 0; i < parts.length - 1; i++) {
-      cur += `/${parts[i]}`;
-      if (!tmpEntries.has(cur)) {
-        tmpEntries.set(cur, { kind: "directory", bytes: new Uint8Array(0), mtimeMs: now });
-      }
-    }
   };
 
   const getResolvedSkills = opts.getResolvedSkills ?? (async () => []);
@@ -685,14 +814,12 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
     }
 
     if (isTempScratchPath(canonicalPath)) {
-      const entry = tmpEntries.get(canonicalPath);
-      if (!entry) {
-        return err(new FileError("not_found", `File '${canonicalPath}' not found`, canonicalPath));
+      try {
+        const { bytes, mtimeMs } = await scratch.read(cfs, canonicalPath);
+        return ok({ bytes, mtimeMs, name: basenameOf(canonicalPath) });
+      } catch (error) {
+        return err(tmpError(error, canonicalPath));
       }
-      if (entry.kind === "directory") {
-        return err(new FileError("is_directory", `'${canonicalPath}' is a directory`, canonicalPath));
-      }
-      return ok({ bytes: entry.bytes, mtimeMs: entry.mtimeMs, name: basenameOf(canonicalPath) });
     }
 
     const repoPath = toRepoRelativePath(canonicalPath);
@@ -706,12 +833,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
         at: opts.at?.trim() || branch,
         path: repoPath,
       });
-      const bytes =
-        res.base64 !== null
-          ? new Uint8Array(Buffer.from(res.base64, "base64"))
-          : res.content !== null
-            ? encoder.encode(res.content)
-            : new Uint8Array(0);
+      const bytes = decodeCamelReadBytes(res);
       return ok({
         bytes,
         mtimeMs: 1,
@@ -746,13 +868,14 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
     }
 
     if (isTempScratchPath(canonicalPath)) {
-      ensureTmpParentDirs(canonicalPath);
-      tmpEntries.set(canonicalPath, {
-        kind: "file",
-        bytes: new Uint8Array(typeof content === "string" ? encoder.encode(content) : content),
-        mtimeMs: Date.now(),
-      });
-      return ok(undefined);
+      const bytes = new Uint8Array(typeof content === "string" ? encoder.encode(content) : content);
+      const spill = spillPaths.has(canonicalPath) || [...spillDirs].some(d => canonicalPath.startsWith(d + "/"));
+      try {
+        await scratch.write(cfs, canonicalPath, bytes, spill);
+        return ok(undefined);
+      } catch (error) {
+        return err(tmpError(error, canonicalPath));
+      }
     }
 
     const repoPath = toRepoRelativePath(canonicalPath);
@@ -815,17 +938,10 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
     }
 
     if (isTempScratchPath(canonicalPath)) {
-      const entry = tmpEntries.get(canonicalPath);
-      if (!entry) {
-        return err(new FileError("not_found", `Path '${canonicalPath}' not found`, canonicalPath));
-      }
-      return ok({
-        name: basenameOf(canonicalPath),
-        path: canonicalPath,
-        kind: entry.kind,
-        size: entry.bytes.byteLength,
-        mtimeMs: entry.mtimeMs,
-      });
+      const loaded = await loadFileBytes(canonicalPath);
+      if (!loaded.ok && loaded.error.code !== DIRECTORY_ERROR) return loaded;
+      return ok({ name: basenameOf(canonicalPath), path: canonicalPath, kind: loaded.ok ? "file" : "directory",
+        size: loaded.ok ? loaded.value.bytes.byteLength : 0, mtimeMs: loaded.ok ? loaded.value.mtimeMs : 1 });
     }
 
     if (canonicalPath === WORKSPACE_ROOT) {
@@ -945,16 +1061,36 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
           new FileError("permission_denied", "Virtual skills directory is read-only", isVirtualSkillsPath(from) ? from : to),
         );
       }
-      if (isTempScratchPath(from) && isTempScratchPath(to)) {
-        const entry = tmpEntries.get(from);
-        if (!entry) return err(new FileError("not_found", `Path '${from}' not found`, from));
-        ensureTmpParentDirs(to);
-        tmpEntries.set(to, { ...entry, mtimeMs: Date.now() });
-        tmpEntries.delete(from);
-        return ok(undefined);
-      }
       const denial = readOnlyDenial(from, true) ?? readOnlyDenial(to);
       if (denial) return err(denial);
+      if (from === TMP_ROOT || to === TMP_ROOT) return err(new FileError("is_directory", "'/tmp' is a directory", TMP_ROOT));
+      if (isTempScratchPath(from) && isTempScratchPath(to)) {
+        if (hasLiveVm() && cfs.writeVmTmp) {
+          try {
+            const { lineage, branch } = await resolveLineage();
+            const flushed = await flushDirtyTmpToVm(lineage, branch);
+            const res = await cfs.writeVmTmp(lineage, { ref: branch, ops: [
+              { kind: "move", from: toTmpRelativePath(from), path: toTmpRelativePath(to) },
+            ] });
+            if (res.applied) return ok(undefined);
+            for (const [path, entry] of flushed ?? []) if (!tmpEntries.has(path)) tmpEntries.set(path, entry);
+          } catch (error) {
+            return err(tmpError(error, from));
+          }
+        }
+        const entry = tmpEntries.get(from);
+        if (!entry) return err(new FileError("not_found", `Path '${from}' not found`, from));
+        scratch.ensureTmpParentDirs(to);
+        tmpEntries.delete(from);
+        tmpEntries.set(to, { ...entry, mtimeMs: Date.now() });
+        return ok(undefined);
+      }
+      if (isTempScratchPath(from) || isTempScratchPath(to)) {
+        const loaded = await loadFileBytes(from);
+        if (!loaded.ok) return loaded;
+        const written = await writeCamelFile(to, loaded.value.bytes);
+        return written.ok ? envObj.remove(from, undefined, _context) : written;
+      }
       try {
         const { repoId, lineage, branch } = await getRepoInfo();
         const fromRel = toRepoRelativePath(from);
@@ -1006,20 +1142,12 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
       }
 
       if (isTempScratchPath(canonical)) {
-        const prefix = `${canonical}/`;
-        const entries: FileListEntry[] = [];
-        let truncated = false;
-        for (const [k, v] of tmpEntries.entries()) {
-          if (!k.startsWith(prefix)) continue;
-          const rel = k.slice(prefix.length);
-          if (!rel) continue;
-          if (entries.length >= maxEntries) {
-            truncated = true;
-            break;
-          }
-          entries.push({ path: rel, kind: v.kind });
+        try {
+          const { entries, truncated } = await scratch.list(cfs, canonical, true, maxEntries);
+          return ok({ entries: entries.map(({ path, kind }) => ({ path, kind })), truncated });
+        } catch (error) {
+          return err(tmpError(error, canonical));
         }
-        return ok({ entries, truncated });
       }
 
       try {
@@ -1076,7 +1204,14 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
         );
       }
       if (isTempScratchPath(canonical)) {
-        const existed = tmpEntries.delete(canonical);
+        if (canonical === TMP_ROOT) return err(new FileError("is_directory", "'/tmp' is a directory", canonical));
+        let existed = tmpEntries.has(canonical);
+        try {
+          if (await scratch.apply(cfs, () => ({ kind: "delete", path: toTmpRelativePath(canonical) }))) existed = true;
+        } catch (error) {
+          if (extractApiError(error)?.status !== 404) return err(tmpError(error, canonical));
+        }
+        tmpEntries.delete(canonical);
         if (options?.recursive) {
           const prefix = `${canonical}/`;
           for (const key of [...tmpEntries.keys()]) {
@@ -1123,7 +1258,8 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
     ): Promise<Result<string, FileError>> {
       const cleanPrefix = (prefix || "pi-").replace(/[^A-Za-z0-9._-]/g, "");
       const dirPath = `${TMP_ROOT}/${cleanPrefix}${randomId("d", 6)}`;
-      tmpEntries.set(dirPath, { kind: "directory", bytes: new Uint8Array(0), mtimeMs: Date.now() });
+      spillDirs.add(dirPath);
+      tmpEntries.set(dirPath, { dirty: true, kind: "directory", bytes: new Uint8Array(0), mtimeMs: Date.now() });
       return ok(dirPath);
     },
 
@@ -1134,7 +1270,8 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
       const cleanPrefix = (options?.prefix || "pi-").replace(/[^A-Za-z0-9._-]/g, "");
       const cleanSuffix = (options?.suffix || ".tmp").replace(/[^A-Za-z0-9._-]/g, "");
       const filePath = `${TMP_ROOT}/${cleanPrefix}${randomId("f", 6)}${cleanSuffix}`;
-      tmpEntries.set(filePath, { kind: "file", bytes: new Uint8Array(0), mtimeMs: Date.now() });
+      spillPaths.add(filePath);
+      tmpEntries.set(filePath, { dirty: true, kind: "file", bytes: new Uint8Array(0), mtimeMs: Date.now() });
       return ok(filePath);
     },
 
@@ -1236,7 +1373,12 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
         let execRes: CamelFsVmExecResult;
         const execStartedAt = Date.now();
         let execVmId = session.vmId;
+        let flushed: [string, TmpScratchEntry][] | null = null;
+        const restore = () => {
+          for (const [path, entry] of flushed ?? []) if (!tmpEntries.has(path)) tmpEntries.set(path, entry);
+        };
         try {
+          flushed = await flushDirtyTmpToVm(lineage, branch, execVmId);
           execRes = await cfs.execVm(session.vmId, lineage, execRequest);
         } catch (execErr) {
           const apiErr = extractApiError(execErr);
@@ -1255,6 +1397,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
           // VM id: the cached session points at a VM that does not exist in this lineage. None ran
           // the command, and a new boot starts from the last committed workspace, so retry once.
           if (isMissingVmExecError(apiErr, session.vmId)) {
+            restore();
             opts.clearVmSession?.(branch, session.vmId);
             const { vm: retryVm, bootMs: retryBootMs } = await bootAndSaveVm(cfs, opts, lineage, branch, vmReq);
             // The cached VM was gone: this command's VM is the fresh boot, whatever the cache said.
@@ -1264,9 +1407,11 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
             opts.onVmWait?.({ environmentWaitMs: 0, bootMs: retryBootMs });
             execVmId = retryVm.vmId;
             try {
+              flushed = await flushDirtyTmpToVm(lineage, branch, execVmId);
               execRes = await cfs.execVm(retryVm.vmId, lineage, execRequest);
             } catch (retryErr) {
               const retryApiErr = extractApiError(retryErr);
+              if (retryApiErr && isMissingVmExecError(retryApiErr, retryVm.vmId)) restore();
               if (!retryApiErr || retryApiErr.status >= 500 || isMissingVmExecError(retryApiErr, retryVm.vmId)) {
                 opts.clearVmSession?.(branch, retryVm.vmId);
               }
