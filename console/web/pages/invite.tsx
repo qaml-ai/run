@@ -15,7 +15,7 @@ import {
   acceptInvite, expiryLabel, joinedPath, listTeams, namedAfter, ownsInvite, resendConfirmation, switchTeam,
   type InviteLookup, type Role,
 } from "@/lib/team";
-import { signInError } from "@/pages/sign-in";
+import { signInError, SignInNotice } from "@/pages/sign-in";
 import { acceptedNext, PasswordForm, SignUpForm } from "@/pages/password-sign-in";
 import { cn } from "@/lib/utils";
 
@@ -707,7 +707,7 @@ function JoinSignedOut({ invite, token, returned, onPending, onEnded }: {
         <p>{invitedLine(invite)}</p>
       </Lead>
 
-      <ErrorAlert error={error?.message} title={error?.title} className="mb-0" />
+      <SignInNotice code={returned?.code} error={error?.message} title={error?.title} />
 
       {invite.email && !wrongProvider && <InvitedAddress email={invite.email} />}
 

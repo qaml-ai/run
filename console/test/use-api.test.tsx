@@ -1,6 +1,6 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import { useApi } from "../web/lib/api";
+import { api, useApi } from "../web/lib/api";
 
 function Read() {
   const { data, error, reload } = useApi<{ value: string }>("/v2/example");
@@ -16,6 +16,7 @@ function Read() {
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  vi.useRealTimers();
 });
 
 it("sets data from a single read", async () => {
@@ -42,4 +43,41 @@ it("keeps newer data when an older read finishes after reload", async () => {
   await act(async () => first.resolve(Response.json({ value: "Older" })));
   expect(screen.getByRole("status").textContent).toBe("Newer");
   expect(fetch).toHaveBeenCalledTimes(2);
+});
+
+it("retries a refused write with the same request and honors the legacy Retry-After header", async () => {
+  vi.useFakeTimers();
+  const fetch = vi.fn()
+    .mockResolvedValueOnce(Response.json({ error: { code: "agent_update_pending" } }, { status: 503, headers: { "Retry-After": "7" } }))
+    .mockResolvedValueOnce(Response.json({ saved: true }));
+  vi.stubGlobal("fetch", fetch);
+  const result = api("/v2/settings", { method: "PATCH", body: { setup: "done" } });
+  await vi.advanceTimersByTimeAsync(6999);
+  expect(fetch).toHaveBeenCalledTimes(1);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(await result).toEqual({ saved: true });
+  expect(fetch.mock.calls[1]).toEqual(fetch.mock.calls[0]);
+});
+
+it("cancels an old DO retry on unmount and never sends it to the page's alert", async () => {
+  vi.useFakeTimers();
+  const fetch = vi.fn(async () => Response.json({ error: { code: "do_update_pending" } }, { status: 503 }));
+  vi.stubGlobal("fetch", fetch);
+  const { unmount } = render(<Read />);
+  await act(() => vi.advanceTimersByTimeAsync(5_000));
+  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(screen.queryByRole("alert")).toBeNull();
+  unmount();
+  await act(() => vi.advanceTimersByTimeAsync(120_000));
+  expect(fetch).toHaveBeenCalledTimes(2);
+});
+
+it("surfaces unrelated failures normally after an update", async () => {
+  vi.useFakeTimers();
+  vi.stubGlobal("fetch", vi.fn()
+    .mockResolvedValueOnce(Response.json({ error: { code: "updating" } }, { status: 503 }))
+    .mockResolvedValueOnce(Response.json({ error: { code: "team_change_pending", message: "Team is syncing" } }, { status: 503 })));
+  render(<Read />);
+  await act(() => vi.advanceTimersByTimeAsync(5_000));
+  expect(screen.getByRole("alert").textContent).toBe("Team is syncing");
 });

@@ -268,6 +268,19 @@ test("completes GitHub OAuth flow, seals HttpOnly cookie, and augments /console/
   const claim = v2Calls.find(c => c.path === "/v2/admin/console/v1-link");
   assert.ok(isDeepStrictEqual(claim?.body, { tenantId: opened.tenantId, apiKeyHash: createHash("sha256").update(apiKey).digest("hex"),
     provider: "github", externalId: "4242", verifiedEmails: ["octocat@github.com"] }));
+
+  // A rollout during account lookup returns to sign-in with a status code and the original destination.
+  const pending = { ...env, V2: { async fetch() {
+    return Response.json({ error: { code: "do_update_pending", message: "Old worker" } }, { status: 503 });
+  } } };
+  const login = await worker.fetch(new Request(origin + "/console/auth/github?next=%2Fconsole%2Fmodels"), pending);
+  const cookies = getSetCookies(login);
+  const loginState = new URL(login.headers.get("location")!).searchParams.get("state");
+  const refused = await worker.fetch(new Request(origin + "/console/auth/callback?code=second&state=" + loginState, {
+    headers: { Cookie: [cookiePair(cookies, "cr_oauth_state"), cookiePair(cookies, "cr_oauth_next")].join("; ") },
+  }), pending);
+  assert.equal(refused.status, 302);
+  assert.equal(refused.headers.get("location"), "/console/sign-in?error=updating&next=%2Fconsole%2Fmodels");
 });
 
 test("GitHub sessions never replace missing verified email with stored account email", async t => {
@@ -1155,6 +1168,18 @@ test("account email at the console ingress", async t => {
       assert.deepEqual(await res.json(), answer);
       assert.equal(res.headers.get("set-cookie"), null);
     }
+  });
+
+  await t.test("a session RPC rollout keeps the retry hint through ingress", async () => {
+    status = 503;
+    answer = { error: { code: "updating", legacyCode: "do_update_pending", retryAfterSeconds: 9 } };
+    const res = await auth("email", undefined, signedIn);
+    assert.equal(res.status, 503);
+    assert.equal(res.headers.get("Retry-After"), "9");
+    assert.deepEqual(await res.json(), { error: {
+      code: "updating", legacyCode: "do_update_pending", retryAfterSeconds: 9, retryable: true,
+      message: "camelRun is updating. Retry in a few seconds.",
+    } });
   });
 
   await t.test("changing a password refreshes the signed-in browser in its current team", async () => {

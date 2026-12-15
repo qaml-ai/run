@@ -1,4 +1,5 @@
 import { Component, lazy, StrictMode, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { CircleCheck, Loader2, LogOut } from "lucide-react";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -13,6 +14,7 @@ import { ErrorAlert } from "@/components/common";
 import { IntegrationsHeader } from "@/components/console-nav";
 import { NavigationPrompt } from "@/components/navigation-prompt";
 import { api, useApi, type Billing, type Me } from "@/lib/api";
+import { retryUpdates, useUpdateStatus } from "@/lib/updating";
 import { setAgentIndexAccount, useAgentIndex } from "@/lib/agent-index";
 import { listedAgents } from "@/lib/agents";
 import { latestRunFailed } from "@/lib/status";
@@ -109,7 +111,39 @@ function LazyScreen({ children }: { children: ReactNode }) {
   );
 }
 
+function UpdateNotice() {
+  const status = useUpdateStatus();
+  const [target, setTarget] = useState<HTMLElement>(document.body);
+  // A modal can stay open while its save waits. Keep Retry inside the active keyboard focus scope.
+  useLayoutEffect(() => {
+    if (!status) return;
+    const place = () => {
+      const dialogs = document.querySelectorAll<HTMLElement>('[role="dialog"][data-open], [role="alertdialog"][data-open]');
+      setTarget(dialogs[dialogs.length - 1] ?? document.body);
+    };
+    place();
+    const observer = new MutationObserver(place);
+    observer.observe(document.body, { childList: true, subtree: true, attributeFilter: ["data-open"] });
+    return () => observer.disconnect();
+  }, [status]);
+  if (!status) return null;
+  return createPortal(
+    <div role="status" aria-live="polite" className="pointer-events-auto bg-card text-card-foreground fixed top-4 left-1/2 z-[100] flex w-max max-w-[95vw] -translate-x-1/2 items-center gap-3 border px-4 py-3 text-sm shadow-md">
+      {status === "manual" ? (
+        <>Still updating. Try again when you’re ready.<Button type="button" size="sm" variant="outline" onClick={retryUpdates}>Retry</Button></>
+      ) : (
+        <><Loader2 className="text-muted-foreground size-4 animate-spin" />Updating, back in a minute</>
+      )}
+    </div>,
+    target,
+  );
+}
+
 export function App() {
+  return <><UpdateNotice /><Session /></>;
+}
+
+function Session() {
   const me = useApi<Me>("/v2/me");
   const path = usePath();
   // An invite link opens signed in or not, outside the console's frame (only the invited address can join with it).

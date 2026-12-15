@@ -1,8 +1,9 @@
-import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { navigate } from "../web/lib/router";
 import { reloadOnChunkError } from "../web/lib/utils";
 import { App } from "../web/main";
+import { Dialog, DialogContent, DialogTitle } from "../web/components/ui/dialog";
 
 vi.mock("react-dom/client", () => ({ createRoot: () => ({ render: vi.fn() }) }));
 
@@ -96,4 +97,42 @@ it("reloads once on a chunk preload error, then lets the error boundary catch a 
     stop();
     sessionStorage.clear();
   }
+});
+
+it("keeps an updating poll neutral for two minutes, then waits for a manual retry", async () => {
+  vi.useFakeTimers();
+  let ready = false;
+  const billing = vi.fn(() => ready ? Response.json({ balanceUsd: 17.45 }) : Response.json({
+    error: { code: "updating", retryAfterSeconds: 10, message: "camelRun is updating. Retry in a few seconds." },
+  }, { status: 503 }));
+  mockSession(path => path === "/console/v2/billing" ? billing() : Response.json({ agents: [] }));
+  history.replaceState(null, "", "/console/unknown");
+  render(<App />);
+  await act(() => vi.advanceTimersByTimeAsync(0));
+  expect(screen.getByText("Updating, back in a minute").getAttribute("role")).toBe("status");
+  expect(screen.queryByText("Something went wrong")).toBeNull();
+  await act(() => vi.advanceTimersByTimeAsync(119_999));
+  expect(billing).toHaveBeenCalledTimes(12);
+  expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+  await act(() => vi.advanceTimersByTimeAsync(1));
+  expect(screen.getByText(/Still updating/).getAttribute("role")).toBe("status");
+  await act(() => vi.advanceTimersByTimeAsync(60_000));
+  expect(billing).toHaveBeenCalledTimes(12);
+  ready = true;
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Retry" })); });
+  expect(billing).toHaveBeenCalledTimes(13);
+  expect(within(screen.getByRole("complementary")).getByText("$17.45")).toBeTruthy();
+  expect(screen.queryByText(/updating/i)).toBeNull();
+});
+
+it("keeps Retry inside an open dialog and available after the dialog closes", async () => {
+  vi.useFakeTimers();
+  vi.stubGlobal("fetch", vi.fn(async () => Response.json({ error: { code: "updating" } }, { status: 503 })));
+  render(<App />);
+  const dialog = render(<Dialog open><DialogContent><DialogTitle>Saving</DialogTitle></DialogContent></Dialog>);
+  await act(() => vi.advanceTimersByTimeAsync(120_000));
+  expect(within(screen.getByRole("dialog")).getByRole("button", { name: "Retry" })).toBeTruthy();
+  dialog.unmount();
+  await act(async () => {});
+  expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
 });

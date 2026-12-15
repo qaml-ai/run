@@ -5,7 +5,7 @@ import { Turnstile } from "@/components/turnstile";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { InfoTip } from "@/components/info-tip";
-import { api, ApiError, useApi, type Me } from "@/lib/api";
+import { api, ApiError, isUpdating, useApi, type Me } from "@/lib/api";
 import {
   countdownLabel, RESEND_COOLDOWN_SECONDS, resendWaitFrom, retryAfterOf, takePasswordChanged, useCountdown, verifyLinkOut,
   type EmailStatus,
@@ -232,6 +232,7 @@ export function EmailVerification({ me }: { me: Me }) {
 
 /** A signed-out send: the server answers the same for every well-formed address, so "sent" means asked. */
 type SignedOutSend =
+  | { kind: "updating" }
   | { kind: "idle" }
   | { kind: "sending" }
   | { kind: "sent" }
@@ -242,6 +243,7 @@ type SignedOutSend =
 
 /** The line under the button: what the last send did. Nothing while idle or sending. */
 function signedOutWords(state: SignedOutSend): string | undefined {
+  if (state.kind === "updating") return "Updating, back in a minute. Please try again shortly.";
   if (state.kind === "sent") return "Sent. Use the link in the newest email.";
   // A limit can be the address's or the network's, so this never claims a link is out: only where to look if one is.
   if (state.kind === "limited") return "Sending is paused after several tries. If a newer email arrived, use its link.";
@@ -301,11 +303,12 @@ export function ResendVerificationLink({ email, label = "Send a new link", varia
   async function send() {
     setState({ kind: "sending" });
     try {
-      await api("/console/auth/email/verify/resend", { method: "POST", body: { email, ...(siteKey ? { turnstileToken } : {}) } });
+      await api("/console/auth/email/verify/resend", { method: "POST", manualRetry: !!siteKey, body: { email, ...(siteKey ? { turnstileToken } : {}) } });
       setState({ kind: "sent" });
       countdown.start(RESEND_COOLDOWN_SECONDS);
       onSent?.();
     } catch (caught) {
+      if (isUpdating(caught)) return setState({ kind: "updating" });
       const status = caught instanceof ApiError ? caught.status : 0;
       if (status === 429) {
         setState({ kind: "limited" });

@@ -78,7 +78,7 @@ export async function handleAccountEmail(request: Request, url: URL, env: Consol
     const result = await h.callV2AdminAccount<{ tenantId: string; accountId?: string; apiKey: string; sessionsNotBefore: number }>(
       env, url.origin, path, payload,
     );
-    if (!result.ok) return h.jsonError(result.status, result.code, result.message, { retryAfterSeconds: result.retryAfterSeconds });
+    if (!result.ok) return h.accountError(result);
     const { tenantId, accountId, apiKey, sessionsNotBefore } = result.data ?? {};
     if (!tenantId || tenantId !== session.tenantId || typeof apiKey !== "string" || !apiKey ||
         (accountId !== undefined && accountId !== session.accountId) || !Number.isFinite(sessionsNotBefore)) {
@@ -94,7 +94,7 @@ export async function handleAccountEmail(request: Request, url: URL, env: Consol
     type Reset = (PasswordAccount & { joinedTeamId?: string }) |
       { apiKey?: undefined; signedIn: false; inviteError: string; invite?: Invite };
     const result = await h.callV2AdminAccount<Reset>(env, url.origin, path, payload);
-    if (!result.ok) return h.jsonError(result.status, result.code, result.message, { retryAfterSeconds: result.retryAfterSeconds });
+    if (!result.ok) return h.accountError(result);
     const account = result.data;
     if (account.apiKey === undefined) {
       const { inviteError, invite } = account;
@@ -113,7 +113,7 @@ export async function handleAccountEmail(request: Request, url: URL, env: Consol
     payload.signupAccountId = await h.readSignup(request, env.CONSOLE_SESSION_SECRET!);
     if (typeof body?.password === "string") payload.password = body.password;
     const result = await h.callV2AdminAccount<Verification>(env, url.origin, path, payload);
-    if (!result.ok) return h.jsonError(result.status, result.code, result.message, { retryAfterSeconds: result.retryAfterSeconds });
+    if (!result.ok) return h.accountError(result);
     const { status, email, signedIn, sameAccount, inviteError, invite, joined } = result.data;
     const verified = { status, email, signedIn, sameAccount, inviteError,
       ...(invite && { invite: { teamName: invite.teamName, inviterName: invite.inviterName } }) };
@@ -130,6 +130,6 @@ export async function handleAccountEmail(request: Request, url: URL, env: Consol
     return Response.json({ ...verified, signedIn: true, joined: { teamId, teamName }, next: "/console/?joined=" + encodeURIComponent(teamId) }, { headers: memberHeaders });
   }
   const result = await h.callV2AdminAccount(env, url.origin, path, payload);
-  if (!result.ok) return h.jsonError(result.status, result.code, result.message, { retryAfterSeconds: result.retryAfterSeconds });
+  if (!result.ok) return h.accountError(result);
   return Response.json(result.data, { status: result.status, headers });
 }

@@ -99,7 +99,7 @@ function StartEval({ set, close }: { set: EvalSet; close: () => void }) {
   const [budget, setBudget] = useState("");
   const [trials, setTrials] = useState("1");
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string>();
+  const [error, setError] = useState<string | Error>();
   const guard = useSheetGuard(!!budget || trials !== "1" || variants !== baseline, close, "Your eval hasn’t started.", { busy });
 
   async function start(event: FormEvent) {
@@ -112,12 +112,12 @@ function StartEval({ set, close }: { set: EvalSet; close: () => void }) {
     setBusy(true);
     try {
       const { id } = await api<EvalRunView>("/v2/evals/runs", {
-        method: "POST", body: { evalSet: set.slug, version: set.version, variants: configs, trials: Number(trials), budget: { maxSpendUsd: Number(budget) } },
+        method: "POST", manualRetry: true, body: { evalSet: set.slug, version: set.version, variants: configs, trials: Number(trials), budget: { maxSpendUsd: Number(budget) } },
       });
       guard.release();
       navigate(`evals?set=${encodeURIComponent(set.slug)}&run=${encodeURIComponent(id)}`);
     } catch (e) {
-      setError((e as Error).message);
+      setError(e as Error);
       setBusy(false);
     }
   }

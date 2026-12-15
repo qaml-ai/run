@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { tickIndices } from "../web/components/charts";
 import type { AgentSummary, AgentUsage, UsageByAgentResponse, UsageDay } from "../web/lib/api";
@@ -549,12 +549,21 @@ describe("usage by agent", () => {
   it("says plainly when the account's data can't split by agent yet", async () => {
     history.replaceState(null, "", "/console/usage");
     const message = "Spend by agent isn't available on this account yet. Try again later today.";
-    stubSplit(() => new Response(JSON.stringify({ error: { code: "usage_by_agent_unavailable", message } }), {
-      status: 503, headers: { "Content-Type": "application/json" },
-    }));
+    vi.useRealTimers();
+    vi.useFakeTimers({ now: NOW });
+    let updating = true;
+    const fetch = stubSplit(() => updating
+      ? Response.json({ error: { code: "usage_by_agent_unavailable", message } }, { status: 503 })
+      : json({ days }));
     render(<UsagePage />);
-
-    expect(await screen.findByText(message)).toBeTruthy();
+    await act(() => vi.advanceTimersByTimeAsync(4999));
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByText(message)).toBeNull();
+    updating = false;
+    const before = fetch.mock.calls.length;
+    await act(() => vi.advanceTimersByTimeAsync(1));
+    expect(fetch.mock.calls.length).toBe(before + 2);
+    expect(screen.getByText(message)).toBeTruthy();
     expect(screen.queryByRole("alert")).toBeNull();
   });
 

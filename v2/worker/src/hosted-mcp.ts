@@ -70,6 +70,7 @@ import { readMeView } from "./tenant/me-view.ts";
 import type { RepoRecord } from "./tenant/shared.ts";
 import {
   ApiError,
+  asUpdatingError,
   extractApiError,
   type AuthContext,
   type Env,
@@ -86,7 +87,7 @@ export const AGENT_MCP_CORS: Record<string, string> = {
   "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
   "Access-Control-Allow-Headers":
     "Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version, Last-Event-ID",
-  "Access-Control-Expose-Headers": "WWW-Authenticate, Mcp-Session-Id, MCP-Protocol-Version",
+  "Access-Control-Expose-Headers": "WWW-Authenticate, Mcp-Session-Id, MCP-Protocol-Version, Retry-After",
 };
 
 const MAX_BODY = 8 * 1024 * 1024;
@@ -612,6 +613,8 @@ async function authenticateMcpRequest(
         mcpJsonResponse({ jsonrpc: "2.0", error: { code: -32600, message: `A message is at most ${MAX_BODY} bytes` }, id: null }, 413),
       );
     }
+    const update = asUpdatingError(err);
+    if (update) return fail(mcpJsonResponse({ error: update }, 503, { "Retry-After": String(update.retryAfterSeconds) }));
     const apiErr = extractApiError(err);
     if (apiErr?.status === 401) return unauthorized();
     if (apiErr && agentIdOrKey !== undefined) {
@@ -801,13 +804,18 @@ function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-
 const toolTextResult = (value: string, isError = false, structuredContent?: Record<string, unknown>): CallToolResult =>
   pickDefined({
     content: [{ type: "text" as const, text: value }],
     isError: isError || undefined,
     structuredContent,
   }) as CallToolResult;
+
+// tools/call can already be streaming. Give text-only clients the same retry details as structured clients.
+function updatingToolResult(err: unknown): CallToolResult | undefined {
+  const error = asUpdatingError(err);
+  if (error) return toolTextResult(JSON.stringify({ error }), true, { error });
+}
 
 function createProgressReporter(extra: McpExtra) {
   const token = extra._meta?.progressToken;
@@ -1432,6 +1440,8 @@ export function createTenantMcpServer(
             ? withoutItemSpend(raw) : raw;
           return toolTextResult(options.skipCap ? JSON.stringify(result) : cappedResultText(result));
         } catch (err) {
+          const update = updatingToolResult(err);
+          if (update) return update;
           const rawErr = errorText(err);
           const safeErr = options.sensitive ? scrubSecretsFromText(rawErr, collectSensitiveStrings(args)) : rawErr;
           return toolTextResult(auth.kind === "oauth" ? hideSpendLimitAmounts(safeErr) : safeErr, true);
@@ -2215,7 +2225,7 @@ export async function servePerAgentMcp(
       } catch (err) {
         const apiErr = extractApiError(err);
         if (!started && apiErr?.status === 429) return toolTextResult(`The agent is busy: ${apiErr.message}. Try again shortly.`, true);
-        return toolTextResult(errorText(err), true);
+        return updatingToolResult(err) ?? toolTextResult(errorText(err), true);
       } finally {
         for (const id of askedIds) waitingElicitations.delete(id);
       }

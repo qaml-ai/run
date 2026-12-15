@@ -86,17 +86,15 @@ function useAgentUsage(days: number, open: boolean): AgentReads | undefined {
   const [reads, setReads] = useState<AgentReads>();
   useEffect(() => {
     if (!open) return;
-    let live = true;
-    const read = (range: number) => api<UsageByAgentResponse>(`/v2/usage?days=${range}&by=agent&limit=${AGENT_LIMIT}`);
+    const controller = new AbortController();
+    const read = (range: number) => api<UsageByAgentResponse>(`/v2/usage?days=${range}&by=agent&limit=${AGENT_LIMIT}`, { signal: controller.signal });
     void Promise.allSettled([read(days), days > 1 ? read(2 * days) : undefined]).then(([range, doubled]) => {
-      if (!live) return;
+      if (controller.signal.aborted) return;
       setReads(range.status === "rejected"
         ? { days, error: range.reason instanceof ApiError ? range.reason : new ApiError(0, String(range.reason)) }
         : { days, current: range.value, doubled: doubled.status === "fulfilled" ? doubled.value : undefined });
     });
-    return () => {
-      live = false;
-    };
+    return () => controller.abort();
   }, [days, open]);
   return reads;
 }
@@ -447,7 +445,7 @@ function ByAgent({ reads, today }: { reads?: AgentReads; today: string }) {
   const [all, setAll] = useState(false);
   const data = reads?.current;
   // While an update rolls out (up to a day), the account's data can run code from before the split: not an error.
-  const unavailable = reads?.error?.code === "usage_by_agent_unavailable" || (!!data && !hasAgentSplit(data));
+  const unavailable = !!data && !hasAgentSplit(data);
   if (unavailable) {
     return (
       <TableFrame className="text-muted-foreground px-3 py-6 text-center text-[13px]/5">

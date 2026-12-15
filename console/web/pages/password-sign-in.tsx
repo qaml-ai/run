@@ -4,7 +4,7 @@ import { ErrorAlert } from "@/components/common";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { api } from "@/lib/api";
+import { api, isUpdating } from "@/lib/api";
 import { carryEmail, takeCarriedEmail } from "@/lib/account-email";
 import { navigate } from "@/lib/router";
 import { Turnstile } from "@/components/turnstile";
@@ -114,7 +114,7 @@ export function PasswordForm({
   const [email, setEmail] = useState(() => defaultEmail ?? takeCarriedEmail());
   const forgotHref = forgotPasswordHref ?? (forgotPassword ? `/console/forgot-password${location.search}` : undefined);
   const [password, setPassword] = useState("");
-  const [error, setError] = useState("");
+  const [error, setError] = useState<string | { message: string }>("");
   // The server turned the email and password down (not just an empty form).
   const [refused, setRefused] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -133,7 +133,7 @@ export function PasswordForm({
     setRefused(false);
     try {
       const result = await api<{ next?: string; pendingVerification?: boolean }>("/console/auth/password", {
-        method: "POST",
+        method: "POST", manualRetry: !!turnstileSiteKey,
         body: {
           email: email.trim(),
           password,
@@ -145,6 +145,7 @@ export function PasswordForm({
       if (finish) await finish(result);
       else finishSignIn(acceptedNext(result.next, next), onSignedIn);
     } catch (caught) {
+      if (isUpdating(caught)) return setError(caught);
       if (onRefused?.(caught)) return;
       setError((caught as Error).message);
       setRefused(true);
@@ -246,7 +247,7 @@ export function SignUpForm({
   const [name, setName] = useState("");
   const [email, setEmail] = useState(defaultEmail ?? "");
   const [password, setPassword] = useState("");
-  const [error, setError] = useState("");
+  const [error, setError] = useState<string | { message: string }>("");
   const [busy, setBusy] = useState(false);
   const [turnstileToken, setTurnstileToken] = useState("");
   const [challengeAttempt, setChallengeAttempt] = useState(0);
@@ -265,7 +266,7 @@ export function SignUpForm({
     setError("");
     try {
       const result = await api<{ next?: string; pendingVerification?: boolean }>("/console/auth/signup", {
-        method: "POST",
+        method: "POST", manualRetry: !!turnstileSiteKey,
         body: {
           email: email.trim(),
           password,
@@ -282,6 +283,7 @@ export function SignUpForm({
       if (finish) await finish(result);
       else finishSignIn(acceptedNext(result.next, next), onSignedIn);
     } catch (caught) {
+      if (isUpdating(caught)) return setError(caught);
       if (onRefused?.(caught)) return;
       setError((caught as Error).message);
     } finally {

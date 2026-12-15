@@ -89,6 +89,7 @@ function renderBilling(overrides: Partial<Billing> = {}) {
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  vi.useRealTimers();
 });
 
 describe("API key settings", () => {
@@ -545,9 +546,15 @@ describe("default model", () => {
   });
 
   it("explains, without a picker, when the account can't set one yet", async () => {
-    renderDefault(() => new Response(JSON.stringify({ error: { code: "settings_unavailable", message: "Not yet" } }), { status: 503 }));
-
-    const note = await screen.findByText(/^You can choose one here once your account finishes updating, within a day\./);
+    vi.useFakeTimers();
+    let updating = true;
+    renderDefault(() => Response.json({ error: { code: updating ? "settings_unavailable" : "unavailable", message: "Not yet" } }, { status: 503 }));
+    await act(() => vi.advanceTimersByTimeAsync(4999));
+    expect(screen.queryByText(/^You can choose one here/)).toBeNull();
+    expect(picker()).toBeUndefined();
+    updating = false;
+    await act(() => vi.advanceTimersByTimeAsync(1));
+    const note = screen.getByText(/^You can choose one here once your account finishes updating, within a day\./);
     expect(note.textContent).toContain("Until then, agents that follow the default use azure/gpt-6.1-terra.");
     expect(picker()).toBeUndefined();
   });

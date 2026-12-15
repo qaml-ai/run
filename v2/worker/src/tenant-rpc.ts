@@ -1,7 +1,9 @@
 import type { TenantDO } from "./tenant-do.ts";
 import { apiError } from "./lib/error-codes.ts";
 import { retryWhileTenantBindingPending, tenantBindingPendingError } from "./lib/transfer-window.ts";
-import { ApiError, extractApiError, type Env, type RpcStub } from "./types.ts";
+import { ApiError, isMissingRpcMethod, type Env, type RpcStub } from "./types.ts";
+
+export { isMissingRpcMethod };
 
 /** Runs a TenantDO RPC and converts a missing-method error during deferred rollout into `do_update_pending`. */
 export async function callTenantRpcOrPending<T>(
@@ -17,16 +19,6 @@ export async function callTenantRpcOrPending<T>(
     }
     throw err;
   }
-}
-
-/** Workerd names the absent method when a deferred object is still on an older release. */
-export function isMissingRpcMethod(error: unknown, method?: string): boolean {
-  const api = extractApiError(error);
-  if (api) return api.code === "method_not_found" || api.code === "rpc_method_not_found";
-  const match = error instanceof Error
-    ? /RPC receiver does not implement the method ["']([^"']+)["']/i.exec(error.message)
-    : null;
-  return match !== null && (!method || match[1] === method);
 }
 
 /** Direct TenantDO stub without transfer-window retry (for tests and rehearsal A/B comparisons). */

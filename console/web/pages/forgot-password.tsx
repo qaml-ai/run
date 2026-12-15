@@ -8,7 +8,7 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { api, ApiError, useApi } from "@/lib/api";
+import { api, ApiError, isUpdating, useApi } from "@/lib/api";
 import { countdownLabel, nextParam, RESEND_COOLDOWN_SECONDS, retryAfterOf, takeCarriedEmail, useCountdown } from "@/lib/account-email";
 import { navigate } from "@/lib/router";
 
@@ -30,7 +30,7 @@ interface Methods {
 async function requestReset(email: string, siteKey: string | null | undefined, turnstileToken: string) {
   const next = nextParam();
   await api("/console/auth/password/forgot", {
-    method: "POST",
+    method: "POST", manualRetry: !!siteKey,
     body: { email, ...(next ? { next } : {}), ...(siteKey ? { turnstileToken } : {}) },
   });
 }
@@ -85,7 +85,7 @@ function ForgotForm({ email, setEmail, siteKey, onSent }: {
   onSent: (email: string) => void;
 }) {
   const [problem, setProblem] = useState<string>();
-  const [error, setError] = useState<string>();
+  const [error, setError] = useState<string | { message: string }>();
   const [limited, setLimited] = useState(false);
   const [busy, setBusy] = useState(false);
   const [turnstileToken, setTurnstileToken] = useState("");
@@ -111,7 +111,7 @@ function ForgotForm({ email, setEmail, siteKey, onSent }: {
     } catch (caught) {
       const words = forgotProblem(caught);
       setProblem(words.field);
-      setError(words.form);
+      setError(isUpdating(caught) ? caught : words.form);
       if (words.limited) {
         setLimited(true);
         wait.start(words.limited);
@@ -205,6 +205,7 @@ function CheckEmail({ email, siteKey, onChangeEmail }: { email: string; siteKey?
       countdown.start(RESEND_COOLDOWN_SECONDS);
     } catch (caught) {
       const words = forgotProblem(caught);
+      if (isUpdating(caught)) return setError("Updating, back in a minute. Please try again shortly.");
       setError(words.limited ? `Too many tries. ${LIMITED_WORDS}` : words.form ?? words.field);
       if (words.limited) countdown.start(words.limited);
     } finally {

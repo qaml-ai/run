@@ -64,6 +64,25 @@ describe("v2 console sign-in (GitHub, Google, Email/Password)", () => {
     });
   });
 
+  it("keeps a challenged sign-in available for a fresh submit during an update", async () => {
+    const signIn = vi.fn()
+      .mockResolvedValueOnce(json({ error: { code: "updating" } }, 503))
+      .mockResolvedValueOnce(json({ ok: true }));
+    vi.stubGlobal("fetch", async (path: string) => path === "/console/auth/methods"
+      ? json({ password: true, turnstile_site_key: "test-site-key" }) : signIn());
+    const onSignedIn = vi.fn();
+    render(<SignIn onSignedIn={onSignedIn} />);
+    fireEvent.change(await screen.findByLabelText("Email"), { target: { value: "ada@example.com" } });
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "test-password" } });
+    const button = screen.getByRole("button", { name: "Sign in with email" });
+    fireEvent.click(button);
+    expect((await screen.findByText(/Updating, back in a minute/)).getAttribute("role")).toBe("status");
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(signIn).toHaveBeenCalledTimes(1);
+    fireEvent.click(button);
+    await waitFor(() => expect(onSignedIn).toHaveBeenCalledTimes(1));
+  });
+
   it("switches to sign-up at /console/signup and creates an account via POST /console/auth/signup", async () => {
     const fetchMock = vi.fn(async (path: string, _init?: RequestInit) => {
       if (path === "/console/auth/methods") return json({ github: true, google: true, password: true, signup: true });
@@ -418,6 +437,16 @@ describe("sign-in and sign-up copy and validation", () => {
     expect(screen.getByText(/^Have an account\?/)).toBeTruthy();
     expect(screen.getByRole("button", { name: "Sign in" })).toBeTruthy();
     expect(screen.queryByRole("heading", { level: 1, name: "camelRun" })).toBeNull();
+  });
+
+  it("offers a fresh sign-in at the original destination after an update during OAuth", async () => {
+    history.replaceState(null, "", "/console/sign-in?error=updating&next=%2Fconsole%2Fmodels");
+    stubSignInMethods();
+    render(<SignIn onSignedIn={() => {}} />);
+    const link = await screen.findByRole("link", { name: /Continue with GitHub/ });
+    expect(link.getAttribute("href")).toContain("next=%2Fconsole%2Fmodels");
+    expect(screen.getByRole("status").textContent).toContain("Updating, back in a minute");
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 
   it("renders a cancellation sentence for access_denied", async () => {

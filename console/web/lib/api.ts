@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { isUpdatingCode } from "../../../v2/shared/updating";
+import { withUpdateRetry, waitingForUpdate } from "./updating";
 
 export interface WebProviders { enabled?: boolean; order?: ("context" | "firecrawl")[] }
 
@@ -29,20 +31,28 @@ export class ApiError extends Error {
   }
 }
 
-export async function api<T = any>(
-  path: string,
-  init: { method?: string; body?: unknown; headers?: Record<string, string>; signal?: AbortSignal } = {},
-): Promise<T> {
-  return (await request<T>(path, init)).value;
+export function isUpdating(error: unknown): error is { code: string; message: string } {
+  // Stored run errors carry code and message without an HTTP status.
+  return !!error && typeof error === "object" && "code" in error && "message" in error && typeof error.message === "string"
+    && (!("status" in error) || error.status === 503) && isUpdatingCode(error.code, error.message);
 }
 
-async function request<T>(
+export function fetchConsole(target: string, init: RequestInit) {
+  return withUpdateRetry(() => fetch(target, init), init.signal);
+}
+
+export async function api<T = any>(
   path: string,
-  init: { method?: string; body?: unknown; headers?: Record<string, string>; signal?: AbortSignal } = {},
-): Promise<{ value: T; headers: Headers }> {
+  init: {
+    method?: string; body?: unknown; headers?: Record<string, string>; signal?: AbortSignal;
+    /** A single-use challenge or a submission that may already have started paid work needs a fresh submit. */
+    manualRetry?: boolean;
+  } = {},
+): Promise<T> {
   const method = init.method ?? (init.body === undefined ? "GET" : "POST");
   const target = v2Path(path);
-  const response = await fetch(target, {
+  const send = init.manualRetry ? fetch : fetchConsole;
+  const response = await send(target, {
     method,
     credentials: "same-origin",
     signal: init.signal,
@@ -80,7 +90,7 @@ async function request<T>(
       typeof errObj?.starterCreditModel === "string" ? errObj.starterCreditModel : undefined,
     );
   }
-  return { value: value as T, headers: response.headers };
+  return value as T;
 }
 
 /**
@@ -119,30 +129,37 @@ export function useApi<T>(path: string | undefined, intervalMs?: number) {
   const [loading, setLoading] = useState(!!path);
   // Reads can land out of order (a poll that started before a save, then the save's own reload): a read that started
   // before the last one applied is dropped, so an older answer never replaces a newer one.
+  const controller = useRef<AbortController | null>(null);
   const started = useRef(0);
   const applied = useRef(0);
   const reload = useCallback(async () => {
-    if (!path) return;
+    const signal = controller.current?.signal;
+    // Polls must not start fresh retry windows while this read waits for an update.
+    if (!path || !signal || signal.aborted || waitingForUpdate(signal)) return;
     const mine = ++started.current;
     try {
-      const value = await api<T>(path);
-      if (mine < applied.current) return;
+      const value = await api<T>(path, { signal });
+      if (signal.aborted || mine < applied.current) return;
       applied.current = mine;
       setData(value);
       setError(undefined);
     } catch (caught) {
-      if (mine < applied.current) return;
+      if (signal.aborted || mine < applied.current) return;
       applied.current = mine;
       setError(caught instanceof ApiError ? caught : new ApiError(0, String(caught)));
     } finally {
-      setLoading(false);
+      if (!signal.aborted) setLoading(false);
     }
   }, [path]);
   useEffect(() => {
+    const current = controller.current = new AbortController();
     setLoading(!!path);
     void reload();
-    if (!intervalMs || !path) return;
-    return pollWhileVisible(reload, intervalMs);
+    const stop = intervalMs && path ? pollWhileVisible(reload, intervalMs) : undefined;
+    return () => {
+      current.abort();
+      stop?.();
+    };
   }, [reload, intervalMs, path]);
   return { data, error, loading, reload };
 }

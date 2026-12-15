@@ -15,6 +15,7 @@ import { usePath } from "@/lib/router";
 import { startNext } from "@/lib/onboarding";
 import { consoleLoginUrl, signupSource } from "@/lib/signup-source";
 import { PasswordForm, SignUpForm } from "@/pages/password-sign-in";
+import { isUpdatingCode } from "../../../v2/shared/updating";
 
 /**
  * The words for a failed sign-in. The server sends a short sentence ("GitHub sign-in was cancelled"); an identity
@@ -23,7 +24,7 @@ import { PasswordForm, SignUpForm } from "@/pages/password-sign-in";
  */
 export function signInError(raw: string, { email = false, lostApp = false }: { email?: boolean; lostApp?: boolean } = {}): string {
   const text = raw.trim();
-  if (!text) return "";
+  if (!text || isUpdatingCode(text)) return "";
   const again = email ? "Try again, or sign in with email." : "Try again.";
   const provider = (name: string) => (name.toLowerCase() === "github" ? "GitHub" : "Google");
   const cancelled = /^(github|google) sign-in was cancelled/i.exec(text);
@@ -39,6 +40,14 @@ export function signInError(raw: string, { email = false, lostApp = false }: { e
   if (text === "access_denied") return `Sign-in was cancelled. ${again}`;
   if (/^[a-z0-9_.-]+$/i.test(text)) return `Sign-in didn't finish. ${again}`;
   return /[.!?]$/.test(text) ? text : `${text}.`;
+}
+
+/** The provider's one-use code was already exchanged. Offer a fresh sign-in. */
+export function SignInNotice({ code, error, title }: { code?: string | null; error?: string; title?: string }) {
+  if (!error && isUpdatingCode(code)) {
+    return <p role="status" className="text-muted-foreground text-center text-sm">Updating, back in a minute. Please sign in again shortly.</p>;
+  }
+  return <ErrorAlert error={error} title={title} className="mb-0" />;
 }
 
 type Mode = "signin" | "signup";
@@ -113,7 +122,7 @@ export function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
           </p>
         </div>
 
-        <ErrorAlert error={oauthError || error || undefined} title="Sign-in didn't finish" className="mb-0" />
+        <SignInNotice code={query.get("error")} error={oauthError || error || undefined} title="Sign-in didn't finish" />
 
         {methods.loading && !methods.data && (
           <div className="flex flex-col gap-6" aria-busy="true">

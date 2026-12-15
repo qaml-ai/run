@@ -8,6 +8,7 @@
  * - Proxies `/console/v2/*` -> `/v2/*` on `env.V2` with Bearer injection and CSRF protection (`X-Agent-Runtime-Console: 1` + same-origin)
  */
 
+import { isUpdatingCode, updatingError } from "../shared/updating.ts";
 import { normalizeConsoleEmail } from "../shared/console-email.ts";
 import { sha256Hex } from "../shared/sha256.ts";
 import { inviteErrorPath, isTeamInviteError } from "../shared/team-invites.ts";
@@ -491,8 +492,12 @@ function isSameOriginMutation(request: Request, url: URL): boolean {
 }
 
 function jsonError(status: number, code: string, message: string,
-  extra: { headers?: Record<string, string>; retryAfterSeconds?: number } = {}): Response {
+  extra: { headers?: Record<string, string>; retryAfterSeconds?: number; legacyCode?: string } = {}): Response {
   const { headers, retryAfterSeconds } = extra;
+  if (status === 503 && isUpdatingCode(code)) {
+    const error = updatingError(extra.legacyCode ?? code, retryAfterSeconds);
+    return Response.json({ error }, { status, headers: { "Cache-Control": "no-store", ...headers, "Retry-After": String(error.retryAfterSeconds) } });
+  }
   return Response.json(
     { error: { code, message, ...(retryAfterSeconds !== undefined && { retryAfterSeconds }) } },
     { status, headers: { "Cache-Control": "no-store", ...(headers ?? {}) } },
@@ -577,12 +582,21 @@ async function discoverGoogleOidc(issuer: string): Promise<OidcDiscovery> {
   return value;
 }
 
+type AccountError = {
+  ok: false; status: number; code: string; message: string; next?: string;
+  retryAfterSeconds?: number; legacyCode?: string; signupAccountId?: string;
+};
+
+function accountError(result: AccountError) {
+  return jsonError(result.status, result.code, result.message, result);
+}
+
 async function callV2AdminAccount<T>(
   env: ConsoleEnv,
   origin: string,
   path: string,
   body: Record<string, unknown>,
-): Promise<{ ok: true; status: number; data: T } | { ok: false; status: number; code: string; message: string; next?: string; retryAfterSeconds?: number; signupAccountId?: string }> {
+): Promise<{ ok: true; status: number; data: T } | AccountError> {
   const res = await env.V2.fetch(
     new Request(new URL(path, origin), {
       method: "POST",
@@ -596,17 +610,17 @@ async function callV2AdminAccount<T>(
   );
   const parsed = (await res.json().catch(() => null)) as Record<string, unknown> | null;
   if (!res.ok) {
-    const errObj = parsed?.error as { code?: string; message?: string; retryAfterSeconds?: number } | string | undefined;
+    const errObj = parsed?.error as Partial<AccountError> | string | undefined;
     const message = typeof errObj === "string"
       ? errObj
       : typeof errObj?.message === "string"
         ? errObj.message
         : `Sign-in failed (HTTP ${res.status})`;
     const code = typeof errObj === "object" && typeof errObj?.code === "string" ? errObj.code : "auth_error";
-    const retryAfterSeconds = typeof errObj === "object" && res.status === 429 ? errObj?.retryAfterSeconds : undefined;
+    const retryAfterSeconds = typeof errObj === "object" && (res.status === 429 || isUpdatingCode(code)) ? errObj?.retryAfterSeconds : undefined;
     const signupAccountId = typeof parsed?.signupAccountId === "string" && parsed.signupAccountId ? parsed.signupAccountId : undefined;
     return { ok: false, status: res.status, code, message, next: typeof parsed?.next === "string" ? safeNextPath(parsed.next) : undefined,
-      retryAfterSeconds, signupAccountId };
+      legacyCode: typeof errObj === "object" ? errObj?.legacyCode : undefined, retryAfterSeconds, signupAccountId };
   }
   // A successful sign-in also identifies the Worker version, before the new cookie's first request.
   if (parsed?.apiKey && (path.endsWith("/oauth-login") || path.endsWith("/password-login") || path.endsWith("/password-signup"))) {
@@ -630,7 +644,7 @@ async function teamsAvailable(env: ConsoleEnv, url: URL) {
   if (!env.ADMIN_SECRET || (teamsOffUntil.get(url.origin) ?? 0) > Date.now()) return false;
   const result = await callV2AdminAccount<{ teamsEnabled?: boolean }>(env, url.origin, sessionPath, { action: "status" });
   if (result.ok && result.data?.teamsEnabled === true) return true;
-  if (!result.ok && (result.status >= 500 || result.code === "unauthorized" || result.code === "forbidden")) return jsonError(result.status, result.code, result.message);
+  if (!result.ok && (result.status >= 500 || result.code === "unauthorized" || result.code === "forbidden")) return accountError(result);
   noteConsoleTeams(url.origin, false);
   return false;
 }
@@ -666,7 +680,7 @@ export async function loadConsoleSession(request: Request, env: ConsoleEnv): Pro
   if (!result.ok) {
     if (result.status === 401) return sessionRefused(url);
     if (result.status !== 404 || (result.code !== "not_found" && result.code !== "auth_error")) {
-      return jsonError(result.status, result.code, result.message);
+      return accountError(result);
     }
   }
   if (!result.ok || !result.data?.accountId) {
@@ -702,7 +716,7 @@ async function teamAuthRoute(request: Request, env: ConsoleEnv, url: URL, operat
   const accountId = session?.accountId;
   if (operation === "status") {
     const res = await lookupInviteStatus(env, url, request, token, session);
-    if (!res.ok) return attachCookie(jsonError(res.status, res.code, res.message), cookie);
+    if (!res.ok) return attachCookie(accountError(res), cookie);
     const signedIn = res.data.status === "valid" ? res.data.signedIn ?? null
       : accountId ? { name: session!.name, email: session!.email } : null;
     return attachCookie(Response.json({ ...res.data, signedIn },
@@ -712,12 +726,12 @@ async function teamAuthRoute(request: Request, env: ConsoleEnv, url: URL, operat
   if (operation === "list") {
     const res = await callV2AdminAccount(env, url.origin, "/v2/admin/console/teams",
       { accountId, tenantId: session.tenantId, issuedAt: issuedAt(session) });
-    return attachCookie(res.ok ? Response.json(res.data, { headers: { "Cache-Control": "no-store" } }) : jsonError(res.status, res.code, res.message), cookie);
+    return attachCookie(res.ok ? Response.json(res.data, { headers: { "Cache-Control": "no-store" } }) : accountError(res), cookie);
   }
   const teamId = operation === "switch" ? (await request.json().catch(() => null) as { teamId?: unknown } | null)?.teamId : undefined;
   const res = await callV2AdminAccount<MemberSession>(env, url.origin, operation === "switch" ? sessionPath : "/v2/admin/console/invite-accept",
     { accountId, issuedAt: issuedAt(session), action: operation, token, teamId });
-  if (!res.ok) return attachCookie(jsonError(res.status, res.code, res.message), cookie);
+  if (!res.ok) return attachCookie(accountError(res), cookie);
   const updated = await replaceSession(env, url, session, res.data);
   if (updated instanceof Response) return updated;
   return attachCookie(Response.json({ team: res.data.team }, { headers: { "Cache-Control": "no-store" } }), updated.cookie);
@@ -759,7 +773,7 @@ async function oauthCallbackContext(request: Request, env: ConsoleEnv, provider:
   };
   const refusedSignIn = async (code: string, message: string, clear: string[]) => {
     const expired = isTeamInviteError(code) ? [...clear, ...clearSessionCookies(new URL(request.url))] : clear;
-    return await failInvite(code, expired) ?? failAuthRedirect(message, expired, next);
+    return await failInvite(code, expired) ?? failAuthRedirect(isUpdatingCode(code) ? "updating" : message, expired, next);
   };
   return { cookies, next, pending, signup, failInvite, refusedSignIn };
 }
@@ -820,7 +834,7 @@ function createPasswordSessionCookie(data: AdminAccountResult, secret: string, u
 
 const accountEmailHelpers = {
   readSignup, clearSignup,
-  authContext, callV2AdminAccount, isSameOriginMutation, jsonError, readConsoleSessionFromRequest, safeNextPath, signedInHeaders,
+  accountError, authContext, callV2AdminAccount, isSameOriginMutation, jsonError, readConsoleSessionFromRequest, safeNextPath, signedInHeaders,
   pendingAuthorize: (request: Request, secret: string) => openPendingAuthorize(parseCookies(request.headers.get("cookie")), secret),
 };
 export type AccountEmailHelpers = typeof accountEmailHelpers;
@@ -1245,7 +1259,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
         return Response.json({ error: { code: acct.code, message: acct.message }, next: acct.next },
           { status: acct.status, headers });
       }
-      return jsonError(acct.status, acct.code, acct.message);
+      return accountError(acct);
     }
     const next = signInDestination(acct.data, body?.teamInvite, typeof body?.next === "string" ? safeNextPath(body.next) : undefined,
       await openPendingAuthorize(parseCookies(request.headers.get("cookie")), env.CONSOLE_SESSION_SECRET!));
@@ -1302,7 +1316,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
         return Response.json({ error: { code: acct.code, message: acct.message }, next },
           { status: acct.status, headers: { "Cache-Control": "no-store" } });
       }
-      return jsonError(acct.status, acct.code, acct.message);
+      return accountError(acct);
     }
     if ("pendingVerification" in acct.data) {
       const headers = signedOutHeaders(url);
@@ -1409,7 +1423,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
     if (canReland && session && targetPath === "/v2/me" && request.method === "GET" && upstream.status === 401) {
       const landing = await callV2AdminAccount<MemberSession>(env, url.origin, sessionPath,
         { action: "landing", accountId: session.accountId, issuedAt: issuedAt(session) });
-      if (!landing.ok && landing.status !== 401) return jsonError(landing.status, landing.code, landing.message);
+      if (!landing.ok && landing.status !== 401) return accountError(landing);
       if (landing.ok && landing.data?.accountId) {
         const updated = await replaceSession(env, url, session, landing.data);
         if (updated instanceof Response) return updated;

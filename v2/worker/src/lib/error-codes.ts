@@ -500,6 +500,7 @@ export const API_ERROR_CODES = {
   unknown_thread: { status: 404 },
   unknown_tool: { status: 404 },
   unsupported_task: { status: 400 },
+  updating: { status: 503, retryable: true },
   upgrade_required: { status: 426 },
   upload_failed: { status: 409 },
   upload_part_refused: { status: 409 },

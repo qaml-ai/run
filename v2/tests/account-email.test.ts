@@ -605,7 +605,9 @@ test("account verification and recovery in workerd", { timeout: 180_000 }, async
     assert.equal((await outbox()).length, count);
     for (const [path, body] of [["resend", person], ["resend", { email: person.email }], ["verify", {}], ["reset-check", {}],
       ["reset", { password }], ["password-change", { ...person, password, currentPassword: password }]] as const) {
-      assert.equal((await ok<{ error: { code: string } }>(route(path, body), 503)).error.code, "account_email_unavailable");
+      const { error } = await ok<{ error: { code: string; legacyCode: string } }>(route(path, body), 503);
+      assert.equal(error.legacyCode, "account_email_unavailable");
+      assert.equal(error.code, "updating");
     }
     await post("/_test/skew", false);
   });

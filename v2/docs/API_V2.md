@@ -21,6 +21,18 @@ Standard error envelope:
 { "error": { "code": "...", "message": "..." } }
 ```
 
+After a deploy a Durable Object can still run the previous release. A request that needs the new release
+returns HTTP 503 with `Retry-After` in seconds and the same delay in the body.
+
+```json
+{ "error": { "code": "updating", "legacyCode": "do_update_pending", "message": "camelRun is updating. Retry in a few seconds.", "retryable": true, "retryAfterSeconds": 5 } }
+```
+
+Use `error.code` for new clients. When translating an older code, the service preserves it in `error.legacyCode`.
+During a rollout older servers may still send `do_update_pending` or `agent_update_pending` as the code.
+Hosted MCP returns this envelope before streaming starts. During a tool call it sets `isError: true` and
+returns the same envelope in both `structuredContent` and JSON text.
+
 ---
 
 ## 2. Core Endpoints
@@ -85,7 +97,7 @@ older grants and unused codes that predate the change and have no account ID.
 | `team_full`, `team_membership_limit` | 409, the team has 100 members or the person already belongs to 50 teams |
 | `team_invite_expired`, `team_invite_revoked` | 410, the invite expired or the link was revoked or replaced |
 | `team_invite_rate_limited` | 429, retry the resend after `Retry-After` seconds |
-| `team_change_pending`, `do_update_pending` | 503, retry while a membership change is syncing or a Durable Object is updating |
+| `team_change_pending`, `updating` | 503, retry while a membership change is syncing or a Durable Object is updating |
 
 ### Tenants, Keys, Providers, Billing & Definitions
 - `POST /v2/tenants` (admin): `{ name, initialCreditsUsd?: number }` -> `{ tenantId, name, apiKey, balanceUsd }`
@@ -98,7 +110,7 @@ older grants and unused codes that predate the change and have no account ID.
   PATCH accepts `{"webProviders":{"enabled":true,"order":["context","firecrawl"]}}` or `{"webProviders":null}`.
   Both properties are optional. A supplied order is a nonempty, unique subset in preference order.
   The object replaces the previous setting. Null resets it. An older account object refuses the write with
-  `do_update_pending` during rollout.
+  `updating` during rollout.
   ```json
   { "defaultModel": "anthropic/claude-sonnet-5-5", "platformDefaultModel": "azure/gpt-6-luna",
     "effectiveDefaultModel": "anthropic/claude-sonnet-5-5", "defaultModelAvailable": true,
@@ -115,7 +127,7 @@ older grants and unused codes that predate the change and have no account ID.
   set does not count); `camelrun/fast`, `camelrun/strong` and `camelrun/deepseek-flash` work, `camelrun/default` does not (use `null`). Errors:
   `400 invalid_request`, `400 model_not_found`, `400 model_unavailable` (with `unavailableReason`, as in
   `GET /v2/models`), `400 model_retired` (a model its provider retired; `replacement` names the model to use, which is
-  never used for you), `503 settings_unavailable` while the account's runtime is still updating after a deploy. When the
+  never used for you), `503 updating` while the account's runtime is still updating after a deploy. When the
   default stops working later (its key removed, the model retired), `GET` says so with `defaultModelAvailable: false`
   and `defaultModelUnavailableReason`, and runs on it fail with their usual code; nothing falls back to another model.
   On an account with only starter credit, a default that credit doesn't pay for (and no key of the account's own for
@@ -139,7 +151,7 @@ older grants and unused codes that predate the change and have no account ID.
   made with the account), OAuth (MCP clients), the admin key, `whileRunning: "steer"`, `POST /v2/runs` and
   `/v2/runs/text`, `/v2/decisions`, voice calls, and runs an agent starts on its own (channels, schedules, triggers,
   workflows, sub-agents). While the account's runtime is still updating after a deploy, both fields are absent
-  (unknown, not `null`), and a `PATCH` with `setup` answers `503 settings_unavailable` and stores nothing. Each `GET`
+  (unknown, not `null`), and a `PATCH` with `setup` answers `503 updating` and stores nothing. Each `GET`
   also counts the account's agents and checks its default model, so it isn't meant for tight polling.
 - `POST /v2/tokens` / `GET /v2/tokens` / `DELETE /v2/tokens/:id`. A new key can't be named `console-session` or
   `scan-login-session` (`400 invalid_request`): those name the console's own sign-in keys.
@@ -195,7 +207,7 @@ older grants and unused codes that predate the change and have no account ID.
   - For up to a day after a deploy, an account whose data still runs older code answers without `nextCursor` and
     without agent fields: up to `limit` of its newest 50 entries, by `createdAt`. Treat a missing `nextCursor` as
     "unknown", not as "no more", and the agent as unknown on every entry. A `cursor` on such an account is
-    `503 billing_paging_unavailable`; retry later.
+    `503 updating`; retry later.
   - `monthlyCapControl` has `selfServe`, `minUsd: 1` and `maxUsd: 10000`. Internal and configured first-party
     reserve accounts have `selfServe: false`. GET omits `monthlyCapControl` if the controls cannot be read.
 - `PATCH /v2/billing` (scope `billing:write`) takes `{ monthlyCapUsd, confirm? }` and returns
@@ -214,7 +226,7 @@ older grants and unused codes that predate the change and have no account ID.
     current spend. Sending the current cap returns 200 without an audit entry only for a valid self-serve value.
   - Whole-dollar caps above $10,000 return `400 cap_above_self_serve_max`, even when resending a support-set cap.
     Managed accounts receive `409 cap_managed_by_camelrun`. Contact support@camelai.com for either change.
-  - For up to a day after deploy, PATCH on an older account object returns `503 billing_settings_unavailable`.
+  - For up to a day after deploy, PATCH on an older account object returns `503 updating`.
 - `GET /v2/usage?days=30` (scope `billing:read`): `{ days: [{ day, model, kind, cost, platformCost, responses, input,
   output, vmMs, agentMs }] }`, one row per UTC day and model over 1–365 days.
   - `&by=agent` (with `&limit=`, 1–1000, default 100) also returns spend by agent (V2-L13): `agents`, the top `limit`
@@ -228,7 +240,7 @@ older grants and unused codes that predate the change and have no account ID.
     day, V2-L17), so calling it on every agent page view is cheap. For up to a day after the V2-L17 release, an
     account whose data hasn't picked it up reads every agent's rows for those days instead, with the same answer.
   - For up to a day after a deploy, an account whose data still runs older code answers both with
-    `503 usage_by_agent_unavailable`. Without `by` or `agent` the response is exactly as before.
+    `503 updating`. Without `by` or `agent` the response is exactly as before.
 - `POST /v2/billing/credits` (admin/topup): `{ amountUsd, refId, note? }` -> `{ balanceUsd }`
 - `POST /v2/billing/checkout` (tenant authentication): `{ amountUsd }` -> `{ url }`. Buys $5–$1,000 in whole cents, plus a 5.5% fee rounded to cents. Redirect to Stripe's returned Checkout URL; only the paid webhook adds credit.
 - The billing summary includes `autoTopUp` when the tenant's Durable Object has `STRIPE_AUTO_TOP_UP=on` or has an auto top-up row.
@@ -260,7 +272,7 @@ older grants and unused codes that predate the change and have no account ID.
   and `409` with `card_required`, `monthly_cap_required`, `charge_unconfirmed`, `auto_top_up_locked` or
   `card_setup_mismatch` (also when auto top-up changed while the card page was opening, so a slow Stripe answer can't
   replace a newer card page). Card setup returns `stripe_unavailable` for an unavailable Stripe configuration (503)
-  or an unexpected Stripe response (502). With the flag on, a tenant awaiting the new RPCs returns `503 auto_top_up_unavailable`.
+  or an unexpected Stripe response (502). With the flag on, a tenant awaiting the new RPCs returns `503 updating`.
 - With the Worker flag unset, only the GET and an exact `{"enabled":false}` PATCH are forwarded for a tenant key.
   Failed authentication and all other auto top-up routes, including ops unlock, return the usual route 404.
   A tenant object with the flag unset serves these two requests only if its row exists. A `{"enabled":false}` on an
@@ -304,7 +316,7 @@ older grants and unused codes that predate the change and have no account ID.
     `PUT`s for one new slug get one `200` and one `412`. A deleted slug can be created again. Any other
     `If-None-Match` value is `400 invalid_request` (there are no ETags). Without the header the `PUT` upserts, as
     before. For up to a day after a deploy, an account whose data still runs older code answers a create-only `PUT`
-    with `503 create_only_unavailable` and saves nothing.
+    with `503 updating` and saves nothing.
 - `GET /v2/models` (scope `models:read` or `agent:read`): the models the account can use now, as one array of full
   objects `{ id, aliases?, provider, modelId, reasoning, contextWindow, maxTokens, input, cost, pricingNote?, pricingUrl?, available, unavailableReason? }`
   (`cost` in USD per million tokens, or `null` for `openrouter/*` models with `pricingNote: "At cost via OpenRouter"` and `pricingUrl: "https://openrouter.ai/models"`). Filters, all optional: `provider`, `q` (case-insensitive text the id or an alias must
@@ -728,7 +740,7 @@ with `model_error` and is never executed. Stateless runs fail on the first empty
     deletion has finished (`GET /v2/agents/:id/deletion` answers `deleted`); until then it is `412 agent_exists`.
     Any other `If-None-Match` value is `400 invalid_request` (there are no ETags). Without the header the `PUT`
     upserts, as before. For up to a day after a deploy, an account whose data still runs older code answers a
-    create-only `PUT` with `503 create_only_unavailable` and creates nothing.
+    create-only `PUT` with `503 updating` and creates nothing.
   - A create-only `PUT` that fails after it claimed the key (the config is refused, for example a definition's
     invalid `network`, or the initial run cannot start) starts the new agent's deletion and frees the key before it
     answers, so the same `PUT` can be retried once the cause is fixed (the retry makes an agent with a new id). A plain `PUT` keeps the half-made agent, and its retry completes it.
@@ -810,7 +822,7 @@ with `model_error` and is never executed. Stateless runs fail on the first empty
     placeholder is also in `GH_TOKEN`/`GITHUB_TOKEN`; it moves only when that repo loses its token or is detached),
     never the token. Deleting the
     agent deletes its tokens; detaching a repository deletes its token and leaves its files in the workspace. For up
-    to a day after a deploy, an agent whose object still runs older code answers `503 github_repos_unavailable` and
+    to a day after a deploy, an agent whose object still runs older code answers `503 updating` and
     changes nothing (no config written, no run started). Each clone gets the default commit identity and the first
     repository with a token is in `GH_TOKEN`/`GITHUB_TOKEN`, as for Managed Agents sessions. Quickstart:
     `docs/guides/coding-agent-github.md` ("Native /v2 agents").
@@ -1079,7 +1091,7 @@ with `model_error` and is never executed. Stateless runs fail on the first empty
     name): only `country` is sent, and only to exa, brave and parallel; the tool result's `userLocation` lists the
     fields the provider did not use. `maxContentTokens` caps each fetch at 4 characters a token. A delegated child
     applies its definition's lists bound by its parent's (allowlists intersect, blocklists add up). An agent's
-    object on code from before these options is refused (`503 web_tools_unconfirmed`). `null` clears it.
+    object on code from before these options is refused (`503 updating`). `null` clears it.
   - `approvalRequired: string[]` (up to 256) names tools that wait for an approval input before they run: builtins
     (`web_fetch`, `bash`, `write`), custom tools, or MCP tools as `server__tool`. A trailing `*` matches a prefix
     (`docs__*` is a whole MCP server); `!name` exempts one exact tool from a `*` entry (`["docs__*", "!docs__search"]`
@@ -1149,7 +1161,7 @@ with `model_error` and is never executed. Stateless runs fail on the first empty
   ```
   A repeated `DELETE` while it runs joins the same deletion (`202`, same `deletionId`); one whose retries ran out
   (`status: "failed"`) is started again. Once the agent is gone its key no longer resolves, so `DELETE` is a `404`.
-  `503 agent_update_pending`: the agent's Durable Object still runs the previous release (deferred updates, up to a
+  `503 updating`: the agent's Durable Object still runs the previous release (deferred updates, up to a
   day) and nothing was marked; retry shortly. `503 workflows_not_configured` (or another durable-task engine error,
   `durable_task_engine_not_selected`, ...): the deployment has no engine for durable tasks (see
   `docs/operations/self-host.md#durable-tasks`); nothing was marked. The channels that answer as the agent turn off
@@ -1623,7 +1635,7 @@ See [Evals and offline A/B tests](EVALS.md) for request and response examples, g
   filled from pi's entry pages after each run and lazily on a tool call; pi's own tables are untouched. Two rows
   written per indexed message plus three per page. An object on code from before the tools has none until it updates;
   an explicit `history` sent to it (upsert, MCP `upsert_agent`/`configure_agent`, a channel, a delegated child) is
-  `503 history_unconfirmed`, nothing stored.
+  `503 updating`, nothing stored.
 - `POST /v2/ops-alerts/test` sends one `ops.test` inline to the configured ops email recipients and matching webhooks.
   Only the ops alert tenant may call it (`403 forbidden` otherwise). Returns `200 { eventId }` or
   `503 ops_alert_test_failed` if no receiver matches or delivery fails. See [Monitoring](MONITORING.md#alerts).
@@ -1675,7 +1687,7 @@ See [Evals and offline A/B tests](EVALS.md) for request and response examples, g
       they described the old URL, and a delivery to the old URL still in flight is not recorded (for up to a day
       after a deploy, one sent by an agent still on older code can be). Retries of earlier events go to the new URL.
       The secret stays the same. `events` and `enabled` leave the delivery status alone.
-    - `503 webhook_update_unavailable`, with nothing changed, while the account's runtime is still updating after a
+    - `503 updating`, with nothing changed, while the account's runtime is still updating after a
       deploy (up to a day).
   - `POST /v2/webhooks/:id/test` (V2-L19) sends one `webhook.test` event to that webhook only, paused or not and
     whatever its `events`: the same envelope, headers and signature as other events, a new `id`, and
@@ -1684,7 +1696,7 @@ See [Evals and offline A/B tests](EVALS.md) for request and response examples, g
     not: a failed delivery is `ok: false` with its `status` and `error`, not an API error. The result also becomes the
     webhook's `lastDelivery` (a failure adds to `consecutiveFailures`, a success resets it); recording it is best
     effort and never changes the answer. No other event has the type `webhook.test`, so `*` never gets it.
-    `404 not_found`; `503 webhook_test_unavailable` while the account's runtime is still updating after a deploy.
+    `404 not_found`; `503 updating` while the account's runtime is still updating after a deploy.
   - `usage.recorded` (for a run with an `actor`, from the agent's durable outbox: signed, retried on any non-2xx without a cap) comes once per model response: `agentId`, `runId`, `actor`, `context`, `model`, `kind` (`response` or `compaction`), `input`, `output`, `cacheRead`, `cost: { usd, source }` (`source` is `"openrouter"` for OpenRouter-reported costs, `"estimate"` for direct model costs based on missing token counts or informational BYOK estimates when OpenRouter omitted cost, and `"catalog"` for direct model costs based on provider-reported token counts). Platform charges missing inline cost settle from the OpenRouter generation record. The event excludes web search and browser costs.
   - `usage.tool_recorded` (opt-in: only an endpoint whose `events` names it gets it; `*` does not) comes once per answered web search, per browser tool call of a run with an `actor`, and once per interactive browser session opened by a run with an `actor` (its browser time, billed when it closes, wherever it closes), from the same outbox and signing. It is retried on 5xx, 429 and transport failures without a cap; any other 4xx is final (logged, not retried). `data`:
     - `kind` is `web_fetch`, `web_extract` or `web_screenshot` for the other web tools.
@@ -1785,7 +1797,7 @@ Telegram, Slack (one workspace, your own app), email (Cloudflare Email Service) 
       again (send the `definition` with it; `agentConfig` was cleared when the agent was chosen). `definition` or
       `agentConfig` alone on a channel that answers as an agent is `400 invalid_request`.
     - The console's test (`POST /v2/channels/:id/test`) runs on the agent itself, so the test is in its history.
-    - `503 channel_agents_unavailable` while the account's TenantDO, the channel's ChannelDO or the agent is still on
+    - `503 updating` while the account's TenantDO, the channel's ChannelDO or the agent is still on
       older code (up to a day after a deploy). Nothing is changed then.
   - `credentials`: Telegram `{ botToken }` (checked with `getMe`; the webhook is registered with a random
     `secret_token`); Slack `{ botToken, signingSecret }` (checked with `auth.test`; may come later by `PATCH`, the
@@ -1844,7 +1856,7 @@ Telegram, Slack (one workspace, your own app), email (Cloudflare Email Service) 
     grace period (the usual reason to replace a secret is that it leaked, and the sender is your own server, which
     can switch at once). Requests with a tenant bearer keep working throughout. Replies to an `outboundUrl` for runs
     accepted before the change are still signed with the old secret, retries included. `503
-    channel_secret_unavailable` while the account's TenantDO is on older code (up to a day after a deploy); nothing
+    updating` while the account's TenantDO is on older code (up to a day after a deploy); nothing
     is changed then. A `PATCH` that fails later with a `5xx` may already have stored the new secret: send it again.
     The response has `hasSecret: true`, never the secret.
 - `DELETE /v2/channels/:id` -> `{ deleted, disconnected?, disconnectError? }` (Telegram's webhook is deleted; the email
