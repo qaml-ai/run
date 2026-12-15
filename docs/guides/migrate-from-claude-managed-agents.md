@@ -193,8 +193,9 @@ curl https://run.camelai.com/v2/repos/$REPO/write -H "authorization: Bearer $CAM
 
 ### Environment packages
 
-`packages` are recorded and not installed. Install them from the session (`pip install …` with the bash tool), or
-add the install command to the agent's system prompt so each session installs what it needs.
+Imported `packages` are recorded but not installed. For Python, set `sandbox.packages.pip` on the agent
+or use bash to create a workspace venv, for example
+`python3 -m venv .venv && .venv/bin/python -m pip install requests`. Run scripts with `.venv/bin/python`.
 
 ### Vault secrets and MCP credentials
 
