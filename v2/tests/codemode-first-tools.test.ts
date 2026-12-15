@@ -912,6 +912,16 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
     assert.match(JSON.stringify(modelBodies[before + 1]!.messages), /INV-2291\|3\|0\.0001572/);
   });
 
+  it("respects the browser allowlist for mock directives within an enabled namespace", async () => {
+    const agent = await putAgent("mock-browser-allowlist", {
+      model: "mock/default", builtins: ["browser"], builtinTools: ["browser_sessions"],
+    });
+    const disabled = await agent.run("[CALL:browser_open({})]");
+    assert.deepEqual(disabled.toolCalls, []);
+    const enabled = await agent.run("[CALL:browser_sessions({})]");
+    assert.ok(enabled.toolCalls.some(call => call.name === "codemode"));
+  });
+
   it("wraps mock-provider codemode-only directives, persists codemode_nested_calls, and hydrates getHistory()", async () => {
     const agent = await putAgent("mock-nested-hist", {
       model: "mock/echo",
