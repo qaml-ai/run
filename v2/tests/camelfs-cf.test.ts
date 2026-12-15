@@ -72,6 +72,58 @@ describe("camelRun v2 native Cloudflare camelFS (SDK <-> workerd <-> CamelfsLine
     ["remove the temp dir", () => tempDir && rmSync(tempDir, { recursive: true, force: true, maxRetries: 3 })],
   ]));
 
+  it("commits every distinct ArrayBuffer in a parallel codemode photo download", async t => {
+    const { apiKey } = await CamelRun.createTenant({ baseUrl: workerUrl, adminKey: ADMIN_SECRET, name: "photos", initialCreditsUsd: 25 });
+    const camel = new CamelRun({ baseUrl: workerUrl, apiKey });
+    t.after(() => camel.close());
+    const { repoId } = await camel.repos.create({ name: "photos" });
+    const agent = await camel.agents.upsert("photos", {
+      model: "mock/default", repoId, builtins: ["files", "codemode"],
+    });
+    const code = `
+      const photos = Array.from({length: 20}, (_, i) => new Uint8Array([255, 216, 0, i, 255, 217]).buffer);
+      const writes = await Promise.all(photos.map((bytes, i) => fs.writeFile("p/" + i + ".jpg", bytes)));
+      return "commits=" + new Set(writes.map(w => w.commit)).size;
+    `;
+    const result = await agent.run(`Run [CALL:codemode(${JSON.stringify({ code })})]`);
+    assert.equal(result.status, "completed", result.text);
+    assert.match(result.text, /commits=20/);
+    for (let i = 0; i < 20; i++) {
+      const path = `p/${i}.jpg`;
+      const file = await camel.repos.read(repoId, { path });
+      assert.equal(file.base64, Buffer.from([255, 216, 0, i, 255, 217]).toString("base64"), path);
+    }
+  });
+
+  it("keeps parallel tools.write and bash files and reports overlapping codemode paths", async t => {
+    const { apiKey } = await CamelRun.createTenant({ baseUrl: workerUrl, adminKey: ADMIN_SECRET, name: "writers", initialCreditsUsd: 25 });
+    const camel = new CamelRun({ baseUrl: workerUrl, apiKey });
+    t.after(() => camel.close());
+    const { repoId } = await camel.repos.create({ name: "writers" });
+    const agent = await camel.agents.upsert("writers", {
+      model: "mock/default", repoId, builtins: ["files", "codemode", "bash"],
+    });
+    const code = `
+      const results = await Promise.allSettled(["a", "./a"].map((path, i) => fs.writeFile(path, i ? "second" : "first")));
+      const failures = results.filter(r => r.status === "rejected");
+      if (failures.length !== 1) throw Error("expected one conflict");
+      await Promise.all([0, 1].map(i => tools.write({path: "text" + i, content: "text" + i})));
+      await Promise.all([0, 1].map(i => tools.write({path: "bin" + i, content: new Uint8Array([0, i])})));
+      await Promise.all([0, 1].map(i => tools.bash({command: "printf bash" + i + " > bash" + i})));
+      return "finished: " + failures[0].reason;
+    `;
+    const result = await agent.run(`Run [CALL:codemode(${JSON.stringify({ code })})]`);
+    assert.equal(result.status, "completed", result.text);
+    assert.match(result.text, /finished: .*concurrent write on ref/);
+    assert.match((await camel.repos.read(repoId, { path: "a" })).content!, /^(first|second)$/);
+    for (const i of [0, 1]) {
+      for (const path of ["text" + i, "bash" + i]) {
+        assert.equal((await camel.repos.read(repoId, { path })).content, path);
+      }
+      assert.equal((await camel.repos.read(repoId, { path: "bin" + i })).base64, Buffer.from([0, i]).toString("base64"));
+    }
+  });
+
   it("shares scratch with bash, read and codemode and keeps parallel workspace writes intact", async t => {
     const { apiKey } = await CamelRun.createTenant({ baseUrl: workerUrl, adminKey: ADMIN_SECRET, name: "shared-tmp", initialCreditsUsd: 25 });
     const camel = new CamelRun({ baseUrl: workerUrl, apiKey });
