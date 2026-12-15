@@ -467,7 +467,7 @@ test("OpenAI /v1/responses routing, BYOK provider defaults, pricing, and full v1
     const astra = openaiModels.find((m) => m.id === "openai/gpt-6.3-astra");
     assert.ok(astra);
     assert.equal(astra.provider, "openai");
-    assert.equal(astra.contextWindow, 272_000);
+    assert.equal(astra.contextWindow, 1_050_000);
     assert.equal(astra.maxTokens, 128_000);
     assert.deepEqual(astra.input, ["text", "image"]);
     assert.equal(astra.reasoning, true);

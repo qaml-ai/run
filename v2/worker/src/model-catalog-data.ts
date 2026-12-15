@@ -477,6 +477,13 @@ export function catalogThinkingLevelMap(id: string): Model<Api>["thinkingLevelMa
   return catalog().thinkingLevelMaps.get(id.toLowerCase());
 }
 
+// pi-ai 1.10 mistakes Astra's long-context price boundary for the OpenAI context window.
+// Correct both the public catalog and the model Pi uses for compaction. Remove when upstream fixes it.
+// https://developers.openai.com/api/docs/models/gpt-6.3-astra
+export function catalogContextWindow(provider: string, id: string, tokens: number): number {
+  return provider === "openai" && id === "gpt-6.3-astra" && tokens === 272_000 ? 1_050_000 : tokens;
+}
+
 function expandRow(row: CompactModelRow): V2ModelCatalogEntry {
   const [provider, modelId, reasoning, contextWindow, maxTokens, hasImage, input, output, cacheRead, cacheWrite, rawTiers] = row;
   const cost: ModelCostSpec | null = provider === "openrouter" ? null : { input, output };
@@ -496,7 +503,7 @@ function expandRow(row: CompactModelRow): V2ModelCatalogEntry {
     provider,
     modelId,
     reasoning: reasoning === 1,
-    contextWindow,
+    contextWindow: catalogContextWindow(provider, modelId, contextWindow),
     maxTokens,
     input: hasImage === 1 ? ["text", "image"] : ["text"],
     cost,

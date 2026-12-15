@@ -53,7 +53,7 @@ import { FILE_LIMITS } from "../lib/limits.ts";
 import { sleep, untilAborted } from "../lib/reliable.ts";
 import { DEFAULT_VM_SIZE, vmUsdPerSecond, type VmSize } from "../lib/vm-size.ts";
 import { lookupJevCost } from "../decision-classifiers.ts";
-import { catalogThinkingLevelMap, declaredModelCatalogBase, lookupCatalogModel, v2ModelCatalog, type ModelCostSpec } from "../model-catalog-data.ts";
+import { catalogContextWindow, catalogThinkingLevelMap, declaredModelCatalogBase, lookupCatalogModel, v2ModelCatalog, type ModelCostSpec } from "../model-catalog-data.ts";
 import {
   concreteModelId,
   DEFAULT_MODEL_ID,
@@ -588,7 +588,7 @@ export function addModelUsage(
 export function getModelContextWindow(rawModel: string): number | null {
   const resolved = VIRTUAL_MODEL_ALIASES[rawModel] ?? rawModel;
   const piModel = lookupPiAiModel(resolved);
-  if (piModel && piModel.contextWindow > 0) return piModel.contextWindow;
+  if (piModel && piModel.contextWindow > 0) return catalogContextWindow(piModel.provider, piModel.id, piModel.contextWindow);
   const catalogEntry = lookupCatalogModel(resolved);
   if (catalogEntry) return catalogEntry.contextWindow;
   const dynamicEntry = lookupDynamicOpenRouter(resolved);
@@ -2259,6 +2259,7 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
       list = spec.catalog
         ? Object.values(spec.catalog).map((m) => ({
             ...m,
+            contextWindow: catalogContextWindow(spec.id, m.id, m.contextWindow),
             ...(spec.id === "gemini" ? { provider: "gemini" } : {}),
             ...(spec.allowApiStyle !== false && initialByok?.apiStyle ? { api: defaultApi } : {}),
             baseUrl: defaultBaseUrl,
