@@ -174,6 +174,64 @@ function createSqliteShim(t: TestContext): SqlStorage {
 
 const wasmPromise = loadQuickJSWasm();
 
+test("codemode explains non-callable values and keeps the record of completed tools", async t => {
+  const models = await buildPiModels({ env: makeBaseEnv(), tenantId: "tnt_hints", credentialLookup: async () => null });
+  const registry = createRegistry();
+  const posts: string[] = [];
+  const post = defineTool({
+    name: "bot__post_in_chat", description: "Post a message", parameters: obj({ text: str() }),
+    async execute({ text }) {
+      posts.push(text);
+      return { output: [{ type: "text", text: "posted" }] };
+    },
+  });
+  registry.install(defineExtension({ name: "bot", tools: [post as unknown as ToolRegistration] }));
+  registry.install(createCamelRunCodemodeExtension({ remote: makeTrackedRemote(await wasmPromise).remoteFactory }));
+  const harness = await Harness.open(new MemoryStorage(), { models, registry }, BACKGROUND_CONTEXT);
+  t.after(() => harness.close(BACKGROUND_CONTEXT));
+  const root = await harness.root(BACKGROUND_CONTEXT, { agent: { model: { provider: "mock", modelId: "default" } } });
+  const run = async (code: string) => {
+    const sub = await root.submit({ type: "input", content: `[CALL:codemode ${JSON.stringify({ code })}] done` }, BACKGROUND_CONTEXT);
+    await sub.wait(BACKGROUND_CONTEXT);
+    return lastToolResultText((await root.context(BACKGROUND_CONTEXT)).messages);
+  };
+
+  const tagged = await run('const r = await tools.bot__post_in_chat({text:`### Bot\nFichier `.env` local.\nFin.`});\nreturn r');
+  assert.ok(tagged.isError);
+  assert.match(tagged.text, /Script error:\nTypeError: not a function\s+at .*codemode\.js:2:/);
+  assert.match(tagged.text, /No registered tools called/);
+  assert.deepEqual(posts, []);
+  assert.match(tagged.text, /Hint: .*unescaped backticks.*tagged template.*\\`/i);
+
+  const shadow = await run('// @options: {"timeout_ms": 10000}\nconst text = `### Bot`;\nconst r = await tools.bot__post_in_chat({text});\ntext(r)');
+  assert.ok(shadow.isError);
+  assert.match(shadow.text, /Script error:\nTypeError: not a function\s+at .*codemode\.js:4:6/);
+  assert.match(shadow.text, /Tool calls made before the failure .*bot__post_in_chat \(ok\)/);
+  assert.deepEqual(posts, ["### Bot"]);
+  assert.match(shadow.text, /Hint: .*shadows .*text\(\).*Rename .*return/);
+
+  for (const [name, declaration] of [["image", "let image"], ["api", "var api"], ["store", "function store(){} store"]]) {
+    const result = await run(`${declaration} = 1; ${name}()`);
+    assert.ok(result.isError && result.text.includes(`shadows the codemode ${name}()`), result.text);
+  }
+  for (const code of [
+    'const text = 1; ({text}).text()',
+    'const text = 1; if (false) text(1);\n(42)()',
+    'const msg = `Use \\`.env\\` here`; (42)()',
+    'const msg = "Use `.env` here"; (42)()',
+    'const msg = `.env`; (42)()',
+    'const text = 1; text(missing)',
+  ]) {
+    const result = await run(code);
+    assert.ok(result.isError, code);
+    assert.doesNotMatch(result.text, /Hint:/);
+  }
+  const success = await run('const text = `Use \\`.env\\` here`; return text');
+  assert.equal(success.isError, false);
+  assert.match(success.text, /Use `.env` here/);
+  assert.doesNotMatch(success.text, /Hint:/);
+});
+
 for (const direct of [false, true]) {
   test(`codemode releases retained pages after ${direct ? "direct __get" : "first RPC decode failure"}`, async t => {
     const models = await buildPiModels({ env: makeBaseEnv(), tenantId: "tnt_fetch", credentialLookup: async () => null });
