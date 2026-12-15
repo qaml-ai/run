@@ -16,6 +16,7 @@ import { createSwarm } from "../swarm/service.ts";
 import type { SwarmItemInput, SwarmWorkerConfig } from "../swarm/types.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
 import { normalizeWebProviders, extractApiError, type AuthContext, type Env } from "../types.ts";
+import { parseWorkRequest, workBreakdown } from "./work-breakdown.ts";
 import { handleSuggestions } from "./suggestions.ts";
 import { compareRuns } from "./aggregate.ts";
 import { assertEvalSlug, SLUG_RE, codeVerifySpec, effectiveGraders, normalizeEvalSetInput } from "./graders.ts";
@@ -499,7 +500,14 @@ export async function compareEvalRunsForTenant(
   );
 }
 
+export async function planEvalWork(env: Env, tenantId: string, raw: unknown) {
+  const input = parseWorkRequest(raw);
+  return workBreakdown(input, await getEvalSetForTenant(env, tenantId, input.evalSet, input.version));
+}
+
 export function registerEvalRoutes(app: Hono<{ Bindings: Env }>, tenantRoute: TenantRouteFn): void {
+  app.post("/v2/evals/work-breakdown", tenantRoute("agent:read", async (c, auth) =>
+    c.json(await planEvalWork(c.env, auth.tenantId, await readBody(c)))));
   app.post("/v2/evals/suggestions", tenantRoute("agent:run", async (c, auth) =>
     c.json(await handleSuggestions(c.env, auth, "generate", await readBody(c)))));
   app.get("/v2/evals/suggestions", tenantRoute("agent:read", async (c, auth) =>

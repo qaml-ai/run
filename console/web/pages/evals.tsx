@@ -1,3 +1,4 @@
+import { WorkBreakdown } from "./work-breakdown";
 import { useState } from "react";
 import { ListChecks } from "lucide-react";
 import { ConfirmButton, EmptyState, ErrorAlert, PageHeader, TabIntro } from "@/components/common";
@@ -122,6 +123,7 @@ export function SuggestedEvals({ agent, definitionSlug }: Target) {
 
   return (
     <>
+      <WorkBreakdown agent={agent} definitionSlug={definitionSlug} />
       {agent || definitionSlug ? (
         <>
           <TabIntro action={<Link to="evals" className="text-[13px]/8 underline underline-offset-4">All suggested evals</Link>}>

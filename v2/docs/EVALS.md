@@ -620,3 +620,41 @@ rounds, sensitive calls, detected secrets and media. The run and active context 
 The complete private fixture must fit in one SQLite row (1,900,000 bytes with headroom). Provider-side search,
 automatic model routers and custom model endpoints are unsupported. If the eval owner loses an in-flight
 trial, the replay fails with `replay_interrupted` to avoid automatically charging for a second attempt.
+
+## Plan parallel work for a proposed change
+
+Send a proposal to `POST /v2/evals/work-breakdown` with `agent:read`. Pin the eval set version so
+everyone checks the same cases. Use the same fields with hosted MCP `eval_suggestions` and
+`action: "work_breakdown"`. Repeat with `cursor` set to `nextCursor` until it is null.
+
+```json
+{
+  "id": "change_7",
+  "target": { "agent": "support" },
+  "patch": {
+    "instructions": "Check the order status before promising a refund.",
+    "skills": ["order-lookup"]
+  },
+  "evalSet": "support",
+  "version": 4,
+  "caseIds": ["timeout", "confirmed"]
+}
+```
+
+In **Suggested evals → Plan parallel work**, paste the change with its `target`, `patch` and optional
+`id`. Enter the set, version and optional comma-separated case IDs, then choose **Create breakdown**
+and **Copy as JSON**. Use `{"definitionSlug":"support"}` as the target for a definition. Target and
+change ID are labels supplied by the caller. The planner reads only the tenant's eval set and checks
+case membership. Omit `caseIds` to require every case. Use public identifiers and omit credentials.
+
+The response contains `target`, optional `id` and ordered `chunks`. The example yields independent
+`instructions` and `skills` edits. Each has a scope, config paths, suggested model class, acceptance
+check and deliverable. Give each worker access to the relevant source separately. The export omits
+patch values, case contents and evidence. Return a patch and eval run ID per chunk. Compare cases
+tagged `protected` against the baseline and reject any regression. The final `integrate` chunk
+depends on all edits and requires the full set to pass.
+
+The patch uses eval variant overrides. Arrays replace whole lists, so one worker owns `tools` and
+another owns `skills`, including removals. Review `builtins` and `builtinTools` together as one access
+policy. Policy and `model` tradeoffs and integration call for a stronger model. The planner never
+dispatches work, runs evals, shares credentials, merges patches or changes the target.

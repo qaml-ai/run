@@ -560,6 +560,69 @@ describe("Evals over Hosted MCP (/v2/mcp)", () => {
     assert.match(versionOnly.text, /invalid_request/);
   });
 
+  it("exports disjoint work in stable order with identical REST and MCP acceptance checks", async () => {
+    const path = "/v2/evals/work-breakdown";
+    const patch = {
+      model: "private-model", instructions: "private transcript", skills: ["private-skill"],
+      tools: [{ name: "private", description: "private details", headers: { authorization: "private" } }],
+      builtins: [], builtinTools: [],
+    };
+    const input = { id: "chg_1", target: { agent: "desk" }, patch, evalSet: "triage", version: 1, caseIds: ["never"] };
+    const rest = await api("POST", path, input);
+    assert.equal(rest.status, 200);
+    assert.doesNotMatch(rest.text, /private|refund please|zebra|Refund order/);
+    const reordered = Object.fromEntries(Object.entries(patch).reverse());
+    const mcp = await call("eval_suggestions", { action: "work_breakdown", ...input, patch: reordered });
+    assert.deepEqual(mcp.json, { ...rest.json, nextCursor: null });
+    const chunks = rest.json.chunks as Record<string, any>[];
+    const edits = chunks.slice(0, -1);
+    const integration = chunks.at(-1)!;
+    assert.deepEqual(edits.flatMap(c => c.paths).sort(), Object.keys(patch).map(k => "/" + k).sort());
+    assert.equal(new Set(chunks.map(c => c.id)).size, chunks.length);
+    assert.equal(edits.find(c => c.id === "model")?.modelClass, "stronger");
+    assert.equal(edits.find(c => c.id === "instructions")?.modelClass, "fast-small");
+    for (const c of chunks) {
+      assert.equal(c.acceptance.evalSet, "triage");
+      assert.equal(c.acceptance.version, 1);
+      assert.match(c.acceptance.check, /no regression on protected cases/);
+      assert.match(c.deliverable, /patch plus eval run ID/);
+      if (c !== integration) {
+        assert.deepEqual(c.dependsOn, []);
+        assert.deepEqual(c.acceptance.caseIds, ["never"]);
+      }
+    }
+    assert.deepEqual(integration.dependsOn, edits.map(c => c.id));
+    assert.equal(integration.acceptance.fullSet, true);
+    assert.deepEqual(integration.acceptance.caseIds, triageSet.cases.map(c => c.id));
+    assert.equal((await api("POST", path, input, otherKey)).status, 404);
+    for (const invalid of [{ patch: {} }, { patch: { network: true } }, { caseIds: ["missing"] },
+      { patch: { skills: "private" } }, { target: { agent: "sk-private" } }]) {
+      const bad = await api("POST", path, { ...input, ...invalid });
+      assert.equal(bad.status, 400);
+      assert.doesNotMatch(bad.text, /private/);
+    }
+  });
+
+  it("pages whole chunks without dropping acceptance IDs on large sets", async () => {
+    const ids = Array.from({ length: 200 }, (_, i) => `case-${i}-${"x".repeat(115)}`);
+    const cases = ids.map(id => ({ id, input: { prompt: "example" } }));
+    const saved = await call("eval_set_upsert", { slug: "work", defaults: triageSet.defaults, cases });
+    assert.ok(!saved.isError, saved.text);
+    const args = { action: "work_breakdown", target: { definitionSlug: "help" }, evalSet: "work",
+      version: 1, patch: { instructions: "", skills: [] } };
+    let cursor: string | null = null;
+    for (const id of ["instructions", "skills", "integrate"]) {
+      const result = await call("eval_suggestions", { ...args, cursor: cursor ?? undefined });
+      assert.ok(!result.isError);
+      assert.ok(utf8Bytes(result.json) <= MAX_EVAL_REPLY_BYTES);
+      assert.equal(result.json.chunks.length, 1);
+      assert.equal(result.json.chunks[0].id, id);
+      assert.deepEqual(result.json.chunks[0].acceptance.caseIds, ids);
+      cursor = result.json.nextCursor;
+    }
+    assert.equal(cursor, null);
+  });
+
   it("generates and reviews suggested evals from indexed runs through one tool", async () => {
     const agent = "suggest-source";
     const path = `/v2/agents/${agent}`;
