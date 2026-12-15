@@ -3,7 +3,6 @@ import type { Env } from "../../worker/src/types.ts";
 import { getAgentStub } from "../../worker/src/agent/shared.ts";
 import { getTenantStub } from "../../worker/src/tenant-rpc.ts";
 import { drainAgentObsRecords } from "../../worker/src/observability/call-capture.ts";
-import { ensureObsOutboxSchema } from "../../worker/src/tenant/obs-outbox.ts";
 import baseWorker, {
   AgentDO as RuntimeAgentDO,
   TenantDO as RuntimeTenantDO,
@@ -83,15 +82,6 @@ export class TenantDO extends RuntimeTenantDO {
     this.ctx.storage.sql.exec("UPDATE rate_buckets SET tokens = 0, updated_at = ? WHERE bucket_key = 'runs'", Date.now());
     return this.acquireOrEnqueueRun({ agentId, runId, model, actor, allowQueue: false });
   }
-
-  async testLinkActorUser(actor: string, userId: string): Promise<void> {
-    const sql = this.ctx.storage.sql;
-    ensureObsOutboxSchema(sql);
-    sql.exec(
-      "INSERT OR REPLACE INTO obs_user_aliases (actor, user_id, linked_at) VALUES (?, ?, ?)",
-      actor, userId, Date.now(),
-    );
-  }
 }
 
 export class AgentDO extends RuntimeAgentDO {
@@ -108,14 +98,6 @@ export default {
   async fetch(request: Request, env: TestEnv, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     const wrappedEnv = withTestPipelines(env);
-    if (url.pathname === "/__obs-test/link-user" && request.method === "POST") {
-      const body = (await request.json()) as { tenantId: string; actor: string; userId: string };
-      const stub = getTenantStub(wrappedEnv, body.tenantId) as unknown as {
-        testLinkActorUser(actor: string, userId: string): Promise<void>;
-      };
-      await stub.testLinkActorUser(body.actor, body.userId);
-      return Response.json({ ok: true });
-    }
     if (url.pathname === "/__obs-test/refuse" && request.method === "POST") {
       const { tenantId, agentId, runId, model, actor } = await request.json<{ tenantId: string; agentId: string; runId: string; model: string; actor?: string }>();
       const tenant = getTenantStub(wrappedEnv, tenantId) as unknown as TenantDO;
@@ -136,7 +118,11 @@ export default {
         await aStub.testFlushAgentObs(body.tenantId);
       }
       const tStub = getTenantStub(wrappedEnv, body.tenantId);
-      const next = await tStub.flushObsOutbox(body.now !== undefined ? { now: body.now } : undefined);
+      // A concurrent alarm can own the current batch. Follow its next
+      // deadline until the fixture has flushed everything due at this instant.
+      const now = body.now ?? Date.now();
+      let next = await tStub.flushObsOutbox({ now });
+      while (next !== null && next <= now) next = await tStub.flushObsOutbox({ now });
       const coverage = await tStub.getObsCoverage(body.now !== undefined ? { now: body.now } : undefined);
       return Response.json({ next, coverage });
     }

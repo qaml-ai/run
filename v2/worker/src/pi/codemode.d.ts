@@ -117,6 +117,14 @@ export declare namespace tools {
    * Filters: layer, category, tool, model, agentId, actor, userId, recovered, since, until, limit, offset.
    */
   function query_issues(input: import("../observability/issues.ts").IssuesQueryInput): Promise<import("../observability/issues.ts").IssuesResponse>;
+  /**
+   * Run a read-only SELECT on tenant Iceberg tables. Aggregate in SQL and check coverage. Default 100 rows, max 1000.
+   * Filters: sql, limit.
+   * @example
+   * const result = await tools.query_sql({ sql: "SELECT tool_name, COUNT(*) AS failures FROM calls WHERE call_kind = 'tool' AND ok = FALSE GROUP BY 1 ORDER BY failures DESC" });
+   * text({ rows: result.rows, coverage: result.coverage });
+   */
+  function query_sql(input: import("../observability/sql-query.ts").SqlQueryInput): Promise<import("../observability/sql-query.ts").SqlQueryResponse>;
 
   type ObservabilityReply<K extends keyof typeof import("../runs-observability.ts")> =
     (typeof import("../runs-observability.ts"))[K] extends (...args: never[]) => infer R ? R : never;

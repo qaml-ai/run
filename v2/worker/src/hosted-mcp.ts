@@ -770,6 +770,30 @@ function cappedResultText(value: unknown, skipCap = false): string {
   return `${text.slice(0, MAX_RESULT)}\n\n[Cut at ${MAX_RESULT} characters of ${text.length}: ask for less, such as a smaller limit.]`;
 }
 
+// Account totals are authorized in summarize_runs and query_sql. Other
+// runtime envelopes (including nested task pages) must not re-expose a
+// run's charges. Leave customer output, tool arguments and schemas alone.
+function withoutItemSpend(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(withoutItemSpend);
+  if (!value || typeof value !== "object") return value;
+  const row: Record<string, unknown> = { ...value };
+  for (const key of Object.keys(row)) {
+    if (/^(?:costUsd|costPending|costSource|modelTokensCostUsd|vmUsd|agentTimeUsd|toolCostUsd|browserUsd|webSearchUsd|spentUsd|judgeCostUsd|costUsdMean|reconciles|spend)$/.test(key)) {
+      delete row[key];
+    } else if (/^(?:run|runs|usage|responses|totals|progress|items|newItems|newEvents|error|metrics|summary|comparison|deltas|results|graders)$/.test(key)) {
+      row[key] = withoutItemSpend(row[key]);
+    }
+    if ((key === "message" || key === "error" || key === "text" && row.type === "run_failed") && typeof row[key] === "string") {
+      row[key] = hideSpendLimitAmounts(row[key]);
+    }
+  }
+  return row;
+}
+
+function hideSpendLimitAmounts(text: string) {
+  return text.replace(/(spend limit exceeded) \(\$[^)]*\)/gi, "$1");
+}
+
 function errorText(err: unknown): string {
   const apiErr = extractApiError(err);
   if (apiErr) return `${apiErr.status} (${apiErr.code}): ${apiErr.message}${errorGuidance(apiErr)}`;
@@ -1367,7 +1391,7 @@ export function createTenantMcpServer(
   }
 
   const responsePage = {
-    include: z.literal("responses").optional().describe("For a run, return per-model response tokens and costs plus whole-run totals."),
+    include: z.literal("responses").optional().describe("Return response tokens and run totals. Per-response and run costs require a tenant key."),
     responseOffset: z.number().int().nonnegative().optional().describe("Pass nextResponseOffset for the next page of responses."),
   };
 
@@ -1402,12 +1426,14 @@ export function createTenantMcpServer(
           // non-billing Hosted MCP tools accept those scopes for OAuth sessions while tenant
           // API keys retain strict per-tool scope checks and disallowOAuth blocks get_billing.
           assertTenantScope(auth, auth.kind === "oauth" ? ["agents", "mcp"] : options.scope, options.disallowOAuth ? { disallowOAuth: true } : undefined);
-          const result = await handler(args, extra);
+          const raw = await handler(args, extra);
+          const result = auth.kind === "oauth" && name !== "summarize_runs" && name !== "query_sql"
+            ? withoutItemSpend(raw) : raw;
           return toolTextResult(options.skipCap ? JSON.stringify(result) : cappedResultText(result));
         } catch (err) {
           const rawErr = errorText(err);
           const safeErr = options.sensitive ? scrubSecretsFromText(rawErr, collectSensitiveStrings(args)) : rawErr;
-          return toolTextResult(safeErr, true);
+          return toolTextResult(auth.kind === "oauth" ? hideSpendLimitAmounts(safeErr) : safeErr, true);
         }
       }) as any,
     );
@@ -1772,7 +1798,7 @@ export function createTenantMcpServer(
             resolveWaitMs({ waitSeconds }, TASK_STATUS_DEFAULT_WAIT_SECONDS), cursor, extra, include ? responseOffset : undefined));
         case "swarm":
           return followSwarmTask(env, tenantId, handle.swarmId,
-            resolveWaitMs({ waitSeconds }, TASK_STATUS_DEFAULT_WAIT_SECONDS), cursor, extra);
+            resolveWaitMs({ waitSeconds }, TASK_STATUS_DEFAULT_WAIT_SECONDS), cursor, extra, auth.kind === "oauth");
         case "workflow":
           return followWorkflowTask(env, tenantStub, handle, resolveWaitMs({ waitSeconds }, TASK_STATUS_DEFAULT_WAIT_SECONDS), cursor, extra);
       }
@@ -1795,7 +1821,7 @@ export function createTenantMcpServer(
   });
   registerMediaTools({ env, ctx, auth, publicOrigin, register: register as never });
 
-  registerAdmissionTools({ env, auth, register: register as never });
+  registerAdmissionTools({ env, auth, publicOrigin, register: register as never });
 
   // ---- Evals and A/B tests (hosted-mcp-evals.ts) ----
   registerObservabilityTools({ env, auth, publicOrigin, register: register as never });
@@ -2165,14 +2191,15 @@ export async function servePerAgentMcp(
           return toolTextResult(
             replyText,
             false,
-            pickDefined({ status: "completed", runId: settled.id, requestId: effectiveRequestId, usage: settled.usage, output: settled.output ?? undefined }),
+            pickDefined({ status: "completed", runId: settled.id, requestId: effectiveRequestId, usage: auth.kind === "oauth" ? withoutItemSpend(settled.usage) : settled.usage, output: settled.output ?? undefined }),
           );
         }
-        const msg = settled.error?.message ?? (settled.status === "cancelled" ? "The run was cancelled" : "The run failed");
+        const error = auth.kind === "oauth" ? withoutItemSpend(settled.error) as typeof settled.error : settled.error;
+        const msg = error?.message ?? (settled.status === "cancelled" ? "The run was cancelled" : "The run failed");
         return toolTextResult(
           msg,
           true,
-          pickDefined({ status: settled.status, runId: settled.id, requestId: effectiveRequestId, error: settled.error ?? undefined }),
+          pickDefined({ status: settled.status, runId: settled.id, requestId: effectiveRequestId, error: error ?? undefined }),
         );
       } catch (err) {
         const apiErr = extractApiError(err);

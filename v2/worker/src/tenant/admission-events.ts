@@ -1,9 +1,9 @@
-import { normalizeAdmissionEvent, admissionCursor, type AdmissionInput, type AdmissionEvent, type AdmissionPage, type AdmissionParams, type AdmissionCounts, type AdmissionSummary } from "../admission-events.ts";
+import { normalizeAdmissionEvent, admissionCursor, type AdmissionInput, type AdmissionEvent, type AdmissionParams, type AdmissionCounts } from "../admission-events.ts";
 import { recordCamelRunAnalytics } from "../analytics.ts";
 import { buildIssueKey, normalizeError } from "../observability/error-normalizer.ts";
 import { buildErrorRecord } from "../observability/records.ts";
 import { enqueueObsRecords } from "./obs-outbox.ts";
-import { normalizeActorValue } from "./obs-schema.ts";
+import { normalizeActorValue, resolveUserIdSync } from "./obs-schema.ts";
 import { ensureSql } from "./runtime.ts";
 import type { Tenant } from "./context.ts";
 
@@ -80,7 +80,9 @@ export function recordAdmissionEventSync(t: Tenant, input: AdmissionInput, conte
     }
     const tenantId = sql.exec<{ tenant_id: string }>("SELECT tenant_id FROM tenant_profile LIMIT 1").toArray()[0]?.tenant_id;
     if (tenantId) recordCamelRunAnalytics(t.env, { event: "admission_event", tenantId, agentId: agentId ?? "", runId,
-      status: kind, actor: actor ?? undefined, model: origin, errorCode, errorSummary: detail, durationMs: waitMs ?? 0, phaseMs: [limitValue ?? 0, observedValue ?? 0] });
+      status: kind, actor: actor ?? undefined,
+      userId: actor && t.env.ANALYTICS_PIPELINE && t.env.ANALYTICS_PIPELINE_ENABLED === "true" ? resolveUserIdSync(sql, actor) : undefined,
+      model: origin, errorCode, errorSummary: detail, durationMs: waitMs ?? 0, phaseMs: [limitValue ?? 0, observedValue ?? 0] });
 
     // Record after the admission transaction has unwound so a refusal cannot roll back its outbox row.
     if (tenantId && errorCode && kind !== "queued" && kind !== "dequeued" && t.env.ANALYTICS_PIPELINE_ENABLED === "true") {
@@ -93,6 +95,16 @@ export function recordAdmissionEventSync(t: Tenant, input: AdmissionInput, conte
       t.ctx.waitUntil(enqueueObsRecords(t, [{ stream: "errors", record }]).catch(() => {}));
     }
   } catch { /* Best effort, including storage pressure. */ }
+}
+
+// Use both retention constraints, independent of the caller's filters. Separate
+// ordered lookups let SQLite stop at each end of idx_admission_events_at.
+function observations(t: Tenant) {
+  const at = (dir: "ASC" | "DESC") => t.ctx.storage.sql.exec<{ at: number }>(
+    `SELECT at FROM admission_events WHERE at >= ? AND id > (SELECT COALESCE(MAX(id),0) FROM admission_events) - ?
+     ORDER BY at ${dir} LIMIT 1`, Date.now() - ADMISSION_EVENT_RETENTION_MS, ADMISSION_EVENT_MAX_ROWS,
+  ).toArray()[0]?.at;
+  return { first: at("ASC"), last: at("DESC") };
 }
 
 function filter(q: Pick<AdmissionParams, "since" | "until"> & Partial<AdmissionParams>) {
@@ -113,7 +125,7 @@ function filter(q: Pick<AdmissionParams, "since" | "until"> & Partial<AdmissionP
   return { where: clauses.join(" AND "), args };
 }
 
-export function queryAdmissionEvents(t: Tenant, q: AdmissionParams): AdmissionPage {
+export function queryAdmissionEvents(t: Tenant, q: AdmissionParams) {
   ensureSql(t);
   const { where, args } = filter(q);
   const rows = t.ctx.storage.sql.exec<AdmissionEvent & Record<string, SqlStorageValue>>(`SELECT id,at,kind,origin,(SELECT tenant_id FROM tenant_profile LIMIT 1) AS tenantId,error_code AS errorCode,agent_id AS agentId,
@@ -125,7 +137,7 @@ export function queryAdmissionEvents(t: Tenant, q: AdmissionParams): AdmissionPa
   for (const row of events) {
     for (const field of Object.keys(row)) if (row[field] === null) delete row[field];
   }
-  return { events, nextCursor: rows.length > q.limit ? admissionCursor(events.at(-1)!) : null };
+  return { ...observations(t), events, nextCursor: rows.length > q.limit ? admissionCursor(events.at(-1)!) : null };
 }
 
 function accumulator() {
@@ -140,7 +152,7 @@ function counts({ events, expired, waits, queued, refused }: Bucket): AdmissionC
     p90WaitMs: waits[Math.ceil(n * 0.9)-1] ?? null, maxWaitMs: waits.at(-1) ?? null };
 }
 
-export function summarizeAdmissionEvents(t: Tenant, q: AdmissionParams): AdmissionSummary {
+export function summarizeAdmissionEvents(t: Tenant, q: AdmissionParams) {
   ensureSql(t);
   const { where, args } = filter(q);
   const key = q.groupBy === "day" ? "date(at/1000,'unixepoch')" : q.groupBy === "agent" ? "COALESCE(agent_id,'')" : "kind";
@@ -160,7 +172,7 @@ export function summarizeAdmissionEvents(t: Tenant, q: AdmissionParams): Admissi
   }
   const groups = [...buckets].sort(([a,x],[b,y]) => y.events-x.events || a.localeCompare(b))
     .slice(0,q.limit).map(([key,b]) => ({ key, ...counts(b) }));
-  return { window: { since: q.since, until: q.until }, groupBy: q.groupBy, truncated: buckets.size > q.limit, totals: counts(total), groups };
+  return { ...observations(t), window: { since: q.since, until: q.until }, groupBy: q.groupBy, truncated: buckets.size > q.limit, totals: counts(total), groups };
 }
 
 /** Ops searches use the exact agent id even if another agent has that id as its key. */

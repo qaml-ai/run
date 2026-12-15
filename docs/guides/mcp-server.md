@@ -69,10 +69,13 @@ connector, with the agent's URL. Cursor and other clients configured with JSON:
 With a tenant key, pass `actor` (1–200 characters) to `send_message` or `start_agent` to attribute the run
 to an end user. Use a stable, opaque ID. Link aliases when one person uses multiple channels.
 
-Both read-only tools require `agent:read`. Results are limited to the authenticated tenant and 40 KB of JSON.
+These read-only tools use the authenticated tenant. API keys require `agent:read`. Check `countName`
+and `scope` to see what was counted. Check `cut` and `coverage` for omitted results, data start,
+freshness, sampling and pending costs. Replies fit 40,000 bytes. Use the `consoleUrl` on a run or
+issue to inspect it.
 
-- `query_runs({ agent, status, model, errorCode, configHash, definitionSlug, since, until, limit, cursor })`
-  lists run metadata newest first, including `actor`, `userId`, `goals` and the agent's `consoleUrl`.
+- `query_runs({ agent, status, model, errorCode, errorLayer, errorCategory, tool, configHash, definitionSlug, since, until, limit, cursor })`
+  lists run metadata newest first, including `failedTools`, normalized `error`, `actor`, `userId`, `goals` and the agent's `consoleUrl`.
   Filter by `actor`, `userId` (includes aliases), `userFirstSeenSince`, `userFirstSeenUntil`, `goal` or `goalHit`.
   A goal slug alone selects hits. Add `goalHit: false` for misses. All arguments are optional. Pass `nextCursor` as `cursor` until it is null.
   The recorded key still finds a deleted agent unless reused by a live agent (query `agentId` for archived runs). Prompts and tool payloads are excluded.
@@ -80,10 +83,31 @@ Both read-only tools require `agent:read`. Results are limited to the authentica
   `agent`, `configHash`, `errorCode`, `actor`, `userId` or UTC `day` to compare failures, costs, token use and latency percentiles.
   Use `days` (1–365, default 30) or explicit bounds. Narrow the window if `truncated` is true; `scannedRows` and
   `scannedWindow` report how much of `window` the 20,000-row scan cap covered (and the reply can omit groups to fit).
+- `query_issues({ layer, category, tool, model, agentId, actor, userId, recovered, since, until, limit, offset })`
+  groups Iceberg errors by normalized cause and tool. A run can contain multiple errors and still
+  complete. Compare `failedRunCount` with `recoveredCount` and inspect `exampleRuns`.
+- `query_sql({ sql, limit })` runs a single `SELECT` over terminal `runs`, `calls`, `errors`,
+  `admission_events`, `outcomes` (goal hits) and `events` in Iceberg (default 100 rows, maximum 1,000).
+  SQL returns the raw `actor` and the linked `user_id` at write time. Check `coverage` for each query.
+  See [Analytics SQL](../../v2/docs/ANALYTICS_SQL.md) for columns and example queries.
 
 For example, use `summarize_runs({ groupBy: "configHash", agent: "support", days: 7 })` to compare revisions,
 then pass a hash and `status: "failed,cancelled"` to `query_runs`. Both tools accept ISO dates or epoch
-milliseconds for `since` and `until`. The default limit is 50 and the maximum is 200.
+milliseconds for inclusive `since` and `until`. The default limit is 50 and the maximum is 200.
+
+To rank failed tool calls, count them in the database. Each retry is a separate call.
+
+```js
+query_sql({
+  sql: "SELECT tool_name, COUNT(*) AS failures FROM calls WHERE call_kind = 'tool' AND ok = FALSE GROUP BY 1 ORDER BY failures DESC",
+  limit: 10
+})
+```
+
+Over OAuth these tools return account spend totals only. Use `summarize_runs({ days: 7 })` and read
+`totals.costUsd` after a complete scan, or `query_sql({ sql: "SELECT SUM(cost_usd) AS spend FROM runs" })`.
+SQL spend reads can use UTC midnight bounds on a single time column. Check `coverage.costs` before
+quoting totals. Pending OpenRouter charges settle from OpenRouter's billed data.
 
 For conversion, call `summarize_runs({ goal: "paid", groupBy: "agent", days: 7 })`. Leave out `goalHit`
 to include eligible misses. Each group's `conversion` reports run and user rates and hits by source.
@@ -115,7 +139,8 @@ require a tenant key. Writes need `agent:write` or `agent:admin`.
 Call `get_run({ agent: "support", runId, include: "responses" })` or
 `task_status({ taskId, include: "responses" })` with a `run:` handle. Both require `agent:read`.
 Each entry in `responses` shows the provider, model, BYOK flag, token counts (including cache and reasoning),
-and USD cost. `totals.reconciles` checks the whole run against `usage`, including sandbox, agent time and tool costs.
+and, with a tenant key, USD cost. OAuth omits individual charges from run, response and swarm results.
+With a tenant key, `totals.reconciles` checks the whole run against `usage`, including sandbox, agent time and tool costs.
 Older runs without this data return `null` for both `responses` and `totals`.
 
 If the reply has `nextResponseOffset`, repeat the call with that value as `responseOffset`.
@@ -282,5 +307,5 @@ refusals, queue entries, expirations and waits. Group by `agent` or `day` to nar
 Then call `query_admission_events({ agent: "builder", kind: "browser_limit,agent_busy" })`.
 Both tools accept an exact `actor` filter. Events with an actor include its current `userId`.
 Use the same filters and pass `nextCursor` as `cursor` for the next page. Replies fit within 40 KB.
-The summary keeps full totals when it truncates groups. Both tools read the latest 50,000 events within
-30 days. Recording is best effort.
+The summary keeps full totals when it truncates groups. Check `coverage` for the retained date range
+and truncation. Both tools read the latest 50,000 events within 30 days. Recording is best effort.

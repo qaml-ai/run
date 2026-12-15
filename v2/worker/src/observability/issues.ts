@@ -1,10 +1,10 @@
 import { normalizeHostedOrigin, type PublicHostsEnv } from "../../../shared/public-hosts.ts";
 import { apiError } from "../lib/error-codes.ts";
-import type { ObsDeliveryCoverage } from "../tenant/obs-outbox.ts";
-import { getTenantStub } from "../tenant-rpc.ts";
 import type { Env } from "../types.ts";
 import { executeBasinSql, type BasinSqlEnv } from "./basin-sql.ts";
+import { buildObsCoverage, readIcebergCoverage, readTenantObsDelivery, type ObsCoverage } from "./coverage.ts";
 import type { ErrorLayer } from "./error-normalizer.ts";
+import { SQL_TABLE_SPECS, tenantLeaf } from "./sql-tables.ts";
 
 export const ISSUES_DEFAULT_LIMIT = 50;
 export const ISSUES_MAX_LIMIT = 200;
@@ -41,20 +41,9 @@ export type IssueItem = {
   issueKey: string; layer: string; category: string; toolName: string; rawCodes: string[];
   count: number; failedRunCount: number; recoveredCount: number;
   firstSeen: string; lastSeen: string; affectedUsers: number;
-  exampleRuns: IssueExampleRun[]; consoleUrl: string; sampleSummary: string;
+  exampleRuns: IssueExampleRun[]; consoleUrl: string; sampleSummary?: string;
 };
-export type IssuesCoverage = {
-  source: "iceberg";
-  dataStartAt: string | null;
-  freshnessLagMs: number | null;
-  queueDepth: number;
-  deliveryFailures: number;
-  deliveryDrops: number;
-  truncated: boolean;
-  sampled: false;
-  pipelineConfigured: { runs: boolean; calls: boolean; errors: boolean };
-  note?: string;
-};
+export type IssuesCoverage = ObsCoverage;
 export type IssuesResponse = {
   countName: "issues";
   count: number;
@@ -105,12 +94,11 @@ export function parseIssuesQuery(raw: Raw, now = Date.now()): ParsedIssuesQuery 
     const value = raw[field];
     if (value === undefined) continue;
     if (typeof value !== "string" || value.length > 512) invalid(field);
-    const clean = value.replaceAll("\0", "");
-    if (!clean.trim()) invalid(field);
+    if (/[\\\0]/.test(value)) invalid(field);
     if (field === "layer") {
       if (!layers.has(value as ErrorLayer)) invalid(field);
       filters.layer = value as ErrorLayer;
-    } else filters[field] = clean;
+    } else filters[field] = value;
   }
   const recovered = raw.recovered === undefined ? "all" : raw.recovered;
   if (recovered !== "true" && recovered !== "false" && recovered !== "all") invalid("recovered");
@@ -125,40 +113,47 @@ export function parseIssuesQuery(raw: Raw, now = Date.now()): ParsedIssuesQuery 
 }
 
 function sqlLit(value: string): string {
-  if (value.length > 512) invalid("SQL literal");
-  return `'${value.replaceAll("\0", "").replaceAll("'", "''")}'`;
+  // Reject backslash escapes regardless of the backend's string dialect.
+  if (value.length > 512 || /[\\\0]/.test(value)) invalid("SQL literal");
+  return `'${value.replaceAll("'", "''")}'`;
 }
 
 function groupKey(row: Record<string, unknown>): string {
   return JSON.stringify([row.issue_key, row.layer, row.category, row.tool_name]);
 }
 
-async function coverage(env: IssuesEnv, tenantId: string, truncated: boolean): Promise<IssuesCoverage> {
-  let cov: ObsDeliveryCoverage | undefined;
-  try {
-    if (env.TENANT_DO) cov = await getTenantStub(env as Env, tenantId).getObsCoverage();
-  } catch {
-    // Coverage can be unavailable during a deferred TenantDO update.
-  }
-  return {
-    source: "iceberg", dataStartAt: cov?.dataStartAt ?? null, freshnessLagMs: cov?.freshnessLagMs ?? null,
-    queueDepth: cov?.queueDepth ?? 0, deliveryFailures: cov?.failedCount ?? 0, deliveryDrops: cov?.droppedCount ?? 0,
-    truncated, sampled: false,
-    pipelineConfigured: cov?.pipelineConfigured ?? { runs: false, calls: false, errors: false },
-    ...(cov && !cov.pipelineConfigured.errors ? { note: "camelrun.errors stream binding is not configured yet in this environment." } : {}),
-  };
+async function coverage(
+  env: IssuesEnv, tenantId: string, truncated: boolean, first: Record<string, unknown> | undefined, oauthTotalsOnly?: boolean,
+): Promise<IssuesCoverage> {
+  const [cov, iceberg] = await Promise.all([
+    readTenantObsDelivery(env, tenantId),
+    // Empty pages need no examples, leaving the second query for the stream bounds.
+    first ? { dataStartAt: new Date(String(first.stream_start)).toJSON(), latest: Date.parse(String(first.stream_end)) }
+      : readIcebergCoverage(env, tenantId, ["errors"]),
+  ]);
+  return buildObsCoverage({
+    source: "iceberg",
+    truncated,
+    delivery: cov,
+    iceberg,
+    oauthTotalsOnly,
+    note: cov && !cov.pipelineConfigured.errors ? "camelrun.errors stream binding is not configured yet in this environment." : undefined,
+  });
 }
 
 // Only the audited ops entry point can omit the tenant predicate. A single aggregate keeps
 // sample ids and text from the same event. Generated tenant, agent and run ids contain no slash.
 async function issueGroups(env: IssuesEnv, q: ParsedIssuesQuery,
-  scope: { ops: false; tenantId: string } | { ops: true; tenantId?: string }) {
+  scope: { ops: false; tenantId: string; oauthTotalsOnly?: boolean } | { ops: true; tenantId?: string }) {
   const since = new Date(q.since).toISOString();
   const until = new Date(q.until).toISOString();
   const filters: Record<string, string> = {};
   let where = `ts >= ${sqlLit(since)} AND ts < ${sqlLit(until)}`;
-  if (scope.tenantId !== undefined) where = `tenant_id = ${sqlLit(scope.tenantId)} AND ${where}`;
-  else if (!scope.ops) invalid("tenantId");
+  const spec = SQL_TABLE_SPECS.errors;
+  const hideSummary = !scope.ops && scope.oauthTotalsOnly;
+  const cols = hideSummary ? spec.columns.filter(c => !spec.restricted.includes(c)) : spec.columns;
+  const source = scope.ops ? spec.physicalName : tenantLeaf(spec, cols, scope.tenantId) + " AS errors";
+  if (scope.ops && scope.tenantId !== undefined) where = `tenant_id = ${sqlLit(scope.tenantId)} AND ${where}`;
   for (const field of fields) {
     const value = q[field];
     if (value === undefined) continue;
@@ -170,20 +165,26 @@ async function issueGroups(env: IssuesEnv, q: ParsedIssuesQuery,
     where += ` AND recovered = ${q.recovered}`;
   }
 
+  // Scalar aggregates cover the whole tenant, even if the page is filtered.
+  // Keep customer reads to two requests (groups and examples) and keep ops unchanged.
+  const bounds = scope.ops ? "" : `
+      (SELECT MIN(ts) FROM ${source}) AS stream_start,
+      (SELECT MAX(ts) FROM ${source}) AS stream_end,`;
   const { rows } = await executeBasinSql(env, `
-    SELECT issue_key, layer, category, tool_name, COUNT(*) AS error_count,
-      SUM(CASE WHEN recovered = false THEN 1 ELSE 0 END) AS failed_run_count,
+    SELECT issue_key, layer, category, tool_name, COUNT(*) AS error_count,${bounds}
+      ${scope.ops ? "SUM(CASE WHEN recovered = false THEN 1 ELSE 0 END)"
+        : "COUNT(DISTINCT CASE WHEN run_status = 'failed' AND run_id <> '' THEN run_id END)"} AS failed_run_count,
       SUM(CASE WHEN recovered = true THEN 1 ELSE 0 END) AS recovered_count,
       MIN(ts) AS first_seen, MAX(ts) AS last_seen,
       COUNT(DISTINCT CASE WHEN user_id <> '' THEN ${scope.ops ? "tenant_id || '/' || user_id" : "user_id"} END) AS affected_users,
       ${scope.ops ? `COUNT(DISTINCT tenant_id) AS affected_tenants,
         MAX(tenant_id || '/' || COALESCE(agent_id, '') || '/' || COALESCE(run_id, '') || '/' || COALESCE(error_summary, '')) AS sample`
-        : "MIN(raw_code) AS min_raw_code, MAX(raw_code) AS max_raw_code, MAX(error_summary) AS sample_summary"}
-    FROM camelrun.errors WHERE ${where}
+        : "MIN(raw_code) AS min_raw_code, MAX(raw_code) AS max_raw_code" + (hideSummary ? "" : ", MAX(error_summary) AS sample_summary")}
+    FROM ${source} WHERE ${where}
     GROUP BY issue_key, layer, category, tool_name
     ORDER BY error_count DESC, last_seen DESC, issue_key ASC, layer, category, tool_name
     LIMIT ${q.limit + 1} OFFSET ${q.offset}`);
-  return { rows, where, since, until, filters };
+  return { rows, source, where, since, until, filters };
 }
 
 /** Fixed SELECTs only. Called after directory audit, with a validated window and pagination. */
@@ -202,10 +203,10 @@ export async function queryOpsCalls(env: IssuesEnv, q: ParsedIssuesQuery, tenant
 }
 
 export async function queryIssues(
-  env: IssuesEnv, tenantId: string, raw: Raw, opts: { publicOrigin?: string; now?: number } = {},
+  env: IssuesEnv, tenantId: string, raw: Raw, opts: { publicOrigin?: string; now?: number; oauthTotalsOnly?: boolean } = {},
 ): Promise<IssuesResponse> {
   const q = parseIssuesQuery(raw, opts.now);
-  const { rows, where, since, until, filters } = await issueGroups(env, q, { ops: false, tenantId });
+  const { rows, source, where, since, until, filters } = await issueGroups(env, q, { ops: false, tenantId, oauthTotalsOnly: opts.oauthTotalsOnly });
   const origin = normalizeHostedOrigin(opts.publicOrigin ?? "", env);
   const agents = `${origin}/console/agents`;
   const truncated = rows.length > q.limit;
@@ -218,7 +219,7 @@ export async function queryIssues(
         MAX(ts) AS ts,
         MAX(CASE WHEN recovered = true THEN 1 ELSE 0 END) AS recovered,
         MAX(run_status) AS run_status
-      FROM camelrun.errors WHERE ${where} AND issue_key IN (${keys.join(", ")}) AND run_id <> ''
+      FROM ${source} WHERE ${where} AND issue_key IN (${keys.join(", ")}) AND run_id <> ''
       GROUP BY issue_key, layer, category, tool_name, run_id, agent_id
       ORDER BY ts DESC LIMIT ${Math.min(1000, page.length * 10)}`);
     for (const row of runs.rows) {
@@ -243,12 +244,14 @@ export async function queryIssues(
       rawCodes: [...new Set([row.min_raw_code, row.max_raw_code].filter(Boolean).map(String))],
       count: Number(row.error_count), failedRunCount: Number(row.failed_run_count), recoveredCount: Number(row.recovered_count),
       firstSeen: String(row.first_seen), lastSeen: String(row.last_seen), affectedUsers: Number(row.affected_users),
-      exampleRuns, consoleUrl: exampleRuns[0]?.consoleUrl ?? agents, sampleSummary: String(row.sample_summary ?? ""),
+      exampleRuns, consoleUrl: exampleRuns[0]?.consoleUrl ?? agents,
+      // Spend-limit errors can include the actual dollar amount for one run.
+      ...(!opts.oauthTotalsOnly && { sampleSummary: String(row.sample_summary ?? "") }),
     };
   });
   return {
     countName: "issues", count: issues.length, totalErrors: issues.reduce((sum, issue) => sum + issue.count, 0),
     scope: { tenantId, since, until, halfOpen: true, groupBy: ["issueKey", "layer", "category", "tool"], filters },
-    limit: q.limit, offset: q.offset, truncated, cut: truncated, issues, coverage: await coverage(env, tenantId, truncated),
+    limit: q.limit, offset: q.offset, truncated, cut: truncated, issues, coverage: await coverage(env, tenantId, truncated, page[0], opts.oauthTotalsOnly),
   };
 }

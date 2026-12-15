@@ -556,6 +556,8 @@ describe("users, goals and events in workerd", { timeout: 240_000 }, () => {
     const until = outside.startedAt;
     const since = hit.startedAt;
     const timeRange = { since, untilExclusive: until + 1 };
+    const runScope = { tenantId, timeRange, halfOpen: true, since: new Date(since).toISOString(),
+      until: new Date(until + 1).toISOString() };
     const ids = (runs: RunIndexItem[]) => runs.map(r => r.runId).sort();
     for (const [filters, expected] of [
       [{ actor: slack }, [hit]], [{ userId: customer }, [hit, fail]], [{ goal: "done" }, [hit]],
@@ -565,7 +567,7 @@ describe("users, goals and events in workerd", { timeout: 240_000 }, () => {
       const args = { since, until, ...filters };
       for (const page of [await query("/v2/runs", args), await tool("query_runs", args)]) {
         assert.deepEqual(ids(page.runs), ids(expected));
-        assert.deepEqual(page.scope, { timeRange, filters });
+        assert.deepEqual(page.scope, { ...runScope, filters });
         assert.deepEqual([page.count, page.truncated], [expected.length, false]);
         for (const r of page.runs) assert.equal(new URL(r.consoleUrl).pathname, "/console/agents/" + r.agentId + "/runs");
       }
@@ -594,7 +596,7 @@ describe("users, goals and events in workerd", { timeout: 240_000 }, () => {
         groupBy === "agent" ? r.agentId : r[groupBy];
       const keys = new Set(rows.map(groupKey));
       for (const result of [await query("/v2/runs/summary", args), await tool("summarize_runs", args)]) {
-        assert.deepEqual(result.scope, { timeRange, filters: { goal: "done" }, groupBy });
+        assert.deepEqual(result.scope, { ...runScope, filters: { goal: "done" }, groupBy });
         assert.deepEqual(result.counts, { matchedRuns: 4, failedRuns: 2, distinctUsers: 3, goalHits: 1,
           groupsReturned: keys.size, groupsTotal: keys.size });
         checkStats(result.totals, rows);
