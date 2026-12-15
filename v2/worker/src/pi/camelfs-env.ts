@@ -70,6 +70,10 @@ import { vmBootSourceOf } from "./run-speed.ts";
 /** Longest bash command the platform runs (matches camelfs/lineage-do.ts MAX_EXEC_TIMEOUT_S); bounds what a model can ask for. */
 const MAX_VM_EXEC_TIMEOUT_S = 1170;
 
+export function vmExecTimeoutS(timeout?: number): number {
+  return timeout ? Math.min(Math.ceil(timeout), MAX_VM_EXEC_TIMEOUT_S) : 60;
+}
+
 const INLINE_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8");
@@ -1349,12 +1353,13 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
         }
 
         const timeoutHint = heredocTimeoutHint(commandStr);
+        const timeoutS = vmExecTimeoutS(options?.timeout);
         const execRequest: CamelFsVmExecRequest = {
           execId: opts.execId || randomId("exec", 8),
           command: commandStr,
           ...(options?.cwd && options.cwd !== WORKSPACE_ROOT ? { cwd: options.cwd } : {}),
           ...(options?.env && Object.keys(options.env).length > 0 ? { env: options.env } : {}),
-          timeoutS: options?.timeout ? Math.min(Math.ceil(options.timeout), MAX_VM_EXEC_TIMEOUT_S) : 60,
+          timeoutS,
           networkKey: vmEgressKey(network, egressSecrets),
           accessKey: workspaceAccessKey(access),
           envKey: environment?.envKey ?? "",
@@ -1371,7 +1376,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
         const repoWaitAt = Date.now();
         const { repoId } = await repoInfo;
         const repoWaitMs = Date.now() - repoWaitAt;
-        opts.onVmExecStart?.(execRequest.timeoutS ?? 60);
+        opts.onVmExecStart?.(timeoutS);
         let execRes: CamelFsVmExecResult;
         const execStartedAt = Date.now();
         let execVmId = session.vmId;
@@ -1550,7 +1555,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
         if (execRes.timedOut) {
           const timeoutErr = new ExecutionError(
             "timeout",
-            `Command timed out after ${execRequest.timeoutS} seconds${timeoutHint}`,
+            `Command timed out after ${timeoutS} seconds${timeoutHint}`,
           );
           if (spillPath) timeoutErr.spillPath = spillPath;
           return err(timeoutErr);
