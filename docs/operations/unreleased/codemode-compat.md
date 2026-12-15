@@ -21,4 +21,7 @@ returns literal matches and a `warning`, including when nothing matches.
 
 When QuickJS reports “not a function”, codemode now suggests escaping backticks in
 template literals or renaming a local variable that shadows a helper like `text()`.
+For unexpected tokens and identifiers, codemode now points to the character in your
+script when the wrapper or UTF-8 encoding shifts the column. It also flags quotes
+that may have closed a string early.
 Check the list of completed tool calls before retrying a failed script.
