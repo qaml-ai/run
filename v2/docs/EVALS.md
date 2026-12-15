@@ -550,3 +550,73 @@ Config versions, online traffic splitting, the optimizer, the self-improving loo
 judge agreement are follow-ups. Promptfoo and JSONL import, trajectory, file and
 budget graders, human labels, per-case workspace seeds, CLI commands, a console trial runner, SSE
 progress and eval-agent transcript retention are also follow-ups.
+
+## Replay a decision from a recorded run
+
+A replay asks a model to continue a transcript with different instructions, tools, skills or a different model.
+For example, choose the turn after a refund lookup timed out to see whether revised instructions keep the
+agent from claiming the refund succeeded. Choose the turn before the lookup to test tool selection.
+
+1. Read `GET /v2/agents/:idOrKey/runs/:runId?include=replayPoints`. The run includes a `replayPoints` array.
+   Turn 1 follows this run's user input. Later turns follow all results of a tool round, including parallel calls.
+   Use the returned `turn` or the corresponding `atSeq` exactly as given.
+2. Send `POST /v2/agents/:idOrKey/runs/:runId/replay`. Starting a replay requires tenant scopes
+   `agent:read`, `agent:run` and `agent:admin`. Selecting skills also requires `skills:read` on an API key.
+
+```json
+{
+  "turn": 2,
+  "overrides": {
+    "instructions": "Only confirm a refund when the lookup succeeded. Explain a timeout.",
+    "builtins": [],
+    "builtinTools": [],
+    "tools": [{"name": "lookup", "description": "Read refund status", "parameters": {"type": "object"}}],
+    "skills": ["support/refunds"],
+    "model": "openrouter/deepseek/deepseek-v4.1-flash-1214"
+  },
+  "tools": "recorded",
+  "trials": 2,
+  "budget": {"maxSpendUsd": 1}
+}
+```
+
+3. The response is HTTP 202 with `{"id":"evr_…"}`. Read `GET /v2/evals/runs/:id` until `endedAt` is set.
+   Cancel with `POST /v2/evals/runs/:id/cancel`. Completed trials stay readable. Each POST starts a separate replay.
+4. Compare `replay.original.text` and `replay.original.calls` with each trial's `outputExcerpt` and `replay.calls`.
+   Text excerpts contain up to 2,000 characters. Calls are ordered names from the selected point onward.
+   The run uses `evalSet: "@replay"` and has no graders. Check each result's status even when the run completed.
+
+In hosted MCP, use `get_run` with `include: "replayPoints"` and pass any `nextReplayOffset` as `replayOffset`.
+Call `replay_run` with `agent`, `runId` and the same body fields. Read or cancel with `eval_run_get` or
+`eval_run_cancel`. In the console, open the agent's Runs tab, select a settled run and choose **Replay from a turn**.
+The resulting link reopens the comparison.
+
+### What changes in a trial
+
+- Exactly one of `turn` and `atSeq` is required. Each trial starts with the visible text history through that point,
+  including any active compaction summary. The continuation never sees future answers or tool results in advance.
+- By default the trial uses the recorded prompt and tool declarations at the cut, with the agent's current
+  model, thinking level and key scope. Set `overrides.instructions`, `model` or `thinkingLevel` to replace them.
+  Arrays replace whole lists. A `skills` override resolves current skill markdown once and puts it in the prompt.
+- Changing `builtins`, `builtinTools` or `overrides.tools` rebuilds a flat catalog from current agent settings
+  and the supplied lists. There is no MCP discovery. Custom tools accept only `name`, `description` and
+  `parameters`. Use empty arrays to clear lists. Top-level `tools` defaults to `"recorded"`. Live mode returns HTTP 400.
+- The next recorded round must match by namespace, tool name and arguments. Object key order and parallel call
+  order can differ. Array order matters. Duplicate calls consume distinct results in source order. Recorded
+  errors and web results replay like any other result. Codemode matches only the complete recorded call with
+  an unchanged catalog. An unmatched call, changed schema or incomplete batch ends the trial as `diverged`.
+  `replay.divergence` gives the turn, reason and expected and actual call names. A direct answer can finish early.
+- The trial runs through stateless model inference. It cannot invoke tools, mount a workspace, create an agent,
+  or append to the original history or customer run index. The eval owner discards the private fixture on completion.
+  Use only a model provider authorized to receive the transcript.
+- A positive total `budget.maxSpendUsd` is required. Trials run sequentially, from 1 (default) to 10, with a
+  600-second timeout per trial. New model responses incur normal charges, including the input tokens in the
+  prefix. Reused results incur no tool charges. A response can cross the budget. For the example model see
+  [OpenRouter pricing](https://openrouter.ai/deepseek/deepseek-v4.1-flash-1214). While `metrics.costPending` is
+  true, read the eval run again later. Final OpenRouter cost comes from OpenRouter's billed data.
+
+Replay supports settled, unbatched root runs with a complete text transcript. It rejects mixed or incomplete
+rounds, sensitive calls, detected secrets and media. The run and active context scans each allow 1,500,000 bytes.
+The complete private fixture must fit in one SQLite row (1,900,000 bytes with headroom). Provider-side search,
+automatic model routers and custom model endpoints are unsupported. If the eval owner loses an in-flight
+trial, the replay fails with `replay_interrupted` to avoid automatically charging for a second attempt.

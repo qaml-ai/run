@@ -177,3 +177,15 @@ test("OpenRouter normalized length survives native MAX_TOKENS, a malformed upstr
   assert.equal(message.stopReason, "error");
   assert.match(message.errorMessage!, /native_finish_reason: MALFORMED_RESPONSE/);
 });
+
+test("recorded inference disables OpenRouter web plugins without changing ordinary calls", async () => {
+  for (const recorded of [false, true]) {
+    const hook = createProviderRequestHook({ recorded });
+    const result = await hook({ model: { provider: "openrouter" }, payload: {} } as never, {} as never, {} as never);
+    assert.ok(result && "payload" in result);
+    assert.deepEqual(result.payload, {
+      provider: { data_collection: "deny" },
+      ...(recorded && { plugins: [{ id: "web", enabled: false }] }),
+    });
+  }
+});

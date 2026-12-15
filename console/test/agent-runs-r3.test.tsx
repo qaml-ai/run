@@ -1,4 +1,5 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentDetail, RunRecord, StoredMessage } from "@/lib/api";
 import { AgentPage } from "@/pages/agent";
@@ -85,15 +86,35 @@ function renderRuns(suffix: string, overrides: Partial<AgentDetail> = {}) {
     });
   }
   const writes: { method: string; path: string; body: unknown }[] = [];
+  let replayStatus = "completed";
   vi.stubGlobal("fetch", vi.fn(async (path: string, init?: RequestInit) => {
     const method = init?.method ?? "GET";
     if (method !== "GET") {
       writes.push({ method, path, body: init?.body ? JSON.parse(String(init.body)) : undefined });
+      if (path === `${agentApi}/runs/run_table/replay`) return json({ id: "evr_test" });
+      if (path === "/console/v2/evals/runs/evr_running/cancel") {
+        replayStatus = "cancelled";
+        return json({});
+      }
       return json({ ...base, id: "run_new", status: "queued" });
     }
     if (path === agentApi) return json({ ...agent, ...overrides });
     if (path === `${agentApi}/runs`) return json({ cursor: 1, activeRunId: null, runs });
     if (path === `${agentApi}/history?before=latest&limit=200`) return json({ messages: historyMessages });
+    if (path === "/console/v2/models") return json([{ id: "openai/gpt-5", provider: "openai", modelId: "gpt-5", input: ["text"], available: true, cost: null }]);
+    if (path === `${agentApi}/runs/run_table?include=replayPoints`) return json({ replayPoints: [
+      { turn: 1, atSeq: 7, after: "user" }, { turn: 2, atSeq: 10, after: "lookup" },
+    ] });
+    if (path.startsWith("/console/v2/evals/runs/evr_")) return json({
+      status: path.endsWith("running") && replayStatus !== "cancelled" ? "running" : replayStatus,
+      replay: { agentId: agent.id, runId: tableFirst.id, turn: 2, original: { text: "Original answer", calls: ["read"] } },
+      results: path.endsWith("running") ? [] : [
+        { trial: 1, status: "completed", outputExcerpt: "Alternative answer", metrics: { costUsd: 0.01, costPending: true }, replay: { calls: ["read"] } },
+        { trial: 2, status: "diverged", metrics: { costUsd: 0.01 }, replay: {
+          calls: ["search"], divergence: { turn: 2, expected: ["read"], actual: ["search"], reason: "Different tool calls." },
+        } },
+      ],
+    });
     return json({});
   }));
   render(<AgentPage id="agt_1" />);
@@ -164,6 +185,56 @@ describe("transcriptsByRun", () => {
 });
 
 describe("Runs tab, round 3", () => {
+  it("starts an isolated replay at a server-provided turn and compares each trial with the original", async () => {
+    const writes = renderRuns("?run=run_table");
+    await userEvent.click(await screen.findByRole("button", { name: "Replay from a turn" }));
+    const form = within(await screen.findByRole("dialog", { name: "Replay from a turn" }));
+    await userEvent.click(await form.findByLabelText("Start at"));
+    await userEvent.click(await screen.findByRole("option", { name: /Turn 2 · after lookup/ }));
+    expect(form.queryByLabelText("Instructions")).toBeNull();
+    fireEvent.click(form.getByLabelText("Replace recorded instructions"));
+    fireEvent.change(form.getByLabelText("Instructions"), { target: { value: "Check before answering." } });
+    fireEvent.click(form.getByLabelText("Model"));
+    fireEvent.click(await screen.findByRole("option", { name: /gpt-5/ }));
+    fireEvent.change(form.getByLabelText("Trials"), { target: { value: "2" } });
+    fireEvent.change(form.getByLabelText("Total budget (USD)"), { target: { value: "0.5" } });
+    fireEvent.click(form.getByRole("button", { name: /Tools and skills/ }));
+    fireEvent.click(form.getByRole("checkbox", { name: /^bash/ }));
+    const extra = form.getByLabelText(/Additional overrides/);
+    fireEvent.change(extra, { target: { value: "invalid" } });
+    fireEvent.click(form.getByRole("button", { name: "Start replay" }));
+    expect(await form.findByText(/Enter a JSON object/)).toBeTruthy();
+    expect(writes).toEqual([]);
+    fireEvent.change(extra, { target: { value: '{"skills":["support"],"tools":[]}' } });
+    fireEvent.click(form.getByRole("button", { name: "Start replay" }));
+    expect(await screen.findByText("Alternative answer")).toBeTruthy();
+    expect(screen.getByText(/Trial 1 · completed · Cost pending/)).toBeTruthy();
+    expect(screen.getByText("Original answer")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Refresh costs" })).toBeTruthy();
+    expect(screen.getByText(/Different tool calls/)).toBeTruthy();
+    expect(screen.getByText(/Turn 2 had no match.*read.*search/)).toBeTruthy();
+    expect(location.search).toBe("?run=run_table&replay=evr_test");
+    expect(writes).toEqual([{
+      method: "POST", path: `${agentApi}/runs/run_table/replay`,
+      body: { turn: 2, trials: 2, tools: "recorded", budget: { maxSpendUsd: 0.5 },
+        overrides: { instructions: "Check before answering.", model: "openai/gpt-5", builtins: ["files"], skills: ["support"], tools: [] } },
+    }]);
+  });
+
+  it("reopens and cancels the replay through its eval run without cancelling the source", async () => {
+    const writes = renderRuns("?run=run_table&replay=evr_running");
+    fireEvent.click(await screen.findByRole("button", { name: "Cancel replay" }));
+    expect(await screen.findByText(/Replay from turn 2 · cancelled/)).toBeTruthy();
+    expect(writes).toEqual([{ method: "POST", path: "/console/v2/evals/runs/evr_running/cancel", body: {} }]);
+  });
+
+  it("never offers cancellation when the linked replay belongs to a different run", async () => {
+    const writes = renderRuns("?run=run_known&replay=evr_running");
+    expect(await screen.findByText("This replay belongs to a different run.")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Cancel replay" })).toBeNull();
+    expect(writes).toEqual([]);
+  });
+
   it("shows a reply that starts with a table without its pipes (O16)", async () => {
     renderRuns("");
 

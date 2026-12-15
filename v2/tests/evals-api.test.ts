@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
-import { CamelRun } from "../sdk/src/index.ts";
+import { CamelRun, defineTool } from "../sdk/src/index.ts";
 
 const ADMIN_SECRET = "test-admin-secret-evals-api";
 const VAULT_SECRET = "test-vault-secret-32-bytes-minimum!!";
@@ -434,5 +434,85 @@ describe("/v2/evals: eval sets, A/B runs, comparisons", () => {
     assert.equal(run.partial, true);
     const one = await api("GET", `/v2/evals/runs/${started.body.id}/comparison`);
     assert.equal(one.body.error.code, "eval_comparison_unavailable");
+  });
+
+  it("replays parallel calls and a later cut without tool egress, history writes or duplicate billing", async t => {
+    const client = new CamelRun({ apiKey: tenantKey, baseUrl: workerUrl });
+    t.after(() => client.close());
+    const calls: string[] = [];
+    const lookup = defineTool({
+      name: "lookup", description: "Check status",
+      parameters: { type: "object", properties: { id: { type: "string" } } },
+      async execute({ id }) {
+        calls.push(String(id));
+        return "status-" + id;
+      },
+    });
+    const agent = await client.agents.upsert("replay-source", {
+      model: "mock/default", instructions: "Original prompt", builtins: [], tools: [lookup],
+    });
+    const run = await agent.run('report [PARALLEL_CALL:lookup {"id":"a"}] [PARALLEL_CALL:lookup {"id":"b"}] [COST:0.01]');
+    assert.equal(run.status, "completed");
+    assert.deepEqual(calls.sort(), ["a", "b"]);
+    const path = "/v2/agents/replay-source";
+    const base = path + "/runs/" + run.id;
+    const initial = (await api("GET", path)).body;
+    const detail = await api("GET", base + "?include=replayPoints");
+    assert.equal(detail.status, 200, detail.text);
+    const points = detail.body.replayPoints;
+    assert.deepEqual(points.map((p: Json) => p.turn), [1, 2]);
+    const start = async (body: Json) => {
+      const res = await api("POST", base + "/replay", { budget: { maxSpendUsd: 1 }, ...body });
+      assert.equal(res.status, 202, res.text);
+      return res.body.id;
+    };
+    const first = await waitForRun(await start({ turn: 1, trials: 2 }));
+    assert.equal(first.status, "completed", JSON.stringify(first));
+    assert.equal(first.results.length, 2);
+    for (const r of first.results) {
+      assert.equal(r.status, "completed", JSON.stringify(r));
+      assert.deepEqual(r.replay.calls, first.replay.original.calls);
+      assert.match(r.outputExcerpt, /status-a/);
+      assert.match(r.outputExcerpt, /status-b/);
+      assert.equal(r.metrics.costUsd, 0.02);
+    }
+    assert.equal(first.spend.totalUsd, 0.04);
+    const second = await waitForRun(await start({ atSeq: points[1].atSeq, overrides: {
+      instructions: "Just give the status", model: "mock/echo", builtins: ["bash"], builtinTools: [], tools: [],
+    } }));
+    assert.equal(second.results[0].status, "completed", JSON.stringify(second));
+    assert.deepEqual(second.results[0].replay.calls, []);
+    assert.match(second.results[0].outputExcerpt, /^report.*status-a/);
+    assert.equal(second.spend.totalUsd, 0.01, "only a new final answer is billed");
+    const changed = await waitForRun(await start({ turn: 1, overrides: {
+      builtins: [], tools: [{ name: "lookup", parameters: { type: "object", properties: { changed: { type: "number" } } } }],
+    } }));
+    assert.equal(changed.results[0].status, "diverged");
+    assert.equal(changed.results[0].replay.divergence.turn, 1);
+    assert.match(changed.results[0].replay.divergence.reason, /definition changed/);
+    assert.equal(changed.spend.totalUsd, 0.01);
+    assert.equal(calls.length, 2, "only the source ran the client tool");
+    const after = (await api("GET", path)).body;
+    assert.equal(after.instructions, "Original prompt");
+    assert.equal(after.messageCount, initial.messageCount);
+    assert.equal(after.repoId, initial.repoId);
+    assert.equal(after.lastRun.id, run.id);
+    const indexed = (await api("GET", "/v2/runs")).body.runs.map((r: Json) => r.runId);
+    assert.ok(indexed.includes(run.id));
+    for (const r of first.results) assert.ok(!indexed.includes(r.runRef.runId));
+
+    for (const body of [{ turn: 1, overrides: { model: "openrouter/google/gemini-4-carbon:online" } },
+      { turn: 3 }, { turn: 1, atSeq: points[0].atSeq }, { turn: 1, tools: "live" },
+      { turn: 1, overrides: { tools: [{ name: "lookup", url: "https://example.org" }] } }]) {
+      const res = await api("POST", base + "/replay", { ...body, budget: { maxSpendUsd: 1 } });
+      assert.equal(res.status, 400, res.text);
+      if (body.tools) assert.match(res.text, /not supported yet/);
+    }
+    const capped = await waitForRun(await start({ turn: 2, trials: 3, budget: { maxSpendUsd: 0.01 } }));
+    assert.equal(capped.status, "budget_exhausted");
+    assert.equal(capped.results.length, 1);
+    const id = await start({ turn: 1, trials: 10 });
+    assert.equal((await api("POST", `/v2/evals/runs/${id}/cancel`)).status, 200);
+    assert.equal((await waitForRun(id)).status, "cancelled");
   });
 });

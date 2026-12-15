@@ -1088,6 +1088,15 @@ test("every console/web API call maps to a public REST route or ratcheted CONSOL
     }
   }
 
+  for (const endpoint of [
+    "GET /v2/agents/:idOrKey/runs/:runId",
+    "POST /v2/agents/:idOrKey/runs/:runId/replay",
+    "GET /v2/evals/runs/:id",
+    "POST /v2/evals/runs/:id/cancel",
+  ]) {
+    if (!discoveredEndpoints.has(endpoint)) problems.push(`Missing console action for replay: ${endpoint}`);
+  }
+
   let publicCount = 0;
   let bugCount = 0;
   let policyCount = 0;

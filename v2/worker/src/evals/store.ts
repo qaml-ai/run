@@ -1,7 +1,7 @@
 /**
  * The tenant's eval store and runner, hosted on an unconfigured `AgentDO` instance named `evals:<tenantId>` (the same
  * pattern as swarms, `swarm:<tenantId>:<id>`, and the dream runner): eval sets with their versions, eval runs, and
- * per-trial results, in that object's SQLite. Evals never touch TenantDO's admission path (design §5.1).
+ * per-trial results, in that object's SQLite. Recorded replays use stateless run admission and no swarm.
  *
  * A run's trials execute as one swarm per variant (started by the route, evals/routes.ts, through swarm/service.ts so
  * funding, abuse admission and validation are the swarm core's). While any run is active, an `AlarmJobs` job
@@ -29,6 +29,7 @@ import { extractApiError, type Env, type RunRecord } from "../types.ts";
 import { compareVariants, summarizeVariant } from "./aggregate.ts";
 import { combineCase, effectiveGraders, gradeDeterministic, graderError, judgeResult } from "./graders.ts";
 import { buildJudgeItems, chunkJudgeItems, judgeKey, judgeMetadataOf, planJudges, type PendingJudgeRow } from "./judging.ts";
+import { runRecordedTrial, type RecordedCase, type ReplayTrial } from "./replay.ts";
 import {
   EVAL_DEFAULT_TRIAL_TIMEOUT_S,
   EVAL_JUDGE_MAX_ANSWER_CHARS,
@@ -69,6 +70,7 @@ export function evalsStub(env: Env, tenantId: string) {
 
 /** A variant as the runner keeps it. */
 export interface StoredVariant {
+  replay?: RecordedCase["source"];
   name: string;
   agent?: string;
   model: string | null;
@@ -78,6 +80,7 @@ export interface StoredVariant {
 }
 
 export interface RegisterRunInput {
+  recorded?: RecordedCase;
   id: string;
   tenantId: string;
   evalSet: string;
@@ -194,6 +197,11 @@ function ensureEvalSql(t: Agent): void {
     CREATE INDEX IF NOT EXISTS eval_runs_by_set ON eval_runs (set_slug, created_at, id);
     CREATE INDEX IF NOT EXISTS eval_runs_by_time ON eval_runs (created_at, id);
     CREATE INDEX IF NOT EXISTS eval_runs_by_phase ON eval_runs (phase);
+    CREATE TABLE IF NOT EXISTS eval_replays (
+      id TEXT PRIMARY KEY,
+      input TEXT NOT NULL,
+      claimed INTEGER NOT NULL DEFAULT 0
+    );
     CREATE TABLE IF NOT EXISTS eval_results (
       run_id TEXT NOT NULL,
       variant TEXT NOT NULL,
@@ -321,13 +329,16 @@ export function deleteEvalSet(t: Agent, slug: string): boolean {
 
 export async function registerEvalRun(t: Agent, input: RegisterRunInput): Promise<EvalRunView> {
   ensureEvalSql(t);
-  const set = getEvalSet(t, input.evalSet, input.evalSetVersion);
-  if (!set) throw apiError("eval_set_not_found", `Eval set '${input.evalSet}' version ${input.evalSetVersion} not found`);
+  if (!input.recorded && !getEvalSet(t, input.evalSet, input.evalSetVersion)) throw apiError("eval_set_not_found", `Eval set '${input.evalSet}' version ${input.evalSetVersion} not found`);
   t.ctx.storage.sql.exec(
     `INSERT INTO eval_runs (id, tenant_id, set_slug, set_version, status, phase, label, trials, max_concurrency, max_spend_usd,
        trial_timeout_s, variants_json, created_at) VALUES (?1, ?2, ?3, ?4, 'queued', 'trials', ?5, ?6, ?7, ?8, ?9, ?10, ?11)`,
     input.id, input.tenantId, input.evalSet, input.evalSetVersion, input.label, input.trials, input.maxConcurrency,
     input.maxSpendUsd, input.trialTimeoutSeconds ?? EVAL_DEFAULT_TRIAL_TIMEOUT_S, JSON.stringify(input.variants), Date.now());
+  if (input.recorded) {
+    t.ctx.storage.sql.exec("INSERT INTO eval_replays (id, input) VALUES (?, ?)", input.id, JSON.stringify(input.recorded));
+    return startEvalRun(t, input.id, {});
+  }
   // The tick also fails a run whose route never got to start it.
   await armTick(t, QUEUED_TIMEOUT_MS + 1_000);
   return getEvalRun(t, input.id, { results: false })!;
@@ -370,6 +381,7 @@ export async function cancelEvalRun(t: Agent, runId: string): Promise<EvalRunVie
   if (!row) throw apiError("eval_run_not_found", `Eval run '${runId}' not found`);
   if (row.phase === "done") return getEvalRun(t, runId, { results: false })!;
   t.ctx.storage.sql.exec(`UPDATE eval_runs SET cancelled_at = COALESCE(cancelled_at, ?2) WHERE id = ?1`, runId, Date.now());
+  activeReplays.get(t)?.get(runId)?.abort();
   for (const id of runSwarmIds(row)) {
     await getAgentStub(t.env, swarmDoName(row.tenant_id, id)).cancelSwarm(row.tenant_id).catch((err: unknown) => {
       logEvent("eval_cancel_swarm_failed", { runId, swarmId: id, error: err }, { level: "warn" });
@@ -385,7 +397,43 @@ function readRun(t: Agent, runId: string): RunRow | null {
 
 const RESULT_COLUMNS = `run_id, variant, case_id, trial, status, score, graders_json, excerpt, metrics_json, run_ref_json, error_json`;
 
+type StoredMetrics = Pick<ReplayTrial, "replay" | "estimates"> & CaseResult["metrics"];
+
+/** MONEY: update provisional replay costs from billed generation receipts. A concurrent read can win the update. */
+export async function readEvalRun(t: Agent, id: string, opts: Parameters<typeof getEvalRun>[2]) {
+  const run = getEvalRun(t, id, opts);
+  if (run?.evalSet === "@replay" && run.endedAt !== null) {
+    const sql = t.ctx.storage.sql;
+    const pending = sql.exec<{ trial: number; metrics_json: string }>(
+      "SELECT trial, metrics_json FROM eval_results WHERE run_id = ? AND json_extract(metrics_json, '$.costPending') = 1", id,
+    ).toArray().map(r => ({ ...r, metrics: JSON.parse(r.metrics_json) as StoredMetrics }));
+    if (pending.length) {
+      const refs = pending.flatMap(p => Object.keys(p.metrics.estimates ?? {}));
+      const costs = await getTenantStub(t.env, readRun(t, id)!.tenant_id).runGenerationCosts(refs).catch(() => null);
+      if (costs) for (const { trial, metrics_json, metrics } of pending) {
+        const estimates = metrics.estimates!;
+        const previous = metrics.costUsd;
+        for (const ref of Object.keys(estimates)) {
+          if (!Object.hasOwn(costs, ref)) continue;
+          metrics.costUsd += costs[ref]! - estimates[ref]!;
+          delete estimates[ref];
+        }
+        metrics.costPending = Object.keys(estimates).length > 0;
+        const next = JSON.stringify(metrics);
+        if (next !== metrics_json && sql.exec(
+          "UPDATE eval_results SET metrics_json = ? WHERE run_id = ? AND trial = ? AND metrics_json = ?", next, id, trial, metrics_json,
+        ).rowsWritten) {
+          sql.exec("UPDATE eval_runs SET agent_spend_usd = agent_spend_usd + ? WHERE id = ?", metrics.costUsd - previous, id);
+        }
+      }
+      if (costs) return getEvalRun(t, id, opts);
+    }
+  }
+  return run;
+}
+
 function toCaseResult(r: Omit<ResultRow, "pending_json" | "answer_text">, opts: { excerpt: boolean } = { excerpt: true }): CaseResult {
+  const { replay, estimates: _pending, ...metrics } = JSON.parse(r.metrics_json) as StoredMetrics;
   return {
     variant: r.variant,
     caseId: r.case_id,
@@ -394,7 +442,7 @@ function toCaseResult(r: Omit<ResultRow, "pending_json" | "answer_text">, opts: 
     score: r.score,
     graders: JSON.parse(r.graders_json) as GraderResult[],
     outputExcerpt: opts.excerpt ? r.excerpt : null,
-    metrics: JSON.parse(r.metrics_json) as CaseResult["metrics"],
+    metrics, ...(replay && { replay }),
     runRef: parse(r.run_ref_json),
     ...(r.error_json ? { error: parse(r.error_json) } : {}),
   };
@@ -425,6 +473,7 @@ function view(row: RunRow): EvalRunView {
   const variants = JSON.parse(row.variants_json) as StoredVariant[];
   return {
     id: row.id,
+    ...(variants[0]?.replay && { replay: variants[0].replay }),
     evalSet: row.set_slug,
     evalSetVersion: row.set_version,
     status: row.status,
@@ -511,6 +560,7 @@ function failRun(t: Agent, runId: string, error: { code: string; message: string
   t.ctx.storage.sql.exec(
     `UPDATE eval_runs SET status = 'failed', phase = 'done', error_json = ?2, ended_at = ?3 WHERE id = ?1 AND phase != 'done'`,
     runId, JSON.stringify(error), Date.now());
+  t.ctx.storage.sql.exec("DELETE FROM eval_replays WHERE id = ?", runId);
   t.ctx.storage.sql.exec(`UPDATE eval_results SET answer_text = NULL WHERE run_id = ?1 AND answer_text IS NOT NULL`, runId);
 }
 
@@ -565,7 +615,50 @@ async function swarmItems(t: Agent, tenantId: string, swarmId: string): Promise<
   }
 }
 
+// Recorded trials share the eval lifecycle, without creating live workers. Keep polling other runs
+// during inference. A lost in-flight trial is never automatically resubmitted for another charge.
+const activeReplays = new WeakMap<Agent, Map<string, AbortController>>();
+
+function advanceReplay(t: Agent, id: string) {
+  // The tick may have awaited another eval while this replay was cancelled or settled.
+  const row = readRun(t, id);
+  if (!row || row.phase === "done") return;
+  const sql = t.ctx.storage.sql;
+  const active = activeReplays.get(t) ?? new Map<string, AbortController>();
+  if (active.has(row.id)) return;
+  const trial = sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM eval_results WHERE run_id = ?", row.id).one().n + 1;
+  const remaining = row.max_spend_usd - row.agent_spend_usd;
+  if (row.cancelled_at !== null || trial > row.trials || remaining <= 0 || row.budget_hit) {
+    sql.exec("DELETE FROM eval_replays WHERE id = ?", row.id);
+    finalizeRun(t, row.id);
+    return;
+  }
+  const claim = sql.exec<{ input: string }>("UPDATE eval_replays SET claimed = 1 WHERE id = ? AND claimed = 0 RETURNING input", row.id).toArray()[0];
+  if (!claim) {
+    failRun(t, row.id, { code: "replay_interrupted", message: "Replay interrupted during inference" });
+    return;
+  }
+  activeReplays.set(t, active);
+  const controller = new AbortController();
+  active.set(row.id, controller);
+  const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(row.trial_timeout_s * 1000)]);
+  t.ctx.waitUntil(runRecordedTrial(t.env, row.tenant_id, JSON.parse(claim.input), trial, remaining, signal).then(result => {
+    t.ctx.storage.transactionSync(() => {
+      sql.exec(`INSERT INTO eval_results (run_id, variant, case_id, trial, status, graders_json, excerpt, metrics_json, run_ref_json, error_json)
+        VALUES (?, ?, ?, ?, ?, '[]', ?, ?, ?, ?)`, row.id, result.variant, result.caseId, trial, result.status, result.outputExcerpt,
+        JSON.stringify({ ...result.metrics, replay: result.replay, estimates: result.estimates }), JSON.stringify(result.runRef), result.error ? JSON.stringify(result.error) : null);
+      sql.exec("UPDATE eval_replays SET claimed = 0 WHERE id = ?", row.id);
+      sql.exec("UPDATE eval_runs SET agent_spend_usd = agent_spend_usd + ?, budget_hit = ? WHERE id = ?",
+        result.metrics.costUsd, Number(result.metrics.costUsd >= remaining || result.error?.code === "spend_limit_exceeded"), row.id);
+    });
+  }).finally(() => {
+    active.delete(row.id);
+    return armTick(t, 1);
+  }));
+}
+
 async function advanceRun(t: Agent, row: RunRow): Promise<void> {
+  if (row.set_slug === "@replay") return advanceReplay(t, row.id);
   const variants = JSON.parse(row.variants_json) as StoredVariant[];
   if (row.phase === "trials") {
     const summaries: SwarmSummary[] = [];
@@ -791,7 +884,7 @@ function finalizeRun(t: Agent, runId: string): void {
   const results = readSlimResults(t, runId);
   const set = getEvalSet(t, row.set_slug, row.set_version, { includeDeleted: true });
   const planned = (set?.cases.length ?? 0) * row.trials;
-  const summary = variants.map((v) => summarizeVariant(v.name, v.model, planned, results.filter((r) => r.variant === v.name)));
+  const summary = row.set_slug === "@replay" ? [] : variants.map((v) => summarizeVariant(v.name, v.model, planned, results.filter((r) => r.variant === v.name)));
   const comparison = compareVariants(summary, results);
   const anyErrors = results.some((r) => r.status === "grader_error" || r.status === "run_error");
   const status: EvalRunStatus = row.cancelled_at !== null
