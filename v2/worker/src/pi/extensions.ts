@@ -401,6 +401,22 @@ export function createCamelRunCodingExtension(
       },
     } : tool.name === "write" ? {
       ...tool, description: "Create or overwrite a file and create parent directories. Codemode also accepts Uint8Array or ArrayBuffer content.",
+    } : tool.name === "edit" ? {
+      ...tool,
+      prepareArguments(input) {
+        // V2-L65: Keep Pi's legacy edit forms. An unexpected key could also be a typo, so never guess the replacement.
+        const args = tool.prepareArguments ? tool.prepareArguments(input) : input;
+        const edits = (args as { edits?: unknown } | null)?.edits;
+        if (!Array.isArray(edits)) return args;
+        const i = edits.findIndex(edit =>
+          typeof edit?.oldText === "string" && !Object.hasOwn(edit, "newText") && Object.keys(edit).length === 2
+        );
+        if (i !== -1) {
+          throw new Error(`Validation failed for tool "edit": edits.${i}.newText: missing. ` +
+            "The replacement text may have been used as a key. Retry with {oldText, newText} and put the replacement in newText.");
+        }
+        return args;
+      },
     } : tool),
     sections: baseCoding.sections as Extension["sections"],
     hooks: baseCoding.hooks,
