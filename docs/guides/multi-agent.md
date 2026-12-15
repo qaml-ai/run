@@ -66,7 +66,7 @@ Read `GET /v2/agents/:parent/runs/:runId?include=children` or call Hosted MCP
 `agentId`, `agentKey` and `runId`, even if you chose a key like `kitchen`. Check `status` again if a child is still running.
 A follow-up `send_message` that starts another run belongs to the turn that sent it. Waiting adds no cost to the list.
 
-With a tenant key, `treeCostUsd` sums the parent's own cost and each child's `costUsd` once. Each run's
+`treeCostUsd` sums the parent's own cost and each child's `costUsd` once. Each run's
 `usage.costUsd` stays separate. Never add the tree total to those charges. If a child has been deleted,
 its cost and the tree total are `null`. Older handles retain only their last recorded result.
 

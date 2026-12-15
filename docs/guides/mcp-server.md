@@ -105,10 +105,12 @@ query_sql({
 })
 ```
 
-Over OAuth these tools return account spend totals only. Use `summarize_runs({ days: 7 })` and read
-`totals.costUsd` after a complete scan, or `query_sql({ sql: "SELECT SUM(cost_usd) AS spend FROM runs" })`.
-SQL spend reads can use UTC midnight bounds on a single time column. Check `coverage.costs` before
-quoting totals. Pending OpenRouter charges settle from OpenRouter's billed data.
+OAuth sessions see the same spend as console members in their tenant. Read `costUsd` on each run
+in `query_runs`. Use `summarize_runs({ groupBy: "userId", days: 7 })` for spend by user or group by
+`model`. For spend by definition or tool, use `query_sql` to sum `runs.cost_usd` by `definition_slug`
+or `calls.cost_usd` by `tool_name` with `call_kind = 'tool'`. Check `coverage.costs` for pending charges.
+
+OAuth sessions cannot call `get_billing`, read the ledger, invoices or payment methods, or buy credits.
 
 For conversion, call `summarize_runs({ goal: "paid", groupBy: "agent", days: 7 })`. Leave out `goalHit`
 to include eligible misses. Each group's `conversion` reports run and user rates and hits by source.
@@ -139,20 +141,22 @@ require a tenant key. Writes need `agent:write` or `agent:admin`.
 
 `get_run({ agent: "tour", runId, include: "children" })` returns a snapshot of child runs with their
 `agentId`, `agentKey`, `runId` and `status`. Pass `nextChildOffset` as `childOffset` for another page.
-With a tenant key (`agent:read`), the reply also includes each child's `costUsd`, the parent's `costUsd`
-and `treeCostUsd` for the parent and all pages combined. OAuth omits these costs.
+The reply includes each child's `costUsd`, the parent's `costUsd` and `treeCostUsd` for the parent
+and all pages combined.
 
 ## Per-response usage on Hosted MCP (v2)
 
 Call `get_run({ agent: "support", runId, include: "responses" })` or
-`task_status({ taskId, include: "responses" })` with a `run:` handle. Both require `agent:read`.
+`task_status({ taskId, include: "responses" })` with a `run:` handle. API keys need `agent:read`.
 Each entry in `responses` shows the provider, model, BYOK flag, token counts (including cache and reasoning),
-and, with a tenant key, USD cost. OAuth omits individual charges from run, response and swarm results.
-With a tenant key, `totals.reconciles` checks the whole run against `usage`, including sandbox, agent time and tool costs.
+and USD cost. `totals.reconciles` checks the whole run against `usage`, including sandbox, agent time and tool costs.
 Older runs without this data return `null` for both `responses` and `totals`.
 
 If the reply has `nextResponseOffset`, repeat the call with that value as `responseOffset`.
 The event `cursor` is independent. Count `totals` only once across pages.
+
+For a `swarm:` handle, `task_status` reports `progress.costUsd`. Pass `cursor` to see costs for
+newly settled items in `newItems`. Progress notifications also show the running cost.
 
 ## Hosted MCP eval tools (v2)
 

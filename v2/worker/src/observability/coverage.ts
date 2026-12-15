@@ -55,7 +55,6 @@ export function buildObsCoverage(opts: {
   truncated: boolean;
   delivery?: ObsDeliveryCoverage;
   iceberg?: IcebergCoverage;
-  oauthTotalsOnly?: boolean;
   unavailableTables?: ObsUnavailableTableNote[];
   note?: string;
 }) {
@@ -81,7 +80,6 @@ export function buildObsCoverage(opts: {
       openrouterPricingUrl: OPENROUTER_PRICING_URL,
     },
     ...(opts.unavailableTables?.length ? { unavailableTables: opts.unavailableTables } : {}),
-    ...(opts.oauthTotalsOnly ? { oauthSpendPolicy: "totals_only" as const } : {}),
     ...(opts.note ? { note: opts.note } : {}),
   };
 }

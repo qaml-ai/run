@@ -320,7 +320,7 @@ test("issue coverage uses tenant Iceberg history, counts distinct failed runs an
     buildErrorRecord({ ...record, record_id: "foreign", tenant_id: "tenant_b", ts: new Date(0).toISOString() }),
   ]);
   const query = { since: 0, until: 2000, actor };
-  const result = await queryIssues(env, "tenant_a", query, { oauthTotalsOnly: true });
+  const result = await queryIssues(env, "tenant_a", query, { oauth: true });
   assert.equal(result.coverage.dataStartAt, new Date(500).toISOString());
   assert.equal(basin.recordedQueries.length, 2);
   assert.equal(result.totalErrors, 3);

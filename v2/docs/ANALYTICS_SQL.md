@@ -2,8 +2,8 @@
 
 Open **Usage → Analytics SQL** in the console to read your tenant's R2 Iceberg data.
 Hosted MCP `query_sql` and `POST /v2/analytics/sql` accept the same JSON object.
-A tenant API key needs `agent:read`. OAuth limits spend reads to
-account totals. Prefer `query_runs` for live run metadata and `query_issues` for the grouped inbox.
+A tenant API key needs `agent:read`. OAuth sessions can read spend within their tenant.
+Prefer `query_runs` for live run metadata and `query_issues` for the grouped inbox.
 
 ## Count failures
 
@@ -114,15 +114,23 @@ alongside totals. For queries over `calls`, `pendingCount`, `unpricedCount` and 
 call records across this tenant. Final OpenRouter charges come from OpenRouter's billed data. Pending or unpriced
 calls can still have a zero recorded charge. `cost_estimate_usd` is an estimate, including for BYOK.
 
-OAuth callers can read an ungrouped account total for a single table. Optional time bounds must
-use one column (`ts`, `started_at` or `ended_at`) and UTC midnight literals, with `>=` for the start
-and `<` for the end. This query sums recorded spend on terminal runs for January.
+OAuth sessions can read individual costs and group spend within their tenant. This query sums
+January's run costs by definition. Group by `model` or `user_id` for other breakdowns.
 
 ```sql
-SELECT SUM(cost_usd) AS total_spend
+SELECT definition_slug, SUM(cost_usd) AS spend
 FROM runs
 WHERE ts >= '2026-01-01T00:00:00Z' AND ts < '2026-02-01T00:00:00Z'
+GROUP BY 1 ORDER BY spend DESC
 ```
 
-OAuth wildcards omit cost columns, `extra` and `error_summary`. Requests for restricted fields or
-spend breakdowns return `403 forbidden`. Do not add call costs to run costs. They overlap.
+For spend by tool, group the tool calls. Run costs already include tool charges.
+
+```sql
+SELECT tool_name, SUM(cost_usd) AS spend
+FROM calls WHERE call_kind = 'tool'
+GROUP BY 1 ORDER BY spend DESC
+```
+
+OAuth wildcards include cost columns but omit `extra` and `error_summary`.
+Requesting either of those fields explicitly returns `403 forbidden`.

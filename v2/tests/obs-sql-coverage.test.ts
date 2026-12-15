@@ -14,7 +14,7 @@ import { buildErrorRecord, buildCallRecord } from "../worker/src/observability/r
 import { guardAndRewriteSql, SQL_MAX_LIMIT } from "../worker/src/observability/sql-guard.ts";
 import { executeAnalyticsSql, type SqlQueryInput, type SqlQueryResponse } from "../worker/src/observability/sql-query.ts";
 import { SQL_TABLE_SPECS } from "../worker/src/observability/sql-tables.ts";
-import { createMcpClient, pkceS256 } from "./helpers/mcp-client.ts";
+import { createMcpClient, parseMcpToolResult, parseSseJsonMessages, pkceS256 } from "./helpers/mcp-client.ts";
 import { startBasinSqlStandin } from "./helpers/basin-sql-standin.ts";
 import { startTestWorker, waitForWorkerHealth } from "./helpers/test-worker.ts";
 
@@ -29,7 +29,7 @@ test("codemode JSDoc descriptions and Filter lists match query_issues and query_
   const source = readFileSync(new URL("../worker/src/pi/codemode.d.ts", import.meta.url), "utf8");
   const example = OBSERVABILITY_MCP_DOC.match(/query_sql\(\{sql: "([^"]+)"/)?.[1];
   assert.ok(example && source.includes(example));
-  assert.deepEqual(guardAndRewriteSql(example, { tenantId: "example", oauthTotalsOnly: true }).referencedTables, ["calls"]);
+  assert.deepEqual(guardAndRewriteSql(example, { tenantId: "example", oauth: true }).referencedTables, ["calls"]);
   for (const name of ["query_runs", "summarize_runs", "query_issues", "query_sql"] as const) {
     assert.ok(OBSERVABILITY_MCP_INSTRUCTIONS.includes(name));
     const end = source.indexOf("function " + name + "(");
@@ -54,7 +54,7 @@ test("SQL reference lists the exposed columns and its examples pass the OAuth gu
   for (const [, language, example] of examples) {
     const input = language === "json" ? JSON.parse(example) : { sql: example };
     const { sql, limit } = observabilityToolSchemas.query_sql.parse(input);
-    guardAndRewriteSql(sql, { tenantId: "example", oauthTotalsOnly: true, maxLimit: limit });
+    guardAndRewriteSql(sql, { tenantId: "example", oauth: true, maxLimit: limit });
   }
 });
 
@@ -122,6 +122,7 @@ test("SQL errors name the fix using only visible names and no literal values", (
   const join = "FROM runs r JOIN calls c ON r.run_id = c.run_id";
   for (const [sql, message] of [
     [`SELECT run_id ${join}`, /run_id.*ambiguous.*r\.run_id or c\.run_id/],
+    ["SELECT cost_usd FROM runs r JOIN calls c ON r.run_id = c.run_id", /cost_usd.*ambiguous.*r\.cost_usd or c\.cost_usd/],
     [`SELECT * ${join} ORDER BY ts`, /ts.*ambiguous.*r\.ts or c\.ts/],
     [`SELECT r.run_id, c.run_id ${join}`, /Duplicate.*run_id.*AS/],
     [`SELECT x.* ${join}`, /Unknown source 'x'.*r, c/],
@@ -135,10 +136,11 @@ test("SQL errors name the fix using only visible names and no literal values", (
     ["SELECT * FROM runs WHERE 'a private value' = 'x' 'another private value'", /before the text literal/],
     ["DELETE FROM runs", /DELETE.*read-only SELECT/],
   ] as const) {
-    assert.throws(() => guardAndRewriteSql(sql, { tenantId: "ours", oauthTotalsOnly: true }), (err: any) => {
+    assert.throws(() => guardAndRewriteSql(sql, { tenantId: "ours", oauth: true }), (err: any) => {
       assert.equal(err.code, "sql_query_rejected");
       assert.match(err.message, message);
-      assert.doesNotMatch(err.message, /camelrun\.|cost_|error_summary|extra|private value/);
+      assert.doesNotMatch(err.message, /camelrun\.|error_summary|extra|private value/);
+      if (sql === "SELECT bad FROM runs") assert.match(err.message, /cost_usd/);
       return true;
     }, sql);
   }
@@ -243,28 +245,30 @@ test("guardAndRewriteSql rejects adversarial injection, comments, multi-statemen
   }
 });
 
-test("guardAndRewriteSql enforces OAuth read-only spend totals policy", () => {
-  // Permitted: ungrouped time-window SUM(cost_usd), nested ROUND(COALESCE(SUM(cost_usd), 0), 4), and cost-stripped SELECT *
+test("guardAndRewriteSql allows OAuth spend expressions while keeping free-form diagnostics private", () => {
+  // Permitted: ungrouped time-window SUM(cost_usd), nested ROUND(COALESCE(SUM(cost_usd), 0), 4), and SELECT * with costs
   const allowed1 = guardAndRewriteSql(
     `SELECT COUNT(*) AS run_count, SUM(cost_usd) AS total_spend
        FROM runs
       WHERE ts >= '2026-01-01T00:00:00Z' AND ts < '2026-02-01T00:00:00Z'`,
-    { tenantId: "tnt_oauth", oauthTotalsOnly: true },
+    { tenantId: "tnt_oauth", oauth: true },
   );
   assert.match(allowed1.sql, /SUM\(runs\.cost_usd\) AS total_spend/);
 
   const allowed2 = guardAndRewriteSql(
     `SELECT ROUND(COALESCE(SUM(cost_usd), 0), 4) AS total_spend FROM calls WHERE started_at >= '2026-01-01T00:00:00Z'`,
-    { tenantId: "tnt_oauth", oauthTotalsOnly: true },
+    { tenantId: "tnt_oauth", oauth: true },
   );
   assert.match(allowed2.sql, /ROUND\(COALESCE\(SUM\(calls\.cost_usd\), 0\), 4\) AS total_spend/);
 
-  const allowedStar = guardAndRewriteSql(`SELECT * FROM calls LIMIT 10`, { tenantId: "tnt_oauth", oauthTotalsOnly: true });
-  assert.ok(!allowedStar.sql.includes("cost_usd"));
-  assert.ok(!allowedStar.sql.includes("cost_estimate_usd"));
-  assert.ok(!allowedStar.sql.includes("cost_status"));
+  const allowedStar = guardAndRewriteSql(`SELECT * FROM calls LIMIT 10`, { tenantId: "tnt_oauth", oauth: true });
+  assert.ok(allowedStar.sql.includes("cost_usd"));
+  assert.ok(allowedStar.sql.includes("cost_estimate_usd"));
+  assert.ok(allowedStar.sql.includes("cost_status"));
 
-  const forbiddenOAuthQueries = [
+  assert.doesNotMatch(allowedStar.sql, /error_summary/);
+
+  for (const sql of [
     "SELECT cost_usd FROM runs",
     "SELECT cost_estimate_usd FROM calls",
     "SELECT SUM(cost_status) FROM calls",
@@ -285,7 +289,6 @@ test("guardAndRewriteSql enforces OAuth read-only spend totals policy", () => {
     "WITH x AS (SELECT cost_usd AS c, run_id FROM runs) SELECT c FROM x",
     "SELECT SUM(cost_usd) FROM (SELECT cost_usd FROM runs) x",
     "SELECT SUM(r.cost_usd) FROM runs AS r JOIN calls AS c ON r.run_id = c.run_id",
-    "SELECT cost_usd FROM runs r JOIN calls c ON r.run_id = c.run_id",
     "SELECT SUM(cost_usd) FROM runs WHERE EXISTS (SELECT 1 FROM calls)",
     'SELECT "COST_USD" AS model FROM "Runs"',
     "SELECT cost_usd + 0 AS total FROM calls",
@@ -299,7 +302,7 @@ test("guardAndRewriteSql enforces OAuth read-only spend totals policy", () => {
     "SELECT model FROM runs GROUP BY model HAVING SUM(cost_usd) > 0",
     "SELECT SUM(cost_usd) AS model FROM runs ORDER BY 1",
     "SELECT SUM(cost_usd) AS model FROM runs ORDER BY LOWER(model)",
-    "SELECT ts AS amount FROM calls ORDER BY CASE WHEN cost_usd > 0 THEN amount END",
+    "SELECT ts AS amount FROM calls ORDER BY CASE WHEN cost_usd > 0 THEN ts END",
     "SELECT actor FROM calls WHERE EXISTS (SELECT 1 FROM runs r WHERE r.cost_usd > 0)",
     "SELECT (SELECT SUM(cost_usd) FROM runs r WHERE r.run_id = c.run_id) FROM calls c",
     "SELECT run_id FROM calls c WHERE run_id IN (SELECT run_id FROM runs WHERE c.cost_usd > 0)",
@@ -308,12 +311,27 @@ test("guardAndRewriteSql enforces OAuth read-only spend totals policy", () => {
     "SELECT SUM(cost_usd) FROM calls WHERE ts >= '2026-01-01T00:00:00.001Z'",
     "SELECT SUM(cost_usd) FROM calls WHERE ts >= '2026-01-01T00:00:00Z' OR TRUE",
     "SELECT SUM(cost_usd) FROM calls WHERE ts >= '2026-01-01T00:00:00Z' AND ended_at < '2026-01-02T00:00:00Z'",
+  ]) {
+    const result = guardAndRewriteSql(sql, { tenantId: "tnt_oauth", oauth: true });
+    assert.match(result.sql, /tenant_id = 'tnt_oauth'/, sql);
+    assert.match(result.sql, /\.cost_/, sql);
+    assert.doesNotMatch(result.sql, /error_summary|extra/, sql);
+  }
+  // Nested ORDER BY expressions can only bind source columns, for either credential.
+  for (const oauth of [true, false]) {
+    assert.throws(() => guardAndRewriteSql("SELECT ts AS amount FROM calls ORDER BY CASE WHEN cost_usd > 0 THEN amount END",
+      { tenantId: "tnt_oauth", oauth }), { code: "sql_query_rejected" });
+  }
+  const forbiddenOAuthQueries = [
     "SELECT error_summary FROM errors",
     "SELECT extra FROM runs",
+    "SELECT error_summary FROM runs r JOIN calls c ON r.run_id = c.run_id",
+    "SELECT c.error_summary FROM runs r JOIN calls c ON r.run_id = c.run_id",
+    "SELECT * FROM runs r JOIN calls c ON r.run_id = c.run_id WHERE r.extra IS NOT NULL",
   ];
   for (const sql of forbiddenOAuthQueries) {
     assert.throws(
-      () => guardAndRewriteSql(sql, { tenantId: "tnt_oauth", oauthTotalsOnly: true }),
+      () => guardAndRewriteSql(sql, { tenantId: "tnt_oauth", oauth: true }),
       (err: any) => err?.code === "forbidden",
       `Expected OAuth 403 forbidden for: ${sql}`,
     );
@@ -336,7 +354,7 @@ test("nested and joined queries bind every physical table to the tenant, includi
   const expected = [SQL_TABLE_SPECS.runs, SQL_TABLE_SPECS.calls].flatMap((spec, i) =>
     spec.columns.filter(n => !spec.restricted.includes(n)).map(n => (i ? "c." : "r.") + n));
   for (const sql of [`SELECT * ${join}`, `SELECT r.*, c.* ${join}`, `WITH x AS (SELECT * ${join}) SELECT * FROM x`]) {
-    const result = await executeAnalyticsSql(env, "ours", { sql }, { oauthTotalsOnly: true });
+    const result = await executeAnalyticsSql(env, "ours", { sql }, { oauth: true });
     assert.deepEqual(result.columns.map(col => col.name), expected);
     assert.equal(result.count, 1);
     assert.deepEqual(Object.keys(result.rows[0]), expected);
@@ -344,6 +362,8 @@ test("nested and joined queries bind every physical table to the tenant, includi
     assert.equal(result.rows[0]["c.tenant_id"], "ours");
     assert.equal(result.rows[0]["r.event"], "run_completed");
     assert.equal(result.rows[0]["c.call_id"], "c");
+    assert.equal(result.rows[0]["c.cost_status"], "pending");
+    assert.doesNotMatch(JSON.stringify(result.columns), /error_summary|extra/);
   }
   const self = await executeAnalyticsSql(env, "ours", {
     sql: "WITH t AS (SELECT run_id FROM runs) SELECT * FROM t a LEFT JOIN t b ON a.run_id <> b.run_id",
@@ -363,7 +383,7 @@ test("nested and joined queries bind every physical table to the tenant, includi
     "SELECT tenant_id FROM (SELECT tenant_id, run_id FROM calls) sub GROUP BY 1 ORDER BY 1",
     "SELECT tenant_id FROM errors WHERE 'it''s; -- fine' <> ''",
   ]) {
-    const response = await executeAnalyticsSql(env, "ours", { sql }, { oauthTotalsOnly: true });
+    const response = await executeAnalyticsSql(env, "ours", { sql }, { oauth: true });
     assert.deepEqual(response.rows, [{ tenant_id: "ours" }], sql);
     assert.equal(response.coverage.dataStartAt, ts);
     assert.equal(response.scope.sql, sql);
@@ -382,9 +402,10 @@ test("nested and joined queries bind every physical table to the tenant, includi
     assert.ok(physical?.length);
     assert.equal(sql.match(/\(SELECT [a-z_, ]+ FROM camelrun\.\w+ WHERE tenant_id = 'ours'/g)?.length, physical.length, sql);
   }
-  const { sql } = guardAndRewriteSql("WITH x AS (SELECT * FROM calls) SELECT * FROM x", { tenantId: "ours", oauthTotalsOnly: true });
-  assert.doesNotMatch(sql, /cost_|error_summary/);
-  assert.throws(() => guardAndRewriteSql("SELECT SUM(cost_usd) OVER (PARTITION BY model) FROM runs", { tenantId: "ours", oauthTotalsOnly: true }));
+  const { sql } = guardAndRewriteSql("WITH x AS (SELECT * FROM calls) SELECT * FROM x", { tenantId: "ours", oauth: true });
+  assert.match(sql, /calls\.cost_usd/);
+  assert.doesNotMatch(sql, /error_summary/);
+  assert.throws(() => guardAndRewriteSql("SELECT SUM(cost_usd) OVER (PARTITION BY model) FROM runs", { tenantId: "ours", oauth: true }));
   assert.throws(() => guardAndRewriteSql("SELECT * FROM calls", { tenantId: "bad\\tenant" }));
 });
 
@@ -454,7 +475,7 @@ async function mintOAuthToken(origin: string, adminSecret: string, tenantId: str
   return tokJson.access_token;
 }
 
-test("E2E Worker -> SQL tenant isolation, v7 event coverage, byte/row caps, and OAuth spend totals", { timeout: 120_000 }, async () => {
+test("E2E Worker -> SQL tenant isolation, v7 event coverage, byte/row caps, and OAuth spend breakdowns", { timeout: 120_000 }, async () => {
   const standin = await startBasinSqlStandin({ authToken: "basin-secret", warehouse: "testacc_camelrun-v2-analytics" });
   const tempDir = mkdtempSync(join(tmpdir(), "camelrun-oec-sql-e2e-"));
   const adminSecret = "oec-sql-admin-secret";
@@ -519,7 +540,7 @@ test("E2E Worker -> SQL tenant isolation, v7 event coverage, byte/row caps, and 
     const agentRes = await req("PUT", "/v2/agents/sql-agent", { model: "mock/default", instructions: "hello" });
     assert.ok(agentRes.status === 200 || agentRes.status === 201);
     const agentId = agentRes.json.id as string;
-    const runRes = await req("POST", `/v2/agents/${agentId}/runs`, { prompt: "[COST:0.25] ok", wait: true });
+    const runRes = await req("POST", `/v2/agents/${agentId}/runs`, { prompt: "[COST:0.25] ok", actor: "alice", wait: true });
     assert.equal(runRes.status, 200);
     assert.equal(runRes.json.status, "completed");
     const runId = runRes.json.id as string;
@@ -535,7 +556,7 @@ test("E2E Worker -> SQL tenant isolation, v7 event coverage, byte/row caps, and 
     const t1 = "2026-06-01T10:00:00.000Z";
     const t2 = "2026-06-01T10:15:00.000Z";
     standin.ingestRuns([
-      { schema_version: 1, ts: t1, event: "run_completed", tenant_id: tenantA.tenantId, agent_id: agentId, run_id: runId, actor: "alice", status: "completed", model: "mock/default", cost_usd: 0.25 },
+      { schema_version: 1, ts: t1, event: "run_completed", tenant_id: tenantA.tenantId, agent_id: agentId, run_id: runId, actor: "alice", definition_slug: "support", status: "completed", model: "mock/default", cost_usd: 0.25 },
       { schema_version: 1, ts: t2, event: "run_completed", tenant_id: tenantA.tenantId, agent_id: agentId, run_id: "run_z2", status: "completed", model: "openrouter/test", cost_usd: 0.75 },
       { schema_version: 1, ts: t1, event: "run_completed", tenant_id: tenantB.tenantId, agent_id: "agt_b", run_id: "run_b1", status: "completed", model: "mock/default", cost_usd: 99.0 },
     ]);
@@ -755,9 +776,11 @@ test("E2E Worker -> SQL tenant isolation, v7 event coverage, byte/row caps, and 
     assert.equal(clipped.totalErrors, 2 * clipped.count);
     assert.ok(Buffer.byteLength(JSON.stringify(clipped)) <= 40_000);
 
-    // 6. Real OAuth token E2E: spend totals only, no per-record/per-group cost breakdowns, no get_billing, no GET /v2/usage!
+    // 6. OAuth sees the same tenant spend as a member. Billing still requires a separate grant.
     const oauthToken = await mintOAuthToken(origin, adminSecret, tenantA.tenantId);
+    let lastReply = "";
     const oauthMcp = createMcpClient({
+      onRawText: raw => { lastReply = raw; },
       send: (init) => fetch(`${origin}/mcp`, { method: "POST", ...init }),
       defaultBearer: () => oauthToken,
     });
@@ -766,8 +789,11 @@ test("E2E Worker -> SQL tenant isolation, v7 event coverage, byte/row caps, and 
     assert.ok(oauthTools.some((t) => t.name === "query_sql"));
 
     assert.equal((await req("GET", "/v2/usage", undefined, oauthToken)).status, 403);
+    assert.equal((await req("GET", "/v2/billing?detail=true", undefined, oauthToken)).status, 403);
+    const billing = await oauthMcp.rpc("tools/call", { name: "get_billing", arguments: { detail: true } });
+    assert.ok(billing.error || billing.result?.isError);
+    assert.doesNotMatch(JSON.stringify(billing), /"recent"|nextCursor/);
 
-    // Other run views must not bypass observability's spend policy.
     const runArgs = { agent: "sql-agent", runId, include: "responses" };
     const ownerDetail = await call("get_run", runArgs);
     assert.equal(ownerDetail.json.totals.modelTokensCostUsd, 0.25);
@@ -778,8 +804,9 @@ test("E2E Worker -> SQL tenant isolation, v7 event coverage, byte/row caps, and 
       await oauthMcp.call("task_status", { taskId: `run:sql-agent:${runId}`, include: "responses" }),
     ]) {
       assert.equal(detail.isError, false);
-      assert.equal(detail.json.usage.inputTokens, ownerDetail.json.usage.inputTokens);
-      assert.doesNotMatch(detail.text, /"(?:\w*costUsd|costPending|vmUsd|agentTimeUsd|webSearchUsd|browserUsd)":/i);
+      assert.deepEqual(detail.json.usage, ownerDetail.json.usage);
+      assert.deepEqual(detail.json.responses, ownerDetail.json.responses);
+      assert.deepEqual(detail.json.totals, ownerDetail.json.totals);
     }
 
     // Allowed OAuth account-wide SQL spend total (must NOT include tenantB's $99):
@@ -788,49 +815,85 @@ test("E2E Worker -> SQL tenant isolation, v7 event coverage, byte/row caps, and 
     });
     assert.equal(oauthSpendSql.isError, false);
     assert.equal(oauthSpendSql.json.rows[0].total_spend, 1.0);
-    assert.equal(oauthSpendSql.json.coverage.oauthSpendPolicy, "totals_only");
+    assert.equal(oauthSpendSql.json.scope.oauthTotalsOnly, false);
+    assert.ok(!("oauthSpendPolicy" in oauthSpendSql.json.coverage));
 
-    // Allowed OAuth wildcard excludes cost columns cleanly:
-    const oauthStarRes = await req("POST", "/v2/analytics/sql", { sql: "SELECT * FROM calls LIMIT 5" }, oauthToken);
-    assert.equal(oauthStarRes.status, 200);
-    assert.equal("cost_usd" in oauthStarRes.json.rows[0], false);
-    assert.equal("cost_estimate_usd" in oauthStarRes.json.rows[0], false);
-    assert.equal("cost_status" in oauthStarRes.json.rows[0], false);
+    const oauthJoin = await oauthMcp.call("query_sql", join);
+    assert.equal(oauthJoin.isError, false);
+    assert.equal(oauthJoin.json.rows[0]["runs.cost_usd"], 0.25);
+    assert.equal(oauthJoin.json.rows[0]["calls.cost_usd"], 0.25);
+    assert.equal(oauthJoin.json.rows[0]["calls.cost_status"], "billed");
+    assert.doesNotMatch(oauthJoin.text, /error_summary|\.extra/);
+    assert.deepEqual(oauthJoin.json.rows, (await req("POST", "/v2/analytics/sql", join, oauthToken)).json.rows);
 
-    // Rejected OAuth breakdown SQL attempts -> 403 forbidden:
-    for (const forbiddenSql of [
-      "SELECT model, SUM(cost_usd) FROM runs GROUP BY model",
-      "SELECT cost_usd FROM runs",
-      `SELECT SUM(cost_usd) FROM calls WHERE run_id = '${runId}'`,
-      "SELECT run_id FROM calls WHERE cost_usd > 0",
-    ]) {
-      const denied = await req("POST", "/v2/analytics/sql", { sql: forbiddenSql }, oauthToken);
-      assert.equal(denied.status, 403, forbiddenSql);
-      assert.equal(denied.json.error.code, "forbidden", forbiddenSql);
+    const star = await req("POST", "/v2/analytics/sql", { sql: "SELECT * FROM calls ORDER BY call_id LIMIT 5" }, oauthToken);
+    assert.equal(star.status, 200);
+    assert.equal(star.json.rows[0].cost_usd, 0.25);
+    assert.equal(star.json.rows[0].cost_estimate_usd, 0.25);
+    assert.equal(star.json.rows[0].cost_status, "billed");
+    assert.ok(!("error_summary" in star.json.rows[0]));
+    for (const sql of ["SELECT error_summary FROM calls", "SELECT extra FROM runs"]) {
+      const denied = await req("POST", "/v2/analytics/sql", { sql }, oauthToken);
+      assert.equal(denied.status, 403, sql);
+      assert.equal(denied.json.error.code, "forbidden", sql);
     }
 
-    // query_runs over OAuth: omits costUsd per run!
+    // Identical run, user and tool names in a second tenant must never contribute.
+    for (const [tenant_id, cost_usd] of [[tenantA.tenantId, 0.125], [tenantB.tenantId, 99]] as const) {
+      standin.ingestCalls([buildCallRecord({
+        tenant_id, agent_id: agentId, run_id: runId, call_id: "search", call_kind: "tool", tool_name: "search",
+        user_id: "usr_alice", cost_usd, cost_status: "billed", ok: true, ts: t1,
+      })]);
+    }
+    for (const [sql, rows] of [
+      ["SELECT model, SUM(cost_usd) AS spend FROM runs GROUP BY model ORDER BY model",
+        [{ model: "mock/default", spend: 0.25 }, { model: "openrouter/test", spend: 0.75 }]],
+      ["SELECT cost_usd FROM runs ORDER BY cost_usd", [{ cost_usd: 0.25 }, { cost_usd: 0.75 }]],
+      [`SELECT SUM(cost_usd) AS spend FROM calls WHERE run_id = '${runId}'`, [{ spend: 0.375 }]],
+      ["SELECT run_id FROM calls WHERE cost_usd > 0", Array(2).fill({ run_id: runId, consoleUrl: `${origin}/console/agents` })],
+      ["SELECT definition_slug, SUM(cost_usd) AS spend FROM runs WHERE definition_slug = 'support' GROUP BY 1",
+        [{ definition_slug: "support", spend: 0.25 }]],
+      [`SELECT NULLIF(tool_name, '') AS label, SUM(cost_usd) AS spend FROM calls WHERE call_kind = 'tool'
+        AND ts >= '2026-06-01T00:00:00.000Z' AND ts < '2026-06-02T00:00:00.000Z'
+        GROUP BY 1 ORDER BY spend DESC NULLS LAST, label`,
+        [{ label: "search", spend: 0.125 }, { label: "read", spend: 0 }]],
+      ["SELECT user_id AS customer, SUM(cost_usd) AS spend FROM runs WHERE user_id IS NOT NULL GROUP BY 1",
+        [{ customer: "usr_alice", spend: 0.25 }]],
+    ] as const) {
+      const viaMcp = await oauthMcp.call("query_sql", { sql });
+      assert.equal(viaMcp.isError, false, sql);
+      assert.deepEqual(viaMcp.json.rows, rows, sql);
+      const viaRest = await req("POST", "/v2/analytics/sql", { sql }, oauthToken);
+      assert.equal(viaRest.status, 200, sql);
+      assert.deepEqual(viaRest.json.rows, rows, sql);
+    }
+
     const oauthRuns = await oauthMcp.call("query_runs", {});
     assert.equal(oauthRuns.isError, false);
-    assert.equal("costUsd" in oauthRuns.json.runs[0], false);
-    assert.equal(oauthRuns.json.coverage.oauthSpendPolicy, "totals_only");
+    const cost = runRes.json.usage.costUsd;
+    assert.ok(cost >= 0.25);
+    assert.equal(oauthRuns.json.runs[0].costUsd, cost);
+    assert.ok(!("oauthSpendPolicy" in oauthRuns.json.coverage));
+    assert.equal((await req("GET", "/v2/runs", undefined, oauthToken)).json.runs[0].costUsd, cost);
 
-    // summarize_runs over OAuth: unnarrowed keeps totals.costUsd while stripping groups[].costUsd!
     const oauthSumUnnarrowed = await oauthMcp.call("summarize_runs", { groupBy: "model" });
     assert.equal(oauthSumUnnarrowed.isError, false);
-    assert.equal(typeof oauthSumUnnarrowed.json.totals.costUsd, "number");
-    assert.equal("costUsd" in oauthSumUnnarrowed.json.groups[0], false);
-    assert.equal(oauthSumUnnarrowed.json.coverage.oauthSpendPolicy, "totals_only");
+    assert.equal(oauthSumUnnarrowed.json.totals.costUsd, cost);
+    assert.equal(oauthSumUnnarrowed.json.groups[0].costUsd, cost);
+    assert.ok(!("oauthSpendPolicy" in oauthSumUnnarrowed.json.coverage));
 
-    // summarize_runs narrowed by entity filter over OAuth: strips totals.costUsd too!
     const oauthSumFiltered = await oauthMcp.call("summarize_runs", { groupBy: "model", model: "mock/default" });
     assert.equal(oauthSumFiltered.isError, false);
-    assert.equal("costUsd" in oauthSumFiltered.json.totals, false);
+    assert.equal(oauthSumFiltered.json.totals.costUsd, cost);
+    assert.equal(oauthSumFiltered.json.groups[0].costUsd, cost);
+    const summary = await req("GET", "/v2/runs/summary?groupBy=model&model=mock%2Fdefault", undefined, oauthToken);
+    assert.deepEqual(summary.json.groups, oauthSumFiltered.json.groups);
 
-    for (const filter of [{ actor: "alice" }, { userId: "usr_alice" }, { goalHit: false }, { userFirstSeenSince: 0 }]) {
+    for (const filter of [{ actor: "alice" }, { userId: "alice" }, { userId: "usr_alice" }, { goalHit: false }, { userFirstSeenSince: 0 }]) {
       const narrowed = await oauthMcp.call("summarize_runs", { groupBy: "userId", ...filter });
       assert.equal(narrowed.isError, false);
-      assert.equal("costUsd" in narrowed.json.totals, false);
+      assert.equal(narrowed.json.totals.costUsd, filter.userId === "usr_alice" ? 0 : cost);
+      if (filter.userId === "alice") assert.equal(narrowed.json.groups[0].costUsd, cost);
       assert.deepEqual(narrowed.json.scope.filters, filter);
     }
 
@@ -843,7 +906,7 @@ test("E2E Worker -> SQL tenant isolation, v7 event coverage, byte/row caps, and 
     for (const bounds of [{ since: midnight + 1, until: lastMs }, { since: midnight, until: lastMs - 1 }]) {
       const partial = await oauthMcp.call("summarize_runs", bounds);
       assert.equal(partial.isError, false);
-      assert.equal("costUsd" in partial.json.totals, false);
+      assert.equal(partial.json.totals.costUsd, partial.json.totals.runs ? cost : 0);
     }
 
     await req("PUT", "/v2/agents/parent", { model: "mock/default", builtins: ["delegate"] });
@@ -851,7 +914,39 @@ test("E2E Worker -> SQL tenant isolation, v7 event coverage, byte/row caps, and 
     const tree = await oauthMcp.call("get_run", { agent: "parent", runId: parent.json.id, include: "children" });
     assert.equal(tree.isError, false, tree.text);
     assert.equal(tree.json.children.length, 1);
-    assert.doesNotMatch(tree.text, /costUsd/i);
+    assert.equal(tree.json.costUsd, parent.json.usage.costUsd);
+    assert.equal(typeof tree.json.children[0].costUsd, "number");
+    assert.equal(tree.json.treeCostUsd, Number((tree.json.costUsd + tree.json.children[0].costUsd).toFixed(8)));
+
+    const perAgent = createMcpClient({
+      send: init => fetch(`${origin}/v2/agents/sql-agent/mcp`, { method: "POST", ...init }),
+      defaultBearer: oauthToken,
+    });
+    const message = await perAgent.rpc("tools/call", { name: "message", arguments: { text: "[COST:0.25] hello" } });
+    assert.ok(message.result.structuredContent.usage.costUsd >= 0.25);
+
+    const limited = await req("POST", "/v2/agents/sql-agent/runs", {
+      prompt: "[COST:0.25] [CALL:noop_a] keep going", spendLimitUsd: 0.1, wait: true,
+    });
+    assert.equal(limited.json.error.code, "spend_limit_exceeded");
+    const failed = await oauthMcp.call("get_run", { agent: "sql-agent", runId: limited.json.id });
+    assert.match(failed.json.error.message, /spend limit exceeded \(\$/i);
+    assert.equal(failed.json.error.message, limited.json.error.message);
+
+    const swarm = parseMcpToolResult(await oauthMcp.rpc("tools/call", {
+      name: "fan_out", _meta: { progressToken: "watch" },
+      arguments: { preset: "plain", model: "mock/default", prompt: "[DELAY:1000] [COST:0.25] {{item}}", items: ["hello"], waitSeconds: 15 },
+    }));
+    const progress = parseSseJsonMessages(lastReply).find(m => m.method === "notifications/progress");
+    assert.match(progress?.params.message, /items done, \$\d+\.\d{4}/);
+    assert.equal(swarm.isError, false, swarm.text);
+    const { taskId } = swarm.json;
+    const status = await oauthMcp.call("task_status", { taskId, cursor: 0, waitSeconds: 15 });
+    assert.equal(status.json.status, "completed", status.text);
+    assert.ok(status.json.progress.costUsd >= 0.25);
+    assert.equal(status.json.newItems[0].costUsd, status.json.progress.costUsd);
+    const swarmPage = await oauthMcp.call("task_result", { taskId });
+    assert.equal(swarmPage.json.items[0].costUsd, status.json.progress.costUsd);
 
     // 7. Basin SQL 80013 unauthorized and 503 unavailable return strict 503 analytics_backend_unavailable.
     standin.setFailMode("unauthorized");

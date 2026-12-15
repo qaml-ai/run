@@ -77,16 +77,13 @@ export type RunsObsScope = {
   halfOpen: true;
   groupBy?: RunsSummaryGroupBy;
 };
-// TenantDO reads full usage. OAuth responses can omit spend from individual
-// rows, groups and filtered totals.
-type Visible<T extends Usage> = Omit<T, "costUsd"> & { costUsd?: number };
-export type RunsListResponse<T = Visible<RunIndexItem>> = {
+export type RunsListResponse = {
   countName?: "runs";
   count: number;
   truncated: boolean;
   scope: Scope & Partial<RunsObsScope>;
   cut?: boolean;
-  runs: T[];
+  runs: RunIndexItem[];
   nextCursor: string | null;
   coverage?: ObsCoverage;
 };
@@ -103,7 +100,7 @@ export type SummaryEntry = Usage & {
   runs: number; completed: number; failed: number; cancelled: number; active: number; failureRate: number;
   toolCalls: number; toolErrors: number; durationMs: Percentiles; firstTokenMs: Percentiles;
 };
-export type RunsSummaryResponse<T = Visible<SummaryEntry>> = {
+export type RunsSummaryResponse = {
   scope: Scope<number> & Partial<RunsObsScope> & { groupBy: RunsSummaryGroupBy };
   counts: { matchedRuns: number; failedRuns: number; distinctUsers: number; goalHits: number; groupsReturned: number; groupsTotal: number };
   countName?: "runs";
@@ -112,7 +109,7 @@ export type RunsSummaryResponse<T = Visible<SummaryEntry>> = {
   scannedWindow: { since: number; until: number };
   scannedRows: number;
   groupBy: RunsSummaryGroupBy; truncated: boolean;
-  totals: T; groups: T[];
+  totals: SummaryEntry; groups: SummaryEntry[];
   coverage?: ObsCoverage;
 };
 
@@ -239,27 +236,19 @@ function runsScope(tenantId: string, query: RunsListQuery) {
   };
 }
 
-function stripCost<T extends Usage>({ costUsd, ...rest }: T) {
-  return rest;
-}
-
 export async function queryRuns(
-  env: Env, tenantId: string, raw: Raw, opts: { publicOrigin?: string; oauthTotalsOnly?: boolean } = {},
+  env: Env, tenantId: string, raw: Raw, opts: { publicOrigin?: string } = {},
 ): Promise<RunsListResponse> {
   const query = parseRunsList(raw);
-  const oauth = opts.oauthTotalsOnly === true;
   const [res, delivery] = await Promise.all([
     callTenantRpcOrPending("queryRuns", () => getTenantStub(env, tenantId).queryRuns(query)),
     readTenantObsDelivery(env, tenantId),
   ]);
   const agents = `${normalizeHostedOrigin(opts.publicOrigin ?? "", env)}/console/agents`;
-  const runs = res.runs.map((run) => {
-    const withUrl: RunIndexItem = {
-      ...run,
-      consoleUrl: run.agentDeleted ? null : run.agentId ? `${agents}/${encodeURIComponent(run.agentId)}/runs?run=${encodeURIComponent(run.runId)}` : agents,
-    };
-    return oauth ? stripCost(withUrl) : withUrl;
-  });
+  const runs = res.runs.map((run) => ({
+    ...run,
+    consoleUrl: run.agentDeleted ? null : run.agentId ? `${agents}/${encodeURIComponent(run.agentId)}/runs?run=${encodeURIComponent(run.runId)}` : agents,
+  }));
   const cut = Boolean(res.nextCursor);
   return {
     countName: "runs",
@@ -269,44 +258,33 @@ export async function queryRuns(
     cut,
     runs,
     nextCursor: res.nextCursor,
-    coverage: buildObsCoverage({ source: "runs_index", truncated: cut, delivery, oauthTotalsOnly: oauth }),
+    coverage: buildObsCoverage({ source: "runs_index", truncated: cut, delivery }),
   };
 }
 
 export async function summarizeRuns(
-  env: Env, tenantId: string, raw: Raw, opts: { publicOrigin?: string; oauthTotalsOnly?: boolean } = {},
+  env: Env, tenantId: string, raw: Raw, opts: { publicOrigin?: string } = {},
 ): Promise<RunsSummaryResponse> {
   const query = parseRunsSummary(raw);
-  const oauth = opts.oauthTotalsOnly === true;
   const [res, delivery] = await Promise.all([
     callTenantRpcOrPending("summarizeRuns", () => getTenantStub(env, tenantId).summarizeRuns(query)),
     readTenantObsDelivery(env, tenantId),
   ]);
   const agents = `${normalizeHostedOrigin(opts.publicOrigin ?? "", env)}/console/agents`;
   const scope = { ...runsScope(tenantId, query), timeRange: { since: query.since, untilExclusive: query.until + 1 }, groupBy: query.groupBy };
-  // Don't let a caller isolate a run by passing its exact start time.
-  // Explicit bounds must span UTC days. The index's until is inclusive.
-  const narrowed = res.truncated || Object.keys(scope.filters).length > 0
-    || (raw.since !== undefined && query.since % 86_400_000 !== 0)
-    || (raw.until !== undefined && (query.until + 1) % 86_400_000 !== 0);
   // The index's truncated flag only covers the scan cap. A group limit
   // also cuts the reply, but still leaves complete totals.
   const cut = res.truncated || res.groups.reduce((n, g) => n + g.runs, 0) < res.totals.runs;
-  const groups = res.groups.map((entry) => {
-    const withUrl: SummaryEntry = query.groupBy === "agent" && entry.key
-      ? { ...entry, consoleUrl: entry.agentDeleted ? null : `${agents}/${encodeURIComponent(entry.key)}/runs` }
-      : entry;
-    return oauth ? stripCost(withUrl) : withUrl;
-  });
-  const totals = oauth && narrowed ? stripCost(res.totals) : res.totals;
+  const groups = query.groupBy === "agent" ? res.groups.map(entry => entry.key
+    ? { ...entry, consoleUrl: entry.agentDeleted ? null : `${agents}/${encodeURIComponent(entry.key)}/runs` }
+    : entry) : res.groups;
   return {
     countName: "runs",
     ...res,
     scope,
     cut,
-    totals,
     groups,
-    coverage: buildObsCoverage({ source: "runs_index", truncated: cut, delivery, oauthTotalsOnly: oauth }),
+    coverage: buildObsCoverage({ source: "runs_index", truncated: cut, delivery }),
   };
 }
 

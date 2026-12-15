@@ -123,7 +123,7 @@ function* matching(sql: SqlStorage, q: RunsListQuery, limit: number, scan?: Scan
   }
 }
 
-export function listRuns(sql: SqlStorage, q: RunsListQuery): RunsListResponse<RunIndexItem> {
+export function listRuns(sql: SqlStorage, q: RunsListQuery): RunsListResponse {
   const runs = [...matching(sql, q, q.limit + 1)];
   const more = runs.length > q.limit;
   if (more) runs.pop();
@@ -188,7 +188,7 @@ function finish({ durations, tokens, users, actors, conversion, ...counts }: Buc
   return entry;
 }
 
-export function summarize(sql: SqlStorage, q: RunsSummaryQuery): RunsSummaryResponse<SummaryEntry> {
+export function summarize(sql: SqlStorage, q: RunsSummaryQuery): RunsSummaryResponse {
   const { since, until, groupBy } = q;
   const goal = q.goalHit === undefined ? q.goal : undefined;
   const scope = goal ? sql.exec<{ agent_scope: string | null }>("SELECT agent_scope FROM obs_goals WHERE slug = ?1", goal)
