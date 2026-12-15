@@ -34,6 +34,7 @@ const hooks = registerHooks({
 });
 after(() => hooks.deregister());
 
+const { sendOpsAlert } = await import("../worker/src/canary.ts");
 const { sealSecret } = await import("../worker/src/crypto.ts");
 const { EVENTS_QUEUE_MAX_RETRIES, eventsQueueRetryDelaySeconds, processEventsQueueBatch } = await import("../worker/src/webhooks.ts");
 const { EVENTS_DLQ_MAX_RETRIES, EVENTS_DLQ_RETRY_DELAY_SECONDS, isDeadLetterQueue, processDeadLetterBatch } = await import("../worker/src/events-dlq.ts");
@@ -66,13 +67,18 @@ async function fixture() {
     ["tnt_customer", tenant("https://hooks.example.com/customer")],
     [OPS, tenant("https://hooks.example.com/ops")],
   ]);
-  const sent: unknown[] = [];
+  const sent: QueueMessagePayload[] = [];
   const points: Array<{ blobs?: unknown[] }> = [];
   const env = {
     VAULT_SECRET,
     OPS_ABUSE_ALERT_TENANT_ID: OPS,
     TENANT_DO: { idFromName: (n: string) => n, get: (id: string) => stubs.get(id) ?? assert.fail(`unexpected tenant ${id}`) },
-    EVENTS_QUEUE: { async send(m: unknown) { sent.push(m); } },
+    EVENTS_QUEUE: {
+      async send(m: QueueMessagePayload) { sent.push(m); },
+      async sendBatch(batch: Iterable<MessageSendRequest<QueueMessagePayload>>) {
+        for (const { body } of batch) sent.push(body);
+      },
+    },
     ANALYTICS: { writeDataPoint(p: { blobs?: unknown[] }) { points.push(p); } },
   } as unknown as Env;
   const item: Extract<QueueMessagePayload, { kind: "webhook" }> = {
@@ -91,6 +97,41 @@ const events = (lines: unknown[][]) =>
   lines.map(([first]) => { try { return JSON.parse(String(first)) as Record<string, unknown>; } catch { return {}; } });
 
 describe("events queue consumer", () => {
+  it("retries only the failed channel of a queued ops alert and logs safe email diagnostics", async (t) => {
+    const { env, sent: queued } = await fixture();
+    const errors = captureErrors(t);
+    env.OPS_ALERT_EMAIL = "ops@example.invalid";
+    let failWebhook = false;
+    const fetch = t.mock.method(globalThis, "fetch", async () => new Response(null, { status: failWebhook ? 503 : 200 }));
+    for (const channel of ["webhooks", "email"]) {
+      let emails = 0;
+      fetch.mock.resetCalls();
+      failWebhook = channel === "webhooks";
+      env.EMAIL = { async send() {
+        if (++emails === 1 && channel === "email") throw new Error("E_RATE_LIMIT_EXCEEDED ops@example.invalid");
+        return {};
+      } };
+      await sendOpsAlert(env, "ops.canary_failed", "canary:x", {});
+      assert.equal(queued.length, 2);
+      assert.doesNotMatch(JSON.stringify(queued), /@example/);
+      const messages = queued.splice(0).map(body => message(body, 1));
+      await processEventsQueueBatch(batchOf("events", ...messages), env);
+      const retry = messages.filter(m => m.retries.length);
+      assert.equal(retry.length, 1);
+      assert.deepEqual(retry[0]!.retries, [{ delaySeconds: 30 }]);
+      failWebhook = false;
+      const second = message(retry[0]!.body, 2);
+      await processEventsQueueBatch(batchOf("events", second), env);
+      assert.equal(second.acked, 1);
+      assert.equal(emails, channel === "email" ? 2 : 1);
+      assert.equal(fetch.mock.callCount(), channel === "webhooks" ? 2 : 1);
+    }
+    assert.deepEqual(events(errors).filter(e => e.event === "ops_alert_email_failed"), [
+      { event: "ops_alert_email_failed", eventType: "ops.canary_failed", eventId: "canary:x", reason: "E_RATE_LIMIT_EXCEEDED" },
+    ]);
+    assert.doesNotMatch(JSON.stringify(errors), /@example/);
+  });
+
   it("backs off 30 s doubling and logs only the exhausted attempt, without the payload", async (t) => {
     const { env, item } = await fixture();
     t.mock.method(globalThis, "fetch", async () => new Response("down", { status: 503 }));
@@ -148,6 +189,29 @@ describe("dead-letter consumer", () => {
     assert.doesNotMatch(JSON.stringify(errors) + JSON.stringify(posts), /never logged/, "the payload is never repeated");
     assert.equal(points.length, 1);
     assert.equal(points[0]!.blobs![0], "event_dead_lettered");
+  });
+
+  it("emails the dead-letter notice inline and retries transient email failures through the DLQ", async (t) => {
+    const { env, item, sent } = await fixture();
+    captureErrors(t);
+    t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 200 }));
+    env.OPS_ALERT_EMAIL = "ops@example.invalid";
+    const emails: unknown[] = [];
+    env.EMAIL = { async send(mail) {
+      emails.push(mail);
+      if (emails.length === 1) throw new Error("network");
+      return {};
+    } };
+    const first = message(item, 1);
+    const next = message(item, 2);
+    await processDeadLetterBatch(batchOf("events-dlq", first), env);
+    assert.deepEqual(first.retries, [{ delaySeconds: EVENTS_DLQ_RETRY_DELAY_SECONDS }]);
+    await processDeadLetterBatch(batchOf("events-dlq", next), env);
+    assert.equal(next.acked, 1);
+    assert.equal(emails.length, 2);
+    assert.match(JSON.stringify(emails[1]), /ops.event_dead_lettered.*dlq_msg_1/);
+    assert.doesNotMatch(JSON.stringify(emails), /never logged/);
+    assert.deepEqual(sent, []);
   });
 
   it("does not alert the ops receiver about its own lost alert", async (t) => {

@@ -1665,21 +1665,34 @@
       "feature": "signup",
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#sign-up-and-abuse-controls",
-      "note": "Operator tenant whose webhooks get abuse alerts",
+      "note": "Operator tenant for ops and abuse alerts by webhook or email",
       "production": {
         "api": {
-          "pending": "missing: no alert is delivered anywhere; the tenant exists (aws:camelrun/v2/production/ops-alerts), make required once its receiver webhook is subscribed and the var is set",
+          "pending": "missing: no alert is delivered anywhere; the tenant exists (aws:camelrun/v2/production/ops-alerts), make required once a receiver is configured and the var is set",
           "owner": "Vercantez",
           "since": "2026-12-01",
           "source": "dashboard"
         },
         "tenant": {
-          "pending": "missing: TenantDO abuse alerts need it once the ops alert tenant exists",
+          "pending": "missing: TenantDO needs the ops alert tenant ID to send abuse alerts",
           "owner": "Vercantez",
           "since": "2026-12-01",
           "source": "same-as:api"
         }
       }
+    },
+    {
+      "name": "OPS_ALERT_EMAIL",
+      "kind": "var",
+      "workers": [
+        "api",
+        "tenant"
+      ],
+      "required": "optional",
+      "feature": "signup",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#sign-up-and-abuse-controls",
+      "note": "Comma-separated recipients for all ops alerts. Requires OPS_ABUSE_ALERT_TENANT_ID and the EMAIL binding"
     },
     {
       "name": "OPS_INTERNAL_DOMAINS",

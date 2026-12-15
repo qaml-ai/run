@@ -370,6 +370,7 @@ export const API_ERROR_CODES = {
   notify_unsupported: { status: 400 },
   oauth_signup_required: { status: 403 },
   object_length_required: { status: 400 },
+  ops_alert_test_failed: { status: 503 },
   ops_db_not_configured: { status: 503 },
   ops_db_not_migrated: { status: 503 },
   ops_report_source_invalid: { status: 503 },
