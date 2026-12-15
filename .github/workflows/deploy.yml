@@ -198,50 +198,21 @@ jobs:
             exit 0
           fi
 
+          # Include both paths of a rename, even when a file moves out of a deployed directory.
           if [[ "$has_base" == "true" ]]; then
-            files=$(git diff --name-only "$LAST_DEPLOYED_SHA" "$SHA")
+            git diff --no-renames --name-only -z "$LAST_DEPLOYED_SHA" "$SHA" > "$RUNNER_TEMP/changed-files"
           else
             deploy_all=true
             echo "::notice::No usable deployed commit; deploying all Workers and checking the latest commit for container changes."
             if git rev-parse --verify 'HEAD~1^{commit}' >/dev/null 2>&1; then
-              files=$(git diff --name-only HEAD~1 HEAD)
+              git diff --no-renames --name-only -z HEAD~1 HEAD > "$RUNNER_TEMP/changed-files"
             else
               # A repository's first commit adds every tracked path.
-              files=$(git ls-tree -r --name-only HEAD)
+              git ls-tree -r --name-only -z HEAD > "$RUNNER_TEMP/changed-files"
             fi
           fi
 
-          if [[ "$deploy_all" == "true" || "$FORCE_SVG_RENDERER" == "true" ]] \
-            || grep -Eq '^v2/svg-renderer/|^v2/package(-lock)?\.json$' <<< "$files"; then
-            svg_renderer=true
-          fi
-          if [[ "$deploy_all" == "true" || "$FORCE_CODEMODE_SANDBOX" == "true" ]] \
-            || grep -Eq '^v2/codemode-sandbox/|^v2/package(-lock)?\.json$' <<< "$files"; then
-            codemode_sandbox=true
-          fi
-          # Only what goes into the image rolls it out: every new image digest sends Cloudflare's container hosts cold
-          # (pilot 2026-12-04: first boots after a rollout up to 9-13 s, also when the base layers were unchanged), so
-          # camelfsd's tests, test data, docs and scripts do not. A change to the container entry in
-          # worker/wrangler.production-camelfs.jsonc does not either: use the deploy_containers input for that.
-          image_files=$(grep -Ev '_test\.go$|/testdata/|\.md$|^v2/camelfsd/scripts/' <<< "$files" || true)
-          if [[ "$FORCE_CONTAINERS" == "true" ]] \
-            || grep -Eq '^v2/camelfsd/' <<< "$image_files"; then
-            containers=true
-          fi
-          if [[ "$deploy_all" == "true" || "$FORCE_WORKER" == "true" || "$containers" == "true" ]] \
-            || grep -Eq '^(v2/worker/|v2/shared/|shared/|v2/package(-lock)?\.json$)' <<< "$files"; then
-            worker=true
-          fi
-          if [[ "$deploy_all" == "true" || "$FORCE_INGRESS" == "true" ]] \
-            || grep -Eq '^(v2/ingress/|console/|packages/|(v2/)?package(-lock)?\.json$|docs/(SKILL\.md|llms\.txt|llms-full\.txt)$)' <<< "$files"; then
-            ingress=true
-          fi
-          # camelrun-v2-ops-mcp serves /ops/mcp and /ops/scan-login/mcp behind the ingress (ops-mcp/wrangler.jsonc).
-          # The ingress reaches it over its OPS_MCP service binding; it calls camelrun-v2-prod over V2.
-          if [[ "$deploy_all" == "true" || "$FORCE_OPS_MCP" == "true" ]] \
-            || grep -Eq '^(v2/ops-mcp/|v2/shared/|shared/|v2/package(-lock)?\.json$)' <<< "$files"; then
-            ops_mcp=true
-          fi
+          source scripts/ci/select-workers.sh < "$RUNNER_TEMP/changed-files"
           if [[ "$worker" == "true" || "$containers" == "true" || "$ingress" == "true" || "$svg_renderer" == "true" || "$codemode_sandbox" == "true" || "$ops_mcp" == "true" ]]; then
             any=true
           else
