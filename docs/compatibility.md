@@ -8,8 +8,8 @@ a local camelRun Worker on every CI run (`conformance/`).
 
 | API | SDK | Pass | Fail | Unsupported | Total | % |
 |---|---|---:|---:|---:|---:|---:|
-| Claude Managed Agents API | `@anthropic-ai/sdk` 1.17.0 | 162 | 0 | 38 | 200 | 81.0% |
-| OpenAI Agents API | `openai` 7.71.0 | 107 | 0 | 0 | 107 | 100.0% |
+| Claude Managed Agents API | `@anthropic-ai/sdk` 1.20.0 | 162 | 0 | 38 | 200 | 81.0% |
+| OpenAI Agents API | `openai` 7.74.0 | 107 | 0 | 0 | 107 | 100.0% |
 | Anthropic Terraform provider (acceptance tests) | `anthropics/anthropic` 0.1.0 | 38 | 0 | 10 | 48 | 79.2% |
 
 ## How it is measured
@@ -53,7 +53,7 @@ Other vendor material:
 ## Claude Managed Agents API
 
 **162/200 cases pass (81.0%)**: 0 fail, 38 unsupported.
-SDK `@anthropic-ai/sdk` 1.17.0; cases from [anthropics/anthropic-sdk-typescript](https://github.com/anthropics/anthropic-sdk-typescript) `tests/api-resources/beta` at `sdk-v1.17.0` (`e63850c48d27`), Apache-2.0.
+SDK `@anthropic-ai/sdk` 1.20.0; cases from [anthropics/anthropic-sdk-typescript](https://github.com/anthropics/anthropic-sdk-typescript) `tests/api-resources/beta` at `sdk-v1.20.0` (`9d82dcc9543e`), Apache-2.0.
 
 | Resource | Pass | Fail | Unsupported | Total | % |
 |---|---:|---:|---:|---:|---:|
@@ -102,7 +102,7 @@ The vendor's own API refuses these examples (its documented rules); camelRun ref
 ## OpenAI Agents API
 
 **107/107 cases pass (100.0%)**: 0 fail, 0 unsupported.
-SDK `openai` 7.71.0; cases from [openai/openai-node](https://github.com/openai/openai-node) `tests/api-resources/beta/agents` at `v7.71.0` (`25a69e7b316d`), Apache-2.0.
+SDK `openai` 7.74.0; cases from [openai/openai-node](https://github.com/openai/openai-node) `tests/api-resources/beta/agents` at `v7.74.0` (`c407729b6b24`), Apache-2.0.
 
 | Resource | Pass | Fail | Unsupported | Total | % |
 |---|---:|---:|---:|---:|---:|

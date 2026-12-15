@@ -86,6 +86,8 @@ export interface StreamDeps {
   readHistory(opts: { after?: number; before?: number; limit: number }): Promise<{ messages: HistoryMessage[] }>;
   /** The session as of `state`. Pure: no reads or writes, so a status event never waits on bookkeeping. */
   renderSession(state: StreamState): Json;
+  /** Final snapshot if the idle session expired since the stream opened. */
+  expiredSession?(state: StreamState): Promise<Json | null>;
   /** Bookkeeping for `state` (recording ended turns' costs), run after the events it concerns are written. */
   settle(state: StreamState): Promise<void>;
   /** The session agent's delegated children, streamed as subagents. */
@@ -703,7 +705,12 @@ export async function sessionEventStream(deps: StreamDeps, opts: StreamOptions):
       done = opts.endWhenIdle && sawTurn && (status === "idle" || status === "budget_reached" || status === "failed");
     }
     await deps.settle(state);
-    if (done) finish(true);
+    if (done) return finish(true);
+    const expired = await deps.expiredSession?.(state);
+    if (expired) {
+      write({ type: "agent.session.expired", session: expired });
+      finish(true);
+    }
   };
 
   // ---- Live events ----

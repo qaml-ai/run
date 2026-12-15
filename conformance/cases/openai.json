@@ -1,9 +1,9 @@
 {
  "vendor": "openai",
  "sdk": "openai",
- "version": "7.71.0",
- "tag": "v7.71.0",
- "commit": "25a69e7b316de4f171dfbd941cb01f0185a74d53",
+ "version": "7.74.0",
+ "tag": "v7.74.0",
+ "commit": "c407729b6b24a1752ff38ab63407c4bd5703be7d",
  "cases": [
   {
    "id": "beta.agents.create#create-only-required-params",
@@ -1106,6 +1106,9 @@
      "environment": {
       "type": "none"
      },
+     "access_programs": {
+      "cyber": "standard"
+     },
      "agent": {
       "compaction": {
        "async": true
@@ -1144,6 +1147,10 @@
       ]
      },
      "agent_id": "agent_id",
+     "expires_after": {
+      "anchor": "last_active_at",
+      "minutes": 1
+     },
      "input": "x",
      "metadata": {
       "foo": "string"
@@ -1191,6 +1198,9 @@
    "args": [
     "session_id",
     {
+     "access_programs": {
+      "cyber": "standard"
+     },
      "agent": {
       "model": "model",
       "reasoning": {
@@ -1209,6 +1219,10 @@
         "defer_loading": true
        }
       ]
+     },
+     "expires_after": {
+      "anchor": "last_active_at",
+      "minutes": 1
      },
      "metadata": {
       "foo": "string"

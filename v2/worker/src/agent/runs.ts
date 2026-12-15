@@ -17,6 +17,7 @@ import { MAX_OUTPUT_SCHEMA_RETRIES, type OutputGrade } from "../pi/output-grader
 import { normalizeRunOutcome, runOutcomeView } from "../pi/run-outcome.ts";
 import { requestsDefaultModel } from "../starter-credit.ts";
 import { concreteModelId } from "../model-ids.ts";
+import { MAX_PARKED_RESULT_BYTES } from "../pi/custom-tool-parks.ts";
 import { SLOT_RELEASE_JOB_FN } from "../pi/agent-engine.ts";
 import { DEFAULT_OUTBOX_CLAIM_MS } from "../lib/sql-outbox.ts";
 import { closeRunAgentSegmentSql } from "../pi/settlement-outbox.ts";
@@ -451,12 +452,15 @@ function releaseSlotIfGoneOrTerminal(t: Agent, tenantId: string, runId: string):
   }
 }
 
-function deleteQueuedRunTx(t: Agent, runId: string, runWhere: string): void {
+function deleteQueuedRunTx(t: Agent, runId: string, runWhere: string, backgroundInputId?: string): void {
   t.ctx.storage.transactionSync(() => {
     t.ctx.storage.sql.exec(`DELETE FROM run_files WHERE run_id = ?1`, runId);
     t.ctx.storage.sql.exec(`DELETE FROM channel_run_watches WHERE run_id = ?1`, runId);
     t.ctx.storage.sql.exec(`DELETE FROM run_task_notifies WHERE run_id = ?1`, runId);
-    t.ctx.storage.sql.exec(`DELETE FROM runs WHERE id = ?1 AND ${runWhere}`, runId);
+    const deleted = t.ctx.storage.sql.exec(`DELETE FROM runs WHERE id = ?1 AND ${runWhere}`, runId);
+    if (deleted.rowsWritten && backgroundInputId) {
+      t.ctx.storage.sql.exec("UPDATE inputs SET status = 'pending' WHERE id = ?1", backgroundInputId);
+    }
   });
 }
 
@@ -465,6 +469,7 @@ function insertQueuedRunTx(
   cfg: AgentConfig,
   params: {
     runId: string;
+    backgroundInputId?: string;
     idempotencyKey: string | null;
     whileRunning: string;
     prompt: string;
@@ -520,6 +525,13 @@ function insertQueuedRunTx(
       params.runLimitsJson,
       params.admissionOrigin ?? "api",
     );
+    if (params.backgroundInputId) {
+      const claim = t.ctx.storage.sql.exec(
+        "UPDATE inputs SET status = 'answered' WHERE id = ?1 AND status = 'pending' AND expires_at > ?2",
+        params.backgroundInputId, params.now,
+      );
+      if (!claim.rowsWritten) throw apiError("input_already_resolved", "Tool call no longer pending");
+    }
     if (params.channelWatch) {
       if (params.channelWatch.tenantId !== cfg.tenantId) {
         throw new ApiError(403, "forbidden", "A channel may only watch its own tenant's runs");
@@ -816,6 +828,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
 
     const now = Date.now();
     insertQueuedRunTx(t, cfg, {
+      backgroundInputId: hints?.backgroundInputId,
       runId,
       idempotencyKey,
       whileRunning,
@@ -869,7 +882,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
           try {
             await getTenantStub(t.env, cfg.tenantId).admitAbuseRun(runId, hints?.origin, cfg.id, actor);
           } catch (abuseErr) {
-            deleteQueuedRunTx(t, runId, "status = 'queued'");
+            deleteQueuedRunTx(t, runId, "status = 'queued'", hints?.backgroundInputId);
             rejectRunWaiters(t, runId, abuseErr);
             throw abuseErr;
           }
@@ -886,7 +899,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
         return finishQueuedRunStart(t, cfg, runId, wait);
       }
 
-      deleteQueuedRunTx(t, runId, "status = 'queued' AND admission_state = 'enqueuing'");
+      deleteQueuedRunTx(t, runId, "status = 'queued' AND admission_state = 'enqueuing'", hints?.backgroundInputId);
       rejectRunWaiters(t, runId, err);
       throw err;
     } finally {
@@ -987,6 +1000,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
   }
 
   insertQueuedRunTx(t, cfg, {
+    backgroundInputId: hints?.backgroundInputId,
     runId,
     idempotencyKey,
     whileRunning,
@@ -1572,7 +1586,7 @@ export async function startSessionRun(t: Agent, body: StartRunInput, hints: Star
  * is the caller's own validation failure (an oversized result, a bad confirmation), reported in the order the facade
  * checked it when these were separate calls: after "not waiting", and for a result after "not a custom tool".
  */
-export async function respondToToolCall(t: Agent, toolCallId: string, expect: "client_result" | "approval", body: { approved?: boolean; answer?: unknown; wait?: boolean; message?: string } | null): Promise<{ ok: true; run: RunRecord } | { ok: false; reason: "not_waiting" | "not_client" | "no_confirmation" | "refused" }> {
+export async function respondToToolCall(t: Agent, toolCallId: string, expect: "client_result" | "approval", body: { approved?: boolean; answer?: unknown; wait?: boolean; message?: string } | null, budgetUsd?: number | null): Promise<{ ok: true; run: RunRecord } | { ok: false; reason: "not_waiting" | "not_client" | "no_confirmation" | "refused" }> {
   t.ensureSql();
   const pending = (await t.getRunsWithPendingInputs()).flatMap((r) => r.inputs ?? []);
   const input = pending.find((i) => i.toolCallId === toolCallId && i.status === "pending");
@@ -1581,7 +1595,7 @@ export async function respondToToolCall(t: Agent, toolCallId: string, expect: "c
   if (expect === "client_result" && !isClient) return { ok: false, reason: "not_client" };
   if (!body) return { ok: false, reason: "refused" };
   if (expect === "approval" && (isClient || input.kind !== "approval")) return { ok: false, reason: "no_confirmation" };
-  return { ok: true, run: await t.respondToInput(input.id, body, true) };
+  return { ok: true, run: await respondToInput(t, input.id, body, true, undefined, budgetUsd) };
 }
 
 export async function startRun(t: Agent, body: StartRunInput, hints?: StartRunHints, sessionBudgetUsd?: number): Promise<RunRecord> {
@@ -1869,7 +1883,7 @@ export function ensureWatchingActiveRun(t: Agent): void {
  * - the account, from the console or the API: a tenant credential that names no actor, recorded as `account`. The
  *   people who write to a channel are not the account's app users, and the customer is never recorded as approving.
  */
-export async function respondToInput(t: Agent, inputId: string, body?: { approved?: boolean; answer?: unknown; wait?: boolean; actor?: string; message?: string }, trustedResponder = false, onBehalfOf?: string): Promise<RunRecord> {
+export async function respondToInput(t: Agent, inputId: string, body?: { approved?: boolean; answer?: unknown; wait?: boolean; actor?: string; message?: string }, trustedResponder = false, onBehalfOf?: string, budgetUsd?: number | null): Promise<RunRecord> {
   if (t.destroying) {
     throw new ApiError(409, "agent_deleting", "Agent deletion is in progress");
   }
@@ -1886,9 +1900,11 @@ export async function respondToInput(t: Agent, inputId: string, body?: { approve
       expires_at: number;
       run_actor: string | null;
       run_origin_json: string | null;
+      billing_key_scope: string | null;
+      session_budget_usd: number | null;
     }>(
       `SELECT i.id, i.run_id, i.tool_call_id, i.kind, i.status, i.prompt_json, i.pending_turn_json, i.expires_at,
-              r.actor AS run_actor, r.origin_json AS run_origin_json
+              r.actor AS run_actor, r.origin_json AS run_origin_json, r.billing_key_scope, r.session_budget_usd
          FROM inputs i
          LEFT JOIN runs r ON r.id = i.run_id
         WHERE i.id = ?1 LIMIT 1`,
@@ -1923,6 +1939,23 @@ export async function respondToInput(t: Agent, inputId: string, body?: { approve
   if (inp.expires_at <= Date.now()) {
     t.expirePendingInputRow(inp);
     throw new ApiError(410, "input_expired", `Input '${inputId}' has expired`);
+  }
+
+  const client = !inp.pending_turn_json && inp.prompt_json ? JSON.parse(inp.prompt_json) : null;
+  if (client?.background === true && client.clientTool === true) {
+    // The calling turn may have finished. A queued run keeps admission, metering and the session budget
+    // even if the answer races the last generation. Never steer an untracked follow-up into pi.
+    const prompt = JSON.stringify({
+      type: "tool_result", call_id: inp.tool_call_id, tool: client.tool,
+      result: body?.approved === false ? { is_error: true, error: body.message ?? "Declined" } : body?.answer ?? null,
+    });
+    if (new TextEncoder().encode(prompt).length > MAX_PARKED_RESULT_BYTES) throw apiError("input_answer_too_large", "Tool result too large");
+    const hints: StartRunHints = { runId: randomId("run_tool"), backgroundInputId: inputId, origin: "compat" };
+    const turn = { prompt, actor, keyScope: row.billing_key_scope ?? undefined, wait: body?.wait, admission: "queue" as const, supersedeInputs: false };
+    const budget = budgetUsd === undefined ? row.session_budget_usd : budgetUsd;
+    const run = budget == null ? await startRun(t, turn, hints) : await startSessionRun(t, turn, hints, budget);
+    t.recordAndBroadcastEvent(inp.run_id, "input_resolved", { id: inputId, status: "answered" });
+    return run;
   }
 
   const work = t.ensurePiEngine().respondToInput(inp, body, trustedResponder);

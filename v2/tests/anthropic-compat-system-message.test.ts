@@ -263,6 +263,44 @@ describe("Managed Agents system.message events", () => {
     assert.match((await send([{ type: "text", text: "a".repeat(100_001) }])).message, /at most 100000 characters/);
   });
 
+  it("continues a turn and answers a new message before an async custom tool returns", async () => {
+    bodies.length = 0;
+    const session = await client.beta.sessions.create({ agent: agentId, environment_id: envId, async_tools: { type: "enabled" } } as never);
+    const send = (text: string) => client.beta.sessions.events.send(session.id, {
+      events: [{ type: "user.message", content: [{ type: "text", text }] }],
+    });
+    const stream = await client.beta.sessions.events.stream(session.id);
+    callToolNext = true;
+    await send("Look it up");
+    const turn = await readUntil(stream as never, idle);
+    const use = turn.find((e) => e.type === "agent.custom_tool_use")!;
+    assert.deepEqual(turn.at(-1)?.stop_reason, { type: "requires_action", event_ids: [use.id] });
+    assert.equal(bodies.length, 2);
+    assert.match(JSON.stringify(bodies[1]!.messages), /running/);
+    assert.ok(turn.some((e) => e.type === "agent.message"));
+    assert.ok(!turn.some((e) => e.type === "user.custom_tool_result"));
+    await send("While we wait, say hello");
+    await idleAfter(session.id, 2);
+    assert.match(JSON.stringify(bodies[2]!.messages), /say hello/);
+    const answer = () => client.beta.sessions.events.send(session.id, {
+      events: [{ type: "user.custom_tool_result", custom_tool_use_id: use.id!, content: [{ type: "text", text: "order shipped" }] }],
+    });
+    await answer();
+    await idleAfter(session.id, 3);
+    const messages = JSON.stringify(bodies[3]!.messages.filter((m) => m.role === "user").at(-1));
+    assert.match(messages, /toolu_sys_1/);
+    assert.match(messages, /order shipped/);
+    assert.equal((await refusal(answer())).status, 400);
+    const events = await listAll(session.id);
+    assert.equal(events.filter((e) => e.type === "user.message").length, 2);
+    assert.equal(events.filter((e) => e.type === "agent.message").length, 3);
+    const results = events.filter((e) => e.type === "user.custom_tool_result");
+    assert.equal(results.length, 1);
+    assert.equal(results[0]!.custom_tool_use_id, use.id);
+    assert.deepEqual(results[0]!.content, [{ type: "text", text: "order shipped" }]);
+    assert.equal(events.at(-1)?.stop_reason?.type, "end_turn");
+  });
+
   it("while a tool call waits, must follow the tool result in the same request", async () => {
     bodies.length = 0;
     const session = await client.beta.sessions.create({ agent: agentId, environment_id: envId });
@@ -270,6 +308,7 @@ describe("Managed Agents system.message events", () => {
     callToolNext = true;
     await client.beta.sessions.events.send(session.id, { events: [{ type: "user.message", content: [{ type: "text", text: "Look it up" }] }] });
     const paused = await readUntil(stream as never, (e) => idle(e) && e.stop_reason?.type === "requires_action");
+    assert.equal(bodies.length, 1, "synchronous mode waits for the client");
     const toolUse = paused.find((e) => e.type === "agent.custom_tool_use")!;
     assert.ok(toolUse, `${JSON.stringify(paused.map((e) => e.type))} tools: ${JSON.stringify(bodies.at(-1)?.tools?.map((t) => t.name))}`);
 

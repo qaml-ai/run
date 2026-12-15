@@ -541,6 +541,7 @@ export function mapPiHistoryMessage(
       role: "tool",
       content: {
         toolCallId: msg.toolCallId,
+        ...((msg.details as { backgroundClientTool?: boolean } | undefined)?.backgroundClientTool ? { backgroundClientTool: true } : {}),
         toolName: msg.toolName,
         text,
         ...(toolImages.length > 0 ? { toolImages } : {}),

@@ -179,6 +179,25 @@ describe("Managed Agents stream: events in history order, every stop after the e
   const SECOND = "toolu_013qAtv4ZnNySA8GxLtBZoT8";
   const secondStage: Commit[] = [toolResult("toolu_0123H6g6KxrZkm29pcWqUk8f"), toolCall(SECOND, "release-rwg-schedule-rev6"), inputStop(SECOND)];
 
+  it("announces an async tool only when the client can answer it", async () => {
+    const a = new Agent();
+    const { src } = source(a, [], []);
+    const doc = { agent: AGENT, logged: [], asyncTools: true };
+    const { cursor } = await SessionEventCursor.open({ ...src, readDoc: async () => doc }, {
+      sessionId: SESSION, messageIds: "prev", sinceMs: 0, doc,
+    });
+    userMessage(a);
+    toolCall("lookup", "v1")(a);
+    const first = await cursor.read();
+    assert.ok(!first.deleted);
+    assert.ok(!first.events.some((e) => e.type === "agent.custom_tool_use"));
+    for (const e of first.events) cursor.seen.add(String(e.id));
+    a.pending = [{ id: "inp_1", runId: RUN, toolCallId: "lookup", kind: "question", prompt: { clientTool: true, background: true } }];
+    const ready = await cursor.read();
+    assert.ok(!ready.deleted);
+    assert.deepEqual(ready.events.map((e) => e.type), ["agent.custom_tool_use"]);
+  });
+
   it("reproduces the production sequence: the second tool call committed right before its input stop", async () => {
     // Read 0 and 1 open the stream (state, tail). Rebuild 1 is reads 2 (state) and 3 (history), rebuild 2 is 4 and 5.
     // The tool result lands before rebuild 1; the second call's commit lands just before rebuild 2's state read and

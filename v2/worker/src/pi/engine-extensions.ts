@@ -704,6 +704,8 @@ export function buildCustomAndWebExtension(t: Engine, cfg: AgentConfig): Extensi
           }
           if (spec.client) {
             return executeClientTool({
+              // Nested pi calls (parent/key) must return the value to the calling program.
+              background: spec.background && api.taskId !== 0 && !api.callId.includes("/"),
               name: spec.name,
               args: (args ?? {}) as Record<string, unknown>,
               api,

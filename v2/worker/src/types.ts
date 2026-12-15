@@ -371,6 +371,8 @@ export interface CustomToolSpec {
    * `{ is_error: true, error }` makes `error` the result text, `{ is_error: true, content }` keeps its content.
    */
   client?: boolean;
+  /** A client result arrives in a follow-up turn. The model may continue while the client works. */
+  background?: boolean;
   /**
    * Owner-asserted mutating marker for `wf.tool`: marks this tool as non-idempotent so a mid-call
    * Durable Object restart fails closed with `workflow_step_interrupted` rather than re-running it.
@@ -1024,6 +1026,8 @@ export function accountSettingsPatch(body: unknown): AccountSettingsPatch {
 }
 
 export interface StartRunHints {
+  /** Claim this client input atomically with its result turn. Only set by the agent itself. */
+  backgroundInputId?: string;
   /** Deferred rollout compatibility. New AgentDOs always wait for queued runs when wait is true. */
   waitForQueued?: boolean;
   origin?: import("./admission-events.ts").AdmissionOrigin;
