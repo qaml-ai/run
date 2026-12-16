@@ -13,7 +13,8 @@ organization. These scripts leave the old pool alone. See [Fly's migration guide
 Check `fly version` (flyctl **0.5.34 or later**) and sign in with `fly auth login`. For automation, flyctl
 also accepts `SPRITE_TOKEN` or `FLY_API_TOKEN`. The scripts leave authentication to flyctl. They look for `fly`
 or `flyctl` on PATH, then `~/.fly/bin/fly` (or `$FLYCTL_INSTALL/bin/fly`). Set `FLY_BIN` to select an executable.
-The client also needs Bash, Git, Perl, jq and flock. Set `SPRITE_ORG` to select a different organization.
+The client also needs Bash, Git, Perl, jq and flock. Refresh requires curl for `fly sprites api`.
+Set `SPRITE_ORG` to select a different organization.
 
 After the switch, a maintainer runs the following from the repository root. Check that the name is free
 before the first refresh. Use a trusted commit because npm install scripts run on the shared golden sprite.
@@ -30,9 +31,14 @@ scripts/sprite-test --stats
 - Refresh provisions the toolchain on the Sprites 2 Ubuntu image, configures Docker, and fills
   `~/.cache/camelrun-ci/nm` using the committed tree at `--ref` (default `HEAD`). Each package's cache key
   includes its lockfile, `package.json`, `.npmrc` and the Node major version.
-- Only a successful refresh publishes a checkpoint. Jobs select the newest version marked by the refresh
-  command and run `fly sprites fork -o ORG -s rt-golden --checkpoint vN --name NAME`. A failed setup leaves
-  the previous published version available. Rerun refresh to update the tools or cache changed lockfiles.
+- Refresh writes the checkpoint ID `rt-<commit SHA>-<random nonce>` to `~/.cache/camelrun-ci/checkpoint`
+  on the golden. It creates the snapshot with that exact ID using `fly sprites api` and the Sprites 2
+  `/checkpoint` endpoint. After Fly confirms creation and lists the ID, refresh atomically renames the
+  marker to `published` on the golden. A failed setup or checkpoint leaves the previous publication in place.
+- Jobs and `--stats` read `published` on the golden, which can wake it. Each checks the ID against
+  `fly sprites checkpoint list --json`. Jobs use `fly sprites fork -o ORG -s rt-golden --checkpoint ID --name NAME`
+  and check the fork's copy of `checkpoint` before running. Sprites 2 can omit checkpoint comments.
+  If the marker or checkpoint is missing, run a trusted refresh even if other checkpoints exist.
 
 ## Run a job
 

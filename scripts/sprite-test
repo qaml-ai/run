@@ -38,7 +38,7 @@
 #   --list           names of the golden sprite and forks
 #   --reap [--dry-run]  destroy orphaned forks recorded by this local user in this org
 #
-# Requires jq, flock and Perl. Forks share a local queue per org (10 creates/minute).
+# Requires jq, flock and Perl, plus curl for refresh. Forks share a local queue per org (10 creates/minute).
 # The job runs detached and renews a five-minute keep-awake hold every minute.
 # See docs/operations/sprite-ci.md for provisioning, cache keys and cleanup.
 # Settings: SPRITE_WAIT_MINUTES (30), SPRITE_TEST_HOURS (2), SPRITE_LOST_MINUTES (10),
@@ -92,13 +92,26 @@ limit() {
     exit($? & 127 ? 128 + ($? & 127) : $? >> 8);' "$@"
 }
 
-# Each fork runs just one job. Serialize only replays of the same upload after a lost ack.
+# The golden publishes a marker. Each fork checks its snapshot's copy before starting a job.
 read -r -d '' REMOTE <<'EOF' || true
 op=$1; shift
-P=${SPRITE_POOL_DIR:-/tmp/pool}; R=$P/runs/$1
-mkdir -p "$P/runs" "$P/work" || exit 1
+cache=$HOME/.cache/camelrun-ci
 case $op in
-start) # <id>, stdin: one base64 job line, then the gzip'd tar
+published)
+  [ -e "$cache/published" ] || exit 0
+  cat "$cache/published"; exit $? ;;
+publish)
+  exec 9> "$cache/refresh.lock" || exit 1
+  flock -n 9 || exit 1
+  # A different refresh may have superseded this one while the client was checkpointing.
+  [ "$(cat "$cache/checkpoint")" = "$1" ] || { echo "golden marker changed" >&2; exit 1; }
+  mv "$cache/checkpoint" "$cache/published" && cat "$cache/published"; exit $? ;;
+esac
+P=${SPRITE_POOL_DIR:-/tmp/pool}; R=$P/runs/$1
+case $op in
+start) # <id> <checkpoint>, stdin: one base64 job line, then the gzip'd tar
+  [ -n "$2" ] && [ "$(cat "$cache/checkpoint")" = "$2" ] || { echo "wrong golden checkpoint"; exit 1; }
+  mkdir -p "$P/runs" "$P/work" || exit 1
   exec 9> "$R.lock" || exit 1
   flock -w 60 9 || exit 1
   if [ -e "$R.boot" ]; then
@@ -174,6 +187,7 @@ say() { echo "== $*"; }
 mkdir -p "$cache" || exit 1
 exec 9> "$cache/refresh.lock" || exit 1
 flock -n 9 || { say "another refresh is running"; exit 1; }
+rm -f "$cache/checkpoint" || exit 1
 T=$(mktemp -d) || exit 1
 trap 'rm -rf "$T"' EXIT
 tar -xzf - -C "$T" || exit 1
@@ -190,6 +204,8 @@ export npm_config_cache=$cache/npm-cache
 cd "$T" && dependencies || exit 1
 cd "$HOME" && rm -rf "$T" || exit 1
 trap - EXIT
+# Snapshot this ID with the provisioned tree. Keep the previous publication until Fly confirms it.
+printf '%s\n' "$3" > "$cache/checkpoint" || exit 1
 EOF
 
 read -r -d '' JOB <<'EOF' || true
@@ -426,6 +442,7 @@ fi
 [[ $org =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]*$ ]] || die "invalid organization"
 [[ $nm_keep =~ ^[1-9][0-9]*$ ]] || die "SPRITE_NM_KEEP must be a positive integer"
 command -v jq >/dev/null && command -v flock >/dev/null || die "install jq and flock"
+[[ $mode != refresh-golden ]] || command -v curl >/dev/null || die "install curl for fly sprites api before refreshing $golden"
 forks=$state/forks/$org
 mkdir -p "$forks"
 tmp=$(mktemp -d)
@@ -475,7 +492,7 @@ retry() {
     esac
     if "$@" > "$tmp/response" 2> "$tmp/err"; then cat "$tmp/response"; return; else status=$?; fi
     if [[ $kind == fork ]] && (( cancelled )); then return 130; fi
-    if ! grep -Eiq '(^|[^0-9])429([^0-9]|$)|rate[_ -]limit|org_limit_exceeded|concurrent sprites are in use|retry-after:|try again in [0-9]' "$tmp/err"; then
+    if ! grep -Eiq '(^|[^0-9])429([^0-9]|$)|rate[_ -]limit|org_limit_exceeded|concurrent sprites are in use|retry-after:[[:space:]]*[0-9]|try again in [0-9]' "$tmp/err"; then
       cat "$tmp/err" >&2
       cat "$tmp/response"
       return "$status"
@@ -544,11 +561,27 @@ inventory() {
     elif length == 1 and (.[0].labels // [] | index($l)) then .[0].status // "unknown"
     else "unmanaged" end' "$tmp/list")
 }
+listed_checkpoint() {
+  api checkpoint list -o "$org" -s "$golden" --json | jq -sr --arg id "$1" '
+    if length == 1 and (.[0] | type == "array" and any(.[]; .id == $id)) then $id else "-" end'
+}
 published() {
-  api checkpoint list -o "$org" -s "$golden" --json | jq -r '
-    [.[] | select((.id | test("^v[0-9]+$")) and
-      ((.comment // "") | test("^camelrun-ci-v1 [0-9a-f]{40} [0-9a-f]{24}$")))]
-    | max_by(.id[1:] | tonumber) | if . then [.id,.comment] | @tsv else "-" end'
+  local id
+  id=$(retry published remote "$golden" 60 published) || return $?
+  [[ $id =~ ^rt-[0-9a-f]{40}-[0-9a-f]{24}$ ]] || { echo -; return; }
+  listed_checkpoint "$id"
+}
+create_checkpoint() {
+  # The high-level create command cannot choose the ID before taking the snapshot.
+  # flyctl handles auth. Keep Retry-After on stderr for retry(), leaving the NDJSON on stdout.
+  retry checkpoint limit 300 "${sprites[@]}" api -o "$org" -s "$golden" /checkpoint \
+    -H 'Sprites-Api-Version: 2026-12-01' -H 'Content-Type: application/json' \
+    -d "{\"id\":\"$1\"}" -w '%{stderr}Retry-After: %header{retry-after}\n' > "$tmp/checkpoint" || return $?
+  # Even a successful HTTP response can end in a stream error.
+  jq -se --arg id "$1" '
+    all(.[]; .type != "error") and
+    any(.[]; .type == "complete" or (.type == "info" and .data == ("  ID: " + $id)))' \
+    "$tmp/checkpoint" >/dev/null || { warn "Fly did not confirm checkpoint $1"; return 1; }
 }
 
 if [[ $mode == list || $mode == stats ]]; then
@@ -556,7 +589,7 @@ if [[ $mode == list || $mode == stats ]]; then
   if [[ $mode == stats ]]; then
     version=-
     if [[ $golden_state != missing && $golden_state != unmanaged ]]; then version=$(published); fi
-    printf 'SPRITE\tSTATE\tCHECKPOINT\n%s\t%s\t%s\n' "$golden" "$golden_state" "${version%%$'\t'*}"
+    printf 'SPRITE\tSTATE\tCHECKPOINT\n%s\t%s\t%s\n' "$golden" "$golden_state" "$version"
   elif [[ $golden_state != missing ]]; then echo "$golden"; fi
   jq -r --arg mode "$mode" --arg label "$label" '
     .sprites | sort_by(.name)[] | select((.name | test("^rt-job-[0-9a-f]{24}$")) and
@@ -617,21 +650,23 @@ if [[ $mode == refresh-golden ]]; then
   api info -o "$org" -s "$golden" --json | jq -e --arg g "$golden" --arg l "$label" \
     '.name == $g and (.labels // [] | index($l) != null)' >/dev/null || die "could not verify $golden"
   log "refreshing $golden at $short"
-  provision() { archive | remote "$golden" 1800 refresh "$nm_keep"; }
+  # The marker is the checkpoint ID itself, including the exact commit and a fresh nonce.
+  checkpoint=rt-$sha-$suffix
+  provision() { archive | remote "$golden" 1800 refresh "$nm_keep" "$checkpoint"; }
   retry refresh provision
-  comment="camelrun-ci-v1 $sha $suffix"
-  api checkpoint create -o "$org" -s "$golden" --comment "$comment" --json >/dev/null
-  version=$(published)
-  [[ ${version#*$'\t'} == "$comment" ]] || die "could not verify the published checkpoint"
-  echo "$golden@${version%%$'\t'*} $sha"
+  create_checkpoint "$checkpoint"
+  version=$(listed_checkpoint "$checkpoint")
+  [[ $version == "$checkpoint" ]] || die "checkpoint $checkpoint is missing from $golden"
+  version=$(retry publish remote "$golden" 60 publish "$checkpoint")
+  [[ $version == "$checkpoint" ]] || die "could not verify the published checkpoint"
+  echo "$golden@$checkpoint $sha"
   exit 0
 fi
 
 [[ $golden_state != missing ]] || die "no $golden in $org; run scripts/sprite-test --refresh-golden"
-version=$(published)
-checkpoint=${version%%$'\t'*}
+checkpoint=$(published)
 # An empty --checkpoint makes flyctl take a new checkpoint of the live golden.
-[[ $checkpoint =~ ^v[0-9]+$ ]] || die "no published checkpoint on $golden; run scripts/sprite-test --refresh-golden"
+[[ -n $checkpoint && $checkpoint != - ]] || die "no published checkpoint on $golden; run scripts/sprite-test --refresh-golden"
 name=rt-job-$suffix
 jq -e --arg n "$name" 'all(.sprites[]; .name != $n)' "$tmp/list" >/dev/null || die "$name already exists"
 id=$(date +%Y%m%d-%H%M%S)-$(od -An -N3 -tx1 /dev/urandom | tr -d ' \n')
@@ -666,7 +701,8 @@ log "forked $name from $golden@$checkpoint"
 if (( keep )); then
   warn "keeping $name in $org (--keep)"
 else
-  # A successful fork event can contain just the name. In that case ask Fly for the ID.
+  # The fork event may include status and vm_id but omit the stable sprite ID.
+  # Only the sprite ID from the event or a verified info lookup authorizes cleanup.
   fork_id=$(jq '.sprite' "$tmp/fork" | identity "$name") \
     || fork_id=$(api info -o "$org" -s "$name" --json |
       jq --arg l "$label" 'select(.labels // [] | index($l))' | identity "$name") \
@@ -706,7 +742,7 @@ make_job() {
   printf '%s' "$job" | base64 | tr -d '\n'
 }
 
-upload() { { make_job && printf '\n' && archive; } | remote "$name" 300 start "$id"; }
+upload() { { make_job && printf '\n' && archive; } | remote "$name" 300 start "$id" "$checkpoint"; }
 what=$short; (( ! dirty )) || what+=" (working tree)"
 log "sending $what to $name ($id)"
 t0=$SECONDS

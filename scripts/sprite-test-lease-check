@@ -42,6 +42,11 @@ remote() {
 }
 
 echo "# 1. start, retry and poll on a single fork"
+# Two refreshes of the same commit must still be distinguishable by nonce.
+printf -v previous 'rt-%040x-%024x' 1 1
+printf -v checkpoint 'rt-%040x-%024x' 1 2
+mkdir -p "$tmp/f/.cache/camelrun-ci"
+echo "$checkpoint" > "$tmp/f/.cache/camelrun-ci/checkpoint"
 # Simulate a client losing its start acknowledgement. This job exits on its own if the test stops.
 echo first > "$tmp/item"
 cat > "$tmp/job" <<'EOF'
@@ -60,7 +65,10 @@ EOF
 # A retry must drain even a body larger than the pipe buffer.
 printf '#%131072s\n' x >> "$tmp/job"
 { base64 < "$tmp/job" | tr -d '\n'; printf '\n'; tar -czf - -C "$tmp" item; } > "$tmp/start"
-start() { remote f start job1 < "$tmp/start"; }
+out=$(remote f start job1 "$previous" < "$tmp/start" 2>&1); status=$?
+check "a fork with the wrong checkpoint nonce never launches the job" \
+  '[[ $status != 0 && ! -e $tmp/f/starts && ! -e $tmp/f/pool/runs/job1.pid ]]' "$out"
+start() { remote f start job1 "$checkpoint" < "$tmp/start"; }
 out=$(start); status=$?
 check "the first start launches the job" '[[ $status == 0 && $out == "started job1" ]]' "$out"
 pid=$(cat "$tmp/f/starts")
@@ -76,7 +84,7 @@ check "a retried start after completion cannot repeat the command" \
   '[[ $status == 0 && $out == "started job1" && $(cat "$tmp/f/starts") == "$pid" ]]' "$out"
 out=$(remote f poll job1 6 1); status=$?; expected=$'23\nlast'
 check "the final poll preserves the offset and nonzero exit code" '[[ $status == 0 && $out == "$expected" ]]' "$out"
-out=$(printf 'invalid!\n' | remote f start broken 2>/dev/null); status=$?
+out=$(printf 'invalid!\n' | remote f start broken "$checkpoint" 2>/dev/null); status=$?
 check "an invalid job header cannot launch" \
   '[[ $status != 0 && $out == "could not read the job" && ! -e $tmp/f/pool/runs/broken.pid ]]' "$out"
 
@@ -141,6 +149,11 @@ check "a failed npm ci fails dependency setup" '[[ $status != 0 && -s $tmp/faile
 echo "# 5. provision a fixture, then run a job against its snapshot"
 # Run the actual refresh and job bodies. No privilege, package manager or Docker calls leave this fixture.
 mkdir -p "$tmp/template" "$tmp/fork" "$tmp/source/v2"
+out=$(remote template published); status=$?
+check "a new golden has no published marker" '[[ $status == 0 && -z $out ]]' "$out"
+markers=$tmp/template/.cache/camelrun-ci
+mkdir -p "$markers"
+echo "$previous" > "$markers/published"
 echo '{}' > "$tmp/source/v2/package.json"
 echo cached > "$tmp/source/v2/package-lock.json"
 tar -czf "$tmp/source.tgz" -C "$tmp/source" v2
@@ -156,12 +169,23 @@ stubs='
 {
   printf '%s\n%s\n%s\0' "$stubs" "$DEPS" "$(body REFRESH)"
   cat "$tmp/source.tgz"
-} | HOME=$tmp/template TMPDIR=$tmp/template bash -c "$REMOTE_READER" remote refresh 3
+} | HOME=$tmp/template TMPDIR=$tmp/template bash -c "$REMOTE_READER" remote refresh 3 "$checkpoint"
 status=$? expected=$'fuse\ndocker'
 check "refresh provisions and removes the source before checkpointing" \
   '[[ $status == 0 && $(tail -2 "$tmp/template/setup") == "$expected" && -s $tmp/template/installs &&
      ! -e $(cat "$tmp/template/installs") ]]'
+# The checkpoint captures the staged marker before publication changes the live golden.
 cp -a "$tmp/template/.cache" "$tmp/fork/"
+check "the snapshot has the new marker while the previous checkpoint stays published" \
+  '[[ $(cat "$tmp/fork/.cache/camelrun-ci/checkpoint") == "$checkpoint" && $(remote template published) == "$previous" ]]'
+printf -v stale 'rt-%040x-%024x' 1 3
+out=$(remote template publish "$stale" 2>&1); status=$?
+check "a stale publisher cannot replace the staged or published marker" \
+  '[[ $status != 0 && $(cat "$markers/checkpoint") == "$checkpoint" && $(remote template published) == "$previous" ]]' "$out"
+out=$(remote template publish "$checkpoint"); status=$?
+check "publishing promotes the exact marker captured by the fork" \
+  '[[ $status == 0 && $out == "$checkpoint" && $(remote template published) == "$checkpoint" ]] &&
+    cmp -s "$markers/published" "$tmp/fork/.cache/camelrun-ci/checkpoint"' "$out"
 {
   {
     echo 'id=actual dir=v2 hours=1 nm_keep=3 disk_min=0 disk_stop=0 root=0 docker=0 deps=1'
@@ -172,7 +196,7 @@ cp -a "$tmp/template/.cache" "$tmp/fork/"
   } | base64 | tr -d '\n'
   printf '\n'
   cat "$tmp/source.tgz"
-} | remote fork start actual
+} | remote fork start actual "$checkpoint"
 status=$?
 for _ in {1..100}; do [[ -s $tmp/fork/pool/runs/actual.exit ]] && break; sleep .02; done
 out=$(remote fork poll actual 0 1)

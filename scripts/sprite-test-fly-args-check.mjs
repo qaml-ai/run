@@ -14,7 +14,8 @@ const body = (name) => source.split(name + " <<'EOF' || true\n")[1].split("\nEOF
 const reader = source.match(/^REMOTE_READER='(.*)'$/m)[1];
 const golden = "rt-golden", label = "camelrun-ci-golden-v1";
 const forkPattern = /^rt-job-[0-9a-f]{24}$/;
-const tagPattern = /^camelrun-ci-v1 [0-9a-f]{40} [0-9a-f]{24}$/;
+const checkpointPattern = /^rt-[0-9a-f]{40}-[0-9a-f]{24}$/;
+const fixtureCheckpoint = "rt-" + "1".repeat(40) + "-" + "2".repeat(24);
 const fixtureFork = "rt-job-" + "a".repeat(24);
 const { FAKE_DIR: dir, FAKE_CASE: scenario } = process.env;
 
@@ -53,13 +54,15 @@ function fakeFly(argv) {
       case "restore": expect("restore", ...scratch, "--yes", "v2"); return console.log("Restored v2");
       case "proxy": expect("proxy", "-o", org, "-s", "%h", "--ssh"); return process.stdout.write("SSH-2.0-OpenSSH_9.6\r\n");
       case "checkpoint":
-        if (argv[2] === "list") { expect("checkpoint", "list", ...scratch); return console.log("v2  2026-12-16T12:00:00Z  before-upgrade"); }
+        if (argv[2] === "list") { expect("checkpoint", "list", ...scratch); return console.log("v2  2026-12-16T12:00:00Z"); }
         if (argv[2] === "create") { expect("checkpoint", "create", ...scratch, "--comment", "before-upgrade"); return console.log("Created v3"); }
         expect("checkpoint", "delete", ...scratch, "--yes", "v1"); return console.log("Deleted v1");
     }
   }
 
   const created = join(dir, "created"), published = join(dir, "published");
+  const staged = join(dir, "staged"), snapshot = join(dir, "snapshot");
+  const checkpoint = existsSync(published) ? read(published) : fixtureCheckpoint;
   const sprite = (name) => ({ name, id: "id-" + name, labels: [label], status: "running" });
   const goldenArgs = ["-o", org, "-s", golden];
   const json = (value) => console.log(JSON.stringify(value));
@@ -82,25 +85,33 @@ function fakeFly(argv) {
       writeFileSync(created, "");
       if (scenario === "create-race") fail("already_exists");
       return json(sprite(golden));
-    case "checkpoint": {
-      if (argv[2] === "create") {
-        const comment = argv[8];
-        expect("checkpoint", "create", ...goldenArgs, "--comment", comment, "--json");
-        assert.match(comment, tagPattern);
-        writeFileSync(published, comment);
-        return json({ sprite: golden, checkpoint: "v8" });
+    case "api": {
+      const id = read(staged);
+      expect("api", ...goldenArgs, "/checkpoint", "-H", "Sprites-Api-Version: 2026-12-01",
+        "-H", "Content-Type: application/json", "-d", JSON.stringify({ id }), "-w", "%{stderr}Retry-After: %header{retry-after}\\n");
+      if (scenario === "checkpoint-limit" && !existsSync(join(dir, "limited"))) {
+        writeFileSync(join(dir, "limited"), "");
+        fail("Retry-After: 17\nThe Sprites API answered with HTTP 429");
       }
+      if (scenario === "checkpoint-error") return json({ type: "error", error: "storage_busy" });
+      copyFileSync(staged, snapshot);
+      json({ type: "info", data: "  ID: " + id });
+      return json({ type: "complete" });
+    }
+    case "checkpoint": {
       expect("checkpoint", "list", ...goldenArgs, "--json");
       if (scenario === "empty-response") return;
-      const tag = "camelrun-ci-v1 " + "1".repeat(40) + " " + "2".repeat(24);
-      const checkpoints = [{ id: "Current", comment: tag }, { id: "v9", comment: "manual" }];
-      if (existsSync(published)) checkpoints.push({ id: "v8", comment: read(published) });
-      if (scenario !== "unpublished") checkpoints.push({ id: "v7", comment: tag }, { id: "v6", comment: tag });
-      return json(checkpoints);
+      // Live Sprites 2 returns only id and create_time. Neither order nor the highest vN identifies the publication.
+      const ids = ["v1", "v9"];
+      if (scenario !== "deleted" && !existsSync(created)) ids.push(fixtureCheckpoint);
+      if (existsSync(snapshot) && scenario !== "checkpoint-absent") ids.push(read(snapshot));
+      const entries = ids.map((id, i) => ({ id, create_time: "2026-12-16T17:41:5" + (9 - i) + ".933Z" }));
+      if (scenario === "misleading") entries[1].comment = "camelrun-ci-v1 " + "1".repeat(40) + " " + "2".repeat(24);
+      return json(entries);
     }
     case "fork": {
       const fork = argv[9];
-      expect("fork", ...goldenArgs, "--checkpoint", "v7", "--name", fork, "--json");
+      expect("fork", ...goldenArgs, "--checkpoint", checkpoint, "--name", fork, "--json");
       assert.match(fork, forkPattern);
       if (scenario === "collision") fail("already_exists");
       if (scenario === "limited") fail("429 rate_limited");
@@ -112,8 +123,10 @@ function fakeFly(argv) {
       }
       writeFileSync(join(dir, fork), "", { flag: "wx" });
       if (scenario === "fork-interrupt") process.kill(-Number(process.env.CLIENT_PID), "SIGINT");
-      if (scenario === "wrong-name") return json({ source: golden, checkpoint: "v7", sprite_name: fixtureFork });
-      return json({ source: golden, checkpoint: "v7", sprite_name: fork, sprite: scenario.startsWith("lookup") ? undefined : sprite(fork) });
+      const result = { source: golden, checkpoint, sprite_name: fork };
+      if (scenario === "wrong-name") return json({ ...result, sprite_name: fixtureFork });
+      if (scenario === "vm-id") return json({ ...result, sprite: { name: fork, status: "running", vm_id: "vm-only" } });
+      return json({ ...result, sprite: scenario.startsWith("lookup") ? undefined : sprite(fork) });
     }
     case "info": {
       expect("info", ...target, "--json");
@@ -154,10 +167,26 @@ function fakeFly(argv) {
       const data = payload(stdin, op === "refresh");
       if (op === "refresh") {
         assert.equal(name, golden);
-        assert.deepEqual(args, ["3"]);
+        assert.deepEqual(args, ["3", args[1]]);
+        assert.match(args[1], checkpointPattern);
         assert.equal(data.readUInt16BE(), 0x1f8b);
         if (scenario === "provision-error") fail("npm ci failed");
+        writeFileSync(staged, args[1]);
         return;
+      }
+      if (op === "publish" || op === "published") {
+        assert.equal(name, golden);
+        assert.equal(data.length, 0);
+        if (op === "publish") {
+          assert.deepEqual(args, [read(snapshot)]);
+          assert.equal(read(staged), read(snapshot));
+          copyFileSync(staged, published);
+          return console.log(read(published));
+        }
+        assert.deepEqual(args, []);
+        if (scenario === "unpublished") return;
+        if (scenario === "malformed") return console.log(checkpoint + "\nv9");
+        return console.log(checkpoint);
       }
       assert.match(name, forkPattern);
       const id = join(dir, name);
@@ -165,7 +194,7 @@ function fakeFly(argv) {
         const newline = data.indexOf(10);
         assert.ok(newline > 8192);
         assert.equal(data.readUInt16BE(newline + 1), 0x1f8b, "missing gzip archive after job line");
-        assert.equal(args.length, 1);
+        assert.deepEqual(args, [args[0], checkpoint]);
         assert.match(args[0], /^\d{8}-\d{6}-[a-f0-9]{6}$/);
         if (scenario === "upload-error") fail("exec_stream_lost");
         if (!read(id)) {
@@ -285,9 +314,13 @@ function check(root) {
     symlinkSync(cmd === "node" ? process.execPath : "/bin/" + cmd, join(minimal, cmd));
   }
   assert.deepEqual(run(["--list"], { vars: { FLY_BIN: "", PATH: minimal } }).ops, ["list"]);
+  const noCurl = run(["--refresh-golden"], { vars: { PATH: minimal }, status: 2 });
+  assert.deepEqual(noCurl.ops, []);
+  assert.match(noCurl.err, /install curl/);
   const stats = run(["--stats"], { scenario: "stats", vars: { SPRITE_ORG: "fixture" } });
-  assert.deepEqual(stats.ops, ["list", "checkpoint"]);
-  for (const item of [golden, "v7", fixtureFork, "cold", "unknown"]) assert.ok(stats.out.includes(item), stats.out);
+  const discovery = ["list", "published", "checkpoint"];
+  assert.deepEqual(stats.ops, discovery);
+  for (const item of [golden, fixtureCheckpoint, fixtureFork, "cold", "unknown"]) assert.ok(stats.out.includes(item), stats.out);
   assert.doesNotMatch(stats.out, /rt-pool/);
   assert.match(run(["--stats"], { scenario: "offline", status: 2 }).err, /fly auth login/);
   console.log("ok - usage, binary lookup, golden and live fork filtering, statuses and auth failure");
@@ -302,35 +335,60 @@ function check(root) {
   }
   const refresh = ["--refresh-golden", "--ref", "HEAD"];
   assert.deepEqual(run(command, { scenario: "missing", status: 2 }).ops, ["list"]);
-  assert.deepEqual(run(command, { scenario: "unpublished", status: 2 }).ops, ["list", "checkpoint"]);
-  assert.deepEqual(run(command, { scenario: "empty-response", status: 2 }).ops, ["list", "checkpoint"]);
+  for (const scenario of ["unpublished", "malformed"]) {
+    assert.deepEqual(run(command, { scenario, status: 2 }).ops, ["list", "published"]);
+  }
+  for (const scenario of ["empty-response", "deleted"]) {
+    assert.deepEqual(run(command, { scenario, status: 2 }).ops, discovery);
+  }
   for (const args of [command, refresh]) assert.deepEqual(run(args, { scenario: "foreign", status: 2 }).ops, ["list"]);
   const initial = run(refresh, { scenario: "missing" });
-  assert.deepEqual(initial.ops, ["list", "create", "info", "refresh", "checkpoint", "checkpoint"]);
-  assert.equal(initial.calls[4].argv[2], "create");
+  assert.deepEqual(initial.ops, ["list", "create", "info", "refresh", "api", "checkpoint", "publish"]);
+  assert.equal(initial.calls[4].argv[6], "/checkpoint");
   assert.equal(initial.calls[5].argv[2], "list");
+  const firstId = read(join(initial.dir, "published"));
+  assert.equal(firstId.split("-")[1], read(join(repo, ".git/refs/heads/fixture")).trim());
+  assert.equal(initial.calls[3].argv[14], firstId);
+  assert.ok(initial.out.includes(golden + "@" + firstId));
   const goldenTree = tree(payload(initial.calls[3].stdin, true));
   assert.ok(!existsSync(join(goldenTree, "untracked")));
   writeFileSync(join(initial.dir, "refresh"), ["DOCKER", "DEPS", "REFRESH"].map(body).join("\n"));
   execFileSync("bash", ["-n", "refresh"], { cwd: initial.dir, env, stdio: "inherit" });
   assert.match(body("REFRESH"), /docker_setup/);
   assert.match(body("REFRESH"), /dependencies/);
-  const update = run(refresh);
-  assert.deepEqual(update.ops, ["list", "info", "refresh", "checkpoint", "checkpoint"]);
-  assert.notEqual(initial.calls[4].argv[8], update.calls[3].argv[8]);
+  const update = run(refresh, { dir: initial.dir });
+  assert.deepEqual(update.ops, ["list", "info", "refresh", "api", "checkpoint", "publish"]);
+  const secondId = read(join(initial.dir, "published"));
+  assert.notEqual(firstId, secondId);
+  assert.equal(firstId.split("-")[1], secondId.split("-")[1]);
+  const updated = run(command, { dir: initial.dir });
+  assert.equal(updated.calls[3].argv[7], secondId);
+  assert.equal(updated.calls[4].argv[14], secondId);
+  const failed = run(refresh, { scenario: "checkpoint-error", status: 1 });
+  assert.deepEqual(failed.ops, ["list", "info", "refresh", "api"]);
+  const invisible = run(refresh, { scenario: "checkpoint-absent", status: 2 });
+  assert.deepEqual(invisible.ops, ["list", "info", "refresh", "api", "checkpoint"]);
+  assert.equal(run(command, { dir: invisible.dir }).calls[3].argv[7], fixtureCheckpoint);
+  const limited = run(refresh, { scenario: "checkpoint-limit" });
+  assert.deepEqual(limited.ops, ["list", "info", "refresh", "api", "api", "checkpoint", "publish"]);
+  assert.ok(limited.calls[4].time >= limited.calls[3].time + 17);
+  assert.deepEqual(limited.calls[3].argv, limited.calls[4].argv);
+  const timedOut = run(refresh, { scenario: "checkpoint-limit", vars: { SPRITE_WAIT_MINUTES: "0" }, status: 75 });
+  assert.deepEqual(timedOut.ops, ["list", "info", "refresh", "api"]);
   assert.deepEqual(run(refresh, { scenario: "provision-error", status: 1 }).ops, ["list", "info", "refresh"]);
   assert.deepEqual(run(refresh, { scenario: "create-race", status: 1 }).ops, ["list", "create"]);
-  console.log("ok - golden ownership, create, secret-filtered refresh, checkpoint publication and provisioning failure");
+  console.log("ok - golden ownership, filtered refresh, marker publication, commentless lists, retries and failed checkpoints");
 
-  const acquire = ["list", "checkpoint", "fork"], cleanup = ["info", "destroy"];
+  const acquire = [...discovery, "fork"], cleanup = ["info", "destroy"];
   const normal = [...acquire, "start", "poll", ...cleanup];
+  assert.deepEqual(run(command, { scenario: "misleading" }).ops, normal);
   writeFileSync(join(root, "extra"), "added file");
   const options = ["--org", "other", "--dirty", "--dir", "v2", "--add", "../extra:v2", "--no-deps", "--root", "--docker", "--env", "X=a b", "--env", "Y=c=d",
     "--setup", "echo setup", "--pull", "report.txt", "--", "echo", "hello world"];
   const retry = run(options, { scenario: "retry", job: 42, status: 42, vars: { EXPECT_ORG: "other" }, input: "caller input" });
   assert.deepEqual(retry.ops, [...acquire, "start", "start", "poll", "poll", "file", ...cleanup]);
   assert.equal(retry.out, "first\nlast\n");
-  const [, , fork, first, second, , poll] = retry.calls;
+  const [, , , fork, first, second, , poll] = retry.calls;
   assert.equal(fork.argv[9], first.argv[5]);
   assert.deepEqual(second.argv, first.argv);
   assert.equal(second.stdin, first.stdin);
@@ -383,6 +441,7 @@ function check(root) {
   assert.deepEqual(run(command, { scenario: "wrong-name", status: 2 }).ops, acquire);
   assert.deepEqual(run(command, { scenario: "fork-interrupt", status: 130 }).ops, [...acquire, ...cleanup]);
   assert.deepEqual(run(command, { scenario: "lookup" }).ops, [...acquire, "info", "start", "poll", ...cleanup]);
+  assert.deepEqual(run(command, { scenario: "vm-id" }).ops, [...acquire, "info", "start", "poll", ...cleanup]);
   assert.deepEqual(run(command, { scenario: "lookup-foreign", status: 2 }).ops, [...acquire, "info"]);
   assert.deepEqual(run(command, { scenario: "upload-error", status: 69 }).ops, [...acquire, "start", "start", "start", ...cleanup]);
   const lost = run(command, { scenario: "disconnect", status: 69, vars: { SPRITE_LOST_MINUTES: "0" } });
@@ -395,11 +454,11 @@ function check(root) {
 
   const kept = run(["--keep", "--quiet", ...command], { job: 12, status: 12 });
   assert.deepEqual(kept.ops, [...acquire, "start", "poll"]);
-  assert.ok(kept.err.includes(kept.calls[2].argv[9]));
+  assert.ok(kept.err.includes(kept.calls[3].argv[9]));
   assert.deepEqual(run(["--reap"], { dir: kept.dir }).ops, []);
   const orphan = run(["--quiet", ...command], { scenario: "destroy-error", job: 12, status: 12 });
   assert.deepEqual(orphan.ops, normal);
-  const name = orphan.calls[2].argv[9];
+  const name = orphan.calls[3].argv[9];
   assert.ok(orphan.err.includes(name));
   assert.deepEqual(run(["--reap"], { dir: orphan.dir, vars: { SPRITE_ORG: "other" } }).ops, []);
   assert.deepEqual(run(["--reap"], { dir: orphan.dir, scenario: "replaced", status: 1 }).ops, ["info"]);
@@ -426,7 +485,7 @@ function check(root) {
   assert.deepEqual(backoff.ops.slice(-2), cleanup);
   const capacity = run(command, { scenario: "capacity" });
   assert.deepEqual(capacity.ops, [...acquire, "start", "start", "poll", ...cleanup]);
-  assert.ok(capacity.calls[4].time >= capacity.calls[3].time + 11);
+  assert.ok(capacity.calls[5].time >= capacity.calls[4].time + 11);
   console.log("ok - 429 timeout, Retry-After, flyctl retry hints, pacing and exec capacity retries");
 
   const ci = run(["--only", "typecheck", "--shards", "1"], {
@@ -442,7 +501,7 @@ function check(root) {
   assert.deepEqual(interrupted.ops, [...acquire, "start", "poll", "stop", "poll", ...cleanup]);
   const inspect = run([...selected, "--dirty", "--keep"], { script: "sprite-ci", job: 7, status: 1 });
   assert.deepEqual(inspect.ops, [...acquire, "start", "poll"]);
-  const working = payload(inspect.calls[3].stdin);
+  const working = payload(inspect.calls[4].stdin);
   assert.equal(read(join(tree(working.subarray(working.indexOf(10) + 1)), "untracked")), "working tree");
   const shards = ["--only", "v2-test-1", "--shards", "1"];
   const broken = run(shards, { script: "sprite-ci", scenario: "pull-error", status: 1 });
