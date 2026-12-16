@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -544,6 +544,11 @@ test("E2E Worker -> AgentDO/TenantDO outbox -> Basin SQL stand-in -> GET /v2/iss
     const iceCalls = standin.getCalls();
     assert.ok(iceCalls.some((c) => c.call_kind === "model" && c.ok === true && c.user_id === "usr_canonical_alice"));
     assert.ok(iceCalls.some((c) => c.call_kind === "tool" && c.tool_name === "history_read" && c.ok === false && c.actor === "enduser-alice" && c.user_id === "usr_canonical_alice"));
+    const sample = await api("POST", "/v2/analytics/sql", { sql: "SELECT * FROM calls LIMIT 1" });
+    assert.equal(sample.status, 200);
+    assert.equal(sample.json.rows.length, 1);
+    assert.ok(iceCalls.some(c => c.record_id === sample.json.rows[0].record_id));
+    assert.equal((await api("GET", "/v2/issues")).status, 200);
 
     // Retries of the observability outbox must neither consume nor duplicate the run's own receipts.
     for (const { json: run } of [recoveredRun, failedRun]) {
@@ -668,5 +673,21 @@ test("E2E Worker -> AgentDO/TenantDO outbox -> Basin SQL stand-in -> GET /v2/iss
     await new Promise<void>((resolve) => ingestServer.close(() => resolve()));
     await standin.close();
     rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("structured streams cover every record field and use Basin scalar types", () => {
+  const records = {
+    calls: buildCallRecord({ call_kind: "model" }),
+    errors: buildErrorRecord({ source: "run", source_id: "r1" }),
+  };
+  for (const [stream, record] of Object.entries(records)) {
+    const { fields } = JSON.parse(readFileSync(new URL(`../config/analytics-${stream}-schema.json`, import.meta.url), "utf8"));
+    const expected = Object.entries(record).map(([name, value]) => ({
+      name, type: typeof value === "boolean" ? "bool" : typeof value === "number"
+        ? ["schema_version", "attempt"].includes(name) ? "int32" : "float64"
+        : ["ts", "started_at", "ended_at"].includes(name) ? "timestamp" : "string",
+    }));
+    assert.deepEqual(fields.map(({ name, type }: { name: string; type: string }) => ({ name, type })), expected);
   }
 });

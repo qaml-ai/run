@@ -31,6 +31,15 @@ it("both split Workers must bind the API Worker's ANALYTICS_PIPELINE stream", ()
   }
 });
 
+it("AgentDO and TenantDO must agree on each per-call stream", () => {
+  for (const binding of ["ANALYTICS_CALLS_PIPELINE", "ANALYTICS_ERRORS_PIPELINE"]) {
+    const pipelines = tenant.pipelines.filter((p: { binding: string }) => p.binding !== binding);
+    assert.ok(checkTenantPair(main, { ...tenant, pipelines }).some(e => e.includes(`${binding} stream is undefined`)));
+    pipelines.push({ binding, stream: "other" });
+    assert.ok(checkTenantPair(main, { ...tenant, pipelines }).some(e => e.includes(`${binding} stream is other`)));
+  }
+});
+
 describe("DO script split configs (camelfs)", () => {
   it("the committed pair is the transfer's end state and consistent", () => {
     assert.deepEqual(checkEndState(main, camelfs, "camelfs"), []);

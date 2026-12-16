@@ -10,7 +10,9 @@ type OptionalTable = "admission_events" | "outcomes" | "events";
 
 function fields(stream: string): Field[] {
   const url = new URL(`../../config/analytics-${stream}-schema.json`, import.meta.url);
-  return JSON.parse(readFileSync(url, "utf8")).fields;
+  // Pipelines calls the scalar "bool". The SQL result schema calls it "boolean".
+  return JSON.parse(readFileSync(url, "utf8")).fields.map((field: Field) =>
+    field.type === "bool" ? { ...field, type: "boolean" } : field);
 }
 
 function quote(name: string) {

@@ -316,9 +316,9 @@ function classOwner(main: Record<string, unknown>, cls: string): string {
   return entry?.state === "transferred" && entry.transferred_to ? entry.transferred_to : String(main.name);
 }
 
-function pipelineStream(c: Record<string, unknown>) {
+function pipelineStream(c: Record<string, unknown>, name = "ANALYTICS_PIPELINE") {
   const binding = ((c.pipelines ?? []) as Array<{ binding?: string; stream?: string; pipeline?: string }>)
-    .find((b) => b.binding === "ANALYTICS_PIPELINE");
+    .find((b) => b.binding === name);
   return binding?.stream ?? binding?.pipeline;
 }
 
@@ -405,7 +405,10 @@ export function checkTenantPair(main: Record<string, unknown>, tenant: Record<st
   const dataset = (c: Record<string, unknown>) =>
     ((c.analytics_engine_datasets ?? []) as Array<{ binding?: string; dataset?: string }>).find((b) => b.binding === "ANALYTICS")?.dataset;
   if (dataset(main) !== dataset(tenant)) errors.push(`${name}: ANALYTICS is ${dataset(tenant)}, ${mainName} has ${dataset(main)}`);
-  if (pipelineStream(main) !== pipelineStream(tenant)) errors.push(`${name}: ANALYTICS_PIPELINE stream is ${pipelineStream(tenant)}, ${mainName} has ${pipelineStream(main)}`);
+  for (const binding of ["ANALYTICS_PIPELINE", "ANALYTICS_CALLS_PIPELINE", "ANALYTICS_ERRORS_PIPELINE"]) {
+    const expected = pipelineStream(main, binding), actual = pipelineStream(tenant, binding);
+    if (expected !== actual) errors.push(`${name}: ${binding} stream is ${actual}, ${mainName} has ${expected}`);
+  }
   const queueOf = (c: Record<string, unknown>) =>
     ((c.queues as { producers?: Array<{ binding?: string; queue?: string }> } | undefined)?.producers ?? []).find((q) => q.binding === "EVENTS_QUEUE")?.queue;
   if (queueOf(main) !== queueOf(tenant)) errors.push(`${name}: EVENTS_QUEUE is ${queueOf(tenant)}, ${mainName} has ${queueOf(main)}`);

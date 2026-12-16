@@ -274,9 +274,10 @@ describe("example configs (wrangler.example.jsonc) match production", () => {
           .filter(([, e]) => e.type === "durable-object" && (e.state ?? "created") === "created" && e.storage === "sqlite").map(([c]) => c).sort();
         assert.deepEqual(migrated, live, `${example}: its migrated classes differ from ${production}'s Durable Object classes`);
       }
-      // The example omits the optional stream (docs/operations/deploy-your-own-cloudflare.md#bindings).
-      const prodBindings = declaredNames(prod, production).bindings.filter((n) => n !== "ANALYTICS_PIPELINE");
-      assert.deepEqual(declaredNames(ex, example).bindings.sort(), prodBindings.sort(), `${example}: bindings differ`);
+      // Production adds three optional Iceberg streams to the example's bindings.
+      const streams = split ? ["ANALYTICS_PIPELINE", "ANALYTICS_CALLS_PIPELINE", "ANALYTICS_ERRORS_PIPELINE"] : [];
+      const expectedBindings = [...declaredNames(ex, example).bindings, ...streams];
+      assert.deepEqual(declaredNames(prod, production).bindings.sort(), expectedBindings.sort(), `${example}: bindings differ`);
       const dos = (c: Record<string, unknown>) => (c.durable_objects as { bindings?: unknown[]; code_update_strategy?: unknown } | undefined);
       assert.deepEqual(dos(ex)?.bindings, dos(prod)?.bindings, `${example}: durable_objects.bindings differ`);
       assert.deepEqual(dos(ex)?.code_update_strategy, dos(prod)?.code_update_strategy, `${example}: code_update_strategy differs`);

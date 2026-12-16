@@ -76,11 +76,19 @@
       "dataset": "camelrun_runs_prod"
     }
   ],
-  // Long-term analytics (v2/docs/ANALYTICS_LONG_TERM.md): Basin Pipelines stream camelrun_runs_stream -> R2 Iceberg camelrun.runs.
+  // Keep the three Iceberg streams in sync with the tenant Worker (v2/docs/ANALYTICS_LONG_TERM.md).
   "pipelines": [
     {
       "binding": "ANALYTICS_PIPELINE",
       "stream": "af3fbaba4cea4d459797008016d53890"
+    },
+    {
+      "binding": "ANALYTICS_CALLS_PIPELINE",
+      "stream": "fd25501d537f4d0380222ddf81f5720e"
+    },
+    {
+      "binding": "ANALYTICS_ERRORS_PIPELINE",
+      "stream": "4b44d48c6ee140be852f924f87064ea0"
     }
   ],
   // The ops rollup (src/ops-rollup.ts, v2/docs/OPS_ROLLUP.md): cross-tenant ops reports read this D1, filled by the

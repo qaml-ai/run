@@ -117,6 +117,13 @@ Two companion Basin Pipelines streams capture exact per-call execution and norma
   (`layer:category` or `layer:category:tool_name`), distinguishing recovered call errors (`recovered: true`) on
   completed runs from failed runs (`recovered: false`).
 
+The production API and tenant configs bind `camelrun_calls_stream` (`fd25501d537f4d0380222ddf81f5720e`) and
+`camelrun_errors_stream` (`4b44d48c6ee140be852f924f87064ea0`). Both accept Worker writes only. Each needs its own
+pipeline and sink in the runs catalog before deployment. See `docs/operations/deploy-your-own-cloudflare.md`.
+
+Each stream uses a dedicated sink with Parquet, zstd compression and a 300-second roll interval.
+A successful send can precede visibility in Iceberg by a full roll interval.
+
 Failed pipeline sends (including `ANALYTICS_PIPELINE` run points) fall back to `TenantDO` SQLite outbox
 (`obs_pipeline_outbox`, `obs_delivery_stats`, alarm retries with exponential backoff and `(stream, record_id)`
 dedupe), while `GET /v2/issues` and MCP `query_issues` query `camelrun.errors` through Basin SQL.
