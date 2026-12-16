@@ -107,8 +107,8 @@ export function SectionTabs({ group, active, label }: { group: keyof typeof TABS
 }
 
 /**
- * The top of Integrations, shared by its two tabs: one title (with its InfoTip and sentence), then the Channels ·
- * Webhooks link tabs. Each tab's page starts under them with its own line and action (`TabIntro`), never a second
+ * The top of Integrations, shared by its tabs: one title (with its InfoTip and sentence), then the
+ * link tabs. Each tab's page starts under them with its own line and action (`TabIntro`), never a second
  * title.
  */
 export function IntegrationsHeader({ active }: { active: string }) {
@@ -116,7 +116,7 @@ export function IntegrationsHeader({ active }: { active: string }) {
     <>
       <PageHeader
         title="Integrations"
-        info="Channels bring messages in and start runs. Webhooks send events out to your server."
+        info="Channels bring messages in and start runs. Webhooks send events out to your server. Credentials let agents sign in to other services."
         docs="channels"
         docsLabel="Channels docs"
         description="Connect your agents to Telegram, Slack, email, your own code and your servers."

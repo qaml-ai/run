@@ -9,17 +9,20 @@ Reference: [`v2/docs/API_V2.md`](../../v2/docs/API_V2.md) ("Proxied credentials"
 
 ## Store a credential
 
+In the console, open **Integrations → Credentials** and select **camelRun credentials**. You can also
+use the API or the [Hosted MCP credential tools](mcp-server.md#credentials-and-vaults).
+
 ```sh
 curl -X PUT https://run.camelai.com/v2/credentials/stripe \
   -H "Authorization: Bearer $CAMELRUN_API_KEY" -H 'Content-Type: application/json' \
   -d '{ "value": "sk_live_…", "envName": "STRIPE_API_KEY", "allowedHosts": ["api.stripe.com"] }'
 ```
 
-- **Write-only.** No read returns the value, a sealed form of it or a placeholder.
-- **Who can manage credentials.** Only tenant API keys can. OAuth tokens (connected apps, Hosted MCP) and
-  agent-scoped tokens (the ones handed to browsers) are refused. A team admin's key holds the credential scopes; a
-  team member's session key does not. A scoped key needs `credential:write` (and `credential:read` to list).
-  Attaching a credential to an agent or definition needs one of them as well.
+- **Write-only.** Create and rotate accept `value`. Responses contain metadata only. Keep secrets out of the
+  name, description, metadata and chat. If your client records tool arguments, enter the value in the console.
+- **Access.** `credential:read` reads metadata and audit events. `credential:write` also allows creation,
+  rotation and deletion. A team admin can grant these scopes to a connected app by checking the credential
+  box on the OAuth consent page. Reconnect to add a scope. Team members and agent tokens cannot manage credentials.
 - **`allowedHosts`** is required: there are no unrestricted credentials.
   - `*.example.com` covers subdomains, not the apex.
   - Wildcards over a public or platform suffix are refused: `*.com`, `*.co.uk`, `*.workers.dev`, `*.github.io`,
@@ -29,33 +32,38 @@ curl -X PUT https://run.camelai.com/v2/credentials/stripe \
   - Add `"query"` only for APIs that insist on `?api_key=`. The query string ends up in upstream access logs.
   - Add `"body"` for form or JSON bodies.
   - Add `"basic"` for `Authorization: Basic`.
-- **Rotate** with `PUT` and a new `value`. Change hosts or `inject` with a `PUT` without `value`. Both take effect on
-  running sandboxes at their next request, with no restart.
+- **Rotate** with `PUT` and a new `value`. An OAuth app must also supply a replacement value when changing
+  `allowedHosts` or `inject`. A tenant API key can change the policy alone. Changes apply on the next request.
 - **Delete** with `DELETE`. On an allowed host, the next request that carries the placeholder fails with a 502 naming
   the variable (never silently sent without it). A later `PUT` of the same key is a new credential: agents still bound
   to the old one keep failing until you upsert them again.
 
 ## Attach it
 
-On a definition (every agent made from it), or on an agent:
+Select a saved key in agent settings or in a definition. The API accepts the same `credentials` list on
+`PUT /v2/definitions/:slug` and `PUT /v2/agents/:key`. A key alone uses the credential's default variable.
 
 ```json
 PUT /v2/agents/billing-bot
 {
   "network": { "allowedHosts": ["api.stripe.com"] },
   "credentials": [
-    { "credential": "stripe" },
+    "stripe",
     { "credential": "stripe-test", "env": "STRIPE_TEST_KEY" }
   ]
 }
 ```
 
+- **Detach.** Send the list of keys to keep, or `"credentials": []` to clear the direct attachments.
+  A definition upsert replaces the definition, so include its other settings too.
 - **Merging.** An agent's list is merged over its definition's by variable name. `{ "env": "STRIPE_API_KEY",
   "credential": null }` removes an inherited one.
 - **Upsert checks.** Attachments are resolved when the agent is upserted:
   - an unknown key is `404 credential_not_found`;
   - under an allowlist `network`, a credential none of whose hosts is reachable is `400 credential_hosts_unreachable`.
 - **Changing attachments** replaces the agent's VM. The workspace is kept; running processes are not.
+- **Remote MCP.** Use the same key in `mcpServers[].auth` to send a [bearer token](tools.md#bearer-credentials)
+  from camelRun during discovery and tool calls. Remove that reference when detaching the key.
 - **Delegation:**
   - an inline child inherits its parent's credentials;
   - a definition child gets its definition's;
@@ -125,8 +133,9 @@ as `<disallowed>`).
 
 ## Facades and later work
 
-- **Facades.** Claude Managed Agents and OpenAI Agents `environment_variable` vault credentials run on the same core
-  and gateway. Their vaults and session rules are unchanged.
+- **Facades.** Claude Managed Agents and OpenAI Agents `environment_variable` vault credentials use the same
+  gateway. Manage their separate vaults in **Integrations → Credentials** or through the Hosted MCP credential
+  tools. The vendor REST endpoints still require API keys.
 - **Later:**
   - run-scoped credentials and `attachedTo` (both wait for live bindings, which avoid a VM restart per run);
   - the Terraform resource (`camelrun_credential`, in the provider repository).

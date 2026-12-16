@@ -89,6 +89,17 @@ async function parseExtractedCredentials(
   throw new ApiError(401, "unauthorized", "Unrecognized token format");
 }
 
+// OAuth is verified here before the TenantDO fast path. A connected app never receives the agent token.
+export async function agentPutCredentials(env: Env, req: Request) {
+  if (extractRawToken(req)?.token.startsWith(OAUTH_ACCESS_PREFIX)) {
+    const auth = await authenticateRequest(env, req);
+    assertTenantScope(auth, "agents");
+    assertTenantScope(auth, "credential:write");
+    return { kind: "oauth" as const, tenantId: auth.tenantId, grantId: auth.keyId };
+  }
+  return parseRequestCredentials(env, req, { allowAdmin: true });
+}
+
 export async function parseRequestCredentials(
   env: Env,
   req: Request,

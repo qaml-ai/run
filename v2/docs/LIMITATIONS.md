@@ -5,6 +5,7 @@ ledger remains in `docs/design/camel-fs-v0-limitations.md`.
 
 | ID | Recorded | Limitation | Fix |
 | --- | --- | --- | --- |
+| V2-L83 | 2026-12-16 | Hosted MCP OAuth could neither manage credentials and vaults nor attach credentials. Remote MCP bearer headers required a copy of the secret. | Offer opt-in credential scopes and write-only inputs. Resolve bearer auth from the attached credential at request time. |
 | V2-L80 | 2026-12-16 | Direct abort and supersede could leave calls pending until another run finished. An interrupted model stream could record usage without a call. | Capture interrupted usage and finalize and drain observations on the winning terminal transition. |
 | V2-L79 | 2026-12-16 | A TenantDO on an older deployment can skip calls and errors for 24 hours. AgentDO counted each skip as a failed send and deleted the records after 68 minutes. | Retry a skipped stream every ten minutes for up to seven days without spending a send attempt or rewriting each record. |
 | V2-L74 | 2026-12-16 | With only the runs stream bound, AgentDO wrote six SQLite rows per successful model call to stage and discard a record TenantDO could not send. | Check each binding before capture and retry streams skipped by a deferred TenantDO. |

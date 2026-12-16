@@ -484,14 +484,25 @@ describe("who may manage and attach credentials (lib/scopes.ts)", () => {
     assert.equal(scopeGrants(["credential:*"], "credential:write"), true);
   });
 
-  it("refuses OAuth tokens and agent tokens on the credential routes", () => {
+  it("every credential route refuses unscoped OAuth and agent tokens, and gates reads separately", () => {
     const oauth = { kind: "oauth" as const, tenantId: "ten_1", keyId: "grant_1", scopes: ["*"] };
     assert.throws(() => assertTenantScope(oauth, ["credential:read", "credential:write"], { disallowOAuth: true }), /OAuth tokens cannot/);
     assert.throws(() => assertTenantScope({ kind: "agent", tenantId: "ten_1", agentId: "agt_1", scopes: [] } as never, "credential:read"), /Agent-scoped/);
     const routes = readFileSync(new URL("../worker/src/credential-routes.ts", import.meta.url), "utf8");
     const registrations = routes.match(/app\.(get|put|delete|post)\(/g) ?? [];
     assert.ok(registrations.length >= 5);
-    assert.equal((routes.match(/disallowOAuth: true/g) ?? []).length, registrations.length, "every credential route refuses OAuth");
+    const guarded = [...routes.matchAll(/app\.(get|put|delete|post)\("[^"]+", tenantRoute\((READ|WRITE),/g)];
+    assert.equal(guarded.length, registrations.length, "every credential route checks its explicit scope");
+    for (const [, method, guard] of guarded) {
+      assert.equal(guard, method === "get" ? "READ" : "WRITE");
+      const required = guard === "READ" ? ["credential:read", "credential:write"] : "credential:write";
+      assert.throws(() => assertTenantScope({ ...oauth, scopes: ["agents", "mcp"] }, required), /Missing required scope/);
+      assert.throws(() => assertTenantScope({ ...oauth, kind: "agent" }, required), /Agent-scoped/);
+      assertTenantScope({ ...oauth, scopes: ["credential:write"] }, required);
+      const read = () => assertTenantScope({ ...oauth, scopes: ["credential:read"] }, required);
+      if (method === "get") read();
+      else assert.throws(read, /Missing required scope/);
+    }
   });
 });
 

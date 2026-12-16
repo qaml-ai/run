@@ -12,6 +12,8 @@ export const SENSITIVE_MCP_REDACTED = "[REDACTED]";
 
 export const SENSITIVE_MCP_TOOLS: ReadonlySet<string> = /* @__PURE__ */ new Set([
   "admin_keys_write",
+  "credentials_read",
+  "credentials_write",
   "admin_credentials_read",
   "admin_credentials_write",
   "admin_providers_write",

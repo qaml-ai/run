@@ -2,7 +2,7 @@
  * Held-back admin Hosted MCP tools (`admin_*`): API-key only (`disallowOAuth: true`, excluded
  * for OAuth sessions), requiring `admin` / `*` + strictest REST scope per action and explicit
  * `confirm: true` on all mutations and plaintext secret reads. Thin adapters over shared REST
- * core modules; compat modules load lazily on demand to keep worker startup size low.
+ * core modules. The separate credentials_read/write tools share only the metadata-safe actions; compat modules load lazily on demand to keep worker startup size low.
  */
 import * as z from "zod";
 import { pickDefined } from "./lib/pick-defined.ts";
@@ -23,7 +23,7 @@ import {
 } from "./credentials/native.ts";
 import { lazy } from "./lib/lazy.ts";
 import { apiError } from "./lib/reliable.ts";
-import { CREDENTIAL_SCOPES } from "./lib/scopes.ts";
+import { CREDENTIAL_SCOPES, hasScope } from "./lib/scopes.ts";
 import {
   deleteKeyScope,
   deleteProvider,
@@ -70,7 +70,7 @@ export type AdminRegisterFn = <S extends z.ZodRawShape>(
   handler: (args: z.infer<z.ZodObject<S>>) => Promise<unknown>,
   options: {
     scope: string | readonly string[];
-    disallowOAuth: true;
+    disallowOAuth: boolean;
     skipCap: true;
     sensitive?: boolean;
   },
@@ -250,7 +250,77 @@ const adminToolSchemas = lazy(() => {
     cursor: z.string().min(1).optional(),
   };
 
+  const credentialsRead = z.object({
+    action: z.enum([
+      "list_credentials",
+      "get_credential",
+      "list_credential_audit",
+      "list_cma_vaults",
+      "get_cma_vault",
+      "list_cma_vault_credentials",
+      "get_cma_vault_credential",
+      "list_openai_vaults",
+      "get_openai_vault",
+      "list_openai_vault_credentials",
+      "get_openai_vault_credential",
+    ]),
+    confirm: z.boolean().optional(),
+    key: z.string().min(1).optional(),
+    vaultId: z.string().min(1).optional(),
+    credentialId: z.string().min(1).optional(),
+    includeArchived: z.boolean().optional(),
+    order: z.enum(["asc", "desc"]).optional(),
+    ...paginationFields,
+  });
+  const credentialsWrite = z.object({
+    action: z.enum([
+      "put_credential",
+      "delete_credential",
+      "create_cma_vault",
+      "update_cma_vault",
+      "delete_cma_vault",
+      "archive_cma_vault",
+      "create_cma_vault_credential",
+      "update_cma_vault_credential",
+      "delete_cma_vault_credential",
+      "archive_cma_vault_credential",
+      "create_openai_vault",
+      "update_openai_vault",
+      "delete_openai_vault",
+      "create_openai_vault_credential",
+      "update_openai_vault_credential",
+      "delete_openai_vault_credential",
+      "validate_cma_vault_credential",
+    ]),
+    confirm: z.boolean().optional(),
+    key: z.string().min(1).optional(),
+    createOnly: z.boolean().optional(),
+    value: z.string().optional(),
+    envName: z.string().optional(),
+    allowedHosts: z.array(z.string()).optional(),
+    inject: z.array(z.enum(["header", "query", "body", "basic"])).optional(),
+    description: z.string().nullable().optional(),
+    metadata: z.record(z.string(), z.unknown()).nullable().optional(),
+    vaultId: z.string().min(1).optional(),
+    credentialId: z.string().min(1).optional(),
+    name: z.string().nullable().optional(),
+    display_name: z.string().nullable().optional(),
+    auth: z.record(z.string(), z.unknown()).optional(),
+  });
+
   return {
+    credentialsRead,
+    credentialsWrite,
+    adminCredentialsRead: credentialsRead.extend({
+      action: z.enum([...credentialsRead.shape.action.options, "read_notify_secret"] as const),
+    }),
+    adminCredentialsWrite: credentialsWrite.extend({
+      action: z.enum([...credentialsWrite.shape.action.options, "rotate_notify_secret", "regenerate_cma_webhook_secret", "rotate_cma_session_github_token"] as const),
+      webhookId: z.string().min(1).optional(),
+      sessionId: z.string().min(1).optional(),
+      resourceId: z.string().min(1).optional(),
+      authorizationToken: z.string().optional(),
+    }),
     otelRead: z.strictObject(otelScope),
     otelWrite: z.strictObject(otelWrite),
     otelSet: z.strictObject({
@@ -284,70 +354,6 @@ const adminToolSchemas = lazy(() => {
       label: z.string().optional(),
       ttlSeconds: z.number().int().positive().optional(),
       accessKeyId: z.string().min(1).optional(),
-    }),
-    adminCredentialsRead: z.object({
-      action: z.enum([
-        "list_credentials",
-        "get_credential",
-        "list_credential_audit",
-        "read_notify_secret",
-        "list_cma_vaults",
-        "get_cma_vault",
-        "list_cma_vault_credentials",
-        "get_cma_vault_credential",
-        "list_openai_vaults",
-        "get_openai_vault",
-        "list_openai_vault_credentials",
-        "get_openai_vault_credential",
-      ]),
-      confirm: z.boolean().optional(),
-      key: z.string().min(1).optional(),
-      vaultId: z.string().min(1).optional(),
-      credentialId: z.string().min(1).optional(),
-      includeArchived: z.boolean().optional(),
-      order: z.enum(["asc", "desc"]).optional(),
-      ...paginationFields,
-    }),
-    adminCredentialsWrite: z.object({
-      action: z.enum([
-        "put_credential",
-        "delete_credential",
-        "rotate_notify_secret",
-        "create_cma_vault",
-        "update_cma_vault",
-        "delete_cma_vault",
-        "archive_cma_vault",
-        "create_cma_vault_credential",
-        "update_cma_vault_credential",
-        "delete_cma_vault_credential",
-        "archive_cma_vault_credential",
-        "create_openai_vault",
-        "update_openai_vault",
-        "delete_openai_vault",
-        "create_openai_vault_credential",
-        "update_openai_vault_credential",
-        "delete_openai_vault_credential",
-        "regenerate_cma_webhook_secret",
-        "rotate_cma_session_github_token",
-      ]),
-      confirm: z.boolean().optional(),
-      key: z.string().min(1).optional(),
-      createOnly: z.boolean().optional(),
-      value: z.string().optional(),
-      envName: z.string().optional(),
-      allowedHosts: z.array(z.string()).optional(),
-      inject: z.array(z.enum(["header", "query", "body", "basic"])).optional(),
-      description: z.string().nullable().optional(),
-      metadata: z.record(z.string(), z.unknown()).nullable().optional(),
-      vaultId: z.string().min(1).optional(),
-      credentialId: z.string().min(1).optional(),
-      name: z.string().nullable().optional(),
-      display_name: z.string().nullable().optional(),
-      auth: z.record(z.string(), z.unknown()).optional(),
-      webhookId: z.string().min(1).optional(),
-      sessionId: z.string().min(1).optional(),
-      resourceId: z.string().min(1).optional(),
-      authorizationToken: z.string().optional(),
     }),
     adminProvidersRead: z.object({
       action: z.enum(["list_providers", "list_key_scope_providers", "get_context"]),
@@ -433,7 +439,7 @@ export function registerAdminTools(m: AdminMcpContext): void {
     inputSchema: z.ZodObject<S>,
     annotations: AdminToolAnn,
     fn: (args: z.infer<z.ZodObject<S>>) => Promise<unknown>,
-    opts: { scope: string | readonly string[]; sensitive?: boolean },
+    opts: { scope: string | readonly string[]; sensitive?: boolean; credential?: boolean },
   ) => {
     m.register(
       name,
@@ -448,7 +454,7 @@ export function registerAdminTools(m: AdminMcpContext): void {
           throw normalizeAdminError(err);
         }
       },
-      { scope: opts.scope, disallowOAuth: true, skipCap: true, sensitive: opts.sensitive },
+      { scope: opts.scope, disallowOAuth: !opts.credential, skipCap: true, sensitive: opts.sensitive },
     );
   };
 
@@ -471,6 +477,232 @@ export function registerAdminTools(m: AdminMcpContext): void {
       internal: (req: Request) => dispatch(req),
     };
   };
+
+  const readCredentials = async (args: z.infer<typeof schemas.adminCredentialsRead>, admin = false) => {
+    const authorize = (scope?: string) => {
+      if (admin || (scope && auth.kind !== "oauth")) requireAdminScope(auth, scope ?? CREDENTIAL_SCOPES);
+      else assertTenantScope(auth, CREDENTIAL_SCOPES);
+    };
+    const nctx = nativeCtx(env, auth, tenantStub);
+    const limit = Math.min(100, Math.max(1, Math.floor(args.limit ?? 50)));
+    switch (args.action) {
+      case "list_credentials": {
+        authorize();
+        const page = await listCredentials(nctx, { limit, after: args.cursor });
+        return pickDefined({
+          credentials: page.credentials.map(renderCredential),
+          nextCursor: page.next ?? undefined,
+        });
+      }
+      case "get_credential": {
+        authorize();
+        const key = parseCredentialKey(requireField(args.key, "key"));
+        return renderCredential(await getCredential(nctx, key));
+      }
+      case "list_credential_audit": {
+        authorize();
+        const key = parseCredentialKey(requireField(args.key, "key"));
+        const page = await listAudit(nctx, key, { limit, after: args.cursor });
+        return pickDefined({ events: page.events, nextCursor: page.next ?? undefined });
+      }
+      case "read_notify_secret": {
+        requireAdminScope(auth);
+        assertConfirmed(args.confirm, "read_notify_secret");
+        return tenantStub.revealTaskNotifySecret();
+      }
+      case "list_cma_vaults":
+      case "get_cma_vault":
+      case "list_cma_vault_credentials":
+      case "get_cma_vault_credential": {
+        authorize("anthropic:read");
+        const { cmaVaultListQuery, cmaVaultOps } = await import("./compat/anthropic/vaults.ts");
+        const cmaCtx = cmaVaultCtx();
+        if (args.action === "list_cma_vaults") {
+          return cmaVaultOps.listVaults(cmaCtx, cmaVaultListQuery({ limit, cursor: args.cursor, includeArchived: args.includeArchived }));
+        }
+        const vid = requireField(args.vaultId, "vaultId");
+        if (args.action === "get_cma_vault") return cmaVaultOps.getVault(cmaCtx, vid);
+        if (args.action === "list_cma_vault_credentials") {
+          return cmaVaultOps.listCredentials(
+            cmaCtx,
+            vid,
+            cmaVaultListQuery({ limit, cursor: args.cursor, includeArchived: args.includeArchived }),
+          );
+        }
+        return cmaVaultOps.getCredential(cmaCtx, vid, requireField(args.credentialId, "credentialId"));
+      }
+      case "list_openai_vaults":
+      case "get_openai_vault":
+      case "list_openai_vault_credentials":
+      case "get_openai_vault_credential": {
+        authorize("*");
+        const oaiCtx = oaiVaultCtx();
+        const { oaiVaultListQuery, oaiVaultOps } = await import("./compat/openai/vaults.ts");
+        if (args.action === "list_openai_vaults") {
+          return oaiVaultOps.listVaults(oaiCtx, oaiVaultListQuery({ limit, after: args.cursor, order: args.order }));
+        }
+        const vid = requireField(args.vaultId, "vaultId");
+        if (args.action === "get_openai_vault") return oaiVaultOps.getVault(oaiCtx, vid);
+        if (args.action === "list_openai_vault_credentials") {
+          return oaiVaultOps.listCredentials(oaiCtx, vid, oaiVaultListQuery({ limit, after: args.cursor, order: args.order }));
+        }
+        return oaiVaultOps.getCredential(oaiCtx, vid, requireField(args.credentialId, "credentialId"));
+      }
+    }
+  };
+
+  const writeCredentials = async (args: z.infer<typeof schemas.adminCredentialsWrite>, admin = false) => {
+    const authorize = (scope?: string) => {
+      if (admin || (scope && auth.kind !== "oauth")) requireAdminScope(auth, scope ?? "credential:write");
+      else assertTenantScope(auth, "credential:write");
+    };
+    assertConfirmed(args.confirm, args.action);
+    const nctx = nativeCtx(env, auth, tenantStub);
+    switch (args.action) {
+      case "put_credential": {
+        authorize();
+        const key = parseCredentialKey(requireField(args.key, "key"));
+        const input = parseCredentialPut(
+          pickDefined({
+            value: args.value,
+            envName: args.envName,
+            allowedHosts: args.allowedHosts,
+            inject: args.inject,
+            description: args.description,
+            metadata: args.metadata,
+          }),
+        );
+        const { record } = await putCredential(nctx, key, input, actorOf(auth), {
+          createOnly: args.createOnly === true, oauth: auth.kind === "oauth",
+        });
+        return renderCredential(record);
+      }
+      case "delete_credential": {
+        authorize();
+        const key = parseCredentialKey(requireField(args.key, "key"));
+        await deleteCredential(nctx, key, actorOf(auth));
+        return { deleted: true, key };
+      }
+      case "rotate_notify_secret": {
+        requireAdminScope(auth);
+        return tenantStub.rotateTaskNotifySecret();
+      }
+      case "create_cma_vault":
+      case "update_cma_vault":
+      case "delete_cma_vault":
+      case "archive_cma_vault":
+      case "create_cma_vault_credential":
+      case "update_cma_vault_credential":
+      case "delete_cma_vault_credential":
+      case "validate_cma_vault_credential":
+      case "archive_cma_vault_credential": {
+        authorize("anthropic:write");
+        const { archiveCmaCredential, archiveCmaVault, validateCmaCredential, cmaVaultOps } = await import("./compat/anthropic/vaults.ts");
+        const cmaCtx = cmaVaultCtx();
+        const body = pickDefined({
+          display_name: args.display_name ?? args.name,
+          metadata: args.metadata,
+          auth: args.auth,
+        });
+        if (args.action === "create_cma_vault") return cmaVaultOps.createVault(cmaCtx, body);
+        const vid = requireField(args.vaultId, "vaultId");
+        if (args.action === "update_cma_vault") return cmaVaultOps.updateVault(cmaCtx, vid, body);
+        if (args.action === "delete_cma_vault") return cmaVaultOps.deleteVault(cmaCtx, vid);
+        if (args.action === "archive_cma_vault") return archiveCmaVault(cmaCtx, vid);
+        if (args.action === "create_cma_vault_credential") return cmaVaultOps.createCredential(cmaCtx, vid, body);
+        const cid = requireField(args.credentialId, "credentialId");
+        if (args.action === "update_cma_vault_credential") {
+          const a = args.auth;
+          if (auth.kind === "oauth" && a?.type === "environment_variable" && (a.networking || a.injection_location) && !a.secret_value) {
+            throw apiError("invalid_request", "Changing vault network or injection policy over OAuth requires a replacement secret_value");
+          }
+          return cmaVaultOps.updateCredential(cmaCtx, vid, cid, body);
+        }
+        if (args.action === "delete_cma_vault_credential") return cmaVaultOps.deleteCredential(cmaCtx, vid, cid);
+        if (args.action === "validate_cma_vault_credential") {
+          const { status, validated_at } = await validateCmaCredential(cmaCtx, vid, cid);
+          return { status, validated_at };
+        }
+        return archiveCmaCredential(cmaCtx, vid, cid);
+      }
+      case "create_openai_vault":
+      case "update_openai_vault":
+      case "delete_openai_vault":
+      case "create_openai_vault_credential":
+      case "update_openai_vault_credential":
+      case "delete_openai_vault_credential": {
+        authorize("*");
+        const oaiCtx = oaiVaultCtx();
+        const { oaiVaultOps } = await import("./compat/openai/vaults.ts");
+        const body = pickDefined({
+          name: args.name ?? args.display_name,
+          metadata: args.metadata,
+          auth: args.auth,
+        });
+        if (args.action === "create_openai_vault") return oaiVaultOps.createVault(oaiCtx, body);
+        const vid = requireField(args.vaultId, "vaultId");
+        if (args.action === "update_openai_vault") return oaiVaultOps.updateVault(oaiCtx, vid, body);
+        if (args.action === "delete_openai_vault") return oaiVaultOps.deleteVault(oaiCtx, vid);
+        if (args.action === "create_openai_vault_credential") return oaiVaultOps.createCredential(oaiCtx, vid, body);
+        const cid = requireField(args.credentialId, "credentialId");
+        if (args.action === "update_openai_vault_credential") return oaiVaultOps.updateCredential(oaiCtx, vid, cid, body);
+        return oaiVaultOps.deleteCredential(oaiCtx, vid, cid);
+      }
+      case "regenerate_cma_webhook_secret": {
+        requireAdminScope(auth, "*");
+        const { regenerateCmaWebhookSecret } = await import("./compat/anthropic/webhook-routes.ts");
+        const wid = requireField(args.webhookId, "webhookId");
+        return regenerateCmaWebhookSecret(tenantStub, wid);
+      }
+      case "rotate_cma_session_github_token": {
+        requireAdminScope(auth, "anthropic:write");
+        const { dispatch, bearer, exec } = requireDispatch(m);
+        const { rotateCmaSessionGitHubToken } = await import("./compat/anthropic/routes.ts");
+        const sid = requireField(args.sessionId, "sessionId");
+        const rid = requireField(args.resourceId, "resourceId");
+        return rotateCmaSessionGitHubToken(
+          { env, exec, auth, bearer, origin: publicOrigin, internal: (req: Request) => dispatch(req) },
+          sid,
+          rid,
+          requireField(args.authorizationToken, "authorizationToken"),
+        );
+      }
+    }
+  };
+
+  // Explicit allowlists. Never expose the admin schemas (including notify secrets) to OAuth.
+  if (hasScope(auth, CREDENTIAL_SCOPES)) reg(
+    "credentials_read", "Read credential and vault metadata",
+    "List or get native credentials by key, audit events, and Anthropic or OpenAI vaults and credentials. Values are never returned.",
+    schemas.credentialsRead, READ_ANN, (args) => readCredentials(args),
+    { scope: CREDENTIAL_SCOPES, sensitive: true, credential: true },
+  );
+  if (hasScope(auth, "credential:write")) reg(
+    "credentials_write", "Manage credentials and vaults",
+    "Requires confirm: true. put_credential creates (key, value, envName, allowedHosts) or rotates (key, value). Use secure input, never paste secrets in chat. Vault credentials use vendor auth. Returns metadata only.",
+    schemas.credentialsWrite, WRITE_OPEN_ANN, (args) => writeCredentials(args),
+    { scope: "credential:write", sensitive: true, credential: true },
+  );
+  if (auth.kind === "oauth") return;
+
+  reg(
+    "admin_credentials_read",
+    "Read credentials and vaults",
+    "Read native credentials/audit, Anthropic/OpenAI vaults, or webhook notify secret (read_notify_secret requires confirm: true).",
+    schemas.adminCredentialsRead,
+    READ_ANN,
+    (args) => readCredentials(args, true),
+    { scope: "admin", sensitive: true },
+  );
+  reg(
+    "admin_credentials_write",
+    "Write credentials and vaults",
+    "Mutate native credentials, vaults/credentials, notify secret, CMA webhook secret, or session GitHub token (confirm: true).",
+    schemas.adminCredentialsWrite,
+    WRITE_ANN,
+    (args) => writeCredentials(args, true),
+    { scope: "admin", sensitive: true },
+  );
 
   const otel = (...args: Parameters<TenantStub["otelExport"]>) =>
     callTenantRpcOrPending("otelExport", () => tenantStub.otelExport(...args));
@@ -585,197 +817,6 @@ export function registerAdminTools(m: AdminMcpContext): void {
           requireAdminScope(auth);
           const { deleteAgentCoreAccessKey } = await import("./compat/agentcore/routes.ts");
           return deleteAgentCoreAccessKey(env, auth, requireField(args.accessKeyId ?? args.id, "accessKeyId"));
-        }
-      }
-    },
-    { scope: "admin", sensitive: true },
-  );
-
-  // 3. admin_credentials_read
-  reg(
-    "admin_credentials_read",
-    "Read credentials and vaults",
-    "Read native credentials/audit, Anthropic/OpenAI vaults, or webhook notify secret (read_notify_secret requires confirm: true).",
-    schemas.adminCredentialsRead,
-    READ_ANN,
-    async (args) => {
-      const nctx = nativeCtx(env, auth, tenantStub);
-      const limit = Math.min(100, Math.max(1, Math.floor(args.limit ?? 50)));
-      switch (args.action) {
-        case "list_credentials": {
-          requireAdminScope(auth, CREDENTIAL_SCOPES);
-          const page = await listCredentials(nctx, { limit, after: args.cursor });
-          return pickDefined({
-            credentials: page.credentials.map(renderCredential),
-            nextCursor: page.next ?? undefined,
-          });
-        }
-        case "get_credential": {
-          requireAdminScope(auth, CREDENTIAL_SCOPES);
-          const key = parseCredentialKey(requireField(args.key, "key"));
-          return renderCredential(await getCredential(nctx, key));
-        }
-        case "list_credential_audit": {
-          requireAdminScope(auth, CREDENTIAL_SCOPES);
-          const key = parseCredentialKey(requireField(args.key, "key"));
-          const page = await listAudit(nctx, key, { limit, after: args.cursor });
-          return pickDefined({ events: page.events, nextCursor: page.next ?? undefined });
-        }
-        case "read_notify_secret": {
-          requireAdminScope(auth);
-          assertConfirmed(args.confirm, "read_notify_secret");
-          return tenantStub.revealTaskNotifySecret();
-        }
-        case "list_cma_vaults":
-        case "get_cma_vault":
-        case "list_cma_vault_credentials":
-        case "get_cma_vault_credential": {
-          requireAdminScope(auth, "anthropic:read");
-          const { cmaVaultListQuery, cmaVaultOps } = await import("./compat/anthropic/vaults.ts");
-          const cmaCtx = cmaVaultCtx();
-          if (args.action === "list_cma_vaults") {
-            return cmaVaultOps.listVaults(cmaCtx, cmaVaultListQuery({ limit, cursor: args.cursor, includeArchived: args.includeArchived }));
-          }
-          const vid = requireField(args.vaultId, "vaultId");
-          if (args.action === "get_cma_vault") return cmaVaultOps.getVault(cmaCtx, vid);
-          if (args.action === "list_cma_vault_credentials") {
-            return cmaVaultOps.listCredentials(
-              cmaCtx,
-              vid,
-              cmaVaultListQuery({ limit, cursor: args.cursor, includeArchived: args.includeArchived }),
-            );
-          }
-          return cmaVaultOps.getCredential(cmaCtx, vid, requireField(args.credentialId, "credentialId"));
-        }
-        case "list_openai_vaults":
-        case "get_openai_vault":
-        case "list_openai_vault_credentials":
-        case "get_openai_vault_credential": {
-          requireAdminScope(auth, "*");
-          const oaiCtx = oaiVaultCtx();
-          const { oaiVaultListQuery, oaiVaultOps } = await import("./compat/openai/vaults.ts");
-          if (args.action === "list_openai_vaults") {
-            return oaiVaultOps.listVaults(oaiCtx, oaiVaultListQuery({ limit, after: args.cursor, order: args.order }));
-          }
-          const vid = requireField(args.vaultId, "vaultId");
-          if (args.action === "get_openai_vault") return oaiVaultOps.getVault(oaiCtx, vid);
-          if (args.action === "list_openai_vault_credentials") {
-            return oaiVaultOps.listCredentials(oaiCtx, vid, oaiVaultListQuery({ limit, after: args.cursor, order: args.order }));
-          }
-          return oaiVaultOps.getCredential(oaiCtx, vid, requireField(args.credentialId, "credentialId"));
-        }
-      }
-    },
-    { scope: "admin", sensitive: true },
-  );
-
-  // 4. admin_credentials_write
-  reg(
-    "admin_credentials_write",
-    "Write credentials and vaults",
-    "Mutate native credentials, vaults/credentials, notify secret, CMA webhook secret, or session GitHub token (confirm: true).",
-    schemas.adminCredentialsWrite,
-    WRITE_ANN,
-    async (args) => {
-      assertConfirmed(args.confirm, args.action);
-      const nctx = nativeCtx(env, auth, tenantStub);
-      switch (args.action) {
-        case "put_credential": {
-          requireAdminScope(auth, "credential:write");
-          const key = parseCredentialKey(requireField(args.key, "key"));
-          const input = parseCredentialPut(
-            pickDefined({
-              value: args.value,
-              envName: args.envName,
-              allowedHosts: args.allowedHosts,
-              inject: args.inject,
-              description: args.description,
-              metadata: args.metadata,
-            }),
-          );
-          const { record } = await putCredential(nctx, key, input, actorOf(auth), {
-            createOnly: args.createOnly === true,
-          });
-          return renderCredential(record);
-        }
-        case "delete_credential": {
-          requireAdminScope(auth, "credential:write");
-          const key = parseCredentialKey(requireField(args.key, "key"));
-          await deleteCredential(nctx, key, actorOf(auth));
-          return { deleted: true, key };
-        }
-        case "rotate_notify_secret": {
-          requireAdminScope(auth);
-          return tenantStub.rotateTaskNotifySecret();
-        }
-        case "create_cma_vault":
-        case "update_cma_vault":
-        case "delete_cma_vault":
-        case "archive_cma_vault":
-        case "create_cma_vault_credential":
-        case "update_cma_vault_credential":
-        case "delete_cma_vault_credential":
-        case "archive_cma_vault_credential": {
-          requireAdminScope(auth, "anthropic:write");
-          const { archiveCmaCredential, archiveCmaVault, cmaVaultOps } = await import("./compat/anthropic/vaults.ts");
-          const cmaCtx = cmaVaultCtx();
-          const body = pickDefined({
-            display_name: args.display_name ?? args.name,
-            metadata: args.metadata,
-            auth: args.auth,
-          });
-          if (args.action === "create_cma_vault") return cmaVaultOps.createVault(cmaCtx, body);
-          const vid = requireField(args.vaultId, "vaultId");
-          if (args.action === "update_cma_vault") return cmaVaultOps.updateVault(cmaCtx, vid, body);
-          if (args.action === "delete_cma_vault") return cmaVaultOps.deleteVault(cmaCtx, vid);
-          if (args.action === "archive_cma_vault") return archiveCmaVault(cmaCtx, vid);
-          if (args.action === "create_cma_vault_credential") return cmaVaultOps.createCredential(cmaCtx, vid, body);
-          const cid = requireField(args.credentialId, "credentialId");
-          if (args.action === "update_cma_vault_credential") return cmaVaultOps.updateCredential(cmaCtx, vid, cid, body);
-          if (args.action === "delete_cma_vault_credential") return cmaVaultOps.deleteCredential(cmaCtx, vid, cid);
-          return archiveCmaCredential(cmaCtx, vid, cid);
-        }
-        case "create_openai_vault":
-        case "update_openai_vault":
-        case "delete_openai_vault":
-        case "create_openai_vault_credential":
-        case "update_openai_vault_credential":
-        case "delete_openai_vault_credential": {
-          requireAdminScope(auth, "*");
-          const oaiCtx = oaiVaultCtx();
-          const { oaiVaultOps } = await import("./compat/openai/vaults.ts");
-          const body = pickDefined({
-            name: args.name ?? args.display_name,
-            metadata: args.metadata,
-            auth: args.auth,
-          });
-          if (args.action === "create_openai_vault") return oaiVaultOps.createVault(oaiCtx, body);
-          const vid = requireField(args.vaultId, "vaultId");
-          if (args.action === "update_openai_vault") return oaiVaultOps.updateVault(oaiCtx, vid, body);
-          if (args.action === "delete_openai_vault") return oaiVaultOps.deleteVault(oaiCtx, vid);
-          if (args.action === "create_openai_vault_credential") return oaiVaultOps.createCredential(oaiCtx, vid, body);
-          const cid = requireField(args.credentialId, "credentialId");
-          if (args.action === "update_openai_vault_credential") return oaiVaultOps.updateCredential(oaiCtx, vid, cid, body);
-          return oaiVaultOps.deleteCredential(oaiCtx, vid, cid);
-        }
-        case "regenerate_cma_webhook_secret": {
-          requireAdminScope(auth, "*");
-          const { regenerateCmaWebhookSecret } = await import("./compat/anthropic/webhook-routes.ts");
-          const wid = requireField(args.webhookId, "webhookId");
-          return regenerateCmaWebhookSecret(tenantStub, wid);
-        }
-        case "rotate_cma_session_github_token": {
-          requireAdminScope(auth, "anthropic:write");
-          const { dispatch, bearer, exec } = requireDispatch(m);
-          const { rotateCmaSessionGitHubToken } = await import("./compat/anthropic/routes.ts");
-          const sid = requireField(args.sessionId, "sessionId");
-          const rid = requireField(args.resourceId, "resourceId");
-          return rotateCmaSessionGitHubToken(
-            { env, exec, auth, bearer, origin: publicOrigin, internal: (req: Request) => dispatch(req) },
-            sid,
-            rid,
-            requireField(args.authorizationToken, "authorizationToken"),
-          );
         }
       }
     },

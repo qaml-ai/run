@@ -1,3 +1,4 @@
+import { CREDENTIAL_KEY_RE } from "./egress-secrets.ts";
 import { ApiError, type AgentUpsertInput } from "../types.ts";
 
 type ToolLists = Pick<AgentUpsertInput, "tools" | "mcpServers">;
@@ -10,7 +11,20 @@ export function assertToolLists(input: ToolLists): void {
     }
   }
   for (const server of input.mcpServers ?? []) {
-    const format = server?.auth?.tokenFormat;
+    const headers = server?.headers;
+    if (headers != null && (typeof headers !== "object" || Array.isArray(headers) || Object.values(headers).some(v => typeof v !== "string"))) {
+      throw new ApiError(400, "invalid_request", "MCP headers must be an object of strings");
+    }
+    const auth = server?.auth;
+    if (auth?.type === "credential") {
+      if (typeof auth.credential !== "string" || !CREDENTIAL_KEY_RE.test(auth.credential)
+        || Object.keys(auth).some(k => k !== "type" && k !== "credential")
+        || server.vaultOAuth || server.vaultWag || Object.keys(headers ?? {}).some(k => /^(authorization|host)$/i.test(k))) {
+        throw new ApiError(400, "invalid_tool_auth", "Use one attached credential key without other authorization or Host headers");
+      }
+      continue;
+    }
+    const format = auth?.tokenFormat;
     if (format !== undefined && format !== "legacy" && format !== "rfc9068") {
       throw new ApiError(400, "invalid_tool_auth", "Unsupported runtime token format");
     }

@@ -1,3 +1,4 @@
+import { assertScope, CREDENTIAL_SCOPES } from "../../lib/scopes.ts";
 /**
  * Managed Agents vaults (`/anthropic/v1/vaults`, `…/credentials`) in the shapes of `@anthropic-ai/sdk` 1.14.0
  * (`resources/beta/vaults/`), on the shared vault core (`compat/vaults.ts`) and route layer (`compat/vault-routes.ts`).
@@ -155,8 +156,17 @@ export async function archiveCmaCredential(cma: VaultCtx, rawVaultId: string, ra
   return renderCredential(archived);
 }
 
+export async function validateCmaCredential(cma: VaultCtx, vaultId: string, credentialId: string): Promise<Json> {
+  const s = vaultScope(cma);
+  return validateOAuthCredential(s, await getCredential(s, validateVaultId(s, vaultId, "vault"), validateVaultId(s, credentialId, "credential")));
+}
+
 export function registerVaultRoutes(app: Hono<{ Bindings: Env }>, h: Helpers): void {
-  const { route, READ, WRITE } = h;
+  const { READ, WRITE } = h;
+  const route: Helpers["route"] = (scope, handler) => h.route(scope, async (c, cma) => {
+    assertScope(cma.auth, scope === READ ? CREDENTIAL_SCOPES : "credential:write");
+    return handler(c, cma);
+  });
   registerSharedVaultRoutes<VaultCtx>({
     ...CMA_VAULT_OPS_CONFIG,
     app,
@@ -179,8 +189,7 @@ export function registerVaultRoutes(app: Hono<{ Bindings: Env }>, h: Helpers): v
     c.json(await archiveCmaCredential(cma, c.req.param("id") ?? "", c.req.param("cid") ?? "")),
   ));
   app.post("/v1/vaults/:id/credentials/:cid/mcp_oauth_validate", route(WRITE, async (c, cma) => {
-    const s = vaultScope(cma);
-    return c.json(await validateOAuthCredential(s, await getCredential(s, validateVaultId(s, c.req.param("id") ?? "", "vault"), validateVaultId(s, c.req.param("cid") ?? "", "credential"))));
+    return c.json(await validateCmaCredential(cma, c.req.param("id") ?? "", c.req.param("cid") ?? ""));
   }));
   app.all("/v1/vaults/*", route(READ, async (c) => {
     throw new CompatError(404, "not_found_error", `Route not found: ${c.req.method} ${c.req.path.slice(0, 200)}`);

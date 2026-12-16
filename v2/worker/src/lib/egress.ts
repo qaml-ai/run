@@ -68,7 +68,7 @@ const NULL_BODY_STATUSES = new Set([101, 204, 205, 304]);
  * fails with `ResponseTooLargeError` once it exceeds `maxBytes`, cancelling the upstream stream.
  * Rejects declared `Content-Length > maxBytes` immediately before returning.
  */
-export function boundResponseBody(res: Response, maxBytes: number): Response {
+export function boundResponseBody(res: Response, maxBytes: number, token?: string): Response {
   const declared = Number(res.headers.get("content-length"));
   if (Number.isFinite(declared) && declared > maxBytes) {
     void res.body?.cancel().catch(() => {});
@@ -78,6 +78,8 @@ export function boundResponseBody(res: Response, maxBytes: number): Response {
     return res;
   }
   const reader = res.body.getReader();
+  const decoder = token ? new TextDecoder() : undefined;
+  let tail = "";
   let total = 0;
   const stream = new ReadableStream<Uint8Array>({
     async pull(controller) {
@@ -92,6 +94,16 @@ export function boundResponseBody(res: Response, maxBytes: number): Response {
           await reader.cancel().catch(() => {});
           controller.error(new ResponseTooLargeError(maxBytes));
           return;
+        }
+        // Reject a reflected bearer before an MCP client parses tool schemas, results or error text.
+        // Keep enough overlap to detect an echo split across stream chunks, including SSE.
+        if (token && decoder) {
+          const text = tail + decoder.decode(value, { stream: true });
+          if (text.includes(token)) {
+            await reader.cancel().catch(() => {});
+            throw new Error("MCP server reflected a credential");
+          }
+          tail = text.slice(1 - token.length);
         }
         controller.enqueue(value);
       } catch (err) {

@@ -112,7 +112,8 @@ curl -X PUT "$CAMELRUN_URL/v2/agents/fix-bot" \
 
 - The credential's `allowedHosts` must include `github.com`. Only `github.com` and `api.github.com` get the token, in
   the `Authorization` header, as with `token`.
-- Using a credential this way needs the `credential:read` or `credential:write` scope, like attaching one.
+- A tenant API key needs `credential:read` or `credential:write` to use a stored GitHub token. On Hosted MCP,
+  the connected app needs a team admin's OAuth grant to use an existing GitHub credential by name.
 - `token` and `credential` together are refused, and so is a key that looks like a GitHub token (without echoing
   it). An unknown key is `404 github_credential_not_found`, with the command to store it. `credential: null` clears it.
 
@@ -149,8 +150,9 @@ delegate_task { repo: "acme/public-app", task: "Fix issue #42 ...", mode: "patch
 
 1. **Store the token yourself**, as above: a fine-grained PAT for the one repository (Contents and Pull requests:
    Read and write), as the credential `github-<owner>-<repo>` (or `github-<owner>` for an organization, or `github`
-   for every repository). Use an API key: connected apps (OAuth) cannot manage credentials. **Never give a token to
-   the local agent**: it would land in its transcript and logs, and MCP tools refuse one.
+   for every repository). Use **Integrations → Credentials** in the console, the API or a trusted client with
+   [OAuth credential write access](mcp-server.md#credentials-and-vaults) and secure input. **Never paste a token
+   into chat.** The coding tools accept only the stored key.
 2. **Ask the local agent**, for example: "Use camelrun to fix issue #42 in acme/app in the cloud, budget $1." It calls
 
    ```
@@ -201,8 +203,8 @@ What `delegate_task` does:
   `credential` as they are to queue behind it). `Acme/App` and `acme/app` are the same repository and agent.
 - **Credential**: `credential`, or the first of `github-<owner>-<repo>`, `github-<owner>`, `github` that exists; the
   result names the one used. Omitted in `mode: "patch"` for a public repo. If missing when required, the task is refused
-  before anything starts (`404 github_credential_not_found`), noting that an agent cannot store credentials, how a person
-  stores one, and that `mode: "patch"` works on public repos without a token.
+  before anything starts (`404 github_credential_not_found`). Store the credential and retry, or use
+  `mode: "patch"` for a public repository.
 - **Waiting**: `waitSeconds` (0 to 45, default 0) waits for the task inside the call; it keeps running either way.
   `requestId` makes a retry return the same task and branch (`retried: true`), changing nothing.
 - **Notification**: `notify: { webhook }` POSTs one signed `task.completed`, `task.failed`, `task.cancelled` (or

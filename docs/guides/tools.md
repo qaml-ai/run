@@ -162,14 +162,16 @@ run their custom tools.
 
 ```json
 {
+  "credentials": ["docs-reader"],
   "mcpServers": [
-    { "name": "docs", "url": "https://mcp.example.com/mcp", "headers": { "Authorization": "Bearer …" },
+    { "name": "docs", "url": "https://mcp.example.com/mcp",
+      "auth": { "type": "credential", "credential": "docs-reader" },
       "allowTools": ["search", "read_page"] }
   ]
 }
 ```
 
-An entry is `{ name, url, headers?, auth?: { type: "runtime" }, audience?, allowTools?, denyTools?, deferred? }`.
+An entry is `{ name, url, headers?, auth?, audience?, allowTools?, denyTools?, deferred? }`.
 camelRun connects over Streamable HTTP (falling back to plain JSON-RPC for simple HTTP servers), lists the server's
 tools before the run, and registers each as `<name>__<tool>` (`docs__search`). `allowTools` keeps only the listed
 remote names; `denyTools` drops names, after `allowTools`. Tool results keep their text and image blocks.
@@ -183,6 +185,20 @@ A server with `deferred: false` fails the run at its start with `502 mcp_server_
 
 Discovery has 15 seconds, a call 5 minutes, and a response is read up to 4 MiB; the URL follows the same rules as a
 webhook tool's ([Outbound calls](#outbound-calls)).
+
+### Bearer credentials
+
+Store the token without the `Bearer ` prefix as a [proxied credential](proxied-credentials.md). In the example,
+`docs-reader` allows `mcp.example.com` and includes `header` in `inject` (the default). Attach the credential to
+the agent or its definition as shown. Leave `Host` and `Authorization` out of `headers`.
+
+camelRun adds the bearer header on the server side for discovery and tool calls. Every request checks the
+attachment, the credential's current policy and the agent's network policy. Use HTTPS on port 443.
+Rotation takes effect on the next request. Deleting and recreating a key requires a new attachment.
+
+Only allow servers you trust with the token. The model receives tool descriptions and results. camelRun blocks
+literal echoes of the bearer token, but a server could return the token in another encoding. Agent and definition
+reads show the credential name and mask any literal header values with `***`.
 
 ### Identity: who a call is for
 

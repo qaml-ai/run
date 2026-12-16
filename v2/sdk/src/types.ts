@@ -165,7 +165,8 @@ export interface McpServerConfig {
   name: string;
   url: string;
   headers?: Record<string, string>;
-  auth?: { type: "runtime"; tokenFormat?: "legacy" | "rfc9068" };
+  /** Use a signed runtime identity or an attached native credential as a bearer token. */
+  auth?: { type: "runtime"; tokenFormat?: "legacy" | "rfc9068" } | { type: "credential"; credential: string };
   audience?: string;
   allowTools?: string[];
   mutatingTools?: string[];
@@ -255,6 +256,7 @@ export interface AgentConfig {
   language?: string | null;
   definition?: string;
   tools?: Array<ToolDefinition | LocalTool<any, any>>;
+  credentials?: Array<string | { credential: string | null; env?: string; git?: { username: string } }> | null;
   mcpServers?: McpServerConfig[];
   toolIdentity?: { subject: string; context?: Record<string, unknown> };
   builtins?: BuiltinCategory[];

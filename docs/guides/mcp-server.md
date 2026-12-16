@@ -230,6 +230,44 @@ The tenant Hosted MCP server (`/mcp` and `/v2/mcp`) exposes resource-grouped too
 
 Existing Hosted MCP tools also accept optional parity parameters: `delete_agent` (`keepRepo`), `get_history` (`before`), `abort_agent` (`supersedeInputs`), `fan_out` (`repo`, `timeoutSeconds`), and `task_item` (`includeDiff`, `diffMaxBytes`, bounded to 40 KB valid JSON; `repo:read` required for repository swarms and item diffs). Local folders can be pushed and pulled with `camelrun repo push|diff|apply|pull` (`packages/cli`).
 
+## Credentials and vaults
+
+Connect to `/mcp` or `/v2/mcp` with `agents` or `mcp` and request `credential:read` for metadata or
+`credential:write` for metadata and changes. A team admin must check the credential box on the consent
+page. Existing grants keep their permissions on refresh. Reconnect and approve the additional scope to
+see the tools in `tools/list`. Agent tokens and per-agent connections cannot manage credentials.
+
+For multiple teams, select only teams you administer when enabling credential access. Pass the
+`teamId` from `list_connected_teams` to each credential tool. Losing admin rights in one of those
+teams invalidates the shared credential grant.
+
+| Tool | Native credential actions | Vault actions |
+| --- | --- | --- |
+| `credentials_read` | `list_credentials`, `get_credential`, `list_credential_audit` | List or get vaults and their credentials |
+| `credentials_write` | `put_credential`, `delete_credential` | Create, update or delete vaults and their credentials. Anthropic also supports archive and MCP OAuth credential validation. |
+
+Every `credentials_write` call requires `confirm: true`. To create a native credential, pass `action: "put_credential"`,
+`key`, `envName`, `allowedHosts` and `value`. Set `createOnly: true` to avoid overwriting an existing key. Rotate with
+the same action, `key` and a new `value`. OAuth changes to `allowedHosts` or `inject` require a replacement value.
+Replies contain metadata only. **Never paste a secret into chat.** If the client records tool inputs, store
+the value in the console under **Integrations → Credentials** and pass only the key.
+
+For example, attach an existing key to a new definition, create an agent from it, then remove its inherited
+variable. The credential stays available to other agents.
+
+```js
+credentials_read({ action: "get_credential", key: "stripe" })
+upsert_definition({ slug: "billing", ifNoneMatch: "*", credentials: ["stripe"] })
+upsert_agent({ key: "billing-bot", definition: "billing" })
+configure_agent({ agent: "billing-bot", credentials: [{ env: "STRIPE_API_KEY", credential: null }] })
+```
+
+For vaults, use the vendor action name, such as `list_cma_vaults`, `get_openai_vault` or
+`create_cma_vault_credential`. Pass `vaultId` for an existing vault, `credentialId` for an existing
+credential and the vendor's `auth` object to supply or rotate its value. `validate_cma_vault_credential`
+returns the status and validation time. The [proxied credentials guide](proxied-credentials.md) covers
+host restrictions, rotation and deletion.
+
 ## v2 Hosted Tenant MCP: Account, Usage, Providers, Credentials, Team, Tokens
 
 The v2 Hosted Tenant MCP server (`/mcp`, `/v2/mcp`) provides two resource-grouped tools for tenant API keys (`disallowOAuth: true`; omitted from OAuth `tools/list` and refused with `403` over OAuth to match REST, never returning raw secrets or invite links):
@@ -250,7 +288,7 @@ The v2 Hosted Tenant MCP server (`/mcp`, `/v2/mcp`) provides two resource-groupe
     Use `{"enabled":false}` for `webProviders` to disable all web tools, or `null` to reset.
   - `dismiss_v1_migration`: dismisses the v1 migration notice (`POST /v2/me/v1-migration/dismiss`).
 
-**Admin-key-only mutations & secret reads**: minting or revoking API keys or repo tokens, writing/deleting provider keys or stored credentials, reading/rotating `webhooks/notify-secret`, billing checkout / monthly cap / auto-top-up card & charge mutations, and mutating team invites or member roles require an admin API key + `confirm: true` via the `admin_*` tools below (OAuth sessions are rejected).
+**Admin-key-only mutations & secret reads** include minting or revoking API keys or repo tokens, writing/deleting provider keys, reading/rotating `webhooks/notify-secret`, billing checkout / monthly cap / auto-top-up card & charge mutations, and mutating team invites or member roles. These require an admin API key and `confirm: true` via the `admin_*` tools below.
 
 ## Tenant Hosted MCP: Agent, Definition, and Account Parity
 
@@ -266,7 +304,11 @@ Connect to the tenant Hosted MCP server at `/mcp` or `/v2/mcp` with an API key (
   - `upsert_agent` and `start_agent` accept the full configuration field set of `PUT /v2/agents/:key`, `definition` inheritance, `ifNoneMatch: "*"` (`412 agent_exists`), and `githubRepos[].credential` without exposing `agentToken`.
   - `configure_agent` patches any configuration field (including `githubRepos`, `sandbox`, `network`, stores, and `verify`) or performs idle compare-and-swap updates via `expectedModel` / `expectedSpendLimitUsd`, returning the same redacted view as `GET /v2/agents/:idOrKey` (`get_agent`).
 - **Agent listings (`list_agents`, `definition_agents`)**: accept `order: "id" | "recent"`, keep `failures24h`, and return bounded valid JSON (<= 40 KB) with adjusted `nextCursor` pagination.
-- **Credentials & approvals over OAuth**: native `credentials` attachments are API-key-only (`credential:read`/`credential:write`) and rejected (`403`) on OAuth sessions and OAuth agents created from credential-bearing definitions; `githubRepos[].credential` follows tenant OAuth credential policy (`oauthGrantMayUseCredentials`). Tenant-wide OAuth grants and tenant API keys count as trusted responders on `answer_input` (matching per-agent MCP).
+- **Credentials and approvals over OAuth.** Attaching or detaching native credentials, including creating an agent
+  from a definition with credentials, requires `credential:write`. Use `credentials: []` to clear direct attachments.
+  See [bearer credentials](tools.md#bearer-credentials) to authorize a remote MCP server by key.
+  `githubRepos[].credential` still requires an admin's OAuth grant. Tenant-wide OAuth grants and tenant API keys
+  count as trusted responders on `answer_input` (matching per-agent MCP).
 
 ## Hosted MCP tools for voice calls, media, presets and utilities
 
@@ -297,8 +339,8 @@ The tenant Hosted MCP server (`/mcp`, `/v2/mcp`) also exposes channels and webho
 
 Security and bounding rules:
 
-- **No plaintext secrets over MCP.** `channels_write` refuses raw `credentials` and `secret`, and `webhooks_write` refuses raw `secret`. Store bot or signing secrets outside MCP via `PUT /v2/credentials/<key>` (with `allowedHosts` matching `api.telegram.org`, `slack.com`, or your webhook domain) and pass `credentialRefs` (for Telegram/Slack) or `secretCredential` (for HTTP/legacy channels or webhooks). Webhook signing secrets are never returned by `webhooks_write` (`create`) or `webhooks_read`.
-- **OAuth credential boundaries.** Non-admin team members' OAuth grants cannot resolve `credentialRefs` or `secretCredential`, and OAuth callers cannot attach definitions or `agentConfig` that bind native credentials.
+- **Channel and webhook tools take references.** `channels_write` refuses raw `credentials` and `secret`, and `webhooks_write` refuses raw `secret`. Store bot or signing secrets in [Credentials and vaults](#credentials-and-vaults) or via `PUT /v2/credentials/<key>` (with `allowedHosts` matching `api.telegram.org`, `slack.com`, or your webhook domain) and pass `credentialRefs` (for Telegram/Slack) or `secretCredential` (for HTTP/legacy channels or webhooks). Webhook signing secrets are never returned by `webhooks_write` (`create`) or `webhooks_read`.
+- **OAuth credential boundaries.** Non-admin team members' OAuth grants cannot resolve `credentialRefs` or `secretCredential`. Channel writes over OAuth cannot attach definitions or `agentConfig` that bind native credentials.
 - **Explicit confirmation.** `confirm: true` is required for `channels_write` `delete`, `access.mode: "anyone"` (open channel access), and `outboundUrl`, as well as `webhooks_write` `create`, `delete`, and `update` when changing `url` or `events` (toggling `enabled` alone does not require `confirm`).
 - **SSRF protection.** Webhook URLs and channel `outboundUrl` values are checked with `assertSafeWebhookUrl` (HTTPS only, no private/loopback/metadata IPs or local hostnames).
 - **Cursor-bounded replies.** Responses are capped at 40 KB of valid JSON with `limit`, `cursor`, `nextCursor`, `total`, and `truncated` serialized before data arrays.

@@ -33,7 +33,8 @@ import {
 import { hostMatches, isDenylist, normalizeHostPattern, sandboxAllowedHosts, type NetworkPolicy } from "../lib/network-policy.ts";
 import { credentialHostRuleProblem } from "../lib/public-suffix.ts";
 import type { getTenantStub } from "../tenant-do.ts";
-import { ApiError, type AuthContext, type Env } from "../types.ts";
+import { assertScope, CREDENTIAL_SCOPES } from "../lib/scopes.ts";
+import { ApiError, type AgentUpsertInput, type AuthContext, type Env } from "../types.ts";
 import { sealCredentialValue } from "./store.ts";
 
 type TenantStub = ReturnType<typeof getTenantStub>;
@@ -135,7 +136,7 @@ export function newCredentialId(): string {
 }
 
 export function actorOf(auth: Pick<AuthContext, "kind" | "keyId">): string {
-  return auth.keyId ? `key:${auth.keyId}` : auth.kind;
+  return auth.keyId ? `${auth.kind === "oauth" ? "oauth" : "key"}:${auth.keyId}` : auth.kind;
 }
 
 /** A key from the URL: `^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`. */
@@ -333,7 +334,7 @@ export async function putCredential(
   key: string,
   input: CredentialPutInput,
   actor: string,
-  opts: { createOnly?: boolean } = {},
+  opts: { createOnly?: boolean; oauth?: boolean } = {},
 ): Promise<{ record: NativeCredentialRecord; created: boolean }> {
   for (let attempt = 0; attempt < CAS_ATTEMPTS; attempt++) {
     const existing = await findCredential(ctx, key);
@@ -377,6 +378,10 @@ export async function putCredential(
       next.sealed = await sealCredentialValue(ctx.env, ctx.tenantId, "v2", existing.id, input.value);
       next.rotated_at = next.updated_at;
       fields.push("value");
+    }
+    // A connected app can rotate but may not redirect the existing value to a new destination or location.
+    if (opts.oauth && input.value === undefined && (fields.includes("allowedHosts") || fields.includes("inject"))) {
+      throw invalid("Changing allowedHosts or inject over OAuth requires a replacement value");
     }
     if (fields.length === 0) return { record: existing, created: false };
     if (await cas(ctx, existing, next)) {
@@ -632,6 +637,22 @@ export function combineBindings(base: readonly EgressSecretBinding[], native: re
 /** True when `list` attaches at least one credential (a `{ credential: null }` removal does not). */
 export function attachesCredential(list: readonly CredentialAttachment[] | null | undefined): boolean {
   return Boolean(list?.some((a) => a.credential !== null));
+}
+
+export function referencesMcpCredential(input: AgentUpsertInput): boolean {
+  return Boolean(input.mcpServers?.some(s => s?.auth?.type === "credential"));
+}
+
+/** OAuth read is metadata only. Keep the existing API-key attachment grant. */
+export function assertCredentialConfig(auth: AuthContext, input: AgentUpsertInput, definition?: string): void {
+  if (input.credentials === undefined && !referencesMcpCredential(input)) return;
+  if (auth.kind === "oauth") {
+    assertScope(auth, "credential:write", definition
+      ? `Definition '${definition}' attaches credentials: request credential:write`
+      : "OAuth sessions cannot manage native credentials without credential:write");
+  } else {
+    assertScope(auth, CREDENTIAL_SCOPES);
+  }
 }
 
 /** The 503 of an object on code from before native credentials: retry once the rollout is through. */

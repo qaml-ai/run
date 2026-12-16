@@ -1799,22 +1799,22 @@ async function discoverStandardMcpTools(
 ): Promise<{ tools: ToolRegistration[]; meta: DiscoveredMcpToolMeta[] }> {
   const safeUrl = assertSafeWebhookUrl(server.url, options.env).toString();
   const fetchImpl = options.fetch;
-  const redirects = { server, network: options.agent.network, onCredentialsDropped: options.onCredentialsDropped };
   const identity = {
     env: options.env,
     agent: options.agent,
     ...(fetchImpl ? { fetch: fetchImpl } : {}),
     onCredentialsDropped: options.onCredentialsDropped,
   };
+  const redirects = { server, identity };
   const client = new McpClient({ name: "camelrun-v2", version: "2.0.0" });
   // Sealed header values (V2-L16) are opened for each transport only; one that can't be opened fails the turn by name.
   const opened = await openToolHeaders(options.env, options.agent.tenantId, { kind: "mcp", name: server.name }, server.headers);
   // A vault `mcp_oauth` server: its token comes from a provider that refreshes it after a 401 (compat/vault-oauth.ts),
   // shared by discovery and every call of this toolset, so a refreshed token is used by the requests after it.
-  const oauthRef = vaultOAuthRefOf(server.vaultOAuth);
+  const oauthRef = server.auth ? null : vaultOAuthRefOf(server.vaultOAuth);
   const oauthUrlKey = oauthRef ? mcpUrlKey(server.url) : null;
   // A vault `wag` server: a provider that asks the account's object for this agent's token (credentials/wag-exchange.ts).
-  const wagRef = oauthRef ? null : vaultWagRefOf(server.vaultWag);
+  const wagRef = server.auth || oauthRef ? null : vaultWagRefOf(server.vaultWag);
   const wagUrlKey = wagRef ? mcpUrlKey(server.url) : null;
   const authProvider = oauthRef && oauthUrlKey
     ? new VaultOAuthProvider(options.env, options.agent.tenantId, oauthRef, oauthUrlKey, splitAuthorization(opened).authorization)

@@ -158,7 +158,7 @@ test("v2 OAuth 2.1 Authorization Server + Hosted MCP + Ops Attribution end-to-en
   assert.deepEqual(asMeta.code_challenge_methods_supported, ["S256"]);
   assert.deepEqual(asMeta.grant_types_supported, ["authorization_code", "refresh_token"]);
   assert.deepEqual(asMeta.response_types_supported, ["code"]);
-  assert.deepEqual(asMeta.scopes_supported, ["agents", "mcp"]);
+  assert.deepEqual(asMeta.scopes_supported, ["agents", "mcp", "credential:read", "credential:write"]);
 
   for (const [metaPath, expectedResource] of [
     ["/.well-known/oauth-protected-resource", `${ORIGIN}/mcp`],
@@ -171,7 +171,7 @@ test("v2 OAuth 2.1 Authorization Server + Hosted MCP + Ops Attribution end-to-en
     const body = (await res.json()) as { resource: string; authorization_servers: string[]; scopes_supported: string[] };
     assert.equal(body.resource, expectedResource, metaPath);
     assert.deepEqual(body.authorization_servers, [ORIGIN], metaPath);
-    assert.deepEqual(body.scopes_supported, ["agents"], metaPath);
+    assert.deepEqual(body.scopes_supported, metaPath.includes("/ops/") ? ["agents"] : ["agents", "credential:read", "credential:write"], metaPath);
   }
 
   // Unauthenticated /mcp returns 401 pointing to /.well-known/oauth-protected-resource/mcp
@@ -311,6 +311,26 @@ test("v2 OAuth 2.1 Authorization Server + Hosted MCP + Ops Attribution end-to-en
   const csrfCookieVal = /cr_oauth_csrf=([^;]+)/.exec(csrfCookieHeader)?.[1];
   assert.ok(csrfCookieVal, "expected cr_oauth_csrf cookie");
   const fullCookie = `cr_console=${sessionCookie}; cr_oauth_csrf=${csrfCookieVal}`;
+
+  // Credential opt-in is limited to tenant resources and to the scopes shown during consent.
+  const expanded = new URLSearchParams(authQuery);
+  expanded.set("scope", "agents mcp credential:write");
+  expanded.set("allow_credentials", "yes");
+  const changedScope = await ingressFetch("/oauth/authorize", {
+    method: "POST", headers: { Cookie: fullCookie, Origin: ORIGIN, "Content-Type": "application/x-www-form-urlencoded" },
+    body: `${expanded}&decision=allow&csrf_token=${encodeURIComponent(csrfToken)}`,
+  });
+  assert.equal(changedScope.status, 403);
+  const offered = await ingressFetch(`/oauth/authorize?${expanded}`, { headers: { Cookie: fullCookie } });
+  assert.equal(offered.status, 200);
+  const offeredHtml = await offered.text();
+  assert.ok(offeredHtml.includes('<input type="checkbox" name="allow_credentials" value="yes">'));
+  assert.ok(!offeredHtml.includes('type="hidden" name="allow_credentials"'));
+  assert.ok(offeredHtml.includes("create, rotate, attach, detach and delete credentials"));
+  expanded.set("resource", `${ORIGIN}/v2/agents/example/mcp`);
+  const perAgent = await ingressFetch(`/oauth/authorize?${expanded}`, { headers: { Cookie: fullCookie } });
+  assert.equal(perAgent.status, 302);
+  assert.equal(new URL(perAgent.headers.get("location")!).searchParams.get("error"), "invalid_scope");
 
   // Missing CSRF token -> 403
   const badCsrfRes = await ingressFetch("/oauth/authorize", {

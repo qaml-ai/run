@@ -75,7 +75,7 @@ export async function discoverMcpTools(
           try {
             serverCap = await probeMcpServerCapabilities(server, identity, {
               signal,
-              tryInitialize2026: !server.auth,
+              tryInitialize2026: server.auth?.type !== "runtime",
             });
           } catch {
             // Treat capability probe failure as "no Tasks support" so working tools stay usable.
@@ -158,7 +158,7 @@ export async function invokeMcpTool(
     {
       name: tool.remoteName,
       arguments: args,
-      ...(call && tool.server.auth
+      ...(call && tool.server.auth?.type === "runtime"
         ? {
             _meta: {
               "agent-runtime/callId": crypto.randomUUID(),

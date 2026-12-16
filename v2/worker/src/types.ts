@@ -390,7 +390,8 @@ export interface McpServerSpec {
   name: string;
   url: string;
   headers?: Record<string, string>;
-  auth?: { type: "runtime"; tokenFormat?: "legacy" | "rfc9068" };
+  /** Use a signed runtime identity or an attached native credential as a bearer token. */
+  auth?: { type: "runtime"; tokenFormat?: "legacy" | "rfc9068" } | { type: "credential"; credential: string };
   audience?: string;
   /** When set, only these remote tool names are registered. */
   allowTools?: string[];

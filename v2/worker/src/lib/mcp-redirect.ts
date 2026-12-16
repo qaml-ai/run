@@ -42,6 +42,8 @@ export interface McpRedirectOptions {
   env: WebhookUrlEnv;
   network?: NetworkPolicy | null;
   maxRedirects?: number;
+  /** Reject a server reflecting the bearer in a redirect or session id. */
+  token?: string;
   onCredentialsDropped?: (event: McpCredentialsDropped) => void;
 }
 
@@ -99,6 +101,10 @@ export async function fetchMcpWithRedirects(
 
   for (let hop = 0; ; hop++) {
     const response = await fetcher(current.toString(), { ...init, method, headers: sendHeaders, body, redirect: "manual" });
+    if (opts.token && (response.statusText.includes(opts.token) || [...response.headers.values()].some(v => v.includes(opts.token!)))) {
+      await response.body?.cancel().catch(() => {});
+      throw new Error("MCP server reflected a credential");
+    }
     if ((response.type as string) === "opaqueredirect") {
       await response.body?.cancel().catch(() => {});
       throw new McpRedirectError("mcp_redirect_refused", `MCP server '${opts.server.name}' sent a redirect without a readable Location`);

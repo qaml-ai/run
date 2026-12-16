@@ -22,8 +22,8 @@ export function redactSecretObject(value: unknown): unknown {
   for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
     if (key === "url" && typeof item === "string") {
       out[key] = redactUrl(item);
-    } else if (key === "headers" && item && typeof item === "object" && !Array.isArray(item)) {
-      out[key] = redactHeaderRecord(item as Record<string, unknown>);
+    } else if (key === "headers" && item != null) {
+      out[key] = typeof item === "object" && !Array.isArray(item) ? redactHeaderRecord(item as Record<string, unknown>) : REDACTED;
     } else if (SECRET_KEY_RE.test(key)) {
       out[key] = REDACTED;
     } else {

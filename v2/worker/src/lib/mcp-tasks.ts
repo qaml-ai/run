@@ -7,6 +7,8 @@ import type { JsonValue } from "@earendil-works/chord/json";
 import { authorizationAfter401, askVaultOAuthToken, tenantOAuthStub, vaultOAuthRefOf } from "../compat/vault-oauth.ts";
 import { mcpUrlKey } from "../compat/vaults.ts";
 import { vaultWagRefOf, wagAuthorization } from "../credentials/wag-exchange.ts";
+import { resolveEgressCredentials } from "../credentials/resolver.ts";
+import { getTenantStub } from "../tenant-rpc.ts";
 import { toolImageContent } from "../tool-images.ts";
 import { mcpSignedAudience, signToolIdentity, type ToolCallIdentity } from "../tool-identity.ts";
 import { ApiError, extractApiError, type AgentConfig, type Env, type McpServerSpec } from "../types.ts";
@@ -15,6 +17,8 @@ import {
   type McpToolTaskSupport,
 } from "./codemode-park-policy.ts";
 import { boundResponseBody, EGRESS_DEADLINES, withDeadline } from "./egress.ts";
+import { credentialAllowsHost, unsubstitutableReason } from "./egress-secrets.ts";
+import { assertUrlHostAllowed } from "./network-policy.ts";
 import { apiError } from "./error-codes.ts";
 import { readResponseTextBounded } from "./exec-output.ts";
 import { lazy } from "./lazy.ts";
@@ -184,6 +188,23 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
+// The attachment pins a record id. Look up its current policy and value at send time, even on a warm tool.
+async function mcpBearer({ env, agent }: McpIdentity, key: string, url: URL): Promise<string> {
+  const binding = agent.egressSecrets?.find(b => b.facade === "v2" && b.key === key);
+  if (!binding || unsubstitutableReason(url)) {
+    throw new ApiError(400, "invalid_tool_auth", "MCP needs an attached credential and an HTTPS hostname on port 443");
+  }
+  if (agent.network) assertUrlHostAllowed(url, agent.network);
+  const tenant = getTenantStub(env, agent.tenantId);
+  const state = (await resolveEgressCredentials(env, tenant, agent.tenantId, [binding])).get(binding.placeholder);
+  if (!state?.ok || !state.injection.header || !credentialAllowsHost(state.networking, url.hostname)) {
+    throw apiError("mcp_authentication_failed_error", "Credential unavailable or header injection not allowed for this MCP host");
+  }
+  const value = await state.open();
+  if (!/^[a-zA-Z0-9._~+/-]+=*$/.test(value)) throw new ApiError(400, "invalid_tool_auth", "Invalid MCP bearer token");
+  return value;
+}
+
 /**
  * The fetch of an MCP transport: the SSRF guard and the agent's network policy on every redirect hop, at most
  * `MAX_MCP_REDIRECTS` hops, credentials only on the server's own origin (`lib/mcp-redirect.ts`), a deadline and a
@@ -195,11 +216,7 @@ export function createSafeMcpFetch(
   base: typeof globalThis.fetch = globalThis.fetch,
   signal?: AbortSignal | null,
   maxBytes = EGRESS_DEADLINES.mcpResponseBytes,
-  redirects?: {
-    server: { name: string; url: string };
-    network?: AgentConfig["network"];
-    onCredentialsDropped?: (event: McpCredentialsDropped) => void;
-  },
+  target?: { server: McpServerSpec; identity: McpIdentity },
 ): typeof globalThis.fetch {
   return async (input, init) => {
     const rawUrl =
@@ -208,18 +225,31 @@ export function createSafeMcpFetch(
         : input instanceof URL
           ? input.toString()
           : input.url;
+    const server = target?.server ?? { name: "mcp", url: rawUrl };
+    let token: string | undefined;
+    if (target && server.auth?.type === "credential") {
+      const url = assertSafeWebhookUrl(rawUrl, env);
+      const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+      if (url.origin !== new URL(server.url).origin || headers.has("host") || headers.has("authorization")) {
+        throw new ApiError(400, "invalid_tool_auth", "Conflicting MCP target or authorization");
+      }
+      token = await mcpBearer(target.identity, server.auth.credential, url);
+      headers.set("Authorization", `Bearer ${token}`);
+      init = { ...init, headers };
+    }
     const res = await fetchMcpWithRedirects(
       base,
       input,
       { ...init, signal: withDeadline(ms, init?.signal ?? signal) },
       {
         env,
-        server: redirects?.server ?? { name: "mcp", url: rawUrl },
-        network: redirects?.network ?? null,
-        onCredentialsDropped: redirects?.onCredentialsDropped,
+        server,
+        network: target?.identity.agent.network,
+        onCredentialsDropped: target?.identity.onCredentialsDropped,
+        token,
       },
     );
-    return boundResponseBody(res, maxBytes);
+    return boundResponseBody(res, maxBytes, token);
   };
 }
 
@@ -342,7 +372,7 @@ export async function mcpJsonRpcPost(
     }
     headers.set("Authorization", tokenRes.authorization);
   }
-  if (server.auth) {
+  if (server.auth && server.auth.type !== "credential") {
     if (server.auth.type !== "runtime") {
       throw new ApiError(400, "invalid_tool_auth", "Unsupported MCP authentication");
     }
@@ -358,11 +388,7 @@ export async function mcpJsonRpcPost(
     identity.fetch,
     opts.signal,
     EGRESS_DEADLINES.mcpResponseBytes,
-    {
-      server,
-      network: identity.agent.network,
-      onCredentialsDropped: identity.onCredentialsDropped,
-    },
+    { server, identity },
   );
   const payload = JSON.stringify({
     jsonrpc: "2.0",
@@ -523,11 +549,7 @@ export async function closeMcpSessionBestEffort(
       identity.fetch,
       undefined,
       8_192,
-      {
-        server,
-        network: identity.agent.network,
-        onCredentialsDropped: identity.onCredentialsDropped,
-      },
+      { server, identity },
     );
     const res = await safeFetch(safeUrl.toString(), { method: "DELETE", headers });
     await res.body?.cancel().catch(() => {});
@@ -585,7 +607,7 @@ export async function probeMcpServerCapabilities(
     }
   }
 
-  if (tryInit && !server.auth) {
+  if (tryInit && server.auth?.type !== "runtime") {
     try {
       const { result, sessionId } = await mcpJsonRpcPost(
         server,
@@ -881,7 +903,7 @@ export async function invokeMcpToolTaskAugmented(
   let sessionId: string | undefined;
   let protocolVersion = meta.protocolVersion || MCP_TASKS_PROTOCOL_VERSION;
 
-  if (meta.discoveryMode === "initialize" && !meta.server.auth) {
+  if (meta.discoveryMode === "initialize" && meta.server.auth?.type !== "runtime") {
     const initRes = await mcpJsonRpcPost(
       meta.server,
       "initialize",
@@ -915,7 +937,7 @@ export async function invokeMcpToolTaskAugmented(
 
   const call = identity.call;
   const runtimeMeta: Record<string, unknown> | undefined =
-    call && meta.server.auth
+    call && meta.server.auth?.type === "runtime"
       ? {
           "agent-runtime/callId": crypto.randomUUID(),
           "agent-runtime/toolCallId": call.callId,

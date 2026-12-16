@@ -271,11 +271,17 @@ export interface CustomToolSpec {
   requiresApproval?: boolean;
 }
 
+export interface CredentialAttachment {
+  credential: string | null;
+  env?: string;
+  git?: { username: string };
+}
+
 export interface McpServerSpec {
   name: string;
   url: string;
   headers?: Record<string, string>;
-  auth?: { type: "runtime"; tokenFormat?: "legacy" | "rfc9068" };
+  auth?: { type: "runtime"; tokenFormat?: "legacy" | "rfc9068" } | { type: "credential"; credential: string };
   audience?: string;
   allowTools?: string[];
 }
@@ -425,6 +431,7 @@ export interface AgentDetail {
   definition?: string | null;
   tools: CustomToolSpec[];
   mcpServers: McpServerSpec[];
+  credentials?: CredentialAttachment[] | null;
   builtins: BuiltinSuite[];
   /** Only these tools of the enabled suites (absent: every tool). */
   webProviders?: WebProviders | null;
@@ -518,6 +525,7 @@ export interface DefinitionConfig {
   sandbox?: Record<string, unknown> | null;
   skills?: string[];
   mcpServers?: McpServerSpec[];
+  credentials?: CredentialAttachment[] | null;
   tools?: CustomToolSpec[];
   spendLimitUsd?: number;
   idleTtlSeconds?: number;

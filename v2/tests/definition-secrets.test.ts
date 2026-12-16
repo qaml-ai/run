@@ -20,6 +20,13 @@ const tool = {
 };
 const maskedUrl = "https://crm.example/mcp?token=***&region=us";
 
+test("malformed MCP headers from an old definition stay write-only", () => {
+  for (const headers of ["legacy", [["Authorization", "legacy"]]]) {
+    const config = { mcpServers: [{ ...server, headers }] } as unknown as AgentUpsertInput;
+    assert.equal(redactDefinition({ config }).config.mcpServers![0]!.headers, "***");
+  }
+});
+
 test("restores by exact item and header name, preserves edits and removals, and leaves inputs alone", () => {
   const source = {
     mcpServers: [server, { ...server, name: "billing", headers: { Authorization: "fake-billing" } }],

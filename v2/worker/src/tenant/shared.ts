@@ -79,7 +79,8 @@ export interface AgentIndexEntry {
 
 export interface PrepareAgentParams {
   origin?: import("../admission-events.ts").AdmissionOrigin;
-  credKind: "tenant" | "agent" | "admin";
+  /** OAuth: the Worker verified both agents and credential:write. */
+  credKind: "tenant" | "agent" | "admin" | "oauth";
   tokenHash?: string;
   agentIdFromToken?: string;
   key: string;
@@ -131,6 +132,7 @@ export interface PreparedAgent {
    * scope. Absent from code before that check, so the Worker refuses the attachment (503) rather than skip it.
    */
   credentialScopeChecked?: true;
+  mcpCredentialScopeChecked?: true;
   /** True: this object also checked the scope for `githubRepos[].credential` references (absent before: 503). */
   githubCredentialScopeChecked?: true;
 }

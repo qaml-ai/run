@@ -402,6 +402,71 @@ test("hosted MCP consent and tokens follow the active team and the signed-in per
   assert.ok(signedOut.headers.getSetCookie().some(c => c.startsWith("cr_console=;")));
 });
 
+test("hosted MCP credential consent follows every selected team, including a team outside the active session", async t => {
+  const stack = await startOnboardingStack(t, { vars: { TEAMS_ENABLED: "true" } });
+  const owner = browser(stack);
+  const guest = browser(stack);
+  const email = "credential-guest@example.org";
+  await data(await owner.password("signup", "credential-owner@example.org"), 201);
+  await data(await guest.password("signup", email), 201);
+  const { team: { id: home }, you: { accountId } } = await data(await guest.call("/console/v2/team"));
+  await verifyPasswordEmail(stack, email);
+  const { token } = await owner.invite(email);
+  await data(await guest.call(`/console/auth/invites/${token}/accept`, {}));
+  const shared = (await data(await guest.call("/console/v2/team"))).team.id;
+  const { challenge, verifier } = pkce();
+  const url = new URL(await registerConsentRequest(stack), ORIGIN);
+  url.searchParams.set("code_challenge", challenge);
+  const client_id = url.searchParams.get("client_id")!;
+  const scope = "agents mcp credential:write";
+  const consent = async (fields: Record<string, string>, requested = scope) => {
+    url.searchParams.set("scope", requested);
+    const res = guest.jar.take(await stack.ingress(url.pathname + url.search, { headers: { Cookie: guest.jar.header() } }));
+    const html = await res.text();
+    assert.equal(res.status, 200);
+    assert.ok(html.includes('name="allow_credentials" value="yes">'));
+    const csrf_token = /name="csrf_token" value="([^"]+)"/.exec(html)![1]!;
+    return stack.ingress(url.pathname, {
+      method: "POST", headers: { Cookie: guest.jar.header(), Origin: ORIGIN, "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ ...Object.fromEntries(url.searchParams), csrf_token, decision: "allow", ...fields }).toString(),
+    });
+  };
+  const exchange = async (res: Response) => {
+    assert.equal(res.status, 302);
+    const code = new URL(res.headers.get("location")!).searchParams.get("code")!;
+    const result = await tokenRequest(stack, { grant_type: "authorization_code", client_id, code, code_verifier: verifier });
+    assert.equal(result.status, 200);
+    return result.body;
+  };
+  const optIn = { all_teams: "yes", allow_credentials: "yes" };
+  assert.equal((await consent(optIn)).status, 403);
+  assert.equal((await exchange(await consent({ all_teams: "yes" }))).scope, "agents mcp");
+  const single = await exchange(await consent({ team_id: home, allow_credentials: "yes" }));
+  assert.equal(single.scope, scope);
+  assert.equal((await stack.api(single.access_token, "/v2/credentials")).status, 200);
+
+  await data(await guest.call("/console/auth/teams/switch", { teamId: home }));
+  assert.equal((await consent({ team_id: shared, allow_credentials: "yes" })).status, 403);
+  const role = (role: string) => owner.call("/console/v2/team/members/" + accountId, { role }, "PATCH");
+  await data(await role("admin"));
+  assert.equal((await consent(optIn, "credential:read")).status, 400);
+  const multi = await exchange(await consent(optIn));
+  assert.equal(multi.scope, scope);
+  assert.equal((await stack.api(multi.access_token, "/v2/credentials")).status, 401);
+  const key = "team-test";
+  await callTool(stack, multi.access_token, "credentials_write", { teamId: shared, action: "put_credential", confirm: true,
+    key, value: crypto.randomUUID(), envName: "TEAM_TEST", allowedHosts: ["api.example.com"] });
+  for (const teamId of [home, shared]) {
+    const { credentials } = await callTool(stack, multi.access_token, "credentials_read", { teamId, action: "list_credentials" });
+    assert.deepEqual(credentials.map((c: { key: string }) => c.key), teamId === shared ? [key] : []);
+  }
+  await data(await role("member"));
+  assert.equal((await mcpPost(stack, multi.access_token, { jsonrpc: "2.0", id: 1, method: "tools/list" })).status, 401);
+  const refresh = await tokenRequest(stack, { grant_type: "refresh_token", client_id, refresh_token: multi.refresh_token });
+  assert.equal(refresh.body.error, "invalid_grant");
+  assert.equal((await stack.api(single.access_token, "/v2/credentials")).status, 200);
+});
+
 test("a founder leaving cuts off legacy grants and unredeemed codes while the other founder stays connected", async t => {
   const { AgentCoreWorld, createTenant } = await import("./helpers/agentcore-harness.ts");
   const { CONSOLE_ACCOUNTS_DO_NAME } = await import("../worker/src/tenant/shared.ts");

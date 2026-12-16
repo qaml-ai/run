@@ -68,6 +68,7 @@ const TeamPage = lazyNamed(() => import("@/pages/team"), "TeamPage");
 const TokensPage = lazyNamed(() => import("@/pages/tokens"), "TokensPage");
 const UsagePage = lazyNamed(() => import("@/pages/usage"), "UsagePage");
 const WebhooksPage = lazyNamed(() => import("@/pages/webhooks"), "WebhooksPage");
+const CredentialsPage = lazyNamed(() => import("@/pages/credential-store"), "CredentialsPage");
 
 /** While setup is open, unfinished steps refresh this often. Get started also polls every 3s while step 3 waits. */
 const SETUP_POLL_MS = 30_000;
@@ -297,6 +298,8 @@ function Console({ me }: { me: Me }) {
     <ChannelsPage />
   ) : route.page === "webhooks" ? (
     <WebhooksPage />
+  ) : route.page === "credentials" ? (
+    isAdmin(me) ? <CredentialsPage /> : <p>Only team admins can manage credentials and vaults.</p>
   ) : route.page === "account" ? (
     <AccountPage me={me} />
   ) : route.page === "api-keys" ? (
