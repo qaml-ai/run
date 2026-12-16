@@ -40,7 +40,7 @@ on 2026-11-21 and answers `410 V1_OPERATION_RETIRED`.
 creates your account:
 
 ```sh
-claude mcp add --transport http camelrun https://run.camelai.com/mcp   # then /mcp in Claude Code
+claude mcp add --scope user --transport http camelrun https://run.camelai.com/mcp   # then /mcp in Claude Code
 codex mcp add camelrun --url https://run.camelai.com/mcp && codex mcp login camelrun
 ```
 

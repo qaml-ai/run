@@ -666,7 +666,7 @@ describe("Get started page", () => {
     const panel = within(screen.getByRole("tabpanel", { name: "MCP" }));
     const mcpUrl = `${location.origin}/mcp`;
     for (const [client, command, label] of [
-      ["Claude Code", `claude mcp add --transport http camelrun ${mcpUrl}`, "Copy Claude Code command"],
+      ["Claude Code", `claude mcp add --scope user --transport http camelrun ${mcpUrl}`, "Copy Claude Code command"],
       ["Codex", `codex mcp add camelrun --url ${mcpUrl} && codex mcp login camelrun`, "Copy Codex command"],
       ["ChatGPT & Cursor", mcpUrl, "Copy MCP URL"],
     ]) {

@@ -285,3 +285,19 @@
   html { background-color: #0b0b0c; }
 }
 
+
+/* The MCP nudge (components/mcp-nudge.tsx): the coding agent's name rolls up out of its line as the next rolls in.
+   Under reduced motion the card shows one still name and a whole prompt instead. */
+@keyframes nudge-word-in {
+	from { transform: translateY(85%); opacity: 0; filter: blur(2px); }
+	to { transform: none; opacity: 1; filter: none; }
+}
+@keyframes nudge-word-out {
+	from { transform: none; opacity: 1; filter: none; }
+	to { transform: translateY(-85%); opacity: 0; filter: blur(2px); }
+}
+.nudge-word-in { animation: nudge-word-in 480ms cubic-bezier(0.22, 1, 0.36, 1) both; }
+.nudge-word-out { animation: nudge-word-out 480ms cubic-bezier(0.22, 1, 0.36, 1) both; }
+@media (prefers-reduced-motion: reduce) {
+	.nudge-word-in, .nudge-word-out { animation: none !important; }
+}

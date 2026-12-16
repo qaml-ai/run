@@ -12,6 +12,7 @@ import { useAgentPreviews } from "@/lib/agent-previews";
 import { onStarterCredit, STARTER_MODEL, starterCredit } from "@/components/billing-banner";
 import { api, ApiError, canonicalApiOrigin, type AgentSummary, type Billing, type RunRecord, type StoredMessage } from "@/lib/api";
 import { formatUsd, formatUsdPrecise } from "@/lib/format";
+import { claudeCodeCommand } from "@/lib/mcp-nudge";
 import { FIRST_AGENT_KEY, PLAYGROUND_KEY } from "@/lib/onboarding";
 import { Link } from "@/lib/router";
 import { cn } from "@/lib/utils";
@@ -614,7 +615,7 @@ export function CallFromCode({ apiKey, hasKeys, done, agent, fromCode = true, bi
         </TabsContent>
         <TabsContent value="mcp" className="flex min-w-0 flex-col gap-3">
           <div className="flex flex-col gap-1.5">
-            <RunCommand client="Claude Code" command={`claude mcp add --transport http camelrun ${mcpUrl}`} />
+            <RunCommand client="Claude Code" command={claudeCodeCommand(mcpUrl)} />
             <p className="text-muted-foreground text-[13px]/5">Then open Claude Code and run <code className={MONO}>/mcp</code> to sign in.</p>
           </div>
           <RunCommand client="Codex" command={`codex mcp add camelrun --url ${mcpUrl} && codex mcp login camelrun`} />
