@@ -413,6 +413,71 @@ test("Hosted MCP agent/definition/whoami parity, OAuth boundaries, and bounded p
     }
   });
 
+  await t.test("create_definition only creates text templates, refuses overwrites and never connects Telegram", async () => {
+    const listed = await mcpRpc(h.origin, oauthAdmin, "tools/list", {});
+    const tools = listed.msg.result.tools as Array<{
+      name: string;
+      inputSchema: { properties: Record<string, unknown>; additionalProperties?: boolean; required: string[] };
+      annotations: { readOnlyHint?: boolean; destructiveHint?: boolean; openWorldHint?: boolean };
+    }>;
+    const simple = tools.find((tool) => tool.name === "create_definition")!;
+    assert.deepEqual(Object.keys(simple.inputSchema.properties).sort(), ["instructions", "slug"]);
+    assert.deepEqual([...simple.inputSchema.required].sort(), ["instructions", "slug"]);
+    assert.equal(simple.inputSchema.additionalProperties, false);
+    assert.equal(simple.annotations.readOnlyHint, false);
+    assert.equal(simple.annotations.destructiveHint, false);
+    assert.equal(simple.annotations.openWorldHint, false);
+    assert.equal(tools.find((tool) => tool.name === "upsert_definition")?.annotations.destructiveHint, true);
+
+    const slug = "private-changelog";
+    const before = (await tenant.listAgents({ limit: 1 })).total;
+    const created = await mcpCall(h.origin, oauthAdmin, "create_definition", { slug, instructions: "Draft three bullets." });
+    assert.equal(created.isError, false, created.text);
+    assert.deepEqual(created.json, { slug, telegramSetupUrl: `${h.origin}/console/integrations/channels` });
+    assert.equal((await tenant.listAgents({ limit: 1 })).total, before, "does not create an agent or start a run");
+    // Snapshot data crossing the Durable Object RPC boundary, not proxy identity.
+    const original = JSON.stringify(await tenant.getDefinition(slug));
+    assert.equal(JSON.parse(original)?.config.instructions, "Draft three bullets.");
+    const conflict = await mcpCall(h.origin, oauthAdmin, "create_definition", { slug, instructions: "Overwrite." });
+    assert.equal(conflict.isError, true);
+    assert.match(conflict.text, /definition_exists|already exists/i);
+    assert.equal(JSON.stringify(await tenant.getDefinition(slug)), original);
+    const otherTenant = await mcpCall(h.origin, memberPersonal.apiKey, "get_definition", { slug });
+    assert.equal(otherTenant.isError, true);
+    assert.doesNotMatch(otherTenant.text, /Draft three bullets/);
+
+    const readOnly = await api("POST", "/v2/tokens", { name: "definition-readonly", scopes: ["mcp", "definitions:read"] });
+    assert.equal(readOnly.status, 201, readOnly.text);
+    const forbidden = await mcpCall(h.origin, String(readOnly.json.token), "create_definition", { slug: "read-only-attempt", instructions: "No write." });
+    assert.equal(forbidden.isError, true);
+    assert.equal(await tenant.getDefinition("read-only-attempt"), null);
+
+    const refusedArgs = [
+      { slug: "wrong-shape", instructions: "Something harmless.", message: "Do not start a run." },
+      { slug: "wrong-shape", instructions: "Something harmless.", credentials: ["test"] },
+    ];
+    for (const args of refusedArgs) {
+      const refused = await mcpCall(h.origin, oauthAdmin, "create_definition", args);
+      assert.equal(refused.isError, true, refused.text);
+    }
+    assert.equal(await tenant.getDefinition("wrong-shape"), null);
+    const fakeBotToken = "123456789:" + "A".repeat(35);
+    const refusedToken = await mcpCall(h.origin, oauthAdmin, "create_definition", {
+      slug: "do-not-store-token", instructions: `Use this bot token: ${fakeBotToken}`,
+    });
+    assert.equal(refusedToken.isError, true);
+    assert.match(refusedToken.text, /signed-in Channels console/);
+    assert.ok(!refusedToken.text.includes(fakeBotToken));
+    assert.equal(await tenant.getDefinition("do-not-store-token"), null);
+
+    const race = await Promise.all(["First.", "Second."].map((instructions) => mcpCall(h.origin, oauthAdmin, "create_definition", {
+      slug: "one-def-only", instructions,
+    })));
+    assert.equal(race.filter((result) => !result.isError).length, 1);
+    assert.match(race.find((result) => result.isError)!.text, /definition_exists|already exists/i);
+    assert.equal((await tenant.getDefinition("one-def-only"))?.config.instructions, race[0].isError ? "Second." : "First.");
+  });
+
   await t.test("upsert_definition covers full PUT /v2/definitions/:slug parity, ifNoneMatch, secretsFrom, and credential scope rules", async () => {
     const childDef = await mcpCall(h.origin, apiKey, "upsert_definition", { slug: "child-worker", instructions: "worker" });
     assert.equal(childDef.isError, false, childDef.text);
