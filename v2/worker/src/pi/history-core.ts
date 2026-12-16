@@ -93,7 +93,7 @@ export function indexDocs(sql: HistorySql, docs: readonly HistoryDoc[], through:
     run(`INSERT INTO camelrun_history_fts (rowid, body) VALUES (?, ?)`, doc.entryId, text);
     n++;
   }
-  // V2-L72. Advance all three counters in one row in the page transaction.
+  // V2-L73. Advance all three counters in one row in the page transaction.
   // Keep the original high-water key so older readers can resume after rollback.
   sql.exec(
     `INSERT INTO camelrun_history_state (k, v, messages, writes) VALUES ('scanned_through', ?, ?, ?)

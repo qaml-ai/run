@@ -24,7 +24,7 @@ const BG = BACKGROUND_CONTEXT;
 /** pi's tables in the object's SQLite database: `pi_entries`, `pi_tasks`, ... The prefix existing objects use. */
 const PI_STORAGE_PREFIX = "pi_";
 
-// V2-L72. Pi's v3 revisions are addressed only by (document_id, seq). Store
+// V2-L73. Pi's v3 revisions are addressed only by (document_id, seq). Store
 // them directly under that key. Never rebuild an existing history or duplicate
 // the upstream table definition. The emptiness check and DDL are atomic.
 function compactEmptyRevisions(storage: DurableObjectStorage): void {
@@ -34,7 +34,10 @@ function compactEmptyRevisions(storage: DurableObjectStorage): void {
     const [table] = sql.exec<{ sql: string }>(`SELECT sql FROM sqlite_master
       WHERE type = 'table' AND name = 'pi_document_revisions' AND sql LIKE '%) STRICT'
         AND (SELECT version FROM pi_durable_schema) = 3`).toArray();
-    if (table) sql.exec(`DROP TABLE pi_document_revisions; ${table.sql}, WITHOUT ROWID`);
+    if (table) {
+      sql.exec("DROP TABLE pi_document_revisions");
+      sql.exec(`${table.sql}, WITHOUT ROWID`);
+    }
   });
 }
 

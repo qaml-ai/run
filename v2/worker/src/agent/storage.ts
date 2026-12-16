@@ -506,7 +506,7 @@ function ensureColumns(sql: SqlStorage, table: string, specs: ReadonlyArray<read
         WHERE status IN ('queued', 'running', 'input_required')`);
   }
   ensureRunSettlementColumn(t.ctx.storage.sql);
-  // V2-L72. Keep the legacy UNIQUE constraint where present. On new agents
+  // V2-L73. Keep the legacy UNIQUE constraint where present. On new agents
   // requests without an idempotency key need no index entry.
   if (!t.ctx.storage.sql.exec(`SELECT 1 FROM pragma_index_list('runs') i JOIN pragma_index_info(i.name) c
       WHERE i.origin = 'u' AND c.name = 'idempotency_key'`).toArray().length) {

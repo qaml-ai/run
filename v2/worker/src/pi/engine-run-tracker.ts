@@ -784,7 +784,7 @@ export function streamPartial(t: Engine, taskId: number, message: AssistantMessa
   publishLiveProgress(t, tracker, events);
 }
 
-// V2-L72. Fan out every live frame through the resident replay buffer. Save the
+// V2-L73. Fan out every live frame through the resident replay buffer. Save the
 // first prefix of each attempt, then checkpoint at most every five seconds.
 // Tools, resets, committed entries and billing still have their own barriers.
 function publishLiveProgress(t: Engine, tracker: ActiveRunTracker, events: RunProgressEvent[]): void {
