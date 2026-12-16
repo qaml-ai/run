@@ -7,6 +7,7 @@
  *
  *   run seen              → agent.session.turn.created (+ turn.in_progress), agent.session.in_progress
  *   text_delta            → turn.item.added (message in progress), content_part.added, output_text.delta
+ *   text_reset            → rewind the preview, resume at the first unseen character or replace at output_text.done
  *   history message       → turn.item.added / turn.item.done; an assistant message also streams the text its
  *                           deltas have not brought yet (all of it when none arrived) as one output_text.delta, then
  *                           output_text.done and content_part.done
@@ -28,6 +29,7 @@
 import { randomId } from "../../crypto.ts";
 import type { RunRecord } from "../../types.ts";
 import { openCodemodeSeq } from "../codemode-history.ts";
+import { MessagePreview, textUpdate, type TextUpdate } from "../message-preview.ts";
 import {
   isTerminalTurn,
   ItemBuilder,
@@ -117,7 +119,7 @@ function sessionStatusOf(session: Json): string {
 }
 
 /** The assistant message a turn is streaming (its text deltas so far), per turn. */
-type Live = Map<string, { id: string; index: number; text: string }>;
+type Live = Map<string, { id: string; index: number; preview: MessagePreview }>;
 
 /** One write, placed at `at` (ms) among the others of the same re-read. */
 interface Step {
@@ -298,7 +300,8 @@ export async function sessionEventStream(deps: StreamDeps, opts: StreamOptions):
   // Text a turn committed that its deltas may still bring: the history (read over RPC) can be ahead of the event
   // WebSocket, and a committed message's unstreamed tail goes out as a delta when it commits. Such a delta belongs to
   // a message already done; it does not open another.
-  const committed = new WeakMap<Live, Map<string, string>>();
+  // null means a reset arrived after commit. Ignore the retry's frames until the next generation.
+  const committed = new WeakMap<Live, Map<string, string | null>>();
   const committedOf = (lives: Live) => {
     let m = committed.get(lives);
     if (!m) committed.set(lives, (m = new Map()));
@@ -313,9 +316,11 @@ export async function sessionEventStream(deps: StreamDeps, opts: StreamOptions):
     if (item.type === "message" && item.role === "assistant") {
       const live = lives.get(b.turnId);
       const text = String(((item.content as Json[])[0] ?? {}).text ?? "");
-      const ahead = live ? (text.startsWith(live.text) ? text.slice(live.text.length) : "") : text;
+      const sent = live?.preview.sent ?? "";
+      const ahead = text.startsWith(sent) ? text.slice(sent.length) : "";
       // The deltas still to come for this text (the history read can be ahead of the event WebSocket) are dropped.
-      committedOf(lives).set(b.turnId, ahead);
+      const received = live?.preview.text ?? "";
+      committedOf(lives).set(b.turnId, sent === received ? ahead : text.startsWith(received) ? text.slice(received.length) : null);
       const common = { session_id: deps.sessionId, turn_id: b.turnId, item_id: item.id, output_index: b.outputIndex, content_index: 0 };
       if (live) {
         lives.delete(b.turnId);
@@ -326,7 +331,7 @@ export async function sessionEventStream(deps: StreamDeps, opts: StreamOptions):
         write({ type: "agent.session.turn.item.added", session_id: deps.sessionId, turn_id: b.turnId, output_index: b.outputIndex, item: { ...item, content: [], status: "in_progress" } });
         write({ type: "agent.session.turn.content_part.added", ...common, part: { type: "output_text", text: "" } });
       }
-      // What the deltas did not bring yet goes out as one delta, so the deltas always add up to the message.
+      // Only append to a matching preview. A divergent retry replaces it below in the same item's done events.
       if (ahead) write({ type: "agent.session.turn.output_text.delta", ...common, delta: ahead });
       write({ type: "agent.session.turn.output_text.done", ...common, text });
       write({ type: "agent.session.turn.content_part.done", ...common, part: { type: "output_text", text } });
@@ -340,11 +345,15 @@ export async function sessionEventStream(deps: StreamDeps, opts: StreamOptions):
     write({ type: "agent.session.turn.item.added", session_id: deps.sessionId, turn_id: b.turnId, output_index: b.outputIndex, item: b.item });
   };
 
-  const delta = (runId: string, rawText: string, lives: Live = open, b: ItemBuilder = builder) => {
-    let text = rawText;
+  const updatePreview = (runId: string, update: TextUpdate, lives: Live = open, b: ItemBuilder = builder) => {
+    let { text } = update;
     let live = lives.get(runId);
     if (!live) {
-      const ahead = committedOf(lives).get(runId) ?? "";
+      const ahead = committedOf(lives).get(runId);
+      if (ahead === null || (update.reset && ahead !== undefined)) {
+        committedOf(lives).set(runId, null);
+        return;
+      }
       if (ahead && ahead.startsWith(text)) {
         committedOf(lives).set(runId, ahead.slice(text.length));
         return;
@@ -352,11 +361,11 @@ export async function sessionEventStream(deps: StreamDeps, opts: StreamOptions):
       if (ahead && text.startsWith(ahead)) text = text.slice(ahead.length);
       committedOf(lives).delete(runId);
     }
-    if (!text) return;
+    if (!text && !live) return;
     const common = (l: { id: string; index: number }) => ({ session_id: deps.sessionId, turn_id: runId, item_id: l.id, output_index: l.index, content_index: 0 });
     if (!live) {
       const at = b.nextId(runId);
-      live = { ...at, text: "" };
+      live = { ...at, preview: new MessagePreview() };
       lives.set(runId, live);
       write({
         type: "agent.session.turn.item.added",
@@ -367,8 +376,8 @@ export async function sessionEventStream(deps: StreamDeps, opts: StreamOptions):
       });
       write({ type: "agent.session.turn.content_part.added", ...common(live), part: { type: "output_text", text: "" } });
     }
-    live.text += text;
-    write({ type: "agent.session.turn.output_text.delta", ...common(live), delta: text });
+    const delta = live.preview.update({ text, reset: update.reset });
+    if (delta) write({ type: "agent.session.turn.output_text.delta", ...common(live), delta });
   };
 
   /** A turn that ended with a message still streaming: that message ends with what it streamed. */
@@ -377,14 +386,15 @@ export async function sessionEventStream(deps: StreamDeps, opts: StreamOptions):
     if (!live) return;
     lives.delete(runId);
     const common = { session_id: deps.sessionId, turn_id: runId, item_id: live.id, output_index: live.index, content_index: 0 };
-    write({ type: "agent.session.turn.output_text.done", ...common, text: live.text });
-    write({ type: "agent.session.turn.content_part.done", ...common, part: { type: "output_text", text: live.text } });
+    const { text } = live.preview;
+    write({ type: "agent.session.turn.output_text.done", ...common, text });
+    write({ type: "agent.session.turn.content_part.done", ...common, part: { type: "output_text", text } });
     write({
       type: "agent.session.turn.item.done",
       session_id: deps.sessionId,
       turn_id: runId,
       output_index: live.index,
-      item: { id: live.id, type: "message", role: "assistant", content: [{ type: "output_text", text: live.text }], phase: "final_answer", status: status === "completed" ? "completed" : "incomplete", turn_id: runId },
+      item: { id: live.id, type: "message", role: "assistant", content: [{ type: "output_text", text }], phase: "final_answer", status: status === "completed" ? "completed" : "incomplete", turn_id: runId },
     });
   };
 
@@ -424,10 +434,10 @@ export async function sessionEventStream(deps: StreamDeps, opts: StreamOptions):
         ws.addEventListener("message", ({ data }) => {
           const frame = parseFrame(data);
           if (!frame) return;
-          if (frame.event!.type === "text_delta") {
+          const update = textUpdate(frame.event);
+          if (update) {
             const runId = frame.runId;
-            const text = String(frame.event!.data?.delta ?? "");
-            if (runId) enqueue(async () => childDelta(t, runId, text));
+            if (runId) enqueue(async () => childPreview(t, runId, update));
             return;
           }
           t.dirty = true;
@@ -454,10 +464,10 @@ export async function sessionEventStream(deps: StreamDeps, opts: StreamOptions):
   };
 
   /** A subagent's text delta, once its turn has been announced (until then its message goes out whole, when done). */
-  const childDelta = (t: ChildTrack, runId: string, text: string) => {
+  const childPreview = (t: ChildTrack, runId: string, update: TextUpdate) => {
     const turnId = t.aliases.get(runId) ?? runId;
     if (!t.announced || !t.turnStatus.has(turnId) || TERMINAL_RUN.has(t.turnStatus.get(turnId)!)) return;
-    delta(turnId, text, t.open, t.builder);
+    updatePreview(turnId, update, t.open, t.builder);
   };
 
   // Working: a turn not ended yet, or recorded as running with no turn seen. (A spawned child's row stays `running`
@@ -721,15 +731,15 @@ export async function sessionEventStream(deps: StreamDeps, opts: StreamOptions):
     ws.addEventListener("message", ({ data }) => {
       const frame = parseFrame(data);
       if (!frame?.event?.type) return;
-      if (frame.event.type === "text_delta") {
+      const update = textUpdate(frame.event);
+      if (update) {
         const runId = frame.runId;
-        const text = String(frame.event.data?.delta ?? "");
         if (runId) {
           enqueue(async () => {
             // A steering run's text is its turn's; a turn that ended has said everything.
             const turnId = aliases.get(runId) ?? runId;
             if (isTerminalTurn(String(turnStatus.get(turnId) ?? ""))) return;
-            delta(turnId, text);
+            updatePreview(turnId, update);
           });
         }
         return;

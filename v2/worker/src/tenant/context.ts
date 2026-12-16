@@ -46,6 +46,7 @@ export interface TenantInternals {
   mayHaveAdmissionQueue: boolean;
   admissionAlarmDirty?: boolean;
   nextSlotSweepAt?: number;
+  slotSweepAfter?: string;
   readonly statelessAdmissionWaiters: Map<string, Set<(outcome: StatelessWaitOutcome) => void>>;
   readonly statelessAdmissionFailures: Map<string, { code: string; message: string }>;
 }

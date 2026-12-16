@@ -18,6 +18,8 @@ export interface AgentTransport {
 
 export type AgentRunStream<TOutput = unknown> = AsyncGenerator<AgentEvent, RunRecord<TOutput>, void> & {
   readonly result: Promise<RunRecord<TOutput>>;
+  /** The whole live preview, replaced on text_reset. On completion this is the run's final text. */
+  readonly text: string;
 };
 
 const ACTIVE_STATUSES = new Set(["queued", "running"]);
@@ -223,6 +225,8 @@ export class AgentHandle {
               for await (const ev of events) {
                 if (ev.runId && ev.runId !== submitted.id) continue;
                 if (ev.seq > 0) { if (ev.seq <= cursor) continue; cursor = ev.seq; }
+                if (ev.type === "text_delta" && typeof ev.delta === "string") stream.text += ev.delta;
+                if ((ev.type === "text_reset" || ev.type === "run_completed") && typeof ev.text === "string") stream.text = ev.text;
                 yield ev;
                 if (isTerminalAgentEvent(ev)) { terminal = true; break; }
               }
@@ -251,6 +255,8 @@ export class AgentHandle {
         }
 
         finalRun ??= await self.getRun<TOutput>(submitted.id);
+        // A poll can win the race with the last frame, or a reconnect can miss an ephemeral reset.
+        if (finalRun.status === "completed") stream.text = finalRun.text;
         if (finalRun.status === "failed" && options?.throwOnError === true) {
           const msg = typeof finalRun.error === "string" ? finalRun.error : finalRun.error?.message ?? `Run ${finalRun.id} failed`;
           throw new CamelRunError(msg, { code: "run_failed", run: finalRun });
@@ -259,7 +265,8 @@ export class AgentHandle {
         return finalRun;
       } catch (err) { rejectResult(err); throw err; }
     }
-    return Object.assign(gen(), { result: resultPromise });
+    const stream = Object.assign(gen(), { result: resultPromise, text: "" });
+    return stream;
   }
 
   getRun<TOutput = unknown>(runId: string, options?: RunReadOptions): Promise<RunRecord<TOutput>> {

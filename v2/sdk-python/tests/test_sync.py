@@ -203,6 +203,22 @@ def test_stream_parses_sse_filters_and_stops_at_terminal(api: FakeAPI, client: C
     assert dict(events_req.url.params) == {"after": "0", "runId": "run_1"}
 
 
+def test_stream_replaces_preview_on_reset_and_completion(api: FakeAPI, client: CamelRun) -> None:
+    agent = handle(api, client)
+    api.add("POST", "/v2/agents/agt_1/runs", json_response(run_record("run_1", "queued")))
+    body = (
+        sse_frame(1, "run_1", "text_delta", {"delta": "draft"})
+        + sse_frame(2, "run_1", "text_reset", {"text": "dr"})
+        + sse_frame(3, "run_1", "text_reset", {"text": ""})
+        + sse_frame(4, "run_1", "text_delta", {"delta": "new"})
+    )
+    api.add("GET", "/v2/agents/agt_1/events", sse_response(body))
+    api.add("GET", "/v2/agents/agt_1/runs/run_1", json_response(run_record("run_1", "completed", text="new answer")))
+    stream = agent.stream("Hi")
+    assert [stream.text for _ in stream] == ["draft", "dr", "", "new"]
+    assert stream.text == "new answer"
+
+
 def test_stream_reconnects_after_drop(api: FakeAPI, client: CamelRun) -> None:
     agent = handle(api, client)
     api.add("POST", "/v2/agents/agt_1/runs", json_response(run_record("run_1", "queued")))

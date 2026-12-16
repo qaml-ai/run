@@ -814,7 +814,12 @@ function createProgressReporter(extra: McpExtra) {
     send,
     event(ev: { type: string; data: Record<string, unknown> }) {
       if (ev.type === "message_start" || ev.type === "run_started" || ev.type === "run_resumed") said = "";
-      else if (ev.type === "text_delta" && typeof ev.data.delta === "string") {
+      else if (ev.type === "text_reset" && typeof ev.data.text === "string") {
+        // Replace even a just-sent preview, then let the first regenerated delta through immediately.
+        said = ev.data.text.slice(-200);
+        send(said || "Working…");
+        lastTextSent = 0;
+      } else if (ev.type === "text_delta" && typeof ev.data.delta === "string") {
         said = (said + ev.data.delta).slice(-200);
         if (Date.now() - lastTextSent >= TEXT_EVERY_MS) {
           lastTextSent = Date.now();

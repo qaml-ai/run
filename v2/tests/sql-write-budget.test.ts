@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -18,6 +18,20 @@ import { teardownAll } from "./helpers/local-camelfs.ts";
  */
 
 const TOOL_NAME = "budget_tool";
+const DROPPED_PI_INDEXES = [
+  "pi_tasks_by_background", "pi_tasks_by_abort_requested", "pi_tasks_by_conversation", "pi_tasks_by_kind",
+  "pi_submissions_by_conversation", "pi_documents_by_scope_kind", "pi_document_revisions_by_kind",
+];
+const PI_AUDIT = "Recheck the seven indexes dropped in pi/harness-host.ts against Pi's readers and migrations before updating the guard";
+
+test("V2-L71: the installed Pi readers are the ones audited for the seven dropped indexes", () => {
+  // A change to a reader need not bump pi_durable_schema. Resolve the actual
+  // installed package, since package.json allows later minor versions.
+  const manifest = new URL("../package.json", import.meta.resolve("@earendil-works/pi-durable"));
+  const pkg = JSON.parse(readFileSync(manifest, "utf8"));
+  assert.equal(pkg.name, "@earendil-works/pi-durable");
+  assert.equal(pkg.version, "1.10.0", PI_AUDIT);
+});
 
 interface Stat { sql: string; calls: number; rowsRead: number; rowsWritten: number }
 interface Totals { read: number; written: number; stats: Stat[]; storage: Stat[] }
@@ -47,13 +61,15 @@ function sum(all: Stat[]): Totals {
 }
 
 test("DO SQLite rows written and read per run stay within budget", { timeout: 180_000 }, (t) => runBudget(t));
+test("DO SQLite writes after upgrade and rollback", { timeout: 90_000 }, (t) => runBudget(t, "layouts"));
 
 for (const streams of ["runs", "all"] as const) {
   const label = streams === "runs" ? "runs only" : "runs, calls and errors";
   test(`DO SQLite writes per model call (${label})`, { timeout: 90_000 }, (t) => runBudget(t, streams));
 }
 
-async function runBudget(t: TestContext, streams?: "runs" | "all") {
+async function runBudget(t: TestContext, mode?: "runs" | "all" | "layouts") {
+  const streams = mode === "layouts" ? undefined : mode;
   const directory = mkdtempSync(join(tmpdir(), "camelrun-sql-budget-"));
   const config = join(directory, "wrangler.json");
   let customCalls = 0;
@@ -116,6 +132,13 @@ async function runBudget(t: TestContext, streams?: "runs" | "all") {
         sendChunk(res, body.model, { content: `${i} ` }, null);
       }
       sendChunk(res, body.model, {}, "stop");
+      return;
+    }
+    if (/pipeline-error/.test(userText) && !done) {
+      sendChunk(res, body.model, { role: "assistant", tool_calls: [{
+        index: 0, id: "call_missing", type: "function",
+        function: { name: "history_read", arguments: JSON.stringify({ storeId: "missing_store", entryId: 1 }) },
+      }] }, "tool_calls");
       return;
     }
     if ((/custom-run/.test(userText) && !done) || (/tool-loop/.test(userText) && done < 3)) {
@@ -292,6 +315,10 @@ async function runBudget(t: TestContext, streams?: "runs" | "all") {
     // Meter one successful model call with the runs stream on in both cases. Keep the
     // original budgets below unchanged and bound the two outboxes independently.
     await warm(agent);
+    const coverage = () => call<{
+      streams: Record<"calls" | "errors", { sentCount: number }>; queueDepth: number; droppedCount: number;
+    }>("tenant", tenantId, "coverage");
+    const initial = await coverage();
     const before = modelCalls;
     const m = await measure("one plain text turn");
     assert.equal(modelCalls - before, 1);
@@ -308,9 +335,93 @@ async function runBudget(t: TestContext, streams?: "runs" | "all") {
       assert.ok(pending > 0 && pending <= 6, `AgentDO call staging wrote ${pending} rows`);
       assert.ok(outbox > 0 && outbox <= 5, `TenantDO call outbox wrote ${outbox} rows`);
       assert.equal(sent, 1, "TenantDO recorded a successful pipeline send");
+      const after = await coverage();
+      assert.equal(after.streams.calls.sentCount - initial.streams.calls.sentCount, 1);
+      // Measured 113 writes for a text turn and 197 for two model calls,
+      // a failed tool and its error. Include alarms and delivery in both.
+      assert.ok(total <= 120, `pipeline rows written: ${total}`);
+      const recovered = report("pipelines-error", 2, await measure("pipeline-error"));
+      const delivered = await coverage();
+      assert.equal(delivered.streams.calls.sentCount - after.streams.calls.sentCount, 3);
+      assert.equal(delivered.streams.errors.sentCount - after.streams.errors.sentCount, 1);
+      assert.equal(delivered.queueDepth, 0);
+      assert.equal(delivered.droppedCount, 0);
+      assert.ok(recovered <= 205, `pipeline recovery rows written: ${recovered}`);
     }
     return;
   }
+  const key = { idempotencyKey: "replayed" };
+
+  if (mode === "layouts") {
+    // Reopen the same DO in both directions. A populated legacy object keeps
+    // its rowid tables, UNIQUE constraint and AUTOINCREMENT. Rollback opens a
+    // fresh-layout object without recreating Pi's indexes or losing progress.
+    for (const direction of ["upgrade", "rollback"] as const) {
+      const upgrade = direction === "upgrade";
+      const subject = upgrade ? agent : await makeAgent("sql-budget-rollback");
+      const reopen = (mode: "legacy" | "current") => call("agent", subject.id, "reopen", "?mode=" + mode);
+      const select = async <T>(sql: string) => (await call<T[]>("agent", subject.id, "select", "?q=" + encodeURIComponent(sql)))[0]!;
+      const historyIndex = () => call<{ messages: number; scannedThrough: number }>("agent", subject.id, "history-index");
+      const checkLayout = async (preUpgrade: boolean) => {
+        const indexes = (await call<{ name: string }[]>("agent", subject.id, "indexes")).map(i => i.name);
+        assert.deepEqual(DROPPED_PI_INDEXES.filter(i => indexes.includes(i)), preUpgrade ? DROPPED_PI_INDEXES : []);
+        assert.equal(indexes.includes("idx_runs_unsettled"), !preUpgrade);
+        assert.equal(indexes.includes("idx_runs_idempotency"), !upgrade);
+        const { columns } = await select<{ columns: number }>("SELECT count(*) AS columns FROM pragma_table_info('camelrun_history_state')");
+        assert.equal(columns, preUpgrade ? 2 : 4);
+        const { tableSql } = await select<{ tableSql: string }>(`SELECT group_concat(sql) AS tableSql FROM sqlite_master
+          WHERE type = 'table' AND name IN ('runs', 'events', 'pi_document_revisions')`);
+        assert.equal(tableSql.includes("AUTOINCREMENT"), upgrade);
+        assert.equal(tableSql.includes("idempotency_key TEXT UNIQUE"), upgrade);
+        assert.equal(tableSql.includes("WITHOUT ROWID"), !upgrade);
+      };
+      if (upgrade) await reopen("legacy");
+      const prior = await subject.run("before restart", key);
+      assert.equal(prior.status, "completed");
+      await new Promise(r => setTimeout(r, 1_500));
+      const before = await subject.history();
+      assert.equal(before.length, 2);
+      const firstIndex = await historyIndex();
+      assert.equal(firstIndex.messages, 2);
+      const { reserved } = await select<{ reserved: number }>("SELECT CAST(v AS INTEGER) AS reserved FROM runtime_kv WHERE k = 'event_seq_reserved_until'");
+      // Pi replaces current-only bases in place. Check document identity and
+      // the commit sequence, since the number of rows can stay constant.
+      const revisions = () => select<{ ids: string; seq: number }>(`SELECT group_concat(document_id) AS ids, max(seq) AS seq
+        FROM (SELECT document_id, max(seq) AS seq FROM pi_document_revisions GROUP BY document_id ORDER BY document_id)`);
+      const previous = await revisions();
+      assert.ok(previous.ids && previous.seq > 0);
+      await checkLayout(upgrade);
+      await reopen(upgrade ? "current" : "legacy");
+      assert.equal((await subject.run("before restart", key)).id, prior.id);
+      assert.deepEqual(await subject.history(), before);
+      assert.equal((await historyIndex()).scannedThrough, firstIndex.scannedThrough);
+      const measured = await measure("after restart", subject);
+      const writes = report(direction, 1, measured);
+      await checkLayout(false);
+      const current = await revisions();
+      assert.equal(current.ids, previous.ids);
+      assert.ok(current.seq > previous.seq);
+      const history = await subject.history();
+      assert.deepEqual(history.slice(0, 2), before);
+      assert.equal(history.length, 4);
+      const events = await subject.events({ after: reserved });
+      assert.ok(events.some(e => e.type === "run_completed" && e.runId !== prior.id && e.seq > reserved));
+      assert.ok((await historyIndex()).scannedThrough > firstIndex.scannedThrough);
+      if (!upgrade) {
+        // Prove the old writer actually ran against the new tables.
+        const wrote = (prefix: string) => measured.agent.stats.some(s => s.sql.startsWith(prefix) && s.rowsWritten > 0);
+        assert.ok(wrote("INSERT OR REPLACE INTO runtime_kv (k, v) VALUES ('event_seq_reserved_until'"));
+        assert.ok(wrote("INSERT INTO camelrun_history_state (k, v) VALUES"));
+        await reopen("current");
+      }
+      assert.equal((await historyIndex()).messages, 4, "count pages indexed by both worker versions");
+      // Cold Pi open included. Measured 106–107 writes on upgrade and 103 on rollback.
+      assert.ok(writes <= (upgrade ? 112 : 109), `${direction} rows written: ${writes}`);
+      assert.ok(measured.agent.read <= (upgrade ? 575 : 450), `${direction} AgentDO reads: ${measured.agent.read}`);
+    }
+    return;
+  }
+
   const baseline = await makeAgent("sql-budget-before");
   await call("agent", baseline.id, "disable-reports");
   await warm(baseline);
@@ -352,7 +463,7 @@ async function runBudget(t: TestContext, streams?: "runs" | "all") {
   // V2-L71. Recheck Pi's SQLite readers if upstream changes its schema. Verify
   // scheduler/recovery lookups, first-tool timing and backwards base seeks in workerd.
   const schema = await call<{ version: number }[]>("agent", fresh.id, "select", "?q=SELECT+version+FROM+pi_durable_schema");
-  assert.equal(schema[0]?.version, 3, "audit Pi indexes in harness-host.ts for the new schema");
+  assert.equal(schema[0]?.version, 3, PI_AUDIT);
   const checkPlan = async (query: string, plan: RegExp) => {
     const lines = await call<string[]>("agent", fresh.id, "explain", "?q=" + encodeURIComponent(query));
     assert.match(lines.join(" "), plan);
@@ -415,7 +526,6 @@ async function runBudget(t: TestContext, streams?: "runs" | "all") {
   const beforeLoop = customCalls;
   const loopWrites = report("loop", 4, await measure("tool-loop", watched, true));
   assert.equal(customCalls - beforeLoop, 3);
-  const key = { idempotencyKey: "replayed" };
   const keyed = await watched.run("keyed", key);
   assert.equal((await watched.run("keyed", key)).id, keyed.id);
   assert.equal((await watched.getRunByKey(key.idempotencyKey)).id, keyed.id);

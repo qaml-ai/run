@@ -91,7 +91,7 @@ export interface CompactEvent {
   /** Tool name for tool_call_start/tool_call_end. */
   tool?: string;
   ok?: boolean;
-  /** Short text: the tail of streamed reply text (type "text"), an error message, or a question. */
+  /** Short text: a reply tail ("text" appends, "text_reset" replaces), an error message, or a question. */
   text?: string;
 }
 
@@ -157,18 +157,30 @@ export function compactRunEvents(
   const maxBytes = opts.maxBytes ?? MAX_POLL_EVENT_BYTES;
   // Each item remembers the last raw seq it covers.
   const items: Array<{ ev: CompactEvent | null; upTo: number }> = [];
+  // A reset supersedes all earlier preview text in this page, even across tools. Keep the reset
+  // marker (including an empty replacement) for callers with text from a previous poll.
+  const reset = events.findLast(ev => ev.type === "text_reset" && typeof ev.data?.text === "string");
   // Pending coalesced text_delta run: last seq covered (-1 = none) and a bounded tail buffer.
   let textSeq = -1;
   let textBuf = "";
+  let textType = "text";
   const flushText = () => {
     if (textSeq < 0) return;
     const tail = textBuf.length > MAX_EVENT_TEXT ? `…${tailOf(textBuf, MAX_EVENT_TEXT - 1)}` : textBuf;
-    items.push({ ev: tail ? { seq: textSeq, type: "text", text: tail } : null, upTo: textSeq });
+    items.push({ ev: tail || textType === "text_reset" ? { seq: textSeq, type: textType, text: tail } : null, upTo: textSeq });
     textSeq = -1;
     textBuf = "";
+    textType = "text";
   };
   for (const ev of events) {
     if (ev.seq <= cursor) continue;
+    if (reset && ev.seq < reset.seq && (ev.type === "text_delta" || ev.type === "text_reset")) continue;
+    if (ev === reset && typeof ev.data.text === "string") {
+      textSeq = ev.seq;
+      textType = "text_reset";
+      textBuf = ev.data.text.slice(-MAX_EVENT_TEXT * 2);
+      continue;
+    }
     if (ev.type === "text_delta") {
       const delta = typeof ev.data?.delta === "string" ? ev.data.delta : "";
       // Keep a bounded buffer: only the tail is ever shown.

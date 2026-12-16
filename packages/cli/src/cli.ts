@@ -107,6 +107,8 @@ export interface Io {
   err: (text: string) => void;
   /** Write without a newline (streamed text). */
   write: (text: string) => void;
+  /** Replace the temporary line on a terminal. An empty string clears it. */
+  preview?: (text: string) => void;
   tty: boolean;
   env: NodeJS.ProcessEnv;
   /** Whether stdin is a terminal a person types in (prompts need one). Default: process.stdin.isTTY. */
@@ -131,6 +133,13 @@ const defaultIo: Io = {
   out: text => process.stdout.write(text + "\n"),
   err: text => process.stderr.write(text + "\n"),
   write: text => process.stdout.write(text),
+  preview: text => {
+    // Keep provisional text out of scrollback. Allow two columns per non-ASCII character.
+    const width = Math.max(0, (process.stdout.columns ?? 80) - 1);
+    const tail = text.slice(-2 * width).replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, " ");
+    const chars = /^[ -~]*$/.test(tail) ? width : Math.floor(width / 2);
+    process.stdout.write("\r\x1b[2K" + (chars ? [...tail].slice(-chars).join("") : ""));
+  },
   tty: !!process.stdout.isTTY,
   env: process.env,
 };
@@ -186,15 +195,14 @@ export async function main(argv: string[], io: Io = defaultIo): Promise<number> 
         if (!agent || !words.length) throw new UsageError("Usage: camelrun stream <agent> <prompt…>");
         const handle = await api().agents.get(agent);
         const stream = handle.stream(words.join(" "), runOptions(flags));
-        let wrote = false;
-        for await (const event of stream) {
-          if (json) { io.out(JSON.stringify(event)); continue; }
-          const delta = textDelta(event);
-          if (delta) { io.write(delta); wrote = true; }
-          else if (event.type === "tool_call_start") io.err(`[${String(field(event, "name") ?? "tool")}]`);
+        const display = streamDisplay(io, json);
+        let run: RunRecord | undefined;
+        try {
+          for await (const event of stream) display.show(event);
+          run = await stream.result;
+        } finally {
+          display.finish(run);
         }
-        const run = await stream.result;
-        if (wrote) io.write("\n");
         if (json) io.out(JSON.stringify({ type: "run", run }));
         else if (run.status !== "completed") io.err(`Run ${run.id}: ${run.status}${run.error ? `: ${errorText(run)}` : ""}`);
         // The stream ended before the run did: it has not finished, so this is not a success (#1449).
@@ -506,30 +514,25 @@ async function task(args: string[], flags: Flags, io: Io, api: () => CamelRun, p
     }
     case "logs": {
       const after = num(flags.after, "--after") ?? 0;
-      const show = (event: AgentEvent) => {
-        if (json) { io.out(JSON.stringify(event)); return; }
-        const delta = textDelta(event);
-        if (delta) io.write(delta);
-        else if (event.type === "tool_call_start") io.err(`[${String(field(event, "name") ?? "tool")}]`);
-        else if (isLifecycleEvent(event)) io.err(`[${event.type}]`);
-      };
-      let wrote = false;
-      const showOnce = (event: AgentEvent) => { if (event.runId && event.runId !== ref.runId) return; if (!json && textDelta(event)) wrote = true; show(event); };
-      if (!flags.follow) {
+      const display = streamDisplay(io, json, { runId: ref.runId, after });
+      let run: RunRecord | undefined;
+      try {
+        if (flags.follow) {
+          run = (await followRun(handle, ref.runId, { after, onEvent: display.show })).run;
+          return exitCode(run);
+        }
         // Every page (the API answers at most 500 events per page).
         let cursor = after;
         for (let page = 0; page < 1000; page++) {
           const events = await handle.events({ after: cursor, runId: ref.runId });
           const before = cursor;
-          for (const event of events) if (typeof event.seq === "number" && event.seq > cursor) { cursor = event.seq; showOnce(event); }
+          for (const event of events) if (typeof event.seq === "number" && event.seq > cursor) { cursor = event.seq; display.show(event); }
           if (!events.length || cursor === before) break;
         }
-        if (wrote) io.write("\n");
         return 0;
+      } finally {
+        display.finish(run);
       }
-      const { run } = await followRun(handle, ref.runId, { after, onEvent: showOnce });
-      if (wrote) io.write("\n");
-      return exitCode(run);
     }
   }
   throw new UsageError(usage);
@@ -707,10 +710,45 @@ function field(event: AgentEvent, name: string): unknown {
   return data[name] ?? event[name];
 }
 
-function textDelta(event: AgentEvent): string | undefined {
-  if (event.type !== "text_delta") return undefined;
-  const delta = field(event, "delta");
-  return typeof delta === "string" ? delta : undefined;
+/** TTYs can replace a live preview. NDJSON clients get every original event, including resets. */
+function streamDisplay(io: Io, json: boolean, logs?: { runId: string; after: number }) {
+  let text = "";
+  // With --after, show only the requested suffix unless a reset explicitly replaces the whole preview.
+  let wholeRun = !logs?.after;
+  let visible = false;
+  const clear = () => {
+    if (visible) io.preview?.("");
+    visible = false;
+  };
+  return {
+    show(event: AgentEvent) {
+      if (logs && event.runId && event.runId !== logs.runId) return;
+      if (json) { io.out(JSON.stringify(event)); return; }
+      if (event.type === "text_delta" || event.type === "text_reset") {
+        const reset = event.type === "text_reset";
+        const value = field(event, reset ? "text" : "delta");
+        if (typeof value !== "string") return;
+        if (reset) wholeRun = true;
+        text = reset ? value : text + value;
+        io.preview?.(text);
+        visible = !!text;
+      } else if (event.type === "tool_call_start") {
+        clear();
+        io.err(`[${String(field(event, "name") ?? "tool")}]`);
+      } else if (logs && isLifecycleEvent(event)) {
+        clear();
+        const final = field(event, "text");
+        if (wholeRun && event.type === "run_completed" && typeof final === "string") text = final;
+        io.err(`[${event.type}]`);
+      }
+    },
+    finish(run?: RunRecord) {
+      if (json) return;
+      clear();
+      const reply = wholeRun && run?.status === "completed" ? run.text : text;
+      if (reply) io.write(reply + "\n");
+    },
+  };
 }
 
 function errorText(run: RunRecord) {

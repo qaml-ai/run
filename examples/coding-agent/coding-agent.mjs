@@ -102,9 +102,8 @@ for await (const ev of stream) {
   t.firstEvent ??= ms();
   const d = ev.data ?? {};
   if (debug) console.log(`\n[${ms()}ms] ${ev.type} ${JSON.stringify(d).slice(0, 300)}`);
-  if (ev.type === "text_delta") {
-    t.firstText ??= ms();
-    process.stdout.write(String(d.delta ?? ""));
+  if (ev.type === "text_delta" || ev.type === "text_reset") {
+    if (d.delta || d.text) t.firstText ??= ms();
   } else if (ev.type === "tool_call_start" && d.name !== "codemode") {
     // The model calls tools from short codemode scripts; print the real tool calls inside them.
     if (d.name === "bash") (t.firstBash ??= ms()), commands.set(d.callId, d.args?.command ?? "");
@@ -117,6 +116,8 @@ for await (const ev of stream) {
 }
 const run = await stream.result;
 const wall = ms();
+// A retry can replace provisional text. Print the answer once, after the live tool activity.
+console.log(run.text);
 
 console.log("\n\n── result ──");
 console.log(`run ${run.id}  status=${run.status}`);

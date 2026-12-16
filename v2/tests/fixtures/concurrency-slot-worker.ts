@@ -6,6 +6,20 @@ import type { Env } from "../../worker/src/types.ts";
 export class TenantDO extends RuntimeTenantDO {
   async slotFixture(action: string, body: { runId?: string; agentId?: string; ttlMs?: number; limit?: number }) {
     switch (action) {
+      case "sweep": {
+        const kv = this.ctx.storage.kv;
+        const prefix = "slot_released:";
+        for (let i = 0; i < 501; i++) kv.put(prefix + "expired-" + i, 1);
+        for (let i = 0; i < 500; i++) kv.put(prefix + "live-" + i, Date.now() + 60_000);
+        kv.put(prefix + "z-expired", 1);
+        const counts = [];
+        for (let i = 0; i < 3; i++) {
+          await this.releaseSlot("test");
+          const page = [...kv.list<number>({ prefix })];
+          counts.push([page.filter(([, v]) => v === 1).length, page.filter(([, v]) => v > 1).length]);
+        }
+        return counts;
+      }
       case "acquire":
         return this.acquireSlot(body.runId!, body.agentId!, body.ttlMs);
       case "renew":

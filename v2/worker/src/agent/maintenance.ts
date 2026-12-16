@@ -26,7 +26,7 @@ import { syncIndexedModel } from "./lifecycle.ts";
 import { finalizeFollowers, followerIdsFor, materializeRunRecord, nextEnqueuingRecoveryAt, notifyRunWaiters, queuedRunSupersedingInput, recoverEnqueuingRuns, reportStalledRuns, supersedeTickAt, unstickRunQueue, watchableRuns } from "./runs.ts";
 import { reportAlarmJobFailure } from "./storage.ts";
 import { drainAgentObsRecords, finalizeRunObsRecords, hasObsCapture, OBS_FLUSH_FN, OBS_FLUSH_JOB } from "../observability/call-capture.ts";
-import { expireDueWorkflowWaits, pollDueMcpTasks, processDueWorkflowCallTimers, resumeInterruptedWorkflows, WF_CALL_TIMER_FN, WORKFLOW_ACTIVE_FN, WORKFLOW_MCP_TASK_POLL_FN, WORKFLOW_WAIT_EXPIRY_FN } from "./workflows.ts";
+import { expireDueWorkflowWaits, pollDueMcpTasks, processDueWorkflowCallTimers, resumeInterruptedWorkflows, WF_CALL_TIMER_FN, WORKFLOW_ACTIVE_FN, WORKFLOW_MCP_TASK_POLL_FN, WORKFLOW_WAIT_EXPIRY_FN, WORKFLOW_WAIT_EXPIRY_JOB } from "./workflows.ts";
 
 /**
  * A local tool over the hibernatable WebSocket may run as long as an MCP call. The pending call is
@@ -154,8 +154,8 @@ export async function nextPeriodicWorkAt(
   if (due.settlementDue !== null) candidates.push(due.settlementDue);
   // A terminal run with no charge-owed row yet is reconciled by the next tick (each tick stamps a batch).
   if (due.unreconciledRuns) candidates.push(now + 1_000);
-  if (due.scheduleDue) candidates.push(due.scheduleDue);
-  if (due.vmLeaseDue) candidates.push(due.vmLeaseDue);
+  if (due.scheduleDue !== null) candidates.push(due.scheduleDue);
+  if (due.vmLeaseDue !== null) candidates.push(due.vmLeaseDue);
 
   const parentNotifyDue = parentNotificationsExist(t) ? parentNotificationDueAt(sql) : null;
   if (parentNotifyDue !== null) candidates.push(parentNotifyDue);
@@ -358,15 +358,17 @@ export async function alarm(t: Agent): Promise<void> {
   if (t.destroying || t.storageGeneration !== generation) return;
 
   const ran = await t.alarmJobs.runDue((job) => runAlarmJob(t, job, generation));
-  if (t.destroying || t.storageGeneration !== generation) return;
+  if (t.destroying || t.storageGeneration !== generation || t.periodicRanInAlarm) return;
 
-  // On an alarm for other jobs (such as pi's recovery tick), only run periodic maintenance if
-  // periodic work is actually due. On an alarm with no due job (a legacy or stray alarm), run it
-  // as before: it re-arms whatever is owed.
-  if (
-    !t.periodicRanInAlarm &&
-    (ran.length === 0 || (await hasDuePeriodicWork(t, Date.now(), cfg)))
-  ) {
+  // V2-L75. runDue rearmed any postponed jobs. A parked workflow's durable
+  // deadline can precede its cached job. Check idx_wf_waits_due on wake only,
+  // without scheduling a second job or repeating a dispatch that just failed.
+  const now = Date.now();
+  const stray = ran.length === 0 && t.alarmJobs.nextAlarmTime() === null;
+  const waitDue = !ran.includes(WORKFLOW_WAIT_EXPIRY_JOB) && t.ctx.storage.sql
+    .exec("SELECT 1 FROM workflow_waits WHERE status = 'waiting' AND expires_at <= ?1 LIMIT 1", now)
+    .toArray().length > 0;
+  if (stray || waitDue || await hasDuePeriodicWork(t, now, cfg)) {
     await t.runPeriodicTasks();
   }
 }

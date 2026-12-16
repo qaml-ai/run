@@ -161,7 +161,7 @@ export interface PiAgentHost {
 
 export type RunProgressEvent =
   | { type: "text_delta"; data: { delta: string } }
-  | { type: "text_reset"; data: { text: string } }
+  | { type: "text_reset"; data: { text: string; generationTextStart: number } }
   | { type: "tool_call_start" | "tool_call_end"; data: Record<string, unknown> };
 
 export interface ActiveRunTracker {

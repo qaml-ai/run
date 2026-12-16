@@ -28,6 +28,7 @@
  * validation stay in one place. Reads use the Durable Object stubs directly.
  */
 import { runStateReader } from "../run-state-reader.ts";
+import { textUpdate, type TextUpdate } from "../message-preview.ts";
 import type { RunStateRead } from "../../agent/runs.ts";
 import { waitForAgentDeletion, type AgentDeletionStatus } from "../../agent-deletion.ts";
 import { Buffer } from "node:buffer";
@@ -64,7 +65,7 @@ import { CompatError, errorResponse, invalid, newRequestId, NOT_SUPPORTED_PREFIX
 import { noteCompatError, noteCompatTenant, recordCompatRequest, ROUTE_NOT_FOUND_CODE } from "../request-analytics.ts";
 import { anthropicApiOrigin, importFromAnthropic } from "./importer.ts";
 import { importGaps } from "./import-report.ts";
-import { SessionEventCursor, type SessionEventSource } from "./stream.ts";
+import { MessageDeltas, SessionEventCursor, type SessionEventSource } from "./stream.ts";
 import {
   advanceTail,
   agentMessageId,
@@ -2338,10 +2339,8 @@ interface Preview {
   eventId: string | null;
   /** The request's `span.model_request_start` (`sevt_ps<seq>` of the message it answers). */
   spanId?: string;
-  /** Whether `event_start` went out: it waits for the span start, as Anthropic sends them in that order. */
-  started: boolean;
-  /** Text received before `event_start` could go out. */
-  buffer: string[];
+  /** Text waits for event_start, which waits for the span start. */
+  deltas: MessageDeltas;
   /** A tool, input or run event came after it: the next text is a new message. */
   closed?: boolean;
 }
@@ -2367,8 +2366,8 @@ interface ThinkingPreview {
  * A safety re-read covers a frame lost in transit: every 30 s while the session is idle, every 5 s while a run is
  * active or the socket is down.
  *
- * With `event_deltas[]=agent.message` the socket's `text_delta` frames also become previews: an `event_start` naming
- * the `agent.message` that will follow, then one `event_delta` per frame. Previews are never stored and the buffered
+ * With `event_deltas[]=agent.message` the socket's `text_delta` and `text_reset` frames also become previews: an `event_start`
+ * naming the `agent.message` that will follow, then `event_delta` for new text. Previews are never stored and the buffered
  * `agent.message` is unchanged; see `openPreview` for when a model request is previewed and under which id.
  *
  * With `event_deltas[]=agent.thinking` a model request that thinks gets Anthropic's thinking progress marker: an
@@ -2421,23 +2420,22 @@ async function streamSession(
    * - the newest message is this run's answer (the text arrived as it was persisted): its id is known in both
    *   schemes, unless the stream already sent it.
    * A request is previewed only when the message it answers is newer than `previewFloor`: then the socket was up
-   * before the model started, so the deltas seen are all of its text and their concatenation is a prefix of the
-   * message (Anthropic: a connection opened mid-request gets no deltas for it).
+   * before the model started (Anthropic: a connection opened mid-request gets no deltas for it).
    */
   const openPreview = async (runId: string): Promise<Preview> => {
     const res = await stub.getHistory({ before: Number.MAX_SAFE_INTEGER, limit: 50 });
     const msgs = (res.messages as HistoryMessage[]).filter((m) => m.role !== "system" && !isFacadeNote(m));
     const last = msgs.at(-1);
     const prev = msgs.at(-2) ?? null;
-    if (last && last.runId === runId && (last.role === "user" || last.role === "tool")) {
-      if (messageIds !== "prev" || last.seq <= previewFloor) return { runId, eventId: null, started: false, buffer: [] };
-      return { runId, eventId: agentMessageId("prev", { seq: 0 }, last), spanId: `sevt_ps${last.seq}`, started: false, buffer: [] };
+    const deltas = new MessageDeltas();
+    if (last && last.runId === runId && (last.role === "user" || last.role === "tool") && messageIds === "prev" && last.seq > previewFloor) {
+      return { runId, eventId: agentMessageId("prev", { seq: 0 }, last), spanId: `sevt_ps${last.seq}`, deltas };
     }
     if (last && last.runId === runId && last.role === "assistant" && prev && prev.seq > previewFloor) {
       const id = agentMessageId(messageIds, last, prev);
-      return { runId, eventId: seen.has(id) ? null : id, spanId: `sevt_ps${prev.seq}`, started: false, buffer: [] };
+      return { runId, eventId: seen.has(id) ? null : id, spanId: `sevt_ps${prev.seq}`, deltas };
     }
-    return { runId, eventId: null, started: false, buffer: [] };
+    return { runId, eventId: null, deltas };
   };
   const sendDelta = (id: string, text: string) =>
     frame("event_delta", { delta: { content: { text, type: "text" }, index: 0, type: "content_delta" }, event_id: id, type: "event_delta" });
@@ -2477,22 +2475,24 @@ async function streamSession(
   };
   /** `event_start` and the text held for it. Called once the span start is out, or just before the message. */
   const startPreview = (p: Preview) => {
-    if (p.started || !p.eventId || seen.has(p.eventId)) return;
+    const id = p.eventId;
+    if (p.deltas.started || !id || seen.has(id)) return;
     endThinking(p.spanId);
-    p.started = true;
-    void frame("event_start", { event: { id: p.eventId, type: "agent.message" }, type: "event_start" });
-    for (const text of p.buffer) void sendDelta(p.eventId, text);
-    p.buffer = [];
+    void frame("event_start", { event: { id, type: "agent.message" }, type: "event_start" });
+    p.deltas.start((text) => void sendDelta(id, text));
   };
-  const onDelta = async (runId: string, text: string) => {
-    if (!text || ended) return;
-    if (!preview || preview.runId !== runId || preview.closed) preview = await openPreview(runId);
+  const onText = async (runId: string, update: TextUpdate) => {
+    if (ended) return;
+    if (!preview || preview.runId !== runId || preview.closed) {
+      if (!update.text) return;
+      preview = await openPreview(runId);
+    }
     const p = preview;
     // The buffered event is the last thing this connection sends for its id.
-    if (!p.eventId || seen.has(p.eventId)) return;
-    if (!p.started && p.spanId && seen.has(p.spanId)) startPreview(p);
-    if (p.started) void sendDelta(p.eventId, text);
-    else p.buffer.push(text);
+    const id = p.eventId;
+    if (!id || seen.has(id)) return;
+    p.deltas.push(update, (text) => void sendDelta(id, text));
+    if (!p.deltas.started && p.spanId && seen.has(p.spanId)) startPreview(p);
   };
   const enqueuePreview = (fn: () => Promise<void> | void) => {
     previewChain = previewChain.then(fn).catch(() => {});
@@ -2507,7 +2507,7 @@ async function streamSession(
       if (!ws) return;
       ws.addEventListener("message", ({ data }) => {
         try {
-          const f = JSON.parse(String(data)) as { type?: string; runId?: string | null; event?: { type?: string; data?: { delta?: unknown } } };
+          const f = JSON.parse(String(data)) as { type?: string; runId?: string | null; event?: { type?: string; data?: Json } };
           if (f.type === "notice") {
             // The session document changed: read it now.
             dirty = true;
@@ -2517,10 +2517,10 @@ async function streamSession(
           }
           if (f.type !== "event") return;
           const type = f.event?.type ?? "";
-          if (type === "text_delta") {
+          const update = textUpdate(f.event);
+          if (update) {
             const runId = f.runId;
-            const text = typeof f.event?.data?.delta === "string" ? f.event.data.delta : "";
-            if (opts.previews && runId) enqueuePreview(() => onDelta(runId, text));
+            if (opts.previews && runId) enqueuePreview(() => onText(runId, update));
             return;
           }
           if (type === "thinking_start") {
