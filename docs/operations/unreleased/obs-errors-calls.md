@@ -4,6 +4,8 @@ Added normalized error classification across all six layers (`api`, `admission`,
 
 During a deferred deployment, an older TenantDO can lack a stream that AgentDO already has. AgentDO now retries that stream every ten minutes and retains skipped records for up to seven days. Skips no longer count toward the twelve failed sends that drop a record.
 
+Cancelling a run or superseding a pending question now sends its calls and errors without waiting for another run to finish. An interrupted model response with recorded usage appears as a cancelled call.
+
 - Config changes: The production API and tenant configs bind `ANALYTICS_CALLS_PIPELINE` and `ANALYTICS_ERRORS_PIPELINE`. Each stream is optional for self-hosting. The optional variables `BASIN_SQL_ENDPOINT` and `BASIN_SQL_WAREHOUSE` and secret `BASIN_SQL_AUTH_TOKEN` are documented in `v2/config/settings.json` and `docs/operations/deploy-your-own-cloudflare.md`.
 
 ## Deploy prerequisites (Cloudflare Pipelines / Iceberg & Basin SQL)

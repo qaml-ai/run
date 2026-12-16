@@ -106,6 +106,7 @@ export function normalizeError(input: {
     return result("tool_execution");
   }
   if (layer === "model") {
+    if (rawCode === "cancelled") return result("cancelled", false);
     const kind = classifyProviderError(input.message ?? undefined) ?? input.providerError;
     if (rawCode === "runaway_output") return result("runaway_output");
     if (rawCode === "max_output_tokens") return result("output_limit");

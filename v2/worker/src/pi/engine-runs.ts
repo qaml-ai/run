@@ -20,7 +20,7 @@ import { cmaSessionIdOfKey, cmaThreadIdOfHandle } from "../compat/anthropic/webh
 import { type ActiveRunRow, type ActiveRunTracker, type PiPendingInputMetadata, SLOT_LEASE_TTL_MS } from "./engine-shared.ts";
 import { ensureMcpExtensionReady, provisionRepoEarly } from "./engine-extensions.ts";
 import { buildUserInputWithFiles, pinLegacyModel, refreshModels, syncConversationConfig } from "./engine-models.ts";
-import { accrueTrackerAgentTime, getOrRehydrateActiveTracker, latestRootEntryId, persistTrackerProgress, reattachActiveTracker, rehydrateTracker, runHasParkedWaits, serializeStreamProgress, startWatchForTracker } from "./engine-run-tracker.ts";
+import { accrueTrackerAgentTime, finishRunObservations, getOrRehydrateActiveTracker, latestRootEntryId, persistTrackerProgress, reattachActiveTracker, rehydrateTracker, runHasParkedWaits, serializeStreamProgress, startWatchForTracker } from "./engine-run-tracker.ts";
 
 function isPiPendingInputMetadata(value: unknown): value is PiPendingInputMetadata {
   return Boolean(
@@ -610,6 +610,7 @@ export async function supersedePendingInputRuns(t: Engine, actor?: string): Prom
       runId: paused.id,
       code: "superseded",
     });
+    if (updated.rowsWritten > 0) finishRunObservations(t, { runId: paused.id, status: "cancelled" });
     t.host.notifyRunWaiters(paused.id);
   }
   await t.reconcileTerminalRuns();
@@ -806,8 +807,8 @@ export async function abortRuns(t: Engine, body?: { keepQueued?: boolean; supers
     inputStatus,
   );
   const activeOrPaused = t.host.ctx.storage.sql
-    .exec<{ id: string }>(
-      `SELECT id FROM runs WHERE status IN ('running', 'input_required')`,
+    .exec<{ id: string; actor: string | null; billing_model: string | null; config_hash: string | null }>(
+      `SELECT id, actor, billing_model, config_hash FROM runs WHERE status IN ('running', 'input_required')`,
     )
     .toArray();
 
@@ -895,6 +896,10 @@ export async function abortRuns(t: Engine, body?: { keepQueued?: boolean; supers
       t.host.recordTerminalRunAnalytics(row.id);
       if (endStatus === "failed") t.host.recordAndBroadcastEvent(row.id, "run_failed", { runId: row.id, error: errorObj });
       else t.host.recordAndBroadcastEvent(row.id, "run_cancelled", { runId: row.id });
+      finishRunObservations(t, {
+        runId: row.id, status: endStatus, errorCode: errorObj.code, errorMessage: errorObj.message,
+        actor: row.actor ?? undefined, model: row.billing_model ?? undefined, configHash: row.config_hash ?? undefined,
+      });
     }
     if (t.activeTracker?.runId === row.id && !t.activeTracker.watchPromise) {
       const parkedTracker = t.activeTracker;

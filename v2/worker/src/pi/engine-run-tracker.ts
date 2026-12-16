@@ -9,7 +9,7 @@ import { recordCamelRunAnalytics } from "../analytics.ts";
 import { drainAgentObsRecords, finalizeRunObsRecords, OBS_FLUSH_FN, OBS_FLUSH_JOB } from "../observability/call-capture.ts";
 import { logSettlementFailure } from "../settlement.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
-import { extractApiError, type RunErrorShape, type RunUsage, type ToolCallSummary } from "../types.ts";
+import { extractApiError, type AgentConfig, type RunErrorShape, type RunUsage, type ToolCallSummary } from "../types.ts";
 import {
   isSensitiveMcpTool,
   redactSecretPatterns,
@@ -1223,6 +1223,30 @@ async function gradeFinalAnswer(t: Engine, tracker: ActiveRunTracker, schema: Re
   return buildOutputGrade(text, schema, retries, maxRetries);
 }
 
+// V2-L80. The winner of the terminal UPDATE owns capture cleanup, including when
+// abort or supersede closes a parked run with no tracker watching it.
+export function finishRunObservations(t: Engine,
+  input: Omit<Parameters<typeof finalizeRunObsRecords>[2], "tenantId" | "agentId" | "definitionSlug">,
+  cfg?: AgentConfig,
+): void {
+  if (!t.obsCapture) return;
+  t.obsCapture.clearRun(input.runId);
+  const agent = cfg ?? t.host.readConfigOrNull();
+  if (!agent) return;
+  const { ctx, env } = t.host;
+  const { tenantId } = agent;
+  finalizeRunObsRecords(ctx.storage.sql, env, {
+    ...input, tenantId, agentId: agent.id, definitionSlug: agent.definition ?? "",
+  });
+  if (!env.TENANT_DO) return;
+  ctx.waitUntil((async () => {
+    const next = await drainAgentObsRecords({ sql: ctx.storage.sql, env, tenantId });
+    if (next != null) {
+      await t.host.alarmJobs.push({ id: OBS_FLUSH_JOB, fn: OBS_FLUSH_FN, time: Math.max(next, Date.now() + 1_000) });
+    }
+  })().catch(() => {}));
+}
+
 export function finishTrackedRun(t: Engine, tracker: ActiveRunTracker, terminal: { status: "completed"; text: string; output: unknown; outputGrade?: OutputGrade } |
       { status: "failed" | "cancelled"; error: RunErrorShape }): void {
   const completed = terminal.status === "completed";
@@ -1339,28 +1363,16 @@ export function finishTrackedRun(t: Engine, tracker: ActiveRunTracker, terminal:
   } catch {}
   if (capture) {
     const obsErr = completed ? null : terminal.error;
-    capture.clearRun(tracker.runId);
-    finalizeRunObsRecords(t.host.ctx.storage.sql, env, {
-      tenantId: billingCfg.tenantId,
-      agentId: billingCfg.id,
+    finishRunObservations(t, {
       runId: tracker.runId,
       status: terminal.status,
       errorCode: obsErr?.code ?? null,
       errorMessage: obsErr?.message ?? null,
-      providerError: obsErr && "providerError" in obsErr ? (obsErr as { providerError?: string }).providerError ?? null : null,
+      providerError: obsErr?.providerError,
       model: tracker.billingModel,
       actor: tracker.actor,
       configHash: runConfigHash,
-      definitionSlug: billingCfg.definition ?? "",
-    });
-    if (t.host.env.TENANT_DO) {
-      t.host.ctx.waitUntil((async () => {
-        const next = await drainAgentObsRecords({ sql: t.host.ctx.storage.sql, env: t.host.env, tenantId: billingCfg.tenantId });
-        if (next != null) {
-          await t.host.alarmJobs.push({ id: OBS_FLUSH_JOB, fn: OBS_FLUSH_FN, time: Math.max(next, Date.now() + 1_000) });
-        }
-      })().catch(() => {}));
-    }
+    }, billingCfg);
   }
   if (env.ANALYTICS || env.ANALYTICS_PIPELINE) {
     try {
