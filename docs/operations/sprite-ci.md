@@ -2,6 +2,48 @@
 
 > **Partly v1.** Parts of this page describe the v1 runtime (Node, Postgres, ECS, v8-exec), deleted on 2026-11-21. The v2 runtime is described in [Architecture](architecture.md), [Sandbox](sandbox.md) and [Running your own copy](self-host.md).
 
+## Sprites 2 prerequisites
+
+Use this version of the pool after the `camelai` organization switches to Sprites 2. Check `fly version`
+(flyctl **0.5.34 or later**) and sign in with `fly auth login`. For automation, flyctl also accepts
+`SPRITE_TOKEN` or `FLY_API_TOKEN`. The scripts leave authentication to flyctl. They look for `fly` or
+`flyctl` on PATH, then `~/.fly/bin/fly` (or `$FLYCTL_INSTALL/bin/fly`). Set `FLY_BIN` to select an executable.
+
+The switch affects new sprites. Existing sprites stay on their original version, and the standalone
+`sprite` CLI loses access to the entire organization. Use `fly sprites list -o camelai --json` for inventory.
+Keep old pool members out of circulation during the transition. Set `SPRITE_SKIP` to include their names
+**and** the usual exclusions (it replaces the default list). Avoid pinning them with `--sprite`.
+The job expects the current Sprites 2 Ubuntu image with systemd. See [Fly's migration guide](https://docs.fly.io/sprites/sprites-2/move-from-sprites-1/).
+
+`scripts/sprite-test --stats` probes only running, non-skipped sprites. A suspended sprite can still hold a
+job's lease. `--grow N` creates and warms new pool members. Check the organization's capacity before a full
+CI run. Fly defaults to 10 creates per minute and 10 running sprites at once, and a full run needs more
+than 10 simultaneous leases. The local auto-grow cap (`SPRITE_POOL`, default 72) cannot raise Fly's limits.
+
+The client streams the job and compressed Git archive over `fly sprites exec --stdin` to stay within
+the 8,192-byte argument limit. Other exec calls use `--no-stdin`. Each detached job renews
+`sprite-env keep-awake --for 5m` every minute. Finish and stale takeover release the hold. Docker comes
+from Ubuntu's `docker.io` package. Systemd manages the daemon and its socket. Check `sudo systemctl status docker`
+and `sudo journalctl -u docker` inside the sprite for startup errors. Artifacts return via `fly sprites file pull`.
+
+### Offline checks
+
+Run `scripts/sprite-test-fly-args-check.mjs` and, on Linux, `scripts/sprite-test-lease-check`. Both use
+temporary directories and need no Fly account. The first also checks these examples for manual operations
+outside the pool. They are independent examples for a disposable sprite. Restore replaces the filesystem
+and ends active sessions. Delete requires an inactive checkpoint. The proxy line is an SSH `ProxyCommand`
+with the host supplied by SSH. The pool itself never takes checkpoints, restores or connects over SSH.
+
+```text
+fly sprites list -o example-org
+fly sprites exec -o example-org -s scratch --no-stdin -e CI=true -- printenv CI
+fly sprites checkpoint list -o example-org -s scratch
+fly sprites checkpoint create -o example-org -s scratch --comment before-upgrade
+fly sprites checkpoint delete -o example-org -s scratch --yes v1
+fly sprites restore -o example-org -s scratch --yes v2
+fly sprites proxy -o example-org -s %h --ssh
+```
+
 ## `scripts/sprite-ci` (current)
 
 `scripts/sprite-ci [ref]` runs every job of `ci.yml` at once on the warm pool, one sprite per job, and prints a

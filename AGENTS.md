@@ -49,7 +49,10 @@ npm run build:worker     # wrangler deploy --dry-run; also build:ingress, build:
   back, `npm run report`, and commit both.
 - **Heavy work runs on the warm sprite pool, not on your machine.** Test files, suites, typecheck, builds and
   `npm ci` go to `scripts/sprite-test`, which leases a warm sprite (`rt-pool-N`, camelai org), sends the exact
-  commit and restores node_modules from its cache, so a run starts in seconds. Same flags as `sprite-run`:
+  commit and restores node_modules from its cache, so a run starts in seconds. The pool requires Sprites 2
+  and flyctl >= 0.5.34. Check `fly version` and sign in with `fly auth login` or use flyctl's `SPRITE_TOKEN`
+  or `FLY_API_TOKEN` support. Both scripts use `fly sprites` through `scripts/sprite-test`. It finds `fly` on
+  PATH or in `~/.fly/bin` (`FLY_BIN` overrides the executable). See [pool setup](docs/operations/sprite-ci.md).
 
   ```sh
   scripts/sprite-test --dir v2 -- npm run typecheck
@@ -60,10 +63,10 @@ npm run build:worker     # wrangler deploy --dry-run; also build:ingress, build:
   ```
 
   It sends committed code at `--ref` (default HEAD); use `--dirty` for work in progress. Fan out by starting several
-  at once: each leases its own sprite, and the pool grows when all are busy (`SPRITE_POOL`, default 24). npm ci runs
+  at once: each leases its own sprite, and the pool grows when all are busy (`SPRITE_POOL`, default 72). npm ci runs
   only when a lockfile is new to that sprite. `scripts/sprite-test --stats` shows the pool, `--grow N` adds warm
-  sprites, `--reap [days|all]` destroys idle ones. `sprite-run` (throwaway sprite, full install every time) is the
-  fallback when the pool is unavailable. `scripts/sprite-test --help` has the rest.
+  sprites, `--reap [days|all]` destroys idle ones. When the pool is unavailable, use a Sprites 2 version of
+  `sprite-run` (throwaway sprite, full install every time). `scripts/sprite-test --help` has the rest.
 - **CI costs money; spend it once.** Before you push, run only **targeted** tests on the pool (`scripts/sprite-test`):
   the test files your change touches or that cover the code it touches, plus `npm run typecheck` (in `v2/`, and at
   the root when you touched the console, `packages/cli` or `plugins/`). Don't run `scripts/sprite-ci` before a push:
