@@ -254,8 +254,13 @@ export class AgentDO extends DurableObject<Env> {
   respondToInput(inputId: string, body?: { approved?: boolean; answer?: unknown; wait?: boolean; actor?: string; message?: string }, trustedResponder = false, onBehalfOf?: string): Promise<RunRecord> { return runs.respondToInput(agent(this), inputId, body, trustedResponder, onBehalfOf); }
   listSchedules(): Promise<{ schedules: ScheduleRecord[] }> { return schedules.listSchedules(agent(this)); }
   createSchedule(body: Parameters<typeof schedules.createSchedule>[1]): Promise<ScheduleRecord> { return schedules.createSchedule(agent(this), body); }
+  createWorkflowSchedule(body: schedules.ScheduleBody, runner: NonNullable<workflows.RunWorkflowBody["runnerAuth"]>): Promise<ScheduleRecord> {
+    return schedules.createSchedule(agent(this), body, runner);
+  }
   deleteSchedule(scheduleId: string): Promise<{ deleted: true }> { return schedules.deleteSchedule(agent(this), scheduleId); }
   runWorkflow(body: workflows.RunWorkflowBody, insideActiveRun = false): Promise<WorkflowRecord> { return workflows.runWorkflow(agent(this), body, insideActiveRun); }
+  // A separate RPC prevents an older object silently dropping input during a deferred rollout.
+  runWorkflowWithInput(body: workflows.RunWorkflowBody): Promise<WorkflowRecord> { return this.runWorkflow(body); }
   getWorkflow(workflowId: string): Promise<WorkflowRecord> { return workflows.getWorkflow(agent(this), workflowId); }
   listWorkflows(opts?: Parameters<typeof workflows.listWorkflows>[1]): Promise<{ workflows: WorkflowRecord[] }> { return workflows.listWorkflows(agent(this), opts); }
   cancelWorkflow(workflowId: string): Promise<WorkflowRecord> { return workflows.cancelWorkflow(agent(this), workflowId); }

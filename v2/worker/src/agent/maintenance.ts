@@ -14,6 +14,7 @@ import { deliverDueSettlements, closeRunAgentSegmentSql, reconcileUnsettledRuns,
 import { DREAM_SETTLEMENT_JOB, DREAM_SETTLEMENT_JOB_FN, DREAM_STEP_JOB_FN, drainDreamRunnerSettlements, hasActiveDreamJob, readDreamIdleCooldownUntil, runDreamStepJob, startIdleAgentDream } from "./dreams.ts";
 import { EVAL_TICK_JOB_FN, runEvalTickAlarm } from "../evals/store.ts";
 import { runSwarmCleanupAlarm, runSwarmOutboxAlarm, runSwarmTickAlarm, SWARM_CLEANUP_JOB_FN, SWARM_OUTBOX_JOB_FN, SWARM_TICK_JOB_FN } from "../swarm/batch-engine.ts";
+import { prepareScheduledWorkflow } from "./schedules.ts";
 import { computeNextScheduleDue } from "../schedules.ts";
 import { readAlarmSources } from "./alarm-sources.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
@@ -26,7 +27,7 @@ import { syncIndexedModel } from "./lifecycle.ts";
 import { finalizeFollowers, followerIdsFor, materializeRunRecord, nextEnqueuingRecoveryAt, notifyRunWaiters, queuedRunSupersedingInput, recoverEnqueuingRuns, reportStalledRuns, supersedeTickAt, unstickRunQueue, watchableRuns } from "./runs.ts";
 import { reportAlarmJobFailure } from "./storage.ts";
 import { drainAgentObsRecords, finalizeRunObsRecords, hasObsCapture, OBS_FLUSH_FN, OBS_FLUSH_JOB } from "../observability/call-capture.ts";
-import { expireDueWorkflowWaits, pollDueMcpTasks, processDueWorkflowCallTimers, resumeInterruptedWorkflows, WF_CALL_TIMER_FN, WORKFLOW_ACTIVE_FN, WORKFLOW_MCP_TASK_POLL_FN, WORKFLOW_WAIT_EXPIRY_FN, WORKFLOW_WAIT_EXPIRY_JOB } from "./workflows.ts";
+import { type RunWorkflowBody, expireDueWorkflowWaits, pollDueMcpTasks, processDueWorkflowCallTimers, resumeInterruptedWorkflows, WF_CALL_TIMER_FN, WORKFLOW_ACTIVE_FN, WORKFLOW_MCP_TASK_POLL_FN, WORKFLOW_WAIT_EXPIRY_FN, WORKFLOW_WAIT_EXPIRY_JOB } from "./workflows.ts";
 
 /**
  * A local tool over the hibernatable WebSocket may run as long as an MCP call. The pending call is
@@ -746,17 +747,44 @@ export async function runPeriodicTasks(t: Agent): Promise<void> {
     }
 
     // 3. Fire due schedules
+    // Read one script at a time. Another request may delete or replace a schedule while we await a start.
     const dueSchedules = t.ctx.storage.sql
-      .exec<{
+      .exec<{ id: string }>(`SELECT id FROM schedules WHERE enabled = 1 AND next_due_at <= ?1`, now)
+      .toArray();
+
+    for (const { id } of dueSchedules) {
+      const sch = t.ctx.storage.sql.exec<{
         id: string;
         interval_seconds: number | null;
         cron_expr: string | null;
         time_zone: string | null;
         prompt: string;
-      }>(`SELECT id, interval_seconds, cron_expr, time_zone, prompt FROM schedules WHERE enabled = 1 AND next_due_at <= ?1`, now)
-      .toArray();
-
-    for (const sch of dueSchedules) {
+        next_due_at: number;
+        workflow_code: string | null;
+        workflow_json: string | null;
+      }>(`SELECT * FROM schedules WHERE id = ?1 AND enabled = 1 AND next_due_at <= ?2`, id, now).toArray()[0];
+      if (!sch) continue;
+      let workflow: RunWorkflowBody | undefined;
+      if (sch.workflow_json) {
+        if (!sch.workflow_code) continue;
+        const prepared = await prepareScheduledWorkflow(t, id, sch.workflow_code, sch.workflow_json);
+        if (stopping()) return;
+        // The schedule could have been deleted or replaced during the permission check.
+        const sql = t.ctx.storage.sql;
+        if (!sql.exec(
+          `SELECT 1 FROM schedules WHERE id = ?1 AND enabled = 1 AND next_due_at = ?2 AND workflow_code = ?3 AND workflow_json = ?4`,
+          id, sch.next_due_at, sch.workflow_code, sch.workflow_json,
+        ).toArray().length) continue;
+        if (prepared === "retry") {
+          sql.exec(`UPDATE schedules SET next_due_at = ?1 WHERE id = ?2`, Date.now() + MAINTENANCE_BUSY_RETRY_MS, id);
+          continue;
+        }
+        if (prepared === "revoked") {
+          sql.exec(`UPDATE schedules SET enabled = 0 WHERE id = ?1`, id);
+          continue;
+        }
+        workflow = prepared;
+      }
       if (!sch.interval_seconds && !sch.cron_expr) {
         t.ctx.storage.sql.exec(`UPDATE schedules SET enabled = 0 WHERE id = ?1`, sch.id);
       } else {
@@ -782,7 +810,11 @@ export async function runPeriodicTasks(t: Agent): Promise<void> {
         );
       }
       try {
-        await t.startRun({ prompt: sch.prompt, wait: false, supersedeInputs: false }, { origin: "schedule" });
+        if (workflow) {
+          await t.runWorkflow(workflow);
+        } else {
+          await t.startRun({ prompt: sch.prompt, wait: false, supersedeInputs: false }, { origin: "schedule" });
+        }
       } catch (error) {
         if (stopping()) return;
         console.error({
@@ -790,7 +822,7 @@ export async function runPeriodicTasks(t: Agent): Promise<void> {
           agentId: cfg.id,
           scheduleId: sch.id,
           code: extractApiError(error)?.code,
-          error: error instanceof Error ? error.message : String(error),
+          ...(sch.workflow_json ? {} : { error: error instanceof Error ? error.message : String(error) }),
         });
       }
       if (stopping()) return;

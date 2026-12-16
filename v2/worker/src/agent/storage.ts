@@ -323,6 +323,8 @@ export function ensureSql(t: Agent): void {
         interval_seconds INTEGER,
         cron_expr TEXT,
         time_zone TEXT,
+        workflow_code TEXT,
+        workflow_json TEXT,
         prompt TEXT NOT NULL,
         next_due_at INTEGER NOT NULL,
         enabled INTEGER NOT NULL DEFAULT 1
@@ -466,7 +468,7 @@ function ensureColumns(sql: SqlStorage, table: string, specs: ReadonlyArray<read
     ["policy_key", "TEXT NOT NULL DEFAULT ''"],
     ["lineage", "TEXT NOT NULL DEFAULT ''"],
   ]);
-  ensureColumns(t.ctx.storage.sql, "schedules", [["time_zone", "TEXT"]]);
+  ensureColumns(t.ctx.storage.sql, "schedules", [["time_zone", "TEXT"], ["workflow_code", "TEXT"], ["workflow_json", "TEXT"]]);
   ensureColumns(t.ctx.storage.sql, "app_webhook_deliveries", [["required", "INTEGER NOT NULL DEFAULT 1"]]);
   ensureColumns(t.ctx.storage.sql, "run_responses", [["trace_json", "TEXT"]]);
   ensureColumns(t.ctx.storage.sql, "run_reports", [["meta_json", "TEXT"]]);

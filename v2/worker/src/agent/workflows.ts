@@ -24,7 +24,7 @@ import {
 import { getTenantStub, isMissingRpcMethod } from "../tenant-rpc.ts";
 import { getAgentStub, isParentWaitSettled } from "./shared.ts";
 import { materializeRunRecord } from "./runs.ts";
-import { ApiError, extractApiError, type AuthContext } from "../types.ts";
+import { ApiError, extractApiError } from "../types.ts";
 import {
   errorToCodemodeOutcome,
   executeAgentWorkflow,
@@ -198,6 +198,34 @@ export const WORKFLOW_RECORD_MAX_CHARS = 1_000_000;
  */
 export const WORKFLOW_CODE_MAX_BYTES = 512 * 1024;
 
+export function checkWorkflowCode(code: unknown): asserts code is string {
+  if (typeof code !== "string" || !code.trim()) {
+    throw new ApiError(400, "invalid_request", "`code` is required");
+  }
+  const codeBytes = new TextEncoder().encode(code).byteLength;
+  if (codeBytes > WORKFLOW_CODE_MAX_BYTES) {
+    throw new ApiError(
+      413,
+      "payload_too_large",
+      `Workflow script is ${codeBytes} bytes; the maximum is ${WORKFLOW_CODE_MAX_BYTES} bytes`,
+    );
+  }
+}
+
+// V2-L82. The input shares a 2 MB SQLite row with the 512 KiB script, record and replay
+// state. Bound the UTF-8 JSON we persist and copy to the sandbox on each attempt.
+export function checkWorkflowInput(input: unknown): void {
+  if (input !== undefined && new TextEncoder().encode(JSON.stringify(input)).length > 64 * 1024) {
+    throw new ApiError(413, "payload_too_large", "Workflow input exceeds 65536 bytes of UTF-8 JSON");
+  }
+}
+
+// Keep old checksums for scripts without input. Distinguish the hash of a pair from that of
+// a script whose source happens to be the same JSON.
+async function workflowHash(code: string, input: unknown): Promise<string> {
+  return input === undefined ? sha256Hex(code) : `input:${await sha256Hex(JSON.stringify([code, input]))}`;
+}
+
 type WorkflowRow = {
   id: string;
   scope: string;
@@ -369,13 +397,22 @@ export async function runWorkflow(t: Agent, body: RunWorkflowBody, insideActiveR
   }
   t.ensureSql();
   const key = typeof body.idempotencyKey === "string" ? body.idempotencyKey.trim() : "";
-  // The script's hash, stored with the workflow: a reused idempotencyKey replays the steps cached under it by
-  // position, so other code under the same key would replay the wrong results (or attach to a workflow running
-  // other code). Refused unless the code is the same.
-  const codeHash = typeof body.code === "string" ? await sha256Hex(body.code) : undefined;
+  checkWorkflowInput(body.input);
+  checkWorkflowCode(body.code);
+  const codeHash = await workflowHash(body.code, body.input);
   const preludeHash = builtinAllowed(t.requireConfig(), "camelrun.decide")
     ? await getWorkflowPreludeHash() : await getPreDecisionPreludeHash();
-  body = { ...body, ...(codeHash ? { codeHash } : {}), preludeHash };
+  body = { ...body, codeHash, preludeHash };
+  const shouldMark = !insideActiveRun || body.wait === false;
+  const cancelEpochBefore = workflowCancelEpoch.get(t) ?? 0;
+  if (shouldMark) {
+    // A durable workflow can outlive every run of this agent: the kill switch (task-control.ts) finds it by this mark,
+    // written before it starts. An object still on the previous release has no such RPC: the workflow starts unmarked
+    // during the rollout.
+    await markAgentWorkflow(t);
+  }
+  // Check the key after the last await before the synchronous start. Two callers racing
+  // to start with different input must never share the position-based step cache.
   if (key) {
     const previous = t.ctx.storage.sql
       .exec<{ id: string; code_hash: string | null; code: string | null }>(
@@ -385,13 +422,13 @@ export async function runWorkflow(t: Agent, body: RunWorkflowBody, insideActiveR
       .toArray()[0];
     // A row from before code_hash (still running or idle across the deploy) has its code: compare that.
     const differs = previous?.code_hash
-      ? Boolean(codeHash) && previous.code_hash !== codeHash
-      : typeof previous?.code === "string" && previous.code !== body.code;
+      ? previous.code_hash !== codeHash
+      : typeof previous?.code === "string" && (previous.code !== body.code || body.input !== undefined);
     if (previous && differs) {
       throw new ApiError(
         409,
         "idempotency_conflict",
-        `idempotencyKey '${key.slice(0, 120)}' was used by workflow ${previous.id} with different code; replaying it would mix up cached steps. Use a new idempotencyKey for changed code, or send the same code to attach to that workflow.`,
+        `idempotencyKey '${key.slice(0, 120)}' was used by workflow ${previous.id} with different code or input; replaying it would mix up cached steps. Use a new idempotencyKey for changed code or input, or send the same pair to attach to that workflow.`,
       );
     }
     const running = t.ctx.storage.sql
@@ -411,14 +448,6 @@ export async function runWorkflow(t: Agent, body: RunWorkflowBody, insideActiveR
           : existing;
       }
     }
-  }
-  const shouldMark = !insideActiveRun || body.wait === false;
-  const cancelEpochBefore = workflowCancelEpoch.get(t) ?? 0;
-  if (shouldMark) {
-    // A durable workflow can outlive every run of this agent: the kill switch (task-control.ts) finds it by this mark,
-    // written before it starts. An object still on the previous release has no such RPC: the workflow starts unmarked
-    // during the rollout.
-    await markAgentWorkflow(t);
   }
   const remarkIfCancelled = () =>
     shouldMark && (workflowCancelEpoch.get(t) ?? 0) !== cancelEpochBefore
@@ -896,7 +925,7 @@ async function runWakePreflight(
   },
 ): Promise<WakePreflightResult> {
   if (params.codeHash && params.code !== null) {
-    const actualCodeHash = await sha256Hex(params.code);
+    const actualCodeHash = await workflowHash(params.code, params.persisted?.input);
     if (actualCodeHash !== params.codeHash) {
       return {
         ok: false,
@@ -925,7 +954,11 @@ async function runWakePreflight(
     }
   }
 
-  const startAuth = params.persisted?.runnerAuth ?? null;
+  return checkWorkflowRunner(t, params.persisted?.runnerAuth ?? null);
+}
+
+// The same revocation and scope checks apply when a schedule starts a fresh workflow.
+export async function checkWorkflowRunner(t: Agent, startAuth: WorkflowRunnerAuth | null): Promise<WakePreflightResult> {
   if (!startAuth) {
     return { ok: true, runnerAuth: null };
   }
@@ -1025,7 +1058,7 @@ async function runWakePreflight(
   } else {
     delete narrowedAuth.memberGrant;
   }
-  if (!hasScope(narrowedAuth as AuthContext, "agent:run")) {
+  if (!hasScope(narrowedAuth, narrowedAuth.kind === "oauth" ? ["agent:run", "mcp"] : "agent:run")) {
     return {
       ok: false,
       retryable: false,
@@ -1528,17 +1561,6 @@ export async function executeWorkflowInternal(
     throw new ApiError(409, "agent_deleting", "Agent deletion is in progress");
   }
   t.ensureSql();
-  if (typeof body.code !== "string" || !body.code.trim()) {
-    throw new ApiError(400, "invalid_request", "`code` is required");
-  }
-  const codeBytes = new TextEncoder().encode(body.code).byteLength;
-  if (codeBytes > WORKFLOW_CODE_MAX_BYTES) {
-    throw new ApiError(
-      413,
-      "payload_too_large",
-      `Workflow script is ${codeBytes} bytes; the maximum is ${WORKFLOW_CODE_MAX_BYTES} bytes`,
-    );
-  }
   const cfg = t.requireConfig();
   const engine = t.ensurePiEngine();
   const workflowId = randomId("wf", 8);
@@ -3510,6 +3532,7 @@ function launchWorkflowAttempt(
       },
       {
         env: t.env,
+        input: ctrl.input,
         preludeHash,
         instanceName: resumeCount > 0 ? `${cfg.id}:wf:${workflowId}:r${resumeCount}` : `${cfg.id}:wf:${workflowId}`,
         maxWallMs,

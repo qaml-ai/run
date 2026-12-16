@@ -484,6 +484,7 @@ async function currentWebAccess(t: Engine, cfg: AgentConfig) {
 export const RUN_WORKFLOW_PARAMETERS = obj(
   {
     code: str({ description: "JavaScript workflow body" }),
+    input: opt(unknown({ description: "JSON available as input in the script (64 KiB)" })),
     idempotencyKey: opt(str({ description: "Optional idempotency scope key" })),
     wait: opt(bool({ description: "Wait for completion (default true) or false to run in the background" })),
     name: opt(str({ description: "Optional workflow name (<= 128 chars)" })),
@@ -742,6 +743,7 @@ export function buildCustomAndWebExtension(t: Engine, cfg: AgentConfig): Extensi
         }
         const res = await host.runWorkflow({
           code: args.code,
+          input: args.input,
           ...(args.idempotencyKey ? { idempotencyKey: args.idempotencyKey } : {}),
           ...(args.wait !== undefined ? { wait: args.wait } : {}),
           ...(args.name ? { name: args.name } : {}),

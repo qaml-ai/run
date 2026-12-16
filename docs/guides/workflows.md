@@ -1,8 +1,62 @@
 # Workflows
 
 A workflow is a JavaScript script that orchestrates agent runs, parallel fan-out, bash commands, and tool calls with
-every finished step cached. Running the same script again under the same `idempotencyKey` replays finished steps from
+every finished step cached. Running the same script and input again under the same `idempotencyKey` replays finished steps from
 the cache without re-running them. Workflows run in the codemode sandbox Worker (`CODEMODE_SANDBOX` binding).
+
+## Pass data to a workflow
+
+Send `input` alongside `code` to `POST /v2/workflows`, `POST /v2/agents/:key/workflows` or Hosted MCP
+`run_workflow`. The script reads it as `input`. For example, this request classifies a message.
+
+```json
+{
+  "code": "return await camelrun.decide(input)",
+  "input": { "input": "Can I get a refund?", "choices": ["billing", "support"] },
+  "budgetUsd": 1
+}
+```
+
+Any JSON value works, including `false`, `0` and `null`. Omit the field for `undefined`. Each replay starts
+with the original value. Use a new `idempotencyKey` when you change the script or input, including the
+order of object keys. Reuse with a different value returns `409 idempotency_conflict`.
+
+The limit is 64 KiB (65,536 UTF-8 bytes of serialized JSON). The runtime stores input with the script and
+replay state in a 2 MB SQLite row and copies it to the sandbox on every attempt. Larger inputs return
+`413 payload_too_large`. Check the same request with `POST /v2/workflows/validate` or `validateOnly: true`
+on MCP to catch `input_too_large` without running the script. Keep secrets out of code and input.
+
+## Schedule a workflow
+
+In the console, open **Schedules → New schedule** on the agent. Choose **Workflow code** or **Repo file**,
+enter a budget per run and optionally supply JSON input. To do the same through Hosted MCP, call
+`add_schedule` with the following arguments. For REST, send the same body without `agent` to
+`POST /v2/agents/coordinator/schedules`.
+
+```json
+{
+  "agent": "coordinator",
+  "id": "morning-report",
+  "cron": "0 9 * * 1-5",
+  "timeZone": "America/Chicago",
+  "workflow": { "codeRef": "workflows/report.js", "input": { "team": "support" }, "budgetUsd": 2 }
+}
+```
+
+Use either a `prompt` or a `workflow`. Inside `workflow`, choose `code` (the script body) or `codeRef`
+(a file in the agent’s repo on its current branch). The schedule saves a copy when you create or replace
+it. To pick up edits, submit the schedule again with the same `id`. You can also use `intervalSeconds`
+or a one-time `runAt` in place of cron.
+
+Each tick starts a new background workflow on that agent. Only the steps you write can call a model.
+The host gets no prompt or completion turn. Check results at `GET /v2/agents/:key/workflows`.
+`list_schedules` and `GET /v2/agents/:key/schedules` show the file path and budget when set. They omit
+the source and input. Deleting the schedule leaves work already started running.
+
+API keys need `agent:admin` and `agent:run`, plus `repo:read` to copy a file. Revoking the creator’s key
+or OAuth grant disables the schedule at its next tick. A temporary permission check failure delays
+the tick by one minute, including for one-time schedules. Scoped keys require a positive `budgetUsd`
+per tick. Hosted MCP always requires it and accepts up to $50 per tick.
 
 ## Example: leader fanning out 100 workers
 
@@ -27,7 +81,7 @@ curl -X POST "$CAMELRUN_URL/v2/agents/coordinator/workflows" \
   }'
 ```
 
-With the SDK: `await agent.runWorkflow(code, { idempotencyKey, name, phases, budgetUsd })`.
+With the SDK: `await agent.runWorkflow(code, { input, idempotencyKey, name, phases, budgetUsd })`.
 
 ## Without an agent: `POST /v2/workflows`
 
@@ -65,9 +119,10 @@ curl -X POST "$CAMELRUN_URL/v2/workflows" \
 | Field | |
 | --- | --- |
 | `code` | The script (below). Required. |
+| `input` | Optional JSON value available to the script as `input` (64 KiB). |
 | `budgetUsd` | Most the workflow may spend, in USD (> 0), counting `wf.run` children, `wf.agent` runs and `wf.decide` calls. **Required** for scoped API keys (`400 budget_required`); the account key may omit it. At the budget the workflow pauses (`idle`); at 2x it stops. A key that had to give a budget may raise it on resume, not remove it. |
 | `repo`, `credential`, `model` | The host agent (above); `model` is the model the host agent is created with, for `wf.agent` steps. |
-| `idempotencyKey` | Replays finished steps under this key. The same key with **other code** is `409 idempotency_conflict` (replaying it would hand cached results to the wrong steps): use a new key for changed code. |
+| `idempotencyKey` | Replays finished steps under this key. The same key with **other code or input** is `409 idempotency_conflict` (replaying it would hand cached results to the wrong steps): use a new key for changed code or input. |
 | `name`, `description`, `phases`, `timeoutSeconds`, `maxChildren` | As on the agent route. |
 | `notify` | `{ webhook }`: one signed event per outcome (below). |
 | `wait`, `waitSeconds` | Wait up to 45 s for the workflow (default: answer at once). It keeps running either way. |
@@ -91,7 +146,7 @@ idle, `200` when completed or stopped, `422` when failed.
 ### From Hosted MCP: `run_workflow`
 
 Over Hosted MCP the same entry is the `run_workflow` tool, the way to run long work asynchronously from a local agent:
-`run_workflow { code, budgetUsd, validateOnly?, repo?, credential?, name?, phases?, notify?, idempotencyKey, waitSeconds }`.
+`run_workflow { code, input?, budgetUsd, validateOnly?, repo?, credential?, name?, phases?, notify?, idempotencyKey, waitSeconds }`.
 `budgetUsd` is required there and at most $50 (as for `fan_out`: an unattended agent holds the key); `validateOnly: true`
 is validate below. It returns at once with the `workflow:` handle; `task_status { taskId, cursor, waitSeconds }`,
 `task_result`, `task_cancel` and `cancel_all` take it. The completion signal is `notify.webhook` (below); a workflow an
@@ -303,9 +358,9 @@ during a restart, `"workflow_resume_limit"` when the workflow exhausted its 5 au
 `resumeCount` (automatic resumes after restarts), and `resumedAt` (epoch milliseconds of the last resume, or `null`).
 
 - **Endpoints:**
-  - `POST /v2/agents/:idOrKey/workflows`: start a workflow (`code`, `idempotencyKey?`, `wait?`, `name?`,
+  - `POST /v2/agents/:idOrKey/workflows`: start a workflow (`code`, `input?`, `idempotencyKey?`, `wait?`, `name?`,
     `description?`, `phases?`, `budgetUsd?`, `timeoutSeconds?`, `maxChildren?`, `pauseOnBudget?`, `notify?`). The same
-    `idempotencyKey` with other code is `409 idempotency_conflict`.
+    `idempotencyKey` with other code or input is `409 idempotency_conflict`.
   - `GET /v2/agents/:idOrKey/workflows`: list workflows on the agent (`limit`, `status`).
   - `GET /v2/agents/:idOrKey/workflows/:workflowId`: read a workflow record.
   - `POST /v2/agents/:idOrKey/workflows/:workflowId/cancel`: stop a running or idle workflow (`status: "stopped"`).

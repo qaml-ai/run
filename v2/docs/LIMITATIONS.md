@@ -87,3 +87,4 @@ ledger remains in `docs/design/camel-fs-v0-limitations.md`.
 | V2-L79 | 2026-12-16 | Runtime MCP servers needed a custom JWT verifier and a separately configured key URL. | Add opt-in JWT access tokens and publish issuer discovery metadata. |
 | V2-L80 | 2026-12-16 | A helper-only builtinTools list silently removed file and shell tools. | Reject ambiguous agent writes and explain how to keep defaults or select codemode alone. |
 | V2-L81 | 2026-12-16 | Pi reported successful nested memory writes as errors after persistence. | Declare structured output on memory, workflow, channel and custom tools that return it. |
+| V2-L82 | 2026-12-16 | Workflows required embedding data in the script. Schedules could only start a prompt turn. | Pass bounded JSON as `input` on every replay. Save a workflow on the schedule and start it directly on each tick. |

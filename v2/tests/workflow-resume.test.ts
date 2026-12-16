@@ -636,8 +636,10 @@ test("durable workflow resume E2E (workerd + mock/default + DO restart)", { time
       try {
         const args = JSON.stringify({ code, wait: false, budgetUsd: 1 });
         await send(path + "/runs", "POST", { prompt: `[CALL:run_workflow(${args})]`, keyScope, wait: true });
-        const row = await until(async () => (await peek(agent.id)).workflows[0],
-          w => !!w && (w.status !== "running" || toolCounts.has("hold:" + tag)), "decision before eviction");
+        // Observe the hold before reading spend. It can start while an earlier peek is in flight.
+        const { row } = await until(async () => ({
+          held: toolCounts.has("hold:" + tag), row: (await peek(agent.id)).workflows[0],
+        }), ({ row, held }) => !!row && (row.status !== "running" || held), "decision before eviction");
         assert.equal(row.status, "running", row.record_json);
         assert.equal(toolCounts.get(`/${tag}/systemone`), 1);
         const state = JSON.parse(row.state_json);

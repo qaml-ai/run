@@ -205,6 +205,7 @@ export interface WorkflowRecord extends Omit<WorkflowExecutionSummary, "status">
 }
 
 export interface WorkflowSandboxConfig {
+  input?: unknown;
   preludeHash?: string | null;
   env?: Pick<Env, "CODEMODE_SANDBOX">;
   instanceName?: string;
@@ -1196,6 +1197,11 @@ export async function executeAgentWorkflow(
     ) as unknown as CodemodeRemote;
   };
 
+  // Bind outside the script body so existing scripts can still declare their own input.
+  // Quote the JSON text as a JS string and parse it as data (including keys like "__proto__").
+  const binding = sandboxConfig.input === undefined
+    ? "const input = undefined;"
+    : `const input = JSON.parse(${JSON.stringify(JSON.stringify(sandboxConfig.input))});`;
   const wrappedCode = sandboxConfig.preludeHash && sandboxConfig.preludeHash === await getPreDecisionPreludeHash()
     ? workflowPreludePrefix(false) + code + WORKFLOW_PRELUDE_SUFFIX
     : buildWorkflowPrelude(code);
@@ -2072,7 +2078,7 @@ export async function executeAgentWorkflow(
       memoryLimitBytes: sandboxConfig.memoryLimitBytes ?? 32 * 1024 * 1024,
     });
 
-    run = sandbox.start(wrappedCode, {
+    run = sandbox.start(binding + wrappedCode, {
       startedAt,
       seed,
       tools: [],

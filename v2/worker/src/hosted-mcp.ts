@@ -25,7 +25,8 @@ import { followSwarmTask, registerSwarmTools, SWARM_MCP_INSTRUCTIONS } from "./h
 import { registerAccountTools } from "./hosted-mcp-account.ts";
 import { registerIntegrationTools } from "./hosted-mcp-integrations.ts";
 import { DECIDE_DOC } from "./decision-docs.ts";
-import { followWorkflowTask, registerWorkflowTools, WORKFLOW_MCP_INSTRUCTIONS, RUN_WORKFLOW_DOC } from "./hosted-mcp-workflows.ts";
+import { saveAgentSchedule } from "./workflow-routes.ts";
+import { MCP_BUDGET_POLICY, followWorkflowTask, registerWorkflowTools, WORKFLOW_MCP_INSTRUCTIONS, RUN_WORKFLOW_DOC } from "./hosted-mcp-workflows.ts";
 import { boundReplayPointsReply, fitPrefix, prettyBytes, EVALS_MCP_DOC, EVALS_MCP_INSTRUCTIONS, registerEvalTools } from "./hosted-mcp-evals.ts";
 import { startReplay } from "./evals/routes.ts";
 import { EVAL_MAX_TRIALS } from "./evals/types.ts";
@@ -243,7 +244,9 @@ truncated. At most 32 images and rendered PDF pages combined, 4 MiB each file, 1
   schedules: `# Agent Schedules
 
 Tools: list_schedules, add_schedule, delete_schedule.
-Each schedule wakes an agent with a prompt using one of:
+Choose a prompt or workflow: { code or codeRef, input?, budgetUsd }. A workflow runs directly on the agent
+with no prompt turn. codeRef snapshots a file in its repo when saved. Each tick has its own budget (up to $50).
+Choose one time setting:
 - cron (5-field cron expression, e.g. "0 9 * * 1-5"; UTC by default, or timeZone for local wall-clock time)
 - intervalSeconds (repeat every N seconds)
 - runAt (ISO-8601 timestamp or Unix ms for a one-shot run)
@@ -1992,12 +1995,18 @@ export function createTenantMcpServer(
     }), "agent:read");
 
   registerAgent("add_schedule", "Add agent schedule",
-    "Create or upsert a scheduled wake-up on an agent using cron (5-field, UTC by default or in timeZone), intervalSeconds, or one-shot runAt.",
+    "Schedule a prompt or a workflow on an agent using cron (5-field, UTC by default or in timeZone), intervalSeconds, or one-shot runAt.",
     {
       id: z.string().min(1).max(80).optional().describe("Schedule ID to upsert"),
       name: z.string().min(1).max(80).optional().describe("Alias for id"),
       prompt: z.string().min(1).optional().describe("Prompt / message to send when the schedule fires"),
       text: z.string().min(1).optional().describe("Alias for prompt"),
+      workflow: z.strictObject({
+        code: z.string().min(1).optional().describe("Workflow script, as in run_workflow"),
+        codeRef: z.string().min(1).optional().describe("File in the agent's repo, copied when saved"),
+        input: z.unknown().optional().describe("JSON available as input on each tick (64 KiB)"),
+        budgetUsd: z.number().positive().max(MCP_BUDGET_POLICY.maxBudgetUsd),
+      }).optional().describe("Instead of prompt, run code or codeRef directly on each tick"),
       cron: z.string().min(1).optional().describe("5-field cron expression, e.g. '0 9 * * 1-5' (UTC unless timeZone is set)"),
       cronExpr: z.string().min(1).optional().describe("Alias for cron"),
       intervalSeconds: z.number().int().min(1).optional(),
@@ -2008,9 +2017,7 @@ export function createTenantMcpServer(
       timezone: z.string().optional().describe("Alias for timeZone"),
       enabled: z.boolean().optional().describe("Whether the schedule is enabled (default true)"),
     }, { ...addAnn, openWorldHint: true },
-    async ({ id, name, prompt, text, cron, cronExpr, intervalSeconds, everySeconds, runAt, at, timeZone, timezone, enabled }, { entry, stub }) => {
-      const effectivePrompt = (prompt ?? text)?.trim();
-      if (!effectivePrompt) throw new ApiError(400, "invalid_request", "`prompt` (or `text`) is required");
+    async ({ id, name, prompt, text, workflow, cron, cronExpr, intervalSeconds, everySeconds, runAt, at, timeZone, timezone, enabled }, { entry, stub }) => {
       if (at !== undefined) {
         if ([runAt, cron, cronExpr, intervalSeconds, everySeconds].some((value) => value !== undefined)) {
           throw new ApiError(400, "invalid_request", "`at` is one-time only and cannot be combined with other schedule timing");
@@ -2024,17 +2031,16 @@ export function createTenantMcpServer(
       return {
         agentId: entry.id,
         agentKey: entry.key,
-        ...(await stub.createSchedule({
-          prompt: effectivePrompt,
-          ...pickDefined({
-            id: (id ?? name)?.trim(),
-            intervalSeconds: intervalSeconds ?? everySeconds,
-            cron: (cron ?? cronExpr)?.trim(),
-            runAt,
-            timeZone: timeZone ?? timezone,
-            enabled,
-          }),
-        })),
+        ...(await saveAgentSchedule(stub, auth, {
+          id: id ?? name,
+          prompt: prompt ?? text,
+          workflow,
+          intervalSeconds: intervalSeconds ?? everySeconds,
+          cron: cron ?? cronExpr,
+          runAt,
+          timeZone: timeZone ?? timezone,
+          enabled,
+        }, MCP_BUDGET_POLICY)),
       };
     }, "agent:admin");
 

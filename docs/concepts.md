@@ -144,8 +144,8 @@ touching the original.
 
 ## Waking later
 
-- **Schedules** (`/v2/agents/:key/schedules`) run an agent on a cron
-  expression, in an IANA `timeZone` or in UTC.
+- **Schedules** (`/v2/agents/:key/schedules`) send a prompt or start a workflow directly.
+  Use an interval, a one-time date or a cron expression in an IANA `timeZone` or in UTC.
 - **Channels** (`/v2/channels`) route Slack, email and HTTP webhooks into keyed
   agents.
 - **Webhooks** (`/v2/webhooks`) deliver events to your endpoint, signed with

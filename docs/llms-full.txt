@@ -312,8 +312,8 @@ touching the original.
 
 ## Waking later
 
-- **Schedules** (`/v2/agents/:key/schedules`) run an agent on a cron
-  expression, in an IANA `timeZone` or in UTC.
+- **Schedules** (`/v2/agents/:key/schedules`) send a prompt or start a workflow directly.
+  Use an interval, a one-time date or a cron expression in an IANA `timeZone` or in UTC.
 - **Channels** (`/v2/channels`) route Slack, email and HTTP webhooks into keyed
   agents.
 - **Webhooks** (`/v2/webhooks`) deliver events to your endpoint, signed with
@@ -750,7 +750,9 @@ when the response omits cost. Estimates use live rates, including UTC price wind
   An answer larger than 1,000,000 bytes (as JSON) is refused with `413 input_answer_too_large`. `message` (up to 4,000
   characters) goes to the model with a denied approval: "Tool 'x' was denied by human: <message>".
 - `POST /v2/agents/:idOrKey/schedules` / `GET /v2/agents/:idOrKey/schedules` / `DELETE /v2/agents/:idOrKey/schedules/:scheduleId`
+  - Provide a `prompt` or `workflow: { code?, codeRef?, input?, budgetUsd? }` with `cron`, `intervalSeconds` or `runAt`. Each tick starts a fresh workflow directly on this agent. Supply either inline `code` or a `codeRef` path in the agent's repo. The schedule snapshots the file at creation or replacement. Create/list responses omit source and input. API keys need `agent:admin` and `agent:run`, plus `repo:read` for a file. Scoped keys require a per-run budget. Hosted MCP `add_schedule` requires a positive budget up to $50 per run.
   - Cron schedules accept `timeZone?: string` (IANA, for example `America/Chicago`). Omit it for UTC. Local times skipped by DST do not fire; repeated local times are distinct instants. MCP `add_schedule` accepts `timeZone` and the compatibility alias `timezone`.
+- Workflow starts and `run_workflow` accept optional `input`, any JSON value up to 64 KiB serialized as UTF-8. It shares the 2 MB SQLite row with script and replay state. The script reads `input` on each attempt (`undefined` if omitted). Larger values return `413 payload_too_large`, or `input_too_large` on validation (`validateOnly` on MCP).
 - `POST /v2/agents/:idOrKey/workflows`: `{ code: "const a = await wf.agent(...); return a;", idempotencyKey?: string, wait?: boolean }` -> deterministic replay workflow execution!
 - `POST /v2/agents/:idOrKey/dream`: triggers an immediate or scheduled memory-consolidation pass writing `/workspace/MEMORY.md`.
 

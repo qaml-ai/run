@@ -1126,11 +1126,14 @@ test("workflow Class A parking & interactive waits (workerd E2E)", { timeout: 18
     assert.equal(done.result.h, "proceed");
   });
 
-  await t.test("12. DO eviction while parked still wakes cleanly on answer", async () => {
+  await t.test("12. DO eviction while parked still wakes cleanly on answer with the original input", async () => {
     const ag = await upsertAgent("wf-evict-park", { builtins: ["human"] });
     const start = await api("POST", "/v2/agents/wf-evict-park/workflows", {
       wait: false,
-      code: `const r = await wf.tool("ask_human", { question: "Survive eviction?" }); return r.answer;`,
+      input: { question: "Survive eviction?", label: "after-evict" },
+      code: `const r = await wf.tool("ask_human", { question: input.question });
+        if (r.answer !== input.label) throw new Error("Workflow input changed during replay");
+        return r.answer;`,
     });
     const wfId = start.json.workflowId as string;
     const waitId = (await waitParked("wf-evict-park", wfId)).waiting[0].waitId as string;

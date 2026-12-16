@@ -73,7 +73,7 @@ import { readRunArtifact } from "./lib/run-artifacts.ts";
 import { resolveAgentPolicy } from "./lib/agent-policy.ts";
 import { registerDreamRoutes } from "./dream-routes.ts";
 import { registerSwarmRoutes } from "./swarm/routes.ts";
-import { registerWorkflowRoutes, workflowStatusCode } from "./workflow-routes.ts";
+import { registerWorkflowRoutes, saveAgentSchedule, startAgentWorkflow, workflowStatusCode } from "./workflow-routes.ts";
 import { workflowBudgetRequired } from "./lib/workflow-host.ts";
 import { isInteractiveWorkflowWait } from "./lib/codemode-park-policy.ts";
 import { workflowRunnerAuth } from "./swarm/workflow-step.ts";
@@ -1852,19 +1852,9 @@ app.get("/v2/agents/:idOrKey/inputs", agentRoute("read", async (c, { stub }) => 
   return c.json({ runs: runs.map(publicRunRecord), workflowWaits });
 }));
 
-app.post("/v2/agents/:idOrKey/schedules", agentRoute("admin", async (c, { stub }) => {
-  const body = (await c.req.json()) as {
-    id?: string;
-    intervalSeconds?: number;
-    cron?: string;
-    cronExpr?: string;
-    timeZone?: string;
-    runAt?: string | number;
-    enabled?: boolean;
-    prompt: string;
-  };
-  return c.json(await stub.createSchedule(body), 201);
-}, { allowAdmin: true }));
+app.post("/v2/agents/:idOrKey/schedules", agentRoute("admin", async (c, { auth, stub }) =>
+  c.json(await saveAgentSchedule(stub, auth, await c.req.json()), 201),
+{ allowAdmin: true }));
 
 app.get("/v2/agents/:idOrKey/schedules", agentRoute("read", async (c, { stub }) => c.json(await stub.listSchedules())));
 
@@ -1875,6 +1865,7 @@ app.delete("/v2/agents/:idOrKey/schedules/:scheduleId", agentRoute("admin", asyn
 app.post("/v2/agents/:idOrKey/workflows", agentRoute("run", async (c, { auth, stub }) => {
   const body = (await c.req.json()) as {
     code: string;
+    input?: unknown;
     idempotencyKey?: string;
     wait?: boolean;
     name?: string;
@@ -1904,7 +1895,7 @@ app.post("/v2/agents/:idOrKey/workflows", agentRoute("run", async (c, { auth, st
     runnerAuth: _stripRunnerAuth,
     ...safeBody
   } = body as Record<string, unknown>;
-  const out = await stub.runWorkflow({ ...(safeBody as typeof body), runnerAuth: workflowRunnerAuth(auth) });
+  const out = await startAgentWorkflow(stub, { ...(safeBody as typeof body), runnerAuth: workflowRunnerAuth(auth) });
   // `wait: false` answers `202` with the `running` / `parked` / `idle` record; read it with GET .../workflows/:workflowId.
   return c.json(out, workflowStatusCode(out.status));
 }));

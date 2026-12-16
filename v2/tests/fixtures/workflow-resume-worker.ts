@@ -2,8 +2,23 @@ import app, { AgentDO as RuntimeAgentDO, TenantDO as RuntimeTenantDO } from "../
 export { CamelfsLineageDO, VoiceCallDO } from "../../worker/src/index.ts";
 export { CodemodeSandbox } from "../../codemode-sandbox/src/index.ts";
 import type { Env } from "../../worker/src/types.ts";
+import type { Agent } from "../../worker/src/agent/context.ts";
 
 export class TenantDO extends RuntimeTenantDO {
+  private failInspection = false;
+
+  failNextInspection() {
+    this.failInspection = true;
+  }
+
+  override async inspectApiKeyById(keyId: string) {
+    if (this.failInspection) {
+      this.failInspection = false;
+      throw new Error("Temporary inspection failure");
+    }
+    return super.inspectApiKeyById(keyId);
+  }
+
   setKeyScopesForTest(keyId: string, scopes: string[]): { keyId: string; scopes: string[] } {
     const res = this.ctx.storage.sql.exec(
       `UPDATE api_keys SET scopes_json = ?1 WHERE id = ?2`,
@@ -57,6 +72,13 @@ export class AgentDO extends RuntimeAgentDO {
   }
   async wakeForTest(): Promise<void> {
     await this.ctx.storage.setAlarm(Date.now());
+  }
+
+  async backdateSchedules(): Promise<void> {
+    const agent = this as unknown as Agent;
+    agent.ensureSql();
+    this.ctx.storage.sql.exec("UPDATE schedules SET next_due_at = 1 WHERE enabled = 1");
+    await agent.scheduleNextAlarm();
   }
 
   resetForTest(): void {
@@ -303,6 +325,9 @@ export default {
     if (tenantMatch) {
       const stub = env.TENANT_DO.getByName(tenantMatch[1]!) as unknown as TenantDO;
       switch (tenantMatch[2]) {
+        case "fail-next-inspection":
+          await stub.failNextInspection();
+          return new Response(null, { status: 204 });
         case "set-key-scopes": {
           const body = (await request.json()) as { keyId: string; scopes: string[] };
           return Response.json(await stub.setKeyScopesForTest(body.keyId, body.scopes));
@@ -323,6 +348,9 @@ export default {
         return Response.json(await stub.peekWorkflows());
       case "wake":
         await stub.wakeForTest();
+        return new Response(null, { status: 204 });
+      case "backdate-schedules":
+        await stub.backdateSchedules();
         return new Response(null, { status: 204 });
       case "reset":
         try {

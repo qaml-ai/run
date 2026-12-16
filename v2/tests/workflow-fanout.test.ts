@@ -369,7 +369,8 @@ describe("Workflow fan-out engine (wf.run, wf.map, wf.phase, background workflow
     const runCall = JSON.stringify({
       wait: false,
       name: "BG job",
-      code: `return await wf.run({ definition: "allowed-worker" }, "[DELAY:150] bg-answer");`,
+      input: "[DELAY:150] bg-answer",
+      code: `return await wf.run({ definition: "allowed-worker" }, input);`,
     });
     const turn = await api<{ id: string; status: string; text: string }>(
       "POST",

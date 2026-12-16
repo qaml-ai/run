@@ -96,6 +96,15 @@ const schedules: ScheduleRecord[] = [
     nextDueAt: Date.parse("2026-11-30T09:00:00Z"),
     enabled: true,
   },
+  {
+    id: "sched_file",
+    intervalSeconds: null,
+    cronExpr: null,
+    prompt: "",
+    workflow: { codeRef: "workflows/report.js", budgetUsd: 0.5 },
+    nextDueAt: startedAt,
+    enabled: false,
+  },
 ];
 
 const json = (body: unknown) => new Response(JSON.stringify(body), { headers: { "Content-Type": "application/json" } });
@@ -210,6 +219,57 @@ describe("AgentPage", () => {
 
     expect(await screen.findByText("Every 15 minutes")).toBeTruthy();
     expect(screen.getByText("Every Monday at 9:00 AM UTC")).toBeTruthy();
+  });
+
+  it("checks workflow input and per-run budget before scheduling code without a prompt", async () => {
+    const writes = renderAgentPage("/schedules");
+    fireEvent.click(await screen.findByRole("button", { name: "New schedule" }));
+    const form = within(await screen.findByRole("dialog", { name: "New schedule" }));
+    fireEvent.change(form.getByLabelText("Prompt"), { target: { value: "Draft prompt" } });
+    fireEvent.click(form.getByRole("button", { name: "Workflow code" }));
+    fireEvent.click(form.getByRole("button", { name: "Interval" }));
+    fireEvent.change(form.getByLabelText("Workflow code"), { target: { value: "return input;" } });
+    const input = form.getByLabelText(/^Input \(JSON\)/);
+    const budget = form.getByLabelText("Budget per run (USD)");
+    const save = form.getByRole("button", { name: "Create schedule" });
+    fireEvent.change(input, { target: { value: "{" } });
+    fireEvent.change(budget, { target: { value: "0" } });
+    fireEvent.click(save);
+    expect(form.getByText("Enter valid JSON or leave input empty.")).toBeTruthy();
+    expect(form.getByText("Enter a budget greater than zero.")).toBeTruthy();
+    expect(writes).toEqual([]);
+    fireEvent.change(input, { target: { value: "false" } });
+    fireEvent.change(budget, { target: { value: "0.5" } });
+    fireEvent.click(save);
+    await waitFor(() => expect(writes).toEqual([
+      `POST ${agentApi}/schedules {"workflow":{"code":"return input;","input":false,"budgetUsd":0.5},"intervalSeconds":900}`,
+    ]));
+  });
+
+  it("can schedule a repository workflow without input", async () => {
+    const writes = renderAgentPage("/schedules");
+    fireEvent.click(await screen.findByRole("button", { name: "New schedule" }));
+    const form = within(await screen.findByRole("dialog", { name: "New schedule" }));
+    fireEvent.click(form.getByRole("button", { name: "Repo file" }));
+    fireEvent.change(form.getByLabelText(/^Workflow file/), { target: { value: "workflows/report.js" } });
+    fireEvent.change(form.getByLabelText("Budget per run (USD)"), { target: { value: "1" } });
+    fireEvent.click(form.getByRole("button", { name: "Create schedule" }));
+    await waitFor(() => expect(writes).toHaveLength(1));
+    expect(JSON.parse(writes[0].slice(`POST ${agentApi}/schedules `.length))).toEqual({
+      workflow: { codeRef: "workflows/report.js", budgetUsd: 1 }, cronExpr: "0 9 * * *", timeZone: expect.any(String),
+    });
+  });
+
+  it("identifies a workflow when listing and deleting its schedule", async () => {
+    const writes = renderAgentPage("/schedules");
+    const label = "Workflow · workflows/report.js · $0.5 per run";
+    const row = (await screen.findByText(label)).closest("tr")!;
+    fireEvent.click(within(row).getByRole("button", { name: "Actions for this schedule" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Delete schedule" }));
+    const confirm = await screen.findByRole("alertdialog", { name: "Delete this schedule?" });
+    expect(confirm.textContent).toContain(label);
+    fireEvent.click(within(confirm).getByRole("button", { name: "Delete schedule" }));
+    await waitFor(() => expect(writes).toEqual([`DELETE ${agentApi}/schedules/sched_file`]));
   });
 
   it("saves a spend limit patch before a put containing only the instructions", async () => {
