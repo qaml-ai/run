@@ -320,7 +320,9 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
       await tgUpdate(tg.id, tgSecret, tgText(42, 42, '[CALL:send_channel_message {"text":"proactive hello"}]'));
       await waitFor("proactive message", () => sentTexts(42).find(text => text.includes("proactive hello")));
       // The turn's own reply follows; the next test must not catch it.
-      await waitFor("the turn's reply", () => sentTexts(42).find(text => text.includes("Queued 1 part")));
+      const receipt = await waitFor("the turn's reply", () => sentTexts(42).find(text => text.includes("Queued 1 part")));
+      // The mock echoes the codemode value. The receipt must still carry the structured count.
+      assert.match(receipt, /"queued":\s*1\b/);
       await waitFor("outbox drained", async () => (await events(tg.id)).undelivered.length === 0 && !(await events(tg.id)).events.some((e: any) => e.outcome === "retry"));
     });
 

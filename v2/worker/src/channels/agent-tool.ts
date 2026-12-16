@@ -95,9 +95,11 @@ export function createChannelToolExtension(options: ChannelToolOptions): Extensi
           tenantId: cfg.tenantId, agentId: cfg.id, to, ...(args.text ? { text: args.text } : {}), files,
           ...(runId ? { runId } : {}), idempotencyKey: `${runId}:${api.callId}`,
         });
+        // V2-L83: codemode sees only structuredOutput. Keep the same receipt as a direct call.
+        const message = `Queued ${result.queued} part(s) to conversation ${result.conversation}${result.thread ? ` thread ${result.thread}` : ""}.`;
         return {
-          output: [{ type: "text", text: `Queued ${result.queued} part(s) to conversation ${result.conversation}${result.thread ? ` thread ${result.thread}` : ""}.` }],
-          structuredOutput: { queued: result.queued, conversation: result.conversation, thread: result.thread, ...(result.duplicate ? { duplicate: true } : {}) },
+          output: [{ type: "text", text: message }],
+          structuredOutput: { queued: result.queued, conversation: result.conversation, thread: result.thread, ...(result.duplicate ? { duplicate: true } : {}), message },
         };
       } catch (error) {
         const known = extractApiError(error);
