@@ -220,6 +220,12 @@ type WorkflowRow = {
 
 const schemaCapsCache = new WeakMap<SqlStorage, { hasWaitsTable: boolean; hasParkCols: boolean }>();
 
+// V2-L77. The first alarm can interrupt a run. Reuse what ensureSql just
+// installed and keep the probes below for callers opening a partial schema.
+export function markWorkflowSchemaReady(sql: SqlStorage): void {
+  schemaCapsCache.set(sql, { hasWaitsTable: true, hasParkCols: true });
+}
+
 function getSchemaCaps(t: Agent): { hasWaitsTable: boolean; hasParkCols: boolean } {
   const sql = t.ctx.storage.sql;
   const cached = schemaCapsCache.get(sql);

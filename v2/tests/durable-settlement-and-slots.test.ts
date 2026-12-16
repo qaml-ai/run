@@ -489,7 +489,10 @@ test("an early wake rearms the delayed job and only sweeps when periodic work is
   await agent.alarmJobs.push(job);
   await agent.alarmJobs.push({ ...job, time: early + 60_000 });
   assert.equal(storage.getAlarmAt(), early);
+  const exec = t.mock.method(storage.ctx.storage.sql, "exec");
   await alarm(agent);
+  assert.deepEqual(exec.mock.calls.map(c => c.arguments[0]).filter(sql => /sqlite_master|pragma table_info/i.test(sql)), [],
+    "the first alarm after ensureSql must not rediscover the workflow schema");
   assert.equal(storage.getAlarmAt(), early + 60_000);
   assert.equal(sweep.mock.callCount(), 0);
   db.exec("INSERT INTO app_webhook_deliveries (id, message_json, next_attempt_at) VALUES ('due', '{}', 1)");
