@@ -14,7 +14,7 @@ import { observabilityToolSchemas } from "../worker/src/hosted-mcp-observability
 import { ObsCaptureCoordinator, drainAgentObsRecords, ensureObsPendingSchema, finalizeRunObsRecords } from "../worker/src/observability/call-capture.ts";
 import { buildIssueKey, extractToolErrorCode, normalizeError } from "../worker/src/observability/error-normalizer.ts";
 import { parseIssuesQuery, queryIssues, type IssuesQueryInput } from "../worker/src/observability/issues.ts";
-import { buildCallRecord, buildErrorRecord, callRecordId, errorRecordId, type CallAnalyticsRecord, type ErrorAnalyticsRecord } from "../worker/src/observability/records.ts";
+import { buildCallRecord, buildErrorRecord, callRecordId, errorRecordId, type CallAnalyticsRecord, type ErrorAnalyticsRecord, type ObsOutboxEnvelope } from "../worker/src/observability/records.ts";
 import { drainObsOutbox, enqueueObsRecords, ensureObsOutboxSchema, readObsDeliveryCoverage, resolveActorUserIdSync } from "../worker/src/tenant/obs-outbox.ts";
 import type { Tenant } from "../worker/src/tenant/context.ts";
 import { agentBindings } from "./helpers/agent-bindings.ts";
@@ -111,6 +111,71 @@ test("record builders default attempt=1, avoid ID collisions, and respect cost_s
   assert.equal(err.run_status, "completed");
 });
 
+function captureFixture(calls: boolean, errors: boolean, enabled = true) {
+  const sql = nodeSqlStorage();
+  ensureObsPendingSchema(sql);
+  const delivered: string[] = [];
+  const pipeline = { async send(batch: { record_id: string }[]) { delivered.push(...batch.map(r => r.record_id)); } };
+  const tenant = makeTenantContext(nodeSqlStorage(), {
+    ANALYTICS_PIPELINE_ENABLED: String(enabled),
+    ANALYTICS_CALLS_PIPELINE: calls ? pipeline : undefined,
+    ANALYTICS_ERRORS_PIPELINE: errors ? pipeline : undefined,
+  });
+  const env = { ...tenant.env, TENANT_DO: {
+    idFromName: (id: string) => id,
+    get: () => ({ enqueueObsRecords: (rows: ObsOutboxEnvelope[]) => enqueueObsRecords(tenant, rows, { flushNow: true }) }),
+  } as unknown as Tenant["env"]["TENANT_DO"] };
+  const ctx = { tenantId: "t1", agentId: "a1", runId: "r1", actor: "", configHash: "", definitionSlug: "", billingMode: "byok", byok: true };
+  const coordinator = new ObsCaptureCoordinator({ sql, env, getRunContext: () => ctx });
+  coordinator.onBeforeRequest(1);
+  coordinator.onAfterResponse({ stopReason: "error", errorMessage: "model error" } as AssistantMessage, 1);
+  finalizeRunObsRecords(sql, env, { ...ctx, status: "completed" });
+  // Terminal failures without a matching call also go through the errors gate.
+  finalizeRunObsRecords(sql, env, { ...ctx, runId: "r2", status: "failed", errorCode: "run_failed" });
+  const pending = () => sql.exec<{ stream: string; record_id: string }>(
+    "SELECT stream, record_id FROM obs_pending_records ORDER BY id").toArray();
+  const drain = (now?: number) => drainAgentObsRecords({ sql, env, tenantId: ctx.tenantId, now });
+  return { pending, drain, delivered, tenant };
+}
+
+test("AgentDO stages and delivers only bound streams, including call and terminal errors", async () => {
+  for (const [calls, errors, enabled] of [
+    [false, false, true], [true, false, true], [false, true, true], [true, true, true], [true, true, false],
+  ]) {
+    const { pending, drain, delivered } = captureFixture(calls, errors, enabled);
+    const staged = pending();
+    assert.deepEqual(staged.map(r => r.stream), [
+      ...(enabled && calls ? ["calls"] : []), ...(enabled && errors ? ["errors", "errors"] : []),
+    ]);
+    assert.equal(await drain(), null);
+    assert.deepEqual(delivered, staged.map(r => r.record_id));
+    assert.deepEqual(pending(), []);
+  }
+});
+
+test("AgentDO retries only the stream an older TenantDO skipped", async () => {
+  const { pending, drain, delivered, tenant } = captureFixture(true, true);
+  const staged = pending();
+  const errors = tenant.env.ANALYTICS_ERRORS_PIPELINE;
+  tenant.env.ANALYTICS_ERRORS_PIPELINE = undefined;
+  const retry = await drain();
+  assert.ok(retry !== null);
+  assert.deepEqual(pending(), staged.filter(r => r.stream === "errors"));
+  assert.deepEqual(delivered, [staged[0]!.record_id]);
+  tenant.env.ANALYTICS_ERRORS_PIPELINE = errors;
+  assert.equal(await drain(retry), null);
+  assert.deepEqual(delivered, staged.map(r => r.record_id));
+  assert.deepEqual(pending(), []);
+});
+
+test("overlapping AgentDO drains hand each record to TenantDO once", async () => {
+  const { pending, drain, delivered } = captureFixture(true, true);
+  const staged = pending();
+  assert.deepEqual(await Promise.all([drain(), drain()]), [null, null]);
+  assert.deepEqual(delivered, staged.map(r => r.record_id));
+  assert.deepEqual(pending(), []);
+});
+
 test("ObsCaptureCoordinator captures inner retries, nested tools, billing status, and recovery finalization", () => {
   const sql = nodeSqlStorage();
   ensureObsPendingSchema(sql);
@@ -125,7 +190,8 @@ test("ObsCaptureCoordinator captures inner retries, nested tools, billing status
     billingMode: byok ? "byok" : "platform",
     byok,
   });
-  const coord = new ObsCaptureCoordinator({ sql, getRunContext: ctx });
+  const env = { ANALYTICS_PIPELINE_ENABLED: "true", ANALYTICS_CALLS_PIPELINE: { async send() {} }, ANALYTICS_ERRORS_PIPELINE: { async send() {} } };
+  const coord = new ObsCaptureCoordinator({ sql, env, getRunContext: ctx });
 
   // Inner retry attempt 1 fails with carried cost $0.01 and 100 input tokens, then final response reports carried totals (250 in, $0.03 total -> delta 150 in, $0.02).
   coord.onBeforeRequest(1, 1000);
@@ -165,7 +231,7 @@ test("ObsCaptureCoordinator captures inner retries, nested tools, billing status
     1250,
   );
 
-  finalizeRunObsRecords(sql, {
+  finalizeRunObsRecords(sql, env, {
     tenantId: "t_1", agentId: "agt_1", runId: "run_1", status: "completed", model: "openrouter/anthropic/claude-sonnet", actor: "alice",
   });
 
