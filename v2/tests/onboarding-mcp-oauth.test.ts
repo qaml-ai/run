@@ -241,6 +241,24 @@ async function firstSession(stack: Stack, token: string, label: string, mcpOrigi
     await assert.rejects(callTool(stack, token, "create_default_agent", { key }, opts), /412.*agent_exists/);
     await assert.rejects(callTool(stack, token, "create_default_agent", { key: key + "-extra", message: "Do not run" }, opts));
     await assert.rejects(callTool(stack, token, "create_agent", { key, systemPrompt: "Unexpected overwrite" }, opts), /412.*agent_exists/);
+    const oneTimeAt = "2035-02-13T12:00:00-06:00";
+    const oneTime = await callTool(stack, token, "add_schedule", {
+      agent: key, text: "Reply with SCHEDULE-QA and use no tools.", at: oneTimeAt, enabled: false,
+    }, opts);
+    assert.ok(oneTime.id);
+    assert.equal(oneTime.nextDueAt, Date.parse(oneTimeAt));
+    assert.equal(oneTime.intervalSeconds, null);
+    assert.equal(oneTime.cronExpr, null);
+    await assert.rejects(callTool(stack, token, "add_schedule", {
+      agent: key, text: "Do not run", at: oneTimeAt, everySeconds: 3600,
+    }, opts), /400.*cannot be combined/);
+    await assert.rejects(callTool(stack, token, "add_schedule", {
+      agent: key, text: "Do not run", at: "2035-02-13T12:00:00",
+    }, opts), /400.*explicit timezone offset/);
+    const schedules = await callTool(stack, token, "list_schedules", { agent: key }, opts);
+    assert.deepEqual(schedules.schedules.map((schedule: { id: string }) => schedule.id), [oneTime.id]);
+    await callTool(stack, token, "delete_schedule", { agent: key, scheduleId: oneTime.id }, opts);
+    assert.equal(stack.luna.calls, callsBeforeCreate, "schedule setup does not run a model");
     const unchanged = await callTool(stack, token, "get_agent", { agent: key }, opts);
     assert.equal(unchanged.id, created.id);
     assert.notEqual(unchanged.instructions, "Unexpected overwrite");
