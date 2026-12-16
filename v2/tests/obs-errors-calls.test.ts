@@ -11,7 +11,7 @@ import { z } from "zod";
 import { CamelRun } from "../sdk/src/index.ts";
 import { recordCamelRunAnalytics } from "../worker/src/analytics.ts";
 import { observabilityToolSchemas } from "../worker/src/hosted-mcp-observability.ts";
-import { ObsCaptureCoordinator, drainAgentObsRecords, ensureObsPendingSchema, finalizeRunObsRecords } from "../worker/src/observability/call-capture.ts";
+import { OBS_FLUSH_BATCH_SIZE, ObsCaptureCoordinator, drainAgentObsRecords, ensureObsPendingSchema, finalizeRunObsRecords } from "../worker/src/observability/call-capture.ts";
 import { buildIssueKey, extractToolErrorCode, normalizeError } from "../worker/src/observability/error-normalizer.ts";
 import { parseIssuesQuery, queryIssues, type IssuesQueryInput } from "../worker/src/observability/issues.ts";
 import { buildCallRecord, buildErrorRecord, callRecordId, errorRecordId, type CallAnalyticsRecord, type ErrorAnalyticsRecord, type ObsOutboxEnvelope } from "../worker/src/observability/records.ts";
@@ -135,7 +135,7 @@ function captureFixture(calls: boolean, errors: boolean, enabled = true) {
   const pending = () => sql.exec<{ stream: string; record_id: string }>(
     "SELECT stream, record_id FROM obs_pending_records ORDER BY id").toArray();
   const drain = (now?: number) => drainAgentObsRecords({ sql, env, tenantId: ctx.tenantId, now });
-  return { pending, drain, delivered, tenant };
+  return { pending, drain, delivered, tenant, sql, env };
 }
 
 test("AgentDO stages and delivers only bound streams, including call and terminal errors", async () => {
@@ -166,6 +166,118 @@ test("AgentDO retries only the stream an older TenantDO skipped", async () => {
   assert.equal(await drain(retry), null);
   assert.deepEqual(delivered, staged.map(r => r.record_id));
   assert.deepEqual(pending(), []);
+});
+
+test("V2-L79: an unbound TenantDO can skip both streams for two hours without losing a record", async () => {
+  const { pending, drain, delivered, tenant, sql, env } = captureFixture(true, true);
+  const start = Date.now();
+  tenant.env.ANALYTICS_CALLS_PIPELINE = tenant.env.ANALYTICS_ERRORS_PIPELINE = undefined;
+  const staged = pending();
+  const changes = () => sql.exec<{ n: number }>("SELECT total_changes() AS n").one().n;
+  const interval = 10 * 60_000;
+  for (let i = 0; i < 12; i++) {
+    const now = start + i * interval;
+    const before = changes();
+    assert.equal(await drain(now), now + interval);
+    assert.equal(changes() - before, 2, "one deadline per skipped stream");
+    assert.equal(await drain(now + 1), now + interval);
+    assert.equal(changes() - before, 2, "an early wake writes nothing");
+    assert.deepEqual(pending(), staged);
+    assert.equal(sql.exec("SELECT attempts FROM obs_pending_records WHERE attempts != 0").toArray().length, 0);
+  }
+  assert.deepEqual(delivered, []);
+  tenant.env.ANALYTICS_CALLS_PIPELINE = env.ANALYTICS_CALLS_PIPELINE;
+  tenant.env.ANALYTICS_ERRORS_PIPELINE = env.ANALYTICS_ERRORS_PIPELINE;
+  assert.equal(await drain(start + 2 * 3600_000), null);
+  assert.deepEqual(delivered, staged.map(r => r.record_id));
+  assert.deepEqual(pending(), []);
+});
+
+test("a full batch of skipped calls does not delay errors or rewrite the backlog", async () => {
+  const { pending, drain, delivered, tenant, sql, env } = captureFixture(true, true);
+  const now = Date.now();
+  tenant.env.ANALYTICS_CALLS_PIPELINE = undefined;
+  for (let i = 0; i < OBS_FLUSH_BATCH_SIZE; i++) {
+    const call = buildCallRecord({ tenant_id: "t1", call_id: String(i), call_kind: "model" });
+    sql.exec(`INSERT INTO obs_pending_records (stream, record_id, payload_json, created_at, next_attempt_at)
+      VALUES ('calls', ?, ?, ?, 0)`, call.record_id, JSON.stringify(call), now);
+  }
+  const changes = () => sql.exec<{ n: number }>("SELECT total_changes() AS n").one().n;
+  const before = changes();
+  const next = await drain(now);
+  assert.ok(next !== null && next <= now, "the healthy stream is due immediately");
+  assert.equal(changes() - before, 1);
+  assert.deepEqual(delivered, []);
+  const retry = await drain(now + 1000);
+  assert.ok(retry !== null && retry > now + 1000);
+  assert.equal(delivered.length, 2);
+  assert.equal(pending().length, OBS_FLUSH_BATCH_SIZE + 1);
+  tenant.env.ANALYTICS_CALLS_PIPELINE = env.ANALYTICS_CALLS_PIPELINE;
+  const remaining = await drain(retry);
+  assert.ok(remaining !== null && remaining <= retry);
+  assert.equal(await drain(retry + 1000), null);
+  assert.equal(delivered.length, OBS_FLUSH_BATCH_SIZE + 3);
+  assert.equal(new Set(delivered).size, OBS_FLUSH_BATCH_SIZE + 3);
+});
+
+test("a skipped stream shares its deadline with new records and expires only week-old skips", async () => {
+  const { pending, drain, tenant, sql } = captureFixture(true, false);
+  const now = Date.now();
+  tenant.env.ANALYTICS_CALLS_PIPELINE = undefined;
+  const retry = await drain(now);
+  assert.ok(retry !== null);
+  const later = buildCallRecord({ tenant_id: "t1", call_id: "later", call_kind: "model" });
+  const week = 7 * 86_400_000;
+  sql.exec(`INSERT INTO obs_pending_records (stream, record_id, payload_json, created_at, next_attempt_at)
+    VALUES ('calls', ?, ?, ?, ?)`, later.record_id, JSON.stringify(later), now + 1, now + 1);
+  assert.equal(await drain(now + 1), retry);
+  assert.equal(pending().length, 2);
+  assert.ok(await drain(now + week));
+  assert.deepEqual(pending().map(r => r.record_id), [later.record_id]);
+  assert.equal(await drain(now + week + 10 * 60_000), null);
+  assert.deepEqual(pending(), []);
+});
+
+test("AgentDO drops after 12 genuine RPC failures even with intervening skips", async () => {
+  const { pending, drain, tenant, env } = captureFixture(true, false);
+  const original = env.TENANT_DO;
+  const failing = { ...original, get: () => ({
+    async enqueueObsRecords() { throw new Error("tenant unavailable"); },
+  }) } as unknown as typeof original;
+  let now = Date.now();
+  env.TENANT_DO = failing;
+  for (let i = 1; i <= 11; i++) {
+    const next = await drain(now);
+    assert.ok(next !== null && next > now);
+    assert.equal(pending().length, 1);
+    now = next;
+  }
+  env.TENANT_DO = original;
+  tenant.env.ANALYTICS_CALLS_PIPELINE = undefined;
+  const retry = await drain(now);
+  assert.ok(retry !== null && retry > now);
+  assert.equal(pending().length, 1);
+  env.TENANT_DO = failing;
+  assert.equal(await drain(retry), null);
+  assert.deepEqual(pending(), []);
+});
+
+test("TenantDO still counts and drops a pipeline send that fails 12 times", async () => {
+  const { drain, tenant, pending } = captureFixture(true, false);
+  tenant.env.ANALYTICS_CALLS_PIPELINE = { async send() { throw new Error("pipeline unavailable"); } };
+  assert.equal(await drain(), null);
+  assert.deepEqual(pending(), [], "TenantDO accepted the handoff");
+  for (let attempt = 2; attempt <= 12; attempt++) {
+    const { streams: { calls } } = readObsDeliveryCoverage(tenant);
+    assert.equal(calls.failedCount, attempt - 1);
+    assert.equal(calls.queueDepth, 1);
+    assert.equal(calls.droppedCount, 0);
+    await drainObsOutbox(tenant, { now: Date.now() + attempt * 3600_000 });
+  }
+  const { streams: { calls } } = readObsDeliveryCoverage(tenant);
+  assert.equal(calls.failedCount, 12);
+  assert.equal(calls.queueDepth, 0);
+  assert.equal(calls.droppedCount, 1);
 });
 
 test("overlapping AgentDO drains hand each record to TenantDO once", async () => {
