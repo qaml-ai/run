@@ -57,7 +57,7 @@ import { applyCodemodeCallers, filterEnabledToolEntries } from "./workflow-guard
 import { resolveSearchPlan, webSearch } from "./web/search.ts";
 import { fetchGlobals } from "./codemode-bytes.ts";
 import { createFileWriter, writeRepoCommit } from "./write-repo.ts";
-import { createCamelRunBillingExtension, createCamelRunBrowserExtension, createCamelRunCodingExtension, createCamelRunDelegateExtension, createCamelRunHumanExtension, createCamelRunImageStorageExtension, createCamelRunMcpExtension, createCamelRunRepoExtension, createCamelRunSkillsExtension, buildBillingUsageEvent, formatToolOutput, HumanInputSignal } from "./extensions.ts";
+import { childWorkspace, createCamelRunBillingExtension, createCamelRunBrowserExtension, createCamelRunCodingExtension, createCamelRunDelegateExtension, createCamelRunHumanExtension, createCamelRunImageStorageExtension, createCamelRunMcpExtension, createCamelRunRepoExtension, createCamelRunSkillsExtension, buildBillingUsageEvent, formatToolOutput, HumanInputSignal } from "./extensions.ts";
 import { compactionHistoryHint } from "./history-core.ts";
 import { createCamelRunHistoryExtension } from "./history-extension.ts";
 import { createCamelRunObservabilityExtension } from "../observability/call-capture.ts";
@@ -1184,12 +1184,29 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
     );
   }
 
+  // Check only explicit child refs. Start alongside the file operation, never park or poll for completion.
+  const runningChild = async (at: string) => {
+    const branch = at.startsWith("sub/") ? "refs/heads/" + at : at;
+    if (!branch.startsWith("refs/heads/sub/")) return;
+    const parent = t.host.getConfig();
+    if (!parent.repoId || branch === parent.branch) return;
+    const matches = t.host.ctx.storage.sql.exec<{ id: string; child_agent_id: string }>(
+      `SELECT id, child_agent_id, MAX(rowid) FROM children WHERE branch = ? AND status != 'archived'
+       GROUP BY child_agent_id ORDER BY MAX(rowid) DESC`, branch,
+    ).toArray();
+    for (const child of matches) {
+      const state = await childWorkspace(t.host.env, child.child_agent_id).catch(() => undefined);
+      if (state?.activeRunId && state.repoId === parent.repoId && state.branch === branch) return child.id;
+    }
+  };
+
   if (!snap.extension("coding")) {
     t.registry.install(
       applyCodemodeCallers(
         createCamelRunCodingExtension({
           images: t.host.env.IMAGES,
-          envAt: (at) => createCamelFsExecutionEnv({ ...executionEnvOptions(t), at }),
+          runningChild,
+          envAt: (at, onReadCommit) => createCamelFsExecutionEnv({ ...executionEnvOptions(t), at, onReadCommit }),
         }),
       ),
     );
@@ -1199,6 +1216,7 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
     t.registry.install(
       applyCodemodeCallers(
         createCamelRunRepoExtension({
+          runningChild,
           tmpEntries: t.tmpEntries,
           hasLiveVmSession: () => hasLiveVmSession(t),
           ...(t.host.ensureAgentLineage ? { ensureLineage: () => t.host.ensureAgentLineage!() } : {}),
@@ -1459,15 +1477,17 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
           const isNew = sql.exec(`SELECT 1 FROM children WHERE id = ?1`, entry.id).toArray().length === 0;
           if (isNew) raiseCmaThreadCreated(t, entry.id);
           sql.exec(
-            `INSERT INTO children (id, child_agent_id, child_agent_key, parent_run_id, status, result_json)
-               VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-               ON CONFLICT(id) DO UPDATE SET status = excluded.status, result_json = excluded.result_json`,
+            `INSERT INTO children (id, child_agent_id, child_agent_key, parent_run_id, status, result_json, branch)
+               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+               ON CONFLICT(id) DO UPDATE SET status = excluded.status, result_json = excluded.result_json,
+                 branch = coalesce(excluded.branch, children.branch)`,
             entry.id,
             entry.childAgentId,
             entry.childAgentKey,
             entry.parentRunId,
             entry.status,
             JSON.stringify(entry.result ?? null),
+            entry.branch ?? null,
           );
         },
         getChildAgent: (idOrAgentId) => {
@@ -1476,6 +1496,7 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
               id: string;
               child_agent_id: string;
               child_agent_key: string;
+              branch: string | null;
               status: string;
               result_json: string | null;
             }>(
@@ -1488,6 +1509,7 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
                 id: r.id,
                 childAgentId: r.child_agent_id,
                 childAgentKey: r.child_agent_key,
+                branch: r.branch ?? undefined,
                 status: r.status,
                 result: r.result_json ? JSON.parse(r.result_json) : null,
               }

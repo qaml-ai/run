@@ -39,7 +39,7 @@ function parentConfig(): AgentConfig {
   } as AgentConfig;
 }
 
-function harness(opts: { startStatus?: string; failGetRun?: boolean; maxParallel?: number } = {}) {
+function harness(opts: { legacy?: boolean; startStatus?: string; failGetRun?: boolean; maxParallel?: number } = {}) {
   const calls: string[] = [];
   const startBodies: Array<{ body: Record<string, unknown>; parent: Record<string, unknown> }> = [];
   const parks: Array<{ taskId: number; kind: string; until: number }> = [];
@@ -63,7 +63,11 @@ function harness(opts: { startStatus?: string; failGetRun?: boolean; maxParallel
       if (opts.failGetRun) throw new Error("child DO unavailable");
       return runRecord;
     },
-    async getState() { return { lastRun: runRecord }; },
+    async getState() { return { lastRun: runRecord, branch: "refs/heads/main" }; },
+    async childWorkspace() {
+      if (opts.legacy) throw new Error('RPC receiver does not implement the method "childWorkspace"');
+      return { branch: "refs/heads/main", lastRunId: runRecord.id };
+    },
     async watchChildRun(id: string, parent: Record<string, unknown>) {
       calls.push(`watchChildRun:${id}:${parent.taskId}`);
       return runRecord;
@@ -246,9 +250,49 @@ describe("wait_agent parks instead of polling", () => {
     assert.equal(h.calls.filter((c) => c.startsWith("watchChildRun")).length, 0);
   });
 
-  it("times out with the same error as before when no signal comes", async () => {
+  it("returns progress without collecting or aborting when no signal comes", async () => {
     const h = harness();
     const child = await spawned(h);
+    h.setRun({ id: child.runId, status: "running", startedAt: 1_000_000 });
+    const res = await runParked(h.tool("wait_agent"), { childId: child.id }, new FakeToolRuntime(), (park, runtime) => {
+      runtime.clock = park.until!;
+      runtime.expire(ChildRunSettled, child.runId);
+    });
+    assert.ok(!res.isError);
+    assert.deepEqual(JSON.parse(text(res)), {
+      childId: child.id, runId: child.runId, branch: "refs/heads/main", status: "running", timedOut: true, elapsedMs: 30_000,
+    });
+    assert.ok(!h.calls.includes("abortRuns"));
+    assert.deepEqual(h.unparks, [7]);
+  });
+
+  it("keeps a queued wait retryable across a deferred child update", async () => {
+    const h = harness({ legacy: true });
+    const child = await spawned(h);
+    const entry = h.children.get(child.id)!;
+    // Simulate an older handle with no stored branch.
+    h.children.set(child.id, { id: child.id, childAgentId: entry.childAgentId, childAgentKey: entry.childAgentKey,
+      status: entry.status, result: entry.result });
+    h.setRun({ id: child.runId, status: "queued", queuedAt: 900_000 });
+    const rt = new FakeToolRuntime();
+    const args = { childId: child.id, runId: child.runId };
+    const res = await runParked(h.tool("wait_agent"), args, rt, (park, runtime) => { runtime.clock = park.until!; });
+    assert.ok(!res.isError);
+    assert.deepEqual(JSON.parse(text(res)), {
+      ...args, branch: "refs/heads/main", status: "queued", timedOut: true, elapsedMs: 130_000,
+    });
+    h.setRun({ id: child.runId, status: "completed", text: "done" });
+    const done = JSON.parse(text(await runOnce(h.tool("wait_agent"), args, new FakeToolRuntime(8))));
+    assert.equal(done.branch, "refs/heads/main");
+    assert.equal(done.status, "completed");
+    assert.equal(done.headCommit, undefined);
+  });
+
+  it("still rejects a child with no run to wait on", async () => {
+    const h = harness();
+    const child = await spawned(h);
+    h.children.get(child.id)!.result = null;
+    h.setRun({});
     const rt = new FakeToolRuntime();
     await assert.rejects(
       runParked(h.tool("wait_agent"), { childId: child.id }, rt, (_p, runtime) => runtime.expire(ChildRunSettled, "run_child_1")),

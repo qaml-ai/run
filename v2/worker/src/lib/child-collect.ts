@@ -138,8 +138,33 @@ function* parents(path: string): Generator<string> {
   for (let i = path.indexOf("/"); i >= 0; i = path.indexOf("/", i + 1)) yield path.slice(0, i);
 }
 
+async function head(cfs: CamelFsClient, lineage: string, branch: string, role: "Child" | "Host") {
+  const { refs } = await cfs.listRefs(lineage, branch);
+  const ref = refs.find((r) => r.name === branch);
+  if (!ref) throw apiError("not_found", `${role} branch '${branch}' not found in lineage '${lineage}'`);
+  return ref.commit;
+}
+
+/** V2-L74: wait and collection must report the very same snapshot, including a pending last batch. */
+export async function pinChildHead(
+  cfs: CamelFsClient, lineage: string, child: CollectChildFilesParams["child"], signal?: AbortSignal,
+) {
+  if (child.commitPending) {
+    // Older lineage objects ignore runningRef during deferred rollout. Still check both ref and holder.
+    const vms = await cfs.listVms(lineage, { runningRef: child.branch, limit: 200 });
+    for (const vm of vms) {
+      if (vm.state === "running" && vm.ref === child.branch && (!child.agentId || vm.holder === child.agentId)) {
+        const stopped = await stopVmFlushed(cfs, vm.vmId, lineage, { attempts: 30, signal });
+        if (stopped?.state === "running") throw apiError("vm_busy", "Child workspace still has pending changes");
+        if (stopped?.state === "lost") throw apiError("vm_lost", "Child workspace was lost before its final checkpoint");
+      }
+    }
+  }
+  return head(cfs, lineage, child.branch, "Child");
+}
+
 /** Pin the source once, then recheck all destinations against each new host head before a single CAS write. */
-export async function collectChildFiles(params: CollectChildFilesParams): Promise<{ collected: string[]; hostCommit?: string }> {
+export async function collectChildFiles(params: CollectChildFilesParams): Promise<{ collected: string[]; childCommit?: string; hostCommit?: string }> {
   const { env, tenantId, patterns, signal } = params;
   if (!patterns.length) return { collected: [] };
   const host = { ...params.host };
@@ -158,37 +183,22 @@ export async function collectChildFiles(params: CollectChildFilesParams): Promis
   }
 
   const cfs = new CamelFsClient(env, tenantId);
-  if (child.commitPending) {
-    // The child is still active here. Only flush its own running workspace before pinning the head.
-    const vms = await cfs.listVms(child.lineage, { limit: 200 });
-    for (const vm of vms) {
-      if (vm.state === "running" && vm.ref === child.branch && (!child.agentId || vm.holder === child.agentId)) {
-        await stopVmFlushed(cfs, vm.vmId, child.lineage, { attempts: 30, signal });
-      }
-    }
-  }
-  const head = async (lineage: string, branch: string, role: "Child" | "Host") => {
-    const { refs } = await cfs.listRefs(lineage, branch);
-    const ref = refs.find((r) => r.name === branch);
-    if (!ref) throw apiError("not_found", `${role} branch '${branch}' not found in lineage '${lineage}'`);
-    return ref.commit;
-  };
-  const childCommit = await head(child.lineage, child.branch, "Child");
+  const childCommit = await pinChildHead(cfs, child.lineage, child, signal);
   const tree = await cfs.ls(child.lineage, { at: childCommit, path: "", recursive: true });
   const items = tree.entries
     .filter((e) => e.type === "file" && /^[0-9a-f]{64}$/.test(e.hash) && matchCollectPatterns(patterns, e.path))
     .map(({ path, hash, mode }) => ({ srcPath: path, destPath: resolveCollectDestination(path, params), hash, mode }))
     .sort((a, b) => a.destPath < b.destPath ? -1 : a.destPath > b.destPath ? 1 : 0);
   const collected = items.map((i) => i.destPath);
-  if (!items.length) return { collected };
+  if (!items.length) return { collected, childCommit };
   if (new Set(collected).size !== items.length) throw apiError("collect_path_conflict", "Duplicate collection destination");
   if (host.workspace) assertWorkspaceWritable(host.workspace, { puts: collected.map((path) => ({ path })) });
 
   const writes = items.filter((i) => child.branch !== host.branch || i.srcPath !== i.destPath);
   for (let attempt = 1; ; attempt++) {
     signal?.throwIfAborted();
-    const expectedCommit = await head(host.lineage, host.branch, "Host");
-    if (!writes.length) return { collected, hostCommit: expectedCommit };
+    const expectedCommit = await head(cfs, host.lineage, host.branch, "Host");
+    if (!writes.length) return { collected, childCommit, hostCommit: expectedCommit };
     const hostTree = await cfs.ls(host.lineage, { at: expectedCommit, path: "", recursive: true });
     const files = new Set<string>();
     const dirs = new Set<string>();
@@ -211,7 +221,7 @@ export async function collectChildFiles(params: CollectChildFilesParams): Promis
         message: params.message ?? `collect ${writes.length} file(s) from ${child.branch}`,
         puts: writes.map((i) => ({ path: i.destPath, blob: i.hash, mode: i.mode })),
       });
-      return { collected, hostCommit: result.commit };
+      return { collected, childCommit, hostCommit: result.commit };
     } catch (err) {
       const api = extractApiError(err);
       if (api?.status !== 409 || api.code !== "cas_conflict" || attempt >= COLLECT_CAS_MAX_ATTEMPTS) throw err;

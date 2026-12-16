@@ -196,6 +196,17 @@ export class AgentDO extends DurableObject<Env> {
   private mayHaveParkedWaits = true;
   private mayHaveParentNotifications = true;
   getRunChildren(runId: string, costUsd: number) { return delegation.getRunChildren(agent(this), runId, costUsd); }
+  // V2-L74: check the child itself. A spawn handle can still say running long after the child settled.
+  async childWorkspace() {
+    this.ensureSql();
+    const { branch, repoId, lineage } = this.requireConfig();
+    const sql = this.ctx.storage.sql;
+    const activeRunId = sql.exec<{ id: string }>(
+      "SELECT id FROM runs WHERE status = 'running' AND batched_into IS NULL LIMIT 1",
+    ).toArray()[0]?.id;
+    const lastRunId = sql.exec<{ id: string }>("SELECT id FROM runs ORDER BY rowid DESC LIMIT 1").toArray()[0]?.id;
+    return { branch, repoId, lineage, activeRunId, lastRunId };
+  }
   childRunUsage(runId: string) { return delegation.childRunUsage(agent(this), runId); }
   listChildAgents(limit = 1000): ReturnType<typeof delegation.listChildAgents> { return delegation.listChildAgents(agent(this), limit); }
   archiveChildAgent(handleId: string): ReturnType<typeof delegation.archiveChildAgent> { return delegation.archiveChildAgent(agent(this), handleId); }

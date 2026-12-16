@@ -101,6 +101,7 @@ import {
   type SkillRecord,
 } from "../skills.ts";
 import { awaitWithRenderDeadline, normalizeSvgRasterInput, recordSvgRenderUsage, renderSvg } from "../svg-render.ts";
+import { isMissingRpcMethod } from "../tenant-rpc.ts";
 import type { TenantDO } from "../tenant-do.ts";
 import { requestsDefaultModel } from "../starter-credit.ts";
 import type { ToolApproval } from "../tool-identity.ts";
@@ -124,7 +125,7 @@ import { DEFAULT_HUMAN_INPUT_TTL_MS } from "../lib/codemode-park-policy.ts";
 import { childPolicy, delegateSandbox, resolveDelegateMaxParallel, THINKING_LEVELS } from "../lib/agent-policy.ts";
 import { assertEnvironmentNetwork } from "../lib/sandbox-env.ts";
 import {
-  assertCollectBranch, collectChildFiles, normalizeCollectOptions, sanitizeCollectChildSlug, type CollectChildFilesParams,
+  assertCollectBranch, collectChildFiles, normalizeCollectOptions, pinChildHead, sanitizeCollectChildSlug, type CollectChildFilesParams,
 } from "../lib/child-collect.ts";
 import { provisionChildWorkspace } from "../lib/child-branch.ts";
 
@@ -134,6 +135,18 @@ function getTenantStub(env: Env, tenantId: string): RpcStub<TenantDO> {
 
 function getAgentStub(env: Env, agentId: string): RpcStub<AgentDO> {
   return env.AGENT_DO.get(env.AGENT_DO.idFromName(agentId)) as unknown as RpcStub<AgentDO>;
+}
+
+// During a deferred update a child can still be running the previous Worker.
+export async function childWorkspace(env: Env, agentId: string) {
+  const stub = getAgentStub(env, agentId);
+  try {
+    return await stub.childWorkspace();
+  } catch (error) {
+    if (!isMissingRpcMethod(error, "childWorkspace")) throw error;
+    const { branch, repoId, lineage, activeRunId, lastRun } = await stub.getState();
+    return { branch, repoId, lineage, activeRunId, lastRunId: lastRun?.id };
+  }
 }
 
 // ---- Helpers ----
@@ -223,10 +236,27 @@ export function createCamelRunImageStorageExtension(tenantId: string, bucket?: R
 
 // ---- 1. Coding Tools Extension (`read`, `write`, `edit`, `apply_patch`, `bash`) ----
 
-export interface CamelRunCodingExtensionOptions {
+interface ChildPreviewOptions {
+  runningChild?: (at: string) => Promise<string | undefined>;
+}
+
+// V2-L74: diagnostics are separate from file bytes, including for scripts that splice the returned string.
+// The commit on a live VM read identifies its base, not necessarily the contents of the file.
+function previewResult(result: ToolExecutionResult, child: string | undefined, commit: string | undefined): ToolExecutionResult {
+  if (!child || !commit) return result;
+  return {
+    ...result,
+    diagnostics: [...(result.diagnostics ?? []), {
+      severity: "warn", code: "child_preview",
+      message: `Child ${child} is still running. Partial snapshot at head ${commit} may include uncommitted edits. Call wait_agent, then re-read before merging.`,
+    }],
+  };
+}
+
+export interface CamelRunCodingExtensionOptions extends ChildPreviewOptions {
   images?: ImagesBinding;
   /** Optional execution environment factory scoped to a commit/ref for `read({ path, at })`. */
-  envAt?: (at: string) => ExecutionEnv;
+  envAt?: (at: string, onReadCommit: (commit: string) => void) => ExecutionEnv;
 }
 
 function formatBoundedLineRange(
@@ -353,9 +383,9 @@ export function createCamelRunCodingExtension(
     },
     api: ToolExecutionApi,
     context: Context,
+    env: ExecutionEnv | undefined,
   ) => {
     const at = args.at?.trim();
-    const env = at && options?.envAt ? options.envAt(at) : api.env;
     if (args.start_line !== undefined || args.end_line !== undefined) {
       if (!env) throw new Error("No execution environment available");
       const absRes = await env.absolutePath(args.path, context);
@@ -395,8 +425,14 @@ export function createCamelRunCodingExtension(
           wrapTool(readBase, (tool) => ({
             ...tool,
             parameters: readParams,
-            execute: (args, api, context) =>
-              executeCamelRead(tool, args as never, api as never, context),
+            async execute(args, api, context) {
+              const at = (args as { at?: string }).at?.trim();
+              let commit: string | undefined;
+              const env = at && options?.envAt ? options.envAt(at, hash => { commit = hash; }) : api.env;
+              const child = at ? options?.runningChild?.(at) : undefined;
+              const result = await executeCamelRead(tool, args as never, api as never, context, env);
+              return result.kind || !commit ? result : previewResult(result, await child, commit);
+            },
           })),
         ]
       : []),
@@ -447,7 +483,7 @@ export function createCamelRunCodingExtension(
 
 // ---- 2. CamelFS Repo Extension (`list_files`, `grep_files`, `delete_file`, checkpoints, `view_image`, `render_image`) ----
 
-export interface CamelRunRepoExtensionOptions {
+export interface CamelRunRepoExtensionOptions extends ChildPreviewOptions {
   tmpEntries?: Map<string, TmpScratchEntry>;
   hasLiveVmSession?: () => boolean;
   ensureLineage?: () => Promise<{ lineage: string; branch: string }>;
@@ -528,13 +564,14 @@ export function createCamelRunRepoExtension(options: CamelRunRepoExtensionOption
         return formatToolOutput(await scratch.ls(getCfs(), dir, args.recursive ?? true, glob ? compileGlob(glob) : undefined));
       }
       const { lineage, branch } = await options.ensureRepo();
+      const child = args.at ? options.runningChild?.(args.at.trim()) : undefined;
       const out = await getCfs().ls(lineage, {
         at: args.at || branch,
         path: args.path || "",
         recursive: args.recursive !== undefined ? args.recursive : true,
         glob: args.glob,
       });
-      return formatToolOutput(out);
+      return previewResult(formatToolOutput(out), await child, out.commit);
     },
   });
 
@@ -552,13 +589,14 @@ export function createCamelRunRepoExtension(options: CamelRunRepoExtensionOption
     ),
     async execute(args) {
       const { lineage, branch } = await options.ensureRepo();
+      const child = args.at ? options.runningChild?.(args.at.trim()) : undefined;
       const out = await getCfs().grep(lineage, {
         at: args.at || branch,
         pattern: args.pattern,
         pathPrefix: args.pathPrefix,
         maxMatches: args.maxMatches ?? 100,
       });
-      return formatToolOutput(out);
+      return previewResult(formatToolOutput(out), await child, out.commit);
     },
   });
 
@@ -2230,6 +2268,7 @@ export interface CamelRunDelegateExtensionOptions {
     id: string;
     childAgentId: string;
     childAgentKey: string;
+    branch?: string;
     parentRunId: string;
     status: string;
     result: unknown;
@@ -2238,6 +2277,7 @@ export interface CamelRunDelegateExtensionOptions {
     id: string;
     childAgentId: string;
     childAgentKey: string;
+    branch?: string;
     status: string;
     result: unknown;
   } | null;
@@ -2319,6 +2359,8 @@ const DELEGATE_TOOLS = new Set<string>(DELEGATE_TOOL_NAMES);
 const WAIT_AGENT_TIMEOUT_MS = 30_000;
 
 type RunRecordLike = {
+  startedAt?: number;
+  queuedAt?: number;
   commitPending?: boolean;
   id?: string;
   status?: string;
@@ -2480,7 +2522,7 @@ export function createCamelRunDelegateExtension(
     }
   };
 
-  type ChildHandleRef = { id: string; childAgentId: string; childAgentKey: string };
+  type ChildHandleRef = { id: string; childAgentId: string; childAgentKey: string; branch?: string };
 
   const recordChildResult = (
     child: ChildHandleRef,
@@ -2502,6 +2544,7 @@ export function createCamelRunDelegateExtension(
       id: child.id,
       childAgentId: child.childAgentId,
       childAgentKey: child.childAgentKey,
+      branch: child.branch,
       parentRunId: options.getRunId?.() ?? "",
       status: resolvedStatus,
       result,
@@ -2740,7 +2783,7 @@ export function createCamelRunDelegateExtension(
       // Recorded before the run starts: the child's notification is only accepted for an agent in this table,
       // and a rerun after a crash finds the child it already made.
       recordChildResult(
-        { id: handleId, childAgentId: childAgent.id, childAgentKey: childKey },
+        { id: handleId, childAgentId: childAgent.id, childAgentKey: childKey, branch: childBranch },
         null,
         "running",
       );
@@ -2771,19 +2814,27 @@ export function createCamelRunDelegateExtension(
   const buildChildBranchNote = (
     childBranch: string,
     childRepoId: string | null | undefined,
-    filesChanged?: unknown,
+    options: { filesChanged?: unknown; spawn?: boolean; headCommit?: string },
   ): string | undefined => {
     const cfg = getConfig();
     if (!cfg || !childRepoId || childRepoId !== cfg.repoId || childBranch === cfg.branch) return undefined;
+    if (options.spawn) {
+      return `Child branch '${childBranch}' is a live preview. Keep working in parallel. Call wait_agent until completed, then re-read or merge. No automatic merge.`;
+    }
+    const { headCommit, filesChanged } = options;
     const hasFilesTools = (cfg.builtins ?? []).includes("files");
+    if (hasFilesTools && headCommit) {
+      return `Child branch '${childBranch}' has not been merged. Re-read with read/list_files/grep_files({ at: headCommit }) or use repo_diff before merging.`;
+    }
     if (hasFilesTools) {
       return `Child changes live on branch '${childBranch}' (not merged into '${cfg.branch}'). Read them with read/list_files/grep_files({ at: '${childBranch}' }) or diff with repo_diff({ from: '${cfg.branch}', to: '${childBranch}' }).`;
     }
     const changed = Array.isArray(filesChanged) && filesChanged.length > 0 ? filesChanged.join(", ") : null;
+    const revision = headCommit ?? childBranch;
     return (
       `Child changes live on branch '${childBranch}' of repo '${childRepoId}' (not merged into '${cfg.branch}').` +
       (changed ? ` Files changed: ${changed}.` : "") +
-      ` Enable the 'files' builtin to inspect them with read/list_files({ at: '${childBranch}' }), or read via GET /v2/repos/${childRepoId}/files?at=${encodeURIComponent(childBranch)}&path=<file>.`
+      ` Enable the 'files' builtin to inspect them with read/list_files({ at: '${revision}' }), or read via GET /v2/repos/${childRepoId}/files?at=${encodeURIComponent(revision)}&path=<file>.`
     );
   };
 
@@ -2794,10 +2845,10 @@ export function createCamelRunDelegateExtension(
     const wfIds = workflowStepDelegateIds(requireConfig().key, args, callId);
     const started = await startChild(args, undefined, wfIds ?? rosterIds(args, callId || randomId("call", 6)));
     recordChildResult(
-      { id: started.handleId, childAgentId: started.childAgentId, childAgentKey: started.childKey },
+      { id: started.handleId, childAgentId: started.childAgentId, childAgentKey: started.childKey, branch: started.branch },
       started.runRecord,
     );
-    const branchNote = buildChildBranchNote(started.branch, started.repoId);
+    const branchNote = buildChildBranchNote(started.branch, started.repoId, { spawn: true });
     return {
       id: started.handleId,
       childAgentId: started.childAgentId,
@@ -2894,12 +2945,11 @@ export function createCamelRunDelegateExtension(
     defaultSubdir: string,
   ) => {
     const cfg = requireConfig();
-    const { collected } = await collectChildFiles({
+    return collectChildFiles({
       env: options.env, tenantId: cfg.tenantId,
       host: { agentId: cfg.id, repoId: cfg.repoId, lineage: cfg.lineage, branch: cfg.branch, workspace: cfg.workspace },
       child, patterns: request.collect ?? [], collectTo: request.collectTo, defaultSubdir,
     });
-    return collected;
   };
 
   const finishDelegate = async (
@@ -2911,20 +2961,20 @@ export function createCamelRunDelegateExtension(
     unparkRow(api);
     options.releaseDelegateSlot?.(started.handleId);
     recordChildResult(
-      { id: started.handleId, childAgentId: started.childAgentId, childAgentKey: started.childKey },
+      { id: started.handleId, childAgentId: started.childAgentId, childAgentKey: started.childKey, branch: started.branch },
       rec,
       rec.status === "completed" ? "completed" : "failed",
       true,
     );
     const collected = rec.status === "completed" && request.collect?.length
-      ? await collectForParent(request, {
+      ? (await collectForParent(request, {
           agentId: started.childAgentId, repoId: started.repoId ?? null, lineage: null,
           branch: started.branch, commitPending: rec.commitPending,
-        }, sanitizeCollectChildSlug(request.key?.trim() || started.handleId, started.handleId))
+        }, sanitizeCollectChildSlug(request.key?.trim() || started.handleId, started.handleId))).collected
       : request.collect ? [] : undefined;
     const branchNote = collected?.length
       ? `Collected files are available on the parent branch. The child branch '${started.branch}' remains available.`
-      : buildChildBranchNote(started.branch, started.repoId, rec.filesChanged);
+      : buildChildBranchNote(started.branch, started.repoId, { filesChanged: rec.filesChanged });
     return childRunToolResult(rec, {
       id: started.handleId,
       childAgentId: started.childAgentId,
@@ -3090,7 +3140,7 @@ export function createCamelRunDelegateExtension(
   const spawnAgentTool = defineTool({
     name: "spawn_agent",
     description:
-      "Start an async child and return its handle and branch. Omit unused options. Pass collect/collectTo to wait_agent or delegate.",
+      "Start an async child and return its handle and branch. Omit unused options. Keep working in parallel. Wait for wait_agent to return completed before reading or merging its branch. Pass collect/collectTo to wait_agent or delegate.",
     parameters: SPAWN_AGENT_PARAMETERS,
     prepareArguments: prepareDelegateArgs,
     async execute(args, api) {
@@ -3161,7 +3211,7 @@ export function createCamelRunDelegateExtension(
     WaitCheckpoint
   >({
     name: "wait_agent",
-    description: "Wait for a child run; copies collect globs onto parent branch on completion.",
+    description: "Wait up to 30s. On timedOut, keep working in parallel or wait again. Once completed, re-read at headCommit before merging. Optional collect copies matches to the parent.",
     parameters: WAIT_AGENT_PARAMETERS,
     replay: "safe",
     async execute(args, api, context): Promise<ToolExecutionResult | ToolPark<WaitCheckpoint>> {
@@ -3169,29 +3219,44 @@ export function createCamelRunDelegateExtension(
       const child = requireChild(args.childId, "awaited");
       const agentId = child.childAgentId;
       const stub = getAgentStub(options.env, agentId);
+      const prevRun = child.result as { id?: string } | null;
       const finish = async (rec: RunRecordLike): Promise<ToolExecutionResult> => {
         unparkRow(api);
-        recordChildResult(
-          child,
-          rec,
-          rec.status === "completed" ? "completed" : rec.status === "input_required" ? "running" : "failed",
-          true,
-        );
-        let collected = request.collect ? [] as string[] : undefined;
-        if (rec.status === "completed" && request.collect?.length) {
-          const { repoId, lineage, branch } = await stub.getState();
-          collected = await collectForParent(request, {
-            agentId, repoId, lineage, branch, commitPending: rec.commitPending,
-          }, sanitizeCollectChildSlug(child.childAgentKey || child.id, child.id));
+        // An explicit wait for an older run must not replace the current handle (or lose its spend).
+        if (prevRun?.id && prevRun.id !== rec.id) recordChildSpend(rec);
+        else recordChildResult(child, rec, undefined, true);
+
+        const handle = { childId: child.id, runId: rec.id };
+        const collection = request.collect ? { collected: [] as string[] } : undefined;
+        if (rec.status !== "completed") {
+          return childRunToolResult(rec, { ...handle, branch: child.branch, ...rec, ...collection }, child.childAgentKey);
         }
-        return childRunToolResult(rec, collected === undefined ? rec : { ...rec, collected }, child.childAgentKey);
+
+        const { repoId, lineage, branch, activeRunId, lastRunId } = await childWorkspace(options.env, agentId);
+        // A delayed wait can address a previous run. Never stop a newer run's workspace.
+        const newerRun = [activeRunId, lastRunId].some(id => id && id !== rec.id);
+        const commitPending = rec.commitPending && !newerRun;
+        const source = { agentId, repoId, lineage, branch, commitPending };
+        let headCommit: string | undefined;
+        if (collection && request.collect?.length) {
+          const result = await collectForParent(request, source, sanitizeCollectChildSlug(child.childAgentKey || child.id, child.id));
+          collection.collected = result.collected;
+          headCommit = result.childCommit;
+        } else if (repoId) {
+          const tenantId = requireConfig().tenantId;
+          const resolved = lineage ?? (await getTenantStub(options.env, tenantId).getRepo(repoId)).lineage;
+          headCommit = await pinChildHead(new CamelFsClient(options.env, tenantId), resolved, source);
+        }
+        const branchNote = newerRun && repoId
+          ? "A later run may have changed this branch. headCommit is the current head. Wait for the latest run before merging."
+          : buildChildBranchNote(branch, repoId, { headCommit, filesChanged: rec.filesChanged });
+        return formatToolOutput({ ...handle, branch, repoId: repoId ?? undefined, headCommit, branchNote, ...rec, ...collection });
       };
 
       // The run to wait for is fixed on the first call; a wake or rerun reads the same one.
       let runId = await api.memo<string>("wait.runId", context);
       if (!runId) {
-        const prevRun = child.result as { id?: string } | undefined;
-        runId = args.runId ?? prevRun?.id ?? (await stub.getState()).lastRun?.id;
+        runId = args.runId ?? prevRun?.id ?? (await childWorkspace(options.env, agentId)).lastRunId;
         if (!runId) {
           unparkRow(api);
           throw new Error(`Timed out waiting for child agent '${args.childId}'`);
@@ -3223,8 +3288,20 @@ export function createCamelRunDelegateExtension(
           return isSettledChildStatus(rec.status) ? rec : null;
         },
         onSettled: finish,
-        onTimeout: () => {
-          throw new Error(`Timed out waiting for child agent '${args.childId}'`);
+        onTimeout: async (rec) => {
+          // Handles created before the branch column was added can still be in flight.
+          const branch = child.branch ?? await childWorkspace(options.env, agentId).then(s => s.branch).catch(() => undefined);
+          // V2-L74: identical successes also trip the guard. Include progress even when a script ignores the JSON.
+          const elapsedMs = api.now() - (rec.queuedAt ?? rec.startedAt ?? 0);
+          return {
+            ...formatToolOutput({
+              status: rec.status, timedOut: true, childId: child.id, runId: resolvedRunId, branch, elapsedMs,
+            }),
+            diagnostics: [{
+              severity: "info", code: "child_wait",
+              message: `Child ${child.id} still ${rec.status} after ${elapsedMs} ms. Continue parallel work or call wait_agent again.`,
+            }],
+          };
         },
       });
     },

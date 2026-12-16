@@ -604,6 +604,7 @@ test("Fix 4 (unit): delegate, spawn_agent, send_message, and wait_agent propagat
         },
       };
     },
+    async childWorkspace() { return { branch: "refs/heads/main" }; },
     async getRun(runId: string) {
       return waitedChildRecord ?? { id: runId, status: "completed", usage: { costUsd: 0.05 } };
     },
@@ -739,6 +740,7 @@ function delegateBudgetHarness(opts: { limitUsd: number; selfSpentUsd: number; l
       },
       startRun: start,
       startDelegatedRun: start,
+      async childWorkspace() { return { branch: "refs/heads/main" }; },
       async getRun(runId: string) {
         const rec = runs.get(runId);
         return rec ? { ...rec } : null;
