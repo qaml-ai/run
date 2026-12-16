@@ -1,119 +1,210 @@
 #!/usr/bin/env bash
-# sprite-test-lease-check: exercise scripts/sprite-test's sprite-side lease (the REMOTE ops claim, start, renew, unlock)
-# against fake sprites here: each is a temporary HOME and pool directory, and every client is its own process, as each
-# `sprite exec` is on a real sprite. Linux only (it reads /proc, as the sprite side does). Takes about 15 s, and touches
-# nothing outside its temporary directory; it kills only processes it started.
-#
+# Offline checks for the fork's job, output, keep-awake, stdin protocol and dependency caches.
 #   scripts/sprite-test-lease-check [path/to/sprite-test]
-#
-# It checks that
-#   1. many concurrent claims of a free sprite, and of one whose lease is left by a dead job, make one holder each;
-#   2. 16 concurrent clients over 4 sprites lease 4 different sprites and nothing else;
-#   3. a job's lease is held, however old, for as long as the job (or its command's process group, should the job
-#      itself die) runs, e.g. when its client was killed; a retried start adopts the running job instead of starting
-#      a second one;
-#   4. the lease of a job that is truly gone (and of a claim whose client stopped renewing it, and of a lease from
-#      before a reboot) is taken over.
 set -uo pipefail
 script=${1:-$(dirname "$0")/sprite-test}
 [[ $(uname) == Linux ]] || { echo "sprite-test-lease-check: needs Linux (/proc)" >&2; exit 2; }
-REMOTE=$(sed -n "/^read -r -d '' REMOTE <<'EOF'/,/^EOF\$/p" "$script" | sed '1d;$d')
-[[ $REMOTE == *"claim)"* ]] || { echo "sprite-test-lease-check: no REMOTE in $script" >&2; exit 2; }
-tmp=$(mktemp -d); mine_pids=()
-cleanup() { for p in "${mine_pids[@]+"${mine_pids[@]}"}"; do kill -KILL -- "-$p" 2>/dev/null; kill -KILL "$p" 2>/dev/null; done; rm -rf "$tmp"; }
-trap cleanup EXIT
+body() { sed -n "/^read -r -d '' $1 <<'EOF'/,/^EOF\$/p" "$script" | sed '1d;$d'; }
+REMOTE=$(body REMOTE)
+REMOTE_READER=$(sed -n "s/^REMOTE_READER='\(.*\)'$/\1/p" "$script")
+DEPS=$(body DEPS)
+[[ $REMOTE == *"start)"* && -n $REMOTE_READER && $DEPS == *'dependencies()'* ]] \
+  || { echo "sprite-test-lease-check: missing script body in $script" >&2; exit 2; }
+tmp=$(mktemp -d) || exit 2
+trap 'rm -rf "$tmp"' EXIT
 fails=0 n=0
 ok() { n=$((n + 1)); echo "ok   $n - $1"; }
 not_ok() { n=$((n + 1)); fails=$((fails + 1)); echo "FAIL $n - $1"; [[ -z ${2:-} ]] || sed 's/^/       /' <<<"$2"; }
 check() { if eval "$2"; then ok "$1"; else not_ok "$1" "${3:-}"; fi; }
 
-# remote <sprite> <op> <args...>: the op as `sprite exec` runs it, on fake sprite <sprite>.
-remote() { local s=$1; shift; HOME=$tmp/$s SPRITE_POOL_DIR=$tmp/$s/pool bash -c "$REMOTE" remote "$@"; }
-sprite() { mkdir -p "$tmp/$1"; }
-lease_of() { cut -d' ' -f1 "$tmp/$1/lease/owner" 2>/dev/null; }
-# claim_many <sprite> <count>: that many concurrent claims; prints how many claimed.
-claim_many() {
-  local s=$1 k
-  for (( k = 1; k <= $2; k++ )); do remote "$s" claim "L$k" "client-$k" 300 > "$tmp/out.$s.$k" 2>&1 & done
-  wait
-  cat "$tmp"/out."$s".* | grep -c '^claimed'; rm -f "$tmp"/out."$s".*
+mkdir "$tmp/bin" "$tmp/f"
+cat > "$tmp/bin/sprite-env" <<'EOF'
+#!/usr/bin/env bash
+echo "$*" >> "$HOME/holds"
+EOF
+cat > "$tmp/bin/npm" <<'EOF'
+#!/usr/bin/env bash
+[[ $1 == ci ]] || exit 2
+echo "$PWD" >> "$HOME/installs"
+[[ ! -e "$HOME/fail" ]] || exit 1
+mkdir -p node_modules && cp package-lock.json node_modules/installed
+EOF
+chmod +x "$tmp/bin/sprite-env" "$tmp/bin/npm" || exit 2
+export PATH="$tmp/bin:$PATH"
+
+# Feed the real receiver the same NUL-terminated script and optional payload as fly sprites exec.
+remote() {
+  local s=$1; shift
+  {
+    printf '%s\0' "$REMOTE" || return 1
+    if [[ $1 == start ]]; then cat; fi
+  } | HOME=$tmp/$s SPRITE_POOL_DIR=$tmp/$s/pool bash -c "$REMOTE_READER" remote "$@"
 }
-# a job script for `start`: what scripts/sprite-test's job does with the lease, around a command (sleep) in its own
-# process group.
-fake_job() {
-  printf '%s\n' "id=$1 lease=$2" 'P=$SPRITE_POOL_DIR; R=$P/runs/$id' \
-    'echo $$ > "$R.pid"; echo $$ > ~/lease/pid' \
-    'echo "$(cat /proc/sys/kernel/random/boot_id) $$ $(sed "s/^.*) //" /proc/$$/stat | cut -d" " -f20) $id" > ~/lease/job.new && mv ~/lease/job.new ~/lease/job' \
-    'setsid sleep 600 & cmd=$!; echo "$cmd" > ~/lease/cmd; echo "$cmd" > "$R.cmd"' \
-    'wait "$cmd"; echo done > "$R.exit"' \
-    '( flock -w 60 9; [ "$(cut -d" " -f1 ~/lease/owner)" != "$lease" ] || mv ~/lease "$P/trash/lease.$$" ) 9> "$HOME/pool/lease.lock"' \
-    | base64 | tr -d '\n'
+
+echo "# 1. start, retry and poll on a single fork"
+# Two refreshes of the same commit must still be distinguishable by nonce.
+printf -v previous 'rt-%040x-%024x' 1 1
+printf -v checkpoint 'rt-%040x-%024x' 1 2
+mkdir -p "$tmp/f/.cache/camelrun-ci"
+echo "$checkpoint" > "$tmp/f/.cache/camelrun-ci/checkpoint"
+# Simulate a client losing its start acknowledgement. This job exits on its own if the test stops.
+echo first > "$tmp/item"
+cat > "$tmp/job" <<'EOF'
+R=$SPRITE_POOL_DIR/runs/job1
+echo $$ >> "$HOME/starts"
+cat item > "$R.log"
+echo $$ > "$R.pid"
+for _ in {1..200}; do
+  [[ -d $HOME ]] || exit
+  [[ ! -e $HOME/finish ]] || break
+  sleep .05
+done
+echo last >> "$R.log"
+echo 23 > "$R.exit"
+EOF
+# A retry must drain even a body larger than the pipe buffer.
+printf '#%131072s\n' x >> "$tmp/job"
+{ base64 < "$tmp/job" | tr -d '\n'; printf '\n'; tar -czf - -C "$tmp" item; } > "$tmp/start"
+out=$(remote f start job1 "$previous" < "$tmp/start" 2>&1); status=$?
+check "a fork with the wrong checkpoint nonce never launches the job" \
+  '[[ $status != 0 && ! -e $tmp/f/starts && ! -e $tmp/f/pool/runs/job1.pid ]]' "$out"
+start() { remote f start job1 "$checkpoint" < "$tmp/start"; }
+out=$(start); status=$?
+check "the first start launches the job" '[[ $status == 0 && $out == "started job1" ]]' "$out"
+pid=$(cat "$tmp/f/starts")
+out=$(start); status=$?
+check "a retried start adopts the running job exactly once" \
+  '[[ $status == 0 && $out == "started job1" && $(cat "$tmp/f/starts") == "$pid" ]]' "$out"
+out=$(remote f poll job1 0 1); status=$?; expected=$'-\nfirst'
+check "a running job streams its unpacked input" '[[ $status == 0 && $out == "$expected" ]]' "$out"
+touch "$tmp/f/finish"
+for _ in {1..100}; do [[ -s $tmp/f/pool/runs/job1.exit ]] && break; sleep .02; done
+out=$(start); status=$?
+check "a retried start after completion cannot repeat the command" \
+  '[[ $status == 0 && $out == "started job1" && $(cat "$tmp/f/starts") == "$pid" ]]' "$out"
+out=$(remote f poll job1 6 1); status=$?; expected=$'23\nlast'
+check "the final poll preserves the offset and nonzero exit code" '[[ $status == 0 && $out == "$expected" ]]' "$out"
+out=$(printf 'invalid!\n' | remote f start broken "$checkpoint" 2>/dev/null); status=$?
+check "an invalid job header cannot launch" \
+  '[[ $status != 0 && $out == "could not read the job" && ! -e $tmp/f/pool/runs/broken.pid ]]' "$out"
+
+echo "# 2. keep-awake and finish"
+# Run just the job prologue, stopping before any setup. Advance the first minute immediately.
+prologue=$(sed -n "/^read -r -d '' JOB <<'EOF'/,/^trap stop_job TERM INT HUP$/p" "$script" | sed '1d')
+[[ $prologue == *"trap stop_job TERM INT HUP" ]] || { echo "missing job prologue" >&2; exit 2; }
+HOME=$tmp/f SPRITE_POOL_DIR=$tmp/f/pool timeout 5 bash -c '
+  id=hold hours=1 root=0 pulls=
+  sleep() { echo "sleep $1" >> "$HOME/holds"; (( ++minutes < 2 )) || exit 0; }
+'"$prologue"'
+  wait "$hold"
+  finish 23'
+expected=$(printf '%s\n' 'keep-awake --for 5m' 'sleep 60' 'keep-awake --for 5m' 'sleep 60' 'keep-awake --release')
+check "two five-minute holds one minute apart, then release" '[[ $(cat "$tmp/f/holds") == "$expected" ]]'
+check "finish records the exit code" '[[ $(cat "$tmp/f/pool/runs/hold.exit") == 23 ]]'
+
+echo "# 3. remote stdin framing"
+printf 'job line\n\037\213\000binary\n\377\000' > "$tmp/payload"
+(
+  printf -v REMOTE '#%40960s\n' x
+  REMOTE+='echo "$0/$1/$2" >&2; cat; exit 37'
+  remote f start "two words" < "$tmp/payload"
+) > "$tmp/stdout" 2> "$tmp/stderr"
+status=$?
+check "a 40 KiB script preserves argv, stderr and status" '[[ $status == 37 && $(cat "$tmp/stderr") == "remote/start/two words" ]]'
+check "the payload reaches the operation byte for byte" 'cmp -s "$tmp/payload" "$tmp/stdout"'
+out=$(printf 'echo partial' | bash -c "$REMOTE_READER" remote info)
+status=$?
+check "a truncated script fails without running" '[[ $status != 0 && -z $out ]]'
+
+echo "# 4. golden dependency cache"
+# Run the production cache code on fresh trees. The fake npm leaves the lockfile contents in each installation.
+deps() {
+  local home=$tmp/$1
+  HOME=$home cache=$home/cache T=$home/tree refresh=$2 nm_keep=3 bash -c "$DEPS"'
+    say() { :; }
+    [[ $(command -v npm) == "${HOME%/*}/bin/npm" ]] || exit 2
+    cd "$T" && dependencies'
 }
-empty_tree() { tar -czf - -C "$tmp" --files-from /dev/null; }
-age_lease() { touch -d '2 hours ago' "$tmp/$1/lease"; }  # as if nothing renewed it: a dead client, a paused sprite
-
-echo "# 1. concurrent claims"
-sprite a
-c=$(claim_many a 24); check "24 concurrent claims of a free sprite: exactly one holder (got $c)" '[[ $c == 1 ]]'
-# A lease whose job is gone (a process that has ended), old and fresh: everyone sees it as takeable at once.
-sleep 0 & dead=$!; wait $dead
-rm -rf "$tmp/a/lease"; mkdir "$tmp/a/lease"; echo "Lold old" > "$tmp/a/lease/owner"
-echo "$(cat /proc/sys/kernel/random/boot_id) $dead 12345 old-job" > "$tmp/a/lease/job"
-age_lease a
-c=$(claim_many a 24); check "24 concurrent claims of a dead job's old lease: exactly one takes it over (got $c)" '[[ $c == 1 ]]'
-
-echo "# 2. a pool"
-for s in p1 p2 p3 p4; do sprite $s; done
-for (( k = 1; k <= 16; k++ )); do
-  ( for s in $(printf '%s\n' p1 p2 p3 p4 | shuf); do
-      out=$(remote "$s" claim "C$k" "client-$k" 300)
-      [[ ${out##*$'\n'} == claimed* ]] && { echo "$s" > "$tmp/won.$k"; exit 0; }
-    done ) &
+for name in golden same changed failed; do
+  mkdir -p "$tmp/$name/tree/v2" "$tmp/$name/cache/nm"
+  for d in "$tmp/$name/tree" "$tmp/$name/tree/v2"; do
+    echo '{}' > "$d/package.json"; echo original > "$d/package-lock.json"
+  done
 done
-wait
-won=$(cat "$tmp"/won.* 2>/dev/null | sort); winners=$(ls "$tmp"/won.* 2>/dev/null | wc -l)
-check "16 concurrent clients over 4 sprites: 4 leases, on 4 different sprites" \
-  '[[ $winners == 4 && $(uniq <<<"$won" | wc -l) == 4 ]]' "$won"
-for s in p1 p2 p3 p4; do
-  k=$(grep -lx "$s" "$tmp"/won.* | sed 's/.*won\.//'); [[ $(lease_of $s) == "C$k" ]] || not_ok "$s's lease is its winner's"
-done
+deps golden 1; status=$?
+check "refresh warms both lockfiles" '[[ $status == 0 && $(wc -l < "$tmp/golden/installs") == 2 ]]'
+for name in same changed failed; do cp -a "$tmp/golden/cache/." "$tmp/$name/cache/"; done
+deps same 0; status=$?
+check "matching fork restores both installations without npm ci" \
+  '[[ $status == 0 && ! -e $tmp/same/installs ]] && cmp -s "$tmp/same/tree/"{package-lock.json,node_modules/installed} &&
+    cmp -s "$tmp/same/tree/v2/"{package-lock.json,node_modules/installed}'
+echo changed > "$tmp/changed/tree/v2/package-lock.json"
+deps changed 0; status=$?
+check "only the changed package is installed on the fork" \
+  '[[ $status == 0 && $(cat "$tmp/changed/installs") == "$tmp/changed/tree/v2" && $(cat "$tmp/changed/tree/v2/node_modules/installed") == changed ]]'
+touch "$tmp/failed/fail"; echo changed > "$tmp/failed/tree/v2/package-lock.json"
+deps failed 0; status=$?
+check "a failed npm ci fails dependency setup" '[[ $status != 0 && -s $tmp/failed/installs ]]'
 
-echo "# 3. a running job holds its lease"
-sprite b
-out=$(remote b claim J1 client-j1 300); check "claim" '[[ $out == claimed* ]]' "$out"
-out=$(empty_tree | remote b start J1 job1 "$(fake_job job1 J1)"); check "start" '[[ ${out##*$'"'"'\n'"'"'} == "started job1" ]]' "$out"
-for _ in $(seq 100); do [[ -s $tmp/b/pool/runs/job1.cmd ]] && break; sleep 0.05; done
-job=$(cat "$tmp/b/pool/runs/job1.pid"); cmd=$(cat "$tmp/b/pool/runs/job1.cmd"); mine_pids+=("$job" "$cmd")
-# Its client is gone (nothing renews the lease and nothing polls), and the lease is old.
-age_lease b
-c=$(claim_many b 12); check "an old lease whose job runs (its client killed): no claim takes it (got $c)" '[[ $c == 0 ]]'
-out=$(remote b claim X client-x 300); check "a claim reports it held and running" '[[ $out == "held client-j1 "*" running" ]]' "$out"
-out=$(empty_tree | remote b start J1 job1-r1 "$(fake_job job1-r1 J1)")
-check "a retried start of the same lease adopts the running job" \
-  '[[ ${out##*$'"'"'\n'"'"'} == "started job1" && ! -e $tmp/b/pool/runs/job1-r1.pid ]]' "$out"
-out=$(remote b unlock J1; cat "$tmp/b/lease/owner"); check "its client's unlock leaves a running job's lease alone" '[[ $out == "J1 "* ]]' "$out"
-# The job itself dies (SIGKILL: no cleanup), its command runs on.
-zombie_or_gone() { [[ ! -e /proc/$1/stat || $(sed 's/^.*) //' "/proc/$1/stat" 2>/dev/null | cut -d' ' -f1) == Z ]]; }
-kill -KILL "$job" 2>/dev/null; until zombie_or_gone "$job"; do sleep 0.05; done
-c=$(claim_many b 12); check "the job killed, its command still running: no claim takes it (got $c)" '[[ $c == 0 ]]'
-
-echo "# 4. a lease is taken over once nothing of its job runs"
-kill -KILL -- "-$cmd"; until zombie_or_gone "$cmd"; do sleep 0.05; done
-c=$(claim_many b 12); check "the command ended too: exactly one claim takes it over (got $c)" '[[ $c == 1 ]]'
-
-sprite d
-out=$(remote d claim S1 client-s1 300); check "a claim, its job not started" '[[ $out == claimed* ]]' "$out"
-c=$(claim_many d 8); check "a fresh claim whose job has not started is held (got $c)" '[[ $c == 0 ]]'
-touch -d '4 minutes ago' "$tmp/d/lease"; remote d renew S1
-c=$(claim_many d 8); check "renewed by its client, it stays held (got $c)" '[[ $c == 0 ]]'
-remote d renew someone-else; age_lease d; remote d renew someone-else
-c=$(claim_many d 8); check "not renewed for SPRITE_LEASE_STALE (its client killed before the job started): taken over (got $c)" '[[ $c == 1 ]]'
-out=$(empty_tree | remote d start S1 late "$(fake_job late S1)"); check "the old client's late start is refused" '[[ $out == *"not this run'"'"'s"* ]]' "$out"
-
-sprite e
-mkdir "$tmp/e/lease"; echo "R1 rebooted" > "$tmp/e/lease/owner"
-echo "00000000-0000-0000-0000-000000000000 $$ 1 job-before-reboot" > "$tmp/e/lease/job"
-c=$(claim_many e 8); check "a lease from before a reboot (another boot_id) is taken over at once (got $c)" '[[ $c == 1 ]]'
+echo "# 5. provision a fixture, then run a job against its snapshot"
+# Run the actual refresh and job bodies. No privilege, package manager or Docker calls leave this fixture.
+mkdir -p "$tmp/template" "$tmp/fork" "$tmp/source/v2"
+out=$(remote template published); status=$?
+check "a new golden has no published marker" '[[ $status == 0 && -z $out ]]' "$out"
+markers=$tmp/template/.cache/camelrun-ci
+mkdir -p "$markers"
+echo "$previous" > "$markers/published"
+echo '{}' > "$tmp/source/v2/package.json"
+echo cached > "$tmp/source/v2/package-lock.json"
+tar -czf "$tmp/source.tgz" -C "$tmp/source" v2
+stubs='
+  sudo() { echo "sudo $*" >> "$HOME/setup"; }
+  fuse_setup() { echo fuse >> "$HOME/setup"; }
+  docker_setup() { echo docker >> "$HOME/setup"; }
+  go() { echo go1.24.0; }
+  node() { [[ $1 != -p ]] || echo 24; }
+  mise() { exit 1; }
+  sleep() { /bin/sleep .2; }
+'
+{
+  printf '%s\n%s\n%s\0' "$stubs" "$DEPS" "$(body REFRESH)"
+  cat "$tmp/source.tgz"
+} | HOME=$tmp/template TMPDIR=$tmp/template bash -c "$REMOTE_READER" remote refresh 3 "$checkpoint"
+status=$? expected=$'fuse\ndocker'
+check "refresh provisions and removes the source before checkpointing" \
+  '[[ $status == 0 && $(tail -2 "$tmp/template/setup") == "$expected" && -s $tmp/template/installs &&
+     ! -e $(cat "$tmp/template/installs") ]]'
+# The checkpoint captures the staged marker before publication changes the live golden.
+cp -a "$tmp/template/.cache" "$tmp/fork/"
+check "the snapshot has the new marker while the previous checkpoint stays published" \
+  '[[ $(cat "$tmp/fork/.cache/camelrun-ci/checkpoint") == "$checkpoint" && $(remote template published) == "$previous" ]]'
+printf -v stale 'rt-%040x-%024x' 1 3
+out=$(remote template publish "$stale" 2>&1); status=$?
+check "a stale publisher cannot replace the staged or published marker" \
+  '[[ $status != 0 && $(cat "$markers/checkpoint") == "$checkpoint" && $(remote template published) == "$previous" ]]' "$out"
+out=$(remote template publish "$checkpoint"); status=$?
+check "publishing promotes the exact marker captured by the fork" \
+  '[[ $status == 0 && $out == "$checkpoint" && $(remote template published) == "$checkpoint" ]] &&
+    cmp -s "$markers/published" "$tmp/fork/.cache/camelrun-ci/checkpoint"' "$out"
+{
+  {
+    echo 'id=actual dir=v2 hours=1 nm_keep=3 disk_min=0 disk_stop=0 root=0 docker=0 deps=1'
+    echo "pulls=report envs=$(printf 'FIXTURE=ok' | base64)"
+    echo 'setup="cp node_modules/installed report"'
+    printf 'command=%q\n' 'echo "fixture $FIXTURE"; exit 37'
+    printf '%s\n%s\n%s\n' "$stubs" "$DEPS" "$(body JOB)"
+  } | base64 | tr -d '\n'
+  printf '\n'
+  cat "$tmp/source.tgz"
+} | remote fork start actual "$checkpoint"
+status=$?
+for _ in {1..100}; do [[ -s $tmp/fork/pool/runs/actual.exit ]] && break; sleep .02; done
+out=$(remote fork poll actual 0 1)
+code=${out%%$'\n'*}
+check "the detached job ran setup and command with env and preserved its exit code" \
+  '[[ $status == 0 && $code == 37 && $out == *"fixture ok" && ! -e $tmp/fork/installs ]]' "$out"
+check "pull collects the setup artifact even on command failure" \
+  '[[ $(tar -xOzf "$tmp/fork/pool/runs/actual.pull.tgz" report) == cached ]]'
 
 echo
 if (( fails )); then echo "sprite-test-lease-check: $fails of $n FAILED"; exit 1; fi

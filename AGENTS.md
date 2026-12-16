@@ -39,33 +39,37 @@ npm run build:worker     # wrangler deploy --dry-run; also build:ingress, build:
   to a first run with Turnstile, rate limits, new-tenant quotas, starter credit and disposable-domain rules on, the
   Managed Agents and OpenAI Agents facades, and spend limits with parallel delegates. CI runs it as its own job,
   "Onboarding (must pass)", which the `ci` gate requires. Any change touching auth, OAuth, MCP, signup, billing or
-  spend limits runs it on the pool before the push and does not merge while it is red; never skip or loosen one of
-  its assertions to get a change in (a `todo` names the issue it waits for).
+  spend limits runs it on a fresh fork before the push and does not merge while it is red. Never skip or
+  loosen one of its assertions to get a change in (a `todo` names the issue it waits for).
 - **Vendor conformance** (`conformance/`, `docs/compatibility.md`): the `@anthropic-ai/sdk` and `openai` SDKs' own
   generated tests, and Anthropic's Terraform provider acceptance tests, run against a local Worker. CI fails when a
   vendor's pass count drops below `conformance/baseline.json`; the baseline only goes up (`npm run check -- --raise`
   in `conformance/`). A failure camelRun means to keep is documented in `conformance/gaps.json`. After a facade change,
-  run it on the pool (`scripts/sprite-test --dir conformance --pull results.json -- npm run ci`), copy `results.json`
-  back, `npm run report`, and commit both.
-- **Heavy work runs on the warm sprite pool, not on your machine.** Test files, suites, typecheck, builds and
-  `npm ci` go to `scripts/sprite-test`, which leases a warm sprite (`rt-pool-N`, camelai org), sends the exact
-  commit and restores node_modules from its cache, so a run starts in seconds. Same flags as `sprite-run`:
+  run `scripts/sprite-test --dir conformance --pull results.json -- npm run ci`, copy the pulled `results.json`
+  back, run `npm run report`, and commit both.
+- **Heavy work runs on disposable Sprites 2 forks.** Send test files, suites, typechecks, builds and `npm ci` to
+  `scripts/sprite-test`. It uses `fly sprites fork` to give each job its own copy of the latest published
+  `rt-golden` checkpoint in the `camelai` org. It pulls requested artifacts and destroys the fork on exit.
+  Check `fly version` (flyctl >= 0.5.34) and sign in with `fly auth login` or use flyctl's `SPRITE_TOKEN`
+  or `FLY_API_TOKEN` support. The scripts find `fly` on PATH or in `~/.fly/bin`. Set `FLY_BIN` to override it.
+  See [setup and cleanup](docs/operations/sprite-ci.md).
 
   ```sh
   scripts/sprite-test --dir v2 -- npm run typecheck
   scripts/sprite-test --dir v2 --setup '(cd camelfsd && go build -o bin/camelfsd ./cmd/camelfsd)' -- \
     node --experimental-strip-types --disable-warning=ExperimentalWarning --test tests/<file>.test.ts
   scripts/sprite-test --dirty -- npm run test:ui     # the working tree (secrets stay here)
-  scripts/sprite-ci [ref]                            # every CI job at once, one sprite each (when GitHub CI is down)
+  scripts/sprite-ci [ref]                            # one fork per CI job when GitHub CI is down
   ```
 
-  It sends committed code at `--ref` (default HEAD); use `--dirty` for work in progress. Fan out by starting several
-  at once: each leases its own sprite, and the pool grows when all are busy (`SPRITE_POOL`, default 24). npm ci runs
-  only when a lockfile is new to that sprite. `scripts/sprite-test --stats` shows the pool, `--grow N` adds warm
-  sprites, `--reap [days|all]` destroys idle ones. `sprite-run` (throwaway sprite, full install every time) is the
-  fallback when the pool is unavailable. `scripts/sprite-test --help` has the rest.
-- **CI costs money; spend it once.** Before you push, run only **targeted** tests on the pool (`scripts/sprite-test`):
-  the test files your change touches or that cover the code it touches, plus `npm run typecheck` (in `v2/`, and at
+  Use `--ref` for a commit (default HEAD) or `--dirty` for work in progress. Concurrent jobs queue their forks
+  to respect Fly's limits. Each fork reuses matching dependencies and runs `npm ci` on a cache miss. A maintainer
+  runs `scripts/sprite-test --refresh-golden --ref origin/next` for initial setup and toolchain or cache updates.
+  Use only a trusted commit for this shared checkpoint. `scripts/sprite-test --stats` shows the golden and live
+  forks. After a killed client, preview this machine's orphaned forks with `scripts/sprite-test --reap --dry-run`
+  before using `--reap`. `--keep` leaves a fork for manual cleanup.
+- **CI costs money. Spend it once.** Before you push, run only **targeted** tests via `scripts/sprite-test`.
+  Run the test files your change touches or that cover the code it touches, plus `npm run typecheck` (in `v2/`, and at
   the root when you touched the console, `packages/cli` or `plugins/`). Don't run `scripts/sprite-ci` before a push:
   GitHub PR CI is the single full pre-merge gate. Keep `scripts/sprite-ci` for when GitHub Actions is down or
   stalled, or when a reviewer asks for it.
@@ -73,7 +77,7 @@ npm run build:worker     # wrangler deploy --dry-run; also build:ingress, build:
   than on every `next` commit. A red CI run means read its log and fix locally, not push again and hope. Don't rerun a
   failed job to get it green; a flaky test is fixed.
 - **Merging: PRs target `next`** (`gh pr create --base next`; it is the default branch). A PR merges into `next` when
-  its targeted tests are green on the pool **and** PR CI is green at its exact head commit. Merge by squash, so each
+  its targeted tests are green on sprite forks **and** PR CI is green at its exact head commit. Merge by squash, so each
   PR is one commit on `next`. Full CI on `next`'s tip gates promotion to `main`; nobody pushes to `main` or `next`
   directly.
   - "No checks reported" from `gh pr checks` means CI has not started. It is not green; never merge on it.
