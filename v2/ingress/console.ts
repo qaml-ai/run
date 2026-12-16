@@ -846,6 +846,10 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
   const { pathname, search } = url;
   const rawPathname = extractRawPathname(request.url) ?? pathname;
 
+  if (pathname === "/console/preview" && request.method === "GET") {
+    return env.V2.fetch(new Request(new URL("/v2/previews/page", url)));
+  }
+
   // Root redirect on run.camelai.com / agents.camelai.dev -> /console/
   if (pathname === "/" && (request.method === "GET" || request.method === "HEAD")) {
     return redirectWithCookies(`/console/${search}`);
@@ -1408,6 +1412,11 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
     for (const name of ["accept", "content-type", "last-event-id", "idempotency-key"]) {
       const val = request.headers.get(name);
       if (val) forwardHeaders.set(name, val);
+    }
+    if (targetPath === "/v2/previews/claim" && session) {
+      forwardHeaders.set("X-Internal-Preview-IP", authContext(request, url).ip);
+      const preview = parseCookies(request.headers.get("cookie"))["__Host-preview"];
+      if (preview) forwardHeaders.set("X-Internal-Preview", preview);
     }
     const ifNoneMatch = request.headers.get("if-none-match");
     if (!isRead && ifNoneMatch !== null) forwardHeaders.set("if-none-match", ifNoneMatch);

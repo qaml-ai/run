@@ -51,8 +51,12 @@ export function warnAbuseConfiguration(env: Pick<Env, "TURNSTILE_SITE_KEY" | "TU
 
 export async function verifyTurnstile(
   env: Pick<Env, "TURNSTILE_SITE_KEY" | "TURNSTILE_SECRET">,
-  input: { token: unknown; ip: string; hostname: string; action: "signup" | "signin" | "verify_resend" | "password_reset" },
+  input: { token: unknown; ip: string; hostname: string; action: "signup" | "signin" | "verify_resend" | "password_reset" | "preview_activate" | "preview_claim" },
 ): Promise<void> {
+  // Only preview step-up is mandatory during outages. Preserve the account flows' availability policy.
+  const strict = input.action === "preview_activate" || input.action === "preview_claim";
+  const unavailable = () => apiError("binding_missing", "Preview verification is temporarily unavailable.");
+  if (strict && (!env.TURNSTILE_SITE_KEY?.trim() || !env.TURNSTILE_SECRET?.trim())) throw unavailable();
   warnAbuseConfiguration(env);
   if (!env.TURNSTILE_SITE_KEY || !env.TURNSTILE_SECRET) return;
   if (typeof input.token !== "string" || !input.token || input.token.length > 2048 || !input.hostname) {
@@ -69,6 +73,7 @@ export async function verifyTurnstile(
     result = await response.json() as typeof result;
     if (!result || typeof result.success !== "boolean") throw new Error("Invalid Siteverify response");
   } catch {
+    if (strict) throw unavailable();
     console.warn({ message: "Turnstile validation unavailable; request allowed", code: "turnstile_fail_open" });
     return;
   }
@@ -79,6 +84,7 @@ export async function verifyTurnstile(
     ? result["error-codes"].filter((code): code is string => typeof code === "string" && serviceErrors.has(code))
     : [];
   if (result.success === false && errors.length) {
+    if (strict) throw unavailable();
     console.error({ message: "Turnstile server configuration or service failure; request allowed", code: "turnstile_configuration_error", errors });
     return;
   }

@@ -1,0 +1,34 @@
+[
+  {
+    "ref": "camelrun_preview_browser_burst",
+    "description": "Preview browser traffic including history and follow-ups",
+    "enabled": false,
+    "expression": "(http.host eq \"run.camelai.com\" and http.request.method eq \"POST\" and http.request.uri.path eq \"/v2/previews/browser\")",
+    "action": "block",
+    "action_parameters": {
+      "response": { "status_code": 429, "content_type": "text/plain", "content": "Too many preview requests. Retry in one minute." }
+    },
+    "ratelimit": {
+      "characteristics": ["cf.colo.id", "ip.src"],
+      "period": 60,
+      "requests_per_period": 240,
+      "mitigation_timeout": 60
+    }
+  },
+  {
+    "ref": "camelrun_preview_claim_burst",
+    "description": "Console preview claims",
+    "enabled": false,
+    "expression": "(http.host eq \"run.camelai.com\" and http.request.method eq \"POST\" and http.request.uri.path eq \"/console/v2/previews/claim\")",
+    "action": "block",
+    "action_parameters": {
+      "response": { "status_code": 429, "content_type": "text/plain", "content": "Too many claim requests. Retry in one minute." }
+    },
+    "ratelimit": {
+      "characteristics": ["cf.colo.id", "ip.src"],
+      "period": 60,
+      "requests_per_period": 60,
+      "mitigation_timeout": 60
+    }
+  }
+]

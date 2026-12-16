@@ -367,7 +367,8 @@ export async function startOnboardingStack(t: TestContext, options: {
   const teamsEntry = JSON.stringify(fileURLToPath(new URL("../../worker/src/console-teams.ts", import.meta.url)));
   const emailFixture = JSON.stringify(fileURLToPath(new URL("../fixtures/onboarding-email.ts", import.meta.url)));
   writeFileSync(wrapper, `
-import worker, { TenantDO as ProductionTenant } from ${entry};
+import worker, { TenantDO as ProductionTenant, upsertKeyedAgent } from ${entry};
+import { handlePreviewRequest } from ${JSON.stringify(fileURLToPath(new URL("../../worker/src/previews.ts", import.meta.url)))};
 import { acceptPendingInviteOnVerified } from ${teamsEntry};
 import { fetchWithTestEmail } from ${emailFixture};
 export class TenantDO extends ProductionTenant {
@@ -376,6 +377,7 @@ export class TenantDO extends ProductionTenant {
   }
 }
 export * from ${entry};
+export { FixturePreviewDO } from ${JSON.stringify(fileURLToPath(new URL("../fixtures/preview.ts", import.meta.url)))};
 export { CodemodeSandbox } from ${sandboxEntry};
 async function sha256Hex(value: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
@@ -385,6 +387,19 @@ export default {
   ...worker,
   async fetch(request: Request, env: any, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
+    const preview = handlePreviewRequest(request, env, ctx, upsertKeyedAgent);
+    if (preview) return preview;
+    if (url.pathname === "/_onboarding/preview" && request.headers.get("x-admin-key") === env.ADMIN_SECRET) {
+      const fixture = env.PREVIEW_DO.getByName("preview:" + env.PREVIEW_CAMPAIGN);
+      if (request.method === "POST") {
+        const {tenant, agent, advanceSeconds, providerFault, stopped} = await request.json();
+        if (typeof stopped === "boolean") await fixture.setStopped(stopped);
+        else if (advanceSeconds !== undefined) await fixture.advance(advanceSeconds);
+        else if (providerFault !== undefined) await fixture.failNext(providerFault);
+        else await fixture.successfulWorkspaceRun(tenant, agent);
+      }
+      return Response.json(await fixture.audit());
+    }
     if (url.pathname === "/_onboarding/verify-password-email" && request.method === "POST" && request.headers.get("x-admin-key") === env.ADMIN_SECRET) {
       const directory = env.TENANT_DO.getByName("__console_accounts__");
       const { email, hook } = await request.json();
@@ -450,6 +465,7 @@ export default {
     ],
     durable_objects: {
       bindings: [
+        { name: "PREVIEW_DO", class_name: "FixturePreviewDO" },
         { name: "TENANT_DO", class_name: "TenantDO" },
         { name: "SIGNUP_GUARD_DO", class_name: "SignupGuardDO" },
         { name: "AGENT_DO", class_name: "AgentDO" },
@@ -463,7 +479,7 @@ export default {
       { name: "onboarding-openai-automation", binding: "OPENAI_AUTOMATION_WORKFLOW", class_name: "OpenAIAutomationWorkflow" },
     ],
     migrations: [
-      { tag: "v1", new_sqlite_classes: ["SignupGuardDO", "TenantDO", "AgentDO"] },
+      { tag: "v1", new_sqlite_classes: ["FixturePreviewDO", "SignupGuardDO", "TenantDO", "AgentDO"] },
       { tag: "v2", new_sqlite_classes: ["VoiceCallDO", "CamelfsLineageDO"] },
       { tag: "codemode-sandbox-v1", new_classes: ["CodemodeSandbox"] },
     ],
@@ -485,6 +501,17 @@ export default {
           stackState.turnstile.calls++;
           const form = new URLSearchParams(await request.text());
           const response = form.get("response");
+          // Preview fixtures only. Deliberately return success twice to exercise local replay protection.
+          if (response?.startsWith("fixture-preview-")) {
+            if (response.endsWith("-expired")) return Response.json({ success: false, "error-codes": ["timeout-or-duplicate"] });
+            if (response.endsWith("-secret")) return Response.json({ success: false, "error-codes": ["invalid-input-secret"] });
+            if (response.endsWith("-offline")) return new Response(null, { status: 503 });
+            return Response.json({
+              success: true,
+              action: response.startsWith("fixture-preview-claim") ? "preview_claim" : "preview_activate",
+              hostname: response.endsWith("-host") ? "wrong.example" : "run.camelai.com",
+            });
+          }
           const action = response === TURNSTILE_PASS ? "signup" : response === TURNSTILE_PASS_SIGNIN ? "signin"
             : response === TURNSTILE_PASS_RESET ? "password_reset" : null;
           const ok = !stackState.turnstile.failNext && action !== null;

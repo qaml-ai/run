@@ -148,6 +148,14 @@ const configs = CONFIG_DIRS.flatMap((dir) =>
 const configOf = (file: string) => configs.find((c) => c.file === file)!.config;
 
 describe("config settings list (v2/config/settings.json)", () => {
+  it("keeps preview settings test-only and absent from every checked-in Wrangler config", () => {
+    for (const [name, setting] of byName) if (name.startsWith("PREVIEW_")) assert.equal(setting.required, "test-only", name);
+    for (const { file, config } of configs) {
+      const { vars, bindings } = declaredNames(config, file);
+      assert.deepEqual([...vars, ...bindings].filter((name) => name.startsWith("PREVIEW_")), [], file);
+    }
+  });
+
   it("keeps EMAIL_OUTBOX test-only and absent from every checked-in Wrangler config", () => {
     assert.equal(byName.get("EMAIL_OUTBOX")?.required, "test-only");
     for (const { file, config } of configs) {

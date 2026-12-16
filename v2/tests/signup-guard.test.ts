@@ -189,3 +189,22 @@ test("shared SQLite limiter survives eviction; invites are atomic, revocable and
   assert.equal(afterEviction.status, 200);
   assert.equal((await afterEviction.json() as { tenantId: string }).tenantId, providerClaims[0].tenantId);
 });
+
+test("mandatory preview checks deny outages without logging the challenge, IP or secret", async t => {
+  const logs: unknown[] = [];
+  for (const level of ["warn", "error", "log"] as const) t.mock.method(console, level, (...args: unknown[]) => logs.push(args));
+  const input = { action: "preview_claim" as const, token: "fixture-response", ip: "192.0.2.35", hostname: "run.camelai.com" };
+  const env = { TURNSTILE_SITE_KEY: "fixture-site", TURNSTILE_SECRET: "fixture-private" };
+  const unavailable = (err: unknown) => (err as { status?: number }).status === 503;
+  await assert.rejects(verifyTurnstile({ TURNSTILE_SECRET: env.TURNSTILE_SECRET }, input), unavailable);
+  const failure = JSON.stringify({ ...input, ...env });
+  let transport = true;
+  t.mock.method(globalThis, "fetch", async () => {
+    if (transport) throw new Error(failure);
+    return Response.json({ success: "true", reason: failure });
+  });
+  await assert.rejects(verifyTurnstile(env, input), unavailable);
+  transport = false;
+  await assert.rejects(verifyTurnstile(env, input), unavailable);
+  assert.doesNotMatch(JSON.stringify(logs), /fixture-response|fixture-private|192\.0\.2\.35/);
+});

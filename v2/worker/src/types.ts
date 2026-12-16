@@ -32,6 +32,14 @@ export type RpcStub<T extends DurableObject<Env>> = DurableObjectStub<undefined>
 };
 
 export interface Env {
+  PREVIEW_DO?: DurableObjectNamespace<import("./preview-do.ts").PreviewDO>;
+  PREVIEW_LIMITS?: string;
+  PREVIEW_FIXTURE_PUBLIC_KEY?: string;
+  PREVIEW_PARTNER_SECRET?: string;
+  PREVIEW_IP_SECRET?: string;
+  PREVIEW_INVITE_PUBLIC_KEY?: string;
+  PREVIEW_CAMPAIGN?: string;
+  PREVIEW_ENABLED?: string;
   SIGNUP_GUARD_DO?: DurableObjectNamespace<SignupGuardDO>;
   TEAMS_ENABLED?: string;
   SIGNUP_MODE?: "open" | "oauth_only" | "invite";

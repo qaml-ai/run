@@ -2710,6 +2710,103 @@
       }
     },
     {
+      "name": "PREVIEW_DO",
+      "kind": "binding",
+      "workers": [
+        "api"
+      ],
+      "required": "test-only",
+      "feature": "claimable previews",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#tests-only",
+      "note": "Onboarding-only SQLite object",
+      "binding": "durable_object"
+    },
+    {
+      "name": "PREVIEW_ENABLED",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "test-only",
+      "feature": "claimable previews",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#tests-only",
+      "note": "fixture only"
+    },
+    {
+      "name": "PREVIEW_FIXTURE_PUBLIC_KEY",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "test-only",
+      "feature": "claimable previews",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#tests-only",
+      "note": "Ephemeral public JWK for signed synthetic acceptances"
+    },
+    {
+      "name": "PREVIEW_IP_SECRET",
+      "kind": "secret",
+      "workers": [
+        "api"
+      ],
+      "required": "test-only",
+      "feature": "claimable previews",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#tests-only",
+      "note": "HMAC key for temporary preview IP buckets"
+    },
+    {
+      "name": "PREVIEW_INVITE_PUBLIC_KEY",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "test-only",
+      "feature": "claimable previews",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#tests-only",
+      "note": "Ephemeral public JWK for first-party invites"
+    },
+    {
+      "name": "PREVIEW_PARTNER_SECRET",
+      "kind": "secret",
+      "workers": [
+        "api"
+      ],
+      "required": "test-only",
+      "feature": "claimable previews",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#tests-only",
+      "note": "Synthetic partner secret"
+    },
+    {
+      "name": "PREVIEW_CAMPAIGN",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "test-only",
+      "feature": "claimable previews",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#tests-only",
+      "note": "Single fixture campaign"
+    },
+    {
+      "name": "PREVIEW_LIMITS",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "test-only",
+      "feature": "claimable previews",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#tests-only",
+      "note": "Mandatory fixture limits"
+    },
+    {
       "name": "EMAIL_OUTBOX",
       "kind": "var",
       "workers": [

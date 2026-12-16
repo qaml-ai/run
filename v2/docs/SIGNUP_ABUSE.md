@@ -112,3 +112,51 @@ Validated on 2026-11-29 using committed `git archive` snapshots on disposable Sp
 The follow-up review reran 17 focused v2 files (104 tests) and three console UI files (22 tests). Coverage includes GitHub email API failures and malformed responses, stored verification proof, verified secondary operator emails, conflicting email links, Turnstile secret errors, precise missing-method detection, partial VM resume failures and alerts, retirement billing, and atomic batched storage reservations. The final GitHub and operator RPC files were rerun after their last changes. Root/v2 typechecks, console build and Worker/ingress dry-run bundles passed. The full Go suite passed; the daemon package was rerun after the final mount cleanup fix, including a real FUSE remount race test without skips, followed by the Linux amd64 build.
 
 The full TypeScript suite was not run; validation used the focused files above.
+
+## Claimable preview fixtures
+
+This experiment is disabled outside the local onboarding harness. It creates no account or starter grant.
+Keep the existing console signup, password verification and OAuth checks in place. A preview challenge
+cannot satisfy signup or substitute for workspace authorization. See `docs/design/claimable-previews.md`.
+
+| Surface | Local enforcement |
+| --- | --- |
+| Invite POST `/v2/previews/redeem` | Require trusted ingress. Limit attempts to 12 per IP per minute before signature checks. Serialize successful redemptions with the ten-minute IP limit, signed invite ID, campaign and cohort. No browser challenge or partner setting needed. |
+| Partner POST `/v2/previews/issue` | Require the partner bearer, then limit to 20 requests per rolling minute per Freebuff campaign before reading the receipt or reserving a pending record. Invalid authentication consumes no partner quota. Never serve a browser challenge here. |
+| Activation POST `/v2/previews/browser` with a launch ticket | Require same-origin console headers and trusted ingress IP. Step up on attempt four within one minute. Block beyond 12 attempts per minute, including challenge retries. The ten-minute admission cap applies to partner activations. Headless invites already consumed admission at redemption. History and follow-ups use the existing session and run limits. |
+| Claim POST `/console/v2/previews/claim` | Require the current console session, CSRF protection, matching workspace and session, and agent administration rights. Apply a separate attempt window with the same thresholds before consuming the claim. |
+
+These thresholds are test choices only. Each action uses a separate SignupGuardDO sliding window.
+Ingress strips client internal headers. Only the edge-supplied client IP counts. The limiter uses keyed
+digests of normalized addresses (IPv6 /64). Do not infer a user's IP from partner proxy traffic. Never
+log request bodies, response credentials, cookies, IPs or Siteverify tokens. Counters expire by alarm.
+A missing or failed limiter prevents new admission. Keep the Worker private behind trusted ingress.
+
+A routine visitor loads no widget. An elevated visitor receives the public site key and a server-selected
+action. The page loads Turnstile on demand and resubmits the same operation. The Worker checks Siteverify
+success, the exact request hostname and `preview_activate` or `preview_claim`. A failed, expired or reused
+token requires a fresh check. A single-use digest in SignupGuardDO also protects simultaneous redemption
+for five minutes. Missing configuration and Siteverify errors deny step-up even when normal account
+verification would tolerate an outage. See [Cloudflare server validation](https://developers.cloudflare.com/turnstile/get-started/server-side-validation/).
+The check never increases the run count, budget or concurrency limit. Only campaign SQLite admission
+authorizes a turn. No Turnstile configuration, WAF rule or production binding was changed.
+
+### Optional WAF rollout after approval
+
+See the [launch checklist](../../docs/operations/claimable-preview-launch.md) and
+[disabled rule fragments](../../docs/operations/preview-rate-limits.example.json) for the proposed exact
+host, methods, paths and thresholds. No deployment consumes these examples.
+
+1. In staging, scope observations to the approved hostname and exact POST paths above. Use Security
+   Analytics or log-only rules where available. Exclude OAuth, account signup, console navigation and SDK
+   requests. Browser history and follow-up reads also POST to the browser path, so measure their normal
+   volume before setting any edge threshold. Do not inspect or log bodies to classify them.
+2. Track aggregate 401/403/410/429/503 counts per surface, Siteverify failures and duplicate redemptions,
+   first-reply and claim completion rates, and p95 latency. Exercise invalid tickets, a legitimate partner
+   burst, shared NAT and IPv6 clients, challenge retries, and a Siteverify outage. Never key a partner-wide
+   block on a single proxy address. Avoid interstitial challenges on JSON APIs.
+3. After a staging review, repeat observation on the approved production hostname for a representative
+   campaign window. Compare legitimate traffic peaks and shared-network false positives with staging.
+   Only then consider a short 429 window for sustained excess over measured peaks, one path at a time.
+   Keep partner throttles in authenticated application buckets. Roll the edge rule back to observation if
+   legitimate 429s, verification failures or latency rise or completion falls. Leave application limits intact.
