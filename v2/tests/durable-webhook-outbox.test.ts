@@ -253,6 +253,26 @@ function makeTenant(opts: { env?: Partial<Env>; withProfile?: boolean } = {}) {
   return { tenant, sql, storage, getAlarm, alarmHistory, getWaitUntilSnapshot: () => waitUntilSnapshot, flushWaitUntil };
 }
 
+it("coalesces channel progress from the replacement preview, including empty resets", async () => {
+  const previews: string[] = [];
+  const channel = { onRunProgress: async ({ text }: { text: string }) => { previews.push(text); } };
+  const { agent, sql, flushWaitUntil } = makeAgent({
+    env: { CHANNEL_DO: { idFromName: (n: string) => n, get: () => channel } as unknown as Env["CHANNEL_DO"] },
+  });
+  sql.exec("ALTER TABLE runs ADD COLUMN batched_into TEXT");
+  sql.exec("CREATE TABLE channel_run_watches (run_id TEXT, channel_id TEXT, tenant_id TEXT)");
+  sql.exec("INSERT INTO channel_run_watches VALUES ('r', 'c', 't')");
+  agent.mayHaveChannelWatches = true;
+  agent.channelProgress = new Map();
+  delivery.noteChannelProgress(agent, "r", "text_delta", { delta: "old draft" });
+  delivery.noteChannelProgress(agent, "r", "text_reset", { text: "" });
+  assert.equal(agent.channelProgress.get("r")?.text, "");
+  delivery.noteChannelProgress(agent, "r", "text_reset", { text: "new " });
+  delivery.noteChannelProgress(agent, "r", "text_delta", { delta: "answer" });
+  await flushWaitUntil();
+  assert.deepEqual(previews, ["new answer"]);
+});
+
 describe("Durable App webhooks (AgentDO outbox)", () => {
   it("reserves fresh deliveries on insert and only sends committed events after arming", async () => {
     const armed = Promise.withResolvers<void>();
@@ -274,7 +294,8 @@ describe("Durable App webhooks (AgentDO outbox)", () => {
     storage.transactionSync(enqueue);
     const claim = row();
     assert.equal(claim.attempts, 0);
-    assert.ok(claim.next_attempt_at >= now + 60_000);
+    const { createdAt } = JSON.parse(sql.exec<{ message_json: string }>("SELECT message_json FROM app_webhook_deliveries").one().message_json);
+    assert.equal(claim.next_attempt_at, createdAt + 15_000);
     assert.equal(await delivery.deliverDueAppWebhooks(agent, claim.next_attempt_at - 1, () => false), 0);
     assert.equal(lookups, 0);
     armed.resolve();

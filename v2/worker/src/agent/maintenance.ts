@@ -154,8 +154,8 @@ export async function nextPeriodicWorkAt(
   if (due.settlementDue !== null) candidates.push(due.settlementDue);
   // A terminal run with no charge-owed row yet is reconciled by the next tick (each tick stamps a batch).
   if (due.unreconciledRuns) candidates.push(now + 1_000);
-  if (due.scheduleDue) candidates.push(due.scheduleDue);
-  if (due.vmLeaseDue) candidates.push(due.vmLeaseDue);
+  if (due.scheduleDue !== null) candidates.push(due.scheduleDue);
+  if (due.vmLeaseDue !== null) candidates.push(due.vmLeaseDue);
 
   const parentNotifyDue = parentNotificationsExist(t) ? parentNotificationDueAt(sql) : null;
   if (parentNotifyDue !== null) candidates.push(parentNotifyDue);
@@ -360,13 +360,10 @@ export async function alarm(t: Agent): Promise<void> {
   const ran = await t.alarmJobs.runDue((job) => runAlarmJob(t, job, generation));
   if (t.destroying || t.storageGeneration !== generation) return;
 
-  // On an alarm for other jobs (such as pi's recovery tick), only run periodic maintenance if
-  // periodic work is actually due. On an alarm with no due job (a legacy or stray alarm), run it
-  // as before: it re-arms whatever is owed.
-  if (
-    !t.periodicRanInAlarm &&
-    (ran.length === 0 || (await hasDuePeriodicWork(t, Date.now(), cfg)))
-  ) {
+  // V2-L75. A job pushed later can reuse an earlier wake. runDue has already
+  // rearmed it. Keep the recovery sweep for a stray alarm with no job left.
+  const stray = ran.length === 0 && t.alarmJobs.nextAlarmTime() === null;
+  if (!t.periodicRanInAlarm && (stray || await hasDuePeriodicWork(t, Date.now(), cfg))) {
     await t.runPeriodicTasks();
   }
 }

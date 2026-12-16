@@ -138,9 +138,12 @@ An `http` channel is for your own product: your server sends your end users' mes
 // On your server: the SDK sends your API key, which is how this channel knows the request is yours.
 const channel = await camel.channels.create({ kind: "http", definition: "support", scope: "user" });
 const reply = await camel.channels.http(channel.id).send({ endUser: "user-123", text: "Where is my order?" });
+let preview = "";
 for await (const event of camel.channels.http(channel.id).stream({ endUser: "user-123", text: "And now?" })) {
-  if (event.type === "text_delta") process.stdout.write(String(event.data.delta));
+  if (event.type === "text_delta") preview += String(event.data.delta);
+  if (event.type === "text_reset" || event.type === "run_completed") preview = String(event.data.text);
 }
+console.log(preview);
 ```
 
 - With `scope: "user"`, each `endUser` gets an agent of its own, keyed `ch_<channel>_uh_<sha256 hex of endUser>`, so

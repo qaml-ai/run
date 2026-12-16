@@ -77,11 +77,53 @@ class SqlMeter {
   }
 }
 
+// Run actual turns with the storage statements from 4ab230326 (before #2021).
+// Pi 1.10.0, run inserts, event IDs and transcript reads were unchanged. Keep
+// those paths real and restore just the SQL that differed at the time.
+function useLegacySql(sql: SqlStorage) {
+  const exec = sql.exec.bind(sql);
+  sql.exec = <T extends Record<string, SqlStorageValue>>(query: string, ...bindings: SqlStorageValue[]) => {
+    const text = query.trimStart();
+    if (text.startsWith("CREATE TABLE IF NOT EXISTS config (")) {
+      query = query.replace("idempotency_key TEXT,", "idempotency_key TEXT UNIQUE,")
+        .replace("seq INTEGER PRIMARY KEY,", "seq INTEGER PRIMARY KEY AUTOINCREMENT,");
+    } else if (text.startsWith("CREATE TABLE IF NOT EXISTS camelrun_history_state")) {
+      query = "CREATE TABLE IF NOT EXISTS camelrun_history_state (k TEXT PRIMARY KEY, v INTEGER NOT NULL)";
+    } else if (text.startsWith("INSERT INTO camelrun_history_state")) {
+      query = `INSERT INTO camelrun_history_state (k, v) VALUES ('scanned_through', ?), ('messages', ?), ('rows_written', ?)
+        ON CONFLICT (k) DO UPDATE SET v = CASE WHEN k = 'scanned_through' THEN MAX(v, excluded.v) ELSE v + excluded.v END`;
+      bindings[2] = Number(bindings[2]) + 2; // three state rows instead of one
+    } else if (text.startsWith("SELECT * FROM camelrun_history_state")) {
+      query = "SELECT k, v FROM camelrun_history_state";
+    } else if (text.startsWith("INSERT INTO runtime_kv (k, v) VALUES ('event_seq_reserved_until'")) {
+      query = "INSERT OR REPLACE INTO runtime_kv (k, v) VALUES ('event_seq_reserved_until', ?1)";
+    } else if (text.startsWith("CREATE INDEX IF NOT EXISTS idx_runs_unsettled") ||
+        text.startsWith("CREATE UNIQUE INDEX IF NOT EXISTS idx_runs_idempotency") ||
+        text.startsWith("ALTER TABLE camelrun_history_state") ||
+        text.startsWith("DROP INDEX IF EXISTS pi_tasks_by_background") ||
+        (text.startsWith("SELECT sql FROM sqlite_master") && text.includes("pi_document_revisions"))) {
+      return exec<T>("SELECT 1 WHERE 0"); // these migrations did not run on the old worker
+    }
+    return exec<T>(query, ...bindings);
+  };
+}
+
 export class AgentDO extends RuntimeAgentDO {
   private readonly meter: SqlMeter;
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
+    const legacy = ctx.storage.kv.get("budget-mode") === "legacy";
     this.meter = new SqlMeter(ctx.storage);
+    if (legacy) useLegacySql(ctx.storage.sql);
+  }
+  setBudgetMode(mode: string) {
+    const { sql, kv } = this.ctx.storage;
+    // Upsert has already initialized the agent. Only the first legacy open
+    // replaces empty tables. Rollback must keep the populated new tables.
+    if (mode === "legacy" && !sql.exec("SELECT 1 FROM runs LIMIT 1").toArray().length) {
+      sql.exec("DROP TABLE runs; DROP TABLE events; DROP TABLE IF EXISTS camelrun_history_state");
+    }
+    kv.put("budget-mode", mode);
   }
   private reportsEnabled = true;
   disableReports() { this.reportsEnabled = false; }
@@ -184,11 +226,19 @@ export default {
       ? env.AGENT_DO.getByName(match[2]!)
       : env.TENANT_DO.get(env.TENANT_DO.idFromName(match[2]!))) as unknown as AgentDO;
     switch (match[3]) {
+      case "history-index":
+        return Response.json((await stub.getState()).historyIndex);
+      case "coverage":
+        return Response.json(await (stub as unknown as TenantDO).getObsCoverage());
+      case "reopen":
       case "evict":
+        // Commit the mode before aborting. Only the mid-stream eviction
+        // needs an immediate alarm to restart the active run.
+        if (match[3] === "reopen") await stub.setBudgetMode(url.searchParams.get("mode")!);
         try {
           await stub.evict();
         } catch {
-          await (env.AGENT_DO.getByName(match[2]!) as unknown as AgentDO).wake();
+          if (match[3] === "evict") await (env.AGENT_DO.getByName(match[2]!) as unknown as AgentDO).wake();
           return new Response(null, { status: 204 });
         }
         throw new Error("Expected a durable object reset");

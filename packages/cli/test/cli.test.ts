@@ -13,14 +13,15 @@ describe("camelrun against the v2 API stub", () => {
   after(async () => { await stub.close(); rmSync(dir, { recursive: true, force: true }); });
 
   async function cli(argv: string[], { tty = false } = {}) {
-    const out: string[] = [], err: string[] = [];
+    const out: string[] = [], err: string[] = [], previews: string[] = [];
     let written = "";
     const io: Io = {
       out: text => out.push(text), err: text => err.push(text), write: text => { written += text; }, tty,
+      preview: text => previews.push(text),
       env: { CAMELRUN_API_KEY: stub.key, CAMELRUN_URL: stub.url, CAMELRUN_CONFIG: join(dir, "credentials.json") },
     };
     const code = await main(argv, io);
-    return { code, out: out.join("\n"), err: err.join("\n"), written };
+    return { code, out: out.join("\n"), err: err.join("\n"), written, previews };
   }
 
   it("prints help and its version", async () => {
@@ -75,6 +76,23 @@ describe("camelrun against the v2 API stub", () => {
 
     const list = await cli(["agents", "list"], { tty: true });
     assert.match(list.out, /cli-agent/);
+  });
+
+  it("stream and task logs replace provisional text across an SSE reconnect", async () => {
+    await cli(["agents", "upsert", "reset-agent"]);
+    const { taskId } = JSON.parse((await cli(["task", "start", "reset-agent", "[reset]"])).out);
+    for (const args of [["stream", "reset-agent", "[reset]"], ["task", "logs", "-f", taskId]]) {
+      const result = await cli(args, { tty: true });
+      assert.equal(result.code, 0, result.err);
+      assert.deepEqual(result.previews, ["partial", "", "kept draft", "kept ", "kept reply", ""]);
+      assert.equal(result.written, "kept reply\n");
+    }
+    const replay = await cli(["task", "logs", taskId], { tty: true });
+    assert.equal(replay.written, "kept reply\n");
+    const json = await cli(["task", "logs", taskId]);
+    assert.deepEqual(json.previews, []);
+    assert.deepEqual(json.out.split("\n").map(line => JSON.parse(line))
+      .filter(event => event.type === "text_reset").map(event => event.data.text), ["", "kept "]);
   });
 
   it("manages API keys", async () => {

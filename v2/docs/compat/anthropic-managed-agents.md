@@ -443,7 +443,8 @@ event: agent.message data: {"id":"sevt_mp41","content":[...],...}
   `span.model_request_end`. `event_start` waits for its span start. The buffered message is the last thing the
   connection sends for its id, and it is identical with or without previews; previews are never stored, so the
   event list is unchanged.
-- The deltas of a message concatenate to a prefix of its text. A request is previewed only when the message it
+- A retry can rewind a preview. Replayed characters are suppressed. If the retry diverges, replace the preview
+  with the complete `agent.message` of the same id. A request is previewed only when the message it
   answers was written after the connection's socket came up (a connection opened mid-request gets no deltas for it,
   as at Anthropic); a socket that drops ends the open preview. `index` is always 0 (camelRun messages have one text
   block).

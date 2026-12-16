@@ -49,6 +49,10 @@ test("concurrency lease is renewable past its TTL and renewal never re-checks th
     });
     return { status: res.status, json: (await res.json()) as T };
   };
+  await t.test("each release sweeps at most 500 entries and continues past live tombstones", async () => {
+    assert.deepEqual((await slot("sweep")).json, [[2, 501], [1, 501], [0, 501]]);
+  });
+
   const busy = async () => (await slot<{ active: number; limit: number }>("busy")).json.active;
 
   const camel = new CamelRun({ baseUrl: origin, fetch: fetcher, apiKey: owner.apiKey });

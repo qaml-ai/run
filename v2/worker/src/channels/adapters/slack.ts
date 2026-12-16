@@ -529,6 +529,7 @@ export const slackAdapter: ChannelAdapter = {
   },
 
   stream: {
+    appendOnly: true,
     async start(ctx, to, firstMarkdown) {
       const { channel, thread_ts } = where(to);
       // chat.startStream needs a thread to stream into.

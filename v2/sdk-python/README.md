@@ -38,10 +38,10 @@ print(run["status"], run["text"], run["usage"]["costUsd"])
 # Stream a run's events as they happen.
 stream = agent.stream("Write a haiku about durable agents.")
 for event in stream:
-    if event["type"] == "text_delta":
-        print(event["data"]["delta"], end="", flush=True)
-print()
-print(stream.result["status"])  # the settled RunRecord
+    # Replace a UI preview with stream.text on each text_delta or text_reset.
+    if event["type"] == "tool_call_start":
+        print("Using a tool…")
+print(stream.result["text"])  # the settled RunRecord
 
 # Default model is `azure/gpt-6-luna` (unless overridden). New accounts get $1 in free starter
 # credit covering only `azure/gpt-6-luna` on platform keys; other models need added balance or BYOK.
@@ -77,9 +77,9 @@ async def main() -> None:
         agent = await client.agents.upsert("support", model="azure/gpt-6-luna")
         stream = agent.stream("Hello")
         async for event in stream:
-            if event["type"] == "text_delta":
-                print(event["data"]["delta"], end="")
-        print((await stream.final_run())["status"])
+            if event["type"] == "tool_call_start":
+                print("Using a tool…")
+        print(stream.text)
 
 asyncio.run(main())
 ```

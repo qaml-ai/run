@@ -474,6 +474,53 @@ test("failRunsForCrashLoop schedules durable SLOT_RELEASE_JOB_FN alarm jobs that
   assert.deepEqual(remainingJobs, [], "slot-release jobs are cleared once TenantDO acknowledges release");
 });
 
+test("an early wake rearms the delayed job and only sweeps when periodic work is due", async t => {
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  const storage = createAgentStorage(db);
+  const agent = new AgentDO(storage.ctx, {} as Env) as unknown as Agent;
+  ensureSql(agent);
+  await storage.flushWaitUntil();
+  agent.readConfigOrNull = makeAgentConfig;
+  const sweep = t.mock.method(agent, "runPeriodicTasks", async () => {});
+  const early = Date.now() + 60_000;
+  const job = { id: "future", fn: "test", time: early };
+  await agent.alarmJobs.push(job);
+  await agent.alarmJobs.push({ ...job, time: early + 60_000 });
+  assert.equal(storage.getAlarmAt(), early);
+  await alarm(agent);
+  assert.equal(storage.getAlarmAt(), early + 60_000);
+  assert.equal(sweep.mock.callCount(), 0);
+  db.exec("INSERT INTO app_webhook_deliveries (id, message_json, next_attempt_at) VALUES ('due', '{}', 1)");
+  await alarm(agent);
+  assert.equal(sweep.mock.callCount(), 1);
+});
+
+test("a text frame between checkpoints cannot follow run_cancelled even with a stale tracker", t => {
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  const { ctx } = createAgentStorage(db);
+  db.exec("CREATE TABLE runs (id TEXT PRIMARY KEY, status TEXT, pi_progress_json TEXT, text TEXT, tool_calls_json TEXT)");
+  db.exec("INSERT INTO runs (id, status) VALUES ('run', 'running')");
+  const seen: string[] = [];
+  const engine = {
+    activeTracker: { runId: "run", accumulatedText: "", watchHandle: {}, lastEntryId: null },
+    host: { ctx, broadcastEphemeralEvent: (_: string, type: string) => seen.push(type) },
+  } as unknown as Parameters<typeof streamPartial>[0];
+  const frame = (text: string) => streamPartial(engine, 1, { timestamp: 1, content: [{ type: "text", text }] } as never);
+  frame("discarded");
+  streamPartial(engine, 1, null);
+  assert.deepEqual(seen.splice(0), ["text_delta", "text_reset"]);
+  assert.equal(db.prepare("SELECT text FROM runs").get()!.text, "");
+  frame("a");
+  frame("ab");
+  assert.equal(db.prepare("SELECT text FROM runs").get()!.text, "a", "second frame was between checkpoints");
+  db.exec("UPDATE runs SET status = 'cancelled'");
+  seen.push("run_cancelled");
+  frame("abc");
+  assert.deepEqual(seen, ["text_delta", "text_delta", "run_cancelled"]);
+});
+
 test("long model turns keep their slots and signal agent progress without subscribers", async t => {
   t.mock.timers.enable({ apis: ["Date", "setInterval"] });
   const events: string[] = [];

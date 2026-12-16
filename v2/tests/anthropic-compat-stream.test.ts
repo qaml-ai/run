@@ -13,7 +13,8 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { advanceTail, buildSessionEvents, encodeCallId, type HistoryMessage, type Json, type LoggedEvent, type PendingInput } from "../worker/src/compat/anthropic/mapping.ts";
-import { SessionEventCursor, type SessionEventSource, type StreamSessionState } from "../worker/src/compat/anthropic/stream.ts";
+import { MessageDeltas, SessionEventCursor, type SessionEventSource, type StreamSessionState } from "../worker/src/compat/anthropic/stream.ts";
+import { textUpdate } from "../worker/src/compat/message-preview.ts";
 import type { RunRecord } from "../worker/src/types.ts";
 
 const SESSION = "sesn_01STREAMTEST";
@@ -24,6 +25,33 @@ const AGENT: Json = {
   mcp_servers: [],
 };
 const RUN = "run_01697cc7fbb8edb3";
+
+describe("Managed Agents stream: preview resets", () => {
+  it("replaces held text before event_start, excluding earlier messages in the run", () => {
+    const preview = new MessageDeltas();
+    const deltas: string[] = [];
+    const emit = (s: string) => deltas.push(s);
+    preview.push(textUpdate({ type: "text_delta", data: { delta: "discard" } })!, emit);
+    preview.push(textUpdate({ type: "text_reset", data: { text: "priorre", generationTextStart: 5 } })!, emit);
+    preview.push(textUpdate({ type: "text_delta", data: { delta: "try" } })!, emit);
+    assert.deepEqual(deltas, []);
+    preview.start(emit);
+    assert.deepEqual(deltas, ["re", "try"]);
+  });
+
+  it("suppresses replay and leaves divergent replacements to the complete agent.message", () => {
+    const preview = new MessageDeltas();
+    const deltas: string[] = [];
+    const emit = (s: string) => deltas.push(s);
+    preview.start(emit);
+    preview.push({ text: "Hello", reset: false }, emit);
+    preview.push({ text: "Hel", reset: true }, emit);
+    preview.push({ text: "lo!", reset: false }, emit);
+    preview.push(textUpdate({ type: "text_reset", data: { text: "" } })!, emit);
+    preview.push({ text: "Goodbye.", reset: false }, emit);
+    assert.deepEqual(deltas, ["Hello", "!"]);
+  });
+});
 
 /** The agent's storage: history, the run, pending inputs. Each read sees it as of the moment the read is served. */
 class Agent {

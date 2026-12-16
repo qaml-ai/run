@@ -33,6 +33,7 @@ import { ensureSql, neverInitialized } from "./runtime.ts";
 export const MAX_SLOT_RENEW_TTL_MS = 30 * 60_000;
 
 export const SLOT_RELEASE_TOMBSTONE_MS = 15 * 60_000;
+const SLOT_SWEEP_PAGE = 500;
 
 export function pruneExpiredLeases(t: Tenant, now = Date.now()): void {
   t.ctx.storage.sql.exec(`DELETE FROM active_leases WHERE expires_at <= ?1`, now);
@@ -187,6 +188,7 @@ export async function releaseSlot(
     ? await loadTraceOutbox() : undefined;
   const now = Date.now();
   const sweep = now >= (t.nextSlotSweepAt ?? 0);
+  let resumeAfter: string | undefined;
   const reportProfile = reportOpts && !neverInitialized(t) ? readProfileOrNull(t) : null;
   let afterCommit: (() => void) | undefined;
   let reportAckSeq: number | undefined;
@@ -195,11 +197,14 @@ export async function releaseSlot(
     t.ctx.storage.sql.exec(`DELETE FROM active_leases WHERE run_id = ?1`, runId);
     t.ctx.storage.sql.exec(`DELETE FROM admission_queue WHERE run_id = ?1`, runId);
     t.ctx.storage.kv.put(`slot_released:${runId}`, now + SLOT_RELEASE_TOMBSTONE_MS);
-    // V2-L71. Admission always checks the stored expiry. Reclaim space once per
-    // tombstone lifetime and on the first release after eviction.
+    // V2-L71, V2-L75. Admission checks expiry itself. Scan one page per
+    // release until the end, even if an entire page still has live leases.
     if (sweep) {
-      for (const [k, v] of t.ctx.storage.kv.list<number>({ prefix: "slot_released:" })) {
+      const page = t.ctx.storage.kv.list<number>({ prefix: "slot_released:", startAfter: t.slotSweepAfter, limit: SLOT_SWEEP_PAGE });
+      let visited = 0;
+      for (const [k, v] of page) {
         if (v <= now) t.ctx.storage.kv.delete(k);
+        if (++visited === SLOT_SWEEP_PAGE) resumeAfter = k;
       }
     }
     if (writer && reportProfile && reportOpts) {
@@ -210,7 +215,10 @@ export async function releaseSlot(
       drainPlan = claimAndScheduleAdmissionDrainSync(t, now);
     }
   });
-  if (sweep) t.nextSlotSweepAt = now + SLOT_RELEASE_TOMBSTONE_MS;
+  if (sweep) {
+    t.slotSweepAfter = resumeAfter;
+    t.nextSlotSweepAt = resumeAfter ? 0 : now + SLOT_RELEASE_TOMBSTONE_MS;
+  }
   afterCommit?.();
   wakeStatelessWaiter(t, runId, { status: "cancelled" });
   if (drainPlan) {

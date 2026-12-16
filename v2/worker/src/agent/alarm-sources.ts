@@ -10,9 +10,9 @@ export interface AlarmSources {
   settlementDue: number | null;
   /** hasUnreconciledRuns. */
   unreconciledRuns: boolean;
-  /** The next enabled schedule (0 or null: none). */
+  /** The next enabled schedule (null: none). */
   scheduleDue: number | null;
-  /** The earliest VM session lease (0 or null: none). */
+  /** The earliest VM session lease (null: none). */
   vmLeaseDue: number | null;
 }
 

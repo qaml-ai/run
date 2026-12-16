@@ -35,9 +35,10 @@ console.log(run.status, run.text);
 // Stream the next run's events; `result` is its final RunRecord.
 const stream = agent.stream("And tomorrow?");
 for await (const event of stream) {
-  if (event.type === "text_delta") process.stdout.write(String((event.data as { delta: string }).delta));
+  // A UI can replace its preview with stream.text on each text_delta or text_reset.
+  if (event.type === "tool_call_start") console.error("Using a tool…");
 }
-console.log((await stream.result).status);
+console.log((await stream.result).text);
 
 console.log(await agent.history({ limit: 20 }));
 client.close();

@@ -352,6 +352,73 @@ describe("OpenAI Agents stream: subagents", () => {
   });
 });
 
+describe("OpenAI Agents stream: preview resets", () => {
+  async function streaming() {
+    const s = drivenSession();
+    const { reader, controller } = await s.open();
+    const events: Array<Record<string, any>> = [];
+    s.state = { runs: [run(RUN, 1_000, null, "running")], pending: [], activeRunId: RUN };
+    s.history = [{ seq: 1, runId: RUN, role: "user", content: { text: "Hi" }, createdAt: 1_000 }];
+    s.send({ type: "run_started" });
+    await readEvents(reader, events, (ev) => ev.type === "agent.session.turn.item.added" && ev.item.role === "user");
+    s.send({ type: "text_delta", data: { delta: "Hello" } });
+    await readEvents(reader, events, (ev) => ev.type === "agent.session.turn.output_text.delta");
+    const finish = async (answer?: string) => {
+      if (answer) s.history.push({ seq: 2, runId: RUN, role: "assistant", content: { text: answer }, createdAt: 2_000 });
+      const status = answer === "" ? "cancelled" : "completed";
+      s.state = { runs: [run(RUN, 1_000, 3_000, status)], pending: [], activeRunId: null };
+      s.send({ type: `run_${status}` });
+      await readEvents(reader, events, (ev) => ev.type === "[DONE]");
+      controller.abort();
+    };
+    return { s, events, reader, finish };
+  }
+
+  it("replays from a shorter checkpoint and resumes at the first unseen character", async () => {
+    const { s, events, finish } = await streaming();
+    s.send({ type: "text_reset", data: { text: "Hel" } });
+    s.send({ type: "text_delta", data: { delta: "l" } });
+    s.send({ type: "text_delta", data: { delta: "o there" } });
+    await finish("Hello there");
+    assertStreamedOnce(events, "Hello there");
+  });
+
+  it("on cancellation closes with only the current generation's corrected preview", async () => {
+    const { s, events, finish } = await streaming();
+    s.send({ type: "text_reset", data: { text: "prior stepHi", generationTextStart: 10 } });
+    s.send({ type: "text_delta", data: { delta: "!" } });
+    await finish("");
+    const done = events.find((e) => e.type === "agent.session.turn.item.done");
+    assert.equal(done?.item.status, "incomplete");
+    assert.equal(done?.item.content[0].text, "Hi!");
+  });
+
+  for (const answer of ["Goodbye", ""]) {
+    it(`replaces an already published preview with ${answer || "empty text on cancellation"}`, async () => {
+      const { s, events, finish } = await streaming();
+      s.send({ type: "text_reset", data: { text: "" } });
+      if (answer) s.send({ type: "text_delta", data: { delta: answer } });
+      await finish(answer);
+      const deltas = events.filter((e) => e.type === "agent.session.turn.output_text.delta");
+      assert.deepEqual(deltas.map((e) => e.delta), ["Hello"], "never append a different answer to the old preview");
+      const id = deltas[0]!.item_id;
+      assert.deepEqual(events.filter((e) => e.type.endsWith("output_text.done")).map((e) => [e.item_id, e.text]), [[id, answer]]);
+      assert.deepEqual(events.filter((e) => e.type.endsWith("item.done")).map((e) => [e.item.id, e.item.content[0].text]), [[id, answer]]);
+    });
+  }
+
+  it("does not reopen a committed message when the reset reaches the socket late", async () => {
+    const { s, reader, events, finish } = await streaming();
+    s.history.push({ seq: 2, runId: RUN, role: "assistant", content: { text: "Hello there" }, createdAt: 2_000 });
+    s.send({ type: "input_resolved" });
+    await readEvents(reader, events, (ev) => ev.type === "agent.session.turn.item.done");
+    s.send({ type: "text_reset", data: { text: "Hel" } });
+    s.send({ type: "text_delta", data: { delta: "lo there" } });
+    await finish();
+    assertStreamedOnce(events, "Hello there");
+  });
+});
+
 describe("OpenAI Agents stream: a delta behind the history", () => {
   it("streams the committed text once and does not open a second message for the late deltas", async () => {
     let state: StreamState = { runs: [], pending: [], activeRunId: null };

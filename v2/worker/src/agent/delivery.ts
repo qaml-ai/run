@@ -12,12 +12,16 @@ import { runNotifyEventId, runNotifyEventType, runNotifyPayload, taskNotifyMessa
 import { recordCriticalSignal } from "../critical-signal.ts";
 import { emitObsError } from "../observability/emit-error.ts";
 import { retry } from "../lib/reliable.ts";
-import { DEFAULT_OUTBOX_CLAIM_MS, drainSqlOutbox, outboxBackoffMs } from "../lib/sql-outbox.ts";
+import { drainSqlOutbox, outboxBackoffMs } from "../lib/sql-outbox.ts";
 import { materializeRunRecordOrNull } from "./runs.ts";
 import { workflowWakeIdempotencyKey, type WorkflowWakeTurnMessage } from "../lib/workflow-notify.ts";
 
 /** Non-required outbox deliveries (run-terminal webhooks, channel replies) are dropped after this many attempts (~25 min). */
 export const APP_WEBHOOK_MAX_ATTEMPTS = 12;
+
+// V2-L75. Allow the 10 s webhook deadline plus 5 s for alarm arming and
+// target lookup. Only the first attempt uses this shorter recovery window.
+const FIRST_WEBHOOK_CLAIM_MS = 15_000;
 
 /** How often a channel turn's streaming text is pushed to its ChannelDO. */
 const CHANNEL_PROGRESS_INTERVAL_MS = 900;
@@ -158,7 +162,7 @@ export function enqueueAppWebhook(t: Agent, tenantId: string, eventType: string,
     t.ctx.storage.sql,
     event.eventId,
     event,
-    event.createdAt + (claimedId ? DEFAULT_OUTBOX_CLAIM_MS : 0),
+    event.createdAt + (claimedId ? FIRST_WEBHOOK_CLAIM_MS : 0),
     required === "server_errors" ? 2 : required ? 1 : 0,
     true,
   );
@@ -484,7 +488,7 @@ export function queueChannelRunEvent(t: Agent, runId: string, type: string, data
 
 /** Streaming text and tool status for watched runs: coalesced in memory, pushed at most about once a second. */
 export function noteChannelProgress(t: Agent, runId: string, type: string, data: Record<string, unknown>): void {
-  if (type !== "text_delta" && type !== "tool_call_start") return;
+  if (type !== "text_delta" && type !== "text_reset" && type !== "tool_call_start") return;
   if (!t.mayHaveChannelWatches) return;
   let state = t.channelProgress.get(runId);
   if (!state) {
@@ -493,6 +497,7 @@ export function noteChannelProgress(t: Agent, runId: string, type: string, data:
     t.channelProgress.set(runId, state);
   }
   if (type === "text_delta" && typeof data.delta === "string") state.text += data.delta;
+  if (type === "text_reset" && typeof data.text === "string") state.text = data.text;
   if (type === "tool_call_start" && typeof data.name === "string") state.status = `is using ${data.name}…`;
   if (state.timer) return;
   const wait = Math.max(0, state.lastPush + CHANNEL_PROGRESS_INTERVAL_MS - Date.now());
