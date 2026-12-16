@@ -2003,13 +2003,24 @@ export function createTenantMcpServer(
       intervalSeconds: z.number().int().min(1).optional(),
       everySeconds: z.number().int().min(1).optional().describe("Alias for intervalSeconds"),
       runAt: z.union([z.string(), z.number()]).optional().describe("One-shot ISO-8601 timestamp or Unix ms"),
+      at: z.string().min(1).optional().describe("Legacy one-shot ISO-8601 timestamp with explicit timezone offset"),
       timeZone: z.string().optional().describe("IANA timezone for cron, e.g. America/Chicago (default UTC)"),
       timezone: z.string().optional().describe("Alias for timeZone"),
       enabled: z.boolean().optional().describe("Whether the schedule is enabled (default true)"),
     }, { ...addAnn, openWorldHint: true },
-    async ({ id, name, prompt, text, cron, cronExpr, intervalSeconds, everySeconds, runAt, timeZone, timezone, enabled }, { entry, stub }) => {
+    async ({ id, name, prompt, text, cron, cronExpr, intervalSeconds, everySeconds, runAt, at, timeZone, timezone, enabled }, { entry, stub }) => {
       const effectivePrompt = (prompt ?? text)?.trim();
       if (!effectivePrompt) throw new ApiError(400, "invalid_request", "`prompt` (or `text`) is required");
+      if (at !== undefined) {
+        if ([runAt, cron, cronExpr, intervalSeconds, everySeconds].some((value) => value !== undefined)) {
+          throw new ApiError(400, "invalid_request", "`at` is one-time only and cannot be combined with other schedule timing");
+        }
+        const ms = Date.parse(at);
+        if (!/T[^T]+(?:Z|[+-]\d{2}:\d{2})$/i.test(at) || !Number.isFinite(ms) || ms <= Date.now()) {
+          throw new ApiError(400, "invalid_request", "`at` must be a future ISO timestamp with an explicit timezone offset");
+        }
+        runAt = ms;
+      }
       return {
         agentId: entry.id,
         agentKey: entry.key,
