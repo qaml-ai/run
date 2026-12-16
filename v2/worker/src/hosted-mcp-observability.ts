@@ -22,7 +22,7 @@ Both accept agent, status (comma-separated), model, errorCode, errorLayer, error
 A goal alone filters query_runs to hits and gives conversion rates in summarize_runs. Set goalHit to filter either.
 query_issues groups Iceberg errors by issueKey, layer, category and tool (default 7d). A completed run can contain recovered errors.
 Issue filters include layer, category, tool, model, agentId, actor, userId, recovered, since, until, limit and offset.
-Times are ISO dates or epoch milliseconds.
+Times accept ISO dates, epoch milliseconds or lookbacks like -15m, 24h and -7d.
 Use goals_read and events_list to inspect goals and customer events. Tenant keys can also use users_read, users_write, goals_write and events_record.
 Goal matcher kinds are run_status, tool_call, rubric_outcome and customer_event.
 query_sql({sql: "SELECT tool_name, COUNT(*) AS failures FROM calls WHERE call_kind = 'tool' AND ok = FALSE GROUP BY 1 ORDER BY failures DESC"})
@@ -160,17 +160,21 @@ async function boundedPage(load: (limit?: number) => Promise<{ count: number }>)
   return result;
 }
 
-export function registerObservabilityTools({ env, auth, publicOrigin, register }: {
-  env: Env; auth: AuthContext; publicOrigin?: string; register: RegisterFn;
-}) {
-  const id = auth.tenantId;
-  const oauth = auth.kind === "oauth";
+export function registerRunQueries(env: Env, id: string, register: RegisterFn, publicOrigin?: string, oauth = false) {
   register("query_runs", "Query runs", observabilityDescriptions.query_runs, observabilityToolSchemas.query_runs, read,
     async args => boundRunsReply(await queryRuns(env, id, args, { publicOrigin })), options);
   register("summarize_runs", "Summarize runs", observabilityDescriptions.summarize_runs, observabilityToolSchemas.summarize_runs, read,
     async args => boundRunsReply(await summarizeRuns(env, id, args, { publicOrigin })), options);
   register("query_issues", "Query issues", observabilityDescriptions.query_issues, observabilityToolSchemas.query_issues, read,
     async args => boundIssuesReply(await queryIssues(env, id, args, { publicOrigin, oauth })), options);
+}
+
+export function registerObservabilityTools({ env, auth, publicOrigin, register }: {
+  env: Env; auth: AuthContext; publicOrigin?: string; register: RegisterFn;
+}) {
+  const id = auth.tenantId;
+  const oauth = auth.kind === "oauth";
+  registerRunQueries(env, id, register, publicOrigin, oauth);
   register("query_sql", "Query SQL", observabilityDescriptions.query_sql, observabilityToolSchemas.query_sql, read,
     async args => executeAnalyticsSql(env, id, args, { publicOrigin, oauth, maxBytes: SQL_MCP_MAX_BYTES }), options);
 

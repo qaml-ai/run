@@ -521,6 +521,10 @@ It is the first 16 lowercase hex digits of SHA-256 over canonical agent configur
 repository location, sealed credentials and secret values are excluded. Header and verification environment
 variable names still count. A model or instructions edit changes the hash. Older runs can lack it.
 
+Run, issue, admission event, customer event and user query bounds also accept whole minutes, hours
+or days before the request. Both `24h` and `-24h` mean one day ago. For example, use
+`?since=-7d&until=-15m` to exclude the latest 15 minutes. Use absolute bounds for a fixed window across pages.
+
 #### GET /v2/runs
 
 Returns `{ runs, nextCursor, count, truncated, scope }`, newest first by `startedAt`, then `runId`, both descending. Pass the opaque
@@ -1060,6 +1064,11 @@ with `model_error` and is never executed. Stateless runs fail on the first empty
     Web Search needs the `AI` binding, or `WEB_SEARCH_DEFAULT_PROVIDER` is not a provider). Cloudflare Web Search
     runs through the account's `default` AI Gateway unless `CF_AI_GATEWAY_ID` names another. The `cloudflare-*`
     providers are billed to the platform for every agent, key-scoped ones included (they have no tenant key).
+  - Add `telemetry` to `builtins` to let a trusted agent read metadata across its entire account.
+    It enables `query_runs`, `summarize_runs`, `query_issues`, `query_admission_events` and
+    `summarize_admission_events` directly and in codemode. For example,
+    `await tools.query_issues({ layer: "tool", since: "-24h" })` includes recovered tool errors.
+    This suite excludes SQL and sample error text. Narrow it with `builtinTools`.
   - `builtinTools: string[] | null` (up to 256) narrows the tools the `builtins` suites add. Workflows use the exact
     list. Models and codemode use the same list with the `edit` mapping below. Custom, MCP and
     skill tools are not affected. `null` clears it. It selects tools; it is not a sandbox (`bash` can still write).
@@ -2009,7 +2018,7 @@ Both reads require `agent:read` and use the authenticated tenant. Unknown or inv
   Groups have a `key` and the same metrics as totals. Groups sort by descending event count. Totals cover
   the full filtered window even when `truncated` is true.
 - Both accept `kind` (one or comma-separated), `agent` (ID or key), `actor` (exact), `origin`, inclusive `since` and `until`
-  (ISO 8601 or Unix milliseconds), and `limit` (1–200, default 50).
+  (ISO 8601, Unix milliseconds or lookbacks like `-24h`), and `limit` (1–200, default 50).
 - Each event has `id`, `tenantId`, `at` (Unix milliseconds), `kind` and `origin`. Optional fields are
   `agentId`, `runId`, `errorCode`, `limitValue`, `observedValue`, `waitMs`, `detail`, `entryKind` (agent or stateless),
   `queuePosition` and `retryAfterMs`. Queue details distinguish `concurrency` and `rate_limit`. Origins are

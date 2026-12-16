@@ -79,7 +79,7 @@ export const sharedAgentConfigFields = {
   thinkingLevel: z.enum(THINKING_LEVELS).optional(),
   instructions: z.string().optional(),
   language: z.string().nullable().optional().describe("BCP 47 tag or null"),
-  builtins: z.array(z.string()).optional(),
+  builtins: z.array(z.string()).optional().describe("Include telemetry for account-wide read-only runs, issues and admission events."),
   builtinTools: z.array(z.string()).nullable().optional().describe("Allowlist incl. camelrun.decide and camelrun.extract. Null clears."),
   skills: z.array(z.string()).optional(),
   tools: z.array(z.unknown()).optional(),

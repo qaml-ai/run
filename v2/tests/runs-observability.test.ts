@@ -6,11 +6,13 @@ import { after, before, describe, it, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { unstable_startWorker } from "wrangler";
 import type { z } from "zod";
+import { admissionParams } from "../worker/src/admission-events.ts";
+import { parseIssuesQuery } from "../worker/src/observability/issues.ts";
 import { CamelRun } from "../sdk/src/index.ts";
 import { canonicalJson, computeConfigHash } from "../worker/src/lib/config-hash.ts";
 import { boundRunsReply, observabilityDescriptions, observabilityToolSchemas, usersGoalsToolSchemas, usersGoalsDescriptions } from "../worker/src/hosted-mcp-observability.ts";
 import {
-  decodeRunsCursor, encodeRunsCursor, parseRunsList, parseRunsSummary, SUMMARY_MAX_ROWS,
+  decodeRunsCursor, encodeRunsCursor, parseRunsList, parseRunsSummary, parseUsersList, parseEventsList, SUMMARY_MAX_ROWS,
   type QueryRunsInput, type SummarizeRunsInput, type RunIndexItem,
 } from "../worker/src/runs-observability.ts";
 import { indexRunReport, listRuns, percentiles, summarize } from "../worker/src/tenant/runs-index.ts";
@@ -45,6 +47,31 @@ test("codemode parameter names and descriptions match hosted MCP", () => {
     assert.ok(docs.includes(descriptions[name]));
     assert.deepEqual(docs.match(/Filters: (.+)\./)?.[1]?.split(", ").sort(),
       Object.keys(schemas[name].shape).sort());
+  }
+});
+
+test("query lookbacks use one clock for both bounds and reject malformed durations", () => {
+  const now = Date.UTC(2026, 11, 16);
+  for (const since of ["24h", "-24h"]) {
+    const q = parseRunsSummary({ since, until: "-15m", userFirstSeenSince: "-7d" }, now);
+    assert.equal(q.since, now - 86400000);
+    assert.equal(q.until, now - 900000);
+    assert.equal(q.userFirstSeenSince, now - 7 * 86400000);
+  }
+  assert.equal(parseIssuesQuery({ since: "-7d", layer: "tool" }, now).since, now - 7 * 86400000);
+  const events = parseEventsList({ since: "-24h", until: "-15m" });
+  assert.equal(events.until! - events.since!, 86400000 - 900000);
+  const users = parseUsersList({ firstSeenSince: "7d", firstSeenUntil: "24h" });
+  assert.equal(users.firstSeenUntil! - users.firstSeenSince!, 6 * 86400000);
+  assert.throws(() => admissionParams({ since: "1969-12-31" }, false));
+  for (const summary of [true, false]) {
+    const q = admissionParams({ since: "-15m" }, summary);
+    assert.equal(q.until - q.since, 900000);
+  }
+  for (const since of ["+24h", "--1d", "0.5h", "1w", "99999999999999d", "2026-02-30"]) {
+    assert.throws(() => parseRunsList({ since }));
+    assert.throws(() => parseIssuesQuery({ since }));
+    assert.throws(() => admissionParams({ since }, false));
   }
 });
 
@@ -341,5 +368,47 @@ describe("Tenant run observability", () => {
     assert.ok(byOldId.runs.every((r: RunIndexItem) => r.consoleUrl === null));
     const byAgentSummary = await read(list + "/summary?groupBy=agent");
     assert.equal(byAgentSummary.groups.length, 2);
+  });
+
+  it("opts into tenant telemetry and narrows codemode access with builtinTools", async () => {
+    const path = "/v2/agents/monitor";
+    const source = "/v2/agents/monitored";
+    for (const auth of [key, otherKey]) {
+      assert.equal((await api("PUT", source, { model: "mock/default" }, auth)).status, 201);
+      const run = await api("POST", source + "/runs", { wait: true, prompt: "hello" }, auth);
+      assert.equal(run.json.status, "completed");
+    }
+    const [own] = await eventually("/v2/runs?agent=monitored&since=-24h", rows => rows.length === 1);
+    const page = await call("query_runs", { agent: "monitored", since: "24h" });
+    assert.equal(page.json.runs[0].runId, own!.runId);
+    async function script(code: string) {
+      const prompt = `[CALL:codemode ${JSON.stringify({ code })}]`;
+      const run = await api("POST", path + "/runs", { wait: true, prompt });
+      assert.equal(run.json.status, "completed");
+      const history = await read(path + "/history?limit=50");
+      const tool = history.messages.findLast((m: { role: string }) => ["tool", "toolResult"].includes(m.role));
+      assert.ok(tool && !tool.content.isError, tool?.content.text);
+      return String(tool.content.text);
+    }
+    await api("PUT", path, { model: "mock/default", builtins: ["codemode"] });
+    assert.match(await script('return "query_runs" in tools'), /false/);
+    await api("PUT", path, { builtins: ["telemetry"] });
+    const result = await script(`
+      const page = await tools.query_runs({ agent: "monitored", since: "-24h" });
+      const events = await tools.query_admission_events({ since: "-15m" });
+      return [page.runs.map(r => r.runId).join(","), events.count, typeof tools.query_issues, "query_sql" in tools].join("|");
+    `);
+    assert.ok(result.includes(own!.runId + "|"));
+    assert.match(result, /\d+\|function\|false/);
+    assert.equal(result.includes(","), false);
+    const direct = await api("POST", path + "/runs", {
+      wait: true, prompt: '[CALL:query_runs({"agent":"monitored","since":"-7d"})]',
+    });
+    assert.equal(direct.json.status, "completed");
+    const history = await read(path + "/history?limit=50");
+    const last = history.messages.findLast((m: { role: string }) => ["tool", "toolResult"].includes(m.role));
+    assert.ok(last.content.text.includes(own!.runId));
+    await api("PUT", path, { builtinTools: ["query_issues"] });
+    assert.match(await script('return ("query_runs" in tools) + "/" + typeof tools.query_issues'), /false\/function/);
   });
 });

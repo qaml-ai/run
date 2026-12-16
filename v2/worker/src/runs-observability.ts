@@ -1,3 +1,4 @@
+import { queryTimestamp } from "./lib/query-time.ts";
 import { GOAL_SLUG_RE, type GoalSource, type RunGoalHit } from "./lib/goal-matcher.ts";
 import type { UsersListQuery } from "./tenant/users.ts";
 import type { EventsListQuery } from "./tenant/goals.ts";
@@ -138,15 +139,6 @@ function positive(value: string | number | boolean, max: number, field: string):
   return +value;
 }
 
-function timestamp(value: unknown, field: string): number {
-  const s = String(value);
-  if (/^\d+$/.test(s) && +s <= 8.64e15) return +s;
-  const date = /^\d{4}-\d\d-\d\d/.exec(s)?.[0];
-  if (date && Number.isFinite(Date.parse(date)) && /^\d{4}-\d\d-\d\d(?:T\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:\d\d))?$/.test(s)
-      && Number.isFinite(Date.parse(s)) && new Date(date).toISOString().startsWith(date)) return Date.parse(s);
-  return invalid(field);
-}
-
 const statuses = new Set<RunStatus>(["queued", "running", "input_required", "completed", "failed", "cancelled"]);
 function validate(raw: Raw, keys: string) {
   const allowed = keys.split(" ");
@@ -173,24 +165,24 @@ function field(value: unknown, key: string, max = 200) {
   return value.trim();
 }
 
-function range(raw: Raw, start = "since", end = "until") {
-  const since = raw[start] === undefined ? undefined : timestamp(raw[start], start);
-  const until = raw[end] === undefined ? undefined : timestamp(raw[end], end);
+function range(raw: Raw, start = "since", end = "until", now = Date.now()) {
+  const since = raw[start] === undefined ? undefined : queryTimestamp(raw[start], now) ?? invalid(start);
+  const until = raw[end] === undefined ? undefined : queryTimestamp(raw[end], now) ?? invalid(end);
   if (since !== undefined && until !== undefined && since > until) invalid(start);
   return { since, until };
 }
 
-function filters(raw: Raw, extra: string): ParsedFilters {
+function filters(raw: Raw, extra: string, now = Date.now()): ParsedFilters {
   validate(raw, "agent status model errorCode errorLayer errorCategory tool configHash definitionSlug since until limit actor user userId goal goalHit userFirstSeenSince userFirstSeenUntil " + extra);
   if (raw.user !== undefined && raw.userId !== undefined) invalid("user");
-  const first = range(raw, "userFirstSeenSince", "userFirstSeenUntil");
+  const first = range(raw, "userFirstSeenSince", "userFirstSeenUntil", now);
   const status = raw.status === undefined ? undefined : String(raw.status).split(",") as RunStatus[];
   if (status?.some(s => !statuses.has(s))) invalid("status");
   const { agent, model, errorCode, errorLayer, errorCategory, tool, configHash, definitionSlug } = raw as Filters;
   if (errorLayer !== undefined && !["api", "admission", "model", "tool", "harness", "delivery"].includes(errorLayer)) {
     invalid("errorLayer");
   }
-  return { agent, model, errorCode, errorLayer, errorCategory, tool, configHash, definitionSlug, status, ...range(raw), ...goalFilters(raw),
+  return { agent, model, errorCode, errorLayer, errorCategory, tool, configHash, definitionSlug, status, ...range(raw, "since", "until", now), ...goalFilters(raw),
     actor: field(raw.actor, "actor"), userId: field(raw.userId ?? raw.user, "userId"),
     userFirstSeenSince: first.since, userFirstSeenUntil: first.until,
     limit: positive(raw.limit ?? 50, 200, "limit") };
@@ -201,7 +193,7 @@ export function parseRunsList(raw: Raw): RunsListQuery {
 }
 
 export function parseRunsSummary(raw: Raw, now = Date.now()): RunsSummaryQuery {
-  const q = filters(raw, "days groupBy");
+  const q = filters(raw, "days groupBy", now);
   const groupBy = (raw.groupBy ?? "model") as RunsSummaryGroupBy;
   if (!groupings.includes(groupBy)) invalid("groupBy");
   if (raw.days !== undefined && (q.since !== undefined || q.until !== undefined)) invalid("days");

@@ -1659,7 +1659,7 @@ export function createTenantMcpServer(
       name: z.string().optional().describe("Legacy name. Identity uses key"),
       systemPrompt: z.string().optional().describe("Instructions for an agent without a definition"),
       systemPromptAppend: z.string().optional().describe("Extra instructions for an agent without a definition"),
-      builtins: z.array(z.string()).optional().describe("Built-in tools for an agent without a definition"),
+      builtins: z.array(z.string()).optional().describe("Built-in tools for an agent without a definition. telemetry grants read-only account-wide runs, issues and admission events."),
       builtinTools: agentUpsertFields.builtinTools,
       browser: agentUpsertFields.browser,
       webProviders: agentUpsertFields.webProviders,
@@ -1855,7 +1855,7 @@ export function createTenantMcpServer(
   });
   registerMediaTools({ env, ctx, auth, publicOrigin, register: register as never });
 
-  registerAdmissionTools({ env, auth, publicOrigin, register: register as never });
+  registerAdmissionTools(env, auth.tenantId, register as never, publicOrigin);
 
   // ---- Evals and A/B tests (hosted-mcp-evals.ts) ----
   registerObservabilityTools({ env, auth, publicOrigin, register: register as never });

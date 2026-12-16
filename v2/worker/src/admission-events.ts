@@ -1,3 +1,4 @@
+import { queryTimestamp } from "./lib/query-time.ts";
 import { apiError } from "./lib/reliable.ts";
 import { normalizeHostedOrigin } from "../../shared/public-hosts.ts";
 import { callTenantRpcOrPending, getTenantStub } from "./tenant-rpc.ts";
@@ -75,16 +76,6 @@ export function decodeAdmissionCursor(value: string): { at: number; id: number }
   return invalid("cursor");
 }
 
-function timestamp(value: string | number | undefined, fallback: number) {
-  if (value === undefined) return fallback;
-  const s = String(value);
-  const ms = /^\d+$/.test(s) ? Number(s) : /^\d{4}-\d\d-\d\d(?:T\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:\d\d))?$/.test(s)
-    ? Date.parse(s) : NaN;
-  if (!Number.isSafeInteger(ms) || ms < 0 || ms > 8640000000000000) invalid("timestamp");
-  if (s.includes("-") && new Date(s.slice(0, 10)).toISOString().slice(0, 10) !== s.slice(0, 10)) invalid("timestamp");
-  return ms;
-}
-
 export function admissionParams(raw: Record<string, string | number | undefined>, summary: boolean) {
   const allowed = ["agent", "actor", "kind", "origin", "limit", "since", "until", ...(summary ? ["days", "groupBy"] : ["cursor", "errorCode"])];
   for (const [k, v] of Object.entries(raw)) {
@@ -103,8 +94,12 @@ export function admissionParams(raw: Record<string, string | number | undefined>
   const groupBy = q.groupBy ?? "kind";
   if (!["kind", "agent", "day"].includes(groupBy)) invalid("groupBy");
   const days = integer("days", 30, 90);
-  const until = timestamp(q.until, Date.now());
+  const now = Date.now();
+  const timestamp = (value: string | number | undefined, fallback: number) => value === undefined
+    ? fallback : queryTimestamp(value, now) ?? invalid("timestamp");
+  const until = timestamp(q.until, now);
   const since = timestamp(q.since, summary ? Math.max(0, until - days * 86400000) : 0);
+  if (since < 0 || until < 0) invalid("timestamp");
   if (since > until) invalid("since");
   return { since, until, groupBy, kinds: [...new Set(kinds)], limit: integer("limit", 50, 200),
     origin: q.origin, agent: q.agent, actor: q.actor?.trim(), errorCode: q.errorCode, cursor: q.cursor ? decodeAdmissionCursor(q.cursor) : undefined };

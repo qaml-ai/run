@@ -158,7 +158,7 @@ export interface BillingInfo {
 export interface AddCreditsInput { amountUsd: number; refId?: string; note?: string; adminKey: string; }
 
 export type BuiltinCategory =
-  | "files" | "images" | "browser" | "bash" | "codemode" | "delegate" | "swarm" | "workflows" | "web_search" | "web_fetch" | "web_extract" | "web_screenshot" | "human" | "skills" | "tool_search"
+  | "files" | "images" | "browser" | "bash" | "codemode" | "delegate" | "swarm" | "workflows" | "web_search" | "web_fetch" | "web_extract" | "web_screenshot" | "human" | "skills" | "tool_search" | "telemetry"
   | (string & {});
 
 export interface McpServerConfig {

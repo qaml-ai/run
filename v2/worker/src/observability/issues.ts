@@ -1,3 +1,4 @@
+import { queryTimestamp } from "../lib/query-time.ts";
 import { runPath } from "../../../shared/run-link.ts";
 import { normalizeHostedOrigin, type PublicHostsEnv } from "../../../shared/public-hosts.ts";
 import { apiError } from "../lib/error-codes.ts";
@@ -72,15 +73,6 @@ function invalid(field: string): never {
   throw apiError("invalid_request", `Invalid issues query parameter: ${field}`);
 }
 
-function timestamp(value: string | number, field: string): number {
-  const s = String(value);
-  if (/^\d+$/.test(s) && +s <= 8.64e15) return +s;
-  const date = /^\d{4}-\d\d-\d\d/.exec(s)?.[0];
-  if (date && /^\d{4}-\d\d-\d\d(?:T\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:\d\d))?$/.test(s)
-      && Number.isFinite(Date.parse(s)) && new Date(date).toISOString().startsWith(date)) return Date.parse(s);
-  return invalid(field);
-}
-
 function integer(value: string | number, field: string, min: number, max: number): number {
   if (!/^\d+$/.test(String(value)) || +value < min || +value > max) invalid(field);
   return +value;
@@ -103,8 +95,8 @@ export function parseIssuesQuery(raw: Raw, now = Date.now()): ParsedIssuesQuery 
   }
   const recovered = raw.recovered === undefined ? "all" : raw.recovered;
   if (recovered !== "true" && recovered !== "false" && recovered !== "all") invalid("recovered");
-  const since = raw.since === undefined ? now - ISSUES_DEFAULT_WINDOW_DAYS * 86_400_000 : timestamp(raw.since, "since");
-  const until = raw.until === undefined ? now : timestamp(raw.until, "until");
+  const since = raw.since === undefined ? now - ISSUES_DEFAULT_WINDOW_DAYS * 86_400_000 : queryTimestamp(raw.since, now) ?? invalid("since");
+  const until = raw.until === undefined ? now : queryTimestamp(raw.until, now) ?? invalid("until");
   if (since >= until) invalid("since");
   return {
     ...filters, recovered, since, until,

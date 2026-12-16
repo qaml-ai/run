@@ -343,6 +343,7 @@ export type BuiltinSuite =
   | "delegate"
   | "swarm"
   | "workflows"
+  | "telemetry"
   | "web_search"
   | "web_fetch"
   | "web_extract"

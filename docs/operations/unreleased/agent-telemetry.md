@@ -1,0 +1,1 @@
+Enable `telemetry` in an agent’s builtins or under More tools in the console to read runs, issues and admission events across its account. Query time filters now accept lookbacks like `-15m`, `24h` and `-7d`.
