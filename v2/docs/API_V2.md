@@ -1435,6 +1435,10 @@ with `model_error` and is never executed. Stateless runs fail on the first empty
 - `POST /v2/agents/:idOrKey/runs/:runId/cancel`: cancels a queued (including admission-queued) or active run and returns its updated `RunRecord` (`409 run_changed` if already `completed` or `failed`)
 - `POST /v2/agents/:idOrKey/abort`: `{ keepQueued?: boolean }` (also removes cancelled queued runs from the tenant admission queue)
 - `GET /v2/agents/:idOrKey/events?after=0&runId=` (SSE when `Accept: text/event-stream`, JSON page otherwise)
+  Live text is a preview. Append `text_delta.data.delta` for the run. On `text_reset`, replace the run's
+  preview with `data.text` before appending more deltas. This lets a restarted agent resume from its
+  latest durable prefix even if a retried model generates different text. A live reconnect with
+  `Last-Event-ID` replays the buffered frames after that sequence. The completed run has the final answer.
 - `GET /v2/agents/:idOrKey/ws` (**Hibernatable WebSocket**; accepts `Authorization: Bearer ...` header OR `?token=<bearer>` query parameter for browser/standard `WebSocket` clients):
   - Streams live agent events (`{"type":"event","seq":...,"runId":...,"event":...}`).
   - Internal only: the Claude Managed Agents stream opens the agent's socket inside the Worker with

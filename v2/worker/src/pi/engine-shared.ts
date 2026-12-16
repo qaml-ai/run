@@ -161,6 +161,7 @@ export interface PiAgentHost {
 
 export type RunProgressEvent =
   | { type: "text_delta"; data: { delta: string } }
+  | { type: "text_reset"; data: { text: string } }
   | { type: "tool_call_start" | "tool_call_end"; data: Record<string, unknown> };
 
 export interface ActiveRunTracker {
@@ -207,6 +208,7 @@ export interface ActiveRunTracker {
   generationTextStart: number;
   attemptTextStart: number;
   partialTextLen: number;
+  nextTextCheckpointAt?: number;
   /** Thinking blocks already announced with `thinking_start` (`<task>:<attempt>:<index>`); in memory only. */
   thinkingSignaled?: Set<string>;
   lastRepoCommit: string | null;

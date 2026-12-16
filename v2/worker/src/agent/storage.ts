@@ -241,7 +241,7 @@ export function ensureSql(t: Agent): void {
       );
       CREATE TABLE IF NOT EXISTS runs (
         id TEXT PRIMARY KEY,
-        idempotency_key TEXT UNIQUE,
+        idempotency_key TEXT,
         status TEXT NOT NULL,
         while_running TEXT NOT NULL DEFAULT 'queue',
         prompt TEXT NOT NULL,
@@ -506,6 +506,13 @@ function ensureColumns(sql: SqlStorage, table: string, specs: ReadonlyArray<read
         WHERE status IN ('queued', 'running', 'input_required')`);
   }
   ensureRunSettlementColumn(t.ctx.storage.sql);
+  // V2-L73. Keep the legacy UNIQUE constraint where present. On new agents
+  // requests without an idempotency key need no index entry.
+  if (!t.ctx.storage.sql.exec(`SELECT 1 FROM pragma_index_list('runs') i JOIN pragma_index_info(i.name) c
+      WHERE i.origin = 'u' AND c.name = 'idempotency_key'`).toArray().length) {
+    t.ctx.storage.sql.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_runs_idempotency ON runs(idempotency_key)
+      WHERE idempotency_key IS NOT NULL`);
+  }
   // V2-L71. The alarm probes for missing settlements several times per turn. A normal
   // completion stamps the run in the terminal UPDATE, so never enters this index.
   t.ctx.storage.sql.exec(`CREATE INDEX IF NOT EXISTS idx_runs_unsettled ON runs(settlement_enqueued_at, status)

@@ -987,7 +987,7 @@ export async function settleUsage(t: Tenant, input: {
       }
       if (input.agentId) {
         t.ctx.storage.sql.exec(
-          `UPDATE agents_index SET updated_at = MAX(updated_at, ?1) WHERE id = ?2`,
+          `UPDATE agents_index SET updated_at = ?1 WHERE id = ?2 AND updated_at < ?1`,
           now,
           input.agentId,
         );

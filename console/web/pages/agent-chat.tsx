@@ -689,6 +689,9 @@ export function ConsoleAgentChat({
         case "run_queued":
           setQueuedCount(c => c + 1);
           break;
+        case "text_reset":
+          if (typeof data.text === "string") setStreamingText(data.text);
+          break;
         case "text_delta":
           if (typeof data.delta === "string") {
             setIsRunning(true);

@@ -254,6 +254,63 @@ function makeTenant(opts: { env?: Partial<Env>; withProfile?: boolean } = {}) {
 }
 
 describe("Durable App webhooks (AgentDO outbox)", () => {
+  it("reserves fresh deliveries on insert and only sends committed events after arming", async () => {
+    const armed = Promise.withResolvers<void>();
+    let lookups = 0;
+    const tenant = { listEnabledWebhookTargets: async () => {
+      if (++lookups === 1) throw new Error("transient target lookup failure");
+      return [];
+    } };
+    const { agent, sql, storage, flushWaitUntil } = makeAgent({
+      env: { TENANT_DO: { idFromName: (n: string) => n, get: () => tenant } as unknown as Env["TENANT_DO"] },
+      onScheduleAlarm: () => armed.promise,
+    });
+    const enqueue = () => delivery.enqueueAppWebhook(agent, TENANT_ID, "run.completed", {}, false);
+    const row = () => sql.exec<{ attempts: number; next_attempt_at: number }>(
+      "SELECT attempts, next_attempt_at FROM app_webhook_deliveries",
+    ).one();
+    assert.throws(() => storage.transactionSync(() => { enqueue(); throw new Error("rollback"); }), /rollback/);
+    const now = Date.now();
+    storage.transactionSync(enqueue);
+    const claim = row();
+    assert.equal(claim.attempts, 0);
+    assert.ok(claim.next_attempt_at >= now + 60_000);
+    assert.equal(await delivery.deliverDueAppWebhooks(agent, claim.next_attempt_at - 1, () => false), 0);
+    assert.equal(lookups, 0);
+    armed.resolve();
+    await flushWaitUntil();
+    assert.equal(lookups, 1);
+    const retry = row();
+    assert.equal(retry.attempts, 1);
+    assert.ok(retry.next_attempt_at >= now + 1_000 && retry.next_attempt_at < claim.next_attempt_at);
+    assert.equal(await delivery.deliverDueAppWebhooks(agent, retry.next_attempt_at, () => false), 1);
+    assert.equal(lookups, 2);
+    assert.equal(sql.exec("SELECT id FROM app_webhook_deliveries").toArray().length, 0);
+  });
+
+  it("lets the alarm reclaim expired first deliveries and ignores stale acknowledgements", async () => {
+    const started = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    let lookups = 0;
+    const tenant = { listEnabledWebhookTargets: async () => {
+      if (++lookups === 2) throw new Error("retry failed");
+      started.resolve();
+      await finish.promise;
+      return [];
+    } };
+    const { agent, sql, flushWaitUntil } = makeAgent({
+      env: { TENANT_DO: { idFromName: (n: string) => n, get: () => tenant } as unknown as Env["TENANT_DO"] },
+    });
+    delivery.enqueueAppWebhook(agent, TENANT_ID, "run.completed", {}, false);
+    await started.promise;
+    const due = sql.exec<{ next_attempt_at: number }>("SELECT next_attempt_at FROM app_webhook_deliveries").one().next_attempt_at;
+    assert.equal(await delivery.deliverDueAppWebhooks(agent, due, () => false), 1);
+    finish.resolve();
+    await flushWaitUntil();
+    assert.equal(lookups, 2);
+    assert.equal(sql.exec("SELECT attempts FROM app_webhook_deliveries").one().attempts, 1);
+  });
+
   it("(a) inserts app_webhook_deliveries synchronously even if listEnabledWebhookTargets hangs or throws, and arms alarm before drain", async () => {
     const order: string[] = [];
     let releaseLookup!: () => void;

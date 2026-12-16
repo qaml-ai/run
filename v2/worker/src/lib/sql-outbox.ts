@@ -18,6 +18,8 @@ export interface SqlOutboxOptions<Row extends { attempts: number }> {
   now: number;
   stopping: () => boolean;
   claimMs?: number;
+  /** The insert already reserved the first attempt. Count it on retry, so eviction before delivery costs no attempt. */
+  claimedOnInsert?: boolean;
   deliver: (row: Row, attempt: number) => Promise<void>;
   /**
    * Decide what to do when `deliver` throws: return `"drop"` to delete the row, or a future `nextAttemptAt`
@@ -27,11 +29,15 @@ export interface SqlOutboxOptions<Row extends { attempts: number }> {
 }
 
 export async function drainSqlOutbox<Row extends { attempts: number }>(opts: SqlOutboxOptions<Row>): Promise<void> {
-  const { sql, table, keyWhere, keyParams, rows, now, stopping, deliver } = opts;
+  const { sql, table, keyParams, rows, now, stopping, deliver } = opts;
   if (rows.length === 0) return;
-  const claimUntil = now + (opts.claimMs ?? DEFAULT_OUTBOX_CLAIM_MS);
-  for (const row of rows) {
-    sql.exec(`UPDATE ${table} SET next_attempt_at = ?, attempts = attempts + 1 WHERE ${keyWhere}`, claimUntil, ...keyParams(row));
+  // A slow first delivery cannot clear or postpone a row reclaimed by the alarm.
+  const keyWhere = opts.claimedOnInsert ? `${opts.keyWhere} AND attempts = 0` : opts.keyWhere;
+  if (!opts.claimedOnInsert) {
+    const claimUntil = now + (opts.claimMs ?? DEFAULT_OUTBOX_CLAIM_MS);
+    for (const row of rows) {
+      sql.exec(`UPDATE ${table} SET next_attempt_at = ?, attempts = attempts + 1 WHERE ${keyWhere}`, claimUntil, ...keyParams(row));
+    }
   }
   const remove = (row: Row) => sql.exec(`DELETE FROM ${table} WHERE ${keyWhere}`, ...keyParams(row));
   await Promise.all(
@@ -47,7 +53,8 @@ export async function drainSqlOutbox<Row extends { attempts: number }>(opts: Sql
           remove(row);
           return;
         }
-        sql.exec(`UPDATE ${table} SET next_attempt_at = ? WHERE ${keyWhere}`, outcome, ...keyParams(row));
+        const count = opts.claimedOnInsert ? ", attempts = 1" : "";
+        sql.exec(`UPDATE ${table} SET next_attempt_at = ?${count} WHERE ${keyWhere}`, outcome, ...keyParams(row));
       }
     }),
   );

@@ -12,7 +12,7 @@ import { runNotifyEventId, runNotifyEventType, runNotifyPayload, taskNotifyMessa
 import { recordCriticalSignal } from "../critical-signal.ts";
 import { emitObsError } from "../observability/emit-error.ts";
 import { retry } from "../lib/reliable.ts";
-import { drainSqlOutbox, outboxBackoffMs } from "../lib/sql-outbox.ts";
+import { DEFAULT_OUTBOX_CLAIM_MS, drainSqlOutbox, outboxBackoffMs } from "../lib/sql-outbox.ts";
 import { materializeRunRecordOrNull } from "./runs.ts";
 import { workflowWakeIdempotencyKey, type WorkflowWakeTurnMessage } from "../lib/workflow-notify.ts";
 
@@ -31,19 +31,19 @@ function isTerminalRunStatus(status: string | null): boolean {
   return status === "completed" || status === "failed" || status === "cancelled";
 }
 
-function insertDelivery(sql: SqlStorage, id: string, message: unknown, nextAttemptAt: number, required = 0, ignore = false): void {
-  sql.exec(
+function insertDelivery(sql: SqlStorage, id: string, message: unknown, nextAttemptAt: number, required = 0, ignore = false): boolean {
+  return sql.exec(
     `INSERT${ignore ? " OR IGNORE" : ""} INTO app_webhook_deliveries (id, message_json, next_attempt_at, required) VALUES (?, ?, ?, ?)`,
     id, JSON.stringify(message), nextAttemptAt, required,
-  );
+  ).rowsWritten > 0;
 }
 
 /** Fast-path outbox drain; the armed DO alarm is always the durable backstop. */
-function drainDueAppWebhooksNow(t: Agent): Promise<void> {
+function drainDueAppWebhooksNow(t: Agent, claimedId?: string): Promise<void> {
   if (t.destroying || !t.sqlReady) return Promise.resolve();
   const generation = t.storageGeneration;
   const stopping = () => t.destroying || t.storageGeneration !== generation;
-  return deliverDueAppWebhooks(t, Date.now(), stopping)
+  return deliverDueAppWebhooks(t, Date.now(), stopping, claimedId)
     .then((processed) => {
       if (processed > 0 && !stopping()) return t.scheduleNextAlarm().catch(() => {});
     })
@@ -68,9 +68,9 @@ export async function armDeliveryAlarmAndDrain(t: Agent): Promise<void> {
  * (read-only up to its first await) so the alarm is armed after the transaction commits, and only then runs
  * the optional fast-path drain.
  */
-export function kickDeliveryAlarmAndDrain(t: Agent): void {
+export function kickDeliveryAlarmAndDrain(t: Agent, claimedId?: string): void {
   if (t.destroying || !t.sqlReady) return;
-  const work = t.scheduleNextAlarm().then(() => drainDueAppWebhooksNow(t));
+  const work = t.scheduleNextAlarm().then(() => drainDueAppWebhooksNow(t, claimedId));
   t.ctx.waitUntil(
     work.catch((error) => {
       console.warn("Delivery alarm/drain failed", error instanceof Error ? error.message : String(error));
@@ -151,15 +151,18 @@ export function enqueueAppWebhook(t: Agent, tenantId: string, eventType: string,
   }
   if (t.destroying || !t.sqlReady) return;
   // Commit synchronously in the caller's transaction; enabled targets and opt-in subscriptions are filtered at drain time.
-  insertDelivery(
+  // Only a fresh ID belongs exclusively to this send. A caller-supplied ID can be re-enqueued.
+  // Reserve the first delivery in the insert so the alarm can recover it without a second write.
+  const claimedId = eventId === undefined ? event.eventId : undefined;
+  const inserted = insertDelivery(
     t.ctx.storage.sql,
     event.eventId,
     event,
-    event.createdAt,
+    event.createdAt + (claimedId ? DEFAULT_OUTBOX_CLAIM_MS : 0),
     required === "server_errors" ? 2 : required ? 1 : 0,
     true,
   );
-  kickDeliveryAlarmAndDrain(t);
+  kickDeliveryAlarmAndDrain(t, inserted ? claimedId : undefined);
 }
 
 /**
@@ -510,20 +513,26 @@ export function noteChannelProgress(t: Agent, runId: string, type: string, data:
   t.ctx.waitUntil(new Promise<void>(resolve => setTimeout(() => { void push().finally(resolve); }, wait)));
 }
 
-export async function deliverDueAppWebhooks(t: Agent, now: number, stopping: () => boolean): Promise<number> {
+export async function deliverDueAppWebhooks(t: Agent, now: number, stopping: () => boolean, claimedId?: string): Promise<number> {
   const sql = t.ctx.storage.sql;
-  const deliveries = sql
-    .exec<{ id: string; message_json: string; attempts: number; required: number }>(
-      "SELECT id, message_json, attempts, required FROM app_webhook_deliveries WHERE next_attempt_at <= ? ORDER BY next_attempt_at LIMIT 10",
-      now,
-    )
-    .toArray();
+  type Delivery = { id: string; message_json: string; attempts: number; required: number };
+  // Read back only after commit and alarm arming. A rolled back or expired claim belongs to no fast path.
+  const deliveries = claimedId
+    ? sql.exec<Delivery>(
+        "SELECT id, message_json, attempts, required FROM app_webhook_deliveries WHERE id = ? AND attempts = 0 AND next_attempt_at > ?",
+        claimedId, now,
+      ).toArray()
+    : sql.exec<Delivery>(
+        "SELECT id, message_json, attempts, required FROM app_webhook_deliveries WHERE next_attempt_at <= ? ORDER BY next_attempt_at LIMIT 10",
+        now,
+      ).toArray();
   if (deliveries.length === 0) return 0;
   await drainSqlOutbox({
     sql,
     table: "app_webhook_deliveries",
     keyWhere: "id = ?",
     keyParams: (row) => [row.id],
+    claimedOnInsert: !!claimedId,
     rows: deliveries,
     now,
     stopping,

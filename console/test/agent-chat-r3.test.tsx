@@ -284,6 +284,9 @@ describe("each finished reply's cost and run (O11)", () => {
     }
 
     expect(await screen.findByText("world")).toBeTruthy();
+    push({ seq: 4, runId: "run_live", type: "text_reset", data: { text: "recovered" }, createdAt: 3 });
+    push({ seq: 5, runId: "run_live", type: "text_delta", data: { delta: " answer" }, createdAt: 4 });
+    expect(await screen.findByText("recovered answer")).toBeTruthy();
     expect(textbox.value).toBe("hello");
     expect(stringify.mock.calls.filter(([arg]) => (arg as { path?: string } | undefined)?.path === "rules.json")).toHaveLength(0);
     stringify.mockRestore();

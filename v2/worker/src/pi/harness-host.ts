@@ -24,6 +24,23 @@ const BG = BACKGROUND_CONTEXT;
 /** pi's tables in the object's SQLite database: `pi_entries`, `pi_tasks`, ... The prefix existing objects use. */
 const PI_STORAGE_PREFIX = "pi_";
 
+// V2-L73. Pi's v3 revisions are addressed only by (document_id, seq). Store
+// them directly under that key. Never rebuild an existing history or duplicate
+// the upstream table definition. The emptiness check and DDL are atomic.
+function compactEmptyRevisions(storage: DurableObjectStorage): void {
+  storage.transactionSync(() => {
+    const sql = storage.sql;
+    if (sql.exec("SELECT 1 FROM pi_document_revisions LIMIT 1").toArray().length) return;
+    const [table] = sql.exec<{ sql: string }>(`SELECT sql FROM sqlite_master
+      WHERE type = 'table' AND name = 'pi_document_revisions' AND sql LIKE '%) STRICT'
+        AND (SELECT version FROM pi_durable_schema) = 3`).toArray();
+    if (table) {
+      sql.exec("DROP TABLE pi_document_revisions");
+      sql.exec(`${table.sql}, WITHOUT ROWID`);
+    }
+  });
+}
+
 /** Alarm jobs that wake pi. Both are owned here: only `syncWake` pushes or cancels them. */
 export const PI_ACTIVE_JOB = "pi:active";
 const PI_SLEEP_JOB = "pi:sleep";
@@ -310,6 +327,7 @@ export class PiHarnessHost {
       DROP INDEX IF EXISTS pi_documents_by_scope_kind;
       DROP INDEX IF EXISTS pi_document_revisions_by_kind;
     `);
+    compactEmptyRevisions(this.ctx.storage);
     // pi may call onWake before `open` resolves (its first wake, in a microtask after open).
     let current: Harness | undefined;
     const pi = await this.openPi(storage, (wake) => this.onWake(current, wake));

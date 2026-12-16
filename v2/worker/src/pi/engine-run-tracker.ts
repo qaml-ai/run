@@ -163,6 +163,12 @@ export function getOrRehydrateActiveTracker(t: Engine): ActiveRunTracker | null 
   t.activeTracker = tracker;
   if (isRunning) {
     t.host.setActiveRunId(row.id);
+    // The previous isolate may have shown text beyond this checkpoint. Replace the
+    // preview before Pi resumes. The new sequence is above its entire reserved range.
+    if (tracker.generationTaskId !== null && tracker.partialTextLen > 0) {
+      tracker.attemptTextStart = tracker.accumulatedText.length;
+      t.host.broadcastEphemeralEvent(row.id, "text_reset", { text: tracker.accumulatedText });
+    }
     if (canAttachTracker(t, tracker) && t.harness.isActive()) {
       t.trackSubmissionSettlement(tracker, t.host.hasEventSubscribers());
     }
@@ -499,16 +505,15 @@ export function observeToolStarts(t: Engine, pi: Harness): void {
 }
 
 function persistStreamProgress(t: Engine, tracker: ActiveRunTracker, events: RunProgressEvent[]): boolean {
-  const text = events.find((event) => event.type === "text_delta")?.data.delta ?? "";
   const toolsChanged = events.some((event) => event.type === "tool_call_end");
   const updated = t.host.ctx.storage.sql.exec(
     `UPDATE runs
        SET pi_progress_json = ?1,
-           text = CASE WHEN ?2 = '' THEN text ELSE text || ?2 END,
+           text = ?2,
            tool_calls_json = COALESCE(?3, tool_calls_json)
        WHERE id = ?4 AND status IN ('running', 'input_required')`,
     serializeStreamProgress(tracker),
-    text,
+    tracker.accumulatedText,
     toolsChanged ? JSON.stringify(tracker.toolCalls) : null,
     tracker.runId,
   );
@@ -645,10 +650,20 @@ function startGenerationAttempt(tracker: ActiveRunTracker, taskId: number, attem
   tracker.generationAttempt = attempt;
   tracker.attemptTextStart = tracker.accumulatedText.length;
   tracker.partialTextLen = 0;
+  tracker.nextTextCheckpointAt = undefined;
 }
 
 function appendGenerationText(tracker: ActiveRunTracker, text: string, events: RunProgressEvent[], committed: boolean): void {
-  const earlier = tracker.accumulatedText.slice(tracker.generationTextStart, tracker.attemptTextStart);
+  let earlier = tracker.accumulatedText.slice(tracker.generationTextStart, tracker.attemptTextStart);
+  // A retried generation can disagree with its saved prefix. Keep earlier steps
+  // and replace just the interrupted answer once the disagreement is known.
+  if (earlier && !text.startsWith(earlier) && (committed || !earlier.startsWith(text))) {
+    tracker.accumulatedText = tracker.accumulatedText.slice(0, tracker.generationTextStart);
+    tracker.attemptTextStart = tracker.generationTextStart;
+    tracker.partialTextLen = 0;
+    earlier = "";
+    events.push({ type: "text_reset", data: { text: tracker.accumulatedText } });
+  }
   let published = tracker.partialTextLen;
   if (committed && published > 0) {
     // A retry may have committed without a live frame. Verify the prefix instead of
@@ -766,9 +781,20 @@ export function streamPartial(t: Engine, taskId: number, message: AssistantMessa
   if (!tracker.watchHandle) return;
   const events: RunProgressEvent[] = [];
   appendPartial(t, tracker, taskId, message.timestamp, message, events);
-  if (events.length && persistStreamProgress(t, tracker, events)) {
-    broadcastRunProgress(t, tracker, events);
+  publishLiveProgress(t, tracker, events);
+}
+
+// V2-L73. Fan out every live frame through the resident replay buffer. Save the
+// first prefix of each attempt, then checkpoint at most every five seconds.
+// Tools, resets, committed entries and billing still have their own barriers.
+function publishLiveProgress(t: Engine, tracker: ActiveRunTracker, events: RunProgressEvent[]): void {
+  if (!events.length) return;
+  const now = Date.now();
+  if (events.length !== 1 || events[0]!.type !== "text_delta" || now >= (tracker.nextTextCheckpointAt ?? 0)) {
+    if (!persistStreamProgress(t, tracker, events)) return;
+    if (events.some(event => event.type === "text_delta")) tracker.nextTextCheckpointAt = now + 5_000;
   }
+  broadcastRunProgress(t, tracker, events);
 }
 
 function appendPartial(t: Engine, tracker: ActiveRunTracker, taskId: number, attempt: number, message: AssistantMessage, events: RunProgressEvent[]) {
@@ -806,11 +832,7 @@ function processLiveProgress(t: Engine, tracker: ActiveRunTracker, live: LiveSta
     }
   }
 
-  // Pi can publish live documents before persisting them. Claim only new output from
-  // this generation attempt so its next publication can resume without re-emitting it.
-  if (events.length > 0 && persistStreamProgress(t, tracker, events)) {
-    broadcastRunProgress(t, tracker, events);
-  }
+  publishLiveProgress(t, tracker, events);
 }
 
 export async function startWatchForTracker(t: Engine, tracker: ActiveRunTracker): Promise<void> {
