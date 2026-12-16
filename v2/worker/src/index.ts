@@ -228,7 +228,7 @@ import {
   handleUpdateVoiceCall,
   handleVoiceCallTranscript,
 } from "./voice-api.ts";
-import { toolIdentityKeys, verifyToolCallbackToken } from "./tool-identity.ts";
+import { toolIdentityKeys, toolIdentityMetadata, verifyToolCallbackToken } from "./tool-identity.ts";
 import { verifyConsoleOAuthProof } from "./console-oauth-proof.ts";
 import { errorResponse, toApiErrorResponse } from "./lib/api-error-response.ts";
 import {
@@ -398,6 +398,8 @@ app.get("/v2/health/deep", adminRoute(async (c) => {
   const report = await deepHealth(c.env, { refresh: c.req.query("refresh") === "1" });
   return c.json(report, report.ok ? 200 : 503, { "Cache-Control": "no-store" });
 }));
+app.get("/v2/.well-known/openid-configuration", (c) =>
+  c.json(toolIdentityMetadata(c.env), 200, { "Cache-Control": "public, max-age=60" }));
 app.get("/v2/.well-known/jwks.json", (c) => c.json(toolIdentityKeys(c.env), 200, { "Cache-Control": "public, max-age=60" }));
 
 // ---- Workload authorization grant issuers (wag-issuer.ts) ----

@@ -342,6 +342,7 @@ export const MCP_ROUTE_PARITY: Record<string, RouteParityEntry> = {
   "GET /v2/health": { allow: "N/A: public liveness probe.", category: "na" },
   "GET /v2/version": { allow: "N/A: deploy build metadata.", category: "na" },
   "GET /v2/health/deep": { allow: "N/A: Operator X-Admin-Key health check.", category: "na" },
+  "GET /v2/.well-known/openid-configuration": { allow: "N/A: runtime tool issuer discovery.", category: "na" },
   "GET /v2/.well-known/jwks.json": { allow: "N/A: public JWKS.", category: "na" },
   "GET /v2/issuers/:id/.well-known/openid-configuration": { allow: "N/A: WAG OIDC discovery.", category: "na" },
   "GET /.well-known/openid-configuration/v2/issuers/:id": { allow: "N/A: WAG OIDC discovery.", category: "na" },

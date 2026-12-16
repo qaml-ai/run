@@ -9,6 +9,12 @@ export function assertToolLists(input: ToolLists): void {
       throw new ApiError(400, "invalid_request", `\`${field}\` must be an array`);
     }
   }
+  for (const server of input.mcpServers ?? []) {
+    const format = server?.auth?.tokenFormat;
+    if (format !== undefined && format !== "legacy" && format !== "rfc9068") {
+      throw new ApiError(400, "invalid_tool_auth", "Unsupported runtime token format");
+    }
+  }
 }
 
 // V2-L52: deletion opens Pi to abort runs even on an unused agent. Repair only the

@@ -7,6 +7,7 @@ import type { WorkflowRecord } from "../worker/src/workflows.ts";
 import type { tools as GuestTypes } from "../worker/src/pi/codemode.d.ts";
 import { agentBindings } from "./helpers/agent-bindings.ts";
 import assert from "node:assert/strict";
+import { createLocalJWKSet, jwtVerify } from "jose";
 import { generateKeyPairSync } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage } from "node:http";
@@ -1434,6 +1435,36 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
     assert.ok(spanAttrs("gen_ai.tool.type").includes("mcp"), JSON.stringify(spans));
     assert.ok(spanAttrs("gen_ai.tool.type").includes("function"), JSON.stringify(spans));
     assert.ok(spanAttrs("openai.agents.agent_type").includes("subagent"), JSON.stringify(spans));
+  });
+
+  it("discovers runtime keys and verifies a signed RFC 9068 MCP call through workerd", async () => {
+    const issuer = "http://127.0.0.1:9/v2";
+    const discovery = await fetch(`${baseUrl}/v2/.well-known/openid-configuration`);
+    assert.equal(discovery.status, 200);
+    const metadata = await discovery.json();
+    assert.deepEqual(metadata, { issuer, jwks_uri: `${issuer}/.well-known/jwks.json` });
+    // The fixture issuer is fixed while Miniflare listens on a random port.
+    const keys = createLocalJWKSet(await (await fetch(baseUrl + new URL(metadata.jwks_uri).pathname)).json());
+    const audience = `${fakeUrl}/runtime-mcp`;
+    const agent = await putAgent("runtime-access-token", {
+      model: "anthropic/claude-haiku-5-5", builtins: ["codemode"],
+      mcpServers: [{ name: "camel", url: audience, auth: { type: "runtime", tokenFormat: "rfc9068" } }],
+      toolIdentity: { subject: "owner" },
+    });
+    scriptedReplies.push(
+      [{ type: "tool_use", name: "codemode", input: { code: "return await tools.camel__connections_list({})" } }],
+      [{ type: "text", text: "Done" }],
+    );
+    const before = runtimeMcpCalls.length;
+    const run = await agent.run("List connections", { actor: "member" });
+    assert.equal(run.status, "completed");
+    assert.equal(runtimeMcpCalls.length, before + 1);
+    const token = runtimeMcpCalls[before]!.authHeader.replace(/^Bearer /, "");
+    const { payload } = await jwtVerify(token, keys, { issuer, audience, typ: "at+jwt", algorithms: ["EdDSA"] });
+    assert.equal(payload.req, run.id);
+    assert.equal(payload.sub, "owner");
+    assert.deepEqual(payload.act, { sub: "member" });
+    assert.equal(payload.client_id, `urn:camelrun:${payload.tenant}:agent:${agent.id}`);
   });
 
   it("runs the connection probe and project search with both signed Camel list tools available", async () => {

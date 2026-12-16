@@ -274,7 +274,7 @@ export interface McpServerSpec {
   name: string;
   url: string;
   headers?: Record<string, string>;
-  auth?: { type: "runtime" };
+  auth?: { type: "runtime"; tokenFormat?: "legacy" | "rfc9068" };
   audience?: string;
   allowTools?: string[];
 }

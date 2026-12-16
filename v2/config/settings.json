@@ -602,6 +602,18 @@
       }
     },
     {
+      "name": "TOOL_IDENTITY_RS256_JWKS",
+      "kind": "secret",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "tool-identity",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#secrets",
+      "note": "RS256 for RFC 9068 runtime MCP tokens. Private signing key first, optional public rotation keys after it."
+    },
+    {
       "name": "TOOL_IDENTITY_NEXT_PUBLIC_JWK",
       "kind": "secret",
       "workers": [

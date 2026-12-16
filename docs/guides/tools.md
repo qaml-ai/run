@@ -205,10 +205,57 @@ runtime signs (EdDSA, keys at `GET /v2/.well-known/jwks.json`, valid for 2 minut
 expiry, **and that `tenant` is your account's tenant id**; then authorize from `sub`, `ctx` and `act`, never from ids in
 the model's arguments. One key signs every tenant's tokens, and `sub` and `ctx` are whatever the agent's tenant set:
 any tenant can make an agent that calls your URL, so without the `tenant` check another account's token can pass for
-one of yours. Pick keys from the JWKS by the token's `kid`: during a key rotation it publishes two keys.
+one of yours. Pick keys from the JWKS by the token's `kid`: during rotation the set can contain several keys.
 
 A runtime server can also ask for input mid-call: an approval (`agent-runtime/approval`) or an MCP elicitation becomes
 a pending input on the run, and the call resumes when it is answered. Plain MCP servers get only the `headers` you set.
+
+### Runtime access tokens
+
+To use [RFC 9068](https://www.rfc-editor.org/rfc/rfc9068.html), opt in per MCP server on an agent or definition.
+
+```json
+{
+  "name": "reports",
+  "url": "https://tools.example.com/mcp",
+  "auth": { "type": "runtime", "tokenFormat": "rfc9068" }
+}
+```
+
+The token type becomes `at+jwt`. The `client_id` is `urn:camelrun:<tenant>:agent:<agent>` even when the
+subject is customized. A run actor appears as `act: { sub: "<actor>" }`. The other claims and two-minute
+lifetime stay the same. No OAuth scopes are negotiated in this direct flow. The server decides which
+operations the tenant, agent and actor can use.
+
+Configure the expected issuer and audience on your server. Use the issuer's OIDC discovery path to look up
+its verification keys. This endpoint publishes workload metadata only. It provides no interactive login.
+For example, with `jose` on a deployment using the default Ed25519 key, initialize the verifier once.
+
+```ts
+import { createRemoteJWKSet, jwtVerify } from "jose";
+
+const issuer = "https://run.camelai.com/v2";
+const response = await fetch(issuer + "/.well-known/openid-configuration");
+if (!response.ok) throw new Error("Discovery failed");
+const metadata = await response.json();
+if (metadata.issuer !== issuer) throw new Error("Unexpected issuer");
+const keys = createRemoteJWKSet(new URL(metadata.jwks_uri));
+
+export async function verifyToolToken(token: string, expectedTenant: string) {
+  const { payload } = await jwtVerify(token, keys, {
+    issuer, audience: "https://tools.example.com/mcp", typ: "at+jwt",
+    algorithms: ["EdDSA"],
+    requiredClaims: ["sub", "client_id", "iat", "exp", "jti"],
+  });
+  if (payload.tenant !== expectedTenant) throw new Error("Unexpected tenant");
+  return payload;
+}
+```
+
+Use `["RS256"]` on a deployment configured for RSA. Take `expectedTenant` from trusted server configuration.
+Deploy the verifier before switching callers. For a gradual migration, keep the legacy verifier separate and
+select it only for callers still configured for legacy JWTs. To roll back, restore the legacy verifier and omit
+`tokenFormat` or set it to `"legacy"`.
 
 ## Built-ins
 
