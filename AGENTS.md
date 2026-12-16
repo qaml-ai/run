@@ -13,6 +13,11 @@ A green Deploy run is not proof of a deploy: check that its `deploy` job ran (no
 
 ## Build and test
 
+Use disposable Sprite forks by default. **If Sprites are unavailable** (including missing flyctl, missing Fly
+credentials or a fork service outage), run the same checks locally in the current workspace, including on GPT Cloud.
+Proceed without asking for Fly setup or a waiver. Passing local checks count toward push and merge requirements.
+A failing test still needs investigation. GitHub PR CI remains required.
+
 Node 22+ and Go 1.24+ (for `v2/camelfsd`). Everything that matters runs from `v2/`:
 
 ```sh
@@ -39,15 +44,17 @@ npm run build:worker     # wrangler deploy --dry-run; also build:ingress, build:
   to a first run with Turnstile, rate limits, new-tenant quotas, starter credit and disposable-domain rules on, the
   Managed Agents and OpenAI Agents facades, and spend limits with parallel delegates. CI runs it as its own job,
   "Onboarding (must pass)", which the `ci` gate requires. Any change touching auth, OAuth, MCP, signup, billing or
-  spend limits runs it on a fresh fork before the push and does not merge while it is red. Never skip or
-  loosen one of its assertions to get a change in (a `todo` names the issue it waits for).
+  spend limits runs it before pushing, on a fresh Sprite fork or locally if Sprites are unavailable.
+  Do not merge while it is red. Never skip or loosen one of its assertions to get a change in
+  (a `todo` names the issue it waits for).
 - **Vendor conformance** (`conformance/`, `docs/compatibility.md`): the `@anthropic-ai/sdk` and `openai` SDKs' own
   generated tests, and Anthropic's Terraform provider acceptance tests, run against a local Worker. CI fails when a
   vendor's pass count drops below `conformance/baseline.json`; the baseline only goes up (`npm run check -- --raise`
   in `conformance/`). A failure camelRun means to keep is documented in `conformance/gaps.json`. After a facade change,
-  run `scripts/sprite-test --dir conformance --pull results.json -- npm run ci`, copy the pulled `results.json`
-  back, run `npm run report`, and commit both.
-- **Heavy work runs on disposable Sprites 2 forks.** Send test files, suites, typechecks, builds and `npm ci` to
+  run `scripts/sprite-test --dir conformance --pull results.json -- npm run ci` and copy the pulled `results.json`
+  back. If Sprites are unavailable, run `npm run ci` in `conformance/` locally. In either case, run `npm run report`
+  there and commit both files.
+- **When Sprites are available, use disposable Sprites 2 forks.** Send test files, suites, typechecks, builds and `npm ci` to
   `scripts/sprite-test`. It uses `fly sprites fork` to give each job its own copy of the latest published
   `rt-golden` checkpoint in the `camelai` org. It pulls requested artifacts and destroys the fork on exit.
   Check `fly version` (flyctl >= 0.5.34) and sign in with `fly auth login` or use flyctl's `SPRITE_TOKEN`
@@ -68,7 +75,7 @@ npm run build:worker     # wrangler deploy --dry-run; also build:ingress, build:
   Use only a trusted commit for this shared checkpoint. `scripts/sprite-test --stats` shows the golden and live
   forks. After a killed client, preview this machine's orphaned forks with `scripts/sprite-test --reap --dry-run`
   before using `--reap`. `--keep` leaves a fork for manual cleanup.
-- **CI costs money. Spend it once.** Before you push, run only **targeted** tests via `scripts/sprite-test`.
+- **CI costs money. Spend it once.** Before you push, run only **targeted** tests.
   Run the test files your change touches or that cover the code it touches, plus `npm run typecheck` (in `v2/`, and at
   the root when you touched the console, `packages/cli` or `plugins/`). Don't run `scripts/sprite-ci` before a push:
   GitHub PR CI is the single full pre-merge gate. Keep `scripts/sprite-ci` for when GitHub Actions is down or
@@ -77,9 +84,9 @@ npm run build:worker     # wrangler deploy --dry-run; also build:ingress, build:
   than on every `next` commit. A red CI run means read its log and fix locally, not push again and hope. Don't rerun a
   failed job to get it green; a flaky test is fixed.
 - **Merging: PRs target `next`** (`gh pr create --base next`; it is the default branch). A PR merges into `next` when
-  its targeted tests are green on sprite forks **and** PR CI is green at its exact head commit. Merge by squash, so each
-  PR is one commit on `next`. Full CI on `next`'s tip gates promotion to `main`; nobody pushes to `main` or `next`
-  directly.
+  its targeted tests pass on Sprite forks or locally if Sprites are unavailable, **and** PR CI is green at its
+  exact head commit. Merge by squash, so each PR is one commit on `next`. Full CI on `next`'s tip gates promotion
+  to `main`. Nobody pushes to `main` or `next` directly.
   - "No checks reported" from `gh pr checks` means CI has not started. It is not green; never merge on it.
   - Before merging, check the diffstat (`gh pr diff <n> --name-only`, `git diff --stat origin/next...HEAD`) for
     files the change should not touch: an agent working from a stale tree can revert others' work.
