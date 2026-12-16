@@ -1488,6 +1488,7 @@ export async function upsertKeyedAgent(
       effectiveModel: initResult.config.model === "camelrun/default"
         ? prep.effectiveModel
         : concreteModelId(initResult.config.model, env),
+      builtinTools: initResult.config.builtinTools ?? null,
       language: initResult.config.language ?? null,
       engine: "pi",
       created: prep.created,

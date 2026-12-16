@@ -224,8 +224,8 @@ Most tools accept either an agent's key or its ID (agt_...).
   Parked background workflows waiting on ask_human, approval, signed-MCP, or MCP task input_required waits also appear
   in list_inputs (under workflowWaits[]), and resume via answer_input (using inputId or waitId, and actor if required).
 
-Both camelrun.decide and camelrun.extract are on whenever codemode is active. If you set builtinTools,
-include each helper you want by its full name alongside other allowed tools. Set null to clear the list.
+Codemode includes camelrun.decide and camelrun.extract by default. builtinTools replaces the list.
+Include individual tools like read and bash too. Use null for defaults or builtins: ["codemode"] for helpers only.
 
 ## Classify inputs in agent codemode
 ${DECIDE_DOC}

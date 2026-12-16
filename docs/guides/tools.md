@@ -320,6 +320,12 @@ hours), the agent simply has no history tools yet; setting `history` explicitly 
 `builtinTools` (up to 256 names, `null` to clear) selects tools from the enabled suites. Custom, MCP and
 skill tools, and `tool_search`, are not affected. Workflows use the exact names in the list.
 
+To keep files and shell access alongside `camelrun.decide`, leave `builtinTools` unset on creation.
+On an existing agent, send `{"builtinTools":null}` to clear a restriction. Both helpers are on by default.
+Agent writes with only helper names in the allowlist return `400 invalid_request` unless you explicitly
+select `builtins: ["codemode"]` or `builtins: []`. For narrower access, list individual tools such as
+`read` and `bash` alongside the helper. The suite name `files` does not grant `read` in an allowlist.
+
 With `files` enabled, listing `edit` also gives supported GPT models `apply_patch`, including in codemode.
 An edit-only agent can update existing files. Adding a file requires `write`, deleting one requires
 `delete_file`, and moving one requires both. If any operation is disallowed, the whole patch fails.

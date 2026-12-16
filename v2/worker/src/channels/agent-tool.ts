@@ -1,6 +1,6 @@
 import { Buffer } from "node:buffer";
 import { defineExtension, defineTool, type Extension, type ToolRegistration } from "@earendil-works/pi-durable";
-import { arr, obj, opt, str } from "@earendil-works/pi-schema";
+import { arr, obj, opt, str, unknown } from "@earendil-works/pi-schema";
 import { CamelFsClient, normalizeRepoPath } from "../camelfs.ts";
 import { ApiError, extractApiError, type AgentConfig, type Env } from "../types.ts";
 import { getChannelStub } from "./stub.ts";
@@ -38,6 +38,7 @@ function guessType(path: string): string {
 
 export function createChannelToolExtension(options: ChannelToolOptions): Extension {
   const tool = defineTool({
+    structuredOutputSchema: unknown(),
     name: CHANNEL_TOOL_NAME,
     description:
       "Send a message on this agent's channel (Telegram, Slack or email): to this thread (default), to a known conversation " +

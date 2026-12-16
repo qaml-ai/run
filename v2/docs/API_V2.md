@@ -1029,6 +1029,9 @@ with `model_error` and is never executed. Stateless runs fail on the first empty
     Agents facade sets it for its sessions and publishes `mnt/session/outputs/` through its Files API). It is part of
     the VM's policy (a VM is never reused across it) and is confirmed by the daemon. Only the Cloudflare Containers
     backend links it; an external `CAMELFS_URL` backend fails the command with `501 workspace_session_dir_unsupported`.
+  - Native `memoryStores` attachments grant `memory_list`, `memory_read`, `memory_write` and `memory_delete`.
+    These return objects in codemode. Attaching a store creates no workspace directory. The default store's
+    `MEMORY.md` syncs separately.
   - `workspace: { memoryDir: true }` (with or without `sessionDir` and a read-only policy) links `/mnt/memory` to the
     workspace's `mnt/memory/`: Claude Managed Agents' memory store path (the facade sets it for sessions with memory
     stores). The link is root-owned; a read-only path below `mnt/memory/` stays read-only through it. It needs sandbox
@@ -1074,6 +1077,10 @@ with `model_error` and is never executed. Stateless runs fail on the first empty
     skill tools are not affected. `null` clears it. It selects tools; it is not a sandbox (`bash` can still write).
     When codemode is active, this list also governs `camelrun.decide` (including `wf.decide`) and `camelrun.extract`.
     Include each full helper name you want. Both are enabled by default. There is no per-run override.
+    Agent PUT and hosted MCP upsert return the saved `builtinTools` list or `null`. A list containing only
+    helper names returns `400 invalid_request` unless the request explicitly sets `builtins` to `["codemode"]`
+    or `[]`. Omit the field on creation to keep defaults. For restricted access, list individual tools
+    such as `read` and `bash` alongside the helper. Omitting the field on update preserves an existing restriction.
     The `files` suite offers `apply_patch` in place of `edit` to GPT-5 and newer on OpenAI and Azure Responses.
     Listing `edit` enables patches to existing files. Adds also require `write`, deletes require `delete_file`,
     and moves require both. Listing `apply_patch` explicitly enables every patch operation.

@@ -227,7 +227,7 @@ export async function executeClientTool(opts: {
   context: Context;
   inputs: ClientToolInputs;
   newInputId: () => string;
-  format: (result: unknown) => ToolExecutionResult;
+  format: (result: unknown, isError?: boolean) => ToolExecutionResult;
   timeoutMs?: number;
 }): Promise<ToolExecutionResult | ToolPark<ClientToolCheckpoint>> {
   const { api, context, name, inputs } = opts;
@@ -251,7 +251,7 @@ export async function executeClientTool(opts: {
     if (opts.background) {
       // One result per tool use on every provider. The actual answer arrives on its own queued turn.
       return {
-        output: [{ type: "text", text: JSON.stringify({ status: "running", call_id: api.callId, message: "Continue other work or end this turn. The tool result will arrive later." }) }],
+        ...opts.format({ status: "running", call_id: api.callId, message: "Continue other work or end this turn. The tool result will arrive later." }),
         details: { backgroundClientTool: true },
       };
     }
@@ -286,6 +286,6 @@ export async function executeClientTool(opts: {
   if (isError && (answer as { content?: unknown }).content === undefined && typeof error === "string") {
     return { isError: true, output: [{ type: "text", text: error || `Client tool '${name}' failed.` }] };
   }
-  const formatted = opts.format(answer ?? null);
-  return isError ? { ...formatted, isError: true } : formatted;
+  // Pi hands a structured value to the script even on errors. Leave failed answers text-only.
+  return opts.format(answer ?? null, isError);
 }

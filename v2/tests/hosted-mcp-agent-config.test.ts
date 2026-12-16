@@ -580,6 +580,25 @@ test("Hosted MCP agent/definition/whoami parity, OAuth boundaries, and bounded p
     assert.match(oauthCredDef.text, /OAuth sessions cannot manage native credentials/);
   });
 
+  await t.test("helper-only allowlists require explicit intent on REST and MCP", async () => {
+    const key = "helper-policy";
+    const builtinTools = ["camelrun.decide"];
+    const rejected = await api("PUT", "/v2/agents/" + key, { builtinTools });
+    assert.equal(rejected.status, 400);
+    assert.match(rejected.text, /disable files and bash/);
+    const created = await mcpCall(h.origin, apiKey, "upsert_agent", { key, builtins: ["codemode"], builtinTools });
+    assert.equal(created.isError, false, created.text);
+    assert.deepEqual(created.json.builtinTools, builtinTools);
+    const patch = await mcpCall(h.origin, apiKey, "configure_agent", {
+      agent: key, builtins: ["files", "bash"], builtinTools: ["camelrun.extract"],
+    });
+    assert.equal(patch.isError, true);
+    assert.match(patch.text, /disable files and bash/);
+    const cleared = await api("PUT", "/v2/agents/" + key, { builtinTools: null });
+    assert.equal(cleared.status, 200);
+    assert.equal(cleared.json.builtinTools, null);
+  });
+
   await t.test("upsert_agent, start_agent, configure_agent, get_agent parity + CAS + OAuth rules", async () => {
     const upserted = await mcpCall(h.origin, apiKey, "upsert_agent", {
       key: "full-agent",

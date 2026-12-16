@@ -11,13 +11,13 @@ import { abuseMeteredBucket } from "../abuse-storage.ts";
 import { createChannelToolExtension } from "../channels/agent-tool.ts";
 import { createCamelRunSwarmExtension } from "../swarm/extension.ts";
 import { requireProductionBinding } from "../lib/runtime-env.ts";
-import { defineExtension, defineTool, section, type Extension, type TaskId, type ToolExecutionApi, type ToolExecutionResult, type ToolRegistration } from "@earendil-works/pi-durable";
+import { defineExtension, defineTool, section, type Extension, type TaskId, type ToolExecutionApi, type ToolRegistration } from "@earendil-works/pi-durable";
 import { runExtraction } from "../extractions.ts";
 import type { CodemodeGlobal } from "@earendil-works/pi-durable/codemode";
 import { createToolSearchExtension } from "@earendil-works/pi-durable/tool-search";
 import { createFitImagesExtension } from "@earendil-works/pi-durable/images/fit";
 import { imageLimits } from "@earendil-works/pi-durable/tools";
-import { arr, bool, num, obj, opt, str } from "@earendil-works/pi-schema";
+import { arr, bool, num, obj, opt, str, unknown } from "@earendil-works/pi-schema";
 import { createCodemodeAttachOutputExtension, createCodemodeAttachmentsExtension, sqlAttachmentStore, sqlNestedCallStore } from "./codemode-attachments.ts";
 import { parsePiModelRef } from "../model-ids.ts";
 import { assertWorkspaceWritable } from "../lib/workspace-access.ts";
@@ -58,7 +58,7 @@ import { applyCodemodeCallers, filterEnabledToolEntries } from "./workflow-guard
 import { resolveSearchPlan, webSearch } from "./web/search.ts";
 import { fetchGlobals } from "./codemode-bytes.ts";
 import { createFileWriter, writeRepoCommit } from "./write-repo.ts";
-import { cancelChildRun, childWorkspace, createCamelRunBillingExtension, createCamelRunBrowserExtension, createCamelRunCodingExtension, createCamelRunDelegateExtension, createCamelRunHumanExtension, createCamelRunImageStorageExtension, createCamelRunMcpExtension, createCamelRunRepoExtension, createCamelRunSkillsExtension, buildBillingUsageEvent, formatToolOutput, HumanInputSignal } from "./extensions.ts";
+import { cancelChildRun, childWorkspace, createCamelRunBillingExtension, createCamelRunBrowserExtension, createCamelRunCodingExtension, createCamelRunDelegateExtension, createCamelRunHumanExtension, createCamelRunImageStorageExtension, createCamelRunMcpExtension, createCamelRunRepoExtension, createCamelRunSkillsExtension, buildBillingUsageEvent, structuredToolResult, HumanInputSignal } from "./extensions.ts";
 import { compactionHistoryHint } from "./history-core.ts";
 import { createCamelRunHistoryExtension } from "./history-extension.ts";
 import { createCamelRunObservabilityExtension } from "../observability/call-capture.ts";
@@ -76,10 +76,6 @@ import { vmBootSourceOf } from "./run-speed.ts";
 
 /** How long a bash command waits for its environment's build (packages install once, then every VM boots ready). */
 export const ENVIRONMENT_COMMAND_WAIT_MS = 10 * 60_000;
-
-export function formatCustomToolOutput(result: unknown): ToolExecutionResult {
-  return formatToolOutput(result, { structuredOutput: true });
-}
 
 export function getBlockedImagesStore(t: Engine): BlockedImagesStore {
   const load = (): Set<string> => {
@@ -664,6 +660,7 @@ export function buildCustomAndWebExtension(t: Engine, cfg: AgentConfig): Extensi
     const spec = custom;
     tools.push(
       defineTool({
+        structuredOutputSchema: unknown(),
         name: spec.name,
         description: spec.description || `Custom tool ${spec.name}`,
         parameters: (spec.parameters && typeof spec.parameters === "object"
@@ -688,11 +685,11 @@ export function buildCustomAndWebExtension(t: Engine, cfg: AgentConfig): Extensi
                 token: await signToolCallbackToken(host.env, curCfg, { runId, callId: api.callId }, expiresAtMs),
               }),
               post: (callback) => callWebhookTool(spec, { ...payload, callback: { ...callback, method: "POST" } }, webhookCtx),
-              format: formatCustomToolOutput,
+              format: structuredToolResult,
             });
           }
           if (spec.url) {
-            return formatCustomToolOutput(await executeWebhookTool(spec, payload, webhookCtx));
+            return structuredToolResult(await executeWebhookTool(spec, payload, webhookCtx));
           }
           if (host.hasWebSocketTool(spec.name)) {
             return executeWebSocketTool({
@@ -703,7 +700,7 @@ export function buildCustomAndWebExtension(t: Engine, cfg: AgentConfig): Extensi
               marker: parkMarker,
               hasSocket: (n) => host.hasWebSocketTool(n),
               dispatch: (n, a, callId, onSocket) => host.dispatchWebSocketTool(n, a, callId, onSocket),
-              format: formatCustomToolOutput,
+              format: structuredToolResult,
             });
           }
           if (spec.client) {
@@ -716,7 +713,7 @@ export function buildCustomAndWebExtension(t: Engine, cfg: AgentConfig): Extensi
               context,
               inputs: clientInputs(api, context),
               newInputId: () => `inp_${randomId("c", 8)}`,
-              format: formatCustomToolOutput,
+              format: structuredToolResult,
             });
           }
           throw new Error(
@@ -734,6 +731,7 @@ export function buildCustomAndWebExtension(t: Engine, cfg: AgentConfig): Extensi
 
   tools.push(
     defineTool({
+      structuredOutputSchema: unknown(),
       name: "run_workflow",
       description:
         "Execute a deterministic replay-cached workflow script with `wf.run`, `wf.map`, `wf.phase`, `wf.parallel`, `wf.agent`, `wf.bash`, `wf.commit`, `wf.sleep`, `wf.tool`, `wf.step`. Set `wait: false` to run in the background and receive a follow-up turn when it finishes. wf.run workers (including in wf.map) inherit the host repo on refs/heads/sub/<slug> at its committed head by default. Use branch: 'none' to opt out, or collect paths/globs with optional collectTo to copy files back by blob hash and return collected paths.",
@@ -753,13 +751,11 @@ export function buildCustomAndWebExtension(t: Engine, cfg: AgentConfig): Extensi
           ...(args.timeoutSeconds !== undefined ? { timeoutSeconds: args.timeoutSeconds } : {}),
           ...(args.maxChildren !== undefined ? { maxChildren: args.maxChildren } : {}),
         });
-        return {
-          output: [{ type: "text", text: JSON.stringify(res ?? null) }],
-          structuredOutput: JSON.parse(JSON.stringify(res ?? null)),
-        };
+        return structuredToolResult(res);
       },
     }) as unknown as ToolRegistration,
     defineTool({
+      structuredOutputSchema: unknown(),
       name: "get_workflow",
       description: "Read the current status, phases, cost, and result of a workflow started on this agent.",
       parameters: obj({
@@ -770,13 +766,11 @@ export function buildCustomAndWebExtension(t: Engine, cfg: AgentConfig): Extensi
           throw new Error("Workflow inspection is not configured on this agent");
         }
         const res = await host.getWorkflow(args.workflowId);
-        return {
-          output: [{ type: "text", text: JSON.stringify(res ?? null) }],
-          structuredOutput: JSON.parse(JSON.stringify(res ?? null)),
-        };
+        return structuredToolResult(res);
       },
     }) as unknown as ToolRegistration,
     defineTool({
+      structuredOutputSchema: unknown(),
       name: "stop_workflow",
       description: "Stop a running or idle workflow started on this agent.",
       parameters: obj({
@@ -787,10 +781,7 @@ export function buildCustomAndWebExtension(t: Engine, cfg: AgentConfig): Extensi
           throw new Error("Workflow cancellation is not configured on this agent");
         }
         const res = await host.cancelWorkflow(args.workflowId);
-        return {
-          output: [{ type: "text", text: JSON.stringify(res ?? null) }],
-          structuredOutput: JSON.parse(JSON.stringify(res ?? null)),
-        };
+        return structuredToolResult(res);
       },
     }) as unknown as ToolRegistration,
   );
