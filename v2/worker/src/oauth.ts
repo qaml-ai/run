@@ -115,6 +115,7 @@ interface OAuthCodeRecord {
   codeHash: string;
   /** Hosted MCP only. The first selected team owns the shared grant record. */
   teamIds?: string[];
+  chatgptProfileId?: string;
   tenantId: string;
   accountId?: string;
   email: string | null;
@@ -139,6 +140,7 @@ export interface OAuthGrantRecord {
   grantId: string;
   /** Hosted MCP only. The first selected team owns the shared grant record. */
   teamIds?: string[];
+  chatgptProfileId?: string;
   tenantId: string;
   accountId?: string;
   clientId: string;
@@ -185,6 +187,7 @@ export interface OAuthUserSession {
 export interface ResolvedOAuthToken {
   /** Hosted MCP only. The first selected team owns the shared grant record. */
   teamIds?: string[];
+  chatgptProfileId?: string;
   tenantId: string;
   /** The team member who granted it (teams); absent on a grant from before teams, which is the account founder's. */
   accountId?: string;
@@ -274,6 +277,25 @@ async function storePutJsonIfMatch(env: Env, key: string, value: unknown, etag: 
     onlyIf: { etagMatches: etag },
   });
   return written != null;
+}
+
+/** One opaque profile per authenticated person and selected team, independent of grants and display names. */
+async function getChatgptProfileId(env: Env, accountId: string, tenantId: string): Promise<string> {
+  const pair = await sha256Hex(JSON.stringify([accountId, tenantId]));
+  const key = `oauth/chatgpt-profiles/${pair}.json`;
+  const bucket = requireMediaBucket(env);
+  const readId = async () => {
+    const value = await storeGetJson<{ id: string }>(env, key);
+    return typeof value?.id === "string" && /^prf_[a-f0-9]{32}$/.test(value.id) ? value.id : undefined;
+  };
+  const existing = await readId();
+  if (existing) return existing;
+  const id = `prf_${randomHex(16)}`;
+  // A simultaneous connect/refresh must use the same stored identity.
+  if (await bucket.put(key, JSON.stringify({ id }), { onlyIf: { etagDoesNotMatch: "*" } })) return id;
+  const winner = await readId();
+  if (!winner) throw new Error("ChatGPT profile ID unavailable");
+  return winner;
 }
 
 async function storeDelete(env: Env, key: string): Promise<void> {
@@ -765,6 +787,15 @@ async function issueTokensForGrant(
   grant: OAuthGrantRecord,
   grantEtag?: string,
 ): Promise<{ tokens: IssuedTokens; tokenKeys: [string, string] }> {
+  if (grant.clientKind === "chatgpt" && grant.accountId && !grant.teamIds && !grant.chatgptProfileId &&
+    parseOAuthResourceTarget(grant.resource, env).kind === "tenant") {
+    try {
+      grant = { ...grant, chatgptProfileId: await getChatgptProfileId(env, grant.accountId, grant.tenantId) };
+    } catch {
+      // The profile labels are optional. OAuth and existing tools must still work.
+      logEvent("chatgpt_profile_unavailable", {});
+    }
+  }
   const now = Date.now();
   const accessToken = `${OAUTH_ACCESS_PREFIX}${randomBase64Url(32)}`;
   const refreshToken = `${OAUTH_REFRESH_PREFIX}${randomBase64Url(32)}`;
@@ -989,6 +1020,7 @@ export async function resolveOAuthAccessToken(
   return {
     tenantId: grant.tenantId,
     teamIds: grant.teamIds,
+    chatgptProfileId: grant.chatgptProfileId,
     ...(grant.accountId ? { accountId: grant.accountId } : {}),
     grantId: grant.grantId,
     clientId: grant.clientId,

@@ -315,7 +315,7 @@ test("hosted MCP consent and tokens follow the active team and the signed-in per
   await t.test("ChatGPT can choose either team and keeps its published tool arguments", async () => {
     const client = await data(await stack.ingress("/oauth/register", { method: "POST",
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(MCP_CLIENTS.chatgpt) }), 201);
-    const { challenge, verifier } = pkce();
+    const { challenge } = pkce();
     const params = new URLSearchParams({ response_type: "code", client_id: client.client_id,
       redirect_uri: MCP_CLIENTS.chatgpt.redirect_uris[0], code_challenge: challenge,
       code_challenge_method: "S256", resource: ORIGIN + "/mcp" });
@@ -333,19 +333,65 @@ test("hosted MCP consent and tokens follow the active team and the signed-in per
     });
     assert.equal((await submit([["all_teams", "yes"]])).status, 400);
     assert.equal((await submit([["team_id", home], ["team_id", research]])).status, 400);
-    for (const teamId of [home, research]) {
-      const callback = await approveConsent(stack, guest.jar, path, { teams: [teamId] });
+    const connectChatGPT = async (jar: typeof guest.jar, teamId?: string) => {
+      const { challenge, verifier } = pkce();
+      const connectionParams = new URLSearchParams(params);
+      connectionParams.set("code_challenge", challenge);
+      const callback = await approveConsent(stack, jar, "/oauth/authorize?" + connectionParams, teamId ? { teams: [teamId] } : {});
       const result = await tokenRequest(stack, { grant_type: "authorization_code", client_id: client.client_id,
         code: callback.searchParams.get("code")!, code_verifier: verifier });
       assert.equal(result.status, 200);
-      const access = result.body.access_token;
+      return result.body;
+    };
+    const identities: string[] = [];
+    const agentIds: string[] = [];
+    for (const teamId of [home, research]) {
+      const tokens = await connectChatGPT(guest.jar, teamId);
+      const access = tokens.access_token;
       const catalog = await readMcp(await mcpPost(stack, access, { jsonrpc: "2.0", id: 3, method: "tools/list" }));
       assert.ok(catalog.result.tools.some((tool: any) => tool.name === "create_default_agent"));
       assert.ok(catalog.result.tools.every((tool: any) =>
         tool.name !== "list_connected_teams" && !tool.inputSchema.properties?.teamId));
+      const profileTool = catalog.result.tools.find((tool: any) => tool.name === "get_profile");
+      assert.equal(profileTool._meta["openai/profile"], true);
+      assert.equal(profileTool.annotations.readOnlyHint, true);
+      assert.deepEqual(profileTool.inputSchema.properties, {});
+      const profileResponse = await readMcp(await mcpPost(stack, access, {
+        jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "get_profile", arguments: {} },
+      }));
+      const profile = profileResponse.result.structuredContent;
+      assert.deepEqual(JSON.parse(profileResponse.result.content[0].text), profile);
+      assert.match(profile.id, /^prf_[a-f0-9]{32}$/);
+      assert.equal(typeof profile.nickname, "string");
+      assert.equal(profile.nickname, (await callTool(stack, access, "whoami", {})).team.name);
+      identities.push(profile.id);
+
+      const rotated = await tokenRequest(stack, { grant_type: "refresh_token", client_id: client.client_id,
+        refresh_token: tokens.refresh_token });
+      assert.equal(rotated.status, 200);
+      assert.equal((await callTool(stack, rotated.body.access_token, "get_profile", {})).id, profile.id);
+      const label = teamId === research ? "Research Team" : null;
+      if (label) await data(await admin.call("/console/v2/team", { name: label }, "PATCH"));
+      const again = await connectChatGPT(guest.jar, teamId);
+      const refreshedProfile = await callTool(stack, again.access_token, "get_profile", {});
+      assert.equal(refreshedProfile.id, profile.id);
+      if (label) assert.equal(refreshedProfile.nickname, label);
       assert.equal((await callTool(stack, access, "whoami", {})).team.id, teamId);
-      assert.deepEqual((await callTool(stack, access, "list_agents", {})).agents, []);
+
+      // Both organizations can own the same key. Each link sees only its own agent.
+      assert.deepEqual((await callTool(stack, access, "list_agents", { prefix: "chatgpt-same-key" })).agents, []);
+      await callTool(stack, access, "create_default_agent", { key: "chatgpt-same-key" });
+      const { agents } = await callTool(stack, access, "list_agents", { prefix: "chatgpt-same-key" });
+      assert.equal(agents.length, 1);
+      assert.equal(typeof agents[0].id, "string");
+      agentIds.push(agents[0].id);
     }
+    assert.notEqual(identities[0], identities[1]);
+    assert.notEqual(agentIds[0], agentIds[1]);
+    const adminTokens = await connectChatGPT(admin.jar);
+    assert.notEqual((await callTool(stack, adminTokens.access_token, "get_profile", {})).id, identities[1]);
+    // Restore the display label used by the existing non-ChatGPT checks.
+    await data(await admin.call("/console/v2/team", { name: "Research & Design" }, "PATCH"));
     assert.equal((await data(await guest.call("/console/v2/team"))).team.id, research);
   });
   const client = await data(await stack.ingress("/oauth/register", { method: "POST",
@@ -411,7 +457,7 @@ test("hosted MCP consent and tokens follow the active team and the signed-in per
     await callTool(stack, selected.access_token, "create_default_agent", { teamId, key });
   }
   for (const [teamId, key] of agentsByTeam) {
-    const result = await callTool(stack, all.access_token, "list_agents", { teamId });
+    const result = await callTool(stack, all.access_token, "list_agents", { teamId, prefix: key });
     assert.deepEqual(result.agents.map((agent: any) => agent.key), [key]);
   }
   const rotated = await tokenRequest(stack, { grant_type: "refresh_token", client_id: client.client_id, refresh_token: all.refresh_token });

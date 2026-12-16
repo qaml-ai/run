@@ -490,6 +490,7 @@ function parseJsonRpcMessages(body: string): Array<Record<string, any>> {
 
 interface AuthenticatedMcpRequest {
   teamIds?: string[];
+  chatgptProfileId?: string;
   publicOrigin: string;
   auth: AuthContext;
   rawBearer: string | null;
@@ -521,6 +522,7 @@ async function authenticateMcpRequest(
     fail(mcpJsonResponse({ error: "forbidden", error_description }, 403));
 
   let teamIds: string[] | undefined;
+  let chatgptProfileId: string | undefined;
   let auth: AuthContext;
   let runCreds: RunCredentials;
   let agentId = "";
@@ -551,6 +553,7 @@ async function authenticateMcpRequest(
       );
       if (!oauth) return unauthorized();
       teamIds = oauth.teamIds;
+      if (agentIdOrKey === undefined && oauth.clientKind === "chatgpt" && !teamIds) chatgptProfileId = oauth.chatgptProfileId;
       const tenantStub = getTenantStub(env, oauth.tenantId);
       auth = { kind: "oauth", tenantId: oauth.tenantId, keyId: oauth.grantId, scopes: oauth.scopes, ...(oauth.accountId ? { accountId: oauth.accountId } : {}) };
       if (!hasScope(auth, agentIdOrKey !== undefined ? "agent:run" : ["mcp", "agents"])) {
@@ -651,7 +654,7 @@ async function authenticateMcpRequest(
     }
   }
   return {
-    ok: true, publicOrigin, auth, rawBearer, teamIds, runCreds: { ...runCreds, origin: "mcp" }, agentId, trustedResponder, body, messages, credential, clientKind,
+    ok: true, publicOrigin, auth, rawBearer, teamIds, chatgptProfileId, runCreds: { ...runCreds, origin: "mcp" }, agentId, trustedResponder, body, messages, credential, clientKind,
   };
 }
 
@@ -1289,7 +1292,7 @@ export async function serveHostedTenantMcp(
 export function createTenantMcpServer(
   env: Env,
   ctx: Pick<ExecutionContext, "waitUntil">,
-  session: Pick<AuthenticatedMcpRequest, "publicOrigin" | "auth" | "runCreds" | "teamIds"> & { rawBearer?: string | null },
+  session: Pick<AuthenticatedMcpRequest, "publicOrigin" | "auth" | "runCreds" | "teamIds" | "chatgptProfileId"> & { rawBearer?: string | null },
   dispatch?: (request: Request) => Promise<Response>,
   sensitiveTools: Set<string> = new Set(),
 ): McpServer {
@@ -1496,6 +1499,23 @@ export function createTenantMcpServer(
   }
 
   // ---- Account & Billing ----
+
+  // ChatGPT chooses a connection's credentials; no model-supplied org argument changes the scope.
+  const chatgptProfileId = session.chatgptProfileId;
+  if (chatgptProfileId) {
+    server.registerTool("get_profile", {
+      title: "Show connected camelRun account",
+      description: "Identify the camelRun organization connected to this ChatGPT account link.",
+      inputSchema: z.strictObject({}),
+      outputSchema: z.strictObject({ id: z.string().min(1), nickname: z.string().optional() }),
+      annotations: readAnn,
+      _meta: { "openai/profile": true, securitySchemes: [{ type: "oauth2", scopes: [] }] },
+    }, async () => {
+      const nickname = (await tenantStub.getProfile())?.name;
+      const profile = { id: chatgptProfileId, ...(nickname ? { nickname } : {}) };
+      return toolTextResult(JSON.stringify(profile), false, profile);
+    });
+  }
 
   if (teamIds) {
     server.registerTool("list_connected_teams", {
