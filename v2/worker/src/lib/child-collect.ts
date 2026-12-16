@@ -149,18 +149,23 @@ async function head(cfs: CamelFsClient, lineage: string, branch: string, role: "
 export async function pinChildHead(
   cfs: CamelFsClient, lineage: string, child: CollectChildFilesParams["child"], signal?: AbortSignal,
 ) {
-  if (child.commitPending) {
-    // Older lineage objects ignore runningRef during deferred rollout. Still check both ref and holder.
-    const vms = await cfs.listVms(lineage, { runningRef: child.branch, limit: 200 });
-    for (const vm of vms) {
-      if (vm.state === "running" && vm.ref === child.branch && (!child.agentId || vm.holder === child.agentId)) {
-        const stopped = await stopVmFlushed(cfs, vm.vmId, lineage, { attempts: 30, signal });
-        if (stopped?.state === "running") throw apiError("vm_busy", "Child workspace still has pending changes");
-        if (stopped?.state === "lost") throw apiError("vm_lost", "Child workspace was lost before its final checkpoint");
-      }
+  if (child.commitPending) await stopChildWorkspace(cfs, lineage, child, { signal });
+  return head(cfs, lineage, child.branch, "Child");
+}
+
+export async function stopChildWorkspace(
+  cfs: CamelFsClient, lineage: string, child: Pick<CollectChildFilesParams["child"], "branch" | "agentId">,
+  opts: { signal?: AbortSignal; cancel?: boolean },
+) {
+  // Older lineage objects ignore runningRef during deferred rollout. Still check both ref and holder.
+  const vms = await cfs.listVms(lineage, { runningRef: child.branch, limit: 200 });
+  for (const vm of vms) {
+    if (vm.state === "running" && vm.ref === child.branch && (!child.agentId || vm.holder === child.agentId)) {
+      const stopped = await stopVmFlushed(cfs, vm.vmId, lineage, { attempts: 30, signal: opts.signal, force: opts.cancel });
+      if (stopped?.state === "running") throw apiError("vm_busy", "Child workspace still has pending changes");
+      if (stopped?.state === "lost") throw apiError("vm_lost", "Child workspace was lost before its final checkpoint");
     }
   }
-  return head(cfs, lineage, child.branch, "Child");
 }
 
 /** Pin the source once, then recheck all destinations against each new host head before a single CAS write. */

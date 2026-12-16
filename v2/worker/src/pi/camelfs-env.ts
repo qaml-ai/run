@@ -267,6 +267,7 @@ export interface CamelFsExecutionEnvOptions {
   getVmSession?: (branch: string, policyKey: string, lineage: string) => { vmId: string; leaseExpiresAt: number } | null;
   saveVmSession?: (branch: string, vmId: string, leaseExpiresAt: number, policyKey: string, lineage: string) => void;
   clearVmSession?: (branch: string, vmId: string) => void;
+  isRunAborted?: () => boolean;
   /** A bash command is about to be dispatched for up to timeoutS (keeps the run's concurrency lease alive). */
   onVmExecStart?: (timeoutS: number) => void;
   /** A command's billable VM time and the instance type it is billed at (`billedInstanceType`). */
@@ -1543,6 +1544,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Cam
         const repoWaitAt = Date.now();
         const { repoId } = await repoInfo;
         const repoWaitMs = Date.now() - repoWaitAt;
+        if (context.abortSignal?.aborted || opts.isRunAborted?.()) return err(new ExecutionError("aborted", "Command aborted"));
         opts.onVmExecStart?.(timeoutS);
         let execRes: CamelFsVmExecResult;
         const execStartedAt = Date.now();
@@ -1573,6 +1575,8 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Cam
           if (isMissingVmExecError(apiErr, session.vmId)) {
             restore();
             opts.clearVmSession?.(branch, session.vmId);
+            // An interrupted shell can report vm_lost. Never restart its command after cancellation.
+            if (context.abortSignal?.aborted || opts.isRunAborted?.()) return err(new ExecutionError("aborted", "Command aborted"));
             const { vm: retryVm, bootMs: retryBootMs } = await bootAndSaveVm(cfs, opts, lineage, branch, vmReq);
             // The cached VM was gone: this command's VM is the fresh boot, whatever the cache said.
             bootSource = vmBootSourceOf(retryVm, environment);

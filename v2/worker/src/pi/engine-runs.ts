@@ -11,7 +11,8 @@ import { getTenantStub } from "../tenant-rpc.ts";
 import { ApiError, emptyUsage, extractApiError, type AgentConfig, type RunFile, type RunRecord, type StartRunHints } from "../types.ts";
 import { closedSegmentUsage, closeRunAgentSegmentSql } from "./settlement-outbox.ts";
 import { MAX_PARKED_RESULT_BYTES } from "./custom-tool-parks.ts";
-import { HumanInputSignal, type HumanInputRequiredEvent } from "./extensions.ts";
+import { mapWithConcurrency } from "../lib/reliable.ts";
+import { cancelChildRun, HumanInputSignal, type HumanInputRequiredEvent } from "./extensions.ts";
 import { CamelRunUserEntry } from "./migrate.ts";
 import { hasKnownModelPrice, assertModelCostResolved, resolveTenantByokProvider } from "./models.ts";
 import { modelRetiredError, parsePiModelRef, retirementOf } from "../model-ids.ts";
@@ -831,6 +832,15 @@ export async function abortRuns(t: Engine, body?: { keepQueued?: boolean; supers
     );
   }
 
+  // V2-L76. Start cancellation before waiting for Pi to unwind: an inline send_message
+  // can itself be waiting for one of these runs. Only launch records confer ownership.
+  const children = activeOrPaused.flatMap(({ id }) => t.host.ctx.storage.sql
+    .exec<{ agentId: string; runId: string }>(
+      `SELECT c.child_agent_id AS agentId, r.run_id AS runId
+         FROM child_runs r JOIN children c ON c.id = r.handle_id WHERE r.parent_run_id = ?`, id,
+    ).toArray());
+  const cancelling = mapWithConcurrency(children, 6, link =>
+    cancelChildRun(t.host.env, t.host.getConfig().tenantId, link.agentId, link.runId));
   const stoppedRunId = await stopActiveTrackerForAbort(t);
   if (stoppedRunId) cancelledRunIds.push(stoppedRunId);
 
@@ -947,5 +957,6 @@ export async function abortRuns(t: Engine, body?: { keepQueued?: boolean; supers
   for (const id of settledUnwatchedRunIds) {
     t.host.onRunSettled?.(id);
   }
+  await cancelling;
   return { aborted: true, cancelledRunIds };
 }

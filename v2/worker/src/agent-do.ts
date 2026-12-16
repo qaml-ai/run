@@ -185,6 +185,7 @@ export class AgentDO extends DurableObject<Env> {
   respondToToolCall(toolCallId: string, expect: "client_result" | "approval", body: { approved?: boolean; answer?: unknown; wait?: boolean; message?: string } | null, budgetUsd?: number | null): Promise<{ ok: true; run: RunRecord } | { ok: false; reason: "not_waiting" | "not_client" | "no_confirmation" | "refused" }> { return runs.respondToToolCall(agent(this), toolCallId, expect, body, budgetUsd); }
   startRun(body: StartRunInput, hints?: StartRunHints, sessionBudgetUsd?: number): Promise<RunRecord> { return runs.startRun(agent(this), body, hints, sessionBudgetUsd); }
   startDelegatedRun(body: StartRunInput, parent: { agentId: string; taskId: number; tenantId: string }): Promise<RunRecord> { return runs.startDelegatedRun(agent(this), body, parent); }
+  waitForChildRun(runId: string) { this.ensureSql(); return runs.waitForRunSettlement(agent(this), runId); }
   watchChildRun(runId: string, parent: { agentId: string; taskId: number; tenantId: string }): Promise<RunRecord> { return delegation.watchChildRun(agent(this), runId, parent); }
 
   private parentNotifyDrain: Promise<void> | null = null;

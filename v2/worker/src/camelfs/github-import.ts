@@ -29,14 +29,14 @@ export async function stopVmFlushed(
   cfs: Pick<CamelFsClient, "stopVm">,
   vmId: string,
   lineage: string,
-  opts?: { attempts?: number; delayMs?: number; signal?: AbortSignal },
+  opts?: { attempts?: number; delayMs?: number; signal?: AbortSignal; force?: boolean },
 ): Promise<{ vmId: string; state: string; commit: string; unbilledMs: number } | null> {
   const attempts = opts?.attempts ?? 60;
   const delayMs = opts?.delayMs ?? 500;
   for (let i = 0; i < attempts; i++) {
     if (opts?.signal?.aborted) throw apiError("swarm_cancelled", "Swarm was cancelled");
     try {
-      return await cfs.stopVm(vmId, lineage);
+      return await cfs.stopVm(vmId, lineage, { force: opts?.force });
     } catch (err) {
       if (extractApiError(err)?.code !== "final_sync_continuing" || i === attempts - 1) throw err;
       await sleep(delayMs, opts?.signal);

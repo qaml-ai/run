@@ -329,6 +329,30 @@ describe("child repository inheritance and collection", { timeout: 240_000 }, ()
     assert.deepEqual((await refs()).map(r => r.name), [main]);
   });
 
+  it("aborting the parent stops a spawned child's busy VM and saves its draft", async t => {
+    const { host, repoId, camel, api } = await setup(t, "cancel-shell");
+    const args = { key: "writer", branch: "draft", prompt: directive("bash", { command: "printf draft > seed.txt && sleep 12 && printf late > seed.txt" }) };
+    const run = await host.submit(directive("codemode", { code: `
+      const child = JSON.parse(await tools.spawn_agent(${JSON.stringify(args)}));
+      return await tools.wait_agent({ childId: child.id });` }));
+    const at = "refs/heads/sub/draft";
+    const { lineage } = await api("GET", "repos/" + repoId);
+    const running = async () => {
+      const res = await fetch(`${workerUrl}/v2/internal/camelfs/lineages/${lineage}/vms`, { headers: { "X-Admin-Key": ADMIN_SECRET } });
+      assert.equal(res.status, 200);
+      const { vms } = await res.json() as { vms: { ref: string; state: string }[] };
+      return vms.some(vm => vm.ref === at && vm.state === "running");
+    };
+    const deadline = Date.now() + 20_000;
+    while (Date.now() < deadline && (!await running() || (await camel.repos.read(repoId, { path: "seed.txt", at })).content !== "draft")) await delay(100);
+    assert.ok(await running());
+    assert.equal((await camel.repos.read(repoId, { path: "seed.txt", at })).content, "draft");
+    await host.abort();
+    assert.equal((await host.getRun(run.id)).status, "cancelled");
+    assert.equal(await running(), false);
+    assert.equal((await camel.repos.read(repoId, { path: "seed.txt", at })).content, "draft");
+  });
+
   it("labels live child previews without changing the bytes and stops warning on settlement before wait_agent", async t => {
     const { host, api, repoId, seed, commit, refs, camel, evaluate } = await setup(t, "live-child");
     const script = (code: string) => directive("codemode", { code });

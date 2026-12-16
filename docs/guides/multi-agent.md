@@ -22,6 +22,12 @@ signals the parent when its run settles or needs input. Cancelling `delegate` or
 aborts the child. A `wait_agent` timeout leaves the child running or queued. Both tools also work from workflow
 scripts (`wf.tool("delegate", ...)` and `wf.tool("wait_agent", ...)`).
 
+When you abort an agent or cancel a parent run, camelRun cancels the unfinished child runs each cancelled
+run started with `spawn_agent`, `delegate` or a `send_message` follow-up. This also stops a running child's
+workspace commands. It applies while the parent waits directly, waits inside codemode or does other work.
+Waiting on a child or steering an existing run does not transfer ownership. Children started by other runs
+continue, and settled children keep their results.
+
 ### Wait before using a child's work
 
 After `spawn_agent`, keep working in parallel. Before reading or merging the child's changes, call

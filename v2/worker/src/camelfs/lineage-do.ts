@@ -5270,10 +5270,10 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     await this.stopVmInternal(vmId,true,{force:true,abuse:true});
   }
 
-  async stopVm(vmId: string): Promise<{ vmId: string; state: string; commit: string; unbilledMs: number }> {
+  async stopVm(vmId: string, opts?: { force?: boolean }): Promise<{ vmId: string; state: string; commit: string; unbilledMs: number }> {
     if (lineageBindingPending(this.env)) refuseBindingPending(this.ctx, "lineage", this.bindingPending, "stopVm");
     this.requireLineage();
-    return this.stopVmInternal(vmId, true);
+    return this.stopVmInternal(vmId, true, { force: opts?.force });
   }
 
   /**

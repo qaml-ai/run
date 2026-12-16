@@ -944,9 +944,10 @@ export class CamelFsClient {
   async stopVm(
     vmId: string,
     lineage = "*",
+    opts?: { force?: boolean },
   ): Promise<{ vmId: string; state: string; commit: string; unbilledMs: number }> {
     if (this.nativeCloudflare) {
-      return this.lineageStub(this.resolveVmLineage(vmId, lineage)).stopVm(vmId);
+      return this.lineageStub(this.resolveVmLineage(vmId, lineage)).stopVm(vmId, opts);
     }
     return this.request("POST", `/v1/vms/${encodeURIComponent(vmId)}/stop`, {
       lineage,
