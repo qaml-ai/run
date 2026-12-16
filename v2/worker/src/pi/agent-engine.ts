@@ -18,7 +18,7 @@ import { parsePiModelRef } from "../model-ids.ts";
 import { approvalListMatches } from "../lib/approval.ts";
 import { type ActiveRunTracker, BG, FORK_PAGE_BYTES, FORK_PAGE_ENTRIES, type ForkEntryMeta, type ForkPage, type ForkPlan, type PiAgentHost } from "./engine-shared.ts";
 import type { Engine } from "./engine-context.ts";
-import { ObsCaptureCoordinator } from "../observability/call-capture.ts";
+import { hasObsCapture, ObsCaptureCoordinator } from "../observability/call-capture.ts";
 import * as billing from "./engine-billing.ts";
 import * as compaction from "./engine-compaction.ts";
 import * as extensions from "./engine-extensions.ts";
@@ -81,8 +81,9 @@ export class PiAgentEngine {
       },
     };
     const configHashByRun = new Map<string, string>();
-    if (host.env.ANALYTICS_PIPELINE_ENABLED === "true") this.obsCapture = new ObsCaptureCoordinator({
+    if (hasObsCapture(host.env)) this.obsCapture = new ObsCaptureCoordinator({
       sql: host.ctx.storage.sql,
+      env: host.env,
       getRunContext: () => {
         const tracker = this.activeTracker;
         const cfg = this.host.readConfigOrNull();

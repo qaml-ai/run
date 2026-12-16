@@ -1,5 +1,6 @@
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { defineExtension, GenerationTask, hook, ToolTask, type Extension, type ToolExecutionResult, type ToolHookCall } from "@earendil-works/pi-durable";
+import { createKeyedSerializer } from "../lib/reliable.ts";
 import { outboxBackoffMs } from "../lib/sql-outbox.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
 import type { Env } from "../types.ts";
@@ -10,6 +11,13 @@ export const OBS_PENDING_MAX_ROWS = 1_000;
 export const OBS_FLUSH_BATCH_SIZE = 100;
 export const OBS_FLUSH_JOB = "agent:obs-flush";
 export const OBS_FLUSH_FN = "camelrun_obs_flush";
+
+type CaptureEnv = Pick<Env, "ANALYTICS_PIPELINE_ENABLED" | "ANALYTICS_CALLS_PIPELINE" | "ANALYTICS_ERRORS_PIPELINE">;
+
+// V2-L74: the runs stream can be enabled without either per-call stream.
+export function hasObsCapture(env: CaptureEnv): boolean {
+  return env.ANALYTICS_PIPELINE_ENABLED === "true" && !!(env.ANALYTICS_CALLS_PIPELINE || env.ANALYTICS_ERRORS_PIPELINE);
+}
 
 const table = `CREATE TABLE IF NOT EXISTS obs_pending_records (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -103,16 +111,19 @@ function cost(cost_usd: number, cost_estimate_usd: number, cost_status: CostStat
 export class ObsCaptureCoordinator {
   private runs = new Map<string, RunState>();
   private readonly sql: SqlStorage;
+  private readonly env: CaptureEnv;
   private readonly getRunContext: () => ObsRunContext | null;
 
-  constructor(opts: { sql: SqlStorage; getRunContext: () => ObsRunContext | null }) {
+  constructor(opts: { sql: SqlStorage; env: CaptureEnv; getRunContext: () => ObsRunContext | null }) {
     this.sql = opts.sql;
+    this.env = opts.env;
     this.getRunContext = opts.getRunContext;
   }
   clearRun(runId: string): void { this.runs.delete(runId); }
 
   private capture(fn: (ctx: ObsRunContext, state: RunState) => void, override?: ObsRunContext | null) {
     try {
+      if (!hasObsCapture(this.env)) return;
       const ctx = override ?? this.getRunContext();
       if (!ctx) return;
       let state = this.runs.get(ctx.runId);
@@ -126,11 +137,12 @@ export class ObsCaptureCoordinator {
   }
 
   private write(ctx: ObsRunContext, started: number, now: number, fields: Parameters<typeof buildCallRecord>[0], cause?: NormalizedCause) {
+    if (!this.env.ANALYTICS_CALLS_PIPELINE && !cause) return;
     const call = buildCallRecord({ ...identity(ctx), ...fields, billing_mode: ctx.billingMode, ok: !cause,
       started_at: new Date(started).toISOString(), ended_at: new Date(now).toISOString(), duration_ms: Math.max(0, now - started),
       error_layer: cause?.layer, error_category: cause?.category, error_retryable: cause?.retryable, error_raw_code: cause?.rawCode });
-    insertPending(this.sql, "calls", call.record_id, ctx.runId, call, 1, now);
-    if (!cause) return;
+    if (this.env.ANALYTICS_CALLS_PIPELINE) insertPending(this.sql, "calls", call.record_id, ctx.runId, call, 1, now);
+    if (!cause || !this.env.ANALYTICS_ERRORS_PIPELINE) return;
     const error = buildErrorRecord({ ...identity(ctx), ...causeFields(cause, call.tool_name), ts: call.ts,
       source: "call", source_id: call.call_id, call_id: call.call_id, provider: call.provider, model: call.model,
       tool_name: call.tool_name, error_summary: call.error_summary, run_status: "running", recovered: false });
@@ -212,6 +224,7 @@ export class ObsCaptureCoordinator {
   }
 
   recordModelBilling(patch: ObsModelBillingPatch): void {
+    if (!this.env.ANALYTICS_CALLS_PIPELINE) return;
     this.capture((ctx, state) => {
       if (!state.pendingReq && state.lastModelCallId) {
         const carried = state.lastModelCarriedCostUsd;
@@ -229,7 +242,7 @@ export class ObsCaptureCoordinator {
   }
 
   onToolCost(callId: string | undefined, costUsd: number): void {
-    if (!callId || !Number.isFinite(costUsd) || costUsd <= 0) return;
+    if (!this.env.ANALYTICS_CALLS_PIPELINE || !callId || !Number.isFinite(costUsd) || costUsd <= 0) return;
     this.capture((ctx, state) => {
       if (!this.patchCost(ctx.tenantId, ctx.runId, callId, cost(costUsd, costUsd, "billed"))) state.toolCosts.set(callId, costUsd);
     });
@@ -268,11 +281,12 @@ function normalizeRunFailure(code?: string | null, message?: string | null, prov
   return normalizeError({ code, message, providerError, source: "harness" });
 }
 
-export function finalizeRunObsRecords(sql: SqlStorage, input: {
+export function finalizeRunObsRecords(sql: SqlStorage, env: CaptureEnv, input: {
   tenantId: string; agentId: string; runId: string; status: "completed" | "failed" | "cancelled";
   errorCode?: string | null; errorMessage?: string | null; providerError?: string | null;
   model?: string; actor?: string; configHash?: string; definitionSlug?: string; ts?: string;
 }): void {
+  if (env.ANALYTICS_PIPELINE_ENABLED !== "true" || !env.ANALYTICS_ERRORS_PIPELINE) return;
   try {
     if (!initialized.has(sql)) ensureObsPendingSchema(sql);
     const cause = input.status === "failed" ? normalizeRunFailure(input.errorCode, input.errorMessage, input.providerError) : undefined;
@@ -301,19 +315,28 @@ export function finalizeRunObsRecords(sql: SqlStorage, input: {
   } catch {}
 }
 
-export async function drainAgentObsRecords(opts: { sql: SqlStorage; env: Env; tenantId: string; now?: number }): Promise<number | null> {
+// A run completion and an alarm can overlap while TenantDO accepts the first stream.
+const drains = createKeyedSerializer<SqlStorage>();
+type DrainOptions = { sql: SqlStorage; env: Env; tenantId: string; now?: number };
+export function drainAgentObsRecords(opts: DrainOptions): Promise<number | null> {
+  return drains.run(opts.sql, () => drainBatch(opts));
+}
+
+async function drainBatch(opts: DrainOptions): Promise<number | null> {
   const { sql, env, tenantId, now = Date.now() } = opts;
   if (env.ANALYTICS_PIPELINE_ENABLED !== "true" || !env.TENANT_DO) return null;
   try {
     if (!initialized.has(sql)) ensureObsPendingSchema(sql);
     sql.exec("UPDATE obs_pending_records SET ready = 1 WHERE stream = 'errors' AND ready = 0 AND created_at <= ?", now - 3 * 3600_000);
-    const rows = sql.exec<{ id: number; stream: "calls" | "errors"; payload_json: string; attempts: number }>(
+    const due = sql.exec<{ id: number; stream: "calls" | "errors"; payload_json: string; attempts: number }>(
       `SELECT id, stream, payload_json, attempts FROM obs_pending_records WHERE ready = 1 AND next_attempt_at <= ?
        ORDER BY next_attempt_at ASC, id ASC LIMIT ?`, now, OBS_FLUSH_BATCH_SIZE).toArray();
-    if (rows.length) {
+    // A deferred TenantDO can still lack one binding. Retry only the stream it skipped.
+    for (const rows of Map.groupBy(due, row => row.stream).values()) {
       try {
         const envelopes: ObsOutboxEnvelope[] = rows.map(row => ({ stream: row.stream, record: JSON.parse(row.payload_json) }));
-        await getTenantStub(env, tenantId).enqueueObsRecords(envelopes);
+        const { enqueued, deduplicated, dropped } = await getTenantStub(env, tenantId).enqueueObsRecords(envelopes);
+        if (enqueued + deduplicated + dropped !== rows.length) throw new Error("TenantDO skipped observation stream");
         sql.exec(`DELETE FROM obs_pending_records WHERE id IN (${rows.map(() => "?").join(",")})`, ...rows.map(row => row.id));
       } catch {
         for (const row of rows) {

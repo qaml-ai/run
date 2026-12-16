@@ -3,7 +3,7 @@ import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
 import { CamelRun, streamAgentEvents } from "../sdk/src/index.ts";
@@ -46,11 +46,19 @@ function sum(all: Stat[]): Totals {
   return { read: stats.reduce((n, s) => n + s.rowsRead, 0), written: stats.reduce((n, s) => n + s.rowsWritten, 0), stats, storage };
 }
 
-test("DO SQLite rows written and read per run stay within budget", { timeout: 180_000 }, async (t) => {
+test("DO SQLite rows written and read per run stay within budget", { timeout: 180_000 }, (t) => runBudget(t));
+
+for (const streams of ["runs", "all"] as const) {
+  const label = streams === "runs" ? "runs only" : "runs, calls and errors";
+  test(`DO SQLite writes per model call (${label})`, { timeout: 90_000 }, (t) => runBudget(t, streams));
+}
+
+async function runBudget(t: TestContext, streams?: "runs" | "all") {
   const directory = mkdtempSync(join(tmpdir(), "camelrun-sql-budget-"));
   const config = join(directory, "wrangler.json");
   let customCalls = 0;
   const attempts = new Map<string, number>();
+  let modelCalls = 0;
   const provider = createServer(async (req, res) => {
     const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(chunk as Buffer);
@@ -60,6 +68,7 @@ test("DO SQLite rows written and read per run stay within budget", { timeout: 18
       res.end(JSON.stringify({ ok: true }));
       return;
     }
+    modelCalls++;
     const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
     res.writeHead(200, { "Content-Type": "text/event-stream" });
     const messages = body.messages as Array<{ role: string; content?: unknown }>;
@@ -154,7 +163,15 @@ test("DO SQLite rows written and read per run stay within budget", { timeout: 18
     vars: {
       VAULT_SECRET: "test-vault-secret-32-bytes-minimum!!", DEFAULT_MODEL: "openrouter/openai/gpt-4o-mini",
       CAMELFS_CONTAINER_URL: containers.controlUrl, CAMELFS_CONTAINER_TOKEN: daemonToken,
+      ...(streams && { ANALYTICS_PIPELINE_ENABLED: "true" }),
     },
+    pipelines: streams && [
+      { binding: "ANALYTICS_PIPELINE", stream: "runs" },
+      ...(streams === "all" ? [
+        { binding: "ANALYTICS_CALLS_PIPELINE", stream: "calls" },
+        { binding: "ANALYTICS_ERRORS_PIPELINE", stream: "errors" },
+      ] : []),
+    ],
     r2_buckets: [{ binding: "CAMELFS_BUCKET", bucket_name: "sql-budget" }],
     durable_objects: {
       bindings: [
@@ -271,6 +288,29 @@ test("DO SQLite rows written and read per run stay within budget", { timeout: 18
     await target.history({ limit: 5 });
     await new Promise((r) => setTimeout(r, 1_500));
   };
+  if (streams) {
+    // Meter one successful model call with the runs stream on in both cases. Keep the
+    // original budgets below unchanged and bound the two outboxes independently.
+    await warm(agent);
+    const before = modelCalls;
+    const m = await measure("one plain text turn");
+    assert.equal(modelCalls - before, 1);
+    const total = report(`text-1turn-${streams}`, 1, m);
+    const writes = (doStats: Totals, table: string) => doStats.stats
+      .filter(s => s.sql.includes(table)).reduce((n, s) => n + s.rowsWritten, 0);
+    const pending = writes(m.agent, "obs_pending_records");
+    const outbox = writes(m.tenant, "obs_pipeline_outbox");
+    const sent = writes(m.tenant, "obs_delivery_stats (stream, sent_count");
+    console.log(`SQL_BUDGET ${streams} total=${total} pending=${pending} outbox=${outbox} sent=${sent}`);
+    if (streams === "runs") {
+      assert.deepEqual([pending, outbox, sent], [0, 0, 0]);
+    } else {
+      assert.ok(pending > 0 && pending <= 6, `AgentDO call staging wrote ${pending} rows`);
+      assert.ok(outbox > 0 && outbox <= 5, `TenantDO call outbox wrote ${outbox} rows`);
+      assert.equal(sent, 1, "TenantDO recorded a successful pipeline send");
+    }
+    return;
+  }
   const baseline = await makeAgent("sql-budget-before");
   await call("agent", baseline.id, "disable-reports");
   await warm(baseline);
@@ -460,4 +500,4 @@ test("DO SQLite rows written and read per run stay within budget", { timeout: 18
   assert.ok(tools.agent.written <= BUDGET.tools, `5-tool run agent rows written: ${tools.agent.written}`);
   assert.ok(text.agent.read <= BUDGET.textRead, `text turn agent rows read: ${text.agent.read}`);
   assert.ok(tools.agent.read <= BUDGET.toolsRead, `5-tool run agent rows read: ${tools.agent.read}`);
-});
+}

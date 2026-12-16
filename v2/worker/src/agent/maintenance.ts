@@ -25,7 +25,7 @@ import { deliverDueAppWebhooks } from "./delivery.ts";
 import { syncIndexedModel } from "./lifecycle.ts";
 import { finalizeFollowers, followerIdsFor, materializeRunRecord, nextEnqueuingRecoveryAt, notifyRunWaiters, queuedRunSupersedingInput, recoverEnqueuingRuns, reportStalledRuns, supersedeTickAt, unstickRunQueue, watchableRuns } from "./runs.ts";
 import { reportAlarmJobFailure } from "./storage.ts";
-import { drainAgentObsRecords, finalizeRunObsRecords, OBS_FLUSH_FN, OBS_FLUSH_JOB } from "../observability/call-capture.ts";
+import { drainAgentObsRecords, finalizeRunObsRecords, hasObsCapture, OBS_FLUSH_FN, OBS_FLUSH_JOB } from "../observability/call-capture.ts";
 import { expireDueWorkflowWaits, pollDueMcpTasks, processDueWorkflowCallTimers, resumeInterruptedWorkflows, WF_CALL_TIMER_FN, WORKFLOW_ACTIVE_FN, WORKFLOW_MCP_TASK_POLL_FN, WORKFLOW_WAIT_EXPIRY_FN } from "./workflows.ts";
 
 /**
@@ -432,8 +432,8 @@ export async function failRunsForCrashLoop(t: Agent, strikes: number): Promise<v
     if (cfg) slotReleaseScheduled = true;
     t.recordAndBroadcastEvent(id, "run_failed", { runId: id, error });
     t.recordTerminalRunAnalytics(id);
-    if (cfg && t.env.ANALYTICS_PIPELINE_ENABLED === "true") {
-      finalizeRunObsRecords(t.ctx.storage.sql, {
+    if (cfg) {
+      finalizeRunObsRecords(t.ctx.storage.sql, t.env, {
         tenantId: cfg.tenantId,
         agentId: cfg.id,
         runId: id,
@@ -450,7 +450,7 @@ export async function failRunsForCrashLoop(t: Agent, strikes: number): Promise<v
   }
   t.activeRunId = null;
   if (slotReleaseScheduled) {
-    if (t.env.ANALYTICS_PIPELINE_ENABLED === "true") {
+    if (hasObsCapture(t.env)) {
       await t.alarmJobs.push({ id: OBS_FLUSH_JOB, fn: OBS_FLUSH_FN, time: Date.now() }).catch(() => {});
     }
     await t.alarmJobs.rearm();

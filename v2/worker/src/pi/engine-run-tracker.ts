@@ -1331,7 +1331,7 @@ export function finishTrackedRun(t: Engine, tracker: ActiveRunTracker, terminal:
   });
   if (!didFinish || !billingCfg) return;
   const { env } = t.host;
-  const capture = env.ANALYTICS_PIPELINE_ENABLED === "true";
+  const capture = t.obsCapture;
   if (!capture && !env.ANALYTICS && !env.ANALYTICS_PIPELINE) return;
   let runConfigHash = "";
   try {
@@ -1341,8 +1341,8 @@ export function finishTrackedRun(t: Engine, tracker: ActiveRunTracker, terminal:
   } catch {}
   if (capture) {
     const obsErr = completed ? null : terminal.error;
-    t.obsCapture?.clearRun(tracker.runId);
-    finalizeRunObsRecords(t.host.ctx.storage.sql, {
+    capture.clearRun(tracker.runId);
+    finalizeRunObsRecords(t.host.ctx.storage.sql, env, {
       tenantId: billingCfg.tenantId,
       agentId: billingCfg.id,
       runId: tracker.runId,
