@@ -48,7 +48,8 @@ import { sha256Hex } from "./crypto.ts";
 import { redactDefinition } from "./lib/redact.ts";
 import { boundFilesChanged } from "./lib/files-changed.ts";
 import { hasInteractiveWait, isInteractiveWorkflowWait } from "./lib/codemode-park-policy.ts";
-import { DeadlineError, readStreamBounded, StreamTooLargeError, withTimeout } from "./lib/reliable.ts";
+import { teamName } from "./team-service.ts";
+import { DeadlineError, mapWithConcurrency, readStreamBounded, StreamTooLargeError, withTimeout } from "./lib/reliable.ts";
 import { listV2ModelsPage, MODELS_PAGE_DEFAULT, MODELS_PAGE_MAX } from "./models.ts";
 import { requestsDefaultModel } from "./starter-credit.ts";
 import {
@@ -483,6 +484,7 @@ function parseJsonRpcMessages(body: string): Array<Record<string, any>> {
 }
 
 interface AuthenticatedMcpRequest {
+  teamIds?: string[];
   publicOrigin: string;
   auth: AuthContext;
   rawBearer: string | null;
@@ -513,6 +515,7 @@ async function authenticateMcpRequest(
   const forbidden = (error_description: string) =>
     fail(mcpJsonResponse({ error: "forbidden", error_description }, 403));
 
+  let teamIds: string[] | undefined;
   let auth: AuthContext;
   let runCreds: RunCredentials;
   let agentId = "";
@@ -542,6 +545,7 @@ async function authenticateMcpRequest(
           : { kind: "tenant", origin: publicOrigin },
       );
       if (!oauth) return unauthorized();
+      teamIds = oauth.teamIds;
       const tenantStub = getTenantStub(env, oauth.tenantId);
       auth = { kind: "oauth", tenantId: oauth.tenantId, keyId: oauth.grantId, scopes: oauth.scopes, ...(oauth.accountId ? { accountId: oauth.accountId } : {}) };
       if (!hasScope(auth, agentIdOrKey !== undefined ? "agent:run" : ["mcp", "agents"])) {
@@ -626,8 +630,23 @@ async function authenticateMcpRequest(
     throw err;
   }
 
+  const messages = parseJsonRpcMessages(body);
+  if (teamIds) {
+    // The server, storage clients and run credentials are request-scoped.
+    // Resolve a single target before constructing any of them.
+    const calls = messages.filter(m => m?.method === "tools/call" && m.params?.name !== "list_connected_teams");
+    if (calls.length) {
+      const id = calls[0]!.params?.arguments?.teamId;
+      if (typeof id !== "string" || !teamIds.includes(id) || calls.some(m => m.params?.arguments?.teamId !== id)) {
+        return fail(mcpJsonResponse({ jsonrpc: "2.0", id: calls[0]!.id ?? null,
+          error: { code: -32602, message: "Pass one connected teamId per request. Use list_connected_teams to see your choices." } }, 200));
+      }
+      auth = { ...auth, tenantId: id };
+      runCreds = { ...runCreds, tenantId: id };
+    }
+  }
   return {
-    ok: true, publicOrigin, auth, rawBearer, runCreds: { ...runCreds, origin: "mcp" }, agentId, trustedResponder, body, messages: parseJsonRpcMessages(body), credential, clientKind,
+    ok: true, publicOrigin, auth, rawBearer, teamIds, runCreds: { ...runCreds, origin: "mcp" }, agentId, trustedResponder, body, messages, credential, clientKind,
   };
 }
 
@@ -1265,11 +1284,11 @@ export async function serveHostedTenantMcp(
 export function createTenantMcpServer(
   env: Env,
   ctx: Pick<ExecutionContext, "waitUntil">,
-  session: Pick<AuthenticatedMcpRequest, "publicOrigin" | "auth" | "runCreds"> & { rawBearer?: string | null },
+  session: Pick<AuthenticatedMcpRequest, "publicOrigin" | "auth" | "runCreds" | "teamIds"> & { rawBearer?: string | null },
   dispatch?: (request: Request) => Promise<Response>,
   sensitiveTools: Set<string> = new Set(),
 ): McpServer {
-  const { publicOrigin, auth, runCreds } = session;
+  const { publicOrigin, auth, runCreds, teamIds } = session;
   const tenantId = auth.tenantId;
   const tenantStub = getTenantStub(env, tenantId);
   const cfs = new CamelFsClient(env, tenantId);
@@ -1280,13 +1299,14 @@ export function createTenantMcpServer(
     { name: "camelrun", title: "CamelRun", version: MCP_SERVER_VERSION },
     {
       capabilities: { resources: {}, prompts: {}, logging: {} },
-      instructions: withBaseUrl(`${HOSTED_MCP_INSTRUCTIONS}\n${CODING_MCP_INSTRUCTIONS}\n${SWARM_MCP_INSTRUCTIONS}\n${WORKFLOW_MCP_INSTRUCTIONS}\n${EVALS_MCP_INSTRUCTIONS}\n${OBSERVABILITY_MCP_INSTRUCTIONS}\n${ADMISSION_MCP_INSTRUCTIONS}`, publicOrigin),
+      instructions: withBaseUrl(`${teamIds ? "Call list_connected_teams first. Pass the chosen teamId to each tool. Ask which team if unclear.\n" : ""}${HOSTED_MCP_INSTRUCTIONS}\n${CODING_MCP_INSTRUCTIONS}\n${SWARM_MCP_INSTRUCTIONS}\n${WORKFLOW_MCP_INSTRUCTIONS}\n${EVALS_MCP_INSTRUCTIONS}\n${OBSERVABILITY_MCP_INSTRUCTIONS}\n${ADMISSION_MCP_INSTRUCTIONS}`, publicOrigin),
     },
   );
   registerMcpDocResources(server, publicOrigin, ALL_DOC_TOPICS);
 
   const canReadSkills = auth.kind === "oauth" ? hasScope(auth, ["agents", "mcp"]) : hasScope(auth, "skills:read");
-  if (canReadSkills && typeof env.MEDIA_BUCKET?.list === "function") {
+  // MCP resource reads have no tool arguments to select a team.
+  if (!teamIds && canReadSkills && typeof env.MEDIA_BUCKET?.list === "function") {
     const listTenantSkillResources = async () => {
       try {
         const skills = await skillStore.listSkills(tenantId);
@@ -1409,12 +1429,17 @@ export function createTenantMcpServer(
     options: { scope: string | readonly string[]; disallowOAuth?: boolean; skipCap?: boolean; sensitive?: boolean; strictInput?: boolean },
   ) {
     if (options.sensitive) sensitiveTools.add(name);
+    // Tool modules supply either a raw shape or an already strict/refined object.
+    const schema: z.ZodObject | z.ZodRawShape = options.strictInput ? z.strictObject(inputSchema) : inputSchema;
+    const routing = teamIds && { teamId: z.enum(teamIds).describe("Team ID from list_connected_teams") };
+    const routedSchema = !routing ? schema : schema instanceof z.ZodObject
+      ? schema.safeExtend(routing) : { ...schema, ...routing };
     server.registerTool(
       name,
       {
         title,
         description,
-        inputSchema: options.strictInput ? z.strictObject(inputSchema) : inputSchema,
+        inputSchema: routedSchema,
         annotations: { title, ...annotations },
         ...(options.sensitive ? { _meta: { [SENSITIVE_MCP_META_KEY]: true } } : {}),
       },
@@ -1424,6 +1449,11 @@ export function createTenantMcpServer(
           // non-billing Hosted MCP tools accept those scopes for OAuth sessions while tenant
           // API keys retain strict per-tool scope checks and disallowOAuth blocks get_billing.
           assertTenantScope(auth, auth.kind === "oauth" ? ["agents", "mcp"] : options.scope, options.disallowOAuth ? { disallowOAuth: true } : undefined);
+          if (teamIds) {
+            const routed = args as Record<string, unknown>;
+            if (routed.teamId !== tenantId) throw new Error("Choose a connected teamId");
+            delete routed.teamId;
+          }
           const result = await handler(args, extra);
           return toolTextResult(options.skipCap ? JSON.stringify(result) : cappedResultText(result));
         } catch (err) {
@@ -1461,6 +1491,16 @@ export function createTenantMcpServer(
   }
 
   // ---- Account & Billing ----
+
+  if (teamIds) {
+    server.registerTool("list_connected_teams", {
+      title: "List connected teams", description: "List only the teams approved for this MCP connection.",
+      inputSchema: {}, annotations: readAnn,
+    }, async () => {
+      const teams = await mapWithConcurrency(teamIds, 6, async teamId => ({ teamId, name: await teamName(env, teamId) }));
+      return toolTextResult(JSON.stringify({ teams }));
+    });
+  }
 
   register("whoami", "Show account",
     "Show account, Anthropic IDs, team role (if Teams enabled), balance, defaultModel, and agentCount.",

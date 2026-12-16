@@ -83,9 +83,17 @@ When email is configured, password signup with the invited address returns 201 `
 The account receives its first membership and team session when it verifies the address. Until then, password
 sign-in with a live pending invite returns 403 `team_invite_email_unverified` with `next` and no session cookie.
 Invite failures return to `/console/invite/<token>?error=<code>`. A pending hosted MCP authorization takes precedence
-in the OAuth callback. Hosted MCP consent shows the active team. Removing a
+in the OAuth callback. Removing a
 person cuts off their hosted MCP and REST OAuth access and refresh. Removing or demoting a founder invalidates
 older grants and unused codes that predate the change and have no account ID.
+
+Hosted MCP consent preselects the active team. Choose one, several or all current teams. Switching teams in
+the console leaves the connection unchanged. Reconnect to change the selection or add teams joined later.
+
+For multi-team grants, call `list_connected_teams` with `{}` to get the approved names and IDs. Pass one
+`teamId` to every other tool, including `whoami`. Send separate requests for different teams. These grants
+work only on `/mcp` and `/v2/mcp`. Use the skill tools for team-specific skills. Losing access to any selected
+team invalidates the shared grant. Reconnect to continue with the remaining teams.
 
 | Teams errors (behind `TEAMS_ENABLED`) | HTTP status and meaning |
 | --- | --- |
