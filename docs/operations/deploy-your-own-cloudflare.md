@@ -280,6 +280,7 @@ Put each secret on every Worker the table names, with the same value.
 | `AGENTCORE_KEY_ID_SECRET` | Worker | Optional (AgentCore) | Tags new AgentCore access-key ids, so they survive a vault key rotation. Without it they are tagged under the vault key | `openssl rand -base64 32`, its own value |
 | `CONSOLE_SESSION_SECRET` | Worker, ingress, tenant | Console | Seals console session cookies. Use the same value on all three Workers. Without it on the ingress, sign-in answers `console_auth_unconfigured` | `openssl rand -base64 32` |
 | `TOOL_IDENTITY_PRIVATE_JWK` | Worker | Webhook tools, MCP runtime auth | Ed25519 private JWK with a `kid`; signs the identity token sent with custom tool and MCP calls. Its public key is served at `/v2/.well-known/jwks.json`. Missing or malformed: `tool_identity_unavailable` | The `node` command above |
+| `TOOL_IDENTITY_RS256_JWKS` | Worker | Optional RS256 for RFC 9068 runtime MCP tokens. Omit for Ed25519. | Secret RSA JWKS with the active private key first and optional public rotation keys after it. Use unique `kid` values across both algorithms. | RSA keys of at least 2048 bits |
 | `TOOL_IDENTITY_NEXT_PUBLIC_JWK` | Worker | Only while rotating the tool identity key | The public half (no `d`) of the key that will sign next, with its own `kid`: published in `/v2/.well-known/jwks.json` beside the signing key before the switch. See [Rotating the tool identity key](#rotating-the-tool-identity-key) | The public half of a new key |
 | `MCP_AUDIENCE_POLICY` | Worker | Only while checking the MCP audience rule | A plain var. `observe`: MCP runtime tokens keep the entry's `audience` as given, and each call the tenant-bound rule would change or refuse logs `mcp_runtime_audience_change` (tenant, server name, origin, old and new `aud`). Unset: the rule is enforced | `observe` for a short scan before enforcing |
 | `TOOL_IDENTITY_PREVIOUS_PUBLIC_JWK` | Worker | Only right after a planned rotation | The public half of the key that signed until the switch: still published, and its callback tokens still accepted, while they live. Never set it to a leaked key | The old key's public half |
@@ -298,6 +299,15 @@ Put each secret on every Worker the table names, with the same value.
 The secrets file is a flat JSON object of name to value, for example
 `{"ADMIN_SECRET": "…", "VAULT_SECRET": "…", "TOOL_IDENTITY_PRIVATE_JWK": "{\"kty\":\"OKP\",…}"}`. A deploy only adds
 or changes the secrets in the file; it never deletes others.
+
+### Selecting RS256 for runtime access tokens
+
+Leave `TOOL_IDENTITY_PRIVATE_JWK` in place for legacy and callback tokens. For RS256, set
+`TOOL_IDENTITY_RS256_JWKS` on each Worker that signs runtime calls or serves discovery. Store a JSON object
+with a `keys` array. Put the active private RSA JWK first. For rotation, append the next public JWK, wait for
+the JWKS cache to refresh (60 seconds), then promote the new private JWK to the first position and keep the
+old public JWK until outstanding tokens expire (two minutes). Never reuse a key ID. Check that verifiers
+accept RS256 before enabling the setting. It affects every server that selected `rfc9068`.
 
 ### Rotating the tool identity key
 

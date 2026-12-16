@@ -347,7 +347,7 @@ export async function mcpJsonRpcPost(
       throw new ApiError(400, "invalid_tool_auth", "Unsupported MCP authentication");
     }
     const audience = mcpSignedAudience(identity.env, server, safeUrl, identity.agent.tenantId);
-    headers.set("Authorization", `Bearer ${await signToolIdentity(identity.env, identity.agent, audience, identity.call)}`);
+    headers.set("Authorization", `Bearer ${await signToolIdentity(identity.env, identity.agent, audience, identity.call, server.auth.tokenFormat)}`);
   }
 
   const timeoutMs =

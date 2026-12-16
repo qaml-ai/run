@@ -171,7 +171,7 @@ const mcpServerRuntimeSchema = z.object({
   url: z.string().url(),
   headers: z.record(z.string(), z.string()).optional(),
   deferred: z.boolean().optional(),
-  auth: z.object({ type: z.literal("runtime") }).optional(),
+  auth: z.object({ type: z.literal("runtime"), tokenFormat: z.enum(["legacy", "rfc9068"]).optional() }).optional(),
   audience: z.string().optional(),
   allowTools: z.array(z.string()).optional(),
   denyTools: z.array(z.string()).optional(),

@@ -39,6 +39,13 @@ test("native agent tool lists and legacy storage", async (t) => {
   const tools = { builtins: ["bash"] };
 
   for (const resource of ["agents", "definitions"]) {
+    await t.test(`${resource} reject unknown runtime token formats`, async () => {
+      const res = await request(`/v2/${resource}/bad-format`, "PUT", {
+        mcpServers: [{ name: "docs", url: "https://example.com/mcp", auth: { type: "runtime", tokenFormat: "typo" } }],
+      });
+      assert.equal(res.status, 400);
+      assert.equal((await res.json() as { error: { code: string } }).error.code, "invalid_tool_auth");
+    });
     await t.test(`${resource} reject non-array lists on create and update`, async () => {
       const path = `/v2/${resource}/invalid`;
       for (const body of [{ tools }, { mcpServers: {} }, { tools: null }, { mcpServers: "docs" }]) {

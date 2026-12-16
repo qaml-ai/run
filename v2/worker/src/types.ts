@@ -234,6 +234,8 @@ export interface Env {
   CAMELFS_LINEAGE_MAINTENANCE_MIN_BYTES?: string;
   TOOL_IDENTITY_ISSUER?: string;
   TOOL_IDENTITY_PRIVATE_JWK?: string;
+  /** Optional RS256 signing set for RFC 9068 only. First key private, rotation keys public. */
+  TOOL_IDENTITY_RS256_JWKS?: string;
   /** Rotation: the public JWK that will sign next, published in JWKS ahead of the switch (tool-identity.ts). */
   TOOL_IDENTITY_NEXT_PUBLIC_JWK?: string;
   /** Rotation: the public JWK that signed until the switch, published while its tokens live. Never a leaked key. */
@@ -387,7 +389,7 @@ export interface McpServerSpec {
   name: string;
   url: string;
   headers?: Record<string, string>;
-  auth?: { type: "runtime" };
+  auth?: { type: "runtime"; tokenFormat?: "legacy" | "rfc9068" };
   audience?: string;
   /** When set, only these remote tool names are registered. */
   allowTools?: string[];

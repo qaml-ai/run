@@ -133,3 +133,60 @@ describe("MCP audience observe mode", () => {
     assert.equal(await code(verifyToolCallbackToken(broken, token)), "tool_identity_unavailable");
   });
 });
+
+describe("runtime MCP access tokens (V2-L79)", () => {
+  const signing = env({ TOOL_IDENTITY_PRIVATE_JWK: keyPair("ed").privateJwk });
+  const audience = "https://tools.example/mcp";
+  const call = { runId: "r", callId: "c", actor: "member", origin: { channel: "chat" },
+    approval: { input: "yes", by: { id: "admin" }, at: 123 } };
+
+  it("keeps legacy headers and actor semantics unless the server opts in", async () => {
+    for (const format of [undefined, "legacy"] as const) {
+      const token = await signToolIdentity(signing, agent, audience, call, format);
+      const { payload } = await jwtVerify(token, createLocalJWKSet(toolIdentityKeys(signing)), { issuer, audience, typ: "JWT" });
+      assert.equal(payload.act, "member");
+      assert.equal(payload.client_id, undefined);
+    }
+  });
+
+  it("issues typed, audience-bound access tokens for discovery and calls", async () => {
+    const keys = createLocalJWKSet(toolIdentityKeys(signing));
+    const discovery = await signToolIdentity(signing, agent, audience, undefined, "rfc9068");
+    const token = await signToolIdentity(signing, agent, audience, call, "rfc9068");
+    const opts = { issuer, audience, typ: "at+jwt", algorithms: ["EdDSA"],
+      requiredClaims: ["iss", "sub", "aud", "exp", "iat", "jti", "client_id"] };
+    const { payload } = await jwtVerify(token, keys, opts);
+    const listed = (await jwtVerify(discovery, keys, opts)).payload;
+    assert.equal(listed.act, undefined);
+    assert.equal(listed.tcid, undefined);
+    assert.notEqual(listed.jti, payload.jti);
+    assert.equal(payload.exp! - payload.iat!, 120);
+    assert.equal(payload.client_id, "urn:camelrun:tnt_a:agent:agt_1");
+    assert.equal(payload.sub, agent.id);
+    assert.deepEqual(payload.act, { sub: "member" });
+    assert.equal(payload.tcid, call.callId);
+    assert.deepEqual(payload.approval, call.approval);
+    assert.deepEqual(payload.origin, call.origin);
+    await assert.rejects(jwtVerify(token, keys, { ...opts, audience: "https://other.example" }));
+    await assert.rejects(jwtVerify(await signToolIdentity(signing, agent, audience), keys, opts));
+  });
+
+  it("supports RS256 with staged keys while legacy tokens remain Ed25519", async () => {
+    const pair = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const active = { ...pair.privateKey.export({ format: "jwk" }), kid: "rsa" };
+    const next = { ...generateKeyPairSync("rsa", { modulusLength: 2048 }).publicKey.export({ format: "jwk" }), kid: "next" };
+    const configured = { ...signing, TOOL_IDENTITY_RS256_JWKS: JSON.stringify({ keys: [active, next] }) };
+    const jwks = toolIdentityKeys(configured);
+    assert.deepEqual(jwks.keys.map(k => k.kid), ["ed", "rsa", "next"]);
+    assert.deepEqual(Object.keys(jwks.keys[1]!).sort(), ["alg", "e", "kid", "kty", "n", "use"]);
+    const keys = createLocalJWKSet(jwks);
+    await jwtVerify(await signToolIdentity(configured, agent, audience, call, "rfc9068"),
+      keys, { issuer, audience, typ: "at+jwt", algorithms: ["RS256"] });
+    await jwtVerify(await signToolIdentity(configured, agent, audience, call),
+      keys, { issuer, audience, typ: "JWT", algorithms: ["EdDSA"] });
+    for (const bad of ["{", JSON.stringify({ keys: [active, active] }), JSON.stringify({ keys: [next] })]) {
+      assert.equal(await code(signToolIdentity({ ...signing, TOOL_IDENTITY_RS256_JWKS: bad },
+        agent, audience, call, "rfc9068")), "tool_identity_unavailable");
+    }
+  });
+});

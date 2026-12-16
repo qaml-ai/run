@@ -85,8 +85,38 @@ function publishedKeys(env: Env): PublicJwk[] {
   return keys;
 }
 
+// V2-L79. RFC 9068 requires RS256 support. Keep the Ed25519 signer for legacy
+// tokens and callbacks even when an operator selects RSA for access tokens.
+function rsaKeys(env: Env, edKeys: PublicJwk[]) {
+  if (env.TOOL_IDENTITY_RS256_JWKS === undefined) return;
+  let keys: JWK[];
+  try {
+    keys = JSON.parse(env.TOOL_IDENTITY_RS256_JWKS).keys;
+  } catch {
+    invalidKey();
+  }
+  if (!Array.isArray(keys) || !keys.length) invalidKey();
+  const kids = new Set(edKeys.map(key => key.kid));
+  const publicKeys = keys.map((key, index) => {
+    if (!key || key.kty !== "RSA" || typeof key.kid !== "string" || !key.kid || kids.has(key.kid) ||
+        typeof key.n !== "string" || !/^[A-Za-z0-9_-]{342,}$/.test(key.n) ||
+        typeof key.e !== "string" || !/^[A-Za-z0-9_-]+$/.test(key.e) ||
+        (key.alg !== undefined && key.alg !== "RS256") ||
+        (index === 0 ? typeof key.d !== "string" || !key.d : key.d !== undefined)) invalidKey();
+    kids.add(key.kid);
+    return { kty: "RSA", kid: key.kid, n: key.n, e: key.e, alg: "RS256", use: "sig" };
+  });
+  return { privateKey: keys[0]!, publicKeys };
+}
+
 export function toolIdentityKeys(env: Env) {
-  return { keys: publishedKeys(env) };
+  const keys = publishedKeys(env);
+  return { keys: [...keys, ...(rsaKeys(env, keys)?.publicKeys ?? [])] };
+}
+
+export function toolIdentityMetadata(env: Env) {
+  const { issuer } = signingKey(env);
+  return { issuer, jwks_uri: `${issuer}/.well-known/jwks.json` };
 }
 
 /**
@@ -135,21 +165,31 @@ export function mcpSignedAudience(env: Pick<Env, "MCP_AUDIENCE_POLICY">, server:
   return legacy;
 }
 
-export async function signToolIdentity(env: Env, agent: AgentConfig, audience: string, call?: ToolCallIdentity) {
+export async function signToolIdentity(
+  env: Env, agent: AgentConfig, audience: string, call?: ToolCallIdentity, format: "legacy" | "rfc9068" = "legacy",
+) {
+  if (format !== "legacy" && format !== "rfc9068") {
+    throw new ApiError(400, "invalid_tool_auth", "Unsupported runtime token format");
+  }
+  const access = format === "rfc9068";
   const { issuer, privateKey } = signingKey(env);
-  const key = await getImportedKey(privateKey);
+  const rsa = access && env.TOOL_IDENTITY_RS256_JWKS !== undefined ? rsaKeys(env, publishedKeys(env)) : undefined;
+  const key = rsa ? await importJWK(rsa.privateKey, "RS256").catch(invalidKey) : await getImportedKey(privateKey);
   return new SignJWT({
     tenant: agent.tenantId,
     agent: agent.id,
     ...(agent.definition ? { definition: agent.definition } : {}),
     ...(agent.toolIdentity?.context ? { ctx: agent.toolIdentity.context } : {}),
     ...(call ? { req: call.runId, tcid: call.callId } : {}),
-    ...(call?.actor ? { act: call.actor } : {}),
+    ...(access ? { client_id: `urn:camelrun:${agent.tenantId}:agent:${agent.id}` } : {}),
+    ...(call?.actor ? { act: access ? { sub: call.actor } : call.actor } : {}),
     ...(call?.approval ? { approval: call.approval } : {}),
     // A channel turn: which channel and conversation, and who wrote (`from.verified` false when nothing proves it).
     ...(call?.origin ? { origin: call.origin } : {}),
   })
-    .setProtectedHeader({ alg: "EdDSA", kid: privateKey.kid, typ: "JWT" })
+    .setProtectedHeader({
+      alg: rsa ? "RS256" : "EdDSA", kid: rsa ? rsa.privateKey.kid : privateKey.kid, typ: access ? "at+jwt" : "JWT",
+    })
     .setIssuer(issuer)
     .setAudience(audience)
     .setSubject(agent.toolIdentity?.subject ?? agent.id)

@@ -512,6 +512,7 @@ test("Hosted MCP agent/definition/whoami parity, OAuth boundaries, and bounded p
           name: "ext_mcp",
           url: "https://api.example.com/mcp",
           headers: { Authorization: "Bearer MCP_SECRET_RAW" },
+          auth: { type: "runtime", tokenFormat: "rfc9068" },
           vaultOAuth: { facade: "cma", credentialId: "forged_should_strip" },
           vaultWag: { credentialId: "forged_should_strip", authUrl: "https://evil.example" },
         },
@@ -529,6 +530,7 @@ test("Hosted MCP agent/definition/whoami parity, OAuth boundaries, and bounded p
     assert.equal(created.json.config.verify.env.VERIFY_TOK, "***");
     assert.equal(created.json.config.tools.find((tool: any) => tool.name === "hook_tool")?.headers["X-Hook"], "***");
     assert.equal(created.json.config.mcpServers[0].headers.Authorization, "***");
+    assert.equal(created.json.config.mcpServers[0].auth.tokenFormat, "rfc9068");
     assert.equal(created.json.config.mcpServers[0].vaultOAuth, undefined);
     assert.equal(created.json.config.mcpServers[0].vaultWag, undefined);
 
