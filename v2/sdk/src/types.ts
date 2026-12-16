@@ -987,7 +987,7 @@ export type ScheduleCreateInput = {
   | { prompt: string; workflow?: never }
   | { prompt?: never; workflow: { input?: unknown; budgetUsd?: number } & ({ code: string; codeRef?: never } | { codeRef: string; code?: never }) }
 );
-export interface AgentSchedule { id: string; prompt: string; workflow?: { codeRef?: string; budgetUsd?: number }; cron?: string | null; cronExpr?: string | null; timeZone?: string; intervalSeconds?: number | null; nextDueAt?: number | null; nextRunAt?: number | null; enabled?: boolean; }
+export interface AgentSchedule { id: string; lastWorkflowId?: string; lastTaskId?: string; prompt: string; workflow?: { codeRef?: string; budgetUsd?: number }; cron?: string | null; cronExpr?: string | null; timeZone?: string; intervalSeconds?: number | null; nextDueAt?: number | null; nextRunAt?: number | null; enabled?: boolean; }
 export interface WorkflowPerModelUsage {
   steps: number;
   costUsd: number;

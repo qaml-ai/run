@@ -271,6 +271,9 @@ describe("run_workflow over Hosted MCP (workerd)", { timeout: 300_000 }, () => {
     const list = await rpc("tools/list", {});
     const tool = list.result.tools.find((t: { name: string }) => t.name === "run_workflow");
     assert.ok(tool, "run_workflow is listed");
+    const listing = list.result.tools.find((t: { name: string }) => t.name === "list_workflows");
+    assert.equal(listing.annotations.readOnlyHint, true);
+    assert.equal(listing.annotations.destructiveHint, false);
     assert.ok(tool.inputSchema.required.includes("budgetUsd"));
     assert.ok(tool.inputSchema.required.includes("code"));
     assert.equal(tool.inputSchema.properties.budgetUsd.maximum, 50);
@@ -449,6 +452,10 @@ describe("run_workflow over Hosted MCP (workerd)", { timeout: 300_000 }, () => {
     }
     const full = await api("GET", `/v2/workflows/${big.json.taskId}`);
     assert.equal(full.json.result.length, 300000, "REST has the whole record");
+    const page = await call("list_workflows", { agent: "workflow-host" });
+    assert.ok(Buffer.byteLength(page.text) <= 41_000);
+    assert.equal(page.json.workflows[0].taskId, big.json.taskId);
+    assert.match(page.json.workflows[0].truncated.result, /task_status/);
 
     const slow = await call("run_workflow", { code: "await wf.sleep(9000); return 'late';", budgetUsd: 1 });
     const res = await fetch(`${base}/v2/mcp`, {
@@ -697,6 +704,24 @@ describe("run_workflow over Hosted MCP (workerd)", { timeout: 300_000 }, () => {
     });
     assert.equal(fired.status, "completed", fired.error?.code);
     assert.equal(fired.result, "scheduled via oauth");
+
+    const args = { agent: "workflow-host", status: "completed", limit: 1 };
+    const page = await call("list_workflows", args, bearer);
+    assert.equal(page.isError, false, page.text);
+    assert.equal(page.json.workflows.length, 1);
+    const [latest] = page.json.workflows;
+    assert.equal(latest.workflowId, fired.workflowId);
+    assert.equal(latest.result, fired.result);
+    assert.equal(latest.status, fired.status);
+    assert.equal(latest.costUsd, fired.costUsd);
+    assert.equal(latest.logs, undefined);
+    const poll = await call("task_status", { taskId: latest.taskId }, bearer);
+    assert.equal(poll.json.result, fired.result);
+    const older = await call("list_workflows", { ...args, cursor: page.json.nextCursor }, bearer);
+    assert.equal(older.json.workflows[0].taskId, run.json.taskId);
+    assert.equal(older.json.nextCursor, undefined);
+    const failed = await call("list_workflows", { ...args, status: "failed" }, bearer);
+    assert.deepEqual(failed.json.workflows, []);
   });
 
   it("never reads or stops another account's workflow", async () => {
@@ -713,6 +738,8 @@ describe("run_workflow over Hosted MCP (workerd)", { timeout: 300_000 }, () => {
     // The other account's own workflow host (once it has one) does not have it either.
     const theirs = await call("run_workflow", { code: "return 1;", budgetUsd: 1, waitSeconds: 10 }, otherKey);
     assert.equal(theirs.json.status, "completed", theirs.text);
+    const listed = await call("list_workflows", { agent: "workflow-host" }, otherKey);
+    assert.deepEqual(listed.json.workflows.map((w: { taskId: string }) => w.taskId), [theirs.json.taskId]);
     const cross = await call("task_cancel", { taskId }, otherKey);
     assert.match(cross.text, /workflow_not_found/);
     const otherAll = await call("cancel_all", { confirm: true }, otherKey);

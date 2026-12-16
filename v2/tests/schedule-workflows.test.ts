@@ -80,7 +80,10 @@ test("schedule workflows through REST and hosted MCP", async (t) => {
     const { schedules } = (await api("GET", path)).json;
     assert.equal(schedules.length, 2);
     assert.ok(schedules.every((s: { enabled: boolean }) => !s.enabled));
-    assert.deepEqual(schedules.find((s: { id: string }) => s.id === created.json.id), { ...created.json, nextDueAt: 1, enabled: false });
+    const [{ workflowId }] = (await api("GET", `/v2/agents/${agent}/workflows`)).json.workflows;
+    assert.deepEqual(schedules.find((s: { id: string }) => s.id === created.json.id), {
+      ...created.json, nextDueAt: 1, enabled: false, lastWorkflowId: workflowId, lastTaskId: `workflow:${agent}:${workflowId}`,
+    });
   });
 
   await t.test("a transient permission check failure preserves the one-shot until a retry", async () => {
@@ -116,10 +119,19 @@ test("schedule workflows through REST and hosted MCP", async (t) => {
     assert.equal(schedule.prompt, "");
     assert.deepEqual(await fire(host.id, 1), [42]);
     assert.deepEqual(await fire(host.id, 2), [42, 42]);
+    const [latest, prior] = (await api("GET", `/v2/agents/${host.key}/workflows`)).json.workflows;
+    const [rest] = (await api("GET", `/v2/agents/${host.key}/schedules`)).json.schedules;
+    const [mcp] = (await call("list_schedules", { agent: host.key })).json.schedules;
+    for (const row of [rest, mcp]) {
+      assert.equal(row.lastWorkflowId, latest.workflowId);
+      assert.notEqual(row.lastWorkflowId, prior.workflowId);
+      assert.equal(row.lastTaskId, `workflow:${host.key}:${latest.workflowId}`);
+    }
     const replaced = await call("add_schedule", { ...args, text: "check the inbox" });
     assert.equal(replaced.isError, false);
     const [current] = (await api("GET", `/v2/agents/${host.key}/schedules`)).json.schedules;
     assert.equal(current.prompt, "check the inbox");
     assert.equal(current.workflow, undefined);
+    assert.equal(current.lastTaskId, undefined);
   });
 });

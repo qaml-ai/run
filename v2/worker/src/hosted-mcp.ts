@@ -26,6 +26,7 @@ import { registerAccountTools } from "./hosted-mcp-account.ts";
 import { registerIntegrationTools } from "./hosted-mcp-integrations.ts";
 import { DECIDE_DOC } from "./decision-docs.ts";
 import { saveAgentSchedule } from "./workflow-routes.ts";
+import { workflowTaskId } from "./lib/workflow-notify.ts";
 import { MCP_BUDGET_POLICY, followWorkflowTask, registerWorkflowTools, WORKFLOW_MCP_INSTRUCTIONS, RUN_WORKFLOW_DOC } from "./hosted-mcp-workflows.ts";
 import { boundReplayPointsReply, fitPrefix, prettyBytes, EVALS_MCP_DOC, EVALS_MCP_INSTRUCTIONS, registerEvalTools } from "./hosted-mcp-evals.ts";
 import { startReplay } from "./evals/routes.ts";
@@ -141,7 +142,7 @@ Available topics (call read_docs with topic, or read MCP resource camelrun://doc
 - evals: User-defined eval sets, offline comparisons and live experiments
 - auth: API keys, agent tokens, and RFC 9728 discovery metadata
 - decisions: Classify inputs in codemode, workflows or utilities_run
-- workflows: run_workflow
+- workflows: run_workflow, list_workflows
 
 Full docs: https://run.camelai.com/llms.txt · https://run.camelai.com/SKILL.md · https://camelai.com/docs/camelrun/overview`,
 
@@ -1886,6 +1887,25 @@ export function createTenantMcpServer(
   registerCodingTools({ env, ctx, auth, runCreds, tenantStub, publicOrigin, register: register as never, upsertAgent, followRun: followAndSummarizeRun as never });
 
   // ---- Workflows (hosted-mcp-workflows.ts) ----
+  registerAgent("list_workflows", "List agent workflows",
+    "Newest workflows first, including scheduled runs. Pass nextCursor as cursor for older results. Use task_status with a taskId for details.",
+    {
+      status: z.enum(["running", "parked", "idle", "completed", "stopped", "failed"]).optional(),
+      limit: z.number().int().min(1).max(200).optional(),
+      cursor: z.string().min(1).optional(),
+    }, readAnn, async ({ status, limit = 50, cursor }, { entry, stub }) => {
+      const { workflows, nextCursor } = await stub.listWorkflows({ status, limit, cursor, readOnly: true });
+      const rows = workflows.map(({ workflowId, name, status, startedAt, endedAt, costUsd, result, error }) =>
+        boundRunReply({
+          taskId: workflowTaskId(entry.key ?? entry.id, workflowId), workflowId, name, status, startedAt, endedAt, costUsd, result, error,
+        }, MAX_RUN_REPLY_BYTES, row => ({ workflows: [row], nextCursor: workflowId }), { result: "call task_status" }));
+      const page = (n: number) => ({
+        workflows: rows.slice(0, n),
+        nextCursor: n < rows.length ? workflows[n - 1]?.workflowId : nextCursor,
+      });
+      return page(fitPrefix(rows, 1, n => prettyBytes(page(n)) <= MAX_RUN_REPLY_BYTES));
+    }, "agent:read");
+
   registerWorkflowTools({ env, auth, tenantStub, publicOrigin, register: register as never, upsertAgent });
 
   // ---- Account & metadata (hosted-mcp-account.ts) ----

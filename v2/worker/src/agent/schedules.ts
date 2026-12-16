@@ -1,6 +1,7 @@
 // AgentDO schedules.
 import type { Agent } from "./context.ts";
 import { CamelFsClient } from "../camelfs.ts";
+import { workflowTaskId } from "../lib/workflow-notify.ts";
 import { compileWorkflowCode } from "../lib/workflow-validate.ts";
 import { assertScope } from "../lib/scopes.ts";
 import type { WorkflowRunnerAuth } from "../swarm/workflow-step.ts";
@@ -22,7 +23,7 @@ export interface ScheduleBody {
   workflow?: { code?: string; codeRef?: string; input?: unknown; budgetUsd?: number };
 }
 
-type SavedWorkflow = NonNullable<ScheduleRecord["workflow"]> & { input?: unknown; runnerAuth: WorkflowRunnerAuth };
+type SavedWorkflow = NonNullable<ScheduleRecord["workflow"]> & { lastWorkflowId?: string; input?: unknown; runnerAuth: WorkflowRunnerAuth };
 
 async function snapshotWorkflow(t: Agent, request: NonNullable<ScheduleBody["workflow"]>, runnerAuth: WorkflowRunnerAuth) {
   const { codeRef, budgetUsd, input } = request;
@@ -82,6 +83,10 @@ export async function listSchedules(t: Agent): Promise<{ schedules: ScheduleReco
     const workflow = r.workflow_json ? JSON.parse(r.workflow_json) as SavedWorkflow : null;
     return {
       ...(workflow ? { workflow: { codeRef: workflow.codeRef, budgetUsd: workflow.budgetUsd } } : {}),
+      ...(workflow?.lastWorkflowId ? {
+        lastWorkflowId: workflow.lastWorkflowId,
+        lastTaskId: workflowTaskId(t.requireConfig().key, workflow.lastWorkflowId),
+      } : {}),
       id: r.id,
       intervalSeconds: r.interval_seconds,
       cronExpr: r.cron_expr,

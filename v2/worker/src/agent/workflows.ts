@@ -44,7 +44,6 @@ import {
   type WorkflowInflightEnvelope,
   type WorkflowRecord,
   type WorkflowSettledWaitStep,
-  type WorkflowStatus,
 } from "../workflows.ts";
 import {
   abortWorkflowController,
@@ -486,8 +485,9 @@ export async function runWorkflow(t: Agent, body: RunWorkflowBody, insideActiveR
   return started;
 }
 
-export async function listWorkflows(t: Agent, opts?: { limit?: number; status?: WorkflowStatus }): Promise<{ workflows: WorkflowRecord[] }> {
-  return listWorkflowsCtrl(t, readWorkflowRecord, opts);
+export async function listWorkflows(t: Agent, opts?: Parameters<typeof listWorkflowsCtrl>[2]) {
+  // Reading a snapshot for MCP must not resume interrupted workflows.
+  return listWorkflowsCtrl(t, opts?.readOnly ? readWorkflowRecordRaw : readWorkflowRecord, opts);
 }
 
 export async function cancelWorkflow(t: Agent, workflowId: string): Promise<WorkflowRecord> {

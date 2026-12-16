@@ -1757,22 +1757,23 @@ export function resumeWorkflow(
 export function listWorkflows(
   t: Agent,
   readRecord: (t: Agent, id: string) => WorkflowRecord | null,
-  opts?: { limit?: number; status?: WorkflowStatus },
-): { workflows: WorkflowRecord[] } {
+  opts?: { limit?: number; status?: WorkflowStatus; cursor?: string; readOnly?: boolean },
+): { workflows: WorkflowRecord[]; nextCursor?: string } {
   t.ensureSql();
   const limit = Math.max(1, Math.min(200, Math.floor(opts?.limit ?? 50)));
   const rows = t.ctx.storage.sql
     .exec<{ id: string }>(
-      `SELECT id FROM workflow_runs ORDER BY started_at DESC LIMIT ?1`,
-      limit,
+      `SELECT id FROM workflow_runs WHERE (?2 IS NULL OR status = ?2)
+       AND (?3 IS NULL OR (started_at, id) < (SELECT started_at, id FROM workflow_runs WHERE id = ?3))
+       ORDER BY started_at DESC, id DESC LIMIT ?1`,
+      opts?.readOnly ? limit + 1 : limit, opts?.status ?? null, opts?.cursor ?? null,
     )
     .toArray();
   const workflows: WorkflowRecord[] = [];
   for (const row of rows) {
+    if (workflows.length === limit) return { workflows, nextCursor: workflows[limit - 1]!.workflowId };
     const rec = readRecord(t, row.id);
-    if (!rec) continue;
-    if (opts?.status && rec.status !== opts.status) continue;
-    workflows.push(rec);
+    if (rec) workflows.push(rec);
   }
   return { workflows };
 }

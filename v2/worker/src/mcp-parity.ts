@@ -15,7 +15,7 @@ export type AllowCategory = "planned" | "in_flight" | "compat_only" | "held_back
 export const MCP_ALLOWLIST_RATCHET = {
   memory_history_stores: 0,
   dreams: 0,
-  repos_swarms_agents: 2,
+  repos_swarms_agents: 1,
   channels_webhooks: 0,
   voice_media_utils: 0,
   account_team: 0,
@@ -203,7 +203,7 @@ export const MCP_ROUTE_PARITY: Record<string, RouteParityEntry> = {
 
   // ---- Workflows (9) ----
   "POST /v2/agents/:idOrKey/workflows": "run_workflow",
-  "GET /v2/agents/:idOrKey/workflows": { allow: "planned: feat/mcp-repos-swarms-agents", category: "planned", ratchet: "repos_swarms_agents" },
+  "GET /v2/agents/:idOrKey/workflows": "list_workflows",
   "GET /v2/agents/:idOrKey/workflows/:workflowId": ["task_status","task_result"],
   "POST /v2/agents/:idOrKey/workflows/:workflowId/cancel": "task_cancel",
   "POST /v2/agents/:idOrKey/workflows/:workflowId/resume": { allow: "planned: feat/mcp-repos-swarms-agents", category: "planned", ratchet: "repos_swarms_agents" },

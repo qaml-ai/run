@@ -811,7 +811,13 @@ export async function runPeriodicTasks(t: Agent): Promise<void> {
       }
       try {
         if (workflow) {
-          await t.runWorkflow(workflow);
+          const { workflowId } = await t.runWorkflow(workflow);
+          // Do not attach a late start to a replacement schedule.
+          t.ctx.storage.sql.exec(
+            `UPDATE schedules SET workflow_json = json_set(workflow_json, '$.lastWorkflowId', ?1)
+             WHERE id = ?2 AND workflow_code = ?3 AND workflow_json = ?4`,
+            workflowId, id, sch.workflow_code, sch.workflow_json,
+          );
         } else {
           await t.startRun({ prompt: sch.prompt, wait: false, supersedeInputs: false }, { origin: "schedule" });
         }
