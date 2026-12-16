@@ -863,10 +863,15 @@ test("codemode executes tools.apply_patch with a single patch string", async t =
   t.after(() => harness.close(BACKGROUND_CONTEXT));
   const root = await harness.root(BACKGROUND_CONTEXT, { agent: { model: { provider: "mock", modelId: "default" } } });
   const patch = "*** Begin Patch\n*** Add File: result\n+created\n*** End Patch";
-  const code = `return await tools.apply_patch(${JSON.stringify({ patch })})`;
+  const bare = patch.replace("result", "bare");
+  const code = `
+    await tools.apply_patch(${JSON.stringify({ patch })})
+    return await tools.apply_patch(${JSON.stringify(bare)})
+  `;
   const sub = await root.submit({ type: "input", content: `[CALL:codemode(${JSON.stringify({ code })})]` }, BACKGROUND_CONTEXT);
   assert.equal((await sub.wait(BACKGROUND_CONTEXT)).status, "done");
   assert.equal(client.files.get("result"), "created\n");
+  assert.equal(client.files.get("bare"), "created\n");
 });
 
 test("Phase 2: pi-durable Harness runs coding tools (write -> edit -> read) and skills section", async (t) => {

@@ -192,7 +192,7 @@ export declare namespace tools {
 
   function read(args: { path: string; offset?: number; limit?: number; at?: string }): Promise<string>;
   /** Apply a V4A patch to workspace files on supported GPT models. */
-  function apply_patch(args: { patch: string }): Promise<string>;
+  function apply_patch(args: string | { patch: string }): Promise<string>;
   function write(args: { path: string; content: fs.Content }): Promise<string>;
   /** For a workspace image, returns a data URL suitable for image(). */
   function read(path: string): Promise<string>;

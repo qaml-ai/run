@@ -24,7 +24,7 @@ import {
   type ToolRegistration,
 } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
-import { obj, str } from "@earendil-works/pi-schema";
+import { obj, opt, str } from "@earendil-works/pi-schema";
 import type { CodemodeBarrierCallState } from "../worker/src/lib/codemode-park-policy.ts";
 import {
   CODEMODE_ATTACHMENT_TTL_MS,
@@ -240,7 +240,14 @@ async function hintHarness(t: TestContext) {
       return { output: [{ type: "text", text: "posted" }] };
     },
   });
-  registry.install(defineExtension({ name: "bot", tools: [post as unknown as ToolRegistration] }));
+  const reply = defineTool({
+    name: "reply", description: "Reply in a thread", parameters: obj({ text: str(), thread: opt(str()) }),
+    async execute({ text }) {
+      posts.push(text);
+      return { output: [{ type: "text", text: "sent" }] };
+    },
+  });
+  registry.install(defineExtension({ name: "bot", tools: [post, reply] as unknown as ToolRegistration[] }));
   registry.install(createCamelRunCodemodeExtension({ remote: makeTrackedRemote(await wasmPromise).remoteFactory }));
   const harness = await Harness.open(new MemoryStorage(), { models, registry }, BACKGROUND_CONTEXT);
   t.after(() => harness.close(BACKGROUND_CONTEXT));
@@ -252,6 +259,17 @@ async function hintHarness(t: TestContext) {
   };
   return { run, posts };
 }
+
+test("codemode wraps only matching bare arguments for a single required property", async t => {
+  const { run, posts } = await hintHarness(t);
+  assert.equal((await run('return tools.bot__post_in_chat("hello")')).isError, false);
+  for (const code of ['return tools.reply("ambiguous")', 'return tools.bot__post_in_chat(42)']) {
+    const result = await run(code);
+    assert.ok(result.isError, result.text);
+    assert.match(result.text, /Validation failed for tool.*expected object/s);
+  }
+  assert.deepEqual(posts, ["hello"]);
+});
 
 test("codemode locates premature quotes in the submitted JavaScript", async t => {
   const { run } = await hintHarness(t);

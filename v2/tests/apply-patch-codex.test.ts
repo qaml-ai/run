@@ -175,8 +175,10 @@ test("Codex verifies the effective source path and rejects repeated operations o
   const files = { "/workspace/source.txt": "session directory content\n" };
   const resolve = (path: string) => path.startsWith("/") ? path : `/workspace/${path}`;
   const body = "*** Update File: source.txt\n@@\n-session directory content\n+updated session directory content";
-  await assert.rejects(apply(files, wrap(`${body}\n*** Delete File: /workspace/source.txt`), resolve),
-    { message: "invalid patch: multiple operations target /workspace/source.txt" });
+  const message = "invalid patch: multiple operations target /workspace/source.txt\n" +
+    "Use a single '*** Update File: <path>' for that path, or split the operations into separate patches.";
+  await assert.rejects(apply(files, wrap(`${body}\n*** Delete File: /workspace/source.txt`), resolve), { message });
+  await assert.rejects(apply(files, wrap("*** Delete File: source.txt\n*** Add File: source.txt\n+new"), resolve), { message });
   assert.equal(await apply(files, wrap(body), resolve), summary("M source.txt"));
   assert.equal(files["/workspace/source.txt"], "updated session directory content\n");
 });
