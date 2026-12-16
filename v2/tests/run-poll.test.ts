@@ -195,6 +195,50 @@ describe("task handles", () => {
 });
 
 describe("event cursor", () => {
+  it("replaces MCP progress immediately, including a reset inside the one-second throttle", async () => {
+    const run = { id: "run_1", status: "running", inputs: [] } as unknown as RunRecord;
+    const frames = [
+      ev(1, "text_delta", { delta: "old" }), ev(2, "text_reset", { text: "" }),
+      ev(3, "text_delta", { delta: "draft" }), ev(4, "text_reset", { text: "kept " }),
+      ev(5, "text_delta", { delta: "reply" }), ev(6, "run_completed"),
+    ];
+    const socket = {
+      accept() {}, close() {},
+      addEventListener(name: string, callback: (frame: { data: string }) => void) {
+        if (name !== "message") return;
+        for (const event of frames) callback({ data: JSON.stringify({ type: "event", runId: run.id, event }) });
+      },
+    };
+    let reads = 0;
+    const stub = {
+      async getRun() { return ++reads === 1 ? run : { ...run, status: "completed" }; },
+      async fetch() { return { status: 101, webSocket: socket }; },
+    };
+    const messages: string[] = [];
+    const result = await followAgentRun(stub as never, run, {
+      requestId: 1, signal: new AbortController().signal, _meta: { progressToken: "p1" },
+      async sendNotification(n) { messages.push((n.params as { message: string }).message); },
+    });
+    assert.equal(result.kind, "settled");
+    assert.deepEqual(messages, ["old", "Working…", "draft", "kept ", "kept reply"]);
+  });
+
+  it("polls replace stale previews across tools and cursors, retaining even an empty reset", () => {
+    const events = [
+      ev(1, "text_delta", { delta: "old" }), ev(2, "tool_call_start", { name: "bash" }),
+      ev(3, "text_delta", { delta: "draft" }), ev(4, "text_reset", { text: "kept " }),
+      ev(5, "text_delta", { delta: "reply" }),
+    ];
+    const replacement = { seq: 5, type: "text_reset", text: "kept reply" };
+    assert.deepEqual(compactRunEvents(events, 0).newEvents, [
+      { seq: 2, type: "tool_call_start", tool: "bash" }, replacement,
+    ]);
+    assert.deepEqual(compactRunEvents(events, 3).newEvents, [replacement]);
+    assert.deepEqual(compactRunEvents(events, 4).newEvents, [{ seq: 5, type: "text", text: "reply" }]);
+    assert.deepEqual(compactRunEvents([ev(6, "text_reset", { text: "" })], 5).newEvents,
+      [{ seq: 6, type: "text_reset", text: "" }]);
+  });
+
   it("resumes after the cursor and coalesces streamed text", () => {
     const events = [
       ev(1, "run_started"),

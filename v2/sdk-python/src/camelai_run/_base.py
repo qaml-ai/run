@@ -346,7 +346,7 @@ class _BaseRunStream:
 
     @property
     def text(self) -> str:
-        """The ``text_delta`` text received so far."""
+        """The current preview, replaced on reset and reconciled with the completed run."""
         return "".join(self._text)
 
     @property
@@ -364,10 +364,13 @@ class _BaseRunStream:
         return not (0 < seq <= cursor)
 
     def _observe(self, event: AgentEvent) -> None:
-        if event["type"] == "text_delta":
-            data = event.get("data")
-            if isinstance(data, dict) and isinstance(data.get("delta"), str):
-                self._text.append(data["delta"])
+        data = event.get("data")
+        if not isinstance(data, dict):
+            return
+        if event["type"] == "text_delta" and isinstance(data.get("delta"), str):
+            self._text.append(data["delta"])
+        elif event["type"] in ("text_reset", "run_completed") and isinstance(data.get("text"), str):
+            self._text = [data["text"]]
 
     def _step(self, event: Optional[AgentEvent], run_id: str, cursor: int) -> Optional[Tuple[AgentEvent, int, bool]]:
         if event is None or not self._accept(event, run_id, cursor):
@@ -377,6 +380,8 @@ class _BaseRunStream:
 
     def _finish(self, final: RunRecord) -> None:
         self._result = final
+        if final["status"] == "completed" and "text" in final:
+            self._text = [final["text"]]
         if final["status"] == "failed" and self._throw_on_error:
             raise run_failure(final)
 

@@ -120,8 +120,11 @@ curl -N "$BASE/v2/agents/quickstart/events?after=0" -H "$AUTH" -H "Accept: text/
 
 ```ts
 const stream = agent.stream("Now one about forks.");
-for await (const event of stream) if (event.type === "text_delta") process.stdout.write((event.data as { delta: string }).delta);
-console.log((await stream.result).status);
+for await (const event of stream) {
+  // A UI can replace its preview with stream.text on each text_delta or text_reset.
+  if (event.type === "tool_call_start") console.error("Using a tool…");
+}
+console.log((await stream.result).text);
 ```
 
 The run record is the source of truth, and events are for display. Fetch a run

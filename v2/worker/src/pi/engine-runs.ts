@@ -832,7 +832,7 @@ export async function abortRuns(t: Engine, body?: { keepQueued?: boolean; supers
     );
   }
 
-  // V2-L75. Start cancellation before waiting for Pi to unwind: an inline send_message
+  // V2-L76. Start cancellation before waiting for Pi to unwind: an inline send_message
   // can itself be waiting for one of these runs. Only launch records confer ownership.
   const children = activeOrPaused.flatMap(({ id }) => t.host.ctx.storage.sql
     .exec<{ agentId: string; runId: string }>(

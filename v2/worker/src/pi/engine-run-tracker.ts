@@ -64,13 +64,6 @@ function extractAssistantToolCalls(msg: AssistantMessage): ToolCall[] {
   return msg.content.filter((b): b is ToolCall => b.type === "toolCall");
 }
 
-function commonPrefixLength(left: string, right: string): number {
-  const limit = Math.min(left.length, right.length);
-  let length = 0;
-  while (length < limit && left[length] === right[length]) length += 1;
-  return length;
-}
-
 function tryParseStructuredOutput(text: string): unknown {
   const parsed = parseStructuredAnswer(text);
   return parsed.ok ? parsed.value : null;
@@ -167,7 +160,7 @@ export function getOrRehydrateActiveTracker(t: Engine): ActiveRunTracker | null 
     // preview before Pi resumes. The new sequence is above its entire reserved range.
     if (tracker.generationTaskId !== null && tracker.partialTextLen > 0) {
       tracker.attemptTextStart = tracker.accumulatedText.length;
-      t.host.broadcastEphemeralEvent(row.id, "text_reset", { text: tracker.accumulatedText });
+      broadcastRunProgress(t, tracker, [textReset(tracker)]);
     }
     if (canAttachTracker(t, tracker) && t.harness.isActive()) {
       t.trackSubmissionSettlement(tracker, t.host.hasEventSubscribers());
@@ -653,26 +646,22 @@ function startGenerationAttempt(tracker: ActiveRunTracker, taskId: number, attem
   tracker.nextTextCheckpointAt = undefined;
 }
 
+function textReset(tracker: ActiveRunTracker): RunProgressEvent {
+  return { type: "text_reset", data: { text: tracker.accumulatedText, generationTextStart: tracker.generationTextStart } };
+}
+
 function appendGenerationText(tracker: ActiveRunTracker, text: string, events: RunProgressEvent[], committed: boolean): void {
-  let earlier = tracker.accumulatedText.slice(tracker.generationTextStart, tracker.attemptTextStart);
-  // A retried generation can disagree with its saved prefix. Keep earlier steps
-  // and replace just the interrupted answer once the disagreement is known.
+  // A retry can commit without a live frame. Compare its full answer with
+  // everything shown for this generation, even the last attempt's live suffix.
+  const earlier = tracker.accumulatedText.slice(tracker.generationTextStart, committed ? undefined : tracker.attemptTextStart);
+  let published = Math.max(tracker.partialTextLen, earlier.length);
   if (earlier && !text.startsWith(earlier) && (committed || !earlier.startsWith(text))) {
     tracker.accumulatedText = tracker.accumulatedText.slice(0, tracker.generationTextStart);
     tracker.attemptTextStart = tracker.generationTextStart;
-    tracker.partialTextLen = 0;
-    earlier = "";
-    events.push({ type: "text_reset", data: { text: tracker.accumulatedText } });
+    tracker.partialTextLen = published = 0;
+    events.push(textReset(tracker));
   }
-  let published = tracker.partialTextLen;
-  if (committed && published > 0) {
-    // A retry may have committed without a live frame. Verify the prefix instead of
-    // assuming that this assistant entry came from the last observed attempt.
-    const suffix = tracker.accumulatedText.slice(tracker.attemptTextStart);
-    const prefix = earlier.slice(0, Math.max(0, published - suffix.length));
-    published = commonPrefixLength(text, prefix + suffix);
-  }
-  const delta = text.slice(Math.max(published, commonPrefixLength(text, earlier)));
+  const delta = text.slice(published);
   tracker.partialTextLen = Math.max(tracker.partialTextLen, text.length);
   if (delta) {
     tracker.accumulatedText += delta;
@@ -770,8 +759,11 @@ export function streamPartial(t: Engine, taskId: number, message: AssistantMessa
   if (!tracker || tracker.settled) return;
   if (!message) {
     if (tracker.generationTaskId === taskId) {
+      const changed = tracker.accumulatedText.length > tracker.attemptTextStart;
       tracker.accumulatedText = tracker.accumulatedText.slice(0, tracker.attemptTextStart);
       tracker.partialTextLen = 0;
+      tracker.nextTextCheckpointAt = undefined;
+      if (changed) publishLiveProgress(t, tracker, [textReset(tracker)]);
     }
     return;
   }
@@ -788,11 +780,17 @@ export function streamPartial(t: Engine, taskId: number, message: AssistantMessa
 // first prefix of each attempt, then checkpoint at most every five seconds.
 // Tools, resets, committed entries and billing still have their own barriers.
 function publishLiveProgress(t: Engine, tracker: ActiveRunTracker, events: RunProgressEvent[]): void {
-  if (!events.length) return;
+  if (!events.length || tracker.aborted || tracker.settled) return;
   const now = Date.now();
   if (events.length !== 1 || events[0]!.type !== "text_delta" || now >= (tracker.nextTextCheckpointAt ?? 0)) {
     if (!persistStreamProgress(t, tracker, events)) return;
     if (events.some(event => event.type === "text_delta")) tracker.nextTextCheckpointAt = now + 5_000;
+  } else {
+    // V2-L75. Even a frame between checkpoints must pass the same status
+    // check as the guarded UPDATE. No await between this read and fanout.
+    if (!t.host.ctx.storage.sql.exec(
+      "SELECT 1 FROM runs WHERE id = ? AND status IN ('running', 'input_required')", tracker.runId,
+    ).toArray().length) return;
   }
   broadcastRunProgress(t, tracker, events);
 }

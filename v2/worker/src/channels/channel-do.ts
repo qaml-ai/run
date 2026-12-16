@@ -1,4 +1,5 @@
 import { forwardAdmission } from "../admission-events.ts";
+import { createHash } from "node:crypto";
 import { DurableObject } from "cloudflare:workers";
 import { bytesToBase64 } from "../camelfs/objects.ts";
 import { configJsonNeedsSealing, sealConfigJson } from "../lib/tool-header-seal.ts";
@@ -94,6 +95,14 @@ export interface ChannelLogEvent extends Who {
   outcome: string;
   detail: string | null;
   changed?: string[];
+}
+
+// V2-L75. A terminal event can beat the coalesced reset to ChannelDO. Store a
+// digest in the existing stream_text column so we can check the prefix after eviction.
+const previewDigest = (text: string) => createHash("sha256").update(text).digest("hex");
+
+function extendsPreview(turn: TurnRow, text: string): boolean {
+  return text.length >= turn.stream_len && previewDigest(text.slice(0, turn.stream_len)) === turn.stream_text;
 }
 
 interface TurnRow {
@@ -1543,14 +1552,20 @@ export class ChannelDO extends DurableObject<Env> {
       if (turn.stream_ref && turn.stream_mode === "native") {
         this.enqueue(turn.target_key, turn.run_id, { op: "stream_end", ref: turn.stream_ref, text: "", streamLen: turn.stream_len });
       }
+      if (turn.stream_ref && adapter.delete && (turn.stream_mode === "edit" || adapter.stream?.appendOnly)) {
+        this.enqueue(turn.target_key, turn.run_id, { op: "delete", ref: turn.stream_ref });
+      }
       // Nothing is posted, so nothing replaces the status line: clear it.
       await this.clearStatus(adapter, turn);
       this.log("turn", quiet ? "quiet_reply" : "empty_reply", { detail: turn.run_id });
       return;
     }
     if (turn.stream_ref && turn.stream_mode === "native") {
-      this.enqueue(turn.target_key, turn.run_id, { op: "stream_end", ref: turn.stream_ref, text, streamLen: turn.stream_len });
-      return;
+      const replace = adapter.stream?.appendOnly && !extendsPreview(turn, text);
+      this.enqueue(turn.target_key, turn.run_id, { op: "stream_end", ref: turn.stream_ref, text: replace ? "" : text, streamLen: turn.stream_len });
+      if (!replace) return;
+      // The ordered outbox stops the native stream before editing the same reply.
+      turn.stream_mode = "edit";
     }
     const chunks = splitMarkdown(text, max);
     const rest = turn.stream_ref && turn.stream_mode === "edit"
@@ -1604,33 +1619,42 @@ export class ChannelDO extends DurableObject<Env> {
     if (!active) return;
     cfg = active.cfg;
     const ctx = active.ctx;
-    if (message.status && adapter.typing && !message.text) {
+    if (!turn.stream_ref && message.status && adapter.typing && !message.text) {
       await adapter.typing(ctx, target, message.status).catch(() => {});
       this.sql().exec("UPDATE turns SET last_edit_at = ?2, status_text = ?3, typing_at = ?2 WHERE run_id = ?1", turn.run_id, now, message.status.slice(0, 100));
       return;
     }
-    const text = message.text;
-    if (!text.trim() || text.length <= turn.stream_len) return;
-    // Where the agent may answer `[quiet]`, nothing starts showing until the text can no longer be exactly that.
-    if (!turn.stream_ref && turn.quiet_ok && mayBecomeQuiet(text)) return;
+    // An empty reset must clear a visible draft. Chat platforms require
+    // nonempty edits, so show a placeholder until the next text arrives.
+    const hidden = !message.text.trim() || (turn.quiet_ok && mayBecomeQuiet(message.text));
+    if (!turn.stream_ref && hidden) return;
+    const text = hidden ? "…" : message.text;
+    const digest = previewDigest(text);
+    if (digest === turn.stream_text) return;
     const max = adapter.manifest.capabilities.maxTextLength;
-    const mode = turn.stream_mode ?? (adapter.stream ? "native" : adapter.manifest.capabilities.edit ? "edit" : "none");
+    let mode = turn.stream_mode ?? (adapter.stream ? "native" : adapter.manifest.capabilities.edit ? "edit" : "none");
     if (mode === "none") return;
     if (!this.takeTokens(adapter, target, now)) return;
     try {
       const recordProgress = (startedMode?: string, startedRef?: string) => {
         if (startedMode && startedRef !== undefined) {
           this.sql().exec(
-            "UPDATE turns SET stream_mode = ?2, stream_ref = ?3, stream_len = ?4, last_edit_at = ?5, backoff_ms = 0 WHERE run_id = ?1",
-            turn.run_id, startedMode, startedRef, text.length, now,
+            "UPDATE turns SET stream_mode = ?2, stream_ref = ?3, stream_len = ?4, last_edit_at = ?5, stream_text = ?6, backoff_ms = 0 WHERE run_id = ?1",
+            turn.run_id, startedMode, startedRef, text.length, now, digest,
           );
           this.log("stream", "started", { detail: startedMode });
           // The reply has started: the receipt reaction has done its job.
           this.clearAck(adapter, turn);
         } else {
-          this.sql().exec("UPDATE turns SET stream_len = ?2, last_edit_at = ?3, backoff_ms = 0 WHERE run_id = ?1", turn.run_id, text.length, now);
+          this.sql().exec("UPDATE turns SET stream_len = ?2, last_edit_at = ?3, stream_text = ?4, backoff_ms = 0 WHERE run_id = ?1", turn.run_id, text.length, now, digest);
         }
       };
+      if (mode === "native" && turn.stream_ref && adapter.stream?.appendOnly && !extendsPreview(turn, text)) {
+        await adapter.stream.end(ctx, target, turn.stream_ref, { delta: "", full: "" });
+        this.sql().exec("UPDATE turns SET stream_mode = 'edit' WHERE run_id = ?1", turn.run_id);
+        if (this.turnedOff()) return;
+        mode = "edit";
+      }
       if (mode === "native" && adapter.stream) {
         if (!turn.stream_ref) {
           const started = await adapter.stream.start(ctx, target, text);

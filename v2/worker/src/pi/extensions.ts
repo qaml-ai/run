@@ -150,7 +150,7 @@ export async function childWorkspace(env: Env, agentId: string) {
   }
 }
 
-// V2-L75. A handle can be reused. Cancel only the launch that belongs to this parent run.
+// V2-L76. A handle can be reused. Cancel only the launch that belongs to this parent run.
 export async function cancelChildRun(env: Env, tenantId: string, agentId: string, runId: string) {
   // Pi can be waiting for a shell command to return. Interrupt that VM in parallel
   // with cancellation, only if the child is still executing this exact run.

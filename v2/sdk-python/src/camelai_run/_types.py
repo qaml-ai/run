@@ -268,7 +268,7 @@ class _AgentEventRequired(TypedDict):
 
 
 class AgentEvent(_AgentEventRequired, total=False):
-    """One agent event. Text arrives as ``type == "text_delta"`` with ``data["delta"]``."""
+    """One agent event. Append ``text_delta`` and replace the preview with ``data["text"]`` on ``text_reset``."""
 
     runId: Optional[str]
     data: Any

@@ -1436,7 +1436,8 @@ with `model_error` and is never executed. Stateless runs fail on the first empty
 - `POST /v2/agents/:idOrKey/abort`: `{ keepQueued?: boolean }` (also removes cancelled queued runs from the tenant admission queue)
 - `GET /v2/agents/:idOrKey/events?after=0&runId=` (SSE when `Accept: text/event-stream`, JSON page otherwise)
   Live text is a preview. Append `text_delta.data.delta` for the run. On `text_reset`, replace the run's
-  preview with `data.text` before appending more deltas. This lets a restarted agent resume from its
+  preview with `data.text` before appending more deltas. For per-message previews, `data.generationTextStart`
+  is the UTF-16 offset of the current generation in the replacement text. This lets a restarted agent resume from its
   latest durable prefix even if a retried model generates different text. A live reconnect with
   `Last-Event-ID` replays the buffered frames after that sequence. The completed run has the final answer.
 - `GET /v2/agents/:idOrKey/ws` (**Hibernatable WebSocket**; accepts `Authorization: Bearer ...` header OR `?token=<bearer>` query parameter for browser/standard `WebSocket` clients):

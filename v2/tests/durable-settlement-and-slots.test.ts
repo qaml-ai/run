@@ -10,7 +10,8 @@ import { ApiError, emptyUsage, type AgentConfig, type Env } from "../worker/src/
 
 const hooks = workerHooks();
 const { AgentDO } = await import("../worker/src/index.ts");
-const { alarm, failRunsForCrashLoop } = await import("../worker/src/agent/maintenance.ts");
+const { alarm, failRunsForCrashLoop, KEEP_RESIDENT_FN } = await import("../worker/src/agent/maintenance.ts");
+const { WORKFLOW_WAIT_EXPIRY_FN, WORKFLOW_WAIT_EXPIRY_JOB } = await import("../worker/src/agent/workflows.ts");
 const { ensureSql } = await import("../worker/src/agent/storage.ts");
 const { SLOT_RELEASE_JOB_FN } = await import("../worker/src/pi/agent-engine.ts");
 const { runDecisionClassifier } = await import("../worker/src/decisions.ts");
@@ -472,6 +473,79 @@ test("failRunsForCrashLoop schedules durable SLOT_RELEASE_JOB_FN alarm jobs that
   assert.deepEqual(released.sort(), ["run-crash-paused", "run-crash-running"]);
   const remainingJobs = db.prepare(`SELECT id FROM camelrun_alarm_jobs WHERE fn = ?1`).all(SLOT_RELEASE_JOB_FN);
   assert.deepEqual(remainingJobs, [], "slot-release jobs are cleared once TenantDO acknowledges release");
+});
+
+test("an early wake rearms the delayed job and only sweeps when periodic work is due", async t => {
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  const storage = createAgentStorage(db);
+  const agent = new AgentDO(storage.ctx, {} as Env) as unknown as Agent;
+  ensureSql(agent);
+  await storage.flushWaitUntil();
+  agent.readConfigOrNull = makeAgentConfig;
+  const sweep = t.mock.method(agent, "runPeriodicTasks", async () => {});
+  const early = Date.now() + 60_000;
+  const job = { id: "future", fn: "test", time: early };
+  await agent.alarmJobs.push(job);
+  await agent.alarmJobs.push({ ...job, time: early + 60_000 });
+  assert.equal(storage.getAlarmAt(), early);
+  await alarm(agent);
+  assert.equal(storage.getAlarmAt(), early + 60_000);
+  assert.equal(sweep.mock.callCount(), 0);
+  db.exec("INSERT INTO app_webhook_deliveries (id, message_json, next_attempt_at) VALUES ('due', '{}', 1)");
+  await alarm(agent);
+  assert.equal(sweep.mock.callCount(), 1);
+});
+
+test("a parked workflow can be due before its cached expiry job", async t => {
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  const storage = createAgentStorage(db);
+  const agent = new AgentDO(storage.ctx, {} as Env) as unknown as Agent;
+  ensureSql(agent);
+  await storage.flushWaitUntil();
+  agent.readConfigOrNull = makeAgentConfig;
+  const sweep = t.mock.method(agent, "runPeriodicTasks", async () => {});
+  const later = Date.now() + 60_000;
+  await agent.alarmJobs.push({ id: WORKFLOW_WAIT_EXPIRY_JOB, fn: WORKFLOW_WAIT_EXPIRY_FN, time: later });
+  db.prepare(`INSERT INTO workflow_waits (wait_id, workflow_id, scope, step_key, kind, status, created_at, expires_at)
+    VALUES ('sleep', 'wf', 'scope', 'step', 'timer', 'waiting', 0, ?),
+           ('done', 'wf', 'scope', 'old', 'approval', 'resolved', 0, 1)`).run(later);
+  await alarm(agent);
+  assert.equal(sweep.mock.callCount(), 0, "future and resolved waits leave the early wake cheap");
+  assert.equal(storage.getAlarmAt(), later);
+
+  db.exec("UPDATE workflow_waits SET expires_at = 1 WHERE wait_id = 'sleep'");
+  await alarm(agent);
+  assert.equal(sweep.mock.callCount(), 1, "the durable timer is due even though runDue dispatched nothing");
+  await agent.alarmJobs.push({ id: "other", fn: KEEP_RESIDENT_FN, time: 1 });
+  await alarm(agent);
+  assert.equal(sweep.mock.callCount(), 2, "an unrelated job cannot mask a due wait");
+});
+
+test("a text frame between checkpoints cannot follow run_cancelled even with a stale tracker", t => {
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  const { ctx } = createAgentStorage(db);
+  db.exec("CREATE TABLE runs (id TEXT PRIMARY KEY, status TEXT, pi_progress_json TEXT, text TEXT, tool_calls_json TEXT)");
+  db.exec("INSERT INTO runs (id, status) VALUES ('run', 'running')");
+  const seen: string[] = [];
+  const engine = {
+    activeTracker: { runId: "run", accumulatedText: "", watchHandle: {}, lastEntryId: null },
+    host: { ctx, broadcastEphemeralEvent: (_: string, type: string) => seen.push(type) },
+  } as unknown as Parameters<typeof streamPartial>[0];
+  const frame = (text: string) => streamPartial(engine, 1, { timestamp: 1, content: [{ type: "text", text }] } as never);
+  frame("discarded");
+  streamPartial(engine, 1, null);
+  assert.deepEqual(seen.splice(0), ["text_delta", "text_reset"]);
+  assert.equal(db.prepare("SELECT text FROM runs").get()!.text, "");
+  frame("a");
+  frame("ab");
+  assert.equal(db.prepare("SELECT text FROM runs").get()!.text, "a", "second frame was between checkpoints");
+  db.exec("UPDATE runs SET status = 'cancelled'");
+  seen.push("run_cancelled");
+  frame("abc");
+  assert.deepEqual(seen, ["text_delta", "text_delta", "run_cancelled"]);
 });
 
 test("long model turns keep their slots and signal agent progress without subscribers", async t => {

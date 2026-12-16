@@ -246,6 +246,8 @@ export interface SendResult {
  * some platforms take a delta (Slack appendStream) and others the full draft (Telegram sendMessageDraft).
  */
 export interface NativeStream {
+  /** Appends only the delta. A changed prefix requires ending and editing the same message. */
+  appendOnly?: boolean;
   start(ctx: Ctx, to: Target, firstMarkdown: string): Promise<{ ref: Ref } | null>;
   append(ctx: Ctx, to: Target, ref: Ref, update: { delta: string; full: string }): Promise<void>;
   /** `sendFinal: true` means the stream left no message behind (a Telegram draft), so the core sends the reply. */

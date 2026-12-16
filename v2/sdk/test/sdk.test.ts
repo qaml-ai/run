@@ -84,6 +84,20 @@ describe("@camelai/run against the v2 API stub", () => {
     assert.ok(connections.every((r) => new URLSearchParams(r.search).get("runId") === record.id));
   });
 
+  it("exposes the replacement preview before yielding a reset, including an empty checkpoint", async () => {
+    const agent = await client.agents.upsert("reset-agent", {});
+    const stream = agent.stream("[reset]");
+    const previews = [];
+    for await (const event of stream) {
+      if (event.type === "text_delta" || event.type === "text_reset") previews.push([event.type, stream.text]);
+    }
+    assert.deepEqual(previews, [
+      ["text_delta", "partial"], ["text_reset", ""], ["text_delta", "kept draft"],
+      ["text_reset", "kept "], ["text_delta", "kept reply"],
+    ]);
+    assert.equal(stream.text, (await stream.result).text);
+  });
+
   it("reads history in order", async () => {
     const agent = await client.agents.get("smoke");
     const history = await agent.history({ limit: 10 });

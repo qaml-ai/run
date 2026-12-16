@@ -28,6 +28,7 @@
 import type { RunRecord } from "../../types.ts";
 import type { ChildRow, SessionRosterEntry } from "./multiagent.ts";
 import { expandCodemodeMessages, openCodemodeSeq } from "../codemode-history.ts";
+import { MessagePreview, type TextUpdate } from "../message-preview.ts";
 import {
   advanceTail,
   buildSessionEvents,
@@ -42,6 +43,33 @@ import {
   type ToolRevision,
 } from "./mapping.ts";
 import { attributeOutcomeRun } from "./outcomes.ts";
+
+/** Before event_start we can discard a whole attempt. Afterwards only the buffered agent.message can replace it. */
+export class MessageDeltas {
+  private buffer: string[] | null = [];
+  private preview = new MessagePreview();
+
+  get started(): boolean {
+    return this.buffer === null;
+  }
+
+  push(update: TextUpdate, emit: (text: string) => void): void {
+    if (this.buffer) {
+      if (update.reset) this.buffer.length = 0;
+      if (update.text) this.buffer.push(update.text);
+      return;
+    }
+    const delta = this.preview.update(update);
+    if (delta) emit(delta);
+  }
+
+  start(emit: (text: string) => void): void {
+    if (!this.buffer) return;
+    const buffered = this.buffer;
+    this.buffer = null;
+    for (const text of buffered) this.push({ text, reset: false }, emit);
+  }
+}
 
 export interface StreamSessionState {
   runs: RunRecord[];

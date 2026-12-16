@@ -116,7 +116,10 @@ export async function planPatch(
     const path = resolvePath(hunk.path);
     const destination = hunk.moveTo ? resolvePath(hunk.moveTo) : path;
     const name = display(path);
-    if (verified.has(path)) throw new Error(`invalid patch: multiple operations target ${name}`);
+    if (verified.has(path)) {
+      throw new Error(`invalid patch: multiple operations target ${name}\n` +
+        "Use a single '*** Update File: <path>' for that path, or split the operations into separate patches.");
+    }
     if (hunk.kind === "add") {
       verified.set(path, { hunk, destination, content: hunk.content });
       added.push(`A ${hunk.path}`);

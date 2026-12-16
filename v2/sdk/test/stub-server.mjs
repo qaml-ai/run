@@ -3,7 +3,8 @@
 // routes the clients call with the shapes v2/docs/API_V2.md and the Worker give (RunRecord, SSE frames
 // `id/event/data`, history pages, the error envelope), with no model behind it: a run's reply is
 // "echo: <prompt>". A prompt that starts with "[drop]" is a run whose first event stream closes cleanly while the run
-// is still running (as a deploy or an evicted Durable Object does); it fails on the next connection. A prompt that
+// is still running (as a deploy or an evicted Durable Object does); it fails on the next connection. "[reset]" does
+// the same but restarts from a checkpoint, retries with different text, and completes successfully. A prompt that
 // starts with "[input]" ends waiting on a person (`input_required`); "[402]" and "[429]" are refused with that status.
 // A credential key holding "forbidden" answers 403, one holding "ratelimited" 429 with `Retry-After: 7`. Plain JavaScript so it runs under any Node 22, with no build and no dependencies.
 //
@@ -218,7 +219,7 @@ export async function startStub({ port = 0, host = "127.0.0.1" } = {}) {
         if (body.idempotencyKey) for (const run of agent.runs.values()) if (run.idempotencyKey === body.idempotencyKey) return json(res, 200, run.record());
         const run = {
           id: id("run"), prompt: body.prompt, idempotencyKey: body.idempotencyKey, outputSchema: body.outputSchema, status: "queued", text: "", output: null, usage: null, polls: 0,
-          drop: body.prompt.startsWith("[drop]"), connections: 0, error: null,
+          drop: body.prompt.startsWith("[drop]"), reset: body.prompt.startsWith("[reset]"), connections: 0, error: null,
           record() { return { id: this.id, agentId: agent.summary.id, status: this.status, text: this.text, output: this.output, batchedInto: null, inputs: this.inputs ?? [], toolCalls: [], filesChanged: [], usage: this.usage ?? { inputTokens: 0, outputTokens: 0, costUsd: 0, vmMs: 0, agentMs: 0 }, error: this.error }; },
         };
         agent.runs.set(run.id, run);
@@ -230,7 +231,7 @@ export async function startStub({ port = 0, host = "127.0.0.1" } = {}) {
         const run = agent.runs.get(parts[3]);
         if (!run) return error(res, 404, "run_not_found", `Run '${parts[3]}' not found`);
         run.polls++;
-        if (run.drop) {
+        if (run.drop || run.reset) {
           if (run.status === "queued") run.status = "running";
         } else if (!["completed", "cancelled", "input_required"].includes(run.status)) {
           if (run.polls >= 2) settle(agent, run); else run.status = "running";
@@ -251,13 +252,21 @@ export async function startStub({ port = 0, host = "127.0.0.1" } = {}) {
         const after = Number(url.searchParams.get("after") ?? 0);
         const runId = url.searchParams.get("runId");
         const run = runId ? agent.runs.get(runId) : undefined;
-        if (run?.drop) {
-          // First connection: the run starts and the stream closes cleanly mid-run. Next one: the run fails.
+        if (run?.drop || run?.reset) {
+          // First connection: the run starts and the stream closes cleanly mid-run.
           run.connections++;
           if (run.connections === 1) {
             run.status = "running";
             pushEvent(agent, run.id, "run_started", { runId: run.id });
             pushEvent(agent, run.id, "text_delta", { delta: "partial" });
+          } else if (run.status === "running" && run.reset) {
+            pushEvent(agent, run.id, "text_reset", { text: "" });
+            pushEvent(agent, run.id, "text_delta", { delta: "kept draft" });
+            pushEvent(agent, run.id, "text_reset", { text: "kept " });
+            pushEvent(agent, run.id, "text_delta", { delta: "reply" });
+            run.status = "completed";
+            run.text = "kept reply";
+            pushEvent(agent, run.id, "run_completed", { status: run.status, text: run.text });
           } else if (run.status === "running") {
             pushEvent(agent, run.id, "text_delta", { delta: " more" });
             run.status = "failed";

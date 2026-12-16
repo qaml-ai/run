@@ -101,6 +101,10 @@ is therefore never `Unknown pending tool call`. A result for a call that is not 
 | `/assistants` | Gone | 410, as at OpenAI since 2026-08-26 |
 | `POST /_camelrun/import` | camelRun only | Copies files, agents, sessions (with history), artifacts and automations from OpenAI. See below |
 
+Treat `output_text.delta` as a preview. A retry can rewind the answer. The stream suppresses repeated text
+and resumes when the retry catches up. Replace the preview with `output_text.done` for that item even if the
+retry produced a different answer.
+
 ### Rejected with a 400 (code `unsupported_parameter`)
 
 - **Tools:** `computer_use`, the `automations` tool, stdio MCP servers, and MCP
