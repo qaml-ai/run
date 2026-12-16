@@ -10,7 +10,8 @@ import { ApiError, emptyUsage, type AgentConfig, type Env } from "../worker/src/
 
 const hooks = workerHooks();
 const { AgentDO } = await import("../worker/src/index.ts");
-const { alarm, failRunsForCrashLoop } = await import("../worker/src/agent/maintenance.ts");
+const { alarm, failRunsForCrashLoop, KEEP_RESIDENT_FN } = await import("../worker/src/agent/maintenance.ts");
+const { WORKFLOW_WAIT_EXPIRY_FN, WORKFLOW_WAIT_EXPIRY_JOB } = await import("../worker/src/agent/workflows.ts");
 const { ensureSql } = await import("../worker/src/agent/storage.ts");
 const { SLOT_RELEASE_JOB_FN } = await import("../worker/src/pi/agent-engine.ts");
 const { runDecisionClassifier } = await import("../worker/src/decisions.ts");
@@ -494,6 +495,32 @@ test("an early wake rearms the delayed job and only sweeps when periodic work is
   db.exec("INSERT INTO app_webhook_deliveries (id, message_json, next_attempt_at) VALUES ('due', '{}', 1)");
   await alarm(agent);
   assert.equal(sweep.mock.callCount(), 1);
+});
+
+test("a parked workflow can be due before its cached expiry job", async t => {
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  const storage = createAgentStorage(db);
+  const agent = new AgentDO(storage.ctx, {} as Env) as unknown as Agent;
+  ensureSql(agent);
+  await storage.flushWaitUntil();
+  agent.readConfigOrNull = makeAgentConfig;
+  const sweep = t.mock.method(agent, "runPeriodicTasks", async () => {});
+  const later = Date.now() + 60_000;
+  await agent.alarmJobs.push({ id: WORKFLOW_WAIT_EXPIRY_JOB, fn: WORKFLOW_WAIT_EXPIRY_FN, time: later });
+  db.prepare(`INSERT INTO workflow_waits (wait_id, workflow_id, scope, step_key, kind, status, created_at, expires_at)
+    VALUES ('sleep', 'wf', 'scope', 'step', 'timer', 'waiting', 0, ?),
+           ('done', 'wf', 'scope', 'old', 'approval', 'resolved', 0, 1)`).run(later);
+  await alarm(agent);
+  assert.equal(sweep.mock.callCount(), 0, "future and resolved waits leave the early wake cheap");
+  assert.equal(storage.getAlarmAt(), later);
+
+  db.exec("UPDATE workflow_waits SET expires_at = 1 WHERE wait_id = 'sleep'");
+  await alarm(agent);
+  assert.equal(sweep.mock.callCount(), 1, "the durable timer is due even though runDue dispatched nothing");
+  await agent.alarmJobs.push({ id: "other", fn: KEEP_RESIDENT_FN, time: 1 });
+  await alarm(agent);
+  assert.equal(sweep.mock.callCount(), 2, "an unrelated job cannot mask a due wait");
 });
 
 test("a text frame between checkpoints cannot follow run_cancelled even with a stale tracker", t => {
