@@ -727,7 +727,15 @@ test("apply_patch locks the whole edit, checks workspace policy and reports one 
   const patch = (body: string) => call("apply_patch", { patch: `*** Begin Patch\n${body}\n*** End Patch` });
   await assert.rejects(patch("*** Update File: a\n-mismatch\n+x"), /workspace_read_only/);
   readOnly = false;
-  for (const path of ["../out", "/workspace/../out", "a\\..\\out", "/tmp/out", "/etc/out", " /etc/out", "./.skills/x", "/bot/.skills/x"]) {
+  const guidance = "apply_patch only changes repository files under /workspace. " +
+    "Use a path relative to the workspace root (src/app.ts) or an absolute path under /workspace (/workspace/src/app.ts).";
+  await assert.rejects(patch("*** Add File: /tmp/test.html\n+x"), {
+    message: `Invalid patch path '/tmp/test.html': ${guidance} Use write or bash for /tmp scratch files.`,
+  });
+  await assert.rejects(patch("*** Add File: ../out\n+x"), {
+    message: `Invalid patch path '../out': ${guidance}`,
+  });
+  for (const path of ["bad\0path", "../out", "/workspace/../out", "a\\..\\out", "/tmp/out", "/etc/out", " /etc/out", "./.skills/x", "/bot/.skills/x"]) {
     await assert.rejects(patch(`*** Update File: a\n*** Move to: ${path}\n old`), /Invalid patch path/);
   }
   for (const body of ["*** Add File: locked/b\n+b", "*** Delete File: locked/x", "*** Update File: a\n*** Move to: /bot/locked/y\n old"]) {
@@ -775,8 +783,8 @@ test("apply_patch reports Codex verification errors and overwrites Add and Move 
   await assert.rejects(patch("*** Add File: dir\n+x"), { message: "Failed to write file /workspace/dir" });
   assert.equal(client.commits.length, 0);
   assert.equal(client.files.get("b"), "replace");
-  const result = await patch("*** Update File: a\n*** Move to: b\n-before\n+after\n*** Add File: c\n+new");
-  assert.equal(result, "Success. Updated the following files:\nA c\nM b\n");
+  const result = await patch("*** Update File: a\n*** Move to: b\n-before\n+after\n*** Add File: /workspace/c\n+new");
+  assert.equal(result, "Success. Updated the following files:\nA /workspace/c\nM b\n");
   assert.deepEqual(Object.fromEntries(client.files), { "dir/x": "keep", b: "after\n", c: "new\n" });
   assert.equal(client.commits.length, 1);
 });
