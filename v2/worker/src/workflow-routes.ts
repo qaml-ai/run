@@ -15,8 +15,10 @@
  * - **Notify**: `notify: { webhook }` POSTs one signed `task.*` event per terminal status and per budget pause.
  */
 import type { Context, Hono } from "hono";
+import type { ScheduleBody } from "./agent/schedules.ts";
+import { assertScope } from "./lib/scopes.ts";
 import type { AgentDO } from "./agent-do.ts";
-import { WORKFLOW_CODE_MAX_BYTES } from "./agent/workflows.ts";
+import { checkWorkflowInput, WORKFLOW_CODE_MAX_BYTES, type RunWorkflowBody } from "./agent/workflows.ts";
 import { assertMayRunDefinitionWorkers } from "./swarm/definition-access.ts";
 import { WF_MAX_CHILDREN_HARD, workflowRunnerAuth } from "./swarm/workflow-step.ts";
 import { isMissingRpcMethod } from "./tenant-rpc.ts";
@@ -55,6 +57,7 @@ export interface WorkflowRouteDeps {
 }
 
 export interface WorkflowEntryBody {
+  input?: unknown;
   code?: unknown;
   repo?: unknown;
   credential?: unknown;
@@ -205,6 +208,11 @@ export async function validateWorkflowEntry(
     const syntax = await compileWorkflowCode(d.env, code, `validate:${auth.tenantId}`);
     if (syntax) errors.unshift(syntax);
   }
+  try {
+    checkWorkflowInput(body.input);
+  } catch (err) {
+    errors.push({ code: "input_too_large", message: (err as Error).message, fixHint: "Pass smaller input or read a file in a step" });
+  }
   // Preflight: what POST /v2/workflows would refuse.
   let budgetUsd: number | undefined;
   try {
@@ -305,12 +313,28 @@ export type WorkflowWaitFn = (
   stub: RpcStub<AgentDO>, workflowId: string, waitMs: number, initial: WorkflowRecord,
 ) => Promise<WorkflowRecord>;
 
+/** Both schedule adapters already require agent:admin. Starting a workflow also needs run access. */
+export function saveAgentSchedule(stub: RpcStub<AgentDO>, auth: AuthContext, body: ScheduleBody, policy?: WorkflowBudgetPolicy) {
+  if (!body || typeof body !== "object") throw new ApiError(400, "invalid_request", "Expected a schedule");
+  if (body.workflow === undefined) return stub.createSchedule(body);
+  if (auth.kind !== "oauth") assertScope(auth, "agent:run");
+  normalizeWorkflowEntryBudget(body.workflow?.budgetUsd, auth, policy);
+  return newRpc("createWorkflowSchedule", () => stub.createWorkflowSchedule(body, workflowRunnerAuth(auth)));
+}
+
+export function startAgentWorkflow(stub: RpcStub<AgentDO>, body: RunWorkflowBody) {
+  return body.input === undefined
+    ? stub.runWorkflow(body)
+    : newRpc("runWorkflowWithInput", () => stub.runWorkflowWithInput(body));
+}
+
 /** `POST /v2/workflows`: resolve (or create) the host agent, start the workflow, wait up to `waitSeconds`. */
 export async function startWorkflowEntry(
   d: WorkflowEntryDeps, auth: AuthContext, body: WorkflowEntryBody, policy: WorkflowBudgetPolicy = {},
   wait?: WorkflowWaitFn,
 ): Promise<{ record: WorkflowRecord; view: Record<string, unknown> }> {
   if (typeof body.code !== "string" || !body.code.trim()) throw new ApiError(400, "invalid_request", "`code` is required");
+  checkWorkflowInput(body.input);
   const budgetUsd = normalizeWorkflowEntryBudget(body.budgetUsd, auth, policy);
   // Checked before a host agent is created or anything starts.
   const notify = normalizeTaskNotify(d.env, body.notify);
@@ -332,8 +356,9 @@ export async function startWorkflowEntry(
   await newRpc("getWorkflowEventPage", () => stub.getWorkflowEventPage("wf_probe", 0)).catch((err: unknown) => {
     if (extractApiError(err)?.code !== "workflow_not_found") throw err;
   });
-  let record = await stub.runWorkflow({
+  let record = await startAgentWorkflow(stub, {
     code: body.code,
+    input: body.input,
     wait: false,
     runnerAuth: workflowRunnerAuth(auth),
     ...(idempotencyKey ? { idempotencyKey } : {}),

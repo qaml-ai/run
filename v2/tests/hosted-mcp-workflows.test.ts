@@ -275,7 +275,7 @@ describe("run_workflow over Hosted MCP (workerd)", { timeout: 300_000 }, () => {
     assert.ok(tool.inputSchema.required.includes("code"));
     assert.equal(tool.inputSchema.properties.budgetUsd.maximum, 50);
     assert.equal(tool.inputSchema.properties.waitSeconds.maximum, 45);
-    for (const field of ["model", "description", "timeoutSeconds", "maxChildren"]) {
+    for (const field of ["input", "model", "description", "timeoutSeconds", "maxChildren"]) {
       assert.ok(field in tool.inputSchema.properties, `run_workflow schema includes ${field}`);
     }
     assert.match(tool.description, /delegate_task/);
@@ -359,6 +359,12 @@ describe("run_workflow over Hosted MCP (workerd)", { timeout: 300_000 }, () => {
     assert.equal(badTopModel.json.valid, false, badTopModel.text);
     assert.equal(badTopModel.json.errors[0].code, "unknown_model", badTopModel.text);
     assert.ok(badTopModel.json.errors[0].fixHint, badTopModel.text);
+
+    const oversize = await call("run_workflow", {
+      code: "return input;", input: "é".repeat(32_768), budgetUsd: 1, validateOnly: true,
+    });
+    assert.equal(oversize.json.valid, false, oversize.text);
+    assert.equal(oversize.json.errors[0].code, "input_too_large");
 
     // Nothing was created: not even the host agent.
     assert.equal((await api("GET", "/v2/agents/workflow-host")).status, 404);
@@ -460,6 +466,17 @@ describe("run_workflow over Hosted MCP (workerd)", { timeout: 300_000 }, () => {
     const res = await call("run_workflow", { code: "return 'waited';", budgetUsd: 1, wait: true });
     assert.equal(res.json.status, "completed", res.text);
     assert.equal(res.json.result, "waited");
+  });
+
+  it("validates and runs code with JSON input without treating the data as script", async () => {
+    const input = ["wf.missing()", "\n` ${42} ' \" \\", { n: 0, flags: [false, null] }];
+    const args = { code: "return input;", input, budgetUsd: 1 };
+    const check = await call("run_workflow", { ...args, validateOnly: true });
+    assert.equal(check.json.valid, true, check.text);
+    assert.ok(!check.text.includes("wf.missing"));
+    const run = await call("run_workflow", { ...args, wait: true });
+    assert.equal(run.json.status, "completed", run.text);
+    assert.deepEqual(run.json.result, input);
   });
 
   it("run_workflow wait emits progress heartbeats and stops waiting on client abort", async () => {
@@ -668,6 +685,18 @@ describe("run_workflow over Hosted MCP (workerd)", { timeout: 300_000 }, () => {
     assert.equal(run.json.result, "via oauth");
     const status = await call("task_status", { taskId: run.json.taskId, waitSeconds: 0 }, bearer);
     assert.equal(status.json.status, "completed", status.text);
+
+    const scheduled = await call("add_schedule", {
+      agent: "workflow-host", runAt: Date.now(),
+      workflow: { code: "return input.message;", input: { message: "scheduled via oauth" }, budgetUsd: 1 },
+    }, bearer);
+    assert.equal(scheduled.isError, false, scheduled.text);
+    const fired = await waitFor<WorkflowRecord>("OAuth workflow schedule", async () => {
+      const list = await api("GET", "/v2/agents/workflow-host/workflows", undefined, tenant.apiKey);
+      return list.json.workflows.find((w: WorkflowRecord) => w.workflowId !== run.json.workflowId && w.status !== "running");
+    });
+    assert.equal(fired.status, "completed", fired.error?.code);
+    assert.equal(fired.result, "scheduled via oauth");
   });
 
   it("never reads or stops another account's workflow", async () => {

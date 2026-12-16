@@ -486,6 +486,7 @@ export interface ScheduleRecord {
   /** The IANA zone a cron schedule runs in; absent means UTC. */
   timeZone?: string;
   prompt: string;
+  workflow?: { codeRef?: string; budgetUsd?: number };
   nextDueAt: number;
   enabled: boolean;
 }

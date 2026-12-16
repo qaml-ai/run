@@ -16,6 +16,16 @@ test("SDK uses the hosted origin by default and preserves explicit base URLs", a
   ]);
 });
 
+test("SDK sends workflow input on direct and scheduled runs", async (t) => {
+  const fetch = t.mock.fn<FetchLike>(async () => Response.json({ id: "agt_1", key: "k" }));
+  const agent = await new CamelRun({ apiKey: "sdk-test-key", fetch }).agents.get("k");
+  await agent.runWorkflow("return input", { input: null });
+  const schedule = { intervalSeconds: 300, workflow: { codeRef: "task.js", input: false, budgetUsd: 1 } };
+  await agent.schedules.create(schedule);
+  const bodies = fetch.mock.calls.slice(1).map(call => JSON.parse(String(call.arguments[1]?.body)));
+  assert.deepEqual(bodies, [{ code: "return input", wait: true, input: null }, schedule]);
+});
+
 test("SDK sends a tool's deferred flag, for webhook and local tools", async (t) => {
   const parameters = { type: "object", properties: {} };
   assert.deepEqual(toWireToolDefinition({ name: "lookup", description: "d", parameters, url: "https://hooks.example/t", deferred: true }), {

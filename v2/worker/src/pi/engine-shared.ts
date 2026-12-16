@@ -145,6 +145,7 @@ export interface PiAgentHost {
   deliverWorkflowDelegateSlot?(slotId: string): Promise<"delivered" | "closed" | "not_found">;
   flushRunReports?(): Promise<void>;
   runWorkflow?(body: {
+    input?: unknown;
     code: string;
     idempotencyKey?: string;
     wait?: boolean;

@@ -116,6 +116,7 @@ const WF_MAX_EVENTS_RETAINED = 2_000;
 const WF_MAX_STEP_CACHE_ROWS = 2_000;
 
 export interface WorkflowStartOptions {
+  input?: unknown;
   code: string;
   idempotencyKey?: string;
   wait?: boolean;
@@ -130,7 +131,7 @@ export interface WorkflowStartOptions {
   notifyOnComplete?: boolean;
   /** `{ webhook }`: a signed `task.*` event when the workflow ends or pauses at its budget (lib/workflow-notify.ts). */
   notify?: { webhook: string } | null;
-  /** Set by `runWorkflow`: the SHA-256 of `code`, so a reused `idempotencyKey` with other code is refused. */
+  /** Set by `runWorkflow`: the hash of `code` and any `input`, so a reused `idempotencyKey` with other code is refused. */
   codeHash?: string;
   /** Set by `runWorkflow`: the SHA-256 of the workflow JS prelude, checked on wake (`workflow_runtime_incompatible`). */
   preludeHash?: string;
@@ -169,6 +170,7 @@ export function workflowRunnerAuth(auth: AuthContext): WorkflowRunnerAuth {
 }
 
 export interface WorkflowPersistedState {
+  input?: unknown;
   /** Scope at creation. An explicit null selects tenant-wide keys even if the host has a scope. */
   decisionKeyScope?: string | null;
   budgetUsd?: number | null;
@@ -566,6 +568,7 @@ export class WorkflowIdlePausedError extends Error {
 }
 
 export interface WorkflowExecutionController {
+  readonly input?: unknown;
   readonly name: string | undefined;
   readonly description: string | null | undefined;
   readonly phases: WorkflowPhase[];
@@ -622,6 +625,7 @@ export function createWorkflowExecutionController(
 ): WorkflowExecutionController {
   const controllers = getControllerMap(t);
   const restored = restore?.restoredState ?? null;
+  const input = restored ? restored.input : body.input;
   const parentRunId = insideActiveRun ? t.activeRunId : null;
 
   if (!restore?.isResume) {
@@ -778,6 +782,7 @@ export function createWorkflowExecutionController(
       pauseOnBudget,
       notifyOnComplete,
       notifyWebhook,
+      input,
       runnerAuth,
       actor,
       decisionKeyScope,
@@ -1110,6 +1115,7 @@ export function createWorkflowExecutionController(
     maxWallMs,
     actor,
     allowInteractivePark,
+    input,
     runnerAuth,
     signal: abortController.signal,
     emitStarted() {

@@ -332,6 +332,7 @@ export class AgentHandle {
   runWorkflow<TResult = unknown>(
     code: string,
     options?: {
+      input?: unknown;
       idempotencyKey?: string;
       wait?: boolean;
       name?: string;
@@ -346,6 +347,7 @@ export class AgentHandle {
     return this.transport.requestJson("POST", `${this.basePath}/workflows`, {
       code,
       wait: options?.wait ?? true,
+      input: options?.input,
       ...(options?.idempotencyKey !== undefined ? { idempotencyKey: options.idempotencyKey } : {}),
       ...(options?.name !== undefined ? { name: options.name } : {}),
       ...(options?.description !== undefined ? { description: options.description } : {}),

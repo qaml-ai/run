@@ -34,7 +34,7 @@ import { hasInteractiveWait } from "./lib/codemode-park-policy.ts";
 type TenantStub = ReturnType<typeof getTenantStub>;
 
 /** Every Hosted MCP caller names a budget of at most $50 (module comment); the core checks it too. */
-const MCP_BUDGET_POLICY = { requireBudget: true, maxBudgetUsd: FAN_OUT_MAX_BUDGET_USD } as const;
+export const MCP_BUDGET_POLICY = { requireBudget: true, maxBudgetUsd: FAN_OUT_MAX_BUDGET_USD } as const;
 const BUDGET_ERROR = `budget_required: budgetUsd > 0, at most ${FAN_OUT_MAX_BUDGET_USD}`;
 type Handle = { agentKey: string; workflowId: string };
 
@@ -153,6 +153,7 @@ export function registerWorkflowTools(d: WorkflowToolDeps): void {
   d.register("run_workflow", "Run a workflow in the cloud", RUN_WORKFLOW_DOC,
     {
       code: z.string().min(1).describe("Body of an async function with camelrun (alias wf) in scope"),
+      input: z.unknown().optional().describe("Any JSON value available as input in the script (64 KiB)"),
       budgetUsd: z.number({ error: BUDGET_ERROR }).gt(0, BUDGET_ERROR).max(FAN_OUT_MAX_BUDGET_USD, BUDGET_ERROR)
         .describe("USD cap; pauses there, stops at 2x"),
       validateOnly: z.boolean().optional().describe("Check only; spends nothing"),
@@ -175,6 +176,7 @@ export function registerWorkflowTools(d: WorkflowToolDeps): void {
     async (args, extra) => {
       const body = {
         code: args.code,
+        input: args.input,
         budgetUsd: args.budgetUsd,
         repo: args.repo,
         credential: args.credential,
@@ -203,6 +205,7 @@ export function registerWorkflowTools(d: WorkflowToolDeps): void {
 }
 
 export const RUN_WORKFLOW_DOC = `Run long work asynchronously in the cloud (delegate_task: one coding task; fan_out: one prompt over a list; run_workflow: steps, loops, mixed workers). validateOnly: true checks syntax, methods, definitions and models free (plan.models). Returns taskId at once; notify.webhook gets a signed task.* event per outcome, or poll task_status until completed, failed, stopped or idle; results report perModel spend.
+Pass optional JSON as input (64 KiB), available as input in code.
 code: async function body; camelrun (alias wf) in scope: camelrun.run(target, prompt, { model? }), camelrun.map(items, (item, i, itemWf) => ...) (itemWf after an await), camelrun.parallel, camelrun.phase, camelrun.step, camelrun.sleep, camelrun.agent(prompt, { model? }), camelrun.bash (needs repo). Without repo, camelrun.agent has no tools (no web or shell), even with a model override. For lookups use camelrun.run({ config: { builtins: ["web_fetch", "web_search"] } }, prompt). Optional top-level model sets the host default. No tokens in code.
 wf.run workers (including in wf.map) inherit the host repo on refs/heads/sub/<slug> at its committed head by default. Use branch: 'none' to opt out, or collect paths/globs with optional collectTo to copy files back by blob hash and return collected paths.
 ${DECIDE_DOC}`;

@@ -421,6 +421,48 @@ describe("/v2/workflows (workerd)", { timeout: 240_000 }, () => {
     assert.equal(errCode(removed.json), "budget_required");
   });
 
+  it("passes JSON values to both entry points and rejects changed input under the same key", async () => {
+    const agent = "/v2/agents/workflow-host/workflows";
+    const input = { ["__proto__"]: { marker: true }, message: "hello" };
+    const body = { code: "return JSON.stringify(input);", input, idempotencyKey: "input-retry" };
+    const started = await api("POST", "/v2/workflows", { ...body, waitSeconds: 20 });
+    assert.equal(started.status, 200, started.text);
+    assert.deepEqual(JSON.parse(started.json.result), input);
+    const retry = await api("POST", agent, body);
+    assert.equal(retry.status, 200, retry.text);
+    assert.equal(retry.json.result, started.json.result);
+    const conflict = await api("POST", agent, { ...body, input: { message: "changed" } });
+    assert.equal(conflict.status, 409, conflict.text);
+    assert.equal(errCode(conflict.json), "idempotency_conflict");
+
+    const concurrent = await Promise.all([0, 1].map(input =>
+      api("POST", agent, { code: "return input;", input, idempotencyKey: "input-race" })));
+    assert.deepEqual(concurrent.map(r => r.status).sort(), [200, 409]);
+
+    for (const value of [null, false, 0, "", undefined]) {
+      const run = await api("POST", agent, { code: "return typeof input === 'undefined' ? 'absent' : input;", input: value });
+      assert.equal(run.status, 200, run.text);
+      assert.equal(run.json.result, value === undefined ? "absent" : value);
+    }
+  });
+
+  it("caps input at 64 KiB of serialized UTF-8, including the JSON quotes", async () => {
+    const code = "return input.length;";
+    const input = "é".repeat(32_767);
+    const ok = await api("POST", "/v2/workflows", { code, input, waitSeconds: 20 });
+    assert.equal(ok.status, 200, ok.text);
+    assert.equal(ok.json.result, input.length);
+    const tooLarge = { code, input: input + "!" };
+    const check = await api("POST", "/v2/workflows/validate", tooLarge);
+    assert.equal(check.json.valid, false, check.text);
+    assert.equal(check.json.errors[0].code, "input_too_large");
+    for (const path of ["/v2/workflows", "/v2/agents/workflow-host/workflows"]) {
+      const rejected = await api("POST", path, tooLarge);
+      assert.equal(rejected.status, 413, rejected.text);
+      assert.equal(errCode(rejected.json), "payload_too_large");
+    }
+  });
+
   it("validates without spending: syntax error line, method hints, lint warnings and preflight", async () => {
     const syntax = await api("POST", "/v2/workflows/validate", { code: "const a = 1;\nconst b = ;\nreturn a;" });
     assert.equal(syntax.status, 200, syntax.text);

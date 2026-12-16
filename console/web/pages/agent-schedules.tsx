@@ -15,6 +15,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { api, useApi, type ScheduleRecord } from "@/lib/api";
+import { revealFirstInvalid, revealRefusal } from "@/lib/focus";
 import { cn } from "@/lib/utils";
 import { nextCronRun } from "./agent/cron";
 import { describeCron, describeInterval, describeNext, friendlyZone, localTimeZone, sameClock, zoneLabel, zoneName } from "./agent/schedule-text";
@@ -34,11 +35,10 @@ function cadence(schedule: ScheduleRecord): ReactNode {
   return "Once";
 }
 
-/**
- * The agent's schedules: each sends it a prompt on a timer. One line on what a schedule is, with New schedule beside
- * it once there's a list; New schedule opens a dialog with the common cadences and a live line saying when it would
- * run next.
- */
+function scheduleTarget({ prompt, workflow, id }: ScheduleRecord): string {
+  return workflow ? `Workflow · ${workflow.codeRef ?? id}${workflow.budgetUsd ? ` · $${workflow.budgetUsd} per run` : ""}` : prompt;
+}
+
 export function AgentSchedules({ agentId }: { agentId: string }) {
   const base = `/v2/agents/${encodeURIComponent(agentId)}/schedules`;
   const res = useApi<{ schedules: ScheduleRecord[] }>(base, 30_000);
@@ -50,7 +50,7 @@ export function AgentSchedules({ agentId }: { agentId: string }) {
   return (
     <>
       <TabIntro action={schedules?.length ? newSchedule : undefined}>
-        A schedule sends this agent a prompt on a timer, as if you'd sent it.
+        A schedule sends this agent a prompt or starts a workflow on a timer.
       </TabIntro>
       {res.error && !schedules ? (
         <ErrorAlert error={res.error} />
@@ -82,7 +82,7 @@ export function AgentSchedules({ agentId }: { agentId: string }) {
                       {cadence(schedule)}
                       {!schedule.enabled && <span className="font-normal"> · Paused</span>}
                     </TableName>
-                    <TableMeta>{schedule.prompt}</TableMeta>
+                    <TableMeta>{scheduleTarget(schedule)}</TableMeta>
                   </TableCell>
                   <TableCell numeric className="max-sm:col-start-1 max-sm:row-start-2 max-sm:mt-1.5 max-sm:block max-sm:p-0 max-sm:text-left">
                     {schedule.enabled ? <NextRun schedule={schedule} /> : <EmptyCell label="Paused" className="max-sm:hidden" />}
@@ -111,7 +111,7 @@ export function AgentSchedules({ agentId }: { agentId: string }) {
         open={!!deleting}
         onOpenChange={open => { if (!open) setDeleting(undefined); }}
         title="Delete this schedule?"
-        description={deleting ? `“${truncate(deleting.prompt, 80)}” won't be sent again. A run it already started carries on.` : null}
+        description={deleting ? `“${truncate(scheduleTarget(deleting), 80)}” won't run again on this schedule. A run it already started carries on.` : null}
         confirm="Delete schedule"
         destructive
         onConfirm={async () => {
@@ -178,38 +178,47 @@ const TIMES = Array.from({ length: 48 }, (_, at) => {
   return { value: String(minutes), label };
 });
 
-interface ScheduleBody {
-  prompt: string;
+interface ScheduleTiming {
   intervalSeconds?: number;
   cronExpr?: string;
   timeZone?: string;
 }
+
+type ScheduleBody = ScheduleTiming & (
+  { prompt: string } | { workflow: ({ code: string } | { codeRef: string }) & { input?: unknown; budgetUsd: number } }
+);
+type Target = "prompt" | "code" | "codeRef";
+const EMPTY_DRAFT = { prompt: "", code: "", codeRef: "", input: "", budget: "" };
 
 function NewScheduleDialog({ open, onOpenChange, onCreate }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onCreate: (body: ScheduleBody) => Promise<void>;
 }) {
-  const [prompt, setPrompt] = useState("");
+  const [target, setTarget] = useState<Target>("prompt");
+  const [draft, setDraft] = useState(EMPTY_DRAFT);
   const [when, setWhen] = useState<When>("daily");
   const [interval, setIntervalValue] = useState("900");
   const [time, setTime] = useState("540");
   const [cron, setCron] = useState("0 9 * * 1");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
-  const [missingPrompt, setMissingPrompt] = useState(false);
+  const [submitted, setSubmitted] = useState(false);
+  const [invalidInput, setInvalidInput] = useState(false);
   const [now, setNow] = useState(Date.now);
   const zone = useMemo(localTimeZone, []);
 
   useEffect(() => {
     if (!open) return;
-    setPrompt("");
+    setTarget("prompt");
+    setDraft(EMPTY_DRAFT);
     setWhen("daily");
     setIntervalValue("900");
     setTime("540");
     setCron("0 9 * * 1");
     setError(undefined);
-    setMissingPrompt(false);
+    setSubmitted(false);
+    setInvalidInput(false);
     setNow(Date.now());
     // Keep "next" honest while the dialog stays open.
     const timer = setInterval(() => setNow(Date.now()), 30_000);
@@ -218,7 +227,7 @@ function NewScheduleDialog({ open, onOpenChange, onCreate }: {
 
   const hour = Math.floor(Number(time) / 60);
   const minute = Number(time) % 60;
-  const body: Omit<ScheduleBody, "prompt"> =
+  const body: ScheduleTiming =
     when === "interval" ? { intervalSeconds: Number(interval) }
     : when === "daily" ? { cronExpr: `${minute} ${hour} * * *`, timeZone: zone }
     : when === "weekdays" ? { cronExpr: `${minute} ${hour} * * 1-5`, timeZone: zone }
@@ -228,20 +237,35 @@ function NewScheduleDialog({ open, onOpenChange, onCreate }: {
   const label = zoneLabel(zone, next ?? now);
   const words = body.intervalSeconds ? describeInterval(body.intervalSeconds) : body.cronExpr ? describeCron(body.cronExpr, label) : undefined;
 
-  async function submit(event: FormEvent) {
+  const budgetUsd = Number(draft.budget);
+  const missingTarget = !draft[target].trim();
+  const invalidBudget = target !== "prompt" && (!Number.isFinite(budgetUsd) || budgetUsd <= 0);
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!prompt.trim()) {
-      setMissingPrompt(true);
+    const form = event.currentTarget;
+    setSubmitted(true);
+    let input: unknown;
+    try {
+      if (target !== "prompt" && draft.input.trim()) input = JSON.parse(draft.input);
+    } catch {
+      setInvalidInput(true);
+      revealFirstInvalid(form);
       return;
     }
-    if (next === null) return;
+    if (missingTarget || invalidBudget || next === null) return revealFirstInvalid(form);
     setBusy(true);
     setError(undefined);
     try {
-      await onCreate({ prompt: prompt.trim(), ...body });
+      if (target === "prompt") {
+        await onCreate({ prompt: draft.prompt.trim(), ...body });
+      } else {
+        const source = target === "code" ? { code: draft.code } : { codeRef: draft.codeRef.trim() };
+        await onCreate({ workflow: { ...source, input, budgetUsd }, ...body });
+      }
       onOpenChange(false);
     } catch (caught) {
-      setError((caught as Error).message);
+      revealRefusal(form, () => setError((caught as Error).message));
     } finally {
       setBusy(false);
     }
@@ -249,29 +273,58 @@ function NewScheduleDialog({ open, onOpenChange, onCreate }: {
 
   return (
     <Dialog open={open} onOpenChange={next => { if (!busy) onOpenChange(next); }}>
-      <DialogContent mobile="sheet" className="sm:max-w-lg">
+      <DialogContent mobile="sheet" className="max-h-[90dvh] overflow-y-auto sm:max-w-lg">
         <form onSubmit={submit} noValidate className="grid gap-5">
           <DialogHeader>
             <DialogTitle>New schedule</DialogTitle>
-            <DialogDescription>The agent gets this prompt on a timer, as if you'd sent it.</DialogDescription>
+            <DialogDescription>Send a prompt or run a workflow directly on this agent.</DialogDescription>
           </DialogHeader>
           <ErrorAlert error={error} className="mb-0" />
           <div className="grid gap-2">
-            <Label htmlFor="schedule-prompt">Prompt</Label>
-            <Textarea
-              id="schedule-prompt"
-              rows={3}
-              autoFocus
-              placeholder="Check the inbox for new tickets and triage them."
-              value={prompt}
-              aria-invalid={missingPrompt && !prompt.trim() ? true : undefined}
-              onChange={event => {
-                setPrompt(event.target.value);
-                setMissingPrompt(false);
-              }}
-            />
-            {missingPrompt && !prompt.trim() && <p role="alert" className="text-destructive text-xs/4">Write the prompt the agent should get.</p>}
+            <ToggleGroup aria-label="What to run" value={[target]} className="w-full" onValueChange={value => {
+              setTarget(value[0] as Target);
+              setSubmitted(false);
+              setError(undefined);
+            }}>
+              <ToggleGroupItem value="prompt" className="flex-1 px-2">Prompt</ToggleGroupItem>
+              <ToggleGroupItem value="code" className="flex-1 px-2">Workflow code</ToggleGroupItem>
+              <ToggleGroupItem value="codeRef" className="flex-1 px-2">Repo file</ToggleGroupItem>
+            </ToggleGroup>
+            {target === "codeRef" ? (
+              <>
+                <Label htmlFor="schedule-path">Workflow file in this agent’s repository</Label>
+                <Input id="schedule-path" placeholder="workflows/report.js" spellCheck={false} className="font-mono"
+                  value={draft.codeRef} onChange={event => setDraft({ ...draft, codeRef: event.target.value })}
+                  aria-invalid={submitted && missingTarget} />
+                <p className="text-muted-foreground text-xs/4">Each run uses the file as it was when you created this schedule.</p>
+              </>
+            ) : (
+              <>
+                <Label htmlFor="schedule-source">{target === "prompt" ? "Prompt" : "Workflow code"}</Label>
+                <Textarea id="schedule-source" rows={3} autoFocus className={cn("max-h-40", target === "code" && "font-mono")}
+                  placeholder={target === "prompt" ? "Check the inbox for new tickets and triage them." : "return input.items.length;"}
+                  spellCheck={target === "prompt"} value={draft[target]} aria-invalid={submitted && missingTarget}
+                  onChange={event => setDraft({ ...draft, [target]: event.target.value })} />
+              </>
+            )}
+            {submitted && missingTarget && <p role="alert" className="text-destructive text-xs/4">
+              {target === "prompt" ? "Write the prompt the agent should get." : target === "code" ? "Enter workflow code." : "Enter the workflow file path."}
+            </p>}
           </div>
+
+          {target !== "prompt" && (
+            <div className="grid gap-2">
+              <Label htmlFor="schedule-input" optional>Input (JSON)</Label>
+              <Textarea id="schedule-input" rows={2} placeholder='{"items": [1, 2]}' spellCheck={false} className="max-h-28 font-mono"
+                value={draft.input} aria-invalid={invalidInput}
+                onChange={event => { setDraft({ ...draft, input: event.target.value }); setInvalidInput(false); }} />
+              {invalidInput && <p role="alert" className="text-destructive text-xs/4">Enter valid JSON or leave input empty.</p>}
+              <Label htmlFor="schedule-budget">Budget per run (USD)</Label>
+              <Input id="schedule-budget" type="number" step="any" value={draft.budget} aria-invalid={submitted && invalidBudget}
+                onChange={event => setDraft({ ...draft, budget: event.target.value })} />
+              {submitted && invalidBudget && <p role="alert" className="text-destructive text-xs/4">Enter a budget greater than zero.</p>}
+            </div>
+          )}
 
           <div className="grid gap-3">
             <span id="schedule-when" className="text-[13px]/5 font-medium">When</span>

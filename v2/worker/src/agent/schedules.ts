@@ -1,10 +1,68 @@
 // AgentDO schedules.
-// Moved verbatim from the AgentDO class: each function takes the instance as `t` (see ./context.ts).
 import type { Agent } from "./context.ts";
+import { CamelFsClient } from "../camelfs.ts";
+import { compileWorkflowCode } from "../lib/workflow-validate.ts";
+import { assertScope } from "../lib/scopes.ts";
+import type { WorkflowRunnerAuth } from "../swarm/workflow-step.ts";
+import { checkWorkflowCode, checkWorkflowInput, checkWorkflowRunner, type RunWorkflowBody, WORKFLOW_CODE_MAX_BYTES } from "./workflows.ts";
 import { randomId } from "../crypto.ts";
 import { computeNextScheduleDue, validateCronExpression, validateScheduleTimeZone } from "../schedules.ts";
 import { ApiError, type ScheduleRecord } from "../types.ts";
 import { assertNotDeleting } from "./deletion.ts";
+
+export interface ScheduleBody {
+  id?: string;
+  intervalSeconds?: number;
+  cron?: string;
+  cronExpr?: string;
+  timeZone?: string;
+  runAt?: string | number;
+  enabled?: boolean;
+  prompt?: string;
+  workflow?: { code?: string; codeRef?: string; input?: unknown; budgetUsd?: number };
+}
+
+type SavedWorkflow = NonNullable<ScheduleRecord["workflow"]> & { input?: unknown; runnerAuth: WorkflowRunnerAuth };
+
+async function snapshotWorkflow(t: Agent, request: NonNullable<ScheduleBody["workflow"]>, runnerAuth: WorkflowRunnerAuth) {
+  const { codeRef, budgetUsd, input } = request;
+  let code = request.code;
+  if ((code === undefined) === (codeRef === undefined)) {
+    throw new ApiError(400, "invalid_request", "Provide exactly one of workflow.code or workflow.codeRef");
+  }
+  checkWorkflowInput(input);
+  const cfg = t.requireConfig();
+  if (codeRef !== undefined) {
+    if (runnerAuth.kind !== "oauth") assertScope(runnerAuth, "repo:read");
+    if (typeof codeRef !== "string" || !codeRef.trim() || !cfg.repoId) {
+      throw new ApiError(400, "invalid_request", "workflow.codeRef needs a file path in the agent's repo");
+    }
+    // Resolve once. Future edits by a repo writer must not change what the scheduler authorized.
+    const { lineage, branch } = await t.ensureAgentRepository();
+    const file = await new CamelFsClient(t.env, cfg.tenantId).read(lineage, { at: branch, path: codeRef, limit: WORKFLOW_CODE_MAX_BYTES + 1 });
+    if (file.size > WORKFLOW_CODE_MAX_BYTES) throw new ApiError(413, "payload_too_large", "Workflow file exceeds 512 KiB");
+    if (file.binary || file.content === null) throw new ApiError(400, "invalid_request", "Workflow file must be text");
+    code = file.content;
+  }
+  checkWorkflowCode(code);
+  const issue = await compileWorkflowCode(t.env, code, `validate:${cfg.tenantId}`);
+  if (issue) throw new ApiError(400, "invalid_request", "Workflow script did not compile");
+  const summary = { codeRef, budgetUsd };
+  const json = JSON.stringify({ ...summary, input, runnerAuth } satisfies SavedWorkflow);
+  return { code, json, summary };
+}
+
+// Check the creator before consuming a tick. A temporary outage must not lose a one-shot.
+export async function prepareScheduledWorkflow(t: Agent, id: string, code: string, json: string): Promise<RunWorkflowBody | "retry" | "revoked"> {
+  const saved = JSON.parse(json) as SavedWorkflow;
+  const auth = await checkWorkflowRunner(t, saved.runnerAuth).catch(() => null);
+  if (!auth || (!auth.ok && auth.retryable)) return "retry";
+  if (!auth.ok || !auth.runnerAuth) return "revoked";
+  return {
+    code, input: saved.input, budgetUsd: saved.budgetUsd, runnerAuth: auth.runnerAuth,
+    wait: false, name: `Schedule ${id}`.slice(0, 128),
+  };
+}
 
 export async function listSchedules(t: Agent): Promise<{ schedules: ScheduleRecord[] }> {
   t.ensureSql();
@@ -15,37 +73,33 @@ export async function listSchedules(t: Agent): Promise<{ schedules: ScheduleReco
       cron_expr: string | null;
       time_zone: string | null;
       prompt: string;
+      workflow_json: string | null;
       next_due_at: number;
       enabled: number;
-    }>(`SELECT * FROM schedules ORDER BY next_due_at ASC`)
-    .toArray();
-  const schedules: ScheduleRecord[] = rows.map((r) => ({
-    id: r.id,
-    intervalSeconds: r.interval_seconds,
-    cronExpr: r.cron_expr,
-    ...(r.time_zone ? { timeZone: r.time_zone } : {}),
-    prompt: r.prompt,
-    nextDueAt: r.next_due_at,
-    enabled: Boolean(r.enabled),
-  }));
+    }>(`SELECT id, interval_seconds, cron_expr, time_zone, prompt, workflow_json, next_due_at, enabled
+        FROM schedules ORDER BY next_due_at ASC`);
+  const schedules = Array.from(rows, (r): ScheduleRecord => {
+    const workflow = r.workflow_json ? JSON.parse(r.workflow_json) as SavedWorkflow : null;
+    return {
+      ...(workflow ? { workflow: { codeRef: workflow.codeRef, budgetUsd: workflow.budgetUsd } } : {}),
+      id: r.id,
+      intervalSeconds: r.interval_seconds,
+      cronExpr: r.cron_expr,
+      ...(r.time_zone ? { timeZone: r.time_zone } : {}),
+      prompt: r.prompt,
+      nextDueAt: r.next_due_at,
+      enabled: Boolean(r.enabled),
+    };
+  });
   return { schedules };
 }
 
-export async function createSchedule(t: Agent, body: {
-    id?: string;
-    intervalSeconds?: number;
-    cron?: string;
-    cronExpr?: string;
-    timeZone?: string;
-    runAt?: string | number;
-    enabled?: boolean;
-    prompt: string;
-  }): Promise<ScheduleRecord> {
+export async function createSchedule(t: Agent, body: ScheduleBody, runner?: WorkflowRunnerAuth): Promise<ScheduleRecord> {
   assertNotDeleting(t);
   t.ensureSql();
-  const prompt = body.prompt?.trim();
-  if (!prompt) {
-    throw new ApiError(400, "invalid_request", "`prompt` is required for schedule");
+  const prompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
+  if (body.workflow === undefined ? !prompt : !body.workflow || !runner || body.prompt !== undefined) {
+    throw new ApiError(400, "invalid_request", "Provide exactly one of prompt or workflow");
   }
   const intervalSeconds =
     typeof body.intervalSeconds === "number" && body.intervalSeconds > 0
@@ -76,6 +130,8 @@ export async function createSchedule(t: Agent, body: {
     );
   }
 
+  const workflow = body.workflow && runner ? await snapshotWorkflow(t, body.workflow, runner) : null;
+  assertNotDeleting(t);
   const id = body.id?.trim() || randomId("sch", 6);
   const enabled = body.enabled !== false;
   const nextDueAt =
@@ -83,13 +139,15 @@ export async function createSchedule(t: Agent, body: {
       ? parsedRunAt
       : computeNextScheduleDue(intervalSeconds, cronExpr, Date.now(), timeZone);
   t.ctx.storage.sql.exec(
-    `INSERT INTO schedules (id, interval_seconds, cron_expr, time_zone, prompt, next_due_at, enabled)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+    `INSERT INTO schedules (id, interval_seconds, cron_expr, time_zone, prompt, next_due_at, enabled, workflow_code, workflow_json)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
        ON CONFLICT(id) DO UPDATE SET
          interval_seconds = excluded.interval_seconds,
          cron_expr = excluded.cron_expr,
          time_zone = excluded.time_zone,
          prompt = excluded.prompt,
+         workflow_code = excluded.workflow_code,
+         workflow_json = excluded.workflow_json,
          next_due_at = excluded.next_due_at,
          enabled = excluded.enabled`,
     id,
@@ -99,10 +157,13 @@ export async function createSchedule(t: Agent, body: {
     prompt,
     nextDueAt,
     enabled ? 1 : 0,
+    workflow?.code ?? null,
+    workflow?.json ?? null,
   );
   await t.scheduleNextAlarm();
   return {
     id,
+    ...(workflow ? { workflow: workflow.summary } : {}),
     intervalSeconds,
     cronExpr,
     ...(timeZone ? { timeZone } : {}),
