@@ -165,6 +165,9 @@ Most tools accept either an agent's key or its ID (agt_...).
 - Tenant MCP: POST {{BASE_URL}}/mcp (and /v2/mcp)
   Accepts a tenant API key or a tenant OAuth grant.
   Exposes account, billing, models, definitions, skills, agents, runs, inputs, schedules, and CamelFS tools.
+  Use create_definition({ slug, instructions }) for a new text template. It never overwrites a definition.
+  For Telegram, open the returned telegramSetupUrl, select that definition in the signed-in Channels console,
+  and enter the BotFather token there only. The tool does not create a channel or send an external message.
 - Per-Agent MCP: POST {{BASE_URL}}/v2/agents/:idOrKey/mcp
   Accepts a tenant key, an OAuth grant for this agent or tenant, or the agent's scoped token (agt_tok_...).
   Exposes one tool: message({ text, requestId? }) with SSE progress notifications and MCP elicitation support.
@@ -1403,7 +1406,7 @@ export function createTenantMcpServer(
   function register<S extends z.ZodRawShape>(
     name: string, title: string, description: string, inputSchema: S, annotations: ToolAnn,
     handler: (args: z.infer<z.ZodObject<S>>, extra: McpExtra) => Promise<unknown>,
-    options: { scope: string | readonly string[]; disallowOAuth?: boolean; skipCap?: boolean; sensitive?: boolean },
+    options: { scope: string | readonly string[]; disallowOAuth?: boolean; skipCap?: boolean; sensitive?: boolean; strictInput?: boolean },
   ) {
     if (options.sensitive) sensitiveTools.add(name);
     server.registerTool(
@@ -1411,7 +1414,7 @@ export function createTenantMcpServer(
       {
         title,
         description,
-        inputSchema,
+        inputSchema: options.strictInput ? z.strictObject(inputSchema) : inputSchema,
         annotations: { title, ...annotations },
         ...(options.sensitive ? { _meta: { [SENSITIVE_MCP_META_KEY]: true } } : {}),
       },
@@ -1531,10 +1534,28 @@ export function createTenantMcpServer(
       return redactDefinition(def);
     }, { scope: "definitions:read" });
 
+  // Keep this small, additive operation independent of the full config writer.
+  // The tenant's createDefinition checks and inserts atomically.
+  register("create_definition", "Create a text agent definition",
+    "Save one new reusable text definition with a unique slug. An existing definition is never changed. Does not create or run an agent or connect a channel.",
+    {
+      slug: z.string().regex(/^[a-z0-9][a-z0-9-]{0,79}$/).describe("Unique lowercase slug, 1–80 letters, digits or hyphens; starts with a letter or digit"),
+      instructions: z.string().trim().min(1).max(8000).describe("Text instructions only. Do not include passwords, API keys, or Telegram bot tokens"),
+    }, addAnn, async ({ slug, instructions }) => {
+      if (/\b\d{5,16}:[A-Za-z0-9_-]{20,100}(?![A-Za-z0-9_-])/.test(instructions)) {
+        throw new ApiError(400, "invalid_request", "Do not put Telegram bot tokens in instructions. Enter the token in the signed-in Channels console.");
+      }
+      const saved = await tenantStub.createDefinition(slug, { instructions, builtins: [] });
+      return {
+        slug: saved.slug,
+        telegramSetupUrl: `${publicOrigin}/console/integrations/channels`,
+      };
+    }, { scope: "definitions:write", strictInput: true });
+
   register("upsert_definition", "Upsert definition",
-    'Create or update an agent definition (ifNoneMatch: "*", secretsFrom). Secrets redact as "***"; send "***" to keep.',
+    "Create or overwrite a definition. Existing settings may be replaced. Prefer create_definition for new templates.",
     definitionUpsertFields,
-    { ...addAnn, idempotentHint: true }, (args) => upsertMcpDefinition(env, auth, args), { scope: "definitions:write" });
+    { ...destructiveAnn, idempotentHint: true }, (args) => upsertMcpDefinition(env, auth, args), { scope: "definitions:write" });
 
   register("delete_definition", "Delete definition",
     "Delete a reusable agent definition by slug. Existing agents keep running with their current config.",

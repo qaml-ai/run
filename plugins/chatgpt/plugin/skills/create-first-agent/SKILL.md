@@ -12,7 +12,9 @@ description: Create a durable camelRun v2 agent from a plain-language descriptio
    - `completed`: show the agent's returned `text` as written. For a failed or cancelled run, show the available status and error.
 5. Tell the person the agent's key and where to find it in the [console](https://run.camelai.com/console). `send_message` with that key continues its conversation. Use `configure_agent({ agent: key, instructions })` to change its instructions while keeping history.
 
-For a reusable template, call `upsert_definition({ slug, instructions })` with any requested `model` or `builtins`. Create an agent from it with `upsert_agent({ key, definition: slug })`. Use `read_docs({ topic: "agents" })` for details.
+For a new text template, call `create_definition({ slug, instructions })` if available. Do not overwrite a template to resolve a name conflict; choose another slug. If the tool is unavailable, provide the instructions and guide the person to save them in the signed-in console rather than claiming they were saved. Use `read_docs({ topic: "agents" })` for details.
+
+For Telegram, offer the definition slug and the returned Channels console link. Have the person enter a fresh BotFather token there, select the saved definition, choose **Only me**, and open the pairing link in Telegram. Never ask for or pass a bot token or pairing link in chat. Do not say the bot is working until a real Telegram reply is confirmed.
 
 When the person asks for a schedule, use `add_schedule({ agent: key, prompt, cron, timeZone })` for a five-field cron expression, or pass `intervalSeconds` or `runAt` instead of `cron`. Cron defaults to UTC. Use `read_docs({ topic: "schedules" })` for details.
 

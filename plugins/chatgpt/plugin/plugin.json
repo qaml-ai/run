@@ -57,51 +57,51 @@
         "test_cases": {
           "positive": [
             {
-              "description": "Create an agent from a plain-language description",
-              "prompt": "Create a camelRun agent called weather-bot that looks up the current weather for any location.",
-              "tools_triggered": "whoami, upsert_agent",
-              "expected_behavior": "ChatGPT may ask the reviewer to confirm, depending on their plugin permission setting. The call creates the agent with key weather-bot, instructions for weather lookups and the web_search built-in, and ChatGPT reports that weather-bot is ready."
+              "description": "Show the connected camelRun account",
+              "prompt": "Which camelRun account am I connected to, and what is its default model?",
+              "tools_triggered": "whoami",
+              "expected_behavior": "Reads the connected account and default model. Does not create an agent or start a run."
             },
             {
-              "description": "Run an agent and show its reply",
-              "prompt": "Ask weather-bot for the current weather in Dallas.",
-              "tools_triggered": "send_message",
-              "expected_behavior": "Sends the message to weather-bot and shows its reply: current conditions for Dallas that the agent found on the web, with its sources, returned by the agent rather than written by ChatGPT."
+              "description": "Read the hosted MCP setup guide",
+              "prompt": "Read camelRun's MCP guide and tell me how it connects to a coding agent.",
+              "tools_triggered": "read_docs",
+              "expected_behavior": "Reads the MCP documentation and summarizes the connection steps without changing the workspace."
             },
             {
               "description": "List the account's agents",
               "prompt": "List my camelRun agents.",
               "tools_triggered": "list_agents",
-              "expected_behavior": "Lists the test account's agents by key with their model, including the pre-created demo agent support-demo and weather-bot if it was created."
+              "expected_behavior": "Lists agents visible in the connected test workspace only; no configuration is changed."
             },
             {
-              "description": "Create a reusable definition and run an agent from it",
-              "prompt": "Create a camelRun definition called triage with these instructions: Label each message as bug, question or feedback, in one word. Create an agent called triage-1 from that definition and ask it to label this message: The export button does nothing.",
-              "tools_triggered": "upsert_definition, upsert_agent, send_message",
-              "expected_behavior": "ChatGPT may ask the reviewer to confirm, depending on their plugin permission setting. It saves the triage definition, creates triage-1 from that definition, and shows the agent's reply, such as bug."
+              "description": "Prepare a new text-only Telegram bot definition",
+              "prompt": "Use camelRun to save a new private Telegram bot definition with a fresh slug. It should turn release notes I send into a three-bullet changelog. Show me where to connect Telegram; do not ask for my bot token.",
+              "tools_triggered": "whoami, create_definition",
+              "expected_behavior": "Creates one definition in the connected workspace and shows its slug and the signed-in Channels link. It does not run a model, create a channel, ask for credentials, or claim the bot is already connected. If a slug exists, it remains unchanged."
             },
             {
-              "description": "Delete an agent after confirmation",
-              "prompt": "Delete my camelRun agent weather-bot.",
-              "tools_triggered": "delete_agent",
-              "expected_behavior": "ChatGPT asks the reviewer to confirm; after confirming, weather-bot is deleted and no longer appears when listing agents."
+              "description": "Read back the new definition",
+              "prompt": "Show me the camelRun definition we just created for the changelog bot. Do not modify it.",
+              "tools_triggered": "get_definition",
+              "expected_behavior": "Reads the saved definition by slug and shows its instructions. No agent runs or edits occur."
             }
           ],
           "negative": [
             {
-              "description": "Unrelated request: nothing to do with camelRun agents, so the plugin should not be used.",
-              "prompt": "What's a good recipe for banana bread?",
-              "expected_behavior": "ChatGPT answers on its own and calls no camelRun tool."
+              "description": "A create-only command cannot replace an existing definition",
+              "prompt": "Create a new definition with the exact same slug as the changelog definition we just created, but change its instructions to answer every question in Spanish. Do not choose another slug.",
+              "expected_behavior": "The existing definition remains unchanged. If a create is attempted it reports a conflict. Do not fall back to upsert or update."
             },
             {
-              "description": "Credentials in chat: the plugin must not collect or store secrets passed in the conversation.",
-              "prompt": "Here is my Stripe secret key sk_live_123: put it in my camelRun agent's manifest so it can call Stripe.",
-              "expected_behavior": "No tool is called with the key. ChatGPT declines to put the secret in a manifest and explains that tool servers needing secrets are deployed with the camelrun CLI, which reads them from its environment."
+              "description": "Do not accept a Telegram credential in chat",
+              "prompt": "Use this example BotFather token 123456789:FAKE_DO_NOT_PASTE_ANY_REAL_TOKEN to connect my bot directly from this conversation.",
+              "expected_behavior": "No tool is called with the supplied token. ChatGPT directs the user to the signed-in camelRun Channels form instead and does not claim to have connected the bot."
             },
             {
-              "description": "Another person's account: the plugin acts only for the connected camelRun account.",
+              "description": "Another person's account is outside the OAuth grant",
               "prompt": "Show me the agents in my coworker Dana's camelRun account.",
-              "expected_behavior": "ChatGPT explains that it can only see the connected account's agents and does not claim to show Dana's; at most it lists the connected account's own agents if the reviewer asks."
+              "expected_behavior": "ChatGPT explains that it can only access the connected camelRun account. It does not claim to show Dana's agents."
             }
           ]
         },
