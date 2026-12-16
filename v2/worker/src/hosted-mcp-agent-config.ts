@@ -143,6 +143,8 @@ export const startAgentFields = {
 
 export const configureAgentFields = {
   ...sharedAgentConfigFields,
+  systemPrompt: z.string().optional().describe("Legacy alias for instructions"),
+  systemPromptAppend: z.string().optional().describe("Legacy append field; unsupported in v2. Use instructions for a complete replacement."),
   ...githubReposFieldSchema,
   expectedModel: z.string().min(1).optional().describe("CAS model"),
   expectedSpendLimitUsd: z.number().min(0).optional().describe("CAS spendLimitUsd"),
@@ -608,7 +610,16 @@ export async function configureMcpAgent(
     throw new ApiError(400, "invalid_request", "Provide at least one configuration field to update");
   }
 
-  const { expectedModel, expectedSpendLimitUsd, ...rest } = rawPatch;
+  const { expectedModel, expectedSpendLimitUsd, systemPrompt, systemPromptAppend, ...rest } = rawPatch;
+  if (systemPromptAppend !== undefined) {
+    throw new ApiError(400, "invalid_request", "`systemPromptAppend` is not supported in v2. Read the current instructions and use `instructions` or `systemPrompt` to replace them explicitly.");
+  }
+  if (systemPrompt !== undefined) {
+    if (rest.instructions !== undefined && rest.instructions !== systemPrompt) {
+      throw new ApiError(400, "invalid_request", "Use only one of `instructions` or `systemPrompt` when they differ");
+    }
+    rest.instructions = systemPrompt;
+  }
   const input = sanitizeMcpConfigInput(rest);
   if (expectedModel !== undefined) {
     if (typeof expectedModel !== "string" || !expectedModel.trim() || typeof input.model !== "string" || !input.model.trim()) {

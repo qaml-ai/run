@@ -244,6 +244,22 @@ async function firstSession(stack: Stack, token: string, label: string, mcpOrigi
     const unchanged = await callTool(stack, token, "get_agent", { agent: key }, opts);
     assert.equal(unchanged.id, created.id);
     assert.notEqual(unchanged.instructions, "Unexpected overwrite");
+    const legacyInstructions = "Start every reply with QA verified.";
+    const configSchema = tools.find((tool) => tool.name === "configure_agent")!.inputSchema!;
+    assert.equal(configSchema.properties.systemPrompt.type, "string");
+    await callTool(stack, token, "configure_agent", { agent: key, systemPrompt: legacyInstructions }, opts);
+    await assert.rejects(callTool(stack, token, "configure_agent", {
+      agent: key, systemPrompt: "A conflicting legacy value", instructions: "A conflicting new value",
+    }, opts), /400.*when they differ/);
+    await assert.rejects(callTool(stack, token, "configure_agent", {
+      agent: key, systemPromptAppend: "This must not overwrite the original text",
+    }, opts), /400.*not supported in v2/);
+    const configured = await callTool(stack, token, "get_agent", { agent: key }, opts);
+    assert.equal(configured.id, created.id);
+    assert.equal(configured.instructions, legacyInstructions);
+    assert.equal(configured.model, unchanged.model);
+    assert.deepEqual(configured.builtins, unchanged.builtins);
+    assert.equal(stack.luna.calls, callsBeforeCreate, "saving instructions does not run a model");
     await assert.rejects(callTool(stack, token, "run_agent", { agent: key, message: "Do not run", allowDisconnected: true }, opts), /400.*allowDisconnected/);
   }
   const lunaBefore = stack.luna.calls;
