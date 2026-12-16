@@ -14,12 +14,15 @@
 #      a second one;
 #   4. the lease of a job that is truly gone (and of a claim whose client stopped renewing it, and of a lease from
 #      before a reboot) is taken over;
-#   5. a job renews its hold and releases it on finish.
+#   5. a job renews its hold and releases it on finish;
+#   6. a large script leaves the binary payload, arguments and exit status intact.
 set -uo pipefail
 script=${1:-$(dirname "$0")/sprite-test}
 [[ $(uname) == Linux ]] || { echo "sprite-test-lease-check: needs Linux (/proc)" >&2; exit 2; }
 REMOTE=$(sed -n "/^read -r -d '' REMOTE <<'EOF'/,/^EOF\$/p" "$script" | sed '1d;$d')
 [[ $REMOTE == *"claim)"* ]] || { echo "sprite-test-lease-check: no REMOTE in $script" >&2; exit 2; }
+REMOTE_READER=$(sed -n "s/^REMOTE_READER='\(.*\)'$/\1/p" "$script")
+[[ -n $REMOTE_READER ]] || { echo "sprite-test-lease-check: no REMOTE_READER in $script" >&2; exit 2; }
 tmp=$(mktemp -d); mine_pids=()
 cleanup() { for p in "${mine_pids[@]+"${mine_pids[@]}"}"; do kill -KILL -- "-$p" 2>/dev/null; kill -KILL "$p" 2>/dev/null; done; rm -rf "$tmp"; }
 trap cleanup EXIT
@@ -38,7 +41,13 @@ chmod +x "$tmp/bin/sprite-env"
 export PATH="$tmp/bin:$PATH"
 
 # remote <sprite> <op> <args...>: the op as `fly sprites exec` runs it, on fake sprite <sprite>.
-remote() { local s=$1; shift; HOME=$tmp/$s SPRITE_POOL_DIR=$tmp/$s/pool bash -c "$REMOTE" remote "$@"; }
+remote() {
+  local s=$1; shift
+  {
+    printf '%s\0' "$REMOTE" || return 1
+    if [[ $1 == start ]]; then cat; fi
+  } | HOME=$tmp/$s SPRITE_POOL_DIR=$tmp/$s/pool bash -c "$REMOTE_READER" remote "$@"
+}
 fake_sprite() { mkdir -p "$tmp/$1"; }
 lease_of() { cut -d' ' -f1 "$tmp/$1/lease/owner" 2>/dev/null; }
 # claim_many <sprite> <count>: that many concurrent claims; prints how many claimed.
@@ -150,6 +159,20 @@ HOME=$tmp/f SPRITE_POOL_DIR=$tmp/f/pool timeout 5 bash -c '
 expected=$(printf '%s\n' 'keep-awake --for 5m' 'sleep 60' 'keep-awake --for 5m' 'sleep 60' 'keep-awake --release')
 check "two five-minute holds one minute apart, then release" '[[ $(cat "$tmp/f/holds") == "$expected" ]]'
 check "finish records the exit code and releases the lease" '[[ $(cat "$tmp/f/pool/runs/hold.exit") == 23 && ! -d $tmp/f/lease ]]'
+
+echo "# 6. remote stdin framing"
+printf 'job line\n\037\213\000binary\n\377\000' > "$tmp/payload"
+(
+  printf -v REMOTE '#%40960s\n' x
+  REMOTE+='echo "$0/$1/$2" >&2; cat; exit 37'
+  remote f start "two words" < "$tmp/payload"
+) > "$tmp/stdout" 2> "$tmp/stderr"
+status=$?
+check "a 40 KiB script preserves argv, stderr and status" '[[ $status == 37 && $(cat "$tmp/stderr") == "remote/start/two words" ]]'
+check "the payload reaches the operation byte for byte" 'cmp -s "$tmp/payload" "$tmp/stdout"'
+out=$(printf 'echo partial' | bash -c "$REMOTE_READER" remote info)
+status=$?
+check "a truncated script fails without running" '[[ $status != 0 && -z $out ]]'
 
 echo
 if (( fails )); then echo "sprite-test-lease-check: $fails of $n FAILED"; exit 1; fi

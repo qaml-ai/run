@@ -11,7 +11,15 @@ const here = import.meta.dirname;
 const read = (path) => readFileSync(path, "utf8");
 const source = read(join(here, "sprite-test"));
 const remote = source.split("REMOTE <<'EOF' || true\n")[1].split("\nEOF\n")[0];
+const reader = source.match(/^REMOTE_READER='(.*)'$/m)[1];
+const header = Buffer.from(remote + "\0");
 const { FAKE_DIR: dir, FAKE_CASE: scenario } = process.env;
+
+function payload(stdin) {
+  const bytes = Buffer.from(stdin, "base64");
+  assert.ok(bytes.subarray(0, header.length).equals(header), "expected the complete NUL-terminated remote script");
+  return bytes.subarray(header.length);
+}
 
 function fakeFly(argv) {
   const stdin = argv.includes("--stdin") || argv.includes("--ssh") ? readFileSync(0).toString("base64") : "";
@@ -22,6 +30,14 @@ function fakeFly(argv) {
   const name = argv[5];
   const target = ["-o", org, "-s", name];
   const created = join(dir, "created");
+
+  // Fly applies the limits to the command after --, including the executable.
+  if (argv[1] === "exec") {
+    const command = argv.slice(argv.indexOf("--") + 1);
+    if (command.length > 128) fail("argv_too_long");
+    if (command.some((arg) => Buffer.byteLength(arg) > 8192)) fail("invalid_argv");
+    if (scenario === "limits") return assert.equal(command[0], "true");
+  }
 
   // Manual flyctl examples in sprite-ci.md. No checkpoint, restore or SSH step in the pool itself.
   if (org === "example-org") {
@@ -66,9 +82,14 @@ function fakeFly(argv) {
     }
     case "exec": {
       const [op, ...args] = argv.slice(12);
-      expect("exec", ...target, op === "start" ? "--stdin" : "--no-stdin", "--", "bash", "-c", remote, "remote", op, ...args);
+      expect("exec", ...target, "--stdin", "--", "bash", "-c", reader, "remote", op, ...args);
       assert.match(name, /^rt-pool-\d+$/);
-      assert.ok(argv.length - 8 <= 128 && argv.slice(8).every((a) => Buffer.byteLength(a) <= 8192));
+      const body = payload(stdin);
+      if (op === "start") {
+        const newline = body.indexOf(10);
+        assert.ok(newline > 8192);
+        assert.equal(body.readUInt16BE(newline + 1), 0x1f8b, "missing gzip archive after job line");
+      } else assert.equal(body.length, 0, op + " forwarded caller stdin");
       const lease = join(dir, "lease");
       const id = join(dir, "id");
       switch (op) {
@@ -154,10 +175,23 @@ function check(root) {
     assert.ifError(result.error);
     assert.equal(result.status, status, args[0] + ": " + err + out);
     const calls = read(log).split("\n").filter(Boolean).map(JSON.parse);
+    // Check the log independently, including failed attempts and best-effort cleanup that ignores fly's status.
+    for (const { argv } of calls) {
+      if (argv[1] !== "exec" || scenario === "limits") continue;
+      assert.ok(argv.length <= 128, "too many fly exec arguments");
+      assert.ok(argv.every((arg) => Buffer.byteLength(arg) <= 8192), "oversized fly exec argument");
+    }
     const ops = calls.map(({ argv }) => argv[1] === "exec" ? argv[12] : argv[1]);
     count++;
     return { out, err, calls, ops, dir };
   };
+  const probe = (args, status) => run(["sprites", "exec", "--", "true", ...args], { script: fly, scenario: "limits", status });
+  const maxBytes = "é".repeat(4096);
+  probe([maxBytes, ...Array(126).fill("x")], 0);
+  assert.equal(probe([maxBytes + "x"], 1).err, "invalid_argv\n");
+  assert.equal(probe(Array(128).fill("x"), 1).err, "argv_too_long\n");
+  console.log("ok - fake fly accepts 8192 bytes and 128 arguments, rejects 8193 bytes or 129 arguments");
+
   const command = ["--", "true"];
   for (const bad of [["--env", "invalid"], ["--sprite", "other"], ["--dir", "/tmp"], ["--pull", "../file"], ["--unknown"]]) {
     assert.deepEqual(run([...bad, ...command], { status: 2 }).ops, []);
@@ -181,7 +215,7 @@ function check(root) {
   writeFileSync(join(root, "extra"), "added file");
   const options = ["--org", "other", "--dirty", "--dir", "v2", "--add", "../extra:v2", "--no-deps", "--root", "--docker", "--env", "X=a b", "--env", "Y=c=d",
     "--setup", "echo setup", "--pull", "report.txt", "--", "echo", "hello world"];
-  const retry = run(options, { pool, scenario: "retry", job: 42, status: 42, vars: { EXPECT_ORG: "other" } });
+  const retry = run(options, { pool, scenario: "retry", job: 42, status: 42, vars: { EXPECT_ORG: "other" }, input: "caller input" });
   assert.deepEqual(retry.ops, ["list", "claim", "start", "start", "poll", "poll", "file"]);
   assert.equal(retry.out, "first\nlast\n");
   const [, claim, first, second, , poll] = retry.calls;
@@ -189,7 +223,7 @@ function check(root) {
   assert.equal(second.argv[14], first.argv[14] + "-r1");
   assert.equal(poll.argv[14], "6");
   assert.equal(read(join(retry.dir, "out", first.argv[14], "report.txt")), "artifact");
-  const stream = Buffer.from(first.stdin, "base64"), nl = stream.indexOf(10);
+  const stream = payload(first.stdin), nl = stream.indexOf(10);
   assert.ok(nl > 8192);
   const job = Buffer.from(stream.toString("ascii", 0, nl), "base64").toString();
   assert.match(job, /dir=v2 .*root=1 docker=1 deps=0/);

@@ -20,8 +20,9 @@ job's lease. `--grow N` creates and warms new pool members. Check the organizati
 CI run. Fly defaults to 10 creates per minute and 10 running sprites at once, and a full run needs more
 than 10 simultaneous leases. The local auto-grow cap (`SPRITE_POOL`, default 72) cannot raise Fly's limits.
 
-The client streams the job and compressed Git archive over `fly sprites exec --stdin` to stay within
-the 8,192-byte argument limit. Other exec calls use `--no-stdin`. Each detached job renews
+Every pool operation sends its script over `fly sprites exec --stdin` to stay within the 8,192-byte
+argument limit. A NUL byte ends the script. Only `start` appends a base64 job line and the compressed
+Git archive. The operation name and its short arguments stay on the command line. Each detached job renews
 `sprite-env keep-awake --for 5m` every minute. Finish and stale takeover release the hold. Docker comes
 from Ubuntu's `docker.io` package. Systemd manages the daemon and its socket. Check `sudo systemctl status docker`
 and `sudo journalctl -u docker` inside the sprite for startup errors. Artifacts return via `fly sprites file pull`.

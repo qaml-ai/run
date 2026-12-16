@@ -501,10 +501,15 @@ docker_ready() {
 }
 EOF
 
+# Sprites 2 limits exec arguments to 8192 bytes. Bash variables cannot contain NUL, so it unambiguously
+# ends the script. Read the whole script before running it, leaving start's job line and tar on stdin.
+REMOTE_READER='IFS= read -r -d "" script && eval "$script"'
 remote() { # <sprite> <seconds> <op> <args...>
-  local name=$1 secs=$2 input=--no-stdin; shift 2
-  [[ $1 != start ]] || input=--stdin
-  limit "$secs" "${sprites[@]}" exec -o "$org" -s "$name" "$input" -- bash -c "$REMOTE" remote "$@"
+  local name=$1 secs=$2; shift 2
+  {
+    printf '%s\0' "$REMOTE" || return 1
+    if [[ $1 == start ]]; then cat; fi
+  } | limit "$secs" "${sprites[@]}" exec -o "$org" -s "$name" --stdin -- bash -c "$REMOTE_READER" remote "$@"
 }
 pool_names() { # the pool's existing sprite names, one per line, in index order (name<TAB>status with --status)
   "${sprites[@]}" list -o "$org" --json 2>/dev/null | node -e '
