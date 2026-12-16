@@ -41,7 +41,7 @@
         "termsOfServiceURL": "https://camelai.com/terms",
         "defaultPrompt": [
           "Create a camelRun agent that writes short release notes, but don't run it yet",
-          "Ask my release-notes agent to summarize a sample change I provide",
+          "Ask my camelRun agent to research a topic I choose and show its sources",
           "Help me build a private Telegram bot that turns my updates into a changelog"
         ],
         "brandColor": "#111113",
