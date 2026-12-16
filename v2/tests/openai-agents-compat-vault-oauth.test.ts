@@ -5,7 +5,7 @@
  * expiry), a refresh on an MCP 401 with `client_secret_post`, the refused refresh as `mcp_oauth_reauth_required` on the
  * MCP call, the SSRF guard on the token endpoint, and no secret in logs.
  */
-import { bundleWorkers, freePort, loadDirModules } from "./helpers/miniflare-bundle.ts";
+import { bundleWorkers, loadDirModules } from "./helpers/miniflare-bundle.ts";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { createServer, type IncomingMessage } from "node:http";
@@ -117,10 +117,9 @@ test("OpenAI Agents API mcp_oauth vault credentials with the official SDK", { ti
 
   const adminSecret = "openai-vault-oauth-admin";
   const workerName = "camelrun-worker-v2-vault-oauth";
-  const port = await freePort();
   const mf = new Miniflare({
     host: "127.0.0.1",
-    port,
+    port: 0,
     resourcePersistencePath: join(tmpDir, "do"),
     workers: [
       {
@@ -158,8 +157,7 @@ test("OpenAI Agents API mcp_oauth vault credentials with the official SDK", { ti
     ],
   });
   t.after(() => mf.dispose());
-  await mf.ready;
-  const base = `http://127.0.0.1:${port}`;
+  const base = (await mf.ready).origin;
   const created = await fetch(`${base}/v2/tenants`, {
     method: "POST",
     headers: { "x-admin-key": adminSecret, "content-type": "application/json" },
