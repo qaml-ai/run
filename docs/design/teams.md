@@ -329,16 +329,18 @@ A role change rewrites the console key's scopes: a demoted Admin gets 403 on bil
 - **Handoff**: after the session loader, ingress adds `accountId` to `X-OAuth-Session`.
 - **Authorize** checks the tenant's member mirror for that account and treats a removed person as signed out. Today
   the handoff never checks the key (`v2/ingress/index.ts:86`), so without this a stale cookie could create a grant.
-- **Consent page** (inline HTML in `v2/worker/src/oauth.ts`) adds the team name from `tenant_profile.name` beside the
-  signed-in identity, and, for people in several teams, one line about switching teams in the console to connect
-  another. The UI lead owns the words.
-- **Records**: the authorization code and the grant gain `accountId`.
+- Hosted MCP consent shows the active team and lets a member select one, several or all listed teams.
+  The consent form binds the roster to the session. A changed roster requires a fresh form.
+- Codes and grants carry the member's `accountId`. A multi-team grant stores a fixed `teamIds` list. The first
+  team in directory order holds the grant. Secondary teams use an index to look it up when a workflow resumes.
+  The grant is checked against every selected team on exchange, refresh and use. Losing any membership ends the
+  shared connection. The client reconnects to choose a new set.
 - **Every check is a tenant call, not R2 state.** A new tenant method, `checkOAuthAccess({ accountId?, issuedAt })`,
   replaces `assertAccountAccess()` in hosted MCP (`v2/worker/src/hosted-mcp.ts:413`), REST OAuth
   (`v2/worker/src/auth.ts:98`), token exchange and refresh. It keeps the suspension check, and refuses a grant whose
   account is not a member, or a grant or code without `accountId` issued before `team_legacy_grant_cutoff`. It is a new
   method on purpose: an old tenant answers "method missing" and the caller fails closed, where an extra argument to
-  the old method would be ignored. No extra round trip: it replaces a call already made. Scopes need no change: grants
+  the old method would be ignored. A single-team grant still makes one check. Scopes need no change: grants
   carry `agents` or `mcp`, which Members have, and `get_billing` already refuses OAuth.
 - **Grants from before this change** have no `accountId`, and only founders' sessions could create them. Removing or
   demoting a founder sets the cutoff to now, so those grants and any unredeemed legacy codes stop working; other
@@ -520,8 +522,6 @@ Changes from the sections above, decided while building:
   not safe to retry before the member key exists.
 - **OAuth access with teams off** calls `checkOAuthAccess` and falls back to the old suspension check only when the
   tenant object has not updated yet, so Deploy 1 cannot break hosted MCP and a flag rollback still honours removals.
-- **Consent words** come from the UI lead: "Signed in as <identity> on <team> · Use another account", and for people
-  in several teams "To connect another of your teams, switch to it in the camelRun console first, then connect again."
 
 Rare edges made visible rather than handled (each is a `logEvent`): `team_change_pending` (the tenant did not
 acknowledge a removal or role change; the sync job finishes it), `team_sync_retry`, `team_sync_orphan_dropped`,

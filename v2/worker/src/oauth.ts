@@ -111,6 +111,8 @@ export interface OAuthClientRecord {
 
 interface OAuthCodeRecord {
   codeHash: string;
+  /** Hosted MCP only. The first selected team owns the shared grant record. */
+  teamIds?: string[];
   tenantId: string;
   accountId?: string;
   email: string | null;
@@ -133,6 +135,8 @@ interface OAuthCodeRecord {
 
 export interface OAuthGrantRecord {
   grantId: string;
+  /** Hosted MCP only. The first selected team owns the shared grant record. */
+  teamIds?: string[];
   tenantId: string;
   accountId?: string;
   clientId: string;
@@ -177,6 +181,8 @@ export interface OAuthUserSession {
 }
 
 export interface ResolvedOAuthToken {
+  /** Hosted MCP only. The first selected team owns the shared grant record. */
+  teamIds?: string[];
   tenantId: string;
   /** The team member who granted it (teams); absent on a grant from before teams, which is the account founder's. */
   accountId?: string;
@@ -213,6 +219,10 @@ function codeKey(codeHash: string): string {
 
 function tokenKey(tokenHash: string): string {
   return `oauth/tokens/${tokenHash}.json`;
+}
+
+function teamGrantIndex(tenantId: string, grantId: string) {
+  return `oauth/team-index/${tenantId}/${grantId}.json`;
 }
 
 function grantKey(tenantId: string, grantId: string): string {
@@ -410,12 +420,18 @@ function renderHtmlPage(title: string, body: string): string {
 :root{color-scheme:light dark;--bg:#fafaf9;--fg:#1c1917;--muted:#78716c;--card:#fff;--line:#e7e5e4;--accent:#1c1917;--on:#fff}
 @media (prefers-color-scheme:dark){:root{--bg:#0c0a09;--fg:#f5f5f4;--muted:#a8a29e;--card:#1c1917;--line:#292524;--accent:#f5f5f4;--on:#0c0a09}}
 body{margin:0;min-height:100vh;display:grid;place-items:center;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,sans-serif;padding:16px;box-sizing:border-box}
-main{max-width:440px;width:100%;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:28px}
+main{box-sizing:border-box;min-width:0;max-width:440px;width:100%;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:28px}
 h1{font-size:20px;margin:0 0 12px}.muted{color:var(--muted);font-size:13px}code{font-size:13px}
 button,.button{display:inline-block;border:1px solid var(--accent);background:var(--accent);color:var(--on);border-radius:8px;padding:8px 16px;font:inherit;cursor:pointer;text-decoration:none}
 .secondary{background:transparent;color:var(--fg)}.brand{font-weight:600;margin-bottom:16px}
 .destination{border:1px solid var(--line);border-radius:8px;padding:10px 12px;word-break:break-all}.destination code{font-size:15px}
 .scopes{display:flex;gap:6px;flex-wrap:wrap;margin:10px 0}.scope{border:1px solid var(--line);border-radius:6px;padding:2px 8px;font-size:12px}
+fieldset{min-width:0;border:1px solid var(--line);border-radius:8px}legend{font-weight:600}
+label{display:block;padding:6px;overflow-wrap:anywhere;cursor:pointer}
+.choices{max-height:30vh;overflow:auto;border-top:1px solid var(--line)}
+fieldset:has([name=all_teams]:checked) .choices label{pointer-events:none;cursor:default}
+fieldset:has([name=all_teams]:checked) .choices input{display:none}
+fieldset:has([name=all_teams]:checked) .choices label:before{content:"✓ "}
 .actions{display:flex;gap:8px;margin-top:16px}</style></head><body><main><div class="brand">camelRun</div>${body}</main></body></html>`;
 }
 
@@ -491,6 +507,7 @@ export function oauthProtectedResourceDocument(
 }
 
 type CsrfBinding = {
+  offeredTeams?: string[];
   tenantId: string;
   accountId?: string;
   clientId: string;
@@ -502,7 +519,7 @@ type CsrfBinding = {
 function csrfHmac(secret: string, nonce: string, expStr: string, binding: CsrfBinding): Promise<string> {
   return hmacBase64Url(
     secret,
-    `oauth-csrf:${nonce}:${expStr}:${binding.tenantId}:${binding.clientId}:${binding.redirectUri}:${binding.codeChallenge}:${binding.resource ?? ""}${binding.accountId ? ":" + binding.accountId : ""}`,
+    `oauth-csrf:${nonce}:${expStr}:${binding.tenantId}:${binding.clientId}:${binding.redirectUri}:${binding.codeChallenge}:${binding.resource ?? ""}${binding.accountId ? ":" + binding.accountId : ""}${binding.offeredTeams ? ":" + JSON.stringify(binding.offeredTeams) : ""}`,
   );
 }
 
@@ -861,8 +878,12 @@ export async function checkOAuthAccess(env: Env, tenantId: string, access: OAuth
   }
 }
 
-function grantAccess(env: Env, record: OAuthGrantRecord | OAuthCodeRecord) {
-  return checkOAuthAccess(env, record.tenantId, { accountId: record.accountId, issuedAt: record.createdAt });
+async function grantAccess(env: Env, record: OAuthGrantRecord | OAuthCodeRecord) {
+  const access = { accountId: record.accountId, issuedAt: record.createdAt };
+  if (!record.teamIds) return checkOAuthAccess(env, record.tenantId, access);
+  if (!record.accountId || !teamsEnabled(env)) return false;
+  const checks = await mapWithConcurrency(record.teamIds, 6, id => checkOAuthAccess(env, id, access));
+  return checks.every(Boolean);
 }
 
 /** Inspect whether an OAuth grant is active and return its current scopes (used on workflow wake). */
@@ -871,9 +892,16 @@ export async function inspectOAuthGrant(
   tenantId: string,
   grantId: string,
 ): Promise<{ active: boolean; scopes?: string[] }> {
-  const stored = await storeGetJsonVersioned<OAuthGrantRecord>(env, grantKey(tenantId, grantId));
-  const grant = stored?.value;
-  if (!stored || !grant || grant.revokedAt != null) return { active: false };
+  // Workflows remember the executing team. Follow its index back to the one
+  // authoritative grant so revocation and refresh never need to update copies.
+  let grant = await storeGetJson<OAuthGrantRecord>(env, grantKey(tenantId, grantId));
+  if (!grant) {
+    const owner = await storeGetJson<string>(env, teamGrantIndex(tenantId, grantId));
+    if (!owner) return { active: false };
+    grant = await storeGetJson<OAuthGrantRecord>(env, grantKey(owner, grantId));
+    if (!grant?.teamIds?.includes(tenantId)) return { active: false };
+  }
+  if (grant.revokedAt != null) return { active: false };
   if (!(await grantAccess(env, grant))) return { active: false };
   return {
     active: true,
@@ -929,6 +957,8 @@ export async function resolveOAuthAccessToken(
     }
   }
 
+  // A multi-team connection requires explicit routing through hosted MCP.
+  if (grant.teamIds && (typeof expectedResource !== "object" || expectedResource.kind !== "tenant")) return null;
   if (!await grantAccess(env, grant)) return null;
 
   // Throttled usedAt update (at most once per 5 minutes)
@@ -943,6 +973,7 @@ export async function resolveOAuthAccessToken(
 
   return {
     tenantId: grant.tenantId,
+    teamIds: grant.teamIds,
     ...(grant.accountId ? { accountId: grant.accountId } : {}),
     grantId: grant.grantId,
     clientId: grant.clientId,
@@ -1177,7 +1208,18 @@ export function registerOAuthRoutes(app: Hono<{ Bindings: Env }>): void {
         PAGE_HEADERS,
       );
     }
+    // Bind the roster shown at consent to the form. A new membership must never
+    // silently expand "all" between rendering and approval.
+    const target = parseOAuthResourceTarget(authReq.resource, c.env);
+    let offeredTeams: string[] | undefined;
+    if (teamsEnabled(c.env) && session.accountId && (target.kind === "tenant" || target.kind === "unbound")) {
+      const accountId = session.accountId;
+      const rows = await teamRpc(() => getTenantStub(c.env, CONSOLE_ACCOUNTS_DO_NAME).listMemberships(accountId));
+      if (!rows.some(row => row.tenantId === session.tenantId)) return signedOut();
+      if (rows.length > 1) offeredTeams = rows.map(row => row.tenantId);
+    }
     const csrfBinding: CsrfBinding = {
+      offeredTeams,
       tenantId: session.tenantId,
       accountId: session.accountId,
       clientId: authReq.client.clientId,
@@ -1191,6 +1233,8 @@ export function registerOAuthRoutes(app: Hono<{ Bindings: Env }>): void {
   app.get("/oauth/authorize", async (c) => {
     const url = new URL(c.req.url);
     const params = url.searchParams;
+    // Client query parameters cannot supply consent form controls.
+    for (const key of ["decision", "csrf_token", "team_id", "all_teams"]) params.delete(key);
     const prepared = await prepareAuthorize(c, params);
     if (prepared instanceof Response) return prepared;
     const { authReq, session, csrfBinding, signIn } = prepared;
@@ -1201,15 +1245,21 @@ export function registerOAuthRoutes(app: Hono<{ Bindings: Env }>): void {
     let teamName: string | null = null;
     let teamLines = "";
     if (teamsEnabled(c.env) && session.accountId) {
-      const accountId = session.accountId;
-      const [profile, memberships] = await Promise.all([
-        getTenantStub(c.env, session.tenantId).getProfile(),
-        teamRpc(() => getTenantStub(c.env, CONSOLE_ACCOUNTS_DO_NAME).listMemberships(accountId)),
-      ]);
+      const profile = await getTenantStub(c.env, session.tenantId).getProfile();
       if (!profile) return c.redirect(signIn, 302);
       teamName = [...profile.name].slice(0, 60).join("");
-      if (memberships.length > 1) {
-        teamLines = `<p class="muted">To connect another of your teams, switch to it in the camelRun console first, then connect again.</p>`;
+      if (csrfBinding.offeredTeams) {
+        const choices = await mapWithConcurrency(csrfBinding.offeredTeams, 6, async id => {
+          const active = id === session.tenantId;
+          const team = active ? profile : await getTenantStub(c.env, id).getProfile();
+          if (!team) return null;
+          return `<label><input type="checkbox" name="team_id" value="${escapeHtml(id)}"${active ? " checked" : ""}> <bdi>${escapeHtml(team.name)}</bdi>${active ? " (active in console)" : ""} <small class="muted">${escapeHtml(id)}</small></label>`;
+        });
+        if (choices.includes(null)) return c.redirect(signIn, 302);
+        teamLines = `<fieldset><legend>Teams to connect</legend>
+<label><input type="checkbox" name="all_teams" value="yes"> All ${choices.length} teams listed below</label>
+<div class="choices">${choices.join("")}</div>
+<p class="muted">Choose one or more teams. Switching teams in the console won’t change this connection. Reconnect to add a team or if you lose access to one you selected.</p></fieldset>`;
       }
     }
     const onTeam = teamName === null ? "" : ` on <strong>${escapeHtml(teamName)}</strong>`;
@@ -1232,13 +1282,14 @@ export function registerOAuthRoutes(app: Hono<{ Bindings: Env }>): void {
     const html = renderHtmlPage(
       "Connect",
       `<h1>Connect ${escapeHtml(authReq.client.clientName)}?</h1>
-<p class="muted">Signed in as <strong>${escapeHtml(displayIdentity)}</strong>${onTeam} · <a href="${escapeHtml(signIn)}">Use another account</a></p>${teamLines}
+<p class="muted">Signed in as <strong>${escapeHtml(displayIdentity)}</strong>${onTeam} · <a href="${escapeHtml(signIn)}">Use another account</a></p>
 <p class="destination">Access goes to<br><strong><code>${destination}</code></strong></p>
 <div class="scopes">${scopes.map((s) => `<span class="scope">${escapeHtml(s)}</span>`).join("")}</div>
 <p>An application calling itself <strong>${escapeHtml(authReq.client.clientName)}</strong> <span class="muted">(unverified)</span> is asking to ${permission}. It acts for this account until you revoke it.</p>
 <p class="muted">Only approve if you trust <code>${destination}</code>.</p>
 <form method="post" action="/oauth/authorize">
 ${hiddenInputs}
+${teamLines}
 <input type="hidden" name="csrf_token" value="${escapeHtml(csrf.token)}">
 <div class="actions">
 <button type="submit" name="decision" value="allow">Approve</button>
@@ -1272,6 +1323,10 @@ ${hiddenInputs}
     const params = await readFormOrJsonParams(c.req.raw);
     const decision = params.get("decision");
     const csrfToken = params.get("csrf_token");
+    const selected = params.getAll("team_id");
+    const all = params.get("all_teams") === "yes";
+    params.delete("team_id");
+    params.delete("all_teams");
     params.delete("decision");
     params.delete("csrf_token");
 
@@ -1293,11 +1348,22 @@ ${hiddenInputs}
       return redirectWithOAuthParams(c, authReq, issuer, { error: "access_denied", error_description: "The user denied access" });
     }
 
+    const offered = csrfBinding.offeredTeams;
+    const teams = offered ? offered.filter(id => all || selected.includes(id)) : [session.tenantId];
+    if (!teams.length || (all && !offered) || selected.some(id => !offered?.includes(id))) {
+      return c.html(renderHtmlPage("Choose teams", "<h1>Choose at least one listed team</h1><p>Go back and check your selection.</p>"), 400, PAGE_HEADERS);
+    }
+    const access = { accountId: session.accountId, issuedAt };
+    const valid = await mapWithConcurrency(teams, 6, id => id === session.tenantId
+      ? Promise.resolve(true) : checkOAuthAccess(c.env, id, access));
+    if (!valid.every(Boolean)) return c.redirect(prepared.signIn, 302);
+
     const code = `${OAUTH_CODE_PREFIX}${randomBase64Url(32)}`;
     const codeHash = await sha256Hex(code);
     const codeRecord: OAuthCodeRecord = {
       codeHash,
-      tenantId: session.tenantId,
+      tenantId: teams[0]!,
+      teamIds: teams.length > 1 ? teams : undefined,
       accountId: session.accountId,
       email: session.email ?? null,
       login: session.login ?? null,
@@ -1366,6 +1432,7 @@ ${hiddenInputs}
       const grant: OAuthGrantRecord = {
         grantId,
         tenantId: record.tenantId,
+        teamIds: record.teamIds,
         accountId: record.accountId,
         clientId: client.clientId,
         clientName: client.clientName,
@@ -1380,6 +1447,10 @@ ${hiddenInputs}
         usedAt: now,
         revokedAt: null,
       };
+      if (grant.teamIds) {
+        await mapWithConcurrency(grant.teamIds.slice(1), 6, id =>
+          storePutJson(c.env, teamGrantIndex(id, grantId), grant.tenantId));
+      }
       const { tokens } = await issueTokensForGrant(c.env, grant);
       recordOAuthTokenIssued(c.env, { tenantId: grant.tenantId, grantId: grant.grantId, clientKind: grant.clientKind, grantType: "authorization_code" });
       return tokenJson(c, tokens);

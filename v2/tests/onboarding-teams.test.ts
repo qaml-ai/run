@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  approveConsent, browse, mcpPost, tokenRequest, MCP_CLIENTS, ORIGIN, pkce, startOnboardingStack, teamBrowser as browser, registerConsentRequest,
+  approveConsent, browse, callTool, readMcp, mcpPost, tokenRequest, MCP_CLIENTS, ORIGIN, pkce, startOnboardingStack, teamBrowser as browser, registerConsentRequest,
   type CookieJar, type Stack,
 } from "./helpers/onboarding.ts";
 
@@ -306,7 +306,8 @@ test("hosted MCP consent and tokens follow the active team and the signed-in per
   const guest = browser(stack);
   await data(await admin.password("signup", "consent-owner@example.org"), 201);
   await data(await guest.password("signup", "consent-member@example.org"), 201);
-  await data(await admin.call("/console/v2/team", { name: "Research & Design" }, "PATCH"));
+  const home = (await data(await guest.call("/console/v2/team"))).team.id;
+  const research = (await data(await admin.call("/console/v2/team", { name: "Research & Design" }, "PATCH"))).team.id;
   await verifyPasswordEmail(stack, "consent-member@example.org");
   const { token } = await admin.invite("consent-member@example.org");
   await data(await guest.call(`/console/auth/invites/${token}/accept`, {}));
@@ -321,8 +322,65 @@ test("hosted MCP consent and tokens follow the active team and the signed-in per
     assert.equal(consent.status, 200);
     const html = await consent.text();
     assert.ok(html.includes(" on <strong>Research &amp; Design</strong> · "));
-    assert.equal(html.includes("To connect another of your teams, switch to it in the camelRun console first, then connect again."), multiple);
+    assert.equal(html.includes('name="all_teams"'), multiple);
+    assert.equal(html.includes(`name="team_id" value="${research}" checked`), multiple);
+    assert.equal(html.includes(`name="team_id" value="${home}"`), multiple);
   }
+  const connect = async (teams: string[] | "all") => {
+    const code = (await approveConsent(stack, guest.jar, path, { teams })).searchParams.get("code")!;
+    const result = await tokenRequest(stack, { grant_type: "authorization_code", client_id: client.client_id, code, code_verifier: verifier });
+    assert.equal(result.status, 200);
+    return result.body;
+  };
+  const one = await connect([home]);
+  assert.equal((await callTool(stack, one.access_token, "whoami", {})).team.id, home);
+  assert.equal((await data(await guest.call("/console/v2/team"))).team.id, research);
+  const all = await connect("all");
+  const pending = guest.jar.take(await stack.ingress(path, { headers: { Cookie: guest.jar.header() } }));
+  const csrf = /name="csrf_token" value="([^"]+)"/.exec(await pending.text())![1]!;
+  const submit = (fields: Record<string, string>) => stack.ingress("/oauth/authorize", {
+    method: "POST", headers: { Cookie: guest.jar.header(), Origin: ORIGIN, "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ ...Object.fromEntries(new URL(path, ORIGIN).searchParams), csrf_token: csrf, decision: "allow", ...fields }).toString(),
+  });
+  assert.equal((await submit({})).status, 400);
+  assert.equal((await submit({ team_id: "unlisted" })).status, 400);
+  const third = browser(stack);
+  await data(await third.password("signup", "consent-third@example.org"), 201);
+  const other = (await data(await third.call("/console/v2/team"))).team.id;
+  const invite = await third.invite("consent-member@example.org");
+  await data(await guest.call(`/console/auth/invites/${invite.token}/accept`, {}));
+  await data(await guest.call("/console/auth/teams/switch", { teamId: research }));
+  assert.equal((await submit({ all_teams: "yes" })).status, 403, "a changed roster requires fresh consent");
+  // "All" stays frozen at consent. A new subset can exclude a current membership.
+  const selected = await connect([home, research]);
+  for (const { access_token: access } of [selected, all]) {
+    const { teams } = await callTool(stack, access, "list_connected_teams", {});
+    assert.deepEqual(teams.map((row: any) => row.teamId).sort(), [home, research].sort());
+    for (const teamId of [home, research]) assert.equal((await callTool(stack, access, "whoami", { teamId })).team.id, teamId);
+    for (const args of [{}, { teamId: other }]) {
+      const reply = await readMcp(await mcpPost(stack, access, { jsonrpc: "2.0", id: 1, method: "tools/call",
+        params: { name: "whoami", arguments: args } }));
+      assert.equal(reply.error.code, -32602);
+    }
+    assert.equal((await stack.api(access, "/v2/agents")).status, 401);
+  }
+  const catalog = await readMcp(await mcpPost(stack, selected.access_token, { jsonrpc: "2.0", id: 3, method: "tools/list" }));
+  for (const tool of catalog.result.tools) {
+    if (tool.name === "list_connected_teams") continue;
+    assert.ok(tool.inputSchema.required.includes("teamId"), tool.name);
+    assert.deepEqual(tool.inputSchema.properties.teamId.enum.slice().sort(), [home, research].sort());
+  }
+  const agentsByTeam = [[home, "personal-agent"], [research, "research-agent"]] as const;
+  for (const [teamId, key] of agentsByTeam) {
+    await callTool(stack, selected.access_token, "create_default_agent", { teamId, key });
+  }
+  for (const [teamId, key] of agentsByTeam) {
+    const result = await callTool(stack, all.access_token, "list_agents", { teamId });
+    assert.deepEqual(result.agents.map((agent: any) => agent.key), [key]);
+  }
+  const rotated = await tokenRequest(stack, { grant_type: "refresh_token", client_id: client.client_id, refresh_token: all.refresh_token });
+  assert.equal(rotated.status, 200);
+  assert.equal((await callTool(stack, rotated.body.access_token, "whoami", { teamId: research })).team.id, research);
   const code = (await approveConsent(stack, guest.jar, path)).searchParams.get("code")!;
   const tokens = await tokenRequest(stack, { grant_type: "authorization_code", client_id: client.client_id, code, code_verifier: verifier });
   assert.equal(tokens.status, 200);
@@ -332,6 +390,8 @@ test("hosted MCP consent and tokens follow the active team and the signed-in per
   assert.equal((await agents()).status, 200);
   assert.equal((await admin.call("/console/v2/team/members/" + person, undefined, "DELETE")).status, 204);
   assert.equal((await list()).status, 401);
+  assert.equal((await mcpPost(stack, rotated.body.access_token, { jsonrpc: "2.0", id: 2, method: "tools/list" })).status, 401);
+  assert.equal((await callTool(stack, one.access_token, "whoami", {})).team.id, home);
   assert.equal((await agents()).status, 401);
   const refresh = await tokenRequest(stack, { grant_type: "refresh_token", client_id: client.client_id, refresh_token: tokens.body.refresh_token });
   assert.equal(refresh.status, 400);
