@@ -405,7 +405,7 @@ interface WaitingElicitation {
 
 const waitingElicitations = new Map<string, WaitingElicitation>();
 
-const HOSTED_MCP_INSTRUCTIONS = `First time? Create an agent with create_agent({ key }), then send one prompt with run_agent({ agent: key, message }). Omit model to use the account default. For new accounts the $1 starter credit covers azure/gpt-6-luna on platform keys; use whoami to check the default model and credit. Use the returned run status or get_run to read the result. Existing agents are not changed by create_agent. On clients exposing start_agent, it creates or updates an agent and sends a prompt in one call; upsert_agent changes configuration and send_message sends a prompt to an existing agent.
+const HOSTED_MCP_INSTRUCTIONS = `First time? If available, create a new agent with the account defaults using create_default_agent({ key }). Only send a prompt with run_agent({ agent: key, message }) when the person asks to run it. If create_default_agent is not available, use create_agent({ key }) if supported or create the agent in the signed-in console. For new accounts the $1 starter credit covers azure/gpt-6-luna on platform keys; use whoami to check the default model and credit. Use the returned run status or get_run to read the result. Neither create-only tool changes existing agents. On clients exposing start_agent, it creates or updates an agent and sends a prompt in one call; upsert_agent changes configuration and send_message sends a prompt to an existing agent.
 
 Track spend and manage durable agents, definitions, skills, schedules, and CamelFS repositories on CamelRun v2 ({{BASE_URL}}).
 
@@ -418,7 +418,7 @@ Track spend and manage durable agents, definitions, skills, schedules, and Camel
 
 /** whoami's `next_step` while the account has no agents. */
 const FIRST_AGENT_NEXT_STEP =
-  "No agents yet. Call create_agent({ key: \"my-first-agent\" }) and then run_agent({ agent: \"my-first-agent\", message: \"...\" }). Omit model for the account default. Platform-key starter credit covers azure/gpt-6-luna.";
+  "No agents yet. Use create_default_agent({ key: \"my-first-agent\" }) if available, or create an agent in the console. To run a prompt separately, use run_agent.";
 
 const withBaseUrl = (text: string, origin: string) => text.replaceAll("{{BASE_URL}}", origin);
 const publicOriginFor = (request: Request, env: Env): string =>
@@ -1640,7 +1640,15 @@ export function createTenantMcpServer(
   const upsertAgent = (args: { key: string; ifNoneMatch?: string } & Record<string, unknown>) =>
     upsertMcpAgent(agentConfigDeps, args);
 
-  // The store's published create_agent tool must not overwrite an existing agent.
+  register("create_default_agent", "Create agent with account defaults",
+    "Create one new durable agent with a unique key and the account defaults. Never changes an existing agent. Does not send a message, start a run, or connect any service.",
+    { key: z.string().regex(/^[A-Za-z0-9_-]{1,80}$/).describe("Unique agent key (1–80 letters, digits, underscores, or hyphens)") },
+    addAnn, async ({ key }) => {
+      const created = await upsertAgent({ key, ifNoneMatch: "*" });
+      return { id: created.id, key: created.key };
+    }, { scope: "agent:admin", strictInput: true });
+
+  // The existing create_agent tool must not overwrite an existing agent.
   // Use the same atomic create-only check as the v2 API (never read-then-write).
   register("create_agent", "Create agent",
     "Create one new durable agent with a unique key. Does not send a message or change an existing agent. To change configuration use configure_agent; to send a prompt use run_agent.",

@@ -19,7 +19,7 @@ import {
 /** The tools a first session needs. A client that cannot see these cannot onboard. */
 const FIRST_SESSION_TOOLS = [
   "whoami", "list_models", "read_docs", "list_agents", "upsert_agent", "start_agent", "get_agent", "configure_agent",
-  "send_message", "create_agent", "run_agent", "get_run", "get_history", "abort_agent", "list_skills", "list_definitions",
+  "send_message", "create_default_agent", "create_agent", "run_agent", "get_run", "get_history", "abort_agent", "list_skills", "list_definitions",
 ];
 
 async function register(stack: Stack, client: { client_name: string; redirect_uris: readonly string[] }, origin = ORIGIN) {
@@ -180,7 +180,7 @@ async function firstSession(stack: Stack, token: string, label: string, mcpOrigi
   assert.ok(initMsg.result?.capabilities?.tools, "the server offers tools");
   assert.ok(initMsg.result?.capabilities?.resources, "the server offers resources");
   // The instructions open with the first-time path, so an assistant knows what to do after connecting.
-  assert.match(String(initMsg.result?.instructions ?? ""), /^First time\? Create an agent .*create_agent.*run_agent.*get_run/s);
+  assert.match(String(initMsg.result?.instructions ?? ""), /^First time\?.*create_default_agent.*run_agent.*get_run/s);
   const initialized = await mcpPost(stack, token, { jsonrpc: "2.0", method: "notifications/initialized" }, { origin: mcpOrigin, sessionId });
   assert.ok(initialized.status === 202 || initialized.status === 200, `notifications/initialized: ${initialized.status}`);
   await initialized.body?.cancel();
@@ -203,7 +203,7 @@ async function firstSession(stack: Stack, token: string, label: string, mcpOrigi
   assert.ok(!names.has("get_billing"), `tools/list for ${label} offers get_billing to an OAuth session`);
   // A create-only call must not overwrite a key. Upsert and config patches can replace settings.
   const annotations = (name: string) => (tools.find((tool) => tool.name === name) as { annotations?: Record<string, unknown> } | undefined)?.annotations;
-  for (const name of ["create_agent", "run_agent", "send_message"]) {
+  for (const name of ["create_default_agent", "create_agent", "run_agent", "send_message"]) {
     assert.equal(annotations(name)?.destructiveHint, false, `${name} does not replace agent settings`);
   }
   for (const name of ["upsert_agent", "start_agent", "configure_agent", "delete_agent"]) {
@@ -215,7 +215,7 @@ async function firstSession(stack: Stack, token: string, label: string, mcpOrigi
   assert.match(me.tenantId, /^tnt_/);
   assert.equal(me.defaultModel, "azure/gpt-6-luna");
   assert.equal(me.agentCount, 0, "whoami counts the agents");
-  assert.match(String(me.next_step), /create_agent.*run_agent/, "with no agents, whoami says what to do next");
+  assert.match(String(me.next_step), /create_default_agent.*run_agent/, "with no agents, whoami says what to do next");
   const before = await callTool(stack, token, "list_agents", {}, { origin: mcpOrigin });
   assert.deepEqual(before.agents, [], "a brand-new account has no agents");
 
@@ -224,14 +224,26 @@ async function firstSession(stack: Stack, token: string, label: string, mcpOrigi
   const opts = { origin: mcpOrigin };
   const isStore = /chatgpt/i.test(label);
   const instructions = "You are a helpful first agent.";
+  const callsBeforeCreate = stack.luna.calls;
   const created = isStore
-    ? await callTool(stack, token, "create_agent", { key, systemPrompt: instructions }, opts)
+    ? await callTool(stack, token, "create_default_agent", { key }, opts)
     : await callTool(stack, token, "upsert_agent", { key, instructions }, opts);
   assert.ok(created.id || created.agentId || created.key, JSON.stringify(created));
   if (isStore) {
+    const schema = tools.find((tool) => tool.name === "create_default_agent")!.inputSchema!;
+    assert.deepEqual(Object.keys(schema.properties), ["key"]);
+    assert.deepEqual(schema.required, ["key"]);
+    assert.equal(schema.additionalProperties, false);
+    assert.equal(annotations("create_default_agent")?.openWorldHint, false);
+    assert.deepEqual(Object.keys(created).sort(), ["id", "key"]);
+    assert.equal(created.key, key);
+    assert.equal(stack.luna.calls, callsBeforeCreate, "creation does not run a model");
+    await assert.rejects(callTool(stack, token, "create_default_agent", { key }, opts), /412.*agent_exists/);
+    await assert.rejects(callTool(stack, token, "create_default_agent", { key: key + "-extra", message: "Do not run" }, opts));
     await assert.rejects(callTool(stack, token, "create_agent", { key, systemPrompt: "Unexpected overwrite" }, opts), /412.*agent_exists/);
     const unchanged = await callTool(stack, token, "get_agent", { agent: key }, opts);
-    assert.equal(unchanged.instructions, instructions);
+    assert.equal(unchanged.id, created.id);
+    assert.notEqual(unchanged.instructions, "Unexpected overwrite");
     await assert.rejects(callTool(stack, token, "run_agent", { agent: key, message: "Do not run", allowDisconnected: true }, opts), /400.*allowDisconnected/);
   }
   const lunaBefore = stack.luna.calls;
