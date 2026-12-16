@@ -5468,13 +5468,13 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     };
   }
 
-  /** Admin/ops view of this lineage's VM rows (most recent first). */
-  async listVms(opts?: { limit?: number }): Promise<CamelFsVmRow[]> {
+  /** Most recent VMs for ops, or the running VM on one ref for a pending checkpoint. */
+  async listVms(opts?: { limit?: number; runningRef?: string }): Promise<CamelFsVmRow[]> {
     this.requireLineage();
     const limit = opts?.limit && opts.limit > 0 ? Math.min(opts.limit, 200) : 50;
-    const rows = this.sql
-      .exec(`SELECT * FROM vms ORDER BY created_at DESC LIMIT ?`, limit)
-      .toArray() as unknown as VmRow[];
+    const rows = opts?.runningRef
+      ? [this.getRunningVmByRef(opts.runningRef)].filter((vm) => vm !== null)
+      : this.sql.exec(`SELECT * FROM vms ORDER BY created_at DESC LIMIT ?`, limit).toArray() as unknown as VmRow[];
     return rows.map((vm) => ({
       vmId: vm.vm_id,
       ref: vm.ref,

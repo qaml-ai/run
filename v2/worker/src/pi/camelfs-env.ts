@@ -218,6 +218,7 @@ export interface CamelFsExecutionEnvOptions {
   agentId: string;
   /** Optional commit/ref override for read operations. */
   at?: string;
+  onReadCommit?: (commit: string) => void;
   ensureRepo: () => Promise<{ repoId: string; lineage: string; branch: string }>;
   /**
    * The lineage and branch a VM boots on, without waiting for the repository record (a new agent's own lineage, its
@@ -940,6 +941,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Cam
         at: opts.at?.trim() || branch,
         path: repoPath,
       });
+      opts.onReadCommit?.(res.commit);
       const bytes = decodeCamelReadBytes(res);
       return ok({
         bytes,

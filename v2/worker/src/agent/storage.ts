@@ -460,7 +460,7 @@ function ensureColumns(sql: SqlStorage, table: string, specs: ReadonlyArray<read
 }
 
   ensureColumns(t.ctx.storage.sql, "config", [["headers_sealed_by", "TEXT"]]);
-  ensureColumns(t.ctx.storage.sql, "children", [["workflow_run_id", "TEXT"]]);
+  ensureColumns(t.ctx.storage.sql, "children", [["workflow_run_id", "TEXT"], ["branch", "TEXT"]]);
   ensureColumns(t.ctx.storage.sql, "workflow_runs", [["state_json", "TEXT"]]);
   ensureColumns(t.ctx.storage.sql, "vm_session", [
     ["policy_key", "TEXT NOT NULL DEFAULT ''"],

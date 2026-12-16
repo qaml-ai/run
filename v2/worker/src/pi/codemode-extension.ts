@@ -36,6 +36,7 @@ import {
   hook,
   LiveDoc,
   type DocumentWatch,
+  type ToolDiagnostic,
   type Extension,
   type JsonObject,
   type LiveState,
@@ -354,10 +355,14 @@ async function executeParkableCodemode(
     barrierPollMs: number;
   },
 ): Promise<ToolExecutionResult | ToolPark> {
+  // V2-L74: keep child progress and preview warnings visible even if the script discards the nested result.
+  const childNotes = new Map<string, ToolDiagnostic>();
   let files: boolean | undefined;
   const finish = async (result: ToolExecutionResult | ToolPark) => {
     logIfResumeIncompatible(result, api);
-    if (result.kind !== undefined || result.isError !== true) return result;
+    if (result.kind !== undefined) return result;
+    if (childNotes.size) result = { ...result, diagnostics: [...(result.diagnostics ?? []), ...childNotes.values()] };
+    if (!result.isError) return result;
     const code = typeof args.code === "string" ? args.code : undefined;
     const values = code && /\bload\s*\(/.test(code)
       ? (await api.snapshot(CodemodeStoreDoc, api.conversationId, context).catch(() => undefined))?.values : undefined;
@@ -661,6 +666,9 @@ async function executeParkableCodemode(
         }
         try {
           const result = await nested.result(callContext);
+          for (const note of result.diagnostics) {
+            if (note.code === "child_wait" || note.code === "child_preview") childNotes.set(note.message, note);
+          }
           const details = result.details;
           if (!result.isError && result.structuredOutput === "" && details && typeof details === "object" &&
               "camelRunNestedText" in details && typeof details.camelRunNestedText === "string") {
@@ -765,7 +773,7 @@ export function gateCodemodeSection<T extends PromptSection>(
         'Missing file? Check await fs.readdir(parent) (root: "") or await tools.list_files({path: parent, recursive: false, at}) for the same revision.';
       const writes = files && "fs.writeFile(path, content) and tools.write({path, content}) accept string, Uint8Array or ArrayBuffer. Await writes to a writable workspace path (/tmp is ephemeral scratch shared with bash while the VM runs; save persistent files under /workspace). For approval use tools.write with text.";
       const children = ["delegate", "spawn_agent", "wait_agent", "map_agents", "run_agents", "run_workflow"].some(name => callable.has(name))
-        && 'New workers inherit the host repo on refs/heads/sub/<slug> by default (branch: "none" opts out). Where supported, collect copies matches by blob hash to collected/<child>/... or collectTo before ephemeral cleanup.';
+        && 'New workers inherit the host repo on refs/heads/sub/<slug> by default (branch: "none" opts out). After spawn_agent, keep working in parallel. Call wait_agent before reading or merging. Repeat on timedOut. Once completed, re-read at headCommit. Where supported, collect copies matches by blob hash to collected/<child>/... or collectTo before ephemeral cleanup.';
       if (!extraction && !reference && !web && !mcp && !reads && !writes && !children) return rendered;
       return [rendered, mcp, reads, writes, web, children, extraction && EXTRACT_DOC, reference].filter(Boolean).join("\n\n");
     },

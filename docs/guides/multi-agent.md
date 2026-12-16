@@ -9,7 +9,7 @@ account, made (or found) by the parent, with its own history and runs. The proto
 | Tool | What it does |
 | --- | --- |
 | `delegate` | Starts a child run and waits for it; returns `{ id, childAgentId, childKey, runId, status, branch, repoId?, text, output, filesChanged, collected? }`. |
-| `spawn_agent` | Starts a child run and returns its handle `{ id, childAgentId, childKey, runId, status, branch, repoId? }` at once. |
+| `spawn_agent` | Starts a child run and returns its handle `{ id, childAgentId, childKey, runId, status, branch, repoId?, branchNote? }` at once. |
 | `wait_agent` | `{ childId, runId?, collect?, collectTo? }`: waits for a child's run (its latest one by default). |
 | `send_message` | `{ childId, prompt, whileRunning?: "queue" \| "steer", wait? }`: another prompt to a child, or a steer of its current run. |
 
@@ -18,9 +18,25 @@ and `spawn_agent` takes `{ prompt, definition?, key?, model?, thinkingLevel?, sa
 `send_message` accept only children this agent made.
 
 `delegate` and `wait_agent` do not hold the parent's Durable Object while they wait: the call parks and the child
-signals the parent when its run settles or needs input. `delegate` gives up after 6 hours (and aborts the child);
-`wait_agent` after 30 seconds. Aborting the parent's run aborts a child it is waiting on. Both `delegate` and
-`wait_agent` also work from workflow scripts (`wf.tool("delegate", ...)` and `wf.tool("wait_agent", ...)`).
+signals the parent when its run settles or needs input. Cancelling `delegate` or reaching its 6-hour deadline
+aborts the child. A `wait_agent` timeout leaves the child running or queued. Both tools also work from workflow
+scripts (`wf.tool("delegate", ...)` and `wf.tool("wait_agent", ...)`).
+
+### Wait before using a child's work
+
+After `spawn_agent`, keep working in parallel. Before reading or merging the child's changes, call
+`wait_agent({ childId: child.id, runId: child.runId })`. After 30 seconds a pending wait returns
+`{ status, timedOut: true, childId, runId, branch, elapsedMs }`. Keep working or repeat the same wait,
+including any collection options. In codemode, parse the result with `JSON.parse(await tools.wait_agent(...))`.
+
+Check for `status: "completed"` before integrating. A completed wait returns the run record and, for a
+repository, `branch`, `repoId` and `headCommit`. On a separate branch in the same repo, follow `branchNote`.
+Re-read with `read({ path, at: result.headCommit })` or use `collect`. Waiting does not refresh earlier copies.
+The commit is the head when the wait finishes. Wait before starting another run on that branch.
+
+Early branch reads are previews. A live workspace can show uncommitted edits mid-command, even if its
+reported head stays the same. The parent gets a warning with that head when it reads a running child's
+branch with `read`, `list_files` or `grep_files`. The warning stays separate from the file contents.
 
 ## Who the child is
 
@@ -40,8 +56,8 @@ signals the parent when its run settles or needs input. `delegate` gives up afte
 - **Workspace**: when the parent has a repository, each child gets its own lightweight branch
   (`refs/heads/sub/<childKey>`) on the parent's repository/lineage starting at the parent's current branch head, so
   parallel children running `bash` or file tools each hold their own ref lease and never collide on `409 ref_leased`.
-  The child's commits stay on its branch and do not modify the parent's branch. The parent (or caller) reads a child's
-  files from the same repository using the returned `branch`:
+  The child's commits stay on its branch and do not modify the parent's branch. After completion the parent
+  can also inspect the current branch in the same repository.
   - Inside the parent agent: `read({ path, at: child.branch })`, `list_files({ at: child.branch })`,
     `grep_files({ pattern, at: child.branch })`, or `repo_diff({ from: parentBranch, to: child.branch })`.
   - Over the API: `GET /v2/repos/:repoId/files?at=<child.branch>&path=...` (or `/ls`, `/read-all`, `/diff`).
@@ -93,9 +109,6 @@ Parents and children started by `delegate`, `spawn_agent` or `send_message` also
 queue (`admission: "queue"` by default). At the busy-agent or runs-per-minute limit, runs wait FIFO for a slot or
 a rate token. The queue holds 2,000 runs for up to 1 hour. Callers that set `admission: "reject"` on an agent run
 get an immediate `429 concurrency_limit_exceeded` or `429 rate_limited`.
-
-A `wait_agent` that gives up after its 30 seconds fails with
-`Timed out waiting for child agent`; the child keeps running, and the model can wait again.
 
 ## Forking an agent
 

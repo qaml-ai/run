@@ -35,11 +35,14 @@ import { fetchGlobals } from "../worker/src/pi/codemode-bytes.ts";
 import { createCamelRunCodemodeExtension } from "../worker/src/pi/codemode-extension.ts";
 import {
   createCamelRunHumanExtension,
+  createCamelRunBillingExtension,
+  createCamelRunDelegateExtension,
   HumanInputSignal,
   type HumanInputRequiredEvent,
 } from "../worker/src/pi/extensions.ts";
 import { buildPiModels } from "../worker/src/pi/models.ts";
-import type { Env } from "../worker/src/types.ts";
+import { PLATFORM_DEFAULT_RUN_LIMITS } from "../worker/src/lib/run-limits.ts";
+import type { AgentConfig, Env } from "../worker/src/types.ts";
 
 const CodemodeRunInspectDoc = defineDoc<{
   start?: { startedAt: number; seed: number; fingerprint?: string; deadline?: number };
@@ -173,6 +176,58 @@ function createSqliteShim(t: TestContext): SqlStorage {
 }
 
 const wasmPromise = loadQuickJSWasm();
+
+for (const mode of ["direct", "codemode"]) {
+  test(`wait_agent timeouts under the default loop guard (${mode})`, async t => {
+    let clock = 1_700_000_000_000;
+    const run = { id: "run_child", status: "running", startedAt: clock };
+    const child = { id: "sub_kid", branch: "refs/heads/sub/kid", childAgentId: "agt_kid", childAgentKey: "kid", status: "running", result: run };
+    const stub = {
+      getRun: async () => run, watchChildRun: async () => run,
+    };
+    const env = makeBaseEnv();
+    env.AGENT_DO = { idFromName: (n: string) => n, get: () => stub } as unknown as Env["AGENT_DO"];
+    const models = await buildPiModels({ env, tenantId: "tnt_wait", credentialLookup: async () => null });
+    const registry = createRegistry();
+    const failures: string[] = [];
+    registry.install(createCamelRunDelegateExtension({
+      env, config: { id: "agt_parent", tenantId: "tnt_wait" } as AgentConfig, getChildAgent: () => child,
+    }));
+    registry.install(createCamelRunBillingExtension({
+      getMaxIdenticalToolCalls: () => PLATFORM_DEFAULT_RUN_LIMITS.maxIdenticalToolCalls,
+      onRunLimitExceeded: e => { failures.push(e.code); },
+      abortTask: id => harness.abortTask(id as TaskId, BACKGROUND_CONTEXT),
+    }));
+    registry.install(createCamelRunCodemodeExtension({ remote: makeTrackedRemote(await wasmPromise).remoteFactory }));
+    const harness = await Harness.open(new MemoryStorage(), { models, registry, now: () => clock }, BACKGROUND_CONTEXT);
+    t.after(() => harness.close(BACKGROUND_CONTEXT));
+    const root = await harness.root(BACKGROUND_CONTEXT, { agent: { model: { provider: "mock", modelId: "default" } } });
+    const args = JSON.stringify({ childId: child.id });
+    // Do not print progress. Even identical scripts that discard the status must be safe to repeat.
+    const code = `const r = JSON.parse(await tools.wait_agent(${args}));
+      if (!r.timedOut || r.status !== "running" || r.elapsedMs !== (load("elapsed") ?? 0) + 30000)
+        throw Error("bad wait result or lost store");
+      store("elapsed", r.elapsedMs);`;
+    const call = mode === "direct" ? `[CALL:wait_agent ${args}]` : `[CALL:codemode ${JSON.stringify({ code })}]`;
+    const sub = await root.submit({ type: "input", content: (call + " ").repeat(5) + "done" }, BACKGROUND_CONTEXT);
+    for (let i = 0; i < 5; i++) {
+      await waitFor(() => failures.length || (!harness.wake().active && harness.wake().at === clock + 30_000));
+      assert.deepEqual(failures, []);
+      clock += 30_000;
+      harness.resume();
+    }
+    await sub.wait(BACKGROUND_CONTEXT);
+    const results = (await root.context(BACKGROUND_CONTEXT)).messages.filter(m => m.role === "toolResult");
+    assert.deepEqual(failures, []);
+    assert.equal(results.length, 5);
+    for (const [i, result] of results.entries()) {
+      const { isError, text } = lastToolResultText([result]);
+      assert.equal(isError, false, text);
+      assert.ok(text.includes(`still running after ${(i + 1) * 30_000} ms`), text);
+    }
+    assert.match(lastAssistantText((await root.context(BACKGROUND_CONTEXT)).messages), /done/);
+  });
+}
 
 async function hintHarness(t: TestContext) {
   const models = await buildPiModels({ env: makeBaseEnv(), tenantId: "tnt_hints", credentialLookup: async () => null });

@@ -218,7 +218,19 @@ export declare namespace tools {
     collected?: string[];
     error?: import("../types.ts").RunErrorShape;
   }
-  type WaitAgentResult = import("../types.ts").RunRecord & { collected?: string[] };
+  /** A timeout leaves the child running or queued. Repeat the wait with the same runId and collect options. */
+  type WaitAgentResult = { childId: string; runId: string; branch?: string } & (
+    | { status: "running" | "queued"; timedOut: true; elapsedMs: number }
+    | (import("../types.ts").RunRecord & {
+        timedOut?: false;
+        status: Exclude<import("../types.ts").RunStatus, "running" | "queued">;
+        repoId?: string;
+        branchNote?: string;
+        /** Branch head observed on completion. Use this revision to re-read before merging. */
+        headCommit?: string;
+        collected?: string[];
+      })
+  );
   function delegate(args: Static<typeof import("./extensions.ts").DELEGATE_PARAMETERS>): Promise<JsonText<DelegateResult>>;
   function spawn_agent(args: Static<typeof import("./extensions.ts").SPAWN_AGENT_PARAMETERS>): Promise<JsonText<SpawnAgentResult>>;
   function wait_agent(args: Static<typeof import("./extensions.ts").WAIT_AGENT_PARAMETERS>): Promise<JsonText<WaitAgentResult>>;

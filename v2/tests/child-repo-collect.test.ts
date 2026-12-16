@@ -6,6 +6,7 @@ import { chmodSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { unstable_startWorker } from "wrangler";
 import { CamelRun } from "../sdk/src/index.ts";
 import { provisionChildWorkspace } from "../worker/src/lib/child-branch.ts";
@@ -328,6 +329,92 @@ describe("child repository inheritance and collection", { timeout: 240_000 }, ()
     assert.deepEqual((await refs()).map(r => r.name), [main]);
   });
 
+  it("labels live child previews without changing the bytes and stops warning on settlement before wait_agent", async t => {
+    const { host, api, repoId, seed, commit, refs, camel, evaluate } = await setup(t, "live-child");
+    const script = (code: string) => directive("codemode", { code });
+    const launch = await host.run(script(`return await tools.spawn_agent(${JSON.stringify({
+      key: "writer", branch: "section",
+      prompt: directive("bash", { command: "printf draft > seed.txt && sleep 10 && printf final > seed.txt" }),
+    })});`));
+    assert.equal(launch.status, "completed", launch.text);
+    const history = await api("GET", `agents/${host.id}/history`);
+    const spawn = history.messages.find((m: { role: string }) => m.role === "tool")?.content.nestedCalls?.[0];
+    assert.equal(spawn?.name, "spawn_agent", launch.text);
+    const handle = JSON.parse(spawn.text);
+    assert.match(handle.branchNote, /wait_agent/);
+    assert.equal(handle.branch, "refs/heads/sub/section");
+    const path = "seed.txt";
+    const at = handle.branch;
+    // The command has written a draft but has not checkpointed. Its reported head is still the seed commit.
+    const deadline = Date.now() + 30_000;
+    let live = await camel.repos.read(repoId, { path, at });
+    while (live.content !== "draft" && live.content !== "final" && Date.now() < deadline) {
+      await delay(50);
+      live = await camel.repos.read(repoId, { path, at });
+    }
+    assert.equal(live.content, "draft");
+    assert.equal(live.commit, commit);
+    const preview = await host.run([
+      directive("read", { path, at }),
+      script(`const s = await tools.read(${JSON.stringify({ path, at })});
+        if (s !== "draft") throw Error("preview bytes changed: " + s);
+        return s;`),
+      script('return await tools.repo.list_files({at: "sub/section"});'),
+      script(`return await tools.repo.grep_files(${JSON.stringify({ at, pattern: "draft" })});`),
+      directive("read", { path, at: commit }),
+      directive("read", { path, at: main }),
+    ].join(" "));
+    assert.equal(preview.status, "completed", preview.text);
+    const results = (await host.history({ before: "latest", limit: 30 }))
+      .filter(m => m.runId === preview.id && m.role === "tool")
+      .map(m => m.content as { toolName: string; text: string; isError?: boolean });
+    assert.deepEqual(results.map(r => r.toolName), ["read", "codemode", "codemode", "codemode", "read", "read"], preview.text);
+    for (const [i, r] of results.entries()) {
+      assert.ok(!r.isError, r.text);
+      if (i >= 4) {
+        assert.ok(r.text.includes(seed), r.text);
+        assert.doesNotMatch(r.text, /still running|partial snapshot|wait_agent/i);
+        continue;
+      }
+      assert.match(r.text, i === 2 ? /seed\.txt/ : /draft/);
+      assert.match(r.text, /still running/i);
+      assert.match(r.text, /partial snapshot/i);
+      assert.match(r.text, /wait_agent/);
+      assert.match(r.text, /re-read/i);
+      assert.ok(r.text.includes(commit), r.text);
+    }
+
+    // The parent's handle still says running. Check the actual run before the first wait.
+    const childPath = `agents/${handle.childAgentId}/runs/${handle.runId}`;
+    let child = await api("GET", childPath);
+    while (child.status === "running" && Date.now() < deadline) {
+      await delay(200);
+      child = await api("GET", childPath);
+    }
+    assert.equal(child.status, "completed", JSON.stringify(child.error));
+    const finished = await host.run(directive("read", { path, at }));
+    assert.match(finished.text, /final/);
+    assert.doesNotMatch(finished.text, /still running|partial snapshot|wait_agent/i);
+    const waited = await evaluate(tool("wait_agent", { childId: handle.id, runId: handle.runId }));
+    assert.equal(waited.status, "completed");
+    assert.equal(waited.branch, at);
+    assert.equal(waited.repoId, repoId);
+    assert.match(waited.branchNote, /headCommit/);
+    assert.equal(waited.headCommit, (await refs()).find(r => r.name === at)!.commit);
+    assert.notEqual(waited.headCommit, commit);
+    // Waiting again on the old run observes the current ref but must not move the handle back.
+    const next = await evaluate(tool("send_message", { childId: handle.id, prompt: write(path, "next"), wait: true }));
+    assert.equal(next.status, "completed", JSON.stringify(next.error));
+    const old = await evaluate(tool("wait_agent", { childId: handle.id, runId: handle.runId }));
+    assert.equal(old.id, handle.runId);
+    assert.match(old.branchNote, /later run/);
+    const latest = await evaluate(tool("wait_agent", { childId: handle.id }));
+    assert.equal(latest.id, next.id);
+    assert.equal(old.headCommit, latest.headCommit);
+    assert.equal((await camel.repos.read(repoId, { path, at: latest.headCommit })).content, "next");
+    assert.equal((await camel.repos.read(repoId, { path, at: waited.headCommit })).content, "final");
+  });
+
   const collect = ["*.bin", "note.txt"];
   const binary = Buffer.alloc(300_002);
   binary[0] = 255;
@@ -350,7 +437,9 @@ describe("child repository inheritance and collection", { timeout: 240_000 }, ()
       } else if (kind === "wait_agent") {
         const handle = await evaluate(tool("spawn_agent", { key: "async-writer", prompt }));
         const result = await evaluate(tool("wait_agent", { childId: handle.id, collect }));
-        child = { ...result, branch: handle.branch, repoId: handle.repoId };
+        assert.equal(result.branch, handle.branch);
+        assert.equal(result.repoId, handle.repoId);
+        child = result;
         slug = handle.childKey;
       } else if (kind === "map_agents") {
         child = await swarm("map_agents", shell, prompt, { collect, keepAgents: true });
@@ -368,6 +457,7 @@ describe("child repository inheritance and collection", { timeout: 240_000 }, ()
       const list = async (at: string) => (await camel.repos.ls(repoId, { at, recursive: true })).entries;
       // Ref-based ls consults live VMs, whose directory listings omit hashes. Pin each committed tree.
       const heads = await refs();
+      if (kind === "wait_agent") assert.equal(child.headCommit, heads.find(r => r.name === child.branch)!.commit);
       const source = await list(heads.find(r => r.name === child.branch)!.commit);
       const dest = await list(heads.find(r => r.name === main)!.commit);
       for (const [name, bytes, mode] of [["data.bin", binary, 0o755], ["note.txt", Buffer.from("hello"), 0o644]] as const) {
@@ -384,17 +474,32 @@ describe("child repository inheritance and collection", { timeout: 240_000 }, ()
     });
   }
 
-  it("flushes a pending second checkpoint batch before collecting its last file", async t => {
-    const { evaluate, camel, repoId } = await setup(t, "pending");
+  async function pendingCheckpoint(t: import("node:test").TestContext, withCollect: boolean) {
+    const { evaluate, camel, repoId, refs } = await setup(t, withCollect ? "pending" : "pending-no-collect");
     // One checkpoint batch per call, 800 storage requests per batch. Each sparse file exceeds
     // the 256 KiB hot-blob threshold. The final path sorts after every first-batch entry.
     const command = "mkdir parts && for i in {1..801}; do printf %s $i > parts/$i; done && truncate -s 262145 parts/* && echo last > z.txt";
     const handle = await evaluate(tool("spawn_agent", { prompt: directive("bash", { command }) }));
-    const result = await evaluate(tool("wait_agent", { childId: handle.id, collect: ["z.txt"], collectTo: "." }));
+    const request = withCollect ? { collect: ["z.txt"], collectTo: "." } : {};
+    const result = await evaluate(tool("wait_agent", { childId: handle.id, ...request }));
     assert.equal(result.status, "completed", JSON.stringify(result.error));
     assert.equal(result.commitPending, true);
+    assert.equal(result.branch, handle.branch);
+    assert.equal(result.repoId, repoId);
+    assert.equal(result.headCommit, (await refs()).find(r => r.name === handle.branch)!.commit);
+    assert.equal((await camel.repos.read(repoId, { path: "z.txt", at: result.headCommit })).content, "last\n");
+    return { result, camel, repoId };
+  }
+
+  it("flushes a pending second checkpoint batch before collecting its last file", async t => {
+    const { result, camel, repoId } = await pendingCheckpoint(t, true);
     assert.deepEqual(result.collected, ["z.txt"]);
     assert.equal((await camel.repos.read(repoId, { path: "z.txt" })).content, "last\n");
+  });
+
+  it("wait_agent flushes a pending second checkpoint batch without collecting", async t => {
+    const { result } = await pendingCheckpoint(t, false);
+    assert.equal(result.collected, undefined);
   });
 
   for (const mode of ["owned", "other"] as const) {

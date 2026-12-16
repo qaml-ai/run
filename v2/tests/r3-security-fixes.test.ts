@@ -104,6 +104,10 @@ describe("F3: delegate extension strict child ownership", () => {
         contactedAgents.push(`getRun:agt_child01:${runId}`);
         return { id: runId, status: "completed", text: "child done" };
       },
+      async childWorkspace() {
+        contactedAgents.push("childWorkspace:agt_child01");
+        return { branch: "refs/heads/main" };
+      },
     };
     const victimAgentStub = {
       async startRun() {
@@ -117,6 +121,10 @@ describe("F3: delegate extension strict child ownership", () => {
       async getState() {
         contactedAgents.push("BREACH:victim:getState");
         return { lastRun: { id: "run_victim", status: "completed", text: "SECRET" } };
+      },
+      async childWorkspace() {
+        contactedAgents.push("BREACH:victim:childWorkspace");
+        return { branch: "refs/heads/main" };
       },
     };
 
@@ -177,6 +185,7 @@ describe("F3: delegate extension strict child ownership", () => {
     assert.deepEqual(contactedAgents, [
       "startRun:agt_child01:continue",
       "getRun:agt_child01:run_child_1",
+      "childWorkspace:agt_child01",
     ]);
   });
 

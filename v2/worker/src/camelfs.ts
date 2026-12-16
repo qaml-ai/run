@@ -937,7 +937,7 @@ export class CamelFsClient {
     });
   }
 
-  async listVms(lineage: string, opts?: { limit?: number }): Promise<CamelFsVmRow[]> {
+  async listVms(lineage: string, opts?: { limit?: number; runningRef?: string }): Promise<CamelFsVmRow[]> {
     return this.nativeCloudflare ? this.lineageStub(lineage).listVms(opts) : [];
   }
 
