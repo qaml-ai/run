@@ -737,6 +737,12 @@ function advanceExpandedTail(tail: HistoryTail | null, messages: readonly Histor
     } else {
       const answered = String(m.content.toolCallId ?? "");
       openCalls = openCalls.filter((id) => id !== answered);
+      // An inline codemode result borrows the assistant entry's seq. Show the
+      // result now, but only the outer tool entry can anchor the next span.
+      if (t?.role === "assistant" && t.seq === m.seq) {
+        t = { ...t, openCalls };
+        continue;
+      }
     }
     t = { seq: m.seq, createdAt: m.createdAt, role: m.role, runId: m.runId, openCalls };
   }

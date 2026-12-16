@@ -317,6 +317,36 @@ describe("Managed Agents stream: a tool confirmation before the tool result it a
     a.append("tool", { toolCallId: CALL, toolName: "web_fetch", text: "denied: not now", isError: true });
   };
 
+  it("streams a nested denial immediately but waits for the codemode result to name the next span", async () => {
+    const a = waitingOnConfirmation();
+    const nested = { id: CALL, name: "web_fetch", status: "running", text: "", isError: false };
+    a.history[1]!.content.toolCalls = [{ id: "outer", name: "codemode", nestedCalls: [nested] }];
+    const existing = new Set(a.list().map(e => e.id));
+    const { cursor } = await SessionEventCursor.open(source(a, [], []).src, {
+      sessionId: SESSION, messageIds: "prev", sinceMs: 0, doc: { logged: [], agent: a.def },
+    });
+    const read = async () => {
+      const batch = await cursor.read();
+      assert.equal(batch.deleted, false);
+      for (const ev of batch.events) cursor.seen.add(ev.id as string);
+      return batch.events;
+    };
+
+    logConfirmation(a);
+    a.pending = [];
+    a.run = { ...a.run, status: "running" } as RunRecord;
+    Object.assign(nested, { status: "done", text: "denied: not now", isError: true });
+    const denied = await read();
+    assert.equal(denied.at(-1)?.type, "agent.tool_result");
+
+    a.append("tool", { toolCallId: "outer", toolName: "codemode" });
+    const started = await read();
+    assert.deepEqual(ids(started), ["span.model_request_start sevt_ps3"]);
+    answer(a);
+    runCompleted(a);
+    assert.deepEqual(ids([...denied, ...started, ...await read()]), ids(a.list().filter(e => !existing.has(e.id))));
+  });
+
   it("matches the event list for every interleaving when the confirmation is logged before the call is answered", async () => {
     const commits: Commit[] = [logConfirmation, deniedResult, answer, runCompleted];
     let held = 0;
