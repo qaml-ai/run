@@ -671,7 +671,12 @@ function patchPath(raw: string, cwd: string): string {
   if (path.includes("\0") || path.split("/").includes("..") ||
       (path.startsWith("/") && !/^\/(workspace|bot)\//.test(path)) ||
       !full.startsWith("/workspace/") || isVirtualSkillsPath(resolveCamelEnvPath(full))) {
-    throw new Error(`Invalid patch path '${raw}': expected a file inside /workspace`);
+    const scratchHint = isTempScratchPath(path) ? " Use write or bash for /tmp scratch files." : "";
+    throw new Error(
+      `Invalid patch path '${raw}': apply_patch only changes repository files under /workspace. ` +
+      "Use a path relative to the workspace root (src/app.ts) or an absolute path under /workspace (/workspace/src/app.ts)." +
+      scratchHint,
+    );
   }
   return normalizeRelPath(full, false);
 }
