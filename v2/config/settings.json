@@ -208,7 +208,7 @@
       "feature": "analytics",
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#long-term-analytics",
-      "note": "Basin Pipelines stream for per-call model and tool records (camelrun.calls). Used only with ANALYTICS_PIPELINE_ENABLED=true"
+      "note": "Basin Pipelines stream for model and tool calls (camelrun.calls). Bind the same stream on the API and tenant Workers. AgentDO stages calls only with this binding and ANALYTICS_PIPELINE_ENABLED=true"
     },
     {
       "name": "ANALYTICS_ERRORS_PIPELINE",
@@ -221,7 +221,7 @@
       "feature": "analytics",
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#long-term-analytics",
-      "note": "Basin Pipelines stream for normalized failure and recovered error records (camelrun.errors). Used only with ANALYTICS_PIPELINE_ENABLED=true"
+      "note": "Basin Pipelines stream for normalized and recovered errors (camelrun.errors). Bind the same stream on the API and tenant Workers. AgentDO stages errors only with this binding and ANALYTICS_PIPELINE_ENABLED=true"
     },
     {
       "name": "ANALYTICS_PIPELINE_ENABLED",

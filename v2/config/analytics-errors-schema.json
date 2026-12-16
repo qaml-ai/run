@@ -52,7 +52,7 @@
     },
     {
       "name": "retryable",
-      "type": "boolean",
+      "type": "bool",
       "required": true
     },
     {
@@ -87,7 +87,7 @@
     },
     {
       "name": "recovered",
-      "type": "boolean",
+      "type": "bool",
       "required": true
     },
     {

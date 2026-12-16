@@ -703,14 +703,29 @@ Pipelines and R2 (and an R2 API token with Admin Read & Write for the sink):
 npx wrangler r2 bucket create camelrun-v2-analytics
 npx wrangler basin catalog enable camelrun-v2-analytics      # prints the warehouse name and catalog URI
 npx wrangler basin pipelines streams create camelrun_runs_stream --schema-file config/analytics-pipeline-schema.json
-npx wrangler basin pipelines sinks create camelrun_runs_sink --type basin-catalog --bucket camelrun-v2-analytics \
+npx wrangler basin pipelines sinks create camelrun_runs_sink --type r2-data-catalog --bucket camelrun-v2-analytics \
   --namespace camelrun --table runs --catalog-token "$R2_CATALOG_TOKEN" --roll-interval 300 --compression zstd
 npx wrangler basin pipelines create camelrun_runs_pipeline --sql "INSERT INTO camelrun_runs_sink SELECT * FROM camelrun_runs_stream"
 npx wrangler basin pipelines streams list                    # the stream id for the binding
 ```
 
-Then add the binding and `ANALYTICS_PIPELINE_ENABLED=true` to the API Worker's config and deploy. Querying it is in
-`v2/docs/ANALYTICS_LONG_TERM.md`.
+For per-call analytics, create the optional streams in the same catalog. Run these commands from `v2/` with Wrangler 4.157.0.
+
+```sh
+for table in calls errors; do
+  npx wrangler pipelines streams create "camelrun_${table}_stream" \
+    --schema-file "config/analytics-${table}-schema.json" --http-enabled=false --http-auth=false
+  npx wrangler pipelines sinks create "camelrun_${table}_sink" --type r2-data-catalog \
+    --bucket camelrun-v2-analytics --namespace camelrun --table "$table" \
+    --catalog-token "$R2_CATALOG_TOKEN" --roll-interval 300 --compression zstd
+  npx wrangler pipelines create "camelrun_${table}_pipeline" \
+    --sql "INSERT INTO camelrun_${table}_sink SELECT * FROM camelrun_${table}_stream"
+done
+```
+
+Confirm both pipelines are running before deploying. Set `ANALYTICS_PIPELINE_ENABLED=true` and bind each
+stream ID on the API Worker and, if split, the tenant Worker. AgentDO stages each record only when its
+stream is bound. Check each table after its first delivery. See `v2/docs/ANALYTICS_LONG_TERM.md` for queries.
 
 ### Ops rollup (D1)
 
