@@ -87,8 +87,9 @@ in the OAuth callback. Removing a
 person cuts off their hosted MCP and REST OAuth access and refresh. Removing or demoting a founder invalidates
 older grants and unused codes that predate the change and have no account ID.
 
-Hosted MCP consent preselects the active team. Choose one, several or all current teams. Switching teams in
-the console leaves the connection unchanged. Reconnect to change the selection or add teams joined later.
+Hosted MCP consent preselects the active team. ChatGPT connects to one chosen team per connection to
+preserve its published tools. Other hosted MCP clients can choose one, several or all current teams.
+Switching teams in the console leaves the connection unchanged. Reconnect to change the selection.
 
 For multi-team grants, call `list_connected_teams` with `{}` to get the approved names and IDs. Pass one
 `teamId` to every other tool, including `whoami`. Send separate requests for different teams. These grants

@@ -1277,18 +1277,25 @@ export function registerOAuthRoutes(app: Hono<{ Bindings: Env }>): void {
       if (!profile) return c.redirect(signIn, 302);
       teamName = [...profile.name].slice(0, 60).join("");
       if (csrfBinding.offeredTeams) {
+        // The installed ChatGPT plugin uses reviewed schemas without teamId.
+        const singleTeam = authReq.client.clientKind === "chatgpt";
+        const inputType = singleTeam ? "radio" : "checkbox";
         const choices = await mapWithConcurrency(csrfBinding.offeredTeams, 6, async id => {
           const active = id === session.tenantId;
           const team = active ? profile : await getTenantStub(c.env, id).getProfile();
           if (!team) return null;
           const role = credentialTeams.size && !credentialTeams.has(id) ? " (member)" : "";
-          return `<label><input type="checkbox" name="team_id" value="${escapeHtml(id)}"${active ? " checked" : ""}> <bdi>${escapeHtml(team.name)}</bdi>${role}${active ? " (active in console)" : ""} <small class="muted">${escapeHtml(id)}</small></label>`;
+          return `<label><input type="${inputType}" name="team_id" value="${escapeHtml(id)}"${active ? " checked" : ""}> <bdi>${escapeHtml(team.name)}</bdi>${role}${active ? " (active in console)" : ""} <small class="muted">${escapeHtml(id)}</small></label>`;
         });
         if (choices.includes(null)) return c.redirect(signIn, 302);
-        teamLines = `<fieldset><legend>Teams to connect</legend>
-<label><input type="checkbox" name="all_teams" value="yes"> All ${choices.length} teams listed below</label>
+        const allTeams = singleTeam ? "" : `<label><input type="checkbox" name="all_teams" value="yes"> All ${choices.length} teams listed below</label>`;
+        const guidance = singleTeam
+          ? "ChatGPT connects to one team at a time. Reconnect to switch teams."
+          : "Choose one or more teams. Switching teams in the console won’t change this connection. Reconnect to add a team or if you lose access to one you selected.";
+        teamLines = `<fieldset><legend>${singleTeam ? "Team to connect" : "Teams to connect"}</legend>
+${allTeams}
 <div class="choices">${choices.join("")}</div>
-<p class="muted">Choose one or more teams. Switching teams in the console won’t change this connection. Reconnect to add a team or if you lose access to one you selected.</p></fieldset>`;
+<p class="muted">${guidance}</p></fieldset>`;
       }
     }
     const onTeam = teamName === null ? "" : ` on <strong>${escapeHtml(teamName)}</strong>`;
@@ -1388,6 +1395,9 @@ ${credentialConsent}
     const teams = offered ? offered.filter(id => all || selected.includes(id)) : [session.tenantId];
     if (!teams.length || (all && !offered) || selected.some(id => !offered?.includes(id))) {
       return c.html(renderHtmlPage("Choose teams", "<h1>Choose at least one listed team</h1><p>Go back and check your selection.</p>"), 400, PAGE_HEADERS);
+    }
+    if (authReq.client.clientKind === "chatgpt" && (all || teams.length !== 1)) {
+      return c.html(renderHtmlPage("Choose one team", "<h1>Choose one team for ChatGPT</h1><p>Go back and select a single team.</p>"), 400, PAGE_HEADERS);
     }
     if (scope !== baseScope && teams.some(id => !credentialTeams.has(id))) {
       return c.html(renderHtmlPage("Choose teams", "<h1>Credential access requires admin rights on every selected team</h1><p>Go back and choose teams you administer or uncheck credential access.</p>"), 403, PAGE_HEADERS);
