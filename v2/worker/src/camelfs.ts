@@ -941,6 +941,12 @@ export class CamelFsClient {
     return this.nativeCloudflare ? this.lineageStub(lineage).listVms(opts) : [];
   }
 
+  // A normal stop leaves busy commands running. Reuse the lineage's durable pause,
+  // checkpoint and stop operation. This RPC alone makes no account or suspension changes.
+  async interruptVm(vmId: string, lineage: string) {
+    await this.lineageStub(lineage).stopVmForAbuse(vmId);
+  }
+
   async stopVm(
     vmId: string,
     lineage = "*",

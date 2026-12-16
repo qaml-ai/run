@@ -72,6 +72,11 @@ function harness(opts: { legacy?: boolean; startStatus?: string; failGetRun?: bo
       calls.push(`watchChildRun:${id}:${parent.taskId}`);
       return runRecord;
     },
+    async waitForChildRun() {
+      if (opts.legacy) throw new Error('RPC receiver does not implement the method "waitForChildRun"');
+      return runRecord;
+    },
+    async cancelRun(id: string) { calls.push(`cancelRun:${id}`); },
     async abortRuns() { calls.push("abortRuns"); return { aborted: true, cancelledRunIds: [] }; },
   };
   const tenantStub = {
@@ -183,7 +188,8 @@ describe("delegate parks instead of holding the parent's invocation", () => {
     rt.checkpoint = parked.checkpoint;
     await (h.tool("delegate") as unknown as { cancel: (a: never, api: never, c: never) => Promise<void> }).cancel(
       { prompt: "go" } as never, rt.api(), {} as never);
-    assert.ok(h.calls.includes("abortRuns"));
+    assert.ok(h.calls.includes("cancelRun:run_child_1"));
+    assert.ok(!h.calls.includes("abortRuns"));
     assert.deepEqual(h.unparks, [5]);
   });
 
@@ -195,7 +201,8 @@ describe("delegate parks instead of holding the parent's invocation", () => {
     });
     assert.equal((res as { isError?: boolean }).isError, true);
     assert.match(text(res), /Timed out waiting for child agent 'slowpoke'/);
-    assert.ok(h.calls.includes("abortRuns"));
+    assert.ok(h.calls.includes("cancelRun:run_child_1"));
+    assert.ok(!h.calls.includes("abortRuns"));
     assert.deepEqual(h.unparks, [7]);
     assert.equal(h.releasedSlots.length, 1);
   });
@@ -222,6 +229,16 @@ describe("wait_agent parks instead of polling", () => {
     h.calls.length = 0;
     return out as { id: string; runId: string };
   }
+
+  it("send_message waits through getRun when an older child lacks waitForChildRun", async () => {
+    const h = harness({ legacy: true });
+    const child = await spawned(h);
+    const answer = runOnce(h.tool("send_message"), { childId: child.id, prompt: "again", wait: true }, new FakeToolRuntime(2));
+    await new Promise(resolve => setTimeout(resolve, 0));
+    h.setRun({ id: child.runId, status: "completed", text: "follow-up" });
+    assert.equal(JSON.parse(text(await answer)).text, "follow-up");
+    assert.deepEqual(h.calls, ["startRun", "getRun:" + child.runId]);
+  });
 
   it("registers once, parks on the run's signal, and reads the record once on the signal", async () => {
     const h = harness();
@@ -262,6 +279,7 @@ describe("wait_agent parks instead of polling", () => {
     assert.deepEqual(JSON.parse(text(res)), {
       childId: child.id, runId: child.runId, branch: "refs/heads/main", status: "running", timedOut: true, elapsedMs: 30_000,
     });
+    assert.ok(!h.calls.some(call => call.startsWith("cancelRun:")));
     assert.ok(!h.calls.includes("abortRuns"));
     assert.deepEqual(h.unparks, [7]);
   });

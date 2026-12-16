@@ -670,7 +670,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
   const prompt = String(body.prompt ?? "");
   const whileRunning = body.whileRunning === "steer" ? "steer" : "queue";
   const admission = parseAdmissionMode(body.admission);
-  const wait = body.wait !== undefined ? Boolean(body.wait) : true;
+  const wait = !hints?.waitOnlyForSteer && (body.wait !== undefined ? Boolean(body.wait) : true);
   // 0 = unlimited turns (stored in NOT NULL max_steps column for backwards-compatible DO SQLite schema);
   // explicit positive maxSteps still enforces a per-run turn cap (any positive integer).
   const parsedMaxSteps =
@@ -786,6 +786,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
         : null;
   // Mid-turn steer into an active (or parked) Pi turn
   if (steerTarget) {
+    const waitForReply = wait || hints?.waitOnlyForSteer;
     releaseUnusedPreacquiredHint(t, cfg.tenantId, hints);
     const targetRunId = steerTarget;
     const steerRunId = randomId("run", 8);
@@ -797,13 +798,13 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
          VALUES (?1, ?2, ?3, 'steer', ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11, 1)`,
       steerRunId,
       idempotencyKey,
-      wait ? "running" : "completed",
+      waitForReply ? "running" : "completed",
       prompt,
       targetRunId,
       JSON.stringify(emptyUsage()),
       maxSteps,
       now,
-      wait ? null : now,
+      waitForReply ? null : now,
       null,
       actor ?? null,
     );
@@ -811,7 +812,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
 
     await engine.steerActiveRun(prompt, steerRunId, actor);
 
-    if (!wait) {
+    if (!waitForReply) {
       logRunLifecycle(t, steerRunId, "run_completed");
       return materializeRunRecord(t, steerRunId);
     }

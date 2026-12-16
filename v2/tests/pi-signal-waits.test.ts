@@ -73,15 +73,51 @@ test("a delegating parent parks, its DO can be evicted, and the child's answer w
       const tag = parent[1]!;
       parentRequests.set(tag, (parentRequests.get(tag) ?? 0) + 1);
       const tool = messages.slice(messages.lastIndexOf(lastUser!) + 1).findLast((m) => m.role === "tool");
+      if (!tool && tag === "observe") {
+        sendChunk(res, body.model, { role: "assistant", tool_calls: [{
+          index: 0, id: "call_observe", type: "function",
+          function: { name: "wait_agent", arguments: JSON.stringify({ childId: "kid-prior" }) },
+        }] }, "tool_calls");
+        return;
+      }
+      if (!tool && (tag === "prior" || tag === "follow")) {
+        const code = tag === "prior"
+          ? `await tools.spawn_agent({ key: "kid-prior", prompt: "CHILD prior" });
+             await tools.spawn_agent({ key: "kid-reuse", prompt: "CHILD reuse" });`
+          : `await tools.spawn_agent({ key: "kid-second", prompt: "CHILD second" });
+             await tools.send_message({ childId: "kid-reuse", prompt: "CHILD follow", wait: true });`;
+        sendChunk(res, body.model, { role: "assistant", tool_calls: [{
+          index: 0, id: `call_${tag}`, type: "function", function: { name: "codemode", arguments: JSON.stringify({ code }) },
+        }] }, "tool_calls");
+        return;
+      }
+      const spawn = ["direct", "codemode", "busy"].includes(tag);
       if (!tool) {
+        const args = JSON.stringify({ prompt: `CHILD ${tag}`, key: `kid-${tag}` });
         sendChunk(res, body.model, { role: "assistant", tool_calls: [{
           index: 0, id: `call_${tag}`, type: "function",
-          function: { name: "delegate", arguments: JSON.stringify({ prompt: `CHILD ${tag}`, key: `kid-${tag}` }) },
+          function: spawn
+            ? { name: "codemode", arguments: JSON.stringify({ code: `return JSON.parse(await tools.spawn_agent(${args})).id;` }) }
+            : { name: "delegate", arguments: args },
         }] }, "tool_calls");
         return;
       }
       const seen = typeof tool.content === "string" ? tool.content : JSON.stringify(tool.content);
       parentSaw.set(tag, seen);
+      if (spawn && parentRequests.get(tag) === 2) {
+        if (tag === "busy") {
+          sendChunk(res, body.model, { role: "assistant", content: "working" }, null);
+          return;
+        }
+        const args = JSON.stringify({ childId: seen.match(/sub_[\w-]+/)?.[0] });
+        const fn = tag === "direct"
+          ? { name: "wait_agent", arguments: args }
+          : { name: "codemode", arguments: JSON.stringify({ code: `return await tools.wait_agent(${args});` }) };
+        sendChunk(res, body.model, { role: "assistant", tool_calls: [
+          { index: 0, id: `wait_${tag}`, type: "function", function: fn },
+        ] }, "tool_calls");
+        return;
+      }
       sendChunk(res, body.model, { role: "assistant", content: "" }, null);
       sendChunk(res, body.model, { content: `parent saw ${seen.includes(`child-answer-${tag}`) ? `child-answer-${tag}` : "nothing"}` }, "stop");
       return;
@@ -218,6 +254,53 @@ test("a delegating parent parks, its DO can be evicted, and the child's answer w
     assert.equal((await parentAgent.getRun(queued.id)).status, "cancelled");
     await eventually(async () => (await peek(parentAgent.id)).parked.length === 0, "the parked row stayed after the abort");
     release("gamma");
+  });
+
+  for (const tag of ["direct", "codemode", "busy"]) {
+    await t.test(`aborting a parent cancels spawn_agent (${tag})`, async (sub) => {
+      const parent = await camel.agents.upsert(`parent-${tag}`, {
+        model: "openrouter/openai/gpt-4o-mini", builtins: ["delegate", "codemode"],
+      });
+      sub.after(() => release(tag));
+      const run = await parent.submit(`PARENT ${tag}`);
+      await eventually(() => gate(tag).requests && parentSaw.has(tag), "spawn did not start");
+      const childId = await eventually(() => childOf(tag), "missing child");
+      if (tag !== "busy") {
+        await eventually(async () => (await peek(parent.id)).parked.some(r => r.kind === "wait_agent"), "wait_agent did not park");
+      }
+      assert.equal((await peek(childId)).runs[0]?.status, "running");
+      await parent.abort();
+      assert.equal((await parent.getRun(run.id)).status, "cancelled");
+      await eventually(async () => (await peek(childId)).runs[0]?.status === "cancelled", "spawned child was not cancelled", 3000);
+    });
+  }
+
+  await t.test("cancelling twice stops both new launches and preserves an earlier run's child", async sub => {
+    const parent = await camel.agents.upsert("parent-reuse", {
+      model: "openrouter/openai/gpt-4o-mini", builtins: ["delegate", "codemode"],
+    });
+    sub.after(() => ["prior", "second", "follow"].forEach(release));
+    release("reuse");
+    const first = await parent.submit("PARENT prior");
+    await eventually(async () => (await parent.getRun(first.id)).status === "completed", "first parent did not finish");
+    const prior = await eventually(() => childOf("prior"), "missing prior child");
+    const reused = await eventually(() => childOf("reuse"), "missing reused child");
+    await eventually(async () => (await peek(reused)).runs[0]?.status === "completed", "first child did not finish");
+    const next = await parent.submit("PARENT follow");
+    await eventually(() => gate("follow").requests && gate("second").requests, "follow-up did not run");
+    const second = await eventually(() => childOf("second"), "missing second child");
+    for (let i = 0; i < 2; i++) assert.equal((await parent.cancelRun(next.id)).status, "cancelled");
+    assert.deepEqual((await peek(reused)).runs.map(r => r.status), ["completed", "cancelled"]);
+    assert.equal((await peek(second)).runs[0]?.status, "cancelled");
+    assert.equal((await peek(prior)).runs[0]?.status, "running");
+
+    // A later run can wait on the same handle without becoming its owner.
+    const observer = await parent.submit("PARENT observe");
+    await eventually(async () => (await peek(parent.id)).parked.some(r => r.kind === "wait_agent"), "observer did not park");
+    await parent.abort();
+    await parent.abort();
+    assert.equal((await parent.getRun(observer.id)).status, "cancelled");
+    assert.equal((await peek(prior)).runs[0]?.status, "running");
   });
 
   await t.test("the parent only accepts a delivery from its own tenant's child; the child only a parent of its tenant", async () => {

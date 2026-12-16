@@ -101,6 +101,7 @@ import {
   type SkillRecord,
 } from "../skills.ts";
 import { awaitWithRenderDeadline, normalizeSvgRasterInput, recordSvgRenderUsage, renderSvg } from "../svg-render.ts";
+import { logEvent, sleep } from "../lib/reliable.ts";
 import { isMissingRpcMethod } from "../tenant-rpc.ts";
 import type { TenantDO } from "../tenant-do.ts";
 import { requestsDefaultModel } from "../starter-credit.ts";
@@ -125,7 +126,7 @@ import { DEFAULT_HUMAN_INPUT_TTL_MS } from "../lib/codemode-park-policy.ts";
 import { childPolicy, delegateSandbox, resolveDelegateMaxParallel, THINKING_LEVELS } from "../lib/agent-policy.ts";
 import { assertEnvironmentNetwork } from "../lib/sandbox-env.ts";
 import {
-  assertCollectBranch, collectChildFiles, normalizeCollectOptions, pinChildHead, sanitizeCollectChildSlug, type CollectChildFilesParams,
+  assertCollectBranch, stopChildWorkspace, collectChildFiles, normalizeCollectOptions, pinChildHead, sanitizeCollectChildSlug, type CollectChildFilesParams,
 } from "../lib/child-collect.ts";
 import { provisionChildWorkspace } from "../lib/child-branch.ts";
 
@@ -146,6 +147,27 @@ export async function childWorkspace(env: Env, agentId: string) {
     if (!isMissingRpcMethod(error, "childWorkspace")) throw error;
     const { branch, repoId, lineage, activeRunId, lastRun } = await stub.getState();
     return { branch, repoId, lineage, activeRunId, lastRunId: lastRun?.id };
+  }
+}
+
+// V2-L75. A handle can be reused. Cancel only the launch that belongs to this parent run.
+export async function cancelChildRun(env: Env, tenantId: string, agentId: string, runId: string) {
+  // Pi can be waiting for a shell command to return. Interrupt that VM in parallel
+  // with cancellation, only if the child is still executing this exact run.
+  const state = await childWorkspace(env, agentId).catch(error => {
+    logEvent("child_workspace_unavailable", { agentId, runId, error });
+  });
+  const stop = async () => {
+    if (!state?.repoId || state.activeRunId !== runId) return;
+    const lineage = state.lineage ?? (await getTenantStub(env, tenantId).getRepo(state.repoId)).lineage;
+    await stopChildWorkspace(new CamelFsClient(env, tenantId), lineage, { agentId, branch: state.branch }, { cancel: true });
+  };
+  const results = await Promise.allSettled([getAgentStub(env, agentId).cancelRun(runId), stop()]);
+  for (const result of results) {
+    // A completed or failed child rejects cancellation, including a race with settlement.
+    if (result.status === "rejected" && extractApiError(result.reason)?.code !== "run_changed") {
+      logEvent("child_cancel_failed", { agentId, runId, error: result.reason });
+    }
   }
 }
 
@@ -2263,7 +2285,7 @@ export interface CamelRunDelegateExtensionOptions {
     childRunId?: string,
     opts?: { terminal?: boolean },
   ) => void;
-  recordChildRun?: (parentRunId: string, handleId: string, runId: string) => void;
+  recordChildRun?: (parentRunId: string, handleId: string, runId: string, agentId: string) => void;
   recordChildAgent?: (entry: {
     id: string;
     childAgentId: string;
@@ -2667,7 +2689,7 @@ export function createCamelRunDelegateExtension(
         const handleId = ids.handleId;
         try {
           const existingRun = await getAgentStub(env, existingTarget.id).getRun(ids.idempotencyKey, true);
-          options.recordChildRun?.(parentRunId, handleId, existingRun.id);
+          options.recordChildRun?.(parentRunId, handleId, existingRun.id, existingTarget.id);
           recordChildSpend(existingRun, isTerminalChildStatus(existingRun.status));
           return {
             handleId,
@@ -2806,7 +2828,7 @@ export function createCamelRunDelegateExtension(
           tenantId: config.tenantId,
         })
       : await childStub.startRun(startBody);
-    options.recordChildRun?.(parentRunId, handleId, runRecord.id);
+    options.recordChildRun?.(parentRunId, handleId, runRecord.id, childAgent.id);
     recordChildSpend(runRecord, isTerminalChildStatus(runRecord.status));
     return { handleId, childAgentId: childAgent.id, childKey, runRecord, branch: childBranch, repoId: childRepoId };
   };
@@ -2992,11 +3014,8 @@ export function createCamelRunDelegateExtension(
     }, started.childKey);
   };
 
-  const abortChild = async (childAgentId: string): Promise<void> => {
-    await getAgentStub(options.env, childAgentId)
-      .abortRuns()
-      .catch(() => undefined);
-  };
+  const abortChild = (child: DelegateStarted) =>
+    cancelChildRun(options.env, requireConfig().tenantId, child.childAgentId, child.runId);
 
   const delegateTool = defineTool<typeof DELEGATE_PARAMETERS, JsonValue, DelegateCheckpoint>({
     name: "delegate",
@@ -3106,7 +3125,7 @@ export function createCamelRunDelegateExtension(
         },
         onTimeout: async (rec) => {
           options.releaseDelegateSlot?.(current.handleId);
-          await abortChild(current.childAgentId);
+          await abortChild(current);
           recordChildResult(
             { id: current.handleId, childAgentId: current.childAgentId, childAgentKey: current.childKey },
             rec,
@@ -3133,7 +3152,7 @@ export function createCamelRunDelegateExtension(
         (cp && typeof cp === "object" && "slotId" in cp && typeof cp.slotId === "string" ? cp.slotId : undefined);
       if (slotId) options.releaseDelegateSlot?.(slotId);
       if (!started) return;
-      await abortChild(started.childAgentId);
+      await abortChild(started);
     },
   });
 
@@ -3180,25 +3199,37 @@ export function createCamelRunDelegateExtension(
           "A run with a spend limit must use whileRunning: queue",
         );
       }
-      const out = await getAgentStub(options.env, child.childAgentId).startRun({
+      const stub = getAgentStub(options.env, child.childAgentId);
+      let out = await stub.startRun({
         prompt: args.prompt,
         ...(parent?.keyScope ? { keyScope: parent.keyScope } : {}),
         whileRunning,
         // An inline wait holds the parent's slot and could otherwise wait on itself.
         admission: args.wait ? "reject" : "queue",
-        wait: Boolean(args.wait ?? false),
+        // Record the launch before blocking. A steer joins another run and never owns it.
+        wait: Boolean(args.wait && whileRunning === "steer"),
         ...(typeof api?.callId === "string" && api.callId.startsWith("wftool_")
           ? { idempotencyKey: `wf:${api.callId}` }
           : {}),
         ...(childSpendLimit !== undefined && whileRunning !== "steer"
           ? { spendLimitUsd: childSpendLimit }
           : {}),
-      });
-      recordChildSpend(out, isTerminalChildStatus(out.status));
-      if (!out.batchedInto) {
-        options.recordChildRun?.(parentRunId, child.id, out.id);
-        recordChildResult(child, out);
+      }, args.wait && whileRunning === "steer" ? { waitOnlyForSteer: true } : undefined);
+      if (!out.batchedInto) options.recordChildRun?.(parentRunId, child.id, out.id, child.childAgentId);
+      if (args.wait && !isSettledChildStatus(out.status)) {
+        try {
+          out = await stub.waitForChildRun(out.id);
+        } catch (error) {
+          if (!isMissingRpcMethod(error, "waitForChildRun")) throw error;
+          // Deferred rollout: older children only expose getRun.
+          do {
+            await sleep(500);
+            out = await stub.getRun(out.id);
+          } while (!isSettledChildStatus(out.status));
+        }
       }
+      recordChildSpend(out, isTerminalChildStatus(out.status));
+      if (!out.batchedInto) recordChildResult(child, out);
       return formatToolOutput(out);
     },
   });

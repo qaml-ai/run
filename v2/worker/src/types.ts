@@ -1031,6 +1031,8 @@ export function accountSettingsPatch(body: unknown): AccountSettingsPatch {
 }
 
 export interface StartRunHints {
+  /** Return a new launch before waiting, but keep inline steer replies on the joined run. */
+  waitOnlyForSteer?: boolean;
   /** Claim this client input atomically with its result turn. Only set by the agent itself. */
   backgroundInputId?: string;
   /** Deferred rollout compatibility. New AgentDOs always wait for queued runs when wait is true. */

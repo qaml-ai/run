@@ -57,7 +57,7 @@ import { applyCodemodeCallers, filterEnabledToolEntries } from "./workflow-guard
 import { resolveSearchPlan, webSearch } from "./web/search.ts";
 import { fetchGlobals } from "./codemode-bytes.ts";
 import { createFileWriter, writeRepoCommit } from "./write-repo.ts";
-import { childWorkspace, createCamelRunBillingExtension, createCamelRunBrowserExtension, createCamelRunCodingExtension, createCamelRunDelegateExtension, createCamelRunHumanExtension, createCamelRunImageStorageExtension, createCamelRunMcpExtension, createCamelRunRepoExtension, createCamelRunSkillsExtension, buildBillingUsageEvent, formatToolOutput, HumanInputSignal } from "./extensions.ts";
+import { cancelChildRun, childWorkspace, createCamelRunBillingExtension, createCamelRunBrowserExtension, createCamelRunCodingExtension, createCamelRunDelegateExtension, createCamelRunHumanExtension, createCamelRunImageStorageExtension, createCamelRunMcpExtension, createCamelRunRepoExtension, createCamelRunSkillsExtension, buildBillingUsageEvent, formatToolOutput, HumanInputSignal } from "./extensions.ts";
 import { compactionHistoryHint } from "./history-core.ts";
 import { createCamelRunHistoryExtension } from "./history-extension.ts";
 import { createCamelRunObservabilityExtension } from "../observability/call-capture.ts";
@@ -240,6 +240,7 @@ function executionEnvOptions(t: Engine, opts?: Parameters<typeof buildExecutionE
       t.host.ctx.waitUntil(pending);
       opts?.onStandaloneSettlement?.(pending);
     },
+    isRunAborted: () => t.activeTracker?.aborted === true,
     onVmExecStart: (timeoutS) => {
       // The agent uses bash: its prewarms pay off again (vmPrewarmAllowed).
       if ((t.host.ctx.storage.kv.get<number>(PREWARM_UNUSED_KEY) ?? 0) > 0) t.host.ctx.storage.kv.put(PREWARM_UNUSED_KEY, 0);
@@ -1470,8 +1471,14 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
           }
         },
         // V2-L55. A handle's result changes on wait and send_message. Keep the launching run immutable.
-        recordChildRun: (parentRunId, handleId, runId) => {
-          if (parentRunId) sql.exec("INSERT OR IGNORE INTO child_runs (run_id, parent_run_id, handle_id) VALUES (?, ?, ?)", runId, parentRunId, handleId);
+        recordChildRun: (parentRunId, handleId, runId, agentId) => {
+          if (!parentRunId) return;
+          const link = sql.exec("INSERT OR IGNORE INTO child_runs (run_id, parent_run_id, handle_id) VALUES (?, ?, ?)", runId, parentRunId, handleId);
+          // A launch RPC can return after abort took its snapshot.
+          if (link.rowsWritten && (t.activeTracker?.runId === parentRunId ? t.activeTracker.aborted :
+            sql.exec("SELECT 1 FROM runs WHERE id = ? AND status = 'cancelled'", parentRunId).toArray().length)) {
+            t.host.ctx.waitUntil(cancelChildRun(t.host.env, t.host.getConfig().tenantId, agentId, runId));
+          }
         },
         recordChildAgent: (entry) => {
           const isNew = sql.exec(`SELECT 1 FROM children WHERE id = ?1`, entry.id).toArray().length === 0;
