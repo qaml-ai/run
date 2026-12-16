@@ -343,6 +343,18 @@ export function rewriteCodemodeFailureOutput(
   return { ...result, output };
 }
 
+type SingleArgument = [name: string, key: string, type: string];
+
+function singleArgument(name: string, parameters: unknown): SingleArgument | undefined {
+  const schema = parameters as { type?: string; required?: string[]; properties?: Record<string, { type?: string }> };
+  if (schema?.type !== "object" || !schema.properties || Object.keys(schema.properties).length !== 1 ||
+      !Array.isArray(schema.required) || schema.required.length !== 1) return;
+  const [key] = schema.required;
+  if (typeof key !== "string" || !Object.hasOwn(schema.properties, key)) return;
+  const type = schema.properties[key]?.type;
+  if (type && ["string", "boolean", "number", "integer", "array"].includes(type)) return [name, key, type];
+}
+
 async function executeParkableCodemode(
   args: CodemodeToolInput,
   api: ToolExecutionApi,
@@ -559,6 +571,7 @@ async function executeParkableCodemode(
   // namespaces. Keep the same grouping across restarts and approval parks.
   let namespaces: Map<string, string> | undefined;
   const directMcp: string[] = [];
+  const singleArgs = new Map<string, SingleArgument>();
   const instrumentedSandbox = {
     start(code: string, runOptions: CodemodeRunOptions): CodemodeRun {
       const names = new Set(runOptions.globals?.map(g => g.name));
@@ -579,6 +592,14 @@ async function executeParkableCodemode(
           unansweredCalls.add(call.id);
           vmIssued = Math.max(vmIssued, call.id);
           stateVersion++;
+          // Normalize before Pi compares replayed calls with their recorded arguments.
+          const single = call.target === "tool" && singleArgs.get(call.name);
+          if (single) {
+            const [, key, type] = single;
+            const matches = type === "array" ? Array.isArray(call.args)
+              : type === "integer" ? Number.isInteger(call.args) : typeof call.args === type;
+            if (matches) return runOptions.onCall({ ...call, args: { [key]: call.args } });
+          }
           runOptions.onCall(call);
         },
         onIdle(seq, issued) {
@@ -614,9 +635,15 @@ async function executeParkableCodemode(
       if (!namespaces) {
         const declared = namespacesOf(agent.extensions);
         const pairs: [string, string | null][] = [];
-        for (const { name } of agent.callable) {
+        const singles: SingleArgument[] = [];
+        for (const { name, parameters } of agent.callable) {
+          const single = singleArgument(name, parameters);
+          if (single) singles.push(single);
           const namespace = declared.get(name)?.name;
           if (namespace) pairs.push([name, namespace]);
+        }
+        for (const single of await api.memo("codemode.singleArgs", singles, ctx)) {
+          singleArgs.set(single[0], single);
         }
         // V2-L64: snapshot model-only MCP names for diagnostics, never as nested calls.
         for (const { name, callers } of agent.tools) {
