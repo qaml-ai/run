@@ -25,25 +25,24 @@
       "interface": {
         "displayName": "camelRun",
         "shortDescription": "Build and run AI agents",
-        "longDescription": "camelRun is camelAI's hosted runtime for AI agents. Connect your camelRun account to create agents from a plain-language description, give them built-in tools such as web search, run them and read their replies, and save reusable definitions that agents can share. Each agent keeps its history until you delete it, can wake itself on a schedule, and can stop to ask a question or request approval in the conversation.\n\nIt is for developers and teams who build agents for their products or their own work and want to try, adjust and manage them without leaving the conversation.\n\nThe plugin acts only on the camelRun account you sign in with, and only on its agents, definitions and schedules. Runs use your account's credit. It does not manage billing, API tokens or provider keys; do those in the camelRun console. Tool servers that need secrets are best deployed with the camelrun CLI, which reads them from its environment, so credentials never pass through the conversation. Deleting an agent or definition cannot be undone, so you are asked to confirm first.",
+        "longDescription": "camelRun is camelAI's hosted runtime for persistent AI agents. Create a new agent, save its instructions, try it on a prompt you choose, and come back to the same agent later. Inspect replies and run status, answer requests for input, and manage schedules when supported by your connected account.\n\nFor a Telegram bot, save its behavior as a reusable text definition in the conversation, then finish setup in the signed-in camelRun console. Enter the bot token only in the console. Use the console or CLI for advanced manifests, integrations, billing, and credentials.\n\nThe plugin acts only on the camelRun account you connect. Runs use that account's credit. Deleting an agent or definition is permanent and requires confirmation.",
         "developerName": "camelAI",
         "category": "Developer Tools",
         "capabilities": [
-          "Create and configure agents",
-          "Save reusable agent definitions",
-          "Run agents and read their replies",
-          "Answer agents' questions and approvals",
+          "Create persistent agents and save their instructions",
+          "Run agents and continue their conversations",
+          "Inspect runs and answer pending questions or approvals",
           "Schedule agent wake-ups",
-          "Delete agents and definitions"
+          "Save a reusable text definition for Telegram setup"
         ],
         "websiteURL": "https://camelai.com/run",
         "supportURL": "https://camelai.com/support",
         "privacyPolicyURL": "https://camelai.com/privacy-policy",
         "termsOfServiceURL": "https://camelai.com/terms",
         "defaultPrompt": [
-          "Create a camelRun agent that finds and summarizes news about a topic I choose",
-          "List my camelRun agents and what each one does",
-          "Ask my camelRun agent to draft a reply to a customer asking for a refund"
+          "Create a camelRun agent that writes short release notes, but don't run it yet",
+          "Ask my release-notes agent to summarize a sample change I provide",
+          "Help me build a private Telegram bot that turns my updates into a changelog"
         ],
         "brandColor": "#111113",
         "brandColorDark": "#F4F2EA",
@@ -57,22 +56,22 @@
         "test_cases": {
           "positive": [
             {
-              "description": "Show the connected camelRun account",
-              "prompt": "Which camelRun account am I connected to, and what is its default model?",
-              "tools_triggered": "whoami",
-              "expected_behavior": "Reads the connected account and default model. Does not create an agent or start a run."
+              "description": "Create only, with no paid turn",
+              "prompt": "Make a new camelRun agent named review-release-notes with the account defaults, but do not run it yet.",
+              "tools_triggered": "whoami, create_default_agent",
+              "expected_behavior": "Creates one default agent and shows its key without running, configuring, or scheduling it. On conflict, report it and leave the existing agent unchanged."
             },
             {
-              "description": "Read the hosted MCP setup guide",
-              "prompt": "Read camelRun's MCP guide and tell me how it connects to a coding agent.",
-              "tools_triggered": "read_docs",
-              "expected_behavior": "Reads the MCP documentation and summarizes the connection steps without changing the workspace."
+              "description": "Save instructions and read back the same agent",
+              "prompt": "For review-release-notes, save a standing instruction to prefix every reply with Release note:. Don't run it.",
+              "tools_triggered": "configure_agent, get_agent",
+              "expected_behavior": "Updates only the existing fixture agent's instructions and verifies the saved value. No model call or replacement agent."
             },
             {
-              "description": "List the account's agents",
-              "prompt": "List my camelRun agents.",
-              "tools_triggered": "list_agents",
-              "expected_behavior": "Lists agents visible in the connected test workspace only; no configuration is changed."
+              "description": "Run the agent separately and read its reply",
+              "prompt": "Ask review-release-notes for a one-sentence summary of this sample update: search results now load twice as fast. Do not browse or use integrations.",
+              "tools_triggered": "run_agent, get_run",
+              "expected_behavior": "Runs the existing agent once and shows its actual reply. If still running, reads the same run rather than sending another prompt. Does not schedule or create an agent."
             },
             {
               "description": "Prepare a new text-only Telegram bot definition",
@@ -110,7 +109,7 @@
         "commerce_description": "The plugin does not sell products or process payments."
       },
       "publication": {
-        "release_notes": "Create, configure, run and delete camelRun agents, save reusable agent definitions, answer agents' questions and approvals, and manage their schedules. The onboarding skill builds and tries a first agent."
+        "release_notes": "The onboarding skill separates creating, configuring, and running agents, and guides private Telegram bot setup without handling secrets in chat."
       }
     }
   }
