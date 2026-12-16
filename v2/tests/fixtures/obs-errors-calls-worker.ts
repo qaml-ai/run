@@ -2,6 +2,7 @@ import { extractApiError } from "../../worker/src/types.ts";
 import type { Env } from "../../worker/src/types.ts";
 import { getAgentStub } from "../../worker/src/agent/shared.ts";
 import { getTenantStub } from "../../worker/src/tenant-rpc.ts";
+import { mintTenantApiKey, randomId } from "../../worker/src/crypto.ts";
 import { drainAgentObsRecords } from "../../worker/src/observability/call-capture.ts";
 import baseWorker, {
   AgentDO as RuntimeAgentDO,
@@ -98,6 +99,14 @@ export default {
   async fetch(request: Request, env: TestEnv, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     const wrappedEnv = withTestPipelines(env);
+    if (url.pathname === "/__obs-test/init" && request.method === "POST") {
+      const tenantId = randomId("tnt", 8);
+      const key = await mintTenantApiKey(tenantId);
+      await getTenantStub(wrappedEnv, tenantId).initTenant({
+        tenantId, name: "oec-tenant", initialCreditsUsd: 25, keyId: key.id, keyPrefix: key.prefix, keyHash: key.keyHash,
+      });
+      return Response.json({ tenantId, apiKey: key.token });
+    }
     if (url.pathname === "/__obs-test/refuse" && request.method === "POST") {
       const { tenantId, agentId, runId, model, actor } = await request.json<{ tenantId: string; agentId: string; runId: string; model: string; actor?: string }>();
       const tenant = getTenantStub(wrappedEnv, tenantId) as unknown as TenantDO;

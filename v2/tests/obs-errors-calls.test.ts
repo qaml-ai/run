@@ -17,7 +17,7 @@ import { parseIssuesQuery, queryIssues, type IssuesQueryInput } from "../worker/
 import { buildCallRecord, buildErrorRecord, callRecordId, errorRecordId, type CallAnalyticsRecord, type ErrorAnalyticsRecord, type ObsOutboxEnvelope } from "../worker/src/observability/records.ts";
 import { drainObsOutbox, enqueueObsRecords, ensureObsOutboxSchema, readObsDeliveryCoverage, resolveActorUserIdSync } from "../worker/src/tenant/obs-outbox.ts";
 import type { Tenant } from "../worker/src/tenant/context.ts";
-import { agentBindings } from "./helpers/agent-bindings.ts";
+import { until } from "./helpers/run-report.ts";
 import { startBasinSqlStandin } from "./helpers/basin-sql-standin.ts";
 import { createMcpClient } from "./helpers/mcp-client.ts";
 import { nodeSqlStorage } from "./helpers/node-sql.ts";
@@ -513,11 +513,25 @@ test("issue coverage uses tenant Iceberg history, counts distinct failed runs an
   assert.equal(injected.coverage.dataStartAt, result.coverage.dataStartAt);
 });
 
-test("E2E Worker -> AgentDO/TenantDO outbox -> Basin SQL stand-in -> GET /v2/issues and MCP query_issues", { timeout: 60_000 }, async () => {
+test("E2E Worker -> AgentDO/TenantDO outbox -> Basin SQL stand-in -> GET /v2/issues and MCP query_issues", { timeout: 60_000 }, async (t) => {
   const standin = await startBasinSqlStandin({ authToken: "basin-secret", warehouse: "testacc_camelrun-v2-analytics" });
   let failIngest = false;
-  const ingestRequests = { runs: 0, calls: 0, errors: 0 };
+  // Count actual deliveries before the stand-in's record_id primary key collapses duplicates.
+  const received: Record<"calls" | "errors", Record<string, unknown>[]> = { calls: [], errors: [] };
   const ingestServer = createServer(async (req, res) => {
+    if (req.url?.includes("/responses")) {
+      // Hold the Azure response open after partial output, without a final usage event.
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      const item = { type: "message", id: "msg_1", role: "assistant", status: "in_progress", content: [] };
+      const event = (type: string, body: object) =>
+        res.write(`event: ${type}\ndata: ${JSON.stringify({ type, output_index: 0, ...body })}\n\n`);
+      event("response.output_item.added", { item });
+      event("response.output_text.delta", { content_index: 0, delta: "Partial answer. " });
+      const ticker = setInterval(() => event("response.output_text.delta", { content_index: 0, delta: "." }), 250);
+      const fallback = setTimeout(() => res.end(), 15_000);
+      res.once("close", () => { clearInterval(ticker); clearTimeout(fallback); });
+      return;
+    }
     const match = /^\/ingest\/(runs|calls|errors)$/.exec(req.url ?? "");
     if (req.method !== "POST" || !match) { res.writeHead(404).end(); return; }
     let raw = "";
@@ -526,7 +540,7 @@ test("E2E Worker -> AgentDO/TenantDO outbox -> Basin SQL stand-in -> GET /v2/iss
     if (failIngest) { res.writeHead(500).end("ingest_down"); return; }
     const rows = JSON.parse(raw) as Array<Record<string, unknown>>;
     const stream = match[1] as "runs" | "calls" | "errors";
-    ingestRequests[stream] += rows.length;
+    if (stream !== "runs") received[stream].push(...rows);
     if (stream === "runs") standin.ingestRuns(rows);
     else if (stream === "calls") standin.ingestCalls(rows);
     else standin.ingestErrors(rows);
@@ -538,14 +552,14 @@ test("E2E Worker -> AgentDO/TenantDO outbox -> Basin SQL stand-in -> GET /v2/iss
   const ingestUrl = `http://127.0.0.1:${ingestAddr.port}`;
 
   const tempDir = mkdtempSync(join(tmpdir(), "camelrun-oec-"));
-  const adminSecret = "oec-test-admin-secret";
   writeFileSync(join(tempDir, "wrangler.json"), JSON.stringify({
     name: "obs-errors-calls-test",
     main: fileURLToPath(new URL("./fixtures/obs-errors-calls-worker.ts", import.meta.url)),
     compatibility_date: "2026-11-05",
     compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
     vars: {
-      ADMIN_SECRET: adminSecret,
+      AZURE_OPENAI_SOL_ENDPOINT: ingestUrl,
+      AZURE_OPENAI_SOL_API_KEY: "fixture-sol",
       ALLOW_MOCK_MODELS: "1",
       DEFAULT_MODEL: "mock/default",
       DURABLE_TASK_ENGINE: "cloudflare_workflows",
@@ -584,12 +598,7 @@ test("E2E Worker -> AgentDO/TenantDO outbox -> Basin SQL stand-in -> GET /v2/iss
     const origin = (await worker.url).origin;
     await waitForWorkerHealth(origin);
 
-    const created = await CamelRun.createTenant({
-      baseUrl: origin,
-      adminKey: adminSecret,
-      name: "oec-tenant",
-      initialCreditsUsd: 25,
-    });
+    const created = await (await fetch(origin + "/__obs-test/init", { method: "POST" })).json() as { apiKey: string; tenantId: string };
     const headers = { "content-type": "application/json", authorization: `Bearer ${created.apiKey}` };
     const api = async (method: string, path: string, body?: unknown) => {
       const res = await fetch(`${origin}${path}`, {
@@ -741,6 +750,59 @@ test("E2E Worker -> AgentDO/TenantDO outbox -> Basin SQL stand-in -> GET /v2/iss
     assert.equal(modelFailure.json.status, "failed");
     const stopped = await call("get_history", { agent: agentId, after: modelFailure.json.historyAfter });
     assert.equal(stopped.json.messages.at(-1).stopReason, "error");
+
+    // V2-L80. No forced flush or subsequent completion may rescue a cancelled run.
+    const camel = new CamelRun({ baseUrl: origin, apiKey: created.apiKey });
+    t.after(() => camel.close());
+    const delivered = async (id: string) => {
+      return until(async () => ({
+        calls: received.calls.filter(row => row.run_id === id),
+        errors: received.errors.filter(row => row.run_id === id),
+      }), rows => rows.calls.length > 0 && rows.errors.length > 0, "cancelled calls and errors");
+    };
+    for (const mode of ["abort", "supersede"]) await t.test(`${mode} flushes a parked run`, async () => {
+      const agent = await camel.agents.upsert("park-" + mode, { model: "mock/default", builtins: ["human"] });
+      const question = '[CALL:ask_human {"question":"Proceed?"}]';
+      const parked = await agent.run('[CALL:history_read({"storeId":"missing_store","entryId":1})] ' + question);
+      assert.equal(parked.status, "input_required");
+      if (mode === "abort") await agent.abort();
+      else assert.equal((await agent.run("New question " + question)).status, "input_required");
+      const closed = await agent.getRun(parked.id);
+      assert.equal(closed.status, "cancelled");
+      assert.ok(closed.error && typeof closed.error !== "string");
+      assert.equal(closed.error.code, mode === "abort" ? "cancelled" : "superseded");
+      const { calls, errors } = await delivered(parked.id);
+      assert.equal(calls.filter(c => c.call_kind === "model").length, 2);
+      const failed = calls.find(c => c.tool_name === "history_read" && !c.ok);
+      assert.ok(failed);
+      assert.ok(errors.some(e => e.call_id === failed.call_id && e.run_status === "cancelled" && !e.recovered));
+    });
+    await t.test("caller abort captures the interrupted generation exactly once", async () => {
+      const agent = await camel.agents.upsert("abort-stream", { model: "azure/gpt-6.2-sol" });
+      const events = agent.stream("generate");
+      let interrupted = false;
+      for await (const event of events) {
+        if (event.type !== "text_delta" || interrupted) continue;
+        interrupted = true;
+        assert.ok(event.runId);
+        await agent.cancelRun(event.runId);
+      }
+      const run = await events.result;
+      assert.equal(run.status, "cancelled");
+      assert.ok(run.usage.outputTokens > 0);
+      const { calls, errors } = await delivered(run.id);
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0].call_kind, "model");
+      assert.equal(calls[0].ok, false);
+      assert.equal(calls[0].stop_reason, "aborted");
+      assert.equal(calls[0].input_tokens, run.usage.inputTokens);
+      assert.equal(calls[0].output_tokens, run.usage.outputTokens);
+      assert.equal(errors.length, 1);
+      assert.equal(errors[0].call_id, calls[0].call_id);
+      assert.equal(errors[0].category, "cancelled");
+      assert.equal(errors[0].retryable, false);
+      assert.equal(errors[0].run_status, "cancelled");
+    });
 
     // The admission transaction rolls back. Both telemetry records must survive it.
     const runId = crypto.randomUUID();

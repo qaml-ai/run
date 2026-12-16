@@ -281,10 +281,10 @@ export async function refreshModels(t: Engine, cfg: AgentConfig, opts?: {
         responseIndex: discarded ? `runaway-${tracker.discardedResponses}`
           : tracker.generationAttempt > 0 ? `aborted-${tracker.generationAttempt}` : "aborted",
       }));
+      // V2-L80. Pi skips afterResponse for caller aborts as well as discarded attempts.
+      const id = tracker.generationTaskId ?? 0;
+      t.obsCapture?.onAfterResponse(message, id);
       if (discarded) {
-        // The terminal response will have only its own usage. Close this call before the next one starts.
-        const id = tracker.generationTaskId ?? 0;
-        t.obsCapture?.onAfterResponse(message, id);
         if (tracker.generationSpend) await refreshGenerationSpend(t.host.env, cfg.tenantId, tracker.generationSpend);
         accrueTrackerAgentTime(tracker);
         t.obsCapture?.onBeforeRequest(id);
