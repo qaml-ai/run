@@ -312,6 +312,42 @@ test("hosted MCP consent and tokens follow the active team and the signed-in per
   const { token } = await admin.invite("consent-member@example.org");
   await data(await guest.call(`/console/auth/invites/${token}/accept`, {}));
   const person = (await data(await guest.call("/console/v2/team"))).you.accountId;
+  await t.test("ChatGPT can choose either team and keeps its published tool arguments", async () => {
+    const client = await data(await stack.ingress("/oauth/register", { method: "POST",
+      headers: { "Content-Type": "application/json" }, body: JSON.stringify(MCP_CLIENTS.chatgpt) }), 201);
+    const { challenge, verifier } = pkce();
+    const params = new URLSearchParams({ response_type: "code", client_id: client.client_id,
+      redirect_uri: MCP_CLIENTS.chatgpt.redirect_uris[0], code_challenge: challenge,
+      code_challenge_method: "S256", resource: ORIGIN + "/mcp" });
+    const path = "/oauth/authorize?" + params;
+    const pending = guest.jar.take(await stack.ingress(path, { headers: { Cookie: guest.jar.header() } }));
+    assert.equal(pending.status, 200);
+    const html = await pending.text();
+    assert.ok(html.includes(`type="radio" name="team_id" value="${research}" checked`));
+    assert.ok(html.includes(`type="radio" name="team_id" value="${home}"`));
+    assert.ok(!html.includes('name="all_teams"'));
+    const csrf = /name="csrf_token" value="([^"]+)"/.exec(html)![1]!;
+    const submit = (fields: [string, string][]) => stack.ingress("/oauth/authorize", {
+      method: "POST", headers: { Cookie: guest.jar.header(), Origin: ORIGIN, "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams([...params, ["csrf_token", csrf], ["decision", "allow"], ...fields]).toString(),
+    });
+    assert.equal((await submit([["all_teams", "yes"]])).status, 400);
+    assert.equal((await submit([["team_id", home], ["team_id", research]])).status, 400);
+    for (const teamId of [home, research]) {
+      const callback = await approveConsent(stack, guest.jar, path, { teams: [teamId] });
+      const result = await tokenRequest(stack, { grant_type: "authorization_code", client_id: client.client_id,
+        code: callback.searchParams.get("code")!, code_verifier: verifier });
+      assert.equal(result.status, 200);
+      const access = result.body.access_token;
+      const catalog = await readMcp(await mcpPost(stack, access, { jsonrpc: "2.0", id: 3, method: "tools/list" }));
+      assert.ok(catalog.result.tools.some((tool: any) => tool.name === "create_default_agent"));
+      assert.ok(catalog.result.tools.every((tool: any) =>
+        tool.name !== "list_connected_teams" && !tool.inputSchema.properties?.teamId));
+      assert.equal((await callTool(stack, access, "whoami", {})).team.id, teamId);
+      assert.deepEqual((await callTool(stack, access, "list_agents", {})).agents, []);
+    }
+    assert.equal((await data(await guest.call("/console/v2/team"))).team.id, research);
+  });
   const client = await data(await stack.ingress("/oauth/register", { method: "POST",
     headers: { "Content-Type": "application/json" }, body: JSON.stringify(MCP_CLIENTS.codex) }), 201);
   const { challenge, verifier } = pkce();
