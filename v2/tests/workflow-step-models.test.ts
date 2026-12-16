@@ -21,6 +21,7 @@ import { executeAgentWorkflow, type WorkflowHostCallbacks } from "../worker/src/
 import { lintWorkflowCode, compileWorkflowCode, wfMethodFixHint } from "../worker/src/lib/workflow-validate.ts";
 import { checkWorkflowModel, nearestValidModelIds, type WorkflowModelLookupContext } from "../worker/src/lib/workflow-models.ts";
 import { WORKFLOW_HOST_INSTRUCTIONS } from "../worker/src/lib/workflow-host.ts";
+import { calculateAgentTimeCostUsd } from "../worker/src/pi/models.ts";
 import { resetOpenRouterPriceCache, seedOpenRouterPrices } from "../worker/src/pi/openrouter-prices.ts";
 import type { V2ModelView } from "../worker/src/models.ts";
 import { EGRESS_DEADLINES } from "../worker/src/lib/egress.ts";
@@ -789,9 +790,9 @@ describe("workflow step models (workerd)", { timeout: 240_000 }, () => {
       budgetUsd: 0.004,
       wait: false,
       code: [
-        `const parts = await wf.map([1, 2], (n, i, itemWf) => itemWf.run({ config: { model: "mock/fast", builtins: [] } }, "[COST:0.003] part-" + n), { concurrency: 1 });`,
+        `const parts = await wf.map([1, 2], (n, i, itemWf) => itemWf.run({ config: { model: "mock/fast", builtins: [] } }, "[DELAY:100][COST:0.003] part-" + n), { concurrency: 1 });`,
         `const final = await wf.agent("[COST:0.005] combine " + parts.map((p) => p.text).join(","), { model: "mock/strong" });`,
-        `return final.text;`,
+        `return { text: final.text, fastAgentMs: parts.map((p) => p.usage.agentMs) };`,
       ].join("\n"),
     });
     assert.equal(started.status, 202, started.text);
@@ -801,7 +802,7 @@ describe("workflow step models (workerd)", { timeout: 240_000 }, () => {
       return r.json.status === "idle" ? r.json : null;
     });
     assert.equal(idle.perModel["mock/fast"]?.steps, 2);
-    assert.ok(Math.abs(idle.perModel["mock/fast"]?.costUsd - 0.006) < 1e-6);
+    assert.equal(idle.costUsd, idle.perModel["mock/fast"].costUsd);
     assert.equal(idle.perModel["mock/strong"], undefined);
 
     const resumed = await api(
@@ -815,6 +816,13 @@ describe("workflow step models (workerd)", { timeout: 240_000 }, () => {
       const r = await api("GET", `/v2/workflows/${encodeURIComponent(started.json.taskId)}`);
       return r.json.status === "completed" ? r.json : null;
     });
+    // The resumed workflow returns both pre-pause durations. Agent time is rounded per child.
+    const fastAgentMs: number[] = done.result.fastAgentMs;
+    assert.equal(fastAgentMs.length, 2);
+    assert.ok(fastAgentMs.every(ms => Number.isFinite(ms) && ms > 0));
+    const fastCost = fastAgentMs.reduce((sum, ms) => sum + calculateAgentTimeCostUsd(ms), 0.006);
+    assert.equal(idle.perModel["mock/fast"].costUsd, Number(fastCost.toFixed(8)));
+    assert.deepEqual(done.perModel["mock/fast"], idle.perModel["mock/fast"]);
     assert.deepEqual(Object.keys(done.perModel).sort(), ["mock/fast", "mock/strong"]);
     assert.equal(done.perModel["mock/fast"].steps, 2);
     assert.ok(done.perModel["mock/fast"].costUsd >= 0.006 && done.perModel["mock/fast"].costUsd < 0.007);

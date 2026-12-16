@@ -9,7 +9,7 @@ import { runAgentDreamNow } from "./dreams.ts";
 import { failRunsForCrashLoop, scheduleKeepResident, startAlarmJobs } from "./maintenance.ts";
 import { finalizeFollowers, followerIdsFor, materializeRunRecord, materializeRunRecordOrNull, notifyRunWaiters, waitForRunSettlement } from "./runs.ts";
 import { applyMemoryMountMutation, prepareGitHubRepos, readMemoryMounts } from "./workspace.ts";
-import { deliverWorkflowDelegateSlot, resumeInterruptedWorkflows } from "./workflows.ts";
+import { deliverWorkflowDelegateSlot, markWorkflowSchemaReady, resumeInterruptedWorkflows } from "./workflows.ts";
 import { recordCamelRunAnalytics } from "../analytics.ts";
 import { BROWSER_REAP_JOB } from "../browser-session/engine.ts";
 import { normalizeStoredToolLists } from "../lib/agent-tool-lists.ts";
@@ -542,6 +542,7 @@ function ensureColumns(sql: SqlStorage, table: string, specs: ReadonlyArray<read
   );
   ensureObsPendingSchema(t.ctx.storage.sql);
   t.hasExperiments = t.ctx.storage.sql.exec("SELECT 1 FROM runtime_kv WHERE k = 'experiments'").toArray().length > 0;
+  markWorkflowSchemaReady(t.ctx.storage.sql);
   t.sqlReady = true;
   startAlarmJobs(t);
 
