@@ -2,6 +2,8 @@
 
 Added normalized error classification across all six layers (`api`, `admission`, `model`, `tool`, `harness`, `delivery`), per-call Iceberg records (`camelrun.calls`) with nested parent links and retry chains (`retry_of`, `attempt`), normalized error/issue records (`camelrun.errors`), `failedTools` and normalized `error` on `GET /v2/runs`, durable `TenantDO` pipeline delivery retry (`obs_pipeline_outbox`, `obs_delivery_stats`), and `GET /v2/issues` / MCP `query_issues` backed by Basin SQL.
 
+During a deferred deployment, an older TenantDO can lack a stream that AgentDO already has. AgentDO now retries that stream every ten minutes and retains skipped records for up to seven days. Skips no longer count toward the twelve failed sends that drop a record.
+
 - Config changes: The production API and tenant configs bind `ANALYTICS_CALLS_PIPELINE` and `ANALYTICS_ERRORS_PIPELINE`. Each stream is optional for self-hosting. The optional variables `BASIN_SQL_ENDPOINT` and `BASIN_SQL_WAREHOUSE` and secret `BASIN_SQL_AUTH_TOKEN` are documented in `v2/config/settings.json` and `docs/operations/deploy-your-own-cloudflare.md`.
 
 ## Deploy prerequisites (Cloudflare Pipelines / Iceberg & Basin SQL)

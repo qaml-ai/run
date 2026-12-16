@@ -1,6 +1,6 @@
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { defineExtension, GenerationTask, hook, ToolTask, type Extension, type ToolExecutionResult, type ToolHookCall } from "@earendil-works/pi-durable";
-import { createKeyedSerializer } from "../lib/reliable.ts";
+import { createKeyedSerializer, logEvent } from "../lib/reliable.ts";
 import { outboxBackoffMs } from "../lib/sql-outbox.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
 import type { Env } from "../types.ts";
@@ -11,6 +11,8 @@ export const OBS_PENDING_MAX_ROWS = 1_000;
 export const OBS_FLUSH_BATCH_SIZE = 100;
 export const OBS_FLUSH_JOB = "agent:obs-flush";
 export const OBS_FLUSH_FN = "camelrun_obs_flush";
+const SKIPPED_RETRY_MS = 10 * 60_000;
+const SKIPPED_RETENTION_MS = 7 * 86_400_000;
 
 type CaptureEnv = Pick<Env, "ANALYTICS_PIPELINE_ENABLED" | "ANALYTICS_CALLS_PIPELINE" | "ANALYTICS_ERRORS_PIPELINE">;
 
@@ -30,11 +32,15 @@ const table = `CREATE TABLE IF NOT EXISTS obs_pending_records (
   attempts INTEGER NOT NULL DEFAULT 0,
   next_attempt_at INTEGER NOT NULL
 );`;
-const indexes = `
+const indexesAndBackoff = `
 CREATE UNIQUE INDEX IF NOT EXISTS idx_obs_pending_record_id ON obs_pending_records(stream, record_id);
 CREATE INDEX IF NOT EXISTS idx_obs_pending_due ON obs_pending_records(ready, next_attempt_at, id);
-CREATE INDEX IF NOT EXISTS idx_obs_pending_run ON obs_pending_records(run_id, stream);`;
-export const OBS_PENDING_RECORDS_SCHEMA = table + indexes;
+CREATE INDEX IF NOT EXISTS idx_obs_pending_run ON obs_pending_records(run_id, stream);
+CREATE TABLE IF NOT EXISTS obs_stream_backoff (
+  stream TEXT PRIMARY KEY,
+  retry_at INTEGER NOT NULL
+) WITHOUT ROWID;`;
+export const OBS_PENDING_RECORDS_SCHEMA = table + indexesAndBackoff;
 
 // SqlStorage is stable per DO. Only fall back to lazy setup if initialization hasn't succeeded.
 const initialized = new WeakSet<SqlStorage>();
@@ -45,7 +51,7 @@ export function ensureObsPendingSchema(sql: SqlStorage): void {
     if (!sql.exec("PRAGMA table_info(obs_pending_records)").toArray().some(row => row.name === "ready")) {
       sql.exec("ALTER TABLE obs_pending_records ADD COLUMN ready INTEGER NOT NULL DEFAULT 1");
     }
-    sql.exec(indexes);
+    sql.exec(indexesAndBackoff);
     initialized.add(sql);
   } catch { /* Capture is best effort. */ }
 }
@@ -330,15 +336,30 @@ async function drainBatch(opts: DrainOptions): Promise<number | null> {
     sql.exec("UPDATE obs_pending_records SET ready = 1 WHERE stream = 'errors' AND ready = 0 AND created_at <= ?", now - 3 * 3600_000);
     const due = sql.exec<{ id: number; stream: "calls" | "errors"; payload_json: string; attempts: number }>(
       `SELECT id, stream, payload_json, attempts FROM obs_pending_records WHERE ready = 1 AND next_attempt_at <= ?
-       ORDER BY next_attempt_at ASC, id ASC LIMIT ?`, now, OBS_FLUSH_BATCH_SIZE).toArray();
-    // A deferred TenantDO can still lack one binding. Retry only the stream it skipped.
-    for (const rows of Map.groupBy(due, row => row.stream).values()) {
+       AND stream NOT IN (SELECT stream FROM obs_stream_backoff WHERE retry_at > ?)
+       ORDER BY next_attempt_at ASC, id ASC LIMIT ?`, now, now, OBS_FLUSH_BATCH_SIZE).toArray();
+    for (const [stream, rows] of Map.groupBy(due, row => row.stream)) {
+      let skipped = false;
       try {
         const envelopes: ObsOutboxEnvelope[] = rows.map(row => ({ stream: row.stream, record: JSON.parse(row.payload_json) }));
         const { enqueued, deduplicated, dropped } = await getTenantStub(env, tenantId).enqueueObsRecords(envelopes);
-        if (enqueued + deduplicated + dropped !== rows.length) throw new Error("TenantDO skipped observation stream");
+        // V2-L79: an older TenantDO without this binding returns three zeroes.
+        // Share one retry deadline across the backlog and new arrivals. Neither
+        // the send attempts nor the per-record due index change while we wait.
+        skipped = enqueued === 0 && deduplicated === 0 && dropped === 0;
+        if (skipped) {
+          sql.exec(`INSERT INTO obs_stream_backoff (stream, retry_at) VALUES (?, ?)
+            ON CONFLICT(stream) DO UPDATE SET retry_at = excluded.retry_at`, stream, now + SKIPPED_RETRY_MS);
+          const expired = sql.exec(`DELETE FROM obs_pending_records
+            WHERE stream = ? AND ready = 1 AND created_at <= ? RETURNING id`, stream, now - SKIPPED_RETENTION_MS).toArray();
+          if (expired.length) logEvent("obs_pending_expired", { stream, count: expired.length }, { level: "warn" });
+          continue;
+        }
+        if (enqueued + deduplicated + dropped !== rows.length) throw new Error("Incomplete observation acknowledgement");
         sql.exec(`DELETE FROM obs_pending_records WHERE id IN (${rows.map(() => "?").join(",")})`, ...rows.map(row => row.id));
       } catch {
+        // Even a local storage failure after a skip must not charge a send.
+        if (skipped) return now + SKIPPED_RETRY_MS;
         for (const row of rows) {
           const attempts = row.attempts + 1;
           if (attempts >= 12) sql.exec("DELETE FROM obs_pending_records WHERE id = ?", row.id);
@@ -347,6 +368,7 @@ async function drainBatch(opts: DrainOptions): Promise<number | null> {
         }
       }
     }
-    return sql.exec<{ due: number | null }>("SELECT MIN(next_attempt_at) AS due FROM obs_pending_records WHERE ready = 1").one().due;
+    return sql.exec<{ due: number | null }>(`SELECT MIN(MAX(next_attempt_at, COALESCE(retry_at, 0))) AS due
+      FROM obs_pending_records LEFT JOIN obs_stream_backoff USING (stream) WHERE ready = 1`).one().due;
   } catch { return null; }
 }
