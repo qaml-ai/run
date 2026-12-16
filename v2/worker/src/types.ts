@@ -1117,6 +1117,8 @@ export interface AgentEventRecord {
 }
 
 export interface ScheduleRecord {
+  lastWorkflowId?: string;
+  lastTaskId?: string;
   workflow?: { codeRef?: string; budgetUsd?: number };
   id: string;
   intervalSeconds: number | null;

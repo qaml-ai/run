@@ -90,3 +90,4 @@ ledger remains in `docs/design/camel-fs-v0-limitations.md`.
 | V2-L81 | 2026-12-16 | Pi reported successful nested memory writes as errors after persistence. | Declare structured output on memory, workflow, channel and custom tools that return it. |
 | V2-L82 | 2026-12-16 | Workflows required embedding data in the script. Schedules could only start a prompt turn. | Pass bounded JSON as `input` on every replay. Save a workflow on the schedule and start it directly on each tick. |
 | V2-L83 | 2026-12-16 | After V2-L81, channel sends returned their routing fields to codemode without the queue receipt that Telegram and email turns echoed. | Include the same receipt in the structured result and text output. |
+| V2-L84 | 2026-12-16 | Hosted MCP clients had no task ID for scheduled workflows. | List workflows by agent and include the latest handle on workflow schedules. |

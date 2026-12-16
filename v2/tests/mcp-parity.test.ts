@@ -926,6 +926,8 @@ test("hosted MCP server exposes expected tenant and OAuth tools", async (t) => {
   t.diagnostic(`Hosted MCP tools: ${tenantTools.size} tenant, ${oauthTools.size} oauth`);
   assert.ok(tenantTools.size >= 42, `Expected >= 42 tenant MCP tools, got ${tenantTools.size}`);
   assert.equal(tenantTools.has("get_billing"), true, "tenant MCP server should expose get_billing");
+  assert.equal(MCP_ROUTE_PARITY["GET /v2/agents/:idOrKey/workflows"], "list_workflows");
+  assert.ok(oauthTools.has("list_workflows"));
   assert.equal(oauthTools.has("get_billing"), false, "oauth MCP server must omit get_billing (disallowOAuth)");
   for (const name of oauthTools.keys()) {
     assert.equal(tenantTools.has(name), true, `OAuth tool "${name}" missing from tenant MCP server`);

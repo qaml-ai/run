@@ -154,6 +154,10 @@ agent starts from inside its own run with `wait: false` also wakes that agent wi
 outcome and once per budget pause. Poll until the status is `completed`, `failed`, `stopped` or `idle`. The
 skill [camelrun-workflows](../skills/camelrun-workflows/SKILL.md) is the short version for agents.
 
+To find a scheduled result, call `list_workflows { agent, status?, limit?, cursor? }`. Results come newest first.
+Pass `nextCursor` as `cursor` for the next page. For the latest run of a particular schedule, pass its
+`lastTaskId` from `list_schedules` to `task_status` as `taskId`.
+
 ### Validate first: `POST /v2/workflows/validate`
 
 Takes the same body and spends nothing: the script is compiled in the codemode sandbox (never run) and checked.
