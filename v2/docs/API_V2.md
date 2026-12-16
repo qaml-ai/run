@@ -95,6 +95,10 @@ For multi-team grants, call `list_connected_teams` with `{}` to get the approved
 work only on `/mcp` and `/v2/mcp`. Use the skill tools for team-specific skills. Losing access to any selected
 team invalidates the shared grant. Reconnect to continue with the remaining teams.
 
+Credential scopes apply to every team on the grant. To opt in, choose only teams you administer.
+Losing admin rights on any selected team invalidates a credential grant. You can still connect teams
+where you are a member by leaving credential access unchecked.
+
 | Teams errors (behind `TEAMS_ENABLED`) | HTTP status and meaning |
 | --- | --- |
 | `team_name_invalid` | 400, invalid team name |
@@ -306,6 +310,7 @@ team invalidates the shared grant. Reconnect to continue with the remaining team
   Purchase credit is idempotent by PaymentIntent. An automatic payment's customer must match the saved or attempt customer,
   otherwise the DO refuses the credit with `502 stripe_credit_conflict` and alerts ops. See [v2 billing setup](../../docs/operations/billing.md#v2-credit-purchases) for secrets and event subscriptions.
 - `PUT /v2/definitions/:slug` / `GET /v2/definitions` / `GET /v2/definitions/:slug` / `DELETE /v2/definitions/:slug`
+  - OAuth callers can use the `PUT` with both `agents` and `credential:write`.
   - MCP server and webhook tool `headers` are write-only, as on agents. Reads and the `PUT` echo return each header
     value as `***`, mask credential-looking URL parts (`?api_key=***`, userinfo) and secret-named fields.
   - A `PUT` may send a `***` back: it keeps the saved value at the same place in the server or tool with the same
@@ -436,12 +441,21 @@ A credential's value never enters the sandbox. The sandbox sees an environment v
 credential's `allowedHosts`, and only in the parts of the request its `inject` allows. Guide:
 [`docs/guides/proxied-credentials.md`](../../docs/guides/proxied-credentials.md).
 
-**Auth.** These routes take tenant API keys only: OAuth tokens and agent-scoped tokens get a 403.
-- Writes need `credential:write`; reads need `credential:read` or `credential:write`.
-- A full-access key (a team admin's) holds both. A team member's session key holds neither and cannot mint them.
-- A scoped key holds them only when it was minted with them.
-- Attaching a credential (`credentials` on `PUT /v2/agents/:key` or `PUT /v2/definitions/:slug`) needs one of them too, besides `agent:admin`. An agent made from a definition inherits its credentials without one. Hosted MCP's OAuth sessions cannot create an agent from a definition that attaches credentials (403).
-- Using a credential as a GitHub repository's token (`githubRepos[].credential`) needs one of them as well. Over Hosted MCP an OAuth session (a connected app) may do it only on a team admin's grant (or on an account without teams); a member's gets a 403.
+**Auth.** Native credential routes accept tenant API keys and tenant OAuth grants. Agent and repository tokens get a 403.
+- `credential:read` grants metadata and audit access. `credential:write` includes those reads and permits writes.
+  A full-access key holds both. Team members cannot grant or mint either scope.
+- A connected app must request the scope and a team admin must check the credential box on the consent page.
+  Refresh preserves the approved scopes. Reconnect to add one. Demoting the admin blocks use and refresh of
+  credential grants. On Hosted MCP, request `agents` or `mcp` too and use
+  [`credentials_read` and `credentials_write`](../../docs/guides/mcp-server.md#credentials-and-vaults).
+- OAuth attachment changes on `PUT /v2/agents/:key` and `PUT /v2/definitions/:slug` require `agents` and
+  `credential:write`. Hosted MCP requires `agents` or `mcp` plus `credential:write`, including when creating
+  an agent from a definition with credentials. API keys can attach with either credential scope and the
+  appropriate agent or definition permission.
+- `githubRepos[].credential` still requires either credential scope for API keys. Over Hosted MCP, only a
+  team admin's OAuth grant (or an account without teams) can use a stored GitHub token by name.
+- The vendor REST routes under `/anthropic/v1/vaults` and `/openai/v1/vaults` require tenant API keys.
+  The same credential scopes apply alongside the vendor route permissions. Connected apps use the Hosted MCP tools.
 
 **Routes**
 
@@ -450,10 +464,12 @@ credential's `allowedHosts`, and only in the parts of the request its `inject` a
   - Body: `{ value?, envName?, allowedHosts?, inject?, description?, metadata? }`. Unknown fields are a 400.
   - A new key needs `value`, `envName` and `allowedHosts`; without `value` the answer is `400 credential_value_required`.
   - On an existing key, the PUT changes only the fields it names. A `value` rotates the credential. The answer is 201 on create and 200 otherwise.
+  - OAuth requests that change `allowedHosts` or `inject` must include a replacement `value` in the same PUT.
 - `GET /v2/credentials?limit=&cursor=` lists credentials (`{ credentials, next }`).
 - `GET /v2/credentials/:key` reads one; `DELETE /v2/credentials/:key` deletes it (`{ key, deleted: true }`).
 - `GET /v2/credentials/:key/audit?limit=&cursor=` returns admin events, newest first: create, update, rotate, delete, attach and detach.
   - Each event has `{ id, at, actor, action, credential, credentialId, scope?, fields?, env? }` and never a value.
+  - `actor` identifies the API key (`key:<id>`) or OAuth grant (`oauth:<id>`).
   - The events outlive a delete.
 - **Reads** return `{ key, id, envName, allowedHosts, inject, description, metadata, createdAt, updatedAt, rotatedAt }`. No read returns the value, a sealed form of it or a placeholder.
 
@@ -477,6 +493,8 @@ credential's `allowedHosts`, and only in the parts of the request its `inject` a
 **Attachments**
 
 - `credentials: [{ credential, env?, git? }]` goes on `PUT /v2/definitions/:slug` and `PUT /v2/agents/:key`. A plain string is a key.
+- Send `credentials: []` to detach all direct credentials. Send a shorter list to keep selected keys.
+  An agent update can omit the field to keep it. A definition upsert replaces the whole definition.
 - An agent's list is merged over its definition's by variable name. `{ env, credential: null }` removes an inherited variable. A variable named twice in one list is a 400.
 - They are resolved at the agent's upsert, like `network` and `sandbox`. Errors:
   - an unknown key: `404 credential_not_found`;
@@ -746,9 +764,15 @@ with `model_error` and is never executed. Stateless runs fail on the first empty
     "dreaming": { "enabled": false, "idleSeconds": 3600 }
   }
   ```
-  Returns `{ id, key, agentToken, repoId, branch, model, effectiveModel, created: boolean }`.
+  Returns `{ id, key, agentToken?, repoId, branch, model, effectiveModel, created: boolean }`.
+  OAuth callers need both `agents` and `credential:write` and never receive `agentToken`.
   - `tools` and `mcpServers` must be arrays when supplied on agents or definitions. Other values return
     `400 invalid_request`. Enable suites like `bash` with top-level `builtins`.
+  - An MCP server can use `auth: { type: "credential", credential: "docs-reader" }` (V2-L80) with
+    `credentials: ["docs-reader"]` on the agent or definition. For each request, camelRun adds the current
+    bearer token if the credential permits header injection to that host over HTTPS on port 443 and the agent's
+    network policy permits the host. Leave `Authorization` and `Host` out of `headers`. See
+    [bearer credentials](../../docs/guides/tools.md#bearer-credentials).
   - Each MCP server can request RFC 9068 access tokens with `auth: { type: "runtime", tokenFormat: "rfc9068" }`.
     Omit `tokenFormat` or use `"legacy"` for the original JWT. Other formats return `400 invalid_tool_auth`.
     `GET /v2/.well-known/openid-configuration` publishes the tool issuer and `jwks_uri`.
@@ -1283,8 +1307,8 @@ with `model_error` and is never executed. Stateless runs fail on the first empty
   withdraws the message. An MCP server entry in `mcpServers` may carry `denyTools` (remote tool names never
   registered, after `allowTools`). MCP requests follow up to 5 redirects: each hop passes the outbound SSRF guard
   and, under a `network` policy, must stay on the server's host or an `allowedHosts` entry; a POST follows only `307`
-  and `308` (`301`/`302`/`303` fail naming the new location). `headers` (vault credentials included) and the signed
-  `Authorization` token go only to the server's own origin: a hop to another origin keeps only `Accept`,
+  and `308` (`301`/`302`/`303` fail naming the new location). `headers` and all injected
+  `Authorization` tokens go only to the server's own origin: a hop to another origin keeps only `Accept`,
   `Content-Type`, `MCP-Protocol-Version`, `Mcp-Session-Id` and `Last-Event-ID`, the run records a `run_warning`
   (`mcp_redirect_credentials_dropped`, header names only), and a `401`/`403` there fails naming the dropped headers.
   Webhook and custom tools still refuse every redirect.
@@ -1567,7 +1591,7 @@ with `model_error` and is never executed. Stateless runs fail on the first empty
     command; `camelrun/research` is web-only and `camelrun/plain` has no tools); `task_status`, `task_result`,
     `task_item` (capped at 40 KB) and `task_cancel` read and stop swarms by `swarm:<id>`
     (`docs/guides/swarms-from-mcp.md`). Running workers from a definition that attaches credentials (on `fan_out` or
-    `POST /v2/swarms`) takes what attaching a credential takes: a tenant key with `credential:read` or `credential:write`
+    `POST /v2/swarms`) still requires a tenant key with `credential:read` or `credential:write`
     (`403` for an OAuth session, a team member's key or a narrower scoped key).
 - `POST /v2/cancel-all` with `{ "confirm": true }` (scope `agent:run`): the account's kill switch. Cancels every
   running swarm, then aborts every agent that has a run holding a busy slot or waiting in the admission queue (its

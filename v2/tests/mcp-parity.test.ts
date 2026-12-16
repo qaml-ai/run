@@ -1054,6 +1054,8 @@ test("every console/web API call maps to a public REST route or ratcheted CONSOL
 
   const v2Candidates = registeredAppRoutes()
     .filter((r) => r.method !== "OPTIONS" && r.path.startsWith("/v2"));
+  const vaultRoutes = [...registeredAnthropicRoutes(), ...registeredOpenAIRoutes()]
+    .filter(r => r.path.includes("/v1/vaults") && r.method !== "ALL");
   const consoleOnlyV2Routes = detectConsoleOnlyV2Routes();
   assert.equal(consoleOnlyV2Routes.size > 0 || Number(CONSOLE_ALLOWLIST_RATCHET.console_only_bug) === 0, true);
 
@@ -1067,6 +1069,10 @@ test("every console/web API call maps to a public REST route or ratcheted CONSOL
       } else {
         discoveredEndpoints.add(matched);
       }
+    } else if (/^\/console\/(anthropic|openai)\/v1\/vaults/.test(cleanPath)) {
+      const matched = matchRegisteredV2Route(call.method, cleanPath.slice("/console".length), vaultRoutes);
+      if (matched) discoveredEndpoints.add(matched);
+      else problems.push(`Unknown public vault route ${call.method} ${call.rawUrl}`);
     } else if (cleanPath.startsWith("/console/auth/")) {
       discoveredEndpoints.add(`${call.method} ${canonicalizeConsoleAuthPath(cleanPath)}`);
     } else {

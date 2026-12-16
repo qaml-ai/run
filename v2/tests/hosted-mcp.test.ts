@@ -369,7 +369,7 @@ test("v2 hosted tenant MCP (/v2/mcp) and per-agent MCP (/v2/agents/:idOrKey/mcp)
       bearer_methods_supported: string[];
     };
     assert.equal(metaJson.resource, expectedResource, `resource for ${metaPath}`);
-    assert.deepEqual(metaJson.scopes_supported, ["agents"]);
+    assert.deepEqual(metaJson.scopes_supported, metaPath.includes("/agents/") ? ["agents"] : ["agents", "credential:read", "credential:write"]);
     assert.deepEqual(metaJson.bearer_methods_supported, ["header"]);
   }
 

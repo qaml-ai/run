@@ -1,12 +1,11 @@
 /**
  * Shared Response-free handler for `PUT /v2/definitions/:slug` and Hosted MCP `upsert_definition`.
  */
-import { assertTenantScope } from "./auth.ts";
 import { normalizeBrowserConfig } from "./browser.ts";
 import { useCloudflareCamelfsBackend } from "./camelfs.ts";
 import {
   actorOf,
-  attachesCredential,
+  assertCredentialConfig,
   findCredentials,
   normalizeCredentialAttachments,
   recordAudit,
@@ -17,7 +16,6 @@ import { refuseGitHubRepos } from "./lib/github-repos.ts";
 import { languageInput } from "./lib/language.ts";
 import { redactDefinition, restoreDefinitionForWrite } from "./lib/redact.ts";
 import { normalizeRunVerify } from "./lib/run-verify.ts";
-import { CREDENTIAL_SCOPES } from "./lib/scopes.ts";
 import { normalizeVmPrewarm } from "./lib/vm-prewarm.ts";
 import { normalizeWebTools } from "./lib/web-tool-policy.ts";
 import { assertRootUsersSupported, normalizeWorkspaceAccess } from "./lib/workspace-access.ts";
@@ -87,10 +85,10 @@ export async function upsertDefinitionFor(
     normalizeCredentialAttachments((await tenant.getDefinition(slug))?.config.credentials) ?? [];
   // Record ids by key, for the audit's attach events.
   const credentialIds = new Map<string, string>();
+  // A replacement with no credentials also detaches the previous list.
+  assertCredentialConfig(auth, previousDefinitionCredentials.length && config.credentials === undefined
+    ? { credentials: [] } : rawConfig);
   if (config.credentials?.length) {
-    // Attaching wields a credential: a tenant API key with a credential scope, as on an agent (a member's session key
-    // holds none; an OAuth token never manages credentials).
-    if (attachesCredential(config.credentials)) assertTenantScope(auth, CREDENTIAL_SCOPES, { disallowOAuth: true });
     // Every key must exist now (an agent made from this definition resolves them at its upsert).
     const keys = [...new Set(config.credentials.map((a) => a.credential).filter((k): k is string => k !== null))];
     const found = await findCredentials(nctx, keys);

@@ -43,7 +43,7 @@ import {
 } from "../lib/github-repos.ts";
 import { languageInput } from "../lib/language.ts";
 import { normalizeNetworkPolicy } from "../lib/network-policy.ts";
-import { restoreVerifySpec, verifyHasRedactedValue } from "../lib/redact.ts";
+import { REDACTED, restoreRedactedSecrets, restoreVerifySpec, verifyHasRedactedValue } from "../lib/redact.ts";
 import { normalizeRunVerify, type RunVerifySpec } from "../lib/run-verify.ts";
 import { effectiveVmSize } from "../lib/vm-size.ts";
 import { normalizeWebTools } from "../lib/web-tool-policy.ts";
@@ -347,12 +347,18 @@ export async function resolveAgentNativeCredentials(
     defCfg: AgentUpsertInput | null | undefined;
     policy: AgentPolicy;
     created: boolean;
-    existingState: () => Promise<Pick<AgentConfig, "definition" | "credentials" | "egressSecrets" | "network" | "sandbox" | "githubRepos"> | null>;
+    oauthCanAttach?: boolean;
+    existingState: () => Promise<Pick<AgentConfig, "mcpServers" | "definition" | "credentials" | "egressSecrets" | "network" | "sandbox" | "githubRepos"> | null>;
     baseEgressSecrets?: EgressSecretBinding[] | null;
     markCredentialStep?: () => void;
   },
 ): Promise<{ previous: EgressSecretBinding[]; next: EgressSecretBinding[] } | undefined> {
   const { input, defCfg, policy, created, existingState, baseEgressSecrets, markCredentialStep } = opts;
+  // Round-tripping a masked MCP header must not overwrite it while changing a bearer reference.
+  if (input.mcpServers && JSON.stringify(input.mcpServers).includes(REDACTED)) {
+    const current = created ? null : await existingState();
+    input.mcpServers = restoreRedactedSecrets({ mcpServers: input.mcpServers }, [{ mcpServers: current?.mcpServers }, defCfg]).mcpServers;
+  }
   const definitionCredentials = defCfg ? (normalizeCredentialAttachments(defCfg.credentials, "definition.credentials") ?? []) : undefined;
   const touchesBindings =
     input.credentials !== undefined ||
@@ -364,6 +370,8 @@ export async function resolveAgentNativeCredentials(
   if (!(input.credentials !== undefined || attachesCredential(definitionCredentials) || (touchesBindings && hadNative))) {
     return undefined;
   }
+  // Changing sandbox/network or removing a definition can also rebind or detach a credential.
+  if (opts.oauthCanAttach === false) throw new ApiError(403, "forbidden", "Changing credential bindings requires credential:write");
   markCredentialStep?.();
   // `definition: null` detaches the definition, its credentials with it.
   let definitionList = input.definition === null ? [] : definitionCredentials;

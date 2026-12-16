@@ -10,7 +10,7 @@ import { normalizeStoredToolLists } from "../lib/agent-tool-lists.ts";
 import { headerSealState, needsHeaderSealing, openConfigHeaders, sealConfigHeaders } from "../lib/tool-header-seal.ts";
 import { languageInput } from "../lib/language.ts";
 import { tenantKeyAuth, assertScope, canReceiveAgentToken, CREDENTIAL_SCOPES } from "../lib/scopes.ts";
-import { attachesCredential, type CredentialAttachment } from "../credentials/native.ts";
+import { assertCredentialConfig, referencesMcpCredential } from "../credentials/native.ts";
 import { requestsDefaultModel, type PlatformBilling } from "../starter-credit.ts";
 import { assertModelNotRetired, concreteModelId, getProviderLookupCandidates } from "../model-ids.ts";
 import { foldAgentKey, prefixRangeEnd } from "../lib/agent-key-prefix.ts";
@@ -558,10 +558,10 @@ export async function prepareAgentUpsert(t: Tenant, params: PrepareAgentParams, 
     );
   }
 
-  // The HTTP boundary verifies the admin secret before making this RPC.
-  let allowAgentToken = true;
+  // The HTTP boundary verifies admin and OAuth before this RPC. Never export a token to OAuth.
+  let allowAgentToken = params.credKind !== "oauth";
   let verifiedKey: VerifiedApiKey | null = null;
-  if (params.credKind !== "admin") {
+  if (params.credKind !== "admin" && params.credKind !== "oauth") {
     verifiedKey = verifyApiKeySync(t, profile, params.tokenHash ?? "");
     if (!verifiedKey) {
       throw new ApiError(401, "unauthorized", "Invalid API key");
@@ -572,9 +572,7 @@ export async function prepareAgentUpsert(t: Tenant, params: PrepareAgentParams, 
       assertScope(callerAuth, "agent:run");
     }
     // Attaching a native credential wields it: a credential scope too (a member's session key holds none).
-    if (attachesCredential(params.input.credentials as CredentialAttachment[] | null | undefined)) {
-      assertScope(callerAuth, CREDENTIAL_SCOPES, "Attaching credentials needs the credential:read or credential:write scope");
-    }
+    assertCredentialConfig(callerAuth, params.input);
     // A repository whose token is a stored credential (`githubRepos[].credential`) wields it the same way.
     if (params.githubCredentialRefs === true || referencesGitHubCredential(params.input.githubRepos)) {
       assertScope(callerAuth, CREDENTIAL_SCOPES, "Using a stored credential as a GitHub token needs the credential:read or credential:write scope");
@@ -604,6 +602,7 @@ export async function prepareAgentUpsert(t: Tenant, params: PrepareAgentParams, 
       }
       defCfg = JSON.parse(defRow.config_json) as AgentUpsertInput;
       normalizeStoredToolLists(defCfg);
+      if (verifiedKey && referencesMcpCredential(defCfg)) assertCredentialConfig(tenantKeyAuth(verifiedKey.auth), defCfg);
     }
 
     const existing = resolveAgentSync(t, profile, params.key);
@@ -789,6 +788,7 @@ export async function prepareAgentUpsert(t: Tenant, params: PrepareAgentParams, 
     prefetchedProvider,
     ...(verifiedKey ? { keyId: verifiedKey.auth.keyId } : {}),
     credentialScopeChecked: true,
+    mcpCredentialScopeChecked: true,
     githubCredentialScopeChecked: true,
   };
 }

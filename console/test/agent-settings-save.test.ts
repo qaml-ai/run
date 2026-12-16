@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { ApiError, type api, type BuiltinSuite } from "@/lib/api";
-import { changedEdits, draftEdits, draftIsDirty, planAgentSave, saveAgentSettings, type AgentEdits } from "@/pages/agent/settings-save";
+import { changedEdits, draftEdits, draftIsDirty, planAgentSave, saveAgentSettings, withBearer, type AgentEdits } from "@/pages/agent/settings-save";
 
 const agent = {
   id: "agt_1",
@@ -213,4 +213,30 @@ describe("own-run limits", () => {
       expect(changed).toEqual({});
     }
   });
+});
+
+it("saves only named credentials and changed MCP authentication, and detaches with an empty list", async () => {
+  const credentials = [{ credential: "audit" }];
+  const mcpServers = [{ ...agent.mcpServers[0], auth: { type: "credential" as const, credential: "audit" } }];
+  const { changed } = draftEdits(agent, { credentials, mcpServers });
+  const { call, save } = stubSave();
+  call.mockResolvedValueOnce(agent);
+  expect(await save(changed)).toEqual({ saved: ["credentials", "mcpServers"] });
+  expect(call.mock.calls[1]).toEqual([putStep.path, { method: "PUT", body: { credentials, mcpServers } }]);
+  expect(planAgentSave({ ...agent, credentials }, { credentials: [] })[0].body).toEqual({ credentials: [] });
+});
+
+it("replaces just the old Authorization header and preserves masked custom headers", () => {
+  const server = { ...agent.mcpServers[0], headers: { authorization: "***", extra: "***" } };
+  const credentials = [{ credential: "audit" }];
+  expect(planAgentSave({ ...agent, mcpServers: [server] }, { credentials })[0].body).toEqual({ credentials });
+  expect(withBearer(server, "audit")).toEqual({ ...agent.mcpServers[0], headers: { extra: "***" }, auth: { type: "credential", credential: "audit" } });
+  expect(withBearer(server, "")).toEqual(server);
+});
+
+it("does not overwrite concurrent attachment changes", async () => {
+  const { call, save } = stubSave();
+  call.mockResolvedValueOnce({ ...agent, credentials: [{ credential: "other" }] });
+  expect((await save({ credentials: [{ credential: "audit" }] })).failed?.error.message).toMatch(/connections changed/);
+  expect(call.mock.calls).toEqual([["/v2/agents/agt_1"]]);
 });

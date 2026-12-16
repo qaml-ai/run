@@ -1618,7 +1618,10 @@ export function warnImagesOmitted(t: Engine, reasons: string[]): void {
 
 export async function ensureMcpExtensionReady(t: Engine, cfg: AgentConfig): Promise<void> {
   const deferByDefault = true;
-  const mcpFp = JSON.stringify({ servers: cfg.mcpServers ?? [], deferByDefault });
+  // A warm tool closes over its agent config. Drop it when a credential is detached or rebound.
+  const servers = cfg.mcpServers ?? [];
+  const bindings = servers.some(s => s.auth?.type === "credential") ? [cfg.egressSecrets, cfg.network] : undefined;
+  const mcpFp = JSON.stringify({ servers, deferByDefault, bindings });
   if (mcpFp === t.installedMcpFingerprint) return;
   // Installed MCP tools hold the server, URL, headers and tool lists they were discovered with. When any of those
   // changed, drop them before discovering again: a server that was removed or changed is never called through its

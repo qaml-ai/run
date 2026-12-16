@@ -48,8 +48,7 @@ test("team routes, permissions, audit and immediate session changes", async t =>
   const readOnlyKey = await (await req(admin, "POST", "/v2/tokens", { name: "read-only-team", scopes: ["team:read"] })).json<{ token: string }>();
   for (const [method, path, body] of routes) assert.equal((await req(readOnlyKey.token, method, path, body)).status, 403, `readOnlyKey ${method} ${path}`);
 
-  // Mint a real OAuth token (aro_...) for founder and verify all /v2/team* & /v2/me/teams routes disallow OAuth (403).
-  const oauthToken = await (async () => {
+  const grant = async (accountId: string, scope = "agents mcp", optIn = false) => {
     const redirectUri = "http://127.0.0.1:49888/cb";
     const reg = await h.fetch("/oauth/register", {
       method: "POST",
@@ -61,17 +60,19 @@ test("team routes, permissions, audit and immediate session changes", async t =>
     const challenge = createHash("sha256").update(verifier).digest("base64url");
     const authHeaders = {
       "X-Admin-Key": ADMIN_SECRET,
-      "X-OAuth-Session": JSON.stringify({ tenantId, accountId: founder, email: "admin@example.org", name: "Ada" }),
+      "X-OAuth-Session": JSON.stringify({ tenantId, accountId }),
     };
     const q = new URLSearchParams({
       client_id, redirect_uri: redirectUri, response_type: "code",
-      code_challenge: challenge, code_challenge_method: "S256", scope: "agents mcp", resource: `${h.origin}/mcp`,
+      code_challenge: challenge, code_challenge_method: "S256", scope, resource: `${h.origin}/mcp`,
     });
     const consent = await h.fetch(`/oauth/authorize?${q}`, { headers: authHeaders });
     assert.equal(consent.status, 200);
     const html = await consent.text();
     const csrfToken = /name="csrf_token"\s+value="([^"]+)"/.exec(html)![1]!;
     const csrfCookie = /cr_oauth_csrf=([^;]+)/.exec(consent.headers.get("set-cookie") ?? "")![1]!;
+    if (html.includes('name="team_id"')) q.set("team_id", tenantId);
+    if (optIn) q.set("allow_credentials", "yes");
     const approved = await h.fetch("/oauth/authorize", {
       method: "POST",
       redirect: "manual",
@@ -89,8 +90,15 @@ test("team routes, permissions, audit and immediate session changes", async t =>
       }).toString(),
     });
     assert.equal(tok.status, 200);
-    return (await tok.json<{ access_token: string }>()).access_token;
-  })();
+    const tokens = await tok.json<{ access_token: string; refresh_token: string; scope: string }>();
+    const refresh = () => h.fetch("/oauth/token", {
+      method: "POST",
+      body: JSON.stringify({ client_id, grant_type: "refresh_token", refresh_token: tokens.refresh_token, scope: "agents mcp credential:write" }),
+    });
+    return { ...tokens, html, refresh };
+  };
+  // Mint a real OAuth token (aro_...) for founder and verify all /v2/team* & /v2/me/teams routes disallow OAuth (403).
+  const { access_token: oauthToken } = await grant(founder);
   assert.match(oauthToken, /^aro_/);
   for (const [method, path, body] of [["GET", "/v2/team"], ["GET", "/v2/me/teams"], ...routes] as const) {
     assert.equal((await req(oauthToken, method, path, body)).status, 403, `oauth ${method} ${path}`);
@@ -152,6 +160,25 @@ test("team routes, permissions, audit and immediate session changes", async t =>
   assert.deepEqual(status.signedIn, { name: "Guest", email: "primary@example.org", matches: true, verified: true });
   const accepted = await dir.acceptVerifiedInvite(tokenOf(invite), guest);
   const member = (await tenant.applyMember(accepted)).apiKey!;
+  await t.test("only an admin's explicit opt-in grants credential access and refresh cannot add it", async () => {
+    const unchecked = await grant(founder, "agents mcp credential:read credential:write");
+    assert.equal(unchecked.scope, "agents mcp");
+    assert.equal((await req(unchecked.access_token, "GET", "/v2/credentials")).status, 403);
+    const read = await grant(founder, "agents mcp credential:read", true);
+    assert.ok(read.html.includes("read credential and vault metadata"));
+    assert.ok(!read.html.includes("manage vaults"));
+    assert.equal(read.scope, "agents mcp credential:read");
+    const refreshed = await read.refresh();
+    assert.equal(refreshed.status, 200);
+    const tokens = await refreshed.json<{ access_token: string; scope: string }>();
+    assert.equal(tokens.scope, read.scope);
+    assert.equal((await req(tokens.access_token, "GET", "/v2/credentials")).status, 200);
+    assert.equal((await req(tokens.access_token, "DELETE", "/v2/credentials/missing")).status, 403);
+    const memberGrant = await grant(guest, "agents mcp credential:write", true);
+    assert.ok(!memberGrant.html.includes('name="allow_credentials"'));
+    assert.equal(memberGrant.scope, "agents mcp");
+    assert.equal((await req(memberGrant.access_token, "GET", "/v2/credentials")).status, 403);
+  });
   const second = (await (await create(["second@example.org"])).json<InviteBatch>()).invites[0];
   assert.equal((await get<Me>(member, "/v2/me")).teamCount, 2);
   const listing = await get(member);
@@ -165,6 +192,14 @@ test("team routes, permissions, audit and immediate session changes", async t =>
   assert.equal(listing.members.find((m: { accountId: string }) => m.accountId === founder)!.provider, "google");
   await t.test("a Member receives 403 on every people-management and money write", async () => {
     const memberApiKey = await (await req(member, "POST", "/v2/tokens", { name: "member-rest-key" })).json<{ token: string }>();
+    for (const path of ["/anthropic/v1/vaults", "/openai/v1/vaults"]) {
+      assert.equal((await req(admin, "GET", path)).status, 200, path);
+      for (const key of [member, memberApiKey.token]) {
+        assert.equal((await req(key, "GET", path)).status, 403, path);
+        assert.equal((await req(key, "POST", path, { display_name: "Private", name: "Private" })).status, 403, path);
+        assert.equal((await req(key, "DELETE", `${path}/missing/credentials/missing`)).status, 403, path);
+      }
+    }
     for (const [method, path, body] of [
       ...routes, ["POST", "/v2/billing/checkout", { amountUsd: 5 }], ["PATCH", "/v2/billing", { monthlyCapUsd: 7 }],
       ["PATCH", "/v2/billing/auto-top-up", { enabled: false }], ["PATCH", "/v2/billing/auto-top-up", { enabled: true }],
@@ -189,8 +224,15 @@ test("team routes, permissions, audit and immediate session changes", async t =>
   const promoted = (await (await changeRole("admin")).json<{ member: Roster["members"][number] }>()).member;
   assert.equal(promoted.role, "admin");
   assert.equal(promoted.invitedEmail, "Guest@Example.org");
+  const elevated = await grant(guest, "agents mcp credential:write", true);
+  assert.equal(elevated.scope, "agents mcp credential:write");
+  assert.equal((await req(elevated.access_token, "GET", "/v2/credentials")).status, 200);
   assert.equal((await req(member, "PATCH", "/v2/billing", { monthlyCapUsd: 17, confirm: true })).status, 200);
   assert.equal((await changeRole("member")).status, 200);
+  assert.equal((await req(elevated.access_token, "GET", "/v2/credentials")).status, 401);
+  const afterDemotion = await elevated.refresh();
+  assert.equal(afterDemotion.status, 400);
+  assert.equal((await afterDemotion.json<{ error: string }>()).error, "invalid_grant");
   assert.equal((await req(member, "PATCH", "/v2/billing", { monthlyCapUsd: 19 })).status, 403);
   const own = await (await req(member, "POST", "/v2/tokens", { name: "Created by guest" })).json<{ token: string }>();
   const keep = await (await req(admin, "POST", "/v2/tokens", { name: "Created by founder" })).json<{ token: string }>();

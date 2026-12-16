@@ -6,6 +6,7 @@ import { CopyButton } from "@/components/common";
 import { InfoTip } from "@/components/info-tip";
 import { ModelCombobox } from "@/components/model-combobox";
 import { ToolPicker } from "@/components/tool-picker";
+import { CredentialFields, McpCredential } from "@/components/credential-fields";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
@@ -20,8 +21,8 @@ import { Link } from "@/lib/router";
 import { unlistedTools } from "@/lib/tools";
 import { branchName, cn } from "@/lib/utils";
 import {
-  changedEdits, draftAfterSave, draftEdits, saveAgentSettings,
-  type AgentEdits, type SettingsDraft, type SettingsField,
+  draftAfterSave, draftEdits, saveAgentSettings, withBearer,
+  type SettingsDraft, type SettingsField,
 } from "./settings-save";
 
 const amountText = (value: number) => (Number.isInteger(value) ? String(value) : value.toFixed(2));
@@ -97,6 +98,8 @@ export function AgentSettings({ agent, draft, onDraftChange, onSaved, onClear, o
   }
 
   const extras = connectedExtras(agent);
+  const attachments = draft.credentials ?? agent.credentials ?? [];
+  const servers = draft.mcpServers ?? agent.mcpServers;
 
   return (
     <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,1fr)_20rem]">
@@ -196,8 +199,7 @@ export function AgentSettings({ agent, draft, onDraftChange, onSaved, onClear, o
                 <div className="flex items-center gap-1">
                   <p className="text-[13px]/5 font-medium">Also connected</p>
                   <InfoTip label="About tools set from code" docs="tools" docsLabel="Tools docs">
-                    These come from the agent's config in the API: custom tools, MCP servers and other built-ins. Change
-                    them from your code; saving here leaves them as they are.
+                    These come from the agent's config in the API. You can change MCP bearer credentials below.
                   </InfoTip>
                 </div>
                 <ul className="mt-2 divide-y border">
@@ -210,6 +212,21 @@ export function AgentSettings({ agent, draft, onDraftChange, onSaved, onClear, o
                 </ul>
               </div>
             )}
+          </Section>
+
+          <Section title="Credentials" description="These apply to this agent. Inherited credentials come from its definition.">
+            <div className="grid gap-3">
+              <CredentialFields value={attachments} onChange={credentials => set({ credentials })} />
+              {servers.map(server => {
+                const original = agent.mcpServers.find(s => s.name === server.name && s.url === server.url);
+                if (!original || server.auth?.type === "runtime" || "vaultOAuth" in server || "vaultWag" in server) return null;
+                const headers = Object.keys(original.headers ?? {}).map(key => key.toLowerCase());
+                if (headers.includes("host")) return null;
+                return <McpCredential key={server.name} name={server.name} attachments={attachments} value={server.auth?.credential ?? ""}
+                  replacesHeader={headers.includes("authorization")}
+                  onChange={key => set({ mcpServers: servers.map(s => s === server ? withBearer(original, key) : s) })} />;
+              })}
+            </div>
           </Section>
 
           <Section title="Run limits" description="For this agent’s own runs. Leave a field blank to inherit the account default or type unlimited to disable that limit.">
@@ -431,7 +448,7 @@ function connectedExtras(agent: AgentDetail) {
 
 /** Why a save stopped, in plain words, and what did save before it. */
 function failureText(agent: AgentDetail, saved: SettingsField[], error: Error) {
-  const names: Record<SettingsField, string> = { runLimits: "the run limits", model: "the model", spendLimitUsd: "the helper agent spend limit", instructions: "the instructions", builtins: "the tools", webProviders: "the web providers" };
+  const names: Record<SettingsField, string> = { credentials: "the credentials", mcpServers: "the MCP servers", runLimits: "the run limits", model: "the model", spendLimitUsd: "the helper agent spend limit", instructions: "the instructions", builtins: "the tools", webProviders: "the web providers" };
   const before = saved.length ? `Saved ${saved.map(field => names[field]).join(" and ")}. ` : "";
   const code = error instanceof ApiError ? error.code : undefined;
   const status = error instanceof ApiError ? error.status : undefined;

@@ -103,6 +103,38 @@ test("forwards If-None-Match to v2 only for console writes", async () => {
   assert.deepEqual(forwarded, [["PUT", "/v2/agents/x", "*"], ["GET", "/v2/agents/x", null], ["HEAD", "/v2/agents/x", null]]);
 });
 
+test("the console proxies only vaults on the vendor APIs with the session and same-origin checks", async () => {
+  const origin = "https://run.camelai.com";
+  const apiKey = "cr_live_" + crypto.randomUUID();
+  const cookie = "cr_console=" + await sealConsoleSession({ accountId: "alice", apiKey, exp: Date.now() + 60_000 }, SESSION_SECRET);
+  const forwarded: string[] = [];
+  const env = {
+    ...CAMELAI_INGRESS, ASSETS: createAssetsStub({}), CONSOLE_SESSION_SECRET: SESSION_SECRET,
+    V2: { async fetch(req: Request) {
+      assert.ok(req.headers.get("authorization") === `Bearer ${apiKey}`);
+      assert.ok(!req.headers.has("cookie") && !req.headers.has("x-api-key"));
+      forwarded.push(req.url);
+      return Response.json({ ok: true });
+    } },
+  };
+  for (const provider of ["anthropic", "openai"]) {
+    const root = `${origin}/console/${provider}/v1/vaults`;
+    const send = (path: string, method: string, headers: Record<string, string>) =>
+      worker.fetch(new Request(path, { method, headers }), env);
+    const headers = { cookie, origin, "x-agent-runtime-console": "1", "x-api-key": "ignore" };
+    assert.equal((await send(root, "GET", {})).status, 401);
+    assert.equal((await send(root, "POST", { cookie, origin })).status, 403);
+    assert.equal((await send(root, "DELETE", { ...headers, origin: "https://other.example" })).status, 403);
+    assert.equal((await send(root + "-other", "POST", headers)).status, 405);
+    assert.equal((await send(root.replace("/vaults", "/agents"), "POST", headers)).status, 405);
+    const list = await send(root + "?limit=2", "GET", { cookie });
+    assert.equal(list.status, 200);
+    assert.equal(list.headers.get("cache-control"), "no-store");
+    assert.equal((await send(root + "/one/credentials/two", "DELETE", headers)).status, 200);
+    assert.deepEqual(forwarded.splice(0), [`${origin}/${provider}/v1/vaults?limit=2`, `${origin}/${provider}/v1/vaults/one/credentials/two`]);
+  }
+});
+
 test("advertises configured auth methods without API key sign-in", async () => {
   const ASSETS = createAssetsStub({ "/index.html": { body: "<html></html>", type: "text/html" } });
   const env = {
@@ -881,6 +913,8 @@ test("rejects encoded dot-segment, encoded slash/backslash, and malformed percen
     "/console/v2/%2e/me",
     "/console/v2/%252e%252e/admin",
     "/console/v2/%ZZ",
+    "/console/anthropic/v1/vaults/%2e%2e/agents",
+    "/console/openai/v1/vaults/foo%2fbar",
   ];
   const rawPathRequest = (rawUrl: string, init?: RequestInit) => {
     const req = new Request("https://run.camelai.com/", init);

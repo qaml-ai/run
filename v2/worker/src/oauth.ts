@@ -42,6 +42,7 @@ import {
   resolveOAuthAuthorizeIssuer,
 } from "./oauth-issuer.ts";
 import { logEvent, mapWithConcurrency, readStreamBounded, StreamTooLargeError, withTimeout } from "./lib/reliable.ts";
+import { CREDENTIAL_SCOPES } from "./lib/scopes.ts";
 import { recordOAuthTokenIssued } from "./funnel-analytics.ts";
 import { configuredScanLoginTenant } from "./scan-login.ts";
 import { teamRpc, teamsEnabled, type OAuthAccess, type OAuthCutoffs } from "./teams.ts";
@@ -71,6 +72,7 @@ export const CSRF_TTL_MS = 15 * 60_000; // 15 minutes
 export const USED_AT_THROTTLE_MS = 5 * 60_000; // 5 minutes
 
 const AUTH_METHODS = ["none", "client_secret_post", "client_secret_basic"] as const;
+const OAUTH_SCOPES = ["agents", "mcp", ...CREDENTIAL_SCOPES];
 export type OAuthAuthMethod = (typeof AUTH_METHODS)[number];
 
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
@@ -480,7 +482,7 @@ export function oauthAuthorizationServerMetadata(origin: string) {
     token_endpoint: `${origin}/oauth/token`,
     registration_endpoint: `${origin}/oauth/register`,
     revocation_endpoint: `${origin}/oauth/revoke`,
-    scopes_supported: ["agents", "mcp"],
+    scopes_supported: OAUTH_SCOPES,
     response_types_supported: ["code"],
     response_modes_supported: ["query"],
     grant_types_supported: ["authorization_code", "refresh_token"],
@@ -494,13 +496,13 @@ export function oauthAuthorizationServerMetadata(origin: string) {
 export function oauthProtectedResourceDocument(
   resourceUrl: string,
   issuerOrigin: string,
-  scopes: string[] = ["agents"],
+  tenantMcp: boolean,
 ) {
   return {
     resource: resourceUrl,
     authorization_servers: [issuerOrigin],
     bearer_methods_supported: ["header"],
-    scopes_supported: scopes,
+    scopes_supported: tenantMcp ? ["agents", ...CREDENTIAL_SCOPES] : ["agents"],
     resource_name: "camelRun",
     resource_documentation: "https://camelai.com/docs/camelrun/overview",
   };
@@ -514,12 +516,15 @@ type CsrfBinding = {
   redirectUri: string;
   codeChallenge: string;
   resource: string | null;
+  scope?: string;
 };
 
 function csrfHmac(secret: string, nonce: string, expStr: string, binding: CsrfBinding): Promise<string> {
   return hmacBase64Url(
     secret,
-    `oauth-csrf:${nonce}:${expStr}:${binding.tenantId}:${binding.clientId}:${binding.redirectUri}:${binding.codeChallenge}:${binding.resource ?? ""}${binding.accountId ? ":" + binding.accountId : ""}${binding.offeredTeams ? ":" + JSON.stringify(binding.offeredTeams) : ""}`,
+    `oauth-csrf:${nonce}:${expStr}:${binding.tenantId}:${binding.clientId}:${binding.redirectUri}:${binding.codeChallenge}:${binding.resource ?? ""}${binding.accountId ? ":" + binding.accountId : ""}` +
+      (binding.offeredTeams ? ":" + JSON.stringify(binding.offeredTeams) : "") +
+      (binding.scope ? "\0" + binding.scope : ""),
   );
 }
 
@@ -547,11 +552,10 @@ export async function verifyCsrfToken(
 
 function normalizeScope(raw: string | null | undefined): string {
   if (!raw) return "agents";
-  const allowed = new Set(["agents", "mcp"]);
   const parts = raw
     .trim()
     .split(/\s+/)
-    .filter((s) => allowed.has(s));
+    .filter((s) => OAUTH_SCOPES.includes(s));
   return parts.length > 0 ? [...new Set(parts)].join(" ") : "agents";
 }
 
@@ -725,6 +729,9 @@ async function validateAuthorizationParams(
   }
 
   const scope = normalizeScope(params.get("scope"));
+  if (scope.includes("credential:") && resourceParam?.trim() && parseOAuthResourceTarget(resourceParam, env).kind !== "tenant") {
+    throw fail("invalid_scope", "Credential scopes require tenant access");
+  }
   return { client, redirectUri, state, codeChallenge, scope, resource: resourceParam?.trim() ? resourceParam : null };
 }
 
@@ -878,11 +885,19 @@ export async function checkOAuthAccess(env: Env, tenantId: string, access: OAuth
   }
 }
 
+// A legacy grant belongs to the founder. checkOAuthAccess applies its cutoff on demotion.
+async function mayGrantCredentials(env: Env, tenantId: string, accountId?: string) {
+  return !accountId || teamRpc(async () => getTenantStub(env, tenantId).oauthGrantMayUseCredentials(accountId));
+}
+
 async function grantAccess(env: Env, record: OAuthGrantRecord | OAuthCodeRecord) {
   const access = { accountId: record.accountId, issuedAt: record.createdAt };
-  if (!record.teamIds) return checkOAuthAccess(env, record.tenantId, access);
+  // Scopes are shared by every selected team. Recheck each team's role on use, refresh and workflow wake.
+  const check = async (id: string) => await checkOAuthAccess(env, id, access) &&
+    (!record.scope.includes("credential:") || await mayGrantCredentials(env, id, record.accountId));
+  if (!record.teamIds) return check(record.tenantId);
   if (!record.accountId || !teamsEnabled(env)) return false;
-  const checks = await mapWithConcurrency(record.teamIds, 6, id => checkOAuthAccess(env, id, access));
+  const checks = await mapWithConcurrency(record.teamIds, 6, check);
   return checks.every(Boolean);
 }
 
@@ -1082,7 +1097,7 @@ export function registerOAuthRoutes(app: Hono<{ Bindings: Env }>): void {
     app.options(path, preflight);
     app.get(path, (c) =>
       c.json(
-        oauthProtectedResourceDocument(`${oauthResourceOriginFor(c.req.raw, c.env)}/mcp`, oauthIssuerFor(c.req.raw, c.env), ["agents"]),
+        oauthProtectedResourceDocument(`${oauthResourceOriginFor(c.req.raw, c.env)}/mcp`, oauthIssuerFor(c.req.raw, c.env), true),
         200,
         { ...OAUTH_CORS, "Cache-Control": "public, max-age=300" },
       ),
@@ -1218,6 +1233,18 @@ export function registerOAuthRoutes(app: Hono<{ Bindings: Env }>): void {
       if (!rows.some(row => row.tenantId === session.tenantId)) return signedOut();
       if (rows.length > 1) offeredTeams = rows.map(row => row.tenantId);
     }
+    // A client can request all discovered scopes. Preserve ordinary consent even for non-admins.
+    const baseScope = authReq.scope.split(" ").filter(s => !s.startsWith("credential:")).join(" ");
+    const credentialTeams = new Set<string>();
+    if (baseScope !== authReq.scope) {
+      const candidates = offeredTeams ?? [session.tenantId];
+      const eligible = await mapWithConcurrency(candidates, 6, id => mayGrantCredentials(c.env, id, session.accountId));
+      candidates.forEach((id, i) => { if (eligible[i]) credentialTeams.add(id); });
+      if (!credentialTeams.size) {
+        if (!baseScope) return c.html(renderHtmlPage("Forbidden", "<h1>Only team admins can grant credential access</h1>"), 403, PAGE_HEADERS);
+        authReq.scope = baseScope;
+      }
+    }
     const csrfBinding: CsrfBinding = {
       offeredTeams,
       tenantId: session.tenantId,
@@ -1226,18 +1253,19 @@ export function registerOAuthRoutes(app: Hono<{ Bindings: Env }>): void {
       redirectUri: authReq.redirectUri,
       codeChallenge: authReq.codeChallenge,
       resource: authReq.resource,
+      scope: authReq.scope,
     };
-    return { authReq, session, csrfBinding, signIn, issuedAt };
+    return { authReq, session, csrfBinding, signIn, issuedAt, baseScope, credentialTeams };
   };
 
   app.get("/oauth/authorize", async (c) => {
     const url = new URL(c.req.url);
     const params = url.searchParams;
     // Client query parameters cannot supply consent form controls.
-    for (const key of ["decision", "csrf_token", "team_id", "all_teams"]) params.delete(key);
+    for (const key of ["decision", "csrf_token", "team_id", "all_teams", "allow_credentials"]) params.delete(key);
     const prepared = await prepareAuthorize(c, params);
     if (prepared instanceof Response) return prepared;
-    const { authReq, session, csrfBinding, signIn } = prepared;
+    const { authReq, session, csrfBinding, signIn, baseScope, credentialTeams } = prepared;
 
     const csrf = await mintCsrfToken(c.env, csrfBinding);
     const destination = escapeHtml(destinationOf(authReq.redirectUri));
@@ -1253,7 +1281,8 @@ export function registerOAuthRoutes(app: Hono<{ Bindings: Env }>): void {
           const active = id === session.tenantId;
           const team = active ? profile : await getTenantStub(c.env, id).getProfile();
           if (!team) return null;
-          return `<label><input type="checkbox" name="team_id" value="${escapeHtml(id)}"${active ? " checked" : ""}> <bdi>${escapeHtml(team.name)}</bdi>${active ? " (active in console)" : ""} <small class="muted">${escapeHtml(id)}</small></label>`;
+          const role = credentialTeams.size && !credentialTeams.has(id) ? " (member)" : "";
+          return `<label><input type="checkbox" name="team_id" value="${escapeHtml(id)}"${active ? " checked" : ""}> <bdi>${escapeHtml(team.name)}</bdi>${role}${active ? " (active in console)" : ""} <small class="muted">${escapeHtml(id)}</small></label>`;
         });
         if (choices.includes(null)) return c.redirect(signIn, 302);
         teamLines = `<fieldset><legend>Teams to connect</legend>
@@ -1278,7 +1307,10 @@ export function registerOAuthRoutes(app: Hono<{ Bindings: Env }>): void {
     ].join("; ");
     const permission = isOpsMcpResource(authReq.resource)
       ? "read operational data across camelRun accounts using your operator access"
-      : "manage your camelRun agents and MCP tools";
+      : baseScope ? "manage your camelRun agents and MCP tools" : "access credentials as selected below";
+    const credentialConsent = baseScope === authReq.scope ? "" :
+      `<p><label><input type="checkbox" name="allow_credentials" value="yes"> Allow this app to read credential and vault metadata${scopes.includes("credential:write")
+        ? ", manage vaults and create, rotate, attach, detach and delete credentials" : ""}. It cannot read stored secret values.${csrfBinding.offeredTeams ? " You must be an admin of every selected team." : ""}</label></p>`;
     const html = renderHtmlPage(
       "Connect",
       `<h1>Connect ${escapeHtml(authReq.client.clientName)}?</h1>
@@ -1291,6 +1323,7 @@ export function registerOAuthRoutes(app: Hono<{ Bindings: Env }>): void {
 ${hiddenInputs}
 ${teamLines}
 <input type="hidden" name="csrf_token" value="${escapeHtml(csrf.token)}">
+${credentialConsent}
 <div class="actions">
 <button type="submit" name="decision" value="allow">Approve</button>
 <button type="submit" name="decision" value="deny" class="secondary">Deny</button>
@@ -1325,6 +1358,8 @@ ${teamLines}
     const csrfToken = params.get("csrf_token");
     const selected = params.getAll("team_id");
     const all = params.get("all_teams") === "yes";
+    const allowCredentials = params.get("allow_credentials") === "yes";
+    params.delete("allow_credentials");
     params.delete("team_id");
     params.delete("all_teams");
     params.delete("decision");
@@ -1332,7 +1367,7 @@ ${teamLines}
 
     const prepared = await prepareAuthorize(c, params);
     if (prepared instanceof Response) return prepared;
-    const { authReq, session, csrfBinding, issuedAt } = prepared;
+    const { authReq, session, csrfBinding, issuedAt, baseScope, credentialTeams } = prepared;
 
     const cookies = parseCookies(c.req.header("cookie") ?? null);
     if (!(await verifyCsrfToken(c.env, csrfToken, cookies[CSRF_COOKIE_NAME], csrfBinding))) {
@@ -1344,7 +1379,8 @@ ${teamLines}
     }
 
     const issuer = oauthAuthorizeIssuerFor(c.req.raw, c.env, authReq.client.clientId);
-    if (decision !== "allow" && decision !== "approve") {
+    const scope = allowCredentials ? authReq.scope : baseScope;
+    if (!scope || (decision !== "allow" && decision !== "approve")) {
       return redirectWithOAuthParams(c, authReq, issuer, { error: "access_denied", error_description: "The user denied access" });
     }
 
@@ -1352,6 +1388,12 @@ ${teamLines}
     const teams = offered ? offered.filter(id => all || selected.includes(id)) : [session.tenantId];
     if (!teams.length || (all && !offered) || selected.some(id => !offered?.includes(id))) {
       return c.html(renderHtmlPage("Choose teams", "<h1>Choose at least one listed team</h1><p>Go back and check your selection.</p>"), 400, PAGE_HEADERS);
+    }
+    if (scope !== baseScope && teams.some(id => !credentialTeams.has(id))) {
+      return c.html(renderHtmlPage("Choose teams", "<h1>Credential access requires admin rights on every selected team</h1><p>Go back and choose teams you administer or uncheck credential access.</p>"), 403, PAGE_HEADERS);
+    }
+    if (teams.length > 1 && !baseScope) {
+      return c.html(renderHtmlPage("Choose a team", "<h1>Choose one team</h1><p>Multiple teams require the agents or mcp scope.</p>"), 400, PAGE_HEADERS);
     }
     const access = { accountId: session.accountId, issuedAt };
     const valid = await mapWithConcurrency(teams, 6, id => id === session.tenantId
@@ -1374,7 +1416,7 @@ ${teamLines}
       clientKind: authReq.client.clientKind,
       redirectUri: authReq.redirectUri,
       codeChallenge: authReq.codeChallenge,
-      scope: authReq.scope,
+      scope,
       createdAt: issuedAt,
       expiresAt: issuedAt + AUTH_CODE_MS,
     };

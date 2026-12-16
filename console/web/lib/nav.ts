@@ -53,6 +53,7 @@ export const TABS = {
   integrations: [
     { to: "integrations/channels", label: "Channels" },
     { to: "integrations/webhooks", label: "Webhooks" },
+    { to: "integrations/credentials", label: "Credentials" },
   ],
 } satisfies Record<string, { to: string; label: string }[]>;
 
@@ -63,7 +64,7 @@ export const REPO_TABS = ["files", "history"] as const;
 
 export type Page =
   | "overview" | "start" | "agents" | "agent" | "evals" | "usage" | "experiments" | "definitions" | "repos" | "repo"
-  | "channels" | "webhooks" | "account" | "api-keys" | "models" | "billing" | "team" | "not-found";
+  | "channels" | "webhooks" | "credentials" | "account" | "api-keys" | "models" | "billing" | "team" | "not-found";
 
 export interface Route {
   page: Page;
@@ -135,8 +136,8 @@ export function routeFor(path: string): Route {
       }
       return NOT_FOUND;
     case "integrations":
-      if ((id === "channels" || id === "webhooks") && tab === undefined) {
-        const label = id === "channels" ? "Channels" : "Webhooks";
+      if ((id === "channels" || id === "webhooks" || id === "credentials") && tab === undefined) {
+        const label = TABS.integrations.find(item => item.to === path)!.label;
         return { page: id, area: "console", nav: "integrations/channels", tabs: "integrations", title: `${label} · Integrations` };
       }
       return NOT_FOUND;

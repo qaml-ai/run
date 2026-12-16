@@ -5,7 +5,7 @@
  * - Handles GitHub OAuth, Google (Gmail) OIDC (PKCE + nonce + RS256 JWKS via jose), and Email/Password sign-in/sign-up
  *   backed by the singleton `__console_accounts__` TenantDO on `env.V2` (zero Postgres)
  * - Stores an AES-256-GCM encrypted HttpOnly session cookie (`cr_console`) sealed with `CONSOLE_SESSION_SECRET`
- * - Proxies `/console/v2/*` -> `/v2/*` on `env.V2` with Bearer injection and CSRF protection (`X-Agent-Runtime-Console: 1` + same-origin)
+ * - Proxies v2 and the two compatibility APIs' vault routes on `env.V2` with Bearer injection and CSRF protection (`X-Agent-Runtime-Console: 1` + same-origin)
  */
 
 import { isUpdatingCode, updatingError } from "../shared/updating.ts";
@@ -1360,28 +1360,19 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
     return attachCookie(response, loaded.cookie);
   }
 
-  // ---- 2. Authenticated v2 API proxy (/console/v2/* -> env.V2 /v2/*) ----
-  const isV2Proxy =
-    pathname === "/console/v2" ||
-    pathname.startsWith("/console/v2/") ||
-    rawPathname === "/console/v2" ||
-    rawPathname.startsWith("/console/v2/");
-  if (isV2Proxy) {
+  // ---- 2. Authenticated API proxy. Only vaults use the compatibility APIs. ----
+  const apiPrefix = ["/v2", "/anthropic/v1/vaults", "/openai/v1/vaults"].find(prefix =>
+    [rawPathname, pathname].some(path => path === `/console${prefix}` || path.startsWith(`/console${prefix}/`)));
+  if (apiPrefix) {
     const isRead = request.method === "GET" || request.method === "HEAD";
     if (!isRead && !isSameOriginMutation(request, url)) {
       return jsonError(403, "forbidden", "Cross-origin console mutation rejected");
     }
 
-    const rawTargetPath =
-      rawPathname === "/console/v2" || rawPathname.startsWith("/console/v2/")
-        ? rawPathname.slice("/console".length)
-        : pathname.slice("/console".length);
-    const targetPath =
-      pathname === "/console/v2" || pathname.startsWith("/console/v2/")
-        ? pathname.slice("/console".length)
-        : rawTargetPath;
-    const rawTargetUrl = resolveSafeProxyTarget(rawTargetPath, "/v2", search, url.origin);
-    const targetUrl = targetPath === rawTargetPath ? rawTargetUrl : resolveSafeProxyTarget(targetPath, "/v2", search, url.origin);
+    const rawTargetPath = rawPathname.slice("/console".length);
+    const targetPath = pathname.slice("/console".length);
+    const rawTargetUrl = resolveSafeProxyTarget(rawTargetPath, apiPrefix, search, url.origin);
+    const targetUrl = targetPath === rawTargetPath ? rawTargetUrl : resolveSafeProxyTarget(targetPath, apiPrefix, search, url.origin);
     if (!rawTargetUrl || !targetUrl) {
       return jsonError(400, "invalid_path", "Invalid request path");
     }

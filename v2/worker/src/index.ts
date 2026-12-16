@@ -40,6 +40,7 @@ import { AgentDO, getAgentStub } from "./agent-do.ts";
 import {
   assertTenantScope,
   authenticateRequest,
+  agentPutCredentials,
   canReceiveAgentToken,
   hasScope,
   parseRequestCredentials,
@@ -83,7 +84,7 @@ import { registerHistoryStoreRoutes } from "./history-store-routes.ts";
 import { registerMemoryStoreRoutes } from "./memory-store-routes.ts";
 import { egressSecretsUnconfirmed, isPreNativeBindingRejection, type EgressSecretBinding } from "./lib/egress-secrets.ts";
 import { assertAgentSupportsGitHubRepos, resolveGitHubRepoCredentials } from "./lib/github-repos.ts";
-import { assertCredentialsConfirmed, attachesCredential, credentialsUnconfirmed } from "./credentials/native.ts";
+import { assertCredentialsConfirmed, attachesCredential, credentialsUnconfirmed, referencesMcpCredential } from "./credentials/native.ts";
 import { registerCredentialRoutes } from "./credential-routes.ts";
 import { translateDockerfileRequest } from "./lib/sandbox-dockerfile-api.ts";
 import {
@@ -330,9 +331,9 @@ function param(c: Context, name: string): string {
   return c.req.param(name) ?? "";
 }
 
-async function readOptionalJson<T extends object = Record<string, unknown>>(c: Context): Promise<T> {
+async function readOptionalJson<T extends object = Record<string, unknown>>(c: Context, required = false): Promise<T> {
   const text = await c.req.text();
-  if (!text.trim()) return {} as T;
+  if (!required && !text.trim()) return {} as T;
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
@@ -345,7 +346,7 @@ async function readOptionalJson<T extends object = Record<string, unknown>>(c: C
   return parsed as T;
 }
 
-type TenantRouteOpts = { disallowOAuth?: boolean; allowAdmin?: boolean };
+type TenantRouteOpts = { oauthScope?: string; disallowOAuth?: boolean; allowAdmin?: boolean };
 type TenantHandler = (c: Context<{ Bindings: Env }>, auth: AuthContext) => Response | Promise<Response>;
 
 function safeWaitUntil(c: Context, p: Promise<unknown>): void {
@@ -365,7 +366,7 @@ function tenantRoute(
   const opts = typeof optsOrFn === "object" && optsOrFn !== null && typeof scopeOrFn !== "function" ? optsOrFn : undefined;
   return async (c: Context<{ Bindings: Env }>) => {
     const auth = await authenticateRequest(c.env, c.req.raw, opts?.allowAdmin ? { allowAdmin: true } : undefined);
-    assertTenantScope(auth, scope, opts?.disallowOAuth ? { disallowOAuth: true } : undefined);
+    assertTenantScope(auth, auth.kind === "oauth" && opts?.oauthScope ? opts.oauthScope : scope, opts?.disallowOAuth ? { disallowOAuth: true } : undefined);
     if (opts?.allowAdmin && !auth.tenantId.trim()) {
       throw new ApiError(400, "invalid_request", "X-Tenant-Id is required");
     }
@@ -647,7 +648,7 @@ for (const base of ["/v2/providers", "/v2/key-scopes/:scope/providers"]) {
 const createOnlyRequested = (request: Request): boolean => parseIfNoneMatch(request.headers.get("If-None-Match"));
 
 // ---- Native proxied credentials (`/v2/credentials`, credentials/native.ts) ----
-registerCredentialRoutes(app, (scope, opts, fn) => tenantRoute(scope, opts, fn), createOnlyRequested);
+registerCredentialRoutes(app, tenantRoute, createOnlyRequested);
 
 app.delete("/v2/key-scopes/:scope", tenantRoute(async (c, auth) =>
   c.json(await deleteKeyScope(c.env, auth, param(c, "scope"))),
@@ -820,10 +821,19 @@ app.post("/v2/billing/credits", async (c) => {
   return c.json(out);
 });
 
-app.put("/v2/definitions/:slug", tenantRoute("*", { allowAdmin: true }, async (c, auth) => {
+// OAuth REST writes accept the same public bindings as hosted MCP. Only a facade can set private vault refs.
+function assertPublicAgentConfig(input: AgentUpsertInput): void {
+  if ("egressSecrets" in input || (Array.isArray(input.mcpServers) && input.mcpServers.some(s => s?.vaultOAuth || s?.vaultWag))) {
+    throw new ApiError(400, "invalid_request", "Use credentials and mcpServers[].auth for credential bindings");
+  }
+}
+
+app.put("/v2/definitions/:slug", tenantRoute("*", { allowAdmin: true, oauthScope: "agents" }, async (c, auth) => {
+  if (auth.kind === "oauth") assertTenantScope(auth, "credential:write");
   const createOnly = createOnlyRequested(c.req.raw);
   const slug = c.req.param("slug")!;
-  const config = (await c.req.json()) as AgentUpsertInput;
+  const config = await readOptionalJson<AgentUpsertInput>(c, true);
+  if (auth.kind === "oauth") assertPublicAgentConfig(config);
   return c.json(await upsertDefinitionFor(c.env, auth, slug, config, {
     createOnly,
     secretsFrom: c.req.query("secretsFrom"),
@@ -1159,7 +1169,7 @@ async function getAgentTarget(
 }
 
 app.put("/v2/agents/:key", async (c) => {
-  const creds = await parseRequestCredentials(c.env, c.req.raw, { allowAdmin: true });
+  const creds = await agentPutCredentials(c.env, c.req.raw);
   if (!creds.tenantId.trim()) throw new ApiError(400, "invalid_request", "X-Tenant-Id is required");
   const key = c.req.param("key").trim();
   if (!key) {
@@ -1167,6 +1177,7 @@ app.put("/v2/agents/:key", async (c) => {
   }
   const createOnly = createOnlyRequested(c.req.raw);
   const input = await readOptionalJson<AgentUpsertInput>(c);
+  if (creds.kind === "oauth") assertPublicAgentConfig(input);
   const out = await upsertKeyedAgent(c.env, c.executionCtx, creds, key, input, createOnly ? { createOnly: true } : undefined);
   return c.json(out.body, out.status);
 });
@@ -1197,7 +1208,7 @@ export interface UpsertKeyedAgentOptions {
 export async function upsertKeyedAgent(
   env: Env,
   _executionCtx: Pick<ExecutionContext, "waitUntil">,
-  creds: Awaited<ReturnType<typeof parseRequestCredentials>>,
+  creds: Awaited<ReturnType<typeof agentPutCredentials>>,
   key: string,
   input: AgentUpsertInput,
   opts: UpsertKeyedAgentOptions = {},
@@ -1206,7 +1217,7 @@ export async function upsertKeyedAgent(
     return await rejectRepoToken(env, creds, "Repository-scoped tokens cannot access agent endpoints");
   }
   if (input.credentials !== undefined) {
-    // Native proxied credentials: tenant API keys (and operators) only, never an agent-scoped token.
+    // Agent-scoped tokens cannot attach credentials.
     if (creds.kind === "agent") throw new ApiError(403, "forbidden", "Agent-scoped tokens cannot attach credentials");
   }
   let {
@@ -1231,7 +1242,7 @@ export async function upsertKeyedAgent(
   const params = {
     ...(opts.compatPut && { origin: "compat" as const }),
     credKind: creds.kind,
-    tokenHash: creds.kind === "admin" ? undefined : creds.tokenHash,
+    tokenHash: creds.kind === "admin" || creds.kind === "oauth" ? undefined : creds.tokenHash,
     agentIdFromToken: creds.kind === "agent" ? creds.agentId : undefined,
     key,
     // GitHub tokens never cross into the TenantDO's preparation (it does not use them).
@@ -1286,7 +1297,7 @@ export async function upsertKeyedAgent(
     }
   };
 
-  const agentToken = prep.canReceiveAgentToken
+  const agentToken = creds.kind !== "oauth" && prep.canReceiveAgentToken
     ? prep.created
       ? minted.token
       : prep.sealedToken
@@ -1317,7 +1328,11 @@ export async function upsertKeyedAgent(
     if (normalizedGitHubRepos !== undefined) await assertAgentSupportsGitHubRepos(agentStub, githubCredentialRefs, githubReadOnlyRepos);
     // An attachment needs a credential scope, which the TenantDO checks before it writes anything: one on code from
     // before that check does not confirm it, and the attachment is refused (503, retry) rather than unchecked.
-    if (creds.kind === "tenant" && ((attachesCredential(input.credentials) && prep.credentialScopeChecked !== true) || (githubCredentialRefs && prep.githubCredentialScopeChecked !== true))) {
+    if (creds.kind === "tenant" && (
+      (attachesCredential(input.credentials) && prep.credentialScopeChecked !== true) ||
+      ((referencesMcpCredential(input) || (defCfg && referencesMcpCredential(defCfg))) && !prep.mcpCredentialScopeChecked) ||
+      (githubCredentialRefs && prep.githubCredentialScopeChecked !== true)
+    )) {
       credentialStep = true;
       throw credentialsUnconfirmed("The account's object");
     }
@@ -1441,7 +1456,7 @@ export async function upsertKeyedAgent(
     throw err;
   }
   if (nativeCredentials) {
-    const actor = prep.keyId ? `key:${prep.keyId}` : creds.kind;
+    const actor = creds.kind === "oauth" ? `oauth:${creds.grantId}` : prep.keyId ? `key:${prep.keyId}` : creds.kind;
     await recordAgentCredentialAudit(
       { env, tenantId: prep.tenantId, tenant: tenantStub },
       actor,

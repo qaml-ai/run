@@ -21,6 +21,7 @@ import { RelativeTime } from "@/components/relative-time";
 import { RowMenu } from "@/components/row-menu";
 import { useSheetGuard } from "@/components/sheet-guard";
 import { ToolPicker } from "@/components/tool-picker";
+import { CredentialFields, McpCredential } from "@/components/credential-fields";
 import { agentNameText } from "@/components/agent-name";
 import { UsedByCell, type UsedByAgent } from "@/components/used-by";
 import { useAgentIndex } from "@/lib/agent-index";
@@ -61,6 +62,7 @@ interface ServerRow {
   name: string;
   url: string;
   headers: HeaderRow[];
+  credential?: string;
   /** Comma-separated tool names; empty allows every tool. */
   allowTools: string;
   /** The saved server this row came from: fields the row doesn't show (auth, audience, …) are kept from it. */
@@ -89,13 +91,15 @@ function serverRows(servers: McpServerSpec[] | undefined): ServerRow[] {
 function rowsToServers(rows: ServerRow[], fresh?: McpServerSpec[]): McpServerSpec[] {
   return rows.map(row => {
     const base = row.original ? fresh?.find(server => server.name === row.original!.name) ?? row.original : undefined;
-    const { headers: _headers, allowTools: _allowTools, ...kept } = base ?? ({} as Partial<McpServerSpec>);
+    const { headers: _headers, allowTools: _allowTools, auth, ...kept } = base ?? ({} as Partial<McpServerSpec>);
     const headers = Object.fromEntries(row.headers.filter(h => h.name.trim()).map(h => [h.name.trim(), keepsSaved(h) ? REDACTED : h.value]));
     const allowTools = row.allowTools.split(/[\s,]+/).filter(Boolean);
     return {
       ...kept,
       name: row.name.trim(),
       url: row.url.trim(),
+      ...(row.credential ? { auth: { type: "credential" as const, credential: row.credential } }
+        : row.credential === undefined && auth ? { auth } : {}),
       ...(Object.keys(headers).length ? { headers } : {}),
       ...(allowTools.length ? { allowTools } : {}),
     };
@@ -219,6 +223,7 @@ export function DefinitionSheet({
   const [keySet, setKeySet] = useState(cfg.keyScope ?? "");
   const [servers, setServers] = useState<ServerRow[]>(() => serverRows(cfg.mcpServers));
   const [serversTouched, setServersTouched] = useState(false);
+  const [credentials, setCredentials] = useState<DefinitionConfig["credentials"]>();
   const [advanced, setAdvanced] = useState(false);
   const advancedRef = useRef<HTMLDivElement>(null);
   const [checked, setChecked] = useState(false);
@@ -241,7 +246,7 @@ export function DefinitionSheet({
   const invalid = spendInvalid || serversInvalid;
 
   // Anything typed or picked is an edit: every way out but Save asks before dropping it.
-  const edited = !!fromAgent || serversTouched || model !== (cfg.model ?? "") || instructions.trim() !== (cfg.instructions ?? "").trim()
+  const edited = !!fromAgent || serversTouched || credentials !== undefined || model !== (cfg.model ?? "") || instructions.trim() !== (cfg.instructions ?? "").trim()
     || !sameItems(builtins, startTools) || !sameAmount(spend, startSpend) || keySet.trim() !== (cfg.keyScope ?? "");
   const dirty = name !== startSlug || edited;
   const guard = useSheetGuard(
@@ -290,6 +295,7 @@ export function DefinitionSheet({
     setKeySet(config.keyScope ?? "");
     setServers(serverRows(config.mcpServers));
     setServersTouched(false);
+    setCredentials(undefined);
   }
 
   function editServers(next: (rows: ServerRow[]) => ServerRow[]) {
@@ -312,6 +318,7 @@ export function DefinitionSheet({
         ...(keySet.trim() ? { keyScope: keySet.trim() } : {}),
         ...(instructions.trim() ? { instructions: instructions.trim() } : {}),
         builtins,
+        ...(credentials !== undefined ? { credentials } : {}),
         ...(mcpServers?.length ? { mcpServers } : {}),
         ...(spend.trim() ? { spendLimitUsd: Number(spend) } : {}),
       } as Record<string, unknown>;
@@ -493,7 +500,8 @@ export function DefinitionSheet({
                   <p className="text-muted-foreground text-xs/4">Leave it empty to use your account's model keys.</p>
                 </div>
               </div>
-              <McpServersField rows={servers} checked={checked || serversTouched} onChange={editServers} />
+              <CredentialFields value={credentials ?? cfg.credentials ?? []} onChange={setCredentials} />
+              <McpServersField rows={servers} attachments={credentials ?? cfg.credentials ?? []} checked={checked || serversTouched} onChange={editServers} />
             </Advanced>
           </SheetBody>
           <SheetFooter>
@@ -508,8 +516,9 @@ export function DefinitionSheet({
   );
 }
 
-function McpServersField({ rows, checked, onChange }: {
+function McpServersField({ rows, attachments, checked, onChange }: {
   rows: ServerRow[];
+  attachments: NonNullable<DefinitionConfig["credentials"]>;
   checked: boolean;
   onChange: (next: (rows: ServerRow[]) => ServerRow[]) => void;
 }) {
@@ -584,6 +593,10 @@ function McpServersField({ rows, checked, onChange }: {
                   The part shown as *** is saved and hidden. Leave the URL as it is to keep it.
                 </p>
               )
+            )}
+            {row.original?.auth?.type !== "runtime" && !row.headers.some(h => /^(authorization|host)$/i.test(h.name.trim())) && (
+              <McpCredential name={row.name || "MCP"} attachments={attachments}
+                value={row.credential ?? row.original?.auth?.credential ?? ""} onChange={credential => update(row.id, { credential })} />
             )}
             <div className="grid gap-1.5">
               <span className="text-xs/5 font-medium">Headers</span>

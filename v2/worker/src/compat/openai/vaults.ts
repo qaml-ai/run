@@ -1,3 +1,4 @@
+import { assertScope, CREDENTIAL_SCOPES } from "../../lib/scopes.ts";
 /**
  * OpenAI Agents API vaults (`/openai/v1/vaults`, `…/credentials`) in the shapes of `openai` 7.66.0
  * (`resources/beta/agents/vaults/`), on `compat/vaults.ts` and `compat/vault-routes.ts`, plus session `vault_ids`.
@@ -113,8 +114,8 @@ export function registerVaultRoutes(
     ...OAI_VAULT_OPS_CONFIG,
     app,
     basePath: "/vaults",
-    readRoute: (fn) => h((ctx, c) => fn(c, ctx)),
-    writeRoute: (fn) => h((ctx, c) => fn(c, ctx)),
+    readRoute: (fn) => h((ctx, c) => { assertScope(ctx.auth, CREDENTIAL_SCOPES); return fn(c, ctx); }),
+    writeRoute: (fn) => h((ctx, c) => { assertScope(ctx.auth, "credential:write"); return fn(c, ctx); }),
     readBody,
     respond: (_c, data) => Response.json(data),
     parseListQuery: (c) => {

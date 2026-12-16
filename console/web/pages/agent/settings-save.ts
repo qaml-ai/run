@@ -11,8 +11,8 @@ import { api as defaultApi, ApiError, type AgentDetail, type BuiltinSuite } from
  *   `instructions` / `builtins` is safe. It must go to the agent's key, never its id: the path segment is written back
  *   as the agent's key. It has no "is it busy?" check, and a PUT for an unknown key creates a new agent, so the agent
  *   is read first to make sure it still exists.
- * - It never carries `tools` or `mcpServers`: reads redact their headers ("***"), so sending them back would
- *   overwrite real secrets. Nor `model`: a PUT skips the engine's model switch, so the model goes through
+ * - MCP servers are sent only for a bearer credential change. The API keeps masked headers by server, origin and
+ *   header name. A PUT never carries `tools` or `model`: a PUT skips the engine's model switch, so the model goes through
  *   `PATCH /v2/agents/:id/model`, which also refuses while a run is active and checks `expectedModel`.
  * - The spend limit goes through `PATCH /v2/agents/:id/spend-limit` (idle only, checks the expected value).
  *
@@ -20,10 +20,20 @@ import { api as defaultApi, ApiError, type AgentDetail, type BuiltinSuite } from
  * save; whatever saved before it stays saved and is reported.
  */
 
-export type SettingsField = "model" | "spendLimitUsd" | "instructions" | "builtins" | "webProviders" | "runLimits";
+export type SettingsField = "model" | "spendLimitUsd" | "instructions" | "builtins" | "webProviders" | "runLimits" | "credentials" | "mcpServers";
+
+type Connections = Partial<Pick<AgentDetail, "credentials" | "mcpServers">>;
+
+/** A bearer credential replaces any inline Authorization header. Keep the other headers, including hidden values. */
+export function withBearer(server: AgentDetail["mcpServers"][number], credential: string): AgentDetail["mcpServers"][number] {
+  const { auth, headers, ...rest } = server;
+  if (!credential) return auth ? { ...rest, ...(headers && { headers }) } : server;
+  const others = Object.entries(headers ?? {}).filter(([name]) => name.toLowerCase() !== "authorization");
+  return { ...rest, ...(others.length && { headers: Object.fromEntries(others) }), auth: { type: "credential", credential } };
+}
 
 /** The fields a person changed, already parsed. Leave a field out when it's unchanged. */
-export interface AgentEdits {
+export interface AgentEdits extends Connections {
   model?: string;
   spendLimitUsd?: number;
   runLimits?: AgentDetail["runLimits"];
@@ -33,7 +43,7 @@ export interface AgentEdits {
 }
 
 /** What the form holds that differs from the agent, as typed. The agent page keeps it, so it survives a tab switch. */
-export interface SettingsDraft {
+export interface SettingsDraft extends Connections {
   instructions?: string;
   model?: string;
   builtins?: BuiltinSuite[];
@@ -43,6 +53,8 @@ export interface SettingsDraft {
 }
 
 const DRAFT_KEY: Record<SettingsField, keyof SettingsDraft> = {
+  credentials: "credentials",
+  mcpServers: "mcpServers",
   instructions: "instructions",
   model: "model",
   builtins: "builtins",
@@ -77,6 +89,8 @@ export function draftEdits(agent: AgentForSave, draft: SettingsDraft) {
   const spend = draft.spendLimit === undefined ? undefined : parseAmount(draft.spendLimit);
   const limits = parseLimits(agent.runLimits, draft.runLimits ?? {});
   const edits: AgentEdits = {
+    credentials: draft.credentials,
+    mcpServers: draft.mcpServers,
     runLimits: limits.changed,
     instructions: draft.instructions,
     model: draft.model,
@@ -110,7 +124,7 @@ export interface SaveResult {
   failed?: { fields: SettingsField[]; error: Error };
 }
 
-type AgentForSave = Pick<AgentDetail, "id" | "key" | "model" | "spendLimitUsd" | "instructions" | "builtins" | "webProviders" | "runLimits">;
+type AgentForSave = Connections & Pick<AgentDetail, "id" | "key" | "model" | "spendLimitUsd" | "instructions" | "builtins" | "webProviders" | "runLimits">;
 
 /** Same tools, whatever the order or repeats. */
 const sameTools = (a: readonly string[], b: readonly string[]) => {
@@ -122,6 +136,8 @@ const sameTools = (a: readonly string[], b: readonly string[]) => {
 /** Only the edits that differ from what the agent has now. */
 export function changedEdits(agent: AgentForSave, edits: AgentEdits): AgentEdits {
   const out: AgentEdits = {};
+  if (edits.credentials !== undefined && JSON.stringify(edits.credentials) !== JSON.stringify(agent.credentials ?? [])) out.credentials = edits.credentials;
+  if (edits.mcpServers && JSON.stringify(edits.mcpServers) !== JSON.stringify(agent.mcpServers)) out.mcpServers = edits.mcpServers;
   const model = edits.model?.trim();
   if (model && model !== agent.model) out.model = model;
   if (edits.spendLimitUsd !== undefined && edits.spendLimitUsd !== agent.spendLimitUsd) out.spendLimitUsd = edits.spendLimitUsd;
@@ -150,6 +166,12 @@ export function planAgentSave(agent: AgentForSave, edits: AgentEdits): SaveStep[
   }
   const put: Record<string, unknown> = {};
   const putFields: SettingsField[] = [];
+  for (const name of ["credentials", "mcpServers"] as const) {
+    if (changed[name] !== undefined) {
+      put[name] = changed[name];
+      putFields.push(name);
+    }
+  }
   if (changed.runLimits !== undefined) {
     put.runLimits = changed.runLimits;
     putFields.push("runLimits");
@@ -178,8 +200,13 @@ export async function saveAgentSettings(agent: AgentForSave, edits: AgentEdits, 
     try {
       if (step.method === "PUT") {
         // A PUT to a name nobody has creates an agent; make sure this one is still there under the same name.
-        const current = await call<{ id: string; key: string }>(`/v2/agents/${encodeURIComponent(agent.id)}`);
+        const current = await call<AgentDetail>(`/v2/agents/${encodeURIComponent(agent.id)}`);
         if (current.key !== agent.key) throw new ApiError(409, "This agent's name changed. Reload the page and try again.", "key_changed");
+        for (const name of ["credentials", "mcpServers"] as const) {
+          if (step.fields.includes(name) && JSON.stringify(current[name]) !== JSON.stringify(agent[name])) {
+            throw new ApiError(409, "This agent’s connections changed. Reload the page and try again.");
+          }
+        }
       }
       await call(step.path, { method: step.method, body: step.body });
       saved.push(...step.fields);

@@ -304,6 +304,126 @@ test("Hosted MCP agent/definition/whoami parity, OAuth boundaries, and bounded p
   const aliasHost = await mcpCall(h.origin, apiKey, "upsert_agent", { key: "mem-alias-host", instructions: "host" });
   assert.equal(aliasHost.isError, false, aliasHost.text);
 
+  await t.test("opt-in OAuth credential tools and REST return only metadata, including for rotations and failures", async () => {
+    const token = (scope: string) => seedAndExchangeOAuthToken(h.mf, h.origin, { tenantId, accountId: founder, scope: "agents mcp " + scope });
+    const reader = await token("credential:read");
+    const writer = await token("credential:write");
+    const key = "oauth-key";
+    const path = "/v2/credentials/" + key;
+    const values = [crypto.randomUUID(), crypto.randomUUID()];
+    const safe = (reply: unknown) => {
+      const text = JSON.stringify(reply);
+      assert.ok(!values.some(v => text.includes(v)), "secret in a response");
+      assert.ok(!text.includes('"sealed"') && !text.includes("camelrun_ph_"));
+    };
+    const call = async (bearer: string, name: string, args: Record<string, unknown>, fails = false) => {
+      const res = await mcpCall(h.origin, bearer, name, args);
+      safe(res);
+      assert.equal(res.isError, fails, name + " " + (args.action ?? "") + " returned unexpected status");
+      return res.json;
+    };
+    for (const bearer of [oauthAdmin, oauthMember, reader, writer]) {
+      const list = await mcpRpc(h.origin, bearer, "tools/list", {});
+      const tools = list.msg.result.tools as { name: string; _meta?: Record<string, unknown> }[];
+      assert.ok(!tools.some(t => t.name.startsWith("admin_") || t.name === "account_read"));
+      assert.equal(tools.some(t => t.name === "credentials_read"), bearer === reader || bearer === writer);
+      assert.equal(tools.some(t => t.name === "credentials_write"), bearer === writer);
+      for (const tool of tools.filter(t => t.name.startsWith("credentials_"))) {
+        assert.equal(tool._meta?.["camelrun/sensitive"], true);
+        assert.ok(!JSON.stringify(tool).includes("notify_secret"));
+      }
+    }
+    const read = (action: string, params = {}) => call(reader, "credentials_read", { action, ...params });
+    const write = (action: string, params = {}, fails = false) => call(writer, "credentials_write", { action, confirm: true, ...params }, fails);
+    const create = { key, value: values[0], envName: "OAUTH_KEY", allowedHosts: ["api.example.com"] };
+    for (const bearer of [oauthAdmin, reader, memberKey, noCredKey]) {
+      await call(bearer, "credentials_write", { action: "put_credential", confirm: true, ...create }, true);
+      assert.equal((await api("PUT", path, { value: values[0] }, bearer)).status, 403);
+    }
+    await call(writer, "credentials_read", { action: "read_notify_secret", confirm: true }, true);
+    await write("rotate_notify_secret", {}, true);
+    await call(writer, "credentials_write", { action: "put_credential", ...create }, true);
+    await write("put_credential", { ...create, value: values[0] + "\n" }, true);
+    const created = await write("put_credential", { ...create, createOnly: true });
+    assert.equal(created.key, key);
+    const rotated = await write("put_credential", { key, value: values[1] });
+    assert.ok(rotated.rotatedAt > created.rotatedAt);
+    assert.equal(rotated.id, created.id);
+    await write("put_credential", { key, allowedHosts: ["different.example.com"] }, true);
+    assert.equal((await api("PUT", path, { inject: ["body"] }, writer)).status, 400);
+    assert.equal((await read("get_credential", { key })).id, created.id);
+    assert.ok((await read("list_credentials")).credentials.some((c: { key: string }) => c.key === key));
+    const rest = await api("PUT", path, { value: values[0] }, writer);
+    safe(rest);
+    assert.equal(rest.status, 200);
+    for (const suffix of ["", "/" + key, "/" + key + "/audit"]) {
+      const res = await api("GET", "/v2/credentials" + suffix, undefined, reader);
+      safe(res);
+      assert.equal(res.status, 200);
+    }
+    const slug = "oauth-binding";
+    const agent = "oauth-bound";
+    const servers = [{ name: "audit", url: "https://api.example.com/mcp", auth: { type: "credential", credential: key } }];
+    const config = { credentials: [key], mcpServers: servers };
+    await call(writer, "upsert_definition", { slug, ...config });
+    await call(reader, "upsert_definition", { slug, credentials: [] }, true);
+    await call(reader, "upsert_definition", { slug, instructions: "remove" }, true);
+    await call(reader, "upsert_agent", { key: agent, definition: slug }, true);
+    await call(writer, "upsert_agent", { key: agent, definition: slug });
+    await call(reader, "configure_agent", { agent, mcpServers: servers }, true);
+    await call(writer, "configure_agent", { agent, ...config });
+    const attached = await call(writer, "get_agent", { agent });
+    assert.deepEqual(attached.credentials, [{ credential: key }]);
+    assert.deepEqual(attached.mcpServers, servers);
+    await call(writer, "upsert_definition", { slug, credentials: [] });
+    await call(writer, "configure_agent", { agent, credentials: [], mcpServers: [] });
+    assert.equal((await call(writer, "get_agent", { agent })).credentials?.length ?? 0, 0);
+    assert.equal((await api("PUT", "/v2/definitions/" + slug, undefined, writer)).status, 400);
+    for (const resource of ["/v2/definitions/" + slug, "/v2/agents/" + agent]) {
+      for (const internal of [{ egressSecrets: [] }, { mcpServers: [{ ...servers[0], auth: undefined, vaultOAuth: {} }] }]) {
+        assert.equal((await api("PUT", resource, internal, writer)).status, 400);
+      }
+      assert.equal((await api("PUT", resource, config, reader)).status, 403);
+      for (const body of [config, { credentials: [], mcpServers: [] }]) {
+        const result = await api("PUT", resource, body, writer);
+        safe(result);
+        assert.equal(result.status, 200);
+        assert.ok(!result.json.agentToken);
+      }
+    }
+    const events = (await read("list_credential_audit", { key })).events;
+    for (const action of ["attach", "detach", "rotate"]) {
+      assert.ok(events.some((e: any) => e.action === action && e.actor.startsWith("oauth:")));
+    }
+    await write("delete_credential", { key });
+    assert.equal((await api("GET", path, undefined, reader)).status, 404);
+    assert.equal((await api("PUT", path, { value: values[0], envName: create.envName, allowedHosts: create.allowedHosts }, writer)).status, 201);
+    assert.equal((await api("DELETE", path, undefined, writer)).status, 200);
+
+    for (const vendor of ["cma", "openai"]) {
+      const vault = vendor + "_vault";
+      const cred = vault + "_credential";
+      const vaultId = (await write("create_" + vault, { name: "OAuth" })).id;
+      const ids = { vaultId };
+      assert.equal((await read("get_" + vault, ids)).id, vaultId);
+      assert.equal((await read("list_" + vault + "s")).data[0].id, vaultId);
+      await write("update_" + vault, { ...ids, name: "Updated" });
+      const auth = { type: "static_bearer", mcp_server_url: "https://api.example.com/mcp", token: values[0] };
+      const credentialId = (await write("create_" + cred, { ...ids, auth, name: "token" })).id;
+      const target = { ...ids, credentialId };
+      await write("update_" + cred, { ...target, auth: { type: auth.type, token: values[1] } });
+      assert.equal((await read("get_" + cred, target)).auth.type, auth.type);
+      assert.equal((await read("list_" + cred + "s", ids)).data[0].id, credentialId);
+      if (vendor === "cma") {
+        await write("validate_" + cred, target, true);
+        await write("archive_" + cred, target);
+      }
+      await write("delete_" + cred, target);
+      if (vendor === "cma") await write("archive_" + vault, ids);
+      await write("delete_" + vault, ids);
+    }
+  });
+
   await t.test("tools/list does not grow modified tools beyond baseline and configure_agent enforces githubRepos schema", async () => {
     const listed = await mcpRpc(h.origin, apiKey, "tools/list", {});
     assert.equal(listed.status, 200);

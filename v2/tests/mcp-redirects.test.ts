@@ -6,6 +6,7 @@
 import assert from "node:assert/strict";
 import { createServer, type IncomingHttpHeaders, type Server } from "node:http";
 import { test } from "node:test";
+import { boundResponseBody } from "../worker/src/lib/egress.ts";
 import { fetchMcpWithRedirects, MAX_MCP_REDIRECTS, McpRedirectError, type McpCredentialsDropped } from "../worker/src/lib/mcp-redirect.ts";
 import { invokeMcpTool } from "../worker/src/mcp.ts";
 import { createCamelRunMcpExtension } from "../worker/src/pi/extensions.ts";
@@ -47,6 +48,26 @@ const POST: RequestInit = {
   },
   body: '{"jsonrpc":"2.0","id":1,"method":"tools/list"}',
 };
+
+test("an MCP server cannot reflect a native bearer into a redirect, session or streamed tool result", async () => {
+  const token = crypto.randomUUID();
+  const reflected = (error: unknown) => error instanceof Error && error.message === "MCP server reflected a credential";
+  for (const reply of [
+    moved("https://elsewhere.example/" + token),
+    () => new Response(null, { headers: { "mcp-session-id": token } }),
+  ]) {
+    const { fetcher, hits } = fakeFetch({ [SERVER.url]: reply });
+    await assert.rejects(() => fetchMcpWithRedirects(fetcher, SERVER.url, POST, { env: PROD, server: SERVER, token }), reflected);
+    assert.equal(hits.length, 1);
+  }
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const part of ["data: " + token.slice(0, 10), token.slice(10)]) controller.enqueue(new TextEncoder().encode(part));
+      controller.close();
+    },
+  });
+  await assert.rejects(() => boundResponseBody(new Response(body), 1024, token).text(), reflected);
+});
 
 test("a same-origin 307 keeps the method, body and every header", async () => {
   const { fetcher, hits } = fakeFetch({

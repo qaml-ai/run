@@ -417,6 +417,7 @@ Track spend and manage durable agents, definitions, skills, schedules, and Camel
 - Use start_agent to create an agent and send its first message in one call, upsert_agent to create or update an agent, configure_agent to patch specific settings, fork_agent to branch an agent's history/repo, and send_message to run a prompt. No call here waits on a run longer than 45 s: a run still going returns status "running" with a taskId and cursor; keep polling task_status({ taskId, cursor }) until it settles (or pass wait: false and poll from the start).
 - Omit model in upsert_agent or upsert_definition to use the account default (whoami shows defaultModel and any starterCreditUsd/starterCreditModel; the $1 starter credit only covers azure/gpt-6-luna on platform keys, other models need added balance or BYOK; with the account's own provider key for any provider, starter credit covers agent time and VM for any model).
 - If a run pauses with status "input_required", inspect pending items with list_inputs and call answer_input with the inputId to resume the turn.
+- Attach stored credential names with credentials: ["key"]. For remote MCP bearer auth set mcpServers[].auth to {type: "credential", credential: "key"}. Never paste a secret into chat.
 - Use list_schedules, add_schedule, and delete_schedule to manage cron, interval, or one-shot wake-ups.
 - Use list_repos (paginated), list_files, read_file, write_file, and grep_files to inspect and edit versioned CamelFS repositories, and read_docs for concise API/MCP reference.`;
 
@@ -471,7 +472,7 @@ export function mcpProtectedResourceMetadata(request: Request, env: Env, resourc
   if (request.method === "OPTIONS") return mcpPreflight();
   const resourceOrigin = oauthResourceOriginFor(request, env);
   return mcpJsonResponse(
-    oauthProtectedResourceDocument(`${resourceOrigin}${resourcePath}`, oauthIssuerFor(request, env), ["agents"]),
+    oauthProtectedResourceDocument(`${resourceOrigin}${resourcePath}`, oauthIssuerFor(request, env), resourcePath === "/v2/mcp"),
     200,
     { "Cache-Control": "public, max-age=300" },
   );
@@ -1448,7 +1449,7 @@ export function createTenantMcpServer(
       },
       (async (args: z.infer<z.ZodObject<S>>, extra: McpExtra) => {
         try {
-          // OAuth grants only issue "agents" or "mcp" (consent: manage agents and MCP tools);
+          // Credential tools also enforce their explicit scope per action.
           // non-billing Hosted MCP tools accept those scopes for OAuth sessions while tenant
           // API keys retain strict per-tool scope checks and disallowOAuth blocks get_billing.
           assertTenantScope(auth, auth.kind === "oauth" ? ["agents", "mcp"] : options.scope, options.disallowOAuth ? { disallowOAuth: true } : undefined);
@@ -1530,7 +1531,7 @@ export function createTenantMcpServer(
     }, readAnn, ({ detail, limit, cursor }) => readBillingView(env, tenantId, { detail: detail === true, limit, cursor }),
     { scope: "billing:read", disallowOAuth: true, skipCap: true });
 
-  if (auth.kind !== "oauth") registerAdminTools({ env, ctx, auth, tenantStub, publicOrigin, rawBearer: session.rawBearer ?? null, dispatch, register: register as never });
+  registerAdminTools({ env, ctx, auth, tenantStub, publicOrigin, rawBearer: session.rawBearer ?? null, dispatch, register: register as never });
 
   register("list_models", "List models",
     `List LLM models available to this account, ${MODELS_PAGE_DEFAULT} per page by default, with the account's defaultModel and the total that match. Each model is compact (id, optional aliases such as camelrun/deepseek-flash, provider, modelId, reasoning, contextWindow, cost in USD per million input/output tokens, available); OpenRouter models (\`openrouter/*\`) return cost: null with pricingNote ("At cost via OpenRouter") and pricingUrl ("https://openrouter.ai/models"). Pass detail: true for maxTokens, input types, cache and tiered prices. The same model can be listed under several providers (e.g. azure/, openai/, openrouter/openai/): filter with provider or query. You rarely need this: omit model in upsert_agent or fan_out to use the account default (fan_out with a definition uses the definition's model; delegate_task defaults to its preset's model (or azure/gpt-6-luna on starter-credit-only accounts)). Note: on platform keys, new accounts' $1 starter credit covers only starterCreditModel from whoami (azure/gpt-6-luna); other models need added balance or BYOK (on your own provider key, starter credit covers agent time and VM for any model).`,

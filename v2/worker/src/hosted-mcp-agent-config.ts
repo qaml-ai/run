@@ -24,15 +24,17 @@ import {
 } from "./agent/config-upsert.ts";
 import { getAgentStub } from "./agent/shared.ts";
 import { normalizeRunLimitsConfig } from "./lib/run-limits.ts";
+import { hasScope } from "./lib/scopes.ts";
 import { readAgentView } from "./agent/view.ts";
-import { assertTenantScope } from "./auth.ts";
 import { browserConfigSchema } from "./browser.ts";
 import { ensureSandboxEnvironment } from "./camelfs/environments.ts";
 import {
   assertCredentialsConfirmed,
   attachesCredential,
   credentialsUnconfirmed,
-  normalizeCredentialAttachments,
+  referencesMcpCredential,
+  actorOf,
+  assertCredentialConfig,
 } from "./credentials/native.ts";
 import { mintAgentToken, randomId, sealSecret, vaultKeys } from "./crypto.ts";
 import { parseIfNoneMatch, upsertDefinitionFor } from "./definitions.ts";
@@ -47,7 +49,6 @@ import { BUILTIN_SUITES, resolveAgentPolicy, THINKING_LEVELS } from "./lib/agent
 import { isPreNativeBindingRejection, type EgressSecretBinding } from "./lib/egress-secrets.ts";
 import { resolveUpsertLanguage } from "./lib/language.ts";
 import { sandboxBuildSpec } from "./lib/sandbox-env.ts";
-import { CREDENTIAL_SCOPES } from "./lib/scopes.ts";
 import { assertModelNotRetired, concreteModelId, DEFAULT_MODEL_ID } from "./model-ids.ts";
 import { MAX_RUN_REPLY_BYTES, MAX_WAIT_SECONDS, waitSecondsSchema } from "./run-poll.ts";
 import { requestsDefaultModel } from "./starter-credit.ts";
@@ -104,7 +105,7 @@ export const sharedAgentConfigFields = {
   delegate: z.unknown().optional(),
   workflowRoster: z.unknown().optional(),
   verify: z.unknown().optional(),
-  credentials: z.unknown().optional().describe("Native credentials (API key only)"),
+  credentials: z.unknown().optional().describe("Keys to attach, [] clears"),
   runLimits: z.unknown().optional().describe("Run limits; null clears"),
   spendLimitUsd: z.number().min(0).optional(),
   idleTtlSeconds: z.number().min(0).optional()
@@ -173,7 +174,10 @@ const mcpServerRuntimeSchema = z.object({
   url: z.string().url(),
   headers: z.record(z.string(), z.string()).optional(),
   deferred: z.boolean().optional(),
-  auth: z.object({ type: z.literal("runtime"), tokenFormat: z.enum(["legacy", "rfc9068"]).optional() }).optional(),
+  auth: z.union([
+    z.object({ type: z.literal("runtime"), tokenFormat: z.enum(["legacy", "rfc9068"]).optional() }),
+    z.strictObject({ type: z.literal("credential"), credential: z.string() }),
+  ]).optional(),
   audience: z.string().optional(),
   allowTools: z.array(z.string()).optional(),
   denyTools: z.array(z.string()).optional(),
@@ -246,9 +250,6 @@ export async function upsertMcpDefinition(
 ) {
   const { slug, ifNoneMatch, secretsFrom, ...rest } = args;
   const cleaned = sanitizeMcpConfigInput(rest);
-  if (auth.kind === "oauth" && cleaned.credentials !== undefined) {
-    throw new ApiError(403, "forbidden", "OAuth sessions cannot manage native credentials");
-  }
   const createOnly = parseIfNoneMatch(ifNoneMatch);
   return upsertDefinitionFor(env, auth, slug.trim(), cleaned, {
     createOnly,
@@ -270,15 +271,6 @@ async function resolveDefaultModelChoice(env: Env, tenantStub: TenantStub, rawMo
     ? (await tenantStub.getMe()).defaultModel ?? env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID
     : rawModel!.trim();
   return { followsDefault, model };
-}
-
-function assertNativeCredentialsAllowed(auth: AuthContext, credentials: AgentUpsertInput["credentials"]): void {
-  if (auth.kind === "oauth" && credentials !== undefined) {
-    throw new ApiError(403, "forbidden", "OAuth sessions cannot manage native credentials");
-  }
-  if (attachesCredential(normalizeCredentialAttachments(credentials))) {
-    assertTenantScope(auth, CREDENTIAL_SCOPES, { disallowOAuth: true });
-  }
 }
 
 function assertCloudflareSandboxSupported(env: Env, sandbox: AgentUpsertInput["sandbox"] | undefined): void {
@@ -309,14 +301,7 @@ async function prepareOAuthAgentUpsert(
     const def = await tenantStub.getDefinition(input.definition);
     if (!def) throw new ApiError(404, "definition_not_found", `Definition '${input.definition}' not found`);
     defCfg = def.config;
-    // A connected app never wields the account's native credentials (as it cannot manage them).
-    if (attachesCredential(normalizeCredentialAttachments(defCfg.credentials, "definition.credentials"))) {
-      throw new ApiError(
-        403,
-        "forbidden",
-        `Definition '${input.definition}' attaches credentials: OAuth sessions cannot create agents from it (use an API key)`,
-      );
-    }
+    assertCredentialConfig(auth, defCfg, input.definition);
   }
   const existing = await tenantStub.resolveAgent(trimmedKey);
   if (createOnly && existing) {
@@ -382,7 +367,7 @@ export async function upsertMcpAgent(
   const createOnly = parseIfNoneMatch(ifNoneMatch);
 
   const input = sanitizeMcpConfigInput(rest);
-  assertNativeCredentialsAllowed(auth, input.credentials);
+  assertCredentialConfig(auth, input);
   // Coding fields (hosted-mcp-coding.ts): validated and their credentials resolved before claiming an agent key.
   const coding: McpCodingFields = await prepareMcpCodingFields(env, tenantStub, auth, publicOrigin, input);
   const normalized = normalizeAgentUpsertInput(env, input, { skipGitHubRepos: true, skipCoding: true });
@@ -448,9 +433,10 @@ export async function upsertMcpAgent(
   };
 
   if (runCreds.kind !== "oauth") {
-    const prepFlags = prep as { credentialScopeChecked?: boolean; githubCredentialScopeChecked?: boolean };
+    const prepFlags = prep as { credentialScopeChecked?: boolean; githubCredentialScopeChecked?: boolean; mcpCredentialScopeChecked?: boolean };
     if (
       (attachesCredential(input.credentials) && prepFlags.credentialScopeChecked !== true) ||
+      ((referencesMcpCredential(input) || (defCfg && referencesMcpCredential(defCfg))) && !prepFlags.mcpCredentialScopeChecked) ||
       (coding.credentialRefs && prepFlags.githubCredentialScopeChecked !== true)
     ) {
       await cleanupClaim(true);
@@ -502,6 +488,7 @@ export async function upsertMcpAgent(
         policy,
         created: prep.created,
         existingState,
+        oauthCanAttach: auth.kind !== "oauth" || hasScope(auth, "credential:write"),
         markCredentialStep: () => { credentialStep = true; },
       },
     );
@@ -551,10 +538,9 @@ export async function upsertMcpAgent(
   }
 
   if (nativeCredentials) {
-    const actor = auth.keyId ? `key:${auth.keyId}` : auth.kind;
     await recordAgentCredentialAudit(
       { env, tenantId: prep.tenantId, tenant: tenantStub },
-      actor,
+      actorOf(auth),
       trimmedKey,
       nativeCredentials.previous,
       nativeCredentials.next,
@@ -640,7 +626,7 @@ export async function configureMcpAgent(
     }
   }
 
-  assertNativeCredentialsAllowed(auth, input.credentials);
+  assertCredentialConfig(auth, input);
   const coding = await prepareMcpCodingFields(env, tenantStub, auth, publicOrigin, input);
   const normalized = normalizeAgentUpsertInput(env, input, { skipGitHubRepos: true, skipCoding: true });
   await assertMcpCodingFieldsSupported(stub, coding);
@@ -734,7 +720,7 @@ export async function configureMcpAgent(
     const dreamingCfg = buildAgentDreamingConfig(remaining.dreaming, undefined);
     const nativeCredentials = await resolveAgentNativeCredentials(
       { env, tenantId: auth.tenantId, tenant: tenantStub },
-      { input: remaining, defCfg: undefined, policy, created: false, existingState },
+      { input: remaining, defCfg: undefined, policy, created: false, existingState, oauthCanAttach: auth.kind !== "oauth" || hasScope(auth, "credential:write") },
     );
     const resolvedVerify = await resolveAgentVerifySpec(remaining.verify, undefined, existingState);
 
@@ -772,10 +758,9 @@ export async function configureMcpAgent(
     }
 
     if (nativeCredentials) {
-      const actor = auth.keyId ? `key:${auth.keyId}` : auth.kind;
       await recordAgentCredentialAudit(
         { env, tenantId: auth.tenantId, tenant: tenantStub },
-        actor,
+        actorOf(auth),
         entry.key,
         nativeCredentials.previous,
         nativeCredentials.next,
