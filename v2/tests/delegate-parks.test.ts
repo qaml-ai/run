@@ -188,8 +188,8 @@ describe("delegate parks instead of holding the parent's invocation", () => {
     rt.checkpoint = parked.checkpoint;
     await (h.tool("delegate") as unknown as { cancel: (a: never, api: never, c: never) => Promise<void> }).cancel(
       { prompt: "go" } as never, rt.api(), {} as never);
-    assert.ok(h.calls.includes("cancelRun:run_child_1"));
-    assert.ok(!h.calls.includes("abortRuns"));
+    assert.ok(h.calls.includes("abortRuns"));
+    assert.ok(!h.calls.some(call => call.startsWith("cancelRun:")));
     assert.deepEqual(h.unparks, [5]);
   });
 
@@ -201,8 +201,8 @@ describe("delegate parks instead of holding the parent's invocation", () => {
     });
     assert.equal((res as { isError?: boolean }).isError, true);
     assert.match(text(res), /Timed out waiting for child agent 'slowpoke'/);
-    assert.ok(h.calls.includes("cancelRun:run_child_1"));
-    assert.ok(!h.calls.includes("abortRuns"));
+    assert.ok(h.calls.includes("abortRuns"));
+    assert.ok(!h.calls.some(call => call.startsWith("cancelRun:")));
     assert.deepEqual(h.unparks, [7]);
     assert.equal(h.releasedSlots.length, 1);
   });
@@ -237,6 +237,16 @@ describe("wait_agent parks instead of polling", () => {
     await new Promise(resolve => setTimeout(resolve, 0));
     h.setRun({ id: child.runId, status: "completed", text: "follow-up" });
     assert.equal(JSON.parse(text(await answer)).text, "follow-up");
+    assert.deepEqual(h.calls, ["startRun", "getRun:" + child.runId]);
+  });
+
+  it("send_message stops polling when an older child disappears", async () => {
+    const h = harness({ legacy: true, failGetRun: true });
+    const child = await spawned(h);
+    await assert.rejects(
+      runOnce(h.tool("send_message"), { childId: child.id, prompt: "again", wait: true }, new FakeToolRuntime(2)),
+      /child DO unavailable/,
+    );
     assert.deepEqual(h.calls, ["startRun", "getRun:" + child.runId]);
   });
 

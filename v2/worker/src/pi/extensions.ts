@@ -150,19 +150,20 @@ export async function childWorkspace(env: Env, agentId: string) {
   }
 }
 
-// V2-L76. A handle can be reused. Cancel only the launch that belongs to this parent run.
-export async function cancelChildRun(env: Env, tenantId: string, agentId: string, runId: string) {
+// V2-L76. Only delegate cancellation owns the entire queue. Background handles can be reused.
+export async function cancelChildRun(env: Env, tenantId: string, agentId: string, runId: string, scope: "run" | "agent" = "run") {
   // Pi can be waiting for a shell command to return. Interrupt that VM in parallel
-  // with cancellation, only if the child is still executing this exact run.
+  // with cancellation, only for a workspace in scope.
   const state = await childWorkspace(env, agentId).catch(error => {
     logEvent("child_workspace_unavailable", { agentId, runId, error });
   });
   const stop = async () => {
-    if (!state?.repoId || state.activeRunId !== runId) return;
+    if (!state?.repoId || (scope === "run" ? state.activeRunId !== runId : !state.activeRunId)) return;
     const lineage = state.lineage ?? (await getTenantStub(env, tenantId).getRepo(state.repoId)).lineage;
     await stopChildWorkspace(new CamelFsClient(env, tenantId), lineage, { agentId, branch: state.branch }, { cancel: true });
   };
-  const results = await Promise.allSettled([getAgentStub(env, agentId).cancelRun(runId), stop()]);
+  const stub = getAgentStub(env, agentId);
+  const results = await Promise.allSettled([scope === "agent" ? stub.abortRuns() : stub.cancelRun(runId), stop()]);
   for (const result of results) {
     // A completed or failed child rejects cancellation, including a race with settlement.
     if (result.status === "rejected" && extractApiError(result.reason)?.code !== "run_changed") {
@@ -3015,7 +3016,7 @@ export function createCamelRunDelegateExtension(
   };
 
   const abortChild = (child: DelegateStarted) =>
-    cancelChildRun(options.env, requireConfig().tenantId, child.childAgentId, child.runId);
+    cancelChildRun(options.env, requireConfig().tenantId, child.childAgentId, child.runId, "agent");
 
   const delegateTool = defineTool<typeof DELEGATE_PARAMETERS, JsonValue, DelegateCheckpoint>({
     name: "delegate",
@@ -3214,7 +3215,7 @@ export function createCamelRunDelegateExtension(
         ...(childSpendLimit !== undefined && whileRunning !== "steer"
           ? { spendLimitUsd: childSpendLimit }
           : {}),
-      }, args.wait && whileRunning === "steer" ? { waitOnlyForSteer: true } : undefined);
+      }, args.wait ? { waitOnlyForSteer: true } : undefined);
       if (!out.batchedInto) options.recordChildRun?.(parentRunId, child.id, out.id, child.childAgentId);
       if (args.wait && !isSettledChildStatus(out.status)) {
         try {

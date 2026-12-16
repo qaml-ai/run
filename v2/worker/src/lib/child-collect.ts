@@ -161,11 +161,7 @@ export async function stopChildWorkspace(
   const vms = await cfs.listVms(lineage, { runningRef: child.branch, limit: 200 });
   for (const vm of vms) {
     if (vm.state === "running" && vm.ref === child.branch && (!child.agentId || vm.holder === child.agentId)) {
-      const stopped = await stopVmFlushed(cfs, vm.vmId, lineage, { attempts: 30, signal: opts.signal });
-      if (stopped?.state === "running" && opts.cancel) {
-        await cfs.interruptVm(vm.vmId, lineage);
-        continue;
-      }
+      const stopped = await stopVmFlushed(cfs, vm.vmId, lineage, { attempts: 30, signal: opts.signal, force: opts.cancel });
       if (stopped?.state === "running") throw apiError("vm_busy", "Child workspace still has pending changes");
       if (stopped?.state === "lost") throw apiError("vm_lost", "Child workspace was lost before its final checkpoint");
     }

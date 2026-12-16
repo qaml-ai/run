@@ -740,12 +740,10 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
       ) {
         return getRun(t, existing[0].id);
       }
-      if (wait) {
-        if (existing[0].status === "running" && !t.activeRunId) {
-          t.ctx.waitUntil(t.ensurePiEngine().ensureStarted().catch(() => {}));
-        }
-        return waitForRunSettlement(t, existing[0].id);
+      if ((wait || hints?.waitOnlyForSteer) && existing[0].status === "running" && !t.activeRunId) {
+        t.ctx.waitUntil(t.ensurePiEngine().ensureStarted().catch(() => {}));
       }
+      if (wait) return waitForRunSettlement(t, existing[0].id);
       return materializeRunRecord(t, existing[0].id);
     }
   }
