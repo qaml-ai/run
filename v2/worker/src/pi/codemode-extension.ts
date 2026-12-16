@@ -43,6 +43,7 @@ import {
   type PromptInput,
   type PromptSection,
   type TaskId,
+  type ToolTaskInput,
   type ToolExecutionApi,
   type ToolExecutionResult,
   type ToolPark,
@@ -343,16 +344,14 @@ export function rewriteCodemodeFailureOutput(
   return { ...result, output };
 }
 
-type SingleArgument = [name: string, key: string, type: string];
-
-function singleArgument(name: string, parameters: unknown): SingleArgument | undefined {
+function singleArgumentKey(parameters: unknown, value: unknown): string | undefined {
   const schema = parameters as { type?: string; required?: string[]; properties?: Record<string, { type?: string }> };
   if (schema?.type !== "object" || !schema.properties || Object.keys(schema.properties).length !== 1 ||
       !Array.isArray(schema.required) || schema.required.length !== 1) return;
   const [key] = schema.required;
   if (typeof key !== "string" || !Object.hasOwn(schema.properties, key)) return;
   const type = schema.properties[key]?.type;
-  if (type && ["string", "boolean", "number", "integer", "array"].includes(type)) return [name, key, type];
+  if (type === "integer" ? Number.isInteger(value) : type === (Array.isArray(value) ? "array" : typeof value)) return key;
 }
 
 async function executeParkableCodemode(
@@ -571,7 +570,8 @@ async function executeParkableCodemode(
   // namespaces. Keep the same grouping across restarts and approval parks.
   let namespaces: Map<string, string> | undefined;
   const directMcp: string[] = [];
-  const singleArgs = new Map<string, SingleArgument>();
+  const schemas = new Map<string, unknown>();
+  const replayKeys = new Map<number, string | undefined>();
   const instrumentedSandbox = {
     start(code: string, runOptions: CodemodeRunOptions): CodemodeRun {
       const names = new Set(runOptions.globals?.map(g => g.name));
@@ -593,12 +593,11 @@ async function executeParkableCodemode(
           vmIssued = Math.max(vmIssued, call.id);
           stateVersion++;
           // Normalize before Pi compares replayed calls with their recorded arguments.
-          const single = call.target === "tool" && singleArgs.get(call.name);
-          if (single) {
-            const [, key, type] = single;
-            const matches = type === "array" ? Array.isArray(call.args)
-              : type === "integer" ? Number.isInteger(call.args) : typeof call.args === type;
-            if (matches) return runOptions.onCall({ ...call, args: { [key]: call.args } });
+          const value = call.args;
+          if (call.target === "tool" && (Array.isArray(value) || typeof value === "string" ||
+              typeof value === "number" || typeof value === "boolean")) {
+            const key = replayKeys.has(call.id) ? replayKeys.get(call.id) : singleArgumentKey(schemas.get(call.name), value);
+            if (key !== undefined) return runOptions.onCall({ ...call, args: { [key]: value } });
           }
           runOptions.onCall(call);
         },
@@ -635,15 +634,24 @@ async function executeParkableCodemode(
       if (!namespaces) {
         const declared = namespacesOf(agent.extensions);
         const pairs: [string, string | null][] = [];
-        const singles: SingleArgument[] = [];
         for (const { name, parameters } of agent.callable) {
-          const single = singleArgument(name, parameters);
-          if (single) singles.push(single);
+          schemas.set(name, parameters);
           const namespace = declared.get(name)?.name;
           if (namespace) pairs.push([name, namespace]);
         }
-        for (const single of await api.memo("codemode.singleArgs", singles, ctx)) {
-          singleArgs.set(single[0], single);
+        // V2-L78. Schemas can change while parked. Recover only the key of each
+        // prior call from its original input (live slots may contain repaired
+        // arguments). Pi still compares the replayed value and tool name.
+        const live = liveWatch?.value ?? await api.snapshot(LiveDoc, api.conversationId, ctx);
+        for (const slot of live?.nestedTools ?? []) {
+          if (slot.parentTaskId !== api.taskId) continue;
+          const input = (await api.getTask(slot.taskId, ctx))?.input as ToolTaskInput | undefined;
+          if (input?.kind !== "nested") continue;
+          const id = parseVmCallId(input.key);
+          if (id === undefined) continue;
+          const args = input.call.arguments;
+          const keys = args && typeof args === "object" && !Array.isArray(args) ? Object.keys(args) : [];
+          replayKeys.set(id, keys.length === 1 ? keys[0] : undefined);
         }
         // V2-L64: snapshot model-only MCP names for diagnostics, never as nested calls.
         for (const { name, callers } of agent.tools) {

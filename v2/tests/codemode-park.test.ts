@@ -448,7 +448,7 @@ test("codemode parks at $0 on nested ask_human, leaves CodemodeRunDoc.result uns
   });
 
   const code = `
-    const before = await tools.steps.step({ id: "before" });
+    const before = await tools.steps.step("before");
     const ans = await tools.ask_human({ question: "Proceed?" });
     const after = await tools.step({ id: "after:" + ans.answer });
     return { before, ans, after };
@@ -480,6 +480,7 @@ test("codemode parks at $0 on nested ask_human, leaves CodemodeRunDoc.result uns
   assert.equal(codemodeTask.state.kind, "waiting");
   assert.deepEqual(codemodeTask.state.on, [askEvent.taskId as TaskId]);
   assert.equal(codemodeTask.record.state.status, "waiting");
+  assert.equal(codemodeTask.record.memos?.["codemode.singleArgs"], undefined);
   if (codemodeTask.record.state.status === "waiting") {
     assert.equal(codemodeTask.record.state.policy, "any");
     const cp = (codemodeTask.record.state.checkpoint as { checkpoint?: { activeMs?: number } }).checkpoint;
@@ -496,8 +497,10 @@ test("codemode parks at $0 on nested ask_human, leaves CodemodeRunDoc.result uns
   harness1Closed = true;
   clock += 2 * 60 * 60_000;
 
-  // Discovery changed while parked. The journaled step still needs its original namespace.
-  registry.install(defineExtension({ name: "test-steps", tools: [stepTool as unknown as ToolRegistration] }));
+  // The first step must replay with its original namespace and argument key even
+  // though the new schema no longer accepts a bare string.
+  const updatedStep = { ...stepTool, parameters: obj({ id: str(), label: opt(str()) }, { open: true }) };
+  registry.install(defineExtension({ name: "test-steps", tools: [updatedStep as unknown as ToolRegistration] }));
   const storage2 = await openNodeSqliteStorage(dbPath, { prefix: "pi_" });
   const harness2 = await Harness.open(
     storage2,
