@@ -256,6 +256,7 @@ export type BuiltinSuite =
   | "codemode"
   | "delegate"
   | "workflows"
+  | "telemetry"
   | "web_search"
   | "web_fetch" | "web_extract" | "web_screenshot"
   | "human"

@@ -49,6 +49,14 @@ describe("ToolPicker", () => {
     expect(screen.queryByText("skills")).toBeNull();
   });
 
+  it("opts into account telemetry from More tools", () => {
+    const onChange = vi.fn();
+    render(<Harness initial={["files"]} onChange={onChange} />);
+    fireEvent.click(screen.getByRole("button", { name: /^More tools/ }));
+    fireEvent.click(screen.getByRole("checkbox", { name: /^telemetry/ }));
+    expect(onChange).toHaveBeenCalledWith(["files", "telemetry"]);
+  });
+
   it("keeps More tools closed and names the chosen ones in its line", () => {
     render(<Harness initial={["files", "human", "delegate"]} onChange={() => {}} />);
 

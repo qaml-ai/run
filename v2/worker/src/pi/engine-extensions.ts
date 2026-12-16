@@ -1,6 +1,7 @@
 // PiAgentEngine tools and extensions: execution env, skills, custom/web/codemode/MCP extensions, enabled tools.
 // Moved verbatim from the PiAgentEngine class: each function takes the instance as `t` (see ./engine-context.ts).
 import { captureTool } from "../agent/otel-tools.ts";
+import { telemetryExtension } from "./telemetry.ts";
 import { builtinAllowed } from "../lib/agent-policy.ts";
 import { runCodemodeDecision } from "../decisions.ts";
 import { readReusedGitHubRepos } from "../lib/github-repos.ts";
@@ -1243,6 +1244,10 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
         }),
       ),
     );
+  }
+
+  if (cfg.builtins.includes("telemetry") && !snap.extension("camelrun-telemetry")) {
+    t.registry.install(telemetryExtension(t.host.env, () => t.host.getConfig()));
   }
 
   if (!snap.extension("camelrun-history")) {

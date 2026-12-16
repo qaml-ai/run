@@ -107,6 +107,7 @@ export function filterEnabledToolEntries<
   const builtin = (name: string) => !onlyBuiltins || onlyBuiltins.has(name);
   const baseEnabled = registeredTools.filter(
     ({ extension, tool: { name } }) => {
+      if (extension.name === "camelrun-telemetry") return builtins.has("telemetry") && builtin(name);
       if (name === "apply_patch" && extension.name === "coding-tools") {
         return !customNames.has(name) && builtins.has("files") &&
           (model ? model.applyPatch && (builtin(name) || builtin("edit")) : builtin(name));

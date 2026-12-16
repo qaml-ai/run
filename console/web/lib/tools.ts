@@ -26,6 +26,7 @@ export const TOOLS: ToolInfo[] = [
   { id: "delegate", description: "Hand parts of a task to helper agents and use their answers.", common: false },
   // run_workflow: a script of steps (commands, tool calls, waits, some at once), each result kept by its key.
   { id: "workflows", description: "Run a long job as a script of steps that can pick up where it stopped.", common: false },
+  { id: "telemetry", description: "Read runs, errors and admission events across this account.", common: false },
   // ask_human: the run waits for the answer.
   { id: "human", description: "Stop and ask a person a question, or for approval, then go on with the answer.", common: false },
 ];
