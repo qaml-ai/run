@@ -6,7 +6,7 @@
  * `read_only` / `read_write` access mode and recording writes with the agent's session actor.
  */
 import { defineExtension, defineTool, section, type Extension, type ToolExecutionResult, type ToolRegistration } from "@earendil-works/pi-durable";
-import { num, obj, opt, str } from "@earendil-works/pi-schema";
+import { num, obj, opt, str, unknown } from "@earendil-works/pi-schema";
 import {
   deleteMemory,
   deleteMemoryByPath,
@@ -75,6 +75,7 @@ async function runTool<T>(fn: () => Promise<T>): Promise<ToolExecutionResult> {
 
 export function createCamelRunMemoryExtension(options: CamelRunMemoryExtensionOptions): Extension {
   const listTool = defineTool({
+    structuredOutputSchema: unknown(),
     name: "memory_list",
     description:
       "List memories stored in an attached memory store (paths, ids, revisions, sizes, updatedAt). Omit storeId when only one store is attached.",
@@ -117,6 +118,7 @@ export function createCamelRunMemoryExtension(options: CamelRunMemoryExtensionOp
   });
 
   const readTool = defineTool({
+    structuredOutputSchema: unknown(),
     name: "memory_read",
     description:
       "Read a memory's full UTF-8 content and revision metadata from an attached memory store, by path or memoryId.",
@@ -159,6 +161,7 @@ export function createCamelRunMemoryExtension(options: CamelRunMemoryExtensionOp
   });
 
   const writeTool = defineTool({
+    structuredOutputSchema: unknown(),
     name: "memory_write",
     description:
       "Create or update a UTF-8 memory note at a path in a read_write attached memory store. Pass expectedRevision for optimistic concurrency.",
@@ -209,6 +212,7 @@ export function createCamelRunMemoryExtension(options: CamelRunMemoryExtensionOp
   });
 
   const deleteTool = defineTool({
+    structuredOutputSchema: unknown(),
     name: "memory_delete",
     description: "Delete a memory from a read_write attached memory store, by path or memoryId.",
     parameters: obj(

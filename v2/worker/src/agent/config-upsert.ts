@@ -144,6 +144,11 @@ export function normalizeAgentUpsertInput(
   }
   if (input.builtinTools !== undefined) {
     input.builtinTools = normalizeBuiltinTools(input.builtinTools);
+    // V2-L80: helpers are already on. Never widen a saved allowlist on read.
+    if (input.builtinTools?.length && input.builtinTools.every(name => name === "camelrun.decide" || name === "camelrun.extract") &&
+        (!Array.isArray(input.builtins) || input.builtins.some(suite => suite !== "codemode"))) {
+      throw new ApiError(400, "invalid_request", 'builtinTools replaces the tool list. Helpers alone disable files and bash. Omit it or use null for defaults including both helpers, list individual tools too, or set builtins: ["codemode"] for helpers only.');
+    }
   }
   if (!opts.skipCoding && input.network !== undefined) {
     input.network = normalizeNetworkPolicy(input.network);

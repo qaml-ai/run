@@ -276,6 +276,20 @@ describe("Core memory stores (v2 API, agent tools, CMA and OpenAI views)", () =>
       return r.body;
     };
 
+    // V2-L81: a committed write and a completed run can still hide a thrown nested result.
+    const code = `
+      const path = "/check.md";
+      const write = await tools.memory_write({path, content:"ok"});
+      const list = await tools.memory_list({});
+      const read = await tools.memory_read({path});
+      const del = await tools.memory_delete({path});
+      if (!write.created || !list.memories.some(m => m.id === write.id) ||
+          !read.found || read.content !== "ok" || !del.deleted) throw Error("bad memory result");
+    `;
+    const nested = await run("mem-tool-agent", `[CALL:codemode ${JSON.stringify({ code })}]`);
+    assert.equal(nested.toolCalls[0]?.name, "codemode");
+    assert.equal(nested.toolCalls[0].ok, true, nested.text);
+
     // Write via agent tool
     await run("mem-tool-agent", '[CALL:memory_write {"path":"/facts/owner.md","content":"Miguel"}]');
     const listed = await req(`/v2/memory-stores/${rwId}/memories?includeContent=true`);

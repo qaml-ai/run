@@ -62,6 +62,11 @@ function details() {
   return [...card.querySelectorAll("dl > div")].map(row => `${row.querySelector("dt")?.textContent}: ${row.querySelector("dd")?.textContent}`);
 }
 
+it("shows the saved allowlist beside the tool picker", async () => {
+  renderSettings({ builtinTools: ["read", "camelrun.decide"] });
+  expect(await screen.findByText(/allowlist limits the selected suites to read, camelrun.decide/)).toBeTruthy();
+});
+
 describe("Settings › Details (O15)", () => {
   it("keeps the agent ID to copy and drops what the page already says: the name and the definition", async () => {
     renderSettings();

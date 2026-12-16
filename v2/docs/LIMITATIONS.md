@@ -85,3 +85,5 @@ ledger remains in `docs/design/camel-fs-v0-limitations.md`.
 | V2-L77 | 2026-12-16 | The first AgentDO alarm could read 45 catalog rows during a run to find the workflow table it had already created. | Mark the workflow schema ready in the existing cache when AgentDO finishes setup. |
 | V2-L78 | 2026-12-16 | Saving single-argument tool schemas in a Pi memo added nine SQLite writes to a three-call codemode loop. An extra alarm could bring it to 484 writes against a budget of 483. | Derive argument wrapping in memory from callable tools and reuse recorded call shapes on replay. |
 | V2-L79 | 2026-12-16 | Runtime MCP servers needed a custom JWT verifier and a separately configured key URL. | Add opt-in JWT access tokens and publish issuer discovery metadata. |
+| V2-L80 | 2026-12-16 | A helper-only builtinTools list silently removed file and shell tools. | Reject ambiguous agent writes and explain how to keep defaults or select codemode alone. |
+| V2-L81 | 2026-12-16 | Pi reported successful nested memory writes as errors after persistence. | Declare structured output on memory, workflow, channel and custom tools that return it. |

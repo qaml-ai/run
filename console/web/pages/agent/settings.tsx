@@ -184,6 +184,12 @@ export function AgentSettings({ agent, draft, onDraftChange, onSaved, onClear, o
             <WebProviderPicker agent value={draft.webProviders === undefined ? agent.webProviders : draft.webProviders}
               onChange={webProviders => set({ webProviders })} />
             <p className="mb-3 text-sm text-muted-foreground">Connected providers enable web tools automatically. An account-wide disable always applies.</p>
+            {agent.builtinTools && (
+              <p className="mb-3 break-words text-sm">
+                The builtinTools allowlist limits the selected suites to {agent.builtinTools.join(", ") || "no tools"}.
+                {" "}Set builtinTools to null via the API or MCP to clear it.
+              </p>
+            )}
             <ToolPicker value={builtins} onChange={next => set({ builtins: next })} />
             {extras.length > 0 && (
               <div className="mt-4">

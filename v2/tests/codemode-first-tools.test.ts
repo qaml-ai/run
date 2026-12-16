@@ -5,6 +5,9 @@ import type { RUN_WORKFLOW_PARAMETERS } from "../worker/src/pi/engine-extensions
 import type { SwarmDetail, SwarmItemRecord } from "../worker/src/swarm/types.ts";
 import type { WorkflowRecord } from "../worker/src/workflows.ts";
 import type { tools as GuestTypes } from "../worker/src/pi/codemode.d.ts";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { FakeToolRuntime } from "./helpers/fake-tool-api.ts";
+import { prewarmHooks } from "./helpers/worker-hooks.ts";
 import { agentBindings } from "./helpers/agent-bindings.ts";
 import assert from "node:assert/strict";
 import { createLocalJWKSet, jwtVerify } from "jose";
@@ -145,6 +148,40 @@ async function saveBytes({ fetch, fs, tools }: Guest, url: string) {
 }
 
 describe("codemode-first unit invariants", () => {
+  it("declares the structured results of workflow, channel and custom tools", async () => {
+    const hooks = prewarmHooks();
+    try {
+      const { buildCustomAndWebExtension } = await import("../worker/src/pi/engine-extensions.ts");
+      const { createChannelToolExtension } = await import("../worker/src/channels/agent-tool.ts");
+      const { structuredToolResult } = await import("../worker/src/pi/extensions.ts");
+      const { executeClientTool } = await import("../worker/src/pi/custom-tool-parks.ts");
+      const custom = buildCustomAndWebExtension({} as never, { tools: [{ name: "lookup" }] } as never);
+      const channel = createChannelToolExtension({} as never);
+      const tools = [...(custom.tools ?? []), ...(channel.tools ?? [])];
+      for (const name of ["run_workflow", "get_workflow", "stop_workflow", "send_channel_message", "lookup"]) {
+        assert.ok(tools.find(tool => tool.name === name)?.structuredOutputSchema, name);
+      }
+      const rt = new FakeToolRuntime();
+      const call = () => executeClientTool({
+        name: "lookup", args: {}, api: rt.api(), context: BACKGROUND_CONTEXT, background: true,
+        newInputId: () => "input", format: structuredToolResult,
+        inputs: {
+          async onInputRequired() {}, async onInputExpired() {}, signalKey: () => assert.fail(),
+          async readAnswer() { return { kind: "value", value: { answer: { is_error: true, content: "failed" } } }; },
+        },
+      });
+      const pending = await call();
+      assert.ok("structuredOutput" in pending);
+      assert.equal((pending.structuredOutput as { status: string }).status, "running");
+      rt.wake = { reason: "signal" };
+      const failure = await call();
+      assert.ok("isError" in failure && failure.isError);
+      assert.equal(failure.structuredOutput, undefined);
+    } finally {
+      hooks.deregister();
+    }
+  });
+
   it("exports exact DIRECT_MODEL_TOOL_NAMES set", () => {
     assert.deepEqual(
       [...DIRECT_MODEL_TOOL_NAMES].sort(),

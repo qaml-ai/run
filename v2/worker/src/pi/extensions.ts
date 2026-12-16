@@ -1724,9 +1724,9 @@ export function createCamelRunBillingExtension(
 
 // ---- 6. CamelRun MCP Extension (`@earendil-works/pi-mcp` + signed-runtime elicitation via ToolPark) ----
 
-// V2-L63: Pi gives scripts only text unless the tool declares a result schema.
+// V2-L63, V2-L81: Pi gives scripts only text unless the tool declares a result schema.
 // Keep the blocks for the model and image capture. Only the value goes to the script.
-function mcpResult(value: unknown, isError = false): ToolExecutionResult {
+export function structuredToolResult(value: unknown, isError = false): ToolExecutionResult {
   // invokeMcpTool already decodes text. Only parse remaining content blocks.
   const result = formatToolOutput(value, { structuredOutput: !isError, isError });
   if (isError || result.structuredOutput !== undefined) return result;
@@ -1928,7 +1928,7 @@ async function discoverStandardMcpTools(
                   `MCP tool '${remoteName}' returned a task for a non-task-augmented call`,
                 );
               }
-              return mcpResult({ content: toLlmContent(result) }, Boolean(result.isError));
+              return structuredToolResult({ content: toLlmContent(result) }, Boolean(result.isError));
             } finally {
               await callClient.close().catch(() => {});
             }
@@ -2093,7 +2093,7 @@ function buildStatelessMcpTool(
           context.abortSignal,
           mcpInput,
         );
-        return mcpResult(res);
+        return structuredToolResult(res);
       } catch (error) {
         if (!(error instanceof McpInputRequired)) throw error;
 
