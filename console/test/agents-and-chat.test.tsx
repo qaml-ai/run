@@ -30,7 +30,7 @@ function stubAgentList() {
     }
     if (path === "/console/v2/agents/agt_running/history?before=latest&limit=6") return json({ messages: [] });
     if (path === "/console/v2/agents/agt_recent/history?before=latest&limit=6") return json({ messages: [] });
-    if (path === "/console/v2/models") return json([]);
+    if (path === "/console/v3/models?limit=100") return json({ models: [], nextCursor: null });
     if (path === "/console/v2/definitions") return json({ definitions: [] });
     if (path === "/console/v2/repos") return json({ repos: [] });
     return json({});

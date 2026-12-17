@@ -41,7 +41,7 @@ function renderModels(models: Model[], providers: ProviderEntry[] = [], connecte
       connected = false;
       return json({ revoked: true });
     }
-    if (path === "/console/v2/models?include=unavailable") return json(models);
+    if (path === "/console/v3/models?include=unavailable&limit=100") return json({ models, nextCursor: null });
     if (path.startsWith("/console/v2/providers/") && init?.method === "PUT") return json({});
     throw new Error(`Unexpected request: ${init?.method} ${path}`);
   });

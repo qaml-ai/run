@@ -14,6 +14,7 @@ import { referencesGitHubCredential } from "../lib/github-repos.ts";
 import { mapWithConcurrency } from "../lib/reliable.ts";
 import { publicRunRecord, redactV3Agent } from "../lib/redact.ts";
 import { assertScope, hasScope } from "../lib/scopes.ts";
+import { listV2Models, listV2ModelsPage, modelListOptions } from "../models.ts";
 import { executeAnalyticsSql, SQL_HTTP_MAX_BYTES } from "../observability/sql-query.ts";
 import { queryRuns, summarizeRuns } from "../runs-observability.ts";
 import { callTenantRpcOrPending, getTenantStub, isMissingRpcMethod } from "../tenant-rpc.ts";
@@ -269,6 +270,17 @@ async function perform(c: Ctx, op: V3Operation, core: Core): Promise<Response> {
   }
   const tenant = getTenantStub(c.env, auth.tenantId);
   const [method, template] = v3Routes[op];
+  if (op === "list_models" || op === "get_model") {
+    assertTenantScope(auth, ["models:read", "agent:read"]);
+    if (op === "list_models") {
+      return c.json(readMetadata(op, c.req, await listV2ModelsPage(c.env, auth.tenantId, modelListOptions(c.req.query()))));
+    }
+    const [model] = await listV2Models(c.env, auth.tenantId, {
+      exactId: c.req.param("id")!, keyScope: c.req.query("keyScope"),
+    });
+    if (!model) throw apiError("not_found", "Model not found");
+    return c.json(readMetadata(op, c.req, model));
+  }
   if (op === "get_slot_history") {
     assertTenantScope(auth, "agent:read");
     // Hono's query object has a null prototype. Send only the supported fields over RPC.

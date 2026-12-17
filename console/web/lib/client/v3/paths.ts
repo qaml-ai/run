@@ -14,8 +14,7 @@ export const API = {
   billing: "/v3/billing",
   limits: "/v3/limits",
   me: "/v3/me",
-  // Not in v3 yet.
-  models: "/v2/models",
+  models: "/v3/models",
 } as const;
 
 export const detail = (base: string, id: string) => base + "/" + encodeURIComponent(id);

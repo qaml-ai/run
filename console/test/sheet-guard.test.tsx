@@ -43,7 +43,7 @@ function stubApi() {
     if (path === `/console/v2/channels/${telegram.id}`) return json(telegram);
     if (path === "/console/v2/definitions") return json({ definitions: [definition] });
     if (path === "/console/v2/definitions/support") return json(definition);
-    if (path === "/console/v2/models") return json([]);
+    if (path === "/console/v3/models?limit=100") return json({ models: [], nextCursor: null });
     if (path === "/console/v2/me") return json({ defaultModel: "azure/gpt-6.1-terra" });
     if (path === "/console/v2/repos") return json({ repos: [] });
     if (path.includes("/history?")) return json({ messages: [] });

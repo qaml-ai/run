@@ -17,7 +17,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { createAgentSnippets, newAgentBody } from "@/lib/agent-code";
 import { AGENT_IS, AGENT_PATTERNS } from "@/lib/agents";
 import {
-  api, ApiError, canonicalApiOrigin, useApi, type AgentSummary, type BuiltinSuite, type Definition, type Model, type RepoRecord,
+  api, ApiError, canonicalApiOrigin, useApi, type AgentSummary, type BuiltinSuite, type Definition, type RepoRecord,
 } from "@/lib/api";
 import { Link, navigate } from "@/lib/router";
 import { useAccountDefault } from "@/lib/default-model";
@@ -124,7 +124,6 @@ function NewAgentForm({ words, agents, onState, onLeave, onCancel, onCreated }: 
   const mounted = useRef(true);
   useEffect(() => () => { mounted.current = false; }, []);
 
-  const models = useApi<Model[]>("/v2/models");
   // With no model chosen the agent follows the account default; the field says which model that is today.
   const accountDefault = useAccountDefault();
   const definitions = useApi<{ definitions: Definition[] }>("/v2/definitions");
@@ -300,7 +299,6 @@ function NewAgentForm({ words, agents, onState, onLeave, onCancel, onCreated }: 
                 id="agent-model"
                 value={model}
                 onChange={setModel}
-                models={models.data}
                 defaultOption={{ label: "Account default", model: accountDefault, value: "" }}
               />
               {!model && <p className="text-muted-foreground text-xs/4">Changes when you change the account default.</p>}

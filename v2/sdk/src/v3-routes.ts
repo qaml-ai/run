@@ -32,6 +32,8 @@ export const v3Routes = {
   ...observabilityRoutes,
   ...webhookRoutes,
   get_slot_history: ["GET", "/v3/slots/history"],
+  list_models: ["GET", "/v3/models"],
+  get_model: ["GET", "/v3/models/:id"],
   create_agent: ["POST", "/v3/agents"],
   list_agents: ["GET", "/v3/agents"],
   get_agent: ["GET", "/v3/agents/:agent"],

@@ -565,10 +565,46 @@ async function getBudget(_query?: undefined, signal?: AbortSignal): Promise<Budg
   };
 }
 
-// v3 has no models route yet, so the same console session reads the v2 list. Replace this when it does.
+async function modelPages<T extends { id: string }>(query: Record<string, string | boolean | undefined>, signal?: AbortSignal): Promise<T[]> {
+  const limit = 100;
+  const batchSize = 5;
+  const load = (offset: number) => {
+    signal?.throwIfAborted();
+    const path = withQuery(API.models, { ...query, limit, cursor: offset || undefined });
+    return request<{ models: T[]; total?: number; nextCursor: string | null }>(path, signal);
+  };
+  const models = new Map<string, T>();
+  const collect = (rows: T[]) => {
+    for (const row of rows) if (!models.has(row.id)) models.set(row.id, row);
+  };
+  let page = await load(0);
+  collect(page.models);
+  const total = page.total;
+  let offset = 0;
+  // Catalog cursors are offsets. Promise.all keeps catalog order even when pages finish out of order.
+  if (page.nextCursor === String(limit) && total !== undefined && Number.isSafeInteger(total)) {
+    while (page.nextCursor && offset + limit < total) {
+      const count = Math.min(batchSize, Math.ceil((total - offset) / limit) - 1);
+      const pages = await Promise.all(Array.from({ length: count }, (_, i) => load(offset + (i + 1) * limit)));
+      for (const result of pages) collect(result.models);
+      offset += count * limit;
+      page = pages[count - 1];
+    }
+  }
+  // Follow growth past the original total, or walk sequentially without a total.
+  while (page.nextCursor) {
+    if (!/^\d+$/.test(page.nextCursor)) break;
+    const next = Number(page.nextCursor);
+    if (!Number.isSafeInteger(next) || next <= offset) break;
+    offset = next;
+    page = await load(offset);
+    collect(page.models);
+  }
+  return [...models.values()];
+}
+
 async function listModels(query: ModelsQuery = {}, signal?: AbortSignal): Promise<Model[]> {
-  // Without `limit` the endpoint answers one array of every match.
-  const models = await request<Wire.Model[]>(withQuery(API.models, { q: query.q?.trim() || undefined }), signal);
+  const models = await modelPages<Wire.Model>({ q: query.q?.trim() || undefined, detail: false }, signal);
   return models.map(({ id, provider, aliases }) => ({ id, provider, ...(aliases?.length && { aliases }) }));
 }
 
@@ -580,5 +616,5 @@ export const v3Api: ConsoleApi = {
   listPeople, getPerson, listGoals, getGoal, listEvents, listAgents, getAgent, listSessions, getSession, useSessionIndex,
   getSessionHistory, listSessionRuns, listPendingInputs, answerInput, cancelRun, sendMessage,
   followSession, listSessionEvents, listSessionSchedules,
-  listExperiments, getExperiment, getExperimentResults, getMe, getLimits, getBudget, listModels,
+  listExperiments, getExperiment, getExperimentResults, getMe, getLimits, getBudget, listModels, modelCatalog: modelPages,
 };

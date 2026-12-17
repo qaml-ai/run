@@ -1,0 +1,1 @@
+The v3 console model picker now reads `GET /v3/models`. List models and check availability with `camelrun v3 models list` and `camelrun v3 models get <id>`, or use `list_models` and `get_model` on `/v3/mcp`.

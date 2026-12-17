@@ -236,7 +236,7 @@ export interface Model {
   pricingNote?: string;
   pricingUrl?: string;
   available: boolean;
-  /** Set when `available` is false; see GET /v2/models?include=unavailable. */
+  /** Set when `available` is false; see GET /v3/models?include=unavailable. */
   unavailableReason?:
     | "no_tenant_key"
     | "platform_key_missing"

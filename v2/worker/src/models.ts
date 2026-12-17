@@ -10,7 +10,7 @@ import { modelUnavailableReason, type ModelUnavailableReason } from "./model-ava
 import { ensureOpenRouterPrices } from "./pi/openrouter-prices.ts";
 import { parsePaginationCursor } from "./tenant/shared.ts";
 import { getTenantStub } from "./tenant-rpc.ts";
-import type { Env } from "./types.ts";
+import { ApiError, type Env } from "./types.ts";
 
 export { v2ModelCatalog, type ModelCostSpec, type ModelCostTier, type ModelUnavailableReason, type V2ModelCatalogEntry };
 
@@ -32,7 +32,37 @@ export interface V2ModelView extends Omit<V2ModelCatalogEntry, "contextWindow" |
   retiredOn?: string;
 }
 
+export function modelListOptions(query: Record<string, string | undefined>) {
+  const { limit, cursor, detail, reasoning } = query;
+  const include = (query.include ?? "").split(",").map((v) => v.trim().toLowerCase());
+  if (reasoning !== undefined && reasoning !== "true" && reasoning !== "false") {
+    throw new ApiError(400, "invalid_request", "reasoning must be true or false");
+  }
+  const filters = {
+    provider: query.provider,
+    availableOnly: !include.includes("unavailable") && query.available !== "false",
+    keyScope: query.keyScope,
+    query: query.q,
+    reasoning: reasoning === undefined ? null : reasoning === "true",
+  };
+  if (detail !== undefined && detail !== "true" && detail !== "false") {
+    throw new ApiError(400, "invalid_request", "detail must be true or false");
+  }
+  if (limit !== undefined && (!/^\d+$/.test(limit) || !Number.isSafeInteger(Number(limit)) || Number(limit) < 1)) {
+    throw new ApiError(400, "invalid_request", "limit must be a positive integer");
+  }
+  // limit is capped at 100 (MODELS_PAGE_MAX).
+  return {
+    ...filters,
+    limit: limit === undefined ? undefined : Number(limit),
+    cursor,
+    detail: detail !== "false",
+  };
+}
+
 export interface V2ModelFilters {
+  /** Exact catalog ID, including tenant-defined entries. */
+  exactId?: string;
   provider?: string | null;
   availableOnly?: boolean;
   keyScope?: string | null;
@@ -47,6 +77,7 @@ export async function listV2Models(
   tenantId: string,
   options?: V2ModelFilters,
 ): Promise<V2ModelView[]> {
+  const exactId = options?.exactId;
   const rawFilter = options?.provider?.trim().toLowerCase() || null;
   const providerFilter = rawFilter === "google" ? "gemini" : rawFilter === "openai-responses" ? "openai" : rawFilter;
   const availableOnly = Boolean(options?.availableOnly);
@@ -56,7 +87,8 @@ export async function listV2Models(
   const [tenantProviders] = await Promise.all([
     getTenantStub(env, tenantId).listProviders(keyScope),
     // OpenRouter's live list (cached 6h, never throws) marks ids OpenRouter no longer serves.
-    !providerFilter || providerFilter === "openrouter" ? ensureOpenRouterPrices() : Promise.resolve(),
+    (exactId !== undefined ? exactId.startsWith("openrouter/") : !providerFilter || providerFilter === "openrouter")
+      ? ensureOpenRouterPrices() : Promise.resolve(),
   ]);
   const configured = new Set(tenantProviders.map((p) => p.provider.toLowerCase()));
 
@@ -66,7 +98,9 @@ export async function listV2Models(
     if (!id.startsWith("camelrun/") || id === "camelrun/default") continue;
     aliases.set(target, [...(aliases.get(target) ?? []), id]);
   }
-  const models: V2ModelView[] = v2ModelCatalog().map((m) => {
+  const catalog = v2ModelCatalog();
+  const entries = exactId !== undefined ? catalog.filter(m => m.id === exactId) : catalog;
+  const models: V2ModelView[] = entries.map((m) => {
     const names = aliases.get(m.id);
     const reason = modelUnavailableReason(m, env, configured, keyScope);
     const retirement = reason === "model_retired" ? modelRetirement(m.id) : undefined;
@@ -83,7 +117,7 @@ export async function listV2Models(
   for (const tp of tenantProviders) {
     for (const alias of Object.keys(tp.modelAliases ?? {})) {
       const id = `${tp.provider}/${alias}`;
-      if (seen.has(id)) continue;
+      if ((exactId !== undefined && id !== exactId) || seen.has(id)) continue;
       seen.add(id);
       // A tenant's own alias: listed with what the tenant declared about it (`models`), nothing guessed. Without a
       // declaration it cannot run (model_context_unknown), so it is listed as unavailable.

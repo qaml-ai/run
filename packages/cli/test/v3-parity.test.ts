@@ -51,6 +51,8 @@ function checkFlags(tool: V3Operation, help: string) {
 test("every /v3/mcp tool has a distinct CLI command on the same SDK route", async () => {
   assert.deepEqual(Object.keys(commands).sort(), Object.keys(v3Routes).sort());
   assert.deepEqual(sdkRoutes, v3Routes);
+  assert.equal(commands.list_models, "models list");
+  assert.equal(commands.get_model, "models get");
   for (const name of Object.keys(fields)) assert.ok(Object.hasOwn(commands, name), `Stale CLI fields for ${name}`);
   const seen = new Set<string>();
   for (const tool of Object.keys(commands) as V3Operation[]) {

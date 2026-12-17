@@ -38,6 +38,31 @@ camelrun_v3 sessions/ticket-41/messages '{"prompt":"What is a session?","wait":t
 Send another message to the same key to continue. Use a different key for a separate
 conversation. Session keys are unique across a tenant, including sessions from v2.
 
+## Models
+
+Use a team key or an OAuth grant with model or agent read access. Session tokens
+cannot read the team catalog.
+
+`GET /v3/models` returns `models`, `total`, `defaultModel` and the usual read metadata
+(`scope`, `coverage`, `nextCursor`). It lists usable models by default. Set
+`include=unavailable` or `available=false` to include the rest with an
+`unavailableReason`. Use `keyScope` to check availability against a named key set.
+Filter by `provider`, search IDs and aliases with `q`, or set `reasoning=true` or
+`false`. Set `detail=false` for compact rows. Pages default to 30 models and cap
+`limit` at 100. Repeat the filters with `cursor=nextCursor` until `nextCursor` is null.
+
+`GET /v3/models/azure%2Fgpt-6-luna` returns one full model with read metadata,
+even when unavailable. Encode the entire catalog ID as one path parameter.
+It accepts `keyScope` and returns 404 for an unknown ID. Use the row's `id` for
+lookup. Names in `aliases` are searchable with `q`. Pass the unescaped ID
+to the CLI or the hosted MCP tool `get_model`. The `list_models` tool accepts
+the same selectors as REST.
+
+```sh
+camelrun v3 models list --provider azure --include unavailable --all
+camelrun v3 models get azure/gpt-6-luna --key-scope research
+```
+
 ## Agents
 
 `POST /v3/agents` takes a required `slug`, optional display `name` (defaults to the slug)
@@ -452,6 +477,8 @@ MCP omits session tokens. The OpenAPI operation IDs match the tool names.
 | `POST /v3/webhooks/{id}/test` | `test_webhook` | Send a webhook test |
 | `DELETE /v3/webhooks/{id}` | `delete_webhook` | Delete a subscription |
 | `GET /v3/slots/history` | `get_slot_history` | Read slot and queue counts at peak demand and time at the limit |
+| `GET /v3/models` | `list_models` | List usable models or include unavailable models |
+| `GET /v3/models/{id}` | `get_model` | Read a model by URL-encoded catalog ID |
 | `POST /v3/agents` | `create_agent` | Create an agent |
 | `GET /v3/agents` | `list_agents` | List agents |
 | `GET /v3/agents/{agent}` | `get_agent` | Read defaults |

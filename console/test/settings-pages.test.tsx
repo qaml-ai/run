@@ -230,7 +230,7 @@ describe("model settings", () => {
     const own: Model = { ...includedModel, id: "openrouter/house", provider: "openrouter", modelId: "house", maxTokens: 16000, cost: null };
     vi.stubGlobal("fetch", vi.fn(async (path: string) => {
       if (path === "/console/v2/providers") return json({ providers: [] });
-      if (path === "/console/v2/models?include=unavailable") return json([own]);
+      if (path === "/console/v3/models?include=unavailable&limit=100") return json({ models: [own], nextCursor: null });
       throw new Error(`Unexpected request: ${path}`);
     }));
     render(<ModelsPage />);
@@ -262,7 +262,7 @@ describe("model settings", () => {
     };
     vi.stubGlobal("fetch", vi.fn(async (path: string) => {
       if (path === "/console/v2/providers") return json({ providers: [anthropicKey] });
-      if (path === "/console/v2/models?include=unavailable") return json([anthropicModel, includedModel, xaiModel, retiredModel]);
+      if (path === "/console/v3/models?include=unavailable&limit=100") return json({ models: [anthropicModel, includedModel, xaiModel, retiredModel], nextCursor: null });
       throw new Error(`Unexpected request: ${path}`);
     }));
     render(<ModelsPage />);
@@ -290,7 +290,7 @@ describe("model settings", () => {
     const providers: ProviderEntry[] = [];
     const fetch = vi.fn(async (path: string, init?: RequestInit) => {
       if (path === "/console/v2/providers") return json({ providers });
-      if (path === "/console/v2/models?include=unavailable") return json([xaiModel]);
+      if (path === "/console/v3/models?include=unavailable&limit=100") return json({ models: [xaiModel], nextCursor: null });
       if (path === "/console/v2/providers/xai" && init?.method === "PUT") {
         providers.push({ ...anthropicKey, provider: "xai" });
         return json({});
@@ -444,7 +444,7 @@ describe("default model", () => {
       }
       if (path === "/console/v2/me") return json(options.me ?? me);
       if (path === "/console/v2/providers") return json({ providers: [] });
-      if (path.startsWith("/console/v2/models")) return json([includedModel]);
+      if (path.startsWith("/console/v3/models")) return json({ models: [includedModel], nextCursor: null });
       const switched = /^\/console\/v2\/agents\/([^/]+)\/model$/.exec(path);
       if (switched && method === "PATCH") {
         const code = options.refuse?.[switched[1]];

@@ -35,16 +35,16 @@ Use epoch milliseconds with an exclusive end. The adapter adjusts inclusive endp
 default to last seen. Pass a page's `nextCursor` as `cursor`. `getRun` accepts a run ID alone in v3.
 Daily series (`groupBy: "day"`) come from one SQL query that counts runs ending in each local day.
 They are never checked against the index's start-time totals, and truncation comes from the SQL
-coverage alone. `listModels` still reads `/v2/models` because v3 has no models route. A result marked `indexedOnly` has no transcript or step detail.
+coverage alone. `listModels` walks the compact pages of `/v3/models`. Settings and pickers use `modelCatalog` for the full rows. A result marked `indexedOnly` has no transcript or step detail.
 
 `getSessionHistory`, `listSessionRuns`, `listPendingInputs`, `listSessionEvents` and
 `listSessionSchedules` read from `/v3/sessions/{id}`. History pages go back with `nextBefore`.
 Run events page forward with `nextAfter`.
 
-Four operations still use `/v2/agents/{id}` in `v3/v2-writes.ts`. The console proxy blocks the
-v3 POSTs for `answerInput`, `cancelRun` and `sendMessage`. An answer keeps the paused person's
-`actor`. `followSession` reads the latest cursor and opens the event stream on v2 because v3
-serves JSON pages only.
+The console proxy supports v3 session writes and SSE. The client still uses
+`/v2/agents/{id}` in `v3/v2-writes.ts` for `answerInput`, `cancelRun`, `sendMessage`
+and `followSession`. An answer keeps the paused person's `actor`. The stream starts
+at the latest cursor.
 
 The Issues page reads groups, detail and runs through v3 SQL. The `admission:queued` group and
 its runs filter use queued admission events. Issue IDs and state come from `listIssues`, and

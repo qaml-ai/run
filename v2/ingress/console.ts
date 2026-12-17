@@ -418,10 +418,13 @@ export function resolveSafeProxyTarget(
   origin: string,
 ): URL | null {
   if (!rawTargetPath.startsWith("/") || rawTargetPath.startsWith("//")) return null;
-  if (rawTargetPath.includes("\\") || rawTargetPath.includes("\0") || /%(?:2f|5c|00)/i.test(rawTargetPath)) {
+  // A catalog ID is one encoded parameter. Validate each component while forwarding the original URL.
+  const checkedPath = allowedPrefix === "/v3" && /^\/v3\/models\/[^/]+$/.test(rawTargetPath)
+    ? rawTargetPath.replace(/%2f/gi, "/") : rawTargetPath;
+  if (checkedPath.includes("\\") || checkedPath.includes("\0") || /%(?:2f|5c|00)/i.test(checkedPath)) {
     return null;
   }
-  for (const seg of rawTargetPath.split("/")) {
+  for (const seg of checkedPath.split("/")) {
     if (seg === "." || seg === "..") return null;
     let decodedSeg: string;
     try {
@@ -498,7 +501,7 @@ function isAllowedV3ConsoleRequest(method: string, path: string) {
   if (method === "POST") return path === "/v3/analytics/sql" ||
     /^\/v3\/(?:sessions\/[^/]+\/(?:messages|runs|inputs\/[^/]+|runs\/[^/]+\/cancel)|runs\/[^/]+\/cancel)$/.test(path);
   return (method === "GET" || method === "HEAD") &&
-    /^\/v3\/(?:agents|sessions|runs|people|goals|events|admission-events|slots|me|limits|billing|usage|experiments|webhooks|issues)(?:\/|$)/.test(path);
+    /^\/v3\/(?:models|agents|sessions|runs|people|goals|events|admission-events|slots|me|limits|billing|usage|experiments|webhooks|issues)(?:\/|$)/.test(path);
 }
 
 function jsonError(status: number, code: string, message: string,

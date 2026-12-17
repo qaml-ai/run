@@ -39,7 +39,7 @@ function sparseSessionRun(record: RunRecord): SessionRun {
   };
 }
 
-// Console ingress rejects v3 input replies. Keep the paused person's actor on the v2 reply.
+// Keep the paused person's actor on the v2 reply.
 export async function answerInput(sessionId: string, inputId: string, { approved, answer, message, actor }: InputAnswer,
   { keepalive }: { keepalive?: boolean } = {}) {
   const path = detail(agentPath(sessionId, "inputs"), inputId);
@@ -47,12 +47,10 @@ export async function answerInput(sessionId: string, inputId: string, { approved
   return sparseSessionRun(await request<RunRecord>(path, undefined, { body, keepalive }));
 }
 
-// Console ingress rejects v3 cancellation POSTs.
 export async function cancelRun(sessionId: string, runId: string) {
   return sparseSessionRun(await request<RunRecord>(cancelPath(sessionId, runId), undefined, { method: "POST" }));
 }
 
-// Console ingress rejects both v3 message and run creation POSTs.
 export async function sendMessage(sessionId: string, text: string) {
   const body: StartRun = { prompt: text, wait: false };
   return sparseSessionRun(await request<RunRecord>(agentPath(sessionId, "runs"), undefined, { body }));
@@ -90,7 +88,7 @@ async function consumeEvents(response: Response, onEvent: (event: SessionEvent) 
   }
 }
 
-// v3 events are JSON pages only. Get the latest cursor and follow it over SSE on v2.
+// Get the latest cursor and follow it over SSE on v2.
 export async function followSession(sessionId: string, onEvent: (event: SessionEvent) => void, signal: AbortSignal) {
   const path = agentPath(sessionId, "events");
   const { nextAfter } = await request<{ nextAfter: number }>(withQuery(path, { after: "latest" }), signal);

@@ -45,6 +45,11 @@ const bucketMs = { ...int, minimum: 1, maximum: Number.MAX_SAFE_INTEGER, default
 const slotGroup = { ...text, enum: ["tenant", "agent"] };
 const webhookEvents = { ...list(text), type: ["array", "null"] };
 const schemas = {
+  Model: object({
+    id: text, provider: text, modelId: text, aliases: list(text), reasoning: flag, contextWindow: nullableInt,
+    maxTokens: nullableInt, input: list(text), cost: { type: ["object", "null"] }, pricingNote: text, pricingUrl: text,
+    available: flag, unavailableReason: text, replacement: text, retiredOn: text,
+  }, "id", "provider", "modelId", "reasoning", "contextWindow", "cost", "available"),
   ReadMetadata: object({
     scope: object({ filters: object(), timeRange: object({ since: nullableInt, untilExclusive: nullableInt }) }),
     coverage: object({ source: text, sampled: flag, truncated: flag, note: text }),
@@ -181,6 +186,13 @@ const operations: Record<V3Operation, Operation> = {
   test_webhook: { summary: "Send a webhook test", result: object({ delivery: object() }) },
   delete_webhook: { summary: "Delete a subscription", result: object({ deleted: flag }) },
   create_agent: { summary: "Create an agent", body: object({ slug: text, name: text, ...config }, "slug"), result: ref("Agent") },
+  list_models: {
+    summary: "List usable models or include unavailable models",
+    query: { provider: text, q: text, available: flag, include: text, keyScope: text, reasoning: flag,
+      detail: { ...flag, default: true }, limit: { ...int, minimum: 1, default: 30, description: "Capped at 100" }, cursor: text },
+    result: object({ models: list(ref("Model")), total: int, defaultModel: text }, "models", "total", "defaultModel"),
+  },
+  get_model: { summary: "Read a model by URL-encoded catalog ID", query: { keyScope: text }, result: ref("Model") },
   list_agents: { summary: "List agents", result: object({ agents: list(ref("Agent")) }, "agents") },
   get_agent: { summary: "Read defaults", result: ref("Agent") },
   replace_agent: { summary: "Replace defaults", body: defaults, result: ref("Agent") },

@@ -63,6 +63,16 @@ describe("camelrun v3", () => {
     return JSON.parse(out);
   }
 
+  it("passes model selectors and encodes a complete model ID", async () => {
+    const list = await json("models", "list", "--key-scope", "work", "--no-available", "--no-detail", "--json");
+    const url = new URL(list.path, "http://localhost");
+    assert.equal(url.pathname, "/v3/models");
+    assert.deepEqual(Object.fromEntries(url.searchParams), { keyScope: "work", available: "false", detail: "false" });
+    assert.equal((await json("models", "get", "openrouter/org/model", "--key-scope", "work", "--json")).path,
+      "/v3/models/openrouter%2Forg%2Fmodel?keyScope=work");
+    assert.equal((await cli("models", "get", "../me")).code, 1);
+  });
+
   it("requires the matching SDK with the v3 export", () => {
     const cli = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
     const sdk = JSON.parse(readFileSync(new URL("../../../v2/sdk/package.json", import.meta.url), "utf8"));

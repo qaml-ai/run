@@ -56,7 +56,14 @@ test("console proxy enforces the v3 route allowlist and mutation checks", async 
     assert.equal((await send(method, path, { ...headers, origin: "https://other.example" })).status, 403, name);
   }
   assert.equal((await send("GET", "sessions/a%2Fb")).status, 400);
+  assert.equal((await send("GET", "models", {})).status, 401);
+  assert.equal((await send("POST", "models")).status, 405);
+  assert.equal((await send("GET", "models/a%2F..%2Fb")).status, 400);
   assert.deepEqual(forwarded, []);
+  for (const path of ["models?q=hello&keyScope=research", "models/azure%2Fgpt-6-luna"]) {
+    assert.equal((await send("GET", path)).status, 200);
+    assert.equal(forwarded.pop(), "GET " + ORIGIN + "/v3/" + path);
+  }
   // Like v2 and issue PATCH, a bearer can authenticate when no valid cookie is available.
   assert.equal((await send("POST", "sessions/id/messages", {
     ...headers, cookie: "cr_console=invalid", authorization: "Bearer " + apiKey,
