@@ -8,6 +8,7 @@ export const drawers = {
   person: lazyNamed(() => import("@/components/obs/drawers/person"), "PersonDrawer"),
   goal: lazyNamed(() => import("@/components/obs/drawers/goal"), "GoalDrawer"),
   runs: lazyNamed(() => import("@/components/obs/drawers/runs"), "RunsDrawer"),
+  change: lazyNamed(() => import("@/components/obs/drawers/change"), "ChangeDrawer"),
 };
 export type DrawerKind = typeof DRAWER_PARAMS[number];
 

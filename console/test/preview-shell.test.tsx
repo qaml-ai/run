@@ -10,6 +10,7 @@ import { navigate, useNavigationGuard, usePendingNavigation } from "@/lib/router
 import { closeDrawer, openDrawer } from "@/lib/drawers";
 import { useHomeState } from "@/lib/home-state";
 import { consumePreview, isPreview, setPreview, usePreview } from "@/lib/preview";
+import { waitForDrawerFocus } from "./drawer-fixtures";
 
 vi.mock("react-dom/client", () => ({ createRoot: () => ({ render: vi.fn() }) }));
 
@@ -36,6 +37,8 @@ beforeEach(() => {
     throw new Error("Unexpected request " + path);
   }));
 });
+
+afterAll(waitForDrawerFocus);
 
 afterEach(() => {
   cleanup();
@@ -87,7 +90,7 @@ it("keeps an unsaved definition mounted across another tab's switch until a full
   expect(location.pathname).toBe("/console/definitions");
   app.unmount();
   start("definitions");
-  await screen.findByText("The Agents page is being built");
+  await screen.findByRole("heading", { name: "Agents", level: 1 });
   expect(location.pathname).toBe("/console/agents");
 });
 
@@ -193,7 +196,7 @@ it("uses Home and the in-memory preference in both directions if writes throw", 
 
 it("does not request a legacy runtime agent while falling back from a preview definition", async () => {
   startPreview("agents/support-agent");
-  await screen.findByText("The agent page is being built");
+  await screen.findByRole("heading", { name: "support-agent" });
   vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new Error("blocked"); });
   await act(async () => setPreview(false));
   await screen.findByRole("heading", { name: "Overview" });
@@ -271,7 +274,9 @@ it("renders preview navigation and keeps the account switch available", async ()
 it("initializes preview on a direct gallery load", async () => {
   vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(640);
   vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(220);
-  startPreview("__gallery");
+  // Sign-in starts the lazy gallery import. Let it settle before looking for the heading.
+  await act(async () => { startPreview("__gallery"); });
+  await act(() => vi.dynamicImportSettled());
   expect(await screen.findByText("Charts")).toBeTruthy();
 });
 
@@ -448,8 +453,7 @@ it.each([true, false])("disables Copy and Connect until a selected agent is veri
 
 it("opens a marked agt_ definition without redirecting to a runtime session", async () => {
   startPreview("agents/agt_support?definition=1");
-  await screen.findByText("The agent page is being built");
-  expect(screen.getByRole("heading", { name: "agt_support" })).toBeTruthy();
+  expect(await screen.findByRole("heading", { name: "agt_support" })).toBeTruthy();
   expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).includes("/agents/agt_support"))).toBe(false);
 });
 
@@ -469,10 +473,9 @@ it("leaves the eval results selection alone across drawer operations", async () 
   expect(location.search).toBe("?set=abc&run=evr_123");
 });
 
-it("keeps the slug in the agent heading and uses the page name in its placeholder", async () => {
+it("keeps the slug in the agent heading and uses the page name in the tab title", async () => {
   startPreview("agents/support-agent");
-  expect(await screen.findByText("The agent page is being built")).toBeTruthy();
-  expect(screen.getByRole("heading", { name: "support-agent" })).toBeTruthy();
+  expect(await screen.findByRole("heading", { name: "support-agent" })).toBeTruthy();
   const crumb = within(screen.getByRole("navigation", { name: "Breadcrumb" }));
   expect(crumb.getByRole("link", { name: "Agents" }).getAttribute("href")).toBe("/console/agents");
   await waitFor(() => expect(document.title).toBe("support-agent · Agents · camelRun"));
@@ -690,7 +693,7 @@ it("remembers range and agent in the sidebar and both logo links, omitting day a
   const saved = "?range=30d&agent=support-agent";
   links(saved);
   await user.click(screen.getByRole("link", { name: "Agents" }));
-  await screen.findByText("The Agents page is being built");
+  await screen.findByRole("heading", { name: "Agents", level: 1 });
   links(saved);
   app.unmount();
   start("sessions");
