@@ -6,6 +6,7 @@ import { v2Api } from "@/lib/client/v2/adapter";
 import type * as Wire from "@/lib/client/v2/wire";
 
 const {
+  getRun, listHistory, findRuns, listRunErrors,
   getAgent, listAgents, listSessions, getSession, useSessionIndex, listRuns, summarizeRuns, listIssues, sql, listSteps, isAnalyticsUnavailable,
   listAdmissionEvents, summarizeAdmission, getPerson, listPeople, getGoal, listGoals, listEvents,
   getExperiment, getExperimentResults, listExperiments, getMe, getLimits, getBudget,
@@ -618,4 +619,195 @@ it("maps calls to ordered steps inside the requested time window", async () => {
     sql: "SELECT * FROM calls WHERE ts >= '2026-12-08T00:00:00.000Z' AND ts < '2026-12-15T00:00:00.000Z' AND run_id = 'r' ORDER BY started_at, call_id",
     limit: 50,
   });
+});
+
+it("fetches a single run with responses and maps session, steps and reconciled totals", async () => {
+  const metrics = {
+    inputTokens: 100, cachedInputTokens: 10, uncachedInputTokens: 90, cacheWriteTokens: 0,
+    outputTokens: 15, reasoningTokens: 0, costUsd: .05,
+  };
+  const record = {
+    id: "run/1", agentId: "agt_1", startedAt: since, endedAt: until, historyAfter: 0, status: "completed",
+    idempotencyKey: null, text: "Done", output: null, batchedInto: null, filesChanged: [], error: null,
+    inputs: [], toolCalls: [{ id: "step", name: "lookup", ok: true }], usage: { ...usage, vmMs: 0, agentMs: 100 },
+    responses: [{ ...metrics, index: 0, kind: "response", provider: "a", model: "m", byok: false }],
+    totals: { ...metrics, modelTokensCostUsd: .05, vmUsd: 0, agentTimeUsd: .0312, toolCostUsd: 0, costUsd: .0812, reconciles: true },
+  } satisfies Wire.RunRecord;
+  reply(record);
+  const result = await getRun({ session: "ticket/1", run: "run/1" });
+  expect(last("agents/ticket%2F1/runs/run%2F1")).toMatchObject({ method: "GET", query: { include: "responses" } });
+  expect(result).toMatchObject({
+    id: record.id, sessionId: "agt_1", historyAfter: 0, toolSteps: record.toolCalls, usage: { activeMs: 100 },
+    responses: record.responses, totals: { activeTimeUsd: .0312, reconciles: true },
+  });
+  expect(result.totals).not.toHaveProperty("agentTimeUsd");
+});
+
+it("reads history in both directions and keeps only the permitted message fields", async () => {
+  const base = { createdAt: since, runId: "r", tokensEst: 1 };
+  reply({
+    messages: [
+      { ...base, seq: 1, role: "user", content: { text: "Question", meta: { private: true } } },
+      { ...base, seq: 2, role: "assistant", content: { toolCalls: [
+        { id: "1", name: "a", argumentsJson: '{"x":1}', args: { x: 2 } },
+        { id: "2", name: "b", argumentsJson: "{bad", args: { y: 3 } },
+        { id: "3", name: "c", args: { z: false } }, { id: "4", name: "d", args: {} },
+      ] } },
+      { ...base, seq: 3, role: "tool", content: { text: "OK", toolCallId: "1", toolName: "a", isError: false } },
+    ], nextAfter: 3,
+  } satisfies Wire.History);
+  const result = await listHistory({ session: "a/b", after: 0, limit: 200 });
+  expect(last("agents/a%2Fb/history")).toMatchObject({ method: "GET", query: { after: "0", limit: "200" } });
+  expect(result).toEqual({
+    messages: [
+      { seq: 1, runId: "r", role: "user", at: since, text: "Question" },
+      { seq: 2, runId: "r", role: "assistant", at: since, stepCalls: [
+        { id: "1", name: "a", args: '{\n  "x": 1\n}' }, { id: "2", name: "b", args: "{bad" },
+        { id: "3", name: "c", args: '{\n  "z": false\n}' }, { id: "4", name: "d" },
+      ] },
+      { seq: 3, runId: "r", role: "tool", at: since, text: "OK", stepId: "1", toolName: "a", isError: false },
+    ], nextAfter: 3, nextBefore: null,
+  });
+  reply({ messages: [], nextBefore: 3, nextAfter: 4 });
+  expect((await listHistory({ session: "s", before: "latest" })).nextBefore).toBe(3);
+  expect(last("agents/s/history").query).toEqual({ before: "latest" });
+});
+
+function sqlReply<Row>(rows: Wire.Sql<Row>["rows"], cut = false) {
+  reply({
+    countName: "rows", count: rows.length, limit: 1000, truncated: cut, cut, rows, columns: [],
+    scope: { tenantId: "tenant", tables: ["runs"], limit: 1000, sql: "", oauthTotalsOnly: false },
+    coverage: { ...coverage, source: "iceberg" },
+  } satisfies Wire.Sql<Row>);
+}
+
+const runColumns = "run_id, agent_id, definition_slug, user_id, actor, status, ts, duration_ms, cost_usd, model, config_hash, error_code, error_summary";
+const failedCalls = "SELECT run_id, tool_name, error_category, started_at FROM calls WHERE call_kind = 'tool' AND ok = FALSE AND run_id IN ";
+const timeSql = "ts >= '2026-12-08T00:00:00.000Z' AND ts < '2026-12-15T00:00:00.000Z'";
+const recorded = {
+  run_id: "r'1", agent_id: "a", definition_slug: "support", user_id: "p", actor: "web", status: "failed",
+  ts: timed.since, duration_ms: 200, cost_usd: .03, model: "m", config_hash: "hash", error_code: "timeout", error_summary: "Timed out",
+} satisfies Wire.RecordedRunRow;
+
+it("scopes each SQL source to the same window and cross-filters status and agent counts", async () => {
+  sqlReply([recorded]);
+  sqlReply([
+    { status: "completed", definition_slug: "support", runs: 11 },
+    { status: "failed", definition_slug: "support", runs: 3 },
+    { status: "cancelled", definition_slug: "support", runs: 1 },
+    { status: "failed", definition_slug: "other", runs: 7 },
+    { status: "completed", definition_slug: "other", runs: 9 },
+  ] satisfies Wire.RunCount[], true);
+  sqlReply([{ run_id: recorded.run_id, tool_name: "create_refund", error_category: "timeout", started_at: timed.since }]);
+  const controller = new AbortController();
+  const result = await findRuns({
+    ...window, ids: ["r'1", "r2"], issue: "tool:'timeout", calledTool: "get'order", agent: "support",
+    session: "a", personId: "p", status: ["failed", "cancelled"], limit: 2, offset: 1,
+  }, controller.signal);
+  const common = " FROM runs WHERE " + timeSql + " AND run_id IN ('r''1', 'r2')" +
+    " AND run_id IN (SELECT run_id FROM errors WHERE issue_key = 'tool:''timeout' AND " + timeSql + ")" +
+    " AND run_id IN (SELECT run_id FROM calls WHERE call_kind = 'tool' AND tool_name = 'get''order' AND " + timeSql + ")" +
+    " AND agent_id = 'a' AND user_id = 'p'";
+  for (const [path, init] of fetcher.mock.calls) {
+    expect(path).toBe("/console/v2/analytics/sql");
+    expect(init.method).toBe("POST");
+    expect(init.signal).toBe(controller.signal);
+  }
+  expect(fetcher.mock.calls.map(([, init]) => JSON.parse(String(init.body)))).toEqual([
+    { sql: "SELECT " + runColumns + common + " AND definition_slug = 'support' AND status IN ('failed', 'cancelled')" +
+      " ORDER BY ts DESC, run_id DESC LIMIT 2 OFFSET 1", limit: 2 },
+    { sql: "SELECT status, definition_slug, COUNT(*) AS runs" + common + " GROUP BY 1, 2", limit: 1000 },
+    { sql: failedCalls + "('r''1') AND " + timeSql + " ORDER BY started_at", limit: 1000 },
+  ]);
+  expect(result).toMatchObject({
+    runs: [{ id: "r'1", sessionId: "a", agent: "support", personId: "p", actor: "web", status: "failed",
+      startedAt: since - 200, endedAt: since, durationMs: 200, costUsd: .03, model: "m", configHash: "hash",
+      errorCode: "timeout", errorSummary: "Timed out", failedTools: ["create_refund"], errorCategory: "timeout" }],
+    total: 4, byStatus: { completed: 11, failed: 3, cancelled: 1 }, byAgent: { support: 4, other: 7 },
+    truncated: true, coverage: { source: "iceberg", pipelineConfigured: { steps: false } },
+  });
+});
+
+it("locates runs without imposing a time window and preserves missing values", async () => {
+  sqlReply([{ ...recorded, duration_ms: null, user_id: null, error_code: "", error_summary: "" }]);
+  sqlReply([{ status: "failed", definition_slug: "support", runs: 1 }]);
+  sqlReply([]);
+  const result = await findRuns({ ids: ["r'1"], limit: 1 });
+  expect(fetcher.mock.calls.map(([, init]) => JSON.parse(String(init.body)).sql)).toEqual([
+    "SELECT " + runColumns + " FROM runs WHERE run_id IN ('r''1') ORDER BY ts DESC, run_id DESC LIMIT 1 OFFSET 0",
+    "SELECT status, definition_slug, COUNT(*) AS runs FROM runs WHERE run_id IN ('r''1') GROUP BY 1, 2",
+    failedCalls + "('r''1') ORDER BY started_at",
+  ]);
+  expect(result).toMatchObject({
+    runs: [{ startedAt: since, endedAt: since, durationMs: null, personId: "", errorCode: null, errorSummary: null,
+      failedTools: [], errorCategory: null }],
+    total: 1, byStatus: { completed: 0, failed: 1, cancelled: 0 }, byAgent: { support: 1 }, truncated: false,
+  });
+});
+
+it("groups interleaved failures by run, keeping the first category and distinct tools in call order", async () => {
+  sqlReply([recorded, { ...recorded, run_id: "r2", status: "completed" }]);
+  sqlReply([{ status: "failed", definition_slug: "support", runs: 1 }, { status: "completed", definition_slug: "support", runs: 1 }]);
+  sqlReply([
+    { run_id: "r2", tool_name: "lookup", error_category: "" },
+    { run_id: "r'1", tool_name: "refund", error_category: "timeout" },
+    { run_id: "r'1", tool_name: "alert", error_category: "tool_denied" },
+    { run_id: "r2", tool_name: "refund", error_category: "timeout" },
+    { run_id: "r'1", tool_name: "refund", error_category: "tool_execution" },
+  ].map((call, i) => ({ ...call, started_at: new Date(since + i).toISOString() })));
+  const { runs } = await findRuns({ limit: 2 });
+  expect(fetcher).toHaveBeenCalledTimes(3);
+  expect(JSON.parse(String(last("analytics/sql").body)).sql).toBe(failedCalls + "('r''1', 'r2') ORDER BY started_at");
+  expect(runs).toMatchObject([
+    { id: "r'1", failedTools: ["refund", "alert"], errorCategory: "timeout" },
+    { id: "r2", status: "completed", failedTools: ["lookup", "refund"], errorCategory: null },
+  ]);
+});
+
+it("skips the failed calls query on an empty page even when the total is positive", async () => {
+  sqlReply([]);
+  sqlReply([{ status: "failed", definition_slug: "support", runs: 1 }]);
+  expect(await findRuns({ limit: 1, offset: 1 })).toMatchObject({ runs: [], total: 1 });
+  expect(fetcher).toHaveBeenCalledTimes(2);
+});
+
+it("keeps one page-scoped calls query when the run IDs would exceed the SQL length limit", async () => {
+  const page = Array.from({ length: 350 }, (_, i) => ({ ...recorded, run_id: "run_" + i.toString(16).padStart(16, "0") }));
+  sqlReply(page);
+  sqlReply([{ status: "failed", definition_slug: "support", runs: 400 }]);
+  sqlReply([{ run_id: page[349].run_id, tool_name: "refund", error_category: "timeout", started_at: timed.since }]);
+  const { runs } = await findRuns({ ...window, issue: "timeout", status: ["failed"], limit: 350, offset: 25 });
+  expect(fetcher).toHaveBeenCalledTimes(3);
+  const pageIds = "SELECT run_id FROM runs WHERE " + timeSql +
+    " AND run_id IN (SELECT run_id FROM errors WHERE issue_key = 'timeout' AND " + timeSql + ")" +
+    " AND status IN ('failed') ORDER BY ts DESC, run_id DESC LIMIT 350 OFFSET 25";
+  expect(JSON.parse(String(last("analytics/sql").body)).sql).toBe(failedCalls + "(" + pageIds + ") AND " + timeSql + " ORDER BY started_at");
+  expect(runs.at(-1)).toMatchObject({ failedTools: ["refund"], errorCategory: "timeout" });
+});
+
+it("fails the whole page when analytics becomes unavailable reading failed calls", async () => {
+  sqlReply([recorded]);
+  sqlReply([{ status: "failed", definition_slug: "support", runs: 1 }]);
+  reply({ error: { code: "analytics_backend_unavailable", message: "Unavailable" } }, 503);
+  await expect(findRuns({ limit: 1 })).rejects.toMatchObject({ status: 503, code: "analytics_backend_unavailable" });
+});
+
+it("reads step errors in time order with optional bounds and surfaces analytics outages", async () => {
+  sqlReply([{
+    issue_key: "tool:timeout", layer: "tool", category: "timeout", tool_name: "lookup", error_summary: "Timed out",
+    recovered: true, call_id: "c", ts: timed.since,
+  } satisfies Wire.ErrorRow]);
+  const statement = "SELECT issue_key, layer, category, tool_name, error_summary, recovered, call_id, ts FROM errors WHERE run_id = 'r''1'";
+  expect(await listRunErrors({ runId: "r'1", ...window })).toEqual([{
+    issueKey: "tool:timeout", layer: "tool", category: "timeout", toolName: "lookup", summary: "Timed out",
+    recovered: true, stepId: "c", at: since,
+  }]);
+  expect(JSON.parse(String(last("analytics/sql").body))).toEqual({ sql: statement + " AND " + timeSql + " ORDER BY ts", limit: 1000 });
+  const unavailable = { error: { code: "analytics_backend_unavailable", message: "Unavailable" } };
+  reply(unavailable, 503);
+  expect(isAnalyticsUnavailable(await listRunErrors({ runId: "r'1" }).catch(e => e))).toBe(true);
+  expect(JSON.parse(String(last("analytics/sql").body)).sql).toBe(statement + " ORDER BY ts");
+  sqlReply([]);
+  reply(unavailable, 503);
+  expect(isAnalyticsUnavailable(await findRuns({ limit: 1 }).catch(e => e))).toBe(true);
 });

@@ -1,6 +1,6 @@
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeEach, expect, it, vi } from "vitest";
 import { App } from "@/main";
 import { CopyAsPrompt } from "@/components/obs/copy-as-prompt";
 import { ObsDrawer } from "@/components/obs/drawer";
@@ -31,6 +31,8 @@ beforeEach(() => {
   vi.stubGlobal("fetch", vi.fn(async (url: string) => {
     const path = url.replace("/console/v2/", "");
     if (path in responses) return Response.json(responses[path]);
+    if (path === "agents/agt_1/runs/x?include=responses" || path === "analytics/sql") return new Response(null, { status: 500 });
+    if (path === "users/p") return new Response(null, { status: 404 });
     throw new Error("Unexpected request " + path);
   }));
 });
@@ -43,6 +45,9 @@ afterEach(() => {
   sessionStorage.clear();
   history.replaceState(null, "", "/console/");
 });
+
+// Let the drawer's delayed focus check finish before jsdom removes document.
+afterAll(() => new Promise<void>(resolve => requestAnimationFrame(() => setTimeout(resolve, 150))));
 
 function start(path: string) {
   history.replaceState({ consoleIndex: 0 }, "", "/console/" + path);
@@ -502,9 +507,9 @@ it("redirects old links into a named session and opens the run drawer", async ()
   expect(await screen.findByText("The session page is being built")).toBeTruthy();
   expect(location.pathname).toBe("/console/sessions/agt_1/runs");
   await waitFor(() => expect(document.title).toBe("agt_1 · Sessions · camelRun"));
-  expect(await screen.findByRole("dialog", { name: "Run" })).toBeTruthy();
+  expect(await screen.findByRole("dialog", { name: "Couldn't load this run" })).toBeTruthy();
   const before = history.length;
-  expect(screen.getByText("The run drawer is being built")).toBeTruthy();
+  expect(fetch).toHaveBeenCalledWith("/console/v2/agents/agt_1/runs/x?include=responses", expect.objectContaining({ method: "GET" }));
   expect(screen.queryByRole("button", { name: "Turn off the preview" })).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "Close" }));
   expect(history.length).toBe(before);
@@ -521,14 +526,15 @@ it("stacks drawers in browser history with titles and closes on Back and Escape"
   render(<><button onClick={() => openDrawer("run", "x")}>Open</button><DrawerHost /></>);
   const opener = screen.getByRole("button", { name: "Open" });
   await userEvent.click(opener);
-  expect(await screen.findByText("The run drawer is being built")).toBeTruthy();
+  const runTitle = "Couldn't load this run";
+  expect(await screen.findByRole("dialog", { name: runTitle })).toBeTruthy();
   await waitFor(() => expect(document.activeElement?.getAttribute("data-slot")).toBe("sheet-body"));
   expect(screen.queryByText(/Back to/)).toBeNull();
   act(() => openDrawer("runs", "agent=a&status=failed"));
-  expect(await screen.findByText("The runs list is being built")).toBeTruthy();
+  expect(await screen.findByRole("dialog", { name: /failed runs in the last 7 days on a/i })).toBeTruthy();
   expect(location.search).toBe("?agent=a&runs=agent%3Da%26status%3Dfailed");
-  fireEvent.click(screen.getByRole("button", { name: "Run" }));
-  expect(await screen.findByText("The run drawer is being built")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: runTitle }));
+  expect(await screen.findByRole("dialog", { name: runTitle })).toBeTruthy();
   act(() => history.back());
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   await userEvent.click(opener);
@@ -809,7 +815,7 @@ it.each(["Close", "Escape"])("returns from in-app drawers with %s without insert
   act(() => openDrawer("issue", "one"));
   expect(await screen.findByText("The issue drawer is being built")).toBeTruthy();
   act(() => openDrawer("person", "p"));
-  expect(await screen.findByText("The person drawer is being built")).toBeTruthy();
+  expect(await screen.findByRole("dialog", { name: "Person not found" })).toBeTruthy();
   async function close() {
     if (method === "Close") await user.click(screen.getByRole("button", { name: "Close" }));
     else await user.keyboard("{Escape}");
