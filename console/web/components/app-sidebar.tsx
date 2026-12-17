@@ -1,4 +1,4 @@
-import { useRef, type ReactNode } from "react";
+import { Suspense, useRef, type ReactNode } from "react";
 import { ArrowRight, Menu, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent } from "@/components/ui/collapsible";
@@ -6,12 +6,14 @@ import { RunLogo } from "@/components/ui/logo";
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import { AccountMenu } from "@/components/account-menu";
 import { CreditChip, CreditRow } from "@/components/billing-banner";
-import { FootNav, MainNav, PreviewNav, SettingsNav } from "@/components/console-nav";
+import { FootNav, MainNav, SettingsNav } from "@/components/console-nav";
 import type { Billing, Me } from "@/lib/api";
 import type { Route } from "@/lib/nav";
 import type { Step } from "@/lib/onboarding";
 import { Link } from "@/lib/router";
-import { cn } from "@/lib/utils";
+import { cn, lazyNamed } from "@/lib/utils";
+
+const PreviewNav = lazyNamed(() => import("@/components/preview-nav"), "PreviewNav");
 
 export interface SidebarProps {
   route: Route;
@@ -98,7 +100,7 @@ export function SidebarContent({ route, me, billing, current, overviewTo, setup,
           <>
             <SetupCard steps={setup} active={starting} />
             {preview
-              ? <PreviewNav current={current} overviewTo={overviewTo} />
+              ? <Suspense fallback={null}><PreviewNav current={current} overviewTo={overviewTo} /></Suspense>
               : <MainNav current={current} overviewTo={overviewTo} needsYou={needsYou} />}
             <div className="relative min-h-6 flex-1">{nudge}</div>
             <FootNav />

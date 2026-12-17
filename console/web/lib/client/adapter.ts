@@ -6,7 +6,13 @@ import type {
   SqlResult, Steps, StepsQuery, SummaryQuery,
 } from "./types";
 
-/** Reads are standalone functions so hooks can pass them straight to useRead. */
+/**
+ * Reads are standalone functions so hooks can pass them straight to useRead.
+ * For runs and admissions, groupBy "day" means local YYYY-MM-DD calendar days. v2 takes
+ * each bucket from a separate summary's totals between consecutive local midnights,
+ * clipped to the half-open window. Days can be 23 or 25 hours. Whole-window totals
+ * come from the original summary so distinct counts and percentiles remain accurate.
+ */
 export interface ConsoleApi {
   listRuns(query: RunsQuery, signal?: AbortSignal): Promise<Runs>;
   summarizeRuns(query: SummaryQuery, signal?: AbortSignal): Promise<RunsSummary>;

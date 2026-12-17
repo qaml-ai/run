@@ -24,9 +24,9 @@ function filterSearch(source: string) {
   return query.size ? "?" + query : "";
 }
 
-/** The URL wins on Home. Elsewhere the Home links remember this tab's last filters for this team. */
-export function useHomeSearch(tenantId: string, preview: boolean, search?: string) {
-  const key = `camelrun.home:${tenantId}`;
+/** The URL wins on Home. Elsewhere the Home links remember this tab's last filters for this person and team. */
+export function useHomeSearch(scope: string, preview: boolean, search?: string) {
+  const key = `camelrun.home:${scope}`;
   const onHome = preview && search !== undefined;
   const suffix = preview ? filterSearch(search ?? savedSearch(key)) : "";
   useEffect(() => {

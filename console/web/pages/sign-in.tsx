@@ -58,8 +58,13 @@ export function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
   // Keep direct links from docs and old Settings bookmarks through provider sign-in.
   const path = usePath();
   const destination = redirectFor(path, location.search, location.hash) ?? path + location.search + location.hash;
-  const pageNext = /^(api-keys|models)(?:[?#]|$)/.test(destination) ? `/console/${destination}` : undefined;
-  const next = startNext(location.pathname, location.search) ?? (query.get("next") || pageNext);
+  // Carry a pending preview switch through sign-in without storing anything before we know the person.
+  const preview = query.get("preview");
+  const switching = preview === "on" || preview === "off";
+  const pageNext = switching && path === "sign-in" ? `/console/?preview=${preview}`
+    : switching || /^(api-keys|models)(?:[?#]|$)/.test(destination) ? `/console/${destination}` : undefined;
+  const start = startNext(location.pathname, location.search);
+  const next = start ? start + (switching ? `&preview=${preview}` : "") : query.get("next") || pageNext;
   const source = signupSource(location.search, document.referrer, location.origin);
   const methods = useApi<{
     github?: boolean;

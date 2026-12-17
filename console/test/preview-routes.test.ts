@@ -52,7 +52,7 @@ it("splits Agents and Sessions and preserves all five session tabs", () => {
     expect(routeFor(path, on)).toMatchObject({ page: "session", id: "agt_42", tab, nav: "sessions" });
     expect(documentTitle(path, false, "Support", on)).toBe("Support · Sessions · camelRun");
     expect(redirectFor("agents/" + suffix, "?run=x", "#a", on)).toBe(path + "?run=x#a");
-    expect(redirectFor(path, "?run=x", "#a", off)).toBe("agents/" + suffix + "?run=x#a");
+    expect(redirectFor(path, "?run=x", "#a", off)).toBeUndefined();
   }
   expect(routeFor("sessions/agt_42/no", on).page).toBe("not-found");
   expect(redirectFor("agents/support", "", "", on)).toBeUndefined();
@@ -86,16 +86,27 @@ it.each([
   ["", "?run=1&issue=2&person=3&goal=4&runs=5&keep=6", "?keep=6"],
   ["usage", "?range=today&agent=a", "usage?days=1"],
   ["usage", "?range=30d&day=2026-12-14", "usage?days=30"],
-  ["usage", "?range=7d&days=90", "usage"],
+  ["usage", "?range=7d&days=90", "usage?days=7"],
+  ["usage", "?tab=day", "usage?tab=day&days=7"],
+  ["sessions/agt_1/runs", "?run=run_1&issue=x", "agents/agt_1/runs?run=run_1"],
+  ["evals", "?set=a&run=evr_1", "evals?set=a&run=evr_1"],
+  ["experiments", "?agent=a&day=1&goal=b", "experiments?agent=a&day=1&goal=b"],
   ["spend", "?range=30d&agent=b", "usage?days=30"],
   ["issues", "?range=today&issue=1", "usage?days=1"],
-  ["outcomes", "?goal=2", "usage"],
+  ["outcomes", "?goal=2", "usage?days=7"],
   ["settings/billing", "?add=credit", "settings/billing?add=credit"],
 ])("leaves preview %s%s at its equivalent", (path, search, target) => {
   expect(previewOffPath(path, search)).toBe(target);
 });
 
-it.each(["sessions", "spend", "issues", "outcomes"])("opens shared preview path %s with preview off", path => {
-  expect(redirectFor(path, "?a=1", "#x")).toBe((path === "sessions" ? "agents" : "usage") + "?a=1#x");
+it.each(["sessions", "sessions/a", "sessions/a/runs", "spend", "issues", "outcomes"])("leaves %s not found with preview off", path => {
+  expect(routeFor(path, off).page).toBe("not-found");
+  expect(redirectFor(path, "?a=1", "#x")).toBeUndefined();
   expect(redirectFor(path, "?a=1", "#x", on)).toBeUndefined();
+});
+
+it("decodes preview identifiers exactly once and tolerates a malformed escape", () => {
+  expect(routeFor("sessions/a%252Bb", on).id).toBe("a%2Bb");
+  expect(routeFor("agents/a%2Bb", on).id).toBe("a+b");
+  expect(routeFor("sessions/a%2", on).id).toBe("a%2");
 });

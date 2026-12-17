@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { homeFilters } from "./home-filters";
+import { midnight, ymd } from "./local-day";
 import { routeFor, type HomeTab } from "./nav";
 import { navigate, usePath, useSearch } from "./router";
 import { formatDayRange } from "./time-words";
@@ -7,13 +8,6 @@ import { formatDayRange } from "./time-words";
 export const ranges = ["today", "7d", "30d"] as const;
 export type Range = typeof ranges[number];
 const labels = { today: "Today", "7d": "Last 7 days", "30d": "Last 30 days" };
-const two = (n: number) => String(n).padStart(2, "0");
-const ymd = (d: Date) => `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}`;
-
-// Calendar arithmetic, never multiples of 24 hours. Bounds are half-open.
-function midnight(date: Date, offset = 0) {
-  return new Date(date.getFullYear(), date.getMonth(), date.getDate() + offset);
-}
 
 export function rangeWindow(range: Range, now: number | Date, day?: string) {
   const today = new Date(now);

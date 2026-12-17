@@ -1,5 +1,6 @@
 import { HEAD_LIMIT, useAgentIndex, type AgentIndexState } from "../../agent-index";
 import { api as fetchApi, ApiError, type RunLimitsConfig } from "../../api";
+import { midnight, ymd } from "../../local-day";
 import type { ConsoleApi } from "../adapter";
 import type {
   Admission, AdmissionEvent, AdmissionKind, AdmissionQuery, AdmissionSummary, AdmissionSummaryQuery,
@@ -94,19 +95,51 @@ function entry({ agentKey, agentDeleted, distinctUsers, conversion, toolCalls, .
   } };
 }
 
+// The indexes group in UTC. Use only totals for local days, with the same filters and
+// inclusive wire end as the full read. Skip empty windows and reuse a single day's totals.
+async function localDays<T>(window: Bounds, totals: T, count: (row: T) => number,
+  read: (day: Bounds) => Promise<T>, limit = 50) {
+  const rows: (T & { key: string })[] = [];
+  let since = window.since;
+  while (count(totals) && since < window.until) {
+    const batch = [];
+    while (batch.length < 4 && since < window.until) {
+      const date = new Date(since);
+      const until = Math.min(+midnight(date, 1), window.until);
+      const single = since === window.since && until === window.until;
+      const result = single ? Promise.resolve(totals) : read({ since, until });
+      batch.push(result.then(row => ({ ...row, key: ymd(date) })));
+      since = until;
+    }
+    for (const row of await Promise.all(batch)) if (count(row)) rows.push(row);
+  }
+  // Both indexes rank non-empty groups by count, breaking ties by key, before applying the limit.
+  rows.sort((a, b) => count(b) - count(a) || a.key.localeCompare(b.key));
+  return { groups: rows.slice(0, limit), total: rows.length, limited: rows.length > limit };
+}
+
 async function summarizeRuns(query: SummaryQuery, signal?: AbortSignal): Promise<RunsSummary> {
   const params: Wire.SummaryQuery = { ...runFilters(query), groupBy: runGroups[query.groupBy] };
-  const path = withQuery(API.runsSummary, params);
-  const { scope, groups: rows, counts, totals, coverage, ...summary } = await request<Wire.Summary>(path, signal);
+  const read = (bounds: Bounds) => request<Wire.Summary>(withQuery(API.runsSummary, { ...params, ...inclusive(bounds) }), signal);
+  const { scope, groups: rows, counts, totals, coverage, ...summary } = await read(query);
   const { distinctUsers, ...rest } = counts;
-  return {
+  const result: RunsSummary = {
     ...summary, coverage: coverage && mapCoverage(coverage),
     groupBy: query.groupBy, scope: { ...runScope(scope), groupBy: query.groupBy },
     counts: { ...rest, distinctPeople: distinctUsers },
     window: { since: summary.window.since, until: summary.window.until + 1 },
     scannedWindow: { since: summary.scannedWindow.since, until: summary.scannedWindow.until + 1 },
-    totals: entry(totals), groups: rows.map(entry),
+    totals: entry(totals), groups: query.groupBy === "day" ? [] : rows.map(entry),
   };
+  if (query.groupBy === "day") {
+    const days = await localDays(result.scannedWindow, totals, row => row.runs, async day => (await read(day)).totals, query.limit);
+    result.groups = days.groups.map(entry);
+    result.counts.groupsTotal = days.total;
+    result.counts.groupsReturned = days.groups.length;
+    result.cut = result.truncated || days.limited;
+    if (result.coverage) result.coverage.truncated = result.cut;
+  }
+  return result;
 }
 
 async function listIssues(q: IssuesQuery, signal?: AbortSignal): Promise<Issues> {
@@ -208,7 +241,15 @@ async function listAdmissionEvents(q: AdmissionQuery, signal?: AbortSignal): Pro
 async function summarizeAdmission(q: AdmissionSummaryQuery, signal?: AbortSignal): Promise<AdmissionSummary> {
   const groupBy = q.groupBy === "session" ? "agent" : q.groupBy;
   const params: Wire.AdmissionSummaryQuery = { ...admissionFilters(q), groupBy };
-  const { scope, window, ...summary } = await request<Wire.AdmissionSummary>(withQuery(API.admissionSummary, params), signal);
+  const read = (bounds: Bounds) => request<Wire.AdmissionSummary>(withQuery(API.admissionSummary, { ...params, ...inclusive(bounds) }), signal);
+  const { scope, window, ...summary } = await read(q);
+  if (q.groupBy === "day") {
+    const days = await localDays(q, summary.totals, row => row.events, async day => (await read(day)).totals, q.limit);
+    summary.groups = days.groups;
+    summary.truncated = days.limited;
+    summary.cut = days.limited;
+    summary.coverage.truncated = days.limited;
+  }
   return {
     ...summary, groupBy: q.groupBy, scope: { ...admissionScope(scope), groupBy: q.groupBy },
     groups: summary.groups.map(row => q.groupBy === "kind" && row.key === "agent_busy" ? { ...row, key: "session_busy" } : row),

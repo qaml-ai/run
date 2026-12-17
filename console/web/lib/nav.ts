@@ -98,12 +98,15 @@ const NOT_FOUND: Route = { page: "not-found", area: "console", title: "Page not 
  */
 export function inviteToken(path: string): string | undefined {
   const match = /^invite\/([^/]+)$/.exec(path);
-  if (!match) return undefined;
+  return match ? decodeSegment(match[1]) : undefined;
+}
+
+function decodeSegment(segment: string) {
   try {
-    return decodeURIComponent(match[1]);
+    return decodeURIComponent(segment);
   } catch {
-    // A link cut off mid-escape ("%E2%8") still opens the invite page, which says the link doesn't work.
-    return match[1];
+    // Keep a link cut off mid-escape ("%E2%8") from throwing during routing.
+    return segment;
   }
 }
 
@@ -119,11 +122,11 @@ export function routeFor(path: string, { preview = false }: Options = {}): Route
     }
     if (path === "agents") return { page: "agents-next", area: "console", nav: "agents", title: "Agents" };
     if (section === "agents" && id && tab === undefined) {
-      return { page: "agent-next", area: "console", nav: "agents", id, title: "Agents" };
+      return { page: "agent-next", area: "console", nav: "agents", id: decodeSegment(id), title: "Agents" };
     }
     if (path === "sessions") return { page: "sessions", area: "console", nav: "sessions", title: "Sessions" };
     if (section === "sessions" && id && (tab === undefined || (AGENT_TABS as readonly string[]).includes(tab))) {
-      return { page: "session", area: "console", nav: "sessions", id, tab, title: "Sessions" };
+      return { page: "session", area: "console", nav: "sessions", id: decodeSegment(id), tab, title: "Sessions" };
     }
   }
   const one = (page: Page, nav: string | undefined, title: string): Route =>
@@ -202,8 +205,10 @@ function movedSettingsPage(value: string | null) {
  */
 export function redirectFor(path: string, search: string, hash = "", { preview = false }: Options = {}): string | undefined {
   if (preview) {
-    if (/^agents\/(agt_[^/]*|[^/]+\/[^/]+)$/.test(path)) return path.replace(/^agents/, "sessions") + search + hash;
     const query = new URLSearchParams(search);
+    if (/^agents\/[^/]+\/[^/]+$/.test(path) || (/^agents\/agt_[^/]*$/.test(path) && query.get("definition") !== "1")) {
+      return path.replace(/^agents/, "sessions") + search + hash;
+    }
     if (path === "agents" && query.has("show")) {
       if (query.get("show") === "needs-you") query.set("show", "waiting");
       return withQuery("sessions", query) + hash;
@@ -211,6 +216,8 @@ export function redirectFor(path: string, search: string, hash = "", { preview =
     if (path === "definitions") {
       const slug = query.get("edit");
       query.delete("edit");
+      // A definition can have exactly the same name as a legacy runtime agent ID.
+      if (slug?.startsWith("agt_")) query.set("definition", "1");
       return withQuery(slug ? `agents/${encodeURIComponent(slug)}` : "agents", query) + hash;
     }
     if (path === "usage" && query.has("days")) {
@@ -220,9 +227,6 @@ export function redirectFor(path: string, search: string, hash = "", { preview =
       else query.delete("range");
       return withQuery(path, query) + hash;
     }
-  } else {
-    if (/^sessions(?:\/[^/]+(?:\/[^/]+)?)?$/.test(path)) return path.replace(/^sessions/, "agents") + search + hash;
-    if (["spend", "issues", "outcomes"].includes(path)) return "usage" + search + hash;
   }
   const [section, id] = path.split("/");
   // Needs you became Waiting: old links open the Waiting filter.
@@ -257,22 +261,31 @@ export function redirectFor(path: string, search: string, hash = "", { preview =
 
 export const DRAWER_PARAMS = ["run", "issue", "person", "goal", "runs"] as const;
 
+export function ownsDrawers({ page }: Route) {
+  return page === "home" || page === "agents-next" || page === "agent-next" || page === "sessions" || page === "session";
+}
+
 /** Translate a known preview page when leaving it. Shared links can be ambiguous, especially /agents. */
 export function previewOffPath(path: string, search: string) {
-  const query = new URLSearchParams(search);
   const route = routeFor(path, { preview: true });
+  if (!ownsDrawers(route)) return path + search;
+  const query = new URLSearchParams(search);
   if (route.page === "agents-next" || route.page === "agent-next") {
     path = "definitions";
     query.delete("edit");
+    query.delete("definition");
   } else if (route.page === "sessions" || route.page === "session") {
     path = path.replace(/^sessions/, "agents");
   } else if (route.page === "home" && route.homeTab !== "overview") {
     path = "usage";
     const range = query.get("range");
-    if (range === "today" || range === "30d") query.set("days", range === "today" ? "1" : "30");
-    else query.delete("days");
+    query.set("days", range === "today" ? "1" : range === "30d" ? "30" : "7");
   }
-  for (const key of ["range", "agent", "day", ...DRAWER_PARAMS]) query.delete(key);
+  if (route.page === "home") for (const key of ["range", "agent", "day"]) query.delete(key);
+  for (const key of DRAWER_PARAMS) {
+    if (key === "run" && route.page === "session" && route.tab === "runs") continue;
+    query.delete(key);
+  }
   return withQuery(path, query);
 }
 

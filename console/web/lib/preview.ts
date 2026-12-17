@@ -1,22 +1,18 @@
 import { useSyncExternalStore } from "react";
+import type { Me } from "./api";
+import { nudgeAccount } from "./mcp-nudge";
 import { previewOffPath, redirectFor } from "./nav";
 import { navigate } from "./router";
 
-const key = "camelrun.preview";
 const changed = "camelrun:preview";
-const returnKey = "camelrun.preview.return";
-const currentUrl = () => location.pathname.slice("/console/".length) + location.search + location.hash;
-
-function preference() {
-  try {
-    return localStorage.getItem(key);
-  } catch {
-    return null;
-  }
-}
-
-export const isPreview = () => preference() === "new-console";
-const optedOut = () => preference() === "off";
+const enabled = "new-console";
+let key: string;
+let tabKey: string;
+let returnKey: string;
+// The mounted console only reads this snapshot. Another tab's storage writes take effect on reload.
+let preference: string | null = null;
+export const isPreview = () => preference === enabled;
+const optedOut = () => preference === "off";
 
 function returnUrl(current: string): string | undefined {
   try {
@@ -27,57 +23,77 @@ function returnUrl(current: string): string | undefined {
   }
 }
 
-function savePreview(on: boolean, from?: string) {
-  try {
-    if (from !== undefined) sessionStorage.setItem(returnKey, JSON.stringify({ from, to: currentUrl() }));
-    else sessionStorage.removeItem(returnKey);
-  } catch {
-    // Switching still works when session storage is blocked.
+function transition(on: boolean, search: string, persist: boolean) {
+  const path = location.pathname.slice("/console/".length).replace(/\/+$/, "");
+  const { hash } = location;
+  const current = path + search + hash;
+  const switching = on !== isPreview();
+  let target = current;
+  if (on) {
+    const saved = switching ? returnUrl(current) : undefined;
+    const translated = redirectFor(path, search, hash, { preview: true });
+    const section = switching ? path.replace(/^agents(?=\/|$)/, "sessions") : path;
+    target = saved ?? translated ?? section + search + hash;
+  } else if (switching || (path === "usage" && new URLSearchParams(search).has("range"))) {
+    target = previewOffPath(path, search) + hash;
   }
-  try {
-    localStorage.setItem(key, on ? "new-console" : "off");
-  } catch {
-    // Storage may be unavailable even when the console can load.
+
+  // Commit the URL and mode together, only after any unsaved-edits guard accepts the move.
+  function finish() {
+    preference = on ? enabled : "off";
+    if (persist) {
+      try {
+        localStorage.setItem(key, preference);
+      } catch {
+        // The snapshot is authoritative even when writes are blocked.
+      }
+    }
+    try {
+      sessionStorage.setItem(tabKey, preference);
+      if (switching && !on) sessionStorage.setItem(returnKey, JSON.stringify({ from: current, to: target }));
+      else if (switching) sessionStorage.removeItem(returnKey);
+    } catch {
+      // Switching still works without a saved return URL.
+    }
+    window.dispatchEvent(new CustomEvent(changed));
   }
-  window.dispatchEvent(new CustomEvent(changed));
+  navigate(target, { replace: true, onNavigate: finish });
 }
 
-/** In-app switches know which console the current URL belongs to. Respect unsaved edits on the way out. */
 export function setPreview(on: boolean) {
-  if (on === isPreview()) return;
-  const current = currentUrl();
-  const path = location.pathname.slice("/console/".length).replace(/\/+$/, "");
-  const { search, hash } = location;
-  const target = on
-    ? returnUrl(current) ?? redirectFor(path, search, hash, { preview: true }) ??
-      (path.replace(/^agents(?=\/|$)/, "sessions") + search + hash)
-    : previewOffPath(path, search) + hash;
-  // Don't save or consume a return URL if an unsaved-edits guard cancels the switch.
-  const finish = () => savePreview(on, on ? undefined : current);
-  if (target === current) finish();
-  else navigate(target, { replace: true, onNavigate: finish });
+  if (on !== isPreview()) transition(on, location.search, true);
 }
 
 function subscribe(update: () => void) {
-  const storage = (event: StorageEvent) => {
-    if (event.key === key || event.key === null) update();
-  };
   window.addEventListener(changed, update);
-  window.addEventListener("storage", storage);
-  return () => {
-    window.removeEventListener(changed, update);
-    window.removeEventListener("storage", storage);
-  };
+  return () => window.removeEventListener(changed, update);
 }
 
 export const usePreview = () => useSyncExternalStore(subscribe, isPreview);
 export const usePreviewOptedOut = () => useSyncExternalStore(subscribe, optedOut);
 
-export function consumePreview() {
+/** Once per signed-in load, before mounting a page. Only this tab knows which mode its URL came from. */
+export function consumePreview(me: Pick<Me, "accountId" | "tenantId">) {
+  const account = nudgeAccount(me);
+  key = `camelrun.preview:${account}`;
+  tabKey = `${key}:${me.tenantId}`;
+  returnKey = `camelrun.preview.return:${account}:${me.tenantId}`;
   const query = new URLSearchParams(location.search);
   const value = query.get("preview");
-  if (value !== "on" && value !== "off") return;
-  savePreview(value === "on");
-  query.delete("preview");
-  history.replaceState(history.state, "", location.pathname + (query.size ? "?" + query : "") + location.hash);
+  let stored = null;
+  let previous = null;
+  try { stored = localStorage.getItem(key); } catch { /* Private browsing. */ }
+  try { previous = sessionStorage.getItem(tabKey); } catch { /* No tab history. */ }
+  preference = previous ?? stored;
+  if (value === "on" || value === "off") {
+    // On a first visit, a shared preview URL has no previous mode to disambiguate /agents.
+    if (!preference && value === "on") preference = enabled;
+    query.delete("preview");
+    transition(value === "on", query.size ? "?" + query : "", true);
+  } else if (stored && previous && stored !== previous) {
+    transition(stored === enabled, location.search, false);
+  } else {
+    preference = stored;
+    try { sessionStorage.setItem(tabKey, preference ?? "off"); } catch { /* No tab history. */ }
+  }
 }

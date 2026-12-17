@@ -201,7 +201,7 @@ it("maps run filters and scope, including false, and passes opaque cursors intac
   expect(last("runs").query.cursor).toBe("pg+/=");
 });
 
-it("supports every summary grouping and maps counts, windows and conversions", async () => {
+it("supports non-calendar summary groupings and maps counts, windows and conversions", async () => {
   const entry = {
     ...usage, key: "all", runs: 4, completed: 3, failed: 1, cancelled: 0, active: 0, failureRate: .25,
     distinctUsers: 2, distinctActors: 3, goalHits: 1, toolCalls: 5, toolErrors: 1,
@@ -209,7 +209,7 @@ it("supports every summary grouping and maps counts, windows and conversions", a
     conversion: { goal: "resolved", eligibleUsers: 2, convertedUsers: 1, userConversionRate: .5,
       eligibleRuns: 4, convertedRuns: 1, runConversionRate: .25, hitsBySource: { runtime: 1, customer: 0, model: 0, unknown: 0 } },
   } satisfies Wire.Entry;
-  for (const groupBy of ["model", "session", "personId", "actor", "configHash", "errorCode", "day"] as const) {
+  for (const groupBy of ["model", "session", "personId", "actor", "configHash", "errorCode"] as const) {
     const wire = groupBy === "session" ? "agent" : groupBy === "personId" ? "userId" : groupBy;
     const group = groupBy === "session" ? { ...entry, key: "agt_1", agentKey: "ticket-1", agentDeleted: true, consoleUrl: null }
       : groupBy === "personId" ? { ...entry, key: "p", firstSeen: since, lastSeen: null, aliasCount: 1 } : entry;
@@ -231,6 +231,54 @@ it("supports every summary grouping and maps counts, windows and conversions", a
     if (groupBy === "session") expect(summary.groups[0]).toMatchObject({ sessionKey: "ticket-1", sessionDeleted: true, consoleUrl: null });
     if (groupBy === "personId") expect(summary.groups[0]).toMatchObject({ firstSeen: since, lastSeen: null, aliasCount: 1 });
   }
+});
+
+it.each([
+  [2, 8, "2026-03-08"], [10, 1, "2026-11-01"],
+] as const)("builds run and admission buckets from local midnights across DST (%i/%i)", async (month, day, key) => {
+  const local = (offset: number, hour = 0) => +new Date(2026, month, day + offset, hour);
+  const bounds = { since: local(-1, 21), until: local(1, 7) };
+  const times = [local(-1, 23), local(0), local(0, 21), local(0, 23), local(1), bounds.until];
+  const windows = [[bounds.since, bounds.until], [bounds.since, local(0)], [local(0), local(1)], [local(1), bounds.until]];
+  const signal = new AbortController().signal;
+  fetcher.mockImplementation(async url => {
+    const query = new URL(url, location.origin).searchParams;
+    const since = Number(query.get("since"));
+    const until = Number(query.get("until"));
+    const count = times.filter(t => t >= since && t <= until).length;
+    const common = {
+      window: { since, until }, scope: { filters: { agent: "agt_1" } }, groupBy: "day",
+      groups: [{ key: "UTC", runs: 99, events: 99 }], coverage, truncated: false,
+    };
+    return Response.json(url.includes("admission-events") ? {
+      ...common, count, totals: { events: count, p90WaitMs: count * 10 },
+    } : {
+      ...common, scannedWindow: { since, until }, counts: { matchedRuns: count, distinctUsers: 1 },
+      totals: { key: "all", runs: count, distinctUsers: 1, toolCalls: 2 * count },
+    });
+  });
+  const query = { ...bounds, session: "agt_1", groupBy: "day", limit: 1 } as const;
+  const runs = await summarizeRuns(query, signal);
+  expect(runs).toMatchObject({
+    groupBy: "day", scope: { groupBy: "day", filters: { session: "agt_1" } }, window: bounds,
+    totals: { runs: 5, distinctPeople: 1 }, groups: [{ key, runs: 3, toolSteps: 6 }],
+    counts: { groupsTotal: 3, groupsReturned: 1 }, cut: true, truncated: false, coverage: { truncated: true },
+  });
+  expect(await summarizeAdmission(query, signal)).toMatchObject({
+    window: bounds, totals: { events: 5, p90WaitMs: 50 }, groups: [{ key, events: 3, p90WaitMs: 30 }],
+    cut: true, truncated: true, coverage: { truncated: true },
+  });
+  expect(fetcher.mock.calls.map(([url, init]) => {
+    const query = new URL(url, location.origin).searchParams;
+    expect(query.get("agent")).toBe("agt_1");
+    expect(init.signal).toBe(signal);
+    return [Number(query.get("since")), Number(query.get("until")) + 1];
+  })).toEqual([...windows, ...windows]);
+  fetcher.mockClear();
+  const single = await summarizeRuns({ ...query, since: local(0), until: local(1) });
+  expect(single.groups).toMatchObject([{ key, runs: 3 }]);
+  expect(single.cut).toBe(false);
+  expect(fetcher).toHaveBeenCalledTimes(1);
 });
 
 it("preserves issue counts, coverage, example links and recovery filters", async () => {

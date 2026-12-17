@@ -49,13 +49,13 @@ export function useHomePromptAsk(text: string | undefined) {
   }, [setAsk, text]);
 }
 
-function homePrompt({ tab, range, agent, day, window }: HomeState, team?: string, ask?: string) {
+function homePrompt({ tab, range, day, window }: HomeState, agent?: string, team?: string, ask?: string) {
   // formatDayRange already includes both years for a span across New Year.
   const year = window.days[0].slice(0, 4);
   const dates = window.days.at(-1)!.startsWith(year) ? `${window.dates}, ${year}` : window.dates;
   const when = day ? `on ${formatDayRange(day, day)}, ${day.slice(0, 4)}`
     : `${range === "today" ? "" : "over the "}${window.label.toLowerCase()} (${dates})`;
-  const scope = agent ? `only the ${agent} agent` : "all agents";
+  const scope = agent ? `only the ${JSON.stringify(agent)} agent` : "all agents";
   const question = ask ?? (agent ? agentAsks : asks)[tab];
   return `Use the camelRun MCP server to look at ${team || "my camelRun account"} ${when}, ${scope}. ${question}`;
 }
@@ -114,7 +114,9 @@ export function HomePage({ team }: { team?: string }) {
   const missing = !!state.agent && !!slugs && !slugs.includes(state.agent);
   const { data: count, error, loading } = useIssueCount(state.window, state.agent);
   const connect = useMcpConnect();
-  const prompt = homePrompt(state, team, ask);
+  // Use the v2 definition slug grammar and a successful list read. The URL alone is untrusted.
+  const agent = state.agent && /^[A-Za-z0-9_.-]{1,128}$/.test(state.agent) && slugs?.includes(state.agent) ? state.agent : undefined;
+  const prompt = homePrompt(state, agent, team, ask);
   const rangeTrigger = useRef<HTMLButtonElement>(null);
   const agentTrigger = useRef<HTMLButtonElement>(null);
   const Tab = tabs[state.tab];

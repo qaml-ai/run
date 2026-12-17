@@ -57,6 +57,9 @@ describe("console sign-in routing", () => {
 
   it.each([
     ["/console/api-keys", "/console/api-keys"],
+    ["/console/issues?preview=on&range=today", "/console/issues?preview=on&range=today"],
+    ["/console/sign-in?preview=off", "/console/?preview=off"],
+    ["/console/?start=code&preview=on", "/console/?start=code&preview=on"],
     ["/console/settings#models", "/console/models"],
   ])("keeps %s through provider sign-in", async (url, destination) => {
     history.replaceState(null, "", url);

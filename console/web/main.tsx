@@ -24,7 +24,7 @@ import { retryUpdates, useUpdateStatus } from "@/lib/updating";
 import { setAgentIndexAccount, useAgentIndex } from "@/lib/agent-index";
 import { listedAgents } from "@/lib/agents";
 import { latestRunFailed } from "@/lib/status";
-import { documentTitle, inviteToken, PageNameContext, redirectFor, routeFor, type Route } from "@/lib/nav";
+import { documentTitle, inviteToken, ownsDrawers, PageNameContext, redirectFor, routeFor, type Route } from "@/lib/nav";
 import { finishSetup, homePage, setSetupAccount, startFrom, useOnboarding, useSetupClosed } from "@/lib/onboarding";
 import { navigate, usePath, useSearch } from "@/lib/router";
 import { isAdmin, roleOf, teamLabel, teamsOn } from "@/lib/team";
@@ -35,7 +35,6 @@ import "@fontsource-variable/figtree";
 import "@fontsource-variable/geist-mono";
 import "./style.css";
 
-consumePreview();
 reloadOnChunkError();
 syncSystemTheme();
 
@@ -173,7 +172,19 @@ function Session() {
       </LazyScreen>
     );
   }
-  return <Console me={me.data} />;
+  return <SignedIn key={`${nudgeAccount(me.data)}:${me.data.tenantId}`} me={me.data} />;
+}
+
+function SignedIn({ me }: { me: Me }) {
+  const initialized = useRef(false);
+  const [ready, setReady] = useState(false);
+  useLayoutEffect(() => {
+    if (initialized.current) return;
+    initialized.current = true;
+    consumePreview(me);
+    setReady(true);
+  }, [me]);
+  return ready ? <Console me={me} /> : <Spinner />;
 }
 
 function Suspended({ message }: { message: string }) {
@@ -255,7 +266,8 @@ function Console({ me }: { me: Me }) {
   const home = atHome ? homePage(search, { closed, ...onboarding }) : undefined;
   const starting = opened || home === "start";
   const showingHome = route.page === "home" && !redirect && (!atHome || home === "overview");
-  const homeSearch = useHomeSearch(me.tenantId, preview, showingHome ? search : undefined);
+  const account = nudgeAccount(me);
+  const homeSearch = useHomeSearch(`${account}:${me.tenantId}`, preview, showingHome ? search : undefined);
   useEffect(() => {
     if (onboarding.complete) finishSetup();
   }, [onboarding.complete]);
@@ -332,7 +344,6 @@ function Console({ me }: { me: Me }) {
     <NotFound />
   );
 
-  const account = nudgeAccount(me);
   const sidebar: SidebarProps = {
     route,
     me,
@@ -398,7 +409,7 @@ function Console({ me }: { me: Me }) {
             </div>
           </div>
         </main>
-        {preview && <PageErrorBoundary><Suspense fallback={null}><DrawerHost /></Suspense></PageErrorBoundary>}
+        {!starting && ownsDrawers(route) && <PageErrorBoundary><Suspense fallback={null}><DrawerHost /></Suspense></PageErrorBoundary>}
         <NavigationPrompt />
       </div>
     </McpConnectProvider>

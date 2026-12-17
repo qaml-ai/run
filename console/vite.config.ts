@@ -42,6 +42,15 @@ export default defineConfig({
     outDir: "../dist",
     emptyOutDir: true,
     rollupOptions: {
+      // Keep the shell's static dependencies together even when lazy pages share individual controls.
+      output: {
+        codeSplitting: {
+          groups: [
+            { name: "ui", tags: ["$initial"], test: /node_modules|preload-helper|web\/components\/ui\// },
+            { name: "shell", test: /web\/components\/app-sidebar\.tsx$/ },
+          ],
+        },
+      },
       input: {
         main: fileURLToPath(new URL("./web/index.html", import.meta.url)),
         admin: fileURLToPath(new URL("./web/admin.html", import.meta.url)),
