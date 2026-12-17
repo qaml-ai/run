@@ -1,9 +1,9 @@
 // Private HTTP contracts. Share fields that have the same names and units on both sides.
-import type { AgentSummary, AutoTopUp, LedgerEntry, MonthlyCapControl, RunLimitsConfig, RunStatus } from "../../api";
+import type { AgentSummary, AutoTopUp, LedgerEntry, MonthlyCapControl, RunLimitsConfig, RunStatus, StoredMessage } from "../../api";
 import type {
   AdmissionCounts, AdmissionEvent, AdmissionKind as Kind, AdmissionMetadata, Agent, AgentConfig, Bounds, Coverage as ProductCoverage, CursorPage,
   CustomerEvent, ExperimentDetail, Goal, Issue, Issues as ProductIssues, Layer, Limits, Me as Account, Origin as ProductOrigin, Page, People, Person,
-  PersonDetail, QueryScope, Run, RunFilters, RunsSummary, SessionDetail, SessionRun, SqlResult, SqlTable as ProductTable, SummaryEntry, TimeScope,
+  PersonDetail, QueryScope, RecordedRunStatus, Run, RunFilters, RunsSummary, SessionDetail, SessionRun, SqlResult, SqlTable as ProductTable, SummaryEntry, TimeScope,
 } from "../types";
 
 export type WebTools = {
@@ -25,6 +25,7 @@ export type AgentRow = AgentSummary & Required<Pick<AgentSummary, "running" | "n
 type AgentList = { agents: AgentRow[]; failures24h: { runs: number; agents: number } };
 export type Agents = AgentList & { counts: { total: number; needsInput: number; latestFailed: number } };
 export type AgentPage = AgentList & { total: number; nextCursor?: string };
+export type History = { messages: StoredMessage[]; nextAfter: number | null; nextBefore?: number | null };
 export type RunRecord = Omit<SessionRun, "sessionId" | "inputs" | "runLimits" | "toolSteps" | "usage" | "totals"> & {
   agentId: string; runLimits?: RunLimitsConfig | null;
   inputs: (Omit<SessionRun["inputs"][number], "stepId"> & { toolCallId: string })[];
@@ -143,6 +144,16 @@ export type Experiment = Omit<ExperimentDetail, "sessionId" | "sessionKey"> & { 
 export type Experiments = { experiments: Omit<Experiment, "candidate" | "confirmation" | "canUndo">[] };
 export type { ExperimentResults } from "../types";
 
+export type RecordedRunRow = {
+  run_id: string; agent_id: string; definition_slug: string; user_id: string | null; actor: string;
+  status: RecordedRunStatus; ts: string; duration_ms: number | null; cost_usd: number; model: string;
+  config_hash: string; error_code: string | null; error_summary: string | null;
+};
+export type RunCount = { status: RecordedRunStatus; definition_slug: string; runs: number };
+export type ErrorRow = {
+  issue_key: string; layer: string; category: string; tool_name: string; error_summary: string;
+  recovered: boolean; call_id: string; ts: string;
+};
 export type CallRow = {
   consoleUrl?: string; schema_version: number; record_id: string; ts: string; tenant_id: string;
   agent_id: string; run_id: string; call_id: string; parent_call_id: string; retry_of: string; attempt: number;
