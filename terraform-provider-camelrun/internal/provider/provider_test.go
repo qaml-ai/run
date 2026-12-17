@@ -38,8 +38,8 @@ func TestSchemasAreValid(t *testing.T) {
 	}
 	sort.Strings(resources)
 	sort.Strings(sources)
-	wantR := []string{"camelrun_agent", "camelrun_channel", "camelrun_definition", "camelrun_provider_key", "camelrun_repo", "camelrun_schedule", "camelrun_skill", "camelrun_token", "camelrun_webhook"}
-	wantD := []string{"camelrun_account", "camelrun_agent", "camelrun_agents", "camelrun_model", "camelrun_models"}
+	wantR := []string{"camelrun_agent", "camelrun_channel", "camelrun_definition", "camelrun_provider_key", "camelrun_repo", "camelrun_schedule", "camelrun_session", "camelrun_skill", "camelrun_token", "camelrun_webhook"}
+	wantD := []string{"camelrun_account", "camelrun_agent", "camelrun_agents", "camelrun_model", "camelrun_models", "camelrun_session"}
 	if !reflect.DeepEqual(resources, wantR) || !reflect.DeepEqual(sources, wantD) {
 		t.Fatalf("resources %v, data sources %v", resources, sources)
 	}
@@ -171,5 +171,35 @@ func TestFromAPIKeepsJSONFormatting(t *testing.T) {
 	}
 	if v := fromAPI(map[string]any{"type": "string"}, jsontypes.NormalizedType{}, prior); v.Equal(prior) {
 		t.Fatalf("different JSON kept")
+	}
+}
+
+func TestSessionMoveState(t *testing.T) {
+	server, err := testAccProviders["camelrun"]()
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := tfprotov6.MoveResourceStateRequest{
+		SourceProviderAddress: RegistryAddress,
+		SourceTypeName:        "camelrun_agent",
+		TargetTypeName:        "camelrun_session",
+		SourceState:           &tfprotov6.RawState{JSON: []byte(`{"id":"agt_example","key":"support","keep_repo_on_destroy":true,"headers_wo_version":2}`)},
+	}
+	resp, err := server.MoveResourceState(context.Background(), &req)
+	if err != nil || resp.TargetState == nil {
+		t.Fatalf("move failed: %v, %v", err, resp.Diagnostics)
+	}
+	state, err := resp.TargetState.Unmarshal(agentSchema().Type().TerraformType(context.Background()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := req.SourceState.Unmarshal(state.Type())
+	if err != nil || !state.Equal(want) {
+		t.Fatal("move changed session state")
+	}
+	req.SourceSchemaVersion = 1
+	resp, err = server.MoveResourceState(context.Background(), &req)
+	if err != nil || len(resp.Diagnostics) == 0 || resp.Diagnostics[0].Severity != tfprotov6.DiagnosticSeverityError {
+		t.Fatal("expected an error moving future agent state")
 	}
 }

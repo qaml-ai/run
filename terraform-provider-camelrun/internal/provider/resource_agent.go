@@ -122,15 +122,17 @@ func agentSchema() schema.Schema {
 		Optional: true, Computed: true, Default: booldefault.StaticBool(false),
 	}
 	return schema.Schema{
-		MarkdownDescription: "A durable keyed agent (`PUT /v2/agents/:key`). Destroying it starts camelRun's asynchronous " +
+		MarkdownDescription: "A durable session (a v2 agent) (`PUT /v2/agents/:key`). Destroying it starts camelRun's asynchronous " +
 			"deletion and waits until it finishes (up to 15 minutes): runs are cancelled, usage is settled, VMs are " +
-			"stopped and the agent's storage is wiped.\n\nImport by key or id: `terraform import camelrun_agent.x support` or `agt_...`.",
+			"stopped and the agent's storage is wiped.\n\nImport by key or id: `terraform import camelrun_session.x support` or `agt_...`.",
 		Attributes: attrs,
 	}
 }
 
 func (r *agentResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = agentSchema()
+	resp.Schema.MarkdownDescription = "Deprecated. Use `camelrun_session` and a `moved` block.\n\n" + strings.Replace(resp.Schema.MarkdownDescription, "camelrun_session.x", "camelrun_agent.x", 1)
+	resp.Schema.DeprecationMessage = "Use camelrun_session. Rename the resource and update references, then apply a moved block before the next major release.\n\nmoved {\n  from = camelrun_agent.x\n  to   = camelrun_session.x\n}"
 }
 
 func (r *agentResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {

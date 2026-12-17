@@ -17,7 +17,7 @@ Import with `<agent id or key>/<schedule id>`.
 
 ```terraform
 resource "camelrun_schedule" "daily_report" {
-  agent     = camelrun_agent.support.id
+  agent     = camelrun_session.support.id
   prompt    = "Summarize yesterday's tickets and post the report."
   cron      = "0 9 * * 1-5"
   time_zone = "America/Chicago"
@@ -29,7 +29,7 @@ resource "camelrun_schedule" "daily_report" {
 
 ### Required
 
-- `agent` (String) The agent's id or key (`camelrun_agent.x.id`). Changing it replaces the schedule.
+- `agent` (String) The agent's id or key (`camelrun_session.x.id`). Changing it replaces the schedule.
 - `prompt` (String) The run's prompt.
 
 ### Optional
@@ -53,6 +53,6 @@ Import is supported using the following syntax:
 The [`terraform import` command](https://developer.hashicorp.com/terraform/cli/commands/import) can be used, for example:
 
 ```shell
-# <agent id or key>/<schedule id>
-terraform import camelrun_schedule.daily_report support/sch_012345
+# Match agent exactly. Use the session ID for .id or the key for .key.
+terraform import camelrun_schedule.daily_report agt_0123456789abcdef/sch_012345
 ```

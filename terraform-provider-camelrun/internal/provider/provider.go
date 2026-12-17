@@ -53,7 +53,7 @@ func (p *camelrunProvider) Metadata(_ context.Context, _ provider.MetadataReques
 
 func (p *camelrunProvider) Schema(_ context.Context, _ provider.SchemaRequest, resp *provider.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "Manage [camelRun](https://run.camelai.com) agents, definitions, skills, repos, webhooks, " +
+		MarkdownDescription: "Manage [camelRun](https://run.camelai.com) sessions, definitions, skills, repos, webhooks, " +
 			"channels, schedules, API keys and provider keys as code, over camelRun's native `/v2` API.",
 		Attributes: map[string]schema.Attribute{
 			"api_key": schema.StringAttribute{
@@ -112,6 +112,7 @@ func (p *camelrunProvider) Configure(ctx context.Context, req provider.Configure
 func (p *camelrunProvider) Resources(_ context.Context) []func() resource.Resource {
 	return []func() resource.Resource{
 		NewAgentResource,
+		NewSessionResource,
 		NewDefinitionResource,
 		NewSkillResource,
 		NewRepoResource,
@@ -127,6 +128,7 @@ func (p *camelrunProvider) DataSources(_ context.Context) []func() datasource.Da
 	return []func() datasource.DataSource{
 		NewAccountDataSource,
 		NewAgentDataSource,
+		NewSessionDataSource,
 		NewAgentsDataSource,
 		NewModelDataSource,
 		NewModelsDataSource,

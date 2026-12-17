@@ -3,13 +3,13 @@
 page_title: "camelrun_definition Resource - camelrun"
 subcategory: ""
 description: |-
-  A definition: an agent configuration that agents (camelrun_agent.definition), channels and delegated children are made from (PUT /v2/definitions/:slug). The definition is exactly the fields set here: a field left out is not part of it.
+  A definition: an agent configuration that agents (camelrun_session.definition), channels and delegated children are made from (PUT /v2/definitions/:slug). The definition is exactly the fields set here: a field left out is not part of it.
   Import by slug: terraform import camelrun_definition.x support.
 ---
 
 # camelrun_definition (Resource)
 
-A definition: an agent configuration that agents (`camelrun_agent.definition`), channels and delegated children are made from (`PUT /v2/definitions/:slug`). The definition is exactly the fields set here: a field left out is not part of it.
+A definition: an agent configuration that agents (`camelrun_session.definition`), channels and delegated children are made from (`PUT /v2/definitions/:slug`). The definition is exactly the fields set here: a field left out is not part of it.
 
 Import by slug: `terraform import camelrun_definition.x support`.
 
@@ -25,7 +25,7 @@ resource "camelrun_definition" "triage" {
 }
 
 # Agents made from it take every field it sets, unless they set the field themselves.
-resource "camelrun_agent" "triage_eu" {
+resource "camelrun_session" "triage_eu" {
   key        = "triage-eu"
   definition = camelrun_definition.triage.slug
   language   = "de"

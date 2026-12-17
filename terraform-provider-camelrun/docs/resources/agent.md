@@ -3,13 +3,16 @@
 page_title: "camelrun_agent Resource - camelrun"
 subcategory: ""
 description: |-
-  A durable keyed agent (PUT /v2/agents/:key). Destroying it starts camelRun's asynchronous deletion and waits until it finishes (up to 15 minutes): runs are cancelled, usage is settled, VMs are stopped and the agent's storage is wiped.
+  Deprecated. Use camelrun_session and a moved block.
+  A durable session (a v2 agent) (PUT /v2/agents/:key). Destroying it starts camelRun's asynchronous deletion and waits until it finishes (up to 15 minutes): runs are cancelled, usage is settled, VMs are stopped and the agent's storage is wiped.
   Import by key or id: terraform import camelrun_agent.x support or agt_....
 ---
 
 # camelrun_agent (Resource)
 
-A durable keyed agent (`PUT /v2/agents/:key`). Destroying it starts camelRun's asynchronous deletion and waits until it finishes (up to 15 minutes): runs are cancelled, usage is settled, VMs are stopped and the agent's storage is wiped.
+Deprecated. Use `camelrun_session` and a `moved` block.
+
+A durable session (a v2 agent) (`PUT /v2/agents/:key`). Destroying it starts camelRun's asynchronous deletion and waits until it finishes (up to 15 minutes): runs are cancelled, usage is settled, VMs are stopped and the agent's storage is wiped.
 
 Import by key or id: `terraform import camelrun_agent.x support` or `agt_...`.
 
