@@ -238,11 +238,15 @@ async function commandHistory(api: Api, key: string, run: Json): Promise<StoredM
 // Watch summaries include nested completions and lose parentage. Assistant history preserves model order.
 function commandCalls(run: Json, history: StoredMessage[]) {
   const summaries: ToolCallSummary[] = Array.isArray(run.toolCalls) ? run.toolCalls : [];
-  const calls = history.flatMap(m => m.role === "assistant" ? m.content.toolCalls ?? [] : []);
-  return calls.map(({ id, name }) => {
+  const calls = history.flatMap(({ role, content }) => {
+    if (role !== "assistant") return [];
+    const interrupted = content.stopReason === "aborted" || content.stopReason === "error";
+    return (content.toolCalls ?? []).map(({ id, name }) => ({ id, name, interrupted }));
+  });
+  return calls.map(({ id, name, interrupted }) => {
     const result = history.find(m => m.role === "tool" && m.content.toolCallId === id && m.content.toolName === name)?.content;
     const ok = !!result && !result.isError && summaries.some(c => c.id === id && c.name === name && c.ok === true);
-    return { name, ok, result };
+    return { name, ok, result, interrupted };
   });
 }
 
@@ -271,7 +275,9 @@ async function verifyCommand(api: Api, key: string, run: Json, nonce: string, cr
     history = await commandHistory(api, key, run);
     const calls = commandCalls(run, history);
     // Only first_command measures the first model tool. The hourly probe can recover on a later attempt.
-    const candidates = createdAt === undefined ? calls : calls.slice(0, 1);
+    // Pi can persist partial tool blocks before retrying an interrupted generation. A result,
+    // even a failed one, means the tool actually ran and counts toward firstToolMs.
+    const candidates = createdAt === undefined ? calls : calls.filter(c => !c.interrupted || c.result).slice(0, 1);
     const executed = candidates.some(({ name, ok, result }) => ok && (
       (name === "bash" && result?.text?.trim() === nonce) ||
       (name === "codemode" && result?.nestedCalls?.some(c =>

@@ -279,6 +279,47 @@ test("the fresh-agent check times create to first command, records the speed col
   assert.deepEqual(point.doubles.slice(12), [4_000, 2_500, 900]);
 });
 
+for (const [stopReason, dispatched, passes] of [
+  ["aborted", false, true],
+  ["error", false, true],
+  ["aborted", true, false],
+  ["error", true, false],
+  ["toolUse", false, false],
+] as const) {
+  test(`first_command retry after ${stopReason} with ${dispatched ? "failed" : "missing"} first result`, async () => {
+    const { env, sent } = harness({ CANARY_FIRST_COMMAND_MINUTES: "15" });
+    const w = worker();
+    const first = { id: "partial", name: "bash" };
+    const call = async (request: Request) => {
+      const path = new URL(request.url).pathname;
+      const response = await w.call(request);
+      if (!path.startsWith("/v2/agents/canary-first-command-")) return response;
+      if (path.endsWith("/history")) {
+        const { messages } = await response.json() as { messages: unknown[] };
+        return Response.json({ messages: [
+          { runId: "run", role: "assistant", content: { stopReason, toolCalls: [first] } },
+          ...(dispatched ? [{ runId: "run", role: "tool", content: {
+            toolCallId: first.id, toolName: first.name, isError: true, text: "command failed",
+          } }] : []),
+          ...messages,
+        ] });
+      }
+      if (dispatched && path.endsWith("/runs")) {
+        const run = await response.json() as { toolCalls: unknown[] };
+        return Response.json({ ...run, toolCalls: [{ ...first, ok: false }, ...run.toolCalls] });
+      }
+      return response;
+    };
+    const results = await canary.runCanary(env, call, QUARTER_PAST);
+    const check = results.find(r => r.check === "first_command")!;
+    assert.equal(check.ok, passes);
+    assert.equal(check.code, passes ? undefined : "tool_failed");
+    assert.equal(sent.length, passes ? 0 : 1);
+    if (passes) assert.equal(check.speed?.firstToolMs, 4_000);
+    if (dispatched) assert.equal(check.diagnostics?.toolCalls[0]?.output, "command failed");
+  });
+}
+
 for (const [scenario, code] of [
   ["nested bash", undefined],
   ["nested bash after retry", undefined],
