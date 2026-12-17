@@ -1,4 +1,4 @@
-import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterAll, afterEach, beforeEach, expect, it, vi } from "vitest";
 import { DrawerHost } from "@/components/obs/drawer-host";
@@ -32,6 +32,7 @@ const another = row("another", 2, "completed", "Talk to a person", true);
 const plain = row("plain", 3, "completed", null, false);
 const failed = row("failed", 4, "failed", "What is my balance?", undefined, "balance");
 const stopped = row("stopped", 5, "cancelled", "Wrong order");
+const schedule = { ...row("schedule", 6, "completed", "Prepare the weekly sales report.", false), actor: "", personId: "" };
 const rows = [transfer, another, plain, failed, stopped];
 
 beforeEach(() => { vi.spyOn(Date, "now").mockReturnValue(now); });
@@ -45,6 +46,7 @@ afterAll(waitForDrawerFocus);
 
 type Options = {
   echo?: boolean; truncated?: boolean; aliases?: string[];
+  handoffReady?: Promise<void>;
   agents?: { slug: string; config: { handoffTools?: string[] } }[];
   messages?: Record<string, { runId: string; text: string }[]>;
 };
@@ -93,10 +95,11 @@ function index(data = rows, options: Options = {}) {
       const runs = data.filter(run => (!q.status || run.status === q.status) &&
         (filter === undefined || run.handedOff === filter));
       if (path === "runs") return Response.json({ scope, runs, count: runs.length, nextCursor: null });
+      if (filter && options.handoffReady) await options.handoffReady;
       const window = { since: +q.since, until: +q.until };
       const count = (status: string) => runs.filter(run => run.status === status).length;
       const totals = { runs: runs.length, failed: count("failed"), completed: count("completed"), cancelled: count("cancelled"), active: 0 };
-      const counts = { distinctPeople: new Set(runs.map(r => r.personId)).size };
+      const counts = { distinctPeople: new Set(runs.map(r => r.personId).filter(Boolean)).size };
       return Response.json({ scope, window, scannedWindow: window, counts, groups: [], totals, truncated });
     }
     throw new Error("Unexpected request " + url);
@@ -149,8 +152,8 @@ it.each([
   });
   const table = within(await screen.findByRole("table"));
   expect(table.queryByRole("columnheader", { name: "Agent" })).toBeNull();
-  const button = table.getByRole("button", { name: question });
-  expect(button.textContent).toBe(`“${question}”`);
+  const button = table.getByRole("button", { name: `“${question}”` });
+  expect(within(button).getByText(`“${question}”`, { selector: "span.truncate" })).toBeTruthy();
   const first = within(button.closest("tr")!);
   const tool = first.getByText("refund", { selector: "code" });
   expect(tool.closest('[data-slot="table-meta"]')?.textContent).toBe(email + "·refund failed before the handoff·support");
@@ -160,16 +163,45 @@ it.each([
   expect(untitled.nextElementSibling?.textContent).toBe("support");
   const menu = await statuses();
   const choices = menu.getAllByRole("menuitemradio");
-  expect(choices.map(item => item.textContent)).toEqual(["All statuses5", "Handed off2", "Completed1", "Failed1", "Stopped1"]);
-  expect(choices[1].querySelector('[class*="linear-gradient"]')).toBeTruthy();
+  expect(choices.map(item => item.textContent)).toEqual(["All statuses5", "Completed1", "Handed off2", "Failed1", "Stopped1"]);
+  expect(choices[2].querySelector('[class*="linear-gradient"]')).toBeTruthy();
   expect(choices[3].querySelector(".bg-destructive")).toBeTruthy();
   await userEvent.click(menu.getByRole("menuitemradio", { name: choice }));
-  await screen.findByRole("button", { name: "Clear filters" });
+  const clear = await screen.findByRole("button", { name: "Clear filters" });
+  expect(clear.parentElement?.textContent?.split(/\s*·\s*/)).toEqual(handedOff === "true"
+    ? ["2 runs", "1 person passed to your team", "Clear filters"] : ["1 run", "Clear filters"]);
   for (const endpoint of ["runs", "runs/summary"]) {
     expect(queries(endpoint).at(-1)).toMatchObject({ status: "completed", handedOff });
   }
   const filtered = within(await screen.findByRole("table"));
   expect(filtered.getAllByRole("button").map(b => b.textContent)).toEqual(names);
+});
+
+it("waits for the handoff summary before showing the title count, breakdown and status menu", async () => {
+  const handoffs = Promise.withResolvers<void>();
+  const queries = index(rows, { handoffReady: handoffs.promise });
+  show();
+  await screen.findByRole("table");
+  expect(queries("runs/summary").some(q => q.handedOff === "true")).toBe(true);
+  expect(screen.getByRole("heading", { name: "Runs in the last 7 days" })).toBeTruthy();
+  expect(screen.queryByText(/3 completed/)).toBeNull();
+  expect(screen.queryByRole("button", { name: "All statuses" })).toBeNull();
+  await act(async () => handoffs.resolve());
+  await screen.findByRole("heading", { name: "5 runs in the last 7 days" });
+  expect(screen.getByText("2 handed off · 1 completed · 1 failed · 1 stopped")).toBeTruthy();
+  expect(screen.getByRole("button", { name: "All statuses" })).toBeTruthy();
+});
+
+it.each([false, true])("counts distinct people only for a complete Handed off selection (truncated = %s)", async truncated => {
+  const third = { ...row("third", 3, "completed", "Need help", true), personId: "jules", actor: "Jules" };
+  index([transfer, another, third, { ...failed, personId: "kai", actor: "Kai" }], { truncated });
+  show();
+  await screen.findByText("3 handed off · 1 failed");
+  const menu = await statuses();
+  await userEvent.click(menu.getByRole("menuitemradio", { name: "Handed off 3" }));
+  const clear = await screen.findByRole("button", { name: "Clear filters" });
+  expect(clear.parentElement?.textContent?.split(/\s*·\s*/)).toEqual(truncated
+    ? ["3 runs", "Clear filters"] : ["3 runs", "2 people passed to your team", "Clear filters"]);
 });
 
 it("does not turn the entire index into handoffs when the summary ignores the filter", async () => {
@@ -217,15 +249,34 @@ it("explains an empty handoff list for a link from earlier today", async () => {
   expect(screen.getByText("A run is handed off when it ends with the agent's handoff tool, which passes the person to your team.")).toBeTruthy();
 });
 
-it("opens a goal's sample run from its quoted title or, without one, its person", async () => {
+it.each([
+  ["tool=refund", "refund", "1 run where refund failed in the last 7 days"],
+  ["errorCode=TIMEOUT", "TIMEOUT", "1 run failed with TIMEOUT in the last 7 days"],
+  ["model=provider/fast", "fast", "1 run used fast in the last 7 days"],
+])("formats the identifier in the %s heading and keeps the back link title plain", async (filter, identifier, title) => {
+  index([failed]);
+  show(filter);
+  const heading = await screen.findByRole("heading", { name: title });
+  expect(heading.querySelector("code")?.textContent).toBe(identifier);
+  expect(history.state.drawerTitle).toBe(title);
+});
+
+it("leaves a schedule unquoted and quotes a run with a person ID but no actor", async () => {
+  index([{ ...transfer, actor: "" }, schedule]);
+  show();
+  const table = within(await screen.findByRole("table"));
+  expect(table.getByRole("button", { name: `“${question}”` }).dataset.run).toBe("transfer");
+  expect(table.getByRole("button", { name: "Prepare the weekly sales report." }).dataset.run).toBe("schedule");
+});
+
+it("opens a goal's sample run from its quoted title, person or unquoted schedule prompt", async () => {
   const longTitle = "🐪".repeat(120);
-  index([{ ...transfer, title: longTitle }, plain]);
+  index([{ ...transfer, title: longTitle }, plain, schedule]);
   const { runs } = await api.listRuns({ since, until: now });
   history.replaceState({ consoleIndex: 0 }, "", "/console/outcomes?goal=refund");
-  render(<RunList runs={runs} total={2} now={now} onAll={vi.fn()} />);
-  const name = screen.getByRole("button", { name: longTitle + "…" });
-  expect(name.textContent).toBe(`“${longTitle}…”`);
-  expect([...name.querySelectorAll('[aria-hidden="true"]')].map(span => span.textContent)).toEqual(["“", "”"]);
+  render(<RunList runs={runs} total={runs.length} now={now} onAll={vi.fn()} />);
+  const name = screen.getByRole("button", { name: `“${longTitle}…”` });
+  expect(within(name).getByText(`“${longTitle}…”`, { selector: "span.truncate" })).toBeTruthy();
   const first = within(name.closest("tr")!);
   expect(first.getByText("Handed off")).toBeTruthy();
   expect(first.getByText(email + " · support")).toBeTruthy();
@@ -234,6 +285,8 @@ it("opens a goal's sample run from its quoted title or, without one, its person"
   expect(location.search).toBe("?run=transfer");
   await userEvent.click(screen.getByRole("button", { name: email }));
   expect(location.search).toBe("?run=plain");
+  await userEvent.click(screen.getByRole("button", { name: "Prepare the weekly sales report." }));
+  expect(location.search).toBe("?run=schedule");
 });
 
 function person(data: typeof rows, options?: Options) {
@@ -254,15 +307,15 @@ it("shows handoffs and the latest session results without reading history when e
   const order = within(handedOff.closest("li")!);
   expect(order.getByText("support")).toBeTruthy();
   expect(order.getByText("$0.08 in 7 days")).toBeTruthy();
-  expect(order.getByText(question).parentElement?.textContent).toBe(`“${question}”`);
+  expect(order.getByText(`“${question}”`)).toBeTruthy();
   expect(order.getByText("Idle").classList.contains("text-muted-foreground")).toBe(true);
   const failure = await sessions.findByText("Failed 4 hr ago");
   expect(failure.querySelector(".bg-destructive")).toBeTruthy();
   const balance = within(failure.closest("li")!);
   expect(balance.getByText("$0.02 in 7 days")).toBeTruthy();
-  expect(balance.getByText("What is my balance?").parentElement?.textContent).toBe("“What is my balance?”");
+  expect(balance.getByText("“What is my balance?”")).toBeTruthy();
   const table = within(screen.getByRole("table"));
-  const button = table.getByRole("button", { name: question });
+  const button = table.getByRole("button", { name: `“${question}”` });
   expect(button.nextElementSibling?.textContent).toBe("refund failed before the handoff");
   expect(table.queryByText(email, { exact: false })).toBeNull();
   expect(queries("runs")[0]).toMatchObject({ personId: "sam" });
@@ -280,7 +333,7 @@ it("reads one history per session with null titles and uses the latest run's fir
     ] },
   });
   const sessions = within(await screen.findByRole("region", { name: "Their sessions" }));
-  expect((await sessions.findByText(question)).parentElement?.textContent).toBe(`“${question}”`);
+  await sessions.findByText(`“${question}”`);
   const table = within(screen.getByRole("table"));
   expect(table.getAllByRole("button").map(b => b.textContent)).toEqual([
     `“${question}”`, "“Talk to a person”", "“Where is my order?”", "“What is my balance?”",
@@ -341,7 +394,7 @@ it.each([
   expect(within(await screen.findByRole("table")).getAllByRole("button")).toHaveLength(3);
 });
 
-it("sorts and marks the merged recorded choice as Handed off when it contains only handoffs", async () => {
+it("keeps an all-handoff recorded choice before Failed and shows its handoff marker", async () => {
   recorded(3);
   show("calledTool=refund");
   await screen.findByText("3 handed off · 1 failed");
@@ -349,8 +402,8 @@ it("sorts and marks the merged recorded choice as Handed off when it contains on
   const handoffs = menu.getByRole("menuitemradio", { name: "Handed off 3" });
   const failures = menu.getByRole("menuitemradio", { name: "Failed 1" });
   const choices = menu.getAllByRole("menuitemradio");
-  expect.soft(choices.indexOf(handoffs)).toBeLessThan(choices.indexOf(failures));
-  expect.soft(handoffs.querySelector('[class*="linear-gradient"]')).toBeTruthy();
+  expect(choices.indexOf(handoffs)).toBeLessThan(choices.indexOf(failures));
+  expect(handoffs.querySelector('[class*="linear-gradient"]')).toBeTruthy();
 });
 
 it("leaves the issue name to the back link when it already names the issue", async () => {

@@ -188,7 +188,7 @@ it("uses the sample history alone when SQL is absent, without guessing timings, 
     timed: false, modelCalls: null, modelCostUsd: null, toolCostUsd: null, runningCostUsd: null, totalCostUsd: .0812,
   });
   expect(result.rows).toMatchObject([
-    { name: "Person", text: "“Please refund this.”" },
+    { kind: "person", name: "", text: "Please refund this." },
     { kind: "model", name: "", text: "Called get_order_status" },
     { name: "get_order_status", input: undefined, text: "Paid", result: "Paid\nDetails" },
     { text: "Called create_refund twice" },

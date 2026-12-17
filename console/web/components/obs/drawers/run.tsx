@@ -35,9 +35,9 @@ const LIVE_MS = 5_000;
 /** Cut at the last whole word that fits. */
 function cut(text: string, max: number) {
   if (text.length <= max) return text;
-  const head = text.slice(0, max - 1);
-  const space = head.lastIndexOf(" ");
-  return (space > max / 2 ? head.slice(0, space) : head).replace(/[\s,;:.\-–—]+$/u, "") + "…";
+  // A word that ends right at the limit still fits before the "…".
+  const space = text.lastIndexOf(" ", max - 1);
+  return (space > max / 2 ? text.slice(0, space) : text.slice(0, max - 1)).replace(/[\s,;:.\-–—]+$/u, "") + "…";
 }
 
 export function RunDrawer({ value: runId }: { value: string }) {

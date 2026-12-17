@@ -61,12 +61,12 @@ afterAll(waitForDrawerFocus);
 
 type Options = {
   flatErrorOnce?: 404 | 503; analytics?: "down" | "empty" | "match"; indexedOnly?: boolean;
-  steps?: unknown[]; stepsErrorOnce?: 500 | 503; issueKeys?: string[]; messages?: boolean; onSession?: boolean;
+  steps?: unknown[]; stepsErrorOnce?: 500 | 503; issueKeys?: string[]; message?: string | null; onSession?: boolean;
 };
 
 // Unique IDs keep a prior SQL match out of the next pasted link's known-run cache.
 function open(run: RunRecord, options: Options = {}) {
-  const { analytics, indexedOnly, steps = [], issueKeys = [], messages = true, onSession } = options;
+  const { analytics, indexedOnly, steps = [], issueKeys = [], message = transcript, onSession } = options;
   let { flatErrorOnce, stepsErrorOnce } = options;
   const requests: string[] = [];
   const flat = "/console/v3/runs/" + run.id;
@@ -112,8 +112,8 @@ function open(run: RunRecord, options: Options = {}) {
     if (pathname === flat || pathname === nested) return Response.json(run);
     if (pathname === session) return Response.json({ id: sessionId, agent: run.agent, state: "idle", lastRun: run });
     if (pathname === session + "/history") return Response.json({
-      messages: messages ? [
-        { seq: 1, role: "user", runId: run.id, content: { text: transcript } },
+      messages: message ? [
+        { seq: 1, role: "user", runId: run.id, content: { text: message } },
         { seq: 2, role: "assistant", runId: run.id, content: { toolCalls: run.toolCalls } },
       ] : [], nextAfter: null,
     });
@@ -206,11 +206,29 @@ it.each([
 });
 
 it("uses a session in the URL directly and names a run with no message by its person", async () => {
-  const { requests, flat, nested } = open({ ...record("known"), title: null }, { messages: false, onSession: true });
+  const { requests, flat, nested } = open({ ...record("known"), title: null }, { message: null, onSession: true });
   await screen.findByRole("dialog", { name: "Run for Alex" });
   expect(requests).toContain(nested);
   expect(requests).not.toContain(flat);
   expect(requests.some(r => r.includes("FROM runs"))).toBe(false);
+});
+
+it("shows a schedule's unquoted prompt in the heading and the first step without a person's name", async () => {
+  const prompt = "Prepare the weekly sales report.";
+  open({ ...record("schedule"), actor: "", title: prompt }, { message: prompt });
+  expect((await screen.findByRole("heading", { name: prompt })).textContent).toBe(prompt);
+  const steps = within(screen.getByRole("region", { name: "Steps" }));
+  await steps.findByText(prompt);
+  expect(steps.getAllByRole("listitem")[0].textContent).toBe("Prompt" + prompt);
+});
+
+it("cuts the heading at a whole word, drops the trailing comma and keeps the full message in Steps", async () => {
+  const prefix = "Please resend the order confirmation and a copy of the original receipt for my records";
+  const message = prefix + ", including the tax breakdown.";
+  open({ ...record("long_title"), title: message }, { message });
+  const heading = await screen.findByRole("heading", { name: prefix + "…" });
+  expect(heading.textContent).toBe(`“${prefix}…”`);
+  await within(screen.getByRole("region", { name: "Steps" })).findByText(`“${message}”`);
 });
 
 it("names a failed tool from analytics when the pasted run has no tool steps", async () => {
@@ -231,11 +249,14 @@ it.each([["first", 0], ["unknown", 1]] as const)("marks and opens only the hando
   const mark = drawer.getByText("Handed off").querySelector('[aria-hidden="true"]')!;
   expect(mark.className).toContain("linear-gradient");
   expect(mark.className).toContain("50%");
+  expect(mark.className).toContain("_1px_");
   const status = drawer.getByRole("heading", { name: title }).previousElementSibling!;
   expect(status.textContent).toBe("Handed off·find_order failed before the handoff");
   expect(status.querySelector("code")?.textContent).toBe("find_order");
   const steps = within(drawer.getByRole("region", { name: "Steps" }));
-  expect(steps.getByText("Ended by handing off to your team")).toBeTruthy();
+  const note = steps.getByRole("heading", { name: "Steps" }).nextElementSibling!;
+  expect(note.textContent).toBe("Ended by handing off to your team with transfer");
+  expect(note.querySelector("code")?.textContent).toBe("transfer");
   const transfers = await steps.findAllByRole("button", { name: /^Tool transfer/ });
   expect(transfers).toHaveLength(2);
   const marked = steps.getAllByRole("listitem").filter(row => row.querySelector('[class*="linear-gradient"]'));
@@ -245,12 +266,15 @@ it.each([["first", 0], ["unknown", 1]] as const)("marks and opens only the hando
   expect(copy).toHaveBeenCalledWith(expect.stringContaining("say why it handed off, whether it should have, and what it cost."));
 });
 
-const kept = "Only its first message and summary are kept, usually because its session was deleted.";
+const gone = "Its conversation is gone, usually because its session was deleted.";
+const retainedSteps = gone + " Steps, times and costs come from analytics.";
 
 it("explains what remains without a Steps section when analytics has no steps for an indexed run", async () => {
   const { requests } = open(record("deleted"), { indexedOnly: true });
   await screen.findByRole("dialog", { name: title });
-  await screen.findByText(kept + " Analytics has no steps for it.");
+  await screen.findByText(gone + " Analytics has no steps for it either.");
+  const copy = screen.getByRole("button", { name: "Copy as prompt" });
+  expect(copy.nextElementSibling?.textContent).toBe("Its conversation is gone");
   expect(screen.queryByRole("heading", { name: "Steps" })).toBeNull();
   expect(screen.queryByRole("list")).toBeNull();
   expect(screen.queryByText("Took")).toBeNull();
@@ -264,10 +288,10 @@ it.each([
   [500, "Its steps couldn't load."],
 ] as const)("retries indexed steps after a %i without requesting the deleted session", async (status, note) => {
   const { requests } = open(record("steps_" + status), { indexedOnly: true, stepsErrorOnce: status, steps: [lookup] });
-  await screen.findByText(kept + " " + note);
+  await screen.findByText(gone + " " + note);
   expect(screen.queryByRole("heading", { name: "Steps" })).toBeNull();
   await userEvent.click(screen.getByRole("button", { name: "Try again" }));
-  await screen.findByText(kept + " These steps are from analytics.");
+  await screen.findByText(retainedSteps);
   expect(within(screen.getByRole("region", { name: "Steps" })).getByText("find_order")).toBeTruthy();
   expect(requests.filter(r => r.includes("/sessions/"))).toEqual([]);
 });
@@ -277,7 +301,8 @@ it("shows retained analytics steps for an indexed run and falls back to its agen
     indexedOnly: true, steps: [lookup],
   });
   await screen.findByRole("dialog", { name: "Run on support, Today, 12:00 PM" });
-  await screen.findByText("Only its summary is kept, usually because its session was deleted. These steps are from analytics.");
+  await screen.findByText(retainedSteps);
+  expect(screen.getByText("Its conversation is gone")).toBeTruthy();
   expect(screen.getByText("find_order")).toBeTruthy();
   expect(screen.queryByRole("link", { name: "Open session" })).toBeNull();
   expect(requests.filter(r => r.includes("/sessions/"))).toEqual([]);

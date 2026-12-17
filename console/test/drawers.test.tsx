@@ -382,7 +382,7 @@ it("uses the session in the path without a run lookup or an Open session link", 
   api.run = record(api.run.id, "failed", true);
   api.title = question.repeat(4);
   start(`sessions/${session}?run=${api.run.id}`);
-  const title = api.title.slice(0, 89) + "…";
+  const title = question.repeat(3) + "Please refund…";
   await screen.findByRole("dialog", { name: title });
   await screen.findByText("The run failed after this call");
   expect(screen.getByRole("heading", { name: title }).previousElementSibling?.textContent).toBe("Failed·create_refund timed out");
@@ -549,9 +549,12 @@ it("shows the same reason for a failed run in the index, the called-tool list an
   }
   await failedRow();
   act(() => openDrawer("runs", `${range}&calledTool=create_refund`));
-  await screen.findByRole("dialog", { name: "1 run called create_refund in the last 7 days" });
+  const title = "1 run called create_refund in the last 7 days";
+  const list = await screen.findByRole("heading", { name: title });
+  expect(list.querySelector("code")?.textContent).toBe("create_refund");
   await userEvent.click(await failedRow());
   const heading = await screen.findByRole("heading", { name: question });
+  expect(screen.getByRole("button", { name: title })).toBeTruthy();
   expect(heading.previousElementSibling?.textContent).toBe("Failed·" + reason);
   expect(heading.previousElementSibling?.querySelector("code")?.textContent).toBe("create_refund");
 });
@@ -587,7 +590,7 @@ it("omits the breakdown and status menu for a failed-only list and counts failed
   expect(screen.queryByRole("menuitemradio", { name: /shipping/ })).toBeNull();
   await userEvent.click(screen.getByRole("menuitemradio", { name: "support 2" }));
   const clear = await screen.findByRole("button", { name: "Clear filters" });
-  expect(clear.parentElement?.textContent).toBe("2 runs · Clear filters");
+  expect(clear.parentElement?.textContent).toMatch(/^2 runs\s*·\s*Clear filters$/);
   expect(within(screen.getByRole("table")).getAllByRole("button")).toHaveLength(2);
 });
 
@@ -609,7 +612,7 @@ it("restores the status, rows, scroll position and opened row's focus on Back fr
   await user.click(await screen.findByRole("menuitemradio", { name: "Failed 3" }));
   async function filtered() {
     const clear = await screen.findByRole("button", { name: "Clear filters" });
-    expect(clear.parentElement?.textContent).toBe("3 runs · Clear filters");
+    expect(clear.parentElement?.textContent).toMatch(/^3 runs\s*·\s*Clear filters$/);
     expect(history.state.runsUi.status).toBe("failed");
     expect(screen.getByRole("button", { name: "Failed" })).toBeTruthy();
     const table = within(screen.getByRole("table"));
@@ -655,7 +658,7 @@ it("clears an empty filter when the matching runs disappear after the menu opens
   await screen.findByText("No runs match these filters.");
   expect(screen.queryByRole("table")).toBeNull();
   const clear = screen.getByRole("button", { name: "Clear filters" });
-  expect(clear.parentElement?.textContent).toBe("0 runs · Clear filters");
+  expect(clear.parentElement?.textContent).toMatch(/^0 runs\s*·\s*Clear filters$/);
   await user.click(clear);
   const table = within(await screen.findByRole("table"));
   expect(table.getAllByText("Completed")).toHaveLength(10);
@@ -676,11 +679,11 @@ it("shows the person's email, spend, session and first message for each of their
   expect(sessions.queryByText(/\$/)).toBeNull();
   expect(sessions.getByRole("link", { name: "Open session" }).getAttribute("href")).toBe("/console/sessions/" + session);
   const runs = within(screen.getByRole("region", { name: "Their runs in the last 7 days" }));
-  await runs.findByRole("button", { name: question });
+  await runs.findByRole("button", { name: `“${question}”` });
   const buttons = runs.getAllByRole("button");
   expect(buttons.map(button => button.textContent)).toEqual(titles.map(title => `“${title}”`));
   expect(buttons.slice(0, 2).map(runMeta)).toEqual(["create_refund failed along the way", "create_refund timed out"]);
-  expect(sessions.getByText(question).parentElement?.textContent).toBe(`“${question}”`);
+  expect(sessions.getByText(`“${question}”`)).toBeTruthy();
   expect(sessions.getByText("Last run 1 hr ago")).toBeTruthy();
   expect(runs.queryByRole("columnheader", { name: "Agent" })).toBeNull();
 });
