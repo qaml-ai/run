@@ -57,13 +57,24 @@ edited; motifs pause offscreen and paint a still frame under reduced motion.
   the building blocks (API keys, Models, Definitions, Repositories, Integrations). At the foot: Docs, Settings, the Credit row, the
   account menu. The Credit row (and the phone top bar's credit chip) is one link to Billing in every state, with the
   red pixel when credit is low or gone; it never holds an Add credit button. While setup is open, Get started's
-  progress card sits above the nav ("1/3 · Next: Create an API key"). Once it's closed, the desktop sidebar's empty
-  room above Docs holds the coding-tool card (`components/mcp-nudge.tsx`): "Ask Claude Code" (the name rolls) over a
-  typed ask about the account's own agents, and "Add camelRun to your tool", which opens the steps to connect over MCP
-  (`components/mcp-connect.tsx`). It shows only where it fits, never over a page: whole from a 714px-tall window, just
-  the name and the link from 660px, none below. It goes for good on ×, once a step was copied,
-  or after three sessions unopened; the account menu's "Add to your coding tool" opens the same steps any time. The
-  desktop sidebar starts at 1024px; below that, a 56px top bar and the nav in a left sheet.
+  progress card sits above the nav ("1/3 · Next: Create an API key"). The desktop sidebar starts at 1024px; below that,
+  a 56px top bar and the nav in a left sheet.
+- **Coding-tool card** (`components/mcp-nudge.tsx`): once Get started is closed, a card floats over the page's
+  bottom-right corner, 24px above the window's foot, its right edge on the page column's at every width (a fixed frame
+  in `main.tsx` repeats the sidebar, the gutters and the `max-w-6xl` column, the preview's narrower ones included, and
+  lets clicks through around the card). It shows on every page from 1024px wide (not on phones: the steps happen in a
+  terminal) but the preview's Home, which offers the same beside its tabs. Covering the page is the point: closing it
+  is what gets it read, so it isn't tucked anywhere quiet. "Ask Claude Code" (the name rolls) over a typed ask about the
+  account's own agents, and "Add camelRun to your tool", which opens the steps to connect over MCP
+  (`components/mcp-connect.tsx`). 288px wide, at `z-40`, so dialogs, sheets, menus and tooltips cover it. It must read
+  as on top of the panels it covers: in light, popover's ground (the panels' own) with a deep two-layer ink shadow; in
+  dark, where shadows hardly show, `--muted`, a step lighter than the panels, with `border-strong` at 60%. It comes in
+  2.5s after the page, rising 8px as it fades (still under reduced motion), and never takes focus. While it shows, the
+  page keeps room at its foot (the card and 48px), so scrolled to the bottom nothing is left under it, and a bar stuck
+  to the window's foot rises above it by that room (`bottom-[var(--nudge-room,0px)]`; an agent's Save bar does below
+  1280px, where it runs under the card). It stays, visit after visit, until × (a name, no tooltip) or until a step was
+  copied and the dialog closed: per person, in this browser, in step across tabs. The account menu's "Add to your
+  coding tool" opens the same steps any time.
 - **Settings** opens on Billing (`/settings/billing`, then Team and Account). The sidebar swaps to its pages
   with "Back to console".
 - **Teams** show only when `/v2/me` has `team` (servers turn them on). They stay quiet for a team of one: Team is a

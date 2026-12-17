@@ -278,8 +278,10 @@ export function AgentSettings({ agent, draft, onDraftChange, onSaved, onClear, o
             </Collapsible>
           </Card>
 
+          {/* While the coding-tool card shows, the bar rises above it (`--nudge-room`). Below xl the bar runs the column's
+              width, to the edge the card ends on; from xl the card sits under Details instead. */}
           {(dirty || saved || error) && (
-            <div className="bg-background/95 supports-backdrop-filter:bg-background/80 sticky bottom-0 z-10 -mx-4 border-t px-4 py-3 backdrop-blur md:mx-0 md:border md:px-4">
+            <div className="bg-background/95 supports-backdrop-filter:bg-background/80 sticky bottom-0 z-10 -mx-4 border-t px-4 py-3 backdrop-blur max-xl:bottom-[var(--nudge-room,0px)] md:mx-0 md:border md:px-4">
               <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
                 <p role="status" className={cn("flex-1 text-[13px]/5", error && "text-destructive")}>
                   {error

@@ -36,8 +36,6 @@ export interface SidebarProps {
   starting: boolean;
   /** Agents whose latest run failed (not those waiting for a reply); undefined while unknown. */
   needsYou?: number;
-  /** Shown in the room between the nav and Docs, which it measures (the desktop sidebar's MCP nudge). */
-  nudge?: ReactNode;
 }
 
 /**
@@ -91,7 +89,7 @@ function SetupCard({ steps, active }: { steps?: Step[]; active: boolean }) {
 }
 
 /** The sidebar's whole column, for the desktop aside and the mobile sheet alike. */
-export function SidebarContent({ route, me, billing, current, overviewTo, setup, starting, needsYou, preview, nudge, end }: SidebarProps & { end?: ReactNode }) {
+export function SidebarContent({ route, me, billing, current, overviewTo, setup, starting, needsYou, preview, end }: SidebarProps & { end?: ReactNode }) {
   return (
     <div className="flex h-full flex-col">
       <div className="flex h-14 shrink-0 items-center px-5">
@@ -111,7 +109,7 @@ export function SidebarContent({ route, me, billing, current, overviewTo, setup,
                   <Suspense fallback={null}><PreviewNav current={current} overviewTo={overviewTo} /></Suspense>
                 </PreviewNavBoundary>
               : <MainNav current={current} overviewTo={overviewTo} needsYou={needsYou} />}
-            <div className="relative min-h-6 flex-1">{nudge}</div>
+            <div className="min-h-6 flex-1" />
             <FootNav />
           </>
         )}

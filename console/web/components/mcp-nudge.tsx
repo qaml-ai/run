@@ -1,35 +1,43 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState } from "react";
 import { ArrowRight, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useMcpConnect } from "@/components/mcp-connect";
 import type { AgentSummary } from "@/lib/api";
 import { useAgentIndex } from "@/lib/agent-index";
-import {
-  ASK_TOOLS, askPrompts, askText, countNudgeOpened, countNudgeSeen, endNudge, GENERAL_ASKS, NUDGE_ROOM, nudgeEnded,
-  nudgeForm, type Ask, type NudgeForm,
-} from "@/lib/mcp-nudge";
+import { ASK_TOOLS, askPrompts, askText, endNudge, GENERAL_ASKS, nudgeEnded, type Ask } from "@/lib/mcp-nudge";
 import { cn } from "@/lib/utils";
 
 /** The page settles before the card comes in, so it never competes with the page loading. */
 const APPEAR_MS = 2500;
+/** The card's distance from the window's bottom (its frame's `bottom-6`). Its right edge is the page column's. */
+const EDGE = 24;
+/** Scrolled to the bottom, the page's last content ends this far above the card. */
+const CLEARANCE = 24;
+/** The desktop sidebar's breakpoint (`lg`). On a phone there's no terminal to run the steps in. */
+const DESKTOP = "(min-width: 64rem)";
 const NAMES = ASK_TOOLS.map(item => item.name);
 const CARET = "bg-foreground ml-px inline-block h-[1.05em] w-[1.5px] translate-y-[0.18em]";
 
 /**
- * The nudge to use camelRun from a coding tool: a card at the foot of the sidebar's nav, where nothing else lives, so
- * it never covers a page. "Ask Claude Code" (the name rolls to Codex and Antigravity) over something you could ask it
- * about your own agents, typed out, and "Add camelRun to your tool", which opens the steps.
+ * The nudge to use camelRun from a coding tool: a card in the page's bottom-right corner, over the page, on a
+ * computer-size screen. The shell places it, 24px above the window's foot with its right edge on the page column's.
+ * Covering the page is the point: closing it is what gets it read. "Ask Claude Code" (the name rolls to Codex and
+ * Antigravity) over something you could ask it about your own agents, typed out, and "Add camelRun to your tool",
+ * which opens the steps.
  *
- * It shows once Get started is closed, on a desktop, where the sidebar has room: whole, or on a shorter window just
- * its name and the link, or not at all. It goes for good when closed with ×, when something was copied from the steps
- * and the dialog closed, or after three sessions in which it was seen and never opened. This browser remembers that per
- * account. The account menu opens the same steps any time.
+ * It shows once Get started is closed and stays, page after page and visit after visit, until it's closed with × or
+ * something was copied from the steps and the dialog closed. This browser remembers that per person. Dialogs, sheets
+ * and menus sit above it. While it shows, `onRoom` gets the room the page needs at its foot so its last content can
+ * scroll clear of the card. The account menu opens the same steps any time.
  */
-export function McpNudge({ account, eligible }: { account: string; eligible: boolean }) {
+export function McpNudge({ account, eligible, onRoom }: {
+  account: string;
+  eligible: boolean;
+  onRoom?: (px: number) => void;
+}) {
   const connect = useMcpConnect();
   const [ended, setEnded] = useState(() => nudgeEnded(account));
-  const { agents, error } = useAgentIndex();
-  const loaded = agents !== undefined || !!error;
+  const { agents } = useAgentIndex();
   const onEnded = useCallback(() => setEnded(true), []);
   useEffect(() => {
     const check = () => setEnded(nudgeEnded(account));
@@ -38,42 +46,43 @@ export function McpNudge({ account, eligible }: { account: string; eligible: boo
     return () => window.removeEventListener("storage", check);
   }, [account]);
 
-  if (ended || !eligible || !loaded || !connect || typeof ResizeObserver !== "function") return null;
-  return <NudgeCard account={account} agents={agents} onEnded={onEnded} />;
+  if (ended || !eligible || !connect || typeof ResizeObserver !== "function") return null;
+  return <NudgeCard account={account} agents={agents} onEnded={onEnded} onRoom={onRoom} />;
 }
 
-function NudgeCard({ account, agents, onEnded }: { account: string; agents?: AgentSummary[]; onEnded: () => void }) {
-  // A refresh of the agent list shouldn't restart the typing.
-  const [candidates] = useState(() => askPrompts(agents));
+function NudgeCard({ account, agents, onEnded, onRoom }: {
+  account: string;
+  agents?: AgentSummary[];
+  onEnded: () => void;
+  onRoom?: (px: number) => void;
+}) {
+  const [candidates, setCandidates] = useState<Ask[]>();
+  const shown = candidates !== undefined;
   const connect = useMcpConnect()!;
   const titleId = useId();
   const [hovered, setHovered] = useState(false);
   const [focused, setFocused] = useState(false);
-  const [appeared, setAppeared] = useState(false);
   const [leaving, setLeaving] = useState(false);
   const card = useRef<HTMLElement>(null);
   const quote = useRef<HTMLDivElement>(null);
-  const { fit, prompts } = useForm(card, quote, candidates);
+  const prompts = useFittingPrompts(quote, candidates);
   const { visible, reduced } = useCardEnvironment(card);
-  const available = visible && fit !== "hidden" && !connect.isOpen && !connect.finished && !leaving;
-  // Measure while invisible. Only time with room in an unobscured, foreground tab counts toward the entrance.
+  const available = visible && !connect.isOpen && !connect.finished && !leaving;
+  // Take the agent list once, at entrance. A slow read or a refresh mustn't restart the timer or the typing.
+  const enter = useEffectEvent(() => {
+    if (nudgeEnded(account)) onEnded();
+    else if (onScreen(card.current)) setCandidates(askPrompts(agents));
+  });
+  // Only time on a desktop-size window, in an unobscured foreground tab, counts toward the entrance.
   useEffect(() => {
-    if (!available || appeared) return;
-    const timer = setTimeout(() => {
-      if (nudgeEnded(account)) onEnded();
-      else if (pageVisible(card.current) && measureForm(card.current, quote.current) !== "hidden") setAppeared(true);
-    }, APPEAR_MS);
+    if (!available || shown) return;
+    const timer = setTimeout(enter, APPEAR_MS);
     return () => clearTimeout(timer);
-  }, [account, available, appeared, onEnded]);
-  useEffect(() => {
-    if (appeared && available && pageVisible(card.current)) countNudgeSeen(account);
-  }, [account, appeared, available]);
+  }, [account, available, shown]);
+  useRoom(card, shown, onRoom);
 
-  const form = appeared ? fit : "hidden";
-  const shown = form !== "hidden";
   const loop = useAskLoop(prompts, {
     enabled: !reduced,
-    compact: form === "compact",
     held: shown && (hovered || focused || connect.isOpen),
     frozen: !shown || !visible || leaving,
   });
@@ -120,24 +129,26 @@ function NudgeCard({ account, agents, onEnded }: { account: string; agents?: Age
     };
   }, [leaving, reduced, shown, visible, onEnded]);
 
-  const compact = form !== "full";
   return (
     <section
       ref={card}
       aria-labelledby={titleId}
       data-slot="mcp-nudge"
-      data-form={form}
       aria-hidden={!shown || undefined}
       inert={!shown || leaving}
+      // The shell's frame holds it over the page (z-40), below every dialog, sheet, menu and tooltip (z-50), and lets
+      // clicks through everywhere else. It has to read as on top of the panels it covers, which share its ground in
+      // light: a deep shadow lifts it there; in dark, where shadows hardly show, it's a step lighter with a firmer
+      // border. Gone below the desktop breakpoint, in case the window narrows after it came in.
       className={cn(
-        "group bg-card border-sidebar-border hover:border-strong hover:bg-accent absolute inset-x-0 border px-3 pt-2.5 pb-3 transition-colors motion-reduce:animate-none",
+        "group bg-popover text-popover-foreground hover:border-strong hover:bg-accent dark:bg-muted dark:border-strong/60 pointer-events-auto relative w-72 border px-4 pt-3.5 pb-4 shadow-[0_12px_32px_-8px_rgb(17_17_19/.22),0_2px_6px_rgb(17_17_19/.08)] transition-colors max-lg:hidden motion-reduce:animate-none dark:shadow-[0_12px_32px_-8px_rgb(0_0_0/.7),0_2px_6px_rgb(0_0_0/.5)]",
         !shown
           ? "invisible"
           : leaving
             ? "animate-out fade-out-0 slide-out-to-bottom-1 duration-200 ease-in"
             : "animate-in fade-in-0 slide-in-from-bottom-2 duration-500 ease-out",
       )}
-      style={{ bottom: NUDGE_ROOM.below, animationFillMode: leaving ? "forwards" : undefined }}
+      style={{ animationFillMode: leaving ? "forwards" : undefined }}
       onAnimationEnd={event => {
         if (leaving && event.target === event.currentTarget && event.animationName !== "enter") onEnded();
       }}
@@ -148,36 +159,31 @@ function NudgeCard({ account, agents, onEnded }: { account: string; agents?: Age
         if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) setFocused(false);
       }}
     >
-      <h2 id={titleId} className="flex min-w-0 items-center gap-x-[0.28em] pr-7 text-[13px]/5 font-semibold">
+      <h2 id={titleId} className="flex min-w-0 items-center gap-x-[0.28em] pr-7 text-sm/6 font-semibold">
         <span aria-hidden="true">Ask</span>
         <WordRoll words={NAMES} index={loop.index} still={reduced} />
         <span className="sr-only">Ask Claude Code, Codex or Antigravity</span>
       </h2>
-      {/* The short form is the whole one without this block. Out of the flow there, but still laid out, so the card can
-          tell how tall its whole form would be. */}
-      <div ref={quote} aria-hidden="true" className={cn("pt-1.5 pb-2", compact && "invisible absolute inset-x-3 top-0")}>
-        <TypedQuote prompts={prompts} loop={compact ? REST : loop} />
+      <div ref={quote} aria-hidden="true" className="pt-1 pb-3">
+        <TypedQuote prompts={prompts} loop={loop} />
       </div>
       <p className="sr-only">{`For example: “${askText(prompts[0])}”`}</p>
       <button
         type="button"
         // The whole card opens the steps: this button's box stretches over it (the × sits above).
-        className="focus-visible:after:ring-ring focus-visible:after:ring-offset-sidebar mt-0.5 flex cursor-pointer items-center gap-1.5 text-[13px]/5 font-medium outline-none after:absolute after:inset-0 after:content-[''] focus-visible:after:ring-2 focus-visible:after:ring-offset-2"
-        onClick={() => {
-          countNudgeOpened(account);
-          connect.open({ tool: ASK_TOOLS[loop.index].tool, prompt: askText(prompts[loop.index]) });
-        }}
+        className="focus-visible:after:ring-ring focus-visible:after:ring-offset-popover flex cursor-pointer items-center gap-1.5 text-[13px]/5 font-medium outline-none after:absolute after:inset-0 after:content-[''] focus-visible:after:ring-2 focus-visible:after:ring-offset-2"
+        onClick={() => connect.open({ fromCard: true, tool: ASK_TOOLS[loop.index].tool, prompt: askText(prompts[loop.index]) })}
       >
         Add camelRun to your tool
         <ArrowRight aria-hidden="true" className="size-3.5 transition-transform group-hover:translate-x-0.5 motion-reduce:transition-none" />
       </button>
       {/* After the button in the tab order, so a keyboard reaches what the card offers before its ×. Closing is for
-          good; the account menu keeps the steps. */}
+          good; the account menu keeps the steps. No tooltip: the × says what it does. */}
       <Button
         variant="ghost"
         size="icon-sm"
         aria-label="Close"
-        className="text-muted-foreground hover:text-foreground absolute top-2 right-1.5 z-10 size-6"
+        className="text-muted-foreground hover:text-foreground absolute top-2.5 right-2 z-10 size-7"
         onClick={() => {
           endNudge(account, "dismissed");
           leave();
@@ -187,6 +193,30 @@ function NudgeCard({ account, agents, onEnded }: { account: string; agents?: Age
       </Button>
     </section>
   );
+}
+
+/**
+ * While the card shows, the page keeps room at its foot as tall as the card and its margins, so scrolled to the bottom
+ * nothing is left under it. Below the desktop breakpoint the card isn't laid out, and asks for none.
+ */
+function useRoom(card: React.RefObject<HTMLElement | null>, shown: boolean, onRoom?: (px: number) => void) {
+  useLayoutEffect(() => {
+    const element = card.current;
+    if (!onRoom || !element || !shown) return;
+    const measure = () => onRoom(element.offsetHeight ? element.offsetHeight + EDGE + CLEARANCE : 0);
+    let observer: ResizeObserver | undefined;
+    try {
+      observer = new ResizeObserver(measure);
+      observer.observe(element);
+    } catch {
+      // Without it, the room is measured once.
+    }
+    measure();
+    return () => {
+      observer?.disconnect();
+      onRoom(0);
+    };
+  }, [card, shown, onRoom]);
 }
 
 /**
@@ -233,7 +263,7 @@ function AskLines({ ask, chars }: { ask: Ask; chars: number }) {
 type AskPhase = "wait" | "typing" | "hold" | "clear" | "rest";
 interface AskLoop { index: number; chars: number; phase: AskPhase }
 
-/** The loop plays once per page load: back from Settings or Get started, the card rests on its first ask. */
+/** The loop plays once per page load: back from Get started, the card rests on its first ask. */
 let loopPlayed = false;
 
 /** Before the first ask types: the card's own entrance finishes first. */
@@ -247,8 +277,8 @@ const REST: AskLoop = { index: 0, chars: Infinity, phase: "rest" };
  * Types each ask out, holds it and clears it, once round, then rests on the first. Hover, focus or an open dialog
  * settle the current ask, even mid-fade. A hidden tab or card freezes it.
  */
-function useAskLoop(prompts: Ask[], { enabled, compact, held, frozen }: {
-  enabled: boolean; compact: boolean; held: boolean; frozen: boolean;
+function useAskLoop(prompts: Ask[], { enabled, held, frozen }: {
+  enabled: boolean; held: boolean; frozen: boolean;
 }): AskLoop {
   const [state, setState] = useState<AskLoop & { round: number }>(() =>
     enabled && !loopPlayed
@@ -259,7 +289,7 @@ function useAskLoop(prompts: Ask[], { enabled, compact, held, frozen }: {
     if (state.phase === "rest") loopPlayed = true;
   }, [state.phase]);
   const settled = state.round > 0 && state.index === 0 ? "rest" : "hold";
-  if ((held || compact) && state.phase !== "hold" && state.phase !== "rest") {
+  if (held && state.phase !== "hold" && state.phase !== "rest") {
     setState({ ...state, chars: Infinity, phase: settled });
   }
   useEffect(() => {
@@ -267,11 +297,7 @@ function useAskLoop(prompts: Ask[], { enabled, compact, held, frozen }: {
     const index = (state.index + 1) % prompts.length;
     let delay = 0;
     let next = state;
-    if (compact) {
-      // Just the names. Keep the sizing quote still and wake once per word.
-      delay = HOLD_MS + CLEAR_MS;
-      next = { index, chars: Infinity, phase: index === 0 ? "rest" : "hold", round: state.round };
-    } else if (state.phase === "wait") {
+    if (state.phase === "wait") {
       delay = START_MS;
       next = { ...state, phase: "typing" };
     } else if (state.phase === "typing") {
@@ -292,7 +318,7 @@ function useAskLoop(prompts: Ask[], { enabled, compact, held, frozen }: {
     }
     const timer = setTimeout(() => setState(next), delay);
     return () => clearTimeout(timer);
-  }, [state, prompts, enabled, compact, held, frozen, settled]);
+  }, [state, prompts, enabled, held, frozen, settled]);
   return enabled ? state : REST;
 }
 
@@ -359,79 +385,67 @@ function fittingPrompts(quote: HTMLElement, candidates: Ask[]): Ask[] {
   }
 }
 
-function measureForm(element: HTMLElement | null, quote: HTMLElement | null): NudgeForm {
-  const slot = element?.parentElement;
-  if (!element || !slot || !quote) return "hidden";
-  const short = element.offsetHeight - (element.dataset.form === "full" ? quote.offsetHeight : 0);
-  return nudgeForm(slot.clientHeight, { short, whole: short + quote.offsetHeight });
-}
-
-/**
- * Both heights are read whichever form is on screen, so the choice never flips back and forth. The quote is still
- * measurable when out of the flow. A late font can change line widths without changing the height of the slot.
- */
-function useForm(card: React.RefObject<HTMLElement | null>, quote: React.RefObject<HTMLElement | null>, candidates: Ask[]) {
-  const [fit, setFit] = useState<NudgeForm>("hidden");
-  const [prompts, setPrompts] = useState(candidates);
+/** The asks whose lines fit the card, checked again once a late font changes the widths. */
+function useFittingPrompts(quote: React.RefObject<HTMLElement | null>, candidates?: Ask[]) {
+  const [prompts, setPrompts] = useState(() => askPrompts());
   useLayoutEffect(() => {
-    const element = card.current;
-    const slot = element?.parentElement;
     const ask = quote.current;
-    if (!element || !slot || !ask) return;
+    if (!ask || !candidates) return;
     let active = true;
     const measure = () => {
       if (!active) return;
-      setFit(measureForm(element, ask));
       const next = fittingPrompts(ask, candidates);
       setPrompts(previous => next.every((prompt, i) => prompt === previous[i]) ? previous : next);
     };
+    measure();
     let observer: ResizeObserver | undefined;
     try {
       observer = new ResizeObserver(measure);
-      observer.observe(slot);
-      observer.observe(element);
       observer.observe(ask);
-      measure();
       void document.fonts?.ready?.then(measure, () => {});
       document.fonts?.addEventListener?.("loadingdone", measure);
     } catch {
       active = false;
-      setFit("hidden");
     }
     return () => {
       active = false;
       observer?.disconnect();
       document.fonts?.removeEventListener?.("loadingdone", measure);
     };
-  }, [card, quote, candidates]);
-  return { fit, prompts };
+  }, [quote, candidates]);
+  return prompts;
 }
 
-function pageVisible(card: HTMLElement | null) {
-  return document.visibilityState === "visible" && !!card && !card.parentElement?.closest('[inert], [aria-hidden="true"]');
+/** A foreground tab, a desktop-size window, and no modal hiding the console. */
+function onScreen(card: HTMLElement | null) {
+  return document.visibilityState === "visible" && !!card && matchMedia(DESKTOP).matches
+    && !card.parentElement?.closest('[inert], [aria-hidden="true"]');
 }
 
-/** Keep the optional card hidden if the browser can't track visibility or motion preferences. */
+/** Keep the optional card hidden if the browser can't track visibility, window size or motion preferences. */
 function useCardEnvironment(card: React.RefObject<HTMLElement | null>) {
   const [visible, setVisible] = useState(false);
   const [reduced, setReduced] = useState(false);
   useLayoutEffect(() => {
     if (typeof matchMedia !== "function" || typeof MutationObserver !== "function") return;
-    let query: MediaQueryList;
+    let motion: MediaQueryList;
+    let desktop: MediaQueryList;
     let observer: MutationObserver | undefined;
     const update = () => {
-      setVisible(pageVisible(card.current));
-      setReduced(query.matches);
+      setVisible(onScreen(card.current));
+      setReduced(motion.matches);
     };
     try {
-      query = matchMedia("(prefers-reduced-motion: reduce)");
-      if (!query?.addEventListener || !query.removeEventListener) return;
+      motion = matchMedia("(prefers-reduced-motion: reduce)");
+      desktop = matchMedia(DESKTOP);
+      if (!motion?.addEventListener || !motion.removeEventListener || !desktop?.addEventListener || !desktop.removeEventListener) return;
       // Base UI hides the rest of the console from assistive technology while a modal is open.
       observer = new MutationObserver(update);
       for (let node = card.current?.parentElement; node; node = node.parentElement) {
         observer.observe(node, { attributeFilter: ["aria-hidden", "inert"] });
       }
-      query.addEventListener("change", update);
+      motion.addEventListener("change", update);
+      desktop.addEventListener("change", update);
     } catch {
       observer?.disconnect();
       return;
@@ -440,7 +454,8 @@ function useCardEnvironment(card: React.RefObject<HTMLElement | null>) {
     update();
     return () => {
       observer.disconnect();
-      query.removeEventListener("change", update);
+      motion.removeEventListener("change", update);
+      desktop.removeEventListener("change", update);
       document.removeEventListener("visibilitychange", update);
     };
   }, [card]);

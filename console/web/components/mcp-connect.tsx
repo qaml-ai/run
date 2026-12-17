@@ -14,13 +14,13 @@ import { cn } from "@/lib/utils";
 
 const MONO = "text-foreground font-mono text-xs";
 
-/** The steps to connect a coding tool, opened from the sidebar's card or the account menu. */
+/** The steps to connect a coding tool, opened from the corner card or the account menu. */
 interface McpConnect {
   /**
    * Opens the steps on the tab picked last time; if none was, on `tool` (the name the card was showing), else Claude
    * Code. Step 3 shows `prompt` (the card's ask), else the account's first ask.
    */
-  open: (from?: { tool?: McpTool; prompt?: string; intro?: string }) => void;
+  open: (from?: { tool?: McpTool; prompt?: string; intro?: string; fromCard?: boolean }) => void;
   isOpen: boolean;
   /** Something was copied and the dialog closed since the page loaded: the card is done for good. */
   finished: boolean;
@@ -38,6 +38,7 @@ export function McpConnectProvider({ account, children }: { account: string; chi
   const [tool, setTool] = useState<McpTool>("claude-code");
   const [prompt, setPrompt] = useState("");
   const [intro, setIntro] = useState<string>();
+  const [fromCard, setFromCard] = useState(false);
   const [finished, setFinished] = useState(false);
   const [copied, setCopied] = useState(false);
   // The clipboard can finish after Done. Wait for both, in either order.
@@ -55,6 +56,7 @@ export function McpConnectProvider({ account, children }: { account: string; chi
       setTool(savedTool(account) ?? from?.tool ?? "claude-code");
       setPrompt(from?.prompt ?? askText(askPrompts(latest.current)[0]));
       setIntro(from?.intro);
+      setFromCard(!!from?.fromCard);
       setOpen(true);
     },
     isOpen,
@@ -72,10 +74,17 @@ export function McpConnectProvider({ account, children }: { account: string; chi
         onToolChange={setTool}
         prompt={prompt}
         intro={intro}
+        focusMainOnClose={fromCard && copied}
         onCopy={() => setCopied(true)}
       />
     </McpConnectContext>
   );
+}
+
+// The card is retiring. Returning main to Base UI would focus its first tabbable child instead.
+function focusMain() {
+  queueMicrotask(() => document.getElementById("main")?.focus({ preventScroll: true }));
+  return false;
 }
 
 /**
@@ -84,7 +93,7 @@ export function McpConnectProvider({ account, children }: { account: string; chi
  *
  * `onCopy` is told whenever something is copied: closing after that finishes the nudge for good.
  */
-export function McpConnectDialog({ account, open, onOpenChange, tool, onToolChange, prompt, intro, onCopy }: {
+export function McpConnectDialog({ account, open, onOpenChange, tool, onToolChange, prompt, intro, onCopy, focusMainOnClose }: {
   account: string;
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -94,11 +103,16 @@ export function McpConnectDialog({ account, open, onOpenChange, tool, onToolChan
   prompt: string;
   intro?: string;
   onCopy: () => void;
+  focusMainOnClose?: boolean;
 }) {
   const url = mcpUrl();
   return (
     <Dialog open={open} onOpenChange={next => onOpenChange(next)}>
-      <DialogContent mobile="sheet" className="gap-6 sm:max-h-[calc(100dvh-2rem)] sm:max-w-lg sm:overflow-y-auto">
+      <DialogContent
+        {...(focusMainOnClose && { finalFocus: focusMain })}
+        mobile="sheet"
+        className="gap-6 sm:max-h-[calc(100dvh-2rem)] sm:max-w-lg sm:overflow-y-auto"
+      >
         <DialogHeader>
           <DialogTitle>Add camelRun to your coding tool</DialogTitle>
           <DialogDescription className="text-muted-foreground text-[13px]/5 text-pretty">
