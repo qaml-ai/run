@@ -14,12 +14,16 @@ function TopIssue({ state, failed }: { state: HomeState; failed: number }) {
   const list = useIssueList({ days: state.window.days, agent: state.agent, pickedDay: state.day });
   const view = issue && [...list.data?.issues ?? [], ...list.data?.oneOffs ?? []].find(row => row.key === issue.key);
   if (!issue || !view) return null;
+  const parts = (list: typeof view.title) => list.map((part, i) => part.code
+    ? <code key={i} className="font-mono text-[14px]">{part.text}</code> : <span key={i}>{part.text}</span>);
+  // The title counts people over the whole range; a picked day names the issue by what its runs hit instead.
+  if (state.day) return (
+    <> {formatCount(issue.failedRunCount)} of the {formatCount(failed)} failed runs hit{" "}
+      <InlineLink onClick={() => openDrawer("issue", issue.key)} aria-label={view.titleText}>{parts(view.shortName)}</InlineLink>.</>
+  );
   return (
     <> {formatCount(issue.failedRunCount)} of the {formatCount(failed)} failed runs were one issue:{" "}
-      <InlineLink onClick={() => openDrawer("issue", issue.key)} aria-label={view.titleText}>
-        {view.title.map((part, i) => part.code
-          ? <code key={i} className="font-mono text-[14px]">{part.text}</code> : <span key={i}>{part.text}</span>)}
-      </InlineLink>.</>
+      <InlineLink onClick={() => openDrawer("issue", issue.key)} aria-label={view.titleText}>{parts(view.title)}</InlineLink>.</>
   );
 }
 

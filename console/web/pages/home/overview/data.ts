@@ -200,6 +200,11 @@ export function useLiveSessions({ agent, window: { since, until } }: HomeState, 
   const kinds = useRead(waitingKinds, requestIds, {}, ids.length > 0);
   const count = index.data?.complete ? waiting.length : index.data?.counts?.waitingForAnswer;
   const busy = me.data?.busySessions;
+  const shown = filter ? waiting.filter(row => row.agent === filter) : waiting;
+  // Only when every waiting session is in hand can the oldest be named.
+  const oldest = waiting.length === count ? shown[0]?.lastRun?.at : undefined;
+  // The index lists the most recent sessions first, so the newest run is on this page.
+  const lastRun = Math.max(0, ...sessions.filter(row => !filter || row.agent === filter).map(row => row.lastRun?.at ?? 0));
   return {
     loading: me.loading || index.loading,
     error: !!me.error || !!index.error || (!me.loading && !busy),
@@ -209,6 +214,7 @@ export function useLiveSessions({ agent, window: { since, until } }: HomeState, 
     waiting: filter ? waiting.filter(row => row.agent === filter).length : count,
     split: splitWaiting(waiting, count, filter, kinds.data),
     queue: queue.data, now: Date.now(),
+    oldestWaitingAt: oldest, lastRunAt: lastRun || undefined,
   };
 }
 

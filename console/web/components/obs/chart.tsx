@@ -11,6 +11,8 @@ import type { UsualRange } from "@/lib/usual-range";
 import { cn } from "@/lib/utils";
 
 export type { ChartConfig };
+/** A series may name the colour its hovered bar takes when the chart strengthens instead of fading (`hover="strengthen"`). */
+export type ObsChartConfig = Record<string, ChartConfig[string] & { activeColor?: string }>;
 
 export const TONES = {
   ink: "var(--foreground)", muted: "var(--chart-4)", mid: "var(--chart-2)", strong: "var(--chart-3)", faint: "var(--border)",
@@ -76,8 +78,10 @@ function AboveThePlot({ x, children }: { x?: number; children: ReactNode }) {
     if (measured !== width) setWidth(measured);
   });
   const left = x == null ? 0 : Math.max(0, Math.min((chartWidth ?? Infinity) - width, x - width / 2));
+  // Never wider than the chart: a long line wraps instead of running past the card or the window.
   return (
-    <div ref={box} data-tooltip-above="" className="w-max" style={{ transform: `translate(${left - (x ?? 0)}px, -100%)` }}>
+    <div ref={box} data-tooltip-above="" className="w-max"
+      style={{ maxWidth: chartWidth || undefined, transform: `translate(${left - (x ?? 0)}px, -100%)` }}>
       {children}
     </div>
   );
@@ -130,16 +134,27 @@ export function barProps(options?: { highlight?: string[]; xKey?: string }) {
 
 const allBars = highlightShape(() => true);
 
-function HoverBar({ bar, keys }: { bar: ReactElement<Record<string, unknown>>; keys: unknown[] }) {
+export type Hover = "fade" | "strengthen";
+
+function strengthenShape(matches: (bar: BarShapeProps) => boolean, color?: string) {
+  return (props: BarShapeProps) => (
+    <Rectangle {...props} {...geometry(props)} fill={color && matches(props) ? color : props.fill} />
+  );
+}
+
+function HoverBar({ bar, keys, hover, color }: {
+  bar: ReactElement<Record<string, unknown>>; keys: unknown[]; hover: Hover; color?: string;
+}) {
   // The hovered category (pointer or keyboard) keeps full strength and every other bar fades, stacked or not, so the
   // hovered bar always reads stronger than the rest. Colours stay as they are. Leaving restores any outside highlight.
-  // An empty category (no bar to show) fades nothing.
+  // Dense, pale charts strengthen instead: nothing fades and the hovered bar takes its series' darker colour.
+  // An empty category (no bar to show) changes nothing.
   const active = useActiveTooltipDataPoints()?.filter(row =>
     keys.some(key => typeof key === "string" && typeof (row as Record<string, unknown> | undefined)?.[key] === "number"));
-  return cloneElement(bar, {
-    ...bars, ...bar.props, activeBar: false,
-    shape: active?.length ? highlightShape(props => active.includes(props.payload)) : bar.props.shape ?? allBars,
-  });
+  const matches = (props: BarShapeProps) => !!active?.includes(props.payload);
+  const shape = !active?.length ? bar.props.shape ?? allBars
+    : hover === "strengthen" ? strengthenShape(matches, color) : highlightShape(matches);
+  return cloneElement(bar, { ...bars, ...bar.props, activeBar: false, shape });
 }
 
 export function squarePoint({ cx, cy }: { cx?: number; cy?: number }) {
@@ -151,18 +166,21 @@ export const lineProps = {
 };
 
 // Apply presets to direct chart children as well as exporting them for nested compositions.
-function defaults(child: ReactNode, keys: unknown[]) {
+function defaults(child: ReactNode, keys: unknown[], hover: Hover, config: ObsChartConfig) {
   if (!isValidElement<Record<string, unknown>>(child)) return child;
   if (child.type === Tooltip) return <PlotTooltip tooltip={child} />;
-  if (child.type === Bar) return <HoverBar bar={child} keys={keys} />;
+  if (child.type === Bar) {
+    const key = child.props.dataKey;
+    return <HoverBar bar={child} keys={keys} hover={hover} color={typeof key === "string" ? config[key]?.activeColor : undefined} />;
+  }
   const preset = child.type === Line ? lineProps :
     child.type === XAxis ? xAxisProps() : child.type === YAxis ? yAxisProps() :
     child.type === CartesianGrid ? gridProps : undefined;
   return preset ? cloneElement(child, { ...preset, ...child.props }) : child;
 }
 
-export function ObsChart({ config, height, ariaLabel, className, children }: {
-  config: ChartConfig; height: number; ariaLabel: string; className?: string;
+export function ObsChart({ config, height, ariaLabel, className, hover = "fade", children }: {
+  config: ObsChartConfig; height: number; ariaLabel: string; className?: string; hover?: Hover;
   children: ReactElement<{
     children?: ReactNode; accessibilityLayer?: boolean; "aria-label"?: string; margin?: Partial<Record<"top" | "right" | "bottom" | "left", number>>;
   }>;
@@ -175,20 +193,28 @@ export function ObsChart({ config, height, ariaLabel, className, children }: {
   const room = tooltip && (margin?.top ?? 5) < TOOLTIP_BAND ? { margin: { ...margin, top: TOOLTIP_BAND } } : {};
   return (
     <ChartContainer config={config} className={cn("aspect-auto w-full", className)} style={{ height }}>
-      {cloneElement(children, { accessibilityLayer: true, "aria-label": ariaLabel, ...room }, Children.map(children.props.children, child => defaults(child, keys)))}
+      {cloneElement(children, { accessibilityLayer: true, "aria-label": ariaLabel, ...room }, Children.map(children.props.children, child => defaults(child, keys, hover, config)))}
     </ChartContainer>
   );
 }
 
-export function ChartTooltipLine<Row>({ active, payload, format }: {
-  active?: boolean; payload?: readonly { payload?: Row }[]; format: (row: Row) => string;
+/**
+ * One line about the hovered row, or a few: lines after the first are secondary. `hint` adds a quiet "what a click
+ * does" after the first line, on the same line.
+ */
+export function ChartTooltipLine<Row>({ active, payload, format, hint }: {
+  active?: boolean; payload?: readonly { payload?: Row }[]; format: (row: Row) => string | string[];
+  hint?: (row: Row) => string | undefined;
 }) {
   const row = payload?.[0]?.payload;
   const text = active && row != null ? format(row) : "";
-  if (!text) return null;
+  const [first, ...more] = typeof text === "string" ? [text] : text;
+  if (!first) return null;
+  const note = hint?.(row!);
   return (
-    <div className="border-border bg-popover text-popover-foreground w-fit border px-2 py-1 font-sans text-xs/4 whitespace-nowrap shadow-md dark:border-strong/40">
-      {text}
+    <div className="border-border bg-popover text-popover-foreground w-fit border px-2 py-1 font-sans text-xs/4 text-pretty shadow-md dark:border-strong/40">
+      <div>{first}{note && <span className="text-muted-foreground"> · {note}</span>}</div>
+      {more.map(line => <div key={line} className="text-muted-foreground">{line}</div>)}
     </div>
   );
 }

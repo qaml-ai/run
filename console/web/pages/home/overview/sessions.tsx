@@ -9,10 +9,10 @@ import type { Session, SummaryQuery } from "@/lib/client/types";
 import type { HomeState } from "@/lib/home-state";
 import { midnight } from "@/lib/local-day";
 import { Link } from "@/lib/router";
-import { formatChange, formatClock, formatCount, formatDayLabel, formatElapsed } from "@/lib/time-words";
+import { formatAgo, formatChange, formatClock, formatCount, formatDayLabel, formatElapsed } from "@/lib/time-words";
 import { cn } from "@/lib/utils";
 import { summarizeAll, useLiveSessions, type LiveSessions, type Overview } from "./data";
-import { SlotsChart } from "./slots";
+import { SlotsChart, useSlots } from "./slots";
 import { rangePhrases } from "./words";
 
 function slotLabel(session: Session | undefined, now: number) {
@@ -49,23 +49,27 @@ function Meter({ live }: { live: LiveSessions }) {
   );
 }
 
-function runningSub({ busy, agent }: LiveSessions) {
+function runningSub({ busy, agent, active: mine, lastRunAt, now }: LiveSessions): ReactNode {
   if (!busy) return;
   const { active, limit, queued } = busy;
-  if (limit <= 0) return queued ? `No limit on sessions at the same time · ${formatCount(queued)} queued` : "No limit on sessions at the same time";
-  if (agent) return `${formatCount(active)} of ${formatCount(limit)} slots in use across all agents`;
+  const waiting = queued ? <span className="text-foreground">{formatCount(queued)} queued</span> : null;
+  if (limit <= 0) return <>No limit on sessions at the same time{waiting && <> · {waiting}</>}</>;
+  if (agent) return `${agent} · ${formatCount(active)} of ${formatCount(limit)} slots in use across all agents`;
+  // Nothing running: say when something last ran, so a quiet account still reads as alive.
+  if (!mine && !queued && lastRunAt) return `Last run ${formatAgo(lastRunAt, now)}`;
   const free = Math.max(0, limit - active);
-  if (queued) return `${free ? formatCount(free) + " slots free" : "Every slot in use"} · ${formatCount(queued)} queued`;
+  if (queued) return <>{free ? formatCount(free) + " slots free" : "Every slot in use"} · {waiting}</>;
   return `${formatCount(free)} ${free === 1 ? "slot" : "slots"} free · No queue`;
 }
 
-function waitingSub({ waiting, split }: LiveSessions) {
+function waitingSub({ waiting, split, oldestWaitingAt, now }: LiveSessions) {
   if (waiting === 0) return "Runs paused on an approval or a question show up here.";
   if (!split) return;
   const { approval, question } = split;
   return [
     approval && formatCount(approval) + (approval === 1 ? " approval" : " approvals"),
     question && formatCount(question) + (question === 1 ? " question" : " questions"),
+    oldestWaitingAt && "oldest " + formatElapsed(Math.max(0, now - oldestWaitingAt)),
   ].filter(Boolean).join(" · ");
 }
 
@@ -87,7 +91,7 @@ const target = "group focus-visible:ring-ring focus-visible:ring-offset-backgrou
 
 type FigureProps = {
   label: string; tooltip: string; to?: string; onOpen?: () => void;
-  value?: number; small?: ReactNode; sub?: string; loading?: boolean; children?: ReactNode;
+  value?: number; small?: ReactNode; sub?: ReactNode; loading?: boolean; children?: ReactNode;
 };
 
 /** One figure in the column beside the chart: its name opens where it leads, then the number and a line under it. */
@@ -102,7 +106,7 @@ function Figure({ label, tooltip, to, onOpen, value, small, sub, loading, childr
     <div>
       {to ? <Link to={to} className={target}>{name}{chevron}</Link>
         : <button type="button" onClick={onOpen} className={target}>{name}{chevron}</button>}
-      <div className="mt-1.5 flex flex-wrap items-center gap-x-4 gap-y-1.5">
+      <div className="mt-1.5 flex items-center gap-4">
         {loading ? <Skeleton className="h-8 w-24 max-w-full motion-reduce:animate-none" /> : (
           <>
             <div className={cn("min-w-0 text-2xl/8 font-medium tracking-[-0.01em] tabular-nums", !value && "text-placeholder")}>
@@ -131,7 +135,7 @@ function LiveFigures({ live }: { live: LiveSessions }) {
       <div className="text-muted-foreground -mb-2 flex text-[13px]/[18px]"><LiveCaption /></div>
       <Figure label="Running now" to="sessions?show=running" tooltip={"Sessions with a run working right now." + capacity}
         loading={loading} value={live.error ? undefined : live.active}
-        small={live.agent ?? (limit ? "of " + formatCount(limit) : undefined)}
+        small={!live.agent && limit ? "of " + formatCount(limit) : undefined}
         sub={live.error ? "Couldn't load." : runningSub(live)}>
         {!live.error && <Meter live={live} />}
       </Figure>
@@ -167,17 +171,28 @@ function HandedOff({ state }: { state: HomeState }) {
   );
 }
 
-function Upgrade({ live, now }: { live: LiveSessions; now: string }) {
-  if (!live.queue) return null;
-  const { at } = live.queue;
-  const today = midnight(new Date(live.now));
-  const day = at >= +today ? "today" : at >= +midnight(today, -1) ? "yesterday" : formatDayLabel(at, live.now);
-  const limit = live.queue.limit ?? live.busy?.limit;
-  // A one-day range already names the day.
-  const when = now === "today" || now.startsWith("on ") ? "at " + formatClock(at) : `${day} at ${formatClock(at)}`;
+/** Only when runs queued for a slot in the range (or are queued now), in the tense that's true. */
+function Upgrade({ live, now, queuedInRange, isLive }: {
+  live: LiveSessions; now: string; queuedInRange?: boolean; isLive: boolean;
+}) {
+  const busy = live.busy;
+  let sentence: string;
+  if (isLive && busy && busy.limit > 0 && busy.queued > 0) {
+    sentence = `Runs are waiting for a free slot now: all ${formatCount(busy.limit)} slots are busy.`;
+  } else {
+    // Slot history and admission events agree on whether anything queued; never show the line against a chart without a queue.
+    if (!live.queue || queuedInRange === false) return null;
+    const { at } = live.queue;
+    const today = midnight(new Date(live.now));
+    const day = at >= +today ? "today" : at >= +midnight(today, -1) ? "yesterday" : formatDayLabel(at, live.now);
+    const limit = live.queue.limit ?? busy?.limit;
+    // A one-day range already names the day.
+    const when = now === "today" || now.startsWith("on ") ? "at " + formatClock(at) : `${day} at ${formatClock(at)}`;
+    sentence = `Some runs had to wait ${now} because ${limit ? `all ${formatCount(limit)} slots were` : "every slot was"} busy, most recently ${when}.`;
+  }
   return (
     <div className="flex min-h-12 flex-wrap items-center justify-between gap-x-6 gap-y-2 border-t px-[18px] py-2.5 text-[13px]/[18px]">
-      <span>Some runs had to wait {now} because {limit ? `all ${formatCount(limit)} slots were` : "every slot was"} busy, most recently {when}.</span>
+      <span>{sentence}</span>
       <div className="flex flex-wrap items-center gap-x-3.5 gap-y-2">
         <Button variant="outline" size="sm" render={<Link to="settings/billing?from=limit" />}>Raise your limit</Button>
         <a className={inlineLinkStyle} href="mailto:support@camelai.com">Need more? Contact us</a>
@@ -196,6 +211,7 @@ function SessionPanel({ state, latest }: { state: HomeState; latest: LiveSession
     });
   }
   const live = held?.snapshot ?? latest;
+  const slots = useSlots(state);
   const known = !live.loading && !live.error && live.active != null && live.busy;
   // The bar for now is the team's, like every bar; under an agent filter its share is that agent's sessions.
   const nowBar = known ? {
@@ -208,13 +224,13 @@ function SessionPanel({ state, latest }: { state: HomeState; latest: LiveSession
         if (!event.currentTarget.contains(event.relatedTarget)) hold("focus", false);
       }}>
       <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_minmax(260px,300px)]">
-        <SlotsChart state={state} live={nowBar} limit={live.busy && live.busy.limit > 0 ? live.busy.limit : undefined} />
+        <SlotsChart state={state} slots={slots} live={nowBar} limit={live.busy && live.busy.limit > 0 ? live.busy.limit : undefined} />
         <div className="flex flex-col border-t lg:border-t-0 lg:border-l">
           <LiveFigures live={live} />
           <div className="mt-auto"><HandedOff state={state} /></div>
         </div>
       </div>
-      <Upgrade live={live} now={rangePhrases(state).now} />
+      <Upgrade live={live} now={rangePhrases(state).now} queuedInRange={slots.queuedInRange} isLive={slots.isLive} />
     </div>
   );
 }

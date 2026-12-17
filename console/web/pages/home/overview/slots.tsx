@@ -1,10 +1,10 @@
-import type { ReactNode } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import {
   Bar, BarChart, CartesianGrid, DefaultZIndexes, ReferenceArea, ReferenceLine, Text, XAxis, YAxis, ZIndexLayer,
-  usePlotArea, useXAxisScale, useYAxisScale,
+  useActiveTooltipDataPoints, usePlotArea, useXAxisScale, useYAxisScale,
 } from "recharts";
 import {
-  ChartKey, ChartTooltipLine, ObsChart, TONES, TOOLTIP_BAND, gridProps, xAxisProps, yAxisProps,
+  ChartKey, ChartTooltipLine, ObsChart, TONES, TOOLTIP_BAND, gridProps, xAxisProps, yAxisProps, type ObsChartConfig,
 } from "@/components/obs/chart";
 import { InlineLink } from "@/components/obs/inline-link";
 import { ChartTooltip } from "@/components/ui/chart";
@@ -13,7 +13,10 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { useRead } from "@/lib/client/request";
 import { getSlotHistory, useSlotHistory } from "@/lib/client/slots";
 import type { Bounds } from "@/lib/client/types";
+import { useIssueList } from "@/lib/client/issues";
+import { openDrawer } from "@/lib/drawers";
 import type { HomeState } from "@/lib/home-state";
+import { cn } from "@/lib/utils";
 import { formatCount, formatDayLabel } from "@/lib/time-words";
 import {
   BUCKET_MS, dayStarts, slotHeadline, slotRows, slotScale, slotSpan, slotTicksX, slotTooltip, slotsExplainer, tickLabel,
@@ -23,9 +26,10 @@ import { rangePhrases } from "./words";
 
 const HEIGHT = 236;
 const GAPS: Record<SlotSpan, string> = { day: "20%", week: "12%", month: "32%" };
-const config = {
-  mine: { label: "This agent", color: TONES.mid },
-  rest: { label: "In progress", color: TONES.muted },
+// Hover strengthens the hovered bar's greys one step; the queue is already ink and now is already blue.
+const config: ObsChartConfig = {
+  mine: { label: "This agent", color: TONES.mid, activeColor: TONES.strong },
+  rest: { label: "Running", color: TONES.muted, activeColor: TONES.mid },
   queued: { label: "Queued", color: TONES.ink },
   nowMine: { label: "This agent now", color: TONES.live },
   nowRest: { label: "Now", color: TONES.live },
@@ -93,7 +97,7 @@ function NowMark({ row, value, beside, ticks }: { row: SlotRow; value: number; b
   const y = useYAxisScale();
   if (!plot || !x || !y) return null;
   const bottom = plot.y + plot.height;
-  let top = Math.min(y(value) ?? bottom, bottom - 7);
+  let top = Math.min(y(value) ?? bottom, bottom - (beside ? 10 : 7));
   const text = formatCount(value) + " now";
   let left: number;
   if (beside) {
@@ -140,9 +144,25 @@ function AxisTick({ x, y, payload, limit }: { x?: number | string; y?: number | 
   );
 }
 
-function Plot({ rows, span, limit, live, agent, label }: {
+const queuedRow = (row?: SlotRow) => !!row && ((row.queued ?? 0) > 0 || (row.nowQueued ?? 0) > 0);
+
+/** Reports the keyboard- or pointer-active row's key, so Enter can open its queue. */
+function ActiveRow({ onChange }: { onChange: (i: number | undefined) => void }) {
+  const i = (useActiveTooltipDataPoints()?.[0] as SlotRow | undefined)?.i;
+  useEffect(() => onChange(i), [i, onChange]);
+  return null;
+}
+
+function Plot({ rows, span, limit, live, agent, label, queueIssue }: {
   rows: SlotRow[]; span: SlotSpan; limit: number | null; live?: Live; agent?: string; label: string;
+  /** The Issues list's queue issue: a bar with a queue opens it. */
+  queueIssue?: string;
 }) {
+  const [activeKey, setActive] = useState<number>();
+  const active = activeKey == null ? undefined : rows.find(row => row.i === activeKey);
+  const data = useMemo(() => rows.map(stack), [rows]);
+  const opens = (row?: SlotRow) => !!queueIssue && queuedRow(row);
+  const open = (row?: SlotRow) => { if (opens(row)) openDrawer("issue", queueIssue!); };
   const { max, ticks, cut } = slotScale(rows, limit, span);
   const labels = slotTicksX(rows, span, Date.now());
   const now = rows.find(row => row.kind === "now");
@@ -150,8 +170,16 @@ function Plot({ rows, span, limit, live, agent, label }: {
   const dividers = span === "week" ? dayStarts(rows) : [];
   const grid = ticks.filter(value => value !== limit);
   return (
-    <ObsChart config={config} height={HEIGHT} ariaLabel={label}>
-      <BarChart data={rows.map(stack)} barCategoryGap={GAPS[span]} margin={{ top: TOOLTIP_BAND + (cut ? 4 : 0), right: 0, bottom: 0, left: 0 }}>
+    <div className={cn(opens(active) && "[&_.recharts-surface]:cursor-pointer")}
+      onKeyDown={event => {
+        if (event.key === "Enter" && opens(active)) {
+          event.preventDefault();
+          open(active);
+        }
+      }}>
+    <ObsChart config={config} height={HEIGHT} ariaLabel={label} hover="strengthen">
+      <BarChart data={data} barCategoryGap={GAPS[span]} margin={{ top: TOOLTIP_BAND + (cut ? 4 : 0), right: 0, bottom: 0, left: 0 }}
+        onClick={state => open(rows.find(row => String(row.i) === String(state.activeLabel)))}>
         <CartesianGrid {...gridProps} syncWithTicks={false} horizontalValues={grid.length ? grid : [max * 2]} />
         <XAxis {...xAxisProps()} dataKey="i" ticks={[...labels.keys()]} interval={0}
           tick={props => <XTick {...props} label={i => labels.get(i) ?? ""} />} />
@@ -165,9 +193,8 @@ function Plot({ rows, span, limit, live, agent, label }: {
         {limit != null && limit > 0 && (
           <ReferenceLine y={limit} stroke="var(--muted-foreground)" strokeWidth={1} strokeDasharray="4 4" ifOverflow="hidden" />
         )}
-        {/* Bars are a few pixels wide: a faint column marks the hovered stretch. */}
-        <ChartTooltip cursor={{ fill: "var(--foreground)", fillOpacity: 0.05 }}
-          content={<ChartTooltipLine<SlotRow> format={row => slotTooltip(row, span, limit, agent)} />} />
+        <ChartTooltip content={<ChartTooltipLine<SlotRow> format={row => slotTooltip(row, span, limit, agent)}
+          hint={row => opens(row) ? "Click to open the queue issue" : undefined} />} />
         <Bar dataKey="mine" stackId="slots" fill="var(--color-mine)" />
         <Bar dataKey="rest" stackId="slots" fill="var(--color-rest)" />
         <Bar dataKey="queued" stackId="slots" fill="var(--color-queued)" />
@@ -176,8 +203,10 @@ function Plot({ rows, span, limit, live, agent, label }: {
         <Bar dataKey="nowQueued" stackId="slots" fill="var(--color-nowQueued)" />
         <CutMarks rows={rows} />
         {now && live && <NowMark row={now} value={live.mine ?? live.running} beside={span === "day"} ticks={ticks} />}
+        <ActiveRow onChange={setActive} />
       </BarChart>
     </ObsChart>
+    </div>
   );
 }
 
@@ -208,10 +237,10 @@ function Message({ children }: { children: ReactNode }) {
   );
 }
 
-export function SlotsChart({ state, live, limit: liveLimit }: { state: HomeState; live?: Live; limit?: number }) {
-  const { window, agent } = state;
-  const span: SlotSpan = state.day ? "day" : slotSpan(window.days.length);
-  const isLive = !state.day || state.day === window.days.at(-1);
+/** The slot history the Sessions panel reads: the chart's bars, an agent's share, and hours for "most often". */
+export function useSlots({ window, agent, day }: HomeState) {
+  const span: SlotSpan = day ? "day" : slotSpan(window.days.length);
+  const isLive = !day || day === window.days.at(-1);
   const bucketMs = BUCKET_MS[span];
   // Bars are always the team's: the limit is shared. Under an agent filter its own series marks its share.
   const history = useSlotHistory({ since: window.since, until: window.until, bucketMs });
@@ -219,6 +248,18 @@ export function SlotsChart({ state, live, limit: liveLimit }: { state: HomeState
   const buckets = history.data?.buckets;
   const total = buckets?.reduce((sum, bucket) => sum + bucket.atLimitMs, 0) ?? 0;
   const hours = useRead(readHours, { since: window.since, until: window.until }, {}, span === "month" && !agent && total > 0);
+  // A queue for a slot, not one held back by the rate limit, as the queue line under the chart means.
+  const queuedInRange = buckets && buckets.some(bucket => bucket.queuedByCause.concurrency > 0);
+  return { span, isLive, history, own, hours, queuedInRange };
+}
+export type Slots = ReturnType<typeof useSlots>;
+
+export function SlotsChart({ state, slots, live, limit: liveLimit }: { state: HomeState; slots: Slots; live?: Live; limit?: number }) {
+  const { window, agent } = state;
+  const { span, isLive, history, own, hours } = slots;
+  const buckets = history.data?.buckets;
+  const issues = useIssueList({ days: window.days, agent, pickedDay: state.day });
+  const queueIssue = [...issues.data?.issues ?? [], ...issues.data?.oneOffs ?? []].find(issue => issue.source === "queue")?.key;
   const { now: phrase } = rangePhrases(state);
   const caption = state.day ? (isLive ? "Today" : formatDayLabel(state.day)) : window.label;
   const limit = liveLimit ?? buckets?.findLast(bucket => bucket.limit != null)?.limit ?? null;
@@ -268,12 +309,12 @@ export function SlotsChart({ state, live, limit: liveLimit }: { state: HomeState
   const queued = rows.some(row => (row.queued ?? 0) > 0 || (row.nowQueued ?? 0) > 0);
   const key: KeyItem[] = [
     ...(agent ? [{ label: agent, tone: "mid" as const }, { label: "Other agents", tone: "muted" as const }]
-      : queued ? [{ label: "In progress", tone: "muted" as const }] : []),
+      : queued ? [{ label: "Running", tone: "muted" as const }] : []),
     ...(queued ? [{ label: "Queued", tone: "ink" as const }] : []),
   ];
   return (
     <Frame caption={caption} title={title} keyed={key} headline={headline}>
-      <Plot rows={rows} span={span} limit={limit} live={nowLive} agent={agent} label={headline || "Slots in use"} />
+      <Plot rows={rows} span={span} limit={limit} live={nowLive} agent={agent} label={headline || "Slots in use"} queueIssue={queueIssue} />
     </Frame>
   );
 }

@@ -171,15 +171,17 @@ export function slotTooltip(row: SlotRow, span: SlotSpan, current: number | null
   const limit = row.kind === "past" && row.limit != null && current != null && row.limit !== current
     ? ` · limit ${formatCount(row.limit)} then` : "";
   const mine = row.kind === "now" ? row.nowMine : row.mine;
-  const share = agent && mine != null ? ` · ${agent} ${formatCount(mine)}` : "";
-  return `${when} · ${formatCount(running)} running${queued ? ` · ${formatCount(queued)} queued` : ""}${share}${limit}`;
+  const share = agent && mine != null ? ` · ${formatCount(mine)} from ${agent}` : "";
+  // A past bar is one moment, the busiest in its stretch: not a total over it.
+  const busiest = row.kind === "past" ? "busiest: " : "";
+  return `${when} · ${busiest}${formatCount(running)} running${queued ? ` · ${formatCount(queued)} queued` : ""}${share}${limit}`;
 }
 
 /** What the title's hover says the bars are. */
 export function slotsExplainer(span: SlotSpan, limit: number | null, live: boolean) {
   const against = limit ? `, against your limit of ${formatCount(limit)}` : "";
-  return `Sessions busy at the same time${against}. Each bar is the busiest moment in its ${STRETCH[span]}: runs in progress, ` +
-    `with any that queued for a free slot stacked on top${limit ? ", above the limit" : ""}.${live ? " The last bar is now." : ""}`;
+  return `Sessions busy at the same time${against}. Each bar is the busiest moment in its ${STRETCH[span]}: sessions running, ` +
+    `with any runs that queued for a free slot stacked on top${limit ? ", above the limit" : ""}.${live ? " The last bar is now." : ""}`;
 }
 
 type Stretch = { start: number; end: number; atLimitMs: number };

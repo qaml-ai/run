@@ -8,31 +8,32 @@ import { navigate } from "@/lib/router";
 import { formatCount, formatDayLabel, formatPercent, formatSpend } from "@/lib/time-words";
 import { formatUsual, type UsualRange } from "@/lib/usual-range";
 import type { Daily } from "./daily";
-import { peopleText, runsText } from "./words";
+import { peopleText, runsText, wholeDollars } from "./words";
 
 export const titles = { usage: "Runs", spend: "Spend", issues: "Failed runs", outcomes: "Goals reached" };
 export type Tab = keyof typeof titles;
 type Day = Daily["days"][number];
 const fields = { usage: "runs", spend: "spend", issues: "failed" } as const;
 
+/** The day and its value; the usual range on a second, quieter line, so the tooltip fits a small card. */
 function tooltip(tab: Tab, row: Day, usual?: UsualRange) {
   const date = formatDayLabel(row.date);
-  const format = tab === "spend" ? formatSpend : tab === "outcomes" ? formatPercent : formatCount;
-  const suffix = usual && date !== "Today" ? " · " + formatUsual(usual, format) : "";
+  const format = tab === "spend" ? wholeDollars : tab === "outcomes" ? formatPercent : formatCount;
   const day = date === "Today" ? "Today so far" : date;
   let value: string;
   switch (tab) {
     case "usage": value = runsText(row.runs); break;
     case "issues": value = formatCount(row.failed) + " failed"; break;
     case "spend":
-      value = formatSpend(row.spend) + (row.failedSpend > 0 ? ` · ${formatSpend(row.failedSpend)} on failed runs` : "");
+      value = formatSpend(row.spend) + (row.failedSpend > 0 ? ` · ${formatSpend(row.failedSpend)} failed` : "");
       break;
     case "outcomes":
       if (row.rate == null || row.eligiblePeople == null) return "";
       value = `${formatPercent(row.rate)} · ${formatCount(row.reachedPeople)} of ${peopleText(row.eligiblePeople)}`;
       break;
   }
-  return day + " · " + value + suffix;
+  const line = day + " · " + value;
+  return usual && date !== "Today" ? [line, formatUsual(usual, format)] : line;
 }
 
 function pick(state: HomeState, tab: Tab, date: string) {
