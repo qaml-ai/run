@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
-import type { AdminSnapshotInfo, AdminUsage } from "../../shared/ops-types.ts";
+import { DAY_MS, startOfUtcDay, type AdminSnapshotInfo, type AdminUsage } from "../../shared/ops-types.ts";
 
 const ADMIN_KEY = "test-admin-secret-ops-rollup";
 const VAULT_SECRET = "test-vault-secret-ops-rollup-0123456789";
@@ -65,6 +65,10 @@ async function startRollupWorker(t: TestContext, opts: { main?: string; tenantCl
     dev: { persist, logLevel: "none", server: { hostname: "127.0.0.1", port: 0 }, inspector: false },
   });
   t.after(() => worker.dispose());
+
+  // Usage is bucketed by UTC day, so keep fixture runs, slot timestamps and live reads on the same day.
+  const untilMidnight = DAY_MS - (Date.now() % DAY_MS);
+  if (untilMidnight <= 120_000) await new Promise((resolve) => setTimeout(resolve, untilMidnight + 100));
 
   const req = (path: string, init: { method?: string; body?: unknown; key?: string; headers?: Record<string, string> } = {}) =>
     worker.fetch(`https://ops-rollup.test${path}`, {
@@ -260,8 +264,8 @@ test("ops rollup RCU: paused slot never blanks or mutates readers, atomic switch
   const y = await yRes.json() as { tenantId: string; apiKey: string };
   assert.equal((await req("/v2/agents/ay", { method: "PUT", key: y.apiKey, body: { model: "mock/echo", prompt: "Op", wait: true } })).status, 201);
 
-  const tB = Date.now();
-  const tA = tB - 120_000;
+  const tA = startOfUtcDay(Date.now());
+  const tB = tA + 120_000;
   await runManualSlot("slot-a", tA);
 
   const readPaths = [
