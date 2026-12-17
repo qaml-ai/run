@@ -595,8 +595,10 @@ export async function prepareAgentUpsert(t: Tenant, params: PrepareAgentParams, 
   }
 
   // Seal the inline defaults before claiming the key. The actual insert shares the index transaction.
-  const inline = v3 && isInlineSession(v3.agentId) ? await import("./v3.ts") : null;
+  const sessions = v3 ? await import("./v3.ts") : null;
+  const inline = v3 && isInlineSession(v3.agentId) ? sessions : null;
   const defaults = inline ? await inline.inlineDefaults(t, profile.id, params.input) : null;
+  if (v3 && sessions) await sessions.reclaimPreparation(t, params.key, v3.requestHash);
   const settings = starterModelSettings(t, profile, params.defaultModel);
   let resolvedAgentId: string | undefined;
   const txResult = (() => {

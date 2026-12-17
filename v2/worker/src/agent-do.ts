@@ -1,3 +1,4 @@
+import { apiError } from "./lib/error-codes.ts";
 import { getTenantStub } from "./tenant-rpc.ts";
 import { readSessionStatus } from "./v3/status.ts";
 import { DurableObject } from "cloudflare:workers";
@@ -176,7 +177,20 @@ export class AgentDO extends DurableObject<Env> {
   // A create can lose the final TenantDO acknowledgement. Persist proof only after
   // initialization (including any prompt) and the same credential checks as the Worker.
   private initializingV3?: boolean;
+
+  // Serialize takeover with init, including a delayed dispatch after this object is evicted.
+  async abandonV3Preparation(): Promise<boolean> {
+    if (this.initializingV3 || this.destroying || this.ctx.storage.kv.get("v3:created")) return false;
+    this.ensureSql();
+    if (this.ctx.storage.sql.exec("SELECT 1 FROM runs LIMIT 1").toArray().length) return false;
+    this.ctx.storage.kv.put("v3:abandoned", true);
+    return true;
+  }
+
   async initV3Session(requestHash: string, ...args: Parameters<AgentDO["initAgent"]>) {
+    if (this.ctx.storage.kv.get("v3:abandoned")) {
+      throw apiError("session_creation_pending", "Session preparation expired");
+    }
     this.initializingV3 = true;
     try {
       const [incoming, initialRun] = args;

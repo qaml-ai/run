@@ -31,6 +31,15 @@ export class TenantDO extends BaseTenant {
     return super.compatGet(namespace, id);
   }
 
+  override async authorizeAndPrepareSession(...args: Parameters<BaseTenant["authorizeAndPrepareSession"]>) {
+    const result = await super.authorizeAndPrepareSession(...args);
+    if (args[0].key === "lost-prep" && !this.ctx.storage.kv.get("fixture:lost-prep")) {
+      this.ctx.storage.kv.put("fixture:lost-prep", true);
+      throw apiError("do_update_pending", "Fixture lost preparation reply");
+    }
+    return result;
+  }
+
   override async completeV3Session(...args: Parameters<BaseTenant["completeV3Session"]>) {
     if (this.ctx.storage.kv.get("fixture:completion-outage")) throw apiError("do_update_pending", "Fixture outage");
     return super.completeV3Session(...args);
@@ -50,6 +59,7 @@ export class TenantDO extends BaseTenant {
       sql.exec("DELETE FROM provider_keys WHERE provider='fixture'");
       sql.exec("UPDATE tenant_profile SET default_model=NULL");
     }
+    if (action === "expire") sql.exec("UPDATE agents_index SET created_at=0 WHERE v3_pending=1");
     if (action === "drop-completion") kv.put("fixture:completion-outage", true);
     if (action === "release") this.barrier.resolve();
     if (action === "seed") {
@@ -67,7 +77,7 @@ export class TenantDO extends BaseTenant {
                 (SELECT COUNT(*) FROM definitions) AS agents,
                 (SELECT COUNT(*) FROM active_leases) AS leases`).one(),
       claim: sql.exec<{ id: string; agentId: string; pending: number | null }>(
-        "SELECT id,v3_agent_id AS agentId,v3_pending AS pending FROM agents_index WHERE agent_key IN ('interrupted','lost-init')",
+        "SELECT id,v3_agent_id AS agentId,v3_pending AS pending FROM agents_index WHERE agent_key IN ('interrupted','lost-init','lost-prep')",
       ).toArray()[0],
       waiting: this.waiting,
       restored: saved?.mcpServers?.[0]?.headers?.Authorization === "fixture" &&

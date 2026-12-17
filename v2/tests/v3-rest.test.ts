@@ -310,6 +310,24 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
     assert.equal((await api("/v3/sessions", "POST", body)).id, session.id);
   });
 
+  await t.test("a lost preparation reply leaves a reclaimable claim without replaying the prompt", async () => {
+    const { api, control, rejects } = await tenant();
+    const body = { key: "lost-prep", prompt: "run once", wait: true };
+    await rejects(503, "updating", "/v3/sessions", "POST", body);
+    const { claim, counts } = await control("poll");
+    assert.ok(claim?.pending);
+    assert.deepEqual(counts, { sessions: 1, agents: 1, leases: 1 });
+    await rejects(409, "session_creation_pending", "/v3/sessions", "POST", body);
+    await control("expire");
+    const retry = await api("/v3/sessions", "POST", body);
+    assert.equal(retry.created, true);
+    assert.notEqual(retry.id, claim.id);
+    assert.equal(retry.run.status, "completed");
+    assert.equal((await api("/v3/sessions", "POST", body)).id, retry.id);
+    assert.equal((await api("/v3/sessions/lost-prep/runs")).runs.length, 1);
+    assert.deepEqual((await control("poll")).counts, { sessions: 1, agents: 1, leases: 0 });
+  });
+
   for (const [key, failure] of [["interrupted", "completion RPC"], ["lost-init", "init reply"]] as const) {
     await t.test(`a lost ${failure} recovers the session and its one prompt after eviction`, async () => {
       const { api, control, rejects } = await tenant();
@@ -322,6 +340,7 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
       assert.equal(runs?.length, 1);
       assert.equal(runs![0].status, "completed");
       // Recovery must use the durable receipt even if the completion RPC is still down.
+      await control("expire");
       const retry = await api("/v3/sessions", "POST", body);
       assert.equal(retry.created, false);
       assert.equal(retry.id, claim.id);

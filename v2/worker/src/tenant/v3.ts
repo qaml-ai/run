@@ -7,7 +7,8 @@ import { headerSealState, openConfigHeaders, sealConfigHeaders } from "../lib/to
 import { isAgentId, newAgentId, newAgentSlug, UNASSIGNED, UNTITLED_AGENT, v3ErrorCode } from "../v3/model.ts";
 import type { AgentUpsertInput } from "../types.ts";
 import { requireProfile } from "./accounts.ts";
-import { agentListMapper, agentPrefixFilter, definitionForRpc, normalizeDefinitionConfig, type AgentIndexRow } from "./agents.ts";
+import { ADMISSION_SLOT_TTL_MS } from "./admission-queue.ts";
+import { agentListMapper, agentPrefixFilter, definitionForRpc, deleteAgentIndex, normalizeDefinitionConfig, type AgentIndexRow } from "./agents.ts";
 import type { Tenant } from "./context.ts";
 import { starterModelSettings } from "./ledger.ts";
 import { listedAgentSql, readAgentFailures24h } from "./ops.ts";
@@ -143,6 +144,20 @@ function session(row: Session) {
     agent: row.v3_slug, agentId: row.v3_agent_id, agentName: row.name,
     agentRevision: row.v3_revision,
   };
+}
+
+// A lost preparation reply leaves no Worker to clean up. Give the creator the initial
+// slot lifetime, then fence its AgentDO before releasing the key, inline parent and slot.
+export async function reclaimPreparation(t: Tenant, key: string, hash: string) {
+  const sql = t.ctx.storage.sql;
+  const claim = sql.exec<{ id: string }>(
+    "SELECT id FROM agents_index WHERE agent_key=? AND v3_request_hash=? AND v3_pending=1 AND created_at<=?",
+    key, hash, Date.now() - ADMISSION_SLOT_TTL_MS,
+  ).toArray()[0];
+  if (!claim || !await getAgentStub(t.env, claim.id).abandonV3Preparation()) return;
+  if (sql.exec("SELECT 1 FROM agents_index WHERE id=? AND v3_request_hash=? AND v3_pending=1", claim.id, hash).toArray().length) {
+    await deleteAgentIndex(t, claim.id, true);
+  }
 }
 
 export function completeV3Session(t: Tenant, id: string, requestHash: string) {
