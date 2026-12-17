@@ -1,3 +1,5 @@
+import { accountMap } from "@/lib/account-session";
+import { warehouseTimestamp } from "./warehouse-time";
 import { columns, literal, sql, timeFilter } from "./analytics";
 import { api } from "./api";
 import { useRead } from "./request";
@@ -12,14 +14,6 @@ export type AgentVersions = { versions: AgentVersion[]; recordedSince: number | 
 
 const pageSize = 1000;
 const pageComplete = (page: SqlResult<unknown>) => !page.truncated && !page.cut && !page.coverage.truncated;
-
-// Basin can return UTC timestamps without a zone and with a space instead of T.
-function timestamp(value: string | null) {
-  if (!value) return null;
-  const iso = value.replace(" ", "T");
-  const ms = Date.parse(/(?:Z|[+-]\d\d:?\d\d)$/i.test(iso) ? iso : iso + "Z");
-  return Number.isFinite(ms) ? ms : null;
-}
 
 function count(value: number | string) {
   const n = typeof value === "string" && /^\d+$/.test(value) ? Number(value) : value;
@@ -38,7 +32,7 @@ async function readVersions(agent?: string): Promise<AgentVersions> {
   let complete = pageComplete(page);
   const versions: AgentVersion[] = [];
   for (const row of page.rows) {
-    const firstAt = timestamp(row.first_at), lastAt = timestamp(row.last_at), runs = count(row.runs);
+    const firstAt = warehouseTimestamp(row.first_at), lastAt = warehouseTimestamp(row.last_at), runs = count(row.runs);
     if (firstAt === null || lastAt === null || lastAt < firstAt || runs === null) {
       complete = false;
       continue;
@@ -46,11 +40,11 @@ async function readVersions(agent?: string): Promise<AgentVersions> {
     versions.push({ agent: row.agent, hash: row.config_hash, firstAt, lastAt, runs });
   }
   versions.sort((a, b) => a.agent === b.agent ? b.firstAt - a.firstAt : a.agent < b.agent ? -1 : 1);
-  return { versions, recordedSince: timestamp(page.coverage.dataStartAt), complete };
+  return { versions, recordedSince: warehouseTimestamp(page.coverage.dataStartAt), complete };
 }
 
 // The only query field is the agent. An in-flight read has no expiry and belongs to all its subscribers.
-const versionCache = new Map<string | undefined, { result: Promise<AgentVersions>; expiresAt: number }>();
+const versionCache = accountMap<string | undefined, { result: Promise<AgentVersions>; expiresAt: number }>();
 
 export async function listAgentVersions({ agent }: { agent?: string }, signal?: AbortSignal): Promise<AgentVersions> {
   signal?.throwIfAborted();
@@ -164,7 +158,7 @@ export async function getActivity(query: ActivityQuery, signal?: AbortSignal): P
   let recordedSince: number | null = null;
   for (let offset = 0; ; offset += pageSize) {
     const page = await sql<ActivityRow>(activitySql(query, splits, offset), pageSize, signal);
-    recordedSince ??= timestamp(page.coverage.dataStartAt);
+    recordedSince ??= warehouseTimestamp(page.coverage.dataStartAt);
     rows.push(...page.rows);
     // The Worker flags full pages with more rows as truncated. Only the last page
     // tells us if anything remains unread. The SQL guard caps OFFSET at 10,000.

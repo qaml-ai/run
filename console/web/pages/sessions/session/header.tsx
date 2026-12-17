@@ -30,11 +30,12 @@ export function SessionHeader({ session, live, job, schedules, since, records, o
   records?: readonly SessionRun[];
   onDialog: (dialog: Dialog) => void;
 }) {
-  // The index's total and its runs are read once, together, so a run counts in exactly one of them; the records
-  // (and the live run's own record) add what the index doesn't hold yet.
-  const { spendSoFar: indexTotal } = useSessionTotals(session.id, session.createdAt);
+  // Only a complete list can tell us which recent costs the total already includes.
+  const { spendSoFar: indexTotal, indexedRuns } = useSessionTotals(session.id, session.createdAt);
   const index = useSessionRuns(session.id, session.createdAt);
-  const spend = indexTotal === undefined || index.loading || !records ? undefined
+  const spend = indexTotal === undefined || index.loading ? undefined
+    : index.error || index.truncated || indexedRuns === undefined || index.byId.size < indexedRuns ? indexTotal
+    : !records ? undefined
     : spendSoFar(indexTotal, index.byId, [...records, session.lastRun]);
   const now = useNow(60_000, job);
   return (

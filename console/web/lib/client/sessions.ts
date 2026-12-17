@@ -89,7 +89,7 @@ async function readSessionRuns({ id, since }: { id: string; since: number }, sig
     signal?.throwIfAborted();
     const page = await listRuns({ ...query, cursor }, signal);
     for (const run of page.runs) byId.set(run.id, run);
-    truncated = !!(page.nextCursor || page.truncated || page.cut);
+    truncated = !!(page.nextCursor || page.truncated || page.cut || page.coverage?.truncated);
     if (!page.nextCursor) break;
     cursor = page.nextCursor;
   }
@@ -120,14 +120,14 @@ export function useTypicalRunTime(agent?: string): number | undefined {
 }
 
 export function useSessionTotals(id: string, createdAt: number): {
-  spendSoFar?: number; last7?: { runs: number; spend: number };
+  spendSoFar?: number; indexedRuns?: number; last7?: { runs: number; spend: number };
 } {
   const until = useMemo(() => Date.now(), [id, createdAt]);
   const filter = { session: id, until, groupBy: "day" } as const;
   const { data: all } = useRead(summarizeRuns, { ...filter, since: createdAt });
   const { data: week } = useRead(summarizeRuns, { ...filter, since: until - WEEK });
   return {
-    ...(all && !all.truncated && !all.cut && { spendSoFar: all.totals.costUsd }),
+    ...(all && !all.truncated && !all.cut && { spendSoFar: all.totals.costUsd, indexedRuns: all.totals.runs }),
     ...(week && !week.truncated && !week.cut && { last7: { runs: week.totals.runs, spend: week.totals.costUsd } }),
   };
 }

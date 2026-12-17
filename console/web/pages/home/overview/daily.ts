@@ -1,3 +1,4 @@
+import { requireWarehouseTime } from "@/lib/client/warehouse-time";
 import { columns, literal, sql, timeFilter } from "@/lib/client/analytics";
 import type { Bounds } from "@/lib/client/types";
 import { midnight, ymd } from "@/lib/local-day";
@@ -66,7 +67,7 @@ export async function readDaily({ since, until, length, agent, sessions }: Daily
       goalRuns, eligible, rate: goalRate(goalRuns, eligible) ?? null,
     };
   });
-  const start = coverage.dataStartAt ? Date.parse(coverage.dataStartAt) : -Infinity;
+  const start = coverage.dataStartAt ? requireWarehouseTime(coverage.dataStartAt) : -Infinity;
   const history = days.slice(0, historyDays).filter((_, i) => +dates[i + 1] > start);
   return {
     days: days.slice(historyDays),

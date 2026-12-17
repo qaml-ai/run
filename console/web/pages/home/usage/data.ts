@@ -1,3 +1,4 @@
+import { requireWarehouseTime } from "@/lib/client/warehouse-time";
 import { columns, isAnalyticsUnavailable, literal, sql } from "@/lib/client/analytics";
 import { getPerson } from "@/lib/client/people";
 import { summarizeRuns } from "@/lib/client/runs";
@@ -35,7 +36,7 @@ async function readDaily(query: Scope, signal?: AbortSignal): Promise<Daily> {
   const { rows, coverage } = await sql<DayCounts>(`SELECT ${dayCase("r.ts", days)} AS idx, ${runMetrics}
     FROM runs r WHERE ${chartFilter(days, query)} GROUP BY 1`, days.length, signal);
   const counts = new Map(rows.map(row => [days[row.idx].day, row]));
-  const start = coverage.dataStartAt ? Date.parse(coverage.dataStartAt) : undefined;
+  const start = coverage.dataStartAt ? requireWarehouseTime(coverage.dataStartAt) : undefined;
   const samples = history.filter(d => start !== undefined && d.until > start).map(d => counts.get(d.day));
   const lag = coverage.freshnessLagMs;
   return {
@@ -184,7 +185,7 @@ async function readPeople(query: Scope & PeopleOptions, signal?: AbortSignal): P
   ]);
   return {
     rows: shown.map(({ id, runs, spend, last_seen, agent, agents }, i) => ({
-      id, runs, spend, goalHits: hits.get(id) ?? 0, lastSeen: Date.parse(last_seen), firstSeen: firstSeen[i],
+      id, runs, spend, goalHits: hits.get(id) ?? 0, lastSeen: requireWarehouseTime(last_seen), firstSeen: firstSeen[i],
       agent, agentCount: agents,
     })),
     more: ranked.length > limit, newPeople,

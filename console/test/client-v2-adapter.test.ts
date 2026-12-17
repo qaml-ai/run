@@ -572,7 +572,7 @@ it("reads the budget with minimum recent activity and sums models by UTC day", a
     locked: false, revision: 2, pending: null, capReached: false, offReason: null };
   const amounts = { monthSpendUsd: 42, balanceUsd: 28, starterCreditUsd: 5 };
   const counters = { runsCount: 1, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, vmMs: 0, agentMs: 0 };
-  reply({ ...amounts, monthlyCapUsd: 100, autoTopUp, usage: [
+  reply({ ...amounts, monthlyCapUsd: 100, starterCreditModel: "a", autoTopUp, usage: [
     { ...counters, day: "2026-12-14", model: "a", costUsd: 2 },
     { ...counters, day: "2026-12-13", model: "a", costUsd: 3 },
     { ...counters, day: "2026-12-14", model: "b", costUsd: 1.25 },
@@ -580,7 +580,7 @@ it("reads the budget with minimum recent activity and sums models by UTC day", a
   const controller = new AbortController();
   expect(await getBudget(undefined, controller.signal)).toEqual({
     ...amounts, monthlyCapUsd: 100, autoTopUp: { thresholdUsd: 20, amountUsd: 50 },
-    days: [{ day: "2026-12-13", spendUsd: 3 }, { day: "2026-12-14", spendUsd: 3.25 }],
+    days: [{ day: "2026-12-13", spendUsd: 3, creditSpendUsd: 0 }, { day: "2026-12-14", spendUsd: 3.25, creditSpendUsd: 1.25 }],
   });
   expect(last("billing")).toMatchObject({ query: { detail: "true", limit: "1" } });
   expect(last("billing").signal).toBe(controller.signal);

@@ -1,3 +1,4 @@
+import { warehouseTimestamp } from "@/lib/client/warehouse-time";
 import { useLayoutEffect, useMemo, useState } from "react";
 import { ChevronDown } from "lucide-react";
 import { CopyAsPrompt } from "@/components/obs/copy-as-prompt";
@@ -187,7 +188,8 @@ function useIssueName(key: string | undefined, window: Bounds) {
   if (!issue) return undefined;
   const name = issue.sampleSummary || [issue.toolName, issue.category.replaceAll("_", " ")].filter(Boolean).join(" ");
   const people = issue.affectedPeople ? `${formatCount(issue.affectedPeople)} ${issue.affectedPeople === 1 ? "person" : "people"}` : "";
-  return [name, people, `first seen ${formatDayLabel(Date.parse(issue.firstSeen))}`].filter(Boolean).join(" · ");
+  const first = warehouseTimestamp(issue.firstSeen);
+  return [name, people, first !== null && `first seen ${formatDayLabel(first)}`].filter(Boolean).join(" · ");
 }
 
 /** The filter in plain words for a pasted prompt, so the assistant reads exactly these runs. */

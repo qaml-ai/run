@@ -1,3 +1,4 @@
+import { requireWarehouseTime } from "../warehouse-time";
 import { SQL_MAX_LIMIT, SQL_MAX_QUERY_CHARS } from "../../../../../v2/shared/observability";
 import type { ConsoleApi } from "../adapter";
 import type {
@@ -26,7 +27,7 @@ const numberOrNull = (value: Numeric | null | undefined) => value == null ? null
 
 function example(row: ExampleRow, queue: boolean): IssueExample {
   return {
-    runId: row.run_id, sessionId: row.session_id ?? "", at: Date.parse(row.ts), agent: row.agent ?? "",
+    runId: row.run_id, sessionId: row.session_id ?? "", at: requireWarehouseTime(row.ts), agent: row.agent ?? "",
     person: row.actor || row.user_id || "", status: queue ? "queued" : row.run_status ?? "",
     summary: queue ? "" : row.error_summary ?? "",
   };
@@ -76,7 +77,7 @@ export function issueReads({ sql, literal, timeFilter }: Pick<ConsoleApi, "sql" 
     ]);
 
     const impact = (row: GroupRow) => ({
-      firstSeen: Date.parse(row.first_ts), lastSeen: Date.parse(row.last_ts),
+      firstSeen: requireWarehouseTime(row.first_ts), lastSeen: requireWarehouseTime(row.last_ts),
       runs: Number(row.runs), people: Number(row.people), daily: q.buckets.map((_, i) => Number(row[`d${i}`])),
     });
     const groups = errors.rows.map((row): IssueGroup => ({

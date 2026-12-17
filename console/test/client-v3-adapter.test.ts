@@ -642,7 +642,7 @@ it("reads the budget with minimum recent activity and sums models by UTC day", a
     locked: false, revision: 2, pending: null, capReached: false, offReason: null };
   const amounts = { monthSpendUsd: 42, balanceUsd: 28, starterCreditUsd: 5 };
   const counters = { runsCount: 1, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, vmMs: 0, activeMs: 0 };
-  reply({ ...amounts, monthlyCapUsd: 100, autoTopUp, usage: [
+  reply({ ...amounts, monthlyCapUsd: 100, starterCreditModel: "a", autoTopUp, usage: [
     { ...counters, day: "2026-12-14", model: "a", costUsd: 2 },
     { ...counters, day: "2026-12-13", model: "a", costUsd: 3 },
     { ...counters, day: "2026-12-14", model: "b", costUsd: 1.25 },
@@ -650,7 +650,7 @@ it("reads the budget with minimum recent activity and sums models by UTC day", a
   const controller = new AbortController();
   expect(await getBudget(undefined, controller.signal)).toEqual({
     ...amounts, monthlyCapUsd: 100, autoTopUp: { thresholdUsd: 20, amountUsd: 50 },
-    days: [{ day: "2026-12-13", spendUsd: 3 }, { day: "2026-12-14", spendUsd: 3.25 }],
+    days: [{ day: "2026-12-13", spendUsd: 3, creditSpendUsd: 0 }, { day: "2026-12-14", spendUsd: 3.25, creditSpendUsd: 1.25 }],
   });
   expect(last("billing")).toMatchObject({ query: { detail: "true", limit: "1" } });
   expect(last("billing").signal).toBe(controller.signal);
@@ -828,6 +828,20 @@ it("scopes each SQL source to the same window and cross-filters status and agent
     total: 4, byStatus: { completed: 11, failed: 3, cancelled: 1 }, byAgent: { support: 4, other: 7 },
     truncated: true, coverage: { source: "iceberg", pipelineConfigured: { steps: false } },
   });
+});
+
+it("reads unzoned warehouse run and error timestamps as UTC across local midnight", async () => {
+  const ts = "2026-12-17 02:00:00";
+  const at = Date.UTC(2026, 11, 17, 2);
+  sqlReply([{ ...recorded, ts, duration_ms: 1500 }]);
+  sqlReply([{ status: "failed", agent: "support", runs: 1 }]);
+  sqlReply([]);
+  const { runs } = await findRuns({ limit: 1 });
+  expect(runs[0]).toMatchObject({ startedAt: at - 1500, endedAt: at });
+  expect(new Intl.DateTimeFormat("en-US", { timeZone: "America/Chicago", dateStyle: "short", timeStyle: "short" })
+    .format(runs[0].endedAt)).toMatch(/12\/16\/26, 8:00\sPM/);
+  sqlReply([{ ts }, { ts: "2026-12-16T20:00:00-06:00" }]);
+  expect((await listRunErrors({ runId: recorded.run_id })).map(error => error.at)).toEqual([at, at]);
 });
 
 it("locates runs without imposing a time window and preserves missing values", async () => {

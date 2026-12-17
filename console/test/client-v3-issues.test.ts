@@ -58,6 +58,16 @@ const example = {
   person: "actor", status: "failed", summary: "timeout",
 };
 
+it("keeps unzoned issue dates and examples on the same UTC clock", async () => {
+  const ts = "2026-12-14 02:00:00";
+  const at = Date.UTC(2026, 11, 14, 2);
+  reply([{ ...group, first_ts: ts, last_ts: ts }]);
+  reply([]);
+  expect((await api.listIssueGroups({ ...window, buckets })).groups[0]).toMatchObject({ firstSeen: at, lastSeen: at });
+  reply([{ ...row, ts }]);
+  expect((await api.listIssueRuns({ ...window, issues: [tool] })).runs[0].at).toBe(at);
+});
+
 it("reads both sources in parallel, keeps first seen outside the range and maps daily counts", async () => {
   reply([group], { cut: true });
   reply([impact], { coverage: { pipelineConfigured: null, freshnessLagMs: 999 } });

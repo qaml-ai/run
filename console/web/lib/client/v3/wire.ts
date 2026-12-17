@@ -53,6 +53,7 @@ export type SessionView = SessionBinding & Omit<SessionDetail, "state" | "delega
   runLimits?: RunLimitsConfig; lastRun: RunRecord | null;
 };
 export type Billing = Pick<Budget, "balanceUsd" | "starterCreditUsd" | "monthSpendUsd" | "monthlyCapUsd"> & {
+  starterCreditModel?: string;
   autoTopUp?: AutoTopUp;
   usage?: { day: string; model: string; runsCount: number; inputTokens: number; outputTokens: number;
     cacheReadTokens: number; vmMs: number; activeMs: number; costUsd: number }[];

@@ -1,5 +1,5 @@
 import "./use-v2-client";
-import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterAll, afterEach, beforeEach, expect, it, vi } from "vitest";
 import { DrawerHost } from "@/components/obs/drawer-host";
@@ -51,12 +51,15 @@ function summary(rows: typeof indexRows) {
   const distinctUsers = new Set(rows.map(r => r.userId)).size;
   const totals = {
     ...usage, key: "all", runs, failed, completed: runs - failed, cancelled: 0, active: 0,
+    costUsd: rows.reduce((sum, row) => sum + row.costUsd, 0),
     failureRate: runs ? failed / runs : 0, distinctUsers, distinctActors: distinctUsers, goalHits: 0,
-    toolCalls: 0, toolErrors: 0, durationMs: { p50: null, p90: null }, firstTokenMs: { p50: null, p90: null },
+    toolCalls: 0, toolErrors: rows.reduce((sum, row) => sum + row.toolErrorCount, 0),
+    durationMs: { p50: null, p90: null }, firstTokenMs: { p50: null, p90: null },
   };
   return {
     groupBy: "model", scope: { ...scope, groupBy: "model" }, window: indexWindow, scannedWindow: indexWindow, scannedRows: runs,
-    counts: { matchedRuns: runs, failedRuns: failed, distinctUsers, goalHits: 0, groupsReturned: 0, groupsTotal: 0 },
+    counts: { matchedRuns: runs, failedRuns: failed, distinctUsers, goalHits: 0, groupsReturned: 0,
+      groupsTotal: new Set(rows.map(row => row.agentId)).size },
     groups: [], totals, truncated: false,
   };
 }
@@ -192,6 +195,7 @@ function stubApi(id = sample) {
   const api = {
     run: record(id), rows: indexRows, unavailable: false, requests: [] as string[], title: question,
     countsReady: undefined as Promise<void> | undefined,
+    truncatedSummary: false, runQueries: [] as URLSearchParams[],
   };
   vi.stubGlobal("fetch", vi.fn(async (url: string, init: RequestInit) => {
     const { pathname, searchParams: params } = new URL(url, location.origin);
@@ -219,15 +223,19 @@ function stubApi(id = sample) {
     });
     if (path === "users/missing") return Response.json({ error: { code: "user_not_found" } }, { status: 404 });
     if (path === "runs" || path === "runs/summary") {
+      api.runQueries.push(params);
       const rows = api.rows.filter(row =>
         (!params.has("userId") || params.get("userId") === row.userId) &&
         (!params.has("definitionSlug") || params.get("definitionSlug") === row.definitionSlug) &&
         (!params.has("status") || params.get("status") === row.status));
       if (path === "runs/summary") {
         await api.countsReady;
-        return Response.json(summary(rows));
+        return Response.json(api.truncatedSummary ? { ...summary(rows.slice(0, 1)), truncated: true } : summary(rows));
       }
-      return Response.json({ runs: rows, count: rows.length, scope, truncated: false, nextCursor: null });
+      const start = params.has("cursor") ? Number(params.get("cursor")!.slice(5)) : 0;
+      const page = rows.slice(start, start + Number(params.get("limit") ?? 200));
+      const nextCursor = start + page.length < rows.length ? "page-" + (start + page.length) : null;
+      return Response.json({ runs: page, count: page.length, scope, truncated: !!nextCursor, nextCursor });
     }
     if (path === agentPath) return Response.json(sessionDetail);
     if (path === "agents/agt_2") return Response.json({ ...sessionDetail, id: "agt_2", key: "ticket-483", lastRun: null });
@@ -607,6 +615,53 @@ it("breaks spend down by session when a person has more than one", async () => {
   expect(cards).toHaveLength(2);
   expect(cards[0].textContent).toContain("$0.64 in 7 days");
   expect(cards[1].textContent).toContain("$0.06 in 7 days");
+});
+
+it("keeps the Usage agent filter on the person's summary and runs", async () => {
+  const api = stubApi();
+  api.rows = [
+    { ...indexed(sample, false), costUsd: 2 },
+    { ...indexed("another", true), definitionSlug: "billing", agentId: "agt_2", costUsd: 70 },
+  ];
+  start("usage?agent=support&person=" + person);
+  await screen.findByRole("region", { name: "Their session" });
+  const meta = screen.getByRole("heading", { name: email }).nextElementSibling!;
+  expect(meta.textContent).toContain("$2.00 in the last 7 days");
+  expect(api.runQueries.map(q => [q.get("userId"), q.get("definitionSlug")])).toEqual([
+    [person, "support"], [person, "support"],
+  ]);
+  expect(document.querySelectorAll("[data-run]")).toHaveLength(1);
+});
+
+it("counts all 201 runs before Show more follows the cursor to the oldest failed run", async () => {
+  const api = stubApi();
+  api.rows = Array.from({ length: 201 }, (_, i) => ({ ...indexed("row_" + i, i === 200, false), costUsd: 1 }));
+  start("usage?agent=support&person=" + person);
+  await screen.findByRole("region", { name: "Their session" });
+  expect(screen.getByRole("heading", { name: email }).nextElementSibling!.textContent).toContain("$201.00");
+  expect(screen.getAllByRole("term").map(term => term.nextElementSibling?.textContent)).toEqual(["1", "201", "1", "0"]);
+  expect(api.runQueries).toHaveLength(2);
+  expect(document.querySelectorAll("[data-run]")).toHaveLength(25);
+  for (let i = 0; i < 7; i++) fireEvent.click(screen.getByText("Show 25 more"));
+  expect(document.querySelectorAll("[data-run]")).toHaveLength(200);
+  fireEvent.click(screen.getByText("Show 1 more"));
+  await waitFor(() => expect(document.querySelectorAll("[data-run]")).toHaveLength(201));
+  expect(document.querySelector('[data-run="row_200"]')).toBeTruthy();
+  expect(api.runQueries).toHaveLength(3);
+  expect(Object.fromEntries(api.runQueries[2])).toMatchObject({ cursor: "page-200", definitionSlug: "support", userId: person });
+  expect(screen.queryByText(/Show .* more/)).toBeNull();
+});
+
+it("recounts a truncated summary from complete pages and counts retries on one run once", async () => {
+  const api = stubApi();
+  api.truncatedSummary = true;
+  api.rows = Array.from({ length: 201 }, (_, i) => ({
+    ...indexed("row_" + i, i === 1, i === 1 || i === 200), costUsd: 1, toolErrorCount: i === 200 ? 2 : 0,
+  }));
+  start("usage?person=" + person);
+  await screen.findByRole("region", { name: "Their session" });
+  expect(screen.getByRole("heading", { name: email }).nextElementSibling!.textContent).toContain("$201.00");
+  expect(screen.getAllByRole("term").map(term => term.nextElementSibling?.textContent)).toEqual(["1", "201", "1", "1"]);
 });
 
 it("reports a person missing on a 404", async () => {

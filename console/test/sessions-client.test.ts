@@ -261,7 +261,7 @@ it("uses stable summary windows, distinct group counts and the agent median", as
   expect(result.current).toEqual({ typical: undefined, count: undefined, totals: {} });
   await tick(0);
   expect(read).toHaveBeenCalledTimes(2);
-  expect(result.current.totals).toEqual({ spendSoFar: 12, last7: { runs: 19, spend: 12 } });
+  expect(result.current.totals).toEqual({ spendSoFar: 12, indexedRuns: 19, last7: { runs: 19, spend: 12 } });
   rerender("a");
   await tick(100);
   rerender("a");
@@ -284,7 +284,7 @@ it("withholds incomplete totals independently and keeps a zero median", async ()
   await waitFor(() => expect(result.current.typical).toBe(0));
   expect(result.current.totals).toStrictEqual({ last7: { runs: 19, spend: 12 } });
   rerender("b");
-  await waitFor(() => expect(result.current.totals).toStrictEqual({ spendSoFar: 12 }));
+  await waitFor(() => expect(result.current.totals).toStrictEqual({ spendSoFar: 12, indexedRuns: 19 }));
 });
 
 it("debounces on the trailing edge, uses the current callback and cancels on hide or unmount", async () => {

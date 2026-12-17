@@ -187,6 +187,12 @@ it("withholds percentiles and time shares when durations are incomplete", async 
   expect(tools.rows[0]).toMatchObject({ p50Ms: null, p95Ms: null, shareOfRunTime: null });
 });
 
+it("treats a person's unzoned last visit as UTC", async () => {
+  db.exec("UPDATE runs SET ts = '2026-12-13 02:00:00' WHERE run_id = 'c'");
+  const people = await read(() => usePeople(state, { sort: "lastSeen", limit: 1 }));
+  expect(people.rows[0]).toMatchObject({ id: "one", lastSeen: Date.UTC(2026, 11, 13, 2) });
+});
+
 it("enriches the shown people only, keeps optional reads optional and changes sort without stale data", async () => {
   vi.mocked(api.summarizeRuns).mockResolvedValueOnce({ truncated: true, counts: { distinctPeople: 1 } } as RunsSummary);
   vi.mocked(api.getPerson).mockResolvedValueOnce({ firstSeen: 100 } as PersonDetail);

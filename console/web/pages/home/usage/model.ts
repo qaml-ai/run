@@ -189,6 +189,7 @@ export type CapView = {
   autoTopUp: { thresholdUsd: number; amountUsd: number } | null;
   /** Average daily spend over the last full UTC days in the ledger, up to 7. Null with fewer than 3. */
   pace: { perDayUsd: number; days: number; firstDay: string; lastDay: string } | null;
+  creditDays: number | null;
   /** monthSpendUsd + pace over what's left of this UTC month. Null without a pace. */
   projectedUsd: number | null;
   /** Start of next UTC month, epoch ms. */

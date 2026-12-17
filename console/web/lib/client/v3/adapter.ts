@@ -1,6 +1,8 @@
+import { requireWarehouseTime } from "../warehouse-time";
 import { ApiError } from "../../api";
 import { SQL_MAX_LIMIT, SQL_MAX_QUERY_CHARS } from "../../../../../v2/shared/observability";
 import type { ConsoleApi } from "../adapter";
+import { budgetDays } from "../budget-days";
 import type {
   Admission, AdmissionQuery, AdmissionSummary, AdmissionSummaryQuery, Agent, Bounds, Budget, Coverage,
   Events, EventsQuery, Experiment, ExperimentDetail, ExperimentResults, Goal, GoalsQuery, History, HistoryQuery,
@@ -230,7 +232,7 @@ async function findRuns(q: RecordedRunsQuery, signal?: AbortSignal): Promise<Rec
     if (matchesAgent && matchesStatus) total += runs;
   }
   const runs = page.rows.map((r): RecordedRun => {
-    const endedAt = Date.parse(r.ts);
+    const endedAt = requireWarehouseTime(r.ts);
     const failure = failures.get(r.run_id);
     return {
       id: r.run_id, sessionId: r.session_id, agent: r.agent, personId: r.user_id ?? "", actor: r.actor,
@@ -253,7 +255,7 @@ async function listRunErrors(query: RunErrorsQuery, signal?: AbortSignal): Promi
   const { rows } = await sql<Wire.ErrorRow>(statement, SQL_MAX_LIMIT, signal);
   return rows.map(r => ({
     issueKey: r.issue_key, layer: r.layer, category: r.category, toolName: r.tool_name,
-    summary: r.error_summary, recovered: r.recovered, stepId: r.call_id, at: Date.parse(r.ts),
+    summary: r.error_summary, recovered: r.recovered, stepId: r.call_id, at: requireWarehouseTime(r.ts),
   }));
 }
 
@@ -554,14 +556,12 @@ function getLimits(_query?: undefined, signal?: AbortSignal): Promise<Limits> {
 
 async function getBudget(_query?: undefined, signal?: AbortSignal): Promise<Budget> {
   const params = { detail: true, limit: 1 };
-  const { monthSpendUsd, monthlyCapUsd, balanceUsd, starterCreditUsd, autoTopUp, usage } =
+  const { monthSpendUsd, monthlyCapUsd, balanceUsd, starterCreditUsd, starterCreditModel, autoTopUp, usage } =
     await request<Wire.Billing>(withQuery(API.billing, params), signal);
-  const daily = new Map<string, number>();
-  for (const { day, costUsd } of usage ?? []) daily.set(day, (daily.get(day) ?? 0) + costUsd);
   return {
     monthSpendUsd, monthlyCapUsd: monthlyCapUsd || null, balanceUsd, starterCreditUsd: Math.max(0, starterCreditUsd ?? 0),
     autoTopUp: autoTopUp?.enabled ? { thresholdUsd: autoTopUp.thresholdUsd, amountUsd: autoTopUp.amountUsd } : null,
-    days: [...daily.keys()].sort().map(day => ({ day, spendUsd: daily.get(day)! })),
+    days: budgetDays({ balanceUsd, starterCreditUsd, starterCreditModel, usage: usage ?? [] }),
   };
 }
 

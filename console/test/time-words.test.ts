@@ -14,10 +14,10 @@ it("uses local day boundaries for the range and comparison", () => {
     since: dec(14), until: now, prevSince: dec(13), prevUntil: dec(13, 15, 5),
   });
   expect(rangeWindow("7d", now)).toMatchObject({
-    dates: "Dec 8–14", label: "Last 7 days", since: dec(8), until: now, prevSince: dec(1), prevUntil: dec(8),
+    dates: "Dec 8–14", label: "Last 7 days", since: dec(8), until: now, prevSince: dec(1), prevUntil: dec(7, 15, 5),
   });
   expect(rangeWindow("30d", now)).toMatchObject({
-    dates: "Nov 15–Dec 14", label: "Last 30 days", since: dec(-15), until: now, prevSince: dec(-45), prevUntil: dec(-15),
+    dates: "Nov 15–Dec 14", label: "Last 30 days", since: dec(-15), until: now, prevSince: dec(-45), prevUntil: dec(-16, 15, 5),
   });
   for (const invalid of ["2026-12-07", "2026-12-15", "2026-12-9", "invalid"]) {
     expect(rangeWindow("7d", now, invalid)).toEqual(rangeWindow("7d", now));
@@ -28,6 +28,12 @@ it("uses local day boundaries for the range and comparison", () => {
   expect(rangeWindow("today", now, "2026-12-14")).toMatchObject({
     since: dec(14), until: now, prevSince: dec(7), prevUntil: dec(7, 15, 5),
   });
+});
+
+it.each([7, 30] as const)("compares %s days through local noon on both final days", days => {
+  const { since, until, prevSince, prevUntil } = rangeWindow(`${days}d`, dec(17, 12));
+  expect([since, until]).toEqual([dec(18 - days), dec(17, 12)]);
+  expect([prevSince, prevUntil]).toEqual([dec(18 - 2 * days), dec(17 - days, 12)]);
 });
 
 it.each([[2, 8], [10, 1]])("walks local midnights across DST in month %s", (month, day) => {

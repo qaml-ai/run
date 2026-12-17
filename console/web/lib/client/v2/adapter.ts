@@ -1,7 +1,9 @@
+import { requireWarehouseTime } from "../warehouse-time";
 import { HEAD_LIMIT, useAgentIndex, type AgentIndexState } from "../../agent-index";
 import { api as fetchApi, ApiError, type RunLimitsConfig } from "../../api";
 import { SQL_MAX_LIMIT, SQL_MAX_QUERY_CHARS } from "../../../../../v2/shared/observability";
 import type { ConsoleApi } from "../adapter";
+import { budgetDays } from "../budget-days";
 import type {
   Admission, AdmissionEvent, AdmissionKind, AdmissionQuery, AdmissionSummary, AdmissionSummaryQuery,
   Agent, Bounds, Budget, Coverage, CustomerEvent, Events, EventsQuery, Experiment, ExperimentDetail, ExperimentResults,
@@ -265,7 +267,7 @@ async function findRuns(q: RecordedRunsQuery, signal?: AbortSignal): Promise<Rec
     if (matchesAgent && matchesStatus) total += runs;
   }
   const runs = page.rows.map((r): RecordedRun => {
-    const endedAt = Date.parse(r.ts);
+    const endedAt = requireWarehouseTime(r.ts);
     const failure = failures.get(r.run_id);
     return {
       id: r.run_id, sessionId: r.agent_id, agent: r.definition_slug, personId: r.user_id ?? "", actor: r.actor,
@@ -288,7 +290,7 @@ async function listRunErrors(query: RunErrorsQuery, signal?: AbortSignal): Promi
   const { rows } = await sql<Wire.ErrorRow>(statement, sqlLimit, signal);
   return rows.map(r => ({
     issueKey: r.issue_key, layer: r.layer, category: r.category, toolName: r.tool_name,
-    summary: r.error_summary, recovered: r.recovered, stepId: r.call_id, at: Date.parse(r.ts),
+    summary: r.error_summary, recovered: r.recovered, stepId: r.call_id, at: requireWarehouseTime(r.ts),
   }));
 }
 
@@ -719,14 +721,12 @@ async function getLimits(_query?: undefined, signal?: AbortSignal): Promise<Limi
 
 async function getBudget(_query?: undefined, signal?: AbortSignal): Promise<Budget> {
   const params: Wire.BillingQuery = { detail: true, limit: 1 };
-  const { monthSpendUsd, monthlyCapUsd, balanceUsd, starterCreditUsd, autoTopUp, usage } =
+  const { monthSpendUsd, monthlyCapUsd, balanceUsd, starterCreditUsd, starterCreditModel, autoTopUp, usage } =
     await request<Wire.Billing>(withQuery(API.billing, params), signal);
-  const daily = new Map<string, number>();
-  for (const { day, costUsd } of usage ?? []) daily.set(day, (daily.get(day) ?? 0) + costUsd);
   return {
     monthSpendUsd, monthlyCapUsd: monthlyCapUsd || null, balanceUsd, starterCreditUsd: Math.max(0, starterCreditUsd ?? 0),
     autoTopUp: autoTopUp?.enabled ? { thresholdUsd: autoTopUp.thresholdUsd, amountUsd: autoTopUp.amountUsd } : null,
-    days: [...daily.keys()].sort().map(day => ({ day, spendUsd: daily.get(day)! })),
+    days: budgetDays({ balanceUsd, starterCreditUsd, starterCreditModel, usage: usage ?? [] }),
   };
 }
 

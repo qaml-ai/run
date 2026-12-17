@@ -194,6 +194,11 @@ describe("spendSoFar", () => {
     expect(spendSoFar(1, index, [record("indexed", 0.10)])).toBe(1);
     expect(spendSoFar(1, index, [record("indexed", 0.40)])).toBeCloseTo(1.15);
   });
+
+  it("keeps the indexed total when an overlapping run has no usable cost", () => {
+    const incomplete = new Map([["done", { costUsd: NaN }]]);
+    expect(spendSoFar(10, incomplete, [record("live", 1), record("done", 10)])).toBe(10);
+  });
 });
 
 const message = (seq: number, role: Message["role"], fields: Partial<Message>): Message =>

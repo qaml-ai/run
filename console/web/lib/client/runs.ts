@@ -1,3 +1,4 @@
+import { accountMap } from "@/lib/account-session";
 import { fromRecordedRun, fromRun, type ListRun } from "@/components/obs/drawers/run-list";
 import { api } from "./api";
 import { useRead } from "./request";
@@ -9,7 +10,7 @@ import type {
 export const { summarizeRuns, getRun, listHistory, listRunErrors } = api;
 
 type KnownRun = { sessionId: string; run?: Run };
-const recent = new Map<string, KnownRun>();
+const recent = accountMap<string, KnownRun>();
 
 export function knownRun(runId: string): KnownRun | undefined {
   return recent.get(runId);

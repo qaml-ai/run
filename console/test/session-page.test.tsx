@@ -144,6 +144,24 @@ function addNote() {
   return field;
 }
 
+it.each(["503", "truncated", "missing a run"] as const)("uses only indexed spend when the run list is %s", async problem => {
+  const run = { ...paused, status: "completed" as const, usage: { ...paused.usage, costUsd: 10 } };
+  vi.mocked(api.getSession).mockResolvedValue({ ...session, lastRun: run });
+  vi.mocked(api.listSessionRuns).mockResolvedValue([run]);
+  vi.mocked(api.listPendingInputs).mockResolvedValue([]);
+  vi.mocked(api.summarizeRuns).mockResolvedValue({
+    totals: { runs: 1, costUsd: 10, durationMs: { p50: null } }, truncated: false,
+  } as RunsSummary);
+  if (problem === "503") vi.mocked(api.listRuns).mockRejectedValue(new ApiError(503, "Unavailable"));
+  else vi.mocked(api.listRuns).mockResolvedValue({
+    count: 0, runs: [], truncated: problem === "truncated", nextCursor: null,
+    scope: { filters: {}, timeRange: { since: session.createdAt, untilExclusive: now } },
+  });
+  await renderPage();
+  expect(screen.getByText("$10.00 so far")).toBeTruthy();
+  expect(screen.queryByText("$20.00 so far")).toBeNull();
+});
+
 describe("Approval", () => {
   it("shows the summary alongside the actual arguments", async () => {
     const summary = "$240.00 refund on order #51302";

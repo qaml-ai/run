@@ -1,3 +1,4 @@
+import { accountMap } from "@/lib/account-session";
 import { useCallback, useSyncExternalStore } from "react";
 
 /**
@@ -9,8 +10,8 @@ const keyOf = (sessionId: string) => `camelrun.sent-runs:${sessionId}`;
 
 const listeners = new Set<() => void>();
 /** Without storage (private windows, full quota) the record lasts this visit. */
-const memory = new Map<string, string>();
-const cache = new Map<string, { raw: string | null; ids: ReadonlySet<string> }>();
+const memory = accountMap<string, string>();
+const cache = accountMap<string, { raw: string | null; ids: ReadonlySet<string> }>();
 
 function rawIds(sessionId: string): string | null {
   // A write that storage refused is newer than what storage holds.
