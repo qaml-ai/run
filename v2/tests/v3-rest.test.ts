@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { AGENT_PREFIX, STATUS, UNASSIGNED, UNTITLED_AGENT, sessionStatus, storedErrorCode, v3ErrorCode } from "../worker/src/v3/model.ts";
+import { runTitle } from "../worker/src/agent/run-title.ts";
 import { API_ERROR_CODES } from "../worker/src/lib/error-codes.ts";
 import { project, projectResponse } from "../worker/src/v3/wire.ts";
 import type { TenantDO as FixtureTenant } from "./fixtures/v3-rest-worker.ts";
@@ -12,6 +13,15 @@ import { CamelRunV3 } from "../sdk/src/v3.ts";
 import { agentBindings } from "./helpers/agent-bindings.ts";
 import { until } from "./helpers/run-report.ts";
 import { startAgentWorker } from "./helpers/test-worker.ts";
+
+test("run titles use only plain prompt text and reject credentials before clipping", () => {
+  assert.equal(runTitle("  Hello\n \tworld  "), "Hello world");
+  assert.equal(runTitle("a".repeat(119) + "🌵more"), "a".repeat(119) + "🌵");
+  for (const input of [undefined, "  ", { text: "tool result" }, ["file"], "password=example",
+    "a".repeat(115) + " Bearer example", "data:image/png;base64,example"]) {
+    assert.equal(runTitle(input), null);
+  }
+});
 
 test("v3 resource names, lifecycle and error vocabulary", () => {
   assert.equal(AGENT_PREFIX, "agent_");
@@ -348,12 +358,42 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
       assert.equal(runs.length, 1, key);
       assert.equal(runs[0].runId, "run_" + storedErrorCode(key));
       assert.equal(runs[0].id, runs[0].runId);
+      assert.equal(runs[0].title, null);
+      assert.equal((await api("/v3/runs/" + runs[0].id)).errorCode, key);
       assert.equal(runs[0].errorCode, key);
       assert.equal(runs[0].agent, storedErrorCode(key) === "agent_not_found" ? "retired" : null);
       assert.equal(runs[0].agentId, null);
       assert.equal(runs[0].agentName, null);
     }
     await rejects(400, "invalid_request", "/v3/runs?definitionSlug=old");
+  });
+
+  await t.test("an indexed run missing from a live session falls back only for tenant readers", async () => {
+    const { api, control } = await tenant();
+    const session = await api("/v3/sessions", "POST", { key: "lag", model: "mock/default" });
+    await control("lag");
+    for (const path of ["/v3/runs/run_lag", "/v3/runs/run_lag/calls"]) {
+      const result = await api(path);
+      assert.equal(result.indexedOnly, true);
+      assert.deepEqual(result.scope, { resource: path.replace("run_lag", ":runId"), filters: { runId: "run_lag" } });
+      assert.equal(result.coverage.source, "runs_index");
+      assert.equal(result.coverage.truncated, true);
+      assert.equal(result.nextCursor, null);
+      assert.equal(result.sessionId, session.id);
+      assert.equal(result.agentId, session.agentId);
+      await client(session.sessionToken).rejects(404, "run_not_found", path);
+    }
+  });
+
+  await t.test("history opt-out keeps titles out of local and tenant rows", async () => {
+    const { api } = await tenant();
+    await api("/v3/sessions", "POST", { key: "private", model: "mock/default", history: { enabled: false } });
+    const path = "/v3/sessions/private/runs";
+    const run = await api(path, "POST", { prompt: "private question", wait: true });
+    const page = await until(() => api("/v3/runs"), p => p.runs.length === 1, "private run indexed");
+    assert.equal(page.runs[0].title, null);
+    assert.equal((await api(path)).runs[0].title, null);
+    assert.equal((await api("/v3/runs/" + run.id)).title, null);
   });
 
   await t.test("run identity, time and exact agent filters survive inline creation and slug reuse", async () => {
@@ -387,6 +427,13 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
       assert.equal("sessionMs" in item || "agentMs" in item, false);
       const detail = await api(path + "/" + run.id + "?include=responses");
       const v2 = await api(`/v2/agents/${session.id}/runs/${run.id}?include=responses`);
+      assert.equal(item.title, "[DELAY:50] Hello");
+      assert.equal(local.title, item.title);
+      assert.equal(detail.title, item.title);
+      assert.equal("title" in v2, false);
+      assert.deepEqual(await api("/v3/runs/" + run.id), {
+        ...detail, scope: { resource: "/v3/runs/:runId", filters: { runId: run.id } },
+      });
       assert.equal(detail.usage.activeMs, v2.usage.agentMs);
       assert.equal(detail.totals.activeTimeUsd, v2.totals.agentTimeUsd);
       assert.equal(typeof detail.totals.activeTimeUsd, "number");
@@ -420,6 +467,12 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
     assert.equal(retained.runs[0].id, old.run.id);
     assert.equal(retained.runs[0].agentId, first.id);
     assert.equal(retained.runs[0].agent, slug);
+    const fallback = await api("/v3/runs/" + old.run.id);
+    assert.equal(fallback.indexedOnly, true);
+    assert.equal(fallback.title, retained.runs[0].title);
+    assert.equal(fallback.sessionId, old.session.id);
+    assert.equal(fallback.agentId, first.id);
+    assert.deepEqual((await api("/v3/runs/" + old.run.id + "/calls")).calls, []);
     const replacement = await api("/v3/runs?agentId=" + next.id);
     assert.deepEqual(replacement.runs.map((r: { id: string }) => r.id), [fresh.run.id]);
   });
@@ -477,6 +530,9 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
     await sibling.rejects(404, "run_not_found", `/v3/runs/${own.id}/calls`);
     assert.equal((await scoped.api(`/v3/runs/${own.id}`)).sessionId, a.id);
     const other = await tenant();
+    await sibling.rejects(404, "run_not_found", `/v3/runs/${own.id}`);
+    await other.rejects(404, "run_not_found", `/v3/runs/${own.id}`);
+    await other.rejects(404, "run_not_found", `/v3/runs/${own.id}/calls`);
     await other.rejects(404, v3ErrorCode("definition_not_found"), `/v3/agents/${agent.id}`);
     await other.rejects(404, v3ErrorCode("agent_not_found"), `/v3/sessions/${a.id}`);
     const wildcard = client((await api("/v2/tokens", "POST", { scopes: ["agent:*"] })).token);
@@ -586,7 +642,11 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
     const { calls } = await api(run + "/calls");
     assert.ok(calls.some((c: { kind: string }) => c.kind === "model"));
     assert.ok(calls.some((c: { kind: string }) => c.kind === "tool"));
-    assert.deepEqual((await api(flat + "/calls")).calls, calls);
+    const flatCalls = await api(flat + "/calls");
+    assert.deepEqual(flatCalls.calls, calls);
+    assert.deepEqual(flatCalls.scope, { resource: "/v3/runs/:runId/calls", filters: { runId: waiting.id } });
+    assert.equal(flatCalls.coverage.source, "session");
+    assert.equal(flatCalls.nextCursor, null);
     assert.equal((await api(`/v2/agents/chat/runs/${waiting.id}`)).agentId, s.id);
     const deletion = await api(path, "DELETE");
     assert.equal(deletion.sessionId, s.id);

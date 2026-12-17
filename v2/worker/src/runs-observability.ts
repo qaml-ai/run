@@ -40,7 +40,7 @@ type ParsedFilters = Omit<ToolFilters, "status" | "since" | "until" | "limit"> &
   definitionId?: string;
   status?: RunStatus[]; since?: number; until?: number; limit: number;
 };
-export type RunsListQuery = ParsedFilters & { cursor?: Cursor };
+export type RunsListQuery = ParsedFilters & { cursor?: Cursor; exactRunId?: string };
 export type RunsSummaryQuery = ParsedFilters & { groupBy: RunsSummaryGroupBy; since: number; until: number };
 
 type Usage = {

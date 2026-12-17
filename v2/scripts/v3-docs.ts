@@ -22,6 +22,8 @@ const parent = {
   agentName: { type: ["string", "null"] },
 };
 const runStatus = { ...text, enum: ["queued", "running", "input_required", "completed", "failed", "cancelled"] };
+const title = { type: ["string", "null"], maxLength: 120, description: "First prompt text when available, with whitespace collapsed." };
+const indexedOnly = { ...flag, description: "Only the tenant index row was available." };
 const runId = { ...text, description: "Same value as id on run lists." };
 const activeMs = { ...int, minimum: 0, description: "Time spent running, in milliseconds." };
 const config = { instructions: text, model: text, tools: list(object()), builtins: list(text), mcpServers: list(object()), spendLimitUsd: usd };
@@ -57,15 +59,15 @@ const schemas = {
     sessionId: text, statusUrl: text, status: { ...text, enum: [STATUS.deleting, "deleted", "failed"] },
   }, "sessionId", "statusUrl", "status"),
   Run: object({
-    id: text, runId, sessionId: { type: ["string", "null"] }, ...parent, status: runStatus,
-    text, inputs: list(object()), toolCalls: list(object()), usage: object({ activeMs }),
+    id: text, runId, title, sessionId: { type: ["string", "null"] }, ...parent, status: runStatus,
+    indexedOnly, responses: list(object()), text, inputs: list(object()), toolCalls: list(object()), usage: object({ activeMs }),
     totals: object({ activeTimeUsd: usd }),
   }, "id", "status"),
   IndexedRun: object({
-    id: text, runId, sessionId: text, sessionKey: text,
+    id: text, runId, title, sessionId: text, sessionKey: text,
     ...parent, status: runStatus, activeMs, userId: text, personId: text,
   }, "id", "runId", "sessionId", "agent", "agentId", "agentName", "status"),
-  Calls: object({ runId: text, sessionId: text, calls: list(object({
+  Calls: object({ runId: text, sessionId: text, ...parent, indexedOnly, calls: list(object({
     id: text, kind: { ...text, enum: ["model", "tool"] },
   }, "kind")), nextResponseOffset: int }, "calls"),
   Error: object({ error: object({
@@ -184,7 +186,8 @@ const operations: Record<V3Operation, Operation> = {
     result: object({ runs: list(ref("IndexedRun")), nextCursor: cursor }),
   },
   summarize_runs: { summary: "Group indexed runs", query: { ...filters, groupBy: text, days: int } },
-  get_run: detail, list_calls: calls, get_run_artifacts: artifacts, cancel_run: cancel,
+  get_run: { ...detail, summary: "Open a run by ID with responses or its indexed summary" },
+  list_calls: { ...calls, summary: "List calls by run ID or return the indexed summary" }, get_run_artifacts: artifacts, cancel_run: cancel,
 };
 
 const content = (schema: Schema) => ({ content: { "application/json": { schema } } });

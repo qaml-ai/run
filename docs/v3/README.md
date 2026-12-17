@@ -132,9 +132,18 @@ sessions. `failures24h.runs` and `failures24h.sessions` cover the whole account.
 - For `input_required`, read `GET /v3/sessions/{session}/inputs`. Post
   `{"approved":true}` for an approval or `{"answer":"A"}` for a question to
   `/v3/sessions/{session}/inputs/{inputId}`.
-- Read the run under its session for immediate results. `GET /v3/runs/{runId}`
-  uses the tenant index, which can lag. Both `GET /v3/runs` and
-  `GET /v3/sessions/{session}/runs` return `id` and `runId` with the same value.
+- Open a shared run with `GET /v3/runs/{runId}` or `get_run`. It resolves the
+  session and includes responses by default. Use `responseOffset` to page.
+  Append `/calls` or use `list_calls` for model and tool calls. If the session
+  or run is missing, tenant readers get the indexed row with `indexedOnly: true`
+  and the calls endpoint returns an empty `calls` array alongside it.
+  Before indexing, a link may return `404 run_not_found`. Session tokens
+  can only read their own session's live runs.
+- Both `GET /v3/runs` and `GET /v3/sessions/{session}/runs` return matching
+  `id` and `runId`. Lists and details include `title`, up to 120 Unicode code
+  points from the original text prompt with whitespace collapsed. Older runs,
+  non-text inputs and prompts flagged for credentials have a null title.
+  An indexed title can remain visible after session deletion.
 - `GET /v3/runs` and `GET /v3/runs/summary` accept `session` (ID or key),
   `agent` (recorded slug, also accepted as `agentSlug`) and `agentId` (exact ID).
   `agent=help` includes earlier agents that used that slug. Use
@@ -294,7 +303,7 @@ MCP omits session tokens. The OpenAPI operation IDs match the tool names.
 | `POST /v3/runs` | `run_stateless` | Run once without a session |
 | `GET /v3/runs` | `list_runs` | List indexed runs |
 | `GET /v3/runs/summary` | `summarize_runs` | Group indexed runs |
-| `GET /v3/runs/{runId}` | `get_run` | Get one run |
-| `GET /v3/runs/{runId}/calls` | `list_calls` | List model and tool calls |
+| `GET /v3/runs/{runId}` | `get_run` | Open a run by ID with responses or its indexed summary |
+| `GET /v3/runs/{runId}/calls` | `list_calls` | List calls by run ID or return the indexed summary |
 | `GET /v3/runs/{runId}/artifacts` | `get_run_artifacts` | Read a diff or patch |
 | `POST /v3/runs/{runId}/cancel` | `cancel_run` | Cancel an open run |

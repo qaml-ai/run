@@ -46,6 +46,7 @@ export interface RunReport {
   configHash?: string;
   billingMode?: string;
   failedTools?: string[];
+  title?: string;
   actor?: string;
   experimentId?: string;
   experimentArm?: "control" | "candidate";
@@ -145,6 +146,7 @@ export function enqueueRunReport(
            THEN substr(json_extract(error_json, '$.code'), 1, 64) END) END,
        ?6, ?4, ?7,
        json_patch('{}', json_object(
+         'title', runs.title,
          'actor', CASE WHEN actor IS NOT NULL AND trim(actor) != '' THEN substr(trim(actor), 1, 200) END,
          'experimentId', experiment_id, 'experimentArm', experiment_arm,
          'outcomeId', CASE WHEN outcome_json IS NOT NULL AND json_valid(outcome_json) AND json_type(outcome_json, '$.id') = 'text'
@@ -175,7 +177,7 @@ export function enqueueRunReport(
          'filesChangedCount', json_array_length(files_changed_json)
        ))
      -- SQLite keeps the first column of each name. Older runs schemas get NULL defaults.
-     FROM (SELECT *, NULL AS actor, NULL AS outcome_json, NULL AS experiment_id, NULL AS experiment_arm FROM runs) runs
+     FROM (SELECT *, NULL AS title, NULL AS actor, NULL AS outcome_json, NULL AS experiment_id, NULL AS experiment_arm FROM runs) runs
      LEFT JOIN config ON config.id = 1 WHERE runs.id = ?1 AND batched_into IS NULL
      ON CONFLICT(run_id) DO UPDATE SET seq = excluded.seq, status = excluded.status, at = excluded.at,
        error_code = excluded.error_code, provider_error = excluded.provider_error, created_at = excluded.created_at,

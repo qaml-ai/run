@@ -3,6 +3,7 @@ import { extractRunLimitsOverride, parseStoredRunLimits } from "../lib/run-limit
 import { forwardAdmission, type AdmissionOrigin } from "../admission-events.ts";
 // AgentDO runs: rows and records, the run queue and execution, run starts, pending inputs and aborts.
 // Moved verbatim from the AgentDO class: each function takes the instance as `t` (see ./context.ts).
+import { runTitle } from "./run-title.ts";
 import { computeConfigHash } from "../lib/config-hash.ts";
 import { normalizeRunVerify, scrubRunVerification, type RunVerification, type RunVerifySpec } from "../lib/run-verify.ts";
 import { redactVerifySpec, restoreVerifySpec } from "../lib/redact.ts";
@@ -480,6 +481,7 @@ function insertQueuedRunTx(
     idempotencyKey: string | null;
     whileRunning: string;
     prompt: string;
+    title: string | null;
     outputSchema: unknown;
     maxSteps: number;
     now: number;
@@ -507,8 +509,8 @@ function insertQueuedRunTx(
   const verifyJson = params.verify ? JSON.stringify(params.verify) : null;
   t.ctx.storage.transactionSync(() => {
     t.ctx.storage.sql.exec(
-      `INSERT INTO runs (id, idempotency_key, status, while_running, prompt, output_schema_json, text, usage_json, max_steps, started_at, spend_limit_usd, actor, output_schema_retries, billing_key_scope, origin_json, outcome_json, session_budget_usd, supersedes_inputs, verify_json, admission_state, queued_at, config_hash, run_limits_json, admission_origin, records_responses, experiment_id, experiment_arm, experiment_patch)
-         VALUES (?1, ?2, 'queued', ?3, ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, 1, ?23, ?24, ?25)`,
+      `INSERT INTO runs (id, idempotency_key, status, while_running, prompt, output_schema_json, text, usage_json, max_steps, started_at, spend_limit_usd, actor, output_schema_retries, billing_key_scope, origin_json, outcome_json, session_budget_usd, supersedes_inputs, verify_json, admission_state, queued_at, config_hash, run_limits_json, admission_origin, records_responses, experiment_id, experiment_arm, experiment_patch, title)
+         VALUES (?1, ?2, 'queued', ?3, ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, 1, ?23, ?24, ?25, ?26)`,
       params.runId,
       params.idempotencyKey,
       params.whileRunning,
@@ -534,6 +536,7 @@ function insertQueuedRunTx(
       params.assignment?.id ?? null,
       params.assignment?.arm ?? null,
       params.assignment?.patch ? JSON.stringify(params.assignment.patch) : null,
+      params.title,
     );
     if (params.backgroundInputId) {
       const claim = t.ctx.storage.sql.exec(
@@ -668,6 +671,9 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
   if (unsealed && needsHeaderSealing(t.env, unsealed)) await sealStoredHeaders(t);
   let cfg = t.requireConfig();
   const prompt = String(body.prompt ?? "");
+  const title = cfg.history?.enabled !== false && !body.origin && !hints?.backgroundInputId
+    && (!hints?.origin || hints.origin === "api" || hints.origin === "mcp")
+    ? runTitle(body.prompt) : null;
   const whileRunning = body.whileRunning === "steer" ? "steer" : "queue";
   const admission = parseAdmissionMode(body.admission);
   const wait = !hints?.waitOnlyForSteer && (body.wait !== undefined ? Boolean(body.wait) : true);
@@ -848,6 +854,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
       idempotencyKey,
       whileRunning,
       prompt,
+      title,
       outputSchema: body.outputSchema,
       maxSteps,
       now,
@@ -1021,6 +1028,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
     idempotencyKey,
     whileRunning,
     prompt,
+    title,
     outputSchema: body.outputSchema,
     maxSteps,
     now: Date.now(),

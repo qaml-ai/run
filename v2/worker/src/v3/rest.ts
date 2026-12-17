@@ -16,7 +16,7 @@ import { publicRunRecord, redactDefinition } from "../lib/redact.ts";
 import { assertScope, hasScope } from "../lib/scopes.ts";
 import { executeAnalyticsSql, SQL_HTTP_MAX_BYTES } from "../observability/sql-query.ts";
 import { queryRuns, summarizeRuns } from "../runs-observability.ts";
-import { getTenantStub } from "../tenant-rpc.ts";
+import { callTenantRpcOrPending, getTenantStub, isMissingRpcMethod } from "../tenant-rpc.ts";
 import { extractApiError, type AgentUpsertInput, type AuthContext, type Env, type StartRunInput } from "../types.ts";
 import { accountRoutes, observabilityRoutes, v3Routes, webhookRoutes, type V3Operation } from "../v3-routes.ts";
 import { createWebhookRecord } from "../webhooks.ts";
@@ -229,6 +229,17 @@ async function indexedRuns(c: Ctx, auth: AuthContext, summary: boolean) {
   return c.json(readMetadata(summary ? "summarize_runs" : "list_runs", c.req, result));
 }
 
+async function indexedFallback(c: Ctx, tenant: Tenant, runId: string, session: string, calls: boolean) {
+  const page = await callTenantRpcOrPending("v3QueryRuns", () => tenant.v3QueryRuns({ exactRunId: runId, limit: 1 }));
+  // A deferred TenantDO may still ignore exactRunId. Never substitute its latest run.
+  const row = page.runs.find(r => r.runId === runId && r.agentId === session);
+  if (!row) throw apiError("run_not_found", "Run not found");
+  return c.json(readMetadata(calls ? "list_calls" : "get_run", c.req, {
+    title: null, ...project(row), id: runId, indexedOnly: true, ...(calls && { calls: [] }),
+    coverage: { source: "runs_index", sampled: false, truncated: true, note: "Only indexed run data is available." },
+  }));
+}
+
 async function perform(c: Ctx, op: V3Operation, core: Core): Promise<Response> {
   const auth = await authenticateRequest(c.env, c.req.raw);
   // v2 tenant keys scoped to agent:* have no session binding. They cannot select an
@@ -262,17 +273,26 @@ async function perform(c: Ctx, op: V3Operation, core: Core): Promise<Response> {
 
   let session = c.req.param("session");
   const runId = c.req.param("runId");
+  const calls = op === "list_calls" || op === "list_session_calls";
+  const flat = op === "get_run" || op === "list_calls";
+  const fallback = flat && auth.kind !== "agent";
   if (!session && runId) {
     assertScope(auth, method === "GET" ? "agent:read" : "agent:run");
     // A session bearer never uses the tenant-wide index, even to discover a sibling's run.
-    session = (auth.kind === "agent" ? auth.agentId : await tenant.v3RunSession(runId)) ?? undefined;
+    session = (auth.kind === "agent" ? auth.agentId : await callTenantRpcOrPending("v3RunSession", () => tenant.v3RunSession(runId))) ?? undefined;
     if (!session) throw apiError("run_not_found", "Run not found");
   }
   const returnsRun = op === "start_run" || op === "send_message" || op === "list_session_runs"
-    || op === "get_run" || op === "get_session_run" || op === "cancel_run" || op === "cancel_session_run"
+    || op === "list_session_calls" || op === "get_session_run" || op === "cancel_run" || op === "cancel_session_run"
     || op === "list_inputs" || op === "answer_input";
-  const owner = session && (returnsRun || (auth.kind === "agent" && session !== auth.agentId))
+  const owner = flat && session
+    ? await callTenantRpcOrPending("getV3Session", () => tenant.getV3Session(session!)) ?? undefined
+    : session && (returnsRun || (auth.kind === "agent" && session !== auth.agentId))
     ? await boundSession(tenant, auth, session) : undefined;
+  if (flat && owner?.id !== session) {
+    if (fallback) return indexedFallback(c, tenant, runId!, session!, calls);
+    throw apiError("run_not_found", "Run not found");
+  }
   if (owner) session = owner.id;
   if (op === "start_run" || op === "send_message") {
     assertScope(auth, "agent:run");
@@ -289,7 +309,6 @@ async function perform(c: Ctx, op: V3Operation, core: Core): Promise<Response> {
   // Reuse the v2 handlers with a fixed route template and the original bearer. Never forward
   // arbitrary paths, operator headers, query tokens, or stream negotiation to the inner request.
   const url = new URL(c.req.url);
-  const calls = op === "list_calls" || op === "list_session_calls";
   const account = Object.hasOwn(accountRoutes, op);
   const obs = Object.hasOwn(observabilityRoutes, op);
   const webhook = Object.hasOwn(webhookRoutes, op);
@@ -304,6 +323,8 @@ async function perform(c: Ctx, op: V3Operation, core: Core): Promise<Response> {
     .replace(/:(\w+)/g, (_, name) => segment(name === "session" ? session! : c.req.param(name)!));
   const q = url.searchParams;
   q.delete("token");
+  if (flat) q.delete("by");
+  if (op === "get_run" && !q.has("include")) q.set("include", "responses");
   if (calls) q.set("include", "responses");
   if (obs) observabilityQuery(op, q);
   if (account) accountQuery(op, q);
@@ -338,8 +359,18 @@ async function perform(c: Ctx, op: V3Operation, core: Core): Promise<Response> {
     }
     return page;
   }
+  if (fallback && response.status === 404) return indexedFallback(c, tenant, runId!, session!, calls);
+  const titles = owner && (op === "get_run" || op === "get_session_run" || op === "list_session_runs")
+    ? async (ids: string[]) => {
+      try {
+        return await getAgentStub(c.env, owner.id).v3RunTitles(ids);
+      } catch (error) {
+        if (!isMissingRpcMethod(error, "v3RunTitles")) throw error;
+        return [];
+      }
+    } : undefined;
   return projectResponse(response, calls ? Number(q.get("responseOffset")) : undefined, auth.kind === "oauth", owner,
-    method === "GET" ? read : undefined);
+    method === "GET" ? read : undefined, titles);
 }
 
 export async function handleV3(c: Ctx, op: V3Operation, core: Core) {
