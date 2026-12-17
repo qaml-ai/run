@@ -403,9 +403,17 @@ it never falls back to the default.
 runs one `echo` with bash, and records `canary_check` with `blob3 = 'canary:first_command'`: `double12` is create
 to first command (the agent's PUT to the start of its first tool call), `double13` `firstToolMs`, `double14`
 `vmBootMs`, `double15` `firstTokenMs`, and `blob15`/`blob16` the boot source and size. The agent is deleted afterwards.
-If the check fails after the run returns, the alert includes `diagnostics.finalText` and up to four
-`diagnostics.toolCalls` with `name`, `ok` and `output` when available from history. Final text and each output
-are redacted and clipped to 300 characters before delivery.
+The fresh-agent check verifies the first model tool in assistant history. Timing ends at that top-level
+tool's start, before any nested calls. The hourly bash check accepts any successful attempt in the current
+run and reads the newest history page of its reused agent. Both checks match tool results by run and call ID.
+Bash must return the exact nonce, directly or in a completed, successful nested call inside successful
+codemode. Codemode alone runs separately from the workspace VM. The final answer may format the nonce.
+The fresh-agent check also requires the VM boot source and first-tool timing.
+
+A failed history read reports `history_failed`. Failure alerts include `diagnostics.finalText` and up to four
+`diagnostics.toolCalls` with name, success and available output. Codemode results include up to four
+nested calls with name, status, error flag and available output. Text and outputs are redacted and clipped
+to 300 characters each.
 Each check costs one cheap model call and one cold VM boot. It needs `CANARY_TENANT_KEY`.
 
 By hand:

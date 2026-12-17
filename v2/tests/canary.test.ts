@@ -38,6 +38,7 @@ function harness(overrides: Partial<Env> = {}) {
 function worker(fail: Record<string, () => Response> = {}) {
   const requests: Array<{ method: string; path: string; body: Record<string, unknown> | null; auth: string | null }> = [];
   let eventsPolls = 0;
+  const outputs = new Map<string, string>();
   const call = async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
     const body = request.method === "GET" || request.method === "DELETE" ? null : await request.json() as Record<string, unknown>;
@@ -51,14 +52,23 @@ function worker(fail: Record<string, () => Response> = {}) {
     if (route === "POST /v2/agents/canary-web-search/runs") {
       return Response.json({ status: "completed", text: "https://developers.cloudflare.com/workers/", toolCalls: [{ name: "web_search", ok: true }], usage: { costUsd: 0.006 } });
     }
+    if (request.method === "GET" && url.pathname.endsWith("/history")) {
+      const text = outputs.get(url.pathname.replace(/history$/, "runs"));
+      return Response.json({ messages: [
+        { runId: "run", role: "assistant", content: { toolCalls: [{ id: "a", name: "bash" }] } },
+        { runId: "run", role: "tool", content: { toolCallId: "a", toolName: "bash", text } },
+      ] });
+    }
     if (route === "POST /v2/agents/canary-bash/runs") {
-      const nonce = /echo (\S+)`/.exec(String(body!.prompt))![1];
-      return Response.json({ status: "completed", text: nonce, toolCalls: [{ name: "bash", ok: true }], usage: { costUsd: 0.004 } });
+      const nonce = /echo (\S+)`/.exec(String(body!.prompt))![1]!;
+      outputs.set(url.pathname, nonce);
+      return Response.json({ id: "run", status: "completed", text: nonce, toolCalls: [{ id: "a", name: "bash", ok: true }], usage: { costUsd: 0.004 } });
     }
     if (request.method === "POST" && /^\/v2\/agents\/canary-first-command-a[0-9a-f]{12}\/runs$/.test(url.pathname)) {
-      const nonce = /echo (\S+)`/.exec(String(body!.prompt))![1];
+      const nonce = /echo (\S+)`/.exec(String(body!.prompt))![1]!;
+      outputs.set(url.pathname, nonce);
       return Response.json({
-        status: "completed", text: nonce, toolCalls: [{ name: "bash", ok: true }], startedAt: Date.now() + 1_000,
+        id: "run", status: "completed", text: nonce, toolCalls: [{ id: "a", name: "bash", ok: true }], startedAt: Date.now() + 1_000,
         usage: { costUsd: 0.004, firstToolMs: 4_000, firstTokenMs: 900, vmBootMs: 2_500, vmBootSource: "image", vmMsByInstanceType: { "standard-2": 300 } },
       });
     }
@@ -103,7 +113,7 @@ test("the first tick of each hour adds web_search, bash and a Managed Agents tur
   assert.ok(by.web_search?.ok && by.bash?.ok && by.managed_agents?.ok, JSON.stringify(results));
   const put = w.requests.find((r) => r.method === "PUT" && r.path === "/v2/agents/canary-bash")!;
   assert.deepEqual(put.body!.builtins, ["bash"]);
-  assert.ok(!w.requests.some((r) => r.path === `${put.path}/history`));
+  assert.ok(w.requests.some((r) => r.path === `${put.path}/history`));
   assert.equal(put.body!.model, canary.CANARY_AGENT_MODEL);
   const run = w.requests.find((r) => r.path === "/v2/agents/canary-bash/runs")!;
   assert.equal(run.body!.wait, true);
@@ -260,7 +270,7 @@ test("the fresh-agent check times create to first command, records the speed col
   assert.ok(check.speed!.createToFirstCommandMs >= 5_000 && check.speed!.createToFirstCommandMs < 6_000, `${check.speed!.createToFirstCommandMs}`);
   const put = w.requests.find((r) => r.method === "PUT" && r.path.startsWith("/v2/agents/canary-first-command-"))!;
   assert.deepEqual(put.body!.builtins, ["bash"]);
-  assert.ok(!w.requests.some((r) => r.path === `${put.path}/history`));
+  assert.ok(w.requests.some((r) => r.path === `${put.path}/history`));
   assert.ok(w.requests.some((r) => r.method === "DELETE" && r.path === put.path), "the fresh agent is deleted");
   const point = points.find((p) => p.blobs[2] === "canary:first_command")!;
   assert.equal(point.blobs.length, 16);
@@ -268,6 +278,135 @@ test("the fresh-agent check times create to first command, records the speed col
   assert.equal(point.doubles[11], check.speed!.createToFirstCommandMs);
   assert.deepEqual(point.doubles.slice(12), [4_000, 2_500, 900]);
 });
+
+for (const [stopReason, dispatched, passes] of [
+  ["aborted", false, true],
+  ["error", false, true],
+  ["aborted", true, false],
+  ["error", true, false],
+  ["toolUse", false, false],
+] as const) {
+  test(`first_command retry after ${stopReason} with ${dispatched ? "failed" : "missing"} first result`, async () => {
+    const { env, sent } = harness({ CANARY_FIRST_COMMAND_MINUTES: "15" });
+    const w = worker();
+    const first = { id: "partial", name: "bash" };
+    const call = async (request: Request) => {
+      const path = new URL(request.url).pathname;
+      const response = await w.call(request);
+      if (!path.startsWith("/v2/agents/canary-first-command-")) return response;
+      if (path.endsWith("/history")) {
+        const { messages } = await response.json() as { messages: unknown[] };
+        return Response.json({ messages: [
+          { runId: "run", role: "assistant", content: { stopReason, toolCalls: [first] } },
+          ...(dispatched ? [{ runId: "run", role: "tool", content: {
+            toolCallId: first.id, toolName: first.name, isError: true, text: "command failed",
+          } }] : []),
+          ...messages,
+        ] });
+      }
+      if (dispatched && path.endsWith("/runs")) {
+        const run = await response.json() as { toolCalls: unknown[] };
+        return Response.json({ ...run, toolCalls: [{ ...first, ok: false }, ...run.toolCalls] });
+      }
+      return response;
+    };
+    const results = await canary.runCanary(env, call, QUARTER_PAST);
+    const check = results.find(r => r.check === "first_command")!;
+    assert.equal(check.ok, passes);
+    assert.equal(check.code, passes ? undefined : "tool_failed");
+    assert.equal(sent.length, passes ? 0 : 1);
+    if (passes) assert.equal(check.speed?.firstToolMs, 4_000);
+    if (dispatched) assert.equal(check.diagnostics?.toolCalls[0]?.output, "command failed");
+  });
+}
+
+for (const [scenario, code] of [
+  ["nested bash", undefined],
+  ["nested bash after retry", undefined],
+  ["nested completion first", undefined],
+  ["overlapping calls", undefined],
+  ["isolate only", "tool_failed"],
+  ["other parent", "tool_failed"],
+  ["failed codemode", "tool_failed"],
+  ["failed nested bash", "tool_failed"],
+  ["wrong nested output", "tool_failed"],
+  ["missing boot", "speed_missing"],
+  ["formatted answer", undefined],
+  ["wrong answer", "bad_answer"],
+  ["failed direct bash", "tool_failed"],
+  ["wrong direct output", "tool_failed"],
+  ["timeout", "timeout"],
+  ["history unavailable", "history_failed"],
+  ["hourly wrapped bash", undefined],
+  ["hourly stale result", "tool_failed"],
+] as const) {
+  test(`command verification: ${scenario}`, async () => {
+    const hourly = scenario.startsWith("hourly");
+    const { env, sent } = harness({ CANARY_FIRST_COMMAND_MINUTES: hourly ? "off" : "15" });
+    const w = worker();
+    let nonce = "";
+    let reads = 0;
+    const name = scenario.includes("direct") || scenario === "formatted answer" ? "bash" : "codemode";
+    const ok = scenario !== "failed codemode" && scenario !== "failed direct bash";
+    const parent = { id: "a", name, ok };
+    const nested = { id: "inner", name: "bash", ok: scenario !== "failed nested bash" };
+    const call = async (request: Request) => {
+      const { pathname, search } = new URL(request.url);
+      if (!pathname.startsWith(hourly ? "/v2/agents/canary-bash/" : "/v2/agents/canary-first-command-")) return w.call(request);
+      if (pathname.endsWith("/history")) {
+        assert.equal(search, hourly ? "?before=latest" : "");
+        if (++reads === 1 && scenario === "history unavailable") {
+          return Response.json({ error: { message: "history offline" } }, { status: 503 });
+        }
+        const bash = { name: "bash", status: "done", isError: !nested.ok,
+          text: !nested.ok ? `error: ${KEY} ${"x".repeat(400)}` : scenario === "wrong nested output" ? "wrong" : nonce + "\n" };
+        const nestedCalls = scenario === "isolate only" ? [] : scenario === "nested bash after retry"
+          ? [{ ...bash, isError: true }, bash] : [bash];
+        const overlap = scenario === "overlapping calls";
+        return Response.json({ messages: [
+          { runId: "run", role: "assistant", content: { toolCalls: overlap ? [parent, { id: "b", name: "read" }] : [parent] } },
+          ...(overlap ? [{ runId: "run", role: "tool", content: { toolCallId: "b", toolName: "read" } }] : []),
+          { runId: scenario === "hourly stale result" ? "old" : "run", role: "tool", content: {
+            toolCallId: scenario === "other parent" ? "other" : "a", toolName: name, isError: !ok,
+            text: scenario === "wrong direct output" ? "wrong" : nonce, nestedCalls,
+          } },
+        ] });
+      }
+      const response = await w.call(request);
+      if (!pathname.endsWith("/runs")) return response;
+      const run = await response.json() as { text: string; usage: { vmBootSource?: string } };
+      nonce = run.text;
+      if (scenario === "missing boot") delete run.usage.vmBootSource;
+      const toolCalls = scenario === "overlapping calls" ? [{ id: "b", name: "read", ok: true }, parent]
+        : ["nested completion first", "wrong nested output", "failed codemode"].includes(scenario) ? [nested, parent] : [parent];
+      return Response.json({
+        ...run, status: scenario === "timeout" ? "timeout" : "completed", toolCalls,
+        text: scenario === "wrong answer" ? "wrong" : scenario === "formatted answer" ? "Output: `" + nonce + "`" : nonce,
+      });
+    };
+    const results = await canary.runCanary(env, call, hourly ? ON_THE_HOUR : QUARTER_PAST);
+    const check = results.find(r => r.check === (hourly ? "bash" : "first_command"))!;
+    assert.equal(check.ok, !code, JSON.stringify(check));
+    assert.equal(check.code, code);
+    assert.equal(sent.length, code ? 1 : 0);
+    if (!code && !hourly) assert.equal(check.speed!.firstToolMs, 4_000);
+    const children = check.diagnostics?.toolCalls[0]?.nestedCalls;
+    if (scenario === "history unavailable") {
+      assert.equal(check.httpStatus, 503);
+      assert.equal(reads, 2);
+      assert.equal(children?.[0]?.output, nonce + "\n");
+    }
+    if (scenario === "isolate only") assert.deepEqual(children, []);
+    if (scenario === "wrong nested output") assert.equal(children?.[0]?.output, "wrong");
+    if (scenario === "failed nested bash") {
+      assert.equal(children?.[0]?.name, "bash");
+      assert.equal(children?.[0]?.status, "done");
+      assert.equal(children?.[0]?.isError, true);
+      assert.equal(children?.[0]?.output?.length, 300);
+      assert.ok(!JSON.stringify(sent).includes("secretsecret"));
+    }
+  });
+}
 
 test("a failed first command alerts with redacted tool results and final text before cleanup", async () => {
   const { env, sent } = harness({ CANARY_FIRST_COMMAND_MINUTES: "15" });
@@ -278,12 +417,13 @@ test("a failed first command alerts with redacted tool results and final text be
     if (!path.startsWith("/v2/agents/canary-first-command-")) return w.call(request);
     methods.push(request.method);
     if (path.endsWith("/runs")) return Response.json({
-      status: "completed", text: `Failed. Bearer ${KEY}`,
+      id: "run", status: "completed", text: `Failed. Bearer ${KEY}`,
       toolCalls: [{ id: "a", name: "bash", ok: false }, { id: "b", name: "tool_search", ok: true }],
     });
     if (path.endsWith("/history")) return Response.json({ messages: [
-      { role: "tool", content: { toolCallId: "b", text: "found bash" } },
-      { role: "tool", content: { toolCallId: "a", text: `error: ${KEY} ${"x".repeat(400)}` } },
+      { runId: "run", role: "assistant", content: { toolCalls: [{ id: "a", name: "bash" }, { id: "b", name: "tool_search" }] } },
+      { runId: "run", role: "tool", content: { toolCallId: "b", toolName: "tool_search", text: "found bash" } },
+      { runId: "run", role: "tool", content: { toolCallId: "a", toolName: "bash", isError: true, text: `error: ${KEY} ${"x".repeat(400)}` } },
     ] });
     return w.call(request);
   };
@@ -333,9 +473,8 @@ test("the fresh-agent check fails when the run has no speed numbers, and still d
     const url = new URL(request.url);
     requests.push(`${request.method} ${url.pathname}`);
     if (request.method === "POST" && url.pathname.startsWith("/v2/agents/canary-first-command-")) {
-      const body = await request.json() as { prompt: string };
-      const nonce = /echo (\S+)`/.exec(body.prompt)![1];
-      return Response.json({ status: "completed", text: nonce, toolCalls: [{ name: "bash", ok: true }], startedAt: Date.now(), usage: { costUsd: 0.004 } });
+      const run = await (await w.call(request)).json() as object;
+      return Response.json({ ...run, usage: { costUsd: 0.004 } });
     }
     return w.call(request);
   };
