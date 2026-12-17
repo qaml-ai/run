@@ -112,7 +112,7 @@ export async function deleteV3Agent(t: Tenant, ref: string, withoutCredentials: 
 export async function inlineDefaults(t: Tenant, tenantId: string, input: AgentUpsertInput) {
   const config: AgentUpsertInput = {};
   for (const field of [
-    "runLimits", "engine", "model", "thinkingLevel", "instructions", "language", "tools", "mcpServers", "toolIdentity",
+    "runLimits", "engine", "model", "thinkingLevel", "instructions", "language", "handoffTools", "tools", "mcpServers", "toolIdentity",
     "builtins", "builtinTools", "network", "webTools", "approvalRequired", "skills", "queue", "spendLimitUsd", "idleTtlSeconds",
     "compactThresholdTokens", "compactOnIdle", "dreaming", "history", "browser", "webProviders", "search", "workspace",
     "sandbox", "delegateRoster", "delegate", "workflowRoster", "verify",
@@ -129,11 +129,13 @@ export function createInlineAgent(t: Tenant, sessionId: string, stored: AgentUps
 }
 
 type Session = AgentIndexRow & {
+  v3_handoff_tools: string | null; handed_off: number;
   v3_system: number; v3_agent_id: string | null; v3_revision: number | null;
   v3_slug: string | null; name: string | null; v3_request_hash: string | null; v3_pending: number | null;
 };
 const sessionsSql = `SELECT s.id, s.agent_key, s.model, s.created_at, s.updated_at, s.v3_system, s.v3_deleting, s.last_run_status,
   s.key_scope, s.repo_id, s.branch, s.definition_slug, s.last_run_id, s.last_run_at, s.last_run_error_code, s.last_run_provider_error,
+  s.v3_handoff_tools, (SELECT handoff_json IS NOT NULL FROM runs_index WHERE run_id=s.last_run_id) AS handed_off,
   s.v3_agent_id, COALESCE(s.v3_slug, s.definition_slug) AS v3_slug, s.v3_revision, s.v3_request_hash, s.v3_pending, COALESCE(d.v3_name, s.v3_name, s.v3_slug) AS name
   FROM agents_index s LEFT JOIN definitions d ON s.v3_agent_id=d.v3_id`;
 
@@ -142,7 +144,8 @@ function session(row: Session) {
     id: row.id, key: row.agent_key, model: row.model, createdAt: row.created_at, updatedAt: row.updated_at,
     kind: row.v3_system ? "system" as const : "customer" as const,
     agent: row.v3_slug, agentId: row.v3_agent_id, agentName: row.name,
-    agentRevision: row.v3_revision,
+    agentRevision: row.v3_revision, handedOff: !!row.handed_off,
+    handoffTools: JSON.parse(row.v3_handoff_tools ?? "[]") as string[],
   };
 }
 

@@ -697,6 +697,7 @@ export interface AgentUpsertInput {
   instructions?: string;
   language?: string | null;
   definition?: string;
+  handoffTools?: string[];
   tools?: CustomToolSpec[];
   mcpServers?: McpServerSpec[];
   toolIdentity?: ToolIdentity;

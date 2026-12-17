@@ -516,6 +516,7 @@ export class TenantDO extends DurableObject<Env> {
     const { summarize } = await import("./tenant/runs-index.ts");
     return summarize(this.ctx.storage.sql, query);
   }
+  async v3HandoffReady() { return true; }
   async v3QueryRuns(query: RunsListQuery) {
     accounts.requireProfile(tenant(this));
     return (await import("./tenant/runs-index.ts")).listRuns(this.ctx.storage.sql, query, true);

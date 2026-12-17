@@ -82,6 +82,14 @@ export class TenantDO extends BaseTenant {
       sql.exec(`INSERT INTO runs_index(run_id,agent_id,status,started_at,last_seq,updated_at)
         SELECT 'run_lag',id,'running',1,1,1 FROM agents_index WHERE agent_key='lag'`);
     }
+    if (action === "replay-handoff") {
+      const { id } = sql.exec<{ id: string }>("SELECT id FROM agents_index WHERE agent_key='desk'").one();
+      const at = Date.now();
+      const report = { runId: "run_transfer", status: "failed" as const, errorCode: "model_error", seq: 2, at,
+        endedAt: at, finalTool: { tool: "transfer", callId: "call_1", at } };
+      await this.reportRunStates(id, [report, report]);
+      await this.reportRunStates(id, [{ ...report, seq: 1, status: "running", finalTool: undefined }]);
+    }
     if (action === "seed") {
       for (const code of ["browser_session_limit", "voice_session_limit", "workspace_session_dir_unsupported",
         "agent_not_found", "definition_not_found"]) {

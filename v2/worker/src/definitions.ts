@@ -14,7 +14,7 @@ import { normalizeDelegateConfig } from "./lib/agent-policy.ts";
 import { assertToolLists } from "./lib/agent-tool-lists.ts";
 import { refuseGitHubRepos } from "./lib/github-repos.ts";
 import { languageInput } from "./lib/language.ts";
-import { redactDefinition, restoreDefinitionForWrite } from "./lib/redact.ts";
+import { redactV3Agent, redactDefinition, restoreDefinitionForWrite } from "./lib/redact.ts";
 import { normalizeRunVerify } from "./lib/run-verify.ts";
 import { normalizeVmPrewarm } from "./lib/vm-prewarm.ts";
 import { normalizeWebTools } from "./lib/web-tool-policy.ts";
@@ -126,5 +126,5 @@ export async function upsertDefinitionFor(
   for (const [i, k] of detached.entries()) {
     await recordAudit(nctx, { actor, action: "detach", credential: k, credentialId: detachedRecords[i]?.id ?? "", scope: `definition:${slug}` }).catch(() => {});
   }
-  return redactDefinition(saved);
+  return opts.v3 ? redactV3Agent(saved) : redactDefinition(saved);
 }

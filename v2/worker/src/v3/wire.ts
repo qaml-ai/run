@@ -1,3 +1,4 @@
+import { finalTool } from "./handoff.ts";
 import type { RunRecord } from "../types.ts";
 import { v3ErrorCode } from "./model.ts";
 
@@ -31,7 +32,7 @@ function errorView(error: Record<string, unknown>) {
   return view;
 }
 
-type Owner = { id: string; agent: string | null; agentId: string | null; agentName: string | null };
+type Owner = { handoffTools?: string[]; id: string; agent: string | null; agentId: string | null; agentName: string | null };
 
 // Traverse only runtime envelopes. Structured model outputs, history messages, schemas, tool
 // arguments and answers are customer data, even when their keys happen to be "agentId" or "error".
@@ -66,6 +67,14 @@ export function project(value: object, owner?: Owner): Record<string, unknown> {
   }
   // Session-local RunRecords don't carry the tenant's binding. Never spread the private index row.
   if (owner && view.sessionId === owner.id && view.id && view.status) {
+    const receipt = !view.batchedInto && finalTool(view.status, view.endedAt, view.toolCalls);
+    view.handedOff = false;
+    if (receipt && owner.handoffTools?.includes(receipt.tool)) {
+      view.handedOff = true;
+      view.handoff = receipt;
+      view.status = "completed";
+      view.error = null;
+    }
     view.agent = owner.agent;
     view.agentId = owner.agentId;
     view.agentName = owner.agentName;

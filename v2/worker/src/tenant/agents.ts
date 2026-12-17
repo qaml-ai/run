@@ -697,8 +697,8 @@ export async function prepareAgentUpsert(t: Tenant, params: PrepareAgentParams, 
     // The v3 binding is insert-only. A later PUT in v2 may change the applied definition but never ownership.
     t.ctx.storage.sql.exec(
       `INSERT INTO agents_index (id, agent_key, token_hash, sealed_token, model, key_scope, repo_id, branch, definition_slug, features_json, created_at, updated_at, agent_key_lc,
-           v3_agent_id, v3_slug, v3_name, v3_revision, v3_system, v3_request_hash, v3_pending)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12, ?13, ?14, ?15, ?16, COALESCE(?17, ${systemKeySql("?2")}), ?18, CASE WHEN ?18 IS NOT NULL THEN 1 END)
+           v3_agent_id, v3_slug, v3_name, v3_revision, v3_system, v3_request_hash, v3_pending, v3_handoff_tools)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12, ?13, ?14, ?15, ?16, COALESCE(?17, ${systemKeySql("?2")}), ?18, CASE WHEN ?18 IS NOT NULL THEN 1 END, ?19)
          ON CONFLICT(id) DO UPDATE SET
            key_scope = excluded.key_scope,
            repo_id = excluded.repo_id,
@@ -724,6 +724,7 @@ export async function prepareAgentUpsert(t: Tenant, params: PrepareAgentParams, 
       parent?.updated_at ?? null,
       v3 ? 0 : params.compatPut ? 1 : null,
       v3?.requestHash ?? null,
+      v3 ? JSON.stringify(params.input.handoffTools ?? defCfg?.handoffTools ?? []) : null,
     );
 
     if (params.compatPut) {

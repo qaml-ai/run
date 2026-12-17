@@ -12,7 +12,7 @@ import { canonicalJson } from "../lib/config-hash.ts";
 import { apiError } from "../lib/error-codes.ts";
 import { referencesGitHubCredential } from "../lib/github-repos.ts";
 import { mapWithConcurrency } from "../lib/reliable.ts";
-import { publicRunRecord, redactDefinition } from "../lib/redact.ts";
+import { publicRunRecord, redactV3Agent } from "../lib/redact.ts";
 import { assertScope, hasScope } from "../lib/scopes.ts";
 import { executeAnalyticsSql, SQL_HTTP_MAX_BYTES } from "../observability/sql-query.ts";
 import { queryRuns, summarizeRuns } from "../runs-observability.ts";
@@ -37,6 +37,11 @@ type Core = {
 };
 
 function invalid(message: string): never { throw apiError("invalid_request", message); }
+
+function validateHandoff({ handoffTools: names }: AgentUpsertInput) {
+  if (names !== undefined && (!Array.isArray(names) || names.some(n => typeof n !== "string" || !/^[A-Za-z0-9_.:-]{1,128}$/.test(n))
+    || new Set(names).size !== names.length)) invalid("handoffTools must contain unique tool names");
+}
 
 function nonempty(value: unknown, field: string) {
   if (typeof value !== "string" || !value.trim()) invalid(`${field} must be a nonempty string`);
@@ -66,8 +71,8 @@ async function findAgent(tenant: Tenant, ref: string) {
 async function agents(c: Ctx, op: V3Operation, auth: AuthContext, tenant: Tenant, core: Core) {
   agentPermission(auth);
   const ref = c.req.param("agent");
-  if (op === "list_agents") return c.json(readMetadata(op, c.req, { agents: (await tenant.listV3Agents()).map(redactDefinition) }));
-  if (op === "get_agent") return c.json(readMetadata(op, c.req, redactDefinition(await findAgent(tenant, ref!))));
+  if (op === "list_agents") return c.json(readMetadata(op, c.req, { agents: (await tenant.listV3Agents()).map(redactV3Agent) }));
+  if (op === "get_agent") return c.json(readMetadata(op, c.req, redactV3Agent(await findAgent(tenant, ref!))));
   if (op === "delete_agent") {
     if (!await tenant.deleteV3Agent(ref!, withoutCredentials(auth))) throw apiError("definition_not_found", "Definition not found");
     return c.json({ deleted: true });
@@ -83,13 +88,14 @@ async function agents(c: Ctx, op: V3Operation, auth: AuthContext, tenant: Tenant
     invalid("Supply defaults either as config or as top-level fields");
   }
   if (op === "update_agent" && previous && name !== undefined && !config && !Object.keys(fields).length) {
-    return c.json(redactDefinition(await tenant.renameV3Agent(previous.id, nonempty(name, "name"))));
+    return c.json(redactV3Agent(await tenant.renameV3Agent(previous.id, nonempty(name, "name"))));
   }
   const input: AgentUpsertInput = {
     ...(op === "update_agent" ? previous?.config : {}),
     ...(config ?? fields),
   };
   if (input.definition !== undefined) invalid("Nested definitions are unsupported");
+  validateHandoff(input);
   core.assertPublicAgentConfig(input);
   const saved = await upsertDefinitionFor(c.env, auth, slug, input, {
     v3: {
@@ -181,6 +187,9 @@ async function createSession(c: Ctx, auth: AuthContext, tenant: Tenant, core: Co
   segment(key);
   const requestHash = await sha256Hex(canonicalJson(body));
   const parent = isInlineSession(agent) ? null : await findAgent(tenant, nonempty(agent, "agent"));
+  const handoffTools = input.handoffTools === undefined ? parent?.config.handoffTools : input.handoffTools;
+  validateHandoff({ handoffTools });
+  if (handoffTools?.length) await requireHandoff(tenant);
   if (parent) input.definition = parent.slug;
   const creds = auth.kind === "oauth"
     ? { kind: "oauth" as const, tenantId: auth.tenantId, grantId: auth.keyId! }
@@ -208,9 +217,16 @@ async function createSession(c: Ctx, auth: AuthContext, tenant: Tenant, core: Co
   return c.json({ ...session, ...project(created.body, session), state }, created.status);
 }
 
+// A deferred TenantDO could silently ignore a new snapshot field or filter.
+function requireHandoff(tenant: Tenant) {
+  return callTenantRpcOrPending("v3HandoffReady", () => tenant.v3HandoffReady());
+}
+
 async function indexedRuns(c: Ctx, auth: AuthContext, summary: boolean) {
   assertTenantScope(auth, "agent:read");
-  const { session, agent, agentSlug, agentId, ...filters } = c.req.query();
+  const { session, agent, agentSlug, agentId, handedOff, ...filters } = c.req.query();
+  if (handedOff !== undefined && handedOff !== "true" && handedOff !== "false") invalid("Invalid handedOff");
+  if (handedOff !== undefined) await requireHandoff(getTenantStub(c.env, auth.tenantId));
   if (filters.definitionSlug !== undefined || filters.groupBy === "agent") invalid("Use session for a run's owner and agent for the slug");
   if (agent !== undefined && agentSlug !== undefined && agent !== agentSlug) invalid("Conflicting slug filters");
   if (agentId !== undefined && !isAgentId(agentId)) invalid("Invalid agent ID");
@@ -221,7 +237,8 @@ async function indexedRuns(c: Ctx, auth: AuthContext, summary: boolean) {
   const byPerson = personFilters(filters);
   if (byPerson === null) invalid("Conflicting person filters");
   const read = summary ? summarizeRuns : queryRuns;
-  const result = project(await read(c.env, auth.tenantId, filters, { publicOrigin: c.req.url, v3: { agentId } }));
+  const v3 = { agentId, handedOff: handedOff === undefined ? undefined : handedOff === "true" };
+  const result = project(await read(c.env, auth.tenantId, filters, { publicOrigin: c.req.url, v3 }));
   if (byPerson) {
     result.groupBy = "personId";
     (result.scope as Record<string, unknown>).groupBy = "personId";

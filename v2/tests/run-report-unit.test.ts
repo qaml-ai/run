@@ -24,6 +24,22 @@ function setup(send: (id: string, reports: RunReport[]) => Promise<void>) {
   };
 }
 
+test("terminal receipts require success and deduplicate retries within each run", t => {
+  const f = setup(async () => {});
+  t.after(() => f.sql.db.close());
+  const call = { name: "transfer", id: "same-call", ok: true };
+  for (const [id, calls] of Object.entries({
+    attempt: [], timeout: [{ ...call, ok: false }], first: [call], second: [call],
+  })) {
+    f.add(id);
+    f.sql.exec("UPDATE runs SET tool_calls_json=?, ended_at=42 WHERE id=?", JSON.stringify(calls), id);
+    assert.ok(f.write(id, 1, "run_failed"));
+    assert.equal(f.write(id, 1, "run_failed"), false);
+    assert.deepEqual(peekRunReport(f.sql, id)?.finalTool,
+      id === "first" || id === "second" ? { tool: "transfer", callId: call.id, at: 42 } : undefined);
+  }
+});
+
 test("only leader lifecycle events report; two healthy deliveries take four outbox writes", async t => {
   const sent: RunReport[] = [];
   const f = setup(async (_, reports) => { sent.push(...reports); });

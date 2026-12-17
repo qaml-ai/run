@@ -162,6 +162,19 @@ sessions. `failures24h.runs` and `failures24h.sessions` cover the whole account.
 - Events are JSON pages. Use the [v2 API](../../v2/docs/API_V2.md) for live
   streams and details of shared config fields, run options, schedules and limits.
 
+### Handoffs
+
+Set `handoffTools` on an agent to a list of distinct tool names, for example
+`["transfer_to_support"]`. New sessions snapshot the list. Use `[]` to clear it.
+Tagging a tool does not grant access to it or interrupt the run.
+
+When the final tool result is a successful acknowledgment from a tagged tool, a
+completed or failed run appears as `status: "completed"` with `handedOff: true`
+and `handoff: { tool, callId, at }`. The timestamp is the run end in Unix milliseconds.
+Attempts, tool errors, timeouts and cancelled runs do not count. Grading stays in
+`outcome`. Session `handedOff` follows the latest indexed run. Filter indexed runs
+and summaries with `handedOff=true` or `handedOff=false` (a boolean in MCP).
+
 ## Reading pages
 
 Every successful GET and analytics SQL reply includes three fields alongside

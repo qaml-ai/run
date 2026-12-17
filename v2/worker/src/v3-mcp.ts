@@ -30,7 +30,8 @@ function fields(): Partial<Record<V3Operation, z.ZodRawShape>> {
   const flag = z.boolean().optional();
   const any = z.unknown().optional();
   const page = { limit: num, cursor: text };
-  const defaults = { name: text, ...sharedAgentConfigFields };
+  const config = { ...sharedAgentConfigFields, handoffTools: z.array(z.string()).optional() };
+  const defaults = { name: text, ...config };
   const run = { prompt: z.string(), wait: flag, idempotencyKey: text, actor: text, spendLimitUsd: num, outputSchema: any, files: any };
   const timestamp = z.union([z.number(), z.string()]).optional();
   const range = { since: timestamp, until: timestamp, limit: num };
@@ -41,7 +42,7 @@ function fields(): Partial<Record<V3Operation, z.ZodRawShape>> {
   const filters = {
     session: text, agent: text.describe("Recorded slug, including earlier agents with the same slug."),
     agentId: text.describe("Exact agent ID."), agentSlug: text.describe("Alias of agent."),
-    status: text, model: text, actor: text, userId: text, personId: text, personFirstSeenSince: timestamp,
+    handedOff: flag, status: text, model: text, actor: text, userId: text, personId: text, personFirstSeenSince: timestamp,
     personFirstSeenUntil: timestamp, tool: text, errorCode: text, errorLayer: text, errorCategory: text,
     configHash: text, ...range, ...goal,
   };
@@ -69,7 +70,7 @@ function fields(): Partial<Record<V3Operation, z.ZodRawShape>> {
     update_agent: defaults,
     create_session: {
       key: text, agent: text.describe(`Agent ID or slug. Omit to create one ${UNTITLED_AGENT}.`),
-      idempotencyKey: text, ...sharedAgentConfigFields,
+      idempotencyKey: text, ...config,
     },
     list_sessions: {
       ...page, agent: text.describe(`Agent ID, slug or ${UNASSIGNED}.`),

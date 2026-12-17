@@ -126,6 +126,12 @@ export function redactAgentConfigFields<T extends {
 }
 
 export function redactDefinition<T extends { config: AgentUpsertInput }>(def: T): T {
+  const view = redactV3Agent(def);
+  delete view.config.handoffTools;
+  return view;
+}
+
+export function redactV3Agent<T extends { config: AgentUpsertInput }>(def: T): T {
   return { ...def, config: redactAgentConfigFields(def.config) };
 }
 
