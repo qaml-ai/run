@@ -48,7 +48,13 @@ export interface CanaryResult {
   httpStatus?: number;
   code?: string;
   detail?: string;
-  diagnostics?: { finalText: string; toolCalls: Array<{ name: string; ok: boolean; output?: string }> };
+  diagnostics?: {
+    finalText: string;
+    toolCalls: Array<{
+      name: string; ok: boolean; output?: string;
+      nestedCalls?: Array<{ name: string; status: string; isError: boolean; output?: string }>;
+    }>;
+  };
   costUsd?: number;
   /** first_command only: the speed columns of its canary_check point (analytics.ts). */
   speed?: FirstCommandSpeed;
@@ -196,9 +202,7 @@ function bashCheck(api: Api): Promise<CanaryResult> {
   return timed("bash", CANARY_AGENT_MODEL, async () => {
     const nonce = randomId("ok", 6);
     const run = await agentRun(api, "canary-bash", ["bash"], `Run \`echo ${nonce}\` with the bash tool. Reply with only its output.`);
-    if (!toolCalled(run, /bash/)) throw new CheckFailure("bash was not called or failed", undefined, "tool_failed");
-    if (!String(run.text ?? "").includes(nonce)) throw new CheckFailure("the answer lacks the command output", undefined, "bad_answer");
-    return { costUsd: costOf(run) };
+    return verifyCommand(api, "canary-bash", run, nonce);
   });
 }
 
@@ -220,27 +224,89 @@ function usageMs(usage: Json, key: string): number {
   return v;
 }
 
-// This agent has just one run. Read history only for codemode or failure diagnostics.
-async function firstCommandHistory(api: Api, key: string): Promise<StoredMessage[]> {
-  const history = await api("GET", `/v2/agents/${key}/history`).catch(() => null);
-  return Array.isArray(history?.messages) ? history.messages : [];
+async function commandHistory(api: Api, key: string, run: Json): Promise<StoredMessage[]> {
+  try {
+    const page = await api("GET", `/v2/agents/${key}/history${key === "canary-bash" ? "?before=latest" : ""}`);
+    if (!Array.isArray(page.messages) || !run.id) throw new Error("missing history messages or run ID");
+    return page.messages.filter(m => m.runId === run.id);
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new CheckFailure(`command history read failed: ${detail}`, error instanceof CheckFailure ? error.httpStatus : undefined, "history_failed");
+  }
 }
 
-function firstCommandDiagnostics(run: Json, history: StoredMessage[]) {
-  const calls: ToolCallSummary[] = Array.isArray(run.toolCalls) ? run.toolCalls.slice(0, 4) : [];
-  const outputs = new Map<string, string>();
-  for (const { role, content } of history) {
-    if (role === "tool" && typeof content?.toolCallId === "string" && typeof content.text === "string") {
-      outputs.set(content.toolCallId, content.text);
-    }
-  }
+// Watch summaries include nested completions and lose parentage. Assistant history preserves model order.
+function commandCalls(run: Json, history: StoredMessage[]) {
+  const summaries: ToolCallSummary[] = Array.isArray(run.toolCalls) ? run.toolCalls : [];
+  const calls = history.flatMap(m => m.role === "assistant" ? m.content.toolCalls ?? [] : []);
+  return calls.map(({ id, name }) => {
+    const result = history.find(m => m.role === "tool" && m.content.toolCallId === id && m.content.toolName === name)?.content;
+    const ok = !!result && !result.isError && summaries.some(c => c.id === id && c.name === name && c.ok === true);
+    return { name, ok, result };
+  });
+}
+
+function commandDiagnostics(run: Json, history: StoredMessage[]) {
+  const calls = commandCalls(run, history);
+  const summaries: ToolCallSummary[] = Array.isArray(run.toolCalls) ? run.toolCalls : [];
+  const clip = (text: string) => redactTranscriptText(text).slice(0, 300);
   return {
-    finalText: redactTranscriptText(String(run.text ?? "")).slice(0, 300),
-    toolCalls: calls.map(({ id, name, ok }) => ({
+    finalText: clip(String(run.text ?? "")),
+    toolCalls: calls.length ? calls.slice(0, 4).map(({ name, ok, result }) => ({
       name: redactTranscriptText(name).slice(0, 80), ok,
-      ...(outputs.has(id) ? { output: redactTranscriptText(outputs.get(id)!).slice(0, 300) } : {}),
-    })),
+      ...(typeof result?.text === "string" ? { output: clip(result.text) } : {}),
+      ...(name === "codemode" ? { nestedCalls: (result?.nestedCalls ?? []).slice(0, 4).map(c => ({
+        name: redactTranscriptText(c.name).slice(0, 80), status: c.status, isError: !!c.isError,
+        ...(typeof c.text === "string" ? { output: clip(c.text) } : {}),
+      })) } : {}),
+    })) : summaries.slice(0, 4).map(({ name, ok }) => ({ name: redactTranscriptText(name).slice(0, 80), ok })),
   };
+}
+
+async function verifyCommand(api: Api, key: string, run: Json, nonce: string, createdAt?: number) {
+  let history: StoredMessage[] | undefined;
+  try {
+    const failure = runFailure(run);
+    if (failure) throw failure;
+    history = await commandHistory(api, key, run);
+    const calls = commandCalls(run, history);
+    // Only first_command measures the first model tool. The hourly probe can recover on a later attempt.
+    const candidates = createdAt === undefined ? calls : calls.slice(0, 1);
+    const executed = candidates.some(({ name, ok, result }) => ok && (
+      (name === "bash" && result?.text?.trim() === nonce) ||
+      (name === "codemode" && result?.nestedCalls?.some(c =>
+        c.name === "bash" && c.status === "done" && !c.isError && c.text?.trim() === nonce))
+    ));
+    if (!executed) throw new CheckFailure("no successful bash result with the nonce", undefined, "tool_failed");
+    if (!String(run.text ?? "").includes(nonce)) throw new CheckFailure("the answer lacks the command output", undefined, "bad_answer");
+    if (createdAt === undefined) return { costUsd: costOf(run) };
+    const usage = (run.usage ?? {}) as Json;
+    const startedAt = run.startedAt;
+    if (typeof startedAt !== "number") throw new CheckFailure("the run has no startedAt", undefined, "speed_missing");
+    const firstToolMs = usageMs(usage, "firstToolMs");
+    const source = usage.vmBootSource;
+    if (typeof source !== "string" || !(VM_BOOT_SOURCES as readonly string[]).includes(source)) {
+      throw new CheckFailure("the run's usage has no vmBootSource", undefined, "speed_missing");
+    }
+    return {
+      costUsd: costOf(run),
+      speed: {
+        createToFirstCommandMs: Math.max(0, startedAt - createdAt) + firstToolMs,
+        firstToolMs,
+        vmBootMs: typeof usage.vmBootMs === "number" ? usage.vmBootMs : 0,
+        firstTokenMs: typeof usage.firstTokenMs === "number" ? usage.firstTokenMs : -1,
+        vmBootSource: source as VmBootSource,
+        vmMsByInstanceType: (usage.vmMsByInstanceType ?? {}) as Partial<Record<string, number>>,
+      },
+    };
+  } catch (error) {
+    if (error instanceof CheckFailure) {
+      error.message = redactTranscriptText(error.message);
+      if (Array.isArray(run.toolCalls) && run.toolCalls.length) history ??= await commandHistory(api, key, run).catch(() => []);
+      error.diagnostics = commandDiagnostics(run, history ?? []);
+    }
+    throw error;
+  }
 }
 
 /**
@@ -252,8 +318,6 @@ function firstCommandCheck(api: Api): Promise<CanaryResult> {
   return timed("first_command", CANARY_AGENT_MODEL, async () => {
     const key = `canary-first-command-${randomId("a", 6).replace("_", "")}`;
     const createdAt = Date.now();
-    let run: Json | undefined;
-    let history: StoredMessage[] | undefined;
     try {
       await api("PUT", `/v2/agents/${key}`, {
         model: CANARY_AGENT_MODEL,
@@ -261,49 +325,8 @@ function firstCommandCheck(api: Api): Promise<CanaryResult> {
         builtins: ["bash"],
       });
       const nonce = randomId("ok", 6);
-      run = await api("POST", `/v2/agents/${key}/runs`, { prompt: `Run \`echo ${nonce}\` with the bash tool. Reply with only its output.`, wait: true, maxSteps: 4, spendLimitUsd: 0.05 });
-      const failure = runFailure(run);
-      if (failure) throw failure;
-      // Pi exposes codemode even with builtins: ["bash"]. Its isolate can print the nonce without a VM.
-      // Only count a wrapper if the first nested tool actually ran bash and returned the nonce.
-      const first: ToolCallSummary | undefined = Array.isArray(run.toolCalls) ? run.toolCalls[0] : undefined;
-      if (first?.name === "codemode" && first.ok === true && first.id) {
-        history = await firstCommandHistory(api, key);
-        const result = history.find(m => m.role === "tool" && m.content.toolCallId === first.id);
-        const bash = result?.content.nestedCalls?.[0];
-        if (bash?.name !== "bash" || bash.status !== "done" || bash.isError || bash.text?.trim() !== nonce) {
-          throw new CheckFailure("codemode lacks a successful bash result with the nonce", undefined, "tool_failed");
-        }
-      } else if (first?.name !== "bash" || first.ok !== true) {
-        throw new CheckFailure("bash was not called or failed", undefined, "tool_failed");
-      }
-      if (String(run.text ?? "").trim() !== nonce) throw new CheckFailure("wrong command output", undefined, "bad_answer");
-      const usage = (run.usage ?? {}) as Json;
-      const startedAt = run.startedAt;
-      if (typeof startedAt !== "number") throw new CheckFailure("the run has no startedAt", undefined, "speed_missing");
-      const firstToolMs = usageMs(usage, "firstToolMs");
-      const source = usage.vmBootSource;
-      if (typeof source !== "string" || !(VM_BOOT_SOURCES as readonly string[]).includes(source)) {
-        throw new CheckFailure("the run's usage has no vmBootSource", undefined, "speed_missing");
-      }
-      return {
-        costUsd: costOf(run),
-        speed: {
-          createToFirstCommandMs: Math.max(0, startedAt - createdAt) + firstToolMs,
-          firstToolMs,
-          vmBootMs: typeof usage.vmBootMs === "number" ? usage.vmBootMs : 0,
-          firstTokenMs: typeof usage.firstTokenMs === "number" ? usage.firstTokenMs : -1,
-          vmBootSource: source as VmBootSource,
-          vmMsByInstanceType: (usage.vmMsByInstanceType ?? {}) as Partial<Record<string, number>>,
-        },
-      };
-    } catch (error) {
-      if (run && error instanceof CheckFailure) {
-        error.message = redactTranscriptText(error.message);
-        if (Array.isArray(run.toolCalls) && run.toolCalls.length) history ??= await firstCommandHistory(api, key);
-        error.diagnostics = firstCommandDiagnostics(run, history ?? []);
-      }
-      throw error;
+      const run = await api("POST", `/v2/agents/${key}/runs`, { prompt: `Run \`echo ${nonce}\` with the bash tool. Reply with only its output.`, wait: true, maxSteps: 4, spendLimitUsd: 0.05 });
+      return await verifyCommand(api, key, run, nonce, createdAt);
     } finally {
       await api("DELETE", `/v2/agents/${key}`).catch((error: unknown) => {
         console.error(JSON.stringify({ event: "canary_agent_delete_failed", agent: key, error: error instanceof Error ? error.message : String(error) }));
