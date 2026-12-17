@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { homeFilters } from "./home-filters";
 import { routeFor, type HomeTab } from "./nav";
 import { navigate, usePath, useSearch } from "./router";
 import { formatDayRange } from "./time-words";
@@ -42,9 +43,7 @@ export function useHomeState() {
   const search = useSearch();
   const tab = routeFor(path, { preview: true }).homeTab ?? "overview";
   const params = new URLSearchParams(search);
-  const raw = params.get("range");
-  const range: Range = raw === "30d" || raw === "today" ? raw : "7d";
-  const agent = params.get("agent") || undefined;
+  const { range, agent } = homeFilters(params);
   const candidate = params.get("day") || undefined;
   // Keep request bounds stable through renders, including when a response arrives.
   const [date, setDate] = useState(() => ymd(new Date(Date.now())));

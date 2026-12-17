@@ -6,39 +6,80 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 
 type Props = Pick<ComponentProps<typeof Button>, "variant" | "size"> & { prompt: string };
 
-export function CopyAsPrompt({ prompt, variant = "outline", size = "sm" }: Props) {
-  const { copied, copy } = useCopyFeedback();
-  const [open, setOpen] = useState(false);
-  const timer = useRef<number>(undefined);
-  useEffect(() => () => window.clearTimeout(timer.current), []);
-  function preview(show: boolean) {
-    window.clearTimeout(timer.current);
-    if (show) timer.current = window.setTimeout(() => setOpen(true), 250);
-    else setOpen(false);
+function copySelection(text: string) {
+  const focused = document.activeElement;
+  const field = document.createElement("textarea");
+  field.className = "sr-only";
+  field.readOnly = true;
+  field.value = text;
+  // A modal keeps everything outside it inert, including temporary clipboard targets.
+  (focused?.closest('[role="dialog"]') ?? document.body).append(field);
+  try {
+    field.select();
+    return document.execCommand("copy");
+  } finally {
+    field.remove();
+    if (focused instanceof HTMLElement) focused.focus({ preventScroll: true });
   }
+}
+
+export function CopyAsPrompt({ prompt, variant = "outline", size = "default" }: Props) {
+  const { copied, copy } = useCopyFeedback();
+  const [failed, setFailed] = useState(false);
+  const [open, setOpen] = useState<"preview" | "manual">();
+  const timer = useRef<number>(undefined);
+  const reset = useRef<number>(undefined);
+  useEffect(() => () => {
+    window.clearTimeout(timer.current);
+    window.clearTimeout(reset.current);
+  }, []);
+
+  function close() {
+    window.clearTimeout(timer.current);
+    setOpen(undefined);
+  }
+
   async function copyPrompt() {
-    preview(false);
+    close();
     try {
-      await copy(prompt);
+      await copy(prompt, copySelection);
+      close();
+      setFailed(false);
     } catch {
-      // If clipboard access was denied, keep the original label so the user can try again.
+      setFailed(true);
+      window.clearTimeout(timer.current);
+      setOpen("manual");
+      window.clearTimeout(reset.current);
+      reset.current = window.setTimeout(() => setFailed(false), 1500);
     }
   }
+
+  const success = copied && !failed;
   return (
-    <Tooltip open={open && !copied} onOpenChange={preview}>
+    <Tooltip open={!!open && !success} onOpenChange={(show, { reason }) => {
+      // Keep the prompt available while the pointer crosses the gap to select the text.
+      if (open === "manual" && (show || reason === "trigger-hover")) return;
+      if (!show) return close();
+      window.clearTimeout(timer.current);
+      timer.current = window.setTimeout(() => setOpen("preview"), 250);
+    }}>
       <TooltipTrigger delay={0} render={<Button type="button" variant={variant} size={size} />} onClick={copyPrompt}>
-        {/* Both labels occupy the same grid cell so the longer one always sets the width. */}
+        {/* The labels share one grid cell so feedback never changes the button width. */}
         <span aria-live="polite" className="inline-grid">
-          <span aria-hidden={copied} className={`col-start-1 row-start-1 flex items-center justify-center gap-1.5 motion-safe:transition-opacity ${copied ? "opacity-0" : ""}`}>
+          <span aria-hidden={success || failed} className={`col-start-1 row-start-1 flex items-center justify-center gap-1.5 motion-safe:transition-opacity ${success || failed ? "opacity-0" : ""}`}>
             <Copy /> Copy as prompt
           </span>
-          <span aria-hidden={!copied} className={`col-start-1 row-start-1 flex items-center justify-center gap-1.5 motion-safe:transition-opacity ${copied ? "" : "opacity-0"}`}>
+          <span aria-hidden={!success} className={`col-start-1 row-start-1 flex items-center justify-center gap-1.5 motion-safe:transition-opacity ${success ? "" : "opacity-0"}`}>
             <Check /> Copied
           </span>
+          {failed && <span className="col-start-1 row-start-1">Couldn't copy</span>}
         </span>
       </TooltipTrigger>
-      <TooltipContent role="tooltip" side="bottom" align="end" className="max-w-[min(360px,calc(100vw-24px))] p-3 font-sans text-[13px]/[18px] break-words whitespace-pre-wrap">
-        {prompt}
+      <TooltipContent role="tooltip" side="bottom" align="end" sideOffset={8}
+        className="border-strong bg-background w-[400px] max-w-[calc(100vw-24px)] p-0 font-sans">
+        <p className="text-muted-foreground border-b px-3 py-2 text-xs/4 font-medium">Copies this prompt</p>
+        <p className="text-foreground max-h-[220px] overflow-y-auto px-3 py-2.5 text-[13px]/[18px] break-words whitespace-pre-wrap select-text">{prompt}</p>
+        <p className="bg-card text-muted-foreground border-t px-3 py-2 text-xs/4">Paste it into Claude, Claude Code or Cursor.</p>
       </TooltipContent>
     </Tooltip>
   );

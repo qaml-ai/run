@@ -1,7 +1,7 @@
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { Bar, BarChart, CartesianGrid, XAxis, YAxis } from "recharts";
-import { ChartTooltipLine, LimitLine, ObsChart, Sparkline, TONES } from "@/components/obs/chart";
+import { ChartTooltipLine, LimitLine, niceTicks, ObsChart, Sparkline, TONES, tooltipProps } from "@/components/obs/chart";
 import { GalleryCharts } from "@/pages/dev-gallery-charts";
 
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
@@ -66,4 +66,62 @@ it("renders all three gallery charts, the live bar and accessible sparklines", a
   const view = render(<Sparkline tone="ink" values={[0, 3, 1]} summary="3 runs" />);
   expect(view.container.querySelector('[aria-hidden="true"]')?.children).toHaveLength(3);
   expect(screen.getByText("3 runs").className).toBe("sr-only");
+});
+
+it("uses round ticks and leaves the tooltip cursor off by default", () => {
+  expect(niceTicks(1050)).toEqual([0, 500, 1000, 1500]);
+  expect(niceTicks(1350)).toEqual([0, 500, 1000, 1500]);
+  expect(niceTicks(12)).toEqual([0, 5, 10, 15]);
+  expect(tooltipProps.cursor).toBe(false);
+});
+
+it("grids only labelled ticks and uses square points and endpoint labels on the small cards", async () => {
+  sizeChart();
+  const { container } = render(<GalleryCharts />);
+  await screen.findByText("4 now");
+  const [slots, goals, runs] = container.querySelectorAll('[data-slot="chart"]');
+  const labels = (chart: Element) => Array.from(
+    chart.querySelectorAll(".recharts-cartesian-axis-tick-value"), node => node.textContent,
+  );
+  const grid = (chart: Element) => chart.querySelectorAll(".recharts-cartesian-grid-horizontal line");
+  expect(labels(slots).slice(-2)).toEqual(["20 queued", "40 queued"]);
+  expect(grid(slots)).toHaveLength(2);
+  expect(labels(goals)).toEqual(["Dec 8", "Today", "75%", "100%"]);
+  expect(grid(goals)).toHaveLength(2);
+  for (const line of grid(goals)) expect(line.getAttribute("stroke-dasharray")).toBe("4 3");
+  expect(goals.querySelectorAll('rect[width="6"][height="6"]')).toHaveLength(7);
+  expect(labels(runs)).toEqual(["Dec 8", "Today", "0", "500", "1,000", "1,500"]);
+  expect(grid(runs)).toHaveLength(4);
+  expect(screen.getByText("Runs", { selector: "span.inline-flex" })).toBeTruthy();
+  expect(screen.getByText("Failed")).toBeTruthy();
+});
+
+it("highlights dates in both parts of the daily stack, with a clipped band, on hover and focus", async () => {
+  sizeChart();
+  const { container } = render(<GalleryCharts />);
+  await screen.findByText("4 now");
+  const runs = container.querySelectorAll('[data-slot="chart"]')[2];
+  const bars = () => Array.from(runs.querySelectorAll(".recharts-bar-rectangle path"));
+  const faded = () => bars().filter(bar => bar.getAttribute("opacity") === "0.35");
+  const band = () => runs.querySelector(".recharts-reference-area path");
+  expect(bars()).toHaveLength(14);
+  expect(faded()).toHaveLength(0);
+  expect(band()).toBeNull();
+  const refunds = screen.getByRole("link", { name: /Open issue/ });
+  fireEvent.mouseEnter(refunds);
+  await waitFor(() => expect(band()).toBeTruthy());
+  expect(band()?.getAttribute("fill")).toBe("var(--muted)");
+  expect(band()?.getAttribute("stroke")).toBe("none");
+  expect(band()?.getAttribute("clip-path")).toMatch(/^url\(#/);
+  expect(faded()).toEqual([0, 1, 2, 7, 8, 9].map(i => bars()[i]));
+  expect(faded()[0].classList.contains("motion-safe:duration-[120ms]")).toBe(true);
+  fireEvent.mouseLeave(refunds);
+  expect(faded()).toHaveLength(0);
+  expect(band()).toBeNull();
+  const spend = screen.getByRole("link", { name: /See by model/ });
+  fireEvent.focus(spend);
+  expect(faded()).toEqual([bars()[5], bars()[12]]);
+  fireEvent.blur(spend);
+  expect(faded()).toHaveLength(0);
+  expect(band()).toBeNull();
 });

@@ -22,7 +22,8 @@ export function ObsDrawer({ title, status, meta, actions, children }: ObsDrawerP
   return (
     <Sheet open onOpenChange={open => { if (!open) closeDrawer(); }}>
       <SheetContent side="right" initialFocus={body} showCloseButton={false}
-        className="h-dvh w-full border-t-0 data-starting-style:translate-x-full data-starting-style:translate-y-0 data-ending-style:translate-x-full data-ending-style:translate-y-0 sm:max-w-[680px]">
+        overlayClassName="bg-foreground/20 supports-backdrop-filter:backdrop-blur-none"
+        className="h-dvh w-full border-t-0 shadow-[-16px_0_40px_rgb(17_17_19/0.10)] data-starting-style:translate-x-full data-starting-style:translate-y-0 data-ending-style:translate-x-full data-ending-style:translate-y-0 sm:max-w-[680px]">
         <div className="flex h-[52px] shrink-0 items-center gap-2 border-b pr-4 pl-6">
           {previous && (
             <button type="button" onClick={() => history.back()}

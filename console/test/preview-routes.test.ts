@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { AGENT_TABS, documentTitle, redirectFor, routeFor } from "@/lib/nav";
+import { AGENT_TABS, documentTitle, previewOffPath, redirectFor, routeFor } from "@/lib/nav";
 
 const on = { preview: true };
 const off = { preview: false };
@@ -67,10 +67,32 @@ it.each([
   ["usage", "?days=1", "usage?range=today"],
   ["usage", "?days=30", "usage?range=30d"],
   ["usage", "?days=7&tab=day", "usage?tab=day"],
-  ["usage", "?days=90", "usage"],
+  ["usage", "?days=29", "usage"],
+  ["usage", "?days=31", "usage?range=30d"],
+  ["usage", "?days=90&tab=model", "usage?tab=model&range=30d"],
   ["usage", "?days=invalid", "usage"],
 ])("moves old %s%s links into the preview", (path, search, target) => {
   expect(redirectFor(path, search, "#keep", on)).toBe(target + "#keep");
+});
+
+it.each([
+  ["agents", "", "definitions"],
+  ["agents/support-agent", "?issue=one", "definitions?edit=support-agent"],
+  ["agents/a%2Bb", "?keep=y", "definitions?keep=y&edit=a%2Bb"],
+  ["sessions", "?show=waiting", "agents?show=waiting"],
+  ["sessions/agt_1", "?goal=x", "agents/agt_1"],
+  ["sessions/agt_1/files", "?run=one&path=home", "agents/agt_1/files?path=home"],
+  ["overview", "?range=today&agent=a&day=2026-12-14&person=p", "overview"],
+  ["", "?run=1&issue=2&person=3&goal=4&runs=5&keep=6", "?keep=6"],
+  ["usage", "?range=today&agent=a", "usage?days=1"],
+  ["usage", "?range=30d&day=2026-12-14", "usage?days=30"],
+  ["usage", "?range=7d&days=90", "usage"],
+  ["spend", "?range=30d&agent=b", "usage?days=30"],
+  ["issues", "?range=today&issue=1", "usage?days=1"],
+  ["outcomes", "?goal=2", "usage"],
+  ["settings/billing", "?add=credit", "settings/billing?add=credit"],
+])("leaves preview %s%s at its equivalent", (path, search, target) => {
+  expect(previewOffPath(path, search)).toBe(target);
 });
 
 it.each(["sessions", "spend", "issues", "outcomes"])("opens shared preview path %s with preview off", path => {

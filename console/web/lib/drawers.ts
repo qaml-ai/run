@@ -1,3 +1,4 @@
+import { DRAWER_PARAMS } from "./nav";
 import { navigate } from "./router";
 import { lazyNamed } from "./utils";
 
@@ -8,24 +9,27 @@ export const drawers = {
   goal: lazyNamed(() => import("@/components/obs/drawers/goal"), "GoalDrawer"),
   runs: lazyNamed(() => import("@/components/obs/drawers/runs"), "RunsDrawer"),
 };
-export type DrawerKind = keyof typeof drawers;
-const kinds = Object.keys(drawers) as DrawerKind[];
+export type DrawerKind = typeof DRAWER_PARAMS[number];
 
 export function currentDrawer(query: URLSearchParams) {
-  for (const kind of kinds) {
+  for (const kind of DRAWER_PARAMS) {
     const value = query.get(kind);
     if (value) return { kind, value };
   }
 }
 
 function changeDrawer(next?: { kind: DrawerKind; value: string }) {
+  if (!next && history.state?.openedDrawer) {
+    history.back();
+    return;
+  }
   const query = new URLSearchParams(location.search);
   const previous = currentDrawer(query);
-  for (const kind of kinds) query.delete(kind);
+  for (const kind of DRAWER_PARAMS) query.delete(kind);
   if (next) query.set(next.kind, next.value);
   const path = location.pathname.slice("/console/".length);
-  const state = previous && next ? { previousDrawerTitle: history.state?.drawerTitle } : undefined;
-  navigate(path + (query.size ? "?" + query : "") + location.hash, { state });
+  const state = next ? { openedDrawer: true, previousDrawerTitle: previous && history.state?.drawerTitle } : undefined;
+  navigate(path + (query.size ? "?" + query : "") + location.hash, { state, replace: !next });
 }
 
 export const openDrawer = (kind: DrawerKind, value: string) => changeDrawer({ kind, value });

@@ -86,10 +86,16 @@ function go(to: string, replace: boolean, state?: Record<string, unknown>) {
   }
 }
 
-export function navigate(to: string, { replace = false, state }: { replace?: boolean; state?: Record<string, unknown> } = {}) {
+export function navigate(to: string, { replace = false, state, onNavigate }: {
+  replace?: boolean; state?: Record<string, unknown>; onNavigate?: () => void;
+} = {}) {
   const guard = blocking(to.split(/[?#]/)[0].replace(/\/+$/, ""));
-  if (guard) ask(guard, () => go(to, replace, state));
-  else go(to, replace, state);
+  const proceed = () => {
+    go(to, replace, state);
+    onNavigate?.();
+  };
+  if (guard) ask(guard, proceed);
+  else proceed();
 }
 
 // Back and Forward: this listener is added when the module loads, before any page listens, so a blocked move can be

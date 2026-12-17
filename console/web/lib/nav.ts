@@ -214,9 +214,9 @@ export function redirectFor(path: string, search: string, hash = "", { preview =
       return withQuery(slug ? `agents/${encodeURIComponent(slug)}` : "agents", query) + hash;
     }
     if (path === "usage" && query.has("days")) {
-      const days = query.get("days");
+      const days = Number(query.get("days"));
       query.delete("days");
-      if (days === "1" || days === "30") query.set("range", days === "1" ? "today" : "30d");
+      if (days === 1 || days >= 30) query.set("range", days === 1 ? "today" : "30d");
       else query.delete("range");
       return withQuery(path, query) + hash;
     }
@@ -253,6 +253,33 @@ export function redirectFor(path: string, search: string, hash = "", { preview =
   if (section === "volumes") return (id ? `repos/${id}` : "repos") + search + hash;
   if (Object.hasOwn(MOVED, section)) return MOVED[section] + search + hash;
   return undefined;
+}
+
+export const DRAWER_PARAMS = ["run", "issue", "person", "goal", "runs"] as const;
+
+/** Translate a known preview page when leaving it. Shared links can be ambiguous, especially /agents. */
+export function previewOffPath(path: string, search: string) {
+  const query = new URLSearchParams(search);
+  const route = routeFor(path, { preview: true });
+  if (route.page === "agents-next" || route.page === "agent-next") {
+    path = "definitions";
+    if (route.id) {
+      try {
+        query.set("edit", decodeURIComponent(route.id));
+      } catch {
+        query.set("edit", route.id);
+      }
+    }
+  } else if (route.page === "sessions" || route.page === "session") {
+    path = path.replace(/^sessions/, "agents");
+  } else if (route.page === "home" && route.homeTab !== "overview") {
+    path = "usage";
+    const range = query.get("range");
+    if (range === "today" || range === "30d") query.set("days", range === "today" ? "1" : "30");
+    else query.delete("days");
+  }
+  for (const key of ["range", "agent", "day", ...DRAWER_PARAMS]) query.delete(key);
+  return withQuery(path, query);
 }
 
 /** The browser tab's title: the page's place, then camelRun ("API keys · camelRun"). */

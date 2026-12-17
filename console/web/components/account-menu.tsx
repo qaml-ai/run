@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { ChevronsUpDown, FlaskConicalOff, Loader2, LogOut, Rocket, Settings, SquareTerminal, UserPlus } from "lucide-react";
+import { ChevronsUpDown, FlaskConical, FlaskConicalOff, Loader2, LogOut, Rocket, Settings, SquareTerminal, UserPlus } from "lucide-react";
 import { Avatar, AvatarFallback, initials } from "@/components/ui/avatar";
 import {
   DropdownMenu,
@@ -16,7 +16,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { useMcpConnect } from "@/components/mcp-connect";
 import { AccountMark, accountDetail, accountName } from "@/components/signed-in-as";
 import { api, type Me } from "@/lib/api";
-import { setPreview } from "@/lib/preview";
+import { setPreview, usePreviewOptedOut } from "@/lib/preview";
 import { SETTINGS_ITEM } from "@/lib/nav";
 import { navigate } from "@/lib/router";
 import { isAdmin, listTeams, namedAfter, plural, ROLE_LABELS, switchTeam, teamLabel, teamsOn, type TeamSummary } from "@/lib/team";
@@ -55,6 +55,7 @@ export function AccountMenu({ me, preview }: { me: Me; preview?: boolean }) {
   const [switching, setSwitching] = useState<string>();
   const [switchError, setSwitchError] = useState<string>();
   const connect = useMcpConnect();
+  const optedOut = usePreviewOptedOut();
 
   function opened(open: boolean) {
     if (!open || !several) return;
@@ -152,10 +153,15 @@ export function AccountMenu({ me, preview }: { me: Me; preview?: boolean }) {
             Add to your coding tool
           </DropdownMenuItem>
         )}
-        {preview && (
+        {preview ? (
           <DropdownMenuItem onClick={() => setPreview(false)}>
             <FlaskConicalOff aria-hidden="true" />
             Turn off the preview
+          </DropdownMenuItem>
+        ) : optedOut && (
+          <DropdownMenuItem onClick={() => setPreview(true)}>
+            <FlaskConical aria-hidden="true" />
+            Turn on the preview
           </DropdownMenuItem>
         )}
         <DropdownMenuSeparator />

@@ -11,6 +11,7 @@ import { AutoTopUpAlert } from "@/components/auto-top-up";
 import { BalanceAlert, balanceNoticeShows } from "@/components/billing-banner";
 import { V1MigrationBanner } from "@/components/v1-migration";
 import { consumePreview, usePreview } from "@/lib/preview";
+import { useHomeSearch } from "@/lib/home-filters";
 import { PageSpinner } from "@/components/page-spinner";
 import { ErrorAlert } from "@/components/common";
 import { IntegrationsHeader } from "@/components/console-nav";
@@ -253,6 +254,8 @@ function Console({ me }: { me: Me }) {
   );
   const home = atHome ? homePage(search, { closed, ...onboarding }) : undefined;
   const starting = opened || home === "start";
+  const showingHome = route.page === "home" && !redirect && (!atHome || home === "overview");
+  const homeSearch = useHomeSearch(me.tenantId, preview, showingHome ? search : undefined);
   useEffect(() => {
     if (onboarding.complete) finishSetup();
   }, [onboarding.complete]);
@@ -282,7 +285,7 @@ function Console({ me }: { me: Me }) {
   const page = starting ? (
     <GetStartedPage billing={billing.data} onboarding={onboarding} reloadBilling={billing.reload} />
   ) : route.page === "home" ? (
-    <HomePage />
+    <HomePage team={me.name} />
   ) : route.page === "agents-next" ? (
     <AgentsListPage />
   ) : route.page === "agent-next" ? (
@@ -336,7 +339,7 @@ function Console({ me }: { me: Me }) {
     billing: billing.data,
     current: starting ? undefined : route.nav,
     // While home is still Get started, Overview opens the real Overview at /overview.
-    overviewTo: closed ? "" : "overview",
+    overviewTo: (closed ? "" : "overview") + homeSearch,
     setup: !closed && onboarding.loaded ? onboarding.code : undefined,
     starting,
     preview,
@@ -357,14 +360,15 @@ function Console({ me }: { me: Me }) {
         >
           Skip to content
         </a>
-        <aside className="bg-sidebar text-sidebar-foreground border-sidebar-border sticky top-0 hidden h-dvh w-60 shrink-0 border-r lg:block">
+        <aside className={cn("bg-sidebar text-sidebar-foreground border-sidebar-border sticky top-0 hidden h-dvh w-60 shrink-0 border-r lg:block",
+          preview && "lg:max-[1370px]:w-[220px]")}>
           {/* Once Get started is closed: use camelRun from a coding tool. Desktop only, so not in the phone's nav sheet. */}
           <SidebarContent {...sidebar} nudge={<McpNudge account={account} eligible={!starting && closed} />} />
         </aside>
-        <MobileTopBar billing={billing.data} needsYou={sidebar.needsYou} onOpenNav={() => setNavOpen(true)} />
+        <MobileTopBar billing={billing.data} needsYou={sidebar.needsYou} homeTo={preview ? sidebar.overviewTo : ""} onOpenNav={() => setNavOpen(true)} />
         <NavSheet {...sidebar} open={navOpen} onOpenChange={setNavOpen} />
         <main id="main" tabIndex={-1} className="min-w-0 flex-1 outline-none">
-          <div className="px-4 py-6 sm:px-6 lg:px-10 lg:py-8">
+          <div className={cn("px-4 py-6 sm:px-6 lg:px-10 lg:py-8", preview && "lg:max-[1370px]:px-8")}>
             <div className="mx-auto max-w-6xl">
               <div className={cn("min-w-0", pageWidth(route, starting))}>
                 {/* Notices sit at the top of the page's own column, the same way on every page. Billing says it in its Credit

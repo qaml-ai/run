@@ -49,19 +49,21 @@ const sides: Record<SheetSide, string> = {
 
 function SheetContent({
   className,
+  overlayClassName,
   children,
   side = "right",
   showCloseButton = true,
   ...props
 }: Omit<SheetPrimitive.Popup.Props, "className"> & {
   className?: string
+  overlayClassName?: string
   side?: SheetSide
   showCloseButton?: boolean
 }) {
   const returnFocus = useReturnFocus()
   return (
     <SheetPrimitive.Portal>
-      <SheetOverlay />
+      <SheetOverlay className={overlayClassName} />
       <SheetPrimitive.Popup
         ref={returnFocus.ref}
         finalFocus={returnFocus.finalFocus}

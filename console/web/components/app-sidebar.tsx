@@ -86,7 +86,7 @@ export function SidebarContent({ route, me, billing, current, overviewTo, setup,
   return (
     <div className="flex h-full flex-col">
       <div className="flex h-14 shrink-0 items-center px-5">
-        <Link to="" aria-label="camelRun home" className="focus-visible:ring-ring -m-1 p-1 outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-background">
+        <Link to={preview ? overviewTo : ""} aria-label="camelRun home" className="focus-visible:ring-ring -m-1 p-1 outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-background">
           <RunLogo />
         </Link>
         {end}
@@ -118,7 +118,9 @@ export function SidebarContent({ route, me, billing, current, overviewTo, setup,
  * Under 1024px: a 56px bar with the menu button, the logo and the credit chip. While agents need you, the menu button
  * wears the nav's ink square, so the count inside isn't a surprise.
  */
-export function MobileTopBar({ billing, needsYou, onOpenNav }: { billing?: Billing; needsYou?: number; onOpenNav: () => void }) {
+export function MobileTopBar({ billing, needsYou, homeTo = "", onOpenNav }: {
+  billing?: Billing; needsYou?: number; homeTo?: string; onOpenNav: () => void;
+}) {
   return (
     <header className="bg-sidebar border-sidebar-border sticky top-0 z-30 flex h-14 shrink-0 items-center border-b pr-4 pl-2 sm:pr-6 sm:pl-4 lg:hidden">
       <Button
@@ -131,7 +133,7 @@ export function MobileTopBar({ billing, needsYou, onOpenNav }: { billing?: Billi
         <Menu className="size-5" />
         {!!needsYou && <span aria-hidden="true" className="bg-foreground absolute top-2 right-2 size-1.5" />}
       </Button>
-      <Link to="" aria-label="camelRun home" className="focus-visible:ring-ring ml-1 p-1 outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-background">
+      <Link to={homeTo} aria-label="camelRun home" className="focus-visible:ring-ring ml-1 p-1 outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-background">
         <RunLogo />
       </Link>
       <div className="ml-auto">

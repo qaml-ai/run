@@ -1,6 +1,10 @@
 import { Children, cloneElement, isValidElement, type ReactElement, type ReactNode } from "react";
-import { Bar, CartesianGrid, Line, ReferenceLine, Tooltip, XAxis, YAxis } from "recharts";
+import {
+  Bar, CartesianGrid, getNiceTickValues, Line, Rectangle, ReferenceArea, ReferenceLine, Text, Tooltip, XAxis, YAxis,
+  type BarShapeProps, type XAxisTickContentProps,
+} from "recharts";
 import { ChartContainer, type ChartConfig } from "@/components/ui/chart";
+import type { UsualRange } from "@/lib/usual-range";
 import { cn } from "@/lib/utils";
 
 export type { ChartConfig };
@@ -12,28 +16,64 @@ export const TONES = {
 export type Tone = keyof typeof TONES;
 
 const tick = { fill: "var(--muted-foreground)", fontSize: 12, fontFamily: "inherit" };
-export const xAxisProps = { axisLine: { stroke: "var(--border)" }, tickLine: false, tickMargin: 8, tick };
+function endTick({ x, y, index, visibleTicksCount, payload, tickFormatter, className }: XAxisTickContentProps) {
+  if (index !== 0 && index !== visibleTicksCount - 1) return null;
+  return (
+    <Text {...tick} className={className} x={x} y={y} verticalAnchor="start" textAnchor={index === 0 ? "start" : "end"}>
+      {tickFormatter ? tickFormatter(payload.value, index) : payload.value}
+    </Text>
+  );
+}
+export const xAxisProps = ({ ends = false } = {}) => ({
+  axisLine: { stroke: "var(--border)" }, tickLine: false, tickMargin: 8,
+  ...(ends ? { interval: 0, tick: endTick } : { tick }),
+});
+
+/** Round, zero-based ticks for an explicit domain, e.g. the peak of a daily stack. */
+export function niceTicks(max: number, count = 4) {
+  return getNiceTickValues([0, max], count, true, "snap125");
+}
+
 // A zero text width disables Recharts word wrapping. The axis still reserves room for "40 queued".
 const singleLineTick = { ...tick, width: 0 };
-export const yAxisProps = ({ side = "right" }: { side?: "left" | "right" } = {}) =>
-  ({ orientation: side, axisLine: false, tickLine: false, tickMargin: 8, tick: singleLineTick, width: side === "right" ? 96 : 44 });
+export const yAxisProps = ({ side = "right" }: { side?: "left" | "right" } = {}) => ({
+  orientation: side, axisLine: false, tickLine: false, tickMargin: 8, tick: singleLineTick, width: side === "right" ? 96 : 44,
+  niceTicks: "snap125" as const, tickCount: 4,
+});
 export const rightLabel = { ...singleLineTick, position: "right", offset: 8 } as const;
-export const gridProps = { horizontal: true, vertical: false, stroke: "var(--border)", strokeWidth: 1 };
+export const gridProps = { horizontal: true, vertical: false, syncWithTicks: true, stroke: "var(--border)", strokeWidth: 1 };
 // Recharts 3's auto subscribes to prefers-reduced-motion, including changes while mounted.
 const motion = { isAnimationActive: "auto", animationDuration: 200, animationBegin: 0 } as const;
-export const barProps = { ...motion, radius: 0, maxBarSize: 48 };
+export const tooltipProps = { ...motion, cursor: false };
+const bars = { ...motion, radius: 0, maxBarSize: 48 };
+
+/** Match the XAxis dataKey, before formatting. Keep the same shape on mouse leave so bars fade both ways. */
+export function barProps(options?: { highlight?: string[]; xKey?: string }) {
+  if (!options) return bars;
+  const { highlight, xKey = "day" } = options;
+  return {
+    ...bars,
+    shape: (props: BarShapeProps) => (
+      <Rectangle {...props} className="motion-safe:transition-opacity motion-safe:duration-[120ms]"
+        opacity={!highlight || highlight.includes(String(props.payload[xKey])) ? 1 : 0.35} />
+    ),
+  };
+}
+
+export function squarePoint({ cx, cy }: { cx?: number; cy?: number }) {
+  if (cx == null || cy == null) return null;
+  return <rect x={cx - 3} y={cy - 3} width={6} height={6} fill={TONES.ink} />;
+}
 export const lineProps = {
-  ...motion, stroke: TONES.ink, strokeWidth: 2, dot: false,
-  activeDot: ({ cx, cy, fill }: { cx?: number; cy?: number; fill?: string }) =>
-    <rect x={(cx ?? 0) - 3} y={(cy ?? 0) - 3} width={6} height={6} fill={fill ?? TONES.ink} />,
+  ...motion, stroke: TONES.ink, strokeWidth: 2, dot: false, activeDot: squarePoint,
 };
 
 // Apply presets to direct chart children as well as exporting them for nested compositions.
 function defaults(child: ReactNode) {
   if (!isValidElement<Record<string, unknown>>(child)) return child;
-  const preset = child.type === Bar ? barProps : child.type === Line ? lineProps :
-    child.type === XAxis ? xAxisProps : child.type === YAxis ? yAxisProps() :
-    child.type === CartesianGrid ? gridProps : child.type === Tooltip ? motion : undefined;
+  const preset = child.type === Bar ? barProps() : child.type === Line ? lineProps :
+    child.type === XAxis ? xAxisProps() : child.type === YAxis ? yAxisProps() :
+    child.type === CartesianGrid ? gridProps : child.type === Tooltip ? tooltipProps : undefined;
   return preset ? cloneElement(child, { ...preset, ...child.props }) : child;
 }
 
@@ -58,6 +98,11 @@ export function ChartTooltipLine<Row>({ active, payload, format }: {
       {format(row)}
     </div>
   );
+}
+
+export function UsualBand({ range }: { range: UsualRange | undefined }) {
+  if (!range) return null;
+  return <ReferenceArea y1={range.low} y2={range.high} fill="var(--muted)" fillOpacity={0.6} stroke="none" ifOverflow="hidden" />;
 }
 
 export function LimitLine({ y, label }: { y: number; label: string }) {
