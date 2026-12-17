@@ -1,3 +1,4 @@
+import "./use-v2-client";
 import { createRequire } from "node:module";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";

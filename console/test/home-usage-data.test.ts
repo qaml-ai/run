@@ -11,8 +11,9 @@ import { bucketWidth, durationBucket, moneyBucket, nearestRank } from "@/pages/h
 import { chartDays, dayCase, historyDays } from "@/pages/home/usage/period";
 
 vi.mock("@/lib/client/api", async importOriginal => {
-  const { api } = await importOriginal<typeof import("@/lib/client/api")>();
-  return { api: { ...api, sql: vi.fn(), summarizeRuns: vi.fn(), getPerson: vi.fn(), getBudget: vi.fn() } };
+  const { selectApi } = await importOriginal<typeof import("@/lib/client/api")>();
+  const { api, columns } = selectApi(true);
+  return { columns, api: { ...api, sql: vi.fn(), summarizeRuns: vi.fn(), getPerson: vi.fn(), getBudget: vi.fn() } };
 });
 
 // The console still uses Node 20 declarations. The test runner has Node's built-in SQLite.
@@ -33,10 +34,10 @@ beforeEach(() => {
   histogramPage = 1;
   db = new DatabaseSync(":memory:");
   db.exec(`
-    CREATE TABLE runs (run_id, agent_id, definition_slug, user_id, ts, status, cost_usd, duration_ms);
-    CREATE TABLE calls (run_id, agent_id, ts, call_kind, model, tool_name, ok, cost_usd, cost_status, duration_ms);
-    CREATE TABLE errors (run_id, agent_id, ts, issue_key, layer, category, tool_name);
-    CREATE TABLE outcomes (run_id, agent_id, ts, user_id);
+    CREATE TABLE runs (run_id, session_id, agent, user_id, ts, status, cost_usd, duration_ms);
+    CREATE TABLE calls (run_id, session_id, ts, call_kind, model, tool_name, ok, cost_usd, cost_status, duration_ms);
+    CREATE TABLE errors (run_id, session_id, ts, issue_key, layer, category, tool_name);
+    CREATE TABLE outcomes (run_id, session_id, ts, user_id);
     INSERT INTO runs VALUES
       ('a','s1','alpha','one','${iso(since)}','failed',4.25,1100),
       ('b','s1','alpha','two','${iso(since + 100)}','failed',2,9000),
@@ -167,7 +168,7 @@ it("pages duration histograms, counts distinct people once, and keeps previous-o
 it("carries the last bucket forward when the histogram exceeds the SQL offset ceiling", async () => {
   histogramPage = 1000;
   const values = Array.from({ length: 11_001 }, (_, i) => `('c','s2','tool','t''s',TRUE,0,${60_000 * (10 + i)})`);
-  db.exec(`INSERT INTO calls (run_id,agent_id,call_kind,tool_name,ok,cost_usd,duration_ms) VALUES ${values.join(",")}`);
+  db.exec(`INSERT INTO calls (run_id,session_id,call_kind,tool_name,ok,cost_usd,duration_ms) VALUES ${values.join(",")}`);
   const tools = await read(() => useTools(state, true));
   expect(tools.rows[0]).toMatchObject({ calls: 11_001, p50Ms: 5510 * 60_000, p95Ms: 10460 * 60_000 });
   const statements = vi.mocked(api.sql).mock.calls.map(([s]) => s);

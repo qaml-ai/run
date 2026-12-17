@@ -115,6 +115,8 @@ type AgentSettings = {
 
 // An agent can omit a setting or clear an inherited value.
 export type AgentConfig = AgentSettings & {
+  /** v3 tools that can end a run with a handoff. */
+  handoffTools?: string[];
   agent?: string; engine?: "pi"; keyScope?: string | null; language?: string | null; tools?: Tool[]; mcpServers?: McpServer[];
   toolIdentity?: { subject: string; context?: Record<string, unknown> }; approvalRequired?: string[];
   network?: Network | null; webTools?: WebTools | null; webProviders?: WebProviders | null;
@@ -139,19 +141,25 @@ export type AgentConfig = AgentSettings & {
   outputSchema?: Record<string, unknown> | null; outputSchemaRetries?: number | null; maxSteps?: number;
   supersedeInputs?: boolean; modelNeedsChoosing?: string;
 };
-export type Agent = { slug: string; createdAt: number; updatedAt: number; config: AgentConfig };
+export type Agent = {
+  /** Stable agent ID and display name from v3. */
+  id?: string; name?: string;
+  slug: string; createdAt: number; updatedAt: number; config: AgentConfig;
+};
 
 type StartedStatus = "running" | "input_required" | "completed" | "failed" | "cancelled";
 export type RunStatus = "queued" | StartedStatus;
-export type Session = {
+type SessionLifecycle = {
+  /** v3 session state. Deleting sessions have no product state. */
+  state?: "active" | "waiting" | "idle";
+  /** In v3, the last run ended through the agent's handoff tool. */
+  handedOff?: boolean;
+};
+export type Session = SessionLifecycle & {
   id: string; key: string; agent: string | null; model: string; effectiveModel?: string; keyScope?: string | null;
   repoId: string | null; branch: string; createdAt: number; updatedAt: number;
   isRunning?: boolean; waitingForAnswer?: boolean; failedRuns24h?: number;
   lastRun?: { id: string; status: StartedStatus; at: number; error?: { code: string; providerError?: string } } | null;
-  /** Expected in v3 only. The session lifecycle, independent of the last run's status. */
-  state?: "active" | "waiting" | "idle";
-  /** Expected in v3 only. The last run ended through the agent's handoff tool. */
-  handedOff?: boolean;
 };
 export type SessionQuery = Page & { prefix?: string; agent?: string; order?: "id" | "recent" };
 export type Sessions = {
@@ -169,6 +177,7 @@ type ResponseUsage = {
   inputTokens: number; cachedInputTokens: number; cacheWriteTokens: number; uncachedInputTokens: number;
   outputTokens: number; reasoningTokens: number; costUsd: number; costPending?: true;
 };
+export type RunLookup = { run: string; session?: string };
 export type RunQuery = { session: string; run: string };
 export type HistoryQuery = { session: string; after?: number; before?: number | "latest"; limit?: number };
 export type HistoryMessage = {
@@ -180,7 +189,18 @@ export type HistoryMessage = {
   stepId?: string; toolName?: string; isError?: boolean;
 };
 export type History = { messages: HistoryMessage[]; nextAfter: number | null; nextBefore: number | null };
-export type SessionRun = {
+type RunMetadata = {
+  /** First prompt text from v3, or null when unknown. */
+  title?: string | null;
+  /** v3 records whether a handoff ended the run and the tool call that completed it. */
+  handedOff?: boolean;
+  handoff?: { tool: string; callId: string; at: number };
+};
+export type SessionRun = RunMetadata & {
+  /** Recorded agent slug from v3. */
+  agent?: string | null;
+  /** v3 could only retrieve the index row. The transcript and step lists are empty. */
+  indexedOnly?: true;
   id: string; sessionId: string; actor?: string; idempotencyKey: string | null; runLimits?: RunLimits | null;
   experimentId?: string; experimentArm?: "control" | "candidate"; configHash?: string;
   startedAt: number; endedAt?: number; queuedAt?: number; queuePosition?: number; historyAfter?: number;
@@ -219,7 +239,7 @@ export type SessionRun = {
   nextResponseOffset?: number;
   error: { code: string; message: string; providerError?: string } | null;
 };
-export type SessionDetail = {
+export type SessionDetail = SessionLifecycle & {
   id: string; key: string; tenantId: string; agent: string | null; configHash: string;
   engine: "pi"; model: string; thinkingLevel?: ThinkingLevel; keyScope: string | null; instructions: string;
   language: string | null; tools: Tool[]; mcpServers: McpServer[];
@@ -267,9 +287,7 @@ type ErrorCategory =
   | "model_unavailable" | "provider_error" | "tool_execution" | "tool_denied" | "sandbox_or_vm"
   | "mcp_error" | "browser_error" | "admission_queue" | "concurrency_limit" | "crash_or_recovery"
   | "cancelled" | "delivery_failed" | "upstream_unavailable" | "internal" | "unknown";
-export type Run = Usage & {
-  /** Expected in v3 only. This run ended through the agent's handoff tool. */
-  handedOff?: boolean;
+export type Run = Usage & RunMetadata & {
   id: string; sessionId: string; sessionKey: string; sessionDeleted: boolean; agent: string; actor: string; personId: string;
   goals: { goal: string; source: GoalSource; at: number }[]; status: RunStatus; startedAt: number;
   endedAt: number | null; durationMs: number | null; model: string; configHash: string; billingMode: string;
@@ -341,13 +359,19 @@ export type RunsSummary = {
   totals: SummaryEntry; groups: SummaryEntry[]; coverage?: Coverage;
 };
 
+export type IssueState = "open" | "resolved" | "ignored" | "regressed";
 export type Issue = {
+  /** v3 issue identity, latest transition and, on detail reads, full history. */
+  id?: string; state?: IssueState; actor?: string; at?: number; version?: number;
+  history?: { state: IssueState; actor: string; at: number; version: number }[];
   key: string; layer: string; category: string; toolName: string; rawCodes: string[]; count: number;
   failedRunCount: number; recoveredCount: number; firstSeen: string; lastSeen: string; affectedPeople: number;
   exampleRuns: { runId: string; sessionId: string; stepId?: string; ts: string; recovered: boolean; runStatus: string; consoleUrl: string }[];
   consoleUrl: string; sampleSummary?: string;
 };
 type IssueFilters = {
+  /** v3 filters by issue state and recorded agent slug or agent ID. */
+  state?: IssueState; agent?: string;
   layer?: Layer; category?: string; tool?: string; model?: string; session?: string; actor?: string;
   personId?: string; recovered?: boolean | "all";
 };

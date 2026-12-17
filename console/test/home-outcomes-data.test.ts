@@ -1,3 +1,4 @@
+import "./use-v2-client";
 import { cleanup, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { Goal } from "@/lib/client/types";

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
+import { agentIndexSource } from "./client/index-source";
 import { api, ApiError, type AgentList, type AgentPage, type AgentSummary } from "./api";
 import { isWaiting } from "./status";
 
@@ -31,7 +32,30 @@ export function waitingCount(index: AgentIndexState, listed: AgentSummary[] | un
 }
 
 const emptyState: AgentIndexState = { complete: false, walking: false };
-const pagePath = `/v2/agents?limit=${HEAD_LIMIT}&order=recent`;
+export type AgentIndexSource = {
+  headPath: string;
+  pagePath: string;
+  parse: (data: unknown) => AgentList & Partial<AgentPage>;
+};
+
+const defaultSource: AgentIndexSource = {
+  headPath: "/v2/agents",
+  pagePath: `/v2/agents?limit=${HEAD_LIMIT}&order=recent`,
+  parse: data => data as AgentList & Partial<AgentPage>,
+};
+let source = agentIndexSource ?? defaultSource;
+
+/** Set once when the console client is selected, before any subscriptions. */
+export function setAgentIndexSource(value: AgentIndexSource = defaultSource) {
+  source = value;
+}
+
+// Like the client adapters, read through an alias: the source (v2 or v3) owns the paths.
+const fetchApi = api;
+async function readPage(path: string, signal: AbortSignal) {
+  return source.parse(await fetchApi<unknown>(path, { signal }));
+}
+
 const asApiError = (error: unknown) => error instanceof ApiError ? error : new ApiError(0, String(error));
 const byRecent = (a: AgentSummary, b: AgentSummary) =>
   b.updatedAt - a.updatedAt || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0);
@@ -106,7 +130,7 @@ class AgentIndex {
     const { signal } = this.account;
     let head: AgentList;
     try {
-      head = await api<AgentList>("/v2/agents", { signal });
+      head = await readPage(source.headPath, signal);
       if (!Array.isArray(head?.agents)) throw new ApiError(0, "The agent list came back without its agents.");
     } catch (error) {
       if (signal.aborted) return;
@@ -184,8 +208,9 @@ class AgentIndex {
     let cursor: string | undefined;
     try {
       do {
+        const { pagePath } = source;
         const path = cursor === undefined ? pagePath : `${pagePath}&cursor=${encodeURIComponent(cursor)}`;
-        const page = await api<AgentPage>(path, { signal: controller.signal });
+        const page = await readPage(path, controller.signal);
         if (controller.signal.aborted) return;
         const batch = page.agents.slice(0, WALK_LIMIT - loaded);
         for (const agent of batch) {
@@ -341,7 +366,7 @@ export function useAgentSearch(prefix: string, enabled: boolean): AgentSearchSta
       timer = window.setTimeout(async () => {
         let state: AgentSearchState;
         try {
-          const { agents, total } = await api<AgentPage>(`${pagePath}&prefix=${encodeURIComponent(query)}`, { signal });
+          const { agents, total } = await readPage(`${source.pagePath}&prefix=${encodeURIComponent(query)}`, signal);
           state = { agents, total, loading: false };
         } catch (error) {
           state = { error: asApiError(error), loading: false };

@@ -599,6 +599,8 @@ async function listModels(query: ModelsQuery = {}, signal?: AbortSignal): Promis
 export const v2Api: ConsoleApi = {
   ...issueReads({ sql, literal, timeFilter }),
   listRuns, summarizeRuns, getRun, listHistory, findRuns, listRunErrors,
+  async getIssue() { throw new ApiError(0, "Issue state needs the v3 API"); },
+  async setIssueState() { throw new ApiError(0, "Issue state needs the v3 API"); },
   listIssues, sql, literal, timeFilter, listSteps, isAnalyticsUnavailable,
   listAdmissionEvents, summarizeAdmission,
   listPeople, getPerson, listGoals, getGoal, listEvents, listAgents, getAgent, listSessions, getSession, useSessionIndex,

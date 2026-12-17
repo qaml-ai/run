@@ -1,4 +1,4 @@
-import { isAnalyticsUnavailable, literal, sql } from "@/lib/client/analytics";
+import { columns, isAnalyticsUnavailable, literal, sql } from "@/lib/client/analytics";
 import { useRead } from "@/lib/client/request";
 import type { HomeState } from "@/lib/home-state";
 import type { PeriodTotals, Read, Totals } from "./model";
@@ -18,8 +18,8 @@ export function useAnalytics<Q, T>(
   return { ...result, unavailable, error: unavailable ? undefined : result.error };
 }
 
-export const calls = "calls c JOIN runs r ON c.run_id = r.run_id AND c.agent_id = r.agent_id";
-export const agentFilter = (agent?: string) => agent ? ` AND r.definition_slug = ${literal(agent)}` : "";
+export const calls = `calls c JOIN runs r ON c.run_id = r.run_id AND c.${columns.sessionId} = r.${columns.sessionId}`;
+export const agentFilter = (agent?: string) => agent ? ` AND r.${columns.agent} = ${literal(agent)}` : "";
 export const currentFilter = ({ window, agent }: Scope) => timeClause("r.ts", window) + agentFilter(agent);
 
 export const runMetrics = `COUNT(*) AS runs, COUNT(CASE WHEN r.status = 'failed' THEN 1 END) AS failed,
@@ -68,7 +68,7 @@ function firstDayEnd(since: number) {
 export async function warehouseTotals({ window, agent }: Scope, signal?: AbortSignal): Promise<PeriodTotals> {
   const period = periodCase("r.ts", window);
   const { rows, coverage } = await sql<PeriodRow>(`SELECT ${period.expression} AS period, ${runMetrics},
-    COUNT(DISTINCT r.agent_id) AS sessions, COUNT(DISTINCT NULLIF(r.user_id, '')) AS people,
+    COUNT(DISTINCT r.${columns.sessionId}) AS sessions, COUNT(DISTINCT NULLIF(r.user_id, '')) AS people,
     CASE WHEN COUNT(r.duration_ms) = COUNT(*) THEN SUM(r.duration_ms) END AS duration
     FROM runs r WHERE ${period.where}${agentFilter(agent)} GROUP BY 1`, 2, signal);
   const totals = (period: PeriodRow["period"]): Totals => {

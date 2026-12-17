@@ -1,4 +1,4 @@
-import { sql } from "@/lib/client/analytics";
+import { columns, sql } from "@/lib/client/analytics";
 import { useBudget } from "@/lib/client/budget";
 import type { Budget } from "@/lib/client/types";
 import type { HomeState } from "@/lib/home-state";
@@ -36,7 +36,7 @@ function readCalls({ window, agent, by }: Query, signal?: AbortSignal) {
 function readAgents({ window, agent }: Query, signal?: AbortSignal) {
   const period = periodCase("r.ts", window);
   return readRows<Group>(`WITH charges AS (
-    SELECT COALESCE(r.definition_slug, '') AS label, r.cost_usd, ${period.expression} AS period
+    SELECT COALESCE(r.${columns.agent}, '') AS label, r.cost_usd, ${period.expression} AS period
     FROM runs r WHERE ${period.where}${agentFilter(agent)}
   ) SELECT label, ${amounts} FROM charges GROUP BY 1 ORDER BY 1`, signal);
 }
@@ -46,7 +46,7 @@ function readPersonGroups({ window, agent, limit }: Query, anonymous: boolean, s
   const person = anonymous ? "NULLIF(r.user_id, '') IS NULL" : "r.user_id <> ''";
   // Previous-only people stay in everyoneElse. They don't count toward the current people limit.
   return readRows<PersonGroup>(`WITH charges AS (
-    SELECT COALESCE(r.user_id, '') AS label, r.cost_usd, NULLIF(r.definition_slug, '') AS agent,
+    SELECT COALESCE(r.user_id, '') AS label, r.cost_usd, NULLIF(r.${columns.agent}, '') AS agent,
       ${period.expression} AS period
     FROM runs r WHERE ${period.where}${agentFilter(agent)} AND ${person}
   ) SELECT label, ${amounts}, MIN(CASE WHEN period = 'current' THEN agent END) AS first_agent,
@@ -165,21 +165,21 @@ async function readFailedSpend(query: Scope, signal?: AbortSignal): Promise<Fail
   // Reduce to a single (time, key) per run, then collapse duplicate error
   // records before joining any costs. The left join keeps runs without errors.
   const groups = await readRows<Failure>(`WITH failed AS (
-    SELECT r.agent_id, r.run_id, r.user_id, r.cost_usd FROM runs r
+    SELECT r.${columns.sessionId}, r.run_id, r.user_id, r.cost_usd FROM runs r
     WHERE ${currentFilter(query)} AND r.status = 'failed'
   ), latest AS (
-    SELECT f.agent_id, f.run_id, MAX(e.ts) AS error_time FROM failed f
-    JOIN errors e ON e.run_id = f.run_id AND e.agent_id = f.agent_id GROUP BY 1, 2
+    SELECT f.${columns.sessionId}, f.run_id, MAX(e.ts) AS error_time FROM failed f
+    JOIN errors e ON e.run_id = f.run_id AND e.${columns.sessionId} = f.${columns.sessionId} GROUP BY 1, 2
   ), chosen AS (
-    SELECT l.agent_id, l.run_id, l.error_time, MIN(e.issue_key) AS issue FROM latest l
-    JOIN errors e ON e.run_id = l.run_id AND e.agent_id = l.agent_id AND e.ts = l.error_time GROUP BY 1, 2, 3
+    SELECT l.${columns.sessionId}, l.run_id, l.error_time, MIN(e.issue_key) AS issue FROM latest l
+    JOIN errors e ON e.run_id = l.run_id AND e.${columns.sessionId} = l.${columns.sessionId} AND e.ts = l.error_time GROUP BY 1, 2, 3
   ), attributed AS (
-    SELECT k.agent_id, k.run_id, k.issue, MIN(e.layer) AS layer, MIN(e.category) AS category, MIN(e.tool_name) AS tool
-    FROM chosen k JOIN errors e ON e.run_id = k.run_id AND e.agent_id = k.agent_id
+    SELECT k.${columns.sessionId}, k.run_id, k.issue, MIN(e.layer) AS layer, MIN(e.category) AS category, MIN(e.tool_name) AS tool
+    FROM chosen k JOIN errors e ON e.run_id = k.run_id AND e.${columns.sessionId} = k.${columns.sessionId}
       AND e.ts = k.error_time AND e.issue_key = k.issue GROUP BY 1, 2, 3
   ) SELECT a.issue, MIN(a.layer) AS layer, MIN(a.category) AS category, MIN(a.tool) AS tool,
     COUNT(*) AS failed, COUNT(DISTINCT NULLIF(f.user_id, '')) AS people, SUM(f.cost_usd) AS spend
-    FROM failed f LEFT JOIN attributed a ON a.run_id = f.run_id AND a.agent_id = f.agent_id
+    FROM failed f LEFT JOIN attributed a ON a.run_id = f.run_id AND a.${columns.sessionId} = f.${columns.sessionId}
     GROUP BY 1 ORDER BY spend DESC, issue`, signal);
   const result: FailedSpend = { causes: [], total: { failedRuns: 0, spend: 0 }, other: { failedRuns: 0, spend: 0 } };
   for (const { issue, layer, category, tool, failed, people, spend } of groups) {

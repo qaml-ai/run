@@ -2,6 +2,7 @@ import { api } from "./api";
 import { useRead } from "./request";
 import type { Poll, StepsQuery } from "./types";
 
+export { columns } from "./api";
 export { isAnalyticsUnavailable } from "./request";
 export const { sql, literal, timeFilter, listSteps } = api;
 function readSql<Row>({ query, limit }: { query: string; limit: number }, signal?: AbortSignal) {

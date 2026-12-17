@@ -5,7 +5,8 @@ import { api } from "./api";
 import { ApiError, isAnalyticsUnavailable, useRead } from "./request";
 import type { Bounds, IssueDetail, IssueDetailQuery, IssueRuns, IssueRunsQuery, IssuesQuery, Poll } from "./types";
 
-export const { listIssues, listIssueGroups, getIssueDetail, listIssueRuns } = api;
+export const { listIssues, getIssue, setIssueState, listIssueGroups, getIssueDetail, listIssueRuns } = api;
+export const useIssue = (id: string, options?: Poll) => useRead(getIssue, id, options);
 export const useIssues = (query: IssuesQuery, options?: Poll) => useRead(listIssues, query, options);
 
 const two = (n: number) => String(n).padStart(2, "0");

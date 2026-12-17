@@ -1,27 +1,27 @@
 import type { ApiError } from "./request";
 import type {
   Admission, AdmissionQuery, AdmissionSummary, AdmissionSummaryQuery, Agent, Bounds, Budget, Events, EventsQuery,
-  Experiment, ExperimentDetail, ExperimentResults, Goal, GoalsQuery, History, HistoryQuery, IssueDetail,
+  Experiment, ExperimentDetail, ExperimentResults, Goal, GoalsQuery, History, HistoryQuery, Issue, IssueDetail,
   IssueDetailQuery, IssueGroups, IssueGroupsQuery, IssueRuns, IssueRunsQuery, Issues, IssuesQuery, Limits, Me, Model,
-  ModelsQuery, People, PeopleQuery, PersonDetail, Poll, RecordedRuns, RecordedRunsQuery, RunErrorsQuery, RunQuery,
+  ModelsQuery, People, PeopleQuery, PersonDetail, Poll, RecordedRuns, RecordedRunsQuery, RunErrorsQuery, RunLookup,
   Runs, RunsQuery, RunsSummary, RunStepError, SessionDetail, SessionQuery, SessionRun, Sessions, SqlResult, Steps,
   StepsQuery, SummaryQuery,
 } from "./types";
 
 /**
  * Reads are standalone functions so hooks can pass them straight to useRead.
- * For runs and admissions, groupBy "day" uses one analytics SQL query per nonempty series.
+ * For runs and admissions, groupBy "day" uses one analytics SQL query per series.
  * A CASE over event timestamps uses literal local-midnight boundaries, clipped to [since, until).
  * Local YYYY-MM-DD days can be 23 or 25 hours. SQL sees terminal runs at event time. The
  * summary endpoint counts by start time and supplies whole-window totals and percentiles.
  * SQL cannot compute daily percentiles, so those values are null. Ignore UTC summary groups.
- * A 503 leaves groups empty and marks coverage.unavailableTables. Check cut for incomplete
- * coverage, including a total mismatch. If buckets would exceed the total, none are returned.
+ * A 503 leaves groups empty and marks coverage.unavailableTables. In v3 the series reports
+ * its own SQL coverage. A start-time index total can differ from the sum of the days.
  */
 export interface ConsoleApi {
   listRuns(query: RunsQuery, signal?: AbortSignal): Promise<Runs>;
   summarizeRuns(query: SummaryQuery, signal?: AbortSignal): Promise<RunsSummary>;
-  getRun(query: RunQuery, signal?: AbortSignal): Promise<SessionRun>;
+  getRun(query: RunLookup, signal?: AbortSignal): Promise<SessionRun>;
   listHistory(query: HistoryQuery, signal?: AbortSignal): Promise<History>;
   findRuns(query: RecordedRunsQuery, signal?: AbortSignal): Promise<RecordedRuns>;
   listRunErrors(query: RunErrorsQuery, signal?: AbortSignal): Promise<RunStepError[]>;
@@ -29,6 +29,9 @@ export interface ConsoleApi {
   listIssueGroups(query: IssueGroupsQuery, signal?: AbortSignal): Promise<IssueGroups>;
   getIssueDetail(query: IssueDetailQuery, signal?: AbortSignal): Promise<IssueDetail>;
   listIssueRuns(query: IssueRunsQuery, signal?: AbortSignal): Promise<IssueRuns>;
+  getIssue(id: string, signal?: AbortSignal): Promise<Issue>;
+  /** Resolve, ignore or reopen an issue for the whole team. v3 only. */
+  setIssueState(id: string, state: "open" | "resolved" | "ignored", signal?: AbortSignal): Promise<Issue>;
   sql<Row>(query: string, limit: number, signal?: AbortSignal): Promise<SqlResult<Row>>;
   isAnalyticsUnavailable(error: unknown): boolean;
   literal(value: string): string;

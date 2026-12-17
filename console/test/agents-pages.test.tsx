@@ -1,3 +1,4 @@
+import "./use-v2-client";
 import { cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -189,7 +190,7 @@ describe("AgentsListPage", () => {
 
 function version(slug: string, hash: string, firstAt: number, lastAt: number, runs = 40) {
   return {
-    definition_slug: slug, config_hash: hash, runs,
+    agent: slug, config_hash: hash, runs,
     first_at: new Date(firstAt).toISOString(), last_at: new Date(lastAt).toISOString(),
   };
 }
