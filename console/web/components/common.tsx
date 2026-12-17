@@ -54,8 +54,12 @@ export function useCopyFeedback(resetMs = 1500) {
   const [copied, setCopied] = useState(false);
   const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
   useEffect(() => () => clearTimeout(timer.current), []);
-  const copy = useCallback(async (value: string) => {
-    await navigator.clipboard.writeText(value);
+  const copy = useCallback(async (value: string, fallback?: (value: string) => boolean) => {
+    try {
+      await navigator.clipboard.writeText(value);
+    } catch (error) {
+      if (!fallback?.(value)) throw error;
+    }
     setCopied(true);
     clearTimeout(timer.current);
     timer.current = setTimeout(() => setCopied(false), resetMs);

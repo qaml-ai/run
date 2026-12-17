@@ -42,6 +42,22 @@ export default defineConfig({
     outDir: "../dist",
     emptyOutDir: true,
     rollupOptions: {
+      // Group only controls used by both initial entries. Keep console data and
+      // cards separate so the ops dashboard doesn't preload the whole sidebar.
+      output: {
+        codeSplitting: {
+          groups: [
+            {
+              name: "shared", tags: ["$initial"],
+              test: /preload-helper|node_modules\/react-dom|web\/components\/ui\/(button|collapsible|dialog|input|logo|skeleton|switch|tabs|tooltip)\.tsx$/,
+            },
+            {
+              name: "shell", tags: ["$initial"],
+              test: /web\/(lib\/(agents|api|onboarding|format|status)\.ts|components\/ui\/card\.tsx)$/,
+            },
+          ],
+        },
+      },
       input: {
         main: fileURLToPath(new URL("./web/index.html", import.meta.url)),
         admin: fileURLToPath(new URL("./web/admin.html", import.meta.url)),

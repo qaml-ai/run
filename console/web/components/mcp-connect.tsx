@@ -20,7 +20,7 @@ interface McpConnect {
    * Opens the steps on the tab picked last time; if none was, on `tool` (the name the card was showing), else Claude
    * Code. Step 3 shows `prompt` (the card's ask), else the account's first ask.
    */
-  open: (from?: { tool?: McpTool; prompt?: string }) => void;
+  open: (from?: { tool?: McpTool; prompt?: string; intro?: string }) => void;
   isOpen: boolean;
   /** Something was copied and the dialog closed since the page loaded: the card is done for good. */
   finished: boolean;
@@ -37,6 +37,7 @@ export function McpConnectProvider({ account, children }: { account: string; chi
   const [isOpen, setOpen] = useState(false);
   const [tool, setTool] = useState<McpTool>("claude-code");
   const [prompt, setPrompt] = useState("");
+  const [intro, setIntro] = useState<string>();
   const [finished, setFinished] = useState(false);
   const [copied, setCopied] = useState(false);
   // The clipboard can finish after Done. Wait for both, in either order.
@@ -53,6 +54,7 @@ export function McpConnectProvider({ account, children }: { account: string; chi
     open: from => {
       setTool(savedTool(account) ?? from?.tool ?? "claude-code");
       setPrompt(from?.prompt ?? askText(askPrompts(latest.current)[0]));
+      setIntro(from?.intro);
       setOpen(true);
     },
     isOpen,
@@ -69,6 +71,7 @@ export function McpConnectProvider({ account, children }: { account: string; chi
         tool={tool}
         onToolChange={setTool}
         prompt={prompt}
+        intro={intro}
         onCopy={() => setCopied(true)}
       />
     </McpConnectContext>
@@ -81,7 +84,7 @@ export function McpConnectProvider({ account, children }: { account: string; chi
  *
  * `onCopy` is told whenever something is copied: closing after that finishes the nudge for good.
  */
-export function McpConnectDialog({ account, open, onOpenChange, tool, onToolChange, prompt, onCopy }: {
+export function McpConnectDialog({ account, open, onOpenChange, tool, onToolChange, prompt, intro, onCopy }: {
   account: string;
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -89,6 +92,7 @@ export function McpConnectDialog({ account, open, onOpenChange, tool, onToolChan
   onToolChange: (tool: McpTool) => void;
   /** The thing to ask once connected. */
   prompt: string;
+  intro?: string;
   onCopy: () => void;
 }) {
   const url = mcpUrl();
@@ -98,7 +102,7 @@ export function McpConnectDialog({ account, open, onOpenChange, tool, onToolChan
         <DialogHeader>
           <DialogTitle>Add camelRun to your coding tool</DialogTitle>
           <DialogDescription className="text-muted-foreground text-[13px]/5 text-pretty">
-            Then it can manage your camelRun agents for you, from making a new one to finding out why a run failed.
+            {intro ?? "Then it can manage your camelRun agents for you, from making a new one to finding out why a run failed."}
           </DialogDescription>
         </DialogHeader>
         <Tabs

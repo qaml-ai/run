@@ -123,6 +123,8 @@ export function DetailHeader({ breadcrumb, title, info, infoLabel, docs, docsLab
 }
 
 export interface LinkTab {
+  /** The gallery uses one destination for several sample tabs. */
+  key?: string;
   to: string;
   label: ReactNode;
   active: boolean;
@@ -134,12 +136,12 @@ export interface LinkTab {
  * Underlined link tabs; each tab has its own URL, so a tab can be shared. Under a `DetailHeader` (Agent, Repository)
  * and under Integrations' header. On phones the row scrolls sideways, to the screen's edge.
  */
-export function LinkTabs({ label, items, className }: { label: string; items: LinkTab[]; className?: string }) {
+export function LinkTabs({ label, items, className, end }: { label: string; items: LinkTab[]; className?: string; end?: ReactNode }) {
   return (
     <nav aria-label={label} className={cn("no-scrollbar -mx-4 mb-6 flex gap-6 overflow-x-auto border-b px-4 sm:mx-0 sm:px-0", className)}>
       {items.map(item => (
         <Link
-          key={item.to}
+          key={item.key ?? item.to}
           to={item.to}
           aria-current={item.active ? "page" : undefined}
           className={cn(
@@ -151,6 +153,7 @@ export function LinkTabs({ label, items, className }: { label: string; items: Li
           {item.marker}
         </Link>
       ))}
+      {end && <div className="ml-auto flex items-center pt-1 pb-2.5">{end}</div>}
     </nav>
   );
 }

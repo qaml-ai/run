@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { Suspense, useEffect, useState, type ReactNode } from "react";
 import { AlertTriangle, Bot, Clock, Copy, Globe, Info, Mail, MessageSquare, Plus, Send, Trash2, Webhook } from "lucide-react";
 import { Advanced } from "@/components/advanced";
 import { Address, AuthMessage, HelpNote, MoreHelp, RetryButton, TextLink } from "@/components/auth-message";
@@ -47,13 +47,17 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import type { BuiltinSuite, Model } from "@/lib/api";
 import { formatTokens, formatUsd, formatUsdPrecise } from "@/lib/format";
 import { STATUS, agentStatus, planLabel, runStatus } from "@/lib/status";
-import { cn, PIXEL_STYLE } from "@/lib/utils";
+import { usePreview } from "@/lib/preview";
+import { cn, lazyNamed, PIXEL_STYLE } from "@/lib/utils";
+
+const GalleryCharts = lazyNamed(() => import("./dev-gallery-charts"), "GalleryCharts");
 
 /**
  * Every primitive and shared composite, for design review. Not in the nav; main.tsx serves it at /console/__gallery.
  * It follows the system color scheme like the console, with a switch to force light or dark.
  */
 export function DevGallery() {
+  const preview = usePreview();
   const [theme, setTheme] = useState<"system" | "light" | "dark">("system");
   useEffect(() => {
     if (theme === "system") {
@@ -87,6 +91,11 @@ export function DevGallery() {
           <HelpSection />
           <HeaderSection />
           <SurfaceSection />
+          {preview && (
+            <Section id="charts" title="Charts">
+              <Suspense fallback={null}><GalleryCharts /></Suspense>
+            </Section>
+          )}
           <SettingsGallerySection />
           <EmptySection />
           <SecretSection />
@@ -498,7 +507,7 @@ function HeaderSection() {
             <LinkTabs
               label="Agent"
               className="mb-0"
-              items={["Chat", "Runs", "Files", "Schedules", "Settings"].map((label, at) => ({ to: "__gallery", label, active: at === 0 }))}
+              items={["Chat", "Runs", "Files", "Schedules", "Settings"].map((label, at) => ({ key: label, to: "__gallery", label, active: at === 0 }))}
             />
           }
         />
