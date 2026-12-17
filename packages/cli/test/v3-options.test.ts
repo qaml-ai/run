@@ -119,6 +119,7 @@ describe("v3 CLI and HTTP", () => {
     if (path === "/v3/sessions") {
       if (req.method === "POST") res.end(JSON.stringify({ id: "s", state: "idle", sessionToken: "hidden" }));
       else res.end(JSON.stringify({
+        counts: { total: 1 },
         sessions: query.cursor ? [{ key: "ticket-41", state: "waiting", handedOff: false, handoffTools: ["transfer"] }] : [],
         scope: { filters: { state: query.state } }, coverage: { sampled: false, truncated: !query.cursor },
         nextCursor: query.cursor ? null : "a+/= &",
@@ -166,15 +167,16 @@ describe("v3 CLI and HTTP", () => {
     const before = requests.length;
     const { stdout, stderr } = await promisify(execFile)(process.execPath, [
       "--experimental-strip-types", "--disable-warning=ExperimentalWarning", fileURLToPath(new URL("../src/bin.ts", import.meta.url)),
-      "v3", "sessions", "list", "--state", "waiting", "--limit", "1", "--include-system", "--all", "--json",
+      "v3", "sessions", "list", "--state", "waiting", "--limit", "1", "--include-system", "--model-differs", "--all", "--json",
     ], { env: { CAMELRUN_API_KEY: "local", CAMELRUN_API_URL: url, CAMELRUN_URL: "http://127.0.0.1:1", CAMELRUN_CONFIG: "/dev/null" } });
     assert.equal(stderr, "");
     const pages = JSON.parse(stdout);
     assert.equal(pages.length, 2);
+    assert.equal(pages[0].counts.total, 1);
     assert.equal(pages[1].sessions[0].key, "ticket-41");
     assert.equal(pages[0].coverage.truncated, true);
     assert.equal(pages[1].scope.filters.state, "waiting");
-    const filters = { state: "waiting", limit: "1", includeSystem: "true" };
+    const filters = { state: "waiting", limit: "1", includeSystem: "true", modelDiffers: "true" };
     assert.deepEqual(requests.slice(before).map(r => r.query), [filters, { ...filters, cursor: "a+/= &" }]);
   });
 

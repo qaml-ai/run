@@ -40,6 +40,12 @@ export class TenantDO extends BaseTenant {
   private readonly barrier = Promise.withResolvers<void>();
 
   override async listV3Sessions(opts: Parameters<BaseTenant["listV3Sessions"]>[0]) {
+    if (opts.prefix === "old-model") {
+      // This version returned counts but silently ignored modelDiffers.
+      const page = await super.listV3Sessions({ prefix: opts.prefix });
+      const { modelDiffers, ...legacy } = page;
+      return legacy as typeof page;
+    }
     if (opts.prefix !== "old-index") return super.listV3Sessions(opts);
     // A pre-parity object ignored prefix and returned a page without counts.
     const page = await super.listV3Sessions({});

@@ -139,6 +139,21 @@ come from the tenant index and can lag the live `state`.
 sessions. `failures24h.runs` and `failures24h.sessions` cover the whole account.
 `complete` means the first page covered all matches.
 
+For “Switch to the default model”, request
+`GET /v3/sessions?agent=help&modelDiffers=true&limit=1`. Read `counts.total` for
+the console count or `total` for all matching rows including channel tests.
+Use `list_sessions({ agent: "help", modelDiffers: true })` on hosted MCP or
+`camelrun v3 sessions list --agent help --model-differs --all`.
+Collect every page before changing models. Updates shrink the result set and
+can shift offset cursors. Use each row's stored `model` as `expectedModel`.
+
+The filter compares the session snapshot with its agent's current default by
+immutable agent ID, resolving aliases and account defaults on both sides.
+Inherited and explicitly equal models match the default until the effective
+models diverge. Sessions without a surviving agent never qualify. Normal list
+visibility applies, including sessions being deleted until they leave the index.
+Run completion does not remove a session. Omit the flag or pass false for all models.
+
 ## Runs and calls
 
 - `POST /v3/sessions/{session}/messages` and `POST /v3/sessions/{session}/runs`
