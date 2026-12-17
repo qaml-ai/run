@@ -42,12 +42,19 @@ export default defineConfig({
     outDir: "../dist",
     emptyOutDir: true,
     rollupOptions: {
-      // Keep the shell's static dependencies together even when lazy pages share individual controls.
+      // Group only controls used by both initial entries. Keep console data and
+      // cards separate so the ops dashboard doesn't preload the whole sidebar.
       output: {
         codeSplitting: {
           groups: [
-            { name: "ui", tags: ["$initial"], test: /node_modules|preload-helper|web\/components\/ui\// },
-            { name: "shell", test: /web\/components\/app-sidebar\.tsx$/ },
+            {
+              name: "shared", tags: ["$initial"],
+              test: /preload-helper|node_modules\/react-dom|web\/components\/ui\/(button|collapsible|dialog|input|logo|skeleton|switch|tabs|tooltip)\.tsx$/,
+            },
+            {
+              name: "shell", tags: ["$initial"],
+              test: /web\/(lib\/(agents|api|onboarding|format|status)\.ts|components\/ui\/card\.tsx)$/,
+            },
           ],
         },
       },

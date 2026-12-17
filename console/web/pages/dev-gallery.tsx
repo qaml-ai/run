@@ -507,7 +507,7 @@ function HeaderSection() {
             <LinkTabs
               label="Agent"
               className="mb-0"
-              items={["Chat", "Runs", "Files", "Schedules", "Settings"].map((label, at) => ({ to: "__gallery", label, active: at === 0 }))}
+              items={["Chat", "Runs", "Files", "Schedules", "Settings"].map((label, at) => ({ key: label, to: "__gallery", label, active: at === 0 }))}
             />
           }
         />

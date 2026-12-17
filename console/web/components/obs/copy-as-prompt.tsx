@@ -4,7 +4,7 @@ import { useCopyFeedback } from "@/components/common";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 
-type Props = Pick<ComponentProps<typeof Button>, "variant" | "size"> & { prompt: string };
+type Props = Pick<ComponentProps<typeof Button>, "variant" | "size"> & { prompt: string | undefined };
 
 function copySelection(text: string) {
   const focused = document.activeElement;
@@ -40,6 +40,7 @@ export function CopyAsPrompt({ prompt, variant = "outline", size = "default" }: 
   }
 
   async function copyPrompt() {
+    if (!prompt) return;
     close();
     try {
       await copy(prompt, copySelection);
@@ -56,14 +57,14 @@ export function CopyAsPrompt({ prompt, variant = "outline", size = "default" }: 
 
   const success = copied && !failed;
   return (
-    <Tooltip open={!!open && !success} onOpenChange={(show, { reason }) => {
+    <Tooltip open={!!prompt && !!open && !success} onOpenChange={(show, { reason }) => {
       // Keep the prompt available while the pointer crosses the gap to select the text.
       if (open === "manual" && (show || reason === "trigger-hover")) return;
       if (!show) return close();
       window.clearTimeout(timer.current);
       timer.current = window.setTimeout(() => setOpen("preview"), 250);
     }}>
-      <TooltipTrigger delay={0} render={<Button type="button" variant={variant} size={size} />} onClick={copyPrompt}>
+      <TooltipTrigger delay={0} render={<Button type="button" disabled={!prompt} variant={variant} size={size} />} onClick={copyPrompt}>
         {/* The labels share one grid cell so feedback never changes the button width. */}
         <span aria-live="polite" className="inline-grid">
           <span aria-hidden={success || failed} className={`col-start-1 row-start-1 flex items-center justify-center gap-1.5 motion-safe:transition-opacity ${success || failed ? "opacity-0" : ""}`}>

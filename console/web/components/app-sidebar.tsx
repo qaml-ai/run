@@ -1,4 +1,4 @@
-import { Suspense, useRef, type ReactNode } from "react";
+import { Component, Suspense, useRef, type ReactNode } from "react";
 import { ArrowRight, Menu, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent } from "@/components/ui/collapsible";
@@ -14,6 +14,13 @@ import { Link } from "@/lib/router";
 import { cn, lazyNamed } from "@/lib/utils";
 
 const PreviewNav = lazyNamed(() => import("@/components/preview-nav"), "PreviewNav");
+
+// The logo and account menu (including Turn off the preview) stay usable if this chunk fails.
+class PreviewNavBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+  static getDerivedStateFromError() { return { failed: true }; }
+  render() { return this.state.failed ? null : this.props.children; }
+}
 
 export interface SidebarProps {
   route: Route;
@@ -100,7 +107,9 @@ export function SidebarContent({ route, me, billing, current, overviewTo, setup,
           <>
             <SetupCard steps={setup} active={starting} />
             {preview
-              ? <Suspense fallback={null}><PreviewNav current={current} overviewTo={overviewTo} /></Suspense>
+              ? <PreviewNavBoundary>
+                  <Suspense fallback={null}><PreviewNav current={current} overviewTo={overviewTo} /></Suspense>
+                </PreviewNavBoundary>
               : <MainNav current={current} overviewTo={overviewTo} needsYou={needsYou} />}
             <div className="relative min-h-6 flex-1">{nudge}</div>
             <FootNav />

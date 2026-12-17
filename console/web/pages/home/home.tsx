@@ -116,7 +116,7 @@ export function HomePage({ team }: { team?: string }) {
   const connect = useMcpConnect();
   // Use the v2 definition slug grammar and a successful list read. The URL alone is untrusted.
   const agent = state.agent && /^[A-Za-z0-9_.-]{1,128}$/.test(state.agent) && slugs?.includes(state.agent) ? state.agent : undefined;
-  const prompt = homePrompt(state, agent, team, ask);
+  const prompt = state.agent && !agent ? undefined : homePrompt(state, agent, team, ask);
   const rangeTrigger = useRef<HTMLButtonElement>(null);
   const agentTrigger = useRef<HTMLButtonElement>(null);
   const Tab = tabs[state.tab];
@@ -145,7 +145,7 @@ export function HomePage({ team }: { team?: string }) {
             <span className="xl:hidden">Ask from your coding tool</span>
             <span className="hidden xl:inline">Ask about this data from Claude Code, Codex or another tool</span>
             <span>·</span>
-            <InlineLink onClick={() => connect?.open({
+            <InlineLink disabled={!prompt} onClick={() => prompt && connect?.open({
               prompt, intro: "Add the camelRun MCP server once, then ask about this same data in plain words.",
             })}>Connect</InlineLink>
           </div>

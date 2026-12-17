@@ -8,10 +8,13 @@ import type {
 
 /**
  * Reads are standalone functions so hooks can pass them straight to useRead.
- * For runs and admissions, groupBy "day" means local YYYY-MM-DD calendar days. v2 takes
- * each bucket from a separate summary's totals between consecutive local midnights,
- * clipped to the half-open window. Days can be 23 or 25 hours. Whole-window totals
- * come from the original summary so distinct counts and percentiles remain accurate.
+ * For runs and admissions, groupBy "day" uses one analytics SQL query per nonempty series.
+ * A CASE over event timestamps uses literal local-midnight boundaries, clipped to [since, until).
+ * Local YYYY-MM-DD days can be 23 or 25 hours. SQL sees terminal runs at event time. The
+ * summary endpoint counts by start time and supplies whole-window totals and percentiles.
+ * SQL cannot compute daily percentiles, so those values are null. Ignore UTC summary groups.
+ * A 503 leaves groups empty and marks coverage.unavailableTables. Check cut for incomplete
+ * coverage, including a total mismatch. If buckets would exceed the total, none are returned.
  */
 export interface ConsoleApi {
   listRuns(query: RunsQuery, signal?: AbortSignal): Promise<Runs>;

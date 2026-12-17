@@ -349,7 +349,7 @@ export type AdmissionMetadata = {
   };
   coverage: {
     sampled: false; truncated: boolean; dataStartAt: string | null; freshnessLagMs: number | null;
-    source: "admission_events"; costs: null;
+    source: "admission_events"; costs: null; unavailableTables?: Coverage["unavailableTables"];
   };
 };
 export type Admission = AdmissionMetadata & { events: AdmissionEvent[]; nextCursor: string | null };

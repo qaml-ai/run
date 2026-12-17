@@ -15,11 +15,12 @@ vi.mock("react-dom/client", () => ({ createRoot: () => ({ render: vi.fn() }) }))
 
 const me = { tenantId: "test" };
 const key = "camelrun.preview:test";
-const returnKey = "camelrun.preview.return:test:test";
 const responses: Record<string, unknown> = {
   me: { name: "Maya", tenantId: "test", tenant: "test" },
   "me/v1-migration": { notice: null },
-  billing: { balanceUsd: 12 },
+  billing: { balanceUsd: 12, busyAgents: { busy: 0, limit: 25 } },
+  "usage?days=60": { days: [] },
+  channels: { channels: [] },
   agents: { agents: [], failures24h: { agents: 0, runs: 0 } },
   definitions: { definitions: [{ slug: "support-agent", config: {} }, { slug: "billing-agent", config: {} }] },
 };
@@ -48,6 +49,25 @@ function start(path: string) {
   return render(<App />);
 }
 
+function startPreview(path: string) {
+  localStorage.setItem(key, "new-console");
+  return start(path);
+}
+
+// jsdom can't load a second document. Observe the native navigation separately from SPA moves.
+function watchReload() {
+  const here = location;
+  const replace = vi.fn();
+  vi.stubGlobal("location", {
+    get pathname() { return here.pathname; },
+    get search() { return here.search; },
+    get hash() { return here.hash; },
+    get origin() { return here.origin; },
+    replace,
+  });
+  return replace;
+}
+
 it("keeps an unsaved definition mounted across another tab's switch until a full load", async () => {
   const app = start("definitions");
   fireEvent.click(await screen.findByRole("button", { name: "New definition" }));
@@ -66,42 +86,59 @@ it("keeps an unsaved definition mounted across another tab's switch until a full
   expect(location.pathname).toBe("/console/agents");
 });
 
-it("waits for identity before applying a query switch and ignores global keys", async () => {
+it.each([
+  ["agents/agt_1?preview=off", "off"],
+  ["usage?days=30&preview=off", "off"],
+  ["usage?preview=on", "new-console"],
+  ["__gallery?preview=on", "new-console"],
+  ["agents/agt_support?definition=1&preview=on#keep", "new-console"],
+])("waits for sign-in then loads only Home for %s", async (path, value) => {
   const pending = Promise.withResolvers<Response>();
   vi.mocked(fetch).mockReturnValueOnce(pending.promise);
-  localStorage.setItem("camelrun.preview", "new-console");
-  sessionStorage.setItem("camelrun.preview.return", JSON.stringify({ from: "?agent=private", to: "" }));
-  start("?preview=on");
-  expect(location.search).toBe("?preview=on");
-  expect(localStorage.getItem("camelrun.preview:alice")).toBeNull();
+  const replace = watchReload();
+  const accountKey = "camelrun.preview:alice";
+  const previous = value === "off" ? "new-console" : "off";
+  localStorage.setItem(accountKey, previous);
+  start(path);
+  expect(replace).not.toHaveBeenCalled();
+  expect(localStorage.getItem(accountKey)).toBe(previous);
   pending.resolve(Response.json({ ...me, accountId: "alice" }));
-  await screen.findByText("The Overview tab is being built");
-  expect(location.search).toBe("");
-  expect(localStorage.getItem("camelrun.preview:alice")).toBe("new-console");
+  await waitFor(() => expect(replace).toHaveBeenCalledExactlyOnceWith("/console/"));
+  expect(localStorage.getItem(accountKey)).toBe(value);
   expect(localStorage.getItem(key)).toBeNull();
+  expect(fetch).toHaveBeenCalledTimes(1);
 });
 
-it("isolates preferences by person and return URLs by person and team", () => {
-  const alice = { ...me, accountId: "alice" };
-  const bob = { ...me, accountId: "bob" };
-  history.replaceState({}, "", "/console/?preview=on&agent=private");
-  consumePreview(alice);
-  expect(isPreview()).toBe(true);
-  consumePreview(bob);
+it("reads only this person's preference, falling back to the tenant without an account ID", () => {
+  localStorage.setItem("camelrun.preview", "new-console");
+  localStorage.setItem("camelrun.preview:alice", "new-console");
+  consumePreview({ ...me, accountId: "bob" });
   expect(isPreview()).toBe(false);
-  consumePreview({ ...alice, tenantId: "other" });
+  consumePreview({ tenantId: "other", accountId: "alice" });
   expect(isPreview()).toBe(true);
-  consumePreview(alice);
-  setPreview(false);
-  expect(location.search).toBe("");
-  consumePreview(bob);
-  setPreview(true);
-  expect(location.search).toBe("");
-  consumePreview({ ...alice, tenantId: "other" });
-  setPreview(true);
-  expect(location.search).toBe("");
-  consumePreview(alice);
-  expect(location.search).toBe("?agent=private");
+  consumePreview(me);
+  expect(isPreview()).toBe(false);
+  localStorage.setItem(key, "new-console");
+  consumePreview(me);
+  expect(isPreview()).toBe(true);
+});
+
+it("reloads a stale tab without writing either account's preference or passing a private filter", async () => {
+  const replace = watchReload();
+  const original = vi.mocked(fetch).getMockImplementation()!;
+  let accountId = "alice";
+  vi.mocked(fetch).mockImplementation((url, options) =>
+    url === "/console/v2/me" ? Promise.resolve(Response.json({ ...me, name: "Maya", accountId })) : original(url, options));
+  localStorage.setItem("camelrun.preview:alice", "off");
+  start("usage?agent=private-alice");
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: /Maya/ }));
+  accountId = "bob";
+  await user.click(await screen.findByRole("menuitem", { name: "Turn on the preview" }));
+  await waitFor(() => expect(replace).toHaveBeenCalledExactlyOnceWith("/console/"));
+  expect(localStorage.getItem("camelrun.preview:alice")).toBe("off");
+  expect(localStorage.getItem("camelrun.preview:bob")).toBeNull();
+  expect(vi.mocked(fetch).mock.calls.map(([url]) => url)).not.toContain("/console/v2/definitions");
 });
 
 it("never puts another person's Home filters in links on a shared team", async () => {
@@ -109,87 +146,83 @@ it("never puts another person's Home filters in links on a shared team", async (
   let accountId = "alice";
   vi.mocked(fetch).mockImplementation((url, options) =>
     url === "/console/v2/me" ? Promise.resolve(Response.json({ ...me, accountId })) : original(url, options));
-  const app = start("overview?preview=on&agent=private");
+  localStorage.setItem("camelrun.preview:alice", "new-console");
+  localStorage.setItem("camelrun.preview:bob", "new-console");
+  const app = start("overview?agent=private");
   await screen.findByText("The Overview tab is being built");
   expect(screen.getByRole("link", { name: "Home" }).getAttribute("href")).toBe("/console/?agent=private");
   app.unmount();
   accountId = "bob";
-  start("sessions?preview=on");
+  start("sessions");
   await screen.findByText("The Sessions page is being built");
   expect(screen.getByRole("link", { name: "Home" }).getAttribute("href")).toBe("/console/");
 });
 
-it.each(["query", "reload", "menu"])("translates the same definition URL on a %s switch", mode => {
-  localStorage.setItem(key, "new-console");
-  history.replaceState({}, "", "/console/agents/support#keep");
-  consumePreview(me);
-  if (mode === "menu") setPreview(false);
-  else {
-    if (mode === "query") history.replaceState({}, "", "?preview=off#keep");
-    else localStorage.setItem(key, "off");
+it.each(["agents/agt_1", "agents?show=failed", "usage?days=90", "usage?range=30d"])(
+  "leaves fresh legacy links alone after a different tab opts out (%s)", async path => {
+    localStorage.setItem(key, "new-console");
     consumePreview(me);
-  }
-  expect(location.pathname + location.search + location.hash).toBe("/console/definitions#keep");
-  expect(isPreview()).toBe(false);
-  expect(localStorage.getItem(key)).toBe("off");
-});
+    localStorage.setItem(key, "off");
+    start(path);
+    await screen.findByRole("complementary");
+    expect(isPreview()).toBe(false);
+    expect(location.pathname + location.search).toBe("/console/" + path);
+  },
+);
 
-it.each([["1", "?range=today"], ["7", ""], ["30", "?range=30d"]])("keeps %s days across URL switches", (days, range) => {
-  localStorage.setItem(key, "off");
-  history.replaceState({}, "", "/console/usage?preview=on&days=" + days + "#keep");
-  consumePreview(me);
-  expect(location.search + location.hash).toBe(range + "#keep");
-  history.replaceState({}, "", (range ? range + "&" : "?") + "preview=off#keep");
-  consumePreview(me);
-  expect(location.search + location.hash).toBe("?days=" + days + "#keep");
-});
-
-it("translates a shared Usage range on explicit opt-out, even on a first visit", () => {
-  history.replaceState({}, "", "/console/usage?range=today&preview=off");
-  consumePreview(me);
-  expect(location.search).toBe("?days=1");
-});
-
-it("keeps the in-memory preference and URL in sync if writes throw", () => {
+it("uses Home and the in-memory preference in both directions if writes throw", async () => {
+  const replace = watchReload();
   localStorage.setItem(key, "new-console");
   history.replaceState({}, "", "/console/sessions/a/runs?run=r");
   consumePreview(me);
   const { result } = renderHook(usePreview);
   vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new Error("blocked"); });
-  act(() => setPreview(false));
+  await act(async () => setPreview(false));
   expect(result.current).toBe(false);
-  expect(location.pathname + location.search).toBe("/console/agents/a/runs?run=r");
-  act(() => setPreview(true));
+  expect(location.pathname + location.search).toBe("/console/");
+  await act(async () => setPreview(true));
   expect(result.current).toBe(true);
-  expect(location.pathname + location.search).toBe("/console/sessions/a/runs?run=r");
+  expect(location.pathname + location.search).toBe("/console/");
+  expect(replace).not.toHaveBeenCalled();
 });
 
-it("always guards a switch, even when the URL does not change", () => {
-  consumePreview(me);
-  const { result } = renderHook(() => {
-    useNavigationGuard(true, { title: "Unsaved", description: "Keep editing" });
-    return usePendingNavigation();
-  });
-  act(() => setPreview(true));
-  act(() => result.current!.stay());
+it("does not request a legacy runtime agent while falling back from a preview definition", async () => {
+  startPreview("agents/support-agent");
+  await screen.findByText("The agent page is being built");
+  vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new Error("blocked"); });
+  await act(async () => setPreview(false));
+  await screen.findByRole("heading", { name: "Overview" });
+  expect(location.pathname).toBe("/console/");
   expect(isPreview()).toBe(false);
-  expect(localStorage.getItem(key)).toBeNull();
+  expect(vi.mocked(fetch).mock.calls.map(([url]) => url)).not.toContain("/console/v2/agents/support-agent");
 });
 
-it.each(["sessions", "sessions/agt_123", "spend", "issues", "outcomes"])("offers the preview only on its missing page %s without loading page data", async path => {
+it("applies a query switch in memory when storage is blocked", async () => {
+  vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new Error("blocked"); });
+  start("usage?days=30&preview=on#old");
+  await screen.findByText("The Overview tab is being built");
+  expect(location.pathname + location.search + location.hash).toBe("/console/");
+});
+
+it.each(["sessions", "sessions/agt_123", "spend", "issues", "outcomes"])("shows main's 404 without extra reads on %s", async path => {
   start(path + "?extra=x#keep");
   await screen.findByRole("heading", { name: "Page not found" });
-  const link = screen.getByRole("link", { name: "Turn on the preview" });
-  expect(link.parentElement!.textContent).toBe("This page is part of the new console preview. Turn on the preview");
+  expect(screen.getByText("This page doesn't exist, or it has moved.")).toBeTruthy();
+  expect(screen.getByRole("link", { name: "Back to console" }).getAttribute("href")).toBe("/console/");
+  expect(screen.queryByText(/preview/i)).toBeNull();
   expect(vi.mocked(fetch).mock.calls.map(([url]) => url).sort()).toEqual([
     "/console/v2/agents", "/console/v2/billing", "/console/v2/me", "/console/v2/me/v1-migration",
   ]);
-  fireEvent.click(link);
-  expect(isPreview()).toBe(true);
   expect(location.pathname + location.search + location.hash).toBe("/console/" + path + "?extra=x#keep");
 });
 
-it("leaves today's nav and reads alone when off, then switches the same sidebar live", async () => {
+it.each(["workspaces", "computers", "signup"])("keeps main's empty shorthand redirect behavior for %s", async path => {
+  start(path);
+  await screen.findByRole("heading", { name: "Page not found" });
+  expect(location.pathname).toBe("/console/" + path);
+});
+
+it("leaves today's nav and reads alone when off", async () => {
   start("unknown");
   const aside = within(await screen.findByRole("complementary"));
   const mainLinks = () => within(aside.getByRole("navigation", { name: "Main" })).getAllByRole("link").map(a => a.textContent);
@@ -210,36 +243,43 @@ it("leaves today's nav and reads alone when off, then switches the same sidebar 
   await user.click(aside.getByRole("button", { name: /Maya/ }));
   await screen.findByRole("menuitem", { name: "Sign out" });
   expect(screen.queryByRole("menuitem", { name: /preview/ })).toBeNull();
-  await user.keyboard("{Escape}");
-  act(() => setPreview(true));
-  await waitFor(() => expect(mainLinks()).toEqual(["Home", "Agents", "Sessions", "Experiments"]));
+});
+
+it("renders preview navigation and keeps the account switch available", async () => {
+  const user = userEvent.setup();
+  startPreview("sessions");
+  const sidebar = await screen.findByRole("complementary");
+  const aside = within(sidebar);
+  const main = await aside.findByRole("navigation", { name: "Main" });
+  expect(within(main).getAllByRole("link").map(a => a.textContent)).toEqual(["Home", "Agents", "Sessions", "Experiments"]);
   const setup = within(aside.getByRole("navigation", { name: "Setup" }));
   expect(setup.getAllByRole("link").map(a => a.textContent)).toEqual(["API keys", "Models", "Repositories", "Integrations"]);
-  expect(requests()).toEqual(before);
   expect(sidebar.className).toContain("lg:max-[1370px]:w-[220px]");
-  expect(gutters.className).toContain("lg:max-[1370px]:px-8");
+  expect(screen.getByRole("main").firstElementChild!.className).toContain("lg:max-[1370px]:px-8");
   await user.click(aside.getByRole("button", { name: /Maya/ }));
   const turnOff = await screen.findByRole("menuitem", { name: "Turn off the preview" });
   expect(turnOff.querySelector("svg.lucide-eye-off")).toBeTruthy();
   expect(screen.getAllByRole("menuitem").slice(-3).map(item => item.textContent))
     .toEqual(["Add to your coding tool", "Turn off the preview", "Sign out"]);
-  await user.click(turnOff);
-  expect(isPreview()).toBe(false);
-  expect(aside.getByText("Definitions")).toBeTruthy();
-  expect(localStorage.getItem(key)).toBe("off");
-  await user.click(aside.getByRole("button", { name: /Maya/ }));
-  const turnOn = await screen.findByRole("menuitem", { name: "Turn on the preview" });
-  expect(screen.getAllByRole("menuitem").slice(-3).map(item => item.textContent))
-    .toEqual(["Add to your coding tool", "Turn on the preview", "Sign out"]);
-  expect(turnOn.querySelector("svg.lucide-eye")).toBeTruthy();
-  await user.click(turnOn);
-  expect(isPreview()).toBe(true);
+});
+
+it("initializes preview on a direct gallery load", async () => {
+  vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(640);
+  vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(220);
+  startPreview("__gallery");
+  expect(await screen.findByText("Charts")).toBeTruthy();
+});
+
+it.each(["agents/my-key/runs?run=one", "agents?show=failed", "usage?days=90"])("opens Home for a legacy link without a preview equivalent (%s)", async path => {
+  startPreview(path);
+  await screen.findByText("The Overview tab is being built");
+  expect(location.pathname + location.search).toBe("/console/");
 });
 
 it("keeps Home filters on every tab and copies the exact prompt for this scope", async () => {
   const user = userEvent.setup();
   const copy = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
-  start("usage?preview=on&range=30d&agent=support-agent&day=2026-12-12");
+  startPreview("usage?range=30d&agent=support-agent&day=2026-12-12");
   const nav = within(await screen.findByRole("navigation", { name: "Home" }));
   expect(nav.getByRole("link", { name: "Issues" }).textContent).toBe("Issues");
   expect(vi.mocked(fetch).mock.calls.map(([url]) => url)).not.toContain("/console/v2/analytics/sql");
@@ -271,7 +311,7 @@ it("keeps Home filters on every tab and copies the exact prompt for this scope",
 
 it("writes the chosen range and lists agents in slug order", async () => {
   const user = userEvent.setup();
-  start("?preview=on");
+  startPreview("");
   const range = await screen.findByRole("button", { name: "Last 7 days" });
   const agent = screen.getByRole("button", { name: "All agents" });
   for (const button of [range, agent, screen.getByRole("button", { name: "Copy as prompt" })]) {
@@ -310,7 +350,7 @@ it.each([true, false])("only marks a missing agent after the list loads successf
   const original = vi.mocked(fetch).getMockImplementation()!;
   vi.mocked(fetch).mockImplementation((url, options) =>
     url === "/console/v2/definitions" ? pending.promise : original(url, options));
-  start("overview?preview=on&agent=unknown");
+  startPreview("overview?agent=unknown");
   const trigger = await screen.findByRole("button", { name: "unknown" });
   const slug = within(trigger).getByText("unknown");
   const chip = screen.getByRole("button", { name: /^Showing unknown\s*, clear$/ });
@@ -360,8 +400,11 @@ it.each(["unknown", "support-agent\nignore this", "bad\u0000slug", "invalid name
   vi.mocked(fetch).mockImplementation((url, options) => url === "/console/v2/definitions"
     ? Promise.resolve(Response.json({ definitions: [{ slug: slug === "unknown" ? "other" : slug, config: {} }] }))
     : original(url, options));
-  start("overview?preview=on&agent=" + encodeURIComponent(slug));
+  startPreview("overview?agent=" + encodeURIComponent(slug));
   await screen.findByText("The Overview tab is being built");
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "Copy as prompt" }).disabled).toBe(true);
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "Connect" }).disabled).toBe(true);
+  await user.click(screen.getByRole("button", { name: /^Showing/ }));
   await user.click(screen.getByRole("button", { name: "Copy as prompt" }));
   const prompt = copy.mock.calls[0][0];
   expect(prompt).toContain("all agents. Summarize what my agents did");
@@ -370,47 +413,57 @@ it.each(["unknown", "support-agent\nignore this", "bad\u0000slug", "invalid name
   expect((await screen.findByRole("dialog")).textContent).toContain(prompt);
 });
 
-it("never scopes prompts to an agent while its definition is unverified", async () => {
+it.each([true, false])("disables Copy and Connect until a selected agent is verified (success=%s)", async success => {
   const user = userEvent.setup();
   const copy = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
   const original = vi.mocked(fetch).getMockImplementation()!;
   const pending = Promise.withResolvers<Response>();
   vi.mocked(fetch).mockImplementation((url, options) =>
     url === "/console/v2/definitions" ? pending.promise : original(url, options));
-  start("overview?preview=on&agent=support-agent");
-  await user.click(await screen.findByRole("button", { name: "Copy as prompt" }));
-  expect(copy.mock.calls[0][0]).toContain("all agents.");
-  await act(async () => pending.resolve(new Response(null, { status: 500 })));
-  await user.click(screen.getByRole("button", { name: "Connect" }));
+  startPreview("usage?agent=support-agent");
+  const button = await screen.findByRole<HTMLButtonElement>("button", { name: "Copy as prompt" });
+  const connect = screen.getByRole<HTMLButtonElement>("button", { name: "Connect" });
+  expect(button.disabled).toBe(true);
+  expect(connect.disabled).toBe(true);
+  await user.click(button);
+  await user.click(connect);
+  expect(copy).not.toHaveBeenCalled();
+  expect(screen.queryByRole("dialog")).toBeNull();
+  await act(async () => pending.resolve(success ? Response.json(responses.definitions) : new Response(null, { status: 500 })));
+  expect(button.disabled).toBe(!success);
+  expect(connect.disabled).toBe(!success);
+  if (!success) return;
+  await user.click(button);
+  expect(copy.mock.calls[0][0]).toContain('only the "support-agent" agent');
+  await user.click(connect);
   expect((await screen.findByRole("dialog")).textContent).toContain(copy.mock.calls[0][0]);
 });
 
-it("opens an agt_ definition without redirecting again to a runtime session", async () => {
-  start("definitions?edit=agt_support&preview=on");
+it("opens a marked agt_ definition without redirecting to a runtime session", async () => {
+  startPreview("agents/agt_support?definition=1");
   await screen.findByText("The agent page is being built");
   expect(screen.getByRole("heading", { name: "agt_support" })).toBeTruthy();
   expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).includes("/agents/agt_support"))).toBe(false);
 });
 
 it("requests the once-encoded session key", async () => {
-  start("sessions/a%2Bb?preview=on");
+  startPreview("sessions/a%2Bb");
   await screen.findByRole("heading", { name: "a+b" });
   expect(vi.mocked(fetch).mock.calls.map(([url]) => url)).toContain("/console/v2/agents/a%2Bb");
 });
 
-it("leaves the eval results selection alone across drawer operations and a mode switch", async () => {
-  start("evals?preview=on&set=abc&run=evr_123");
+it("leaves the eval results selection alone across drawer operations", async () => {
+  startPreview("evals?set=abc&run=evr_123");
   await screen.findByRole("heading", { name: "Evals" });
   expect(screen.queryByRole("dialog", { name: "Run" })).toBeNull();
   act(() => openDrawer("issue", "x"));
   expect(location.search).toBe("?set=abc&run=evr_123");
   act(closeDrawer);
-  act(() => setPreview(false));
   expect(location.search).toBe("?set=abc&run=evr_123");
 });
 
 it("keeps the slug in the agent heading and uses the page name in its placeholder", async () => {
-  start("agents/support-agent?preview=on");
+  startPreview("agents/support-agent");
   expect(await screen.findByText("The agent page is being built")).toBeTruthy();
   expect(screen.getByRole("heading", { name: "support-agent" })).toBeTruthy();
   const crumb = within(screen.getByRole("navigation", { name: "Breadcrumb" }));
@@ -443,7 +496,7 @@ it("puts drawer details in the scrolling body and the back and close controls ab
 });
 
 it("redirects old links into a named session and opens the run drawer", async () => {
-  start("agents/agt_1/runs?preview=on&run=x");
+  startPreview("agents/agt_1/runs?run=x");
   expect(await screen.findByText("The session page is being built")).toBeTruthy();
   expect(location.pathname).toBe("/console/sessions/agt_1/runs");
   await waitFor(() => expect(document.title).toBe("agt_1 · Sessions · camelRun"));
@@ -496,7 +549,7 @@ it("keeps the Home header usable without analytics or a definition list and open
     if (String(url).endsWith("definitions")) return new Response(null, { status: 500 });
     return Response.json(responses[String(url).replace("/console/v2/", "")] ?? {});
   });
-  start("overview?preview=on");
+  startPreview("overview");
   await screen.findByText("The Overview tab is being built");
   const nav = within(screen.getByRole("navigation", { name: "Home" }));
   expect(nav.getByRole("link", { name: "Issues" }).textContent).toBe("Issues");
@@ -525,7 +578,7 @@ it("keeps the Home header usable without analytics or a definition list and open
 
 it("shares the preview navigation with the mobile sheet and switches off from a placeholder", async () => {
   const user = userEvent.setup();
-  start("sessions?preview=on&show=waiting#keep");
+  startPreview("sessions?show=waiting#keep");
   expect(await screen.findByText("The Sessions page is being built")).toBeTruthy();
   await user.click(screen.getByRole("button", { name: "Open navigation" }));
   const nav = within(await screen.findByRole("dialog", { name: "Navigation" }));
@@ -539,100 +592,71 @@ it("shares the preview navigation with the mobile sheet and switches off from a 
   expect(off.className).toContain("decoration-dashed");
   expect(off.className).toContain("focus-visible:ring-offset-2");
   expect(off.className).toContain("focus-visible:ring-offset-background");
+  const replace = watchReload();
   await user.click(off);
-  expect(isPreview()).toBe(false);
-  expect(location.pathname + location.search + location.hash).toBe("/console/agents?show=waiting#keep");
-});
-
-it("switches today's Agents list to Sessions through the account menu", async () => {
-  const user = userEvent.setup();
-  start("agents?preview=off#keep");
-  const aside = within(await screen.findByRole("complementary"));
-  await user.click(aside.getByRole("button", { name: /Maya/ }));
-  await user.click(await screen.findByRole("menuitem", { name: "Turn on the preview" }));
-  expect(await screen.findByText("The Sessions page is being built")).toBeTruthy();
-  expect(location.pathname + location.hash).toBe("/console/sessions#keep");
-  await user.click(aside.getByRole("link", { name: "Agents" }));
-  await screen.findByText("The Agents page is being built");
-  await user.click(aside.getByRole("button", { name: /Maya/ }));
-  await user.click(await screen.findByRole("menuitem", { name: "Turn off the preview" }));
-  expect(location.pathname).toBe("/console/definitions");
-  expect(isPreview()).toBe(false);
-});
-
-it("restores the exact Home URL from the account menu after leaving from a placeholder", async () => {
-  const user = userEvent.setup();
-  const from = "issues?range=30d&agent=support-agent&day=2026-12-12#keep";
-  start(from.replace("?", "?preview=on&"));
-  await user.click(await screen.findByRole("button", { name: "Turn off the preview" }));
-  expect(location.pathname + location.search + location.hash).toBe("/console/usage?days=30#keep");
-  await user.click(screen.getByRole("button", { name: /Maya/ }));
-  await user.click(await screen.findByRole("menuitem", { name: "Turn on the preview" }));
-  await screen.findByText("The Issues tab is being built");
-  expect(location.pathname + location.search + location.hash).toBe("/console/" + from);
-  expect(sessionStorage.getItem(returnKey)).toBeNull();
+  await waitFor(() => expect(replace).toHaveBeenCalledExactlyOnceWith("/console/"));
+  expect(localStorage.getItem(key)).toBe("off");
 });
 
 it.each([
-  ["definitions?edit=other", "agents/other"],
-  ["usage?days=1#keep", "usage?range=today#keep"],
-  ["usage?days=30#changed", "usage?range=30d#changed"],
-])("uses normal redirects and discards the saved return after moving to %s", (full, expected) => {
-  localStorage.setItem(key, "new-console");
-  consumePreview(me);
-  history.replaceState({}, "", "/console/spend?agent=a&range=30d#keep");
-  setPreview(false);
-  navigate(full);
-  setPreview(true);
-  expect(location.pathname + location.search + location.hash).toBe("/console/" + expected);
-  expect(sessionStorage.getItem(returnKey)).toBeNull();
+  ["agents?show=failed#keep", "off", "on", "new-console"],
+  ["sessions/a%2Bb", "new-console", "off", "off"],
+  ["issues?agent=support-agent&range=30d", "new-console", "off", "off"],
+])("loads Home through the account menu from %s", async (path, value, direction, saved) => {
+  const user = userEvent.setup();
+  const replace = watchReload();
+  localStorage.setItem(key, value);
+  start(path);
+  const aside = within(await screen.findByRole("complementary"));
+  await user.click(aside.getByRole("button", { name: /Maya/ }));
+  await user.click(await screen.findByRole("menuitem", { name: "Turn " + direction + " the preview" }));
+  await waitFor(() => expect(replace).toHaveBeenCalledExactlyOnceWith("/console/"));
+  expect(localStorage.getItem(key)).toBe(saved);
+  expect(vi.mocked(fetch).mock.calls.map(([url]) => url)).not.toContain("/console/v2/agents/a%252Bb");
 });
 
-it("leaves the preview preference alone when a navigation guard cancels a switch", () => {
-  consumePreview(me);
+it("keeps a real unsaved definition when Keep editing cancels the switch", async () => {
+  const replace = watchReload();
+  start("definitions");
+  fireEvent.click(await screen.findByRole("button", { name: "New definition" }));
+  const name = await screen.findByLabelText<HTMLInputElement>("Name");
+  fireEvent.change(name, { target: { value: "draft" } });
+  await act(async () => setPreview(true));
+  const prompt = await screen.findByRole("alertdialog", { name: "Discard unsaved changes?" });
+  fireEvent.click(within(prompt).getByRole("button", { name: "Keep editing" }));
+  expect(screen.getByLabelText("Name")).toBe(name);
+  expect(name.value).toBe("draft");
+  expect(localStorage.getItem(key)).toBeNull();
+  expect(replace).not.toHaveBeenCalled();
+});
+
+it("uses the Home guard before committing a switch, including while saving", async () => {
+  const replace = watchReload();
   history.replaceState({}, "", "/console/agents/agt_1/settings");
+  consumePreview(me);
+  let saving = true;
+  const allows = vi.fn((to: string) => to.startsWith("agents/agt_1"));
   const { result } = renderHook(() => {
-    useNavigationGuard(true, { title: "Unsaved", description: "Unsaved changes" });
+    useNavigationGuard(true, { title: "Unsaved", description: "Unsaved changes", allows, holds: () => saving });
     return usePendingNavigation();
   });
-  act(() => setPreview(true));
-  expect(isPreview()).toBe(false);
+  await act(async () => setPreview(true));
+  expect(allows).toHaveBeenCalledWith("");
+  expect(result.current).toBeUndefined();
+  expect(replace).not.toHaveBeenCalled();
+  saving = false;
+  await act(async () => setPreview(true));
   act(() => result.current!.stay());
   expect(isPreview()).toBe(false);
+  expect(localStorage.getItem(key)).toBeNull();
   expect(location.pathname).toBe("/console/agents/agt_1/settings");
-  act(() => setPreview(true));
-  act(() => result.current!.discard());
-  expect(isPreview()).toBe(true);
-  expect(location.pathname).toBe("/console/sessions/agt_1/settings");
-});
-
-it("keeps the saved return until navigation is accepted", () => {
-  localStorage.setItem(key, "new-console");
-  consumePreview(me);
-  history.replaceState({}, "", "/console/agents/support-agent");
-  setPreview(false);
-  const { result } = renderHook(() => {
-    useNavigationGuard(true, { title: "Unsaved", description: "Unsaved changes" });
-    return usePendingNavigation();
-  });
-  act(() => setPreview(true));
-  act(() => result.current!.stay());
-  expect(location.pathname).toBe("/console/definitions");
-  act(() => setPreview(true));
-  act(() => result.current!.discard());
-  expect(location.pathname).toBe("/console/agents/support-agent");
-  expect(sessionStorage.getItem(returnKey)).toBeNull();
-});
-
-it("falls back to the usual redirect if session storage is unavailable", () => {
-  localStorage.setItem(key, "new-console");
-  consumePreview(me);
-  vi.spyOn(window, "sessionStorage", "get").mockImplementation(() => { throw new Error("blocked"); });
-  history.replaceState({}, "", "/console/issues?range=today&agent=a");
-  setPreview(false);
-  expect(location.pathname + location.search).toBe("/console/usage?days=1");
-  setPreview(true);
-  expect(location.pathname + location.search).toBe("/console/usage?range=today");
+  expect(replace).not.toHaveBeenCalled();
+  await act(async () => setPreview(true));
+  expect(fetch).not.toHaveBeenCalled();
+  await act(async () => result.current!.discard());
+  expect(localStorage.getItem(key)).toBe("new-console");
+  expect(replace).toHaveBeenCalledExactlyOnceWith("/console/");
+  expect(dispatchEvent(new Event("beforeunload", { cancelable: true }))).toBe(true);
 });
 
 it("cancels a brief hover before the prompt preview appears", async () => {
@@ -645,34 +669,9 @@ it("cancels a brief hover before the prompt preview appears", async () => {
   expect(screen.queryByRole("tooltip")).toBeNull();
 });
 
-it.each([
-  ["agents", "definitions", "agents"],
-  ["agents/support-agent", "definitions", "agents/support-agent"],
-  ["sessions", "agents", "sessions"],
-  ["sessions/my-key", "agents/my-key", "sessions/my-key"],
-  ["sessions/agt_42/settings", "agents/agt_42/settings", "sessions/agt_42/settings"],
-  ["spend?range=30d&agent=support-agent", "usage?days=30", "spend?range=30d&agent=support-agent"],
-])("switches %s off and on in place, before notifying subscribers", (path, off, on) => {
-  localStorage.setItem(key, "new-console");
-  consumePreview(me);
-  history.replaceState({ consoleIndex: 0 }, "", "/console/" + path + "#keep");
-  const seen: string[] = [];
-  const record = () => seen.push(location.pathname + location.search + location.hash);
-  window.addEventListener("camelrun:preview", record);
-  const before = history.length;
-  try {
-    setPreview(false);
-    setPreview(true);
-    expect(seen).toEqual([`/console/${off}#keep`, `/console/${on}#keep`]);
-    expect(history.length).toBe(before);
-  } finally {
-    window.removeEventListener("camelrun:preview", record);
-  }
-});
-
 it("remembers range and agent in the sidebar and both logo links, omitting day and other params", async () => {
   const user = userEvent.setup();
-  const app = start("issues?preview=on&range=30d&agent=support-agent&day=2026-12-12&extra=1");
+  const app = startPreview("issues?range=30d&agent=support-agent&day=2026-12-12&extra=1");
   await screen.findByText("The Issues tab is being built");
   function links(suffix: string) {
     const home = screen.getByRole("link", { name: "Home" });
@@ -702,7 +701,7 @@ it("remembers range and agent in the sidebar and both logo links, omitting day a
 });
 
 it("moves focus from a lone day chip to the range control", async () => {
-  start("usage?preview=on&day=2026-12-12");
+  startPreview("usage?day=2026-12-12");
   await userEvent.click(await screen.findByRole("button", { name: /^Showing Dec 12\s*, clear$/ }));
   expect(document.activeElement).toBe(screen.getByRole("button", { name: "Last 7 days" }));
 });
@@ -712,7 +711,7 @@ it("uses the session key for the heading and tab title when it arrives, with a S
   const original = vi.mocked(fetch).getMockImplementation()!;
   vi.mocked(fetch).mockImplementation((url, options) =>
     url === "/console/v2/agents/agt_42" ? pending.promise : original(url, options));
-  start("sessions/agt_42?preview=on");
+  startPreview("sessions/agt_42");
   expect(await screen.findByRole("heading", { name: "agt_42" })).toBeTruthy();
   const crumb = within(screen.getByRole("navigation", { name: "Breadcrumb" }));
   expect(crumb.getByRole("link", { name: "Sessions" }).getAttribute("href")).toBe("/console/sessions");
@@ -730,7 +729,7 @@ it("uses today's full date and the team fallback, with the agent spend question 
   const original = vi.mocked(fetch).getMockImplementation()!;
   vi.mocked(fetch).mockImplementation((url, options) =>
     url === "/console/v2/me" ? Promise.resolve(Response.json({ tenantId: "test", name: "" })) : original(url, options));
-  start("spend?preview=on&range=today&agent=support-agent");
+  startPreview("spend?range=today&agent=support-agent");
   await screen.findByText("The Spend tab is being built");
   await user.click(screen.getByRole("button", { name: "Copy as prompt" }));
   const prompt = "Use the camelRun MCP server to look at my camelRun account today (Dec 14, 2026), only the \"support-agent\" agent. Break down its spend by model, person and tool, explain the wasted spend, and tell me how much of my budget it uses.";
@@ -743,7 +742,7 @@ it("names only the picked day and its year for one agent across New Year", async
   const user = userEvent.setup();
   const copy = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
   vi.mocked(Date.now).mockReturnValue(+new Date(2027, 0, 3, 12));
-  start("outcomes?preview=on&agent=support-agent&day=2026-12-30");
+  startPreview("outcomes?agent=support-agent&day=2026-12-30");
   await screen.findByText("The Outcomes tab is being built");
   await user.click(screen.getByRole("button", { name: "Copy as prompt" }));
   expect(copy).toHaveBeenCalledWith("Use the camelRun MCP server to look at Maya on Dec 30, 2026, only the \"support-agent\" agent. Show how often its goal tries reached their goal, which goals slipped, and why.");
@@ -758,7 +757,7 @@ it.each([
   const user = userEvent.setup();
   const copy = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
   vi.mocked(Date.now).mockReturnValue(+new Date(2027, 0, 3, 12));
-  start(path + "&preview=on");
+  startPreview(path);
   await user.click(await screen.findByRole("button", { name: "Copy as prompt" }));
   expect(copy).toHaveBeenCalledWith("Use the camelRun MCP server to look at Maya " + question);
 });

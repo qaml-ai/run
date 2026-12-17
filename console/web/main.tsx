@@ -164,6 +164,18 @@ function Session() {
   // A suspended account still signs in, so its owner sees why nothing else works.
   if (!me.data && me.error?.code === "tenant_suspended") return <Suspended message={me.error.message} />;
   if (!me.data) return <LazyScreen key="sign-in"><SignIn onSignedIn={() => void me.reload()} /></LazyScreen>;
+  return <SignedIn key={`${nudgeAccount(me.data)}:${me.data.tenantId}`} me={me.data} path={path} />;
+}
+
+function SignedIn({ me, path }: { me: Me; path: string }) {
+  const initialized = useRef(false);
+  const [ready, setReady] = useState(false);
+  useLayoutEffect(() => {
+    if (initialized.current) return;
+    initialized.current = true;
+    consumePreview(me, () => setReady(true));
+  }, [me]);
+  if (!ready) return <Spinner />;
   // The component gallery: a design reference for the team, loaded only when opened.
   if (path === "__gallery") {
     return (
@@ -172,19 +184,7 @@ function Session() {
       </LazyScreen>
     );
   }
-  return <SignedIn key={`${nudgeAccount(me.data)}:${me.data.tenantId}`} me={me.data} />;
-}
-
-function SignedIn({ me }: { me: Me }) {
-  const initialized = useRef(false);
-  const [ready, setReady] = useState(false);
-  useLayoutEffect(() => {
-    if (initialized.current) return;
-    initialized.current = true;
-    consumePreview(me);
-    setReady(true);
-  }, [me]);
-  return ready ? <Console me={me} /> : <Spinner />;
+  return <Console me={me} />;
 }
 
 function Suspended({ message }: { message: string }) {
@@ -240,9 +240,11 @@ function Console({ me }: { me: Me }) {
     dispatchEvent(new PopStateEvent("popstate"));
   }, [search]);
 
-  const redirect = redirectFor(path, search, location.hash, { preview });
+  const target = redirectFor(path, search, location.hash, { preview });
+  // An empty target means Home in preview. Main ignores empty shorthand redirects.
+  const redirect = preview ? target : target || undefined;
   useLayoutEffect(() => {
-    if (redirect) navigate(redirect, { replace: true });
+    if (redirect !== undefined) navigate(redirect, { replace: true });
   }, [redirect]);
 
   const route = routeFor(path, { preview });
@@ -265,7 +267,7 @@ function Console({ me }: { me: Me }) {
   );
   const home = atHome ? homePage(search, { closed, ...onboarding }) : undefined;
   const starting = opened || home === "start";
-  const showingHome = route.page === "home" && !redirect && (!atHome || home === "overview");
+  const showingHome = route.page === "home" && redirect === undefined && (!atHome || home === "overview");
   const account = nudgeAccount(me);
   const homeSearch = useHomeSearch(`${account}:${me.tenantId}`, preview, showingHome ? search : undefined);
   useEffect(() => {
@@ -292,7 +294,7 @@ function Console({ me }: { me: Me }) {
     document.title = title;
   }, [title]);
 
-  if (redirect || (atHome && !home)) return <Spinner />;
+  if (redirect !== undefined || (atHome && !home)) return <Spinner />;
 
   const page = starting ? (
     <GetStartedPage billing={billing.data} onboarding={onboarding} reloadBilling={billing.reload} />

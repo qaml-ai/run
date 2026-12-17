@@ -1,6 +1,6 @@
 import { HEAD_LIMIT, useAgentIndex, type AgentIndexState } from "../../agent-index";
 import { api as fetchApi, ApiError, type RunLimitsConfig } from "../../api";
-import { midnight, ymd } from "../../local-day";
+import { SQL_MAX_LIMIT, SQL_MAX_QUERY_CHARS } from "../../../../../v2/shared/observability";
 import type { ConsoleApi } from "../adapter";
 import type {
   Admission, AdmissionEvent, AdmissionKind, AdmissionQuery, AdmissionSummary, AdmissionSummaryQuery,
@@ -9,6 +9,7 @@ import type {
   Run, RunFilters, RunGroup, Runs, RunsQuery, RunsSummary, Session, SessionDetail, SessionQuery, SessionRun,
   Sessions, SqlResult, SqlTable, Step, Steps, StepsQuery, SummaryEntry, SummaryQuery,
 } from "../types";
+import { admissionDay, admissionDays, literal, runDay, runDays, timeFilter } from "./daily";
 import { API, detail, experimentResults, withQuery } from "./paths";
 import type * as Wire from "./wire";
 
@@ -95,33 +96,42 @@ function entry({ agentKey, agentDeleted, distinctUsers, conversion, toolCalls, .
   } };
 }
 
-// The indexes group in UTC. Use only totals for local days, with the same filters and
-// inclusive wire end as the full read. Skip empty windows and reuse a single day's totals.
-async function localDays<T>(window: Bounds, totals: T, count: (row: T) => number,
-  read: (day: Bounds) => Promise<T>, limit = 50) {
-  const rows: (T & { key: string })[] = [];
-  let since = window.since;
-  while (count(totals) && since < window.until) {
-    const batch = [];
-    while (batch.length < 4 && since < window.until) {
-      const date = new Date(since);
-      const until = Math.min(+midnight(date, 1), window.until);
-      const single = since === window.since && until === window.until;
-      const result = single ? Promise.resolve(totals) : read({ since, until });
-      batch.push(result.then(row => ({ ...row, key: ymd(date) })));
-      since = until;
-    }
-    for (const row of await Promise.all(batch)) if (count(row)) rows.push(row);
+// Fetch all local days before ranking. The index's UTC group count and order don't apply.
+async function localDays<Row, T extends { key: string }>(
+  table: "runs" | "admission_events", statement: string | undefined, map: (row: Row) => T, count: (row: T) => number,
+  total: number, limit = 50, signal?: AbortSignal,
+) {
+  const unavailable = (reason: string) => ({
+    groups: [] as T[], total: 0, cut: true,
+    unavailableTables: [{ table, status: "not_available_yet" as const, reason }],
+  });
+  if (!total) return { groups: [], total: 0, cut: false };
+  if (!statement || statement.length > SQL_MAX_QUERY_CHARS || /[\\\0]/.test(statement)) {
+    return unavailable("Analytics SQL cannot represent these filters or this window.");
   }
-  // Both indexes rank non-empty groups by count, breaking ties by key, before applying the limit.
+  let page: SqlResult<Row>;
+  try {
+    page = await sql<Row>(statement, SQL_MAX_LIMIT, signal);
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 503) return unavailable(error.message);
+    throw error;
+  }
+  const { unavailableTables } = page.coverage;
+  if (unavailableTables?.length) return { groups: [], total: 0, cut: true, unavailableTables };
+  const rows = page.rows.map(map);
+  const sum = rows.reduce((sum, row) => sum + count(row), 0);
+  // These sources can lag each other. A capped scan can also split a timestamp tie.
+  // Don't guess which day to subtract from or present more observations than the whole window.
+  if (sum > total) return { groups: [], total: 0, cut: true };
   rows.sort((a, b) => count(b) - count(a) || a.key.localeCompare(b.key));
-  return { groups: rows.slice(0, limit), total: rows.length, limited: rows.length > limit };
+  const cut = page.cut || page.truncated || page.coverage.truncated || sum !== total || rows.length > limit;
+  return { groups: rows.slice(0, limit), total: rows.length, cut };
 }
 
 async function summarizeRuns(query: SummaryQuery, signal?: AbortSignal): Promise<RunsSummary> {
   const params: Wire.SummaryQuery = { ...runFilters(query), groupBy: runGroups[query.groupBy] };
-  const read = (bounds: Bounds) => request<Wire.Summary>(withQuery(API.runsSummary, { ...params, ...inclusive(bounds) }), signal);
-  const { scope, groups: rows, counts, totals, coverage, ...summary } = await read(query);
+  const { scope, groups: rows, counts, totals, coverage, ...summary } =
+    await request<Wire.Summary>(withQuery(API.runsSummary, params), signal);
   const { distinctUsers, ...rest } = counts;
   const result: RunsSummary = {
     ...summary, coverage: coverage && mapCoverage(coverage),
@@ -132,12 +142,15 @@ async function summarizeRuns(query: SummaryQuery, signal?: AbortSignal): Promise
     totals: entry(totals), groups: query.groupBy === "day" ? [] : rows.map(entry),
   };
   if (query.groupBy === "day") {
-    const days = await localDays(result.scannedWindow, totals, row => row.runs, async day => (await read(day)).totals, query.limit);
-    result.groups = days.groups.map(entry);
+    const days = await localDays("runs", runDays(params, totals), runDay, row => row.runs, totals.runs, query.limit, signal);
+    result.groups = days.groups;
     result.counts.groupsTotal = days.total;
     result.counts.groupsReturned = days.groups.length;
-    result.cut = result.truncated || days.limited;
-    if (result.coverage) result.coverage.truncated = result.cut;
+    result.cut = !!(result.truncated || result.cut || coverage?.truncated || days.cut);
+    if (result.coverage) {
+      result.coverage.truncated = result.cut;
+      if (days.unavailableTables) result.coverage.unavailableTables = days.unavailableTables;
+    }
   }
   return result;
 }
@@ -177,11 +190,6 @@ async function sql<Row>(query: string, limit: number, signal?: AbortSignal): Pro
   const { scope, coverage, ...page } = await request<Wire.Sql<Row>>(API.sql, signal, body);
   return { ...page, scope: { ...scope, tables: scope.tables.map(tableName) }, coverage: mapCoverage(coverage) };
 }
-
-// The SQL guard accepts single-quoted strings with doubled quotes. Keep identifiers static.
-const literal = (value: string) => "'" + value.replaceAll("'", "''") + "'";
-const timeFilter = ({ since, until }: Bounds) =>
-  `ts >= '${new Date(since).toISOString()}' AND ts < '${new Date(until).toISOString()}'`;
 
 // Keep the step column labels in sync with the row keys, even for an empty result.
 const stepNames: Record<string, keyof Step> = {
@@ -241,14 +249,15 @@ async function listAdmissionEvents(q: AdmissionQuery, signal?: AbortSignal): Pro
 async function summarizeAdmission(q: AdmissionSummaryQuery, signal?: AbortSignal): Promise<AdmissionSummary> {
   const groupBy = q.groupBy === "session" ? "agent" : q.groupBy;
   const params: Wire.AdmissionSummaryQuery = { ...admissionFilters(q), groupBy };
-  const read = (bounds: Bounds) => request<Wire.AdmissionSummary>(withQuery(API.admissionSummary, { ...params, ...inclusive(bounds) }), signal);
-  const { scope, window, ...summary } = await read(q);
+  const { scope, window, ...summary } = await request<Wire.AdmissionSummary>(withQuery(API.admissionSummary, params), signal);
   if (q.groupBy === "day") {
-    const days = await localDays(q, summary.totals, row => row.events, async day => (await read(day)).totals, q.limit);
+    const days = await localDays("admission_events", admissionDays(params), admissionDay, row => row.events,
+      summary.totals.events, q.limit, signal);
     summary.groups = days.groups;
-    summary.truncated = days.limited;
-    summary.cut = days.limited;
-    summary.coverage.truncated = days.limited;
+    summary.cut = summary.truncated || summary.cut || summary.coverage.truncated || days.cut;
+    summary.truncated = summary.cut;
+    summary.coverage.truncated = summary.cut;
+    if (days.unavailableTables) summary.coverage.unavailableTables = days.unavailableTables;
   }
   return {
     ...summary, groupBy: q.groupBy, scope: { ...admissionScope(scope), groupBy: q.groupBy },

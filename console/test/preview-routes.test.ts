@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { AGENT_TABS, documentTitle, previewOffPath, redirectFor, routeFor } from "@/lib/nav";
+import { AGENT_TABS, documentTitle, redirectFor, routeFor } from "@/lib/nav";
 
 const on = { preview: true };
 const off = { preview: false };
@@ -59,44 +59,18 @@ it("splits Agents and Sessions and preserves all five session tabs", () => {
 });
 
 it.each([
-  ["agents/my-key/runs", "?run=a", "sessions/my-key/runs?run=a"],
-  ["agents", "?show=needs-you&new=1", "sessions?show=waiting&new=1"],
-  ["agents", "?show=failed", "sessions?show=failed"],
-  ["definitions", "?foo=bar", "agents?foo=bar"],
-  ["definitions", "?edit=support-agent&foo=bar", "agents/support-agent?foo=bar"],
-  ["usage", "?days=1", "usage?range=today"],
-  ["usage", "?days=30", "usage?range=30d"],
-  ["usage", "?days=7&tab=day", "usage?tab=day"],
-  ["usage", "?days=29", "usage"],
-  ["usage", "?days=31", "usage?range=30d"],
-  ["usage", "?days=90&tab=model", "usage?tab=model&range=30d"],
-  ["usage", "?days=invalid", "usage"],
-])("moves old %s%s links into the preview", (path, search, target) => {
-  expect(redirectFor(path, search, "#keep", on)).toBe(target + "#keep");
-});
-
-it.each([
-  ["agents", "", "definitions"],
-  ["agents/support-agent", "?issue=one", "definitions"],
-  ["agents/a%2Bb", "?keep=y&edit=other", "definitions?keep=y"],
-  ["sessions", "?show=waiting", "agents?show=waiting"],
-  ["sessions/agt_1", "?goal=x", "agents/agt_1"],
-  ["sessions/agt_1/files", "?run=one&path=home", "agents/agt_1/files?path=home"],
-  ["overview", "?range=today&agent=a&day=2026-12-14&person=p", "overview"],
-  ["", "?run=1&issue=2&person=3&goal=4&runs=5&keep=6", "?keep=6"],
-  ["usage", "?range=today&agent=a", "usage?days=1"],
-  ["usage", "?range=30d&day=2026-12-14", "usage?days=30"],
-  ["usage", "?range=7d&days=90", "usage?days=7"],
-  ["usage", "?tab=day", "usage?tab=day&days=7"],
-  ["sessions/agt_1/runs", "?run=run_1&issue=x", "agents/agt_1/runs?run=run_1"],
-  ["evals", "?set=a&run=evr_1", "evals?set=a&run=evr_1"],
-  ["experiments", "?agent=a&day=1&goal=b", "experiments?agent=a&day=1&goal=b"],
-  ["spend", "?range=30d&agent=b", "usage?days=30"],
-  ["issues", "?range=today&issue=1", "usage?days=1"],
-  ["outcomes", "?goal=2", "usage?days=7"],
-  ["settings/billing", "?add=credit", "settings/billing?add=credit"],
-])("leaves preview %s%s at its equivalent", (path, search, target) => {
-  expect(previewOffPath(path, search)).toBe(target);
+  ["agents/my-key/runs", "?run=a", ""],
+  ["agents", "?show=needs-you&new=1", ""],
+  ["agents", "?show=failed", ""],
+  ["agents", "?new=1", ""],
+  ["usage", "?tab=day", ""],
+  ["definitions", "?edit=agt_support", "agents"],
+  ["usage", "?days=90", ""],
+  ["usage", "?range=30d&days=90", undefined],
+  ["agents/agt_support", "?definition=1", undefined],
+  ["agents/agt_a%2Bb/runs", "?run=x", "sessions/agt_a%2Bb/runs?run=x#keep"],
+] as const)("only redirects unambiguous legacy %s%s links to an equivalent preview page", (path, search, target) => {
+  expect(redirectFor(path, search, "#keep", on)).toBe(target);
 });
 
 it.each(["sessions", "sessions/a", "sessions/a/runs", "spend", "issues", "outcomes"])("leaves %s not found with preview off", path => {

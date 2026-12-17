@@ -200,35 +200,24 @@ function movedSettingsPage(value: string | null) {
 
 /**
  * Where an old or shorthand URL now lives, or undefined when it is current.
- * `path` is relative to /console/, `search` includes its `?`. The query always travels along
+ * `path` is relative to /console/, `search` includes its `?`. Legacy shorthand redirects keep the query
  * (Stripe's checkout returns to /console/billing?checkout=…).
  */
 export function redirectFor(path: string, search: string, hash = "", { preview = false }: Options = {}): string | undefined {
+  const [section, id, tab] = path.split("/");
   if (preview) {
     const query = new URLSearchParams(search);
-    if (/^agents\/[^/]+\/[^/]+$/.test(path) || (/^agents\/agt_[^/]*$/.test(path) && query.get("definition") !== "1")) {
-      return path.replace(/^agents/, "sessions") + search + hash;
-    }
-    if (path === "agents" && query.has("show")) {
-      if (query.get("show") === "needs-you") query.set("show", "waiting");
-      return withQuery("sessions", query) + hash;
-    }
-    if (path === "definitions") {
-      const slug = query.get("edit");
-      query.delete("edit");
-      // A definition can have exactly the same name as a legacy runtime agent ID.
-      if (slug?.startsWith("agt_")) query.set("definition", "1");
-      return withQuery(slug ? `agents/${encodeURIComponent(slug)}` : "agents", query) + hash;
-    }
-    if (path === "usage" && query.has("days")) {
-      const days = Number(query.get("days"));
-      query.delete("days");
-      if (days === 1 || days >= 30) query.set("range", days === 1 ? "today" : "30d");
-      else query.delete("range");
-      return withQuery(path, query) + hash;
+    if (path === "definitions") return "agents";
+    if (path === "agents") return query.has("show") || query.get("new") === "1" ? "" : undefined;
+    if (path === "usage" && (query.has("days") || query.has("tab")) && !query.has("range")) return "";
+    if (section === "agents" && id && routeFor(path).page === "agent") {
+      // A marked definition is a preview link even when its slug looks like a runtime ID.
+      if (decodeSegment(id).startsWith("agt_") && query.get("definition") !== "1") {
+        return "sessions/" + path.slice("agents/".length) + search + hash;
+      }
+      if (tab) return "";
     }
   }
-  const [section, id] = path.split("/");
   // Needs you became Waiting: old links open the Waiting filter.
   if (path === "agents") {
     const query = new URLSearchParams(search);
@@ -263,30 +252,6 @@ export const DRAWER_PARAMS = ["run", "issue", "person", "goal", "runs"] as const
 
 export function ownsDrawers({ page }: Route) {
   return page === "home" || page === "agents-next" || page === "agent-next" || page === "sessions" || page === "session";
-}
-
-/** Translate a known preview page when leaving it. Shared links can be ambiguous, especially /agents. */
-export function previewOffPath(path: string, search: string) {
-  const route = routeFor(path, { preview: true });
-  if (!ownsDrawers(route)) return path + search;
-  const query = new URLSearchParams(search);
-  if (route.page === "agents-next" || route.page === "agent-next") {
-    path = "definitions";
-    query.delete("edit");
-    query.delete("definition");
-  } else if (route.page === "sessions" || route.page === "session") {
-    path = path.replace(/^sessions/, "agents");
-  } else if (route.page === "home" && route.homeTab !== "overview") {
-    path = "usage";
-    const range = query.get("range");
-    query.set("days", range === "today" ? "1" : range === "30d" ? "30" : "7");
-  }
-  if (route.page === "home") for (const key of ["range", "agent", "day"]) query.delete(key);
-  for (const key of DRAWER_PARAMS) {
-    if (key === "run" && route.page === "session" && route.tab === "runs") continue;
-    query.delete(key);
-  }
-  return withQuery(path, query);
 }
 
 /** The browser tab's title: the page's place, then camelRun ("API keys · camelRun"). */

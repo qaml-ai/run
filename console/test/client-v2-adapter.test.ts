@@ -1,3 +1,4 @@
+import { createRequire } from "node:module";
 import { cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ApiError } from "@/lib/api";
@@ -233,52 +234,160 @@ it("supports non-calendar summary groupings and maps counts, windows and convers
   }
 });
 
+function dailySummary(bounds: { since: number; until: number }, count: number, truncated = false) {
+  const window = { since: bounds.since, until: bounds.until - 1 };
+  return {
+    window, scannedWindow: window, scope: { filters: { agent: "agt_1" } }, groupBy: "day", count,
+    groups: [{ key: "UTC", runs: 99, events: 99 }], coverage: { ...coverage, truncated }, truncated,
+    counts: { matchedRuns: count, distinctUsers: 1 },
+    totals: { key: "all", runs: count, distinctUsers: 1, toolCalls: count * 2, events: count, p90WaitMs: 42 },
+  };
+}
+
+function dailySql(rows: unknown[], truncated = false) {
+  return {
+    rows, scope: { tables: ["runs", "admission_events"] }, cut: false, truncated: false,
+    coverage: { ...coverage, source: "iceberg", truncated },
+  };
+}
+
+// Exercise the actual v2 grammar, then execute the logical query against tenant-local fixtures.
+async function executeDays(statement: string, times: number[]) {
+  const guard = await vi.importActual<{
+    guardAndRewriteSql: (sql: string, options: { tenantId: string }) => unknown;
+  }>("../../v2/worker/src/observability/sql-guard.ts");
+  guard.guardAndRewriteSql(statement, { tenantId: "tenant" });
+  const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite");
+  const db = new DatabaseSync(":memory:");
+  try {
+    db.exec(`CREATE TABLE runs (ts TEXT, agent_id TEXT, run_id TEXT, definition_slug TEXT, status TEXT,
+      actor TEXT, user_id TEXT, cost_usd REAL, tool_call_count INTEGER, input_tokens INTEGER,
+      output_tokens INTEGER, cache_read_tokens INTEGER, cache_write_tokens INTEGER);
+      CREATE TABLE admission_events (ts TEXT, agent_id TEXT, status TEXT, model TEXT, actor TEXT, duration_ms INTEGER);
+      CREATE TABLE outcomes (run_id TEXT, goal_slug TEXT);
+      CREATE TABLE calls (run_id TEXT, call_kind TEXT, tool_name TEXT, ok INTEGER);`);
+    for (const [i, time] of times.entries()) {
+      const ts = new Date(time).toISOString();
+      db.prepare("INSERT INTO runs VALUES (?, 'agt_1', ?, 'support', 'failed', ?, 'u', .1, 2, 1, 2, 3, 4)")
+        .run(ts, String(i), "O'Brien");
+      db.prepare("INSERT INTO admission_events VALUES (?, 'agt_1', 'queue_expired', 'agent', ?, 40)").run(ts, "O'Brien");
+      db.prepare("INSERT INTO calls VALUES (?, 'tool', 'lookup', FALSE)").run(String(i));
+      db.prepare("INSERT INTO outcomes VALUES (?, 'resolved')").run(String(i));
+    }
+    return db.prepare(statement).all();
+  } finally {
+    db.close();
+  }
+}
+
 it.each([
   [2, 8, "2026-03-08"], [10, 1, "2026-11-01"],
-] as const)("builds run and admission buckets from local midnights across DST (%i/%i)", async (month, day, key) => {
+] as const)("executes both SQL series across DST and partial endpoints (%i/%i)", async (month, day, key) => {
   const local = (offset: number, hour = 0) => +new Date(2026, month, day + offset, hour);
   const bounds = { since: local(-1, 21), until: local(1, 7) };
-  const times = [local(-1, 23), local(0), local(0, 21), local(0, 23), local(1), bounds.until];
-  const windows = [[bounds.since, bounds.until], [bounds.since, local(0)], [local(0), local(1)], [local(1), bounds.until]];
+  const times = [bounds.since - 1, bounds.since, local(0), local(0, 21), local(0, 23), local(1), bounds.until];
   const signal = new AbortController().signal;
-  fetcher.mockImplementation(async url => {
-    const query = new URL(url, location.origin).searchParams;
-    const since = Number(query.get("since"));
-    const until = Number(query.get("until"));
-    const count = times.filter(t => t >= since && t <= until).length;
-    const common = {
-      window: { since, until }, scope: { filters: { agent: "agt_1" } }, groupBy: "day",
-      groups: [{ key: "UTC", runs: 99, events: 99 }], coverage, truncated: false,
-    };
-    return Response.json(url.includes("admission-events") ? {
-      ...common, count, totals: { events: count, p90WaitMs: count * 10 },
-    } : {
-      ...common, scannedWindow: { since, until }, counts: { matchedRuns: count, distinctUsers: 1 },
-      totals: { key: "all", runs: count, distinctUsers: 1, toolCalls: 2 * count },
-    });
+  fetcher.mockImplementation(async (url, init) => {
+    if (url.endsWith("/analytics/sql")) {
+      const { sql } = JSON.parse(String(init.body));
+      return Response.json(dailySql(await executeDays(sql, times)));
+    }
+    return Response.json(dailySummary(bounds, 5));
   });
-  const query = { ...bounds, session: "agt_1", groupBy: "day", limit: 1 } as const;
-  const runs = await summarizeRuns(query, signal);
+  const query = { ...bounds, session: "agt_1", actor: "O'Brien", groupBy: "day", limit: 1 } as const;
+  const runs = await summarizeRuns({ ...query, agent: "support", status: ["failed", "completed"],
+    goal: "resolved", goalHit: true, tool: "lookup" }, signal);
   expect(runs).toMatchObject({
     groupBy: "day", scope: { groupBy: "day", filters: { session: "agt_1" } }, window: bounds,
-    totals: { runs: 5, distinctPeople: 1 }, groups: [{ key, runs: 3, toolSteps: 6 }],
+    totals: { runs: 5, distinctPeople: 1 }, groups: [{ key, runs: 3, failed: 3, toolSteps: 6, goalHits: 3, toolErrors: 3 }],
     counts: { groupsTotal: 3, groupsReturned: 1 }, cut: true, truncated: false, coverage: { truncated: true },
   });
-  expect(await summarizeAdmission(query, signal)).toMatchObject({
-    window: bounds, totals: { events: 5, p90WaitMs: 50 }, groups: [{ key, events: 3, p90WaitMs: 30 }],
+  expect(await summarizeAdmission({ ...query, kind: ["session_busy", "queue_expired"], origin: "session" }, signal)).toMatchObject({
+    window: bounds, totals: { events: 5, p90WaitMs: 42 }, groups: [{ key, events: 3, expired: 3, avgWaitMs: 40, p90WaitMs: null }],
     cut: true, truncated: true, coverage: { truncated: true },
   });
-  expect(fetcher.mock.calls.map(([url, init]) => {
-    const query = new URL(url, location.origin).searchParams;
-    expect(query.get("agent")).toBe("agt_1");
+  expect(fetcher).toHaveBeenCalledTimes(4);
+  for (const [url, init] of fetcher.mock.calls) {
     expect(init.signal).toBe(signal);
-    return [Number(query.get("since")), Number(query.get("until")) + 1];
-  })).toEqual([...windows, ...windows]);
-  fetcher.mockClear();
-  const single = await summarizeRuns({ ...query, since: local(0), until: local(1) });
-  expect(single.groups).toMatchObject([{ key, runs: 3 }]);
-  expect(single.cut).toBe(false);
-  expect(fetcher).toHaveBeenCalledTimes(1);
+    if (url.endsWith("/analytics/sql")) {
+      const { sql } = JSON.parse(String(init.body));
+      for (const t of [bounds.since, local(0), local(1), bounds.until]) expect(sql).toContain(new Date(t).toISOString());
+      expect(sql).toContain("actor = 'O''Brien'");
+      expect(sql).toContain("agent_id = 'agt_1'");
+    } else {
+      const params = new URL(url, location.origin).searchParams;
+      expect(Number(params.get("until"))).toBe(bounds.until - 1);
+      expect(Number(params.get("since"))).toBe(bounds.since);
+    }
+  }
+});
+
+it("uses one summary and one SQL request each for 30 local days, with no UTC groups", async () => {
+  const bounds = { since: +new Date(2026, 11, 1), until: +new Date(2026, 11, 31) };
+  const times = [+new Date(2026, 11, 14, 21)];
+  fetcher.mockImplementation(async (url, init) => {
+    if (!url.endsWith("/analytics/sql")) return Response.json(dailySummary(bounds, 1));
+    return Response.json(dailySql(await executeDays(JSON.parse(String(init.body)).sql, times)));
+  });
+  const q = { ...bounds, groupBy: "day" } as const;
+  expect(await summarizeRuns(q)).toMatchObject({ cut: false, groups: [{ key: "2026-12-14", runs: 1 }] });
+  expect(await summarizeAdmission(q)).toMatchObject({ cut: false, groups: [{ key: "2026-12-14", events: 1 }] });
+  expect(fetcher.mock.calls.map(([url]) => url.split("?")[0])).toEqual([
+    "/console/v2/runs/summary", "/console/v2/analytics/sql",
+    "/console/v2/admission-events/summary", "/console/v2/analytics/sql",
+  ]);
+});
+
+it.each(["runs", "admission_events"] as const)("keeps %s totals but reports the series unavailable on SQL 503", async table => {
+  reply(dailySummary(window, 9));
+  reply({ error: { code: "analytics_backend_unavailable", message: "Unavailable" } }, 503);
+  const read = table === "runs" ? summarizeRuns : summarizeAdmission;
+  expect(await read({ ...window, groupBy: "day" })).toMatchObject({
+    totals: table === "runs" ? { runs: 9 } : { events: 9 }, groups: [], cut: true,
+    coverage: { unavailableTables: [{ table, reason: "Unavailable" }] },
+  });
+  expect(fetcher).toHaveBeenCalledTimes(2);
+});
+
+it("never rebuilds a capped scan from its oldest timestamp or returns 20,001 runs against 20,000", async () => {
+  const summary = dailySummary(window, 20_000, true);
+  reply({ ...summary, scannedWindow: { ...summary.window, since: since + 1000 } });
+  reply(dailySql([{ day: "2026-12-10", runs: 19_999 }, { day: "2026-12-08", runs: 2 }]));
+  const result = await summarizeRuns({ ...window, groupBy: "day" });
+  expect(result).toMatchObject({ totals: { runs: 20_000 }, cut: true, coverage: { truncated: true }, groups: [] });
+  expect(result.counts.groupsReturned).toBe(0);
+  expect(fetcher).toHaveBeenCalledTimes(2);
+});
+
+it("withholds excess admission events even if coverage did not flag the mismatch", async () => {
+  reply(dailySummary(window, 3));
+  reply(dailySql([{ day: "2026-12-09", events: 2 }, { day: "2026-12-10", events: 2 }]));
+  expect(await summarizeAdmission({ ...window, groupBy: "day" })).toMatchObject({
+    totals: { events: 3 }, cut: true, coverage: { truncated: true }, groups: [],
+  });
+});
+
+it.each(["summary", "sql", "lag"])("marks both series incomplete on %s coverage gaps", async source => {
+  for (const read of [summarizeRuns, summarizeAdmission]) {
+    const summary = dailySummary(window, source === "lag" ? 2 : 1);
+    reply({ ...summary, coverage: { ...coverage, truncated: source === "summary" } });
+    reply(dailySql([{ day: "2026-12-10", events: 1, runs: 1 }], source === "sql"));
+    expect(await read({ ...window, groupBy: "day" })).toMatchObject({
+      cut: true, coverage: { truncated: true }, groups: [{ key: "2026-12-10" }],
+    });
+  }
+});
+
+it("keeps zero totals empty, rejects unsupported filters without widening and propagates non-503 errors", async () => {
+  reply(dailySummary(window, 0));
+  expect(await summarizeAdmission({ ...window, groupBy: "day" })).toMatchObject({ cut: false, groups: [] });
+  reply(dailySummary(window, 4));
+  expect(await summarizeRuns({ ...window, groupBy: "day", personFirstSeenSince: since }))
+    .toMatchObject({ groups: [], cut: true, coverage: { unavailableTables: [{ table: "runs" }] } });
+  expect(fetcher).toHaveBeenCalledTimes(2);
+  reply(dailySummary(window, 4));
+  reply({ error: { message: "bad SQL" } }, 400);
+  await expect(summarizeRuns({ ...window, groupBy: "day" })).rejects.toMatchObject({ status: 400 });
 });
 
 it("preserves issue counts, coverage, example links and recovery filters", async () => {
