@@ -92,6 +92,42 @@ describe("camelrun v3 streaming", () => {
     assert.deepEqual(result.out.map(line => JSON.parse(line)), [paused, resumed, finalDelta, completed, { type: "run", run }]);
   });
 
+  it("refreshes an initially paused run that resumes and completes during replay", async () => {
+    const paused = { ...run, status: "input_required", text: "", inputs: [{ id: "old", status: "pending", prompt: "Continue?" }] };
+    const resumed = { seq: 2, runId: run.id, type: "run_resumed" };
+    const replies = [
+      paused,
+      { events: [resumed], nextAfter: 2, nextCursor: "2" },
+      { events: [end], nextAfter: 3, nextCursor: null },
+      run,
+      afterEnd,
+    ];
+    const args = ["runs", "get", run.id, "--follow"];
+    const json = await cli([...args, "--json"], [...replies]);
+    assert.equal(json.code, 0, json.err);
+    assert.deepEqual(json.out.map(line => JSON.parse(line)), [resumed, end, { type: "run", run }]);
+    assert.equal(json.requests[3].url.pathname, "/v3/sessions/agt_1/runs/run_1");
+    assert.equal(json.requests[4].url.searchParams.get("after"), "3");
+    const human = await cli(args, [...replies]);
+    assert.equal(human.code, 0, human.err);
+    assert.equal(human.err, "");
+    assert.equal(human.out.join("").trim(), run.text);
+  });
+
+  it("shows the latest pending input when replay spans two pauses", async () => {
+    const paused = { ...run, status: "input_required", text: "" };
+    const result = await cli(["sessions", "get-run", "ticket", run.id, "--follow"], [
+      { ...paused, inputs: [{ id: "old", prompt: "First question" }] },
+      { events: [{ seq: 1, runId: run.id, type: "run_resumed" }], nextAfter: 1, nextCursor: "1" },
+      { events: [{ ...end, type: "input_required" }], nextAfter: 3, nextCursor: null },
+      { ...paused, inputs: [{ id: "new", prompt: "Next question" }] },
+      afterEnd,
+    ]);
+    assert.equal(result.code, 2, result.err);
+    assert.match(result.err, /inputId new.*Next question/);
+    assert.doesNotMatch(result.err, /old|First question/);
+  });
+
   it("previews text and uses a settled reply once without terminal escapes", async () => {
     const result = await cli(["runs", "get", run.id, "--follow"], [
       { ...run, text: "\x1b[2JHello" },

@@ -297,6 +297,15 @@ describe("v3 CLI and HTTP", () => {
     }
   });
 
+  it("explains which webhook changes require confirmation in create and update help", async () => {
+    for (const action of ["create", "update"]) {
+      const help = await cli(["webhooks", action, "--help"]);
+      assert.equal(help.code, 0, help.err);
+      assert.match(help.out, /--webhook-url or --events with --yes/);
+      assert.match(help.out, /--data or --config bypass this confirmation/);
+    }
+  });
+
   it("rejects invalid flags and bodies before dispatch, and scopes help to a command", async () => {
     const start = requests.length;
     for (const args of [

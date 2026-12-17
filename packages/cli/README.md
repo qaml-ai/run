@@ -68,8 +68,8 @@ such as `--tools`, `--files`, `--sandbox` and `--credentials` (stored references
 Use `--data '{"key":"draft"}'` or `--config file.json` for a complete request body.
 Flags override its fields. Repeat `--query name=value` for additional query parameters.
 Use `--yes` for deletes and when setting `--webhook-url` or `--events`.
-The original raw webhook body syntax still works. The CLI omits session tokens
-and generated webhook signing secrets.
+Webhook changes supplied only through `--data` or `--config` bypass this
+confirmation. The CLI omits session tokens and generated webhook signing secrets.
 
 **Handoffs.** On agent create, update or replace and on session creation,
 `--handoff-tools transfer_to_support,escalate` tags existing tools.

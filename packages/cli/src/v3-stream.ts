@@ -46,6 +46,7 @@ export async function streamV3(client: CamelRunV3, session: string, options: {
   }, json);
   let run = options.run as StreamRun | undefined;
   let first = true;
+  let recheckPause = false;
   try {
     for (;;) {
       const page = await client.request<EventPage>("list_events", {
@@ -64,6 +65,9 @@ export async function streamV3(client: CamelRunV3, session: string, options: {
       for (const event of page.events) {
         if (event.seq <= cursor || (runId && event.runId !== runId)) continue;
         cursor = event.seq;
+        // A different client can answer during replay. Keep this across pages
+        // even if the resume event has already fallen out of the event window.
+        if (run?.status === "input_required") recheckPause = true;
         if (display) display.show(event);
         else if (json) io.out(JSON.stringify(event));
         else io.out(eventLine(event));
@@ -71,10 +75,10 @@ export async function streamV3(client: CamelRunV3, session: string, options: {
       }
       after = page.nextAfter;
       if (page.nextCursor != null) continue;
-      // Only finish after a page read *after* settlement. An input_required event
-      // can belong to an earlier pause of a run that has since resumed and finished.
-      if (run && TERMINAL.has(run.status)) break;
-      if (runId && (sawEnd || page.events.length === 0)) {
+      // Drain after each settled snapshot. A pause is final only if no new
+      // events for this run were replayed since the last status read.
+      if (run && TERMINAL.has(run.status) && !recheckPause) break;
+      if (runId && (recheckPause || sawEnd || page.events.length === 0)) {
         // We now have a run ID even when the original lookup used by=idempotency-key.
         const { sessionToken: _, ...current } = await client.request<StreamRun & { sessionToken?: string }>("get_session_run", {
           params: { session, runId },
@@ -82,6 +86,7 @@ export async function streamV3(client: CamelRunV3, session: string, options: {
         });
         if (current.id !== runId || !current.status) throw new Error("Invalid run returned by camelRun");
         run = current;
+        recheckPause = false;
         if (TERMINAL.has(run.status)) continue;
       }
       await sleep(page.events.length ? 250 : 1000);

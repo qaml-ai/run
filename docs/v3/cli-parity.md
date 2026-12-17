@@ -1,6 +1,6 @@
 # Hosted v3 MCP and the CLI
 
-All 65 hosted tools at `58788cd4d` have a distinct CLI command. Before this change,
+All 65 hosted tools at `c619818e3` have a distinct CLI command. Before this change,
 20 used raw queries for filters or pagination,
 21 used JSON bodies for inputs, and 24 needed only path arguments or confirmation.
 The CLI now offers command-specific help, named flags, readable terminal output
@@ -108,7 +108,9 @@ The [Worker manifest](../../v2/worker/src/v3-routes.ts) drives both REST registr
 and [hosted v3 tools](../../v2/worker/src/v3-mcp.ts). The [MCP integration test](../../v2/tests/v3-mcp.test.ts)
 checks live `tools/list` in workerd against that registry and checks the input
 schemas against the [CLI field table](../../packages/cli/src/v3-fields.ts).
-Path parameters are positional. Webhook confirmation uses `--yes`. The [CLI guard](../../packages/cli/test/v3-parity.test.ts)
+Path parameters are positional. Named webhook destination and event flags require
+`--yes`. Raw webhook bodies supplied through `--data` or `--config` bypass that
+confirmation. The [CLI guard](../../packages/cli/test/v3-parity.test.ts)
 compares the SDK routes and CLI commands with that manifest and checks each help page
 and audit row. It parses sample values for each declared flag and checks the
 resulting query, typed request body or idempotency header.

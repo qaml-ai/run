@@ -54,7 +54,10 @@ export function optionHelp(op: V3Operation) {
   if (op === "list_events") lines.push("-f, --follow polls for new events. With --run-id it stops when the run ends.");
   if (op === "get_run" || op === "get_session_run") lines.push("-f, --follow replays events and follows the run to completion or input.");
   if (op === "get_session_run") lines.push("Use --by idempotency-key to look up a run by its retry key.");
-  if (op === "create_webhook" || op === "update_webhook") lines.push("Confirm --webhook-url or --events with --yes. --url selects the API server.");
+  if (op === "create_webhook" || op === "update_webhook") lines.push(
+    "Confirm --webhook-url or --events with --yes. --url selects the API server.",
+    "Raw webhook bodies supplied through --data or --config bypass this confirmation.",
+  );
   if (op === "replace_agent") lines.push("Replacing defaults clears omitted settings. Use agents update for a partial change.");
   return lines;
 }
