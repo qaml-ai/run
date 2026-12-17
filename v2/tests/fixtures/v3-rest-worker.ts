@@ -22,6 +22,11 @@ export class AgentDO extends BaseAgent {
     return result;
   }
 
+  async failGrade() {
+    this.ctx.storage.sql.exec("UPDATE runs SET outcome_json=? WHERE status='input_required'",
+      JSON.stringify({ id: "fixture", maxIterations: 1, evaluations: [{ iteration: 1, error: "fixture grader failed" }] }));
+  }
+
   async evict() { this.ctx.abort("fixture restart"); }
 }
 
@@ -86,9 +91,9 @@ export class TenantDO extends BaseTenant {
       const { id } = sql.exec<{ id: string }>("SELECT id FROM agents_index WHERE agent_key='desk'").one();
       const at = Date.now();
       const report = { runId: "run_transfer", status: "failed" as const, errorCode: "model_error", seq: 2, at,
-        endedAt: at, finalTool: { tool: "transfer", callId: "call_1", at } };
+        endedAt: at, terminalHandoff: { tool: "transfer", callId: "call_1", at } };
       await this.reportRunStates(id, [report, report]);
-      await this.reportRunStates(id, [{ ...report, seq: 1, status: "running", finalTool: undefined }]);
+      await this.reportRunStates(id, [{ ...report, seq: 1, status: "running", terminalHandoff: undefined }]);
     }
     if (action === "seed") {
       for (const code of ["browser_session_limit", "voice_session_limit", "workspace_session_dir_unsupported",
@@ -126,6 +131,11 @@ export default {
         return (env.AGENT_DO.getByName(id) as unknown as AgentDO).raceLegacyInit(tenantId, id, late);
       };
       return Response.json({ during: await race(false), late: await race(true) });
+    }
+    if (action.startsWith("grader-error:")) {
+      const agent = env.AGENT_DO.getByName(action.split(":")[1]!) as unknown as AgentDO;
+      await agent.failGrade();
+      return Response.json({});
     }
     const result = await tenant.control(action);
     if (action !== "restart" || !result.claim) return Response.json(result);

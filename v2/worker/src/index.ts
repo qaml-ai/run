@@ -1441,6 +1441,7 @@ export async function upsertKeyedAgent(
         repoId: prep.repoId,
         lineage: prep.lineage,
         branch: prep.branch,
+        ...(opts.v3 && { handoffTools: input.handoffTools ?? defCfg?.handoffTools }),
         ...buildAgentInitConfigFields({
           input,
           defCfg,

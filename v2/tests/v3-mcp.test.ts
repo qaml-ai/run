@@ -38,7 +38,7 @@ test("hosted MCP separates the v3 agent and session catalog from v2", async (t) 
     const fields = tool.inputSchema.properties;
     if (name === "list_sessions") assert.ok("state" in fields && !("status" in fields));
     if (name === "list_runs" || name === "summarize_runs") {
-      for (const field of ["agent", "agentId", "agentSlug", "status", "handedOff"]) assert.ok(field in fields, name + "." + field);
+      for (const field of ["agent", "agentId", "agentSlug", "status", "personId", "handedOff"]) assert.ok(field in fields, name + "." + field);
     }
   }
 

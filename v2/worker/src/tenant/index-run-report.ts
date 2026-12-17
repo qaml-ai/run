@@ -26,7 +26,7 @@ export function indexRunReport(sql: SqlStorage, agentId: string, r: RunReport, c
     COALESCE(?14, 0), COALESCE(?15, 0), COALESCE(?16, 0), COALESCE(?17, 0), COALESCE(?18, 0),
     COALESCE(?19, 0), COALESCE(?20, 0), ?21, ?22, COALESCE(?23, 0), COALESCE(?24, 0), COALESCE(?28, '[]'), COALESCE(?25, 0), ?26, ?27,
     ?31, ?32, ?33,
-    ${r.finalTool ? `CASE WHEN json_extract(?34,'$.tool') IN
+    ${r.terminalHandoff ? `CASE WHEN json_extract(?34,'$.tool') IN
       (SELECT value FROM json_each((SELECT v3_handoff_tools FROM agents_index WHERE id=?2))) THEN ?34 END` : "?34"}${identity ? ", ?35, ?36" : ""}
   ) ON CONFLICT(run_id) DO UPDATE SET
     agent_key = COALESCE(NULLIF(excluded.agent_key, ''), agent_key), status = excluded.status,
@@ -57,7 +57,7 @@ export function indexRunReport(sql: SqlStorage, agentId: string, r: RunReport, c
     r.toolCallCount ?? null, r.toolErrorCount ?? null, r.filesChangedCount ?? null, r.seq, now,
     r.failedTools ? JSON.stringify(r.failedTools) : null, cause?.layer ?? "", cause?.category ?? "",
     r.experimentId ?? null, r.experimentArm ?? null, r.title ?? null,
-    r.finalTool ? JSON.stringify(r.finalTool) : null,
+    r.terminalHandoff ? JSON.stringify(r.terminalHandoff) : null,
     ...(identity ? [actor ?? "", userId ?? ""] : [])).rowsWritten > 0;
 }
 

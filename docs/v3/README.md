@@ -166,12 +166,15 @@ sessions. `failures24h.runs` and `failures24h.sessions` cover the whole account.
 
 Set `handoffTools` on an agent to a list of distinct tool names, for example
 `["transfer_to_support"]`. New sessions snapshot the list. Use `[]` to clear it.
-Tagging a tool does not grant access to it or interrupt the run.
+Tagging a tool does not grant access to it. An acknowledged tagged tool asks Pi
+to end the run without another model request. In a parallel round every call
+must request termination. Nested calls cannot stop their enclosing program.
 
-When the final tool result is a successful acknowledgment from a tagged tool, a
-completed or failed run appears as `status: "completed"` with `handedOff: true`
+When Pi ends the run on that tool round and settlement succeeds, the run
+appears as `status: "completed"` with `handedOff: true`
 and `handoff: { tool, callId, at }`. The timestamp is the run end in Unix milliseconds.
-Attempts, tool errors, timeouts and cancelled runs do not count. Grading stays in
+Attempts, tool errors, timeouts and cancelled runs do not count. A subsequent
+spend-limit or grader failure remains a failure. Grading stays in
 `outcome`. Session `handedOff` follows the latest indexed run. Filter indexed runs
 and summaries with `handedOff=true` or `handedOff=false` (a boolean in MCP).
 

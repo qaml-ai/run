@@ -246,6 +246,7 @@ export async function initAgent(
       incoming.definition !== undefined
         ? incoming.definition
         : (existing?.definition ?? null),
+    handoffTools: incoming.handoffTools ?? existing?.handoffTools,
     tools: incoming.tools ?? existing?.tools ?? [],
     mcpServers: incoming.mcpServers ?? existing?.mcpServers ?? [],
     toolIdentity: incoming.toolIdentity !== undefined

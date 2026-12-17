@@ -581,6 +581,7 @@ export interface AgentConfig {
   instructions: string;
   language?: string | null;
   definition?: string | null;
+  handoffTools?: string[];
   tools: CustomToolSpec[];
   mcpServers: McpServerSpec[];
   toolIdentity?: ToolIdentity;

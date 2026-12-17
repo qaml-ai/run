@@ -8,7 +8,7 @@ function setup(send: (id: string, reports: RunReport[]) => Promise<void>) {
   const sql = nodeSqlStorage();
   sql.exec(`CREATE TABLE config (id INTEGER PRIMARY KEY, config_json TEXT);
     CREATE TABLE runs (id TEXT PRIMARY KEY, batched_into TEXT, error_json TEXT, started_at INTEGER,
-      ended_at INTEGER, config_hash TEXT, billing_model TEXT, usage_json TEXT, tool_calls_json TEXT, files_changed_json TEXT)`);
+      ended_at INTEGER, handoff_json TEXT, config_hash TEXT, billing_model TEXT, usage_json TEXT, tool_calls_json TEXT, files_changed_json TEXT)`);
   sql.exec(RUN_REPORT_SCHEMA);
   const points: Array<{ blobs: string[]; doubles: number[] }> = [];
   const env = {
@@ -29,13 +29,16 @@ test("terminal receipts require success and deduplicate retries within each run"
   t.after(() => f.sql.db.close());
   const call = { name: "transfer", id: "same-call", ok: true };
   for (const [id, calls] of Object.entries({
-    attempt: [], timeout: [{ ...call, ok: false }], first: [call], second: [call],
+    attempt: [], unrelated: [call], timeout: [{ ...call, ok: false }], first: [call], second: [call],
   })) {
     f.add(id);
     f.sql.exec("UPDATE runs SET tool_calls_json=?, ended_at=42 WHERE id=?", JSON.stringify(calls), id);
+    if (id === "first" || id === "second") {
+      f.sql.exec("UPDATE runs SET handoff_json=? WHERE id=?", JSON.stringify({ tool: call.name, callId: call.id, at: 42 }), id);
+    }
     assert.ok(f.write(id, 1, "run_failed"));
     assert.equal(f.write(id, 1, "run_failed"), false);
-    assert.deepEqual(peekRunReport(f.sql, id)?.finalTool,
+    assert.deepEqual(peekRunReport(f.sql, id)?.terminalHandoff,
       id === "first" || id === "second" ? { tool: "transfer", callId: call.id, at: 42 } : undefined);
   }
 });

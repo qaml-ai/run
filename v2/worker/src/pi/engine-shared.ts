@@ -193,6 +193,7 @@ export interface ActiveRunTracker {
   filesChanged: Set<string>;
   commitPending?: boolean;
   skippedFiles?: Array<{ path: string; size: number; limit?: number }>;
+  terminalCalls?: string[];
   toolCalls: ToolCallSummary[];
   openToolCalls: Set<string>;
   seenToolEnds: Set<string>;

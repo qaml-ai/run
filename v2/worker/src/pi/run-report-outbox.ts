@@ -1,4 +1,3 @@
-import { finalTool } from "../v3/handoff.ts";
 import { recordCamelRunAnalytics } from "../analytics.ts";
 import { DEFAULT_OUTBOX_CLAIM_MS, outboxBackoffMs } from "../lib/sql-outbox.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
@@ -53,7 +52,7 @@ export interface RunReport {
   experimentArm?: "control" | "candidate";
   outcomeId?: string;
   outcomeResult?: string;
-  finalTool?: { tool: string; callId: string; at: number };
+  terminalHandoff?: { tool: string; callId: string; at: number };
   succeededTools?: string[];
 }
 
@@ -86,9 +85,9 @@ export function isRunReport(value: unknown): value is RunReport {
       (typeof r.experimentId === "string" && (r.experimentArm === "control" || r.experimentArm === "candidate"))) &&
     (r.outcomeId === undefined || bounded(r.outcomeId, 128)) &&
     (r.outcomeResult === undefined || bounded(r.outcomeResult, 32)) &&
-    (r.finalTool === undefined || (!!r.finalTool && (r.status === "completed" || r.status === "failed") &&
-      typeof r.finalTool.tool === "string" && r.finalTool.at === r.endedAt &&
-      typeof r.finalTool.callId === "string" && !!r.finalTool.callId && Number.isSafeInteger(r.finalTool.at))) &&
+    (r.terminalHandoff === undefined || (!!r.terminalHandoff && (r.status === "completed" || r.status === "failed") &&
+      typeof r.terminalHandoff.tool === "string" && r.terminalHandoff.at === r.endedAt &&
+      typeof r.terminalHandoff.callId === "string" && !!r.terminalHandoff.callId && Number.isSafeInteger(r.terminalHandoff.at))) &&
     (r.succeededTools === undefined || (Array.isArray(r.succeededTools) && r.succeededTools.length <= 64 &&
       r.succeededTools.every(name => bounded(name, 128)))) &&
     (r.errorCode === undefined || typeof r.errorCode === "string") &&
@@ -105,19 +104,17 @@ export function enqueueRunReport(
     ? detail.code.slice(0, 64) : null;
   const provider = status === "failed" && code === "model_error" && typeof detail?.providerError === "string"
     ? detail.providerError.slice(0, 64) : null;
-  let receipt: RunReport["finalTool"];
   let failedToolsJson: string | null = null;
   if (status === "completed" || status === "failed" || status === "cancelled") {
     const failed = new Set<string>();
-    const runRow = sql.exec<{ tool_calls_json: string; ended_at: number | null }>(
-      "SELECT tool_calls_json, ended_at FROM runs WHERE id = ? AND batched_into IS NULL",
+    const runRow = sql.exec<{ tool_calls_json: string }>(
+      "SELECT tool_calls_json FROM runs WHERE id = ? AND batched_into IS NULL",
       runId,
     ).toArray()[0];
     if (runRow?.tool_calls_json) {
       try {
         const calls = JSON.parse(runRow.tool_calls_json) as Array<{ name?: unknown; ok?: unknown }>;
         if (Array.isArray(calls)) {
-          receipt = finalTool(status, runRow.ended_at, calls);
           for (const call of calls) {
             if (call && (call.ok === false || call.ok === 0) && typeof call.name === "string" && call.name) {
               failed.add(call.name.slice(0, 128));
@@ -154,7 +151,7 @@ export function enqueueRunReport(
        ?6, ?4, ?7,
        json_patch('{}', json_object(
          'title', runs.title,
-         'finalTool', json(?9),
+         'terminalHandoff', json(handoff_json),
          'actor', CASE WHEN actor IS NOT NULL AND trim(actor) != '' THEN substr(trim(actor), 1, 200) END,
          'experimentId', experiment_id, 'experimentArm', experiment_arm,
          'outcomeId', CASE WHEN outcome_json IS NOT NULL AND json_valid(outcome_json) AND json_type(outcome_json, '$.id') = 'text'
@@ -185,12 +182,12 @@ export function enqueueRunReport(
          'filesChangedCount', json_array_length(files_changed_json)
        ))
      -- SQLite keeps the first column of each name. Older runs schemas get NULL defaults.
-     FROM (SELECT *, NULL AS title, NULL AS actor, NULL AS outcome_json, NULL AS experiment_id, NULL AS experiment_arm FROM runs) runs
+     FROM (SELECT *, NULL AS title, NULL AS handoff_json, NULL AS actor, NULL AS outcome_json, NULL AS experiment_id, NULL AS experiment_arm FROM runs) runs
      LEFT JOIN config ON config.id = 1 WHERE runs.id = ?1 AND batched_into IS NULL
      ON CONFLICT(run_id) DO UPDATE SET seq = excluded.seq, status = excluded.status, at = excluded.at,
        error_code = excluded.error_code, provider_error = excluded.provider_error, created_at = excluded.created_at,
        meta_json = excluded.meta_json, next_attempt_at = excluded.next_attempt_at, attempts = 0 WHERE excluded.seq > run_reports.seq`,
-    runId, seq, status, at, code, provider, at + DEFAULT_OUTBOX_CLAIM_MS, failedToolsJson, receipt ? JSON.stringify(receipt) : null,
+    runId, seq, status, at, code, provider, at + DEFAULT_OUTBOX_CLAIM_MS, failedToolsJson,
   ).rowsWritten > 0;
 }
 

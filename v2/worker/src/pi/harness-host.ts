@@ -96,6 +96,7 @@ export type PiOperationResult =
       readonly text?: string;
       /** The answer stopped at the model's output token limit with no text and no tool call (`length-guard.ts`). */
       readonly emptyAtOutputLimit?: true;
+      readonly terminalCalls?: string[];
     }
   | {
       readonly operationId: string;
@@ -549,6 +550,10 @@ export class PiHarnessHost {
       operationId,
       status: "done",
       text: prior ?? extractAssistantText(answer),
+      // A settled tool-use answer is Pi's terminate round. Earlier rounds are not the answer.
+      ...(answer.stopReason === "toolUse" && {
+        terminalCalls: answer.content.flatMap(part => part.type === "toolCall" ? [part.id] : []),
+      }),
       ...(isEmptyAtOutputLimit(answer) ? { emptyAtOutputLimit: true as const } : {}),
     };
   }

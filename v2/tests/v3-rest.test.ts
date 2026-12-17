@@ -51,7 +51,14 @@ test("only a successful terminal handoff masks failure in v3", () => {
     assert.equal(view.handedOff, false);
     assert.equal(view.status, "failed");
   }
-  const view = project({ ...raw, toolCalls: [call] }, owner);
+  for (const code of ["spend_limit_exceeded", "outcome_grader_failed", "model_error"]) {
+    const failed = project({ ...raw, error: { code }, toolCalls: [call] }, owner);
+    assert.equal(failed.status, "failed");
+    assert.equal(failed.handedOff, false);
+    assert.deepEqual(failed.error, { code });
+  }
+  const receipts = new Map([["r", { tool: call.name, callId: call.id, at: 42 }]]);
+  const view = project({ ...raw, toolCalls: [call] }, { ...owner, receipts });
   assert.equal(view.status, "completed");
   assert.equal(view.error, null);
   assert.deepEqual(view.handoff, { tool: "transfer", callId: "c", at: 42 });
@@ -172,7 +179,24 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
     assert.ok(!("handoff" in original));
   });
 
-  await t.test("handoff requires an acknowledged last tool and follows the session snapshot", async () => {
+  await t.test("a tagged success cannot hide a subsequent grader failure", async () => {
+    const { api, control } = await tenant();
+    const s = await api("/v3/sessions", "POST", { key: "graded", builtins: ["human"], handoffTools: ["ask_human"] });
+    const path = "/v3/sessions/graded";
+    const paused = await api(path + "/runs", "POST", { prompt: 'Choose [CALL:ask_human {"question":"OK?"}]', wait: true });
+    await control("grader-error:" + s.id);
+    const run = await api(path + "/inputs/" + paused.inputs[0].id, "POST", { answer: "yes", wait: true });
+    assert.equal(run.toolCalls.at(-1).ok, true);
+    assert.equal(run.status, "failed");
+    assert.equal(run.error.code, "outcome_grader_failed");
+    assert.equal(run.handedOff, false);
+    const page = await until(() => api("/v3/runs?status=failed"), p => p.runs.length === 1, "graded failure");
+    assert.equal(page.runs[0].handedOff, false);
+    assert.equal((await api("/v3/runs?handedOff=true")).runs.length, 0);
+    assert.equal((await api(path)).handedOff, false);
+  });
+
+  await t.test("handoff requires an acknowledged terminating tool and follows the session snapshot", async () => {
     const { api, rejects } = await tenant();
     for (const handoffTools of ["ask_human", [null], [" "], ["a", "a"]]) {
       await rejects(400, "invalid_request", "/v3/agents", "POST", { slug: "desk", handoffTools });
@@ -184,15 +208,27 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
     const s = await api("/v3/sessions", "POST", { key: "ticket", agent: "desk" });
     await api("/v3/agents/desk", "PATCH", { handoffTools: [] });
     const path = "/v3/sessions/ticket";
-    const waiting = await api(path + "/messages", "POST", { prompt: 'Choose [CALL:ask_human {"question":"OK?"}]', wait: true });
+    const prompt = 'Choose [CALL:ask_human {"question":"OK?"}]';
+    const actor = "customer-2073";
+    const waiting = await api(path + "/messages", "POST", { prompt, actor, wait: true });
     assert.equal(waiting.handedOff, false);
-    const run = await api(path + "/inputs/" + waiting.inputs[0].id, "POST", { answer: "yes", wait: true });
+    const run = await api(path + "/inputs/" + waiting.inputs[0].id, "POST", { actor, answer: "yes", wait: true });
     assert.equal(run.handedOff, true);
     assert.deepEqual(run.handoff, { tool: "ask_human", callId: run.toolCalls.at(-1).id, at: run.endedAt });
-    assert.deepEqual((await api("/v3/runs/" + run.id)).handoff, run.handoff);
+    const detail = await api("/v3/runs/" + run.id);
+    assert.deepEqual(detail.handoff, run.handoff);
+    assert.equal(detail.title, prompt);
     assert.ok(!("handedOff" in await api("/v2/agents/ticket/runs/" + run.id)));
     const list = "/v3/runs?handedOff=true";
     const page = await until(() => api(list), p => p.runs.length === 1, "handoff indexed");
+    assert.equal(page.scope.filters.handedOff, true);
+    assert.equal(page.runs[0].title, prompt);
+    assert.equal(page.runs[0].actor, actor);
+    assert.equal(page.runs[0].personId, actor);
+    const grouped = await api("/v3/runs/summary?handedOff=true&groupBy=personId");
+    assert.equal(grouped.scope.filters.handedOff, true);
+    assert.equal(grouped.scope.groupBy, "personId");
+    assert.equal(grouped.counts.matchedRuns, 1);
     assert.deepEqual(page.runs[0].handoff, run.handoff);
     assert.equal(page.runs[0].handedOff, true);
     assert.equal((await api(path)).handedOff, true);

@@ -25,7 +25,7 @@ import { observabilityQuery, observabilityView } from "./observability.ts";
 import { personFilters, readMetadata } from "./reads.ts";
 import { AGENT_PREFIX, isAgentId, isInlineSession, STATUS, storedErrorCode, UNASSIGNED, V3_SEGMENT } from "./model.ts";
 import { liveSessionStatus } from "./status-rpc.ts";
-import { project, projectResponse } from "./wire.ts";
+import { project, projectLocal, projectResponse } from "./wire.ts";
 
 type Ctx = Context<{ Bindings: Env }>;
 type Tenant = ReturnType<typeof getTenantStub>;
@@ -165,7 +165,7 @@ async function getSession(c: Ctx, auth: AuthContext, tenant: Tenant) {
   const { definition: _slug, ...view } = await readAgentView(c.env, stub, {
     defaultModel: profile?.effectiveDefaultModel ?? profile?.defaultModel,
   });
-  return c.json(readMetadata("get_session", c.req, { ...session, ...project(view, session), state }));
+  return c.json(readMetadata("get_session", c.req, { ...session, ...await projectLocal(c.env, view, session), state }));
 }
 
 async function createSession(c: Ctx, auth: AuthContext, tenant: Tenant, core: Core) {
@@ -214,7 +214,7 @@ async function createSession(c: Ctx, auth: AuthContext, tenant: Tenant, core: Co
   if (!row) throw apiError("agent_not_found", "Agent not found");
   const { requestHash: _, ...session } = row;
   const state = await liveSessionStatus(getAgentStub(c.env, row.id));
-  return c.json({ ...session, ...project(created.body, session), state }, created.status);
+  return c.json({ ...session, ...await projectLocal(c.env, created.body, session), state }, created.status);
 }
 
 // A deferred TenantDO could silently ignore a new snapshot field or filter.
@@ -327,7 +327,7 @@ async function perform(c: Ctx, op: V3Operation, core: Core): Promise<Response> {
       : await parseRequestCredentials(c.env, c.req.raw);
     if (creds.kind === "admin" || creds.kind === "repo") throw apiError("forbidden", "A session or tenant bearer is required");
     const run = await startAgentRun(c.env, c.executionCtx, creds, session!, input);
-    return c.json(project(publicRunRecord(run), owner), run.status === "queued" && run.queuedAt !== undefined ? 202 : 200);
+    return c.json(await projectLocal(c.env, publicRunRecord(run), owner), run.status === "queued" && run.queuedAt !== undefined ? 202 : 200);
   }
 
   // Reuse the v2 handlers with a fixed route template and the original bearer. Never forward
@@ -394,7 +394,7 @@ async function perform(c: Ctx, op: V3Operation, core: Core): Promise<Response> {
       }
     } : undefined;
   return projectResponse(response, calls ? Number(q.get("responseOffset")) : undefined, auth.kind === "oauth", owner,
-    method === "GET" ? read : undefined, titles);
+    method === "GET" ? read : undefined, titles, c.env);
 }
 
 export async function handleV3(c: Ctx, op: V3Operation, core: Core) {
