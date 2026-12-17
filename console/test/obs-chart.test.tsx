@@ -145,7 +145,8 @@ it("pairs Worth a look with failed runs and their own usual range on hover and f
   expect(screen.getByText("claude-sonnet-4-5", { selector: "code" })).toBeTruthy();
   fireEvent.mouseEnter(refunds);
   await waitFor(() => expect(band()).toBeTruthy());
-  expect(band()?.getAttribute("fill")).toBe("var(--muted)");
+  expect(band()?.getAttribute("fill")).toBe("var(--foreground)");
+  expect(band()?.getAttribute("fill-opacity")).toBe("0.065");
   expect(band()?.getAttribute("stroke")).toBe("none");
   expect(band()?.getAttribute("y1")).toBe("16");
   expect(band()?.getAttribute("y2")).toBe("24");

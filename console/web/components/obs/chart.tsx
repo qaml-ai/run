@@ -147,7 +147,7 @@ export function ChartTooltipLine<Row>({ active, payload, format }: {
 
 export function UsualBand({ range }: { range: UsualRange | undefined }) {
   if (!range) return null;
-  return <ReferenceArea y1={range.low} y2={range.high} fill="var(--muted)" fillOpacity={0.6} stroke="none" ifOverflow="hidden" />;
+  return <ReferenceArea y1={range.low} y2={range.high} fill="var(--foreground)" fillOpacity={0.065} stroke="none" ifOverflow="hidden" />;
 }
 
 /** Sub-day category axis keyed by bucket start, in epoch milliseconds. Divide days at the leading edge. */
