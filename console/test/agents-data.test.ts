@@ -6,7 +6,7 @@ import {
 import { api } from "@/lib/client/api";
 import { ApiError } from "@/lib/client/request";
 import type { SqlResult } from "@/lib/client/types";
-import { changeKey, configChanges, openConfigChange, parseChangeKey, useConfigChanges } from "@/lib/config-changes";
+import { changeKey, compareRates, compareValues, configChanges, openConfigChange, parseChangeKey, useConfigChanges } from "@/lib/config-changes";
 import { openDrawer } from "@/lib/drawers";
 
 vi.mock("@/lib/client/api", async importOriginal => {
@@ -219,6 +219,34 @@ it("orders changes across agents and keeps predecessors outside the half-open wi
   expect(configChanges(input, { since: 20, until: 50 })).toEqual(changes);
   expect(configChanges(input, { since: 0, until: 50, agent: "a" })).toEqual([changes[1]]);
   expect(input[0].hash).toBe("03");
+});
+
+it("distinguishes noise from a change in either direction at 95% confidence", () => {
+  const baseline = { runs: 1000, failed: 100 };
+  const higher = { runs: 1000, failed: 128 };
+  // One more failure takes the two-proportion z score from 1.90 to 1.97.
+  expect(compareRates(baseline, { runs: 1000, failed: 127 })).toBe("same");
+  expect(compareRates(baseline, higher)).toBe("up");
+  expect(compareRates(higher, baseline)).toBe("down");
+  expect(compareRates({ runs: 40, failed: 0 }, { runs: 80, failed: 0 })).toBe("same");
+});
+
+it("requires at least 30 runs on each side before comparing rates", () => {
+  const few = { runs: 29, failed: 0 };
+  const many = { runs: 30, failed: 15 };
+  expect(compareRates(few, many)).toBeUndefined();
+  expect(compareRates(many, few)).toBeUndefined();
+  expect(compareRates({ runs: 30, failed: 0 }, many)).toBe("up");
+});
+
+it("reports a typical value moving by at least a tenth and skips missing or zero baselines", () => {
+  expect(compareValues(100, 109)).toBe("same");
+  expect(compareValues(100, 91)).toBe("same");
+  expect(compareValues(100, 110)).toBe("up");
+  expect(compareValues(100, 90)).toBe("down");
+  expect(compareValues(0, 10)).toBeUndefined();
+  expect(compareValues(null, 10)).toBeUndefined();
+  expect(compareValues(10, undefined)).toBeUndefined();
 });
 
 it("round-trips change drawer keys and rejects missing or invalid parts", () => {
