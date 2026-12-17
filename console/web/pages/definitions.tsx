@@ -463,6 +463,11 @@ export function DefinitionSheet({
             <div className="grid gap-2">
               <span className="text-[13px]/5 font-medium">Tools</span>
               <ToolPicker value={builtins} onChange={setBuiltins} />
+              {preview && !!cfg.tools?.length && (
+                <p className="text-muted-foreground text-xs/4 text-pretty">
+                  Its own tools ({cfg.tools.map(tool => tool.name).join(", ")}) are set from your code. Saving keeps them.
+                </p>
+              )}
             </div>
             <Advanced
               ref={advancedRef}
