@@ -1,8 +1,8 @@
 /**
  * CI parity guard (`gap.md` §1.5):
  *  1. `v2/worker/src/mcp-parity.ts` is never imported by any runtime worker module (0 bytes in production bundle).
- *  2. Every registered `/v2`, Anthropic compat, OpenAI compat, and AgentCore compat route maps in `MCP_ROUTE_PARITY`
- *     to real hosted MCP tool(s) (verified live against `createTenantMcpServer`) or an explicit ratcheted allowlist.
+ *  2. Every registered `/v2`, `/v3`, Anthropic compat, OpenAI compat, and AgentCore compat route maps in `MCP_ROUTE_PARITY`
+ *     to real hosted MCP tool(s) in the matching catalog or an explicit ratcheted allowlist.
  *  3. Every user-facing web console endpoint in `console/web/**` (excluding ops/admin/dev-gallery) resolves to a public
  *     REST route (accepting tenant API keys) or a ratcheted allowlist entry in `CONSOLE_ACTION_PARITY`.
  *  4. Self-tests verify the route matcher, AST console scanner, and `tool/action` validator.
@@ -46,6 +46,7 @@ const hooks = registerHooks({
 const [
   { registeredAppRoutes },
   { createTenantMcpServer },
+  { createV3McpServer },
   { registeredAnthropicRoutes },
   { registeredOpenAIRoutes },
   { registeredAgentCoreRoutes },
@@ -54,6 +55,7 @@ const [
 ] = await Promise.all([
   import("../worker/src/index.ts"),
   import("../worker/src/hosted-mcp.ts"),
+  import("../worker/src/v3-mcp.ts"),
   import("../worker/src/compat/anthropic/routes.ts"),
   import("../worker/src/compat/openai/routes.ts"),
   import("../worker/src/compat/agentcore/routes.ts"),
@@ -118,12 +120,14 @@ interface HostedToolInfo {
   actions: Set<string> | null;
 }
 
-async function listHostedMcpTools(authKind: "tenant" | "oauth"): Promise<Map<string, HostedToolInfo>> {
+async function listHostedMcpTools(authKind: "tenant" | "oauth", v3 = false): Promise<Map<string, HostedToolInfo>> {
   const mockEnv = {
     TENANT_DO: { idFromName: (name: string) => name, get: () => ({}) },
     MEDIA_BUCKET: {},
   } as unknown as Env;
-  const server = createTenantMcpServer(
+  const server = v3 ? createV3McpServer(
+    { publicOrigin: "https://run.camelai.com", rawBearer: null }, undefined, new Set(), text => text,
+  ) : createTenantMcpServer(
     mockEnv,
     { waitUntil: () => {} },
     {
@@ -143,7 +147,7 @@ async function listHostedMcpTools(authKind: "tenant" | "oauth"): Promise<Map<str
   await server.connect(transport);
   try {
     const res = await transport.handleRequest(
-      new Request("https://run.camelai.com/v2/mcp", {
+      new Request(`https://run.camelai.com/${v3 ? "v3" : "v2"}/mcp`, {
         method: "POST",
         headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
@@ -936,6 +940,7 @@ test("hosted MCP server exposes expected tenant and OAuth tools", async (t) => {
 
 test("every registered REST and compat route maps in MCP_ROUTE_PARITY and respects the ratchet", async (t) => {
   const tenantTools = await listHostedMcpTools("tenant");
+  const v3Tools = await listHostedMcpTools("tenant", true);
 
   const appRoutes = registeredAppRoutes()
     .filter((r) => r.method !== "OPTIONS" && !MIDDLEWARE_OR_LAZY_PREFIXES.has(`${r.method} ${r.path}`))
@@ -977,7 +982,7 @@ test("every registered REST and compat route maps in MCP_ROUTE_PARITY and respec
         continue;
       }
       for (const ref of refs) {
-        const err = validateToolRef(ref, tenantTools);
+        const err = validateToolRef(ref, routeKey.includes(" /v3/") ? v3Tools : tenantTools);
         if (err) problems.push(`MCP_ROUTE_PARITY["${routeKey}"] ${err}.`);
       }
       mappedCount++;

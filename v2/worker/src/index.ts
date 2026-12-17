@@ -1,3 +1,4 @@
+import { v3Routes, type V3Operation } from "./v3-routes.ts";
 import { experiment } from "./experiments.ts";
 import { normalizeHostedOrigin } from "../../shared/public-hosts.ts";
 import { queryIssues } from "./observability/issues.ts";
@@ -292,6 +293,8 @@ function isHostedMcpPath(path: string): boolean {
   return (
     path === "/mcp" ||
     path === "/v2/mcp" ||
+    path === "/v3/mcp" ||
+    path === "/v3/.well-known/oauth-protected-resource/mcp" ||
     /^\/v2\/agents\/[^/]+\/mcp$/.test(path) ||
     path === "/.well-known/oauth-authorization-server" ||
     path === "/.well-known/oauth-protected-resource" ||
@@ -471,6 +474,7 @@ app.use("/oauth/authorize", async (c, next) => {
 });
 registerOAuthRoutes(app);
 
+app.all("/v3/mcp", (c) => serveHostedTenantMcp(c.req.raw, c.env, c.executionCtx, (request) => Promise.resolve(app.fetch(request, c.env, c.executionCtx)), true));
 app.all("/v2/mcp", (c) => serveHostedTenantMcp(c.req.raw, c.env, c.executionCtx, (request) => Promise.resolve(app.fetch(request, c.env, c.executionCtx))));
 app.all("/mcp", (c) => serveHostedTenantMcp(c.req.raw, c.env, c.executionCtx, (request) => Promise.resolve(app.fetch(request, c.env, c.executionCtx))));
 app.all("/v2/agents/:idOrKey/mcp", (c) =>
@@ -478,6 +482,8 @@ app.all("/v2/agents/:idOrKey/mcp", (c) =>
 );
 for (const [path, resource] of [
   ["/.well-known/oauth-protected-resource/ops/mcp", "/ops/mcp"],
+  ["/.well-known/oauth-protected-resource/v3/mcp", "/v3/mcp"],
+  ["/v3/.well-known/oauth-protected-resource/mcp", "/v3/mcp"],
   ["/.well-known/oauth-protected-resource/v2/mcp", "/v2/mcp"],
   ["/v2/.well-known/oauth-protected-resource/mcp", "/v2/mcp"],
 ] as const) {
@@ -1138,6 +1144,22 @@ app.post("/v2/repos/:repoId/restore", repoRoute("repo:write", { allowRepoToken: 
 
 // ---- 3. Durable Keyed Agents (`/v2/agents`, Native AgentDO RPC) ----
 
+// Only a verified v3 OAuth request delegated in-process can carry this context.
+// An external v2 request cannot opt in with a header or a body field.
+const v3OAuth = new WeakMap<Request, AuthContext>();
+for (const [operation, [method, path]] of Object.entries(v3Routes)) {
+  app.on(method, path, async c => {
+    const { handleV3 } = await import("./v3/rest.ts");
+    return handleV3(c, operation as V3Operation, {
+      upsertKeyedAgent, readOptionalJson, assertPublicAgentConfig,
+      dispatch(request, oauth) {
+        if (oauth) v3OAuth.set(request, oauth);
+        return app.fetch(request, c.env, c.executionCtx);
+      },
+    });
+  });
+}
+
 async function getAgentTarget(
   env: Env,
   req: Request,
@@ -1146,6 +1168,16 @@ async function getAgentTarget(
   allowQueryToken = false,
   allowAdmin = false,
 ) {
+  const oauth = v3OAuth.get(req);
+  if (oauth) {
+    assertTenantScope(oauth, `agent:${operation}`);
+    const tenant = getTenantStub(env, oauth.tenantId);
+    const entry = await tenant.resolveAgent(idOrKey);
+    if (!entry) throw apiError("agent_not_found", "Agent not found");
+    const profile = await tenant.getProfile(entry.id);
+    return { auth: oauth, agentId: entry.id, balanceUsd: profile?.balanceUsd,
+      defaultModel: profile?.effectiveDefaultModel ?? profile?.defaultModel, stub: getAgentStub(env, entry.id) };
+  }
   const creds = await parseRequestCredentials(env, req, { allowQueryToken, allowAdmin });
   if (creds.kind === "repo") {
     return await rejectRepoToken(env, creds, "Repository-scoped tokens cannot access agent endpoints");
@@ -1185,6 +1217,7 @@ app.put("/v2/agents/:key", async (c) => {
 
 /** Options for `upsertKeyedAgent`: the route's create-only flag, and what the Managed Agents facade passes (see `compat/anthropic/routes.ts`). */
 export interface UpsertKeyedAgentOptions {
+  v3?: import("./tenant/agents.ts").V3SessionOptions;
   /** `If-None-Match: *`: claim a new key, or fail with `412 agent_exists` and write nothing (V2-L22). */
   createOnly?: boolean;
   /** The new agent's id, when the caller already created its Durable Object (`AgentDO.warm`). */
@@ -1258,9 +1291,11 @@ export async function upsertKeyedAgent(
     ...(admission !== "reject" ? { allowQueue: true } : {}),
     ...(opts.compatPut ? { compatPut: opts.compatPut } : {}),
   };
-  const prep = opts.createOnly
-    ? await tenantStub.authorizeAndPrepareNewAgent(params)
-    : await tenantStub.authorizeAndPrepareAgent(params);
+  const prep = opts.v3
+    ? await tenantStub.authorizeAndPrepareSession(params, opts.v3)
+    : opts.createOnly
+      ? await tenantStub.authorizeAndPrepareNewAgent(params)
+      : await tenantStub.authorizeAndPrepareAgent(params);
   opts.mark?.("prepare");
   const agentStub = getAgentStub(env, prep.agentId);
   // Create-only failures remove a newly created agent so retries can reclaim the key (V2-L22);
@@ -1286,7 +1321,10 @@ export async function upsertKeyedAgent(
           return false;
         });
       // Its index row stays while its deletion (and its sealed GitHub tokens' cleanup) has not run, so it can be retried.
-      if (started) await tenantStub.deleteAgentIndex(prep.agentId);
+      if (started) {
+        if (opts.v3) await tenantStub.deleteAgentIndex(prep.agentId, true);
+        else await tenantStub.deleteAgentIndex(prep.agentId);
+      }
     } catch (error) {
       if (opts.createOnly) {
         console.error({

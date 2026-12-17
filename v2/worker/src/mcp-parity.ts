@@ -5,6 +5,7 @@
  * When adding a new public REST route or console action, map it here and update any lowered ratchet bucket.
  * Allowlist counts are a one-way ratchet: PRs can only shrink them, never grow them.
  */
+import { v3Routes } from "./v3-routes.ts";
 
 /** Tool name ("list_models") or resource-grouped tool + action ("memory_stores_read/list_stores"). */
 export type McpToolRef = string;
@@ -52,6 +53,12 @@ export type ConsoleParityEntry =
     };
 
 export const MCP_ROUTE_PARITY: Record<string, RouteParityEntry> = {
+  // v3 maps to its own catalog. Several v2 tools have the same name and different meanings.
+  ...Object.fromEntries(Object.entries(v3Routes).map(([name, [method, path]]) => [`${method} ${path}`, name])),
+  "ALL /v3/mcp": { allow: "N/A: Hosted Tenant MCP server transport itself.", category: "na" },
+  "GET /.well-known/oauth-protected-resource/v3/mcp": { allow: "N/A: RFC 9728 metadata (+ OPTIONS).", category: "na" },
+  "GET /v3/.well-known/oauth-protected-resource/mcp": { allow: "N/A: RFC 9728 metadata (+ OPTIONS).", category: "na" },
+
   // ---- Account & Settings (5) ----
   "GET /v2/me": "whoami",
   // Both account settings actions include webProviders and runLimits. Agent overrides use the agent config actions.

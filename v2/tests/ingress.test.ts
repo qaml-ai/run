@@ -22,6 +22,12 @@ test("dispatches native, compatibility, and Hosted MCP requests directly to V2 o
     ["/v2/voice/calls", { method: "POST", body: "{}" }],
     ["/v2/voice/providers/elevenlabs/post-call", { method: "POST", body: "{}" }],
     ["/v2/voice/providers/elevenlabs/tools/ask_agent", { method: "POST", body: "{}" }],
+    ["/v3"],
+    ["/v3/agents"],
+    ["/v3/sessions?agent=support"],
+    ["/v3/sessions/example/messages", { method: "POST", body: '{"prompt":"test"}' }],
+    ["/v3/mcp", { method: "POST", body: "{}" }],
+    ["/.well-known/oauth-protected-resource/v3/mcp"],
     ["/anthropic/v1"],
     ["/anthropic/v1/agents"],
     ["/openai/v1"],
@@ -150,6 +156,7 @@ test("handles API-host root/docs redirects, health, and 404 without hitting dead
 
   for (const url of [
     "https://run.camelai.com/v20",
+    "https://run.camelai.com/v30",
     "https://agents.camelai.dev/unknown",
     "https://agents.camelai.dev/anthropic/v10",
     "https://agents.camelai.dev/openai/v10",
