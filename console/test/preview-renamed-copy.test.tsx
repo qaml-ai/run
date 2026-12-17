@@ -45,7 +45,7 @@ it("offers session scopes on the first API key and describes the selected access
   expect(dialog.getByRole("checkbox", { name: /^Manage sessions/, checked: true })).toBeTruthy();
   expect(dialog.getByRole("checkbox", { name: /^Read sessions/, checked: true })).toBeTruthy();
   expect(dialog.getByText("Read the files sessions keep.")).toBeTruthy();
-  expect(dialog.getByText("Answer questions")).toBeTruthy();
+  expect(dialog.getByText("Answer and approve")).toBeTruthy();
   fireEvent.click(dialog.getByRole("button", { name: "Create key" }));
   await screen.findByText(/It can only manage sessions, send runs and read sessions\./);
   expect(scopes).toEqual(["agent:admin", "agent:run", "agent:read"]);
@@ -62,11 +62,11 @@ const models = [
 ];
 const definition = (slug: string, model?: string) => ({ slug, config: { model }, createdAt: 1, updatedAt: 1 });
 
-function renderModels(readDefinitions = async () => json({ definitions: [] })) {
+function renderModels(readDefinitions = async () => json({ definitions: [] }), sessions = [agent("first"), agent("second")]) {
   let current: string | null = null;
   const fetch = vi.fn(async (path: string, init: RequestInit) => {
     if (path === "/console/v2/definitions") return readDefinitions();
-    if (path === "/console/v2/agents?limit=200&order=id") return json({ agents: [agent("first"), agent("second")] });
+    if (path === "/console/v2/agents?limit=200&order=id") return json({ agents: sessions });
     if (path === "/console/v2/providers") return json({ providers: [] });
     if (path === "/console/v2/providers/context") return json({ oauth: { configured: false } });
     if (path.startsWith("/console/v2/models")) return json(models);
@@ -75,7 +75,7 @@ function renderModels(readDefinitions = async () => json({ definitions: [] })) {
       if (init.method === "PATCH") current = JSON.parse(String(init.body)).defaultModel;
       return json({
         defaultModel: current, platformDefaultModel: "main", effectiveDefaultModel: current ?? "main", defaultModelAvailable: true,
-        agents: { followDefault: 1, ownModel: 2, ownModelInKeySet: 0 },
+        agents: { followDefault: 1, ownModel: sessions.length, ownModelInKeySet: 0 },
       });
     }
     throw new Error(path);
@@ -154,12 +154,13 @@ it("skips the definitions request and column outside the preview", async () => {
   expect(fetch).not.toHaveBeenCalledWith("/console/v2/definitions", expect.anything());
   expect(screen.queryByRole("columnheader", { name: /^Used by/ })).toBeNull();
   expect(screen.queryByText(/^Account default · /)).toBeNull();
+  expect(screen.getByRole("button", { name: "Switch 2 to the default" })).toBeTruthy();
 });
 
 it("counts sessions with their own model and links to their settings in the switch dialog", async () => {
   renderModels();
   await screen.findByText("2 sessions are set to a model, so they don't follow the default.");
-  fireEvent.click(screen.getByRole("button", { name: "Switch 2 to the default" }));
+  fireEvent.click(screen.getByRole("button", { name: "Switch 2 sessions to the default" }));
   const dialog = within(await screen.findByRole("alertdialog", { name: "Switch 2 sessions to the account default?" }));
   expect(dialog.getByText(/^From their next run/).textContent).toBe(
     "From their next run they use main, and follow the default when you change it. The model each was set to is replaced, even one that came from its agent.",
@@ -168,14 +169,47 @@ it("counts sessions with their own model and links to their settings in the swit
   expect((await dialog.findByRole("link", { name: "first" })).getAttribute("href")).toBe("/console/sessions/agt_first/settings");
 });
 
-it("lists each agent once before its repository's sessions and links a single session by ID", async () => {
-  const repos = ["shared", "private"].map(repoId => ({
+it("explains which sessions change model and what their agents keep", async () => {
+  renderModels(undefined, [
+    agent("first", { model: " openai/pair ", definition: "support" }),
+    agent("second", { model: "openai/pair" }),
+    agent("third", { model: " main " }),
+  ]);
+  fireEvent.click(await screen.findByRole("button", { name: "Switch 3 sessions to the default" }));
+  const dialog = within(await screen.findByRole("alertdialog"));
+  const details = await dialog.findByText(/^2 move to a different model/);
+  expect(details.textContent).toBe(
+    "2 move to a different model: 2 from openai/pair. The other 1 already uses main. Their agents keep their models, so new sessions still start on those.",
+  );
+  expect(Array.from(details.querySelectorAll(".font-mono"), el => el.textContent)).toEqual(["openai/pair", "main"]);
+});
+
+it.each([
+  { ids: ["main"], text: "It already uses main; from now on it also follows the default." },
+  { ids: ["main", "main"], text: "They already use main; from now on they also follow the default." },
+  { ids: ["openai/single"], text: "It moves to a different model, from openai/single." },
+  {
+    ids: ["openai/pair", "main", "openai/single", "openai/main", "openai/single", "main"],
+    text: "4 move to a different model: 2 from openai/single, 1 from openai/main and 1 from openai/pair. The other 2 already use main.",
+  },
+])("describes the switch from $ids", async ({ ids, text }) => {
+  renderModels(undefined, ids.map((model, index) => agent(String(index), { model })));
+  const label = ids.length === 1 ? "Switch it to the default" : `Switch ${ids.length} sessions to the default`;
+  fireEvent.click(await screen.findByRole("button", { name: label }));
+  const dialog = within(await screen.findByRole("alertdialog"));
+  expect(await dialog.findByText((_, el) => el?.textContent === text, { selector: "p" })).toBeTruthy();
+});
+
+it("lists each agent once before its repository's sessions and links a single session without an agent by ID", async () => {
+  const user = userEvent.setup();
+  const repos = ["shared", "private", "assigned"].map(repoId => ({
     repoId, name: repoId, lineage: "lin_1", defaultRef: "refs/heads/main", commit: "abc1234567", createdAt: 1,
   }));
   stubAccount([
     agent("alpha", { repoId: "shared", definition: "support-agent" }),
     agent("beta", { repoId: "shared", definition: "support-agent" }),
     agent("solo", { repoId: "private" }),
+    agent("gamma", { repoId: "assigned", definition: "triage" }),
   ], {
     extra: path => path === "/console/v2/repos" ? json({ repos }) : undefined,
   });
@@ -185,6 +219,27 @@ it("lists each agent once before its repository's sessions and links a single se
   expect(within(usage).getByRole("link", { name: "support-agent" }).getAttribute("href")).toBe("/console/agents/support-agent");
   expect(screen.getByText("Used by 2 sessions")).toBeTruthy();
   expect(screen.getByRole("link", { name: "solo" }).getAttribute("href")).toBe("/console/sessions/agt_solo");
+  const assigned = within(screen.getByRole("cell", { name: "triage 1 session" }));
+  expect(assigned.getByRole("link").getAttribute("href")).toBe("/console/agents/triage");
+  await user.hover(assigned.getByText("1 session"));
+  expect(await screen.findByText("gamma", { selector: '[data-slot="tooltip-content"] li' })).toBeTruthy();
+});
+
+it("links the common agent before all the sessions using a repository", async () => {
+  history.replaceState(null, "", "/console/repos/shared/history");
+  const repo = { repoId: "shared", name: "Shared", defaultRef: "refs/heads/main", commit: "abc1234567" };
+  stubAccount(["alpha", "beta"].map(key => agent(key, { repoId: "shared", definition: "support-agent" })), {
+    extra: path => {
+      if (path === "/console/v2/repos/shared") return json(repo);
+      if (path === "/console/v2/repos/shared/history?limit=50") return json({ commits: [] });
+    },
+  });
+  render(<RepoPage id="shared" />);
+  const line = await screen.findByText(/^Used by 2 sessions of/);
+  expect(line.textContent).toBe("Used by 2 sessions of support-agent: beta and alpha");
+  expect(within(line).getAllByRole("link").map(link => link.getAttribute("href"))).toEqual([
+    "/console/agents/support-agent", "/console/sessions/agt_beta", "/console/sessions/agt_alpha",
+  ]);
 });
 
 it("names the sessions on a repository and labels a session's history entry", async () => {
@@ -288,7 +343,7 @@ it("translates only agent and definition scopes in the credential audit", async 
 });
 
 it.each([
-  { target: { definitionSlug: "shop" }, subject: "agent shop", audience: "This affects new sessions of this agent. Existing sessions keep their settings." },
+  { target: { definitionSlug: "shop" }, subject: "agent shop", audience: "This affects new sessions of this agent, and channel sessions from their next message. Other sessions keep their settings." },
   { target: { agent: "agt_1" }, subject: "session agt_1", audience: "This affects this session's future runs." },
 ])("names $subject and its audience when reviewing a change", async ({ target, subject, audience }) => {
   const change = {

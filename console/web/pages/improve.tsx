@@ -131,7 +131,7 @@ export function ImprovementSheet({ draft, candidates, onTest, onClose, onDone }:
     : `${preview ? "agent" : "definition"} ${target.definitionSlug}`;
   const audience = target.agent
     ? preview ? "This affects this session's future runs." : "This affects future runs for all users of this agent."
-    : preview ? "This affects new sessions of this agent. Existing sessions keep their settings."
+    : preview ? "This affects new sessions of this agent, and channel sessions from their next message. Other sessions keep their settings."
       : "This affects agents created from this definition. Existing agents keep their settings.";
   const alternatives = candidates.filter(c => c.id !== change.id && c.state === "draft" && c.configHash === configHash
     && c.target.agent === target.agent && c.target.definitionSlug === target.definitionSlug);

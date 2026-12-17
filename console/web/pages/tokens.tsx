@@ -37,7 +37,7 @@ const scopeOptions = (preview = false) => [
   preview
     ? { scope: "agent:read", label: "Read sessions", description: "See sessions, their runs and replies." }
     : { scope: "agent:read", label: "Read agents", description: "See agents, their runs and replies." },
-  { scope: "agent:input", label: preview ? "Answer questions" : "Answer agents", description: "Reply when an agent asks for input or approval." },
+  { scope: "agent:input", label: preview ? "Answer and approve" : "Answer agents", description: "Reply when an agent asks for input or approval." },
   { scope: "repo:read", label: "Read repositories", description: preview ? "Read the files sessions keep." : "Read the files agents keep." },
   { scope: "repo:write", label: "Change repositories", description: "Write and delete those files." },
   { scope: "billing:read", label: "See usage", description: "Read credit, usage and spend." },

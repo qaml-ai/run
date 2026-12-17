@@ -691,7 +691,7 @@ function ModelList({ models, own, keySet, onAddKey, accountDefault, agentsFor }:
                       Used by
                       <InfoTip label="About used by">
                         <p>The agents set to this model. Agents that don't name a model use the account default, so they're listed on its row.</p>
-                        <p>Sessions set to another model aren't counted.</p>
+                        <p>Sessions set to a different model than their agent aren't listed.</p>
                       </InfoTip>
                     </span>
                   </TableHead>

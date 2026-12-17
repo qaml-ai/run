@@ -47,13 +47,14 @@ export function UsedByCell({ agents, channels = [], agentSlugs }: {
 }) {
   const preview = usePreview();
   const list = agents ?? [];
+  const slugs = preview ? agentSlugs : undefined;
   const parts = [
-    preview && agentSlugs?.length
-      ? <UsedByAgentsCell key="definitions" agents={agentSlugs.map(slug => ({ slug, followsDefault: false }))} />
+    slugs?.length
+      ? <UsedByAgentsCell key="definitions" agents={slugs.map(slug => ({ slug, followsDefault: false }))} />
       : null,
-    list.length === 1
+    list.length === 1 && !slugs?.length
       ? <RefLink key="agent" to={`${preview ? "sessions" : "agents"}/${encodeURIComponent(list[0].id)}`}>{list[0].key}</RefLink>
-      : list.length > 1 ? <Counted key="agents" names={list.map(agent => agent.key)} noun={preview ? "session" : "agent"} mono /> : null,
+      : list.length > 0 ? <Counted key="agents" names={list.map(agent => agent.key)} noun={preview ? "session" : "agent"} mono /> : null,
     channels.length ? <Counted key="channels" names={channels} noun="channel" /> : null,
   ].filter(Boolean);
   if (!parts.length) return <EmptyCell label="Not used" />;

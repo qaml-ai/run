@@ -418,10 +418,14 @@ function UsedByLine({ agents }: { agents: UsedByAgent[] }) {
   const preview = usePreview();
   const shown = agents.slice(0, 3);
   const more = agents.length - shown.length;
+  const slug = preview && agents.length >= 2 ? agents[0].definition : null;
   return (
     <span className="min-w-0 truncate">
       Used by{" "}
-      {preview && (agents.length === 1 ? "the session " : `${agents.length} sessions: `)}
+      {preview && (agents.length === 1 ? "the session "
+        : slug != null && agents.every(agent => agent.definition === slug)
+          ? <>{agents.length} sessions of <RefLink to={`agents/${encodeURIComponent(slug)}`}>{slug}</RefLink>:{" "}</>
+          : `${agents.length} sessions: `)}
       {shown.map((agent, at) => (
         <span key={agent.id}>
           {at > 0 && (at === shown.length - 1 && !more ? " and " : ", ")}
