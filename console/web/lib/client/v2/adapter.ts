@@ -11,6 +11,7 @@ import type {
   Sessions, SqlResult, SqlTable, Step, Steps, StepsQuery, SummaryEntry, SummaryQuery,
 } from "../types";
 import { admissionDay, admissionDays, literal, runDay, runDays, timeFilter } from "./daily";
+import { issueReads } from "./issues";
 import { API, agentHistory, agentRun, detail, experimentResults, withQuery } from "./paths";
 import type * as Wire from "./wire";
 
@@ -594,6 +595,7 @@ async function listModels(query: ModelsQuery = {}, signal?: AbortSignal): Promis
 }
 
 export const v2Api: ConsoleApi = {
+  ...issueReads({ sql, literal, timeFilter }),
   listRuns, summarizeRuns, getRun, listHistory, findRuns, listRunErrors,
   listIssues, sql, literal, timeFilter, listSteps, isAnalyticsUnavailable,
   listAdmissionEvents, summarizeAdmission,
