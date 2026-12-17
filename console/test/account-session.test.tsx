@@ -1,6 +1,7 @@
 import { act, cleanup, render, renderHook, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { useAgentIndex } from "@/lib/agent-index";
+import { selectApi } from "@/lib/client/api";
 import { knownRun, listRuns } from "@/lib/client/runs";
 import { switchTeam } from "@/lib/team";
 import { App } from "@/main";
@@ -26,6 +27,7 @@ class Channel {
 }
 
 beforeEach(() => {
+  selectApi(true);
   vi.useFakeTimers();
   history.replaceState(null, "", "/console/agents");
   localStorage.setItem("camelrun:setup:team-a", "skipped");
