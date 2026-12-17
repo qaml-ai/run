@@ -77,8 +77,9 @@ export function OutcomesTab({ state }: { state: HomeState }) {
   // Until the API records tries, a rate's denominator is every run the goal applies to. Say so, so a low rate isn't
   // read as failure.
   const counted = [...new Set(active.map(r => r.current.eligibleRuns))];
-  const goalsNote = `Each rate is out of the ${counted.length === 1 ? formatCount(counted[0]) + " " : ""}runs a goal applies to, `
-    + "even runs that never tried for it, so rates stay low. Watch how they move.";
+  const goalsNote = counted.length === 1
+    ? `Each share is out of all ${formatCount(counted[0])} runs, including runs that never tried for that goal, so compare it with its change.`
+    : "Each rate is out of the runs a goal applies to, including runs that never tried for it, so compare it with its change.";
   const then = thenWords(state);
   const openRuns = (filters: Omit<RunFilters, "since" | "until">) =>
     openDrawer("runs", runsValue({ since: window.since, until: window.until, agent, ...filters }));
@@ -112,7 +113,7 @@ export function OutcomesTab({ state }: { state: HomeState }) {
               vs={vsWords(state)} agent={agent} when={when} onOpen={slug => openDrawer("goal", slug)} />
           </Section>
           {hasGoals && !!people.data?.people && (
-            <Section title="New people" description={`People who used one of your agents for the first time ${when}. A step opens their runs.`}>
+            <Section title="New people">
               {people.data.truncated ? (
                 <Card className="px-5 py-4 text-[13px]/5">
                   <p>

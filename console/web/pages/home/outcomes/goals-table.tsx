@@ -5,13 +5,17 @@ import type { GoalRow } from "./data";
 import { Bone, GoalWords, LoadError } from "./parts";
 import { formatRate, goalHow, rateChange } from "./words";
 
+const yourGoals = (n: number) => n === 1 ? "your goal" : `any of your ${n} goals`;
 const listing = (names: string[]) => names.length < 2 ? names.join("") : names.slice(0, -1).join(", ") + " and " + names.at(-1);
 
 /** One line in place of the table: no goals, or none that apply under the agent filter. */
 export function NoGoals({ agent }: { agent?: string }) {
   return (
     <TableFrame className="flex min-h-14 items-center justify-between gap-4 px-4 py-3 text-sm/5">
-      <span>{agent ? `${agent} has no goals.` : "No goals yet."} Goals come from your evals.</span>
+      <span>
+        {agent ? `${agent} has no goals.` : "No goals yet."} A goal marks a run as a success, like a tool call that works.
+        Goals come from your evals.
+      </span>
       <span className="shrink-0 text-[13px]/5"><InlineLink to="evals">Open Evals</InlineLink></span>
     </TableFrame>
   );
@@ -34,9 +38,8 @@ export function GoalsTable({ rows, loading, failed, onRetry, vs, agent, when, on
   const shown = rows.filter(r => !quiet.includes(r));
   if (!shown.length) {
     return (
-      <TableFrame className="flex min-h-14 items-center justify-between gap-4 px-4 py-3 text-sm/5">
-        <span>No goals reached by {agent} {when}. Goals come from your evals.</span>
-        <span className="shrink-0 text-[13px]/5"><InlineLink to="evals">Open Evals</InlineLink></span>
+      <TableFrame className="flex min-h-14 items-center px-4 py-3 text-sm/5">
+        <span>{agent} didn't reach {yourGoals(rows.length)} {when}.</span>
       </TableFrame>
     );
   }
@@ -55,7 +58,7 @@ export function GoalsTable({ rows, loading, failed, onRetry, vs, agent, when, on
             <TableHead>How it's counted</TableHead>
             {runsDiffer && <TableHead numeric>Runs</TableHead>}
             <TableHead numeric>Reached</TableHead>
-            <TableHead numeric>Rate</TableHead>
+            <TableHead numeric>{runsDiffer ? "Rate" : "Share of runs"}</TableHead>
             <TableHead numeric>{vs}</TableHead>
           </TableRow>
         </TableHeader>

@@ -88,7 +88,7 @@ export function GoalDrawer({ value }: { value: string }) {
         <>
           <span className="text-foreground block text-[15px]/[22px]">
             {d.current.reachedRuns
-              ? `Reached in ${formatCount(d.current.reachedRuns)} ${d.current.reachedRuns === 1 ? "run" : "runs"} ${when}.`
+              ? `${formatCount(d.current.reachedRuns)} ${d.current.reachedRuns === 1 ? "run" : "runs"} reached it ${when}.`
               : `Not reached ${when}.`}
           </span>
           {d.current.eligibleRuns > 0 && (
@@ -114,9 +114,9 @@ export function GoalDrawer({ value }: { value: string }) {
       ) : tool ? (
         d.stuck && d.stuck.count > 0 ? sample(`When ${tool} failed`, d.stuck, { goal: g.slug, goalHit: false, tool }, (
           <>
-            <code className="text-foreground font-mono text-xs">{tool}</code> failed in {formatCount(d.stuck.count)}{" "}
-            {d.stuck.count === 1 ? "run" : "runs"} that didn't reach it
-            {d.stuck.people ? `, for ${formatCount(d.stuck.people)} ${d.stuck.people === 1 ? "person" : "people"}` : ""}.
+            In {formatCount(d.stuck.count)} {d.stuck.count === 1 ? "run" : "runs"} that didn't reach it,{" "}
+            <code className="text-foreground font-mono text-xs">{tool}</code> was called and failed
+            {d.stuck.people && !issues.data?.length ? `, for ${formatCount(d.stuck.people)} ${d.stuck.people === 1 ? "person" : "people"}` : ""}.
             {issues.data?.map(issue => (
               <span key={issue.key} className="mt-1 block">
                 Tracked in Issues: <InlineLink onClick={() => openDrawer("issue", issue.key)}>{issue.summary}</InlineLink>
@@ -133,10 +133,11 @@ export function GoalDrawer({ value }: { value: string }) {
         d.misses.count > 0
           ? sample("Runs that didn't reach it", d.misses, { goal: g.slug, goalHit: false })
           : <p className="text-muted-foreground text-[13px]/5">Every run it counts reached it {when}.</p>
+      ) : d.reached.count > 0 ? (
+        sample("Recent runs that reached it", d.reached, { goal: g.slug, goalHit: true },
+          "Misses aren't recorded for this kind of goal, only the runs that reached it.")
       ) : (
-        <p className="text-muted-foreground text-[13px]/5">
-          camelRun records when this goal is reached, not when a run tries for it and misses, so misses can't be listed here.
-        </p>
+        <p className="text-muted-foreground text-[13px]/5">Misses aren't recorded for this kind of goal.</p>
       )}
     </ObsDrawer>
   );

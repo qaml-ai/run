@@ -127,7 +127,7 @@ it("shows each goal's eligible runs, reached runs and rate, and opens the clicke
   const user = userEvent.setup();
   start("outcomes");
   const table = within(await screen.findByRole("table"));
-  expect(screen.getByRole("heading", { name: "Goals reached" })).toBeTruthy();
+  expect(screen.getByRole("heading", { name: "Runs that reached a goal" })).toBeTruthy();
   const headers = table.getAllByRole("columnheader").map(cell => cell.textContent);
   const values = (row: HTMLElement) => Object.fromEntries(
     within(row).getAllByRole("cell").map((cell, i) => [headers[i], cell.textContent]),
@@ -143,14 +143,14 @@ it("shows each goal's eligible runs, reached runs and rate, and opens the clicke
 
 it("links to Evals when there are no enabled goals", async () => {
   start("outcomes", { noGoals: true });
-  await screen.findByText("No goals yet. Goals come from your evals.");
+  await screen.findByText(/^No goals yet\. A goal marks a run as a success/);
   expect(screen.getByRole("link", { name: "Open Evals" }).getAttribute("href")).toBe("/console/evals");
 });
 
 it("hides the chart when the selected agent reached no goals in either period", async () => {
   start("outcomes?agent=support-agent");
-  await screen.findByText("No goals reached by support-agent in the last 7 days. Goals come from your evals.");
-  expect(screen.queryByRole("heading", { name: "Goals reached" })).toBeNull();
+  await screen.findByText(/^support-agent didn't reach any of your \d+ goals in the last 7 days\.$/);
+  expect(screen.queryByRole("heading", { name: "Runs that reached a goal" })).toBeNull();
 });
 
 it("keeps the goals table available while retrying a failed runs summary", async () => {
@@ -166,10 +166,10 @@ it("keeps the goals table available while retrying a failed runs summary", async
 it("shows the goal's reach, failed tool attempts and related issue in the drawer", async () => {
   start("outcomes?goal=purchase");
   const drawer = within(await screen.findByRole("dialog", { name: "Order paid" }));
-  await drawer.findByText("Reached in 4 runs in the last 7 days.");
+  await drawer.findByText("4 runs reached it in the last 7 days.");
   expect(drawer.getByText(/of (all|the) 12 runs/)).toBeTruthy();
   expect(drawer.getByRole("heading", { name: "When checkout failed" })).toBeTruthy();
-  expect(drawer.getByText(/failed in 3 runs that didn't reach it/).textContent).toContain("checkout failed in 3 runs that didn't reach it, for 2 people.");
+  expect(drawer.getByText(/^In 3 runs that didn't reach it/).textContent).toContain("In 3 runs that didn't reach it, checkout was called and failed");
   const part = await drawer.findByText(/^Tracked in Issues:/);
   expect(within(part).getByRole("button", { name: "Payment timed out" })).toBeTruthy();
 });

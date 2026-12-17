@@ -71,7 +71,7 @@ function Chart({ daily, now, highlight, onPick }: {
           if (row?.inRange) onPick(row.day);
         }}>
         <CartesianGrid vertical={false} strokeDasharray="4 3" />
-        <XAxis {...xAxisProps()} dataKey="day" ticks={tickDays} interval={many ? 0 : "preserveStartEnd"} minTickGap={6}
+        <XAxis {...xAxisProps()} dataKey="day" ticks={tickDays} interval={many ? 0 : "preserveStartEnd"} minTickGap={10}
           padding={{ left: 14, right: 14 }}
           tickFormatter={day => formatDayLabel(day, now)} />
         <YAxis {...yAxisProps({ side: "left" })} domain={[ticks[0], ticks.at(-1)!]} ticks={ticks} tickFormatter={percentTick(ticks)} />
@@ -113,11 +113,11 @@ export function GoalsReached({ daily, dailyState, totals, totalsState, then, now
   const gaps = !!daily && known > 0 && known < daily.days.length;
 
   let chart: ReactNode;
-  if (dailyState.failed) chart = <div className="flex h-[176px] items-center"><LoadError what="the chart" onRetry={dailyState.retry} /></div>;
-  else if (!daily) chart = <Bone className="h-[176px] w-full" />;
+  if (dailyState.failed) chart = <div className="py-6"><LoadError what="the chart" onRetry={dailyState.retry} /></div>;
+  else if (!daily) chart = <Bone className="h-[176px] w-full opacity-50" />;
   else if (!known) {
     chart = (
-      <p role="status" className="text-muted-foreground flex h-[176px] items-center text-[13px]/5">
+      <p role="status" className="text-muted-foreground py-6 text-[13px]/5">
         {daily.unavailable ? "Day-by-day numbers aren't available right now. The totals beside this are current." : "These days couldn't be counted."}
       </p>
     );
@@ -131,8 +131,8 @@ export function GoalsReached({ daily, dailyState, totals, totalsState, then, now
     const { current: c, previous: p } = totals;
     figures = (
       <dl className="w-full divide-y">
-        <Fig label="Goals reached" value={formatCount(c.goalHits)} note={countChangeWords(c.goalHits, p.goalHits, then)} />
         <Fig label="Share of runs" value={formatRate(c.rate)} note={rateChangeWords(c.rate, p.rate, then)} />
+        <Fig label="Goals reached" value={formatCount(c.goalHits)} note={countChangeWords(c.goalHits, p.goalHits, then)} />
       </dl>
     );
   }
@@ -142,15 +142,15 @@ export function GoalsReached({ daily, dailyState, totals, totalsState, then, now
       <div className="min-w-0 px-5 pt-4 pb-3">
         <div className="mb-2 flex flex-wrap items-start justify-between gap-x-4 gap-y-1">
           <div>
-            <h2 className="text-[15px]/[22px] font-semibold">Goals reached</h2>
-            <p className="text-muted-foreground text-[13px]/5">Share of runs that reached a goal, by day</p>
+            <h2 className="text-[15px]/[22px] font-semibold">Runs that reached a goal</h2>
+            <p className="text-muted-foreground text-[13px]/5">Share of all runs, by day</p>
           </div>
           {keys.length > 0 && <ChartKey items={keys} />}
         </div>
         {chart}
         {gaps && <p className="text-muted-foreground mt-1 text-xs/4">Days left blank couldn't be counted.</p>}
       </div>
-      <div className="flex items-center border-t px-5 py-4 lg:border-t-0 lg:border-l">{figures}</div>
+      <div className="flex items-start border-t px-5 py-4 lg:border-t-0 lg:border-l lg:pt-[18px]">{figures}</div>
     </Card>
   );
 }
