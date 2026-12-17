@@ -354,6 +354,7 @@ export async function forkAgent(t: Agent, body?: {
   const now = Date.now();
 
   await tenantStub.upsertAgentIndex({
+    system: true,
     id: newAgentId,
     key: newKey,
     tokenHash,

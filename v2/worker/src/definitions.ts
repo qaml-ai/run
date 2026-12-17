@@ -34,6 +34,7 @@ export function parseIfNoneMatch(value: string | null | undefined): boolean {
 export interface UpsertDefinitionOptions {
   createOnly?: boolean;
   secretsFrom?: string;
+  v3?: import("./tenant/agents.ts").V3AgentOptions;
 }
 
 /**
@@ -79,10 +80,13 @@ export async function upsertDefinitionFor(
   }
 
   const tenant = getTenantStub(env, auth.tenantId);
+  const source = opts.v3
+    ? { getDefinition: (ref: string) => tenant.getV3Agent(ref === slug ? opts.v3?.id ?? ref : ref) }
+    : tenant;
   const nctx = { env, tenantId: auth.tenantId, tenant };
   // For the audit's attach/detach events (keys only).
   const previousDefinitionCredentials =
-    normalizeCredentialAttachments((await tenant.getDefinition(slug))?.config.credentials) ?? [];
+    normalizeCredentialAttachments((await source.getDefinition(slug))?.config.credentials) ?? [];
   // Record ids by key, for the audit's attach events.
   const credentialIds = new Map<string, string>();
   // A replacement with no credentials also detaches the previous list.
@@ -100,10 +104,12 @@ export async function upsertDefinitionFor(
     const rawPrewarm = (config.sandbox as Record<string, unknown>).prewarm;
     if (rawPrewarm !== undefined) normalizeVmPrewarm(rawPrewarm);
   }
-  const restored = await restoreDefinitionForWrite(tenant, slug, config, opts.secretsFrom);
-  const saved = opts.createOnly
-    ? await tenant.createDefinition(slug, restored)
-    : await tenant.upsertDefinition(slug, restored);
+  const restored = await restoreDefinitionForWrite(source, slug, config, opts.secretsFrom);
+  const saved = opts.v3
+    ? await tenant.saveV3Agent(slug, restored, opts.v3)
+    : opts.createOnly
+      ? await tenant.createDefinition(slug, restored)
+      : await tenant.upsertDefinition(slug, restored);
   const nextKeys = new Set((config.credentials ?? []).map((a) => a.credential).filter((k): k is string => k !== null));
   const prevKeys = new Set(previousDefinitionCredentials.map((a) => a.credential).filter((k): k is string => k !== null));
   const actor = actorOf(auth);

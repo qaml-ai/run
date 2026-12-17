@@ -10,7 +10,7 @@ import type { Tenant } from "./context.ts";
 export function changeDefinition(t: Tenant, slug: string, id: string, apply?: { base: Base; patch: Patch }) {
   const sql = t.ctx.storage.sql;
   const row = sql.exec<{ config_json: string; updated_at: number }>(
-    "SELECT config_json, updated_at FROM definitions WHERE slug = ?", slug).toArray()[0];
+    "SELECT config_json, updated_at FROM definitions WHERE slug = ? AND v3_inline_session IS NULL", slug).toArray()[0];
   const config: AgentUpsertInput | undefined = row && JSON.parse(row.config_json);
   if (!config || (apply && (row.updated_at !== apply.base.updatedAt || computeConfigHash(config) !== apply.base.configHash))) {
     throw apiError("conflict", "Definition changed since suggestion");

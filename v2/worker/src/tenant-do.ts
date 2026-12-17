@@ -49,6 +49,7 @@ import * as runtime from "./tenant/runtime.ts";
 import * as swarms from "./tenant/swarms.ts";
 import * as taskControl from "./tenant/task-control.ts";
 import * as voice from "./tenant/voice.ts";
+import * as v3 from "./tenant/v3.ts";
 
 export { getTenantStub } from "./tenant-rpc.ts";
 export { type TenantProfile, type BillingMode, type OpsAuditEntry, type ApiKeyView, type AgentIndexEntry, type RepoRecord, type RepoTokenView, type VerifiedRepoToken, type CreateRepoTokenInput, type RevokeRepoTokenResult, type WebhookView, type WebhookCreateResult, type WebhookDelivery, type WebhookDeliveryResult, type WebhookPatch, type WebhookTargetRecord, type ChannelView, type ChannelInternalRecord, type ChannelCreateInput, type ChannelAdapterRecord, type V1MigrationClaim, type V1MigrationNoticeEntry, type V1MigrationNotice, CONSOLE_ACCOUNTS_DO_NAME, type FirstApiRun, type OpsRegisteredTenant, type TenantOpsSnapshot, type OpsWindowStats, type OpsRollupWindow, type OpsRollupCapture, platformCreditReserve, assertByokInfraFunds, isScanLoginTenantId, TENANT_ABUSE_JOB, TENANT_PENDING_COSTS_JOB, TENANT_COMPAT_TIMERS_JOB, TENANT_WEBHOOK_OUTBOX_JOB, TENANT_ADMISSION_QUEUE_JOB, TENANT_REPO_DELETIONS_JOB, TENANT_ALARM_JOBS, type TenantAlarmJobId } from "./tenant/shared.ts";
@@ -357,6 +358,17 @@ export class TenantDO extends DurableObject<Env> {
     const { changeDefinition } = await import("./tenant/definition-improvement.ts");
     return changeDefinition(tenant(this), slug, id);
   }
+  getV3Agent(ref: string) { return v3.getV3Agent(tenant(this), ref); }
+  listV3Agents() { return v3.listV3Agents(tenant(this)); }
+  renameV3Agent(id: string, name: string) { return v3.renameV3Agent(tenant(this), id, name); }
+  saveV3Agent(slug: string, config: AgentUpsertInput, opts: v3.V3AgentOptions) { return v3.saveV3Agent(tenant(this), slug, config, opts); }
+  deleteV3Agent(ref: string) { return v3.deleteV3Agent(tenant(this), ref); }
+  getV3Session(idOrKey: string) { return v3.getV3Session(tenant(this), idOrKey); }
+  listV3Sessions(opts: v3.V3ListOptions) { return v3.listV3Sessions(tenant(this), opts); }
+  v3RunSession(runId: string) { return v3.v3RunSession(tenant(this), runId); }
+  authorizeAndPrepareSession(params: PrepareAgentParams, opts: v3.V3SessionOptions): Promise<PreparedAgent> {
+    return agents.prepareAgentUpsert(tenant(this), params, true, opts);
+  }
   upsertDefinition(slug: string, config: AgentUpsertInput): Promise<{ slug: string; config: AgentUpsertInput; updatedAt: number }> { return agents.upsertDefinition(tenant(this), slug, config); }
   createDefinition(slug: string, config: AgentUpsertInput): Promise<{ slug: string; config: AgentUpsertInput; updatedAt: number }> { return agents.createDefinition(tenant(this), slug, config); }
   getDefinition(slug: string): ReturnType<typeof agents.getDefinition> { return agents.getDefinition(tenant(this), slug); }
@@ -495,7 +507,7 @@ export class TenantDO extends DurableObject<Env> {
   listAgentsView() { return agents.listAgentsView(tenant(this)); }
   disableAgentChannels(agentId: string): Promise<void> { return agents.disableAgentChannels(tenant(this), agentId); }
   detachAgentHistoryStores(agentId: string): Promise<void> { return agents.detachAgentHistoryStores(tenant(this), agentId); }
-  deleteAgentIndex(agentId: string): Promise<void> { return agents.deleteAgentIndex(tenant(this), agentId); }
+  deleteAgentIndex(agentId: string, cleanupInline?: boolean): Promise<void> { return agents.deleteAgentIndex(tenant(this), agentId, cleanupInline); }
   async cleanupEphemeralAgent(agentId: string): Promise<ReturnType<typeof repos.deleteAgentOwnedRepos>> {
     await agents.deleteAgentIndex(tenant(this), agentId);
     return repos.deleteAgentOwnedRepos(tenant(this), agentId);

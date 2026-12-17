@@ -676,6 +676,7 @@ async function resolveOrCreateWorkerAgent(
   const sealedToken = await sealSecret(token, vaultKeys(env));
 
   await tenantStub.upsertAgentIndex({
+    system: true,
     id: agentId,
     key: workerKey,
     tokenHash,

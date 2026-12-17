@@ -1,5 +1,6 @@
 // TenantDO schema (ensureSql) and alarm jobs.
 // Moved verbatim from the TenantDO class: each function takes the instance as `t` (see ./context.ts).
+import { ensureIdentities } from "./v3.ts";
 import { ensureGoalsSchema, ensureUsersSchema } from "./obs-schema.ts";
 import type { Tenant } from "./context.ts";
 import { AUTO_TOP_UP_JOB } from "../auto-top-up.ts";
@@ -329,7 +330,9 @@ export function ensureSql(t: Tenant): void {
   ensureOtelSchema(sql);
   // `headerSealState` of each stored config (V2-L16): the key ids that sealed its MCP and webhook header values,
   // "plain" while any is plain, "" none. NULL: written by code from before sealing, not yet checked.
-  ensureColumns(sql, "definitions", [["headers_sealed_by", "TEXT"]]);
+  ensureColumns(sql, "definitions", [
+    ["headers_sealed_by", "TEXT"], ["v3_id", "TEXT"], ["v3_name", "TEXT"], ["v3_inline_session", "TEXT"],
+  ]);
   // Adapter channels (2026-12-01). Legacy rows keep these null. agent_id: a channel that answers as an existing
   // agent (2026-12-02, #1388).
   ensureColumns(sql, "channels", [
@@ -400,7 +403,10 @@ export function ensureSql(t: Tenant): void {
     ["last_run_provider_error", "TEXT"],
     ["last_run_seq", "INTEGER NOT NULL DEFAULT 0"],
     ["agent_key_lc", "TEXT"],
+    ["v3_agent_id", "TEXT"], ["v3_slug", "TEXT"], ["v3_name", "TEXT"],
+    ["v3_revision", "INTEGER"], ["v3_system", "INTEGER"], ["v3_request_hash", "TEXT"],
   ]);
+  ensureIdentities(t);
   ensureAgentKeyFolded(t);
   // V2-L13: start attributing new settlements at table creation. Old usage remains unattributed.
   if (!sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'usage_agent_daily'").toArray().length) {

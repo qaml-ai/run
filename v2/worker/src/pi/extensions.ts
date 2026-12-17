@@ -2353,6 +2353,7 @@ async function upsertChildAgent(
     const { token, tokenHash } = await mintAgentToken(tenantId, id);
     const sealedToken = await sealSecret(token, vaultKeys(env));
     await tenantStub.upsertAgentIndex({
+      system: true,
       id,
       key,
       tokenHash,

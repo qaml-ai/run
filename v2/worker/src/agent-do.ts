@@ -1,3 +1,4 @@
+import { readSessionStatus } from "./v3/status.ts";
 import { DurableObject } from "cloudflare:workers";
 import { AlarmJobs } from "./lib/alarm-jobs.ts";
 import { singleFlight } from "./lib/reliable.ts";
@@ -227,6 +228,7 @@ export class AgentDO extends DurableObject<Env> {
     return prepareRecordedCase(agent(this), tenantId, runId, cut, overrides);
   }
   getRun(runId: string, byIdempotencyKey = false, responseOffset?: number): Promise<RunRecord> { return runs.getRun(agent(this), runId, byIdempotencyKey, responseOffset); }
+  async getSessionStatus() { return readSessionStatus(agent(this)); }
   getRunState(opts?: { since?: string }): Promise<runs.RunStateRead> { return runs.getRunState(agent(this), opts); }
   getRunRepoCommits(runIds: string[]): Promise<Record<string, string>> { return runs.getRunRepoCommits(agent(this), runIds); }
   getRunsWithPendingInputs(): Promise<RunRecord[]> { return runs.getRunsWithPendingInputs(agent(this)); }
