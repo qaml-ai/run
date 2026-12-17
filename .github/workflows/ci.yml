@@ -113,6 +113,8 @@ jobs:
       - run: npm run test:ui
       - name: The next-branch scripts (promote, triage, stall) against local git fixtures
         run: if [[ -f scripts/ci/lkgr.test.mjs ]]; then node --test scripts/ci/lkgr.test.mjs; fi
+      - name: The DeepSeek swarm demo runner against its local stub server (no network)
+        run: if [[ -d v2/scripts/deepseek-swarm/test ]]; then node --test v2/scripts/deepseek-swarm/test/*.test.mjs; fi
 
   v2-build:
     needs: changes
