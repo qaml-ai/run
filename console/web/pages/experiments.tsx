@@ -376,8 +376,13 @@ export function resultWords({ control, candidate }: ExperimentResults) {
   ].filter(Boolean).join(" · ");
 }
 
-const write = (id: string, action: "go-live" | "stop" | "apply", confirm?: string) =>
-  api(`/v2/experiments/${encodeURIComponent(id)}/${action}`, { method: "POST", body: confirm ? { confirm } : undefined });
+// Each route is spelled out, so the API's route checks can match every call the console makes.
+function write(id: string, action: "go-live" | "stop" | "apply", confirm?: string) {
+  const at = encodeURIComponent(id);
+  const path = action === "go-live" ? `/v2/experiments/${at}/go-live`
+    : action === "stop" ? `/v2/experiments/${at}/stop` : `/v2/experiments/${at}/apply`;
+  return api(path, { method: "POST", body: confirm ? { confirm } : undefined });
+}
 
 /** Table heads in the preview read as data: sentence case, muted, the body's face. */
 function Head({ children, numeric, className }: { children: ReactNode; numeric?: boolean; className?: string }) {
