@@ -1161,6 +1161,8 @@ with `model_error` and is never executed. Stateless runs fail on the first empty
     fields the provider did not use. `maxContentTokens` caps each fetch at 4 characters a token. A delegated child
     applies its definition's lists bound by its parent's (allowlists intersect, blocklists add up). An agent's
     object on code from before these options is refused (`503 updating`). `null` clears it.
+  - Custom tools can set `approvalSummary?: string` (up to 500 characters) to a literal or a template such as
+    `Refund ${{amount}}`. Approval inputs and `input_required` events expose the result as `prompt.summary` when present.
   - `approvalRequired: string[]` (up to 256) names tools that wait for an approval input before they run: builtins
     (`web_fetch`, `bash`, `write`), custom tools, or MCP tools as `server__tool`. A trailing `*` matches a prefix
     (`docs__*` is a whole MCP server); `!name` exempts one exact tool from a `*` entry (`["docs__*", "!docs__search"]`

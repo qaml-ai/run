@@ -50,7 +50,7 @@ export const fields: Partial<Record<string, Fields>> = {
   replace_agent: { name: "text", ...defaults },
   create_session: { key: "text", agent: "text", idempotencyKey: "text", prompt: "text", ...defaults },
   list_sessions: {
-    ...page, agent: "text", state: "text", includeSystem: "boolean", order: "text", prefix: "text",
+    ...page, agent: "text", state: "text", includeSystem: "boolean", modelDiffers: "boolean", order: "text", prefix: "text",
     channel: "text", personId: "text", person: "text", email: "text",
   },
   delete_session: { keepRepo: "boolean" },

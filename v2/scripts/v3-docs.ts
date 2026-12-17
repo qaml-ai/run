@@ -207,7 +207,7 @@ const operations: Record<V3Operation, Operation> = {
       sessions: list(ref("Session")), total: int, complete: flag,
       counts: object({ total: int, waitingForAnswer: int, lastRunFailed: int }), failures24h: object({ runs: int, sessions: int }),
     }, "sessions", "total", "counts", "failures24h"),
-    query: { agent: { ...text, description: `Agent ID, slug or ${UNASSIGNED}` }, state, includeSystem: flag, cursor: text,
+    query: { agent: { ...text, description: `Agent ID, slug or ${UNASSIGNED}` }, state, includeSystem: flag, modelDiffers: flag, cursor: text,
       prefix: text, order: { ...text, enum: ["recent", "id"], default: "recent" }, channel: text, personId: text, person: text, email: text,
       limit: { ...int, minimum: 1, maximum: 200, default: 50 } },
   },

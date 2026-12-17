@@ -1,3 +1,4 @@
+import { normalizeApprovalSummary } from "./lib/approval.ts";
 import { parseOffsetCursor as parseMcpCursor } from "./lib/mcp-repos-bound.ts";
 import { apiError } from "./lib/error-codes.ts";
 import { OBSERVABILITY_MCP_DOC, OBSERVABILITY_MCP_INSTRUCTIONS, registerObservabilityTools } from "./hosted-mcp-observability.ts";
@@ -1191,7 +1192,7 @@ function buildElicitationParams(input: PendingInputView, can: { form: boolean; u
     return { message: String(prompt.question ?? mcpElicit.message ?? "Input required"), requestedSchema: mcpElicit.requestedSchema ?? emptySchema };
   }
   if (input.kind === "approval") {
-    const message = String(prompt.message ?? `Approve execution of tool '${String(prompt.tool ?? "tool")}'?`);
+    const message = approvalMessage(prompt);
     return { message: `${message}\n\n${clip(JSON.stringify(prompt.args ?? {}), 2_000)}`, requestedSchema: emptySchema };
   }
 
@@ -1201,6 +1202,12 @@ function buildElicitationParams(input: PendingInputView, can: { form: boolean; u
     ? { type: "string", title: "Answer", description: `${question} (${options.join(", ")})`, enum: options }
     : { type: "string", title: "Answer", description: question };
   return { message: question, requestedSchema: { type: "object", properties: { answer: answerField }, required: ["answer"] } };
+}
+
+function approvalMessage(prompt: Record<string, unknown>): string {
+  const message = String(prompt.message ?? `Approve execution of tool '${String(prompt.tool ?? "tool")}'?`);
+  const summary = normalizeApprovalSummary(prompt.summary);
+  return summary ? `${message} ${summary}` : message;
 }
 
 async function settleElicitationReply(
@@ -1236,7 +1243,7 @@ function formatInputRequiredResult(
     const prompt = input.prompt ?? {};
     const mcpElicit = prompt.elicitation as { mode?: string; url?: string } | undefined;
     if (input.kind === "approval") {
-      return `- approval ${input.id}: ${String(prompt.message ?? `Approve execution of tool '${String(prompt.tool ?? "tool")}'?`)} ${clip(JSON.stringify(prompt.args ?? {}), 1_000)}`;
+      return `- approval ${input.id}: ${approvalMessage(prompt)} ${clip(JSON.stringify(prompt.args ?? {}), 1_000)}`;
     }
     if (mcpElicit?.mode === "url" && mcpElicit.url) {
       return `- url ${input.id}: ${String(prompt.question ?? "Action required")} Open ${mcpElicit.url}, then confirm.`;

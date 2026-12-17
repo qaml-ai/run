@@ -1180,6 +1180,7 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
     t.registry.install(
       applyCodemodeCallers(
         createCamelRunHumanExtension({
+          approvalSummary: name => t.host.readConfigOrNull()?.tools?.find(tool => tool.name === name)?.approvalSummary,
           requiresApproval: (toolName) => {
             const curCfg = t.host.readConfigOrNull();
             const custom = curCfg?.tools?.find((t) => t.name === toolName);

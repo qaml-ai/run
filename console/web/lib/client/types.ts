@@ -161,7 +161,7 @@ export type Session = SessionLifecycle & {
   isRunning?: boolean; waitingForAnswer?: boolean; failedRuns24h?: number;
   lastRun?: { id: string; status: StartedStatus; at: number; error?: { code: string; providerError?: string } } | null;
 };
-export type SessionQuery = Page & { state?: Session["state"]; prefix?: string; agent?: string; order?: "id" | "recent" };
+export type SessionQuery = Page & { modelDiffers?: boolean; state?: Session["state"]; prefix?: string; agent?: string; order?: "id" | "recent" };
 export type { Message, SessionHistory } from "./transcript";
 export type SessionHistoryQuery = { id: string; before?: number | "latest"; limit?: number };
 export type PendingInput = {
@@ -178,7 +178,7 @@ export type SessionSchedule = {
 };
 export type Preview =
   | { kind: "asked"; text: string }
-  | { kind: "wants"; tool: string }
+  | { kind: "wants"; tool: string; summary?: string }
   | { kind: "said"; who: "person" | "agent"; text: string };
 export type Held = { key: string; endsAt: number };
 export type Sessions = {

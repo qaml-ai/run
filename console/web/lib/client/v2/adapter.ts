@@ -479,6 +479,7 @@ function sessions({ agents, counts, failures24h, total, nextCursor }: SessionLis
 }
 
 async function listSessions(query: SessionQuery = {}, signal?: AbortSignal) {
+  if (query.modelDiffers) throw new Error("Filtering by model difference requires v3.");
   const { agent: definitionId, prefix, order = "recent", limit = HEAD_LIMIT, cursor } = query;
   const params: Wire.AgentQuery = { limit, order, prefix, definitionId, cursor };
   const page = await request<Wire.AgentPage>(withQuery(API.agents, params), signal);

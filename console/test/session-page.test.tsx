@@ -145,6 +145,14 @@ function addNote() {
 }
 
 describe("Approval", () => {
+  it("shows the summary alongside the actual arguments", async () => {
+    const summary = "$240.00 refund on order #51302";
+    vi.mocked(api.listPendingInputs).mockResolvedValue([{ ...approval, prompt: { ...approval.prompt, summary } }]);
+    await renderPage();
+    expect(screen.getByText(summary)).toBeTruthy();
+    expect(screen.getByLabelText("Arguments for create_refund", { selector: "dl" })).toBeTruthy();
+  });
+
   it("shows the tool, arguments, time to answer and Clara's request", async () => {
     await renderPage();
     expect(screen.getByRole("heading", { name: "returns-agent wants to run create_refund" })).toBeTruthy();

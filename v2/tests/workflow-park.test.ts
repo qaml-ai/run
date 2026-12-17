@@ -573,7 +573,7 @@ test("workflow Class A parking & interactive waits (workerd E2E)", { timeout: 18
                 result: {
                   resultType: "input_required",
                   inputRequests: {
-                    confirm: { method: "agent-runtime/approval" },
+                    confirm: { method: "agent-runtime/approval", summary: " Publish changes " },
                   },
                 },
               }),
@@ -828,6 +828,7 @@ test("workflow Class A parking & interactive waits (workerd E2E)", { timeout: 18
         {
           name: "danger_op",
           description: "Protected action",
+          approvalSummary: "Check {{tag}}",
           requiresApproval: true,
           inputSchema: { type: "object", properties: { tag: { type: "string" } } },
           url: `${serverUrl}/tool/count`,
@@ -841,6 +842,8 @@ test("workflow Class A parking & interactive waits (workerd E2E)", { timeout: 18
       code: `return await wf.tool("danger_op", { tag: "appr_ok" });`,
     });
     const w1 = (await waitParked("wf-approval", s1.json.workflowId)).waiting[0].waitId as string;
+    const pending = await api("GET", "/v2/agents/wf-approval/inputs");
+    assert.equal(pending.json.workflowWaits[0].prompt.summary, "Check appr_ok");
     const missingApproved = await api("POST", `/v2/agents/wf-approval/inputs/${w1}`, { answer: "implicit" });
     assert.equal(missingApproved.status, 400);
     assert.equal(missingApproved.json.error?.code, "invalid_approval");
@@ -907,6 +910,8 @@ test("workflow Class A parking & interactive waits (workerd E2E)", { timeout: 18
     });
     const aParked = await waitParked("wf-signed-mcp", aStart.json.workflowId);
     assert.equal(aParked.waiting[0].kind, "approval");
+    const approval = await api("GET", "/v2/agents/wf-signed-mcp/inputs");
+    assert.equal(approval.json.workflowWaits[0].prompt.summary, "Publish changes");
     await api("POST", `/v2/agents/wf-signed-mcp/inputs/${aParked.waiting[0].waitId}`, { approved: true });
     const aDone = await waitTerminal("wf-signed-mcp", aStart.json.workflowId);
     assert.equal(aDone.status, "completed", JSON.stringify(aDone));

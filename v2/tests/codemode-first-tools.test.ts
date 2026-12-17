@@ -418,7 +418,7 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
             if (deleteAppCallCount === 1) {
               return reply({
                 resultType: "input_required",
-                inputRequests: { confirm_delete: { method: "agent-runtime/approval" } },
+                inputRequests: { confirm_delete: { method: "agent-runtime/approval", summary: " Delete demo-app " } },
               });
             }
             return reply({ content: [{ type: "text", text: JSON.stringify({ deleted: true, args: rpc.params?.arguments }) }] });
@@ -1606,6 +1606,7 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
     );
     assert.equal(paused.inputs.length, 1);
     assert.equal(paused.inputs[0]!.kind, "approval");
+    assert.equal((paused.inputs[0]!.prompt as { summary?: string }).summary, "Delete demo-app");
     assert.equal((paused.inputs[0]!.prompt as { tool?: string } | undefined)?.tool, "camel__delete_app");
 
     const resumed = await signedAgent.answerInput(paused.inputs[0]!.id, { approved: true });

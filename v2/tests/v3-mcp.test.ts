@@ -254,4 +254,17 @@ test("hosted MCP separates the v3 agent and session catalog from v2", async (t) 
   assert.equal((await call("get_agent", { agent: "../sessions/help" })).isError, true);
   assert.equal((await call("get_session", { session: "absent" })).json.error.code, v3ErrorCode("agent_not_found"));
   assert.deepEqual(stack.unexpectedOutbound, []);
+
+  const review = await call("create_session", {
+    key: "review", model: "mock/default", tools: [{
+      name: "refund", requiresApproval: true, approvalSummary: "{{summary}}",
+      parameters: { type: "object", properties: { summary: { type: "string" } } },
+    }],
+  });
+  assert.equal(review.isError, false, review.json.error?.code);
+  const blocked = await call("send_message", {
+    session: "review", wait: true, prompt: 'Refund [CALL:refund {"summary":" Refund $240 "}]',
+  });
+  assert.equal(blocked.json.status, "input_required", blocked.json.error?.code);
+  assert.equal((await call("list_inputs", { session: "review" })).json.runs[0].inputs[0].prompt.summary, "Refund $240");
 });

@@ -164,6 +164,21 @@ come from the tenant index and can lag the live `state`.
 sessions. `failures24h.runs` and `failures24h.sessions` cover the whole account.
 `complete` means the first page covered all matches.
 
+For “Switch to the default model”, request
+`GET /v3/sessions?agent=help&modelDiffers=true&limit=1`. Read `counts.total` for
+the console count or `total` for all matching rows including channel tests.
+Use `list_sessions({ agent: "help", modelDiffers: true })` on hosted MCP or
+`camelrun v3 sessions list --agent help --model-differs --all`.
+Collect every page before changing models. Updates shrink the result set and
+can shift offset cursors. Use each row's stored `model` as `expectedModel`.
+
+The filter compares the session snapshot with its agent's current default by
+immutable agent ID, resolving aliases and account defaults on both sides.
+Inherited and explicitly equal models match the default until the effective
+models diverge. Sessions without a surviving agent never qualify. Normal list
+visibility applies, including sessions being deleted until they leave the index.
+Run completion does not remove a session. Omit the flag or pass false for all models.
+
 ## Runs and calls
 
 - `POST /v3/sessions/{session}/messages` and `POST /v3/sessions/{session}/runs`
@@ -231,6 +246,47 @@ Attempts, tool errors, timeouts and cancelled runs do not count. A subsequent
 spend-limit or grader failure remains a failure. Grading stays in
 `outcome`. Session `handedOff` follows the latest indexed run. Filter indexed runs
 and summaries with `handedOff=true` or `handedOff=false` (a boolean in MCP).
+
+### Approval summaries
+
+An approval can include `prompt.summary` alongside `tool`, `args` and `message`. Read it on
+`runs[].inputs[]` from `GET /v3/sessions/{session}/inputs`, MCP `list_inputs` or
+`camelrun v3 sessions inputs SESSION --json`. The same prompt appears on the run,
+on `input_required` events and in webhooks that include the prompt. Check the actual
+arguments before approving. The summary can come from the model.
+
+Set `tools[].approvalSummary` on an agent or session through REST, MCP or the CLI.
+For example, pass this tool in the `--tools` JSON array.
+
+```json
+{
+  "name": "refund",
+  "requiresApproval": true,
+  "approvalSummary": "${{amount}} refund on order #{{order}}",
+  "parameters": {
+    "type": "object",
+    "properties": { "amount": { "type": "string" }, "order": { "type": "string" } },
+    "required": ["amount", "order"]
+  }
+}
+```
+
+With `amount` set to `"240.00"` and `order` set to `"51302"`, this displays
+`$240.00 refund on order #51302`. For model-written text, declare a string parameter
+named `summary` with a description explaining what to include, and set
+`approvalSummary` to `"{{summary}}"`. It remains a normal argument passed to the
+tool. No argument is added automatically. The template alone never requires approval.
+
+Templates accept literal text and top-level `{{name}}` substitutions (letters,
+digits, underscores and hyphens). Use only non-sensitive fields. Values must be
+nonblank strings, numbers or booleans. Missing or invalid values omit the whole
+summary. A signed MCP server can supply literal text in an input request with
+`{"method":"agent-runtime/approval","summary":"Refund $240"}`, including for a task.
+Templates must fit on one line. Whitespace in summaries collapses to single spaces.
+Empty summaries are omitted. Control characters other than tabs and line breaks,
+and bidirectional formatting controls, invalidate templates and signed MCP summaries.
+Unsafe substitutions omit the summary. Templates and MCP summaries over 500 UTF-16
+code units are rejected. An expansion over that limit is omitted in full.
 
 ## Reading pages
 

@@ -109,9 +109,10 @@ async function agents(c: Ctx, op: V3Operation, auth: AuthContext, tenant: Tenant
 
 async function listSessions(c: Ctx, auth: AuthContext, tenant: Tenant) {
   assertTenantScope(auth, "agent:read");
-  const { limit, agent, cursor, includeSystem, state, status, order = "recent", prefix, channel, personId, person, email } = c.req.query();
+  const { limit, agent, cursor, includeSystem, modelDiffers, state, status, order = "recent", prefix, channel, personId, person, email } = c.req.query();
   if (limit !== undefined && (!/^\d+$/.test(limit) || !Number.isSafeInteger(+limit) || +limit < 1)) invalid("Invalid limit");
   if (includeSystem !== undefined && !["true", "false", "1", "0"].includes(includeSystem)) invalid("Invalid includeSystem");
+  if (modelDiffers !== undefined && !["true", "false", "1", "0"].includes(modelDiffers)) invalid("Invalid modelDiffers");
   if (status !== undefined) invalid("Use state to filter sessions");
   if (state !== undefined && !Object.values(STATUS).some(value => value === state)) invalid("Invalid state");
   if (order !== "id" && order !== "recent") invalid("Invalid order");
@@ -123,14 +124,15 @@ async function listSessions(c: Ctx, auth: AuthContext, tenant: Tenant) {
   if (channel !== undefined && !channel.trim()) invalid("Invalid channel");
   const filters = {
     agent, includeSystem: includeSystem === "true" || includeSystem === "1",
+    modelDiffers: modelDiffers === "true" || modelDiffers === "1",
     prefix: prefix?.trim(), channel: channel?.trim(),
     personId: address === undefined ? participant?.trim() : undefined, email: address?.trim(),
   };
-  const page = await tenant.listV3Sessions({
+  const { modelDiffers: applied, ...page } = await tenant.listV3Sessions({
     ...filters, order, cursor, limit: limit ? Number(limit) : undefined,
   });
   // A pre-parity TenantDO ignores the new filters. Never present its unfiltered rows as matches.
-  if (!page.counts) throw apiError("do_update_pending", "Session index is updating");
+  if (!page.counts || (filters.modelDiffers && !applied)) throw apiError("do_update_pending", "Session index is updating");
   // Filter within the cursor window. Sparse matches can yield an empty page with a continuation.
   const sessions = await mapWithConcurrency(page.sessions, 6, async ({ live, ...session }) => ({
     ...session, state: live ? await liveSessionStatus(getAgentStub(c.env, session.id)) : STATUS.idle,

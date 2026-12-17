@@ -186,7 +186,7 @@ export class CamelRunV3 {
   readonly sessions = {
     create: (body: CreateSession = {}, options?: { idempotencyKey?: string }) =>
       this.request<Session & { created: boolean; sessionToken?: string; run?: Run }>("create_session", { ...options, body }),
-    list: (query?: { agent?: string; state?: SessionState; includeSystem?: boolean; limit?: number; cursor?: string;
+    list: (query?: { agent?: string; state?: SessionState; includeSystem?: boolean; modelDiffers?: boolean; limit?: number; cursor?: string;
       order?: "id" | "recent"; prefix?: string; channel?: string; person?: string; personId?: string; email?: string }) =>
       this.request<{ sessions: SessionListItem[]; total: number; complete: boolean; nextCursor: string | null;
         counts: { total: number; waitingForAnswer: number; lastRunFailed: number };

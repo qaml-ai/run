@@ -15,11 +15,14 @@ The protocol is in the [v2 API reference](../../v2/docs/API_V2.md) (`POST /v2/ag
 - **Approvals.** A custom tool with `requiresApproval: true`, or any tool named in the agent's `approvalRequired`
   (builtins such as `bash`, `write` or `web_fetch`, custom tools, MCP tools as `server__tool`, a trailing `*` for a
   prefix and `!name` to exempt one tool), waits for an approval before each call. Its input has `kind: "approval"`
-  and `prompt: { tool, args, message }`.
+  and `prompt: { tool, args, message, summary? }`. A custom tool can set `approvalSummary` to text such as
+  `Refund ${{amount}}` or `{{summary}}` for a string argument supplied by the model. See
+  [approval summaries](../v3/README.md#approval-summaries).
 - **Client tools.** A custom tool with `client: true` and no `url`, when no WebSocket client registered it, parks on a
   `question` input whose `prompt` is `{ clientTool: true, tool, args }`. The answer is the tool result.
 - **MCP servers.** An MCP server with `auth: { type: "runtime" }` can ask for an approval or an elicitation (a form
-  or a URL to open). An elicitation is a `question` input with `prompt: { tool, question, elicitation }`.
+  or a URL to open). The server can send `{"method":"agent-runtime/approval","summary":"Refund $240"}`
+  in `inputRequests`. An elicitation is a `question` input with `prompt: { tool, question, elicitation }`.
 
 ## Answering
 

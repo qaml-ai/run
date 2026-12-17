@@ -13,6 +13,13 @@ import { main } from "../src/cli.ts";
 import { parseV3, requestOptions } from "../src/v3-options.ts";
 
 describe("v3 command options", () => {
+  it("sends approval templates through --tools", () => {
+    const tools = [{ name: "refund", requiresApproval: true, approvalSummary: "${{amount}} refund" }];
+    for (const op of ["create_agent", "replace_agent", "update_agent", "create_session"] as const) {
+      assert.deepEqual(requestOptions(op, parseV3(["--tools", JSON.stringify(tools)]).flags, []).body, { tools });
+    }
+  });
+
   it("sets, clears or inherits handoff tools on agents and new sessions", () => {
     for (const op of ["create_agent", "replace_agent", "update_agent", "create_session"] as const) {
       const options = (...args: string[]) => requestOptions(op, parseV3(args).flags, []).body!;
@@ -105,9 +112,14 @@ describe("v3 CLI and HTTP", () => {
       res.end(JSON.stringify({ rows: sqlRows }));
       return;
     }
+    if (path === "/v3/sessions/review/inputs") {
+      res.end(JSON.stringify({ runs: [{ id: "r", inputs: [{ kind: "approval", prompt: { tool: "refund", summary: "Refund $240" } }] }] }));
+      return;
+    }
     if (path === "/v3/sessions") {
       if (req.method === "POST") res.end(JSON.stringify({ id: "s", state: "idle", sessionToken: "hidden" }));
       else res.end(JSON.stringify({
+        counts: { total: 1 },
         sessions: query.cursor ? [{ key: "ticket-41", state: "waiting", handedOff: false, handoffTools: ["transfer"] }] : [],
         scope: { filters: { state: query.state } }, coverage: { sampled: false, truncated: !query.cursor },
         nextCursor: query.cursor ? null : "a+/= &",
@@ -155,15 +167,16 @@ describe("v3 CLI and HTTP", () => {
     const before = requests.length;
     const { stdout, stderr } = await promisify(execFile)(process.execPath, [
       "--experimental-strip-types", "--disable-warning=ExperimentalWarning", fileURLToPath(new URL("../src/bin.ts", import.meta.url)),
-      "v3", "sessions", "list", "--state", "waiting", "--limit", "1", "--include-system", "--all", "--json",
+      "v3", "sessions", "list", "--state", "waiting", "--limit", "1", "--include-system", "--model-differs", "--all", "--json",
     ], { env: { CAMELRUN_API_KEY: "local", CAMELRUN_API_URL: url, CAMELRUN_URL: "http://127.0.0.1:1", CAMELRUN_CONFIG: "/dev/null" } });
     assert.equal(stderr, "");
     const pages = JSON.parse(stdout);
     assert.equal(pages.length, 2);
+    assert.equal(pages[0].counts.total, 1);
     assert.equal(pages[1].sessions[0].key, "ticket-41");
     assert.equal(pages[0].coverage.truncated, true);
     assert.equal(pages[1].scope.filters.state, "waiting");
-    const filters = { state: "waiting", limit: "1", includeSystem: "true" };
+    const filters = { state: "waiting", limit: "1", includeSystem: "true", modelDiffers: "true" };
     assert.deepEqual(requests.slice(before).map(r => r.query), [filters, { ...filters, cursor: "a+/= &" }]);
   });
 
@@ -201,6 +214,12 @@ describe("v3 CLI and HTTP", () => {
     assert.equal(lines[0].indexOf("count"), lines[1].indexOf("2"));
     assert.equal(lines[0].indexOf("count"), lines[2].indexOf("1"));
     assert.deepEqual(JSON.parse((await cli([...args, "--json"])).out).rows, sqlRows);
+  });
+
+  it("shows approval summaries in session inputs and preserves JSON", async () => {
+    const args = ["sessions", "inputs", "review"];
+    assert.match((await cli(args)).out, /Refund \$240/);
+    assert.equal(JSON.parse((await cli([...args, "--json"])).out).runs[0].inputs[0].prompt.summary, "Refund $240");
   });
 
   it("sends handoff settings and filters over HTTP and shows receipts in tables and JSON", async () => {

@@ -458,6 +458,9 @@ function WaitingPanel({ live, session, job, who, mine, messages, pausedAt, answe
         `expires ${expiryWords(input.expiresAt, now)} if no one answers`,
       ]} />
 
+      {input.kind === "approval" && typeof input.prompt.summary === "string" && (
+        <p className="mt-4 break-words"><bdi>{input.prompt.summary}</bdi></p>
+      )}
       {!answerable ? (
         <p className="text-muted-foreground mt-4 text-[13px]/5">
           Your app answers this one through the API, so it can't be answered here.{" "}
