@@ -17,6 +17,7 @@ export interface GuardCopy {
 }
 
 interface Guard extends GuardCopy {
+  beforeUnload: (event: BeforeUnloadEvent) => void;
   blocks: (to: string) => boolean;
   /** Blocks without asking: a save is on its way, and what follows it decides. */
   holds: () => boolean;
@@ -73,10 +74,10 @@ function ask(guard: Guard, proceed: () => void) {
   }, guard);
 }
 
-function go(to: string, replace: boolean) {
+function go(to: string, replace: boolean, state?: Record<string, unknown>) {
   const url = BASE + to;
-  if (replace) history.replaceState(stamped(null, position), "", url);
-  else history.pushState(stamped(null, ++position), "", url);
+  if (replace) history.replaceState(stamped(state, position), "", url);
+  else history.pushState(stamped(state, ++position), "", url);
   lastUrl = here();
   internal = true;
   try {
@@ -86,10 +87,30 @@ function go(to: string, replace: boolean) {
   }
 }
 
-export function navigate(to: string, { replace = false }: { replace?: boolean } = {}) {
+function guarded(to: string, proceed: () => void) {
   const guard = blocking(to.split(/[?#]/)[0].replace(/\/+$/, ""));
-  if (guard) ask(guard, () => go(to, replace));
-  else go(to, replace);
+  if (guard) ask(guard, proceed);
+  else proceed();
+}
+
+export function navigate(to: string, { replace = false, state }: {
+  replace?: boolean; state?: Record<string, unknown>;
+} = {}) {
+  guarded(to, () => go(to, replace, state));
+}
+
+/** Commit only after the same checks as a Home link. Stay in this document if persistence failed. */
+export function navigateHome(persist: () => boolean | Promise<boolean>, onFallback?: () => void) {
+  guarded("", async () => {
+    if (!await persist()) {
+      go("", true);
+      onFallback?.();
+      return;
+    }
+    // Discard already confirmed this navigation. Don't ask again at unload.
+    for (const guard of guards) removeEventListener("beforeunload", guard.beforeUnload);
+    location.replace(BASE);
+  });
 }
 
 // Back and Forward: this listener is added when the module loads, before any page listens, so a blocked move can be
@@ -153,6 +174,10 @@ export function useNavigationGuard(when: boolean, { allows, holds, ...copy }: Gu
   useEffect(() => {
     if (!when) return;
     const guard: Guard = {
+      beforeUnload(event) {
+        event.preventDefault();
+        event.returnValue = "";
+      },
       get title() { return latest.current.copy.title; },
       get description() { return latest.current.copy.description; },
       blocks: to => !latest.current.allows?.(to),
@@ -161,14 +186,10 @@ export function useNavigationGuard(when: boolean, { allows, holds, ...copy }: Gu
     // A page can tidy its address with replaceState (agents?new=1, a filter): a blocked Back puts back this one.
     lastUrl = here();
     guards.add(guard);
-    const beforeUnload = (event: BeforeUnloadEvent) => {
-      event.preventDefault();
-      event.returnValue = "";
-    };
-    addEventListener("beforeunload", beforeUnload);
+    addEventListener("beforeunload", guard.beforeUnload);
     return () => {
       guards.delete(guard);
-      removeEventListener("beforeunload", beforeUnload);
+      removeEventListener("beforeunload", guard.beforeUnload);
       if (asking === guard) setPending(undefined);
     };
   }, [when]);

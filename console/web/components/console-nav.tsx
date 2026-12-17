@@ -19,7 +19,7 @@ export const navItem = (active: boolean) =>
       : "text-muted-foreground hover:bg-muted hover:text-foreground",
   );
 
-function NavLink({ item, to = item.to, active, needsYou }: { item: NavItem; to?: string; active: boolean; needsYou?: number }) {
+export function NavLink({ item, to = item.to, active, needsYou }: { item: NavItem; to?: string; active: boolean; needsYou?: number }) {
   return (
     <Link to={to} aria-current={active ? "page" : undefined} className={navItem(active)}>
       <item.icon aria-hidden="true" className="size-4 shrink-0" />

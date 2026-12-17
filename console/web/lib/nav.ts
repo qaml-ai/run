@@ -62,7 +62,14 @@ export const AGENT_TABS = ["runs", "evals", "files", "schedules", "settings"] as
 /** A repository's page has URL tabs; no tab is Files. */
 export const REPO_TABS = ["files", "history"] as const;
 
+export const HOME_TABS = {
+  overview: "Overview", usage: "Usage", spend: "Spend", issues: "Issues", outcomes: "Outcomes",
+} as const;
+export type HomeTab = keyof typeof HOME_TABS;
+type Options = { preview?: boolean };
+
 export type Page =
+  | "home" | "agents-next" | "agent-next" | "sessions" | "session"
   | "overview" | "start" | "agents" | "agent" | "evals" | "usage" | "experiments" | "definitions" | "repos" | "repo"
   | "channels" | "webhooks" | "credentials" | "account" | "api-keys" | "models" | "billing" | "team" | "not-found";
 
@@ -77,6 +84,7 @@ export interface Route {
   /** The agent's or repository's id, and its URL tab. */
   id?: string;
   tab?: string;
+  homeTab?: HomeTab;
   /** The place, for the browser tab's title. */
   title: string;
 }
@@ -90,19 +98,37 @@ const NOT_FOUND: Route = { page: "not-found", area: "console", title: "Page not 
  */
 export function inviteToken(path: string): string | undefined {
   const match = /^invite\/([^/]+)$/.exec(path);
-  if (!match) return undefined;
+  return match ? decodeSegment(match[1]) : undefined;
+}
+
+function decodeSegment(segment: string) {
   try {
-    return decodeURIComponent(match[1]);
+    return decodeURIComponent(segment);
   } catch {
-    // A link cut off mid-escape ("%E2%8") still opens the invite page, which says the link doesn't work.
-    return match[1];
+    // Keep a link cut off mid-escape ("%E2%8") from throwing during routing.
+    return segment;
   }
 }
 
 /** What a path (relative to /console/, no trailing slash) shows. Unknown paths are not found. */
-export function routeFor(path: string): Route {
+export function routeFor(path: string, { preview = false }: Options = {}): Route {
   const [section = "", id, tab, ...extra] = path.split("/");
   if (extra.length) return NOT_FOUND;
+  if (preview) {
+    const homeTab = (path || "overview") as HomeTab;
+    if (Object.hasOwn(HOME_TABS, homeTab)) {
+      const title = homeTab === "overview" ? "Home" : `${HOME_TABS[homeTab]} · Home`;
+      return { page: "home", area: "console", nav: "", homeTab, title };
+    }
+    if (path === "agents") return { page: "agents-next", area: "console", nav: "agents", title: "Agents" };
+    if (section === "agents" && id && tab === undefined) {
+      return { page: "agent-next", area: "console", nav: "agents", id: decodeSegment(id), title: "Agents" };
+    }
+    if (path === "sessions") return { page: "sessions", area: "console", nav: "sessions", title: "Sessions" };
+    if (section === "sessions" && id && (tab === undefined || (AGENT_TABS as readonly string[]).includes(tab))) {
+      return { page: "session", area: "console", nav: "sessions", id: decodeSegment(id), tab, title: "Sessions" };
+    }
+  }
   const one = (page: Page, nav: string | undefined, title: string): Route =>
     id === undefined ? { page, area: "console", nav, title } : NOT_FOUND;
   switch (section) {
@@ -174,11 +200,24 @@ function movedSettingsPage(value: string | null) {
 
 /**
  * Where an old or shorthand URL now lives, or undefined when it is current.
- * `path` is relative to /console/, `search` includes its `?`. The query always travels along
+ * `path` is relative to /console/, `search` includes its `?`. Legacy shorthand redirects keep the query
  * (Stripe's checkout returns to /console/billing?checkout=…).
  */
-export function redirectFor(path: string, search: string, hash = ""): string | undefined {
-  const [section, id] = path.split("/");
+export function redirectFor(path: string, search: string, hash = "", { preview = false }: Options = {}): string | undefined {
+  const [section, id, tab] = path.split("/");
+  if (preview) {
+    const query = new URLSearchParams(search);
+    if (path === "definitions") return "agents";
+    if (path === "agents") return query.has("show") || query.get("new") === "1" ? "" : undefined;
+    if (path === "usage" && (query.has("days") || query.has("tab")) && !query.has("range")) return "";
+    if (section === "agents" && id && routeFor(path).page === "agent") {
+      // A marked definition is a preview link even when its slug looks like a runtime ID.
+      if (decodeSegment(id).startsWith("agt_") && query.get("definition") !== "1") {
+        return "sessions/" + path.slice("agents/".length) + search + hash;
+      }
+      if (tab) return "";
+    }
+  }
   // Needs you became Waiting: old links open the Waiting filter.
   if (path === "agents") {
     const query = new URLSearchParams(search);
@@ -209,11 +248,17 @@ export function redirectFor(path: string, search: string, hash = ""): string | u
   return undefined;
 }
 
+export const DRAWER_PARAMS = ["run", "issue", "person", "goal", "runs"] as const;
+
+export function ownsDrawers({ page }: Route) {
+  return page === "home" || page === "agents-next" || page === "agent-next" || page === "sessions" || page === "session";
+}
+
 /** The browser tab's title: the page's place, then camelRun ("API keys · camelRun"). */
-export function documentTitle(path: string, home = false, name?: string) {
-  const route = routeFor(path);
+export function documentTitle(path: string, home = false, name?: string, options?: Options) {
+  const route = routeFor(path, options);
   // A named page's tab leads, so its browser tabs tell apart: "Runs · support-triage · Agents · camelRun".
-  const tab = name && route.tab ? TAB_TITLES[route.tab] : undefined;
+  const tab = name && route.page !== "session" && route.tab ? TAB_TITLES[route.tab] : undefined;
   return [tab, name, home ? "Get started" : route.title, "camelRun"].filter(Boolean).join(" · ");
 }
 

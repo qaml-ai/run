@@ -1,4 +1,4 @@
-import { useRef, type ReactNode } from "react";
+import { Component, Suspense, useRef, type ReactNode } from "react";
 import { ArrowRight, Menu, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent } from "@/components/ui/collapsible";
@@ -11,10 +11,20 @@ import type { Billing, Me } from "@/lib/api";
 import type { Route } from "@/lib/nav";
 import type { Step } from "@/lib/onboarding";
 import { Link } from "@/lib/router";
-import { cn } from "@/lib/utils";
+import { cn, lazyNamed } from "@/lib/utils";
+
+const PreviewNav = lazyNamed(() => import("@/components/preview-nav"), "PreviewNav");
+
+// The logo and account menu (including Turn off the preview) stay usable if this chunk fails.
+class PreviewNavBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+  static getDerivedStateFromError() { return { failed: true }; }
+  render() { return this.state.failed ? null : this.props.children; }
+}
 
 export interface SidebarProps {
   route: Route;
+  preview?: boolean;
   me: Me;
   billing?: Billing;
   /** The `to` of the current main or settings item, if any. */
@@ -81,11 +91,11 @@ function SetupCard({ steps, active }: { steps?: Step[]; active: boolean }) {
 }
 
 /** The sidebar's whole column, for the desktop aside and the mobile sheet alike. */
-export function SidebarContent({ route, me, billing, current, overviewTo, setup, starting, needsYou, nudge, end }: SidebarProps & { end?: ReactNode }) {
+export function SidebarContent({ route, me, billing, current, overviewTo, setup, starting, needsYou, preview, nudge, end }: SidebarProps & { end?: ReactNode }) {
   return (
     <div className="flex h-full flex-col">
       <div className="flex h-14 shrink-0 items-center px-5">
-        <Link to="" aria-label="camelRun home" className="focus-visible:ring-ring -m-1 p-1 outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-background">
+        <Link to={preview ? overviewTo : ""} aria-label="camelRun home" className="focus-visible:ring-ring -m-1 p-1 outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-background">
           <RunLogo />
         </Link>
         {end}
@@ -96,7 +106,11 @@ export function SidebarContent({ route, me, billing, current, overviewTo, setup,
         ) : (
           <>
             <SetupCard steps={setup} active={starting} />
-            <MainNav current={current} overviewTo={overviewTo} needsYou={needsYou} />
+            {preview
+              ? <PreviewNavBoundary>
+                  <Suspense fallback={null}><PreviewNav current={current} overviewTo={overviewTo} /></Suspense>
+                </PreviewNavBoundary>
+              : <MainNav current={current} overviewTo={overviewTo} needsYou={needsYou} />}
             <div className="relative min-h-6 flex-1">{nudge}</div>
             <FootNav />
           </>
@@ -105,7 +119,7 @@ export function SidebarContent({ route, me, billing, current, overviewTo, setup,
       <div className="border-sidebar-border flex shrink-0 flex-col gap-1 border-t p-3">
         {/* A link to Billing in every state; Add credit lives in the page's notice, not here. */}
         <CreditRow billing={billing} />
-        <AccountMenu me={me} />
+        <AccountMenu me={me} preview={preview} />
       </div>
     </div>
   );
@@ -115,7 +129,9 @@ export function SidebarContent({ route, me, billing, current, overviewTo, setup,
  * Under 1024px: a 56px bar with the menu button, the logo and the credit chip. While agents need you, the menu button
  * wears the nav's ink square, so the count inside isn't a surprise.
  */
-export function MobileTopBar({ billing, needsYou, onOpenNav }: { billing?: Billing; needsYou?: number; onOpenNav: () => void }) {
+export function MobileTopBar({ billing, needsYou, homeTo = "", onOpenNav }: {
+  billing?: Billing; needsYou?: number; homeTo?: string; onOpenNav: () => void;
+}) {
   return (
     <header className="bg-sidebar border-sidebar-border sticky top-0 z-30 flex h-14 shrink-0 items-center border-b pr-4 pl-2 sm:pr-6 sm:pl-4 lg:hidden">
       <Button
@@ -128,7 +144,7 @@ export function MobileTopBar({ billing, needsYou, onOpenNav }: { billing?: Billi
         <Menu className="size-5" />
         {!!needsYou && <span aria-hidden="true" className="bg-foreground absolute top-2 right-2 size-1.5" />}
       </Button>
-      <Link to="" aria-label="camelRun home" className="focus-visible:ring-ring ml-1 p-1 outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-background">
+      <Link to={homeTo} aria-label="camelRun home" className="focus-visible:ring-ring ml-1 p-1 outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-background">
         <RunLogo />
       </Link>
       <div className="ml-auto">
