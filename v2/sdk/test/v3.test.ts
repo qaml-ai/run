@@ -41,7 +41,7 @@ test("v3 preserves inline creation, nested and indexed reads, cursors and JSON e
   assert.equal(session.state, "idle");
   await client.sessions.create({ instructions: "Help" }, { idempotencyKey: "retry" });
   await client.sessions.list({ state: "queued" });
-  const page = await client.sessions.list({ state: "waiting", includeSystem: false });
+  const page = await client.sessions.list({ state: "waiting", includeSystem: false, modelDiffers: true });
   assert.equal(page.nextCursor, "a/b");
   const run = await client.runs.start(session.id, { prompt: "Hello", wait: false });
   assert.equal(run.sessionId, session.id);
@@ -58,7 +58,7 @@ test("v3 preserves inline creation, nested and indexed reads, cursors and JSON e
     ["POST", "/v3/sessions", { agent: "agent_help" }, undefined],
     ["POST", "/v3/sessions", { instructions: "Help" }, "retry"],
     ["GET", "/v3/sessions?state=queued", undefined, undefined],
-    ["GET", "/v3/sessions?state=waiting&includeSystem=false", undefined, undefined],
+    ["GET", "/v3/sessions?state=waiting&includeSystem=false&modelDiffers=true", undefined, undefined],
     ["POST", "/v3/sessions/agt_1/runs", { prompt: "Hello", wait: false }, undefined],
     ["GET", "/v3/sessions/agt_1/runs/run_1", undefined, undefined],
     ["GET", "/v3/runs/run_1/calls?responseOffset=0", undefined, undefined],

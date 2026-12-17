@@ -46,7 +46,7 @@ accepts `--json`. Raw `--query`, `--config` and `--data` still work.
 | `update_agent` | `camelrun v3 agents update <agent>` | Body | Selected defaults, `--name`, `--handoff-tools '[]'` to clear |
 | `delete_agent` | `camelrun v3 agents delete <agent> --yes` | Direct | Confirmed deletion, sessions kept |
 | `create_session` | `camelrun v3 sessions create` | Body + retry key | `--agent`, `--key`, `--handoff-tools`, `--idempotency-key` |
-| `list_sessions` | `camelrun v3 sessions list` | Query | `--agent`, `--state`, `--person`, `--include-system`, `--all` |
+| `list_sessions` | `camelrun v3 sessions list` | Query | `--agent`, `--state`, `--person`, `--include-system`, `--model-differs`, `--all` |
 | `get_session` | `camelrun v3 sessions get <session>` | Direct | Settings, state and latest indexed `handedOff` |
 | `delete_session` | `camelrun v3 sessions delete <session> --yes` | Query | `--keep-repo` |
 | `get_session_deletion` | `camelrun v3 sessions deletion <session>` | Direct | Deletion progress |

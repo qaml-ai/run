@@ -13,8 +13,10 @@ test("v3 session search, counts and last run agree with the tenant directory", {
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const worker = await startAgentWorker(dir, {
     name: "v3-session-reads", main: "fixtures/obs-errors-calls-worker.ts",
-    vars: { VAULT_SECRET: "v3-test-fixture", DEFAULT_MODEL: "mock/default", ALLOW_MOCK_MODELS: "1" },
+    vars: { VAULT_SECRET: "v3-test-fixture", DEFAULT_MODEL: "mock/default", ALLOW_MOCK_MODELS: "1",
+      DURABLE_TASK_ENGINE: "cloudflare_workflows" },
     ...agentBindings({ lineage: true, buckets: true, codemode: true }),
+    workflows: [{ name: "session-reads-delete", binding: "AGENT_DELETION_WORKFLOW", class_name: "AgentDeletionWorkflow" }],
   });
   t.after(() => worker.dispose());
   const origin = (await worker.url).origin;
@@ -120,6 +122,46 @@ test("v3 session search, counts and last run agree with the tenant directory", {
   for (const q of ["order=bad", "channel=", "personId=customer&email=a@b", "person=", "email=bad"]) {
     await api("/v3/sessions?" + q, "GET", undefined, 400);
   }
+  await api("/v3/sessions?modelDiffers=yes", "GET", undefined, 400);
+  const parent = await api("/v3/agents", "POST", { slug: "models", model: "mock/default" });
+  const create = (key: string, model?: string) => api("/v3/sessions", "POST", { key, agent: parent.id, model });
+  await create("snapshot");
+  await create("equal", "mock/default");
+  await create("account", "camelrun/default");
+  const differing = "agent=models&modelDiffers=true";
+  assert.equal((await list(differing)).total, 0);
+  await create("other1", "mock/other");
+  await create("other2", "mock/other");
+  const first = await list(differing + "&order=id&limit=1");
+  assert.equal(first.scope.filters.modelDiffers, true);
+  assert.equal(first.counts.total, 2);
+  assert.equal(first.sessions.length, 1);
+  const second = await list(differing + "&order=id&limit=1&cursor=" + first.nextCursor);
+  assert.deepEqual([first.sessions[0].key, second.sessions[0].key].sort(), ["other1", "other2"]);
+  assert.equal(second.nextCursor, null);
+  assert.equal((await list("agent=models&modelDiffers=false")).total, 5);
+  const filtered = await mcp.call("list_sessions", { agent: parent.id, modelDiffers: true, order: "id" });
+  assert.equal(filtered.json.counts.total, 2);
+  assert.deepEqual(filtered.json.sessions, [...first.sessions, ...second.sessions]);
+  assert.equal((await list(differing + "&prefix=other1")).total, 1);
+  await api("/v3/agents/models", "PATCH", { model: "mock/other" });
+  assert.deepEqual((await list(differing)).sessions.map((s: { key: string }) => s.key).sort(), ["account", "equal", "snapshot"]);
+  await api("/v3/sessions/equal", "DELETE");
+  await until(() => list(differing), p => p.counts.total === 2, "session removed from index");
+  await api("/v3/sessions/snapshot/model", "PATCH", { expectedModel: "mock/default", model: "mock/other" });
+  assert.equal((await list(differing)).counts.total, 1);
+  await api("/v3/agents/models", "DELETE");
+  await api("/v3/agents", "POST", { slug: "models", model: "mock/new" });
+  assert.equal((await list("agent=" + parent.id + "&modelDiffers=1")).total, 0);
+  await api("/v3/agents/models", "PUT", { builtins: [] });
+  await api("/v3/sessions", "POST", { key: "implicit", agent: "models" });
+  await api("/v3/sessions", "POST", { key: "explicit", agent: "models", model: "mock/default" });
+  assert.equal((await list(differing)).total, 0);
+  await api("/v3/agents/support", "PATCH", { model: "mock/new" });
+  const changed = await list("channel=http&modelDiffers=1");
+  assert.equal(changed.total, 4);
+  assert.equal(changed.counts.total, 3);
+
   await api("/v2/users/customer", "DELETE");
   assert.equal((await list("email=one@example.org")).total, 0);
   assert.equal((await list("personId=customer")).total, 0);

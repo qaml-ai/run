@@ -85,7 +85,9 @@ function fields(): Partial<Record<V3Operation, z.ZodRawShape>> {
     },
     list_sessions: {
       ...page, agent: text.describe(`Agent ID, slug or ${UNASSIGNED}.`),
-      state: z.enum(STATUS).optional(), includeSystem: flag, order: z.enum(["recent", "id"]).optional(),
+      state: z.enum(STATUS).optional(), includeSystem: flag,
+      modelDiffers: flag.describe("Only sessions with a different effective model from their current agent. counts.total excludes channel tests."),
+      order: z.enum(["recent", "id"]).optional(),
       prefix: text, channel: text, personId: text, person: text, email: text,
     },
     delete_session: { keepRepo: flag },

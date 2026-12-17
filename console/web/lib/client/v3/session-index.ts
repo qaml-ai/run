@@ -7,8 +7,8 @@ import type { SessionPage, SessionRow } from "./wire";
 // The shell's head and walked pages. agent-index.ts's HEAD_LIMIT must stay equal (a test checks it).
 export const INDEX_LIMIT = 200;
 
-export function sessionsPath({ agent, prefix, state, order = "recent", limit = INDEX_LIMIT, cursor }: SessionQuery = {}) {
-  return withQuery(API.sessions, { limit, order, prefix, agent, state, cursor });
+export function sessionsPath({ agent, prefix, state, modelDiffers, order = "recent", limit = INDEX_LIMIT, cursor }: SessionQuery = {}) {
+  return withQuery(API.sessions, { limit, order, prefix, agent, state, modelDiffers, cursor });
 }
 
 export function sessionState(state: AgentSummary["state"]): Session["state"] {

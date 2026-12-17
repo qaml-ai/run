@@ -5,6 +5,7 @@ import { apiError } from "../lib/error-codes.ts";
 import { assertNoStoredCredentials } from "../v3/credential-guard.ts";
 import { headerSealState, openConfigHeaders, sealConfigHeaders } from "../lib/tool-header-seal.ts";
 import { isAgentId, newAgentId, newAgentSlug, UNASSIGNED, UNTITLED_AGENT, v3ErrorCode } from "../v3/model.ts";
+import { VIRTUAL_MODEL_ALIASES } from "../model-ids.ts";
 import type { AgentUpsertInput } from "../types.ts";
 import { requireProfile } from "./accounts.ts";
 import { ADMISSION_SLOT_TTL_MS } from "./admission-queue.ts";
@@ -17,7 +18,7 @@ import { parsePaginationCursor } from "./shared.ts";
 export interface V3AgentOptions { id?: string; name?: string; updatedAt?: number; withoutCredentials?: boolean }
 export interface V3SessionOptions { agentId?: string; requestHash: string; withoutCredentials?: boolean }
 export interface V3ListOptions {
-  agent?: string; includeSystem?: boolean; limit?: number; cursor?: string;
+  agent?: string; includeSystem?: boolean; modelDiffers?: boolean; limit?: number; cursor?: string;
   prefix?: string; order?: "id" | "recent"; channel?: string; personId?: string; email?: string;
 }
 
@@ -133,11 +134,12 @@ type Session = AgentIndexRow & {
   v3_system: number; v3_agent_id: string | null; v3_revision: number | null;
   v3_slug: string | null; name: string | null; v3_request_hash: string | null; v3_pending: number | null;
 };
+const sessionSource = "FROM agents_index s LEFT JOIN definitions d ON s.v3_agent_id=d.v3_id";
 const sessionsSql = `SELECT s.id, s.agent_key, s.model, s.created_at, s.updated_at, s.v3_system, s.v3_deleting, s.last_run_status,
   s.key_scope, s.repo_id, s.branch, s.definition_slug, s.last_run_id, s.last_run_at, s.last_run_error_code, s.last_run_provider_error,
   s.v3_handoff_tools, (SELECT handoff_json IS NOT NULL FROM runs_index WHERE run_id=s.last_run_id) AS handed_off,
   s.v3_agent_id, COALESCE(s.v3_slug, s.definition_slug) AS v3_slug, s.v3_revision, s.v3_request_hash, s.v3_pending, COALESCE(d.v3_name, s.v3_name, s.v3_slug) AS name
-  FROM agents_index s LEFT JOIN definitions d ON s.v3_agent_id=d.v3_id`;
+  ${sessionSource}`;
 
 function session(row: Session) {
   return {
@@ -233,11 +235,22 @@ export async function listV3Sessions(t: Tenant, opts: V3ListOptions) {
     )`);
     args.push(JSON.stringify([...identities]));
   }
+  // Compare the snapshot with the current parent by immutable ID. Resolve both sides
+  // like agentListMapper, including the tenant default and virtual aliases.
+  if (opts.modelDiffers) {
+    const fallback = args.push(defaultModel);
+    const aliases = Object.entries({ ...VIRTUAL_MODEL_ALIASES, "camelrun/default": defaultModel })
+      .map(([key, value]) => `WHEN ?${args.push(key)} THEN ?${args.push(value)}`).join(" ");
+    const effective = (column: string) =>
+      `CASE trim(${column}) ${aliases} ELSE COALESCE(NULLIF(trim(${column}), ''), ?${fallback}) END`;
+    where.push(`d.v3_id IS NOT NULL AND ${effective("s.model")} <> ${effective("json_extract(d.config_json, '$.model')")}`);
+  }
   const filter = where.join(" AND ");
   const order = (alias: string) => opts.order === "id" ? `${alias}.id ASC` : `${alias}.updated_at DESC, ${alias}.id DESC`;
   // The cursor walks every indexed match. As in v2, console counts exclude channel test sessions (V2-L26).
   const { matches: total, ...counts } = sql.exec<{ matches: number; total: number; waitingForAnswer: number; lastRunFailed: number }>(
-    `WITH matched AS (SELECT s.id, s.last_run_status, ${listedAgentSql("s.agent_key")} AS listed FROM agents_index s WHERE ${filter})
+    `WITH matched AS (SELECT s.id, s.last_run_status, ${listedAgentSql("s.agent_key")} AS listed
+      ${opts.modelDiffers ? sessionSource : "FROM agents_index s"} WHERE ${filter})
      SELECT COUNT(*) AS matches, COUNT(*) FILTER (WHERE listed) AS total,
        COUNT(*) FILTER (WHERE last_run_status='input_required' AND listed) AS waitingForAnswer,
        COUNT(*) FILTER (WHERE last_run_status='failed' AND listed
@@ -267,7 +280,7 @@ export async function listV3Sessions(t: Tenant, opts: V3ListOptions) {
     };
   });
   return {
-    sessions, total, counts, failures24h: { runs: failures24h.runs, sessions: failures24h.agents },
+    modelDiffers: opts.modelDiffers, sessions, total, counts, failures24h: { runs: failures24h.runs, sessions: failures24h.agents },
     nextCursor: offset + limit < total ? String(offset + limit) : null,
   };
 }

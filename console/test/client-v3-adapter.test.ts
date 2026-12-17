@@ -112,8 +112,8 @@ it("reads agents by slug and maps inherited agents and rosters", async () => {
 it("translates session filters, failure details, history and the last run", async () => {
   const row = { ...session, state: "active", isRunning: true, handedOff: true } as const;
   reply({ ...sessionPage, sessions: [row], nextCursor: "1", total: 3, complete: false } satisfies Wire.SessionPage);
-  const page = await listSessions({ agent: "support", prefix: "ticket", limit: 1 });
-  expect(last("sessions").query).toEqual({ agent: "support", order: "recent", prefix: "ticket", limit: "1" });
+  const page = await listSessions({ agent: "support", prefix: "ticket", modelDiffers: true, limit: 1 });
+  expect(last("sessions").query).toEqual({ agent: "support", order: "recent", prefix: "ticket", modelDiffers: "true", limit: "1" });
   expect(page).toMatchObject({
     sessions: [{ agent: "support", key: "ticket-1", lastRun: session.lastRun, waitingForAnswer: false, isRunning: true,
       failedRuns24h: 2, state: "active", handedOff: true }],
