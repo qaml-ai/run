@@ -206,7 +206,9 @@ export class AgentDO extends RuntimeAgentDO {
           async execute(_args, api) {
             execCount += 1;
             if (!api.wake) {
-              sleepUntil = api.now() + 80;
+              // The run must still be asleep when the probe first waits. 80 ms had passed on a loaded CI runner by then
+              // (PR #2074: the nap woke before it parked); 1 s keeps the probe quick.
+              sleepUntil = api.now() + 1_000;
               return { kind: "sleep", checkpoint: { slept: true }, signals: [], until: sleepUntil };
             }
             return { output: [{ type: "text", text: "woke_up" }] };
@@ -272,7 +274,7 @@ export class AgentDO extends RuntimeAgentDO {
 
     // Wait past sleep deadline and dispatch alarm wake -> onActive reattaches and settles.
     listeningForWake = true;
-    await new Promise((r) => setTimeout(r, 120));
+    await new Promise((r) => setTimeout(r, Math.max(0, sleepUntil - Date.now()) + 40));
     await host.dispatch();
     if (reattachDone) await reattachDone;
     listeningForWake = false;
