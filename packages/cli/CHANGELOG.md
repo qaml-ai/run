@@ -2,6 +2,9 @@
 
 ## 2.1.0 (unreleased)
 
+- Add `camelrun v3 agents`, `v3 sessions` and `v3 runs` for the v3 REST API.
+  See `camelrun v3 --help` for every operation. Existing commands keep using v2.
+
 Hand work from a local coding agent (Claude Code, Codex, OpenCode) to camelRun.
 
 - `camelrun install <claude|codex|opencode>` prints the documented command that connects the client to the hosted MCP

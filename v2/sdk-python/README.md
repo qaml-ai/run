@@ -1,6 +1,6 @@
 # camelai-run
 
-The Python SDK for the [camelRun](https://run.camelai.com) v2 API: durable keyed agents, runs,
+The Python SDK for the [camelRun](https://run.camelai.com) API defaults to v2 with durable keyed agents, runs,
 streamed events, conversation history, decisions and signed webhooks.
 
 ```sh
@@ -11,8 +11,45 @@ Python 3.10 or newer. The only dependency is [httpx](https://www.python-httpx.or
 
 > **Upgrading from 0.x?** `camelai-run` 0.x (last release 0.18.1) was the client for camelRun's
 > v1 API, which has been retired; 0.x only works against the retired `/v1` endpoints. 2.0 is a new
-> client that speaks only `/v2`, with a different API. Pin `camelai-run<1` only if you still run
+> client that defaults to `/v2`, with a different API. Pin `camelai-run<1` only if you still run
 > against a v1 deployment.
+
+## Opt in to v3
+
+Import from `camelai_run.v3` to use reusable agents and durable sessions. Both
+clients read `CAMELRUN_API_KEY`. The default `camelai_run` imports still use v2.
+
+```python
+from camelai_run.v3 import CamelRun
+
+with CamelRun() as client:
+    agent = client.create_agent(slug="help", instructions="Be concise.")
+    session = client.create_session(agent=agent["id"], key="ticket-41")
+    run = client.send_message(session["id"], "How do sessions work?", wait=True)
+    calls = client.list_session_calls(session["id"], run["id"])
+    events = client.list_events(session["id"], run_id=run["id"])
+    history = client.get_history(session["id"])
+```
+
+Use an `agent_` ID or slug for an agent and an `agt_` ID or key for a session.
+Omit `agent` to create a new Untitled agent inline. Reuse the same key or
+`idempotency_key` to retry session creation. Keep any returned `sessionToken` private.
+
+```python
+from camelai_run.v3 import AsyncCamelRun
+
+async def ask(prompt: str):
+    async with AsyncCamelRun() as client:
+        session = await client.create_session(instructions="Answer briefly.")
+        return await client.start_run(session["id"], prompt, wait=True)
+```
+
+Methods match the [v3 operation names](https://github.com/qaml-ai/run/blob/next/docs/v3/README.md#all-operations).
+Pass path arguments in order and query or JSON fields as keyword arguments.
+The client converts top-level snake_case to camelCase and returns the JSON object unchanged.
+For `list_sessions(status="waiting")`, follow `nextCursor` with `cursor=` even on an empty page.
+Session statuses are `active`, `waiting`, `idle` and `deleting`.
+A missing agent or session raises `CamelRunError` with code `agent_not_found` or `session_not_found`.
 
 ## Quickstart
 

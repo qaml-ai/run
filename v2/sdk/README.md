@@ -8,8 +8,37 @@ browsers and Workers (anything with `fetch`; local tools need a `WebSocket`).
 npm install @camelai/run
 ```
 
-> **2.x speaks the v2 API (`/v2`).** `@camelai/run` 0.x was the v1 client. The v1 API was retired on 2026-11-21 and
+> **2.x defaults to the v2 API (`/v2`).** `@camelai/run` 0.x was the v1 client. The v1 API was retired on 2026-11-21 and
 > answers `410 V1_OPERATION_RETIRED`, so 0.x no longer works. It stays installable as `@camelai/run@legacy-v1`.
+
+## Opt in to v3
+
+Import the v3 subpath for reusable agents and durable sessions. The package root still uses v2.
+Set `CAMELRUN_API_KEY`, or pass `apiKey` and optionally `baseUrl` to the constructor.
+
+```ts
+import { CamelRunV3 } from "@camelai/run/v3";
+
+const client = new CamelRunV3();
+const agent = await client.agents.create({ slug: "help", instructions: "Answer briefly." });
+const session = await client.sessions.create({ agent: agent.id, key: "ticket-41" });
+const run = await client.runs.start(session.id, { prompt: "What is a session?", wait: true });
+const { calls } = await client.calls.listForSession(session.id, run.id);
+const { events, nextAfter } = await client.sessions.events(session.id, { after: 0 });
+const { messages } = await client.sessions.history(session.id, { before: "latest" });
+```
+
+For inline creation, omit `agent` in `client.sessions.create({ key: "ticket-42", instructions: "Answer briefly." })`.
+This creates an Untitled agent. Keep any returned `sessionToken` private. Use the same key or pass
+`{ idempotencyKey: "ticket-42" }` as the second argument for retries.
+
+Methods return wire envelopes. Follow `nextCursor` even on empty session pages and `nextResponseOffset` for
+more calls. Use `runs.getForSession(session.id, run.id)` for immediate reads or `runs.get(run.id)` after indexing.
+`runs.create({ input: "Hello" })` is stateless. HTTP failures throw `CamelRunError` with the server code,
+including `agent_not_found` and `session_not_found`.
+
+Use `client.request("list_inputs", { params: { session: session.id } })` for any operation in the exported
+`v3Routes` manifest. Pass path arguments in `params`, filters in `query` and JSON in `body`.
 
 ## Quickstart
 

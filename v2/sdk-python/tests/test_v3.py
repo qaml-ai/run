@@ -1,0 +1,69 @@
+import json
+import re
+from pathlib import Path
+
+import httpx
+import pytest
+
+from camelai_run.v3 import AsyncCamelRun, CamelRun, CamelRunError
+from conftest import API_KEY, BASE_URL, json_response
+
+
+def test_openapi_routes(api):
+    spec = Path(__file__).resolve().parents[3] / "docs/v3/openapi.json"
+    with httpx.Client(transport=httpx.MockTransport(api.handler)) as http:
+        client = CamelRun(API_KEY, BASE_URL, http_client=http)
+        for path, methods in json.loads(spec.read_text())["paths"].items():
+            params = re.findall(r"{(\w+)}", path)
+            target = path.format(**{key: key for key in params})
+            for method, operation in methods.items():
+                name = operation["operationId"]
+                api.add(method.upper(), target, json_response({"operation": name}))
+                schema = operation.get("requestBody", {}).get("content", {}).get("application/json", {}).get("schema", {})
+                fields = {key: "test" for key in schema.get("required", [])}
+                assert getattr(client, name)(*params, **fields) == {"operation": name}
+                assert api.requests[-1].headers["authorization"] == f"Bearer {API_KEY}"
+
+
+def test_sessions_and_runs(api):
+    api.add("POST", "/v3/agents", json_response({"id": "agent_123"}))
+    api.add("POST", "/v3/sessions", json_response({"id": "agt_a"}), json_response({"id": "agt_b"}))
+    api.add("GET", "/v3/sessions", json_response({"sessions": [], "nextCursor": "more"}))
+    api.add("POST", "/v3/sessions/agt_a/runs", json_response({"id": "run_1", "sessionId": "agt_a"}, 202))
+    api.add("GET", "/v3/runs/run_1/calls", json_response({"calls": [{"kind": "model"}]}))
+    with httpx.Client(transport=httpx.MockTransport(api.handler)) as http:
+        with CamelRun(API_KEY, BASE_URL, http_client=http) as client:
+            agent = client.create_agent(slug="support", spend_limit_usd=5)
+            assert api.body(api.requests[-1]) == {"slug": "support", "spendLimitUsd": 5}
+            session = client.create_session(agent=agent["id"], key="ticket")
+            assert api.body(api.requests[-1]) == {"agent": "agent_123", "key": "ticket"}
+            client.create_session(instructions="Be brief", idempotency_key="inline")
+            assert api.body(api.requests[-1]) == {"instructions": "Be brief"}
+            assert api.requests[-1].headers["idempotency-key"] == "inline"
+            assert client.list_sessions(status="waiting", include_system=True)["nextCursor"] == "more"
+            assert dict(api.requests[-1].url.params) == {"includeSystem": "true", "status": "waiting"}
+            run = client.start_run(session["id"], "Hi", wait=False, idempotency_key="retry")
+            assert api.body(api.requests[-1]) == {"prompt": "Hi", "wait": False, "idempotencyKey": "retry"}
+            assert client.list_calls(run["id"], response_offset=3)["calls"][0]["kind"] == "model"
+            assert api.requests[-1].url.params["responseOffset"] == "3"
+        assert not http.is_closed
+
+
+async def test_async_events_history_and_errors(api):
+    api.add("GET", "/v3/sessions/a?b/events", json_response({"events": []}))
+    api.add("GET", "/v3/sessions/a?b/history", json_response({"messages": []}))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(api.handler)) as http:
+        async with AsyncCamelRun(API_KEY, BASE_URL, http_client=http) as client:
+            assert await client.list_events("a?b", run_id="r") == {"events": []}
+            assert api.requests[-1].url.raw_path == b"/v3/sessions/a%3Fb/events?runId=r"
+            assert await client.get_history("a?b", before=7) == {"messages": []}
+            assert api.requests[-1].url.params["before"] == "7"
+            for noun in ("agent", "session"):
+                code = f"{noun}_not_found"
+                api.add("GET", f"/v3/{noun}s/lost", json_response({"error": {"code": code, "message": "lost"}}, 404))
+                with pytest.raises(CamelRunError) as raised:
+                    await getattr(client, f"get_{noun}")("lost")
+                assert (raised.value.code, raised.value.status) == (code, 404)
+            with pytest.raises(CamelRunError, match="Invalid path"):
+                await client.get_session("..")
+        assert not http.is_closed

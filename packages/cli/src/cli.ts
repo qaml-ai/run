@@ -146,6 +146,27 @@ const defaultIo: Io = {
 
 /** Run the CLI; resolves with its exit code: 0, 1 for an error, 2 when a run waits on a person. */
 export async function main(argv: string[], io: Io = defaultIo): Promise<number> {
+  try {
+    if (argv[0] === "v3") {
+      const { v3Command } = await import("./v3.ts");
+      return await v3Command(argv.slice(1), io);
+    }
+    return await v2Command(argv, io);
+  } catch (error) {
+    if (error instanceof UsageError) { io.err(error.message); return 1; }
+    if (error instanceof StillRunning) { io.err(error.message); return 3; }
+    if (error instanceof CamelRunError) {
+      io.err(`${error.message}${error.status ? ` (${error.status}${error.code ? ` ${error.code}` : ""})` : ""}`);
+      const hint = errorHint(error.status, error.code);
+      if (hint) io.err(hint);
+      return 1;
+    }
+    io.err((error as Error).message ?? String(error));
+    return 1;
+  }
+}
+
+async function v2Command(argv: string[], io: Io): Promise<number> {
   let parsed;
   try { parsed = parseArgs({ args: argv, options: OPTIONS, allowPositionals: true, strict: true }); }
   catch (error) { io.err(`${(error as Error).message}\n\nRun camelrun --help for usage.`); return 1; }
@@ -229,17 +250,6 @@ export async function main(argv: string[], io: Io = defaultIo): Promise<number> 
       default:
         throw new UsageError(`Unknown command ${command}. Run camelrun --help for usage.`);
     }
-  } catch (error) {
-    if (error instanceof UsageError) { io.err(error.message); return 1; }
-    if (error instanceof StillRunning) { io.err(error.message); return 3; }
-    if (error instanceof CamelRunError) {
-      io.err(`${error.message}${error.status ? ` (${error.status}${error.code ? ` ${error.code}` : ""})` : ""}`);
-      const hint = errorHint(error.status, error.code);
-      if (hint) io.err(hint);
-      return 1;
-    }
-    io.err((error as Error).message ?? String(error));
-    return 1;
   } finally {
     client?.close();
   }

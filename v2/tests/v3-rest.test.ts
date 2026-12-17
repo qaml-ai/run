@@ -7,6 +7,8 @@ import { AGENT_PREFIX, STATUS, UNASSIGNED, UNTITLED_AGENT, sessionStatus, stored
 import { API_ERROR_CODES } from "../worker/src/lib/error-codes.ts";
 import { project, projectResponse } from "../worker/src/v3/wire.ts";
 import type { TenantDO as FixtureTenant } from "./fixtures/v3-rest-worker.ts";
+import { CamelRun } from "../sdk/src/index.ts";
+import { CamelRunV3 } from "../sdk/src/v3.ts";
 import { agentBindings } from "./helpers/agent-bindings.ts";
 import { until } from "./helpers/run-report.ts";
 import { startAgentWorker } from "./helpers/test-worker.ts";
@@ -85,6 +87,27 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
     }
     return { ...client(apiKey), control };
   }
+
+  await t.test("the opt-in SDK and the default SDK address the same history", async () => {
+    const init = await fetch(origin + "/__obs-test/init", { method: "POST" });
+    assert.equal(init.status, 200);
+    const options = { baseUrl: origin, apiKey: (await init.json() as { apiKey: string }).apiKey };
+    const v3 = new CamelRunV3(options);
+    const v2 = new CamelRun(options);
+    t.after(() => v2.close());
+    const agent = await v3.agents.create({ slug: "desk", model: "mock/default", builtins: [] });
+    const session = await v3.sessions.create({ key: "ticket", agent: agent.id });
+    assert.equal(session.agent?.slug, agent.slug);
+    const handle = await v2.agents.get(session.key);
+    assert.equal(handle.id, session.id);
+    const run = await v3.runs.start(session.id, { prompt: "Hello", wait: true });
+    assert.equal(run.sessionId, handle.id);
+    assert.equal(run.status, "completed");
+    const history = await v3.sessions.history(session.key);
+    assert.deepEqual(history.messages, await handle.history());
+    assert.ok(history.messages.length > 0);
+    assert.ok((await v3.sessions.events(session.id, { runId: run.id })).events.length > 0);
+  });
 
   await t.test("slug and opaque ID name the same agent, and edits affect only future sessions", async () => {
     const { api, rejects } = await tenant();

@@ -2,6 +2,9 @@
 import assert from "node:assert/strict";
 import { CamelRun, CamelRunError, verifyWebhook } from "@camelai/run";
 
+import { CamelRunV3 } from "@camelai/run/v3";
+
+assert.equal((await new CamelRunV3().sessions.get("smoke")).id, "agt_smoke");
 const client = new CamelRun(); // CAMELRUN_API_KEY and CAMELRUN_URL from the environment
 const agent = await client.agents.upsert("smoke-esm", { instructions: "Be brief." });
 assert.equal(agent.key, "smoke-esm");

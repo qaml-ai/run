@@ -42,3 +42,48 @@ Existing tool identity JWT claims (`agent`, `definition`, `client_id`),
 `X-CamelRun-Agent`, scope names, workflow and codemode builtins retain their
 existing meaning. Anthropic, OpenAI and AgentCore contracts stay unchanged.
 See the [v3 reference](README.md) for pagination, permissions and every MCP tool.
+
+## Switch one client at a time
+
+These entry points require packages built from this branch. The default TypeScript
+and Python clients and existing CLI commands keep their v2 behavior. Each example
+below resumes the same session by key. Set `CAMELRUN_API_KEY` and point
+`CAMELRUN_URL` at a server that supports v3.
+
+### [TypeScript](../../v2/sdk/README.md)
+
+```ts
+import { CamelRunV3 } from "@camelai/run/v3";
+
+const client = new CamelRunV3();
+const session = await client.sessions.get("ticket-41");
+const run = await client.runs.start(session.id, { prompt: "Continue", wait: true });
+console.log(run.status, run.text);
+```
+
+### [Python](../../v2/sdk-python/README.md)
+
+```python
+import os
+from camelai_run.v3 import CamelRun
+
+with CamelRun(base_url=os.environ["CAMELRUN_URL"]) as client:
+    session = client.get_session("ticket-41")
+    run = client.start_run(session["id"], "Continue", wait=True)
+    print(run["status"], run.get("text"))
+```
+
+For async code, import `AsyncCamelRun` from the same module, use `async with`
+and await each operation.
+
+### [CLI](../../packages/cli/README.md)
+
+```sh
+camelrun v3 sessions get ticket-41
+camelrun v3 sessions run ticket-41 --data '{"prompt":"Continue","wait":true}'
+camelrun v3 sessions history ticket-41
+```
+
+To start fresh without a saved agent, omit `agent` from the session creation
+body. For example, `camelrun v3 sessions create --data '{"key":"new-ticket"}'`
+also creates an Untitled agent. Reuse the key when retrying creation.

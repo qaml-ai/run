@@ -1,0 +1,150 @@
+import { buildQuery } from "./agent.ts";
+import { DEFAULT_BASE_URL, readEnv, throwHttpError } from "./client.ts";
+import {
+  CamelRunError, type AgentEvent, type CamelRunOptions, type DefinitionConfig, type FetchLike,
+  type HistoryMessage, type RunOptions, type RunRecord, type RunResponseUsage, type RunToolCall,
+  type RunUsage, type StatelessRunOptions,
+} from "./types.ts";
+import { v3Routes, type V3Operation } from "./v3-routes.ts";
+
+export { CamelRunError, v3Routes, type V3Operation };
+export type AgentId = `agent_${string}`;
+export type SessionId = `agt_${string}`;
+export type SessionStatus = "active" | "waiting" | "idle" | "deleting";
+export type NotFoundCode = "agent_not_found" | "session_not_found";
+
+export interface Agent {
+  id: AgentId;
+  slug: string;
+  name: string;
+  config: DefinitionConfig;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface Session {
+  id: SessionId;
+  key: string;
+  kind: "customer" | "system";
+  model: string;
+  agent: Pick<Agent, "id" | "slug" | "name"> | null;
+  agentRevision: number | null;
+  status: SessionStatus;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type CreateSession = Omit<DefinitionConfig, "name"> & {
+  key?: string;
+  agent?: string;
+  prompt?: string;
+  idempotencyKey?: string;
+};
+export type StartRun = Omit<RunOptions, "throwOnError" | "signal"> & { prompt: string };
+export type Run = Omit<RunRecord, "agentId" | "children" | "usage"> & {
+  sessionId: SessionId;
+  usage: Omit<RunUsage, "agentMs"> & { sessionMs?: number; sessionTimeUsd?: number };
+  children?: Array<Omit<NonNullable<RunRecord["children"]>[number], "agentId" | "agentKey"> & {
+    sessionId: SessionId; sessionKey: string;
+  }>;
+};
+export type Call = (RunToolCall & { kind: "tool" }) |
+  (Omit<RunResponseUsage, "kind"> & { id: string; kind: "model"; responseKind: RunResponseUsage["kind"] });
+export interface CallPage {
+  runId: string;
+  sessionId: SessionId;
+  calls: Call[];
+  nextResponseOffset?: number;
+}
+
+type Query = Record<string, string | number | boolean | undefined>;
+type JsonObject = Record<string, unknown>;
+export interface RequestOptions {
+  params?: Record<string, string>;
+  query?: Query;
+  body?: unknown;
+  idempotencyKey?: string;
+  signal?: AbortSignal;
+}
+
+/** Opt-in REST client. Resource methods return the original JSON envelopes, including cursors. */
+export class CamelRunV3 {
+  readonly baseUrl: string;
+  private readonly apiKey: string;
+  private readonly fetchImpl: FetchLike;
+
+  constructor(options: Omit<CamelRunOptions, "WebSocket"> = {}) {
+    const env = readEnv();
+    const apiKey = options.apiKey ?? env.CAMELRUN_API_KEY;
+    if (!apiKey) throw new CamelRunError("No API key: pass apiKey, or set CAMELRUN_API_KEY", { code: "missing_api_key" });
+    this.baseUrl = (options.baseUrl ?? env.CAMELRUN_URL ?? DEFAULT_BASE_URL).replace(/\/+$/, "");
+    this.apiKey = apiKey;
+    this.fetchImpl = options.fetch ?? (globalThis.fetch.bind(globalThis) as unknown as FetchLike);
+  }
+
+  /** All manifest operations, including schedules, inputs, forks and replay. */
+  async request<T = JsonObject>(operation: V3Operation, options: RequestOptions = {}): Promise<T> {
+    const [method, template] = v3Routes[operation];
+    const path = template.replace(/:(\w+)/g, (_, key: string) => {
+      const value = options.params?.[key];
+      if (!value || value === "." || value === ".." || /[/\\\x00-\x1f]/.test(value)) {
+        throw new CamelRunError(`Invalid path parameter: ${key}`, { code: "invalid_request" });
+      }
+      return encodeURIComponent(value);
+    }) + buildQuery(options.query ?? {});
+    const headers: Record<string, string> = { Authorization: `Bearer ${this.apiKey}` };
+    if (options.idempotencyKey !== undefined) headers["Idempotency-Key"] = options.idempotencyKey;
+    if (options.body !== undefined) headers["Content-Type"] = "application/json";
+    const res = await this.fetchImpl(this.baseUrl + path, {
+      method, headers, body: JSON.stringify(options.body), signal: options.signal,
+    });
+    if (!res.ok) await throwHttpError(res, path);
+    return await res.json() as T;
+  }
+
+  readonly agents = {
+    create: (body: DefinitionConfig & { slug: string }) => this.request<Agent>("create_agent", { body }),
+    list: () => this.request<{ agents: Agent[] }>("list_agents"),
+    get: (agent: string) => this.request<Agent>("get_agent", { params: { agent } }),
+    replace: (agent: string, body: DefinitionConfig) => this.request<Agent>("replace_agent", { params: { agent }, body }),
+    update: (agent: string, body: DefinitionConfig) => this.request<Agent>("update_agent", { params: { agent }, body }),
+    delete: (agent: string) => this.request<{ deleted: boolean }>("delete_agent", { params: { agent } }),
+  };
+
+  readonly sessions = {
+    create: (body: CreateSession = {}, options?: { idempotencyKey?: string }) =>
+      this.request<Session & { created: boolean; sessionToken?: string; run?: Run }>("create_session", { ...options, body }),
+    list: (query?: { agent?: string; status?: SessionStatus; includeSystem?: boolean; limit?: number; cursor?: string }) =>
+      this.request<{ sessions: Session[]; nextCursor: string | null }>("list_sessions", { query }),
+    get: (session: string) => this.request<Session & JsonObject>("get_session", { params: { session } }),
+    delete: (session: string, query?: Query) => this.request("delete_session", { params: { session }, query }),
+    deletion: (session: string) => this.request("get_session_deletion", { params: { session } }),
+    send: (session: string, body: StartRun) => this.request<Run>("send_message", { params: { session }, body }),
+    events: (session: string, query?: { after?: number | "latest"; runId?: string }) =>
+      this.request<{ events: AgentEvent[]; nextAfter: number }>("list_events", { params: { session }, query }),
+    history: (session: string, query?: { after?: number; before?: number | "latest"; limit?: number }) =>
+      this.request<{ messages: HistoryMessage[]; nextAfter: number; nextBefore?: number | null;
+        compaction: { id: string; upToSeq: number; summary: string } | null }>("get_history", { params: { session }, query }),
+  };
+
+  readonly runs = {
+    create: (body: StatelessRunOptions) => this.request<Omit<Run, "sessionId" | "startedAt" | "idempotencyKey"> & { sessionId: null }>("run_stateless", { body }),
+    start: (session: string, body: StartRun) => this.request<Run>("start_run", { params: { session }, body }),
+    list: (query?: Query) => this.request<{ runs: Array<JsonObject & { runId: string; sessionId: SessionId; status: Run["status"] }>;
+      count: number; nextCursor: string | null; truncated: boolean }>("list_runs", { query }),
+    listForSession: (session: string) => this.request<{ runs: Run[] }>("list_session_runs", { params: { session } }),
+    summary: (query?: Query) => this.request("summarize_runs", { query }),
+    get: (runId: string, query?: Query) => this.request<Run>("get_run", { params: { runId }, query }),
+    getForSession: (session: string, runId: string, query?: Query) =>
+      this.request<Run>("get_session_run", { params: { session, runId }, query }),
+    cancel: (runId: string) => this.request("cancel_run", { params: { runId } }),
+    cancelForSession: (session: string, runId: string) => this.request("cancel_session_run", { params: { session, runId } }),
+  };
+
+  readonly calls = {
+    list: (runId: string, query?: { responseOffset?: number }) =>
+      this.request<CallPage>("list_calls", { params: { runId }, query }),
+    listForSession: (session: string, runId: string, query?: { responseOffset?: number }) =>
+      this.request<CallPage>("list_session_calls", { params: { session, runId }, query }),
+  };
+}

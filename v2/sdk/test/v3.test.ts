@@ -1,0 +1,71 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { v3Routes as manifest } from "../../worker/src/v3-routes.ts";
+import { CamelRunError } from "../src/index.ts";
+import { CamelRunV3, v3Routes, type NotFoundCode, type V3Operation } from "../src/v3.ts";
+
+test("all v3 operations match the worker manifest", async () => {
+  assert.deepEqual(v3Routes, manifest, "refresh with cp v2/worker/src/v3-routes.ts v2/sdk/src/");
+  const sent: string[] = [];
+  const client = new CamelRunV3({ apiKey: "test", baseUrl: "https://example.test/", fetch: async (url, init) => {
+    assert.equal(init?.headers?.Authorization, "Bearer test");
+    sent.push(`${init?.method} ${url}`);
+    return Response.json({});
+  } });
+  const params = { agent: "help", session: "ticket #1", runId: "run_1", inputId: "in", scheduleId: "sched" };
+  for (const operation of Object.keys(manifest) as V3Operation[]) {
+    const [method, template] = manifest[operation];
+    await client.request(operation, { params });
+    const path = template.replace(":agent", "help").replace(":session", "ticket%20%231")
+      .replace(":runId", "run_1").replace(":inputId", "in").replace(":scheduleId", "sched");
+    assert.equal(sent.pop(), `${method} https://example.test${path}`);
+  }
+  await assert.rejects(client.sessions.get(".."), { code: "invalid_request" });
+  assert.deepEqual(sent, []);
+});
+
+test("v3 preserves inline creation, nested and indexed reads, cursors and JSON envelopes", async () => {
+  const requests: unknown[] = [];
+  const client = new CamelRunV3({ apiKey: "test", baseUrl: "https://example.test", fetch: async (url, init) => {
+    requests.push([init?.method, url.slice("https://example.test".length), init?.body && JSON.parse(String(init.body)),
+      init?.headers?.["Idempotency-Key"]]);
+    if (url.endsWith("/agents")) return Response.json({ id: "agent_help" });
+    if (url.endsWith("/sessions")) return Response.json({ id: "agt_1", status: "idle" });
+    if (url.endsWith("/runs")) return Response.json({ id: "run_1", sessionId: "agt_1" });
+    return Response.json({ sessions: [], nextCursor: "a/b", nextAfter: 9 });
+  } });
+  const agent = await client.agents.create({ slug: "help" });
+  const session = await client.sessions.create({ agent: agent.id });
+  assert.equal(session.status, "idle");
+  await client.sessions.create({ instructions: "Help" }, { idempotencyKey: "retry" });
+  const page = await client.sessions.list({ status: "waiting", includeSystem: false });
+  assert.equal(page.nextCursor, "a/b");
+  const run = await client.runs.start(session.id, { prompt: "Hello", wait: false });
+  assert.equal(run.sessionId, session.id);
+  await client.runs.getForSession(session.id, run.id);
+  await client.calls.list(run.id, { responseOffset: 0 });
+  await client.calls.listForSession(session.id, run.id);
+  assert.equal((await client.sessions.events(session.id, { after: 0 })).nextAfter, 9);
+  await client.sessions.history(session.id, { before: "latest" });
+  assert.deepEqual(requests, [
+    ["POST", "/v3/agents", { slug: "help" }, undefined],
+    ["POST", "/v3/sessions", { agent: "agent_help" }, undefined],
+    ["POST", "/v3/sessions", { instructions: "Help" }, "retry"],
+    ["GET", "/v3/sessions?status=waiting&includeSystem=false", undefined, undefined],
+    ["POST", "/v3/sessions/agt_1/runs", { prompt: "Hello", wait: false }, undefined],
+    ["GET", "/v3/sessions/agt_1/runs/run_1", undefined, undefined],
+    ["GET", "/v3/runs/run_1/calls?responseOffset=0", undefined, undefined],
+    ["GET", "/v3/sessions/agt_1/runs/run_1/calls", undefined, undefined],
+    ["GET", "/v3/sessions/agt_1/events?after=0", undefined, undefined],
+    ["GET", "/v3/sessions/agt_1/history?before=latest", undefined, undefined],
+  ]);
+});
+
+test("v3 returns distinct not-found codes on the shared CamelRunError", async () => {
+  const client = new CamelRunV3({ apiKey: "test", baseUrl: "https://example.test", fetch: async url => {
+    const code: NotFoundCode = url.includes("/agents/") ? "agent_not_found" : "session_not_found";
+    return Response.json({ error: { code, message: "Missing" } }, { status: 404 });
+  } });
+  await assert.rejects(client.agents.get("x"), e => e instanceof CamelRunError && e.code === "agent_not_found");
+  await assert.rejects(client.sessions.get("x"), e => e instanceof CamelRunError && e.code === "session_not_found");
+});
