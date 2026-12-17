@@ -131,6 +131,10 @@ test("hosted MCP separates the v3 agent and session catalog from v2", async (t) 
     return result.json.runs[0];
   }, Boolean, "completed run indexed by agent ID");
   checkAgent(indexed);
+  assert.equal(indexed.title, "Hello");
+  assert.deepEqual((await call("get_run", { runId: sent.json.id }, oauth)).json, {
+    ...run.json, scope: { resource: "/v3/runs/:runId", filters: { runId: sent.json.id } },
+  });
   assert.equal(indexed.id, sent.json.id);
   assert.equal(indexed.runId, indexed.id);
   assert.equal(indexed.activeMs, run.json.usage.activeMs);

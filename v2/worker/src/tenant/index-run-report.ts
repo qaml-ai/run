@@ -18,13 +18,13 @@ export function indexRunReport(sql: SqlStorage, agentId: string, r: RunReport, c
     config_hash, billing_mode, error_code, provider_error, error_layer, error_category, cost_usd, input_tokens, output_tokens,
     cache_read_tokens, cache_write_tokens, vm_ms, agent_ms, first_token_ms, first_tool_ms,
     tool_call_count, tool_error_count, failed_tools_json, files_changed_count, last_seq, updated_at,
-    experiment_id, experiment_arm${identity ? ", actor, user_id" : ""}
+    experiment_id, experiment_arm, title${identity ? ", actor, user_id" : ""}
   ) VALUES (
     ?1, ?2, COALESCE((SELECT agent_key FROM agents_index WHERE id = ?2), ''), ?3, COALESCE(?4, ?5),
     ?6, ?7, COALESCE(?8, ''), COALESCE(?9, ''), COALESCE(?10, ''), COALESCE(?11, ''), ?12, ?13, ?29, ?30,
     COALESCE(?14, 0), COALESCE(?15, 0), COALESCE(?16, 0), COALESCE(?17, 0), COALESCE(?18, 0),
     COALESCE(?19, 0), COALESCE(?20, 0), ?21, ?22, COALESCE(?23, 0), COALESCE(?24, 0), COALESCE(?28, '[]'), COALESCE(?25, 0), ?26, ?27,
-    ?31, ?32${identity ? ", ?33, ?34" : ""}
+    ?31, ?32, ?33${identity ? ", ?34, ?35" : ""}
   ) ON CONFLICT(run_id) DO UPDATE SET
     agent_key = COALESCE(NULLIF(excluded.agent_key, ''), agent_key), status = excluded.status,
     ${changeStart ? "started_at = ?4," : ""}
@@ -42,8 +42,9 @@ export function indexRunReport(sql: SqlStorage, agentId: string, r: RunReport, c
     failed_tools_json = COALESCE(?28, CASE WHEN excluded.status IN ('completed', 'failed', 'cancelled') THEN '[]' ELSE runs_index.failed_tools_json END),
     files_changed_count = COALESCE(?25, files_changed_count),
     experiment_id = COALESCE(experiment_id, ?31), experiment_arm = COALESCE(experiment_arm, ?32),
+    title = COALESCE(title, excluded.title),
     last_seq = excluded.last_seq, updated_at = excluded.updated_at
-    ${identity ? ", actor = COALESCE(NULLIF(?33, ''), actor), user_id = COALESCE(NULLIF(?34, ''), user_id)" : ""}
+    ${identity ? ", actor = COALESCE(NULLIF(?34, ''), actor), user_id = COALESCE(NULLIF(?35, ''), user_id)" : ""}
   WHERE excluded.last_seq >= runs_index.last_seq`,
     r.runId, agentId, r.status, r.startedAt ?? null, r.at, r.endedAt ?? null, r.durationMs ?? null,
     r.model ?? null, r.definitionSlug ?? null, r.configHash ?? null, r.billingMode ?? null, code, provider,
@@ -51,7 +52,7 @@ export function indexRunReport(sql: SqlStorage, agentId: string, r: RunReport, c
     r.cacheWriteTokens ?? null, r.vmMs ?? null, r.agentMs ?? null, r.firstTokenMs ?? null, r.firstToolMs ?? null,
     r.toolCallCount ?? null, r.toolErrorCount ?? null, r.filesChangedCount ?? null, r.seq, now,
     r.failedTools ? JSON.stringify(r.failedTools) : null, cause?.layer ?? "", cause?.category ?? "",
-    r.experimentId ?? null, r.experimentArm ?? null,
+    r.experimentId ?? null, r.experimentArm ?? null, r.title ?? null,
     ...(identity ? [actor ?? "", userId ?? ""] : [])).rowsWritten > 0;
 }
 

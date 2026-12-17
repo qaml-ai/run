@@ -55,6 +55,7 @@ function* matching(sql: SqlStorage, q: RunsListQuery, limit: number, v3: boolean
   const predicates = runFilters(sql, q, scan);
   if (!predicates) return;
   const { where, values, filter } = predicates;
+  if (v3 && q.exactRunId) filter("r.run_id = ?", q.exactRunId);
   if (q.agent) {
     // Live agents win on key reuse so deleted-agent history never leaks into a live agent's key filter.
     const live = sql.exec<{ id: string }>(
@@ -93,7 +94,7 @@ function* matching(sql: SqlStorage, q: RunsListQuery, limit: number, v3: boolean
         "'' AS actor, '' AS userId, '[]' AS goalHitsJson, NULL AS firstSeen, NULL AS lastSeen"},
       a.id IS NULL AS agentDeleted, r.status, r.started_at AS startedAt, r.ended_at AS endedAt,
       r.duration_ms AS durationMs, r.model, ${slug} AS definitionSlug, r.config_hash AS configHash,
-      ${v3 ? `${id} AS definitionId, COALESCE(d.v3_name,a.v3_name,h.name,a.v3_slug,h.slug) AS definitionName,` : ""}
+      ${v3 ? `r.title, ${id} AS definitionId, COALESCE(d.v3_name,a.v3_name,h.name,a.v3_slug,h.slug) AS definitionName,` : ""}
       r.billing_mode AS billingMode, r.error_code AS errorCode, r.provider_error AS providerError,
       r.cost_usd AS costUsd, r.input_tokens AS inputTokens, r.output_tokens AS outputTokens,
       r.cache_read_tokens AS cacheReadTokens, r.cache_write_tokens AS cacheWriteTokens,

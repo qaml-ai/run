@@ -52,7 +52,7 @@ export function project(value: object, owner?: Owner): Record<string, unknown> {
       item = raw.map(run => {
         const row = project(run, owner);
         const id = row.runId ?? row.id;
-        return { ...row, id, runId: id };
+        return { title: null, ...row, id, runId: id };
       });
     }
     else if (records.has(key) && raw && typeof raw === "object") {
@@ -73,12 +73,13 @@ export function project(value: object, owner?: Owner): Record<string, unknown> {
   return view;
 }
 
-function runCalls(run: RunRecord, offset: number) {
+function runCalls(run: RunRecord, offset: number, owner?: Owner) {
   // The model receipt index is stable across pages. Tool ids come from the original run.
   const responses = run.responses ?? [];
   const first = offset === 0;
   return {
     sessionId: run.agentId, runId: run.id,
+    ...(owner && { agent: owner.agent, agentId: owner.agentId, agentName: owner.agentName }),
     calls: [
       ...responses.map(({ kind, ...receipt }) => ({
         ...receipt, id: `${run.id}:m:${receipt.index + 1}`, kind: "model", responseKind: kind,
@@ -90,16 +91,22 @@ function runCalls(run: RunRecord, offset: number) {
 }
 
 export async function projectResponse(response: Response, callOffset?: number, oauth = false, owner?: Owner,
-  read?: (data: object) => Promise<object>) {
+  read?: (data: object) => Promise<object>,
+  titles?: (ids: string[]) => Promise<{ id: string; title: string | null }[]>) {
   if (!response.body || !response.headers.get("content-type")?.includes("application/json")) return response;
   const data = await response.json<Record<string, unknown>>();
+  if (titles && response.ok) {
+    const rows = (Array.isArray(data.runs) ? data.runs : [data]) as { id: string; title?: string | null }[];
+    const byId = new Map((await titles(rows.map(r => r.id))).map(r => [r.id, r.title]));
+    for (const row of rows) row.title = byId.get(row.id) ?? null;
+  }
   const headers = new Headers(response.headers);
   const error = data.error as { code?: string; retryAfterSeconds?: number } | undefined;
   if (error?.code === "session_creation_pending") {
     error.retryAfterSeconds = 1;
     headers.set("Retry-After", String(error.retryAfterSeconds));
   }
-  const body = callOffset !== undefined && response.ok ? runCalls(data as unknown as RunRecord, callOffset) : project(data, owner);
+  const body = callOffset !== undefined && response.ok ? runCalls(data as unknown as RunRecord, callOffset, owner) : project(data, owner);
   if (oauth && "sessionToken" in body) delete body.sessionToken;
   headers.delete("content-length");
   const location = headers.get("location");

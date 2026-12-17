@@ -262,6 +262,12 @@ export class AgentDO extends DurableObject<Env> {
   recordedCase(tenantId: string, runId: string, cut: { turn?: number; atSeq?: number }, overrides: Parameters<typeof prepareRecordedCase>[4]) {
     return prepareRecordedCase(agent(this), tenantId, runId, cut, overrides);
   }
+  async v3RunTitles(ids: string[]) {
+    this.ensureSql();
+    return this.ctx.storage.sql.exec<{ id: string; title: string | null }>(
+      "SELECT id, title FROM runs WHERE id IN (SELECT value FROM json_each(?))", JSON.stringify(ids),
+    ).toArray();
+  }
   getRun(runId: string, byIdempotencyKey = false, responseOffset?: number): Promise<RunRecord> { return runs.getRun(agent(this), runId, byIdempotencyKey, responseOffset); }
   async getSessionStatus() { return readSessionStatus(agent(this)); }
   getRunState(opts?: { since?: string }): Promise<runs.RunStateRead> { return runs.getRunState(agent(this), opts); }

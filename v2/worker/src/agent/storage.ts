@@ -489,6 +489,7 @@ function ensureColumns(sql: SqlStorage, table: string, specs: ReadonlyArray<read
     ["output_grade_json", "TEXT"],
     ["outcome_json", "TEXT"],
     // NULL on runs created before per-response metering.
+    ["title", "TEXT"],
     ["records_responses", "INTEGER"],
     ["billing_model", "TEXT"],
     ["billing_key_scope", "TEXT"],

@@ -52,6 +52,10 @@ export class TenantDO extends BaseTenant {
     }
     if (action === "drop-completion") kv.put("fixture:completion-outage", true);
     if (action === "release") this.barrier.resolve();
+    if (action === "lag") {
+      sql.exec(`INSERT INTO runs_index(run_id,agent_id,status,started_at,last_seq,updated_at)
+        SELECT 'run_lag',id,'running',1,1,1 FROM agents_index WHERE agent_key='lag'`);
+    }
     if (action === "seed") {
       for (const code of ["browser_session_limit", "voice_session_limit", "workspace_session_dir_unsupported",
         "agent_not_found", "definition_not_found"]) {
