@@ -169,6 +169,17 @@ type ResponseUsage = {
   inputTokens: number; cachedInputTokens: number; cacheWriteTokens: number; uncachedInputTokens: number;
   outputTokens: number; reasoningTokens: number; costUsd: number; costPending?: true;
 };
+export type RunQuery = { session: string; run: string };
+export type HistoryQuery = { session: string; after?: number; before?: number | "latest"; limit?: number };
+export type HistoryMessage = {
+  seq: number; runId: string | null; role: "system" | "user" | "assistant" | "tool"; at: number;
+  text?: string;
+  /** Steps the agent asked for in this message. Arguments are pretty JSON or the raw string. */
+  stepCalls?: { id: string; name: string; args?: string }[];
+  /** On a tool message, the step it answers. */
+  stepId?: string; toolName?: string; isError?: boolean;
+};
+export type History = { messages: HistoryMessage[]; nextAfter: number | null; nextBefore: number | null };
 export type SessionRun = {
   id: string; sessionId: string; actor?: string; idempotencyKey: string | null; runLimits?: RunLimits | null;
   experimentId?: string; experimentArm?: "control" | "candidate"; configHash?: string;
@@ -302,6 +313,27 @@ type RunScope<Time = number | null> = QueryScope<RunCriteria & { status?: RunSta
 export type Runs = CursorPage<RunScope> & {
   runs: Run[]; countName?: "runs"; cut?: boolean; coverage?: Coverage;
 };
+export type RecordedRunStatus = "completed" | "failed" | "cancelled";
+/** A finished run and its failed tools in first-call order (SQL `runs` and `calls`). */
+export type RecordedRun = {
+  id: string; sessionId: string; agent: string; personId: string; actor: string; status: RecordedRunStatus;
+  startedAt: number; endedAt: number; durationMs: number | null; costUsd: number; model: string; configHash: string;
+  errorCode: string | null; errorSummary: string | null; failedTools: string[]; errorCategory: string | null;
+};
+export type RecordedRunsQuery = Partial<Bounds> & {
+  ids?: string[]; issue?: string; calledTool?: string; agent?: string; session?: string; personId?: string;
+  status?: RecordedRunStatus[]; limit: number; offset?: number;
+};
+/** byStatus ignores the status filter and byAgent ignores the agent filter, so menus can show cross-filtered counts. */
+export type RecordedRuns = {
+  runs: RecordedRun[]; total: number; byStatus: Record<RecordedRunStatus, number>; byAgent: Record<string, number>;
+  truncated: boolean; coverage: Coverage;
+};
+export type RunStepError = {
+  issueKey: string; layer: string; category: string; toolName: string; summary: string; recovered: boolean;
+  stepId: string; at: number;
+};
+export type RunErrorsQuery = Partial<Bounds> & { runId: string };
 export type RunsSummary = {
   countName?: "runs"; scope: RunScope<number> & { groupBy: RunGroup };
   counts: { matchedRuns: number; failedRuns: number; distinctPeople: number; goalHits: number; groupsReturned: number; groupsTotal: number };

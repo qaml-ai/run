@@ -5,13 +5,16 @@ import type { ConsoleApi } from "../adapter";
 import type {
   Admission, AdmissionEvent, AdmissionKind, AdmissionQuery, AdmissionSummary, AdmissionSummaryQuery,
   Agent, Bounds, Budget, Coverage, CustomerEvent, Events, EventsQuery, Experiment, ExperimentDetail, ExperimentResults,
-  Goal, GoalsQuery, Issue, Issues, IssuesQuery, Limits, Me, People, PeopleQuery, Person, PersonDetail, Poll,
-  Run, RunFilters, RunGroup, Runs, RunsQuery, RunsSummary, Session, SessionDetail, SessionQuery, SessionRun,
+  Goal, GoalsQuery, History, HistoryQuery, Issue, Issues, IssuesQuery, Limits, Me, People, PeopleQuery, Person, PersonDetail, Poll,
+  RecordedRun, RecordedRuns, RecordedRunsQuery, Run, RunErrorsQuery, RunFilters, RunGroup, RunQuery, Runs, RunsQuery,
+  RunsSummary, RunStepError, Session, SessionDetail, SessionQuery, SessionRun,
   Sessions, SqlResult, SqlTable, Step, Steps, StepsQuery, SummaryEntry, SummaryQuery,
 } from "../types";
 import { admissionDay, admissionDays, literal, runDay, runDays, timeFilter } from "./daily";
-import { API, detail, experimentResults, withQuery } from "./paths";
+import { API, agentHistory, agentRun, detail, experimentResults, withQuery } from "./paths";
 import type * as Wire from "./wire";
+
+const sqlLimit = SQL_MAX_LIMIT;
 
 async function request<T>(path: string, signal?: AbortSignal, body?: unknown) {
   try {
@@ -189,6 +192,100 @@ async function sql<Row>(query: string, limit: number, signal?: AbortSignal): Pro
   const body: Wire.SqlQuery = { sql: query, limit };
   const { scope, coverage, ...page } = await request<Wire.Sql<Row>>(API.sql, signal, body);
   return { ...page, scope: { ...scope, tables: scope.tables.map(tableName) }, coverage: mapCoverage(coverage) };
+}
+
+// Warehouse lookups may leave either bound open (a pasted run ID has no window).
+function partialTime({ since, until }: Partial<Bounds>) {
+  const filters = [];
+  if (since !== undefined) filters.push(`ts >= ${literal(new Date(since).toISOString())}`);
+  if (until !== undefined) filters.push(`ts < ${literal(new Date(until).toISOString())}`);
+  return filters.join(" AND ");
+}
+
+const where = (filters: string[]) => filters.length ? " WHERE " + filters.join(" AND ") : "";
+const inList = (column: string, values: string[]) =>
+  values.length ? `${column} IN (${values.map(literal).join(", ")})` : "1 = 0";
+
+async function findRuns(q: RecordedRunsQuery, signal?: AbortSignal): Promise<RecordedRuns> {
+  const time = partialTime(q);
+  const andTime = time ? " AND " + time : "";
+  const common = time ? [time] : [];
+  if (q.ids) common.push(inList("run_id", q.ids));
+  if (q.issue !== undefined) {
+    common.push(`run_id IN (SELECT run_id FROM errors WHERE issue_key = ${literal(q.issue)}${andTime})`);
+  }
+  if (q.calledTool !== undefined) {
+    common.push(`run_id IN (SELECT run_id FROM calls WHERE call_kind = 'tool' AND tool_name = ${literal(q.calledTool)}${andTime})`);
+  }
+  if (q.session !== undefined) common.push(`agent_id = ${literal(q.session)}`);
+  if (q.personId !== undefined) common.push(`user_id = ${literal(q.personId)}`);
+  const filters = [...common];
+  if (q.agent !== undefined) filters.push(`definition_slug = ${literal(q.agent)}`);
+  if (q.status) filters.push(inList("status", q.status));
+
+  const limit = Math.min(sqlLimit, Math.trunc(q.limit));
+  const offset = Math.trunc(q.offset ?? 0);
+  const pageScope = `FROM runs${where(filters)} ORDER BY ts DESC, run_id DESC LIMIT ${limit} OFFSET ${offset}`;
+  const [page, counts] = await Promise.all([
+    sql<Wire.RecordedRunRow>(
+      "SELECT run_id, agent_id, definition_slug, user_id, actor, status, ts, duration_ms, cost_usd, model, " +
+      `config_hash, error_code, error_summary ${pageScope}`, limit, signal),
+    sql<Wire.RunCount>(
+      `SELECT status, definition_slug, COUNT(*) AS runs FROM runs${where(common)} GROUP BY 1, 2`, sqlLimit, signal),
+  ]);
+
+  const failures = new Map<string, { tools: Set<string>; category: string | null }>();
+  if (page.rows.length) {
+    const failedCalls = (filter: string) =>
+      "SELECT run_id, tool_name, error_category, started_at FROM calls WHERE call_kind = 'tool' AND ok = FALSE " +
+      `AND ${filter}${andTime} ORDER BY started_at`;
+    // Large pages can exceed the SQL guard's character limit. Reuse the page selection in that case.
+    const statement = failedCalls(inList("run_id", page.rows.map(r => r.run_id)));
+    const { rows } = await sql<Pick<Wire.CallRow, "run_id" | "tool_name" | "error_category" | "started_at">>(
+      statement.length <= SQL_MAX_QUERY_CHARS ? statement : failedCalls(`run_id IN (SELECT run_id ${pageScope})`), sqlLimit, signal);
+    for (const { run_id, tool_name, error_category } of rows) {
+      const failure = failures.get(run_id);
+      if (failure) failure.tools.add(tool_name);
+      else failures.set(run_id, { tools: new Set([tool_name]), category: error_category || null });
+    }
+  }
+
+  let total = 0;
+  const byStatus = { completed: 0, failed: 0, cancelled: 0 };
+  const byAgent = new Map<string, number>();
+  for (const { status, definition_slug: agent, runs } of counts.rows) {
+    const matchesAgent = q.agent === undefined || agent === q.agent;
+    const matchesStatus = !q.status || q.status.includes(status);
+    if (matchesAgent) byStatus[status] += runs;
+    if (matchesStatus) byAgent.set(agent, (byAgent.get(agent) ?? 0) + runs);
+    if (matchesAgent && matchesStatus) total += runs;
+  }
+  const runs = page.rows.map((r): RecordedRun => {
+    const endedAt = Date.parse(r.ts);
+    const failure = failures.get(r.run_id);
+    return {
+      id: r.run_id, sessionId: r.agent_id, agent: r.definition_slug, personId: r.user_id ?? "", actor: r.actor,
+      status: r.status, startedAt: endedAt - (r.duration_ms ?? 0), endedAt, durationMs: r.duration_ms,
+      costUsd: r.cost_usd, model: r.model, configHash: r.config_hash, errorCode: r.error_code || null,
+      errorSummary: r.error_summary || null, failedTools: failure ? [...failure.tools] : [], errorCategory: failure?.category ?? null,
+    };
+  });
+  return {
+    runs, total, byStatus, byAgent: Object.fromEntries(byAgent), coverage: page.coverage,
+    // The page stops at its limit by design; only the counts decide whether the totals are whole.
+    truncated: counts.cut || counts.truncated,
+  };
+}
+
+async function listRunErrors(query: RunErrorsQuery, signal?: AbortSignal): Promise<RunStepError[]> {
+  const filters = [`run_id = ${literal(query.runId)}`, partialTime(query)].filter(Boolean);
+  const statement = "SELECT issue_key, layer, category, tool_name, error_summary, recovered, call_id, ts " +
+    `FROM errors${where(filters)} ORDER BY ts`;
+  const { rows } = await sql<Wire.ErrorRow>(statement, sqlLimit, signal);
+  return rows.map(r => ({
+    issueKey: r.issue_key, layer: r.layer, category: r.category, toolName: r.tool_name,
+    summary: r.error_summary, recovered: r.recovered, stepId: r.call_id, at: Date.parse(r.ts),
+  }));
 }
 
 // Keep the step column labels in sync with the row keys, even for an empty result.
@@ -405,6 +502,37 @@ function sessionRun(record: Wire.RunRecord): SessionRun {
   };
 }
 
+async function getRun({ session, run }: RunQuery, signal?: AbortSignal): Promise<SessionRun> {
+  const path = withQuery(agentRun(session, run), { include: "responses" });
+  return sessionRun(await request<Wire.RunRecord>(path, signal));
+}
+
+function prettyArgs(json?: string, args?: Record<string, unknown>) {
+  if (json) {
+    try {
+      return JSON.stringify(JSON.parse(json), null, 2);
+    } catch {
+      return json;
+    }
+  }
+  return args && Object.keys(args).length ? JSON.stringify(args, null, 2) : undefined;
+}
+
+async function listHistory({ session, after, before, limit }: HistoryQuery, signal?: AbortSignal): Promise<History> {
+  const path = withQuery(agentHistory(session), { after, before, limit });
+  const { messages, nextAfter, nextBefore } = await request<Wire.History>(path, signal);
+  return {
+    nextAfter, nextBefore: nextBefore ?? null,
+    messages: messages.map(({ seq, runId, role, createdAt, content }) => ({
+      seq, runId, role, at: createdAt, text: content.text,
+      stepCalls: content.toolCalls?.map(({ id, name, argumentsJson, args }) => ({
+        id, name, args: prettyArgs(argumentsJson, args),
+      })),
+      stepId: content.toolCallId, toolName: content.toolName, isError: content.isError,
+    })),
+  };
+}
+
 async function getSession(id: string, signal?: AbortSignal): Promise<SessionDetail> {
   const view = await request<Wire.AgentView>(detail(API.agents, id), signal);
   const { definition, delegateRoster, runLimits: limits, webTools, lastRun, ...row } = view;
@@ -460,7 +588,8 @@ async function getBudget(_query?: undefined, signal?: AbortSignal): Promise<Budg
 }
 
 export const v2Api: ConsoleApi = {
-  listRuns, summarizeRuns, listIssues, sql, literal, timeFilter, listSteps, isAnalyticsUnavailable,
+  listRuns, summarizeRuns, getRun, listHistory, findRuns, listRunErrors,
+  listIssues, sql, literal, timeFilter, listSteps, isAnalyticsUnavailable,
   listAdmissionEvents, summarizeAdmission,
   listPeople, getPerson, listGoals, getGoal, listEvents, listAgents, getAgent, listSessions, getSession, useSessionIndex,
   listExperiments, getExperiment, getExperimentResults, getMe, getLimits, getBudget,
