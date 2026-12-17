@@ -29,6 +29,8 @@ export type SlotRow = {
   start: number; end: number;
   running?: number; queued?: number;
   nowRunning?: number; nowQueued?: number;
+  /** Under an agent filter: that agent's share of the sessions in progress (its own busiest moment, at most the bar). */
+  mine?: number; nowMine?: number;
   /** The stretch that holds now, so its end is now. */
   soFar?: boolean;
   limit?: number | null; peakAt?: number;
@@ -37,21 +39,25 @@ export type SlotRow = {
   top: number;
   cut?: boolean;
 };
-export type Live = { running: number; queued: number };
+export type Live = { running: number; queued: number; mine?: number };
 
 /**
  * One row per stretch of the requested grid. A day keeps its clock: 15-minute slots from midnight to midnight, the
  * rest of the day still to come, with now in its own slot. Longer ranges end with a bar for now after the last stretch.
  * Stretches the history doesn't cover stay on the axis as unrecorded, never as zero.
  */
-export function slotRows({ span, since, until, buckets, live }: {
+export function slotRows({ span, since, until, buckets, live, mine }: {
   span: SlotSpan; since: number; until: number; buckets: SlotBucket[]; live?: Live;
+  /** One agent's own series on the same grid, for its share of each bar. */
+  mine?: SlotBucket[];
 }): SlotRow[] {
   const size = BUCKET_MS[span];
   const end = span === "day" ? +midnight(new Date(since), 1) : until;
   const count = Math.max(1, Math.ceil((end - since) / size));
+  const cell = (bucket: SlotBucket) => Math.floor((bucket.start - since) / size);
   const byCell = new Map<number, SlotBucket>();
-  for (const bucket of buckets) byCell.set(Math.floor((bucket.start - since) / size), bucket);
+  for (const bucket of buckets) byCell.set(cell(bucket), bucket);
+  const own = mine && new Map(mine.map(bucket => [cell(bucket), bucket.running]));
   const rows: SlotRow[] = [];
   for (let i = 0; i < count; i++) {
     const start = since + i * size;
@@ -64,11 +70,15 @@ export function slotRows({ span, since, until, buckets, live }: {
       rows.push({
         i, at: start, kind: "past", start: bucket.start, end: bucket.end, running, queued, limit, peakAt, top: running + queued,
         ...(live && bucket.end >= until && { soFar: true }),
+        ...(own && { mine: Math.min(running, own.get(i) ?? 0) }),
       });
     }
   }
   if (!live) return rows;
-  const now = { kind: "now" as const, start: until, end: until, nowRunning: live.running, nowQueued: live.queued, top: live.running + live.queued };
+  const now = {
+    kind: "now" as const, start: until, end: until, nowRunning: live.running, nowQueued: live.queued, top: live.running + live.queued,
+    ...(live.mine != null && { nowMine: Math.min(live.running, live.mine) }),
+  };
   if (span === "day") {
     // The quarter that holds now is now: its few minutes so far fold into the bar for now.
     const at = Math.min(count - 1, Math.floor((until - 1 - since) / size));
@@ -83,6 +93,8 @@ const nice = (raw: number) => {
   const magnitude = 10 ** Math.floor(Math.log10(Math.max(raw, 1e-9)));
   return [1, 2, 2.5, 5, 10].map(m => m * magnitude).find(step => step >= raw)!;
 };
+// Sessions and runs are whole: a round step of at least one, never 0.5 or 2.5.
+const wholeStep = (raw: number) => Math.max(1, Math.ceil(nice(raw)));
 
 export type SlotScale = { max: number; ticks: number[]; cut: boolean };
 
@@ -112,15 +124,15 @@ export function slotScale(rows: SlotRow[], limit: number | null, span: SlotSpan)
 /** Below the limit the axis counts slots in use; above it, only queued runs (labelled "20 queued"). */
 export function slotTicks(limit: number | null, max: number) {
   if (limit == null || limit <= 0) {
-    const step = nice(max / 3);
+    const step = wholeStep(max / 3);
     return [step, step * 2, step * 3].filter(value => value <= max && Number.isInteger(value));
   }
   const ticks = [limit];
   if (max > limit * 1.2) {
-    const step = nice((max - limit) / 2.6);
+    const step = wholeStep((max - limit) / 2.6);
     for (let q = step; limit + q <= max; q += step) if (q > max * 0.14) ticks.push(limit + q);
   } else if (limit >= 4) {
-    const half = nice(limit / 2);
+    const half = wholeStep(limit / 2);
     ticks.push(half < limit * 0.8 ? half : Math.round(limit / 2));
   }
   return ticks.sort((a, b) => a - b);
@@ -147,7 +159,7 @@ export function limitSpan(ms: number) {
 const clockHour = (ts: number) => formatClock(ts).replace(":00", "");
 
 /** The hover line: "Dec 12, 10–11 AM · 10 running · 44 queued". */
-export function slotTooltip(row: SlotRow, span: SlotSpan, current: number | null) {
+export function slotTooltip(row: SlotRow, span: SlotSpan, current: number | null, agent?: string) {
   if (row.kind === "ahead") return "";
   let when: string;
   if (row.kind === "now") when = "Now, " + formatClock(row.start);
@@ -158,7 +170,9 @@ export function slotTooltip(row: SlotRow, span: SlotSpan, current: number | null
   const queued = row.kind === "now" ? row.nowQueued! : row.queued!;
   const limit = row.kind === "past" && row.limit != null && current != null && row.limit !== current
     ? ` · limit ${formatCount(row.limit)} then` : "";
-  return `${when} · ${formatCount(running)} running${queued ? ` · ${formatCount(queued)} queued` : ""}${limit}`;
+  const mine = row.kind === "now" ? row.nowMine : row.mine;
+  const share = agent && mine != null ? ` · ${agent} ${formatCount(mine)}` : "";
+  return `${when} · ${formatCount(running)} running${queued ? ` · ${formatCount(queued)} queued` : ""}${share}${limit}`;
 }
 
 /** What the title's hover says the bars are. */
@@ -207,24 +221,26 @@ function peakPhrase(bucket: SlotBucket, span: SlotSpan, now: number) {
  * The sentence over the chart, about capacity: how long every slot was full, and when.
  * `phrase` is the range in words ("in the last 7 days", "today", "on Dec 12").
  */
-export function slotHeadline({ span, buckets, phrase, limit, live, hourly, agent, teamAtLimitMs, now }: {
+export function slotHeadline({ span, buckets, phrase, limit, live, hourly, agent, mine, now }: {
   span: SlotSpan; buckets: SlotBucket[]; phrase: string; limit: number | null; live?: Live;
   /** Hourly buckets for "most often" when the chart's own buckets are longer than an hour. */
-  hourly?: SlotBucket[]; agent?: string; teamAtLimitMs?: number; now: number;
+  hourly?: SlotBucket[];
+  /** Under an agent filter, the team's buckets stay in `buckets` and the agent's own series is `mine`. */
+  agent?: string; mine?: SlotBucket[]; now: number;
 }) {
   if (!buckets.length) return "";
   const busiest = buckets.reduce((best, bucket) => bucket.running > best.running ? bucket : best);
+  const total = buckets.reduce((sum, bucket) => sum + Math.max(0, bucket.atLimitMs), 0);
   if (agent) {
-    const most = Math.max(busiest.running, live?.running ?? 0);
+    const most = Math.max(0, ...(mine ?? []).map(bucket => bucket.running), live?.mine ?? 0);
     const whose = limit ? ` of your ${formatCount(limit)}` : "";
-    const team = teamAtLimitMs ? ` All agents together were at your limit for ${limitSpan(teamAtLimitMs)}.` : "";
+    const team = total ? ` All agents together were at your limit for ${limitSpan(total)}.` : "";
     return `${agent} used up to ${formatCount(most)}${whose} ${most === 1 ? "slot" : "slots"} ${phrase}.${team}`;
   }
   if (limit == null || limit <= 0) {
     if (!busiest.running) return `No sessions were busy ${phrase}.`;
     return `No limit on sessions at the same time. Busiest: ${formatCount(busiest.running)}, ${peakPhrase(busiest, span, now)}.`;
   }
-  const total = buckets.reduce((sum, bucket) => sum + Math.max(0, bucket.atLimitMs), 0);
   if (!total) {
     const soFar = live && span === "day" ? " so far" : "";
     if (live && live.running > busiest.running) {

@@ -24,21 +24,35 @@ import { rangePhrases } from "./words";
 const HEIGHT = 236;
 const GAPS: Record<SlotSpan, string> = { day: "20%", week: "12%", month: "32%" };
 const config = {
-  running: { label: "In progress", color: TONES.muted },
+  mine: { label: "This agent", color: TONES.mid },
+  rest: { label: "In progress", color: TONES.muted },
   queued: { label: "Queued", color: TONES.ink },
-  nowRunning: { label: "Now", color: TONES.live },
+  nowMine: { label: "This agent now", color: TONES.live },
+  nowRest: { label: "Now", color: TONES.live },
   nowQueued: { label: "Queued now", color: TONES.ink },
 };
+
+/** Stack keys: an agent's share at the bottom, the other sessions in progress, then the queue. */
+function stack(row: SlotRow) {
+  const past = row.kind === "past";
+  const now = row.kind === "now";
+  return {
+    ...row,
+    mine: past ? row.mine : undefined, rest: past ? row.running! - (row.mine ?? 0) : undefined,
+    nowMine: now ? row.nowMine : undefined, nowRest: now ? row.nowRunning! - (row.nowMine ?? 0) : undefined,
+    queued: past ? row.queued : undefined,
+  };
+}
 const tick = { fill: "var(--muted-foreground)", fontSize: 12, fontFamily: "inherit" };
 
 type Query = Bounds & { bucketMs: number; agent?: string };
 
 // 30 days of hours is 720 buckets: read them in three pages for "most often".
-async function readHours({ since, until, agent }: Bounds & { agent?: string }, signal?: AbortSignal) {
+async function readHours({ since, until }: Bounds, signal?: AbortSignal) {
   const step = 240 * BUCKET_MS.week;
   const pages: Promise<{ buckets: SlotBucket[] }>[] = [];
   for (let start = since; start < until; start += step) {
-    pages.push(getSlotHistory({ since: start, until: Math.min(until, start + step), bucketMs: BUCKET_MS.week, agent }, signal));
+    pages.push(getSlotHistory({ since: start, until: Math.min(until, start + step), bucketMs: BUCKET_MS.week }, signal));
   }
   return (await Promise.all(pages)).flatMap(page => page.buckets);
 }
@@ -126,8 +140,8 @@ function AxisTick({ x, y, payload, limit }: { x?: number | string; y?: number | 
   );
 }
 
-function Plot({ rows, span, limit, live, label }: {
-  rows: SlotRow[]; span: SlotSpan; limit: number | null; live?: Live; label: string;
+function Plot({ rows, span, limit, live, agent, label }: {
+  rows: SlotRow[]; span: SlotSpan; limit: number | null; live?: Live; agent?: string; label: string;
 }) {
   const { max, ticks, cut } = slotScale(rows, limit, span);
   const labels = slotTicksX(rows, span, Date.now());
@@ -137,7 +151,7 @@ function Plot({ rows, span, limit, live, label }: {
   const grid = ticks.filter(value => value !== limit);
   return (
     <ObsChart config={config} height={HEIGHT} ariaLabel={label}>
-      <BarChart data={rows} barCategoryGap={GAPS[span]} margin={{ top: TOOLTIP_BAND + (cut ? 4 : 0), right: 0, bottom: 0, left: 0 }}>
+      <BarChart data={rows.map(stack)} barCategoryGap={GAPS[span]} margin={{ top: TOOLTIP_BAND + (cut ? 4 : 0), right: 0, bottom: 0, left: 0 }}>
         <CartesianGrid {...gridProps} syncWithTicks={false} horizontalValues={grid.length ? grid : [max * 2]} />
         <XAxis {...xAxisProps()} dataKey="i" ticks={[...labels.keys()]} interval={0}
           tick={props => <XTick {...props} label={i => labels.get(i) ?? ""} />} />
@@ -153,29 +167,33 @@ function Plot({ rows, span, limit, live, label }: {
         )}
         {/* Bars are a few pixels wide: a faint column marks the hovered stretch. */}
         <ChartTooltip cursor={{ fill: "var(--foreground)", fillOpacity: 0.05 }}
-          content={<ChartTooltipLine<SlotRow> format={row => slotTooltip(row, span, limit)} />} />
-        <Bar dataKey="running" stackId="slots" fill="var(--color-running)" />
+          content={<ChartTooltipLine<SlotRow> format={row => slotTooltip(row, span, limit, agent)} />} />
+        <Bar dataKey="mine" stackId="slots" fill="var(--color-mine)" />
+        <Bar dataKey="rest" stackId="slots" fill="var(--color-rest)" />
         <Bar dataKey="queued" stackId="slots" fill="var(--color-queued)" />
-        <Bar dataKey="nowRunning" stackId="slots" fill="var(--color-nowRunning)" />
+        <Bar dataKey="nowMine" stackId="slots" fill="var(--color-nowMine)" />
+        <Bar dataKey="nowRest" stackId="slots" fill="var(--color-nowRest)" fillOpacity={agent ? 0.45 : 1} />
         <Bar dataKey="nowQueued" stackId="slots" fill="var(--color-nowQueued)" />
         <CutMarks rows={rows} />
-        {now && live && <NowMark row={now} value={live.running} beside={span === "day"} ticks={ticks} />}
+        {now && live && <NowMark row={now} value={live.mine ?? live.running} beside={span === "day"} ticks={ticks} />}
       </BarChart>
     </ObsChart>
   );
 }
 
+type KeyItem = { label: string; tone: "mid" | "muted" | "ink" };
+
 function Frame({ caption, title, keyed, headline, children }: {
-  caption: string; title: ReactNode; keyed?: boolean; headline: ReactNode; children: ReactNode;
+  caption: string; title: ReactNode; keyed?: KeyItem[]; headline: ReactNode; children: ReactNode;
 }) {
   return (
     <div className="flex min-w-0 flex-col px-5 pt-4 pb-3.5">
       <div className="text-muted-foreground text-[13px]/[18px]">{caption}</div>
       <div className="mt-1 flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
         <h3 className="text-[15px]/[22px] font-semibold">{title}</h3>
-        {keyed && <ChartKey items={[{ label: "In progress", tone: "muted" }, { label: "Queued", tone: "ink" }]} />}
+        {!!keyed?.length && <ChartKey items={keyed} />}
       </div>
-      <p className="text-muted-foreground mt-0.5 min-h-[18px] text-[13px]/[18px] text-pretty">{headline}</p>
+      <div className="text-muted-foreground mt-0.5 min-h-[18px] text-[13px]/[18px] text-pretty">{headline}</div>
       <div className="mt-1">{children}</div>
     </div>
   );
@@ -195,12 +213,12 @@ export function SlotsChart({ state, live, limit: liveLimit }: { state: HomeState
   const span: SlotSpan = state.day ? "day" : slotSpan(window.days.length);
   const isLive = !state.day || state.day === window.days.at(-1);
   const bucketMs = BUCKET_MS[span];
-  const query: Query = { since: window.since, until: window.until, bucketMs, agent };
-  const history = useSlotHistory(query);
-  const team = useRead(getSlotHistory, { since: window.since, until: window.until, bucketMs }, {}, !!agent);
+  // Bars are always the team's: the limit is shared. Under an agent filter its own series marks its share.
+  const history = useSlotHistory({ since: window.since, until: window.until, bucketMs });
+  const own = useRead(getSlotHistory, { since: window.since, until: window.until, bucketMs, agent } as Query, {}, !!agent);
   const buckets = history.data?.buckets;
   const total = buckets?.reduce((sum, bucket) => sum + bucket.atLimitMs, 0) ?? 0;
-  const hours = useRead(readHours, { since: window.since, until: window.until, agent }, {}, span === "month" && !agent && total > 0);
+  const hours = useRead(readHours, { since: window.since, until: window.until }, {}, span === "month" && !agent && total > 0);
   const { now: phrase } = rangePhrases(state);
   const caption = state.day ? (isLive ? "Today" : formatDayLabel(state.day)) : window.label;
   const limit = liveLimit ?? buckets?.findLast(bucket => bucket.limit != null)?.limit ?? null;
@@ -214,14 +232,17 @@ export function SlotsChart({ state, live, limit: liveLimit }: { state: HomeState
     </Tooltip>
   );
 
-  if (history.loading) return (
+  if (history.loading || (agent && own.loading)) return (
     <Frame caption={caption} title={title} headline={<Skeleton className="mt-0.5 h-3 w-72 max-w-full motion-reduce:animate-none" />}>
       <Skeleton className="motion-reduce:animate-none" style={{ height: HEIGHT - TOOLTIP_BAND, marginTop: TOOLTIP_BAND }} />
     </Frame>
   );
-  if (history.error || !buckets) return (
+  if (history.error || own.error || !buckets) return (
     <Frame caption={caption} title={title} headline="">
-      <Message>Slot history can't load right now. <InlineLink onClick={history.reload}>Try again</InlineLink></Message>
+      <Message>
+        Slot history can't load right now.{" "}
+        <InlineLink onClick={() => { void history.reload(); if (own.error) void own.reload(); }}>Try again</InlineLink>
+      </Message>
     </Frame>
   );
   const coverage = history.data!.coverage;
@@ -236,18 +257,23 @@ export function SlotsChart({ state, live, limit: liveLimit }: { state: HomeState
     );
   }
   const nowLive = isLive && live ? live : undefined;
-  const rows = slotRows({ span, since: window.since, until: window.until, buckets, live: nowLive });
+  const mine = agent ? own.data?.buckets : undefined;
+  const rows = slotRows({ span, since: window.since, until: window.until, buckets, live: nowLive, mine });
   const recordedFrom = rows.find(row => row.kind !== "unrecorded")?.start;
   const partial = rows[0].kind === "unrecorded" && recordedFrom != null;
   const headPhrase = partial ? "since " + (span === "day" ? formatDayLabel(recordedFrom) : formatDayLabel(recordedFrom)) : phrase;
   const headline = slotHeadline({
-    span, buckets, phrase: headPhrase, limit, live: nowLive, hourly: hours.data, agent,
-    teamAtLimitMs: team.data?.buckets.reduce((sum, bucket) => sum + bucket.atLimitMs, 0), now: Date.now(),
+    span, buckets, phrase: headPhrase, limit, live: nowLive, hourly: hours.data, agent, mine, now: Date.now(),
   });
   const queued = rows.some(row => (row.queued ?? 0) > 0 || (row.nowQueued ?? 0) > 0);
+  const key: KeyItem[] = [
+    ...(agent ? [{ label: agent, tone: "mid" as const }, { label: "Other agents", tone: "muted" as const }]
+      : queued ? [{ label: "In progress", tone: "muted" as const }] : []),
+    ...(queued ? [{ label: "Queued", tone: "ink" as const }] : []),
+  ];
   return (
-    <Frame caption={caption} title={title} keyed={queued} headline={headline}>
-      <Plot rows={rows} span={span} limit={limit} live={nowLive} label={headline || "Slots in use"} />
+    <Frame caption={caption} title={title} keyed={key} headline={headline}>
+      <Plot rows={rows} span={span} limit={limit} live={nowLive} agent={agent} label={headline || "Slots in use"} />
     </Frame>
   );
 }

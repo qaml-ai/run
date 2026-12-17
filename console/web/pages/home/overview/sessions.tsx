@@ -197,8 +197,10 @@ function SessionPanel({ state, latest }: { state: HomeState; latest: LiveSession
   }
   const live = held?.snapshot ?? latest;
   const known = !live.loading && !live.error && live.active != null && live.busy;
-  // Under an agent filter the queue is the team's: the bar for now shows that agent's sessions only.
-  const nowBar = known ? { running: live.active!, queued: live.agent ? 0 : live.busy!.queued } : undefined;
+  // The bar for now is the team's, like every bar; under an agent filter its share is that agent's sessions.
+  const nowBar = known ? {
+    running: live.busy!.active, queued: live.busy!.queued, ...(live.agent && { mine: live.active! }),
+  } : undefined;
   return (
     <div className="bg-card border"
       onPointerEnter={() => hold("pointer", true)} onPointerLeave={() => hold("pointer", false)}

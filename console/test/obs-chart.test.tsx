@@ -41,6 +41,8 @@ it("uses the original row for a single tooltip line and hides inactive content",
   expect(view.container.textContent).toBe("Dec 12, 10–11 AM · 10 running · 44 queued");
   view.rerender(<ChartTooltipLine active={false} payload={payload} format={format} />);
   expect(view.container.textContent).toBe("");
+  view.rerender(<ChartTooltipLine active payload={payload} format={() => ""} />);
+  expect(view.container.childElementCount).toBe(0);
 });
 
 it.each([320, 920])("keeps Slots ticks and reference labels on one line at %i px", async width => {
@@ -166,15 +168,19 @@ it("pairs Worth a look with failed runs and their own usual range on hover and f
   expect(band()).toBeNull();
 });
 
-it("marks one bar in ink and pins the tooltip beside it for pointer and keyboard", async () => {
-  sizeChart();
-  const data = [{ day: "Dec 8", runs: 12 }, { day: "Dec 9", runs: 14 }];
+it("keeps the active bar's colour and centres the tooltip above it within both edges for pointer and keyboard", async () => {
+  sizeChart(600);
+  const tipWidth = 240;
+  vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(function (this: HTMLElement) {
+    return this.hasAttribute("data-tooltip-above") ? tipWidth : 0;
+  });
+  const data = [{ day: "Dec 8", runs: 12 }, { day: "Dec 9", runs: 14, barScale: .5 }, { day: "Dec 10", runs: 8 }];
   const { container } = render(
     <ObsChart config={{}} height={220} ariaLabel="Runs">
-      <BarChart data={data} margin={{ top: 16 }}>
+      <BarChart data={data} margin={{ top: 16, right: 0, bottom: 0, left: 0 }}>
         <XAxis dataKey="day" />
-        <YAxis />
-        <Tooltip content={<ChartTooltipLine<typeof data[number]> format={row => row.day} />} />
+        <YAxis hide domain={[0, 14]} />
+        <Tooltip position={{ x: 17, y: 90 }} offset={40} content={<ChartTooltipLine<typeof data[number]> format={row => row.day} />} />
         <Bar dataKey="runs" fill={TONES.muted} />
       </BarChart>
     </ObsChart>,
@@ -185,30 +191,67 @@ it("marks one bar in ink and pins the tooltip beside it for pointer and keyboard
     expect(classes).toContain(`[&_.recharts-surface:focus-visible]:${style}`);
   }
   expect(svg.getAttribute("tabindex")).toBe("0");
-  const tooltip = container.querySelector<HTMLElement>(".recharts-tooltip-wrapper")!;
-  vi.spyOn(tooltip, "offsetWidth", "get").mockReturnValue(120);
-  vi.spyOn(tooltip, "offsetHeight", "get").mockReturnValue(26);
-  const active = () => svg.querySelector(`path[fill="${TONES.ink}"]`);
   const wrapper = svg.closest(".recharts-wrapper")!;
-  fireEvent.mouseMove(wrapper, { clientX: 140, clientY: 140 });
-  await waitFor(() => expect(tooltip.textContent).toBe("Dec 8"));
-  expect(active()).toBeTruthy();
-  const position = tooltip.style.transform;
-  expect(position).toMatch(/^translate\([\d.]+px, 20px\)$/);
-  const barRight = Number(active()!.getAttribute("x")) + Number(active()!.getAttribute("width"));
-  expect(parseFloat(position.slice("translate(".length))).toBeGreaterThan(barRight);
-  fireEvent.mouseMove(wrapper, { clientX: 205, clientY: 40 });
-  await waitFor(() => expect(tooltip.style.transform).toBe(position));
+  const tooltip = container.querySelector<HTMLElement>(".recharts-tooltip-wrapper")!;
+  vi.spyOn(tooltip, "offsetWidth", "get").mockReturnValue(tipWidth);
+  vi.spyOn(tooltip, "offsetHeight", "get").mockReturnValue(26);
+  const bars = () => Array.from(svg.querySelectorAll(".recharts-bar-rectangle path"));
+  const opacity = () => bars().map(bar => bar.getAttribute("opacity"));
+  await waitFor(() => expect(bars()).toHaveLength(3));
+  const plotY = Number(svg.querySelector("clipPath rect")!.getAttribute("y"));
+  expect(plotY).toBe(30);
+  expect(Number(bars()[1].getAttribute("width"))).toBe(Number(bars()[0].getAttribute("width")) / 2);
+  const check = (i: number, left: number) => waitFor(() => {
+    expect(tooltip.textContent).toBe(data[i].day);
+    expect(opacity()).toEqual(data.map((_, index) => index === i ? "1" : "0.35"));
+    expect(bars().map(bar => bar.getAttribute("fill"))).toEqual(data.map(() => TONES.muted));
+    const bar = bars()[i];
+    const centre = Number(bar.getAttribute("x")) + Number(bar.getAttribute("width")) / 2;
+    expect(centre).toBe(100 + i * 200);
+    expect(tooltip.style.transform).toBe(`translate(${centre}px, ${plotY - 4}px)`);
+    const content = tooltip.querySelector<HTMLElement>("[data-tooltip-above]")!;
+    expect(content.style.transform).toBe(`translate(${left - centre}px, -100%)`);
+  });
+
+  fireEvent.mouseMove(wrapper, { clientX: 80, clientY: 140 });
+  await check(0, 0);
+  fireEvent.mouseMove(wrapper, { clientX: 160, clientY: 40 });
+  await check(0, 0);
   fireEvent.mouseLeave(wrapper);
-  await waitFor(() => expect(active()).toBeNull());
+  await waitFor(() => expect(opacity()).toEqual(["1", "1", "1"]));
   fireEvent.focus(svg);
-  await waitFor(() => expect(active()).toBeTruthy());
+  await check(0, 0);
   fireEvent.keyDown(svg, { key: "ArrowRight" });
-  await waitFor(() => expect(tooltip.textContent).toBe("Dec 9"));
-  expect(tooltip.style.transform).not.toBe(position);
-  expect(active()).toBeTruthy();
+  await check(1, 300 - tipWidth / 2);
+  fireEvent.keyDown(svg, { key: "ArrowRight" });
+  await check(2, 600 - tipWidth);
+  fireEvent.keyDown(svg, { key: "ArrowLeft" });
+  await check(1, 300 - tipWidth / 2);
   fireEvent.blur(svg);
-  await waitFor(() => expect(active()).toBeNull());
+  await waitFor(() => expect(opacity()).toEqual(["1", "1", "1"]));
+});
+
+it("restores all bars over a gap with no numeric value for any series", async () => {
+  sizeChart(600);
+  const data = [{ day: "one", runs: 3 }, { day: "gap", unrelated: 7 }, { day: "two", queued: 1 }];
+  const { container } = render(
+    <ObsChart config={{}} height={220} ariaLabel="History">
+      <BarChart data={data}>
+        <XAxis dataKey="day" />
+        <Tooltip filterNull={false} content={<ChartTooltipLine<typeof data[number]> format={row => row.day} />} />
+        <Bar dataKey="runs" stackId="all" />
+        <Bar dataKey="queued" stackId="all" />
+      </BarChart>
+    </ObsChart>,
+  );
+  const wrapper = container.querySelector(".recharts-wrapper")!;
+  const faded = () => container.querySelectorAll('.recharts-bar-rectangle path[opacity="0.35"]');
+  fireEvent.mouseMove(wrapper, { clientX: 500, clientY: 90 });
+  await waitFor(() => expect(container.querySelector("[data-tooltip-above]")?.textContent).toBe("two"));
+  await waitFor(() => expect(faded().length).toBeGreaterThan(0));
+  fireEvent.mouseMove(wrapper, { clientX: 300, clientY: 90 });
+  await waitFor(() => expect(container.querySelector("[data-tooltip-above]")?.textContent).toBe("gap"));
+  expect(faded()).toHaveLength(0);
 });
 
 it("fades other stacks on hover and arrow keys, preserving both colours and grouping counts", async () => {
