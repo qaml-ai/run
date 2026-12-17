@@ -1,5 +1,8 @@
 # camelRun CLI and MCP server
 
+For the current CLI, see the [package guide](../../packages/cli/README.md)
+and the [v3 MCP tool and command table](../v3/cli-parity.md).
+
 > **Retired v1 API.** This page documents the v1 API (`/v1`) and v1 SDKs, retired on 2026-11-21; production answers `410 V1_OPERATION_RETIRED`. For v2 see the [quickstart](../quickstart.md), [concepts](../concepts.md) and the [v2 API reference](../../v2/docs/API_V2.md).
 >
 > **v2 CLI:** `@camelai/camelrun` 2.x ([packages/cli](../../packages/cli/README.md)): `agents`, `run`, `stream`, `history`, `keys`, `models`. The commands below are the 0.x v1 CLI; `camelrun mcp` is replaced by the hosted server at `https://run.camelai.com/mcp`.

@@ -1,11 +1,11 @@
-import { readFileSync } from "node:fs";
-import { parseArgs } from "node:util";
 import { CamelRunError, CamelRunV3, v3Routes, type V3Operation } from "@camelai/run/v3";
-import type { Io } from "./cli.ts";
+import { contentText, table, type Io } from "./cli.ts";
+import { optionHelp, pageCursor, parseV3, positional, requestOptions } from "./v3-options.ts";
+import { eventLine, plain, streamV3 } from "./v3-stream.ts";
 import { resolve } from "./config.ts";
 
 // CLI spellings only. The SDK manifest supplies verbs, paths and positional arguments.
-const commands = {
+export const commands = {
   get_me: "me get",
   get_limits: "limits get",
   get_billing: "billing get",
@@ -79,78 +79,165 @@ function parameters(op: V3Operation) {
 }
 
 function usage(op: V3Operation) {
-  const method = v3Routes[op][0];
-  const options = method === "DELETE" ? "--yes" : method === "GET" ? "" : "[--data JSON]";
-  return [commands[op], ...parameters(op).map(name => `<${name}>`), options].join(" ").trim();
+  const args = parameters(op).map(name => `<${name}>`);
+  if (positional[op]) args.push(`[${positional[op]}…]`);
+  if (v3Routes[op][0] === "DELETE") args.push("--yes");
+  return [commands[op], ...args].join(" ");
+}
+
+const examples: Partial<Record<V3Operation, string>> = {
+  create_agent: '--slug help --instructions "Be brief" --builtins web_search',
+  update_agent: '--name "Support"', replace_agent: '--config defaults.json',
+  create_session: "--agent help --key ticket-41 --idempotency-key ticket-41",
+  list_sessions: "--agent help --state waiting --limit 20 --all",
+  update_session_model: "--model azure/gpt-6-luna --expected-model camelrun/default",
+  update_session_spend_limit: "--spend-limit-usd 5 --expected-spend-limit-usd 2",
+  send_message: '"Continue" --wait', start_run: '"Hello" --stream', run_stateless: '"Translate hello into Greek"',
+  list_events: "--after latest --follow", get_history: "--before latest --limit 20",
+  import_history: "--config history.json", answer_input: '--answer "Yes"',
+  fork_session: "--key ticket-copy", create_schedule: '--prompt "Check for updates" --interval-seconds 3600',
+  get_run: "--follow", get_session_run: "--include responses --all",
+  list_runs: "--status failed --limit 10", summarize_runs: "--group-by session --days 7",
+  list_people: "--seen first --limit 10 --all", list_goals: "--enabled",
+  list_customer_events: "--session ticket-41", list_admission_events: "--kind session_busy",
+  summarize_admission: "--group-by day --days 7", get_usage: "--by session --days 7", get_billing: "--no-detail",
+  query_sql: '"SELECT session_id, run_id FROM runs LIMIT 5"',
+  create_webhook: "--webhook-url https://example.org/events --events run.completed --yes",
+  update_webhook: "--no-enabled", list_issues: "--state open", update_issue: "--state resolved",
+};
+
+function help(op?: V3Operation, resource?: string) {
+  const lines: string[] = [];
+  if (op) {
+    const [method, path] = v3Routes[op];
+    lines.push(`camelrun v3 ${usage(op)} [options]`, `${method} ${path}`, "", ...optionHelp(op));
+    const sample: Record<string, string> = { agent: "help", session: "ticket-41", runId: "run_123", personId: "one@example.org" };
+    const args = parameters(op).map(key => sample[key] ?? key + "_123");
+    const example = [commands[op], ...args, examples[op] ?? (method === "DELETE" ? "--yes" : "")].join(" ").trim();
+    lines.push("", `Example\n  camelrun v3 ${example}`);
+  } else {
+    const list = operations.filter(key => !resource || commands[key].startsWith(resource + " "));
+    if (!list.length) throw new Error("Unknown v3 resource. Run camelrun v3 --help.");
+    lines.push("camelrun v3 <resource> <action> [arguments] [options]", "", ...list.map(key => "  " + usage(key)),
+      "", "Use an agent ID or slug and a session ID or key. Add --help to any command for its flags.",
+      "", "Examples", "  camelrun v3 sessions run ticket-41 \"Hello\" --stream", "  camelrun v3 people list --limit 20 --all --json");
+  }
+  lines.push("", "  --json                     JSON (automatic in pipes). Streams emit one JSON record per line.",
+    "  --api-key key, --url url   Override CAMELRUN_API_KEY, CAMELRUN_API_URL or the saved login.");
+  if (!op || v3Routes[op][0] === "GET" || v3Routes[op][0] === "DELETE") {
+    lines.push("  --query name=value         Additional REST query parameter, repeatable.");
+  }
+  if (!op || !["GET", "DELETE"].includes(v3Routes[op][0])) {
+    lines.push("  --data JSON, --config file Request body. Named flags override fields.");
+  }
+  lines.push("  Use --no-<flag> for false (e.g. --no-wait). Deletes require --yes.");
+  return lines.join("\n");
+}
+
+const columns: Record<string, string[]> = {
+  people: ["id", "aliases", "runsCount", "failedRunsCount", "goalHitsCount"],
+  goals: ["slug", "name", "session", "enabled"],
+  agents: ["slug", "name", "id", "handoffTools"],
+  sessions: ["key", "id", "sessionKey", "sessionId", "agent", "state", "handedOff", "handoffTools", "effectiveModel", "costUsd"],
+  experiments: ["id", "sessionKey", "lifecycle", "state"],
+  runs: ["id", "sessionKey", "agent", "status", "handedOff", "handoff", "title", "costUsd", "inputs"],
+  calls: ["id", "kind", "name", "model", "status", "costUsd"],
+  issues: ["id", "state", "layer", "category", "tool", "key"],
+  webhooks: ["id", "url", "events", "enabled", "schemaVersion"],
+};
+
+type Result = Record<string, unknown>;
+
+function tableColumns(op: V3Operation, key: string, rows: Result[]) {
+  if (key === "rows") return [...new Set(rows.flatMap(row => Object.keys(row)))];
+  if (op === "get_usage" && key === "sessions") {
+    return ["sessionKey", "sessionId", "deleted", "cost", "responses", "input", "output", "vmMs", "activeMs", "models"];
+  }
+  return columns[key];
+}
+
+function human(op: V3Operation, result: Result) {
+  const lines: string[] = [];
+  const cell = (value: unknown) => typeof value === "string" ? value : JSON.stringify(value);
+  for (const [key, value] of Object.entries(result)) {
+    if (key === "messages" && Array.isArray(value)) {
+      if (!value.length) lines.push("No messages");
+      for (const row of value) lines.push(`#${row.seq ?? "?"} ${row.role}  ${contentText(row.content) || cell(row.content)}`);
+    } else if (key === "events" && Array.isArray(value) && value.length && value.every(row => row?.seq != null && row.type)) {
+      lines.push(...value.map(eventLine));
+    } else if (Array.isArray(value) && value.length && value.every(row => row && typeof row === "object")) {
+      const rows = key === "agents" ? value.map(row => ({ ...row, handoffTools: row.config?.handoffTools })) : value;
+      const names = tableColumns(op, key, rows);
+      const visible = names?.filter(name => rows.some(row => row[name] !== undefined));
+      if (visible?.length) {
+        lines.push(table(rows.map(row => Object.fromEntries(visible.map(name => [name, cell(row[name] ?? "")]))), visible));
+      } else {
+        lines.push(key, ...value.map(row => "  " + cell(row)));
+      }
+    } else {
+      lines.push(`${key}  ${cell(value)}`);
+    }
+  }
+  // Preserve a structured fallback for unrecognised replies.
+  if (!["scope", "coverage", "state", "status", "slug", "deleted", "schemaVersion", "sessionId"].some(key => key in result)
+      && !Object.values(result).some(Array.isArray)) return JSON.stringify(result, null, 2);
+  return plain(lines.join("\n"));
 }
 
 export async function v3Command(argv: string[], io: Io): Promise<number> {
-  const { values, positionals: [resource, action, ...ids] } = parseArgs({
-    args: argv, allowPositionals: true,
-    options: {
-      help: { type: "boolean", short: "h" }, yes: { type: "boolean", short: "y" },
-      json: { type: "boolean" }, "api-key": { type: "string" }, url: { type: "string" },
-      data: { type: "string" }, config: { type: "string" }, "idempotency-key": { type: "string" },
-      query: { type: "string", multiple: true },
-    },
-  });
-  if (!resource || resource === "help" || values.help) {
-    io.out(`camelrun v3 <resource> <action> [arguments] [options]
-
-  ${operations.map(usage).join("\n  ")}
-
-Use an agent ID or slug and a session ID or key. Output is JSON.
-  --data JSON or --config file.json    Request body (omit agent for inline session creation)
-  --query name=value                   Query parameter, repeatable
-  --idempotency-key key                Retry a session creation or run
-  --api-key key, --url url             Override the existing login
-
-Example: camelrun v3 sessions message ticket-41 --data '{"prompt":"Hello","wait":true}'`);
+  const { flags, positionals: [resource, action, ...args] } = parseV3(argv);
+  const op = operations.find(op => commands[op] === `${resource} ${action}`);
+  if (!resource || resource === "help" || !action || (flags.help && op)) {
+    io.out(help(op, resource === "help" ? undefined : resource));
     return 0;
   }
-  const op = operations.find(op => commands[op] === `${resource} ${action}`);
   if (!op) throw new Error("Unknown v3 command. Run camelrun v3 --help for usage.");
   const names = parameters(op);
-  const [method] = v3Routes[op];
-  if (ids.length !== names.length || (method === "DELETE" && !values.yes)) {
+  if (args.length < names.length || (!positional[op] && args.length > names.length) || (v3Routes[op][0] === "DELETE" && !flags.yes)) {
     throw new Error(`Usage: camelrun v3 ${usage(op)}`);
   }
-  const params = Object.fromEntries(names.map((name, index) => [name, ids[index]]));
-  const query = Object.fromEntries((values.query ?? []).map(field => {
-    const i = field.indexOf("=");
-    if (i < 1) throw new Error("Expected --query name=value");
-    return [field.slice(0, i), field.slice(i + 1)];
-  }));
+  const params = Object.fromEntries(names.map((name, index) => [name, args[index]]));
+  const { query, body, idempotencyKey, cursor } = requestOptions(op, flags, args.slice(names.length));
+  const credentials = resolve({ apiKey: flags["api-key"], url: flags.url }, io.env);
+  const json = !!flags.json || !io.tty;
+  let arrayOpen = false;
 
-  if (values.data !== undefined && values.config !== undefined) throw new Error("Choose either --data or --config");
-  const data = values.config !== undefined ? readFileSync(values.config, "utf8") : values.data;
-  let body: Record<string, unknown> | undefined;
-  if (method === "GET" || method === "DELETE") {
-    if (data !== undefined) throw new Error("This command takes --query parameters only");
-  } else {
-    try { body = JSON.parse(data ?? "{}"); } catch { throw new Error("Invalid JSON request body"); }
-    if (!body || Array.isArray(body) || typeof body !== "object") throw new Error("Expected a JSON object");
-  }
-  const key = values["idempotency-key"];
-  if (key !== undefined && op !== "create_session") {
-    if (op !== "send_message" && op !== "start_run") throw new Error("This command does not support --idempotency-key");
-    body!.idempotencyKey = key;
-  }
-  const credentials = resolve({ apiKey: values["api-key"], url: values.url }, io.env);
   try {
     const client = new CamelRunV3({ apiKey: credentials.apiKey, baseUrl: credentials.url });
-    const { sessionToken: _, ...result } = await client.request(op, {
-      params, query, body, idempotencyKey: op === "create_session" ? key : undefined,
-    });
-    if (op === "create_webhook") delete result.secret;
-    io.out(JSON.stringify(result, null, 2));
+    if (op === "list_events" && flags.follow) return await streamV3(client, params.session, { json, query }, io);
+
+    // Keep page envelopes intact. Empty filtered pages can still have a continuation.
+    const seen = new Set<string>();
+    if (cursor && query[cursor] !== undefined) seen.add(query[cursor]);
+    for (;;) {
+      const { sessionToken: _, ...result } = await client.request(op, { params, query, body, idempotencyKey });
+      if (op === "create_webhook") delete result.secret;
+      if (flags.stream || flags.follow) {
+        const session = params.session ?? result.sessionId;
+        if (result.indexedOnly) throw new Error("Only indexed run data is available. Omit --follow to read it.");
+        if (typeof session !== "string") throw new Error("Missing session ID in run response");
+        return await streamV3(client, session, { json, query, run: result }, io);
+      }
+      const prefix = flags.all && json ? (arrayOpen ? "," : "[") : "";
+      io.out(prefix + (json ? JSON.stringify(result, null, 2) : human(op, result)));
+      if (flags.all && json) arrayOpen = true;
+      if (!flags.all || !cursor || result.nextCursor == null) break;
+      const next = pageCursor(op, cursor, String(result.nextCursor), "nextCursor");
+      if (!next || seen.has(next)) throw new Error("Invalid or repeated nextCursor returned by camelRun");
+      seen.add(next);
+      query[cursor] = next;
+    }
+    return 0;
   } catch (error) {
     // A proxy or transport may echo the bearer in an error message or code.
     const redact = (value: string) => String(value).replaceAll(credentials.apiKey, "[redacted]");
     if (error instanceof CamelRunError) {
       throw new CamelRunError(redact(error.message), { code: redact(error.code), status: error.status });
     }
+    if (error instanceof TypeError) throw new Error(`Network request failed (${redact(error.message)}). Check CAMELRUN_API_URL or --url.`);
     throw new Error(error instanceof Error ? redact(error.message) : "Request failed");
+  } finally {
+    // Even when a later request fails, already printed pages remain valid JSON.
+    if (arrayOpen) io.out("]");
   }
-  return 0;
 }

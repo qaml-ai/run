@@ -2,8 +2,9 @@
 
 ## 2.1.0 (unreleased)
 
-- Add `camelrun v3 agents`, `v3 sessions` and `v3 runs` for the v3 REST API.
-  See `camelrun v3 --help` for every operation. Existing commands keep using v2.
+- `camelrun v3` covers the hosted v3 MCP catalog. Each command has its own `--help`.
+  Use `--all` for paged reads and `--stream` or `--follow` for live runs.
+  Top-level commands keep using v2. Both accept `CAMELRUN_API_URL` or `CAMELRUN_URL`.
 
 Hand work from a local coding agent (Claude Code, Codex, OpenCode) to camelRun.
 
