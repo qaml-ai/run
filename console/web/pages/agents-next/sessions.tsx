@@ -1,0 +1,81 @@
+import { InlineLink } from "@/components/obs/inline-link";
+import { StatusDot } from "@/components/obs/status-dot";
+import { Skeleton } from "@/components/ui/skeleton";
+import { EmptyCell, TableCell, TableName, TableRow } from "@/components/ui/table";
+import { useSessions } from "@/lib/client/sessions";
+import type { Session } from "@/lib/client/types";
+import { navigate } from "@/lib/router";
+import { formatAgo, formatCount, formatDayLabel, formatElapsed } from "@/lib/time-words";
+import { Head, Section, Unavailable } from "./parts";
+
+const SHOWN = 5;
+
+/** A session's state: v3 says it; v2 has running and waiting for an answer, and otherwise it's idle. */
+function state(session: Session) {
+  if (session.state) return session.state === "active" ? "running" : session.state;
+  return session.isRunning ? "running" : session.waitingForAnswer ? "waiting" : "idle";
+}
+
+function Status({ session }: { session: Session }) {
+  const now = state(session);
+  if (now === "running") return <StatusDot tone="live">Running</StatusDot>;
+  return <span className="text-muted-foreground">{now === "waiting" ? "Waiting for an answer" : "Idle"}</span>;
+}
+
+function LastActivity({ session, now }: { session: Session; now: number }) {
+  const last = session.lastRun;
+  const at = last?.at ?? session.updatedAt;
+  const current = state(session);
+  if (current === "running") return <>Working {formatElapsed(now - at)}</>;
+  if (current === "waiting") return <>Paused {formatElapsed(now - at)}</>;
+  return (
+    <span className="inline-flex items-center gap-2">
+      {formatAgo(at, now)}
+      {last?.status === "failed" && <><span className="text-muted-foreground">·</span><StatusDot tone="error">Failed</StatusDot></>}
+    </span>
+  );
+}
+
+/** The agent's most recent sessions; the rest are a filter on Sessions. */
+export function RecentSessions({ agent, now }: { agent: string; now: number }) {
+  const sessions = useSessions({ agent, limit: SHOWN, order: "recent" });
+  const list = sessions.data?.sessions ?? [];
+  const total = sessions.data?.total;
+  const all = total !== undefined && total > list.length
+    ? <InlineLink to={`sessions?${new URLSearchParams({ agent })}`}>All {formatCount(total)} sessions</InlineLink>
+    : undefined;
+  return (
+    <Section title="Sessions" action={all}>
+      {sessions.error ? (
+        <Unavailable>Sessions couldn't load. Reload the page to try again.</Unavailable>
+      ) : sessions.loading ? (
+        <Skeleton className="h-40 w-full" />
+      ) : !list.length ? (
+        <Unavailable>No sessions yet. Sessions your code starts with this agent show up here.</Unavailable>
+      ) : (
+        <div className="bg-card border">
+          <table className="w-full text-[13px]/5">
+            <thead className="border-b">
+              <tr><Head>Session</Head><Head>Status</Head><Head>Started</Head><Head numeric>Last activity</Head></tr>
+            </thead>
+            <tbody className="[&_tr:last-child]:border-0">
+              {list.map(session => (
+                <TableRow key={session.id} className="cursor-pointer"
+                  onClick={event => { if (!(event.target as Element).closest("a")) navigate(`sessions/${session.id}`); }}>
+                  <TableCell className="max-w-80">
+                    <TableName to={`sessions/${session.id}`} className="w-fit underline decoration-dashed decoration-muted-foreground underline-offset-[3px] hover:underline hover:decoration-foreground">
+                      {session.key}
+                    </TableName>
+                  </TableCell>
+                  <TableCell><Status session={session} /></TableCell>
+                  <TableCell className="text-muted-foreground">{Number.isFinite(session.createdAt) ? formatDayLabel(session.createdAt, now) : <EmptyCell />}</TableCell>
+                  <TableCell numeric><LastActivity session={session} now={now} /></TableCell>
+                </TableRow>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </Section>
+  );
+}
