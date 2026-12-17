@@ -1,6 +1,7 @@
 import { useMemo, type ReactNode } from "react";
 import { List } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { useAgents } from "@/lib/client/agents";
 import { useGoal } from "@/lib/client/goals";
 import { useMe } from "@/lib/client/me";
 import type { Goal, RunFilters } from "@/lib/client/types";
@@ -28,7 +29,7 @@ function Part({ title, note, children }: { title: string; note?: ReactNode; chil
 const lower = (text: string) => text.charAt(0).toLowerCase() + text.slice(1);
 
 function goalPrompt(goal: Goal, team: string | undefined, when: string, agent: string | undefined) {
-  const scope = agent ? `only the ${agent} agent` : "all agents";
+  const scope = agent ? `only the ${JSON.stringify(agent)} agent` : "all agents";
   return `Use the camelRun MCP server to look at ${team || "my camelRun account"} ${when}, ${scope}. `
     + `Look at the goal “${goal.name || goal.slug}” (how it's counted: ${lower(wordsText(goalHow(goal)))}). `
     + "Find the runs where people tried for it and didn't get there, tell me why, and what would win back the most of them.";
@@ -40,6 +41,9 @@ export function GoalDrawer({ value }: { value: string }) {
   const { window, agent } = state;
   const goal = useGoal(value);
   const me = useMe();
+  // As on Home, a prompt names an agent only when the slug is valid and the account has that agent.
+  const agents = useAgents();
+  const named = agent && /^[A-Za-z0-9_.-]{1,128}$/.test(agent) && agents.data?.some(a => a.slug === agent) ? agent : undefined;
   const now = useMemo(() => Date.now(), []);
   const current = { since: window.since, until: window.until, agent };
   const previous = { since: window.prevSince, until: window.prevUntil, agent };
@@ -89,7 +93,7 @@ export function GoalDrawer({ value }: { value: string }) {
           </span>
           {d.current.eligibleRuns > 0 && (
             <span className="mt-1 block">
-              {formatRate(d.current.rate)} of {g.session ? "the" : "all"} {formatCount(d.current.eligibleRuns)} runs it counts
+              {formatRate(d.current.rate)} of {g.session ? "the" : "all"} {formatCount(d.current.eligibleRuns)} runs{g.session ? " in its session" : ""}
               {change && <> · {change}</>}
             </span>
           )}
@@ -97,7 +101,7 @@ export function GoalDrawer({ value }: { value: string }) {
         </>
       ) : detail.error ? undefined : <><Bone className="mt-1 h-5 w-3/4" /><Bone className="mt-1.5 h-4 w-1/2" /></>}
       actions={<>
-        <CopyAsPrompt variant="default" prompt={goalPrompt(g, me.data?.name, when + dates, agent)} />
+        <CopyAsPrompt variant="default" prompt={agent && !named ? undefined : goalPrompt(g, me.data?.name, when + dates, named)} />
         {!!d?.current.reachedRuns && (
           <Button variant="outline" onClick={() => openRuns({ goal: g.slug, goalHit: true })}>
             <List /> See the {formatCount(d.current.reachedRuns)} {d.current.reachedRuns === 1 ? "run" : "runs"}

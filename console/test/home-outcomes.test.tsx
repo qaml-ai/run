@@ -2,7 +2,6 @@ import { act, cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { App } from "@/main";
-import { consumePreview } from "@/lib/preview";
 
 vi.mock("react-dom/client", () => ({ createRoot: () => ({ render: vi.fn() }) }));
 
@@ -107,14 +106,15 @@ function start(path: string, { noGoals, failTotalsOnce, issues }: {
     throw new Error("Unexpected request " + url);
   }));
   history.replaceState({ consoleIndex: 0 }, "", "/console/" + path);
-  consumePreview();
+  localStorage.setItem("camelrun.preview:test", "new-console");
   return render(<App />);
 }
 
 it("shows how runs ended and opens the failed runs", async () => {
   const user = userEvent.setup();
-  start("outcomes?preview=on");
-  await screen.findByText("20 runs in the last 7 days");
+  start("outcomes");
+  // The first test also waits for the shell's lazy chunks.
+  await screen.findByText("20 runs in the last 7 days", undefined, { timeout: 5000 });
   expect(screen.getByRole("heading", { name: "How runs ended" })).toBeTruthy();
   expect(screen.getByRole("button", { name: "Completed 14 70.0% of runs" })).toBeTruthy();
   expect(screen.getByRole("button", { name: "Stopped 2 10.0% of runs" })).toBeTruthy();
@@ -125,7 +125,7 @@ it("shows how runs ended and opens the failed runs", async () => {
 
 it("shows each goal's eligible runs, reached runs and rate, and opens the clicked row by slug", async () => {
   const user = userEvent.setup();
-  start("outcomes?preview=on");
+  start("outcomes");
   const table = within(await screen.findByRole("table"));
   expect(screen.getByRole("heading", { name: "Goals reached" })).toBeTruthy();
   const headers = table.getAllByRole("columnheader").map(cell => cell.textContent);
@@ -142,20 +142,20 @@ it("shows each goal's eligible runs, reached runs and rate, and opens the clicke
 });
 
 it("links to Evals when there are no enabled goals", async () => {
-  start("outcomes?preview=on", { noGoals: true });
+  start("outcomes", { noGoals: true });
   await screen.findByText("No goals yet. Goals come from your evals.");
   expect(screen.getByRole("link", { name: "Open Evals" }).getAttribute("href")).toBe("/console/evals");
 });
 
 it("hides the chart when the selected agent reached no goals in either period", async () => {
-  start("outcomes?preview=on&agent=support-agent");
+  start("outcomes?agent=support-agent");
   await screen.findByText("No goals reached by support-agent in the last 7 days. Goals come from your evals.");
   expect(screen.queryByRole("heading", { name: "Goals reached" })).toBeNull();
 });
 
 it("keeps the goals table available while retrying a failed runs summary", async () => {
   const user = userEvent.setup();
-  start("outcomes?preview=on", { failTotalsOnce: true });
+  start("outcomes", { failTotalsOnce: true });
   const error = await screen.findByText("Couldn't load how runs ended.");
   const table = within(await screen.findByRole("table"));
   expect(table.getByRole("row", { name: /Order paid/ })).toBeTruthy();
@@ -164,10 +164,10 @@ it("keeps the goals table available while retrying a failed runs summary", async
 });
 
 it("shows the goal's reach, failed tool attempts and related issue in the drawer", async () => {
-  start("outcomes?preview=on&goal=purchase");
+  start("outcomes?goal=purchase");
   const drawer = within(await screen.findByRole("dialog", { name: "Order paid" }));
   await drawer.findByText("Reached in 4 runs in the last 7 days.");
-  expect(drawer.getByText(/of (all|the) 12 runs it counts/)).toBeTruthy();
+  expect(drawer.getByText(/of (all|the) 12 runs/)).toBeTruthy();
   expect(drawer.getByRole("heading", { name: "When checkout failed" })).toBeTruthy();
   expect(drawer.getByText(/failed in 3 runs that didn't reach it/).textContent).toContain("checkout failed in 3 runs that didn't reach it, for 2 people.");
   const part = await drawer.findByText(/^Tracked in Issues:/);
@@ -177,7 +177,7 @@ it("shows the goal's reach, failed tool attempts and related issue in the drawer
 it("keeps the failed tool section without an issue line when analytics is unavailable", async () => {
   const pending = Promise.withResolvers<Response>();
   const issues = vi.fn(() => pending.promise);
-  start("outcomes?preview=on&goal=purchase", { issues });
+  start("outcomes?goal=purchase", { issues });
   const drawer = within(await screen.findByRole("dialog", { name: "Order paid" }));
   await drawer.findByRole("heading", { name: "When checkout failed" });
   expect(issues).toHaveBeenCalled();
@@ -189,7 +189,7 @@ it("keeps the failed tool section without an issue line when analytics is unavai
 });
 
 it("explains a missing goal in the drawer", async () => {
-  start("outcomes?preview=on&goal=deleted");
+  start("outcomes?goal=deleted");
   const drawer = within(await screen.findByRole("dialog", { name: "Goal" }));
   await drawer.findByText("This goal no longer exists.");
 });

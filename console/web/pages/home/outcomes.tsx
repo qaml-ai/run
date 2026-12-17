@@ -77,7 +77,7 @@ export function OutcomesTab({ state }: { state: HomeState }) {
   // Until the API records tries, a rate's denominator is every run the goal applies to. Say so, so a low rate isn't
   // read as failure.
   const counted = [...new Set(active.map(r => r.current.eligibleRuns))];
-  const goalsNote = `Each rate counts every run a goal applies to${counted.length === 1 ? ` (${formatCount(counted[0])})` : ""}, `
+  const goalsNote = `Each rate is out of the ${counted.length === 1 ? formatCount(counted[0]) + " " : ""}runs a goal applies to, `
     + "even runs that never tried for it, so rates stay low. Watch how they move.";
   const then = thenWords(state);
   const openRuns = (filters: Omit<RunFilters, "since" | "until">) =>

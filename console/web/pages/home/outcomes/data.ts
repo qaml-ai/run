@@ -91,7 +91,8 @@ export const useTotals = (q: Comparison): {
 export type ChartDay = {
   day: string; runs: number | null; reachedRuns: number | null; rate: number | null; inRange: boolean;
 };
-export type Daily = { days: ChartDay[]; usual?: UsualRange; truncated: boolean };
+/** `unavailable`: analytics, which splits runs into local days, couldn't answer for some of the days. */
+export type Daily = { days: ChartDay[]; usual?: UsualRange; truncated: boolean; unavailable: boolean };
 export type DailyQuery = {
   days: string[]; inRange: string[]; until: number; usualDays: string[]; agent?: string;
 };
@@ -109,6 +110,13 @@ export async function readDaily(q: DailyQuery, signal?: AbortSignal): Promise<Da
   const selected = new Set(q.inRange);
   async function chunk(days: string[], until: number): Promise<Daily> {
     const [all, reached] = await allAndReached({ since: midnight(days[0]), until, agent: q.agent }, signal);
+    // Days come from analytics, totals from the run index. With no days for runs the index has, the days are unknown,
+    // never zero: analytics was unavailable, or the two sources disagreed.
+    const unavailable = [all, reached].some(s => !!s.coverage?.unavailableTables?.length);
+    if (unavailable || [all, reached].some(s => s.totals.runs > 0 && !s.groups.length)) {
+      const unknown = days.map(day => ({ day, inRange: selected.has(day), runs: null, reachedRuns: null, rate: null }));
+      return { days: unknown, truncated: all.truncated || reached.truncated, unavailable };
+    }
     const totals = runsByDay(all);
     const hits = runsByDay(reached);
     const rows = days.map(day => {
@@ -122,7 +130,7 @@ export async function readDaily(q: DailyQuery, signal?: AbortSignal): Promise<Da
       const reachedRuns = hits.get(day) ?? 0;
       return { day, inRange, runs, reachedRuns, rate: rate(reachedRuns, runs) };
     });
-    return { days: rows, truncated: all.truncated || reached.truncated };
+    return { days: rows, truncated: all.truncated || reached.truncated, unavailable: false };
   }
   async function span(days: string[], until?: number): Promise<Daily> {
     const chunks: string[][] = [];
@@ -130,7 +138,10 @@ export async function readDaily(q: DailyQuery, signal?: AbortSignal): Promise<Da
     for (let end = days.length; end > 0; end -= CHUNK_DAYS) chunks.unshift(days.slice(Math.max(0, end - CHUNK_DAYS), end));
     const parts = await Promise.all(chunks.map((part, i) =>
       chunk(part, i === chunks.length - 1 && until !== undefined ? until : midnight(part[part.length - 1], 1))));
-    return { days: parts.flatMap(part => part.days), truncated: parts.some(part => part.truncated) };
+    return {
+      days: parts.flatMap(part => part.days), truncated: parts.some(part => part.truncated),
+      unavailable: parts.some(part => part.unavailable),
+    };
   }
 
   const [chart, usual] = await Promise.all([span(q.days, q.until), span(q.usualDays)]);
@@ -172,9 +183,11 @@ export const useGoalRows = (q: Comparison) => useRead(readGoalRows, q);
 export type NewPeople = { people: number; reached: number; truncated: boolean };
 
 export async function readNewPeople(q: Scope, signal?: AbortSignal): Promise<NewPeople> {
-  const [all, reached] = await allAndReached({
-    ...q, personFirstSeenSince: q.since, personFirstSeenUntil: q.until,
-  }, signal);
+  // Distinct people don't add up across weeks, so this is one summary from the run index.
+  const filters: RunFilters = { ...q, personFirstSeenSince: q.since, personFirstSeenUntil: q.until };
+  const [all, reached] = await Promise.all([
+    summarizeRuns({ ...filters, groupBy: "model" }, signal), summarizeRuns({ ...filters, goalHit: true, groupBy: "model" }, signal),
+  ]);
   return {
     people: all.counts.distinctPeople, reached: reached.counts.distinctPeople, truncated: all.truncated || reached.truncated,
   };

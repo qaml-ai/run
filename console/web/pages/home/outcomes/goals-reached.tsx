@@ -102,18 +102,26 @@ export function GoalsReached({ daily, dailyState, totals, totalsState, then, now
 }) {
   const previousDays = daily?.days.filter(d => !d.inRange) ?? [];
   const currentDays = daily?.days.filter(d => d.inRange) ?? [];
+  const known = daily?.days.filter(d => d.runs !== null).length ?? 0;
   const keys: { label: string; tone: Tone }[] = [];
-  if (previousDays.length) keys.push({ label: formatDayRange(previousDays[0].day, previousDays.at(-1)!.day), tone: "muted" });
-  if (previousDays.length && currentDays.length) {
+  if (previousDays.length && known) keys.push({ label: formatDayRange(previousDays[0].day, previousDays.at(-1)!.day), tone: "muted" });
+  if (previousDays.length && currentDays.length && known) {
     const single = currentDays.length === 1;
     keys.push({ label: single ? formatDayLabel(currentDays[0].day, now) : formatDayRange(currentDays[0].day, currentDays.at(-1)!.day), tone: "ink" });
   }
   if (daily?.usual) keys.push({ label: "Usual range", tone: "faint" });
-  const gaps = !!daily?.truncated && daily.days.some(d => d.runs === null);
+  const gaps = !!daily && known > 0 && known < daily.days.length;
 
   let chart: ReactNode;
   if (dailyState.failed) chart = <div className="flex h-[176px] items-center"><LoadError what="the chart" onRetry={dailyState.retry} /></div>;
   else if (!daily) chart = <Bone className="h-[176px] w-full" />;
+  else if (!known) {
+    chart = (
+      <p role="status" className="text-muted-foreground flex h-[176px] items-center text-[13px]/5">
+        {daily.unavailable ? "Day-by-day numbers aren't available right now. The totals beside this are current." : "These days couldn't be counted."}
+      </p>
+    );
+  }
   else chart = <Chart daily={daily} now={now} highlight={highlight} onPick={onPick} />;
 
   let figures: ReactNode;
@@ -140,7 +148,7 @@ export function GoalsReached({ daily, dailyState, totals, totalsState, then, now
           {keys.length > 0 && <ChartKey items={keys} />}
         </div>
         {chart}
-        {gaps && <p className="text-muted-foreground mt-1 text-xs/4">Days left blank had more runs than the chart can read.</p>}
+        {gaps && <p className="text-muted-foreground mt-1 text-xs/4">Days left blank couldn't be counted.</p>}
       </div>
       <div className="flex items-center border-t px-5 py-4 lg:border-t-0 lg:border-l">{figures}</div>
     </Card>

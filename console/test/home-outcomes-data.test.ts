@@ -9,6 +9,13 @@ import {
   countChangeWords, formatRate, goalHow, periodWords, rateChange, rateChangeWords, runsValue, thenWords, vsWords, wordsText,
 } from "@/pages/home/outcomes/words";
 
+// The analytics row the adapter reads for a local day (see lib/client/v2/daily.ts). Tests stay outside the adapter.
+type RunDay = {
+  day: string; runs: number; completed: number; failed: number; cancelled: number;
+  people: number; actors: number; goal_hits_count: number; tool_errors: number; tool_steps: number;
+  cost_usd: number; input_tokens: number; output_tokens: number; cache_read_tokens: number; cache_write_tokens: number;
+};
+
 const fetcher = vi.fn<(url: string, init: RequestInit) => Promise<Response>>();
 beforeEach(() => { vi.stubGlobal("fetch", fetcher); });
 afterEach(() => {
@@ -42,6 +49,53 @@ function summary(q: Query, runs = 0, distinctUsers = 0) {
     totals: { runs, distinctUsers, completed: runs, failed: 0, cancelled: 0, active: 0, goalHits: 0 },
     counts: { matchedRuns: runs, distinctUsers },
   };
+}
+
+type DailyFixture = { day: string; runs: number; reachedRuns: number };
+type AnalyticsFailure = "unavailable" | "empty";
+
+function respondDaily(fixtures: DailyFixture[], {
+  index = summary,
+  analyticsFailure,
+}: {
+  index?: (q: Query, runs: number) => ReturnType<typeof summary>;
+  analyticsFailure?: (since: number, reached: boolean) => AnalyticsFailure | undefined;
+} = {}) {
+  const days = fixtures.map(fixture => ({ ...fixture, start: +new Date(fixture.day + "T00:00:00") }));
+  function rowsFor(since: number, until: number, reached: boolean): RunDay[] {
+    return days.filter(({ start }) => start >= since && start < until)
+      .map(({ day, runs, reachedRuns }) => ({ day, runs: reached ? reachedRuns : runs }))
+      .filter(({ runs }) => runs > 0)
+      .map(({ day, runs }) => ({
+        day, runs, completed: runs, failed: 0, cancelled: 0, people: 0, actors: 0,
+        goal_hits_count: reached ? runs : 0, tool_errors: 0, tool_steps: 0, cost_usd: 0,
+        input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0,
+      }));
+  }
+
+  fetcher.mockImplementation(async (url, init) => {
+    const target = new URL(url, location.origin);
+    if (target.pathname === "/console/v2/analytics/sql") {
+      expect(init.method).toBe("POST");
+      const { sql } = JSON.parse(String(init.body)) as { sql: string };
+      const bounds = /ts >= '([^']+)' AND ts < '([^']+)'/.exec(sql);
+      if (!bounds) throw new Error("Expected a half-open time range in daily SQL");
+      const since = Date.parse(bounds[1]);
+      const reached = sql.includes("AND hits IS NOT NULL");
+      const failure = analyticsFailure?.(since, reached);
+      if (failure === "unavailable") {
+        return Response.json({ error: { code: "analytics_backend_unavailable", message: "Unavailable" } }, { status: 503 });
+      }
+      const rows = failure === "empty" ? [] : rowsFor(since, Date.parse(bounds[2]), reached);
+      return Response.json({ rows, scope: { tables: ["runs"] }, coverage: { source: "iceberg", truncated: false } });
+    }
+    expect(target.pathname).toBe("/console/v2/runs/summary");
+    const q = Object.fromEntries(target.searchParams);
+    expect(q.groupBy).toBe("day");
+    const rows = rowsFor(+q.since, +q.until + 1, q.goalHit === "true");
+    const runs = rows.reduce((total, row) => total + row.runs, 0);
+    return Response.json({ ...index(q, runs), coverage: { source: "runs_index", truncated: false } });
+  });
 }
 
 function conversions(q: Query, eligibleRuns: number, convertedRuns: number, convertedUsers = 0) {
@@ -125,18 +179,22 @@ it("sums five weekly pieces for each 30-day series before computing the rates", 
 it("leaves partial days blank, fills covered gaps with zero and skips an empty usual span", async () => {
   const days = ["2025-12-11", "2025-12-12", "2025-12-13", "2025-12-14"];
   const until = dec(14, 16);
-  respond(q => {
-    expect(q).toMatchObject({ since: String(dec(11)), until: String(until - 1), groupBy: "day", definitionSlug: "support" });
-    return {
-      ...summary(q), truncated: true, scannedWindow: { since: q.goalHit ? dec(11, 12) : dec(11), until: until - 1 },
-      groups: q.goalHit ? [{ key: days[3], runs: 1 }] : [
-        { key: days[3], runs: 4 }, { key: days[0], runs: 2 }, { key: days[2], runs: 1 },
-      ],
-    };
+  respondDaily([
+    { day: days[0], runs: 2, reachedRuns: 0 },
+    { day: days[2], runs: 1, reachedRuns: 0 },
+    { day: days[3], runs: 4, reachedRuns: 1 },
+  ], {
+    index(q, runs) {
+      expect(q).toMatchObject({ since: String(dec(11)), until: String(until - 1), groupBy: "day", definitionSlug: "support" });
+      return {
+        ...summary(q, runs), truncated: true, scannedWindow: { since: q.goalHit ? dec(11, 12) : dec(11), until: until - 1 },
+      };
+    },
   });
   const chart = await readDaily({ days, until, inRange: days.slice(2), usualDays: [], agent: "support" });
-  expect(fetcher).toHaveBeenCalledTimes(2);
+  expect(fetcher).toHaveBeenCalledTimes(4);
   expect(chart.truncated).toBe(true);
+  expect(chart.unavailable).toBe(false);
   expect(chart.usual).toBeUndefined();
   expect(chart.days).toEqual([
     { day: days[0], inRange: false, runs: null, reachedRuns: null, rate: null },
@@ -154,18 +212,15 @@ it.each([13, 14])("uses %i complete daily rates before the range, ending at loca
   const boundary = +new Date(2026, 2, 9);
   const bounds = [feb(9), feb(16), feb(23), +new Date(2026, 2, 2), boundary, until];
   const queries: Query[] = [];
-  respond(q => {
-    queries.push(q);
-    const result = {
-      ...summary(q),
-      groups: usualDays.slice(-15)
-        .map((key, i) => ({ key, start: feb(22 + i), runs: q.goalHit ? Math.max(0, i - 1) : 20 }))
-        .filter(group => group.start >= +q.since && group.start <= +q.until)
-        .map(({ key, runs }) => ({ key, runs })),
-    };
-    // The Feb 22 rate is 0% and remains complete when the next week loses one or two days.
-    if (+q.since !== feb(23) || q.goalHit !== "true") return result;
-    return { ...result, truncated: true, scannedWindow: { since: feb(23 + (14 - samples), 12), until: +q.until } };
+  const fixtures = usualDays.slice(-15).map((day, i) => ({ day, runs: 20, reachedRuns: Math.max(0, i - 1) }));
+  respondDaily(fixtures, {
+    index(q, runs) {
+      queries.push(q);
+      const result = summary(q, runs);
+      // The Feb 22 rate is 0% and remains complete when the next week loses one or two days.
+      if (+q.since !== feb(23) || q.goalHit !== "true") return result;
+      return { ...result, truncated: true, scannedWindow: { since: feb(23 + (14 - samples), 12), until: +q.until } };
+    },
   });
   const result = await readDaily({ days, inRange: days, until, usualDays });
   expect(result.truncated).toBe(false);
@@ -176,6 +231,31 @@ it.each([13, 14])("uses %i complete daily rates before the range, ending at loca
     expect(queries).toContainEqual(all);
     expect(queries).toContainEqual({ ...all, goalHit: "true" });
   }
+});
+
+it.each([
+  ["unavailable", "all"], ["unavailable", "reached"], ["empty", "all"], ["empty", "reached"],
+] as const)("leaves a chunk unknown and skips its usual rates when SQL is %s for %s runs", async (failure, series) => {
+  const usualDays = rangeWindow("30d", dec(14)).days.slice(-21);
+  const days = rangeWindow("30d", dec(28)).days.slice(-14);
+  const inRange = days.slice(2);
+  const fixtures = [usualDays, days].flatMap(span =>
+    span.map((day, i) => ({ day, runs: 10, reachedRuns: i < 7 ? 1 : 7 })));
+  respondDaily(fixtures, {
+    analyticsFailure(since, reached) {
+      if ((since === nov(24) || since === dec(15)) && reached === (series === "reached")) return failure;
+    },
+  });
+  const chart = await readDaily({ days, inRange, until: dec(29), usualDays });
+  expect(chart).toEqual({
+    unavailable: failure === "unavailable",
+    truncated: false,
+    usual: { low: 0.7, high: 0.7 },
+    days: [
+      ...days.slice(0, 7).map(day => ({ day, inRange: inRange.includes(day), runs: null, reachedRuns: null, rate: null })),
+      ...days.slice(7).map(day => ({ day, inRange: true, runs: 10, reachedRuns: 7, rate: 0.7 })),
+    ],
+  });
 });
 
 it("requests two weekly summaries per series for a 14-day chart span", async () => {
@@ -225,9 +305,10 @@ it("skips all summaries when no goals are enabled", async () => {
 });
 
 it.each(["neither", "all", "reached"])("counts distinct new people with matching bounds (truncated: %s)", async cut => {
-  respond(q => {
+  respond((q, path) => {
+    expect(path).toBe("/console/v2/runs/summary");
     expect(q).toMatchObject({
-      ...wire(current), groupBy: "day", userFirstSeenSince: String(current.since), userFirstSeenUntil: String(current.until - 1),
+      ...wire(current), groupBy: "model", userFirstSeenSince: String(current.since), userFirstSeenUntil: String(current.until - 1),
     });
     const reached = q.goalHit === "true";
     if (reached) return { ...summary(q, 6, 3), truncated: cut === "reached" };
