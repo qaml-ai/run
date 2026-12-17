@@ -45,7 +45,8 @@ export function RecentSessions({ agent, now }: { agent: string; now: number }) {
     ? <InlineLink to={`sessions?${new URLSearchParams({ agent })}`}>All {formatCount(total)} sessions</InlineLink>
     : undefined;
   return (
-    <Section title="Sessions" action={all}>
+    <Section title="Sessions" action={all}
+      sub={list.length > 0 && <span className="text-muted-foreground text-[13px]/[18px]">The most recent first. Each keeps the setup it started with.</span>}>
       {sessions.error ? (
         <Unavailable>Sessions couldn't load. Reload the page to try again.</Unavailable>
       ) : sessions.loading ? (

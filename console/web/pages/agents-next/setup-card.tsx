@@ -33,11 +33,13 @@ export function SetupCard({ agent, onEdit }: { agent: Agent; onEdit: () => void 
   const skills = config.skills ?? [];
   const brief = firstLine(config.instructions);
   const counts = [tools.length ? plural(tools.length, "tool") : "", builtins.length ? `${builtins.length} built-in` : ""].filter(Boolean);
+  // As in mock F and on the list, a model reads without its provider.
+  const model = config.model?.slice(config.model.indexOf("/") + 1);
   const facts = [
-    config.model
-      ? <code key="model" className="font-mono text-[13px] font-medium">{config.model}</code>
+    model
+      ? <code key="model" className="font-mono text-[13px] font-medium">{model}</code>
       : <span key="model" className="text-muted-foreground">{config.modelNeedsChoosing ? "Pick a model" : "Account default model"}</span>,
-    <span key="tools" className="shrink-0">{counts.length ? counts.join(" · ") : "No tools"}</span>,
+    <span key="tools" className="shrink-0">{counts.length ? counts.join(" + ") : "No tools"}</span>,
     brief
       ? <span key="brief" className="text-muted-foreground min-w-0 truncate">“{brief}”</span>
       : <span key="brief" className="text-muted-foreground">No instructions</span>,

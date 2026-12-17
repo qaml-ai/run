@@ -45,7 +45,7 @@ function Marker({ x, top, bottom, y, day, changes, onCompare }: {
             className="focus-visible:ring-ring grid size-4 cursor-pointer place-items-center outline-none focus-visible:ring-2">
             <Diamond active={open} />
           </PopoverTrigger>
-          <PopoverContent side="right" align="end" sideOffset={8} className="w-[288px] p-0">
+          <PopoverContent side="bottom" sideOffset={6} className="w-[288px] p-0">
             <p className="border-b px-3 py-2 text-[13px]/5 font-semibold">{title}</p>
             <ul className="divide-y">
               {changes.map(change => (

@@ -1,5 +1,6 @@
 import type { ComponentProps, ReactNode } from "react";
 import { InfoTip } from "@/components/info-tip";
+import type { DocsPage } from "@/lib/docs";
 import { cn } from "@/lib/utils";
 
 /** Mock F's table heads: Figtree 12/16 medium, muted, sentence case. Numbers sit right. */
@@ -13,8 +14,8 @@ export function Head({ numeric, className, ...props }: ComponentProps<"th"> & { 
 }
 
 /** A section of a detail page: a 16/24 title, an optional muted line, and one action at the right. */
-export function Section({ title, tip, sub, action, children, className }: {
-  title: string; tip?: ReactNode; sub?: ReactNode; action?: ReactNode; children: ReactNode; className?: string;
+export function Section({ title, tip, docs, sub, action, children, className }: {
+  title: string; tip?: ReactNode; docs?: DocsPage; sub?: ReactNode; action?: ReactNode; children: ReactNode; className?: string;
 }) {
   return (
     <section className={cn("mt-10", className)}>
@@ -22,7 +23,7 @@ export function Section({ title, tip, sub, action, children, className }: {
         <div className="min-w-0">
           <h2 className="flex items-center gap-1.5 text-base/6 font-semibold">
             {title}
-            {tip && <InfoTip label={`About ${title.toLowerCase()}`}>{tip}</InfoTip>}
+            {tip && <InfoTip label={`About ${title.toLowerCase()}`} docs={docs}>{tip}</InfoTip>}
           </h2>
           {sub && <div className="mt-0.5 text-sm/5 text-pretty">{sub}</div>}
         </div>

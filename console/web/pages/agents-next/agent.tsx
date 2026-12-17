@@ -16,7 +16,7 @@ import { ExperimentNote } from "./experiment-note";
 import { dayInSentence, Section } from "./parts";
 import { RecentSessions } from "./sessions";
 import { SetupCard } from "./setup-card";
-import { Versions } from "./versions";
+import { Versions, VersionsSkeleton } from "./versions";
 
 function dates(agent: Agent, now: number) {
   const day = (at: number) => Number.isFinite(at) ? dayInSentence(formatDayLabel(at, now)) : undefined;
@@ -53,7 +53,7 @@ export function AgentDetailPage({ slug }: { slug: string }) {
       <>
         <PageHeader title="Agent not found" breadcrumb={breadcrumb} />
         <div className="border border-dashed px-6 py-12 text-center">
-          <p className="text-sm/5 font-semibold">There's no agent called {slug}</p>
+          <p className="text-sm/5 font-semibold">There's no agent called <code className="font-mono">{slug}</code></p>
           <p className="text-muted-foreground mt-1 text-sm/5">It may have been deleted, or the link has a typo.</p>
           <p className="mt-4 text-[13px]/5"><InlineLink to="agents">See all agents</InlineLink></p>
         </div>
@@ -78,7 +78,7 @@ export function AgentDetailPage({ slug }: { slug: string }) {
           <div className="flex min-h-13 items-center gap-4 border px-4" aria-hidden="true">
             <Skeleton className="h-4 w-44" /><Skeleton className="h-4 w-24" /><Skeleton className="h-4 w-80" />
           </div>
-          <Section title="Versions"><Skeleton className="h-36 w-full" /></Section>
+          <Section title="Versions"><VersionsSkeleton /></Section>
         </>
       ) : agent.data && (
         <>

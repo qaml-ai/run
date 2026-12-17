@@ -1,8 +1,10 @@
 import { useMemo } from "react";
-import { localDay, useAgentVersions, type AgentVersion } from "./client/agents";
-import { isAnalyticsUnavailable, type ApiError } from "./client/request";
-import type { Bounds } from "./client/types";
+import { localDay, useAgentVersions, versionWindow, type AgentVersion } from "./client/agents";
+import { isAnalyticsUnavailable, useRead, type ApiError } from "./client/request";
+import { listRuns, summarizeRuns } from "./client/runs";
+import type { Bounds, SummaryEntry } from "./client/types";
 import { openDrawer } from "./drawers";
+import { formatCount, formatPercent } from "./time-words";
 
 export type ConfigChange = { at: number; day: string; agent: string; fromHash: string; toHash: string };
 export type ConfigChangesQuery = Bounds & { agent?: string };
@@ -70,4 +72,93 @@ export function compareValues(before: number | null | undefined, after: number |
   if (before == null || after == null || before <= 0) return undefined;
   const change = (after - before) / before;
   return Math.abs(change) < 0.1 ? "same" : change > 0 ? "up" : "down";
+}
+
+// ---- Comparing a version with the one before it, the same way on the agent page and in Compare runs.
+
+const ERROR_WORDS: Record<string, [one: string, many: string]> = {
+  tool_timeout: ["Tool timed out", "tool timeouts"],
+  tool_error: ["Tool error", "tool errors"],
+  model_error: ["Model error", "model errors"],
+  "": ["No error code", "failures without a code"],
+};
+/** An error code in words: the row label ("Tool timed out") and the plural for a sentence ("tool timeouts"). */
+export function errorWords(code: string): { label: string; plural: string } {
+  const known = ERROR_WORDS[code];
+  if (known) return { label: known[0], plural: known[1] };
+  const words = code.replace(/[_-]+/g, " ").trim();
+  return { label: words.charAt(0).toUpperCase() + words.slice(1), plural: words };
+}
+
+export type VersionSide = { version: AgentVersion; window: Bounds; days: number };
+/** Each version's last 7 days live, the windows the Versions table shows, so every figure agrees. */
+export function versionSide(version: AgentVersion): VersionSide {
+  const { since, until, days } = versionWindow(version);
+  return { version, window: { since, until }, days };
+}
+
+type SideRead = { totals: SummaryEntry; errors: SummaryEntry[] };
+export type ChangeDetail = {
+  after: SideRead; before?: SideRead;
+  /** The error that moved most, per day, and the tool most of its newest failures name (half or more of them). */
+  driver?: { code: string; before: number; after: number; tool?: string };
+};
+
+async function readSide(agent: string, side: VersionSide, signal?: AbortSignal): Promise<SideRead> {
+  const query = { agent, configHash: side.version.hash, ...side.window };
+  const [totals, errors] = await Promise.all([
+    summarizeRuns({ ...query, groupBy: "model", limit: 1 }, signal),
+    summarizeRuns({ ...query, status: "failed", groupBy: "errorCode", limit: 8 }, signal),
+  ]);
+  return { totals: totals.totals, errors: errors.groups };
+}
+
+async function readChange({ agent, after, before }: { agent: string; after: VersionSide; before?: VersionSide }, signal?: AbortSignal): Promise<ChangeDetail> {
+  const [a, b] = await Promise.all([readSide(agent, after, signal), before && readSide(agent, before, signal)]);
+  if (!b) return { after: a };
+  const perDay = (read: SideRead, days: number, code: string) => (read.errors.find(e => e.key === code)?.runs ?? 0) / days;
+  const codes = [...new Set([...a.errors, ...b.errors].map(e => e.key))];
+  const moves = codes.map(code => ({ code, before: perDay(b, before!.days, code), after: perDay(a, after.days, code) }))
+    .sort((x, y) => Math.abs(y.after - y.before) - Math.abs(x.after - x.before));
+  const top = moves[0];
+  if (!top || top.after === top.before) return { after: a, before: b };
+  // Name the tool when most of this error's newest failures share one (from up to 100 of them).
+  const side = top.after > top.before ? after : before!;
+  const runs = await listRuns({ agent, configHash: side.version.hash, ...side.window, status: "failed", errorCode: top.code, limit: 100 }, signal);
+  const counts = new Map<string, number>();
+  for (const run of runs.runs) for (const tool of new Set(run.failedTools)) counts.set(tool, (counts.get(tool) ?? 0) + 1);
+  const [tool, n] = [...counts].sort((x, y) => y[1] - x[1])[0] ?? [];
+  return { after: a, before: b, driver: { ...top, tool: tool && n! * 2 >= runs.runs.length ? tool : undefined } };
+}
+
+export function useChangeDetail(agent: string, next?: AgentVersion, previous?: AgentVersion) {
+  const query = next ? { agent, after: versionSide(next), before: previous && versionSide(previous) } : undefined;
+  return useRead(readChange, query!, undefined, !!query);
+}
+
+const pct = (n: number) => formatPercent(n, 1);
+const perDayText = (n: number) => (n < 10 ? n.toFixed(1).replace(/\.0$/, "") : formatCount(Math.round(n)));
+
+/**
+ * One plain sentence on the failure rate, then what drove it: the same words on the agent page and in Compare runs.
+ * "The failure rate went up from 1.9% to 3.4%. Most of the rise is tool timeouts in create_refund (2.3 → 25 a day)."
+ */
+export function describeChange(detail: ChangeDetail | undefined) {
+  const after = detail?.after.totals, before = detail?.before?.totals;
+  if (!after || !before) return undefined;
+  if (!before.runs || !after.runs) return undefined;
+  const moved = compareRates(before, after);
+  const r0 = pct(before.failed / before.runs), r1 = pct(after.failed / after.runs);
+  const rate = moved === undefined ? `too few runs to compare yet (${formatCount(before.runs)} before, ${formatCount(after.runs)} after)`
+    : moved === "same" ? `no clear change in the failure rate (${r0} → ${r1})`
+      : `the failure rate went ${moved} from ${r0} to ${r1}`;
+  const d = detail?.driver;
+  const rising = d && d.after > d.before;
+  const driver = d && moved && moved !== "same" && (moved === "up") === rising
+    ? `${moved === "up" ? "Most of the rise is" : "Most of the drop is"} ${errorWords(d.code).plural}${d.tool ? ` in ${d.tool}` : ""} (${perDayText(d.before)} → ${perDayText(d.after)} a day).`
+    : undefined;
+  const reply = compareValues(before.durationMs.p50, after.durationMs.p50);
+  const spend = compareValues(before.costUsd / before.runs, after.costUsd / after.runs);
+  const steady = [reply === "same" ? "reply time" : "", spend === "same" ? "spend a run" : ""].filter(Boolean);
+  return { moved, rate, driver, steady: steady.length ? `${steady.join(" and ")} ${steady.length > 1 ? "are" : "is"} about the same` : undefined };
 }

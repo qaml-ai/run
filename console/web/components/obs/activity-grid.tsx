@@ -166,7 +166,7 @@ export function ActivityGrid({ days, span, onPickDay, label, recordedSince, pick
         onClick={() => { if (cell.runs) onPickDay?.(cell.date); }}>
         {children}
         {mark && year && (
-          <span aria-hidden="true" className="border-foreground bg-card pointer-events-none absolute top-1/2 left-1/2 size-[6px] -translate-1/2 rotate-45 border" />
+          <span aria-hidden="true" className="border-foreground bg-card pointer-events-none absolute top-1/2 left-1/2 size-[7px] -translate-1/2 rotate-45 border-[1.25px]" />
         )}
         <span className="sr-only">{text}</span>
       </button>
@@ -212,7 +212,7 @@ export function ActivityGrid({ days, span, onPickDay, label, recordedSince, pick
         <div className="grid grid-flow-col grid-rows-7 gap-[3px]" style={{ gridAutoColumns: "minmax(0, 1fr)" }}>
           {cells.map((cell, i) => button(cell, i,
             cn("relative aspect-square w-full", !cell.recorded ? "" : !cell.runs && "bg-background shadow-[inset_0_0_0_1px_var(--border)]"),
-            !cell.recorded ? shade(5) : cell.runs ? shade(SHADES[level(cell.runs, shape)]) : undefined))}
+            !cell.recorded ? undefined : cell.runs ? shade(SHADES[level(cell.runs, shape)]) : undefined))}
         </div>
       </div>
       {hover && <Tooltip {...hover} />}

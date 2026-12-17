@@ -9,7 +9,7 @@ import { shortHash, versionWindow, type AgentVersion, type AgentVersions } from 
 import { isAnalyticsUnavailable, useRead, type ApiError } from "@/lib/client/request";
 import { summarizeRuns } from "@/lib/client/runs";
 import type { RunsSummary } from "@/lib/client/types";
-import { compareRates, compareValues, openConfigChange, type Moved } from "@/lib/config-changes";
+import { compareRates, describeChange, openConfigChange, useChangeDetail, type Moved } from "@/lib/config-changes";
 import { formatAgo, formatCount, formatDayLabel, formatPercent, formatRunCost } from "@/lib/time-words";
 import { cn } from "@/lib/utils";
 import { dayInSentence, formatReply, Head, Section, Unavailable } from "./parts";
@@ -35,10 +35,6 @@ const rate = (stat?: Stat) => {
   const totals = totalsOf(stat);
   return totals && totals.failed / totals.runs;
 };
-const perRun = (stat?: Stat) => {
-  const totals = totalsOf(stat);
-  return totals && totals.costUsd / totals.runs;
-};
 
 /** The newest row's failure rate against the version before: a real move reads in ink, noise reads muted. */
 function FailureRate({ value, before, moved }: { value?: number; before?: number; moved?: Moved }) {
@@ -50,31 +46,19 @@ function FailureRate({ value, before, moved }: { value?: number; before?: number
   return <>{text} · {moved} from {was}</>;
 }
 
-/** One sentence that answers "did the last change help?", from the same figures as the table. */
-function Answer({ newest, stats, now, agent }: {
-  newest: AgentVersion; stats: { newest?: Stat; previous?: Stat; loading: boolean }; now: number; agent: string;
-}) {
-  if (stats.loading) return <Skeleton className="mt-1 h-5 w-[min(560px,100%)]" />;
-  const after = totalsOf(stats.newest), before = totalsOf(stats.previous);
-  if (!after || !before) return null;
-  const since = `Since its newest setup first ran ${dayInSentence(formatDayLabel(newest.firstAt, now))}`;
-  const moved = compareRates(before, after);
-  const r0 = formatPercent(before.failed / before.runs, 1), r1 = formatPercent(after.failed / after.runs, 1);
-  const failures = moved === undefined ? `, it has too few runs to compare yet (${formatCount(after.runs)} so far).`
-    : moved === "same" ? `, its failure rate held steady at ${r1} (it was ${r0}).`
-      : `, its failure rate went ${moved} from ${r0} to ${r1}.`;
-  const reply = compareValues(before.durationMs.p50, after.durationMs.p50);
-  const spend = compareValues(perRun(stats.previous), perRun(stats.newest));
-  const changed = [
-    reply && reply !== "same" ? `typical reply went from ${formatReply(before.durationMs.p50)} to ${formatReply(after.durationMs.p50)}` : "",
-    spend && spend !== "same" ? `spend a run went from ${formatRunCost(perRun(stats.previous)!)} to ${formatRunCost(perRun(stats.newest)!)}` : "",
-  ].filter(Boolean);
-  const steady = [reply === "same" ? "reply time" : "", spend === "same" ? "spend a run" : ""].filter(Boolean);
-  const capital = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
-  const rest = changed.length ? ` ${capital(changed.join("; "))}.` : steady.length ? ` ${capital(steady.join(" and "))} held steady.` : "";
+/**
+ * The answer to "did the last change help?", in the same words and figures as Compare runs: the failure rate, then
+ * what drove it. Rows below show each version's own figures over the same windows.
+ */
+function Answer({ newest, previous, now, agent }: { newest: AgentVersion; previous: AgentVersion; now: number; agent: string }) {
+  const detail = useChangeDetail(agent, newest, previous);
+  if (detail.loading) return <Skeleton className="mt-1 h-5 w-[min(560px,100%)]" />;
+  const words = describeChange(detail.data);
+  if (!words) return null;
   return (
-    <p>
-      {since}{failures}{moved !== undefined && rest}{" "}
+    <p className="max-w-[80ch]">
+      Since its newest setup first ran {dayInSentence(formatDayLabel(newest.firstAt, now))}, {words.rate}.
+      {words.driver && <> {words.driver}</>}{" "}
       <InlineLink onClick={() => openConfigChange({ agent, toHash: newest.hash })}>Compare runs</InlineLink>
     </p>
   );
@@ -104,7 +88,7 @@ function Row({ version, index, previous, stat, before, moved, loading, names, ea
       ) : !totals ? (
         // Analytics saw these runs, but the run index has no details for those dates (or the read failed).
         <TableCell colSpan={4} className="text-muted-foreground text-right">
-          {stat?.summary ? "No run details for these dates" : "Couldn't load"}
+          {stat?.summary ? "No run details were recorded for these days" : "Couldn't load"}
         </TableCell>
       ) : (
         <>
@@ -126,9 +110,9 @@ function Columns() {
   );
 }
 
-const TIP = "A version is one setup of model, instructions and tools that this agent ran with. Each row covers that version's last 7 days of runs, so versions compare fairly. Sessions keep the setup they started with, so older versions can keep running.";
+const TIP = "A version is one setup of model, instructions and tools this agent ran with. Sessions keep the setup they started with, so an older version can keep running after a newer one starts.";
 
-function VersionsSkeleton() {
+export function VersionsSkeleton() {
   return (
     <div className="bg-card border" aria-hidden="true">
       <div className="h-10 border-b" />
@@ -154,15 +138,14 @@ export function Versions({ agent, createdAt, versions, error, now, onRetry }: {
   // "or earlier" only when the agent existed before recording began.
   const early = (v: AgentVersion) => recordedSince !== null && v.firstAt - recordedSince < DAY && createdAt < recordedSince - DAY;
   const [newest, previous] = list;
-  const firstTwo = { newest: topStats.data?.[0], previous: topStats.data?.[1], loading: topStats.loading };
-  const after = totalsOf(firstTwo.newest), before = totalsOf(firstTwo.previous);
+  const after = totalsOf(topStats.data?.[0]), before = totalsOf(topStats.data?.[1]);
   const newestMoved = after && before ? compareRates(before, after) : undefined;
   const retry = <Button variant="outline" size="sm" onClick={onRetry}>Try again</Button>;
 
   let body;
   if (error) {
     body = isAnalyticsUnavailable(error)
-      ? <Unavailable action={retry}>Run analytics isn't answering right now, so versions and the runs calendar can't load. The agent and its sessions are unaffected.</Unavailable>
+      ? <Unavailable action={retry}>Run analytics isn't answering right now, so versions and runs a day can't load. The agent and its sessions are unaffected.</Unavailable>
       : <Unavailable action={retry}>Versions couldn't load.</Unavailable>;
   } else if (!versions) {
     body = <VersionsSkeleton />;
@@ -204,8 +187,13 @@ export function Versions({ agent, createdAt, versions, error, now, onRetry }: {
     );
   }
   return (
-    <Section title="Versions" tip={TIP}
-      sub={newest && previous && !error ? <Answer newest={newest} stats={firstTwo} now={now} agent={agent} /> : undefined}>
+    <Section title="Versions" tip={TIP} docs="observability"
+      sub={newest && previous && !error ? <Answer newest={newest} previous={previous} now={now} agent={agent} /> : undefined}>
+      {list.length > 0 && !error && (
+        <p className="text-muted-foreground -mt-1 mb-3 text-[13px]/[18px]">
+          Each row covers that version's last 7 days of runs.{list.length > 1 && " Open one to compare it with the version before."}
+        </p>
+      )}
       {body}
       {versions && !versions.complete && (
         <p className="text-muted-foreground mt-2 text-[13px]/[18px]">Some runs couldn't be read, so a version may be missing.</p>
