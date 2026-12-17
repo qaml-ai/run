@@ -5,7 +5,7 @@ import { ConfigMarkers } from "@/components/obs/config-markers";
 
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
-it("offers Compare runs for the setup selected in a config marker popover", async () => {
+it("compares runs from the config marker's diamond", async () => {
   const change = { day: "2026-12-14", at: +new Date(2026, 11, 14, 9), agent: "support", fromHash: "aaaa1234", toHash: "bbbb5678" };
   const onCompare = vi.fn();
   render(
@@ -18,9 +18,8 @@ it("offers Compare runs for the setup selected in a config marker popover", asyn
   const marker = await screen.findByRole("button", { name: /support changed on/ });
   const diamond = marker.querySelector<HTMLElement>(".rotate-45")!;
   expect([diamond.style.width, diamond.style.height]).toEqual(["7px", "7px"]);
+  // Hovering opens a tooltip listing each change with Compare runs (see the gallery); the diamond compares the first.
+  expect(marker.getAttribute("aria-label")).toMatch(/Compare runs$/);
   fireEvent.click(marker);
-  const compare = await screen.findByRole("button", { name: "Compare runs" });
-  expect(screen.getByText("cfg aaaa → cfg bbbb")).toBeTruthy();
-  fireEvent.click(compare);
   expect(onCompare).toHaveBeenCalledWith(change);
 });

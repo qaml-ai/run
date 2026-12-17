@@ -628,7 +628,7 @@ describe("ChangeDrawer", () => {
     const driver = "Most of the rise is tool timeouts in create_refund (2.3 → 25 a day).";
     expect(compare.closest("p")?.textContent).toBe(
       `Since its newest setup first ran Dec 14, the failure rate went up from 1.9% to 3.4%. ${driver} Compare runs`);
-    const guide = screen.getByText("Each row covers that version's last 7 days of runs. Open one to compare it with the version before.");
+    const guide = screen.getByText("A version is one setup of model, instructions and tools. Each row covers its last 7 days of runs. Open one to compare it with the version before.");
     expect(guide.classList).toContain("text-muted-foreground");
     const [, newest, previous] = within(guide.closest("section")!).getAllByRole("row");
     expect(figures(newest)).toEqual(["1,250", "3.4% · up from 1.9%", "4.2s", "$0.2400"]);
