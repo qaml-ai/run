@@ -79,7 +79,7 @@ export function CopyAsPrompt({ prompt, variant = "outline", size = "default" }: 
         className="border-strong bg-background w-[400px] max-w-[calc(100vw-24px)] p-0 font-sans">
         <p className="text-muted-foreground border-b px-3 py-2 text-xs/4 font-medium">Copies this prompt</p>
         <p className="text-foreground max-h-[220px] overflow-y-auto px-3 py-2.5 text-[13px]/[18px] break-words whitespace-pre-wrap select-text">{prompt}</p>
-        <p className="bg-card text-muted-foreground border-t px-3 py-2 text-xs/4">Paste it into Claude, Claude Code or Cursor.</p>
+        <p className="bg-card text-muted-foreground border-t px-3 py-2 text-xs/4">Paste it into Claude Code, Codex or another tool connected to camelRun.</p>
       </TooltipContent>
     </Tooltip>
   );

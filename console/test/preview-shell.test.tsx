@@ -182,7 +182,7 @@ it("shows the copy preview on hover and focus and closes it on click", async () 
   expect(screen.queryByRole("tooltip")).toBeNull();
   expect(within(await screen.findByRole("tooltip")).getByText("Exactly this")).toBeTruthy();
   expect(Array.from(screen.getByRole("tooltip").children, el => el.textContent)).toEqual([
-    "Copies this prompt", "Exactly this", "Paste it into Claude, Claude Code or Cursor.",
+    "Copies this prompt", "Exactly this", "Paste it into Claude Code, Codex or another tool connected to camelRun.",
   ]);
   await user.unhover(button);
   await waitFor(() => expect(screen.queryByRole("tooltip")).toBeNull());
