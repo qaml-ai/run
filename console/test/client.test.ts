@@ -198,6 +198,24 @@ it("pages the index to the requested size, uses summary totals and remembers ric
   expect(knownRun(first.id)?.run).toBe(first);
 });
 
+it("appends the 1,001st recorded run, restores the list on Back and resets the offset for another issue", async () => {
+  const find = vi.mocked(api.findRuns).mockImplementation(async ({ limit, offset = 0 }) => ({
+    ...recordedPage, total: 1001,
+    runs: Array.from({ length: Math.min(limit, 1001 - offset) }, (_, i) => ({ ...recorded, id: String(offset + i + 1) })),
+  }));
+  const { result, rerender } = renderHook(({ issue, shown }) => useRunList({ kind: "recorded", query: { issue } }, shown),
+    { initialProps: { issue: "timeout", shown: 1000 } });
+  await waitFor(() => expect(result.current.runs).toHaveLength(1000));
+  await act(async () => rerender({ issue: "timeout", shown: 1025 }));
+  expect(result.current.runs).toHaveLength(1001);
+  expect(result.current.runs[0].id).toBe("1");
+  expect(result.current.runs.at(-1)?.id).toBe("1001");
+  await act(async () => rerender({ issue: "other", shown: 25 }));
+  await act(async () => rerender({ issue: "timeout", shown: 1025 }));
+  expect(result.current.runs).toHaveLength(1001);
+  expect(find.mock.calls.map(([q]) => q.offset)).toEqual([0, 1000, 0, 0, 1000]);
+});
+
 it("caps recorded pages, remembers sessions and locates missing ids without bounds", async () => {
   const find = vi.mocked(api.findRuns).mockResolvedValueOnce(recordedPage);
   const { result } = renderHook(() => useRunList({ kind: "recorded", query: { issue: "timeout" } }, 1100));

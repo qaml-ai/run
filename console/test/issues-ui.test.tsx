@@ -5,17 +5,17 @@ import { IssueStateActions, IssueDrawer } from "@/components/obs/drawers/issue";
 import { OpenIssuesSection } from "@/components/obs/open-issues";
 import { api } from "@/lib/client/api";
 import { ApiError } from "@/lib/client/request";
-import type { IssueDetail, IssueGroup, IssueGroups, RunsSummary } from "@/lib/client/types";
+import type { IssueDetail, IssueGroup, IssueGroups, RunsSummary, SqlResult } from "@/lib/client/types";
 import { useHomeState } from "@/lib/home-state";
 import { buildIssueList } from "@/lib/issue-model";
 import { IssuesTab } from "@/pages/home/issues";
 import { countTicks, dayLabels } from "@/pages/home/issues/failed-chart";
 
 vi.mock("@/lib/client/api", async importOriginal => {
-  const { api } = await importOriginal<typeof import("@/lib/client/api")>();
+  const { api, columns } = await importOriginal<typeof import("@/lib/client/api")>();
   return {
-    api: {
-      ...api, listIssueGroups: vi.fn(), getIssueDetail: vi.fn(), listIssueRuns: vi.fn(), summarizeRuns: vi.fn(), getLimits: vi.fn(),
+    columns, api: {
+      ...api, sql: vi.fn(), listIssueGroups: vi.fn(), getIssueDetail: vi.fn(), listIssueRuns: vi.fn(), summarizeRuns: vi.fn(), getLimits: vi.fn(),
     },
   };
 });
@@ -78,9 +78,7 @@ beforeEach(() => {
     runs: [{ runId: "run_one", sessionId: "s", issueKey: "tool:rate_limit:web_search", at: day(14, 9), agent: "catalog-writer", person: "", status: "failed", summary: "web_search: rate limited (429)" }],
     truncated: false,
   });
-  vi.mocked(api.summarizeRuns).mockImplementation(async query => query.status === "failed"
-    ? summary(226, 50.34, { "2026-12-12": 27, "2026-12-13": 41, "2026-12-14": 64 })
-    : summary(9412, 1846.2));
+  failing({ "2026-12-12": 27, "2026-12-13": 41, "2026-12-14": 64 });
   vi.mocked(api.getLimits).mockResolvedValue({ tier: "pro", rateLimitRpm: 600, concurrentSessions: { busy: 2, limit: 10, queued: 0 } });
 });
 afterEach(() => {
@@ -389,6 +387,9 @@ function failedDays(range: Record<string, number>) {
   return { ...days, ...range };
 }
 function failing(days: Record<string, number>) {
+  vi.mocked(api.sql).mockResolvedValue({
+    rows: Object.entries(days).map(([day, runs]) => ({ day, runs })), coverage: {},
+  } as unknown as SqlResult<never>);
   vi.mocked(api.summarizeRuns).mockImplementation(async query => query.status === "failed" ? summary(226, 50.34, days) : summary(9412, 1846.2));
 }
 

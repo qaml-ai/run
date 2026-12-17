@@ -1,5 +1,5 @@
 import "./use-v2-client";
-import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterAll, afterEach, beforeEach, expect, it, vi } from "vitest";
 import { DrawerHost } from "@/components/obs/drawer-host";
@@ -51,12 +51,15 @@ function summary(rows: typeof indexRows) {
   const distinctUsers = new Set(rows.map(r => r.userId)).size;
   const totals = {
     ...usage, key: "all", runs, failed, completed: runs - failed, cancelled: 0, active: 0,
+    costUsd: rows.reduce((sum, row) => sum + row.costUsd, 0),
     failureRate: runs ? failed / runs : 0, distinctUsers, distinctActors: distinctUsers, goalHits: 0,
-    toolCalls: 0, toolErrors: 0, durationMs: { p50: null, p90: null }, firstTokenMs: { p50: null, p90: null },
+    toolCalls: 0, toolErrors: rows.reduce((sum, row) => sum + row.toolErrorCount, 0),
+    durationMs: { p50: null, p90: null }, firstTokenMs: { p50: null, p90: null },
   };
   return {
     groupBy: "model", scope: { ...scope, groupBy: "model" }, window: indexWindow, scannedWindow: indexWindow, scannedRows: runs,
-    counts: { matchedRuns: runs, failedRuns: failed, distinctUsers, goalHits: 0, groupsReturned: 0, groupsTotal: 0 },
+    counts: { matchedRuns: runs, failedRuns: failed, distinctUsers, goalHits: 0, groupsReturned: 0,
+      groupsTotal: new Set(rows.map(row => row.agentId)).size },
     groups: [], totals, truncated: false,
   };
 }
@@ -158,7 +161,8 @@ function analytics(query: SqlQuery, id: string) {
         { status: "failed", definition_slug: "support", runs: 141 },
         { status: "completed", definition_slug: "support", runs: 2 },
       ]);
-      return sqlPage(query, "runs", issueRows.slice(0, limit));
+      const offset = Number(sql.match(/OFFSET (\d+)/)?.[1] ?? 0);
+      return sqlPage(query, "runs", issueRows.slice(offset, offset + limit));
     }
     if (sql.includes("tool_name = 'create_refund'")) {
       return sqlPage(query, "runs", counts
@@ -192,6 +196,7 @@ function stubApi(id = sample) {
   const api = {
     run: record(id), rows: indexRows, unavailable: false, requests: [] as string[], title: question,
     countsReady: undefined as Promise<void> | undefined,
+    issueRuns: 143, longRun: false, truncatedSummary: false, runQueries: [] as URLSearchParams[],
   };
   vi.stubGlobal("fetch", vi.fn(async (url: string, init: RequestInit) => {
     const { pathname, searchParams: params } = new URL(url, location.origin);
@@ -200,6 +205,23 @@ function stubApi(id = sample) {
       const query: SqlQuery = JSON.parse(String(init.body));
       api.requests.push(query.sql);
       if (api.unavailable) return Response.json({ error: { code: "analytics_backend_unavailable" } }, { status: 503 });
+      if (query.sql.includes("FROM admission_events")) return sqlPage(query, "admission_events", []);
+      if (query.sql.includes("FROM errors WHERE") && query.sql.includes("AS failed_runs")) {
+        return sqlPage(query, "errors", [{
+          issue_key: issue, layer: "tool", category: "timeout", tool_name: "create_refund",
+          summary: "Timed out after 30s", first_ts: iso(since), last_ts: iso(startedAt),
+          errors: api.issueRuns === 1 ? 2 : 143, runs: api.issueRuns, finished_runs: 1, failed_runs: api.issueRuns - 1, people: 1,
+        }]);
+      }
+      if (api.issueRuns === 1 && query.sql.includes("FROM errors WHERE")) {
+        const row = (await analytics(query, id).json()).rows[0];
+        return sqlPage(query, "errors", [row, { ...row, call_id: "t2" }]);
+      }
+      if (api.longRun && query.sql.includes("FROM calls WHERE")) {
+        const all = Array.from({ length: 250 }, (_, i) => ({ ...calls(id)[0], call_id: "m" + i, cost_usd: 0.001 }));
+        const page = await sqlPage(query, "calls", all.slice(0, query.limit)).json();
+        return Response.json({ ...page, cut: query.limit < all.length });
+      }
       return analytics(query, id);
     }
     api.requests.push(path);
@@ -219,15 +241,19 @@ function stubApi(id = sample) {
     });
     if (path === "users/missing") return Response.json({ error: { code: "user_not_found" } }, { status: 404 });
     if (path === "runs" || path === "runs/summary") {
+      api.runQueries.push(params);
       const rows = api.rows.filter(row =>
         (!params.has("userId") || params.get("userId") === row.userId) &&
         (!params.has("definitionSlug") || params.get("definitionSlug") === row.definitionSlug) &&
         (!params.has("status") || params.get("status") === row.status));
       if (path === "runs/summary") {
         await api.countsReady;
-        return Response.json(summary(rows));
+        return Response.json(api.truncatedSummary ? { ...summary(rows.slice(0, 1)), truncated: true } : summary(rows));
       }
-      return Response.json({ runs: rows, count: rows.length, scope, truncated: false, nextCursor: null });
+      const start = params.has("cursor") ? Number(params.get("cursor")!.slice(5)) : 0;
+      const page = rows.slice(start, start + Number(params.get("limit") ?? 200));
+      const nextCursor = start + page.length < rows.length ? "page-" + (start + page.length) : null;
+      return Response.json({ runs: page, count: page.length, scope, truncated: !!nextCursor, nextCursor });
     }
     if (path === agentPath) return Response.json(sessionDetail);
     if (path === "agents/agt_2") return Response.json({ ...sessionDetail, id: "agt_2", key: "ticket-483", lastRun: null });
@@ -334,7 +360,8 @@ it("opens an indexed run, shows its steps and spend, and links to the session, p
   act(() => history.back());
   await user.click(await screen.findByRole("button", { name: "Part of Timed out after 30s 143 runs in the last 7 days" }));
   expect(new URLSearchParams(location.search).get("issue")).toBe(issue);
-  await screen.findByRole("dialog", { name: "Issue" });
+  await screen.findByRole("dialog", { name: "1 person hit create_refund timeouts" });
+  expect(api.requests.filter(sql => sql.includes("AS failed_runs"))).toHaveLength(1);
 });
 
 it("uses the session in the path without a run lookup or an Open session link", async () => {
@@ -364,6 +391,29 @@ it("looks up a pasted run ID in analytics before reading the run in its session"
   expect(api.requests.indexOf(runPath("run_pasted"))).toBeGreaterThan(lookup);
   expect(screen.getByRole("link", { name: "Open session" }).getAttribute("href"))
     .toBe(`/console/sessions/${session}#run_pasted`);
+});
+
+it("counts one affected run for two recovered errors, including one-offs in the filtered Issues list", async () => {
+  const api = stubApi("run_recovered_twice");
+  api.issueRuns = 1;
+  start(`sessions/${session}?agent=support&run=run_recovered_twice`);
+  const issue = await screen.findByRole("button", { name: "Part of Timed out after 30s 1 run in the last 7 days" });
+  expect(issue).toBeTruthy();
+  const grouped = api.requests.find(sql => sql.includes("AS failed_runs"));
+  expect(grouped).toContain("COUNT(DISTINCT CASE");
+  expect(grouped).toContain("definition_slug = 'support'");
+  expect(api.requests).not.toContain("issues");
+});
+
+it("never assigns the missing 50 of 250 model calls to running time", async () => {
+  const api = stubApi("run_cut_steps");
+  api.longRun = true;
+  api.run.usage.costUsd = 0.25;
+  start(`sessions/${session}?run=run_cut_steps`);
+  await screen.findByText("Step times and costs aren't available right now. These steps are from the conversation.");
+  expect(screen.getByRole("heading", { name: question }).nextElementSibling?.textContent).toContain("$0.25");
+  expect(steps().queryByText("Cost")).toBeNull();
+  expect(document.body.textContent).not.toMatch(/200 model calls|running time|other charges/);
 });
 
 it("uses conversation steps without timings or prices when analytics is unavailable", async () => {
@@ -452,7 +502,8 @@ it("names the issue above the title, gives reasons only for recovered runs and s
   expect(table.queryByText("Timed out")).toBeNull();
   await userEvent.click(screen.getByRole("button", { name: "Show 25 more" }));
   await screen.findByText("Showing 50 of 143");
-  expect(within(screen.getByRole("table")).getAllByRole("button")).toHaveLength(50);
+  expect(within(screen.getByRole("table")).getAllByRole("button").map(button => button.dataset.run))
+    .toEqual(issueRows.slice(0, 50).map(row => row.run_id));
 });
 
 it("shows the same reason for a failed run in the index, the called-tool list and its drawer", async () => {
@@ -607,6 +658,53 @@ it("breaks spend down by session when a person has more than one", async () => {
   expect(cards).toHaveLength(2);
   expect(cards[0].textContent).toContain("$0.64 in 7 days");
   expect(cards[1].textContent).toContain("$0.06 in 7 days");
+});
+
+it("keeps the Usage agent filter on the person's summary and runs", async () => {
+  const api = stubApi();
+  api.rows = [
+    { ...indexed(sample, false), costUsd: 2 },
+    { ...indexed("another", true), definitionSlug: "billing", agentId: "agt_2", costUsd: 70 },
+  ];
+  start("usage?agent=support&person=" + person);
+  await screen.findByRole("region", { name: "Their session" });
+  const meta = screen.getByRole("heading", { name: email }).nextElementSibling!;
+  expect(meta.textContent).toContain("$2.00 in the last 7 days");
+  expect(api.runQueries.map(q => [q.get("userId"), q.get("definitionSlug")])).toEqual([
+    [person, "support"], [person, "support"],
+  ]);
+  expect(document.querySelectorAll("[data-run]")).toHaveLength(1);
+});
+
+it("counts all 201 runs before Show more follows the cursor to the oldest failed run", async () => {
+  const api = stubApi();
+  api.rows = Array.from({ length: 201 }, (_, i) => ({ ...indexed("row_" + i, i === 200, false), costUsd: 1 }));
+  start("usage?agent=support&person=" + person);
+  await screen.findByRole("region", { name: "Their session" });
+  expect(screen.getByRole("heading", { name: email }).nextElementSibling!.textContent).toContain("$201.00");
+  expect(screen.getAllByRole("term").map(term => term.nextElementSibling?.textContent)).toEqual(["1", "201", "1", "0"]);
+  expect(api.runQueries).toHaveLength(2);
+  expect(document.querySelectorAll("[data-run]")).toHaveLength(25);
+  for (let i = 0; i < 7; i++) fireEvent.click(screen.getByText("Show 25 more"));
+  expect(document.querySelectorAll("[data-run]")).toHaveLength(200);
+  fireEvent.click(screen.getByText("Show 1 more"));
+  await waitFor(() => expect(document.querySelectorAll("[data-run]")).toHaveLength(201));
+  expect(document.querySelector('[data-run="row_200"]')).toBeTruthy();
+  expect(api.runQueries).toHaveLength(3);
+  expect(Object.fromEntries(api.runQueries[2])).toMatchObject({ cursor: "page-200", definitionSlug: "support", userId: person });
+  expect(screen.queryByText(/Show .* more/)).toBeNull();
+});
+
+it("recounts a truncated summary from complete pages and counts retries on one run once", async () => {
+  const api = stubApi();
+  api.truncatedSummary = true;
+  api.rows = Array.from({ length: 201 }, (_, i) => ({
+    ...indexed("row_" + i, i === 1, i === 1 || i === 200), costUsd: 1, toolErrorCount: i === 200 ? 2 : 0,
+  }));
+  start("usage?person=" + person);
+  await screen.findByRole("region", { name: "Their session" });
+  expect(screen.getByRole("heading", { name: email }).nextElementSibling!.textContent).toContain("$201.00");
+  expect(screen.getAllByRole("term").map(term => term.nextElementSibling?.textContent)).toEqual(["1", "201", "1", "1"]);
 });
 
 it("reports a person missing on a 404", async () => {

@@ -3,7 +3,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { api } from "@/lib/client/api";
 import { ApiError } from "@/lib/client/request";
 import {
-  useHeldDecision, usePausedAt, usePendingInputs, usePersonSessions, useSessionHistory, useSessionLive,
+  useHeldDecision, useSessionEvents, usePendingInputs, usePersonSessions, useSessionHistory, useSessionLive,
   useSessionPreviews, useSessionRuns, useSessionTotals, useTypicalRunTime,
 } from "@/lib/client/sessions";
 import type { PendingInput, Run, Runs, RunsSummary, Session, SessionEvent, SessionHistory } from "@/lib/client/types";
@@ -133,7 +133,7 @@ it("polls pending inputs and reads the newest pause only for the selected run", 
     { ...event, seq: 4, at: 104, runId: "other" },
   ]);
   const { result, rerender, unmount } = renderHook((runId?: string) => ({
-    pending: usePendingInputs("s", { pollMs: 1000 }), at: usePausedAt("s", runId),
+    pending: usePendingInputs("s", { pollMs: 1000 }), at: useSessionEvents("s", runId).pausedAt,
   }));
   await tick(0);
   expect(result.current.pending.inputs).toEqual([input]);
@@ -261,7 +261,7 @@ it("uses stable summary windows, distinct group counts and the agent median", as
   expect(result.current).toEqual({ typical: undefined, count: undefined, totals: {} });
   await tick(0);
   expect(read).toHaveBeenCalledTimes(2);
-  expect(result.current.totals).toEqual({ spendSoFar: 12, last7: { runs: 19, spend: 12 } });
+  expect(result.current.totals).toEqual({ spendSoFar: 12, indexedRuns: 19, last7: { runs: 19, spend: 12 } });
   rerender("a");
   await tick(100);
   rerender("a");
@@ -284,7 +284,7 @@ it("withholds incomplete totals independently and keeps a zero median", async ()
   await waitFor(() => expect(result.current.typical).toBe(0));
   expect(result.current.totals).toStrictEqual({ last7: { runs: 19, spend: 12 } });
   rerender("b");
-  await waitFor(() => expect(result.current.totals).toStrictEqual({ spendSoFar: 12 }));
+  await waitFor(() => expect(result.current.totals).toStrictEqual({ spendSoFar: 12, indexedRuns: 19 }));
 });
 
 it("debounces on the trailing edge, uses the current callback and cancels on hide or unmount", async () => {
@@ -366,6 +366,19 @@ it("polls inactive sessions every 20 seconds, stops on recovery and resets retry
   expect(follow).toHaveBeenCalledTimes(3);
   await tick(1);
   expect(follow).toHaveBeenCalledTimes(4);
+});
+
+it.each([403, 404])("stops polling and reconnecting when a stream returns %i", async status => {
+  vi.useFakeTimers();
+  const change = vi.fn();
+  const follow = vi.mocked(api.followSession).mockRejectedValueOnce(new Error("offline"))
+    .mockRejectedValue(new ApiError(status, "Unavailable"));
+  renderHook(() => useSessionLive("s", change, { active: false }));
+  await tick(2000);
+  document.dispatchEvent(new Event("visibilitychange"));
+  await tick(60_000);
+  expect(follow).toHaveBeenCalledTimes(2);
+  expect(change).not.toHaveBeenCalled();
 });
 
 it("stays stopped in a hidden tab even with an outstanding reconnect", async () => {

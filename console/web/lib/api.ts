@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { isUpdatingCode } from "../../../v2/shared/updating";
+import { accountSignal, pendingAccountCheck, sessionChanged } from "./account-session";
 import { withUpdateRetry, waitingForUpdate } from "./updating";
 
 export interface WebProviders { enabled?: boolean; order?: ("context" | "firecrawl")[] }
@@ -37,8 +38,18 @@ export function isUpdating(error: unknown): error is { code: string; message: st
     && (!("status" in error) || error.status === 503) && isUpdatingCode(error.code, error.message);
 }
 
+function sendConsole(target: string, init: RequestInit, original?: AbortSignal | null, manualRetry = false) {
+  const send = async () => {
+    // The tab may have been hidden and shown again while /me was in flight.
+    for (let check = pendingAccountCheck(); check; check = pendingAccountCheck()) await check;
+    init.signal?.throwIfAborted();
+    return fetch(target, init);
+  };
+  return manualRetry ? send() : withUpdateRetry(send, init.signal, original);
+}
+
 export function fetchConsole(target: string, init: RequestInit) {
-  return withUpdateRetry(() => fetch(target, init), init.signal);
+  return sendConsole(target, { ...init, signal: accountSignal(init.signal) }, init.signal);
 }
 
 export async function api<T = any>(
@@ -53,11 +64,11 @@ export async function api<T = any>(
 ): Promise<T> {
   const method = init.method ?? (init.body === undefined ? "GET" : "POST");
   const target = v2Path(path);
-  const send = init.manualRetry ? fetch : fetchConsole;
-  const response = await send(target, {
+  const signal = accountSignal(init.signal);
+  const response = await sendConsole(target, {
     method,
     credentials: "same-origin",
-    signal: init.signal,
+    signal,
     keepalive: init.keepalive,
     headers: {
       ...(init.body !== undefined ? { "Content-Type": "application/json" } : {}),
@@ -66,9 +77,11 @@ export async function api<T = any>(
       ...init.headers,
     },
     body: init.body === undefined ? undefined : JSON.stringify(init.body),
-  });
+  }, init.signal, init.manualRetry);
+  signal?.throwIfAborted();
   if (response.ok && init.read) return init.read(response);
   const text = await response.text();
+  signal?.throwIfAborted();
   let value: any = undefined;
   try { value = text ? JSON.parse(text) : undefined; } catch { value = text; }
   if (!response.ok) {
@@ -93,6 +106,13 @@ export async function api<T = any>(
       typeof value?.next === "string" ? value.next : undefined,
       typeof errObj?.starterCreditModel === "string" ? errObj.starterCreditModel : undefined,
     );
+  }
+  if (method === "POST" && target.startsWith("/console/auth/")) {
+    const action = target.slice("/console/auth/".length);
+    if (action === "teams/switch" || action === "logout" || /^invites\/[^/]+\/accept$/.test(action)
+      || ((action === "password" || action === "signup") && !value?.pendingVerification)
+      || (action === "password/reset" && value?.signedIn !== false)
+      || (action === "email/verify" && value?.joined)) sessionChanged();
   }
   return value as T;
 }

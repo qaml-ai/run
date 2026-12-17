@@ -96,7 +96,7 @@ export function countChangeWords(current: number, previous: number, then: string
 export function runsValue(filters: RunFilters): string {
   const query = new URLSearchParams();
   for (const key of [
-    "since", "until", "agent", "status", "goal", "goalHit", "tool", "personFirstSeenSince", "personFirstSeenUntil",
+    "since", "until", "agent", "session", "status", "goal", "goalHit", "tool", "personFirstSeenSince", "personFirstSeenUntil",
   ] as const) {
     const value = filters[key];
     if (value !== undefined) query.set(key, Array.isArray(value) ? value.join(",") : String(value));

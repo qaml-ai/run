@@ -294,7 +294,8 @@ export type Limits = {
 export type Budget = {
   monthSpendUsd: number; monthlyCapUsd: number | null; balanceUsd: number; starterCreditUsd: number;
   autoTopUp: { thresholdUsd: number; amountUsd: number } | null;
-  days: { day: string; spendUsd: number }[];
+  /** creditSpendUsd is present when the balance shown covers only part of the day's spend. */
+  days: { day: string; spendUsd: number; creditSpendUsd?: number }[];
 };
 
 export type Layer = "api" | "admission" | "model" | "tool" | "harness" | "delivery";

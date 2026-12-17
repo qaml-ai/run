@@ -1,4 +1,4 @@
-import { useRef, type ComponentProps, type ReactNode } from "react";
+import { useContext, useMemo, type ComponentProps, type ReactNode } from "react";
 import { InlineLink } from "@/components/obs/inline-link";
 import { StatusDot } from "@/components/obs/status-dot";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -11,7 +11,7 @@ import { navigate } from "@/lib/router";
 import { formatAgo, formatElapsed } from "@/lib/time-words";
 import { cn } from "@/lib/utils";
 import { sessionHref } from "../links";
-import { readSentRuns } from "../session/sent-runs";
+import { readSentRuns, SentRunScope } from "../session/sent-runs";
 import { lastActivity, lastRunFailed, sessionStatus } from "../model";
 
 /** Mock F's heads: Figtree 12/16, muted, sentence case, over the console's Silkscreen (set inline, hence !important). */
@@ -68,13 +68,14 @@ function LastActivityCell({ session, now }: { session: Session; now: number }) {
  */
 export function useSteadyPreviews(sessions: Session[]) {
   // What this browser sent to a session isn't what the session last said: the line skips those exchanges.
-  const previews = useSessionPreviews(sessions, readSentRuns);
-  const last = useRef(new Map<string, Preview | null>());
+  const scope = useContext(SentRunScope);
+  const previews = useSessionPreviews(sessions, id => readSentRuns(scope, id), scope);
+  const last = useMemo(() => new Map<string, Preview | null>(), [scope]);
   const steady: Record<string, Preview | null | undefined> = {};
   for (const { id } of sessions) {
     const value = previews[id];
-    if (value !== undefined) last.current.set(id, value);
-    steady[id] = value ?? (value === null ? null : last.current.get(id));
+    if (value !== undefined) last.set(id, value);
+    steady[id] = value ?? (value === null ? null : last.get(id));
   }
   return steady;
 }

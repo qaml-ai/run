@@ -1,5 +1,5 @@
 import "./use-v2-client";
-import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -428,7 +428,9 @@ describe("preview experiments", () => {
     ...draft, id: "exp_7", agentId: "agt_7", agentKey: "feedback", state: "discarded", candidate: { skills: [] },
   };
 
-  function renderExperiments(view: Experiment[] | Experiment, outcome = results) {
+  function renderExperiments(view: Experiment[] | Experiment, outcome = results, visible = true) {
+    // jsdom has no viewport. By default the full results column is in view.
+    if (visible) vi.stubGlobal("IntersectionObserver", undefined);
     openConsole(Array.isArray(view) ? "experiments" : `experiments?id=${view.id}`);
     let items = Array.isArray(view) ? view : [view];
     const posts: string[] = [];
@@ -460,6 +462,25 @@ describe("preview experiments", () => {
     render(<ExperimentsPage />);
     return posts;
   }
+
+  it("shares sessions across 30 live experiments and reads results only when their cells become visible", async () => {
+    const show: (() => void)[] = [];
+    vi.stubGlobal("IntersectionObserver", class {
+      constructor(readonly callback: (entries: { isIntersecting: boolean }[]) => void) {}
+      observe() { show.push(() => this.callback([{ isIntersecting: true }])); }
+      disconnect() {}
+    });
+    const items = Array.from({ length: 30 }, (_, i) => ({ ...live, id: "live-" + i }));
+    renderExperiments(items, results, false);
+    const requests = () => vi.mocked(fetch).mock.calls.map(([url]) => String(url));
+    await waitFor(() => expect(screen.getAllByText("Include the tracking link.")).toHaveLength(30));
+    expect(requests().filter(path => path.includes("/agents/"))).toEqual(["/console/v2/agents/" + live.agentId]);
+    expect(requests().filter(path => path.endsWith("/results"))).toEqual([]);
+    expect(requests()).toHaveLength(32);
+    act(() => show[0]());
+    await screen.findByText(comparison);
+    expect(requests().filter(path => path.endsWith("/results"))).toEqual([base + "/live-0/results"]);
+  });
 
   it("shows each change, its session, status, result and next step, with a dot only for Live", async () => {
     renderExperiments([draft, tested, testing, live, stopped, applied, discarded]);

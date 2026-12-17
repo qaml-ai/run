@@ -1,3 +1,4 @@
+import { warehouseTimestamp } from "@/lib/client/warehouse-time";
 import type { HistoryMessage, SessionRun, Step } from "@/lib/client/types";
 
 export type StepRow = {
@@ -93,7 +94,8 @@ export function buildRunSteps({ run, actor, steps, messages }: Input): RunSteps 
     };
   }
 
-  const ordered = [...steps].sort((a, b) => Date.parse(a.startedAt) - Date.parse(b.startedAt) || a.id.localeCompare(b.id));
+  const ordered = steps.map(step => ({ ...step, start: warehouseTimestamp(step.startedAt) }))
+    .sort((a, b) => (a.start ?? Infinity) - (b.start ?? Infinity) || a.id.localeCompare(b.id));
   const children = new Map<string, string[]>();
   let modelCalls = 0, modelCostUsd = 0, toolCostUsd = 0;
   for (const step of ordered) {
@@ -111,7 +113,7 @@ export function buildRunSteps({ run, actor, steps, messages }: Input): RunSteps 
   const lastModelStep = ordered.filter(step => step.kind === "model").at(-1);
   for (const step of ordered) {
     const { id, durationMs, costUsd, costStatus } = step;
-    const timing = { offsetMs: Date.parse(step.startedAt) - run.startedAt, durationMs, costUsd, costStatus };
+    const timing = { offsetMs: step.start === null ? undefined : step.start - run.startedAt, durationMs, costUsd, costStatus };
     if (step.kind === "tool") {
       const detail = step.ok ? undefined : [step.errorRawCode, step.errorCategory?.replaceAll("_", " "),
         step.errorRetryable ? "can be retried" : step.errorRawCode || step.errorCategory ? "not retryable" : ""].filter(Boolean).join(" · ");

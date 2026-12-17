@@ -58,6 +58,16 @@ const example = {
   person: "actor", status: "failed", summary: "timeout",
 };
 
+it("keeps unzoned issue dates and examples on the same UTC clock", async () => {
+  const ts = "2026-12-14 02:00:00";
+  const at = Date.UTC(2026, 11, 14, 2);
+  reply([{ ...group, first_ts: ts, last_ts: ts }]);
+  reply([]);
+  expect((await api.listIssueGroups({ ...window, buckets })).groups[0]).toMatchObject({ firstSeen: at, lastSeen: at });
+  reply([{ ...row, ts }]);
+  expect((await api.listIssueRuns({ ...window, issues: [tool] })).runs[0].at).toBe(at);
+});
+
 it("reads both sources in parallel, keeps first seen outside the range and maps daily counts", async () => {
   reply([group], { cut: true });
   reply([impact], { coverage: { pipelineConfigured: null, freshnessLagMs: 999 } });
@@ -252,7 +262,7 @@ it("filters both the runs drawer and its counts by queued admissions in the wind
   expect(queries).toHaveLength(2);
   const time = "ts >= '2026-12-08T00:00:00.000Z' AND ts < '2026-12-15T00:00:00.000Z'";
   for (const { sql } of queries) {
-    expect(sql).toContain(`FROM runs WHERE ${time} AND run_id IN (SELECT run_id FROM admission_events WHERE status = 'queued' AND ${time}) AND session_id = 's'`);
+    expect(sql).toContain(`FROM runs WHERE run_id IN (SELECT run_id FROM admission_events WHERE status = 'queued' AND ${time}) AND session_id = 's'`);
     expect(sql).not.toContain("FROM errors");
   }
 });

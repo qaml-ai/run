@@ -1,7 +1,7 @@
 import { inlineLinkStyle, InlineLink } from "@/components/obs/inline-link";
 import { Table, TableBody, TableCell, TableFrame, TableHead, TableHeader, TableName, TableRow } from "@/components/ui/table";
 import { formatCount } from "@/lib/time-words";
-import type { GoalRow } from "./data";
+import { activeGoal, type GoalRow } from "./data";
 import { Bone, GoalWords, LoadError } from "./parts";
 import { formatRate, goalHow, rateChange } from "./words";
 
@@ -34,7 +34,7 @@ export function GoalsTable({ rows, loading, failed, onRetry, vs, agent, when, on
     );
   }
   // Under an agent filter, a goal this agent never reached in either period is only noise in the table.
-  const quiet = agent ? rows.filter(r => !r.current.reachedRuns && !r.previous.reachedRuns) : [];
+  const quiet = rows.filter(r => !activeGoal(r, agent));
   const shown = rows.filter(r => !quiet.includes(r));
   if (!shown.length) {
     return (
@@ -78,8 +78,8 @@ export function GoalsTable({ rows, loading, failed, onRetry, vs, agent, when, on
                 <TableCell className="text-muted-foreground truncate">
                   <GoalWords words={goalHow(goal)} />
                 </TableCell>
-                {runsDiffer && <TableCell numeric>{formatCount(current.eligibleRuns)}</TableCell>}
-                <TableCell numeric>{formatCount(current.reachedRuns)}</TableCell>
+                {runsDiffer && <TableCell numeric>{current.truncated ? "–" : formatCount(current.eligibleRuns)}</TableCell>}
+                <TableCell numeric>{current.truncated ? "–" : formatCount(current.reachedRuns)}</TableCell>
                 <TableCell numeric>{formatRate(current.rate)}</TableCell>
                 <TableCell numeric className="text-muted-foreground">
                   {change ? <>{change.arrow && <span aria-hidden="true" className="mr-1">{change.arrow}</span>}

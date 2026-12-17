@@ -1,4 +1,4 @@
-import { useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { FlaskConical, Plus } from "lucide-react";
 import { CodeBlock, ConfirmButton, EmptyState, ErrorAlert, PageHeader } from "@/components/common";
 import { ConfirmChange, TestDialog } from "@/components/eval-actions";
@@ -22,8 +22,8 @@ import { InlineLink } from "@/components/obs/inline-link";
 import { StatusDot } from "@/components/obs/status-dot";
 import { getExperimentResults, useExperiment, useExperiments } from "@/lib/client/experiments";
 import { useRead } from "@/lib/client/request";
-import { getSession, useSession } from "@/lib/client/sessions";
-import type { Experiment as ListedExperiment, ExperimentResults } from "@/lib/client/types";
+import { getSession } from "@/lib/client/sessions";
+import type { Experiment as ListedExperiment, ExperimentResults, SessionDetail } from "@/lib/client/types";
 import { usePreview } from "@/lib/preview";
 import { cn } from "@/lib/utils";
 import { formatDayLabel, formatPercent, formatRunCost } from "@/lib/time-words";
@@ -400,11 +400,26 @@ function PreviewStatus({ item }: { item: ListedExperiment }) {
   );
 }
 
+function useExperimentSessions(items: ListedExperiment[]) {
+  const read = useMemo(() => {
+    const sessions = new Map<string, SessionDetail>();
+    return async (ids: string[], signal?: AbortSignal) => {
+      await Promise.allSettled(ids.map(async id => {
+        if (!sessions.has(id)) sessions.set(id, await getSession(id, signal));
+      }));
+      return sessions;
+    };
+  }, []);
+  return useRead(read, [...new Set(items.map(item => item.sessionId))]);
+}
+
 function PreviewExperiments() {
   const [creating, setCreating] = useState(false);
   const [limit, setLimit] = useState(30);
   const list = useExperiments();
   const items = list.data;
+  const shown = items?.slice(0, limit) ?? [];
+  const sessions = useExperimentSessions(shown);
   const create = <Button variant="outline" onClick={() => setCreating(true)}><Plus />New experiment</Button>;
   return (
     <>
@@ -429,7 +444,8 @@ function PreviewExperiments() {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {items.slice(0, limit).map(item => <PreviewRow key={item.id} item={item} reloadList={list.reload} />)}
+                {shown.map(item => <PreviewRow key={item.id} item={item} reloadList={list.reload}
+                  session={sessions.data?.get(item.sessionId)} loading={sessions.loading} />)}
               </TableBody>
             </Table>
             {items.length > limit && <Button variant="ghost" className="w-full" onClick={() => setLimit(limit + 30)}>Show more</Button>}
@@ -445,15 +461,31 @@ function PreviewExperiments() {
   );
 }
 
-function PreviewRow({ item, reloadList }: { item: ListedExperiment; reloadList: () => Promise<void> }) {
+function PreviewRow({ item, reloadList, session, loading }: {
+  item: ListedExperiment; reloadList: () => Promise<void>; session?: SessionDetail; loading: boolean;
+}) {
   const detail = useExperiment(item.id);
-  const session = useSession(item.sessionId);
   const ran = item.state === "running" || item.state === "stopped" || item.state === "promoted";
-  const results = useRead(getExperimentResults, item.id, undefined, ran);
+  // A hidden result column or a row below the fold needs no results request.
+  const cell = useRef<HTMLTableCellElement>(null);
+  const [visible, setVisible] = useState(false);
+  useEffect(() => {
+    if (!ran || !cell.current || visible) return;
+    if (typeof IntersectionObserver === "undefined") {
+      setVisible(true);
+      return;
+    }
+    const observer = new IntersectionObserver(entries => {
+      if (entries.some(entry => entry.isIntersecting)) setVisible(true);
+    });
+    observer.observe(cell.current);
+    return () => observer.disconnect();
+  }, [ran, visible]);
+  const results = useRead(getExperimentResults, item.id, undefined, ran && visible);
   const candidate = detail.data?.candidate as Record<string, unknown> | undefined;
   const change = describeChange(candidate);
-  const line = detail.data && firstNewLine(candidate, session.data?.instructions);
-  const ready = detail.data && (session.data || session.error);
+  const line = detail.data && firstNewLine(candidate, session?.instructions);
+  const ready = detail.data && !loading;
   const open = detailPath(item.id);
   return (
     <TableRow lines={2} className="cursor-pointer" onClick={event => {
@@ -470,11 +502,11 @@ function PreviewRow({ item, reloadList }: { item: ListedExperiment; reloadList: 
       </TableCell>
       <TableCell className="max-w-48">
         <span className="block truncate"><InlineLink to={`sessions/${encodeURIComponent(item.sessionId)}`}>{item.sessionKey}</InlineLink></span>
-        <TableMeta>{session.data?.agent ?? (session.data ? "No agent" : "")}</TableMeta>
+        <TableMeta>{session?.agent ?? (session ? "No agent" : "")}</TableMeta>
       </TableCell>
       <TableCell><PreviewStatus item={item} /></TableCell>
-      <TableCell className="text-muted-foreground hidden whitespace-normal md:table-cell">
-        <PreviewResult item={item} results={results} />
+      <TableCell ref={cell} className="text-muted-foreground hidden whitespace-normal md:table-cell">
+        <PreviewResult item={item} results={{ ...results, loading: !visible || results.loading }} />
       </TableCell>
       <TableCell numeric className="text-muted-foreground hidden sm:table-cell">{formatDayLabel(item.createdAt)}</TableCell>
       <TableCell numeric><NextStep item={item} detail={detail} reload={async () => { await Promise.all([reloadList(), detail.reload()]); }} /></TableCell>

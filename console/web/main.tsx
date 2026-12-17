@@ -19,8 +19,10 @@ import { NavigationPrompt } from "@/components/navigation-prompt";
 import { nudgeAccount } from "@/lib/mcp-nudge";
 import { McpConnectProvider } from "@/components/mcp-connect";
 import { api, useApi, type Billing, type Me } from "@/lib/api";
+import { accountKey, watchAccount } from "@/lib/account-session";
+import { stopOnboardingEvents } from "@/lib/onboarding-events";
 import { retryUpdates, useUpdateStatus } from "@/lib/updating";
-import { setAgentIndexAccount, useAgentIndex } from "@/lib/agent-index";
+import { resetAgentIndex, setAgentIndexAccount, useAgentIndex } from "@/lib/agent-index";
 import { listedAgents } from "@/lib/agents";
 import { latestRunFailed } from "@/lib/status";
 import { documentTitle, inviteToken, ownsDrawers, PageNameContext, redirectFor, routeFor, type Route } from "@/lib/nav";
@@ -29,6 +31,7 @@ import { navigate, usePath, useSearch } from "@/lib/router";
 import { isAdmin, roleOf, teamLabel, teamsOn } from "@/lib/team";
 import { cn, lazyNamed, reloadOnChunkError, syncSystemTheme } from "@/lib/utils";
 import { AccountEmailNotices } from "@/components/verify-email";
+import { discardUnscopedSentRuns, SentRunScope, sentRunScope } from "@/pages/sessions/session/sent-runs";
 import { accountEmailPage } from "@/lib/account-email";
 import "@fontsource-variable/figtree";
 import "@fontsource-variable/geist-mono";
@@ -163,7 +166,7 @@ function Session() {
   if (invite) return <LazyScreen key={path}><InvitePage token={invite} /></LazyScreen>;
   // An explicit sign-in must remain reachable even when a console session exists.
   // In particular, OAuth may need a new provider identity while preserving `next`.
-  if (path === "sign-in") return <LazyScreen key="sign-in"><SignIn onSignedIn={() => void me.reload()} /></LazyScreen>;
+  if (path === "sign-in") return <LazyScreen key="sign-in"><SignIn onSignedIn={() => me.data ? location.reload() : void me.reload()} /></LazyScreen>;
   // Links from account emails and "Forgot password?" work signed in or out.
   const emailPage = accountEmailPage(path);
   if (emailPage) return <LazyScreen key={path}><AccountEmailRoute page={emailPage} /></LazyScreen>;
@@ -171,18 +174,29 @@ function Session() {
   // A suspended account still signs in, so its owner sees why nothing else works.
   if (!me.data && me.error?.code === "tenant_suspended") return <Suspended message={me.error.message} />;
   if (!me.data) return <LazyScreen key="sign-in"><SignIn onSignedIn={() => void me.reload()} /></LazyScreen>;
-  return <SignedIn key={`${nudgeAccount(me.data)}:${me.data.tenantId}`} me={me.data} path={path} />;
+  return (
+    <SentRunScope value={sentRunScope(me.data)}>
+      <SignedIn key={accountKey(me.data)} me={me.data} path={path} />
+    </SentRunScope>
+  );
 }
 
 function SignedIn({ me, path }: { me: Me; path: string }) {
   const initialized = useRef(false);
   const [ready, setReady] = useState(false);
+  const [stale, setStale] = useState(false);
+  useEffect(discardUnscopedSentRuns, []);
+  useLayoutEffect(() => watchAccount(me, () => api<Me>("/v2/me", { manualRetry: true }), () => {
+    stopOnboardingEvents({ discard: true });
+    resetAgentIndex();
+    setStale(true);
+  }), [me]);
   useLayoutEffect(() => {
     if (initialized.current) return;
     initialized.current = true;
     consumePreview(me, () => setReady(true));
   }, [me]);
-  if (!ready) return <Spinner />;
+  if (stale || !ready) return <Spinner />;
   // The component gallery: a design reference for the team, loaded only when opened.
   if (path === "__gallery") {
     return (
@@ -235,7 +249,7 @@ function Console({ me }: { me: Me }) {
   const preview = usePreview();
   const shell = shellColumns(preview);
   setSetupAccount(me.tenantId);
-  setAgentIndexAccount(me.tenantId);
+  setAgentIndexAccount(accountKey(me));
   const path = usePath();
   const search = useSearch();
   const [navOpen, setNavOpen] = useState(false);

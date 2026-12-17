@@ -1,3 +1,4 @@
+import { lasts } from "@/components/billing-banner";
 import type { ReactNode } from "react";
 import { InlineLink } from "@/components/obs/inline-link";
 import { Card } from "@/components/ui/card";
@@ -18,9 +19,11 @@ const dollars = (n: number) => formatSpend(Math.round(n)).replace(/\.00$/, "");
 const aboutTen = (n: number) => dollars(Math.round(n / 10) * 10);
 /** "Dec 7–13", or "Nov 30–Dec 6" across a month, for UTC ledger days. */
 function utcSpan(first: string, last: string) {
-  const a = utcDate.format(Date.parse(first));
+  const start = Date.parse(first), end = Date.parse(last);
+  if (!Number.isFinite(start) || !Number.isFinite(end)) return null;
+  const a = utcDate.format(start);
   if (first === last) return a;
-  const b = utcDate.format(Date.parse(last));
+  const b = utcDate.format(end);
   return a.slice(0, 3) === b.slice(0, 3) ? `${a}–${b.slice(4)}` : `${a}–${b}`;
 }
 
@@ -58,6 +61,7 @@ function Meter({ used, projected }: { used: number; projected: number | null }) 
 
 /** Spend this month against the monthly cap, where it's heading at the recent pace, and how long credit lasts. */
 export function CapCard({ cap, agent, now = Date.now() }: { cap: Read<CapView>; agent?: string; now?: number }) {
+  if (!Number.isFinite(+new Date(now))) now = Date.now();
   const data = cap.data;
   const limit = data?.monthlyCapUsd ?? null;
   const spent = data?.monthSpendUsd ?? 0;
@@ -66,7 +70,8 @@ export function CapCard({ cap, agent, now = Date.now() }: { cap: Read<CapView>; 
   const reached = limit != null && spent >= limit;
   const daysTo = (amount: number) => (pace && pace.perDayUsd > 0 ? amount / pace.perDayUsd : null);
   const reachesIn = limit != null && !reached ? daysTo(limit - spent) : null;
-  const overPace = projectedUsd != null && limit != null && projectedUsd > limit && reachesIn != null;
+  const reachesAt = reachesIn === null ? NaN : +new Date(now + reachesIn * day);
+  const overPace = projectedUsd != null && limit != null && projectedUsd > limit && Number.isFinite(reachesAt);
   const close = projectedUsd != null && limit != null && !overPace && projectedUsd >= limit * 0.98;
   // The action says what it does: raise the cap when it's close or will be reached, set one when there's none.
   const action = !data ? undefined : limit == null ? "Set a cap" : reached || overPace || close ? "Raise cap" : "Edit cap";
@@ -99,14 +104,15 @@ export function CapCard({ cap, agent, now = Date.now() }: { cap: Read<CapView>; 
       </Card>
     );
   }
-  const { balanceUsd, starterCreditUsd, autoTopUp, monthEndsAt } = data;
+  const { balanceUsd, starterCreditUsd, autoTopUp, creditDays } = data;
+  const monthEndsAt = Number.isFinite(+new Date(data.monthEndsAt)) && data.monthEndsAt > now
+    ? data.monthEndsAt : Date.UTC(new Date(now).getUTCFullYear(), new Date(now).getUTCMonth() + 1, 1);
   const lastDay = utcDate.format(monthEndsAt - 1);
   const month = utcMonth.format(now);
   // Whole dollars across the card (mock F): the cap is a round setting and the forecast is an estimate.
   const used = Math.round(spent);
   const onStarter = balanceUsd <= 0 && starterCreditUsd > 0;
   const credit = onStarter ? starterCreditUsd : balanceUsd;
-  const lasts = onStarter ? null : daysTo(balanceUsd);
   const paceDays = pace && utcSpan(pace.firstDay, pace.lastDay);
   return (
     <Card className="gap-0 px-5">
@@ -139,13 +145,13 @@ export function CapCard({ cap, agent, now = Date.now() }: { cap: Read<CapView>; 
           )}
         </>
       )}
-      {(reached || (pace && projectedUsd != null)) && (
+      {(reached || (paceDays && projectedUsd != null)) && (
         <p className="mt-4 text-[13px]/5 text-pretty">
           {reached ? <>
             <span className="font-medium">You've reached your cap.</span> New runs can't start until {utcDate.format(monthEndsAt)}.
           </> : overPace ? <>
             At {paceDays}'s pace of {dollars(pace!.perDayUsd)} a day, <span className="font-medium">spend reaches your cap
-            around {localDate.format(now + reachesIn! * day)}</span>. New runs then stop until {utcDate.format(monthEndsAt)}.
+            around {localDate.format(reachesAt)}</span>. New runs then stop until {utcDate.format(monthEndsAt)}.
           </> : <>
             At {paceDays}'s pace of {dollars(pace!.perDayUsd)} a day, spend reaches about {aboutTen(projectedUsd!)} by {lastDay}
             {close ? <>, <span className="font-medium">just under your cap</span>. If it reaches the cap, new runs stop until {utcDate.format(monthEndsAt)}.</> : "."}
@@ -155,7 +161,7 @@ export function CapCard({ cap, agent, now = Date.now() }: { cap: Read<CapView>; 
       <div className="mt-3">
         {limit != null && !reached && <Fact label="Left under the cap" value={dollars(limit - used)} />}
         <Fact label={onStarter ? "Starter credit" : "Prepaid credit"} sub={dollars(credit)}
-          value={autoTopUp && !onStarter ? "Tops up automatically" : lasts != null ? `Lasts to about ${localDate.format(now + lasts * day)}` : undefined}
+          value={autoTopUp && !onStarter ? "Tops up automatically" : creditDays != null && creditDays > 0 ? `Lasts ${lasts(creditDays)}` : undefined}
           note={autoTopUp && !onStarter
             ? `Adds ${dollars(autoTopUp.amountUsd)} when it falls below ${dollars(autoTopUp.thresholdUsd)}`
             : <InlineLink to={BILLING}>Add credit</InlineLink>} />

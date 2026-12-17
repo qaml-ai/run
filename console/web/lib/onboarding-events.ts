@@ -52,7 +52,12 @@ export function flushOnboardingEvents(): void {
  * The session is about to move to another team: send what this page queued, then record nothing more on it, so a
  * `leave` on the way out can't land on the new team.
  */
-export function stopOnboardingEvents(): void {
+export function stopOnboardingEvents({ discard = false } = {}): void {
+  // Another tab already replaced the cookie. These events still belong to the previous team.
+  if (discard) {
+    queue = [];
+    window.clearTimeout(timer);
+  }
   flushOnboardingEvents();
   stopped = true;
 }

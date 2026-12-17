@@ -1,9 +1,9 @@
 import { ArrowRight, Loader2 } from "lucide-react";
-import { useId, useRef, useState } from "react";
+import { useContext, useId, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { sendMessage } from "@/lib/client/sessions";
 import { cn } from "@/lib/utils";
-import { rememberSentRun } from "../sent-runs";
+import { rememberSentRun, SentRunScope } from "../sent-runs";
 
 /** A message the composer sent: its run, its words, and when the run started. */
 export type SentMessage = { runId: string; text: string; at: number };
@@ -18,6 +18,7 @@ export function Composer({ sessionId, intro, onSent }: {
   intro: string;
   onSent: (sent: SentMessage) => void;
 }) {
+  const scope = useContext(SentRunScope);
   const id = useId();
   const field = useRef<HTMLTextAreaElement>(null);
   const [draft, setDraft] = useState("");
@@ -35,7 +36,7 @@ export function Composer({ sessionId, intro, onSent }: {
     setError(undefined);
     try {
       const run = await sendMessage(sessionId, text);
-      rememberSentRun(sessionId, run.id);
+      rememberSentRun(scope, sessionId, run.id);
       setDraft("");
       onSent({ runId: run.id, text, at: run.startedAt });
     } catch (caught) {

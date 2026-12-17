@@ -7,6 +7,7 @@ import { useModels } from "@/lib/client/models";
 import { useRead } from "@/lib/client/request";
 import { listSessions, useSessions } from "@/lib/client/sessions";
 import type { Agent, Model, Session } from "@/lib/client/types";
+import { agentPath } from "@/lib/config-changes";
 import { openDrawer } from "@/lib/drawers";
 import { ownsDrawers, routeFor } from "@/lib/nav";
 import { navigate } from "@/lib/router";
@@ -95,7 +96,7 @@ export function sessionItem(session: Session, now = Date.now()): FindItem {
 
 export function agentItem(agent: Agent): FindItem {
   const model = agent.config.model;
-  return { kind: "Agent", title: agent.slug, to: `agents/${encodeURIComponent(agent.slug)}`, ...(model && { detail: shortModel(model) }) };
+  return { kind: "Agent", title: agent.slug, to: agentPath(agent.slug), ...(model && { detail: shortModel(model) }) };
 }
 
 /** A whole run ID opens that run's drawer. There is no search by run ID, so only a complete one is offered. */

@@ -30,7 +30,7 @@ function summary(runs: number, {
   });
 }
 
-const summarize = vi.fn<(query: Record<string, string>) => Response>();
+const summarize = vi.fn<(query: Record<string, string>) => Response | Promise<Response>>();
 const listRuns = vi.fn<(query: Record<string, string>) => Response>();
 function failedRuns(...tools: string[][]) {
   listRuns.mockImplementation(() => json({
@@ -72,6 +72,24 @@ afterEach(() => {
 
 describe("AgentsListPage", () => {
   const description = "Each agent's sessions, runs, failures and spend over the last 7 days.";
+
+  it("keeps at most four summaries in flight for 500 agents", async () => {
+    responses.definitions = { definitions: Array.from({ length: 500 }, (_, i) => definition("agent-" + i)) };
+    let active = 0, peak = 0;
+    const started = Promise.withResolvers<void>();
+    summarize.mockImplementation(async () => {
+      peak = Math.max(peak, ++active);
+      await started.promise;
+      active--;
+      return summary(0);
+    });
+    render(<AgentsListPage />);
+    await waitFor(() => expect(active).toBe(4));
+    started.resolve();
+    await waitFor(() => expect(summarize).toHaveBeenCalledTimes(500), { timeout: 5000 });
+    expect(peak).toBe(4);
+    expect(new Set(summarize.mock.calls.map(([q]) => q.definitionSlug)).size).toBe(500);
+  });
 
   it("sorts by runs over the last seven days and uses all sessions for spend per session", async () => {
     responses.definitions = { definitions: [definition("billing"), definition("support")] };

@@ -6,7 +6,7 @@ import { Card } from "@/components/ui/card";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { formatCount, formatPercent } from "@/lib/time-words";
 import { cn } from "@/lib/utils";
-import type { Period } from "./data";
+import type { Endings } from "./data";
 import { Bone, LoadError } from "./parts";
 
 type Ending = { key: "completed" | "failed" | "stopped"; label: string; status: RunStatus; color: string; marked: boolean };
@@ -29,7 +29,7 @@ function Head({ total }: { total?: string }) {
 
 /** Every run ends one way; the parts add up to the total. A part opens its runs. */
 export function RunsEnded({ period, loading, failed, onRetry, when, onOpen }: {
-  period?: Period; loading: boolean; failed: boolean; onRetry: () => void; when: string;
+  period?: Endings; loading: boolean; failed: boolean; onRetry: () => void; when: string;
   onOpen: (status: RunStatus) => void;
 }) {
   if (loading || failed || !period) {
@@ -46,6 +46,14 @@ export function RunsEnded({ period, loading, failed, onRetry, when, onOpen }: {
             </>
           )}
         </div>
+      </Card>
+    );
+  }
+  if (period.truncated) {
+    return (
+      <Card className="gap-0 py-5">
+        <Head />
+        <p className="text-muted-foreground mt-3 px-5 text-sm/5">How runs ended can't be measured for this range.</p>
       </Card>
     );
   }
@@ -92,11 +100,6 @@ export function RunsEnded({ period, loading, failed, onRetry, when, onOpen }: {
             </button>
           ))}
         </div>
-        {period.truncated && (
-          <p className="text-muted-foreground border-t py-2.5 text-xs/4">
-            These counts are short: a week {when} had more runs than one summary can read (20,000).
-          </p>
-        )}
       </div>
     </Card>
   );
