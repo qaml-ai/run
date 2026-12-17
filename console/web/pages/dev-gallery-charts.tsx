@@ -4,6 +4,7 @@ import {
   ChartKey, ChartTooltipLine, DayDividers, LimitLine, LiveLabel, ObsChart, Sparkline, TONES, UsualBand,
   barProps, gridProps, lineProps, niceTicks, rightLabel, squarePoint, xAxisProps, yAxisProps,
 } from "@/components/obs/chart";
+import { ConfigMarkerKey, ConfigMarkers } from "@/components/obs/config-markers";
 import { WorthALook } from "@/components/obs/worth-a-look";
 import { ChartTooltip } from "@/components/ui/chart";
 import { Card, CardAction, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -29,6 +30,10 @@ const days = [0.97, 0.94, 0.94, 0.91, 0.89, 0.77, 0.81].map((rate, i) => ({
   day: i === 6 ? "Today" : "Dec " + (8 + i), rate, runs: [1080, 1090, 1120, 1150, 1280, 1130, 1120][i],
   failed: [15, 13, 21, 30, 27, 41, 64][i],
 }));
+const changes = [
+  { at: +new Date(2026, 11, 11, 9, 12), day: "2026-12-11", agent: "support-agent", fromHash: "7c1a", toHash: "9e40" },
+  { at: +new Date(2026, 11, 11, 1, 40), day: "2026-12-11", agent: "catalog-writer", fromHash: "8e02", toHash: "3b71" },
+];
 const runTicks = niceTicks(Math.max(...days.map(d => d.runs + d.failed)));
 const failedTicks = niceTicks(Math.max(...days.map(d => d.failed)));
 const usualFailures = usualRange([
@@ -101,7 +106,10 @@ export function GalleryCharts() {
         </CardContent>
       </Card>
       <Card className="min-w-0 sm:col-span-2">
-        <CardHeader><CardTitle>Failed runs a day</CardTitle></CardHeader>
+        <CardHeader>
+          <CardTitle>Failed runs a day</CardTitle>
+          <CardAction><ConfigMarkerKey /></CardAction>
+        </CardHeader>
         <CardContent>
           <ObsChart config={{ failed: { color: TONES.ink } }} height={180} ariaLabel="Failed runs a day">
             <BarChart data={days}>
@@ -111,6 +119,7 @@ export function GalleryCharts() {
               <UsualBand range={highlight ? usualFailures : undefined} />
               <ChartTooltip content={<ChartTooltipLine<typeof days[number]> format={r => `${r.day} · ${formatCount(r.failed)} failed`} />} />
               <Bar {...barProps({ highlight, xKey: "date" })} dataKey="failed" fill="var(--color-failed)" />
+              <ConfigMarkers changes={changes} days={days.map(d => d.date)} onCompare={() => {}} />
             </BarChart>
           </ObsChart>
         </CardContent>

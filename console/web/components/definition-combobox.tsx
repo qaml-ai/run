@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { Combobox } from "@base-ui/react/combobox";
 import { Check, ChevronsUpDown, Search } from "lucide-react";
+import { usePreview } from "@/lib/preview";
 import { cn, PIXEL_STYLE } from "@/lib/utils";
 
 /** One row of a `DefinitionCombobox`. */
@@ -38,7 +39,7 @@ const matches = (option: DefinitionOption, query: string) => {
  * words after it. The page decides the options; the field shows the chosen one's name and its `chosenMeta`.
  */
 export function DefinitionCombobox({
-  value, onChange, options, id, placeholder = "Pick one", searchPlaceholder = "Search definitions", label = "Definitions",
+  value, onChange, options, id, placeholder = "Pick one", searchPlaceholder, label,
   empty = "Nothing matches.", loading, disabled, className, ...aria
 }: {
   value: string;
@@ -61,6 +62,10 @@ export function DefinitionCombobox({
   "aria-invalid"?: boolean;
   "aria-describedby"?: string;
 }) {
+  // The new console's preview calls definitions agents.
+  const preview = usePreview();
+  searchPlaceholder ??= preview ? "Search agents" : "Search definitions";
+  label ??= preview ? "Agents" : "Definitions";
   const [query, setQuery] = useState("");
   const groups = useMemo<OptionGroup[]>(() => {
     const out: OptionGroup[] = [];
