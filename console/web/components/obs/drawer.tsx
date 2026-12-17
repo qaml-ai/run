@@ -22,12 +22,17 @@ export function ObsDrawer({ title, status, meta, actions, children }: ObsDrawerP
   useEffect(() => () => {
     // Give the sheet a chance to restore its opener. A pasted drawer link has none, so focus lands on the page's main
     // region instead of <body>. The sheet can finish restoring a frame or two late, so check again shortly after.
+    // Restore focus only on the page that closed the drawer. Its window owns both callbacks.
+    const main = document.getElementById("main");
+    const view = main?.ownerDocument.defaultView;
+    if (!main || !view) return;
     const toMain = () => {
-      if (!document.activeElement || document.activeElement === document.body) document.getElementById("main")?.focus({ preventScroll: true });
+      const { activeElement, body } = main.ownerDocument;
+      if (main.isConnected && (!activeElement || activeElement === body)) main.focus({ preventScroll: true });
     };
-    requestAnimationFrame(() => {
+    view.requestAnimationFrame(() => {
       toMain();
-      setTimeout(toMain, 150);
+      view.setTimeout(toMain, 150);
     });
   }, []);
   return (
