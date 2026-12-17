@@ -18,7 +18,7 @@ test("POST /v2/webhooks: retries return the same endpoint, and a tenant's endpoi
     main: fileURLToPath(new URL("./fixtures/webhook-create-idempotent-worker.ts", import.meta.url)),
     compatibility_date: "2026-11-05",
     compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
-    vars: { ADMIN_SECRET: "fixture-admin", VAULT_SECRET: "fixture-vault" },
+    vars: { WEBHOOK_V3_SENDERS_READY: "true", ADMIN_SECRET: "fixture-admin", VAULT_SECRET: "fixture-vault" },
     durable_objects: { bindings: [
       { name: "TENANT_DO", class_name: "TenantDO" }, { name: "AGENT_DO", class_name: "AgentDO" },
       { name: "CHANNEL_DO", class_name: "ChannelDO" }, { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
@@ -48,11 +48,38 @@ test("POST /v2/webhooks: retries return the same endpoint, and a tenant's endpoi
       assert.equal(res.status, status, `${method} ${path}: ${JSON.stringify(res.body)}`);
       return res.body;
     };
-    const fixture = (action: string, body: unknown = {}) => request(`/__test/${tenantId}/${action}`, "POST", body);
+    const fixture = (action: string, body: unknown = {}, status = 200) => request(`/__test/${tenantId}/${action}`, "POST", body, status);
     const create = (body: unknown) => call(auth, "/v2/webhooks", "POST", body);
     const list = async () => (await request("/v2/webhooks")).webhooks as { id: string; url: string; enabled: boolean }[];
     return { request, fixture, create, list };
   };
+
+  await t.test("the same URL and filters can receive both schemas", async () => {
+    const { create, request, fixture } = await newTenant("Webhook schemas");
+    const body = { url: "https://hooks.example.com/schema", events: ["run.completed"] };
+    const old = await create(body);
+    assert.equal(old.status, 201);
+    assert.equal("schemaVersion" in old.body, false);
+    assert.equal((await create({ ...body, schemaVersion: "v2" })).body.id, old.body.id);
+    assert.equal(await fixture("legacy-targets"), 1);
+    const modern = { ...body, schemaVersion: "v3" };
+    const next = await create(modern);
+    assert.equal(next.status, 201);
+    assert.notEqual(next.body.id, old.body.id);
+    assert.equal(next.body.schemaVersion, "v3");
+    const { error } = await fixture("legacy-targets", {}, 503);
+    assert.equal(error.code, "updating");
+    assert.equal(error.legacyCode, "do_update_pending");
+    assert.equal(error.retryable, true);
+    assert.equal((await create(modern)).body.id, next.body.id);
+    assert.equal((await create({ ...body, schemaVersion: "other" })).status, 400);
+    await request(`/v2/webhooks/${next.body.id}`, "PATCH", { schemaVersion: "v2", enabled: false }, 400);
+    const patched = await request(`/v2/webhooks/${next.body.id}`, "PATCH", { enabled: false });
+    assert.equal(patched.schemaVersion, "v3");
+    assert.equal(await fixture("legacy-targets"), 1);
+    const { webhooks } = await request("/v2/webhooks");
+    assert.deepEqual(webhooks.map((w: any) => w.schemaVersion ?? "v2").sort(), ["v2", "v3"]);
+  });
 
   await t.test("a retried create returns the same endpoint without its secret; a different URL or event set is new", async () => {
     const { create, list } = await newTenant("Webhook retries");

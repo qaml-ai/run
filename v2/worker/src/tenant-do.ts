@@ -1,3 +1,4 @@
+import { apiError } from "./lib/error-codes.ts";
 import type { Base as ImprovementBase, Patch as ImprovementPatch } from "./evals/improvement-store.ts";
 import type { RunsListQuery, RunsSummaryQuery } from "./runs-observability.ts";
 import * as admission from "./tenant/admission-events.ts";
@@ -537,12 +538,23 @@ export class TenantDO extends DurableObject<Env> {
     accounts.requireProfile(t);
     return (await import("./tenant/repo-tokens.ts")).revokeRepoToken(t, repoId, tokenId, actorKeyId, ops.recordOpsAuditSync);
   }
+  // An older TenantDO would silently create a v2 subscription.
+  createVersionedWebhook(input: Parameters<typeof channels.createWebhook>[1]): Promise<WebhookCreateResult> { return this.createWebhook(input); }
   createWebhook(input: Parameters<typeof channels.createWebhook>[1]): Promise<WebhookCreateResult> { return channels.createWebhook(tenant(this), input); }
   listWebhooks(): Promise<WebhookView[]> { return channels.listWebhooks(tenant(this)); }
   updateWebhook(webhookId: string, patch: WebhookPatch): Promise<WebhookView | null> { return channels.updateWebhook(tenant(this), webhookId, patch); }
   recordWebhookDeliveries(results: WebhookDeliveryResult[]): Promise<void> { return channels.recordWebhookDeliveries(tenant(this), results); }
-  listEnabledWebhookTargets(): Promise<WebhookTargetRecord[]> { return channels.listEnabledWebhookTargets(tenant(this)); }
-  getWebhookTarget(webhookId: string): Promise<(WebhookTargetRecord & { enabled: boolean }) | null> { return channels.getWebhookTarget(tenant(this), webhookId); }
+  // Old outbox consumers must retry instead of sending v2 bodies or acknowledging a skipped v3 delivery.
+  async listEnabledWebhookTargets(supports?: "v3"): Promise<WebhookTargetRecord[]> {
+    const hooks = await channels.listEnabledWebhookTargets(tenant(this));
+    if (!supports && hooks.some(h => h.schemaVersion === "v3")) throw apiError("do_update_pending", "Webhook sender is updating");
+    return hooks;
+  }
+  async getWebhookTarget(webhookId: string, supports?: "v3"): Promise<(WebhookTargetRecord & { enabled: boolean }) | null> {
+    const hook = await channels.getWebhookTarget(tenant(this), webhookId);
+    if (!supports && hook?.schemaVersion === "v3") throw apiError("do_update_pending", "Webhook sender is updating");
+    return hook;
+  }
   deleteWebhook(webhookId: string): Promise<boolean> { return channels.deleteWebhook(tenant(this), webhookId); }
   createCmaWebhookEndpoint(input: Parameters<typeof cmaEndpoints.createCmaWebhookEndpoint>[1]) { return cmaEndpoints.createCmaWebhookEndpoint(tenant(this), input); }
   listCmaWebhookEndpoints(): Promise<cmaWebhooks.CmaWebhookEndpointView[]> { return cmaEndpoints.listCmaWebhookEndpoints(tenant(this)); }

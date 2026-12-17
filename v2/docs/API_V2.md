@@ -1489,6 +1489,11 @@ with `model_error` and is never executed. Stateless runs fail on the first empty
 - `POST /v2/agents/:idOrKey/runs/:runId/cancel`: cancels a queued (including admission-queued) or active run and returns its updated `RunRecord` (`409 run_changed` if already `completed` or `failed`)
 - `POST /v2/agents/:idOrKey/abort`: `{ keepQueued?: boolean }` (also removes cancelled queued runs from the tenant admission queue)
 - `GET /v2/agents/:idOrKey/events?after=0&runId=` (SSE when `Accept: text/event-stream`, JSON page otherwise)
+  Add `schema=v3` to the query for JSON, SSE or the WebSocket below to read the same log with the v3
+  event names and fields described under webhooks. The default is `v2`. The sequence, `runId`, cursor and
+  SSE `Last-Event-ID` rules stay the same. For example, reconnect with
+  `GET /v2/agents/:idOrKey/events?schema=v3&runId=...` and `Accept: text/event-stream`.
+  A streamed channel reply with `schema=v3` returns `X-CamelRun-Session-Key` in place of `X-CamelRun-Agent-Key`.
   Live text is a preview. Append `text_delta.data.delta` for the run. On `text_reset`, replace the run's
   preview with `data.text` before appending more deltas. For per-message previews, `data.generationTextStart`
   is the UTF-16 offset of the current generation in the replacement text. This lets a restarted agent resume from its
@@ -1745,8 +1750,26 @@ See [Evals and offline A/B tests](EVALS.md) for request and response examples, g
   `503 ops_alert_test_failed` if no receiver matches or delivery fails. See [Monitoring](MONITORING.md#alerts).
 - `POST /v2/webhooks` / `GET /v2/webhooks` / `PATCH /v2/webhooks/:id` / `DELETE /v2/webhooks/:id` /
   `POST /v2/webhooks/:id/test` (HMAC-SHA256 `X-CamelRun-Signature` via Cloudflare Queue). An endpoint's `events` lists the types it gets; none (the default, or `null`, or `[]`) is `["*"]`, every type except opt-in ones.
-  - `POST /v2/webhooks` is idempotent. If the account already has an enabled webhook with the same `url` and the
-    same `events`, nothing is added and that webhook is returned with `200` instead of `201`.
+  - Set `schemaVersion` on create to `"v2"` (default) or `"v3"`. For example,
+    `{"url":"https://example.org/hooks","events":["run.completed","session.dream_completed"],"schemaVersion":"v3"}`.
+    Create and list omit the field for v2. PATCH and MCP update reject `schemaVersion`. To change schemas, create another endpoint. Each endpoint counts toward the limit.
+    Subscribe using the names delivered to that endpoint. Only v2 treats `agent.run.completed` as an alias for `run.completed`.
+  - In v3, `agent.*` becomes `session.*`, `definition.*` becomes `agent.*` and `run.*` stays the same.
+    Top-level data fields such as `agentId`, `agentKey`, `agent_id`, `childAgentId` and `definition` become
+    `sessionId`, `sessionKey`, `session_id`, `childSessionId` and `agent`. Values (including slugs) and user JSON stay intact.
+    `voice.session.*` becomes `voice.call.*` and `voice.agent.replied` becomes `voice.session.replied`.
+    These events, `voice.utterance` and speech `usage.recorded` carry `callId` and the resolved `sessionId`
+    even when a call starts by key. Older queued messages with only a key use `sessionKey` instead.
+    Stream event names such as
+    `workflow_agent_started` become `workflow_session_started`.
+  - During a rollout, creating or resuming a v3 endpoint returns `503 updating` until all senders support v3
+    and the operator enables subscriptions. A v3 WebSocket can also return `503 updating` while its object updates.
+    Retry after the indicated delay. Existing v2 subscriptions continue to receive events.
+  - Each endpoint signs its own serialized body. `X-CamelRun-Event` matches the body type.
+    The same event keeps its ID across schemas and retries. During migration, deduplicate per subscription
+    if processing both versions. The signed `webhook.test` has the same fields in both schemas.
+  - `POST /v2/webhooks` is idempotent. If the account already has an enabled webhook with the same `url`, `schemaVersion` and
+    `events`, nothing is added and that webhook is returned with `200` instead of `201`.
     - The `url` is compared as a parsed URL, so host case, a default port, a `#fragment` and a trailing dot on the host
       do not matter. The `events` are compared as a set: order and repeats do not matter, and none and `["*"]` are the
       same.

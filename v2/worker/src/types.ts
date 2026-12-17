@@ -34,6 +34,7 @@ export type RpcStub<T extends DurableObject<Env>> = DurableObjectStub<undefined>
 export interface Env {
   SIGNUP_GUARD_DO?: DurableObjectNamespace<SignupGuardDO>;
   TEAMS_ENABLED?: string;
+  WEBHOOK_V3_SENDERS_READY?: string;
   SIGNUP_MODE?: "open" | "oauth_only" | "invite";
   TURNSTILE_SITE_KEY?: string;
   TURNSTILE_SECRET?: string;
@@ -1173,6 +1174,8 @@ export interface LlmToolSchema {
 export type QueueMessagePayload =
   | {
       kind: "webhook";
+      /** Voice calls may have been opened by key. Keep the resolved ID outside the v2 envelope. */
+      voiceSessionId?: string;
       /** Separate queue messages let ops email and webhooks retry independently. Omitted for inline delivery. */
       opsDelivery?: "email" | "webhooks";
       tenantId: string;

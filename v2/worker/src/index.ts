@@ -176,6 +176,7 @@ import { requestsDefaultModel, SELF_SERVE_STARTER_CREDIT_USD } from "./starter-c
 import { recordAccountSignedUp, recordSignupRefused, type SignupCreditOutcome } from "./funnel-analytics.ts";
 import { executeStatelessRun, parseStatelessRunImages, runStateless, withStatelessRunAdmission } from "./stateless-run.ts";
 import { handleScanLogin, handleScanLoginAdmin, SCAN_LOGIN_ADMIN_PATH } from "./scan-login.ts";
+import { eventSchema, v3Record } from "./event-schema.ts";
 import { bridgeEvents } from "./sse-bridge.ts";
 import { receiveChannelEmail } from "./channels/email-inbound.ts";
 import { registerAccountEmailRoutes } from "./account-email/routes.ts";
@@ -1752,6 +1753,7 @@ app.post("/v2/agents/:idOrKey/abort", agentRoute("run", async (c, { stub }) =>
 ));
 
 app.get("/v2/agents/:idOrKey/events", agentRoute("read", async (c, { stub }) => {
+  const schema = eventSchema(c.req.query("schema"));
   const accept = c.req.header("Accept") ?? "";
   if (accept.includes("text/event-stream")) {
     const url = new URL(c.req.url);
@@ -1760,6 +1762,7 @@ app.get("/v2/agents/:idOrKey/events", agentRoute("read", async (c, { stub }) => 
       throw new ApiError(400, "invalid_request", "The event cursor must be a non-negative integer");
     }
     return bridgeEvents(stub, {
+      schema,
       after,
       runId: url.searchParams.get("runId") || null,
       follow: url.searchParams.get("follow") === "1",
@@ -1768,12 +1771,16 @@ app.get("/v2/agents/:idOrKey/events", agentRoute("read", async (c, { stub }) => 
   const cursor = c.req.query("after");
   const after = cursor === "latest" ? "latest" : cursor ? Number(cursor) : 0;
   const runId = c.req.query("runId") || null;
-  return c.json(await stub.getEvents({ after, runId }));
+  const page = await stub.getEvents({ after, runId });
+  return c.json(schema === "v3" ? { ...page, events: page.events.map(v3Record) } : page);
 }, { allowQueryToken: true }));
 
-app.get("/v2/agents/:idOrKey/ws", agentRoute("run", (c, { stub }) =>
-  stub.fetch(new Request("https://agent.internal/ws", c.req.raw)),
-{ allowQueryToken: true }));
+app.get("/v2/agents/:idOrKey/ws", agentRoute("run", async (c, { stub }) => {
+  const v3 = eventSchema(c.req.query("schema")) === "v3";
+  const response = await stub.fetch(new Request(v3 ? "https://agent.internal/ws/v3" : "https://agent.internal/ws", c.req.raw));
+  if (v3 && response.status === 404) throw apiError("do_update_pending", "Agent is updating. Retry shortly.");
+  return response;
+}, { allowQueryToken: true }));
 
 app.get("/v2/agents/:idOrKey/history", agentRoute("read", async (c, { stub }) => {
   const afterParam = c.req.query("after");
@@ -2186,10 +2193,11 @@ app.on("POST", ["/channels/webhook/:id", "/v2/channels/:id/inbound"], async (c) 
     { wait: !isLegacyWebhook && !stream },
   );
   if (stream && typeof out.agentId === "string" && typeof out.runId === "string" && out.duplicate !== true) {
-    const upstream = await bridgeEvents(getAgentStub(c.env, out.agentId), { after: 0, runId: out.runId, follow: true }, c.req.raw.signal);
+    const schema = c.req.query("schema") === "v3" ? "v3" : "v2";
+    const upstream = await bridgeEvents(getAgentStub(c.env, out.agentId), { schema, after: 0, runId: out.runId, follow: true }, c.req.raw.signal);
     const streamed = new Response(upstream.body, upstream);
     streamed.headers.set("X-CamelRun-Run", out.runId);
-    streamed.headers.set("X-CamelRun-Agent-Key", String(out.agentKey ?? ""));
+    streamed.headers.set(schema === "v3" ? "X-CamelRun-Session-Key" : "X-CamelRun-Agent-Key", String(out.agentKey ?? ""));
     return streamed;
   }
   // Preserve Slack's challenge response; accepted deliveries use HTTP 202 on both URLs.
@@ -2327,8 +2335,9 @@ app.post("/v2/webhooks", tenantRoute(async (c, auth) => {
     url: string;
     events?: unknown;
     secret?: string;
+    schemaVersion?: unknown;
   };
-  // An identical create (same URL and events) returns the existing endpoint with 200 instead of adding one: a retry
+  // An identical create (same URL, events and schema) returns the existing endpoint with 200 instead of adding one: a retry
   // after a lost 201 must not double every delivery. A Durable Object still on older code sends no `created`.
   const { created, ...hook } = await createWebhookRecord(c.env, auth.tenantId, body);
   return c.json(hook, created === false ? 200 : 201);

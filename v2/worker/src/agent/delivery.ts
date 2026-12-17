@@ -573,6 +573,9 @@ export async function deliverDueAppWebhooks(t: Agent, now: number, stopping: () 
     },
     onFailure: ({ id, attempts, required, message_json }, attempt, error) => {
       const delivery = { id, attempt, code: extractApiError(error)?.code };
+      if (delivery.code === "do_update_pending" && JSON.parse(message_json).kind === "webhook") {
+        return { deferUntil: Date.now() + 256_000 };
+      }
       // required: 1 retries any non-2xx without a cap; 2 (server_errors) retries 5xx/429/transport without a cap
       // (its other 4xx were final in deliverWebhookMessage); 0 retries 5xx/429/transport up to the cap.
       if (required === 0 && attempt >= APP_WEBHOOK_MAX_ATTEMPTS) {

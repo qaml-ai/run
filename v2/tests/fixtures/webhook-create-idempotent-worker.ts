@@ -35,6 +35,7 @@ export default {
     try {
       switch (action) {
         case "insert-raw": await tenant.insertRawWebhooks(body.rows); break;
+        case "legacy-targets": return Response.json((await tenant.listEnabledWebhookTargets()).length);
         case "count": return Response.json(await tenant.webhookRowCount());
         // Several creates sent to the object at once, each settled on its own (RPC straight to the Durable Object).
         case "concurrent-create":
