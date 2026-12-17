@@ -9,7 +9,7 @@ const {
   getRun, listHistory, findRuns, listRunErrors,
   getAgent, listAgents, listSessions, getSession, useSessionIndex, listRuns, summarizeRuns, listIssues, sql, listSteps, isAnalyticsUnavailable,
   listAdmissionEvents, summarizeAdmission, getPerson, listPeople, getGoal, listGoals, listEvents,
-  getExperiment, getExperimentResults, listExperiments, getMe, getLimits, getBudget,
+  getExperiment, getExperimentResults, listExperiments, getMe, getLimits, getBudget, listModels,
 } = v2Api;
 
 const fetcher = vi.fn<(url: string, init: RequestInit) => Promise<Response>>();
@@ -810,4 +810,19 @@ it("reads step errors in time order with optional bounds and surfaces analytics 
   sqlReply([]);
   reply(unavailable, 503);
   expect(isAnalyticsUnavailable(await findRuns({ limit: 1 }).catch(e => e))).toBe(true);
+});
+
+it("lists models by text, keeping only the product fields", async () => {
+  reply([
+    { id: "anthropic/claude-sonnet-4-5", provider: "anthropic", aliases: ["sonnet"], available: true },
+    { id: "openai/gpt-5-mini", provider: "openai", aliases: [], available: true },
+  ] satisfies Wire.Model[]);
+  expect(await listModels({ q: " son " })).toEqual([
+    { id: "anthropic/claude-sonnet-4-5", provider: "anthropic", aliases: ["sonnet"] },
+    { id: "openai/gpt-5-mini", provider: "openai" },
+  ]);
+  expect(last("models").query).toEqual({ q: "son" });
+  reply([]);
+  await listModels();
+  expect(last("models").query).toEqual({});
 });

@@ -1,6 +1,7 @@
 import { useState, type ReactNode } from "react";
 import { Github, KeyRound, Loader2, LogOut } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { Skeleton } from "@/components/ui/skeleton";
 import { CopyButton, ErrorAlert, PageHeader } from "@/components/common";
 import { accountName } from "@/components/signed-in-as";
 import { GoogleMark } from "@/components/ui/logo";
@@ -12,6 +13,8 @@ import { ChangePassword } from "@/components/change-password";
 import { api, canonicalApiOrigin, type Me } from "@/lib/api";
 import { Link } from "@/lib/router";
 import { planLabel } from "@/lib/status";
+import { useLimits } from "@/lib/client/limits";
+import { usePreview } from "@/lib/preview";
 
 const LINK = "text-foreground decoration-foreground/30 hover:decoration-foreground underline underline-offset-4 outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background";
 
@@ -30,7 +33,24 @@ function Copyable({ value, label }: { value: string; label: string }) {
   );
 }
 
+/** The preview has no plans: the account's real concurrency limit, and the way to raise it. */
+function SessionLimitRow() {
+  const { data, error } = useLimits();
+  const limit = data?.concurrentSessions.limit;
+  return (
+    <SettingsRow label="Sessions at the same time">
+      {data ? <span className="font-medium tabular-nums">{limit == null ? "No limit" : limit.toLocaleString("en-US")}</span>
+        : error ? <span className="text-muted-foreground">Couldn't load your limit</span> : <Skeleton className="h-4 w-8" />}
+      {limit != null && <>
+        <span aria-hidden="true" className="text-muted-foreground">·</span>
+        <Link to="settings/billing?from=limit" className={LINK}>Raise your limit</Link>
+      </>}
+    </SettingsRow>
+  );
+}
+
 export function AccountPage({ me }: { me: Me }) {
+  const preview = usePreview();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
   const apiBase = `${canonicalApiOrigin()}/v2`;
@@ -60,7 +80,7 @@ export function AccountPage({ me }: { me: Me }) {
       />
       <LinkPreviousAccountResult className="mb-6" />
       <SettingsSections>
-        <SettingsSection title="Profile" description="Who you're signed in as, and your account's plan.">
+        <SettingsSection title="Profile" description={preview ? "Who you're signed in as, and how much your account can run." : "Who you're signed in as, and your account's plan."}>
           <SettingsRows>
             <SettingsRow label="Name"><span className="font-medium">{accountName(me)}</span></SettingsRow>
             {address && (
@@ -72,11 +92,11 @@ export function AccountPage({ me }: { me: Me }) {
               </SettingsRow>
             )}
             {/* The plan's limits and the credit live on Billing; this row is the way there. */}
-            <SettingsRow label="Plan">
+            {preview ? <SessionLimitRow /> : <SettingsRow label="Plan">
               <StatusBadge tone="outline">{planLabel(me.tier)}</StatusBadge>
               <span aria-hidden="true" className="text-muted-foreground">·</span>
               <Link to="settings/billing" className={LINK}>See limits and credit in Billing</Link>
-            </SettingsRow>
+            </SettingsRow>}
           </SettingsRows>
         </SettingsSection>
 

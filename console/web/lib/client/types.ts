@@ -439,3 +439,7 @@ type Arm = {
   completionRate: Rate; failureRate: Rate; goalRate: Rate;
 };
 export type ExperimentResults = { control: Arm; candidate: Arm; significance: "Completion intervals do not overlap" | "Not significant yet" };
+
+/** A model the account can call. `aliases` are other names the API accepts for it. */
+export type Model = { id: string; provider: string; aliases?: string[] };
+export type ModelsQuery = { q?: string };
