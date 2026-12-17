@@ -110,7 +110,6 @@ function Columns() {
   );
 }
 
-const TIP = "A version is one setup of model, instructions and tools this agent ran with. Sessions keep the setup they started with, so an older version can keep running after a newer one starts.";
 
 export function VersionsSkeleton() {
   return (
@@ -187,11 +186,12 @@ export function Versions({ agent, createdAt, versions, error, now, onRetry }: {
     );
   }
   return (
-    <Section title="Versions" tip={TIP} docs="observability"
+    <Section title="Versions"
       sub={newest && previous && !error ? <Answer newest={newest} previous={previous} now={now} agent={agent} /> : undefined}>
       {list.length > 0 && !error && (
         <p className="text-muted-foreground -mt-1 mb-3 text-[13px]/[18px]">
-          Each row covers that version's last 7 days of runs.{list.length > 1 && " Open one to compare it with the version before."}
+          A version is one setup of model, instructions and tools. Each row covers its last 7 days of runs.
+          {list.length > 1 && " Open one to compare it with the version before."}
         </p>
       )}
       {body}

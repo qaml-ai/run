@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { Suspense, useMemo, useState } from "react";
 import { CopyAsPrompt } from "@/components/obs/copy-as-prompt";
 import { InlineLink } from "@/components/obs/inline-link";
 import { PreviewBreadcrumb } from "@/components/obs/placeholder";
@@ -10,13 +10,16 @@ import { isAnalyticsUnavailable } from "@/lib/client/request";
 import type { Agent } from "@/lib/client/types";
 import { usePageName } from "@/lib/nav";
 import { formatDayLabel } from "@/lib/time-words";
+import { lazyNamed } from "@/lib/utils";
 import { ActivityCard } from "./activity";
-import { AgentSheet } from "./agent-sheet";
 import { ExperimentNote } from "./experiment-note";
 import { dayInSentence, Section } from "./parts";
 import { RecentSessions } from "./sessions";
 import { SetupCard } from "./setup-card";
 import { Versions, VersionsSkeleton } from "./versions";
+
+// Today's agent form is large; it loads when Edit opens it.
+const AgentSheet = lazyNamed(() => import("./agent-sheet"), "AgentSheet");
 
 function dates(agent: Agent, now: number) {
   const day = (at: number) => Number.isFinite(at) ? dayInSentence(formatDayLabel(at, now)) : undefined;
@@ -91,8 +94,10 @@ export function AgentDetailPage({ slug }: { slug: string }) {
           <ActivityCard key={retries} agent={slug} now={now} marks={marks} covered={analyticsDown} />
           <RecentSessions agent={slug} now={now} />
           {editing && (
-            <AgentSheet editing={{ mode: "edit", agent: agent.data }} onClose={() => setEditing(false)}
-              onSaved={() => void agent.reload()} />
+            <Suspense>
+              <AgentSheet editing={{ mode: "edit", agent: agent.data }} onClose={() => setEditing(false)}
+                onSaved={() => void agent.reload()} />
+            </Suspense>
           )}
         </>
       )}

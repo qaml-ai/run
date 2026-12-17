@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useOffset, usePlotArea, useXAxisDomain, useXAxisScale } from "recharts";
-import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import type { ConfigChange } from "@/lib/config-changes";
 import { formatClock, formatDayLabel } from "@/lib/time-words";
 import { cn } from "@/lib/utils";
@@ -39,13 +39,15 @@ function Marker({ x, top, bottom, y, day, changes, onCompare }: {
     <g>
       {open && <line x1={x} x2={x} y1={top} y2={bottom} stroke="var(--foreground)" strokeWidth={1} strokeDasharray="2 3" />}
       <foreignObject x={x - 8} y={y - 8} width={16} height={16} overflow="visible">
-        <Popover open={open} onOpenChange={setOpen}>
-          <PopoverTrigger openOnHover delay={80} closeDelay={120}
-            render={<button type="button" aria-label={title} />}
+        {/* A tooltip the pointer can move into (the console's shared one); Enter on the diamond compares the first change. */}
+        <Tooltip open={open} onOpenChange={setOpen}>
+          <TooltipTrigger delay={80} closeDelay={160}
+            render={<button type="button" aria-label={`${title}. Compare runs`} />}
+            onClick={() => { setOpen(false); onCompare(changes[0]); }}
             className="focus-visible:ring-ring grid size-4 cursor-pointer place-items-center outline-none focus-visible:ring-2">
             <Diamond active={open} />
-          </PopoverTrigger>
-          <PopoverContent side="bottom" sideOffset={6} className="w-[288px] p-0">
+          </TooltipTrigger>
+          <TooltipContent side="bottom" sideOffset={6} className="w-[288px] max-w-[288px] p-0 text-[13px]/5">
             <p className="border-b px-3 py-2 text-[13px]/5 font-semibold">{title}</p>
             <ul className="divide-y">
               {changes.map(change => (
@@ -56,8 +58,8 @@ function Marker({ x, top, bottom, y, day, changes, onCompare }: {
                 </li>
               ))}
             </ul>
-          </PopoverContent>
-        </Popover>
+          </TooltipContent>
+        </Tooltip>
       </foreignObject>
     </g>
   );

@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { Suspense, useMemo, useState } from "react";
 import { Bot, Plus, X } from "lucide-react";
 import { InlineLink } from "@/components/obs/inline-link";
 import { EmptyState, ErrorAlert } from "@/components/common";
@@ -12,13 +12,15 @@ import { summarizeRuns } from "@/lib/client/runs";
 import { useSessions } from "@/lib/client/sessions";
 import type { Agent, Bounds, RunsSummary } from "@/lib/client/types";
 import { agentPath } from "@/lib/config-changes";
-import { rangeWindow } from "@/lib/home-state";
 import { navigate } from "@/lib/router";
+import { lazyNamed } from "@/lib/utils";
 import { formatCount, formatDayLabel, formatPercent, formatSpend } from "@/lib/time-words";
-import { AgentSheet } from "./agent-sheet";
 import { dayInSentence, formatReply, Head } from "./parts";
 
 type Stats = { slug: string; summary?: RunsSummary; failed?: true };
+
+// Today's agent form is large; it loads when it opens.
+const AgentSheet = lazyNamed(() => import("./agent-sheet"), "AgentSheet");
 
 // One summary per agent: v2 can't group runs by definition. Agents are few, and the read settles each one on its own.
 async function readStats({ slugs, since, until }: Bounds & { slugs: string[] }, signal?: AbortSignal) {
@@ -109,7 +111,11 @@ function Figures({ stats }: { stats?: Stats }) {
 export function AgentsListPage() {
   const agents = useAgents();
   const [now] = useState(() => Date.now());
-  const week = useMemo(() => rangeWindow("7d", now), [now]);
+  // The last 7 local days, today included, as Home's "Last 7 days".
+  const week = useMemo(() => {
+    const today = new Date(now);
+    return { since: +new Date(today.getFullYear(), today.getMonth(), today.getDate() - 6), until: now };
+  }, [now]);
   const slugs = useMemo(() => agents.data?.map(agent => agent.slug).sort() ?? [], [agents.data]);
   const stats = useRead(readStats, { slugs, since: week.since, until: week.until }, undefined, slugs.length > 0);
   const [creating, setCreating] = useState(false);
@@ -189,12 +195,14 @@ export function AgentsListPage() {
         </TableFrame>
       )}
       {creating && (
-        <AgentSheet
-          editing={{ mode: "new" }}
-          agents={agents.data}
-          onClose={() => setCreating(false)}
-          onSaved={() => void agents.reload()}
-        />
+        <Suspense>
+          <AgentSheet
+            editing={{ mode: "new" }}
+            agents={agents.data}
+            onClose={() => setCreating(false)}
+            onSaved={() => void agents.reload()}
+          />
+        </Suspense>
       )}
     </>
   );
