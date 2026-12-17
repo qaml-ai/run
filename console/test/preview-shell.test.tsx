@@ -504,7 +504,7 @@ it("redirects old links into a named session and opens the run drawer", async ()
   await waitFor(() => expect(document.title).toBe("agt_1 · Sessions · camelRun"));
   expect(await screen.findByRole("dialog", { name: "Run" })).toBeTruthy();
   const before = history.length;
-  expect(screen.getByText("The run drawer is being built")).toBeTruthy();
+  expect(fetch).toHaveBeenCalledWith("/console/v2/agents/agt_1/runs/x?include=responses", expect.objectContaining({ method: "GET" }));
   expect(screen.queryByRole("button", { name: "Turn off the preview" })).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "Close" }));
   expect(history.length).toBe(before);
@@ -521,14 +521,14 @@ it("stacks drawers in browser history with titles and closes on Back and Escape"
   render(<><button onClick={() => openDrawer("run", "x")}>Open</button><DrawerHost /></>);
   const opener = screen.getByRole("button", { name: "Open" });
   await userEvent.click(opener);
-  expect(await screen.findByText("The run drawer is being built")).toBeTruthy();
+  expect(await screen.findByRole("dialog", { name: "Run" })).toBeTruthy();
   await waitFor(() => expect(document.activeElement?.getAttribute("data-slot")).toBe("sheet-body"));
   expect(screen.queryByText(/Back to/)).toBeNull();
   act(() => openDrawer("runs", "agent=a&status=failed"));
-  expect(await screen.findByText("The runs list is being built")).toBeTruthy();
+  expect(await screen.findByRole("dialog", { name: "Runs" })).toBeTruthy();
   expect(location.search).toBe("?agent=a&runs=agent%3Da%26status%3Dfailed");
   fireEvent.click(screen.getByRole("button", { name: "Run" }));
-  expect(await screen.findByText("The run drawer is being built")).toBeTruthy();
+  expect(await screen.findByRole("dialog", { name: "Run" })).toBeTruthy();
   act(() => history.back());
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   await userEvent.click(opener);
@@ -809,7 +809,7 @@ it.each(["Close", "Escape"])("returns from in-app drawers with %s without insert
   act(() => openDrawer("issue", "one"));
   expect(await screen.findByText("The issue drawer is being built")).toBeTruthy();
   act(() => openDrawer("person", "p"));
-  expect(await screen.findByText("The person drawer is being built")).toBeTruthy();
+  expect(await screen.findByRole("dialog", { name: "Person" })).toBeTruthy();
   async function close() {
     if (method === "Close") await user.click(screen.getByRole("button", { name: "Close" }));
     else await user.keyboard("{Escape}");
