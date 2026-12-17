@@ -1,7 +1,7 @@
 import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { IssueStateActions, IssueDrawer } from "@/components/obs/drawers/issue";
+import { IssueDrawer } from "@/components/obs/drawers/issue";
 import { OpenIssuesSection } from "@/components/obs/open-issues";
 import { api } from "@/lib/client/api";
 import { ApiError } from "@/lib/client/request";
@@ -10,12 +10,15 @@ import { useHomeState } from "@/lib/home-state";
 import { buildIssueList } from "@/lib/issue-model";
 import { IssuesTab } from "@/pages/home/issues";
 import { countTicks, dayLabels } from "@/pages/home/issues/failed-chart";
+import { IssueStateActions } from "@/pages/home/issues/state";
 
 vi.mock("@/lib/client/api", async importOriginal => {
   const { api, columns } = await importOriginal<typeof import("@/lib/client/api")>();
   return {
     columns, api: {
       ...api, sql: vi.fn(), listIssueGroups: vi.fn(), getIssueDetail: vi.fn(), listIssueRuns: vi.fn(), summarizeRuns: vi.fn(), getLimits: vi.fn(),
+      // Issue states load and say nothing: every issue is open.
+      listIssues: vi.fn(async () => ({ issues: [], truncated: false })),
     },
   };
 });
@@ -105,10 +108,11 @@ it("lists issues by Recommended with their statuses, and names the picked day's 
   const view = render(<Issues />);
   expect(await screen.findByRole("button", { name: "61 people hit create_refund timeouts" })).toBeTruthy();
   expect(titles()).toEqual([
-    "61 people hit create_refund timeouts", "74 people waited for a free slot", "17 people hit update_address errors",
+    "61 people hit create_refund timeouts", "17 people hit update_address errors", "74 people waited for a free slot",
     "23 people hit model provider errors", "8 people hit get_order_status not-found errors",
   ]);
   expect(screen.getAllByText("Escalating")).toHaveLength(2);
+  expect(screen.getByText("Sorted by recommended: issues that came back or are growing first, then people affected, weighted by how fast each is growing.")).toBeTruthy();
   expect(screen.getByText("Quiet")).toBeTruthy();
   expect(screen.getByRole("columnheader", { name: "Runs" })).toBeTruthy();
   expect(screen.getByText("Failed runs a day")).toBeTruthy();
@@ -204,9 +208,9 @@ it("shows the top three open issues on Overview and links to all of them", async
   render(<Overview />);
   await screen.findByRole("button", { name: "61 people hit create_refund timeouts" });
   expect(titles()).toEqual([
-    "61 people hit create_refund timeouts", "74 people waited for a free slot", "17 people hit update_address errors",
+    "61 people hit create_refund timeouts", "17 people hit update_address errors", "74 people waited for a free slot",
   ]);
-  expect(screen.getByRole("link", { name: "All 5 issues" }).getAttribute("href")).toBe("/console/issues?agent=overview");
+  expect(screen.getByRole("link", { name: "All 5 open issues" }).getAttribute("href")).toBe("/console/issues?agent=overview");
 });
 
 it("says so on Overview when only quiet issues are left, or the store is down", async () => {
@@ -214,7 +218,7 @@ it("says so on Overview when only quiet issues are left, or the store is down", 
   at("?agent=quiet");
   const view = render(<Overview />);
   expect(await screen.findByText("No open issues in the last 7 days.")).toBeTruthy();
-  expect(screen.getByRole("link", { name: "1 issue" })).toBeTruthy();
+  expect(screen.getByRole("link", { name: "Go to Issues" })).toBeTruthy();
   view.unmount();
 
   vi.mocked(api.listIssueGroups).mockRejectedValueOnce(unavailable());
@@ -253,7 +257,7 @@ it("explains an error issue from its detail", async () => {
   render(<IssueDrawer value="tool:timeout:create_refund" />);
   expect(await screen.findByRole("heading", { name: "61 people hit create_refund timeouts" })).toBeTruthy();
   expect(await screen.findByText("143 runs in the last 7 days: 141 failed, 2 finished anyway · $35.24 on failed runs")).toBeTruthy();
-  expect(screen.getByText("First seen Dec 10 · Last seen 7 min ago")).toBeTruthy();
+  expect(screen.getByText("First seen Dec 10 · last seen 7 min ago")).toBeTruthy();
   expect(screen.getByText(/286 of 605/).textContent).toBe(
     "286 of 605 create_refund calls timed out across 143 runs in the last 7 days, about 2 a run. A typical call takes 9s.",
   );
@@ -282,9 +286,11 @@ it("shows the queue's limit and what helps", async () => {
   render(<IssueDrawer value="admission:queued" />);
   expect(await screen.findByRole("heading", { name: "74 people waited for a free slot" })).toBeTruthy();
   expect(await screen.findByText("More sessions were busy than your limit of 10, so new runs waited for a free slot.")).toBeTruthy();
+  expect(screen.getByText("Waiting for a free slot can’t be resolved or ignored. It clears once runs stop waiting.")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: /Mark as resolved|More actions/ })).toBeNull();
   expect(await screen.findByText(/412 runs waited in the last 7 days · average wait 41 sec · longest 54 sec/)).toBeTruthy();
   expect(screen.getByText("Raising your limit lets these runs start right away.")).toBeTruthy();
-  expect(screen.getByRole("link", { name: "Raise your limit" }).getAttribute("href")).toBe("/console/settings/billing");
+  expect(screen.getByRole("link", { name: "Raise your limit" }).getAttribute("href")).toBe("/console/settings/billing?from=limit");
   expect(screen.queryByText("Examples")).toBeNull();
   expect(screen.queryByText("What failed")).toBeNull();
 });
@@ -349,7 +355,7 @@ it("marks only escalating and new issues, and mutes ongoing and quiet ones", asy
   expect(screen.getAllByText("Escalating")[0].className).not.toContain("text-muted-foreground");
 });
 
-it("renders nothing for issue state until the API stores it", () => {
+it("renders no state actions for an issue the API keeps no state for", () => {
   const list = buildIssueList(groups, { rangeDays: [], bucketDays: [], now });
   const { container } = render(<IssueStateActions issue={list.issues[0]} />);
   expect(container.innerHTML).toBe("");
@@ -423,7 +429,7 @@ it("keeps one Worth a look row per issue, the bigger outlier", async () => {
   const row = await screen.findByText(/27, 41 and 64 failed/);
   expect(row.textContent).toBe("27, 41 and 64 failed (usually none), mostly create_refund timeouts.");
   expect(screen.queryByText(/^20 failed/)).toBeNull();
-  expect(screen.getAllByText("Open issue")).toHaveLength(1);
+  expect(screen.getAllByText("See issue")).toHaveLength(1);
 });
 
 it("reads a long stretch above usual as its length and its worst day", async () => {

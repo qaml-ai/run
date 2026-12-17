@@ -54,7 +54,10 @@ it("leaves the tab count undefined until the range read settles", async () => {
   await waitFor(() => expect(result.current.data).toBe(0));
   expect(api.listIssueGroups).toHaveBeenCalledTimes(1);
   expect(vi.mocked(api.listIssueGroups).mock.calls[0][0].agent).toBe("support");
-  expect(api.listIssues).not.toHaveBeenCalled();
+  // Issue states are the team's: one read for the whole range, never per agent.
+  expect(api.listIssues).toHaveBeenCalledTimes(1);
+  expect(vi.mocked(api.listIssues).mock.calls[0][0]).toMatchObject({ limit: 200, offset: 0 });
+  expect(vi.mocked(api.listIssues).mock.calls[0][0]).not.toHaveProperty("agent");
 });
 
 it("uses the shared session list unless a page was requested", async () => {

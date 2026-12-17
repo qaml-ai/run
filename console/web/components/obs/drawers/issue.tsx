@@ -4,12 +4,13 @@ import { Bar, BarChart, Cell, LabelList, XAxis, YAxis } from "recharts";
 import { Button } from "@/components/ui/button";
 import { ChartTooltip } from "@/components/ui/chart";
 import { Skeleton } from "@/components/ui/skeleton";
-import { useIssueDetail, useIssueList } from "@/lib/client/issues";
+import { useActorNames, useIssue, useIssueDetail, useIssueList } from "@/lib/client/issues";
 import { useLimits } from "@/lib/client/limits";
-import type { IssueDetail, IssueExample } from "@/lib/client/types";
+import type { Issue, IssueDetail, IssueExample, IssueState } from "@/lib/client/types";
 import { openDrawer } from "@/lib/drawers";
 import { useHomeState, type HomeState } from "@/lib/home-state";
-import { issueRef, type IssueList, type IssueView } from "@/lib/issue-model";
+import { issueRef, shownStatus, type IssueList, type IssueView } from "@/lib/issue-model";
+import { IssueStateActions } from "@/pages/home/issues/state";
 import { Link } from "@/lib/router";
 import {
   formatAgo, formatClock, formatCount, formatDayLabel, formatDayRange, formatElapsed, formatSpend,
@@ -25,9 +26,10 @@ import { StatusDot } from "../status-dot";
 
 const SUPPORT = "support@camelai.com";
 const plural = (n: number, one: string, many = one + "s") => `${formatCount(n)} ${n === 1 ? one : many}`;
-const firstSeen = (ms: number) => {
+/** "Dec 11", or "today" inside a sentence. */
+const dayWords = (ms: number) => {
   const label = formatDayLabel(ms);
-  return `First seen ${label === "Today" ? "today" : label}`;
+  return label === "Today" ? "today" : label;
 };
 
 /** "9s", "0.4s", "22s", "1.2 min". */
@@ -36,11 +38,6 @@ function formatDuration(ms: number) {
   if (ms < 100) return "<0.1s";
   const seconds = ms / 1000;
   return `${seconds >= 10 ? Math.round(seconds) : seconds.toFixed(1).replace(/\.0$/, "")}s`;
-}
-
-/** Mark as resolved arrives when the API stores issue state. */
-export function IssueStateActions(_props: { issue: IssueView }) {
-  return null;
 }
 
 /** The drawer reads a picked day only when the issue happened that day; otherwise it shows the whole range. */
@@ -71,9 +68,10 @@ function promptWhen({ range, window }: HomeState, day?: string) {
 function promptFor(issue: IssueView, state: HomeState, day?: string) {
   const when = promptWhen(state, day);
   const only = state.agent ? `, only the ${state.agent} agent` : "";
+  const back = issue.status === "Regressed" ? " It was marked resolved and then happened again." : "";
   return issue.source === "queue"
     ? `Use the camelRun MCP server to look at why runs waited for a free slot in my camelRun account ${when}${only}. Tell me when it happens, which agents it affects, and whether raising my limit would help.`
-    : `Use the camelRun MCP server to look into the issue "${issue.titleText}" (${issue.key}) in my camelRun account ${when}${only}. Read a few of its runs, tell me why it happens, and suggest a fix.`;
+    : `Use the camelRun MCP server to look into the issue "${issue.titleText}" (${issue.change?.id ?? issue.key}) in my camelRun account ${when}${only}.${back} Read a few of its runs, tell me why it happens, and suggest a fix.`;
 }
 
 function Section({ title, children }: { title: string; children: ReactNode }) {
@@ -207,7 +205,7 @@ function WhatHelps() {
     <Section title="What helps">
       <p className="text-sm/5">Raising your limit lets these runs start right away.</p>
       <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-2 text-[13px]/5">
-        <Button variant="outline" size="sm" render={<Link to="settings/billing" />}>Raise your limit</Button>
+        <Button variant="outline" size="sm" render={<Link to="settings/billing?from=limit" />}>Raise your limit</Button>
         <a href={`mailto:${SUPPORT}`} className={cn(inlineLinkStyle, "focus-visible:ring-ring focus-visible:ring-offset-background outline-none focus-visible:ring-2 focus-visible:ring-offset-2")}>
           Need more? Contact us
         </a>
@@ -294,7 +292,7 @@ function StatusLine({ issue, detail }: { issue: IssueView; detail?: IssueDetail 
   const agents = detail?.agents.filter(row => row.agent) ?? [];
   return (
     <>
-      <IssueStatusDot status={issue.status} align={false} />
+      <IssueStatusDot status={shownStatus(issue)} align={false} />
       {issue.silent && <>{sep}<span className="text-[13px]/5 font-medium">Silent failure</span></>}
       {sep}<span className="text-muted-foreground text-[13px]/5">{issue.kind}</span>
       {agents.slice(0, 3).map(({ agent }) => (
@@ -302,6 +300,57 @@ function StatusLine({ issue, detail }: { issue: IssueView; detail?: IssueDetail 
       ))}
       {agents.length > 3 && <span className="text-muted-foreground text-[13px]/5">+{agents.length - 3} more</span>}
     </>
+  );
+}
+
+type Change = NonNullable<Issue["history"]>[number];
+
+/** The API's record, plus this tab's own change when the API hasn't answered for it yet. */
+function withLatest(history: Change[] | undefined, latest: IssueView["change"]) {
+  if (!history || !latest || latest.version <= (history[history.length - 1]?.version ?? 0)) return history;
+  return [...history, { state: latest.state, actor: latest.actor, at: latest.at, version: latest.version }];
+}
+
+/** What a manual move back to Open is called: after Ignore it's "Stopped ignoring", otherwise "Reopened". */
+const reopenWord = (before?: IssueState) => (before === "ignored" ? "Stopped ignoring" : "Reopened");
+
+function ChangeStatus({ state, first, before }: { state: IssueState; first: boolean; before?: IssueState }) {
+  if (state === "regressed") return <StatusDot tone="error">Regressed</StatusDot>;
+  if (state === "open" && first) return <StatusDot tone="ink">New</StatusDot>;
+  const word = state === "open" ? reopenWord(before) : state === "resolved" ? "Resolved" : "Ignored";
+  return <span className="text-muted-foreground inline-flex items-center gap-2 text-[13px]/5"><span aria-hidden="true" className="size-2 shrink-0" />{word}</span>;
+}
+
+/** The middle column already says what happened: the words say who, or what only a sentence can. */
+function changeWords({ state, actor }: Change, first: boolean, nameOf: (actor: string) => string | undefined) {
+  if (state === "regressed") return "Happened again after it was resolved, so it reopened.";
+  if (state === "open" && first) return "First seen.";
+  const who = nameOf(actor);
+  return who ? `By ${who}` : "";
+}
+
+/** One record of what happened to the issue, newest first: when it was first seen, resolved, ignored, reopened or came back. */
+function History({ history, firstSeen, loading, nameOf }: {
+  history?: Change[]; firstSeen: number; loading: boolean; nameOf: (actor: string) => string | undefined;
+}) {
+  if (loading) return <Section title="History"><Lines count={2} /></Section>;
+  if (!history?.length) return null;
+  return (
+    <Section title="History">
+      <ol className="border-t">
+        {history.map((change, i) => ({ change, i })).reverse().map(({ change, i }) => {
+          // The record starts when the API first saw the issue; the errors can go back further.
+          const at = i === 0 && change.state === "open" ? Math.min(change.at, firstSeen) : change.at;
+          return (
+            <li key={change.version} className="grid min-h-11 grid-cols-[124px_124px_minmax(0,1fr)] items-center gap-x-4 border-b py-2.5 text-[13px]/5">
+              <span className="text-muted-foreground tabular-nums">{formatDayLabel(at)}, {formatClock(at)}</span>
+              <ChangeStatus state={change.state} first={i === 0} before={history[i - 1]?.state} />
+              <span>{changeWords(change, i === 0, nameOf)}</span>
+            </li>
+          );
+        })}
+      </ol>
+    </Section>
   );
 }
 
@@ -318,9 +367,46 @@ function ended({ silent, runs, failedRuns, finishedRuns }: IssueView) {
   return failedRuns && finishedRuns ? `: ${formatCount(failedRuns)} failed, ${formatCount(finishedRuns)} finished anyway` : "";
 }
 
+/** The drawer's title: the Issues list's words, with the tool name in Geist Mono a step smaller so it sits on the line. */
+function TitleParts({ issue }: { issue: IssueView }) {
+  return issue.title.map((part, i) => part.code
+    ? <code key={i} className="font-mono text-[0.9em]">{part.text}</code>
+    : <span key={i}>{part.text}</span>);
+}
+
+/**
+ * When it was first and last seen, or, once someone has acted on it, what happened: "Regressed Dec 11 · resolved Nov 3 ·
+ * last seen 7 min ago". History holds the full record.
+ */
+function seenWords(issue: IssueView, history: Change[] | undefined, nameOf: (actor: string) => string | undefined): (string | false | undefined)[] {
+  const first = `first seen ${dayWords(issue.firstSeen)}`;
+  const last = `last seen ${formatAgo(issue.lastSeen)}`;
+  const change = issue.change;
+  const by = (actor: string) => {
+    const who = nameOf(actor);
+    return who ? ` by ${who}` : "";
+  };
+  if (change && issue.status === "Regressed") {
+    const resolved = history?.findLast(entry => entry.state === "resolved");
+    return [`Regressed ${dayWords(change.at)}`, resolved && `resolved ${dayWords(resolved.at)}${by(resolved.actor)}`, last];
+  }
+  // As the Resolved and Ignored tabs say it: "4 days ago by Ken Ito".
+  if (change && issue.bucket === "resolved") return [`Resolved ${formatAgo(change.at)}${by(change.actor)}`, first, last];
+  if (change && issue.bucket === "ignored") return [`Ignored ${formatAgo(change.at)}${by(change.actor)}`, first, last];
+  // Moved back to Open by hand: say who, so it doesn't read as untouched.
+  if (change && change.state === "open" && change.actor !== "system") {
+    const before = history && history.length > 1 ? history[history.length - 2].state : undefined;
+    return [`${reopenWord(before)} ${formatAgo(change.at)}${by(change.actor)}`, first, last];
+  }
+  return [`First seen ${dayWords(issue.firstSeen)}`, last];
+}
+
 function Found({ state, list, issue }: { state: HomeState; list: IssueList; issue: IssueView }) {
   const scope = useScope(state, list, issue)!;
   const detail = useIssueDetail({ since: scope.since, until: scope.until, issue: issueRef(issue), agent: state.agent });
+  const record = useIssue(issue.change?.id);
+  const nameOf = useActorNames();
+  const history = withLatest(record.data?.history, issue.change);
   const data = detail.data;
   const loading = detail.loading;
   const queue = issue.source === "queue";
@@ -333,11 +419,14 @@ function Found({ state, list, issue }: { state: HomeState; list: IssueList; issu
     `${plural(scope.runs, "run")} ${scope.words}${scope.day ? "" : ended(issue)}`,
     (data?.failedRunSpend ?? 0) > 0 && `${formatSpend(data!.failedRunSpend!)} on failed runs`,
   ];
-  const seen = [firstSeen(issue.firstSeen), `Last seen ${formatAgo(issue.lastSeen)}`];
+  const seen = seenWords(issue, history, nameOf);
   const runs = { issue: issue.key, since: scope.since, until: scope.until, agent: state.agent };
+  const id = issue.change?.id;
   return (
     <ObsDrawer
-      title={issue.titleText}
+      label={id && <><span>Issue</span><code className="truncate font-mono text-xs">{id}</code></>}
+      title={<TitleParts issue={issue} />}
+      titleText={issue.titleText}
       status={<StatusLine issue={issue} detail={data} />}
       meta={
         <>
@@ -345,7 +434,10 @@ function Found({ state, list, issue }: { state: HomeState; list: IssueList; issu
             {queue ? <QueueLimit /> : <Parts parts={issue.detail} />}
           </p>
           <p className="mt-1">{facts.filter(Boolean).join(" · ")}</p>
-          <p>{seen.join(" · ")}</p>
+          {/* A regression's line needs the record for when it was resolved: hold it rather than let it grow. */}
+          {issue.status === "Regressed" && record.loading
+            ? <Skeleton className="my-0.5 h-4 w-72" />
+            : <p>{seen.filter(Boolean).join(" · ")}</p>}
           {scope.day && (
             <Button size="sm" variant="outline" className="bg-card dark:bg-card hover:border-strong mt-3 font-normal" onClick={() => state.clear("day")}>
               Showing {formatDayLabel(scope.day)}
@@ -368,6 +460,7 @@ function Found({ state, list, issue }: { state: HomeState; list: IssueList; issu
       {queue && <WhatHelps />}
       {!queue && <Examples issue={issue} detail={data} loading={loading} />}
       <WhereItShowsUp detail={data} loading={loading} />
+      {id && <History history={history} firstSeen={issue.firstSeen} loading={record.loading} nameOf={nameOf} />}
     </ObsDrawer>
   );
 }
@@ -376,7 +469,9 @@ export function IssueDrawer({ value }: { value: string }) {
   const state = useHomeState();
   const list = useIssueList({ days: state.window.days, agent: state.agent });
   const data = list.data;
-  const issue = data && (data.issues.find(issue => issue.key === value) ?? data.oneOffs.find(issue => issue.key === value));
+  // Opened by its key from the console, or by the API's issue ID ("iss_…" from the top bar, the MCP server or a teammate).
+  const match = (issue: IssueView) => issue.key === value || issue.change?.id === value;
+  const issue = data && (data.issues.find(match) ?? data.oneOffs.find(match));
   if (data && issue) return <Found state={state} list={data} issue={issue} />;
   if (list.loading) {
     return (
