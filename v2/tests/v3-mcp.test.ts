@@ -57,6 +57,7 @@ test("hosted MCP separates the v3 agent and session catalog from v2", async (t) 
         switch (types[0]) {
           case "boolean": assert.equal(kind, "boolean", label); break;
           case "array": assert.ok(kind === "list" || kind === "json", label); break;
+          case "object": assert.equal(kind, "json", label); break;
           case "number": case "integer": assert.ok(kind === "number" || kind === "integer", label); break;
           case "string": assert.ok(kind === "text" || kind === "json", label); break;
         }

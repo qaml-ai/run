@@ -8,6 +8,7 @@ import { main } from "../src/cli.ts";
 const run = { id: "run_1", sessionId: "agt_1", status: "completed", text: "Hello" };
 const delta = { seq: 1, runId: run.id, type: "text_delta", data: { delta: "Hel" } };
 const end = { seq: 3, runId: run.id, type: "run_completed", data: { text: run.text } };
+const afterEnd = { events: [], nextAfter: end.seq, nextCursor: null };
 
 async function cli(args: string[], replies: object[]) {
   const requests: { method?: string; url: URL; body: unknown }[] = [];
@@ -42,6 +43,7 @@ describe("camelrun v3 streaming", () => {
       { events: [delta], nextAfter: 1, nextCursor: "1" },
       { events: [delta, { ...delta, seq: 2, runId: "run_other" }, end], nextAfter: 3, nextCursor: null },
       { ...run, sessionToken: "omitted" },
+      afterEnd,
     ]);
     assert.equal(result.code, 0, result.err);
     assert.deepEqual(result.requests.map(r => [r.method, r.url.pathname]), [
@@ -49,11 +51,13 @@ describe("camelrun v3 streaming", () => {
       ["GET", "/v3/sessions/ticket/events"],
       ["GET", "/v3/sessions/ticket/events"],
       ["GET", "/v3/sessions/ticket/runs/run_1"],
+      ["GET", "/v3/sessions/ticket/events"],
     ]);
     assert.deepEqual(result.requests[0].body, { prompt: "Hi", wait: false });
     assert.deepEqual(result.requests.slice(1, 3).map(r => Object.fromEntries(r.url.searchParams)), [
       { after: "0", runId: run.id }, { after: "1", runId: run.id },
     ]);
+    assert.deepEqual(Object.fromEntries(result.requests[4].url.searchParams), { after: "3", runId: run.id });
     assert.deepEqual(result.out.map(line => JSON.parse(line)), [delta, end, { type: "run", run }]);
   });
 
@@ -67,6 +71,25 @@ describe("camelrun v3 streaming", () => {
     assert.equal(result.requests[0].url.searchParams.get("after"), "latest");
     assert.equal(result.requests[2].url.searchParams.get("after"), "2");
     assert.deepEqual(result.out.map(line => JSON.parse(line)), [end]);
+  });
+
+  it("drains all pages after settlement even when the first page includes a historical input pause", async () => {
+    const paused = { seq: 1, runId: run.id, type: "input_required", data: { inputId: "old" } };
+    const resumed = { seq: 2, runId: run.id, type: "run_resumed" };
+    const finalDelta = { ...delta, seq: 3 };
+    const completed = { ...end, seq: 4 };
+    const result = await cli(["sessions", "get-run", "ticket", run.id, "--follow", "--json"], [
+      { ...run, status: "running" },
+      { events: [paused, resumed], nextAfter: 2, nextCursor: null },
+      run,
+      { events: [resumed, finalDelta], nextAfter: 3, nextCursor: "3" },
+      { events: [completed], nextAfter: 4, nextCursor: null },
+    ]);
+    assert.equal(result.code, 0, result.err);
+    assert.deepEqual(result.requests.slice(3).map(r => Object.fromEntries(r.url.searchParams)), [
+      { after: "2", runId: run.id }, { after: "3", runId: run.id },
+    ]);
+    assert.deepEqual(result.out.map(line => JSON.parse(line)), [paused, resumed, finalDelta, completed, { type: "run", run }]);
   });
 
   it("previews text and uses a settled reply once without terminal escapes", async () => {
@@ -85,7 +108,7 @@ describe("camelrun v3 streaming", () => {
   it("keeps the flat run's default receipts when a live run settles", async () => {
     const settled = { ...run, responses: [{ index: 0 }] };
     const result = await cli(["runs", "get", run.id, "--follow", "--json"], [
-      { ...run, status: "running" }, { events: [end], nextAfter: 3, nextCursor: null }, settled,
+      { ...run, status: "running" }, { events: [end], nextAfter: 3, nextCursor: null }, settled, afterEnd,
     ]);
     assert.equal(result.code, 0, result.err);
     assert.equal(result.requests[2].url.searchParams.get("include"), "responses");
@@ -98,11 +121,11 @@ describe("camelrun v3 streaming", () => {
     const args = ["runs", "get", run.id, "--follow"];
     const started = { ...run, status: "running" };
     const page = { events: [{ ...end, type: "run_failed" }], nextAfter: 3, nextCursor: null };
-    const human = await cli(args, [started, page, settled]);
+    const human = await cli(args, [started, page, settled, afterEnd]);
     assert.equal(human.code, 0, human.err);
     assert.match(human.err, /run_1 handed off via transfer .*call_1.*17 Dec 2026/);
     assert.equal(human.err.includes("\x1b"), false);
-    const json = await cli([...args, "--json"], [started, page, settled]);
+    const json = await cli([...args, "--json"], [started, page, settled, afterEnd]);
     assert.equal(json.code, 0, json.err);
     assert.equal(json.err, "");
     assert.deepEqual(JSON.parse(json.out.at(-1)!), { type: "run", run: settled });
@@ -114,7 +137,7 @@ describe("camelrun v3 streaming", () => {
   it("switches from an idempotency key to the actual run ID when following a session run", async () => {
     const result = await cli(["sessions", "get-run", "ticket", "retry-1", "--follow", "--json",
       "--query", "by=idempotency-key", "--query", "include=responses"], [
-      { ...run, status: "running" }, { events: [end], nextAfter: 3, nextCursor: null }, run,
+      { ...run, status: "running" }, { events: [end], nextAfter: 3, nextCursor: null }, run, afterEnd,
     ]);
     assert.equal(result.code, 0, result.err);
     assert.equal(result.requests[0].url.pathname, "/v3/sessions/ticket/runs/retry-1");
@@ -133,6 +156,30 @@ describe("camelrun v3 streaming", () => {
     ]);
     assert.equal(failed.code, 1);
     assert.match(failed.err, /Tool failed/);
+  });
+
+  it("shows pending input IDs and prompts on exit 2, keeping prior answers out of the terminal", async () => {
+    const inputs = [
+      { id: "old", status: "answered", prompt: "Previous question" },
+      { id: "inp_one", status: "pending", prompt: { question: "Choose\x1b one", options: ["A", "B"] } },
+      { id: "inp_two", status: "pending", prompt: { message: "Approve transfer?" } },
+      { id: "inp_three", status: "pending", prompt: { tool: "report", args: { month: "May" } } },
+    ];
+    const blocked = { ...run, status: "input_required", text: "", inputs };
+    const args = ["sessions", "run", "ticket", "--stream", "--prompt", "Hi"];
+    const replies = [{ ...run, status: "running" },
+      { events: [{ ...end, type: "input_required" }], nextAfter: 3, nextCursor: null }, blocked, afterEnd];
+    const human = await cli(args, [...replies]);
+    assert.equal(human.code, 2);
+    assert.match(human.err, /inputId inp_one.*Choose one.*"A".*"B"/);
+    assert.match(human.err, /inputId inp_two.*Approve transfer/);
+    assert.match(human.err, /inputId inp_three.*report.*May/);
+    assert.doesNotMatch(human.err, /old|Previous question/);
+    assert.equal(human.err.includes("\x1b"), false);
+    const json = await cli([...args, "--json"], [...replies]);
+    assert.equal(json.code, 2);
+    assert.equal(json.err, "");
+    assert.deepEqual(JSON.parse(json.out.at(-1)!), { type: "run", run: blocked });
   });
 
   it("keeps following the whole session across a run boundary and reports transport errors", async () => {

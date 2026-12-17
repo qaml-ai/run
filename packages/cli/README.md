@@ -78,6 +78,10 @@ with `--handed-off` or `--no-handed-off`. Omit the filter for both. A successful
 handoff includes a receipt with the tool, call ID and time. Session status
 reflects the latest indexed run.
 
+**Usage.** `camelrun v3 usage get --by session` shows each session's cost, response
+count, input and output tokens, VM and active time in milliseconds, and model
+breakdown. Use `--session <key>` for daily usage from one session.
+
 **Pages.** Reads show `scope`, `coverage` and `nextCursor`. Where supported, use
 `--limit` for page size and `--cursor` to resume with the same filters. For
 backward history, pass the cursor to `--before`. Use `--all` to follow every
@@ -89,8 +93,9 @@ no continuation. Check `coverage` before treating a result as complete.
 until interrupted. Add `--run-id` to stop when that run settles. `--stream` on
 a new run and `--follow` on run detail show the reply as it arrives. With
 `--json` or in a pipe, each line is one event. Run streams append a final
-`{"type":"run","run":…}` record. A followed run exits 2 for input required
-and 1 for failure or cancellation. One-shot commands exit 0 on HTTP success.
+`{"type":"run","run":…}` record after draining the remaining events. A followed
+run that needs input exits 2 and shows pending input IDs and prompts in human
+mode. Failure or cancellation exits 1. One-shot commands exit 0 on HTTP success.
 Check `status` for the run outcome. Request and usage errors exit 1.
 
 **Authentication.** Both versions use `--api-key` and `--url` first, then

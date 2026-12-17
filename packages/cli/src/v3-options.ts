@@ -20,6 +20,15 @@ function cursorField(op: V3Operation, query: Record<string, string> = {}) {
   return ["cursor", "responseOffset", "offset"].find(key => key in spec);
 }
 
+export function pageCursor(op: V3Operation, field: string, text: string, source: "--cursor" | "nextCursor") {
+  // Issues accepts a cursor on the wire, but uses it as a numeric offset.
+  if (field === "cursor" && op !== "list_issues") return text;
+  if (!/^\d+$/.test(text) || !Number.isSafeInteger(Number(text)) || (field === "before" && Number(text) === 0)) {
+    throw new Error(`Invalid ${source}: expected ${field === "before" ? "a positive" : "a non-negative"} integer for ${field}`);
+  }
+  return text;
+}
+
 function optionsFor(op: V3Operation) {
   const options: Fields = {};
   for (const [key, kind] of Object.entries(fields[op] ?? {})) options[flagName(key)] = kind;
@@ -77,7 +86,9 @@ type Flags = ReturnType<typeof parseV3>["flags"];
 function parseValue(name: string, kind: Fields[string], text: string): unknown {
   if (text === "null" && ["key-scope", "language", "repo-id"].includes(name)) return null;
   if (kind === "text") return text;
-  if (kind === "list" && !text.startsWith("[") && text !== "null") return text.split(",").map(v => v.trim());
+  if (kind === "list" && !text.trimStart().startsWith("[") && text.trim() !== "null") {
+    return text.split(",").map(v => v.trim()).filter(Boolean);
+  }
   if (kind === "json" || kind === "list" || kind === "answer") {
     try { return JSON.parse(text); } catch {
       if (kind === "answer") return text;
@@ -86,9 +97,10 @@ function parseValue(name: string, kind: Fields[string], text: string): unknown {
   }
   if (kind === "sequence" && text === "latest") return text;
   const value = Number(text);
+  const positive = name === "limit" || name === "before";
   if (!text.trim() || !Number.isFinite(value) || value < 0 ||
-      (kind !== "number" && !Number.isSafeInteger(value)) || (name === "limit" && value === 0)) {
-    throw new Error(`Invalid --${name}: expected ${name === "limit" ? "a positive integer" : kind === "number" ? "a non-negative number" : "a non-negative integer"}`);
+      (kind !== "number" && !Number.isSafeInteger(value)) || (positive && value === 0)) {
+    throw new Error(`Invalid --${name}: expected ${positive ? "a positive integer" : kind === "number" ? "a non-negative number" : "a non-negative integer"}`);
   }
   return value;
 }
@@ -149,9 +161,9 @@ export function requestOptions(op: V3Operation, flags: Flags, words: string[]) {
     body.wait = false;
   }
   const cursor = cursorField(op, query);
-  if (cursor && flags.cursor !== undefined && cursor !== "cursor") {
-    if (query[cursor] !== undefined) throw new Error(`Choose either --cursor or --${flagName(cursor)}`);
-    query[cursor] = String(flags.cursor);
+  if (cursor && flags.cursor !== undefined) {
+    if (cursor !== "cursor" && query[cursor] !== undefined) throw new Error(`Choose either --cursor or --${flagName(cursor)}`);
+    query[cursor] = pageCursor(op, cursor, String(flags.cursor), "--cursor");
   }
   if (op === "get_history" && query.before !== undefined && query.after !== undefined) throw new Error("Choose either --before or --after");
   // The final poll is session-scoped, where receipts are opt-in. Keep the flat run's default.

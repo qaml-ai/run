@@ -12,7 +12,7 @@ interface EventPage {
   coverage: unknown;
 }
 
-type StreamRun = Pick<Run, "id" | "status" | "error" | "text"> & {
+type StreamRun = Pick<Run, "id" | "status" | "error" | "text" | "inputs"> & {
   handedOff?: boolean;
   handoff?: { tool: string; callId: string; at: number };
 };
@@ -71,10 +71,10 @@ export async function streamV3(client: CamelRunV3, session: string, options: {
       }
       after = page.nextAfter;
       if (page.nextCursor != null) continue;
+      // Only finish after a page read *after* settlement. An input_required event
+      // can belong to an earlier pause of a run that has since resumed and finished.
       if (run && TERMINAL.has(run.status)) break;
       if (runId && (sawEnd || page.events.length === 0)) {
-        // A terminal event can predate the run update, or fall outside the replay window.
-        // If settlement raced this poll, drain the events written since it before exiting.
         // We now have a run ID even when the original lookup used by=idempotency-key.
         const { sessionToken: _, ...current } = await client.request<StreamRun & { sessionToken?: string }>("get_session_run", {
           params: { session, runId },
@@ -82,10 +82,7 @@ export async function streamV3(client: CamelRunV3, session: string, options: {
         });
         if (current.id !== runId || !current.status) throw new Error("Invalid run returned by camelRun");
         run = current;
-        if (TERMINAL.has(run.status)) {
-          if (sawEnd) break;
-          continue;
-        }
+        if (TERMINAL.has(run.status)) continue;
       }
       await sleep(page.events.length ? 250 : 1000);
     }
@@ -99,6 +96,14 @@ export async function streamV3(client: CamelRunV3, session: string, options: {
   }
   if (!json && run.status !== "completed") {
     io.err(plain(`Run ${run.id}: ${run.status}${run.error ? `: ${errorText(run)}` : ""}`));
+    if (run.status === "input_required") {
+      for (const { id, prompt, status } of run.inputs ?? []) {
+        if (status && status !== "pending") continue;
+        const text = typeof prompt === "string" ? prompt : prompt?.question ?? prompt?.message;
+        const choices = text && typeof prompt === "object" && prompt?.options ? " " + JSON.stringify(prompt.options) : "";
+        io.err(plain(`inputId ${id}  ${text ?? JSON.stringify(prompt ?? {})}${choices}`));
+      }
+    }
   }
   return exitCode(run);
 }

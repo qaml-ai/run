@@ -1,6 +1,6 @@
 # Hosted v3 MCP and the CLI
 
-All 65 hosted tools at `3a776a0df` have a distinct CLI command. Before this change,
+All 65 hosted tools at `58788cd4d` have a distinct CLI command. Before this change,
 20 used raw queries for filters or pagination,
 21 used JSON bodies for inputs, and 24 needed only path arguments or confirmation.
 The CLI now offers command-specific help, named flags, readable terminal output
@@ -21,7 +21,7 @@ accepts `--json`. Raw `--query`, `--config` and `--data` still work.
 | `get_me` | `camelrun v3 me get` | Direct | Team and busy sessions |
 | `get_limits` | `camelrun v3 limits get` | Direct | Rate and concurrency limits |
 | `get_billing` | `camelrun v3 billing get` | Query | `--no-detail`, `--limit`, `--cursor`, `--all` |
-| `get_usage` | `camelrun v3 usage get` | Query | `--days`, `--by session`, `--session` |
+| `get_usage` | `camelrun v3 usage get` | Query | `--by session` shows costs, responses, tokens, timings and models. Use `--session` for one session. |
 | `list_experiments` | `camelrun v3 experiments list` | Direct | Experiment table |
 | `get_experiment` | `camelrun v3 experiments get <id>` | Direct | State and candidate details |
 | `get_experiment_results` | `camelrun v3 experiments results <id>` | Direct | Arm comparison |
@@ -110,7 +110,8 @@ checks live `tools/list` in workerd against that registry and checks the input
 schemas against the [CLI field table](../../packages/cli/src/v3-fields.ts).
 Path parameters are positional. Webhook confirmation uses `--yes`. The [CLI guard](../../packages/cli/test/v3-parity.test.ts)
 compares the SDK routes and CLI commands with that manifest and checks each help page
-and audit row. It verifies that the parser accepts the flags shown in help.
+and audit row. It parses sample values for each declared flag and checks the
+resulting query, typed request body or idempotency header.
 New tools and inputs need CLI support in the same change.
 
 The SQL and webhook schema work in #2057 and #2058 feeds the v3 contract from

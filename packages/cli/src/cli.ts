@@ -793,7 +793,8 @@ export function contentText(content: unknown): string {
 }
 
 export function table(rows: Record<string, string>[], columns: string[]) {
-  const widths = columns.map(column => Math.max(column.length, ...rows.map(row => (row[column] ?? "").length)));
-  const line = (cells: string[]) => cells.map((cell, i) => cell.padEnd(widths[i]!)).join("  ").trimEnd();
-  return [line(columns), ...rows.map(row => line(columns.map(column => row[column] ?? "")))].join("\n");
+  const lines = [columns, ...rows.map(row => columns.map(column => row[column] ?? ""))]
+    .map(cells => cells.map(cell => cell.replace(/\r\n|[\r\n\u2028\u2029]/g, " ")));
+  const widths = columns.map((_, i) => Math.max(...lines.map(line => line[i].length)));
+  return lines.map(line => line.map((cell, i) => cell.padEnd(widths[i])).join("  ").trimEnd()).join("\n");
 }

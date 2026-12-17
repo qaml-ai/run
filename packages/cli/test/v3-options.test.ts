@@ -17,6 +17,7 @@ describe("v3 command options", () => {
     for (const op of ["create_agent", "replace_agent", "update_agent", "create_session"] as const) {
       const options = (...args: string[]) => requestOptions(op, parseV3(args).flags, []).body!;
       assert.deepEqual(options("--handoff-tools", "transfer,escalate").handoffTools, ["transfer", "escalate"]);
+      assert.deepEqual(options("--handoff-tools", ", transfer, ,escalate,").handoffTools, ["transfer", "escalate"]);
       assert.deepEqual(options("--handoff-tools", "[]").handoffTools, []);
       assert.ok(!("handoffTools" in options()));
     }
@@ -57,6 +58,9 @@ describe("v3 command options", () => {
     assert.deepEqual(query("get_session_run", "--cursor", "10"), { responseOffset: "10", include: "responses" });
     assert.deepEqual(query("get_run_artifacts", "--cursor", "4", "--mount-path", "src"), { offset: "4", mountPath: "src" });
     assert.deepEqual(query("list_events", "--cursor", "0", "--run-id", "r"), { after: "0", runId: "r" });
+    assert.deepEqual(query("get_history", "--cursor", "5"), { after: "5" });
+    assert.deepEqual(query("list_people", "--cursor", "a+/= &"), { cursor: "a+/= &" });
+    assert.throws(() => query("get_history", "--before", "0"), /--before.*positive/);
     assert.throws(() => query("get_history", "--before", "latest", "--after", "1"), /--before/);
     assert.throws(() => query("list_calls", "--cursor", "4", "--response-offset", "2"), /--cursor/);
   });
@@ -65,6 +69,16 @@ describe("v3 command options", () => {
 describe("v3 CLI and HTTP", () => {
   const dir = mkdtempSync(join(tmpdir(), "camelrun-v3-"));
   const config = join(dir, "login.json");
+  const totals = { cost: 0.25, responses: 3, input: 112, output: 47, vmMs: 80, activeMs: 690 };
+  const model = { model: "test/chat", kind: "turn", ...totals };
+  const usage = {
+    days: [{ day: "2026-12-16", ...model, platformCost: totals.cost }],
+    sessions: [{ sessionId: "agt_1", sessionKey: "ticket", deleted: false, ...totals, models: [model] }],
+    otherSessions: null, unattributed: { cost: 0, responses: 0, input: 0, output: 0, vmMs: 0, activeMs: 0 },
+    attributedSince: "2026-12-16", scope: { resource: "/v3/usage", filters: { by: "session" } },
+    coverage: { source: "tenant", sampled: false, truncated: false }, nextCursor: null,
+  };
+  const sqlRows = [{ "row\nlabel": "one\r\ntwo\nthree", count: 2 }, { "row\nlabel": "short", count: 1 }];
   const requests: { path: string; query: Record<string, string>; method?: string; body: unknown; retry?: string }[] = [];
   let url: string;
   const server = createServer(async (req, res) => {
@@ -81,6 +95,14 @@ describe("v3 CLI and HTTP", () => {
     }
     if (path === "/v3/limits") {
       res.writeHead(403).end(JSON.stringify({ error: { message: "Team required", code: "forbidden" } }));
+      return;
+    }
+    if (path === "/v3/usage" && query.by === "session") {
+      res.end(JSON.stringify(usage));
+      return;
+    }
+    if (path === "/v3/analytics/sql") {
+      res.end(JSON.stringify({ rows: sqlRows }));
       return;
     }
     if (path === "/v3/sessions") {
@@ -108,7 +130,7 @@ describe("v3 CLI and HTTP", () => {
     }
     if (path.endsWith("/history") || path.endsWith("/calls") || path.endsWith("/artifacts")) {
       const more = query.before === "latest" || query.responseOffset === "0" || query.offset === "1";
-      res.end(JSON.stringify({ nextCursor: more ? "9" : null, nextAfter: 100 }));
+      res.end(JSON.stringify({ nextCursor: query.before === "12" ? "invalid" : more ? "9" : null, nextAfter: 100 }));
       return;
     }
     res.end(JSON.stringify({ scope: {}, coverage: { sampled: false }, nextCursor: null }));
@@ -156,6 +178,31 @@ describe("v3 CLI and HTTP", () => {
     assert.equal(JSON.parse((await cli(["people", "list", "--json"])).out).nextCursor, "loop");
   });
 
+  it("shows usage totals and the model breakdown on the session row", async () => {
+    const args = ["usage", "get", "--by", "session"];
+    const result = await cli(args);
+    assert.equal(result.code, 0, result.err);
+    assert.deepEqual(requests.at(-1)!.query, { by: "session" });
+    const lines = result.out.split("\n");
+    const row = lines.findIndex(line => line.startsWith("ticket "));
+    assert.ok(row > 0, result.out);
+    assert.deepEqual(lines[row - 1].split(/\s+/), ["sessionKey", "sessionId", "deleted", ...Object.keys(totals), "models"]);
+    assert.deepEqual(lines[row].split(/\s+/), ["ticket", "agt_1", "false", ...Object.values(totals).map(String), JSON.stringify([model])]);
+    assert.match(result.out, /coverage.*tenant/);
+    assert.deepEqual(JSON.parse((await cli([...args, "--json"])).out), usage);
+  });
+
+  it("flattens line breaks before sizing human table columns and preserves JSON", async () => {
+    const args = ["analytics", "sql", "SELECT * FROM runs"];
+    const result = await cli(args);
+    assert.equal(result.code, 0, result.err);
+    const lines = result.out.split("\n");
+    assert.deepEqual(lines.map(line => line.replace(/ +/g, " ")), ["row label count", "one two three 2", "short 1"]);
+    assert.equal(lines[0].indexOf("count"), lines[1].indexOf("2"));
+    assert.equal(lines[0].indexOf("count"), lines[2].indexOf("1"));
+    assert.deepEqual(JSON.parse((await cli([...args, "--json"])).out).rows, sqlRows);
+  });
+
   it("sends handoff settings and filters over HTTP and shows receipts in tables and JSON", async () => {
     const update = await cli(["agents", "update", "desk", "--handoff-tools", "transfer"]);
     assert.equal(update.code, 0, update.err);
@@ -191,6 +238,26 @@ describe("v3 CLI and HTTP", () => {
     assert.match(cycle.err, /repeated nextCursor/);
     assert.equal(JSON.parse(cycle.out).length, 2);
     assert.equal(requests.length - start, 2);
+  });
+
+  it("validates sequence and offset cursors before sending the request", async () => {
+    const start = requests.length;
+    for (const args of [
+      ["sessions", "history", "ticket", "--cursor", "bad"],
+      ["sessions", "events", "ticket", "--cursor", "1.5"],
+      ["runs", "calls", "r", "--cursor=-1"],
+      ["runs", "artifacts", "r", "--cursor", "9007199254740992"],
+      ["issues", "list", "--cursor", ""],
+    ]) {
+      const result = await cli(args);
+      assert.equal(result.code, 1, args.join(" "));
+      assert.match(result.err, /--cursor.*integer/);
+    }
+    assert.equal(requests.length, start);
+    const backwards = await cli(["sessions", "history", "ticket", "--before", "12", "--all"]);
+    assert.equal(backwards.code, 1);
+    assert.match(backwards.err, /nextCursor.*integer.*before/);
+    assert.equal(requests.length, start + 1);
   });
 
   it("sends typed bodies, selects the right idempotency location and suppresses the session token", async () => {

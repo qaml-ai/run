@@ -1,6 +1,6 @@
 import { CamelRunError, CamelRunV3, v3Routes, type V3Operation } from "@camelai/run/v3";
 import { contentText, table, type Io } from "./cli.ts";
-import { optionHelp, parseV3, positional, requestOptions } from "./v3-options.ts";
+import { optionHelp, pageCursor, parseV3, positional, requestOptions } from "./v3-options.ts";
 import { eventLine, plain, streamV3 } from "./v3-stream.ts";
 import { resolve } from "./config.ts";
 
@@ -148,7 +148,15 @@ const columns: Record<string, string[]> = {
 
 type Result = Record<string, unknown>;
 
-function human(result: Result) {
+function tableColumns(op: V3Operation, key: string, rows: Result[]) {
+  if (key === "rows") return [...new Set(rows.flatMap(row => Object.keys(row)))];
+  if (op === "get_usage" && key === "sessions") {
+    return ["sessionKey", "sessionId", "deleted", "cost", "responses", "input", "output", "vmMs", "activeMs", "models"];
+  }
+  return columns[key];
+}
+
+function human(op: V3Operation, result: Result) {
   const lines: string[] = [];
   const cell = (value: unknown) => typeof value === "string" ? value : JSON.stringify(value);
   for (const [key, value] of Object.entries(result)) {
@@ -159,7 +167,7 @@ function human(result: Result) {
       lines.push(...value.map(eventLine));
     } else if (Array.isArray(value) && value.length && value.every(row => row && typeof row === "object")) {
       const rows = key === "agents" ? value.map(row => ({ ...row, handoffTools: row.config?.handoffTools })) : value;
-      const names = key === "rows" ? [...new Set(value.flatMap(row => Object.keys(row)))] : columns[key];
+      const names = tableColumns(op, key, rows);
       const visible = names?.filter(name => rows.some(row => row[name] !== undefined));
       if (visible?.length) {
         lines.push(table(rows.map(row => Object.fromEntries(visible.map(name => [name, cell(row[name] ?? "")]))), visible));
@@ -211,10 +219,10 @@ export async function v3Command(argv: string[], io: Io): Promise<number> {
         return await streamV3(client, session, { json, query, run: result }, io);
       }
       const prefix = flags.all && json ? (arrayOpen ? "," : "[") : "";
-      io.out(prefix + (json ? JSON.stringify(result, null, 2) : human(result)));
+      io.out(prefix + (json ? JSON.stringify(result, null, 2) : human(op, result)));
       if (flags.all && json) arrayOpen = true;
       if (!flags.all || !cursor || result.nextCursor == null) break;
-      const next = String(result.nextCursor);
+      const next = pageCursor(op, cursor, String(result.nextCursor), "nextCursor");
       if (!next || seen.has(next)) throw new Error("Invalid or repeated nextCursor returned by camelRun");
       seen.add(next);
       query[cursor] = next;
