@@ -25,7 +25,7 @@ export function NewPeople({ people, when, onOpen }: { people: People; when: stri
                 className="w-fit cursor-default text-[13px]/[18px] underline decoration-placeholder decoration-dotted underline-offset-[3px]">
                 {step.label}
               </TooltipTrigger>
-              <TooltipContent>{step.tip}</TooltipContent>
+              <TooltipContent side="top" align="start">{step.tip}</TooltipContent>
             </Tooltip>
             <div className="bg-border h-3.5" aria-hidden="true">
               <div className="h-full" style={{ width: `${share * 100}%`, background: step.color }} />

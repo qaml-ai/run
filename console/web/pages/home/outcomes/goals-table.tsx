@@ -34,22 +34,26 @@ export function GoalsTable({ rows, loading, failed, onRetry, vs, agent, when, on
   const shown = rows.filter(r => !quiet.includes(r));
   if (!shown.length) {
     return (
-      <TableFrame className="flex min-h-14 items-center px-4 py-3 text-sm/5">
-        {agent} reached none of your goals {when}.
+      <TableFrame className="flex min-h-14 items-center justify-between gap-4 px-4 py-3 text-sm/5">
+        <span>No goals reached by {agent} {when}. Goals come from your evals.</span>
+        <span className="shrink-0 text-[13px]/5"><InlineLink to="evals">Open Evals</InlineLink></span>
       </TableFrame>
     );
   }
+  // When every goal counts the same runs, the description names the number once instead of a repeated column.
+  const runsDiffer = new Set(shown.map(r => r.current.eligibleRuns)).size > 1;
+  const late = shown.filter(r => r.goal.matcher.kind === "customer_event");
   return (
     <TableFrame>
       <Table className="table-fixed">
         <colgroup>
-          <col className="w-[20%]" /><col /><col className="w-[13%]" /><col className="w-[10%]" /><col className="w-[9%]" /><col className="w-[17%]" />
+          <col className="w-[22%]" /><col />{runsDiffer && <col className="w-[10%]" />}<col className="w-[10%]" /><col className="w-[9%]" /><col className="w-[18%]" />
         </colgroup>
         <TableHeader>
           <TableRow>
             <TableHead>Goal</TableHead>
             <TableHead>How it's counted</TableHead>
-            <TableHead numeric>Runs it applies to</TableHead>
+            {runsDiffer && <TableHead numeric>Runs</TableHead>}
             <TableHead numeric>Reached</TableHead>
             <TableHead numeric>Rate</TableHead>
             <TableHead numeric>{vs}</TableHead>
@@ -71,7 +75,7 @@ export function GoalsTable({ rows, loading, failed, onRetry, vs, agent, when, on
                 <TableCell className="text-muted-foreground truncate">
                   <GoalWords words={goalHow(goal)} />
                 </TableCell>
-                <TableCell numeric>{formatCount(current.eligibleRuns)}</TableCell>
+                {runsDiffer && <TableCell numeric>{formatCount(current.eligibleRuns)}</TableCell>}
                 <TableCell numeric>{formatCount(current.reachedRuns)}</TableCell>
                 <TableCell numeric>{formatRate(current.rate)}</TableCell>
                 <TableCell numeric className="text-muted-foreground">
@@ -83,6 +87,11 @@ export function GoalsTable({ rows, loading, failed, onRetry, vs, agent, when, on
           })}
         </TableBody>
       </Table>
+      {late.length > 0 && (
+        <p className="text-muted-foreground border-t px-3 py-3 text-[13px]/5">
+          {listing(late.map(r => r.goal.name || r.goal.slug))} can still be reached after a run ends, so {late.length === 1 ? "its" : "their"} latest numbers can rise.
+        </p>
+      )}
       {quiet.length > 0 && (
         <p className="text-muted-foreground border-t px-3 py-3 text-[13px]/5">
           {agent} reached none of these {when}: {listing(quiet.map(r => r.goal.name || r.goal.slug))}.

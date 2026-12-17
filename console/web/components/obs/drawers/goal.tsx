@@ -34,7 +34,7 @@ function goalPrompt(goal: Goal, team: string | undefined, when: string, agent: s
     + "Find the runs where people tried for it and didn't get there, tell me why, and what would win back the most of them.";
 }
 
-/** A goal: how often it was reached, where it got stuck when its tool failed, and the runs that reached it. */
+/** A goal: how often it was reached, and where it got stuck when its own tool failed. */
 export function GoalDrawer({ value }: { value: string }) {
   const state = useHomeState();
   const { window, agent } = state;
@@ -67,6 +67,7 @@ export function GoalDrawer({ value }: { value: string }) {
   }
   const g = goal.data;
   const d = detail.data;
+  const change = d && rateChangeWords(d.current.rate, d.previous.rate, thenWords(state));
   const sample = (title: string, data: RunSample, filters: Omit<RunFilters, "since" | "until">, note?: ReactNode) => (
     <Part title={title} note={note}>
       <RunList runs={data.runs} now={now} total={data.count} onAll={() => openRuns(filters)} />
@@ -82,44 +83,56 @@ export function GoalDrawer({ value }: { value: string }) {
       meta={d ? (
         <>
           <span className="text-foreground block text-[15px]/[22px]">
-            Reached in {formatCount(d.current.reachedRuns)} of the {formatCount(d.current.eligibleRuns)} runs it applies to {when}.
+            {d.current.reachedRuns
+              ? `Reached in ${formatCount(d.current.reachedRuns)} ${d.current.reachedRuns === 1 ? "run" : "runs"} ${when}.`
+              : `Not reached ${when}.`}
           </span>
-          <span className="mt-1 block">
-            {formatRate(d.current.rate)} of those runs{rateChangeWords(d.current.rate, d.previous.rate, thenWords(state)) && <> · {rateChangeWords(d.current.rate, d.previous.rate, thenWords(state))}</>}
-          </span>
+          {d.current.eligibleRuns > 0 && (
+            <span className="mt-1 block">
+              {formatRate(d.current.rate)} of {g.session ? "the" : "all"} {formatCount(d.current.eligibleRuns)} runs it counts
+              {change && <> · {change}</>}
+            </span>
+          )}
           {g.description && <span className="mt-1 block">{g.description}</span>}
         </>
-      ) : detail.error ? undefined : <Bone className="mt-1 h-5 w-3/4" />}
+      ) : detail.error ? undefined : <><Bone className="mt-1 h-5 w-3/4" /><Bone className="mt-1.5 h-4 w-1/2" /></>}
       actions={<>
         <CopyAsPrompt variant="default" prompt={goalPrompt(g, me.data?.name, when + dates, agent)} />
         {!!d?.current.reachedRuns && (
           <Button variant="outline" onClick={() => openRuns({ goal: g.slug, goalHit: true })}>
-            <List /> See the {formatCount(d.current.reachedRuns)} runs
+            <List /> See the {formatCount(d.current.reachedRuns)} {d.current.reachedRuns === 1 ? "run" : "runs"}
           </Button>
         )}
       </>}
     >
       {detail.error && !d ? <LoadError what="this goal's runs" onRetry={detail.reload} /> : !d ? (
         <div className="flex flex-col gap-3"><Bone className="h-5 w-1/3" /><Bone className="h-40 w-full" /></div>
+      ) : tool ? (
+        d.stuck && d.stuck.count > 0 ? sample(`When ${tool} failed`, d.stuck, { goal: g.slug, goalHit: false, tool }, (
+          <>
+            <code className="text-foreground font-mono text-xs">{tool}</code> failed in {formatCount(d.stuck.count)}{" "}
+            {d.stuck.count === 1 ? "run" : "runs"} that didn't reach it
+            {d.stuck.people ? `, for ${formatCount(d.stuck.people)} ${d.stuck.people === 1 ? "person" : "people"}` : ""}.
+            {issues.data?.map(issue => (
+              <span key={issue.key} className="mt-1 block">
+                Tracked in Issues: <InlineLink onClick={() => openDrawer("issue", issue.key)}>{issue.summary}</InlineLink>
+                {issue.people > 0 && ` · ${formatCount(issue.people)} ${issue.people === 1 ? "person" : "people"}`}
+              </span>
+            ))}
+          </>
+        )) : (
+          <p className="text-muted-foreground text-[13px]/5">
+            <code className="text-foreground font-mono text-xs">{tool}</code> didn't fail in any run that missed this goal {when}.
+          </p>
+        )
+      ) : d.misses ? (
+        d.misses.count > 0
+          ? sample("Runs that didn't reach it", d.misses, { goal: g.slug, goalHit: false })
+          : <p className="text-muted-foreground text-[13px]/5">Every run it counts reached it {when}.</p>
       ) : (
-        <>
-          {tool && d.stuck && d.stuck.count > 0 && sample(`When ${tool} failed`, d.stuck, { goal: g.slug, goalHit: false, tool }, (
-            <>
-              In {formatCount(d.stuck.count)} {d.stuck.count === 1 ? "run" : "runs"}, <code className="font-mono text-xs">{tool}</code> failed
-              and the goal wasn't reached{d.stuck.people ? `, for ${formatCount(d.stuck.people)} ${d.stuck.people === 1 ? "person" : "people"}` : ""}.
-              {issues.data?.map(issue => (
-                <span key={issue.key} className="mt-1 block">
-                  Part of <InlineLink onClick={() => openDrawer("issue", issue.key)}>{issue.summary}</InlineLink>
-                  {issue.people > 0 && ` · ${formatCount(issue.people)} ${issue.people === 1 ? "person" : "people"}`}
-                </span>
-              ))}
-            </>
-          ))}
-          {d.misses && d.misses.count > 0 && sample("Runs that didn't reach it", d.misses, { goal: g.slug, goalHit: false })}
-          {d.reached.count > 0
-            ? sample("Recent runs that reached it", d.reached, { goal: g.slug, goalHit: true })
-            : <Part title="Runs that reached it"><p className="text-muted-foreground text-sm/5">No run reached it {when}.</p></Part>}
-        </>
+        <p className="text-muted-foreground text-[13px]/5">
+          camelRun records when this goal is reached, not when a run tries for it and misses, so misses can't be listed here.
+        </p>
       )}
     </ObsDrawer>
   );

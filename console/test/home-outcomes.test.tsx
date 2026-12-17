@@ -133,9 +133,9 @@ it("shows each goal's eligible runs, reached runs and rate, and opens the clicke
     within(row).getAllByRole("cell").map((cell, i) => [headers[i], cell.textContent]),
   );
   const paid = table.getByRole("row", { name: /Order paid/ });
-  expect(values(paid)).toMatchObject({ Goal: "Order paid", "Runs it applies to": "12", Reached: "4", Rate: "33.3%" });
+  expect(values(paid)).toMatchObject({ Goal: "Order paid", Runs: "12", Reached: "4", Rate: "33.3%" });
   expect(values(table.getByRole("row", { name: /Signed up/ }))).toMatchObject({
-    Goal: "Signed up", "Runs it applies to": "20", Reached: "9", Rate: "45.0%",
+    Goal: "Signed up", Runs: "20", Reached: "9", Rate: "45.0%",
   });
   await user.click(paid);
   expect(new URLSearchParams(location.search).get("goal")).toBe("purchase");
@@ -149,7 +149,7 @@ it("links to Evals when there are no enabled goals", async () => {
 
 it("hides the chart when the selected agent reached no goals in either period", async () => {
   start("outcomes?preview=on&agent=support-agent");
-  await screen.findByText("support-agent reached none of your goals in the last 7 days.");
+  await screen.findByText("No goals reached by support-agent in the last 7 days. Goals come from your evals.");
   expect(screen.queryByRole("heading", { name: "Goals reached" })).toBeNull();
 });
 
@@ -166,10 +166,11 @@ it("keeps the goals table available while retrying a failed runs summary", async
 it("shows the goal's reach, failed tool attempts and related issue in the drawer", async () => {
   start("outcomes?preview=on&goal=purchase");
   const drawer = within(await screen.findByRole("dialog", { name: "Order paid" }));
-  await drawer.findByText("Reached in 4 of the 12 runs it applies to in the last 7 days.");
+  await drawer.findByText("Reached in 4 runs in the last 7 days.");
+  expect(drawer.getByText(/of (all|the) 12 runs it counts/)).toBeTruthy();
   expect(drawer.getByRole("heading", { name: "When checkout failed" })).toBeTruthy();
-  expect(drawer.getByText(/^In 3 runs,/).textContent).toContain("checkout failed and the goal wasn't reached, for 2 people.");
-  const part = await drawer.findByText(/^Part of/);
+  expect(drawer.getByText(/failed in 3 runs that didn't reach it/).textContent).toContain("checkout failed in 3 runs that didn't reach it, for 2 people.");
+  const part = await drawer.findByText(/^Tracked in Issues:/);
   expect(within(part).getByRole("button", { name: "Payment timed out" })).toBeTruthy();
 });
 
@@ -184,7 +185,7 @@ it("keeps the failed tool section without an issue line when analytics is unavai
     error: { code: "analytics_backend_unavailable", message: "Unavailable" },
   }, { status: 503 })));
   expect(drawer.getByRole("heading", { name: "When checkout failed" })).toBeTruthy();
-  expect(drawer.queryByText(/Part of/)).toBeNull();
+  expect(drawer.queryByText(/Tracked in Issues/)).toBeNull();
 });
 
 it("explains a missing goal in the drawer", async () => {

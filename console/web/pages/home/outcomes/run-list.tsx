@@ -46,7 +46,7 @@ export function RunList({ runs, now, total, onAll }: { runs: Run[]; now: number;
                       </span>
                     : <span className="text-muted-foreground font-normal">No person</span>}
                 </TableName>
-                <TableMeta>{[run.agent, run.sessionKey].filter(Boolean).join(" · ")}</TableMeta>
+                <TableMeta>{[run.agent, run.sessionKey !== run.personId && run.sessionKey].filter(Boolean).join(" · ")}</TableMeta>
               </TableCell>
               <TableCell><Status status={run.status} /></TableCell>
               <TableCell numeric>{started(run.startedAt, now)}</TableCell>

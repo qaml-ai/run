@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 import { CartesianGrid, Line, LineChart, Tooltip, XAxis, YAxis } from "recharts";
 import {
-  ChartKey, ChartTooltipLine, ObsChart, TONES, UsualBand, lineProps, niceTicks, xAxisProps, yAxisProps, type Tone,
+  ChartKey, ChartTooltipLine, ObsChart, TONES, UsualBand, lineProps, xAxisProps, yAxisProps, type Tone,
 } from "@/components/obs/chart";
 import { Card } from "@/components/ui/card";
 import { formatCount, formatDayLabel, formatDayRange } from "@/lib/time-words";
@@ -25,6 +25,21 @@ function percentTick(ticks: number[]) {
   return (value: number) => (value * 100).toFixed(whole ? 0 : 1) + "%";
 }
 
+/** A window fitted to the rates with as much room again around them, at least two points, and round gridlines. Like the
+ *  mock's 75–100%, it shows a move without stretching a few tenths into a cliff. */
+export function rateTicks(values: (number | null)[]) {
+  const known = values.filter((v): v is number => v !== null && Number.isFinite(v));
+  if (!known.length) return [0, 0.05, 0.1];
+  const lo = Math.min(...known);
+  const hi = Math.max(...known);
+  const pad = Math.max(0.01, (hi - lo) / 2);
+  const step = [0.005, 0.01, 0.02, 0.025, 0.05, 0.1, 0.2, 0.25].find(s =>
+    Math.ceil((hi + pad) / s - 1e-9) - Math.max(0, Math.floor((lo - pad) / s + 1e-9)) <= 3) ?? 0.25;
+  const first = Math.max(0, Math.floor((lo - pad) / step + 1e-9));
+  const last = Math.min(Math.ceil((hi + pad) / step - 1e-9), Math.round(1 / step));
+  return Array.from({ length: last - first + 1 }, (_, i) => Number(((first + i) * step).toFixed(4)));
+}
+
 function Chart({ daily, now, highlight, onPick }: {
   daily: Daily; now: number; highlight?: string[]; onPick: (day: string) => void;
 }) {
@@ -35,10 +50,11 @@ function Chart({ daily, now, highlight, onPick }: {
     // The lighter line joins the first day of the range, as one line that changes tone.
     previous: firstIn > 0 && i <= firstIn ? d.rate : null,
   }));
-  const peak = Math.max(0.01, ...rows.map(r => r.rate ?? 0), daily.usual?.high ?? 0);
-  const ticks = niceTicks(peak * 1.1, 3);
+  const ticks = rateTicks([...rows.map(r => r.rate), daily.usual?.low ?? null, daily.usual?.high ?? null]);
   const many = rows.length > 14;
   const tickDays = rows.filter((_, i) => !many || i === rows.length - 1 || i % 5 === 0 && i < rows.length - 3).map(r => r.day);
+  const square = (tone: string) => ({ cx, cy }: { cx?: number; cy?: number }) =>
+    cx == null || cy == null ? <g /> : <rect x={cx - 4} y={cy - 4} width={8} height={8} fill={tone} />;
   const faded = (day: string) => !!highlight?.length && !highlight.includes(day);
   const dot = (tone: string, series: "current" | "previous") => ({ cx, cy, payload }: { cx?: number; cy?: number; payload?: Row }) => {
     if (cx == null || cy == null || !payload || payload[series] == null) return <g />;
@@ -55,14 +71,15 @@ function Chart({ daily, now, highlight, onPick }: {
           if (row?.inRange) onPick(row.day);
         }}>
         <CartesianGrid vertical={false} strokeDasharray="4 3" />
-        <XAxis {...xAxisProps()} dataKey="day" ticks={tickDays} interval={0} padding={{ left: 14, right: 14 }}
+        <XAxis {...xAxisProps()} dataKey="day" ticks={tickDays} interval={many ? 0 : "preserveStartEnd"} minTickGap={6}
+          padding={{ left: 14, right: 14 }}
           tickFormatter={day => formatDayLabel(day, now)} />
-        <YAxis {...yAxisProps({ side: "left" })} domain={[0, ticks.at(-1)!]} ticks={ticks} tickFormatter={percentTick(ticks)} />
+        <YAxis {...yAxisProps({ side: "left" })} domain={[ticks[0], ticks.at(-1)!]} ticks={ticks} tickFormatter={percentTick(ticks)} />
         <UsualBand range={daily.usual} />
         <Tooltip content={<ChartTooltipLine<Row> format={tooltipText} />} />
-        <Line {...lineProps} dataKey="previous" stroke={TONES.muted} dot={dot(TONES.muted, "previous")} activeDot={false} />
+        <Line {...lineProps} dataKey="previous" stroke={TONES.muted} dot={dot(TONES.muted, "previous")} activeDot={square(TONES.muted)} />
         <Line {...lineProps} dataKey="current" strokeOpacity={highlight?.length ? 0.35 : 1}
-          dot={dot(TONES.ink, "current")} activeDot={false} />
+          dot={dot(TONES.ink, "current")} activeDot={square(TONES.ink)} />
       </LineChart>
     </ObsChart>
   );
@@ -106,8 +123,8 @@ export function GoalsReached({ daily, dailyState, totals, totalsState, then, now
     const { current: c, previous: p } = totals;
     figures = (
       <dl className="w-full divide-y">
-        <Fig label="Runs that reached a goal" value={formatRate(c.rate)} note={rateChangeWords(c.rate, p.rate, then)} />
         <Fig label="Goals reached" value={formatCount(c.goalHits)} note={countChangeWords(c.goalHits, p.goalHits, then)} />
+        <Fig label="Share of runs" value={formatRate(c.rate)} note={rateChangeWords(c.rate, p.rate, then)} />
       </dl>
     );
   }
@@ -115,8 +132,11 @@ export function GoalsReached({ daily, dailyState, totals, totalsState, then, now
   return (
     <Card className="grid gap-0 py-0 lg:grid-cols-[minmax(0,1fr)_275px] xl:grid-cols-[minmax(0,1fr)_320px]">
       <div className="min-w-0 px-5 pt-4 pb-3">
-        <div className="mb-2 flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
-          <h2 className="text-[15px]/[22px] font-semibold">Goals reached</h2>
+        <div className="mb-2 flex flex-wrap items-start justify-between gap-x-4 gap-y-1">
+          <div>
+            <h2 className="text-[15px]/[22px] font-semibold">Goals reached</h2>
+            <p className="text-muted-foreground text-[13px]/5">Share of runs that reached a goal, by day</p>
+          </div>
           {keys.length > 0 && <ChartKey items={keys} />}
         </div>
         {chart}

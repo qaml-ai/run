@@ -40,7 +40,7 @@ export function RunsEnded({ period, loading, failed, onRetry, when, onOpen }: {
           {failed ? <div className="mt-4"><LoadError what="how runs ended" onRetry={onRetry} /></div> : (
             <>
               <Bone className="mt-4 h-3.5 w-full" />
-              <div className="mt-3 grid grid-cols-4 border-t pt-3">
+              <div className="mt-3 grid grid-cols-3 border-t pt-3">
                 {endings.map(({ key }) => <Bone key={key} className="mr-3.5 h-[54px]" />)}
               </div>
             </>
@@ -70,11 +70,11 @@ export function RunsEnded({ period, loading, failed, onRetry, when, onOpen }: {
             <Tooltip key={e.key}>
               <TooltipTrigger render={<span />} delay={0} className="block h-full min-w-[3px] cursor-default"
                 style={{ flexGrow: period[e.key], background: e.color }} />
-              <TooltipContent>{e.label} · {formatCount(period[e.key])} · {share(period[e.key], runs)}</TooltipContent>
+              <TooltipContent side="bottom">{e.label} · {formatCount(period[e.key])} · {share(period[e.key], runs)}</TooltipContent>
             </Tooltip>
           ))}
         </div>
-        <div className="mt-3 grid grid-cols-4 border-t">
+        <div className="mt-3 grid grid-cols-3 border-t">
           {endings.map((e, i) => (
             <button key={e.key} type="button" onClick={() => onOpen(e.status)}
               className={cn(

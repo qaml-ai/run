@@ -5,7 +5,7 @@ import { Card } from "@/components/ui/card";
 import type { RunFilters } from "@/lib/client/types";
 import { openDrawer } from "@/lib/drawers";
 import type { HomeState } from "@/lib/home-state";
-import { formatDayLabel } from "@/lib/time-words";
+import { formatCount, formatDayLabel } from "@/lib/time-words";
 import type { UsualRange } from "@/lib/usual-range";
 import { useHomePromptAsk } from "./home";
 import { chartQuery } from "./outcomes/chart-days";
@@ -74,6 +74,11 @@ export function OutcomesTab({ state }: { state: HomeState }) {
   useHomePromptAsk(goals.data && !goals.data.length && !agent ? NO_GOALS_ASK : ASK);
 
   const when = periodWords(state);
+  // Until the API records tries, a rate's denominator is every run the goal applies to. Say so, so a low rate isn't
+  // read as failure.
+  const counted = [...new Set(active.map(r => r.current.eligibleRuns))];
+  const goalsNote = `Each rate counts every run a goal applies to${counted.length === 1 ? ` (${formatCount(counted[0])})` : ""}, `
+    + "even runs that never tried for it, so rates stay low. Watch how they move.";
   const then = thenWords(state);
   const openRuns = (filters: Omit<RunFilters, "since" | "until">) =>
     openDrawer("runs", runsValue({ since: window.since, until: window.until, agent, ...filters }));
@@ -102,7 +107,7 @@ export function OutcomesTab({ state }: { state: HomeState }) {
               then={then} now={now} highlight={hovered ?? (day ? [day] : undefined)} onPick={pick} />
           </div>
           <WorthALook rows={worth} onHighlight={setHovered} />
-          <Section title="Goals" description="What counts as success for your agents. A goal opens its runs.">
+          <Section title="Goals" description={goalsNote}>
             <GoalsTable rows={goals.data} loading={goals.loading} failed={false} onRetry={goals.reload}
               vs={vsWords(state)} agent={agent} when={when} onOpen={slug => openDrawer("goal", slug)} />
           </Section>
@@ -111,8 +116,9 @@ export function OutcomesTab({ state }: { state: HomeState }) {
               {people.data.truncated ? (
                 <Card className="px-5 py-4 text-[13px]/5">
                   <p>
-                    There are too many runs {when} to count new people exactly.{" "}
-                    {range === "30d" && !day && <InlineLink onClick={() => state.setRange("7d")}>Show the last 7 days</InlineLink>}
+                    {range === "30d" && !day
+                      ? <>New people are counted over 7 days or less. <InlineLink onClick={() => state.setRange("7d")}>Show the last 7 days</InlineLink></>
+                      : `There were too many runs ${when} to count new people.`}
                   </p>
                 </Card>
               ) : (
