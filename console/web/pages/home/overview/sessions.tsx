@@ -177,7 +177,8 @@ function Upgrade({ live, now, queuedInRange, isLive }: {
 }) {
   const busy = live.busy;
   let sentence: string;
-  if (isLive && busy && busy.limit > 0 && busy.queued > 0) {
+  // A queue with free slots is held back by the rate limit, not the slot limit: no "all slots are busy" then.
+  if (isLive && busy && busy.limit > 0 && busy.queued > 0 && busy.active >= busy.limit) {
     sentence = `Runs are waiting for a free slot now: all ${formatCount(busy.limit)} slots are busy.`;
   } else {
     // Slot history and admission events agree on whether anything queued; never show the line against a chart without a queue.
