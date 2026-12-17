@@ -8,7 +8,7 @@ import type * as Wire from "@/lib/client/v2/wire";
 const {
   getAgent, listAgents, listSessions, getSession, useSessionIndex, listRuns, summarizeRuns, listIssues, sql, listSteps, isAnalyticsUnavailable,
   listAdmissionEvents, summarizeAdmission, getPerson, listPeople, getGoal, listGoals, listEvents,
-  getExperiment, getExperimentResults, listExperiments, getMe, getLimits,
+  getExperiment, getExperimentResults, listExperiments, getMe, getLimits, getBudget,
 } = v2Api;
 
 const fetcher = vi.fn<(url: string, init: RequestInit) => Promise<Response>>();
@@ -564,6 +564,27 @@ it.each([10, null])("combines occupancy with compact billing for concurrency lim
   expect(fetcher.mock.calls.map(([url]) => url)).toEqual(["/console/v2/me", "/console/v2/billing?detail=false"]);
   expect(fetcher.mock.calls[0][1].signal).toBe(controller.signal);
   expect(fetcher.mock.calls[1][1].signal).toBe(controller.signal);
+});
+
+it("reads the budget with minimum recent activity and sums models by UTC day", async () => {
+  const autoTopUp = { enabled: true, thresholdUsd: 20, amountUsd: 50, card: null,
+    locked: false, revision: 2, pending: null, capReached: false, offReason: null };
+  const amounts = { monthSpendUsd: 42, balanceUsd: 28, starterCreditUsd: 5 };
+  const counters = { runsCount: 1, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, vmMs: 0, agentMs: 0 };
+  reply({ ...amounts, monthlyCapUsd: 100, autoTopUp, usage: [
+    { ...counters, day: "2026-12-14", model: "a", costUsd: 2 },
+    { ...counters, day: "2026-12-13", model: "a", costUsd: 3 },
+    { ...counters, day: "2026-12-14", model: "b", costUsd: 1.25 },
+  ] } satisfies Partial<Wire.Billing>);
+  const controller = new AbortController();
+  expect(await getBudget(undefined, controller.signal)).toEqual({
+    ...amounts, monthlyCapUsd: 100, autoTopUp: { thresholdUsd: 20, amountUsd: 50 },
+    days: [{ day: "2026-12-13", spendUsd: 3 }, { day: "2026-12-14", spendUsd: 3.25 }],
+  });
+  expect(last("billing")).toMatchObject({ query: { detail: "true", limit: "1" } });
+  expect(last("billing").signal).toBe(controller.signal);
+  reply({ ...amounts, starterCreditUsd: -1, monthlyCapUsd: 0, autoTopUp: { ...autoTopUp, enabled: false }, usage: [] });
+  expect(await getBudget()).toEqual({ ...amounts, starterCreditUsd: 0, monthlyCapUsd: null, autoTopUp: null, days: [] });
 });
 
 it("maps calls to ordered steps inside the requested time window", async () => {
