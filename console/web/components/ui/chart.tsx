@@ -27,7 +27,8 @@ export function ChartContainer({ id, className, children, config, ...props }: Co
       <div data-slot="chart" data-chart={chartId} className={cn(
         "flex aspect-video min-w-0 justify-center font-sans text-xs/4 tabular-nums",
         "[&_.recharts-cartesian-axis-tick_text]:fill-muted-foreground [&_.recharts-tooltip-cursor]:stroke-border",
-        "[&_.recharts-layer]:outline-none [&_.recharts-surface]:outline-none [&_.recharts-sector]:outline-none",
+        "[&_.recharts-layer]:outline-none [&_.recharts-sector]:outline-none",
+        "[&_.recharts-surface:focus-visible]:outline-2 [&_.recharts-surface:focus-visible]:outline-ring [&_.recharts-surface:focus-visible]:outline-offset-2",
         className,
       )} {...props}>
         <ChartStyle id={chartId} config={config} />

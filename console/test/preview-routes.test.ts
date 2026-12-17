@@ -77,8 +77,8 @@ it.each([
 
 it.each([
   ["agents", "", "definitions"],
-  ["agents/support-agent", "?issue=one", "definitions?edit=support-agent"],
-  ["agents/a%2Bb", "?keep=y", "definitions?keep=y&edit=a%2Bb"],
+  ["agents/support-agent", "?issue=one", "definitions"],
+  ["agents/a%2Bb", "?keep=y&edit=other", "definitions?keep=y"],
   ["sessions", "?show=waiting", "agents?show=waiting"],
   ["sessions/agt_1", "?goal=x", "agents/agt_1"],
   ["sessions/agt_1/files", "?run=one&path=home", "agents/agt_1/files?path=home"],

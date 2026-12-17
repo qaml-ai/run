@@ -4,6 +4,8 @@ import { navigate } from "./router";
 
 const key = "camelrun.preview";
 const changed = "camelrun:preview";
+const returnKey = "camelrun.preview.return";
+const currentUrl = () => location.pathname.slice("/console/".length) + location.search + location.hash;
 
 function preference() {
   try {
@@ -16,7 +18,22 @@ function preference() {
 export const isPreview = () => preference() === "new-console";
 const optedOut = () => preference() === "off";
 
-function savePreview(on: boolean) {
+function returnUrl(current: string): string | undefined {
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(returnKey) ?? "null");
+    if (saved?.to === current && typeof saved.from === "string") return saved.from;
+  } catch {
+    // Fall back to the usual redirects if the tab has no usable saved URL.
+  }
+}
+
+function savePreview(on: boolean, from?: string) {
+  try {
+    if (from !== undefined) sessionStorage.setItem(returnKey, JSON.stringify({ from, to: currentUrl() }));
+    else sessionStorage.removeItem(returnKey);
+  } catch {
+    // Switching still works when session storage is blocked.
+  }
   try {
     localStorage.setItem(key, on ? "new-console" : "off");
   } catch {
@@ -27,14 +44,18 @@ function savePreview(on: boolean) {
 
 /** In-app switches know which console the current URL belongs to. Respect unsaved edits on the way out. */
 export function setPreview(on: boolean) {
+  if (on === isPreview()) return;
+  const current = currentUrl();
   const path = location.pathname.slice("/console/".length).replace(/\/+$/, "");
   const { search, hash } = location;
   const target = on
-    ? redirectFor(path, search, hash, { preview: true }) ??
+    ? returnUrl(current) ?? redirectFor(path, search, hash, { preview: true }) ??
       (path.replace(/^agents(?=\/|$)/, "sessions") + search + hash)
     : previewOffPath(path, search) + hash;
-  if (on === isPreview() || target === path + search + hash) savePreview(on);
-  else navigate(target, { replace: true, onNavigate: () => savePreview(on) });
+  // Don't save or consume a return URL if an unsaved-edits guard cancels the switch.
+  const finish = () => savePreview(on, on ? undefined : current);
+  if (target === current) finish();
+  else navigate(target, { replace: true, onNavigate: finish });
 }
 
 function subscribe(update: () => void) {

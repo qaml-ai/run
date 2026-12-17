@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { ChevronsUpDown, FlaskConical, FlaskConicalOff, Loader2, LogOut, Rocket, Settings, SquareTerminal, UserPlus } from "lucide-react";
+import { ChevronsUpDown, Eye, EyeOff, Loader2, LogOut, Rocket, Settings, SquareTerminal, UserPlus } from "lucide-react";
 import { Avatar, AvatarFallback, initials } from "@/components/ui/avatar";
 import {
   DropdownMenu,
@@ -155,12 +155,12 @@ export function AccountMenu({ me, preview }: { me: Me; preview?: boolean }) {
         )}
         {preview ? (
           <DropdownMenuItem onClick={() => setPreview(false)}>
-            <FlaskConicalOff aria-hidden="true" />
+            <EyeOff aria-hidden="true" />
             Turn off the preview
           </DropdownMenuItem>
         ) : optedOut && (
           <DropdownMenuItem onClick={() => setPreview(true)}>
-            <FlaskConical aria-hidden="true" />
+            <Eye aria-hidden="true" />
             Turn on the preview
           </DropdownMenuItem>
         )}

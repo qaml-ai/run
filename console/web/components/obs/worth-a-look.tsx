@@ -30,7 +30,7 @@ export function WorthALook({ rows, onHighlight }: WorthALookProps) {
           const content = (
             <>
               <span className="text-muted-foreground text-[13px]/5 whitespace-nowrap">{when}</span>
-              <span className="break-words">{text}</span>
+              <span className="break-words [&_code]:font-mono [&_code]:text-xs">{text}</span>
               <span className={inlineLinkStyle + " group-hover:decoration-foreground group-focus-visible:decoration-foreground text-[13px]/5 whitespace-nowrap"}>
                 {action.label}
               </span>

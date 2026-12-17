@@ -1,14 +1,14 @@
 import { useState } from "react";
 import { Bar, BarChart, CartesianGrid, Line, LineChart, ReferenceLine, XAxis, YAxis } from "recharts";
 import {
-  ChartKey, ChartTooltipLine, LimitLine, ObsChart, Sparkline, TONES, UsualBand,
+  ChartKey, ChartTooltipLine, DayDividers, LimitLine, LiveLabel, ObsChart, Sparkline, TONES, UsualBand,
   barProps, gridProps, lineProps, niceTicks, rightLabel, squarePoint, xAxisProps, yAxisProps,
 } from "@/components/obs/chart";
 import { WorthALook } from "@/components/obs/worth-a-look";
 import { ChartTooltip } from "@/components/ui/chart";
 import { Card, CardAction, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { formatCount, formatHourSpan, formatPercent } from "@/lib/time-words";
-import { usualRange } from "@/lib/usual-range";
+import { formatCount, formatDayLabel, formatHourSpan, formatPercent } from "@/lib/time-words";
+import { formatUsual, usualRange } from "@/lib/usual-range";
 
 const hours = Array.from({ length: 160 }, (_, i) => {
   const hour = i % 24;
@@ -18,20 +18,23 @@ const hours = Array.from({ length: 160 }, (_, i) => {
   const running = now ? 4 : queued ? 10 : Math.round(1 + 6 * Math.sin(Math.PI * hour / 24) ** 2);
   const start = new Date(2026, 11, 8 + day, hour);
   return {
-    i, date: "Dec " + (8 + day), span: formatHourSpan(start, +start + 3_600_000),
+    start: +start, date: "Dec " + (8 + day), span: formatHourSpan(start, +start + 3_600_000),
     running: now ? 0 : running, queued, live: now ? 4 : 0,
   };
 });
+const hourStarts = hours.map(h => h.start);
+const hourTicks = [12, 36, 60, 84, 108, 132, 154].map(i => hourStarts[i]);
 const days = [0.97, 0.94, 0.94, 0.91, 0.89, 0.77, 0.81].map((rate, i) => ({
   date: `2026-12-${String(8 + i).padStart(2, "0")}`,
   day: i === 6 ? "Today" : "Dec " + (8 + i), rate, runs: [1080, 1090, 1120, 1150, 1280, 1130, 1120][i],
   failed: [15, 13, 21, 30, 27, 41, 64][i],
 }));
 const runTicks = niceTicks(Math.max(...days.map(d => d.runs + d.failed)));
-const usualRuns = usualRange([
-  1050, 1120, 987, 1101, 1116, 1245, 1083, 1132, 1270, 999, 1180, 1250, 1220, 983,
-  1275, 1213, 1100, 1145, 1225, 1230, 1148, 1031, 1158, 1118, 1124, 1087, 1193, 1222,
-]);
+const failedTicks = niceTicks(Math.max(...days.map(d => d.failed)));
+const usualFailures = usualRange([
+  14, 16, 18, 20, 27, 19, 22, 21, 16, 23, 25, 15, 19, 20,
+  22, 24, 19, 14, 20, 17, 24, 18, 25, 19, 22, 24, 21, 26,
+])!;
 const slots = {
   running: { label: "Running", color: TONES.muted },
   queued: { label: "Queued", color: TONES.ink },
@@ -40,7 +43,6 @@ const slots = {
 
 export function GalleryCharts() {
   const [highlight, setHighlight] = useState<string[]>();
-  const dailyBars = barProps({ highlight, xKey: "date" });
   return (
     <div className="grid min-w-0 gap-4 sm:grid-cols-2">
       <Card className="min-w-0 sm:col-span-2">
@@ -52,14 +54,16 @@ export function GalleryCharts() {
           <ObsChart config={slots} height={220} ariaLabel="Slots in use">
             <BarChart data={hours} barCategoryGap="10%">
               <CartesianGrid {...gridProps} />
-              <XAxis {...xAxisProps()} dataKey="i" ticks={[12, 36, 60, 84, 108, 132, 154]} tickFormatter={i => i === 154 ? "Today" : hours[i].date} />
+              <XAxis {...xAxisProps()} dataKey="start" ticks={hourTicks}
+                tickFormatter={start => formatDayLabel(start, hourStarts.at(-1))} />
               <YAxis {...yAxisProps()} ticks={[30, 50]} domain={[0, 60]} tickFormatter={n => `${n - 10} queued`} />
-              <ChartTooltip content={<ChartTooltipLine<typeof hours[number]> format={r => `${r.date}, ${r.span} · ${r.running + r.live} running · ${r.queued} queued`} />} />
+              <DayDividers starts={hourStarts} />
+              <ChartTooltip content={<ChartTooltipLine<typeof hours[number]> format={r => `${r.date}, ${r.span} · ${formatCount(r.running + r.live)} running · ${formatCount(r.queued)} queued`} />} />
               <Bar {...barProps()} dataKey="running" stackId="slots" fill="var(--color-running)" />
               <Bar {...barProps()} dataKey="queued" stackId="slots" fill="var(--color-queued)" />
               <Bar {...barProps()} dataKey="live" stackId="slots" fill="var(--color-live)" />
               <LimitLine y={10} label="Limit 10" />
-              <ReferenceLine y={4} stroke="none" label={{ ...rightLabel, value: "4 now", fill: TONES.ink }} />
+              <ReferenceLine y={4} stroke="none" label={{ ...rightLabel, value: "4 now", content: LiveLabel }} />
             </BarChart>
           </ObsChart>
         </CardContent>
@@ -89,10 +93,24 @@ export function GalleryCharts() {
               <CartesianGrid {...gridProps} />
               <XAxis {...xAxisProps({ ends: true })} dataKey="date" tickFormatter={(_, i) => days[i].day} />
               <YAxis {...yAxisProps()} domain={[0, runTicks.at(-1)!]} ticks={runTicks} tickFormatter={formatCount} />
-              <UsualBand range={highlight ? usualRuns : undefined} />
-              <ChartTooltip content={<ChartTooltipLine<typeof days[number]> format={r => `${r.day} · ${r.runs + r.failed} runs · ${r.failed} failed`} />} />
-              <Bar {...dailyBars} dataKey="runs" stackId="daily" fill="var(--color-runs)" />
-              <Bar {...dailyBars} dataKey="failed" stackId="daily" fill="var(--color-failed)" />
+              <ChartTooltip content={<ChartTooltipLine<typeof days[number]> format={r => `${r.day} · ${formatCount(r.runs + r.failed)} runs · ${formatCount(r.failed)} failed`} />} />
+              <Bar {...barProps()} dataKey="runs" stackId="daily" fill="var(--color-runs)" />
+              <Bar {...barProps()} dataKey="failed" stackId="daily" fill="var(--color-failed)" />
+            </BarChart>
+          </ObsChart>
+        </CardContent>
+      </Card>
+      <Card className="min-w-0 sm:col-span-2">
+        <CardHeader><CardTitle>Failed runs a day</CardTitle></CardHeader>
+        <CardContent>
+          <ObsChart config={{ failed: { color: TONES.ink } }} height={180} ariaLabel="Failed runs a day">
+            <BarChart data={days}>
+              <CartesianGrid {...gridProps} />
+              <XAxis {...xAxisProps({ ends: true })} dataKey="date" tickFormatter={(_, i) => days[i].day} />
+              <YAxis {...yAxisProps()} domain={[0, failedTicks.at(-1)!]} ticks={failedTicks} tickFormatter={formatCount} />
+              <UsualBand range={highlight ? usualFailures : undefined} />
+              <ChartTooltip content={<ChartTooltipLine<typeof days[number]> format={r => `${r.day} · ${formatCount(r.failed)} failed`} />} />
+              <Bar {...barProps({ highlight, xKey: "date" })} dataKey="failed" fill="var(--color-failed)" />
             </BarChart>
           </ObsChart>
         </CardContent>
@@ -104,10 +122,10 @@ export function GalleryCharts() {
       </div>
       <div className="sm:col-span-2">
         <WorthALook onHighlight={setHighlight} rows={[
-          { key: "refunds", when: "Dec 11–Today", text: "30, 27, 41 and 64 failed (usually 16–24), mostly create_refund.",
+          { key: "refunds", when: "Dec 11–Today", text: <>30, 27, 41 and 64 failed ({formatUsual(usualFailures, formatCount)}), mostly <code>create_refund</code>.</>,
             days: ["2026-12-11", "2026-12-12", "2026-12-13", "2026-12-14"], action: { label: "Open issue", to: "issues" } },
-          { key: "spend", when: "Dec 8–14", text: "Spend was above your usual $225–$245 on 6 of 7 days; claude-sonnet-4-5 (+14%) drove most of it.",
-            days: ["2026-12-08", "2026-12-09", "2026-12-10", "2026-12-11", "2026-12-12", "2026-12-14"], action: { label: "See by model", to: "spend" } },
+          { key: "spend", when: "Dec 8–14", text: <>Spend was above your usual $225–$245 on 6 of 7 days; <code>claude-sonnet-4-5</code> (+14%) drove most of it.</>,
+            action: { label: "See by model", to: "spend" } },
         ]} />
       </div>
     </div>

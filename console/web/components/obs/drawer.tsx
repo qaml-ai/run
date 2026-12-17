@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, type ReactNode } from "react";
 import { ArrowLeft, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetBody, SheetContent, SheetTitle } from "@/components/ui/sheet";
@@ -19,6 +19,12 @@ export function ObsDrawer({ title, status, meta, actions, children }: ObsDrawerP
   useLayoutEffect(() => {
     history.replaceState({ ...history.state, drawerTitle: title }, "");
   }, [title]);
+  useEffect(() => () => {
+    // Give the sheet a chance to restore its opener. A pasted drawer link has none.
+    requestAnimationFrame(() => {
+      if (document.activeElement === document.body) document.getElementById("main")?.focus({ preventScroll: true });
+    });
+  }, []);
   return (
     <Sheet open onOpenChange={open => { if (!open) closeDrawer(); }}>
       <SheetContent side="right" initialFocus={body} showCloseButton={false}

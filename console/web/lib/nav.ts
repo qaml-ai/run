@@ -263,13 +263,7 @@ export function previewOffPath(path: string, search: string) {
   const route = routeFor(path, { preview: true });
   if (route.page === "agents-next" || route.page === "agent-next") {
     path = "definitions";
-    if (route.id) {
-      try {
-        query.set("edit", decodeURIComponent(route.id));
-      } catch {
-        query.set("edit", route.id);
-      }
-    }
+    query.delete("edit");
   } else if (route.page === "sessions" || route.page === "session") {
     path = path.replace(/^sessions/, "agents");
   } else if (route.page === "home" && route.homeTab !== "overview") {

@@ -123,7 +123,8 @@ edited; motifs pause offscreen and paint a still frame under reduced motion.
 ## New console preview
 
 Open any console URL with `?preview=on` to try it in this browser. Use `?preview=off` or **Turn off the preview**
-in the account menu to go back. The menu then offers **Turn on the preview**. From 1024px through 1369px the
+in the account menu to go back. **Turn on the preview** in the menu returns to the exact view you left if the
+address in this tab still matches where the switch took you. From 1024px through 1369px the
 preview uses a 220px sidebar and 32px gutters. Home keeps its range, agent and day across Overview, Usage,
 Spend, Issues and Outcomes. The logo and Home link remember the range and agent for this team in this browser tab.
 `agents/:slug` opens an agent (the API's definition), `sessions/:id` a session (the API's agent).
