@@ -4,7 +4,9 @@ import type {
   Bounds, IssueDetail, IssueDetailQuery, IssueExample, IssueGroup, IssueGroups, IssueGroupsQuery, IssueRun, IssueRuns, IssueRunsQuery,
 } from "../types";
 
-const queueKey = "admission:queued";
+/** The queue issue: runs that waited for a free slot, from admission events rather than errors. */
+export const queueIssueKey = "admission:queued";
+const queueKey = queueIssueKey;
 const groupLimit = 500;
 type Numeric = number | string;
 type GroupRow = {
