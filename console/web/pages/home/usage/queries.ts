@@ -56,6 +56,15 @@ type PeriodRow = {
   failed: number; spend: number; failed_spend: number; duration: number | null;
 };
 
+/**
+ * The warehouse's first record lands a little after its first day begins. Treat the previous period as complete when
+ * the data starts on that period's first local day; a later start means the comparison would be against missing days.
+ */
+function firstDayEnd(since: number) {
+  const start = new Date(since);
+  return +new Date(start.getFullYear(), start.getMonth(), start.getDate() + 1);
+}
+
 export async function warehouseTotals({ window, agent }: Scope, signal?: AbortSignal): Promise<PeriodTotals> {
   const period = periodCase("r.ts", window);
   const { rows, coverage } = await sql<PeriodRow>(`SELECT ${period.expression} AS period, ${runMetrics},
@@ -72,6 +81,6 @@ export async function warehouseTotals({ window, agent }: Scope, signal?: AbortSi
   };
   return {
     current: totals("current"), previous: totals("previous"), source: "warehouse",
-    comparable: !coverage.dataStartAt || Date.parse(coverage.dataStartAt) <= window.prevSince,
+    comparable: !coverage.dataStartAt || Date.parse(coverage.dataStartAt) < firstDayEnd(window.prevSince),
   };
 }

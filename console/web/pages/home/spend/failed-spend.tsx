@@ -2,7 +2,7 @@ import { Table, TableBody, TableFrame, TableHeader, TableMeta, TableRow } from "
 import { openDrawer } from "@/lib/drawers";
 import { formatCount, formatSpend } from "@/lib/time-words";
 import type { FailedSpend } from "../usage/model";
-import { Cell, Head, LinkRow, RowButton, TotalRow } from "../usage/obs-table";
+import { Cell, Defined, Head, LinkRow, RowButton, TotalRow } from "../usage/obs-table";
 import { plural, shareWords } from "../usage/words";
 import { causeName } from "./failure-causes";
 
@@ -16,7 +16,7 @@ export function FailedSpendTable({ data }: { data: FailedSpend }) {
           <TableRow className="hover:bg-transparent">
             <Head>Cause</Head>
             <Head numeric>Failed runs</Head>
-            <Head numeric>Share</Head>
+            <Head numeric><Defined tip="Its part of what failed runs cost, so the column adds up to 100%.">Share</Defined></Head>
             <Head numeric>Spend</Head>
           </TableRow>
         </TableHeader>
@@ -42,7 +42,7 @@ export function FailedSpendTable({ data }: { data: FailedSpend }) {
             <TableRow lines={2}>
               <Cell className="max-w-0 w-full">
                 <span className="block text-sm/5 font-medium">Not part of an issue</span>
-                <TableMeta>Each cause failed only one run, or wasn't recorded</TableMeta>
+                <TableMeta>One-off failures, or no recorded cause</TableMeta>
               </Cell>
               <Cell numeric>{formatCount(other.failedRuns)}</Cell>
               <Cell numeric>{shareWords(other.spend, total.spend)}</Cell>

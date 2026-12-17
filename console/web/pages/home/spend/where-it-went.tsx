@@ -91,9 +91,9 @@ function ShareBar({ segments, total, lit, onLight }: {
   );
 }
 
-export function WhereItWent({ state, data, setBy, shown, onMore, onFewer }: {
+export function WhereItWent({ state, data, setBy, shown, onMore, onFewer, comparable }: {
   state: HomeState; data: Breakdown; setBy: (by: BreakdownBy) => void;
-  shown: number; onMore?: () => void; onFewer?: () => void;
+  shown: number; onMore?: () => void; onFewer?: () => void; comparable: boolean;
 }) {
   const [lit, setLit] = useState<string>();
   const words = periodWords(state);
@@ -103,8 +103,9 @@ export function WhereItWent({ state, data, setBy, shown, onMore, onFewer }: {
   const rest = positive.filter(row => !top.includes(row));
   const shades = new Map(top.map((row, i) => [row.key, i < 5 ? i : undefined]));
   const lines = new Map(rows.map(row => [row.key, line(row, state, setBy, onMore)]));
+  // Segments follow the table's order, so the bar reads like the rows under it. Shades follow size.
   const segments: { keys: string[]; label: string; spend: number; shade?: number }[] = [
-    ...top.map(row => ({ keys: [row.key], label: lines.get(row.key)!.plain, spend: row.spend, shade: shades.get(row.key) })),
+    ...rows.filter(row => top.includes(row)).map(row => ({ keys: [row.key], label: lines.get(row.key)!.plain, spend: row.spend, shade: shades.get(row.key) })),
     ...(rest.length ? [{ keys: rest.map(row => row.key), label: "Other", spend: rest.reduce((sum, row) => sum + row.spend, 0) }] : []),
   ];
   const people = Math.min(shown, rows.filter(row => row.kind === "person").length);
@@ -149,7 +150,7 @@ export function WhereItWent({ state, data, setBy, shown, onMore, onFewer }: {
                     </span>
                   </Cell>
                   <Cell numeric>{shareWords(row.spend, total.spend)}</Cell>
-                  <Cell numeric><Change current={row.spend} previous={row.previous} /></Cell>
+                  <Cell numeric><Change current={row.spend} previous={row.previous} comparable={comparable} /></Cell>
                   <Cell numeric>{row.estimatedCalls ? "≈ " : ""}{formatSpend(row.spend)}</Cell>
                 </LinkRow>
               );
@@ -157,7 +158,7 @@ export function WhereItWent({ state, data, setBy, shown, onMore, onFewer }: {
             <TotalRow>
               <Cell>Total</Cell>
               <Cell numeric>100%</Cell>
-              <Cell numeric><Change current={total.spend} previous={total.previous} /></Cell>
+              <Cell numeric><Change current={total.spend} previous={total.previous} comparable={comparable} /></Cell>
               <Cell numeric>{formatSpend(total.spend)}</Cell>
             </TotalRow>
           </TableBody>
@@ -169,7 +170,7 @@ export function WhereItWent({ state, data, setBy, shown, onMore, onFewer }: {
               {onMore && <InlineLink onClick={onMore}>Show 25 more</InlineLink>}
             </>
           )}>
-            {formatCount(people)} of {plural(people + (rows.find(row => row.kind === "everyoneElse")?.people ?? 0), "person", "people")} shown, by spend.
+            {plural(people + (rows.find(row => row.kind === "everyoneElse")?.people ?? 0), "person", "people")} · top {formatCount(people)} by spend
           </TableFooter>
         )}
         {by === "tool" && (

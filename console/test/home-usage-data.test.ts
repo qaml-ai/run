@@ -283,7 +283,7 @@ it("reports unavailability if the index also fails, and surfaces ordinary SQL er
 
 it("projects only from complete UTC ledger days, including gaps but excluding today", async () => {
   const budget: Budget = {
-    monthSpendUsd: 27, monthlyCapUsd: null, balanceUsd: 10, autoTopUp: null,
+    monthSpendUsd: 27, monthlyCapUsd: null, balanceUsd: 10, starterCreditUsd: 0, autoTopUp: null,
     days: [{ day: "2026-12-28", spendUsd: 3 }, { day: "2026-12-30", spendUsd: 9 }, { day: "2026-12-31", spendUsd: 15 }],
   };
   vi.mocked(api.getBudget).mockResolvedValue(budget);

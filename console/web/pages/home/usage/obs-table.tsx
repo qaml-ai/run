@@ -1,6 +1,7 @@
 import type { ComponentProps, ReactNode } from "react";
 import { ArrowDown, ArrowUp, ChevronsUpDown } from "lucide-react";
 import { TableCell, TableHead, TableRow } from "@/components/ui/table";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Link } from "@/lib/router";
 import { cn } from "@/lib/utils";
 import { changeCell } from "./words";
@@ -93,3 +94,40 @@ export function RowLink({ to, children, className }: { to: string; children: Rea
 }
 
 export { TableCell as Cell };
+
+/** A label with a plain definition on hover or focus: a dotted underline says there's more. */
+export function Defined({ tip, children }: { tip: ReactNode; children: ReactNode }) {
+  return (
+    <Tooltip>
+      <TooltipTrigger render={
+        <span tabIndex={0} className="decoration-placeholder cursor-help underline decoration-dotted underline-offset-[3px] outline-none focus-visible:ring-2 focus-visible:ring-ring" />
+      }>
+        {children}
+      </TooltipTrigger>
+      <TooltipContent className="max-w-72 text-pretty">{tip}</TooltipContent>
+    </Tooltip>
+  );
+}
+
+export const DEFINITIONS = {
+  runs: "A run is one message in and one reply out.",
+  sessions: "A session is one agent working with one person or job over time.",
+  people: "Everyone with at least one run in this range, counted once.",
+  typical: "The middle run: half took less time, half took more.",
+  slowest: "1 run in 20 took at least this long.",
+  failedRuns: "Runs that ended with an error.",
+  goals: "How many times their runs reached one of your goals in this range.",
+  toolTimes: "Dark is a typical call, light the slowest 5%, on a scale from 0 to 10 s. A mark at the end means slower than 10 s.",
+  toolShare: "How long the tool was working, out of all the time runs took. It leaves out model calls and the waits between tools.",
+  toolFailed: "Calls that returned an error, and their share of the tool's calls.",
+} as const;
+
+/** A link on a row's second line that goes somewhere other than the row itself. */
+export function MetaLink({ onClick, children }: { onClick: () => void; children: ReactNode }) {
+  return (
+    <button type="button" onClick={event => { event.stopPropagation(); onClick(); }}
+      className="text-muted-foreground hover:text-foreground decoration-placeholder hover:decoration-foreground focus-visible:ring-ring block max-w-full cursor-pointer truncate text-left text-[13px]/[18px] underline decoration-dashed underline-offset-[3px] outline-none focus-visible:ring-2">
+      {children}
+    </button>
+  );
+}

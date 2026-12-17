@@ -50,16 +50,17 @@ export function changeCell(current: number, previous: number | null | undefined)
   return { text: `${Math.abs(percent)}%`, direction: percent > 0 ? "up" as const : "down" as const };
 }
 
-/** The usual range, rounded outward so the words still contain the band: runs to 10s, money to $5. */
+/**
+ * The usual range in words. Counts are exact. Money rounds inward to whole dollars, so a day flagged as outside the
+ * range always reads as outside it.
+ */
 export function usualWords(range: UsualRange, kind: "count" | "money") {
   if (kind === "money") {
-    const low = Math.floor(range.low / 5) * 5;
-    const high = Math.ceil(range.high / 5) * 5;
     const whole = (n: number) => formatSpend(n).replace(/\.00$/, "");
-    return `${whole(low)}–${whole(high)}`;
+    const low = Math.ceil(range.low);
+    return `${whole(low)}–${whole(Math.max(low, Math.floor(range.high)))}`;
   }
-  const step = range.high >= 40 ? 10 : 1;
-  return `${formatCount(Math.floor(range.low / step) * step)}–${formatCount(Math.ceil(range.high / step) * step)}`;
+  return `${formatCount(range.low)}–${formatCount(range.high)}`;
 }
 
 /** Durations at the precision the percentile buckets keep: 6.0s, 31s, 2.5 min, 12 min. */

@@ -184,6 +184,8 @@ export type CapView = {
   /** Null when no monthly cap is set. */
   monthlyCapUsd: number | null;
   balanceUsd: number;
+  /** Free credit for the starter model. It's what's left to spend while balanceUsd is 0. */
+  starterCreditUsd: number;
   autoTopUp: { thresholdUsd: number; amountUsd: number } | null;
   /** Average daily spend over the last full UTC days in the ledger, up to 7. Null with fewer than 3. */
   pace: { perDayUsd: number; days: number; firstDay: string; lastDay: string } | null;

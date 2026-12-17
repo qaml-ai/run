@@ -2,7 +2,7 @@ import { EmptyCell, Table, TableBody, TableFrame, TableHeader, TableMeta, TableR
 import { navigate } from "@/lib/router";
 import { formatCount, formatPercent, formatSpend } from "@/lib/time-words";
 import type { AgentRow, AgentRows } from "./model";
-import { Cell, Change, Head, LinkRow, RowLink, TotalRow } from "./obs-table";
+import { Cell, Change, DEFINITIONS, Defined, Head, LinkRow, RowLink, TotalRow } from "./obs-table";
 import { formatDurationShort } from "./words";
 
 const agentHref = (slug: string) => `agents/${encodeURIComponent(slug)}`;
@@ -24,7 +24,7 @@ export function AgentsTable({ data, column, comparable }: { data: AgentRows; col
     <>
       <Cell numeric>{formatCount(row.runs)}</Cell>
       <Cell numeric><Change current={row.runs} previous={row.previousRuns} comparable={comparable} /></Cell>
-      <Cell numeric>{formatCount(row.people)}</Cell>
+      <Cell numeric>{row.people || !row.runs ? formatCount(row.people) : <EmptyCell label="Not tied to a person" />}</Cell>
       <Cell numeric className="py-2"><Failed row={row} /></Cell>
       <Cell numeric>{duration(row.p50Ms)}</Cell>
       <Cell numeric>{duration(row.p95Ms)}</Cell>
@@ -37,12 +37,12 @@ export function AgentsTable({ data, column, comparable }: { data: AgentRows; col
         <TableHeader>
           <TableRow className="hover:bg-transparent">
             <Head>Agent</Head>
-            <Head numeric>Runs</Head>
+            <Head numeric><Defined tip={DEFINITIONS.runs}>Runs</Defined></Head>
             <Head numeric>{column}</Head>
             <Head numeric>People</Head>
-            <Head numeric>Failed</Head>
-            <Head numeric>Typical reply</Head>
-            <Head numeric>Slowest 5%</Head>
+            <Head numeric><Defined tip={DEFINITIONS.failedRuns}>Failed</Defined></Head>
+            <Head numeric><Defined tip={DEFINITIONS.typical}>Typical reply</Defined></Head>
+            <Head numeric><Defined tip={DEFINITIONS.slowest}>Slowest 5%</Defined></Head>
             <Head numeric>Spend</Head>
           </TableRow>
         </TableHeader>

@@ -6,6 +6,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { formatSpend } from "@/lib/time-words";
 import type { CapView, Read } from "../usage/model";
 import { LoadError } from "../usage/states";
+import { Defined } from "../usage/obs-table";
 
 const BILLING = "settings/billing";
 const day = 86_400_000;
@@ -13,8 +14,15 @@ const utcDate = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric
 const localDate = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric" });
 const utcMonth = new Intl.DateTimeFormat("en-US", { month: "long", timeZone: "UTC" });
 /** Whole dollars, for the cap (a setting) and for estimates, which shouldn't look more exact than they are. */
-const dollars = (n: number) => formatSpend(n).replace(/\.\d\d$/, "");
+const dollars = (n: number) => formatSpend(Math.round(n)).replace(/\.00$/, "");
 const aboutTen = (n: number) => dollars(Math.round(n / 10) * 10);
+/** "Dec 7–13", or "Nov 30–Dec 6" across a month, for UTC ledger days. */
+function utcSpan(first: string, last: string) {
+  const a = utcDate.format(Date.parse(first));
+  if (first === last) return a;
+  const b = utcDate.format(Date.parse(last));
+  return a.slice(0, 3) === b.slice(0, 3) ? `${a}–${b.slice(4)}` : `${a}–${b}`;
+}
 
 function Fact({ label, sub, value, note }: { label: ReactNode; sub?: ReactNode; value: ReactNode; note?: ReactNode }) {
   return (
@@ -51,20 +59,31 @@ function Meter({ used, projected }: { used: number; projected: number | null }) 
 /** Spend this month against the monthly cap, where it's heading at the recent pace, and how long credit lasts. */
 export function CapCard({ cap, agent, now = Date.now() }: { cap: Read<CapView>; agent?: string; now?: number }) {
   const data = cap.data;
+  const limit = data?.monthlyCapUsd ?? null;
+  const spent = data?.monthSpendUsd ?? 0;
+  const pace = data?.pace ?? null;
+  const projectedUsd = data?.projectedUsd ?? null;
+  const reached = limit != null && spent >= limit;
+  const daysTo = (amount: number) => (pace && pace.perDayUsd > 0 ? amount / pace.perDayUsd : null);
+  const reachesIn = limit != null && !reached ? daysTo(limit - spent) : null;
+  const overPace = projectedUsd != null && limit != null && projectedUsd > limit && reachesIn != null;
+  const close = projectedUsd != null && limit != null && !overPace && projectedUsd >= limit * 0.98;
+  // The action says what it does: raise the cap when it's close or will be reached, set one when there's none.
+  const action = !data ? undefined : limit == null ? "Set a cap" : reached || overPace || close ? "Raise cap" : "Edit cap";
   const header = (
     <div className="flex items-start justify-between gap-3">
       <h2 className="flex items-center gap-2 text-[15px]/[22px] font-semibold">
         Monthly cap
         {agent && (
           <Tooltip>
-            <TooltipTrigger render={<span className="text-muted-foreground border px-1.5 text-xs/5 font-normal" />}>
+            <TooltipTrigger render={<span tabIndex={0} className="text-muted-foreground border px-1.5 text-xs/5 font-normal outline-none focus-visible:ring-2 focus-visible:ring-ring" />}>
               Account-wide
             </TooltipTrigger>
             <TooltipContent>The cap and credit cover every agent on your account, not just {agent}.</TooltipContent>
           </Tooltip>
         )}
       </h2>
-      <span className="text-[13px]/5"><InlineLink to={BILLING}>{data?.monthlyCapUsd ? "Edit" : "Set a cap"}</InlineLink></span>
+      {action && <span className="text-[13px]/5"><InlineLink to={BILLING}>{action}</InlineLink></span>}
     </div>
   );
   if (cap.error) {
@@ -80,24 +99,27 @@ export function CapCard({ cap, agent, now = Date.now() }: { cap: Read<CapView>; 
       </Card>
     );
   }
-  const { monthSpendUsd: spent, monthlyCapUsd: limit, balanceUsd, autoTopUp, pace, projectedUsd, monthEndsAt } = data;
+  const { balanceUsd, starterCreditUsd, autoTopUp, monthEndsAt } = data;
   const lastDay = utcDate.format(monthEndsAt - 1);
   const month = utcMonth.format(now);
-  const reached = limit != null && spent >= limit;
-  const daysTo = (amount: number) => (pace && pace.perDayUsd > 0 ? amount / pace.perDayUsd : null);
-  const reachesIn = limit != null && !reached ? daysTo(limit - spent) : null;
-  const overPace = projectedUsd != null && limit != null && projectedUsd > limit && reachesIn != null;
-  const close = projectedUsd != null && limit != null && !overPace && projectedUsd >= limit * 0.98;
-  const lasts = daysTo(balanceUsd);
-  const paceLabel = pace && (pace.days === 7 ? "At the last 7 full days' pace" : `At the last ${pace.days} full days' pace`);
+  // Whole dollars across the card (mock F): the cap is a round setting and the forecast is an estimate.
+  const used = Math.round(spent);
+  const onStarter = balanceUsd <= 0 && starterCreditUsd > 0;
+  const credit = onStarter ? starterCreditUsd : balanceUsd;
+  const lasts = onStarter ? null : daysTo(balanceUsd);
+  const paceDays = pace && utcSpan(pace.firstDay, pace.lastDay);
   return (
     <Card className="gap-0 px-5">
       {header}
       <div className="mt-4 flex flex-col gap-0.5">
         <span className="text-muted-foreground text-[13px]/5">{month} so far</span>
         <span className="flex flex-wrap items-baseline gap-x-2">
-          <span className="text-2xl/8 font-medium tabular-nums">{formatSpend(spent)}</span>
-          <span className="text-muted-foreground text-[13px]/5">{limit != null ? `of your ${dollars(limit)} cap` : "No monthly cap is set"}</span>
+          <span className="text-2xl/8 font-medium tabular-nums">{dollars(used)}</span>
+          <span className="text-muted-foreground text-[13px]/5">
+            {limit != null
+              ? <>of your {dollars(limit)} <Defined tip={`When this month's spend reaches the cap, new runs stop until ${utcDate.format(monthEndsAt)}. You can raise it in Billing.`}>cap</Defined></>
+              : "No monthly cap is set"}
+          </span>
         </span>
       </div>
       {limit != null && (
@@ -117,17 +139,17 @@ export function CapCard({ cap, agent, now = Date.now() }: { cap: Read<CapView>; 
       )}
       <div className="mt-3">
         {limit != null && (
-          <Fact label="Left this month" value={reached ? "None" : formatSpend(limit - spent)}
+          <Fact label="Left this month" value={reached ? "None" : dollars(limit - used)}
             note={reached ? `New runs can't start until ${utcDate.format(monthEndsAt)}` : undefined} />
         )}
         {pace && projectedUsd != null && !reached && (
-          <Fact label={paceLabel} sub={`${dollars(pace.perDayUsd)} a day`}
+          <Fact label={`At ${paceDays}'s pace`} sub={`${dollars(pace.perDayUsd)} a day`}
             value={overPace ? `Reaches the cap around ${localDate.format(now + reachesIn! * day)}` : `About ${aboutTen(projectedUsd)} by ${lastDay}`}
-            note={overPace ? "New runs stop at the cap" : close ? "Close to your cap" : undefined} />
+            note={overPace ? "New runs stop there" : close ? "Close to your cap" : undefined} />
         )}
-        <Fact label="Prepaid credit" sub={formatSpend(balanceUsd)}
-          value={autoTopUp ? "Tops up automatically" : lasts != null ? `Lasts to about ${localDate.format(now + lasts * day)}` : undefined}
-          note={autoTopUp
+        <Fact label={onStarter ? "Starter credit" : "Prepaid credit"} sub={dollars(credit)}
+          value={autoTopUp && !onStarter ? "Tops up automatically" : lasts != null ? `Lasts to about ${localDate.format(now + lasts * day)}` : undefined}
+          note={autoTopUp && !onStarter
             ? `Adds ${dollars(autoTopUp.amountUsd)} when it falls below ${dollars(autoTopUp.thresholdUsd)}`
             : <InlineLink to={BILLING}>Add credit</InlineLink>} />
       </div>

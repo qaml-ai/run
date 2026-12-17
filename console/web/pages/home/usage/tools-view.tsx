@@ -4,8 +4,9 @@ import { openDrawer } from "@/lib/drawers";
 import type { HomeState } from "@/lib/home-state";
 import { formatChange, formatCount, formatPercent, formatSpend } from "@/lib/time-words";
 import { ChartCard, DailyChart, type KeyItem } from "./daily-chart";
-import type { ToolRow, Tools } from "./model";
-import { Cell, Head, LinkRow, RowButton, SortHead, TableFooter } from "./obs-table";
+import type { FailureCause, ToolRow, Tools } from "./model";
+import { Cell, DEFINITIONS, Defined, Head, LinkRow, MetaLink, RowButton, SortHead, TableFooter } from "./obs-table";
+import { causeName } from "../spend/failure-causes";
 import { formatDurationShort, periodWords, shareWords, spanLabel } from "./words";
 
 type ToolSort = "calls" | "failed" | "slow" | "spend";
@@ -44,7 +45,11 @@ function Failed({ row }: { row: ToolRow }) {
 }
 
 /** By tool: calls a day with failures in red, then every tool the agents called. Rows open the runs that called it. */
-export function ToolsView({ state, data, comparable }: { state: HomeState; data: Tools; comparable: boolean }) {
+export function ToolsView({ state, data, comparable, issues }: {
+  state: HomeState; data: Tools; comparable: boolean;
+  /** The issue each tool's failed runs mostly belong to, when there is one. */
+  issues?: Map<string, FailureCause>;
+}) {
   const [sort, setSort] = useState<ToolSort>("calls");
   const words = periodWords(state);
   const rows = [...data.rows].sort((a, b) => sorters[sort](b) - sorters[sort](a) || a.tool.localeCompare(b.tool));
@@ -96,16 +101,24 @@ export function ToolsView({ state, data, comparable }: { state: HomeState; data:
                 <SortHead label="Calls" value="calls" {...head} />
                 <SortHead label="Failed" value="failed" {...head} />
                 <SortHead label="Typical · slowest 5%" value="slow" {...head} className="w-[260px]" />
-                <Head numeric>Share of run time</Head>
+                <Head numeric><Defined tip={DEFINITIONS.toolShare}>Share of run time</Defined></Head>
                 <SortHead label="Spend" value="spend" {...head} />
               </TableRow>
             </TableHeader>
             <TableBody>
               {rows.map(row => {
                 const open = () => openDrawer("runs", toolRunsFilter(row.tool, state));
+                const issue = issues?.get(row.tool);
                 return (
-                  <LinkRow key={row.tool} onOpen={open}>
-                    <Cell className="max-w-64"><RowButton onClick={open} className="font-mono text-xs/5">{row.tool}</RowButton></Cell>
+                  <LinkRow key={row.tool} onOpen={open} lines={issue ? 2 : 1}>
+                    <Cell className="max-w-64">
+                      <RowButton onClick={open} className="font-mono text-xs/5">{row.tool}</RowButton>
+                      {issue && (
+                        <MetaLink onClick={() => openDrawer("issue", issue.key)}>
+                          Part of: {issue.tool} {causeName(issue).words}
+                        </MetaLink>
+                      )}
+                    </Cell>
                     <Cell numeric>{formatCount(row.calls)}</Cell>
                     <Cell numeric><Failed row={row} /></Cell>
                     <Cell numeric>
@@ -124,10 +137,8 @@ export function ToolsView({ state, data, comparable }: { state: HomeState; data:
             </TableBody>
           </Table>
           <TableFooter>
-            Bars run from 0 to 10 s: dark is a typical call, light the slowest 5%, and a mark at the end means slower than
-            10 s. Share of run time is how long each tool was working, out of all the time runs took; it leaves out model
-            calls and the waits between tools. Spend is what a tool charged by itself, like web search fees. A row lists
-            the runs that called it.
+            Bars run from 0 to 10 s: dark is a typical call, light the slowest 5%, and a mark at the end means slower
+            than 10 s. Spend is what a tool charged by itself, like web search fees. A row lists the runs that called it.
           </TableFooter>
         </TableFrame>
       )}

@@ -1,10 +1,10 @@
 import { useRef, useState, type ReactNode } from "react";
 import { ConfigMarkers } from "@/components/obs/config-markers";
+import { InlineLink } from "@/components/obs/inline-link";
 import { WorthALook, type WorthALookRow } from "@/components/obs/worth-a-look";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { useConfigChanges } from "@/lib/config-changes";
-import { openDrawer } from "@/lib/drawers";
 import type { HomeState } from "@/lib/home-state";
 import { navigate } from "@/lib/router";
 import { formatChange, formatCount, formatDayLabel } from "@/lib/time-words";
@@ -12,11 +12,13 @@ import { isUnusual, type UsualRange } from "@/lib/usual-range";
 import { AgentsTable } from "./usage/agents-table";
 import { ChartCard, DailyChart, type KeyItem } from "./usage/daily-chart";
 import { useAgentRows, useDaily, usePeople, usePeriodTotals, useTools } from "./usage/data";
-import type { ChartDay, Daily, PeopleSort, PeriodTotals, Read } from "./usage/model";
+import type { ChartDay, Daily, FailureCause, PeopleSort, PeriodTotals, Read } from "./usage/model";
+import { useFailedSpend } from "./spend/data";
 import { PeopleTable } from "./usage/people-table";
 import { CoverageNotes, EmptyLine, LoadError, Loading, TableSkeleton, WarehouseDown } from "./usage/states";
 import { dayBounds, rangeWords, runsFilter, SectionHead } from "./usage/shared";
 import { ToolsView } from "./usage/tools-view";
+import { DEFINITIONS, Defined } from "./usage/obs-table";
 import { periodWords, spanLabel, usualWords, useUrlOption } from "./usage/words";
 
 const VIEWS = ["agents", "people", "tools"] as const;
@@ -24,10 +26,16 @@ type View = typeof VIEWS[number];
 const titles: Record<View, string> = { agents: "By agent", people: "By person", tools: "By tool" };
 const CHART_HEIGHT = 96;
 
-/** Days clearly outside the usual range, consecutive ones merged. Today can only be unusually busy, never quiet. */
-export function unusualRuns(days: ChartDay[], usual: UsualRange | undefined, agent?: string): WorthALookRow[] {
+/**
+ * Days clearly outside the usual range, consecutive ones merged. Today can only be unusually busy, never quiet. Nothing
+ * when most of the range is outside it: then the range itself has moved, and the headline says by how much.
+ */
+export function unusualRuns(days: ChartDay[], usual: UsualRange | undefined, pick: (day: string) => void): WorthALookRow[] {
   if (!usual) return [];
-  const odd = days.filter(day => day.inRange && isUnusual(day.runs, usual) && !(day.isToday && day.runs < usual.low));
+  const range = days.filter(day => day.inRange);
+  const odd = range.filter(day => isUnusual(day.runs, usual) && !(day.isToday && day.runs < usual.low));
+  const high = odd.filter(day => day.runs > usual.high).length;
+  if (Math.max(high, odd.length - high) > range.length / 2) return [];
   const groups: ChartDay[][] = [];
   for (const day of odd) {
     const last = groups.at(-1)?.at(-1);
@@ -38,18 +46,17 @@ export function unusualRuns(days: ChartDay[], usual: UsualRange | undefined, age
   const usually = `usually ${usualWords(usual, "count")}`;
   return groups
     .map(group => {
-      const high = group[0].runs > usual.high;
+      const above = group[0].runs > usual.high;
       const counts = group.map(day => formatCount(day.runs));
       const text = group.length === 1 ? `${counts[0]} runs (${usually}).`
         : group.length === 2 ? `${counts[0]} and ${counts[1]} runs (${usually}).`
-        : `Runs were ${high ? "above" : "below"} your usual ${usualWords(usual, "count")} on ${group.length} days in a row, ${high ? "up to" : "down to"} ${formatCount(high ? Math.max(...group.map(d => d.runs)) : Math.min(...group.map(d => d.runs)))}.`;
-      const first = dayBounds(group[0].day);
-      const last = dayBounds(group.at(-1)!.day);
+        : `Runs were ${above ? "above" : "below"} your usual ${usualWords(usual, "count")} on ${group.length} days in a row.`;
       const when = group.length === 1 ? formatDayLabel(group[0].day)
         : `${formatDayLabel(group[0].day)}–${formatDayLabel(group.at(-1)!.day)}`;
+      const peak = group.reduce((a, b) => (above ? b.runs > a.runs : b.runs < a.runs) ? b : a);
       const distance = Math.max(...group.map(day => Math.max(day.runs - usual.high, usual.low - day.runs) / (usual.high || 1)));
       return { distance, row: { key: group[0].day, when, text, days: group.map(day => day.day), action: {
-        label: "See runs", onClick: () => openDrawer("runs", runsFilter(first.since, last.until, agent)),
+        label: `Show ${peak.isToday ? "today" : formatDayLabel(peak.day)}`, onClick: () => pick(peak.day),
       } } };
     })
     .sort((a, b) => b.distance - a.distance)
@@ -63,10 +70,12 @@ function useRangeKey(days: ChartDay[] | undefined) {
 }
 
 /** The figures beside a chart: a skeleton while loading, nothing when the totals can't be read at all. */
-function figure(totals: Read<PeriodTotals>, value: (t: PeriodTotals) => ReactNode, note?: (t: PeriodTotals) => ReactNode) {
+function figure(totals: Read<PeriodTotals>, value: (t: PeriodTotals) => ReactNode,
+  { compare, note }: { compare?: (t: PeriodTotals) => ReactNode; note?: (t: PeriodTotals) => ReactNode } = {}) {
   const data = totals.data;
   if (!data) return { value: totals.loading ? <Skeleton className="h-6 w-24 rounded-none" /> : "–" };
-  return { value: value(data), note: data.comparable ? note?.(data) : undefined };
+  // A comparison needs a complete previous period. A plain note always shows.
+  return { value: value(data), note: note?.(data) ?? (data.comparable ? compare?.(data) : undefined) };
 }
 
 function RunsCard({ state, daily, totals }: { state: HomeState; daily: Read<Daily>; totals: Read<PeriodTotals> }) {
@@ -84,11 +93,16 @@ function RunsCard({ state, daily, totals }: { state: HomeState; daily: Read<Dail
   ];
   const rows = (days ?? []).map(day => ({ ...day, before: day.inRange ? 0 : day.runs, during: day.inRange ? day.runs : 0 }));
   const usual = daily.data?.usual.runs;
-  const worth = !state.day && days ? unusualRuns(days, usual, state.agent) : [];
+  const worth = !state.day && days ? unusualRuns(days, usual, state.setDay) : [];
+  const nothing = !!totals.data && !totals.data.current.runs && !totals.data.previous.runs;
+  // A scheduled agent's runs have no person: say so rather than show a lonely zero.
+  const nobody = (d: PeriodTotals) => !d.current.people && d.current.runs > 0;
   const t = (n: number) => formatCount(n);
+  // No comparison while there's nothing in either period: "0, same as before" says nothing.
+  const change = (now: number, then: number) => now || then ? formatChange(now, then, { then: words.then, kind: "count" }) : undefined;
   let chart: ReactNode;
   if (daily.unavailable) {
-    chart = <WarehouseDown what="Runs by day and the breakdowns below" onRetry={daily.reload} height={CHART_HEIGHT + 24}
+    chart = <WarehouseDown what="Daily runs and the breakdowns by agent, person and tool" onRetry={daily.reload} height={CHART_HEIGHT + 24}
       kept={totals.data?.source === "runIndex" ? "The totals beside this come straight from your runs." : undefined} />;
   } else if (daily.error) {
     chart = <LoadError what="Runs a day" error={daily.error} onRetry={daily.reload} />;
@@ -98,20 +112,26 @@ function RunsCard({ state, daily, totals }: { state: HomeState; daily: Read<Dail
     chart = (
       <DailyChart rows={rows} height={CHART_HEIGHT + 24} ariaLabel="Runs a day"
         series={[{ key: "before", tone: "muted" }, { key: "during", tone: "strong" }]}
-        max={Math.max(0, ...days.map(day => day.runs))} usual={usual}
+        max={Math.max(0, ...days.map(day => day.runs))} usual={usual} showUsual={!!hover}
         highlight={hover} picked={state.day} onPick={state.setDay}
-        tooltip={row => `${formatDayLabel(row.day)} · ${t(row.runs)} runs${usual ? ` · usually ${usualWords(usual, "count")}` : ""}`} />
+        empty={nothing ? "No runs yet. They show up here once an agent answers someone." : undefined}
+        emptyAction={nothing && <InlineLink to="start">Get started</InlineLink>}
+        tooltip={row => row.isToday ? `Today so far · ${t(row.runs)} runs`
+          : `${formatDayLabel(row.day)} · ${t(row.runs)} runs${usual ? ` · usually ${usualWords(usual, "count")}` : ""}`} />
     );
   }
   return (
     <>
       <ChartCard
         title="Runs a day"
-        keyItems={days ? keyItems : undefined}
+        keyItems={days?.some(day => day.runs > 0) ? keyItems : undefined}
         figures={[
-          { label: "Runs", ...figure(totals, d => t(d.current.runs), d => formatChange(d.current.runs, d.previous.runs, { then: words.then, kind: "count" })) },
-          { label: "Sessions", ...figure(totals, d => t(d.current.sessions)) },
-          { label: "People", ...figure(totals, d => t(d.current.people), d => formatChange(d.current.people, d.previous.people, { then: words.then, kind: "count" })) },
+          { label: <Defined tip={DEFINITIONS.runs}>Runs</Defined>, ...figure(totals, d => t(d.current.runs), { compare: d => change(d.current.runs, d.previous.runs) }) },
+          { label: <Defined tip={DEFINITIONS.sessions}>Sessions</Defined>, ...figure(totals, d => t(d.current.sessions), { compare: d => change(d.current.sessions, d.previous.sessions) }) },
+          { label: <Defined tip={DEFINITIONS.people}>People</Defined>, ...figure(totals, d => nobody(d) ? "–" : t(d.current.people), {
+            note: d => nobody(d) ? "Its runs aren't tied to a person" : undefined,
+            compare: d => change(d.current.people, d.previous.people),
+          }) },
         ]}
         below={<>
           {days && changes.length > 0 && (
@@ -168,12 +188,18 @@ function PeopleView({ state, totals }: { state: HomeState; totals?: PeriodTotals
 
 function ToolsSection({ state, comparable }: { state: HomeState; comparable: boolean }) {
   const tools = useTools(state, true);
+  // Link each tool to the issue most of its failed runs belong to. The Issues tab raises it; this only points there.
+  const failed = useFailedSpend(state);
+  const issues = new Map<string, FailureCause>();
+  for (const cause of [...(failed.data?.causes ?? [])].sort((a, b) => a.failedRuns - b.failedRuns)) {
+    if (cause.tool) issues.set(cause.tool, cause);
+  }
   if (tools.unavailable) return null;
   if (tools.error) return <LoadError what="By tool" error={tools.error} onRetry={tools.reload} />;
   if (!tools.data) return <><TableSkeleton /><Loading what="tools" /></>;
   return (
     <>
-      <ToolsView state={state} data={tools.data} comparable={comparable} />
+      <ToolsView state={state} data={tools.data} comparable={comparable} issues={issues} />
       {!tools.data.rows.length && <div className="mt-4"><EmptyLine>No tool calls {rangeWords(state)}.</EmptyLine></div>}
     </>
   );
@@ -184,10 +210,12 @@ export function UsageTab({ state }: { state: HomeState }) {
   const daily = useDaily(state);
   const totals = usePeriodTotals(state);
   const comparable = totals.data?.comparable ?? true;
+  // A brand-new account has nothing to break down: the card above says so once.
+  const nothing = !!totals.data && !totals.data.current.runs && !totals.data.previous.runs;
   return (
     <div className="flex flex-col">
       <RunsCard state={state} daily={daily} totals={totals} />
-      {!daily.unavailable && (
+      {!daily.unavailable && !nothing && (
         <section className="mt-8" aria-label={titles[view]}>
           <SectionHead title={titles[view]}>
             <ToggleGroup aria-label="Break down by" value={[view]} onValueChange={value => setView(value[0] as View)}>
