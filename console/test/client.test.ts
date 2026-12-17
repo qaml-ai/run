@@ -154,7 +154,7 @@ it("reads titles for at most three distinct sessions at once", async () => {
 const recorded: RecordedRun = {
   id: "recorded", sessionId: "s", agent: "support", actor: "web", personId: "p", status: "completed",
   startedAt: window.since, endedAt: window.since + 1000, durationMs: 1000, costUsd: .01, model: "m",
-  configHash: "h", errorCode: null, errorSummary: null,
+  configHash: "h", errorCode: null, errorSummary: null, failedTools: ["refund"], errorCategory: "timeout",
 };
 const recordedPage: RecordedRuns = {
   runs: [recorded], total: 2, byAgent: { support: 2 },
@@ -199,7 +199,7 @@ it("caps recorded pages, remembers sessions and locates missing ids without boun
   await waitFor(() => expect(result.current.total).toBe(2));
   expect(find).toHaveBeenCalledWith({ issue: "timeout", limit: 1000, offset: 0 }, expect.any(AbortSignal));
   expect(result.current.byAgent).toEqual(recordedPage.byAgent);
-  expect(result.current.runs[0]).toMatchObject({ id: "recorded", failedTools: [], errorCategory: null });
+  expect(result.current.runs[0]).toMatchObject({ id: "recorded", failedTools: ["refund"], errorCategory: "timeout" });
   expect(await locateRun("recorded")).toEqual({ sessionId: "s" });
   expect(find).toHaveBeenCalledTimes(1);
   find.mockResolvedValueOnce({ ...recordedPage, runs: [] }).mockRejectedValueOnce(new Error("offline"));

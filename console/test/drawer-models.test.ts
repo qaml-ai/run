@@ -48,26 +48,30 @@ it("accepts ISO times and repeated or comma-separated statuses, ignoring malform
 const recorded: RecordedRun = {
   id: "r", sessionId: "s", agent: "orders", personId: "p", actor: "web", status: "failed",
   startedAt: 0, endedAt: 500, durationMs: 500, costUsd: .02, model: "m", configHash: "h",
-  errorCode: "timeout", errorSummary: "Timed out",
+  errorCode: "timeout", errorSummary: "Timed out", failedTools: [], errorCategory: null,
 };
 const failed = fromRecordedRun(recorded);
 
-it("uses the failed tool and category from the index, and explains recovered failures", () => {
+it("gives the same run one reason from the index and the warehouse, including after recovery", () => {
+  const failedTools = ["create_refund", "lookup"];
   const indexed = fromRun({
     ...recorded, sessionKey: "orders", sessionDeleted: false, goals: [], billingMode: "platform", providerError: null,
-    failedTools: ["refund", "lookup"], error: { layer: "tool", category: "timeout", retryable: true, rawCode: "" },
+    failedTools, error: { layer: "tool", category: "timeout", retryable: true, rawCode: "" },
     inputTokens: 100, outputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0, vmMs: 0, activeMs: 500,
     firstTokenMs: null, firstToolMs: null, toolStepCount: 2, toolErrorCount: 2, filesChangedCount: 0,
     experimentId: null, experimentArm: null,
   });
+  const warehouse = fromRecordedRun({ ...recorded, failedTools, errorCategory: "timeout" });
   expect(indexed.sessionKey).toBe("orders");
-  expect(runReason(indexed)).toBe("refund timed out");
-  expect(runReason({ ...indexed, errorCategory: "tool_denied" })).toBe("refund was denied");
-  expect(runReason({ ...indexed, errorCategory: "mcp_error" })).toBe("refund failed");
-  expect(runReason({ ...indexed, errorCategory: null })).toBe("refund failed");
-  expect(runReason({ ...indexed, status: "completed" })).toBe("Finished after refund failed");
-  expect(runReason({ ...indexed, status: "cancelled" })).toBeUndefined();
-  expect(runReason({ ...indexed, status: "running" })).toBeUndefined();
+  for (const row of [indexed, warehouse]) {
+    expect(runReason(row)).toBe("create_refund timed out");
+    expect(runReason({ ...row, status: "completed" })).toBe("create_refund failed along the way");
+    expect(runReason({ ...row, status: "cancelled" })).toBeUndefined();
+    expect(runReason({ ...row, status: "running" })).toBeUndefined();
+  }
+  expect(runReason({ ...indexed, errorCategory: "tool_denied" })).toBe("create_refund was denied");
+  expect(runReason({ ...indexed, errorCategory: "mcp_error" })).toBe("create_refund failed");
+  expect(runReason({ ...indexed, errorCategory: null })).toBe("create_refund failed");
   expect(runReason({ ...failed, status: "completed" })).toBeUndefined();
 });
 
@@ -93,7 +97,7 @@ it("groups by local midnight newest day first without reordering a day's runs", 
 });
 
 it("formats runs in seconds and steps with tenths or whole minutes and seconds", () => {
-  expect([null, 4000, 2350, 10_000, 65_900].map(formatTook)).toEqual(["–", "4s", "2.4s", "10s", "66s"]);
+  expect([null, 420, 1000, 2350, 4000, 10_000, 65_900].map(formatTook)).toEqual(["–", "0.4s", "1s", "2s", "4s", "10s", "66s"]);
   expect([300, 30_000, 60_000, 64_000, 119_900].map(formatStepTook)).toEqual(["0.3s", "30.0s", "1m 0s", "1m 4s", "2m 0s"]);
 });
 
@@ -118,14 +122,17 @@ function step(id: string, offset: number, durationMs: number, fields: Partial<St
   };
 }
 
-const refund = { kind: "tool", parentId: "m3", toolName: "create_refund", ok: false, errorSummary: "Timed out" } as const;
+const refund = {
+  kind: "tool", parentId: "m3", toolName: "create_refund", ok: false, errorSummary: "Timed out",
+  errorRawCode: "ETIMEDOUT", errorCategory: "timeout", errorRetryable: true,
+} as const;
 const steps = [
   step("m1", 100, 300, { model: "anthropic/claude-haiku-4-5", costUsd: .0009 }),
   step("m2", 400, 1800, { costUsd: .0153 }),
   step("t1", 2200, 400, { kind: "tool", parentId: "m2", toolName: "get_order_status" }),
-  step("m3", 2600, 1600, { costUsd: .0157 }),
+  step("m3", 2600, 1600, { costUsd: .0157, inputTokens: 1234, cacheReadTokens: 800, outputTokens: 50 }),
   step("t2", 4200, 30_000, refund),
-  step("t3", 34_200, 30_000, { ...refund, retryOf: "t2", attempt: 2 }),
+  step("t3", 34_200, 30_000, { ...refund, retryOf: "t2", attempt: 2, errorRetryable: false }),
   step("m4", 64_200, 1400, { costUsd: .0163 }),
   step("t4", 65_600, 400, { kind: "tool", parentId: "m4", toolName: "handoff_to_human" }),
 ];
@@ -155,9 +162,11 @@ it("links the sample's timed steps to history by id, keeping both failed attempt
     { name: "claude-haiku-4-5", offsetMs: 100, durationMs: 300, costUsd: .0009, costStatus: "billed" },
     { name: "sonnet", text: "Called get_order_status" },
     { name: "get_order_status", input: "{}", result: "Paid\nDetails", text: "Paid", textTone: "muted", failed: false },
-    { name: "sonnet", text: "Called create_refund twice" },
-    { name: "create_refund", input: "first", failed: true, retry: false, text: "Timed out", textTone: "ink" },
-    { name: "create_refund", input: "again", failed: true, retry: true, offsetMs: 34_200, durationMs: 30_000, error: "Timed out" },
+    { name: "sonnet", text: "Called create_refund", tokens: { input: 1234, cached: 800, output: 50 } },
+    { name: "create_refund", input: "first", failed: true, retry: false, text: "Timed out", textTone: "ink",
+      errorDetail: "ETIMEDOUT · timeout · can be retried" },
+    { name: "create_refund", input: "again", failed: true, retry: true, offsetMs: 34_200, durationMs: 30_000, error: "Timed out",
+      errorDetail: "ETIMEDOUT · timeout · not retryable" },
     { name: "sonnet", text: "Called handoff_to_human" },
     { name: "handoff_to_human", result: "Sent", durationMs: 400, costUsd: 0 },
     { key: "reply", kind: "reply", name: "", text: "“Handed off. Done.”", textTone: "ink" },
@@ -194,15 +203,28 @@ it("orders ties by id, labels model failures, clips replies and never reports ne
   const final = step("b", 0, 1, { costUsd: .09 });
   const result = buildRunSteps({ run: { ...run, text: "x".repeat(281) }, messages: [], steps: [final, failedModel] });
   expect(result.rows[1]).toMatchObject({ failed: true, text: "Busy", textTone: "error" });
-  expect(result.rows[2].text).toBeUndefined();
+  expect(result.rows[2].text).toBe("Wrote the reply");
   expect(result.rows[3]).toMatchObject({ kind: "reply", text: "“" + "x".repeat(279) + "…”" });
   expect(result.runningCostUsd).toBeNull();
 });
 
-it("omits the reply row when the run has no reply text", () => {
+it("omits the reply row for a completed run with no reply text", () => {
   for (const source of [steps, undefined]) {
     const result = buildRunSteps({ run: { ...run, text: "  " }, messages, steps: source });
     expect(result.rows.some(row => row.kind === "reply")).toBe(false);
+  }
+});
+
+it.each([
+  ["failed", "No reply. The run failed before the agent answered."],
+  ["cancelled", "No reply. The run was stopped before the agent answered."],
+] as const)("explains a %s run without a reply, with or without timed steps", (status, text) => {
+  const stopped = { ...run, status, text: " " };
+  const timed = buildRunSteps({ run: stopped, messages: [], steps: steps.slice(0, 2) });
+  expect(timed.rows[1].text).toBeUndefined();
+  expect(timed.rows[2].text).toBe(status === "failed" ? "The run failed after this call" : undefined);
+  for (const model of [timed, buildRunSteps({ run: stopped, messages: [] })]) {
+    expect(model.rows.at(-1)).toMatchObject({ kind: "reply", text, textTone: "muted" });
   }
 });
 

@@ -7,16 +7,16 @@ export type ListRun = {
 };
 
 function common(run: Run | RecordedRun) {
-  const { id, sessionId, agent, personId, actor, status, startedAt, durationMs, costUsd, errorCode } = run;
-  return { id, sessionId, agent, personId, actor, status, startedAt, durationMs, costUsd, errorCode };
+  const { id, sessionId, agent, personId, actor, status, startedAt, durationMs, costUsd, errorCode, failedTools } = run;
+  return { id, sessionId, agent, personId, actor, status, startedAt, durationMs, costUsd, errorCode, failedTools };
 }
 
 export function fromRun(run: Run): ListRun {
-  return { ...common(run), sessionKey: run.sessionKey, failedTools: run.failedTools, errorCategory: run.error?.category ?? null, errorSummary: null };
+  return { ...common(run), sessionKey: run.sessionKey, errorCategory: run.error?.category ?? null, errorSummary: null };
 }
 
 export function fromRecordedRun(run: RecordedRun): ListRun {
-  return { ...common(run), failedTools: [], errorCategory: null, errorSummary: run.errorSummary };
+  return { ...common(run), errorCategory: run.errorCategory, errorSummary: run.errorSummary };
 }
 
 export function byLocalDay(runs: ListRun[]): { day: string; runs: ListRun[] }[] {

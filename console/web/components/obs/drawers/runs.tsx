@@ -93,7 +93,7 @@ export function RunsDrawer({ value }: { value: string }) {
     body = <DrawerSkeleton />;
   } else if (!list.runs.length) {
     body = filtered
-      ? <DrawerMessage action={<InlineLink onClick={() => setUi({ shown: PAGE })}>Clear filters</InlineLink>}>No runs match these filters.</DrawerMessage>
+      ? <DrawerMessage action={!allTotal && <InlineLink onClick={() => setUi({ shown: PAGE })}>Clear filters</InlineLink>}>No runs match these filters.</DrawerMessage>
       : <p className="text-muted-foreground text-[13px]/5">Nothing matched {whenPhrase(window)}. Pick a longer range on Home to look further back.</p>;
   } else {
     body = (

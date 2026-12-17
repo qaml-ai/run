@@ -120,7 +120,8 @@ export function RunDrawer({ value: runId }: { value: string }) {
   const reason = runReason({
     ...(known?.run ? fromRun(known.run) : {
       id: runId, sessionId: session ?? "", agent: agent ?? "", personId: "", actor: run.actor ?? "", startedAt: run.startedAt,
-      durationMs: model.durationMs, costUsd: run.usage.costUsd, errorCategory: null, errorCode: run.error?.code ?? null,
+      durationMs: model.durationMs, costUsd: run.usage.costUsd, errorCode: run.error?.code ?? null,
+      errorCategory: steps.data?.steps.find(step => step.kind === "tool" && !step.ok)?.errorCategory || null,
       errorSummary: run.error?.message ?? null,
       failedTools: [...new Set(run.toolSteps.filter(step => !step.ok).map(step => step.name))],
     }),
