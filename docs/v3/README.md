@@ -169,9 +169,20 @@ sessions. `failures24h.runs` and `failures24h.sessions` cover the whole account.
   or `kind: "tool"`. The first page includes the tool calls. For more model
   receipts, pass `nextResponseOffset` as `responseOffset` until absent.
 - `POST /v3/runs` takes `input` for one stateless run. It creates no session.
-- Events are JSON pages. `camelrun v3 sessions events ticket-41 --follow` polls
-  them live. See the [v2 API](../../v2/docs/API_V2.md) for SSE and details of
-  shared config fields, run options, schedules and limits.
+- `GET /v3/sessions/{session}/events` returns JSON pages by default. Use
+  `after=latest` on a JSON request to get the current `nextAfter`. To stream
+  from there, pass that number as `after` when opening SSE. SSE does not
+  accept `after=latest`. The MCP tool `list_events`
+  returns pages and `camelrun v3 sessions events ticket-41 --follow` polls them.
+- Send `Accept: text/event-stream` for SSE. Add `follow=1` to stay connected
+  across idle periods. With `runId`, the stream ends on completion, failure,
+  cancellation or input required. Resume after a non-negative sequence with
+  `after` or `Last-Event-ID` (takes precedence). Each frame uses the sequence
+  as `id`, the v3 type as `event` and the JSON event record as `data`.
+  Expect heartbeat comments every 10 seconds and reconnect after the
+  four-minute lease. The same options work under `/console/v3`.
+- See the [v2 API](../../v2/docs/API_V2.md) for shared config fields, run
+  options, schedules and limits.
 
 ### Handoffs
 
@@ -401,7 +412,7 @@ MCP omits session tokens. The OpenAPI operation IDs match the tool names.
 | `POST /v3/sessions/{session}/runs/{runId}/cancel` | `cancel_session_run` | Cancel an open run |
 | `POST /v3/sessions/{session}/runs/{runId}/replay` | `replay_run` | Replay a recorded run |
 | `POST /v3/sessions/{session}/abort` | `abort_session` | Stop work in this session |
-| `GET /v3/sessions/{session}/events` | `list_events` | Read a JSON event page |
+| `GET /v3/sessions/{session}/events` | `list_events` | Read a JSON event page or stream SSE over HTTP |
 | `GET /v3/sessions/{session}/history` | `get_history` | Read messages |
 | `POST /v3/sessions/{session}/import-history` | `import_history` | Import messages |
 | `POST /v3/sessions/{session}/compact` | `compact_session` | Summarize earlier messages |
