@@ -58,7 +58,7 @@ export function GoalsTable({ rows, loading, failed, onRetry, vs, agent, when, on
             <TableHead>How it's counted</TableHead>
             {runsDiffer && <TableHead numeric>Runs</TableHead>}
             <TableHead numeric>Reached</TableHead>
-            <TableHead numeric>{runsDiffer ? "Rate" : "Share of runs"}</TableHead>
+            <TableHead numeric>{runsDiffer ? "Rate" : "Share"}</TableHead>
             <TableHead numeric>{vs}</TableHead>
           </TableRow>
         </TableHeader>

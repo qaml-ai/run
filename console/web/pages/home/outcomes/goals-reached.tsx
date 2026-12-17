@@ -52,7 +52,10 @@ function Chart({ daily, now, highlight, onPick }: {
   }));
   const ticks = rateTicks([...rows.map(r => r.rate), daily.usual?.low ?? null, daily.usual?.high ?? null]);
   const many = rows.length > 14;
-  const tickDays = rows.filter((_, i) => !many || i === rows.length - 1 || i % 5 === 0 && i < rows.length - 3).map(r => r.day);
+  // Two weeks label every other day back from the last, so labels never crowd at 1280; a month labels every fifth.
+  const last = rows.length - 1;
+  const tickDays = rows.filter((_, i) => many ? i === last || i % 5 === 0 && i < last - 2 : rows.length <= 10 || (last - i) % 2 === 0)
+    .map(r => r.day);
   const square = (tone: string) => ({ cx, cy }: { cx?: number; cy?: number }) =>
     cx == null || cy == null ? <g /> : <rect x={cx - 4} y={cy - 4} width={8} height={8} fill={tone} />;
   const faded = (day: string) => !!highlight?.length && !highlight.includes(day);
@@ -71,7 +74,7 @@ function Chart({ daily, now, highlight, onPick }: {
           if (row?.inRange) onPick(row.day);
         }}>
         <CartesianGrid vertical={false} strokeDasharray="4 3" />
-        <XAxis {...xAxisProps()} dataKey="day" ticks={tickDays} interval={many ? 0 : "preserveStartEnd"} minTickGap={10}
+        <XAxis {...xAxisProps()} dataKey="day" ticks={tickDays} interval={0}
           padding={{ left: 14, right: 14 }}
           tickFormatter={day => formatDayLabel(day, now)} />
         <YAxis {...yAxisProps({ side: "left" })} domain={[ticks[0], ticks.at(-1)!]} ticks={ticks} tickFormatter={percentTick(ticks)} />
