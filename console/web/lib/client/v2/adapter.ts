@@ -1,4 +1,3 @@
-import { SQL_MAX_LIMIT as sqlLimit, SQL_MAX_QUERY_CHARS } from "../../../../../v2/shared/observability";
 import { HEAD_LIMIT, useAgentIndex, type AgentIndexState } from "../../agent-index";
 import { api as fetchApi, ApiError, type RunLimitsConfig } from "../../api";
 import { SQL_MAX_LIMIT, SQL_MAX_QUERY_CHARS } from "../../../../../v2/shared/observability";
@@ -14,6 +13,8 @@ import type {
 import { admissionDay, admissionDays, literal, runDay, runDays, timeFilter } from "./daily";
 import { API, agentHistory, agentRun, detail, experimentResults, withQuery } from "./paths";
 import type * as Wire from "./wire";
+
+const sqlLimit = SQL_MAX_LIMIT;
 
 async function request<T>(path: string, signal?: AbortSignal, body?: unknown) {
   try {
