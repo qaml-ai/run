@@ -17,7 +17,7 @@ const PreviewNav = lazyNamed(() => import("@/components/preview-nav"), "PreviewN
 // Settings has its own nav, but the same search and ⌘K as the rest of the preview (the same chunk as PreviewNav's).
 const SidebarSearch = lazyNamed(() => import("@/components/command-search"), "SidebarSearch");
 
-// The logo and account menu (including Turn off the preview) stay usable if this chunk fails.
+// The logo and account menu stay usable if this chunk fails.
 class PreviewNavBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
   state = { failed: false };
   static getDerivedStateFromError() { return { failed: true }; }
@@ -123,7 +123,7 @@ export function SidebarContent({ route, me, billing, current, overviewTo, setup,
       <div className="border-sidebar-border flex shrink-0 flex-col gap-1 border-t p-3">
         {/* A link to Billing in every state; Add credit lives in the page's notice, not here. */}
         <CreditRow billing={billing} />
-        <AccountMenu me={me} preview={preview} />
+        <AccountMenu me={me} />
       </div>
     </div>
   );

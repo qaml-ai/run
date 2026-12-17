@@ -173,6 +173,7 @@ describe("console shell routing", () => {
     keys?: ApiToken[];
   }) {
     const done = setup === "done";
+    localStorage.setItem(`camelrun.preview:${accountId ?? (teams ? teamMe().tenantId : "tnt_1")}`, "off");
     const tokens: ApiToken[] = keys ?? (done ? [
       { id: "key_1", name: "Backend", prefix: "cr_live_x", scopes: ["*"], createdAt: 1, lastUsedAt: null },
     ] : []);

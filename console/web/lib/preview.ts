@@ -7,10 +7,10 @@ type Identity = Pick<Me, "accountId" | "tenantId">;
 const key = (me: Identity) => `camelrun.preview:${nudgeAccount(me)}`;
 const enabled = "new-console";
 let identity: Identity;
-// Snapshot for this document. Other tabs pick up a change on their next load.
-let preference: string | null;
-export const isPreview = () => preference === enabled;
-const optedOut = () => preference === "off";
+// Default to the new console until we read an explicit "off" for this person.
+// Support can switch it with ?preview=off or ?preview=on. Other tabs pick it up on their next load.
+let preference: string | null | undefined;
+export const isPreview = () => preference !== "off";
 // <html data-preview> lets shared components take the new console's look in CSS (style.css's `preview:` variant).
 const mark = () => document.documentElement.toggleAttribute("data-preview", isPreview());
 
@@ -20,7 +20,6 @@ function subscribe(update: () => void) {
   return () => window.removeEventListener("popstate", update);
 }
 export const usePreview = () => useSyncExternalStore(subscribe, isPreview);
-export const usePreviewOptedOut = () => useSyncExternalStore(subscribe, optedOut);
 
 function save(me: Identity, on: boolean) {
   const value = on ? enabled : "off";

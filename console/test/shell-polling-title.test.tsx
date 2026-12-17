@@ -17,7 +17,10 @@ function mockSession(respond: (path: string) => Response | Promise<Response>) {
   }));
 }
 
-beforeEach(() => localStorage.setItem("camelrun:setup:tnt_test", "skipped"));
+beforeEach(() => {
+  localStorage.setItem("camelrun:setup:tnt_test", "skipped");
+  localStorage.setItem("camelrun.preview:tnt_test", "off");
+});
 afterEach(() => {
   cleanup();
   vi.useRealTimers();

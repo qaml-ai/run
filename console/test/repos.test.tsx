@@ -1,3 +1,4 @@
+import "./use-old-console";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { RepoBrowser } from "../web/components/repo-browser";
