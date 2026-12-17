@@ -10,6 +10,8 @@ import { MobileTopBar, NavSheet, SidebarContent, type SidebarProps } from "@/com
 import { AutoTopUpAlert } from "@/components/auto-top-up";
 import { BalanceAlert, balanceNoticeShows } from "@/components/billing-banner";
 import { V1MigrationBanner } from "@/components/v1-migration";
+import { consumePreview, usePreview } from "@/lib/preview";
+import { PageSpinner } from "@/components/page-spinner";
 import { ErrorAlert } from "@/components/common";
 import { IntegrationsHeader } from "@/components/console-nav";
 import { NavigationPrompt } from "@/components/navigation-prompt";
@@ -32,6 +34,7 @@ import "@fontsource-variable/figtree";
 import "@fontsource-variable/geist-mono";
 import "./style.css";
 
+consumePreview();
 reloadOnChunkError();
 syncSystemTheme();
 
@@ -49,6 +52,12 @@ const StatusPanel = lazy(() =>
     }),
   ),
 );
+const HomePage = lazyNamed(() => import("@/pages/home/home"), "HomePage");
+const AgentsListPage = lazyNamed(() => import("@/pages/agents-next/list"), "AgentsListPage");
+const AgentDetailPage = lazyNamed(() => import("@/pages/agents-next/agent"), "AgentDetailPage");
+const SessionsListPage = lazyNamed(() => import("@/pages/sessions/list"), "SessionsListPage");
+const SessionPage = lazyNamed(() => import("@/pages/sessions/session"), "SessionPage");
+const DrawerHost = lazyNamed(() => import("@/components/obs/drawer-host"), "DrawerHost");
 const NotFound = lazyNamed(() => import("@/components/not-found"), "NotFound");
 const AccountPage = lazyNamed(() => import("@/pages/account"), "AccountPage");
 const AccountEmailRoute = lazyNamed(() => import("@/pages/account-email"), "AccountEmailRoute");
@@ -79,14 +88,6 @@ const SETUP_POLL_MS = 30_000;
 function Spinner() {
   return (
     <div className="text-muted-foreground flex h-dvh items-center justify-center">
-      <Loader2 className="animate-spin" />
-    </div>
-  );
-}
-
-function PageSpinner() {
-  return (
-    <div className="text-muted-foreground flex min-h-[40dvh] items-center justify-center">
       <Loader2 className="animate-spin" />
     </div>
   );
@@ -202,6 +203,7 @@ const pageWidth = (route: Route, starting: boolean) =>
   starting ? "max-w-3xl" : route.area === "settings" ? "max-w-4xl" : undefined;
 
 function Console({ me }: { me: Me }) {
+  const preview = usePreview();
   setSetupAccount(me.tenantId);
   setAgentIndexAccount(me.tenantId);
   const path = usePath();
@@ -226,12 +228,12 @@ function Console({ me }: { me: Me }) {
     dispatchEvent(new PopStateEvent("popstate"));
   }, [search]);
 
-  const redirect = redirectFor(path, search, location.hash);
+  const redirect = redirectFor(path, search, location.hash, { preview });
   useLayoutEffect(() => {
     if (redirect) navigate(redirect, { replace: true });
   }, [redirect]);
 
-  const route = routeFor(path);
+  const route = routeFor(path, { preview });
   const billing = useApi<Billing>("/v2/billing", 30_000);
   // The Agents item's count of agents whose latest run failed, from the console's one agent list. Agents waiting for a
   // reply don't count: that reply is mostly someone else's to give. The shell reads it once a minute; pages that show
@@ -270,7 +272,7 @@ function Console({ me }: { me: Me }) {
     setNamedPage(name ? { key: pageKey, name } : undefined);
   }, [pageKey]);
   const name = namedPage?.key === pageKey ? namedPage.name : undefined;
-  const title = atHome && !home ? "camelRun" : documentTitle(path, home === "start", name);
+  const title = atHome && !home ? "camelRun" : documentTitle(path, home === "start", name, { preview });
   useEffect(() => {
     document.title = title;
   }, [title]);
@@ -279,6 +281,16 @@ function Console({ me }: { me: Me }) {
 
   const page = starting ? (
     <GetStartedPage billing={billing.data} onboarding={onboarding} reloadBilling={billing.reload} />
+  ) : route.page === "home" ? (
+    <HomePage />
+  ) : route.page === "agents-next" ? (
+    <AgentsListPage />
+  ) : route.page === "agent-next" ? (
+    <AgentDetailPage slug={route.id!} />
+  ) : route.page === "sessions" ? (
+    <SessionsListPage />
+  ) : route.page === "session" ? (
+    <SessionPage id={route.id!} tab={route.tab} />
   ) : route.page === "overview" ? (
     <OverviewPage billing={billing.data} />
   ) : route.page === "agents" ? (
@@ -327,7 +339,8 @@ function Console({ me }: { me: Me }) {
     overviewTo: closed ? "" : "overview",
     setup: !closed && onboarding.loaded ? onboarding.code : undefined,
     starting,
-    needsYou: attention,
+    preview,
+    needsYou: preview ? undefined : attention,
   };
 
   return (
@@ -348,7 +361,7 @@ function Console({ me }: { me: Me }) {
           {/* Once Get started is closed: use camelRun from a coding tool. Desktop only, so not in the phone's nav sheet. */}
           <SidebarContent {...sidebar} nudge={<McpNudge account={account} eligible={!starting && closed} />} />
         </aside>
-        <MobileTopBar billing={billing.data} needsYou={attention} onOpenNav={() => setNavOpen(true)} />
+        <MobileTopBar billing={billing.data} needsYou={sidebar.needsYou} onOpenNav={() => setNavOpen(true)} />
         <NavSheet {...sidebar} open={navOpen} onOpenChange={setNavOpen} />
         <main id="main" tabIndex={-1} className="min-w-0 flex-1 outline-none">
           <div className="px-4 py-6 sm:px-6 lg:px-10 lg:py-8">
@@ -381,6 +394,7 @@ function Console({ me }: { me: Me }) {
             </div>
           </div>
         </main>
+        {preview && <PageErrorBoundary><Suspense fallback={null}><DrawerHost /></Suspense></PageErrorBoundary>}
         <NavigationPrompt />
       </div>
     </McpConnectProvider>

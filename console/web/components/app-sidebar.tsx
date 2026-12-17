@@ -6,7 +6,7 @@ import { RunLogo } from "@/components/ui/logo";
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import { AccountMenu } from "@/components/account-menu";
 import { CreditChip, CreditRow } from "@/components/billing-banner";
-import { FootNav, MainNav, SettingsNav } from "@/components/console-nav";
+import { FootNav, MainNav, PreviewNav, SettingsNav } from "@/components/console-nav";
 import type { Billing, Me } from "@/lib/api";
 import type { Route } from "@/lib/nav";
 import type { Step } from "@/lib/onboarding";
@@ -15,6 +15,7 @@ import { cn } from "@/lib/utils";
 
 export interface SidebarProps {
   route: Route;
+  preview?: boolean;
   me: Me;
   billing?: Billing;
   /** The `to` of the current main or settings item, if any. */
@@ -81,7 +82,7 @@ function SetupCard({ steps, active }: { steps?: Step[]; active: boolean }) {
 }
 
 /** The sidebar's whole column, for the desktop aside and the mobile sheet alike. */
-export function SidebarContent({ route, me, billing, current, overviewTo, setup, starting, needsYou, nudge, end }: SidebarProps & { end?: ReactNode }) {
+export function SidebarContent({ route, me, billing, current, overviewTo, setup, starting, needsYou, preview, nudge, end }: SidebarProps & { end?: ReactNode }) {
   return (
     <div className="flex h-full flex-col">
       <div className="flex h-14 shrink-0 items-center px-5">
@@ -96,7 +97,9 @@ export function SidebarContent({ route, me, billing, current, overviewTo, setup,
         ) : (
           <>
             <SetupCard steps={setup} active={starting} />
-            <MainNav current={current} overviewTo={overviewTo} needsYou={needsYou} />
+            {preview
+              ? <PreviewNav current={current} overviewTo={overviewTo} />
+              : <MainNav current={current} overviewTo={overviewTo} needsYou={needsYou} />}
             <div className="relative min-h-6 flex-1">{nudge}</div>
             <FootNav />
           </>
@@ -105,7 +108,7 @@ export function SidebarContent({ route, me, billing, current, overviewTo, setup,
       <div className="border-sidebar-border flex shrink-0 flex-col gap-1 border-t p-3">
         {/* A link to Billing in every state; Add credit lives in the page's notice, not here. */}
         <CreditRow billing={billing} />
-        <AccountMenu me={me} />
+        <AccountMenu me={me} preview={preview} />
       </div>
     </div>
   );

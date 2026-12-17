@@ -120,6 +120,16 @@ edited; motifs pause offscreen and paint a still frame under reduced motion.
   2,000 most recently active. No list stops silently: one that holds only part of an account says so with both counts,
   and Agents' search then asks the server, which finds any agent by the start of its name.
 
+## New console preview
+
+Open any console URL with `?preview=on` to try it in this browser. Use `?preview=off` or **Turn off the preview**
+in the account menu to go back. Home keeps its range, agent and day across Overview, Usage, Spend, Issues and
+Outcomes. `agents/:slug` opens an agent (the API's definition), `sessions/:id` a session (the API's agent).
+Pages use `web/lib/client/` for reads and `web/components/obs/` for shared controls and the detail drawer.
+Charts use `ObsChart` and its presets in `components/obs/chart.tsx`. See Charts in the gallery.
+Pages share `OpenIssuesSection`, `ActivityGrid`, `ConfigMarkers` with `useConfigChanges`, and `WorthALook` with
+the usual ranges in `web/lib/usual-range.ts`.
+
 ## Components: which to use
 
 - **Page tops.** `PageHeader` on a list page: title, an `InfoTip`, one plain sentence (no links), at most one primary

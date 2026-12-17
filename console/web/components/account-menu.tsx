@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { ChevronsUpDown, Loader2, LogOut, Rocket, Settings, SquareTerminal, UserPlus } from "lucide-react";
+import { ChevronsUpDown, FlaskConicalOff, Loader2, LogOut, Rocket, Settings, SquareTerminal, UserPlus } from "lucide-react";
 import { Avatar, AvatarFallback, initials } from "@/components/ui/avatar";
 import {
   DropdownMenu,
@@ -16,6 +16,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { useMcpConnect } from "@/components/mcp-connect";
 import { AccountMark, accountDetail, accountName } from "@/components/signed-in-as";
 import { api, type Me } from "@/lib/api";
+import { setPreview } from "@/lib/preview";
 import { SETTINGS_ITEM } from "@/lib/nav";
 import { navigate } from "@/lib/router";
 import { isAdmin, listTeams, namedAfter, plural, ROLE_LABELS, switchTeam, teamLabel, teamsOn, type TeamSummary } from "@/lib/team";
@@ -42,7 +43,7 @@ const teamName = (name: string | undefined) => teamLabel(name) ?? "Unnamed team"
  * as teams from before names were), so you always know whose agents you're looking at. Someone on more than one team
  * also gets the list of their teams in the menu, to switch between; with one team, there's no list.
  */
-export function AccountMenu({ me }: { me: Me }) {
+export function AccountMenu({ me, preview }: { me: Me; preview?: boolean }) {
   const name = accountName(me);
   const detail = accountDetail(me);
   const several = teamsOn(me) && (me.teamCount ?? 1) > 1;
@@ -149,6 +150,12 @@ export function AccountMenu({ me }: { me: Me }) {
           <DropdownMenuItem onClick={() => connect.open()}>
             <SquareTerminal aria-hidden="true" />
             Add to your coding tool
+          </DropdownMenuItem>
+        )}
+        {preview && (
+          <DropdownMenuItem onClick={() => setPreview(false)}>
+            <FlaskConicalOff aria-hidden="true" />
+            Turn off the preview
           </DropdownMenuItem>
         )}
         <DropdownMenuSeparator />

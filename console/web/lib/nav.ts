@@ -62,7 +62,14 @@ export const AGENT_TABS = ["runs", "evals", "files", "schedules", "settings"] as
 /** A repository's page has URL tabs; no tab is Files. */
 export const REPO_TABS = ["files", "history"] as const;
 
+export const HOME_TABS = {
+  overview: "Overview", usage: "Usage", spend: "Spend", issues: "Issues", outcomes: "Outcomes",
+} as const;
+export type HomeTab = keyof typeof HOME_TABS;
+type Options = { preview?: boolean };
+
 export type Page =
+  | "home" | "agents-next" | "agent-next" | "sessions" | "session"
   | "overview" | "start" | "agents" | "agent" | "evals" | "usage" | "experiments" | "definitions" | "repos" | "repo"
   | "channels" | "webhooks" | "credentials" | "account" | "api-keys" | "models" | "billing" | "team" | "not-found";
 
@@ -77,6 +84,7 @@ export interface Route {
   /** The agent's or repository's id, and its URL tab. */
   id?: string;
   tab?: string;
+  homeTab?: HomeTab;
   /** The place, for the browser tab's title. */
   title: string;
 }
@@ -100,9 +108,24 @@ export function inviteToken(path: string): string | undefined {
 }
 
 /** What a path (relative to /console/, no trailing slash) shows. Unknown paths are not found. */
-export function routeFor(path: string): Route {
+export function routeFor(path: string, { preview = false }: Options = {}): Route {
   const [section = "", id, tab, ...extra] = path.split("/");
   if (extra.length) return NOT_FOUND;
+  if (preview) {
+    const homeTab = (path || "overview") as HomeTab;
+    if (Object.hasOwn(HOME_TABS, homeTab)) {
+      const title = homeTab === "overview" ? "Home" : `${HOME_TABS[homeTab]} · Home`;
+      return { page: "home", area: "console", nav: "", homeTab, title };
+    }
+    if (path === "agents") return { page: "agents-next", area: "console", nav: "agents", title: "Agents" };
+    if (section === "agents" && id && tab === undefined) {
+      return { page: "agent-next", area: "console", nav: "agents", id, title: "Agents" };
+    }
+    if (path === "sessions") return { page: "sessions", area: "console", nav: "sessions", title: "Sessions" };
+    if (section === "sessions" && id && (tab === undefined || (AGENT_TABS as readonly string[]).includes(tab))) {
+      return { page: "session", area: "console", nav: "sessions", id, tab, title: "Sessions" };
+    }
+  }
   const one = (page: Page, nav: string | undefined, title: string): Route =>
     id === undefined ? { page, area: "console", nav, title } : NOT_FOUND;
   switch (section) {
@@ -177,7 +200,30 @@ function movedSettingsPage(value: string | null) {
  * `path` is relative to /console/, `search` includes its `?`. The query always travels along
  * (Stripe's checkout returns to /console/billing?checkout=…).
  */
-export function redirectFor(path: string, search: string, hash = ""): string | undefined {
+export function redirectFor(path: string, search: string, hash = "", { preview = false }: Options = {}): string | undefined {
+  if (preview) {
+    if (/^agents\/(agt_[^/]*|[^/]+\/[^/]+)$/.test(path)) return path.replace(/^agents/, "sessions") + search + hash;
+    const query = new URLSearchParams(search);
+    if (path === "agents" && query.has("show")) {
+      if (query.get("show") === "needs-you") query.set("show", "waiting");
+      return withQuery("sessions", query) + hash;
+    }
+    if (path === "definitions") {
+      const slug = query.get("edit");
+      query.delete("edit");
+      return withQuery(slug ? `agents/${encodeURIComponent(slug)}` : "agents", query) + hash;
+    }
+    if (path === "usage" && query.has("days")) {
+      const days = query.get("days");
+      query.delete("days");
+      if (days === "1" || days === "30") query.set("range", days === "1" ? "today" : "30d");
+      else query.delete("range");
+      return withQuery(path, query) + hash;
+    }
+  } else {
+    if (/^sessions(?:\/[^/]+(?:\/[^/]+)?)?$/.test(path)) return path.replace(/^sessions/, "agents") + search + hash;
+    if (["spend", "issues", "outcomes"].includes(path)) return "usage" + search + hash;
+  }
   const [section, id] = path.split("/");
   // Needs you became Waiting: old links open the Waiting filter.
   if (path === "agents") {
@@ -210,10 +256,10 @@ export function redirectFor(path: string, search: string, hash = ""): string | u
 }
 
 /** The browser tab's title: the page's place, then camelRun ("API keys · camelRun"). */
-export function documentTitle(path: string, home = false, name?: string) {
-  const route = routeFor(path);
+export function documentTitle(path: string, home = false, name?: string, options?: Options) {
+  const route = routeFor(path, options);
   // A named page's tab leads, so its browser tabs tell apart: "Runs · support-triage · Agents · camelRun".
-  const tab = name && route.tab ? TAB_TITLES[route.tab] : undefined;
+  const tab = name && route.page !== "session" && route.tab ? TAB_TITLES[route.tab] : undefined;
   return [tab, name, home ? "Get started" : route.title, "camelRun"].filter(Boolean).join(" · ");
 }
 

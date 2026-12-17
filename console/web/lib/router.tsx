@@ -73,10 +73,10 @@ function ask(guard: Guard, proceed: () => void) {
   }, guard);
 }
 
-function go(to: string, replace: boolean) {
+function go(to: string, replace: boolean, state?: Record<string, unknown>) {
   const url = BASE + to;
-  if (replace) history.replaceState(stamped(null, position), "", url);
-  else history.pushState(stamped(null, ++position), "", url);
+  if (replace) history.replaceState(stamped(state, position), "", url);
+  else history.pushState(stamped(state, ++position), "", url);
   lastUrl = here();
   internal = true;
   try {
@@ -86,10 +86,10 @@ function go(to: string, replace: boolean) {
   }
 }
 
-export function navigate(to: string, { replace = false }: { replace?: boolean } = {}) {
+export function navigate(to: string, { replace = false, state }: { replace?: boolean; state?: Record<string, unknown> } = {}) {
   const guard = blocking(to.split(/[?#]/)[0].replace(/\/+$/, ""));
-  if (guard) ask(guard, () => go(to, replace));
-  else go(to, replace);
+  if (guard) ask(guard, () => go(to, replace, state));
+  else go(to, replace, state);
 }
 
 // Back and Forward: this listener is added when the module loads, before any page listens, so a blocked move can be
