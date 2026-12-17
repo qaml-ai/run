@@ -32,6 +32,12 @@ func (*sessionResource) MoveState(context.Context) []resource.StateMover {
 				req.SourceTypeName != "camelrun_agent" || req.SourceSchemaVersion != 0 {
 				return
 			}
+			// The framework still calls the mover when decoding the source fails.
+			if req.SourceState == nil {
+				resp.Diagnostics.AddError("Unable to move camelrun_agent state",
+					"The source state could not be decoded with the camelrun_agent version 0 schema.")
+				return
+			}
 			// Identical schemas. A fresh import would lose the token and local-only settings.
 			resp.TargetState.Raw = req.SourceState.Raw
 			resp.TargetPrivate = req.SourcePrivate

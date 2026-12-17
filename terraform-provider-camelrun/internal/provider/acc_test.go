@@ -718,6 +718,7 @@ data "camelrun_session" "lookup" {
 				resource.TestCheckResourceAttr("camelrun_session.a", "keep_repo_on_destroy", "true"),
 				resource.TestCheckResourceAttrPair("data.camelrun_session.lookup", "id", "camelrun_session.a", "id"),
 				resource.TestCheckResourceAttrPair("camelrun_schedule.s", "agent", "camelrun_session.a", "id"),
+				resource.TestCheckResourceAttrPair("camelrun_schedule.by_key", "agent", "camelrun_session.a", "key"),
 			),
 		},
 		noDrift(moved),

@@ -54,7 +54,9 @@ Stop on replacement. Apply the moves, verify a clean plan and keep the blocks un
 ### Next major release plan
 
 Only after this migration will `camelrun_agent` mean a v3 agent (today's definition).
-Give it schema version 1 and register a version 0 state upgrader that always returns an error before any API call,
+First separate the session implementation from `agentResource` and freeze the version 0 source schema
+used by its state mover. Reject session IDs (`agt_...`) on fresh imports into the new agent resource.
+Give the new agent resource schema version 1 and register a version 0 state upgrader that always returns an error before any API call,
 including for imported state. The diagnostic must say “Install the migration minor release, apply the moved blocks
 from camelrun_agent to camelrun_session in every workspace, then retry the major upgrade.”
 Test that unmigrated state fails without writes. Support a separate move from `camelrun_definition` and resolve

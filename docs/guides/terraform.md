@@ -50,7 +50,7 @@ The two providers are two views of the same account:
 | API it calls | `https://run.camelai.com/anthropic/v1` (Managed Agents shape) | `https://run.camelai.com/v2` (camelRun native) |
 | Registry status | Published by Anthropic; install as usual | Being published; until then build it locally ([steps](#install-build-it-locally)) |
 | Terraform version | 1.11 or later (tested with 1.17) | 1.11 or later |
-| Resources | agents, environments, vaults and credentials, skills, memory stores and memories, deployments | agents, definitions, skills, repos, webhooks, channels, schedules, API keys, provider keys |
+| Resources | agents, environments, vaults and credentials, skills, memory stores and memories, deployments | sessions, definitions, skills, repos, webhooks, channels, schedules, API keys, provider keys |
 | Secrets | Vault credentials (`token_wo`, `secret_value_wo`) | MCP and tool headers, webhook and channel secrets, channel credentials, provider keys (all `_wo`) |
 | Not covered | Organization admin resources, tunnels | Managed Agents resources (use Option 1) |
 
