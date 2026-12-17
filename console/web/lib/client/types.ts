@@ -151,7 +151,7 @@ type StartedStatus = "running" | "input_required" | "completed" | "failed" | "ca
 export type RunStatus = "queued" | StartedStatus;
 type SessionLifecycle = {
   /** v3 session state. Deleting sessions have no product state. */
-  state?: "active" | "waiting" | "idle";
+  state?: "active" | "waiting" | "queued" | "idle";
   /** In v3, the last run ended through the agent's handoff tool. */
   handedOff?: boolean;
 };
@@ -161,7 +161,7 @@ export type Session = SessionLifecycle & {
   isRunning?: boolean; waitingForAnswer?: boolean; failedRuns24h?: number;
   lastRun?: { id: string; status: StartedStatus; at: number; error?: { code: string; providerError?: string } } | null;
 };
-export type SessionQuery = Page & { prefix?: string; agent?: string; order?: "id" | "recent" };
+export type SessionQuery = Page & { state?: Session["state"]; prefix?: string; agent?: string; order?: "id" | "recent" };
 export type { Message, SessionHistory } from "./transcript";
 export type SessionHistoryQuery = { id: string; before?: number | "latest"; limit?: number };
 export type PendingInput = {

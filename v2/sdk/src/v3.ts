@@ -10,7 +10,7 @@ import { v3Routes, type V3Operation } from "./v3-routes.ts";
 export { CamelRunError, v3Routes, type V3Operation };
 export type AgentId = `agent_${string}`;
 export type SessionId = `agt_${string}`;
-export type SessionState = "active" | "waiting" | "idle" | "deleting";
+export type SessionState = "active" | "waiting" | "queued" | "idle" | "deleting";
 export type NotFoundCode = "agent_not_found" | "session_not_found";
 
 export interface Agent {

@@ -1,6 +1,6 @@
 import type { Message, Run, Session, SessionRun, SessionSchedule } from "@/lib/client/types";
 
-export type SessionStatus = "running" | "waiting" | "idle";
+export type SessionStatus = "running" | "waiting" | "queued" | "idle";
 
 export function sessionStatus(s: Session): SessionStatus {
   if (s.state) return s.state === "active" ? "running" : s.state;
@@ -10,7 +10,7 @@ export function sessionStatus(s: Session): SessionStatus {
 
 export const lastRunFailed = (s: Session) => s.lastRun?.status === "failed";
 
-export const SHOWS = ["all", "running", "waiting", "failed", "idle"] as const;
+export const SHOWS = ["all", "running", "waiting", "queued", "failed", "idle"] as const;
 export type Show = typeof SHOWS[number];
 
 export function parseShow(value: unknown): Show {
@@ -24,7 +24,7 @@ export function matchesShow(s: Session, show: Show): boolean {
 }
 
 export function countShows(sessions: Session[]): Record<Show, number> {
-  const counts = { all: sessions.length, running: 0, waiting: 0, failed: 0, idle: 0 };
+  const counts = { all: sessions.length, running: 0, waiting: 0, queued: 0, failed: 0, idle: 0 };
   for (const session of sessions) {
     counts[sessionStatus(session)]++;
     if (lastRunFailed(session)) counts.failed++;
@@ -39,18 +39,19 @@ export function lastActivity(s: Session): { at: number; kind: "working" | "pause
   switch (sessionStatus(s)) {
     case "running": return { at, kind: "working" };
     case "waiting": return { at, kind: "paused" };
+    case "queued":
     case "idle": return { at, kind: "ran" };
   }
 }
 
 /** Waiting: the longest wait first. Running: the longest at work first. Everything else: the most recent first. */
 export function sortSessions(list: Session[], show: Show): Session[] {
-  const priority = { waiting: 0, running: 1, idle: 2 };
+  const priority = { waiting: 0, running: 1, queued: 2, idle: 3 };
   return [...list].sort((a, b) => {
     const byTime = lastActivity(a).at - lastActivity(b).at;
     if (show !== "all") return show === "waiting" || show === "running" ? byTime : -byTime;
     const status = sessionStatus(a);
-    return priority[status] - priority[sessionStatus(b)] || (status === "idle" ? -byTime : byTime);
+    return priority[status] - priority[sessionStatus(b)] || (status === "idle" || status === "queued" ? -byTime : byTime);
   });
 }
 

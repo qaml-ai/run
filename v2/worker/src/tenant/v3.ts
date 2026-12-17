@@ -248,9 +248,9 @@ export async function listV3Sessions(t: Tenant, opts: V3ListOptions) {
   // A parked workflow can outlive its run, and a second report can overtake a pending input.
   const rows = sql.exec<Session & { live: number | null }>(
     `WITH page AS (${sessionsSql} WHERE ${filter} ORDER BY ${order("s")} LIMIT ? OFFSET ?)
-     SELECT p.*, (p.v3_deleting OR p.last_run_status IN ('running','input_required')
+     SELECT p.*, (p.v3_deleting OR p.last_run_status IN ('running','input_required','queued')
        OR p.id IN (SELECT agent_id FROM active_leases)
-       OR EXISTS (SELECT 1 FROM admission_queue WHERE agent_id=p.id AND state='queued')
+       OR EXISTS (SELECT 1 FROM admission_queue WHERE agent_id=p.id)
        OR EXISTS (SELECT 1 FROM runs_index WHERE agent_id=p.id AND status='input_required')
        OR EXISTS (SELECT 1 FROM workflow_agents WHERE agent_id=p.id AND v3_mark IS NOT '')) AS live
      FROM page p ORDER BY ${order("p")}`,

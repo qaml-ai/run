@@ -19,7 +19,7 @@ function state(session: Session) {
 function Status({ session }: { session: Session }) {
   const now = state(session);
   if (now === "running") return <StatusDot tone="live">Running</StatusDot>;
-  return <span className="text-muted-foreground">{now === "waiting" ? "Waiting for an answer" : "Idle"}</span>;
+  return <span className="text-muted-foreground">{now === "waiting" ? "Waiting for an answer" : now === "queued" ? "Queued" : "Idle"}</span>;
 }
 
 function LastActivity({ session, now }: { session: Session; now: number }) {

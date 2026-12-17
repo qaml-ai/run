@@ -20,15 +20,16 @@ it("prefers session state, then waiting over running, with failure independent o
   expect(sessionStatus({ ...waiting, state: "idle" })).toBe("idle");
   expect(sessionStatus({ ...waiting, state: "active" })).toBe("running");
   expect(sessionStatus({ ...running, state: "waiting" })).toBe("waiting");
+  expect(matchesShow({ ...running, state: "queued" }, "queued")).toBe(true);
   expect(list.map(lastRunFailed)).toEqual([false, false, false, true]);
   expect(matchesShow({ ...failed, state: "active" }, "failed")).toBe(true);
   expect(matchesShow(failed, "idle")).toBe(true);
-  expect(countShows(list)).toEqual({ all: 4, running: 1, waiting: 1, failed: 1, idle: 2 });
-  expect(countShows([])).toEqual({ all: 0, running: 0, waiting: 0, failed: 0, idle: 0 });
+  expect(countShows(list)).toEqual({ all: 4, running: 1, waiting: 1, queued: 0, failed: 1, idle: 2 });
+  expect(countShows([])).toEqual({ all: 0, running: 0, waiting: 0, queued: 0, failed: 0, idle: 0 });
 });
 
 it("accepts each filter, the old waiting link and unknown values", () => {
-  expect(SHOWS).toEqual(["all", "running", "waiting", "failed", "idle"]);
+  expect(SHOWS).toEqual(["all", "running", "waiting", "queued", "failed", "idle"]);
   expect(SHOWS.map(parseShow)).toEqual(SHOWS);
   expect(["needs-you", "active", null, undefined, "ALL"].map(parseShow)).toEqual(["waiting", "all", "all", "all", "all"]);
 });

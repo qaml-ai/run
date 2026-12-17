@@ -10,14 +10,17 @@ export function readSessionStatus(t: Agent): SessionStatus {
   if (t.destroying) return STATUS.deleting;
   t.ensureSql();
   const sql = t.ctx.storage.sql;
+  // The drain claims activeRunId before startup writes the running status.
   // A batched steer can still say "running" while its primary is blocked.
   const work = sql.exec<{ running: number; queued: number; waiting: number }>(`
-    SELECT EXISTS (SELECT 1 FROM runs WHERE status = 'running' AND batched_into IS NULL) AS running,
+    SELECT EXISTS (SELECT 1 FROM runs WHERE batched_into IS NULL
+             AND (status = 'running' OR (status = 'queued' AND id = ?1))) AS running,
            EXISTS (SELECT 1 FROM runs WHERE status = 'queued') AS queued,
            EXISTS (SELECT 1 FROM runs WHERE status = 'input_required' AND batched_into IS NULL) AS waiting
-  `).one();
-  let waiting = !!work.waiting;
-  let running = !!work.running || (waiting && !!work.queued && !!queuedRunSupersedingInput(t));
+  `, t.activeRunId).one();
+  // An admitted replacement can drain without an answer, but has not started yet.
+  let waiting = !!work.waiting && !(work.queued && queuedRunSupersedingInput(t));
+  let running = !!work.running;
   const open = sql.exec<{ id: string; status: string }>(
     "SELECT id, status FROM workflow_runs WHERE status IN ('running', 'parked', 'idle')",
   ).toArray();
