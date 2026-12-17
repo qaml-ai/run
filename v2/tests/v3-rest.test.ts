@@ -27,13 +27,16 @@ test("v3 resource names, lifecycle and error vocabulary", () => {
   assert.equal(AGENT_PREFIX, "agent_");
   assert.equal(UNTITLED_AGENT, "Untitled agent");
   assert.equal(UNASSIGNED, "unassigned");
-  assert.deepEqual(STATUS, { active: "active", waiting: "waiting", idle: "idle", deleting: "deleting" });
+  assert.deepEqual(STATUS, { active: "active", waiting: "waiting", queued: "queued", idle: "idle", deleting: "deleting" });
   assert.equal(v3ErrorCode("definition_not_found"), "agent_not_found");
   assert.equal(v3ErrorCode("agent_not_found"), "session_not_found");
   assert.equal(v3ErrorCode("agent_busy"), "session_busy");
   assert.equal(v3ErrorCode("run_not_found"), "run_not_found");
   for (const stored of Object.keys(API_ERROR_CODES)) assert.equal(storedErrorCode(v3ErrorCode(stored)), stored);
-  assert.equal(sessionStatus({ running: false, queued: true, waiting: false }), STATUS.active);
+  assert.equal(sessionStatus({ running: false, queued: false, waiting: false }), STATUS.idle);
+  assert.equal(sessionStatus({ running: false, queued: true, waiting: false }), STATUS.queued);
+  assert.equal(sessionStatus({ running: false, queued: true, waiting: true }), STATUS.waiting);
+  assert.equal(sessionStatus({ running: true, queued: true, waiting: true }), STATUS.active);
   assert.equal(sessionStatus({ running: true, queued: false, waiting: true }), STATUS.active);
   const output = { agentId: "customer", error: { code: "definition_not_found" } };
   assert.deepEqual(project({ run: { agentId: "a", output }, groupBy: "errorCode", groups: [{ key: "agent_busy" }] }),

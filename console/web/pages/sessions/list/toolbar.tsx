@@ -67,10 +67,10 @@ export function SearchBox({ value, onChange, inputRef }: {
 }
 
 export const SHOW_LABELS: Record<Show, string> = {
-  all: "All", running: "Running", waiting: "Waiting for an answer", failed: "Latest run failed", idle: "Idle",
+  all: "All", running: "Running", waiting: "Waiting for an answer", queued: "Queued", failed: "Latest run failed", idle: "Idle",
 };
 
-/** All · Running · Waiting for an answer · Latest run failed · Idle, each with its count (none while reading). */
+/** All · Running · Waiting for an answer · Queued · Latest run failed · Idle, each with its count (none while reading). */
 export function StatusTabs({ show, counts, onChange }: {
   show: Show;
   counts?: Record<Show, number>;
@@ -78,7 +78,7 @@ export function StatusTabs({ show, counts, onChange }: {
 }) {
   return (
     <ToggleGroup value={[show]} onValueChange={value => onChange(value[0] as Show)} aria-label="Status" className="flex-wrap">
-      {SHOWS.map(value => (
+      {SHOWS.map(value => value === "queued" && !counts?.queued && show !== value ? null : (
         <ToggleGroupItem key={value} value={value} className="text-foreground font-normal">
           {SHOW_LABELS[value]}
           {counts && <span className="text-muted-foreground tabular-nums">{formatCount(counts[value])}</span>}

@@ -128,6 +128,9 @@ it("translates session filters, failure details, history and the last run", asyn
   expect(next.complete).toBe(false);
   expect(next.nextCursor).toBeUndefined();
   expect(next.sessions[0].state).toBeUndefined();
+  reply({ ...sessionPage, sessions: [{ ...session, state: "queued" }] });
+  expect((await listSessions({ state: "queued" })).sessions[0].state).toBe("queued");
+  expect(last("sessions").query.state).toBe("queued");
   const detail = {
     ...binding, kind: "customer", state: "waiting", handedOff: false, agentRevision: 3, handoffTools: [],
     id: session.id, key: session.key, model: "example", tenantId: "tenant", engine: "pi",

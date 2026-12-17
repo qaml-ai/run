@@ -20,8 +20,8 @@ function Head({ className, ...props }: ComponentProps<typeof TableHead>) {
 }
 
 /** The status words, as the Status tabs say them, and inside a sentence ("Clara Moss is waiting for an answer."). */
-export const STATUS_WORDS = { running: "Running", waiting: "Waiting for an answer", idle: "Idle" } as const;
-export const STATUS_IN_SENTENCE = { running: "running", waiting: "waiting for an answer", idle: "idle" } as const;
+export const STATUS_WORDS = { running: "Running", waiting: "Waiting for an answer", queued: "Queued", idle: "Idle" } as const;
+export const STATUS_IN_SENTENCE = { running: "running", waiting: "waiting for an answer", queued: "queued", idle: "idle" } as const;
 
 /**
  * Running has the live square; Waiting the ink one (it needs you); Idle is a muted word with none. The squares hang in
@@ -29,7 +29,7 @@ export const STATUS_IN_SENTENCE = { running: "running", waiting: "waiting for an
  */
 function StatusCell({ session }: { session: Session }) {
   const status = sessionStatus(session);
-  if (status === "idle") return <span className="text-muted-foreground text-[13px]/5">{STATUS_WORDS.idle}</span>;
+  if (status === "idle" || status === "queued") return <span className="text-muted-foreground text-[13px]/5">{STATUS_WORDS[status]}</span>;
   return (
     <span className="-ml-4 inline-flex">
       <StatusDot tone={status === "running" ? "live" : "ink"}>{STATUS_WORDS[status]}</StatusDot>

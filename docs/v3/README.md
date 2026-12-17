@@ -103,10 +103,17 @@ also reports runtime activity in `status` (`running` or `idle`) when available.
 
 | Session state | Meaning |
 | --- | --- |
-| `active` | Running or runnable queued work, including system waits such as sleeps and retries |
+| `active` | A run or workflow is executing. This includes system waits such as sleeps and retries. |
 | `waiting` | A person or client needs to answer an input or approve a tool. Queued work behind it remains blocked. |
+| `queued` | A run has not started yet. It may be waiting for admission (concurrency or rate limit), admitted or locally queued. |
 | `idle` | No open work, including before the first run and after a failed run |
 | `deleting` | Deletion is in progress. Follow the deletion response's `statusUrl` for the result. |
+
+Deletion takes precedence. Otherwise the first matching row above wins. A running
+session stays active when another run queues. An admitted message that supersedes
+a pending question no longer needs an answer and counts as queued until it starts.
+Use `GET /v3/sessions?state=queued` or `camelrun v3 sessions list --state queued`.
+Slot history counts admission waits only. A session can already hold a slot while queued.
 
 `GET /v3/sessions?agent=help&state=waiting` returns `sessions` and `nextCursor`.
 Filter by agent ID for an exact parent, including a deleted one. Use

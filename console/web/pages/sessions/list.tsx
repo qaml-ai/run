@@ -24,6 +24,7 @@ const NOTE_KEY = "camelrun.sessions-renamed-note";
 const STATUS_EMPTY: Record<Exclude<Show, "all">, string> = {
   running: "Nothing is running right now.",
   waiting: "Nothing is waiting for an answer.",
+  queued: "Nothing is queued right now.",
   failed: "No session's latest run failed.",
   idle: "Every session is busy right now.",
 };
@@ -31,6 +32,7 @@ const STATUS_EMPTY: Record<Exclude<Show, "all">, string> = {
 const STATUS_EMPTY_SCOPED: Record<Exclude<Show, "all">, string> = {
   running: "None of these sessions are running.",
   waiting: "None of these sessions are waiting for an answer.",
+  queued: "None of these sessions are queued.",
   failed: "None of these sessions had a failed latest run.",
   idle: "None of these sessions are idle.",
 };

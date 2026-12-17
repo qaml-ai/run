@@ -48,11 +48,13 @@ test("console cookies proxy v3 REST reads, SQL and issue updates", async () => {
     assert.equal((await send("GET", path)).status, 200, path);
   }
   forwarded.length = 0;
+  assert.equal((await send("GET", "sessions?state=queued")).status, 200);
   const read = await send("GET", "sessions/50%25off/runs?limit=2", { cookie });
   assert.equal(read.headers.get("cache-control"), "no-store");
   assert.equal((await send("HEAD", "people")).status, 200);
   assert.equal((await send("POST", "analytics/sql")).status, 200);
   assert.deepEqual(forwarded, [
+    "GET " + ORIGIN + "/v3/sessions?state=queued",
     "GET " + ORIGIN + "/v3/sessions/50%25off/runs?limit=2", "HEAD " + ORIGIN + "/v3/people", "POST " + ORIGIN + "/v3/analytics/sql",
   ]);
 });
