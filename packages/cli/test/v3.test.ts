@@ -121,6 +121,8 @@ describe("camelrun v3", () => {
   it("groups slot history by agent when filtered and requires a positive integer bucket size", async () => {
     const page = await json("slots", "history", "--agent", "help", "--json");
     assert.deepEqual(page.scope.filters, { agent: "help", groupBy: "agent" });
+    assert.match((await cli("slots", "history", "--agent", "help", "--group-by", "tenant")).err,
+      /Cannot combine --agent with --group-by tenant/);
     for (const size of ["0", "1.5", "1s"]) {
       assert.match((await cli("slots", "history", "--bucket-ms", size)).err, /Invalid --bucket-ms: expected a positive integer/);
     }
@@ -147,7 +149,9 @@ describe("camelrun v3", () => {
     assert.match(out, /agent_b{32}\s+1970-01-01T00:00:05\.000Z\s+2\s+3\s+1\s+2\s+2\s+55000/);
     assert.ok(out.includes(`--cursor "${agentId}"`));
     assert.match((await cli("slots", "history")).out, /Partial coverage.*\nNo slot history/);
-    assert.match((await cli("slots", "history", "--help")).out, /slots history .*--bucket-ms .*--group-by/);
+    const help = (await cli("slots", "history", "--help")).out;
+    assert.match(help, /slots history .*--bucket-ms .*--group-by/);
+    assert.match(help, /--agent implies --group-by agent/);
   });
 
   it("requires confirmation for deletion and preserves v3 errors", async () => {

@@ -37,9 +37,12 @@ export function ensureSlotLedger(sql: SqlStorage) {
       WHEN OLD.state='queued' BEGIN
       ${close("enqueued_at", SLOT_NOW_SQL, cause)}
     END;
-    CREATE TRIGGER IF NOT EXISTS slot_limit_changed AFTER UPDATE OF concurrency_limit ON tenant_profile
+    -- Replace the earlier trigger that required a non-null limits_updated_at.
+    DROP TRIGGER IF EXISTS slot_limit_changed;
+    CREATE TRIGGER IF NOT EXISTS slot_limit_changed_v2 AFTER UPDATE OF concurrency_limit ON tenant_profile
       WHEN NEW.concurrency_limit != OLD.concurrency_limit BEGIN
-      INSERT INTO slot_history(end, previous_limit) VALUES (NEW.limits_updated_at, OLD.concurrency_limit);
+      INSERT INTO slot_history(end, previous_limit)
+        VALUES (coalesce(NEW.limits_updated_at, ${SLOT_NOW_SQL}), OLD.concurrency_limit);
     END;
 
     -- A late sweep can archive an older expiry out of order. Advance the coverage

@@ -210,6 +210,7 @@ export class CamelRunV3 {
   };
 
   readonly slots = {
+    /** Absolute bounds are inclusive. An agent filter implies groupBy="agent". */
     history: (query?: { since?: number | string; until?: number | string; bucketMs?: number;
       agent?: string; groupBy?: "tenant" | "agent"; cursor?: string }) =>
       this.request<SlotHistory>("get_slot_history", { query }),

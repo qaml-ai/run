@@ -136,11 +136,11 @@ const operations: Record<V3Operation, Operation> = {
   get_slot_history: {
     summary: "Read slot and queue counts at peak demand and time at the limit",
     query: {
-      since: { ...timestamp, description: "Inclusive start. Epoch milliseconds, ISO 8601 or a duration ago (e.g. 24h). Defaults to the last 24 hours." },
-      until: { ...timestamp, description: "Inclusive end. Epoch milliseconds, ISO 8601 or a duration ago (e.g. 5m). Defaults to now." },
+      since: { ...timestamp, description: "Inclusive start in epoch milliseconds or ISO 8601. A duration such as 24h counts back from the end of the current millisecond. Defaults to the last 24 hours." },
+      until: { ...timestamp, description: "Inclusive end in epoch milliseconds or ISO 8601. Relative bounds count back from the same instant, so since=6h&until=1h covers five hours. Defaults to now." },
       bucketMs,
-      agent: { ...text, description: `Agent ID, current slug or ${UNASSIGNED}.` },
-      groupBy: { ...slotGroup, description: "Defaults to tenant, or agent when filtering by agent." },
+      agent: { ...text, description: `Agent ID, current slug or ${UNASSIGNED}. An unknown slug returns 404 agent_not_found. Use the ID for a deleted agent.` },
+      groupBy: { ...slotGroup, description: "Defaults to tenant. The agent filter implies groupBy=agent and conflicts with groupBy=tenant (400 invalid_request)." },
       cursor: { ...text, description: "Pass nextCursor for the next page when grouping by agent without an agent filter." },
     },
     result: object({

@@ -58,7 +58,11 @@ function fields(): Partial<Record<V3Operation, z.ZodRawShape>> {
     },
     list_goals: { session: text, enabled: flag },
     list_customer_events: { ...range, ...page, name: text, actor: text, personId: text, session: text, runId: text },
-    get_slot_history: { since: timestamp, until: timestamp, bucketMs: num, agent: text, groupBy: z.enum(["tenant", "agent"]).optional(), cursor: text },
+    get_slot_history: {
+      since: timestamp, until: timestamp, bucketMs: num,
+      agent: text.describe(`Agent ID, current slug or ${UNASSIGNED}. Filtering implies groupBy=agent.`),
+      groupBy: z.enum(["tenant", "agent"]).optional(), cursor: text,
+    },
     list_admission_events: { ...admission, cursor: text, errorCode: text },
     summarize_admission: { ...admission, days: num, groupBy: z.enum(["kind", "session", "day"]).optional() },
     get_billing: { ...page, detail: flag },

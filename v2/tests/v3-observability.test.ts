@@ -151,9 +151,31 @@ test("v3 console reads reuse the tenant index and preserve customer data across 
     assert.equal(page.buckets[0].running, 0);
     assert.equal(page.coverage.truncated, false);
     assert.equal(page.nextCursor, null);
+    const day = await api(path + "?since=24h&bucketMs=300000");
+    assert.equal(day.scope.timeRange.untilExclusive - day.scope.timeRange.since, 86_400_000);
     for (const invalid of ["since=tomorrow", "since=100&until=90", "bucketMs=0", "bucketMs=1.5", "since=0&until=288&bucketMs=1",
-      "groupBy=session", "agent=", "cursor=unknown"]) {
+      "groupBy=session", "cursor=unknown"]) {
       await api(path + "?" + invalid, "GET", undefined, 400);
+    }
+  });
+
+  await t.test("slot history keeps agent filters distinct from tenant totals over REST and MCP", async () => {
+    const path = "/v3/slots/history?";
+    const retired = await api("/v3/agents", "POST", { slug: "retired" }, 201);
+    await api("/v3/agents/retired", "DELETE");
+    const byId = await api(path + "agent=" + retired.id);
+    assert.equal(byId.scope.groupBy, "agent");
+    assert.equal(byId.buckets[0].agentId, retired.id);
+    for (const [query, status, code, message] of [
+      [`agent=${session.agentId}&groupBy=tenant`, 400, "invalid_request", "Invalid slot history groupBy"],
+      ["agent=", 400, "invalid_request", "Invalid slot history agent"],
+      ["agent=retired", 404, "agent_not_found", "Agent not found"],
+    ] as const) {
+      const { error } = await api(path + query, "GET", undefined, status);
+      assert.deepEqual([error.code, error.message], [code, message]);
+      const result = await mcp.call("get_slot_history", Object.fromEntries(new URLSearchParams(query)));
+      assert.equal(result.isError, true);
+      assert.deepEqual([result.json.error.code, result.json.error.message], [code, message]);
     }
   });
 

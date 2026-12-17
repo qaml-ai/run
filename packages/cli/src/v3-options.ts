@@ -54,6 +54,7 @@ export function optionHelp(op: V3Operation) {
     "Defaults to the last 24 hours in hourly buckets. Use inclusive ISO times,",
     "epoch milliseconds or a duration like --since 24h.",
     "Use --group-by tenant or agent. --agent accepts an ID, slug or unassigned.",
+    "--agent implies --group-by agent and cannot be used with --group-by tenant.",
   );
   if (op === "start_run" || op === "send_message") lines.push("Use --stream to submit once and follow the run to completion or input.");
   if (op === "list_events") lines.push("-f, --follow polls for new events. With --run-id it stops when the run ends.");
@@ -145,7 +146,10 @@ export function requestOptions(op: V3Operation, flags: Flags, words: string[]) {
     if (!write) query[field] = String(value);
     else body[field] = value;
   }
-  if (op === "get_slot_history" && query.agent !== undefined) query.groupBy ??= "agent";
+  if (op === "get_slot_history" && query.agent !== undefined) {
+    if (query.groupBy === "tenant") throw new Error("Cannot combine --agent with --group-by tenant");
+    query.groupBy ??= "agent";
+  }
   // A named retry key goes in the header and overrides the file. Otherwise
   // preserve raw bodies exactly, since retries compare their canonical hash.
   let idempotencyKey: string | undefined;

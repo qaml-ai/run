@@ -227,7 +227,10 @@ class _Operations(Generic[_Result]):
         bucket_ms: int | None = None, agent: str | None = None, group_by: Literal["tenant", "agent"] | None = None,
         cursor: str | None = None,
     ) -> _Result:
-        """Read slot peaks and time at the limit. Both time bounds are inclusive."""
+        """Read slot peaks and time at the limit. Absolute bounds are inclusive.
+
+        An agent filter implies group_by="agent".
+        """
         return self._send("GET", "/v3/slots/history", dict(
             since=since, until=until, bucket_ms=bucket_ms, agent=agent, group_by=group_by, cursor=cursor,
         ))

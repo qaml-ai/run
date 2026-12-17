@@ -235,16 +235,20 @@ camelrun v3 slots history --since 2026-12-17T12:00:00Z --until 2026-12-17T12:59:
   --bucket-ms 60000 --group-by agent
 ```
 
-The default range covers the last 24 hours in hourly buckets. Both `since` and
-`until` are inclusive. Pass epoch milliseconds, ISO 8601 dates or timestamps, or
-relative times such as `30m`, `6h` and `7d`. Buckets start at `since`. Set
-`bucketMs` to a positive integer large enough to cover the range in at most
-288 buckets.
+The default range covers the last 24 hours in hourly buckets. Absolute `since`
+and `until` bounds are inclusive. Pass epoch milliseconds or ISO 8601 dates or
+timestamps. Relative bounds such as `30m`, `6h` and `7d` count back from the
+end of the current millisecond. For example, `since=6h&until=1h` covers exactly
+five hours. Buckets start at `since`. Set `bucketMs` to a positive integer
+large enough to cover the range in at most 288 buckets. For a full day in
+288 five-minute buckets, use `since=24h&bucketMs=300000`.
 
 Use `groupBy=tenant` (default) for the team total or `groupBy=agent` for one
 series per agent with activity in the range. Filter with `agent` (ID, current
-slug or `unassigned`) to select one series, including its idle buckets. With
-this filter, grouping defaults to `agent`. Use the ID to select a deleted agent.
+slug or `unassigned`) to select one series, including its idle buckets. The
+`agent` filter implies `groupBy=agent`. Combining it with `groupBy=tenant`
+returns `400 invalid_request`. An unknown slug returns `404 agent_not_found`.
+Use the ID to select a deleted agent.
 
 Each page holds up to 288 rows and keeps each agent's buckets together. If
 `nextCursor` is present, pass it as `cursor` with the same filters and fixed

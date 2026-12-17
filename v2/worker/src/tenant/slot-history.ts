@@ -21,7 +21,9 @@ function invalid(name: string): never {
 function range(q: SlotHistoryQuery, now: number) {
   const until = q.until === undefined ? now : queryTimestamp(q.until, now) ?? invalid("until");
   const untilExclusive = until + 1;
-  const since = q.since === undefined ? Math.max(0, untilExclusive - 86_400_000) : queryTimestamp(q.since, now) ?? invalid("since");
+  // Relative bounds count back from the same exclusive end of the current
+  // millisecond. Absolute timestamps are independent of the query clock.
+  const since = q.since === undefined ? Math.max(0, untilExclusive - 86_400_000) : queryTimestamp(q.since, now + 1) ?? invalid("since");
   if (since < 0 || since > until) invalid("range");
   const bucketMs = Number(q.bucketMs ?? 3_600_000);
   if (!Number.isSafeInteger(bucketMs) || bucketMs < 1 || (q.bucketMs !== undefined && !/^\d+$/.test(q.bucketMs))) invalid("bucketMs");
@@ -105,10 +107,12 @@ export function slotHistory(t: Tenant, q: SlotHistoryQuery) {
   const { since, untilExclusive, bucketMs } = range(q, now);
   const { agent, cursor, groupBy = agent === undefined ? "tenant" : "agent" } = q;
   if (groupBy !== "tenant" && groupBy !== "agent") invalid("groupBy");
-  if (agent !== undefined && !agent.trim()) invalid("agent");
+  if (agent !== undefined && groupBy !== "agent") invalid("groupBy");
+  if (agent !== undefined && !agent.trim()) invalid("definition"); // Projected to "agent" on the v3 wire.
   if (cursor !== undefined && (groupBy !== "agent" || agent !== undefined || !isAgentId(cursor))) invalid("cursor");
   const owner = agent === undefined || agent === UNASSIGNED ? null :
-    isAgentId(agent) ? agent : findAgent(t, agent)?.v3_id ?? invalid("agent");
+    isAgentId(agent) ? agent : findAgent(t, agent)?.v3_id;
+  if (owner === undefined) throw apiError("definition_not_found", "Definition not found");
   const missingThrough = sql.exec<{ v: string }>("SELECT v FROM tenant_kv WHERE k='slot_history_since'").one();
   const availableSince = Math.max(profile.createdAt, Number(missingThrough.v) + 1, now - SLOT_RETENTION_MS);
   const from = Math.max(since, availableSince), to = Math.min(untilExclusive, now + 1);
@@ -118,6 +122,21 @@ export function slotHistory(t: Tenant, q: SlotHistoryQuery) {
   const buckets: ReturnType<typeof slotBuckets> = [];
   let nextCursor: string | null = null;
   if (from >= to) return { scope, coverage, buckets, nextCursor };
+
+  let owners = [owner];
+  const grouped = groupBy === "agent" && agent === undefined;
+  if (grouped) {
+    const size = Math.floor(MAX_BUCKETS / Math.ceil((untilExclusive - since) / bucketMs));
+    owners = sql.exec<{ agent: string | null }>(`SELECT DISTINCT agent FROM (${intervals})
+      WHERE end>?1 AND end>start AND (agent IS NULL OR agent>?3)
+      ORDER BY agent NULLS LAST LIMIT ?4`, from, to, cursor ?? "", size + 1).toArray().map(row => row.agent);
+    if (!owners.length) return { scope, coverage, buckets, nextCursor };
+    if (owners.length > size) {
+      owners.pop();
+      nextCursor = owners.at(-1)!;
+      coverage.truncated = true;
+    }
+  }
 
   // Each cap change stores the previous value. Rewind from the current profile
   // through later edits, even for a query that ends before those edits.
@@ -130,19 +149,6 @@ export function slotHistory(t: Tenant, q: SlotHistoryQuery) {
     limit = row.previous_limit;
   }
 
-  let owners = [owner];
-  const grouped = groupBy === "agent" && agent === undefined;
-  if (grouped) {
-    const size = Math.floor(MAX_BUCKETS / Math.ceil((untilExclusive - since) / bucketMs));
-    owners = sql.exec<{ agent: string | null }>(`SELECT DISTINCT agent FROM (${intervals})
-      WHERE end>?1 AND end>start AND (agent IS NULL OR agent>?3)
-      ORDER BY agent NULLS LAST LIMIT ?4`, from, to, cursor ?? "", size + 1).toArray().map(row => row.agent);
-    if (owners.length > size) {
-      owners.pop();
-      nextCursor = owners.at(-1)!;
-      coverage.truncated = true;
-    }
-  }
   // Filter before sorting and crossing the SQLite cursor. A narrow read should
   // only have to materialize the requested agent(s), including the null group.
   const series = new Map(owners.map(id => [id, [] as Interval[]]));
@@ -155,12 +161,11 @@ export function slotHistory(t: Tenant, q: SlotHistoryQuery) {
     filter = "WHERE agent IS ?3";
     args.push(owner);
   }
-  const tenant = groupBy === "tenant";
   for (const row of sql.exec<Interval>(`SELECT * FROM (${intervals}) ${filter} ORDER BY start`, ...args)) {
     series.get(grouped ? row.agent : owner)!.push(row);
   }
   for (const [id, rows] of series) {
-    buckets.push(...slotBuckets({ since, untilExclusive: to, bucketMs }, from, tenant ? null : id, rows, limit, limits));
+    buckets.push(...slotBuckets({ since, untilExclusive: to, bucketMs }, from, id, rows, limit, limits));
   }
   return { scope, coverage, buckets, nextCursor };
 }

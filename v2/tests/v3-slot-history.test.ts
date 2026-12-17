@@ -14,14 +14,14 @@ const { ADMISSION_QUEUE_DISPATCH_RETRY_MS, ADMISSION_QUEUE_MAX_DISPATCH_ATTEMPTS
   await import("../worker/src/tenant/admission-queue.ts");
 hooks.deregister();
 
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, ageMs = 100_000) {
   const db = new DatabaseSync(":memory:");
   t.after(() => db.close());
   const { ctx } = agentContext(agentStorage(db, new Map()));
   const tenant = new TenantDO(ctx, {} as Env);
   await tenant.initTenant({ tenantId: "team", name: "Team", keyId: "key", keyPrefix: "test", keyHash: "test", concurrencyLimit: 2 });
   const sql = ctx.storage.sql;
-  const base = Date.now() - 100_000;
+  const base = Date.now() - ageMs;
   sql.exec("UPDATE tenant_profile SET created_at=?", base);
   sql.exec("UPDATE tenant_kv SET v=? WHERE k='slot_history_since'", base - 1);
   const hold = (run: string, session: string, start: number, end: number) =>
@@ -35,8 +35,43 @@ async function fixture(t: TestContext) {
   const setLimit = (at: number, n: number) => sql.exec("UPDATE tenant_profile SET concurrency_limit=?,limits_updated_at=?", n, base + at);
   const drain = (at: number) => ctx.storage.transactionSync(() =>
     claimAndScheduleAdmissionDrainSync(tenant as unknown as Tenant, base + at));
-  return { sql, base, hold, enqueue, read, setLimit, drain };
+  return { tenant, sql, base, hold, enqueue, read, setLimit, drain };
 }
+
+test("relative slot ranges fill exactly the requested buckets through the exclusive end", async t => {
+  const hour = 3_600_000;
+  const { tenant } = await fixture(t, 48 * hour);
+  for (const [query, count, width] of [
+    [{ since: "24h", bucketMs: "300000" }, 288, 300_000],
+    [{ since: "24h" }, 24, hour],
+    [{ since: "6h", until: "1h" }, 5, hour],
+  ] as const) {
+    const { buckets, scope, coverage } = await tenant.getSlotHistory(query);
+    assert.equal(coverage.truncated, false);
+    assert.equal(scope.timeRange.untilExclusive - scope.timeRange.since, count * width);
+    assert.equal(buckets.length, count);
+    assert.ok(buckets.every(b => b.end - b.start === width));
+  }
+});
+
+test("a limit update without an explicit timestamp records the previous limit at statement time", async t => {
+  const { sql } = await fixture(t);
+  const before = Date.now();
+  sql.exec("UPDATE tenant_profile SET concurrency_limit=3, limits_updated_at=NULL");
+  const row = sql.exec<{ end: number; previous_limit: number }>("SELECT end, previous_limit FROM slot_history").one();
+  assert.equal(row.previous_limit, 2);
+  assert.ok(row.end >= before && row.end <= Date.now());
+});
+
+test("grouping an idle range stops after looking for active owners", async t => {
+  const { sql, read } = await fixture(t);
+  const exec = t.mock.method(sql, "exec");
+  const page = await read(0, 99, { groupBy: "agent" });
+  assert.deepEqual(page.buckets, []);
+  assert.equal(page.nextCursor, null);
+  assert.equal(page.coverage.truncated, false);
+  assert.equal(exec.mock.calls.filter(c => /FROM active_leases/i.test(c.arguments[0])).length, 1);
+});
 
 test("buckets replay the same instant, carry prior state, and split saturation at boundaries and cap changes", async t => {
   const { sql, base, hold, enqueue, read, setLimit } = await fixture(t);
