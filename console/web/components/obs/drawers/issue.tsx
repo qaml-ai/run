@@ -110,7 +110,7 @@ function AffectedRuns({ issue, list, state }: { issue: IssueView; list: IssueLis
           <XAxis dataKey="day" {...xAxisProps({ ends: !labels })} tickFormatter={day => formatDayLabel(day)} />
           <YAxis hide domain={[0, "dataMax"]} />
           <ChartTooltip content={<ChartTooltipLine<DayRow> format={row => `${formatDayLabel(row.day)} · ${plural(row.runs, "run")}`} />} />
-          <Bar {...barProps({ highlight: state.day ? [state.day] : undefined })} dataKey="runs">
+          <Bar {...barProps({ highlight: state.day ? [state.day] : undefined })} activeBar={false} dataKey="runs">
             {rows.map(row => <Cell key={row.day} fill={row.earlier ? TONES.muted : TONES.ink} />)}
             {labels && (
               <LabelList dataKey="runs" position="top" offset={6} fill="var(--muted-foreground)" fontSize={12}
@@ -124,26 +124,32 @@ function AffectedRuns({ issue, list, state }: { issue: IssueView; list: IssueLis
   );
 }
 
-function CallBars({ issue, calls, words }: { issue: IssueView; calls: NonNullable<IssueDetail["calls"]>; words: string }) {
+function CallBars({ issue, calls, runs, words }: {
+  issue: IssueView; calls: NonNullable<IssueDetail["calls"]>; runs: number; words: string;
+}) {
   const timedOut = issue.category === "timeout";
   const verb = timedOut ? "timed out" : "failed";
   const failed = calls.failedCalls;
+  const typical = calls.typicalMs;
+  // The slowest tenth adds nothing when it reads the same as a typical call.
+  const slow = calls.slowMs != null && (typical == null || formatDuration(calls.slowMs) !== formatDuration(typical)) ? calls.slowMs : null;
   const bars = [
-    { label: "Typical call", ms: calls.typicalMs, fill: TONES.ink },
-    { label: "Slowest 10% that finished", ms: calls.slowMs, fill: TONES.muted },
+    { label: "Typical call", ms: typical, fill: TONES.ink },
+    { label: "Slowest 10% that finished", ms: slow, fill: TONES.strong },
     { label: `${plural(failed, "call")} ${verb}`, ms: calls.failedTypicalMs, fill: TONES.error },
   ].filter((bar): bar is typeof bar & { ms: number } => bar.ms != null);
   const scale = Math.max(1, ...bars.map(bar => bar.ms)) * 1.1;
   const { failedTypicalMs: cut, failedMinMs: min, failedMaxMs: max } = calls;
   // Timeouts that all end at about the same time were cut off there: say so instead of showing a duration.
-  const limit = timedOut && cut != null && min != null && max != null && min >= cut * 0.9 && max <= cut * 1.1 ? cut : undefined;
+  const limit = cut != null && min != null && max != null && min >= cut * 0.9 && max <= cut * 1.1 ? cut : undefined;
   return (
     <>
       <p className="text-sm/5">
-        {formatCount(failed)} of {formatCount(calls.okCalls + failed)} <code className="font-mono text-xs">{issue.toolName}</code> calls {verb} {words}.
-        {calls.typicalMs != null && ` A typical call takes ${formatDuration(calls.typicalMs)}.`}
+        {formatCount(failed)} of {formatCount(calls.okCalls + failed)} <code className="font-mono text-xs">{issue.toolName}</code> calls {verb} across {plural(runs, "run")} {words}.
+        {typical != null && ` A typical call takes ${formatDuration(typical)}.`}
       </p>
-      {bars.length > 0 && (
+      {/* How long calls take only explains a timeout. */}
+      {timedOut && bars.length > 0 && (
         <div className={cn("relative mt-4", limit && "pt-6")}>
           {limit && (
             <div aria-hidden="true" className="pointer-events-none absolute inset-y-0"
@@ -163,7 +169,7 @@ function CallBars({ issue, calls, words }: { issue: IssueView; calls: NonNullabl
           ))}
         </div>
       )}
-      {limit && (
+      {timedOut && limit && (
         <p className="text-muted-foreground mt-3 text-[13px]/[18px]">
           We can't see how long those {plural(failed, "call")} would have taken: each one is cut off at {formatDuration(limit)}.
         </p>
@@ -172,7 +178,9 @@ function CallBars({ issue, calls, words }: { issue: IssueView; calls: NonNullabl
   );
 }
 
-function WhatFailed({ issue, detail, loading, words }: { issue: IssueView; detail?: IssueDetail; loading: boolean; words: string }) {
+function WhatFailed({ issue, detail, loading, runs, words }: {
+  issue: IssueView; detail?: IssueDetail; loading: boolean; runs: number; words: string;
+}) {
   const tool = issue.layer === "tool" && !!issue.toolName;
   if (!tool && !issue.silent) return null;
   if (loading) return <Section title="What failed"><Lines /></Section>;
@@ -180,7 +188,7 @@ function WhatFailed({ issue, detail, loading, words }: { issue: IssueView; detai
   if (!calls && !issue.silent) return null;
   return (
     <Section title="What failed">
-      {calls && <CallBars issue={issue} calls={calls} words={words} />}
+      {calls && <CallBars issue={issue} calls={calls} runs={runs} words={words} />}
       {issue.silent && (
         <p className={cn("text-muted-foreground text-sm/5", calls && "mt-4")}>
           These runs finished anyway, so they count as successes. Open an example to see what the agent told the person
@@ -209,30 +217,29 @@ function WhatHelps({ limit }: { limit?: number | null }) {
   );
 }
 
-const statusWords: Record<string, [string, "error" | "hollow" | "muted"]> = {
-  failed: ["Failed", "error"], completed: ["Finished", "hollow"], cancelled: ["Stopped", "muted"],
-  input_required: ["Waiting", "muted"],
+const statusWords: Record<string, string> = {
+  failed: "Failed", completed: "Finished", cancelled: "Stopped", input_required: "Waiting",
 };
-function RunStatus({ status }: { status: string }) {
-  const [word, tone] = statusWords[status] ?? [status.charAt(0).toUpperCase() + status.slice(1).replaceAll("_", " "), "muted"];
-  return <StatusDot tone={tone}>{word}</StatusDot>;
+
+/** "Failed · Today, 2:58 PM": only a failed run gets the red square. */
+function RunEnded({ status, at }: { status: string; at: number }) {
+  const word = statusWords[status] ?? status.charAt(0).toUpperCase() + status.slice(1).replaceAll("_", " ");
+  const words = <span className="text-muted-foreground"><span className="text-foreground">{word}</span> · {formatDayLabel(at)}, {formatClock(at)}</span>;
+  return status === "failed" ? <StatusDot tone="error">{words}</StatusDot> : <span className="text-[13px]/5">{words}</span>;
 }
 
 function Example({ issue, example }: { issue: IssueView; example: IssueExample }) {
-  const summary = example.summary ? markTool(example.summary, issue.toolName) : issue.detail;
+  // The issue's own detail sits at the top of the drawer: repeat only a summary that says something else.
+  const summary = example.summary && example.summary !== issue.detail.map(part => part.text).join("")
+    ? markTool(example.summary, issue.toolName) : undefined;
   const who = [example.person, example.agent].filter(Boolean).join(" · ");
   return (
-    <div className="bg-card border">
-      <div className="text-muted-foreground flex justify-between gap-3 border-b px-3.5 py-2.5 text-[13px]/[18px]">
-        <span className="min-w-0 truncate">{who || "–"}</span>
-        <span className="whitespace-nowrap">{formatDayLabel(example.at)}, {formatClock(example.at)}</span>
-      </div>
-      <div className="px-3.5 py-3.5">
-        <p className="text-sm/5 break-words"><Parts parts={summary} /></p>
-        <div className="mt-3"><RunStatus status={example.status} /></div>
-      </div>
-      <div className="flex min-h-11 items-center justify-end border-t px-3.5 text-[13px]/5">
-        <span className="inline-flex items-center gap-1">
+    <div className="bg-card divide-y border">
+      {who && <p className="text-muted-foreground truncate px-3.5 py-2.5 text-[13px]/[18px]">{who}</p>}
+      {summary && <p className="px-3.5 py-3.5 text-sm/5 break-words"><Parts parts={summary} /></p>}
+      <div className="flex min-h-11 items-center justify-between gap-3 px-3.5 text-[13px]/5">
+        <RunEnded status={example.status} at={example.at} />
+        <span className="inline-flex shrink-0 items-center gap-1">
           <InlineLink onClick={() => openDrawer("run", example.runId)}>Open run</InlineLink>
           <ArrowRight aria-hidden="true" className="size-3.5" />
         </span>
@@ -291,9 +298,9 @@ function StatusLine({ issue, detail }: { issue: IssueView; detail?: IssueDetail 
   const agents = detail?.agents.filter(row => row.agent) ?? [];
   return (
     <>
-      <IssueStatusDot status={issue.status} />
-      {sep}<span className="text-muted-foreground text-[13px]/5">{issue.kind}</span>
+      <IssueStatusDot status={issue.status} align={false} />
       {issue.silent && <>{sep}<span className="text-[13px]/5 font-medium">Silent failure</span></>}
+      {sep}<span className="text-muted-foreground text-[13px]/5">{issue.kind}</span>
       {agents.slice(0, 3).map(({ agent }) => (
         <Fragment key={agent}>{sep}<span className="text-[13px]/5"><InlineLink to={`agents/${agent}`}>{agent}</InlineLink></span></Fragment>
       ))}
@@ -325,6 +332,7 @@ function Found({ state, list, issue }: { state: HomeState; list: IssueList; issu
   const data = detail.data;
   const loading = detail.loading;
   const queue = issue.source === "queue";
+  // Two lines: how many runs and what they cost, then when it was first and last seen.
   const facts = queue ? [
     `${plural(scope.runs, "run")} waited ${scope.words}`,
     data?.waits?.averageMs != null && `average wait ${formatElapsed(data.waits.averageMs)}`,
@@ -333,7 +341,7 @@ function Found({ state, list, issue }: { state: HomeState; list: IssueList; issu
     `${plural(scope.runs, "run")} ${scope.words}${scope.day ? "" : ended(issue)}`,
     (data?.failedRunSpend ?? 0) > 0 && `${formatSpend(data!.failedRunSpend!)} on failed runs`,
   ];
-  facts.push(firstSeen(issue.firstSeen), `last seen ${formatAgo(issue.lastSeen)}`);
+  const seen = [firstSeen(issue.firstSeen), `Last seen ${formatAgo(issue.lastSeen)}`];
   const runs = new URLSearchParams({ issue: issue.key, since: String(scope.since), until: String(scope.until) });
   if (state.agent) runs.set("agent", state.agent);
   return (
@@ -346,6 +354,7 @@ function Found({ state, list, issue }: { state: HomeState; list: IssueList; issu
             {queue ? <QueueLimit /> : <Parts parts={issue.detail} />}
           </p>
           <p className="mt-1">{facts.filter(Boolean).join(" · ")}</p>
+          <p>{seen.join(" · ")}</p>
           {scope.day && (
             <Button size="sm" variant="outline" className="bg-card dark:bg-card hover:border-strong mt-3 font-normal" onClick={() => state.clear("day")}>
               Showing {formatDayLabel(scope.day)}
@@ -364,7 +373,7 @@ function Found({ state, list, issue }: { state: HomeState; list: IssueList; issu
       }
     >
       <AffectedRuns issue={issue} list={list} state={state} />
-      {!queue && <WhatFailed issue={issue} detail={data} loading={loading} words={scope.words} />}
+      {!queue && <WhatFailed issue={issue} detail={data} loading={loading} runs={scope.runs} words={scope.words} />}
       {queue && <QueueHelps />}
       {!queue && <Examples issue={issue} detail={data} loading={loading} />}
       <WhereItShowsUp detail={data} loading={loading} />
@@ -380,14 +389,14 @@ export function IssueDrawer({ value }: { value: string }) {
   if (data && issue) return <Found state={state} list={data} issue={issue} />;
   if (list.loading) {
     return (
-      <ObsDrawer title="Issue" meta={<div className="mt-2 space-y-2"><Skeleton className="h-5 w-3/4" /><Skeleton className="h-4 w-1/2" /></div>}>
+      <ObsDrawer title="Issue" meta={<div className="mt-2 space-y-2"><Skeleton className="h-5 w-3/4" /><Skeleton className="h-4 w-1/2" /><Skeleton className="h-4 w-1/3" /></div>}>
         <Skeleton className="h-[140px] w-full" />
       </ObsDrawer>
     );
   }
   let body: ReactNode;
   if (list.unavailable) {
-    body = <>Issues aren't available right now. The analytics store isn't answering. <InlineLink onClick={list.reload}>Try again</InlineLink></>;
+    body = <>This issue can't load right now. <InlineLink onClick={list.reload}>Try again</InlineLink></>;
   } else if (list.error) {
     body = <>We couldn't load this issue. <InlineLink onClick={list.reload}>Try again</InlineLink></>;
   } else {

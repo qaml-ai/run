@@ -55,9 +55,13 @@ export function IssuesWorth({ state, failed, list, onHighlight }: {
       const today = formatDayLabel(last) === "Today";
       const when = span.length === 1 ? formatDayLabel(first) : today ? `${formatDayLabel(first)}–Today` : formatDayRange(first, last);
       const top = mostly(span, total, list);
+      // Up to four days read as a list; a longer stretch reads as its worst day.
+      const counts = span.length > 4
+        ? `Up to ${formatCount(Math.max(...values))} failed a day for ${span.length} days`
+        : `${listing(values.map(formatCount))} failed${span.length === 1 && today ? " so far" : ""}`;
       const text = (
         <>
-          {listing(values.map(formatCount))} failed{span.length === 1 && today ? " so far" : ""} ({usualWords(usual)})
+          {counts} ({usualWords(usual)})
           {top ? <>, mostly <Parts parts={top.shortName} />.</> : "."}
         </>
       );

@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from "react";
 import { Bar, BarChart, CartesianGrid, Cell, Text, XAxis, YAxis, usePlotArea, type XAxisTickContentProps } from "recharts";
-import { ChartKey, ChartTooltipLine, ObsChart, TONES, UsualBand, barProps, niceTicks } from "@/components/obs/chart";
+import { ChartKey, ChartTooltipLine, ObsChart, TONES, UsualBand, barProps } from "@/components/obs/chart";
 import { ConfigMarkers } from "@/components/obs/config-markers";
 import { InlineLink } from "@/components/obs/inline-link";
 import { dayStart, rangeWords } from "@/components/obs/issue-table";
@@ -9,19 +9,29 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { useConfigChanges } from "@/lib/config-changes";
 import { openDrawer } from "@/lib/drawers";
 import type { HomeState } from "@/lib/home-state";
-import { formatChange, formatCount, formatDayLabel, formatDayRange, formatPercent, formatSpend } from "@/lib/time-words";
+import { formatCount, formatDayLabel, formatDayRange, formatPercent, formatSpend } from "@/lib/time-words";
 import { usualWords, type FailedRuns, type Figures } from "./failed-runs";
 
 type Row = { day: string; failed: number; earlier: boolean };
 const weekday = new Intl.DateTimeFormat("en-US", { weekday: "short" });
 
-/** What the key figures compare with: the previous period, yesterday by now, or the same weekday a week before. */
-function comparedWith({ range, day, window }: HomeState) {
+/**
+ * What the key figures compare with: the previous period, yesterday by now, or the same weekday a week before.
+ * `then` follows "up from 136"; `same` follows "same as".
+ */
+function comparedWith({ range, day, window }: HomeState): { then: string; same: string } {
   if (day) {
-    const then = `on ${weekday.format(window.prevSince)} ${formatDayLabel(window.prevSince)}`;
-    return formatDayLabel(day) === "Today" ? then + " by this time" : then;
+    const then = `${weekday.format(window.prevSince)} ${formatDayLabel(window.prevSince)}${formatDayLabel(day) === "Today" ? " by this time" : ""}`;
+    return { then: "on " + then, same: then };
   }
-  return range === "today" ? "yesterday by this time" : `in the previous ${window.days.length} days`;
+  if (range === "today") return { then: "yesterday by this time", same: "yesterday by this time" };
+  return { then: `in the previous ${window.days.length} days`, same: `the previous ${window.days.length} days` };
+}
+
+/** "up from 136 in the previous 7 days", "same as yesterday by this time"; nothing when both are zero. */
+function changeWords(now: number, before: number, words: { then: string; same: string }, format: (n: number) => string) {
+  if (now === before) return now ? `same as ${words.same}` : undefined;
+  return `${now > before ? "up" : "down"} from ${format(before)} ${words.then}`;
 }
 
 function keyItems({ range, window }: HomeState, days: string[]) {
@@ -45,13 +55,22 @@ function DayTick({ x, y, index, payload, count }: XAxisTickContentProps & { coun
   );
 }
 
-/** Two or three round, whole-number gridlines above zero: runs don't come in halves. */
-function countTicks(max: number) {
-  for (const count of [3, 4, 5]) {
-    const ticks = niceTicks(max, count);
-    if (ticks.every(Number.isInteger)) return ticks;
+/**
+ * The lowest round top at or above the peak with two or three labelled gridlines over zero (64 → 0, 25, 50, 75;
+ * 6 → 0, 2, 4, 6). Steps are whole numbers: runs don't come in halves.
+ */
+export function countTicks(max: number) {
+  let best: number[] | undefined;
+  for (let power = 1; power <= Math.max(1, max); power *= 10) {
+    for (const step of [1, 2, 2.5, 5].map(n => n * power)) {
+      if (!Number.isInteger(step)) continue;
+      for (const lines of [3, 2]) {
+        const top = step * lines;
+        if (top >= max && (!best || top < best[best.length - 1])) best = Array.from({ length: lines + 1 }, (_, i) => i * step);
+      }
+    }
   }
-  return [0, Math.ceil(max)];
+  return best ?? [0, Math.ceil(max)];
 }
 
 function Plot({ state, failed, highlight }: { state: HomeState; failed: FailedRuns; highlight?: string[] }) {
@@ -88,7 +107,8 @@ function Plot({ state, failed, highlight }: { state: HomeState; failed: FailedRu
               usual && usualWords(usual),
             ].filter(Boolean).join(" · ")} />} />
           )}
-          <Bar {...barProps({ highlight: lit })} dataKey="failed">
+          {/* Hovering keeps each bar's own tone, so an earlier day never looks picked. */}
+          <Bar {...barProps({ highlight: lit })} activeBar={false} dataKey="failed">
             {rows.map(row => <Cell key={row.day} fill={row.earlier ? TONES.muted : TONES.ink} />)}
           </Bar>
         </BarChart>
@@ -124,7 +144,7 @@ function KeyFigures({ state, figures }: { state: HomeState; figures: FailedRuns[
   const loading = figures.loading;
   const { failed, prevFailed, all, prevAll } = data;
   const then = comparedWith(state);
-  const failedNote = failed && prevFailed && formatChange(failed.runs, prevFailed.runs, { then, kind: "count" });
+  const failedNote = failed && prevFailed && changeWords(failed.runs, prevFailed.runs, then, formatCount);
   let shareValue: ReactNode, shareNote: string | undefined;
   if (failed && all) {
     if (!all.runs) shareValue = <span className="text-muted-foreground">No runs</span>;
@@ -134,7 +154,8 @@ function KeyFigures({ state, figures }: { state: HomeState; figures: FailedRuns[
       if (prevFailed && prevAll?.runs) {
         const before = oneDecimal(share(prevFailed, prevAll));
         const diff = share(failed, all) - share(prevFailed, prevAll);
-        shareNote = now === before ? `same as ${then}` : `${diff > 0 ? "up" : "down"} from ${before} ${then}`;
+        if (now !== before) shareNote = `${diff > 0 ? "up" : "down"} from ${before} ${then.then}`;
+        else if (failed.runs || prevFailed.runs) shareNote = `same as ${then.same}`;
       }
     }
   }
@@ -168,7 +189,7 @@ export function FailedRunsCard({ state, failed, highlight }: { state: HomeState;
   } else if (failed.unsplit) {
     plot = (
       <div className="text-muted-foreground flex h-[180px] items-center justify-center text-center text-[13px]/5">
-        Failed runs by day aren't available right now. The totals are up to date.
+        Failed runs by day can't load right now.
       </div>
     );
   } else {
@@ -179,14 +200,17 @@ export function FailedRunsCard({ state, failed, highlight }: { state: HomeState;
       <div className="min-w-0 p-5">
         <div className="mb-3 flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
           <h2 className="text-[15px]/[22px] font-semibold">Failed runs a day</h2>
-          <div className="flex flex-wrap items-center gap-3">
-            <ChartKey items={keyItems(state, days)} />
-            {changes.length > 0 && (
-              <span className="text-muted-foreground inline-flex items-center gap-1.5 text-xs/4">
-                <span aria-hidden="true" className="border-foreground size-2 rotate-45 border" />Config changed
-              </span>
-            )}
-          </div>
+          {/* Without bars, the key has nothing to explain. */}
+          {!failed.error && !failed.unsplit && (
+            <div className="flex flex-wrap items-center gap-3">
+              <ChartKey items={keyItems(state, days)} />
+              {changes.length > 0 && (
+                <span className="text-muted-foreground inline-flex items-center gap-1.5 text-xs/4">
+                  <span aria-hidden="true" className="border-foreground size-2 rotate-45 border" />Config changed
+                </span>
+              )}
+            </div>
+          )}
         </div>
         {plot}
         <ConfigMarkers changes={changes} days={days} onCompare={change => openDrawer("runs", new URLSearchParams({

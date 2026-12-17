@@ -44,8 +44,7 @@ export function OneOffs({ oneOffs, state }: { oneOffs: IssueView[]; state: HomeS
     <Collapsible open={open} onOpenChange={next => { setOpen(next); setAsked(true); }} className="border-t">
       <div className="text-muted-foreground flex min-h-11 items-center justify-between gap-4 px-3 py-2.5 text-[13px]/[18px]">
         <p>
-          {n === 1 ? "1 one-off error isn't part of an issue. It happened in a single run."
-            : `${formatCount(n)} one-off errors aren't part of an issue. Each happened in a single run.`}
+          {n === 1 ? "1 error happened in one run." : `${formatCount(n)} errors happened in one run each.`}
         </p>
         <CollapsibleTrigger className={cn(inlineLinkStyle, "focus-visible:ring-ring focus-visible:ring-offset-background shrink-0 cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-offset-2")}>
           {open ? "Hide" : "See them"}

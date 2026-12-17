@@ -19,7 +19,7 @@ export function OpenIssuesSection({ state, limit = 3 }: OpenIssuesSectionProps) 
   const count = all?.length ?? 0;
   let body: ReactNode;
   if (list.unavailable) {
-    body = <Note>Issues aren't available right now. The analytics store isn't answering. <InlineLink onClick={list.reload}>Try again</InlineLink></Note>;
+    body = <Note>Issues can't load right now. <InlineLink onClick={list.reload}>Try again</InlineLink></Note>;
   } else if (list.error) {
     body = <Note>We couldn't load issues. <InlineLink onClick={list.reload}>Try again</InlineLink></Note>;
   } else if (open && !open.length) {

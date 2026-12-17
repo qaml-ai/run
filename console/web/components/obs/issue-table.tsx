@@ -53,15 +53,21 @@ export function Parts({ parts }: { parts: TitlePart[] }) {
     : <span key={i}>{part.text}</span>);
 }
 
-const statusTones: Record<IssueStatus, ComponentProps<typeof StatusDot>["tone"]> = {
-  Escalating: "error", New: "ink", Ongoing: "hollow", Quiet: "muted",
-};
+/** Only the statuses that ask for attention get a square. */
+const statusTones: Partial<Record<IssueStatus, ComponentProps<typeof StatusDot>["tone"]>> = { Escalating: "error", New: "ink" };
 
-export function IssueStatusDot({ status }: { status: IssueStatus }) {
+/** In a column (`align`), the other statuses keep the square's room so the words line up; at a line's start they don't. */
+export function IssueStatusDot({ status, align = true }: { status: IssueStatus; align?: boolean }) {
+  const tone = statusTones[status];
   return (
     <Tooltip>
       <TooltipTrigger delay={200} render={<span />}>
-        <StatusDot tone={statusTones[status]}>{status}</StatusDot>
+        {tone ? <StatusDot tone={tone}>{status}</StatusDot> : (
+          <span className={cn("inline-flex items-center gap-2 text-[13px]/5", status === "Quiet" && "text-muted-foreground")}>
+            {align && <span aria-hidden="true" className="size-2 shrink-0" />}
+            {status}
+          </span>
+        )}
       </TooltipTrigger>
       <TooltipContent side="top" className="max-w-sm">{STATUS_TIPS[status]}</TooltipContent>
     </Tooltip>

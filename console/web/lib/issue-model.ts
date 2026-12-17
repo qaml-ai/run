@@ -45,47 +45,46 @@ function statusOf({ daily, firstSeen, lastSeen }: IssueGroup, now: number): Issu
   return now - firstSeen <= 7 * 24 * hour ? "New" : "Ongoing";
 }
 
-const layers: Record<string, { kind: IssueKind; fallback: string; verbs: Record<string, string> }> = {
+/** What people hit, by layer and then category. `{tool}` marks where the tool name goes. */
+const layers: Record<string, { kind: IssueKind; fallback: string; nouns: Record<string, string> }> = {
   tool: {
-    kind: "Tool error", fallback: "failed",
-    verbs: {
-      timeout: "timed out", tool_execution: "failed", tool_denied: "were denied", validation: "were rejected as invalid",
-      not_found: "came back with not found", auth: "were refused access", rate_limit: "were rate limited",
-      upstream_unavailable: "couldn't reach their service", mcp_error: "failed in the MCP server",
-      browser_error: "failed in the browser", sandbox_or_vm: "failed in the sandbox", conflict: "hit a conflict",
+    kind: "Tool error", fallback: "{tool} errors",
+    nouns: {
+      timeout: "{tool} timeouts", tool_execution: "{tool} errors", tool_denied: "{tool} denials",
+      validation: "invalid {tool} calls", not_found: "{tool} not-found errors", auth: "{tool} access errors",
+      rate_limit: "{tool} rate limits", upstream_unavailable: "{tool} outages", mcp_error: "{tool} MCP errors",
+      browser_error: "{tool} browser errors", sandbox_or_vm: "{tool} sandbox errors", conflict: "{tool} conflicts",
     },
   },
   model: {
-    kind: "Model error", fallback: "hit model errors",
-    verbs: {
-      context_length: "passed the model's context limit", provider_error: "hit model provider errors",
-      rate_limit: "were rate limited by the model provider", model_unavailable: "asked for a model that wasn't available",
-      content_filter: "were blocked by the model's content filter", output_limit: "hit the model's output limit",
-      runaway_output: "were stopped for runaway output", reasoning_required: "needed a reasoning model",
-      timeout: "timed out waiting for the model", auth: "were refused by the model provider", quota_or_budget: "ran out of model credit",
+    kind: "Model error", fallback: "model errors",
+    nouns: {
+      context_length: "the model's context limit", provider_error: "model provider errors", rate_limit: "model rate limits",
+      model_unavailable: "an unavailable model", content_filter: "the model's content filter",
+      output_limit: "the model's output limit", runaway_output: "runaway model output",
+      reasoning_required: "a model that can't reason", timeout: "model timeouts", auth: "model provider sign-in errors",
+      quota_or_budget: "model credit limits",
     },
   },
   harness: {
-    kind: "Runtime error", fallback: "hit runtime errors",
-    verbs: {
-      output_limit: "hit the output limit", crash_or_recovery: "were interrupted and restarted",
-      sandbox_or_vm: "hit sandbox errors", timeout: "timed out", cancelled: "were cancelled",
-      runaway_output: "were stopped for runaway output",
+    kind: "Runtime error", fallback: "runtime errors",
+    nouns: {
+      output_limit: "the run's output limit", crash_or_recovery: "runtime restarts", sandbox_or_vm: "sandbox errors",
+      timeout: "run timeouts", cancelled: "cancellations", runaway_output: "runaway output",
     },
   },
-  delivery: { kind: "Delivery error", fallback: "failed to deliver", verbs: {} },
+  delivery: { kind: "Delivery error", fallback: "reply delivery failures", nouns: {} },
   admission: {
-    kind: "Refused", fallback: "were refused",
-    verbs: {
-      concurrency_limit: "were refused at your limit", rate_limit: "were rate limited",
-      quota_or_budget: "were refused by a spend limit", admission_queue: "couldn't get a place in the queue",
+    kind: "Refused", fallback: "refusals",
+    nouns: {
+      concurrency_limit: "refusals at your limit", rate_limit: "rate limits", quota_or_budget: "your spend limit",
+      admission_queue: "a full queue",
     },
   },
   api: {
-    kind: "API error", fallback: "failed",
-    verbs: {
-      validation: "were rejected as invalid", auth: "were refused for bad credentials", rate_limit: "were rate limited",
-      not_found: "asked for something that doesn't exist",
+    kind: "API error", fallback: "API errors",
+    nouns: {
+      validation: "invalid requests", auth: "credential errors", rate_limit: "API rate limits", not_found: "not-found errors",
     },
   },
 };
@@ -93,26 +92,32 @@ const layers: Record<string, { kind: IssueKind; fallback: string; verbs: Record<
 const capitalize = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 const code = (text: string) => ({ text, code: true });
 
-function titleOf({ source, layer, toolName, people, runs, errors }: IssueGroup, verb: string): TitlePart[] {
+/** Words with adjacent plain parts joined, so a title reads as one run of text around its code. */
+function joined(parts: TitlePart[]): TitlePart[] {
+  const out: TitlePart[] = [];
+  for (const part of parts) {
+    if (!part.text) continue;
+    const last = out[out.length - 1];
+    if (last && !last.code && !part.code) out[out.length - 1] = { text: last.text + part.text };
+    else out.push(part);
+  }
+  return out;
+}
+
+/** "create_refund timeouts", "the model's context limit": what the issue's runs hit, tool names as code. */
+function nounOf({ layer, category, toolName }: IssueGroup, known: (typeof layers)[string]): TitlePart[] {
+  if (layer === "tool" && !toolName) return [{ text: "tool errors" }];
+  const words = Object.hasOwn(known.nouns, category) ? known.nouns[category] : known.fallback;
+  return joined(words.split("{tool}").flatMap((text, i) => [...(i ? [code(toolName)] : []), { text }]));
+}
+
+/** "61 people hit create_refund timeouts", "3 runs hit model provider errors", "74 people waited for a free slot". */
+function titleOf({ source, people, runs, errors }: IssueGroup, noun: TitlePart[]): TitlePart[] {
   const n = people || runs || errors;
   const count = formatCount(n);
-  const runCount = count + (n === 1 ? " run" : " runs");
-  if (source === "queue") {
-    const subject = people ? count + (people === 1 ? " person" : " people") : runCount;
-    return [{ text: subject + " waited for a free slot" }];
-  }
-
-  const owner = count + (people === 1 ? " person's " : " people's ");
-  if (layer === "tool" && toolName) {
-    return [
-      ...(people ? [{ text: owner }] : []), code(toolName),
-      { text: " calls " + verb + (people ? "" : " in " + runCount) },
-    ];
-  }
-  const object = layer === "delivery" ? "replies" : layer === "api" ? "requests" : "runs";
-  if (people) return [{ text: owner + object + " " + verb }];
-  if (object === "runs") return [{ text: runCount + " " + verb }];
-  return [{ text: capitalize(object) + " " + verb + " in " + runCount }];
+  const subject = people ? count + (n === 1 ? " person" : " people") : count + (n === 1 ? " run" : " runs");
+  if (source === "queue") return [{ text: subject + " waited for a free slot" }];
+  return joined([{ text: subject + " hit " }, ...noun]);
 }
 
 function detailOf({ summary, source, category, toolName }: IssueGroup): TitlePart[] {
@@ -126,12 +131,11 @@ function detailOf({ summary, source, category, toolName }: IssueGroup): TitlePar
   return parts;
 }
 
-function shortNameOf({ source, layer, toolName, category }: IssueGroup, kind: IssueKind): TitlePart[] {
+/** Worth a look's "mostly …": the title's noun without a leading article or "your". */
+function shortNameOf({ source }: IssueGroup, noun: TitlePart[]): TitlePart[] {
   if (source === "queue") return [{ text: "runs waiting for a slot" }];
-  if (layer === "tool" && toolName) return [code(toolName), { text: category === "timeout" ? " timeouts" : " errors" }];
-  if (layer === "model" && category === "context_length") return [{ text: "context limit errors" }];
-  if (layer === "model" && category === "provider_error") return [{ text: "model provider errors" }];
-  return [{ text: kind.toLowerCase() + "s" }];
+  const [first, ...rest] = noun;
+  return first.code ? noun : joined([{ text: first.text.replace(/^(?:the|your|an?) /, "") }, ...rest]);
 }
 
 const compare: Record<IssueSort, (a: IssueView, b: IssueView) => number> = {
@@ -158,13 +162,13 @@ export function buildIssueList(
 
     const layer = Object.hasOwn(layers, group.layer) ? layers[group.layer] : layers.harness;
     const kind = group.source === "queue" ? "Queued" : layer.kind;
-    const verb = Object.hasOwn(layer.verbs, group.category) ? layer.verbs[group.category] : layer.fallback;
-    const title = titleOf(group, verb);
+    const noun = nounOf(group, layer);
+    const title = titleOf(group, noun);
     const status = statusOf(group, now);
     const view: IssueView = {
       ...group, kind, status, runsShown, score: group.people * weight[status],
       silent: group.source === "errors" && group.failedRuns === 0 && group.finishedRuns > 0,
-      title, titleText: title.map(part => part.text).join(""), detail: detailOf(group), shortName: shortNameOf(group, kind),
+      title, titleText: title.map(part => part.text).join(""), detail: detailOf(group), shortName: shortNameOf(group, noun),
     };
     if (group.runs >= 2 || (group.runs === 0 && group.errors >= 2)) issues.push(view);
     else oneOffs.push(view);

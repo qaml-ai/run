@@ -59,21 +59,31 @@ it("classifies silent failures only for errors with a completion and no failed r
   expect(view({ ...queue, failedRuns: 0, finishedRuns: 1 }).silent).toBe(false);
 });
 
-it("titles issues by people, falling back to runs and then to errors", () => {
+it("titles every issue as people, or else runs, hitting one thing", () => {
   const cases: [Partial<IssueGroup>, string, string][] = [
-    [{ people: 1234 }, "Tool error", "1,234 people's lookup calls timed out"],
-    [{ people: 1 }, "Tool error", "1 person's lookup calls timed out"],
-    [{ people: 0, runs: 3, toolName: "publish_listings", category: "tool_execution" }, "Tool error", "publish_listings calls failed in 3 runs"],
-    [{ people: 0, runs: 1 }, "Tool error", "lookup calls timed out in 1 run"],
-    [{ layer: "tool", toolName: "", people: 0 }, "Tool error", "2 runs timed out"],
-    [{ layer: "model", category: "context_length" }, "Model error", "2 people's runs passed the model's context limit"],
+    [{ people: 1234 }, "Tool error", "1,234 people hit lookup timeouts"],
+    [{ people: 1 }, "Tool error", "1 person hit lookup timeouts"],
+    [{ people: 0, runs: 3, toolName: "publish_listings", category: "tool_execution" }, "Tool error", "3 runs hit publish_listings errors"],
+    [{ people: 0, runs: 1 }, "Tool error", "1 run hit lookup timeouts"],
+    [{ category: "validation" }, "Tool error", "2 people hit invalid lookup calls"],
+    [{ category: "not_found" }, "Tool error", "2 people hit lookup not-found errors"],
+    [{ category: "upstream_unavailable" }, "Tool error", "2 people hit lookup outages"],
+    [{ category: "something_new" }, "Tool error", "2 people hit lookup errors"],
+    [{ layer: "tool", toolName: "", people: 0 }, "Tool error", "2 runs hit tool errors"],
+    [{ layer: "model", category: "context_length" }, "Model error", "2 people hit the model's context limit"],
     [{ layer: "model", category: "provider_error", people: 0, runs: 1 }, "Model error", "1 run hit model provider errors"],
-    [{ layer: "harness", category: "output_limit" }, "Runtime error", "2 people's runs hit the output limit"],
-    [{ layer: "unrecognized", category: "other" }, "Runtime error", "2 people's runs hit runtime errors"],
-    [{ layer: "delivery", people: 0 }, "Delivery error", "Replies failed to deliver in 2 runs"],
-    [{ layer: "admission", category: "concurrency_limit" }, "Refused", "2 people's runs were refused at your limit"],
-    [{ layer: "api", category: "validation", people: 0, runs: 0, errors: 8 }, "API error", "Requests were rejected as invalid in 8 runs"],
-    [{ layer: "api", category: "auth" }, "API error", "2 people's requests were refused for bad credentials"],
+    [{ layer: "model", category: "reasoning_required" }, "Model error", "2 people hit a model that can't reason"],
+    [{ layer: "model", category: "other" }, "Model error", "2 people hit model errors"],
+    [{ layer: "harness", category: "output_limit" }, "Runtime error", "2 people hit the run's output limit"],
+    [{ layer: "harness", category: "crash_or_recovery" }, "Runtime error", "2 people hit runtime restarts"],
+    [{ layer: "unrecognized", category: "other" }, "Runtime error", "2 people hit runtime errors"],
+    [{ layer: "delivery", people: 0 }, "Delivery error", "2 runs hit reply delivery failures"],
+    [{ layer: "admission", category: "concurrency_limit" }, "Refused", "2 people hit refusals at your limit"],
+    [{ layer: "admission", category: "quota_or_budget" }, "Refused", "2 people hit your spend limit"],
+    [{ layer: "admission", category: "admission_queue" }, "Refused", "2 people hit a full queue"],
+    [{ layer: "api", category: "validation", people: 0, runs: 0, errors: 8 }, "API error", "8 runs hit invalid requests"],
+    [{ layer: "api", category: "auth" }, "API error", "2 people hit credential errors"],
+    [{ layer: "api", category: "other" }, "API error", "2 people hit API errors"],
     [queue, "Queued", "2 people waited for a free slot"],
     [{ ...queue, people: 1 }, "Queued", "1 person waited for a free slot"],
     [{ ...queue, people: 0 }, "Queued", "2 runs waited for a free slot"],
@@ -90,18 +100,27 @@ it("marks every literal tool occurrence and preserves exact text and fallback de
   const toolName = "tool.a+";
   const code = { text: toolName, code: true };
   const issue = view({ toolName, summary: "tool.a+ before tool.a+tool.a+" });
-  expect(issue.title).toEqual([{ text: "2 people's " }, code, { text: " calls timed out" }]);
+  expect(issue.title).toEqual([{ text: "2 people hit " }, code, { text: " timeouts" }]);
   expect(issue.detail).toEqual([code, { text: " before " }, code, code]);
   expect(issue.shortName).toEqual([code, { text: " timeouts" }]);
+  expect(view({ toolName, category: "validation" })).toMatchObject({
+    title: [{ text: "2 people hit invalid " }, code, { text: " calls" }],
+    shortName: [{ text: "invalid " }, code, { text: " calls" }],
+  });
   expect(view({ toolName, category: "tool_denied" })).toMatchObject({
-    detail: [{ text: "Tool denied" }], shortName: [code, { text: " errors" }],
+    detail: [{ text: "Tool denied" }], shortName: [code, { text: " denials" }],
   });
   expect(view(queue)).toMatchObject({
     detail: [{ text: "Runs waited because every slot was busy" }], shortName: [{ text: "runs waiting for a slot" }],
   });
-  expect(view({ layer: "model", category: "provider_error" }).shortName).toEqual([{ text: "model provider errors" }]);
-  expect(view({ layer: "model", category: "context_length" }).shortName).toEqual([{ text: "context limit errors" }]);
-  expect(view({ layer: "delivery" }).shortName).toEqual([{ text: "delivery errors" }]);
+  const short = (changes: Partial<IssueGroup>) => view(changes).shortName.map(p => p.text).join("");
+  expect(short({ layer: "model", category: "provider_error" })).toBe("model provider errors");
+  expect(short({ layer: "model", category: "context_length" })).toBe("model's context limit");
+  expect(short({ layer: "model", category: "model_unavailable" })).toBe("unavailable model");
+  expect(short({ layer: "model", category: "reasoning_required" })).toBe("model that can't reason");
+  expect(short({ layer: "admission", category: "quota_or_budget" })).toBe("spend limit");
+  expect(short({ layer: "tool", toolName: "" })).toBe("tool errors");
+  expect(short({ layer: "delivery" })).toBe("reply delivery failures");
 });
 
 it("filters both lists by day without reclassifying issues or ordering by runs shown", () => {

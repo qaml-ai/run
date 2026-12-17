@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from "react";
-import { Check, ChevronDown } from "lucide-react";
+import { ChevronDown } from "lucide-react";
 import { FilterRadioItem } from "@/components/obs/filter-radio-item";
 import { InlineLink } from "@/components/obs/inline-link";
 import { IssueTable, periodLabel, rangeWords, runsLabel } from "@/components/obs/issue-table";
@@ -42,17 +42,17 @@ function Menu<T extends string>({ label, value, options, onChange, align = "star
   );
 }
 
-function Panel({ title, icon, children }: { title: string; icon?: ReactNode; children?: ReactNode }) {
+function Panel({ title, children }: { title: string; children?: ReactNode }) {
   return (
     <div className="px-6 py-6">
-      {icon}
       <h2 className="text-[15px]/[22px] font-semibold">{title}</h2>
       {children}
     </div>
   );
 }
 
-function IssueList({ state }: { state: HomeState }) {
+/** `hold` keeps the loading rows up while the rest of the tab decides whether there were any runs at all. */
+function IssueList({ state, hold }: { state: HomeState; hold?: boolean }) {
   const list = useIssueList({ days: state.window.days, agent: state.agent, pickedDay: state.day });
   // Filters belong to a range and agent; switching either starts over.
   const scope = `${state.range} ${state.agent ?? ""}`;
@@ -64,10 +64,9 @@ function IssueList({ state }: { state: HomeState }) {
     return (
       <div className="bg-card mt-6 border">
         {list.unavailable ? (
-          <Panel title="Issues aren't available right now">
+          <Panel title="Issues can't load right now">
             <p className="text-muted-foreground mt-1 max-w-[600px] text-sm/5">
-              Issues are grouped from your runs in the analytics store, which isn't answering. The failed-run totals
-              above come straight from your runs, so they're up to date.
+              They come from the analytics store, which isn't answering. The totals above are current.
             </p>
             <Button variant="outline" size="sm" className="mt-4" onClick={list.reload}>Try again</Button>
           </Panel>
@@ -80,16 +79,15 @@ function IssueList({ state }: { state: HomeState }) {
     );
   }
 
-  const data = list.data;
+  const data = hold ? undefined : list.data;
   const oneOffs = data && <OneOffs key={`${scope} ${state.day}`} oneOffs={data.oneOffs} state={state} />;
   if (data && !data.issues.length) {
     return (
       <div className="bg-card mt-6 border">
-        <Panel title={`No issues ${rangeWords(state.range, state.day)}`}
-          icon={<span className="mb-3 flex size-8 items-center justify-center border"><Check className="size-4" /></span>}>
+        <Panel title={`No issues ${rangeWords(state.range, state.day)}`}>
           <p className="text-muted-foreground mt-1 max-w-[560px] text-sm/5">
-            When a failure repeats or runs wait for a free slot, it shows up here, grouped by cause, with the people it
-            reaches.
+            When a failure repeats or runs wait for a free slot, it shows up here, grouped by cause, with how many people
+            it reached.
           </p>
         </Panel>
         {oneOffs}
@@ -148,12 +146,30 @@ export function IssuesTab({ state }: { state: HomeState }) {
   const failed = useFailedRuns(state);
   const list = useIssueList({ days: state.window.days, agent: state.agent, pickedDay: state.day });
   const [highlight, setHighlight] = useState<string[]>();
+  const runs = failed.figures.data?.all?.runs;
+  const nothing = list.data && !list.data.issues.length && !list.data.oneOffs.length;
+  if (runs === 0 && nothing) {
+    return (
+      <div className="pb-12">
+        <div className="bg-card border">
+          <Panel title={`No runs ${rangeWords(state.range, state.day)}`}>
+            <p className="text-muted-foreground mt-1 max-w-[560px] text-sm/5">
+              When your agents run, failures that repeat show up here, grouped by cause.
+            </p>
+          </Panel>
+        </div>
+      </div>
+    );
+  }
+  // One half already says there were no runs: keep loading until the other half agrees or doesn't.
+  const hold = (runs === 0 && list.loading) || (!!nothing && failed.figures.loading);
   return (
     <div className="pb-12">
-      <FailedRunsCard state={state} failed={failed} highlight={highlight} />
+      <FailedRunsCard state={state} highlight={highlight}
+        failed={hold ? { ...failed, loading: true, figures: { ...failed.figures, loading: true } } : failed} />
       {/* Wait for the issues, so a row doesn't change its words and action once they arrive. */}
       {!list.loading && <IssuesWorth state={state} failed={failed} list={list.data} onHighlight={setHighlight} />}
-      <IssueList state={state} />
+      <IssueList state={state} hold={hold} />
     </div>
   );
 }
