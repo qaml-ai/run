@@ -13,6 +13,7 @@ export const API = {
   experiments: "/v2/experiments",
   billing: "/v2/billing",
   me: "/v2/me",
+  models: "/v2/models",
 } as const;
 
 export const detail = (base: string, id: string) => base + "/" + encodeURIComponent(id);
