@@ -3,6 +3,10 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { sealConsoleSession } from "../ingress/console.ts";
+import ingress from "../ingress/index.ts";
+import { CAMELAI_INGRESS } from "./helpers/public-hosts.ts";
+import { ORIGIN } from "./helpers/onboarding.ts";
 import { agentBindings } from "./helpers/agent-bindings.ts";
 import { startBasinSqlStandin } from "./helpers/basin-sql-standin.ts";
 import { startAgentWorker } from "./helpers/test-worker.ts";
@@ -90,4 +94,38 @@ test("tenant issue history, filtered counts, regression and permissions", async 
   assert.notEqual(first.issues[0].id, second.issues[0].id);
   assert.equal((await api("issues/" + second.issues[0].id)).toolName, "b");
   assert.equal((await api(path, { state: "open" })).version, 5);
+
+  const membership = async (action: string) => (await fetch(origin + "/__v3-test", {
+    method: "POST", body: JSON.stringify({ tenantId: a.tenantId, action }),
+  })).json() as Promise<{ apiKey: string | null }>;
+  const { apiKey } = await membership("add-member");
+  assert.ok(apiKey);
+  const secret = "v3-console-test";
+  const cookie = "cr_console=" + await sealConsoleSession({
+    apiKey, tenantId: a.tenantId, accountId: "acct_member", email: "member@example.org", exp: Date.now() + 60_000,
+  }, secret);
+  const patch = (state: string) => ingress.fetch(new Request(ORIGIN + "/console/v3/" + path, {
+    method: "PATCH", body: JSON.stringify({ state }),
+    headers: { cookie, origin: ORIGIN, "x-agent-runtime-console": "1", "content-type": "application/json" },
+  }), {
+    ...CAMELAI_INGRESS, CONSOLE_SESSION_SECRET: secret, ASSETS: { fetch: async () => new Response(null) },
+    V2: { async fetch(req: Request) {
+      assert.ok(!req.headers.has("cookie"));
+      return fetch(origin + new URL(req.url).pathname, { method: req.method, headers: req.headers, body: await req.text() });
+    } },
+  });
+  const states = ["resolved", "open", "ignored"];
+  for (const state of states) {
+    const res = await patch(state);
+    assert.equal(res.status, 200);
+    const updated = await res.json<{ state: string; actor: string }>();
+    assert.equal(updated.state, state);
+    assert.equal(updated.actor, "acct_member");
+  }
+  await membership("remove-member");
+  assert.equal((await patch("open")).status, 401);
+  const { history } = await api(path);
+  assert.deepEqual(history.slice(5), states.map((state, i) => ({
+    state, actor: "acct_member", version: i + 6, at: history[i + 5].at,
+  })));
 });

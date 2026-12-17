@@ -125,6 +125,10 @@ export default {
     if (new URL(request.url).pathname !== "/__v3-test") return worker.fetch(...args);
     const { tenantId, action } = await request.json<{ tenantId: string; action: string }>();
     const tenant = env.TENANT_DO.getByName(tenantId) as unknown as TenantDO;
+    if (action === "add-member" || action === "remove-member") {
+      const add = action === "add-member";
+      return Response.json(await tenant.applyMember({ accountId: "acct_member", role: add ? "member" : "removed", rev: add ? 1 : 2 }));
+    }
     if (action === "legacy-race") {
       const race = (late: boolean) => {
         const id = crypto.randomUUID();

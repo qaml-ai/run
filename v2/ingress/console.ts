@@ -5,7 +5,7 @@
  * - Handles GitHub OAuth, Google (Gmail) OIDC (PKCE + nonce + RS256 JWKS via jose), and Email/Password sign-in/sign-up
  *   backed by the singleton `__console_accounts__` TenantDO on `env.V2` (zero Postgres)
  * - Stores an AES-256-GCM encrypted HttpOnly session cookie (`cr_console`) sealed with `CONSOLE_SESSION_SECRET`
- * - Proxies v2, v3 reads and the two compatibility APIs' vault routes on `env.V2` with Bearer injection and CSRF protection (`X-Agent-Runtime-Console: 1` + same-origin)
+ * - Proxies v2, v3 reads and issue updates, and the two compatibility APIs' vault routes on `env.V2` with Bearer injection and CSRF protection (`X-Agent-Runtime-Console: 1` + same-origin)
  */
 
 import { isUpdatingCode, updatingError } from "../shared/updating.ts";
@@ -491,9 +491,10 @@ function isSameOriginMutation(request: Request, url: URL): boolean {
   return secFetchSite === "same-origin";
 }
 
-// Keep the REST + MCP catalog out of the ingress bundle. Only proxy reads of
-// these REST resources. SQL is the only read that accepts a request body.
-function isV3ConsoleRead(method: string, path: string) {
+// Keep the REST + MCP catalog out of the ingress bundle.
+// SQL is a read with a body. Only individual issues can be updated.
+function isAllowedV3ConsoleRequest(method: string, path: string) {
+  if (method === "PATCH") return /^\/v3\/issues\/[^/]+$/.test(path);
   if (method === "POST") return path === "/v3/analytics/sql";
   return (method === "GET" || method === "HEAD") &&
     /^\/v3\/(?:agents|sessions|runs|people|goals|events|admission-events|slots|me|limits|billing|usage|experiments|webhooks|issues)(?:\/|$)/.test(path);
@@ -1384,8 +1385,8 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
     if (!rawTargetUrl || !targetUrl) {
       return jsonError(400, "invalid_path", "Invalid request path");
     }
-    if (apiPrefix === "/v3" && !isV3ConsoleRead(request.method, targetUrl.pathname)) {
-      return jsonError(405, "method_not_allowed", "Only v3 REST reads are available through the console");
+    if (apiPrefix === "/v3" && !isAllowedV3ConsoleRequest(request.method, targetUrl.pathname)) {
+      return jsonError(405, "method_not_allowed", "This v3 operation is unavailable through the console");
     }
     const loaded = await loadConsoleSession(request, env);
     if (loaded instanceof Response) return loaded;
