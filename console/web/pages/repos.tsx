@@ -95,7 +95,7 @@ function useRepoUsers() {
     const agents = listedAgents(index.agents);
     const byRepo = new Map<string, UsedByAgent[]>();
     for (const agent of agents) {
-      if (agent.repoId) byRepo.set(agent.repoId, [...(byRepo.get(agent.repoId) ?? []), { id: agent.id, key: agent.key }]);
+      if (agent.repoId) byRepo.set(agent.repoId, [...(byRepo.get(agent.repoId) ?? []), agent]);
     }
     return {
       byRepo,
@@ -107,6 +107,11 @@ function useRepoUsers() {
 
 const repoUsersLabel = (users: UsedByAgent[], preview = false) =>
   users.length === 1 ? users[0].key : `${users.length} ${preview ? "sessions" : "agents"}`;
+
+function repoAgentSlugs(users: UsedByAgent[]) {
+  const slugs = users.map(user => user.definition).filter(slug => slug != null);
+  return [...new Set(slugs)].sort((a, b) => a.localeCompare(b));
+}
 
 function DeleteRepoDialog({ repo, users, onClose, onConfirm }: {
   repo?: RepoRecord;
@@ -210,7 +215,11 @@ export function ReposPage() {
                           : preview ? "Not used by a session" : "Not used by an agent"}
                       </TableMeta>
                     </TableCell>
-                    <TableCell className="max-sm:hidden">{agents ? <UsedByCell agents={agents} /> : <Skeleton className="h-4 w-16" />}</TableCell>
+                    <TableCell className="max-sm:hidden">
+                      {agents
+                        ? <UsedByCell agents={agents} agentSlugs={preview ? repoAgentSlugs(agents) : undefined} />
+                        : <Skeleton className="h-4 w-16" />}
+                    </TableCell>
                     <TableCell numeric className="text-muted-foreground max-sm:hidden"><RelativeTime value={repo.createdAt} /></TableCell>
                     <TableCell className="text-right">
                       <RowMenu
@@ -281,18 +290,24 @@ function Author({ author, keyById }: { author: string; keyById?: Map<string, str
   if (author.startsWith("tenant:")) return <span>You</span>;
   if (author.startsWith("agent:")) {
     const id = author.slice("agent:".length);
-    return <RefLink to={`${preview ? "sessions" : "agents"}/${encodeURIComponent(id)}`}>{keyById?.get(id) ?? id}</RefLink>;
+    return (
+      <>
+        {preview && <span className="text-muted-foreground">Session </span>}
+        <RefLink to={`${preview ? "sessions" : "agents"}/${encodeURIComponent(id)}`}>{keyById?.get(id) ?? id}</RefLink>
+      </>
+    );
   }
   return <span className="font-mono text-xs">{author}</span>;
 }
 
 /** The same, as plain words, for a phone's second line. */
-function authorText(author: string, keyById?: Map<string, string>) {
+function authorText(author: string, keyById?: Map<string, string>, preview = false) {
   if (!author) return "–";
   if (author.startsWith("tenant:")) return "You";
   if (author.startsWith("agent:")) {
     const id = author.slice("agent:".length);
-    return keyById?.get(id) ?? id;
+    const key = keyById?.get(id) ?? id;
+    return preview ? `session ${key}` : key;
   }
   return author;
 }
@@ -347,7 +362,7 @@ function HistoryTab({ id, onRestored, keyById }: { id: string; onRestored: () =>
                       ? <TableName>{commit.message}</TableName>
                       : <span className="text-muted-foreground block text-sm/5">No message</span>}
                     <TableMeta className="sm:hidden">
-                      <span className="font-mono text-xs">{shortCommit(commit.commit)}</span>{index === 0 && " (current)"} · {authorText(commit.author, keyById)} · <RelativeTime value={commit.createdAt} />
+                      <span className="font-mono text-xs">{shortCommit(commit.commit)}</span>{index === 0 && " (current)"} · {authorText(commit.author, keyById, preview)} · <RelativeTime value={commit.createdAt} />
                     </TableMeta>
                   </TableCell>
                   <TableCell className="max-sm:hidden">
@@ -406,6 +421,7 @@ function UsedByLine({ agents }: { agents: UsedByAgent[] }) {
   return (
     <span className="min-w-0 truncate">
       Used by{" "}
+      {preview && (agents.length === 1 ? "the session " : `${agents.length} sessions: `)}
       {shown.map((agent, at) => (
         <span key={agent.id}>
           {at > 0 && (at === shown.length - 1 && !more ? " and " : ", ")}

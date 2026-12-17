@@ -56,7 +56,7 @@ export function TestPanel({ channel, onTested }: { channel: Channel; onTested: (
       <div className="grid gap-1">
         <h3 id={`${id}-title`} className="text-[13px]/5 font-medium">Send a test message</h3>
         <p className="text-muted-foreground text-[13px]/5 text-pretty">
-          Runs this channel's agent on a private test conversation. {platform ? `Nothing is sent to ${platform}.` : "Nothing is sent out."}
+          Runs this channel's agent {preview ? "in a private test session" : "on a private test conversation"}. {platform ? `Nothing is sent to ${platform}.` : "Nothing is sent out."}
         </p>
       </div>
       <form onSubmit={submit} className="grid gap-3">

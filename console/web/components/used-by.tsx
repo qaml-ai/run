@@ -9,6 +9,12 @@ import { usePreview } from "@/lib/preview";
 export interface UsedByAgent {
   id: string;
   key: string;
+  definition?: string | null;
+}
+
+export interface AgentModelUse {
+  slug: string;
+  followsDefault: boolean;
 }
 
 /** "3 agents", with the names in a tooltip. */
@@ -34,16 +40,23 @@ function Counted({ names, noun, mono }: { names: string[]; noun: string; mono?: 
  * agent as a link to it; several as "3 agents" with their names in a tooltip. Channels are counted after the agents:
  * "support-agent · 1 channel", "3 agents · 2 channels".
  */
-export function UsedByCell({ agents, channels = [] }: { agents: UsedByAgent[] | undefined; channels?: string[] }) {
+export function UsedByCell({ agents, channels = [], agentSlugs }: {
+  agents: UsedByAgent[] | undefined;
+  channels?: string[];
+  agentSlugs?: string[];
+}) {
   const preview = usePreview();
   const list = agents ?? [];
-  if (!list.length && !channels.length) return <EmptyCell label="Not used" />;
   const parts = [
+    preview && agentSlugs?.length
+      ? <UsedByAgentsCell key="definitions" agents={agentSlugs.map(slug => ({ slug, followsDefault: false }))} />
+      : null,
     list.length === 1
       ? <RefLink key="agent" to={`${preview ? "sessions" : "agents"}/${encodeURIComponent(list[0].id)}`}>{list[0].key}</RefLink>
       : list.length > 1 ? <Counted key="agents" names={list.map(agent => agent.key)} noun={preview ? "session" : "agent"} mono /> : null,
     channels.length ? <Counted key="channels" names={channels} noun="channel" /> : null,
   ].filter(Boolean);
+  if (!parts.length) return <EmptyCell label="Not used" />;
   return (
     <span className="inline-flex max-w-full min-w-0 items-center gap-1.5">
       {parts.map((part, at) => (
@@ -56,16 +69,20 @@ export function UsedByCell({ agents, channels = [] }: { agents: UsedByAgent[] | 
   );
 }
 
-export function UsedByAgentsCell({ agents }: { agents: string[] | undefined }) {
+export function UsedByAgentsCell({ agents }: { agents: AgentModelUse[] | undefined }) {
   if (!agents) return <Skeleton className="h-4 w-24" />;
   if (!agents.length) return <EmptyCell label="No agent uses it" />;
-  if (agents.length > 2) return <Counted names={agents} noun="agent" mono />;
+  if (agents.length > 2) {
+    const names = agents.map(({ slug, followsDefault }) => followsDefault ? `${slug} (follows default)` : slug);
+    return <Counted names={names} noun="agent" mono />;
+  }
   return (
     <span className="min-w-0 truncate">
-      {agents.map((slug, index) => (
+      {agents.map(({ slug, followsDefault }, index) => (
         <Fragment key={slug}>
           {index > 0 && ", "}
           <RefLink to={`agents/${encodeURIComponent(slug)}`}>{slug}</RefLink>
+          {followsDefault && <span className="text-muted-foreground"> (follows default)</span>}
         </Fragment>
       ))}
     </span>

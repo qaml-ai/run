@@ -414,7 +414,6 @@ function PhoneLine({ children }: { children: ReactNode }) {
 }
 
 function Access({ scopes }: { scopes: string[] }) {
-  const preview = usePreview();
   if (fullAccess(scopes)) return <span>Full access</span>;
   if (memberKey(scopes)) {
     return (
@@ -426,8 +425,7 @@ function Access({ scopes }: { scopes: string[] }) {
       </Tooltip>
     );
   }
-  const labels = preview ? scopes.map(scope => PREVIEW_SCOPES.find(entry => entry.scope === scope)?.label ?? scope) : scopes;
-  return <ScopeTags scopes={labels} />;
+  return <ScopeTags scopes={scopes} />;
 }
 
 /** The key's hint in full (never cut short), with the stored beginning in a tooltip. */

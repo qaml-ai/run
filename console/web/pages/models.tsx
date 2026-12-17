@@ -24,7 +24,7 @@ import { RelativeTime } from "@/components/relative-time";
 import { RowMenu } from "@/components/row-menu";
 import { SettingsEmpty, SettingsSection, SettingsSections } from "@/components/settings-section";
 import { Tag } from "@/components/status";
-import { UsedByAgentsCell } from "@/components/used-by";
+import { UsedByAgentsCell, type AgentModelUse } from "@/components/used-by";
 import { api, useApi, type Model, type ProviderEntry } from "@/lib/api";
 import { useAgents } from "@/lib/client/agents";
 import { followsDefault, useAccountDefault } from "@/lib/default-model";
@@ -600,28 +600,35 @@ function PreviewModelList(props: ModelListProps) {
   const accountDefault = props.savedDefault ?? initialDefault;
   const byModel = useMemo(() => {
     if (!agents.data) return;
-    const index = new Map<string, string[]>();
+    const index = new Map<string, AgentModelUse[]>();
     for (const { slug, config } of agents.data) {
-      const id = followsDefault(config.model) ? accountDefault : config.model?.trim();
+      const agent = { slug, followsDefault: followsDefault(config.model) };
+      const id = agent.followsDefault ? accountDefault : config.model?.trim();
       if (!id) return; // Still waiting for the account default.
-      const names = index.get(id);
-      if (names) names.push(slug);
-      else index.set(id, [slug]);
+      const users = index.get(id);
+      if (users) users.push(agent);
+      else index.set(id, [agent]);
     }
     return index;
   }, [agents.data, accountDefault]);
 
   function agentsFor(model: Model) {
     if (!byModel) return;
-    const names = [model.id, ...(model.aliases ?? [])].flatMap(id => byModel.get(id) ?? []);
-    return [...new Set(names)].sort((a, b) => a.localeCompare(b));
+    const bySlug = new Map<string, AgentModelUse>();
+    for (const id of [model.id, ...(model.aliases ?? [])]) {
+      for (const agent of byModel.get(id) ?? []) {
+        if (!agent.followsDefault || !bySlug.has(agent.slug)) bySlug.set(agent.slug, agent);
+      }
+    }
+    return [...bySlug.values()].sort((a, b) => a.slug.localeCompare(b.slug));
   }
 
-  return <ModelList {...props} agentsFor={agents.error && !agents.data ? undefined : agentsFor} />;
+  return <ModelList {...props} accountDefault={accountDefault} agentsFor={agents.error && !agents.data ? undefined : agentsFor} />;
 }
 
-function ModelList({ models, own, keySet, onAddKey, agentsFor }: ModelListProps & {
-  agentsFor?: (model: Model) => string[] | undefined;
+function ModelList({ models, own, keySet, onAddKey, accountDefault, agentsFor }: ModelListProps & {
+  accountDefault?: string;
+  agentsFor?: (model: Model) => AgentModelUse[] | undefined;
 }) {
   const preview = usePreview();
   const [provider, setProvider] = useState("all");
@@ -683,8 +690,8 @@ function ModelList({ models, own, keySet, onAddKey, agentsFor }: ModelListProps 
                     <span className="inline-flex items-center gap-1">
                       Used by
                       <InfoTip label="About used by">
-                        <p>The agents set to this model. Agents that don't name a model are listed under the account default.</p>
-                        <p>A session can have a model of its own. Those aren't listed here.</p>
+                        <p>The agents set to this model. Agents that don't name a model use the account default, so they're listed on its row.</p>
+                        <p>Sessions set to another model aren't counted.</p>
                       </InfoTip>
                     </span>
                   </TableHead>
@@ -719,6 +726,8 @@ function ModelList({ models, own, keySet, onAddKey, agentsFor }: ModelListProps 
                         />
                       </div>
                       <TableMeta>
+                        {/* First, so a narrow Model column never cuts it off. */}
+                        {accountDefault && (model.id === accountDefault || model.aliases?.includes(accountDefault)) && "Account default · "}
                         {[providerName(model.provider), ...(model.aliases ?? []), model.reasoning && "Reasoning", model.input.includes("image") && "Reads images"].filter(Boolean).join(" · ")}
                         {/* Below 1024px the Max output column gives its width to the id, and says it here. */}
                         {model.maxTokens ? <span className="lg:hidden"> · {formatTokens(model.maxTokens)} max output</span> : null}

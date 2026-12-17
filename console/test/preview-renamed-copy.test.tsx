@@ -8,10 +8,10 @@ import { TestPanel } from "@/pages/channels/activity";
 import { CredentialsPage } from "@/pages/credential-store";
 import { EvalsPage, SuggestedEvals } from "@/pages/evals";
 import { ModelsPage } from "@/pages/models";
-import { ReposPage } from "@/pages/repos";
+import { RepoPage, ReposPage } from "@/pages/repos";
 import { GetStartedPage } from "@/pages/start";
 import { TokensPage } from "@/pages/tokens";
-import { agent, json, slack, stubAccount } from "./agent-fixtures";
+import { agent, HOUR, json, now, slack, stubAccount } from "./agent-fixtures";
 
 const previousUrl = location.href;
 
@@ -50,7 +50,7 @@ it("offers session scopes on the first API key and describes the selected access
   await screen.findByText(/It can only manage sessions, send runs and read sessions\./);
   expect(scopes).toEqual(["agent:admin", "agent:run", "agent:read"]);
   fireEvent.click(screen.getByRole("button", { name: "Done" }));
-  await screen.findByRole("cell", { name: "Manage sessions Send runs Read sessions" });
+  await screen.findByRole("cell", { name: "agent:admin agent:run agent:read" });
 });
 
 const model = (id: string, aliases?: string[]): Model => ({
@@ -101,10 +101,24 @@ it("links agents by model and alias, including followers of the effective defaul
     "/console/agents/alpha", "/console/agents/zulu",
   ]);
   expect(row("openai/main").getAllByRole("link").map(link => link.textContent)).toEqual(["fallback", "follower"]);
+  expect(row("openai/main").getByRole("cell", { name: /fallback/ }).textContent)
+    .toBe("fallback (follows default), follower (follows default)");
+  expect(row("openai/main").getByText(/^Account default · /)).toBeTruthy();
   expect(row("openai/shared").getByText("3 agents")).toBeTruthy();
   expect(row("openai/unused").getByText("No agent uses it")).toBeTruthy();
   fireEvent.change(screen.getByLabelText("Search models"), { target: { value: "missing" } });
   expect(screen.getByText(/^No available model matches/).closest("td")?.colSpan).toBe(5);
+});
+
+it("marks only followers in the list of three agents on the default model", async () => {
+  const user = userEvent.setup();
+  renderModels(async () => json({ definitions: [
+    definition("fallback"), definition("named", "openai/main"), definition("alias", "main"), definition("named"),
+  ] }));
+  await user.hover(await screen.findByText("3 agents"));
+  const names = await screen.findByRole("list");
+  expect(within(names).getAllByRole("listitem").map(item => item.textContent))
+    .toEqual(["alias", "fallback (follows default)", "named"]);
 });
 
 it("moves followers to the new default only after it is saved", async () => {
@@ -117,6 +131,8 @@ it("moves followers to the new default only after it is saved", async () => {
   fireEvent.click(screen.getByRole("button", { name: "Save" }));
   await screen.findByText("Saved. Sessions that follow the default use it from their next run.");
   expect(follower()?.textContent).toContain("openai/single");
+  expect(follower()?.textContent).toContain("Account default · ");
+  expect(screen.getAllByText(/^Account default · /)).toHaveLength(1);
 });
 
 it("removes the loading column when the definitions request fails", async () => {
@@ -137,27 +153,60 @@ it("skips the definitions request and column outside the preview", async () => {
   await screen.findByText("openai/single");
   expect(fetch).not.toHaveBeenCalledWith("/console/v2/definitions", expect.anything());
   expect(screen.queryByRole("columnheader", { name: /^Used by/ })).toBeNull();
+  expect(screen.queryByText(/^Account default · /)).toBeNull();
 });
 
 it("counts sessions with their own model and links to their settings in the switch dialog", async () => {
   renderModels();
-  await screen.findByText("2 sessions have a model of their own.");
+  await screen.findByText("2 sessions are set to a model, so they don't follow the default.");
   fireEvent.click(screen.getByRole("button", { name: "Switch 2 to the default" }));
   const dialog = within(await screen.findByRole("alertdialog", { name: "Switch 2 sessions to the account default?" }));
+  expect(dialog.getByText(/^From their next run/).textContent).toBe(
+    "From their next run they use main, and follow the default when you change it. The model each was set to is replaced, even one that came from its agent.",
+  );
   fireEvent.click(await dialog.findByRole("button", { name: "Show the 2 sessions" }));
   expect((await dialog.findByRole("link", { name: "first" })).getAttribute("href")).toBe("/console/sessions/agt_first/settings");
 });
 
-it("counts sessions using a repository and links a single session by ID", async () => {
+it("lists each agent once before its repository's sessions and links a single session by ID", async () => {
   const repos = ["shared", "private"].map(repoId => ({
     repoId, name: repoId, lineage: "lin_1", defaultRef: "refs/heads/main", commit: "abc1234567", createdAt: 1,
   }));
-  stubAccount([agent("alpha", { repoId: "shared" }), agent("beta", { repoId: "shared" }), agent("solo", { repoId: "private" })], {
+  stubAccount([
+    agent("alpha", { repoId: "shared", definition: "support-agent" }),
+    agent("beta", { repoId: "shared", definition: "support-agent" }),
+    agent("solo", { repoId: "private" }),
+  ], {
     extra: path => path === "/console/v2/repos" ? json({ repos }) : undefined,
   });
   render(<ReposPage />);
-  await screen.findByRole("cell", { name: "2 sessions" });
+  const usage = await screen.findByRole("cell", { name: "support-agent 2 sessions" });
+  expect(usage.textContent).toBe("support-agent·2 sessions");
+  expect(within(usage).getByRole("link", { name: "support-agent" }).getAttribute("href")).toBe("/console/agents/support-agent");
+  expect(screen.getByText("Used by 2 sessions")).toBeTruthy();
   expect(screen.getByRole("link", { name: "solo" }).getAttribute("href")).toBe("/console/sessions/agt_solo");
+});
+
+it("names the sessions on a repository and labels a session's history entry", async () => {
+  history.replaceState(null, "", "/console/repos/shared/history");
+  const repo = { repoId: "shared", name: "Shared", defaultRef: "refs/heads/main", commit: "abc1234567" };
+  stubAccount([agent("alpha", { repoId: "shared" }), agent("beta", { repoId: "shared" })], {
+    extra: path => {
+      if (path === "/console/v2/repos/shared") return json(repo);
+      if (path === "/console/v2/repos/shared/history?limit=50") {
+        return json({ commits: [{ commit: repo.commit, message: "Update", author: "agent:agt_alpha", createdAt: 1 }] });
+      }
+    },
+  });
+  render(<RepoPage id="shared" />);
+  const line = await screen.findByText("Used by 2 sessions:");
+  expect(line.textContent).toBe("Used by 2 sessions: beta and alpha");
+  expect(within(line).getAllByRole("link").map(link => link.getAttribute("href"))).toEqual([
+    "/console/sessions/agt_beta", "/console/sessions/agt_alpha",
+  ]);
+  const author = await screen.findByRole("cell", { name: "Session alpha" });
+  expect(within(author).getByRole("link", { name: "alpha" }).getAttribute("href")).toBe("/console/sessions/agt_alpha");
+  expect(screen.getByText(/ · session alpha ·/)).toBeTruthy();
 });
 
 it("links a channel's agent and offers agents and session setups in Answers with", async () => {
@@ -170,7 +219,7 @@ it("links a channel's agent and offers agents and session setups in Answers with
   await user.click(screen.getByRole("button", { name: "Add channel" }));
   const sheet = within(await screen.findByRole("dialog", { name: "Add channel" }));
   await user.click(sheet.getByRole("radio", { name: /^Slack/ }));
-  expect(sheet.getByText("Each conversation gets its own session of the agent you pick, with its model, instructions and tools. A channel can't answer in a session you already have.")).toBeTruthy();
+  expect(sheet.getByText("Each conversation gets its own session of the agent you pick, with its model, instructions and tools.")).toBeTruthy();
   await user.click(sheet.getByRole("button", { name: /^Advanced/ }));
   await sheet.findByText("One session per thread");
   await user.click(sheet.getByLabelText("Answers with"));
@@ -180,22 +229,36 @@ it("links a channel's agent and offers agents and session setups in Answers with
   expect(popup.getByRole("group", { name: "Copy a session's setup" })).toBeTruthy();
 });
 
+function Start() {
+  return <GetStartedPage onboarding={useOnboarding()} />;
+}
+
 it("explains sessions in the Get started band", async () => {
   history.replaceState(null, "", "/console/start");
   stubAccount([], { extra: path => {
     if (path === "/console/v2/tokens") return json({ tokens: [] });
     if (path === "/console/v2/usage?days=90") return json({ days: [] });
   } });
-  function Start() {
-    return <GetStartedPage onboarding={useOnboarding()} />;
-  }
   render(<Start />);
   await screen.findByText("An agent is a model with your instructions and tools. Each session is one conversation with it, with its own memory and files.");
+});
+
+it("names the latest session when Get started didn't see the code run", async () => {
+  history.replaceState(null, "", "/console/start");
+  stubAccount([agent("support", { createdAt: now - 2 * HOUR })], { extra: path => {
+    if (path === "/console/v2/tokens") return json({ tokens: [] });
+    if (path === "/console/v2/usage?days=90") return json({ days: [{ responses: 1 }] });
+  } });
+  render(<Start />);
+  const summary = await screen.findByText(/^The latest run was in the session/);
+  expect(summary.textContent).toBe("The latest run was in the session support.");
+  expect(within(summary).getByText("support", { selector: "span.font-mono" })).toBeTruthy();
 });
 
 it("preserves the run query when opening a channel test session", async () => {
   vi.stubGlobal("fetch", async () => json({ agentId: "agt_test", runId: "run_1", status: "completed", ms: 5 }));
   render(<TestPanel channel={slack} onTested={vi.fn()} />);
+  expect(screen.getByText("Runs this channel's agent in a private test session. Nothing is sent to Slack.")).toBeTruthy();
   fireEvent.change(screen.getByLabelText("Test message"), { target: { value: "hello" } });
   fireEvent.click(screen.getByRole("button", { name: "Send test" }));
   const link = await screen.findByRole("link", { name: "Open run" });

@@ -707,8 +707,8 @@ export function RunResult({ agent, fromCode = true, primary = false }: { agent: 
         <Check aria-hidden="true" className="mt-0.5 size-4 shrink-0" />
         <span className="min-w-0">
           {fromCode
-            ? <>Your code ran <span className="font-mono">{agent.key}</span></>
-            : <><span className="font-mono">{agent.key}</span> ran most recently</>}
+            ? <>Your code ran {preview && "the session "}<span className="font-mono">{agent.key}</span></>
+            : <>{preview && "The session "}<span className="font-mono">{agent.key}</span> ran most recently</>}
           {reply ? <span className="text-muted-foreground line-clamp-2">{reply}</span> : "."}
         </span>
       </span>

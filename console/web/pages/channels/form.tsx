@@ -567,7 +567,7 @@ export function NewChannelSheet({ starting, channels, definitions, agents, pairi
       <Label htmlFor="channel-definition">Answers with</Label>
       <p className="text-muted-foreground -mt-1 text-xs/4 text-pretty">
         {preview
-          ? "Each conversation gets its own session of the agent you pick, with its model, instructions and tools. A channel can't answer in a session you already have."
+          ? "Each conversation gets its own session of the agent you pick, with its model, instructions and tools."
           : "Each conversation gets its own agent, made from a definition: a saved model, instructions and tools. A channel can't answer as an agent you already have."}
       </p>
       <DefinitionCombobox

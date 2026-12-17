@@ -137,7 +137,7 @@ export function GetStartedPage({ billing, onboarding, reloadBilling }: {
         ? "Your code ran an agent."
         : fromCode
           ? <>Your code ran <span className="font-mono">{agent.key}</span>.</>
-          : <>Your {preview ? "sessions" : "agents"} have run, most recently <span className="font-mono">{agent.key}</span>.</>,
+          : <>{preview ? "The latest run was in the session" : "Your agents have run, most recently"} <span className="font-mono">{agent.key}</span>.</>,
       body: (
         <CallFromCode
           apiKey={apiKey} hasKeys={tokenCount > 0} done={done.code} agent={agent} fromCode={fromCode} billing={billing}
@@ -248,7 +248,9 @@ function StepHeading({ n, title, line, state }: { n: number; title: string; line
 const next = (agent?: AgentSummary, preview = false): { title: string; text: string; to: string; docs?: DocsPage }[] => [
   {
     title: "Give it tools",
-    text: "web search and other built-ins in its Settings, or your own API and MCP servers from code",
+    text: preview
+      ? "web search and other built-ins in its session's settings, or your own API and MCP servers from code"
+      : "web search and other built-ins in its Settings, or your own API and MCP servers from code",
     to: agent ? `${preview ? "sessions" : "agents"}/${agent.id}/settings` : "agents",
     docs: "tools",
   },
@@ -265,7 +267,7 @@ function SetupDone({ agent }: { agent?: AgentSummary }) {
   return (
     <div className="animate-in fade-in flex flex-col gap-6 duration-150 motion-reduce:animate-none">
       <SetupBand eyebrow="YOU'RE SET UP" title="Your agent is live">
-        {preview ? "Its session" : "It"} keeps its memory and files, so the next run picks up where this one left off.
+        {preview ? "Its memory and files stay in the session" : "It keeps its memory and files"}, so the next run picks up where this one left off.
       </SetupBand>
       {agent && (
         <div role="status" className="bg-card border px-4 py-4 sm:px-5">
