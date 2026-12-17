@@ -362,6 +362,52 @@ export type Issues = {
   issues: Issue[]; truncated: boolean; cut: boolean; coverage: Coverage;
 };
 
+export type IssueSource = "errors" | "queue";
+export type IssueGroupsQuery = Bounds & {
+  /** Local midnights, ascending. Daily bucket i is [buckets[i], buckets[i + 1]); the last ends at `until`. */
+  buckets: number[];
+  agent?: string;
+};
+export type IssueRef = {
+  key: string; source: IssueSource; layer: string; category: string; toolName: string;
+};
+export type IssueGroup = IssueRef & {
+  /** A sample error message, "" when hidden or absent. */
+  summary: string;
+  /** All time, up to `until`. Epoch ms. */
+  firstSeen: number; lastSeen: number;
+  /** Inside [since, until). */
+  errors: number; runs: number; failedRuns: number; finishedRuns: number; people: number;
+  /** Distinct affected runs per daily bucket. */
+  daily: number[];
+};
+export type IssueGroups = { groups: IssueGroup[]; truncated: boolean; freshnessLagMs: number | null };
+
+export type IssueDetailQuery = Bounds & { issue: IssueRef; agent?: string };
+export type IssueExample = {
+  runId: string; sessionId: string; at: number; agent: string; person: string; status: string; summary: string;
+};
+export type IssueDetail = {
+  agents: { agent: string; runs: number }[];          // most runs first
+  models: { model: string; runs: number }[];          // model-layer issues only, else []
+  failedRunSpend: number | null;                       // sum of run cost over failed runs the issue touched
+  first: IssueExample | null; latest: IssueExample | null;
+  /** Tool issues only. Durations in ms, nearest-rank percentiles; null when unavailable. */
+  calls: null | {
+    okCalls: number; failedCalls: number;              // failed = ok false AND error category = the issue's category
+    typicalMs: number | null; slowMs: number | null;    // p50 and p90 of ok calls
+    failedTypicalMs: number | null; failedMinMs: number | null; failedMaxMs: number | null;
+  };
+  /** Queue only. */
+  waits: null | { averageMs: number | null; longestMs: number | null };
+};
+
+export type IssueRunsQuery = Bounds & { issues: IssueRef[]; agent?: string; limit?: number; offset?: number };
+export type IssueRun = {
+  runId: string; sessionId: string; issueKey: string; at: number; agent: string; person: string; status: string; summary: string;
+};
+export type IssueRuns = { runs: IssueRun[]; truncated: boolean };
+
 export type AdmissionKind = "concurrency_refused" | "rate_limited" | "queue_full" | "queued" | "dequeued"
   | "queue_expired" | "browser_limit" | "session_busy" | "quota_refused";
 export type Origin = "api" | "mcp" | "compat" | "channel" | "schedule" | "swarm" | "workflow" | "internal" | "session";

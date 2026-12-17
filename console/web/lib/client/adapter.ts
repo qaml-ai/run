@@ -1,8 +1,9 @@
 import type { ApiError } from "./request";
 import type {
   Admission, AdmissionQuery, AdmissionSummary, AdmissionSummaryQuery, Agent, Bounds, Budget, Events, EventsQuery,
-  Experiment, ExperimentDetail, ExperimentResults, Goal, GoalsQuery, History, HistoryQuery, Issues, IssuesQuery,
-  Limits, Me, Model, ModelsQuery, People, PeopleQuery, PersonDetail, Poll, RecordedRuns, RecordedRunsQuery, RunErrorsQuery, RunQuery,
+  Experiment, ExperimentDetail, ExperimentResults, Goal, GoalsQuery, History, HistoryQuery, IssueDetail,
+  IssueDetailQuery, IssueGroups, IssueGroupsQuery, IssueRuns, IssueRunsQuery, Issues, IssuesQuery, Limits, Me, Model,
+  ModelsQuery, People, PeopleQuery, PersonDetail, Poll, RecordedRuns, RecordedRunsQuery, RunErrorsQuery, RunQuery,
   Runs, RunsQuery, RunsSummary, RunStepError, SessionDetail, SessionQuery, SessionRun, Sessions, SqlResult, Steps,
   StepsQuery, SummaryQuery,
 } from "./types";
@@ -25,6 +26,9 @@ export interface ConsoleApi {
   findRuns(query: RecordedRunsQuery, signal?: AbortSignal): Promise<RecordedRuns>;
   listRunErrors(query: RunErrorsQuery, signal?: AbortSignal): Promise<RunStepError[]>;
   listIssues(query: IssuesQuery, signal?: AbortSignal): Promise<Issues>;
+  listIssueGroups(query: IssueGroupsQuery, signal?: AbortSignal): Promise<IssueGroups>;
+  getIssueDetail(query: IssueDetailQuery, signal?: AbortSignal): Promise<IssueDetail>;
+  listIssueRuns(query: IssueRunsQuery, signal?: AbortSignal): Promise<IssueRuns>;
   sql<Row>(query: string, limit: number, signal?: AbortSignal): Promise<SqlResult<Row>>;
   isAnalyticsUnavailable(error: unknown): boolean;
   literal(value: string): string;

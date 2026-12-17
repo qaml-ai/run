@@ -291,10 +291,10 @@ it("keeps Home filters on every tab and copies the exact prompt for this scope",
   const copy = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
   startPreview("usage?range=30d&agent=support-agent&day=2026-12-12");
   const nav = within(await screen.findByRole("navigation", { name: "Home" }));
+  // The shell's tab count reads the errors table once (it fails here, so no count shows). Usage never touches it.
+  const sql = () => vi.mocked(fetch).mock.calls.filter(([url]) => url === "/console/v2/analytics/sql").map(([, init]) => String(init?.body));
+  await waitFor(() => expect(sql().filter(body => /\berrors\b/.test(body))).toHaveLength(1));
   expect(nav.getByRole("link", { name: "Issues" }).textContent).toBe("Issues");
-  // The shell counts no issues through SQL. The Usage tab's own reads never touch the errors table.
-  const sql = vi.mocked(fetch).mock.calls.filter(([url]) => url === "/console/v2/analytics/sql").map(([, init]) => String(init?.body));
-  expect(sql.filter(body => /\berrors\b/.test(body))).toEqual([]);
   expect(nav.getAllByRole("link").map(link => link.getAttribute("href"))).toEqual(
     ["overview", "usage", "spend", "issues", "outcomes"].map(tab => `/console/${tab}?range=30d&agent=support-agent&day=2026-12-12`),
   );
@@ -565,6 +565,8 @@ it("stacks drawers in browser history with titles and closes on Back and Escape"
 });
 
 it("keeps the Home header usable without analytics or a definition list and opens the existing connect dialog", async () => {
+  // Let the previous Home read expire so this test exercises the 503.
+  vi.mocked(Date.now).mockReturnValue(+new Date(2026, 11, 14, 13, 7));
   const user = userEvent.setup();
   const copy = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
   vi.mocked(fetch).mockImplementation(async url => {
@@ -695,7 +697,7 @@ it("cancels a brief hover before the prompt preview appears", async () => {
 it("remembers range and agent in the sidebar and both logo links, omitting day and other params", async () => {
   const user = userEvent.setup();
   const app = startPreview("issues?range=30d&agent=support-agent&day=2026-12-12&extra=1");
-  await screen.findByText("The Issues tab is being built");
+  await screen.findByText("Failed runs a day");
   function links(suffix: string) {
     const home = screen.getByRole("link", { name: "Home" });
     const logos = screen.getAllByRole("link", { name: "camelRun home" });
@@ -828,7 +830,7 @@ it.each(["Close", "Escape"])("returns from in-app drawers with %s without insert
   navigate("issues?agent=a#keep");
   render(<DrawerHost />);
   act(() => openDrawer("issue", "one"));
-  expect(await screen.findByText("The issue drawer is being built")).toBeTruthy();
+  expect(await screen.findByText(/couldn't load this issue/i)).toBeTruthy();
   act(() => openDrawer("person", "p"));
   expect(await screen.findByRole("dialog", { name: "Person not found" })).toBeTruthy();
   async function close() {
@@ -836,7 +838,7 @@ it.each(["Close", "Escape"])("returns from in-app drawers with %s without insert
     else await user.keyboard("{Escape}");
   }
   await close();
-  await screen.findByText("The issue drawer is being built");
+  await screen.findByText(/couldn't load this issue/i);
   await close();
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   expect(location.search + location.hash).toBe("?agent=a#keep");

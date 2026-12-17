@@ -11,6 +11,7 @@ import type {
   Sessions, SqlResult, SqlTable, Step, Steps, StepsQuery, SummaryEntry, SummaryQuery,
 } from "../types";
 import { admissionDay, admissionDays, literal, runDay, runDays, timeFilter } from "./daily";
+import { issueReads, queueIssueKey } from "./issues";
 import { API, agentHistory, agentRun, detail, experimentResults, withQuery } from "./paths";
 import type * as Wire from "./wire";
 
@@ -212,7 +213,9 @@ async function findRuns(q: RecordedRunsQuery, signal?: AbortSignal): Promise<Rec
   const common = time ? [time] : [];
   if (q.ids) common.push(inList("run_id", q.ids));
   if (q.issue !== undefined) {
-    common.push(`run_id IN (SELECT run_id FROM errors WHERE issue_key = ${literal(q.issue)}${andTime})`);
+    // Runs that waited for a free slot are an issue from admission events; every other issue is in errors.
+    const source = q.issue === queueIssueKey ? "admission_events WHERE status = 'queued'" : `errors WHERE issue_key = ${literal(q.issue)}`;
+    common.push(`run_id IN (SELECT run_id FROM ${source}${andTime})`);
   }
   if (q.calledTool !== undefined) {
     common.push(`run_id IN (SELECT run_id FROM calls WHERE call_kind = 'tool' AND tool_name = ${literal(q.calledTool)}${andTime})`);
@@ -594,6 +597,7 @@ async function listModels(query: ModelsQuery = {}, signal?: AbortSignal): Promis
 }
 
 export const v2Api: ConsoleApi = {
+  ...issueReads({ sql, literal, timeFilter }),
   listRuns, summarizeRuns, getRun, listHistory, findRuns, listRunErrors,
   listIssues, sql, literal, timeFilter, listSteps, isAnalyticsUnavailable,
   listAdmissionEvents, summarizeAdmission,
