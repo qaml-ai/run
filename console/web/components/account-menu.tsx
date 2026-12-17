@@ -39,7 +39,7 @@ const teamName = (name: string | undefined) => teamLabel(name) ?? "Unnamed team"
 
 /**
  * The sidebar's account button: mark, name, chevron. Its menu holds Settings, Invite people (admins), the Get started
- * guide, the steps to add camelRun to a coding tool (the sidebar card's, there for good once the card has gone) and Sign out. The team you're in shows under your name whenever it has a name of its own (not just yours,
+ * guide, the steps to add camelRun to a coding tool (the corner card's, there for good once the card has gone) and Sign out. The team you're in shows under your name whenever it has a name of its own (not just yours,
  * as teams from before names were), so you always know whose agents you're looking at. Someone on more than one team
  * also gets the list of their teams in the menu, to switch between; with one team, there's no list.
  */

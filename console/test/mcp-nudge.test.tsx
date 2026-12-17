@@ -1,3 +1,5 @@
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import { dirname, join, relative } from "node:path";
 import { useState } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -8,13 +10,18 @@ import { McpNudge } from "../web/components/mcp-nudge";
 import { setAgentIndexAccount } from "../web/lib/agent-index";
 import type { AgentSummary, Me } from "../web/lib/api";
 import {
-  ASK_TOOLS, askPrompts, askText, claudeCodeCommand, countNudgeOpened, countNudgeSeen, endNudge, NUDGE_ROOM,
-  NUDGE_SESSIONS, nudgeAccount, nudgeEnded, nudgeForm, rememberTool, savedTool, type McpTool,
+  ASK_TOOLS, askPrompts, askText, claudeCodeCommand, endNudge, nudgeAccount, nudgeEnded, rememberTool, savedTool,
+  type McpTool,
 } from "../web/lib/mcp-nudge";
+import { navigate } from "../web/lib/router";
+import { App } from "../web/main";
+import { samKey } from "./team-fixtures";
 
-// The sidebar's nudge to use camelRun from a coding tool: what it offers to ask, where it fits, when it goes for good,
-// the dialog's steps and the account menu's way back to them. There is no connection check: nothing here reads
-// anything but the agent list.
+vi.mock("react-dom/client", () => ({ createRoot: () => ({ render: vi.fn() }) }));
+
+// The nudge to use camelRun from a coding tool, a card over the page's bottom-right corner: what it offers to ask, when
+// it comes in, the room it keeps at the page's foot, when it goes for good, the dialog's steps and the account menu's
+// way back to them. The shell tests also render the API keys page under the card.
 
 const account = "ten_test";
 const agent = (key: string, extra: Partial<AgentSummary> = {}): AgentSummary => ({
@@ -34,6 +41,7 @@ afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+  history.replaceState(null, "", "/console/");
 });
 
 describe("what the card offers to ask", () => {
@@ -69,65 +77,90 @@ describe("what the card offers to ask", () => {
   });
 });
 
-describe("where the card fits", () => {
-  const card = { short: 66, whole: 120 };
-  const room = NUDGE_ROOM.above + NUDGE_ROOM.below;
+describe("the corner card", () => {
+  /** The card's height in these tests; jsdom lays nothing out. */
+  const CARD_HEIGHT = 150;
+  const windowState = { desktop: true, reduced: false };
 
-  it("is whole where the sidebar has room, its name and link alone where it's short, and gone below that", () => {
-    expect(nudgeForm(card.whole + room, card)).toBe("full");
-    expect(nudgeForm(card.whole + room - 1, card)).toBe("compact");
-    expect(nudgeForm(card.short + room, card)).toBe("compact");
-    expect(nudgeForm(card.short + room - 1, card)).toBe("hidden");
-  });
-
-  function stubLayout(slotHeight: number) {
-    let measure: () => void;
-    vi.stubGlobal("ResizeObserver", class {
-      constructor(private callback: ResizeObserverCallback) {}
-      observe(element: HTMLElement) {
-        if (element.dataset.testid === "slot") measure = () => this.callback([], this);
+  /** Media queries that follow `windowState`, one list per query so a change reaches the card's listeners. */
+  function stubScreen(state: Partial<typeof windowState> = {}) {
+    Object.assign(windowState, { desktop: true, reduced: false }, state);
+    const lists = new Map<string, EventTarget>();
+    class List extends EventTarget {
+      constructor(readonly media: string) { super(); }
+      get matches() {
+        if (this.media === "(min-width: 64rem)") return windowState.desktop;
+        return this.media.includes("reduced-motion") ? windowState.reduced : false;
       }
-      unobserve() {}
-      disconnect() {}
-    });
-    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockImplementation(function (this: HTMLElement) {
-      return this.dataset.testid === "slot" ? slotHeight : 0;
+    }
+    vi.stubGlobal("matchMedia", (query: string) => {
+      if (!lists.has(query)) lists.set(query, new List(query));
+      return lists.get(query);
     });
     vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (this: HTMLElement) {
-      if (this.dataset.slot === "mcp-nudge") return this.dataset.form === "full" ? card.whole : card.short;
-      return this.parentElement?.dataset.slot === "mcp-nudge" && this.tagName === "DIV" ? card.whole - card.short : 0;
+      return this.dataset.slot === "mcp-nudge" && windowState.desktop ? CARD_HEIGHT : 0;
     });
-    return (height: number) => {
-      slotHeight = height;
-      act(measure);
+    return (next: Partial<typeof windowState>) => {
+      Object.assign(windowState, next);
+      act(() => { for (const list of lists.values()) list.dispatchEvent(new Event("change")); });
     };
   }
 
   const tick = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
-  const impressions = () => localStorage.getItem(`camelrun:mcp-nudge-sessions:${account}`);
+
+  /** The console's shell as far as the card goes: it floats beside the page and asks it for room at its foot. */
+  function Shell({ person }: { person: string }) {
+    const [room, setRoom] = useState(0);
+    return (
+      <McpConnectProvider account={person}>
+        <div data-testid="shell">
+          <main id="main" tabIndex={-1} style={room ? { paddingBottom: room } : undefined}>
+            <button>Outside</button>
+          </main>
+          <McpNudge account={person} eligible onRoom={setRoom} />
+        </div>
+      </McpConnectProvider>
+    );
+  }
 
   async function mountCard(
-    agents = [agent("catalog-sync", { latestRun: failedRun })],
+    agents: AgentSummary[] | Promise<AgentSummary[]> = [agent("catalog-sync", { latestRun: failedRun })],
     me: Pick<Me, "tenantId" | "accountId"> = { tenantId: account },
   ) {
-    const person = nudgeAccount(me);
     setAgentIndexAccount(me.tenantId);
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ agents }))));
-    render(
-      <McpConnectProvider account={person}>
-        <button>Outside</button>
-        <div data-testid="slot">
-          <McpNudge account={person} eligible />
-        </div>
-        <main id="main" tabIndex={-1} />
-      </McpConnectProvider>,
-    );
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ agents: await agents })));
+    render(<Shell person={nudgeAccount(me)} />);
     await tick(0);
   }
 
-  async function showCard(slotHeight: number) {
-    stubLayout(slotHeight);
+  /** The whole console, signed in with Get started closed, on API keys unless `path` says otherwise. */
+  async function mountConsole({ path = "api-keys", preview = false } = {}) {
+    history.replaceState(null, "", `/console/${path}`);
+    localStorage.setItem(`camelrun:setup:${account}`, "skipped");
+    if (preview) localStorage.setItem(`camelrun.preview:${account}`, "new-console");
+    vi.stubGlobal("fetch", vi.fn(async (path: string) => {
+      switch (path) {
+        case "/console/v2/me": return Response.json({ tenantId: account, name: "Maya", tenant: "test" });
+        case "/console/v2/me/v1-migration": return Response.json({ notice: null });
+        case "/console/v2/billing": return Response.json({ balanceUsd: 5 });
+        case "/console/v2/agents": return Response.json({ agents: [] });
+        case "/console/v2/tokens": return Response.json({ tokens: [samKey] });
+        default:
+          // The preview's Home reads its data as it likes. The card doesn't depend on any of it.
+          if (preview) return Response.json({});
+          throw new Error(`Unexpected request: ${path}`);
+      }
+    }));
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    render(<App />);
+    await tick(0);
+    await act(async () => vi.dynamicImportSettled());
+    return screen.getByRole("main").firstElementChild as HTMLElement;
+  }
+
+  async function showCard() {
+    stubScreen();
     try {
       await mountCard();
       await tick(2500);
@@ -139,73 +172,88 @@ describe("where the card fits", () => {
     }
   }
 
-  it("waits for 2,500ms with room in a visible tab, then counts just once", async () => {
+  it("waits for 2,500ms in a visible tab before it comes in", async () => {
     const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
-    const resize = stubLayout(200);
+    stubScreen();
     await mountCard();
     await tick(3000);
     expect(screen.queryByRole("region")).toBeNull();
-    expect(impressions()).toBeNull();
     visibility.mockReturnValue("visible");
     fireEvent(document, new Event("visibilitychange"));
     await tick(2499);
-    resize(60);
-    await tick(3000);
-    expect(impressions()).toBeNull();
-    resize(200);
-    await tick(2499);
     expect(screen.queryByRole("region")).toBeNull();
-    expect(impressions()).toBeNull();
     await tick(1);
     expect(screen.getByRole("region", { name: /Ask Claude Code/ })).toBeTruthy();
-    expect(impressions()).toBe("1");
-    resize(60);
-    resize(200);
-    expect(impressions()).toBe("1");
   });
 
-  it("waits while a modal covers the sidebar", async () => {
-    stubLayout(200);
+  it("uses agents loaded during the wait without restarting the entrance timer", async () => {
+    stubScreen();
+    const agents = Promise.withResolvers<AgentSummary[]>();
+    await mountCard(agents.promise);
+    await tick(2000);
+    await act(async () => agents.resolve([agent("catalog-sync", { latestRun: failedRun })]));
+    await tick(499);
+    expect(screen.queryByRole("region")).toBeNull();
+    await tick(1);
+    expect(screen.getByRole("region").textContent).toContain("Why did catalog-sync fail? Fix it if you can.");
+  });
+
+  it("comes in with general asks at 2,500ms and keeps them when agents arrive later", async () => {
+    stubScreen();
+    const agents = Promise.withResolvers<AgentSummary[]>();
+    await mountCard(agents.promise);
+    await tick(2499);
+    expect(screen.queryByRole("region")).toBeNull();
+    await tick(1);
+    const card = screen.getByRole("region");
+    expect(card.textContent).toContain("Make an agent that reviews my pull requests.");
+    await act(async () => agents.resolve([agent("late-agent", { latestRun: failedRun })]));
+    expect(screen.getByRole("region").textContent).toContain("Make an agent that reviews my pull requests.");
+    expect(card.textContent).not.toContain("late-agent");
+  });
+
+  it("comes in only on a computer-size window, counting only the time spent at that size", async () => {
+    const resize = stubScreen({ desktop: false });
     await mountCard();
-    const slot = screen.getByTestId("slot");
-    await act(async () => slot.setAttribute("aria-hidden", "true"));
     await tick(3000);
-    expect(impressions()).toBeNull();
-    await act(async () => slot.removeAttribute("aria-hidden"));
-    await tick(2500);
-    expect(impressions()).toBe("1");
+    expect(screen.queryByRole("region")).toBeNull();
+    resize({ desktop: true });
+    await tick(2000);
+    resize({ desktop: false });
+    await tick(1000);
+    resize({ desktop: true });
+    await tick(2499);
+    expect(screen.queryByRole("region")).toBeNull();
+    await tick(1);
+    expect(screen.getByRole("region")).toBeTruthy();
   });
 
-  it("stays on the same side of each threshold when the quote enters and leaves the flow", async () => {
-    const resize = stubLayout(200);
+  it("waits while a modal covers the console", async () => {
+    stubScreen();
     await mountCard();
+    const shell = screen.getByTestId("shell");
+    await act(async () => shell.setAttribute("aria-hidden", "true"));
+    await tick(3000);
+    expect(screen.queryByRole("region", { hidden: true })?.hasAttribute("inert")).toBe(true);
+    await act(async () => shell.removeAttribute("aria-hidden"));
     await tick(2500);
-    const region = screen.getByRole("region");
-    for (const [height, form] of [
-      [card.whole + room - 1, "compact"], [card.short + room, "compact"], [card.short + room - 1, "hidden"],
-      [card.short + room, "compact"], [card.whole + room, "full"],
-    ] as const) {
-      resize(height);
-      expect(region.dataset.form).toBe(form);
-      resize(height); // The card's own height changed, so its observer fires again.
-      expect(region.dataset.form).toBe(form);
-    }
+    expect(screen.getByRole("region").hasAttribute("inert")).toBe(false);
   });
 
   it.each(["ResizeObserver", "matchMedia", "MutationObserver"])("leaves the console alone without %s", async api => {
-    stubLayout(200);
+    stubScreen();
     vi.stubGlobal(api, undefined);
     await mountCard();
     await tick(3000);
     expect(screen.getByRole("main")).toBeTruthy();
     expect(screen.queryByRole("region")).toBeNull();
-    expect(impressions()).toBeNull();
+    expect(screen.getByRole("main").style.paddingBottom).toBe("");
   });
 
-  it("keeps preferences and the session across teams while naming only the active team's agents", async () => {
+  it("keeps preferences across teams while naming only the active team's agents", async () => {
     const north = { tenantId: "north", accountId: "maya" };
     const south = { tenantId: "south", accountId: "maya" };
-    stubLayout(200);
+    stubScreen();
     await mountCard([agent("north-agent")], north);
     await tick(2500);
     expect(screen.getByRole("region").textContent).toContain("north-agent");
@@ -217,32 +265,144 @@ describe("where the card fits", () => {
     const region = screen.getByRole("region");
     expect(region.textContent).toContain("south-agent");
     expect(region.textContent).not.toContain("north-agent");
-    expect(localStorage.getItem("camelrun:mcp-nudge-sessions:maya")).toBe("1");
     expect(savedTool(nudgeAccount(south))).toBe("other");
     fireEvent.click(within(region).getByRole("button", { name: "Close" }));
     expect(nudgeEnded(nudgeAccount(north))).toBe(true);
   });
 
-  it("shows the whole card, ask included, where there's room", async () => {
-    const card = await showCard(200);
-    expect(card.dataset.form).toBe("full");
+  it("shows the card, ask included, without taking focus", async () => {
+    const card = await showCard();
     expect(card.hasAttribute("inert")).toBe(false);
+    expect(card.getAttribute("aria-hidden")).toBeNull();
     expect(within(card).getByText("For example: “Why did catalog-sync fail? Fix it if you can.”")).toBeTruthy();
     expect(within(card).getByRole("button", { name: "Add camelRun to your tool" })).toBeTruthy();
+    expect(document.activeElement).toBe(document.body);
   });
 
-  it("drops the ask on a short window, keeping the name, the link and ×", async () => {
-    const card = await showCard(100);
-    expect(card.dataset.form).toBe("compact");
+  it("keeps the console's bottom padding and scroll padding in sync through entrance, resize and dismissal", async ({ onTestFinished }) => {
+    const resize = stubScreen();
+    // jsdom has no scrollingElement. Use body here to catch writes hard-coded to html.
+    const scroller = document.body;
+    Object.defineProperty(document, "scrollingElement", { configurable: true, value: scroller });
+    onTestFinished(() => { Reflect.deleteProperty(document, "scrollingElement"); });
+    const observers = new Map<Element, () => void>();
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(readonly notify: () => void) {}
+      observe(target: Element) { observers.set(target, this.notify); }
+      unobserve(target: Element) { observers.delete(target); }
+      disconnect() {
+        for (const [target, notify] of observers) if (notify === this.notify) observers.delete(target);
+      }
+    });
+    const page = await mountConsole();
+    const expectRoom = (room: string) => {
+      expect(page.style.paddingBottom).toBe(room);
+      expect(scroller.style.scrollPaddingBottom).toBe(room);
+      // What a bar stuck to the window's foot rises by.
+      expect(page.style.getPropertyValue("--nudge-room")).toBe(room);
+    };
+    await tick(2499);
+    expectRoom("");
+    await tick(1);
+    const card = screen.getByRole("region", { name: /Ask Claude Code/ });
+    const room = `${CARD_HEIGHT + 48}px`; // The card plus 24px above and below it.
+    expectRoom(room);
+    resize({ desktop: false });
+    act(() => observers.get(card)?.());
+    expectRoom("");
+    resize({ desktop: true });
+    act(() => observers.get(card)?.());
+    expectRoom(room);
+    fireEvent.click(within(card).getByRole("button", { name: "Close" }));
+    expectRoom(room);
+    fireEvent.animationEnd(card);
+    expectRoom("");
+    expect(observers.has(card)).toBe(false);
+  });
+
+  it.each([
+    ["covered", 960, 600, true],
+    ["to the left", 300, 600, false],
+    ["above", 960, 300, false],
+  ] as const)("scrolls only a covered control on entrance without moving focus (%s)", async (_, x, y, covered) => {
+    stubScreen();
+    const page = await mountConsole();
+    const action = within(page).getByRole("button", { name: "Actions for Build server" });
+    const card = document.querySelector<HTMLElement>('[data-slot="mcp-nudge"]')!;
+    vi.spyOn(card, "getBoundingClientRect").mockReturnValue(new DOMRect(900, 550, 288, CARD_HEIGHT));
+    vi.spyOn(action, "getBoundingClientRect").mockReturnValue(new DOMRect(x, y, 32, 32));
+    const scroll = vi.spyOn(action, "scrollIntoView").mockImplementation(() => {
+      expect(page.style.paddingBottom).toBe(`${CARD_HEIGHT + 48}px`);
+      expect(document.documentElement.style.scrollPaddingBottom).toBe(page.style.paddingBottom);
+    });
+    act(() => action.focus());
+    await tick(2499);
+    expect(scroll).not.toHaveBeenCalled();
+    await tick(1);
     expect(card.hasAttribute("inert")).toBe(false);
-    expect(within(card).getByRole("button", { name: "Add camelRun to your tool" })).toBeTruthy();
-    expect(within(card).getByRole("button", { name: "Close" })).toBeTruthy();
+    expect(document.activeElement).toBe(action);
+    if (covered) expect(scroll).toHaveBeenCalledWith({ block: "nearest" });
+    else expect(scroll).not.toHaveBeenCalled();
   });
 
-  it("goes for good on ×", async () => {
+  it.each([false, true])("ends on the page column's right edge, its frame repeating the shell's columns (preview: %s)", async preview => {
+    stubScreen();
+    const page = await mountConsole({ preview });
+    await tick(2500);
+    const card = screen.getByRole("region", { name: /Ask Claude Code/ });
+    const frame = card.closest<HTMLElement>('[data-slot="mcp-nudge-frame"]')!;
+    // Over the page, 24px up from the window's foot, letting clicks through to the page everywhere but the card.
+    expect([...frame.classList]).toEqual(expect.arrayContaining(["fixed", "inset-x-0", "bottom-6", "z-40", "pointer-events-none"]));
+    expect(card.classList.contains("pointer-events-auto")).toBe(true);
+    const [sidebar, gutters] = frame.children;
+    const widths = (element: Element) => [...element.classList].filter(name => /(^|:)w-/.test(name));
+    const paddings = (element: Element) => [...element.classList].filter(name => /(^|:)px-/.test(name));
+    expect(widths(sidebar)).toEqual(widths(document.querySelector("aside")!));
+    expect(paddings(gutters)).toEqual(paddings(page));
+    expect(card.parentElement!.className).toContain(page.firstElementChild!.className);
+    // The preview's sidebar and gutters are narrower up to 1370px; the card follows them there.
+    expect(widths(sidebar).includes("lg:max-[1370px]:w-[220px]")).toBe(preview);
+    expect(paddings(gutters).includes("lg:max-[1370px]:px-8")).toBe(preview);
+  });
+
+  it("sits out the preview's Home, which offers the same beside its tabs, and comes in on the next page", async () => {
+    stubScreen();
+    const page = await mountConsole({ path: "", preview: true });
+    await tick(3000);
+    expect(screen.getByText("Ask about this data from Claude Code, Codex or another tool")).toBeTruthy();
+    expect(screen.queryByRole("region", { name: /Ask Claude Code/, hidden: true })).toBeNull();
+    expect(page.style.paddingBottom).toBe("");
+    act(() => navigate("api-keys"));
+    await act(async () => vi.dynamicImportSettled());
+    await tick(2499);
+    expect(screen.queryByRole("region", { name: /Ask Claude Code/ })).toBeNull();
+    await tick(1);
+    expect(screen.getByRole("region", { name: /Ask Claude Code/ })).toBeTruthy();
+    expect(page.style.paddingBottom).toBe(`${CARD_HEIGHT + 48}px`);
+    expect(nudgeEnded(account)).toBe(false);
+  });
+
+  it("comes back visit after visit until it's closed or used", async () => {
+    for (let visit = 1; visit <= 5; visit++) {
+      stubScreen();
+      await mountCard();
+      await tick(2500);
+      expect(screen.getByRole("region", { name: /Ask Claude Code/ })).toBeTruthy();
+      cleanup();
+      vi.useRealTimers();
+      sessionStorage.clear(); // A new browser session.
+    }
+    expect(nudgeEnded(account)).toBe(false);
+  });
+
+  it("goes for good on ×, a button with a name and no tooltip", async () => {
     const user = userEvent.setup();
-    const card = await showCard(200);
-    await user.click(within(card).getByRole("button", { name: "Close" }));
+    const card = await showCard();
+    const close = within(card).getByRole("button", { name: "Close" });
+    expect(close.getAttribute("title")).toBeNull();
+    await user.hover(close);
+    expect(screen.queryByRole("tooltip")).toBeNull();
+    await user.click(close);
     expect(nudgeEnded(account)).toBe(true);
     expect(card.hasAttribute("inert")).toBe(true);
     fireEvent.animationEnd(card);
@@ -259,7 +419,7 @@ describe("where the card fits", () => {
 
   it("doesn't take focus back from another control during exit", async () => {
     const user = userEvent.setup();
-    const region = await showCard(200);
+    const region = await showCard();
     await user.click(within(region).getByRole("button", { name: "Close" }));
     const outside = screen.getByRole("button", { name: "Outside" });
     act(() => outside.focus());
@@ -268,30 +428,27 @@ describe("where the card fits", () => {
   });
 
   it.each([1000, 2500])("honors another tab's dismissal at %ims", async ms => {
-    stubLayout(200);
+    stubScreen();
     await mountCard();
     await tick(ms);
     endNudge(account, "dismissed");
     fireEvent(window, new StorageEvent("storage", { key: `camelrun:mcp-nudge:${account}`, newValue: "dismissed" }));
     await tick(3000);
     expect(screen.queryByRole("region", { hidden: true })).toBeNull();
-    expect(impressions()).toBe(ms === 2500 ? "1" : null);
+    expect(screen.getByRole("main").style.paddingBottom).toBe("");
   });
 
   it("rechecks eligibility at entrance even if the storage event hasn't arrived", async () => {
-    stubLayout(200);
+    stubScreen();
     await mountCard();
     await tick(2499);
     endNudge(account, "dismissed");
     await tick(1);
     expect(screen.queryByRole("region", { hidden: true })).toBeNull();
-    expect(impressions()).toBeNull();
   });
 
   it.each(["cancel", "hidden", "reduced", "no event"])("completes the exit with no animationend (%s)", async reason => {
-    const motion = Object.assign(new EventTarget(), { matches: false });
-    vi.stubGlobal("matchMedia", () => motion);
-    stubLayout(200);
+    const change = stubScreen();
     await mountCard();
     await tick(2500);
     const region = screen.getByRole("region");
@@ -301,8 +458,7 @@ describe("where the card fits", () => {
       vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
       fireEvent(document, new Event("visibilitychange"));
     } else if (reason === "reduced") {
-      motion.matches = true;
-      act(() => { motion.dispatchEvent(new Event("change")); });
+      change({ reduced: true });
     } else if (reason === "cancel") {
       fireEvent(region, new Event("animationcancel"));
     } else {
@@ -312,7 +468,7 @@ describe("where the card fits", () => {
   });
 
   it("settles a clearing quote and holds it for hover and keyboard focus independently", async () => {
-    stubLayout(200);
+    stubScreen();
     await mountCard();
     await tick(2500);
     const region = screen.getByRole("region");
@@ -338,18 +494,17 @@ describe("where the card fits", () => {
     expect(quote.classList.contains("opacity-0")).toBe(true);
   });
 
-  it("advances the compact name in one timer without typing into the sizing quote", async () => {
-    stubLayout(100);
+  it("shows one still name and the whole first ask under reduced motion", async () => {
+    stubScreen({ reduced: true });
     await mountCard();
     await tick(2500);
     const region = screen.getByRole("region");
-    const quote = region.querySelector("div > p")!;
-    const original = quote.innerHTML;
-    await tick(0);
-    expect(vi.getTimerCount()).toBe(1);
-    await act(() => vi.advanceTimersToNextTimerAsync());
-    expect(within(region).getByText("Codex")).toBeTruthy();
-    expect(quote.innerHTML).toBe(original);
+    const quote = region.querySelector("div > p")!.lastElementChild!;
+    expect(quote.textContent).toBe("“Why did catalog-sync fail?\nFix it if you can.”");
+    await tick(30_000);
+    expect(quote.textContent).toBe("“Why did catalog-sync fail?\nFix it if you can.”");
+    expect(region.querySelector("h2")!.textContent).toContain("Claude Code");
+    expect(region.querySelector(".nudge-word-in, .nudge-word-out")).toBeNull();
   });
 
   it("rechecks the full line including the prefix and caret after fonts load", async () => {
@@ -366,7 +521,7 @@ describe("where the card fits", () => {
       return new DOMRect(0, 0, width, 20);
     });
     try {
-      stubLayout(200);
+      stubScreen();
       await mountCard([agent(name)]);
       await tick(2500);
       const region = screen.getByRole("region");
@@ -382,19 +537,78 @@ describe("where the card fits", () => {
     }
   });
 
-  it("stays out of the way where even that doesn't fit", async () => {
-    const card = await showCard(60);
-    expect(card.dataset.form).toBe("hidden");
-    expect(card.hasAttribute("inert")).toBe(true);
-  });
-
   it("opens the steps on the name it shows, with its ask as step 3", async () => {
     const user = userEvent.setup();
-    const card = await showCard(200);
+    const card = await showCard();
     await user.click(within(card).getByRole("button", { name: "Add camelRun to your tool" }));
     const dialog = within(screen.getByRole("dialog", { name: "Add camelRun to your coding tool" }));
     expect(dialog.getByRole("tab", { name: "Claude Code", selected: true })).toBeTruthy();
     expect(within(dialog.getByRole("tabpanel")).getByText("Why did catalog-sync fail? Fix it if you can.")).toBeTruthy();
+  });
+
+  it("stays after the steps close with nothing copied, and goes once something was", async () => {
+    const user = userEvent.setup();
+    const card = await showCard();
+    const opener = within(card).getByRole("button", { name: "Add camelRun to your tool" });
+    await user.click(opener);
+    await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Done" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(document.activeElement).toBe(opener);
+    expect(card.isConnected).toBe(true);
+    expect(card.hasAttribute("inert")).toBe(false);
+    await user.click(within(card).getByRole("button", { name: "Add camelRun to your tool" }));
+    const dialog = within(screen.getByRole("dialog"));
+    await user.click(within(dialog.getByRole("tabpanel")).getByRole("button", { name: "Copy prompt" }));
+    await user.click(dialog.getByRole("button", { name: "Done" }));
+    await waitFor(() => expect(card.hasAttribute("inert")).toBe(true));
+    expect(document.activeElement).toBe(screen.getByRole("main"));
+    expect(nudgeEnded(account)).toBe(true);
+  });
+
+  it("returns focus to main after Copy and Done even if the opener disappears before the dialog closes", async () => {
+    const user = userEvent.setup();
+    const card = await showCard();
+    const main = screen.getByRole("main");
+    // Give main a tabbable child, as on a real page.
+    vi.spyOn(within(main).getByRole("button"), "getClientRects").mockReturnValue({ length: 1 } as DOMRectList);
+    await user.click(within(card).getByRole("button", { name: "Add camelRun to your tool" }));
+    const dialog = screen.getByRole("dialog");
+    const exit = Promise.withResolvers<Animation>();
+    const animation = { finished: exit.promise } as Animation;
+    dialog.getAnimations = () => [animation];
+    await user.click(within(dialog).getByRole("button", { name: "Copy prompt" }));
+    await user.click(within(dialog).getByRole("button", { name: "Done" }));
+    fireEvent.animationEnd(card);
+    expect(card.isConnected).toBe(false);
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    await act(async () => exit.resolve(animation));
+    await waitFor(() => expect(dialog.isConnected).toBe(false));
+    expect(document.activeElement).toBe(main);
+  });
+});
+
+describe("bars stuck to the window's foot", () => {
+  const walk = (dir: string): string[] =>
+    readdirSync(dir).flatMap(name => {
+      const path = join(dir, name);
+      return statSync(path).isDirectory() ? walk(path) : [path];
+    });
+
+  it("rise above the corner card while it shows", () => {
+    // jsdom rewrites import.meta.url, so find the console folder from this test's own path.
+    const consoleDir = join(dirname(expect.getState().testPath!), "..");
+    const bars: { file: string; classes: string }[] = [];
+    for (const path of walk(join(consoleDir, "web"))) {
+      const file = relative(consoleDir, path);
+      // Primitives' footers stick inside their own dialog or sheet, above the card; the ops dashboard has no card.
+      if (!/\.tsx?$/.test(file) || /^web\/(?:components\/ui|pages\/ops)\//.test(file)) continue;
+      for (const [, classes] of readFileSync(path, "utf8").matchAll(/"([^"\n]*)"/g)) {
+        const names = classes.split(/\s+/);
+        if (names.includes("sticky") && names.includes("bottom-0")) bars.push({ file, classes });
+      }
+    }
+    expect(bars.map(bar => bar.file)).toContain("web/pages/agent/settings.tsx");
+    for (const bar of bars) expect(bar.classes, bar.file).toContain("bottom-[var(--nudge-room,0px)]");
   });
 });
 
@@ -405,15 +619,10 @@ describe("when the card goes for good", () => {
     const maya = nudgeAccount({ tenantId, accountId: "maya" });
     const joe = nudgeAccount({ tenantId, accountId: "joe" });
     rememberTool(maya, "codex");
-    countNudgeSeen(maya);
     endNudge(maya, "dismissed");
 
     expect(nudgeEnded(joe)).toBe(false);
     expect(savedTool(joe)).toBeUndefined();
-    countNudgeSeen(joe);
-    countNudgeOpened(joe);
-    expect(localStorage.getItem("camelrun:mcp-nudge-sessions:maya")).toBe("1");
-    expect(localStorage.getItem("camelrun:mcp-nudge-sessions:joe")).toBe("0");
     expect(savedTool(maya)).toBe("codex");
     expect(nudgeEnded(maya)).toBe(true);
   });
@@ -433,27 +642,11 @@ describe("when the card goes for good", () => {
     expect(savedTool(id)).toBeUndefined();
   });
 
-  it("counts only once when session storage is full but readable", () => {
-    const id = "full";
-    const write = Storage.prototype.setItem;
-    vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, key, value) {
-      if (this === sessionStorage) throw new DOMException("Full", "QuotaExceededError");
-      write.call(this, key, value);
-    });
-    for (let i = 0; i < 4; i++) countNudgeSeen(id);
-    expect(localStorage.getItem("camelrun:mcp-nudge-sessions:full")).toBe("1");
-    countNudgeOpened(id);
-    expect(localStorage.getItem("camelrun:mcp-nudge-sessions:full")).toBe("0");
-  });
-
-  it("remembers preferences in memory when neither store can be accessed", () => {
+  it("remembers preferences in memory when storage can't be accessed", () => {
     const id = "blocked";
-    const denied = () => { throw new DOMException("Denied", "SecurityError"); };
-    vi.spyOn(window, "localStorage", "get").mockImplementation(denied);
-    vi.spyOn(window, "sessionStorage", "get").mockImplementation(denied);
+    vi.spyOn(window, "localStorage", "get").mockImplementation(() => { throw new DOMException("Denied", "SecurityError"); });
     rememberTool(id, "codex");
     expect(savedTool(id)).toBe("codex");
-    for (let i = 0; i < 4; i++) countNudgeSeen(id);
     expect(nudgeEnded(id)).toBe(false);
     endNudge(id, "finished");
     expect(nudgeEnded(id)).toBe(true);
@@ -468,24 +661,12 @@ describe("when the card goes for good", () => {
     expect(nudgeEnded("ten_other")).toBe(true);
   });
 
-  it(`ends after ${NUDGE_SESSIONS} sessions in which it was seen and never opened`, () => {
-    for (let session = 1; session <= NUDGE_SESSIONS; session++) {
+  it("never ends on its own, even for someone the sidebar card's three-session rule had retired", () => {
+    localStorage.setItem(`camelrun:mcp-nudge-sessions:${account}`, "3");
+    for (let session = 1; session <= 10; session++) {
       expect(nudgeEnded(account)).toBe(false);
-      countNudgeSeen(account);
-      countNudgeSeen(account); // Seen again in the same session: still one.
-      expect(nudgeEnded(account)).toBe(false); // The current visit can still open it.
-      sessionStorage.clear(); // A new browser session.
-    }
-    expect(nudgeEnded(account)).toBe(true);
-  });
-
-  it("doesn't count a session in which it was opened", () => {
-    for (let session = 1; session <= NUDGE_SESSIONS + 2; session++) {
-      countNudgeSeen(account);
-      if (session % 2) countNudgeOpened(account);
       sessionStorage.clear();
     }
-    expect(nudgeEnded(account)).toBe(false);
   });
 });
 
@@ -497,7 +678,7 @@ describe("which tab the steps open on", () => {
   async function openFrom(from?: { tool?: McpTool }) {
     vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ agents: [] }))));
     const user = userEvent.setup();
-    render(<McpConnectProvider account="ten_test"><Opener from={from} /></McpConnectProvider>);
+    render(<McpConnectProvider account="ten_test"><main id="main" tabIndex={-1}><Opener from={from} /></main></McpConnectProvider>);
     await user.click(screen.getByRole("button", { name: "Open" }));
     return within(screen.getByRole("dialog"));
   }
@@ -552,6 +733,8 @@ describe("which tab the steps open on", () => {
     await user.click(within(again.getByRole("tabpanel")).getByRole("button", { name: "Copy prompt" }));
     await user.click(again.getByRole("button", { name: "Done" }));
     expect(nudgeEnded(account)).toBe(true);
+    // Copying from anywhere else leaves that opener in place.
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Open" }));
   });
 });
 

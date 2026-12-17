@@ -214,14 +214,45 @@ function Suspended({ message }: { message: string }) {
 const pageWidth = (route: Route, starting: boolean) =>
   starting ? "max-w-3xl" : route.area === "settings" ? "max-w-4xl" : undefined;
 
+/**
+ * The shell's columns: the desktop sidebar's width, the page's gutters and its centred column. The coding-tool card's
+ * frame repeats them, so the card ends on the page's right edge at every width, in the preview too.
+ */
+const shellColumns = (preview: boolean) => ({
+  sidebar: cn("w-60 shrink-0", preview && "lg:max-[1370px]:w-[220px]"),
+  gutters: cn("px-4 sm:px-6 lg:px-10", preview && "lg:max-[1370px]:px-8"),
+  column: "mx-auto max-w-6xl",
+});
+
 function Console({ me }: { me: Me }) {
   const preview = usePreview();
+  const shell = shellColumns(preview);
   setSetupAccount(me.tenantId);
   setAgentIndexAccount(me.tenantId);
   const path = usePath();
   const search = useSearch();
   const [navOpen, setNavOpen] = useState(false);
   useEffect(() => setNavOpen(false), [path]);
+  // The coding-tool card's room at the foot of the page, while it floats over the page's bottom-right corner.
+  const [nudgeRoom, setNudgeRoom] = useState(0);
+  useLayoutEffect(() => {
+    if (!nudgeRoom) return;
+    const scroller = document.scrollingElement instanceof HTMLElement ? document.scrollingElement : document.documentElement;
+    const previous = scroller.style.scrollPaddingBottom;
+    scroller.style.scrollPaddingBottom = `${nudgeRoom}px`;
+
+    // Scroll padding protects the next Tab. Once the page has room, uncover any control already focused.
+    const active = document.activeElement;
+    const card = document.querySelector('[data-slot="mcp-nudge"]');
+    if (active && card && !active.contains(card) && !card.contains(active)) {
+      const box = active.getBoundingClientRect();
+      const cover = card.getBoundingClientRect();
+      if (box.right > cover.left && box.left < cover.right && box.bottom > cover.top && box.top < cover.bottom) {
+        active.scrollIntoView({ block: "nearest" });
+      }
+    }
+    return () => { scroller.style.scrollPaddingBottom = previous; };
+  }, [nudgeRoom]);
   const admin = isAdmin(me);
 
   // Joining a team by invite lands here with ?joined=<team>: say so once, lightly, and drop the param. The notice stays
@@ -360,7 +391,7 @@ function Console({ me }: { me: Me }) {
   };
 
   return (
-    // The steps to connect a coding tool, which the sidebar's card and the account menu both open.
+    // The steps to connect a coding tool, which the corner card and the account menu both open.
     <McpConnectProvider key={`${me.tenantId}:${account}`} account={account}>
       <div className="flex min-h-dvh flex-col lg:flex-row">
         <a
@@ -373,16 +404,16 @@ function Console({ me }: { me: Me }) {
         >
           Skip to content
         </a>
-        <aside className={cn("bg-sidebar text-sidebar-foreground border-sidebar-border sticky top-0 hidden h-dvh w-60 shrink-0 border-r lg:block",
-          preview && "lg:max-[1370px]:w-[220px]")}>
-          {/* Once Get started is closed: use camelRun from a coding tool. Desktop only, so not in the phone's nav sheet. */}
-          <SidebarContent {...sidebar} nudge={<McpNudge account={account} eligible={!starting && closed} />} />
+        <aside className={cn("bg-sidebar text-sidebar-foreground border-sidebar-border sticky top-0 hidden h-dvh border-r lg:block", shell.sidebar)}>
+          <SidebarContent {...sidebar} />
         </aside>
         <MobileTopBar billing={billing.data} needsYou={sidebar.needsYou} homeTo={preview ? sidebar.overviewTo : ""} onOpenNav={() => setNavOpen(true)} />
         <NavSheet {...sidebar} open={navOpen} onOpenChange={setNavOpen} />
         <main id="main" tabIndex={-1} className="min-w-0 flex-1 outline-none">
-          <div className={cn("px-4 py-6 sm:px-6 lg:px-10 lg:py-8", preview && "lg:max-[1370px]:px-8")}>
-            <div className="mx-auto max-w-6xl">
+          {/* While the card shows, `--nudge-room` is its room, for a bar stuck to the window's foot to rise above it. */}
+          <div className={cn("py-6 lg:py-8", shell.gutters)}
+            style={nudgeRoom ? { paddingBottom: nudgeRoom, "--nudge-room": `${nudgeRoom}px` } as React.CSSProperties : undefined}>
+            <div className={shell.column}>
               <div className={cn("min-w-0", pageWidth(route, starting))}>
                 {/* Notices sit at the top of the page's own column, the same way on every page. Billing says it in its Credit
                     panel; Get started, while step 1 is to do, says out of credit there, beside Send. */}
@@ -411,6 +442,18 @@ function Console({ me }: { me: Me }) {
             </div>
           </div>
         </main>
+        {/* Once Get started is closed: use camelRun from a coding tool. Over the page's bottom-right corner, on desktop
+            only; the page keeps room at its foot so nothing stays under it. Its frame lays out like the page, so the card
+            ends where the page's column does, and lets clicks through to the page everywhere but the card. The
+            preview's Home sits it out: that page already offers the same beside its tabs. */}
+        <div data-slot="mcp-nudge-frame" className="pointer-events-none fixed inset-x-0 bottom-6 z-40 hidden lg:flex">
+          <div className={shell.sidebar} />
+          <div className={cn("min-w-0 flex-1", shell.gutters)}>
+            <div className={cn(shell.column, "flex justify-end")}>
+              <McpNudge account={account} eligible={!starting && closed && route.page !== "home"} onRoom={setNudgeRoom} />
+            </div>
+          </div>
+        </div>
         {!starting && ownsDrawers(route) && <PageErrorBoundary><Suspense fallback={null}><DrawerHost /></Suspense></PageErrorBoundary>}
         <NavigationPrompt />
       </div>
