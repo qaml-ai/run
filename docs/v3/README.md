@@ -224,7 +224,10 @@ digits, underscores and hyphens). Use only non-sensitive fields. Values must be
 nonblank strings, numbers or booleans. Missing or invalid values omit the whole
 summary. A signed MCP server can supply literal text in an input request with
 `{"method":"agent-runtime/approval","summary":"Refund $240"}`, including for a task.
-Text is trimmed. Empty text is omitted. Templates and MCP summaries over 500 UTF-16
+Templates must fit on one line. Whitespace in summaries collapses to single spaces.
+Empty summaries are omitted. Control characters other than tabs and line breaks,
+and bidirectional formatting controls, invalidate templates and signed MCP summaries.
+Unsafe substitutions omit the summary. Templates and MCP summaries over 500 UTF-16
 code units are rejected. An expansion over that limit is omitted in full.
 
 ## Reading pages

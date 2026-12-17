@@ -19,7 +19,16 @@ type StreamRun = Pick<Run, "id" | "status" | "error" | "text" | "inputs"> & {
 
 // Keep the preview, tool names and replies safe to write directly to a terminal.
 export function plain(text: string) {
-  return text.replace(/[\p{Cc}]/gu, char => char === "\n" || char === "\t" ? char : "");
+  return text.replace(/[\p{Cc}\p{Bidi_Control}]/gu, char => char === "\n" || char === "\t" ? char : "");
+}
+
+// Older servers may return unsafe summaries. Sanitize the JSON fallback too, leaving --json untouched.
+function displayPrompt(prompt: string | Record<string, unknown> | undefined): typeof prompt {
+  if (!prompt || typeof prompt !== "object" || !("summary" in prompt)) return prompt;
+  const { summary, ...rest } = prompt;
+  if (typeof summary !== "string" || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\p{Bidi_Control}]/u.test(summary)) return rest;
+  const line = summary.replace(/\s+/g, " ").trim();
+  return line && line.length <= 500 ? { ...rest, summary: line } : rest;
 }
 
 export function eventLine(event: AgentEvent) {
@@ -102,10 +111,12 @@ export async function streamV3(client: CamelRunV3, session: string, options: {
   if (!json && run.status !== "completed") {
     io.err(plain(`Run ${run.id}: ${run.status}${run.error ? `: ${errorText(run)}` : ""}`));
     if (run.status === "input_required") {
-      for (const { id, prompt, status } of run.inputs ?? []) {
+      for (const { id, prompt: raw, status } of run.inputs ?? []) {
         if (status && status !== "pending") continue;
+        const prompt = displayPrompt(raw);
         const text = typeof prompt === "string" ? prompt : prompt?.question ?? prompt?.message;
-        const summary = typeof prompt === "object" && prompt?.summary ? " " + prompt.summary : "";
+        const summary = text && typeof prompt === "object" && typeof prompt?.summary === "string" && prompt.summary
+          ? " " + prompt.summary : "";
         const choices = text && typeof prompt === "object" && prompt?.options ? " " + JSON.stringify(prompt.options) : "";
         io.err(plain(`inputId ${id}  ${text ?? JSON.stringify(prompt ?? {})}${summary}${choices}`));
       }

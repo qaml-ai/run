@@ -28,6 +28,19 @@ test("approval substitutions preserve complete values and never expand argument 
   }
 });
 
+test("approval summaries stay on one line without altering tool arguments", () => {
+  const args = Object.freeze({ summary: "  Refund\r\n\t$240\u2028on\u00a0 order   #51302  " });
+  assert.deepEqual(approvalPrompt("refund", args, " {{summary}} "), {
+    tool: "refund", args, message: "Approve execution of tool 'refund'?",
+    summary: "Refund $240 on order #51302",
+  });
+  for (const control of ["\x1b", "\x00", "\x0b", "\x7f", "\x85", "\u061c", "\u200f", "\u202e", "\u2069"]) {
+    const summary = "Refund $" + control + "240";
+    assert.ok(!("summary" in approvalPrompt("refund", { summary }, "{{summary}}")));
+    assert.ok(!("summary" in approvalPrompt("refund", {}, summary)));
+  }
+});
+
 test("run titles use only plain prompt text and reject credentials before clipping", () => {
   assert.equal(runTitle("  Hello\n \tworld  "), "Hello world");
   assert.equal(runTitle("a".repeat(119) + "🌵more"), "a".repeat(119) + "🌵");
@@ -199,7 +212,7 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
       name: "refund", requiresApproval: true, url: "https://example.org/refund",
       parameters: { type: "object", properties: { amount: { type: "string" }, summary: { type: "string" } } },
     };
-    for (const approvalSummary of [42, null, "x".repeat(501)]) {
+    for (const approvalSummary of [42, null, "x".repeat(501), "a\nb", "a\rb", "a\u2028b", "\x1b[31m", "a\x00b", "$\u202e240"]) {
       await rejects(400, "invalid_request", "/v3/agents", "POST", { slug: "bad", tools: [{ ...tool, approvalSummary }] });
       await rejects(400, "invalid_request", "/v3/sessions", "POST", { tools: [{ ...tool, approvalSummary }] });
     }
@@ -212,7 +225,7 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
       const key = "approval-" + i;
       await api("/v3/sessions", "POST", { key, model: "mock/default", tools: [{ ...tool, approvalSummary }] });
       const path = "/v3/sessions/" + key;
-      const args = { amount: "240.00", summary: " Refund order #51302 " };
+      const args = { amount: "240.00", summary: " Refund\n\torder #51302 " };
       const run = await api(path + "/runs", "POST", { prompt: `Refund [CALL:refund ${JSON.stringify(args)}]`, wait: true });
       assert.equal(run.status, "input_required");
       const events = (await api(path + "/events?runId=" + run.id)).events;

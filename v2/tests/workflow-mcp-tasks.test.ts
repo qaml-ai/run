@@ -167,7 +167,7 @@ describe("MCP Tasks pre-send negotiation, schema validation, and OAuth refresh",
     assert.equal(good.ok, true);
     if (good.ok) assert.equal(good.entries.length, 3);
 
-    for (const summary of [false, "x".repeat(501)]) {
+    for (const summary of [false, "x".repeat(501), "\x1b[31m", "x\x00y", "$\u202e240", "x\u2066y"]) {
       assert.equal(validateMcpTaskInputRequests({ a: { method: "agent-runtime/approval", summary } }).ok, false);
     }
     assert.equal(validateMcpTaskInputRequests({}).ok, false);
@@ -982,7 +982,7 @@ describe("MCP Tasks (2026-07-28) workerd E2E", { timeout: 240_000 }, () => {
             if (st.badInputMethod) {
               st.inputRequests = { s1: { method: "sampling/createMessage", params: {} } };
             } else if (st.approvalInput) {
-              st.inputRequests = { gate: { method: "agent-runtime/approval", summary: " Continue task 88 " } };
+              st.inputRequests = { gate: { method: "agent-runtime/approval", summary: " Continue\r\n\ttask   88 " } };
             } else {
               st.inputRequests = {
                 ticket_key: {

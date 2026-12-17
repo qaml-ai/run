@@ -1,3 +1,4 @@
+import { normalizeApprovalSummary } from "./approval.ts";
 import { CREDENTIAL_KEY_RE } from "./egress-secrets.ts";
 import { ApiError, type AgentUpsertInput } from "../types.ts";
 
@@ -13,10 +14,11 @@ export function assertToolLists(input: ToolLists): void {
   for (const tool of input.tools ?? []) {
     const summary = tool?.approvalSummary;
     if (summary === undefined) continue;
-    if (typeof summary !== "string" || summary.trim().length > 500) {
-      throw new ApiError(400, "invalid_request", "approvalSummary must be a string of at most 500 characters");
+    const line = normalizeApprovalSummary(summary);
+    if (line === undefined || /[\r\n\u2028\u2029]/.test(summary)) {
+      throw new ApiError(400, "invalid_request", "approvalSummary must be a single line of at most 500 characters without control or bidi formatting characters");
     }
-    if (summary.trim()) tool.approvalSummary = summary.trim();
+    if (line) tool.approvalSummary = line;
     else delete tool.approvalSummary;
   }
   for (const server of input.mcpServers ?? []) {
