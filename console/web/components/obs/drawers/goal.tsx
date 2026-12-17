@@ -3,18 +3,21 @@ import { List } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useAgents } from "@/lib/client/agents";
 import { useGoal } from "@/lib/client/goals";
+import { useIssueList } from "@/lib/client/issues";
 import { useMe } from "@/lib/client/me";
-import type { Goal, RunFilters } from "@/lib/client/types";
+import type { Goal } from "@/lib/client/types";
 import { openDrawer } from "@/lib/drawers";
 import { useHomeState } from "@/lib/home-state";
 import { formatCount, formatDayRange } from "@/lib/time-words";
-import { useGoalDetail, useToolIssues, type RunSample } from "@/pages/home/outcomes/data";
+import { useGoalDetail, type RunSample } from "@/pages/home/outcomes/data";
 import { Bone, GoalWords, LoadError } from "@/pages/home/outcomes/parts";
 import { RunList } from "@/pages/home/outcomes/run-list";
-import { formatRate, goalHow, periodWords, rateChangeWords, runsValue, thenWords, wordsText } from "@/pages/home/outcomes/words";
+import { formatRate, goalHow, periodWords, rateChangeWords, thenWords, wordsText } from "@/pages/home/outcomes/words";
 import { CopyAsPrompt } from "../copy-as-prompt";
 import { ObsDrawer } from "../drawer";
 import { InlineLink } from "../inline-link";
+import { Parts } from "../issue-table";
+import { openRuns as openRunsDrawer, type RunsFilter } from "./runs-filter";
 
 function Part({ title, note, children }: { title: string; note?: ReactNode; children: ReactNode }) {
   return (
@@ -52,11 +55,14 @@ export function GoalDrawer({ value }: { value: string }) {
   const detail = useGoalDetail({
     slug: value, current, previous, tool, missesAreTries: matcher?.kind === "run_status", session: goal.data?.session ?? undefined,
   }, !!goal.data);
-  const issues = useToolIssues({ ...current, tool: tool ?? "" }, !!tool);
+  // The tool's issues, named as Issues names them, most people first.
+  const issueList = useIssueList({ days: window.days, agent });
+  const toolIssues = tool ? issueList.data?.issues.filter(i => i.toolName === tool).sort((a, b) => b.people - a.people).slice(0, 3) : undefined;
   const when = periodWords(state);
   const dates = state.day ? "" : ` (${formatDayRange(window.days[0], window.days.at(-1)!)}, ${window.days.at(-1)!.slice(0, 4)})`;
-  const openRuns = (filters: Omit<RunFilters, "since" | "until">) =>
-    openDrawer("runs", runsValue({ ...current, session: goal.data?.session ?? undefined, ...filters }));
+  // A session-scoped goal's runs stay in its session.
+  const openRuns = (filters: Omit<RunsFilter, "since" | "until">) =>
+    openRunsDrawer({ ...current, session: goal.data?.session ?? undefined, ...filters });
 
   if (goal.error && !goal.data) {
     const gone = goal.error.status === 404;
@@ -73,7 +79,7 @@ export function GoalDrawer({ value }: { value: string }) {
   const d = detail.data;
   const change = d?.previous.truncated ? "The change can't be measured for this range."
     : d && rateChangeWords(d.current.rate, d.previous.rate, thenWords(state));
-  const sample = (title: string, data: RunSample, filters: Omit<RunFilters, "since" | "until">, note?: ReactNode) => (
+  const sample = (title: string, data: RunSample, filters: Omit<RunsFilter, "since" | "until">, note?: ReactNode) => (
     <Part title={title} note={note}>
       <RunList runs={data.runs} now={now} total={data.count} onAll={() => openRuns(filters)} />
     </Part>
@@ -119,11 +125,10 @@ export function GoalDrawer({ value }: { value: string }) {
           <>
             In {formatCount(d.stuck.count)} {d.stuck.count === 1 ? "run" : "runs"} that didn't reach it,{" "}
             <code className="text-foreground font-mono text-xs">{tool}</code> was called and failed
-            {d.stuck.people && !issues.data?.length ? `, for ${formatCount(d.stuck.people)} ${d.stuck.people === 1 ? "person" : "people"}` : ""}.
-            {issues.data?.map(issue => (
+            {d.stuck.people && !toolIssues?.length ? `, for ${formatCount(d.stuck.people)} ${d.stuck.people === 1 ? "person" : "people"}` : ""}.
+            {toolIssues?.map(issue => (
               <span key={issue.key} className="mt-1 block">
-                Tracked in Issues: <InlineLink onClick={() => openDrawer("issue", issue.key)}>{issue.summary}</InlineLink>
-                {issue.people > 0 && ` · ${formatCount(issue.people)} ${issue.people === 1 ? "person" : "people"}`}
+                Tracked in Issues: <InlineLink onClick={() => openDrawer("issue", issue.key)}><Parts parts={issue.title} /></InlineLink>
               </span>
             ))}
           </>

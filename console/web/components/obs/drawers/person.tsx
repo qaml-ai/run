@@ -15,8 +15,8 @@ import { homeFilters } from "@/lib/home-filters";
 import { Link, useSearch } from "@/lib/router";
 import { formatAgo, formatCount, formatDayLabel, formatSpend } from "@/lib/time-words";
 import { usePersonRuns } from "./person-runs";
-import { fromRun } from "./run-list";
-import { RunTable } from "./run-table";
+import { fromRun, isHandedOff, runTitle } from "./run-list";
+import { quoted, RunStatusWord, RunTable } from "./run-table";
 import {
   ActionsSkeleton, Code, DrawerMessage, DrawerSkeleton, Dots, localDay, MetaSkeleton, promptDates, promptLead, RetryButton, shortWhen,
   useDrawerWindow, useReturnToPlace, whenPhrase,
@@ -36,11 +36,11 @@ export function PersonDrawer({ value }: { value: string }) {
     const ids = new Set(visible.map(run => run.sessionId));
     return sessionsOf(list ?? [], summary?.groups, runs.hasMore).filter(session => ids.has(session.id));
   }, [list, summary, runs.hasMore, visible]);
-  const titles = useRunTitles([...new Set(visible.filter(run => !run.title).map(run => run.sessionId))]);
-  const messages = new Map(titles.data);
-  for (const run of visible) if (run.title) messages.set(run.id, run.title);
+  // v3 runs carry their first message. Older sources need it read from their conversations, only for the rows shown.
+  const untitled = useMemo(() => [...new Set(visible.filter(run => run.title === undefined).map(run => run.sessionId))], [visible]);
+  const titles = useRunTitles(untitled);
   const team = useMe().data?.name;
-  useReturnToPlace(!!list?.length && !runs.paging && !!titles.data);
+  useReturnToPlace(!!list?.length && !runs.paging && (!untitled.length || !!titles.data));
 
   if (person.error?.status === 404) {
     return <ObsDrawer title="Person not found"><DrawerMessage>No one with the ID or alias <Code>{value}</Code> has used your agents.</DrawerMessage></ObsDrawer>;
@@ -91,8 +91,18 @@ export function PersonDrawer({ value }: { value: string }) {
           <dl className="bg-card grid grid-cols-4 border">
             <Stat label="Sessions" value={formatCount(summary.sessions)} />
             <Stat label="Runs" value={formatCount(summary.count)} />
-            <Stat label="Failed" value={formatCount(summary.failed)} />
-            <Stat label="Failed along the way" value={formatCount(summary.toolFailed)} />
+            {/* Handed off when the whole filter's count is known; otherwise the runs that finished despite a failed tool. */}
+            {summary.handedOff !== undefined ? (
+              <>
+                <Stat label="Handed off" value={formatCount(summary.handedOff)} />
+                <Stat label="Failed" value={formatCount(summary.failed)} />
+              </>
+            ) : (
+              <>
+                <Stat label="Failed" value={formatCount(summary.failed)} />
+                <Stat label="Failed along the way" value={formatCount(summary.toolFailed)} />
+              </>
+            )}
           </dl>
           {sessions.length > 0 && (
             <section className="mt-8" aria-labelledby="person-sessions">
@@ -105,7 +115,7 @@ export function PersonDrawer({ value }: { value: string }) {
           <section className="mt-8" aria-labelledby="person-runs">
             <h3 id="person-runs" className="mb-3 text-[15px]/[22px] font-semibold">Their runs {when}</h3>
             {list.length
-              ? <RunTable runs={visible.map(fromRun)} name="message" titles={messages} total={runs.hasMore ? summary.count : list.length}
+              ? <RunTable runs={visible.map(fromRun)} name="message" titles={titles.data} total={runs.hasMore ? summary.count : list.length}
                   agentColumn={new Set(list.map(run => run.agent)).size > 1}
                   dayHeaders={localDay(window.since) !== localDay(window.until - 1)}
                   onMore={runs.paging ? undefined : () => changeShown(shown + PAGE)} />
@@ -123,13 +133,13 @@ function displayName(aliases: string[], resolvedFrom: string | undefined, id: st
   return aliases.find(alias => alias.includes("@")) ?? aliases[0] ?? id;
 }
 
-type PersonSession = { id: string; key: string; agent: string; runs?: number; spend?: number; last: number };
+type PersonSession = { id: string; key: string; agent: string; runs?: number; spend?: number; last: number; latest: Run };
 
 /** Their sessions in this range, most recent first, from their own runs. */
 function sessionsOf(runs: Run[], groups: Map<string, SummaryEntry> | undefined, partial: boolean): PersonSession[] {
   const byId = new Map<string, PersonSession>();
   for (const run of runs) {
-    const entry = byId.get(run.sessionId) ?? { id: run.sessionId, key: run.sessionKey, agent: run.agent, runs: 0, spend: 0, last: 0 };
+    const entry = byId.get(run.sessionId) ?? { id: run.sessionId, key: run.sessionKey, agent: run.agent, runs: 0, spend: 0, last: 0, latest: run };
     if (partial) {
       const group = groups?.get(run.sessionId);
       entry.runs = group?.runs;
@@ -138,6 +148,7 @@ function sessionsOf(runs: Run[], groups: Map<string, SummaryEntry> | undefined, 
       entry.runs = (entry.runs ?? 0) + 1;
       entry.spend = (entry.spend ?? 0) + run.costUsd;
     }
+    if (run.startedAt >= entry.last) entry.latest = run;
     entry.last = Math.max(entry.last, run.startedAt);
     byId.set(run.sessionId, entry);
   }
@@ -157,22 +168,36 @@ function SessionRow({ session, when }: { session: PersonSession; when?: string }
   const detail = useRead(getSession, session.id, {});
   const state = detail.data;
   const last = state?.lastRun;
+  const running = state?.state ? state.state === "active" : state?.status === "running";
+  const waiting = state?.state ? state.state === "waiting" : last?.status === "input_required";
   const word = !state ? undefined
-    : state.status === "running" ? <StatusDot tone="live">Running</StatusDot>
-    : last?.status === "input_required" ? <StatusDot tone="ink">Waiting for an answer</StatusDot>
+    : running ? <StatusDot tone="live">Running</StatusDot>
+    : waiting ? <StatusDot tone="ink">Waiting for an answer</StatusDot>
     : "Idle";
+  // What the conversation is about: its latest message, as the Sessions list shows it.
+  const latest = runTitle(last ? last.title : session.latest.title);
+  // The last run's result beside its time, only when it's worth a marker.
+  const result = last && !running && !waiting && (last.status === "failed" || isHandedOff({ status: last.status, handedOff: last.handedOff ?? state?.handedOff }))
+    ? <RunStatusWord status={last.status} handedOff={last.handedOff ?? state?.handedOff} /> : undefined;
   return (
     <li className="flex min-h-15 items-center gap-4 border-b px-3 py-2.5 last:border-0">
       <span className="min-w-0 flex-1">
         <span className="block truncate text-sm/5 font-medium">{session.agent || "Session"}</span>
-        <span className="text-muted-foreground flex items-center text-[13px]/5">
-          {state ? <Dots>{[word, last && `last run ${formatAgo(last.startedAt)}`]}</Dots>
-            : detail.loading ? <Skeleton className="h-2.5 w-32 rounded-none" /> : session.runs === undefined ? null : `${formatCount(session.runs)} ${session.runs === 1 ? "run" : "runs"}`}
+        <span className="text-muted-foreground flex min-w-0 items-center text-[13px]/5">
+          {state ? (
+            <>
+              {latest && <span className="min-w-0 truncate">{quoted(latest)}</span>}
+              <span className="shrink-0 whitespace-nowrap">
+                {latest && <span aria-hidden="true" className="text-muted-foreground/60 px-1.5">·</span>}
+                <Dots>{[word, last && `last run ${formatAgo(last.startedAt)}`, result]}</Dots>
+              </span>
+            </>
+          ) : detail.loading ? <Skeleton className="h-2.5 w-32 rounded-none" /> : session.runs === undefined ? null : `${formatCount(session.runs)} ${session.runs === 1 ? "run" : "runs"}`}
         </span>
       </span>
       {/* With one session its spend is the header's; it's repeated only to tell several apart. */}
-      {when && session.spend !== undefined && <span className="text-[13px]/5 tabular-nums">{formatSpend(session.spend)} <span className="text-muted-foreground">{when}</span></span>}
-      <Button variant="outline" size="sm" render={<Link to={`sessions/${encodeURIComponent(session.id)}`} />}>
+      {when && session.spend !== undefined && <span className="shrink-0 text-[13px]/5 tabular-nums">{formatSpend(session.spend)} <span className="text-muted-foreground">{when}</span></span>}
+      <Button variant="outline" size="sm" className="shrink-0" render={<Link to={`sessions/${encodeURIComponent(session.id)}`} />}>
         Open session <ArrowRight />
       </Button>
     </li>

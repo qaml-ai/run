@@ -8,10 +8,12 @@ import type { RunStatus } from "@/lib/client/types";
 import { openDrawer } from "@/lib/drawers";
 import { cn } from "@/lib/utils";
 import { formatClock, formatCount, formatDayLabel, formatRunCost } from "@/lib/time-words";
-import { byLocalDay, formatTook, runReason, type ListRun } from "./run-list";
+import { byLocalDay, formatTook, isHandedOff, runReason, runTitle, type ListRun } from "./run-list";
 
-/** One vocabulary: red failed, blue working now, ink waiting for someone; everything else a plain word. */
-export function RunStatusWord({ status, align }: { status: RunStatus; align?: boolean }) {
+/** One vocabulary: red failed, blue working now, ink waiting for someone, half-filled grey handed off; everything else a
+ *  plain word. A completed run reads Handed off only when the API says a handoff ended it. */
+export function RunStatusWord({ status, handedOff, align }: { status: RunStatus; handedOff?: boolean; align?: boolean }) {
+  if (isHandedOff({ status, handedOff })) return <StatusDot tone="handedOff">Handed off</StatusDot>;
   if (status === "failed") return <StatusDot tone="error">Failed</StatusDot>;
   if (status === "running") return <StatusDot tone="live">Running</StatusDot>;
   if (status === "input_required") return <StatusDot tone="ink">Waiting</StatusDot>;
@@ -28,12 +30,17 @@ export function rememberPlace(run: string) {
   history.replaceState({ ...history.state, drawerPlace: { run, scroll: body?.scrollTop ?? 0 } }, "");
 }
 
-const quoted = (text: string) => `“${text}”`;
+export const quoted = (text: string) => `“${text}”`;
+
+/** Who a run was for, as lists and headers name them. */
+export const runPerson = (run: Pick<ListRun, "actor" | "personId" | "sessionKey">) => run.actor || run.personId || run.sessionKey || "";
 
 type Props = {
   runs: ListRun[];
-  /** The runs list names each run by its person; a person's own list names it by what they asked. */
+  /** Runs are named by what the person asked. Across people, a run without a message is named by its person, and the
+   *  person sits under the message; a person's own list never repeats them. */
   name: "person" | "message";
+  /** Messages read from conversations, for runs whose source has no title. */
   titles?: Map<string, string>;
   /** An issue's own list names the reason only on runs that didn't fail: for the rest, the issue is the reason. */
   reason?: "all" | "unfailed";
@@ -60,7 +67,7 @@ export function RunTable({ runs, name, titles, reason = "all", total, onMore, ag
         <colgroup>
           <col />
           {agents && <col className="w-[118px]" />}
-          {statusColumn && <col className="w-[104px]" />}
+          {statusColumn && <col className="w-[112px]" />}
           <col className="w-[84px]" />
           <col className="w-[52px]" />
           <col className="w-[76px]" />
@@ -102,9 +109,10 @@ function RunRow({ run, name, title, reason, agents, status }: {
   run: ListRun; name: Props["name"]; title?: string; reason: NonNullable<Props["reason"]>; agents: boolean; status: boolean;
 }) {
   const why = reason === "all" || run.status !== "failed" ? runReason(run) : undefined;
-  const label: ReactNode = name === "person"
-    ? run.actor || run.personId || run.sessionKey || "Run at " + formatClock(run.startedAt)
-    : title ? quoted(title) : "Run at " + formatClock(run.startedAt);
+  const message = runTitle(run.title) ?? title;
+  const who = name === "person" ? runPerson(run) : "";
+  const label = message ? quoted(message) : who || "Run at " + formatClock(run.startedAt);
+  const meta = [message && who, why].filter(Boolean).join(" · ");
   const open = () => {
     rememberPlace(run.id);
     openDrawer("run", run.id);
@@ -119,10 +127,10 @@ function RunRow({ run, name, title, reason, agents, status }: {
           className={inlineLinkStyle + " focus-visible:ring-ring block max-w-full cursor-pointer truncate text-left text-sm/5 font-medium outline-none focus-visible:ring-2"}>
           {label}
         </button>
-        {why && <TableMeta>{why}</TableMeta>}
+        {meta && <TableMeta>{meta}</TableMeta>}
       </TableCell>
       {agents && <TableCell className="max-w-0 truncate text-[13px]/5">{run.agent || <EmptyCell />}</TableCell>}
-      {status && <TableCell><RunStatusWord status={run.status} align /></TableCell>}
+      {status && <TableCell><RunStatusWord status={run.status} handedOff={run.handedOff} align /></TableCell>}
       <TableCell numeric>{formatClock(run.startedAt)}</TableCell>
       <TableCell numeric>{run.durationMs === null ? <EmptyCell /> : formatTook(run.durationMs)}</TableCell>
       <TableCell numeric>{formatRunCost(run.costUsd)}</TableCell>

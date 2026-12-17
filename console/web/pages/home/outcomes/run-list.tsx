@@ -1,34 +1,37 @@
+import { formatTook, runTitle } from "@/components/obs/drawers/run-list";
+import { quoted, runPerson, RunStatusWord } from "@/components/obs/drawers/run-table";
 import { InlineLink } from "@/components/obs/inline-link";
-import { StatusDot } from "@/components/obs/status-dot";
 import {
   EmptyCell, Table, TableBody, TableCell, TableFrame, TableHead, TableHeader, TableMeta, TableName, TableRow,
 } from "@/components/ui/table";
-import type { Run, RunStatus } from "@/lib/client/types";
+import type { Run } from "@/lib/client/types";
 import { openDrawer } from "@/lib/drawers";
-import { formatClock, formatCount, formatDayLabel, formatElapsed, formatRunCost } from "@/lib/time-words";
-
-function Status({ status }: { status: RunStatus }) {
-  switch (status) {
-    case "failed": return <StatusDot tone="error">Failed</StatusDot>;
-    case "running": return <StatusDot tone="live">Running</StatusDot>;
-    case "queued": return <span className="text-[13px]/5">Queued</span>;
-    case "input_required": return <span className="text-[13px]/5">Waiting</span>;
-    case "cancelled": return <span className="text-[13px]/5">Stopped</span>;
-    default: return <span className="text-[13px]/5">Completed</span>;
-  }
-}
+import { formatClock, formatCount, formatDayLabel, formatRunCost } from "@/lib/time-words";
 
 function started(at: number, now: number) {
   const day = formatDayLabel(at, now);
   return day === "Today" ? formatClock(at) : `${day}, ${formatClock(at)}`;
 }
 
-/** A few runs, newest first. A row opens its run; a person opens them. */
+/** The person, as a link to their drawer. Clicks stay off the row, which opens the run. */
+function Person({ run }: { run: Run }) {
+  const who = runPerson(run);
+  if (!who) return <span className="text-muted-foreground font-normal">No person</span>;
+  if (!run.personId) return <>{who}</>;
+  return (
+    <span onClick={event => event.stopPropagation()}>
+      <InlineLink onClick={() => openDrawer("person", run.personId)}>{who}</InlineLink>
+    </span>
+  );
+}
+
+/** A few runs, newest first. A row is named by what the person asked, or by the person when there's no message; it
+ *  opens its run, and the person opens their drawer. */
 export function RunList({ runs, now, total, onAll }: { runs: Run[]; now: number; total: number; onAll: () => void }) {
   return (
     <TableFrame>
       <Table className="table-fixed">
-        <colgroup><col /><col className="w-[104px]" /><col className="w-[112px]" /><col className="w-[64px]" /><col className="w-[76px]" /></colgroup>
+        <colgroup><col /><col className="w-[112px]" /><col className="w-[112px]" /><col className="w-[64px]" /><col className="w-[76px]" /></colgroup>
         <TableHeader>
           <TableRow>
             <TableHead>Run</TableHead><TableHead>Status</TableHead>
@@ -39,18 +42,21 @@ export function RunList({ runs, now, total, onAll }: { runs: Run[]; now: number;
           {runs.map(run => (
             <TableRow key={run.id} lines={2} className="cursor-pointer" onClick={() => openDrawer("run", run.id)}>
               <TableCell className="max-w-0">
-                <TableName>
-                  {run.personId
-                    ? <span onClick={event => event.stopPropagation()}>
-                        <InlineLink onClick={() => openDrawer("person", run.personId)}>{run.personId}</InlineLink>
-                      </span>
-                    : <span className="text-muted-foreground font-normal">No person</span>}
-                </TableName>
-                <TableMeta>{[run.agent, run.sessionKey !== run.personId && run.sessionKey].filter(Boolean).join(" · ")}</TableMeta>
+                {run.title ? (
+                  <>
+                    <TableName>{quoted(runTitle(run.title)!)}</TableName>
+                    <TableMeta>{runPerson(run) ? <><Person run={run} /> · {run.agent}</> : run.agent}</TableMeta>
+                  </>
+                ) : (
+                  <>
+                    <TableName><Person run={run} /></TableName>
+                    <TableMeta>{[run.agent, run.sessionKey !== runPerson(run) && run.sessionKey].filter(Boolean).join(" · ")}</TableMeta>
+                  </>
+                )}
               </TableCell>
-              <TableCell><Status status={run.status} /></TableCell>
+              <TableCell><RunStatusWord status={run.status} handedOff={run.handedOff} align /></TableCell>
               <TableCell numeric>{started(run.startedAt, now)}</TableCell>
-              <TableCell numeric>{run.durationMs == null ? <EmptyCell label="Not finished" /> : formatElapsed(run.durationMs)}</TableCell>
+              <TableCell numeric>{run.durationMs == null ? <EmptyCell label="Not finished" /> : formatTook(run.durationMs)}</TableCell>
               <TableCell numeric>{formatRunCost(run.costUsd)}</TableCell>
             </TableRow>
           ))}

@@ -37,7 +37,7 @@ function summary(q: Record<string, string>) {
   } else if (q.goalHit === "false" && q.tool === "checkout") {
     totals = { ...empty, runs: 3, failed: 3, distinctUsers: 2 };
   } else if (q.goalHit === "true") {
-    const runs = current ? 10 : 4;
+    const runs = conversion?.convertedRuns ?? (current ? 10 : 4);
     totals = quiet ? empty : { ...empty, runs, completed: runs, goalHits, distinctUsers: 4 };
   } else {
     totals = {
@@ -117,18 +117,28 @@ function start(path: string, { noGoals, failTotalsOnce, issues, truncated }: {
       const stuck = q.goalHit === "false";
       const run = {
         runId: stuck ? "miss" : "hit", userId: stuck ? "Jo" : "Sam", status: stuck ? "failed" : "completed",
-        agentId: "store", failedTools: stuck ? ["checkout"] : [],
+        agentId: "ticket", definitionSlug: "store", failedTools: stuck ? ["checkout"] : [],
         startedAt: now - 60_000, durationMs: 500, costUsd: 0.02,
       };
       return Response.json({ scope: { filters: {} }, runs: [run], count: 1 });
     }
-    if (route === "issues" && q.tool === "checkout") {
-      if (issues) return issues();
-      return Response.json({
-        scope: { filters: {} }, coverage: {}, truncated: false,
-        issues: [{ issueKey: "timeout", toolName: "checkout", category: "timeout", sampleSummary: "Payment timed out",
-          affectedUsers: 2, failedRunCount: 3, exampleRuns: [] }],
+    if (route === "analytics/sql") {
+      const { sql } = JSON.parse(String(init.body));
+      const group = sql.includes("FROM errors") && sql.includes("AS finished_runs");
+      if (group && issues) return issues();
+      const error = (tool: string, category: string, people: number, quiet = false) => ({
+        issue_key: `tool:${category}:${tool}`, layer: "tool", tool_name: tool, category, people,
+        runs: people + 1, errors: people + 1, failed_runs: people + 1, finished_runs: 0,
+        first_ts: new Date(2026, 11, 8).toISOString(),
+        last_ts: new Date(quiet ? +new Date(2026, 11, 8) : now - 60_000).toISOString(),
+        d0: quiet ? people + 1 : 1, d1: 0, d2: 0, d3: 0, d4: 0, d5: 0, d6: quiet ? 0 : people,
       });
+      // A quiet issue ranks lower in Issues, but reached the most people for this goal's tool.
+      const rows = group ? [
+        error("refund", "timeout", 8), error("checkout", "timeout", 2), error("checkout", "auth", 1),
+        error("checkout", "tool_execution", 4, true), error("checkout", "rate_limit", 3),
+      ] : [];
+      return Response.json({ scope: { tables: group ? ["errors"] : [] }, coverage: {}, truncated: false, rows });
     }
     throw new Error("Unexpected request " + url);
   }));
@@ -205,8 +215,17 @@ it("shows the goal's reach, failed tool attempts and related issue in the drawer
   expect(drawer.getByText(/of (all|the) 12 runs/)).toBeTruthy();
   expect(drawer.getByRole("heading", { name: "When checkout failed" })).toBeTruthy();
   expect(drawer.getByText(/^In 3 runs that didn't reach it/).textContent).toContain("In 3 runs that didn't reach it, checkout was called and failed");
-  const part = await drawer.findByText(/^Tracked in Issues:/);
-  expect(within(part).getByRole("button", { name: "Payment timed out" })).toBeTruthy();
+  const parts = await drawer.findAllByText(/^Tracked in Issues:/);
+  expect(parts.map(part => within(part).getByRole("button").textContent)).toEqual([
+    "4 people hit checkout errors", "3 people hit checkout rate limits", "2 people hit checkout timeouts",
+  ]);
+  for (const part of parts) expect(within(part).getByText("checkout", { selector: "code" })).toBeTruthy();
+  await userEvent.click(drawer.getByRole("button", { name: "See the 4 runs" }));
+  const filter = new URLSearchParams(new URLSearchParams(location.search).get("runs")!);
+  expect(Object.fromEntries(filter)).toEqual({
+    since: String(+new Date(2026, 11, 8)), until: String(now), session: "store", goal: "purchase", goalHit: "true",
+  });
+  await screen.findByRole("dialog", { name: "4 runs reached purchase in the last 7 days" });
 });
 
 it.each([["See all 3", "false"], ["See the 4 runs", "true"]])("keeps the goal session in %s", async (name, hit) => {
@@ -225,7 +244,8 @@ it.each([["See all 3", "false"], ["See the 4 runs", "true"]])("keeps the goal se
 it("keeps the failed tool section without an issue line when analytics is unavailable", async () => {
   const pending = Promise.withResolvers<Response>();
   const issues = vi.fn(() => pending.promise);
-  start("outcomes?goal=purchase", { issues });
+  // Issue reads are shared for a minute per range and agent. Use a fresh scope for the outage.
+  start("outcomes?goal=purchase&range=today", { issues });
   const drawer = within(await screen.findByRole("dialog", { name: "Order paid" }));
   await drawer.findByRole("heading", { name: "When checkout failed" });
   expect(issues).toHaveBeenCalled();
@@ -234,6 +254,7 @@ it("keeps the failed tool section without an issue line when analytics is unavai
   }, { status: 503 })));
   expect(drawer.getByRole("heading", { name: "When checkout failed" })).toBeTruthy();
   expect(drawer.queryByText(/Tracked in Issues/)).toBeNull();
+  expect(drawer.getByText(/^In 3 runs that didn't reach it/).textContent).toContain("checkout was called and failed, for 2 people.");
 });
 
 it("explains a missing goal in the drawer", async () => {

@@ -16,6 +16,7 @@ const sample = "run_27b950ef4ee0ac76";
 const person = "usr_8812";
 const email = "jordan@example.com";
 const issue = "tool:timeout:create_refund";
+const issueTitle = "12 people hit create_refund timeouts";
 const question = "Please refund order 482.";
 const reply = "I sent this to the support team.";
 const usage = { inputTokens: 52_000, cacheReadTokens: 31_720, outputTokens: 1200, cacheWriteTokens: 0, costUsd: .0812 };
@@ -154,6 +155,12 @@ const issueRows = Array.from({ length: 143 }, (_, i) => recorded("issue_" + i, i
 
 function analytics(query: SqlQuery, id: string) {
   const { sql, limit } = query;
+  if (sql.includes("FROM admission_events")) return sqlPage(query, "admission_events", []);
+  if (sql.includes("FROM errors") && sql.includes("AS finished_runs")) return sqlPage(query, "errors", [{
+    issue_key: issue, layer: "tool", category: "timeout", tool_name: "create_refund", summary: "Timed out after 30s",
+    first_ts: iso(since), last_ts: iso(startedAt), people: 12, errors: 150, runs: 143, failed_runs: 141, finished_runs: 2,
+    d0: 10, d1: 24, d2: 24, d3: 24, d4: 24, d5: 24, d6: 13,
+  }]);
   if (sql.includes(" FROM runs ")) {
     const counts = sql.includes("COUNT(*)");
     if (sql.includes(`issue_key = '${issue}'`)) {
@@ -226,12 +233,6 @@ function stubApi(id = sample) {
     }
     api.requests.push(path);
     if (path === "me") return Response.json({ tenantId: "test", name: "Maya" });
-    if (path === "issues") return Response.json({
-      scope, coverage, issues: [{
-        issueKey: issue, sampleSummary: "Timed out after 30s", affectedUsers: 12, firstSeen: iso(since),
-        failedRunCount: 141, recoveredCount: 2, exampleRuns: [],
-      }],
-    });
     if (path === "definitions") return Response.json({
       definitions: ["support", "shipping", "billing"].map(slug => ({ slug, config: {}, createdAt: since, updatedAt: now })),
     });
@@ -258,6 +259,8 @@ function stubApi(id = sample) {
     if (path === agentPath) return Response.json(sessionDetail);
     if (path === "agents/agt_2") return Response.json({ ...sessionDetail, id: "agt_2", key: "ticket-483", lastRun: null });
     if (path === "agents/agt_2/history") return Response.json({ messages: [] });
+    // v2 requires a session. Keep this failure distinct from a v3 404 (which can establish "Run not found").
+    if (path.startsWith("agents/undefined/runs/")) throw new TypeError("No session for v2 run read");
     if (path === runPath(id)) return Response.json(api.run);
     if (path === historyPath) {
       const page = conversation(api.run, api.title);
@@ -358,11 +361,18 @@ it("opens an indexed run, shows its steps and spend, and links to the session, p
   expect(location.search).toBe("?person=" + person);
   await screen.findByRole("dialog", { name: email });
   act(() => history.back());
-  await user.click(await screen.findByRole("button", { name: "Part of Timed out after 30s 143 runs in the last 7 days" }));
+  const part = await screen.findByRole("button", { name: `Part of: ${issueTitle} 143 runs in the last 7 days` });
+  expect(within(part).getByText("create_refund", { selector: "code" })).toBeTruthy();
+  expect(api.requests).not.toContain("issues");
+  // The named issue now opens its chart in jsdom.
+  vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(640);
+  vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(140);
+  await user.click(part);
   expect(new URLSearchParams(location.search).get("issue")).toBe(issue);
-  await screen.findByRole("dialog", { name: "1 person hit create_refund timeouts" });
+  // This navigation also loads the issue drawer and its chart for the first time.
+  await screen.findByRole("dialog", { name: issueTitle }, { timeout: 5000 });
   expect(api.requests.filter(sql => sql.includes("AS failed_runs"))).toHaveLength(1);
-});
+}, 10_000);
 
 it("uses the session in the path without a run lookup or an Open session link", async () => {
   const api = stubApi("run_in_session");
@@ -434,11 +444,15 @@ it("lets a pasted link retry the lookup after an analytics outage", async () => 
   const api = stubApi("run_retry");
   api.unavailable = true;
   start("issues?run=run_retry");
-  await screen.findByRole("dialog", { name: "Can't open this run right now" });
+  await screen.findByRole("dialog", { name: "Couldn't load this run" });
+  const before = runsLookups(api.requests).length;
+  expect(before).toBeGreaterThan(0);
   expect(api.requests).not.toContain(runPath("run_retry"));
   api.unavailable = false;
   await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+  await waitFor(() => expect(runsLookups(api.requests).length).toBeGreaterThan(before));
   await screen.findByRole("dialog", { name: question });
+  expect(api.requests).toContain(runPath("run_retry"));
 });
 
 it("reports a pasted run missing when SQL returns no match", async () => {
@@ -459,6 +473,10 @@ it("polls the live run and history once per five seconds, then stops on completi
   const tick = async (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
   const reads = (path: string) => api.requests.filter(r => r === path).length;
   const run = runPath("run_live");
+  // The shared Home issue groups may be cold. The live run itself needs no SQL until it ends.
+  const sql = () => api.requests.filter(r => r.startsWith("SELECT"));
+  const initialSql = sql();
+  for (const query of initialSql) expect(query).toMatch(/AS finished_runs|FROM admission_events/);
   await tick(4999);
   // Enabling polling can cause one immediate read after the initial status is known.
   const initial = reads(run);
@@ -471,7 +489,7 @@ it("polls the live run and history once per five seconds, then stops on completi
     expect(reads(historyPath)).toBe(1 + i);
   }
   expect(reads(agentPath)).toBe(1);
-  expect(api.requests.some(r => r.startsWith("SELECT"))).toBe(false);
+  expect(sql()).toEqual(initialSql);
   api.run = record("run_live");
   await tick(5000);
   expect(steps().getByText("Wrote the reply")).toBeTruthy();
@@ -482,12 +500,14 @@ it("polls the live run and history once per five seconds, then stops on completi
 });
 
 it("names the issue above the title, gives reasons only for recovered runs and shows 25 more by day", async () => {
-  stubApi();
+  const api = stubApi();
   await openList(`${range}&issue=${encodeURIComponent(issue)}`);
   const title = "143 runs in the last 7 days";
   await screen.findByRole("dialog", { name: title });
-  const issueLine = await screen.findByText("Issue · Timed out after 30s · 12 people · first seen Dec 8");
-  expect(screen.getByRole("heading", { name: title }).previousElementSibling?.contains(issueLine)).toBe(true);
+  const heading = screen.getByRole("heading", { name: title });
+  await waitFor(() => expect(heading.previousElementSibling?.textContent).toBe(`Issue · ${issueTitle} · first seen Dec 8`));
+  expect(heading.previousElementSibling?.querySelector("code")?.textContent).toBe("create_refund");
+  expect(api.requests).not.toContain("issues");
   expect(screen.getByText("141 failed · 2 completed")).toBeTruthy();
   await screen.findByText("Showing 25 of 143");
   const table = within(screen.getByRole("table"));

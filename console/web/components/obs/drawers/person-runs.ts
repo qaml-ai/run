@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { useRead } from "@/lib/client/request";
 import { listRuns, summarizeRuns } from "@/lib/client/runs";
 import type { Bounds, Run, Runs } from "@/lib/client/types";
+import { isHandedOff } from "./run-list";
 
 type Filter = Bounds & { personId: string; agent?: string };
 const limit = 200;
@@ -17,9 +18,18 @@ async function readPage(query: Filter & { cursor?: string }, signal?: AbortSigna
   return checkPage(await listRuns({ ...query, limit }, signal), query.cursor);
 }
 
+/** Handed-off runs across the whole filter. Counted only when the API echoes the filter back, so an API that ignores it
+ *  never passes every run off as handed off. */
+async function readHandoffs(filter: Filter, signal?: AbortSignal) {
+  const summary = await summarizeRuns({ ...filter, handedOff: true, groupBy: "session", limit: 1 }, signal);
+  return summary.scope.filters.handedOff === true && !summary.truncated && !summary.cut ? summary.totals.runs : undefined;
+}
+
 async function readActivity(filter: Filter, signal?: AbortSignal) {
-  const [summary, first] = await Promise.all([
+  const [summary, handoffs, first] = await Promise.all([
     summarizeRuns({ ...filter, groupBy: "session", limit }, signal),
+    // Without a handoff count the drawer shows the runs that failed along the way instead.
+    readHandoffs(filter, signal).catch(() => undefined),
     readPage(filter, signal),
   ]);
   // The group limit can cut the session breakdown without cutting the totals.
@@ -46,6 +56,9 @@ async function readActivity(filter: Filter, signal?: AbortSignal) {
     sessions: truncated ? new Set(runs.map(run => run.sessionId)).size : counts.groupsTotal,
     failed: truncated ? runs.filter(run => run.status === "failed").length : totals.failed,
     toolFailed: runs.filter(run => run.status !== "failed" && run.failedTools.length > 0).length,
+    // Every run was read when the scan stopped: they count only if each says whether a handoff ended it.
+    handedOff: !truncated ? handoffs
+      : runs.every(run => run.status !== "completed" || run.handedOff !== undefined) ? runs.filter(isHandedOff).length : undefined,
   };
 }
 
