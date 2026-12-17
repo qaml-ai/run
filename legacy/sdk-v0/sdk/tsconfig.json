@@ -1,0 +1,17 @@
+{
+  "compilerOptions": {
+    "target": "ES2024",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "strict": true,
+    "declaration": true,
+    "outDir": "dist",
+    "rootDir": "..",
+    "rootDirs": ["..", "../node_modules/legacy-baseline/dist"],
+    "rewriteRelativeImportExtensions": true,
+    "skipLibCheck": true,
+    "lib": ["ES2024", "DOM"],
+    "types": ["node"]
+  },
+  "files": ["../clients/typescript.ts", "../clients/node.ts", "../clients/mcp.ts", "../clients/server.ts", "../clients/testing.ts", "../clients/watch.ts", "../clients/chat.ts", "../clients/markdown.ts", "../clients/ai-sdk.ts"]
+}
