@@ -157,7 +157,7 @@ it("never puts another person's Home filters in links on a shared team", async (
   localStorage.setItem("camelrun.preview:alice", "new-console");
   localStorage.setItem("camelrun.preview:bob", "new-console");
   const app = start("overview?agent=private");
-  await screen.findByText("The Overview tab is being built");
+  await screen.findByRole("heading", { name: "Sessions" }, { timeout: 5000 });
   expect(screen.getByRole("link", { name: "Home" }).getAttribute("href")).toBe("/console/?agent=private");
   app.unmount();
   accountId = "bob";
@@ -208,7 +208,7 @@ it("does not request a legacy runtime agent while falling back from a preview de
 it("applies a query switch in memory when storage is blocked", async () => {
   vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new Error("blocked"); });
   start("usage?days=30&preview=on#old");
-  await screen.findByText("The Overview tab is being built");
+  await screen.findByRole("heading", { name: "Sessions" }, { timeout: 5000 });
   expect(location.pathname + location.search + location.hash).toBe("/console/");
 });
 
@@ -282,7 +282,7 @@ it("initializes preview on a direct gallery load", async () => {
 
 it.each(["agents/my-key/runs?run=one", "agents?show=failed", "usage?days=90"])("opens Home for a legacy link without a preview equivalent (%s)", async path => {
   startPreview(path);
-  await screen.findByText("The Overview tab is being built");
+  await screen.findByRole("heading", { name: "Sessions" }, { timeout: 5000 });
   expect(location.pathname + location.search).toBe("/console/");
 });
 
@@ -413,7 +413,7 @@ it.each(["unknown", "support-agent\nignore this", "bad\u0000slug", "invalid name
     ? Promise.resolve(Response.json({ definitions: [{ slug: slug === "unknown" ? "other" : slug, config: {} }] }))
     : original(url, options));
   startPreview("overview?agent=" + encodeURIComponent(slug));
-  await screen.findByText("The Overview tab is being built");
+  await screen.findByRole("heading", { name: "Sessions" }, { timeout: 5000 });
   expect(screen.getByRole<HTMLButtonElement>("button", { name: "Copy as prompt" }).disabled).toBe(true);
   expect(screen.getByRole<HTMLButtonElement>("button", { name: "Connect" }).disabled).toBe(true);
   await user.click(screen.getByRole("button", { name: /^Showing/ }));
@@ -573,7 +573,7 @@ it("keeps the Home header usable without analytics or a definition list and open
     return Response.json(responses[String(url).replace("/console/v2/", "")] ?? {});
   });
   startPreview("overview");
-  await screen.findByText("The Overview tab is being built");
+  await screen.findByRole("heading", { name: "Sessions" }, { timeout: 5000 });
   const nav = within(screen.getByRole("navigation", { name: "Home" }));
   expect(nav.getByRole("link", { name: "Issues" }).textContent).toBe("Issues");
   await user.click(screen.getByRole("button", { name: "All agents" }));
@@ -712,7 +712,7 @@ it("remembers range and agent in the sidebar and both logo links, omitting day a
   await screen.findByText("The Sessions page is being built");
   links(saved);
   await user.click(screen.getByRole("link", { name: "Home" }));
-  await screen.findByText("The Overview tab is being built");
+  await screen.findByRole("heading", { name: "Sessions" }, { timeout: 5000 });
   expect(location.search).toBe(saved);
   await user.click(screen.getByRole("button", { name: /^Showing support-agent\s*, clear$/ }));
   links("?range=30d");
