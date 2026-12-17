@@ -17,7 +17,6 @@ import { ErrorAlert } from "@/components/common";
 import { IntegrationsHeader } from "@/components/console-nav";
 import { NavigationPrompt } from "@/components/navigation-prompt";
 import { nudgeAccount } from "@/lib/mcp-nudge";
-import { McpNudge } from "@/components/mcp-nudge";
 import { McpConnectProvider } from "@/components/mcp-connect";
 import { api, useApi, type Billing, type Me } from "@/lib/api";
 import { retryUpdates, useUpdateStatus } from "@/lib/updating";
@@ -58,6 +57,7 @@ const AgentDetailPage = lazyNamed(() => import("@/pages/agents-next/agent"), "Ag
 const SessionsListPage = lazyNamed(() => import("@/pages/sessions/list"), "SessionsListPage");
 const SessionPage = lazyNamed(() => import("@/pages/sessions/session"), "SessionPage");
 const DrawerHost = lazyNamed(() => import("@/components/obs/drawer-host"), "DrawerHost");
+const McpNudge = lazyNamed(() => import("@/components/mcp-nudge"), "McpNudge");
 const NotFound = lazyNamed(() => import("@/components/not-found"), "NotFound");
 const AccountPage = lazyNamed(() => import("@/pages/account"), "AccountPage");
 const AccountEmailRoute = lazyNamed(() => import("@/pages/account-email"), "AccountEmailRoute");
@@ -106,6 +106,13 @@ class PageErrorBoundary extends Component<{ children: ReactNode }, { failed: boo
       </Suspense>
     );
   }
+}
+
+// The page and account menu stay usable if the optional card fails to load.
+class McpNudgeBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+  static getDerivedStateFromError() { return { failed: true }; }
+  render() { return this.state.failed ? null : this.props.children; }
 }
 
 function LazyScreen({ children }: { children: ReactNode }) {
@@ -450,7 +457,11 @@ function Console({ me }: { me: Me }) {
           <div className={shell.sidebar} />
           <div className={cn("min-w-0 flex-1", shell.gutters)}>
             <div className={cn(shell.column, "flex justify-end")}>
-              <McpNudge account={account} eligible={!starting && closed && route.page !== "home"} onRoom={setNudgeRoom} />
+              <McpNudgeBoundary>
+                <Suspense fallback={null}>
+                  <McpNudge account={account} eligible={!starting && closed && route.page !== "home"} onRoom={setNudgeRoom} />
+                </Suspense>
+              </McpNudgeBoundary>
             </div>
           </div>
         </div>

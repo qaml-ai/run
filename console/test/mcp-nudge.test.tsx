@@ -6,7 +6,6 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AccountMenu } from "../web/components/account-menu";
 import { McpConnectDialog, McpConnectProvider, useMcpConnect } from "../web/components/mcp-connect";
-import { McpNudge } from "../web/components/mcp-nudge";
 import { setAgentIndexAccount } from "../web/lib/agent-index";
 import type { AgentSummary, Me } from "../web/lib/api";
 import {
@@ -14,10 +13,12 @@ import {
   type McpTool,
 } from "../web/lib/mcp-nudge";
 import { navigate } from "../web/lib/router";
-import { App } from "../web/main";
 import { samKey } from "./team-fixtures";
 
 vi.mock("react-dom/client", () => ({ createRoot: () => ({ render: vi.fn() }) }));
+
+// Keep the real card for the unit harness even when a shell test rejects the import.
+const { McpNudge } = await import("../web/components/mcp-nudge");
 
 // The nudge to use camelRun from a coding tool, a card over the page's bottom-right corner: what it offers to ask, when
 // it comes in, the room it keeps at the page's foot, when it goes for good, the dialog's steps and the account menu's
@@ -136,6 +137,7 @@ describe("the corner card", () => {
 
   /** The whole console, signed in with Get started closed, on API keys unless `path` says otherwise. */
   async function mountConsole({ path = "api-keys", preview = false } = {}) {
+    const { App } = await import("../web/main");
     history.replaceState(null, "", `/console/${path}`);
     localStorage.setItem(`camelrun:setup:${account}`, "skipped");
     if (preview) localStorage.setItem(`camelrun.preview:${account}`, "new-console");
@@ -155,6 +157,7 @@ describe("the corner card", () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     render(<App />);
     await tick(0);
+    // Let both the page and the card mount before counting the card's 2,500ms.
     await act(async () => vi.dynamicImportSettled());
     return screen.getByRole("main").firstElementChild as HTMLElement;
   }
@@ -295,6 +298,8 @@ describe("the corner card", () => {
       }
     });
     const page = await mountConsole();
+    const pending = document.querySelector('[data-slot="mcp-nudge"]');
+    expect(pending?.hasAttribute("inert")).toBe(true);
     const expectRoom = (room: string) => {
       expect(page.style.paddingBottom).toBe(room);
       expect(scroller.style.scrollPaddingBottom).toBe(room);
@@ -305,6 +310,7 @@ describe("the corner card", () => {
     expectRoom("");
     await tick(1);
     const card = screen.getByRole("region", { name: /Ask Claude Code/ });
+    expect(card).toBe(pending);
     const room = `${CARD_HEIGHT + 48}px`; // The card plus 24px above and below it.
     expectRoom(room);
     resize({ desktop: false });
@@ -318,6 +324,35 @@ describe("the corner card", () => {
     fireEvent.animationEnd(card);
     expectRoom("");
     expect(observers.has(card)).toBe(false);
+  });
+
+  it("keeps the page and account menu usable without reserving room when the card chunk fails", async ({ onTestFinished }) => {
+    // React.lazy caches the result, so give this failure its own copy of the shell.
+    vi.resetModules();
+    const fail = vi.fn(() => { throw new Error("Failed to fetch dynamically imported module"); });
+    vi.doMock("../web/components/mcp-nudge", fail);
+    onTestFinished(() => {
+      vi.doUnmock("../web/components/mcp-nudge");
+      vi.resetModules();
+    });
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    stubScreen();
+    const page = await mountConsole();
+    await tick(3000);
+    error.mockRestore();
+    expect(fail).toHaveBeenCalled();
+    expect(document.querySelector('[data-slot="mcp-nudge"]')).toBeNull();
+    expect(document.querySelector('[data-slot="mcp-nudge-frame"]')?.textContent).toBe("");
+    expect(page.style.paddingBottom).toBe("");
+    expect(page.style.getPropertyValue("--nudge-room")).toBe("");
+    expect(document.documentElement.style.scrollPaddingBottom).toBe("");
+    expect(within(page).getByRole("button", { name: "Actions for Build server" })).toBeTruthy();
+
+    vi.useRealTimers();
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: /Maya/ }));
+    await user.click(await screen.findByRole("menuitem", { name: "Add to your coding tool" }));
+    expect(await screen.findByRole("dialog", { name: "Add camelRun to your coding tool" })).toBeTruthy();
   });
 
   it.each([
