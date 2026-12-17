@@ -53,6 +53,26 @@ def test_sessions_and_runs(api):
         assert not http.is_closed
 
 
+async def test_async_console_reads_and_webhooks(api):
+    page = {"events": [], "scope": {}, "coverage": {}, "nextCursor": None}
+    api.add("GET", "/v3/events", json_response(page))
+    api.add("POST", "/v3/analytics/sql", json_response({"rows": []}))
+    api.add("POST", "/v3/webhooks", json_response({"id": "hook", "schemaVersion": "v3"}))
+    api.add("PATCH", "/v3/webhooks/hook", json_response({"id": "hook"}))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(api.handler)) as http:
+        async with AsyncCamelRun(API_KEY, BASE_URL, http_client=http) as client:
+            assert await client.list_customer_events(person_id="one", cursor=None) == page
+            assert dict(api.requests[-1].url.params) == {"personId": "one"}
+            sql = "SELECT session_id FROM runs"
+            await client.query_sql(sql, schema_version="v3")
+            assert api.body(api.requests[-1]) == {"sql": sql, "schemaVersion": "v3"}
+            url = "https://example.org/events"
+            hook = await client.create_webhook(url)
+            assert api.body(api.requests[-1]) == {"url": url}
+            await client.update_webhook(hook["id"], events=None, enabled=False)
+            assert api.body(api.requests[-1]) == {"events": None, "enabled": False}
+
+
 async def test_async_events_history_and_errors(api):
     api.add("GET", "/v3/sessions/a?b/events", json_response({"events": []}))
     api.add("GET", "/v3/sessions/a?b/history", json_response({"messages": []}))

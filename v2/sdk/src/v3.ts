@@ -40,6 +40,17 @@ export interface Session extends AgentReference {
   updatedAt: number;
 }
 
+export interface SessionListItem extends Session {
+  effectiveModel: string;
+  keyScope: string | null;
+  repoId: string | null;
+  branch: string;
+  isRunning: boolean;
+  waitingForAnswer: boolean;
+  lastRun: { id: string; status: RunRecord["status"]; at: number; error?: { code: string; providerError?: string } } | null;
+  failedRuns24h: number;
+}
+
 export interface Deletion {
   sessionId: SessionId;
   statusUrl: string;
@@ -133,8 +144,11 @@ export class CamelRunV3 {
   readonly sessions = {
     create: (body: CreateSession = {}, options?: { idempotencyKey?: string }) =>
       this.request<Session & { created: boolean; sessionToken?: string; run?: Run }>("create_session", { ...options, body }),
-    list: (query?: { agent?: string; state?: SessionState; includeSystem?: boolean; limit?: number; cursor?: string }) =>
-      this.request<{ sessions: Session[]; nextCursor: string | null }>("list_sessions", { query }),
+    list: (query?: { agent?: string; state?: SessionState; includeSystem?: boolean; limit?: number; cursor?: string;
+      order?: "id" | "recent"; prefix?: string; channel?: string; person?: string; personId?: string; email?: string }) =>
+      this.request<{ sessions: SessionListItem[]; total: number; complete: boolean; nextCursor: string | null;
+        counts: { total: number; waitingForAnswer: number; lastRunFailed: number };
+        failures24h: { runs: number; sessions: number }; scope: JsonObject; coverage: JsonObject }>("list_sessions", { query }),
     get: (session: string) => this.request<Session & JsonObject>("get_session", { params: { session } }),
     delete: (session: string, query?: Query) => this.request<Deletion>("delete_session", { params: { session }, query }),
     deletion: (session: string) => this.request<Deletion>("get_session_deletion", { params: { session } }),

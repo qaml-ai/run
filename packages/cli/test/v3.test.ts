@@ -15,6 +15,8 @@ describe("camelrun v3", () => {
       res.writeHead(401).end(JSON.stringify({ error: { code: "invalid_stub", message: req.headers.authorization } }));
     } else if (req.headers.authorization !== "Bearer stub") {
       res.writeHead(401).end();
+    } else if (req.url === "/v3/webhooks" && req.method === "POST") {
+      res.end(JSON.stringify({ id: "hook", secret: "omitted" }));
     } else if (req.url === "/v3/sessions/missing") {
       res.writeHead(404).end(JSON.stringify({ error: { code: "session_not_found", message: "Missing session" } }));
     } else {
@@ -84,6 +86,13 @@ describe("camelrun v3", () => {
     assert.equal((await json("runs", "calls", "r", "--query", "responseOffset=1")).path, "/v3/runs/r/calls?responseOffset=1");
     assert.equal((await json("sessions", "history", "ticket")).path, "/v3/sessions/ticket/history");
     assert.equal((await json("sessions", "events", "ticket", "--query", "after=0")).path, "/v3/sessions/ticket/events?after=0");
+  });
+
+  it("reads team data and omits webhook signing secrets", async () => {
+    assert.equal((await json("people", "get", "one@example.org")).path, "/v3/people/one%40example.org");
+    assert.equal((await json("analytics", "sql", "--data", '{"sql":"SELECT 1"}')).path, "/v3/analytics/sql");
+    assert.deepEqual(await json("webhooks", "create", "--data", '{"url":"https://example.org"}'), { id: "hook" });
+    assert.match((await cli("webhooks", "delete", "hook")).err, /--yes/);
   });
 
   it("requires confirmation for deletion and preserves v3 errors", async () => {

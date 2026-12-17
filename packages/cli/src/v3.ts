@@ -6,6 +6,26 @@ import { resolve } from "./config.ts";
 
 // CLI spellings only. The SDK manifest supplies verbs, paths and positional arguments.
 const commands = {
+  get_me: "me get",
+  get_limits: "limits get",
+  get_billing: "billing get",
+  get_usage: "usage get",
+  list_experiments: "experiments list",
+  get_experiment: "experiments get",
+  get_experiment_results: "experiments results",
+  list_people: "people list",
+  get_person: "people get",
+  list_goals: "goals list",
+  get_goal: "goals get",
+  list_customer_events: "events list",
+  list_admission_events: "admission-events list",
+  summarize_admission: "admission-events summary",
+  query_sql: "analytics sql",
+  list_webhooks: "webhooks list",
+  create_webhook: "webhooks create",
+  update_webhook: "webhooks update",
+  test_webhook: "webhooks test",
+  delete_webhook: "webhooks delete",
   create_agent: "agents create",
   list_agents: "agents list",
   get_agent: "agents get",
@@ -119,6 +139,7 @@ Example: camelrun v3 sessions message ticket-41 --data '{"prompt":"Hello","wait"
     const { sessionToken: _, ...result } = await client.request(op, {
       params, query, body, idempotencyKey: op === "create_session" ? key : undefined,
     });
+    if (op === "create_webhook") delete result.secret;
     io.out(JSON.stringify(result, null, 2));
   } catch (error) {
     // A proxy or transport may echo the bearer in an error message or code.

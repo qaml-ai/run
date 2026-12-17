@@ -171,6 +171,67 @@ class _Operations(Generic[_Result]):
     def cancel_run(self, run_id: str) -> _Result:
         return self._send("POST", f"/v3/runs/{_segment(run_id)}/cancel", {})
 
+    def get_me(self) -> _Result:
+        return self._send("GET", "/v3/me", {})
+
+    def get_limits(self) -> _Result:
+        return self._send("GET", "/v3/limits", {})
+
+    def get_billing(self, **options: Any) -> _Result:
+        return self._send("GET", "/v3/billing", options)
+
+    def get_usage(self, **options: Any) -> _Result:
+        return self._send("GET", "/v3/usage", options)
+
+    def list_experiments(self) -> _Result:
+        return self._send("GET", "/v3/experiments", {})
+
+    def get_experiment(self, experiment_id: str) -> _Result:
+        return self._send("GET", f"/v3/experiments/{_segment(experiment_id)}", {})
+
+    def get_experiment_results(self, experiment_id: str) -> _Result:
+        return self._send("GET", f"/v3/experiments/{_segment(experiment_id)}/results", {})
+
+    def list_people(self, **options: Any) -> _Result:
+        return self._send("GET", "/v3/people", options)
+
+    def get_person(self, person_id: str) -> _Result:
+        return self._send("GET", f"/v3/people/{_segment(person_id)}", {})
+
+    def list_goals(self, **options: Any) -> _Result:
+        return self._send("GET", "/v3/goals", options)
+
+    def get_goal(self, slug: str) -> _Result:
+        return self._send("GET", f"/v3/goals/{_segment(slug)}", {})
+
+    def list_customer_events(self, **options: Any) -> _Result:
+        return self._send("GET", "/v3/events", options)
+
+    def list_admission_events(self, **options: Any) -> _Result:
+        return self._send("GET", "/v3/admission-events", options)
+
+    def summarize_admission(self, **options: Any) -> _Result:
+        return self._send("GET", "/v3/admission-events/summary", options)
+
+    def query_sql(self, sql: str, **options: Any) -> _Result:
+        return self._send("POST", "/v3/analytics/sql", dict(options, sql=sql))
+
+    def list_webhooks(self) -> _Result:
+        return self._send("GET", "/v3/webhooks", {})
+
+    def create_webhook(self, url: str, **options: Any) -> _Result:
+        """Keep the returned signing secret private."""
+        return self._send("POST", "/v3/webhooks", dict(options, url=url))
+
+    def update_webhook(self, webhook_id: str, **options: Any) -> _Result:
+        return self._send("PATCH", f"/v3/webhooks/{_segment(webhook_id)}", options)
+
+    def test_webhook(self, webhook_id: str) -> _Result:
+        return self._send("POST", f"/v3/webhooks/{_segment(webhook_id)}/test", {})
+
+    def delete_webhook(self, webhook_id: str) -> _Result:
+        return self._send("DELETE", f"/v3/webhooks/{_segment(webhook_id)}", {})
+
 
 class CamelRun(_Operations[_Json]):
     """Synchronous v3 client. Defaults to CAMELRUN_API_KEY."""
