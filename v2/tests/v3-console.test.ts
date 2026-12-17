@@ -9,7 +9,7 @@ import { ORIGIN } from "./helpers/onboarding.ts";
 const secret = "v3-console-test";
 const assets = { fetch: async () => new Response("console") };
 
-test("console cookies proxy v3 REST reads and same-origin SQL only", async () => {
+test("console cookies proxy v3 REST reads, SQL and issue updates", async () => {
   const apiKey = "cr_live_" + crypto.randomUUID();
   const cookie = "cr_console=" + await sealConsoleSession({ apiKey, exp: Date.now() + 60_000 }, secret);
   const forwarded: string[] = [];
@@ -29,13 +29,19 @@ test("console cookies proxy v3 REST reads and same-origin SQL only", async () =>
       method, headers: h, body: method === "POST" ? JSON.stringify({ sql: "SELECT 1" }) : undefined,
     }), env);
   assert.equal((await send("GET", "people", {})).status, 401);
+  assert.equal((await send("PATCH", "issues/one", { ...headers, cookie: "" })).status, 401);
+  assert.equal((await send("PATCH", "issues/one", { ...headers, cookie: "cr_console=invalid" })).status, 401);
+  assert.equal((await send("PATCH", "issues/one", { cookie, origin: ORIGIN })).status, 403);
+  assert.equal((await send("PATCH", "issues/one", { ...headers, origin: "https://other.example" })).status, 403);
+  assert.equal((await send("PATCH", "issues/a%2Fb")).status, 400);
   assert.equal((await send("POST", "analytics/sql", { cookie, origin: ORIGIN })).status, 403);
   assert.equal((await send("POST", "analytics/sql", { ...headers, origin: "https://other.example" })).status, 403);
   for (const [method, path] of [
     ["GET", "mcp"], ["POST", "mcp"], ["GET", "unknown"], ["POST", "sessions"],
-    ["DELETE", "sessions/a"], ["PATCH", "issues/one"], ["PATCH", "webhooks/one"], ["POST", "webhooks/one/test"],
+    ["DELETE", "sessions/a"], ["PATCH", "issues"], ["PATCH", "issues/one/history"], ["POST", "issues/one"], ["PATCH", "webhooks/one"], ["POST", "webhooks/one/test"],
   ] as const) assert.equal((await send(method, path)).status, 405);
   assert.equal((await send("GET", "sessions/a%2Fb")).status, 400);
+  assert.deepEqual(forwarded, []);
   for (const [method, template] of Object.values(v3Routes)) {
     if (method !== "GET") continue;
     const path = template.slice("/v3/".length).replace(/:\w+/g, "id");
