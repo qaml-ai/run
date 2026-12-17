@@ -248,7 +248,7 @@ export function redirectFor(path: string, search: string, hash = "", { preview =
   return undefined;
 }
 
-export const DRAWER_PARAMS = ["run", "issue", "person", "goal", "runs"] as const;
+export const DRAWER_PARAMS = ["run", "issue", "person", "goal", "runs", "change"] as const;
 
 export function ownsDrawers({ page }: Route) {
   return page === "home" || page === "agents-next" || page === "agent-next" || page === "sessions" || page === "session";
