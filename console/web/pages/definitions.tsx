@@ -369,7 +369,7 @@ export function DefinitionSheet({
         {guard.prompt}
         <form onSubmit={save} noValidate className="flex min-h-0 flex-1 flex-col">
           <SheetHeader>
-            <SheetTitle className="break-words">{mode === "edit" ? source!.slug : `New ${thing}`}</SheetTitle>
+            <SheetTitle className="break-words">{mode === "edit" ? (preview ? `Edit ${source!.slug}` : source!.slug) : `New ${thing}`}</SheetTitle>
             <SheetDescription>
               {mode === "edit"
                 ? preview
