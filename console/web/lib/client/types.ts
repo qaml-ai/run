@@ -241,6 +241,11 @@ export type Limits = {
   tier: string; rateLimitRpm: number;
   concurrentSessions: { busy: number; limit: number | null; queued: number };
 };
+export type Budget = {
+  monthSpendUsd: number; monthlyCapUsd: number | null; balanceUsd: number; starterCreditUsd: number;
+  autoTopUp: { thresholdUsd: number; amountUsd: number } | null;
+  days: { day: string; spendUsd: number }[];
+};
 
 export type Layer = "api" | "admission" | "model" | "tool" | "harness" | "delivery";
 type Usage = { costUsd: number; inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number };

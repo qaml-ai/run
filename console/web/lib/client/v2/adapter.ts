@@ -4,7 +4,7 @@ import { SQL_MAX_LIMIT, SQL_MAX_QUERY_CHARS } from "../../../../../v2/shared/obs
 import type { ConsoleApi } from "../adapter";
 import type {
   Admission, AdmissionEvent, AdmissionKind, AdmissionQuery, AdmissionSummary, AdmissionSummaryQuery,
-  Agent, Bounds, Coverage, CustomerEvent, Events, EventsQuery, Experiment, ExperimentDetail, ExperimentResults,
+  Agent, Bounds, Budget, Coverage, CustomerEvent, Events, EventsQuery, Experiment, ExperimentDetail, ExperimentResults,
   Goal, GoalsQuery, Issue, Issues, IssuesQuery, Limits, Me, People, PeopleQuery, Person, PersonDetail, Poll,
   Run, RunFilters, RunGroup, Runs, RunsQuery, RunsSummary, Session, SessionDetail, SessionQuery, SessionRun,
   Sessions, SqlResult, SqlTable, Step, Steps, StepsQuery, SummaryEntry, SummaryQuery,
@@ -446,9 +446,22 @@ async function getLimits(_query?: undefined, signal?: AbortSignal): Promise<Limi
   return { tier, rateLimitRpm, concurrentSessions: { busy, queued, limit: busyAgents.limit === null ? null : limit } };
 }
 
+async function getBudget(_query?: undefined, signal?: AbortSignal): Promise<Budget> {
+  const params: Wire.BillingQuery = { detail: true, limit: 1 };
+  const { monthSpendUsd, monthlyCapUsd, balanceUsd, starterCreditUsd, autoTopUp, usage } =
+    await request<Wire.Billing>(withQuery(API.billing, params), signal);
+  const daily = new Map<string, number>();
+  for (const { day, costUsd } of usage ?? []) daily.set(day, (daily.get(day) ?? 0) + costUsd);
+  return {
+    monthSpendUsd, monthlyCapUsd: monthlyCapUsd || null, balanceUsd, starterCreditUsd: Math.max(0, starterCreditUsd ?? 0),
+    autoTopUp: autoTopUp?.enabled ? { thresholdUsd: autoTopUp.thresholdUsd, amountUsd: autoTopUp.amountUsd } : null,
+    days: [...daily.keys()].sort().map(day => ({ day, spendUsd: daily.get(day)! })),
+  };
+}
+
 export const v2Api: ConsoleApi = {
   listRuns, summarizeRuns, listIssues, sql, literal, timeFilter, listSteps, isAnalyticsUnavailable,
   listAdmissionEvents, summarizeAdmission,
   listPeople, getPerson, listGoals, getGoal, listEvents, listAgents, getAgent, listSessions, getSession, useSessionIndex,
-  listExperiments, getExperiment, getExperimentResults, getMe, getLimits,
+  listExperiments, getExperiment, getExperimentResults, getMe, getLimits, getBudget,
 };
