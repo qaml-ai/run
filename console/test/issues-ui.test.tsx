@@ -9,7 +9,7 @@ import type { IssueDetail, IssueGroup, IssueGroups, RunsSummary } from "@/lib/cl
 import { useHomeState } from "@/lib/home-state";
 import { buildIssueList } from "@/lib/issue-model";
 import { IssuesTab } from "@/pages/home/issues";
-import { countTicks } from "@/pages/home/issues/failed-chart";
+import { countTicks, dayLabels } from "@/pages/home/issues/failed-chart";
 
 vi.mock("@/lib/client/api", async importOriginal => {
   const { api } = await importOriginal<typeof import("@/lib/client/api")>();
@@ -144,8 +144,12 @@ it("filters by kind and silent failures, clears filters and sorts", async () => 
   await user.click(screen.getByRole("button", { name: "Clear filters" }));
   expect(titles()).toHaveLength(5);
 
+  expect(screen.getByText("Silent failure")).toBeTruthy();
   await user.click(screen.getByRole("switch", { name: /Silent failures/ }));
   expect(titles()).toEqual(["17 people hit update_address errors"]);
+  // Every row is one, so the detail line doesn't say so.
+  expect(screen.queryByText("Silent failure")).toBeNull();
+  expect(screen.getByText(/failed, but the agent said it worked/).parentElement!.textContent).toBe("Tool error · update_address failed, but the agent said it worked");
   await user.click(screen.getByRole("switch", { name: /Silent failures/ }));
 
   await user.click(screen.getByRole("button", { name: /Sort/ }));
@@ -250,20 +254,22 @@ it("explains an error issue from its detail", async () => {
   at("issues?agent=drawer-refund&issue=tool%3Atimeout%3Acreate_refund");
   render(<IssueDrawer value="tool:timeout:create_refund" />);
   expect(await screen.findByRole("heading", { name: "61 people hit create_refund timeouts" })).toBeTruthy();
-  expect(await screen.findByText("143 runs in the last 7 days: 141 failed, 2 finished · $35.24 on failed runs")).toBeTruthy();
+  expect(await screen.findByText("143 runs in the last 7 days: 141 failed, 2 finished anyway · $35.24 on failed runs")).toBeTruthy();
   expect(screen.getByText("First seen Dec 10 · Last seen 7 min ago")).toBeTruthy();
-  expect(screen.getByText(/286 of 605/).textContent).toBe("286 of 605 create_refund calls timed out across 143 runs in the last 7 days. A typical call takes 9s.");
-  expect(screen.getByText("Gives up at 30s")).toBeTruthy();
+  expect(screen.getByText(/286 of 605/).textContent).toBe(
+    "286 of 605 create_refund calls timed out across 143 runs in the last 7 days, about 2 a run. A typical call takes 9s.",
+  );
+  expect(screen.getByText("All stopped at 30s")).toBeTruthy();
   expect(screen.getByText("Slowest 10% that finished")).toBeTruthy();
   expect(screen.getByRole("button", { name: /See 143 runs/ })).toBeTruthy();
-  expect(screen.getByRole("button", { name: "Latest", pressed: true })).toBeTruthy();
-  // The latest example has no summary of its own and no person: just its agent, how it ended and when.
-  expect(screen.getByText("Finished").parentElement!.textContent).toBe("Finished · Today, 12:00 PM");
-  expect(screen.getByText("returns-agent", { selector: "p" })).toBeTruthy();
-  // The first one's summary is the issue's detail, already at the top.
-  await userEvent.setup().click(screen.getByRole("button", { name: "First" }));
-  expect(screen.getByText("Failed").parentElement!.textContent).toBe("Failed · Dec 10, 9:00 AM");
+  // Two plain rows, latest first. The latest has no summary of its own and no person: its agent, how it ended and when.
+  const latest = screen.getByRole("button", { name: /^Latest/ });
+  expect(latest.textContent).toBe("Latestreturns-agentFinished · Today, 12:00 PM");
+  // The first one's summary is the issue's detail, already at the top, so it isn't repeated.
+  expect(screen.getByRole("button", { name: /^First/ }).textContent).toBe("Firstana@example.com · support-agentFailed · Dec 10, 9:00 AM");
   expect(screen.getAllByText(/times out after 30s/)).toHaveLength(1);
+  await userEvent.setup().click(latest);
+  expect(new URLSearchParams(location.search).get("run")).toBe("run_latest");
   expect(screen.getAllByRole("link", { name: "support-agent" })[0].getAttribute("href")).toBe("/console/agents/support-agent");
   expect(vi.mocked(api.getIssueDetail).mock.calls[0][0]).toMatchObject({
     issue: { key: "tool:timeout:create_refund", source: "errors", toolName: "create_refund" }, agent: "drawer-refund",
@@ -279,7 +285,7 @@ it("shows the queue's limit and what helps", async () => {
   expect(await screen.findByRole("heading", { name: "74 people waited for a free slot" })).toBeTruthy();
   expect(await screen.findByText("More sessions were busy than your limit of 10, so new runs waited for a free slot.")).toBeTruthy();
   expect(await screen.findByText(/412 runs waited in the last 7 days · average wait 41 sec · longest 54 sec/)).toBeTruthy();
-  expect(screen.getByText("Runs wait when more sessions are busy than your limit of 10 at the same time.")).toBeTruthy();
+  expect(screen.getByText("Raising your limit lets these runs start right away.")).toBeTruthy();
   expect(screen.getByRole("link", { name: "Raise your limit" }).getAttribute("href")).toBe("/console/settings/billing");
   expect(screen.queryByText("Examples")).toBeNull();
   expect(screen.queryByText("What failed")).toBeNull();
@@ -292,8 +298,10 @@ it("explains a failing tool call without timing bars", async () => {
   at("issues?agent=drawer-silent&issue=tool%3Atool_execution%3Aupdate_address");
   render(<IssueDrawer value="tool:tool_execution:update_address" />);
   expect(await screen.findByRole("heading", { name: "17 people hit update_address errors" })).toBeTruthy();
-  expect((await screen.findByText(/24 of 64/)).textContent).toBe("24 of 64 update_address calls failed across 23 runs in the last 7 days. A typical call takes 1.2s.");
+  // About one call a run, and how long calls take only explains a timeout.
+  expect((await screen.findByText(/24 of 64/)).textContent).toBe("24 of 64 update_address calls failed across 23 runs in the last 7 days.");
   expect(screen.queryByText("Typical call")).toBeNull();
+  expect(screen.getByText(/^23 runs in the last 7 days: all finished anyway/)).toBeTruthy();
   // The status line reads like the list: status, silent, kind, then agents.
   const line = screen.getByText("Silent failure").parentElement!.textContent;
   expect(line).toMatch(/^Escalating·Silent failure·Tool error·support-agent·returns-agent$/);
@@ -330,7 +338,7 @@ it("leaves the change out when there were no failed runs either time", async () 
   expect(screen.queryByText(/same as/)).toBeNull();
 });
 
-it("marks only escalating and new issues, and mutes quiet ones", async () => {
+it("marks only escalating and new issues, and mutes ongoing and quiet ones", async () => {
   at("issues?agent=marks");
   render(<Issues />);
   await screen.findByRole("button", { name: "61 people hit create_refund timeouts" });
@@ -339,6 +347,8 @@ it("marks only escalating and new issues, and mutes quiet ones", async () => {
   expect(square("Ongoing").className).not.toMatch(/bg-|border/);
   expect(square("Quiet").className).not.toMatch(/bg-|border/);
   expect(screen.getByText("Quiet").className).toContain("text-muted-foreground");
+  expect(screen.getAllByText("Ongoing")[0].className).toContain("text-muted-foreground");
+  expect(screen.getAllByText("Escalating")[0].className).not.toContain("text-muted-foreground");
 });
 
 it("renders nothing for issue state until the API stores it", () => {
@@ -354,4 +364,72 @@ it("tops the chart at the lowest round value over the peak, with two or three gr
   expect(countTicks(1)).toEqual([0, 1, 2]);
   expect(countTicks(100)).toEqual([0, 50, 100]);
   expect(countTicks(1234)).toEqual([0, 500, 1000, 1500]);
+});
+
+it("labels every other day back from Today when crowded, and always Today and a picked day", () => {
+  const shown = (count: number, options?: Parameters<typeof dayLabels>[1]) =>
+    Array.from({ length: count }, (_, i) => i).filter(dayLabels(count, options));
+  expect(shown(14)).toHaveLength(14);
+  expect(shown(14, { crowded: true })).toEqual([1, 3, 5, 7, 9, 11, 13]);
+  // A picked day takes its neighbours' room; one right before Today sits beside it.
+  expect(shown(14, { crowded: true, picked: 10 })).toEqual([1, 3, 5, 7, 10, 13]);
+  expect(shown(14, { crowded: true, picked: 12 })).toEqual([1, 3, 5, 7, 9, 12, 13]);
+  expect(shown(30)).toEqual([0, 5, 10, 15, 20, 25, 29]);
+  expect(shown(30, { picked: 12 })).toEqual([0, 5, 12, 15, 20, 25, 29]);
+});
+
+const two = (n: number) => String(n).padStart(2, "0");
+/** Failed runs a day: 16 and 25 by turns over the 28 days before Dec 8, then `range` from Dec 8. */
+function failedDays(range: Record<string, number>) {
+  const days: Record<string, number> = {};
+  for (let i = 0; i < 28; i++) {
+    const date = new Date(2026, 10, 10 + i);
+    days[`${date.getFullYear()}-${two(date.getMonth() + 1)}-${two(date.getDate())}`] = i % 2 ? 25 : 16;
+  }
+  return { ...days, ...range };
+}
+function failing(days: Record<string, number>) {
+  vi.mocked(api.summarizeRuns).mockImplementation(async query => query.status === "failed" ? summary(226, 50.34, days) : summary(9412, 1846.2));
+}
+
+it("says how to pick a day and how to go back, and names the usual band while it shows", async () => {
+  failing(failedDays({ "2026-12-12": 27, "2026-12-13": 41, "2026-12-14": 64 }));
+  at("issues?agent=caption");
+  const view = render(<Issues />);
+  expect(await screen.findByText("Click a day to see its issues.")).toBeTruthy();
+  // The key keeps the usual's room, so the other items don't move when the band comes and goes.
+  expect(screen.getByText("Usual 16–25").getAttribute("aria-hidden")).toBe("true");
+  view.unmount();
+
+  at("issues?agent=caption&day=2026-12-12");
+  const picked = render(<Issues />);
+  expect(await screen.findByText("Click Dec 12 again to see all 7 days.")).toBeTruthy();
+  expect(screen.getByText("Usual 16–25").getAttribute("aria-hidden")).toBe("false");
+  picked.unmount();
+
+  // Today is the whole range: there's no day to pick.
+  at("issues?agent=caption&range=today");
+  render(<Issues />);
+  expect(await screen.findByText("Failed runs a day")).toBeTruthy();
+  await screen.findByRole("button", { name: "61 people hit create_refund timeouts" });
+  expect(screen.queryByText(/^Click /)).toBeNull();
+});
+
+it("keeps one Worth a look row per issue, the bigger outlier", async () => {
+  failing({ "2026-12-10": 20, "2026-12-12": 27, "2026-12-13": 41, "2026-12-14": 64 });
+  at("issues?agent=worth-same");
+  render(<Issues />);
+  const row = await screen.findByText(/27, 41 and 64 failed/);
+  expect(row.textContent).toBe("27, 41 and 64 failed (usually none), mostly create_refund timeouts.");
+  expect(screen.queryByText(/^20 failed/)).toBeNull();
+  expect(screen.getAllByText("Open issue")).toHaveLength(1);
+});
+
+it("reads a long stretch above usual as its length and its worst day", async () => {
+  failing({ "2026-12-10": 20, "2026-12-11": 30, "2026-12-12": 27, "2026-12-13": 41, "2026-12-14": 64 });
+  at("issues?agent=worth-long");
+  render(<Issues />);
+  const row = await screen.findByText(/days above usual/);
+  expect(row.textContent).toBe("5 days above usual, up to 64 failed in a day (usually none), mostly create_refund timeouts.");
+  expect(screen.getByText("Dec 10–Today")).toBeTruthy();
 });

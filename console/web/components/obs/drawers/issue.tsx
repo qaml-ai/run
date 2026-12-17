@@ -1,10 +1,9 @@
 import { Fragment, useMemo, useState, type ReactNode } from "react";
-import { ArrowRight, List, X } from "lucide-react";
+import { ChevronRight, List, X } from "lucide-react";
 import { Bar, BarChart, Cell, LabelList, XAxis, YAxis } from "recharts";
 import { Button } from "@/components/ui/button";
 import { ChartTooltip } from "@/components/ui/chart";
 import { Skeleton } from "@/components/ui/skeleton";
-import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { useIssueDetail, useIssueList } from "@/lib/client/issues";
 import { useLimits } from "@/lib/client/limits";
 import type { IssueDetail, IssueExample } from "@/lib/client/types";
@@ -130,6 +129,8 @@ function CallBars({ issue, calls, runs, words }: {
   const timedOut = issue.category === "timeout";
   const verb = timedOut ? "timed out" : "failed";
   const failed = calls.failedCalls;
+  // Said only when runs hit it about twice or more each.
+  const perRun = runs ? Math.round(failed / runs) : 0;
   const typical = calls.typicalMs;
   // The slowest tenth adds nothing when it reads the same as a typical call.
   const slow = calls.slowMs != null && (typical == null || formatDuration(calls.slowMs) !== formatDuration(typical)) ? calls.slowMs : null;
@@ -145,8 +146,9 @@ function CallBars({ issue, calls, runs, words }: {
   return (
     <>
       <p className="text-sm/5">
-        {formatCount(failed)} of {formatCount(calls.okCalls + failed)} <code className="font-mono text-xs">{issue.toolName}</code> calls {verb} across {plural(runs, "run")} {words}.
-        {typical != null && ` A typical call takes ${formatDuration(typical)}.`}
+        {formatCount(failed)} of {formatCount(calls.okCalls + failed)} <code className="font-mono text-xs">{issue.toolName}</code> calls {verb} across {plural(runs, "run")} {words}
+        {perRun >= 2 ? `, about ${formatCount(perRun)} a run.` : "."}
+        {timedOut && typical != null && ` A typical call takes ${formatDuration(typical)}.`}
       </p>
       {/* How long calls take only explains a timeout. */}
       {timedOut && bars.length > 0 && (
@@ -154,7 +156,7 @@ function CallBars({ issue, calls, runs, words }: {
           {limit && (
             <div aria-hidden="true" className="pointer-events-none absolute inset-y-0"
               style={{ left: `calc(184px + (100% - 240px) * ${limit / scale})` }}>
-              <span className="text-muted-foreground absolute top-0 -translate-x-1/2 text-xs/4 whitespace-nowrap">Gives up at {formatDuration(limit)}</span>
+              <span className="text-muted-foreground absolute top-0 -translate-x-1/2 text-xs/4 whitespace-nowrap">All stopped at {formatDuration(limit)}</span>
               <span className="border-foreground absolute top-5 bottom-0 border-l border-dashed" />
             </div>
           )}
@@ -199,14 +201,10 @@ function WhatFailed({ issue, detail, loading, runs, words }: {
   );
 }
 
-function WhatHelps({ limit }: { limit?: number | null }) {
+function WhatHelps() {
   return (
     <Section title="What helps">
-      <p className="text-sm/5">
-        {limit != null
-          ? `Runs wait when more sessions are busy than your limit of ${formatCount(limit)} at the same time.`
-          : "Runs wait when more sessions are busy than your limit at the same time."}
-      </p>
+      <p className="text-sm/5">Raising your limit lets these runs start right away.</p>
       <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-2 text-[13px]/5">
         <Button variant="outline" size="sm" render={<Link to="settings/billing" />}>Raise your limit</Button>
         <a href={`mailto:${SUPPORT}`} className={cn(inlineLinkStyle, "focus-visible:ring-ring focus-visible:ring-offset-background outline-none focus-visible:ring-2 focus-visible:ring-offset-2")}>
@@ -221,48 +219,45 @@ const statusWords: Record<string, string> = {
   failed: "Failed", completed: "Finished", cancelled: "Stopped", input_required: "Waiting",
 };
 
-/** "Failed · Today, 2:58 PM": only a failed run gets the red square. */
+/** "■ Failed · Today, 2:58 PM": only a failed run gets the red square. */
 function RunEnded({ status, at }: { status: string; at: number }) {
   const word = statusWords[status] ?? status.charAt(0).toUpperCase() + status.slice(1).replaceAll("_", " ");
   const words = <span className="text-muted-foreground"><span className="text-foreground">{word}</span> · {formatDayLabel(at)}, {formatClock(at)}</span>;
   return status === "failed" ? <StatusDot tone="error">{words}</StatusDot> : <span className="text-[13px]/5">{words}</span>;
 }
 
-function Example({ issue, example }: { issue: IssueView; example: IssueExample }) {
+/** One example run as a row like the one-offs: which one, who and where, how it ended and when. */
+function ExampleRow({ label, issue, example }: { label: string; issue: IssueView; example: IssueExample }) {
   // The issue's own detail sits at the top of the drawer: repeat only a summary that says something else.
   const summary = example.summary && example.summary !== issue.detail.map(part => part.text).join("")
     ? markTool(example.summary, issue.toolName) : undefined;
-  const who = [example.person, example.agent].filter(Boolean).join(" · ");
+  const who = [example.person, example.agent].filter(Boolean).join(" · ") || "A run";
   return (
-    <div className="bg-card divide-y border">
-      {who && <p className="text-muted-foreground truncate px-3.5 py-2.5 text-[13px]/[18px]">{who}</p>}
-      {summary && <p className="px-3.5 py-3.5 text-sm/5 break-words"><Parts parts={summary} /></p>}
-      <div className="flex min-h-11 items-center justify-between gap-3 px-3.5 text-[13px]/5">
-        <RunEnded status={example.status} at={example.at} />
-        <span className="inline-flex shrink-0 items-center gap-1">
-          <InlineLink onClick={() => openDrawer("run", example.runId)}>Open run</InlineLink>
-          <ArrowRight aria-hidden="true" className="size-3.5" />
+    <li className="border-b">
+      <button type="button" onClick={() => openDrawer("run", example.runId)}
+        className="group hover:bg-secondary focus-visible:ring-ring -mx-3 grid w-[calc(100%+24px)] cursor-pointer grid-cols-[48px_minmax(0,1fr)_auto_14px] items-start gap-x-4 px-3 py-3 text-left text-[13px]/5 outline-none focus-visible:ring-2 focus-visible:ring-inset">
+        <span className="text-muted-foreground">{label}</span>
+        <span className="min-w-0">
+          <span className={cn(inlineLinkStyle, "group-hover:decoration-foreground block truncate")}>{who}</span>
+          {summary && <span className="text-muted-foreground mt-0.5 line-clamp-2 [&_code]:text-foreground"><Parts parts={summary} /></span>}
         </span>
-      </div>
-    </div>
+        <span className="whitespace-nowrap"><RunEnded status={example.status} at={example.at} /></span>
+        <ChevronRight aria-hidden="true" className="text-muted-foreground group-hover:text-foreground mt-[3px] size-3.5" />
+      </button>
+    </li>
   );
 }
 
 function Examples({ issue, detail, loading }: { issue: IssueView; detail?: IssueDetail; loading: boolean }) {
-  const [which, setWhich] = useState<"Latest" | "First">("Latest");
-  if (loading) return <Section title="Examples"><Skeleton className="h-[132px] w-full" /></Section>;
+  if (loading) return <Section title="Examples"><Lines count={2} /></Section>;
   const { latest, first } = detail ?? {};
   if (!latest) return null;
-  const both = !!first && first.runId !== latest.runId;
   return (
     <Section title="Examples">
-      {both && (
-        <ToggleGroup size="sm" value={[which]} onValueChange={value => setWhich(value[0] as typeof which)} aria-label="Example" className="mb-3">
-          <ToggleGroupItem value="Latest">Latest</ToggleGroupItem>
-          <ToggleGroupItem value="First">First</ToggleGroupItem>
-        </ToggleGroup>
-      )}
-      <Example issue={issue} example={both && which === "First" ? first! : latest} />
+      <ul className="border-t">
+        <ExampleRow label="Latest" issue={issue} example={latest} />
+        {first && first.runId !== latest.runId && <ExampleRow label="First" issue={issue} example={first} />}
+      </ul>
     </Section>
   );
 }
@@ -316,14 +311,10 @@ function QueueLimit() {
     : <>More sessions were busy than your limit, so new runs waited for a free slot.</>;
 }
 
-function QueueHelps() {
-  return <WhatHelps limit={useLimits().data?.concurrentSessions.limit} />;
-}
-
-/** How the range's affected runs ended: ": 141 failed, 2 finished", ": all finished". */
+/** How the range's affected runs ended: ": 141 failed, 2 finished anyway", ": all finished anyway". */
 function ended({ silent, runs, failedRuns, finishedRuns }: IssueView) {
-  if (silent) return finishedRuns === runs ? ": all finished" : `: ${formatCount(finishedRuns)} finished`;
-  return failedRuns && finishedRuns ? `: ${formatCount(failedRuns)} failed, ${formatCount(finishedRuns)} finished` : "";
+  if (silent) return finishedRuns === runs ? ": all finished anyway" : `: ${formatCount(finishedRuns)} finished anyway`;
+  return failedRuns && finishedRuns ? `: ${formatCount(failedRuns)} failed, ${formatCount(finishedRuns)} finished anyway` : "";
 }
 
 function Found({ state, list, issue }: { state: HomeState; list: IssueList; issue: IssueView }) {
@@ -374,7 +365,7 @@ function Found({ state, list, issue }: { state: HomeState; list: IssueList; issu
     >
       <AffectedRuns issue={issue} list={list} state={state} />
       {!queue && <WhatFailed issue={issue} detail={data} loading={loading} runs={scope.runs} words={scope.words} />}
-      {queue && <QueueHelps />}
+      {queue && <WhatHelps />}
       {!queue && <Examples issue={issue} detail={data} loading={loading} />}
       <WhereItShowsUp detail={data} loading={loading} />
     </ObsDrawer>

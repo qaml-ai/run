@@ -129,7 +129,7 @@ function IssueList({ state, hold }: { state: HomeState; hold?: boolean }) {
           ? "Silent failures: runs that finished while something went wrong. They count as successes, so they never show up as failed runs."
           : `Sorted by ${filters.sort.toLowerCase()}: ${SORTS[filters.sort]}`}
       </p>
-      <IssueTable issues={rows} periodLabel={periodLabel(state.range)} runsLabel={runsLabel(state.day)}
+      <IssueTable issues={rows} periodLabel={periodLabel(state.range)} runsLabel={runsLabel(state.day)} silentOnly={filters.silent}
         footer={rows?.length && !filters.silent ? oneOffs : undefined}
         empty={
           <div className="flex min-h-8 flex-wrap items-center justify-between gap-x-4 gap-y-1 text-sm/5">

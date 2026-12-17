@@ -7,7 +7,6 @@ import type { Range } from "@/lib/home-state";
 import { STATUS_TIPS, type IssueStatus, type IssueView, type TitlePart } from "@/lib/issue-model";
 import { formatAgo, formatCount, formatDayLabel } from "@/lib/time-words";
 import { cn } from "@/lib/utils";
-import { Sparkline } from "./chart";
 import { inlineLinkStyle } from "./inline-link";
 import { StatusDot } from "./status-dot";
 
@@ -56,14 +55,17 @@ export function Parts({ parts }: { parts: TitlePart[] }) {
 /** Only the statuses that ask for attention get a square. */
 const statusTones: Partial<Record<IssueStatus, ComponentProps<typeof StatusDot>["tone"]>> = { Escalating: "error", New: "ink" };
 
-/** In a column (`align`), the other statuses keep the square's room so the words line up; at a line's start they don't. */
+/**
+ * In a column (`align`), the other statuses keep the square's room so the words line up; at a line's start they don't.
+ * Without a square, Ongoing and Quiet step back to the secondary tone, so the ink words are the ones to act on.
+ */
 export function IssueStatusDot({ status, align = true }: { status: IssueStatus; align?: boolean }) {
   const tone = statusTones[status];
   return (
     <Tooltip>
       <TooltipTrigger delay={200} render={<span />}>
         {tone ? <StatusDot tone={tone}>{status}</StatusDot> : (
-          <span className={cn("inline-flex items-center gap-2 text-[13px]/5", status === "Quiet" && "text-muted-foreground")}>
+          <span className="text-muted-foreground inline-flex items-center gap-2 text-[13px]/5">
             {align && <span aria-hidden="true" className="size-2 shrink-0" />}
             {status}
           </span>
@@ -82,12 +84,31 @@ function Head({ numeric, className, ...props }: ComponentProps<"th"> & { numeric
   );
 }
 
+/**
+ * The row's trend, as mock F draws it: 72px wide so 30 days still read, days with runs in the mid grey and days
+ * without as a hairline. The shared Sparkline has no tone for that grey.
+ */
+function Trend({ values, summary }: { values: number[]; summary: string }) {
+  const peak = Math.max(0, ...values);
+  return (
+    <>
+      <span aria-hidden="true" className={cn("flex h-5 w-[72px] items-end", values.length > 14 ? "gap-px" : "gap-0.5")}>
+        {values.map((value, i) => (
+          <span key={i} className={cn("min-h-px flex-1", value > 0 ? "bg-chart-2" : "bg-border")}
+            style={{ height: peak ? (Math.max(0, value) / peak) * 20 : 0 }} />
+        ))}
+      </span>
+      <span className="sr-only">{summary}</span>
+    </>
+  );
+}
+
 // Below md the spark and status columns go; below sm, Last seen too, so the issue keeps its room.
 const cols = {
   status: "w-32 max-md:hidden", spark: "w-26 max-md:hidden", runs: "w-22", seen: "w-[150px] max-sm:hidden",
 };
 
-function IssueRow({ issue, period }: { issue: IssueView; period: string }) {
+function IssueRow({ issue, period, silentOnly }: { issue: IssueView; period: string; silentOnly?: boolean }) {
   const open = () => openDrawer("issue", issue.key);
   const first = formatDayLabel(issue.firstSeen);
   return (
@@ -97,18 +118,14 @@ function IssueRow({ issue, period }: { issue: IssueView; period: string }) {
           className={cn(inlineLinkStyle, "focus-visible:ring-ring focus-visible:ring-offset-background cursor-pointer text-left text-sm/5 font-medium outline-none focus-visible:ring-2 focus-visible:ring-offset-2")}>
           <Parts parts={issue.title} />
         </button>
-        <p className="text-muted-foreground mt-0.5 truncate text-[13px]/[18px] [&_code]:text-foreground">
-          {issue.silent && <><span className="text-foreground font-medium">Silent failure</span> · </>}
-          <span className="text-foreground">{issue.kind}</span> · <Parts parts={issue.detail} />
+        <p className="text-muted-foreground mt-0.5 line-clamp-2 text-[13px]/[18px] [&_code]:text-foreground">
+          {issue.silent && !silentOnly && <><span className="text-foreground font-medium">Silent failure</span> · </>}
+          {issue.kind} · <Parts parts={issue.detail} />
         </p>
       </TableCell>
       <TableCell className={cols.status}><IssueStatusDot status={issue.status} /></TableCell>
       <TableCell className={cols.spark}>
-        {/* The shared sparkline is 56px wide: widen it so 30 days of bars still read. */}
-        <span className={cn("flex [&>[aria-hidden]]:w-[72px]", issue.daily.length > 14 && "[&>[aria-hidden]]:gap-px")}>
-          <Sparkline values={issue.daily} tone="muted"
-            summary={`${period}: ${issue.daily.map(formatCount).join(", ")} runs a day`} />
-        </span>
+        <Trend values={issue.daily} summary={`${period}: ${issue.daily.map(formatCount).join(", ")} runs a day`} />
       </TableCell>
       <TableCell numeric className={cn(cols.runs, "text-sm/5")}>{formatCount(issue.runsShown)}</TableCell>
       <TableCell numeric className={cols.seen}>
@@ -143,9 +160,11 @@ export type IssueTableProps = {
   limit?: number;
   /** One row in place of the issues when there are none to show. */
   empty?: ReactNode;
+  /** Every row is a silent failure (the Silent failures switch), so the detail lines leave out the tag. */
+  silentOnly?: boolean;
 };
 
-export function IssueTable({ issues, periodLabel, runsLabel, footer, limit, empty }: IssueTableProps) {
+export function IssueTable({ issues, periodLabel, runsLabel, footer, limit, empty, silentOnly }: IssueTableProps) {
   const rows = issues && (limit ? issues.slice(0, limit) : issues);
   return (
     <TableFrame>
@@ -161,7 +180,7 @@ export function IssueTable({ issues, periodLabel, runsLabel, footer, limit, empt
         </thead>
         <TableBody>
           {!rows && Array.from({ length: limit ?? 4 }, (_, i) => <SkeletonRow key={i} />)}
-          {rows?.map(issue => <IssueRow key={issue.key} issue={issue} period={periodLabel} />)}
+          {rows?.map(issue => <IssueRow key={issue.key} issue={issue} period={periodLabel} silentOnly={silentOnly} />)}
           {rows && !rows.length && empty && (
             <tr><td colSpan={5} className="px-3 py-3">{empty}</td></tr>
           )}

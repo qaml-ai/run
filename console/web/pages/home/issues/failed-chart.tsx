@@ -10,6 +10,7 @@ import { useConfigChanges } from "@/lib/config-changes";
 import { openDrawer } from "@/lib/drawers";
 import type { HomeState } from "@/lib/home-state";
 import { formatCount, formatDayLabel, formatDayRange, formatPercent, formatSpend } from "@/lib/time-words";
+import { cn } from "@/lib/utils";
 import { usualWords, type FailedRuns, type Figures } from "./failed-runs";
 
 type Row = { day: string; failed: number; earlier: boolean };
@@ -44,12 +45,40 @@ function keyItems({ range, window }: HomeState, days: string[]) {
   ];
 }
 
-/** Every day's label while they fit; when they're crowded, every other day, counting back from the last. */
-function DayTick({ x, y, index, payload, count }: XAxisTickContentProps & { count: number }) {
+/**
+ * Which days get a label: every day while they fit; when they're crowded, every other day counting back from the last;
+ * over 30 days, every fifth. The last day (Today) and a picked day always keep theirs, and labels too close to the
+ * picked one give way.
+ */
+export function dayLabels(count: number, { crowded = false, picked = -1 }: { crowded?: boolean; picked?: number } = {}) {
+  const last = count - 1;
+  const month = count > 14;
+  // How many days apart two labels sit at the least.
+  const room = month ? 3 : crowded ? 2 : 1;
+  const regular = (i: number) => (month ? i % 5 === 0 : !crowded || (last - i) % 2 === 0);
+  return (i: number) => i === last || i === picked || (regular(i) && (picked < 0 || Math.abs(i - picked) >= room));
+}
+
+/** About how wide a 12px day label is, for keeping two of them apart. */
+const labelWidth = (label: string) => label.length * 6.5;
+
+function DayTick({ x, y, index, payload, days, picked }: XAxisTickContentProps & { days: string[]; picked: number }) {
   const plot = usePlotArea();
-  if (!plot || (plot.width / count < 50 && (count - 1 - index) % 2)) return null;
+  if (!plot) return null;
+  const count = days.length, last = count - 1, perDay = plot.width / count;
+  // A pick a day or two before Today shares the room with it: nudge the two labels apart when they'd touch.
+  let nudge = 0;
+  if (picked >= 0 && last - picked > 0 && last - picked <= 2) {
+    const gap = (last - picked) * perDay - (labelWidth(formatDayLabel(days[picked])) + labelWidth(formatDayLabel(days[last]))) / 2;
+    nudge = Math.max(0, (8 - gap) / 2);
+  }
+  // Over 30 days, a pick that would need more than a small nudge leaves the room to Today.
+  const pick = count > 14 && nudge > 6 ? -1 : picked;
+  if (!dayLabels(count, { crowded: perDay < 50, picked: pick })(index)) return null;
+  const dx = pick < 0 ? 0 : index === pick ? -nudge : index === last ? nudge : 0;
   return (
-    <Text x={x} y={y} verticalAnchor="start" textAnchor="middle" fill="var(--muted-foreground)" fontSize={12} fontFamily="inherit">
+    <Text x={Number(x) + dx} y={y} verticalAnchor="start" textAnchor="middle" fontSize={12} fontFamily="inherit"
+      fill={index === pick ? "var(--foreground)" : "var(--muted-foreground)"}>
       {formatDayLabel(String(payload.value))}
     </Text>
   );
@@ -83,7 +112,7 @@ function Plot({ state, failed, highlight }: { state: HomeState; failed: FailedRu
   const ticks = peak ? countTicks(Math.max(peak, usual?.high ?? 0)) : [0, 1];
   const lit = state.day ? [state.day] : highlight;
   const ends = rows.length > 14;
-  const labelled = ends ? new Set(rows.filter((_, i) => i % 5 === 0 || i === rows.length - 1).map(row => row.day)) : undefined;
+  const picked = state.day ? days.indexOf(state.day) : -1;
   return (
     <div className="relative">
       <ObsChart config={{ failed: { label: "Failed runs", color: TONES.ink } }} height={180} ariaLabel="Failed runs a day">
@@ -97,7 +126,7 @@ function Plot({ state, failed, highlight }: { state: HomeState; failed: FailedRu
           }}>
           {peak > 0 && <CartesianGrid strokeOpacity={0.7} />}
           <XAxis dataKey="day" tickFormatter={day => formatDayLabel(day)} interval={0}
-            {...(labelled ? { ticks: [...labelled] } : { tick: (props: XAxisTickContentProps) => <DayTick {...props} count={rows.length} /> })} />
+            tick={(props: XAxisTickContentProps) => <DayTick {...props} days={days} picked={picked} />} />
           <YAxis domain={[0, ticks[ticks.length - 1]]} ticks={ticks} tickFormatter={n => (n && peak ? formatCount(n) : "")} />
           <UsualBand range={lit ? usual : undefined} />
           {peak > 0 && (
@@ -175,8 +204,13 @@ function KeyFigures({ state, figures }: { state: HomeState; figures: FailedRuns[
 
 /** The Issues tab's top card: failed runs a day beside the key figures for the selected period. */
 export function FailedRunsCard({ state, failed, highlight }: { state: HomeState; failed: FailedRuns; highlight?: string[] }) {
-  const { days } = failed;
+  const { days, usual } = failed;
   const changes = useConfigChanges({ since: dayStart(days[0]), until: failed.until, agent: state.agent }).data ?? [];
+  const bars = !failed.error && !failed.loading && !failed.unsplit;
+  // The usual band shows with a picked day or a hovered Worth a look row.
+  const band = bars && !!(state.day || highlight);
+  // Today is the whole range, so there's no day to pick in it; nor is there without a single bar.
+  const canPick = bars && state.window.days.length > 1 && (!!state.day || days.some(day => (failed.counts?.get(day) ?? 0) > 0));
   let plot: ReactNode;
   if (failed.error) {
     plot = (
@@ -203,6 +237,16 @@ export function FailedRunsCard({ state, failed, highlight }: { state: HomeState;
           {/* Without bars, the key has nothing to explain. */}
           {!failed.error && !failed.unsplit && (
             <div className="flex flex-wrap items-center gap-3">
+              {/* A usual of none has no band to name. The item keeps its room, so the others stay put as the band comes and goes. */}
+              {usual && usual.high > 0 && (
+                <span aria-hidden={!band} className={cn(
+                  "text-muted-foreground inline-flex items-center gap-1.5 text-xs/4 motion-safe:transition-[opacity,visibility] motion-safe:duration-[120ms]",
+                  !band && "invisible opacity-0",
+                )}>
+                  <span aria-hidden="true" className="bg-foreground/[0.065] h-2 w-3" />
+                  Usual {formatCount(usual.low)}–{formatCount(usual.high)}
+                </span>
+              )}
               <ChartKey items={keyItems(state, days)} />
               {changes.length > 0 && (
                 <span className="text-muted-foreground inline-flex items-center gap-1.5 text-xs/4">
@@ -216,6 +260,13 @@ export function FailedRunsCard({ state, failed, highlight }: { state: HomeState;
         <ConfigMarkers changes={changes} days={days} onCompare={change => openDrawer("runs", new URLSearchParams({
           agent: change.agent, since: String(dayStart(change.day, -7)), until: String(Math.min(Date.now(), dayStart(change.day, 8))),
         }).toString())} />
+        {canPick && (
+          <p className="text-muted-foreground mt-2 text-xs/4">
+            {state.day
+              ? `Click ${formatDayLabel(state.day)} again to see all ${formatCount(state.window.days.length)} days.`
+              : "Click a day to see its issues."}
+          </p>
+        )}
       </div>
       <KeyFigures state={state} figures={failed.figures} />
     </section>
