@@ -164,3 +164,5 @@ export type CallRow = {
   cost_status: "billed" | "estimated" | "pending" | "unpriced" | "free"; billing_mode: string;
   actor: string; user_id: string; config_hash: string; definition_slug: string;
 };
+
+export type Model = { id: string; provider: string; aliases?: string[]; available?: boolean };

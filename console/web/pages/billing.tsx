@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { CircleCheck, Info, Plus, TriangleAlert, Users } from "lucide-react";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -23,6 +23,9 @@ import { formatDateTime, formatUsd } from "@/lib/format";
 import { Link, useSearch } from "@/lib/router";
 import { planLabel } from "@/lib/status";
 import { isAdmin, joinWords, memberName, TEAM_PATH, teamsOn, type Team } from "@/lib/team";
+import { inlineLinkStyle } from "@/components/obs/inline-link";
+import { usePreview } from "@/lib/preview";
+import { useLimits } from "@/lib/client/limits";
 import { cn } from "@/lib/utils";
 
 // A checkout (or credit support adds) is "Credit added": "top-up" is kept for the automatic kind.
@@ -133,15 +136,15 @@ function AdminsManageBilling({ team }: { team?: Team }) {
 }
 
 /** What a ledger entry says, once: its own note when it has one, else what kind of change it is. */
-const describe = (entry: LedgerEntry) =>
-  entry.kind === "usage" ? KIND_LABELS.usage : entry.note?.trim() || KIND_LABELS[entry.kind] || entry.kind;
+const describe = (entry: LedgerEntry, preview = false) =>
+  entry.kind === "usage" ? (preview ? "Usage" : KIND_LABELS.usage) : entry.note?.trim() || KIND_LABELS[entry.kind] || entry.kind;
 
 interface ActivityRow { id: string; at: number; kind: string; description: string; charges: number; amountUsd: number }
 
 const sameDay = (a: number, b: number) => new Date(a).toDateString() === new Date(b).toDateString();
 
 /** Newest first. Usage is charged per model call, so a day's run of usage charges reads as one row. */
-function activityRows(entries: LedgerEntry[]): ActivityRow[] {
+function activityRows(entries: LedgerEntry[], preview = false): ActivityRow[] {
   const rows: ActivityRow[] = [];
   for (const entry of [...entries].sort((a, b) => b.createdAt - a.createdAt)) {
     const last = rows.at(-1);
@@ -150,7 +153,7 @@ function activityRows(entries: LedgerEntry[]): ActivityRow[] {
       last.amountUsd += entry.amountUsd;
       continue;
     }
-    rows.push({ id: entry.id, at: entry.createdAt, kind: entry.kind, description: describe(entry), charges: 1, amountUsd: entry.amountUsd });
+    rows.push({ id: entry.id, at: entry.createdAt, kind: entry.kind, description: describe(entry, preview), charges: 1, amountUsd: entry.amountUsd });
   }
   return rows;
 }
@@ -164,23 +167,32 @@ function Amount({ value }: { value: number }) {
 }
 
 function Activity({ entries }: { entries: LedgerEntry[] }) {
-  const rows = activityRows(entries);
+  const preview = usePreview();
+  const rows = activityRows(entries, preview);
   return (
     <SettingsSection
       title="Activity"
       description={<>Credit added and spent, newest first. For spend by day and model, see <Link to="usage" className={LINK}>Usage</Link>.</>}
     >
       {rows.length === 0 ? (
-        <SettingsEmpty>Nothing yet. Credit you add, and what your agents spend, shows up here.</SettingsEmpty>
+        <SettingsEmpty>{preview ? "Nothing yet. Credit you add, and what your sessions spend, shows up here." : "Nothing yet. Credit you add, and what your agents spend, shows up here."}</SettingsEmpty>
       ) : (
         <TableFrame>
           <Table>
             <TableHeader className="hidden sm:table-header-group">
-              <TableRow className="hover:bg-transparent">
-                <TableHead>Description</TableHead>
-                <TableHead numeric className="w-44">Date</TableHead>
-                <TableHead numeric className="w-32">Amount</TableHead>
-              </TableRow>
+              {preview ? (
+                <TableRow className="hover:bg-transparent">
+                  <Head>Description</Head>
+                  <Head numeric className="w-44">Date</Head>
+                  <Head numeric className="w-32">Amount</Head>
+                </TableRow>
+              ) : (
+                <TableRow className="hover:bg-transparent">
+                  <TableHead>Description</TableHead>
+                  <TableHead numeric className="w-44">Date</TableHead>
+                  <TableHead numeric className="w-32">Amount</TableHead>
+                </TableRow>
+              )}
             </TableHeader>
             <TableBody>
               {rows.map(row => (
@@ -235,10 +247,11 @@ function spentThisMonth(usage: UsageResponse | undefined, now = Date.now()) {
  * early in the first days, the quiet days when nothing was spent, and nothing at all before the first spend.
  */
 function Runway({ billing, amount }: { billing: Billing; amount: number }) {
+  const preview = usePreview();
   const rate = spendRate(creditUsage(billing));
   if (rate.kind === "none") return null;
   const tip = rate.kind === "rate"
-    ? <>Your agents spent <span className="font-mono">{formatUsd(rate.perDayUsd)}</span> a day on average over the last {rate.days} full days. Busier days use it faster.</>
+    ? <>{preview ? "You spent" : "Your agents spent"} <span className="font-mono">{formatUsd(rate.perDayUsd)}</span> a day on average over the last {rate.days} full days. Busier days use it faster.</>
     : rate.kind === "early"
       ? "After three full days of use, this says how long your credit lasts at your recent spend."
       : "Nothing was spent, so there's no recent spend to go by.";
@@ -256,16 +269,19 @@ function Runway({ billing, amount }: { billing: Billing; amount: number }) {
 
 /** What starter credit is, beside its figure. */
 function StarterTip({ model }: { model: string }) {
+  const units = usePreview() ? "sessions" : "agents";
   return (
     <InfoTip label="About starter credit">
-      New accounts get starter credit to try camelRun. It pays for model calls and running time of agents on{" "}
+      New accounts get starter credit to try camelRun. It pays for model calls and running time of {units} on{" "}
       <span className="font-mono">{model}</span>. Other models on our keys need credit you add; with your own provider key, starter
-      credit pays for running time of agents on any model.
+      credit pays for running time of {units} on any model.
     </InfoTip>
   );
 }
 
 export function BillingPage({ billing, me }: { billing: ReturnType<typeof useApi<Billing>>; me: Me }) {
+  const preview = usePreview();
+  const units = preview ? "sessions" : "agents";
   const data = billing.data;
   // The billing summary carries this month's spend. Older servers don't: then count it from usage, where 31 UTC days
   // always reach back to the 1st of this month.
@@ -312,20 +328,23 @@ export function BillingPage({ billing, me }: { billing: ReturnType<typeof useApi
   // The sidebar's rule: under a floor, or less than a week at the recent spend.
   const low = !!data && creditState(data) === "low";
   const limit = data?.busyAgents.limit;
+  // "Raise your limit" links land here with ?from=limit: the limit is what they came for.
+  const fromLimit = preview && new URLSearchParams(search).get("from") === "limit";
 
   return (
     <>
       <PageHeader
         title="Billing"
         info={<>
-          <p>You buy credit ahead, and your agents' usage draws it down. There's no subscription.</p>
+          <p>{preview ? "You buy credit ahead, and every run draws it down." : "You buy credit ahead, and your agents' usage draws it down."} There's no subscription.</p>
         </>}
         docs="pricing"
-        description="Prepaid credit for your agents' model calls and running time."
+        description={preview ? "Your credit, and how much your account can run at the same time." : "Prepaid credit for your agents' model calls and running time."}
       />
       <ErrorAlert error={billing.error} />
       {!admin && <AdminsManageBilling team={team.data} />}
       {addingCredit && <AddCreditDialog onClose={() => setAddingCredit(false)} />}
+      {fromLimit && <LimitContext account={me.tenantId} />}
       {(returned === "success" || returned === "cancelled") && (
         <CheckoutReturn result={returned} onRefresh={() => void billing.reload()} onDismiss={dismissReturn} />
       )}
@@ -337,7 +356,7 @@ export function BillingPage({ billing, me }: { billing: ReturnType<typeof useApi
             title="Credit"
             description={<>
               Model calls on included models bill at the prices in <Link to="models" className={LINK}>Models</Link>;
-              running time is {AGENT_HOUR} an hour while an agent works, and nothing while it's idle.
+              running time is {AGENT_HOUR} an hour while {preview ? "a session" : "an agent"} works, and nothing while it's idle.
             </>}
           >
             <Card>
@@ -354,7 +373,7 @@ export function BillingPage({ billing, me }: { billing: ReturnType<typeof useApi
                   </p>
                   {onStarter && (
                     <p className="mt-1 flex items-center gap-1 text-[13px]/5">
-                      <span>For agents on <span className="font-mono">{starterModel}</span></span>
+                      <span>For {units} on <span className="font-mono">{starterModel}</span></span>
                       <StarterTip model={starterModel} />
                     </p>
                   )}
@@ -369,7 +388,7 @@ export function BillingPage({ billing, me }: { billing: ReturnType<typeof useApi
                   {!onStarter && starter > 0 && (
                     <p className="mt-1 flex items-center gap-1 text-[13px]/5">
                       <span>
-                        <span className="font-mono tabular-nums">+{formatUsd(starter)}</span> starter credit for agents on{" "}
+                        <span className="font-mono tabular-nums">+{formatUsd(starter)}</span> starter credit for {units} on{" "}
                         <span className="font-mono">{starterModel}</span>
                       </span>
                       <StarterTip model={starterModel} />
@@ -377,9 +396,9 @@ export function BillingPage({ billing, me }: { billing: ReturnType<typeof useApi
                   )}
                   {infra > 0 && (
                     <p className="mt-1 flex items-center gap-1 text-[13px]/5">
-                      <span><span className="font-mono tabular-nums">+{formatUsd(infra)}</span> for agents using your own model key</span>
+                      <span><span className="font-mono tabular-nums">+{formatUsd(infra)}</span> for {units} using your own model key</span>
                       <InfoTip label="About free credit">
-                        It pays for the running time of agents that call models with your own provider key. Included models still need credit.
+                        It pays for the running time of {units} that call models with your own provider key. Included models still need credit.
                       </InfoTip>
                     </p>
                   )}
@@ -390,8 +409,8 @@ export function BillingPage({ billing, me }: { billing: ReturnType<typeof useApi
                         : <TriangleAlert aria-hidden="true" className="text-destructive mt-0.5 size-4 shrink-0" />}
                       <span>
                         {infra > 0
-                          ? "Included models need credit. Agents on your own model key still run."
-                          : `Your credit is ${formatUsd(0)}. Agents on included models can't run until you add credit.`}
+                          ? `Included models need credit. ${preview ? "Sessions" : "Agents"} on your own model key still run.`
+                          : `Your credit is ${formatUsd(0)}. ${preview ? "Sessions" : "Agents"} on included models can't run until you add credit.`}
                       </span>
                     </p>
                   )}
@@ -424,7 +443,7 @@ export function BillingPage({ billing, me }: { billing: ReturnType<typeof useApi
                 </div>
                 {(admin || empty) && (
                   <div className="flex shrink-0 flex-col items-start gap-2 sm:items-end">
-                    {admin && <Button variant={reached ? "outline" : "default"} onClick={() => setAddingCredit(true)}><Plus data-icon="inline-start" />Add credit</Button>}
+                    {admin && <Button variant={reached || fromLimit ? "outline" : "default"} onClick={() => setAddingCredit(true)}><Plus data-icon="inline-start" />Add credit</Button>}
                     {empty && (
                       <Link to="models" className={cn(LINK, "text-[13px]/5")}>
                         {admin ? (infra > 0 ? "or add a model key" : "or use your own model key") : (infra > 0 ? "Add a model key" : "Use your own model key")}
@@ -435,9 +454,10 @@ export function BillingPage({ billing, me }: { billing: ReturnType<typeof useApi
               </CardContent>
             </Card>
           </SettingsSection>
+          {preview && <SessionLimit billing={data} highlight={fromLimit} account={me.tenantId} />}
           <MonthlyCapSection billing={data} spend={monthSpend} reload={billing.reload} canChange={admin} />
           {data.autoTopUp && <AutoTopUpSection state={data.autoTopUp} billing={data} reload={billing.reload} canChange={admin} />}
-          <SettingsSection
+          {!preview && <SettingsSection
             title="Plan and limits"
             description={<>{teamsOn(me) ? "What the team can run." : "What your account can run."} To raise a limit, email <a href={`mailto:${SUPPORT}`} className={LINK}>{SUPPORT}</a>.</>}
           >
@@ -455,10 +475,70 @@ export function BillingPage({ billing, me }: { billing: ReturnType<typeof useApi
                 <SettingsRow label="API requests">{data.rateLimitRpm.toLocaleString("en-US")} a minute</SettingsRow>
               )}
             </SettingsRows>
-          </SettingsSection>
+          </SettingsSection>}
           <Activity entries={data.recent ?? []} />
         </SettingsSections>
       )}
     </>
+  );
+}
+
+/** An email to support that already says which account, and its current limit. */
+const moreSessions = (account: string, limit?: number | null) => `mailto:${SUPPORT}?subject=${encodeURIComponent("More sessions at the same time")}&body=${
+  encodeURIComponent(`Account ID: ${account}\n${limit != null ? `Current limit: ${limit} sessions at the same time\n` : ""}How many do you need, and for what?\n`)}`;
+
+/**
+ * The preview's limits. The concurrency limit is set per account by camelRun, not by credit or a plan, so the way to
+ * raise it is to ask.
+ */
+function SessionLimit({ billing, highlight, account }: { billing: Billing; highlight: boolean; account: string }) {
+  const limit = billing.busyAgents.limit;
+  return (
+    <div>
+      <SettingsSection title="Limits">
+        <SettingsRows className={cn("transition-colors", highlight && "bg-accent")}>
+          <SettingsRow label="Sessions at the same time" action>
+            <span>
+              {limit == null ? "No limit" : <>
+                <span className="text-foreground font-medium tabular-nums">{limit.toLocaleString("en-US")}</span>
+                {" · "}Runs past that wait in a queue for a free slot.
+              </>}
+            </span>
+            {limit != null && <a href={moreSessions(account, limit)} className={cn(inlineLinkStyle, "shrink-0 outline-none focus-visible:ring-2 focus-visible:ring-ring")}>Need more? Contact us</a>}
+          </SettingsRow>
+          {billing.rateLimitRpm !== undefined && (
+            <SettingsRow label="API requests">{billing.rateLimitRpm.toLocaleString("en-US")} a minute</SettingsRow>
+          )}
+        </SettingsRows>
+      </SettingsSection>
+    </div>
+  );
+}
+
+/** Table heads in the preview read as data: sentence case, muted, the body's face. */
+function Head({ children, numeric, className }: { children: ReactNode; numeric?: boolean; className?: string }) {
+  return <th className={cn("text-muted-foreground h-10 px-3 align-middle text-xs/4 font-medium whitespace-nowrap", numeric ? "text-right" : "text-left", className)}>{children}</th>;
+}
+
+/**
+ * Arriving from "Raise your limit": how busy the account is now, and the one way to raise the limit. Credit doesn't
+ * change it, so this says so instead of suggesting a purchase.
+ */
+function LimitContext({ account }: { account: string }) {
+  const { data } = useLimits();
+  const now = data?.concurrentSessions;
+  const busy = now && now.limit != null
+    ? `${now.busy.toLocaleString("en-US")} of ${now.limit.toLocaleString("en-US")} sessions are busy now${now.queued
+      ? `, and ${now.queued.toLocaleString("en-US")} ${now.queued === 1 ? "run is" : "runs are"} waiting for a free slot` : ""}. `
+    : "";
+  return (
+    <Alert role="status" className="mb-6">
+      <Info />
+      <AlertTitle>Raising your limit</AlertTitle>
+      <AlertDescription>
+        {busy}camelRun sets how many sessions each account can run at the same time, and adding credit doesn't change it.
+        To raise yours, <a href={moreSessions(account, now?.limit)} className={inlineLinkStyle}>contact us</a>.
+      </AlertDescription>
+    </Alert>
   );
 }

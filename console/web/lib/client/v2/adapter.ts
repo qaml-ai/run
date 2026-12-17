@@ -5,7 +5,7 @@ import type { ConsoleApi } from "../adapter";
 import type {
   Admission, AdmissionEvent, AdmissionKind, AdmissionQuery, AdmissionSummary, AdmissionSummaryQuery,
   Agent, Bounds, Budget, Coverage, CustomerEvent, Events, EventsQuery, Experiment, ExperimentDetail, ExperimentResults,
-  Goal, GoalsQuery, History, HistoryQuery, Issue, Issues, IssuesQuery, Limits, Me, People, PeopleQuery, Person, PersonDetail, Poll,
+  Goal, GoalsQuery, History, HistoryQuery, Issue, Issues, IssuesQuery, Limits, Me, Model, ModelsQuery, People, PeopleQuery, Person, PersonDetail, Poll,
   RecordedRun, RecordedRuns, RecordedRunsQuery, Run, RunErrorsQuery, RunFilters, RunGroup, RunQuery, Runs, RunsQuery,
   RunsSummary, RunStepError, Session, SessionDetail, SessionQuery, SessionRun,
   Sessions, SqlResult, SqlTable, Step, Steps, StepsQuery, SummaryEntry, SummaryQuery,
@@ -587,10 +587,16 @@ async function getBudget(_query?: undefined, signal?: AbortSignal): Promise<Budg
   };
 }
 
+async function listModels(query: ModelsQuery = {}, signal?: AbortSignal): Promise<Model[]> {
+  // Without `limit` the endpoint answers one array of every match.
+  const models = await request<Wire.Model[]>(withQuery(API.models, { q: query.q?.trim() || undefined }), signal);
+  return models.map(({ id, provider, aliases }) => ({ id, provider, ...(aliases?.length && { aliases }) }));
+}
+
 export const v2Api: ConsoleApi = {
   listRuns, summarizeRuns, getRun, listHistory, findRuns, listRunErrors,
   listIssues, sql, literal, timeFilter, listSteps, isAnalyticsUnavailable,
   listAdmissionEvents, summarizeAdmission,
   listPeople, getPerson, listGoals, getGoal, listEvents, listAgents, getAgent, listSessions, getSession, useSessionIndex,
-  listExperiments, getExperiment, getExperimentResults, getMe, getLimits, getBudget,
+  listExperiments, getExperiment, getExperimentResults, getMe, getLimits, getBudget, listModels,
 };

@@ -2,7 +2,7 @@ import type { ApiError } from "./request";
 import type {
   Admission, AdmissionQuery, AdmissionSummary, AdmissionSummaryQuery, Agent, Bounds, Budget, Events, EventsQuery,
   Experiment, ExperimentDetail, ExperimentResults, Goal, GoalsQuery, History, HistoryQuery, Issues, IssuesQuery,
-  Limits, Me, People, PeopleQuery, PersonDetail, Poll, RecordedRuns, RecordedRunsQuery, RunErrorsQuery, RunQuery,
+  Limits, Me, Model, ModelsQuery, People, PeopleQuery, PersonDetail, Poll, RecordedRuns, RecordedRunsQuery, RunErrorsQuery, RunQuery,
   Runs, RunsQuery, RunsSummary, RunStepError, SessionDetail, SessionQuery, SessionRun, Sessions, SqlResult, Steps,
   StepsQuery, SummaryQuery,
 } from "./types";
@@ -51,4 +51,6 @@ export interface ConsoleApi {
   getMe(query?: undefined, signal?: AbortSignal): Promise<Me>;
   getLimits(query?: undefined, signal?: AbortSignal): Promise<Limits>;
   getBudget(query?: undefined, signal?: AbortSignal): Promise<Budget>;
+  /** Models the account can call now, matching `q` in the id or an alias when given. */
+  listModels(query?: ModelsQuery, signal?: AbortSignal): Promise<Model[]>;
 }
