@@ -5,7 +5,7 @@ import * as z from "zod";
 import { sharedAgentConfigFields } from "./hosted-mcp-agent-config.ts";
 import { collectSensitiveStrings, scrubSecretsFromText, SENSITIVE_MCP_META_KEY } from "./lib/sensitive-mcp.ts";
 import { v3Routes, type V3Operation } from "./v3-routes.ts";
-import { STATUS, UNASSIGNED, UNTITLED_AGENT } from "./v3/model.ts";
+import { STATUS, UNASSIGNED, UNTITLED_AGENT, V3_SEGMENT } from "./v3/model.ts";
 
 const descriptions: Partial<Record<V3Operation, string>> = {
   create_agent: "Create reusable defaults under an immutable slug. This does not start a run.",
@@ -27,7 +27,11 @@ function fields(): Partial<Record<V3Operation, z.ZodRawShape>> {
   const defaults = { name: text, ...sharedAgentConfigFields };
   const run = { prompt: z.string(), wait: flag, idempotencyKey: text, actor: text, spendLimitUsd: num, outputSchema: any, files: any };
   const timestamp = z.union([z.number(), z.string()]).optional();
-  const filters = { session: text, agentSlug: text, status: text, model: text, actor: text, since: timestamp, until: timestamp, limit: num };
+  const filters = {
+    session: text, agent: text.describe("Recorded slug, including earlier agents with the same slug."),
+    agentId: text.describe("Exact agent ID."), agentSlug: text.describe("Alias of agent."),
+    status: text, model: text, actor: text, userId: text, since: timestamp, until: timestamp, limit: num,
+  };
   const detail = { by: text, include: text, responseOffset: num };
   const artifacts = { kind: text, branch: text, base: text, mountPath: text, offset: num, limit: num };
   const context = { summary: text, keepLast: num };
@@ -42,7 +46,7 @@ function fields(): Partial<Record<V3Operation, z.ZodRawShape>> {
     },
     list_sessions: {
       ...page, agent: text.describe(`Agent ID, slug or ${UNASSIGNED}.`),
-      status: z.enum(STATUS).optional(), includeSystem: flag,
+      state: z.enum(STATUS).optional(), includeSystem: flag,
     },
     delete_session: { keepRepo: flag },
     update_session_model: { model: z.string(), expectedModel: z.string(), keyScope: text.nullable() },
@@ -81,20 +85,25 @@ export function createV3McpServer(
     instructions: "An agent is reusable configuration. Create a session to snapshot it. Send a prompt with send_message and check get_run. Each tool accepts its v3 REST path parameters and query or JSON body fields as top-level arguments.",
   });
   const schemas = fields();
-  const segment = z.string().min(1).regex(/^(?!\.{1,2}$)[^/\\%\x00-\x1f]+$/);
+  const segment = z.string().regex(V3_SEGMENT);
   for (const name of Object.keys(v3Routes) as V3Operation[]) {
     const [method, template] = v3Routes[name];
     const shape = { ...schemas[name] };
+    const query = method === "GET" || method === "DELETE";
+    if (query) {
+      for (const [field, schema] of Object.entries(shape)) {
+        if (schema instanceof z.ZodOptional) shape[field] = schema.nullable();
+      }
+    }
     for (const [, param] of template.matchAll(/:(\w+)/g)) {
       shape[param!] = param === "agent" ? segment.describe("Agent ID or slug")
         : param === "session" ? segment.describe("Session ID or key") : segment;
     }
-    const query = method === "GET" || method === "DELETE";
     const sensitive = !query;
     if (sensitive) sensitiveTools.add(name);
     server.registerTool(name, {
       description: `${descriptions[name] ?? name.replaceAll("_", " ")} (${method} ${template})`,
-      inputSchema: z.object(shape).catchall(query ? z.union([z.string(), z.number(), z.boolean()]) : z.unknown()),
+      inputSchema: z.object(shape).catchall(query ? z.union([z.string(), z.number(), z.boolean(), z.null()]) : z.unknown()),
       annotations: {
         readOnlyHint: method === "GET",
         destructiveHint: method !== "GET" && !/^(create_|send_message|start_run|run_stateless|fork_session)/.test(name),
@@ -115,7 +124,9 @@ export function createV3McpServer(
         headers.set("Idempotency-Key", body.idempotencyKey);
         delete body.idempotencyKey;
       }
-      if (query) for (const [key, value] of Object.entries(body)) url.searchParams.set(key, String(value));
+      if (query) for (const [key, value] of Object.entries(body)) {
+        if (value != null) url.searchParams.set(key, String(value));
+      }
       const response = await dispatch(new Request(url, { method, headers, body: query ? undefined : JSON.stringify(body) }));
       const data = await response.json<Record<string, unknown>>();
       // A session bearer belongs to the API client and must never enter model context.

@@ -4,8 +4,8 @@ import { v3ErrorCode } from "./model.ts";
 const names = new Map(Object.entries({
   agentId: "sessionId", agentKey: "sessionKey", agentToken: "sessionToken", agentDeleted: "sessionDeleted",
   parentAgentId: "parentSessionId", childAgentId: "childSessionId", childAgentKey: "childSessionKey",
-  sourceAgentId: "sourceSessionId", agentMs: "sessionMs", agentTimeUsd: "sessionTimeUsd", definitionSlug: "agentSlug",
-  agent: "session", definition: "agentSlug",
+  sourceAgentId: "sourceSessionId", agentMs: "activeMs", agentTimeUsd: "activeTimeUsd",
+  agent: "session", definition: "agent", definitionSlug: "agent", definitionId: "agentId", definitionName: "agentName",
 }));
 const records = new Set(["runs", "run", "lastRun", "children", "groups", "scope", "filters", "events", "usage", "totals", "forkedFrom"]);
 const sessionUrl = (url: string) => url.replace(/^\/v2\/agents\//, "/v3/sessions/");
@@ -26,12 +26,15 @@ function errorView(error: Record<string, unknown>) {
   return view;
 }
 
+type Owner = { id: string; agent: string | null; agentId: string | null; agentName: string | null };
+
 // Traverse only runtime envelopes. Structured model outputs, history messages, schemas, tool
 // arguments and answers are customer data, even when their keys happen to be "agentId" or "error".
-export function project(value: object): Record<string, unknown> {
-  return Object.fromEntries(Object.entries(value).map(([key, raw]) => {
+export function project(value: object, owner?: Owner): Record<string, unknown> {
+  const view: Record<string, unknown> = Object.fromEntries(Object.entries(value).map(([key, raw]) => {
     let item: unknown = raw;
     if (key === "error" && raw && typeof raw === "object") item = errorView(raw);
+    else if (key === "definitionSlug" && raw === "") item = null;
     else if (key === "errorCode" && typeof raw === "string") item = v3ErrorCode(raw);
     else if (key === "statusUrl" && typeof raw === "string") item = sessionUrl(raw);
     else if (key === "object" && raw === "agent_deletion") item = "session_deletion";
@@ -39,9 +42,26 @@ export function project(value: object): Record<string, unknown> {
     else if (key === "groups" && "groupBy" in value && value.groupBy === "errorCode" && Array.isArray(raw)) {
       item = raw.map(group => ({ ...project(group), key: v3ErrorCode(group.key) }));
     }
-    else if (records.has(key) && raw && typeof raw === "object") item = Array.isArray(raw) ? raw.map(project) : project(raw);
+    else if (key === "runs" && Array.isArray(raw)) {
+      // Both list shapes expose both IDs. A foreign key (on an input, event or calls page) stays a runId.
+      item = raw.map(run => {
+        const row = project(run, owner);
+        const id = row.runId ?? row.id;
+        return { ...row, id, runId: id };
+      });
+    }
+    else if (records.has(key) && raw && typeof raw === "object") {
+      item = Array.isArray(raw) ? raw.map(row => project(row)) : project(raw, owner);
+    }
     return [names.get(key) ?? key, item];
   }));
+  // Session-local RunRecords don't carry the tenant's binding. Never spread the private index row.
+  if (owner && view.sessionId === owner.id && view.id && view.status) {
+    view.agent = owner.agent;
+    view.agentId = owner.agentId;
+    view.agentName = owner.agentName;
+  }
+  return view;
 }
 
 function runCalls(run: RunRecord, offset: number) {
@@ -60,11 +80,17 @@ function runCalls(run: RunRecord, offset: number) {
   };
 }
 
-export async function projectResponse(response: Response, callOffset?: number, oauth = false) {
+export async function projectResponse(response: Response, callOffset?: number, oauth = false, owner?: Owner) {
+  if (!response.body || !response.headers.get("content-type")?.includes("application/json")) return response;
   const data = await response.json<Record<string, unknown>>();
-  const body = callOffset !== undefined && response.ok ? runCalls(data as unknown as RunRecord, callOffset) : project(data);
-  if (oauth && "sessionToken" in body) delete body.sessionToken;
   const headers = new Headers(response.headers);
+  const error = data.error as { code?: string; retryAfterSeconds?: number } | undefined;
+  if (error?.code === "session_creation_pending") {
+    error.retryAfterSeconds = 1;
+    headers.set("Retry-After", String(error.retryAfterSeconds));
+  }
+  const body = callOffset !== undefined && response.ok ? runCalls(data as unknown as RunRecord, callOffset) : project(data, owner);
+  if (oauth && "sessionToken" in body) delete body.sessionToken;
   headers.delete("content-length");
   const location = headers.get("location");
   if (location) headers.set("location", sessionUrl(location));

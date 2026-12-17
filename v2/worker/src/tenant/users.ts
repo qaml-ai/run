@@ -160,6 +160,7 @@ export function purgeUser(sql: SqlStorage, id: string): PurgeUserResult {
   const deletedGoalHits = changes(sql);
   sql.exec(`DELETE FROM runs_index WHERE ${byUserOrActor}`, userId, actors);
   const deletedRuns = changes(sql);
+  if (deletedRuns) sql.exec("DELETE FROM v3_deleted_sessions WHERE session_id NOT IN (SELECT agent_id FROM runs_index)");
   sql.exec(`DELETE FROM obs_events WHERE ${byUserOrActor}`, userId, actors);
   const deletedEvents = changes(sql);
   sql.exec(`DELETE FROM agent_actors_daily WHERE ${actorFilter}`, actors);

@@ -13,8 +13,17 @@ const usd = { type: "number", minimum: 0 };
 const ref = (name: string) => ({ $ref: "#/components/schemas/" + name });
 const object = (properties: Schema = {}, ...required: string[]) => ({ type: "object", properties, ...(required.length && { required }) });
 const list = (items: Schema) => ({ type: "array", items });
-const status = { ...text, enum: Object.values(STATUS) };
-const identity = { id: { ...text, pattern: "^" + AGENT_PREFIX }, slug: text, name: text };
+const state = { ...text, enum: Object.values(STATUS) };
+const agentId = { ...text, pattern: "^" + AGENT_PREFIX };
+const identity = { id: agentId, slug: text, name: text };
+const parent = {
+  agent: { type: ["string", "null"], description: "Recorded agent slug, if available." },
+  agentId: { ...agentId, type: ["string", "null"], description: "Exact agent ID, or null for an unbound session." },
+  agentName: { type: ["string", "null"] },
+};
+const runStatus = { ...text, enum: ["queued", "running", "input_required", "completed", "failed", "cancelled"] };
+const runId = { ...text, description: "Same value as id on run lists." };
+const activeMs = { ...int, minimum: 0, description: "Time spent running, in milliseconds." };
 const config = { instructions: text, model: text, tools: list(object()), builtins: list(text), mcpServers: list(object()), spendLimitUsd: usd };
 const sessionRef = { ...text, description: "Session ID or key" };
 const agentRef = { ...text, description: "Agent ID or slug" };
@@ -22,19 +31,24 @@ const defaults = object({ name: text, ...config });
 const schemas = {
   Agent: object({ ...identity, config: object(config), createdAt: int, updatedAt: int }, "id", "slug", "name", "config"),
   Session: object({
-    id: { ...text, pattern: "^agt_" }, key: text, status, kind: { ...text, enum: ["customer", "system"] },
-    agent: { anyOf: [object(identity, "id", "slug", "name"), { type: "null" }] },
+    id: { ...text, pattern: "^agt_" }, key: text, state, kind: { ...text, enum: ["customer", "system"] },
+    status: { ...text, enum: ["running", "idle"], description: "Runtime activity on session detail. Use state for the lifecycle." },
+    ...parent,
     agentRevision: { type: ["integer", "null"] },
     sessionToken: { ...text, readOnly: true, description: "Only on authorized creation. Keep private." },
-  }, "id", "key", "status", "agent"),
+  }, "id", "key", "state", "agent", "agentId", "agentName"),
   Deletion: object({
     sessionId: text, statusUrl: text, status: { ...text, enum: [STATUS.deleting, "deleted", "failed"] },
   }, "sessionId", "statusUrl", "status"),
   Run: object({
-    id: text, sessionId: { type: ["string", "null"] },
-    status: { ...text, enum: ["queued", "running", "input_required", "completed", "failed", "cancelled"] },
-    text, inputs: list(object()), toolCalls: list(object()), usage: object(),
+    id: text, runId, sessionId: { type: ["string", "null"] }, ...parent, status: runStatus,
+    text, inputs: list(object()), toolCalls: list(object()), usage: object({ activeMs }),
+    totals: object({ activeTimeUsd: usd }),
   }, "id", "status"),
+  IndexedRun: object({
+    id: text, runId, sessionId: text, sessionKey: text,
+    ...parent, status: runStatus, activeMs, userId: text,
+  }, "id", "runId", "sessionId", "agent", "agentId", "agentName", "status"),
   Calls: object({ runId: text, sessionId: text, calls: list(object({
     id: text, kind: { ...text, enum: ["model", "tool"] },
   }, "kind")), nextResponseOffset: int }, "calls"),
@@ -55,7 +69,11 @@ const detail = {
 const calls = { summary: "List model and tool calls", query: { responseOffset: int }, result: ref("Calls") };
 const artifacts = { summary: "Read a diff or patch", query: { kind: text, branch: text, base: text, mountPath: text, offset: int, limit: int } };
 const cancel = { summary: "Cancel an open run", result: ref("Run") };
-const filters = { session: sessionRef, agentSlug: text, status: text, actor: text, model: text, since: text, until: text, limit: int };
+const filters = {
+  session: sessionRef, agent: { ...text, description: "Recorded slug, including earlier agents with the same slug." },
+  agentId: { ...agentId, description: "Exact agent ID." }, agentSlug: { ...text, description: "Alias of agent." },
+  status: text, actor: text, userId: text, model: text, since: text, until: text, limit: int,
+};
 const context = object({ summary: text, keepLast: int });
 const operations: Record<V3Operation, Operation> = {
   create_agent: { summary: "Create an agent", body: object({ slug: text, name: text, ...config }, "slug"), result: ref("Agent") },
@@ -70,10 +88,10 @@ const operations: Record<V3Operation, Operation> = {
   },
   list_sessions: {
     summary: "Filter sessions", result: object({ sessions: list(ref("Session")), nextCursor: cursor }, "sessions"),
-    query: { agent: { ...text, description: `Agent ID, slug or ${UNASSIGNED}` }, status, includeSystem: flag, cursor: text,
+    query: { agent: { ...text, description: `Agent ID, slug or ${UNASSIGNED}` }, state, includeSystem: flag, cursor: text,
       limit: { ...int, minimum: 1, maximum: 200, default: 50 } },
   },
-  get_session: { summary: "Get current settings and status", result: ref("Session") },
+  get_session: { summary: "Get current settings and state", result: ref("Session") },
   delete_session: { summary: "Start deletion", query: { keepRepo: flag }, result: ref("Deletion") },
   get_session_deletion: { summary: "Check deletion progress", result: ref("Deletion") },
   update_session_model: { summary: "Change the model while idle", body: object({ model: text, expectedModel: text }, "model", "expectedModel") },
@@ -106,7 +124,7 @@ const operations: Record<V3Operation, Operation> = {
   },
   list_runs: {
     summary: "List indexed runs", query: { ...filters, cursor: text },
-    result: object({ runs: list(object({ runId: text, sessionId: text, sessionKey: text, agentSlug: text, status: text })), nextCursor: cursor }),
+    result: object({ runs: list(ref("IndexedRun")), nextCursor: cursor }),
   },
   summarize_runs: { summary: "Group indexed runs", query: { ...filters, groupBy: text, days: int } },
   get_run: detail, list_calls: calls, get_run_artifacts: artifacts, cancel_run: cancel,

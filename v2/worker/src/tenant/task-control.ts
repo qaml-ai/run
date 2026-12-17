@@ -62,12 +62,19 @@ function taskClockNow(t: Tenant): number {
 }
 
 function ensureWorkflowAgentsTable(t: Tenant): void {
-  t.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS workflow_agents (agent_id TEXT PRIMARY KEY, marked_at INTEGER NOT NULL)`);
+  t.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS workflow_agents (agent_id TEXT PRIMARY KEY, marked_at INTEGER NOT NULL, v3_mark TEXT)`);
 }
 
-export function markWorkflowAgent(t: Tenant, agentId: string): void {
+export function markWorkflowAgent(t: Tenant, agentId: string, mark?: string): void {
   ensureWorkflowAgentsTable(t);
-  t.ctx.storage.sql.exec(`INSERT OR REPLACE INTO workflow_agents (agent_id, marked_at) VALUES (?1, ?2)`, agentId, taskClockNow(t));
+  t.ctx.storage.sql.exec(`INSERT OR REPLACE INTO workflow_agents (agent_id, marked_at, v3_mark) VALUES (?1, ?2, ?3)`,
+    agentId, taskClockNow(t), mark ?? null);
+}
+
+// Keep the kill-switch mark untouched. A start racing this notification always wins, including
+// starts in the same millisecond. Legacy marks stay conservative until the next workflow starts.
+export function workflowsIdle(t: Tenant, agentId: string, mark: string): void {
+  t.ctx.storage.sql.exec("UPDATE workflow_agents SET v3_mark='' WHERE agent_id=? AND v3_mark=?", agentId, mark);
 }
 
 export function clearWorkflowAgents(t: Tenant, agentIds: readonly string[], listedAt: number): void {

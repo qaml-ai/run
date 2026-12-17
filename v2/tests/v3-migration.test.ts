@@ -26,14 +26,33 @@ test("TenantDO backfills identities once without adopting older sessions or crea
   assert.equal(agents[0].id, after[0].id);
   assert.notEqual(agents[1].id, after[1].id);
   const get = (key: string) => sessions.find(s => s.key === key)!;
-  assert.equal(get("bound").agent?.id, agents[1].id);
+  assert.equal(get("bound").agent, "support");
+  assert.equal(get("bound").agentId, agents[1].id);
   assert.equal(get("bound").agentRevision, null);
-  assert.equal(get("older").agent, null);
+  for (const key of ["older", "tied"]) {
+    assert.equal(get(key).agent, "support");
+    assert.equal(get(key).agentId, null);
+    assert.equal(get(key).agentName, null);
+  }
   assert.equal(get("inline").agent, null);
+  assert.equal(get("inline").agentId, null);
   assert.equal(get("swm_123").kind, "system");
   assert.equal(result.stale, null);
   assert.equal(result.staleDeleted, false);
   assert.equal(result.alias?.name, "Edited");
   assert.equal(result.original?.slug, agents[1].id);
+  assert.deepEqual(Object.keys(result.original!).sort(), ["config", "createdAt", "slug", "updatedAt"]);
   assert.deepEqual(result.retained, ["bound"]);
+  for (const key of ["bound-fork-a1b2c3", "custom-copy", "old-client-copy"]) {
+    assert.equal(get(key).kind, "system");
+    assert.equal(get(key).agentId, null);
+  }
+  assert.equal(get("snapshot").agent, "support");
+  assert.equal(get("snapshot").agentName, "support");
+  assert.equal(get("snapshot").agentId, agents[1].id);
+  assert.equal(get("snapshot").agentRevision, 12);
+  assert.equal(get("mismatch").agentId, null);
+  assert.equal(get("missing-proof").agentId, null);
+  assert.deepEqual(result.visible, ["bound", "inline", "mismatch", "missing-proof", "older", "snapshot", "tied"]);
+  assert.deepEqual(result.adopted, []);
 });

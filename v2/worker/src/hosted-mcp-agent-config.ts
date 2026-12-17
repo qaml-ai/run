@@ -53,6 +53,7 @@ import { assertModelNotRetired, concreteModelId, DEFAULT_MODEL_ID } from "./mode
 import { MAX_RUN_REPLY_BYTES, MAX_WAIT_SECONDS, waitSecondsSchema } from "./run-poll.ts";
 import { requestsDefaultModel } from "./starter-credit.ts";
 import { getTenantStub } from "./tenant-rpc.ts";
+import type { DefinitionBinding } from "./tenant/agents.ts";
 import {
   ApiError,
   extractApiError,
@@ -297,10 +298,12 @@ async function prepareOAuthAgentUpsert(
   const { env, auth, tenantStub } = deps;
   const { trimmedKey, input, candidateAgentId, mintedTokenHash, candidateSealedToken, createOnly } = opts;
   let defCfg: AgentUpsertInput | null = null;
+  let binding: DefinitionBinding | undefined;
   if (input.definition) {
-    const def = await tenantStub.getDefinition(input.definition);
+    const def = await tenantStub.getDefinition(input.definition, true);
     if (!def) throw new ApiError(404, "definition_not_found", `Definition '${input.definition}' not found`);
     defCfg = def.config;
+    binding = def.binding;
     assertCredentialConfig(auth, defCfg, input.definition);
   }
   const existing = await tenantStub.resolveAgent(trimmedKey);
@@ -329,6 +332,8 @@ async function prepareOAuthAgentUpsert(
   const lineage = repoId ? (await tenantStub.getRepo(repoId)).lineage : null;
   const keyScope = input.keyScope !== undefined ? (input.keyScope?.trim() || null) : defCfg?.keyScope;
   await tenantStub.upsertAgentIndex({
+    system: false,
+    binding,
     id: agentId,
     key: trimmedKey,
     tokenHash: existing?.tokenHash ?? mintedTokenHash,

@@ -852,7 +852,11 @@ export type OAuthExpectedAudience =
 
 // V3 tools dispatch to tenant REST endpoints. A bearer must identify one team.
 function isV3McpResource(resource: string | null): boolean {
-  return !!resource && /^\/v3\/mcp\/?$/.test(new URL(resource).pathname);
+  try {
+    return !!resource && /^\/v3\/mcp\/*$/.test(new URL(resource).pathname);
+  } catch {
+    return false;
+  }
 }
 
 function isOpsMcpResource(resource: string | null | undefined): boolean {

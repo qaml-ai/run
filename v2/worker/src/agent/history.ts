@@ -9,6 +9,7 @@ import { requestsDefaultModel } from "../starter-credit.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
 import { ApiError, type AgentConfig, type StoredMessage } from "../types.ts";
 import { startAgentDeletion } from "../agent-deletion.ts";
+import { assertNoStoredCredentials } from "../v3/credential-guard.ts";
 import { type SourceImportProgress, getAgentStub, recordAgentBusyEvent } from "./shared.ts";
 import { assertNotDeleting } from "./deletion.ts";
 import { trackAuxiliaryWork } from "./maintenance.ts";
@@ -278,7 +279,7 @@ export async function forkAgent(t: Agent, body?: {
     forkRepo?: boolean;
     instructions?: string;
     toolIdentity?: AgentConfig["toolIdentity"];
-  }): Promise<{
+  }, withoutCredentials = false): Promise<{
     id: string;
     key: string;
     agentToken: string;
@@ -291,6 +292,7 @@ export async function forkAgent(t: Agent, body?: {
   assertNotDeleting(t);
   t.ensureSql();
   const sourceCfg = t.requireConfig();
+  if (withoutCredentials) assertNoStoredCredentials(sourceCfg);
   const tenantStub = getTenantStub(t.env, sourceCfg.tenantId);
 
   const activeRow = t.ctx.storage.sql

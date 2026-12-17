@@ -49,10 +49,11 @@ import * as runtime from "./tenant/runtime.ts";
 import * as swarms from "./tenant/swarms.ts";
 import * as taskControl from "./tenant/task-control.ts";
 import * as voice from "./tenant/voice.ts";
-import * as v3 from "./tenant/v3.ts";
+import type * as v3 from "./tenant/v3.ts";
 
-// Keep channel and webhook delivery off the tenant signup path.
+// Neither channel delivery nor v3 projections belong on the tenant signup path.
 const loadChannels = () => import("./tenant/channels.ts");
+const loadV3 = () => import("./tenant/v3.ts");
 
 export { getTenantStub } from "./tenant-rpc.ts";
 export { type TenantProfile, type BillingMode, type OpsAuditEntry, type ApiKeyView, type AgentIndexEntry, type RepoRecord, type RepoTokenView, type VerifiedRepoToken, type CreateRepoTokenInput, type RevokeRepoTokenResult, type WebhookView, type WebhookCreateResult, type WebhookDelivery, type WebhookDeliveryResult, type WebhookPatch, type WebhookTargetRecord, type ChannelView, type ChannelInternalRecord, type ChannelCreateInput, type ChannelAdapterRecord, type V1MigrationClaim, type V1MigrationNoticeEntry, type V1MigrationNotice, CONSOLE_ACCOUNTS_DO_NAME, type FirstApiRun, type OpsRegisteredTenant, type TenantOpsSnapshot, type OpsWindowStats, type OpsRollupWindow, type OpsRollupCapture, platformCreditReserve, assertByokInfraFunds, isScanLoginTenantId, TENANT_ABUSE_JOB, TENANT_PENDING_COSTS_JOB, TENANT_COMPAT_TIMERS_JOB, TENANT_WEBHOOK_OUTBOX_JOB, TENANT_ADMISSION_QUEUE_JOB, TENANT_REPO_DELETIONS_JOB, TENANT_ALARM_JOBS, type TenantAlarmJobId } from "./tenant/shared.ts";
@@ -361,20 +362,23 @@ export class TenantDO extends DurableObject<Env> {
     const { changeDefinition } = await import("./tenant/definition-improvement.ts");
     return changeDefinition(tenant(this), slug, id);
   }
-  getV3Agent(ref: string) { return v3.getV3Agent(tenant(this), ref); }
-  listV3Agents() { return v3.listV3Agents(tenant(this)); }
-  renameV3Agent(id: string, name: string) { return v3.renameV3Agent(tenant(this), id, name); }
-  saveV3Agent(slug: string, config: AgentUpsertInput, opts: v3.V3AgentOptions) { return v3.saveV3Agent(tenant(this), slug, config, opts); }
-  deleteV3Agent(ref: string) { return v3.deleteV3Agent(tenant(this), ref); }
-  getV3Session(idOrKey: string) { return v3.getV3Session(tenant(this), idOrKey); }
-  listV3Sessions(opts: v3.V3ListOptions) { return v3.listV3Sessions(tenant(this), opts); }
-  v3RunSession(runId: string) { return v3.v3RunSession(tenant(this), runId); }
+  async getV3Agent(ref: string) { return (await loadV3()).getV3Agent(tenant(this), ref); }
+  async listV3Agents() { return (await loadV3()).listV3Agents(tenant(this)); }
+  async renameV3Agent(id: string, name: string) { return (await loadV3()).renameV3Agent(tenant(this), id, name); }
+  async saveV3Agent(slug: string, config: AgentUpsertInput, opts: v3.V3AgentOptions) { return (await loadV3()).saveV3Agent(tenant(this), slug, config, opts); }
+  async deleteV3Agent(ref: string, withoutCredentials = true) { return (await loadV3()).deleteV3Agent(tenant(this), ref, withoutCredentials); }
+  async completeV3Session(id: string, requestHash: string) {
+    return (await loadV3()).completeV3Session(tenant(this), id, requestHash);
+  }
+  async getV3Session(idOrKey: string) { return (await loadV3()).getV3Session(tenant(this), idOrKey); }
+  async listV3Sessions(opts: v3.V3ListOptions) { return (await loadV3()).listV3Sessions(tenant(this), opts); }
+  async v3RunSession(runId: string) { return (await loadV3()).v3RunSession(tenant(this), runId); }
   authorizeAndPrepareSession(params: PrepareAgentParams, opts: v3.V3SessionOptions): Promise<PreparedAgent> {
     return agents.prepareAgentUpsert(tenant(this), params, true, opts);
   }
   upsertDefinition(slug: string, config: AgentUpsertInput): Promise<{ slug: string; config: AgentUpsertInput; updatedAt: number }> { return agents.upsertDefinition(tenant(this), slug, config); }
   createDefinition(slug: string, config: AgentUpsertInput): Promise<{ slug: string; config: AgentUpsertInput; updatedAt: number }> { return agents.createDefinition(tenant(this), slug, config); }
-  getDefinition(slug: string): ReturnType<typeof agents.getDefinition> { return agents.getDefinition(tenant(this), slug); }
+  getDefinition(slug: string, includeBinding = false): ReturnType<typeof agents.getDefinition> { return agents.getDefinition(tenant(this), slug, includeBinding); }
   listDefinitions(): ReturnType<typeof agents.listDefinitions> { return agents.listDefinitions(tenant(this)); }
   deleteDefinition(slug: string): Promise<boolean> { return agents.deleteDefinition(tenant(this), slug); }
   compatPut(namespace: string, id: string, doc: Record<string, unknown>, parent?: string | null, opts?: { ifAbsent?: boolean; createdAt?: number }): Promise<{ createdAt: number; updatedAt: number; written: boolean }> { return compat.compatPut(tenant(this), namespace, id, doc, parent, opts); }
@@ -414,7 +418,14 @@ export class TenantDO extends DurableObject<Env> {
   deleteSwarmIndex(swarmId: string): ReturnType<typeof swarms.deleteSwarmIndex> { return swarms.deleteSwarmIndex(tenant(this), swarmId); }
   /** Running and queued runs' agents and running swarms, for the `cancel_all` kill switch (task-control.ts). */
   listActiveWork(opts?: { afterAgentId?: string }): Promise<taskControl.ActiveWork> { return taskControl.listActiveWork(tenant(this), opts); }
-  async markWorkflowAgent(agentId: string): Promise<void> { taskControl.markWorkflowAgent(tenant(this), agentId); }
+  async markWorkflowAgent(agentId: string, mark?: string): Promise<void> {
+    this.ensureSql();
+    taskControl.markWorkflowAgent(tenant(this), agentId, mark);
+  }
+  async workflowsIdle(agentId: string, mark: string): Promise<void> {
+    this.ensureSql();
+    taskControl.workflowsIdle(tenant(this), agentId, mark);
+  }
   async clearWorkflowAgents(agentIds: string[], listedAt: number): Promise<void> { taskControl.clearWorkflowAgents(tenant(this), agentIds, listedAt); }
   /** The sealed task notification secret (lib/task-notify.ts), created on first use. */
   getTaskNotifySecret(): Promise<string> { return taskControl.getTaskNotifySecret(tenant(this)); }
@@ -498,6 +509,14 @@ export class TenantDO extends DurableObject<Env> {
     accounts.requireProfile(tenant(this));
     const { summarize } = await import("./tenant/runs-index.ts");
     return summarize(this.ctx.storage.sql, query);
+  }
+  async v3QueryRuns(query: RunsListQuery) {
+    accounts.requireProfile(tenant(this));
+    return (await import("./tenant/runs-index.ts")).listRuns(this.ctx.storage.sql, query, true);
+  }
+  async v3SummarizeRuns(query: RunsSummaryQuery) {
+    accounts.requireProfile(tenant(this));
+    return (await import("./tenant/runs-index.ts")).summarize(this.ctx.storage.sql, query, true);
   }
   async otelExport(action: "get" | "set" | "delete" | "test", agentId?: string, input?: unknown) {
     return (await import("./tenant/otel.ts")).otelExport(tenant(this), action, agentId, input);

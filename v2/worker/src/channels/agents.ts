@@ -60,7 +60,7 @@ export async function ensureChannelAgent(
   agentKey: string,
 ): Promise<{ agentId: string; created: boolean }> {
   const tenantStub = getTenantStub(env, channel.tenantId);
-  const defEntry = channel.definition ? await tenantStub.getDefinition(channel.definition) : null;
+  const defEntry = channel.definition ? await tenantStub.getDefinition(channel.definition, true) : null;
   const defCfg = defEntry?.config ?? null;
   let channelCfg: AgentUpsertInput = {};
   try {
@@ -106,6 +106,7 @@ export async function ensureChannelAgent(
     const { token, tokenHash } = await mintAgentToken(channel.tenantId, agentId);
     const sealedToken = await sealSecret(token, vaultKeys(env));
     await tenantStub.upsertAgentIndex({
+      system: false, binding: defEntry?.binding,
       id: agentId, key: agentKey, tokenHash, sealedToken, repoId, branch, definitionSlug: channel.definition,
       model: followsDefault ? "camelrun/default" : config.model!, keyScope: config.keyScope,
     });

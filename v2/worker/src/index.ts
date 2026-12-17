@@ -1514,6 +1514,8 @@ export async function upsertKeyedAgent(
     await cleanupClaim(true);
     throw unconfirmed;
   }
+  // Only publish a v3 creation to readers once init and all rollback checks have succeeded.
+  if (opts.v3) await tenantStub.completeV3Session(prep.agentId, opts.v3.requestHash);
   if (!opts.compatPut && (normalizedHistoryStores !== undefined || (prep.created && defCfg?.historyStores !== undefined))) {
     await syncAgentHistoryStores(
       env,
@@ -1865,7 +1867,8 @@ app.post("/v2/agents/:idOrKey/fork", agentRoute("admin", async (c, { auth, stub 
     throw new ApiError(400, "invalid_at_commit", "`atCommit` must be a non-empty commit hash string");
   }
   assertValidToolIdentity(body.toolIdentity);
-  const forked = await stub.forkAgent(body);
+  const forked = v3OAuth.has(c.req.raw) && !hasScope(auth, "credential:write")
+    ? await stub.forkSessionWithoutCredentials(body) : await stub.forkAgent(body);
   if (!canReceiveAgentToken(auth)) {
     const { agentToken: _redacted, ...rest } = forked;
     return c.json(rest);

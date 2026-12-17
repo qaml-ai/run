@@ -3,8 +3,9 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { AGENT_PREFIX, STATUS, UNASSIGNED, UNTITLED_AGENT, sessionStatus, v3ErrorCode } from "../worker/src/v3/model.ts";
-import { project } from "../worker/src/v3/wire.ts";
+import { AGENT_PREFIX, STATUS, UNASSIGNED, UNTITLED_AGENT, sessionStatus, storedErrorCode, v3ErrorCode } from "../worker/src/v3/model.ts";
+import { API_ERROR_CODES } from "../worker/src/lib/error-codes.ts";
+import { project, projectResponse } from "../worker/src/v3/wire.ts";
 import { agentBindings } from "./helpers/agent-bindings.ts";
 import { until } from "./helpers/run-report.ts";
 import { startAgentWorker } from "./helpers/test-worker.ts";
@@ -18,11 +19,19 @@ test("v3 resource names, lifecycle and error vocabulary", () => {
   assert.equal(v3ErrorCode("agent_not_found"), "session_not_found");
   assert.equal(v3ErrorCode("agent_busy"), "session_busy");
   assert.equal(v3ErrorCode("run_not_found"), "run_not_found");
+  for (const stored of Object.keys(API_ERROR_CODES)) assert.equal(storedErrorCode(v3ErrorCode(stored)), stored);
   assert.equal(sessionStatus({ running: false, queued: true, waiting: false }), STATUS.active);
   assert.equal(sessionStatus({ running: true, queued: false, waiting: true }), STATUS.active);
   const output = { agentId: "customer", error: { code: "definition_not_found" } };
   assert.deepEqual(project({ run: { agentId: "a", output }, groupBy: "errorCode", groups: [{ key: "agent_busy" }] }),
     { run: { sessionId: "a", output }, groupBy: "errorCode", groups: [{ key: v3ErrorCode("agent_busy") }] });
+  assert.deepEqual(project({ usage: { agentMs: 20 }, totals: { agentTimeUsd: 0.001 } }),
+    { usage: { activeMs: 20 }, totals: { activeTimeUsd: 0.001 } });
+});
+
+test("empty and non-JSON replies pass through without parsing", async () => {
+  assert.equal((await projectResponse(new Response(null, { status: 204 }))).status, 204);
+  assert.equal(await (await projectResponse(new Response("busy", { status: 503 }))).text(), "busy");
 });
 
 test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_000 }, async t => {
@@ -30,7 +39,7 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const worker = await startAgentWorker(dir, {
     name: "v3-rest",
-    main: "fixtures/obs-errors-calls-worker.ts",
+    main: "fixtures/v3-rest-worker.ts",
     vars: {
       VAULT_SECRET: "v3-test-fixture", DEFAULT_MODEL: "mock/default", ALLOW_MOCK_MODELS: "1",
       DURABLE_TASK_ENGINE: "cloudflare_workflows",
@@ -60,16 +69,23 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
       assert.equal(res.status, status, `${args[1] ?? "GET"} ${args[0]}`);
       assert.equal((await res.json() as { error: { code: string } }).error.code, code);
     }
-    return { api, rejects };
+    return { api, rejects, request };
   }
   async function tenant() {
     const init = await fetch(origin + "/__obs-test/init", { method: "POST" });
     assert.equal(init.status, 200);
-    return client((await init.json() as { apiKey: string }).apiKey);
+    const { apiKey, tenantId } = await init.json() as { apiKey: string; tenantId: string };
+    async function control(action: string) {
+      const res = await fetch(origin + "/__v3-test", { method: "POST", body: JSON.stringify({ action, tenantId }) });
+      assert.equal(res.status, 200);
+      return await res.json() as { waiting: boolean; restored: boolean };
+    }
+    return { ...client(apiKey), control };
   }
 
   await t.test("slug and opaque ID name the same agent, and edits affect only future sessions", async () => {
     const { api, rejects } = await tenant();
+    await rejects(400, "invalid_request", "/v3/agents", "POST", { slug: " support " });
     const first = await api("/v3/agents", "POST", {
       slug: "support", name: "Support", instructions: "one", model: "mock/default",
     });
@@ -82,9 +98,11 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
     assert.equal((await api(`/v3/agents/${first.id}`)).config.instructions, "one");
     const session = await api("/v3/sessions", "POST", { key: "customer", agent: first.id });
     assert.match(session.id, /^agt_/);
-    assert.equal(session.agent.id, first.id);
+    assert.equal(session.agent, first.slug);
+    assert.equal(session.agentId, first.id);
+    assert.equal(session.agentName, first.name);
     assert.equal(session.agentRevision, first.updatedAt);
-    assert.equal(session.status, STATUS.idle);
+    assert.equal(session.state, STATUS.idle);
     assert.equal("agentToken" in session, false);
     const beforeRename = await api("/v2/definitions/support");
     const renamed = await api(`/v3/agents/${first.id}`, "PATCH", { name: "Help desk" });
@@ -98,7 +116,11 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
     assert.equal(replaced.id, first.id);
     assert.equal(replaced.config.model, undefined);
     const original = await api("/v3/sessions/customer");
-    assert.equal(original.agent.id, first.id);
+    assert.equal(original.agentId, first.id);
+    assert.equal(original.agent, first.slug);
+    assert.equal(original.agentName, renamed.name);
+    assert.equal(original.state, STATUS.idle);
+    assert.equal(original.status, "idle");
     assert.equal(original.agentRevision, first.updatedAt);
     assert.equal(original.instructions, "one");
     assert.equal("definition" in original, false);
@@ -120,69 +142,201 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
     assert.notEqual(fresh.id, first.id);
     assert.deepEqual((await api("/v3/sessions?agent=support")).sessions, []);
     assert.equal((await api(`/v3/sessions?agent=${first.id}`)).sessions.length, 2);
-    assert.equal((await api("/v3/sessions/customer")).agent.id, first.id);
+    assert.equal((await api("/v3/sessions/customer")).agentId, first.id);
     const fork = await api("/v2/agents/customer/fork", "POST", { key: "fork-after-replacement", forkRepo: false });
     const child = await api(`/v3/sessions/${fork.id}`);
     assert.equal(child.kind, "system");
-    assert.notEqual(child.agent?.id, fresh.id);
+    assert.notEqual(child.agentId, fresh.id);
     await rejects(404, v3ErrorCode("agent_not_found"), "/v3/sessions/absent");
     await rejects(404, "agent_not_found", "/v2/agents/absent");
     await rejects(404, "definition_not_found", "/v2/agents/missing", "PUT", { definition: "absent" });
   });
 
   await t.test("v2-created definitions acquire an ID stable across writes and distinct after v2 deletion", async () => {
-    const { api } = await tenant();
+    const { api, control } = await tenant();
     const path = "/v2/definitions/legacy";
     const server = { name: "help", url: "https://help.example/mcp", headers: { Authorization: "fixture" } };
-    await api(path, "PUT", { instructions: "one", mcpServers: [server] });
+    const tool = { name: "notify", url: "https://help.example/notify", headers: { "X-Signature": "fixture" } };
+    await api(path, "PUT", { instructions: "one", mcpServers: [server], tools: [tool] });
     await api("/v2/agents/old", "PUT", { definition: "legacy" });
     const before = await api(path);
     const first = await api("/v3/agents/legacy");
     assert.ok(first.id.startsWith(AGENT_PREFIX));
     assert.equal(first.config.mcpServers[0].headers.Authorization, "***");
     assert.deepEqual(await api(path), before);
+    assert.equal(first.config.tools[0].headers["X-Signature"], "***");
+    await api("/v3/agents/legacy", "PATCH", { ...first.config, instructions: "edited" });
+    assert.equal((await control("headers")).restored, true);
     await api(path, "PUT", { instructions: "two" });
     assert.equal((await api("/v3/agents")).agents[0].id, first.id);
     await api(path, "DELETE");
     await api(path, "PUT", { instructions: "three" });
     assert.notEqual((await api("/v3/agents/legacy")).id, first.id);
-    assert.equal((await api("/v3/sessions/old")).agent.id, first.id);
+    assert.equal((await api("/v3/sessions/old")).agentId, first.id);
     assert.deepEqual((await api("/v3/sessions?agent=legacy")).sessions, []);
   });
 
   await t.test("inline retries reuse one private agent and do not create a v2 definition", async () => {
-    const { api, rejects } = await tenant();
+    const { api, rejects, request } = await tenant();
     await rejects(404, "repo_not_found", "/v3/sessions", "POST", { repoId: "missing" });
     assert.deepEqual((await api("/v3/agents")).agents, []);
     const create = () => api("/v3/sessions", "POST", { instructions: "private" }, { "Idempotency-Key": "request-7" });
     const first = await create();
-    assert.equal(first.agent.name, UNTITLED_AGENT);
+    assert.equal(first.agentName, UNTITLED_AGENT);
+    assert.equal(first.state, STATUS.idle);
+    assert.ok(first.agentId.startsWith(AGENT_PREFIX));
     const retry = await create();
     assert.equal(retry.id, first.id);
-    assert.equal(retry.agent.id, first.agent.id);
+    assert.equal(retry.agent, first.agent);
+    assert.equal(retry.agentId, first.agentId);
+    assert.equal(retry.agentName, first.agentName);
+    assert.equal(retry.state, STATUS.idle);
     assert.equal("sessionToken" in retry, false);
     assert.equal("requestHash" in retry, false);
     await rejects(409, "idempotency_conflict", "/v3/sessions", "POST", { instructions: "different" }, { "Idempotency-Key": "request-7" });
     assert.equal((await api("/v3/sessions")).sessions.length, 1);
     const { agents } = await api("/v3/agents");
     assert.equal(agents.length, 1);
-    assert.equal(agents[0].id, first.agent.id);
+    assert.equal(agents[0].id, first.agentId);
+    assert.equal(agents[0].slug, first.agent);
     assert.equal(agents[0].config.instructions, "private");
-    const path = `/v3/agents/${first.agent.id}`;
+    const path = `/v3/agents/${first.agentId}`;
     await api(path, "PATCH", { name: "Now named" });
     assert.equal((await api(path)).name, "Now named");
-    const hidden = `/v2/definitions/${first.agent.slug}`;
+    const hidden = `/v2/definitions/${first.agent}`;
     await rejects(404, "not_found", hidden);
     await rejects(412, "definition_exists", hidden, "PUT", { instructions: "replace" });
     await rejects(404, "not_found", hidden, "DELETE");
     assert.equal((await api(path)).config.instructions, "private");
-    const keyed = () => api("/v3/sessions", "POST", { key: "keyed", instructions: "private" });
-    const [second, concurrent] = await Promise.all([keyed(), keyed()]);
-    assert.notEqual(second.agent.id, first.agent.id);
+    const keyed = () => request("/v3/sessions", "POST", { key: "keyed", instructions: "private" });
+    const responses = await Promise.all([keyed(), keyed()]);
+    assert.equal(responses.filter(r => r.status === 201).length, 1);
+    const [second, concurrent] = await Promise.all(responses.map(async response => {
+      if (response.status === 409) {
+        assert.equal((await response.json() as any).error.code, "session_creation_pending");
+        response = await keyed();
+      }
+      assert.ok(response.ok);
+      return await response.json() as Record<string, any>;
+    }));
+    assert.notEqual(second.agentId, first.agentId);
     assert.equal(concurrent.id, second.id);
-    assert.equal(concurrent.agent.id, second.agent.id);
+    assert.equal(concurrent.agentId, second.agentId);
     assert.equal((await api("/v3/agents")).agents.length, 2);
     assert.deepEqual((await api("/v2/definitions")).definitions, []);
+  });
+
+  await t.test("a retry cannot acknowledge an uninitialized session that fails validation", async () => {
+    const { api, request, rejects, control } = await tenant();
+    const body = { key: "delayed", historyStores: ["hist_delayed"] };
+    const first = request("/v3/sessions", "POST", body);
+    try {
+      await until(() => control("poll"), state => state.waiting, "history lookup after session claim");
+      assert.deepEqual((await api("/v3/agents")).agents, []);
+      assert.deepEqual((await api("/v3/sessions")).sessions, []);
+      await rejects(409, "session_creation_pending", "/v3/sessions/delayed");
+      const second = await request("/v3/sessions", "POST", body);
+      assert.equal(second.status, 409);
+      assert.equal(second.headers.get("retry-after"), "1");
+      const { error } = await second.json() as any;
+      assert.equal(error.code, "session_creation_pending");
+      assert.equal(error.retryAfterSeconds, 1);
+    } finally {
+      await control("release");
+    }
+    const result = await first;
+    assert.equal(result.status, 404);
+    assert.equal((await result.json() as any).error.code, "history_store_not_found");
+    await rejects(404, v3ErrorCode("agent_not_found"), "/v3/sessions/delayed");
+    assert.deepEqual((await api("/v3/agents")).agents, []);
+    assert.equal((await api("/v3/sessions", "POST", { key: body.key })).created, true);
+    assert.equal((await api("/v3/agents")).agents.length, 1);
+  });
+
+  await t.test("filtering by an error returned from the summary selects the original run", async () => {
+    const { api, control, rejects } = await tenant();
+    await control("seed");
+    const { groups } = await api("/v3/runs/summary?groupBy=errorCode");
+    assert.equal(groups.length, 5);
+    for (const { key } of groups) {
+      const { runs } = await api("/v3/runs?errorCode=" + key);
+      assert.equal(runs.length, 1, key);
+      assert.equal(runs[0].runId, "run_" + storedErrorCode(key));
+      assert.equal(runs[0].id, runs[0].runId);
+      assert.equal(runs[0].errorCode, key);
+      assert.equal(runs[0].agent, storedErrorCode(key) === "agent_not_found" ? "retired" : null);
+      assert.equal(runs[0].agentId, null);
+      assert.equal(runs[0].agentName, null);
+    }
+    await rejects(400, "invalid_request", "/v3/runs?definitionSlug=old");
+  });
+
+  await t.test("run identity, time and exact agent filters survive inline creation and slug reuse", async () => {
+    const { api, rejects } = await tenant();
+    const slug = "help";
+    async function submit(key: string, agent?: string) {
+      const session = await api("/v3/sessions", "POST", { key, agent, model: "mock/default", builtins: [] });
+      const path = `/v3/sessions/${key}/runs`;
+      const run = await api(path, "POST", { prompt: "[DELAY:50] Hello", wait: true });
+      assert.equal(run.status, "completed");
+      assert.ok(run.usage.activeMs > 0);
+      return { session, run, path };
+    }
+    const first = await api("/v3/agents", "POST", { slug, name: "First" });
+    const old = await submit("old", first.id);
+    await api("/v3/agents/help", "DELETE");
+    const next = await api("/v3/agents", "POST", { slug, name: "Next" });
+    const fresh = await submit("new", slug);
+    const inline = await submit("inline");
+    assert.equal(old.session.agentId, first.id);
+    assert.equal(fresh.session.agentId, next.id);
+    assert.equal(inline.session.agentName, UNTITLED_AGENT);
+    const indexed = await until(() => api("/v3/runs"), page =>
+      page.runs.filter((r: { status: string }) => r.status === "completed").length === 3, "three completed indexed runs");
+    for (const { session, run, path } of [old, fresh, inline]) {
+      const item = indexed.runs.find((r: { id: string }) => r.id === run.id);
+      const local = (await api(path)).runs[0];
+      assert.equal(item.runId, run.id);
+      assert.equal(local.runId, run.id);
+      assert.equal(item.activeMs, run.usage.activeMs);
+      assert.equal("sessionMs" in item || "agentMs" in item, false);
+      const detail = await api(path + "/" + run.id + "?include=responses");
+      const v2 = await api(`/v2/agents/${session.id}/runs/${run.id}?include=responses`);
+      assert.equal(detail.usage.activeMs, v2.usage.agentMs);
+      assert.equal(detail.totals.activeTimeUsd, v2.totals.agentTimeUsd);
+      assert.equal(typeof detail.totals.activeTimeUsd, "number");
+      assert.equal("sessionTimeUsd" in detail.totals || "agentTimeUsd" in detail.totals, false);
+      for (const row of [run, item, local, detail, await api(`/v3/runs/${run.id}`)]) {
+        assert.equal(row.id, run.id);
+        assert.equal(row.sessionId, session.id);
+        assert.equal(row.agentId, session.agentId);
+        assert.equal(row.agent, session.agent);
+        assert.equal(row.agentName, session.agentName);
+      }
+    }
+    for (const [query, expected] of [
+      ["agent=help", [old, fresh]], ["agentSlug=help", [old, fresh]],
+      ["agentId=" + first.id, [old]], ["agentId=" + next.id, [fresh]],
+      ["agent=" + inline.session.agent, [inline]], ["agentId=" + inline.session.agentId, [inline]],
+      ["agent=help&agentId=" + inline.session.agentId, []],
+    ] as const) {
+      const list = await api("/v3/runs?" + query);
+      assert.deepEqual(list.runs.map((r: { id: string }) => r.id).sort(), expected.map(e => e.run.id).sort(), query);
+      const summary = await api("/v3/runs/summary?groupBy=session&" + query);
+      assert.equal(summary.totals.runs, expected.length, query);
+      assert.deepEqual(summary.groups.map((g: { key: string }) => g.key).sort(), expected.map(e => e.session.id).sort(), query);
+    }
+    await rejects(400, "invalid_request", "/v3/runs?agentId=help");
+    await rejects(400, "invalid_request", "/v3/runs/summary?agent=help&agentSlug=other");
+    await api(`/v3/sessions/${old.session.id}`, "DELETE");
+    const retained = await until(() => api("/v3/runs?agentId=" + first.id),
+      page => page.runs[0]?.sessionDeleted === true, "deleted session's indexed run");
+    assert.equal(retained.runs.length, 1);
+    assert.equal(retained.runs[0].id, old.run.id);
+    assert.equal(retained.runs[0].agentId, first.id);
+    assert.equal(retained.runs[0].agent, slug);
+    const replacement = await api("/v3/runs?agentId=" + next.id);
+    assert.deepEqual(replacement.runs.map((r: { id: string }) => r.id), [fresh.run.id]);
   });
 
   await t.test("legacy inline sessions are unassigned and forks are opt-in", async () => {
@@ -193,6 +347,12 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
     assert.equal(sessions.length, 1);
     assert.equal(sessions[0].id, inline.id);
     assert.equal(sessions[0].agent, null);
+    assert.equal(sessions[0].agentId, null);
+    assert.equal(sessions[0].agentName, null);
+    const run = await api("/v3/sessions/inline/runs", "POST", { prompt: "hello", wait: true });
+    assert.equal(run.agent, null);
+    assert.equal(run.agentId, null);
+    assert.equal(run.agentName, null);
     assert.equal((await api("/v3/sessions")).sessions.length, 1);
     const all = await api("/v3/sessions?includeSystem=true");
     assert.equal(all.sessions.find((s: { id: string }) => s.id === fork.id).kind, "system");
@@ -210,6 +370,8 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
     assert.equal((await scoped.api("/v2/agents/a")).id, a.id);
     assert.equal((await scoped.api("/v3/sessions/a")).id, a.id);
     await scoped.rejects(403, "forbidden", "/v3/sessions/b");
+    await scoped.rejects(403, "forbidden", "/v3/sessions/nonexistent");
+    await scoped.rejects(403, "forbidden", "/v3/sessions/nonexistent/messages", "POST", { prompt: "denied" });
     await scoped.rejects(403, "forbidden", `/v3/sessions/${b.id}/messages`, "POST", { prompt: "forbidden" });
     await scoped.rejects(403, "forbidden", "/v3/sessions/a", "DELETE");
     await scoped.rejects(403, "forbidden", "/v3/sessions", "POST", { agent: agent.id });
@@ -224,7 +386,14 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
     await other.rejects(404, v3ErrorCode("definition_not_found"), `/v3/agents/${agent.id}`);
     await other.rejects(404, v3ErrorCode("agent_not_found"), `/v3/sessions/${a.id}`);
     const wildcard = client((await api("/v2/tokens", "POST", { scopes: ["agent:*"] })).token);
-    assert.equal((await wildcard.api("/v3/sessions/b")).id, b.id);
+    assert.equal((await wildcard.api("/v2/agents/b")).id, b.id);
+    for (const path of ["/v3/sessions", "/v3/sessions/b", `/v3/sessions/${a.id}`, "/v3/runs",
+      "/v3/runs/summary", `/v3/runs/${own.id}`, `/v3/runs/${own.id}/calls`]) {
+      await wildcard.rejects(403, "forbidden", path);
+    }
+    await wildcard.rejects(403, "forbidden", "/v3/sessions/a/messages", "POST", { prompt: "denied" });
+    await wildcard.rejects(403, "forbidden", "/v3/sessions/b", "DELETE");
+    await wildcard.rejects(403, "forbidden", "/v3/sessions", "POST", { agent: agent.id });
     for (const { rejects } of [scoped, wildcard]) {
       await rejects(403, "forbidden", "/v3/agents", "POST", { slug: "extra" });
       await rejects(403, "forbidden", `/v3/agents/${agent.id}`, "PATCH", { name: "new" });
@@ -240,7 +409,7 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
     const s = await api("/v3/sessions", "POST", { key: "work", builtins: ["human"] });
     const path = `/v3/sessions/${s.id}`;
     const workflows = "/v2/agents/work/workflows";
-    for (const [code, kind, status] of [
+    for (const [code, kind, state] of [
       ["await wf.sleep(60_000);", "timer", STATUS.active],
       ['return await wf.tool("ask_human", { question: "Proceed?" });', "human", STATUS.waiting],
     ] as const) {
@@ -248,36 +417,44 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
       const workflow = `${workflows}/${workflowId}`;
       const parked = await until(() => api(workflow), w => w.status === "parked", `${kind} wait`);
       assert.equal(parked.waiting[0].kind, kind);
-      assert.equal((await api(path)).status, status);
-      assert.equal((await api(`/v3/sessions?status=${status}`)).sessions[0].id, s.id);
+      const detail = await api(path);
+      assert.equal(detail.state, state);
+      assert.equal(detail.status, "idle");
+      assert.equal((await api(`/v3/sessions?state=${state}`)).sessions[0].id, s.id);
       const { workflowWaits } = await api(path + "/inputs");
       assert.equal(workflowWaits.length, kind === "human" ? 1 : 0);
       await api(workflow + "/cancel", "POST");
-      await until(() => api(path), state => state.status === STATUS.idle, "workflow cancellation");
+      await until(() => api(path), session => session.state === STATUS.idle, "workflow cancellation");
     }
   });
 
-  await t.test("status follows open work, including a queued run behind a human input", async () => {
-    const { api } = await tenant();
+  await t.test("state follows open work, including a queued run behind a human input", async () => {
+    const { api, rejects } = await tenant();
     const s = await api("/v3/sessions", "POST", { key: "chat", builtins: ["human"], model: "mock/default" });
     const path = `/v3/sessions/${s.id}`;
-    async function check(status: string) {
-      assert.equal((await api(path)).status, status);
-      const { sessions } = await api(`/v3/sessions?status=${status}`);
+    async function check(state: string) {
+      const detail = await api(path);
+      assert.equal(detail.state, state);
+      assert.equal(detail.status, (await api("/v2/agents/chat")).status);
+      const { sessions } = await api(`/v3/sessions?state=${state}`);
       assert.equal(sessions.length, 1);
       assert.equal(sessions[0].id, s.id);
-      assert.equal(sessions[0].status, status);
+      assert.equal(sessions[0].state, state);
     }
+    await rejects(400, "invalid_request", "/v3/sessions?state=completed");
+    await rejects(400, "invalid_request", "/v3/sessions?status=idle");
     await check(STATUS.idle);
     const active = await api(path + "/runs", "POST", { prompt: "[DELAY:10000] wait", wait: false });
     await check(STATUS.active);
-    assert.deepEqual((await api(`/v3/sessions?status=${STATUS.idle}`)).sessions, []);
+    assert.deepEqual((await api(`/v3/sessions?state=${STATUS.idle}`)).sessions, []);
     await api(path + `/runs/${active.id}/cancel`, "POST");
-    await until(() => api(path), state => state.status === STATUS.idle, "cancelled run to release session");
+    await until(() => api(path), session => session.state === STATUS.idle, "cancelled run to release session");
     const waiting = await api(path + "/messages", "POST", { prompt: 'Choose [CALL:ask_human {"question":"A or B?"}]', wait: true });
     assert.equal(waiting.status, "input_required");
     assert.equal(waiting.sessionId, s.id);
-    assert.equal("agentId" in waiting, false);
+    assert.equal(waiting.agentId, s.agentId);
+    assert.equal(waiting.agent, s.agent);
+    assert.equal(waiting.agentName, s.agentName);
     const queued = await api(path + "/runs", "POST", { prompt: "follow up", supersedeInputs: false, wait: false });
     assert.equal(queued.status, "queued");
     await check(STATUS.waiting);

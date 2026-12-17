@@ -61,26 +61,48 @@ the defaults for future sessions.
 
 Use a stable key or send the same `Idempotency-Key` header on retries of the same
 request. A retry returns the existing session without creating a second agent.
+If initialization is still in progress, wait for the `Retry-After` interval on
+`409 session_creation_pending` before retrying.
 Reusing a session key with different settings gives `409 idempotency_conflict`.
 Keep the first response's `sessionToken` private if you receive one. A retry does
 not issue a new token.
 
-Use the ID or key in place of `{session}`. The session has `id`, `key`, `kind`,
-`agent` (the parent's `id`, `slug` and `name`), `agentRevision` (its `updatedAt`
-at creation, when available) and `status`.
+Use the ID or key in place of `{session}`. A session or run identifies the agent
+with three fields. `agent` is the recorded slug, `agentId` is the stable ID and
+`agentName` is the display name. Each can be `null`. A legacy record may have a
+slug but no verified agent ID. Use `agentId` for identity checks.
 
-| Session status | Meaning |
+Here are the main fields of a new session. `agentRevision` is the agent's
+`updatedAt` when the session took its snapshot, if known.
+
+```json
+{
+  "id": "agt_18bd5cbe2e351124",
+  "key": "ticket-41",
+  "kind": "customer",
+  "agent": "help",
+  "agentId": "agent_59a8775d979843338bfa31ebee9f5930",
+  "agentName": "Help desk",
+  "agentRevision": 1781000000000,
+  "state": "idle"
+}
+```
+
+Read `state` on session creation, retries, lists and detail. The detail response
+also reports runtime activity in `status` (`running` or `idle`) when available.
+
+| Session state | Meaning |
 | --- | --- |
 | `active` | Running or runnable queued work, including system waits such as sleeps and retries |
 | `waiting` | A person or client needs to answer an input or approve a tool. Queued work behind it remains blocked. |
 | `idle` | No open work, including before the first run and after a failed run |
 | `deleting` | Deletion is in progress. Follow the deletion response's `statusUrl` for the result. |
 
-`GET /v3/sessions?agent=help&status=waiting` returns `sessions` and `nextCursor`.
+`GET /v3/sessions?agent=help&state=waiting` returns `sessions` and `nextCursor`.
 Filter by agent ID for an exact parent, including a deleted one. Use
-`agent=unassigned` for legacy sessions with `agent: null`. System sessions such
+`agent=unassigned` for legacy sessions with `agentId: null`. System sessions such
 as internal workers and forks are hidden unless you set `includeSystem=true`.
-The page size defaults to 50 and accepts a `limit` up to 200. Status filters
+The page size defaults to 50 and accepts a `limit` up to 200. State filters
 apply within each page. Even after an empty page, pass `nextCursor` as `cursor`
 with the same filters until there is no next cursor.
 
@@ -95,9 +117,17 @@ with the same filters until there is no next cursor.
   `{"approved":true}` for an approval or `{"answer":"A"}` for a question to
   `/v3/sessions/{session}/inputs/{inputId}`.
 - Read the run under its session for immediate results. `GET /v3/runs/{runId}`
-  uses the tenant index, which can lag. `GET /v3/runs` accepts `session` and
-  `agentSlug` filters. A slug can span multiple agents after deletion and reuse.
-  Use `GET /v3/runs/summary?groupBy=session` for totals by session.
+  uses the tenant index, which can lag. Both `GET /v3/runs` and
+  `GET /v3/sessions/{session}/runs` return `id` and `runId` with the same value.
+- `GET /v3/runs` and `GET /v3/runs/summary` accept `session` (ID or key),
+  `agent` (recorded slug, also accepted as `agentSlug`) and `agentId` (exact ID).
+  `agent=help` includes earlier agents that used that slug. Use
+  `agentId=agent_59a8775d979843338bfa31ebee9f5930` to select just one.
+  Use `GET /v3/runs/summary?groupBy=session` for totals by session or
+  `groupBy=userId` for totals by user.
+- `usage.activeMs` measures time spent running in milliseconds. Indexed runs
+  expose `activeMs` at the top level. Add `?include=responses` to a run detail
+  request to see the corresponding charge in `totals.activeTimeUsd`.
 - Append `/calls` to either run path to list `calls` with `kind: "model"`
   or `kind: "tool"`. The first page includes the tool calls. For more model
   receipts, pass `nextResponseOffset` as `responseOffset` until absent.
@@ -107,13 +137,15 @@ with the same filters until there is no next cursor.
 
 ## Access and errors
 
-The same API key works on both versions. Stored scope names keep their v2 meaning.
-Use a full-access key for agent management and inline creation. For a named agent,
-creating a session needs `agent:admin`. Session reads, runs and input answers
-use `agent:read`, `agent:run` and `agent:input`. Credential checks still apply.
-With OAuth, use the `agents` grant. Agent writes, session creation and forks also
-require `credential:write`.
-An `agt_tok_` token is limited to its session. It cannot edit agents or manage sessions.
+A full-access team key works on both versions. The stored scopes are unchanged.
+In v3 a restricted tenant key with only session permissions such as `agent:*`
+has no session binding, so it cannot manage agents, create or access sessions,
+or query their runs. Use the session's own `agt_tok_` for reads, runs and answers
+(`agent:read`, `agent:run` and `agent:input`). It cannot access sibling sessions.
+With OAuth, the `agents` grant covers plain configurations, session creation and forks.
+Also grant `credential:write` to attach or detach stored credentials, to change or
+delete defaults that use them, or to create or fork a session that inherits them.
+This includes credential references for MCP servers and GitHub repositories.
 
 HTTP errors have `error.code` and `error.message`. A missing agent returns
 `404 agent_not_found`, a missing session `404 session_not_found`.
@@ -138,7 +170,7 @@ MCP omits session tokens. The OpenAPI operation IDs match the tool names.
 | `DELETE /v3/agents/{agent}` | `delete_agent` | Delete the agent and keep its sessions |
 | `POST /v3/sessions` | `create_session` | Create a session |
 | `GET /v3/sessions` | `list_sessions` | Filter sessions |
-| `GET /v3/sessions/{session}` | `get_session` | Get current settings and status |
+| `GET /v3/sessions/{session}` | `get_session` | Get current settings and state |
 | `DELETE /v3/sessions/{session}` | `delete_session` | Start deletion |
 | `GET /v3/sessions/{session}/deletion` | `get_session_deletion` | Check deletion progress |
 | `PATCH /v3/sessions/{session}/model` | `update_session_model` | Change the model while idle |

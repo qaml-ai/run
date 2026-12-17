@@ -1,6 +1,6 @@
 // TenantDO schema (ensureSql) and alarm jobs.
 // Moved verbatim from the TenantDO class: each function takes the instance as `t` (see ./context.ts).
-import { ensureIdentities } from "./v3.ts";
+import { ensureIdentities } from "./v3-schema.ts";
 import { ensureGoalsSchema, ensureUsersSchema } from "./obs-schema.ts";
 import type { Tenant } from "./context.ts";
 import { AUTO_TOP_UP_JOB } from "../auto-top-up.ts";
@@ -392,6 +392,10 @@ export function ensureSql(t: Tenant): void {
   ensureGoalsSchema(sql);
   sql.exec("CREATE INDEX IF NOT EXISTS idx_runs_index_actor ON runs_index(actor, started_at DESC, run_id DESC) WHERE actor != ''");
   sql.exec("CREATE INDEX IF NOT EXISTS idx_runs_index_user ON runs_index(user_id, started_at DESC, run_id DESC) WHERE user_id != ''");
+  // An input can still be open after a newer run has been cancelled. Ordinary runs never enter this index.
+  sql.exec("CREATE INDEX IF NOT EXISTS idx_v3_input ON runs_index(agent_id) WHERE status='input_required'");
+  sql.exec("CREATE TABLE IF NOT EXISTS workflow_agents (agent_id TEXT PRIMARY KEY, marked_at INTEGER NOT NULL)");
+  ensureColumns(sql, "workflow_agents", [["v3_mark", "TEXT"]]);
   ensureColumns(sql, "agents_index", [
     ["model_revision", "INTEGER NOT NULL DEFAULT 0"],
     ["key_scope", "TEXT"],
@@ -404,7 +408,8 @@ export function ensureSql(t: Tenant): void {
     ["last_run_seq", "INTEGER NOT NULL DEFAULT 0"],
     ["agent_key_lc", "TEXT"],
     ["v3_agent_id", "TEXT"], ["v3_slug", "TEXT"], ["v3_name", "TEXT"],
-    ["v3_revision", "INTEGER"], ["v3_system", "INTEGER"], ["v3_request_hash", "TEXT"],
+    ["v3_deleting", "INTEGER"],
+    ["v3_revision", "INTEGER"], ["v3_system", "INTEGER"], ["v3_request_hash", "TEXT"], ["v3_pending", "INTEGER"],
   ]);
   ensureIdentities(t);
   ensureAgentKeyFolded(t);

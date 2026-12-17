@@ -1,4 +1,5 @@
 import { bytesToHex } from "../../../shared/sha256.ts";
+import { API_ERROR_CODES } from "../lib/error-codes.ts";
 
 // Product choices shared by the native API, tenant index, hosted MCP and documentation.
 export const AGENT_PREFIX = "agent_";
@@ -6,6 +7,7 @@ const idBytes = 16;
 export const AGENT_ID_SQL = `?1 || lower(hex(randomblob(${idBytes})))`;
 export const UNTITLED_AGENT = "Untitled agent";
 export const UNASSIGNED = "unassigned";
+export const V3_SEGMENT = /^(?!\.{1,2}$)[^/\\\x00-\x1f]+$/;
 export const STATUS = { active: "active", waiting: "waiting", idle: "idle", deleting: "deleting" } as const;
 export type SessionStatus = typeof STATUS[keyof typeof STATUS];
 
@@ -28,4 +30,8 @@ const storedNouns = new Map([...nouns].map(([key, value]) => [value, key]));
 const translateCode = (code: string, words: Map<string, string>) =>
   code.split("_").map(part => words.get(part) ?? part).join("_");
 export const v3ErrorCode = (code: string) => translateCode(code, nouns);
-export const storedErrorCode = (code: string) => translateCode(code, storedNouns);
+export function storedErrorCode(code: string) {
+  // Native browser and voice session errors already use the public spelling.
+  const stored = translateCode(code, storedNouns);
+  return Object.hasOwn(API_ERROR_CODES, stored) && v3ErrorCode(stored) === code ? stored : code;
+}
