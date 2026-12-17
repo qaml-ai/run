@@ -1,3 +1,4 @@
+import { SQL_MAX_LIMIT, SQL_MAX_QUERY_CHARS } from "../../../../../v2/shared/observability";
 import type { ConsoleApi } from "../adapter";
 import type {
   Bounds, IssueDetail, IssueDetailQuery, IssueExample, IssueGroup, IssueGroups, IssueGroupsQuery, IssueRun, IssueRuns, IssueRunsQuery,
@@ -15,7 +16,7 @@ type ErrorGroupRow = GroupRow & {
   errors: Numeric; failed_runs: Numeric; finished_runs: Numeric;
 };
 type ExampleRow = {
-  run_id: string; agent_id: string; ts: string; definition_slug: string | null; actor: string; user_id: string;
+  run_id: string; agent_id: string; ts: string; definition_slug?: string | null; actor: string; user_id: string;
   run_status?: string; error_summary?: string | null;
 };
 type CallStats = { ok_calls: Numeric; failed_calls: Numeric; failed_min: Numeric | null; failed_max: Numeric | null };
@@ -32,16 +33,17 @@ function example(row: ExampleRow, queue: boolean): IssueExample {
 
 export function issueReads({ sql, literal, timeFilter }: Pick<ConsoleApi, "sql" | "literal" | "timeFilter">) {
   const instant = (ms: number) => literal(new Date(ms).toISOString());
-  const filter = (agent?: string, prefix = "") => agent === undefined ? "" : ` AND ${prefix}definition_slug = ${literal(agent)}`;
+  const filter = (agent?: string) => agent === undefined ? "" : ` AND definition_slug = ${literal(agent)}`;
 
-  // Keep admissions without a terminal run unless filtering by agent.
-  function admissions(agent?: string, includeAgent = false) {
-    const join = agent !== undefined ? " JOIN" : includeAgent ? " LEFT JOIN" : "";
-    return "admission_events AS a" + (join && join + " runs AS r ON a.run_id = r.run_id");
+  // IN avoids scanning runs for each admission. DISTINCT lets SQLite skip the
+  // run_indexed lookup that the SQL guard adds when we select a.user_id.
+  function admissionFilter(agent?: string) {
+    return agent === undefined ? "" : ` AND a.run_id IN (SELECT DISTINCT run_id FROM runs WHERE definition_slug = ${literal(agent)})`;
   }
 
-  function queuedWindow(q: Bounds & { agent?: string }, status: "queued" | "dequeued") {
-    return `a.status = ${literal(status)} AND a.ts >= ${instant(q.since)} AND a.ts < ${instant(q.until)}${filter(q.agent, "r.")}`;
+  function queuedRuns(q: Bounds) {
+    return `FROM admission_events AS a WHERE a.status = 'queued'
+      AND a.ts >= ${instant(q.since)} AND a.ts < ${instant(q.until)} AND a.run_id <> ''`;
   }
 
   async function listIssueGroups(q: IssueGroupsQuery, signal?: AbortSignal): Promise<IssueGroups> {
@@ -69,7 +71,7 @@ export function issueReads({ sql, literal, timeFilter }: Pick<ConsoleApi, "sql" 
       sql<GroupRow>(`SELECT MIN(a.ts) AS first_ts, MAX(a.ts) AS last_ts,
         COUNT(CASE WHEN a.ts >= ${since} THEN 1 END) AS runs,
         COUNT(DISTINCT CASE WHEN a.ts >= ${since} THEN NULLIF(a.user_id, '') END) AS people${daily(true)}
-        FROM ${admissions(q.agent)} WHERE a.status = 'queued' AND a.ts < ${until}${filter(q.agent, "r.")}`, 1, signal),
+        FROM admission_events AS a WHERE a.status = 'queued' AND a.ts < ${until}${admissionFilter(q.agent)}`, 1, signal),
     ]);
 
     const impact = (row: GroupRow) => ({
@@ -122,8 +124,36 @@ export function issueReads({ sql, literal, timeFilter }: Pick<ConsoleApi, "sql" 
   }
 
   function queueExamples(q: Bounds & { agent?: string }) {
-    return `SELECT a.run_id, a.agent_id, a.ts, r.definition_slug, a.actor, a.user_id
-      FROM ${admissions(q.agent, true)} WHERE ${queuedWindow(q, "queued")} AND a.run_id <> ''`;
+    return `SELECT a.run_id, a.agent_id, a.ts, a.actor, a.user_id ${queuedRuns(q)}${admissionFilter(q.agent)}`;
+  }
+
+  // Size batches after quoting, including any pagination appended later.
+  function inQueries(start: string, values: string[], end: string, reserve = 0) {
+    const room = SQL_MAX_QUERY_CHARS - start.length - end.length - reserve;
+    const queries: string[] = [];
+    let batch = "";
+    for (const value of new Set(values)) {
+      const key = literal(value);
+      if (key.length > room) throw new RangeError("A single ID or issue key exceeds the SQL query limit.");
+      if (batch && batch.length + key.length + 2 > room) {
+        queries.push(start + batch + end);
+        batch = "";
+      }
+      batch += (batch ? ", " : "") + key;
+    }
+    if (batch) queries.push(start + batch + end);
+    return queries;
+  }
+
+  async function fillQueueAgents(examples: IssueExample[], signal?: AbortSignal) {
+    if (!examples.length) return;
+    const queries = inQueries("SELECT run_id, definition_slug FROM runs WHERE run_id IN (", examples.map(e => e.runId), ")");
+    const agents = new Map<string, string>();
+    await Promise.all(queries.map(async query => {
+      const { rows } = await sql<{ run_id: string; definition_slug: string | null }>(query, SQL_MAX_LIMIT, signal);
+      for (const row of rows) agents.set(row.run_id, row.definition_slug ?? "");
+    }));
+    for (const e of examples) e.agent = agents.get(e.runId) ?? "";
   }
 
   async function getIssueDetail(q: IssueDetailQuery, signal?: AbortSignal): Promise<IssueDetail> {
@@ -131,10 +161,6 @@ export function issueReads({ sql, literal, timeFilter }: Pick<ConsoleApi, "sql" 
     const queue = issue.source === "queue";
     const errors = `errors WHERE issue_key = ${literal(issue.key)} AND layer = ${literal(issue.layer)}
       AND category = ${literal(issue.category)} AND tool_name = ${literal(issue.toolName)} AND ${timeFilter(q)}${filter(agent)}`;
-    const byAgent = queue
-      ? `SELECT r.definition_slug, COUNT(DISTINCT a.run_id) AS runs FROM ${admissions(agent, true)}
-          WHERE ${queuedWindow(q, "queued")} AND a.run_id <> ''`
-      : `SELECT definition_slug, COUNT(DISTINCT run_id) AS runs FROM ${errors} AND run_id <> ''`;
     const examples = queue ? queueExamples(q)
       : `SELECT run_id, agent_id, ts, definition_slug, actor, user_id, run_status, error_summary FROM ${errors} AND run_id <> ''`;
     async function sample(order: "ASC" | "DESC") {
@@ -142,16 +168,39 @@ export function issueReads({ sql, literal, timeFilter }: Pick<ConsoleApi, "sql" 
       return rows.length ? example(rows[0], queue) : null;
     }
 
+    async function agentCounts() {
+      const source = queue
+        ? `runs WHERE run_id IN (SELECT a.run_id ${queuedRuns(q)})${filter(agent)}`
+        : `${errors} AND run_id <> ''`;
+      const { rows } = await sql<{ definition_slug: string | null; runs: Numeric }>(`
+        SELECT definition_slug, COUNT(DISTINCT run_id) AS runs FROM ${source}
+        GROUP BY 1 ORDER BY runs DESC`, SQL_MAX_LIMIT, signal);
+      const agents = rows.map(row => ({ agent: row.definition_slug ?? "", runs: Number(row.runs) }));
+      // The unfiltered breakdown also counts runs that haven't finished yet.
+      if (queue && agent === undefined) {
+        const missing = await sql<{ runs: Numeric }>(`SELECT COUNT(DISTINCT a.run_id) AS runs ${queuedRuns(q)}
+          AND a.run_id NOT IN (SELECT run_id FROM runs WHERE run_id IS NOT NULL)`, 1, signal);
+        const count = Number(missing.rows[0]?.runs ?? 0);
+        if (count) {
+          const unknown = rows.findIndex(row => row.definition_slug == null);
+          if (unknown >= 0) agents[unknown].runs += count;
+          else agents.push({ agent: "", runs: count });
+          agents.sort((a, b) => b.runs - a.runs);
+        }
+      }
+      return { agents: agents.slice(0, SQL_MAX_LIMIT) };
+    }
+
     const pieces: Promise<Partial<IssueDetail>>[] = [
-      sql<{ definition_slug: string; runs: Numeric }>(`${byAgent} GROUP BY 1 ORDER BY runs DESC`, 1000, signal)
-        .then(({ rows }) => ({ agents: rows.map(row => ({ agent: row.definition_slug ?? "", runs: Number(row.runs) })) })),
+      agentCounts(),
       sample("ASC").then(first => ({ first })),
       sample("DESC").then(latest => ({ latest })),
     ];
     if (queue) {
       pieces.push(sql<{ average_ms: Numeric | null; longest_ms: Numeric | null }>(
         `SELECT AVG(a.duration_ms) AS average_ms, MAX(a.duration_ms) AS longest_ms
-          FROM ${admissions(agent)} WHERE ${queuedWindow(q, "dequeued")}`, 1, signal,
+          FROM admission_events AS a WHERE a.status = 'dequeued'
+          AND a.ts >= ${instant(q.since)} AND a.ts < ${instant(q.until)}${admissionFilter(agent)}`, 1, signal,
       ).then(({ rows: [row] }) => ({
         waits: row ? { averageMs: numberOrNull(row.average_ms), longestMs: numberOrNull(row.longest_ms) } : null,
       })));
@@ -173,30 +222,25 @@ export function issueReads({ sql, literal, timeFilter }: Pick<ConsoleApi, "sql" 
       agents: [], models: [], failedRunSpend: null, first: null, latest: null, calls: null, waits: null,
     };
     for (const result of results) if (result.status === "fulfilled") Object.assign(detail, result.value);
+    if (queue) {
+      const samples = [detail.first, detail.latest].filter(e => e !== null);
+      // Agent lookup is optional for detail, like the other independent reads.
+      await fillQueueAgents(samples, signal).catch(() => signal?.throwIfAborted());
+    }
     return detail;
   }
 
   async function listIssueRuns(q: IssueRunsQuery, signal?: AbortSignal): Promise<IssueRuns> {
-    const limit = Math.min(1000, Math.max(1, Math.trunc(q.limit ?? 100)));
+    const limit = Math.min(SQL_MAX_LIMIT, Math.max(1, Math.trunc(q.limit ?? 100)));
     const offset = Math.max(0, Math.trunc(q.offset ?? 0));
-    const sources: { statement: string; queue: boolean }[] = [];
-    const keys = new Set(q.issues.filter(i => i.source === "errors").map(i => literal(i.key)));
+    const keys = q.issues.filter(i => i.source === "errors").map(i => i.key);
     const start = `SELECT run_id, agent_id, issue_key, MAX(ts) AS ts, MAX(definition_slug) AS definition_slug,
       MAX(actor) AS actor, MAX(user_id) AS user_id, MAX(run_status) AS run_status, MAX(error_summary) AS error_summary
       FROM errors WHERE issue_key IN (`;
     const end = `) AND ${timeFilter(q)} AND run_id <> ''${filter(q.agent)}
       GROUP BY run_id, agent_id, issue_key ORDER BY ts DESC, run_id, agent_id, issue_key`;
-    // A long list of one-offs can exceed the SQL character limit.
-    const room = 8192 - start.length - end.length - " LIMIT 1000 OFFSET 10000".length;
-    let batch = "";
-    for (const key of keys) {
-      if (batch && batch.length + key.length + 2 > room) {
-        sources.push({ statement: start + batch + end, queue: false });
-        batch = "";
-      }
-      batch += (batch ? ", " : "") + key;
-    }
-    if (batch) sources.push({ statement: start + batch + end, queue: false });
+    const sources = inQueries(start, keys, end, " LIMIT 1000 OFFSET 10000".length)
+      .map(statement => ({ statement, queue: false }));
     if (q.issues.some(i => i.source === "queue")) {
       sources.push({ statement: queueExamples(q) + " ORDER BY a.ts DESC, a.run_id, a.agent_id", queue: true });
     }
@@ -207,7 +251,7 @@ export function issueReads({ sql, literal, timeFilter }: Pick<ConsoleApi, "sql" 
       const runs: IssueRun[] = [];
       let truncated = false;
       do {
-        const n = Math.min(1000, skip + limit - runs.length);
+        const n = Math.min(SQL_MAX_LIMIT, skip + limit - runs.length);
         const o = offset - skip + runs.length;
         const page = await sql<ExampleRow & { issue_key: string }>(`${statement} LIMIT ${n} OFFSET ${o}`, n, signal);
         for (const row of page.rows) runs.push({ ...example(row, queue), issueKey: queue ? queueKey : row.issue_key });
@@ -217,8 +261,10 @@ export function issueReads({ sql, literal, timeFilter }: Pick<ConsoleApi, "sql" 
       return { runs, truncated };
     }));
     const runs = pages.flatMap(page => page.runs).sort((a, b) => b.at - a.at);
+    const page = runs.slice(skip, skip + limit);
+    await fillQueueAgents(page.filter(run => run.issueKey === queueKey), signal);
     return {
-      runs: runs.slice(skip, skip + limit),
+      runs: page,
       truncated: runs.length > skip + limit || pages.some(page => page.truncated),
     };
   }

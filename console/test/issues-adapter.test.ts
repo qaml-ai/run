@@ -24,6 +24,7 @@ function statements() {
     expect(init.method).toBe("POST");
     const { sql, limit } = JSON.parse(String(init.body));
     expect(sql.length).toBeLessThanOrEqual(8192);
+    if (sql.includes("admission_events")) expect(sql).not.toMatch(/\bJOIN\b/i);
     return { sql: String(sql).replace(/\s+/g, " "), limit, signal: init.signal };
   });
 }
@@ -45,6 +46,7 @@ const row = {
   agent_id: "session", run_id: "run", ts: impact.last_ts, definition_slug: "support",
   actor: "actor", user_id: "person", run_status: "failed", error_summary: "timeout", issue_key: tool.key,
 };
+const admission = { run_id: row.run_id, agent_id: row.agent_id, ts: row.ts, actor: row.actor, user_id: row.user_id };
 const example = {
   sessionId: "session", runId: "run", at: Date.parse(row.ts), agent: "support",
   person: "actor", status: "failed", summary: "timeout",
@@ -63,8 +65,9 @@ it("reads both sources in parallel, keeps first seen outside the range and maps 
   expect(errors.sql).toContain("run_status = 'completed' THEN NULLIF(run_id, '') END) AS finished_runs");
   expect(errors.sql).toContain("run_status = 'failed' THEN NULLIF(run_id, '') END) AS failed_runs");
   expect(waits).toMatchObject({ limit: 1, signal });
-  expect(waits.sql).toContain("JOIN runs AS r ON a.run_id = r.run_id WHERE a.status = 'queued'");
-  expect(waits.sql).toContain("AND r.definition_slug = 'Bob''s agent'");
+  expect(waits.sql).toContain("FROM admission_events AS a WHERE a.status = 'queued' AND a.ts < '2026-12-15T00:00:00.000Z'");
+  expect(waits.sql).toContain("AND a.run_id IN (SELECT DISTINCT run_id FROM runs WHERE definition_slug = 'Bob''s agent')");
+  expect(waits.sql).toContain("COUNT(CASE WHEN a.ts >= '2026-12-08T00:00:00.000Z' THEN 1 END) AS runs");
   const counts = {
     firstSeen: Date.parse(impact.first_ts), lastSeen: Date.parse(impact.last_ts),
     runs: 3, people: 2, daily: [1, 0, 0, 0, 1, 0, 1], summary: "",
@@ -169,24 +172,69 @@ it("keeps independent model results, including zero spend, when samples fail", a
 
 it("reads the queue's examples and agents from arrivals and its waits from departures", async () => {
   reply([{ definition_slug: "support", runs: 1 }]);
-  reply([row]);
+  reply([admission]);
   reply([]);
   reply([{ average_ms: "22.5", longest_ms: 42 }]);
-  expect(await api.getIssueDetail({ ...window, issue: queue, agent: "support" })).toEqual({
+  reply([{ run_id: "run", definition_slug: "support" }]);
+  const { signal } = new AbortController();
+  expect(await api.getIssueDetail({ ...window, issue: queue, agent: "support" }, signal)).toEqual({
     agents: [{ agent: "support", runs: 1 }], models: [], calls: null, failedRunSpend: null,
     first: { ...example, status: "queued", summary: "" }, latest: null, waits: { averageMs: 22.5, longestMs: 42 },
   });
-  statements().forEach(({ sql }, i) => {
-    expect(sql).toContain("JOIN runs AS r ON a.run_id = r.run_id");
-    expect(sql).toContain("r.definition_slug = 'support'");
-    expect(sql).toContain(i === 3 ? "a.status = 'dequeued'" : "a.status = 'queued'");
-  });
+  const queries = statements();
+  expect(queries).toHaveLength(5);
+  const [agents, first, latest, waits, lookup] = queries;
+  expect(agents.sql).toContain("SELECT definition_slug, COUNT(DISTINCT run_id) AS runs FROM runs WHERE run_id IN (SELECT a.run_id FROM admission_events AS a");
+  expect(agents.sql).toContain("a.run_id <> '') AND definition_slug = 'support' GROUP BY 1 ORDER BY runs DESC");
+  const range = "a.ts >= '2026-12-08T00:00:00.000Z' AND a.ts < '2026-12-15T00:00:00.000Z'";
+  for (const { sql } of [agents, first, latest]) expect(sql).toContain("a.status = 'queued' AND " + range);
+  expect(waits.sql).toContain("a.status = 'dequeued' AND " + range);
+  for (const { sql } of [first, latest, waits]) {
+    expect(sql).toContain("AND a.run_id IN (SELECT DISTINCT run_id FROM runs WHERE definition_slug = 'support')");
+  }
+  expect(first.sql).toContain("ORDER BY a.ts ASC LIMIT 1");
+  expect(latest.sql).toContain("ORDER BY a.ts DESC LIMIT 1");
+  expect(lookup).toMatchObject({ sql: "SELECT run_id, definition_slug FROM runs WHERE run_id IN ('run')", signal });
+});
+
+it("counts distinct unfinished runs in the breakdown and looks up both examples together", async () => {
+  reply([{ definition_slug: "support", runs: "2" }]);
+  reply([admission]);
+  reply([{ ...admission, run_id: "pending's" }]);
+  reply([]);
+  reply([{ runs: "3" }]);
+  reply([{ run_id: "run", definition_slug: "support" }]);
+  const detail = await api.getIssueDetail({ ...window, issue: queue });
+  expect(detail.agents).toEqual([{ agent: "", runs: 3 }, { agent: "support", runs: 2 }]);
+  expect(detail.first).toMatchObject({ runId: "run", agent: "support" });
+  expect(detail.latest).toMatchObject({ runId: "pending's", agent: "" });
+  const [agents, first, latest, waits, missing, ...lookups] = statements();
+  expect(agents.sql).toContain("a.run_id <> '') GROUP BY 1");
+  for (const { sql } of [first, latest, waits]) expect(sql).not.toMatch(/FROM runs|definition_slug/);
+  expect(missing.sql).toContain("COUNT(DISTINCT a.run_id) AS runs FROM admission_events AS a WHERE a.status = 'queued'");
+  expect(missing.sql).toContain("a.run_id <> '' AND a.run_id NOT IN (SELECT run_id FROM runs WHERE run_id IS NOT NULL)");
+  expect(lookups.map(q => q.sql)).toEqual(["SELECT run_id, definition_slug FROM runs WHERE run_id IN ('run', 'pending''s')"]);
 });
 
 it("rejects with the first error when every detail read fails", async () => {
   fail();
   for (let i = 0; i < 3; i++) fail(400, "sql_query_rejected");
   await expect(api.getIssueDetail({ ...window, issue: queue })).rejects.toMatchObject({ status: 503 });
+});
+
+it("keeps queue samples and waits if the agent lookup is unavailable", async () => {
+  reply([{ definition_slug: null, runs: 1 }]);
+  reply([admission]);
+  reply([admission]);
+  reply([{ average_ms: 5, longest_ms: 9 }]);
+  reply([{ runs: 1 }]);
+  fail();
+  const detail = await api.getIssueDetail({ ...window, issue: queue });
+  expect(detail.agents).toEqual([{ agent: "", runs: 2 }]);
+  expect(detail.first).toMatchObject({ runId: "run", agent: "" });
+  expect(detail.latest).toEqual(detail.first);
+  expect(detail.waits).toEqual({ averageMs: 5, longestMs: 9 });
+  expect(statements().at(-1)?.sql).toBe("SELECT run_id, definition_slug FROM runs WHERE run_id IN ('run')");
 });
 
 it("groups repeated errors per run, quotes keys, maps the page and short-circuits an empty list", async () => {
@@ -202,14 +250,47 @@ it("groups repeated errors per run, quotes keys, maps the page and short-circuit
 
 it("applies one offset and limit after merging newest first, retaining queued runs without a terminal row", async () => {
   reply([row, { ...row, ts: "2026-12-09T00:00:00Z" }]);
-  reply([{ ...row, ts: "2026-12-11T00:00:00Z", definition_slug: null, actor: "", user_id: "" }]);
+  reply([{ ...admission, ts: "2026-12-11T00:00:00Z", actor: "", user_id: "" },
+    { ...admission, run_id: "off-page", ts: "2026-12-10T00:00:00Z" }]);
+  reply([]);
   const page = await api.listIssueRuns({ ...window, issues: [tool, queue], offset: 1, limit: 1 });
   expect(page).toEqual({
     runs: [{ ...example, issueKey: queue.key, at: Date.UTC(2026, 11, 11), agent: "", status: "queued", person: "", summary: "" }],
     truncated: true,
   });
-  for (const { sql } of statements()) expect(sql).toContain("LIMIT 2 OFFSET 0");
-  expect(statements()[1].sql).toContain("LEFT JOIN runs AS r");
+  const [errors, queued, lookup] = statements();
+  for (const { sql } of [errors, queued]) expect(sql).toContain("LIMIT 2 OFFSET 0");
+  expect(queued.sql).not.toMatch(/FROM runs|definition_slug/);
+  expect(lookup.sql).toBe("SELECT run_id, definition_slug FROM runs WHERE run_id IN ('run')");
+});
+
+it("filters queue pages by agent and resolves each distinct run once without collapsing admissions", async () => {
+  reply([admission, admission], { cut: true });
+  reply([{ run_id: "run", definition_slug: "Bob's" }]);
+  const { signal } = new AbortController();
+  const page = await api.listIssueRuns({ ...window, issues: [queue], agent: "Bob's", limit: 2, offset: 4 }, signal);
+  expect(page.runs.map(r => r.agent)).toEqual(["Bob's", "Bob's"]);
+  expect(page.truncated).toBe(true);
+  const [queued, lookup] = statements();
+  expect(queued.sql).toContain("a.run_id IN (SELECT DISTINCT run_id FROM runs WHERE definition_slug = 'Bob''s')");
+  expect(queued.sql).toContain("ORDER BY a.ts DESC, a.run_id, a.agent_id LIMIT 2 OFFSET 4");
+  expect(lookup).toMatchObject({ sql: "SELECT run_id, definition_slug FROM runs WHERE run_id IN ('run')", signal });
+});
+
+it("chunks quoted run ids within the SQL limit and merges agents by id across batches", async () => {
+  const ids = Array.from({ length: 500 }, (_, i) => "queued-run-id-'number-" + i);
+  reply(ids.map(run_id => ({ ...admission, run_id })));
+  fetcher.mockImplementation(async (_, init) => {
+    const { sql } = JSON.parse(String(init.body));
+    const rows = ids.filter(id => sql.includes("'" + id.replaceAll("'", "''") + "'"))
+      .reverse().map(run_id => ({ run_id, definition_slug: "agent-" + run_id }));
+    return Response.json({ rows, scope: { tables: ["runs"] }, coverage: {}, cut: false, truncated: false });
+  });
+  const page = await api.listIssueRuns({ ...window, issues: [queue], limit: ids.length });
+  expect(page.runs.map(r => r.agent)).toEqual(ids.map(id => "agent-" + id));
+  const lookups = statements().slice(1);
+  expect(lookups.length).toBeGreaterThan(1);
+  expect(lookups.flatMap(q => q.sql.match(/number-\d+/g))).toEqual(ids.map((_, i) => "number-" + i));
 });
 
 it("splits long lists of one-offs into legal statements without dropping or repeating keys", async () => {
