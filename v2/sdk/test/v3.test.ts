@@ -30,15 +30,15 @@ test("v3 preserves inline creation, nested and indexed reads, cursors and JSON e
     requests.push([init?.method, url.slice("https://example.test".length), init?.body && JSON.parse(String(init.body)),
       init?.headers?.["Idempotency-Key"]]);
     if (url.endsWith("/agents")) return Response.json({ id: "agent_help" });
-    if (url.endsWith("/sessions")) return Response.json({ id: "agt_1", status: "idle" });
+    if (url.endsWith("/sessions")) return Response.json({ id: "agt_1", state: "idle" });
     if (url.endsWith("/runs")) return Response.json({ id: "run_1", sessionId: "agt_1" });
     return Response.json({ sessions: [], nextCursor: "a/b", nextAfter: 9 });
   } });
   const agent = await client.agents.create({ slug: "help" });
   const session = await client.sessions.create({ agent: agent.id });
-  assert.equal(session.status, "idle");
+  assert.equal(session.state, "idle");
   await client.sessions.create({ instructions: "Help" }, { idempotencyKey: "retry" });
-  const page = await client.sessions.list({ status: "waiting", includeSystem: false });
+  const page = await client.sessions.list({ state: "waiting", includeSystem: false });
   assert.equal(page.nextCursor, "a/b");
   const run = await client.runs.start(session.id, { prompt: "Hello", wait: false });
   assert.equal(run.sessionId, session.id);
@@ -51,7 +51,7 @@ test("v3 preserves inline creation, nested and indexed reads, cursors and JSON e
     ["POST", "/v3/agents", { slug: "help" }, undefined],
     ["POST", "/v3/sessions", { agent: "agent_help" }, undefined],
     ["POST", "/v3/sessions", { instructions: "Help" }, "retry"],
-    ["GET", "/v3/sessions?status=waiting&includeSystem=false", undefined, undefined],
+    ["GET", "/v3/sessions?state=waiting&includeSystem=false", undefined, undefined],
     ["POST", "/v3/sessions/agt_1/runs", { prompt: "Hello", wait: false }, undefined],
     ["GET", "/v3/sessions/agt_1/runs/run_1", undefined, undefined],
     ["GET", "/v3/runs/run_1/calls?responseOffset=0", undefined, undefined],

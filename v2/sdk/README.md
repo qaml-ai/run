@@ -32,6 +32,12 @@ For inline creation, omit `agent` in `client.sessions.create({ key: "ticket-42",
 This creates an Untitled agent. Keep any returned `sessionToken` private. Use the same key or pass
 `{ idempotencyKey: "ticket-42" }` as the second argument for retries.
 
+Filter sessions with `client.sessions.list({ state: "waiting" })`. Session lifecycle uses `state`.
+The optional detail `status` describes runtime activity. Sessions and runs expose the slug in
+`agent`, the stable ID in `agentId` and the display name in `agentName`. Each can be null.
+Run lists return both `id` and `runId`. Read elapsed time from `usage.activeMs` on a run or
+`activeMs` on an index row, and cost from `totals.activeTimeUsd` with `include: "responses"`.
+
 Methods return wire envelopes. Follow `nextCursor` even on empty session pages and `nextResponseOffset` for
 more calls. Use `runs.getForSession(session.id, run.id)` for immediate reads or `runs.get(run.id)` after indexing.
 `runs.create({ input: "Hello" })` is stateless. HTTP failures throw `CamelRunError` with the server code,

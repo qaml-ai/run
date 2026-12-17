@@ -89,7 +89,7 @@ export async function startStub({ port = 0, host = "127.0.0.1" } = {}) {
     if (!smokeSession && !path.startsWith("/v2/")) return error(res, 410, "V1_OPERATION_RETIRED", "The v1 API was retired");
     if (req.headers.authorization !== `Bearer ${STUB_KEY}`) return error(res, 401, "unauthorized", "Invalid API key");
     if (smokeSession) {
-      return json(res, 200, { id: "agt_smoke", key: "smoke", kind: "customer", status: "idle", agent: null, agentRevision: null });
+      return json(res, 200, { id: "agt_smoke", key: "smoke", kind: "customer", state: "idle", agent: null, agentId: null, agentName: null, agentRevision: null });
     }
     const parts = path.split("/").slice(2).map(decodeURIComponent); // after "/v2"
     const body = method === "GET" || method === "DELETE" ? {} : await readJson(req);

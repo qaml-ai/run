@@ -79,6 +79,7 @@ describe("camelrun v3", () => {
     assert.deepEqual(await json("sessions", "run", "ticket", "--data", '{"prompt":"Hi"}', "--idempotency-key", "r1"), {
       path: "/v3/sessions/ticket/runs", method: "POST", body: { prompt: "Hi", idempotencyKey: "r1" },
     });
+    assert.equal((await json("sessions", "list", "--query", "state=waiting")).path, "/v3/sessions?state=waiting");
     assert.equal((await json("sessions", "calls", "ticket", "r")).path, "/v3/sessions/ticket/runs/r/calls");
     assert.equal((await json("runs", "calls", "r", "--query", "responseOffset=1")).path, "/v3/runs/r/calls?responseOffset=1");
     assert.equal((await json("sessions", "history", "ticket")).path, "/v3/sessions/ticket/history");

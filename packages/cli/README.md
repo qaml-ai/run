@@ -34,7 +34,7 @@ camelrun v3 sessions create --data '{"agent":"help","key":"ticket-41"}'
 camelrun v3 sessions message ticket-41 --data '{"prompt":"Hello","wait":true}'
 camelrun v3 sessions history ticket-41 --query limit=10
 camelrun v3 sessions events ticket-41 --query after=0
-camelrun v3 sessions list --query agent=help --query status=waiting
+camelrun v3 sessions list --query agent=help --query state=waiting
 camelrun v3 runs calls "$RUN_ID"
 camelrun v3 --help
 ```

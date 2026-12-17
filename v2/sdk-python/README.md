@@ -47,8 +47,8 @@ async def ask(prompt: str):
 Methods match the [v3 operation names](https://github.com/qaml-ai/run/blob/main/docs/v3/README.md#all-operations).
 Pass path arguments in order and query or JSON fields as keyword arguments.
 The client converts top-level snake_case to camelCase and returns the JSON object unchanged.
-For `list_sessions(status="waiting")`, follow `nextCursor` with `cursor=` even on an empty page.
-Session statuses are `active`, `waiting`, `idle` and `deleting`.
+For `list_sessions(state="waiting")`, follow `nextCursor` with `cursor=` even on an empty page.
+Session states are `active`, `waiting`, `idle` and `deleting`.
 A missing agent or session raises `CamelRunError` with code `agent_not_found` or `session_not_found`.
 
 ## Quickstart

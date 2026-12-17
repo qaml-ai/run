@@ -29,7 +29,7 @@ def test_openapi_routes(api):
 
 def test_sessions_and_runs(api):
     api.add("POST", "/v3/agents", json_response({"id": "agent_123"}))
-    api.add("POST", "/v3/sessions", json_response({"id": "agt_a"}), json_response({"id": "agt_b"}))
+    api.add("POST", "/v3/sessions", json_response({"id": "agt_a", "agent": "support", "agentId": "agent_123", "agentName": "Support", "state": "idle"}), json_response({"id": "agt_b"}))
     api.add("GET", "/v3/sessions", json_response({"sessions": [], "nextCursor": "more"}))
     api.add("POST", "/v3/sessions/agt_a/runs", json_response({"id": "run_1", "sessionId": "agt_a"}, 202))
     api.add("GET", "/v3/runs/run_1/calls", json_response({"calls": [{"kind": "model"}]}))
@@ -38,12 +38,14 @@ def test_sessions_and_runs(api):
             agent = client.create_agent(slug="support", spend_limit_usd=5)
             assert api.body(api.requests[-1]) == {"slug": "support", "spendLimitUsd": 5}
             session = client.create_session(agent=agent["id"], key="ticket")
+            assert session["state"] == "idle"
+            assert (session["agent"], session["agentId"], session["agentName"]) == ("support", agent["id"], "Support")
             assert api.body(api.requests[-1]) == {"agent": "agent_123", "key": "ticket"}
             client.create_session(instructions="Be brief", idempotency_key="inline")
             assert api.body(api.requests[-1]) == {"instructions": "Be brief"}
             assert api.requests[-1].headers["idempotency-key"] == "inline"
-            assert client.list_sessions(status="waiting", include_system=True)["nextCursor"] == "more"
-            assert dict(api.requests[-1].url.params) == {"includeSystem": "true", "status": "waiting"}
+            assert client.list_sessions(state="waiting", include_system=True)["nextCursor"] == "more"
+            assert dict(api.requests[-1].url.params) == {"includeSystem": "true", "state": "waiting"}
             run = client.start_run(session["id"], "Hi", wait=False, idempotency_key="retry")
             assert api.body(api.requests[-1]) == {"prompt": "Hi", "wait": False, "idempotencyKey": "retry"}
             assert client.list_calls(run["id"], response_offset=3)["calls"][0]["kind"] == "model"

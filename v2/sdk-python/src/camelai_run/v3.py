@@ -11,7 +11,7 @@ from ._async_client import AsyncCamelRun as _AsyncTransport
 from ._client import CamelRun as _Transport
 from ._errors import CamelRunError as CamelRunError
 
-SessionStatus = Literal["active", "waiting", "idle", "deleting"]
+SessionState = Literal["active", "waiting", "idle", "deleting"]
 _Json = dict[str, Any]
 _Result = TypeVar("_Result")
 
@@ -66,8 +66,8 @@ class _Operations(Generic[_Result]):
         options.update(b.compact({"agent": agent, "key": key, "idempotencyKey": idempotency_key}))
         return self._send("POST", "/v3/sessions", options)
 
-    def list_sessions(self, *, status: SessionStatus | None = None, **options: Any) -> _Result:
-        return self._send("GET", "/v3/sessions", dict(options, status=status))
+    def list_sessions(self, *, state: SessionState | None = None, **options: Any) -> _Result:
+        return self._send("GET", "/v3/sessions", dict(options, state=state))
 
     def get_session(self, session: str) -> _Result:
         return self._send("GET", f"/v3/sessions/{_segment(session)}", {})

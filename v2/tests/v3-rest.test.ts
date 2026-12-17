@@ -97,11 +97,24 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
     t.after(() => v2.close());
     const agent = await v3.agents.create({ slug: "desk", model: "mock/default", builtins: [] });
     const session = await v3.sessions.create({ key: "ticket", agent: agent.id });
-    assert.equal(session.agent?.slug, agent.slug);
+    assert.equal(session.agent, agent.slug);
+    assert.equal(session.agentId, agent.id);
+    assert.equal(session.agentName, agent.name);
+    assert.equal(session.state, "idle");
     const handle = await v2.agents.get(session.key);
     assert.equal(handle.id, session.id);
     const run = await v3.runs.start(session.id, { prompt: "Hello", wait: true });
     assert.equal(run.sessionId, handle.id);
+    assert.equal(run.agent, agent.slug);
+    assert.equal(run.agentId, agent.id);
+    assert.equal(run.agentName, agent.name);
+    const detail = await v3.runs.getForSession(session.id, run.id, { include: "responses" });
+    assert.equal(typeof detail.totals?.activeTimeUsd, "number");
+    const indexed = await until(() => v3.runs.list({ agentId: agent.id }),
+      page => page.runs.some(row => row.id === run.id && row.status === "completed"), "SDK indexed run");
+    assert.equal(indexed.runs[0].runId, run.id);
+    assert.equal(indexed.runs[0].activeMs, run.usage.activeMs);
+    assert.equal((await v3.runs.listForSession(session.id)).runs[0].runId, run.id);
     assert.equal(run.status, "completed");
     const history = await v3.sessions.history(session.key);
     assert.deepEqual(history.messages, await handle.history());

@@ -2,7 +2,7 @@ import { buildQuery } from "./agent.ts";
 import { DEFAULT_BASE_URL, readEnv, throwHttpError } from "./client.ts";
 import {
   CamelRunError, type AgentEvent, type CamelRunOptions, type DefinitionConfig, type FetchLike,
-  type HistoryMessage, type RunOptions, type RunRecord, type RunResponseUsage, type RunToolCall,
+  type HistoryMessage, type RunOptions, type RunRecord, type RunResponseUsage, type RunResponseTotals, type RunToolCall,
   type RunUsage, type StatelessRunOptions,
 } from "./types.ts";
 import { v3Routes, type V3Operation } from "./v3-routes.ts";
@@ -10,7 +10,7 @@ import { v3Routes, type V3Operation } from "./v3-routes.ts";
 export { CamelRunError, v3Routes, type V3Operation };
 export type AgentId = `agent_${string}`;
 export type SessionId = `agt_${string}`;
-export type SessionStatus = "active" | "waiting" | "idle" | "deleting";
+export type SessionState = "active" | "waiting" | "idle" | "deleting";
 export type NotFoundCode = "agent_not_found" | "session_not_found";
 
 export interface Agent {
@@ -22,14 +22,20 @@ export interface Agent {
   updatedAt: number;
 }
 
-export interface Session {
+interface AgentReference {
+  agent: string | null;
+  agentId: AgentId | null;
+  agentName: string | null;
+}
+
+export interface Session extends AgentReference {
   id: SessionId;
   key: string;
   kind: "customer" | "system";
   model: string;
-  agent: Pick<Agent, "id" | "slug" | "name"> | null;
   agentRevision: number | null;
-  status: SessionStatus;
+  state: SessionState;
+  status?: "running" | "idle";
   createdAt: number;
   updatedAt: number;
 }
@@ -47,9 +53,10 @@ export type CreateSession = Omit<DefinitionConfig, "name"> & {
   idempotencyKey?: string;
 };
 export type StartRun = Omit<RunOptions, "throwOnError" | "signal"> & { prompt: string };
-export type Run = Omit<RunRecord, "agentId" | "children" | "usage"> & {
+export type Run = Omit<RunRecord, "agentId" | "children" | "usage" | "totals"> & AgentReference & {
   sessionId: SessionId;
-  usage: Omit<RunUsage, "agentMs"> & { sessionMs?: number; sessionTimeUsd?: number };
+  usage: Omit<RunUsage, "agentMs"> & { activeMs?: number; activeTimeUsd?: number };
+  totals?: (Omit<RunResponseTotals, "agentTimeUsd"> & { activeTimeUsd: number }) | null;
   children?: Array<Omit<NonNullable<RunRecord["children"]>[number], "agentId" | "agentKey"> & {
     sessionId: SessionId; sessionKey: string;
   }>;
@@ -126,7 +133,7 @@ export class CamelRunV3 {
   readonly sessions = {
     create: (body: CreateSession = {}, options?: { idempotencyKey?: string }) =>
       this.request<Session & { created: boolean; sessionToken?: string; run?: Run }>("create_session", { ...options, body }),
-    list: (query?: { agent?: string; status?: SessionStatus; includeSystem?: boolean; limit?: number; cursor?: string }) =>
+    list: (query?: { agent?: string; state?: SessionState; includeSystem?: boolean; limit?: number; cursor?: string }) =>
       this.request<{ sessions: Session[]; nextCursor: string | null }>("list_sessions", { query }),
     get: (session: string) => this.request<Session & JsonObject>("get_session", { params: { session } }),
     delete: (session: string, query?: Query) => this.request<Deletion>("delete_session", { params: { session }, query }),
@@ -140,11 +147,11 @@ export class CamelRunV3 {
   };
 
   readonly runs = {
-    create: (body: StatelessRunOptions) => this.request<Omit<Run, "sessionId" | "startedAt" | "idempotencyKey"> & { sessionId: null }>("run_stateless", { body }),
+    create: (body: StatelessRunOptions) => this.request<Omit<Run, "sessionId" | keyof AgentReference | "startedAt" | "idempotencyKey"> & { sessionId: null }>("run_stateless", { body }),
     start: (session: string, body: StartRun) => this.request<Run>("start_run", { params: { session }, body }),
-    list: (query?: Query) => this.request<{ runs: Array<JsonObject & { runId: string; sessionId: SessionId; status: Run["status"] }>;
+    list: (query?: Query) => this.request<{ runs: Array<JsonObject & AgentReference & { id: string; runId: string; sessionId: SessionId; activeMs: number; status: Run["status"] }>;
       count: number; nextCursor: string | null; truncated: boolean }>("list_runs", { query }),
-    listForSession: (session: string) => this.request<{ runs: Run[] }>("list_session_runs", { params: { session } }),
+    listForSession: (session: string) => this.request<{ runs: Array<Run & { runId: string }> }>("list_session_runs", { params: { session } }),
     summary: (query?: Query) => this.request("summarize_runs", { query }),
     get: (runId: string, query?: Query) => this.request<Run>("get_run", { params: { runId }, query }),
     getForSession: (session: string, runId: string, query?: Query) =>

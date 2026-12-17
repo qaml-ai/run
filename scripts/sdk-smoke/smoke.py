@@ -37,7 +37,7 @@ with CamelRun(base_url=BASE) as client:
 
 async def main() -> None:
     async with v3.AsyncCamelRun(base_url=BASE) as v3_client:
-        assert (await v3_client.get_session("smoke"))["status"] == "idle"
+        assert (await v3_client.get_session("smoke"))["state"] == "idle"
     async with AsyncCamelRun(base_url=BASE) as client:
         agent = await client.agents.upsert("smoke-py-async")
         run = await agent.run("async")
