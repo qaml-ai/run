@@ -529,7 +529,7 @@ it("switches from a picked day to Today with independent comparison bounds and c
   expect(status().textContent).toContain("on Dec 12, up 11% from Sat Dec 5.");
   expect(status().textContent).toContain("Spend was $1,200.00 on Dec 12.");
   await card("Spend").findByText("Spend on failed runs", {}, followup);
-  await screen.findByText("Some runs had to wait on Dec 12 because all 8 slots were busy, most recently Dec 12 at 10:59 AM.", {}, followup);
+  await screen.findByText("Some runs had to wait on Dec 12 because all 8 slots were busy, most recently at 10:59 AM.", {}, followup);
   expect(linkFor("Runs").getAttribute("href")).toBe("/console/usage?day=2026-12-12");
   const windows = () => requests("runs/summary").filter(({ params }) => !params.has("status") && !params.has("goalHit"))
     .map(({ params }) => [Number(params.get("since")), Number(params.get("until")) + 1]);
@@ -720,7 +720,7 @@ it("shows usual ranges in all four tooltips, draws the goal rate on two ticks an
 
 it("keeps Today full, mutes the six context days and excludes usual ranges from partial-day tooltips", async () => {
   const requests = start("&range=today");
-  await screen.findByText("Some runs had to wait today because all 8 slots were busy, most recently today at 10:59 AM.", {}, followup);
+  await screen.findByText("Some runs had to wait today because all 8 slots were busy, most recently at 10:59 AM.", {}, followup);
   const tips = {
     "Runs": "1,344 runs",
     "Spend": "$171.43 · $1.71 on failed runs",

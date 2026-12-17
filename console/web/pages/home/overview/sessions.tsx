@@ -106,9 +106,11 @@ function Upgrade({ live, now }: { live: LiveSessions; now: string }) {
   const today = midnight(new Date(live.now));
   const day = at >= +today ? "today" : at >= +midnight(today, -1) ? "yesterday" : formatDayLabel(at, live.now);
   const limit = live.queue.limit ?? live.busy?.limit;
+  // A one-day range already names the day.
+  const when = now === "today" || now.startsWith("on ") ? "at " + formatClock(at) : `${day} at ${formatClock(at)}`;
   return (
     <div className="mt-3.5 bg-card border flex flex-wrap items-center justify-between gap-x-6 gap-y-2 min-h-11 px-[18px] py-2.5 text-[13px]/[18px]">
-      <span>Some runs had to wait {now} because {limit ? `all ${formatCount(limit)} slots were` : "every slot was"} busy, most recently {day} at {formatClock(at)}.</span>
+      <span>Some runs had to wait {now} because {limit ? `all ${formatCount(limit)} slots were` : "every slot was"} busy, most recently {when}.</span>
       <div className="flex flex-wrap items-center gap-x-3.5 gap-y-2">
         <Button variant="outline" size="sm" render={<Link to="settings/billing" />}>Raise your limit</Button>
         <a className={inlineLinkStyle} href="mailto:support@camelai.com">Need more? Contact us</a>
