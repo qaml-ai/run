@@ -44,7 +44,8 @@ export function prepareAnalyticsSql(raw: unknown, tenantId: GuardedSqlOptions["t
   const obj = raw as Record<string, unknown>;
   for (const key of Object.keys(obj)) {
     if (key !== "sql" && key !== "limit" && !(defaultSchemaVersion && key === "schemaVersion")) {
-      throw apiError("invalid_request", "Only sql and limit are supported");
+      const versioned = defaultSchemaVersion === "v3" || (defaultSchemaVersion && Object.hasOwn(obj, "schemaVersion"));
+      throw apiError("invalid_request", versioned ? "Only sql, limit and schemaVersion are supported" : "Only sql and limit are supported");
     }
   }
   if (typeof obj.sql !== "string" || !obj.sql.trim() || obj.sql.length > SQL_MAX_QUERY_CHARS) {
@@ -69,7 +70,7 @@ function attachConsoleUrls(rows: Array<Record<string, unknown>>, origin: string,
   const agents = `${origin}/console/agents`;
   return rows.map((row) => {
     const id = version === "v3" ? row.session_id : row.agent_id;
-    const agentId = typeof id === "string" && (version !== "v3" || id.startsWith(SESSION_ID_PREFIX)) ? id : "";
+    const agentId = typeof id === "string" && (version !== "v3" || (id.startsWith(SESSION_ID_PREFIX) && id.length > SESSION_ID_PREFIX.length)) ? id : "";
     const runId = typeof row.run_id === "string" && row.run_id ? row.run_id : "";
     if (!agentId && !runId && !row.user_id && !row.actor && !row.issue_key) return row;
     const consoleUrl = agentId && runId

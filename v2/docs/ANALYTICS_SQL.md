@@ -61,7 +61,7 @@ The stored `schema_version` column still identifies the record format.
 | v2 column | v3 column | Tables | Meaning |
 | --- | --- | --- | --- |
 | `agent_id` | `session_id` | All six | Session ID (`agt_…`). In `errors`, `events` and `admission_events`, values without the session prefix become NULL. These include vendor names, funding surfaces and customer-supplied keys. |
-| `definition_slug` | `agent` | `runs`, `calls`, `errors` | Recorded Agent slug when available. No opaque Agent ID is stored. |
+| `definition_slug` | `agent` | `runs`, `calls`, `errors` | Recorded Agent slug when available. For errors with `raw_code = 'analytics_pipeline_failed'`, `agent` is NULL because the source event may store a label in place of a slug. No opaque Agent ID is stored. |
 | `agent_ms` | `session_ms` | `runs` | Same elapsed milliseconds as in v2. |
 
 All other columns and table names stay the same. Join on both session and run IDs.

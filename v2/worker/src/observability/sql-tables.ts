@@ -47,10 +47,15 @@ export function tenantLeaf(spec: SqlTableSpec, columns: readonly string[], tenan
   // Alias only the final projection so the snapshot join keeps its physical keys.
   function project(c: string, prefix = "") {
     const name = sqlColumn(c, version);
+    // Delivery failures copy event-specific labels (e.g. run_followup's live/backfill)
+    // into definition_slug even when the session ID is real.
+    if (name === "agent" && spec.logicalName === "errors") {
+      return "CASE WHEN raw_code = 'analytics_pipeline_failed' THEN NULL ELSE definition_slug END AS agent";
+    }
     // Pipeline delivery errors can carry a vendor or funding surface in agent_id.
     // Customer events may supply a key, and admission may precede a session.
     if (name === "session_id" && ["errors", "events", "admission_events"].includes(spec.logicalName)) {
-      return `CASE WHEN SUBSTR(agent_id, 1, ${SESSION_ID_PREFIX.length}) = '${SESSION_ID_PREFIX}' THEN agent_id END AS session_id`;
+      return `CASE WHEN SUBSTR(agent_id, 1, ${SESSION_ID_PREFIX.length}) = '${SESSION_ID_PREFIX}' AND LENGTH(agent_id) > ${SESSION_ID_PREFIX.length} THEN agent_id END AS session_id`;
     }
     return prefix + c + (name === c ? "" : " AS " + name);
   }

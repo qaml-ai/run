@@ -12,7 +12,7 @@ import {
 import { OPENROUTER_PRICING_URL } from "../worker/src/observability/coverage.ts";
 import { buildErrorRecord, buildCallRecord } from "../worker/src/observability/records.ts";
 import { guardAndRewriteSql, SQL_MAX_LIMIT } from "../worker/src/observability/sql-guard.ts";
-import { executeAnalyticsSql, type SqlQueryInput, type SqlQueryResponse } from "../worker/src/observability/sql-query.ts";
+import { executeAnalyticsSql, prepareAnalyticsSql, type SqlQueryInput, type SqlQueryResponse } from "../worker/src/observability/sql-query.ts";
 import { SQL_TABLE_SPECS } from "../worker/src/observability/sql-tables.ts";
 import { createMcpClient, parseMcpToolResult, parseSseJsonMessages, pkceS256 } from "./helpers/mcp-client.ts";
 import { startBasinSqlStandin } from "./helpers/basin-sql-standin.ts";
@@ -365,6 +365,38 @@ test("v3 projects tenant columns without exposing internal identities or OAuth d
     await assert.rejects(executeAnalyticsSql(env, "ours", { sql }, opts), { code });
   }
   await assert.rejects(executeAnalyticsSql(env, "ours", { sql: "SELECT * FROM runs", schemaVersion: null }), { code: "invalid_request" });
+});
+
+test("v3 errors hide pipeline labels even when a real session and Agent share the same values", async t => {
+  const authToken = crypto.randomUUID();
+  const basin = await startBasinSqlStandin({ authToken });
+  t.after(() => basin.close());
+  const env = { BASIN_SQL_ENDPOINT: basin.url, BASIN_SQL_WAREHOUSE: basin.warehouse, BASIN_SQL_AUTH_TOKEN: authToken };
+  const row = { tenant_id: "ours", agent_id: "agt_real", definition_slug: "live", ts: new Date(0).toISOString() };
+  basin.ingestErrors([
+    { ...row, record_id: "1", raw_code: "analytics_pipeline_failed" },
+    { ...row, record_id: "3", raw_code: "timeout" },
+    { ...row, record_id: "2", raw_code: "analytics_pipeline_failed", agent_id: "openai", run_id: "POST", definition_slug: "client" },
+  ]);
+  const v3 = await executeAnalyticsSql(env, "ours", {
+    sql: "SELECT session_id, agent, run_id FROM errors ORDER BY record_id", schemaVersion: "v3",
+  }, { oauth: true });
+  assert.deepEqual(v3.rows.map(r => [r.session_id, r.agent]), [["agt_real", null], [null, null], ["agt_real", "live"]]);
+  assert.match(String(v3.rows[1].consoleUrl), /\/console\/agents$/);
+  const v2 = await executeAnalyticsSql(env, "ours", { sql: "SELECT definition_slug FROM errors ORDER BY record_id" });
+  assert.deepEqual(v2.rows, [{ definition_slug: "live" }, { definition_slug: "client" }, { definition_slug: "live" }]);
+
+  basin.ingestRuns(["agt_", "support"].map(agent_id => ({ ...row, event: "admission_event", agent_id })));
+  const admissions = await executeAnalyticsSql(env, "ours", { sql: "SELECT session_id FROM admission_events", schemaVersion: "v3" });
+  assert.deepEqual(admissions.rows, [{ session_id: null }, { session_id: null }]);
+});
+
+test("SQL validation mentions schemaVersion for opted-in requests and keeps legacy and ops errors", () => {
+  const input = { sql: "SELECT * FROM runs", extra: true };
+  const legacy = { message: "Only sql and limit are supported" };
+  assert.throws(() => prepareAnalyticsSql(input, "ours", false, "v2"), legacy);
+  assert.throws(() => prepareAnalyticsSql({ sql: input.sql, schemaVersion: "v3" }, "ours"), legacy);
+  assert.throws(() => prepareAnalyticsSql({ ...input, schemaVersion: "v3" }, "ours", false, "v2"), /schemaVersion/);
 });
 
 test("nested and joined queries bind every physical table to the tenant, including shadowed names", async t => {
