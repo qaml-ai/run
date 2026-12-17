@@ -192,7 +192,10 @@ export async function undoApply(t: Agent, tenantId: string, id: string) {
   return { updatedAt: config.updatedAt, features: extractAgentFeatureKeys(config) };
 }
 
-export async function initAgent(t: Agent, incoming: InitAgentIncoming, initialRun?: { input: StartRunInput; hints?: StartRunHints }, change?: Change): Promise<{ config: AgentConfig; created: boolean; previousHistoryStores?: AgentConfig["historyStores"]; run?: RunRecord }> {
+export async function initAgent(
+  t: Agent, incoming: InitAgentIncoming, initialRun?: { input: StartRunInput; hints?: StartRunHints },
+  change?: Change, onConfigured?: (config: AgentConfig) => Promise<void>,
+): Promise<{ config: AgentConfig; created: boolean; previousHistoryStores?: AgentConfig["historyStores"]; run?: RunRecord }> {
   assertNotDeleting(t);
   t.ensureSql();
   // Headers are sealed before the config is read, so nothing awaits between the read and the write below.
@@ -514,6 +517,7 @@ export async function initAgent(t: Agent, incoming: InitAgentIncoming, initialRu
       definitionSlug: written.definition ?? "",
     })).catch(() => {}));
   }
+  if (onConfigured) await onConfigured(written);
   // An upsert usually comes just before the agent's run: its workspace VM boots now (gated; the run's own start does it
   // when the upsert carries the run).
   if (!initialRun) t.ensurePiEngine().prewarmVm(written, "upsert");

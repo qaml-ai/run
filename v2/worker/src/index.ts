@@ -1346,6 +1346,7 @@ export async function upsertKeyedAgent(
 
   const defCfg = prep.definitionConfig;
   let initResult: Awaited<ReturnType<ReturnType<typeof getAgentStub>["initAgent"]>>;
+  let initDispatched = false;
   let nativeCredentials: { previous: EgressSecretBinding[]; next: EgressSecretBinding[] } | undefined;
   /** Set once native credentials are resolved: a failure from here on removes a newly created agent (retry clean). */
   let credentialStep = false;
@@ -1427,7 +1428,7 @@ export async function upsertKeyedAgent(
 
     const resolvedVerify = await resolveAgentVerifySpec(input.verify, defCfg?.verify, existingState);
 
-    initResult = await agentStub.initAgent(
+    const initArgs: Parameters<typeof agentStub.initAgent> = [
       {
         id: prep.agentId,
         tenantId: prep.tenantId,
@@ -1482,11 +1483,21 @@ export async function upsertKeyedAgent(
             },
           }
         : undefined,
-    );
+    ];
+    initDispatched = true;
+    initResult = opts.v3
+      ? await agentStub.initV3Session(opts.v3.requestHash, ...initArgs)
+      : await agentStub.initAgent(...initArgs);
     // An AgentDO on code from before native credentials refuses a `v2` binding or drops `credentials`: never run
     // without them (lib/sandbox-policy.ts pattern).
     if (nativeCredentials) assertCredentialsConfirmed(initResult.config, nativeCredentials.next, input.credentials);
   } catch (err) {
+    // A lost init reply must not delete a committed session or release its live slot.
+    // A fresh stub can still read the receipt when the original RPC connection failed.
+    if (opts.v3 && initDispatched && !isMissingRpcMethod(err, "initV3Session")) {
+      const receipt = await getAgentStub(env, prep.agentId).hasV3SessionReceipt(opts.v3.requestHash).catch(() => null);
+      if (receipt !== false) throw err;
+    }
     // A failed credential step (or a refused `githubRepos`) removes a newly created agent, so a retry starts clean (an
     // index row without an initialized object would otherwise answer every later upsert with 404 agent_not_initialized).
     const code = extractApiError(err)?.code;
@@ -1514,9 +1525,7 @@ export async function upsertKeyedAgent(
     await cleanupClaim(true);
     throw unconfirmed;
   }
-  // Only publish a v3 creation to readers once init and all rollback checks have succeeded.
-  if (opts.v3) await tenantStub.completeV3Session(prep.agentId, opts.v3.requestHash);
-  if (!opts.compatPut && (normalizedHistoryStores !== undefined || (prep.created && defCfg?.historyStores !== undefined))) {
+  if (!opts.v3 && !opts.compatPut && (normalizedHistoryStores !== undefined || (prep.created && defCfg?.historyStores !== undefined))) {
     await syncAgentHistoryStores(
       env,
       initResult.config.tenantId,
@@ -1532,6 +1541,9 @@ export async function upsertKeyedAgent(
   const sandboxStatus = buildSpec
     ? await ensureSandboxEnvironment(env, initResult.config.tenantId, buildSpec, initResult.config.network, { retry: input.sandbox !== undefined })
     : undefined;
+
+  // Only publish a v3 creation to readers once init and all rollback checks have succeeded.
+  if (opts.v3) await tenantStub.completeV3Session(prep.agentId, opts.v3.requestHash);
 
   return {
     body: {

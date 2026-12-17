@@ -1,5 +1,6 @@
 // The tenant-local projection for v3. Keep the binding even after a definition disappears.
 // In particular a session never looks up its parent by slug after creation.
+import { getAgentStub } from "../agent/shared.ts";
 import { apiError } from "../lib/error-codes.ts";
 import { assertNoStoredCredentials } from "../v3/credential-guard.ts";
 import { headerSealState, openConfigHeaders, sealConfigHeaders } from "../lib/tool-header-seal.ts";
@@ -152,7 +153,13 @@ export async function getV3Session(t: Tenant, idOrKey: string) {
   const row = t.ctx.storage.sql.exec<Session>(
     `${sessionsSql} WHERE s.id=?1 OR s.agent_key=?1 ORDER BY s.id=?1 DESC LIMIT 1`, idOrKey,
   ).toArray()[0];
-  if (row?.v3_pending) throw apiError("session_creation_pending", "Session creation is still in progress");
+  if (row?.v3_pending) {
+    // Never infer completion from config or a run. The creator could still roll back.
+    if (!row.v3_request_hash || !await getAgentStub(t.env, row.id).hasV3SessionReceipt(row.v3_request_hash)) {
+      throw apiError("session_creation_pending", "Session creation is still in progress");
+    }
+    completeV3Session(t, row.id, row.v3_request_hash);
+  }
   return row ? { ...session(row), requestHash: row.v3_request_hash } : null;
 }
 

@@ -773,53 +773,64 @@ export async function prepareAgentUpsert(t: Tenant, params: PrepareAgentParams, 
       recordRefusalOnThrow(t, err, { origin: params.origin, runId: params.preacquireRunId, agentId: resolvedAgentId, entryKind: "agent" });
     }
   })();
-  if (txResult.slotAcquired && verifiedKey) recordFirstApiKeyRun(t, verifiedKey);
+  let openingProvider = false;
+  try {
+    if (txResult.slotAcquired && verifiedKey) recordFirstApiKeyRun(t, verifiedKey);
 
-  let prefetchedProvider: { model: string; keyScope?: string | null; credentials: ProviderCredentials | null } | undefined;
-  if (params.preacquireRunId || typeof params.input.prompt === "string") {
-    const row = txResult.sealedProviderRow;
-    try {
+    let prefetchedProvider: { model: string; keyScope?: string | null; credentials: ProviderCredentials | null } | undefined;
+    if (params.preacquireRunId || typeof params.input.prompt === "string") {
+      const row = txResult.sealedProviderRow;
+      openingProvider = true;
       prefetchedProvider = {
         model: txResult.concrete,
         keyScope: txResult.keyScope,
         credentials: row && await openProviderCredentials(t, row),
       };
-    } catch (err) {
-      if (txResult.slotAcquired && params.preacquireRunId) {
-        refundRunTokenSync(t);
-        await releaseSlot(t, params.preacquireRunId).catch(() => {});
-      }
-      throw err;
+      openingProvider = false;
     }
-  }
 
-  return {
-    tenantId: profile.id,
-    balanceUsd: profile.balanceUsd,
-    ...(typeof params.input.prompt === "string" ? { billing: billingSnapshot(t, profile, settings.starterCreditUsd, txResult.agentId) } : {}),
-    created: txResult.created,
-    agentId: txResult.agentId,
-    canReceiveAgentToken: allowAgentToken,
-    ...(allowAgentToken ? { sealedToken: txResult.sealedToken } : {}),
-    effectiveModel: txResult.concrete,
-    defaultModel: settings.defaultModel,
-    model: txResult.model,
-    ...(txResult.followsDefault && { followsDefault: true }),
-    keyScope: txResult.keyScope,
-    repoId: txResult.repoId,
-    lineage: txResult.lineage,
-    branch: txResult.branch,
-    definitionSlug: txResult.definitionSlug,
-    // Opened for the AgentDO it is copied into, which seals it again.
-    definitionConfig: txResult.defCfg && await openConfigHeaders(t.env, profile.id, txResult.defCfg),
-    slotAcquired: txResult.slotAcquired,
-    ...(txResult.activeBusyAgents !== undefined ? { activeBusyAgents: txResult.activeBusyAgents } : {}),
-    prefetchedProvider,
-    ...(verifiedKey ? { keyId: verifiedKey.auth.keyId } : {}),
-    credentialScopeChecked: true,
-    mcpCredentialScopeChecked: true,
-    githubCredentialScopeChecked: true,
-  };
+    return {
+      tenantId: profile.id,
+      balanceUsd: profile.balanceUsd,
+      ...(typeof params.input.prompt === "string" ? { billing: billingSnapshot(t, profile, settings.starterCreditUsd, txResult.agentId) } : {}),
+      created: txResult.created,
+      agentId: txResult.agentId,
+      canReceiveAgentToken: allowAgentToken,
+      ...(allowAgentToken ? { sealedToken: txResult.sealedToken } : {}),
+      effectiveModel: txResult.concrete,
+      defaultModel: settings.defaultModel,
+      model: txResult.model,
+      ...(txResult.followsDefault && { followsDefault: true }),
+      keyScope: txResult.keyScope,
+      repoId: txResult.repoId,
+      lineage: txResult.lineage,
+      branch: txResult.branch,
+      definitionSlug: txResult.definitionSlug,
+      // Opened for the AgentDO it is copied into, which seals it again.
+      definitionConfig: txResult.defCfg && await openConfigHeaders(t.env, profile.id, txResult.defCfg),
+      slotAcquired: txResult.slotAcquired,
+      ...(txResult.activeBusyAgents !== undefined ? { activeBusyAgents: txResult.activeBusyAgents } : {}),
+      prefetchedProvider,
+      ...(verifiedKey ? { keyId: verifiedKey.auth.keyId } : {}),
+      credentialScopeChecked: true,
+      mcpCredentialScopeChecked: true,
+      githubCredentialScopeChecked: true,
+    };
+  } catch (err) {
+    // The caller has no claim to clean up until this RPC returns. Only undo this
+    // unpublished creation, including its private inline parent, never a replacement.
+    if (v3) t.ctx.storage.transactionSync(() => {
+      const sql = t.ctx.storage.sql;
+      const claim = sql.exec("DELETE FROM agents_index WHERE id=? AND v3_request_hash=? AND v3_pending=1",
+        txResult.agentId, v3.requestHash);
+      if (claim.rowsWritten) sql.exec("DELETE FROM definitions WHERE v3_inline_session=?", txResult.agentId);
+    });
+    if ((v3 || openingProvider) && txResult.slotAcquired && params.preacquireRunId) {
+      refundRunTokenSync(t);
+      await releaseSlot(t, params.preacquireRunId).catch(() => {});
+    }
+    throw err;
+  }
 }
 
 /**

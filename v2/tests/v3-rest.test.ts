@@ -6,6 +6,7 @@ import { test } from "node:test";
 import { AGENT_PREFIX, STATUS, UNASSIGNED, UNTITLED_AGENT, sessionStatus, storedErrorCode, v3ErrorCode } from "../worker/src/v3/model.ts";
 import { API_ERROR_CODES } from "../worker/src/lib/error-codes.ts";
 import { project, projectResponse } from "../worker/src/v3/wire.ts";
+import type { TenantDO as FixtureTenant } from "./fixtures/v3-rest-worker.ts";
 import { agentBindings } from "./helpers/agent-bindings.ts";
 import { until } from "./helpers/run-report.ts";
 import { startAgentWorker } from "./helpers/test-worker.ts";
@@ -78,7 +79,9 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
     async function control(action: string) {
       const res = await fetch(origin + "/__v3-test", { method: "POST", body: JSON.stringify({ action, tenantId }) });
       assert.equal(res.status, 200);
-      return await res.json() as { waiting: boolean; restored: boolean };
+      return await res.json() as Awaited<ReturnType<FixtureTenant["control"]>> & {
+        runs?: Array<{ id: string; status: string }>;
+      };
     }
     return { ...client(apiKey), control };
   }
@@ -252,6 +255,48 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
     assert.equal((await api("/v3/sessions", "POST", { key: body.key })).created, true);
     assert.equal((await api("/v3/agents")).agents.length, 1);
   });
+
+  await t.test("provider opening failure releases the claim, private parent and initial run slot", async () => {
+    const { api, control, rejects } = await tenant();
+    const body = { key: "retry-provider", prompt: "hello", wait: true };
+    await control("break-provider");
+    await rejects(500, "vault_key_missing", "/v3/sessions", "POST", body);
+    assert.deepEqual((await control("poll")).counts, { sessions: 0, agents: 0, leases: 0 });
+    await control("restore-provider");
+    const session = await api("/v3/sessions", "POST", body);
+    assert.equal(session.created, true);
+    assert.equal(session.run.status, "completed");
+    assert.equal((await api("/v3/agents")).agents[0].id, session.agentId);
+    assert.equal((await api("/v3/sessions", "POST", body)).id, session.id);
+  });
+
+  for (const [key, failure] of [["interrupted", "completion RPC"], ["lost-init", "init reply"]] as const) {
+    await t.test(`a lost ${failure} recovers the session and its one prompt after eviction`, async () => {
+      const { api, control, rejects } = await tenant();
+      const { store } = await api("/v2/history-stores", "POST", { name: "Session history" });
+      const body = { key, prompt: "run once", model: "mock/default", wait: true, historyStores: [store.id] };
+      if (key === "interrupted") await control("drop-completion");
+      await rejects(503, "updating", "/v3/sessions", "POST", body);
+      const { claim, runs } = await control("restart");
+      assert.ok(claim?.pending);
+      assert.equal(runs?.length, 1);
+      assert.equal(runs![0].status, "completed");
+      // Recovery must use the durable receipt even if the completion RPC is still down.
+      const retry = await api("/v3/sessions", "POST", body);
+      assert.equal(retry.created, false);
+      assert.equal(retry.id, claim.id);
+      assert.equal(retry.agentId, claim.agentId);
+      assert.equal("sessionToken" in retry, false);
+      assert.equal((await control("poll")).claim?.pending, null);
+      assert.equal((await api("/v3/agents")).agents.length, 1);
+      assert.equal((await api("/v3/sessions")).sessions.length, 1);
+      const members = await api(`/v2/history-stores/${store.id}/agents`);
+      assert.deepEqual(members.agents.map((m: { agentId: string }) => m.agentId), [claim.id]);
+      const page = await api(`/v3/sessions/${key}/runs`);
+      assert.deepEqual(page.runs.map((r: { id: string }) => r.id), [runs![0].id]);
+      await rejects(409, "idempotency_conflict", "/v3/sessions", "POST", { ...body, prompt: "different" });
+    });
+  }
 
   await t.test("filtering by an error returned from the summary selects the original run", async () => {
     const { api, control, rejects } = await tenant();
