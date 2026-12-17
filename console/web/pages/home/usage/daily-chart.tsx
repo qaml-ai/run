@@ -1,0 +1,142 @@
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { Bar, BarChart, ReferenceLine, XAxis, YAxis, useActiveTooltipLabel } from "recharts";
+import { ChartTooltipLine, ObsChart, TONES, UsualBand, barProps, type Tone } from "@/components/obs/chart";
+import { ChartTooltip } from "@/components/ui/chart";
+import { Card } from "@/components/ui/card";
+import { formatDayLabel } from "@/lib/time-words";
+import type { UsualRange } from "@/lib/usual-range";
+import { cn } from "@/lib/utils";
+
+export type DayRow = { day: string; inRange: boolean; isToday: boolean } & Record<string, unknown>;
+export type Series = { key: string; tone: Tone; opacity?: number };
+
+/** Reports the keyboard- or pointer-active day, so Enter can pick it. */
+function ActiveDay({ onChange }: { onChange: (day: string | undefined) => void }) {
+  const label = useActiveTooltipLabel();
+  useEffect(() => onChange(label == null ? undefined : String(label)), [label, onChange]);
+  return null;
+}
+
+/**
+ * One bar a local day, stacked bottom to top in `series` order. Days outside the range are context: lighter, a tooltip
+ * only. Clicking or pressing Enter on a day inside the range picks it (or clears it when it's already picked).
+ */
+export function DailyChart<Row extends DayRow>({
+  rows, series, height, ariaLabel, tooltip, highlight, picked, onPick, usual, average, max, empty = "No runs ended on these days.",
+}: {
+  rows: Row[]; series: Series[]; height: number; ariaLabel: string; tooltip: (row: Row) => string;
+  highlight?: string[]; picked?: string; onPick?: (day: string | undefined) => void;
+  usual?: UsualRange; average?: number; max: number; empty?: string;
+}) {
+  const active = useRef<string>(undefined);
+  const [hovered, setHovered] = useState<string>();
+  const pickable = (day?: string) => !!day && !!onPick && rows.some(row => row.day === day && row.inRange);
+  const pick = (day?: string) => {
+    if (!pickable(day)) return;
+    onPick!(day === picked ? undefined : day);
+  };
+  const lit = highlight ?? (picked ? [picked] : undefined);
+  const config = Object.fromEntries(series.map(({ key, tone }) => [key, { color: TONES[tone] }]));
+  const first = rows.find(row => row.inRange)?.day;
+  const last = rows.at(-1)?.day;
+  const count = rows.length;
+  // Long ranges label every fifth day and the last, so labels never crowd.
+  const ticks = count > 14 ? rows.filter((_, i) => (i % 5 === 0 && i < count - 3) || i === count - 1).map(row => row.day) : undefined;
+  const now = rows.find(row => row.isToday) ? Date.now() : undefined;
+  const top = Math.max(max, usual?.high ?? 0, average ?? 0) * 1.08 || 1;
+  if (max <= 0) {
+    return (
+      <div className="text-muted-foreground flex items-center justify-center border border-dashed text-[13px]/5" style={{ height }}>
+        {empty}
+      </div>
+    );
+  }
+  return (
+    <div
+      className={cn("-mx-1", pickable(hovered) && "[&_.recharts-bar-rectangle]:cursor-pointer")}
+      onKeyDown={event => {
+        if ((event.key === "Enter" || event.key === " ") && pickable(active.current)) {
+          event.preventDefault();
+          pick(active.current);
+        }
+      }}
+    >
+      <ObsChart config={config} height={height} ariaLabel={ariaLabel}>
+        <BarChart data={rows} barCategoryGap="22%" margin={{ top: 4, right: 4, bottom: 0, left: 4 }}
+          onClick={state => pick(state.activeLabel == null ? undefined : String(state.activeLabel))}
+          onMouseMove={state => setHovered(state.activeLabel == null ? undefined : String(state.activeLabel))}
+          onMouseLeave={() => setHovered(undefined)}>
+          <XAxis dataKey="day" ticks={ticks} interval={ticks ? 0 : undefined}
+            tickFormatter={(day: string) => formatDayLabel(day, now)} />
+          <YAxis hide domain={[0, top]} />
+          <UsualBand range={usual} />
+          <ChartTooltip content={<ChartTooltipLine<Row> format={tooltip} />} />
+          {series.map(({ key, opacity }) => (
+            <Bar key={key} {...barProps({ highlight: lit, xKey: "day" })} dataKey={key} stackId="day"
+              fill={`var(--color-${key})`} fillOpacity={opacity} />
+          ))}
+          {average != null && first && last && (
+            <ReferenceLine segment={[{ x: first, y: average }, { x: last, y: average }]} stroke="var(--muted-foreground)"
+              strokeWidth={1} strokeDasharray="4 3" ifOverflow="extendDomain" />
+          )}
+          <ActiveDay onChange={day => { active.current = day; }} />
+        </BarChart>
+      </ObsChart>
+    </div>
+  );
+}
+
+export type KeyItem = { label: string; tone?: Tone; opacity?: number; shape?: "square" | "dash" | "diamond" };
+
+/** The chart's key: squares for bars, a dash for the average, a diamond for config changes. */
+export function Key({ items }: { items: KeyItem[] }) {
+  return (
+    <div className="text-muted-foreground flex flex-wrap items-center justify-end gap-x-4 gap-y-1 text-xs/4">
+      {items.map(({ label, tone = "ink", opacity, shape = "square" }) => (
+        <span key={label} className="inline-flex items-center gap-1.5 whitespace-nowrap">
+          {shape === "square" && <span aria-hidden="true" className="size-2" style={{ background: TONES[tone], opacity }} />}
+          {shape === "dash" && <span aria-hidden="true" className="w-3 border-t border-dashed border-current" />}
+          {shape === "diamond" && <span aria-hidden="true" className="size-2 rotate-45 border border-current" />}
+          {label}
+        </span>
+      ))}
+    </div>
+  );
+}
+
+export type Figure = { label: ReactNode; value: ReactNode; note?: ReactNode };
+
+/** The chart card: the chart on the left, its figures down the right (stacked under it on narrow screens). */
+export function ChartCard({ title, keyItems, figures, top, children, below, className }: {
+  title: string; keyItems?: KeyItem[]; figures?: Figure[]; top?: ReactNode; children: ReactNode; below?: ReactNode;
+  className?: string;
+}) {
+  return (
+    <Card className={cn("gap-0 py-0", className)}>
+      <div className={cn("grid min-w-0", figures && "lg:grid-cols-[minmax(0,1fr)_minmax(260px,320px)]")}>
+        <section aria-label={title} className="flex min-w-0 flex-col gap-3 p-5">
+          <div className="flex flex-wrap items-start justify-between gap-x-6 gap-y-2">
+            <h2 className="text-[15px]/[22px] font-semibold">{title}</h2>
+            {keyItems && <Key items={keyItems} />}
+          </div>
+          {top}
+          {children}
+          {below}
+        </section>
+        {figures && (
+          <dl className="flex flex-col border-t px-5 lg:border-t-0 lg:border-l">
+            {figures.map((figure, i) => (
+              <div key={i} className="flex flex-col border-b py-3 last:border-b-0">
+                <dt className="text-muted-foreground text-[13px]/5">{figure.label}</dt>
+                <dd className="flex flex-wrap items-baseline gap-x-2">
+                  <span className="text-xl/7 font-medium tabular-nums">{figure.value}</span>
+                  {figure.note && <span className="text-muted-foreground text-[13px]/5">{figure.note}</span>}
+                </dd>
+              </div>
+            ))}
+          </dl>
+        )}
+      </div>
+    </Card>
+  );
+}

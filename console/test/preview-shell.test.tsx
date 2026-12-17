@@ -282,7 +282,9 @@ it("keeps Home filters on every tab and copies the exact prompt for this scope",
   startPreview("usage?range=30d&agent=support-agent&day=2026-12-12");
   const nav = within(await screen.findByRole("navigation", { name: "Home" }));
   expect(nav.getByRole("link", { name: "Issues" }).textContent).toBe("Issues");
-  expect(vi.mocked(fetch).mock.calls.map(([url]) => url)).not.toContain("/console/v2/analytics/sql");
+  // The shell counts no issues through SQL. The Usage tab's own reads never touch the errors table.
+  const sql = vi.mocked(fetch).mock.calls.filter(([url]) => url === "/console/v2/analytics/sql").map(([, init]) => String(init?.body));
+  expect(sql.filter(body => /\berrors\b/.test(body))).toEqual([]);
   expect(nav.getAllByRole("link").map(link => link.getAttribute("href"))).toEqual(
     ["overview", "usage", "spend", "issues", "outcomes"].map(tab => `/console/${tab}?range=30d&agent=support-agent&day=2026-12-12`),
   );
@@ -730,9 +732,9 @@ it("uses today's full date and the team fallback, with the agent spend question 
   vi.mocked(fetch).mockImplementation((url, options) =>
     url === "/console/v2/me" ? Promise.resolve(Response.json({ tenantId: "test", name: "" })) : original(url, options));
   startPreview("spend?range=today&agent=support-agent");
-  await screen.findByText("The Spend tab is being built");
+  await screen.findByRole("heading", { name: "Spend a day" });
   await user.click(screen.getByRole("button", { name: "Copy as prompt" }));
-  const prompt = "Use the camelRun MCP server to look at my camelRun account today (Dec 14, 2026), only the \"support-agent\" agent. Break down its spend by model, person and tool, explain the wasted spend, and tell me how much of my budget it uses.";
+  const prompt = "Use the camelRun MCP server to look at my camelRun account today (Dec 14, 2026), only the \"support-agent\" agent. Break down its spend by model, person and tool, explain what its failed runs cost, and tell me how much of my monthly cap it uses.";
   expect(copy).toHaveBeenCalledWith(prompt);
   await user.click(screen.getByRole("button", { name: "Connect" }));
   expect((await screen.findByRole("dialog")).textContent).toContain(prompt);

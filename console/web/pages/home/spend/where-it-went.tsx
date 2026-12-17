@@ -1,0 +1,183 @@
+import { useState, type ReactNode } from "react";
+import { InlineLink } from "@/components/obs/inline-link";
+import { Table, TableBody, TableFrame, TableHeader, TableMeta, TableRow } from "@/components/ui/table";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { openDrawer } from "@/lib/drawers";
+import type { HomeState } from "@/lib/home-state";
+import { navigate } from "@/lib/router";
+import { formatCount, formatRunCost, formatSpend } from "@/lib/time-words";
+import { cn } from "@/lib/utils";
+import type { Breakdown, BreakdownBy, BreakdownRow } from "../usage/model";
+import { Cell, Change, Head, LinkRow, RowButton, RowLink, TableFooter, TotalRow } from "../usage/obs-table";
+import { toolRunsFilter } from "../usage/tools-view";
+import { periodWords, plural, shareWords } from "../usage/words";
+import { runsFilter } from "../usage/shared";
+
+const columnName: Record<BreakdownBy, string> = { model: "Model", agent: "Agent", person: "Person", tool: "Tool" };
+// Ink down to light grey: the five biggest rows, then Other. Red stays for failures only.
+const SHADES = [100, 76, 58, 44, 32];
+const shade = (i: number | undefined) => `color-mix(in oklab, var(--foreground) ${i === undefined ? 18 : SHADES[i]}%, var(--card))`;
+
+type Line = { name: ReactNode; meta?: ReactNode; plain: string; open?: () => void; to?: string; mono?: boolean };
+
+function line(row: BreakdownRow, state: HomeState, setBy: (by: BreakdownBy) => void, more?: () => void): Line {
+  const { window, agent } = state;
+  const agents = row.agents && (row.agents.count > 1
+    ? `${row.agents.first} and ${plural(row.agents.count - 1, "other agent", "other agents")}` : row.agents.first);
+  switch (row.kind) {
+    case "model":
+      return {
+        name: row.name, plain: row.name, mono: true,
+        meta: row.estimatedCalls ? `≈ ${plural(row.estimatedCalls, "call", "calls")} priced from token counts` : undefined,
+        open: () => openDrawer("runs", runsFilter(window.since, window.until, agent, { model: row.key })),
+      };
+    case "notModelCalls":
+      return { name: "Tools and running time", plain: "Tools and running time", meta: "Tool fees, and time agents spent working", open: () => setBy("tool") };
+    case "modelCalls":
+      return { name: "Model calls", plain: "Model calls", meta: "What the models charged for every call", open: () => setBy("model") };
+    case "runningTime":
+      return { name: "Running time", plain: "Running time", meta: "Agents at work, billed by the second, and charges not tied to one call" };
+    case "tool":
+      return {
+        name: row.name, plain: row.name, mono: true, meta: row.calls !== undefined ? plural(row.calls, "call", "calls") : undefined,
+        open: () => openDrawer("runs", toolRunsFilter(row.name, state)),
+      };
+    case "agent":
+      return {
+        name: row.name, plain: row.name, to: `agents/${encodeURIComponent(row.name)}`,
+        meta: row.runs ? `${plural(row.runs, "run", "runs")} · ${formatRunCost(row.spend / row.runs)} a run` : undefined,
+      };
+    case "noAgent":
+      return { name: "No agent", plain: "No agent", meta: ["Sessions not made from an agent", row.runs && plural(row.runs, "run", "runs")].filter(Boolean).join(" · ") };
+    case "person":
+      return {
+        name: row.name, plain: row.name, meta: row.runs !== undefined ? plural(row.runs, "run", "runs") : undefined,
+        open: () => openDrawer("person", row.name),
+      };
+    case "everyoneElse":
+      return {
+        name: "Everyone else", plain: "Everyone else", open: more,
+        meta: [row.people !== undefined && plural(row.people, "person", "people"), row.runs !== undefined && plural(row.runs, "run", "runs")].filter(Boolean).join(" · "),
+      };
+    case "noPerson":
+      return {
+        name: "Not tied to a person", plain: "Not tied to a person",
+        meta: [agents, row.runs !== undefined && plural(row.runs, "run", "runs")].filter(Boolean).join(" · "),
+      };
+  }
+}
+
+/** One bar above the table, split into the same rows: the five biggest, then Other. Hover links a segment and its row. */
+function ShareBar({ segments, total, lit, onLight }: {
+  segments: { keys: string[]; label: string; spend: number; shade?: number }[]; total: number;
+  lit?: string; onLight: (key?: string) => void;
+}) {
+  return (
+    <div role="img" aria-label="Share of spend" className="mb-3 flex h-3 w-full gap-px" onMouseLeave={() => onLight(undefined)}>
+      {segments.map(segment => {
+        const on = !lit || segment.keys.includes(lit);
+        return (
+          <Tooltip key={segment.keys.join("|")}>
+            <TooltipTrigger render={
+              <div className="h-full min-w-0.5 motion-safe:transition-opacity motion-safe:duration-[120ms]"
+                style={{ flexGrow: segment.spend, flexBasis: 0, background: shade(segment.shade), opacity: on ? 1 : 0.35 }}
+                onMouseEnter={() => onLight(segment.keys[0])} />
+            } />
+            <TooltipContent>{segment.label} · {shareWords(segment.spend, total)} · {formatSpend(segment.spend)}</TooltipContent>
+          </Tooltip>
+        );
+      })}
+    </div>
+  );
+}
+
+export function WhereItWent({ state, data, setBy, shown, onMore, onFewer }: {
+  state: HomeState; data: Breakdown; setBy: (by: BreakdownBy) => void;
+  shown: number; onMore?: () => void; onFewer?: () => void;
+}) {
+  const [lit, setLit] = useState<string>();
+  const words = periodWords(state);
+  const { rows, total, by } = data;
+  const positive = rows.filter(row => row.spend > 0).sort((a, b) => b.spend - a.spend);
+  const top = positive.slice(0, positive.length > 6 ? 5 : 6);
+  const rest = positive.filter(row => !top.includes(row));
+  const shades = new Map(top.map((row, i) => [row.key, i < 5 ? i : undefined]));
+  const lines = new Map(rows.map(row => [row.key, line(row, state, setBy, onMore)]));
+  const segments: { keys: string[]; label: string; spend: number; shade?: number }[] = [
+    ...top.map(row => ({ keys: [row.key], label: lines.get(row.key)!.plain, spend: row.spend, shade: shades.get(row.key) })),
+    ...(rest.length ? [{ keys: rest.map(row => row.key), label: "Other", spend: rest.reduce((sum, row) => sum + row.spend, 0) }] : []),
+  ];
+  const people = Math.min(shown, rows.filter(row => row.kind === "person").length);
+  const segmentOf = (key: string) => segments.find(segment => segment.keys.includes(key));
+  return (
+    <>
+      {by === "person" && data.typical && (
+        <p className="text-muted-foreground mb-3 text-[13px]/5">
+          Half of people cost under {formatSpend(data.typical.medianUnder)} · top 5% over {formatSpend(data.typical.topFivePercentOver)}
+        </p>
+      )}
+      {total.spend > 0 && <ShareBar segments={segments} total={total.spend} lit={lit} onLight={setLit} />}
+      <TableFrame>
+        <Table>
+          <TableHeader>
+            <TableRow className="hover:bg-transparent">
+              <Head>{columnName[by]}</Head>
+              <Head numeric>Share</Head>
+              <Head numeric>{words.column}</Head>
+              <Head numeric>Spend</Head>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {rows.map(row => {
+              const { name, meta, open, to, mono } = lines.get(row.key)!;
+              const segment = segmentOf(row.key);
+              const swatch = segment ? shade(segment.shade) : "transparent";
+              const label = to ? <RowLink to={to}>{name}</RowLink>
+                : open ? <RowButton onClick={open} className={cn(mono && "font-mono text-xs/5")}>{name}</RowButton>
+                : <span className={cn("block truncate text-sm/5 font-medium", mono && "font-mono text-xs/5")}>{name}</span>;
+              return (
+                <LinkRow key={row.key} lines={meta ? 2 : 1} onOpen={to ? () => navigate(to) : open}
+                  onMouseEnter={() => setLit(row.key)} onMouseLeave={() => setLit(undefined)}
+                  className={cn(lit && segmentOf(lit) === segment && segment && "bg-muted/50")}>
+                  <Cell className="max-w-0 w-full">
+                    <span className="flex min-w-0 items-start gap-2.5">
+                      <span aria-hidden="true" className="mt-1.5 size-2 shrink-0" style={{ background: swatch, outline: segment ? undefined : "1px solid var(--border)" }} />
+                      <span className="min-w-0">
+                        {label}
+                        {meta && <TableMeta>{meta}</TableMeta>}
+                      </span>
+                    </span>
+                  </Cell>
+                  <Cell numeric>{shareWords(row.spend, total.spend)}</Cell>
+                  <Cell numeric><Change current={row.spend} previous={row.previous} /></Cell>
+                  <Cell numeric>{row.estimatedCalls ? "≈ " : ""}{formatSpend(row.spend)}</Cell>
+                </LinkRow>
+              );
+            })}
+            <TotalRow>
+              <Cell>Total</Cell>
+              <Cell numeric>100%</Cell>
+              <Cell numeric><Change current={total.spend} previous={total.previous} /></Cell>
+              <Cell numeric>{formatSpend(total.spend)}</Cell>
+            </TotalRow>
+          </TableBody>
+        </Table>
+        {by === "person" && (
+          <TableFooter links={(onMore || onFewer) && (
+            <>
+              {onFewer && <InlineLink onClick={onFewer}>Show fewer</InlineLink>}
+              {onMore && <InlineLink onClick={onMore}>Show 25 more</InlineLink>}
+            </>
+          )}>
+            {formatCount(people)} of {plural(people + (rows.find(row => row.kind === "everyoneElse")?.people ?? 0), "person", "people")} shown, by spend.
+          </TableFooter>
+        )}
+        {by === "tool" && (
+          <TableFooter>
+            A tool shows here when it charges by itself, like web search. Time spent in tools is billed as running time.
+          </TableFooter>
+        )}
+      </TableFrame>
+    </>
+  );
+}
