@@ -33,7 +33,7 @@ test("console cookies proxy v3 REST reads and same-origin SQL only", async () =>
   assert.equal((await send("POST", "analytics/sql", { ...headers, origin: "https://other.example" })).status, 403);
   for (const [method, path] of [
     ["GET", "mcp"], ["POST", "mcp"], ["GET", "unknown"], ["POST", "sessions"],
-    ["DELETE", "sessions/a"], ["PATCH", "webhooks/one"], ["POST", "webhooks/one/test"],
+    ["DELETE", "sessions/a"], ["PATCH", "issues/one"], ["PATCH", "webhooks/one"], ["POST", "webhooks/one/test"],
   ] as const) assert.equal((await send(method, path)).status, 405);
   assert.equal((await send("GET", "sessions/a%2Fb")).status, 400);
   for (const [method, template] of Object.values(v3Routes)) {
