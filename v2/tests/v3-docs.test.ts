@@ -12,6 +12,11 @@ test("v3 reference and OpenAPI match every REST method and hosted MCP tool", () 
   const { paths } = JSON.parse(spec);
   for (const [name, [method, route]] of Object.entries(v3Routes)) {
     const path = route.replace(/:(\w+)/g, "{$1}");
-    assert.equal(paths[path][method.toLowerCase()].operationId, name);
+    const operation = paths[path][method.toLowerCase()];
+    assert.equal(operation.operationId, name);
+    if (method === "GET" || name === "query_sql") {
+      const { schema } = operation.responses["2XX"].content["application/json"];
+      assert.ok(schema.allOf.some((part: { $ref?: string }) => part.$ref === "#/components/schemas/ReadMetadata"), name);
+    }
   }
 });

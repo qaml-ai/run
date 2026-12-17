@@ -19,6 +19,13 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+it("uses the signed-in proxy for explicit v3 reads and retains the v2 default", async () => {
+  const fetch = vi.fn().mockImplementation(() => Promise.resolve(Response.json({})));
+  vi.stubGlobal("fetch", fetch);
+  for (const path of ["/v3/people", "/v2/me", "/me"]) await api(path);
+  expect(fetch.mock.calls.map(([url]) => url)).toEqual(["/console/v3/people", "/console/v2/me", "/console/v2/me"]);
+});
+
 it("sets data from a single read", async () => {
   vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json({ value: "First result" })));
   render(<Read />);

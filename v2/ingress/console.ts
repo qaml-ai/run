@@ -5,7 +5,7 @@
  * - Handles GitHub OAuth, Google (Gmail) OIDC (PKCE + nonce + RS256 JWKS via jose), and Email/Password sign-in/sign-up
  *   backed by the singleton `__console_accounts__` TenantDO on `env.V2` (zero Postgres)
  * - Stores an AES-256-GCM encrypted HttpOnly session cookie (`cr_console`) sealed with `CONSOLE_SESSION_SECRET`
- * - Proxies v2 and the two compatibility APIs' vault routes on `env.V2` with Bearer injection and CSRF protection (`X-Agent-Runtime-Console: 1` + same-origin)
+ * - Proxies v2, v3 reads and the two compatibility APIs' vault routes on `env.V2` with Bearer injection and CSRF protection (`X-Agent-Runtime-Console: 1` + same-origin)
  */
 
 import { isUpdatingCode, updatingError } from "../shared/updating.ts";
@@ -489,6 +489,14 @@ function isSameOriginMutation(request: Request, url: URL): boolean {
   if (origin) return origin === url.origin;
   const secFetchSite = request.headers.get("sec-fetch-site");
   return secFetchSite === "same-origin";
+}
+
+// Keep the REST + MCP catalog out of the ingress bundle. Only proxy reads of
+// these REST resources. SQL is the only read that accepts a request body.
+function isV3ConsoleRead(method: string, path: string) {
+  if (method === "POST") return path === "/v3/analytics/sql";
+  return (method === "GET" || method === "HEAD") &&
+    /^\/v3\/(?:agents|sessions|runs|people|goals|events|admission-events|me|limits|billing|usage|experiments|webhooks)(?:\/|$)/.test(path);
 }
 
 function jsonError(status: number, code: string, message: string,
@@ -1361,7 +1369,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
   }
 
   // ---- 2. Authenticated API proxy. Only vaults use the compatibility APIs. ----
-  const apiPrefix = ["/v2", "/anthropic/v1/vaults", "/openai/v1/vaults"].find(prefix =>
+  const apiPrefix = ["/v2", "/v3", "/anthropic/v1/vaults", "/openai/v1/vaults"].find(prefix =>
     [rawPathname, pathname].some(path => path === `/console${prefix}` || path.startsWith(`/console${prefix}/`)));
   if (apiPrefix) {
     const isRead = request.method === "GET" || request.method === "HEAD";
@@ -1375,6 +1383,9 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
     const targetUrl = targetPath === rawTargetPath ? rawTargetUrl : resolveSafeProxyTarget(targetPath, apiPrefix, search, url.origin);
     if (!rawTargetUrl || !targetUrl) {
       return jsonError(400, "invalid_path", "Invalid request path");
+    }
+    if (apiPrefix === "/v3" && !isV3ConsoleRead(request.method, targetUrl.pathname)) {
+      return jsonError(405, "method_not_allowed", "Only v3 REST reads are available through the console");
     }
     const loaded = await loadConsoleSession(request, env);
     if (loaded instanceof Response) return loaded;
@@ -1411,7 +1422,8 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
       }),
     );
 
-    if (canReland && session && targetPath === "/v2/me" && request.method === "GET" && upstream.status === 401) {
+    const readMe = request.method === "GET" && (targetPath === "/v2/me" || targetPath === "/v3/me");
+    if (canReland && session && readMe && upstream.status === 401) {
       const landing = await callV2AdminAccount<MemberSession>(env, url.origin, sessionPath,
         { action: "landing", accountId: session.accountId, issuedAt: issuedAt(session) });
       if (!landing.ok && landing.status !== 401) return accountError(landing);
@@ -1424,8 +1436,8 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
       }
     }
 
-    // Augment /console/v2/me with the signed-in person's profile from the encrypted session cookie
-    if (targetPath === "/v2/me" && request.method === "GET" && upstream.ok && session) {
+    // Augment the profile with the signed-in person's details from the encrypted session cookie.
+    if (readMe && upstream.ok && session) {
       const me = (await upstream.json().catch(() => null)) as Record<string, unknown> | null;
       if (me && typeof me === "object") {
         return attachCookie(Response.json(
@@ -1446,7 +1458,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
 
     const outHeaders = new Headers(upstream.headers);
     outHeaders.set("Cache-Control", "no-store");
-    if (session && request.method === "GET" && targetPath === "/v2/me" && upstream.status === 401) {
+    if (session && readMe && upstream.status === 401) {
       for (const clear of clearSessionCookies(url)) outHeaders.append("Set-Cookie", clear);
     } else if (cookie) outHeaders.append("Set-Cookie", cookie);
     return new Response(upstream.body, {

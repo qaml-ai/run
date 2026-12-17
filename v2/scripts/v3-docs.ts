@@ -28,13 +28,29 @@ const config = { instructions: text, model: text, tools: list(object()), builtin
 const sessionRef = { ...text, description: "Session ID or key" };
 const agentRef = { ...text, description: "Agent ID or slug" };
 const defaults = object({ name: text, ...config });
+const schemaVersion = { ...text, enum: ["v2", "v3"], default: "v3" };
+const nullableInt = { type: ["integer", "null"] };
+const occupancy = object({ busy: int, limit: nullableInt, queued: int }, "busy", "limit", "queued");
+const webhookEvents = { ...list(text), type: ["array", "null"] };
 const schemas = {
+  ReadMetadata: object({
+    scope: object({ filters: object(), timeRange: object({ since: nullableInt, untilExclusive: nullableInt }) }),
+    coverage: object({ source: text, sampled: flag, truncated: flag, note: text }),
+    nextCursor: { ...cursor, description: "Continuation for this read, or null. Native offsets and sequence fields are unchanged." },
+  }, "scope", "coverage", "nextCursor"),
+  Person: object({ id: text, aliases: list(text), firstSeen: nullableInt, lastSeen: nullableInt,
+    converted: flag, firstConvertedAt: nullableInt, resolvedFromAlias: cursor, runsCount: int, failedRunsCount: int, goalHitsCount: int }, "id"),
+  Goal: object({ slug: text, name: text, session: cursor, enabled: flag, matcher: object() }, "slug", "matcher"),
+  Experiment: object({ id: text, sessionId: text, sessionKey: text, lifecycle: text, state: text, candidate: object() }, "id"),
+  Webhook: object({ id: text, url: text, events: webhookEvents, enabled: flag, createdAt: int, schemaVersion }, "id", "schemaVersion"),
   Agent: object({ ...identity, config: object(config), createdAt: int, updatedAt: int }, "id", "slug", "name", "config"),
   Session: object({
     id: { ...text, pattern: "^agt_" }, key: text, state, kind: { ...text, enum: ["customer", "system"] },
     status: { ...text, enum: ["running", "idle"], description: "Runtime activity on session detail. Use state for the lifecycle." },
     ...parent,
-    agentRevision: { type: ["integer", "null"] },
+    agentRevision: nullableInt, model: text, effectiveModel: text, keyScope: cursor, repoId: cursor, branch: text,
+    createdAt: int, updatedAt: int, isRunning: flag, waitingForAnswer: flag, failedRuns24h: int,
+    lastRun: { ...object({ id: text, status: runStatus, at: int, error: object({ code: text, providerError: text }) }), type: ["object", "null"] },
     sessionToken: { ...text, readOnly: true, description: "Only on authorized creation. Keep private." },
   }, "id", "key", "state", "agent", "agentId", "agentName"),
   Deletion: object({
@@ -47,7 +63,7 @@ const schemas = {
   }, "id", "status"),
   IndexedRun: object({
     id: text, runId, sessionId: text, sessionKey: text,
-    ...parent, status: runStatus, activeMs, userId: text,
+    ...parent, status: runStatus, activeMs, userId: text, personId: text,
   }, "id", "runId", "sessionId", "agent", "agentId", "agentName", "status"),
   Calls: object({ runId: text, sessionId: text, calls: list(object({
     id: text, kind: { ...text, enum: ["model", "tool"] },
@@ -69,13 +85,50 @@ const detail = {
 const calls = { summary: "List model and tool calls", query: { responseOffset: int }, result: ref("Calls") };
 const artifacts = { summary: "Read a diff or patch", query: { kind: text, branch: text, base: text, mountPath: text, offset: int, limit: int } };
 const cancel = { summary: "Cancel an open run", result: ref("Run") };
+const range = { since: text, until: text, limit: int };
+const goal = { goal: text, goalHit: flag };
+const admission = { ...range, kind: text, session: sessionRef, origin: text, actor: text };
 const filters = {
   session: sessionRef, agent: { ...text, description: "Recorded slug, including earlier agents with the same slug." },
   agentId: { ...agentId, description: "Exact agent ID." }, agentSlug: { ...text, description: "Alias of agent." },
-  status: text, actor: text, userId: text, model: text, since: text, until: text, limit: int,
+  ...range, ...goal, status: text, actor: text, userId: text, model: text, personId: text, personFirstSeenSince: text,
+  personFirstSeenUntil: text, tool: text, errorCode: text, errorLayer: text, errorCategory: text, configHash: text,
 };
 const context = object({ summary: text, keepLast: int });
 const operations: Record<V3Operation, Operation> = {
+  get_me: { summary: "Read the current team and its activity",
+    result: object({ tenantId: text, busySessions: object({ active: int, limit: int, queued: int }) }) },
+  get_limits: { summary: "Read current rate and concurrency limits",
+    result: object({ tier: text, rateLimitRpm: int, concurrentSessions: occupancy }) },
+  get_billing: { summary: "Read billing and ledger activity", query: { detail: flag, limit: int, cursor: text },
+    result: object({ busySessions: occupancy, concurrentSessions: occupancy, recent: list(object()), usage: list(object()) }) },
+  get_usage: { summary: "Read daily usage or group by session", query: { days: int, by: { ...text, enum: ["session"] }, session: text, limit: int },
+    result: object({ days: list(object()), sessions: list(object()), otherSessions: { type: ["object", "null"] } }) },
+  list_experiments: { summary: "List experiments", result: object({ experiments: list(ref("Experiment")) }) },
+  get_experiment: { summary: "Read an experiment", result: ref("Experiment") },
+  get_experiment_results: { summary: "Compare control and candidate results", result: object({ control: object(), candidate: object() }) },
+  list_people: { summary: "List people by activity or goal",
+    query: { ...range, ...goal, cursor: text, seen: { ...text, enum: ["first", "last"], default: "last" },
+      firstSeenSince: text, firstSeenUntil: text, lastSeenSince: text, lastSeenUntil: text },
+    result: object({ people: list(ref("Person")), count: int, truncated: flag }) },
+  get_person: { summary: "Read a person by ID or alias", result: ref("Person") },
+  list_goals: { summary: "List goals", query: { session: text, enabled: flag }, result: object({ goals: list(ref("Goal")) }) },
+  get_goal: { summary: "Read a goal and its matcher", result: ref("Goal") },
+  list_customer_events: { summary: "List customer events", query: { ...range, cursor: text, name: text, actor: text, personId: text, session: text, runId: text },
+    result: object({ count: int, truncated: flag, events: list(object({ name: text, personId: text, session: cursor, properties: object() })) }) },
+  list_admission_events: { summary: "List admission events", query: { ...admission, cursor: text, errorCode: text },
+    result: object({ count: int, events: list(object({ kind: text, sessionId: text, personId: text, origin: text })) }) },
+  summarize_admission: { summary: "Group admission events", query: { ...admission, days: int, groupBy: { ...text, enum: ["kind", "session", "day"] } },
+    result: object({ groupBy: text, totals: object(), groups: list(object()) }) },
+  query_sql: { summary: "Run a read-only analytics query", body: object({ sql: text, limit: int, schemaVersion }, "sql"),
+    result: object({ rows: list(object()), columns: list(object()), count: int, cut: flag, truncated: flag }) },
+  list_webhooks: { summary: "List webhook subscriptions and delivery health", result: object({ webhooks: list(ref("Webhook")) }) },
+  create_webhook: { summary: "Subscribe a URL to team events",
+    body: object({ url: text, events: webhookEvents, schemaVersion, secret: { ...text, writeOnly: true } }, "url"),
+    result: { allOf: [ref("Webhook"), object({ secret: { ...text, readOnly: true, description: "REST creation only. Keep private." } })] } },
+  update_webhook: { summary: "Change or pause a subscription", body: object({ url: text, events: webhookEvents, enabled: flag }), result: ref("Webhook") },
+  test_webhook: { summary: "Send a webhook test", result: object({ delivery: object() }) },
+  delete_webhook: { summary: "Delete a subscription", result: object({ deleted: flag }) },
   create_agent: { summary: "Create an agent", body: object({ slug: text, name: text, ...config }, "slug"), result: ref("Agent") },
   list_agents: { summary: "List agents", result: object({ agents: list(ref("Agent")) }, "agents") },
   get_agent: { summary: "Read defaults", result: ref("Agent") },
@@ -87,8 +140,12 @@ const operations: Record<V3Operation, Operation> = {
     body: object({ key: text, agent: { ...text, description: `Agent ID or slug. Omit to create an ${UNTITLED_AGENT}.` }, ...config }),
   },
   list_sessions: {
-    summary: "Filter sessions", result: object({ sessions: list(ref("Session")), nextCursor: cursor }, "sessions"),
+    summary: "Filter sessions", result: object({
+      sessions: list(ref("Session")), total: int, complete: flag,
+      counts: object({ total: int, waitingForAnswer: int, lastRunFailed: int }), failures24h: object({ runs: int, sessions: int }),
+    }, "sessions", "total", "counts", "failures24h"),
     query: { agent: { ...text, description: `Agent ID, slug or ${UNASSIGNED}` }, state, includeSystem: flag, cursor: text,
+      prefix: text, order: { ...text, enum: ["recent", "id"], default: "recent" }, channel: text, personId: text, person: text, email: text,
       limit: { ...int, minimum: 1, maximum: 200, default: 50 } },
   },
   get_session: { summary: "Get current settings and state", result: ref("Session") },
@@ -136,6 +193,8 @@ const table = ["| HTTP | MCP tool | Action |", "| --- | --- | --- |"];
 for (const operationId of Object.keys(v3Routes) as V3Operation[]) {
   const [method, template] = v3Routes[operationId];
   const { summary, body, query, result } = operations[operationId];
+  const success = method === "GET" || operationId === "query_sql"
+    ? { allOf: [result ?? object(), ref("ReadMetadata")] } : result ?? object();
   const parameters: Schema[] = [];
   const path = template.replace(/:(\w+)/g, (_, name) => {
     const schema = name === "agent" ? agentRef : name === "session" ? sessionRef : text;
@@ -148,7 +207,7 @@ for (const operationId of Object.keys(v3Routes) as V3Operation[]) {
     operationId, summary, parameters,
     ...(body && { requestBody: { required: !!body.required || body === defaults, ...content(body) } }),
     responses: {
-      "2XX": { description: "Success", ...content(result ?? object()) },
+      "2XX": { description: "Success", ...content(success) },
       default: { description: "Request failed", ...content(ref("Error")) },
     },
   };

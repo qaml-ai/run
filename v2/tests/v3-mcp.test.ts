@@ -156,6 +156,10 @@ test("hosted MCP separates the v3 agent and session catalog from v2", async (t) 
     const result = await call(name, args, oauth);
     assert.equal(result.json.error?.code, "forbidden", name);
   };
+  for (const name of ["get_me", "get_billing", "get_limits", "get_usage", "list_people", "list_webhooks"]) {
+    await forbidden(name, {});
+  }
+  await forbidden("create_webhook", { confirm: true, url: "https://hooks.example.org/team" });
   await forbidden("create_agent", { slug: "restricted", credentials });
   await forbidden("create_session", { credentials });
   await forbidden("create_session", { agent: "helper", mcpServers });

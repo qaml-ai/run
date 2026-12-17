@@ -65,6 +65,10 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
       const res = await request(...args);
       const data = await res.json() as Record<string, any>;
       assert.ok(res.ok, `${args[1] ?? "GET"} ${args[0]}: ${res.status} ${data.error?.code}`);
+      if (args[0].startsWith("/v3/") && (args[1] ?? "GET") === "GET") {
+        assert.ok(data.scope && data.coverage, args[0]);
+        assert.ok(data.nextCursor === null || typeof data.nextCursor === "string", args[0]);
+      }
       return data;
     }
     async function rejects(status: number, code: string, ...args: Parameters<typeof request>) {
@@ -442,7 +446,7 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
   });
 
   await t.test("session tokens and legacy scopes retain their boundaries across versions", async () => {
-    const { api } = await tenant();
+    const { api, rejects } = await tenant();
     const agent = await api("/v3/agents", "POST", { slug: "shared", model: "mock/default", builtins: [] });
     const a = await api("/v3/sessions", "POST", { agent: agent.id, key: "a" });
     const b = await api("/v3/sessions", "POST", { agent: agent.id, key: "b" });
@@ -460,6 +464,15 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
     assert.equal(own.sessionId, a.id);
     const sibling = client(b.sessionToken);
     await scoped.rejects(403, "forbidden", "/v3/sessions");
+    await rejects(503, "updating", "/v3/sessions?prefix=old-index");
+    await scoped.rejects(403, "forbidden", "/v3/analytics/sql", "POST", { sql: "SELECT * FROM calls" });
+    const hook = { url: "https://hooks.example.org/team" };
+    for (const [method, path] of [["GET", ""], ["POST", ""], ["PATCH", "/id"], ["DELETE", "/id"], ["POST", "/id/test"]]) {
+      await scoped.rejects(403, "forbidden", "/v3/webhooks" + path, method, method === "GET" ? undefined : hook);
+    }
+    // The existing deferred sender gate also protects subscriptions created through v3.
+    await rejects(503, "updating", "/v3/webhooks", "POST", hook);
+    assert.deepEqual((await api("/v3/webhooks")).webhooks, []);
     await sibling.rejects(403, "forbidden", `/v3/sessions/a/runs/${own.id}/calls`);
     await sibling.rejects(404, "run_not_found", `/v3/runs/${own.id}/calls`);
     assert.equal((await scoped.api(`/v3/runs/${own.id}`)).sessionId, a.id);
@@ -554,6 +567,22 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
     assert.equal(summary.groupBy, "session");
     assert.equal(summary.scope.filters.session, s.id);
     assert.equal(summary.groups[0].sessionKey, "chat");
+    const page = await api(path + "/history?limit=1&before=latest");
+    assert.equal(page.nextCursor, String(page.nextBefore));
+    assert.ok(page.nextBefore > 0);
+    const forward = await api(path + "/history?after=0&limit=500");
+    assert.ok(forward.nextAfter > 0);
+    assert.equal(forward.nextCursor, null);
+    const first = await api(path + "/history?after=0&limit=1");
+    assert.equal(first.nextCursor, String(first.nextAfter));
+    const exact = await api(path + "/history?after=0&limit=" + forward.messages.length);
+    assert.equal(exact.nextAfter, forward.nextAfter);
+    assert.equal(exact.nextCursor, null);
+    assert.equal(exact.coverage.truncated, false);
+    const poll = await api(path + "/events?after=latest");
+    assert.ok(poll.nextAfter > 0);
+    assert.equal(poll.nextCursor, null);
+    assert.equal((await api(path + "/schedules")).nextCursor, null);
     const { calls } = await api(run + "/calls");
     assert.ok(calls.some((c: { kind: string }) => c.kind === "model"));
     assert.ok(calls.some((c: { kind: string }) => c.kind === "tool"));

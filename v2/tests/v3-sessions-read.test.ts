@@ -1,0 +1,126 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { agentBindings } from "./helpers/agent-bindings.ts";
+import { createMcpClient } from "./helpers/mcp-client.ts";
+import { until } from "./helpers/run-report.ts";
+import { startAgentWorker } from "./helpers/test-worker.ts";
+
+test("v3 session search, counts and last run agree with the tenant directory", { timeout: 90_000 }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), "v3-session-reads-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const worker = await startAgentWorker(dir, {
+    name: "v3-session-reads", main: "fixtures/obs-errors-calls-worker.ts",
+    vars: { VAULT_SECRET: "v3-test-fixture", DEFAULT_MODEL: "mock/default", ALLOW_MOCK_MODELS: "1" },
+    ...agentBindings({ lineage: true, buckets: true, codemode: true }),
+  });
+  t.after(() => worker.dispose());
+  const origin = (await worker.url).origin;
+  const init = await fetch(origin + "/__obs-test/init", { method: "POST" });
+  assert.equal(init.status, 200);
+  const { apiKey } = await init.json() as { apiKey: string };
+  const mcp = createMcpClient({ defaultBearer: apiKey, send: init => fetch(origin + "/v3/mcp", { ...init, method: "POST" }) });
+  async function api(path: string, method = "GET", body?: object, status?: number) {
+    const res = await fetch(origin + path, {
+      method, headers: { authorization: "Bearer " + apiKey, "content-type": "application/json" },
+      body: body && JSON.stringify(body),
+    });
+    const result = await res.json() as Record<string, any>;
+    assert.ok(status === undefined ? res.ok : res.status === status, path + " " + res.status + " " + result.error?.code);
+    return result;
+  }
+  const list = (q = "") => api("/v3/sessions?" + q);
+  await api("/v3/agents", "POST", { slug: "support", model: "mock/default", builtins: ["human"] });
+  const open = (key: string) => api("/v3/sessions", "POST", { key, agent: "support" });
+  const a = await open("case_11");
+  const b = await open("Case_12");
+  await open("caseX10");
+  const channel = await api("/v2/channels", "POST", { kind: "http" });
+  const channelPrefix = "ch_" + channel.id.replace(".", "_") + "_";
+  const fromChannel = await open(channelPrefix + "customer");
+  const empty = await list("channel=" + channel.id);
+  assert.equal(empty.sessions[0].id, fromChannel.id);
+  assert.equal(empty.sessions[0].lastRun, null);
+  assert.equal(empty.complete, true);
+
+  const failure = await api("/v3/sessions/case_11/runs", "POST", {
+    actor: "channel:email:one@example.org", prompt: "[FAIL:deliberate failure]", wait: true,
+  });
+  assert.equal(failure.status, "failed");
+  const waiting = await api("/v3/sessions/Case_12/runs", "POST", {
+    actor: "web:two", prompt: 'Choose [CALL:ask_human {"question":"A or B?"}]', wait: true,
+  });
+  assert.equal(waiting.status, "input_required");
+  await until(() => list(), p => p.counts.waitingForAnswer === 1 && p.counts.lastRunFailed === 1, "both run reports");
+  await api("/v2/users/customer/aliases", "POST", { aliases: ["channel:email:one@example.org", "web:two"] });
+  const runs = await api("/v3/runs?personId=customer&personFirstSeenSince=0");
+  assert.equal(runs.scope.filters.personId, "customer");
+  assert.equal(runs.scope.filters.personFirstSeenSince, 0);
+  assert.equal(runs.runs[0].personId, "customer");
+  assert.equal(runs.runs[0].userId, "customer");
+  const summary = await mcp.call("summarize_runs", { groupBy: "personId", personId: "customer" });
+  assert.equal(summary.json.groupBy, "personId");
+  assert.equal(summary.json.scope.groupBy, "personId");
+  assert.equal(summary.json.totals.distinctPeople, 1);
+  assert.equal(summary.json.counts.distinctPeople, 1);
+  assert.equal(summary.json.groups[0].key, "customer");
+  assert.equal(summary.json.nextCursor, null);
+  await api("/v3/runs?personId=customer&userId=other", "GET", undefined, 400);
+  const opts = "order=id&agent=support&prefix=CASE_&personId=customer";
+  const page = await list(opts + "&limit=1");
+  assert.equal(page.total, 2);
+  assert.equal(page.complete, false);
+  assert.deepEqual(page.counts, { total: 2, waitingForAnswer: 1, lastRunFailed: 1 });
+  assert.deepEqual(page.failures24h, { runs: 1, sessions: 1 });
+  assert.equal(page.scope.filters.personId, "customer");
+  assert.equal(page.coverage.truncated, true);
+  const tail = await list(opts + "&limit=1&cursor=" + page.nextCursor);
+  assert.equal(tail.nextCursor, null);
+  assert.equal(tail.coverage.truncated, false);
+  assert.deepEqual([page.sessions[0].id, tail.sessions[0].id], [a.id, b.id].sort());
+  const v2 = await api("/v2/agents");
+  const rows = (await list(opts)).sessions;
+  for (const session of rows) {
+    const old = v2.agents.find((r: { id: string }) => r.id === session.id);
+    for (const field of ["effectiveModel", "keyScope", "repoId", "branch", "failedRuns24h"]) {
+      assert.ok(field in session);
+      assert.equal(session[field], old[field]);
+    }
+    assert.equal(session.isRunning, old.running);
+    assert.equal(session.waitingForAnswer, old.needsInput);
+    assert.deepEqual(session.lastRun, old.latestRun);
+    assert.ok(!("latestRun" in session || "running" in session || "needsInput" in session || "live" in session));
+  }
+  const failed = (await list("prefix=" + a.id.toUpperCase())).sessions[0];
+  assert.equal(failed.lastRun.id, failure.id);
+  assert.ok(failed.lastRun.error.code);
+  assert.equal(failed.failedRuns24h, 1);
+  assert.equal((await list("person=web:two&state=waiting")).sessions[0].id, b.id);
+  assert.equal((await list("person=one@example.org")).total, 2);
+  const mcpPage = await mcp.call("list_sessions", { email: "ONE@example.org", order: "id", prefix: "Case_" });
+  assert.equal(mcpPage.isError, false);
+  assert.deepEqual(mcpPage.json.sessions, rows);
+  assert.equal(mcpPage.json.nextCursor, null);
+  assert.equal((await list("channel=http")).sessions[0].id, fromChannel.id);
+  assert.equal((await list("channel=http&personId=customer")).total, 0);
+  assert.equal((await list("channel=unknown")).total, 0);
+  await open(channelPrefix + "shared");
+  await open(channelPrefix + "uh_" + "a".repeat(64));
+  await open(channelPrefix + "console-test_1234567890");
+  const channelPage = await list("channel=http&prefix=ch_&limit=3");
+  assert.equal(channelPage.total, 4);
+  assert.equal(channelPage.counts.total, 3);
+  assert.ok(channelPage.nextCursor);
+  const oldCounts = (await api("/v2/agents")).counts;
+  assert.deepEqual((await list()).counts, {
+    total: oldCounts.total, waitingForAnswer: oldCounts.needsInput, lastRunFailed: oldCounts.latestFailed,
+  });
+  for (const q of ["order=bad", "channel=", "personId=customer&email=a@b", "person=", "email=bad"]) {
+    await api("/v3/sessions?" + q, "GET", undefined, 400);
+  }
+  await api("/v2/users/customer", "DELETE");
+  assert.equal((await list("email=one@example.org")).total, 0);
+  assert.equal((await list("personId=customer")).total, 0);
+});

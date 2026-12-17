@@ -106,6 +106,22 @@ The page size defaults to 50 and accepts a `limit` up to 200. State filters
 apply within each page. Even after an empty page, pass `nextCursor` as `cursor`
 with the same filters until there is no next cursor.
 
+Session lists accept `prefix` (case-insensitive key or ID prefix), `order=recent`
+(the default) or `order=id`, and `channel` (channel ID, kind or adapter).
+Use one of `personId`, `email` or `person` (ID or email) to match participants.
+The lookup uses indexed run actors and their current aliases within this team.
+An email match describes a recorded actor. It does not verify who sent a message.
+
+Each row includes `effectiveModel`, `keyScope`, `repoId`, `branch`, `isRunning`,
+`waitingForAnswer`, `failedRuns24h` and `lastRun`. The last run has `id`, `status`,
+`at` and an optional `error`. Before the first report it is null. These fields
+come from the tenant index and can lag the live `state`.
+
+`total` counts indexed matches before the live state filter. `counts.total`,
+`counts.waitingForAnswer` and `counts.lastRunFailed` also exclude channel test
+sessions. `failures24h.runs` and `failures24h.sessions` cover the whole account.
+`complete` means the first page covered all matches.
+
 ## Runs and calls
 
 - `POST /v3/sessions/{session}/messages` and `POST /v3/sessions/{session}/runs`
@@ -124,7 +140,9 @@ with the same filters until there is no next cursor.
   `agent=help` includes earlier agents that used that slug. Use
   `agentId=agent_59a8775d979843338bfa31ebee9f5930` to select just one.
   Use `GET /v3/runs/summary?groupBy=session` for totals by session or
-  `groupBy=userId` for totals by user.
+  `groupBy=personId` for totals by person. Filter by `personId`,
+  `personFirstSeenSince` or `personFirstSeenUntil`. Existing `userId` filters,
+  fields and grouping remain available.
 - `usage.activeMs` measures time spent running in milliseconds. Indexed runs
   expose `activeMs` at the top level. Add `?include=responses` to a run detail
   request to see the corresponding charge in `totals.activeTimeUsd`.
@@ -134,6 +152,58 @@ with the same filters until there is no next cursor.
 - `POST /v3/runs` takes `input` for one stateless run. It creates no session.
 - Events are JSON pages. Use the [v2 API](../../v2/docs/API_V2.md) for live
   streams and details of shared config fields, run options, schedules and limits.
+
+## Reading pages
+
+Every successful GET and analytics SQL reply includes three fields alongside
+the result. `scope` identifies the selection. `coverage` describes its source
+and any truncation. `nextCursor` is a string or explicitly `null` when there
+is no continuation. A truncated summary or SQL result can have no cursor.
+
+Pass a list cursor as `cursor` with the same filters. For history use `before`
+or `after` in the original direction, for session events use `after`, for run
+receipts and calls use `responseOffset`, and for artifacts use `offset`.
+The original numeric fields remain available, including `nextAfter` for polling.
+The session run window contains open runs and up to 64 settled runs. Its
+`cursor` is an event sequence. Page through `/v3/runs` for older indexed runs.
+
+## Team reads
+
+- `/v3/people` returns `people` with an `id`, aliases and activity. Use
+  `seen=first` or `seen=last` (default) with `since` and `until`. You can also
+  supply `firstSeenSince`, `firstSeenUntil`, `lastSeenSince` and `lastSeenUntil`
+  directly. People accept `goal` and `goalHit` filters.
+- `/v3/goals` accepts `session` and `enabled`. `/v3/events` lists customer
+  events by `name`, `actor`, `personId`, `session` or `runId`. Customer
+  properties and matcher values pass through unchanged.
+- `/v3/admission-events` accepts `session`, `kind` (comma-separated, including
+  `session_busy`), `origin`, `actor` and `errorCode`. Its summary groups by
+  `kind`, `session` or `day`. Indexed time filters include the `until`
+  millisecond. Scope reports the exclusive end of the interval.
+- `/v3/me` reports `busySessions.active`, `limit` and `queued`. `/v3/limits`
+  returns `tier`, `rateLimitRpm` and `concurrentSessions` with `busy`, `queued`
+  and a nullable `limit`. Use `/v3/billing?detail=false` for a compact balance
+  or `/v3/usage?by=session` for the usage breakdown. A single-session usage
+  query takes a session ID in `session`.
+- `/v3/experiments` lists experiments with `sessionId` and `sessionKey`. Append
+  the experiment ID for detail and `/results` to compare both arms.
+
+### Analytics and webhooks
+
+`POST /v3/analytics/sql` and `query_sql` default to the [v3 SQL schema](../../v2/docs/ANALYTICS_SQL.md).
+For example, send `{"sql":"SELECT session_id, run_id, agent FROM runs LIMIT 10"}`.
+The tables are `runs`, `calls`, `errors`, `admission_events`, `outcomes` and
+`events`. SQL column names and values pass through unchanged.
+
+`POST /v3/webhooks` takes `url`, optional `events` and an optional REST-only
+`secret`. The default delivery schema is v3. During the sender rollout,
+creation can return `503 updating`. Retry after `Retry-After`. Lists report the
+actual `schemaVersion` of each subscription, including v2. The schema is immutable.
+Both SQL and webhook creation accept an explicit `schemaVersion` of `v2` or `v3`.
+
+For MCP, pass `confirm: true` when creating or deleting a webhook or changing its
+destination or event filters. Signing secrets are never accepted or returned
+over MCP. Use REST to obtain a generated secret at creation.
 
 ## Access and errors
 
@@ -146,6 +216,10 @@ With OAuth, the `agents` grant covers plain configurations, session creation and
 Also grant `credential:write` to attach or detach stored credentials, to change or
 delete defaults that use them, or to create or fork a session that inherits them.
 This includes credential references for MCP servers and GitHub repositories.
+
+Session tokens cannot query team data or manage webhooks. People, profile,
+billing, limits and usage require a team key. OAuth SQL uses the same column
+restrictions as v2.
 
 HTTP errors have `error.code` and `error.message`. A missing agent returns
 `404 agent_not_found`, a missing session `404 session_not_found`.
@@ -162,6 +236,26 @@ MCP omits session tokens. The OpenAPI operation IDs match the tool names.
 
 | HTTP | MCP tool | Action |
 | --- | --- | --- |
+| `GET /v3/me` | `get_me` | Read the current team and its activity |
+| `GET /v3/limits` | `get_limits` | Read current rate and concurrency limits |
+| `GET /v3/billing` | `get_billing` | Read billing and ledger activity |
+| `GET /v3/usage` | `get_usage` | Read daily usage or group by session |
+| `GET /v3/experiments` | `list_experiments` | List experiments |
+| `GET /v3/experiments/{id}` | `get_experiment` | Read an experiment |
+| `GET /v3/experiments/{id}/results` | `get_experiment_results` | Compare control and candidate results |
+| `GET /v3/people` | `list_people` | List people by activity or goal |
+| `GET /v3/people/{personId}` | `get_person` | Read a person by ID or alias |
+| `GET /v3/goals` | `list_goals` | List goals |
+| `GET /v3/goals/{slug}` | `get_goal` | Read a goal and its matcher |
+| `GET /v3/events` | `list_customer_events` | List customer events |
+| `GET /v3/admission-events` | `list_admission_events` | List admission events |
+| `GET /v3/admission-events/summary` | `summarize_admission` | Group admission events |
+| `POST /v3/analytics/sql` | `query_sql` | Run a read-only analytics query |
+| `GET /v3/webhooks` | `list_webhooks` | List webhook subscriptions and delivery health |
+| `POST /v3/webhooks` | `create_webhook` | Subscribe a URL to team events |
+| `PATCH /v3/webhooks/{id}` | `update_webhook` | Change or pause a subscription |
+| `POST /v3/webhooks/{id}/test` | `test_webhook` | Send a webhook test |
+| `DELETE /v3/webhooks/{id}` | `delete_webhook` | Delete a subscription |
 | `POST /v3/agents` | `create_agent` | Create an agent |
 | `GET /v3/agents` | `list_agents` | List agents |
 | `GET /v3/agents/{agent}` | `get_agent` | Read defaults |

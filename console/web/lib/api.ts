@@ -9,7 +9,7 @@ export const V2_API_BASE = "/console/v2";
 
 export function v2Path(path: string): string {
   if (path.startsWith("/console/")) return path;
-  if (path.startsWith("/v2/")) return `/console${path}`;
+  if (path.startsWith("/v2/") || path.startsWith("/v3/") || path === "/v3") return `/console${path}`;
   if (path === "/v2") return V2_API_BASE;
   return `${V2_API_BASE}${path.startsWith("/") ? path : `/${path}`}`;
 }

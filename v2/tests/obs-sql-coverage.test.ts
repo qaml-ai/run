@@ -783,6 +783,25 @@ test("E2E Worker -> SQL tenant isolation, v7 event coverage, byte/row caps, and 
       consoleUrl: `${origin}/console/agents/${agentId}/runs?run=${runId}`,
     }));
     assert.deepEqual((await call("query_sql", v3)).json.rows, sessions.json.rows);
+    const native = createMcpClient({
+      send: init => fetch(origin + "/v3/mcp", { method: "POST", ...init }),
+      defaultBearer: tenantA.apiKey,
+    });
+    const sqlPath = "/v3/analytics/sql";
+    const defaultQuery = { sql: v3.sql };
+    const nativeHttp = await req("POST", sqlPath, defaultQuery);
+    assert.equal(nativeHttp.status, 200);
+    const nativeTool = await native.call("query_sql", defaultQuery);
+    for (const result of [nativeHttp.json, nativeTool.json]) {
+      assert.deepEqual(result.rows, sessions.json.rows);
+      assert.equal(result.nextCursor, null);
+      assert.equal(result.scope.tenantId, tenantA.tenantId);
+      assert.equal(result.coverage.source, "iceberg");
+    }
+    const oldQuery = { sql: "SELECT agent_id FROM runs" };
+    assert.equal((await req("POST", sqlPath, oldQuery)).status, 400);
+    assert.equal((await req("POST", sqlPath, { ...oldQuery, schemaVersion: "v2" })).status, 200);
+    assert.equal((await req("POST", sqlPath, { ...oldQuery, schemaVersion: "other" })).status, 400);
     const ambiguous = { sql: join.sql.replace("*", "run_id") };
     const badHttp = await req("POST", "/v2/analytics/sql", ambiguous);
     const badMcp = await call("query_sql", ambiguous);
@@ -816,6 +835,11 @@ test("E2E Worker -> SQL tenant isolation, v7 event coverage, byte/row caps, and 
     assert.equal(bigSql.json.truncated, true);
     assert.ok(bigSql.json.count > 0 && bigSql.json.count < 120);
     assert.ok(Buffer.byteLength(JSON.stringify(bigSql.json)) <= 40_000);
+
+    const nativeBig = await native.call("query_sql", { sql: "SELECT session_id, error_summary FROM errors LIMIT 120" });
+    assert.ok(nativeBig.json.coverage.truncated && nativeBig.json.cut);
+    assert.ok(Buffer.byteLength(nativeBig.text) <= 40_000);
+    assert.equal(nativeBig.json.nextCursor, null);
 
     // Verify Ask 7 metadata on REST + MCP for query_runs, summarize_runs, query_issues!
     const runsRest = await req("GET", `/v2/runs?agent=${agentId}`);

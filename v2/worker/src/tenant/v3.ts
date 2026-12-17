@@ -4,16 +4,21 @@ import { getAgentStub } from "../agent/shared.ts";
 import { apiError } from "../lib/error-codes.ts";
 import { assertNoStoredCredentials } from "../v3/credential-guard.ts";
 import { headerSealState, openConfigHeaders, sealConfigHeaders } from "../lib/tool-header-seal.ts";
-import { isAgentId, newAgentId, newAgentSlug, UNASSIGNED, UNTITLED_AGENT } from "../v3/model.ts";
+import { isAgentId, newAgentId, newAgentSlug, UNASSIGNED, UNTITLED_AGENT, v3ErrorCode } from "../v3/model.ts";
 import type { AgentUpsertInput } from "../types.ts";
 import { requireProfile } from "./accounts.ts";
-import { definitionForRpc, normalizeDefinitionConfig } from "./agents.ts";
+import { agentListMapper, agentPrefixFilter, definitionForRpc, normalizeDefinitionConfig, type AgentIndexRow } from "./agents.ts";
 import type { Tenant } from "./context.ts";
+import { starterModelSettings } from "./ledger.ts";
+import { listedAgentSql, readAgentFailures24h } from "./ops.ts";
 import { parsePaginationCursor } from "./shared.ts";
 
 export interface V3AgentOptions { id?: string; name?: string; updatedAt?: number; withoutCredentials?: boolean }
 export interface V3SessionOptions { agentId?: string; requestHash: string; withoutCredentials?: boolean }
-export interface V3ListOptions { agent?: string; includeSystem?: boolean; limit?: number; cursor?: string }
+export interface V3ListOptions {
+  agent?: string; includeSystem?: boolean; limit?: number; cursor?: string;
+  prefix?: string; order?: "id" | "recent"; channel?: string; personId?: string; email?: string;
+}
 
 type Definition = {
   slug: string; config_json: string; created_at: number; updated_at: number;
@@ -122,12 +127,12 @@ export function createInlineAgent(t: Tenant, sessionId: string, stored: AgentUps
   return row;
 }
 
-type Session = {
-  id: string; agent_key: string; model: string; created_at: number; updated_at: number;
+type Session = AgentIndexRow & {
   v3_system: number; v3_agent_id: string | null; v3_revision: number | null;
   v3_slug: string | null; name: string | null; v3_request_hash: string | null; v3_pending: number | null;
 };
 const sessionsSql = `SELECT s.id, s.agent_key, s.model, s.created_at, s.updated_at, s.v3_system, s.v3_deleting, s.last_run_status,
+  s.key_scope, s.repo_id, s.branch, s.definition_slug, s.last_run_id, s.last_run_at, s.last_run_error_code, s.last_run_provider_error,
   s.v3_agent_id, COALESCE(s.v3_slug, s.definition_slug) AS v3_slug, s.v3_revision, s.v3_request_hash, s.v3_pending, COALESCE(d.v3_name, s.v3_name, s.v3_slug) AS name
   FROM agents_index s LEFT JOIN definitions d ON s.v3_agent_id=d.v3_id`;
 
@@ -164,31 +169,89 @@ export async function getV3Session(t: Tenant, idOrKey: string) {
 }
 
 export async function listV3Sessions(t: Tenant, opts: V3ListOptions) {
-  requireProfile(t);
+  const { defaultModel } = starterModelSettings(t, requireProfile(t));
+  const now = Date.now();
+  const sql = t.ctx.storage.sql;
   const limit = Math.min(200, Math.max(1, Math.floor(opts.limit ?? 50)));
   const offset = parsePaginationCursor(opts.cursor);
   const where = ["s.v3_pending IS NULL", opts.includeSystem ? "1" : "s.v3_system=0"];
   const args: string[] = [];
+  if (opts.prefix) where.push(agentPrefixFilter(opts.prefix, args, "s."));
   if (opts.agent === UNASSIGNED) where.push("s.v3_agent_id IS NULL");
   else if (opts.agent !== undefined) {
     where.push("s.v3_agent_id=?");
     // Filtering by the immutable id continues to work after deletion.
     args.push(findAgent(t, opts.agent)?.v3_id ?? opts.agent);
   }
+  if (opts.channel) {
+    // Both existing sessions bound to a channel and conversation keys made by channels/agents.ts.
+    // The key range ends at the character after "_" so underscores stay literal.
+    where.push(`s.id IN (
+      WITH channels_selected AS (
+        SELECT agent_id, 'ch_' || replace(id, '.', '_') AS root FROM channels WHERE ? IN (id, kind, adapter)
+      )
+      SELECT agent_id FROM channels_selected WHERE agent_id IS NOT NULL
+      UNION ALL SELECT a.id FROM channels_selected c JOIN agents_index a
+        ON a.agent_key >= c.root || '_' AND a.agent_key < c.root || char(96)
+    )`);
+    args.push(opts.channel);
+  }
+  if (opts.personId || opts.email) {
+    // Resolve current aliases before paging, even if a large rebind left stale runs_index.user_id
+    // values. Only tenant-local run actors establish participation. Never search prompts or profiles.
+    const identities = new Set([opts.personId ?? opts.email!]);
+    if (opts.email) {
+      const address = opts.email.toLowerCase();
+      for (const prefix of ["", "email:", "channel:email:", "channel:http:"]) identities.add(prefix + address);
+    }
+    where.push(`s.id IN (
+      WITH people AS (
+        SELECT COALESCE(a.user_id, j.value) AS id FROM json_each(?) j LEFT JOIN obs_user_aliases a ON a.actor=j.value
+      ), actors AS (
+        SELECT id FROM people UNION SELECT actor FROM obs_user_aliases WHERE user_id IN (SELECT id FROM people)
+      )
+      SELECT agent_id FROM runs_index WHERE actor != '' AND actor IN (SELECT id FROM actors)
+      UNION ALL SELECT agent_id FROM runs_index WHERE actor='' AND user_id != '' AND user_id IN (SELECT id FROM people)
+    )`);
+    args.push(JSON.stringify([...identities]));
+  }
+  const filter = where.join(" AND ");
+  const order = (alias: string) => opts.order === "id" ? `${alias}.id ASC` : `${alias}.updated_at DESC, ${alias}.id DESC`;
+  // The cursor walks every indexed match. As in v2, console counts exclude channel test sessions (V2-L26).
+  const { matches: total, ...counts } = sql.exec<{ matches: number; total: number; waitingForAnswer: number; lastRunFailed: number }>(
+    `WITH matched AS (SELECT s.id, s.last_run_status, ${listedAgentSql("s.agent_key")} AS listed FROM agents_index s WHERE ${filter})
+     SELECT COUNT(*) AS matches, COUNT(*) FILTER (WHERE listed) AS total,
+       COUNT(*) FILTER (WHERE last_run_status='input_required' AND listed) AS waitingForAnswer,
+       COUNT(*) FILTER (WHERE last_run_status='failed' AND listed
+         AND id NOT IN (SELECT agent_id FROM active_leases WHERE expires_at > ?)) AS lastRunFailed
+     FROM matched`, ...args, now,
+  ).one();
   // Check only this page. Local turns are admitted (lease or queue) before acknowledgment.
   // A parked workflow can outlive its run, and a second report can overtake a pending input.
-  const rows = t.ctx.storage.sql.exec<Session & { live: number | null }>(
-    `WITH page AS (${sessionsSql} WHERE ${where.join(" AND ")} ORDER BY s.updated_at DESC, s.id DESC LIMIT ? OFFSET ?)
+  const rows = sql.exec<Session & { live: number | null }>(
+    `WITH page AS (${sessionsSql} WHERE ${filter} ORDER BY ${order("s")} LIMIT ? OFFSET ?)
      SELECT p.*, (p.v3_deleting OR p.last_run_status IN ('running','input_required')
        OR p.id IN (SELECT agent_id FROM active_leases)
        OR EXISTS (SELECT 1 FROM admission_queue WHERE agent_id=p.id AND state='queued')
        OR EXISTS (SELECT 1 FROM runs_index WHERE agent_id=p.id AND status='input_required')
        OR EXISTS (SELECT 1 FROM workflow_agents WHERE agent_id=p.id AND v3_mark IS NOT '')) AS live
-     FROM page p ORDER BY p.updated_at DESC, p.id DESC`,
-    ...args, limit + 1, offset,
+     FROM page p ORDER BY ${order("p")}`,
+    ...args, limit, offset,
   ).toArray();
-  const sessions = rows.slice(0, limit).map(row => ({ ...session(row), live: !!row.live }));
-  return { sessions, nextCursor: rows.length > limit ? String(offset + limit) : null };
+  const mapRow = agentListMapper(t, defaultModel, now);
+  const { counts: failed, failures24h } = readAgentFailures24h(t);
+  const sessions = rows.map(row => {
+    const { effectiveModel, keyScope, repoId, branch, running, latestRun, needsInput } = mapRow(row);
+    if (latestRun?.error) latestRun.error.code = v3ErrorCode(latestRun.error.code);
+    return {
+      ...session(row), live: !!row.live, effectiveModel, keyScope, repoId, branch,
+      isRunning: running, waitingForAnswer: needsInput, lastRun: latestRun, failedRuns24h: failed.get(row.id) ?? 0,
+    };
+  });
+  return {
+    sessions, total, counts, failures24h: { runs: failures24h.runs, sessions: failures24h.agents },
+    nextCursor: offset + limit < total ? String(offset + limit) : null,
+  };
 }
 
 export async function v3RunSession(t: Tenant, runId: string) {

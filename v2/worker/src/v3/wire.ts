@@ -7,7 +7,12 @@ const names = new Map(Object.entries({
   sourceAgentId: "sourceSessionId", agentMs: "activeMs", agentTimeUsd: "activeTimeUsd",
   agent: "session", definition: "agent", definitionSlug: "agent", definitionId: "agentId", definitionName: "agentName",
 }));
-const records = new Set(["runs", "run", "lastRun", "children", "groups", "scope", "filters", "events", "usage", "totals", "forkedFrom"]);
+const records = new Set(["runs", "run", "lastRun", "children", "groups", "scope", "filters", "events", "usage", "totals", "counts", "conversion", "forkedFrom"]);
+const people = {
+  userId: "personId", userFirstSeenSince: "personFirstSeenSince", userFirstSeenUntil: "personFirstSeenUntil",
+  distinctUsers: "distinctPeople", eligibleUsers: "eligiblePeople", convertedUsers: "convertedPeople",
+  userConversionRate: "personConversionRate",
+};
 const sessionUrl = (url: string) => url.replace(/^\/v2\/agents\//, "/v3/sessions/");
 
 function errorView(error: Record<string, unknown>) {
@@ -55,6 +60,10 @@ export function project(value: object, owner?: Owner): Record<string, unknown> {
     }
     return [names.get(key) ?? key, item];
   }));
+  // Keep the original v3 user fields alongside the console spelling.
+  for (const [key, alias] of Object.entries(people)) {
+    if (Object.hasOwn(view, key)) view[alias] = view[key];
+  }
   // Session-local RunRecords don't carry the tenant's binding. Never spread the private index row.
   if (owner && view.sessionId === owner.id && view.id && view.status) {
     view.agent = owner.agent;
@@ -80,7 +89,8 @@ function runCalls(run: RunRecord, offset: number) {
   };
 }
 
-export async function projectResponse(response: Response, callOffset?: number, oauth = false, owner?: Owner) {
+export async function projectResponse(response: Response, callOffset?: number, oauth = false, owner?: Owner,
+  read?: (data: object) => Promise<object>) {
   if (!response.body || !response.headers.get("content-type")?.includes("application/json")) return response;
   const data = await response.json<Record<string, unknown>>();
   const headers = new Headers(response.headers);
@@ -94,5 +104,6 @@ export async function projectResponse(response: Response, callOffset?: number, o
   headers.delete("content-length");
   const location = headers.get("location");
   if (location) headers.set("location", sessionUrl(location));
-  return Response.json(body, { status: response.status, headers });
+  const view = read && response.ok ? await read(body) : body;
+  return view instanceof Response ? view : Response.json(view, { status: response.status, headers });
 }
