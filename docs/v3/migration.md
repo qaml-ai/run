@@ -80,10 +80,11 @@ and await each operation.
 
 ```sh
 camelrun v3 sessions get ticket-41
-camelrun v3 sessions run ticket-41 --data '{"prompt":"Continue","wait":true}'
-camelrun v3 sessions history ticket-41
+camelrun v3 sessions run ticket-41 "Continue" --stream
+camelrun v3 sessions history ticket-41 --limit 20 --all --json
 ```
 
-To start fresh without a saved agent, omit `agent` from the session creation
-body. For example, `camelrun v3 sessions create --data '{"key":"new-ticket"}'`
-also creates an Untitled agent. Reuse the key when retrying creation.
+To start fresh, `camelrun v3 sessions create --key new-ticket` also creates an
+Untitled agent. Reuse the key when retrying creation. Existing `--data`, `--config`
+and `--query` calls still work. Use `--json` to keep machine-readable output on
+a terminal. See the [tool-to-command table](cli-parity.md).

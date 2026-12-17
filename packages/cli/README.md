@@ -1,6 +1,6 @@
 # @camelai/camelrun
 
-The camelRun CLI for the v2 API: manage agents on [camelRun](https://run.camelai.com) from a terminal, a script or
+Manage agents and sessions on [camelRun](https://run.camelai.com) from a terminal, a script or
 CI.
 
 ```sh
@@ -24,30 +24,73 @@ Output is JSON when stdout is not a terminal (or with `--json`; `stream --json` 
 
 ## Opt in to v3
 
-Put `v3` first, before any options. Use the same login, URL and environment variables.
-An agent holds defaults. A session has its own history, files and runs. Existing v2
-agent keys and `agt_` IDs work as session identifiers.
+Put `v3` first. Each [hosted v3 MCP tool](https://github.com/qaml-ai/run/blob/main/docs/v3/cli-parity.md)
+has a command. An agent holds defaults. A session has its own files, history and
+runs. Existing v2 agent keys and `agt_` IDs work as session identifiers.
 
 ```sh
-camelrun v3 agents create --data '{"slug":"help","instructions":"Be brief."}'
-camelrun v3 sessions create --data '{"agent":"help","key":"ticket-41"}'
-camelrun v3 sessions message ticket-41 --data '{"prompt":"Hello","wait":true}'
-camelrun v3 sessions history ticket-41 --query limit=10
-camelrun v3 sessions events ticket-41 --query after=0
-camelrun v3 sessions list --query agent=help --query state=waiting
-camelrun v3 runs calls "$RUN_ID"
 camelrun v3 --help
+camelrun v3 sessions --help
+camelrun v3 sessions run --help
+
+camelrun v3 agents create --slug help --instructions "Be brief"
+camelrun v3 sessions create --agent help --key ticket-41
+camelrun v3 sessions message ticket-41 "Hello" --wait
+camelrun v3 sessions run ticket-41 "Check the changes" --stream
+camelrun v3 sessions history ticket-41 --before latest --limit 10
+camelrun v3 sessions events ticket-41 --after latest --follow
+camelrun v3 runs get "$RUN_ID" --follow
+camelrun v3 runs calls "$RUN_ID" --all --json
 ```
 
-Omit `agent` to create a new Untitled agent inline, for example
-`camelrun v3 sessions create --data '{"key":"draft","instructions":"Check spelling."}'`.
-Use `--idempotency-key` to retry session creation or a session message or run.
-Use `--config file.json` instead of `--data` for a JSON file. Repeat `--query name=value`
-for filters and cursors. Deletes require `--yes`.
+Omit `--agent` to create an Untitled agent along with the session.
+Use `--idempotency-key` when retrying session creation, messages or runs.
+For session creation it's an HTTP header. For messages and runs it goes in the body.
+A prompt can also be supplied with `--prompt`. Use `--no-wait` to submit and return.
 
-Each command makes one [v3 REST](https://github.com/qaml-ai/run/blob/main/docs/v3/README.md)
-request and prints JSON, omitting the top-level `sessionToken`. Exit 0 means the
-request succeeded. Check the run's `status` for its outcome. A request error exits 1.
+```sh
+camelrun v3 sessions list --agent help --state waiting --all
+camelrun v3 sessions inputs ticket-41
+camelrun v3 sessions answer ticket-41 "$INPUT_ID" --answer "Use the main branch"
+camelrun v3 people list --seen first --since 2026-12-01 --limit 20
+camelrun v3 goals list --enabled
+camelrun v3 events list --person-id "$PERSON_ID" --all --json
+camelrun v3 admission-events summary --group-by day --days 7
+camelrun v3 issues list --state open
+camelrun v3 analytics sql 'SELECT session_id, run_id FROM runs LIMIT 10'
+camelrun v3 webhooks create --webhook-url https://example.org/hook --events run.completed --yes
+```
+
+**Inputs.** Use kebab-case flags for [REST fields](https://github.com/qaml-ai/run/blob/main/docs/v3/README.md)
+such as `--person-id` for `personId`. Boolean flags set true and `--no-` sets false.
+Use commas for string lists such as `--skills`, and JSON for structured values
+such as `--tools`, `--files`, `--sandbox` and `--credentials` (stored references).
+Use `--data '{"key":"draft"}'` or `--config file.json` for a complete request body.
+Flags override its fields. Repeat `--query name=value` for additional query parameters.
+Use `--yes` for deletes and when setting `--webhook-url` or `--events`.
+The original raw webhook body syntax still works. The CLI omits session tokens
+and generated webhook signing secrets.
+
+**Pages.** Reads show `scope`, `coverage` and `nextCursor`. Where supported, use
+`--limit` for page size and `--cursor` to resume with the same filters. For
+backward history, pass the cursor to `--before`. Use `--all` to follow every
+continuation, even across empty pages. With `--json` this prints an array of
+page objects so each page keeps its metadata. A truncated report can have
+no continuation. Check `coverage` before treating a result as complete.
+
+**Live output.** V3 polls event pages. `sessions events -f` follows the session
+until interrupted. Add `--run-id` to stop when that run settles. `--stream` on
+a new run and `--follow` on run detail show the reply as it arrives. With
+`--json` or in a pipe, each line is one event. Run streams append a final
+`{"type":"run","run":…}` record. A followed run exits 2 for input required
+and 1 for failure or cancellation. One-shot commands exit 0 on HTTP success.
+Check `status` for the run outcome. Request and usage errors exit 1.
+
+**Authentication.** Both versions use `--api-key` and `--url` first, then
+`CAMELRUN_API_KEY` (or `CAMELAI_API_KEY`) and `CAMELRUN_API_URL` (or `CAMELRUN_URL`),
+then `camelrun login` credentials. Set the URL to the API origin, without `/v3`.
+The default is `https://run.camelai.com`. The login file is `$CAMELRUN_CONFIG`
+or `camelrun/credentials.json` under `$XDG_CONFIG_HOME` or `~/.config`.
 
 ## Hand work from a coding agent to the cloud
 
@@ -102,4 +145,4 @@ twice), and stop on `input_required` with exit 2. A 402 or 429 says what to do (
 Not here yet: `task start --repo` (one coder agent per repository, as `delegate_task` does),
 `swarm:` task ids, and `task pull` for diffs.
 
-> 2.x is for the v2 API. 0.x (`@camelai/camelrun@legacy-v1`) was the v1 CLI; the v1 API was retired on 2026-11-21.
+> 2.x defaults to v2 and supports v3. 0.x (`@camelai/camelrun@legacy-v1`) was the v1 CLI; the v1 API was retired on 2026-11-21.

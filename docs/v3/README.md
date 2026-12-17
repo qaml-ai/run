@@ -4,10 +4,20 @@ An **agent** holds reusable instructions, a model, tools and other defaults. A *
 keeps the history and files for one person or job. Each prompt starts a **run** in that
 session. A run can make model and tool **calls**.
 
-[Moving from v2](migration.md) · [OpenAPI 3.1](openapi.json) · [All operations](#all-operations)
+[Moving from v2](migration.md) · [OpenAPI 3.1](openapi.json) · [All operations](#all-operations) · [MCP tools and CLI commands](cli-parity.md)
 
 ## Start a conversation
 
+With the [CLI](../../packages/cli/README.md#opt-in-to-v3), use `camelrun login` or
+set `CAMELRUN_API_KEY`. The CLI uses the same v3 REST operations as hosted MCP.
+
+```sh
+camelrun v3 agents create --slug help --instructions "Answer in one sentence."
+camelrun v3 sessions create --agent help --key ticket-41
+camelrun v3 sessions message ticket-41 "What is a session?" --stream
+```
+
+To try the same steps with curl, start with a fresh agent slug and session key.
 Use a tenant API key in the `Authorization: Bearer` header. With `CAMELRUN_API_KEY` set
 and `jq` installed, this example creates one agent, opens a session and sends a message.
 The model uses your account's default. The example prints only the agent ID, session ID
@@ -159,8 +169,9 @@ sessions. `failures24h.runs` and `failures24h.sessions` cover the whole account.
   or `kind: "tool"`. The first page includes the tool calls. For more model
   receipts, pass `nextResponseOffset` as `responseOffset` until absent.
 - `POST /v3/runs` takes `input` for one stateless run. It creates no session.
-- Events are JSON pages. Use the [v2 API](../../v2/docs/API_V2.md) for live
-  streams and details of shared config fields, run options, schedules and limits.
+- Events are JSON pages. `camelrun v3 sessions events ticket-41 --follow` polls
+  them live. See the [v2 API](../../v2/docs/API_V2.md) for SSE and details of
+  shared config fields, run options, schedules and limits.
 
 ### Handoffs
 

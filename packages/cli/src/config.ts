@@ -34,10 +34,14 @@ export function forget(env = process.env) {
   return had ? path : undefined;
 }
 
-/** Flags first, then CAMELRUN_API_KEY (or CAMELAI_API_KEY, as the console names it) / CAMELRUN_URL, then what `camelrun login` saved. */
+export function baseUrl(url: string | undefined, env: NodeJS.ProcessEnv, saved?: string) {
+  return url || env.CAMELRUN_API_URL || env.CAMELRUN_URL || saved || DEFAULT_URL;
+}
+
+/** Flags first, then CAMELRUN_API_KEY (or CAMELAI_API_KEY, as the console names it) / CAMELRUN_API_URL (or CAMELRUN_URL), then what `camelrun login` saved. */
 export function resolve(flags: { apiKey?: string; url?: string }, env = process.env): Credentials {
   const saved = readSaved(env);
   const apiKey = flags.apiKey || env.CAMELRUN_API_KEY || env.CAMELAI_API_KEY || saved.apiKey;
   if (!apiKey) throw new Error("No API key: run `camelrun login`, or set CAMELRUN_API_KEY. Create one (cr_live_…) at https://run.camelai.com/console/api-keys");
-  return { apiKey, url: flags.url || env.CAMELRUN_URL || saved.url || DEFAULT_URL };
+  return { apiKey, url: baseUrl(flags.url, env, saved.url) };
 }

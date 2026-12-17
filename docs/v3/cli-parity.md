@@ -1,0 +1,115 @@
+# Hosted v3 MCP and the CLI
+
+All 65 hosted tools have a distinct CLI command. The names already existed at
+`beb69d85e`. Of those commands, 20 used raw queries for filters or pagination,
+21 used JSON bodies for inputs, and 24 needed only path arguments or confirmation.
+The CLI now offers command-specific help, named flags, readable terminal output
+and JSON for scripts. No tool is excluded.
+
+[CLI examples](../../packages/cli/README.md#opt-in-to-v3) · [REST reference](README.md#all-operations)
+
+## Audit
+
+The **Before** column describes how to supply inputs beyond the path arguments.
+“Direct” means the operation already took just the listed arguments. All responses
+were JSON, one request at a time. The **Now** column highlights examples of the
+available options. Run any command with `--help` for the full list. Every command
+accepts `--json`. Raw `--query`, `--config` and `--data` still work.
+
+| MCP tool | CLI command | Before | Now |
+| --- | --- | --- | --- |
+| `get_me` | `camelrun v3 me get` | Direct | Team and busy sessions |
+| `get_limits` | `camelrun v3 limits get` | Direct | Rate and concurrency limits |
+| `get_billing` | `camelrun v3 billing get` | Query | `--no-detail`, `--limit`, `--cursor`, `--all` |
+| `get_usage` | `camelrun v3 usage get` | Query | `--days`, `--by session`, `--session` |
+| `list_experiments` | `camelrun v3 experiments list` | Direct | Experiment table |
+| `get_experiment` | `camelrun v3 experiments get <id>` | Direct | State and candidate details |
+| `get_experiment_results` | `camelrun v3 experiments results <id>` | Direct | Arm comparison |
+| `list_people` | `camelrun v3 people list` | Query | `--seen`, `--since`, `--goal-hit`, `--all` |
+| `get_person` | `camelrun v3 people get <personId>` | Direct | ID or alias lookup |
+| `list_goals` | `camelrun v3 goals list` | Query | `--session`, `--enabled`, `--no-enabled` |
+| `get_goal` | `camelrun v3 goals get <slug>` | Direct | Goal and matcher |
+| `list_customer_events` | `camelrun v3 events list` | Query | `--name`, `--person-id`, `--session`, `--run-id`, `--all` |
+| `list_admission_events` | `camelrun v3 admission-events list` | Query | `--kind`, `--origin`, `--error-code`, `--all` |
+| `summarize_admission` | `camelrun v3 admission-events summary` | Query | `--group-by`, `--days`, `--actor` |
+| `query_sql` | `camelrun v3 analytics sql <sql>` | Body | Positional SQL or `--sql`, `--limit`, `--schema-version` |
+| `list_webhooks` | `camelrun v3 webhooks list` | Direct | Subscriptions and schema versions |
+| `create_webhook` | `camelrun v3 webhooks create` | Body | `--webhook-url`, `--events`, `--schema-version`, `--yes` |
+| `update_webhook` | `camelrun v3 webhooks update <id>` | Body | `--no-enabled` or `--events` / `--webhook-url` with `--yes` |
+| `test_webhook` | `camelrun v3 webhooks test <id>` | Direct | Send a test delivery |
+| `delete_webhook` | `camelrun v3 webhooks delete <id> --yes` | Direct | Confirmed deletion |
+| `create_agent` | `camelrun v3 agents create` | Body | `--slug`, `--name`, `--instructions`, `--model` |
+| `list_agents` | `camelrun v3 agents list` | Direct | Agent table |
+| `get_agent` | `camelrun v3 agents get <agent>` | Direct | Defaults and revision |
+| `replace_agent` | `camelrun v3 agents replace <agent>` | Body | Full defaults from file or flags |
+| `update_agent` | `camelrun v3 agents update <agent>` | Body | Selected defaults or `--name` |
+| `delete_agent` | `camelrun v3 agents delete <agent> --yes` | Direct | Confirmed deletion, sessions kept |
+| `create_session` | `camelrun v3 sessions create` | Body + retry key | `--agent`, `--key`, inline defaults, `--idempotency-key` |
+| `list_sessions` | `camelrun v3 sessions list` | Query | `--agent`, `--state`, `--person`, `--include-system`, `--all` |
+| `get_session` | `camelrun v3 sessions get <session>` | Direct | Settings and state |
+| `delete_session` | `camelrun v3 sessions delete <session> --yes` | Query | `--keep-repo` |
+| `get_session_deletion` | `camelrun v3 sessions deletion <session>` | Direct | Deletion progress |
+| `update_session_model` | `camelrun v3 sessions model <session>` | Body | `--model`, `--expected-model`, `--key-scope` |
+| `update_session_spend_limit` | `camelrun v3 sessions spend-limit <session>` | Body | `--spend-limit-usd`, `--expected-spend-limit-usd` |
+| `ensure_session_repo` | `camelrun v3 sessions repo <session>` | Direct | Repository details |
+| `send_message` | `camelrun v3 sessions message <session> <prompt>` | Body + retry key | `--files`, `--actor`, `--wait` or `--stream` |
+| `start_run` | `camelrun v3 sessions run <session> <prompt>` | Body + retry key | `--output-schema`, `--no-wait`, `--stream` |
+| `list_session_runs` | `camelrun v3 sessions runs <session>` | Direct | Open and recent runs |
+| `get_session_run` | `camelrun v3 sessions get-run <session> <runId>` | Query | `--by`, `--include`, `--response-offset`, `--all` or `--follow` |
+| `list_session_calls` | `camelrun v3 sessions calls <session> <runId>` | Query | `--response-offset`, `--all` |
+| `get_session_run_artifacts` | `camelrun v3 sessions artifacts <session> <runId>` | Query | `--kind`, `--branch`, `--offset`, `--all` |
+| `cancel_session_run` | `camelrun v3 sessions cancel-run <session> <runId>` | Direct | Run status |
+| `replay_run` | `camelrun v3 sessions replay <session> <runId>` | Body | `--turn`, `--at-seq`, `--overrides`, `--trials`, `--budget` |
+| `abort_session` | `camelrun v3 sessions abort <session>` | Body | `--keep-queued`, `--supersede-inputs` |
+| `list_events` | `camelrun v3 sessions events <session>` | Query | `--run-id`, `--after`, `--all` or `--follow` |
+| `get_history` | `camelrun v3 sessions history <session>` | Query | `--before` or `--after`, `--limit`, `--all` |
+| `import_history` | `camelrun v3 sessions import-history <session>` | Body | `--messages`, `--append`, `--compaction` |
+| `compact_session` | `camelrun v3 sessions compact <session>` | Body | `--summary`, `--keep-last` |
+| `reset_context` | `camelrun v3 sessions reset-context <session>` | Body | `--summary`, `--keep-last` |
+| `fork_session` | `camelrun v3 sessions fork <session>` | Body | `--key`, `--at-seq`, `--at-commit`, `--fork-repo` |
+| `list_inputs` | `camelrun v3 sessions inputs <session>` | Direct | Pending runs and workflow waits |
+| `answer_input` | `camelrun v3 sessions answer <session> <inputId>` | Body | `--answer`, `--approved`, `--no-approved`, `--wait` |
+| `create_schedule` | `camelrun v3 sessions schedule <session>` | Body | `--prompt`, `--cron`, `--interval-seconds`, `--run-at` |
+| `list_schedules` | `camelrun v3 sessions schedules <session>` | Direct | Session schedules |
+| `delete_schedule` | `camelrun v3 sessions delete-schedule <session> <scheduleId> --yes` | Direct | Confirmed deletion |
+| `dream` | `camelrun v3 sessions dream <session>` | Direct | Memory consolidation |
+| `run_stateless` | `camelrun v3 runs stateless <input>` | Body | Positional input, `--images`, `--tools`, `--output-schema` |
+| `list_issues` | `camelrun v3 issues list` | Query | `--state`, `--agent`, `--recovered`, `--all` |
+| `get_issue` | `camelrun v3 issues get <id>` | Direct | State and history |
+| `update_issue` | `camelrun v3 issues update <id>` | Body | `--state open`, `--state ignored` or `--state resolved` |
+| `list_runs` | `camelrun v3 runs list` | Query | `--agent-id`, `--status`, `--person-id`, `--all` |
+| `summarize_runs` | `camelrun v3 runs summary` | Query | `--group-by`, `--days`, run filters |
+| `get_run` | `camelrun v3 runs get <runId>` | Query | `--include`, `--all` or `--follow` |
+| `list_calls` | `camelrun v3 runs calls <runId>` | Query | `--response-offset`, `--all` |
+| `get_run_artifacts` | `camelrun v3 runs artifacts <runId>` | Query | `--kind`, `--mount-path`, `--offset`, `--limit`, `--all` |
+| `cancel_run` | `camelrun v3 runs cancel <runId>` | Direct | Run status |
+
+## Boundaries and checks
+
+The [Worker manifest](../../v2/worker/src/v3-routes.ts) drives both REST registration
+and [hosted v3 tools](../../v2/worker/src/v3-mcp.ts). The [MCP integration test](../../v2/tests/v3-mcp.test.ts)
+compares it with live `tools/list` in workerd. The [CLI guard](../../packages/cli/test/v3-parity.test.ts)
+compares the SDK routes and CLI commands with that manifest and checks each help page
+and audit row. New tools need commands in the same change.
+
+The SQL and webhook schema work in #2057 and #2058 feeds the v3 contract from
+#2060, #2069 and #2078. The CLI uses the REST responses, including full SQL rows.
+Use `--schema-version` to select the supported schema. Only the API base URL uses
+`--url`. Session tokens and generated webhook signing secrets stay out of CLI output.
+For a retry-key lookup, use `sessions get-run <session> <key> --by idempotency-key`.
+The MCP schema also lists `by` for `get_run`, but the flat REST route discards it
+and looks up the run by ID.
+
+Tools, skills, sandbox environments and vault references are **configuration** in
+v3. Use `--tools`, `--builtin-tools`, `--mcp-servers`, `--skills`, `--sandbox`,
+`--workspace`, `--network`, `--credentials` and `--github-repos` on agents or new
+sessions. Use stored credential names. Attach files to runs with `--files`, read
+changes with `artifacts`, and inspect tool calls with `calls`.
+
+The top-level CLI still uses v2. It covers login, models, agents, runs, streaming,
+history, keys, task handoff, GitHub credentials and repository transfers.
+A v2 agent key identifies a v3 session. Top-level `stream` uses the v2 event stream.
+V3 follows JSON event pages. The separate `/mcp` and `/v2/mcp` catalogs include
+standalone skill and credential management. Repository file operations and vendor
+environment APIs are separate too. These have no standalone `/v3/mcp` tools.
+See the [v2 parity map](../../v2/worker/src/mcp-parity.ts) for that boundary.

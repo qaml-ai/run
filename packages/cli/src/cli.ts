@@ -5,16 +5,21 @@ import { dirname } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { parseArgs } from "node:util";
 import { CamelRun, CamelRunError, type AgentConfig, type AgentEvent, type RunOptions, type RunRecord } from "@camelai/run";
-import { DEFAULT_URL, forget, readSaved, resolve, save } from "./config.ts";
+import { baseUrl, forget, readSaved, resolve, save } from "./config.ts";
 import { checkToken, credentialBody, credentialKey, parseRepo, scrub, tokenWarning } from "./github.ts";
 import { API_KEY_ENV, CLIENTS, hasCodexSection, installPlan, isClient, mergeCodexConfig, renderPlan, shellLine } from "./install.ts";
 import { repoCommand } from "./repo.ts";
 import { TERMINAL, followRun, formatTaskId, isLifecycleEvent, parseTaskId } from "./task.ts";
 import { VERSION } from "./version.ts";
 
-const HELP = `camelrun: manage agents on camelRun v2 from a terminal
+const HELP = `camelrun: manage agents on camelRun v2 and v3 from a terminal
 
 Usage: camelrun <command> [options]
+
+v3 (same login, all hosted /v3/mcp operations)
+  v3 --help                        List resources and commands
+  v3 sessions run <session> "Hello" --stream
+  v3 people list --limit 20 --all  Follow every page with its scope and coverage
 
 Setup
   login [--api-key cr_live_…]      Save an API key (checked against the runtime)
@@ -71,7 +76,7 @@ API keys
 
 Options
   --json                           Print JSON (the default when stdout is not a terminal)
-  --api-key <key>, --url <url>     Instead of CAMELRUN_API_KEY / CAMELRUN_URL / the saved login
+  --api-key <key>, --url <url>     Instead of CAMELRUN_API_KEY / CAMELRUN_API_URL / the saved login
 
 Exit codes: 0 done, 1 error, 2 the run waits on a person (answer it in the console or the API),
 3 the task is still running (task wait --timeout, task result).
@@ -263,7 +268,7 @@ async function login(flags: Flags, io: Io, print: Print) {
     try { apiKey = (await rl.question("API key (create one at https://run.camelai.com/console/api-keys): ")).trim(); } finally { rl.close(); }
   }
   if (!apiKey) throw new UsageError("No API key given");
-  const url = flags.url || io.env.CAMELRUN_URL || DEFAULT_URL;
+  const url = baseUrl(flags.url, io.env);
   const client = new CamelRun({ apiKey, baseUrl: url });
   try {
     const me = await client.me();
@@ -337,17 +342,12 @@ async function keys(args: string[], flags: Flags, api: () => CamelRun, print: Pr
   }
 }
 
-/** The API's base URL without needing a key (install only writes client config). */
-function baseUrl(flags: Flags, env: NodeJS.ProcessEnv) {
-  return flags.url || env.CAMELRUN_URL || readSaved(env).url || DEFAULT_URL;
-}
-
 async function install(args: string[], flags: Flags, io: Io, print: Print) {
   const [client, extra] = args;
   if (!isClient(client) || extra) throw new UsageError(`Usage: camelrun install <${CLIENTS.join("|")}> [--run] [--with-api-key]`);
   const home = io.home ?? homedir();
   const apiKey = !!flags["with-api-key"];
-  const plan = installPlan(client, { baseUrl: baseUrl(flags, io.env), apiKey, home, env: io.env });
+  const plan = installPlan(client, { baseUrl: baseUrl(flags.url, io.env, readSaved(io.env).url), apiKey, home, env: io.env });
   if (!flags.run) {
     print({ ...plan, commands: plan.commands.map(shellLine), ran: false }, () => `${renderPlan(plan)}\n\nRun it for you: camelrun install ${client} --run${apiKey ? " --with-api-key" : ""}`);
     return 0;
@@ -674,6 +674,7 @@ function seconds(value: string | undefined, name: string): number | undefined {
 /** What to do about an API error, for the statuses a person can act on. */
 export function errorHint(status: number | undefined, code: string | undefined): string | undefined {
   if (status === 401) return "Check your API key: camelrun login";
+  if (status === 403) return "Check the key’s team, permissions and session binding.";
   if (status === 402) {
     if (code === "monthly_cap_exceeded") return "The account reached its monthly spend cap: raise it in the console (https://run.camelai.com/console) or wait for next month.";
     return "The account has no credit left: check it with camelrun whoami and add credit in the console (https://run.camelai.com/console).";
@@ -721,7 +722,7 @@ function field(event: AgentEvent, name: string): unknown {
 }
 
 /** TTYs can replace a live preview. NDJSON clients get every original event, including resets. */
-function streamDisplay(io: Io, json: boolean, logs?: { runId: string; after: number }) {
+export function streamDisplay(io: Io, json: boolean, logs?: { runId: string; after: number }) {
   let text = "";
   // With --after, show only the requested suffix unless a reset explicitly replaces the whole preview.
   let wholeRun = !logs?.after;
@@ -752,7 +753,7 @@ function streamDisplay(io: Io, json: boolean, logs?: { runId: string; after: num
         io.err(`[${event.type}]`);
       }
     },
-    finish(run?: RunRecord) {
+    finish(run?: Pick<RunRecord, "text" | "status">) {
       if (json) return;
       clear();
       const reply = wholeRun && run?.status === "completed" ? run.text : text;
@@ -761,11 +762,11 @@ function streamDisplay(io: Io, json: boolean, logs?: { runId: string; after: num
   };
 }
 
-function errorText(run: RunRecord) {
+export function errorText(run: Pick<RunRecord, "error">) {
   return typeof run.error === "string" ? run.error : run.error?.message ?? run.error?.code ?? "";
 }
 
-function exitCode(run: RunRecord) {
+export function exitCode(run: Pick<RunRecord, "status">) {
   return run.status === "input_required" ? 2 : run.status === "failed" || run.status === "cancelled" ? 1 : 0;
 }
 
@@ -780,7 +781,7 @@ function printRun(run: RunRecord, print: Print) {
 }
 
 /** The text of a history message's content, whatever its shape. */
-function contentText(content: unknown): string {
+export function contentText(content: unknown): string {
   if (typeof content === "string") return content;
   if (Array.isArray(content)) return content.map(contentText).filter(Boolean).join(" ");
   if (content && typeof content === "object") {
@@ -791,7 +792,7 @@ function contentText(content: unknown): string {
   return "";
 }
 
-function table(rows: Record<string, string>[], columns: string[]) {
+export function table(rows: Record<string, string>[], columns: string[]) {
   const widths = columns.map(column => Math.max(column.length, ...rows.map(row => (row[column] ?? "").length)));
   const line = (cells: string[]) => cells.map((cell, i) => cell.padEnd(widths[i]!)).join("  ").trimEnd();
   return [line(columns), ...rows.map(row => line(columns.map(column => row[column] ?? "")))].join("\n");
