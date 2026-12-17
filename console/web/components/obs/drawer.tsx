@@ -20,9 +20,14 @@ export function ObsDrawer({ title, status, meta, actions, children }: ObsDrawerP
     history.replaceState({ ...history.state, drawerTitle: title }, "");
   }, [title]);
   useEffect(() => () => {
-    // Give the sheet a chance to restore its opener. A pasted drawer link has none.
+    // Give the sheet a chance to restore its opener. A pasted drawer link has none, so focus lands on the page's main
+    // region instead of <body>. The sheet can finish restoring a frame or two late, so check again shortly after.
+    const toMain = () => {
+      if (!document.activeElement || document.activeElement === document.body) document.getElementById("main")?.focus({ preventScroll: true });
+    };
     requestAnimationFrame(() => {
-      if (document.activeElement === document.body) document.getElementById("main")?.focus({ preventScroll: true });
+      toMain();
+      setTimeout(toMain, 150);
     });
   }, []);
   return (

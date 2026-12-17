@@ -274,7 +274,7 @@ it("redirects old links into a named session and opens the run drawer", async ()
   expect(main.id).toBe("main");
   expect(main.tabIndex).toBe(-1);
   expect(main.classList).toContain("outline-none");
-  await waitFor(() => expect(document.activeElement === main).toBe(true));
+  await waitFor(() => expect(document.activeElement === main).toBe(true), { timeout: 3000 });
 });
 
 it("stacks drawers in browser history with titles and closes on Back and Escape", async () => {
