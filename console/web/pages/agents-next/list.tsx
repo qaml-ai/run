@@ -13,7 +13,7 @@ import { useSessions } from "@/lib/client/sessions";
 import type { Agent, Bounds, RunsSummary } from "@/lib/client/types";
 import { rangeWindow } from "@/lib/home-state";
 import { navigate } from "@/lib/router";
-import { formatAgo, formatCount, formatPercent, formatSpend } from "@/lib/time-words";
+import { formatCount, formatDayLabel, formatPercent, formatSpend } from "@/lib/time-words";
 import { AgentSheet } from "./agent-sheet";
 import { dayInSentence, formatReply, Head } from "./parts";
 
@@ -66,25 +66,28 @@ function SessionsNote() {
 function ModelCell({ agent }: { agent: Agent }) {
   // As on Overview, a model reads without its provider here; the agent's page shows the full id.
   const { model } = agent.config;
-  if (model) return <span className="font-mono text-xs" title={model}>{model.slice(model.indexOf("/") + 1)}</span>;
+  if (model) return <span className="font-mono text-xs">{model.slice(model.indexOf("/") + 1)}</span>;
   return <span className="text-muted-foreground">{agent.config.modelNeedsChoosing ? "Pick a model" : "Account default"}</span>;
 }
+
+// Typical reply and Spend a session step aside below 1280px, so the table never scrolls sideways.
+const secondary = (i: number) => (i === 3 || i === 4 ? "max-xl:hidden" : undefined);
 
 function Figures({ stats }: { stats?: Stats }) {
   if (!stats) {
     return Array.from({ length: 6 }, (_, i) => (
-      <TableCell key={i} numeric><Skeleton className="ml-auto h-4 w-12" /></TableCell>
+      <TableCell key={i} numeric className={secondary(i)}><Skeleton className="ml-auto h-4 w-12" /></TableCell>
     ));
   }
   const totals = stats.summary?.totals;
   const sessions = stats.summary?.counts.groupsTotal;
   if (!totals) {
-    return Array.from({ length: 6 }, (_, i) => <TableCell key={i} numeric><EmptyCell label="Couldn't load" /></TableCell>);
+    return Array.from({ length: 6 }, (_, i) => <TableCell key={i} numeric className={secondary(i)}><EmptyCell label="Couldn't load" /></TableCell>);
   }
   if (!totals.runs) {
     const zero = ["0", "0", undefined, undefined, undefined, formatSpend(0)];
     return zero.map((text, i) => (
-      <TableCell key={i} numeric>{text ? <span className="text-muted-foreground">{text}</span> : <EmptyCell label="No runs" />}</TableCell>
+      <TableCell key={i} numeric className={secondary(i)}>{text ? <span className="text-muted-foreground">{text}</span> : <EmptyCell label="No runs" />}</TableCell>
     ));
   }
   return (
@@ -95,8 +98,8 @@ function Figures({ stats }: { stats?: Stats }) {
         {formatCount(totals.failed)}
         <TableMeta>{formatPercent(totals.failureRate, 1)} of runs</TableMeta>
       </TableCell>
-      <TableCell numeric>{formatReply(totals.durationMs.p50) ?? <EmptyCell />}</TableCell>
-      <TableCell numeric>{sessions ? formatSpend(totals.costUsd / sessions) : <EmptyCell />}</TableCell>
+      <TableCell numeric className={secondary(3)}>{formatReply(totals.durationMs.p50) ?? <EmptyCell />}</TableCell>
+      <TableCell numeric className={secondary(4)}>{sessions ? formatSpend(totals.costUsd / sessions) : <EmptyCell />}</TableCell>
       <TableCell numeric>{formatSpend(totals.costUsd)}</TableCell>
     </>
   );
@@ -124,13 +127,15 @@ export function AgentsListPage() {
     <>
       <PageHeader
         title="Agents"
-        description="Each agent is instructions, a model and tools, and runs in many sessions. Figures are for the last 7 days."
-        actions={rows.length ? newButton : undefined}
+        info="An agent is instructions, a model and tools, saved once. A session is one agent working with one person or job over time, so an agent runs in many sessions."
+        infoLabel="About agents"
+        description={agents.loading || rows.length ? "Each agent's sessions, runs, failures and spend over the last 7 days." : undefined}
+        actions={agents.loading || rows.length ? newButton : undefined}
       />
       <SessionsNote />
       <ErrorAlert error={agents.error} />
       {agents.error ? null : !agents.loading && !rows.length ? (
-        <EmptyState icon={<Bot />} title="No agents yet" action={newButton}>
+        <EmptyState icon={<Bot />} title="No agents yet" action={newButton} docs="definitions" docsLabel="Agents docs">
           Save a model, instructions and tools once as an agent, then start any number of sessions from it.
         </EmptyState>
       ) : (
@@ -143,8 +148,8 @@ export function AgentsListPage() {
                 <Head numeric>Sessions</Head>
                 <Head numeric>Runs</Head>
                 <Head numeric>Failed</Head>
-                <Head numeric>Typical reply</Head>
-                <Head numeric>Spend a session</Head>
+                <Head numeric className="max-xl:hidden">Typical reply</Head>
+                <Head numeric className="max-xl:hidden">Spend a session</Head>
                 <Head numeric>Spend</Head>
               </tr>
             </thead>
@@ -165,7 +170,7 @@ export function AgentsListPage() {
                       <TableName to={`agents/${agent.slug}`} className="underline decoration-dashed decoration-muted-foreground underline-offset-[3px] hover:decoration-foreground hover:underline">
                         {agent.slug}
                       </TableName>
-                      {Number.isFinite(agent.updatedAt) && <TableMeta>Edited {dayInSentence(formatAgo(agent.updatedAt, now))}</TableMeta>}
+                      {Number.isFinite(agent.updatedAt) && <TableMeta>Edited {dayInSentence(formatDayLabel(agent.updatedAt, now))}</TableMeta>}
                     </TableCell>
                     <TableCell><ModelCell agent={agent} /></TableCell>
                     <Figures stats={stats.error ? { slug: agent.slug, failed: true } : bySlug.get(agent.slug)} />
@@ -174,11 +179,12 @@ export function AgentsListPage() {
               })}
             </TableBody>
           </Table>
-          <p className="text-muted-foreground border-t px-3 py-3 text-[13px]/[18px]">
-            A session is one agent working with one person or job over time.
-            {partial && " Figures for a busy week cover the newest 20,000 runs."}
-            {(unreadable || stats.error) && " Some figures couldn't load; reload to try again."}
-          </p>
+          {(partial || unreadable || stats.error) && (
+            <p className="text-muted-foreground border-t px-3 py-3 text-[13px]/[18px]">
+              {partial && "Figures for a busy week cover its newest 20,000 runs. "}
+              {(unreadable || stats.error) && "Some figures couldn't load; reload to try again."}
+            </p>
+          )}
         </TableFrame>
       )}
       {creating && (

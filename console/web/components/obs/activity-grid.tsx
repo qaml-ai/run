@@ -13,6 +13,8 @@ export type ActivityGridProps = {
   picked?: string;
   /** Local YYYY-MM-DD; defaults to the browser's today. */
   today?: string;
+  /** Days to mark with a small diamond, with words for the tooltip ("new setup cfg 9e40"). */
+  marks?: Record<string, string>;
 };
 
 type Day = ActivityGridProps["days"][number];
@@ -58,11 +60,12 @@ function level(runs: number, { cuts, steady }: ReturnType<typeof activityShape>)
   return runs < cuts[0] ? 0 : runs < cuts[1] ? 1 : runs < cuts[2] ? 2 : 3;
 }
 
-function tip(cell: Cell, today: string) {
+function tip(cell: Cell, today: string, mark?: string) {
   const name = cell.date === today ? "Today" : `${weekday.format(parse(cell.date))}, ${formatDayLabel(cell.date, parse(today))}`;
+  const suffix = mark ? ` · ${mark}` : "";
   if (!cell.recorded) return `${name} · not recorded`;
-  if (!cell.runs) return `${name} · no runs`;
-  return `${name} · ${formatCount(cell.runs)} ${cell.runs === 1 ? "run" : "runs"}${cell.failed ? ` · ${formatCount(cell.failed)} failed` : ""}`;
+  if (!cell.runs) return `${name} · no runs${suffix}`;
+  return `${name} · ${formatCount(cell.runs)} ${cell.runs === 1 ? "run" : "runs"}${cell.failed ? ` · ${formatCount(cell.failed)} failed` : ""}${suffix}`;
 }
 
 function useCells({ days, span, recordedSince, today }: Pick<ActivityGridProps, "days" | "span" | "recordedSince"> & { today: string }) {
@@ -96,22 +99,24 @@ function useCells({ days, span, recordedSince, today }: Pick<ActivityGridProps, 
   }, [days, span, recordedSince, today]);
 }
 
-function Tooltip({ text, at }: { text: string; at: { x: number; y: number } }) {
+/** Above the day, kept inside the grid's frame: it hangs left near the right edge and right near the left edge. */
+function Tooltip({ text, at }: { text: string; at: { x: number; y: number; width: number } }) {
+  const edge = at.x > at.width - 140 ? "-translate-x-[calc(100%-12px)]" : at.x < 140 ? "-translate-x-3" : "-translate-x-1/2";
   return (
     <div role="tooltip" style={{ left: at.x, top: at.y }}
-      className="border-border bg-popover text-popover-foreground pointer-events-none absolute z-10 w-max -translate-x-1/2 -translate-y-full border px-2 py-1 text-xs/4 whitespace-nowrap shadow-md dark:border-strong/40">
+      className={cn("border-border bg-popover text-popover-foreground pointer-events-none absolute z-10 w-max -translate-y-full border px-2 py-1 text-xs/4 whitespace-nowrap shadow-md dark:border-strong/40", edge)}>
       {text}
     </div>
   );
 }
 
 /** Daily runs as a year of weeks (an agent) or a small month calendar (a session). Days with runs open on click. */
-export function ActivityGrid({ days, span, onPickDay, label, recordedSince, picked, today: todayProp }: ActivityGridProps) {
+export function ActivityGrid({ days, span, onPickDay, label, recordedSince, picked, today: todayProp, marks }: ActivityGridProps) {
   const today = todayProp ?? ymd(new Date());
   const { cells, weeks, start } = useCells({ days, span, recordedSince, today });
   const shape = useMemo(() => activityShape(days), [days]);
   const frame = useRef<HTMLDivElement>(null);
-  const [hover, setHover] = useState<{ text: string; at: { x: number; y: number } }>();
+  const [hover, setHover] = useState<{ text: string; at: { x: number; y: number; width: number } }>();
   const firstFocus = cells.findIndex(c => c.date === (picked ?? today));
   const [focus, setFocus] = useState(firstFocus);
   const year = span === "year";
@@ -120,7 +125,10 @@ export function ActivityGrid({ days, span, onPickDay, label, recordedSince, pick
     const box = frame.current?.getBoundingClientRect();
     const rect = element.getBoundingClientRect();
     if (!box) return;
-    setHover({ text: tip(cells[index], today), at: { x: rect.left - box.left + rect.width / 2, y: rect.top - box.top - 6 } });
+    setHover({
+      text: tip(cells[index], today, marks?.[cells[index].date]),
+      at: { x: rect.left - box.left + rect.width / 2, y: rect.top - box.top - 6, width: box.width },
+    });
   }
 
   function move(event: KeyboardEvent<HTMLDivElement>) {
@@ -136,7 +144,8 @@ export function ActivityGrid({ days, span, onPickDay, label, recordedSince, pick
 
   const button = (cell: Cell, index: number, className: string, style?: CSSProperties, children?: string) => {
     if (cell.out) return <span key={cell.date} aria-hidden="true" />;
-    const text = tip(cell, today);
+    const mark = marks?.[cell.date];
+    const text = tip(cell, today, mark);
     const active = cell.date === picked;
     return (
       <button key={cell.date} type="button" data-index={index} aria-label={text} tabIndex={index === focus ? 0 : -1}
@@ -156,6 +165,9 @@ export function ActivityGrid({ days, span, onPickDay, label, recordedSince, pick
         onMouseLeave={() => setHover(undefined)} onBlur={() => setHover(undefined)}
         onClick={() => { if (cell.runs) onPickDay?.(cell.date); }}>
         {children}
+        {mark && year && (
+          <span aria-hidden="true" className="border-foreground bg-card pointer-events-none absolute top-1/2 left-1/2 size-[6px] -translate-1/2 rotate-45 border" />
+        )}
         <span className="sr-only">{text}</span>
       </button>
     );
@@ -199,7 +211,7 @@ export function ActivityGrid({ days, span, onPickDay, label, recordedSince, pick
         </div>
         <div className="grid grid-flow-col grid-rows-7 gap-[3px]" style={{ gridAutoColumns: "minmax(0, 1fr)" }}>
           {cells.map((cell, i) => button(cell, i,
-            cn("aspect-square w-full", !cell.recorded ? "" : !cell.runs && "bg-background shadow-[inset_0_0_0_1px_var(--border)]"),
+            cn("relative aspect-square w-full", !cell.recorded ? "" : !cell.runs && "bg-background shadow-[inset_0_0_0_1px_var(--border)]"),
             !cell.recorded ? shade(5) : cell.runs ? shade(SHADES[level(cell.runs, shape)]) : undefined))}
         </div>
       </div>
@@ -208,8 +220,8 @@ export function ActivityGrid({ days, span, onPickDay, label, recordedSince, pick
   );
 }
 
-/** The key that goes beside an activity grid's title. */
-export function ActivityLegend({ span }: { span: ActivityGridProps["span"] }) {
+/** The key that goes beside an activity grid's title. `marked` adds the diamond's meaning. */
+export function ActivityLegend({ span, marked }: { span: ActivityGridProps["span"]; marked?: string }) {
   if (span === "6-months") {
     return (
       <div className="text-muted-foreground flex gap-3 text-xs/4">
@@ -219,10 +231,17 @@ export function ActivityLegend({ span }: { span: ActivityGridProps["span"] }) {
     );
   }
   return (
-    <div className="text-muted-foreground flex items-center gap-1.5 text-xs/4" aria-hidden="true">
-      Less
-      {SHADES.map(percent => <span key={percent} className="size-2.5" style={shade(percent)} />)}
-      More
+    <div className="text-muted-foreground flex items-center gap-4 text-xs/4" aria-hidden="true">
+      {marked && (
+        <span className="inline-flex items-center gap-1.5">
+          <span className="border-foreground bg-card mx-px size-[7px] rotate-45 border" />{marked}
+        </span>
+      )}
+      <span className="inline-flex items-center gap-1.5">
+        Less
+        {SHADES.map(percent => <span key={percent} className="size-2.5" style={shade(percent)} />)}
+        More
+      </span>
     </div>
   );
 }

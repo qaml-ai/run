@@ -12,10 +12,10 @@ function LiveExperiment({ experiment, agent }: { experiment: Experiment; agent: 
     <div className="bg-card flex min-h-11 flex-wrap items-center gap-x-2 gap-y-1 border px-4 py-2 text-[13px]/5">
       <StatusDot tone="live">Live</StatusDot>
       <span className="min-w-0">
-        Experiment on <span className="font-medium">{experiment.sessionKey}</span>
-        <span className="text-muted-foreground"> · {experiment.candidatePercent}% of its runs try a new setup</span>
+        Experiment in session <span className="font-medium">{experiment.sessionKey}</span>
+        <span className="text-muted-foreground"> · {experiment.candidatePercent}% of that session's runs try a new setup</span>
       </span>
-      <span className="ml-auto"><InlineLink to="experiments">See experiment</InlineLink></span>
+      <span className="ml-auto"><InlineLink to={`experiments?${new URLSearchParams({ id: experiment.id })}`}>See experiment</InlineLink></span>
     </div>
   );
 }

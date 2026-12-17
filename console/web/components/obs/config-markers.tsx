@@ -45,14 +45,14 @@ function Marker({ x, top, bottom, y, day, changes, onCompare }: {
             className="focus-visible:ring-ring grid size-4 cursor-pointer place-items-center outline-none focus-visible:ring-2">
             <Diamond active={open} />
           </PopoverTrigger>
-          <PopoverContent side="bottom" sideOffset={6} className="w-[288px] p-0">
+          <PopoverContent side="right" align="end" sideOffset={8} className="w-[288px] p-0">
             <p className="border-b px-3 py-2 text-[13px]/5 font-semibold">{title}</p>
             <ul className="divide-y">
               {changes.map(change => (
                 <li key={`${change.agent}:${change.toHash}`} className="grid gap-0.5 px-3 py-2.5 text-[13px]/5">
-                  <span><span className="font-medium">{change.agent}</span><span className="text-muted-foreground"> · new setup from {formatClock(change.at)}</span></span>
+                  <span><span className="font-medium">{change.agent}</span><span className="text-muted-foreground"> · new setup first ran {formatClock(change.at)}</span></span>
                   <span className="text-muted-foreground font-mono text-xs/4">cfg {short(change.fromHash)} → cfg {short(change.toHash)}</span>
-                  <span className="mt-1"><InlineLink onClick={() => { setOpen(false); onCompare(change); }}>What changed</InlineLink></span>
+                  <span className="mt-1"><InlineLink onClick={() => { setOpen(false); onCompare(change); }}>Compare runs</InlineLink></span>
                 </li>
               ))}
             </ul>
@@ -66,7 +66,8 @@ function Marker({ x, top, bottom, y, day, changes, onCompare }: {
 /**
  * Diamonds under the x axis on the days an agent's setup changed. Render it inside a category-axis chart, after its
  * axes, like `LimitLine`. It sits in the axis's room below the tick labels; a chart with no bottom margin needs 8px.
- * Hovering a diamond draws a dotted line up the chart and opens the changes that day, each with "What changed".
+ * Hovering a diamond draws a dotted line up the chart and opens the changes that day, each with "Compare runs"
+ * (pass `openConfigChange` from `lib/config-changes` as `onCompare` to open the agent's before-and-after drawer).
  */
 export function ConfigMarkers({ changes, days, onCompare }: ConfigMarkersProps) {
   const plot = usePlotArea();

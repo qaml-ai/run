@@ -53,8 +53,8 @@ export function RecentSessions({ agent, now }: { agent: string; now: number }) {
       ) : !list.length ? (
         <Unavailable>No sessions yet. Sessions your code starts with this agent show up here.</Unavailable>
       ) : (
-        <div className="bg-card border">
-          <table className="w-full text-[13px]/5">
+        <div className="bg-card overflow-x-auto border">
+          <table className="w-full min-w-[560px] text-[13px]/5">
             <thead className="border-b">
               <tr><Head>Session</Head><Head>Status</Head><Head>Started</Head><Head numeric>Last activity</Head></tr>
             </thead>

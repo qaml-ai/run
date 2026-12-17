@@ -11,8 +11,13 @@ const listDates = (dates: string[]) => {
   return labels.length < 3 ? labels.join(" and ") : `${labels.slice(0, -1).join(", ")} and ${labels.at(-1)}`;
 };
 
-/** A year of runs a day, Monday-first weeks ending this week. A day opens its runs. */
-export function ActivityCard({ agent, now }: { agent: string; now: number }) {
+/**
+ * A year of runs a day, Monday-first weeks ending this week. A day opens its runs. Days a new setup first ran carry a
+ * diamond. When the Versions notice already says analytics is down, the card steps aside instead of repeating it.
+ */
+export function ActivityCard({ agent, now, marks, covered }: {
+  agent: string; now: number; marks?: Record<string, string>; covered?: boolean;
+}) {
   const window = useMemo(() => {
     const today = new Date(now);
     const monday = new Date(today.getFullYear(), today.getMonth(), today.getDate() - ((today.getDay() + 6) % 7) - 52 * 7);
@@ -31,6 +36,7 @@ export function ActivityCard({ agent, now }: { agent: string; now: number }) {
     openDrawer("runs", new URLSearchParams({ agent, since: String(since), until: String(until) }).toString());
   }
 
+  if (covered && activity.error && isAnalyticsUnavailable(activity.error)) return null;
   let body;
   if (activity.error) {
     body = (
@@ -47,7 +53,7 @@ export function ActivityCard({ agent, now }: { agent: string; now: number }) {
       <>
         <div className="mt-3.5">
           <ActivityGrid days={data.days} span="year" label={`${agent}'s runs a day, last 12 months`}
-            recordedSince={data.recordedSince} onPickDay={openDay} />
+            recordedSince={data.recordedSince} onPickDay={openDay} marks={marks} />
         </div>
         {(recordedLate || missed.length > 0) && (
           <div className="text-muted-foreground mt-4 grid gap-1 text-[13px]/[18px]">
@@ -70,7 +76,7 @@ export function ActivityCard({ agent, now }: { agent: string; now: number }) {
             </p>
           )}
         </div>
-        {data && <div className="pt-1"><ActivityLegend span="year" /></div>}
+        {data && <div className="pt-1"><ActivityLegend span="year" marked={marks && Object.keys(marks).length ? "New setup" : undefined} /></div>}
       </div>
       {body}
     </div>

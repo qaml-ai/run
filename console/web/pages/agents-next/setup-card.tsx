@@ -13,7 +13,7 @@ function Chip({ name, tag }: { name: string; tag?: string }) {
 
 function Row({ label, children }: { label: string; children: React.ReactNode }) {
   return (
-    <div className="grid min-h-12 grid-cols-[88px_minmax(0,1fr)] items-center gap-4 border-t py-2 pr-3 pl-4 text-[13px]/[18px]">
+    <div className="grid min-h-12 grid-cols-[104px_minmax(0,1fr)] items-center gap-4 border-t py-2 pr-3 pl-4 text-[13px]/[18px]">
       <span className="text-muted-foreground">{label}</span>
       <div className="flex flex-wrap gap-1.5">{children}</div>
     </div>
@@ -32,18 +32,18 @@ export function SetupCard({ agent, onEdit }: { agent: Agent; onEdit: () => void 
   const builtins = config.builtins ?? [];
   const skills = config.skills ?? [];
   const brief = firstLine(config.instructions);
-  const counts = [tools.length ? plural(tools.length, "tool") : "", builtins.length ? plural(builtins.length, "built-in") : ""].filter(Boolean);
+  const counts = [tools.length ? plural(tools.length, "tool") : "", builtins.length ? `${builtins.length} built-in` : ""].filter(Boolean);
   const facts = [
     config.model
       ? <code key="model" className="font-mono text-[13px] font-medium">{config.model}</code>
       : <span key="model" className="text-muted-foreground">{config.modelNeedsChoosing ? "Pick a model" : "Account default model"}</span>,
     <span key="tools" className="shrink-0">{counts.length ? counts.join(" · ") : "No tools"}</span>,
     brief
-      ? <span key="brief" className="text-muted-foreground min-w-0 truncate" title={config.instructions}>“{brief}”</span>
+      ? <span key="brief" className="text-muted-foreground min-w-0 truncate">“{brief}”</span>
       : <span key="brief" className="text-muted-foreground">No instructions</span>,
   ];
   return (
-    <div className="border">
+    <div className="min-w-0 border">
       <div className="flex min-h-13 items-center gap-1 py-2.5 pr-3 pl-4 text-sm/5">
         <div className="flex min-w-0 flex-1 items-center">
           {facts.map((fact, i) => (
@@ -55,8 +55,8 @@ export function SetupCard({ agent, onEdit }: { agent: Agent; onEdit: () => void 
         </div>
         <Button variant="outline" size="sm" className="ml-3 shrink-0" onClick={onEdit}>Edit</Button>
       </div>
-      {tools.length > 0 && <Row label="Tools">{tools.map(tool => <Chip key={`${tool.tag ?? ""}${tool.name}`} {...tool} />)}</Row>}
-      {builtins.length > 0 && <Row label="Built-ins">{builtins.map(name => <Chip key={name} name={name} />)}</Row>}
+      {tools.length > 0 && <Row label="Your tools">{tools.map(tool => <Chip key={`${tool.tag ?? ""}${tool.name}`} {...tool} />)}</Row>}
+      {builtins.length > 0 && <Row label="Built-in tools">{builtins.map(name => <Chip key={name} name={name} />)}</Row>}
       {skills.length > 0 && <Row label="Skills">{skills.map(name => <Chip key={name} name={name} />)}</Row>}
     </div>
   );

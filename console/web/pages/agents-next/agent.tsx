@@ -1,15 +1,14 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { CopyAsPrompt } from "@/components/obs/copy-as-prompt";
 import { InlineLink } from "@/components/obs/inline-link";
 import { PreviewBreadcrumb } from "@/components/obs/placeholder";
 import { ErrorAlert } from "@/components/common";
 import { PageHeader } from "@/components/page-header";
-import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
-import { useAgent, useAgentVersions, type AgentVersion } from "@/lib/client/agents";
+import { localDay, shortHash, useAgent, useAgentVersions, type AgentVersion } from "@/lib/client/agents";
+import { isAnalyticsUnavailable } from "@/lib/client/request";
 import type { Agent } from "@/lib/client/types";
 import { usePageName } from "@/lib/nav";
-import { Link } from "@/lib/router";
 import { formatDayLabel } from "@/lib/time-words";
 import { ActivityCard } from "./activity";
 import { AgentSheet } from "./agent-sheet";
@@ -22,7 +21,7 @@ import { Versions } from "./versions";
 function dates(agent: Agent, now: number) {
   const day = (at: number) => Number.isFinite(at) ? dayInSentence(formatDayLabel(at, now)) : undefined;
   const created = day(agent.createdAt), edited = day(agent.updatedAt);
-  if (!created) return edited ? `Edited ${edited}` : "\u00a0";
+  if (!created) return edited ? `Edited ${edited}` : undefined;
   return !edited || created === edited ? `Created ${created}` : `Created ${created} · edited ${edited}`;
 }
 
@@ -41,12 +40,18 @@ export function AgentDetailPage({ slug }: { slug: string }) {
   const [now] = useState(() => Date.now());
   const [editing, setEditing] = useState(false);
   const breadcrumb = <PreviewBreadcrumb to="agents" label="Agents" />;
+  const [retries, setRetries] = useState(0);
   const list = versions.data?.versions.filter(v => v.agent === slug);
+  // The day each newer setup first ran, marked on the calendar.
+  const marks = useMemo(() => {
+    const hashes = list?.map(v => v.hash) ?? [];
+    return Object.fromEntries((list ?? []).slice(0, -1).map(v => [localDay(new Date(v.firstAt)), `new setup cfg ${shortHash(v.hash, hashes)}`]));
+  }, [list]);
 
   if (agent.error?.status === 404) {
     return (
       <>
-        <PageHeader title={slug} breadcrumb={breadcrumb} />
+        <PageHeader title="Agent not found" breadcrumb={breadcrumb} />
         <div className="border border-dashed px-6 py-12 text-center">
           <p className="text-sm/5 font-semibold">There's no agent called {slug}</p>
           <p className="text-muted-foreground mt-1 text-sm/5">It may have been deleted, or the link has a typo.</p>
@@ -57,16 +62,15 @@ export function AgentDetailPage({ slug }: { slug: string }) {
   }
 
   const home = `overview?${new URLSearchParams({ agent: slug })}`;
+  const when = agent.data && dates(agent.data, now);
+  const analyticsDown = !!versions.error && isAnalyticsUnavailable(versions.error);
   return (
     <>
       <PageHeader
         title={slug}
         breadcrumb={breadcrumb}
-        description={agent.data ? dates(agent.data, now) : "\u00a0"}
-        actions={agent.data && <>
-          <Button variant="outline" render={<Link to={home} />}>See on Home</Button>
-          <CopyAsPrompt prompt={prompt(slug, list, now)} />
-        </>}
+        description={agent.data ? <>{when && <>{when} · </>}<InlineLink to={home}>See on Home</InlineLink></> : "\u00a0"}
+        actions={agent.data && <CopyAsPrompt prompt={prompt(slug, list, now)} />}
       />
       <ErrorAlert error={agent.error} />
       {agent.loading ? (
@@ -78,12 +82,13 @@ export function AgentDetailPage({ slug }: { slug: string }) {
         </>
       ) : agent.data && (
         <>
-          <div className="grid gap-4">
+          <div className="grid grid-cols-[minmax(0,1fr)] gap-4">
             <ExperimentNote agent={slug} />
             <SetupCard agent={agent.data} onEdit={() => setEditing(true)} />
           </div>
-          <Versions agent={slug} versions={versions.data} error={versions.error} now={now} />
-          <ActivityCard agent={slug} now={now} />
+          <Versions agent={slug} createdAt={agent.data.createdAt} versions={versions.data} error={versions.error} now={now}
+            onRetry={() => { setRetries(n => n + 1); void versions.reload(); }} />
+          <ActivityCard key={retries} agent={slug} now={now} marks={marks} covered={analyticsDown} />
           <RecentSessions agent={slug} now={now} />
           {editing && (
             <AgentSheet editing={{ mode: "edit", agent: agent.data }} onClose={() => setEditing(false)}
