@@ -1,7 +1,7 @@
 import type { RecordedRun, Run, RunStatus } from "@/lib/client/types";
 
 export type ListRun = {
-  id: string; sessionId: string; agent: string; personId: string; actor: string;
+  id: string; sessionId: string; sessionKey?: string; agent: string; personId: string; actor: string;
   status: RunStatus; startedAt: number; durationMs: number | null; costUsd: number;
   failedTools: string[]; errorCategory: string | null; errorCode: string | null; errorSummary: string | null;
 };
@@ -12,7 +12,7 @@ function common(run: Run | RecordedRun) {
 }
 
 export function fromRun(run: Run): ListRun {
-  return { ...common(run), failedTools: run.failedTools, errorCategory: run.error?.category ?? null, errorSummary: null };
+  return { ...common(run), sessionKey: run.sessionKey, failedTools: run.failedTools, errorCategory: run.error?.category ?? null, errorSummary: null };
 }
 
 export function fromRecordedRun(run: RecordedRun): ListRun {

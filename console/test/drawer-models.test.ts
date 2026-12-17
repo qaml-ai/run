@@ -60,6 +60,7 @@ it("uses the failed tool and category from the index, and explains recovered fai
     firstTokenMs: null, firstToolMs: null, toolStepCount: 2, toolErrorCount: 2, filesChangedCount: 0,
     experimentId: null, experimentArm: null,
   });
+  expect(indexed.sessionKey).toBe("orders");
   expect(runReason(indexed)).toBe("refund timed out");
   expect(runReason({ ...indexed, errorCategory: "tool_denied" })).toBe("refund was denied");
   expect(runReason({ ...indexed, errorCategory: "mcp_error" })).toBe("refund failed");
@@ -72,6 +73,7 @@ it("uses the failed tool and category from the index, and explains recovered fai
 
 it("prefers category words, falling back to the recorded summary, code or generic failure", () => {
   expect(failed).toMatchObject({ failedTools: [], errorCategory: null });
+  expect(failed).not.toHaveProperty("sessionKey");
   expect(runReason({ ...failed, errorCategory: "auth" })).toBe("Couldn't authenticate");
   expect(runReason({ ...failed, errorCategory: "unknown" })).toBe("Failed");
   expect(runReason({ ...failed, errorCategory: "constructor" })).toBe("Timed out");
@@ -158,6 +160,7 @@ it("links the sample's timed steps to history by id, keeping both failed attempt
     { name: "create_refund", input: "again", failed: true, retry: true, offsetMs: 34_200, durationMs: 30_000, error: "Timed out" },
     { name: "sonnet", text: "Called handoff_to_human" },
     { name: "handoff_to_human", result: "Sent", durationMs: 400, costUsd: 0 },
+    { key: "reply", kind: "reply", name: "", text: "“Handed off. Done.”", textTone: "ink" },
   ]);
   expect(result.rows[1].text).toBeUndefined();
 });
@@ -169,14 +172,15 @@ it("uses the sample history alone when SQL is absent, without guessing timings, 
   });
   expect(result.rows).toMatchObject([
     { name: "Person", text: "“Please refund this.”" },
-    { name: "Model call", text: "Called get_order_status" },
+    { kind: "model", name: "", text: "Called get_order_status" },
     { name: "get_order_status", input: "{}", text: "Paid", result: "Paid\nDetails" },
     { text: "Called create_refund twice" },
     { name: "create_refund", input: "first", failed: true, error: "Timeout 1", textTone: "ink" },
     { name: "create_refund", input: "again", failed: true, error: "Timeout 2", retry: false },
     { text: "Called handoff_to_human" },
     { name: "handoff_to_human", text: "Sent" },
-    { kind: "model", text: "Replied “Handed off. Done.”" },
+    { kind: "model", name: "", text: undefined },
+    { key: "reply", kind: "reply", name: "", text: "“Handed off. Done.”", textTone: "ink" },
   ]);
   for (const row of result.rows) {
     expect(row.durationMs).toBeUndefined();
@@ -188,10 +192,18 @@ it("uses the sample history alone when SQL is absent, without guessing timings, 
 it("orders ties by id, labels model failures, clips replies and never reports negative running costs", () => {
   const failedModel = step("a", 0, 1, { ok: false, errorSummary: "Busy" });
   const final = step("b", 0, 1, { costUsd: .09 });
-  const result = buildRunSteps({ run: { ...run, text: "x".repeat(141) }, messages: [], steps: [final, failedModel] });
+  const result = buildRunSteps({ run: { ...run, text: "x".repeat(281) }, messages: [], steps: [final, failedModel] });
   expect(result.rows[1]).toMatchObject({ failed: true, text: "Busy", textTone: "error" });
-  expect(result.rows[2].text).toBe("Replied “" + "x".repeat(139) + "…”");
+  expect(result.rows[2].text).toBeUndefined();
+  expect(result.rows[3]).toMatchObject({ kind: "reply", text: "“" + "x".repeat(279) + "…”" });
   expect(result.runningCostUsd).toBeNull();
+});
+
+it("omits the reply row when the run has no reply text", () => {
+  for (const source of [steps, undefined]) {
+    const result = buildRunSteps({ run: { ...run, text: "  " }, messages, steps: source });
+    expect(result.rows.some(row => row.kind === "reply")).toBe(false);
+  }
 });
 
 it("names each tool once in first-call order, marking only adjacent pairs as twice", () => {
