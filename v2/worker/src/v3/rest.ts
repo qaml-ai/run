@@ -258,6 +258,13 @@ async function perform(c: Ctx, op: V3Operation, core: Core): Promise<Response> {
   if (op === "get_session") return getSession(c, auth, tenant);
   if (op === "create_session") return createSession(c, auth, tenant, core);
 
+  if (op === "list_issues" || op === "get_issue" || op === "update_issue") {
+    const write = op === "update_issue";
+    assertTenantScope(auth, write ? ["agent:write", "agent:admin"] : "agent:read");
+    const { issues } = await import("./issues.ts");
+    const result = await issues(c.env, auth, c.req.url, c.req.param("id"), write ? await core.readOptionalJson(c, true) : undefined);
+    return c.json(write ? result : readMetadata(op, c.req, result));
+  }
   if (op === "list_runs" || op === "summarize_runs") return indexedRuns(c, auth, op === "summarize_runs");
 
   let session = c.req.param("session");

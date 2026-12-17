@@ -98,6 +98,13 @@ function fields(): Partial<Record<V3Operation, z.ZodRawShape>> {
     answer_input: { approved: flag, answer: any, wait: flag, message: text, actor: text },
     create_schedule: { prompt: text, workflow: any, intervalSeconds: num, cron: text, runAt: any, timeZone: text, enabled: flag },
     run_stateless: { input: z.string(), instructions: text, model: text, images: any, tools: any, outputSchema: any },
+    list_issues: {
+      agent: text.describe("Recorded slug or exact agent ID"), session: text, personId: text, actor: text,
+      state: z.enum(["open", "resolved", "ignored", "regressed"]).optional(),
+      since: timestamp, until: timestamp, layer: text, category: text, tool: text, model: text,
+      recovered: z.enum(["true", "false", "all"]).optional(), limit: num, offset: num, cursor: text,
+    },
+    update_issue: { state: z.enum(["open", "resolved", "ignored"]) },
     list_runs: { ...filters, cursor: text },
     summarize_runs: { ...filters, groupBy: text, days: num },
   };
