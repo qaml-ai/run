@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
-import { CamelRunV3, v3Routes, type V3Operation } from "@camelai/run/v3";
+import { CamelRunError, CamelRunV3, v3Routes, type V3Operation } from "@camelai/run/v3";
 import type { Io } from "./cli.ts";
 import { resolve } from "./config.ts";
 
@@ -114,10 +114,19 @@ Example: camelrun v3 sessions message ticket-41 --data '{"prompt":"Hello","wait"
     body!.idempotencyKey = key;
   }
   const credentials = resolve({ apiKey: values["api-key"], url: values.url }, io.env);
-  const client = new CamelRunV3({ apiKey: credentials.apiKey, baseUrl: credentials.url });
-  const { sessionToken: _, ...result } = await client.request(op, {
-    params, query, body, idempotencyKey: op === "create_session" ? key : undefined,
-  });
-  io.out(JSON.stringify(result, null, 2));
+  try {
+    const client = new CamelRunV3({ apiKey: credentials.apiKey, baseUrl: credentials.url });
+    const { sessionToken: _, ...result } = await client.request(op, {
+      params, query, body, idempotencyKey: op === "create_session" ? key : undefined,
+    });
+    io.out(JSON.stringify(result, null, 2));
+  } catch (error) {
+    // A proxy or transport may echo the bearer in an error message or code.
+    const redact = (value: string) => String(value).replaceAll(credentials.apiKey, "[redacted]");
+    if (error instanceof CamelRunError) {
+      throw new CamelRunError(redact(error.message), { code: redact(error.code), status: error.status });
+    }
+    throw new Error(error instanceof Error ? redact(error.message) : "Request failed");
+  }
   return 0;
 }

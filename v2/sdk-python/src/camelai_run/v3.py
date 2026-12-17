@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Awaitable, Callable, Generic, Literal, TypeVar
+from typing import Any, Coroutine, Callable, Generic, Literal, TypeVar
 
 import httpx
 
@@ -17,7 +17,7 @@ _Result = TypeVar("_Result")
 
 
 def _segment(value: str) -> str:
-    if not value or value in (".", "..") or "/" in value or "\\" in value:
+    if not value or any(ord(c) < 32 for c in value) or value in (".", "..") or "/" in value or "\\" in value:
         raise CamelRunError("Invalid path parameter", code="invalid_request")
     return b.seg(value)
 
@@ -195,7 +195,7 @@ class CamelRun(_Operations[_Json]):
         self.close()
 
 
-class AsyncCamelRun(_Operations[Awaitable[_Json]]):
+class AsyncCamelRun(_Operations[Coroutine[Any, Any, _Json]]):
     """Asynchronous v3 client. Await each operation."""
 
     def __init__(

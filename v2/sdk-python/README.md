@@ -44,7 +44,7 @@ async def ask(prompt: str):
         return await client.start_run(session["id"], prompt, wait=True)
 ```
 
-Methods match the [v3 operation names](https://github.com/qaml-ai/run/blob/next/docs/v3/README.md#all-operations).
+Methods match the [v3 operation names](https://github.com/qaml-ai/run/blob/main/docs/v3/README.md#all-operations).
 Pass path arguments in order and query or JSON fields as keyword arguments.
 The client converts top-level snake_case to camelCase and returns the JSON object unchanged.
 For `list_sessions(status="waiting")`, follow `nextCursor` with `cursor=` even on an empty page.

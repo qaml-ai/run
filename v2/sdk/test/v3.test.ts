@@ -69,3 +69,9 @@ test("v3 returns distinct not-found codes on the shared CamelRunError", async ()
   await assert.rejects(client.agents.get("x"), e => e instanceof CamelRunError && e.code === "agent_not_found");
   await assert.rejects(client.sessions.get("x"), e => e instanceof CamelRunError && e.code === "session_not_found");
 });
+
+test("rejects invalid bearer values before handing them to fetch", () => {
+  for (const apiKey of ["dummy\nvalue", "dummy\rvalue", "dummy value", "dummy\u0100"]) {
+    assert.throws(() => new CamelRunV3({ apiKey }), { code: "invalid_api_key", message: "Invalid API key format" });
+  }
+});

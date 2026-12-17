@@ -10,7 +10,9 @@ from conftest import API_KEY, BASE_URL, json_response
 
 
 def test_openapi_routes(api):
-    spec = Path(__file__).resolve().parents[3] / "docs/v3/openapi.json"
+    spec = Path(__file__).with_name("v3-openapi.json")
+    if not spec.exists():
+        spec = Path(__file__).resolve().parents[3] / "docs/v3/openapi.json"
     with httpx.Client(transport=httpx.MockTransport(api.handler)) as http:
         client = CamelRun(API_KEY, BASE_URL, http_client=http)
         for path, methods in json.loads(spec.read_text())["paths"].items():

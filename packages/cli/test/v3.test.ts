@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -10,7 +11,9 @@ describe("camelrun v3", () => {
     let text = "";
     for await (const chunk of req) text += chunk;
     res.setHeader("Content-Type", "application/json");
-    if (req.headers.authorization !== "Bearer stub") {
+    if (req.url === "/v3/sessions/echo") {
+      res.writeHead(401).end(JSON.stringify({ error: { code: "invalid_stub", message: req.headers.authorization } }));
+    } else if (req.headers.authorization !== "Bearer stub") {
       res.writeHead(401).end();
     } else if (req.url === "/v3/sessions/missing") {
       res.writeHead(404).end(JSON.stringify({ error: { code: "session_not_found", message: "Missing session" } }));
@@ -42,6 +45,25 @@ describe("camelrun v3", () => {
     assert.equal(code, 0, err);
     return JSON.parse(out);
   }
+
+  it("requires the matching SDK with the v3 export", () => {
+    const cli = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+    const sdk = JSON.parse(readFileSync(new URL("../../../v2/sdk/package.json", import.meta.url), "utf8"));
+    assert.ok(sdk.exports["./v3"]);
+    assert.equal(cli.dependencies["@camelai/run"], `^${sdk.version}`);
+  });
+
+  it("keeps malformed and echoed API keys off both output streams", async () => {
+    const malformed = await cli("sessions", "get", "ticket", "--api-key", "dummy-prefix\ndummy-suffix");
+    assert.equal(malformed.code, 1);
+    assert.equal(malformed.out, "");
+    assert.equal(malformed.err, "Invalid API key format");
+    const echoed = await cli("sessions", "get", "echo");
+    assert.equal(echoed.code, 1);
+    assert.equal(echoed.out, "");
+    assert.doesNotMatch(echoed.err, /stub/);
+    assert.match(echoed.err, /401/);
+  });
 
   it("creates an agent and an inline session without printing its token", async () => {
     assert.deepEqual(await json("agents", "create", "--data", '{"slug":"help"}'), {

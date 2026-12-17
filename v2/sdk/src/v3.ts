@@ -34,6 +34,12 @@ export interface Session {
   updatedAt: number;
 }
 
+export interface Deletion {
+  sessionId: SessionId;
+  statusUrl: string;
+  status: "deleting" | "deleted" | "failed";
+}
+
 export type CreateSession = Omit<DefinitionConfig, "name"> & {
   key?: string;
   agent?: string;
@@ -77,6 +83,10 @@ export class CamelRunV3 {
     const env = readEnv();
     const apiKey = options.apiKey ?? env.CAMELRUN_API_KEY;
     if (!apiKey) throw new CamelRunError("No API key: pass apiKey, or set CAMELRUN_API_KEY", { code: "missing_api_key" });
+    // Fetch can quote the entire Authorization header in validation errors.
+    if (typeof apiKey !== "string" || /[^\x21-\x7e]/.test(apiKey)) {
+      throw new CamelRunError("Invalid API key format", { code: "invalid_api_key" });
+    }
     this.baseUrl = (options.baseUrl ?? env.CAMELRUN_URL ?? DEFAULT_BASE_URL).replace(/\/+$/, "");
     this.apiKey = apiKey;
     this.fetchImpl = options.fetch ?? (globalThis.fetch.bind(globalThis) as unknown as FetchLike);
@@ -96,7 +106,9 @@ export class CamelRunV3 {
     if (options.idempotencyKey !== undefined) headers["Idempotency-Key"] = options.idempotencyKey;
     if (options.body !== undefined) headers["Content-Type"] = "application/json";
     const res = await this.fetchImpl(this.baseUrl + path, {
-      method, headers, body: JSON.stringify(options.body), signal: options.signal,
+      method, headers,
+      ...(options.body !== undefined && { body: JSON.stringify(options.body) }),
+      ...(options.signal && { signal: options.signal }),
     });
     if (!res.ok) await throwHttpError(res, path);
     return await res.json() as T;
@@ -117,8 +129,8 @@ export class CamelRunV3 {
     list: (query?: { agent?: string; status?: SessionStatus; includeSystem?: boolean; limit?: number; cursor?: string }) =>
       this.request<{ sessions: Session[]; nextCursor: string | null }>("list_sessions", { query }),
     get: (session: string) => this.request<Session & JsonObject>("get_session", { params: { session } }),
-    delete: (session: string, query?: Query) => this.request("delete_session", { params: { session }, query }),
-    deletion: (session: string) => this.request("get_session_deletion", { params: { session } }),
+    delete: (session: string, query?: Query) => this.request<Deletion>("delete_session", { params: { session }, query }),
+    deletion: (session: string) => this.request<Deletion>("get_session_deletion", { params: { session } }),
     send: (session: string, body: StartRun) => this.request<Run>("send_message", { params: { session }, body }),
     events: (session: string, query?: { after?: number | "latest"; runId?: string }) =>
       this.request<{ events: AgentEvent[]; nextAfter: number }>("list_events", { params: { session }, query }),
@@ -137,8 +149,8 @@ export class CamelRunV3 {
     get: (runId: string, query?: Query) => this.request<Run>("get_run", { params: { runId }, query }),
     getForSession: (session: string, runId: string, query?: Query) =>
       this.request<Run>("get_session_run", { params: { session, runId }, query }),
-    cancel: (runId: string) => this.request("cancel_run", { params: { runId } }),
-    cancelForSession: (session: string, runId: string) => this.request("cancel_session_run", { params: { session, runId } }),
+    cancel: (runId: string) => this.request<Run>("cancel_run", { params: { runId } }),
+    cancelForSession: (session: string, runId: string) => this.request<Run>("cancel_session_run", { params: { session, runId } }),
   };
 
   readonly calls = {
