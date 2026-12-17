@@ -13,6 +13,13 @@ import { main } from "../src/cli.ts";
 import { parseV3, requestOptions } from "../src/v3-options.ts";
 
 describe("v3 command options", () => {
+  it("sends approval templates through --tools", () => {
+    const tools = [{ name: "refund", requiresApproval: true, approvalSummary: "${{amount}} refund" }];
+    for (const op of ["create_agent", "replace_agent", "update_agent", "create_session"] as const) {
+      assert.deepEqual(requestOptions(op, parseV3(["--tools", JSON.stringify(tools)]).flags, []).body, { tools });
+    }
+  });
+
   it("sets, clears or inherits handoff tools on agents and new sessions", () => {
     for (const op of ["create_agent", "replace_agent", "update_agent", "create_session"] as const) {
       const options = (...args: string[]) => requestOptions(op, parseV3(args).flags, []).body!;
@@ -103,6 +110,10 @@ describe("v3 CLI and HTTP", () => {
     }
     if (path === "/v3/analytics/sql") {
       res.end(JSON.stringify({ rows: sqlRows }));
+      return;
+    }
+    if (path === "/v3/sessions/review/inputs") {
+      res.end(JSON.stringify({ runs: [{ id: "r", inputs: [{ kind: "approval", prompt: { tool: "refund", summary: "Refund $240" } }] }] }));
       return;
     }
     if (path === "/v3/sessions") {
@@ -201,6 +212,12 @@ describe("v3 CLI and HTTP", () => {
     assert.equal(lines[0].indexOf("count"), lines[1].indexOf("2"));
     assert.equal(lines[0].indexOf("count"), lines[2].indexOf("1"));
     assert.deepEqual(JSON.parse((await cli([...args, "--json"])).out).rows, sqlRows);
+  });
+
+  it("shows approval summaries in session inputs and preserves JSON", async () => {
+    const args = ["sessions", "inputs", "review"];
+    assert.match((await cli(args)).out, /Refund \$240/);
+    assert.equal(JSON.parse((await cli([...args, "--json"])).out).runs[0].inputs[0].prompt.summary, "Refund $240");
   });
 
   it("sends handoff settings and filters over HTTP and shows receipts in tables and JSON", async () => {

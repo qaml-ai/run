@@ -35,3 +35,30 @@ export function approvalListMatches(list: readonly string[] | undefined, toolNam
   }
   return prefixed && !exempt;
 }
+
+/** Undefined means invalid. An empty string is valid but omitted from the prompt.
+ * Reject invisible controls before folding whitespace, so a formatter cannot change an amount. */
+export function normalizeApprovalSummary(value: unknown): string | undefined {
+  if (typeof value !== "string" || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\p{Bidi_Control}]/u.test(value)) return undefined;
+  const line = value.replace(/\s+/g, " ").trim();
+  return line.length <= 500 ? line : undefined;
+}
+
+/** Only interpolate explicitly named, own scalar arguments. Never show a partial amount or identifier. */
+export function approvalPrompt(tool: string, args: unknown, template?: string) {
+  const prompt = { tool, args, message: `Approve execution of tool '${tool}'?` };
+  const format = normalizeApprovalSummary(template);
+  if (!format) return prompt;
+  let valid = true;
+  const expanded = format.replace(/{{([\w-]+)}}/g, (_, key: string) => {
+    const value = args && typeof args === "object" && Object.hasOwn(args, key)
+      ? (args as Record<string, unknown>)[key] : undefined;
+    if (typeof value === "number" || typeof value === "boolean") return String(value);
+    const text = normalizeApprovalSummary(value);
+    if (text) return text;
+    valid = false;
+    return "";
+  });
+  const summary = valid && normalizeApprovalSummary(expanded);
+  return summary ? { ...prompt, summary } : prompt;
+}

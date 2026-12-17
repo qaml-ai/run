@@ -199,6 +199,7 @@ export function buildMcpTaskPrompt(
         taskId,
         mcpTask: true,
         key,
+        ...(input.summary && { summary: input.summary }),
         message: `Approve continuation of MCP task '${toolName}' (${taskId})?`,
       },
     };

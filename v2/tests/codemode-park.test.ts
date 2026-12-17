@@ -563,6 +563,7 @@ test("codemode parks at $0 on requiresApproval (beforeTool gate) and runs tool o
   registry.install(
     createCamelRunHumanExtension({
       requiresApproval: (name) => name === "deploy",
+      approvalSummary: () => "Deploy to {{target}}",
       onInputRequired: (ev) => {
         pendingInputs.push(ev);
       },
@@ -598,6 +599,7 @@ test("codemode parks at $0 on requiresApproval (beforeTool gate) and runs tool o
   assert.deepEqual(deployedTargets, []);
   assert.equal(pendingInputs[0]!.kind, "approval");
   assert.equal(pendingInputs[0]!.toolName, "deploy");
+  assert.equal(pendingInputs[0]!.prompt.summary, "Deploy to prod-eu");
 
   const sig = await harness.signal(
     pendingInputs[0]!.taskId as TaskId,

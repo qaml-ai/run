@@ -1,3 +1,4 @@
+import { approvalPrompt } from "../lib/approval.ts";
 import { detectToolCallLoop, TOOL_LOOP_ERROR_CODE } from "./tool-loop-guard.ts";
 import { APPLY_PATCH_DESCRIPTION, APPLY_PATCH_INSTRUCTIONS } from "./apply-patch-grammar.ts";
 import { writeRepoCommit } from "./write-repo.ts";
@@ -1014,6 +1015,7 @@ export interface HumanInputRequiredEvent {
 }
 
 export interface CamelRunHumanExtensionOptions {
+  approvalSummary?: (toolName: string) => string | undefined;
   /** Returns true when a tool requires explicit human approval before executing. */
   requiresApproval?: (toolName: string, call: ToolHookCall) => boolean;
   /** Default timeout in ms before a parked human input/approval expires (default 14d, under 32-bit timer cap). */
@@ -1173,11 +1175,7 @@ export function createCamelRunHumanExtension(
         toolCallId: call.id,
         toolName: call.name,
         kind: "approval",
-        prompt: {
-          tool: call.name,
-          args: call.arguments,
-          message: `Approve execution of tool '${call.name}'?`,
-        },
+        prompt: approvalPrompt(call.name, call.arguments, options.approvalSummary?.(call.name)),
         expiresAt,
       });
 
@@ -2120,7 +2118,10 @@ function buildStatelessMcpTool(
           toolName: discovered.qualifiedName,
           kind: isApproval ? "approval" : "question",
           prompt: isApproval
-            ? { tool: discovered.qualifiedName, args, message: `Approve execution of tool '${discovered.qualifiedName}'?` }
+            ? {
+                ...approvalPrompt(discovered.qualifiedName, args),
+                ...("summary" in error.input && error.input.summary && { summary: error.input.summary }),
+              }
             : { tool: discovered.qualifiedName, question: elicitation.message, elicitation },
           expiresAt,
           mcpInput: { mode, ...(!isApproval ? { key: error.key } : {}), url: discovered.server.url },

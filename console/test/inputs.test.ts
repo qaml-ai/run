@@ -50,6 +50,7 @@ describe("pending input previews", () => {
   it("names the tool for an approval and never offers suggested replies", () => {
     const input = { kind: "approval", prompt: { tool: "merge", options: ["Yes"] } } as const;
     expect(inputText(input)).toBe("Wants to run merge");
+    expect(inputText({ ...input, prompt: { ...input.prompt, summary: "Merge #42" } })).toBe("Wants to run merge — Merge #42");
     expect(inputOptions(input)).toEqual([]);
     expect(inputText({ kind: "approval", prompt: {} })).toBe("Wants an approval to go on");
     expect(inputText({ kind: "question", prompt: { question: " " } })).toBe("Asked a question");

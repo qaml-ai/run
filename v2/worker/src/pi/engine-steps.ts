@@ -10,7 +10,7 @@ import { CamelFsClient } from "../camelfs.ts";
 import { openSecret, randomId, sealSecret, vaultKeys } from "../crypto.ts";
 import { ApiError, type AgentConfig } from "../types.ts";
 import { normalizeCheckpointRef } from "./workflow-guards.ts";
-import { approvalListMatches } from "../lib/approval.ts";
+import { approvalListMatches, approvalPrompt } from "../lib/approval.ts";
 import { API_ERROR_CODES, apiError, type ApiErrorCode } from "../lib/error-codes.ts";
 import {
   clampMcpTaskPollIntervalMs,
@@ -367,11 +367,7 @@ export async function executeRegisteredTool(
       kind: "approval",
       source: "approval",
       toolName,
-      prompt: {
-        tool: toolName,
-        args,
-        message: `Approve execution of tool '${toolName}'?`,
-      },
+      prompt: approvalPrompt(toolName, args, customSpec?.approvalSummary),
       expiresAt: Date.now() + normalizeHumanWaitTtlMs(undefined),
       meta: { source: "approval" },
     });
@@ -801,7 +797,10 @@ export async function executeRegisteredTool(
             source: "signed_mcp",
             toolName,
             prompt: isApproval
-              ? { tool: toolName, args, message: `Approve execution of tool '${toolName}'?` }
+              ? {
+                ...approvalPrompt(toolName, args),
+                ...("summary" in err.input && err.input.summary && { summary: err.input.summary }),
+              }
               : { tool: toolName, question: elicitation.message, elicitation },
             expiresAt,
             meta: {

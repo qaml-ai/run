@@ -335,6 +335,7 @@ function PendingInputCard({
         <p className="text-muted-foreground text-[13px]/5">{approval ? "Waiting for an approval" : "Waiting for a reply"}</p>
         <p className="font-medium break-words">{asked}</p>
       </div>
+      {approval && typeof prompt.summary === "string" && <p className="break-words"><bdi>{prompt.summary}</bdi></p>}
       {approval && prompt.args !== undefined && <ToolArgs args={prompt.args} />}
       {here && from.kind === "anyone" && controls}
       <p className="text-muted-foreground text-[13px]/5">

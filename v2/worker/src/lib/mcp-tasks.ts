@@ -3,6 +3,7 @@
  * Streamable HTTP / stateless JSON-RPC transport helpers for camelRun v2.
  */
 import * as z from "zod";
+import { normalizeApprovalSummary } from "./approval.ts";
 import type { JsonValue } from "@earendil-works/chord/json";
 import { authorizationAfter401, askVaultOAuthToken, tenantOAuthStub, vaultOAuthRefOf } from "../compat/vault-oauth.ts";
 import { mcpUrlKey } from "../compat/vaults.ts";
@@ -96,7 +97,15 @@ export const inputRequestSchema = lazy(() => {
   });
   return z.discriminatedUnion("method", [
     elicitationRequestSchema,
-    z.object({ method: z.literal("agent-runtime/approval") }),
+    z.object({
+      method: z.literal("agent-runtime/approval"),
+      summary: z.string().transform((value, ctx) => {
+        const line = normalizeApprovalSummary(value);
+        if (line !== undefined) return line;
+        ctx.addIssue({ code: "custom", message: "Invalid approval summary" });
+        return z.NEVER;
+      }).optional(),
+    }),
   ]);
 });
 

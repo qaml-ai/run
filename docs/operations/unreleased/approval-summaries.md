@@ -1,0 +1,1 @@
+Custom tools can set `approvalSummary` to show a short description of a proposed action, including an argument supplied by the agent. Signed MCP servers can include `summary` in approval requests. The console and CLI display the optional `prompt.summary` returned by the API.

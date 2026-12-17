@@ -182,6 +182,8 @@ export interface ToolDefinition {
   url?: string;
   headers?: Record<string, string>;
   requiresApproval?: boolean;
+  /** Approval text, optionally containing {{argument}} placeholders. */
+  approvalSummary?: string;
   deferred?: boolean;
   /** The webhook may answer `202 Accepted` and POST its result later to the callback in the request. */
   async?: boolean;
@@ -607,7 +609,7 @@ export interface HumanInput {
   toolCallId?: string;
   kind?: "approval" | "question" | (string & {});
   type?: "approval" | "question" | (string & {});
-  prompt?: Record<string, unknown> | string;
+  prompt?: (Record<string, unknown> & { summary?: string }) | string;
   status?: "pending" | "answered" | "denied" | "expired" | "superseded" | "cancelled" | (string & {});
   expiresAt?: number;
   approved?: boolean;
