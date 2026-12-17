@@ -22,6 +22,8 @@ import type {
 export interface ConsoleApi {
   listRuns(query: RunsQuery, signal?: AbortSignal): Promise<Runs>;
   summarizeRuns(query: SummaryQuery, signal?: AbortSignal): Promise<RunsSummary>;
+  /** Only the legacy adapter needs a session before it can look up a run. */
+  requiresRunSession?: boolean;
   getRun(query: RunLookup, signal?: AbortSignal): Promise<SessionRun>;
   listHistory(query: HistoryQuery, signal?: AbortSignal): Promise<History>;
   findRuns(query: RecordedRunsQuery, signal?: AbortSignal): Promise<RecordedRuns>;
@@ -56,7 +58,7 @@ export interface ConsoleApi {
   cancelRun(sessionId: string, runId: string): Promise<SessionRun>;
   sendMessage(sessionId: string, text: string): Promise<SessionRun>;
   followSession(sessionId: string, onEvent: (event: SessionEvent) => void, signal: AbortSignal): Promise<void>;
-  listSessionEvents(query: { id: string; runId: string }, signal?: AbortSignal): Promise<SessionEvent[]>;
+  listSessionEvents(query: { id: string; runId: string; after?: number }, signal?: AbortSignal): Promise<SessionEvent[]>;
   listSessionSchedules(id: string, signal?: AbortSignal): Promise<SessionSchedule[]>;
   /** The shell shares an unfiltered list across subscribers. */
   useSessionIndex(options: Poll & { enabled: boolean }): {

@@ -8,7 +8,7 @@ import type {
   Runs, RunsQuery, SummaryQuery,
 } from "./types";
 
-export const { summarizeRuns, getRun, listHistory, listRunErrors } = api;
+export const { summarizeRuns, requiresRunSession, getRun, listHistory, listRunErrors } = api;
 
 type KnownRun = { sessionId: string; run?: Run };
 const recent = accountMap<string, KnownRun>();
@@ -137,12 +137,20 @@ async function indexRows(query: RunFilters, shown: number, signal?: AbortSignal)
   return runs.slice(0, shown).map(fromRun);
 }
 
-async function readRunList({ source, shown }: { source: RunListSource; shown: number }, signal?: AbortSignal): Promise<RunList> {
+async function readRunList(previous: RunList | undefined, { source, shown }: { source: RunListSource; shown: number }, signal?: AbortSignal): Promise<RunList> {
   if (source.kind === "recorded") {
-    const { runs, total, byStatus, byAgent, truncated } = await findRuns({
-      ...source.query, limit: Math.min(shown, 1000), offset: 0,
-    }, signal);
-    return { runs: runs.map(fromRecordedRun), total, byStatus, byAgent, truncated };
+    // Back can restore more than one SQL page. Show more needs only the new rows.
+    const runs = previous && previous.runs.length < shown ? [...previous.runs] : [];
+    for (;;) {
+      const limit = Math.min(shown - runs.length, 1000);
+      const page = await findRuns({ ...source.query, limit, offset: runs.length }, signal);
+      signal?.throwIfAborted();
+      runs.push(...page.runs.map(fromRecordedRun));
+      if (page.runs.length < limit || runs.length >= shown || runs.length >= page.total) {
+        const { total, byStatus, byAgent, truncated } = page;
+        return { runs, total, byStatus, byAgent, truncated };
+      }
+    }
   }
   const [runs, summary] = await Promise.all([
     indexRows(source.query, shown, signal),
@@ -153,7 +161,15 @@ async function readRunList({ source, shown }: { source: RunListSource; shown: nu
 }
 
 export function useRunList(source: RunListSource, shown: number) {
-  const { data, loading, error, reload } = useRead(readRunList, { source, shown });
+  const read = useMemo(() => {
+    let previous: RunList | undefined;
+    return async (query: { source: RunListSource; shown: number }, signal?: AbortSignal) => {
+      const page = await readRunList(previous, query, signal);
+      if (query.source.kind === "recorded" && !signal?.aborted) previous = page;
+      return page;
+    };
+  }, [JSON.stringify(source)]);
+  const { data, loading, error, reload } = useRead(read, { source, shown });
   return {
     runs: data?.runs ?? [], total: data?.total, byStatus: data?.byStatus, byAgent: data?.byAgent,
     truncated: data?.truncated ?? false, loading, error, reload,

@@ -3,7 +3,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { api } from "@/lib/client/api";
 import { ApiError } from "@/lib/client/request";
 import {
-  useHeldDecision, usePausedAt, usePendingInputs, usePersonSessions, useSessionHistory, useSessionLive,
+  useHeldDecision, useSessionEvents, usePendingInputs, usePersonSessions, useSessionHistory, useSessionLive,
   useSessionPreviews, useSessionRuns, useSessionTotals, useTypicalRunTime,
 } from "@/lib/client/sessions";
 import type { PendingInput, Run, Runs, RunsSummary, Session, SessionEvent, SessionHistory } from "@/lib/client/types";
@@ -133,7 +133,7 @@ it("polls pending inputs and reads the newest pause only for the selected run", 
     { ...event, seq: 4, at: 104, runId: "other" },
   ]);
   const { result, rerender, unmount } = renderHook((runId?: string) => ({
-    pending: usePendingInputs("s", { pollMs: 1000 }), at: usePausedAt("s", runId),
+    pending: usePendingInputs("s", { pollMs: 1000 }), at: useSessionEvents("s", runId).pausedAt,
   }));
   await tick(0);
   expect(result.current.pending.inputs).toEqual([input]);
@@ -366,6 +366,19 @@ it("polls inactive sessions every 20 seconds, stops on recovery and resets retry
   expect(follow).toHaveBeenCalledTimes(3);
   await tick(1);
   expect(follow).toHaveBeenCalledTimes(4);
+});
+
+it.each([403, 404])("stops polling and reconnecting when a stream returns %i", async status => {
+  vi.useFakeTimers();
+  const change = vi.fn();
+  const follow = vi.mocked(api.followSession).mockRejectedValueOnce(new Error("offline"))
+    .mockRejectedValue(new ApiError(status, "Unavailable"));
+  renderHook(() => useSessionLive("s", change, { active: false }));
+  await tick(2000);
+  document.dispatchEvent(new Event("visibilitychange"));
+  await tick(60_000);
+  expect(follow).toHaveBeenCalledTimes(2);
+  expect(change).not.toHaveBeenCalled();
 });
 
 it("stays stopped in a hidden tab even with an outstanding reconnect", async () => {

@@ -1,4 +1,4 @@
-import { cleanup, render, screen, within } from "@testing-library/react";
+import { act, cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { api } from "@/lib/client/api";
@@ -6,7 +6,7 @@ import { ApiError } from "@/lib/client/request";
 import type { Message, Run, Runs, Session } from "@/lib/client/types";
 import { consumePreview } from "@/lib/preview";
 import { SessionsListPage } from "@/pages/sessions/list";
-import { rememberSentRun } from "@/pages/sessions/session/sent-runs";
+import { rememberSentRun, SentRunScope, sentRunScope } from "@/pages/sessions/session/sent-runs";
 
 vi.mock("@/lib/client/api", () => ({
   api: {
@@ -20,6 +20,7 @@ vi.mock("@/lib/client/api", () => ({
 const now = +new Date(2026, 11, 17, 12);
 const minute = 60_000;
 const day = 86_400_000;
+const scope = sentRunScope({ tenantId: "team", accountId: "me" });
 const noteKey = "camelrun.sessions-renamed-note";
 
 function session(id: string, key: string, age: number, fields: Partial<Session> = {}): Session {
@@ -60,13 +61,13 @@ afterEach(() => {
   vi.resetAllMocks();
   localStorage.removeItem("camelrun.preview:test");
   localStorage.removeItem(noteKey);
-  localStorage.removeItem(`camelrun.sent-runs:${running.id}`);
+  localStorage.removeItem(`camelrun.sent-runs.v2:${scope}:${running.id}`);
   history.replaceState(null, "", "/");
 });
 
 function renderPage(query = "") {
   history.replaceState(null, "", "/console/sessions" + query);
-  return render(<SessionsListPage />);
+  return render(<SentRunScope value={scope}><SessionsListPage /></SentRunScope>);
 }
 
 function openList(query = "", sessions = account, complete = true) {
@@ -150,7 +151,7 @@ it("previews pending questions and approvals, and attributes replies only to the
 });
 
 it("skips both sides of a saved console exchange in the row preview", async () => {
-  rememberSentRun(running.id, "mine");
+  rememberSentRun(scope, running.id, "mine");
   const message = { at: now, runId: "mine" };
   vi.mocked(api.getSessionHistory).mockResolvedValue({ earlier: 1, messages: [
     { ...message, seq: 1, runId: "prior", role: "assistant", text: "Which order?" },
@@ -158,11 +159,17 @@ it("skips both sides of a saved console exchange in the row preview", async () =
     { ...message, seq: 3, role: "user", text: "Check their refund" },
     { ...message, seq: 4, role: "assistant", text: "Checking now." },
   ] });
-  openList("", [running]);
+  const page = openList("", [running]);
   const row = within(screen.getByRole("row", { name: /Jordan Lee/ }));
   expect(await row.findByText("It's #51302")).toBeTruthy();
   expect(row.queryByText(/Check their refund|Checking now/)).toBeNull();
   expect(api.getSessionHistory).toHaveBeenCalledOnce();
+
+  const teammate = sentRunScope({ tenantId: "team", accountId: "teammate" });
+  page.rerender(<SentRunScope value={teammate}><SessionsListPage /></SentRunScope>);
+  expect(row.queryByText("It's #51302")).toBeNull();
+  expect(await row.findByText("Agent: Checking now.")).toBeTruthy();
+  expect(api.getSessionHistory).toHaveBeenCalledTimes(2);
 });
 
 it("shows 30 sessions first and offers just the remaining rows", async () => {
@@ -451,6 +458,39 @@ it("offers a first session without a rename note on an empty account", () => {
   expect(screen.getByText("No sessions yet")).toBeTruthy();
   expect(button("New session")).toBeTruthy();
   expect(screen.queryByText(/These used to be called agents/)).toBeNull();
+});
+
+it("opens All 10 sessions for an agent older than the 2,000 most recent sessions", async () => {
+  const recent = Array.from({ length: 2000 }, (_, i) => session("new" + i, "Recent " + i, i * minute));
+  const older = Array.from({ length: 10 }, (_, i) => session("old" + i, "Older " + i, (30 + i) * day, { agent: "archive" }));
+  const list = vi.mocked(api.listSessions)
+    .mockResolvedValueOnce({ sessions: older.slice(0, 5), nextCursor: "older", complete: false })
+    .mockResolvedValueOnce({ sessions: older.slice(5), complete: false });
+  openList("?agent=archive", recent, false);
+  expect(screen.queryByText("archive has no sessions.")).toBeNull();
+  await screen.findByRole("button", { name: "All 10" });
+  expect(names()).toEqual(older.map(s => s.key));
+  expect(list.mock.calls.map(([query]) => query)).toEqual([
+    { agent: "archive", limit: 200 }, { agent: "archive", limit: 200, cursor: "older" },
+  ]);
+});
+
+it("keeps an older agent's recent sessions up to date without polling every page", async () => {
+  vi.useFakeTimers();
+  try {
+    const list = vi.mocked(api.listSessions)
+      .mockResolvedValueOnce({ sessions: [running], nextCursor: "tail", complete: false })
+      .mockResolvedValueOnce({ sessions: [question], complete: false })
+      .mockResolvedValueOnce({ sessions: [{ ...running, key: "Renamed" }], nextCursor: "tail", complete: false });
+    openList("?agent=returns-agent", [failed], false);
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(names()).toContain("Jordan Lee");
+    await act(() => vi.advanceTimersByTimeAsync(10_000));
+    expect(names()).toEqual(["Pickup time", "Renamed"]);
+    expect(list.mock.calls.map(([q]) => q?.cursor)).toEqual([undefined, "tail", undefined]);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it("searches by prefix on the server when the local index is incomplete", async () => {

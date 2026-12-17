@@ -689,7 +689,7 @@ const recorded = {
   ts: timed.since, duration_ms: 200, cost_usd: .03, model: "m", config_hash: "hash", error_code: "timeout", error_summary: "Timed out",
 } satisfies Wire.RecordedRunRow;
 
-it("scopes each SQL source to the same window and cross-filters status and agent counts", async () => {
+it("scopes issue events and calls to the window and cross-filters status and agent counts", async () => {
   sqlReply([recorded]);
   sqlReply([
     { status: "completed", definition_slug: "support", runs: 11 },
@@ -704,7 +704,7 @@ it("scopes each SQL source to the same window and cross-filters status and agent
     ...window, ids: ["r'1", "r2"], issue: "tool:'timeout", calledTool: "get'order", agent: "support",
     session: "a", personId: "p", status: ["failed", "cancelled"], limit: 2, offset: 1,
   }, controller.signal);
-  const common = " FROM runs WHERE " + timeSql + " AND run_id IN ('r''1', 'r2')" +
+  const common = " FROM runs WHERE run_id IN ('r''1', 'r2')" +
     " AND run_id IN (SELECT run_id FROM errors WHERE issue_key = 'tool:''timeout' AND " + timeSql + ")" +
     " AND run_id IN (SELECT run_id FROM calls WHERE call_kind = 'tool' AND tool_name = 'get''order' AND " + timeSql + ")" +
     " AND agent_id = 'a' AND user_id = 'p'";
@@ -778,8 +778,7 @@ it("keeps one page-scoped calls query when the run IDs would exceed the SQL leng
   sqlReply([{ run_id: page[349].run_id, tool_name: "refund", error_category: "timeout", started_at: timed.since }]);
   const { runs } = await findRuns({ ...window, issue: "timeout", status: ["failed"], limit: 350, offset: 25 });
   expect(fetcher).toHaveBeenCalledTimes(3);
-  const pageIds = "SELECT run_id FROM runs WHERE " + timeSql +
-    " AND run_id IN (SELECT run_id FROM errors WHERE issue_key = 'timeout' AND " + timeSql + ")" +
+  const pageIds = "SELECT run_id FROM runs WHERE run_id IN (SELECT run_id FROM errors WHERE issue_key = 'timeout' AND " + timeSql + ")" +
     " AND status IN ('failed') ORDER BY ts DESC, run_id DESC LIMIT 350 OFFSET 25";
   expect(JSON.parse(String(last("analytics/sql").body)).sql).toBe(failedCalls + "(" + pageIds + ") AND " + timeSql + " ORDER BY started_at");
   expect(runs.at(-1)).toMatchObject({ failedTools: ["refund"], errorCategory: "timeout" });

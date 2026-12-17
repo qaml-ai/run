@@ -56,7 +56,7 @@ export function GoalDrawer({ value }: { value: string }) {
   const when = periodWords(state);
   const dates = state.day ? "" : ` (${formatDayRange(window.days[0], window.days.at(-1)!)}, ${window.days.at(-1)!.slice(0, 4)})`;
   const openRuns = (filters: Omit<RunFilters, "since" | "until">) =>
-    openDrawer("runs", runsValue({ since: window.since, until: window.until, agent, ...filters }));
+    openDrawer("runs", runsValue({ ...current, session: goal.data?.session ?? undefined, ...filters }));
 
   if (goal.error && !goal.data) {
     const gone = goal.error.status === 404;

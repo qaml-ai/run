@@ -31,6 +31,7 @@ import { navigate, usePath, useSearch } from "@/lib/router";
 import { isAdmin, roleOf, teamLabel, teamsOn } from "@/lib/team";
 import { cn, lazyNamed, reloadOnChunkError, syncSystemTheme } from "@/lib/utils";
 import { AccountEmailNotices } from "@/components/verify-email";
+import { discardUnscopedSentRuns, SentRunScope, sentRunScope } from "@/pages/sessions/session/sent-runs";
 import { accountEmailPage } from "@/lib/account-email";
 import "@fontsource-variable/figtree";
 import "@fontsource-variable/geist-mono";
@@ -173,13 +174,18 @@ function Session() {
   // A suspended account still signs in, so its owner sees why nothing else works.
   if (!me.data && me.error?.code === "tenant_suspended") return <Suspended message={me.error.message} />;
   if (!me.data) return <LazyScreen key="sign-in"><SignIn onSignedIn={() => void me.reload()} /></LazyScreen>;
-  return <SignedIn key={accountKey(me.data)} me={me.data} path={path} />;
+  return (
+    <SentRunScope value={sentRunScope(me.data)}>
+      <SignedIn key={accountKey(me.data)} me={me.data} path={path} />
+    </SentRunScope>
+  );
 }
 
 function SignedIn({ me, path }: { me: Me; path: string }) {
   const initialized = useRef(false);
   const [ready, setReady] = useState(false);
   const [stale, setStale] = useState(false);
+  useEffect(discardUnscopedSentRuns, []);
   useLayoutEffect(() => watchAccount(me, () => api<Me>("/v2/me", { manualRetry: true }), () => {
     stopOnboardingEvents({ discard: true });
     resetAgentIndex();

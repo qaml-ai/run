@@ -54,6 +54,16 @@ async function start(respond: (url: string, init: RequestInit) => Response | Pro
   return fetch;
 }
 
+it("drops the previous console's unscoped sent-run ids on sign-in", async () => {
+  localStorage.setItem("camelrun.sent-runs:shared", '["unowned"]');
+  await start(path => {
+    if (path === mePath) return Response.json(me);
+    if (path === billing) return Response.json({ balanceUsd: 12 });
+    return Response.json({ sessions: [] });
+  });
+  expect(localStorage.getItem("camelrun.sent-runs:shared")).toBeNull();
+});
+
 it("announces a switch only after success and leaves the originating tab to navigate home", async () => {
   let ok = false;
   await start(path => {

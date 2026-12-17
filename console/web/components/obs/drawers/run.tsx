@@ -10,7 +10,7 @@ import { isAnalyticsUnavailable, listSteps } from "@/lib/client/analytics";
 import { useIssueList } from "@/lib/client/issues";
 import { useMe } from "@/lib/client/me";
 import { useRead } from "@/lib/client/request";
-import { knownRun, locateRun, useRun, useRunErrors, useRunMessages } from "@/lib/client/runs";
+import { knownRun, locateRun, requiresRunSession, useRun, useRunErrors, useRunMessages } from "@/lib/client/runs";
 import { getSession } from "@/lib/client/sessions";
 import type { RunStepError, SessionRun } from "@/lib/client/types";
 import { openDrawer } from "@/lib/drawers";
@@ -39,13 +39,16 @@ export function RunDrawer({ value: runId }: { value: string }) {
   const route = routeFor(path, { preview: true });
   const onSession = route.page === "session" ? route.id : undefined;
   const known = knownRun(runId);
-  const direct = known?.sessionId ?? onSession;
-  const located = useRead(locateRun, runId, {}, !direct);
-  const session = direct ?? located.data?.sessionId;
+  // Quick find can open a run from another session over the current one.
+  const direct = known?.sessionId ?? (requiresRunSession ? onSession : undefined);
+  const located = useRead(locateRun, runId, {}, !!requiresRunSession && !direct);
+  const owner = direct ?? located.data?.sessionId;
+  const query = owner ? { session: owner, run: runId } : requiresRunSession ? undefined : { run: runId };
 
   const [live, setLive] = useState(false);
-  const read = useRun(session ? { session, run: runId } : undefined, { pollMs: live ? LIVE_MS : undefined });
+  const read = useRun(query, { pollMs: live ? LIVE_MS : undefined });
   const run = read.data;
+  const session = run?.sessionId ?? owner;
   if (run && OPEN.has(run.status) !== live) setLive(OPEN.has(run.status));
   const detail = useRead(getSession, session ?? "", {}, !!session);
   const messages = useRunMessages(run && session ? { session, run: runId, historyAfter: run.historyAfter } : undefined,

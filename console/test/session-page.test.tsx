@@ -8,6 +8,10 @@ import type {
 import { Link, navigate } from "@/lib/router";
 import { formatDayLabel } from "@/lib/time-words";
 import { SessionPage } from "@/pages/sessions/session";
+import { SentRunScope, sentRunScope } from "@/pages/sessions/session/sent-runs";
+
+const scope = sentRunScope({ tenantId: "tenant_1", accountId: "me" });
+const storageKey = `camelrun.sent-runs.v2:${scope}:agt_1`;
 
 vi.mock("@/lib/client/api", () => ({
   api: {
@@ -77,7 +81,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
-  localStorage.removeItem("camelrun.sent-runs:agt_1");
+  localStorage.removeItem(storageKey);
   vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
@@ -92,7 +96,9 @@ const livePanel = () => within(screen.getByRole("region", { name: /^(returns|sup
 const panelUndo = () => livePanel().getByRole("button", { name: "Undo" });
 
 async function renderPage(tab?: string) {
-  const page = render(<SessionPage id="agt_1" tab={tab} />);
+  const page = render(<SessionPage id="agt_1" tab={tab} />, {
+    wrapper: ({ children }) => <SentRunScope value={scope}>{children}</SentRunScope>,
+  });
   await tick(0);
   return page;
 }
@@ -288,11 +294,10 @@ describe("Approval", () => {
     fireEvent.click(button("Approve"));
     await tick(5_000);
     expect(api.listSessionEvents).toHaveBeenCalledTimes(2);
-    expect(api.listSessionEvents).toHaveBeenLastCalledWith({ id: session.id, runId: resumed.id }, expect.any(AbortSignal));
+    expect(api.listSessionEvents).toHaveBeenLastCalledWith({ id: session.id, runId: resumed.id, after: 1 }, expect.any(AbortSignal));
     expect(screen.getByText("returns-agent is working")).toBeTruthy();
     expect(screen.queryByText(/^Working for/)).toBeNull();
     await act(async () => refresh.resolve([
-      { seq: 1, runId: resumed.id, type: "input_required", at: pausedAt, data: {} },
       { seq: 2, runId: resumed.id, type: "input_resolved", at: now + 5_000, data: {} },
     ]));
     await tick(3_000);
@@ -311,7 +316,6 @@ describe("Approval", () => {
     vi.mocked(api.getSession).mockResolvedValue({ ...session, status: "running", activeRunId: resumed.id, lastRun: resumed });
     vi.mocked(api.listPendingInputs).mockResolvedValue([]);
     const stale = [
-      { seq: 1, runId: resumed.id, type: "run_resumed", at: pausedAt, data: {} },
       { seq: 2, runId: resumed.id, type: "input_required", at: pausedAt + minute, data: {} },
     ];
     vi.mocked(api.listSessionEvents).mockResolvedValue(stale);
@@ -322,9 +326,9 @@ describe("Approval", () => {
     expect(screen.getByText("returns-agent is working")).toBeTruthy();
     expect(screen.queryByText(/^Working for/)).toBeNull();
 
-    vi.mocked(api.listSessionEvents).mockClear().mockResolvedValue([...stale, resolution]);
+    vi.mocked(api.listSessionEvents).mockClear().mockResolvedValue([resolution]);
     await act(async () => sent.resolve(resumed));
-    expect(api.listSessionEvents).toHaveBeenCalledWith({ id: session.id, runId: resumed.id }, expect.any(AbortSignal));
+    expect(api.listSessionEvents).toHaveBeenCalledWith({ id: session.id, runId: resumed.id, after: 2 }, expect.any(AbortSignal));
     await tick(2_000);
     expect(screen.getByText("Working for 2 sec")).toBeTruthy();
   });
@@ -918,7 +922,7 @@ it.each([
   fireEvent.click(button("Send to the agent"));
   await tick(0);
   expect(api.sendMessage).toHaveBeenCalledWith(session.id, text);
-  expect(JSON.parse(localStorage.getItem("camelrun.sent-runs:agt_1")!)[0]).toBe(run.id);
+  expect(JSON.parse(localStorage.getItem(storageKey)!)[0]).toBe(run.id);
   const exchange = () => within(document.getElementById(run.id)!);
   expect(exchange().getByText("You, to the agent")).toBeTruthy();
   expect(exchange().getByText(text)).toBeTruthy();
@@ -1157,9 +1161,31 @@ describe("Session header and tabs", () => {
     expect(screen.getByRole("button", { name: /^Copied/ })).toBeTruthy();
   });
 
+  it.each([403, 404])("stops the live session after access is lost (%i)", async status => {
+    await renderPage();
+    const [, notify, signal] = vi.mocked(api.followSession).mock.calls[0];
+    vi.mocked(api.getSession).mockRejectedValue(new ApiError(status, "Unavailable"));
+    notify({ seq: 2, runId: paused.id, type: "input_resolved", at: now, data: {} });
+    await tick(300);
+    expect(signal.aborted).toBe(true);
+    document.dispatchEvent(new Event("visibilitychange"));
+    await tick(60_000);
+    expect(api.followSession).toHaveBeenCalledTimes(1);
+    expect(api.getSession).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps an agent slug beginning with agt_ on the agent page", async () => {
+    vi.mocked(api.getSession).mockResolvedValue({ ...session, agent: "agt_support" });
+    await renderPage();
+    expect(screen.getByRole("link", { name: "agt_support" }).getAttribute("href")).toBe("/console/agents/agt_support?definition=1");
+  });
+
   it("offers a way back to sessions when the session no longer exists", async () => {
     vi.mocked(api.getSession).mockRejectedValue(new ApiError(404, "nope", "agent_not_found"));
     await renderPage();
+    await tick(60_000);
+    expect(api.followSession).not.toHaveBeenCalled();
+    expect(api.getSession).toHaveBeenCalledTimes(1);
     expect(screen.getByRole("heading", { name: "Session not found" })).toBeTruthy();
     expect(screen.getByText("This session doesn't exist, or it was deleted.")).toBeTruthy();
     expect(screen.getByRole("link", { name: "Back to sessions" }).getAttribute("href")).toBe("/console/sessions");
@@ -1190,14 +1216,23 @@ it("remembers both sides of a console exchange after a reload at the session's n
     { seq: 1, at: now, role: "user", runId: run.id, text },
     { seq: 2, at: now + 1_000, role: "assistant", runId: run.id, text: "Refund confirmed." },
   ] });
-  render(<ReloadedPage id={session.key} />);
+  const { readSentRuns, SentRunScope: ReloadedScope } = await import("@/pages/sessions/session/sent-runs");
+  const reopened = render(<ReloadedScope value={scope}><ReloadedPage id={session.key} /></ReloadedScope>);
   await tick(0);
   const exchange = within(document.getElementById(run.id)!);
   const ask = exchange.getByText("You, to the agent").closest(".border-dashed")!;
   const reply = exchange.getByText("returns-agent, to you").closest(".border-dashed")!;
   expect(ask.contains(exchange.getByText(text))).toBe(true);
   expect(reply.contains(exchange.getByText("Refund confirmed."))).toBe(true);
-  const { readSentRuns } = await import("@/pages/sessions/session/sent-runs");
-  expect([...readSentRuns(session.id)]).toEqual([run.id]);
-  expect(readSentRuns(session.key).size).toBe(0);
+  expect([...readSentRuns(scope, session.id)]).toEqual([run.id]);
+  expect(readSentRuns(scope, session.key).size).toBe(0);
+
+  reopened.unmount();
+  const teammate = sentRunScope({ tenantId: "tenant_1", accountId: "teammate" });
+  render(<ReloadedScope value={teammate}><ReloadedPage id={session.key} /></ReloadedScope>);
+  await tick(0);
+  expect(screen.getByText(text)).toBeTruthy();
+  expect(screen.getByText("Refund confirmed.")).toBeTruthy();
+  expect(screen.queryByText("You, to the agent")).toBeNull();
+  expect(screen.queryByText("returns-agent, to you")).toBeNull();
 });

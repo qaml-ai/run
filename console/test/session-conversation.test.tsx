@@ -3,9 +3,12 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { Message, PersonDetail, Run, SessionDetail, SessionRun, SessionSchedule } from "@/lib/client/types";
 import { navigate } from "@/lib/router";
+import { SentRunScope, sentRunScope } from "@/pages/sessions/session/sent-runs";
 import { sessionRunHref } from "@/pages/sessions/links";
 import type { SessionConversationProps } from "@/pages/sessions/session/conversation";
 
+const scope = sentRunScope({ tenantId: "team", accountId: "me" });
+const storageKey = `camelrun.sent-runs.v2:${scope}:s1`;
 const state = vi.hoisted(() => ({
   history: {} as { messages: Message[]; loading: boolean; hasEarlier: boolean; error?: { message: string } },
   runs: [] as Run[],
@@ -102,7 +105,7 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   sendMessage.mockReset();
-  localStorage.removeItem("camelrun.sent-runs:s1");
+  localStorage.removeItem(storageKey);
   openDrawer.mockReset();
   history.replaceState(null, "", "/console/");
 });
@@ -113,7 +116,9 @@ const conversation = (props: Partial<SessionConversationProps> = {}) => (
     records={{ data: state.records, loading: false }} sent={new Set()} onSent={vi.fn()} {...props}
   />
 );
-const show = (props?: Partial<SessionConversationProps>) => render(conversation(props));
+const show = (props?: Partial<SessionConversationProps>) => render(conversation(props), {
+  wrapper: ({ children }) => <SentRunScope value={scope}>{children}</SentRunScope>,
+});
 const runSection = (id: string) => document.getElementById(id)!;
 
 it("reads each run inline: what they asked, the steps, the reply, and how it ended", async () => {
@@ -423,7 +428,7 @@ it("sends from the composer with Enter and keeps Shift+Enter for new lines", asy
   await act(async () => finish({ id: "r9", startedAt: Date.now() }));
   expect(onSent).toHaveBeenCalledOnce();
   expect(onSent).toHaveBeenCalledWith("r9");
-  expect(localStorage.getItem("camelrun.sent-runs:s1")).toBe('["r9"]');
+  expect(localStorage.getItem(storageKey)).toBe('["r9"]');
   expect((box as HTMLTextAreaElement).value).toBe("");
   expect(screen.getByText("Why did it fail? Try again").closest("section")).toBe(runSection("r9"));
   expect([...document.querySelectorAll("[data-run]")].at(-1)).toBe(runSection("r9"));

@@ -12,7 +12,7 @@ import { formatCount } from "@/lib/time-words";
 import { cn } from "@/lib/utils";
 import { countShows, filterSessions, sessionStatus, type Show } from "./model";
 import { countSessions, listHref, listWindow, readParams, type ListParams, type ListWindow } from "./list/params";
-import { usePrefixSearch, useWindowSessions } from "./list/reads";
+import { useFilteredSessions, useWindowSessions } from "./list/reads";
 import { sessionHref } from "./links";
 import { EmptyPanel, SessionsTable, STATUS_IN_SENTENCE, TableFooter, useSteadyPreviews } from "./list/table";
 import { AgentMenu, SearchBox, StatusTabs } from "./list/toolbar";
@@ -68,9 +68,10 @@ export function SessionsListPage() {
 
   const index = useSessions(undefined, { pollMs: 10_000 });
   const all = index.data?.sessions;
-  // A very large account's index stops at its most recently active sessions: search asks the server instead.
-  const remoteSearch = !!all && !index.data?.complete && !!needle;
-  const remote = usePrefixSearch(needle, remoteSearch);
+  const [limit, setLimit] = useState(PAGE);
+  useEffect(() => setLimit(PAGE), [show, agent, needle, day, range]);
+  const remoteSearch = !!all && !index.data?.complete && !!(needle || agent);
+  const remote = useFilteredSessions(agent, needle, limit, remoteSearch);
 
   const now = useNow();
   // Fixed per period, so the runs read keeps one set of bounds.
@@ -78,7 +79,7 @@ export function SessionsListPage() {
   const period = listWindow({ day, range }, windowNow);
   const ran = useWindowSessions(period && { since: period.since, until: period.until, agent });
 
-  const base = remoteSearch ? remote.data?.sessions : all;
+  const base = remoteSearch ? remote.data : all;
   const ids = ran.data?.ids;
   const ready = !!base && (!period || !!ids);
   const filters = { agent, search: needle, ids: period ? ids : undefined };
@@ -89,13 +90,11 @@ export function SessionsListPage() {
   const missing = period && ids && base
     ? Math.max(0, ids.size - base.filter(session => ids.has(session.id) && (!agent || session.agent === agent)).length) : 0;
 
-  const [limit, setLimit] = useState(PAGE);
-  useEffect(() => setLimit(PAGE), [show, agent, needle, day, range]);
   const visible = useMemo(() => rows?.slice(0, limit), [rows, limit]);
   const previews = useSteadyPreviews(visible ?? []);
 
   const slugs = useMemo(() => [...new Set(all?.flatMap(s => s.agent ?? []))].sort((a, b) => a.localeCompare(b, "en-US")), [all]);
-  const empty = all?.length === 0;
+  const empty = all?.length === 0 && !remoteSearch;
   const filtered = !!needle || !!agent || show !== "all" || !!period;
   const error = (!all && index.error) || (period && ran.error) || (remoteSearch && remote.error) || undefined;
 

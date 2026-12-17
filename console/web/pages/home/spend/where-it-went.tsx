@@ -2,6 +2,7 @@ import { useState, type ReactNode } from "react";
 import { InlineLink } from "@/components/obs/inline-link";
 import { Table, TableBody, TableFrame, TableHeader, TableMeta, TableRow } from "@/components/ui/table";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { agentPath } from "@/lib/config-changes";
 import { openDrawer } from "@/lib/drawers";
 import type { HomeState } from "@/lib/home-state";
 import { navigate } from "@/lib/router";
@@ -44,7 +45,7 @@ function line(row: BreakdownRow, state: HomeState, setBy: (by: BreakdownBy) => v
       };
     case "agent":
       return {
-        name: row.name, plain: row.name, to: `agents/${encodeURIComponent(row.name)}`,
+        name: row.name, plain: row.name, to: agentPath(row.name),
         meta: row.runs ? `${plural(row.runs, "run", "runs")} · ${formatRunCost(row.spend / row.runs)} a run` : undefined,
       };
     case "noAgent":

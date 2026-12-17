@@ -9,6 +9,7 @@ import { DetailHeader } from "@/components/page-header";
 import { RowMenu } from "@/components/row-menu";
 import { useSessionRuns, useSessionTotals } from "@/lib/client/sessions";
 import type { SessionDetail, SessionRun, SessionSchedule } from "@/lib/client/types";
+import { agentPath } from "@/lib/config-changes";
 import { formatSpend } from "@/lib/time-words";
 import { cn } from "@/lib/utils";
 import { sessionMenu, type Dialog } from "./kept-tabs";
@@ -49,7 +50,7 @@ export function SessionHeader({ session, live, job, schedules, since, records, o
         </>
       }
       meta={[
-        session.agent && <InlineLink key="agent" to={`agents/${session.agent}`}>{session.agent}</InlineLink>,
+        session.agent && <InlineLink key="agent" to={agentPath(session.agent)}>{session.agent}</InlineLink>,
         session.channel?.kind && channelWord(session.channel.kind),
         job && "Scheduled",
         job && scheduleWords(schedules),

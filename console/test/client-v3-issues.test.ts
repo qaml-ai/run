@@ -262,7 +262,7 @@ it("filters both the runs drawer and its counts by queued admissions in the wind
   expect(queries).toHaveLength(2);
   const time = "ts >= '2026-12-08T00:00:00.000Z' AND ts < '2026-12-15T00:00:00.000Z'";
   for (const { sql } of queries) {
-    expect(sql).toContain(`FROM runs WHERE ${time} AND run_id IN (SELECT run_id FROM admission_events WHERE status = 'queued' AND ${time}) AND session_id = 's'`);
+    expect(sql).toContain(`FROM runs WHERE run_id IN (SELECT run_id FROM admission_events WHERE status = 'queued' AND ${time}) AND session_id = 's'`);
     expect(sql).not.toContain("FROM errors");
   }
 });

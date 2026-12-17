@@ -2,7 +2,7 @@ import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } fro
 import { api } from "./api";
 import { ApiError, useRead } from "./request";
 import { listRuns, summarizeRuns } from "./runs";
-import type { Held, Poll, Preview, Run, Session, SessionHistory, SessionQuery } from "./types";
+import type { Held, Poll, Preview, Run, Session, SessionEvent, SessionHistory, SessionQuery } from "./types";
 
 export type { Held, Preview } from "./types";
 export const {
@@ -106,9 +106,28 @@ export function usePendingInputs(id: string, options?: Poll) {
   return { ...status, inputs: data ?? [] };
 }
 
-export function usePausedAt(id: string, runId?: string): number | undefined {
-  const { data } = useRead(listSessionEvents, { id, runId: runId ?? "" }, {}, !!runId);
-  return data?.findLast(event => event.runId === runId && event.type === "input_required")?.at;
+export function useSessionEvents(id: string, runId?: string) {
+  const read = useMemo(() => {
+    let events: SessionEvent[] = [];
+    // Serialize refreshes so an event arriving during the first walk reads from its end.
+    let pending = Promise.resolve();
+    return (query: { id: string; runId: string }, signal?: AbortSignal) => {
+      const next = pending.then(async () => {
+        signal?.throwIfAborted();
+        // The event API's nextAfter is the last returned sequence, even across gaps.
+        const after = events.at(-1)?.seq;
+        const page = await listSessionEvents(after === undefined ? query : { ...query, after }, signal);
+        signal?.throwIfAborted();
+        if (page.length) events = events.concat(page);
+        return events;
+      });
+      pending = next.then(() => {}, () => {});
+      return next;
+    };
+  }, [id, runId]);
+  const result = useRead(read, { id, runId: runId ?? "" }, {}, !!runId);
+  const pausedAt = result.data?.findLast(event => event.runId === runId && event.type === "input_required")?.at;
+  return { ...result, pausedAt };
 }
 
 const WEEK = 7 * 86_400_000;
@@ -140,7 +159,11 @@ export function usePersonSessions(personId?: string, since = 0): number | undefi
 
 const retryDelays = [2_000, 5_000, 10_000, 30_000];
 
-export function useSessionLive(id: string, onChange: () => void, { active }: { active: boolean }) {
+export function sessionUnavailable(error: unknown) {
+  return error instanceof ApiError && [401, 403, 404, 410].includes(error.status);
+}
+
+export function useSessionLive(id: string, onChange: () => void, { active, enabled = true }: { active: boolean; enabled?: boolean }) {
   const change = useEffectEvent(onChange);
   const poll = useRef<number | undefined>(undefined);
   const startPolling = useEffectEvent(() => {
@@ -152,6 +175,7 @@ export function useSessionLive(id: string, onChange: () => void, { active }: { a
   }, [active]);
 
   useEffect(() => {
+    if (!enabled) return;
     let stream: AbortController | undefined;
     let debounce: number | undefined;
     let retry: number | undefined;
@@ -180,8 +204,13 @@ export function useSessionLive(id: string, onChange: () => void, { active }: { a
           window.clearTimeout(debounce);
           debounce = window.setTimeout(change, 300);
         }, signal);
-      } catch {
-        // A rejected stream and a clean end both need a new subscription.
+      } catch (error) {
+        if (signal.aborted) return;
+        if (sessionUnavailable(error)) {
+          document.removeEventListener("visibilitychange", visibilityChanged);
+          stop();
+          return;
+        }
       }
       if (signal.aborted) return;
       // A quiet reconnect has no data yet. Keep polling until the first event.
@@ -195,13 +224,13 @@ export function useSessionLive(id: string, onChange: () => void, { active }: { a
         void connect();
       }
     }
-    if (document.visibilityState !== "hidden") void connect();
     document.addEventListener("visibilitychange", visibilityChanged);
+    if (document.visibilityState !== "hidden") void connect();
     return () => {
       document.removeEventListener("visibilitychange", visibilityChanged);
       stop();
     };
-  }, [id]);
+  }, [id, enabled]);
 }
 
 const nonempty = (value: unknown) => typeof value === "string" ? value.trim() : "";
@@ -237,15 +266,16 @@ async function readPreview({ id, waitingForAnswer }: Session, sent: ReadonlySet<
   return null;
 }
 
-export function useSessionPreviews(sessions: Session[], sentRuns?: SentRuns): Record<string, Preview | null | undefined> {
+export function useSessionPreviews(sessions: Session[], sentRuns?: SentRuns, scope?: string): Record<string, Preview | null | undefined> {
   const reading = useRef(new Map<string, AbortController>());
   const [found, setFound] = useState<Record<string, { updatedAt: number; value: Preview | null }>>({});
   const previews: Record<string, Preview | null | undefined> = {};
   const pending = new Map<string, Session>();
   for (const session of sessions) {
     const { id, updatedAt } = session;
-    if (found[id]?.updatedAt === updatedAt) previews[id] = found[id].value;
-    else pending.set(`${id}:${updatedAt}`, session);
+    const key = JSON.stringify([scope, id]);
+    if (found[key]?.updatedAt === updatedAt) previews[id] = found[key].value;
+    else pending.set(`${key}:${updatedAt}`, session);
   }
   const sentOf = useEffectEvent((id: string) => sentRuns?.(id) ?? none);
 
@@ -274,7 +304,7 @@ export function useSessionPreviews(sessions: Session[], sentRuns?: SentRuns): Re
       void readPreview(session, sentOf(session.id), controller.signal).catch(() => null).then(value => {
         if (controller.signal.aborted) return;
         requests.delete(version);
-        setFound(old => ({ ...old, [session.id]: { updatedAt: session.updatedAt, value } }));
+        setFound(old => ({ ...old, [JSON.stringify([scope, session.id])]: { updatedAt: session.updatedAt, value } }));
       });
     }
   }, [key]);

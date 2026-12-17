@@ -205,7 +205,8 @@ const inList = (column: string, values: string[]) =>
 async function findRuns(q: RecordedRunsQuery, signal?: AbortSignal): Promise<RecordedRuns> {
   const time = partialTime(q);
   const andTime = time ? " AND " + time : "";
-  const common = time ? [time] : [];
+  // Issues are dated by the event. Its run can finish after the window closes.
+  const common = time && q.issue === undefined ? [time] : [];
   if (q.ids) common.push(inList("run_id", q.ids));
   if (q.issue !== undefined) {
     // Runs that waited for a free slot are an issue from admission events; every other issue is in errors.
@@ -618,9 +619,8 @@ function sessionEvent({ seq, runId, type, data, createdAt }: Wire.AgentEvent): S
   return { seq, runId, type, data, at: createdAt };
 }
 
-async function listSessionEvents({ id, runId }: { id: string; runId: string }, signal?: AbortSignal) {
+async function listSessionEvents({ id, runId, after = 0 }: { id: string; runId: string; after?: number }, signal?: AbortSignal) {
   const result: SessionEvent[] = [];
-  let after = 0;
   // The worker merges live deltas with stored events and caps the combined page at 500.
   for (;;) {
     const path = withQuery(agentPath(id, "events"), { after, runId });
@@ -729,6 +729,7 @@ async function listModels(query: ModelsQuery = {}, signal?: AbortSignal): Promis
 }
 
 export const v2Api: ConsoleApi = {
+  requiresRunSession: true,
   ...issueReads({ sql, literal, timeFilter }),
   listRuns, summarizeRuns, getRun, listHistory, findRuns, listRunErrors,
   async getIssue() { throw new ApiError(0, "Issue state needs the v3 API"); },

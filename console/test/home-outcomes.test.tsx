@@ -99,6 +99,7 @@ function start(path: string, { noGoals, failTotalsOnce, issues, truncated }: {
       const stuck = q.goalHit === "false";
       const run = {
         runId: stuck ? "miss" : "hit", userId: stuck ? "Jo" : "Sam", status: stuck ? "failed" : "completed",
+        agentId: "store", failedTools: stuck ? ["checkout"] : [],
         startedAt: now - 60_000, durationMs: 500, costUsd: 0.02,
       };
       return Response.json({ scope: { filters: {} }, runs: [run], count: 1 });
@@ -180,6 +181,19 @@ it("shows the goal's reach, failed tool attempts and related issue in the drawer
   expect(drawer.getByText(/^In 3 runs that didn't reach it/).textContent).toContain("In 3 runs that didn't reach it, checkout was called and failed");
   const part = await drawer.findByText(/^Tracked in Issues:/);
   expect(within(part).getByRole("button", { name: "Payment timed out" })).toBeTruthy();
+});
+
+it.each([["See all 3", "false"], ["See the 4 runs", "true"]])("keeps the goal session in %s", async (name, hit) => {
+  start("outcomes?goal=purchase");
+  const drawer = within(await screen.findByRole("dialog", { name: "Order paid" }));
+  await userEvent.click(await drawer.findByRole("button", { name }));
+  const filter = new URLSearchParams(new URLSearchParams(location.search).get("runs")!);
+  expect(Object.fromEntries(filter)).toMatchObject({ session: "store", goal: "purchase", goalHit: hit });
+  const table = within(await screen.findByRole("table"));
+  expect(await table.findByRole("button", { name: hit === "true" ? "Sam" : "Jo" })).toBeTruthy();
+  const requests = vi.mocked(fetch).mock.calls.map(([url]) => new URL(String(url), location.origin));
+  const list = requests.findLast(url => url.pathname === "/console/v2/runs");
+  expect(Object.fromEntries(list!.searchParams)).toMatchObject({ agent: "store", goal: "purchase", goalHit: hit });
 });
 
 it("keeps the failed tool section without an issue line when analytics is unavailable", async () => {

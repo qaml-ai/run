@@ -1,11 +1,10 @@
 import { EmptyCell, Table, TableBody, TableFrame, TableHeader, TableMeta, TableRow } from "@/components/ui/table";
+import { agentPath } from "@/lib/config-changes";
 import { navigate } from "@/lib/router";
 import { formatCount, formatPercent, formatSpend } from "@/lib/time-words";
 import type { AgentRow, AgentRows } from "./model";
 import { Cell, Change, DEFINITIONS, Defined, Head, LinkRow, RowLink, TotalRow } from "./obs-table";
 import { formatDurationShort } from "./words";
-
-const agentHref = (slug: string) => `agents/${encodeURIComponent(slug)}`;
 
 function Failed({ row }: { row: AgentRow }) {
   return (
@@ -48,8 +47,8 @@ export function AgentsTable({ data, column, comparable }: { data: AgentRows; col
         </TableHeader>
         <TableBody>
           {data.rows.map(row => row.agent ? (
-            <LinkRow key={row.agent} lines={2} onOpen={() => navigate(agentHref(row.agent))}>
-              <Cell className="max-w-64"><RowLink to={agentHref(row.agent)}>{row.agent}</RowLink></Cell>
+            <LinkRow key={row.agent} lines={2} onOpen={() => navigate(agentPath(row.agent))}>
+              <Cell className="max-w-64"><RowLink to={agentPath(row.agent)}>{row.agent}</RowLink></Cell>
               {cells(row)}
             </LinkRow>
           ) : (

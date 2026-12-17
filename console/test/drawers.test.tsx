@@ -161,7 +161,8 @@ function analytics(query: SqlQuery, id: string) {
         { status: "failed", definition_slug: "support", runs: 141 },
         { status: "completed", definition_slug: "support", runs: 2 },
       ]);
-      return sqlPage(query, "runs", issueRows.slice(0, limit));
+      const offset = Number(sql.match(/OFFSET (\d+)/)?.[1] ?? 0);
+      return sqlPage(query, "runs", issueRows.slice(offset, offset + limit));
     }
     if (sql.includes("tool_name = 'create_refund'")) {
       return sqlPage(query, "runs", counts
@@ -501,7 +502,8 @@ it("names the issue above the title, gives reasons only for recovered runs and s
   expect(table.queryByText("Timed out")).toBeNull();
   await userEvent.click(screen.getByRole("button", { name: "Show 25 more" }));
   await screen.findByText("Showing 50 of 143");
-  expect(within(screen.getByRole("table")).getAllByRole("button")).toHaveLength(50);
+  expect(within(screen.getByRole("table")).getAllByRole("button").map(button => button.dataset.run))
+    .toEqual(issueRows.slice(0, 50).map(row => row.run_id));
 });
 
 it("shows the same reason for a failed run in the index, the called-tool list and its drawer", async () => {
