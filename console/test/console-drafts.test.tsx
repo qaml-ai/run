@@ -50,7 +50,7 @@ describe("Settings save", () => {
         return json(stored);
       }
       if (path === "/console/v2/me") return json({ defaultModel: "azure/gpt-6.1-terra" });
-      if (path === "/console/v2/models") return json([]);
+      if (path === "/console/v3/models?limit=100") return json({ models: [], nextCursor: null });
       return json({});
     }));
     render(<AgentPage id="agt_1" />);
@@ -91,7 +91,7 @@ function stubSheetApi(name: string, lookup: () => Promise<Response>) {
   const writes: { method: string; path: string; body?: unknown }[] = [];
   vi.stubGlobal("fetch", vi.fn(async (path: string, init: RequestInit = {}) => {
     const method = init.method ?? "GET";
-    if (path === "/console/v2/models") return json([]);
+    if (path === "/console/v3/models?limit=100") return json({ models: [], nextCursor: null });
     if (path === "/console/v2/me") return json({ defaultModel: "azure/gpt-6.1-terra" });
     if (path === "/console/v2/definitions") return json({ definitions: [definition] });
     if (path === "/console/v2/repos") return json({ repos: [] });

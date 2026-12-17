@@ -1,3 +1,4 @@
+import { useModelCatalog } from "@/lib/client/models";
 import { RunLimitFields } from "@/components/run-limits";
 import { parseLimits, type LimitDraft } from "@/lib/run-limits";
 import { WebProviderPicker } from "@/components/web-providers";
@@ -839,9 +840,6 @@ export function ModelsPage() {
   const [savedDefault, setSavedDefault] = useState<string>();
   const [keySet, setKeySet] = useState("");
   const providersPath = keySet ? `/v2/key-scopes/${encodeURIComponent(keySet)}/providers` : "/v2/providers";
-  const modelsPath = keySet
-    ? `/v2/models?include=unavailable&keyScope=${encodeURIComponent(keySet)}`
-    : "/v2/models?include=unavailable";
   const settings = useApi<import("@/lib/api").AccountSettings>("/v2/settings");
   const [limitDraft, setLimitDraft] = useState<LimitDraft>({});
   const [savingLimits, setSavingLimits] = useState(false);
@@ -849,7 +847,7 @@ export function ModelsPage() {
   const limits = parseLimits(settings.data?.runLimits, limitDraft);
   const [savingWeb, setSavingWeb] = useState(false);
   const providersRes = useApi<{ providers: ProviderEntry[] }>(providersPath);
-  const modelsRes = useApi<Model[]>(modelsPath);
+  const modelsRes = useModelCatalog({ include: "unavailable", keyScope: keySet || undefined });
   const [dialog, setDialog] = useState<KeyDialogTarget>();
   const [removing, setRemoving] = useState<ProviderEntry>();
   const [confirming, setConfirming] = useState(false);

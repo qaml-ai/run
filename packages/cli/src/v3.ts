@@ -28,6 +28,8 @@ export const commands = {
   test_webhook: "webhooks test",
   delete_webhook: "webhooks delete",
   create_agent: "agents create",
+  list_models: "models list",
+  get_model: "models get",
   list_agents: "agents list",
   get_agent: "agents get",
   replace_agent: "agents replace",
@@ -91,6 +93,7 @@ const examples: Partial<Record<V3Operation, string>> = {
   create_agent: '--slug help --instructions "Be brief" --builtins web_search',
   update_agent: '--name "Support"', replace_agent: '--config defaults.json',
   create_session: "--agent help --key ticket-41 --idempotency-key ticket-41",
+  list_models: "--include unavailable --provider azure --all",
   list_sessions: "--agent help --state waiting --limit 20 --all",
   update_session_model: "--model azure/gpt-6-luna --expected-model camelrun/default",
   update_session_spend_limit: "--spend-limit-usd 5 --expected-spend-limit-usd 2",
@@ -114,7 +117,7 @@ function help(op?: V3Operation, resource?: string) {
     const [method, path] = v3Routes[op];
     lines.push(`camelrun v3 ${usage(op)} [options]`, `${method} ${path}`, "", ...optionHelp(op));
     const sample: Record<string, string> = { agent: "help", session: "ticket-41", runId: "run_123", personId: "one@example.org" };
-    const args = parameters(op).map(key => sample[key] ?? key + "_123");
+    const args = parameters(op).map(key => op === "get_model" ? "azure/gpt-6-luna" : sample[key] ?? key + "_123");
     const example = [commands[op], ...args, examples[op] ?? (method === "DELETE" ? "--yes" : "")].join(" ").trim();
     lines.push("", `Example\n  camelrun v3 ${example}`);
   } else {
@@ -137,6 +140,7 @@ function help(op?: V3Operation, resource?: string) {
 }
 
 const columns: Record<string, string[]> = {
+  models: ["id", "provider", "aliases", "reasoning", "contextWindow", "available", "unavailableReason"],
   people: ["id", "aliases", "runsCount", "failedRunsCount", "goalHitsCount"],
   goals: ["slug", "name", "session", "enabled"],
   agents: ["slug", "name", "id", "handoffTools"],

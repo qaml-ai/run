@@ -41,7 +41,14 @@ test("console cookies proxy v3 REST reads, SQL and issue updates", async () => {
     ["DELETE", "sessions/a"], ["PATCH", "issues"], ["PATCH", "issues/one/history"], ["POST", "issues/one"], ["PATCH", "webhooks/one"], ["POST", "webhooks/one/test"],
   ] as const) assert.equal((await send(method, path)).status, 405);
   assert.equal((await send("GET", "sessions/a%2Fb")).status, 400);
+  assert.equal((await send("GET", "models", {})).status, 401);
+  assert.equal((await send("POST", "models")).status, 405);
+  assert.equal((await send("GET", "models/a%2F..%2Fb")).status, 400);
   assert.deepEqual(forwarded, []);
+  for (const path of ["models?q=hello&keyScope=research", "models/azure%2Fgpt-6-luna"]) {
+    assert.equal((await send("GET", path)).status, 200);
+    assert.equal(forwarded.pop(), "GET " + ORIGIN + "/v3/" + path);
+  }
   for (const [method, template] of Object.values(v3Routes)) {
     if (method !== "GET") continue;
     const path = template.slice("/v3/".length).replace(/:\w+/g, "id");

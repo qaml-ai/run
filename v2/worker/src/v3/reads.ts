@@ -5,6 +5,8 @@ type Row = Record<string, unknown>;
 
 // Only echo selectors used by the handler. Never reflect arbitrary query strings (including tokens).
 const selectors: Partial<Record<V3Operation, string[]>> = {
+  list_models: ["provider", "available", "include", "q", "reasoning", "detail", "keyScope", "limit"],
+  get_model: ["keyScope"],
   list_goals: ["session", "enabled"],
   get_usage: ["days", "by", "session", "limit"],
   get_billing: ["detail", "limit"],

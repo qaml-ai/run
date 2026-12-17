@@ -11,7 +11,7 @@ const previewKey = `camelrun.preview:${me.accountId}`;
 function openSheet(definitions: { slug: string }[]) {
   vi.stubGlobal("fetch", vi.fn(async (path: string) => {
     if (path === "/console/v2/definitions") return Response.json({ definitions });
-    if (path === "/console/v2/models") return Response.json([]);
+    if (path === "/console/v3/models?limit=100") return Response.json({ models: [], nextCursor: null });
     if (path === "/console/v2/me") return Response.json({ defaultModel: "example" });
     if (path === "/console/v2/repos") return Response.json({ repos: [] });
     throw new Error(`Unexpected read of ${path}`);

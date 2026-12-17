@@ -69,5 +69,6 @@ export interface ConsoleApi {
   getLimits(query?: undefined, signal?: AbortSignal): Promise<Limits>;
   getBudget(query?: undefined, signal?: AbortSignal): Promise<Budget>;
   /** Models the account can call now, matching `q` in the id or an alias when given. */
+  modelCatalog(query: { include?: "unavailable"; keyScope?: string }, signal?: AbortSignal): Promise<import("../api").Model[]>;
   listModels(query?: ModelsQuery, signal?: AbortSignal): Promise<Model[]>;
 }

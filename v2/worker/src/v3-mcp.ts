@@ -9,6 +9,8 @@ import { v3Routes, webhookRoutes, type V3Operation } from "./v3-routes.ts";
 import { STATUS, UNASSIGNED, UNTITLED_AGENT, V3_SEGMENT } from "./v3/model.ts";
 
 const descriptions: Partial<Record<V3Operation, string>> = {
+  list_models: "List usable models. Set include=unavailable for all models or detail=false for compact rows.",
+  get_model: "Read a catalog model by full ID, including availability.",
   create_agent: "Create reusable defaults under an immutable slug. This does not start a run.",
   update_agent: "Rename an agent or change selected defaults for future sessions.",
   replace_agent: "Replace the defaults for future sessions. Omitted settings are cleared.",
@@ -66,6 +68,8 @@ function fields(): Partial<Record<V3Operation, z.ZodRawShape>> {
     list_admission_events: { ...admission, cursor: text, errorCode: text },
     summarize_admission: { ...admission, days: num, groupBy: z.enum(["kind", "session", "day"]).optional() },
     get_billing: { ...page, detail: flag },
+    list_models: { ...page, provider: text, available: flag, include: text, q: text, reasoning: flag, detail: flag, keyScope: text },
+    get_model: { keyScope: text },
     get_usage: { days: num, by: z.literal("session").optional(), session: text, limit: num },
     query_sql: { sql: z.string(), limit: num, schemaVersion },
     create_webhook: { url: z.string(), events, schemaVersion, confirm: z.literal(true) },
@@ -138,7 +142,8 @@ export function createV3McpServer(
       }
     }
     for (const [, param] of template.matchAll(/:(\w+)/g)) {
-      shape[param!] = param === "agent" ? segment.describe("Agent ID or slug")
+      shape[param!] = name === "get_model" ? z.string().refine(id => id.split("/").every(part => V3_SEGMENT.test(part)))
+        : param === "agent" ? segment.describe("Agent ID or slug")
         : param === "session" ? segment.describe("Session ID or key") : segment;
     }
     const read = method === "GET" || name === "query_sql";

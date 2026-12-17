@@ -565,10 +565,20 @@ async function getBudget(_query?: undefined, signal?: AbortSignal): Promise<Budg
   };
 }
 
-// v3 has no models route yet, so the same console session reads the v2 list. Replace this when it does.
+async function modelPages<T>(query: Record<string, string | boolean | undefined>, signal?: AbortSignal): Promise<T[]> {
+  const models: T[] = [];
+  let cursor: string | undefined;
+  do {
+    const path = withQuery(API.models, { ...query, limit: 100, cursor });
+    const page = await request<{ models: T[]; nextCursor: string | null }>(path, signal);
+    models.push(...page.models);
+    cursor = page.nextCursor ?? undefined;
+  } while (cursor);
+  return models;
+}
+
 async function listModels(query: ModelsQuery = {}, signal?: AbortSignal): Promise<Model[]> {
-  // Without `limit` the endpoint answers one array of every match.
-  const models = await request<Wire.Model[]>(withQuery(API.models, { q: query.q?.trim() || undefined }), signal);
+  const models = await modelPages<Wire.Model>({ q: query.q?.trim() || undefined, detail: false }, signal);
   return models.map(({ id, provider, aliases }) => ({ id, provider, ...(aliases?.length && { aliases }) }));
 }
 
@@ -580,5 +590,5 @@ export const v3Api: ConsoleApi = {
   listPeople, getPerson, listGoals, getGoal, listEvents, listAgents, getAgent, listSessions, getSession, useSessionIndex,
   getSessionHistory, listSessionRuns, listPendingInputs, answerInput, cancelRun, sendMessage,
   followSession, listSessionEvents, listSessionSchedules,
-  listExperiments, getExperiment, getExperimentResults, getMe, getLimits, getBudget, listModels,
+  listExperiments, getExperiment, getExperimentResults, getMe, getLimits, getBudget, listModels, modelCatalog: modelPages,
 };

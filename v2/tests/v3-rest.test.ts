@@ -647,6 +647,21 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
     assert.equal((await api("/v2/agents")).agents.length, 2);
   });
 
+  await t.test("the catalog isolates provider aliases by team and key scope", async () => {
+    const owner = await tenant();
+    const other = await tenant();
+    await owner.api("/v2/key-scopes/research/providers/openai", "PUT", {
+      apiKey: "fixture-provider-secret", modelAliases: { "research-only": "private-deployment" },
+    });
+    const path = "/v3/models?provider=openai&q=research-only&include=unavailable";
+    const scoped = path + "&keyScope=research";
+    const result = await owner.api(scoped);
+    assert.deepEqual(result.models.map((m: { id: string }) => m.id), ["openai/research-only"]);
+    assert.doesNotMatch(JSON.stringify(result), /fixture-provider-secret|private-deployment/);
+    assert.deepEqual((await owner.api(path)).models, []);
+    assert.deepEqual((await other.api(scoped)).models, []);
+  });
+
   await t.test("session tokens and legacy scopes retain their boundaries across versions", async () => {
     const { api, rejects } = await tenant();
     const agent = await api("/v3/agents", "POST", { slug: "shared", model: "mock/default", builtins: [] });
@@ -656,6 +671,8 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
     const scoped = client(a.sessionToken);
     assert.equal((await scoped.api("/v2/agents/a")).id, a.id);
     assert.equal((await scoped.api("/v3/sessions/a")).id, a.id);
+    await scoped.rejects(403, "forbidden", "/v3/models");
+    await scoped.rejects(403, "forbidden", "/v3/models/openai%2Fgpt-5");
     await scoped.rejects(403, "forbidden", "/v3/sessions/b");
     await scoped.rejects(403, "forbidden", "/v3/sessions/nonexistent");
     await scoped.rejects(403, "forbidden", "/v3/sessions/nonexistent/messages", "POST", { prompt: "denied" });

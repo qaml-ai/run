@@ -21,7 +21,7 @@ async function openNewAgent(name: string, lookup: Response) {
   vi.stubGlobal("fetch", vi.fn(async (path: string, init: RequestInit) => {
     if (path === "/console/v2/agents") return json({ agents: [listed] });
     if (path.includes("/history?")) return json({ messages: [] });
-    if (path === "/console/v2/models") return json([]);
+    if (path === "/console/v3/models?limit=100") return json({ models: [], nextCursor: null });
     if (path === "/console/v2/me") return json({ defaultModel: "azure/gpt-6.1-terra" });
     if (path === "/console/v2/definitions") return json({ definitions: [] });
     if (path === "/console/v2/repos") return json({ repos: [] });

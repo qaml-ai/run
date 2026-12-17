@@ -911,19 +911,21 @@ it("reads step errors in time order with optional bounds and surfaces analytics 
   expect(isAnalyticsUnavailable(await findRuns({ limit: 1 }).catch(e => e))).toBe(true);
 });
 
-it("lists models from the v2 route until v3 has one, keeping only the product fields", async () => {
-  reply([
+it("lists models across v3 pages, keeping only the product fields", async () => {
+  reply({ models: [
     { id: "anthropic/claude-sonnet-4-5", provider: "anthropic", aliases: ["sonnet"], available: true },
+  ] satisfies Wire.Model[], nextCursor: "1" });
+  reply({ models: [
     { id: "openai/gpt-5-mini", provider: "openai", aliases: [], available: true },
-  ] satisfies Wire.Model[]);
+  ] satisfies Wire.Model[], nextCursor: null });
   expect(await listModels({ q: " son " })).toEqual([
     { id: "anthropic/claude-sonnet-4-5", provider: "anthropic", aliases: ["sonnet"] },
     { id: "openai/gpt-5-mini", provider: "openai" },
   ]);
   const [url] = fetcher.mock.calls.at(-1)!;
   const target = new URL(url, location.origin);
-  expect(target.pathname).toBe("/console/v2/models");
-  expect(Object.fromEntries(target.searchParams)).toEqual({ q: "son" });
+  expect(target.pathname).toBe("/console/v3/models");
+  expect(Object.fromEntries(target.searchParams)).toEqual({ q: "son", limit: "100", detail: "false", cursor: "1" });
 });
 
 it("keeps the v3 session list page size equal to the shell index's head size", () => {

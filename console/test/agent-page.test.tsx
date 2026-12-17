@@ -122,11 +122,11 @@ function renderAgentPage(suffix = "", status: AgentDetail["status"] = "idle", ov
     if (path === `${agentApi}/runs`) return json({ cursor: 1, activeRunId: null, runs: [oldRun, completedRun, failedRun] });
     if (path === `${agentApi}/history?before=latest&limit=200`) return json({ messages });
     if (path === `${agentApi}/schedules`) return json({ schedules });
-    if (path === "/console/v2/models") return json([]);
+    if (path === "/console/v3/models?limit=100") return json({ models: [], nextCursor: null });
     if (path === "/console/v2/me") return json({ defaultModel: "azure/gpt-6.1-terra" });
     // The research model key set holds no Azure key: it can't run the account default.
-    if (path === "/console/v2/models?include=unavailable&keyScope=research") {
-      return json([{ id: "azure/gpt-6.1-terra", provider: "azure", modelId: "gpt-6.1-terra", input: ["text"], cost: { input: 1, output: 2 }, available: false, unavailableReason: "scope_excludes_platform" }]);
+    if (path === "/console/v3/models?include=unavailable&keyScope=research&limit=100") {
+      return json({ models: [{ id: "azure/gpt-6.1-terra", provider: "azure", modelId: "gpt-6.1-terra", input: ["text"], cost: { input: 1, output: 2 }, available: false, unavailableReason: "scope_excludes_platform" }], nextCursor: null });
     }
     return json({});
   }));

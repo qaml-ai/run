@@ -1,7 +1,8 @@
+import { useModelCatalog } from "@/lib/client/models";
 import { useMemo, useState } from "react";
 import { Combobox } from "@base-ui/react/combobox";
 import { Check, ChevronsUpDown, Search, X } from "lucide-react";
-import { useApi, type Model } from "@/lib/api";
+import type { Model } from "@/lib/api";
 import { formatPricePerMillion } from "@/lib/format";
 import { Link } from "@/lib/router";
 import { providerName } from "@/lib/providers";
@@ -47,7 +48,7 @@ const DEFAULT_ITEM: Model = { id: DEFAULT, provider: "", modelId: "", input: [],
  * With `defaultOption`, the default is a row of its own at the top ("Account default", and the model it runs on
  * today), and the field names it when chosen. Its `value` is what the field holds for it.
  *
- * It loads `/v2/models` itself; pass `models` when the page already has them.
+ * It loads the model catalog itself; pass `models` when the page already has them.
  */
 export function ModelCombobox({ value, onChange, models: given, defaultOption, id, placeholder = "Default model", clearable = true, disabled, className, ...aria }: {
   value: string;
@@ -64,7 +65,7 @@ export function ModelCombobox({ value, onChange, models: given, defaultOption, i
   "aria-labelledby"?: string;
   "aria-invalid"?: boolean;
 }) {
-  const loaded = useApi<Model[]>(given ? undefined : "/v2/models");
+  const loaded = useModelCatalog({}, !given);
   // Keep the name selected by the user, including aliases that can change targets.
   const catalog = given ?? loaded.data;
   const models = useMemo(() => catalog?.flatMap(model => [

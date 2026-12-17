@@ -43,7 +43,7 @@ function renderDefinitions({
       if (path === definitionsPath) return json({ definitions: [listed] });
       if (path === "/console/v2/agents") return json({ agents });
       if (path === "/console/v2/channels") return json({ channels });
-      if (path === "/console/v2/models") return json([]);
+      if (path === "/console/v3/models?limit=100") return json({ models: [], nextCursor: null });
       if (path === definitionsPath + "/support") return json(fresh);
       if (path === definitionsPath + "/support-copy") return json({ error: "Definition not found" }, 404);
     }

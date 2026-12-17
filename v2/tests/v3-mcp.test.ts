@@ -69,6 +69,36 @@ test("hosted MCP separates the v3 agent and session catalog from v2", async (t) 
     }
   }
 
+  assert.equal((await stack.ingress("/v3/models")).status, 401);
+  const filters = "provider=openai&keyScope=research&limit=1";
+  const readModels = async (query: string) => (await stack.api(token, "/v3/models?" + query)).json<any>();
+  assert.deepEqual((await readModels(filters)).models, []);
+  const modelPage = await readModels(filters + "&include=unavailable");
+  const v2 = await (await stack.api(token, "/v2/models?" + filters + "&available=false")).json<any>();
+  assert.deepEqual(modelPage.models, v2.models);
+  assert.equal(modelPage.nextCursor, "1");
+  assert.equal(modelPage.defaultModel, v2.defaultModel);
+  assert.equal(modelPage.total, v2.total);
+  const [model] = modelPage.models;
+  assert.equal(model.unavailableReason, "scope_excludes_platform");
+  const detail = "/v3/models/" + encodeURIComponent(model.id);
+  assert.equal((await stack.ingress(detail)).status, 401);
+  assert.equal((await stack.api(token, "/v3/models/missing")).status, 404);
+  const single = await (await stack.api(token, detail + "?keyScope=research")).json<any>();
+  assert.equal(single.id, model.id);
+  assert.equal(single.unavailableReason, model.unavailableReason);
+  assert.deepEqual((await call("get_model", { id: model.id, keyScope: "research" })).json, single);
+  const next = await call("list_models", {
+    provider: "openai", available: false, keyScope: "research", limit: 1, cursor: modelPage.nextCursor, detail: false,
+  });
+  assert.notEqual(next.json.models[0].id, model.id);
+  assert.equal(next.json.models[0].maxTokens, undefined);
+  const match = await readModels(filters + "&available=false&q=" + encodeURIComponent(model.id) + "&reasoning=" + model.reasoning);
+  assert.deepEqual(match.models, [model]);
+  for (const invalid of ["limit=0", "reasoning=no", "detail=no", "cursor=bad"]) {
+    assert.equal((await stack.api(token, "/v3/models?" + invalid)).status, 400, invalid);
+  }
+
   const resource = `${ORIGIN}/v3/mcp`;
   const denied = await stack.ingress("/v3/mcp", { method: "POST" });
   assert.equal(denied.status, 401);
@@ -93,6 +123,7 @@ test("hosted MCP separates the v3 agent and session catalog from v2", async (t) 
     return exchanged.body.access_token as string;
   }
   const oauth = await grant(resource);
+  assert.deepEqual((await call("get_model", { id: model.id, keyScope: "research" }, oauth)).json, single);
   // Default consent covers plain configurations, including literal percent signs in slugs and keys.
   const slug = "50%off";
   const plain = await call("create_agent", { slug }, oauth);
@@ -108,6 +139,8 @@ test("hosted MCP separates the v3 agent and session catalog from v2", async (t) 
   const scoped = await browser.call("/console/v2/tokens", { name: "session-only", scopes: ["mcp", "agent:*"] });
   assert.equal(scoped.status, 201);
   const key = (await scoped.json<{ token: string }>()).token;
+  assert.equal((await stack.api(key, "/v3/models")).status, 403);
+  assert.equal((await call("get_model", { id: model.id }, key)).json.error.code, "forbidden");
   assert.equal((await call("create_agent", { slug: "forbidden" }, key)).json.error.code, "forbidden");
   const agent = await call("create_agent", { slug: "helper", name: "Support", instructions: "Answer briefly.", handoffTools: ["transfer"] });
   assert.equal(agent.isError, false, agent.json.error?.code);

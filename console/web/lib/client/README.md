@@ -35,7 +35,7 @@ Use epoch milliseconds with an exclusive end. The adapter adjusts inclusive endp
 default to last seen. Pass a page's `nextCursor` as `cursor`. `getRun` accepts a run ID alone in v3.
 Daily series (`groupBy: "day"`) come from one SQL query that counts runs ending in each local day.
 They are never checked against the index's start-time totals, and truncation comes from the SQL
-coverage alone. `listModels` still reads `/v2/models` because v3 has no models route. A result marked `indexedOnly` has no transcript or step detail.
+coverage alone. `listModels` walks the compact pages of `/v3/models`. Settings and pickers use `modelCatalog` for the full rows. A result marked `indexedOnly` has no transcript or step detail.
 
 `getSessionHistory`, `listSessionRuns`, `listPendingInputs`, `listSessionEvents` and
 `listSessionSchedules` read from `/v3/sessions/{id}`. History pages go back with `nextBefore`.

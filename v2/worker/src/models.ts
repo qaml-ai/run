@@ -10,7 +10,7 @@ import { modelUnavailableReason, type ModelUnavailableReason } from "./model-ava
 import { ensureOpenRouterPrices } from "./pi/openrouter-prices.ts";
 import { parsePaginationCursor } from "./tenant/shared.ts";
 import { getTenantStub } from "./tenant-rpc.ts";
-import type { Env } from "./types.ts";
+import { ApiError, type Env } from "./types.ts";
 
 export { v2ModelCatalog, type ModelCostSpec, type ModelCostTier, type ModelUnavailableReason, type V2ModelCatalogEntry };
 
@@ -30,6 +30,34 @@ export interface V2ModelView extends Omit<V2ModelCatalogEntry, "contextWindow" |
   replacement?: string;
   /** With `unavailableReason: "model_retired"`: the day the provider retired it (YYYY-MM-DD). */
   retiredOn?: string;
+}
+
+export function modelListOptions(query: Record<string, string | undefined>) {
+  const { limit, cursor, detail, reasoning } = query;
+  const include = (query.include ?? "").split(",").map((v) => v.trim().toLowerCase());
+  if (reasoning !== undefined && reasoning !== "true" && reasoning !== "false") {
+    throw new ApiError(400, "invalid_request", "reasoning must be true or false");
+  }
+  const filters = {
+    provider: query.provider,
+    availableOnly: !include.includes("unavailable") && query.available !== "false",
+    keyScope: query.keyScope,
+    query: query.q,
+    reasoning: reasoning === undefined ? null : reasoning === "true",
+  };
+  if (detail !== undefined && detail !== "true" && detail !== "false") {
+    throw new ApiError(400, "invalid_request", "detail must be true or false");
+  }
+  if (limit !== undefined && (!/^\d+$/.test(limit) || !Number.isSafeInteger(Number(limit)) || Number(limit) < 1)) {
+    throw new ApiError(400, "invalid_request", "limit must be a positive integer");
+  }
+  // limit is capped at 100 (MODELS_PAGE_MAX).
+  return {
+    ...filters,
+    limit: limit === undefined ? undefined : Number(limit),
+    cursor,
+    detail: detail !== "false",
+  };
 }
 
 export interface V2ModelFilters {

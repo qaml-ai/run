@@ -30,6 +30,8 @@ const artifacts: Fields = { kind: "text", branch: "text", base: "text", mountPat
 const context: Fields = { summary: "text", keepLast: "integer" };
 export const fields: Partial<Record<string, Fields>> = {
   get_slot_history: { since: "text", until: "text", bucketMs: "integer", groupBy: "text", agent: "text", cursor: "text" },
+  list_models: { ...page, provider: "text", available: "boolean", include: "text", q: "text", reasoning: "boolean", detail: "boolean", keyScope: "text" },
+  get_model: { keyScope: "text" },
   get_billing: { ...page, detail: "boolean" },
   get_usage: { days: "integer", by: "text", session: "text", limit: "integer" },
   list_people: {

@@ -1,3 +1,4 @@
+import { useModelCatalog } from "@/lib/client/models";
 import { RunLimitFields } from "@/components/run-limits";
 import { WebProviderPicker } from "@/components/web-providers";
 import { useEffect, useState, type Dispatch, type ReactNode, type SetStateAction } from "react";
@@ -13,7 +14,7 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/component
 import { Input } from "@/components/ui/input";
 import { EmptyCell, RefLink } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
-import { ApiError, useApi, type AccountSettings, type AgentDetail, type Model } from "@/lib/api";
+import { ApiError, useApi, type AccountSettings, type AgentDetail } from "@/lib/api";
 import { FOLLOW_DEFAULT, useAccountDefault } from "@/lib/default-model";
 import { formatDate } from "@/lib/format";
 import { providerName } from "@/lib/providers";
@@ -49,7 +50,7 @@ export function AgentSettings({ agent, draft, onDraftChange, onSaved, onClear, o
   // An agent in a model key set calls providers with that set's keys only: its picker shows what the set can run, and
   // the account default isn't offered when the set has no key for it.
   const scope = agent.keyScope ?? null;
-  const scopedModels = useApi<Model[]>(scope ? `/v2/models?include=unavailable&keyScope=${encodeURIComponent(scope)}` : undefined).data;
+  const scopedModels = useModelCatalog({ include: "unavailable", keyScope: scope || undefined }, !!scope).data;
   const defaultInScope = scope && accountDefault ? scopedModels?.find(entry => entry.id === accountDefault) : undefined;
   const defaultBlocked = !!defaultInScope && !defaultInScope.available;
   const blockedProvider = accountDefault ? providerName(accountDefault.split("/")[0] ?? "") : "";

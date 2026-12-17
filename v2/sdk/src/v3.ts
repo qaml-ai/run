@@ -156,7 +156,8 @@ export class CamelRunV3 {
     const [method, template] = v3Routes[operation];
     const path = template.replace(/:(\w+)/g, (_, key: string) => {
       const value = options.params?.[key];
-      if (!value || value === "." || value === ".." || /[/\\\x00-\x1f]/.test(value)) {
+      const parts = operation === "get_model" ? value?.split("/") : [value];
+      if (!value || parts?.some(part => !part || part === "." || part === ".." || /[/\\\x00-\x1f]/.test(part))) {
         throw new CamelRunError(`Invalid path parameter: ${key}`, { code: "invalid_request" });
       }
       return encodeURIComponent(value);

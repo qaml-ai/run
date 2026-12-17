@@ -1,6 +1,6 @@
 # Hosted v3 MCP and the CLI
 
-All 66 hosted tools have a distinct CLI command. Of the 65 tools at `c619818e3`,
+All hosted tools have a distinct CLI command. Of the 65 tools at `c619818e3`,
 20 used raw queries for filters or pagination,
 21 used JSON bodies for inputs, and 24 needed only path arguments or confirmation.
 The CLI now offers command-specific help, named flags, readable terminal output
@@ -40,6 +40,8 @@ accepts `--json`. Raw `--query`, `--config` and `--data` still work.
 | `delete_webhook` | `camelrun v3 webhooks delete <id> --yes` | Direct | Confirmed deletion |
 | `get_slot_history` | `camelrun v3 slots history` | New | `--since`, `--until`, `--bucket-ms`, `--group-by`, `--agent`, `--cursor` |
 | `create_agent` | `camelrun v3 agents create` | Body | `--slug`, `--name`, `--instructions`, `--model`, `--handoff-tools` |
+| `list_models` | `camelrun v3 models list` | New | `--include unavailable --key-scope work --all` |
+| `get_model` | `camelrun v3 models get <id>` | New | Full ID and optional `--key-scope` |
 | `list_agents` | `camelrun v3 agents list` | Direct | Agent table with configured handoff tools |
 | `get_agent` | `camelrun v3 agents get <agent>` | Direct | Defaults and revision |
 | `replace_agent` | `camelrun v3 agents replace <agent>` | Body | Full defaults including `--handoff-tools` |

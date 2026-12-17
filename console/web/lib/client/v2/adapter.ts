@@ -747,4 +747,5 @@ export const v2Api: ConsoleApi = {
   getSessionHistory, listSessionRuns, listPendingInputs, answerInput, cancelRun, sendMessage,
   followSession, listSessionEvents, listSessionSchedules,
   listExperiments, getExperiment, getExperimentResults, getMe, getLimits, getBudget, listModels,
+  modelCatalog: (query, signal) => request(withQuery(API.models, query), signal),
 };

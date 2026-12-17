@@ -124,7 +124,7 @@ function renderRuns(suffix: string, overrides: Partial<AgentDetail> = {}) {
     if (path === agentApi) return json({ ...agent, ...overrides });
     if (path === `${agentApi}/runs`) return json({ cursor: 1, activeRunId: null, runs });
     if (path === `${agentApi}/history?before=latest&limit=200`) return json({ messages: historyMessages });
-    if (path === "/console/v2/models") return json([{ id: "openai/gpt-5", provider: "openai", modelId: "gpt-5", input: ["text"], available: true, cost: null }]);
+    if (path === "/console/v3/models?limit=100") return json({ models: [{ id: "openai/gpt-5", provider: "openai", modelId: "gpt-5", input: ["text"], available: true, cost: null }], nextCursor: null });
     if (path === `${agentApi}/runs/run_table?include=replayPoints` || path === `${agentApi}/runs/run_multi?include=replayPoints`) return json({ replayPoints: [
       { turn: 1, atSeq: 7, after: "user" }, { turn: 2, atSeq: 10, after: "lookup" },
     ] });

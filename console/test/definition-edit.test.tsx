@@ -31,7 +31,7 @@ async function editDefinition(detail = json(fresh)) {
     if (path === "/console/v2/definitions") return json({ definitions: [listed] });
     if (path === "/console/v2/agents") return json({ agents: [] });
     if (path === "/console/v2/channels") return json({ channels: [] });
-    if (path === "/console/v2/models") return json([]);
+    if (path === "/console/v3/models?limit=100") return json({ models: [], nextCursor: null });
     if (path === "/console/v2/definitions/support") {
       requests.push(init);
       if (init.method === "GET") return detail;

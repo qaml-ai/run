@@ -33,6 +33,8 @@ camelrun v3 --help
 camelrun v3 sessions --help
 camelrun v3 sessions run --help
 
+camelrun v3 models list --include unavailable --all
+camelrun v3 models get azure/gpt-6-luna
 camelrun v3 agents create --slug help --instructions "Be brief"
 camelrun v3 sessions create --agent help --key ticket-41
 camelrun v3 sessions message ticket-41 "Hello" --wait
