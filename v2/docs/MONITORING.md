@@ -403,6 +403,10 @@ it never falls back to the default.
 runs one `echo` with bash, and records `canary_check` with `blob3 = 'canary:first_command'`: `double12` is create
 to first command (the agent's PUT to the start of its first tool call), `double13` `firstToolMs`, `double14`
 `vmBootMs`, `double15` `firstTokenMs`, and `blob15`/`blob16` the boot source and size. The agent is deleted afterwards.
+The first tool must be successful bash or a successful codemode call whose first nested call is bash.
+Codemode runs separately from the workspace VM, so the check verifies the nested bash result and nonce
+in history. Both paths require the exact nonce in the final answer and a VM boot source. Timing starts
+at agent creation and ends at the first top-level tool start, before the history read.
 If the check fails after the run returns, the alert includes `diagnostics.finalText` and up to four
 `diagnostics.toolCalls` with `name`, `ok` and `output` when available from history. Final text and each output
 are redacted and clipped to 300 characters before delivery.

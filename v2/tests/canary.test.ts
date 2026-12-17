@@ -269,6 +269,53 @@ test("the fresh-agent check times create to first command, records the speed col
   assert.deepEqual(point.doubles.slice(12), [4_000, 2_500, 900]);
 });
 
+test("first_command accepts codemode only with matching successful workspace bash and VM timing", async () => {
+  for (const [scenario, code] of [
+    ["nested bash", undefined],
+    ["isolate only", "tool_failed"],
+    ["other parent", "tool_failed"],
+    ["failed codemode", "tool_failed"],
+    ["failed nested bash", "tool_failed"],
+    ["wrong nested output", "tool_failed"],
+    ["missing boot", "speed_missing"],
+    ["wrong answer", "bad_answer"],
+    ["failed bash", "tool_failed"],
+    ["timeout", "timeout"],
+  ] as const) {
+    const { env, sent } = harness({ CANARY_FIRST_COMMAND_MINUTES: "15" });
+    const w = worker();
+    let nonce = "";
+    const call = async (request: Request) => {
+      const path = new URL(request.url).pathname;
+      if (!path.startsWith("/v2/agents/canary-first-command-")) return w.call(request);
+      if (path.endsWith("/history")) return Response.json({ messages: [{ role: "tool", content: {
+        toolCallId: scenario === "other parent" ? "other" : "a", toolName: "codemode", text: nonce,
+        nestedCalls: scenario === "isolate only" ? [] : [{
+          name: "bash", status: "done", isError: scenario === "failed nested bash",
+          text: scenario === "wrong nested output" ? "wrong" : nonce + "\n",
+        }],
+      } }] });
+      const response = await w.call(request);
+      if (!path.endsWith("/runs")) return response;
+      const run = await response.json() as { text: string; usage: { vmBootSource?: string } };
+      nonce = run.text;
+      if (scenario === "missing boot") delete run.usage.vmBootSource;
+      return Response.json({
+        ...run, status: scenario === "timeout" ? "timeout" : "completed",
+        text: scenario === "wrong answer" ? nonce + "x" : nonce,
+        toolCalls: [{ id: "a", name: scenario === "failed bash" || scenario === "wrong answer" ? "bash" : "codemode",
+          ok: scenario !== "failed codemode" && scenario !== "failed bash" }],
+      });
+    };
+    const results = await canary.runCanary(env, call, QUARTER_PAST);
+    const check = results.find(r => r.check === "first_command")!;
+    assert.equal(check.ok, !code, scenario);
+    assert.equal(check.code, code, scenario);
+    assert.equal(sent.length, code ? 1 : 0, scenario);
+    if (!code) assert.equal(check.speed!.firstToolMs, 4_000);
+  }
+});
+
 test("a failed first command alerts with redacted tool results and final text before cleanup", async () => {
   const { env, sent } = harness({ CANARY_FIRST_COMMAND_MINUTES: "15" });
   const w = worker();

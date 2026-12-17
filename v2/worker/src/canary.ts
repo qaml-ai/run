@@ -22,7 +22,7 @@ import { randomId } from "./crypto.ts";
 import { isCriticalSignal, recordCriticalSignal, type CriticalSignal } from "./critical-signal.ts";
 import { deliverWebhookMessage, dispatchOpsAlert } from "./webhooks.ts";
 import { runFundingMonitor } from "./funding-guard.ts";
-import { VM_BOOT_SOURCES, type Env, type QueueMessagePayload, type ToolCallSummary, type VmBootSource } from "./types.ts";
+import { VM_BOOT_SOURCES, type Env, type QueueMessagePayload, type StoredMessage, type ToolCallSummary, type VmBootSource } from "./types.ts";
 
 /** One per alias and provider family: the default (Azure Sol), the OpenRouter aliases, Claude direct and via OpenRouter, Azure Luna. */
 export const CANARY_MODELS = [
@@ -220,17 +220,18 @@ function usageMs(usage: Json, key: string): number {
   return v;
 }
 
-// This agent has just one run. Read its tool results before deletion, without masking the original failure.
-async function firstCommandDiagnostics(api: Api, key: string, run: Json) {
+// This agent has just one run. Read history only for codemode or failure diagnostics.
+async function firstCommandHistory(api: Api, key: string): Promise<StoredMessage[]> {
+  const history = await api("GET", `/v2/agents/${key}/history`).catch(() => null);
+  return Array.isArray(history?.messages) ? history.messages : [];
+}
+
+function firstCommandDiagnostics(run: Json, history: StoredMessage[]) {
   const calls: ToolCallSummary[] = Array.isArray(run.toolCalls) ? run.toolCalls.slice(0, 4) : [];
   const outputs = new Map<string, string>();
-  if (calls.length) {
-    const history = await api("GET", `/v2/agents/${key}/history`).catch(() => null);
-    for (const message of Array.isArray(history?.messages) ? history.messages : []) {
-      const content = message?.content;
-      if (message?.role === "tool" && typeof content?.toolCallId === "string" && typeof content.text === "string") {
-        outputs.set(content.toolCallId, content.text);
-      }
+  for (const { role, content } of history) {
+    if (role === "tool" && typeof content?.toolCallId === "string" && typeof content.text === "string") {
+      outputs.set(content.toolCallId, content.text);
     }
   }
   return {
@@ -252,6 +253,7 @@ function firstCommandCheck(api: Api): Promise<CanaryResult> {
     const key = `canary-first-command-${randomId("a", 6).replace("_", "")}`;
     const createdAt = Date.now();
     let run: Json | undefined;
+    let history: StoredMessage[] | undefined;
     try {
       await api("PUT", `/v2/agents/${key}`, {
         model: CANARY_AGENT_MODEL,
@@ -262,7 +264,20 @@ function firstCommandCheck(api: Api): Promise<CanaryResult> {
       run = await api("POST", `/v2/agents/${key}/runs`, { prompt: `Run \`echo ${nonce}\` with the bash tool. Reply with only its output.`, wait: true, maxSteps: 4, spendLimitUsd: 0.05 });
       const failure = runFailure(run);
       if (failure) throw failure;
-      if (!toolCalled(run, /bash/)) throw new CheckFailure("bash was not called or failed", undefined, "tool_failed");
+      // Pi exposes codemode even with builtins: ["bash"]. Its isolate can print the nonce without a VM.
+      // Only count a wrapper if the first nested tool actually ran bash and returned the nonce.
+      const first: ToolCallSummary | undefined = Array.isArray(run.toolCalls) ? run.toolCalls[0] : undefined;
+      if (first?.name === "codemode" && first.ok === true && first.id) {
+        history = await firstCommandHistory(api, key);
+        const result = history.find(m => m.role === "tool" && m.content.toolCallId === first.id);
+        const bash = result?.content.nestedCalls?.[0];
+        if (bash?.name !== "bash" || bash.status !== "done" || bash.isError || bash.text?.trim() !== nonce) {
+          throw new CheckFailure("codemode lacks a successful bash result with the nonce", undefined, "tool_failed");
+        }
+      } else if (first?.name !== "bash" || first.ok !== true) {
+        throw new CheckFailure("bash was not called or failed", undefined, "tool_failed");
+      }
+      if (String(run.text ?? "").trim() !== nonce) throw new CheckFailure("wrong command output", undefined, "bad_answer");
       const usage = (run.usage ?? {}) as Json;
       const startedAt = run.startedAt;
       if (typeof startedAt !== "number") throw new CheckFailure("the run has no startedAt", undefined, "speed_missing");
@@ -285,7 +300,8 @@ function firstCommandCheck(api: Api): Promise<CanaryResult> {
     } catch (error) {
       if (run && error instanceof CheckFailure) {
         error.message = redactTranscriptText(error.message);
-        error.diagnostics = await firstCommandDiagnostics(api, key, run);
+        if (Array.isArray(run.toolCalls) && run.toolCalls.length) history ??= await firstCommandHistory(api, key);
+        error.diagnostics = firstCommandDiagnostics(run, history ?? []);
       }
       throw error;
     } finally {
