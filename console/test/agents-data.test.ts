@@ -1,12 +1,15 @@
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   activitySql, assembleActivity, getActivity, listAgentVersions, midnightSplits, shortHash, versionWindow,
 } from "@/lib/client/agents";
 import { api } from "@/lib/client/api";
 import { ApiError } from "@/lib/client/request";
-import type { SqlResult } from "@/lib/client/types";
-import { changeKey, compareRates, compareValues, configChanges, openConfigChange, parseChangeKey, useConfigChanges } from "@/lib/config-changes";
+import type { SqlResult, SummaryEntry } from "@/lib/client/types";
+import {
+  agentPath, changeKey, compareRates, compareValues, configChanges, describeChange, errorWords,
+  openConfigChange, parseChangeKey, useConfigChanges,
+} from "@/lib/config-changes";
 import { openDrawer } from "@/lib/drawers";
 
 vi.mock("@/lib/client/api", async importOriginal => {
@@ -247,6 +250,72 @@ it("reports a typical value moving by at least a tenth and skips missing or zero
   expect(compareValues(0, 10)).toBeUndefined();
   expect(compareValues(null, 10)).toBeUndefined();
   expect(compareValues(10, undefined)).toBeUndefined();
+});
+
+it.each([
+  ["tool_timeout", "Tool timed out", "tool timeouts"],
+  ["tool_error", "Tool error", "tool errors"],
+  ["model_error", "Model error", "model errors"],
+  ["", "No error code", "failures without a code"],
+  ["rate_limit-exceeded", "Rate limit exceeded", "rate limit exceeded"],
+])("errorWords gives a row label and sentence wording for %j", (code, label, plural) => {
+  expect(errorWords(code)).toEqual({ label, plural });
+});
+
+it("agentPath encodes the slug once and marks only slugs starting with agt_ as definitions", () => {
+  expect(agentPath("support-agent")).toBe("agents/support-agent");
+  expect(agentPath("my agt_1/50%")).toBe("agents/my%20agt_1%2F50%25");
+  expect(agentPath("agt_support/a?b")).toBe("agents/agt_support%2Fa%3Fb?definition=1");
+});
+
+describe("describeChange", () => {
+  function side(runs: number, failed: number, p50 = 4000, spend = 1) {
+    const totals: SummaryEntry = {
+      key: "all", runs, failed, completed: runs - failed, failureRate: runs ? failed / runs : 0, cancelled: 0, active: 0,
+      costUsd: runs * spend, durationMs: { p50, p90: null }, firstTokenMs: { p50: null, p90: null },
+      distinctPeople: 1, distinctActors: 1, goalHits: 0, toolSteps: 0, toolErrors: 0,
+      inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0,
+    };
+    return { totals, errors: [] };
+  }
+  const before = side(7000, 133);
+  const after = side(5000, 170, 4300, 0.94);
+  const rise = { code: "tool_timeout", tool: "create_refund", before: 16 / 7, after: 25 };
+
+  it("names a matching driver and compares spend per run even when volumes differ", () => {
+    expect(describeChange({ before, after, driver: rise })).toEqual({
+      moved: "up", rate: "the failure rate went up from 1.9% to 3.4%",
+      driver: "Most of the rise is tool timeouts in create_refund (2.3 → 25 a day).",
+      steady: "reply time and spend a run are about the same",
+    });
+  });
+
+  it("describes a drop without a named tool and omits drivers moving against the rate", () => {
+    const drop = { code: "model_error", before: 12, after: 1 };
+    expect(describeChange({ before: after, after: before, driver: drop })).toMatchObject({
+      moved: "down", rate: "the failure rate went down from 3.4% to 1.9%",
+      driver: "Most of the drop is model errors (12 → 1 a day).",
+    });
+    expect(describeChange({ before, after, driver: drop })?.driver).toBeUndefined();
+    expect(describeChange({ before: after, after: before, driver: rise })?.driver).toBeUndefined();
+  });
+
+  it("leaves out the driver for noise and mentions only measures that held steady", () => {
+    expect(describeChange({ before: side(1000, 26), after: side(1000, 25, 4400), driver: rise })).toEqual({
+      moved: "same", rate: "no clear change in the failure rate (2.6% → 2.5%)",
+      driver: undefined, steady: "spend a run is about the same",
+    });
+    expect(describeChange({ before, after: side(5000, 170, 4100, 2) })?.steady).toBe("reply time is about the same");
+  });
+
+  it("reports both sample sizes for too few runs and skips a missing or empty comparison", () => {
+    expect(describeChange({ before, after: side(29, 6, 3000, 2), driver: rise })).toEqual({
+      moved: undefined, rate: "too few runs to compare yet (7,000 before, 29 after)",
+      driver: undefined, steady: undefined,
+    });
+    expect(describeChange({ after })).toBeUndefined();
+    expect(describeChange({ before, after: side(0, 0) })).toBeUndefined();
+  });
 });
 
 it("round-trips change drawer keys and rejects missing or invalid parts", () => {

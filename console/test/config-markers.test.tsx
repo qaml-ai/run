@@ -15,7 +15,10 @@ it("offers Compare runs for the setup selected in a config marker popover", asyn
       <ConfigMarkers changes={[change]} days={[change.day]} onCompare={onCompare} />
     </BarChart>,
   );
-  fireEvent.click(await screen.findByRole("button", { name: /support changed on/ }));
+  const marker = await screen.findByRole("button", { name: /support changed on/ });
+  const diamond = marker.querySelector<HTMLElement>(".rotate-45")!;
+  expect([diamond.style.width, diamond.style.height]).toEqual(["7px", "7px"]);
+  fireEvent.click(marker);
   const compare = await screen.findByRole("button", { name: "Compare runs" });
   expect(screen.getByText("cfg aaaa → cfg bbbb")).toBeTruthy();
   fireEvent.click(compare);

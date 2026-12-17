@@ -10,6 +10,7 @@ import { navigate, useNavigationGuard, usePendingNavigation } from "@/lib/router
 import { closeDrawer, openDrawer } from "@/lib/drawers";
 import { useHomeState } from "@/lib/home-state";
 import { consumePreview, isPreview, setPreview, usePreview } from "@/lib/preview";
+import { waitForDrawerFocus } from "./drawer-fixtures";
 
 vi.mock("react-dom/client", () => ({ createRoot: () => ({ render: vi.fn() }) }));
 
@@ -36,6 +37,8 @@ beforeEach(() => {
     throw new Error("Unexpected request " + path);
   }));
 });
+
+afterAll(waitForDrawerFocus);
 
 afterEach(() => {
   cleanup();
@@ -271,7 +274,9 @@ it("renders preview navigation and keeps the account switch available", async ()
 it("initializes preview on a direct gallery load", async () => {
   vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(640);
   vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(220);
-  startPreview("__gallery");
+  // Sign-in starts the lazy gallery import. Let it settle before looking for the heading.
+  await act(async () => { startPreview("__gallery"); });
+  await act(() => vi.dynamicImportSettled());
   expect(await screen.findByText("Charts")).toBeTruthy();
 });
 

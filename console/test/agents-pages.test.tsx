@@ -1,11 +1,13 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ActivityGrid, activityShape, missedDays } from "@/components/obs/activity-grid";
 import { DrawerHost } from "@/components/obs/drawer-host";
+import { useChangeDetail } from "@/lib/config-changes";
 import { AgentDetailPage } from "@/pages/agents-next/agent";
 import { AgentsListPage } from "@/pages/agents-next/list";
 import { agent as session, failed, HOUR, json, waiting } from "./agent-fixtures";
+import { waitForDrawerFocus } from "./drawer-fixtures";
 
 // Thursday, local time.
 const dec = (day: number, hour = 0) => +new Date(2026, 11, day, hour);
@@ -17,17 +19,24 @@ const sqlPage = (rows: object[], dataStartAt: string | null = null) => ({ scope:
 
 // The v2 run index includes both endpoints.
 function summary(runs: number, {
-  failed = 0, sessions = runs ? 1 : 0, costUsd = 0, truncated = false, groups = runs ? [{ key: "first", runs }] : [],
+  failed = 0, sessions = runs ? 1 : 0, costUsd = 0, p50 = 4000, truncated = false, groups = runs ? [{ key: "first", runs }] : [],
 } = {}) {
   const window = { since: dec(11), until: now - 1 };
   return json({
     scope: { filters: {} }, window, scannedWindow: window, truncated,
     counts: { groupsTotal: Math.max(sessions, groups.length), groupsReturned: groups.length }, groups,
-    totals: { runs, failed, failureRate: runs ? failed / runs : 0, durationMs: { p50: 4000 }, costUsd },
+    totals: { runs, failed, failureRate: runs ? failed / runs : 0, durationMs: { p50 }, costUsd },
   });
 }
 
 const summarize = vi.fn<(query: Record<string, string>) => Response>();
+const listRuns = vi.fn<(query: Record<string, string>) => Response>();
+function failedRuns(...tools: string[][]) {
+  listRuns.mockImplementation(() => json({
+    scope: { filters: {} }, runs: tools.map((failedTools, i) => ({ runId: "run_" + i, status: "failed", failedTools })),
+  }));
+}
+
 let responses: Record<string, unknown>;
 beforeEach(() => {
   vi.setSystemTime(now);
@@ -39,8 +48,9 @@ beforeEach(() => {
     const { pathname, searchParams } = new URL(url, location.origin);
     const path = pathname.replace("/console/v2/", "");
     if (path === "runs/summary") return summarize(Object.fromEntries(searchParams));
+    if (path === "runs") return listRuns(Object.fromEntries(searchParams));
     if (path === "analytics/sql" && String(init.body).includes("config_hash") && responses.versions) {
-      return json(responses.versions);
+      return json(await responses.versions);
     }
     if (!(path in responses)) throw new Error("Unexpected request " + path);
     const data = responses[path];
@@ -54,6 +64,7 @@ afterEach(() => {
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
   summarize.mockReset();
+  listRuns.mockReset();
   localStorage.clear();
   history.replaceState(null, "", "/console/");
 });
@@ -85,6 +96,16 @@ describe("AgentsListPage", () => {
     }
     for (const cell of [reply, perSession]) expect(cell.classList).toContain("max-xl:hidden");
     expect(screen.queryByText(/20,000 runs/)).toBeNull();
+  });
+
+  it("keeps both the link and row click on the agent page for a slug that looks like a session id", async () => {
+    responses.definitions = { definitions: [definition("agt_support")] };
+    summarize.mockImplementation(() => summary(40));
+    render(<AgentsListPage />);
+    const link = await screen.findByRole("link", { name: "agt_support" });
+    expect(link.getAttribute("href")).toBe("/console/agents/agt_support?definition=1");
+    fireEvent.click(link.closest("tr")!);
+    expect(location.pathname + location.search).toBe("/console/agents/agt_support?definition=1");
   });
 
   it("explains sessions in the title tip and leaves off the footer for complete figures", async () => {
@@ -189,8 +210,29 @@ describe("AgentDetailPage", () => {
   it("titles a 404 Agent not found and names the missing agent in the message", async () => {
     responses["definitions/gone"] = new Response(null, { status: 404 });
     render(<AgentDetailPage slug="gone" />);
-    expect(await screen.findByText("There's no agent called gone")).toBeTruthy();
-    expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("Agent not found");
+    expect(await screen.findByRole("heading", { level: 1, name: "Agent not found" })).toBeTruthy();
+    const slug = screen.getByText("gone", { selector: "code" });
+    expect(slug.classList).toContain("font-mono");
+    expect(slug.closest("p")?.textContent).toBe("There's no agent called gone");
+  });
+
+  it("shows the same two-row skeleton while loading the agent and then its versions", async () => {
+    responses["definitions/loading"] = definition("loading");
+    const pending = Promise.withResolvers<ReturnType<typeof sqlPage>>();
+    responses.versions = pending.promise;
+    render(<AgentDetailPage slug="loading" />);
+    const skeletons = () => screen.getByText("Versions").closest("section")!.querySelectorAll('[data-slot="skeleton"]');
+    function expectRows() {
+      const cells = skeletons();
+      expect(cells).toHaveLength(8);
+      expect(new Set(Array.from(cells, cell => cell.parentElement)).size).toBe(2);
+    }
+    expectRows();
+    await screen.findByText("gpt-5-mini");
+    expectRows();
+    pending.resolve(sqlPage([]));
+    await screen.findByText(/No runs yet\. Each setup/);
+    expect(skeletons()).toHaveLength(0);
   });
 
   it("links to filtered Home in the dates line and leaves only Copy as prompt in the header actions", async () => {
@@ -213,22 +255,23 @@ describe("AgentDetailPage", () => {
       },
     };
     render(<AgentDetailPage slug="support" />);
-    expect(await screen.findByText("2 tools · 3 built-in")).toBeTruthy();
+    expect(await screen.findByText("2 tools + 3 built-in")).toBeTruthy();
     const tools = within(screen.getByText("Your tools").parentElement!);
     expect(tools.getByText("lookup")).toBeTruthy();
     expect(tools.getByText("tickets")).toBeTruthy();
     expect(tools.getByText("MCP")).toBeTruthy();
     const builtins = within(screen.getByText("Built-in tools").parentElement!);
     for (const name of ["files", "history", "web_search"]) expect(builtins.getByText(name)).toBeTruthy();
-    expect(screen.getByText(model)).toBeTruthy();
+    expect(screen.getByText("gpt-5-mini", { selector: "code" })).toBeTruthy();
+    expect(screen.queryByText(model)).toBeNull();
     expect(screen.getByText("“Help customers.”")).toBeTruthy();
     expect(screen.queryByText(/Escalate/)).toBeNull();
   });
 
   it.each([
-    { slug: "up", failures: 16, rate: "40.0% · up from 15.0%", answer: "went up from 15.0% to 40.0%" },
-    { slug: "down", failures: 0, rate: "0.0% · down from 15.0%", answer: "went down from 15.0% to 0.0%" },
-    { slug: "steady", failures: 9, rate: "22.5% · about the same as 15.0%", answer: "held steady at 22.5% (it was 15.0%)" },
+    { slug: "up", failures: 16, rate: "40.0% · up from 15.0%", answer: "the failure rate went up from 15.0% to 40.0%" },
+    { slug: "down", failures: 0, rate: "0.0% · down from 15.0%", answer: "the failure rate went down from 15.0% to 0.0%" },
+    { slug: "steady", failures: 9, rate: "22.5% · about the same as 15.0%", answer: "no clear change in the failure rate (15.0% → 22.5%)" },
   ])("lists newest first and compares its failure rate with the previous setup ($slug)", async ({ slug, failures, rate, answer }) => {
     responses["definitions/" + slug] = definition(slug);
     twoVersions(slug, failures);
@@ -237,9 +280,9 @@ describe("AgentDetailPage", () => {
     const [, newest, oldest] = within(table).getAllByRole("row");
     expect(within(newest).getByText("Newest")).toBeTruthy();
     expect(await within(newest).findByRole("cell", { name: rate })).toBeTruthy();
-    const compare = screen.getByText("Compare runs");
+    const compare = await screen.findByText("Compare runs");
     expect(compare.closest("p")?.textContent).toBe(
-      `Since its newest setup first ran Dec 14, its failure rate ${answer}. Reply time and spend a run held steady. Compare runs`);
+      `Since its newest setup first ran Dec 14, ${answer}. Compare runs`);
     expect(within(oldest).getByText("cfg aaaa")).toBeTruthy();
     expect(within(oldest).queryByRole("button")).toBeNull();
     expect(within(oldest).queryByRole("link")).toBeNull();
@@ -253,7 +296,7 @@ describe("AgentDetailPage", () => {
     responses["definitions/few"] = definition("few");
     twoVersions("few", 5, { runs: 10 });
     render(<AgentDetailPage slug="few" />);
-    const answer = await screen.findByText(/it has too few runs to compare yet \(10 so far\)\./);
+    const answer = await screen.findByText("Since its newest setup first ran Dec 14, too few runs to compare yet (40 before, 10 after).");
     const row = screen.getByText("Newest").closest("tr")!;
     expect(within(row).getByRole("cell", { name: "50.0%" })).toBeTruthy();
     fireEvent.click(within(answer).getByRole("button", { name: "Compare runs" }));
@@ -263,9 +306,9 @@ describe("AgentDetailPage", () => {
   it("uses a single cell for a version with no indexed run details", async () => {
     responses["definitions/gap"] = definition("gap");
     twoVersions("gap", 9);
-    summarize.mockImplementation(({ configHash }) => summary(configHash === "aaaa1234" ? 0 : 40));
+    summarize.mockImplementation(({ configHash, groupBy }) => summary(configHash === "aaaa1234" || groupBy === "errorCode" ? 0 : 40));
     render(<AgentDetailPage slug="gap" />);
-    const missing = await screen.findByText("No run details for these dates");
+    const missing = await screen.findByText("No run details were recorded for these days");
     expect(missing.getAttribute("colspan")).toBe("4");
     expect(within(missing.closest("tr")!).getByText("cfg aaaa")).toBeTruthy();
     expect(screen.queryByText(/Since its newest setup/)).toBeNull();
@@ -288,10 +331,10 @@ describe("AgentDetailPage", () => {
     responses["analytics/sql"] = offline();
     responses.agents = { agents: [session("ticket", { definition: "offline" })] };
     render(<AgentDetailPage slug="offline" />);
-    const notice = await screen.findByText(/so versions and the runs calendar can't load/);
+    const notice = await screen.findByText(/so versions and runs a day can't load/);
     await waitFor(() => expect(screen.queryByText("Runs a day, last 12 months")).toBeNull());
     expect(screen.getAllByText(/Run analytics isn't answering/)).toHaveLength(1);
-    expect(screen.getByText(model)).toBeTruthy();
+    expect(screen.getByText("gpt-5-mini")).toBeTruthy();
     expect(screen.getByRole("link", { name: "ticket" })).toBeTruthy();
     twoVersions("offline", 9);
     responses["analytics/sql"] = sqlPage([]);
@@ -310,13 +353,13 @@ describe("AgentDetailPage", () => {
     ]);
     summarize.mockImplementation(() => summary(40));
     render(<AgentDetailPage slug="calendar" />);
-    expect(await screen.findByText("New setup")).toBeTruthy();
+    const legend = await screen.findByText("New setup");
     const grid = within(screen.getByRole("group", { name: /calendar's runs a day/ }));
     const marked = grid.getAllByLabelText(/· new setup cfg/);
     expect(marked).toHaveLength(2);
     expect(marked[0].getAttribute("aria-label")).toMatch(/^Mon, Dec 7 .* · new setup cfg bbbb$/);
     expect(marked[1].getAttribute("aria-label")).toMatch(/^Mon, Dec 14 .* · new setup cfg cccc$/);
-    for (const day of marked) expect(day.querySelector(".rotate-45")).toBeTruthy();
+    for (const item of [legend, ...marked]) expect(item.querySelector(".rotate-45")?.classList).toContain("size-[7px]");
     expect(grid.getByLabelText(/^Tue, Dec 1 ·/).querySelector(".rotate-45")).toBeNull();
   });
 
@@ -325,16 +368,20 @@ describe("AgentDetailPage", () => {
     responses.agents = {
       total: 12, nextCursor: "next",
       agents: [
-        session("live", { running: true, latestRun: { id: "run", status: "running", at: now - 30_000 } }),
+        session("live", { id: "agt_a/b% c", running: true, latestRun: { id: "run", status: "running", at: now - 30_000 } }),
         waiting("question", now - 2 * HOUR), failed("timeout", now - 3 * HOUR),
       ].map(row => ({ ...row, definition: "help", createdAt: dec(10), updatedAt: now })),
     };
     render(<AgentDetailPage slug="help" />);
     const all = await screen.findByRole("link", { name: "All 12 sessions" });
     expect(all.getAttribute("href")).toBe("/console/sessions?agent=help");
-    expect(screen.getByRole("row", { name: /live Running .* Working 30 sec/ })).toBeTruthy();
+    expect(screen.getByText("The most recent first. Each keeps the setup it started with.").classList).toContain("text-muted-foreground");
+    const live = screen.getByRole("row", { name: /live Running .* Working 30 sec/ });
+    expect(within(live).getByRole("link").getAttribute("href")).toBe("/console/sessions/agt_a%2Fb%25%20c");
     expect(screen.getByRole("row", { name: /question Waiting for an answer .* Paused 2 hr/ })).toBeTruthy();
     expect(screen.getByRole("row", { name: /timeout Idle .* 3 hr ago · Failed/ })).toBeTruthy();
+    fireEvent.click(live);
+    expect(location.pathname).toBe("/console/sessions/agt_a%2Fb%25%20c");
   });
 
   it("shows only a live experiment whose session runs this agent", async () => {
@@ -346,12 +393,31 @@ describe("AgentDetailPage", () => {
     ] };
     responses["agents/agt_1"] = { definition: "billing" };
     responses["agents/agt_2"] = responses["agents/agt_3"] = { definition: "chat" };
+    responses["experiments/three/results"] = { control: { runs: 40, failed: 2 }, candidate: { runs: 0, failed: 0 } };
     render(<AgentDetailPage slug="chat" />);
     const key = await screen.findByText("welcome");
-    expect(key.parentElement?.textContent).toBe("Experiment in session welcome · 25% of that session's runs try a new setup");
+    expect(key.parentElement?.textContent).toBe("Experiment in one session, welcome: 25% of its runs try a new setup");
     expect(screen.getByRole("link", { name: "See experiment" }).getAttribute("href")).toBe("/console/experiments?id=three");
     expect(screen.queryByText("other")).toBeNull();
     expect(screen.queryByText("draft")).toBeNull();
+  });
+
+  it.each([
+    ["Not significant yet", ", not a clear difference yet"],
+    ["Completion intervals do not overlap", ""],
+  ])("shows the new and current failure rates for a live experiment (%s)", async (significance, suffix) => {
+    responses["definitions/trial"] = definition("trial");
+    responses.experiments = { experiments: [
+      { id: "exp_1", agentId: "agt_1", agentKey: "refunds", lifecycle: "Live", candidatePercent: 20 },
+    ] };
+    responses["agents/agt_1"] = { definition: "trial" };
+    responses["experiments/exp_1/results"] = {
+      candidate: { runs: 40, failed: 1 }, control: { runs: 160, failed: 12 }, significance,
+    };
+    render(<AgentDetailPage slug="trial" />);
+    const result = await screen.findByText(/· New setup/);
+    expect(result.parentElement?.textContent).toBe(
+      "Experiment in one session, refunds: 20% of its runs try a new setup · New setup 2.5% failed, current 7.5%" + suffix);
   });
 });
 
@@ -385,21 +451,24 @@ describe("ActivityGrid", () => {
   it("adds the setup to the tooltip and anchors it inward at either edge of the grid", () => {
     const { left, right } = gridEdges();
     fireEvent.mouseEnter(left);
-    expect(screen.getByRole("tooltip").classList).toContain("-translate-x-3");
+    // Near the left edge its left side lines up with the day's, without centring.
+    const first = screen.getByRole("tooltip");
+    expect(first.style.left).not.toBe("");
+    expect(first.classList).not.toContain("-translate-x-1/2");
     fireEvent.mouseEnter(right);
     const tip = screen.getByRole("tooltip");
     expect(tip.textContent).toBe("Today · 3 runs · 1 failed · new setup cfg bbbb");
-    expect(tip.className).toMatch(/-translate-x-(full|\[calc\(100%)/);
+    // Near the right edge the tooltip is placed by its right side.
+    expect(tip.style.right).not.toBe("");
   });
 
-  // activity-grid.tsx:104 leaves 12px past the center of a 12px cell, spilling 6px outside the grid.
-  it.fails("keeps the whole tooltip inside the frame over the rightmost day", () => {
-    const { frame, right } = gridEdges();
+  it("keeps the whole tooltip inside the frame over the rightmost day", () => {
+    const { right } = gridEdges();
     fireEvent.mouseEnter(right);
     const tip = screen.getByRole("tooltip");
-    // Translating left by the tooltip width minus N pixels puts its right edge N pixels past the anchor.
-    const overhang = tip.className.match(/-translate-x-\[calc\(100%-(\d+)px\)\]/)?.[1] ?? 0;
-    expect(parseFloat(tip.style.left) + Number(overhang)).toBeLessThanOrEqual(frame.getBoundingClientRect().width);
+    // Its right side lines up with the day's, so it never spills past the frame.
+    expect(parseFloat(tip.style.right)).toBeGreaterThanOrEqual(0);
+    expect(tip.style.left).toBe("");
   });
 
   it("distinguishes unrecorded days from empty days and only opens days with runs", () => {
@@ -408,7 +477,11 @@ describe("ActivityGrid", () => {
     const [before, empty, busy] = screen.getAllByRole("button", { hidden: true }).slice(-3);
     fireEvent.mouseEnter(before);
     expect(screen.getByRole("tooltip").textContent).toBe("Tue, Dec 15 · not recorded");
+    expect(before.style.background).toBe("");
+    expect(before.className).not.toMatch(/\bbg-/);
     expect(empty.getAttribute("aria-label")).toBe("Wed, Dec 16 · no runs");
+    expect(empty.classList).toContain("bg-background");
+    fireEvent.click(before);
     fireEvent.click(empty);
     expect(onPickDay).not.toHaveBeenCalled();
     fireEvent.click(busy);
@@ -463,108 +536,215 @@ describe("ActivityGrid", () => {
   });
 });
 
+// Both v2 summaries include the final millisecond of the version's window.
+function expectSide(definitionSlug: string, configHash: string, since: number, lastAt: number) {
+  const bounds = { definitionSlug, configHash, since: String(since), until: String(lastAt) };
+  const queries = summarize.mock.calls.map(([query]) => query).filter(query => query.configHash === configHash);
+  // The Versions rows and answer request totals separately. Every read must cover the same window.
+  for (const query of queries) expect(query).toMatchObject(bounds);
+  expect(queries).toContainEqual({ ...bounds, groupBy: "model", limit: "1" });
+  expect(queries).toContainEqual({ ...bounds, groupBy: "errorCode", status: "failed", limit: "8" });
+}
+
+describe("useChangeDetail", () => {
+  const agent = "support";
+  const previous = { agent, hash: "aaaa1234", firstAt: dec(1, 9), lastAt: dec(15, 14), runs: 700 };
+  const next = { agent, hash: "bbbb5678", firstAt: dec(14, 10), lastAt: now - HOUR / 2, runs: 400 };
+
+  it.each([
+    { share: "half", timeouts: 28, tools: [["lookup", "refund"], ["refund"], ["send"], []], tool: "refund" },
+    { share: "more than half", timeouts: 12, tools: [["refund"], [], ["refund"], ["refund"]], tool: "refund" },
+    { share: "less than half", timeouts: 28, tools: [["refund", "refund"], ["send"], [], []], tool: undefined },
+  ])("samples the higher side and counts each tool once per run ($share)", async ({ timeouts, tools, tool }) => {
+    // Model errors fall by 30 in total but stay at 10 a day. Timeouts can rise per day even with fewer failures.
+    summarize.mockImplementation(({ configHash, groupBy }) => {
+      const old = configHash === previous.hash;
+      const groups = [{ key: "model_error", runs: old ? 70 : 40 }, { key: "tool_timeout", runs: old ? 35 : timeouts }];
+      const failed = groups[0].runs + groups[1].runs;
+      return groupBy === "errorCode" ? summary(failed, { failed, groups }) : summary(old ? 700 : 400, { failed });
+    });
+    failedRuns(...tools);
+    const { result } = renderHook(() => useChangeDetail(agent, next, previous));
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(result.current.error).toBeUndefined();
+    expect(summarize).toHaveBeenCalledTimes(4);
+    expectSide(agent, previous.hash, dec(9), previous.lastAt);
+    expectSide(agent, next.hash, dec(14), next.lastAt);
+    const higher = timeouts === 28 ? next : previous;
+    expect(listRuns).toHaveBeenCalledExactlyOnceWith({
+      definitionSlug: agent, configHash: higher.hash, since: String(higher === next ? dec(14) : dec(9)), until: String(higher.lastAt),
+      errorCode: "tool_timeout", status: "failed", limit: "100",
+    });
+    expect(result.current.data?.driver).toEqual({ code: "tool_timeout", before: 5, after: timeouts / 4, tool });
+  });
+
+  it("does not sample failed runs if daily error counts are unchanged", async () => {
+    summarize.mockImplementation(({ configHash, groupBy }) => {
+      const days = configHash === previous.hash ? 7 : 4;
+      return groupBy === "errorCode" ? summary(days, { failed: days, groups: [{ key: "tool_error", runs: days }] })
+        : summary(days * 100, { failed: days });
+    });
+    const { result } = renderHook(() => useChangeDetail(agent, next, previous));
+    await waitFor(() => expect(result.current.data?.after.totals.failed).toBe(4));
+    expect(result.current.data?.driver).toBeUndefined();
+    expect(listRuns).not.toHaveBeenCalled();
+  });
+});
+
 describe("ChangeDrawer", () => {
+  afterAll(waitForDrawerFocus);
+
   function openChange(slug: string, hash: string) {
     history.replaceState({}, "", `/console/agents/${slug}?change=${slug}:${hash}`);
     render(<DrawerHost />);
   }
 
-  // The drawer uses half-open spans. Both v2 queries must include the same final millisecond.
-  function expectSide(definitionSlug: string, configHash: string, since: number, until: number) {
-    const bounds = { definitionSlug, configHash, since: String(since), until: String(until - 1) };
-    expect(summarize).toHaveBeenCalledWith(expect.objectContaining({ ...bounds, groupBy: "model" }));
-    expect(summarize).toHaveBeenCalledWith(expect.objectContaining({ ...bounds, groupBy: "errorCode", status: "failed" }));
+  function renderAgent(slug: string) {
+    responses["definitions/" + slug] = definition(slug);
+    history.replaceState({}, "", "/console/agents/" + slug);
+    render(<><AgentDetailPage slug={slug} /><DrawerHost /></>);
   }
 
-  it("compares four whole days before with the change day through noon today, dividing by 3.5 days", async () => {
-    twoVersions("inbox", 16);
-    openChange("inbox", "bbbb5678");
-    const dialog = within(await screen.findByRole("dialog", { name: "inbox: cfg aaaa → cfg bbbb" }));
-    expect(dialog.getByText("Dec 10–13 against Dec 14 to now")).toBeTruthy();
-    const verdict = await dialog.findByText("The failure rate went up from 15.0% to 40.0% (1.5 → 4.6 failed runs a day).");
-    expectSide("inbox", "aaaa1234", dec(10), dec(14));
-    expectSide("inbox", "bbbb5678", dec(14), now);
-    const table = dialog.getByRole("table");
+  const figures = (row: HTMLElement) => within(row).getAllByRole("cell").slice(2).map(cell => cell.textContent);
+
+  it("agrees with the Versions answer and both rows even when the versions overlap and today is partial", async () => {
+    const slug = "support-agent";
+    const lastAt = now - HOUR / 2;
+    responses.versions = sqlPage([
+      version(slug, "7c1a1234", dec(1, 9), dec(15, 14), 7000),
+      version(slug, "9e405678", dec(14, 10), lastAt, 5000),
+    ]);
+    summarize.mockImplementation(({ configHash, groupBy }) => {
+      const before = configHash === "7c1a1234";
+      const failed = before ? 133 : 170;
+      if (groupBy === "errorCode") return summary(failed, { failed, groups: [
+        { key: "model_error", runs: before ? 117 : 70 }, { key: "tool_timeout", runs: before ? 16 : 100 },
+      ] });
+      return before ? summary(7000, { failed, costUsd: 1750 }) : summary(5000, { failed, costUsd: 1200, p50: 4200 });
+    });
+    failedRuns(["create_refund"], ["create_refund"], ["lookup"]);
+    renderAgent(slug);
+    const compare = await screen.findByRole("button", { name: "Compare runs" });
+    const driver = "Most of the rise is tool timeouts in create_refund (2.3 → 25 a day).";
+    expect(compare.closest("p")?.textContent).toBe(
+      `Since its newest setup first ran Dec 14, the failure rate went up from 1.9% to 3.4%. ${driver} Compare runs`);
+    const guide = screen.getByText("Each row covers that version's last 7 days of runs. Open one to compare it with the version before.");
+    expect(guide.classList).toContain("text-muted-foreground");
+    const [, newest, previous] = within(guide.closest("section")!).getAllByRole("row");
+    expect(figures(newest)).toEqual(["1,250", "3.4% · up from 1.9%", "4.2s", "$0.2400"]);
+    expect(figures(previous)).toEqual(["1,000", "1.9%", "4.0s", "$0.2500"]);
+    expectSide(slug, "7c1a1234", dec(9), dec(15, 14));
+    expectSide(slug, "9e405678", dec(14), lastAt);
+    summarize.mockClear();
+    fireEvent.click(compare);
+    const dialog = within(await screen.findByRole("dialog", { name: "cfg 7c1a → cfg 9e40" }));
+    expect(dialog.getByText("support-agent · new setup first ran Dec 14, 10:00 AM")).toBeTruthy();
+    expect(dialog.getByText("Each version over its last 7 days of runs, as in the Versions table.")).toBeTruthy();
+    const verdict = await dialog.findByText(
+      `The failure rate went up from 1.9% to 3.4%. ${driver} Reply time and spend a run are about the same.`);
+    expectSide(slug, "7c1a1234", dec(9), dec(15, 14));
+    expectSide(slug, "9e405678", dec(14), lastAt);
+    const table = within(verdict.closest("section")!).getByRole("table");
     expect(verdict.compareDocumentPosition(table) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     const [, before, after] = within(table).getAllByRole("row");
-    const daily = (row: HTMLElement) => within(row).getAllByRole("cell").slice(2, 4).map(cell => cell.textContent);
-    expect(daily(before)).toEqual(["10", "1.5"]);
-    expect(daily(after)).toEqual(["11", "4.6"]);
+    expect(within(before).getByRole("cell", { name: "Dec 9–15 7 days" })).toBeTruthy();
+    expect(within(after).getByRole("cell", { name: "Dec 14–17 4 days, to now" })).toBeTruthy();
+    expect(figures(before)).toEqual(["1,000", "19", "4.0s", "$0.2500"]);
+    expect(figures(after)).toEqual(["1,250", "43", "4.2s", "$0.2400"]);
   });
 
-  it("keeps equal whole days for a past setup that stopped running yesterday", async () => {
+  it("shows the same runs a day in both tables for a low-volume version", async () => {
+    twoVersions("inbox", 16);
+    renderAgent("inbox");
+    const compare = await screen.findByRole("button", { name: "Compare runs" });
+    const daily = figures(screen.getByText("cfg aaaa").closest("tr")!)[0];
+    fireEvent.click(compare);
+    const dialog = within(await screen.findByRole("dialog", { name: "cfg aaaa → cfg bbbb" }));
+    await dialog.findByText(/The failure rate went up/);
+    expect(figures(dialog.getByText("cfg aaaa").closest("tr")!)[0]).toBe(daily);
+  });
+
+  it("compares a past setup's three days with its predecessor's last seven", async () => {
     responses.versions = sqlPage([
       version("past", "aaaa1234", dec(1), dec(13, 15)),
       version("past", "bbbb5678", dec(14, 10), dec(16, 15)),
       version("past", "cccc9012", dec(17, 8), dec(17, 11)),
     ]);
-    summarize.mockImplementation(({ configHash }) => summary(40, { failed: configHash === "bbbb5678" ? 0 : 6 }));
+    summarize.mockImplementation(({ configHash, groupBy }) =>
+      groupBy === "errorCode" ? summary(0) : summary(40, { failed: configHash === "bbbb5678" ? 0 : 6 }));
     openChange("past", "bbbb5678");
-    expect(await screen.findByText("Dec 11–13 against Dec 14–16 · 3 days each")).toBeTruthy();
-    expect(await screen.findByText("The failure rate went down from 15.0% to 0.0% (2 → 0 failed runs a day).")).toBeTruthy();
-    expectSide("past", "aaaa1234", dec(11), dec(14));
-    expectSide("past", "bbbb5678", dec(14), dec(17));
+    expect(await screen.findByText("The failure rate went down from 15.0% to 0.0%. Reply time is about the same.")).toBeTruthy();
+    expect(screen.getByRole("cell", { name: "Dec 7–13 7 days" })).toBeTruthy();
+    expect(screen.getByRole("cell", { name: "Dec 14–16 3 days" })).toBeTruthy();
+    expectSide("past", "aaaa1234", dec(7), dec(13, 15));
+    expectSide("past", "bbbb5678", dec(14), dec(16, 15));
+    expect(summarize).toHaveBeenCalledTimes(4);
   });
 
-  // change.tsx:56 stops at the last run's day, dropping today's elapsed hours for a quiet agent.
-  it.fails("includes today in the newest setup's span even when its last run was yesterday", async () => {
+  it("ends a quiet agent's newest window at yesterday's last run", async () => {
     twoVersions("quiet", 16, { lastAt: dec(16, 15) });
     openChange("quiet", "bbbb5678");
     await screen.findByText(/The failure rate went up/);
-    expectSide("quiet", "bbbb5678", dec(14), now);
+    expectSide("quiet", "bbbb5678", dec(14), dec(16, 15));
+    expect(screen.getByRole("cell", { name: "Dec 14–16 3 days" })).toBeTruthy();
+    expect(screen.queryByText(/to now/)).toBeNull();
   });
 
-  it("compares the same hours yesterday for a setup first run today and reports raw counts", async () => {
+  it("counts a partial first day as one day and drops 'to now' at exactly an hour", async () => {
     twoVersions("orders", 9, { firstAt: dec(17, 10) });
     openChange("orders", "bbbb5678");
-    expect(await screen.findByText("Today so far against the same hours yesterday")).toBeTruthy();
-    expect(await screen.findByText("The failure rate held steady: 15.0% before, 22.5% after (6 → 9 failed runs).")).toBeTruthy();
-    expectSide("orders", "aaaa1234", dec(16), dec(16, 12));
-    expectSide("orders", "bbbb5678", dec(17), now);
-    expect(screen.getByRole("columnheader", { name: "Runs" })).toBeTruthy();
-    expect(screen.getByRole("columnheader", { name: "Failed" })).toBeTruthy();
+    expect(await screen.findByText("No clear change in the failure rate (15.0% → 22.5%). Reply time and spend a run are about the same.")).toBeTruthy();
+    expectSide("orders", "aaaa1234", dec(10), dec(16, 10));
+    expectSide("orders", "bbbb5678", dec(17), dec(17, 11));
+    const day = screen.getByRole("cell", { name: "Dec 17 1 day" });
+    expect(figures(day.closest("tr")!).slice(0, 2)).toEqual(["40", "9"]);
+    expect(screen.getByRole("columnheader", { name: "Runs a day" })).toBeTruthy();
+    expect(screen.getByRole("columnheader", { name: "Failed a day" })).toBeTruthy();
   });
 
-  // change.tsx:51 subtracts 24 hours across a 23-hour Sunday, including Saturday's final hour.
-  it.fails("uses yesterday's local midnight after a daylight saving change", async () => {
+  it("starts the previous seven days at local midnight across a 23-hour Sunday", async () => {
     vi.stubEnv("TZ", "America/Los_Angeles");
     const march = (day: number, hour = 0) => +new Date(2026, 2, day, hour);
     vi.setSystemTime(march(9, 12));
     responses.versions = sqlPage([
-      version("spring", "aaaa1234", march(1), march(8, 10)),
+      version("spring", "aaaa1234", march(1), march(9, 7)),
       version("spring", "bbbb5678", march(9, 8), march(9, 11)),
     ]);
-    summarize.mockImplementation(() => summary(40));
+    summarize.mockImplementation(({ groupBy }) => summary(groupBy === "errorCode" ? 0 : 40));
     openChange("spring", "bbbb5678");
-    await screen.findByText(/The failure rate held steady/);
-    expectSide("spring", "aaaa1234", march(8), march(8, 12));
+    await screen.findByText(/No clear change in the failure rate/);
+    expectSide("spring", "aaaa1234", march(3), march(9, 7));
+    expectSide("spring", "bbbb5678", march(9), march(9, 11));
+    expect(screen.getByText("7 days")).toBeTruthy();
   });
 
-  it("lists errors by increase, includes codes unique to either side, and links the count to failed runs", async () => {
-    twoVersions("errors", 18);
+  it("orders errors by absolute daily change and links a daily figure to the matching failed runs", async () => {
+    twoVersions("errors", 32);
+    failedRuns(["create_refund"], ["lookup"], ["create_refund"], []);
     summarize.mockImplementation(({ configHash, groupBy }) => {
       const before = configHash === "aaaa1234";
-      const failed = before ? 14 : 18;
+      const failed = before ? 37 : 32;
+      // Model errors move most in total, but tool timeouts move most per day.
       const groups = before
-        ? [{ key: "timeout", runs: 10 }, { key: "quota", runs: 4 }]
-        : [{ key: "timeout", runs: 12 }, { key: "bad_input", runs: 6 }];
+        ? [{ key: "model_error", runs: 21 }, { key: "tool_timeout", runs: 16 }]
+        : [{ key: "tool_timeout", runs: 28 }, { key: "bad_input", runs: 4 }];
       return groupBy === "errorCode" ? summary(failed, { failed, groups }) : summary(40, { failed });
     });
     openChange("errors", "bbbb5678");
-    const section = (await screen.findByRole("heading", { name: "Failed runs by error" })).closest("section")!;
+    const section = (await screen.findByRole("heading", { name: "Failed runs a day, by error" })).closest("section")!;
     const rows = within(section).getAllByRole("row").slice(1);
-    expect(rows.map(row => within(row).getAllByRole("cell").map(cell => cell.textContent))).toEqual([
-      ["bad_input", "0", "6"],
-      ["timeout", "10", "12"],
-      ["quota", "4", "0"],
-    ]);
+    expect(within(rows[0]).getByRole("cell", { name: "Tool timed out tool_timeout · mostly create_refund" })).toBeTruthy();
+    expect(within(rows[1]).getByRole("cell", { name: "Model error model_error" })).toBeTruthy();
+    expect(within(rows[2]).getByRole("cell", { name: "Bad input bad_input" })).toBeTruthy();
+    expect(rows.map(row => within(row).getAllByRole("cell").slice(1).map(cell => cell.textContent)))
+      .toEqual([["2.3", "7"], ["3", "0"], ["0", "1"]]);
     const note = screen.getByText(/camelRun keeps each version's runs but not its settings/);
     expect(section.compareDocumentPosition(note) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    fireEvent.click(within(rows[0]).getByRole("button", { name: "6" }));
+    fireEvent.click(within(rows[0]).getByRole("button", { name: "7" }));
     const runs = new URLSearchParams(location.search).get("runs");
     expect(Object.fromEntries(new URLSearchParams(runs!))).toEqual({
-      agent: "errors", configHash: "bbbb5678", status: "failed", errorCode: "bad_input",
-      since: String(dec(14)), until: String(now),
+      agent: "errors", configHash: "bbbb5678", status: "failed", errorCode: "tool_timeout",
+      since: String(dec(14)), until: String(dec(17, 11) + 1),
     });
   });
 
@@ -574,19 +754,34 @@ describe("ChangeDrawer", () => {
       version("first", "aaaa1234", previousYear(1), previousYear(13, 15)),
       version("first", "bbbb5678", dec(14), dec(16)),
     ]);
-    summarize.mockImplementation(() => summary(40));
+    summarize.mockImplementation(({ groupBy }) => summary(groupBy === "errorCode" ? 0 : 40));
     openChange("first", "aaaa1234");
-    expect(await screen.findByText("Dec 7–13, 2025 · the earliest version recorded")).toBeTruthy();
+    const dialog = within(await screen.findByRole("dialog", { name: "cfg aaaa" }));
+    expect(dialog.getByText("The earliest version recorded, over its last 7 days of runs.")).toBeTruthy();
+    expect(dialog.getByRole("cell", { name: "Dec 7–13, 2025 7 days" })).toBeTruthy();
+    expect(dialog.getByText("camelRun keeps each version's runs but not its settings.")).toBeTruthy();
     await screen.findByText("4.0s");
-    expectSide("first", "aaaa1234", previousYear(7), previousYear(13, 15) + 1);
+    expectSide("first", "aaaa1234", previousYear(7), previousYear(13, 15));
     expect(summarize).toHaveBeenCalledTimes(2);
-    expect(screen.queryByText(/The failure rate|Failed runs by error|Runs before and after/)).toBeNull();
+    expect(listRuns).not.toHaveBeenCalled();
+    expect(screen.queryByText(/failure rate|Failed runs a day, by error|Runs before and after/)).toBeNull();
+  });
+
+  it("explains missing run details in the affected row without a verdict", async () => {
+    twoVersions("no-index", 0);
+    summarize.mockImplementation(({ configHash, groupBy }) => summary(configHash === "aaaa1234" || groupBy === "errorCode" ? 0 : 40));
+    openChange("no-index", "bbbb5678");
+    const missing = await screen.findByText("No run details were recorded for these days");
+    expect(missing.getAttribute("colspan")).toBe("4");
+    expect(within(missing.closest("tr")!).getByText("cfg aaaa")).toBeTruthy();
+    expect(screen.queryByText(/failure rate|too few runs/i)).toBeNull();
   });
 
   it("explains when the hash has no runs", async () => {
-    twoVersions("missing", 9);
-    openChange("missing", "deadbeef");
-    expect(await screen.findByText("missing has no runs on this version.")).toBeTruthy();
+    twoVersions("agt_missing", 9);
+    openChange("agt_missing", "deadbeef");
+    expect(await screen.findByText("agt_missing has no runs on this version.")).toBeTruthy();
+    expect(screen.getByRole("link", { name: "Open agt_missing" }).getAttribute("href")).toBe("/console/agents/agt_missing?definition=1");
     expect(summarize).not.toHaveBeenCalled();
   });
 
