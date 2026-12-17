@@ -37,7 +37,7 @@ async function project(t: Tenant, tenantId: string, row: Definition) {
 // A failed initialization can still roll back both the claim and its private parent.
 const visible = "(v3_inline_session IS NULL OR NOT EXISTS (SELECT 1 FROM agents_index WHERE id=v3_inline_session AND v3_pending=1))";
 
-function findAgent(t: Tenant, ref: string) {
+export function findAgent(t: Tenant, ref: string) {
   // v2 accepts arbitrary slugs. A slug spelling a deleted id must never capture requests for that id.
   const column = isAgentId(ref) ? "v3_id" : "slug";
   return t.ctx.storage.sql.exec<Definition>(`SELECT * FROM definitions WHERE ${column}=? AND ${visible}`, ref).toArray()[0];

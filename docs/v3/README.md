@@ -224,6 +224,71 @@ The session run window contains open runs and up to 64 settled runs. Its
 - `/v3/experiments` lists experiments with `sessionId` and `sessionKey`. Append
   the experiment ID for detail and `/results` to compare both arms.
 
+### Slot history
+
+Use `GET /v3/slots/history` or the hosted MCP tool `get_slot_history` to chart
+busy slots and the runs waiting for admission. The CLI prints a table in a terminal.
+Add `--json` or pipe the output for the full response.
+
+```sh
+camelrun v3 slots history --since 2026-12-17T12:00:00Z --until 2026-12-17T12:59:59.999Z \
+  --bucket-ms 60000 --group-by agent
+```
+
+The default range covers the last 24 hours in hourly buckets. Both `since` and
+`until` are inclusive. Pass epoch milliseconds, ISO 8601 dates or timestamps, or
+relative times such as `30m`, `6h` and `7d`. Buckets start at `since`. Set
+`bucketMs` to a positive integer large enough to cover the range in at most
+288 buckets.
+
+Use `groupBy=tenant` (default) for the team total or `groupBy=agent` for one
+series per agent with activity in the range. Filter with `agent` (ID, current
+slug or `unassigned`) to select one series, including its idle buckets. With
+this filter, grouping defaults to `agent`. Use the ID to select a deleted agent.
+
+Each page holds up to 288 rows and keeps each agent's buckets together. If
+`nextCursor` is present, pass it as `cursor` with the same filters and fixed
+timestamps to read the next page of agents.
+
+Each item in `buckets` describes one interval. Here the busiest moment had
+four slots in use and three runs waiting.
+
+```json
+{
+  "start": 1797508800000, "end": 1797508860000, "agentId": null,
+  "peakAt": 1797508810000, "running": 4, "queued": 3,
+  "queuedByCause": { "concurrency": 2, "rate_limit": 1 },
+  "limit": 4, "limitScope": "tenant", "atLimitMs": 20000, "transitions": 5
+}
+```
+
+Stack `running` and `queued` from the same row. They come from the first instant
+when their sum peaked. `queuedByCause` splits the waiting runs by their original
+admission reason. A session holding multiple leases counts once. Paused runs
+that release their slots count again when they reacquire them. A run waiting
+for admission counts only toward `queued` and leaves the queue on cancellation.
+Slot holders count even without indexed run rows. A null `agentId` marks the
+team total or, when grouping by agent, unassigned work including stateless runs.
+
+`limit` is the concurrency limit at `peakAt`. `atLimitMs` counts all milliseconds
+when the series had at least as many busy slots as the limit in effect then.
+An unlimited interval (`limit: null`) contributes zero. Agents share the tenant
+limit. For example, if two agents each hold two of four slots, the tenant is
+at its limit and neither agent is individually using all four.
+
+Each bucket carries in the previous state, so even one with zero `transitions`
+can show time at the limit. Changes in the same millisecond count together.
+The response uses epoch milliseconds throughout.
+`scope.timeRange` gives the requested `since` and `untilExclusive`. A bucket
+includes `start` and excludes `end`.
+
+History covers up to 30 days. Busy teams may see a shorter window as the
+ledger trims older records in batches after 50,000 closed intervals and
+limit changes. Check `coverage.availableSince` and `coverage.untilExclusive`
+for the recorded window. Buckets cover only the overlap. A wholly unrecorded
+range returns an empty `buckets` array. `coverage.truncated` is true when
+part of the range falls outside the window or more agents remain to page.
+
 ### Analytics and webhooks
 
 `POST /v3/analytics/sql` and `query_sql` default to the [v3 SQL schema](../../v2/docs/ANALYTICS_SQL.md).
@@ -254,8 +319,9 @@ delete defaults that use them, or to create or fork a session that inherits them
 This includes credential references for MCP servers and GitHub repositories.
 
 Session tokens cannot query team data or manage webhooks. People, profile,
-billing, limits and usage require a team key. OAuth SQL uses the same column
-restrictions as v2.
+billing, limits and usage require a team key. For slot history, use a full-access
+team key or an OAuth token with the `agents` grant. OAuth SQL uses the same
+column restrictions as v2.
 
 HTTP errors have `error.code` and `error.message`. A missing agent returns
 `404 agent_not_found`, a missing session `404 session_not_found`.
@@ -307,6 +373,7 @@ MCP omits session tokens. The OpenAPI operation IDs match the tool names.
 | `PATCH /v3/webhooks/{id}` | `update_webhook` | Change or pause a subscription |
 | `POST /v3/webhooks/{id}/test` | `test_webhook` | Send a webhook test |
 | `DELETE /v3/webhooks/{id}` | `delete_webhook` | Delete a subscription |
+| `GET /v3/slots/history` | `get_slot_history` | Read slot and queue counts at peak demand and time at the limit |
 | `POST /v3/agents` | `create_agent` | Create an agent |
 | `GET /v3/agents` | `list_agents` | List agents |
 | `GET /v3/agents/{agent}` | `get_agent` | Read defaults |

@@ -1,5 +1,6 @@
 // TenantDO schema (ensureSql) and alarm jobs.
 // Moved verbatim from the TenantDO class: each function takes the instance as `t` (see ./context.ts).
+import { ensureSlotLedger } from "./slot-ledger.ts";
 import { ensureIdentities } from "./v3-schema.ts";
 import { ensureGoalsSchema, ensureUsersSchema } from "./obs-schema.ts";
 import type { Tenant } from "./context.ts";
@@ -500,6 +501,7 @@ export function ensureSql(t: Tenant): void {
     ["entry_kind", "TEXT"], ["queue_position", "INTEGER"], ["retry_after_ms", "INTEGER"], ["actor", "TEXT"],
   ]);
   ensureAdmissionQueueSchema(sql);
+  ensureSlotLedger(sql);
   ensureObsOutboxSchema(sql);
   t.schemaReady = true;
   if (t.runningJobs.size === 0 && typeof t.ctx.storage.getAlarm === "function") {

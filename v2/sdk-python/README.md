@@ -29,6 +29,7 @@ with CamelRun() as client:
     calls = client.list_session_calls(session["id"], run["id"])
     events = client.list_events(session["id"], run_id=run["id"])
     history = client.get_history(session["id"])
+    slots = client.get_slot_history(agent=agent["id"], bucket_ms=3_600_000)
 ```
 
 Use an `agent_` ID or slug for an agent and an `agt_` ID or key for a session.

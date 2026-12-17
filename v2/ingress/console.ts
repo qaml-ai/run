@@ -496,7 +496,7 @@ function isSameOriginMutation(request: Request, url: URL): boolean {
 function isV3ConsoleRead(method: string, path: string) {
   if (method === "POST") return path === "/v3/analytics/sql";
   return (method === "GET" || method === "HEAD") &&
-    /^\/v3\/(?:agents|sessions|runs|people|goals|events|admission-events|me|limits|billing|usage|experiments|webhooks|issues)(?:\/|$)/.test(path);
+    /^\/v3\/(?:agents|sessions|runs|people|goals|events|admission-events|slots|me|limits|billing|usage|experiments|webhooks|issues)(?:\/|$)/.test(path);
 }
 
 function jsonError(status: number, code: string, message: string,

@@ -377,6 +377,9 @@ export class TenantDO extends DurableObject<Env> {
     return (await loadV3()).completeV3Session(tenant(this), id, requestHash);
   }
   async getV3Session(idOrKey: string) { return (await loadV3()).getV3Session(tenant(this), idOrKey); }
+  async getSlotHistory(query: import("./tenant/slot-history.ts").SlotHistoryQuery) {
+    return (await import("./tenant/slot-history.ts")).slotHistory(tenant(this), query);
+  }
   async listV3Sessions(opts: v3.V3ListOptions) { return (await loadV3()).listV3Sessions(tenant(this), opts); }
   async v3RunSession(runId: string) { return (await loadV3()).v3RunSession(tenant(this), runId); }
   authorizeAndPrepareSession(params: PrepareAgentParams, opts: v3.V3SessionOptions): Promise<PreparedAgent> {

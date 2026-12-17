@@ -727,6 +727,32 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
     }
   });
 
+  await t.test("slot history excludes the pause and counts the resumed segment of the same run", async () => {
+    // Test without a follow-up. A locally queued turn can hold its own lease on this session.
+    const { api } = await tenant();
+    const s = await api("/v3/sessions", "POST", { key: "approval", builtins: ["human"], model: "mock/default" });
+    const path = `/v3/sessions/${s.id}`;
+    const slots = `/v3/slots/history?agent=${s.agentId}&bucketMs=86400000`;
+    const waiting = await api(path + "/messages", "POST", {
+      prompt: 'Choose [CALL:ask_human {"question":"A or B?"}]', wait: true,
+    });
+    assert.equal(waiting.status, "input_required");
+    const [before] = (await api(slots)).buckets;
+    assert.equal(before.agentId, s.agentId);
+    assert.equal(before.running, 1);
+    const input = (await api(path + "/inputs")).runs[0].inputs[0];
+    const [paused] = (await api(slots + `&since=${before.end - 1}`)).buckets;
+    assert.equal(paused.running, 0);
+    assert.equal(paused.queued, 0);
+    const answered = await api(path + `/inputs/${input.id}`, "POST", { answer: "A", wait: true });
+    assert.equal(answered.status, "completed");
+    assert.equal(answered.id, waiting.id);
+    const [resumed] = (await api(slots + `&since=${paused.end - 1}`)).buckets;
+    assert.equal(resumed.running, 1);
+    assert.equal(resumed.queued, 0);
+    assert.equal(resumed.limitScope, "tenant");
+  });
+
   await t.test("state follows open work, including a queued run behind a human input", async () => {
     const { api, rejects } = await tenant();
     const s = await api("/v3/sessions", "POST", { key: "chat", builtins: ["human"], model: "mock/default" });

@@ -267,6 +267,21 @@ test("admission queue: cancel queued agent run, abort queued run, and idempotenc
   assert.equal(r1Dup.json.id, r1.json.id);
   assert.equal((await api(owner.apiKey, "/v2/me")).json.busyAgents.queued, 3);
 
+  // Only the synthetic holder has a lease. All three runs have startedAt but are still waiting.
+  const slots = async (since: number, until?: number) => {
+    const path = `/v3/slots/history?since=${since}` + (until === undefined ? "" : `&until=${until}`);
+    const res = await api(owner.apiKey, path);
+    assert.equal(res.status, 200, JSON.stringify(res.json));
+    assert.equal(res.json.buckets.length, 1);
+    return res.json.buckets[0];
+  };
+  const full = await slots(r3.json.queuedAt);
+  assert.equal(full.running, 1);
+  assert.equal(full.limit, 1);
+  assert.equal(full.queued, 3);
+  assert.deepEqual(full.queuedByCause, { concurrency: 3, rate_limit: 0 });
+  assert.equal(full.atLimitMs, full.end - full.start);
+
   // Cancel q2 directly via POST /v2/agents/:key/runs/:runId/cancel.
   const cancelRes = await api(owner.apiKey, `/v2/agents/q2/runs/${r2.json.id}/cancel`, { method: "POST" });
   assert.equal(cancelRes.status, 200, JSON.stringify(cancelRes.json));
@@ -274,6 +289,8 @@ test("admission queue: cancel queued agent run, abort queued run, and idempotenc
 
   // Queue depth drops to 2 and q3 moves up to position 2!
   assert.equal((await api(owner.apiKey, "/v2/me")).json.busyAgents.queued, 2);
+  // Mark this instant on the tenant clock for replay once the queue and holder are gone.
+  const afterCancel = (await slots(r3.json.queuedAt)).end - 1;
   const r3View = await api(owner.apiKey, `/v2/agents/q3/runs/${r3.json.id}`);
   assert.equal(r3View.json.status, "queued");
   assert.equal(r3View.json.queuePosition, 2);
@@ -291,6 +308,17 @@ test("admission queue: cancel queued agent run, abort queued run, and idempotenc
   const q3Done = await pollUntilTerminal(api, owner.apiKey, `/v2/agents/q3/runs/${r3.json.id}`);
   assert.equal(q3Done.status, "completed");
   assert.match(q3Done.text, /third/);
+  const replay = await slots(afterCancel, afterCancel);
+  assert.equal(replay.running, 1);
+  assert.equal(replay.queued, 2);
+  assert.deepEqual(replay.queuedByCause, { concurrency: 2, rate_limit: 0 });
+  assert.equal(replay.atLimitMs, 1);
+  assert.deepEqual(await slots(full.start, full.end - 1), full);
+  // Only q1's abort and q3's dequeue change these counts. The blocker
+  // hands its slot straight to q3, with no gap or overlap between leases.
+  const handoff = await slots(afterCancel, q3Done.endedAt - 1);
+  assert.equal(handoff.transitions, 2);
+  assert.equal(handoff.atLimitMs, handoff.end - handoff.start);
 
   // Cancelled runs stayed cancelled.
   assert.equal((await api(owner.apiKey, `/v2/agents/q1/runs/${r1.json.id}`)).json.status, "cancelled");
@@ -1182,6 +1210,12 @@ test("admission queue: rate-limit expiry fails async and sync runs and returns 4
   assert.equal(stateless.status, 408);
   assert.equal(stateless.json.error.code, "admission_queue_timeout");
   await empty();
+  const history = await api(apiKey, "/v3/slots/history?bucketMs=86400000");
+  assert.equal(history.status, 200);
+  const [peak] = history.json.buckets;
+  assert.equal(peak.running, 0);
+  assert.equal(peak.queued, 1);
+  assert.deepEqual(peak.queuedByCause, { concurrency: 0, rate_limit: 1 });
 });
 
 test("admission queue: stateless runs release leases after refill and leave the queue on client abort", { timeout: 60_000 }, async t => {

@@ -134,7 +134,30 @@ test("v3 console reads reuse the tenant index and preserve customer data across 
     assert.equal((await tool("summarize_admission", { groupBy: "session", days: 1 })).scope.tenantId, tenantId);
   });
 
-  for (const path of ["people", "people/shopper", "goals", "goals/sale", "events", "admission-events", "admission-events/summary"]) {
+  await t.test("slot history has matching REST and MCP reads, coverage and bounds", async () => {
+    const path = "/v3/slots/history";
+    const empty = await api(path + "?since=10&until=20");
+    assert.equal(empty.coverage.sampled, false);
+    assert.equal(empty.coverage.truncated, true);
+    assert.deepEqual(empty.scope.timeRange, { since: 10, untilExclusive: 21 });
+    assert.deepEqual(empty.buckets, []);
+    const since = empty.coverage.availableSince;
+    const args = { since, until: since, bucketMs: 1, agent: session.agentId, groupBy: "agent" };
+    const page = await tool("get_slot_history", args);
+    const rest = await api(path + "?" + new URLSearchParams(Object.entries(args).map(([k, v]) => [k, String(v)])));
+    assert.deepEqual(page.scope, rest.scope);
+    assert.deepEqual(page.buckets, rest.buckets);
+    assert.equal(page.buckets[0].agentId, session.agentId);
+    assert.equal(page.buckets[0].running, 0);
+    assert.equal(page.coverage.truncated, false);
+    assert.equal(page.nextCursor, null);
+    for (const invalid of ["since=tomorrow", "since=100&until=90", "bucketMs=0", "bucketMs=1.5", "since=0&until=288&bucketMs=1",
+      "groupBy=session", "agent=", "cursor=unknown"]) {
+      await api(path + "?" + invalid, "GET", undefined, 400);
+    }
+  });
+
+  for (const path of ["slots/history", "people", "people/shopper", "goals", "goals/sale", "events", "admission-events", "admission-events/summary"]) {
     await api("/v3/" + path, "GET", undefined, 403, session.sessionToken);
   }
 });

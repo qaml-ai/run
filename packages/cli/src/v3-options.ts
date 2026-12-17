@@ -50,6 +50,11 @@ export function optionHelp(op: V3Operation) {
   if (fields[op]?.handoffTools) lines.push("Use --handoff-tools transfer,escalate to tag tools, or --handoff-tools '[]' to clear the list.");
   if (fields[op]?.handedOff) lines.push("Filter by acknowledged handoff with --handed-off or --no-handed-off. Omit for both.");
   if (cursorField(op)) lines.push("Use --cursor to resume, --all to follow nextCursor (JSON array of pages).");
+  if (op === "get_slot_history") lines.push(
+    "Defaults to the last 24 hours in hourly buckets. Use inclusive ISO times,",
+    "epoch milliseconds or a duration like --since 24h.",
+    "Use --group-by tenant or agent. --agent accepts an ID, slug or unassigned.",
+  );
   if (op === "start_run" || op === "send_message") lines.push("Use --stream to submit once and follow the run to completion or input.");
   if (op === "list_events") lines.push("-f, --follow polls for new events. With --run-id it stops when the run ends.");
   if (op === "get_run" || op === "get_session_run") lines.push("-f, --follow replays events and follows the run to completion or input.");
@@ -100,7 +105,7 @@ function parseValue(name: string, kind: Fields[string], text: string): unknown {
   }
   if (kind === "sequence" && text === "latest") return text;
   const value = Number(text);
-  const positive = name === "limit" || name === "before";
+  const positive = name === "limit" || name === "before" || name === "bucket-ms";
   if (!text.trim() || !Number.isFinite(value) || value < 0 ||
       (kind !== "number" && !Number.isSafeInteger(value)) || (positive && value === 0)) {
     throw new Error(`Invalid --${name}: expected ${positive ? "a positive integer" : kind === "number" ? "a non-negative number" : "a non-negative integer"}`);
@@ -134,11 +139,13 @@ export function requestOptions(op: V3Operation, flags: Flags, words: string[]) {
     const raw = flags[name];
     const negative = flags["no-" + name];
     if (raw === undefined && !negative) continue;
+    if (op === "get_slot_history" && Object.hasOwn(query, field)) throw new Error(`Specify ${field} only once`);
     if (negative && raw) throw new Error(`Choose either --${name} or --no-${name}`);
     const value = kind === "boolean" ? !negative : parseValue(name, kind, String(raw));
     if (!write) query[field] = String(value);
     else body[field] = value;
   }
+  if (op === "get_slot_history" && query.agent !== undefined) query.groupBy ??= "agent";
   // A named retry key goes in the header and overrides the file. Otherwise
   // preserve raw bodies exactly, since retries compare their canonical hash.
   let idempotencyKey: string | undefined;

@@ -26,6 +26,7 @@ const run = await client.runs.start(session.id, { prompt: "What is a session?", 
 const { calls } = await client.calls.listForSession(session.id, run.id);
 const { events, nextAfter } = await client.sessions.events(session.id, { after: 0 });
 const { messages } = await client.sessions.history(session.id, { before: "latest" });
+const { buckets, coverage } = await client.slots.history({ agent: agent.id, bucketMs: 3_600_000 });
 ```
 
 For inline creation, omit `agent` in `client.sessions.create({ key: "ticket-42", instructions: "Answer briefly." })`.

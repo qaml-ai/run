@@ -267,6 +267,14 @@ async function perform(c: Ctx, op: V3Operation, core: Core): Promise<Response> {
   }
   const tenant = getTenantStub(c.env, auth.tenantId);
   const [method, template] = v3Routes[op];
+  if (op === "get_slot_history") {
+    assertTenantScope(auth, "agent:read");
+    // Hono's query object has a null prototype. Send only the supported fields over RPC.
+    const { since, until, bucketMs, groupBy, agent, cursor } = c.req.query();
+    const data = await callTenantRpcOrPending("getSlotHistory", () =>
+      tenant.getSlotHistory({ since, until, bucketMs, groupBy, agent, cursor }));
+    return c.json(readMetadata(op, c.req, data));
+  }
   if (op === "query_sql") {
     assertTenantScope(auth, "agent:read");
     const result = await executeAnalyticsSql(c.env, auth.tenantId, await c.req.json().catch(() => null), {
