@@ -13,6 +13,22 @@ import { main } from "../src/cli.ts";
 import { parseV3, requestOptions } from "../src/v3-options.ts";
 
 describe("v3 command options", () => {
+  it("sets, clears or inherits handoff tools on agents and new sessions", () => {
+    for (const op of ["create_agent", "replace_agent", "update_agent", "create_session"] as const) {
+      const options = (...args: string[]) => requestOptions(op, parseV3(args).flags, []).body!;
+      assert.deepEqual(options("--handoff-tools", "transfer,escalate").handoffTools, ["transfer", "escalate"]);
+      assert.deepEqual(options("--handoff-tools", "[]").handoffTools, []);
+      assert.ok(!("handoffTools" in options()));
+    }
+    for (const op of ["list_runs", "summarize_runs"] as const) {
+      const query = (...args: string[]) => requestOptions(op, parseV3(args).flags, []).query;
+      assert.deepEqual(query("--handed-off"), { handedOff: "true" });
+      assert.deepEqual(query("--no-handed-off"), { handedOff: "false" });
+      assert.ok(!("handedOff" in query()));
+      assert.throws(() => query("--handed-off", "--no-handed-off"), /Choose either/);
+    }
+  });
+
   it("converts typed defaults and preserves nested JSON, false and zero", () => {
     const { flags } = parseV3(["--data", '{"instructions":"first"}', "--instructions", "second",
       "--skills", "a,b", "--tools", '[{"name":"report"}]', "--credentials", '[{"credential":"workspace"}]',
@@ -70,10 +86,19 @@ describe("v3 CLI and HTTP", () => {
     if (path === "/v3/sessions") {
       if (req.method === "POST") res.end(JSON.stringify({ id: "s", state: "idle", sessionToken: "hidden" }));
       else res.end(JSON.stringify({
-        sessions: query.cursor ? [{ key: "ticket-41", state: "waiting" }] : [],
+        sessions: query.cursor ? [{ key: "ticket-41", state: "waiting", handedOff: false, handoffTools: ["transfer"] }] : [],
         scope: { filters: { state: query.state } }, coverage: { sampled: false, truncated: !query.cursor },
         nextCursor: query.cursor ? null : "a+/= &",
       }));
+      return;
+    }
+    if (path === "/v3/agents" && req.method === "GET") {
+      res.end(JSON.stringify({ agents: [{ slug: "desk", config: { handoffTools: ["transfer"] } }] }));
+      return;
+    }
+    if (path === "/v3/runs") {
+      res.end(JSON.stringify({ runs: [{ id: "r", status: "completed", handedOff: true,
+        handoff: { tool: "transfer", callId: "c", at: 123 } }], nextCursor: null }));
       return;
     }
     if (path === "/v3/people") {
@@ -129,6 +154,24 @@ describe("v3 CLI and HTTP", () => {
     assert.match(result.out, /nextCursor.*loop/);
     assert.equal(JSON.parse((await cli(["people", "list"], {}, false)).out).people[0].id, "Ada");
     assert.equal(JSON.parse((await cli(["people", "list", "--json"])).out).nextCursor, "loop");
+  });
+
+  it("sends handoff settings and filters over HTTP and shows receipts in tables and JSON", async () => {
+    const update = await cli(["agents", "update", "desk", "--handoff-tools", "transfer"]);
+    assert.equal(update.code, 0, update.err);
+    assert.equal(requests.at(-1)!.method, "PATCH");
+    assert.deepEqual(requests.at(-1)!.body, { handoffTools: ["transfer"] });
+    assert.match((await cli(["agents", "list"])).out, /handoffTools.*\ndesk.*transfer/);
+    assert.match((await cli(["sessions", "list", "--cursor", "next"])).out, /handedOff.*handoffTools.*\nticket-41.*false.*transfer/);
+    const runs = await cli(["runs", "list", "--handed-off"]);
+    assert.equal(runs.code, 0, runs.err);
+    assert.deepEqual(requests.at(-1)!.query, { handedOff: "true" });
+    assert.match(runs.out, /handedOff.*handoff.*\nr.*true.*transfer/);
+    const record = JSON.parse((await cli(["runs", "list", "--json"])).out).runs[0];
+    assert.deepEqual(record.handoff, { tool: "transfer", callId: "c", at: 123 });
+    const summary = await cli(["runs", "summary", "--no-handed-off", "--group-by", "session"]);
+    assert.equal(summary.code, 0, summary.err);
+    assert.deepEqual(requests.at(-1)!.query, { handedOff: "false", groupBy: "session" });
   });
 
   it("resumes history backwards and uses the response and artifact offsets for --all", async () => {

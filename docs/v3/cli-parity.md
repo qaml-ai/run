@@ -1,7 +1,7 @@
 # Hosted v3 MCP and the CLI
 
-All 65 hosted tools have a distinct CLI command. The names already existed at
-`beb69d85e`. Of those commands, 20 used raw queries for filters or pagination,
+All 65 hosted tools at `3a776a0df` have a distinct CLI command. Before this change,
+20 used raw queries for filters or pagination,
 21 used JSON bodies for inputs, and 24 needed only path arguments or confirmation.
 The CLI now offers command-specific help, named flags, readable terminal output
 and JSON for scripts. No tool is excluded.
@@ -38,15 +38,15 @@ accepts `--json`. Raw `--query`, `--config` and `--data` still work.
 | `update_webhook` | `camelrun v3 webhooks update <id>` | Body | `--no-enabled` or `--events` / `--webhook-url` with `--yes` |
 | `test_webhook` | `camelrun v3 webhooks test <id>` | Direct | Send a test delivery |
 | `delete_webhook` | `camelrun v3 webhooks delete <id> --yes` | Direct | Confirmed deletion |
-| `create_agent` | `camelrun v3 agents create` | Body | `--slug`, `--name`, `--instructions`, `--model` |
-| `list_agents` | `camelrun v3 agents list` | Direct | Agent table |
+| `create_agent` | `camelrun v3 agents create` | Body | `--slug`, `--name`, `--instructions`, `--model`, `--handoff-tools` |
+| `list_agents` | `camelrun v3 agents list` | Direct | Agent table with configured handoff tools |
 | `get_agent` | `camelrun v3 agents get <agent>` | Direct | Defaults and revision |
-| `replace_agent` | `camelrun v3 agents replace <agent>` | Body | Full defaults from file or flags |
-| `update_agent` | `camelrun v3 agents update <agent>` | Body | Selected defaults or `--name` |
+| `replace_agent` | `camelrun v3 agents replace <agent>` | Body | Full defaults including `--handoff-tools` |
+| `update_agent` | `camelrun v3 agents update <agent>` | Body | Selected defaults, `--name`, `--handoff-tools '[]'` to clear |
 | `delete_agent` | `camelrun v3 agents delete <agent> --yes` | Direct | Confirmed deletion, sessions kept |
-| `create_session` | `camelrun v3 sessions create` | Body + retry key | `--agent`, `--key`, inline defaults, `--idempotency-key` |
+| `create_session` | `camelrun v3 sessions create` | Body + retry key | `--agent`, `--key`, `--handoff-tools`, `--idempotency-key` |
 | `list_sessions` | `camelrun v3 sessions list` | Query | `--agent`, `--state`, `--person`, `--include-system`, `--all` |
-| `get_session` | `camelrun v3 sessions get <session>` | Direct | Settings and state |
+| `get_session` | `camelrun v3 sessions get <session>` | Direct | Settings, state and latest indexed `handedOff` |
 | `delete_session` | `camelrun v3 sessions delete <session> --yes` | Query | `--keep-repo` |
 | `get_session_deletion` | `camelrun v3 sessions deletion <session>` | Direct | Deletion progress |
 | `update_session_model` | `camelrun v3 sessions model <session>` | Body | `--model`, `--expected-model`, `--key-scope` |
@@ -54,7 +54,7 @@ accepts `--json`. Raw `--query`, `--config` and `--data` still work.
 | `ensure_session_repo` | `camelrun v3 sessions repo <session>` | Direct | Repository details |
 | `send_message` | `camelrun v3 sessions message <session> <prompt>` | Body + retry key | `--files`, `--actor`, `--wait` or `--stream` |
 | `start_run` | `camelrun v3 sessions run <session> <prompt>` | Body + retry key | `--output-schema`, `--no-wait`, `--stream` |
-| `list_session_runs` | `camelrun v3 sessions runs <session>` | Direct | Open and recent runs |
+| `list_session_runs` | `camelrun v3 sessions runs <session>` | Direct | Open and recent runs with handoff receipts |
 | `get_session_run` | `camelrun v3 sessions get-run <session> <runId>` | Query | `--by`, `--include`, `--response-offset`, `--all` or `--follow` |
 | `list_session_calls` | `camelrun v3 sessions calls <session> <runId>` | Query | `--response-offset`, `--all` |
 | `get_session_run_artifacts` | `camelrun v3 sessions artifacts <session> <runId>` | Query | `--kind`, `--branch`, `--offset`, `--all` |
@@ -77,20 +77,41 @@ accepts `--json`. Raw `--query`, `--config` and `--data` still work.
 | `list_issues` | `camelrun v3 issues list` | Query | `--state`, `--agent`, `--recovered`, `--all` |
 | `get_issue` | `camelrun v3 issues get <id>` | Direct | State and history |
 | `update_issue` | `camelrun v3 issues update <id>` | Body | `--state open`, `--state ignored` or `--state resolved` |
-| `list_runs` | `camelrun v3 runs list` | Query | `--agent-id`, `--status`, `--person-id`, `--all` |
-| `summarize_runs` | `camelrun v3 runs summary` | Query | `--group-by`, `--days`, run filters |
+| `list_runs` | `camelrun v3 runs list` | Query | `--agent-id`, `--status`, `--person-id`, `--handed-off`, `--all` |
+| `summarize_runs` | `camelrun v3 runs summary` | Query | `--group-by`, `--days`, `--handed-off` or `--no-handed-off` |
 | `get_run` | `camelrun v3 runs get <runId>` | Query | `--include`, `--all` or `--follow` |
 | `list_calls` | `camelrun v3 runs calls <runId>` | Query | `--response-offset`, `--all` |
 | `get_run_artifacts` | `camelrun v3 runs artifacts <runId>` | Query | `--kind`, `--mount-path`, `--offset`, `--limit`, `--all` |
 | `cancel_run` | `camelrun v3 runs cancel <runId>` | Direct | Run status |
 
+## Tool handoffs
+
+#2073 added fields to existing tools. `--handoff-tools` takes comma-separated
+names or a JSON array of tools already available to the agent. A new session
+inherits the agent's list unless you override it. Use `--handoff-tools '[]'` to clear it.
+
+```sh
+camelrun v3 agents update help --handoff-tools transfer_to_support
+camelrun v3 sessions create --agent help --key ticket-42
+camelrun v3 runs list --handed-off --all --json
+camelrun v3 runs summary --no-handed-off --group-by session
+```
+
+Omit the filter to include both groups. The CLI uses the server's `handedOff`
+value. An acknowledged handoff that ends the run successfully has a `handoff`
+receipt with the tool name, call ID and end time. A session reflects its latest
+indexed run. See [handoff semantics](README.md#handoffs).
+
 ## Boundaries and checks
 
 The [Worker manifest](../../v2/worker/src/v3-routes.ts) drives both REST registration
 and [hosted v3 tools](../../v2/worker/src/v3-mcp.ts). The [MCP integration test](../../v2/tests/v3-mcp.test.ts)
-compares it with live `tools/list` in workerd. The [CLI guard](../../packages/cli/test/v3-parity.test.ts)
+checks live `tools/list` in workerd against that registry and checks the input
+schemas against the [CLI field table](../../packages/cli/src/v3-fields.ts).
+Path parameters are positional. Webhook confirmation uses `--yes`. The [CLI guard](../../packages/cli/test/v3-parity.test.ts)
 compares the SDK routes and CLI commands with that manifest and checks each help page
-and audit row. New tools need commands in the same change.
+and audit row. It verifies that the parser accepts the flags shown in help.
+New tools and inputs need CLI support in the same change.
 
 The SQL and webhook schema work in #2057 and #2058 feeds the v3 contract from
 #2060, #2069 and #2078. The CLI uses the REST responses, including full SQL rows.

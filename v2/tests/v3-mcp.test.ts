@@ -1,11 +1,19 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
+import { fields as cliFields } from "../../packages/cli/src/v3-fields.ts";
 import { approveConsent, mcpPost, ORIGIN, pkce, readMcp, registerConsentRequest, startOnboardingStack, teamBrowser, tokenRequest } from "./helpers/onboarding.ts";
 import { parseMcpToolResult } from "./helpers/mcp-client.ts";
 import { until } from "./helpers/run-report.ts";
 import { v3Routes } from "../worker/src/v3-routes.ts";
 import { AGENT_PREFIX, STATUS, v3ErrorCode } from "../worker/src/v3/model.ts";
+
+// Check the live schema, including inputs inherited from shared config. Nullable
+// selectors can have a union with null instead of a single type.
+function inputTypes(schema: unknown): string[] {
+  const { type, anyOf } = schema as { type?: string | string[]; anyOf?: unknown[] };
+  return anyOf?.flatMap(inputTypes) ?? (Array.isArray(type) ? type : type ? [type] : []);
+}
 
 test("hosted MCP separates the v3 agent and session catalog from v2", async (t) => {
   const stack = await startOnboardingStack(t);
@@ -32,10 +40,28 @@ test("hosted MCP separates the v3 agent and session catalog from v2", async (t) 
   assert.deepEqual(catalog.map(tool => tool.name).sort(), Object.keys(v3Routes).sort());
   for (const [name, [, path]] of Object.entries(v3Routes)) {
     const tool = catalog.find(item => item.name === name)!;
-    for (const [, param] of path.matchAll(/:(\w+)/g)) {
-      assert.ok(tool.inputSchema.required?.includes(param!), `${name} must accept ${param}`);
+    const params = new Set(Array.from(path.matchAll(/:(\w+)/g), m => m[1]!));
+    for (const param of params) {
+      assert.ok(tool.inputSchema.required?.includes(param), `${name} must accept ${param}`);
     }
     const fields = tool.inputSchema.properties;
+    for (const [field, schema] of Object.entries(fields)) {
+      if (params.has(field)) continue; // Required positionals in the CLI.
+      if (field === "confirm" && ["create_webhook", "update_webhook", "delete_webhook"].includes(name)) continue; // --yes
+      if (name === "get_run" && field === "by") continue; // Flat REST lookups discard by. Use sessions get-run.
+      const kind = cliFields[name]?.[field];
+      const label = `Missing or incompatible CLI flag for ${name}.${field}`;
+      assert.ok(kind, label);
+      const types = inputTypes(schema).filter(type => type !== "null");
+      if (types.length === 1) {
+        switch (types[0]) {
+          case "boolean": assert.equal(kind, "boolean", label); break;
+          case "array": assert.ok(kind === "list" || kind === "json", label); break;
+          case "number": case "integer": assert.ok(kind === "number" || kind === "integer", label); break;
+          case "string": assert.ok(kind === "text" || kind === "json", label); break;
+        }
+      }
+    }
     if (name === "list_sessions") assert.ok("state" in fields && !("status" in fields));
     if (name === "list_runs" || name === "summarize_runs") {
       for (const field of ["agent", "agentId", "agentSlug", "status", "personId", "handedOff"]) assert.ok(field in fields, name + "." + field);

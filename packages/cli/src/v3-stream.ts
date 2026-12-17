@@ -12,6 +12,11 @@ interface EventPage {
   coverage: unknown;
 }
 
+type StreamRun = Pick<Run, "id" | "status" | "error" | "text"> & {
+  handedOff?: boolean;
+  handoff?: { tool: string; callId: string; at: number };
+};
+
 // Keep the preview, tool names and replies safe to write directly to a terminal.
 export function plain(text: string) {
   return text.replace(/[\p{Cc}]/gu, char => char === "\n" || char === "\t" ? char : "");
@@ -39,7 +44,7 @@ export async function streamV3(client: CamelRunV3, session: string, options: {
     ...io, write: text => io.write(plain(text)), err: text => io.err(plain(text)),
     preview: text => io.preview?.(plain(text)),
   }, json);
-  let run = options.run as Pick<Run, "id" | "status" | "error" | "text"> | undefined;
+  let run = options.run as StreamRun | undefined;
   let first = true;
   try {
     for (;;) {
@@ -71,7 +76,7 @@ export async function streamV3(client: CamelRunV3, session: string, options: {
         // A terminal event can predate the run update, or fall outside the replay window.
         // If settlement raced this poll, drain the events written since it before exiting.
         // We now have a run ID even when the original lookup used by=idempotency-key.
-        const { sessionToken: _, ...current } = await client.request<Run & { sessionToken?: string }>("get_session_run", {
+        const { sessionToken: _, ...current } = await client.request<StreamRun & { sessionToken?: string }>("get_session_run", {
           params: { session, runId },
           query: options.run ? { include: query?.include, responseOffset: query?.responseOffset } : undefined,
         });
@@ -88,6 +93,10 @@ export async function streamV3(client: CamelRunV3, session: string, options: {
     display?.finish(run);
   }
   if (display && json) io.out(JSON.stringify({ type: "run", run }));
+  if (!json && run.handedOff === true && run.handoff) {
+    const { tool, callId, at } = run.handoff;
+    io.err(plain(`Run ${run.id} handed off via ${tool} (call ${callId}, ${new Date(at).toUTCString()})`));
+  }
   if (!json && run.status !== "completed") {
     io.err(plain(`Run ${run.id}: ${run.status}${run.error ? `: ${errorText(run)}` : ""}`));
   }

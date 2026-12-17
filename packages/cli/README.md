@@ -71,6 +71,13 @@ Use `--yes` for deletes and when setting `--webhook-url` or `--events`.
 The original raw webhook body syntax still works. The CLI omits session tokens
 and generated webhook signing secrets.
 
+**Handoffs.** On agent create, update or replace and on session creation,
+`--handoff-tools transfer_to_support,escalate` tags existing tools.
+Use `--handoff-tools '[]'` to clear the list. Filter `runs list` or `runs summary`
+with `--handed-off` or `--no-handed-off`. Omit the filter for both. A successful
+handoff includes a receipt with the tool, call ID and time. Session status
+reflects the latest indexed run.
+
 **Pages.** Reads show `scope`, `coverage` and `nextCursor`. Where supported, use
 `--limit` for page size and `--cursor` to resume with the same filters. For
 backward history, pass the cursor to `--before`. Use `--all` to follow every

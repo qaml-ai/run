@@ -1,92 +1,13 @@
 import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { v3Routes, type V3Operation } from "@camelai/run/v3";
-
-// Only describe CLI syntax here. The API validates the actual configs, filters and limits.
-type Fields = Record<string, "text" | "number" | "integer" | "boolean" | "json" | "list" | "sequence" | "answer">;
-const defaults: Fields = {
-  model: "text", instructions: "text", thinkingLevel: "text", language: "text", builtins: "list",
-  builtinTools: "list", skills: "list", tools: "json", mcpServers: "json", approvalRequired: "list",
-  toolIdentity: "json", queue: "json", dreaming: "json", compactThresholdTokens: "integer",
-  compactOnIdle: "json", history: "json", browser: "json", search: "json", webProviders: "json",
-  webTools: "json", workspace: "json", sandbox: "json", network: "json", memoryStores: "json",
-  historyStores: "json", delegateRoster: "json", delegate: "json", workflowRoster: "json",
-  verify: "json", credentials: "json", githubRepos: "json", runLimits: "json", spendLimitUsd: "number",
-  idleTtlSeconds: "integer", repoId: "text", branch: "text", keyScope: "text",
-};
-const run: Fields = {
-  prompt: "text", wait: "boolean", idempotencyKey: "text", actor: "text", spendLimitUsd: "number",
-  outputSchema: "json", files: "json", maxSteps: "integer",
-};
-const page: Fields = { limit: "integer", cursor: "text" };
-const range: Fields = { since: "text", until: "text", limit: "integer" };
-const goal: Fields = { goal: "text", goalHit: "boolean" };
-const admission: Fields = { ...range, session: "text", actor: "text", origin: "text", kind: "text" };
-const filters: Fields = {
-  session: "text", agent: "text", agentId: "text", agentSlug: "text", status: "text", model: "text",
-  actor: "text", userId: "text", personId: "text", personFirstSeenSince: "text", personFirstSeenUntil: "text",
-  tool: "text", errorCode: "text", errorLayer: "text", errorCategory: "text", configHash: "text", ...range, ...goal,
-};
-const calls: Fields = { responseOffset: "integer" };
-const detail: Fields = { ...calls, include: "text" };
-const artifacts: Fields = { kind: "text", branch: "text", base: "text", mountPath: "text", offset: "integer", limit: "integer" };
-const context: Fields = { summary: "text", keepLast: "integer" };
-const fields: Partial<Record<V3Operation, Fields>> = {
-  get_billing: { ...page, detail: "boolean" },
-  get_usage: { days: "integer", by: "text", session: "text", limit: "integer" },
-  list_people: {
-    ...page, ...range, ...goal, seen: "text", firstSeenSince: "text", firstSeenUntil: "text",
-    lastSeenSince: "text", lastSeenUntil: "text",
-  },
-  list_goals: { session: "text", enabled: "boolean" },
-  list_customer_events: { ...range, ...page, name: "text", actor: "text", personId: "text", session: "text", runId: "text" },
-  list_admission_events: { ...admission, cursor: "text", errorCode: "text" },
-  summarize_admission: { ...admission, days: "integer", groupBy: "text" },
-  query_sql: { sql: "text", limit: "integer", schemaVersion: "text" },
-  create_webhook: { url: "text", events: "list", schemaVersion: "text" },
-  update_webhook: { url: "text", events: "list", enabled: "boolean" },
-  create_agent: { slug: "text", name: "text", ...defaults },
-  update_agent: { name: "text", ...defaults },
-  replace_agent: { name: "text", ...defaults },
-  create_session: { key: "text", agent: "text", idempotencyKey: "text", prompt: "text", ...defaults },
-  list_sessions: {
-    ...page, agent: "text", state: "text", includeSystem: "boolean", order: "text", prefix: "text",
-    channel: "text", personId: "text", person: "text", email: "text",
-  },
-  delete_session: { keepRepo: "boolean" },
-  update_session_model: { model: "text", expectedModel: "text", keyScope: "text" },
-  update_session_spend_limit: { spendLimitUsd: "number", expectedSpendLimitUsd: "number" },
-  send_message: run, start_run: run,
-  get_session_run: { ...detail, by: "text" }, get_run: detail,
-  list_calls: calls, list_session_calls: calls,
-  get_run_artifacts: artifacts, get_session_run_artifacts: artifacts,
-  replay_run: { turn: "integer", atSeq: "integer", overrides: "json", trials: "integer", budget: "json" },
-  abort_session: { keepQueued: "boolean", supersedeInputs: "boolean" },
-  list_events: { runId: "text", after: "sequence" },
-  get_history: { after: "integer", before: "sequence", limit: "integer" },
-  import_history: { messages: "json", append: "boolean", compaction: "json" },
-  compact_session: context, reset_context: context,
-  fork_session: { key: "text", atSeq: "integer", atCommit: "text", forkRepo: "boolean", instructions: "text" },
-  answer_input: { approved: "boolean", answer: "answer", wait: "boolean", message: "text", actor: "text" },
-  create_schedule: {
-    prompt: "text", workflow: "json", intervalSeconds: "integer", cron: "text", runAt: "answer",
-    timeZone: "text", enabled: "boolean",
-  },
-  run_stateless: { input: "text", instructions: "text", model: "text", images: "json", tools: "json", outputSchema: "json" },
-  list_issues: {
-    ...page, ...range, agent: "text", session: "text", personId: "text", actor: "text", state: "text",
-    layer: "text", category: "text", tool: "text", model: "text", recovered: "text", offset: "integer",
-  },
-  update_issue: { state: "text" },
-  list_runs: { ...filters, cursor: "text" },
-  summarize_runs: { ...filters, groupBy: "text", days: "integer" },
-};
+import { fields, type Fields } from "./v3-fields.ts";
 
 export const positional: Partial<Record<V3Operation, string>> = {
   send_message: "prompt", start_run: "prompt", run_stateless: "input", query_sql: "sql",
 };
 
-function flagName(field: string) {
+export function flagName(field: string) {
   // --url always selects the API origin, including when configuring a webhook.
   return field === "url" ? "webhook-url" : field.replace(/[A-Z]/g, c => "-" + c.toLowerCase());
 }
@@ -117,6 +38,8 @@ export function optionHelp(op: V3Operation) {
     if (!lines.length || lines.at(-1)!.length + flag.length > 76) lines.push(flag);
     else lines[lines.length - 1] += "  " + flag;
   }
+  if (fields[op]?.handoffTools) lines.push("Use --handoff-tools transfer,escalate to tag tools, or --handoff-tools '[]' to clear the list.");
+  if (fields[op]?.handedOff) lines.push("Filter by acknowledged handoff with --handed-off or --no-handed-off. Omit for both.");
   if (cursorField(op)) lines.push("Use --cursor to resume, --all to follow nextCursor (JSON array of pages).");
   if (op === "start_run" || op === "send_message") lines.push("Use --stream to submit once and follow the run to completion or input.");
   if (op === "list_events") lines.push("-f, --follow polls for new events. With --run-id it stops when the run ends.");

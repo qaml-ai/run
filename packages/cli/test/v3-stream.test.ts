@@ -92,6 +92,25 @@ describe("camelrun v3 streaming", () => {
     assert.deepEqual(JSON.parse(result.out.at(-1)!), { type: "run", run: settled });
   });
 
+  it("reports only server-confirmed handoffs and preserves the receipt in JSONL", async () => {
+    const receipt = { tool: "transfer", callId: "call_1\x1b", at: Date.UTC(2026, 11, 17) };
+    const settled = { ...run, text: "", handedOff: true, handoff: receipt };
+    const args = ["runs", "get", run.id, "--follow"];
+    const started = { ...run, status: "running" };
+    const page = { events: [{ ...end, type: "run_failed" }], nextAfter: 3, nextCursor: null };
+    const human = await cli(args, [started, page, settled]);
+    assert.equal(human.code, 0, human.err);
+    assert.match(human.err, /run_1 handed off via transfer .*call_1.*17 Dec 2026/);
+    assert.equal(human.err.includes("\x1b"), false);
+    const json = await cli([...args, "--json"], [started, page, settled]);
+    assert.equal(json.code, 0, json.err);
+    assert.equal(json.err, "");
+    assert.deepEqual(JSON.parse(json.out.at(-1)!), { type: "run", run: settled });
+    const unconfirmed = await cli(args, [{ ...settled, handedOff: false }, page]);
+    assert.equal(unconfirmed.code, 0, unconfirmed.err);
+    assert.equal(unconfirmed.err, "");
+  });
+
   it("switches from an idempotency key to the actual run ID when following a session run", async () => {
     const result = await cli(["sessions", "get-run", "ticket", "retry-1", "--follow", "--json",
       "--query", "by=idempotency-key", "--query", "include=responses"], [

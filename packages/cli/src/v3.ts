@@ -137,10 +137,10 @@ function help(op?: V3Operation, resource?: string) {
 const columns: Record<string, string[]> = {
   people: ["id", "aliases", "runsCount", "failedRunsCount", "goalHitsCount"],
   goals: ["slug", "name", "session", "enabled"],
-  agents: ["slug", "name", "id"],
-  sessions: ["key", "id", "sessionKey", "sessionId", "agent", "state", "effectiveModel", "costUsd"],
+  agents: ["slug", "name", "id", "handoffTools"],
+  sessions: ["key", "id", "sessionKey", "sessionId", "agent", "state", "handedOff", "handoffTools", "effectiveModel", "costUsd"],
   experiments: ["id", "sessionKey", "lifecycle", "state"],
-  runs: ["id", "sessionKey", "agent", "status", "title", "costUsd", "inputs"],
+  runs: ["id", "sessionKey", "agent", "status", "handedOff", "handoff", "title", "costUsd", "inputs"],
   calls: ["id", "kind", "name", "model", "status", "costUsd"],
   issues: ["id", "state", "layer", "category", "tool", "key"],
   webhooks: ["id", "url", "events", "enabled", "schemaVersion"],
@@ -158,10 +158,11 @@ function human(result: Result) {
     } else if (key === "events" && Array.isArray(value) && value.length && value.every(row => row?.seq != null && row.type)) {
       lines.push(...value.map(eventLine));
     } else if (Array.isArray(value) && value.length && value.every(row => row && typeof row === "object")) {
+      const rows = key === "agents" ? value.map(row => ({ ...row, handoffTools: row.config?.handoffTools })) : value;
       const names = key === "rows" ? [...new Set(value.flatMap(row => Object.keys(row)))] : columns[key];
-      const visible = names?.filter(name => value.some(row => Object.hasOwn(row, name)));
+      const visible = names?.filter(name => rows.some(row => row[name] !== undefined));
       if (visible?.length) {
-        lines.push(table(value.map(row => Object.fromEntries(visible.map(name => [name, cell(row[name] ?? "")]))), visible));
+        lines.push(table(rows.map(row => Object.fromEntries(visible.map(name => [name, cell(row[name] ?? "")]))), visible));
       } else {
         lines.push(key, ...value.map(row => "  " + cell(row)));
       }
