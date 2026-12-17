@@ -13,6 +13,9 @@ import { V1MigrationBanner } from "@/components/v1-migration";
 import { ErrorAlert } from "@/components/common";
 import { IntegrationsHeader } from "@/components/console-nav";
 import { NavigationPrompt } from "@/components/navigation-prompt";
+import { nudgeAccount } from "@/lib/mcp-nudge";
+import { McpNudge } from "@/components/mcp-nudge";
+import { McpConnectProvider } from "@/components/mcp-connect";
 import { api, useApi, type Billing, type Me } from "@/lib/api";
 import { retryUpdates, useUpdateStatus } from "@/lib/updating";
 import { setAgentIndexAccount, useAgentIndex } from "@/lib/agent-index";
@@ -314,6 +317,7 @@ function Console({ me }: { me: Me }) {
     <NotFound />
   );
 
+  const account = nudgeAccount(me);
   const sidebar: SidebarProps = {
     route,
     me,
@@ -327,55 +331,59 @@ function Console({ me }: { me: Me }) {
   };
 
   return (
-    <div className="flex min-h-dvh flex-col lg:flex-row">
-      <a
-        href="#main"
-        onClick={event => {
-          event.preventDefault();
-          document.getElementById("main")?.focus();
-        }}
-        className="bg-background text-foreground ring-ring ring-offset-background sr-only z-50 border px-3 py-2 text-[13px]/5 font-medium outline-none focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:ring-2 focus:ring-offset-2"
-      >
-        Skip to content
-      </a>
-      <aside className="bg-sidebar text-sidebar-foreground border-sidebar-border sticky top-0 hidden h-dvh w-60 shrink-0 border-r lg:block">
-        <SidebarContent {...sidebar} />
-      </aside>
-      <MobileTopBar billing={billing.data} needsYou={attention} onOpenNav={() => setNavOpen(true)} />
-      <NavSheet {...sidebar} open={navOpen} onOpenChange={setNavOpen} />
-      <main id="main" tabIndex={-1} className="min-w-0 flex-1 outline-none">
-        <div className="px-4 py-6 sm:px-6 lg:px-10 lg:py-8">
-          <div className="mx-auto max-w-6xl">
-            <div className={cn("min-w-0", pageWidth(route, starting))}>
-              {/* Notices sit at the top of the page's own column, the same way on every page. Billing says it in its Credit
-                  panel; Get started, while step 1 is to do, says out of credit there, beside Send. */}
-              {joined && <JoinedNotice team={teamLabel(me.team?.name)} onDismiss={() => setJoined(undefined)} />}
-              <BalanceAlert
-                billing={billing.data}
-                hide={route.page === "billing" && !starting}
-                hideEmpty={starting && !onboarding.code[0].done}
-                canAddCredit={admin}
-              />
-              {/* One notice at a time: out of credit already says Add credit, and Billing explains why auto top-up is off.
-                  Members can't change auto top-up, so the notice is for admins. */}
-              <AutoTopUpAlert billing={billing.data} hide={!admin || route.page === "billing" || (!!billing.data && balanceNoticeShows(billing.data))} onChanged={billing.reload} />
-              <V1MigrationBanner />
-              {/* Account shows the email's status itself; Get started keeps the first session to its steps. */}
-              <AccountEmailNotices me={me} hideVerify={starting || route.page === "account"} />
-              {route.tabs === "integrations" && !starting && <IntegrationsHeader active={path} />}
-              {/* Tabs inside one agent or repository keep the page mounted. */}
-              <PageErrorBoundary key={pageKey}>
-                {route.page !== "billing" && billing.error && !billing.data && <ErrorAlert error={billing.error} />}
-                <PageNameContext value={setPageName}>
-                  <Suspense fallback={<PageSpinner />}>{page}</Suspense>
-                </PageNameContext>
-              </PageErrorBoundary>
+    // The steps to connect a coding tool, which the sidebar's card and the account menu both open.
+    <McpConnectProvider key={`${me.tenantId}:${account}`} account={account}>
+      <div className="flex min-h-dvh flex-col lg:flex-row">
+        <a
+          href="#main"
+          onClick={event => {
+            event.preventDefault();
+            document.getElementById("main")?.focus();
+          }}
+          className="bg-background text-foreground ring-ring ring-offset-background sr-only z-50 border px-3 py-2 text-[13px]/5 font-medium outline-none focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:ring-2 focus:ring-offset-2"
+        >
+          Skip to content
+        </a>
+        <aside className="bg-sidebar text-sidebar-foreground border-sidebar-border sticky top-0 hidden h-dvh w-60 shrink-0 border-r lg:block">
+          {/* Once Get started is closed: use camelRun from a coding tool. Desktop only, so not in the phone's nav sheet. */}
+          <SidebarContent {...sidebar} nudge={<McpNudge account={account} eligible={!starting && closed} />} />
+        </aside>
+        <MobileTopBar billing={billing.data} needsYou={attention} onOpenNav={() => setNavOpen(true)} />
+        <NavSheet {...sidebar} open={navOpen} onOpenChange={setNavOpen} />
+        <main id="main" tabIndex={-1} className="min-w-0 flex-1 outline-none">
+          <div className="px-4 py-6 sm:px-6 lg:px-10 lg:py-8">
+            <div className="mx-auto max-w-6xl">
+              <div className={cn("min-w-0", pageWidth(route, starting))}>
+                {/* Notices sit at the top of the page's own column, the same way on every page. Billing says it in its Credit
+                    panel; Get started, while step 1 is to do, says out of credit there, beside Send. */}
+                {joined && <JoinedNotice team={teamLabel(me.team?.name)} onDismiss={() => setJoined(undefined)} />}
+                <BalanceAlert
+                  billing={billing.data}
+                  hide={route.page === "billing" && !starting}
+                  hideEmpty={starting && !onboarding.code[0].done}
+                  canAddCredit={admin}
+                />
+                {/* One notice at a time: out of credit already says Add credit, and Billing explains why auto top-up is off.
+                    Members can't change auto top-up, so the notice is for admins. */}
+                <AutoTopUpAlert billing={billing.data} hide={!admin || route.page === "billing" || (!!billing.data && balanceNoticeShows(billing.data))} onChanged={billing.reload} />
+                <V1MigrationBanner />
+                {/* Account shows the email's status itself; Get started keeps the first session to its steps. */}
+                <AccountEmailNotices me={me} hideVerify={starting || route.page === "account"} />
+                {route.tabs === "integrations" && !starting && <IntegrationsHeader active={path} />}
+                {/* Tabs inside one agent or repository keep the page mounted. */}
+                <PageErrorBoundary key={pageKey}>
+                  {route.page !== "billing" && billing.error && !billing.data && <ErrorAlert error={billing.error} />}
+                  <PageNameContext value={setPageName}>
+                    <Suspense fallback={<PageSpinner />}>{page}</Suspense>
+                  </PageNameContext>
+                </PageErrorBoundary>
+              </div>
             </div>
           </div>
-        </div>
-      </main>
-      <NavigationPrompt />
-    </div>
+        </main>
+        <NavigationPrompt />
+      </div>
+    </McpConnectProvider>
   );
 }
 

@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { ChevronsUpDown, Loader2, LogOut, Rocket, Settings, UserPlus } from "lucide-react";
+import { ChevronsUpDown, Loader2, LogOut, Rocket, Settings, SquareTerminal, UserPlus } from "lucide-react";
 import { Avatar, AvatarFallback, initials } from "@/components/ui/avatar";
 import {
   DropdownMenu,
@@ -13,6 +13,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Skeleton } from "@/components/ui/skeleton";
+import { useMcpConnect } from "@/components/mcp-connect";
 import { AccountMark, accountDetail, accountName } from "@/components/signed-in-as";
 import { api, type Me } from "@/lib/api";
 import { SETTINGS_ITEM } from "@/lib/nav";
@@ -37,7 +38,7 @@ const teamName = (name: string | undefined) => teamLabel(name) ?? "Unnamed team"
 
 /**
  * The sidebar's account button: mark, name, chevron. Its menu holds Settings, Invite people (admins), the Get started
- * guide and Sign out. The team you're in shows under your name whenever it has a name of its own (not just yours,
+ * guide, the steps to add camelRun to a coding tool (the sidebar card's, there for good once the card has gone) and Sign out. The team you're in shows under your name whenever it has a name of its own (not just yours,
  * as teams from before names were), so you always know whose agents you're looking at. Someone on more than one team
  * also gets the list of their teams in the menu, to switch between; with one team, there's no list.
  */
@@ -52,6 +53,7 @@ export function AccountMenu({ me }: { me: Me }) {
   const [loadError, setLoadError] = useState<string>();
   const [switching, setSwitching] = useState<string>();
   const [switchError, setSwitchError] = useState<string>();
+  const connect = useMcpConnect();
 
   function opened(open: boolean) {
     if (!open || !several) return;
@@ -143,6 +145,12 @@ export function AccountMenu({ me }: { me: Me }) {
           <Rocket aria-hidden="true" />
           Get started guide
         </DropdownMenuItem>
+        {connect && (
+          <DropdownMenuItem onClick={() => connect.open()}>
+            <SquareTerminal aria-hidden="true" />
+            Add to your coding tool
+          </DropdownMenuItem>
+        )}
         <DropdownMenuSeparator />
         <DropdownMenuItem onClick={() => void signOut()}>
           <LogOut aria-hidden="true" />

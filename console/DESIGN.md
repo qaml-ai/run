@@ -57,8 +57,13 @@ edited; motifs pause offscreen and paint a still frame under reduced motion.
   the building blocks (API keys, Models, Definitions, Repositories, Integrations). At the foot: Docs, Settings, the Credit row, the
   account menu. The Credit row (and the phone top bar's credit chip) is one link to Billing in every state, with the
   red pixel when credit is low or gone; it never holds an Add credit button. While setup is open, Get started's
-  progress card sits above the nav ("1/3 · Next: Create an API key"). The desktop sidebar starts at 1024px; below
-  that, a 56px top bar and the nav in a left sheet.
+  progress card sits above the nav ("1/3 · Next: Create an API key"). Once it's closed, the desktop sidebar's empty
+  room above Docs holds the coding-tool card (`components/mcp-nudge.tsx`): "Ask Claude Code" (the name rolls) over a
+  typed ask about the account's own agents, and "Add camelRun to your tool", which opens the steps to connect over MCP
+  (`components/mcp-connect.tsx`). It shows only where it fits, never over a page: whole from a 714px-tall window, just
+  the name and the link from 660px, none below. It goes for good on ×, once a step was copied,
+  or after three sessions unopened; the account menu's "Add to your coding tool" opens the same steps any time. The
+  desktop sidebar starts at 1024px; below that, a 56px top bar and the nav in a left sheet.
 - **Settings** opens on Billing (`/settings/billing`, then Team and Account). The sidebar swaps to its pages
   with "Back to console".
 - **Teams** show only when `/v2/me` has `team` (servers turn them on). They stay quiet for a team of one: Team is a

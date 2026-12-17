@@ -164,7 +164,7 @@ account until you revoke it.
 Claude Code:
 
 ```sh
-claude mcp add --transport http camelrun https://run.camelai.com/mcp
+claude mcp add --scope user --transport http camelrun https://run.camelai.com/mcp
 # then /mcp in Claude Code to sign in; or skip signing in with a key from your environment:
 claude mcp add --scope project --transport http camelrun https://run.camelai.com/mcp \
   --header 'Authorization: Bearer ${CAMELAI_API_KEY}'
