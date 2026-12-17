@@ -314,11 +314,11 @@ export type Runs = CursorPage<RunScope> & {
   runs: Run[]; countName?: "runs"; cut?: boolean; coverage?: Coverage;
 };
 export type RecordedRunStatus = "completed" | "failed" | "cancelled";
-/** A finished run as the analytics warehouse recorded it (SQL `runs`). */
+/** A finished run and its failed tools in first-call order (SQL `runs` and `calls`). */
 export type RecordedRun = {
   id: string; sessionId: string; agent: string; personId: string; actor: string; status: RecordedRunStatus;
   startedAt: number; endedAt: number; durationMs: number | null; costUsd: number; model: string; configHash: string;
-  errorCode: string | null; errorSummary: string | null;
+  errorCode: string | null; errorSummary: string | null; failedTools: string[]; errorCategory: string | null;
 };
 export type RecordedRunsQuery = Partial<Bounds> & {
   ids?: string[]; issue?: string; calledTool?: string; agent?: string; session?: string; personId?: string;
