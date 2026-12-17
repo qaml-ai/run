@@ -826,3 +826,174 @@ it("lists models by text, keeping only the product fields", async () => {
   await listModels();
   expect(last("models").query).toEqual({});
 });
+
+const {
+  getSessionHistory, listSessionRuns, listPendingInputs, answerInput, cancelRun, sendMessage,
+  followSession, listSessionEvents, listSessionSchedules,
+} = v2Api;
+const sessionKey = "case/50%2F";
+const sessionPath = "agents/case%2F50%252F";
+const paused = {
+  id: "r", agentId: session.id, actor: "channel:email:me@example.org", startedAt: since, status: "input_required",
+  idempotencyKey: null, text: "", output: null, batchedInto: null, filesChanged: [], error: null,
+  usage: { ...usage, vmMs: 0, agentMs: 50 }, toolCalls: [{ id: "c", name: "read", ok: true }],
+  inputs: [
+    { id: "old", runId: "r", toolCallId: "a", kind: "approval", prompt: {}, status: "answered", expiresAt: until },
+    { id: "q", runId: "r", toolCallId: "b", kind: "question", prompt: { question: "When?" }, status: "pending", expiresAt: until },
+  ],
+} satisfies Wire.RunRecord;
+const mappedRun = {
+  id: "r", sessionId: session.id, usage: { activeMs: 50 }, toolSteps: paused.toolCalls, inputs: [{ stepId: "a" }, { stepId: "b" }],
+};
+
+it("maps history in sequence order and uses the supplied older cursor even with gaps", async () => {
+  const signal = new AbortController().signal;
+  const base = { runId: "r", createdAt: since };
+  reply({ nextBefore: 12, messages: [
+    { ...base, seq: 20, role: "tool", content: { toolCallId: "a", text: "No", toolName: "read", isError: true } },
+    { ...base, seq: 12, role: "user", content: { text: "Check", files: [{ path: "/file", size: 2 }], meta: { actor: "ignored" } } },
+    { ...base, seq: 14, role: "assistant", content: { toolCalls: [
+      { id: "a", name: "read", args: { path: "/file" }, argumentsJson: "{}" },
+      { id: "b", name: "ask_human", argumentsJson: '{"question":"When?"}' },
+      { id: "c", name: "other", argumentsJson: "{" }, { id: "d", name: "more", argumentsJson: "[]" },
+    ] } },
+    { ...base, seq: 21, role: "tool", content: { toolCallId: "c" } },
+  ] });
+  expect(await getSessionHistory({ id: sessionKey }, signal)).toStrictEqual({ earlier: 12, messages: [
+    { seq: 12, runId: "r", role: "user", at: since, text: "Check", files: [{ path: "/file" }] },
+    { seq: 14, runId: "r", role: "assistant", at: since, toolCalls: [
+      { id: "a", name: "read", args: { path: "/file" } }, { id: "b", name: "ask_human", args: { question: "When?" } },
+      { id: "c", name: "other" }, { id: "d", name: "more" },
+    ] },
+    { seq: 20, runId: "r", role: "tool", at: since, text: "No", toolResult: { callId: "a", text: "No", tool: "read", ok: false } },
+    { seq: 21, runId: "r", role: "tool", at: since, toolResult: { callId: "c", ok: true } },
+  ] });
+  expect(last(sessionPath + "/history")).toMatchObject({ method: "GET", signal, query: { before: "latest", limit: "100" } });
+  reply({ nextBefore: null, messages: [{ seq: 5, runId: null, role: "system", createdAt: since, content: { meta: { text: "ignored" } } }] });
+  expect(await getSessionHistory({ id: sessionKey, before: 12, limit: 1 })).toStrictEqual({
+    earlier: null, messages: [{ seq: 5, runId: null, role: "system", at: since }],
+  });
+  expect(last(sessionPath + "/history").query).toEqual({ before: "12", limit: "1" });
+});
+
+it("returns newest session runs and only pending inputs, ordered by oldest paused run", async () => {
+  const signal = new AbortController().signal;
+  const other = {
+    ...paused, actor: undefined, id: "r2", startedAt: until,
+    inputs: [{ ...paused.inputs[1], id: "p", runId: "r2", kind: "approval", prompt: { tool: "read" } }],
+  } satisfies Wire.RunRecord;
+  reply({ cursor: 11, runs: [paused, other] });
+  const runs = await listSessionRuns(sessionKey, signal);
+  expect(runs).toMatchObject([{ id: "r2" }, mappedRun]);
+  expect(runs[0]).not.toHaveProperty("actor");
+  expect(runs[0]).not.toHaveProperty("totals");
+  expect(runs[0].usage).not.toHaveProperty("browserSteps");
+  expect(last(sessionPath + "/runs")).toMatchObject({ method: "GET", signal, query: {} });
+  reply({ runs: [other, paused], workflowWaits: [{ id: "wait" }] });
+  expect(await listPendingInputs(sessionKey, signal)).toStrictEqual([
+    { id: "q", runId: "r", kind: "question", prompt: { question: "When?" }, actor: paused.actor, runStartedAt: since, expiresAt: until },
+    { id: "p", runId: "r2", kind: "approval", prompt: { tool: "read" }, runStartedAt: until, expiresAt: until },
+  ]);
+  expect(last(sessionPath + "/inputs")).toMatchObject({ method: "GET", signal, query: {} });
+});
+
+it("answers as the paused actor, keeps only declines' messages and supports unload", async () => {
+  reply(paused);
+  expect(await answerInput(sessionKey, "q/a%", {
+    approved: true, answer: "Now", message: "omit", actor: paused.actor,
+  }, { keepalive: true })).toMatchObject(mappedRun);
+  const posted = last(sessionPath + "/inputs/q%2Fa%25");
+  expect(posted).toMatchObject({
+    method: "POST", credentials: "same-origin", keepalive: true,
+    headers: { "Content-Type": "application/json", "X-Agent-Runtime-Console": "1" },
+  });
+  expect(JSON.parse(String(posted.body))).toEqual({ approved: true, answer: "Now", actor: paused.actor, wait: false });
+  reply(paused);
+  await answerInput(sessionKey, "q", { approved: false, message: "Later" });
+  const decline = last(sessionPath + "/inputs/q");
+  expect(decline.keepalive).toBeFalsy();
+  expect(JSON.parse(String(decline.body))).toEqual({ approved: false, message: "Later", wait: false });
+});
+
+it("starts an asynchronous run and cancels an encoded run with a bodyless POST", async () => {
+  reply({ ...paused, status: "queued" }, 202);
+  expect(await sendMessage(sessionKey, "Hi")).toMatchObject({ ...mappedRun, status: "queued" });
+  const start = last(sessionPath + "/runs");
+  expect(start).toMatchObject({ method: "POST", headers: { "X-Agent-Runtime-Console": "1" } });
+  expect(JSON.parse(String(start.body))).toEqual({ prompt: "Hi", wait: false });
+  reply({ ...paused, status: "cancelled" });
+  expect(await cancelRun(sessionKey, "r/1%")).toMatchObject({ ...mappedRun, status: "cancelled" });
+  expect(last(sessionPath + "/runs/r%2F1%25/cancel")).toMatchObject({
+    method: "POST", body: undefined, headers: { "X-Agent-Runtime-Console": "1" },
+  });
+});
+
+const event = { seq: 12, runId: "r/a%", type: "input_required", createdAt: until, data: { text: "Hi!" } };
+const mappedEvent = { seq: 12, runId: event.runId, type: event.type, at: until, data: event.data };
+it("reads a single run's events as JSON", async () => {
+  const signal = new AbortController().signal;
+  reply({ events: [event], nextAfter: event.seq } satisfies Wire.AgentEvents);
+  expect(await listSessionEvents({ id: sessionKey, runId: event.runId }, signal)).toStrictEqual([mappedEvent]);
+  expect(last(sessionPath + "/events")).toMatchObject({ method: "GET", signal, query: { after: "0", runId: event.runId } });
+});
+
+it("finds a pause after a full page of live deltas", async () => {
+  const deltas = Array.from({ length: 500 }, (_, i) => ({ ...event, type: "text_delta", seq: 10 + i }));
+  reply({ events: deltas, nextAfter: 509 });
+  reply({ events: [{ ...event, seq: 510 }], nextAfter: 510 });
+  const events = await listSessionEvents({ id: sessionKey, runId: event.runId });
+  expect(last(sessionPath + "/events").query).toEqual({ after: "509", runId: event.runId });
+  expect(events).toHaveLength(501);
+  expect(events.at(-1)).toEqual({ ...mappedEvent, seq: 510 });
+});
+
+it("follows from the latest cursor, skipping heartbeats and parsing split SSE frames", async () => {
+  const signal = new AbortController().signal;
+  const onEvent = vi.fn();
+  reply({ nextAfter: 11, events: [] });
+  const bytes = new TextEncoder().encode(
+    ': connected\r\n\r\ndata: invalid\n\nid: 12\r\nevent: input_required\r\ndata: ' +
+    JSON.stringify(event).replace(',"data"', ',\r\ndata: "data"') + '\r\n\r\n: heartbeat\n\n' +
+    'data: ' + JSON.stringify({ ...event, seq: 13, runId: null, data: { text: "😊" } }) + '\n\n',
+  );
+  fetcher.mockResolvedValueOnce(new Response(new ReadableStream({
+    start(controller) {
+      for (const byte of bytes) controller.enqueue(Uint8Array.of(byte));
+      controller.close();
+    },
+  })));
+  await followSession(sessionKey, onEvent, signal);
+  expect(fetcher.mock.calls[0]).toEqual(["/console/v2/" + sessionPath + "/events?after=latest", expect.objectContaining({ method: "GET", signal })]);
+  expect(last(sessionPath + "/events")).toMatchObject({
+    method: "GET", signal, headers: { Accept: "text/event-stream" }, credentials: "same-origin", query: { after: "11", follow: "1" },
+  });
+  expect(onEvent.mock.calls).toStrictEqual([[mappedEvent], [{ ...mappedEvent, seq: 13, runId: null, data: { text: "😊" } }]]);
+});
+
+it("rejects stream HTTP errors and cancels an open reader on abort", async () => {
+  const controller = new AbortController();
+  reply({ nextAfter: 0, events: [] });
+  reply({ error: { code: "denied", message: "Denied" } }, 403);
+  await expect(followSession(sessionKey, vi.fn(), controller.signal)).rejects.toMatchObject({ status: 403, code: "denied" });
+  const cancel = vi.fn();
+  reply({ nextAfter: 0, events: [] });
+  fetcher.mockResolvedValueOnce(new Response(new ReadableStream({
+    start(stream) { stream.enqueue(new TextEncoder().encode("data: " + JSON.stringify(event) + "\n\n")); }, cancel,
+  })));
+  await followSession(sessionKey, () => controller.abort(), controller.signal);
+  expect(cancel).toHaveBeenCalledOnce();
+});
+
+it("maps schedules, preserving nullable timing and missing time zones", async () => {
+  const signal = new AbortController().signal;
+  const base = { prompt: "Check", nextDueAt: until, enabled: true };
+  reply({ schedules: [
+    { ...base, id: "a", cronExpr: "0 1 * * *", intervalSeconds: null, timeZone: "America/Chicago" },
+    { ...base, id: "b", cronExpr: null, intervalSeconds: 60, workflow: {} },
+  ] });
+  expect(await listSessionSchedules(sessionKey, signal)).toStrictEqual([
+    { ...base, id: "a", cron: "0 1 * * *", intervalSeconds: null, timeZone: "America/Chicago" },
+    { ...base, id: "b", cron: null, intervalSeconds: 60 },
+  ]);
+  expect(last(sessionPath + "/schedules")).toMatchObject({ method: "GET", signal, query: {} });
+});

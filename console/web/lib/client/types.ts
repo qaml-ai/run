@@ -162,6 +162,25 @@ export type Session = SessionLifecycle & {
   lastRun?: { id: string; status: StartedStatus; at: number; error?: { code: string; providerError?: string } } | null;
 };
 export type SessionQuery = Page & { prefix?: string; agent?: string; order?: "id" | "recent" };
+export type { Message, SessionHistory } from "./transcript";
+export type SessionHistoryQuery = { id: string; before?: number | "latest"; limit?: number };
+export type PendingInput = {
+  id: string; runId: string; kind: "approval" | "question"; prompt: Record<string, unknown>;
+  expiresAt: number; actor?: string; runStartedAt: number;
+};
+export type InputAnswer = { approved: boolean; answer?: string; message?: string; actor?: string };
+export type SessionEvent = {
+  seq: number; runId: string | null; type: string; at: number; data: Record<string, unknown>;
+};
+export type SessionSchedule = {
+  id: string; cron: string | null; intervalSeconds: number | null; timeZone?: string;
+  nextDueAt: number; enabled: boolean; prompt: string;
+};
+export type Preview =
+  | { kind: "asked"; text: string }
+  | { kind: "wants"; tool: string }
+  | { kind: "said"; who: "person" | "agent"; text: string };
+export type Held = { key: string; endsAt: number };
 export type Sessions = {
   sessions: Session[]; total?: number; nextCursor?: string; complete: boolean;
   counts?: { total: number; waitingForAnswer: number; lastRunFailed: number };

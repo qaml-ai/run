@@ -6,6 +6,7 @@ import type {
   ModelsQuery, People, PeopleQuery, PersonDetail, Poll, RecordedRuns, RecordedRunsQuery, RunErrorsQuery, RunLookup,
   Runs, RunsQuery, RunsSummary, RunStepError, SessionDetail, SessionQuery, SessionRun, Sessions, SqlResult, Steps,
   StepsQuery, SummaryQuery,
+  InputAnswer, PendingInput, SessionEvent, SessionHistory, SessionHistoryQuery, SessionSchedule,
 } from "./types";
 
 /**
@@ -48,6 +49,15 @@ export interface ConsoleApi {
   getAgent(slug: string, signal?: AbortSignal): Promise<Agent>;
   listSessions(query?: SessionQuery, signal?: AbortSignal): Promise<Sessions>;
   getSession(id: string, signal?: AbortSignal): Promise<SessionDetail>;
+  getSessionHistory(query: SessionHistoryQuery, signal?: AbortSignal): Promise<SessionHistory>;
+  listSessionRuns(id: string, signal?: AbortSignal): Promise<SessionRun[]>;
+  listPendingInputs(id: string, signal?: AbortSignal): Promise<PendingInput[]>;
+  answerInput(sessionId: string, inputId: string, answer: InputAnswer, options?: { keepalive?: boolean }): Promise<SessionRun>;
+  cancelRun(sessionId: string, runId: string): Promise<SessionRun>;
+  sendMessage(sessionId: string, text: string): Promise<SessionRun>;
+  followSession(sessionId: string, onEvent: (event: SessionEvent) => void, signal: AbortSignal): Promise<void>;
+  listSessionEvents(query: { id: string; runId: string }, signal?: AbortSignal): Promise<SessionEvent[]>;
+  listSessionSchedules(id: string, signal?: AbortSignal): Promise<SessionSchedule[]>;
   /** The shell shares an unfiltered list across subscribers. */
   useSessionIndex(options: Poll & { enabled: boolean }): {
     data?: Sessions; loading: boolean; error?: ApiError; reload: () => Promise<void>;

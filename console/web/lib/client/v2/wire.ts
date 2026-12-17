@@ -26,6 +26,17 @@ type AgentList = { agents: AgentRow[]; failures24h: { runs: number; agents: numb
 export type Agents = AgentList & { counts: { total: number; needsInput: number; latestFailed: number } };
 export type AgentPage = AgentList & { total: number; nextCursor?: string };
 export type History = { messages: StoredMessage[]; nextAfter: number | null; nextBefore?: number | null };
+export type AgentEvent = { seq: number; runId: string | null; type: string; data: Record<string, unknown>; createdAt: number };
+export type AgentEvents = { events: AgentEvent[]; nextAfter: number };
+export type Schedules = {
+  schedules: {
+    id: string; cronExpr: string | null; intervalSeconds: number | null; timeZone?: string;
+    nextDueAt: number; enabled: boolean; prompt: string;
+  }[];
+};
+export type RunState = { runs: RunRecord[] };
+export type InputResponse = { approved: boolean; answer?: string; message?: string; actor?: string; wait: false };
+export type StartRun = { prompt: string; wait: false };
 export type RunRecord = Omit<SessionRun, "sessionId" | "inputs" | "runLimits" | "toolSteps" | "usage" | "totals"> & {
   agentId: string; runLimits?: RunLimitsConfig | null;
   inputs: (Omit<SessionRun["inputs"][number], "stepId"> & { toolCallId: string })[];
