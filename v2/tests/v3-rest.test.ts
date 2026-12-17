@@ -453,6 +453,7 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
     assert.equal(original.agentId, first.id);
     assert.equal(original.agent, first.slug);
     assert.equal(original.agentName, renamed.name);
+    assert.equal((await api("/v3/sessions?agent=support")).sessions[0].agentName, renamed.name);
     assert.equal(original.state, STATUS.idle);
     assert.equal(original.status, "idle");
     assert.equal(original.agentRevision, first.updatedAt);
@@ -820,7 +821,7 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
   });
 
   await t.test("session tokens and legacy scopes retain their boundaries across versions", async () => {
-    const { api, rejects } = await tenant();
+    const { api, rejects, request } = await tenant();
     const agent = await api("/v3/agents", "POST", { slug: "shared", model: "mock/default", builtins: [] });
     const a = await api("/v3/sessions", "POST", { agent: agent.id, key: "a" });
     const b = await api("/v3/sessions", "POST", { agent: agent.id, key: "b" });
@@ -839,6 +840,14 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
     const sibling = client(b.sessionToken);
     await scoped.rejects(403, "forbidden", "/v3/sessions");
     await rejects(503, "updating", "/v3/sessions?prefix=old-index");
+    const legacy = "/v3/sessions?prefix=old-model";
+    const pending = await request(legacy + "&modelDiffers=true");
+    assert.equal(pending.status, 503);
+    const { error } = await pending.json() as { error: { code: string; legacyCode: string } };
+    assert.equal(error.code, "updating");
+    assert.equal(error.legacyCode, "do_update_pending");
+    assert.equal((await api(legacy + "&modelDiffers=false")).counts.total, 0);
+    assert.equal((await api(legacy)).counts.total, 0);
     await scoped.rejects(403, "forbidden", "/v3/analytics/sql", "POST", { sql: "SELECT * FROM calls" });
     const hook = { url: "https://hooks.example.org/team" };
     for (const [method, path] of [["GET", ""], ["POST", ""], ["PATCH", "/id"], ["DELETE", "/id"], ["POST", "/id/test"]]) {

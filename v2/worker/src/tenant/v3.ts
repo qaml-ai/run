@@ -5,7 +5,8 @@ import { apiError } from "../lib/error-codes.ts";
 import { assertNoStoredCredentials } from "../v3/credential-guard.ts";
 import { headerSealState, openConfigHeaders, sealConfigHeaders } from "../lib/tool-header-seal.ts";
 import { isAgentId, newAgentId, newAgentSlug, UNASSIGNED, UNTITLED_AGENT, v3ErrorCode } from "../v3/model.ts";
-import { VIRTUAL_MODEL_ALIASES } from "../model-ids.ts";
+import { requestsDefaultModel } from "../starter-credit.ts";
+import { concreteModelId, VIRTUAL_MODEL_ALIASES } from "../model-ids.ts";
 import type { AgentUpsertInput } from "../types.ts";
 import { requireProfile } from "./accounts.ts";
 import { ADMISSION_SLOT_TTL_MS } from "./admission-queue.ts";
@@ -135,11 +136,13 @@ type Session = AgentIndexRow & {
   v3_slug: string | null; name: string | null; v3_request_hash: string | null; v3_pending: number | null;
 };
 const sessionSource = "FROM agents_index s LEFT JOIN definitions d ON s.v3_agent_id=d.v3_id";
-const sessionsSql = `SELECT s.id, s.agent_key, s.model, s.created_at, s.updated_at, s.v3_system, s.v3_deleting, s.last_run_status,
+// SQLite trim defaults to space alone. Match ECMAScript WhiteSpace and LineTerminator.
+const whitespace = "char(9,10,11,12,13,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288,65279)";
+const sessionsSql = (hasParent = false) => `SELECT s.id, s.agent_key, s.model, s.created_at, s.updated_at, s.v3_system, s.v3_deleting, s.last_run_status,
   s.key_scope, s.repo_id, s.branch, s.definition_slug, s.last_run_id, s.last_run_at, s.last_run_error_code, s.last_run_provider_error,
   s.v3_handoff_tools, (SELECT handoff_json IS NOT NULL FROM runs_index WHERE run_id=s.last_run_id) AS handed_off,
-  s.v3_agent_id, COALESCE(s.v3_slug, s.definition_slug) AS v3_slug, s.v3_revision, s.v3_request_hash, s.v3_pending, COALESCE(d.v3_name, s.v3_name, s.v3_slug) AS name
-  ${sessionSource}`;
+  s.v3_agent_id, COALESCE(s.v3_slug, s.definition_slug) AS v3_slug, s.v3_revision, s.v3_request_hash, s.v3_pending, COALESCE(${hasParent ? "NULL" : "d.v3_name"}, s.v3_name, s.v3_slug) AS name
+  ${hasParent ? "FROM agents_index s" : sessionSource}`;
 
 function session(row: Session) {
   return {
@@ -176,7 +179,7 @@ export function completeV3Session(t: Tenant, id: string, requestHash: string) {
 export async function getV3Session(t: Tenant, idOrKey: string) {
   requireProfile(t);
   const row = t.ctx.storage.sql.exec<Session>(
-    `${sessionsSql} WHERE s.id=?1 OR s.agent_key=?1 ORDER BY s.id=?1 DESC LIMIT 1`, idOrKey,
+    `${sessionsSql()} WHERE s.id=?1 OR s.agent_key=?1 ORDER BY s.id=?1 DESC LIMIT 1`, idOrKey,
   ).toArray()[0];
   if (row?.v3_pending) {
     // Never infer completion from config or a run. The creator could still roll back.
@@ -197,11 +200,13 @@ export async function listV3Sessions(t: Tenant, opts: V3ListOptions) {
   const where = ["s.v3_pending IS NULL", opts.includeSystem ? "1" : "s.v3_system=0"];
   const args: string[] = [];
   if (opts.prefix) where.push(agentPrefixFilter(opts.prefix, args, "s."));
+  let parent: Definition | undefined;
   if (opts.agent === UNASSIGNED) where.push("s.v3_agent_id IS NULL");
   else if (opts.agent !== undefined) {
     where.push("s.v3_agent_id=?");
     // Filtering by the immutable id continues to work after deletion.
-    args.push(findAgent(t, opts.agent)?.v3_id ?? opts.agent);
+    parent = findAgent(t, opts.agent);
+    args.push(parent?.v3_id ?? opts.agent);
   }
   if (opts.channel) {
     // Both existing sessions bound to a channel and conversation keys made by channels/agents.ts.
@@ -241,16 +246,24 @@ export async function listV3Sessions(t: Tenant, opts: V3ListOptions) {
     const fallback = args.push(defaultModel);
     const aliases = Object.entries({ ...VIRTUAL_MODEL_ALIASES, "camelrun/default": defaultModel })
       .map(([key, value]) => `WHEN ?${args.push(key)} THEN ?${args.push(value)}`).join(" ");
-    const effective = (column: string) =>
-      `CASE trim(${column}) ${aliases} ELSE COALESCE(NULLIF(trim(${column}), ''), ?${fallback}) END`;
-    where.push(`d.v3_id IS NOT NULL AND ${effective("s.model")} <> ${effective("json_extract(d.config_json, '$.model')")}`);
+    const effective = (column: string) => {
+      const model = `trim(${column}, ${whitespace})`;
+      return `CASE ${model} ${aliases} ELSE COALESCE(NULLIF(${model}, ''), ?${fallback}) END`;
+    };
+    if (parent) {
+      const { model } = JSON.parse(parent.config_json) as AgentUpsertInput;
+      const current = requestsDefaultModel(model) ? defaultModel : concreteModelId(model, t.env);
+      where.push(`${effective("s.model")} <> ?${args.push(current)}`);
+    } else {
+      where.push(`d.v3_id IS NOT NULL AND ${effective("s.model")} <> ${effective("json_extract(d.config_json, '$.model')")}`);
+    }
   }
   const filter = where.join(" AND ");
   const order = (alias: string) => opts.order === "id" ? `${alias}.id ASC` : `${alias}.updated_at DESC, ${alias}.id DESC`;
   // The cursor walks every indexed match. As in v2, console counts exclude channel test sessions (V2-L26).
   const { matches: total, ...counts } = sql.exec<{ matches: number; total: number; waitingForAnswer: number; lastRunFailed: number }>(
     `WITH matched AS (SELECT s.id, s.last_run_status, ${listedAgentSql("s.agent_key")} AS listed
-      ${opts.modelDiffers ? sessionSource : "FROM agents_index s"} WHERE ${filter})
+      ${opts.modelDiffers && !parent ? sessionSource : "FROM agents_index s"} WHERE ${filter})
      SELECT COUNT(*) AS matches, COUNT(*) FILTER (WHERE listed) AS total,
        COUNT(*) FILTER (WHERE last_run_status='input_required' AND listed) AS waitingForAnswer,
        COUNT(*) FILTER (WHERE last_run_status='failed' AND listed
@@ -259,8 +272,9 @@ export async function listV3Sessions(t: Tenant, opts: V3ListOptions) {
   ).one();
   // Check only this page. Local turns are admitted (lease or queue) before acknowledgment.
   // A parked workflow can outlive its run, and a second report can overtake a pending input.
-  const rows = sql.exec<Session & { live: number | null }>(
-    `WITH page AS (${sessionsSql} WHERE ${filter} ORDER BY ${order("s")} LIMIT ? OFFSET ?)
+  // Reuse the same definition for the display name without joining it again.
+  const rows = offset >= total ? [] : sql.exec<Session & { live: number | null }>(
+    `WITH page AS (${sessionsSql(!!parent)} WHERE ${filter} ORDER BY ${order("s")} LIMIT ? OFFSET ?)
      SELECT p.*, (p.v3_deleting OR p.last_run_status IN ('running','input_required','queued')
        OR p.id IN (SELECT agent_id FROM active_leases)
        OR EXISTS (SELECT 1 FROM admission_queue WHERE agent_id=p.id)
@@ -272,6 +286,7 @@ export async function listV3Sessions(t: Tenant, opts: V3ListOptions) {
   const mapRow = agentListMapper(t, defaultModel, now);
   const { counts: failed, failures24h } = readAgentFailures24h(t);
   const sessions = rows.map(row => {
+    if (parent?.v3_name != null) row.name = parent.v3_name;
     const { effectiveModel, keyScope, repoId, branch, running, latestRun, needsInput } = mapRow(row);
     if (latestRun?.error) latestRun.error.code = v3ErrorCode(latestRun.error.code);
     return {

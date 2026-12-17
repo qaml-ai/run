@@ -157,6 +157,21 @@ test("v3 session search, counts and last run agree with the tenant directory", {
   await api("/v3/sessions", "POST", { key: "implicit", agent: "models" });
   await api("/v3/sessions", "POST", { key: "explicit", agent: "models", model: "mock/default" });
   assert.equal((await list(differing)).total, 0);
+  await api("/v3/agents/models", "PATCH", { model: "\t\n\u00a0" });
+  await api("/v3/sessions", "POST", { key: "wrapped", agent: "models", model: "\tmock/default\n" });
+  assert.equal((await list(differing)).total, 0);
+  assert.equal((await list("prefix=wrapped&modelDiffers=true")).total, 0);
+  await api("/v3/agents/models", "PATCH", { model: "\tcamelrun/fast\n" });
+  await api("/v3/sessions", "POST", { key: "alias1", agent: "models", model: "openrouter/meta/muse-ember" });
+  await api("/v3/sessions", "POST", { key: "alias2", agent: "models", model: "\uFEFFcamelrun/fast\r" });
+  for (const query of [differing, "modelDiffers=true"]) {
+    assert.equal((await list(query + "&prefix=alias")).total, 0);
+    assert.equal((await list(query + "&prefix=wrapped")).total, 1);
+  }
+  const beyond = await list(differing + "&cursor=3");
+  assert.equal(beyond.total, 3);
+  assert.deepEqual(beyond.sessions, []);
+  assert.equal(beyond.nextCursor, null);
   await api("/v3/agents/support", "PATCH", { model: "mock/new" });
   const changed = await list("channel=http&modelDiffers=1");
   assert.equal(changed.total, 4);
