@@ -68,7 +68,8 @@ export const categoryWords: Record<string, string> = Object.assign(Object.create
 
 export function runReason(run: ListRun): string | undefined {
   const tool = run.failedTools[0];
-  if (run.status === "completed" && tool) return `Finished after ${tool} failed`;
+  // One wording everywhere a run is shown: lists, the run's own header and the person's runs.
+  if (run.status === "completed" && tool) return `${tool} failed along the way`;
   if (run.status !== "failed") return;
   const category = run.errorCategory ?? "";
   if (tool) return `${tool} ${toolVerb[category] ?? "failed"}`;
@@ -77,7 +78,8 @@ export function runReason(run: ListRun): string | undefined {
 
 export function formatTook(ms: number | null): string {
   if (ms === null) return "–";
-  return `${ms < 10_000 ? Math.round(ms / 100) / 10 : Math.round(ms / 1000)}s`;
+  // Whole seconds in lists and headers, like mock F ("4s", "66s"); only a sub-second run gets a decimal.
+  return ms < 1_000 ? `${Math.max(0.1, Math.round(ms / 100) / 10)}s` : `${Math.round(ms / 1000)}s`;
 }
 
 export function formatStepTook(ms: number): string {

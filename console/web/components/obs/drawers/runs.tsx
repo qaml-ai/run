@@ -10,16 +10,20 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { useAgents } from "@/lib/client/agents";
 import { isAnalyticsUnavailable } from "@/lib/client/analytics";
+import { listIssues } from "@/lib/client/issues";
 import { useMe } from "@/lib/client/me";
 import { useRead } from "@/lib/client/request";
 import { summarizeRuns, useRecordedRuns, useRunList } from "@/lib/client/runs";
 import type { Bounds, RunStatus } from "@/lib/client/types";
-import { formatCount } from "@/lib/time-words";
+import { openDrawer } from "@/lib/drawers";
+import { formatCount, formatDayLabel } from "@/lib/time-words";
 import { cn } from "@/lib/utils";
 import { categoryWords } from "./run-list";
 import { RunTable } from "./run-table";
-import { indexQuery, isRecorded, parseRunsFilter, recordedQuery, type RunsFilter } from "./runs-filter";
-import { DrawerMessage, DrawerSkeleton, MetaSkeleton, promptDates, promptLead, RetryButton, useDrawerWindow, whenPhrase } from "./shared";
+import { indexQuery, isRecorded, parseRunsFilter, recordedQuery, runsDrawerValue, type RunsFilter } from "./runs-filter";
+import {
+  DrawerMessage, DrawerSkeleton, localDay, MetaSkeleton, promptDates, promptLead, RetryButton, useDrawerWindow, useReturnToPlace, whenPhrase,
+} from "./shared";
 
 /** The status menu's choices. "In progress" covers every run that hasn't ended. */
 const STATUSES = {
@@ -59,20 +63,28 @@ export function RunsDrawer({ value }: { value: string }) {
 
   const total = list.total;
   const allTotal = all.data?.total;
-  const title = allTotal === undefined ? "Runs" : runsTitle(base, allTotal, window, all.truncated);
+  const title = runsTitle(base, allTotal, window, all.truncated);
+  const issue = useIssueName(base.issue, window);
   const filtered = !!ui.status || ui.agent !== undefined;
   const statusLabel = ui.status ? STATUSES[ui.status].label.toLowerCase() : undefined;
-  const prompt = `${promptLead(team)} ${title === "Runs" ? "runs" : title} (${promptDates(window)}${filterWords(base)})`
+  const prompt = `${promptLead(team)} ${title.replace(/^Runs/, "runs")} (${promptDates(window)}${filterWords(base)})`
     + `${filtered ? `, only ${[statusLabel, ui.agent && `on ${ui.agent}`].filter(Boolean).join(" ")}` : ""}. `
     + "Group them by cause, say what they have in common, and pick the one run I should read first.";
 
   const unavailable = recorded && list.error && isAnalyticsUnavailable(list.error);
+  useReturnToPlace(list.runs.length > 0);
   const failedToLoad = list.error && !unavailable;
   let body;
   if (unavailable) {
     body = (
-      <DrawerMessage title="This list isn't available right now" action={<RetryButton onClick={() => void list.reload()} />}>
-        It comes from analytics, which isn't answering. Everything else in the console still works.
+      <DrawerMessage title="This list isn't available right now" action={(
+        <span className="flex items-center gap-4">
+          <RetryButton onClick={() => void list.reload()} />
+          <InlineLink onClick={() => openDrawer("runs", runsDrawerValue({ status: ["failed"], ...window }))}>See failed runs in this range</InlineLink>
+        </span>
+      )}>
+        Runs found by {base.issue ? "issue" : "the steps they called"} come from analytics, which isn't available right now.
+        Failed runs still list from their sessions.
       </DrawerMessage>
     );
   } else if (failedToLoad) {
@@ -82,22 +94,27 @@ export function RunsDrawer({ value }: { value: string }) {
   } else if (!list.runs.length) {
     body = filtered
       ? <DrawerMessage action={<InlineLink onClick={() => setUi({ shown: PAGE })}>Clear filters</InlineLink>}>No runs match these filters.</DrawerMessage>
-      : <DrawerMessage>No runs {whenPhrase(window)}.</DrawerMessage>;
+      : <p className="text-muted-foreground text-[13px]/5">Nothing matched {whenPhrase(window)}. Pick a longer range on Home to look further back.</p>;
   } else {
     body = (
-      <RunTable runs={list.runs} name="person" reason={!base.issue} total={total}
+      <RunTable runs={list.runs} name="person" reason={base.issue ? "unfailed" : "all"} total={total}
+        agentColumn={scopedAgent === undefined} statusColumn={base.status?.length !== 1}
+        dayHeaders={localDay(window.since) !== localDay(window.until - 1)}
         onMore={() => setUi(old => ({ ...old, shown: old.shown + PAGE }))} />
     );
   }
 
   return (
     <ObsDrawer title={title}
+      status={issue && <span className="text-muted-foreground text-[13px]/5">Issue · {issue}</span>}
       meta={base.status ? undefined : all.data ? breakdown(all.data) : all.loading ? <MetaSkeleton /> : undefined}
-      actions={<CopyAsPrompt prompt={prompt} />}>
+      actions={unavailable || allTotal === 0 ? undefined : <CopyAsPrompt prompt={prompt} />}>
       {(allTotal ?? 0) > 0 && !unavailable && (
         <div className="mb-3 flex min-h-8 items-center gap-2">
           <span className="text-muted-foreground mr-auto text-[13px]/5">
-            {filtered && total !== undefined ? `Showing ${formatCount(total)} of ${formatCount(allTotal!)} runs` : "Newest first"}
+            {filtered && total !== undefined
+              ? <>{formatCount(total)} {total === 1 ? "run" : "runs"} <span aria-hidden="true" className="text-muted-foreground/60 px-1">·</span> <InlineLink onClick={() => setUi({ shown: PAGE })}>Clear filters</InlineLink></>
+              : "Newest first"}
           </span>
           {!base.status && <StatusMenu value={ui.status} counts={byStatus.data} onChange={next => setUi(old => ({ ...old, status: next, shown: PAGE }))} />}
           {scopedAgent === undefined && (
@@ -127,12 +144,11 @@ function useCounts(filter: RunsFilter & Bounds, recorded: boolean, extra: { agen
   return { data, loading: summary.loading, truncated: !!summary.data?.truncated };
 }
 
-/** "141 failed · 2 completed", or "All 143 failed". */
+/** "141 failed · 2 completed", or "All 143 failed", always in the menu's order. */
 function breakdown(counts: Counts) {
   const parts = (Object.keys(STATUSES) as StatusKey[])
     .map(key => [key, counts[key] ?? 0] as const)
-    .filter(([, n]) => n > 0)
-    .sort((a, b) => b[1] - a[1]);
+    .filter(([, n]) => n > 0);
   if (!parts.length) return undefined;
   const word = (key: StatusKey) => STATUSES[key].label.toLowerCase();
   if (parts.length === 1) return counts.total === 1 ? `It ${word(parts[0][0]) === "in progress" ? "is in progress" : word(parts[0][0])}` : `All ${formatCount(counts.total)} ${word(parts[0][0])}`;
@@ -140,9 +156,11 @@ function breakdown(counts: Counts) {
 }
 
 /** "143 runs in the last 7 days", "12 runs called create_refund today so far". The filter names what the runs share. */
-export function runsTitle(filter: RunsFilter, n: number, window: Bounds, truncated = false) {
-  const count = formatCount(n) + (truncated ? "+" : "");
-  const runs = (noun = "run") => `${count} ${n === 1 ? noun : noun + "s"}`;
+export function runsTitle(filter: RunsFilter, n: number | undefined, window: Bounds, truncated = false) {
+  // Before the count arrives (or when it can't), the title still names what the runs share.
+  const runs = (noun = "run") => n === undefined || n === 0
+    ? (n === 0 ? "No " + noun : noun.charAt(0).toUpperCase() + noun.slice(1)) + "s"
+    : `${formatCount(n)}${truncated ? "+" : ""} ${n === 1 ? noun : noun + "s"}`;
   const when = whenPhrase(window);
   const on = filter.agent ? ` on ${filter.agent}` : "";
   const failedOnly = filter.status?.length === 1 && filter.status[0] === "failed";
@@ -160,6 +178,16 @@ export function runsTitle(filter: RunsFilter, n: number, window: Bounds, truncat
   if (filter.status?.length === 1 && filter.status[0] === "cancelled") return `${runs("stopped run")} ${when}${on}`;
   if (filter.session) return `${runs()} in this session ${when}`;
   return `${runs()} ${when}${on}`;
+}
+
+/** An issue's list names its issue above the title. Issues come from analytics; without it the line is left out. */
+function useIssueName(key: string | undefined, window: Bounds) {
+  const issues = useRead(listIssues, { ...window, limit: 200 }, {}, !!key);
+  const issue = key ? issues.data?.issues.find(i => i.key === key) : undefined;
+  if (!issue) return undefined;
+  const name = issue.sampleSummary || [issue.toolName, issue.category.replaceAll("_", " ")].filter(Boolean).join(" ");
+  const people = issue.affectedPeople ? `${formatCount(issue.affectedPeople)} ${issue.affectedPeople === 1 ? "person" : "people"}` : "";
+  return [name, people, `first seen ${formatDayLabel(Date.parse(issue.firstSeen))}`].filter(Boolean).join(" · ");
 }
 
 /** The filter in plain words for a pasted prompt, so the assistant reads exactly these runs. */
@@ -188,6 +216,8 @@ function Count({ n }: { n?: number }) {
 
 function StatusMenu({ value, counts, onChange }: { value?: StatusKey; counts?: Counts; onChange: (next?: StatusKey) => void }) {
   const keys = (Object.keys(STATUSES) as StatusKey[]).filter(key => key === value || !counts || (counts[key] ?? 0) > 0);
+  // A menu with one choice filters nothing.
+  if (!value && counts && keys.length < 2) return null;
   return (
     <DropdownMenu>
       <MenuButton label={value ? STATUSES[value].label : "All statuses"} set={!!value} />

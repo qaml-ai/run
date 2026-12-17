@@ -40,7 +40,8 @@ export function parseRunsFilter(value: string): RunsFilter {
   const filter: RunsFilter = {};
   for (const key of keys) {
     if (key === "status") {
-      const list = params.getAll(key).flatMap(s => s.split(",")).map(s => s.trim())
+      // "stopped" is what the console calls a cancelled run, so links may use either word.
+      const list = params.getAll(key).flatMap(s => s.split(",")).map(s => s.trim()).map(s => s === "stopped" ? "cancelled" : s)
         .filter((s): s is RunStatus => statuses.some(status => status === s));
       if (list.length) filter.status = [...new Set(list)];
       continue;

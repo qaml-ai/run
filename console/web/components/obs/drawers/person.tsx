@@ -15,7 +15,10 @@ import { Link } from "@/lib/router";
 import { formatAgo, formatCount, formatDayLabel, formatSpend } from "@/lib/time-words";
 import { fromRun } from "./run-list";
 import { RunTable } from "./run-table";
-import { DrawerMessage, DrawerSkeleton, Dots, MetaSkeleton, promptDates, promptLead, RetryButton, useDrawerWindow, whenPhrase } from "./shared";
+import {
+  ActionsSkeleton, Code, DrawerMessage, DrawerSkeleton, Dots, localDay, MetaSkeleton, promptDates, promptLead, RetryButton, shortWhen,
+  useDrawerWindow, useReturnToPlace, whenPhrase,
+} from "./shared";
 
 const PAGE = 25;
 const LIMIT = 200;
@@ -30,21 +33,22 @@ export function PersonDrawer({ value }: { value: string }) {
   const titles = useRunTitles(sessions.map(s => s.id));
   const [shown, setShown] = useState<number>(() => history.state?.personShown ?? PAGE);
   const team = useMe().data?.name;
+  useReturnToPlace(!!list?.length && !!titles.data);
 
   if (person.error?.status === 404) {
-    return <ObsDrawer title="Person not found"><DrawerMessage>No one with this ID or alias has used your agents.</DrawerMessage></ObsDrawer>;
+    return <ObsDrawer title="Person not found"><DrawerMessage>No one with the ID or alias <Code>{value}</Code> has used your agents.</DrawerMessage></ObsDrawer>;
   }
   if (person.error) {
     return (
-      <ObsDrawer title="Person">
-        <DrawerMessage title="Couldn't load this person" action={<RetryButton onClick={() => void person.reload()} />}>
+      <ObsDrawer title="Couldn't load this person">
+        <DrawerMessage action={<RetryButton onClick={() => void person.reload()} />}>
           Something went wrong on our side. Try again in a moment.
         </DrawerMessage>
       </ObsDrawer>
     );
   }
   const data = person.data;
-  if (!data) return <ObsDrawer title="Person" meta={<MetaSkeleton />}><DrawerSkeleton rows={4} /></ObsDrawer>;
+  if (!data) return <ObsDrawer title="Person" meta={<MetaSkeleton />} actions={<ActionsSkeleton />}><DrawerSkeleton rows={4} /></ObsDrawer>;
 
   const name = displayName(data.aliases, data.resolvedFromAlias, data.id);
   const others = data.aliases.filter(alias => alias !== name);
@@ -52,6 +56,8 @@ export function PersonDrawer({ value }: { value: string }) {
   const spend = list?.reduce((sum, run) => sum + run.costUsd, 0);
   const more = runs.data?.nextCursor ? "+" : "";
   const failed = list?.filter(run => run.status === "failed").length;
+  // Runs that finished anyway still count, separately, so the two tiles never count one run twice.
+  const toolFailed = list?.filter(run => run.status !== "failed" && run.failedTools.length > 0).length;
   const prompt = `${promptLead(team)} customer ${name}${name !== data.id ? ` (${data.id})` : ""}, ${when} (${promptDates(window)}): `
     + "every session and run, what failed, and what they cost.";
   const changeShown = (next: number) => {
@@ -80,16 +86,17 @@ export function PersonDrawer({ value }: { value: string }) {
         </DrawerMessage>
       ) : !list ? <DrawerSkeleton rows={4} /> : (
         <>
-          <dl className="bg-card grid grid-cols-3 border">
+          <dl className="bg-card grid grid-cols-4 border">
             <Stat label="Sessions" value={formatCount(sessions.length) + more} />
             <Stat label="Runs" value={formatCount(list.length) + more} />
             <Stat label="Failed" value={formatCount(failed ?? 0)} />
+            <Stat label="Failed along the way" value={formatCount(toolFailed ?? 0)} />
           </dl>
           {sessions.length > 0 && (
             <section className="mt-8" aria-labelledby="person-sessions">
               <h3 id="person-sessions" className="mb-3 text-[15px]/[22px] font-semibold">{sessions.length === 1 ? "Their session" : "Their sessions"}</h3>
               <ul className="bg-card border">
-                {sessions.map(session => <SessionRow key={session.id} session={session} />)}
+                {sessions.map(session => <SessionRow key={session.id} session={session} when={sessions.length > 1 ? shortWhen(window) : undefined} />)}
               </ul>
             </section>
           )}
@@ -97,6 +104,8 @@ export function PersonDrawer({ value }: { value: string }) {
             <h3 id="person-runs" className="mb-3 text-[15px]/[22px] font-semibold">Their runs {when}</h3>
             {list.length
               ? <RunTable runs={list.slice(0, shown).map(fromRun)} name="message" titles={titles.data} total={list.length}
+                  agentColumn={new Set(list.map(run => run.agent)).size > 1}
+                  dayHeaders={localDay(window.since) !== localDay(window.until - 1)}
                   onMore={() => changeShown(shown + PAGE)} />
               : <DrawerMessage>No runs {when}.</DrawerMessage>}
           </section>
@@ -129,14 +138,14 @@ function sessionsOf(runs: Run[]): PersonSession[] {
 
 function Stat({ label, value }: { label: string; value: string }) {
   return (
-    <div className="border-l px-4 py-3 first:border-l-0">
+    <div className="border-l px-4 py-2.5 first:border-l-0">
       <dt className="text-muted-foreground text-[13px]/5">{label}</dt>
-      <dd className="mt-1 text-xl/7 font-medium tabular-nums">{value}</dd>
+      <dd className="mt-0.5 text-lg/7 font-medium tabular-nums">{value}</dd>
     </div>
   );
 }
 
-function SessionRow({ session }: { session: PersonSession }) {
+function SessionRow({ session, when }: { session: PersonSession; when?: string }) {
   const detail = useRead(getSession, session.id, {});
   const state = detail.data;
   const last = state?.lastRun;
@@ -153,7 +162,8 @@ function SessionRow({ session }: { session: PersonSession }) {
             : detail.loading ? <Skeleton className="h-2.5 w-32 rounded-none" /> : `${formatCount(session.runs)} ${session.runs === 1 ? "run" : "runs"}`}
         </span>
       </span>
-      <span className="text-[13px]/5 tabular-nums">{formatSpend(session.spend)}</span>
+      {/* With one session its spend is the header's; it's repeated only to tell several apart. */}
+      {when && <span className="text-[13px]/5 tabular-nums">{formatSpend(session.spend)} <span className="text-muted-foreground">{when}</span></span>}
       <Button variant="outline" size="sm" render={<Link to={`sessions/${encodeURIComponent(session.id)}`} />}>
         Open session <ArrowRight />
       </Button>

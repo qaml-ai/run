@@ -5,6 +5,10 @@ export type StepRow = {
   text?: string; textTone?: "ink" | "muted" | "error";
   offsetMs?: number; durationMs?: number; costUsd?: number; costStatus?: Step["costStatus"];
   input?: string; result?: string; error?: string;
+  /** A failed step's raw code, category and whether it can be retried, as recorded. */
+  errorDetail?: string;
+  /** A model call's tokens, to check its cost against. */
+  tokens?: { input: number; cached: number; output: number };
 };
 
 export type RunSteps = {
@@ -27,7 +31,14 @@ function called(names: string[]) {
 /** The run's reply closes the list, as the person's message opens it. */
 function replyRow(run: SessionRun): StepRow[] {
   const reply = collapse(run.text);
-  return reply ? [{ key: "reply", kind: "reply", name: "", retry: false, failed: false, text: `“${cut(reply, 280)}”`, textTone: "ink" }] : [];
+  if (reply) return [{ key: "reply", kind: "reply", name: "", retry: false, failed: false, text: `“${cut(reply, 280)}”`, textTone: "ink" }];
+  // Say plainly when the person got no answer, so a failed run doesn't end mid-list.
+  if (run.status === "failed" || run.status === "cancelled") {
+    return [{ key: "reply", kind: "reply", name: "", retry: false, failed: false,
+      text: run.status === "failed" ? "No reply. The run failed before the agent answered." : "No reply. The run was stopped before the agent answered.",
+      textTone: "muted" }];
+  }
+  return [];
 }
 
 function toolRow(id: string, name: string, input: string | undefined, answer?: HistoryMessage, step?: Step): StepRow {
@@ -91,22 +102,30 @@ export function buildRunSteps({ run, actor, steps, messages }: Input): RunSteps 
       modelCostUsd += step.costUsd;
     } else {
       toolCostUsd += step.costUsd;
+      if (step.retryOf) continue;
       const names = children.get(step.parentId);
       if (names) names.push(step.toolName);
       else children.set(step.parentId, [step.toolName]);
     }
   }
+  const lastModelStep = ordered.filter(step => step.kind === "model").at(-1);
   for (const step of ordered) {
     const { id, durationMs, costUsd, costStatus } = step;
     const timing = { offsetMs: Date.parse(step.startedAt) - run.startedAt, durationMs, costUsd, costStatus };
     if (step.kind === "tool") {
-      rows.push({ ...toolRow(id, step.toolName, inputs.get(id), answers.get(id), step), ...timing });
+      const detail = step.ok ? undefined : [step.errorRawCode, step.errorCategory?.replaceAll("_", " "),
+        step.errorRetryable ? "can be retried" : step.errorRawCode || step.errorCategory ? "not retryable" : ""].filter(Boolean).join(" · ");
+      rows.push({ ...toolRow(id, step.toolName, inputs.get(id), answers.get(id), step), ...timing, errorDetail: detail || undefined });
     } else {
       const names = children.get(id);
-      const text = !step.ok ? step.errorSummary : names ? called(names) : undefined;
+      // A call with no tools either wrote the reply or was the last thing before the run failed.
+      const last = step === lastModelStep;
+      const text = !step.ok ? step.errorSummary : names ? called(names)
+        : last && collapse(run.text) ? "Wrote the reply" : last && run.status === "failed" ? "The run failed after this call" : undefined;
       rows.push({
         key: id, kind: "model", name: modelName(step.model), retry: !!step.retryOf, failed: !step.ok,
         text, textTone: step.ok ? "muted" : "error", ...timing,
+        tokens: { input: step.inputTokens, cached: step.cacheReadTokens, output: step.outputTokens },
       });
     }
   }

@@ -1,4 +1,4 @@
-import { useMemo, type ReactNode } from "react";
+import { useEffect, useMemo, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { homeFilters } from "@/lib/home-filters";
@@ -41,6 +41,27 @@ export function whenPhrase({ since, until }: Bounds, now = Date.now()) {
   return `on ${formatDayRange(localDay(since), lastDay)}`;
 }
 
+/** The same window in fewer words, beside a number: "today", "in 7 days", "on Dec 13". */
+export function shortWhen(window: Bounds, now = Date.now()) {
+  return whenPhrase(window, now).replace(" so far", "").replace("in the last ", "in ");
+}
+
+/** Back from a run returns to the row it came from: the list's scroll, and focus on that row. */
+export function useReturnToPlace(ready: boolean) {
+  useEffect(() => {
+    if (!ready) return;
+    const place = history.state?.drawerPlace as { run: string; scroll: number } | undefined;
+    if (!place) return;
+    // After the sheet has moved focus into its body.
+    const timer = setTimeout(() => {
+      const body = document.querySelector<HTMLElement>("[data-slot=sheet-body]");
+      if (body) body.scrollTop = place.scroll;
+      body?.querySelector<HTMLElement>(`[data-run="${CSS.escape(place.run)}"]`)?.focus({ preventScroll: true });
+    }, 60);
+    return () => clearTimeout(timer);
+  }, [ready]);
+}
+
 /** "Dec 8–14, 2026" for prompts, so a pasted question names its dates. */
 export function promptDates({ since, until }: Bounds) {
   const first = localDay(since);
@@ -69,9 +90,10 @@ export function RetryButton({ onClick }: { onClick: () => void }) {
 }
 
 /** Stand-ins shaped like what's coming: a meta line, the actions, then rows. */
-export function DrawerSkeleton({ rows = 6 }: { rows?: number }) {
+export function DrawerSkeleton({ rows = 6, heading = false }: { rows?: number; heading?: boolean }) {
   return (
     <div aria-hidden="true">
+      {heading && <Skeleton className="mb-4 h-4 w-16 rounded-none" />}
       <div className="bg-card border">
         <div className="h-10 border-b" />
         {Array.from({ length: rows }, (_, i) => (
@@ -87,6 +109,15 @@ export function DrawerSkeleton({ rows = 6 }: { rows?: number }) {
       </div>
     </div>
   );
+}
+
+export function ActionsSkeleton() {
+  return <span aria-hidden="true" className="flex gap-2"><Skeleton className="h-8 w-36 rounded-none" /><Skeleton className="h-8 w-32 rounded-none opacity-60" /></span>;
+}
+
+/** An ID inside a sentence, so a typo is easy to spot. */
+export function Code({ children }: { children: ReactNode }) {
+  return <code className="text-foreground font-mono text-xs/5 break-all">{children}</code>;
 }
 
 export function MetaSkeleton() {
