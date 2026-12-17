@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"reflect"
 	"sort"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework-jsontypes/jsontypes"
@@ -38,10 +39,20 @@ func TestSchemasAreValid(t *testing.T) {
 	}
 	sort.Strings(resources)
 	sort.Strings(sources)
-	wantR := []string{"camelrun_agent", "camelrun_channel", "camelrun_definition", "camelrun_provider_key", "camelrun_repo", "camelrun_schedule", "camelrun_skill", "camelrun_token", "camelrun_webhook"}
-	wantD := []string{"camelrun_account", "camelrun_agent", "camelrun_agents", "camelrun_model", "camelrun_models"}
+	wantR := []string{"camelrun_agent", "camelrun_channel", "camelrun_definition", "camelrun_provider_key", "camelrun_repo", "camelrun_schedule", "camelrun_session", "camelrun_skill", "camelrun_token", "camelrun_webhook"}
+	wantD := []string{"camelrun_account", "camelrun_agent", "camelrun_agents", "camelrun_model", "camelrun_models", "camelrun_session"}
 	if !reflect.DeepEqual(resources, wantR) || !reflect.DeepEqual(sources, wantD) {
 		t.Fatalf("resources %v, data sources %v", resources, sources)
+	}
+	for _, schemas := range []map[string]*tfprotov6.Schema{resp.ResourceSchemas, resp.DataSourceSchemas} {
+		legacy := schemas["camelrun_agent"].Block
+		session := schemas["camelrun_session"].Block
+		if !legacy.Deprecated || !strings.Contains(legacy.DeprecationMessage, "camelrun_session") || session.Deprecated {
+			t.Error("only the legacy agent should be deprecated in favor of camelrun_session")
+		}
+		if !reflect.DeepEqual(legacy.Attributes, session.Attributes) {
+			t.Error("session attributes must match the legacy agent, including secret handling")
+		}
 	}
 	// Secrets are write-only or sensitive.
 	agent := resp.ResourceSchemas["camelrun_agent"].Block
@@ -171,5 +182,56 @@ func TestFromAPIKeepsJSONFormatting(t *testing.T) {
 	}
 	if v := fromAPI(map[string]any{"type": "string"}, jsontypes.NormalizedType{}, prior); v.Equal(prior) {
 		t.Fatalf("different JSON kept")
+	}
+}
+
+func TestSessionMoveState(t *testing.T) {
+	server, err := testAccProviders["camelrun"]()
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := tfprotov6.MoveResourceStateRequest{
+		SourceProviderAddress: RegistryAddress,
+		SourceTypeName:        "camelrun_agent",
+		TargetTypeName:        "camelrun_session",
+		SourceState:           &tfprotov6.RawState{JSON: []byte(`{"id":"agt_example","key":"support","agent_token":"synthetic","keep_repo_on_destroy":true,"headers_wo_version":2}`)},
+	}
+	resp, err := server.MoveResourceState(context.Background(), &req)
+	if err != nil || resp.TargetState == nil {
+		t.Fatalf("move failed: %v, %v", err, resp.Diagnostics)
+	}
+	state, err := resp.TargetState.Unmarshal(agentSchema().Type().TerraformType(context.Background()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := req.SourceState.Unmarshal(state.Type())
+	if err != nil || !state.Equal(want) {
+		t.Fatal("move changed session state")
+	}
+	for _, raw := range []string{`{"id":`, `{"id":"agt_example","keep_repo_on_destroy":"not-a-bool"}`} {
+		bad := req
+		bad.SourceState = &tfprotov6.RawState{JSON: []byte(raw)}
+		failed, err := server.MoveResourceState(context.Background(), &bad)
+		if err != nil || failed.TargetState != nil || len(failed.Diagnostics) != 1 ||
+			failed.Diagnostics[0].Severity != tfprotov6.DiagnosticSeverityError ||
+			failed.Diagnostics[0].Summary != "Unable to move camelrun_agent state" {
+			t.Fatalf("expected a decode diagnostic and no target state, got %v, %v", failed, err)
+		}
+	}
+	for _, source := range []struct{ address, name string }{
+		{RegistryAddress, "camelrun_definition"},
+		{"registry.terraform.io/other/camelrun", "camelrun_agent"},
+	} {
+		other := req
+		other.SourceProviderAddress, other.SourceTypeName = source.address, source.name
+		failed, err := server.MoveResourceState(context.Background(), &other)
+		if err != nil || failed.TargetState != nil || len(failed.Diagnostics) == 0 || failed.Diagnostics[0].Severity != tfprotov6.DiagnosticSeverityError {
+			t.Fatalf("expected rejection of %v", source)
+		}
+	}
+	req.SourceSchemaVersion = 1
+	resp, err = server.MoveResourceState(context.Background(), &req)
+	if err != nil || len(resp.Diagnostics) == 0 || resp.Diagnostics[0].Severity != tfprotov6.DiagnosticSeverityError {
+		t.Fatal("expected an error moving future agent state")
 	}
 }

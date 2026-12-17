@@ -4,7 +4,7 @@ page_title: "camelrun_token Resource - camelrun"
 subcategory: ""
 description: |-
   An API key for the account, optionally scoped (POST /v2/tokens). The secret (token) is returned once, when the key is made: it is kept in state (sensitive) and can't be read back, so an imported key has none. Keys can't be changed: a new name or scopes makes a new key and revokes the old one. The key the provider itself uses can't be revoked through it (409 cannot_revoke_active_key).
-  Agent tokens (agt_tok_..., one agent only) are camelrun_agent.agent_token.
+  Agent tokens (agt_tok_..., one agent only) are camelrun_session.agent_token.
   Import by id: terraform import camelrun_token.x <id>.
 ---
 
@@ -12,7 +12,7 @@ description: |-
 
 An API key for the account, optionally scoped (`POST /v2/tokens`). The secret (`token`) is returned once, when the key is made: it is kept in state (sensitive) and can't be read back, so an imported key has none. Keys can't be changed: a new `name` or `scopes` makes a new key and revokes the old one. The key the provider itself uses can't be revoked through it (`409 cannot_revoke_active_key`).
 
-Agent tokens (`agt_tok_...`, one agent only) are `camelrun_agent.agent_token`.
+Agent tokens (`agt_tok_...`, one agent only) are `camelrun_session.agent_token`.
 
 Import by id: `terraform import camelrun_token.x <id>`.
 

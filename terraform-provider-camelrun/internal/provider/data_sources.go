@@ -110,7 +110,7 @@ func (d *agentDataSource) Metadata(_ context.Context, req datasource.MetadataReq
 
 func agentDataSchema() schema.Schema {
 	return schema.Schema{
-		MarkdownDescription: "One agent, by key or id (`GET /v2/agents/:idOrKey`). `config_json` is the whole configuration " +
+		MarkdownDescription: "One session (a v2 agent), by key or id (`GET /v2/agents/:idOrKey`). `config_json` is the whole configuration " +
 			"as the API returns it (header values masked).",
 		Attributes: map[string]schema.Attribute{
 			"id_or_key":    schema.StringAttribute{MarkdownDescription: "The agent's key or id.", Required: true},
@@ -131,6 +131,8 @@ func agentDataSchema() schema.Schema {
 
 func (d *agentDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = agentDataSchema()
+	resp.Schema.MarkdownDescription = "Deprecated. Use `data.camelrun_session`.\n\n" + resp.Schema.MarkdownDescription
+	resp.Schema.DeprecationMessage = "Use data.camelrun_session instead. Rename the data source and its references. Only managed resources need a moved block."
 }
 
 func (d *agentDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {

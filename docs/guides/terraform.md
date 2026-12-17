@@ -7,8 +7,21 @@ differ in the shape of the resources you write.
   `https://run.camelai.com/anthropic`, so Anthropic's own Terraform provider works against it. You write
   `anthropic_beta_agent`, `anthropic_beta_vault` and the rest, exactly as you would for Anthropic.
 - **Option 2: camelRun's provider (`qaml-ai/camelrun`).** Our own provider for camelRun's native `/v2` API. You write
-  `camelrun_agent`, `camelrun_channel`, `camelrun_schedule` and the rest, and get the features Anthropic's shape has no
+  `camelrun_session`, `camelrun_channel`, `camelrun_schedule` and the rest, and get the features Anthropic's shape has no
   place for.
+
+Already using `camelrun_agent`? Back up state securely and install the minor release with `camelrun_session`.
+Rename the resource and references, keeping schedule targets on the same `.id` or `.key`. Add a block per resource.
+
+```hcl
+moved {
+  from = camelrun_agent.support
+  to   = camelrun_session.support
+}
+```
+
+Expect no creates, updates or destroys. Apply the moves in every workspace before the next major release.
+Rename singular data sources and references without a move. Keep definitions unchanged.
 
 ## Which provider should I use?
 
@@ -29,7 +42,7 @@ The two providers are two views of the same account:
 
 - An `anthropic_beta_agent` is a Managed Agents **agent**: a template. Each session you start from it becomes an
   ordinary camelRun agent with the key `cma_<session id>`. Terraform manages the template, not the sessions.
-- A `camelrun_agent` **is** a camelRun agent: one durable agent with its own key, history, files and token, that you run
+- A `camelrun_session` manages a durable v2 agent with its own key, history, files and token, that you run
   directly (`POST /v2/agents/:key/runs`, the SDKs, a channel or a schedule).
 
 | | Option 1: `anthropics/anthropic` | Option 2: `qaml-ai/camelrun` |
@@ -37,7 +50,7 @@ The two providers are two views of the same account:
 | API it calls | `https://run.camelai.com/anthropic/v1` (Managed Agents shape) | `https://run.camelai.com/v2` (camelRun native) |
 | Registry status | Published by Anthropic; install as usual | Being published; until then build it locally ([steps](#install-build-it-locally)) |
 | Terraform version | 1.11 or later (tested with 1.17) | 1.11 or later |
-| Resources | agents, environments, vaults and credentials, skills, memory stores and memories, deployments | agents, definitions, skills, repos, webhooks, channels, schedules, API keys, provider keys |
+| Resources | agents, environments, vaults and credentials, skills, memory stores and memories, deployments | sessions, definitions, skills, repos, webhooks, channels, schedules, API keys, provider keys |
 | Secrets | Vault credentials (`token_wo`, `secret_value_wo`) | MCP and tool headers, webhook and channel secrets, channel credentials, provider keys (all `_wo`) |
 | Not covered | Organization admin resources, tunnels | Managed Agents resources (use Option 1) |
 
@@ -269,7 +282,7 @@ terraform {
 
 provider "camelrun" {} # reads CAMELRUN_API_KEY
 
-resource "camelrun_agent" "support" {
+resource "camelrun_session" "support" {
   key          = "support"
   model        = "anthropic/claude-sonnet-5-5" # needs added balance or BYOK; use "azure/gpt-6-luna" (or omit) on the $1 starter credit
   instructions = "You answer customer support questions. Be concise."
@@ -295,7 +308,7 @@ variable "docs_mcp_token" {
 }
 
 output "support_agent_token" {
-  value     = camelrun_agent.support.agent_token
+  value     = camelrun_session.support.agent_token
   sensitive = true
 }
 ```
@@ -322,7 +335,7 @@ Everything else has an id the API returns:
 
 | To import | Find the id with |
 | --- | --- |
-| an agent | its key, or `GET /v2/agents` (`id`, `agt_…`); data sources `camelrun_agent`, `camelrun_agents` |
+| an agent | its key, or `GET /v2/agents` (`id`, `agt_…`); data sources `camelrun_session`, `camelrun_agents` |
 | a repo | `GET /v2/repos`, or `repoId` on `GET /v2/agents/:key` |
 | a webhook, channel or API key | `GET /v2/webhooks`, `GET /v2/channels`, `GET /v2/tokens` |
 | a schedule | `GET /v2/agents/:key/schedules` |
@@ -332,7 +345,7 @@ Everything else has an id the API returns:
 Every resource imports:
 
 ```sh
-terraform import camelrun_agent.support support                  # by key, or by id
+terraform import camelrun_session.support support                # by key, or by id
 terraform import camelrun_definition.base base                   # slug
 terraform import camelrun_skill.sql camel-bots/sql-storage       # slug
 terraform import camelrun_repo.docs '<repo id>'
@@ -346,7 +359,7 @@ terraform import camelrun_provider_key.anthropic anthropic       # or <key scope
 Write-only values, an API key's secret, and a channel's `agent_config` can't be read back. After importing, put the
 secrets in the configuration and apply once.
 
-Creating never takes over something that exists: applying a `camelrun_agent` whose key is already in use fails with
+Creating never takes over something that exists: applying a `camelrun_session` whose key is already in use fails with
 `agent_exists` (`definition_exists` for definitions). Import it instead.
 
 ### Destroy
@@ -363,7 +376,7 @@ Creating never takes over something that exists: applying a `camelrun_agent` who
 
 | Resource | What it manages |
 | --- | --- |
-| `camelrun_agent` | An agent: model, instructions, builtins, tools, MCP servers, network policy, sandbox size and packages, history, dreaming, browser, search, spend limit and the rest; `agent_token` |
+| `camelrun_session` | An agent: model, instructions, builtins, tools, MCP servers, network policy, sandbox size and packages, history, dreaming, browser, search, spend limit and the rest; `agent_token` |
 | `camelrun_definition` | A reusable configuration agents are made from |
 | `camelrun_skill` | A skill (`SKILL.md` and reference files) |
 | `camelrun_repo` | A repo for an agent's workspace |
@@ -373,9 +386,9 @@ Creating never takes over something that exists: applying a `camelrun_agent` who
 | `camelrun_token` | A scoped API key; its secret is an attribute only when it is created |
 | `camelrun_provider_key` | Your own model provider key (BYOK), for the account or a key scope (`api_key_wo`) |
 
-Data sources: `camelrun_account`, `camelrun_agent`, `camelrun_agents`, `camelrun_model`, `camelrun_models`.
+Data sources: `camelrun_account`, `camelrun_session`, `camelrun_agents`, `camelrun_model`, `camelrun_models`.
 
-Not covered yet: runs and sessions (they are activity, not configuration), volumes, workspaces, monitors, triggers,
+Not covered yet: runs and Claude Managed Agents sessions, volumes, workspaces, monitors, triggers,
 vault secrets, GitHub Apps and Managed Agents resources (use Option 1).
 
 ## Using both in one config
@@ -387,10 +400,10 @@ Good fits, from Option 2 next to Option 1 agents:
 
 - `camelrun_provider_key`: your own Anthropic key, so `claude-…` models in every session run on it, billed by Anthropic.
 - `camelrun_token`: scoped API keys for your services.
-- Native agents (`camelrun_agent`) and their channels, webhooks and schedules, alongside your Managed Agents.
+- Native agents (`camelrun_session`) and their channels, webhooks and schedules, alongside your Managed Agents.
 
 One rule: **don't manage the same thing with both.** In particular, don't import the `cma_<session id>` agents behind
-sessions as `camelrun_agent`: sessions create and own them.
+sessions as `camelrun_session`: sessions create and own them.
 
 ```hcl
 terraform {
@@ -479,7 +492,7 @@ The same applies when a change would replace the resource (for example a new `va
 credential, and its vault must be replaceable).
 
 **`agent_exists` on apply (Option 2).** The key is already used by an agent made outside Terraform. Import it
-(`terraform import camelrun_agent.<name> <key>`) or choose another key.
+(`terraform import camelrun_session.<name> <key>`) or choose another key.
 
 **"Provider development overrides are in effect" (Option 2).** Expected while you use a local build. If
 `terraform init` instead fails to find `qaml-ai/camelrun` in the Registry, the `dev_overrides` block isn't being read:

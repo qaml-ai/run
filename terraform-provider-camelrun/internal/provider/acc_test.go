@@ -662,3 +662,69 @@ data "camelrun_agents" "mine" {
 		},
 	)
 }
+
+func TestAccSessionMove(t *testing.T) {
+	key := acctest.RandomWithPrefix("tf-move")
+	cfg := func(kind string) string {
+		return fmt.Sprintf(`
+terraform {
+  required_providers {
+    camelrun = { source = "qaml-ai/camelrun" }
+  }
+}
+resource "camelrun_%[1]s" "a" {
+  key   = %q
+  model = "mock/echo"
+  keep_repo_on_destroy = true
+  network = { allowed_hosts = ["example.com"] }
+}
+resource "camelrun_schedule" "s" {
+  agent = camelrun_%[1]s.a.id
+  prompt = "Daily report"
+  cron = "0 9 * * *"
+}
+resource "camelrun_schedule" "by_key" {
+  agent = camelrun_%[1]s.a.key
+  prompt = "Evening report"
+  cron = "0 18 * * *"
+}
+`, kind, key)
+	}
+	moved := cfg("session") + `
+moved {
+  from = camelrun_agent.a
+  to   = camelrun_session.a
+}
+data "camelrun_session" "lookup" {
+  id_or_key = camelrun_session.a.key
+}
+`
+	byKey := importStep("camelrun_session.a", "agent_token", "keep_repo_on_destroy")
+	byKey.ImportStateId = key
+	t.Setenv(resource.EnvTfAccProviderNamespace, RegistryNamespace)
+	accTest(t,
+		resource.TestStep{Config: cfg("agent")},
+		resource.TestStep{
+			Config: moved,
+			ConfigPlanChecks: resource.ConfigPlanChecks{
+				PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction("camelrun_session.a", plancheck.ResourceActionNoop),
+					plancheck.ExpectResourceAction("camelrun_schedule.s", plancheck.ResourceActionNoop),
+					plancheck.ExpectResourceAction("camelrun_schedule.by_key", plancheck.ResourceActionNoop),
+				},
+			},
+			Check: resource.ComposeAggregateTestCheckFunc(
+				resource.TestCheckResourceAttrSet("camelrun_session.a", "agent_token"),
+				resource.TestCheckResourceAttr("camelrun_session.a", "keep_repo_on_destroy", "true"),
+				resource.TestCheckResourceAttrPair("data.camelrun_session.lookup", "id", "camelrun_session.a", "id"),
+				resource.TestCheckResourceAttrPair("camelrun_schedule.s", "agent", "camelrun_session.a", "id"),
+				resource.TestCheckResourceAttrPair("camelrun_schedule.by_key", "agent", "camelrun_session.a", "key"),
+			),
+		},
+		noDrift(moved),
+		byKey,
+		importStep("camelrun_session.a", "agent_token", "keep_repo_on_destroy"),
+		importStep("camelrun_schedule.s"),
+		importStep("camelrun_schedule.by_key"),
+	)
+}

@@ -3,13 +3,13 @@
 page_title: "camelrun_repo Resource - camelrun"
 subcategory: ""
 description: |-
-  A camelFS repository (POST /v2/repos): a workspace agents can share through camelrun_agent.repo_id. A repo given to an agent this way is never deleted with the agent. The API has no rename: changing name replaces the repo, and destroying it deletes its files.
+  A camelFS repository (POST /v2/repos): a workspace agents can share through camelrun_session.repo_id. A repo given to an agent this way is never deleted with the agent. The API has no rename: changing name replaces the repo, and destroying it deletes its files.
   Import by id: terraform import camelrun_repo.x repo_....
 ---
 
 # camelrun_repo (Resource)
 
-A camelFS repository (`POST /v2/repos`): a workspace agents can share through `camelrun_agent.repo_id`. A repo given to an agent this way is never deleted with the agent. The API has no rename: changing `name` replaces the repo, and destroying it deletes its files.
+A camelFS repository (`POST /v2/repos`): a workspace agents can share through `camelrun_session.repo_id`. A repo given to an agent this way is never deleted with the agent. The API has no rename: changing `name` replaces the repo, and destroying it deletes its files.
 
 Import by id: `terraform import camelrun_repo.x repo_...`.
 
@@ -21,12 +21,12 @@ resource "camelrun_repo" "shared" {
 }
 
 # Two agents on one workspace. A repo given in repo_id is never deleted with an agent.
-resource "camelrun_agent" "writer" {
+resource "camelrun_session" "writer" {
   key     = "writer"
   repo_id = camelrun_repo.shared.id
 }
 
-resource "camelrun_agent" "reviewer" {
+resource "camelrun_session" "reviewer" {
   key     = "reviewer"
   repo_id = camelrun_repo.shared.id
 }

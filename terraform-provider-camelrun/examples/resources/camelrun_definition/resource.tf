@@ -7,7 +7,7 @@ resource "camelrun_definition" "triage" {
 }
 
 # Agents made from it take every field it sets, unless they set the field themselves.
-resource "camelrun_agent" "triage_eu" {
+resource "camelrun_session" "triage_eu" {
   key        = "triage-eu"
   definition = camelrun_definition.triage.slug
   language   = "de"

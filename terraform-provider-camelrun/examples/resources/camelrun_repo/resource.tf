@@ -3,12 +3,12 @@ resource "camelrun_repo" "shared" {
 }
 
 # Two agents on one workspace. A repo given in repo_id is never deleted with an agent.
-resource "camelrun_agent" "writer" {
+resource "camelrun_session" "writer" {
   key     = "writer"
   repo_id = camelrun_repo.shared.id
 }
 
-resource "camelrun_agent" "reviewer" {
+resource "camelrun_session" "reviewer" {
   key     = "reviewer"
   repo_id = camelrun_repo.shared.id
 }

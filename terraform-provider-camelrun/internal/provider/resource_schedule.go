@@ -45,7 +45,7 @@ func scheduleSchema() schema.Schema {
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"agent": schema.StringAttribute{
-				MarkdownDescription: "The agent's id or key (`camelrun_agent.x.id`). Changing it replaces the schedule.",
+				MarkdownDescription: "The agent's id or key (`camelrun_session.x.id`). Changing it replaces the schedule.",
 				Required:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},

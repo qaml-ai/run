@@ -29,7 +29,7 @@ func (r *repoResource) Metadata(_ context.Context, req resource.MetadataRequest,
 func repoSchema() schema.Schema {
 	keep := []planmodifier.String{stringplanmodifier.UseStateForUnknown()}
 	return schema.Schema{
-		MarkdownDescription: "A camelFS repository (`POST /v2/repos`): a workspace agents can share through `camelrun_agent.repo_id`. " +
+		MarkdownDescription: "A camelFS repository (`POST /v2/repos`): a workspace agents can share through `camelrun_session.repo_id`. " +
 			"A repo given to an agent this way is never deleted with the agent. The API has no rename: changing `name` " +
 			"replaces the repo, and destroying it deletes its files.\n\nImport by id: `terraform import camelrun_repo.x repo_...`.",
 		Attributes: map[string]schema.Attribute{

@@ -41,7 +41,7 @@ func definitionSchema() schema.Schema {
 	attrs["created_at"] = schema.Int64Attribute{MarkdownDescription: "Creation time (Unix ms).", Computed: true}
 	attrs["updated_at"] = schema.Int64Attribute{MarkdownDescription: "Last change (Unix ms).", Computed: true}
 	return schema.Schema{
-		MarkdownDescription: "A definition: an agent configuration that agents (`camelrun_agent.definition`), channels and " +
+		MarkdownDescription: "A definition: an agent configuration that agents (`camelrun_session.definition`), channels and " +
 			"delegated children are made from (`PUT /v2/definitions/:slug`). The definition is exactly the fields set " +
 			"here: a field left out is not part of it.\n\nImport by slug: `terraform import camelrun_definition.x support`.",
 		Attributes: attrs,

@@ -1,6 +1,6 @@
 # Terraform provider for camelRun
 
-Manage camelRun as code: agents, definitions, skills, repos, webhooks, channels, schedules, API keys and provider keys,
+Manage camelRun as code: sessions, definitions, skills, repos, webhooks, channels, schedules, API keys and provider keys,
 over camelRun's native `/v2` API (`v2/docs/API_V2.md`). Built on HashiCorp's `terraform-plugin-framework`; needs
 Terraform 1.11 or later (write-only attributes).
 
@@ -17,7 +17,7 @@ terraform {
 
 provider "camelrun" {} # CAMELRUN_API_KEY, and CAMELRUN_BASE_URL for a self-hosted camelRun
 
-resource "camelrun_agent" "support" {
+resource "camelrun_session" "support" {
   key          = "support"
   model        = "anthropic/claude-sonnet-5-5"
   instructions = "Answer support questions."
@@ -28,11 +28,45 @@ resource "camelrun_agent" "support" {
 The source address is `qaml-ai/camelrun` (`RegistryNamespace` in `internal/provider/provider.go`), published from
 the `qaml-ai/terraform-provider-camelrun` mirror; see Publishing.
 
+## Moving existing sessions before the next major release
+
+The deprecated `camelrun_agent` still manages a v2 agent. Install the minor release that includes
+`camelrun_session` and back up each workspace's state securely. State can contain tokens.
+Rename the resource type and all references together. Keep every argument unchanged and add a move for each address.
+
+```hcl
+moved {
+  from = camelrun_agent.support
+  to   = camelrun_session.support
+}
+```
+
+For schedules, change `agent = camelrun_agent.support.id` to `agent = camelrun_session.support.id`.
+If you used `.key`, keep `.key`. Switching between the two replaces the schedule even for the same session.
+Keep the exact prefix in imported IDs such as `support/sch_012345` or `agt_012345/sch_012345`.
+Only import unmanaged sessions, by key or ID. Reimporting loses the stored token.
+Rename `data.camelrun_agent` references and data blocks to `camelrun_session` without a move.
+Keep `camelrun_definition` and its slug imports unchanged.
+
+Run `terraform plan` in each workspace. Expect moves with zero adds, changes or destroys.
+Stop on replacement. Apply the moves, verify a clean plan and keep the blocks until all workspaces have migrated.
+
+### Next major release plan
+
+Only after this migration will `camelrun_agent` mean a v3 agent (today's definition).
+First separate the session implementation from `agentResource` and freeze the version 0 source schema
+used by its state mover. Reject session IDs (`agt_...`) on fresh imports into the new agent resource.
+Give the new agent resource schema version 1 and register a version 0 state upgrader that always returns an error before any API call,
+including for imported state. The diagnostic must say “Install the migration minor release, apply the moved blocks
+from camelrun_agent to camelrun_session in every workspace, then retry the major upgrade.”
+Test that unmigrated state fails without writes. Support a separate move from `camelrun_definition` and resolve
+legacy slug imports to the new identity then.
+
 ## Resources and data sources
 
 | Terraform | API | Notes |
 | --- | --- | --- |
-| `camelrun_agent` | `PUT /v2/agents/:key`, `GET`/`DELETE /v2/agents/:id` | Every config field; `agent_token` (sensitive); destroy waits for the asynchronous deletion; `keep_repo_on_destroy` |
+| `camelrun_session` | `PUT /v2/agents/:key`, `GET`/`DELETE /v2/agents/:id` | Every config field; `agent_token` (sensitive); destroy waits for the asynchronous deletion; `keep_repo_on_destroy` |
 | `camelrun_definition` | `PUT`/`GET`/`DELETE /v2/definitions/:slug` | The same config fields as an agent |
 | `camelrun_skill` | `PUT`/`GET`/`DELETE /v2/skills/:slug` | `SKILL.md` and reference files |
 | `camelrun_repo` | `POST /v2/repos`, `GET`/`DELETE /v2/repos/:id` | No rename in the API: a new `name` replaces it |
@@ -42,11 +76,11 @@ the `qaml-ai/terraform-provider-camelrun` mirror; see Publishing.
 | `camelrun_token` | `POST`/`GET`/`DELETE /v2/tokens` | `token` only at creation; no update in the API: changes replace the key |
 | `camelrun_provider_key` | `PUT`/`GET`/`DELETE /v2/providers/:provider` (and `/v2/key-scopes/:scope/...`) | `api_key_wo`, `headers_wo` |
 | data `camelrun_account` | `GET /v2/me` | |
-| data `camelrun_agent`, `camelrun_agents` | `GET /v2/agents/:idOrKey`, `GET /v2/agents` (all pages) | |
+| data `camelrun_session`, `camelrun_agents` | `GET /v2/agents/:idOrKey`, `GET /v2/agents` (all pages) | |
 | data `camelrun_model`, `camelrun_models` | `GET /v2/models` | |
 
 Agent tokens (`agt_tok_...`) are not a separate resource: the API mints one per agent and returns it from the upsert,
-so it is `camelrun_agent.agent_token`.
+so it is `camelrun_session.agent_token`.
 
 ## Behaviour
 

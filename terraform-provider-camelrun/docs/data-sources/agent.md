@@ -3,12 +3,15 @@
 page_title: "camelrun_agent Data Source - camelrun"
 subcategory: ""
 description: |-
-  One agent, by key or id (GET /v2/agents/:idOrKey). config_json is the whole configuration as the API returns it (header values masked).
+  Deprecated. Use data.camelrun_session.
+  One session (a v2 agent), by key or id (GET /v2/agents/:idOrKey). config_json is the whole configuration as the API returns it (header values masked).
 ---
 
 # camelrun_agent (Data Source)
 
-One agent, by key or id (`GET /v2/agents/:idOrKey`). `config_json` is the whole configuration as the API returns it (header values masked).
+Deprecated. Use `data.camelrun_session`.
+
+One session (a v2 agent), by key or id (`GET /v2/agents/:idOrKey`). `config_json` is the whole configuration as the API returns it (header values masked).
 
 ## Example Usage
 
