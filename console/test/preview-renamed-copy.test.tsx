@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { Model } from "@/lib/api";
 import { useOnboarding } from "@/lib/onboarding";
+import { consumePreview } from "@/lib/preview";
 import { ChannelsPage } from "@/pages/channels";
 import { TestPanel } from "@/pages/channels/activity";
 import { CredentialsPage } from "@/pages/credential-store";
@@ -15,14 +16,22 @@ import { agent, HOUR, json, now, slack, stubAccount } from "./agent-fixtures";
 
 const previousUrl = location.href;
 
+// The preview is read once per document, after sign-in, from the account's own key.
+const previewKey = "camelrun.preview:test";
+function setPreviewForTest(on: boolean) {
+  if (on) localStorage.setItem(previewKey, "new-console");
+  else localStorage.removeItem(previewKey);
+  consumePreview({ tenantId: "test" });
+}
+
 beforeEach(() => {
-  localStorage.setItem("camelrun.preview", "new-console");
+  setPreviewForTest(true);
 });
 
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
-  localStorage.removeItem("camelrun.preview");
+  setPreviewForTest(false);
   history.replaceState(null, "", previousUrl);
 });
 
@@ -148,7 +157,7 @@ it("removes the loading column when the definitions request fails", async () => 
 });
 
 it("skips the definitions request and column outside the preview", async () => {
-  localStorage.removeItem("camelrun.preview");
+  setPreviewForTest(false);
   const fetch = renderModels();
   await screen.findByText("openai/single");
   expect(fetch).not.toHaveBeenCalledWith("/console/v2/definitions", expect.anything());
