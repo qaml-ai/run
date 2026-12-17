@@ -172,26 +172,37 @@ export class AgentDO extends DurableObject<Env> {
     return lifecycle.confirmExperiment(agent(this), tenantId, key, patch, promote, id, base);
   }
   undoApply(tenantId: string, id: string) { return lifecycle.undoApply(agent(this), tenantId, id); }
-  initAgent(incoming: lifecycle.InitAgentIncoming, initialRun?: { input: StartRunInput; hints?: StartRunHints }): ReturnType<typeof lifecycle.initAgent> { return lifecycle.initAgent(agent(this), incoming, initialRun); }
 
-  // A create can lose the final TenantDO acknowledgement. Persist proof only after
-  // initialization (including any prompt) and the same credential checks as the Worker.
-  private initializingV3?: boolean;
+  // A pre-upgrade tenant can still dispatch v2 writes to a pending session.
+  private initializing = 0;
+  private beginInit() {
+    if (this.ctx.storage.kv.get("v3:abandoned")) {
+      throw apiError("session_creation_pending", "Session preparation expired");
+    }
+    this.initializing++;
+  }
+
+  async initAgent(incoming: lifecycle.InitAgentIncoming, initialRun?: { input: StartRunInput; hints?: StartRunHints }): ReturnType<typeof lifecycle.initAgent> {
+    this.beginInit();
+    try {
+      return await lifecycle.initAgent(agent(this), incoming, initialRun);
+    } finally {
+      this.initializing--;
+    }
+  }
 
   // Serialize takeover with init, including a delayed dispatch after this object is evicted.
   async abandonV3Preparation(): Promise<boolean> {
-    if (this.initializingV3 || this.destroying || this.ctx.storage.kv.get("v3:created")) return false;
+    if (this.initializing || this.destroying || this.ctx.storage.kv.get("v3:created")) return false;
     this.ensureSql();
-    if (this.ctx.storage.sql.exec("SELECT 1 FROM runs LIMIT 1").toArray().length) return false;
+    if (this.readConfigOrNull() || this.ctx.storage.sql.exec("SELECT 1 FROM runs LIMIT 1").toArray().length) return false;
     this.ctx.storage.kv.put("v3:abandoned", true);
     return true;
   }
 
+  // Persist proof only after initialization and the same credential checks as the Worker.
   async initV3Session(requestHash: string, ...args: Parameters<AgentDO["initAgent"]>) {
-    if (this.ctx.storage.kv.get("v3:abandoned")) {
-      throw apiError("session_creation_pending", "Session preparation expired");
-    }
-    this.initializingV3 = true;
+    this.beginInit();
     try {
       const [incoming, initialRun] = args;
       const result = await lifecycle.initAgent(agent(this), incoming, initialRun, undefined, async config => {
@@ -210,13 +221,13 @@ export class AgentDO extends DurableObject<Env> {
       this.ctx.storage.kv.put("v3:created", requestHash);
       return result;
     } finally {
-      this.initializingV3 = false;
+      this.initializing--;
     }
   }
 
   // A lost RPC reply can arrive while init is still running. Neither publish nor roll back then.
   async hasV3SessionReceipt(requestHash: string): Promise<boolean | null> {
-    if (this.initializingV3) return null;
+    if (this.initializing) return null;
     return !this.destroying && this.ctx.storage.kv.get("v3:created") === requestHash;
   }
 

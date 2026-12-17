@@ -491,13 +491,14 @@ export async function deleteDefinition(t: Tenant, slug: string): Promise<boolean
     .toArray().length > 0;
 }
 
-export function resolveAgentSync(t: Tenant, profile: TenantProfile, idOrKey: string): AgentIndexEntry | null {
+export function resolveAgentSync(t: Tenant, profile: TenantProfile, idOrKey: string, rejectPending = false): AgentIndexEntry | null {
   const row = t.ctx.storage.sql
     .exec<{
       id: string;
       agent_key: string;
       token_hash: string;
       sealed_token: string;
+      v3_pending: number | null;
       model: string;
       key_scope: string | null;
       repo_id: string | null;
@@ -511,6 +512,7 @@ export function resolveAgentSync(t: Tenant, profile: TenantProfile, idOrKey: str
     )
     .toArray()[0];
   if (!row) return null;
+  if (rejectPending && row.v3_pending) throw new ApiError(409, "session_creation_pending", "Session creation is still in progress");
   return {
     id: row.id,
     tenantId: profile.id,
@@ -627,7 +629,7 @@ export async function prepareAgentUpsert(t: Tenant, params: PrepareAgentParams, 
       if (verifiedKey && (v3 || referencesMcpCredential(defCfg))) assertCredentialConfig(tenantKeyAuth(verifiedKey.auth), defCfg);
     }
 
-    const existing = resolveAgentSync(t, profile, params.key);
+    const existing = resolveAgentSync(t, profile, params.key, !createOnly);
     if (createOnly && existing) throw new ApiError(412, "agent_exists", `Agent '${params.key}' already exists`);
     const created = !existing;
     if (created && !params.input.model && defCfg?.modelNeedsChoosing) {

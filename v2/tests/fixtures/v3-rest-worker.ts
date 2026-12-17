@@ -1,8 +1,21 @@
+import { extractApiError } from "../../worker/src/types.ts";
 import { apiError } from "../../worker/src/lib/error-codes.ts";
 import worker, { AgentDO as BaseAgent, TenantDO as BaseTenant } from "./obs-errors-calls-worker.ts";
 export * from "./obs-errors-calls-worker.ts";
 
 export class AgentDO extends BaseAgent {
+  async raceLegacyInit(tenantId: string, id: string, late: boolean) {
+    const init = () => this.initAgent({ id, tenantId, key: id, model: "mock/default" });
+    if (late) {
+      await this.abandonV3Preparation();
+      return init().then(() => "accepted", err => extractApiError(err)?.code);
+    }
+    const pending = init();
+    const abandoned = await this.abandonV3Preparation();
+    await pending;
+    return abandoned;
+  }
+
   override async initV3Session(...args: Parameters<BaseAgent["initV3Session"]>) {
     const result = await super.initV3Session(...args);
     if (args[1].key === "lost-init") throw apiError("do_update_pending", "Fixture lost init reply");
@@ -59,6 +72,9 @@ export class TenantDO extends BaseTenant {
       sql.exec("DELETE FROM provider_keys WHERE provider='fixture'");
       sql.exec("UPDATE tenant_profile SET default_model=NULL");
     }
+    // Reproduce a PUT prepared by an older TenantDO that ignored the pending flag.
+    if (action === "legacy-put") sql.exec("UPDATE agents_index SET v3_pending=NULL WHERE agent_key='lost-prep'");
+    if (action === "legacy-expire") sql.exec("UPDATE agents_index SET v3_pending=1, created_at=0 WHERE agent_key='lost-prep'");
     if (action === "expire") sql.exec("UPDATE agents_index SET created_at=0 WHERE v3_pending=1");
     if (action === "drop-completion") kv.put("fixture:completion-outage", true);
     if (action === "release") this.barrier.resolve();
@@ -92,6 +108,13 @@ export default {
     if (new URL(request.url).pathname !== "/__v3-test") return worker.fetch(...args);
     const { tenantId, action } = await request.json<{ tenantId: string; action: string }>();
     const tenant = env.TENANT_DO.getByName(tenantId) as unknown as TenantDO;
+    if (action === "legacy-race") {
+      const race = (late: boolean) => {
+        const id = crypto.randomUUID();
+        return (env.AGENT_DO.getByName(id) as unknown as AgentDO).raceLegacyInit(tenantId, id, late);
+      };
+      return Response.json({ during: await race(false), late: await race(true) });
+    }
     const result = await tenant.control(action);
     if (action !== "restart" || !result.claim) return Response.json(result);
     const agent = env.AGENT_DO.getByName(result.claim.id) as unknown as AgentDO;

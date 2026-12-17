@@ -317,6 +317,7 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
     const { claim, counts } = await control("poll");
     assert.ok(claim?.pending);
     assert.deepEqual(counts, { sessions: 1, agents: 1, leases: 1 });
+    await rejects(409, "session_creation_pending", "/v2/agents/lost-prep", "PUT", { instructions: "v2" });
     await rejects(409, "session_creation_pending", "/v3/sessions", "POST", body);
     await control("expire");
     const retry = await api("/v3/sessions", "POST", body);
@@ -326,6 +327,26 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
     assert.equal((await api("/v3/sessions", "POST", body)).id, retry.id);
     assert.equal((await api("/v3/sessions/lost-prep/runs")).runs.length, 1);
     assert.deepEqual((await control("poll")).counts, { sessions: 1, agents: 1, leases: 0 });
+  });
+
+  await t.test("v2 initialization and abandonment cannot both win", async () => {
+    const { control } = await tenant();
+    assert.deepEqual(await control("legacy-race"), { during: false, late: "session_creation_pending" });
+  });
+
+  await t.test("expiry preserves a promptless v2 PUT accepted by an older tenant", async () => {
+    const { api, control, rejects } = await tenant();
+    const body = { key: "lost-prep" };
+    await rejects(503, "updating", "/v3/sessions", "POST", body);
+    const { claim } = await control("legacy-put");
+    const saved = await api("/v2/agents/lost-prep", "PUT", { instructions: "keep me" });
+    assert.equal(saved.id, claim?.id);
+    assert.ok(saved.agentToken);
+    await control("legacy-expire");
+    await rejects(409, "session_creation_pending", "/v3/sessions", "POST", body);
+    const view = await client(saved.agentToken).api("/v2/agents/lost-prep");
+    assert.equal(view.id, saved.id);
+    assert.equal(view.instructions, "keep me");
   });
 
   for (const [key, failure] of [["interrupted", "completion RPC"], ["lost-init", "init reply"]] as const) {
