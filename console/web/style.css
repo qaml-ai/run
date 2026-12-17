@@ -1,6 +1,9 @@
 @import "tailwindcss";
 @import "tw-animate-css";
 @custom-variant dark (&:where(.dark, .dark *));
+/* The new console (the preview switch) marks <html data-preview>, so shared components can take its look in CSS alone,
+   without importing the switch (which would pull it into every chunk that shares them, the ops dashboard's too). */
+@custom-variant preview (&:where([data-preview] *));
 
 /* Fonts are self-hosted: the console's CSP allows fonts from 'self' only. Figtree and
    Geist Mono come from @fontsource (main.tsx). CamelCool is the display face, for the

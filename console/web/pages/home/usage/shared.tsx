@@ -8,13 +8,6 @@ export function rangeWords({ range, day, window }: HomeState) {
   return range === "today" ? "today" : "in the " + window.label.toLowerCase();
 }
 
-/** The runs list's filter for a time span, keeping the agent filter. */
-export function runsFilter(since: number, until: number, agent?: string, extra: Record<string, string> = {}) {
-  const query = new URLSearchParams({ ...extra, since: String(since), until: String(until) });
-  if (agent) query.set("agent", agent);
-  return query.toString();
-}
-
 /** A local calendar day's half-open bounds, by calendar arithmetic. */
 export function dayBounds(day: string) {
   const start = new Date(day + "T00:00:00");

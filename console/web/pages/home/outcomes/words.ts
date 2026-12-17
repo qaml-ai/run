@@ -1,3 +1,4 @@
+import { runsDrawerValue } from "@/components/obs/drawers/runs-filter";
 import type { Goal, RunFilters } from "@/lib/client/types";
 import type { HomeState } from "@/lib/home-state";
 import { formatChange, formatPercent } from "@/lib/time-words";
@@ -89,17 +90,37 @@ export function rateChangeWords(current: number | null, previous: number | null,
   return `${current > previous ? "up" : "down"} from ${from} ${then}`;
 }
 
+/** A share of people, in whole percents ("62%"), the way Overview says it. */
+export function formatShare(rate: number | null | undefined): string {
+  return rate == null ? "–" : formatPercent(rate);
+}
+
+/** "down from 66% in the previous 7 days", for a share of people. Nothing when either side is unknown. */
+export function shareChangeWords(current: number | null | undefined, previous: number | null | undefined, then: string): string | undefined {
+  if (current == null || previous == null) return undefined;
+  const from = formatShare(previous);
+  if (formatShare(current) === from) return "same as " + then;
+  return `${current > previous ? "up" : "down"} from ${from} ${then}`;
+}
+
+/** A change in a share of people, in whole points between the two shares as shown: "↓ 4 pts", "Same". */
+export function shareChange(current: number | null | undefined, previous: number | null | undefined): {
+  arrow: "↓" | "↑" | null; text: string;
+} | null {
+  if (current == null || previous == null) return null;
+  const points = Math.round(current * 100) - Math.round(previous * 100);
+  if (points === 0) return { arrow: null, text: "Same" };
+  const size = Math.abs(points);
+  return { arrow: points > 0 ? "↑" : "↓", text: size === 1 ? "1 pt" : `${size} pts` };
+}
+
 export function countChangeWords(current: number, previous: number, then: string): string {
   return formatChange(current, previous, { kind: "count", then });
 }
 
-export function runsValue(filters: RunFilters): string {
-  const query = new URLSearchParams();
-  for (const key of [
-    "since", "until", "agent", "session", "status", "goal", "goalHit", "tool", "personFirstSeenSince", "personFirstSeenUntil",
-  ] as const) {
-    const value = filters[key];
-    if (value !== undefined) query.set(key, Array.isArray(value) ? value.join(",") : String(value));
-  }
-  return query.toString();
-}
+/**
+ * The runs drawer's value, from the one serializer in `runs-filter.ts`. Kept under this name only for the goal drawer,
+ * which still imports it; new code calls `openRuns()` or `runsDrawerValue()` directly.
+ */
+export const runsValue = ({ status, limit: _, ...filters }: RunFilters): string =>
+  runsDrawerValue({ ...filters, ...(status !== undefined && { status: [status].flat() }) });

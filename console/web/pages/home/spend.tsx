@@ -229,7 +229,7 @@ export function SpendTab({ state }: { state: HomeState }) {
               : failed.error ? <LoadError what="Spend on failed runs" error={failed.error} onRetry={failed.reload} />
               : !failed.data ? <><TableSkeleton rows={3} /><Loading what="spend on failed runs" /></>
               : !failed.data.total.failedRuns ? <EmptyLine>No runs failed {rangeWords(state)}.</EmptyLine>
-              : <FailedSpendTable data={failed.data} />}
+              : <FailedSpendTable data={failed.data} state={state} />}
           </section>
           {footnotes && <Footnote>{footnotes}</Footnote>}
         </>

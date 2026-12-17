@@ -14,6 +14,8 @@ import { Link } from "@/lib/router";
 import { cn, lazyNamed } from "@/lib/utils";
 
 const PreviewNav = lazyNamed(() => import("@/components/preview-nav"), "PreviewNav");
+// Settings has its own nav, but the same search and ⌘K as the rest of the preview (the same chunk as PreviewNav's).
+const SidebarSearch = lazyNamed(() => import("@/components/command-search"), "SidebarSearch");
 
 // The logo and account menu (including Turn off the preview) stay usable if this chunk fails.
 class PreviewNavBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
@@ -64,7 +66,7 @@ function SetupCard({ steps, active }: { steps?: Step[]; active: boolean }) {
           >
             <span className="flex items-baseline justify-between gap-2">
               <span className="text-[13px] font-medium">Get started</span>
-              <span aria-hidden="true" className="text-muted-foreground font-mono text-xs tabular-nums">
+              <span aria-hidden="true" className="text-muted-foreground font-mono preview:font-sans text-xs tabular-nums">
                 {done}/{total}
               </span>
               <span className="sr-only">{`${done} of ${total} steps done.`}</span>
@@ -100,7 +102,11 @@ export function SidebarContent({ route, me, billing, current, overviewTo, setup,
       </div>
       <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-3 pt-1 pb-3">
         {route.area === "settings" ? (
-          <SettingsNav current={current} teams={!!me.team} />
+          <SettingsNav current={current} teams={!!me.team} search={preview && (
+            <PreviewNavBoundary>
+              <Suspense fallback={<div aria-hidden="true" className="border-border bg-background mb-2 h-8 shrink-0 border" />}><SidebarSearch /></Suspense>
+            </PreviewNavBoundary>
+          )} />
         ) : (
           <>
             <SetupCard steps={setup} active={starting} />

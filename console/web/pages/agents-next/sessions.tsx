@@ -1,12 +1,12 @@
 import { InlineLink } from "@/components/obs/inline-link";
 import { StatusDot } from "@/components/obs/status-dot";
 import { Skeleton } from "@/components/ui/skeleton";
-import { EmptyCell, TableCell, TableName, TableRow } from "@/components/ui/table";
+import { EmptyCell, TableCell, TableHead, TableName, TableRow } from "@/components/ui/table";
 import { useSessions } from "@/lib/client/sessions";
 import type { Session } from "@/lib/client/types";
 import { navigate } from "@/lib/router";
 import { formatAgo, formatCount, formatDayLabel, formatElapsed } from "@/lib/time-words";
-import { Head, Section, Unavailable } from "./parts";
+import { Section, Unavailable } from "./parts";
 
 const SHOWN = 5;
 
@@ -57,7 +57,7 @@ export function RecentSessions({ agent, now }: { agent: string; now: number }) {
         <div className="bg-card overflow-x-auto border">
           <table className="w-full min-w-[560px] text-[13px]/5">
             <thead className="border-b">
-              <tr><Head>Session</Head><Head>Status</Head><Head>Started</Head><Head numeric>Last activity</Head></tr>
+              <tr><TableHead>Session</TableHead><TableHead>Status</TableHead><TableHead>Started</TableHead><TableHead numeric>Last activity</TableHead></tr>
             </thead>
             <tbody className="[&_tr:last-child]:border-0">
               {list.map(session => (

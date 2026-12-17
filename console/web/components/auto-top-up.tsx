@@ -12,6 +12,7 @@ import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { ErrorAlert } from "@/components/common";
 import { InfoTip } from "@/components/info-tip";
+import { Money, MONEY } from "@/components/money";
 import { SettingsRow, SettingsRows, SettingsSection } from "@/components/settings-section";
 import { api, type AutoTopUp, type AutoTopUpOffReason, type Billing } from "@/lib/api";
 import { revealFirstInvalid } from "@/lib/focus";
@@ -72,7 +73,7 @@ const BRANDS: Record<string, string> = {
 
 function CardName({ card }: { card: NonNullable<AutoTopUp["card"]> }) {
   const brand = BRANDS[card.brand] ?? (card.brand && card.brand !== "unknown" ? capitalized(card.brand) : "Card");
-  return <>{brand} ending in <span className="font-mono tabular-nums">{card.last4}</span></>;
+  return <>{brand} ending in <span className={MONEY}>{card.last4}</span></>;
 }
 
 /** Dollars and cents from a field, or NaN. */
@@ -131,7 +132,7 @@ function TopUpDialog({ state, balanceUsd, onClose, onSaved }: {
           <ErrorAlert error={error} title="Not saved" className="mb-0" />
           <div className="grid gap-2">
             <Label htmlFor="top-up-threshold">When credit falls below (USD)</Label>
-            <Input id="top-up-threshold" className="font-mono" inputMode="decimal" autoComplete="off" disabled={busy} value={threshold}
+            <Input id="top-up-threshold" className={MONEY} inputMode="decimal" autoComplete="off" disabled={busy} value={threshold}
               aria-invalid={checked && thresholdError ? true : undefined}
               onChange={event => setThreshold(event.target.value.replace(/[^0-9.]/g, ""))} />
             {checked && thresholdError
@@ -140,7 +141,7 @@ function TopUpDialog({ state, balanceUsd, onClose, onSaved }: {
           </div>
           <div className="grid gap-2">
             <Label htmlFor="top-up-amount">Add (USD)</Label>
-            <Input id="top-up-amount" className="font-mono" inputMode="decimal" autoComplete="off" disabled={busy} value={amount}
+            <Input id="top-up-amount" className={MONEY} inputMode="decimal" autoComplete="off" disabled={busy} value={amount}
               aria-invalid={checked && amountError ? true : undefined}
               onChange={event => setAmount(event.target.value.replace(/[^0-9.]/g, ""))} />
             {checked && amountError
@@ -149,16 +150,16 @@ function TopUpDialog({ state, balanceUsd, onClose, onSaved }: {
           </div>
           {charge && (
             <dl className="bg-muted grid grid-cols-[1fr_auto] gap-y-1 border p-3 text-[13px]/5 tabular-nums">
-              <dt>Credit</dt><dd className="pl-4 text-right font-mono">{formatUsd(add)}</dd>
-              <dt className="text-muted-foreground">Processing fee (5.5%)</dt><dd className="text-muted-foreground pl-4 text-right font-mono">{formatUsd(charge.fee)}</dd>
-              <dt className="mt-1 border-t pt-2 font-medium">Each top-up charges</dt><dd className="mt-1 border-t pt-2 pl-4 text-right font-mono font-medium">{formatUsd(charge.total)}</dd>
+              <dt>Credit</dt><dd className={cn("pl-4 text-right", MONEY)}>{formatUsd(add)}</dd>
+              <dt className="text-muted-foreground">Processing fee (5.5%)</dt><dd className={cn("text-muted-foreground pl-4 text-right", MONEY)}>{formatUsd(charge.fee)}</dd>
+              <dt className="mt-1 border-t pt-2 font-medium">Each top-up charges</dt><dd className={cn("mt-1 border-t pt-2 pl-4 text-right font-medium", MONEY)}>{formatUsd(charge.total)}</dd>
             </dl>
           )}
           {chargesSoon && charge && (
             <p role="status" className="text-[13px]/5">
-              Your credit, <span className="font-mono tabular-nums">{formatUsd(balanceUsd)}</span>, is already below{" "}
-              <span className="font-mono tabular-nums">{formatUsd(below)}</span>, so your card is charged{" "}
-              <span className="font-mono tabular-nums">{formatUsd(charge.total)}</span> the next time your agents use credit.
+              Your credit, <Money usd={balanceUsd} />, is already below{" "}
+              <Money usd={below} />, so your card is charged{" "}
+              <Money usd={charge.total} /> the next time your agents use credit.
             </p>
           )}
           <DialogFooter>
@@ -186,11 +187,11 @@ function TurnOnDialog({ state, balanceUsd, open, onOpenChange, onConfirm }: {
         <AlertDialogHeader>
           <AlertDialogTitle>Turn on and charge {formatUsd(charge.total)} now?</AlertDialogTitle>
           <AlertDialogDescription>
-            Your credit, <span className="font-mono tabular-nums">{formatUsd(balanceUsd)}</span>, is already below{" "}
-            <span className="font-mono tabular-nums">{formatUsd(state.thresholdUsd)}</span>. Turning it on charges{" "}
+            Your credit, <Money usd={balanceUsd} />, is already below{" "}
+            <Money usd={state.thresholdUsd} />. Turning it on charges{" "}
             {state.card ? <CardName card={state.card} /> : "your card"} right away:{" "}
-            <span className="font-mono tabular-nums">{formatUsd(state.amountUsd)}</span> of credit and the{" "}
-            <span className="font-mono tabular-nums">{formatUsd(charge.fee)}</span> processing fee.
+            <Money usd={state.amountUsd} /> of credit and the{" "}
+            <Money usd={charge.fee} /> processing fee.
           </AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>
@@ -360,8 +361,8 @@ export function AutoTopUpSection({ state, billing, reload, canChange = true }: {
             <span className="text-foreground">
               {state.enabled ? (
                 <>
-                  On: adds <span className="font-mono tabular-nums">{formatUsd(state.amountUsd)}</span> when credit falls below{" "}
-                  <span className="font-mono tabular-nums">{formatUsd(state.thresholdUsd)}</span>
+                  On: adds <Money usd={state.amountUsd} /> when credit falls below{" "}
+                  <Money usd={state.thresholdUsd} />
                 </>
               ) : "Off"}
             </span>
@@ -416,18 +417,18 @@ export function AutoTopUpSection({ state, billing, reload, canChange = true }: {
             <InfoTip label="About top-ups">
               Each top-up adds this much credit and charges it with the 5.5% processing fee, as when you add credit
               yourself. It stops for the month once your spend reaches your{" "}
-              <span className="font-mono tabular-nums">{formatUsd(billing.monthlyCapUsd)}</span> monthly cap.
+              <Money usd={billing.monthlyCapUsd} /> monthly cap.
             </InfoTip>
           </>}
           action={canChange}
         >
           <span>
             <span className="text-foreground block">
-              Add <span className="font-mono tabular-nums">{formatUsd(state.amountUsd)}</span> when credit falls below{" "}
-              <span className="font-mono tabular-nums">{formatUsd(state.thresholdUsd)}</span>
+              Add <Money usd={state.amountUsd} /> when credit falls below{" "}
+              <Money usd={state.thresholdUsd} />
             </span>
             <span className="text-muted-foreground block">
-              Charges <span className="font-mono tabular-nums">{formatUsd(topUpCharge(state.amountUsd).total)}</span> each time,
+              Charges <Money usd={topUpCharge(state.amountUsd).total} /> each time,
               with the processing fee
             </span>
           </span>

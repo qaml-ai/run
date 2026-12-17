@@ -86,10 +86,11 @@ describe("AgentsListPage", () => {
     render(<AgentsListPage />);
     await waitFor(() => expect(active).toBe(4));
     started.resolve();
-    await waitFor(() => expect(summarize).toHaveBeenCalledTimes(500), { timeout: 5000 });
+    // Each agent is read for this week and the week before, within the same four.
+    await waitFor(() => expect(summarize).toHaveBeenCalledTimes(1000), { timeout: 15000 });
     expect(peak).toBe(4);
     expect(new Set(summarize.mock.calls.map(([q]) => q.definitionSlug)).size).toBe(500);
-  });
+  }, 20000);
 
   it("sorts by runs over the last seven days and uses all sessions for spend per session", async () => {
     responses.definitions = { definitions: [definition("billing"), definition("support")] };

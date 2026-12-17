@@ -1,15 +1,5 @@
-import type { ComponentProps, ReactNode } from "react";
+import type { ReactNode } from "react";
 import { cn } from "@/lib/utils";
-
-/** Mock F's table heads: Figtree 12/16 medium, muted, sentence case. Numbers sit right. */
-export function Head({ numeric, className, ...props }: ComponentProps<"th"> & { numeric?: boolean }) {
-  return (
-    <th
-      className={cn("text-muted-foreground h-10 px-3 text-left align-middle text-xs/4 font-medium whitespace-nowrap", numeric && "text-right", className)}
-      {...props}
-    />
-  );
-}
 
 /** A section of a detail page: a 16/24 title, an optional muted line, and one action at the right. */
 export function Section({ title, sub, action, children, className }: {

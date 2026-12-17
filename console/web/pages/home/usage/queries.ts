@@ -1,6 +1,8 @@
 import { requireWarehouseTime } from "@/lib/client/warehouse-time";
+import { ApiError } from "@/lib/api";
 import { columns, isAnalyticsUnavailable, literal, sql } from "@/lib/client/analytics";
 import { useRead } from "@/lib/client/request";
+import type { SqlResult } from "@/lib/client/types";
 import type { HomeState } from "@/lib/home-state";
 import type { PeriodTotals, Read, Totals } from "./model";
 import { periodCase, timeClause } from "./period";
@@ -26,6 +28,21 @@ export const currentFilter = ({ window, agent }: Scope) => timeClause("r.ts", wi
 export const runMetrics = `COUNT(*) AS runs, COUNT(CASE WHEN r.status = 'failed' THEN 1 END) AS failed,
   SUM(r.cost_usd) AS spend, SUM(CASE WHEN r.status = 'failed' THEN r.cost_usd ELSE 0 END) AS failed_spend`;
 
+/** An answer analytics couldn't complete reads like analytics being down: the page says "can't load right now". */
+export function incomplete(message = "Analytics returned an incomplete answer"): ApiError {
+  return new ApiError(503, message, "analytics_backend_unavailable");
+}
+
+export function requireComplete({ cut, truncated, coverage }: SqlResult<unknown>): void {
+  if (cut || truncated || coverage.truncated || coverage.unavailableTables?.length) throw incomplete();
+}
+
+export function parseCount(value: unknown): number {
+  const count = typeof value === "string" && /^\d+$/.test(value) ? Number(value) : value;
+  if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 0) throw new Error("Invalid analytics count");
+  return count;
+}
+
 /**
  * Every paged query has a unique ORDER BY. Advance by the rows that fit, including
  * when the byte cap cut a page short. Large histograms can restart after a bucket
@@ -40,6 +57,7 @@ export async function readRows<Row>(
   for (;;) {
     const limit = Math.min(take - rows.length, 1000);
     const page = await sql<Row>(query + ` LIMIT ${limit}` + (offset ? ` OFFSET ${offset}` : ""), limit, signal);
+    if (page.coverage.unavailableTables?.length) throw incomplete();
     rows.push(...page.rows);
     if (rows.length >= take || !(page.truncated || page.cut || page.coverage.truncated)) return rows;
     if (!page.rows.length) throw new RangeError();
@@ -68,10 +86,12 @@ function firstDayEnd(since: number) {
 
 export async function warehouseTotals({ window, agent }: Scope, signal?: AbortSignal): Promise<PeriodTotals> {
   const period = periodCase("r.ts", window);
-  const { rows, coverage } = await sql<PeriodRow>(`SELECT ${period.expression} AS period, ${runMetrics},
+  const page = await sql<PeriodRow>(`SELECT ${period.expression} AS period, ${runMetrics},
     COUNT(DISTINCT r.${columns.sessionId}) AS sessions, COUNT(DISTINCT NULLIF(r.user_id, '')) AS people,
     CASE WHEN COUNT(r.duration_ms) = COUNT(*) THEN SUM(r.duration_ms) END AS duration
     FROM runs r WHERE ${period.where}${agentFilter(agent)} GROUP BY 1`, 2, signal);
+  requireComplete(page);
+  const { rows, coverage } = page;
   const totals = (period: PeriodRow["period"]): Totals => {
     const row = rows.find(r => r.period === period);
     return {

@@ -812,7 +812,7 @@ it("names only the picked day and its year for one agent across New Year", async
   startPreview("outcomes?agent=support-agent&day=2026-12-30");
   await screen.findByText("How runs ended");
   await user.click(screen.getByRole("button", { name: "Copy as prompt" }));
-  expect(copy).toHaveBeenCalledWith("Use the camelRun MCP server to look at Maya on Dec 30, 2026, only the \"support-agent\" agent. Show how often each goal was reached, which goals slipped, and why. Use the conversations to tell which runs really tried for each goal.");
+  expect(copy).toHaveBeenCalledWith("Use the camelRun MCP server to look at Maya on Dec 30, 2026, only the \"support-agent\" agent. Show what share of people reached each goal, which goals slipped, and why. Use the conversations to tell who really tried for each goal.");
 });
 
 it.each([

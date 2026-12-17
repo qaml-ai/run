@@ -10,13 +10,14 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { daysLeft, lasts, onStarterCredit, spendRate, starterCredit } from "@/components/billing-banner";
 import { ErrorAlert } from "@/components/common";
 import { InfoTip } from "@/components/info-tip";
-import { Money } from "@/components/money";
+import { Money, MONEY } from "@/components/money";
 import { SettingsRow, SettingsRows, SettingsSection } from "@/components/settings-section";
 import { StatusBadge } from "@/components/status";
 import { api, type Billing } from "@/lib/api";
 import { capReached, nextMonthStart, wholeDollars } from "@/lib/billing";
 import { revealFirstInvalid } from "@/lib/focus";
 import { formatDay, formatUsd, plural } from "@/lib/format";
+import { cn } from "@/lib/utils";
 
 const SUPPORT = "support@camelai.com";
 const SELF_SERVE_MAX = 10_000;
@@ -140,12 +141,12 @@ function DollarField({ id, label, value, onChange, help, error, disabled }: {
     <div className="grid content-start gap-2">
       <Label htmlFor={id}>{label}</Label>
       <div className="relative">
-        <span aria-hidden="true" className="text-muted-foreground pointer-events-none absolute inset-y-0 left-2.5 flex items-center font-mono text-base/5 md:text-[13px]/5">$</span>
+        <span aria-hidden="true" className={cn("text-muted-foreground pointer-events-none absolute inset-y-0 left-2.5 flex items-center text-base/5 md:text-[13px]/5", MONEY)}>$</span>
         <Input
           id={id}
           inputMode="decimal"
           autoComplete="off"
-          className="pl-6 font-mono tabular-nums"
+          className={cn("pl-6", MONEY)}
           value={value}
           disabled={disabled}
           aria-invalid={error ? true : undefined}

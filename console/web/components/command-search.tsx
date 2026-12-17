@@ -32,7 +32,7 @@ const page = (title: string, to: string, detail?: string, about?: string): FindI
 export const FIND_PAGES: FindItem[] = [
   page("Overview", "", "Home", "home, dashboard"),
   page("Usage", "usage", "Home", "runs, people, tools"),
-  page("Spend", "spend", "Home", "cost, budget"),
+  page("Spend", "spend", "Home", "cost, monthly cap, budget"),
   page("Issues", "issues", "Home", "errors, failures"),
   page("Outcomes", "outcomes", "Home", "goals"),
   page("Agents", "agents"),

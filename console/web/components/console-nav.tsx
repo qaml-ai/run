@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { ArrowLeft, ArrowUpRight, BookOpen } from "lucide-react";
 import { Eyebrow } from "@/components/ui/eyebrow";
 import { LinkTabs, PageHeader } from "@/components/page-header";
@@ -82,11 +83,14 @@ export function FootNav() {
   );
 }
 
-/** The Settings area's sidebar: the way back, the eyebrow, then its pages. */
-/** With teams off (no `team` on `/v2/me`) there is no Team page. */
-export function SettingsNav({ current, teams = true }: { current?: string; teams?: boolean }) {
+/**
+ * The Settings area's sidebar: the search (in the preview, so ⌘K works here as everywhere else), the way back, the
+ * eyebrow, then its pages. With teams off (no `team` on `/v2/me`) there is no Team page.
+ */
+export function SettingsNav({ current, teams = true, search }: { current?: string; teams?: boolean; search?: ReactNode }) {
   return (
     <div className="flex flex-col">
+      {search}
       <Link to="" className={navItem(false)}>
         <ArrowLeft aria-hidden="true" className="size-4 shrink-0" />
         Back to console

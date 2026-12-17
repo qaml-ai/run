@@ -28,16 +28,16 @@ const tabs = {
 const asks: Record<HomeTab, string> = {
   overview: "Summarize what my agents did, who they helped, what it cost and what went wrong, and tell me the one thing to fix first.",
   usage: "Break down runs by agent, person and tool, and point out anything unusual.",
-  spend: "Break down spend by model, agent, person and tool, explain the wasted spend, and tell me whether I'll stay inside my budget.",
+  spend: "Break down spend by model, agent, person and tool, explain the wasted spend, and tell me whether I'll stay under my monthly cap.",
   issues: "Go through the open issues, most important first, with the cause and a fix for each.",
-  outcomes: "Show how often goal tries reached their goal, which goals slipped, and why.",
+  outcomes: "Show what share of people reached a goal, which goals slipped, and why.",
 };
 const agentAsks: Record<HomeTab, string> = {
   overview: "Summarize what it did, who it helped, what it cost and what went wrong, and tell me the one thing to fix first.",
   usage: "Break down its runs by person and tool, and point out anything unusual.",
-  spend: "Break down its spend by model, person and tool, explain the wasted spend, and tell me how much of my budget it uses.",
+  spend: "Break down its spend by model, person and tool, explain the wasted spend, and tell me how much of my monthly cap it uses.",
   issues: "Go through its open issues, most important first, with the cause and a fix for each.",
-  outcomes: "Show how often its goal tries reached their goal, which goals slipped, and why.",
+  outcomes: "Show what share of its people reached a goal, which goals slipped, and why.",
 };
 const AskContext = createContext<((text?: string) => void) | undefined>(undefined);
 

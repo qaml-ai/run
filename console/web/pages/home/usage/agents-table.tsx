@@ -1,9 +1,9 @@
-import { EmptyCell, Table, TableBody, TableFrame, TableHeader, TableMeta, TableRow } from "@/components/ui/table";
+import { EmptyCell, Table, TableBody, TableFrame, TableHead, TableHeader, TableMeta, TableRow } from "@/components/ui/table";
 import { agentPath } from "@/lib/config-changes";
 import { navigate } from "@/lib/router";
 import { formatCount, formatPercent, formatSpend } from "@/lib/time-words";
 import type { AgentRow, AgentRows } from "./model";
-import { Cell, Change, DEFINITIONS, Defined, Head, LinkRow, RowLink, TotalRow } from "./obs-table";
+import { Cell, Change, DEFINITIONS, Defined, LinkRow, RowLink, TotalRow } from "./obs-table";
 import { formatDurationShort } from "./words";
 
 function Failed({ row }: { row: AgentRow }) {
@@ -35,14 +35,14 @@ export function AgentsTable({ data, column, comparable }: { data: AgentRows; col
       <Table>
         <TableHeader>
           <TableRow className="hover:bg-transparent">
-            <Head>Agent</Head>
-            <Head numeric><Defined tip={DEFINITIONS.runs}>Runs</Defined></Head>
-            <Head numeric>{column}</Head>
-            <Head numeric>People</Head>
-            <Head numeric><Defined tip={DEFINITIONS.failedRuns}>Failed</Defined></Head>
-            <Head numeric><Defined tip={DEFINITIONS.typical}>Typical reply</Defined></Head>
-            <Head numeric><Defined tip={DEFINITIONS.slowest}>Slowest 5%</Defined></Head>
-            <Head numeric>Spend</Head>
+            <TableHead>Agent</TableHead>
+            <TableHead numeric><Defined tip={DEFINITIONS.runs}>Runs</Defined></TableHead>
+            <TableHead numeric>{column}</TableHead>
+            <TableHead numeric>People</TableHead>
+            <TableHead numeric><Defined tip={DEFINITIONS.failedRuns}>Failed</Defined></TableHead>
+            <TableHead numeric><Defined tip={DEFINITIONS.typical}>Typical reply</Defined></TableHead>
+            <TableHead numeric><Defined tip={DEFINITIONS.slowest}>Slowest 5%</Defined></TableHead>
+            <TableHead numeric>Spend</TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>
