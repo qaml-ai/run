@@ -36,8 +36,9 @@ export function PersonDrawer({ value }: { value: string }) {
     const ids = new Set(visible.map(run => run.sessionId));
     return sessionsOf(list ?? [], summary?.groups, runs.hasMore).filter(session => ids.has(session.id));
   }, [list, summary, runs.hasMore, visible]);
-  // v3 runs carry their first message. Older sources need it read from their conversations, only for the rows shown.
-  const untitled = useMemo(() => [...new Set(visible.filter(run => run.title === undefined).map(run => run.sessionId))], [visible]);
+  // v3 titles runs started through the API, so runs from channels (email, chat) and older sources have none: their
+  // first messages are read from their own conversations, as the session page shows them, only for the rows shown.
+  const untitled = useMemo(() => [...new Set(visible.filter(run => !run.title).map(run => run.sessionId))], [visible]);
   const titles = useRunTitles(untitled);
   const team = useMe().data?.name;
   useReturnToPlace(!!list?.length && !runs.paging && (!untitled.length || !!titles.data));
@@ -108,7 +109,7 @@ export function PersonDrawer({ value }: { value: string }) {
             <section className="mt-8" aria-labelledby="person-sessions">
               <h3 id="person-sessions" className="mb-3 text-[15px]/[22px] font-semibold">{summary.sessions === 1 ? "Their session" : "Their sessions"}</h3>
               <ul className="bg-card border">
-                {sessions.map(session => <SessionRow key={session.id} session={session} when={summary.sessions > 1 ? shortWhen(window) : undefined} />)}
+                {sessions.map(session => <SessionRow key={session.id} session={session} titles={titles.data} when={summary.sessions > 1 ? shortWhen(window) : undefined} />)}
               </ul>
             </section>
           )}
@@ -164,7 +165,7 @@ function Stat({ label, value }: { label: string; value: string }) {
   );
 }
 
-function SessionRow({ session, when }: { session: PersonSession; when?: string }) {
+function SessionRow({ session, titles, when }: { session: PersonSession; titles?: Map<string, string>; when?: string }) {
   const detail = useRead(getSession, session.id, {});
   const state = detail.data;
   const last = state?.lastRun;
@@ -173,7 +174,8 @@ function SessionRow({ session, when }: { session: PersonSession; when?: string }
   const word = running ? <StatusDot tone="live">Running</StatusDot>
     : waiting ? <StatusDot tone="ink">Waiting for an answer</StatusDot> : <span className="text-muted-foreground">Idle</span>;
   // What the conversation is about: its latest message, as the Sessions list shows it.
-  const latest = runTitle(last ? last.title : session.latest.title);
+  const latestRun = last ?? session.latest;
+  const latest = runTitle(latestRun.title) ?? titles?.get(latestRun.id);
   // How its last run ended, as something that happened then, not a state now.
   const lastHandedOff = last && isHandedOff({ status: last.status, handedOff: last.handedOff ?? state?.handedOff });
   const lastRun = !last ? undefined

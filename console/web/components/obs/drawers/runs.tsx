@@ -273,9 +273,14 @@ function StatusMenu({ value, counts, recorded, onChange }: {
   const label = (key: StatusKey) => key !== "completed" || !merged ? STATUSES[key].label
     : counts!.completed ? "Completed or handed off" : STATUSES.handedOff.label;
   const count = (key: StatusKey) => key === "completed" && merged ? (counts!.completed ?? 0) + counts!.handedOff! : counts?.[key];
-  const keys = byCount(counts)
+  // Most runs first, by the counts the menu shows.
+  const keys = (Object.keys(STATUSES) as StatusKey[])
     .filter(key => !(recorded && key === "handedOff"))
+    .toSorted((a, b) => (count(b) ?? 0) - (count(a) ?? 0))
     .filter(key => key === value || !counts || (count(key) ?? 0) > 0);
+  // A Completed choice that holds only handoffs wears the handoff square.
+  const tone = (key: StatusKey) => key === "failed" ? "error"
+    : key === "handedOff" || (key === "completed" && merged && !counts!.completed) ? "handedOff" : "none";
   // A menu with one choice filters nothing.
   if (!value && counts && keys.length < 2) return null;
   return (
@@ -289,7 +294,7 @@ function StatusMenu({ value, counts, recorded, onChange }: {
             <FilterRadioItem key={key} value={key}>
               <span className="flex w-full items-center gap-2">
                 {/* The same squares as the list, so the menu teaches them. */}
-                <StatusMark tone={key === "failed" ? "error" : key === "handedOff" ? "handedOff" : "none"} />
+                <StatusMark tone={tone(key)} />
                 {label(key)}<Count n={count(key)} />
               </span>
             </FilterRadioItem>

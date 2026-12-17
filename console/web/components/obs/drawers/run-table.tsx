@@ -128,7 +128,7 @@ function RunRow({ run, name, title, reason, agent, status }: {
 }) {
   const reasonText = reason === "all" || run.status !== "failed" ? runReason(run) : undefined;
   const why = reasonText && <Parts parts={markTool(reasonText, run.failedTools[0])} />;
-  const message = runTitle(run.title) ?? title;
+  const message = runTitle(run.title) ?? (title?.replace(/\s+/g, " ").trim() || undefined);
   const who = name === "person" ? runPerson(run) : "";
   // Under the run's name: who it was for (when the name is their message), what went wrong, then the agent.
   const meta = [message && who, why, agent && run.agent].filter(Boolean) as ReactNode[];

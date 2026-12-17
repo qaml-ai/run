@@ -309,6 +309,7 @@ async function openList(filter = range) {
 
 const steps = () => within(screen.getByRole("region", { name: "Steps" }));
 const runsLookups = (requests: string[]) => requests.filter(request => request.includes(" FROM runs "));
+const runMeta = (button: HTMLElement) => button.closest("td")?.querySelector('[data-slot="table-meta"]')?.textContent;
 
 it("opens an indexed run, shows its steps and spend, and links to the session, person and issue", async () => {
   const api = stubApi();
@@ -321,6 +322,7 @@ it("opens an indexed run, shows its steps and spend, and links to the session, p
   await screen.findByText("Wrote the reply");
   expect(runsLookups(api.requests)).toEqual([]);
   const heading = screen.getByRole("heading", { name: question });
+  expect(heading.textContent).toBe(`“${question}”`);
   expect(heading.previousElementSibling?.textContent).toBe("Completed·create_refund failed along the way");
   const meta = heading.nextElementSibling!;
   const actor = screen.getByRole("button", { name: email });
@@ -360,6 +362,7 @@ it("opens an indexed run, shows its steps and spend, and links to the session, p
   await user.click(actor);
   expect(location.search).toBe("?person=" + person);
   await screen.findByRole("dialog", { name: email });
+  expect(screen.getByRole("button", { name: `“${question}”` })).toBeTruthy();
   act(() => history.back());
   const part = await screen.findByRole("button", { name: `Part of: ${issueTitle} 143 runs in the last 7 days` });
   expect(within(part).getByText("create_refund", { selector: "code" })).toBeTruthy();
@@ -430,7 +433,7 @@ it("uses conversation steps without timings or prices when analytics is unavaila
   const api = stubApi("run_history");
   api.unavailable = true;
   start(`sessions/${session}?run=run_history`);
-  await screen.findByText("Step times and costs aren't available right now. These steps are from the conversation.");
+  const note = await screen.findByText("Step times and costs aren't available right now. These steps are from the conversation.");
   const list = steps();
   expect(list.getByText("Called create_refund twice")).toBeTruthy();
   expect(list.getByRole("button", { name: /create_refund Refund service unavailable/ })).toBeTruthy();
@@ -438,6 +441,10 @@ it("uses conversation steps without timings or prices when analytics is unavaila
   expect(list.queryByText("Took")).toBeNull();
   expect(list.queryByText("Cost")).toBeNull();
   expect(list.queryByText("Running time")).toBeNull();
+  api.unavailable = false;
+  await userEvent.click(within(note).getByRole("button", { name: "Try again" }));
+  await list.findByText("Took");
+  expect(list.queryByRole("button", { name: "Try again" })).toBeNull();
 });
 
 it("lets a pasted link retry the lookup after an analytics outage", async () => {
@@ -517,9 +524,10 @@ it("names the issue above the title, gives reasons only for recovered runs and s
   expect(table.getAllByRole("columnheader", { name: /Today|Dec/ }).map(th => th.textContent)).toEqual(["Today", "Dec 13"]);
   expect(table.getAllByText("Completed")).toHaveLength(2);
   expect(table.getAllByText("Failed")).toHaveLength(23);
-  expect(table.getAllByText("create_refund failed along the way")).toHaveLength(2);
-  expect(table.queryByText("create_refund timed out")).toBeNull();
-  expect(table.queryByText("Timed out")).toBeNull();
+  expect(table.queryByRole("columnheader", { name: "Agent" })).toBeNull();
+  expect(table.getAllByText("create_refund", { selector: "code" })).toHaveLength(2);
+  expect(buttons.slice(0, 2).map(runMeta)).toEqual(Array(2).fill("create_refund failed along the way·support"));
+  expect(buttons.slice(2).map(runMeta)).toEqual(Array(23).fill("support"));
   await userEvent.click(screen.getByRole("button", { name: "Show 25 more" }));
   await screen.findByText("Showing 50 of 143");
   expect(within(screen.getByRole("table")).getAllByRole("button").map(button => button.dataset.run))
@@ -532,16 +540,20 @@ it("shows the same reason for a failed run in the index, the called-tool list an
   api.rows = [jordan[1]];
   await openList();
   const reason = "create_refund timed out";
-  const indexed = await screen.findByText(reason);
-  expect(within(indexed.closest("tr")!).getByRole("button").dataset.run).toBe(api.run.id);
+  async function failedRow() {
+    const button = await screen.findByRole("button", { name: email });
+    expect(button.dataset.run).toBe(api.run.id);
+    expect(runMeta(button)).toBe(reason + "·support");
+    expect(within(button.closest("tr")!).getByText("create_refund", { selector: "code" }).classList.contains("font-mono")).toBe(true);
+    return button;
+  }
+  await failedRow();
   act(() => openDrawer("runs", `${range}&calledTool=create_refund`));
   await screen.findByRole("dialog", { name: "1 run called create_refund in the last 7 days" });
-  const warehouse = await screen.findByText(reason);
-  const button = within(warehouse.closest("tr")!).getByRole("button");
-  expect(button.dataset.run).toBe(api.run.id);
-  await userEvent.click(button);
+  await userEvent.click(await failedRow());
   const heading = await screen.findByRole("heading", { name: question });
   expect(heading.previousElementSibling?.textContent).toBe("Failed·" + reason);
+  expect(heading.previousElementSibling?.querySelector("code")?.textContent).toBe("create_refund");
 });
 
 it("names the filter while counts load, then shows no failed runs without a prompt", async () => {
@@ -565,7 +577,9 @@ it("omits the breakdown and status menu for a failed-only list and counts failed
   expect(title.nextElementSibling?.contains(screen.getByRole("button", { name: "Copy as prompt" }))).toBe(true);
   expect(screen.queryByRole("button", { name: "All statuses" })).toBeNull();
   expect(await screen.findByRole("button", { name: "ticket-483" })).toBeTruthy();
-  expect(screen.getAllByText("create_refund timed out")).toHaveLength(3);
+  expect(within(screen.getByRole("table")).getAllByRole("button").map(runMeta)).toEqual([
+    "create_refund timed out·support", "create_refund timed out·billing", "create_refund timed out·support",
+  ]);
   await userEvent.click(screen.getByRole("button", { name: "All agents" }));
   await screen.findByRole("menuitemradio", { name: "All agents 3", checked: true });
   expect(screen.getByRole("menuitemradio", { name: "billing 1" })).toBeTruthy();
@@ -662,10 +676,12 @@ it("shows the person's email, spend, session and first message for each of their
   expect(sessions.queryByText(/\$/)).toBeNull();
   expect(sessions.getByRole("link", { name: "Open session" }).getAttribute("href")).toBe("/console/sessions/" + session);
   const runs = within(screen.getByRole("region", { name: "Their runs in the last 7 days" }));
-  await runs.findByRole("button", { name: `“${question}”` });
-  expect(runs.getAllByRole("button").map(button => button.textContent)).toEqual(titles.map(title => `“${title}”`));
-  expect(runs.getByText("create_refund failed along the way")).toBeTruthy();
-  expect(runs.getByText("create_refund timed out")).toBeTruthy();
+  await runs.findByRole("button", { name: question });
+  const buttons = runs.getAllByRole("button");
+  expect(buttons.map(button => button.textContent)).toEqual(titles.map(title => `“${title}”`));
+  expect(buttons.slice(0, 2).map(runMeta)).toEqual(["create_refund failed along the way", "create_refund timed out"]);
+  expect(sessions.getByText(question).parentElement?.textContent).toBe(`“${question}”`);
+  expect(sessions.getByText("Last run 1 hr ago")).toBeTruthy();
   expect(runs.queryByRole("columnheader", { name: "Agent" })).toBeNull();
 });
 

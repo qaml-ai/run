@@ -2,6 +2,7 @@ import { cleanup, render, screen, waitFor, within } from "@testing-library/react
 import userEvent from "@testing-library/user-event";
 import { afterAll, afterEach, beforeEach, expect, it, vi } from "vitest";
 import { DrawerHost } from "@/components/obs/drawer-host";
+import { RunStatusWord } from "@/components/obs/drawers/run-table";
 import { api } from "@/lib/client/api";
 import type { RecordedRun, RunStatus } from "@/lib/client/types";
 import { RunList } from "@/pages/home/outcomes/run-list";
@@ -42,7 +43,14 @@ afterEach(() => {
 });
 afterAll(waitForDrawerFocus);
 
-function index(data = rows, echo = true) {
+type Options = {
+  echo?: boolean; truncated?: boolean; aliases?: string[];
+  agents?: { slug: string; config: { handoffTools?: string[] } }[];
+  messages?: Record<string, { runId: string; text: string }[]>;
+};
+
+function index(data = rows, options: Options = {}) {
+  const { echo = true, truncated = false, aliases = [email], agents = [{ slug: "support", config: {} }], messages = {} } = options;
   const requests: URL[] = [];
   vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
     const target = new URL(url, location.origin);
@@ -50,9 +58,15 @@ function index(data = rows, echo = true) {
     const path = target.pathname.replace("/console/v3/", "");
     const q = Object.fromEntries(target.searchParams);
     if (path === "me") return Response.json({ name: "Maya" });
-    if (path === "agents") return Response.json({ agents: [{ slug: "support", config: {} }] });
-    if (path === "people/sam") return Response.json({ id: "sam", aliases: [email], firstSeen: since });
-    if (path.endsWith("/history")) return Response.json({ messages: [], nextBefore: null });
+    if (path === "agents") return Response.json({ agents });
+    if (path === "people/sam") return Response.json({ id: "sam", aliases, firstSeen: since });
+    if (path.endsWith("/history")) {
+      const history = messages[path.split("/")[1]] ?? [];
+      return Response.json({
+        messages: history.map(({ runId, text }, i) => ({ seq: i + 1, role: "user", runId, content: { text } })),
+        nextBefore: null,
+      });
+    }
     if (path.startsWith("sessions/")) {
       const id = path.split("/")[1];
       const last = data.find(run => run.sessionId === id)!;
@@ -82,7 +96,8 @@ function index(data = rows, echo = true) {
       const window = { since: +q.since, until: +q.until };
       const count = (status: string) => runs.filter(run => run.status === status).length;
       const totals = { runs: runs.length, failed: count("failed"), completed: count("completed"), cancelled: count("cancelled"), active: 0 };
-      return Response.json({ scope, window, scannedWindow: window, counts: {}, groups: [], totals, truncated: false });
+      const counts = { distinctPeople: new Set(runs.map(r => r.personId)).size };
+      return Response.json({ scope, window, scannedWindow: window, counts, groups: [], totals, truncated });
     }
     throw new Error("Unexpected request " + url);
   });
@@ -101,6 +116,26 @@ async function statuses() {
   return within(await screen.findByRole("menu"));
 }
 
+it("mutes completed, stopped and queued runs and marks the other results", () => {
+  render(<>
+    <RunStatusWord status="completed" />
+    <RunStatusWord status="cancelled" />
+    <RunStatusWord status="queued" />
+    <RunStatusWord status="failed" />
+    <RunStatusWord status="running" />
+    <RunStatusWord status="input_required" />
+    <RunStatusWord status="completed" handedOff />
+  </>);
+  for (const word of ["Completed", "Stopped", "Queued"]) {
+    const status = screen.getByText(word);
+    expect(status.classList.contains("text-muted-foreground")).toBe(true);
+    expect(status.querySelector('[aria-hidden="true"]')).toBeNull();
+  }
+  for (const word of ["Failed", "Running", "Waiting", "Handed off"]) {
+    expect(screen.getByText(word).querySelector('[aria-hidden="true"]')).toBeTruthy();
+  }
+});
+
 it.each([
   ["Handed off 2", "true", [`“${question}”`, "“Talk to a person”"]],
   ["Completed 1", "false", [email]],
@@ -108,16 +143,26 @@ it.each([
   const queries = index();
   show();
   // The first list also waits for DrawerHost to load the runs drawer.
-  await screen.findByText("1 failed · 1 completed · 2 handed off · 1 stopped", undefined, { timeout: 5000 });
+  await screen.findByText("2 handed off · 1 completed · 1 failed · 1 stopped", undefined, { timeout: 5000 });
   expect(queries("runs/summary")).toContainEqual({
     since: String(since), until: String(now - 1), groupBy: "model", handedOff: "true",
   });
   const table = within(await screen.findByRole("table"));
-  const first = table.getByRole("button", { name: `“${question}”` }).closest("tr")!;
-  expect(within(first).getByText(email + " · refund failed before the handoff")).toBeTruthy();
-  expect(within(first).getByText("Handed off")).toBeTruthy();
-  expect(table.getByRole("button", { name: email }).dataset.run).toBe("plain");
+  expect(table.queryByRole("columnheader", { name: "Agent" })).toBeNull();
+  const button = table.getByRole("button", { name: question });
+  expect(button.textContent).toBe(`“${question}”`);
+  const first = within(button.closest("tr")!);
+  const tool = first.getByText("refund", { selector: "code" });
+  expect(tool.closest('[data-slot="table-meta"]')?.textContent).toBe(email + "·refund failed before the handoff·support");
+  expect(first.getByText("Handed off")).toBeTruthy();
+  const untitled = table.getByRole("button", { name: email });
+  expect(untitled.dataset.run).toBe("plain");
+  expect(untitled.nextElementSibling?.textContent).toBe("support");
   const menu = await statuses();
+  const choices = menu.getAllByRole("menuitemradio");
+  expect(choices.map(item => item.textContent)).toEqual(["All statuses5", "Handed off2", "Completed1", "Failed1", "Stopped1"]);
+  expect(choices[1].querySelector('[class*="linear-gradient"]')).toBeTruthy();
+  expect(choices[3].querySelector(".bg-destructive")).toBeTruthy();
   await userEvent.click(menu.getByRole("menuitemradio", { name: choice }));
   await screen.findByRole("button", { name: "Clear filters" });
   for (const endpoint of ["runs", "runs/summary"]) {
@@ -128,9 +173,9 @@ it.each([
 });
 
 it("does not turn the entire index into handoffs when the summary ignores the filter", async () => {
-  const queries = index(rows.map(run => ({ ...run, handedOff: undefined })), false);
+  const queries = index(rows.map(run => ({ ...run, handedOff: undefined })), { echo: false });
   show();
-  await screen.findByText("1 failed · 3 completed · 1 stopped");
+  await screen.findByText("3 completed · 1 failed · 1 stopped");
   expect(queries("runs/summary").some(q => q.handedOff === "true")).toBe(true);
   const menu = await statuses();
   expect(menu.getByRole("menuitemradio", { name: "Completed 3" })).toBeTruthy();
@@ -141,7 +186,7 @@ it("explains a handoff-only list once and omits both the status column and menu"
   const queries = index();
   show("handedOff=true");
   await screen.findByRole("dialog", { name: "2 runs handed off in the last 7 days" });
-  expect(screen.getByText("Each ended with the agent's handoff tool, which passed the person to your team.")).toBeTruthy();
+  expect(screen.getByText("1 person was passed to your team with the agent's handoff tool.")).toBeTruthy();
   const table = within(await screen.findByRole("table"));
   expect(table.getAllByRole("button")).toHaveLength(2);
   expect(table.queryByRole("columnheader", { name: "Status" })).toBeNull();
@@ -149,23 +194,50 @@ it("explains a handoff-only list once and omits both the status column and menu"
   expect(queries("runs")[0]).toMatchObject({ handedOff: "true" });
 });
 
-it("keeps the person link distinct from a titled handoff in a goal's sample runs", async () => {
+it("names a single shared handoff tool and counts distinct people across agents", async () => {
+  const agents = ["support", "billing"].map(slug => ({ slug, config: { handoffTools: ["transfer_to_team"] } }));
+  index([transfer, { ...another, agent: "billing", personId: "jules", actor: "Jules" }], { agents });
+  show("handedOff=true");
+  const heading = await screen.findByRole("heading", { name: "2 runs handed off in the last 7 days" });
+  await waitFor(() => expect(heading.nextElementSibling?.textContent).toBe("2 people were passed to your team with a call to transfer_to_team."));
+  expect(heading.nextElementSibling?.querySelector("code")?.textContent).toBe("transfer_to_team");
+});
+
+it("leaves the people count out of a truncated handoff summary", async () => {
+  index(rows, { truncated: true });
+  show("handedOff=true");
+  await screen.findByRole("dialog", { name: "2+ runs handed off in the last 7 days" });
+  expect(screen.getByText("Each ended with the agent's handoff tool, which passed the person to your team.")).toBeTruthy();
+});
+
+it("explains an empty handoff list for a link from earlier today", async () => {
+  index([]);
+  show(`handedOff=true&since=${+new Date(2026, 11, 14)}&until=${now - 3_600_000}`);
+  await screen.findByRole("dialog", { name: "No runs handed off earlier today" });
+  expect(screen.getByText("A run is handed off when it ends with the agent's handoff tool, which passes the person to your team.")).toBeTruthy();
+});
+
+it("opens a goal's sample run from its quoted title or, without one, its person", async () => {
   const longTitle = "🐪".repeat(120);
   index([{ ...transfer, title: longTitle }, plain]);
   const { runs } = await api.listRuns({ since, until: now });
   history.replaceState({ consoleIndex: 0 }, "", "/console/outcomes?goal=refund");
   render(<RunList runs={runs} total={2} now={now} onAll={vi.fn()} />);
-  const name = screen.getByText(`“${longTitle}…”`);
+  const name = screen.getByRole("button", { name: longTitle + "…" });
+  expect(name.textContent).toBe(`“${longTitle}…”`);
+  expect([...name.querySelectorAll('[aria-hidden="true"]')].map(span => span.textContent)).toEqual(["“", "”"]);
   const first = within(name.closest("tr")!);
   expect(first.getByText("Handed off")).toBeTruthy();
-  await userEvent.click(first.getByRole("button", { name: email }));
-  expect(location.search).toBe("?person=sam");
+  expect(first.getByText(email + " · support")).toBeTruthy();
+  expect(first.queryByRole("button", { name: email })).toBeNull();
   await userEvent.click(name);
   expect(location.search).toBe("?run=transfer");
+  await userEvent.click(screen.getByRole("button", { name: email }));
+  expect(location.search).toBe("?run=plain");
 });
 
-function person(data: typeof rows) {
-  const queries = index(data);
+function person(data: typeof rows, options?: Options) {
+  const queries = index(data, options);
   history.replaceState({ consoleIndex: 0 }, "", "/console/issues?person=sam");
   render(<DrawerHost />);
   return queries;
@@ -173,28 +245,59 @@ function person(data: typeof rows) {
 
 const stats = () => screen.getAllByRole("term").map(t => [t.textContent, t.nextElementSibling?.textContent]);
 
-it("shows a person's known handoffs and latest session results without fetching history for titles or nulls", async () => {
-  const queries = person(rows);
+it("shows handoffs and the latest session results without reading history when every run has a title", async () => {
+  const queries = person([transfer, another, { ...plain, title: "Check my order" }, failed, stopped]);
   const sessions = within(await screen.findByRole("region", { name: "Their sessions" }));
   expect(stats()).toEqual([["Sessions", "2"], ["Runs", "5"], ["Handed off", "2"], ["Failed", "1"]]);
-  const order = (await sessions.findByText(`“${question}”`)).closest("li")!;
-  expect(order.textContent).toContain("Idle·last run 1 hr ago·Handed off");
-  const balance = sessions.getByText("“What is my balance?”").closest("li")!;
-  expect(balance.textContent).toContain("Idle·last run 4 hr ago·Failed");
+  const handedOff = await sessions.findByText("Handed off 1 hr ago");
+  expect(handedOff.querySelector('[class*="linear-gradient"]')).toBeTruthy();
+  const order = within(handedOff.closest("li")!);
+  expect(order.getByText("support")).toBeTruthy();
+  expect(order.getByText("$0.08 in 7 days")).toBeTruthy();
+  expect(order.getByText(question).parentElement?.textContent).toBe(`“${question}”`);
+  expect(order.getByText("Idle").classList.contains("text-muted-foreground")).toBe(true);
+  const failure = await sessions.findByText("Failed 4 hr ago");
+  expect(failure.querySelector(".bg-destructive")).toBeTruthy();
+  const balance = within(failure.closest("li")!);
+  expect(balance.getByText("$0.02 in 7 days")).toBeTruthy();
+  expect(balance.getByText("What is my balance?").parentElement?.textContent).toBe("“What is my balance?”");
   const table = within(screen.getByRole("table"));
-  expect(table.getByText("refund failed before the handoff")).toBeTruthy();
-  expect(table.getByRole("button", { name: `“${question}”` })).toBeTruthy();
+  const button = table.getByRole("button", { name: question });
+  expect(button.nextElementSibling?.textContent).toBe("refund failed before the handoff");
   expect(table.queryByText(email, { exact: false })).toBeNull();
   expect(queries("runs")[0]).toMatchObject({ personId: "sam" });
   expect(queries("sessions/order/history")).toEqual([]);
   expect(queries("sessions/balance/history")).toEqual([]);
 });
 
-it("falls back to tool failures if even one completion is unknown and reads only sessions missing titles", async () => {
-  const queries = person([transfer, plain, { ...another, handedOff: undefined, title: undefined, sessionId: "old" }]);
-  await screen.findByRole("table");
-  expect(stats()).toEqual([["Sessions", "2"], ["Runs", "3"], ["Failed", "0"], ["Failed along the way", "1"]]);
+it("reads one history per session with null titles and uses the latest run's first message in the session row", async () => {
+  const queries = person([{ ...transfer, title: null }, another, plain, failed], {
+    messages: { order: [
+      { runId: plain.id, text: "  Where\n  is my\torder?  " },
+      { runId: another.id, text: "Ignored because this run has a title" },
+      { runId: transfer.id, text: question },
+      { runId: transfer.id, text: "Any news?" },
+    ] },
+  });
+  const sessions = within(await screen.findByRole("region", { name: "Their sessions" }));
+  expect((await sessions.findByText(question)).parentElement?.textContent).toBe(`“${question}”`);
+  const table = within(screen.getByRole("table"));
+  expect(table.getAllByRole("button").map(b => b.textContent)).toEqual([
+    `“${question}”`, "“Talk to a person”", "“Where is my order?”", "“What is my balance?”",
+  ]);
+  expect(queries("sessions/order/history")).toHaveLength(1);
+  expect(queries("sessions/balance/history")).toEqual([]);
+});
+
+it("falls back to tool failures for an unknown completion and mutes an untitled run when history is empty", async () => {
+  const queries = person([transfer, { ...another, handedOff: undefined, title: undefined, sessionId: "old" }], { aliases: [] });
+  const table = within(await screen.findByRole("table"));
+  expect(screen.getByRole("heading", { name: "sam" }).nextElementSibling?.textContent).not.toContain("sam");
+  expect(stats()).toEqual([["Sessions", "2"], ["Runs", "2"], ["Failed", "0"], ["Failed along the way", "1"]]);
   await waitFor(() => expect(queries("sessions/old/history")).toHaveLength(1));
+  const untitled = table.getByRole("button", { name: "Untitled run" });
+  expect(untitled.classList.contains("text-muted-foreground")).toBe(true);
+  expect(untitled.className).not.toContain("underline");
   expect(queries("sessions/order/history")).toEqual([]);
 });
 
@@ -222,8 +325,8 @@ function recorded(handedOff: number) {
 }
 
 it.each([
-  [1, "1 failed · 2 completed · 1 handed off", "Completed or handed off"],
-  [3, "1 failed · 3 handed off", "Handed off"],
+  [1, "2 completed · 1 handed off · 1 failed", "Completed or handed off"],
+  [3, "3 handed off · 1 failed", "Handed off"],
 ] as const)("separates %i recorded handoffs but filters all completions together", async (count, breakdown, label) => {
   const find = recorded(count);
   show("calledTool=refund");
@@ -238,6 +341,18 @@ it.each([
   expect(within(await screen.findByRole("table")).getAllByRole("button")).toHaveLength(3);
 });
 
+it("sorts and marks the merged recorded choice as Handed off when it contains only handoffs", async () => {
+  recorded(3);
+  show("calledTool=refund");
+  await screen.findByText("3 handed off · 1 failed");
+  const menu = await statuses();
+  const handoffs = menu.getByRole("menuitemradio", { name: "Handed off 3" });
+  const failures = menu.getByRole("menuitemradio", { name: "Failed 1" });
+  const choices = menu.getAllByRole("menuitemradio");
+  expect.soft(choices.indexOf(handoffs)).toBeLessThan(choices.indexOf(failures));
+  expect.soft(handoffs.querySelector('[class*="linear-gradient"]')).toBeTruthy();
+});
+
 it("leaves the issue name to the back link when it already names the issue", async () => {
   recorded(1);
   show("issue=" + issue, issueTitle);
@@ -249,11 +364,12 @@ it("leaves the issue name to the back link when it already names the issue", asy
 it("labels the recorded handoff and its failed tool consistently with the breakdown", async () => {
   recorded(1);
   show("calledTool=refund");
-  await screen.findByText("1 failed · 2 completed · 1 handed off");
+  await screen.findByText("2 completed · 1 handed off · 1 failed");
   const table = within(await screen.findByRole("table"));
   const first = table.getAllByRole("button", { name: email })[0];
   expect(first.dataset.run).toBe("transfer");
   const row = within(first.closest("tr")!);
   expect(row.getByRole("cell", { name: "Handed off" })).toBeTruthy();
-  expect(row.getByText("refund failed before the handoff")).toBeTruthy();
+  const tool = row.getByText("refund", { selector: "code" });
+  expect(tool.closest('[data-slot="table-meta"]')?.textContent).toBe("refund failed before the handoff·support");
 });
