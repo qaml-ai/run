@@ -1,5 +1,5 @@
 // Private HTTP contracts. Share fields whose names and units already match the product.
-import type { AutoTopUp, RunLimitsConfig, StoredMessage } from "../../api";
+import type { AgentEventRecord, AutoTopUp, RunLimitsConfig, ScheduleRecord, StoredMessage } from "../../api";
 import type {
   AdmissionQuery as AdmissionFilters, Agent, AgentConfig, Budget, Coverage as ProductCoverage, Experiment,
   Goal, Issue, Issues as ProductIssues, People, QueryScope, RecordedRunStatus, Run, RunFilters, Runs as ProductRuns,
@@ -38,6 +38,10 @@ export type SessionPage = Required<Omit<Sessions, "sessions" | "nextCursor">> & 
   sessions: SessionRow[]; nextCursor: string | null;
 };
 export type History = { messages: StoredMessage[]; nextAfter: number | null; nextBefore?: number | null };
+export type SessionEvents = { events: AgentEventRecord[]; nextAfter: number };
+export type Schedules = { schedules: ScheduleRecord[] };
+// Both the runs and inputs lists repeat the run's id as runId.
+export type RunState = { runs: (RunRecord & { runId: string })[] };
 export type RunRecord = Binding & Omit<SessionRun, "inputs" | "runLimits" | "toolSteps" | "usage" | "indexedOnly"> & {
   indexedOnly?: false; runLimits?: RunLimitsConfig | null;
   inputs: (Omit<SessionRun["inputs"][number], "stepId"> & { toolCallId: string })[];

@@ -1,33 +1,27 @@
-import { api as fetchApi, ApiError, type RunLimitsConfig } from "../../api";
+import { ApiError } from "../../api";
 import { SQL_MAX_LIMIT, SQL_MAX_QUERY_CHARS } from "../../../../../v2/shared/observability";
 import type { ConsoleApi } from "../adapter";
 import type {
   Admission, AdmissionQuery, AdmissionSummary, AdmissionSummaryQuery, Agent, Bounds, Budget, Coverage,
   Events, EventsQuery, Experiment, ExperimentDetail, ExperimentResults, Goal, GoalsQuery, History, HistoryQuery,
-  Issue, Issues, IssuesQuery, Limits, Me, Model, ModelsQuery, People, PeopleQuery, PersonDetail, RecordedRun, RecordedRuns,
-  RecordedRunsQuery, Run, RunErrorsQuery, RunFilters, RunLookup, Runs, RunsQuery, RunsSummary, RunStepError,
-  SessionDetail, SessionQuery, SessionRun, SqlResult, SqlTable, Step, Steps, StepsQuery, SummaryEntry, SummaryQuery,
+  Issue, Issues, IssuesQuery, Limits, Me, Message, Model, ModelsQuery, PendingInput, People, PeopleQuery, PersonDetail,
+  RecordedRun, RecordedRuns, RecordedRunsQuery, Run, RunErrorsQuery, RunFilters, RunLookup, Runs, RunsQuery, RunsSummary,
+  RunStepError, SessionDetail, SessionEvent, SessionHistory, SessionHistoryQuery, SessionQuery, SessionRun, SessionSchedule,
+  SqlResult, SqlTable, Step, Steps, StepsQuery, SummaryEntry, SummaryQuery,
 } from "../types";
 import { admissionDay, admissionDays, literal, runDay, runDays, timeFilter } from "./daily";
 import { issueReads, queueIssueKey } from "./issues";
-import { API, detail, experimentResults, sessionHistory, runPath, withQuery } from "./paths";
+import { API, detail, experimentResults, runPath, sessionPath, withQuery } from "./paths";
+import { request } from "./request";
 import { sessionPage, sessionsPath, sessionState } from "./session-index";
-import { useSessionIndex } from "./sessions";
+import { runLimits, sessionEvent, useSessionIndex } from "./sessions";
+import { answerInput, cancelRun, followSession, sendMessage } from "./v2-writes";
 import type * as Wire from "./wire";
 
 // Raw aggregate queries in the console share these identifiers with the selected adapter.
 export const v3Columns = { agent: "agent", sessionId: "session_id", activeMs: "session_ms" } as const;
 
-async function request<T>(path: string, signal?: AbortSignal, body?: unknown, method?: "PATCH") {
-  try {
-    return await fetchApi<T>(path, { signal, body, method });
-  } catch (error) {
-    if (error instanceof ApiError || signal?.aborted) throw error;
-    throw new ApiError(0, String(error));
-  }
-}
-
-// Single-resource GETs also carry pagination metadata. Keep it out of the resource itself.
+// Keep v3 read metadata out of product records and session pages.
 async function readDetail<T>(path: string, signal?: AbortSignal): Promise<T> {
   const { scope, coverage, nextCursor, ...row } = await request<T & Wire.ReadMetadata>(path, signal);
   return row as T;
@@ -151,7 +145,7 @@ async function listIssues(q: IssuesQuery, signal?: AbortSignal): Promise<Issues>
 }
 
 function setIssueState(id: string, state: "open" | "resolved" | "ignored", signal?: AbortSignal): Promise<Issue> {
-  return request<Wire.IssueRow>(detail(API.issues, id), signal, { state }, "PATCH");
+  return request<Wire.IssueRow>(detail(API.issues, id), signal, { body: { state }, method: "PATCH" });
 }
 
 function getIssue(id: string, signal?: AbortSignal): Promise<Issue> {
@@ -164,7 +158,7 @@ function isAnalyticsUnavailable(error: unknown) {
 
 async function sql<Row>(query: string, limit: number, signal?: AbortSignal): Promise<SqlResult<Row>> {
   const body: Wire.SqlQuery = { sql: query, limit, schemaVersion: "v3" };
-  const { scope, coverage, ...page } = await request<Wire.Sql<Row>>(API.sql, signal, body);
+  const { scope, coverage, ...page } = await request<Wire.Sql<Row>>(API.sql, signal, { body });
   return { ...page, scope: { ...scope, tables: scope.tables.map(tableName) }, coverage: mapCoverage(coverage) };
 }
 
@@ -362,10 +356,6 @@ function mapWebTools({ search, ...tools }: Wire.WebTools) {
   return { ...tools, search: { ...rules, location: userLocation } };
 }
 
-function runLimits({ maxIdenticalToolCalls, ...limits }: RunLimitsConfig) {
-  return { ...limits, maxIdenticalToolSteps: maxIdenticalToolCalls };
-}
-
 const mapRoster = ({ definitions, inline }: Wire.Roster) => ({ agents: definitions, inline });
 
 function mapAgent({ config, ...row }: Wire.AgentRow): Agent {
@@ -442,7 +432,7 @@ function prettyArgs(json?: string, args?: Record<string, unknown>) {
 }
 
 async function listHistory({ session, after, before, limit }: HistoryQuery, signal?: AbortSignal): Promise<History> {
-  const path = withQuery(sessionHistory(session), { after, before, limit });
+  const path = withQuery(sessionPath(session, "history"), { after, before, limit });
   const { messages, nextAfter, nextBefore } = await request<Wire.History>(path, signal);
   return {
     nextAfter, nextBefore: nextBefore ?? null,
@@ -464,6 +454,81 @@ async function getSession(id: string, signal?: AbortSignal): Promise<SessionDeta
     webTools: webTools && mapWebTools(webTools), runLimits: limits && runLimits(limits),
     lastRun: lastRun ? sessionRun(lastRun) : null,
   };
+}
+
+function parseArgs(json?: string): Record<string, unknown> | undefined {
+  if (!json) return;
+  try {
+    const value = JSON.parse(json);
+    if (value && typeof value === "object" && !Array.isArray(value)) return value;
+  } catch {
+    // An interrupted call can have incomplete arguments.
+  }
+}
+
+function message({ seq, runId, role, createdAt, content }: Wire.History["messages"][number]): Message {
+  const row: Message = { seq, runId, role, at: createdAt };
+  const { text, toolCalls, toolCallId, toolName, files } = content;
+  if (text !== undefined) row.text = text;
+  if (files) row.files = files.map(({ path }) => ({ path }));
+  if (toolCalls) row.toolCalls = toolCalls.map(call => {
+    const args = call.args ?? parseArgs(call.argumentsJson);
+    return { id: call.id, name: call.name, ...(args && { args }) };
+  });
+  if (role === "tool" && toolCallId !== undefined) {
+    row.toolResult = { callId: toolCallId, ok: !content.isError };
+    if (toolName !== undefined) row.toolResult.tool = toolName;
+    if (text !== undefined) row.toolResult.text = text;
+  }
+  return row;
+}
+
+async function getSessionHistory({ id, before = "latest", limit = 100 }: SessionHistoryQuery, signal?: AbortSignal): Promise<SessionHistory> {
+  const path = withQuery(sessionPath(id, "history"), { before, limit });
+  const { messages, nextBefore } = await readDetail<Wire.History>(path, signal);
+  return { messages: messages.map(message).sort((a, b) => a.seq - b.seq), earlier: nextBefore ?? null };
+}
+
+// Session lists preserve absent fields as well as explicit nulls.
+function sparseSessionRun({ runId, ...record }: Wire.RunState["runs"][number]): SessionRun {
+  const run = sessionRun(record);
+  if (run.runLimits === undefined) delete run.runLimits;
+  if (run.usage.browserSteps === undefined) delete run.usage.browserSteps;
+  return run;
+}
+
+async function listSessionRuns(id: string, signal?: AbortSignal) {
+  const { runs } = await readDetail<Wire.RunState>(sessionPath(id, "runs"), signal);
+  // The worker groups open runs separately from recent terminal runs.
+  return runs.map(sparseSessionRun).sort((a, b) => b.startedAt - a.startedAt);
+}
+
+async function listPendingInputs(id: string, signal?: AbortSignal): Promise<PendingInput[]> {
+  const { runs } = await readDetail<Wire.RunState>(sessionPath(id, "inputs"), signal);
+  return runs.flatMap(({ inputs, actor, startedAt }) => inputs.filter(i => i.status === "pending")
+    .map(({ id, runId, kind, prompt, expiresAt }) => ({
+      id, runId, kind, prompt, expiresAt, runStartedAt: startedAt, ...(actor !== undefined && { actor }),
+    }))).sort((a, b) => a.runStartedAt - b.runStartedAt);
+}
+
+async function listSessionEvents({ id, runId }: { id: string; runId: string }, signal?: AbortSignal) {
+  const result: SessionEvent[] = [];
+  let after = 0;
+  // The worker merges live deltas with stored events and caps the combined page at 500.
+  for (;;) {
+    const path = withQuery(sessionPath(id, "events"), { after, runId });
+    const { events, nextAfter } = await readDetail<Wire.SessionEvents>(path, signal);
+    result.push(...events.map(sessionEvent));
+    if (events.length < 500 || nextAfter <= after) return result;
+    after = nextAfter;
+  }
+}
+
+async function listSessionSchedules(id: string, signal?: AbortSignal): Promise<SessionSchedule[]> {
+  const { schedules } = await readDetail<Wire.Schedules>(sessionPath(id, "schedules"), signal);
+  return schedules.map(({ id, cronExpr, intervalSeconds, timeZone, nextDueAt, enabled, prompt }) => ({
+    id, cron: cronExpr, intervalSeconds, nextDueAt, enabled, prompt, ...(timeZone !== undefined && { timeZone }),
+  }));
 }
 
 async function listExperiments(_query?: undefined, signal?: AbortSignal): Promise<Experiment[]> {
@@ -513,5 +578,7 @@ export const v3Api: ConsoleApi = {
   listIssues, getIssue, setIssueState, sql, literal, timeFilter, listSteps, isAnalyticsUnavailable,
   listAdmissionEvents, summarizeAdmission,
   listPeople, getPerson, listGoals, getGoal, listEvents, listAgents, getAgent, listSessions, getSession, useSessionIndex,
+  getSessionHistory, listSessionRuns, listPendingInputs, answerInput, cancelRun, sendMessage,
+  followSession, listSessionEvents, listSessionSchedules,
   listExperiments, getExperiment, getExperimentResults, getMe, getLimits, getBudget, listModels,
 };
