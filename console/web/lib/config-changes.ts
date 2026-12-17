@@ -162,3 +162,6 @@ export function describeChange(detail: ChangeDetail | undefined) {
   const steady = [reply === "same" ? "reply time" : "", spend === "same" ? "spend a run" : ""].filter(Boolean);
   return { moved, rate, driver, steady: steady.length ? `${steady.join(" and ")} ${steady.length > 1 ? "are" : "is"} about the same` : undefined };
 }
+
+/** An agent's page. Route ids are decoded once, so encode once; a slug that looks like a session id is marked. */
+export const agentPath = (slug: string) => `agents/${encodeURIComponent(slug)}${slug.startsWith("agt_") ? "?definition=1" : ""}`;

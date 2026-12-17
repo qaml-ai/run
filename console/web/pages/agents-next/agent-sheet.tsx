@@ -2,6 +2,7 @@ import { useAgentIndex } from "@/lib/agent-index";
 import { listedAgents } from "@/lib/agents";
 import type { Definition } from "@/lib/api";
 import type { Agent } from "@/lib/client/types";
+import { agentPath } from "@/lib/config-changes";
 import { navigate } from "@/lib/router";
 import { DefinitionSheet } from "@/pages/definitions";
 
@@ -29,7 +30,7 @@ export function AgentSheet({ editing, agents, onClose, onSaved }: {
       onSaved={onSaved}
       onEdit={definition => {
         // A name that's taken opens that agent's own page, where Edit opens its form.
-        navigate(`agents/${definition.slug}`);
+        navigate(agentPath(definition.slug));
       }}
     />
   );

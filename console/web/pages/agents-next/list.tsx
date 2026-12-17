@@ -11,6 +11,7 @@ import { useRead } from "@/lib/client/request";
 import { summarizeRuns } from "@/lib/client/runs";
 import { useSessions } from "@/lib/client/sessions";
 import type { Agent, Bounds, RunsSummary } from "@/lib/client/types";
+import { agentPath } from "@/lib/config-changes";
 import { rangeWindow } from "@/lib/home-state";
 import { navigate } from "@/lib/router";
 import { formatCount, formatDayLabel, formatPercent, formatSpend } from "@/lib/time-words";
@@ -162,12 +163,12 @@ export function AgentsListPage() {
                 </TableRow>
               ))}
               {rows.map(agent => {
-                const open = () => navigate(`agents/${agent.slug}`);
+                const open = () => navigate(agentPath(agent.slug));
                 return (
                   <TableRow key={agent.slug} lines={2} className="cursor-pointer"
                     onClick={event => { if (!(event.target as Element).closest("a")) open(); }}>
                     <TableCell className="max-w-72">
-                      <TableName to={`agents/${agent.slug}`} className="underline decoration-dashed decoration-muted-foreground underline-offset-[3px] hover:decoration-foreground hover:underline">
+                      <TableName to={agentPath(agent.slug)} className="underline decoration-dashed decoration-muted-foreground underline-offset-[3px] hover:decoration-foreground hover:underline">
                         {agent.slug}
                       </TableName>
                       {Number.isFinite(agent.updatedAt) && <TableMeta>Edited {dayInSentence(formatDayLabel(agent.updatedAt, now))}</TableMeta>}

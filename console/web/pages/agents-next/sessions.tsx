@@ -62,9 +62,9 @@ export function RecentSessions({ agent, now }: { agent: string; now: number }) {
             <tbody className="[&_tr:last-child]:border-0">
               {list.map(session => (
                 <TableRow key={session.id} className="cursor-pointer"
-                  onClick={event => { if (!(event.target as Element).closest("a")) navigate(`sessions/${session.id}`); }}>
+                  onClick={event => { if (!(event.target as Element).closest("a")) navigate(`sessions/${encodeURIComponent(session.id)}`); }}>
                   <TableCell className="max-w-80">
-                    <TableName to={`sessions/${session.id}`} className="w-fit underline decoration-dashed decoration-muted-foreground underline-offset-[3px] hover:underline hover:decoration-foreground">
+                    <TableName to={`sessions/${encodeURIComponent(session.id)}`} className="w-fit underline decoration-dashed decoration-muted-foreground underline-offset-[3px] hover:underline hover:decoration-foreground">
                       {session.key}
                     </TableName>
                   </TableCell>

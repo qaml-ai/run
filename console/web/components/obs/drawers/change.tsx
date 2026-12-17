@@ -4,7 +4,7 @@ import { EmptyCell, Table, TableBody, TableCell, TableMeta, TableRow } from "@/c
 import { localDay, shortHash, useAgentVersions } from "@/lib/client/agents";
 import { isAnalyticsUnavailable } from "@/lib/client/request";
 import type { Bounds, SummaryEntry } from "@/lib/client/types";
-import { describeChange, errorWords, parseChangeKey, useChangeDetail, versionSide, type ChangeDetail, type VersionSide } from "@/lib/config-changes";
+import { agentPath, describeChange, errorWords, parseChangeKey, useChangeDetail, versionSide, type ChangeDetail, type VersionSide } from "@/lib/config-changes";
 import { openDrawer } from "@/lib/drawers";
 import { formatClock, formatCount, formatDayLabel, formatDayRange, formatRunCost } from "@/lib/time-words";
 import { CopyAsPrompt } from "../copy-as-prompt";
@@ -104,7 +104,7 @@ export function ChangeDrawer({ value }: { value: string }) {
     return (
       <ObsDrawer title={title}>
         <p className="text-muted-foreground text-sm/5">{text}</p>
-        {target && <p className="mt-3 text-[13px]/5"><InlineLink to={`agents/${target.agent}`}>Open {target.agent}</InlineLink></p>}
+        {target && <p className="mt-3 text-[13px]/5"><InlineLink to={agentPath(target.agent)}>Open {target.agent}</InlineLink></p>}
       </ObsDrawer>
     );
   }
