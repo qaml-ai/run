@@ -7,7 +7,7 @@ import { dayStart, rangeWords } from "@/components/obs/issue-table";
 import { ChartTooltip } from "@/components/ui/chart";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useConfigChanges } from "@/lib/config-changes";
-import { openDrawer } from "@/lib/drawers";
+import { openRuns } from "@/components/obs/drawers/runs-filter";
 import type { HomeState } from "@/lib/home-state";
 import { formatCount, formatDayLabel, formatDayRange, formatPercent, formatSpend } from "@/lib/time-words";
 import { cn } from "@/lib/utils";
@@ -257,9 +257,9 @@ export function FailedRunsCard({ state, failed, highlight }: { state: HomeState;
           )}
         </div>
         {plot}
-        <ConfigMarkers changes={changes} days={days} onCompare={change => openDrawer("runs", new URLSearchParams({
-          agent: change.agent, since: String(dayStart(change.day, -7)), until: String(Math.min(Date.now(), dayStart(change.day, 8))),
-        }).toString())} />
+        <ConfigMarkers changes={changes} days={days} onCompare={change => openRuns({
+          agent: change.agent, since: dayStart(change.day, -7), until: Math.min(Date.now(), dayStart(change.day, 8)),
+        })} />
         {canPick && (
           <p className="text-muted-foreground mt-2 text-xs/4">
             {state.day

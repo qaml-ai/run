@@ -19,7 +19,8 @@ import { ChartTooltipLine, ObsChart, TONES, barProps, xAxisProps } from "../char
 import { CopyAsPrompt } from "../copy-as-prompt";
 import { ObsDrawer } from "../drawer";
 import { InlineLink, inlineLinkStyle } from "../inline-link";
-import { dayStart, daysQuery, IssueStatusDot, markTool, Parts, rangeWords } from "../issue-table";
+import { dayBounds, dayStart, IssueStatusDot, markTool, Parts, rangeWords } from "../issue-table";
+import { openRuns } from "./runs-filter";
 import { StatusDot } from "../status-dot";
 
 const SUPPORT = "support@camelai.com";
@@ -95,7 +96,7 @@ function AffectedRuns({ issue, list, state }: { issue: IssueView; list: IssueLis
   const rows: DayRow[] = list.bucketDays.map((day, i) => ({ day, runs: issue.daily[i] ?? 0, earlier: !list.rangeDays.includes(day) }));
   const labels = rows.length <= 14;
   const open = (row?: DayRow) => {
-    if (row && !row.earlier) openDrawer("runs", daysQuery(row.day, row.day, { issue: issue.key, agent: state.agent }));
+    if (row && !row.earlier) openRuns({ ...dayBounds(row.day, row.day), issue: issue.key, agent: state.agent });
   };
   const at = (index: unknown) => (index == null ? undefined : rows[Number(index)]);
   return (
@@ -333,8 +334,7 @@ function Found({ state, list, issue }: { state: HomeState; list: IssueList; issu
     (data?.failedRunSpend ?? 0) > 0 && `${formatSpend(data!.failedRunSpend!)} on failed runs`,
   ];
   const seen = [firstSeen(issue.firstSeen), `Last seen ${formatAgo(issue.lastSeen)}`];
-  const runs = new URLSearchParams({ issue: issue.key, since: String(scope.since), until: String(scope.until) });
-  if (state.agent) runs.set("agent", state.agent);
+  const runs = { issue: issue.key, since: scope.since, until: scope.until, agent: state.agent };
   return (
     <ObsDrawer
       title={issue.titleText}
@@ -358,7 +358,7 @@ function Found({ state, list, issue }: { state: HomeState; list: IssueList; issu
       actions={
         <>
           <CopyAsPrompt prompt={promptFor(issue, state, scope.day)} variant="default" />
-          <Button variant="outline" onClick={() => openDrawer("runs", runs.toString())}><List />See {plural(scope.runs, "run")}</Button>
+          <Button variant="outline" onClick={() => openRuns(runs)}><List />See {plural(scope.runs, "run")}</Button>
           <IssueStateActions issue={issue} />
         </>
       }

@@ -29,12 +29,8 @@ export function dayStart(day: string, offset = 0) {
 }
 
 /** Bounds for a run list over whole days, as the runs drawer reads them. The last day ends now at the latest. */
-export function daysQuery(first: string, last: string, extra: Record<string, string | undefined>) {
-  const params = new URLSearchParams({
-    since: String(dayStart(first)), until: String(Math.min(Date.now(), dayStart(last, 1))),
-  });
-  for (const [key, value] of Object.entries(extra)) if (value) params.set(key, value);
-  return params.toString();
+export function dayBounds(first: string, last: string) {
+  return { since: dayStart(first), until: Math.min(Date.now(), dayStart(last, 1)) };
 }
 
 /** Marks every occurrence of a tool name as code. */

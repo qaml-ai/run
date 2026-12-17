@@ -1,5 +1,6 @@
 import { useMemo } from "react";
-import { daysQuery, Parts } from "@/components/obs/issue-table";
+import { dayBounds, Parts } from "@/components/obs/issue-table";
+import { openRuns } from "@/components/obs/drawers/runs-filter";
 import { WorthALook, type WorthALookRow } from "@/components/obs/worth-a-look";
 import { openDrawer } from "@/lib/drawers";
 import type { HomeState } from "@/lib/home-state";
@@ -73,7 +74,7 @@ export function IssuesWorth({ state, failed, list, onHighlight }: {
         ? { label: "Open issue", onClick: () => openDrawer("issue", top.key) }
         : {
           label: `See ${formatCount(total)} ${total === 1 ? "run" : "runs"}`,
-          onClick: () => openDrawer("runs", daysQuery(first, last, { status: "failed", agent: state.agent })),
+          onClick: () => openRuns({ ...dayBounds(first, last), status: ["failed"], agent: state.agent }),
         };
       return [{ key: first, when, days: span, text, action }];
     }).slice(0, 3);
