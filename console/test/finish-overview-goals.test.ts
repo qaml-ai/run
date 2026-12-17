@@ -235,9 +235,10 @@ it.each([
 it("uses the account count until the index is complete, then counts and splits the same live waiting rows", async () => {
   const sessions: Session[] = [
     { ...session, state: "active", waitingForAnswer: true },
-    { ...session, id: "two", state: "waiting", isRunning: true },
-    { ...session, id: "three", state: "idle", isRunning: true, waitingForAnswer: true },
-    { ...session, id: "four", agent: "b", waitingForAnswer: true },
+    { ...session, id: "two", state: "waiting", isRunning: true, lastRun: { id: "r2", status: "input_required", at: 200 } },
+    { ...session, id: "three", agent: "b", state: "idle", isRunning: true, waitingForAnswer: true,
+      lastRun: { id: "r3", status: "completed", at: 300 } },
+    { ...session, id: "four", agent: "b", waitingForAnswer: true, lastRun: { id: "r4", status: "input_required", at: 100 } },
   ];
   const details: string[] = [];
   vi.stubGlobal("fetch", async (url: string) => {
@@ -249,20 +250,27 @@ it("uses the account count until the index is complete, then counts and splits t
     const inputs = [{ status: "pending", kind: id === "two" ? "approval" : "question" }];
     return Response.json({ id, lastRun: { usage: {}, toolCalls: [], inputs } });
   });
-  const counts = { total: 10, waitingForAnswer: 7, lastRunFailed: 0 };
-  const index = (complete: boolean): Overview["index"] => ({
-    data: { complete, sessions, counts }, loading: false, reload: vi.fn(),
+  const index = (complete: boolean, waitingForAnswer = 7): Overview["index"] => ({
+    data: { complete, sessions, counts: { total: 10, waitingForAnswer, lastRunFailed: 0 } }, loading: false, reload: vi.fn(),
   });
-  const initialProps: { complete: boolean; agent?: string } = { complete: false };
-  const { result, rerender } = renderHook(({ complete, agent }) =>
-    useLiveSessions({ ...state, agent }, index(complete)), { initialProps });
+  const initialProps: { complete: boolean; agent?: string; count?: number } = { complete: false };
+  const { result, rerender } = renderHook(({ complete, agent, count }) =>
+    useLiveSessions({ ...state, agent }, index(complete, count)), { initialProps });
   expect(result.current.waiting).toBe(7);
   expect(result.current.split).toBeUndefined();
+  expect(result.current.oldestWaitingAt).toBeUndefined();
+  expect(result.current.lastRunAt).toBe(300);
   expect(result.current.slots.map(row => row.id)).toEqual(["one"]);
+  // The page can include every wait even when there are more sessions off the page.
+  rerender({ complete: false, count: 2 });
+  expect(result.current.oldestWaitingAt).toBe(100);
   rerender({ complete: true });
   await waitFor(() => expect(result.current.split).toEqual({ approval: 1, question: 1 }));
   expect(result.current.waiting).toBe(2);
-  expect(details).toEqual(["two", "four"]);
+  expect(result.current.oldestWaitingAt).toBe(100);
+  expect(details).toEqual(["four", "two"]);
   rerender({ complete: true, agent: "a" });
-  expect(result.current).toMatchObject({ active: 1, waiting: 1, split: { approval: 1, question: 0 } });
+  expect(result.current).toMatchObject({
+    active: 1, waiting: 1, split: { approval: 1, question: 0 }, oldestWaitingAt: 200, lastRunAt: 200,
+  });
 });

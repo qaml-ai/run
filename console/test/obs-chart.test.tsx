@@ -43,6 +43,24 @@ it("uses the original row for a single tooltip line and hides inactive content",
   expect(view.container.textContent).toBe("");
   view.rerender(<ChartTooltipLine active payload={payload} format={() => ""} />);
   expect(view.container.childElementCount).toBe(0);
+  view.rerender(<ChartTooltipLine active payload={payload} format={() => []} />);
+  expect(view.container.childElementCount).toBe(0);
+});
+
+it("keeps the muted hint with the first tooltip line and mutes each extra line separately", () => {
+  const row = { running: 10, queued: 4 };
+  const format = (r: typeof row) => [`${r.running} running`, `${r.queued} queued`, "usually 2–6"];
+  const hint = (r: typeof row) => r.queued ? "Open queue" : undefined;
+  const view = render(<ChartTooltipLine active payload={[{ payload: row }]} format={format} hint={hint} />);
+  const first = screen.getByText("10 running");
+  expect(first.textContent).toBe("10 running · Open queue");
+  expect(first.classList).not.toContain("text-muted-foreground");
+  expect(first.querySelector("span")?.classList).toContain("text-muted-foreground");
+  const lines = Array.from(first.parentElement!.children);
+  expect(lines.slice(1).map(line => line.textContent)).toEqual(["4 queued", "usually 2–6"]);
+  for (const line of lines.slice(1)) expect(line.classList).toContain("text-muted-foreground");
+  view.rerender(<ChartTooltipLine active payload={[{ payload: { ...row, queued: 0 } }]} format={format} hint={hint} />);
+  expect(screen.getByText("10 running").textContent).toBe("10 running");
 });
 
 it.each([320, 920])("keeps Slots ticks and reference labels on one line at %i px", async width => {
@@ -210,6 +228,8 @@ it("keeps the active bar's colour and centres the tooltip above it within both e
     expect(centre).toBe(100 + i * 200);
     expect(tooltip.style.transform).toBe(`translate(${centre}px, ${plotY - 4}px)`);
     const content = tooltip.querySelector<HTMLElement>("[data-tooltip-above]")!;
+    expect(content.style.maxWidth).toBe("600px");
+    expect(content.querySelector(".whitespace-nowrap")).toBeNull();
     expect(content.style.transform).toBe(`translate(${left - centre}px, -100%)`);
   });
 
@@ -229,6 +249,47 @@ it("keeps the active bar's colour and centres the tooltip above it within both e
   await check(1, 300 - tipWidth / 2);
   fireEvent.blur(svg);
   await waitFor(() => expect(opacity()).toEqual(["1", "1", "1"]));
+});
+
+it("strengthens just the active stack with each series' active colour and leaves other bars at full opacity", async () => {
+  sizeChart(600);
+  const data = [{ day: "one", a: 3, b: 1, c: 2 }, { day: "two", a: 2, b: 3, c: 1 }];
+  const config = {
+    a: { color: TONES.muted, activeColor: TONES.mid },
+    b: { color: TONES.mid, activeColor: TONES.strong },
+    c: { color: TONES.ink },
+  };
+  render(
+    <ObsChart config={config} height={220} ariaLabel="Stacks" hover="strengthen">
+      <BarChart data={data}>
+        <XAxis dataKey="day" />
+        <Tooltip />
+        <Bar dataKey="a" stackId="all" fill={TONES.muted} />
+        <Bar dataKey="b" stackId="all" fill={TONES.mid} />
+        <Bar dataKey="c" stackId="all" fill={TONES.ink} />
+      </BarChart>
+    </ObsChart>,
+  );
+  const svg = await screen.findByRole("application", { name: "Stacks" });
+  const wrapper = svg.closest(".recharts-wrapper")!;
+  const check = (active?: number) => waitFor(() => {
+    const bars = Array.from(svg.querySelectorAll(".recharts-bar-rectangle path"));
+    expect(bars.map(bar => bar.getAttribute("fill"))).toEqual([
+      active === 0 ? TONES.mid : TONES.muted, active === 1 ? TONES.mid : TONES.muted,
+      active === 0 ? TONES.strong : TONES.mid, active === 1 ? TONES.strong : TONES.mid,
+      TONES.ink, TONES.ink,
+    ]);
+    for (const bar of bars) expect(bar.getAttribute("opacity") ?? "1").toBe("1");
+  });
+  await check();
+  fireEvent.mouseMove(wrapper, { clientX: 450, clientY: 90 });
+  await check(1);
+  fireEvent.mouseLeave(wrapper);
+  await check();
+  fireEvent.focus(svg);
+  await check(0);
+  fireEvent.keyDown(svg, { key: "ArrowRight" });
+  await check(1);
 });
 
 it("restores all bars over a gap with no numeric value for any series", async () => {
