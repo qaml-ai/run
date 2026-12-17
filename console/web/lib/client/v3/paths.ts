@@ -28,5 +28,6 @@ export function withQuery(path: string, fields: Record<string, string | number |
   return query.size ? path + "?" + query : path;
 }
 export const experimentResults = (id: string) => detail(API.experiments, id) + "/results";
-export const runPath = (id: string, run: string) => detail(detail(API.sessions, id) + "/runs", run);
-export const sessionHistory = (id: string) => detail(API.sessions, id) + "/history";
+export const sessionPath = (id: string, resource: "history" | "runs" | "inputs" | "events" | "schedules") =>
+  detail(API.sessions, id) + "/" + resource;
+export const runPath = (id: string, run: string) => detail(sessionPath(id, "runs"), run);

@@ -6,20 +6,21 @@ import type {
   Admission, AdmissionEvent, AdmissionKind, AdmissionQuery, AdmissionSummary, AdmissionSummaryQuery,
   Agent, Bounds, Budget, Coverage, CustomerEvent, Events, EventsQuery, Experiment, ExperimentDetail, ExperimentResults,
   Goal, GoalsQuery, History, HistoryQuery, Issue, Issues, IssuesQuery, Limits, Me, Model, ModelsQuery, People, PeopleQuery, Person, PersonDetail, Poll,
+  InputAnswer, Message, PendingInput, SessionEvent, SessionHistory, SessionHistoryQuery, SessionSchedule,
   RecordedRun, RecordedRuns, RecordedRunsQuery, Run, RunErrorsQuery, RunFilters, RunGroup, RunQuery, Runs, RunsQuery,
   RunsSummary, RunStepError, Session, SessionDetail, SessionQuery, SessionRun,
   Sessions, SqlResult, SqlTable, Step, Steps, StepsQuery, SummaryEntry, SummaryQuery,
 } from "../types";
 import { admissionDay, admissionDays, literal, runDay, runDays, timeFilter } from "./daily";
 import { issueReads, queueIssueKey } from "./issues";
-import { API, agentHistory, agentRun, detail, experimentResults, withQuery } from "./paths";
+import { API, agentHistory, agentPath, agentRun, cancelPath, detail, experimentResults, withQuery } from "./paths";
 import type * as Wire from "./wire";
 
 const sqlLimit = SQL_MAX_LIMIT;
 
-async function request<T>(path: string, signal?: AbortSignal, body?: unknown) {
+async function request<T>(path: string, signal?: AbortSignal, options?: Parameters<typeof fetchApi<T>>[1]) {
   try {
-    return await fetchApi<T>(path, { signal, body });
+    return await fetchApi<T>(path, { ...options, signal });
   } catch (error) {
     if (error instanceof ApiError || signal?.aborted) throw error;
     throw new ApiError(0, String(error));
@@ -191,7 +192,7 @@ function isAnalyticsUnavailable(error: unknown) {
 
 async function sql<Row>(query: string, limit: number, signal?: AbortSignal): Promise<SqlResult<Row>> {
   const body: Wire.SqlQuery = { sql: query, limit };
-  const { scope, coverage, ...page } = await request<Wire.Sql<Row>>(API.sql, signal, body);
+  const { scope, coverage, ...page } = await request<Wire.Sql<Row>>(API.sql, signal, { body });
   return { ...page, scope: { ...scope, tables: scope.tables.map(tableName) }, coverage: mapCoverage(coverage) };
 }
 
@@ -546,6 +547,145 @@ async function getSession(id: string, signal?: AbortSignal): Promise<SessionDeta
   };
 }
 
+function parseArgs(json?: string): Record<string, unknown> | undefined {
+  if (!json) return;
+  try {
+    const value = JSON.parse(json);
+    if (value && typeof value === "object" && !Array.isArray(value)) return value;
+  } catch {
+    // An interrupted call can have incomplete arguments.
+  }
+}
+
+function message({ seq, runId, role, createdAt, content }: Wire.History["messages"][number]): Message {
+  const row: Message = { seq, runId, role, at: createdAt };
+  const { text, toolCalls, toolCallId, toolName, files } = content;
+  if (text !== undefined) row.text = text;
+  if (files) row.files = files.map(({ path }) => ({ path }));
+  if (toolCalls) row.toolCalls = toolCalls.map(call => {
+    const args = call.args ?? parseArgs(call.argumentsJson);
+    return { id: call.id, name: call.name, ...(args && { args }) };
+  });
+  if (role === "tool" && toolCallId !== undefined) {
+    row.toolResult = { callId: toolCallId, ok: !content.isError };
+    if (toolName !== undefined) row.toolResult.tool = toolName;
+    if (text !== undefined) row.toolResult.text = text;
+  }
+  return row;
+}
+
+async function getSessionHistory({ id, before = "latest", limit = 100 }: SessionHistoryQuery, signal?: AbortSignal): Promise<SessionHistory> {
+  const path = withQuery(agentHistory(id), { before, limit });
+  const { messages, nextBefore } = await request<Wire.History>(path, signal);
+  return { messages: messages.map(message).sort((a, b) => a.seq - b.seq), earlier: nextBefore ?? null };
+}
+
+// Session lists and action responses preserve absent fields as well as explicit nulls.
+function sparseSessionRun(record: Wire.RunRecord): SessionRun {
+  const run = sessionRun(record);
+  if (run.runLimits === undefined) delete run.runLimits;
+  if (run.usage.activeMs === undefined) delete run.usage.activeMs;
+  if (run.usage.browserSteps === undefined) delete run.usage.browserSteps;
+  if (run.totals === undefined) delete run.totals;
+  return run;
+}
+
+async function listSessionRuns(id: string, signal?: AbortSignal) {
+  const { runs } = await request<Wire.RunState>(agentPath(id, "runs"), signal);
+  // The worker groups open runs separately from recent terminal runs.
+  return runs.map(sparseSessionRun).sort((a, b) => b.startedAt - a.startedAt);
+}
+
+async function listPendingInputs(id: string, signal?: AbortSignal): Promise<PendingInput[]> {
+  const { runs } = await request<Wire.RunState>(agentPath(id, "inputs"), signal);
+  return runs.flatMap(({ inputs, actor, startedAt }) => inputs.filter(i => i.status === "pending")
+    .map(({ id, runId, kind, prompt, expiresAt }) => ({
+      id, runId, kind, prompt, expiresAt, runStartedAt: startedAt, ...(actor !== undefined && { actor }),
+    }))).sort((a, b) => a.runStartedAt - b.runStartedAt);
+}
+
+async function answerInput(sessionId: string, inputId: string, { approved, answer, message, actor }: InputAnswer,
+  { keepalive }: { keepalive?: boolean } = {}) {
+  const path = detail(agentPath(sessionId, "inputs"), inputId);
+  const body: Wire.InputResponse = { approved, answer, actor, ...(!approved && { message }), wait: false };
+  return sparseSessionRun(await request<Wire.RunRecord>(path, undefined, { body, keepalive }));
+}
+
+async function cancelRun(sessionId: string, runId: string) {
+  return sparseSessionRun(await request<Wire.RunRecord>(cancelPath(sessionId, runId), undefined, { method: "POST" }));
+}
+
+async function sendMessage(sessionId: string, text: string) {
+  const body: Wire.StartRun = { prompt: text, wait: false };
+  return sparseSessionRun(await request<Wire.RunRecord>(agentPath(sessionId, "runs"), undefined, { body }));
+}
+
+function sessionEvent({ seq, runId, type, data, createdAt }: Wire.AgentEvent): SessionEvent {
+  return { seq, runId, type, data, at: createdAt };
+}
+
+async function listSessionEvents({ id, runId }: { id: string; runId: string }, signal?: AbortSignal) {
+  const result: SessionEvent[] = [];
+  let after = 0;
+  // The worker merges live deltas with stored events and caps the combined page at 500.
+  for (;;) {
+    const path = withQuery(agentPath(id, "events"), { after, runId });
+    const { events, nextAfter } = await request<Wire.AgentEvents>(path, signal);
+    result.push(...events.map(sessionEvent));
+    if (events.length < 500 || nextAfter <= after) return result;
+    after = nextAfter;
+  }
+}
+
+async function consumeEvents(response: Response, onEvent: (event: SessionEvent) => void, signal: AbortSignal) {
+  if (!response.body) return;
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  const emit = (frame: string) => {
+    const data = frame.split(/\r?\n/).filter(line => line.startsWith("data:")).map(line => line.slice(5)).join("\n");
+    if (!data || signal.aborted) return;
+    let event: Wire.AgentEvent;
+    try { event = JSON.parse(data); } catch { return; }
+    if (typeof event?.type === "string" && typeof event.seq === "number") onEvent(sessionEvent(event));
+  };
+  const cancel = () => { void reader.cancel().catch(() => {}); };
+  signal.addEventListener("abort", cancel);
+  try {
+    while (!signal.aborted) {
+      const { done, value } = await reader.read();
+      buffer += decoder.decode(value, { stream: !done });
+      const frames = buffer.split(/\r?\n\r?\n/);
+      buffer = frames.pop()!;
+      frames.forEach(emit);
+      if (done) {
+        emit(buffer);
+        break;
+      }
+    }
+  } finally {
+    signal.removeEventListener("abort", cancel);
+    cancel();
+  }
+}
+
+async function followSession(sessionId: string, onEvent: (event: SessionEvent) => void, signal: AbortSignal) {
+  const path = agentPath(sessionId, "events");
+  const { nextAfter } = await request<Wire.AgentEvents>(withQuery(path, { after: "latest" }), signal);
+  signal.throwIfAborted();
+  return request<void>(withQuery(path, { after: nextAfter, follow: 1 }), signal, {
+    headers: { Accept: "text/event-stream" },
+    read: response => consumeEvents(response, onEvent, signal),
+  });
+}
+
+async function listSessionSchedules(id: string, signal?: AbortSignal): Promise<SessionSchedule[]> {
+  const { schedules } = await request<Wire.Schedules>(agentPath(id, "schedules"), signal);
+  return schedules.map(({ id, cronExpr, intervalSeconds, timeZone, nextDueAt, enabled, prompt }) => ({
+    id, cron: cronExpr, intervalSeconds, nextDueAt, enabled, prompt, ...(timeZone !== undefined && { timeZone }),
+  }));
+}
+
 async function listExperiments(_query?: undefined, signal?: AbortSignal): Promise<Experiment[]> {
   const { experiments } = await request<Wire.Experiments>(API.experiments, signal);
   return experiments.map(({ agentId, agentKey, ...row }) => ({ ...row, sessionId: agentId, sessionKey: agentKey }));
@@ -604,5 +744,7 @@ export const v2Api: ConsoleApi = {
   listIssues, sql, literal, timeFilter, listSteps, isAnalyticsUnavailable,
   listAdmissionEvents, summarizeAdmission,
   listPeople, getPerson, listGoals, getGoal, listEvents, listAgents, getAgent, listSessions, getSession, useSessionIndex,
+  getSessionHistory, listSessionRuns, listPendingInputs, answerInput, cancelRun, sendMessage,
+  followSession, listSessionEvents, listSessionSchedules,
   listExperiments, getExperiment, getExperimentResults, getMe, getLimits, getBudget, listModels,
 };

@@ -37,6 +37,15 @@ Daily series (`groupBy: "day"`) come from one SQL query that counts runs ending 
 They are never checked against the index's start-time totals, and truncation comes from the SQL
 coverage alone. `listModels` still reads `/v2/models` because v3 has no models route. A result marked `indexedOnly` has no transcript or step detail.
 
+`getSessionHistory`, `listSessionRuns`, `listPendingInputs`, `listSessionEvents` and
+`listSessionSchedules` read from `/v3/sessions/{id}`. History pages go back with `nextBefore`.
+Run events page forward with `nextAfter`.
+
+Four operations still use `/v2/agents/{id}` in `v3/v2-writes.ts`. The console proxy blocks the
+v3 POSTs for `answerInput`, `cancelRun` and `sendMessage`. An answer keeps the paused person's
+`actor`. `followSession` reads the latest cursor and opens the event stream on v2 because v3
+serves JSON pages only.
+
 The Issues page reads groups, detail and runs through v3 SQL. The `admission:queued` group and
 its runs filter use queued admission events. Issue IDs and state come from `listIssues`, and
 `getIssue` also returns history. Adding state to SQL groups would require another request.

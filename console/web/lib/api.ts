@@ -45,6 +45,8 @@ export async function api<T = any>(
   path: string,
   init: {
     method?: string; body?: unknown; headers?: Record<string, string>; signal?: AbortSignal; keepalive?: boolean;
+    /** Streaming responses share the console's request and error handling. */
+    read?: (response: Response) => Promise<T>;
     /** A single-use challenge or a submission that may already have started paid work needs a fresh submit. */
     manualRetry?: boolean;
   } = {},
@@ -65,6 +67,7 @@ export async function api<T = any>(
     },
     body: init.body === undefined ? undefined : JSON.stringify(init.body),
   });
+  if (response.ok && init.read) return init.read(response);
   const text = await response.text();
   let value: any = undefined;
   try { value = text ? JSON.parse(text) : undefined; } catch { value = text; }

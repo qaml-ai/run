@@ -1,5 +1,6 @@
 import { useAgentIndex, type AgentIndexState } from "../../agent-index";
-import type { Poll, Sessions } from "../types";
+import type { AgentEventRecord, RunLimitsConfig } from "../../api";
+import type { Poll, SessionEvent, Sessions } from "../types";
 import { common } from "./session-index";
 
 function sessions({ agents, counts, failures24h, total, complete }: AgentIndexState): Sessions | undefined {
@@ -18,4 +19,12 @@ export function useSessionIndex(options: Poll & { enabled: boolean }) {
   const index = useAgentIndex(options);
   const data = sessions(index);
   return { data, loading: !data && !index.error, error: index.error, reload: index.reload };
+}
+
+export function runLimits({ maxIdenticalToolCalls, ...limits }: RunLimitsConfig) {
+  return { ...limits, maxIdenticalToolSteps: maxIdenticalToolCalls };
+}
+
+export function sessionEvent({ seq, runId, type, data, createdAt }: AgentEventRecord): SessionEvent {
+  return { seq, runId, type, data, at: createdAt };
 }

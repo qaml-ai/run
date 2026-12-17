@@ -938,3 +938,250 @@ it("changes an issue's state with a PATCH and returns the updated issue", async 
   expect(request.method).toBe("PATCH");
   expect(JSON.parse(String(request.body))).toEqual({ state: "resolved" });
 });
+
+const {
+  getSessionHistory, listSessionRuns, listPendingInputs, answerInput, cancelRun, sendMessage,
+  followSession, listSessionEvents, listSessionSchedules,
+} = v3Api;
+const sessionKey = "case/50%2F";
+const sessionPath = "sessions/case%2F50%252F";
+const fallbackPath = "/console/v2/agents/case%2F50%252F";
+
+function sessionMeta(resource: string, filters: Record<string, string> = {}, nextCursor: string | null = null) {
+  return {
+    scope: { resource: "/v3/sessions/:session/" + resource, filters: { session: sessionKey, ...filters } },
+    coverage: { source: "session", sampled: false, truncated: nextCursor !== null }, nextCursor,
+  } satisfies Wire.ReadMetadata;
+}
+
+function expectSessionGet(resource: string, signal: AbortSignal, query: Record<string, string> = {}) {
+  const request = last(sessionPath + "/" + resource);
+  expect(request.method).toBe("GET");
+  expect(request.signal).toBe(signal);
+  expect(request.query).toStrictEqual(query);
+}
+
+function lastFallback(path: string) {
+  const [url, init] = fetcher.mock.calls.at(-1)!;
+  expect(url).toBe(fallbackPath + path);
+  return init;
+}
+
+const runFields = {
+  id: "r", actor: "channel:email:Me+Help@example.org", startedAt: since, status: "input_required" as const,
+  idempotencyKey: null, text: "", output: null, batchedInto: null, filesChanged: [], error: null,
+};
+const calls = {
+  toolCalls: [{ id: "c", name: "read", ok: true }],
+  inputs: [
+    { id: "old", runId: "r", toolCallId: "a", kind: "approval", prompt: {}, status: "answered", expiresAt: until },
+    { id: "q", runId: "r", toolCallId: "b", kind: "question", prompt: { question: "When?" }, status: "pending", expiresAt: until },
+  ],
+} satisfies Pick<Wire.RunRecord, "toolCalls" | "inputs">;
+const paused = {
+  ...runFields, ...calls, ...binding, sessionId: session.id, runId: "r", title: "Check", handedOff: false,
+  runLimits: { maxIdenticalToolCalls: 3 }, usage: { ...usage, vmMs: 0, activeMs: 50, browserCalls: 2 },
+} satisfies Wire.RunState["runs"][number];
+const v2Run = { ...runFields, ...calls, agentId: session.id, usage: { ...usage, vmMs: 0, agentMs: 50 } };
+const mappedRun = {
+  ...runFields, sessionId: session.id, usage: { ...usage, vmMs: 0, activeMs: 50 }, toolSteps: calls.toolCalls,
+  inputs: [
+    { id: "old", runId: "r", stepId: "a", kind: "approval", prompt: {}, status: "answered", expiresAt: until },
+    { id: "q", runId: "r", stepId: "b", kind: "question", prompt: { question: "When?" }, status: "pending", expiresAt: until },
+  ],
+};
+
+it("maps history in sequence order and uses the supplied older cursor even with gaps", async () => {
+  const signal = new AbortController().signal;
+  const base = { runId: "r", createdAt: since, tokensEst: 5 };
+  reply({ ...sessionMeta("history", { before: "latest", limit: "100" }, "12"), nextBefore: 12, nextAfter: 21, messages: [
+    { ...base, seq: 20, role: "tool", content: { toolCallId: "a", text: "No", toolName: "read", isError: true } },
+    { ...base, seq: 12, role: "user", content: {
+      text: "Check", files: [{ path: "/file", commit: "abc", contentType: "text/plain", size: 2 }], meta: { actor: "ignored" },
+    } },
+    { ...base, seq: 14, role: "assistant", content: { toolCalls: [
+      { id: "a", name: "read", args: { path: "/file" }, argumentsJson: "{}" },
+      { id: "b", name: "ask_human", argumentsJson: '{"question":"When?"}' },
+      { id: "c", name: "other", argumentsJson: "{" }, { id: "d", name: "more", argumentsJson: "[]" },
+    ] } },
+    { ...base, seq: 21, role: "tool", content: { toolCallId: "c" } },
+  ] } satisfies Wire.History & Wire.ReadMetadata);
+  expect(await getSessionHistory({ id: sessionKey }, signal)).toStrictEqual({ earlier: 12, messages: [
+    { seq: 12, runId: "r", role: "user", at: since, text: "Check", files: [{ path: "/file" }] },
+    { seq: 14, runId: "r", role: "assistant", at: since, toolCalls: [
+      { id: "a", name: "read", args: { path: "/file" } }, { id: "b", name: "ask_human", args: { question: "When?" } },
+      { id: "c", name: "other" }, { id: "d", name: "more" },
+    ] },
+    { seq: 20, runId: "r", role: "tool", at: since, text: "No", toolResult: { callId: "a", text: "No", tool: "read", ok: false } },
+    { seq: 21, runId: "r", role: "tool", at: since, toolResult: { callId: "c", ok: true } },
+  ] });
+  expectSessionGet("history", signal, { before: "latest", limit: "100" });
+  reply({ ...sessionMeta("history", { before: "12", limit: "1" }), nextBefore: null, nextAfter: 5, messages: [
+    { ...base, seq: 5, runId: null, role: "system", content: { meta: { text: "ignored" } } },
+  ] });
+  expect(await getSessionHistory({ id: sessionKey, before: 12, limit: 1 })).toStrictEqual({
+    earlier: null, messages: [{ seq: 5, runId: null, role: "system", at: since }],
+  });
+  expect(last(sessionPath + "/history").query).toEqual({ before: "12", limit: "1" });
+});
+
+it("returns newest session runs and only pending inputs, ordered by oldest paused run", async () => {
+  const signal = new AbortController().signal;
+  const other = {
+    ...paused, actor: undefined, id: "r2", runId: "r2", startedAt: until, title: null, runLimits: null, totals: null,
+    usage: { ...usage, vmMs: 0 },
+    inputs: [{ ...paused.inputs[1], id: "p", runId: "r2", kind: "approval", prompt: { tool: "read" } }],
+  } satisfies Wire.RunState["runs"][number];
+  reply({ ...sessionMeta("runs"), cursor: 11, runs: [paused, other] });
+  const runs = await listSessionRuns(sessionKey, signal);
+  expect(runs).toStrictEqual([
+    {
+      id: "r2", sessionId: session.id, startedAt: until, status: "input_required", title: null, handedOff: false,
+      agent: binding.agent, idempotencyKey: null, text: "", output: null, batchedInto: null, filesChanged: [], error: null,
+      usage: { ...usage, vmMs: 0 }, toolSteps: calls.toolCalls, runLimits: null, totals: null,
+      inputs: [{ id: "p", runId: "r2", kind: "approval", prompt: { tool: "read" }, stepId: "b", status: "pending", expiresAt: until }],
+    },
+    {
+      ...mappedRun, title: "Check", handedOff: false, agent: binding.agent, runLimits: { maxIdenticalToolSteps: 3 },
+      usage: { ...mappedRun.usage, browserSteps: 2 },
+    },
+  ]);
+  expectSessionGet("runs", signal);
+  reply({ ...sessionMeta("inputs"), runs: [other, { ...paused, title: null }], workflowWaits: [{ id: "wait" }] });
+  expect(await listPendingInputs(sessionKey, signal)).toStrictEqual([
+    { id: "q", runId: "r", kind: "question", prompt: { question: "When?" }, actor: paused.actor, runStartedAt: since, expiresAt: until },
+    { id: "p", runId: "r2", kind: "approval", prompt: { tool: "read" }, runStartedAt: until, expiresAt: until },
+  ]);
+  expectSessionGet("inputs", signal);
+});
+
+it("keeps a session run's handoff receipt without adding absent limits or totals", async () => {
+  const handoff = { tool: "escalate", callId: "c", at: until };
+  const toolCalls = [{ id: "c", name: "escalate", ok: true }];
+  const completed = { ...paused, status: "completed", endedAt: until, inputs: [], toolCalls, handedOff: true, handoff, runLimits: undefined };
+  reply({ ...sessionMeta("runs"), runs: [completed] });
+  expect(await listSessionRuns(sessionKey)).toStrictEqual([{
+    ...mappedRun, status: "completed", endedAt: until, inputs: [], toolSteps: toolCalls, agent: binding.agent,
+    title: "Check", handedOff: true, handoff, usage: { ...mappedRun.usage, browserSteps: 2 },
+  }]);
+});
+
+it("answers on v2 with the paused actor verbatim, keeps only declines' messages and supports unload", async () => {
+  reply(v2Run);
+  expect(await answerInput(sessionKey, "q/a%", {
+    approved: true, answer: "Now", message: "omit", actor: paused.actor,
+  }, { keepalive: true })).toStrictEqual(mappedRun);
+  const posted = lastFallback("/inputs/q%2Fa%25");
+  expect(posted).toMatchObject({
+    method: "POST", credentials: "same-origin", keepalive: true,
+    headers: { "Content-Type": "application/json", "X-Agent-Runtime-Console": "1" },
+  });
+  expect(JSON.parse(String(posted.body))).toStrictEqual({ approved: true, answer: "Now", actor: paused.actor, wait: false });
+  reply({ ...v2Run, runLimits: null, totals: null });
+  expect(await answerInput(sessionKey, "q", { approved: false, message: "Later" })).toStrictEqual({
+    ...mappedRun, runLimits: null, totals: null,
+  });
+  const decline = lastFallback("/inputs/q");
+  expect(decline.keepalive).toBeFalsy();
+  expect(JSON.parse(String(decline.body))).toStrictEqual({ approved: false, message: "Later", wait: false });
+});
+
+it("starts an asynchronous run on v2 and cancels an encoded run with a bodyless POST", async () => {
+  reply({ ...v2Run, status: "queued", usage: { ...usage, vmMs: 0 } }, 202);
+  expect(await sendMessage(sessionKey, "Hi")).toStrictEqual({ ...mappedRun, status: "queued", usage: { ...usage, vmMs: 0 } });
+  const start = lastFallback("/runs");
+  expect(start).toMatchObject({
+    method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json", "X-Agent-Runtime-Console": "1" },
+  });
+  expect(JSON.parse(String(start.body))).toStrictEqual({ prompt: "Hi", wait: false });
+  const totals = {
+    inputTokens: 100, cachedInputTokens: 10, uncachedInputTokens: 90, cacheWriteTokens: 0, outputTokens: 15,
+    reasoningTokens: 0, modelTokensCostUsd: .05, vmUsd: 0, toolCostUsd: 0, costUsd: .0812, reconciles: true,
+  };
+  reply({
+    ...v2Run, status: "cancelled", usage: { ...v2Run.usage, browserCalls: 0 },
+    runLimits: { maxIdenticalToolCalls: 3 }, totals: { ...totals, agentTimeUsd: .0312 },
+  });
+  expect(await cancelRun(sessionKey, "r/1%")).toStrictEqual({
+    ...mappedRun, status: "cancelled", usage: { ...mappedRun.usage, browserSteps: 0 },
+    runLimits: { maxIdenticalToolSteps: 3 }, totals: { ...totals, activeTimeUsd: .0312 },
+  });
+  const cancel = lastFallback("/runs/r%2F1%25/cancel");
+  expect(cancel).toMatchObject({ method: "POST", credentials: "same-origin", body: undefined });
+  expect(cancel.headers).toStrictEqual({ "X-Agent-Runtime-Console": "1" });
+});
+
+const event = { seq: 12, runId: "r/a%", type: "input_required", createdAt: until, data: { text: "Hi!" } };
+const mappedEvent = { seq: 12, runId: event.runId, type: event.type, at: until, data: event.data };
+it("reads a single run's events as JSON", async () => {
+  const signal = new AbortController().signal;
+  reply({
+    ...sessionMeta("events", { after: "0", runId: event.runId }), events: [event], nextAfter: event.seq,
+  } satisfies Wire.SessionEvents & Wire.ReadMetadata);
+  expect(await listSessionEvents({ id: sessionKey, runId: event.runId }, signal)).toStrictEqual([mappedEvent]);
+  expectSessionGet("events", signal, { after: "0", runId: event.runId });
+});
+
+it.each(["509", null])("uses nextAfter to find a pause after 500 deltas with nextCursor %s", async nextCursor => {
+  const signal = new AbortController().signal;
+  const deltas = Array.from({ length: 500 }, (_, i) => ({ ...event, type: "text_delta", seq: 10 + i }));
+  reply({ ...sessionMeta("events", { after: "0", runId: event.runId }, nextCursor), events: deltas, nextAfter: 509 });
+  reply({ ...sessionMeta("events", { after: "509", runId: event.runId }), events: [{ ...event, seq: 510 }], nextAfter: 510 });
+  const events = await listSessionEvents({ id: sessionKey, runId: event.runId }, signal);
+  expectSessionGet("events", signal, { after: "509", runId: event.runId });
+  expect(events).toHaveLength(501);
+  expect(events.at(-1)).toEqual({ ...mappedEvent, seq: 510 });
+});
+
+it("follows on v2 from the latest cursor, skipping heartbeats and parsing split SSE frames", async () => {
+  const signal = new AbortController().signal;
+  const onEvent = vi.fn();
+  reply({ nextAfter: 11, events: [] });
+  const bytes = new TextEncoder().encode(
+    ': connected\r\n\r\ndata: invalid\n\nid: 12\r\nevent: input_required\r\ndata: ' +
+    JSON.stringify(event).replace(',"data"', ',\r\ndata: "data"') + '\r\n\r\n: heartbeat\n\n' +
+    'data: ' + JSON.stringify({ ...event, seq: 13, runId: null, data: { text: "😊" } }) + '\n\n',
+  );
+  fetcher.mockResolvedValueOnce(new Response(new ReadableStream({
+    start(controller) {
+      for (const byte of bytes) controller.enqueue(Uint8Array.of(byte));
+      controller.close();
+    },
+  })));
+  await followSession(sessionKey, onEvent, signal);
+  expect(fetcher.mock.calls[0]).toEqual([
+    fallbackPath + "/events?after=latest", expect.objectContaining({ method: "GET", signal, credentials: "same-origin" }),
+  ]);
+  expect(lastFallback("/events?after=11&follow=1")).toMatchObject({
+    method: "GET", signal, headers: { Accept: "text/event-stream" }, credentials: "same-origin",
+  });
+  expect(onEvent.mock.calls).toStrictEqual([[mappedEvent], [{ ...mappedEvent, seq: 13, runId: null, data: { text: "😊" } }]]);
+});
+
+it("rejects stream HTTP errors and cancels an open reader on abort", async () => {
+  const controller = new AbortController();
+  reply({ nextAfter: 0, events: [] });
+  reply({ error: { code: "denied", message: "Denied" } }, 403);
+  await expect(followSession(sessionKey, vi.fn(), controller.signal)).rejects.toMatchObject({ status: 403, code: "denied" });
+  const cancel = vi.fn();
+  reply({ nextAfter: 0, events: [] });
+  fetcher.mockResolvedValueOnce(new Response(new ReadableStream({
+    start(stream) { stream.enqueue(new TextEncoder().encode("data: " + JSON.stringify(event) + "\n\n")); }, cancel,
+  })));
+  await followSession(sessionKey, () => controller.abort(), controller.signal);
+  expect(cancel).toHaveBeenCalledOnce();
+});
+
+it("maps schedules, preserving nullable timing and missing time zones", async () => {
+  const signal = new AbortController().signal;
+  const base = { prompt: "Check", nextDueAt: until, enabled: true };
+  reply({ ...sessionMeta("schedules"), schedules: [
+    { ...base, id: "a", cronExpr: "0 1 * * *", intervalSeconds: null, timeZone: "America/Chicago" },
+    { ...base, id: "b", cronExpr: null, intervalSeconds: 60, workflow: {} },
+  ] } satisfies Wire.Schedules & Wire.ReadMetadata);
+  expect(await listSessionSchedules(sessionKey, signal)).toStrictEqual([
+    { ...base, id: "a", cron: "0 1 * * *", intervalSeconds: null, timeZone: "America/Chicago" },
+    { ...base, id: "b", cron: null, intervalSeconds: 60 },
+  ]);
+  expectSessionGet("schedules", signal);
+});

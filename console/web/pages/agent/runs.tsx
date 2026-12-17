@@ -29,7 +29,7 @@ type RunList = { cursor: number; activeRunId: string | null; runs: RunRecord[] }
  * Every recent run of one agent, newest first: what it was asked, what it answered, whether it failed and why, and
  * what it cost. A row opens the run in a sheet; the URL keeps `?run=` so a run can be shared.
  */
-export function AgentRuns({ agent }: { agent: AgentDetail }) {
+export function AgentRuns({ agent, onOpenRun }: { agent: AgentDetail; onOpenRun?: (id: string) => void }) {
   const base = `/v2/agents/${encodeURIComponent(agent.id)}`;
   const running = agent.status === "running";
   const list = useApi<RunList>(`${base}/runs`, running ? 5_000 : 30_000);
@@ -51,7 +51,7 @@ export function AgentRuns({ agent }: { agent: AgentDetail }) {
     if (newest) void reloadHistory();
   }, [newest, reloadHistory]);
 
-  const open = (runId?: string) => navigate(runId ? runPath(agent.id, runId) : `agents/${agent.id}/runs`, { replace: true });
+  const open = onOpenRun ?? ((runId: string) => navigate(runPath(agent.id, runId), { replace: true }));
 
   if (list.error && !list.data) return <ErrorAlert error={list.error} />;
   if (!list.data) return <RunsSkeleton />;
@@ -106,16 +106,18 @@ export function AgentRuns({ agent }: { agent: AgentDetail }) {
           </TableFrame>
         </>
       )}
-      <RunSheet
-        key={openId}
-        search={search}
-        historyReady={!!history.data || !!history.error}
-        agent={agent}
-        runId={openId}
-        listed={runs.find(run => run.id === openId)}
-        transcript={openId ? transcripts.get(openId) : undefined}
-        onClose={() => open()}
-      />
+      {!onOpenRun && (
+        <RunSheet
+          key={openId}
+          search={search}
+          historyReady={!!history.data || !!history.error}
+          agent={agent}
+          runId={openId}
+          listed={runs.find(run => run.id === openId)}
+          transcript={openId ? transcripts.get(openId) : undefined}
+          onClose={() => navigate(`agents/${agent.id}/runs`, { replace: true })}
+        />
+      )}
     </>
   );
 }

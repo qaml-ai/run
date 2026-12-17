@@ -28,3 +28,7 @@ export function withQuery(path: string, fields: Record<string, string | number |
 export const experimentResults = (id: string) => detail(API.experiments, id) + "/results";
 export const agentRun = (id: string, run: string) => detail(detail(API.agents, id) + "/runs", run);
 export const agentHistory = (id: string) => detail(API.agents, id) + "/history";
+
+export const agentPath = (id: string, resource: "runs" | "inputs" | "events" | "schedules") =>
+  detail(API.agents, id) + "/" + resource;
+export const cancelPath = (id: string, runId: string) => agentRun(id, runId) + "/cancel";
