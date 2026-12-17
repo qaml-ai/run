@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { Fragment, useEffect, useState, type ReactNode } from "react";
 import { AlertTriangle, Check, ChevronRight, Loader2 } from "lucide-react";
 import {
   AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader,
@@ -126,6 +126,7 @@ export function DefaultModelSection({ onAddKey, onSaved }: {
           <InfoTip label="About the account default" docs="models-and-keys">
             <p>API runs that don't name a model use it too. Decisions keep their own model.</p>
             <p>A change applies from each {preview ? "session's" : "agent's"} next run. A run under way keeps its model.</p>
+            {preview && <p>A session made from an agent is set to that agent's model, so it doesn't follow the default.</p>}
           </InfoTip>
         </span>
       }
@@ -202,7 +203,9 @@ export function DefaultModelSection({ onAddKey, onSaved }: {
                 </div>
                 {switchable > 0 && (
                   <Button variant="outline" size="sm" className="shrink-0" onClick={() => { setResult(undefined); setConfirming(true); }}>
-                    {switchable === 1 && counts.ownModel === 1 ? "Switch it to the default" : `Switch ${formatCount(switchable)} to the default`}
+                    {switchable === 1 && counts.ownModel === 1
+                      ? "Switch it to the default"
+                      : preview ? `Switch ${formatCount(switchable)} ${switchable === 1 ? "session" : "sessions"} to the default` : `Switch ${formatCount(switchable)} to the default`}
                   </Button>
                 )}
               </div>
@@ -373,6 +376,45 @@ function SwitchResultBlock({ result, target }: { result: SwitchResult; target: s
   );
 }
 
+/** Which sessions change model, and which only start following the default. */
+function SwitchDetails({ sessions, target }: { sessions: AgentSummary[]; target: string }) {
+  const counts = new Map<string, number>();
+  for (const session of sessions) {
+    const model = session.model.trim();
+    counts.set(model, (counts.get(model) ?? 0) + 1);
+  }
+  const same = counts.get(target) ?? 0;
+  counts.delete(target);
+  const moving = [...counts].sort(([a, left], [b, right]) => right - left || a.localeCompare(b));
+  const one = sessions.length === 1;
+  const id = (model: string) => <span className="text-foreground"><Id>{model}</Id></span>;
+
+  return (
+    <p>
+      {!moving.length ? (
+        one ? <>It already uses {id(target)}; from now on it also follows the default.</>
+          : <>They already use {id(target)}; from now on they also follow the default.</>
+      ) : one ? (
+        <>It moves to a different model, from {id(moving[0][0])}.</>
+      ) : (
+        <>
+          {formatCount(sessions.length - same)} move to a different model:{" "}
+          {moving.map(([model, count], index) => (
+            <Fragment key={model}>
+              {index > 0 && (index === moving.length - 1 ? " and " : ", ")}
+              {count} from {id(model)}
+            </Fragment>
+          ))}.
+          {same > 0 && <> The other {same} already {same === 1 ? "uses" : "use"} {id(target)}.</>}
+        </>
+      )}
+      {sessions.some(session => session.definition != null) && (one
+        ? " Its agent keeps its model, so new sessions still start on it."
+        : " Their agents keep their models, so new sessions still start on those.")}
+    </p>
+  );
+}
+
 /**
  * Confirm, then switch every agent with a model of its own (outside a model key set) to `camelrun/default`, a few at a
  * time. It first walks every agent, a page at a time: the count on the page is the server's, and the switch reaches all
@@ -435,18 +477,24 @@ function SwitchDialog({ expected, target, onClose, onDone }: {
     onDone(out);
   }
 
+  const body = (
+    <>
+      {one ? "From its next run it uses " : "From their next run they use "}
+      <span className="text-foreground"><Id>{target}</Id></span>
+      {one ? ", and follows the default when you change it. " : ", and follow the default when you change it. "}
+      {preview
+        ? `The model ${one ? "it" : "each"} was set to is replaced, even one that came from its agent.`
+        : one ? "Its own model choice is replaced." : "Their own model choices are replaced."}
+    </>
+  );
   return (
     <AlertDialog open onOpenChange={open => { if (!open && !running) onClose(); }}>
       <AlertDialogContent>
         <AlertDialogHeader className="place-items-start text-left">
           <AlertDialogTitle>{one ? `Switch ${pinned[0].key} to the account default?` : `Switch ${formatCount(n)} ${plural} to the account default?`}</AlertDialogTitle>
-          <AlertDialogDescription>
-            {one ? "From its next run it uses " : "From their next run they use "}
-            <span className="text-foreground"><Id>{target}</Id></span>
-            {one ? ", and follows the default when you change it. " : ", and follow the default when you change it. "}
-            {preview
-              ? `The model ${one ? "it" : "each"} was set to is replaced, even one that came from its agent.`
-              : one ? "Its own model choice is replaced." : "Their own model choices are replaced."}
+          <AlertDialogDescription render={preview ? <div className="grid gap-2" /> : undefined}>
+            {preview ? <p>{body}</p> : body}
+            {preview && list && n > 0 && <SwitchDetails sessions={pinned} target={target} />}
           </AlertDialogDescription>
         </AlertDialogHeader>
         {loadError ? (
