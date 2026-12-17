@@ -1,0 +1,404 @@
+import { HEAD_LIMIT, useAgentIndex, type AgentIndexState } from "../../agent-index";
+import { api as fetchApi, ApiError, type RunLimitsConfig } from "../../api";
+import type { ConsoleApi } from "../adapter";
+import type {
+  Admission, AdmissionEvent, AdmissionKind, AdmissionQuery, AdmissionSummary, AdmissionSummaryQuery,
+  Agent, Bounds, Coverage, CustomerEvent, Events, EventsQuery, Experiment, ExperimentDetail, ExperimentResults,
+  Goal, GoalsQuery, Issue, Issues, IssuesQuery, Limits, Me, People, PeopleQuery, Person, PersonDetail, Poll,
+  Run, RunFilters, RunGroup, Runs, RunsQuery, RunsSummary, Session, SessionDetail, SessionQuery, SessionRun,
+  Sessions, SqlResult, SqlTable, Step, Steps, StepsQuery, SummaryEntry, SummaryQuery,
+} from "../types";
+import { API, detail, experimentResults, withQuery } from "./paths";
+import type * as Wire from "./wire";
+
+async function request<T>(path: string, signal?: AbortSignal, body?: unknown) {
+  try {
+    return await fetchApi<T>(path, { signal, body });
+  } catch (error) {
+    if (error instanceof ApiError || signal?.aborted) throw error;
+    throw new ApiError(0, String(error));
+  }
+}
+
+// SQLite indexes use <= until. Analytics SQL and issues already use < until.
+const inclusive = ({ since, until }: Bounds) => ({ since, until: until - 1 });
+
+function tableName(table: Wire.SqlTable): SqlTable {
+  return table === "calls" ? "steps" : table;
+}
+
+function mapCoverage({ pipelineConfigured, unavailableTables, ...coverage }: Wire.Coverage): Coverage {
+  return {
+    ...coverage,
+    pipelineConfigured: pipelineConfigured && {
+      runs: pipelineConfigured.runs, steps: pipelineConfigured.calls, errors: pipelineConfigured.errors,
+    },
+    ...(unavailableTables && { unavailableTables: unavailableTables.map(row => ({ ...row, table: tableName(row.table) })) }),
+  };
+}
+
+const runGroups: Record<RunGroup, Wire.Group> = {
+  session: "agent", personId: "userId", model: "model", configHash: "configHash", errorCode: "errorCode", day: "day", actor: "actor",
+};
+function runFilters(q: RunFilters): Wire.RunQuery {
+  return {
+    ...inclusive(q), agent: q.session, definitionSlug: q.agent, userId: q.personId, actor: q.actor,
+    status: Array.isArray(q.status) ? q.status.join(",") : q.status, limit: q.limit, tool: q.tool,
+    goal: q.goal, goalHit: q.goalHit, model: q.model, configHash: q.configHash, errorCode: q.errorCode,
+    errorLayer: q.errorLayer, errorCategory: q.errorCategory, userFirstSeenSince: q.personFirstSeenSince,
+    userFirstSeenUntil: q.personFirstSeenUntil === undefined ? undefined : q.personFirstSeenUntil - 1,
+  };
+}
+
+function runScope<T extends number | null>({ filters, ...scope }: Wire.RunScope<T>) {
+  const { agent, definitionSlug, userId, userFirstSeenSince, userFirstSeenUntil, ...rest } = filters;
+  return {
+    ...scope,
+    filters: {
+      ...rest,
+      ...(agent !== undefined && { session: agent }),
+      ...(definitionSlug !== undefined && { agent: definitionSlug }),
+      ...(userId !== undefined && { personId: userId }),
+      ...(userFirstSeenSince !== undefined && { personFirstSeenSince: userFirstSeenSince }),
+      ...(userFirstSeenUntil !== undefined && { personFirstSeenUntil: userFirstSeenUntil + 1 }),
+    },
+  };
+}
+
+async function listRuns(query: RunsQuery, signal?: AbortSignal): Promise<Runs> {
+  const params: Wire.ListRunsQuery = { ...runFilters(query), cursor: query.cursor };
+  const path = withQuery(API.runs, params);
+  const { runs, scope, coverage, ...page } = await request<Wire.Runs>(path, signal);
+  return {
+    ...page, scope: runScope(scope), coverage: coverage && mapCoverage(coverage),
+    runs: runs.map((r): Run => ({
+      id: r.runId, sessionId: r.agentId, sessionKey: r.agentKey, sessionDeleted: r.agentDeleted,
+      agent: r.definitionSlug, personId: r.userId, actor: r.actor, goals: r.goals, status: r.status,
+      startedAt: r.startedAt, endedAt: r.endedAt, durationMs: r.durationMs, model: r.model,
+      configHash: r.configHash, billingMode: r.billingMode, errorCode: r.errorCode, providerError: r.providerError,
+      error: r.error, failedTools: r.failedTools, vmMs: r.vmMs, activeMs: r.agentMs, firstTokenMs: r.firstTokenMs,
+      firstToolMs: r.firstToolMs, toolStepCount: r.toolCallCount, toolErrorCount: r.toolErrorCount,
+      filesChangedCount: r.filesChangedCount, consoleUrl: r.consoleUrl, experimentId: r.experimentId,
+      experimentArm: r.experimentArm, costUsd: r.costUsd, inputTokens: r.inputTokens, outputTokens: r.outputTokens,
+      cacheReadTokens: r.cacheReadTokens, cacheWriteTokens: r.cacheWriteTokens,
+    })),
+  };
+}
+
+function entry({ agentKey, agentDeleted, distinctUsers, conversion, toolCalls, ...row }: Wire.Entry): SummaryEntry {
+  const base = { ...row, toolSteps: toolCalls, sessionKey: agentKey, sessionDeleted: agentDeleted, distinctPeople: distinctUsers };
+  if (!conversion) return base;
+  const { eligibleUsers, convertedUsers, userConversionRate, ...rates } = conversion;
+  return { ...base, conversion: {
+    ...rates, eligiblePeople: eligibleUsers, convertedPeople: convertedUsers, personConversionRate: userConversionRate,
+  } };
+}
+
+async function summarizeRuns(query: SummaryQuery, signal?: AbortSignal): Promise<RunsSummary> {
+  const params: Wire.SummaryQuery = { ...runFilters(query), groupBy: runGroups[query.groupBy] };
+  const path = withQuery(API.runsSummary, params);
+  const { scope, groups: rows, counts, totals, coverage, ...summary } = await request<Wire.Summary>(path, signal);
+  const { distinctUsers, ...rest } = counts;
+  return {
+    ...summary, coverage: coverage && mapCoverage(coverage),
+    groupBy: query.groupBy, scope: { ...runScope(scope), groupBy: query.groupBy },
+    counts: { ...rest, distinctPeople: distinctUsers },
+    window: { since: summary.window.since, until: summary.window.until + 1 },
+    scannedWindow: { since: summary.scannedWindow.since, until: summary.scannedWindow.until + 1 },
+    totals: entry(totals), groups: rows.map(entry),
+  };
+}
+
+async function listIssues(q: IssuesQuery, signal?: AbortSignal): Promise<Issues> {
+  const params: Wire.IssuesQuery = {
+    since: q.since, until: q.until, layer: q.layer, category: q.category, tool: q.tool, model: q.model,
+    agentId: q.session, actor: q.actor, userId: q.personId, limit: q.limit, offset: q.offset,
+    recovered: typeof q.recovered === "boolean" ? (q.recovered ? "true" : "false") : q.recovered,
+  };
+  const { scope, issues, coverage, ...page } = await request<Wire.Issues>(withQuery(API.issues, params), signal);
+  const { agentId, userId, recovered, ...filters } = scope.filters;
+  return {
+    ...page, coverage: mapCoverage(coverage),
+    scope: {
+      ...scope, groupBy: ["key", "layer", "category", "tool"],
+      filters: {
+        ...filters,
+        ...(agentId !== undefined && { session: agentId }),
+        ...(userId !== undefined && { personId: userId }),
+        ...(recovered !== undefined && { recovered: recovered === "all" ? "all" : recovered === "true" }),
+      },
+    },
+    issues: issues.map(({ issueKey, affectedUsers, exampleRuns, ...row }): Issue => ({
+      ...row, key: issueKey, affectedPeople: affectedUsers,
+      exampleRuns: exampleRuns.map(({ agentId, callId, ...example }) => ({ ...example, sessionId: agentId, stepId: callId })),
+    })),
+  };
+}
+
+function isAnalyticsUnavailable(error: unknown) {
+  return error instanceof ApiError && error.status === 503 && error.code === "analytics_backend_unavailable";
+}
+
+async function sql<Row>(query: string, limit: number, signal?: AbortSignal): Promise<SqlResult<Row>> {
+  const body: Wire.SqlQuery = { sql: query, limit };
+  const { scope, coverage, ...page } = await request<Wire.Sql<Row>>(API.sql, signal, body);
+  return { ...page, scope: { ...scope, tables: scope.tables.map(tableName) }, coverage: mapCoverage(coverage) };
+}
+
+// The SQL guard accepts single-quoted strings with doubled quotes. Keep identifiers static.
+const literal = (value: string) => "'" + value.replaceAll("'", "''") + "'";
+const timeFilter = ({ since, until }: Bounds) =>
+  `ts >= '${new Date(since).toISOString()}' AND ts < '${new Date(until).toISOString()}'`;
+
+// Keep the step column labels in sync with the row keys, even for an empty result.
+const stepNames: Record<string, keyof Step> = {
+  call_id: "id", parent_call_id: "parentId", agent_id: "sessionId", definition_slug: "agent",
+  user_id: "personId", call_kind: "kind",
+};
+const stepColumn = (name: string) => stepNames[name] ?? name.replace(/_([a-z])/g, (_, c) => c.toUpperCase());
+
+async function listSteps(query: StepsQuery, signal?: AbortSignal): Promise<Steps> {
+  const statement = `SELECT * FROM calls WHERE ${timeFilter(query)} AND run_id = ${literal(query.runId)} ORDER BY started_at, call_id`;
+  const { rows, columns, scope: { sql: _, ...scope }, ...page } = await sql<Wire.CallRow>(statement, query.limit, signal);
+  const steps = rows.map((r): Step => ({
+    schemaVersion: r.schema_version, recordId: r.record_id, ts: r.ts, tenantId: r.tenant_id, consoleUrl: r.consoleUrl,
+    id: r.call_id, parentId: r.parent_call_id, retryOf: r.retry_of, attempt: r.attempt, runId: r.run_id, sessionId: r.agent_id,
+    agent: r.definition_slug, actor: r.actor, personId: r.user_id, configHash: r.config_hash, kind: r.call_kind,
+    provider: r.provider, model: r.model, toolName: r.tool_name, startedAt: r.started_at, endedAt: r.ended_at,
+    durationMs: r.duration_ms, ok: r.ok, errorLayer: r.error_layer, errorCategory: r.error_category,
+    errorRetryable: r.error_retryable, errorRawCode: r.error_raw_code, errorSummary: r.error_summary, stopReason: r.stop_reason,
+    costUsd: r.cost_usd, costEstimateUsd: r.cost_estimate_usd, costStatus: r.cost_status, billingMode: r.billing_mode,
+    inputTokens: r.input_tokens, outputTokens: r.output_tokens, cacheReadTokens: r.cache_read_tokens, cacheWriteTokens: r.cache_write_tokens,
+  }));
+  return { ...page, steps, scope: { ...scope, query }, columns: columns.map(c => ({ ...c, name: stepColumn(c.name) })) };
+}
+
+const wireKind = (kind: AdmissionKind) => kind === "session_busy" ? "agent_busy" : kind;
+const admissionKind = (kind: Wire.AdmissionKind) => kind === "agent_busy" ? "session_busy" : kind;
+
+function admissionFilters(q: AdmissionQuery): Wire.AdmissionQuery {
+  return {
+    ...inclusive(q), agent: q.session, actor: q.actor, limit: q.limit,
+    origin: q.origin === "session" ? "agent" : q.origin,
+    kind: Array.isArray(q.kind) ? q.kind.map(wireKind).join(",") : q.kind && wireKind(q.kind),
+  };
+}
+
+function admissionScope({ filters: { agent, kind, origin, ...filters }, ...scope }: Wire.AdmissionScope): Admission["scope"] {
+  return {
+    ...scope, filters: {
+      ...filters, session: agent, kind: kind?.map(admissionKind), origin: origin === "agent" ? "session" : origin,
+    },
+  };
+}
+
+async function listAdmissionEvents(q: AdmissionQuery, signal?: AbortSignal): Promise<Admission> {
+  const params: Wire.AdmissionListQuery = { ...admissionFilters(q), cursor: q.cursor, errorCode: q.errorCode };
+  const path = withQuery(API.admission, params);
+  const { scope, events, ...page } = await request<Wire.Admission>(path, signal);
+  return {
+    ...page, scope: admissionScope(scope),
+    events: events.map(({ agentId, userId, entryKind, ...row }): AdmissionEvent => ({
+      ...row, kind: admissionKind(row.kind), origin: row.origin === "agent" ? "session" : row.origin,
+      sessionId: agentId, personId: userId, entryKind: entryKind === "agent" ? "session" : entryKind,
+    })),
+  };
+}
+
+async function summarizeAdmission(q: AdmissionSummaryQuery, signal?: AbortSignal): Promise<AdmissionSummary> {
+  const groupBy = q.groupBy === "session" ? "agent" : q.groupBy;
+  const params: Wire.AdmissionSummaryQuery = { ...admissionFilters(q), groupBy };
+  const { scope, window, ...summary } = await request<Wire.AdmissionSummary>(withQuery(API.admissionSummary, params), signal);
+  return {
+    ...summary, groupBy: q.groupBy, scope: { ...admissionScope(scope), groupBy: q.groupBy },
+    groups: summary.groups.map(row => q.groupBy === "kind" && row.key === "agent_busy" ? { ...row, key: "session_busy" } : row),
+    window: { since: window.since, until: window.until + 1 },
+  };
+}
+
+async function listPeople(q: PeopleQuery, signal?: AbortSignal): Promise<People> {
+  const { since, until } = inclusive(q);
+  const query: Wire.UsersQuery = {
+    ...(q.seen === "first" ? { firstSeenSince: since, firstSeenUntil: until } : { lastSeenSince: since, lastSeenUntil: until }),
+    goal: q.goal, goalHit: q.goalHit, cursor: q.cursor, limit: q.limit,
+  };
+  const { users, scope, ...page } = await request<Wire.Users>(withQuery(API.users, query), signal);
+  const { firstSeenUntil, lastSeenUntil, ...filters } = scope.filters;
+  return {
+    ...page,
+    scope: {
+      ...scope, filters: {
+        ...filters,
+        ...(firstSeenUntil !== undefined && { firstSeenUntil: firstSeenUntil + 1 }),
+        ...(lastSeenUntil !== undefined && { lastSeenUntil: lastSeenUntil + 1 }),
+      },
+    },
+    people: users.map(({ userId, ...row }): Person => ({ ...row, id: userId })),
+  };
+}
+
+async function getPerson(id: string, signal?: AbortSignal): Promise<PersonDetail> {
+  const { userId, ...row } = await request<Wire.UserDetail>(detail(API.users, id), signal);
+  return { ...row, id: userId };
+}
+
+const goal = ({ agent, matcher, ...row }: Wire.GoalRow): Goal => ({
+  ...row, session: agent, matcher: matcher.kind === "tool_call" ? { ...matcher, kind: "tool_step" } : matcher,
+});
+
+async function listGoals({ session, enabled }: GoalsQuery = {}, signal?: AbortSignal) {
+  const query: Wire.GoalsQuery = { agent: session, enabled };
+  const { goals } = await request<Wire.Goals>(withQuery(API.goals, query), signal);
+  return goals.map(goal);
+}
+
+async function getGoal(slug: string, signal?: AbortSignal) {
+  return goal(await request<Wire.GoalRow>(detail(API.goals, slug), signal));
+}
+
+async function listEvents(q: EventsQuery, signal?: AbortSignal): Promise<Events> {
+  const query: Wire.EventsQuery = {
+    ...inclusive(q), name: q.name, actor: q.actor, agent: q.session, userId: q.personId, runId: q.runId, cursor: q.cursor, limit: q.limit,
+  };
+  const { scope, events, ...page } = await request<Wire.Events>(withQuery(API.events, query), signal);
+  const { agent, userId, ...filters } = scope.filters;
+  return {
+    ...page,
+    scope: {
+      ...scope, filters: {
+        ...filters,
+        ...(agent !== undefined && { session: agent }),
+        ...(userId !== undefined && { personId: userId }),
+      },
+    },
+    events: events.map(({ agent, userId, ...row }): CustomerEvent => ({ ...row, session: agent, personId: userId })),
+  };
+}
+
+function mapWebTools({ search, ...tools }: Wire.WebTools) {
+  if (!search) return tools;
+  const { userLocation, ...rules } = search;
+  return { ...tools, search: { ...rules, location: userLocation } };
+}
+
+function runLimits({ maxIdenticalToolCalls, ...limits }: RunLimitsConfig) {
+  return { ...limits, maxIdenticalToolSteps: maxIdenticalToolCalls };
+}
+
+const mapRoster = ({ definitions, inline }: Wire.Roster) => ({ agents: definitions, inline });
+
+function mapAgent({ config, ...row }: Wire.Definition): Agent {
+  const { definition, delegateRoster, workflowRoster, runLimits: limits, webTools, ...settings } = config;
+  return {
+    ...row,
+    config: {
+      ...settings,
+      ...(webTools !== undefined && { webTools: webTools && mapWebTools(webTools) }),
+      ...(limits !== undefined && { runLimits: limits && runLimits(limits) }),
+      ...(definition !== undefined && { agent: definition }),
+      ...(delegateRoster !== undefined && { delegateRoster: delegateRoster && mapRoster(delegateRoster) }),
+      ...(workflowRoster !== undefined && { workflowRoster: workflowRoster && mapRoster(workflowRoster) }),
+    },
+  };
+}
+
+async function listAgents(_query?: undefined, signal?: AbortSignal): Promise<Agent[]> {
+  const { definitions } = await request<Wire.Definitions>(API.definitions, signal);
+  return definitions.map(mapAgent);
+}
+
+async function getAgent(slug: string, signal?: AbortSignal): Promise<Agent> {
+  return mapAgent(await request<Wire.Definition>(detail(API.definitions, slug), signal));
+}
+
+type SessionList = Pick<AgentIndexState, "counts" | "failures24h" | "total"> & {
+  agents: NonNullable<AgentIndexState["agents"]>; nextCursor?: string;
+};
+function sessions({ agents, counts, failures24h, total, nextCursor }: SessionList, complete: boolean): Sessions {
+  return {
+    sessions: agents.map((row): Session => ({
+      id: row.id, key: row.key, agent: row.definition, model: row.model, effectiveModel: row.effectiveModel,
+      keyScope: row.keyScope, repoId: row.repoId, branch: row.branch, createdAt: row.createdAt, updatedAt: row.updatedAt,
+      isRunning: row.running, waitingForAnswer: row.needsInput, lastRun: row.latestRun, failedRuns24h: row.failedRuns24h,
+    })),
+    total: total ?? counts?.total ?? (complete ? agents.length : undefined), nextCursor, complete,
+    counts: counts && { total: counts.total, waitingForAnswer: counts.needsInput, lastRunFailed: counts.latestFailed },
+    failures24h: failures24h && { runs: failures24h.runs, sessions: failures24h.agents },
+  };
+}
+
+async function listSessions(query: SessionQuery = {}, signal?: AbortSignal) {
+  const { agent: definitionId, prefix, order = "recent", limit = HEAD_LIMIT, cursor } = query;
+  const params: Wire.AgentQuery = { limit, order, prefix, definitionId, cursor };
+  const page = await request<Wire.AgentPage>(withQuery(API.agents, params), signal);
+  return sessions(page, !page.nextCursor && !cursor);
+}
+
+function useSessionIndex(options: Poll & { enabled: boolean }) {
+  const index = useAgentIndex(options);
+  const data = index.agents && sessions({ ...index, agents: index.agents }, index.complete);
+  return { data, loading: !data && !index.error, error: index.error, reload: index.reload };
+}
+
+function responseTotals({ agentTimeUsd, ...totals }: NonNullable<Wire.RunRecord["totals"]>) {
+  return { ...totals, activeTimeUsd: agentTimeUsd };
+}
+
+function sessionRun(record: Wire.RunRecord): SessionRun {
+  const { agentId, runLimits: limits, inputs, toolCalls, usage, totals, ...run } = record;
+  const { agentMs, browserCalls, ...metrics } = usage;
+  return {
+    ...run, sessionId: agentId, runLimits: limits && runLimits(limits),
+    inputs: inputs.map(({ toolCallId, ...input }) => ({ ...input, stepId: toolCallId })),
+    toolSteps: toolCalls, usage: { ...metrics, activeMs: agentMs, browserSteps: browserCalls },
+    totals: totals && responseTotals(totals),
+  };
+}
+
+async function getSession(id: string, signal?: AbortSignal): Promise<SessionDetail> {
+  const view = await request<Wire.AgentView>(detail(API.agents, id), signal);
+  const { definition, delegateRoster, runLimits: limits, webTools, lastRun, ...row } = view;
+  return {
+    ...row, agent: definition ?? null, delegateRoster: delegateRoster && mapRoster(delegateRoster),
+    webTools: webTools && mapWebTools(webTools), runLimits: limits && runLimits(limits),
+    lastRun: lastRun ? sessionRun(lastRun) : null,
+  };
+}
+
+async function listExperiments(_query?: undefined, signal?: AbortSignal): Promise<Experiment[]> {
+  const { experiments } = await request<Wire.Experiments>(API.experiments, signal);
+  return experiments.map(({ agentId, agentKey, ...row }) => ({ ...row, sessionId: agentId, sessionKey: agentKey }));
+}
+
+async function getExperiment(id: string, signal?: AbortSignal): Promise<ExperimentDetail> {
+  const { agentId, agentKey, ...row } = await request<Wire.Experiment>(detail(API.experiments, id), signal);
+  return { ...row, sessionId: agentId, sessionKey: agentKey };
+}
+
+async function getExperimentResults(id: string, signal?: AbortSignal): Promise<ExperimentResults> {
+  return request<Wire.ExperimentResults>(experimentResults(id), signal);
+}
+
+async function getMe(_query?: undefined, signal?: AbortSignal): Promise<Me> {
+  const { busyAgents, ...row } = await request<Wire.Me>(API.me, signal);
+  return { ...row, busySessions: busyAgents };
+}
+
+async function getLimits(_query?: undefined, signal?: AbortSignal): Promise<Limits> {
+  const params: Wire.BillingQuery = { detail: false };
+  const [{ busySessions }, billing] = await Promise.all([
+    getMe(undefined, signal),
+    request<Wire.Billing>(withQuery(API.billing, params), signal),
+  ]);
+  const { tier, rateLimitRpm, busyAgents } = billing;
+  // Billing represents an unlimited account as null. Me reports its raw numeric setting.
+  const { active: busy, queued, limit } = busySessions;
+  return { tier, rateLimitRpm, concurrentSessions: { busy, queued, limit: busyAgents.limit === null ? null : limit } };
+}
+
+export const v2Api: ConsoleApi = {
+  listRuns, summarizeRuns, listIssues, sql, literal, timeFilter, listSteps, isAnalyticsUnavailable,
+  listAdmissionEvents, summarizeAdmission,
+  listPeople, getPerson, listGoals, getGoal, listEvents, listAgents, getAgent, listSessions, getSession, useSessionIndex,
+  listExperiments, getExperiment, getExperimentResults, getMe, getLimits,
+};

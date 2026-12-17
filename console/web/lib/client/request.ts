@@ -1,24 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api, ApiError, pollWhileVisible } from "../api";
+import { ApiError, pollWhileVisible } from "../api";
 import { waitingForUpdate } from "../updating";
-import type { Bounds, Poll } from "./types";
+import { api } from "./api";
+import type { Poll } from "./types";
 
 export { ApiError };
-export function isAnalyticsUnavailable(error: unknown) {
-  return error instanceof ApiError && error.status === 503 && error.code === "analytics_backend_unavailable";
-}
-
-export async function request<T>(path: string, signal?: AbortSignal, body?: unknown) {
-  try {
-    return await api<T>(path, { signal, body });
-  } catch (error) {
-    if (error instanceof ApiError || signal?.aborted) throw error;
-    throw new ApiError(0, String(error));
-  }
-}
-
-// SQLite indexes use <= until. Analytics SQL and issues already use < until.
-export const inclusive = ({ since, until }: Bounds) => ({ since, until: until - 1 });
+export const { isAnalyticsUnavailable } = api;
 
 type Result<T> = { data?: T; error?: ApiError; loading: boolean };
 type Read<Q, T> = (query: Q, signal?: AbortSignal) => Promise<T>;
