@@ -33,7 +33,7 @@ export interface WorkspaceAccess {
   memoryDir?: boolean;
   /**
    * @deprecated Root-in-userns ("root users") is always on for Cloudflare sandboxes: commands run as root of the VM's
-   * own user namespace, with uids and gids 0-65535 (`useradd`, `su`, `chown` to any of them, services that drop
+   * own user namespace, with uids and gids 0-4294867294 (`useradd`, `su`, `chown` to any of them, services that drop
    * privileges), in a root filesystem of their own whose changes outside `/workspace` last as long as the VM. Accepted
    * in the API schema for compatibility and ignored on Cloudflare backends (still refused with `501
    * workspace_root_users_unsupported` if explicitly set on a non-Cloudflare backend).

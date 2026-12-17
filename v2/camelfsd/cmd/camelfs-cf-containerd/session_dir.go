@@ -104,6 +104,6 @@ type mountedAccess struct {
 	SessionLink bool `json:"sessionLink,omitempty"`
 	// MemoryDir: /mnt/memory links to the workspace's mnt/memory (memory_dir.go). Echoed only when the link was made.
 	MemoryDir bool `json:"memoryDir,omitempty"`
-	// RootUsers: commands run as root of a user namespace with uids 0-65535 (rootns.go).
+	// RootUsers: commands run as root of a user namespace with uids 0-4294867294 (rootns.go).
 	RootUsers bool `json:"rootUsers,omitempty"`
 }
