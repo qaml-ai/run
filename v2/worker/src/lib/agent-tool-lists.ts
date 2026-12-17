@@ -10,6 +10,15 @@ export function assertToolLists(input: ToolLists): void {
       throw new ApiError(400, "invalid_request", `\`${field}\` must be an array`);
     }
   }
+  for (const tool of input.tools ?? []) {
+    const summary = tool?.approvalSummary;
+    if (summary === undefined) continue;
+    if (typeof summary !== "string" || summary.trim().length > 500) {
+      throw new ApiError(400, "invalid_request", "approvalSummary must be a string of at most 500 characters");
+    }
+    if (summary.trim()) tool.approvalSummary = summary.trim();
+    else delete tool.approvalSummary;
+  }
   for (const server of input.mcpServers ?? []) {
     const headers = server?.headers;
     if (headers != null && (typeof headers !== "object" || Array.isArray(headers) || Object.values(headers).some(v => typeof v !== "string"))) {

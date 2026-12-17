@@ -15,6 +15,7 @@ const descriptions: Partial<Record<V3Operation, string>> = {
   delete_agent: "Delete the agent. Its existing sessions keep their snapshots.",
   create_session: "Snapshot an agent's settings in a new session with its own history. Use idempotencyKey on retries.",
   send_message: "Start a run in a session. This uses account credits and may invoke configured tools.",
+  list_inputs: "List pending inputs and workflow waits. Approvals may include prompt.summary. Verify the tool and arguments before approving.",
   answer_input: "Resume a blocked run with an answer, tool result or approval.",
   get_slot_history: "Read peak busy sessions plus queued runs and milliseconds at the shared tenant limit. Defaults to hourly buckets over the last day.",
   query_sql: "Read tenant runs, calls, errors, admission_events, outcomes or events with SELECT. Defaults to v3 (session_id, agent, session_ms).",
@@ -31,7 +32,11 @@ function fields(): Partial<Record<V3Operation, z.ZodRawShape>> {
   const flag = z.boolean().optional();
   const any = z.unknown().optional();
   const page = { limit: num, cursor: text };
-  const config = { ...sharedAgentConfigFields, handoffTools: z.array(z.string()).optional() };
+  const config = {
+    ...sharedAgentConfigFields,
+    tools: sharedAgentConfigFields.tools.describe("Custom tools. Optional approvalSummary text can use {{argument}} placeholders for approval prompts."),
+    handoffTools: z.array(z.string()).optional(),
+  };
   const defaults = { name: text, ...config };
   const run = { prompt: z.string(), wait: flag, idempotencyKey: text, actor: text, spendLimitUsd: num, outputSchema: any, files: any };
   const timestamp = z.union([z.number(), z.string()]).optional();

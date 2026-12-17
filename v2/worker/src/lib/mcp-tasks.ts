@@ -96,7 +96,7 @@ export const inputRequestSchema = lazy(() => {
   });
   return z.discriminatedUnion("method", [
     elicitationRequestSchema,
-    z.object({ method: z.literal("agent-runtime/approval") }),
+    z.object({ method: z.literal("agent-runtime/approval"), summary: z.string().trim().max(500).optional() }),
   ]);
 });
 

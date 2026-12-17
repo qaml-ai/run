@@ -105,8 +105,9 @@ export async function streamV3(client: CamelRunV3, session: string, options: {
       for (const { id, prompt, status } of run.inputs ?? []) {
         if (status && status !== "pending") continue;
         const text = typeof prompt === "string" ? prompt : prompt?.question ?? prompt?.message;
+        const summary = typeof prompt === "object" && prompt?.summary ? " " + prompt.summary : "";
         const choices = text && typeof prompt === "object" && prompt?.options ? " " + JSON.stringify(prompt.options) : "";
-        io.err(plain(`inputId ${id}  ${text ?? JSON.stringify(prompt ?? {})}${choices}`));
+        io.err(plain(`inputId ${id}  ${text ?? JSON.stringify(prompt ?? {})}${summary}${choices}`));
       }
     }
   }

@@ -156,6 +156,7 @@ describe("human input lifecycle: supersede, abort, expiry, and multi-actor isola
         description: "Issue refund",
         parameters: { type: "object", properties: { amount: { type: "number" } }, required: ["amount"] },
         requiresApproval: true,
+        approvalSummary: "Refund ${{amount}}",
         execute: async ({ amount }: { amount: number }) => {
           refunded = true;
           return { refunded: amount };
@@ -172,6 +173,7 @@ describe("human input lifecycle: supersede, abort, expiry, and multi-actor isola
       assert.equal(pausedApproval.inputs.length, 1);
       const approvalInput = pausedApproval.inputs[0]!;
 
+      assert.equal((approvalInput.prompt as Record<string, unknown>).summary, "Refund $50");
       const nextApprovalRun = await approvalAgent.run("Never mind, just check the balance instead");
       assert.equal(nextApprovalRun.status, "completed");
       assert.equal(refunded, false);

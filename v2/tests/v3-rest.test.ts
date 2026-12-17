@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { AGENT_PREFIX, STATUS, UNASSIGNED, UNTITLED_AGENT, sessionStatus, storedErrorCode, v3ErrorCode } from "../worker/src/v3/model.ts";
+import { approvalPrompt } from "../worker/src/lib/approval.ts";
 import { runTitle } from "../worker/src/agent/run-title.ts";
 import { API_ERROR_CODES } from "../worker/src/lib/error-codes.ts";
 import { project, projectResponse } from "../worker/src/v3/wire.ts";
@@ -13,6 +14,19 @@ import { CamelRunV3 } from "../sdk/src/v3.ts";
 import { agentBindings } from "./helpers/agent-bindings.ts";
 import { until } from "./helpers/run-report.ts";
 import { startAgentWorker } from "./helpers/test-worker.ts";
+
+test("approval substitutions preserve complete values and never expand argument text twice", () => {
+  const format = (value: unknown) => approvalPrompt("refund", { value }, "{{value}}");
+  for (const value of [null, undefined, [], {}, "   ", "x".repeat(501)]) {
+    assert.ok(!("summary" in format(value)));
+  }
+  assert.ok(!("summary" in approvalPrompt("refund", {}, "{{constructor}}")));
+  for (const value of ["x".repeat(500), "{{value}}", false, 0]) {
+    const result = format(value);
+    assert.ok("summary" in result);
+    assert.equal(result.summary, String(value));
+  }
+});
 
 test("run titles use only plain prompt text and reject credentials before clipping", () => {
   assert.equal(runTitle("  Hello\n \tworld  "), "Hello world");
@@ -177,6 +191,39 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
     assert.equal(original.status, "failed");
     assert.equal(original.errorCode, "model_error");
     assert.ok(!("handoff" in original));
+  });
+
+  await t.test("approval summaries survive run, event and pending input reads", async () => {
+    const { api, rejects } = await tenant();
+    const tool = {
+      name: "refund", requiresApproval: true, url: "https://example.org/refund",
+      parameters: { type: "object", properties: { amount: { type: "string" }, summary: { type: "string" } } },
+    };
+    for (const approvalSummary of [42, null, "x".repeat(501)]) {
+      await rejects(400, "invalid_request", "/v3/agents", "POST", { slug: "bad", tools: [{ ...tool, approvalSummary }] });
+      await rejects(400, "invalid_request", "/v3/sessions", "POST", { tools: [{ ...tool, approvalSummary }] });
+    }
+    const cases = [
+      ["  ${{amount}} refund  ", "$240.00 refund"], ["{{summary}}", "Refund order #51302"],
+      [undefined, undefined], ["  ", undefined], ["{{missing}}", undefined],
+      ["{{summary}}" + "x".repeat(489), undefined],
+    ] as const;
+    for (const [i, [approvalSummary, expected]] of cases.entries()) {
+      const key = "approval-" + i;
+      await api("/v3/sessions", "POST", { key, model: "mock/default", tools: [{ ...tool, approvalSummary }] });
+      const path = "/v3/sessions/" + key;
+      const args = { amount: "240.00", summary: " Refund order #51302 " };
+      const run = await api(path + "/runs", "POST", { prompt: `Refund [CALL:refund ${JSON.stringify(args)}]`, wait: true });
+      assert.equal(run.status, "input_required");
+      const events = (await api(path + "/events?runId=" + run.id)).events;
+      const event = events.find((e: { type: string }) => e.type === "input_required").data;
+      for (const input of [run.inputs[0], event, event.input, (await api(path + "/inputs")).runs[0].inputs[0],
+        (await api("/v2/agents/" + key + "/inputs")).runs[0].inputs[0]]) {
+        assert.equal(input.kind, "approval");
+        assert.deepEqual(input.prompt, { tool: "refund", args, message: "Approve execution of tool 'refund'?",
+          ...(expected && { summary: expected }) });
+      }
+    }
   });
 
   await t.test("a tagged success cannot hide a subsequent grader failure", async () => {

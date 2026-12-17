@@ -161,6 +161,7 @@ const mcpCustomToolRuntimeSchema = z.object({
   url: z.string().url().optional(),
   headers: z.record(z.string(), z.string()).optional(),
   requiresApproval: z.boolean().optional(),
+  approvalSummary: z.string().optional(),
   deferred: z.boolean().optional(),
   async: z.boolean().optional(),
   callbackTimeoutMs: z.number().int().min(1_000).max(86_400_000).optional(),

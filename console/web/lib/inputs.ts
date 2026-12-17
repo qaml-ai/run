@@ -54,7 +54,10 @@ export function inputText(input: Pick<PendingInputView, "kind" | "prompt">): str
   const prompt = input.prompt ?? {};
   if (typeof prompt.question === "string" && prompt.question.trim()) return prompt.question.trim();
   if (prompt.clientTool === true && typeof prompt.tool === "string") return `Waiting for the result of ${prompt.tool}`;
-  if (input.kind === "approval" && typeof prompt.tool === "string") return `Wants to run ${prompt.tool}`;
+  if (input.kind === "approval" && typeof prompt.tool === "string") {
+    const summary = typeof prompt.summary === "string" && prompt.summary.trim();
+    return `Wants to run ${prompt.tool}${summary ? " — " + summary : ""}`;
+  }
   if (typeof prompt.message === "string" && prompt.message.trim()) return prompt.message.trim();
   return input.kind === "approval" ? "Wants an approval to go on" : "Asked a question";
 }

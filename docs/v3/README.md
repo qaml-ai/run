@@ -189,6 +189,44 @@ spend-limit or grader failure remains a failure. Grading stays in
 `outcome`. Session `handedOff` follows the latest indexed run. Filter indexed runs
 and summaries with `handedOff=true` or `handedOff=false` (a boolean in MCP).
 
+### Approval summaries
+
+An approval can include `prompt.summary` alongside `tool`, `args` and `message`. Read it on
+`runs[].inputs[]` from `GET /v3/sessions/{session}/inputs`, MCP `list_inputs` or
+`camelrun v3 sessions inputs SESSION --json`. The same prompt appears on the run,
+on `input_required` events and in webhooks that include the prompt. Check the actual
+arguments before approving. The summary can come from the model.
+
+Set `tools[].approvalSummary` on an agent or session through REST, MCP or the CLI.
+For example, pass this tool in the `--tools` JSON array.
+
+```json
+{
+  "name": "refund",
+  "requiresApproval": true,
+  "approvalSummary": "${{amount}} refund on order #{{order}}",
+  "parameters": {
+    "type": "object",
+    "properties": { "amount": { "type": "string" }, "order": { "type": "string" } },
+    "required": ["amount", "order"]
+  }
+}
+```
+
+With `amount` set to `"240.00"` and `order` set to `"51302"`, this displays
+`$240.00 refund on order #51302`. For model-written text, declare a string parameter
+named `summary` with a description explaining what to include, and set
+`approvalSummary` to `"{{summary}}"`. It remains a normal argument passed to the
+tool. No argument is added automatically. The template alone never requires approval.
+
+Templates accept literal text and top-level `{{name}}` substitutions (letters,
+digits, underscores and hyphens). Use only non-sensitive fields. Values must be
+nonblank strings, numbers or booleans. Missing or invalid values omit the whole
+summary. A signed MCP server can supply literal text in an input request with
+`{"method":"agent-runtime/approval","summary":"Refund $240"}`, including for a task.
+Text is trimmed. Empty text is omitted. Templates and MCP summaries over 500 UTF-16
+code units are rejected. An expansion over that limit is omitted in full.
+
 ## Reading pages
 
 Every successful GET and analytics SQL reply includes three fields alongside

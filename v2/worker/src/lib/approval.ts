@@ -35,3 +35,20 @@ export function approvalListMatches(list: readonly string[] | undefined, toolNam
   }
   return prefixed && !exempt;
 }
+
+/** Only interpolate explicitly named, own scalar arguments. Never show a partial amount or identifier. */
+export function approvalPrompt(tool: string, args: unknown, template?: string) {
+  const prompt = { tool, args, message: `Approve execution of tool '${tool}'?` };
+  if (typeof template !== "string" || template.length > 500) return prompt;
+  let valid = true;
+  const summary = template.replace(/{{([\w-]+)}}/g, (_, key: string) => {
+    const value = args && typeof args === "object" && Object.hasOwn(args, key)
+      ? (args as Record<string, unknown>)[key] : undefined;
+    if (typeof value === "number" || typeof value === "boolean") return String(value);
+    const text = typeof value === "string" && value.trim();
+    if (text && text.length <= 500) return text;
+    valid = false;
+    return "";
+  }).trim();
+  return valid && summary && summary.length <= 500 ? { ...prompt, summary } : prompt;
+}

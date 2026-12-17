@@ -198,7 +198,7 @@ describe("camelrun v3 streaming", () => {
     const inputs = [
       { id: "old", status: "answered", prompt: "Previous question" },
       { id: "inp_one", status: "pending", prompt: { question: "Choose\x1b one", options: ["A", "B"] } },
-      { id: "inp_two", status: "pending", prompt: { message: "Approve transfer?" } },
+      { id: "inp_two", status: "pending", prompt: { message: "Approve transfer?", summary: "Transfer $240" } },
       { id: "inp_three", status: "pending", prompt: { tool: "report", args: { month: "May" } } },
     ];
     const blocked = { ...run, status: "input_required", text: "", inputs };
@@ -208,7 +208,7 @@ describe("camelrun v3 streaming", () => {
     const human = await cli(args, [...replies]);
     assert.equal(human.code, 2);
     assert.match(human.err, /inputId inp_one.*Choose one.*"A".*"B"/);
-    assert.match(human.err, /inputId inp_two.*Approve transfer/);
+    assert.match(human.err, /inputId inp_two.*Approve transfer.*Transfer \$240/);
     assert.match(human.err, /inputId inp_three.*report.*May/);
     assert.doesNotMatch(human.err, /old|Previous question/);
     assert.equal(human.err.includes("\x1b"), false);

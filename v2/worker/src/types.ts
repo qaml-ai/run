@@ -361,6 +361,8 @@ export interface CustomToolSpec {
   url?: string;
   headers?: Record<string, string>;
   requiresApproval?: boolean;
+  /** Approval text, optionally containing {{argument}} placeholders. */
+  approvalSummary?: string;
   deferred?: boolean;
   /**
    * The webhook may answer `202 Accepted` and POST its result later to the callback URL in the request (see

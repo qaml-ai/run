@@ -47,6 +47,7 @@ export function optionHelp(op: V3Operation) {
     if (!lines.length || lines.at(-1)!.length + flag.length > 76) lines.push(flag);
     else lines[lines.length - 1] += "  " + flag;
   }
+  if (fields[op]?.approvalRequired) lines.push('In --tools JSON, set "approvalSummary":"Refund ${{amount}}" to describe an approval using tool arguments.');
   if (fields[op]?.handoffTools) lines.push("Use --handoff-tools transfer,escalate to tag tools, or --handoff-tools '[]' to clear the list.");
   if (fields[op]?.handedOff) lines.push("Filter by acknowledged handoff with --handed-off or --no-handed-off. Omit for both.");
   if (cursorField(op)) lines.push("Use --cursor to resume, --all to follow nextCursor (JSON array of pages).");

@@ -167,6 +167,9 @@ describe("MCP Tasks pre-send negotiation, schema validation, and OAuth refresh",
     assert.equal(good.ok, true);
     if (good.ok) assert.equal(good.entries.length, 3);
 
+    for (const summary of [false, "x".repeat(501)]) {
+      assert.equal(validateMcpTaskInputRequests({ a: { method: "agent-runtime/approval", summary } }).ok, false);
+    }
     assert.equal(validateMcpTaskInputRequests({}).ok, false);
     const bad = validateMcpTaskInputRequests({
       s: { method: "sampling/createMessage", params: {} },
@@ -979,7 +982,7 @@ describe("MCP Tasks (2026-07-28) workerd E2E", { timeout: 240_000 }, () => {
             if (st.badInputMethod) {
               st.inputRequests = { s1: { method: "sampling/createMessage", params: {} } };
             } else if (st.approvalInput) {
-              st.inputRequests = { gate: { method: "agent-runtime/approval" } };
+              st.inputRequests = { gate: { method: "agent-runtime/approval", summary: " Continue task 88 " } };
             } else {
               st.inputRequests = {
                 ticket_key: {
@@ -1619,6 +1622,7 @@ describe("MCP Tasks (2026-07-28) workerd E2E", { timeout: 240_000 }, () => {
       // 6b. Approval input via REST POST /inputs/:waitId (!inp fallback):
       const apprStart = await api("POST", "/v2/agents/mcp-tasks-agent/workflows", {
         wait: false,
+        notify: { webhook: `${serverUrl}/webhook/mcp-task-approval` },
         code: `return await wf.tool("tasks__task_approval_input", { id: 88, polls: 3 });`,
       });
       const apprWait = await until(
@@ -1630,6 +1634,13 @@ describe("MCP Tasks (2026-07-28) workerd E2E", { timeout: 240_000 }, () => {
         "approval mcp_task input",
       );
       assert.ok(apprWait);
+      assert.equal(apprWait.prompt.summary, "Continue task 88");
+      const hook = await until(
+        async () => webhookDeliveries.find(d => d.path === "/webhook/mcp-task-approval" && d.body.includes("task.input_required")),
+        Boolean,
+        "approval webhook",
+      );
+      assert.equal(JSON.parse(hook!.body).data.input.prompt.summary, "Continue task 88");
       const apprRes = await api("POST", `/v2/agents/mcp-tasks-agent/inputs/${apprWait.waitId}`, {
         approved: false,
         message: "no thanks",
