@@ -15,6 +15,7 @@ import { SettingsSection } from "@/components/settings-section";
 import { api, ApiError, useApi, type AccountSettings, type AgentPage, type AgentSummary, type Me } from "@/lib/api";
 import { FOLLOW_DEFAULT, followsDefault } from "@/lib/default-model";
 import { formatCount } from "@/lib/format";
+import { usePreview } from "@/lib/preview";
 import { Link } from "@/lib/router";
 import { providerName } from "@/lib/providers";
 import { cn } from "@/lib/utils";
@@ -24,7 +25,9 @@ const PARALLEL = 4;
 /** Agents per page when the switch walks every agent. */
 const PAGE = 200;
 
-const agents = (n: number) => (n === 1 ? "1 agent" : `${formatCount(n)} agents`);
+const agents = (n: number, preview = false) => n === 1
+  ? (preview ? "1 session" : "1 agent")
+  : `${formatCount(n)} ${preview ? "sessions" : "agents"}`;
 const providerOf = (model: string) => model.split("/")[0] ?? "";
 /**
  * A model id in running text: mono, never broken inside from 640px up. On phones a long one (OpenRouter's run past 40
@@ -66,7 +69,11 @@ async function everyAgent(onProgress: (loaded: number, total: number) => void): 
  * for. A change applies from each agent's next run. A default that can't run says why and what fixes it, and nothing
  * offers to move more agents onto it. An account whose runtime hasn't updated yet can't set one, and says so.
  */
-export function DefaultModelSection({ onAddKey }: { onAddKey: (provider: string) => void }) {
+export function DefaultModelSection({ onAddKey, onSaved }: {
+  onAddKey: (provider: string) => void;
+  onSaved?: (model: string) => void;
+}) {
+  const preview = usePreview();
   const settingsRes = useApi<AccountSettings>("/v2/settings");
   const me = useApi<Me>("/v2/me").data;
   const [draft, setDraft] = useState<string>();
@@ -99,7 +106,8 @@ export function DefaultModelSection({ onAddKey }: { onAddKey: (provider: string)
     setSaving(true);
     setError(undefined);
     try {
-      await api<AccountSettings>("/v2/settings", { method: "PATCH", body: { defaultModel: value || null } });
+      const updated = await api<AccountSettings>("/v2/settings", { method: "PATCH", body: { defaultModel: value || null } });
+      onSaved?.(updated.effectiveDefaultModel);
       await settingsRes.reload();
       setDraft(undefined);
       setSaved(true);
@@ -117,17 +125,19 @@ export function DefaultModelSection({ onAddKey }: { onAddKey: (provider: string)
           Account default
           <InfoTip label="About the account default" docs="models-and-keys">
             <p>API runs that don't name a model use it too. Decisions keep their own model.</p>
-            <p>A change applies from each agent's next run. A run under way keeps its model.</p>
+            <p>A change applies from each {preview ? "session's" : "agent's"} next run. A run under way keeps its model.</p>
           </InfoTip>
         </span>
       }
-      description="New agents use it, and so do agents that follow it. Agents with a model of their own keep theirs."
+      description={preview
+        ? "New sessions use it, and so do sessions that follow it. Sessions with a model of their own keep theirs."
+        : "New agents use it, and so do agents that follow it. Agents with a model of their own keep theirs."}
     >
       <Card className="gap-0 py-0">
         {notYet ? (
           <p className="text-muted-foreground px-5 py-4 text-[13px]/5">
             You can choose one here once your account finishes updating, within a day.
-            {me?.defaultModel && <> Until then, agents that follow the default use <span className="text-foreground"><Id>{me.defaultModel}</Id></span>.</>}
+            {me?.defaultModel && <> Until then, {preview ? "sessions" : "agents"} that follow the default use <span className="text-foreground"><Id>{me.defaultModel}</Id></span>.</>}
           </p>
         ) : !settings && settingsRes.error ? (
           <p role="alert" className="text-destructive px-5 py-4 text-[13px]/5">The account default didn't load. {settingsRes.error.message}</p>
@@ -167,7 +177,7 @@ export function DefaultModelSection({ onAddKey }: { onAddKey: (provider: string)
                 )}
                 {(error || dirty || saved || (!value && settings.starterCreditModel)) && (
                   <p role={error ? "alert" : "status"} className={cn("text-xs/4 sm:order-last sm:basis-full", error ? "text-destructive" : "text-muted-foreground")}>
-                    {statusText({ error, dirty, saved, following: counts?.followDefault ?? 0, target, starter: !value ? settings : undefined })}
+                    {statusText({ error, dirty, saved, following: counts?.followDefault ?? 0, target, starter: !value ? settings : undefined }, preview)}
                   </p>
                 )}
               </div>
@@ -179,7 +189,7 @@ export function DefaultModelSection({ onAddKey }: { onAddKey: (provider: string)
                       ? <Button variant="outline" size="sm" onClick={() => onAddKey(providerOf(current || settings.effectiveDefaultModel))}>Add {providerName(providerOf(current || settings.effectiveDefaultModel))} key</Button>
                       : undefined
                 }>
-                  {unavailableText(current || settings.effectiveDefaultModel, settings.defaultModelUnavailableReason, settings.starterCreditModel)}
+                  {unavailableText(current || settings.effectiveDefaultModel, settings.defaultModelUnavailableReason, settings.starterCreditModel, preview)}
                 </Warning>
               )}
             </div>
@@ -219,36 +229,36 @@ export function DefaultModelSection({ onAddKey }: { onAddKey: (provider: string)
 const needsKey = (reason: Reason) => reason === undefined || reason === "no_tenant_key" || reason === "scope_excludes_platform";
 
 /** Why the default can't run and what fixes it, for the warning under the picker. */
-function unavailableText(model: string, reason: Reason, starterModel?: string): ReactNode {
+function unavailableText(model: string, reason: Reason, starterModel?: string, preview = false): ReactNode {
   const id = <Id>{model}</Id>;
   if (reason === "starter_credit_only") {
-    return <>Your starter credit only pays for {starterModel ? <Id>{starterModel}</Id> : "one model"}. Agents that follow the default can't run on {id} until you add credit or a key.</>;
+    return <>Your starter credit only pays for {starterModel ? <Id>{starterModel}</Id> : "one model"}. {preview ? "Sessions" : "Agents"} that follow the default can't run on {id} until you add credit or a key.</>;
   }
   if (needsKey(reason)) {
     const name = providerName(providerOf(model));
-    return <>{id} needs your {name} key, so agents that follow the default can't run. Add your {name} key or pick another model.</>;
+    return <>{id} needs your {name} key, so {preview ? "sessions" : "agents"} that follow the default can't run. Add your {name} key or pick another model.</>;
   }
   const why = reason === "retired" || reason === "model_retired" ? "is retired"
     : reason === "not_offered_by_provider" ? "is no longer offered by its provider"
       : reason === "unpriced" ? "has no price yet, so it can't run on credit"
         : "isn't offered right now";
-  return <>{id} {why}, so agents that follow the default can't run. Pick another model.</>;
+  return <>{id} {why}, so {preview ? "sessions" : "agents"} that follow the default can't run. Pick another model.</>;
 }
 
 /** What a change does (with how many agents it moves), that it saved, why it didn't, or what starter credit means. */
 function statusText({ error, dirty, saved, following, target, starter }: {
   error?: string; dirty: boolean; saved: boolean; following: number; target: string; starter?: AccountSettings;
-}): ReactNode {
+}, preview = false): ReactNode {
   if (error) return error;
   if (dirty) {
     return following > 0
-      ? <>{agents(following)} that follow the default switch to <Id>{target}</Id> at their next run.</>
-      : <>New agents use <Id>{target}</Id> from now on.</>;
+      ? <>{agents(following, preview)} that follow the default switch to <Id>{target}</Id> at their next run.</>
+      : <>New {preview ? "sessions" : "agents"} use <Id>{target}</Id> from now on.</>;
   }
-  if (saved) return <span className="inline-flex items-center gap-1"><Check className="size-3.5" aria-hidden="true" />Saved. Agents that follow the default use it from their next run.</span>;
+  if (saved) return <span className="inline-flex items-center gap-1"><Check className="size-3.5" aria-hidden="true" />Saved. {preview ? "Sessions" : "Agents"} that follow the default use it from their next run.</span>;
   if (starter?.starterCreditModel) {
     if (starter.platformDefaultModel && starter.platformDefaultModel !== starter.starterCreditModel) {
-      return <>Your starter credit pays for <Id>{starter.starterCreditModel}</Id>, so that's what agents that follow the default run on. Once you add credit, they move to <Id>{starter.platformDefaultModel}</Id>.</>;
+      return <>Your starter credit pays for <Id>{starter.starterCreditModel}</Id>, so that's what {preview ? "sessions" : "agents"} that follow the default run on. Once you add credit, they move to <Id>{starter.platformDefaultModel}</Id>.</>;
     }
     return <>Your starter credit pays for <Id>{starter.starterCreditModel}</Id>, which is the platform default. Add credit or a provider key to run other models.</>;
   }
@@ -270,13 +280,14 @@ function Warning({ children, action }: { children: ReactNode; action?: ReactNode
 
 /** "9 agents have a model of their own. 1 uses a model key set, so it keeps its model." Counted on the server. */
 function OwnModelLine({ own, inKeySet }: { own: number; inKeySet: number }) {
+  const preview = usePreview();
   const keySet = inKeySet === 0 ? ""
     : inKeySet === own ? (own === 1 ? " It uses a model key set, so it keeps its model." : " They use model key sets, so they keep theirs.")
       : inKeySet === 1 ? " 1 uses a model key set, so it keeps its model."
         : ` ${formatCount(inKeySet)} use model key sets, so they keep theirs.`;
   return (
     <p className="text-muted-foreground text-[13px]/5">
-      {own === 1 ? "1 agent has a model of its own." : `${formatCount(own)} agents have a model of their own.`}{keySet}
+      {agents(own, preview)} {own === 1 ? "has a model of its own." : "have a model of their own."}{keySet}
     </p>
   );
 }
@@ -286,8 +297,9 @@ function OwnModelLine({ own, inKeySet }: { own: number; inKeySet: number }) {
  * a fold, so a long list never hides who was left out.
  */
 function Names({ list }: { list: AgentSummary[] }) {
+  const preview = usePreview();
   const shown = list.slice(0, 3);
-  const link = (agent: AgentSummary) => <RefLink key={agent.id} to={`agents/${agent.id}/settings`}>{agent.key}</RefLink>;
+  const link = (agent: AgentSummary) => <RefLink key={agent.id} to={`${preview ? "sessions" : "agents"}/${agent.id}/settings`}>{agent.key}</RefLink>;
   return (
     <>
       {shown.map((agent, index) => (
@@ -303,6 +315,7 @@ function Names({ list }: { list: AgentSummary[] }) {
 
 /** "Show the 412 agents": every one, in a scrolling list. */
 function Fold({ label, list, detail }: { label: string; list: AgentSummary[]; detail?: (agent: AgentSummary) => string }) {
+  const preview = usePreview();
   return (
     <Collapsible className="min-w-0">
       <CollapsibleTrigger className="group/fold text-muted-foreground hover:text-foreground focus-visible:ring-ring flex cursor-pointer items-center gap-1 text-[13px]/5 outline-none focus-visible:ring-2">
@@ -314,7 +327,7 @@ function Fold({ label, list, detail }: { label: string; list: AgentSummary[]; de
           {list.map(agent => (
             // Phones: the name, then its model under it, so neither is cut.
             <li key={agent.id} className="flex min-w-0 justify-between gap-x-3 gap-y-0.5 px-3 py-2 max-sm:flex-col sm:items-baseline">
-              <RefLink to={`agents/${agent.id}/settings`} className="min-w-0 truncate">{agent.key}</RefLink>
+              <RefLink to={`${preview ? "sessions" : "agents"}/${agent.id}/settings`} className="min-w-0 truncate">{agent.key}</RefLink>
               {detail && <span className="text-muted-foreground min-w-0 truncate font-mono text-xs/5 sm:text-right">{detail(agent)}</span>}
             </li>
           ))}
@@ -326,6 +339,7 @@ function Fold({ label, list, detail }: { label: string; list: AgentSummary[]; de
 
 /** How the last switch went: how many moved, then who didn't and why, by name. */
 function SwitchResultBlock({ result, target }: { result: SwitchResult; target: string }) {
+  const preview = usePreview();
   const { switched, busy, refused, changed, failed } = result;
   const clean = !busy.length && !refused.length && !changed.length && !failed.length;
   const them = (n: number, one: string, many: string) => (n === 1 ? one : many);
@@ -333,7 +347,7 @@ function SwitchResultBlock({ result, target }: { result: SwitchResult; target: s
     <div role="status" className="grid gap-1 text-[13px]/5">
       <p>
         {clean && <Check className="mr-1 inline size-3.5 align-[-2px]" aria-hidden="true" />}
-        {switched > 0 ? `Switched ${agents(switched)} to the default.` : "No agent switched."}
+        {switched > 0 ? `Switched ${agents(switched, preview)} to the default.` : preview ? "No session switched." : "No agent switched."}
       </p>
       {busy.length > 0 && (
         <p><Names list={busy} /> {them(busy.length, "is", "are")} busy: switch {them(busy.length, "it when its run ends", "them when their runs end")}.</p>
@@ -350,7 +364,7 @@ function SwitchResultBlock({ result, target }: { result: SwitchResult; target: s
         <p><Names list={failed.map(entry => entry.agent)} /> didn't switch: {failed[0].message}</p>
       )}
       {[busy, refused, changed, failed].some(list => list.length > 3) && (
-        <Fold label="Show every agent that didn't switch" list={[...busy, ...refused, ...changed, ...failed.map(entry => entry.agent)]} />
+        <Fold label={preview ? "Show every session that didn't switch" : "Show every agent that didn't switch"} list={[...busy, ...refused, ...changed, ...failed.map(entry => entry.agent)]} />
       )}
     </div>
   );
@@ -369,6 +383,7 @@ function SwitchDialog({ expected, target, onClose, onDone }: {
   onClose: () => void;
   onDone: (result: SwitchResult) => void;
 }) {
+  const preview = usePreview();
   const [list, setList] = useState<AgentSummary[]>();
   const [loaded, setLoaded] = useState({ done: 0, total: 0 });
   const [loadError, setLoadError] = useState<string>();
@@ -388,6 +403,7 @@ function SwitchDialog({ expected, target, onClose, onDone }: {
   const scoped = own.filter(agent => agent.keyScope);
   const n = list ? pinned.length : expected;
   const one = n === 1 && !!list;
+  const plural = preview ? "sessions" : "agents";
 
   async function run() {
     setRunning(true);
@@ -420,7 +436,7 @@ function SwitchDialog({ expected, target, onClose, onDone }: {
     <AlertDialog open onOpenChange={open => { if (!open && !running) onClose(); }}>
       <AlertDialogContent>
         <AlertDialogHeader className="place-items-start text-left">
-          <AlertDialogTitle>{one ? `Switch ${pinned[0].key} to the account default?` : `Switch ${formatCount(n)} agents to the account default?`}</AlertDialogTitle>
+          <AlertDialogTitle>{one ? `Switch ${pinned[0].key} to the account default?` : `Switch ${formatCount(n)} ${plural} to the account default?`}</AlertDialogTitle>
           <AlertDialogDescription>
             {one ? "From its next run it uses " : "From their next run they use "}
             <span className="text-foreground"><Id>{target}</Id></span>
@@ -428,11 +444,11 @@ function SwitchDialog({ expected, target, onClose, onDone }: {
           </AlertDialogDescription>
         </AlertDialogHeader>
         {loadError ? (
-          <p role="alert" className="text-destructive text-[13px]/5">The agents didn't load. {loadError}</p>
+          <p role="alert" className="text-destructive text-[13px]/5">The {plural} didn't load. {loadError}</p>
         ) : !list ? (
           <p className="text-muted-foreground flex items-center gap-2 text-[13px]/5">
             <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
-            Finding the agents{loaded.total > 0 && `… ${formatCount(loaded.done)} of ${formatCount(loaded.total)}`}
+            Finding the {plural}{loaded.total > 0 ? `… ${formatCount(loaded.done)} of ${formatCount(loaded.total)}` : preview && "…"}
           </p>
         ) : (
           <>
@@ -440,14 +456,14 @@ function SwitchDialog({ expected, target, onClose, onDone }: {
               <div className="grid min-w-0 gap-2">
                 <p className="text-muted-foreground min-w-0 text-[13px]/5">
                   {scoped.length === 1
-                    ? <><RefLink to={`agents/${scoped[0].id}/settings`}>{scoped[0].key}</RefLink> keeps its model: it uses a model key set, whose keys may not cover the default. Switch it from its settings.</>
-                    : `${formatCount(scoped.length)} agents in model key sets keep their model: those keys may not cover the default. Switch them from their settings.`}
+                    ? <><RefLink to={`${plural}/${scoped[0].id}/settings`}>{scoped[0].key}</RefLink> keeps its model: it uses a model key set, whose keys may not cover the default. Switch it from its settings.</>
+                    : `${formatCount(scoped.length)} ${plural} in model key sets keep their model: those keys may not cover the default. Switch them from their settings.`}
                 </p>
                 {scoped.length > 1 && <Fold label={`Show the ${formatCount(scoped.length)} in model key sets`} list={scoped} detail={agent => agent.keyScope ?? ""} />}
               </div>
             )}
-            {n > 1 && <Fold label={`Show the ${formatCount(n)} agents`} list={pinned} detail={agent => agent.model} />}
-            {n === 0 && <p className="text-muted-foreground text-[13px]/5">No agent left to switch: the rest use model key sets.</p>}
+            {n > 1 && <Fold label={`Show the ${formatCount(n)} ${plural}`} list={pinned} detail={agent => agent.model} />}
+            {n === 0 && <p className="text-muted-foreground text-[13px]/5">No {preview ? "session" : "agent"} left to switch: the rest use model key sets.</p>}
           </>
         )}
         <AlertDialogFooter>
@@ -455,7 +471,7 @@ function SwitchDialog({ expected, target, onClose, onDone }: {
           {!(list && n === 0) && (
             <Button disabled={running || !list} onClick={() => void run()}>
               {running && <Loader2 className="animate-spin" data-icon="inline-start" />}
-              {running ? `Switching ${formatCount(done)} of ${formatCount(n)}…` : one ? "Switch agent" : `Switch ${formatCount(n)} agents`}
+              {running ? `Switching ${formatCount(done)} of ${formatCount(n)}…` : one ? (preview ? "Switch session" : "Switch agent") : `Switch ${formatCount(n)} ${plural}`}
             </Button>
           )}
         </AlertDialogFooter>
