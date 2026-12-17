@@ -10,8 +10,8 @@ import { formatUsual, usualRange, type UsualRange } from "@/lib/usual-range";
 /** "usually 16–24"; "usually none" for a range that never had a failed run. */
 export const usualWords = (usual: UsualRange) => (usual.high ? formatUsual(usual, formatCount) : "usually none");
 
-type Sum = { runs: number; costUsd: number; days: Map<string, number> };
-export type Totals = { runs: number; costUsd: number };
+type Sum = { runs: number; costUsd: number };
+export type Totals = Sum;
 
 const two = (n: number) => String(n).padStart(2, "0");
 const ymd = (ms: number) => {
@@ -24,14 +24,12 @@ const ymd = (ms: number) => {
  * of the window until nothing is cut off. Undefined when that takes more than 10 reads: no figure beats a wrong one.
  */
 async function summarizeWhole(query: RunFilters, signal?: AbortSignal): Promise<Sum | undefined> {
-  const sum: Sum = { runs: 0, costUsd: 0, days: new Map() };
+  const sum: Sum = { runs: 0, costUsd: 0 };
   let until = query.until;
   for (let round = 0; round < 10; round++) {
     const page = await summarizeRuns({ ...query, until, groupBy: "day", limit: 100 }, signal);
     sum.runs += page.totals.runs;
     sum.costUsd += page.totals.costUsd;
-    // The adapter keys days by local date. Use them as they come.
-    for (const group of page.groups) sum.days.set(group.key, (sum.days.get(group.key) ?? 0) + group.runs);
     if (!page.truncated) return sum;
     const next = page.scannedWindow.since;
     if (next <= query.since || next >= until) return undefined;
@@ -40,12 +38,40 @@ async function summarizeWhole(query: RunFilters, signal?: AbortSignal): Promise<
   return undefined;
 }
 
-type DailyQuery = { since: number; until: number; agent?: string };
-async function readDaily(query: DailyQuery, signal?: AbortSignal) {
-  const sum = await summarizeWhole({ ...query, status: "failed" }, signal);
-  if (!sum) throw new Error("Too many failed runs to count");
-  return sum.days;
+/** The local midnight nearest the middle of a window, strictly inside it. */
+function middleMidnight(since: number, until: number) {
+  const middle = new Date((since + until) / 2);
+  let cut = +new Date(middle.getFullYear(), middle.getMonth(), middle.getDate());
+  if (cut <= since) cut = +new Date(middle.getFullYear(), middle.getMonth(), middle.getDate() + 1);
+  return cut < until ? cut : undefined;
 }
+
+/**
+ * Runs by local day. The adapter splits days with analytics over the window asked for, and only when the runs index
+ * read that whole window, so a window the index cuts short is read again in halves. Null when the split isn't
+ * available (analytics is down or behind, or one day alone is too big): never zeros.
+ */
+export async function readDays(query: RunFilters, signal?: AbortSignal, depth = 0): Promise<Map<string, number> | null> {
+  const page = await summarizeRuns({ ...query, groupBy: "day", limit: 100 }, signal);
+  if (!page.truncated) {
+    // The adapter keys days by local date; use them as they come.
+    if (page.totals.runs > 0 && page.groups.length === 0) return null;
+    return new Map(page.groups.map(group => [group.key, group.runs]));
+  }
+  const cut = middleMidnight(query.since, query.until);
+  if (cut === undefined || depth >= 6) return null;
+  const [early, late] = await Promise.all([
+    readDays({ ...query, until: cut }, signal, depth + 1),
+    readDays({ ...query, since: cut }, signal, depth + 1),
+  ]);
+  if (!early || !late) return null;
+  for (const [day, runs] of late) early.set(day, (early.get(day) ?? 0) + runs);
+  return early;
+}
+
+type DailyQuery = { since: number; until: number; agent?: string };
+/** Failed runs by local day, or null when only the totals are available. */
+const readDaily = (query: DailyQuery, signal?: AbortSignal) => readDays({ ...query, status: "failed" }, signal);
 
 type FiguresQuery = { since: number; until: number; prevSince: number; prevUntil: number; agent?: string };
 async function readFigures({ since, until, prevSince, prevUntil, agent }: FiguresQuery, signal?: AbortSignal) {
@@ -83,13 +109,16 @@ export function useFailedRuns({ range, agent, window }: HomeState) {
   const figures = useRead(readFigures, {
     since: window.since, until: window.until, prevSince: window.prevSince, prevUntil: window.prevUntil, agent,
   });
+  const counts = days.data ?? undefined;
   const usual = useMemo(
-    () => days.data && usualRange(daily.before.map(day => days.data!.get(day) ?? 0)),
-    [days.data, daily.before],
+    () => counts && usualRange(daily.before.map(day => counts.get(day) ?? 0)),
+    [counts, daily.before],
   );
   return {
     /** The chart's days, oldest first, and failed runs by day once loaded. */
-    days: daily.shown, counts: days.data, loading: days.loading, error: days.error, reload: days.reload,
+    days: daily.shown, counts, loading: days.loading, error: days.error, reload: days.reload,
+    /** The totals are known but not their split by day (analytics is down or behind the runs index). */
+    unsplit: days.data === null,
     since: daily.query.since, until: daily.query.until,
     usual, figures,
   };

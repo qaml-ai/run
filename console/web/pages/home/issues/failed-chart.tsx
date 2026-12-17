@@ -165,6 +165,12 @@ export function FailedRunsCard({ state, failed, highlight }: { state: HomeState;
     );
   } else if (failed.loading) {
     plot = <Skeleton className="h-[180px] w-full" />;
+  } else if (failed.unsplit) {
+    plot = (
+      <div className="text-muted-foreground flex h-[180px] items-center justify-center text-center text-[13px]/5">
+        Failed runs by day aren't available right now. The totals are up to date.
+      </div>
+    );
   } else {
     plot = <Plot state={state} failed={failed} highlight={highlight} />;
   }

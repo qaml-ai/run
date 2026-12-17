@@ -159,7 +159,7 @@ it("keeps the chart when the analytics store is down and tries again", async () 
   at("issues?agent=down");
   render(<Issues />);
   expect(await screen.findByText("Issues aren't available right now")).toBeTruthy();
-  expect(screen.getByText(/Failed runs above come straight from your runs/)).toBeTruthy();
+  expect(screen.getByText(/failed-run totals above come straight from your runs/)).toBeTruthy();
   expect(screen.getByText("Failed runs a day")).toBeTruthy();
   expect(await screen.findByText("226")).toBeTruthy();
   await user.click(screen.getByRole("button", { name: "Try again" }));

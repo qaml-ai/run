@@ -66,8 +66,8 @@ function IssueList({ state }: { state: HomeState }) {
         {list.unavailable ? (
           <Panel title="Issues aren't available right now">
             <p className="text-muted-foreground mt-1 max-w-[600px] text-sm/5">
-              Issues are grouped from your runs in the analytics store, which isn't answering. Failed runs above come
-              straight from your runs, so they're up to date.
+              Issues are grouped from your runs in the analytics store, which isn't answering. The failed-run totals
+              above come straight from your runs, so they're up to date.
             </p>
             <Button variant="outline" size="sm" className="mt-4" onClick={list.reload}>Try again</Button>
           </Panel>
