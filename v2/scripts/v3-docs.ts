@@ -30,6 +30,9 @@ const config = { instructions: text, model: text, tools: list(object()), builtin
 const sessionRef = { ...text, description: "Session ID or key" };
 const agentRef = { ...text, description: "Agent ID or slug" };
 const defaults = object({ name: text, ...config });
+const writable = ["open", "resolved", "ignored"];
+const issueState = { ...text, enum: [...writable, "regressed"] };
+const transition = { state: issueState, actor: text, at: int, version: int };
 const schemaVersion = { ...text, enum: ["v2", "v3"], default: "v3" };
 const nullableInt = { type: ["integer", "null"] };
 const occupancy = object({ busy: int, limit: nullableInt, queued: int }, "busy", "limit", "queued");
@@ -45,6 +48,12 @@ const schemas = {
   Goal: object({ slug: text, name: text, session: cursor, enabled: flag, matcher: object() }, "slug", "matcher"),
   Experiment: object({ id: text, sessionId: text, sessionKey: text, lifecycle: text, state: text, candidate: object() }, "id"),
   Webhook: object({ id: text, url: text, events: webhookEvents, enabled: flag, createdAt: int, schemaVersion }, "id", "schemaVersion"),
+  Issue: object({
+    id: text, key: text, ...transition, history: list(object(transition)), layer: text, category: text, toolName: text,
+    rawCodes: list(text), count: int, failedRunCount: int, recoveredCount: int, affectedPeople: int,
+    firstSeen: text, lastSeen: text, consoleUrl: text, sampleSummary: text,
+    exampleRuns: list(object({ sessionId: text, runId, stepId: text, ts: text, recovered: flag, runStatus: text, consoleUrl: text })),
+  }, "id", "key", "state", "actor", "at", "version"),
   Agent: object({ ...identity, config: object(config), createdAt: int, updatedAt: int }, "id", "slug", "name", "config"),
   Session: object({
     id: { ...text, pattern: "^agt_" }, key: text, state, kind: { ...text, enum: ["customer", "system"] },
@@ -181,6 +190,15 @@ const operations: Record<V3Operation, Operation> = {
     summary: "Run once without a session", result: ref("Run"),
     body: object({ input: text, instructions: text, model: text, tools: list(object()), outputSchema: object() }, "input"),
   },
+  list_issues: {
+    summary: "List error groups by state and agent",
+    query: { agent: agentRef, state: issueState, session: text, personId: text, actor: text, layer: text, category: text,
+      model: text, tool: text, recovered: { ...text, enum: ["true", "false", "all"] }, since: text, until: text, limit: int, offset: int, cursor: text },
+    result: object({ issues: list(ref("Issue")), countName: text, count: int, totalErrors: int, scope: object(), coverage: object(),
+      limit: int, offset: int, truncated: flag, cut: flag }),
+  },
+  get_issue: { summary: "Read an issue and its state history", result: ref("Issue") },
+  update_issue: { summary: "Resolve, ignore or reopen an issue", body: object({ state: { ...text, enum: writable } }, "state"), result: ref("Issue") },
   list_runs: {
     summary: "List indexed runs", query: { ...filters, cursor: text },
     result: object({ runs: list(ref("IndexedRun")), nextCursor: cursor }),

@@ -49,6 +49,9 @@ test("v3 preserves inline creation, nested and indexed reads, cursors and JSON e
   await client.calls.listForSession(session.id, run.id);
   assert.equal((await client.sessions.events(session.id, { after: 0 })).nextAfter, 9);
   await client.sessions.history(session.id, { before: "latest" });
+  await client.issues.list({ state: "open", agent: "help" });
+  await client.issues.get("iss_1");
+  await client.issues.update("iss_1", { state: "ignored" });
   assert.deepEqual(requests, [
     ["POST", "/v3/agents", { slug: "help" }, undefined],
     ["POST", "/v3/sessions", { agent: "agent_help" }, undefined],
@@ -60,6 +63,9 @@ test("v3 preserves inline creation, nested and indexed reads, cursors and JSON e
     ["GET", "/v3/sessions/agt_1/runs/run_1/calls", undefined, undefined],
     ["GET", "/v3/sessions/agt_1/events?after=0", undefined, undefined],
     ["GET", "/v3/sessions/agt_1/history?before=latest", undefined, undefined],
+    ["GET", "/v3/issues?state=open&agent=help", undefined, undefined],
+    ["GET", "/v3/issues/iss_1", undefined, undefined],
+    ["PATCH", "/v3/issues/iss_1", { state: "ignored" }, undefined],
   ]);
 });
 

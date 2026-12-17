@@ -77,6 +77,14 @@ describe("camelrun v3", () => {
     assert.equal((await json("sessions", "create", "--data", '{"agent":"help"}')).body.agent, "help");
   });
 
+  it("lists, reads and updates issues", async () => {
+    assert.equal((await json("issues", "list", "--query", "state=open")).path, "/v3/issues?state=open");
+    assert.equal((await json("issues", "get", "iss_1")).path, "/v3/issues/iss_1");
+    assert.deepEqual(await json("issues", "update", "iss_1", "--data", '{"state":"resolved"}'), {
+      path: "/v3/issues/iss_1", method: "PATCH", body: { state: "resolved" },
+    });
+  });
+
   it("starts a session run and fetches calls, history and event pages", async () => {
     assert.deepEqual(await json("sessions", "run", "ticket", "--data", '{"prompt":"Hi"}', "--idempotency-key", "r1"), {
       path: "/v3/sessions/ticket/runs", method: "POST", body: { prompt: "Hi", idempotencyKey: "r1" },

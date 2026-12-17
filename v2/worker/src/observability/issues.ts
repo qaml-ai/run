@@ -10,6 +10,7 @@ import { SQL_TABLE_SPECS, tenantLeaf } from "./sql-tables.ts";
 
 export const ISSUES_DEFAULT_LIMIT = 50;
 export const ISSUES_MAX_LIMIT = 200;
+export const ISSUES_MAX_OFFSET = 10_000;
 export const ISSUES_DEFAULT_WINDOW_DAYS = 7;
 
 type IssueFilters = {
@@ -101,7 +102,7 @@ export function parseIssuesQuery(raw: Raw, now = Date.now()): ParsedIssuesQuery 
   return {
     ...filters, recovered, since, until,
     limit: integer(raw.limit ?? ISSUES_DEFAULT_LIMIT, "limit", 1, ISSUES_MAX_LIMIT),
-    offset: integer(raw.offset ?? 0, "offset", 0, 10_000),
+    offset: integer(raw.offset ?? 0, "offset", 0, ISSUES_MAX_OFFSET),
   };
 }
 
@@ -111,7 +112,7 @@ function sqlLit(value: string): string {
   return `'${value.replaceAll("'", "''")}'`;
 }
 
-function groupKey(row: Record<string, unknown>): string {
+export function groupKey(row: Record<string, unknown>): string {
   return JSON.stringify([row.issue_key, row.layer, row.category, row.tool_name]);
 }
 
@@ -133,10 +134,19 @@ async function coverage(
   });
 }
 
+type Group = Record<string, unknown>;
+type V3Issues = {
+  slug?: string;
+  sessions?: string[];
+  group?: string;
+  state?: string;
+  select(rows: Group[]): Promise<boolean[]>;
+};
+
 // Only the audited ops entry point can omit the tenant predicate. A single aggregate keeps
 // sample ids and text from the same event. Generated tenant, agent and run ids contain no slash.
 async function issueGroups(env: IssuesEnv, q: ParsedIssuesQuery,
-  scope: { ops: false; tenantId: string; oauth?: boolean } | { ops: true; tenantId?: string }) {
+  scope: { ops: false; tenantId: string; oauth?: boolean } | { ops: true; tenantId?: string }, v3?: V3Issues) {
   const since = new Date(q.since).toISOString();
   const until = new Date(q.until).toISOString();
   const filters: Record<string, string> = {};
@@ -145,6 +155,14 @@ async function issueGroups(env: IssuesEnv, q: ParsedIssuesQuery,
   const hideSummary = !scope.ops && scope.oauth;
   const cols = hideSummary ? spec.columns.filter(c => !spec.restricted.includes(c)) : spec.columns;
   const source = scope.ops ? spec.physicalName : tenantLeaf(spec, cols, scope.tenantId) + " AS errors";
+  if (v3?.slug) where += ` AND definition_slug = ${sqlLit(v3.slug)} AND COALESCE(raw_code, '') <> 'analytics_pipeline_failed'`;
+  if (v3?.sessions) where += v3.sessions.length ? ` AND agent_id IN (${v3.sessions.map(sqlLit).join(",")})` : " AND FALSE";
+  if (v3?.group) {
+    const tuple = JSON.parse(v3.group);
+    for (const [i, col] of ["issue_key", "layer", "category", "tool_name"].entries()) {
+      where += ` AND ${col} ` + (tuple[i] == null ? "IS NULL" : "= " + sqlLit(tuple[i]));
+    }
+  }
   if (scope.ops && scope.tenantId !== undefined) where = `tenant_id = ${sqlLit(scope.tenantId)} AND ${where}`;
   for (const field of fields) {
     const value = q[field];
@@ -162,8 +180,12 @@ async function issueGroups(env: IssuesEnv, q: ParsedIssuesQuery,
   const bounds = scope.ops ? "" : `
       (SELECT MIN(ts) FROM ${source}) AS stream_start,
       (SELECT MAX(ts) FROM ${source}) AS stream_end,`;
+  // State is tenant-wide even when the visible counts cover just one agent or time window.
+  const partition = "PARTITION BY issue_key, layer, category, tool_name";
+  const groupedSource = v3 ? `(SELECT *, MAX(ts) OVER (${partition}) AS group_latest,
+    MIN(ts) OVER (${partition}) AS group_first FROM ${source}) AS observed` : source;
   const { rows } = await executeBasinSql(env, `
-    SELECT issue_key, layer, category, tool_name, COUNT(*) AS error_count,${bounds}
+    SELECT issue_key, layer, category, tool_name, COUNT(*) AS error_count,${bounds}${v3 ? " MAX(group_latest) AS latest, MIN(group_first) AS earliest," : ""}
       ${scope.ops ? "SUM(CASE WHEN recovered = false THEN 1 ELSE 0 END)"
         : "COUNT(DISTINCT CASE WHEN run_status = 'failed' AND run_id <> '' THEN run_id END)"} AS failed_run_count,
       SUM(CASE WHEN recovered = true THEN 1 ELSE 0 END) AS recovered_count,
@@ -172,7 +194,7 @@ async function issueGroups(env: IssuesEnv, q: ParsedIssuesQuery,
       ${scope.ops ? `COUNT(DISTINCT tenant_id) AS affected_tenants,
         MAX(tenant_id || '/' || COALESCE(agent_id, '') || '/' || COALESCE(run_id, '') || '/' || COALESCE(error_summary, '')) AS sample`
         : "MIN(raw_code) AS min_raw_code, MAX(raw_code) AS max_raw_code" + (hideSummary ? "" : ", MAX(error_summary) AS sample_summary")}
-    FROM ${source} WHERE ${where}
+    FROM ${groupedSource} WHERE ${where}
     GROUP BY issue_key, layer, category, tool_name
     ORDER BY error_count DESC, last_seen DESC, issue_key ASC, layer, category, tool_name
     LIMIT ${q.limit + 1} OFFSET ${q.offset}`);
@@ -195,10 +217,28 @@ export async function queryOpsCalls(env: IssuesEnv, q: ParsedIssuesQuery, tenant
 }
 
 export async function queryIssues(
-  env: IssuesEnv, tenantId: string, raw: Raw, opts: { publicOrigin?: string; now?: number; oauth?: boolean } = {},
+  env: IssuesEnv, tenantId: string, raw: Raw, opts: { publicOrigin?: string; now?: number; oauth?: boolean; v3?: V3Issues } = {},
 ): Promise<IssuesResponse> {
   const q = parseIssuesQuery(raw, opts.now);
-  const { rows, source, where, since, until, filters } = await issueGroups(env, q, { ops: false, tenantId, oauth: opts.oauth });
+  const scope = { ops: false as const, tenantId, oauth: opts.oauth };
+  const v3 = opts.v3;
+  const scan = v3?.state ? { ...q, limit: ISSUES_MAX_LIMIT, offset: 0 } : q;
+  const result = await issueGroups(env, scan, scope, v3);
+  const { source, where, since, until, filters } = result;
+  let rows = result.rows;
+  if (v3) {
+    // Filter before offset/limit and only fetch examples for the returned groups.
+    const matches: Group[] = [];
+    const skip = v3.state ? q.offset : 0;
+    for (;;) {
+      const keep = await v3.select(rows);
+      matches.push(...rows.filter((_, i) => keep[i]));
+      if (matches.length > skip + q.limit || rows.length <= scan.limit) break;
+      scan.offset += rows.length;
+      rows = (await issueGroups(env, scan, scope, v3)).rows;
+    }
+    rows = matches.slice(skip);
+  }
   const origin = normalizeHostedOrigin(opts.publicOrigin ?? "", env);
   const agents = `${origin}/console/agents`;
   const truncated = rows.length > q.limit;

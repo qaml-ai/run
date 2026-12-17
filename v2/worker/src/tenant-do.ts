@@ -49,6 +49,7 @@ import * as runtime from "./tenant/runtime.ts";
 import * as swarms from "./tenant/swarms.ts";
 import * as taskControl from "./tenant/task-control.ts";
 import * as voice from "./tenant/voice.ts";
+import type { Observation, Change } from "./tenant/issues.ts";
 import type * as v3 from "./tenant/v3.ts";
 
 // Neither channel delivery nor v3 projections belong on the tenant signup path.
@@ -361,6 +362,11 @@ export class TenantDO extends DurableObject<Env> {
   async undoDefinitionApply(slug: string, id: string) {
     const { changeDefinition } = await import("./tenant/definition-improvement.ts");
     return changeDefinition(tenant(this), slug, id);
+  }
+  async issueGroup(id: string) { return (await import("./tenant/issues.ts")).issueGroup(tenant(this), id); }
+  async issueSessions(id: string) { return (await import("./tenant/issues.ts")).issueSessions(tenant(this), id); }
+  async observeIssues(rows: Observation[], detail: boolean, change?: Change) {
+    return (await import("./tenant/issues.ts")).observeIssues(tenant(this), rows, detail, change);
   }
   async getV3Agent(ref: string) { return (await loadV3()).getV3Agent(tenant(this), ref); }
   async listV3Agents() { return (await loadV3()).listV3Agents(tenant(this)); }
