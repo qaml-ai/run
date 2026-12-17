@@ -5,6 +5,7 @@ import { EmptyState, ErrorAlert } from "@/components/common";
 import { PageHeader } from "@/components/page-header";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { EmptyCell, Table, TableBody, TableCell, TableFrame, TableHead, TableMeta, TableName, TableRow } from "@/components/ui/table";
 import { useAgents } from "@/lib/client/agents";
 import { useRead } from "@/lib/client/request";
@@ -79,11 +80,9 @@ function FailedRate({ stats }: { stats: Stats }) {
     <>
       {formatCount(totals.failed)}
       <TableMeta>
-        {change ? (
-          <>{rate} · <Defined tip="Against the 7 days before. Shown only when the change is clear, not noise.">
-            <span className="text-foreground">{change.moved} from {formatPercent(change.previousRate, 1)}</span>
-          </Defined></>
-        ) : `${rate} of runs`}
+        {rate} of runs{change && <>, <Defined tip="Against the 7 days before. Shown only when the change is clear, not noise.">
+          {change.moved} from {formatPercent(change.previousRate, 1)}
+        </Defined></>}
       </TableMeta>
     </>
   );
@@ -115,11 +114,17 @@ function UntitledRow({ count, stats, failed }: { count: number; stats?: Untitled
     <TableRow lines={2} className="hover:bg-transparent">
       <TableCell className="max-w-72">
         <TableName className="w-fit max-w-full">
-          <Defined tip="camelRun makes one each time your code starts a session without naming an agent. Name a saved agent when you create sessions to see them under it.">
-            Untitled agents
-          </Defined>
+          <Tooltip>
+            <TooltipTrigger render={<span tabIndex={0} className="decoration-placeholder cursor-help underline decoration-dotted underline-offset-[3px] outline-none focus-visible:ring-2 focus-visible:ring-ring" />}>
+              Untitled agents
+            </TooltipTrigger>
+            <TooltipContent side="right" className="max-w-72 text-pretty">
+              camelRun makes one each time your code starts a session without naming an agent. Name a saved agent when
+              you create sessions to see them under it.
+            </TooltipContent>
+          </Tooltip>
         </TableName>
-        <TableMeta>{formatCount(count)}, one per session with no agent</TableMeta>
+        <TableMeta>Made for {formatCount(count)} {count === 1 ? "session" : "sessions"} without an agent</TableMeta>
       </TableCell>
       <TableCell><EmptyCell label="Each has its own" /></TableCell>
       {cells}

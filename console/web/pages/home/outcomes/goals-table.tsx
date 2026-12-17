@@ -1,6 +1,7 @@
-import { InlineLink, inlineLinkStyle } from "@/components/obs/inline-link";
+import { inlineLinkStyle } from "@/components/obs/inline-link";
 import { EmptyCell, Table, TableBody, TableCell, TableFrame, TableHead, TableHeader, TableName, TableRow } from "@/components/ui/table";
 import { GOALS_GUIDE } from "@/lib/docs";
+import { WarehouseDown } from "../usage/states";
 import { formatCount } from "@/lib/time-words";
 import { type GoalRow } from "./data";
 import { Bone, GoalWords, LoadError } from "./parts";
@@ -15,7 +16,7 @@ const listing = (names: string[]) => names.length < 2 ? names.join("") : names.s
  */
 export function NoGoals({ agent }: { agent?: string }) {
   return (
-    <TableFrame className="flex min-h-14 flex-wrap items-center gap-x-1.5 gap-y-1 px-4 py-3 text-sm/5">
+    <TableFrame className="flex min-h-14 flex-wrap items-center gap-x-1.5 gap-y-1 px-5 py-3 text-sm/5">
       <span>{agent ? `${agent} has no goals.` : "No goals yet."} Goals are set with the API or your coding tool</span>
       <span aria-hidden="true" className="text-muted-foreground">·</span>
       <a href={GOALS_GUIDE} target="_blank" rel="noreferrer" className={inlineLinkStyle + " focus-visible:ring-ring outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-background"}>
@@ -30,17 +31,8 @@ export function GoalsTable({ rows, loading, failed, unavailable, onRetry, vs, ag
   rows?: GoalRow[]; loading: boolean; failed: boolean; unavailable?: boolean; onRetry: () => void;
   vs: string; agent?: string; when: string; onOpen: (slug: string) => void;
 }) {
-  if (unavailable) {
-    return (
-      <TableFrame className="px-4 py-4">
-        <p role="status" className="text-muted-foreground text-[13px]/5">
-          Goals can't load right now. Your agents are running normally.{" "}
-          <InlineLink onClick={() => void onRetry()}>Try again</InlineLink>
-        </p>
-      </TableFrame>
-    );
-  }
-  if (failed) return <TableFrame className="px-4 py-4"><LoadError what="your goals" onRetry={onRetry} /></TableFrame>;
+  if (unavailable) return <WarehouseDown what="Goals" onRetry={() => void onRetry()} height={120} />;
+  if (failed) return <TableFrame className="px-5 py-4"><LoadError what="your goals" onRetry={onRetry} /></TableFrame>;
   if (loading || !rows) {
     return (
       <TableFrame className="flex flex-col gap-3 px-3 py-4">
@@ -53,7 +45,7 @@ export function GoalsTable({ rows, loading, failed, unavailable, onRetry, vs, ag
   const shown = rows.filter(r => !quiet.includes(r));
   if (!shown.length) {
     return (
-      <TableFrame className="flex min-h-14 items-center px-4 py-3 text-sm/5">
+      <TableFrame className="flex min-h-14 items-center px-5 py-3 text-sm/5">
         <span>{agent} didn't reach {yourGoals(rows.length)} {when}.</span>
       </TableFrame>
     );

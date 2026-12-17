@@ -16,6 +16,7 @@ import { ranges, rangeWindow, useHomeState, type HomeState, type Range } from "@
 import { HOME_TABS, type HomeTab } from "@/lib/nav";
 import { formatDayLabel, formatDayRange } from "@/lib/time-words";
 import { cn, lazyNamed } from "@/lib/utils";
+import { isUntitledAgent } from "@/pages/agents-next/untitled";
 
 const tabs = {
   overview: lazyNamed(() => import("./overview"), "OverviewTab"),
@@ -89,6 +90,7 @@ function RangeMenu({ state, trigger }: MenuProps) {
 }
 
 function AgentMenu({ state, trigger, slugs, missing }: MenuProps & { slugs: string[]; missing: boolean }) {
+  // Untitled agents (one per session started without an agent) would bury the real ones; a link can still name one.
   return (
     <DropdownMenu>
       <DropdownMenuTrigger ref={trigger} render={<Button variant="outline" className="font-normal data-popup-open:border-strong" />}>
@@ -112,6 +114,7 @@ export function HomePage({ team }: { team?: string }) {
   const agents = useAgents();
   const slugs = !agents.loading && !agents.error ? agents.data?.map(a => a.slug).sort((a, b) => a.localeCompare(b, "en-US")) : undefined;
   const missing = !!state.agent && !!slugs && !slugs.includes(state.agent);
+  const menuSlugs = agents.data && slugs ? slugs.filter(slug => !agents.data!.some(a => a.slug === slug && isUntitledAgent(a))) : [];
   const { data: count, error, loading } = useIssueCount(state.window, state.agent);
   const connect = useMcpConnect();
   // Use the v2 definition slug grammar and a successful list read. The URL alone is untrusted.
@@ -130,7 +133,7 @@ export function HomePage({ team }: { team?: string }) {
         className="sm:max-md:flex-col"
         actions={<>
           <RangeMenu state={state} trigger={rangeTrigger} />
-          <AgentMenu state={state} trigger={agentTrigger} slugs={slugs ?? []} missing={missing} />
+          <AgentMenu state={state} trigger={agentTrigger} slugs={menuSlugs} missing={missing} />
           <CopyAsPrompt prompt={prompt} />
         </>}
       />

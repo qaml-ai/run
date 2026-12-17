@@ -85,8 +85,8 @@ export function OutcomesTab({ state }: { state: HomeState }) {
   // read as failure.
   const counted = [...new Set(active.map(r => r.current.eligible))];
   const goalsNote = counted.length === 1 && counted[0] !== undefined
-    ? `Each share is out of all ${formatCount(counted[0])} people with a run ${when}, including people who never tried for that goal, so compare it with its change.`
-    : "Each share is out of the people a goal applies to, including people who never tried for it, so compare it with its change.";
+    ? `Each share is out of all ${formatCount(counted[0])} people with a run ${when}, and most never try every goal, so watch the change more than the size.`
+    : "Each share is out of the people a goal applies to, and most never try every goal, so watch the change more than the size.";
   const then = thenWords(state);
   const openRuns = (filters: Omit<RunsFilter, "since" | "until">) =>
     openRunsDrawer({ since: window.since, until: window.until, agent, ...filters });
@@ -106,7 +106,7 @@ export function OutcomesTab({ state }: { state: HomeState }) {
         </Section>
       ) : hasGoals && rows && !rows.length ? (
         <Section title="Goals">
-          <TableFrame className="flex min-h-14 items-center px-4 py-3 text-sm/5">
+          <TableFrame className="flex min-h-14 items-center px-5 py-3 text-sm/5">
             <span>
               {totals.data?.current.runs
                 ? `${agent ? `${agent}'s runs` : "Runs"} ${when} aren't tied to a person, so there's no one to count toward goals.`

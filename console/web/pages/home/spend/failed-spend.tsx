@@ -29,7 +29,7 @@ export function FailedSpendTable({ data, state }: { data: FailedSpend; state: Pi
           <TableRow className="hover:bg-transparent">
             <TableHead>Cause</TableHead>
             <TableHead numeric className="w-[14%]">Failed runs</TableHead>
-            <TableHead numeric className="w-[18%]"><Defined tip="This cause's part of what all failed runs cost, so the column adds up to 100%.">Share</Defined></TableHead>
+            <TableHead numeric className="w-[18%]"><Defined tip="This cause's part of what all failed runs cost, so the column adds up to 100%.">Share of spend</Defined></TableHead>
             <TableHead numeric className="w-[16%]">Spend</TableHead>
           </TableRow>
         </TableHeader>

@@ -18,6 +18,7 @@ type Row = {
 
 function tooltipText(row: Row) {
   if (row.people === null) return `${row.label} · not counted`;
+  if (row.label === "Today") return tooltipText({ ...row, label: "Today so far" });
   if (!row.people) return `${row.label} · no one had a run`;
   if (row.rate === null) return `${row.label} · ${plural(row.reached ?? 0, "person", "people")} reached a goal`;
   return `${row.label} · ${formatShare(row.rate)} of that day's ${plural(row.people, "person", "people")} reached a goal`;
@@ -66,7 +67,10 @@ function Chart({ daily, now, highlight, onPick }: {
     if (cx == null || cy == null || !payload || payload[series] == null) return <g />;
     const big = highlight?.includes(payload.day) && series === "current";
     const size = big ? 8 : 6;
-    return <rect x={cx - size / 2} y={cy - size / 2} width={size} height={size} fill={tone} opacity={faded(payload.day) ? 0.35 : 1} />;
+    // Today is still filling in (and some goals land a day later): a hollow square, never a settled point.
+    const open = payload.label === "Today";
+    return <rect x={cx - size / 2 + (open ? 0.75 : 0)} y={cy - size / 2 + (open ? 0.75 : 0)} width={size - (open ? 1.5 : 0)} height={size - (open ? 1.5 : 0)}
+      fill={open ? "var(--card)" : tone} stroke={open ? tone : undefined} strokeWidth={open ? 1.5 : undefined} opacity={faded(payload.day) ? 0.35 : 1} />;
   };
   return (
     <ObsChart config={{ current: { color: TONES.ink }, previous: { color: TONES.muted } }} height={176}
@@ -158,8 +162,8 @@ export function GoalsReached({ daily, dailyState, totals, totalsState, when, the
     const typical = typicalDay(daily);
     figures = (
       <dl className="w-full divide-y">
-        <Fig label={when.charAt(0).toUpperCase() + when.slice(1)} value={formatShare(c.rate)}
-          note={[of, change].filter(Boolean).join(", ")} />
+        <Fig label="Reached a goal at least once" value={formatShare(c.rate)}
+          note={[of && `${of} ${when}`, change].filter(Boolean).join(", ")} />
         {typical !== undefined && <Fig label="On a typical day" value={formatShare(typical)} note="of that day's people" />}
       </dl>
     );

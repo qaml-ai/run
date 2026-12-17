@@ -44,9 +44,9 @@ describe("Usage and Spend wording", () => {
     expect(changeCell(20, null)).toEqual({ text: "New", direction: "new" });
     expect(changeCell(20, undefined)).toEqual({ text: "New", direction: "new" });
     expect(changeCell(20, 0)).toEqual({ text: "New", direction: "new" });
-    expect(changeCell(0, 0)).toEqual({ text: "0%", direction: "same" });
-    expect(changeCell(1_000, 1_000)).toEqual({ text: "0%", direction: "same" });
-    expect(changeCell(996, 1_000)).toEqual({ text: "0%", direction: "same" });
+    expect(changeCell(0, 0)).toEqual({ text: "Same", direction: "same" });
+    expect(changeCell(1_000, 1_000)).toEqual({ text: "Same", direction: "same" });
+    expect(changeCell(996, 1_000)).toEqual({ text: "Same", direction: "same" });
     expect(changeCell(1_126, 1_000)).toEqual({ text: "13%", direction: "up" });
     expect(changeCell(974, 1_000)).toEqual({ text: "3%", direction: "down" });
   });

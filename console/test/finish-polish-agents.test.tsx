@@ -104,8 +104,8 @@ it("compares failure rates only for a clear change between two complete windows"
     const row = screen.getByRole("link", { name: slug }).closest("tr")!;
     return within(row).getAllByRole("cell")[4].querySelector('[data-slot="table-meta"]')?.textContent;
   };
-  expect(failed("rising")).toBe("25.0% · up from 2.0%");
-  expect(failed("falling")).toBe("2.0% · down from 25.0%");
+  expect(failed("rising")).toBe("25.0% of runs, up from 2.0%");
+  expect(failed("falling")).toBe("2.0% of runs, down from 25.0%");
   expect(failed("steady")).toBe("12.0% of runs");
   expect(failed("partial")).toBe("30.0% of runs");
   expect(summaries).toHaveLength(8);
@@ -116,7 +116,7 @@ it.each([true, false])("groups generated agents in one SQL row, with a renamed a
   const title = await screen.findByText("Untitled agents", undefined, loaded);
   const table = within(title.closest("table")!);
   const row = within(title.closest("tr")!);
-  expect(row.getByText("2, one per session with no agent")).toBeTruthy();
+  expect(row.getByText("Made for 2 sessions without an agent")).toBeTruthy();
   await row.findByText("$6.00");
   const [, , sessions, runs, failed, , perSession, spend] = row.getAllByRole("cell");
   expect([sessions, runs, perSession, spend].map(cell => cell.textContent)).toEqual(["2", "4", "$3.00", "$6.00"]);

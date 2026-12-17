@@ -56,7 +56,7 @@ export function unusualSpend(daily: Daily | undefined, totals: PeriodTotals | un
   if (high && days.length === 1 && usualRuns) {
     // One day: what that day did, against its own usual, never the range's change.
     const [day] = days;
-    if (day.runs > usualRuns.high) why = `: ${formatCount(day.runs)} runs (usually ${usualWords(usualRuns, "count")})`;
+    if (day.runs > usualRuns.high) why = `, with ${formatCount(day.runs)} runs (usually ${usualWords(usualRuns, "count")})`;
     else {
       why = `, with a usual number of runs, so its runs cost more`;
       by = "model";
@@ -129,7 +129,7 @@ function SpendCard({ state, daily, totals, hover }: {
   );
   let chart: ReactNode;
   if (daily.unavailable) {
-    chart = <WarehouseDown what="Spend a day, where it went and spend on failed runs" onRetry={daily.reload} height={CHART_HEIGHT}
+    chart = <WarehouseDown what="Daily spend and its breakdowns" onRetry={daily.reload} height={CHART_HEIGHT}
       kept={totals.data?.source === "runIndex" ? "The total above comes straight from your runs." : undefined} />;
   } else if (daily.error) {
     chart = <LoadError what="Spend a day" error={daily.error} onRetry={daily.reload} />;
