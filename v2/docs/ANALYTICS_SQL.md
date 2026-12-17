@@ -52,7 +52,29 @@ explicitly, give them distinct names with `AS`, such as `runs.run_id AS terminal
 `calls.run_id AS call_run_id`. Use this approach inside a subquery when you need to refer
 to those columns by name in the outer query.
 
-## Tables and columns
+## Choose a SQL schema
+
+Omit `schemaVersion` or set it to `"v2"` for the columns below. Send `"v3"` in the
+same JSON body on HTTP or MCP to use the following names, including in `SELECT *`.
+The stored `schema_version` column still identifies the record format.
+
+| v2 column | v3 column | Tables | Meaning |
+| --- | --- | --- | --- |
+| `agent_id` | `session_id` | All six | Session ID (`agt_…`). In `errors`, `events` and `admission_events`, values without the session prefix become NULL. These include vendor names, funding surfaces and customer-supplied keys. |
+| `definition_slug` | `agent` | `runs`, `calls`, `errors` | Recorded Agent slug when available. No opaque Agent ID is stored. |
+| `agent_ms` | `session_ms` | `runs` | Same elapsed milliseconds as in v2. |
+
+All other columns and table names stay the same. Join on both session and run IDs.
+Select both under their v3 names for a `consoleUrl` that opens that run in its session.
+
+```json
+{
+  "schemaVersion": "v3",
+  "sql": "SELECT r.session_id, r.run_id, r.agent, r.session_ms, c.call_id FROM runs r JOIN calls c ON r.session_id = c.session_id AND r.run_id = c.run_id LIMIT 25"
+}
+```
+
+## Tables and columns (v2)
 
 Use the short table names below. The server supplies the schema and selects only rows with the
 authenticated tenant ID. Each reference has its own filter, including references in subqueries.

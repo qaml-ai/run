@@ -53,8 +53,8 @@ test("SQL reference lists the exposed columns and its examples pass the OAuth gu
   assert.ok(examples.length > 0);
   for (const [, language, example] of examples) {
     const input = language === "json" ? JSON.parse(example) : { sql: example };
-    const { sql, limit } = observabilityToolSchemas.query_sql.parse(input);
-    guardAndRewriteSql(sql, { tenantId: "example", oauth: true, maxLimit: limit });
+    const { sql, limit, schemaVersion } = observabilityToolSchemas.query_sql.parse(input);
+    guardAndRewriteSql(sql, { tenantId: "example", oauth: true, maxLimit: limit, schemaVersion });
   }
 });
 
@@ -336,6 +336,35 @@ test("guardAndRewriteSql allows OAuth spend expressions while keeping free-form 
       `Expected OAuth 403 forbidden for: ${sql}`,
     );
   }
+});
+
+test("v3 projects tenant columns without exposing internal identities or OAuth diagnostics", async t => {
+  const authToken = crypto.randomUUID();
+  const basin = await startBasinSqlStandin({ authToken });
+  t.after(() => basin.close());
+  const env = { BASIN_SQL_ENDPOINT: basin.url, BASIN_SQL_WAREHOUSE: basin.warehouse, BASIN_SQL_AUTH_TOKEN: authToken };
+  const opts = { defaultSchemaVersion: "v3", oauth: true } as const;
+  for (const spec of Object.values(SQL_TABLE_SPECS)) {
+    const query = { sql: "SELECT * FROM " + spec.logicalName };
+    const v3 = await executeAnalyticsSql(env, "ours", query, opts);
+    const renamed: Record<string, string> = { agent_id: "session_id", definition_slug: "agent", agent_ms: "session_ms" };
+    assert.deepEqual(v3.columns.map(c => c.name), spec.columns.filter(c => !spec.restricted.includes(c)).map(c => renamed[c] ?? c));
+    const v2 = await executeAnalyticsSql(env, "ours", { ...query, schemaVersion: "v2" }, opts);
+    assert.ok(v2.columns.some(c => c.name === "agent_id"));
+  }
+  basin.ingestErrors(["anthropic", "funding:api", "agt_real"].map(agent_id => ({
+    tenant_id: "ours", agent_id, ts: new Date(0).toISOString(),
+  })));
+  basin.ingestRuns([{ event: "customer_event", tenant_id: "ours", agent_id: "support", ts: new Date(0).toISOString() }]);
+  const events = await executeAnalyticsSql(env, "ours", { sql: "SELECT session_id FROM events" }, opts);
+  assert.deepEqual(events.rows, [{ session_id: null }]);
+  const result = await executeAnalyticsSql(env, "ours", { sql: "SELECT session_id FROM errors" }, opts);
+  assert.deepEqual(result.rows.map(r => r.session_id).sort(), ["agt_real", null, null]);
+  for (const row of result.rows.filter(r => !r.session_id)) assert.equal(row.consoleUrl, undefined);
+  for (const [sql, code] of [["SELECT agent_id FROM calls", "sql_query_rejected"], ["SELECT extra FROM runs", "forbidden"]]) {
+    await assert.rejects(executeAnalyticsSql(env, "ours", { sql }, opts), { code });
+  }
+  await assert.rejects(executeAnalyticsSql(env, "ours", { sql: "SELECT * FROM runs", schemaVersion: null }), { code: "invalid_request" });
 });
 
 test("nested and joined queries bind every physical table to the tenant, including shadowed names", async t => {
@@ -711,6 +740,17 @@ test("E2E Worker -> SQL tenant isolation, v7 event coverage, byte/row caps, and 
     assert.equal(http.json.rows[0]["runs.run_id"], runId);
     assert.equal(http.json.rows[0]["calls.run_id"], runId);
     assert.equal(http.json.rows[0]["calls.ok"], true);
+    const v3 = {
+      schemaVersion: "v3",
+      sql: "SELECT r.session_id, r.run_id, r.agent, r.user_id, r.session_ms FROM runs r JOIN calls c ON r.session_id = c.session_id AND r.run_id = c.run_id WHERE r.agent = 'support'",
+    };
+    const sessions = await req("POST", "/v2/analytics/sql", v3);
+    assert.equal(sessions.status, 200);
+    assert.deepEqual(sessions.json.rows, Array(2).fill({
+      session_id: agentId, run_id: runId, agent: "support", user_id: "usr_alice", session_ms: null,
+      consoleUrl: `${origin}/console/agents/${agentId}/runs?run=${runId}`,
+    }));
+    assert.deepEqual((await call("query_sql", v3)).json.rows, sessions.json.rows);
     const ambiguous = { sql: join.sql.replace("*", "run_id") };
     const badHttp = await req("POST", "/v2/analytics/sql", ambiguous);
     const badMcp = await call("query_sql", ambiguous);

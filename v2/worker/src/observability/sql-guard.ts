@@ -1,7 +1,7 @@
 import { SQL_MAX_LIMIT, SQL_MAX_QUERY_CHARS } from "../../../shared/observability.ts";
 import { apiError } from "../lib/error-codes.ts";
 import { redactSecretPatterns } from "../lib/secret-patterns.ts";
-import { type ALL_TENANTS, getSqlTableSpec, SQL_TABLE_SPECS, tenantLeaf, type LogicalSqlTableName as Table } from "./sql-tables.ts";
+import { type ALL_TENANTS, getSqlTableSpec, sqlColumn, type SqlSchemaVersion, SQL_TABLE_SPECS, tenantLeaf, type LogicalSqlTableName as Table } from "./sql-tables.ts";
 
 export const SQL_DEFAULT_LIMIT = 100;
 export { SQL_MAX_LIMIT, SQL_MAX_QUERY_CHARS };
@@ -11,6 +11,7 @@ export interface GuardedSqlOptions {
   defaultLimit?: number;
   maxLimit?: number;
   oauth?: boolean;
+  schemaVersion?: SqlSchemaVersion;
 }
 export interface GuardedSqlResult {
   sql: string;
@@ -327,11 +328,11 @@ export function guardAndRewriteSql(rawSql: string, opts: GuardedSqlOptions): Gua
         const spec = getSqlTableSpec(name) ??
           reject(`Unknown table '${name}'. Use one of: ${[...Object.keys(SQL_TABLE_SPECS), ...ctes.keys()].join(", ")}.`);
         refs.add(spec.logicalName);
-        cols = new Map(spec.columns.map(c => [c, spec.restricted.includes(c)]));
+        cols = new Map(spec.columns.map(c => [sqlColumn(c, opts.schemaVersion), spec.restricted.includes(c)]));
         render = () => tenantLeaf(spec, spec.columns.filter(c => {
           if (name === "runs" && !needsIndex && (c === "user_id" || c === "goal_hits")) return false;
           return !oauth || !spec.restricted.includes(c);
-        }), opts.tenantId);
+        }), opts.tenantId, opts.schemaVersion);
       }
       scope.set(a, cols);
       return () => render() + " AS " + a;

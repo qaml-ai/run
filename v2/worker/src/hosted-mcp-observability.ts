@@ -75,6 +75,7 @@ export const observabilityToolSchemas = {
     offset: z.number().int().min(0).max(10_000).optional(),
   }),
   query_sql: z.strictObject({
+    schemaVersion: z.enum(["v2", "v3"]).optional().describe("Default v2. v3 uses session_id, agent (slug) and session_ms."),
     sql: z.string().min(1).max(SQL_MAX_QUERY_CHARS).describe("SELECT or WITH over runs, calls, errors, admission_events, outcomes or events."),
     limit: z.number().int().min(1).max(SQL_MAX_LIMIT).optional(),
   }),
