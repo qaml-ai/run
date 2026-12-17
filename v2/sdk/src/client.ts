@@ -18,7 +18,7 @@ import {
 export const DEFAULT_BASE_URL = "https://run.camelai.com";
 
 /** `process.env` where there is one (Node, Bun, Deno); nothing in browsers and Workers. */
-function readEnv(): Record<string, string | undefined> {
+export function readEnv(): Record<string, string | undefined> {
   const proc = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process;
   return proc?.env ?? {};
 }
@@ -124,7 +124,7 @@ async function withRetry<T>(fn: () => Promise<T>, opts: { maxRetries?: number; s
   }
 }
 
-async function throwHttpError(res: ResponseLike, fallbackPath: string): Promise<never> {
+export async function throwHttpError(res: ResponseLike, fallbackPath: string): Promise<never> {
   const raRaw = res.headers.get("retry-after")?.trim();
   const raSecs = raRaw ? Number(raRaw) : NaN;
   const raDate = raRaw && !Number.isFinite(raSecs) ? Date.parse(raRaw) : NaN;

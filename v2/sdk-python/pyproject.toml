@@ -42,6 +42,9 @@ packages = ["src/camelai_run"]
 [tool.hatch.build.targets.sdist]
 include = ["src/camelai_run", "tests", "README.md", "CHANGELOG.md", "LICENSE", "pyproject.toml"]
 
+[tool.hatch.build.targets.sdist.force-include]
+"../../docs/v3/openapi.json" = "tests/v3-openapi.json"
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"

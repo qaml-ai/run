@@ -2,7 +2,10 @@
 const assert = require("node:assert/strict");
 const { CamelRun } = require("@camelai/run");
 
+const { CamelRunV3 } = require("@camelai/run/v3");
+
 (async () => {
+  assert.equal((await new CamelRunV3().sessions.get("smoke")).state, "idle");
   const client = new CamelRun();
   const agent = await client.agents.upsert("smoke-cjs", {});
   const run = await agent.run("cjs");

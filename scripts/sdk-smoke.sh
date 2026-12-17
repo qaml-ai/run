@@ -38,7 +38,7 @@ echo "stub at $CAMELRUN_URL"
 echo "== TypeScript: npm install the tarballs into a clean project"
 mkdir -p "$OUT/ts" && cd "$OUT/ts"
 npm init -y >/dev/null
-# Both at once: the CLI's @camelai/run ^2.0.0 is satisfied by the local tarball, not the registry.
+# Both at once: the CLI's @camelai/run ^2.1.0 is satisfied by the local tarball, not the registry.
 npm install --no-audit --no-fund "$OUT"/dist/camelai-run-*.tgz "$OUT"/dist/camelai-camelrun-*.tgz >/dev/null
 cp "$ROOT/scripts/sdk-smoke/smoke.mjs" "$ROOT/scripts/sdk-smoke/smoke.cjs" .
 node smoke.mjs
@@ -46,6 +46,7 @@ node smoke.cjs
 echo "== CLI from the tarball"
 CLI="$OUT/ts/node_modules/.bin/camelrun"
 "$CLI" --version
+"$CLI" v3 sessions get smoke --json | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>require("node:assert/strict").equal(JSON.parse(s).id,"agt_smoke"))'
 "$CLI" agents upsert cli-smoke --instructions "Be brief." >/dev/null
 [[ "$("$CLI" run cli-smoke hello --json | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).text))')" == "echo: hello" ]]
 "$CLI" stream cli-smoke streamed | tail -1 | grep -q '"type":"run"'

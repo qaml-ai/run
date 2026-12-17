@@ -1,0 +1,218 @@
+"""Opt-in v3 REST clients. Methods match OpenAPI operation IDs and return JSON objects."""
+
+from __future__ import annotations
+
+from typing import Any, Coroutine, Callable, Generic, Literal, TypeVar
+
+import httpx
+
+from . import _base as b
+from ._async_client import AsyncCamelRun as _AsyncTransport
+from ._client import CamelRun as _Transport
+from ._errors import CamelRunError as CamelRunError
+
+SessionState = Literal["active", "waiting", "idle", "deleting"]
+_Json = dict[str, Any]
+_Result = TypeVar("_Result")
+
+
+def _segment(value: str) -> str:
+    if not value or any(ord(c) < 32 for c in value) or value in (".", "..") or "/" in value or "\\" in value:
+        raise CamelRunError("Invalid path parameter", code="invalid_request")
+    return b.seg(value)
+
+
+class _Operations(Generic[_Result]):
+    """Share the v3 operation list between synchronous and asynchronous HTTP transports."""
+
+    def __init__(self, request: Callable[..., _Result]) -> None:
+        self._request = request
+
+    def _send(self, method: str, path: str, fields: _Json) -> _Result:
+        options = {b.camel(key): value for key, value in fields.items()}
+        if method in ("GET", "DELETE"):
+            return self._request(method, path, params=b.compact(options))
+        # Preserve explicit nulls on writes (e.g. clearing a spend limit).
+        headers = {}
+        if path == "/v3/sessions" and "idempotencyKey" in options:
+            retry_key = options.pop("idempotencyKey")
+            if retry_key is not None:
+                headers["Idempotency-Key"] = retry_key
+        return self._request(method, path, json=options, headers=headers)
+
+    def create_agent(self, slug: str, **options: Any) -> _Result:
+        return self._send("POST", "/v3/agents", dict(options, slug=slug))
+
+    def list_agents(self) -> _Result:
+        return self._send("GET", "/v3/agents", {})
+
+    def get_agent(self, agent: str) -> _Result:
+        return self._send("GET", f"/v3/agents/{_segment(agent)}", {})
+
+    def replace_agent(self, agent: str, **options: Any) -> _Result:
+        return self._send("PUT", f"/v3/agents/{_segment(agent)}", options)
+
+    def update_agent(self, agent: str, **options: Any) -> _Result:
+        return self._send("PATCH", f"/v3/agents/{_segment(agent)}", options)
+
+    def delete_agent(self, agent: str) -> _Result:
+        return self._send("DELETE", f"/v3/agents/{_segment(agent)}", {})
+
+    def create_session(
+        self, *, agent: str | None = None, key: str | None = None,
+        idempotency_key: str | None = None, **options: Any,
+    ) -> _Result:
+        """Omit agent to create a new Untitled agent alongside the session."""
+        options.update(b.compact({"agent": agent, "key": key, "idempotencyKey": idempotency_key}))
+        return self._send("POST", "/v3/sessions", options)
+
+    def list_sessions(self, *, state: SessionState | None = None, **options: Any) -> _Result:
+        return self._send("GET", "/v3/sessions", dict(options, state=state))
+
+    def get_session(self, session: str) -> _Result:
+        return self._send("GET", f"/v3/sessions/{_segment(session)}", {})
+
+    def delete_session(self, session: str, **options: Any) -> _Result:
+        return self._send("DELETE", f"/v3/sessions/{_segment(session)}", options)
+
+    def get_session_deletion(self, session: str) -> _Result:
+        return self._send("GET", f"/v3/sessions/{_segment(session)}/deletion", {})
+
+    def update_session_model(self, session: str, **options: Any) -> _Result:
+        return self._send("PATCH", f"/v3/sessions/{_segment(session)}/model", options)
+
+    def update_session_spend_limit(self, session: str, **options: Any) -> _Result:
+        return self._send("PATCH", f"/v3/sessions/{_segment(session)}/spend-limit", options)
+
+    def ensure_session_repo(self, session: str) -> _Result:
+        return self._send("PUT", f"/v3/sessions/{_segment(session)}/repo", {})
+
+    def send_message(self, session: str, prompt: str, **options: Any) -> _Result:
+        return self._send("POST", f"/v3/sessions/{_segment(session)}/messages", dict(options, prompt=prompt))
+
+    def start_run(self, session: str, prompt: str, **options: Any) -> _Result:
+        return self._send("POST", f"/v3/sessions/{_segment(session)}/runs", dict(options, prompt=prompt))
+
+    def list_session_runs(self, session: str) -> _Result:
+        return self._send("GET", f"/v3/sessions/{_segment(session)}/runs", {})
+
+    def get_session_run(self, session: str, run_id: str, **options: Any) -> _Result:
+        return self._send("GET", f"/v3/sessions/{_segment(session)}/runs/{_segment(run_id)}", options)
+
+    def list_session_calls(self, session: str, run_id: str, **options: Any) -> _Result:
+        return self._send("GET", f"/v3/sessions/{_segment(session)}/runs/{_segment(run_id)}/calls", options)
+
+    def get_session_run_artifacts(self, session: str, run_id: str, **options: Any) -> _Result:
+        return self._send("GET", f"/v3/sessions/{_segment(session)}/runs/{_segment(run_id)}/artifacts", options)
+
+    def cancel_session_run(self, session: str, run_id: str) -> _Result:
+        return self._send("POST", f"/v3/sessions/{_segment(session)}/runs/{_segment(run_id)}/cancel", {})
+
+    def replay_run(self, session: str, run_id: str, **options: Any) -> _Result:
+        return self._send("POST", f"/v3/sessions/{_segment(session)}/runs/{_segment(run_id)}/replay", options)
+
+    def abort_session(self, session: str, **options: Any) -> _Result:
+        return self._send("POST", f"/v3/sessions/{_segment(session)}/abort", options)
+
+    def list_events(self, session: str, **options: Any) -> _Result:
+        return self._send("GET", f"/v3/sessions/{_segment(session)}/events", options)
+
+    def get_history(self, session: str, **options: Any) -> _Result:
+        return self._send("GET", f"/v3/sessions/{_segment(session)}/history", options)
+
+    def import_history(self, session: str, **options: Any) -> _Result:
+        return self._send("POST", f"/v3/sessions/{_segment(session)}/import-history", options)
+
+    def compact_session(self, session: str, **options: Any) -> _Result:
+        return self._send("POST", f"/v3/sessions/{_segment(session)}/compact", options)
+
+    def reset_context(self, session: str, **options: Any) -> _Result:
+        return self._send("POST", f"/v3/sessions/{_segment(session)}/reset-context", options)
+
+    def fork_session(self, session: str, **options: Any) -> _Result:
+        return self._send("POST", f"/v3/sessions/{_segment(session)}/fork", options)
+
+    def list_inputs(self, session: str) -> _Result:
+        return self._send("GET", f"/v3/sessions/{_segment(session)}/inputs", {})
+
+    def answer_input(self, session: str, input_id: str, **options: Any) -> _Result:
+        return self._send("POST", f"/v3/sessions/{_segment(session)}/inputs/{_segment(input_id)}", options)
+
+    def create_schedule(self, session: str, **options: Any) -> _Result:
+        return self._send("POST", f"/v3/sessions/{_segment(session)}/schedules", options)
+
+    def list_schedules(self, session: str) -> _Result:
+        return self._send("GET", f"/v3/sessions/{_segment(session)}/schedules", {})
+
+    def delete_schedule(self, session: str, schedule_id: str) -> _Result:
+        return self._send("DELETE", f"/v3/sessions/{_segment(session)}/schedules/{_segment(schedule_id)}", {})
+
+    def dream(self, session: str) -> _Result:
+        return self._send("POST", f"/v3/sessions/{_segment(session)}/dream", {})
+
+    def run_stateless(self, input: str, **options: Any) -> _Result:
+        return self._send("POST", "/v3/runs", dict(options, input=input))
+
+    def list_runs(self, **options: Any) -> _Result:
+        return self._send("GET", "/v3/runs", options)
+
+    def summarize_runs(self, **options: Any) -> _Result:
+        return self._send("GET", "/v3/runs/summary", options)
+
+    def get_run(self, run_id: str, **options: Any) -> _Result:
+        return self._send("GET", f"/v3/runs/{_segment(run_id)}", options)
+
+    def list_calls(self, run_id: str, **options: Any) -> _Result:
+        return self._send("GET", f"/v3/runs/{_segment(run_id)}/calls", options)
+
+    def get_run_artifacts(self, run_id: str, **options: Any) -> _Result:
+        return self._send("GET", f"/v3/runs/{_segment(run_id)}/artifacts", options)
+
+    def cancel_run(self, run_id: str) -> _Result:
+        return self._send("POST", f"/v3/runs/{_segment(run_id)}/cancel", {})
+
+
+class CamelRun(_Operations[_Json]):
+    """Synchronous v3 client. Defaults to CAMELRUN_API_KEY."""
+
+    def __init__(
+        self,
+        api_key: str | None = None,
+        base_url: str = b.DEFAULT_BASE_URL,
+        timeout: b.TimeoutTypes = b.DEFAULT_TIMEOUT,
+        http_client: httpx.Client | None = None,
+    ) -> None:
+        self._transport = _Transport(api_key, base_url, timeout, http_client)
+        super().__init__(self._transport._request)
+
+    def close(self) -> None:
+        self._transport.close()
+
+    def __enter__(self) -> CamelRun:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
+
+
+class AsyncCamelRun(_Operations[Coroutine[Any, Any, _Json]]):
+    """Asynchronous v3 client. Await each operation."""
+
+    def __init__(
+        self,
+        api_key: str | None = None,
+        base_url: str = b.DEFAULT_BASE_URL,
+        timeout: b.TimeoutTypes = b.DEFAULT_TIMEOUT,
+        http_client: httpx.AsyncClient | None = None,
+    ) -> None:
+        self._transport = _AsyncTransport(api_key, base_url, timeout, http_client)
+        super().__init__(self._transport._request)
+
+    async def aclose(self) -> None:
+        await self._transport.aclose()
+
+    async def __aenter__(self) -> AsyncCamelRun:
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        await self.aclose()

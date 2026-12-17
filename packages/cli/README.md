@@ -22,6 +22,33 @@ The default model is `azure/gpt-6-luna` (`agents upsert` without `--model` uses 
 Output is JSON when stdout is not a terminal (or with `--json`; `stream --json` prints one event per line, then
 `{"type":"run","run":…}`). Exit code 2 means the run waits on a person; 3 means a task is still running.
 
+## Opt in to v3
+
+Put `v3` first, before any options. Use the same login, URL and environment variables.
+An agent holds defaults. A session has its own history, files and runs. Existing v2
+agent keys and `agt_` IDs work as session identifiers.
+
+```sh
+camelrun v3 agents create --data '{"slug":"help","instructions":"Be brief."}'
+camelrun v3 sessions create --data '{"agent":"help","key":"ticket-41"}'
+camelrun v3 sessions message ticket-41 --data '{"prompt":"Hello","wait":true}'
+camelrun v3 sessions history ticket-41 --query limit=10
+camelrun v3 sessions events ticket-41 --query after=0
+camelrun v3 sessions list --query agent=help --query state=waiting
+camelrun v3 runs calls "$RUN_ID"
+camelrun v3 --help
+```
+
+Omit `agent` to create a new Untitled agent inline, for example
+`camelrun v3 sessions create --data '{"key":"draft","instructions":"Check spelling."}'`.
+Use `--idempotency-key` to retry session creation or a session message or run.
+Use `--config file.json` instead of `--data` for a JSON file. Repeat `--query name=value`
+for filters and cursors. Deletes require `--yes`.
+
+Each command makes one [v3 REST](https://github.com/qaml-ai/run/blob/main/docs/v3/README.md)
+request and prints JSON, omitting the top-level `sessionToken`. Exit 0 means the
+request succeeded. Check the run's `status` for its outcome. A request error exits 1.
+
 ## Hand work from a coding agent to the cloud
 
 Connect Claude Code, Codex or OpenCode to the hosted MCP server, `https://run.camelai.com/mcp`. `install` prints the

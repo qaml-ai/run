@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Opt in to v3 with `camelai_run.v3.CamelRun` or `AsyncCamelRun`. Both expose all 42 REST
+  operations, including inline session creation, runs, calls, JSON events and history.
+  Existing imports still use v2.
+
 - `agents.upsert(key, ..., create_only=True)` sends `If-None-Match: *`: it only creates, and raises a `412`
   `CamelRunError` (`agent_exists`) when the key is taken, changing nothing.
   A server from before this option (an older self-hosted deploy) ignores the header and upserts.

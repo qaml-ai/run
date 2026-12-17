@@ -33,6 +33,16 @@
         "default": "./dist/cjs/index.js"
       }
     },
+    "./v3": {
+      "import": {
+        "types": "./dist/v3.d.ts",
+        "default": "./dist/v3.js"
+      },
+      "require": {
+        "types": "./dist/cjs/v3.d.ts",
+        "default": "./dist/cjs/v3.js"
+      }
+    },
     "./package.json": "./package.json"
   },
   "sideEffects": false,

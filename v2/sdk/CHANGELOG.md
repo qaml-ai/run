@@ -4,6 +4,8 @@
 
 Released together with `@camelai/camelrun` 2.1.0 (the publish workflow keeps the two at one version).
 
+- Added `CamelRunV3` at `@camelai/run/v3` for agents, sessions, runs, calls, events and history. The default import path stays on v2.
+
 - `RunOptions.admission` (`"reject"`, the default, or `"queue"`): over the account's busy-agents limit, `"queue"` gets a
   `202` and a `queued` run (with `queuePosition`) instead of a `429`. `camelrun task start` uses it.
 

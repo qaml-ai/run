@@ -7,11 +7,15 @@ import os
 import time
 
 import camelai_run
+from camelai_run import v3
 from camelai_run import AsyncCamelRun, CamelRun, WebhookVerificationError, compute_signature, verify_webhook
 
 BASE = os.environ["CAMELRUN_URL"]
 assert camelai_run.__file__ and "site-packages" in camelai_run.__file__, camelai_run.__file__
 assert camelai_run.__version__.startswith("2."), camelai_run.__version__
+
+with v3.CamelRun(base_url=BASE) as v3_client:
+    assert v3_client.get_session("smoke")["id"] == "agt_smoke"
 
 with CamelRun(base_url=BASE) as client:
     agent = client.agents.upsert("smoke-py", instructions="Be brief.")
@@ -32,6 +36,8 @@ with CamelRun(base_url=BASE) as client:
 
 
 async def main() -> None:
+    async with v3.AsyncCamelRun(base_url=BASE) as v3_client:
+        assert (await v3_client.get_session("smoke"))["state"] == "idle"
     async with AsyncCamelRun(base_url=BASE) as client:
         agent = await client.agents.upsert("smoke-py-async")
         run = await agent.run("async")
