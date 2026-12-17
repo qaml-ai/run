@@ -68,15 +68,19 @@ const part = (text: string) => { try { return JSON.parse(decoder.decode(base64ur
 
 /**
  * The runtime's public keys, per fetch function and JWKS URL: kept five minutes, and fetched again for a
- * key id not seen (a rotated key), at most every 10 seconds so a stream of bad tokens cannot flood the runtime.
+ * key id not seen (a rotated key) once 10 seconds have passed since the last completed probe.
  */
-type KeySet = { keys: Map<string, CryptoKey>; fetched: number; lastMiss: number };
+type KeySet = { keys: Map<string, CryptoKey>; fetched: number; seq: number; failedProbe?: number };
+let fetchSeq = 0;
 const keySets = new WeakMap<typeof globalThis.fetch, Map<string, KeySet>>();
 
 async function fetchKeys(url: string, fetcher: typeof globalThis.fetch) {
   try {
     const response = await fetcher(url, { headers: { Accept: "application/json" }, signal: AbortSignal.timeout(10_000) });
-    if (response.status !== 200) throw new Error();
+    if (response.status !== 200) {
+      await response.body?.cancel();
+      throw new Error();
+    }
     const body = await response.json() as { keys?: JsonWebKey[] };
     if (!Array.isArray(body.keys)) throw new Error();
     const keys = new Map<string, CryptoKey>();
@@ -93,27 +97,28 @@ async function fetchKeys(url: string, fetcher: typeof globalThis.fetch) {
 async function publicKey(url: string, kid: string, fetcher: typeof globalThis.fetch): Promise<CryptoKey> {
   let sets = keySets.get(fetcher);
   if (!sets) keySets.set(fetcher, sets = new Map());
-  let set = sets.get(url);
+  const set = sets.get(url);
   const now = Date.now();
-  const missing = set && !set.keys.has(kid);
-  if (!set || now - set.fetched > 300_000 || (missing && now - set.fetched > 10_000)) {
-    // Throttle rotation probes even during a slow or failed refresh. Never extend key freshness.
-    if (set && missing) {
-      if (now - set.lastMiss < 10_000) throw new RuntimeTokenError("Runtime keys unavailable", 503);
-      set.lastMiss = now;
+  let key = set?.keys.get(kid);
+  if (!set || now - set.fetched > 300_000 || (!key && now - set.fetched > 10_000)) {
+    // Throttle only completed probes. An abandoned request must never block the next one.
+    if (!key && set?.failedProbe !== undefined && now - set.failedProbe < 10_000) {
+      throw new RuntimeTokenError("Runtime keys unavailable", 503);
     }
-    // Workers can abandon a request's pending fetch forever. Share only completed snapshots.
-    const keys = await fetchKeys(url, fetcher);
+    const seq = ++fetchSeq;
+    let keys: Map<string, CryptoKey>;
+    try {
+      keys = await fetchKeys(url, fetcher);
+    } catch (error) {
+      if (set && !key) set.failedProbe = Date.now();
+      throw error;
+    }
+    // Verify with this request's keys. Only the newest successful fetch by start order
+    // may replace the shared snapshot, even when two requests start in the same millisecond.
+    key = keys.get(kid);
     const current = sets.get(url);
-    if (current === set) {
-      set = { keys, fetched: Date.now(), lastMiss: 0 };
-      sets.set(url, set);
-    } else {
-      // Another request already refreshed this snapshot. Don't overwrite it with a late response.
-      set = current;
-    }
+    if (!current || seq > current.seq) sets.set(url, { keys, fetched: Date.now(), seq });
   }
-  const key = set?.keys.get(kid);
   if (!key) throw new RuntimeTokenError("Token signed with a key the runtime does not publish");
   return key;
 }
@@ -277,7 +282,10 @@ export function serveTools(tools: Tools | ToolServer | ((identity: RuntimeIdenti
       const { claims: _claims, ...verified } = await verifyRuntimeToken(token, { ...options, audience: options.audience ?? requestAudience(request) });
       identity = verified;
     } catch (error) {
-      if (!(error instanceof RuntimeTokenError)) return new RuntimeTokenError("Token verification failed").toResponse();
+      if (!(error instanceof RuntimeTokenError)) {
+        console.error("serveTools: unexpected runtime token verification error");
+        return new RuntimeTokenError("Token verification failed").toResponse();
+      }
       const metadata = options.metadata !== false ? `, resource_metadata="${url.origin}${WELL_KNOWN}${url.pathname === "/" ? "" : url.pathname}"` : "";
       return error.toResponse(`Bearer error="invalid_token"${metadata}`);
     }

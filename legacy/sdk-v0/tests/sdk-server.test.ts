@@ -206,9 +206,10 @@ test("an abandoned cold fetch never blocks a second request", { timeout: 3000 },
 
 test("JWKS failures are sanitized, retryable and never cached as keys", async () => {
   const rt = await testRuntime();
+  let cancelled = false;
   const failures = [
     () => { throw new Error("private network details"); },
-    () => new Response("private", { status: 502 }),
+    () => new Response(new ReadableStream({ cancel() { cancelled = true; } }), { status: 502 }),
     () => new Response("not json"),
     () => Response.json({}),
     () => Response.json({ keys: [{ ...rt.jwk, x: "bad" }] }),
@@ -222,6 +223,7 @@ test("JWKS failures are sanitized, retryable and never cached as keys", async ()
     assert.equal(response.headers.get("retry-after"), "10");
     assert.deepEqual(await response.json(), { error: "Runtime keys unavailable" });
   }
+  assert.equal(cancelled, true);
   assert.equal((await handler(await request())).status, 200);
   await assert.rejects(runtimeAuth(await request(), { ...options, fetch: async () => { throw Error("private"); } }),
     error => error instanceof RuntimeTokenError && error.toResponse().status === 503);
@@ -237,12 +239,12 @@ test("malformed signatures return JSON and cannot escape verification", async ()
   assert.deepEqual(await response.json(), { error: "Token signature does not verify" });
 });
 
-test("rotation probes are throttled across concurrent misses and failures never renew stale keys", async t => {
+test("completed probes throttle misses and failures never renew stale keys", async t => {
   t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
   const rt = await testRuntime();
   let calls = 0;
   const options = { ...rt.options, audience: APP, fetch: async () => {
-    if (++calls > 1) throw Error("offline");
+    if (++calls >= 2 && calls <= 4) throw Error("offline");
     return Response.json({ keys: [rt.jwk] });
   } };
   const known = await rt.token({}, APP, { expiresIn: 600 });
@@ -254,14 +256,19 @@ test("rotation probes are throttled across concurrent misses and failures never 
   t.mock.timers.tick(1);
   const miss = () => assert.rejects(verifyRuntimeToken(unknown, options), /unavailable/);
   await Promise.all([miss(), miss()]);
+  assert.equal(calls, 3, "overlapping requests fetch independently");
   await miss();
-  assert.equal(calls, 2);
+  assert.equal(calls, 3, "a completed failure throttles further probes");
   t.mock.timers.tick(290_000);
   await assert.rejects(verifyRuntimeToken(known, options), /unavailable/);
-  assert.equal(calls, 3);
+  assert.equal(calls, 4);
+  await verifyRuntimeToken(known, options);
+  await verifyRuntimeToken(known, options);
+  assert.equal(calls, 5, "a successful retry refreshes the expired cache");
 });
 
-test("unexpected verification errors fail closed without exposing the exception", async () => {
+test("unexpected verification errors fail closed without exposing the exception", async t => {
+  const log = t.mock.method(console, "error", () => {});
   const rt = await testRuntime();
   const handler = serveTools({}, {
     ...rt.options,
@@ -270,4 +277,44 @@ test("unexpected verification errors fail closed without exposing the exception"
   const response = await handler(await rt.request(APP, {}, {}));
   assert.equal(response.status, 401);
   assert.deepEqual(await response.json(), { error: "Token verification failed" });
+  assert.deepEqual(log.mock.calls.map(call => call.arguments), [["serveTools: unexpected runtime token verification error"]]);
 });
+
+for (const state of ["cold", "expired", "rotation"]) {
+  for (const newerFirst of [false, true]) {
+    test(`${state} JWKS refresh: ${newerFirst ? "newer" : "older"} fetch finishes first`, async t => {
+      t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+      const [old, rotated] = await Promise.all([testRuntime(), testRuntime()]);
+      const oldToken = await old.token({ subject: "alice" }, APP, { expiresIn: 600 });
+      const newToken = await rotated.token({ subject: "bob" }, APP, { expiresIn: 600 });
+      const first = Promise.withResolvers<Response>();
+      const second = Promise.withResolvers<Response>();
+      const pending = [first.promise, second.promise];
+      const jwks = (rt: typeof old) => Response.json({ keys: [rt.jwk] });
+      if (state !== "cold") pending.unshift(Promise.resolve(jwks(old)));
+      let calls = 0;
+      const options = { ...old.options, audience: APP, fetch: () => pending[calls++] };
+      if (state !== "cold") {
+        await verifyRuntimeToken(oldToken, options);
+        t.mock.timers.tick(state === "expired" ? 300_001 : 10_001);
+      }
+      // Disjoint snapshots ensure neither request silently substitutes the other's keys.
+      const earlier = state === "rotation" ? await testRuntime() : old;
+      const a = verifyRuntimeToken(await earlier.token({ subject: "alice" }, APP), options);
+      const b = verifyRuntimeToken(newToken, options);
+      assert.equal(calls, pending.length);
+      const finishA = async () => {
+        first.resolve(jwks(earlier));
+        assert.equal((await a).user, "alice");
+      };
+      const finishB = async () => {
+        second.resolve(jwks(rotated));
+        assert.equal((await b).user, "bob");
+      };
+      for (const finish of newerFirst ? [finishB, finishA] : [finishA, finishB]) await finish();
+      assert.equal((await verifyRuntimeToken(newToken, options)).user, "bob");
+      await assert.rejects(verifyRuntimeToken(oldToken, options), /does not publish/);
+      assert.equal(calls, pending.length, "the newest snapshot is cached and throttles unknown keys");
+    });
+  }
+}

@@ -8,19 +8,22 @@ const require = createRequire(new URL("../../../v2/package.json", import.meta.ur
 const { Miniflare } = require("miniflare");
 const { build } = require("esbuild");
 
-test("an ended Worker request cannot strand the next verification", { timeout: 15000 }, async t => {
+for (const resolveInB of [false, true]) test(
+  resolveInB ? "B resolves the abandoned fetch and verifies independently" : "an ended Worker request cannot strand the next verification", { timeout: 15000 }, async t => {
   const rt = await testRuntime();
   const audience = "https://app.test/mcp";
   const { outputFiles } = await build({
     bundle: true, write: false, format: "esm", target: "es2022",
     stdin: { resolveDir: process.cwd(), contents: `
-      import { verifyRuntimeToken } from "./clients/server.ts";
+      import { verifyRuntimeToken } from "./sdk/dist/clients/server.js";
       let calls = 0;
+      let resolveA;
+      const jwks = () => Response.json({ keys: [${JSON.stringify(rt.jwk)}] });
       const options = {
         tenant: "test", runtime: ${JSON.stringify(rt.url)}, audience: ${JSON.stringify(audience)},
         fetch() {
-          if (++calls === 1) return new Promise(() => {});
-          return Response.json({ keys: [${JSON.stringify(rt.jwk)}] });
+          if (++calls === 1) return new Promise(resolve => { resolveA = resolve; });
+          return jwks();
         }
       };
       export default {
@@ -28,6 +31,7 @@ test("an ended Worker request cannot strand the next verification", { timeout: 1
           const verification = verifyRuntimeToken(await request.text(), options);
           // End A without waitUntil. Its JWKS promise is still pending in this isolate.
           if (request.url.endsWith("/a")) return new Response(String(calls));
+          if (${resolveInB} && request.url.endsWith("/b")) resolveA(jwks());
           return new Response((await verification).user + ":" + calls);
         }
       };

@@ -42,6 +42,8 @@ jobs:
           npm ci --ignore-scripts
           npm run build
           npm test
+          npm --prefix ../../v2 ci --ignore-scripts
+          npm run test:worker
           if npm view "@camelai/run@$version" version >/dev/null 2>&1; then
             echo "@camelai/run@$version is already published"
             exit 0
