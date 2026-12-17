@@ -1,0 +1,253 @@
+import type { ReactNode } from "react";
+import {
+  Bar, BarChart, CartesianGrid, DefaultZIndexes, ReferenceArea, ReferenceLine, Text, XAxis, YAxis, ZIndexLayer,
+  usePlotArea, useXAxisScale, useYAxisScale,
+} from "recharts";
+import {
+  ChartKey, ChartTooltipLine, ObsChart, TONES, TOOLTIP_BAND, gridProps, xAxisProps, yAxisProps,
+} from "@/components/obs/chart";
+import { InlineLink } from "@/components/obs/inline-link";
+import { ChartTooltip } from "@/components/ui/chart";
+import { Skeleton } from "@/components/ui/skeleton";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { useRead } from "@/lib/client/request";
+import { getSlotHistory, useSlotHistory } from "@/lib/client/slots";
+import type { Bounds } from "@/lib/client/types";
+import type { HomeState } from "@/lib/home-state";
+import { formatCount, formatDayLabel } from "@/lib/time-words";
+import {
+  BUCKET_MS, dayStarts, slotHeadline, slotRows, slotScale, slotSpan, slotTicksX, slotTooltip, slotsExplainer, tickLabel,
+  type Live, type SlotBucket, type SlotRow, type SlotSpan,
+} from "./slots-model";
+import { rangePhrases } from "./words";
+
+const HEIGHT = 236;
+const GAPS: Record<SlotSpan, string> = { day: "20%", week: "12%", month: "32%" };
+const config = {
+  running: { label: "In progress", color: TONES.muted },
+  queued: { label: "Queued", color: TONES.ink },
+  nowRunning: { label: "Now", color: TONES.live },
+  nowQueued: { label: "Queued now", color: TONES.ink },
+};
+const tick = { fill: "var(--muted-foreground)", fontSize: 12, fontFamily: "inherit" };
+
+type Query = Bounds & { bucketMs: number; agent?: string };
+
+// 30 days of hours is 720 buckets: read them in three pages for "most often".
+async function readHours({ since, until, agent }: Bounds & { agent?: string }, signal?: AbortSignal) {
+  const step = 240 * BUCKET_MS.week;
+  const pages: Promise<{ buckets: SlotBucket[] }>[] = [];
+  for (let start = since; start < until; start += step) {
+    pages.push(getSlotHistory({ since: start, until: Math.min(until, start + step), bucketMs: BUCKET_MS.week, agent }, signal));
+  }
+  return (await Promise.all(pages)).flatMap(page => page.buckets);
+}
+
+/** A slanted gap near the top of each cut bar, and its queue written above it. */
+function CutMarks({ rows }: { rows: SlotRow[] }) {
+  const plot = usePlotArea();
+  const x = useXAxisScale();
+  if (!plot || !x) return null;
+  return <ZIndexLayer zIndex={DefaultZIndexes.label}>{rows.filter(row => row.cut).map(row => {
+    const start = x(row.i, { position: "start" });
+    const end = x(row.i, { position: "end" });
+    if (start == null || end == null) return null;
+    const band = end - start;
+    const width = row.barScale ? band * row.barScale : band;
+    const left = start + (band - width) / 2 - 1;
+    const right = left + width + 2;
+    const top = plot.y;
+    const queued = row.kind === "now" ? row.nowQueued! : row.queued!;
+    return (
+      <g key={row.i} aria-hidden="true">
+        <path d={`M${left},${top + 9} L${right},${top + 5} L${right},${top + 8} L${left},${top + 12} Z`} fill="var(--card)" />
+        <Text {...tick} fontSize={11} x={(start + end) / 2} y={top - 3} textAnchor="middle" verticalAnchor="end">
+          {formatCount(queued || row.top)}
+        </Text>
+      </g>
+    );
+  })}</ZIndexLayer>;
+}
+
+/**
+ * "4 now", with the blue square that marks live things. Over a day it sits beside the bar for now; when now is the right
+ * edge it sits in the axis gutter, stepping off any tick label it would land on.
+ */
+function NowMark({ row, value, beside, ticks }: { row: SlotRow; value: number; beside: boolean; ticks: number[] }) {
+  const plot = usePlotArea();
+  const x = useXAxisScale();
+  const y = useYAxisScale();
+  if (!plot || !x || !y) return null;
+  const bottom = plot.y + plot.height;
+  let top = Math.min(y(value) ?? bottom, bottom - 7);
+  const text = formatCount(value) + " now";
+  let left: number;
+  if (beside) {
+    left = (x(row.i, { position: "end" }) ?? plot.x + plot.width) + 6;
+    // Keep the label off the limit line it would sit on.
+    const limit = ticks.map(t => y(t) ?? -100);
+    for (const at of limit) if (Math.abs(top - at) < 9) top = at + 10;
+  } else {
+    left = plot.x + plot.width + 8;
+    for (const at of ticks.map(t => y(t) ?? -100)) if (Math.abs(top - at) < 14) top = at + 14;
+  }
+  return (
+    <ZIndexLayer zIndex={DefaultZIndexes.label}>
+      <g aria-hidden="true" transform={`translate(${left}, ${Math.round(top)})`}>
+        {beside && <rect x={-3} y={-9} width={text.length * 7 + 18} height={18} fill="var(--card)" />}
+        <rect y={-3} width={6} height={6} fill={TONES.live} />
+        <Text {...tick} fill={TONES.ink} fontWeight={500} x={10} y={0} verticalAnchor="middle">{text}</Text>
+      </g>
+    </ZIndexLayer>
+  );
+}
+
+/** Time and day labels; the first one starts at the plot's left edge so it never clips. */
+function XTick({ x, y, payload, index, label }: {
+  x?: number | string; y?: number | string; payload?: { value: unknown }; index?: number; label: (i: number) => string;
+}) {
+  const plot = usePlotArea();
+  if (x == null || y == null || payload == null || !plot) return null;
+  const text = label(Number(payload.value));
+  const first = index === 0 && Number(x) - plot.x < text.length * 4;
+  return (
+    <Text {...tick} x={first ? plot.x : x} y={y} textAnchor={first ? "start" : "middle"} verticalAnchor="start">{text}</Text>
+  );
+}
+
+function AxisTick({ x, y, payload, limit }: { x?: number | string; y?: number | string; payload?: { value: unknown }; limit: number | null }) {
+  if (x == null || y == null || typeof payload?.value !== "number") return null;
+  const strong = payload.value === limit;
+  return (
+    <Text {...tick} fontSize={11} fill={strong ? "var(--muted-foreground)" : "var(--placeholder)"} x={x} y={y}
+      verticalAnchor="middle" width={0}>
+      {tickLabel(payload.value, limit)}
+    </Text>
+  );
+}
+
+function Plot({ rows, span, limit, live, label }: {
+  rows: SlotRow[]; span: SlotSpan; limit: number | null; live?: Live; label: string;
+}) {
+  const { max, ticks, cut } = slotScale(rows, limit, span);
+  const labels = slotTicksX(rows, span, Date.now());
+  const now = rows.find(row => row.kind === "now");
+  const unrecorded = rows.filter(row => row.kind === "unrecorded");
+  const dividers = span === "week" ? dayStarts(rows) : [];
+  const grid = ticks.filter(value => value !== limit);
+  return (
+    <ObsChart config={config} height={HEIGHT} ariaLabel={label}>
+      <BarChart data={rows} barCategoryGap={GAPS[span]} margin={{ top: TOOLTIP_BAND + (cut ? 4 : 0), right: 0, bottom: 0, left: 0 }}>
+        <CartesianGrid {...gridProps} syncWithTicks={false} horizontalValues={grid.length ? grid : [max * 2]} />
+        <XAxis {...xAxisProps()} dataKey="i" ticks={[...labels.keys()]} interval={0}
+          tick={props => <XTick {...props} label={i => labels.get(i) ?? ""} />} />
+        <YAxis {...yAxisProps()} width={66} domain={[0, max]} ticks={ticks} interval={0} allowDataOverflow
+          tick={props => <AxisTick {...props} limit={limit} />} />
+        {dividers.map(i => <ReferenceLine key={i} x={i} position="start" stroke="var(--border)" strokeWidth={1} />)}
+        {unrecorded.length > 0 && (
+          <ReferenceArea x1={unrecorded[0].i} x2={unrecorded.at(-1)!.i} fill="var(--foreground)" fillOpacity={0.035} stroke="none"
+            label={{ value: "Not recorded", position: "insideBottom", offset: 10, fill: "var(--muted-foreground)", fontSize: 12 }} />
+        )}
+        {limit != null && limit > 0 && (
+          <ReferenceLine y={limit} stroke="var(--muted-foreground)" strokeWidth={1} strokeDasharray="4 4" ifOverflow="hidden" />
+        )}
+        {/* Bars are a few pixels wide: a faint column marks the hovered stretch. */}
+        <ChartTooltip cursor={{ fill: "var(--foreground)", fillOpacity: 0.05 }}
+          content={<ChartTooltipLine<SlotRow> format={row => slotTooltip(row, span, limit)} />} />
+        <Bar dataKey="running" stackId="slots" fill="var(--color-running)" />
+        <Bar dataKey="queued" stackId="slots" fill="var(--color-queued)" />
+        <Bar dataKey="nowRunning" stackId="slots" fill="var(--color-nowRunning)" />
+        <Bar dataKey="nowQueued" stackId="slots" fill="var(--color-nowQueued)" />
+        <CutMarks rows={rows} />
+        {now && live && <NowMark row={now} value={live.running} beside={span === "day"} ticks={ticks} />}
+      </BarChart>
+    </ObsChart>
+  );
+}
+
+function Frame({ caption, title, keyed, headline, children }: {
+  caption: string; title: ReactNode; keyed?: boolean; headline: ReactNode; children: ReactNode;
+}) {
+  return (
+    <div className="flex min-w-0 flex-col px-5 pt-4 pb-3.5">
+      <div className="text-muted-foreground text-[13px]/[18px]">{caption}</div>
+      <div className="mt-1 flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
+        <h3 className="text-[15px]/[22px] font-semibold">{title}</h3>
+        {keyed && <ChartKey items={[{ label: "In progress", tone: "muted" }, { label: "Queued", tone: "ink" }]} />}
+      </div>
+      <p className="text-muted-foreground mt-0.5 min-h-[18px] text-[13px]/[18px] text-pretty">{headline}</p>
+      <div className="mt-1">{children}</div>
+    </div>
+  );
+}
+
+function Message({ children }: { children: ReactNode }) {
+  return (
+    <div className="text-muted-foreground flex items-center justify-center border border-dashed text-[13px]/5 text-center text-pretty"
+      style={{ height: HEIGHT - TOOLTIP_BAND, marginTop: TOOLTIP_BAND }}>
+      <div className="max-w-80 px-4">{children}</div>
+    </div>
+  );
+}
+
+export function SlotsChart({ state, live, limit: liveLimit }: { state: HomeState; live?: Live; limit?: number }) {
+  const { window, agent } = state;
+  const span: SlotSpan = state.day ? "day" : slotSpan(window.days.length);
+  const isLive = !state.day || state.day === window.days.at(-1);
+  const bucketMs = BUCKET_MS[span];
+  const query: Query = { since: window.since, until: window.until, bucketMs, agent };
+  const history = useSlotHistory(query);
+  const team = useRead(getSlotHistory, { since: window.since, until: window.until, bucketMs }, {}, !!agent);
+  const buckets = history.data?.buckets;
+  const total = buckets?.reduce((sum, bucket) => sum + bucket.atLimitMs, 0) ?? 0;
+  const hours = useRead(readHours, { since: window.since, until: window.until, agent }, {}, span === "month" && !agent && total > 0);
+  const { now: phrase } = rangePhrases(state);
+  const caption = state.day ? (isLive ? "Today" : formatDayLabel(state.day)) : window.label;
+  const limit = liveLimit ?? buckets?.findLast(bucket => bucket.limit != null)?.limit ?? null;
+  const explainer = slotsExplainer(span, limit, isLive && !!live);
+  const title = (
+    <Tooltip>
+      <TooltipTrigger render={<span />} tabIndex={0} className="decoration-dashed underline-offset-[3px] outline-none hover:underline focus-visible:underline">
+        Slots in use
+      </TooltipTrigger>
+      <TooltipContent align="start" className="max-w-80">{explainer}</TooltipContent>
+    </Tooltip>
+  );
+
+  if (history.loading) return (
+    <Frame caption={caption} title={title} headline={<Skeleton className="mt-0.5 h-3 w-72 max-w-full motion-reduce:animate-none" />}>
+      <Skeleton className="motion-reduce:animate-none" style={{ height: HEIGHT - TOOLTIP_BAND, marginTop: TOOLTIP_BAND }} />
+    </Frame>
+  );
+  if (history.error || !buckets) return (
+    <Frame caption={caption} title={title} headline="">
+      <Message>Slot history can't load right now. <InlineLink onClick={history.reload}>Try again</InlineLink></Message>
+    </Frame>
+  );
+  const coverage = history.data!.coverage;
+  if (!buckets.length) {
+    const starts = coverage.availableSince > window.since && coverage.availableSince < window.until;
+    return (
+      <Frame caption={caption} title={title} headline="">
+        <Message>
+          {starts ? `Slot history starts ${formatDayLabel(coverage.availableSince)}.` : `No slot history was recorded ${phrase}.`}
+        </Message>
+      </Frame>
+    );
+  }
+  const nowLive = isLive && live ? live : undefined;
+  const rows = slotRows({ span, since: window.since, until: window.until, buckets, live: nowLive });
+  const recordedFrom = rows.find(row => row.kind !== "unrecorded")?.start;
+  const partial = rows[0].kind === "unrecorded" && recordedFrom != null;
+  const headPhrase = partial ? "since " + (span === "day" ? formatDayLabel(recordedFrom) : formatDayLabel(recordedFrom)) : phrase;
+  const headline = slotHeadline({
+    span, buckets, phrase: headPhrase, limit, live: nowLive, hourly: hours.data, agent,
+    teamAtLimitMs: team.data?.buckets.reduce((sum, bucket) => sum + bucket.atLimitMs, 0), now: Date.now(),
+  });
+  const queued = rows.some(row => (row.queued ?? 0) > 0 || (row.nowQueued ?? 0) > 0);
+  return (
+    <Frame caption={caption} title={title} keyed={queued} headline={headline}>
+      <Plot rows={rows} span={span} limit={limit} live={nowLive} label={headline || "Slots in use"} />
+    </Frame>
+  );
+}

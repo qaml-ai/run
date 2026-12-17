@@ -1,21 +1,36 @@
 import { InlineLink } from "@/components/obs/inline-link";
 import { Skeleton } from "@/components/ui/skeleton";
-import type { Bounds, Budget } from "@/lib/client/types";
+import { useIssueList } from "@/lib/client/issues";
+import type { Budget } from "@/lib/client/types";
 import { openDrawer } from "@/lib/drawers";
 import type { HomeState } from "@/lib/home-state";
 import { formatCount, formatPercent, formatSpend } from "@/lib/time-words";
 import { useTopIssue, type Overview } from "./data";
-import { compareRates, issuePhrase, monthlyPace, peopleText, rangePhrases, replyTime, runsText, trend, wholeDollars } from "./words";
+import { compareRates, monthlyPace, peopleText, rangePhrases, replyTime, runsText, trend, wholeDollars } from "./words";
 
-function TopIssue({ window, failed }: { window: Bounds; failed: number }) {
-  const issue = useTopIssue(window, failed);
-  if (!issue) return null;
-  const { subject, category } = issuePhrase(issue);
+/** The issue most failed runs share, by the name the Issues list gives it. */
+function TopIssue({ state, failed }: { state: HomeState; failed: number }) {
+  const issue = useTopIssue(state.window, failed);
+  const list = useIssueList({ days: state.window.days, agent: state.agent, pickedDay: state.day });
+  const view = issue && [...list.data?.issues ?? [], ...list.data?.oneOffs ?? []].find(row => row.key === issue.key);
+  if (!issue || !view) return null;
   return (
-    <> {formatCount(issue.failedRunCount)} of the {formatCount(failed)} failed runs hit{" "}
-      <InlineLink onClick={() => openDrawer("issue", issue.key)}>
-        the same {issue.toolName ? <code className="font-mono text-[14px]">{subject}</code> : subject} {category}
+    <> {formatCount(issue.failedRunCount)} of the {formatCount(failed)} failed runs were one issue:{" "}
+      <InlineLink onClick={() => openDrawer("issue", issue.key)} aria-label={view.titleText}>
+        {view.title.map((part, i) => part.code
+          ? <code key={i} className="font-mono text-[14px]">{part.text}</code> : <span key={i}>{part.text}</span>)}
       </InlineLink>.</>
+  );
+}
+
+function Goals({ state, data, then }: { state: HomeState; data: Overview; then: string }) {
+  const { goal, previousGoal, goalScoped } = data;
+  if (!goal || goal.eligible === 0) return null;
+  const to = state.hrefFor("outcomes");
+  if (goal.rate == null) return <> <InlineLink to={to}>{peopleText(goal.reached)} reached a goal</InlineLink>.</>;
+  const who = goalScoped ? "of the people your goals apply to" : "of people";
+  return (
+    <> <InlineLink to={to}>{formatPercent(goal.rate)} {who} reached a goal</InlineLink>{compareRates(goal.rate, previousGoal?.rate, then)}.</>
   );
 }
 
@@ -38,7 +53,7 @@ function Spend({ state, cost, billing, now }: { state: HomeState; cost: number; 
 const style = "text-[15px]/[23px] tracking-[-0.003em] tabular-nums text-pretty";
 
 export function StatusLine({ state, data }: { state: HomeState; data: Overview }) {
-  const { current, previous, people, goal, previousGoal, billing } = data;
+  const { current, previous, people, billing } = data;
   if (current.loading) return (
     <div className={style + " flex flex-col"}>
       <Skeleton className="mt-[4px] mb-[4px] h-[15px] w-[86%] motion-reduce:animate-none" />
@@ -66,15 +81,11 @@ export function StatusLine({ state, data }: { state: HomeState; data: Overview }
       {failed === 0 ? "None failed." : (
         <>
           <InlineLink to={state.hrefFor("issues")}>{formatPercent(rate, 1)} failed</InlineLink>{compareRates(rate, prevRate, then, 1)}.
-          {!state.agent && <TopIssue window={state.window} failed={failed} />}
+          {!state.agent && <TopIssue state={state} failed={failed} />}
         </>
       )}
       {p50 != null && <> <InlineLink to={state.hrefFor("usage")}>Typical reply {replyTime(p50)}</InlineLink>.</>}
-      {goal && goal.eligible !== 0 && (
-        <> <InlineLink to={state.hrefFor("outcomes")}>{runsText(goal.hits)} reached a goal</InlineLink>
-          {goal.rate != null && <>, {formatPercent(goal.rate)} of {goal.eligible === runs ? "all runs" : "the runs a goal applies to"}
-            {compareRates(goal.rate, previousGoal?.rate, then)}</>}.</>
-      )}
+      <Goals state={state} data={data} then={then} />
       <Spend state={state} cost={costUsd} billing={billing} now={now} />
       {!current.data.complete && <> <span className="text-muted-foreground">These figures cover the newest {formatCount(runs)} runs in this range.</span></>}
     </p>

@@ -8,7 +8,7 @@ import { navigate } from "@/lib/router";
 import { formatCount, formatDayLabel, formatPercent, formatSpend } from "@/lib/time-words";
 import { formatUsual, type UsualRange } from "@/lib/usual-range";
 import type { Daily } from "./daily";
-import { runsText } from "./words";
+import { peopleText, runsText } from "./words";
 
 export const titles = { usage: "Runs", spend: "Spend", issues: "Failed runs", outcomes: "Goals reached" };
 export type Tab = keyof typeof titles;
@@ -28,8 +28,8 @@ function tooltip(tab: Tab, row: Day, usual?: UsualRange) {
       value = formatSpend(row.spend) + (row.failedSpend > 0 ? ` · ${formatSpend(row.failedSpend)} on failed runs` : "");
       break;
     case "outcomes":
-      if (row.rate == null || row.eligible == null) return "";
-      value = `${formatPercent(row.rate)} · ${formatCount(row.goalRuns)} of ${runsText(row.eligible)}`;
+      if (row.rate == null || row.eligiblePeople == null) return "";
+      value = `${formatPercent(row.rate)} · ${formatCount(row.reachedPeople)} of ${peopleText(row.eligiblePeople)}`;
       break;
   }
   return day + " · " + value + suffix;
@@ -67,7 +67,7 @@ export function Bars({ state, tab, daily: { days, usual } }: ChartProps & { tab:
           <XAxis {...xAxisProps({ ends: true })} dataKey="date" tickFormatter={date => formatDayLabel(date)} />
           <YAxis hide domain={[0, max]} />
           <UsualBand range={band} />
-          <ChartTooltip position={{ y: 0 }} content={<ChartTooltipLine<Day> format={row => tooltip(tab, row, usual[key])} />} />
+          <ChartTooltip content={<ChartTooltipLine<Day> format={row => tooltip(tab, row, usual[key])} />} />
           <Bar {...props} dataKey={spend ? "other" : key} fill={TONES.strong} />
           {spend && <Bar {...props} dataKey="failedSpend" fill={TONES.error} />}
         </BarChart>
@@ -111,7 +111,7 @@ export function GoalLine({ state, daily: { days, usual } }: ChartProps) {
         <XAxis {...xAxisProps({ ends: true })} dataKey="date" tickFormatter={date => formatDayLabel(date)} />
         <YAxis {...yAxisProps({ side: "left" })} domain={[0, ticks.at(-1)!]} ticks={ticks} interval={0} tickFormatter={rateTick} />
         <UsualBand range={band} />
-        <ChartTooltip position={{ y: 0 }} content={<ChartTooltipLine<Day> format={row => tooltip("outcomes", row, usual.rate)} />} />
+        <ChartTooltip content={<ChartTooltipLine<Day> format={row => tooltip("outcomes", row, usual.rate)} />} />
         <Line {...lineProps} dataKey="rate" dot={point} activeDot={props => point(props, true)} />
       </LineChart>
     </ObsChart>

@@ -1,15 +1,18 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
+import { openRuns } from "@/components/obs/drawers/runs-filter";
 import { InlineLink, inlineLinkStyle } from "@/components/obs/inline-link";
 import { Button } from "@/components/ui/button";
+import { Skeleton } from "@/components/ui/skeleton";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import type { Session } from "@/lib/client/types";
+import { useRead } from "@/lib/client/request";
+import type { Session, SummaryQuery } from "@/lib/client/types";
 import type { HomeState } from "@/lib/home-state";
 import { midnight } from "@/lib/local-day";
 import { Link } from "@/lib/router";
-import { formatClock, formatCount, formatDayLabel, formatElapsed } from "@/lib/time-words";
+import { formatChange, formatClock, formatCount, formatDayLabel, formatElapsed } from "@/lib/time-words";
 import { cn } from "@/lib/utils";
-import { Card, Figure } from "./card";
-import { useLiveSessions, type LiveSessions, type Overview } from "./data";
+import { summarizeAll, useLiveSessions, type LiveSessions, type Overview } from "./data";
+import { SlotsChart } from "./slots";
 import { rangePhrases } from "./words";
 
 function slotLabel(session: Session | undefined, now: number) {
@@ -78,25 +81,89 @@ function LiveCaption() {
   );
 }
 
-type SessionCardProps = {
-  live: LiveSessions; show: "running" | "waiting"; label: string; tooltip: string;
-  value?: number; small?: string; sub?: string;
+const titleStyle = "text-[14px]/5 font-medium decoration-dashed underline-offset-[3px] group-hover:underline";
+const chevron = <span aria-hidden="true" className="text-muted-foreground text-lg/none font-normal group-hover:translate-x-0.5 motion-safe:transition-transform">›</span>;
+const target = "group focus-visible:ring-ring focus-visible:ring-offset-background flex w-full items-center justify-between gap-3 text-left outline-none focus-visible:ring-2 focus-visible:ring-offset-2";
+
+type FigureProps = {
+  label: string; tooltip: string; to?: string; onOpen?: () => void;
+  value?: number; small?: ReactNode; sub?: string; loading?: boolean; children?: ReactNode;
 };
 
-function SessionCard({ live, show, label, tooltip, value, small, sub }: SessionCardProps) {
-  const title = (
+/** One figure in the column beside the chart: its name opens where it leads, then the number and a line under it. */
+function Figure({ label, tooltip, to, onOpen, value, small, sub, loading, children }: FigureProps) {
+  const name = (
     <Tooltip>
-      <TooltipTrigger render={<span />}>{label}</TooltipTrigger>
-      <TooltipContent align="start">{tooltip}</TooltipContent>
+      <TooltipTrigger render={<span />} className={titleStyle}>{label}</TooltipTrigger>
+      <TooltipContent align="start" className="max-w-80">{tooltip}</TooltipContent>
     </Tooltip>
   );
   return (
-    <Card to={"sessions?show=" + show} title={title} caption={<LiveCaption />}>
-      <Figure loading={live.loading && !live.error} value={live.error ? undefined : value}
-        small={small} sub={live.error ? "Couldn't load." : sub}>
-        {!live.error && show === "running" && <Meter live={live} />}
+    <div>
+      {to ? <Link to={to} className={target}>{name}{chevron}</Link>
+        : <button type="button" onClick={onOpen} className={target}>{name}{chevron}</button>}
+      <div className="mt-1.5 flex flex-wrap items-center gap-x-4 gap-y-1.5">
+        {loading ? <Skeleton className="h-8 w-24 max-w-full motion-reduce:animate-none" /> : (
+          <>
+            <div className={cn("min-w-0 text-2xl/8 font-medium tracking-[-0.01em] tabular-nums", !value && "text-placeholder")}>
+              {value == null ? "–" : formatCount(value)}
+              {value != null && small && (
+                <span className="text-muted-foreground ml-1 text-[13px]/[18px] font-normal tracking-normal whitespace-nowrap">{small}</span>
+              )}
+            </div>
+            {children}
+          </>
+        )}
+      </div>
+      <div className="text-muted-foreground mt-0.5 min-h-[18px] text-[13px]/[18px] text-pretty">
+        {loading ? <Skeleton className="mt-1 h-3 w-40 max-w-full motion-reduce:animate-none" /> : sub}
+      </div>
+    </div>
+  );
+}
+
+function LiveFigures({ live }: { live: LiveSessions }) {
+  const limit = live.busy?.limit;
+  const loading = live.loading && !live.error;
+  const capacity = limit ? ` Up to ${formatCount(limit)} sessions can be busy at the same time; past that, new runs wait in a queue and start as slots free up.` : "";
+  return (
+    <div className="flex flex-col gap-4 px-[18px] pt-4 pb-3.5">
+      <div className="text-muted-foreground -mb-2 flex text-[13px]/[18px]"><LiveCaption /></div>
+      <Figure label="Running now" to="sessions?show=running" tooltip={"Sessions with a run working right now." + capacity}
+        loading={loading} value={live.error ? undefined : live.active}
+        small={live.agent ?? (limit ? "of " + formatCount(limit) : undefined)}
+        sub={live.error ? "Couldn't load." : runningSub(live)}>
+        {!live.error && <Meter live={live} />}
       </Figure>
-    </Card>
+      <Figure label="Waiting for an answer" to="sessions?show=waiting" loading={loading}
+        tooltip="Sessions whose run is paused on an approval or a question. While they wait they hold no slot. Open one in Sessions to answer it."
+        value={live.error ? undefined : live.waiting} sub={live.error ? "Couldn't load." : waitingSub(live)} />
+    </div>
+  );
+}
+
+type Window = { since: number; until: number; agent?: string };
+const handedOffQuery = ({ since, until, agent }: Window) =>
+  ({ since, until, agent, handedOff: true, groupBy: "model", limit: 1 }) as SummaryQuery;
+
+function HandedOff({ state }: { state: HomeState }) {
+  const { window, agent } = state;
+  const now = useRead(summarizeAll, handedOffQuery({ since: window.since, until: window.until, agent }));
+  const then = useRead(summarizeAll, handedOffQuery({ since: window.prevSince, until: window.prevUntil, agent }));
+  const { now: phrase, thenCard } = rangePhrases(state);
+  const caption = state.day ? (state.day === window.days.at(-1) ? "Today so far" : formatDayLabel(state.day)) : window.label;
+  const value = now.data?.complete ? now.data.totals.runs : undefined;
+  const previous = then.data?.complete ? then.data.totals.runs : undefined;
+  const sub = now.error ? "Couldn't load." : value == null ? "" : previous == null || (!value && !previous) ? undefined
+    : formatChange(value, previous, { then: thenCard, kind: "count" });
+  return (
+    <div className="flex flex-col gap-1 border-t px-[18px] pt-4 pb-3.5">
+      <div className="text-muted-foreground -mb-0.5 text-[13px]/[18px]">{caption}</div>
+      <Figure label="Handed off" loading={now.loading}
+        onOpen={() => openRuns({ handedOff: true, since: window.since, until: window.until, agent })}
+        tooltip={`Runs your agents passed to your team ${phrase} with their handoff tool. Your team picks them up in your helpdesk.`}
+        value={now.error ? undefined : value} sub={sub} />
+    </div>
   );
 }
 
@@ -109,17 +176,17 @@ function Upgrade({ live, now }: { live: LiveSessions; now: string }) {
   // A one-day range already names the day.
   const when = now === "today" || now.startsWith("on ") ? "at " + formatClock(at) : `${day} at ${formatClock(at)}`;
   return (
-    <div className="mt-3.5 bg-card border flex flex-wrap items-center justify-between gap-x-6 gap-y-2 min-h-11 px-[18px] py-2.5 text-[13px]/[18px]">
+    <div className="flex min-h-12 flex-wrap items-center justify-between gap-x-6 gap-y-2 border-t px-[18px] py-2.5 text-[13px]/[18px]">
       <span>Some runs had to wait {now} because {limit ? `all ${formatCount(limit)} slots were` : "every slot was"} busy, most recently {when}.</span>
       <div className="flex flex-wrap items-center gap-x-3.5 gap-y-2">
-        <Button variant="outline" size="sm" render={<Link to="settings/billing" />}>Raise your limit</Button>
+        <Button variant="outline" size="sm" render={<Link to="settings/billing?from=limit" />}>Raise your limit</Button>
         <a className={inlineLinkStyle} href="mailto:support@camelai.com">Need more? Contact us</a>
       </div>
     </div>
   );
 }
 
-function SessionGrid({ latest, now }: { latest: LiveSessions; now: string }) {
+function SessionPanel({ state, latest }: { state: HomeState; latest: LiveSessions }) {
   const [held, setHeld] = useState<{ snapshot: LiveSessions; pointer?: boolean; focus?: boolean }>();
   function hold(source: "pointer" | "focus", inside: boolean) {
     const entered = Date.now();
@@ -129,21 +196,23 @@ function SessionGrid({ latest, now }: { latest: LiveSessions; now: string }) {
     });
   }
   const live = held?.snapshot ?? latest;
-  const limit = live.busy?.limit;
-  const capacity = limit ? ` Up to ${formatCount(limit)} sessions can be busy at the same time; past that, new runs wait in a queue and start as slots free up.` : "";
+  const known = !live.loading && !live.error && live.active != null && live.busy;
+  // Under an agent filter the queue is the team's: the bar for now shows that agent's sessions only.
+  const nowBar = known ? { running: live.active!, queued: live.agent ? 0 : live.busy!.queued } : undefined;
   return (
-    <div onPointerEnter={() => hold("pointer", true)} onPointerLeave={() => hold("pointer", false)}
+    <div className="bg-card border"
+      onPointerEnter={() => hold("pointer", true)} onPointerLeave={() => hold("pointer", false)}
       onFocus={() => hold("focus", true)} onBlur={event => {
         if (!event.currentTarget.contains(event.relatedTarget)) hold("focus", false);
       }}>
-      <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
-        <SessionCard live={live} show="running" label="Running now" value={live.active}
-          small={live.agent ?? (limit ? "of " + formatCount(limit) : undefined)} sub={runningSub(live)}
-          tooltip={"Sessions with a run working right now." + capacity} />
-        <SessionCard live={live} show="waiting" label="Waiting for an answer" value={live.waiting} sub={waitingSub(live)}
-          tooltip="Sessions whose run is paused on an approval or a question. While they wait they hold no slot. Open one in Sessions to answer it." />
+      <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_minmax(260px,300px)]">
+        <SlotsChart state={state} live={nowBar} limit={live.busy && live.busy.limit > 0 ? live.busy.limit : undefined} />
+        <div className="flex flex-col border-t lg:border-t-0 lg:border-l">
+          <LiveFigures live={live} />
+          <div className="mt-auto"><HandedOff state={state} /></div>
+        </div>
       </div>
-      <Upgrade live={live} now={now} />
+      <Upgrade live={live} now={rangePhrases(state).now} />
     </div>
   );
 }
@@ -156,7 +225,7 @@ export function SessionsSection({ state, index }: { state: HomeState; index: Ove
         <h2 className="text-base/6 font-semibold">Sessions</h2>
         <span className="text-[13px]/[18px]"><InlineLink to="sessions">All sessions</InlineLink></span>
       </div>
-      <SessionGrid key={JSON.stringify([state.agent, state.window.since, state.window.until])} latest={latest} now={rangePhrases(state).now} />
+      <SessionPanel key={JSON.stringify([state.agent, state.window.since, state.window.until])} state={state} latest={latest} />
     </section>
   );
 }
