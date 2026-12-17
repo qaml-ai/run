@@ -116,7 +116,7 @@ it.each([true, false])("groups generated agents in one SQL row, with a renamed a
   const title = await screen.findByText("Untitled agents", undefined, loaded);
   const table = within(title.closest("table")!);
   const row = within(title.closest("tr")!);
-  expect(row.getByText("2 made by sessions started without an agent")).toBeTruthy();
+  expect(row.getByText("2, one per session with no agent")).toBeTruthy();
   await row.findByText("$6.00");
   const [, , sessions, runs, failed, , perSession, spend] = row.getAllByRole("cell");
   expect([sessions, runs, perSession, spend].map(cell => cell.textContent)).toEqual(["2", "4", "$3.00", "$6.00"]);

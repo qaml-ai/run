@@ -15,6 +15,7 @@ import { navigate } from "@/lib/router";
 import { lazyNamed } from "@/lib/utils";
 import { formatCount, formatDayLabel, formatPercent, formatSpend } from "@/lib/time-words";
 import { agentLabel, failedChange, isUntitledAgent, readAgentStats, readUntitledStats, type AgentStats as Stats, type UntitledStats } from "./list-data";
+import { Defined } from "@/pages/home/usage/obs-table";
 import { dayInSentence, formatReply } from "./parts";
 
 // Today's agent form is large; it loads when it opens.
@@ -78,7 +79,11 @@ function FailedRate({ stats }: { stats: Stats }) {
     <>
       {formatCount(totals.failed)}
       <TableMeta>
-        {change ? <>{rate} · <span className="text-foreground">{change.moved} from {formatPercent(change.previousRate, 1)}</span></> : `${rate} of runs`}
+        {change ? (
+          <>{rate} · <Defined tip="Against the 7 days before. Shown only when the change is clear, not noise.">
+            <span className="text-foreground">{change.moved} from {formatPercent(change.previousRate, 1)}</span>
+          </Defined></>
+        ) : `${rate} of runs`}
       </TableMeta>
     </>
   );
@@ -109,8 +114,12 @@ function UntitledRow({ count, stats, failed }: { count: number; stats?: Untitled
   return (
     <TableRow lines={2} className="hover:bg-transparent">
       <TableCell className="max-w-72">
-        <TableName>Untitled agents</TableName>
-        <TableMeta>{formatCount(count)} made by sessions started without an agent</TableMeta>
+        <TableName className="w-fit max-w-full">
+          <Defined tip="camelRun makes one each time your code starts a session without naming an agent. Name a saved agent when you create sessions to see them under it.">
+            Untitled agents
+          </Defined>
+        </TableName>
+        <TableMeta>{formatCount(count)}, one per session with no agent</TableMeta>
       </TableCell>
       <TableCell><EmptyCell label="Each has its own" /></TableCell>
       {cells}

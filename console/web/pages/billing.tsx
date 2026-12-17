@@ -173,7 +173,9 @@ function Activity({ entries }: { entries: LedgerEntry[] }) {
   return (
     <SettingsSection
       title="Activity"
-      description={<>Credit added and spent, newest first. For spend by day and model, see <Link to="usage" className={LINK}>Usage</Link>.</>}
+      description={preview
+        ? <>Credit added and spent, newest first. For spend by day and model, see <Link to="spend" className={LINK}>Spend</Link>.</>
+        : <>Credit added and spent, newest first. For spend by day and model, see <Link to="usage" className={LINK}>Usage</Link>.</>}
     >
       {rows.length === 0 ? (
         <SettingsEmpty>{preview ? "Nothing yet. Credit you add, and what your sessions spend, shows up here." : "Nothing yet. Credit you add, and what your agents spend, shows up here."}</SettingsEmpty>

@@ -20,7 +20,7 @@ function tooltipText(row: Row) {
   if (row.people === null) return `${row.label} · not counted`;
   if (!row.people) return `${row.label} · no one had a run`;
   if (row.rate === null) return `${row.label} · ${plural(row.reached ?? 0, "person", "people")} reached a goal`;
-  return `${row.label} · ${formatShare(row.rate)} of people reached a goal · ${formatCount(row.reached ?? 0)} of ${formatCount(row.people)}`;
+  return `${row.label} · ${formatShare(row.rate)} of that day's ${plural(row.people, "person", "people")} reached a goal`;
 }
 
 function percentTick(ticks: number[]) {
@@ -101,10 +101,25 @@ function Fig({ label, value, note }: { label: string; value: string; note?: stri
   );
 }
 
-export function GoalsReached({ daily, dailyState, totals, totalsState, then, now, highlight, onPick }: {
+/** The middle of the range's known daily shares: what the line shows on an ordinary day. */
+function typicalDay(daily?: Daily) {
+  const rates = (daily?.days ?? []).filter(d => d.inRange && d.rate !== null).map(d => d.rate!).sort((a, b) => a - b);
+  if (rates.length < 2) return undefined;
+  const middle = rates.length / 2;
+  return rates.length % 2 ? rates[Math.floor(middle)] : (rates[middle - 1] + rates[middle]) / 2;
+}
+
+/**
+ * The share of people who reached a goal: over the whole range beside the chart, and day by day in it. A person who
+ * comes back on several days counts once in the range but on each of their days, so a range's share runs above its
+ * days'; the figures say both, so the two never read as one number that disagrees with itself.
+ */
+export function GoalsReached({ daily, dailyState, totals, totalsState, when, then, now, highlight, onPick }: {
   daily?: Daily; dailyState: { loading: boolean; failed: boolean; retry: () => void };
   totals?: { current: GoalPeople; previous: GoalPeople };
   totalsState: { loading: boolean; failed: boolean; unavailable?: boolean; retry: () => void };
+  /** "in the last 7 days", "today", "on Dec 12". */
+  when: string;
   then: string; now: number; highlight?: string[]; onPick: (day: string) => void;
 }) {
   const previousDays = daily?.days.filter(d => !d.inRange) ?? [];
@@ -137,12 +152,15 @@ export function GoalsReached({ daily, dailyState, totals, totalsState, then, now
   else if (!totals) figures = <div className="flex w-full flex-col gap-4"><Bone className="h-11 w-3/4" /><Bone className="h-11 w-1/2" /></div>;
   else {
     const { current: c, previous: p } = totals;
-    const of = c.eligible ?? c.people;
+    const of = c.eligible === undefined ? undefined
+      : `${formatCount(c.reached)} of ${plural(c.eligible, "person", "people")}${c.eligible === c.people ? "" : " your goals apply to"}`;
+    const change = shareChangeWords(c.rate, p.rate, then);
+    const typical = typicalDay(daily);
     figures = (
       <dl className="w-full divide-y">
-        <Fig label="Share of people" value={formatShare(c.rate)} note={shareChangeWords(c.rate, p.rate, then)} />
-        <Fig label="Reached a goal" value={formatCount(c.reached)}
-          note={c.eligible === undefined ? undefined : `of ${plural(of, "person", "people")}${c.eligible === c.people ? " with a run" : " your goals apply to"}`} />
+        <Fig label={when.charAt(0).toUpperCase() + when.slice(1)} value={formatShare(c.rate)}
+          note={[of, change].filter(Boolean).join(", ")} />
+        {typical !== undefined && <Fig label="On a typical day" value={formatShare(typical)} note="of that day's people" />}
       </dl>
     );
   }
@@ -153,7 +171,7 @@ export function GoalsReached({ daily, dailyState, totals, totalsState, then, now
         <div className="mb-2 flex flex-wrap items-start justify-between gap-x-4 gap-y-1">
           <div>
             <h2 className="text-[15px]/[22px] font-semibold">People who reached a goal</h2>
-            <p className="text-muted-foreground text-[13px]/5">Each day, the share of that day's people</p>
+            <p className="text-muted-foreground text-[13px]/5">Share of each day's people, by day</p>
           </div>
           {keys.length > 0 && <ChartKey items={keys} />}
         </div>

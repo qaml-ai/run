@@ -33,7 +33,7 @@ function line(row: BreakdownRow, state: HomeState, setBy: (by: BreakdownBy) => v
         open: () => openRuns({ since: window.since, until: window.until, agent, model: row.key }),
       };
     case "notModelCalls":
-      return { name: "Tools and running time", plain: "Tools and running time", meta: "Tool fees, and time agents spent working", open: () => setBy("tool") };
+      return { name: "Tools and running time", plain: "Tools and running time", meta: "Tool fees and time agents spent working", open: () => setBy("tool") };
     case "modelCalls":
       return { name: "Model calls", plain: "Model calls", meta: "What the models charged for every call", open: () => setBy("model") };
     case "runningTime":

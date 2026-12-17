@@ -155,9 +155,10 @@ it("measures each goal over people, and opens the clicked row by slug", async ()
   start("outcomes");
   const table = within(await screen.findByRole("table"));
   expect(screen.getByRole("heading", { name: "People who reached a goal" })).toBeTruthy();
-  await screen.findByText("up from 33% in the previous 7 days");
+  // The range's share, with who it's out of and its change, under the range's own name.
+  await screen.findByText("4 of 8 people, up from 33% in the previous 7 days");
+  expect(screen.getByText("In the last 7 days")).toBeTruthy();
   expect(screen.getByText("50%")).toBeTruthy();
-  expect(screen.getByText("of 8 people with a run")).toBeTruthy();
   const headers = table.getAllByRole("columnheader").map(cell => cell.textContent);
   const values = (row: HTMLElement) => Object.fromEntries(
     within(row).getAllByRole("cell").map((cell, i) => [headers[i], cell.textContent]),

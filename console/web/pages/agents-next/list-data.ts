@@ -1,6 +1,6 @@
 import { columns, literal, sql, timeFilter } from "@/lib/client/analytics";
 import { summarizeRuns } from "@/lib/client/runs";
-import type { Agent, RunsSummary } from "@/lib/client/types";
+import type { RunsSummary } from "@/lib/client/types";
 import { compareRates } from "@/lib/config-changes";
 import { incomplete, parseCount, requireComplete } from "../home/usage/queries";
 
@@ -40,16 +40,7 @@ export function failedChange(stats: AgentStats): { moved: "up" | "down"; previou
   if (moved === "up" || moved === "down") return { moved, previousRate: previous.totals.failed / previous.totals.runs };
 }
 
-const generatedSlug = /^untitled-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-export function isUntitledAgent(agent: Agent): boolean {
-  return generatedSlug.test(agent.slug) && (agent.name == null || agent.name === "Untitled agent");
-}
-
-/** What the list calls an agent: its slug, except a renamed untitled agent, whose generated slug means nothing. */
-export function agentLabel(agent: Agent): string {
-  return generatedSlug.test(agent.slug) && agent.name ? agent.name : agent.slug;
-}
+export { agentLabel, isUntitledAgent } from "./untitled";
 
 export type UntitledStats = { sessions: number; runs: number; failed: number; spendUsd: number };
 

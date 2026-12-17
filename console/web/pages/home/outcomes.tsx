@@ -7,7 +7,7 @@ import { openRuns as openRunsDrawer, type RunsFilter } from "@/components/obs/dr
 import { isAnalyticsUnavailable } from "@/lib/client/request";
 import { openDrawer } from "@/lib/drawers";
 import type { HomeState } from "@/lib/home-state";
-import { formatCount, formatDayLabel } from "@/lib/time-words";
+import { formatCount, formatDayLabel, formatDayRange } from "@/lib/time-words";
 import type { UsualRange } from "@/lib/usual-range";
 import { useHomePromptAsk } from "./home";
 import { chartQuery } from "./outcomes/chart-days";
@@ -27,16 +27,17 @@ const listing = (values: string[]) => values.length < 2 ? values.join("") : valu
 
 const usualWords = ({ low, high }: UsualRange) => `usually ${Math.round(low * 100)}–${formatShare(high)}`;
 
-/** Days in the range whose share of people reaching a goal sits clearly outside the usual range: past its edge by a
+/** Whole days in the range (today is still filling in, and goals like a purchase can land a day later) whose share of
+ *  people reaching a goal sits clearly outside the usual range: past its edge by a
  *  tenth of its middle or more, so a shift of a few hundredths never reads as news. Days that moved the same way share
  *  a row. Nothing while a day is picked. */
 function worthRows(daily: Daily | undefined, now: number, pick: (day: string) => void): WorthALookRow[] {
   const usual = daily?.usual;
   if (!daily || !usual) return [];
   const margin = (usual.low + usual.high) / 2 * 0.1;
-  const days = daily.days.filter(d => d.inRange && d.rate !== null && !!d.people);
   const label = (day: string) => formatDayLabel(day, now);
-  const on = (day: string) => label(day) === "Today" ? "today" : "on " + label(day);
+  const days = daily.days.filter(d => d.inRange && d.rate !== null && !!d.people && label(d.day) !== "Today");
+  const on = (day: string) => "on " + label(day);
   const rows: WorthALookRow[] = [];
   const moves = [
     ["fell", days.filter(d => d.rate! < usual.low - margin)],
@@ -50,7 +51,7 @@ function worthRows(daily: Daily | undefined, now: number, pick: (day: string) =>
       : `${verb === "fell" ? "as low as" : "as high as"} ${formatShare(extreme.rate)} on ${list.length} days`;
     rows.push({
       key: verb,
-      when: list.length === 1 ? label(list[0].day) : `${label(list[0].day)}–${label(list.at(-1)!.day)}`,
+      when: list.length === 1 ? label(list[0].day) : formatDayRange(list[0].day, list.at(-1)!.day),
       text: `People reaching a goal ${verb} to ${values} (${usualWords(usual)}).`,
       action: { label: "Show " + label(extreme.day), onClick: () => pick(extreme.day) },
       days: list.map(d => d.day),
@@ -106,7 +107,11 @@ export function OutcomesTab({ state }: { state: HomeState }) {
       ) : hasGoals && rows && !rows.length ? (
         <Section title="Goals">
           <TableFrame className="flex min-h-14 items-center px-4 py-3 text-sm/5">
-            <span>No one had a run {when}, so there's no one to count toward your goals.</span>
+            <span>
+              {totals.data?.current.runs
+                ? `${agent ? `${agent}'s runs` : "Runs"} ${when} aren't tied to a person, so there's no one to count toward goals.`
+                : `No runs ${when}, so there's no one to count toward goals yet.`}
+            </span>
           </TableFrame>
         </Section>
       ) : hasGoals && rows && !active.length ? (
@@ -119,7 +124,7 @@ export function OutcomesTab({ state }: { state: HomeState }) {
           <div className="mt-4">
             <GoalsReached daily={daily.data} dailyState={{ loading: daily.loading, failed: !!daily.error && !daily.data, retry: daily.reload }}
               totals={goals.data} totalsState={{ loading: goals.loading, failed: false, retry: goals.reload }}
-              then={then} now={now} highlight={hovered ?? (day ? [day] : undefined)} onPick={pick} />
+              when={when} then={then} now={now} highlight={hovered ?? (day ? [day] : undefined)} onPick={pick} />
           </div>
           <WorthALook rows={worth} onHighlight={setHovered} />
           <Section title="Goals" description={goalsNote}>

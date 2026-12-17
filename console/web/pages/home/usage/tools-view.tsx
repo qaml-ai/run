@@ -139,7 +139,7 @@ export function ToolsView({ state, data, comparable, issues }: {
           </Table>
           <TableFooter>
             Bars run from 0 to 10 s: dark is a typical call, light the slowest 5%, and a mark at the end means slower
-            than 10 s. Spend is what a tool charged by itself, like web search fees. A row lists the runs that called it.
+            than 10 s. Spend is what a tool charged by itself, like web search fees. Click a row to see the runs that called it.
           </TableFooter>
         </TableFrame>
       )}

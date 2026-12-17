@@ -34,7 +34,7 @@ export function GoalsTable({ rows, loading, failed, unavailable, onRetry, vs, ag
     return (
       <TableFrame className="px-4 py-4">
         <p role="status" className="text-muted-foreground text-[13px]/5">
-          Goals can't be counted right now. Your agents are running normally.{" "}
+          Goals can't load right now. Your agents are running normally.{" "}
           <InlineLink onClick={() => void onRetry()}>Try again</InlineLink>
         </p>
       </TableFrame>

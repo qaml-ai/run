@@ -102,7 +102,7 @@ export function SidebarContent({ route, me, billing, current, overviewTo, setup,
       </div>
       <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-3 pt-1 pb-3">
         {route.area === "settings" ? (
-          <SettingsNav current={current} teams={!!me.team} search={preview && (
+          <SettingsNav current={current} teams={!!me.team} preview={preview} search={preview && (
             <PreviewNavBoundary>
               <Suspense fallback={<div aria-hidden="true" className="border-border bg-background mb-2 h-8 shrink-0 border" />}><SidebarSearch /></Suspense>
             </PreviewNavBoundary>

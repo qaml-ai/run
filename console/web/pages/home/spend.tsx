@@ -7,7 +7,7 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { useConfigChanges } from "@/lib/config-changes";
 import type { HomeState } from "@/lib/home-state";
 import { navigate } from "@/lib/router";
-import { formatChange, formatDayLabel, formatPercent, formatSpend } from "@/lib/time-words";
+import { formatChange, formatCount, formatDayLabel, formatPercent, formatSpend } from "@/lib/time-words";
 import { InlineLink } from "@/components/obs/inline-link";
 import { isUnusual } from "@/lib/usual-range";
 import { useHomePromptAsk } from "./home";
@@ -52,7 +52,16 @@ export function unusualSpend(daily: Daily | undefined, totals: PeriodTotals | un
   const when = daysLabel(days, daily.days);
   let why = "";
   let by: BreakdownBy = agent ? "person" : "agent";
-  if (high && totals?.comparable && totals.previous.runs && totals.current.runs && totals.previous.spend) {
+  const usualRuns = daily.usual.runs;
+  if (high && days.length === 1 && usualRuns) {
+    // One day: what that day did, against its own usual, never the range's change.
+    const [day] = days;
+    if (day.runs > usualRuns.high) why = `: ${formatCount(day.runs)} runs (usually ${usualWords(usualRuns, "count")})`;
+    else {
+      why = `, with a usual number of runs, so its runs cost more`;
+      by = "model";
+    }
+  } else if (high && totals?.comparable && totals.previous.runs && totals.current.runs && totals.previous.spend) {
     const runs = totals.current.runs / totals.previous.runs - 1;
     const perRun = (totals.current.spend / totals.current.runs) / (totals.previous.spend / totals.previous.runs) - 1;
     const runWords = Math.abs(runs) < 0.005 ? "as many runs as" : `${formatPercent(Math.abs(runs))} ${runs > 0 ? "more" : "fewer"} runs than`;
@@ -120,7 +129,7 @@ function SpendCard({ state, daily, totals, hover }: {
   );
   let chart: ReactNode;
   if (daily.unavailable) {
-    chart = <WarehouseDown what="Daily spend and the breakdowns by model, agent, person and tool" onRetry={daily.reload} height={CHART_HEIGHT}
+    chart = <WarehouseDown what="Spend a day, where it went and spend on failed runs" onRetry={daily.reload} height={CHART_HEIGHT}
       kept={totals.data?.source === "runIndex" ? "The total above comes straight from your runs." : undefined} />;
   } else if (daily.error) {
     chart = <LoadError what="Spend a day" error={daily.error} onRetry={daily.reload} />;

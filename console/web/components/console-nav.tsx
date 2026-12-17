@@ -85,9 +85,12 @@ export function FootNav() {
 
 /**
  * The Settings area's sidebar: the search (in the preview, so ⌘K works here as everywhere else), the way back, the
- * eyebrow, then its pages. With teams off (no `team` on `/v2/me`) there is no Team page.
+ * group's label, then its pages. In the preview the label reads like the main sidebar's "Setup"; outside it, the pixel
+ * eyebrow it always had. With teams off (no `team` on `/v2/me`) there is no Team page.
  */
-export function SettingsNav({ current, teams = true, search }: { current?: string; teams?: boolean; search?: ReactNode }) {
+export function SettingsNav({ current, teams = true, search, preview = false }: {
+  current?: string; teams?: boolean; search?: ReactNode; preview?: boolean;
+}) {
   return (
     <div className="flex flex-col">
       {search}
@@ -95,9 +98,9 @@ export function SettingsNav({ current, teams = true, search }: { current?: strin
         <ArrowLeft aria-hidden="true" className="size-4 shrink-0" />
         Back to console
       </Link>
-      <div className="px-2.5 pt-5 pb-2">
-        <Eyebrow>Settings</Eyebrow>
-      </div>
+      {preview
+        ? <div className="text-muted-foreground px-2.5 pt-5 pb-1 text-xs/4 font-medium">Settings</div>
+        : <div className="px-2.5 pt-5 pb-2"><Eyebrow>Settings</Eyebrow></div>}
       <nav aria-label="Settings" className="flex flex-col gap-0.5">
         {SETTINGS_NAV.filter(item => teams || item.to !== "settings/team").map(item => <NavLink key={item.to} item={item} active={current === item.to} />)}
       </nav>
