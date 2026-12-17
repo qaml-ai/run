@@ -1,6 +1,6 @@
 import type { ApiError } from "./request";
 import type {
-  Admission, AdmissionQuery, AdmissionSummary, AdmissionSummaryQuery, Agent, Bounds, Events, EventsQuery,
+  Admission, AdmissionQuery, AdmissionSummary, AdmissionSummaryQuery, Agent, Bounds, Budget, Events, EventsQuery,
   Experiment, ExperimentDetail, ExperimentResults, Goal, GoalsQuery, Issues, IssuesQuery, Limits, Me, People,
   PeopleQuery, PersonDetail, Poll, Runs, RunsQuery, RunsSummary, SessionDetail, SessionQuery, Sessions,
   SqlResult, Steps, StepsQuery, SummaryQuery,
@@ -45,4 +45,5 @@ export interface ConsoleApi {
   getExperimentResults(id: string, signal?: AbortSignal): Promise<ExperimentResults>;
   getMe(query?: undefined, signal?: AbortSignal): Promise<Me>;
   getLimits(query?: undefined, signal?: AbortSignal): Promise<Limits>;
+  getBudget(query?: undefined, signal?: AbortSignal): Promise<Budget>;
 }
