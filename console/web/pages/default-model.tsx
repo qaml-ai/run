@@ -130,7 +130,7 @@ export function DefaultModelSection({ onAddKey, onSaved }: {
         </span>
       }
       description={preview
-        ? "New sessions use it, and so do sessions that follow it. Sessions with a model of their own keep theirs."
+        ? "Agents and sessions that don't name a model use it. Those set to a model keep theirs."
         : "New agents use it, and so do agents that follow it. Agents with a model of their own keep theirs."}
     >
       <Card className="gap-0 py-0">
@@ -253,7 +253,7 @@ function statusText({ error, dirty, saved, following, target, starter }: {
   if (dirty) {
     return following > 0
       ? <>{agents(following, preview)} that follow the default switch to <Id>{target}</Id> at their next run.</>
-      : <>New {preview ? "sessions" : "agents"} use <Id>{target}</Id> from now on.</>;
+      : <>{preview ? "Agents and sessions that don't name a model" : "New agents"} use <Id>{target}</Id> from now on.</>;
   }
   if (saved) return <span className="inline-flex items-center gap-1"><Check className="size-3.5" aria-hidden="true" />Saved. {preview ? "Sessions" : "Agents"} that follow the default use it from their next run.</span>;
   if (starter?.starterCreditModel) {
@@ -281,13 +281,16 @@ function Warning({ children, action }: { children: ReactNode; action?: ReactNode
 /** "9 agents have a model of their own. 1 uses a model key set, so it keeps its model." Counted on the server. */
 function OwnModelLine({ own, inKeySet }: { own: number; inKeySet: number }) {
   const preview = usePreview();
+  const description = preview
+    ? (own === 1 ? "is set to a model, so it doesn't follow the default." : "are set to a model, so they don't follow the default.")
+    : (own === 1 ? "has a model of its own." : "have a model of their own.");
   const keySet = inKeySet === 0 ? ""
     : inKeySet === own ? (own === 1 ? " It uses a model key set, so it keeps its model." : " They use model key sets, so they keep theirs.")
       : inKeySet === 1 ? " 1 uses a model key set, so it keeps its model."
         : ` ${formatCount(inKeySet)} use model key sets, so they keep theirs.`;
   return (
     <p className="text-muted-foreground text-[13px]/5">
-      {agents(own, preview)} {own === 1 ? "has a model of its own." : "have a model of their own."}{keySet}
+      {agents(own, preview)} {description}{keySet}
     </p>
   );
 }
@@ -440,7 +443,10 @@ function SwitchDialog({ expected, target, onClose, onDone }: {
           <AlertDialogDescription>
             {one ? "From its next run it uses " : "From their next run they use "}
             <span className="text-foreground"><Id>{target}</Id></span>
-            {one ? ", and follows the default when you change it. Its own model choice is replaced." : ", and follow the default when you change it. Their own model choices are replaced."}
+            {one ? ", and follows the default when you change it. " : ", and follow the default when you change it. "}
+            {preview
+              ? `The model ${one ? "it" : "each"} was set to is replaced, even one that came from its agent.`
+              : one ? "Its own model choice is replaced." : "Their own model choices are replaced."}
           </AlertDialogDescription>
         </AlertDialogHeader>
         {loadError ? (
