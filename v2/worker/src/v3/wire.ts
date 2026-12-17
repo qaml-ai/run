@@ -1,4 +1,5 @@
-import type { RunRecord } from "../types.ts";
+import { handoffs, type Receipt } from "./handoff.ts";
+import type { Env, RunRecord } from "../types.ts";
 import { v3ErrorCode } from "./model.ts";
 
 const names = new Map(Object.entries({
@@ -31,7 +32,7 @@ function errorView(error: Record<string, unknown>) {
   return view;
 }
 
-type Owner = { id: string; agent: string | null; agentId: string | null; agentName: string | null };
+type Owner = { receipts?: Map<string, Receipt>; handoffTools?: string[]; id: string; agent: string | null; agentId: string | null; agentName: string | null };
 
 // Traverse only runtime envelopes. Structured model outputs, history messages, schemas, tool
 // arguments and answers are customer data, even when their keys happen to be "agentId" or "error".
@@ -66,6 +67,15 @@ export function project(value: object, owner?: Owner): Record<string, unknown> {
   }
   // Session-local RunRecords don't carry the tenant's binding. Never spread the private index row.
   if (owner && view.sessionId === owner.id && view.id && view.status) {
+    const receipt = owner.receipts?.get(String(view.id));
+    view.handedOff = false;
+    if (receipt && owner.handoffTools?.includes(receipt.tool) && Array.isArray(view.toolCalls)
+      && view.toolCalls.some(call => call.ok === true && call.id === receipt.callId && call.name === receipt.tool)) {
+      view.handedOff = true;
+      view.handoff = receipt;
+      view.status = "completed";
+      view.error = null;
+    }
     view.agent = owner.agent;
     view.agentId = owner.agentId;
     view.agentName = owner.agentName;
@@ -90,9 +100,14 @@ function runCalls(run: RunRecord, offset: number, owner?: Owner) {
   };
 }
 
+export async function projectLocal(env: Env | undefined, data: object, owner?: Owner) {
+  if (!env || !owner?.handoffTools?.length) return project(data, owner);
+  return project(data, { ...owner, receipts: await handoffs(env, owner.id, data as Record<string, unknown>) });
+}
+
 export async function projectResponse(response: Response, callOffset?: number, oauth = false, owner?: Owner,
   read?: (data: object) => Promise<object>,
-  titles?: (ids: string[]) => Promise<{ id: string; title: string | null }[]>) {
+  titles?: (ids: string[]) => Promise<{ id: string; title: string | null }[]>, env?: Env) {
   if (!response.body || !response.headers.get("content-type")?.includes("application/json")) return response;
   const data = await response.json<Record<string, unknown>>();
   if (titles && response.ok) {
@@ -106,7 +121,7 @@ export async function projectResponse(response: Response, callOffset?: number, o
     error.retryAfterSeconds = 1;
     headers.set("Retry-After", String(error.retryAfterSeconds));
   }
-  const body = callOffset !== undefined && response.ok ? runCalls(data as unknown as RunRecord, callOffset, owner) : project(data, owner);
+  const body = callOffset !== undefined && response.ok ? runCalls(data as unknown as RunRecord, callOffset, owner) : await projectLocal(env, data, owner);
   if (oauth && "sessionToken" in body) delete body.sessionToken;
   headers.delete("content-length");
   const location = headers.get("location");

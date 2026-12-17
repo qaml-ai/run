@@ -581,6 +581,7 @@ export interface AgentConfig {
   instructions: string;
   language?: string | null;
   definition?: string | null;
+  handoffTools?: string[];
   tools: CustomToolSpec[];
   mcpServers: McpServerSpec[];
   toolIdentity?: ToolIdentity;
@@ -697,6 +698,7 @@ export interface AgentUpsertInput {
   instructions?: string;
   language?: string | null;
   definition?: string;
+  handoffTools?: string[];
   tools?: CustomToolSpec[];
   mcpServers?: McpServerSpec[];
   toolIdentity?: ToolIdentity;

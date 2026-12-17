@@ -42,6 +42,30 @@ test("v3 resource names, lifecycle and error vocabulary", () => {
     { usage: { activeMs: 20 }, totals: { activeTimeUsd: 0.001 } });
 });
 
+test("only a successful terminal handoff masks failure in v3", () => {
+  const owner = { id: "a", agent: null, agentId: null, agentName: null, handoffTools: ["transfer"] };
+  const call = { id: "c", name: "transfer", ok: true };
+  const raw = { agentId: "a", id: "r", endedAt: 42, status: "failed", error: { code: "model_error" }, outcome: { id: "grade" } };
+  for (const toolCalls of [[], [{ ...call, ok: false }], [call, { ...call, id: "d", name: "other" }]]) {
+    const view = project({ ...raw, toolCalls }, owner);
+    assert.equal(view.handedOff, false);
+    assert.equal(view.status, "failed");
+  }
+  for (const code of ["spend_limit_exceeded", "outcome_grader_failed", "model_error"]) {
+    const failed = project({ ...raw, error: { code }, toolCalls: [call] }, owner);
+    assert.equal(failed.status, "failed");
+    assert.equal(failed.handedOff, false);
+    assert.deepEqual(failed.error, { code });
+  }
+  const receipts = new Map([["r", { tool: call.name, callId: call.id, at: 42 }]]);
+  const view = project({ ...raw, toolCalls: [call] }, { ...owner, receipts });
+  assert.equal(view.status, "completed");
+  assert.equal(view.error, null);
+  assert.deepEqual(view.handoff, { tool: "transfer", callId: "c", at: 42 });
+  assert.deepEqual(view.outcome, raw.outcome);
+  assert.equal(raw.status, "failed");
+});
+
 test("empty and non-JSON replies pass through without parsing", async () => {
   assert.equal((await projectResponse(new Response(null, { status: 204 }))).status, 204);
   assert.equal(await (await projectResponse(new Response("busy", { status: 503 }))).text(), "busy");
@@ -134,6 +158,91 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
     assert.deepEqual(history.messages, await handle.history());
     assert.ok(history.messages.length > 0);
     assert.ok((await v3.sessions.events(session.id, { runId: run.id })).events.length > 0);
+  });
+
+  await t.test("duplicate acknowledgments and stale reports keep one receipt and the v2 error", async () => {
+    const { api, control } = await tenant();
+    await api("/v3/sessions", "POST", { key: "desk", handoffTools: ["transfer"] });
+    await control("replay-handoff");
+    const { runs } = await api("/v3/runs?status=completed&handedOff=true");
+    assert.equal(runs.length, 1);
+    assert.equal(runs[0].handoff.callId, "call_1");
+    assert.equal(runs[0].error, null);
+    assert.equal(runs[0].errorCode, null);
+    assert.equal((await api("/v3/runs?status=failed")).runs.length, 0);
+    const { counts } = await api("/v3/runs/summary?handedOff=true");
+    assert.equal(counts.matchedRuns, 1);
+    assert.equal(counts.failedRuns, 0);
+    const original = (await api("/v2/runs?status=failed")).runs[0];
+    assert.equal(original.status, "failed");
+    assert.equal(original.errorCode, "model_error");
+    assert.ok(!("handoff" in original));
+  });
+
+  await t.test("a tagged success cannot hide a subsequent grader failure", async () => {
+    const { api, control } = await tenant();
+    const s = await api("/v3/sessions", "POST", { key: "graded", builtins: ["human"], handoffTools: ["ask_human"] });
+    const path = "/v3/sessions/graded";
+    const paused = await api(path + "/runs", "POST", { prompt: 'Choose [CALL:ask_human {"question":"OK?"}]', wait: true });
+    await control("grader-error:" + s.id);
+    const run = await api(path + "/inputs/" + paused.inputs[0].id, "POST", { answer: "yes", wait: true });
+    assert.equal(run.toolCalls.at(-1).ok, true);
+    assert.equal(run.status, "failed");
+    assert.equal(run.error.code, "outcome_grader_failed");
+    assert.equal(run.handedOff, false);
+    const page = await until(() => api("/v3/runs?status=failed"), p => p.runs.length === 1, "graded failure");
+    assert.equal(page.runs[0].handedOff, false);
+    assert.equal((await api("/v3/runs?handedOff=true")).runs.length, 0);
+    assert.equal((await api(path)).handedOff, false);
+  });
+
+  await t.test("handoff requires an acknowledged terminating tool and follows the session snapshot", async () => {
+    const { api, rejects } = await tenant();
+    for (const handoffTools of ["ask_human", [null], [" "], ["a", "a"]]) {
+      await rejects(400, "invalid_request", "/v3/agents", "POST", { slug: "desk", handoffTools });
+    }
+    const handoffTools = ["transfer", "ask_human"];
+    const agent = await api("/v3/agents", "POST", { slug: "desk", builtins: ["human"], handoffTools });
+    assert.deepEqual(agent.config.handoffTools, handoffTools);
+    assert.ok(!("handoffTools" in (await api("/v2/definitions/desk")).config));
+    const s = await api("/v3/sessions", "POST", { key: "ticket", agent: "desk" });
+    await api("/v3/agents/desk", "PATCH", { handoffTools: [] });
+    const path = "/v3/sessions/ticket";
+    const prompt = 'Choose [CALL:ask_human {"question":"OK?"}]';
+    const actor = "customer-2073";
+    const waiting = await api(path + "/messages", "POST", { prompt, actor, wait: true });
+    assert.equal(waiting.handedOff, false);
+    const run = await api(path + "/inputs/" + waiting.inputs[0].id, "POST", { actor, answer: "yes", wait: true });
+    assert.equal(run.handedOff, true);
+    assert.deepEqual(run.handoff, { tool: "ask_human", callId: run.toolCalls.at(-1).id, at: run.endedAt });
+    const detail = await api("/v3/runs/" + run.id);
+    assert.deepEqual(detail.handoff, run.handoff);
+    assert.equal(detail.title, prompt);
+    assert.ok(!("handedOff" in await api("/v2/agents/ticket/runs/" + run.id)));
+    const list = "/v3/runs?handedOff=true";
+    const page = await until(() => api(list), p => p.runs.length === 1, "handoff indexed");
+    assert.equal(page.scope.filters.handedOff, true);
+    assert.equal(page.runs[0].title, prompt);
+    assert.equal(page.runs[0].actor, actor);
+    assert.equal(page.runs[0].personId, actor);
+    const grouped = await api("/v3/runs/summary?handedOff=true&groupBy=personId");
+    assert.equal(grouped.scope.filters.handedOff, true);
+    assert.equal(grouped.scope.groupBy, "personId");
+    assert.equal(grouped.counts.matchedRuns, 1);
+    assert.deepEqual(page.runs[0].handoff, run.handoff);
+    assert.equal(page.runs[0].handedOff, true);
+    assert.equal((await api(path)).handedOff, true);
+    assert.equal((await api("/v3/sessions")).sessions[0].handedOff, true);
+    assert.equal((await api("/v3/runs?handedOff=false")).runs.length, 0);
+    await rejects(400, "invalid_request", "/v3/runs?handedOff=no");
+    assert.ok(!("handedOff" in (await api("/v2/runs")).runs[0]));
+    const next = { prompt: "plain", wait: true, idempotencyKey: "next" };
+    const plain = await api(path + "/runs", "POST", next);
+    assert.equal(plain.handedOff, false);
+    assert.equal((await api(path + "/runs", "POST", next)).id, plain.id);
+    await until(() => api(path), row => row.handedOff === false, "latest run resets handoff");
+    assert.deepEqual((await api(list)).runs.map((r: { id: string }) => r.id), [run.id]);
+    assert.deepEqual((await api("/v3/sessions", "POST", { key: "later", agent: s.agent })).handoffTools, []);
   });
 
   await t.test("slug and opaque ID name the same agent, and edits affect only future sessions", async () => {

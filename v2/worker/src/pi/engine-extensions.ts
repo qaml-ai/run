@@ -11,7 +11,7 @@ import { abuseMeteredBucket } from "../abuse-storage.ts";
 import { createChannelToolExtension } from "../channels/agent-tool.ts";
 import { createCamelRunSwarmExtension } from "../swarm/extension.ts";
 import { requireProductionBinding } from "../lib/runtime-env.ts";
-import { defineExtension, defineTool, section, type Extension, type TaskId, type ToolExecutionApi, type ToolRegistration } from "@earendil-works/pi-durable";
+import { hook, ToolTask, defineExtension, defineTool, section, type Extension, type TaskId, type ToolExecutionApi, type ToolRegistration } from "@earendil-works/pi-durable";
 import { runExtraction } from "../extractions.ts";
 import type { CodemodeGlobal } from "@earendil-works/pi-durable/codemode";
 import { createToolSearchExtension } from "@earendil-works/pi-durable/tool-search";
@@ -1052,6 +1052,22 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
         })),
       }),
     );
+  }
+
+  // Pi commits a tool round as the answer only if every call requests termination.
+  // A nested call cannot terminate the outer program.
+  if (cfg.handoffTools?.length && !snap.extension("camelrun-handoff")) {
+    const names = new Set(cfg.handoffTools);
+    t.registry.install(defineExtension({
+      name: "camelrun-handoff",
+      hooks: [hook(ToolTask, {
+        afterTool(call, result) {
+          if (!call.parent && names.has(call.name) && !result.isError && !result.diagnostics?.some(d => d.severity === "error")) {
+            return { ...result, control: { ...result.control, terminate: true } };
+          }
+        },
+      })],
+    }));
   }
 
   if (!snap.extension("camelrun-billing")) {

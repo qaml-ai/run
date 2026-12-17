@@ -13,18 +13,21 @@ export function indexRunReport(sql: SqlStorage, agentId: string, r: RunReport, c
   const identity = actor || userId;
   // Naming started_at in SET rewrites the time index even when the value is unchanged.
   const changeStart = r.startedAt != null && r.startedAt !== previousStart;
+  // Match only the immutable session snapshot. Keep the first receipt on equal-sequence replay.
   return sql.exec(`INSERT INTO runs_index (
     run_id, agent_id, agent_key, status, started_at, ended_at, duration_ms, model, definition_slug,
     config_hash, billing_mode, error_code, provider_error, error_layer, error_category, cost_usd, input_tokens, output_tokens,
     cache_read_tokens, cache_write_tokens, vm_ms, agent_ms, first_token_ms, first_tool_ms,
     tool_call_count, tool_error_count, failed_tools_json, files_changed_count, last_seq, updated_at,
-    experiment_id, experiment_arm, title${identity ? ", actor, user_id" : ""}
+    experiment_id, experiment_arm, title, handoff_json${identity ? ", actor, user_id" : ""}
   ) VALUES (
     ?1, ?2, COALESCE((SELECT agent_key FROM agents_index WHERE id = ?2), ''), ?3, COALESCE(?4, ?5),
     ?6, ?7, COALESCE(?8, ''), COALESCE(?9, ''), COALESCE(?10, ''), COALESCE(?11, ''), ?12, ?13, ?29, ?30,
     COALESCE(?14, 0), COALESCE(?15, 0), COALESCE(?16, 0), COALESCE(?17, 0), COALESCE(?18, 0),
     COALESCE(?19, 0), COALESCE(?20, 0), ?21, ?22, COALESCE(?23, 0), COALESCE(?24, 0), COALESCE(?28, '[]'), COALESCE(?25, 0), ?26, ?27,
-    ?31, ?32, ?33${identity ? ", ?34, ?35" : ""}
+    ?31, ?32, ?33,
+    ${r.terminalHandoff ? `CASE WHEN json_extract(?34,'$.tool') IN
+      (SELECT value FROM json_each((SELECT v3_handoff_tools FROM agents_index WHERE id=?2))) THEN ?34 END` : "?34"}${identity ? ", ?35, ?36" : ""}
   ) ON CONFLICT(run_id) DO UPDATE SET
     agent_key = COALESCE(NULLIF(excluded.agent_key, ''), agent_key), status = excluded.status,
     ${changeStart ? "started_at = ?4," : ""}
@@ -43,8 +46,9 @@ export function indexRunReport(sql: SqlStorage, agentId: string, r: RunReport, c
     files_changed_count = COALESCE(?25, files_changed_count),
     experiment_id = COALESCE(experiment_id, ?31), experiment_arm = COALESCE(experiment_arm, ?32),
     title = COALESCE(title, excluded.title),
+    handoff_json = COALESCE(handoff_json, excluded.handoff_json),
     last_seq = excluded.last_seq, updated_at = excluded.updated_at
-    ${identity ? ", actor = COALESCE(NULLIF(?34, ''), actor), user_id = COALESCE(NULLIF(?35, ''), user_id)" : ""}
+    ${identity ? ", actor = COALESCE(NULLIF(?35, ''), actor), user_id = COALESCE(NULLIF(?36, ''), user_id)" : ""}
   WHERE excluded.last_seq >= runs_index.last_seq`,
     r.runId, agentId, r.status, r.startedAt ?? null, r.at, r.endedAt ?? null, r.durationMs ?? null,
     r.model ?? null, r.definitionSlug ?? null, r.configHash ?? null, r.billingMode ?? null, code, provider,
@@ -53,6 +57,7 @@ export function indexRunReport(sql: SqlStorage, agentId: string, r: RunReport, c
     r.toolCallCount ?? null, r.toolErrorCount ?? null, r.filesChangedCount ?? null, r.seq, now,
     r.failedTools ? JSON.stringify(r.failedTools) : null, cause?.layer ?? "", cause?.category ?? "",
     r.experimentId ?? null, r.experimentArm ?? null, r.title ?? null,
+    r.terminalHandoff ? JSON.stringify(r.terminalHandoff) : null,
     ...(identity ? [actor ?? "", userId ?? ""] : [])).rowsWritten > 0;
 }
 

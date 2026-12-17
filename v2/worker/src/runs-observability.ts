@@ -37,6 +37,7 @@ export type SummarizeRunsInput = ToolFilters & { days?: number; groupBy?: RunsSu
 type Cursor = { startedAt: number; runId: string };
 type ParsedFilters = Omit<ToolFilters, "status" | "since" | "until" | "limit"> & {
   userFirstSeenSince?: number; userFirstSeenUntil?: number;
+  handedOff?: boolean;
   definitionId?: string;
   status?: RunStatus[]; since?: number; until?: number; limit: number;
 };
@@ -229,13 +230,16 @@ function runsScope(tenantId: string, query: RunsListQuery) {
   };
 }
 
-type RunQueryOptions = { publicOrigin?: string; v3?: { agentId?: string } };
+type RunQueryOptions = { publicOrigin?: string; v3?: { agentId?: string; handedOff?: boolean } };
 
 export async function queryRuns(
   env: Env, tenantId: string, raw: Raw, opts: RunQueryOptions = {},
 ): Promise<RunsListResponse> {
   const query = parseRunsList(raw);
-  if (opts.v3) query.definitionId = opts.v3.agentId;
+  if (opts.v3) {
+    query.definitionId = opts.v3.agentId;
+    query.handedOff = opts.v3.handedOff;
+  }
   // An older TenantDO must never silently ignore an identity filter during a deferred update.
   const method = opts.v3 ? "v3QueryRuns" : "queryRuns";
   const [res, delivery] = await Promise.all([
@@ -264,7 +268,10 @@ export async function summarizeRuns(
   env: Env, tenantId: string, raw: Raw, opts: RunQueryOptions = {},
 ): Promise<RunsSummaryResponse> {
   const query = parseRunsSummary(raw);
-  if (opts.v3) query.definitionId = opts.v3.agentId;
+  if (opts.v3) {
+    query.definitionId = opts.v3.agentId;
+    query.handedOff = opts.v3.handedOff;
+  }
   const method = opts.v3 ? "v3SummarizeRuns" : "summarizeRuns";
   const [res, delivery] = await Promise.all([
     callTenantRpcOrPending(method, () => getTenantStub(env, tenantId)[method](query)),

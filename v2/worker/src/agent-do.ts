@@ -293,6 +293,13 @@ export class AgentDO extends DurableObject<Env> {
       "SELECT id, title FROM runs WHERE id IN (SELECT value FROM json_each(?))", JSON.stringify(ids),
     ).toArray();
   }
+  async getV3Handoffs(ids: string[]) {
+    this.ensureSql();
+    return this.ctx.storage.sql.exec<{ id: string; handoff_json: string }>(
+      "SELECT id, handoff_json FROM runs WHERE id IN (SELECT value FROM json_each(?)) AND handoff_json IS NOT NULL",
+      JSON.stringify(ids),
+    ).toArray();
+  }
   getRun(runId: string, byIdempotencyKey = false, responseOffset?: number): Promise<RunRecord> { return runs.getRun(agent(this), runId, byIdempotencyKey, responseOffset); }
   async getSessionStatus() { return readSessionStatus(agent(this)); }
   getRunState(opts?: { since?: string }): Promise<runs.RunStateRead> { return runs.getRunState(agent(this), opts); }

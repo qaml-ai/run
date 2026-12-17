@@ -65,7 +65,10 @@ function* matching(sql: SqlStorage, q: RunsListQuery, limit: number, v3: boolean
     if (live) filter("r.agent_id = ?", live.id);
     else filter("(r.agent_id = ? OR r.agent_key = ?)", q.agent, q.agent);
   }
-  if (q.status) filter("r.status IN (SELECT value FROM json_each(?))", JSON.stringify(q.status));
+  const status = v3 ? "CASE WHEN r.handoff_json IS NOT NULL THEN 'completed' ELSE r.status END" : "r.status";
+  if (v3 && q.handedOff !== undefined) filter(q.handedOff ? "r.handoff_json IS NOT NULL" : "r.handoff_json IS NULL");
+  if (v3 && (q.errorCode || q.errorLayer || q.errorCategory)) filter("r.handoff_json IS NULL");
+  if (q.status) filter(status + " IN (SELECT value FROM json_each(?))", JSON.stringify(q.status));
   if (q.configHash) filter("r.config_hash = ?", q.configHash);
   // Only the immutable session binding identifies an owner. A legacy recorded slug is a label
   // even when another definition now uses it. Inline sessions have no v2 recorded slug.
@@ -84,7 +87,7 @@ function* matching(sql: SqlStorage, q: RunsListQuery, limit: number, v3: boolean
   // An original run index can predate the identity tables and columns.
   const identities = sql.exec("SELECT 1 FROM sqlite_master WHERE name = 'obs_users'").toArray().length;
   type Row = Omit<RunIndexItem, "agentDeleted" | "goals" | "consoleUrl" | "failedTools" | "error"> & {
-    agentDeleted: number; failedToolsJson: string; matches: number; goalHitsJson: string; firstSeen: number | null; lastSeen: number | null;
+    handoffJson?: string | null; agentDeleted: number; failedToolsJson: string; matches: number; goalHitsJson: string; firstSeen: number | null; lastSeen: number | null;
   };
   const rows = sql.exec<Row>(`
     SELECT (${predicate}) AS matches, r.run_id AS runId, r.agent_id AS agentId, COALESCE(a.agent_key, r.agent_key) AS agentKey,
@@ -92,9 +95,9 @@ function* matching(sql: SqlStorage, q: RunsListQuery, limit: number, v3: boolean
       ${identities ? `r.actor, ${identity},
         u.first_seen AS firstSeen, u.last_seen AS lastSeen` :
         "'' AS actor, '' AS userId, '[]' AS goalHitsJson, NULL AS firstSeen, NULL AS lastSeen"},
-      a.id IS NULL AS agentDeleted, r.status, r.started_at AS startedAt, r.ended_at AS endedAt,
+      a.id IS NULL AS agentDeleted, ${status} AS status, r.started_at AS startedAt, r.ended_at AS endedAt,
       r.duration_ms AS durationMs, r.model, ${slug} AS definitionSlug, r.config_hash AS configHash,
-      ${v3 ? `r.title, ${id} AS definitionId, COALESCE(d.v3_name,a.v3_name,h.name,a.v3_slug,h.slug) AS definitionName,` : ""}
+      ${v3 ? `r.title, r.handoff_json AS handoffJson, ${id} AS definitionId, COALESCE(d.v3_name,a.v3_name,h.name,a.v3_slug,h.slug) AS definitionName,` : ""}
       r.billing_mode AS billingMode, r.error_code AS errorCode, r.provider_error AS providerError,
       r.cost_usd AS costUsd, r.input_tokens AS inputTokens, r.output_tokens AS outputTokens,
       r.cache_read_tokens AS cacheReadTokens, r.cache_write_tokens AS cacheWriteTokens,
@@ -109,7 +112,7 @@ function* matching(sql: SqlStorage, q: RunsListQuery, limit: number, v3: boolean
     ${where.length ? "WHERE " + where.join(" AND ") : ""}
     ORDER BY r.started_at DESC, r.run_id DESC LIMIT ?`, ...values, limit);
   let seen = 0;
-  for (const { matches, failedToolsJson, goalHitsJson, firstSeen, lastSeen, ...row } of rows) {
+  for (const { matches, handoffJson, failedToolsJson, goalHitsJson, firstSeen, lastSeen, ...row } of rows) {
     if (scan) {
       if (++seen > SUMMARY_MAX_ROWS) {
         scan.truncated = true;
@@ -123,10 +126,12 @@ function* matching(sql: SqlStorage, q: RunsListQuery, limit: number, v3: boolean
     if (matches) {
       yield {
         ...row,
+        ...(v3 && { handedOff: !!handoffJson }),
+        ...(handoffJson && { handoff: JSON.parse(handoffJson), errorCode: null, providerError: null }),
         agentDeleted: Boolean(row.agentDeleted),
         goals: JSON.parse(goalHitsJson),
         failedTools: parseStringArray(failedToolsJson),
-        error: normalizeIndexedRunError(row.status, row.errorCode, row.providerError),
+        error: handoffJson ? null : normalizeIndexedRunError(row.status, row.errorCode, row.providerError),
       };
     }
   }

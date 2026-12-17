@@ -375,11 +375,12 @@ export function ensureSql(t: Tenant): void {
     cache_read_tokens INTEGER NOT NULL DEFAULT 0, cache_write_tokens INTEGER NOT NULL DEFAULT 0,
     vm_ms INTEGER NOT NULL DEFAULT 0, agent_ms INTEGER NOT NULL DEFAULT 0, first_token_ms INTEGER, first_tool_ms INTEGER,
     tool_call_count INTEGER NOT NULL DEFAULT 0, tool_error_count INTEGER NOT NULL DEFAULT 0,
-    failed_tools_json TEXT NOT NULL DEFAULT '[]',
+    handoff_json TEXT, failed_tools_json TEXT NOT NULL DEFAULT '[]',
     files_changed_count INTEGER NOT NULL DEFAULT 0, last_seq INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL
   ) WITHOUT ROWID`);
   ensureColumns(sql, "runs_index", [
     ["title", "TEXT"],
+    ["handoff_json", "TEXT"],
     ["failed_tools_json", "TEXT NOT NULL DEFAULT '[]'"],
     ["error_layer", "TEXT NOT NULL DEFAULT ''"],
     ["error_category", "TEXT NOT NULL DEFAULT ''"],
@@ -394,6 +395,7 @@ export function ensureSql(t: Tenant): void {
   ensureGoalsSchema(sql);
   sql.exec("CREATE INDEX IF NOT EXISTS idx_runs_index_actor ON runs_index(actor, started_at DESC, run_id DESC) WHERE actor != ''");
   sql.exec("CREATE INDEX IF NOT EXISTS idx_runs_index_user ON runs_index(user_id, started_at DESC, run_id DESC) WHERE user_id != ''");
+  sql.exec("CREATE INDEX IF NOT EXISTS idx_v3_handoff ON runs_index(started_at DESC, run_id DESC) WHERE handoff_json IS NOT NULL");
   // An input can still be open after a newer run has been cancelled. Ordinary runs never enter this index.
   sql.exec("CREATE INDEX IF NOT EXISTS idx_v3_input ON runs_index(agent_id) WHERE status='input_required'");
   sql.exec("CREATE TABLE IF NOT EXISTS workflow_agents (agent_id TEXT PRIMARY KEY, marked_at INTEGER NOT NULL)");
@@ -411,7 +413,7 @@ export function ensureSql(t: Tenant): void {
     ["agent_key_lc", "TEXT"],
     ["v3_agent_id", "TEXT"], ["v3_slug", "TEXT"], ["v3_name", "TEXT"],
     ["v3_deleting", "INTEGER"],
-    ["v3_revision", "INTEGER"], ["v3_system", "INTEGER"], ["v3_request_hash", "TEXT"], ["v3_pending", "INTEGER"],
+    ["v3_handoff_tools", "TEXT"], ["v3_revision", "INTEGER"], ["v3_system", "INTEGER"], ["v3_request_hash", "TEXT"], ["v3_pending", "INTEGER"],
   ]);
   ensureIdentities(t);
   ensureAgentKeyFolded(t);

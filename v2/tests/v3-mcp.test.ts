@@ -38,7 +38,7 @@ test("hosted MCP separates the v3 agent and session catalog from v2", async (t) 
     const fields = tool.inputSchema.properties;
     if (name === "list_sessions") assert.ok("state" in fields && !("status" in fields));
     if (name === "list_runs" || name === "summarize_runs") {
-      for (const field of ["agent", "agentId", "agentSlug", "status"]) assert.ok(field in fields, name + "." + field);
+      for (const field of ["agent", "agentId", "agentSlug", "status", "personId", "handedOff"]) assert.ok(field in fields, name + "." + field);
     }
   }
 
@@ -82,7 +82,7 @@ test("hosted MCP separates the v3 agent and session catalog from v2", async (t) 
   assert.equal(scoped.status, 201);
   const key = (await scoped.json<{ token: string }>()).token;
   assert.equal((await call("create_agent", { slug: "forbidden" }, key)).json.error.code, "forbidden");
-  const agent = await call("create_agent", { slug: "helper", name: "Support", instructions: "Answer briefly." });
+  const agent = await call("create_agent", { slug: "helper", name: "Support", instructions: "Answer briefly.", handoffTools: ["transfer"] });
   assert.equal(agent.isError, false, agent.json.error?.code);
   assert.ok(agent.json.id.startsWith(AGENT_PREFIX));
   function checkAgent(record: Record<string, unknown>) {
@@ -93,6 +93,7 @@ test("hosted MCP separates the v3 agent and session catalog from v2", async (t) 
   const creation = { key: "help", agent: agent.json.id };
   const session = await call("create_session", creation, oauth);
   assert.equal(session.isError, false, session.json.error?.code);
+  assert.deepEqual(session.json.handoffTools, ["transfer"]);
   assert.match(session.json.id, /^agt_/);
   assert.ok(!session.text.includes("agt_tok_"));
   const retry = await call("create_session", creation, oauth);

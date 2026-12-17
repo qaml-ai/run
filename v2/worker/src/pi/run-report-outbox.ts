@@ -52,6 +52,7 @@ export interface RunReport {
   experimentArm?: "control" | "candidate";
   outcomeId?: string;
   outcomeResult?: string;
+  terminalHandoff?: { tool: string; callId: string; at: number };
   succeededTools?: string[];
 }
 
@@ -84,6 +85,9 @@ export function isRunReport(value: unknown): value is RunReport {
       (typeof r.experimentId === "string" && (r.experimentArm === "control" || r.experimentArm === "candidate"))) &&
     (r.outcomeId === undefined || bounded(r.outcomeId, 128)) &&
     (r.outcomeResult === undefined || bounded(r.outcomeResult, 32)) &&
+    (r.terminalHandoff === undefined || (!!r.terminalHandoff && (r.status === "completed" || r.status === "failed") &&
+      typeof r.terminalHandoff.tool === "string" && r.terminalHandoff.at === r.endedAt &&
+      typeof r.terminalHandoff.callId === "string" && !!r.terminalHandoff.callId && Number.isSafeInteger(r.terminalHandoff.at))) &&
     (r.succeededTools === undefined || (Array.isArray(r.succeededTools) && r.succeededTools.length <= 64 &&
       r.succeededTools.every(name => bounded(name, 128)))) &&
     (r.errorCode === undefined || typeof r.errorCode === "string") &&
@@ -147,6 +151,7 @@ export function enqueueRunReport(
        ?6, ?4, ?7,
        json_patch('{}', json_object(
          'title', runs.title,
+         'terminalHandoff', json(handoff_json),
          'actor', CASE WHEN actor IS NOT NULL AND trim(actor) != '' THEN substr(trim(actor), 1, 200) END,
          'experimentId', experiment_id, 'experimentArm', experiment_arm,
          'outcomeId', CASE WHEN outcome_json IS NOT NULL AND json_valid(outcome_json) AND json_type(outcome_json, '$.id') = 'text'
@@ -177,7 +182,7 @@ export function enqueueRunReport(
          'filesChangedCount', json_array_length(files_changed_json)
        ))
      -- SQLite keeps the first column of each name. Older runs schemas get NULL defaults.
-     FROM (SELECT *, NULL AS title, NULL AS actor, NULL AS outcome_json, NULL AS experiment_id, NULL AS experiment_arm FROM runs) runs
+     FROM (SELECT *, NULL AS title, NULL AS handoff_json, NULL AS actor, NULL AS outcome_json, NULL AS experiment_id, NULL AS experiment_arm FROM runs) runs
      LEFT JOIN config ON config.id = 1 WHERE runs.id = ?1 AND batched_into IS NULL
      ON CONFLICT(run_id) DO UPDATE SET seq = excluded.seq, status = excluded.status, at = excluded.at,
        error_code = excluded.error_code, provider_error = excluded.provider_error, created_at = excluded.created_at,

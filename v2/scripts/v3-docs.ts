@@ -26,7 +26,9 @@ const title = { type: ["string", "null"], maxLength: 120, description: "First pr
 const indexedOnly = { ...flag, description: "Only the tenant index row was available." };
 const runId = { ...text, description: "Same value as id on run lists." };
 const activeMs = { ...int, minimum: 0, description: "Time spent running, in milliseconds." };
-const config = { instructions: text, model: text, tools: list(object()), builtins: list(text), mcpServers: list(object()), spendLimitUsd: usd };
+const handoffTools = { ...list({ ...text, pattern: "^[A-Za-z0-9_.:-]{1,128}$" }), uniqueItems: true };
+const disposition = { handedOff: flag, handoff: object({ tool: text, callId: text, at: int }, "tool", "callId", "at") };
+const config = { handoffTools, instructions: text, model: text, tools: list(object()), builtins: list(text), mcpServers: list(object()), spendLimitUsd: usd };
 const sessionRef = { ...text, description: "Session ID or key" };
 const agentRef = { ...text, description: "Agent ID or slug" };
 const defaults = object({ name: text, ...config });
@@ -59,6 +61,7 @@ const schemas = {
     id: { ...text, pattern: "^agt_" }, key: text, state, kind: { ...text, enum: ["customer", "system"] },
     status: { ...text, enum: ["running", "idle"], description: "Runtime activity on session detail. Use state for the lifecycle." },
     ...parent,
+    handedOff: flag, handoffTools,
     agentRevision: nullableInt, model: text, effectiveModel: text, keyScope: cursor, repoId: cursor, branch: text,
     createdAt: int, updatedAt: int, isRunning: flag, waitingForAnswer: flag, failedRuns24h: int,
     lastRun: { ...object({ id: text, status: runStatus, at: int, error: object({ code: text, providerError: text }) }), type: ["object", "null"] },
@@ -68,13 +71,13 @@ const schemas = {
     sessionId: text, statusUrl: text, status: { ...text, enum: [STATUS.deleting, "deleted", "failed"] },
   }, "sessionId", "statusUrl", "status"),
   Run: object({
-    id: text, runId, title, sessionId: { type: ["string", "null"] }, ...parent, status: runStatus,
+    id: text, runId, title, sessionId: { type: ["string", "null"] }, ...parent, ...disposition, status: runStatus,
     indexedOnly, responses: list(object()), text, inputs: list(object()), toolCalls: list(object()), usage: object({ activeMs }),
     totals: object({ activeTimeUsd: usd }),
   }, "id", "status"),
   IndexedRun: object({
     id: text, runId, title, sessionId: text, sessionKey: text,
-    ...parent, status: runStatus, activeMs, userId: text, personId: text,
+    ...parent, ...disposition, status: runStatus, activeMs, userId: text, personId: text,
   }, "id", "runId", "sessionId", "agent", "agentId", "agentName", "status"),
   Calls: object({ runId: text, sessionId: text, ...parent, indexedOnly, calls: list(object({
     id: text, kind: { ...text, enum: ["model", "tool"] },
@@ -100,7 +103,7 @@ const range = { since: text, until: text, limit: int };
 const goal = { goal: text, goalHit: flag };
 const admission = { ...range, kind: text, session: sessionRef, origin: text, actor: text };
 const filters = {
-  session: sessionRef, agent: { ...text, description: "Recorded slug, including earlier agents with the same slug." },
+  handedOff: flag, session: sessionRef, agent: { ...text, description: "Recorded slug, including earlier agents with the same slug." },
   agentId: { ...agentId, description: "Exact agent ID." }, agentSlug: { ...text, description: "Alias of agent." },
   ...range, ...goal, status: text, actor: text, userId: text, model: text, personId: text, personFirstSeenSince: text,
   personFirstSeenUntil: text, tool: text, errorCode: text, errorLayer: text, errorCategory: text, configHash: text,

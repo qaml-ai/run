@@ -1046,6 +1046,7 @@ export function trackSubmissionSettlement(t: Engine, tracker: ActiveRunTracker, 
         const text = result.text ?? tracker.accumulatedText;
         const output = tracker.outputSchema ? tryParseStructuredOutput(text) : null;
         const outputGrade = tracker.outputSchema ? await gradeFinalAnswer(t, tracker, tracker.outputSchema, text) : undefined;
+        tracker.terminalCalls = result.terminalCalls;
         t.finishTrackedRun(tracker, { status: "completed", text, output, outputGrade });
       } else {
         const isCancelled =
@@ -1253,6 +1254,8 @@ export function finishTrackedRun(t: Engine, tracker: ActiveRunTracker, terminal:
   const endedAt = Date.now();
   let didFinish = false;
   const billingCfg = t.host.readConfigOrNull();
+  const handoff = completed && tracker.terminalCalls && tracker.toolCalls.find(call =>
+    call.ok && tracker.terminalCalls!.includes(call.id) && billingCfg?.handoffTools?.includes(call.name));
   // MONEY: bill the final running segment (a run that ends while paused has no open segment).
   accrueTrackerAgentTime(tracker, endedAt);
   tracker.agentSegStartedAt = null;
@@ -1262,7 +1265,7 @@ export function finishTrackedRun(t: Engine, tracker: ActiveRunTracker, terminal:
          SET status = ?1, text = ?2, output_json = ?3, tool_calls_json = ?4,
              files_changed_json = ?5, usage_json = ?6, error_json = ?7, ended_at = ?8,
              pi_progress_json = NULL, settlement_enqueued_at = ?8, output_grade_json = ?10, agent_seg_started_at = NULL,
-             commit_meta_json = ?11
+             commit_meta_json = ?11${handoff ? ", handoff_json = ?12" : ""}
          WHERE id = ?9 AND status IN ('running', 'input_required')`,
       terminal.status,
       completed ? terminal.text : tracker.accumulatedText,
@@ -1275,6 +1278,7 @@ export function finishTrackedRun(t: Engine, tracker: ActiveRunTracker, terminal:
       tracker.runId,
       completed && terminal.outputGrade ? JSON.stringify(terminal.outputGrade) : null,
       serializeCommitMeta(tracker),
+      ...(handoff ? [JSON.stringify({ tool: handoff.name, callId: handoff.id, at: endedAt })] : []),
     );
     if (updated.rowsWritten === 0) return;
     didFinish = true;
