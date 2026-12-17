@@ -1,0 +1,36 @@
+{
+  "name": "@camelai/alchemy-camelrun",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Prototype: camelRun sessions, definitions, skills, schedules, API keys, webhooks and repos as Alchemy resources, for comparison with terraform-provider-camelrun.",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/qaml-ai/run.git",
+    "directory": "packages/alchemy-camelrun"
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "node --experimental-strip-types --disable-warning=ExperimentalWarning --test test/*.test.ts",
+    "test:lifecycle": "node --experimental-strip-types --disable-warning=ExperimentalWarning --test test/lifecycle.test.ts",
+    "plan": "alchemy plan examples/alchemy.run.ts",
+    "deploy": "alchemy deploy examples/alchemy.run.ts",
+    "destroy": "alchemy destroy examples/alchemy.run.ts"
+  },
+  "engines": {
+    "node": ">=24.11.1"
+  },
+  "dependencies": {
+    "@camelai/run": "^2.1.0",
+    "alchemy": "2.0.0-beta.88",
+    "effect": "~4.2.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.0"
+  }
+}
