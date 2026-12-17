@@ -130,7 +130,7 @@ export function RunsDrawer({ value }: { value: string }) {
 
 /** Counts by status for a filter, from the run summary or the warehouse. */
 function useCounts(filter: RunsFilter & Bounds, recorded: boolean, extra: { agent?: string }, enabled = true) {
-  const summary = useRead(summarizeRuns, { ...indexQuery({ ...filter, ...extra }), groupBy: "day" as const }, {}, enabled && !recorded);
+  const summary = useRead(summarizeRuns, { ...indexQuery({ ...filter, ...extra }), groupBy: "model" as const }, {}, enabled && !recorded);
   const warehouse = useRecordedRuns(enabled && recorded ? { ...recordedQuery({ ...filter, ...extra }), limit: 1 } : undefined);
   if (recorded) {
     const data = warehouse.data && {
@@ -265,7 +265,7 @@ function AgentMenu({ value, filter, recorded, status, onChange }: {
 
 async function agentCounts({ filter, status, slugs }: { filter: RunsFilter & Bounds; status?: RunStatus[]; slugs: string[] }, signal?: AbortSignal) {
   const entries = await Promise.all(slugs.map(async slug => {
-    const summary = await summarizeRuns({ ...indexQuery({ ...filter, agent: slug }), status, groupBy: "day" }, signal);
+    const summary = await summarizeRuns({ ...indexQuery({ ...filter, agent: slug }), status, groupBy: "model" }, signal);
     return [slug, summary.totals.runs] as const;
   }));
   return Object.fromEntries(entries) as Record<string, number>;

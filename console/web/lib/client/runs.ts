@@ -138,7 +138,7 @@ async function readRunList({ source, shown }: { source: RunListSource; shown: nu
   }
   const [runs, summary] = await Promise.all([
     indexRows(source.query, shown, signal),
-    summarizeRuns({ ...source.query, groupBy: "day" }, signal),
+    summarizeRuns({ ...source.query, groupBy: "model" }, signal),
   ]);
   const { runs: total, completed, failed, cancelled, active } = summary.totals;
   return { runs, total, byStatus: { completed, failed, cancelled, active }, truncated: summary.truncated };

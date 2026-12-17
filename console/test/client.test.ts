@@ -181,7 +181,7 @@ it("pages the index to the requested size, uses summary totals and remembers ric
   const { result } = renderHook(() => useRunList({ kind: "index", query }, 2));
   await waitFor(() => expect(result.current.loading).toBe(false));
   expect(index.mock.calls.map(([q]) => q)).toEqual([{ ...query, limit: 2 }, { ...query, limit: 200, cursor: "more" }]);
-  expect(api.summarizeRuns).toHaveBeenCalledWith({ ...query, groupBy: "day" }, expect.any(AbortSignal));
+  expect(api.summarizeRuns).toHaveBeenCalledWith({ ...query, groupBy: "model" }, expect.any(AbortSignal));
   expect(result.current).toMatchObject({
     total: 9, byStatus: { completed: 5, failed: 2, cancelled: 1, active: 1 }, byAgent: undefined, truncated: true,
   });

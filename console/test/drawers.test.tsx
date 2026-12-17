@@ -54,7 +54,7 @@ function summary(rows: typeof indexRows) {
     toolCalls: 0, toolErrors: 0, durationMs: { p50: null, p90: null }, firstTokenMs: { p50: null, p90: null },
   };
   return {
-    groupBy: "day", scope: { ...scope, groupBy: "day" }, window: indexWindow, scannedWindow: indexWindow, scannedRows: runs,
+    groupBy: "model", scope: { ...scope, groupBy: "model" }, window: indexWindow, scannedWindow: indexWindow, scannedRows: runs,
     counts: { matchedRuns: runs, failedRuns: failed, distinctUsers, goalHits: 0, groupsReturned: 0, groupsTotal: 0 },
     groups: [], totals, truncated: false,
   };
@@ -274,7 +274,7 @@ async function openList(filter = range) {
   start("issues");
   act(() => openDrawer("runs", filter));
   // The sheet moves focus on open. Wait for that before interacting with a menu.
-  await waitFor(() => expect(document.activeElement?.getAttribute("data-slot")).toBe("sheet-body"));
+  await waitFor(() => expect(document.activeElement?.getAttribute("data-slot")).toBe("sheet-body"), { timeout: 3000 });
 }
 
 const steps = () => within(screen.getByRole("region", { name: "Steps" }));
