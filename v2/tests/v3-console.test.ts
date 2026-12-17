@@ -1,0 +1,78 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { openConsoleSession, sealConsoleSession } from "../ingress/console.ts";
+import { v3Routes } from "../worker/src/v3-routes.ts";
+import ingress from "../ingress/index.ts";
+import { CAMELAI_INGRESS } from "./helpers/public-hosts.ts";
+import { ORIGIN } from "./helpers/onboarding.ts";
+
+const secret = "v3-console-test";
+const assets = { fetch: async () => new Response("console") };
+
+test("console cookies proxy v3 REST reads and same-origin SQL only", async () => {
+  const apiKey = "cr_live_" + crypto.randomUUID();
+  const cookie = "cr_console=" + await sealConsoleSession({ apiKey, exp: Date.now() + 60_000 }, secret);
+  const forwarded: string[] = [];
+  const env = {
+    ...CAMELAI_INGRESS, ASSETS: assets, CONSOLE_SESSION_SECRET: secret,
+    V2: { async fetch(req: Request) {
+      assert.ok(req.headers.get("Authorization") === "Bearer " + apiKey);
+      assert.ok(!req.headers.has("Cookie") && !req.headers.has("X-Admin-Key"));
+      if (req.method === "POST") assert.deepEqual(await req.json(), { sql: "SELECT 1" });
+      forwarded.push(req.method + " " + req.url);
+      return new Response(null);
+    } },
+  };
+  const headers = { cookie, origin: ORIGIN, "x-agent-runtime-console": "1" };
+  const send = (method: string, path: string, h: Record<string, string> = headers) =>
+    ingress.fetch(new Request(ORIGIN + "/console/v3/" + path, {
+      method, headers: h, body: method === "POST" ? JSON.stringify({ sql: "SELECT 1" }) : undefined,
+    }), env);
+  assert.equal((await send("GET", "people", {})).status, 401);
+  assert.equal((await send("POST", "analytics/sql", { cookie, origin: ORIGIN })).status, 403);
+  assert.equal((await send("POST", "analytics/sql", { ...headers, origin: "https://other.example" })).status, 403);
+  for (const [method, path] of [
+    ["GET", "mcp"], ["POST", "mcp"], ["GET", "unknown"], ["POST", "sessions"],
+    ["DELETE", "sessions/a"], ["PATCH", "webhooks/one"], ["POST", "webhooks/one/test"],
+  ] as const) assert.equal((await send(method, path)).status, 405);
+  assert.equal((await send("GET", "sessions/a%2Fb")).status, 400);
+  for (const [method, template] of Object.values(v3Routes)) {
+    if (method !== "GET") continue;
+    const path = template.slice("/v3/".length).replace(/:\w+/g, "id");
+    assert.equal((await send("GET", path)).status, 200, path);
+  }
+  forwarded.length = 0;
+  const read = await send("GET", "sessions/50%25off/runs?limit=2", { cookie });
+  assert.equal(read.headers.get("cache-control"), "no-store");
+  assert.equal((await send("HEAD", "people")).status, 200);
+  assert.equal((await send("POST", "analytics/sql")).status, 200);
+  assert.deepEqual(forwarded, [
+    "GET " + ORIGIN + "/v3/sessions/50%25off/runs?limit=2", "HEAD " + ORIGIN + "/v3/people", "POST " + ORIGIN + "/v3/analytics/sql",
+  ]);
+});
+
+test("console v3 me retries on the current team and enriches the profile without losing metadata", async () => {
+  const apiKey = "cr_live_" + crypto.randomUUID();
+  const replacement = "cr_live_" + crypto.randomUUID();
+  const cookie = "cr_console=" + await sealConsoleSession({
+    apiKey, tenantId: "old", accountId: "acct", email: "person@example.org", provider: "google", exp: Date.now() + 60_000,
+  }, secret);
+  const profile = { team: { id: "new" }, busySessions: { active: 1 }, scope: {}, coverage: {}, nextCursor: null };
+  const env = {
+    ...CAMELAI_INGRESS, ASSETS: assets, CONSOLE_SESSION_SECRET: secret,
+    V2: { async fetch(req: Request) {
+      if (req.method === "POST") {
+        assert.equal((await req.json<{ action: string }>()).action, "landing");
+        return Response.json({ accountId: "acct", apiKey: replacement, tenantId: "new" });
+      }
+      assert.equal(new URL(req.url).pathname, "/v3/me");
+      if (req.headers.get("Authorization") === "Bearer " + apiKey) return new Response(null, { status: 401 });
+      assert.ok(req.headers.get("Authorization") === "Bearer " + replacement);
+      return Response.json(profile);
+    } },
+  };
+  const res = await ingress.fetch(new Request(ORIGIN + "/console/v3/me", { headers: { cookie } }), env);
+  assert.deepEqual(await res.json(), { ...profile, email: "person@example.org", signIn: "google" });
+  const sealed = res.headers.get("Set-Cookie")!.split(";")[0].slice("cr_console=".length);
+  assert.equal((await openConsoleSession(sealed, secret))?.tenantId, "new");
+});

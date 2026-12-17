@@ -4,7 +4,8 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as z from "zod";
 import { sharedAgentConfigFields } from "./hosted-mcp-agent-config.ts";
 import { collectSensitiveStrings, scrubSecretsFromText, SENSITIVE_MCP_META_KEY } from "./lib/sensitive-mcp.ts";
-import { v3Routes, type V3Operation } from "./v3-routes.ts";
+import { boundSqlReply, SQL_MCP_MAX_BYTES, type SqlQueryResponse } from "./observability/sql-query.ts";
+import { v3Routes, webhookRoutes, type V3Operation } from "./v3-routes.ts";
 import { STATUS, UNASSIGNED, UNTITLED_AGENT, V3_SEGMENT } from "./v3/model.ts";
 
 const descriptions: Partial<Record<V3Operation, string>> = {
@@ -15,6 +16,11 @@ const descriptions: Partial<Record<V3Operation, string>> = {
   create_session: "Snapshot an agent's settings in a new session with its own history. Use idempotencyKey on retries.",
   send_message: "Start a run in a session. This uses account credits and may invoke configured tools.",
   answer_input: "Resume a blocked run with an answer, tool result or approval.",
+  query_sql: "Read tenant runs, calls, errors, admission_events, outcomes or events with SELECT. Defaults to v3 (session_id, agent, session_ms).",
+  create_webhook: "Subscribe a URL to team events. Confirm with confirm=true. Defaults to v3. Signing secrets are only available through REST.",
+  update_webhook: "Change a subscription. Confirm URL or event changes with confirm=true.",
+  delete_webhook: "Remove a subscription with confirm=true.",
+  test_webhook: "Send a test event to a webhook.",
   list_calls: "List model and tool calls for a run.",
 };
 
@@ -27,16 +33,37 @@ function fields(): Partial<Record<V3Operation, z.ZodRawShape>> {
   const defaults = { name: text, ...sharedAgentConfigFields };
   const run = { prompt: z.string(), wait: flag, idempotencyKey: text, actor: text, spendLimitUsd: num, outputSchema: any, files: any };
   const timestamp = z.union([z.number(), z.string()]).optional();
+  const range = { since: timestamp, until: timestamp, limit: num };
+  const goal = { goal: text, goalHit: flag };
+  const admission = { ...range, session: text, actor: text, origin: text, kind: text };
+  const events = z.array(z.string()).nullable().optional();
+  const schemaVersion = z.enum(["v2", "v3"]).optional();
   const filters = {
     session: text, agent: text.describe("Recorded slug, including earlier agents with the same slug."),
     agentId: text.describe("Exact agent ID."), agentSlug: text.describe("Alias of agent."),
-    status: text, model: text, actor: text, userId: text, since: timestamp, until: timestamp, limit: num,
+    status: text, model: text, actor: text, userId: text, personId: text, personFirstSeenSince: timestamp,
+    personFirstSeenUntil: timestamp, tool: text, errorCode: text, errorLayer: text, errorCategory: text,
+    configHash: text, ...range, ...goal,
   };
   const detail = { by: text, include: text, responseOffset: num };
   const artifacts = { kind: text, branch: text, base: text, mountPath: text, offset: num, limit: num };
   const context = { summary: text, keepLast: num };
   const cursor = z.union([z.number(), z.literal("latest")]).optional();
   return {
+    list_people: {
+      ...range, ...page, ...goal, seen: z.enum(["first", "last"]).optional(),
+      firstSeenSince: timestamp, firstSeenUntil: timestamp, lastSeenSince: timestamp, lastSeenUntil: timestamp,
+    },
+    list_goals: { session: text, enabled: flag },
+    list_customer_events: { ...range, ...page, name: text, actor: text, personId: text, session: text, runId: text },
+    list_admission_events: { ...admission, cursor: text, errorCode: text },
+    summarize_admission: { ...admission, days: num, groupBy: z.enum(["kind", "session", "day"]).optional() },
+    get_billing: { ...page, detail: flag },
+    get_usage: { days: num, by: z.literal("session").optional(), session: text, limit: num },
+    query_sql: { sql: z.string(), limit: num, schemaVersion },
+    create_webhook: { url: z.string(), events, schemaVersion, confirm: z.literal(true) },
+    update_webhook: { url: text, events, enabled: flag, confirm: flag },
+    delete_webhook: { confirm: z.literal(true) },
     create_agent: { slug: z.string(), ...defaults },
     replace_agent: defaults,
     update_agent: defaults,
@@ -46,7 +73,8 @@ function fields(): Partial<Record<V3Operation, z.ZodRawShape>> {
     },
     list_sessions: {
       ...page, agent: text.describe(`Agent ID, slug or ${UNASSIGNED}.`),
-      state: z.enum(STATUS).optional(), includeSystem: flag,
+      state: z.enum(STATUS).optional(), includeSystem: flag, order: z.enum(["recent", "id"]).optional(),
+      prefix: text, channel: text, personId: text, person: text, email: text,
     },
     delete_session: { keepRepo: flag },
     update_session_model: { model: z.string(), expectedModel: z.string(), keyScope: text.nullable() },
@@ -99,20 +127,28 @@ export function createV3McpServer(
       shape[param!] = param === "agent" ? segment.describe("Agent ID or slug")
         : param === "session" ? segment.describe("Session ID or key") : segment;
     }
+    const read = method === "GET" || name === "query_sql";
+    const webhook = Object.hasOwn(webhookRoutes, name);
     const sensitive = !query;
     if (sensitive) sensitiveTools.add(name);
     server.registerTool(name, {
       description: `${descriptions[name] ?? name.replaceAll("_", " ")} (${method} ${template})`,
-      inputSchema: z.object(shape).catchall(query ? z.union([z.string(), z.number(), z.boolean(), z.null()]) : z.unknown()),
+      inputSchema: webhook ? z.strictObject(shape) : z.object(shape).catchall(query ? z.union([z.string(), z.number(), z.boolean(), z.null()]) : z.unknown()),
       annotations: {
-        readOnlyHint: method === "GET",
-        destructiveHint: method !== "GET" && !/^(create_|send_message|start_run|run_stateless|fork_session)/.test(name),
-        openWorldHint: method === "POST",
+        readOnlyHint: read,
+        destructiveHint: !read && !/^(create_|send_message|start_run|run_stateless|fork_session)/.test(name),
+        openWorldHint: method === "POST" && !read,
       },
       ...(sensitive ? { _meta: { [SENSITIVE_MCP_META_KEY]: true } } : {}),
     }, async (args) => {
       if (!dispatch || !rawBearer) throw new Error("Authenticated dispatcher unavailable");
       const body: Record<string, unknown> = { ...args };
+      if (webhook) {
+        if (name === "update_webhook" && ("url" in body || "events" in body) && body.confirm !== true) {
+          throw new Error("Changing a webhook URL or event subscription requires confirm=true");
+        }
+        delete body.confirm;
+      }
       const path = template.replace(/:(\w+)/g, (_, key: string) => {
         const value = body[key];
         delete body[key];
@@ -131,7 +167,10 @@ export function createV3McpServer(
       const data = await response.json<Record<string, unknown>>();
       // A session bearer belongs to the API client and must never enter model context.
       if (name === "create_session" || name === "fork_session") delete data.sessionToken;
-      const text = cap(JSON.stringify(data));
+      if (name === "create_webhook") delete data.secret;
+      const result = name === "query_sql" && response.ok
+        ? boundSqlReply(data as unknown as SqlQueryResponse, SQL_MCP_MAX_BYTES) : data;
+      const text = cap(JSON.stringify(result));
       return {
         content: [{ type: "text", text: response.ok ? text : scrubSecretsFromText(text, collectSensitiveStrings(args)) }],
         isError: !response.ok,

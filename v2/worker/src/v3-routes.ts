@@ -1,7 +1,36 @@
 // The REST allowlist is also the hosted MCP catalog. Only these operations cross the v3 boundary.
 const session = "/v3/sessions/:session";
 const run = `${session}/runs/:runId`;
+export const accountRoutes = {
+  get_me: ["GET", "/v3/me"],
+  get_limits: ["GET", "/v3/limits"],
+  get_billing: ["GET", "/v3/billing"],
+  get_usage: ["GET", "/v3/usage"],
+  list_experiments: ["GET", "/v3/experiments"],
+  get_experiment: ["GET", "/v3/experiments/:id"],
+  get_experiment_results: ["GET", "/v3/experiments/:id/results"],
+} as const;
+export const observabilityRoutes = {
+  list_people: ["GET", "/v3/people"],
+  get_person: ["GET", "/v3/people/:personId"],
+  list_goals: ["GET", "/v3/goals"],
+  get_goal: ["GET", "/v3/goals/:slug"],
+  list_customer_events: ["GET", "/v3/events"],
+  list_admission_events: ["GET", "/v3/admission-events"],
+  summarize_admission: ["GET", "/v3/admission-events/summary"],
+  query_sql: ["POST", "/v3/analytics/sql"],
+} as const;
+export const webhookRoutes = {
+  list_webhooks: ["GET", "/v3/webhooks"],
+  create_webhook: ["POST", "/v3/webhooks"],
+  update_webhook: ["PATCH", "/v3/webhooks/:id"],
+  test_webhook: ["POST", "/v3/webhooks/:id/test"],
+  delete_webhook: ["DELETE", "/v3/webhooks/:id"],
+} as const;
 export const v3Routes = {
+  ...accountRoutes,
+  ...observabilityRoutes,
+  ...webhookRoutes,
   create_agent: ["POST", "/v3/agents"],
   list_agents: ["GET", "/v3/agents"],
   get_agent: ["GET", "/v3/agents/:agent"],

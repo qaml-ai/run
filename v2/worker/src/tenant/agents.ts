@@ -1106,32 +1106,30 @@ export async function reportRunStates(t: Tenant, agentId: string, reports: RunRe
   afterCommit();
 }
 
-export async function listAgents(t: Tenant, opts?: AgentListOptions): Promise<AgentListEntry[] | AgentListPage> {
-  const { defaultModel } = starterModelSettings(t, requireProfile(t));
-  const now = Date.now();
-  pruneExpiredLeases(t, now);
+export type AgentIndexRow = {
+  id: string;
+  agent_key: string;
+  model: string;
+  key_scope: string | null;
+  repo_id: string | null;
+  branch: string;
+  definition_slug: string | null;
+  created_at: number;
+  updated_at: number;
+  last_run_id: string | null;
+  last_run_status: RunReport["status"] | null;
+  last_run_at: number | null;
+  last_run_error_code: string | null;
+  last_run_provider_error: string | null;
+};
+
+export function agentListMapper(t: Tenant, defaultModel: string, now: number) {
   const activeRows = t.ctx.storage.sql
     .exec<{ agent_id: string }>(`SELECT DISTINCT agent_id FROM active_leases WHERE expires_at > ?1`, now)
     .toArray();
   const activeIds = new Set(activeRows.map((r) => r.agent_id));
 
-  type AgentIndexRow = {
-    id: string;
-    agent_key: string;
-    model: string;
-    key_scope: string | null;
-    repo_id: string | null;
-    branch: string;
-    definition_slug: string | null;
-    created_at: number;
-    updated_at: number;
-    last_run_id: string | null;
-    last_run_status: RunReport["status"] | null;
-    last_run_at: number | null;
-    last_run_error_code: string | null;
-    last_run_provider_error: string | null;
-  };
-  const mapRow = (r: AgentIndexRow): AgentListEntry => ({
+  return (r: AgentIndexRow): AgentListEntry => ({
     id: r.id,
     key: r.agent_key,
     model: r.model,
@@ -1153,6 +1151,34 @@ export async function listAgents(t: Tenant, opts?: AgentListOptions): Promise<Ag
     } : null,
     needsInput: r.last_run_status === "input_required",
   });
+}
+
+export function agentPrefixFilter(prefix: string, params: string[], alias: "" | "s." = "") {
+  // V2-L27: the key ignoring case, through idx_agents_key_lc; the id as given or lowercased, through its primary
+  // key. Each is an index range [prefix, the next string after every string starting with it).
+  const ranges: string[] = [];
+  const range = (column: string, start: string) => {
+    params.push(start);
+    const end = prefixRangeEnd(start);
+    if (end === null) {
+      ranges.push(`${column} >= ?${params.length}`);
+    } else {
+      params.push(end);
+      ranges.push(`(${column} >= ?${params.length - 1} AND ${column} < ?${params.length})`);
+    }
+  };
+  const folded = foldAgentKey(prefix);
+  range(alias + "agent_key_lc", folded);
+  range(alias + "id", prefix);
+  if (folded !== prefix) range(alias + "id", folded);
+  return `(${ranges.join(" OR ")})`;
+}
+
+export async function listAgents(t: Tenant, opts?: AgentListOptions): Promise<AgentListEntry[] | AgentListPage> {
+  const { defaultModel } = starterModelSettings(t, requireProfile(t));
+  const now = Date.now();
+  pruneExpiredLeases(t, now);
+  const mapRow = agentListMapper(t, defaultModel, now);
 
   if (opts === undefined) {
     const rows = t.ctx.storage.sql
@@ -1167,27 +1193,8 @@ export async function listAgents(t: Tenant, opts?: AgentListOptions): Promise<Ag
   const definitionId = opts.definitionId?.trim() || "";
 
   const clauses: string[] = [];
-  const params: unknown[] = [];
-  if (prefix) {
-    // V2-L27: the key ignoring case, through idx_agents_key_lc; the id as given or lowercased, through its primary
-    // key. Each is an index range [prefix, the next string after every string starting with it).
-    const ranges: string[] = [];
-    const range = (column: string, start: string) => {
-      params.push(start);
-      const end = prefixRangeEnd(start);
-      if (end === null) {
-        ranges.push(`${column} >= ?${params.length}`);
-      } else {
-        params.push(end);
-        ranges.push(`(${column} >= ?${params.length - 1} AND ${column} < ?${params.length})`);
-      }
-    };
-    const folded = foldAgentKey(prefix);
-    range("agent_key_lc", folded);
-    range("id", prefix);
-    if (folded !== prefix) range("id", folded);
-    clauses.push(`(${ranges.join(" OR ")})`);
-  }
+  const params: string[] = [];
+  if (prefix) clauses.push(agentPrefixFilter(prefix, params));
   if (definitionId) {
     params.push(definitionId);
     clauses.push(`definition_slug = ?${params.length}`);

@@ -14,10 +14,15 @@ import { referencesGitHubCredential } from "../lib/github-repos.ts";
 import { mapWithConcurrency } from "../lib/reliable.ts";
 import { publicRunRecord, redactDefinition } from "../lib/redact.ts";
 import { assertScope, hasScope } from "../lib/scopes.ts";
+import { executeAnalyticsSql, SQL_HTTP_MAX_BYTES } from "../observability/sql-query.ts";
 import { queryRuns, summarizeRuns } from "../runs-observability.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
 import { extractApiError, type AgentUpsertInput, type AuthContext, type Env, type StartRunInput } from "../types.ts";
-import { v3Routes, type V3Operation } from "../v3-routes.ts";
+import { accountRoutes, observabilityRoutes, v3Routes, webhookRoutes, type V3Operation } from "../v3-routes.ts";
+import { createWebhookRecord } from "../webhooks.ts";
+import { accountQuery, accountView } from "./account.ts";
+import { observabilityQuery, observabilityView } from "./observability.ts";
+import { personFilters, readMetadata } from "./reads.ts";
 import { AGENT_PREFIX, isAgentId, isInlineSession, STATUS, storedErrorCode, UNASSIGNED, V3_SEGMENT } from "./model.ts";
 import { liveSessionStatus } from "./status-rpc.ts";
 import { project, projectResponse } from "./wire.ts";
@@ -61,8 +66,8 @@ async function findAgent(tenant: Tenant, ref: string) {
 async function agents(c: Ctx, op: V3Operation, auth: AuthContext, tenant: Tenant, core: Core) {
   agentPermission(auth);
   const ref = c.req.param("agent");
-  if (op === "list_agents") return c.json({ agents: (await tenant.listV3Agents()).map(redactDefinition) });
-  if (op === "get_agent") return c.json(redactDefinition(await findAgent(tenant, ref!)));
+  if (op === "list_agents") return c.json(readMetadata(op, c.req, { agents: (await tenant.listV3Agents()).map(redactDefinition) }));
+  if (op === "get_agent") return c.json(readMetadata(op, c.req, redactDefinition(await findAgent(tenant, ref!))));
   if (op === "delete_agent") {
     if (!await tenant.deleteV3Agent(ref!, withoutCredentials(auth))) throw apiError("definition_not_found", "Definition not found");
     return c.json({ deleted: true });
@@ -97,19 +102,40 @@ async function agents(c: Ctx, op: V3Operation, auth: AuthContext, tenant: Tenant
 
 async function listSessions(c: Ctx, auth: AuthContext, tenant: Tenant) {
   assertTenantScope(auth, "agent:read");
-  const { limit, agent, cursor, includeSystem, state, status } = c.req.query();
+  const { limit, agent, cursor, includeSystem, state, status, order = "recent", prefix, channel, personId, person, email } = c.req.query();
   if (limit !== undefined && (!/^\d+$/.test(limit) || !Number.isSafeInteger(+limit) || +limit < 1)) invalid("Invalid limit");
   if (includeSystem !== undefined && !["true", "false", "1", "0"].includes(includeSystem)) invalid("Invalid includeSystem");
   if (status !== undefined) invalid("Use state to filter sessions");
   if (state !== undefined && !Object.values(STATUS).some(value => value === state)) invalid("Invalid state");
+  if (order !== "id" && order !== "recent") invalid("Invalid order");
+  if ([personId, person, email].filter(value => value !== undefined).length > 1) invalid("Specify one person filter");
+  const participant = personId ?? person ?? email;
+  const address = email ?? (person?.includes("@") ? person : undefined);
+  if (participant !== undefined && (!participant.trim() || participant.trim().length > 200)) invalid("Invalid person");
+  if (address !== undefined && !/^[^@\s]+@[^@\s]+$/.test(address.trim())) invalid("Invalid email");
+  if (channel !== undefined && !channel.trim()) invalid("Invalid channel");
+  const filters = {
+    agent, includeSystem: includeSystem === "true" || includeSystem === "1",
+    prefix: prefix?.trim(), channel: channel?.trim(),
+    personId: address === undefined ? participant?.trim() : undefined, email: address?.trim(),
+  };
   const page = await tenant.listV3Sessions({
-    agent, cursor, limit: limit ? Number(limit) : undefined, includeSystem: includeSystem === "true" || includeSystem === "1",
+    ...filters, order, cursor, limit: limit ? Number(limit) : undefined,
   });
+  // A pre-parity TenantDO ignores the new filters. Never present its unfiltered rows as matches.
+  if (!page.counts) throw apiError("do_update_pending", "Session index is updating");
   // Filter within the cursor window. Sparse matches can yield an empty page with a continuation.
   const sessions = await mapWithConcurrency(page.sessions, 6, async ({ live, ...session }) => ({
     ...session, state: live ? await liveSessionStatus(getAgentStub(c.env, session.id)) : STATUS.idle,
   }));
-  return c.json({ sessions: sessions.filter(s => !state || s.state === state), nextCursor: page.nextCursor });
+  return c.json({
+    ...page, sessions: sessions.filter(s => !state || s.state === state), complete: !cursor && !page.nextCursor,
+    scope: { tenantId: auth.tenantId, filters: { ...filters, state }, order },
+    coverage: {
+      source: "agents_index", sampled: false, truncated: page.nextCursor !== null,
+      note: "Totals precede live state filtering. Counts exclude channel test sessions. failures24h covers the whole account.",
+    },
+  });
 }
 
 async function boundSession(tenant: Tenant, auth: AuthContext, ref: string) {
@@ -128,12 +154,12 @@ async function getSession(c: Ctx, auth: AuthContext, tenant: Tenant) {
   const { requestHash: _, ...session } = row;
   const stub = getAgentStub(c.env, row.id);
   const state = await liveSessionStatus(stub);
-  if (state === STATUS.deleting) return c.json({ ...session, state });
+  if (state === STATUS.deleting) return c.json(readMetadata("get_session", c.req, { ...session, state }));
   const profile = await tenant.getProfile(row.id);
   const { definition: _slug, ...view } = await readAgentView(c.env, stub, {
     defaultModel: profile?.effectiveDefaultModel ?? profile?.defaultModel,
   });
-  return c.json({ ...session, ...project(view, session), state });
+  return c.json(readMetadata("get_session", c.req, { ...session, ...project(view, session), state }));
 }
 
 async function createSession(c: Ctx, auth: AuthContext, tenant: Tenant, core: Core) {
@@ -192,8 +218,15 @@ async function indexedRuns(c: Ctx, auth: AuthContext, summary: boolean) {
   if (agent !== undefined || agentSlug !== undefined) filters.definitionSlug = agent ?? agentSlug!;
   if (filters.errorCode) filters.errorCode = storedErrorCode(filters.errorCode);
   if (filters.groupBy === "session") filters.groupBy = "agent";
+  const byPerson = personFilters(filters);
+  if (byPerson === null) invalid("Conflicting person filters");
   const read = summary ? summarizeRuns : queryRuns;
-  return c.json(project(await read(c.env, auth.tenantId, filters, { publicOrigin: c.req.url, v3: { agentId } })));
+  const result = project(await read(c.env, auth.tenantId, filters, { publicOrigin: c.req.url, v3: { agentId } }));
+  if (byPerson) {
+    result.groupBy = "personId";
+    (result.scope as Record<string, unknown>).groupBy = "personId";
+  }
+  return c.json(readMetadata(summary ? "summarize_runs" : "list_runs", c.req, result));
 }
 
 async function perform(c: Ctx, op: V3Operation, core: Core): Promise<Response> {
@@ -206,6 +239,20 @@ async function perform(c: Ctx, op: V3Operation, core: Core): Promise<Response> {
   }
   const tenant = getTenantStub(c.env, auth.tenantId);
   const [method, template] = v3Routes[op];
+  if (op === "query_sql") {
+    assertTenantScope(auth, "agent:read");
+    const result = await executeAnalyticsSql(c.env, auth.tenantId, await c.req.json().catch(() => null), {
+      publicOrigin: c.req.url, oauth: auth.kind === "oauth", defaultSchemaVersion: "v3",
+      maxBytes: SQL_HTTP_MAX_BYTES - ',"nextCursor":null'.length,
+    });
+    return c.json(readMetadata(op, c.req, result));
+  }
+  if (op === "create_webhook") {
+    assertTenantScope(auth);
+    const input = await core.readOptionalJson<Parameters<typeof createWebhookRecord>[2]>(c, true);
+    const { created, ...hook } = await createWebhookRecord(c.env, auth.tenantId, input, "v3");
+    return c.json({ schemaVersion: "v2", ...hook }, created === false ? 200 : 201);
+  }
   if (template.startsWith("/v3/agents")) return agents(c, op, auth, tenant, core);
   if (op === "list_sessions") return listSessions(c, auth, tenant);
   if (op === "get_session") return getSession(c, auth, tenant);
@@ -243,7 +290,14 @@ async function perform(c: Ctx, op: V3Operation, core: Core): Promise<Response> {
   // arbitrary paths, operator headers, query tokens, or stream negotiation to the inner request.
   const url = new URL(c.req.url);
   const calls = op === "list_calls" || op === "list_session_calls";
-  const path = template.replace("/v3/sessions/:session", "/v2/agents/:session")
+  const account = Object.hasOwn(accountRoutes, op);
+  const obs = Object.hasOwn(observabilityRoutes, op);
+  const webhook = Object.hasOwn(webhookRoutes, op);
+  const tenantOnly = account || obs || webhook;
+  if (tenantOnly && auth.kind === "agent") throw apiError("forbidden", "A tenant token is required");
+  const path = tenantOnly
+    ? template.replace("/v3/people", "/v2/users").replace("/v3/limits", "/v2/billing").replace("/v3/", "/v2/")
+    : template.replace("/v3/sessions/:session", "/v2/agents/:session")
     .replace("/v3/runs/:runId", "/v2/agents/:session/runs/:runId")
     .replace("/v3/runs", "/v2/runs");
   url.pathname = (calls ? path.slice(0, -"/calls".length) : path)
@@ -251,11 +305,41 @@ async function perform(c: Ctx, op: V3Operation, core: Core): Promise<Response> {
   const q = url.searchParams;
   q.delete("token");
   if (calls) q.set("include", "responses");
+  if (obs) observabilityQuery(op, q);
+  if (account) accountQuery(op, q);
+  if (op === "get_limits") url.search = "?detail=false";
   const headers = { authorization: c.req.header("authorization")!, "content-type": "application/json" };
-  const response = await core.dispatch(new Request(url, {
+  const dispatch = () => core.dispatch(new Request(url, {
     method, headers, signal: c.req.raw.signal, body: method === "GET" ? undefined : c.req.raw.body,
   }), auth.kind === "oauth" ? auth : undefined);
-  return projectResponse(response, calls ? Number(q.get("responseOffset")) : undefined, auth.kind === "oauth", owner);
+  const response = await dispatch();
+  if (tenantOnly && response.ok) {
+    const data = await response.json<Record<string, unknown>>();
+    if (op === "list_webhooks") {
+      data.webhooks = (data.webhooks as object[]).map(hook => ({ schemaVersion: "v2", ...hook }));
+    }
+    if (op === "update_webhook") return c.json({ schemaVersion: "v2", ...data });
+    if (method !== "GET") return c.json(data);
+    const view = account ? accountView(op, data) : observabilityView(op, data);
+    return c.json(readMetadata(op, c.req, view));
+  }
+  async function read(data: object) {
+    const page = readMetadata(op, c.req, data);
+    // nextAfter is a polling position, even on an exactly full final page. Check
+    // only full forward windows, retaining the bearer and any run filter.
+    if (page.nextCursor && !("nextBefore" in data) && (op === "get_history" || op === "list_events")) {
+      q.set("after", op === "list_events" ? "latest" : page.nextCursor);
+      q.set("limit", "1");
+      const more = await dispatch();
+      if (!more.ok) return projectResponse(more);
+      if ((await more.json<{ nextAfter: number }>()).nextAfter <= Number(page.nextCursor)) {
+        return readMetadata(op, c.req, { ...data, nextCursor: null });
+      }
+    }
+    return page;
+  }
+  return projectResponse(response, calls ? Number(q.get("responseOffset")) : undefined, auth.kind === "oauth", owner,
+    method === "GET" ? read : undefined);
 }
 
 export async function handleV3(c: Ctx, op: V3Operation, core: Core) {

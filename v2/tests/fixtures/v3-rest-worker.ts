@@ -16,6 +16,13 @@ export class TenantDO extends BaseTenant {
   private waiting = false;
   private readonly barrier = Promise.withResolvers<void>();
 
+  override async listV3Sessions(opts: Parameters<BaseTenant["listV3Sessions"]>[0]) {
+    if (opts.prefix !== "old-index") return super.listV3Sessions(opts);
+    // A pre-parity object ignored prefix and returned a page without counts.
+    const page = await super.listV3Sessions({});
+    return { sessions: page.sessions, nextCursor: page.nextCursor } as typeof page;
+  }
+
   override async compatGet(namespace: string, id: string) {
     if (id === "hist_delayed") {
       this.waiting = true;

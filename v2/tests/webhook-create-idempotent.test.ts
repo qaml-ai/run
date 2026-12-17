@@ -8,6 +8,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
 import { MAX_WEBHOOKS_PER_TENANT } from "../worker/src/webhooks.ts";
+import { createMcpClient } from "./helpers/mcp-client.ts";
 
 test("POST /v2/webhooks: retries return the same endpoint, and a tenant's endpoints are capped", { timeout: 60_000 }, async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "camelrun-webhook-create-"));
@@ -45,14 +46,83 @@ test("POST /v2/webhooks: retries return the same endpoint, and a tenant's endpoi
     const tenantId: string = made.body.tenantId;
     const request = async (path: string, method = "GET", body?: unknown, status = 200) => {
       const res = await call(auth, path, method, body);
-      assert.equal(res.status, status, `${method} ${path}: ${JSON.stringify(res.body)}`);
+      assert.equal(res.status, status, `${method} ${path}: ${res.body?.error?.code ?? res.status}`);
       return res.body;
     };
     const fixture = (action: string, body: unknown = {}, status = 200) => request(`/__test/${tenantId}/${action}`, "POST", body, status);
     const create = (body: unknown) => call(auth, "/v2/webhooks", "POST", body);
     const list = async () => (await request("/v2/webhooks")).webhooks as { id: string; url: string; enabled: boolean }[];
-    return { request, fixture, create, list };
+    const mcp = createMcpClient({
+      defaultBearer: made.body.apiKey,
+      send: init => worker.fetch("https://fixture.test/v3/mcp", { method: "POST", ...init }),
+    });
+    return { request, fixture, create, list, mcp };
   };
+
+  await t.test("v3 defaults new subscriptions to v3 and reports the schema of each stored endpoint", async () => {
+    const { request, create } = await newTenant("Webhook v3 REST");
+    const path = "/v3/webhooks";
+    const input = { url: "https://hooks.example.com/orders", events: ["run.completed"] };
+    const legacy = await create(input);
+    assert.equal(legacy.status, 201);
+    const modern = await request(path, "POST", input, 201);
+    assert.notEqual(modern.id, legacy.body.id);
+    assert.equal(modern.schemaVersion, "v3");
+    assert.ok(modern.secret?.startsWith("whsec_"));
+    const retry = await request(path, "POST", input);
+    assert.equal(retry.id, modern.id);
+    assert.ok(!("secret" in retry));
+    const explicit = await request(path, "POST", { ...input, schemaVersion: "v2" });
+    assert.equal(explicit.id, legacy.body.id);
+    assert.equal(explicit.schemaVersion, "v2");
+    await request(path, "POST", { ...input, schemaVersion: "unknown" }, 400);
+    await request(path + "/" + modern.id, "PATCH", { schemaVersion: "v2", enabled: false }, 400);
+    const page = await request(path);
+    assert.ok(page.scope && page.coverage);
+    assert.equal(page.nextCursor, null);
+    const hooks = page.webhooks as { id: string; schemaVersion: string; enabled: boolean }[];
+    assert.deepEqual(Object.fromEntries(hooks.map(h => [h.id, h.schemaVersion])), {
+      [legacy.body.id]: "v2", [modern.id]: "v3",
+    });
+    assert.ok(hooks.every(h => h.enabled && !("secret" in h)));
+    const old = (await request("/v2/webhooks")).webhooks.find((h: { id: string }) => h.id === legacy.body.id);
+    assert.ok(!("schemaVersion" in old));
+    assert.equal((await request(path + "/" + modern.id, "PATCH", { enabled: false })).schemaVersion, "v3");
+    assert.equal((await request(path + "/" + modern.id, "DELETE")).deleted, true);
+    // Exercise test delivery routing without sending a webhook.
+    await request(path + "/wh_missing/test", "POST", {}, 404);
+  });
+
+  await t.test("v3 MCP requires confirmation for destinations, subscriptions and deletion and omits signing secrets", async () => {
+    const { mcp, list } = await newTenant("Webhook v3 MCP");
+    const input = { url: "https://hooks.example.com/mcp", events: ["run.completed"] };
+    assert.ok((await mcp.call("create_webhook", input)).isError);
+    assert.ok((await mcp.call("create_webhook", { ...input, secret: "forbidden", confirm: true })).isError);
+    assert.equal((await list()).length, 0);
+    const made = await mcp.call("create_webhook", { ...input, confirm: true });
+    assert.equal(made.isError, false, made.json.error?.code);
+    assert.ok(!("secret" in made.json) && !made.text.includes("whsec_"));
+    assert.equal(made.json.schemaVersion, "v3");
+    const { id } = made.json;
+    const url = input.url + "/new";
+    const events = ["run.failed"];
+    for (const patch of [{ url }, { events }, { schemaVersion: "v2", enabled: false, confirm: true }]) {
+      assert.ok((await mcp.call("update_webhook", { id, ...patch })).isError);
+    }
+    const updated = await mcp.call("update_webhook", { id, url, events, confirm: true });
+    assert.equal(updated.isError, false, updated.json.error?.code);
+    assert.equal(updated.json.schemaVersion, "v3");
+    assert.equal((await mcp.call("update_webhook", { id, enabled: false })).json.enabled, false);
+    assert.ok((await mcp.call("delete_webhook", { id })).isError);
+    const page = await mcp.call("list_webhooks", {});
+    assert.ok(page.json.scope && page.json.coverage);
+    assert.equal(page.json.nextCursor, null);
+    assert.equal(page.json.webhooks[0].url, url);
+    assert.deepEqual(page.json.webhooks[0].events, events);
+    assert.equal((await mcp.call("delete_webhook", { id, confirm: true })).json.deleted, true);
+    assert.equal((await list()).length, 0);
+    assert.equal((await mcp.call("test_webhook", { id: "wh_missing" })).json.error?.code, "not_found");
+  });
 
   await t.test("the same URL and filters can receive both schemas", async () => {
     const { create, request, fixture } = await newTenant("Webhook schemas");
