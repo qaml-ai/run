@@ -5,7 +5,7 @@ import { cn } from "@/lib/utils";
 export const statusTones = {
   error: "bg-destructive", ink: "bg-foreground", hollow: "border-foreground border",
   live: "bg-chart-1", muted: "bg-muted-foreground", none: "",
-  handedOff: "bg-[linear-gradient(90deg,var(--placeholder)_50%,transparent_50%)] shadow-[inset_0_0_0_1.5px_var(--placeholder)]",
+  handedOff: "bg-[linear-gradient(90deg,var(--placeholder)_50%,transparent_50%)] shadow-[inset_0_0_0_1px_var(--placeholder)]",
 };
 
 export function StatusMark({ tone, className }: { tone: keyof typeof statusTones; className?: string }) {

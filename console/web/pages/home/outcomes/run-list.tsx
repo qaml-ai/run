@@ -34,7 +34,7 @@ export function RunList({ runs, now, total, onAll }: { runs: Run[]; now: number;
                 <button type="button" onClick={event => { event.stopPropagation(); openDrawer("run", run.id); }}
                   className={cn("focus-visible:ring-ring flex max-w-full cursor-pointer text-left text-sm/5 font-medium outline-none focus-visible:ring-2",
                     run.title || runPerson(run) ? inlineLinkStyle : "text-muted-foreground font-normal")}>
-                  {run.title ? <Quoted text={runTitle(run.title)!} /> : <span className="truncate">{runPerson(run) || "Untitled run"}</span>}
+                  {run.title ? <Quoted text={runTitle(run.title)!} said={!!(run.actor || run.personId)} /> : <span className="truncate">{runPerson(run) || "Untitled run"}</span>}
                 </button>
                 <TableMeta>{[run.title && runPerson(run), run.agent].filter(Boolean).join(" · ")}</TableMeta>
               </TableCell>

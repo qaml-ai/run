@@ -32,7 +32,13 @@ import {
 const OPEN = new Set(["queued", "running", "input_required"]);
 const TITLE_MAX = 90;
 const LIVE_MS = 5_000;
-const cut = (text: string, max: number) => text.length > max ? text.slice(0, max - 1).trimEnd() + "…" : text;
+/** Cut at the last whole word that fits. */
+function cut(text: string, max: number) {
+  if (text.length <= max) return text;
+  const head = text.slice(0, max - 1);
+  const space = head.lastIndexOf(" ");
+  return (space > max / 2 ? head.slice(0, space) : head).replace(/[\s,;:.\-–—]+$/u, "") + "…";
+}
 
 export function RunDrawer({ value: runId }: { value: string }) {
   const path = usePath();
@@ -117,8 +123,10 @@ export function RunDrawer({ value: runId }: { value: string }) {
   // Named by what the person asked, in their quotes; without a message, by the person.
   const message = run.title || model.title;
   const said = message && cut(message, TITLE_MAX);
-  const titleText = said ? `“${said}”` : person ? `Run for ${person}` : `Run on ${agent || "an agent"}, ${when(run.startedAt)}`;
-  const title = said ? <><span aria-hidden="true" className="-ml-[0.36em]">“</span>{said}<span aria-hidden="true">”</span></> : titleText;
+  // A person's words are quoted; a schedule's prompt isn't anyone's.
+  const quoted = !!said && !!(run.actor || known?.run?.personId);
+  const titleText = said ? (quoted ? `“${said}”` : said) : person ? `Run for ${person}` : `Run on ${agent || "an agent"}, ${when(run.startedAt)}`;
+  const title = quoted ? <><span aria-hidden="true" className="-ml-[0.36em]">“</span>{said}<span aria-hidden="true">”</span></> : titleText;
   const { inputTokens, outputTokens, cacheReadTokens = 0 } = run.usage;
   const cached = inputTokens > 0 && cacheReadTokens > 0 ? ` (${formatPercent(cacheReadTokens / inputTokens)} cached)` : "";
   const prompt = `${promptLead(me.data?.name)} run ${runId}${session ? ` in session ${session}` : ""}${person ? ` for ${person}` : ""}. `
@@ -174,6 +182,7 @@ export function RunDrawer({ value: runId }: { value: string }) {
               Open session <ArrowRight />
             </Button>
           )}
+          {!kept && <span className="text-muted-foreground self-center text-[13px]/5">Its conversation is gone</span>}
         </>
       )}
     >
@@ -184,7 +193,7 @@ export function RunDrawer({ value: runId }: { value: string }) {
       )}
       {issues.length > 0 && <RunIssues keys={issues} at={run.startedAt} agent={agent} />}
       <Steps model={model} run={run} stepsError={steps.error} partial={partial} stepsLoading={steps.loading} live={live}
-        handedOff={handed} quote={!!message && message.length > TITLE_MAX} onRetry={() => void steps.reload()} />
+        handedOff={handed} quote={!!message && (message.length > TITLE_MAX || !quoted)} onRetry={() => void steps.reload()} />
     </ObsDrawer>
   );
 }
@@ -254,20 +263,19 @@ function Steps({ model, run, stepsError, partial, stepsLoading, live, handedOff,
   const ended = run.endedAt ?? Date.now();
   // A cut step list would put the missing calls' costs on running time, so it reads as unavailable.
   const unavailable = partial || (!!stepsError && isAnalyticsUnavailable(stepsError));
-  // An indexed-only run keeps its first message and summary; its conversation went with its session.
-  const kept = run.title ? "Only its first message and summary are kept, usually because its session was deleted."
-    : "Only its summary is kept, usually because its session was deleted.";
+  // An indexed-only run keeps its record; what the agent and the person said went with its session.
+  const gone = "Its conversation is gone, usually because its session was deleted.";
   if (run.indexedOnly && !timed && !stepsLoading) {
     return (
       <DrawerMessage action={stepsError ? <RetryButton onClick={onRetry} /> : undefined}>
-        {kept} {unavailable ? "Its steps come from analytics, which isn't available right now."
-          : stepsError ? "Its steps couldn't load." : "Analytics has no steps for it."}
+        {gone} {unavailable ? "Its steps come from analytics, which isn't available right now."
+          : stepsError ? "Its steps couldn't load." : "Analytics has no steps for it either."}
       </DrawerMessage>
     );
   }
   const note = live ? "Step times and costs appear a few minutes after the run ends."
     : stepsLoading ? undefined
-    : run.indexedOnly ? `${kept} These steps are from analytics.`
+    : run.indexedOnly ? `${gone} Steps, times and costs come from analytics.`
     : unavailable ? "Step times and costs aren't available right now. These steps are from the conversation."
     : stepsError ? "Step times and costs couldn't load. These steps are from the conversation."
     : !timed && Date.now() - ended < 15 * 60_000 ? "Step times and costs appear a few minutes after a run ends."
@@ -276,7 +284,11 @@ function Steps({ model, run, stepsError, partial, stepsLoading, live, handedOff,
     <section aria-labelledby="run-steps">
       <div className="mb-3 flex items-baseline justify-between gap-4">
         <h3 id="run-steps" className="text-[15px]/[22px] font-semibold">Steps</h3>
-        {handedOff && <span className="text-muted-foreground text-[13px]/5">Ended by handing off to your team</span>}
+        {handedOff && (
+          <span className="text-muted-foreground text-[13px]/5">
+            Ended by handing off to your team{run.handoff?.tool && <> with <code className="text-foreground font-mono text-xs/5">{run.handoff.tool}</code></>}
+          </span>
+        )}
       </div>
       {note && (
         <p className="text-muted-foreground -mt-1 mb-3 text-[13px]/5">
@@ -329,7 +341,7 @@ function Step({ row, span, timed, open: openAtFirst, handoff }: { row: StepRow; 
   const name = (
     <span className="flex min-w-0 items-baseline gap-2 text-[13px]/5">
       <StatusMark className="translate-y-px" tone={row.failed ? "error" : handoff ? "handedOff" : row.kind === "person" || row.kind === "reply" ? "ink" : "muted"} />
-      <span className="text-muted-foreground shrink-0">{row.retry ? "Retry" : kindWords[row.kind]}</span>
+      <span className="text-muted-foreground shrink-0">{row.retry ? "Retry" : row.kind === "person" && !row.name ? "Prompt" : kindWords[row.kind]}</span>
       {row.name && <span className={cn("min-w-0 truncate", row.kind === "person" ? "" : "font-mono text-xs/5")}>{row.name}</span>}
       {details && <ChevronDown aria-hidden="true" className={cn("text-muted-foreground ml-auto size-3.5 shrink-0 self-center transition-transform duration-150 motion-reduce:transition-none", open && "rotate-180")} />}
     </span>

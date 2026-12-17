@@ -15,6 +15,14 @@ import { Bone, LoadError } from "./parts";
 type Key = "completed" | "handedOff" | "failed" | "stopped";
 type Ending = { key: Key; label: string; color: string; tone?: "handedOff" | "error"; count: number; open: () => void };
 
+/** What each ending means, on hover, so Completed isn't read as "solved". */
+const meanings: Record<Key, string> = {
+  completed: "The agent finished without an error or a handoff. That doesn't mean the person's problem was solved.",
+  handedOff: "The agent ended the run with its handoff tool, passing the person to your team.",
+  failed: "The run ended with an error before the agent could finish.",
+  stopped: "Someone stopped the run before it finished.",
+};
+
 // Mock F's bar: completed in dark grey, handed off hatched in light greys, failed red, stopped pale.
 const HATCH = "repeating-linear-gradient(135deg, var(--placeholder) 0 2px, var(--chart-4) 2px 5px)";
 const share = (n: number, of: number) => formatPercent(of ? n / of : 0, 1);
@@ -114,7 +122,12 @@ export function RunsEnded({ period, loading, failed, onRetry, when, onOpen }: {
                 "focus-visible:ring-ring focus-visible:ring-2 focus-visible:ring-inset",
                 i > 0 && "border-l pl-3.5",
               )}>
-              <span className="text-[13px]/5">{e.tone ? <StatusDot tone={e.tone}>{e.label}</StatusDot> : e.label}</span>
+              <Tooltip>
+                <TooltipTrigger render={<span />} delay={300} className="w-fit text-[13px]/5">
+                  {e.tone ? <StatusDot tone={e.tone}>{e.label}</StatusDot> : e.label}
+                </TooltipTrigger>
+                <TooltipContent side="top" align="start" className="max-w-64">{meanings[e.key]}</TooltipContent>
+              </Tooltip>
               <span className="text-[22px]/7 tabular-nums">
                 <span className={inlineLinkStyle + " group-hover:decoration-foreground group-focus-visible:decoration-foreground"}>
                   {formatCount(e.count)}
@@ -124,6 +137,11 @@ export function RunsEnded({ period, loading, failed, onRetry, when, onOpen }: {
             </button>
           ))}
         </div>
+        {!split && handed.data && canHandOff === false && (
+          <p className="text-muted-foreground border-t py-2.5 text-xs/4">
+            {agent ? `${agent} has no handoff tool` : "None of your agents has a handoff tool"}, so no run counts as handed off.
+          </p>
+        )}
       </div>
     </Card>
   );

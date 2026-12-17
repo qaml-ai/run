@@ -40,16 +40,12 @@ export function rememberPlace(run: string) {
 
 export const quoted = (text: string) => `“${text}”`;
 
-/** A customer's words in curly quotes. The opening quote hangs left so the words line up with the line under them, and
- *  both quotes stay in view when the words are cut. */
-export function Quoted({ text }: { text: string }) {
-  return (
-    <span className="flex max-w-full min-w-0">
-      <span aria-hidden="true" className="-ml-[0.36em] shrink-0">“</span>
-      <span className="min-w-0 truncate">{text}</span>
-      <span aria-hidden="true" className="shrink-0">”</span>
-    </span>
-  );
+/** A customer's words in curly quotes, cut with an ellipsis as one piece. The opening quote hangs left so the words
+ *  line up with the line under them. Words nobody said (a schedule's prompt) go unquoted. */
+export function Quoted({ text, said = true }: { text: string; said?: boolean }) {
+  return said
+    ? <span className="-ml-[0.36em] block min-w-0 truncate">“{text}”</span>
+    : <span className="block min-w-0 truncate">{text}</span>;
 }
 
 /** Who a run was for, as lists and headers name them. */
@@ -145,7 +141,7 @@ function RunRow({ run, name, title, reason, agent, status }: {
           data-run={run.id}
           className={cn("focus-visible:ring-ring flex max-w-full cursor-pointer text-left text-sm/5 font-medium outline-none focus-visible:ring-2",
             message || who ? inlineLinkStyle : "text-muted-foreground font-normal")}>
-          {message ? <Quoted text={message} /> : <span className="truncate">{who || "Untitled run"}</span>}
+          {message ? <Quoted text={message} said={!!(run.actor || run.personId)} /> : <span className="truncate">{who || "Untitled run"}</span>}
         </button>
         {meta.length > 0 && (
           <TableMeta>{meta.map((part, i) => <Fragment key={i}>{i > 0 && <span aria-hidden="true" className="px-1">·</span>}{part}</Fragment>)}</TableMeta>

@@ -69,8 +69,9 @@ type Input = { run: SessionRun; actor?: string; steps?: Step[]; messages: Histor
 export function buildRunSteps({ run, actor, steps, messages }: Input): RunSteps {
   const title = collapse(messages.find(m => m.role === "user")?.text);
   const rows: StepRow[] = [{
-    key: "person", kind: "person", name: actor || "Person", retry: false, failed: false,
-    text: title && `“${title}”`, textTone: "ink",
+    key: "person", kind: "person", name: actor || "", retry: false, failed: false,
+    // A person's words are quoted; a schedule's prompt isn't anyone's.
+    text: title && (actor ? `“${title}”` : title), textTone: "ink",
   }];
   const answers = new Map<string, HistoryMessage>();
   const inputs = new Map<string, string>();

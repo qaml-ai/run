@@ -5,7 +5,7 @@ import { ObsDrawer } from "@/components/obs/drawer";
 import { FilterRadioItem } from "@/components/obs/filter-radio-item";
 import { InlineLink } from "@/components/obs/inline-link";
 import { StatusMark } from "@/components/obs/status-dot";
-import { Parts } from "@/components/obs/issue-table";
+import { markTool, Parts } from "@/components/obs/issue-table";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu, DropdownMenuContent, DropdownMenuRadioGroup, DropdownMenuSeparator, DropdownMenuTrigger,
@@ -72,6 +72,8 @@ export function RunsDrawer({ value }: { value: string }) {
   const total = list.total;
   const allTotal = all.data?.total;
   const title = runsTitle(base, allTotal, window, all.truncated);
+  // Tool names, error codes and models in the title are identifiers, in Geist Mono.
+  const identifier = base.calledTool ?? base.tool ?? base.errorCode ?? (base.model && short(base.model));
   const issue = useIssueName(base.issue);
   const filtered = !!ui.status || ui.agent !== undefined;
   const statusLabel = ui.status ? STATUSES[ui.status].label.toLowerCase() : undefined;
@@ -117,7 +119,8 @@ export function RunsDrawer({ value }: { value: string }) {
   const meta = base.handedOff === true ? handoffWords(allTotal, all.people, handoffTool)
     : base.status ? undefined : all.data ? breakdown(all.data) : all.loading ? <MetaSkeleton /> : undefined;
   return (
-    <ObsDrawer title={title}
+    <ObsDrawer titleText={title} title={identifier ? markTool(title, identifier).map((part, i) => part.code
+      ? <code key={i} className="font-mono text-[0.9em]">{part.text}</code> : <span key={i}>{part.text}</span>) : title}
       status={issue && <span className="text-muted-foreground text-[13px]/5">Issue · {issue}</span>}
       meta={meta}
       actions={unavailable || allTotal === 0 ? undefined : <CopyAsPrompt prompt={prompt} />}>
@@ -125,7 +128,13 @@ export function RunsDrawer({ value }: { value: string }) {
         <div className="mb-3 flex min-h-8 items-center gap-2">
           <span className="text-muted-foreground mr-auto text-[13px]/5">
             {filtered && total !== undefined
-              ? <>{formatCount(total)} {total === 1 ? "run" : "runs"} <span aria-hidden="true" className="text-muted-foreground/60 px-1">·</span> <InlineLink onClick={() => setUi({ shown: PAGE })}>Clear filters</InlineLink></>
+              ? <>
+                  {formatCount(total)} {total === 1 ? "run" : "runs"}
+                  {/* Handed off chosen here reads as it does opened from How runs ended. */}
+                  {ui.status === "handedOff" && !!byStatus.handedOffPeople
+                    && <> · {formatCount(byStatus.handedOffPeople)} {byStatus.handedOffPeople === 1 ? "person" : "people"} passed to your team</>}
+                  <span aria-hidden="true" className="text-muted-foreground/60 px-1">·</span> <InlineLink onClick={() => setUi({ shown: PAGE })}>Clear filters</InlineLink>
+                </>
               : "Newest first"}
           </span>
           {!base.status && base.handedOff === undefined && (
@@ -157,9 +166,10 @@ function useCounts(filter: RunsFilter & Bounds, recorded: boolean, extra: { agen
       total: Object.values(w.byStatus).reduce((a, b) => a + b, 0), failed: w.byStatus.failed, cancelled: w.byStatus.cancelled,
       completed: w.byStatus.completed - (handedOff ?? 0), handedOff,
     } satisfies Counts;
-    return { data, people: undefined, loading: warehouse.loading, truncated: !!w?.truncated };
+    return { data, people: undefined, handedOffPeople: undefined, loading: warehouse.loading, truncated: !!w?.truncated };
   }
-  const t = summary.data?.totals;
+  // Until the handoff count settles, counts wait, so Completed never shows handoffs folded in and then splits.
+  const t = handoffs.loading ? undefined : summary.data?.totals;
   const echoed = handoffs.data?.scope.filters.handedOff === true;
   // Until the handoff count arrives (or when it can't), Completed holds every completed run.
   const handedOff = echoed ? handoffs.data!.totals.runs : undefined;
@@ -168,8 +178,9 @@ function useCounts(filter: RunsFilter & Bounds, recorded: boolean, extra: { agen
   } satisfies Counts;
   // Distinct people are known only when the summary read every run.
   const people = summary.data && !summary.data.truncated ? summary.data.counts.distinctPeople : undefined;
+  const handedOffPeople = echoed && !handoffs.data!.truncated ? handoffs.data!.counts.distinctPeople : undefined;
   return {
-    data, people, loading: summary.loading || handoffs.loading,
+    data, people, handedOffPeople, loading: summary.loading || handoffs.loading,
     truncated: !!summary.data?.truncated || !!(echoed && handoffs.data?.truncated),
   };
 }
@@ -195,7 +206,7 @@ function byCount(counts?: Counts): StatusKey[] {
   return counts ? keys.toSorted((a, b) => (counts[b] ?? 0) - (counts[a] ?? 0)) : keys;
 }
 
-/** "141 failed · 2 handed off", or "All 143 failed", in the status menu's order. */
+/** "141 failed · 2 handed off", or "All 143 failed": most first, as in mock F. */
 function breakdown(counts: Counts) {
   const parts = byCount(counts).map(key => [key, counts[key] ?? 0] as const).filter(([, n]) => n > 0);
   if (!parts.length) return undefined;
@@ -273,10 +284,9 @@ function StatusMenu({ value, counts, recorded, onChange }: {
   const label = (key: StatusKey) => key !== "completed" || !merged ? STATUSES[key].label
     : counts!.completed ? "Completed or handed off" : STATUSES.handedOff.label;
   const count = (key: StatusKey) => key === "completed" && merged ? (counts!.completed ?? 0) + counts!.handedOff! : counts?.[key];
-  // Most runs first, by the counts the menu shows.
+  // How runs ended's order, so choices never move between lists; empty ones stay out.
   const keys = (Object.keys(STATUSES) as StatusKey[])
     .filter(key => !(recorded && key === "handedOff"))
-    .toSorted((a, b) => (count(b) ?? 0) - (count(a) ?? 0))
     .filter(key => key === value || !counts || (count(key) ?? 0) > 0);
   // A Completed choice that holds only handoffs wears the handoff square.
   const tone = (key: StatusKey) => key === "failed" ? "error"
