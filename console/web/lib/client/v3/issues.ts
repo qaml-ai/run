@@ -1,9 +1,10 @@
 import { requireWarehouseTime } from "../warehouse-time";
-import { SQL_MAX_LIMIT, SQL_MAX_QUERY_CHARS } from "../../../../../v2/shared/observability";
+import { SQL_MAX_LIMIT } from "../../../../../v2/shared/observability";
 import type { ConsoleApi } from "../adapter";
 import type {
   Bounds, IssueDetail, IssueDetailQuery, IssueExample, IssueGroup, IssueGroups, IssueGroupsQuery, IssueRun, IssueRuns, IssueRunsQuery,
 } from "../types";
+import { inQueries } from "./in-queries";
 
 /** The queue issue: runs that waited for a free slot, from admission events rather than errors. */
 export const queueIssueKey = "admission:queued";
@@ -127,24 +128,6 @@ export function issueReads({ sql, literal, timeFilter }: Pick<ConsoleApi, "sql" 
 
   function queueExamples(q: Bounds & { agent?: string }) {
     return `SELECT a.run_id, a.session_id, a.ts, a.actor, a.user_id ${queuedRuns(q)}${admissionFilter(q.agent)}`;
-  }
-
-  // Size batches after quoting, including any pagination appended later.
-  function inQueries(start: string, values: string[], end: string, reserve = 0) {
-    const room = SQL_MAX_QUERY_CHARS - start.length - end.length - reserve;
-    const queries: string[] = [];
-    let batch = "";
-    for (const value of new Set(values)) {
-      const key = literal(value);
-      if (key.length > room) throw new RangeError("A single ID or issue key exceeds the SQL query limit.");
-      if (batch && batch.length + key.length + 2 > room) {
-        queries.push(start + batch + end);
-        batch = "";
-      }
-      batch += (batch ? ", " : "") + key;
-    }
-    if (batch) queries.push(start + batch + end);
-    return queries;
   }
 
   async function fillQueueAgents(examples: IssueExample[], signal?: AbortSignal) {

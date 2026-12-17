@@ -30,6 +30,17 @@ afterEach(() => {
 const since = Date.UTC(2026, 11, 8);
 const until = Date.UTC(2026, 11, 15);
 const window = { since, until };
+it("rejects slot history and both values of the handoff filter before making a v2 request", async () => {
+  await expect(v2Api.getSlotHistory({ ...window, bucketMs: 3600000 })).rejects.toMatchObject({
+    status: 0, message: "Slot history needs the v3 API",
+  });
+  for (const handedOff of [true, false]) {
+    const error = { status: 0, message: expect.stringContaining("needs the v3 API") };
+    await expect(listRuns({ ...window, handedOff })).rejects.toMatchObject(error);
+    await expect(summarizeRuns({ ...window, handedOff, groupBy: "model" })).rejects.toMatchObject(error);
+  }
+  expect(fetcher).not.toHaveBeenCalled();
+});
 const wireWindow = { since: String(since), until: String(until - 1) };
 const identity = { agentId: "agt_1", agentKey: "ticket-1", userId: "visitor", definitionSlug: "support" };
 const timeRange = { since, untilExclusive: until };
@@ -733,6 +744,8 @@ it("locates runs without imposing a time window and preserves missing values", a
   sqlReply([{ status: "failed", definition_slug: "support", runs: 1 }]);
   sqlReply([]);
   const result = await findRuns({ ids: ["r'1"], limit: 1 });
+  expect(result.handedOff).toBeUndefined();
+  expect(result.runs[0].handedOff).toBeUndefined();
   expect(fetcher.mock.calls.map(([, init]) => JSON.parse(String(init.body)).sql)).toEqual([
     "SELECT " + runColumns + " FROM runs WHERE run_id IN ('r''1') ORDER BY ts DESC, run_id DESC LIMIT 1 OFFSET 0",
     "SELECT status, definition_slug, COUNT(*) AS runs FROM runs WHERE run_id IN ('r''1') GROUP BY 1, 2",

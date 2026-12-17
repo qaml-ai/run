@@ -291,6 +291,19 @@ export type Limits = {
   tier: string; rateLimitRpm: number;
   concurrentSessions: { busy: number; limit: number | null; queued: number };
 };
+export type SlotHistoryQuery = Bounds & { bucketMs: number; agent?: string };
+export type SlotBucket = {
+  start: number; end: number; peakAt: number; running: number; queued: number;
+  queuedByCause: { concurrency: number; rate_limit: number };
+  limit: number | null; limitScope: "tenant"; atLimitMs: number; transitions: number;
+};
+/** One team or one selected agent. Only unfiltered multi-agent reads can page. */
+export type SlotHistory = {
+  buckets: SlotBucket[];
+  scope: QueryScope<{ agent?: string }, number> & { tenantId: string; groupBy: "tenant" | "agent"; bucketMs: number };
+  coverage: { source: "slot_history"; sampled: false; availableSince: number; untilExclusive: number; truncated: boolean };
+  nextCursor: null;
+};
 export type Budget = {
   monthSpendUsd: number; monthlyCapUsd: number | null; balanceUsd: number; starterCreditUsd: number;
   autoTopUp: { thresholdUsd: number; amountUsd: number } | null;
@@ -326,6 +339,7 @@ export type Step = Usage & {
   costStatus: "billed" | "estimated" | "pending" | "unpriced" | "free"; billingMode: string; configHash: string;
 };
 type RunCriteria = {
+  handedOff?: boolean;
   session?: string; agent?: string; personId?: string; actor?: string; personFirstSeenSince?: number; personFirstSeenUntil?: number;
   goal?: string; goalHit?: boolean; model?: string; tool?: string;
   errorCode?: string; errorLayer?: Layer; errorCategory?: string; configHash?: string;
@@ -354,6 +368,8 @@ export type Runs = CursorPage<RunScope> & {
 export type RecordedRunStatus = "completed" | "failed" | "cancelled";
 /** A finished run and its failed tools in first-call order (SQL `runs` and `calls`). */
 export type RecordedRun = {
+  /** Unknown when the handoff index could not be read completely. */
+  handedOff?: boolean;
   id: string; sessionId: string; agent: string; personId: string; actor: string; status: RecordedRunStatus;
   startedAt: number; endedAt: number; durationMs: number | null; costUsd: number; model: string; configHash: string;
   errorCode: string | null; errorSummary: string | null; failedTools: string[]; errorCategory: string | null;
@@ -364,6 +380,8 @@ export type RecordedRunsQuery = Partial<Bounds> & {
 };
 /** byStatus ignores the status filter and byAgent ignores the agent filter, so menus can show cross-filtered counts. */
 export type RecordedRuns = {
+  /** Handed-off matches across all pages, when known. */
+  handedOff?: number;
   runs: RecordedRun[]; total: number; byStatus: Record<RecordedRunStatus, number>; byAgent: Record<string, number>;
   truncated: boolean; coverage: Coverage;
 };

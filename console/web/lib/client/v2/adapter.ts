@@ -42,6 +42,7 @@ const runGroups: Record<RunGroup, Wire.Group> = {
   session: "agent", personId: "userId", model: "model", configHash: "configHash", errorCode: "errorCode", day: "day", actor: "actor",
 };
 function runFilters(q: RunFilters): Wire.RunQuery {
+  if (q.handedOff !== undefined) throw new ApiError(0, "Filtering by handoff needs the v3 API");
   return {
     ...inclusive(q), agent: q.session, definitionSlug: q.agent, userId: q.personId, actor: q.actor,
     status: Array.isArray(q.status) ? q.status.join(",") : q.status, limit: q.limit, tool: q.tool,
@@ -735,6 +736,7 @@ export const v2Api: ConsoleApi = {
   listRuns, summarizeRuns, getRun, listHistory, findRuns, listRunErrors,
   async getIssue() { throw new ApiError(0, "Issue state needs the v3 API"); },
   async setIssueState() { throw new ApiError(0, "Issue state needs the v3 API"); },
+  async getSlotHistory() { throw new ApiError(0, "Slot history needs the v3 API"); },
   listIssues, sql, literal, timeFilter, listSteps, isAnalyticsUnavailable,
   listAdmissionEvents, summarizeAdmission,
   listPeople, getPerson, listGoals, getGoal, listEvents, listAgents, getAgent, listSessions, getSession, useSessionIndex,
