@@ -81,6 +81,13 @@ export interface CallPage {
   nextResponseOffset?: number;
 }
 
+export type IssueTransition = {
+  state: "open" | "resolved" | "ignored" | "regressed"; actor: string; at: number; version: number;
+};
+export type Issue = IssueTransition & JsonObject & { id: string; key: string; count: number };
+export type IssueDetail = Issue & { history: IssueTransition[] };
+type IssueReadMetadata = { scope: JsonObject; coverage: JsonObject; nextCursor: string | null };
+
 type Query = Record<string, string | number | boolean | undefined>;
 type JsonObject = Record<string, unknown>;
 export interface RequestOptions {
@@ -158,6 +165,14 @@ export class CamelRunV3 {
     history: (session: string, query?: { after?: number; before?: number | "latest"; limit?: number }) =>
       this.request<{ messages: HistoryMessage[]; nextAfter: number; nextBefore?: number | null;
         compaction: { id: string; upToSeq: number; summary: string } | null }>("get_history", { params: { session }, query }),
+  };
+
+  readonly issues = {
+    list: (query?: Query & { agent?: string; state?: Issue["state"] }) =>
+      this.request<IssueReadMetadata & { issues: Issue[]; count: number; totalErrors: number; limit: number; offset: number; truncated: boolean }>("list_issues", { query }),
+    get: (id: string) => this.request<IssueDetail & IssueReadMetadata>("get_issue", { params: { id } }),
+    update: (id: string, body: { state: Exclude<Issue["state"], "regressed"> }) =>
+      this.request<IssueDetail>("update_issue", { params: { id }, body }),
   };
 
   readonly runs = {

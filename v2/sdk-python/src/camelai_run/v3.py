@@ -153,6 +153,15 @@ class _Operations(Generic[_Result]):
     def run_stateless(self, input: str, **options: Any) -> _Result:
         return self._send("POST", "/v3/runs", dict(options, input=input))
 
+    def list_issues(self, **options: Any) -> _Result:
+        return self._send("GET", "/v3/issues", options)
+
+    def get_issue(self, id: str) -> _Result:
+        return self._send("GET", f"/v3/issues/{_segment(id)}", {})
+
+    def update_issue(self, id: str, state: Literal["open", "resolved", "ignored"]) -> _Result:
+        return self._send("PATCH", f"/v3/issues/{_segment(id)}", {"state": state})
+
     def list_runs(self, **options: Any) -> _Result:
         return self._send("GET", "/v3/runs", options)
 
