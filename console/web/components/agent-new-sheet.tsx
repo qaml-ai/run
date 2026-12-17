@@ -21,10 +21,43 @@ import {
 } from "@/lib/api";
 import { Link, navigate } from "@/lib/router";
 import { useAccountDefault } from "@/lib/default-model";
+import { usePreview } from "@/lib/preview";
 import { DEFAULT_TOOLS } from "@/lib/tools";
 import { cn, sameItems } from "@/lib/utils";
 
 const NONE = "none";
+
+/**
+ * Under the new console preview an instance is a session and a definition is an agent, so the sheet makes a session.
+ * With the preview off every word stays as it was.
+ */
+const WORDS = {
+  off: {
+    title: "New agent", about: `${AGENT_IS} ${AGENT_PATTERNS}`, unsaved: "Your new agent hasn't been created.",
+    path: "agents", nameTip: "Your code uses this name to find the agent. In the API it's the agent's", docs: "Agents docs",
+    taken: "An agent named", missing: "Give the agent a name.", startFrom: "Start from a definition",
+    uses: "Uses this definition's model, instructions and tools.", edit: "Edit definition",
+    editHref: (slug: string) => `/console/definitions?edit=${encodeURIComponent(slug)}`,
+    customized: "Your changes apply to this agent only.", asIs: "Use the definition as it is",
+    repo: "Where the agent keeps its files. Pick an existing one to share files with other agents.",
+    noName: "Give the agent a name, and the request that makes it shows here.",
+    request: "One request that makes this agent, as the form stands.", prints: "the agent's ID", create: "Create agent",
+  },
+  on: {
+    title: "New session",
+    about: "A session is one ongoing conversation with its own memory and files. Make one per job, or one per user or ticket when each needs its own memory.",
+    unsaved: "Your new session hasn't been created.",
+    path: "sessions", nameTip: "Your code uses this name to find the session. In the API it's the session's", docs: "Sessions docs",
+    taken: "A session named", missing: "Give the session a name.", startFrom: "Start from an agent",
+    uses: "Uses this agent's model, instructions and tools.", edit: "Edit agent",
+    editHref: (slug: string) => `/console/agents/${encodeURIComponent(slug)}`,
+    customized: "Your changes apply to this session only.", asIs: "Use the agent as it is",
+    repo: "Where the session keeps its files. Pick an existing one to share files with other sessions.",
+    noName: "Give the session a name, and the request that makes it shows here.",
+    request: "One request that makes this session, as the form stands.", prints: "the session's ID", create: "Create session",
+  },
+};
+type Words = typeof WORDS.off;
 
 /**
  * New agent, in a right sheet (a bottom sheet on phones): Name, an optional definition to start from ("Start blank"
@@ -37,23 +70,24 @@ export function NewAgentSheet({ open, onOpenChange, agents }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   /** The agents the page already loaded, to catch a taken name while typing. */
-  agents?: AgentSummary[];
+  agents?: Pick<AgentSummary, "id" | "key">[];
 }) {
+  const words = WORDS[usePreview() ? "on" : "off"];
   // The form says whether it holds edits: every way out but Create then asks before dropping them.
   const [form, setForm] = useState<FormState>(IDLE);
   const close = () => onOpenChange(false);
-  const guard = useSheetGuard(open && form.dirty, close, "Your new agent hasn't been created.", { busy: form.busy });
+  const guard = useSheetGuard(open && form.dirty, close, words.unsaved, { busy: form.busy });
   return (
     <Sheet open={open} onOpenChange={(next, details) => (next ? onOpenChange(true) : guard.onOpenChange(next, details))}>
       <SheetContent>
         <SheetHeader>
-          <SheetTitle>New agent</SheetTitle>
-          <SheetDescription>{AGENT_IS} {AGENT_PATTERNS}</SheetDescription>
+          <SheetTitle>{words.title}</SheetTitle>
+          <SheetDescription>{words.about}</SheetDescription>
         </SheetHeader>
-        <NewAgentForm agents={agents} onState={setForm} onLeave={guard.release} onCancel={() => guard.confirm(close)} onCreated={id => {
+        <NewAgentForm words={words} agents={agents} onState={setForm} onLeave={guard.release} onCancel={() => guard.confirm(close)} onCreated={id => {
           guard.release();
           close();
-          navigate(`agents/${id}`);
+          navigate(`${words.path}/${id}`);
         }} />
         {guard.prompt}
       </SheetContent>
@@ -64,8 +98,9 @@ export function NewAgentSheet({ open, onOpenChange, agents }: {
 type FormState = { dirty: boolean; busy: boolean };
 const IDLE: FormState = { dirty: false, busy: false };
 
-function NewAgentForm({ agents, onState, onLeave, onCancel, onCreated }: {
-  agents?: AgentSummary[];
+function NewAgentForm({ words, agents, onState, onLeave, onCancel, onCreated }: {
+  words: Words;
+  agents?: Pick<AgentSummary, "id" | "key">[];
   /** Whether it holds edits, and whether creating is on its way. */
   onState: (state: FormState) => void;
   /** Leaving for a taken name's agent with nothing else typed: nothing to ask about. */
@@ -174,8 +209,8 @@ function NewAgentForm({ agents, onState, onLeave, onCancel, onCreated }: {
         <div className="grid gap-2">
           <div className="flex items-center gap-1">
             <Label htmlFor="agent-name">Name</Label>
-            <InfoTip label="About the name" docs="concepts" docsLabel="Agents docs">
-              Your code uses this name to find the agent. In the API it's the agent's <code>key</code>.
+            <InfoTip label="About the name" docs="concepts" docsLabel={words.docs}>
+              {words.nameTip} <code>key</code>.
             </InfoTip>
           </div>
           <Input
@@ -195,9 +230,9 @@ function NewAgentForm({ agents, onState, onLeave, onCancel, onCreated }: {
           />
           {conflict ? (
             <p id="agent-name-taken" role="alert" className="text-destructive text-[13px]/5">
-              An agent named {conflict.name} already exists.{" "}
+              {words.taken} {conflict.name} already exists.{" "}
               <Link
-                to={`agents/${conflict.id}`}
+                to={`${words.path}/${conflict.id}`}
                 className="text-foreground font-medium underline underline-offset-4"
                 onClick={() => { if (!edited) onLeave(); }}
               >
@@ -205,12 +240,12 @@ function NewAgentForm({ agents, onState, onLeave, onCancel, onCreated }: {
               </Link>
             </p>
           ) : missingName && !name ? (
-            <p id="agent-name-missing" role="alert" className="text-destructive text-[13px]/5">Give the agent a name.</p>
+            <p id="agent-name-missing" role="alert" className="text-destructive text-[13px]/5">{words.missing}</p>
           ) : null}
         </div>
 
         {(definition !== NONE || !!definitions.data?.definitions.length) && <div className="grid grid-cols-[minmax(0,1fr)] gap-2">
-          <Label htmlFor="agent-definition" optional>Start from a definition</Label>
+          <Label htmlFor="agent-definition" optional>{words.startFrom}</Label>
           <Select value={definition} onValueChange={value => pickDefinition(String(value))}>
             <SelectTrigger id="agent-definition" className="w-full">
               <SelectValue />
@@ -225,7 +260,7 @@ function NewAgentForm({ agents, onState, onLeave, onCancel, onCreated }: {
           {definition !== NONE && !customize && (
             <div className="bg-card flex items-start justify-between gap-3 border px-3 py-2.5">
               <div className="min-w-0">
-                <p className="text-[13px]/5">Uses this definition's model, instructions and tools.</p>
+                <p className="text-[13px]/5">{words.uses}</p>
                 <p className="text-muted-foreground text-[13px]/5 break-words">
                   {chosen?.config.model ? <span className="font-mono text-xs">{chosen.config.model}</span> : "Account default"}
                   {" · "}
@@ -233,12 +268,12 @@ function NewAgentForm({ agents, onState, onLeave, onCancel, onCreated }: {
                   {" · "}
                   {/* A new tab, so the agent you're making stays as you left it. */}
                   <a
-                    href={`/console/definitions?edit=${encodeURIComponent(definition)}`}
+                    href={words.editHref(definition)}
                     target="_blank"
                     rel="noreferrer"
                     className="text-foreground inline-flex items-center gap-0.5 whitespace-nowrap underline underline-offset-4"
                   >
-                    Edit definition
+                    {words.edit}
                     <ArrowUpRight className="size-3.5" aria-hidden="true" />
                     <span className="sr-only"> (opens in a new tab)</span>
                   </a>
@@ -249,9 +284,9 @@ function NewAgentForm({ agents, onState, onLeave, onCancel, onCreated }: {
           )}
           {definition !== NONE && customize && (
             <p className="text-muted-foreground text-[13px]/5">
-              Your changes apply to this agent only.{" "}
+              {words.customized}{" "}
               <button type="button" className="text-foreground cursor-pointer font-medium underline underline-offset-4" onClick={() => setCustomize(false)}>
-                Use the definition as it is
+                {words.asIs}
               </button>
             </p>
           )}
@@ -301,22 +336,22 @@ function NewAgentForm({ agents, onState, onLeave, onCancel, onCreated }: {
                 ))}
               </SelectContent>
             </Select>
-            <p className="text-muted-foreground text-xs/4">Where the agent keeps its files. Pick an existing one to share files with other agents.</p>
+            <p className="text-muted-foreground text-xs/4">{words.repo}</p>
           </div>
         </Advanced>
 
         <Disclosure title="Create from code" meta="curl, TypeScript, Python" reveal>
           {/* The request is a PUT, which replaces a taken name's setup: it shows only for a name that's free. */}
           {!name ? (
-            <p className="text-muted-foreground text-[13px]/5">Give the agent a name, and the request that makes it shows here.</p>
+            <p className="text-muted-foreground text-[13px]/5">{words.noName}</p>
           ) : conflict ? (
             <p className="text-muted-foreground text-[13px]/5">
               This request would replace {conflict.name}'s setup, so it shows once the name is free.
             </p>
           ) : (
             <>
-              <p className="text-muted-foreground text-[13px]/5">One request that makes this agent, as the form stands.</p>
-              <AgentCode code={createAgentSnippets(canonicalApiOrigin(), name, body)} prints="the agent's ID" />
+              <p className="text-muted-foreground text-[13px]/5">{words.request}</p>
+              <AgentCode code={createAgentSnippets(canonicalApiOrigin(), name, body)} prints={words.prints} />
             </>
           )}
         </Disclosure>
@@ -326,7 +361,7 @@ function NewAgentForm({ agents, onState, onLeave, onCancel, onCreated }: {
         <Button type="button" variant="outline" onClick={onCancel} disabled={busy}>Cancel</Button>
         <Button type="submit" disabled={busy || !!conflict} className={cn(busy && "cursor-progress")}>
           {busy && <Loader2 className="animate-spin" data-icon="inline-start" />}
-          Create agent
+          {words.create}
         </Button>
       </SheetFooter>
     </form>

@@ -17,6 +17,7 @@ vi.mock("react-dom/client", () => ({ createRoot: () => ({ render: vi.fn() }) }))
 
 const me = { tenantId: "test" };
 const key = "camelrun.preview:test";
+const session = { id: "agt_1", key: "agt_1", createdAt: +new Date(2026, 11, 13), status: "idle" };
 const responses: Record<string, unknown> = {
   me: { name: "Maya", tenantId: "test", tenant: "test" },
   "me/v1-migration": { notice: null },
@@ -24,6 +25,12 @@ const responses: Record<string, unknown> = {
   "usage?days=60": { days: [] },
   channels: { channels: [] },
   agents: { agents: [], failures24h: { agents: 0, runs: 0 } },
+  "agents/agt_1": session,
+  "agents/a%2Bb": { ...session, id: "agt_2", key: "a+b" },
+  "agents/a%252Bb": { ...session, id: "agt_3", key: "a%2Bb" },
+  "agents/agt_2/runs": { runs: [
+    { id: "r1", status: "completed", text: "Done", startedAt: session.createdAt, toolCalls: [], inputs: [], usage: {} },
+  ] },
   definitions: { definitions: [{ slug: "support-agent", config: {} }, { slug: "billing-agent", config: {} }] },
 };
 
@@ -35,6 +42,17 @@ beforeEach(() => {
     if (path in responses) return Response.json(responses[path]);
     if (path === "agents/agt_1/runs/x?include=responses" || path === "analytics/sql") return new Response(null, { status: 500 });
     if (path === "users/p") return new Response(null, { status: 404 });
+    if (/^agents\/[^/]+$/.test(path)) return new Response(null, { status: 404 });
+    if (/^agents\/[^/]+\/(inputs|runs)$/.test(path)) return Response.json({ runs: [] });
+    if (/^agents\/[^/]+\/schedules$/.test(path)) return Response.json({ schedules: [] });
+    if (/^agents\/[^/]+\/history\?/.test(path)) return Response.json({ messages: [] });
+    if (/^agents\/[^/]+\/events\?after=latest$/.test(path)) return Response.json({ nextAfter: 0 });
+    if (/^agents\/[^/]+\/events\?after=0&follow=1$/.test(path)) return new Response();
+    if (path.startsWith("runs?")) return Response.json({ runs: [], scope: { filters: {} } });
+    if (path.startsWith("runs/summary?")) {
+      const window = { since: session.createdAt, until: Date.now() };
+      return Response.json({ scope: { filters: {} }, window, scannedWindow: window, counts: {}, totals: { runs: 0, costUsd: 0 }, groups: [] });
+    }
     throw new Error("Unexpected request " + path);
   }));
 });
@@ -163,7 +181,7 @@ it("never puts another person's Home filters in links on a shared team", async (
   app.unmount();
   accountId = "bob";
   start("sessions");
-  await screen.findByText("The Sessions page is being built");
+  await screen.findByText("No sessions yet");
   expect(screen.getByRole("link", { name: "Home" }).getAttribute("href")).toBe("/console/");
 });
 
@@ -462,6 +480,28 @@ it("requests the once-encoded session key", async () => {
   startPreview("sessions/a%2Bb");
   await screen.findByRole("heading", { name: "a+b" });
   expect(vi.mocked(fetch).mock.calls.map(([url]) => url)).toContain("/console/v2/agents/a%2Bb");
+  expect(screen.getByRole("link", { name: "Runs" }).getAttribute("href")).toBe("/console/sessions/a%2Bb/runs");
+});
+
+it("keeps a literal percent escape in the session key when changing tabs", async () => {
+  startPreview("sessions/a%252Bb");
+  await screen.findByRole("heading", { name: "a%2Bb" });
+  fireEvent.click(screen.getByRole("link", { name: "Runs" }));
+  await screen.findByText("No runs yet");
+  expect(location.pathname).toBe("/console/sessions/a%252Bb/runs");
+  const requests = vi.mocked(fetch).mock.calls.map(([url]) => url);
+  expect(requests).toContain("/console/v2/agents/a%252Bb");
+  expect(requests).not.toContain("/console/v2/agents/a%2Bb");
+});
+
+it("opens one run drawer from the session's Runs tab and keeps the key, filters and hash", async () => {
+  startPreview("sessions/a%2Bb/runs?extra=x#keep");
+  fireEvent.click(await screen.findByRole("row", { name: "Open run: Done" }));
+  await screen.findByRole("dialog", { name: "Run" });
+  expect(screen.getAllByRole("dialog", { hidden: true })).toHaveLength(1);
+  expect(location.pathname + location.search + location.hash).toBe("/console/sessions/a%2Bb/runs?extra=x&run=r1#keep");
+  expect(history.state.openedDrawer).toBe(true);
+  expect(vi.mocked(fetch).mock.calls.map(([url]) => url)).not.toContain("/console/v2/agents/a%252Bb");
 });
 
 it("leaves the eval results selection alone across drawer operations", async () => {
@@ -508,10 +548,11 @@ it("puts drawer details in the scrolling body and the back and close controls ab
 
 it("redirects old links into a named session and opens the run drawer", async () => {
   startPreview("agents/agt_1/runs?run=x");
-  expect(await screen.findByText("The session page is being built")).toBeTruthy();
+  expect(await screen.findByText("agt_1", { selector: "h1" })).toBeTruthy();
   expect(location.pathname).toBe("/console/sessions/agt_1/runs");
   await waitFor(() => expect(document.title).toBe("agt_1 · Sessions · camelRun"));
   expect(await screen.findByRole("dialog", { name: "Couldn't load this run" })).toBeTruthy();
+  expect(screen.getAllByRole("dialog", { hidden: true })).toHaveLength(1);
   const before = history.length;
   expect(fetch).toHaveBeenCalledWith("/console/v2/agents/agt_1/runs/x?include=responses", expect.objectContaining({ method: "GET" }));
   expect(screen.queryByRole("button", { name: "Turn off the preview" })).toBeNull();
@@ -602,10 +643,10 @@ it("keeps the Home header usable without analytics or a definition list and open
   expect((await screen.findByRole("dialog")).textContent).toContain("Then it can manage your camelRun agents for you");
 });
 
-it("shares the preview navigation with the mobile sheet and switches off from a placeholder", async () => {
+it("shares the preview navigation with the mobile sheet and switches off from the account menu", async () => {
   const user = userEvent.setup();
   startPreview("sessions?show=waiting#keep");
-  expect(await screen.findByText("The Sessions page is being built")).toBeTruthy();
+  expect(await screen.findByText("No sessions yet")).toBeTruthy();
   await user.click(screen.getByRole("button", { name: "Open navigation" }));
   const nav = within(await screen.findByRole("dialog", { name: "Navigation" }));
   const overlay = document.querySelector('[data-slot="sheet-overlay"]')!;
@@ -614,10 +655,8 @@ it("shares the preview navigation with the mobile sheet and switches off from a 
   expect(nav.getByRole("navigation", { name: "Setup" })).toBeTruthy();
   expect(nav.getByRole("link", { name: "Sessions" }).getAttribute("aria-current")).toBe("page");
   await user.click(nav.getByRole("button", { name: "Close navigation" }));
-  const off = screen.getByRole("button", { name: "Turn off the preview" });
-  expect(off.className).toContain("decoration-dashed");
-  expect(off.className).toContain("focus-visible:ring-offset-2");
-  expect(off.className).toContain("focus-visible:ring-offset-background");
+  await user.click(screen.getByRole("button", { name: /Maya/ }));
+  const off = await screen.findByRole("menuitem", { name: "Turn off the preview" });
   const replace = watchReload();
   await user.click(off);
   await waitFor(() => expect(replace).toHaveBeenCalledExactlyOnceWith("/console/"));
@@ -712,7 +751,7 @@ it("remembers range and agent in the sidebar and both logo links, omitting day a
   links(saved);
   app.unmount();
   start("sessions");
-  await screen.findByText("The Sessions page is being built");
+  await screen.findByText("No sessions yet");
   links(saved);
   await user.click(screen.getByRole("link", { name: "Home" }));
   await screen.findByRole("heading", { name: "Sessions" }, { timeout: 5000 });
@@ -738,14 +777,16 @@ it("uses the session key for the heading and tab title when it arrives, with a S
   vi.mocked(fetch).mockImplementation((url, options) =>
     url === "/console/v2/agents/agt_42" ? pending.promise : original(url, options));
   startPreview("sessions/agt_42");
-  expect(await screen.findByRole("heading", { name: "agt_42" })).toBeTruthy();
+  const loading = await screen.findByLabelText("Loading session");
+  expect(loading.getAttribute("aria-busy")).toBe("true");
+  expect(within(loading).getByRole("link", { name: "Sessions" }).getAttribute("href")).toBe("/console/sessions");
+  pending.resolve(Response.json({ ...session, id: "agt_42", key: "support-ticket" }));
+  expect(await screen.findByRole("heading", { name: "support-ticket" })).toBeTruthy();
   const crumb = within(screen.getByRole("navigation", { name: "Breadcrumb" }));
   expect(crumb.getByRole("link", { name: "Sessions" }).getAttribute("href")).toBe("/console/sessions");
-  pending.resolve(Response.json({ id: "agt_42", key: "support-ticket" }));
-  expect(await screen.findByRole("heading", { name: "support-ticket" })).toBeTruthy();
   await waitFor(() => expect(document.title).toBe("support-ticket · Sessions · camelRun"));
   act(() => navigate("sessions/agt_missing"));
-  expect(await screen.findByRole("heading", { name: "agt_missing" })).toBeTruthy();
+  expect(await screen.findByRole("heading", { name: "Session not found" })).toBeTruthy();
   await waitFor(() => expect(document.title).toBe("agt_missing · Sessions · camelRun"));
 });
 
