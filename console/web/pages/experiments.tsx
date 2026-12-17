@@ -22,7 +22,7 @@ import { InlineLink } from "@/components/obs/inline-link";
 import { StatusDot } from "@/components/obs/status-dot";
 import { getExperimentResults, useExperiment, useExperiments } from "@/lib/client/experiments";
 import { useRead } from "@/lib/client/request";
-import { useSession } from "@/lib/client/sessions";
+import { getSession, useSession } from "@/lib/client/sessions";
 import type { Experiment as ListedExperiment, ExperimentResults } from "@/lib/client/types";
 import { usePreview } from "@/lib/preview";
 import { cn } from "@/lib/utils";
@@ -158,7 +158,7 @@ export function CreateExperiment({ close, initialPatch = "" }: { close: () => vo
           <ErrorAlert error={error} />
           <DialogFooter>
             <Button variant="outline" type="button" onClick={() => guard.confirm(close)}>Cancel</Button>
-            <Button disabled={busy}>Save</Button>
+            <Button disabled={busy}>{preview ? "Save draft" : "Save"}</Button>
           </DialogFooter>
         </form>
       </DialogContent>
@@ -182,6 +182,10 @@ function ExperimentDetail({ id, preview }: { id: string; preview: boolean }) {
   }
 
   const state = data?.state;
+  const session = useRead(getSession, data?.agentId ?? "", undefined, preview && !!data?.agentId);
+  const candidate = data?.candidate as Record<string, unknown> | undefined;
+  const change = describeChange(candidate);
+  const line = firstNewLine(candidate, session.data?.instructions);
   function confirm(action: "go-live" | "apply" | "undo") {
     return refresh(() => api(action === "go-live" ? `/v2/experiments/${id}/go-live` :
       action === "apply" ? `/v2/experiments/${id}/apply` : `/v2/experiments/${id}/undo`,
@@ -193,10 +197,10 @@ function ExperimentDetail({ id, preview }: { id: string; preview: boolean }) {
       <ErrorAlert error={failure ?? error} />
       {!data ? !error && <Skeleton className="h-36" /> : (
         <>
-          <PageHeader title={preview ? describeChange(data.candidate as Record<string, unknown>).title : data.agentKey}
+          <PageHeader title={preview ? line ?? change.title : data.agentKey}
             status={preview ? <PreviewStatus item={data as unknown as ListedExperiment} /> : <State {...data} />}
             description={preview
-              ? <>On session {data.agentId ? <InlineLink to={`sessions/${encodeURIComponent(data.agentId)}`}>{data.agentKey}</InlineLink> : data.agentKey}
+              ? <>{line && <>{[change.title, change.detail].filter(Boolean).join(" · ")}{" · "}</>}On session {data.agentId ? <InlineLink to={`sessions/${encodeURIComponent(data.agentId)}`}>{data.agentKey}</InlineLink> : data.agentKey}
                 {" · "}{state === "running" ? `${data.candidatePercent}% of its runs get the change`
                   : state === "promoted" ? "Applied to every run"
                     : state === "stopped" ? "Stopped: every run uses its current setup"
@@ -204,7 +208,23 @@ function ExperimentDetail({ id, preview }: { id: string; preview: boolean }) {
                         : `When it goes live, ${data.candidatePercent}% of its runs get the change`}
                 {" · "}<code>{data.id}</code></>
               : <><code>{data.id}</code> · {100 - data.candidatePercent}% control · {data.candidatePercent}% candidate</>}
-            actions={busy ? <span role="status">Updating…</span> : <>
+            actions={busy ? <span role="status">Updating…</span> : preview ? <>
+              {(state === "draft" || state === "stopped") &&
+                <ConfirmButton size="default" label="Discard" title="Discard this experiment?" confirm="Discard"
+                  description="This session keeps its current setup, and the experiment closes."
+                  onConfirm={() => refresh(() => api(`/v2/experiments/${id}/discard`, { method: "POST" }))} />}
+              {state === "draft" && data.lifecycle !== "Tested" && <Button onClick={() => setTesting(true)}>Test</Button>}
+              {state === "draft" && data.confirmation && <ConfirmStep size="default" primary={data.lifecycle === "Tested"} label="Go live"
+                title={`Go live on session “${data.agentKey}”?`} onConfirm={() => confirm("go-live")}
+                description={`${data.candidatePercent}% of this session's new runs get these changes, and the rest keep its current setup.`} />}
+              {state === "running" && <ConfirmStep size="default" label="Stop" title={`Stop the experiment on session “${data.agentKey}”?`}
+                onConfirm={() => refresh(() => api(`/v2/experiments/${id}/stop`, { method: "POST" }))}
+                description="New runs go back to the session's current setup. Then you can apply the change to every run, or discard it." />}
+              {state === "stopped" && data.confirmation && <ConfirmStep size="default" primary label="Apply" title={`Apply to session “${data.agentKey}”?`}
+                onConfirm={() => confirm("apply")} description="Every future run on this session gets these changes. Its other settings stay the same." />}
+              {data.canUndo && data.confirmation && <ConfirmStep size="default" label="Undo apply" title={`Undo the change on session “${data.agentKey}”?`}
+                onConfirm={() => confirm("undo")} description="Every future run on this session goes back to its previous settings. The experiment stays stopped." />}
+            </> : <>
               {(state === "draft" || state === "stopped") &&
                 <ConfirmButton size="default" label="Discard" title="Discard this experiment?" confirm="Discard experiment"
                   description="The agent’s settings will stay unchanged. You can still see the results."
@@ -228,14 +248,21 @@ function ExperimentDetail({ id, preview }: { id: string; preview: boolean }) {
           {state === "promoted" && data.canUndo === false &&
             <p className="mb-4">There is no matching previous configuration to restore. Review the current settings before making another change.</p>}
           {testing && <TestDialog experiment={id} close={() => setTesting(false)} />}
-          {data.evalRunId && <Link className="mb-4 block break-all underline" to={`evals?set=${encodeURIComponent(data.evalSet ?? "")}&run=${encodeURIComponent(data.evalRunId)}`}>Test results · {data.evalRunId}</Link>}
+          {data.evalRunId && preview && <p className="mb-4 text-[13px]/5">
+            {data.lifecycle === "Draft" ? "Testing" : "Tested"} on the {data.evalSet ?? "chosen"} eval set ·{" "}
+            <InlineLink to={`evals?set=${encodeURIComponent(data.evalSet ?? "")}&run=${encodeURIComponent(data.evalRunId)}`}>See test results</InlineLink>
+          </p>}
+          {data.evalRunId && !preview && <Link className="mb-4 block break-all underline" to={`evals?set=${encodeURIComponent(data.evalSet ?? "")}&run=${encodeURIComponent(data.evalRunId)}`}>Test results · {data.evalRunId}</Link>}
           <CodeBlock filename={preview ? "The change" : "Candidate changes"} language="JSON" code={JSON.stringify(data.candidate, null, 2)} />
-          <div className="mt-6 mb-3 flex items-center justify-between">
-            <h2 className="font-semibold">Results</h2>
-            <Button variant="outline" size="sm" disabled={busy} onClick={() => refresh()}>Refresh</Button>
-          </div>
-          <ErrorAlert error={results.error} />
-          {results.data && <Comparison {...results.data} preview={preview} />}
+          {/* Under the preview, results show once the experiment has run live; Refresh only while it still runs. */}
+          {(!preview || state === "running" || state === "stopped" || state === "promoted") && <>
+            <div className="mt-6 mb-3 flex items-center justify-between">
+              <h2 className="font-semibold">Results</h2>
+              {(!preview || state === "running") && <Button variant="outline" size="sm" disabled={busy} onClick={() => refresh()}>Refresh</Button>}
+            </div>
+            <ErrorAlert error={results.error} />
+            {results.data && <Comparison {...results.data} preview={preview} live={state === "running"} />}
+          </>}
         </>
       )}
     </>
@@ -250,9 +277,14 @@ function outcome(count: number, { rate, low, high }: Rate) {
   </>;
 }
 
-function Comparison({ control, candidate, significance, preview }: Results & { preview: boolean }) {
+const VERDICT: Record<string, string> = {
+  "Not significant yet": "Too early to call: the differences could still be chance.",
+  "Completion intervals do not overlap": "The change finishes runs at a different rate, beyond chance.",
+};
+
+function Comparison({ control, candidate, significance, preview, live = false }: Results & { preview: boolean; live?: boolean }) {
   if (preview && !control.runs && !candidate.runs) {
-    return <p className="text-muted-foreground text-[13px]/5">No finished runs with the change yet. Results show here once it's live.</p>;
+    return <p className="text-muted-foreground text-[13px]/5">{live ? "No finished runs with the change yet." : "No finished runs with the change were recorded."}</p>;
   }
   const metric = (label: string, read: (arm: Arm) => ReactNode) => (
     <TableRow>
@@ -263,7 +295,7 @@ function Comparison({ control, candidate, significance, preview }: Results & { p
   );
   return (
     <>
-      <p className="mb-3 text-sm">{significance}</p>
+      <p className="mb-3 text-sm">{preview ? VERDICT[significance] ?? significance : significance}</p>
       <TableFrame>
         <Table className="max-sm:[&_td]:px-1.5 max-sm:[&_th]:px-1.5">
           <TableHeader>
@@ -423,12 +455,13 @@ function PreviewRow({ item, reloadList }: { item: ListedExperiment; reloadList: 
       if ((event.target as HTMLElement).closest("a,button,[role=dialog]")) return;
       navigate(open);
     }}>
-      <TableCell className="max-w-0">
-        {ready ? <TableName to={open}><span title={line}>{line ?? change.title}</span></TableName> : detail.error
-          ? <TableName to={open}>{item.id}</TableName> : <Skeleton className="h-4 w-44" />}
-        <TableMeta>
-          {line ? [change.title, change.detail].filter(Boolean).join(" · ") : change.detail ?? <span className="font-mono">{item.id}</span>}
-        </TableMeta>
+      <TableCell className="max-w-0 whitespace-normal">
+        {ready ? <Link to={open} className="text-foreground line-clamp-2 text-sm/5 font-medium text-pretty hover:underline">{line ?? change.title}</Link>
+          : detail.error ? <TableName to={open}>{item.id}</TableName> : <Skeleton className="h-4 w-44" />}
+        {/* Under a title taken from the instructions, say only what else changes. */}
+        {ready && (line ? change.title !== "New instructions" || change.detail : true) && (
+          <TableMeta>{line ? [change.title, change.detail].filter(Boolean).join(" · ") : change.detail ?? <span className="font-mono">{item.id}</span>}</TableMeta>
+        )}
       </TableCell>
       <TableCell className="max-w-48">
         <span className="block truncate"><InlineLink to={`sessions/${encodeURIComponent(item.sessionId)}`}>{item.sessionKey}</InlineLink></span>
@@ -462,10 +495,12 @@ function PreviewResult({ item, results }: { item: ListedExperiment; results: { d
 }
 
 /** A row's next step, confirmed first. None of them deletes anything, so the confirm button isn't red. */
-function ConfirmStep({ label, title, description, onConfirm }: { label: string; title: string; description: ReactNode; onConfirm: () => Promise<void> }) {
+function ConfirmStep({ label, title, description, onConfirm, primary = false, size = "sm" }: {
+  label: string; title: string; description: ReactNode; onConfirm: () => Promise<void>; primary?: boolean; size?: "sm" | "default";
+}) {
   return (
     <AlertDialog>
-      <AlertDialogTrigger render={<Button variant="outline" size="sm" />}>{label}</AlertDialogTrigger>
+      <AlertDialogTrigger render={<Button variant={primary ? "default" : "outline"} size={size} />}>{label}</AlertDialogTrigger>
       <AlertDialogContent>
         <AlertDialogHeader>
           <AlertDialogTitle>{title}</AlertDialogTitle>
@@ -496,13 +531,13 @@ function NextStep({ item, detail, reload }: {
   </code>;
   const step = item.state === "draft" && !item.evalRunId ? <Button size="sm" variant="outline" onClick={() => setTesting(true)}>Test</Button>
     : item.state === "draft" && item.lifecycle === "Tested" && confirmation
-      ? <ConfirmStep label="Go live" title={`Go live on ${item.sessionKey}?`} onConfirm={() => run("go-live")}
+      ? <ConfirmStep label="Go live" title={`Go live on session “${item.sessionKey}”?`} onConfirm={() => run("go-live")}
         description={<>{item.candidatePercent}% of this session's new runs get these changes, and the rest keep its current setup.{patch}</>} />
       : item.state === "running"
-        ? <ConfirmStep label="Stop" title={`Stop the experiment on ${item.sessionKey}?`} onConfirm={() => run("stop")}
+        ? <ConfirmStep label="Stop" title={`Stop the experiment on session “${item.sessionKey}”?`} onConfirm={() => run("stop")}
           description="New runs go back to the session's current setup. Then you can apply the change to every run, or discard it." />
         : item.state === "stopped" && confirmation
-          ? <ConfirmStep label="Apply" title={`Apply to ${item.sessionKey}?`} onConfirm={() => run("apply")}
+          ? <ConfirmStep label="Apply" title={`Apply to session “${item.sessionKey}”?`} onConfirm={() => run("apply")}
             description={<>Every future run on this session gets these changes. Its other settings stay the same.{patch}</>} />
           : item.state === "promoted" ? <span className="text-muted-foreground text-[13px]/5">Done</span> : null;
   return (

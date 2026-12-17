@@ -2,7 +2,7 @@ import { cleanup, render, screen, waitFor, within } from "@testing-library/react
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
-  agentItem, FIND_PAGES, modelItem, rankFind, runItem, sessionItem, SidebarSearch, type FindItem,
+  agentItem, FIND_PAGES, keywordsMatching, modelItem, rankFind, runItem, sessionItem, SidebarSearch, type FindItem,
 } from "@/components/command-search";
 import type { ExperimentDetail, ExperimentResults, Session } from "@/lib/client/types";
 import { consumePreview } from "@/lib/preview";
@@ -71,11 +71,24 @@ describe("rankFind", () => {
     expect(rankFind([item], "support")).toEqual([]);
     expect(rankFind([item], "sonnet")).toEqual([]);
   });
+
+  it.each([
+    ["settings", ["Billing", "Team", "Account"]],
+    ["queue", ["Billing"]],
+    ["evals", ["Experiments"]],
+  ] as const)("finds pages by the keyword %s", (query, pages) => {
+    expect(rankFind(FIND_PAGES, query).map(hit => hit.title)).toEqual(pages);
+  });
+});
+
+it("shows at most two matching page keywords, preserving their order and spelling", () => {
+  expect(keywordsMatching("settings, credit, limits, queue, raise limit, monthly limit", " LiMit "))
+    .toBe("limits, raise limit");
 });
 
 describe("runItem", () => {
   it.each(["run_aB1234", "run_123456789"])("offers a whole run ID %s", id => {
-    expect(runItem(id)).toMatchObject({ kind: "Run", title: id });
+    expect(runItem(id)).toMatchObject({ kind: "Run", title: id, detail: "Look up this run ID" });
   });
 
   it.each(["run_", "run_12345", "123456", "pre_run_123456", "run_123456!", "run_123_456", "run_123456 more"])(
@@ -234,13 +247,16 @@ it("explains a page keyword match in Quick find and hides the footer hints for n
   const input = dialog.getByRole("combobox");
   await user.type(input, "credit");
   const page = dialog.getByRole("option", { name: /Billing/, selected: true });
-  expect(page.textContent).toContain("About credit, limits, monthly cap, auto top-up, card");
+  const keyword = within(page).getByText("credit", { selector: "mark" });
+  expect(keyword.parentElement?.textContent).toBe("Settings · credit");
+  expect(page.textContent).not.toContain("About");
+  expect(keyword.closest(".font-mono")).toBeNull();
   const hints = ["to move", "to open", "to close"];
   for (const hint of hints) expect(dialog.getByText(hint)).toBeTruthy();
 
   await user.clear(input);
   await user.type(input, "zzzz");
-  expect(await dialog.findByText(/^Nothing matches “zzzz”\. Try/)).toBeTruthy();
+  expect(await dialog.findByText(/^Nothing matches “zzzz”\. Try a session's name or ID,/)).toBeTruthy();
   expect(dialog.queryByRole("option")).toBeNull();
   for (const hint of hints) expect(dialog.queryByText(hint)).toBeNull();
 });
@@ -274,6 +290,14 @@ function mockLimits(limit: number | null, active = 2, queued = 0) {
 }
 
 describe("Billing", () => {
+  function expectLimitEmail(link: HTMLElement, limit: number) {
+    const href = link.getAttribute("href")!;
+    expect(href).toMatch(/^mailto:support@camelai\.com\?/);
+    const body = new URL(href).searchParams.get("body");
+    expect(body).toContain(`Account ID: ${me.tenantId}`);
+    expect(body).toContain(`Current limit: ${limit} sessions at the same time`);
+  }
+
   function renderBilling(limit: number | null) {
     const recent = [{ id: "entry", refId: "run_1", amountUsd: -0.25, kind: "usage", note: null, createdAt: now }];
     const data = { ...billing(limit), recent };
@@ -287,12 +311,12 @@ describe("Billing", () => {
     const credit = screen.getByRole("region", { name: "Credit" });
     const limits = screen.getByRole("region", { name: "Limits" });
     expect(credit.textContent).toContain("while a session works");
+    expect(within(credit).getByRole("button", { name: "Add credit" }).getAttribute("data-variant")).toBe("outline");
     expect(screen.getAllByRole("region").slice(0, 2)).toEqual([credit, limits]);
     expect(limits.querySelector('[data-slot="card"]')?.classList).toContain("bg-accent");
     expect(within(limits).getByText(limitLabel)).toBeTruthy();
     expect(within(limits).getByText("1,250")).toBeTruthy();
-    const contact = within(limits).getByRole("link", { name: "Need more? Contact us" });
-    expect(contact.getAttribute("href")).toMatch(/^mailto:support@camelai\.com\?/);
+    expectLimitEmail(within(limits).getByRole("link", { name: "Need more? Contact us" }), 1250);
     expect(screen.queryByText("Plan")).toBeNull();
     expect(screen.queryByText("Plan and limits")).toBeNull();
   });
@@ -309,8 +333,7 @@ describe("Billing", () => {
     expect(within(status).getByText("Raising your limit")).toBeTruthy();
     await waitFor(() => expect(status.textContent).toContain(message));
     if (!queued) expect(status.textContent).not.toContain("waiting");
-    expect(within(status).getByRole("link", { name: "contact us" }).getAttribute("href"))
-      .toMatch(/^mailto:support@camelai\.com\?/);
+    expectLimitEmail(within(status).getByRole("link", { name: "contact us" }), 37);
   });
 
   it("shows sentence-case Activity headers and no limit alert on a regular visit", () => {
@@ -318,6 +341,7 @@ describe("Billing", () => {
     renderBilling(37);
     expect(screen.queryByRole("status")).toBeNull();
     expect(screen.queryByText("Raising your limit")).toBeNull();
+    expect(screen.getByRole("button", { name: "Add credit" }).getAttribute("data-variant")).toBe("default");
     const activity = within(screen.getByRole("region", { name: "Activity" }));
     const headers = activity.getAllByRole("columnheader");
     expect(headers.map(header => header.textContent)).toEqual(["Description", "Date", "Amount"]);
@@ -393,7 +417,7 @@ describe("preview experiments", () => {
   };
   const applied: Experiment = {
     ...draft, id: "exp_5", agentId: "agt_5", agentKey: "sales", state: "promoted", lifecycle: "Applied",
-    candidate: { builtins: ["files"] },
+    candidate: { builtins: ["files"] }, confirmation: "review-applied", canUndo: false,
   };
   const testing: Experiment = {
     ...draft, id: "exp_6", agentId: "agt_6", agentKey: "exchanges", evalRunId: "evr_2", evalSet: "sizes",
@@ -442,7 +466,7 @@ describe("preview experiments", () => {
     expect(table.getAllByRole("columnheader").map(header => header.textContent))
       .toEqual(["Experiment", "Session", "Status", "Result", "Created", "Next step"]);
     for (const [item, change, meta, status, step, result] of [
-      [draft, "Ask for the order number.", "New instructions", "Draft", "Test", "Not tested yet"],
+      [draft, "Ask for the order number.", undefined, "Draft", "Test", "Not tested yet"],
       [tested, "New model", "Model claude-sonnet-4-5", "Tested", "Go live", "Tested on the returns eval set · See results"],
       [testing, "New instructions", testing.id, "Draft", null, "Testing on the sizes eval set · See progress"],
       [live, "Include the tracking link.", "New instructions and model · Model claude-sonnet-4-5", "Live", "Stop", comparison],
@@ -452,8 +476,11 @@ describe("preview experiments", () => {
     ] as const) {
       const link = await table.findByRole("link", { name: change });
       expect(link.getAttribute("href")).toBe(`/console/experiments?id=${item.id}`);
+      expect(link.classList).toContain("line-clamp-2");
       const row = within(link.closest("tr")!);
       const [experiment, target, state, resultCell] = row.getAllByRole("cell");
+      expect(experiment.classList).toContain("whitespace-normal");
+      expect(experiment.querySelector('[data-slot="table-name"]')).toBeNull();
       expect(experiment.querySelector('[data-slot="table-meta"]')?.textContent).toBe(meta);
       expect(within(target).getByRole("link", { name: item.agentKey }).getAttribute("href"))
         .toBe(`/console/sessions/${item.agentId}`);
@@ -478,22 +505,43 @@ describe("preview experiments", () => {
     }
   });
 
+  it.each<[Experiment["candidate"], string]>([
+    [{ thinkingLevel: "high" }, "New instructions and thinking level · Thinking high"],
+    [{ tools: [] }, "New instructions and tools"],
+  ])("shows other changes below an instruction title for %j", async (extra, meta) => {
+    renderExperiments([{ ...draft, candidate: { ...draft.candidate, ...extra } }]);
+    const title = await screen.findByRole("link", { name: "Ask for the order number." });
+    expect(title.closest("td")?.querySelector('[data-slot="table-meta"]')?.textContent).toBe(meta);
+  });
+
   it("omits the while-live comparison for an applied change without finished runs", async () => {
     renderExperiments([applied], noRuns);
     expect(await screen.findByRole("cell", { name: "Applied to every run" })).toBeTruthy();
   });
 
-  it("POSTs Stop only after confirmation and reloads the stopped row", async () => {
+  it.each([
+    ["Go live", tested, "Go live on session “orders”?"],
+    ["Apply", stopped, "Apply to session “refunds”?"],
+  ] as const)("names the session when confirming %s from the list", async (name, item, title) => {
+    const posts = renderExperiments([item]);
+    await userEvent.click(await screen.findByRole("button", { name }));
+    const dialog = await screen.findByRole("alertdialog", { name: title });
+    expect(within(dialog).getByRole("button", { name })).toBeTruthy();
+    expect(posts).toEqual([]);
+  });
+
+  it.each(["list", "detail"])("confirms Stop before POSTing and reloading the %s page", async page => {
     const user = userEvent.setup();
-    const posts = renderExperiments([live]);
+    const posts = renderExperiments(page === "list" ? [live] : live);
     await user.click(await screen.findByRole("button", { name: "Stop" }));
-    const dialog = await screen.findByRole("alertdialog", { name: "Stop the experiment on shipping?" });
+    const dialog = await screen.findByRole("alertdialog", { name: "Stop the experiment on session “shipping”?" });
     expect(posts).toEqual([]);
     await user.click(within(dialog).getByRole("button", { name: "Stop" }));
     expect(await screen.findByRole("button", { name: "Apply" })).toBeTruthy();
     expect(posts).toEqual(["/console/v2/experiments/exp_3/stop"]);
     expect(screen.getByText("Tested")).toBeTruthy();
-    expect(await screen.findByText(`Stopped · ${comparison}`)).toBeTruthy();
+    if (page === "list") expect(await screen.findByText(`Stopped · ${comparison}`)).toBeTruthy();
+    else expect(screen.queryByRole("button", { name: "Refresh" })).toBeNull();
   });
 
   it("offers a new experiment on a session when the list is empty", async () => {
@@ -503,38 +551,86 @@ describe("preview experiments", () => {
     const dialog = within(await screen.findByRole("dialog", { name: "New experiment" }));
     expect(dialog.getByLabelText("Session key")).toBeTruthy();
     expect(dialog.getByLabelText("The change (JSON)")).toBeTruthy();
+    expect(dialog.getByRole("button", { name: "Save draft" })).toBeTruthy();
   });
 
   it.each([
-    [draft, "When it goes live, 50% of its runs get the change"],
-    [tested, "When it goes live, 50% of its runs get the change"],
-    [live, "25% of its runs get the change"],
-    [stopped, "Stopped: every run uses its current setup"],
-    [applied, "Applied to every run"],
-    [discarded, "Discarded without applying"],
-  ] as const)("describes the $0.state experiment ($0.lifecycle) on its detail page", async (item, description) => {
-    renderExperiments(item, item.state === "draft" ? noRuns : results);
-    const link = await screen.findByRole("link", { name: item.agentKey });
+    ["Ask for the order number.", draft, "New instructions · On session tickets · When it goes live, 50% of its runs get the change"],
+    ["New model", tested, "On session orders · When it goes live, 50% of its runs get the change"],
+    ["New instructions", testing, "On session exchanges · When it goes live, 50% of its runs get the change"],
+    ["Include the tracking link.", live, "New instructions and model · Model claude-sonnet-4-5 · On session shipping · 25% of its runs get the change"],
+    ["New thinking level", stopped, "On session refunds · Stopped: every run uses its current setup"],
+    ["New tools", applied, "On session sales · Applied to every run"],
+    ["New skills", discarded, "On session feedback · Discarded without applying"],
+  ] as const)("uses the list title “%s” on the detail page", async (title, item, description) => {
+    renderExperiments(item);
+    expect(await screen.findByRole("heading", { level: 1, name: title })).toBeTruthy();
+    const link = screen.getByRole("link", { name: item.agentKey });
     expect(link.getAttribute("href")).toBe(`/console/sessions/${item.agentId}`);
-    expect(link.closest("p")?.textContent).toBe(`On session ${item.agentKey} · ${description} · ${item.id}`);
+    expect(link.closest("p")?.textContent).toBe(`${description} · ${item.id}`);
   });
 
-  it("offers Test for a new draft and replaces the comparison table when neither arm has runs", async () => {
-    renderExperiments(draft, noRuns);
-    expect(await screen.findByText("No finished runs with the change yet. Results show here once it's live.")).toBeTruthy();
+  it.each([
+    ["draft", draft, ["Discard", "Test"], false],
+    ["tested draft", tested, ["Discard", "Go live"], false],
+    ["live", live, ["Stop"], true],
+    ["stopped", stopped, ["Discard", "Apply"], true],
+    ["applied", applied, [], true],
+    ["discarded", discarded, [], false],
+  ] as const)("shows the actions and results for a %s experiment", async (_, item, actions, hasResults) => {
+    renderExperiments(item);
+    const header = within(await screen.findByRole("banner"));
+    expect(header.queryAllByRole("button").map(button => button.textContent)).toEqual(actions);
+    expect(!!screen.queryByRole("heading", { name: "Results" })).toBe(hasResults);
+    expect(!!screen.queryByRole("button", { name: "Refresh" })).toBe(item === live);
+    if (hasResults) expect(await screen.findByRole("table")).toBeTruthy();
+    else expect(screen.queryByRole("table")).toBeNull();
+  });
+
+  it("keeps Test primary and offers Go live as an outline action for a draft with confirmation", async () => {
+    renderExperiments({ ...draft, confirmation: "review-draft" });
+    const header = within(await screen.findByRole("banner"));
+    expect(header.getByRole("button", { name: "Test" }).getAttribute("data-variant")).toBe("default");
+    expect(header.getByRole("button", { name: "Go live" }).getAttribute("data-variant")).toBe("outline");
+    await userEvent.click(header.getByRole("button", { name: "Discard" }));
+    const dialog = within(await screen.findByRole("alertdialog", { name: "Discard this experiment?" }));
+    expect(dialog.getByText("This session keeps its current setup, and the experiment closes.")).toBeTruthy();
+    expect(dialog.getByRole("button", { name: "Discard" })).toBeTruthy();
+  });
+
+  it("links to the eval run and makes Go live primary for a tested draft", async () => {
+    renderExperiments(tested);
+    const link = await screen.findByRole("link", { name: "See test results" });
+    expect(link.closest("p")?.textContent).toBe("Tested on the returns eval set · See test results");
+    expect(link.getAttribute("href")).toBe("/console/evals?set=returns&run=evr_1");
+    expect(screen.getByRole("button", { name: "Go live" }).getAttribute("data-variant")).toBe("default");
+  });
+
+  it("makes Apply primary for a stopped experiment", async () => {
+    renderExperiments(stopped);
+    expect((await screen.findByRole("button", { name: "Apply" })).getAttribute("data-variant")).toBe("default");
+  });
+
+  it("offers Undo apply when the previous settings can be restored", async () => {
+    renderExperiments({ ...applied, canUndo: true });
+    await userEvent.click(await screen.findByRole("button", { name: "Undo apply" }));
+    expect(await screen.findByRole("alertdialog", { name: "Undo the change on session “sales”?" })).toBeTruthy();
+  });
+
+  it.each([
+    ["live", live, "No finished runs with the change yet."],
+    ["stopped", stopped, "No finished runs with the change were recorded."],
+    ["applied", applied, "No finished runs with the change were recorded."],
+  ] as const)("replaces the %s comparison table when neither arm has runs", async (_, item, message) => {
+    renderExperiments(item, noRuns);
+    expect(await screen.findByText(message)).toBeTruthy();
     expect(screen.queryByRole("table")).toBeNull();
-    expect(screen.getByRole("button", { name: "Test" })).toBeTruthy();
-  });
-
-  it("offers Go live without another Test on the Tested detail page", async () => {
-    renderExperiments(tested, noRuns);
-    expect(await screen.findByRole("button", { name: "Go live" })).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "Test" })).toBeNull();
   });
 
   it("shows each side's spend per run to four decimal places", async () => {
     renderExperiments(live, { ...results, control: arm(2, 0, 700, 0.05), candidate: arm(3, 0, 900, 0.02) });
     const table = within(await screen.findByRole("table"));
+    expect(screen.getByText("Too early to call: the differences could still be chance.")).toBeTruthy();
     expect(table.getAllByRole("columnheader").map(header => header.textContent))
       .toEqual(["Metric", "Current setup", "With the change"]);
     const spend = within(table.getByRole("row", { name: /^Spend per run/ }));

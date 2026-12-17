@@ -344,7 +344,7 @@ export function BillingPage({ billing, me }: { billing: ReturnType<typeof useApi
       <ErrorAlert error={billing.error} />
       {!admin && <AdminsManageBilling team={team.data} />}
       {addingCredit && <AddCreditDialog onClose={() => setAddingCredit(false)} />}
-      {fromLimit && <LimitContext />}
+      {fromLimit && <LimitContext account={me.tenantId} />}
       {(returned === "success" || returned === "cancelled") && (
         <CheckoutReturn result={returned} onRefresh={() => void billing.reload()} onDismiss={dismissReturn} />
       )}
@@ -443,7 +443,7 @@ export function BillingPage({ billing, me }: { billing: ReturnType<typeof useApi
                 </div>
                 {(admin || empty) && (
                   <div className="flex shrink-0 flex-col items-start gap-2 sm:items-end">
-                    {admin && <Button variant={reached ? "outline" : "default"} onClick={() => setAddingCredit(true)}><Plus data-icon="inline-start" />Add credit</Button>}
+                    {admin && <Button variant={reached || fromLimit ? "outline" : "default"} onClick={() => setAddingCredit(true)}><Plus data-icon="inline-start" />Add credit</Button>}
                     {empty && (
                       <Link to="models" className={cn(LINK, "text-[13px]/5")}>
                         {admin ? (infra > 0 ? "or add a model key" : "or use your own model key") : (infra > 0 ? "Add a model key" : "Use your own model key")}
@@ -454,7 +454,7 @@ export function BillingPage({ billing, me }: { billing: ReturnType<typeof useApi
               </CardContent>
             </Card>
           </SettingsSection>
-          {preview && <SessionLimit billing={data} highlight={fromLimit} />}
+          {preview && <SessionLimit billing={data} highlight={fromLimit} account={me.tenantId} />}
           <MonthlyCapSection billing={data} spend={monthSpend} reload={billing.reload} canChange={admin} />
           {data.autoTopUp && <AutoTopUpSection state={data.autoTopUp} billing={data} reload={billing.reload} canChange={admin} />}
           {!preview && <SettingsSection
@@ -483,13 +483,15 @@ export function BillingPage({ billing, me }: { billing: ReturnType<typeof useApi
   );
 }
 
-const MORE_SESSIONS = `mailto:${SUPPORT}?subject=${encodeURIComponent("More sessions at the same time")}`;
+/** An email to support that already says which account, and its current limit. */
+const moreSessions = (account: string, limit?: number | null) => `mailto:${SUPPORT}?subject=${encodeURIComponent("More sessions at the same time")}&body=${
+  encodeURIComponent(`Account ID: ${account}\n${limit != null ? `Current limit: ${limit} sessions at the same time\n` : ""}How many do you need, and for what?\n`)}`;
 
 /**
  * The preview's limits. The concurrency limit is set per account by camelRun, not by credit or a plan, so the way to
  * raise it is to ask.
  */
-function SessionLimit({ billing, highlight }: { billing: Billing; highlight: boolean }) {
+function SessionLimit({ billing, highlight, account }: { billing: Billing; highlight: boolean; account: string }) {
   const limit = billing.busyAgents.limit;
   return (
     <div>
@@ -502,7 +504,7 @@ function SessionLimit({ billing, highlight }: { billing: Billing; highlight: boo
                 {" · "}Runs past that wait in a queue for a free slot.
               </>}
             </span>
-            {limit != null && <a href={MORE_SESSIONS} className={cn(inlineLinkStyle, "shrink-0 outline-none focus-visible:ring-2 focus-visible:ring-ring")}>Need more? Contact us</a>}
+            {limit != null && <a href={moreSessions(account, limit)} className={cn(inlineLinkStyle, "shrink-0 outline-none focus-visible:ring-2 focus-visible:ring-ring")}>Need more? Contact us</a>}
           </SettingsRow>
           {billing.rateLimitRpm !== undefined && (
             <SettingsRow label="API requests">{billing.rateLimitRpm.toLocaleString("en-US")} a minute</SettingsRow>
@@ -522,7 +524,7 @@ function Head({ children, numeric, className }: { children: ReactNode; numeric?:
  * Arriving from "Raise your limit": how busy the account is now, and the one way to raise the limit. Credit doesn't
  * change it, so this says so instead of suggesting a purchase.
  */
-function LimitContext() {
+function LimitContext({ account }: { account: string }) {
   const { data } = useLimits();
   const now = data?.concurrentSessions;
   const busy = now && now.limit != null
@@ -535,7 +537,7 @@ function LimitContext() {
       <AlertTitle>Raising your limit</AlertTitle>
       <AlertDescription>
         {busy}camelRun sets how many sessions each account can run at the same time, and adding credit doesn't change it.
-        To raise yours, <a href={MORE_SESSIONS} className={LINK}>contact us</a>.
+        To raise yours, <a href={moreSessions(account, now?.limit)} className={inlineLinkStyle}>contact us</a>.
       </AlertDescription>
     </Alert>
   );

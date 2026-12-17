@@ -36,14 +36,14 @@ export const FIND_PAGES: FindItem[] = [
   page("Outcomes", "outcomes", "Home", "goals"),
   page("Agents", "agents"),
   page("Sessions", "sessions", undefined, "conversations"),
-  page("Experiments", "experiments"),
+  page("Experiments", "experiments", undefined, "A/B tests, evals, try a change"),
   page("API keys", "api-keys", "Setup", "tokens"),
   page("Models", "models", "Setup", "default model, provider keys"),
   page("Repositories", "repos", "Setup", "files, code"),
   page("Integrations", "integrations/channels", "Setup", "channels, webhooks, credentials, Slack, email"),
-  page("Billing", "settings/billing", "Settings", "credit, limits, monthly cap, auto top-up, card"),
-  page("Team", "settings/team", "Settings", "members, invite"),
-  page("Account", "settings/account", "Settings", "sign out, password, API endpoint, account ID"),
+  page("Billing", "settings/billing", "Settings", "settings, credit, limits, sessions at the same time, queue, raise limit, monthly cap, auto top-up, card"),
+  page("Team", "settings/team", "Settings", "settings, members, invite"),
+  page("Account", "settings/account", "Settings", "settings, sign out, password, API endpoint, account ID"),
 ];
 
 const KIND_ORDER: Record<FindKind, number> = { Run: 0, Agent: 1, Session: 2, Model: 3, Page: 4 };
@@ -102,7 +102,7 @@ export function agentItem(agent: Agent): FindItem {
 export function runItem(query: string): FindItem | undefined {
   const id = query.trim();
   if (!/^run_[A-Za-z0-9]{6,}$/.test(id)) return;
-  return { kind: "Run", title: id, detail: "Open this run's steps, spend and conversation", to: "", mono: true, fields: [["Run ID", id]] };
+  return { kind: "Run", title: id, detail: "Look up this run ID", to: "", mono: true, fields: [["Run ID", id]] };
 }
 
 export function modelItem(model: Model): FindItem {
@@ -111,6 +111,10 @@ export function modelItem(model: Model): FindItem {
     fields: [["Model", model.id], ...(model.aliases ?? []).map(alias => ["Also called", alias] as const)],
   };
 }
+
+/** Of a page's search words, only the ones the query found, so the line says why the page is here. */
+export const keywordsMatching = (keywords: string, query: string) =>
+  keywords.split(", ").filter(word => word.toLowerCase().includes(query.trim().toLowerCase())).slice(0, 2).join(", ") || keywords;
 
 const isMac = () => typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
 
@@ -292,7 +296,10 @@ function QuickFind({ close }: { close: () => void }) {
                   </div>
                   {(row.why || (row.detail && row.kind !== "Page")) && (
                     <div className="text-muted-foreground truncate text-[13px]/5">
-                      {row.why ? <>{row.why[0]} <span className="font-mono"><Marked text={row.why[1]} query={typed.replace(/^#/, "")} /></span></> : row.detail}
+                      {row.why
+                        ? row.why[0] === "About" ? <>{row.detail && `${row.detail} · `}<Marked text={keywordsMatching(row.why[1], typed)} query={typed} /></>
+                          : <>{row.why[0]} <span className="font-mono"><Marked text={row.why[1]} query={typed.replace(/^#/, "")} /></span></>
+                        : row.detail}
                     </div>
                   )}
                 </div>
@@ -308,7 +315,7 @@ function QuickFind({ close }: { close: () => void }) {
           <p role="status" className="text-muted-foreground px-2.5 py-6 text-center text-[13px]/5 text-pretty">
             {pending ? "Searching…"
               : failed ? <>Nothing matches “{typed}” so far. Some results couldn't load, so try again in a moment.</>
-                : <>Nothing matches “{typed}”. Try a session's key or ID, an agent, a model, a page or a whole run ID.</>}
+                : <>Nothing matches “{typed}”. Try a session's name or ID, an agent, a model, a page or a whole run ID.</>}
           </p>
         )}
       </div>
