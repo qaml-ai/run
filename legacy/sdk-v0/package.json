@@ -4,6 +4,7 @@
   "type": "module",
   "scripts": {
     "build": "npm --prefix sdk run build",
+    "test:worker": "node --experimental-strip-types --test tests/stranded.workerd.mjs",
     "test": "node --experimental-strip-types --test tests/*.test.ts"
   },
   "devDependencies": {

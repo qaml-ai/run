@@ -8,4 +8,3 @@ export interface ChildTask {
   computer?: ComputerChoice;
   output?: Record<string, unknown>;
 }
-

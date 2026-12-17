@@ -190,3 +190,84 @@ test("serveTools lists each caller its own tools: a function of identity, or a T
   await listed(custom, { org: "acme" });
   assert.deepEqual(seen, [{ org: "acme" }]);
 });
+
+test("an abandoned cold fetch never blocks a second request", { timeout: 3000 }, async () => {
+  const rt = await testRuntime();
+  let calls = 0;
+  const options = { ...rt.options, audience: APP, fetch: async () => {
+    if (++calls === 1) return new Promise<Response>(() => {});
+    return Response.json({ keys: [rt.jwk] });
+  } };
+  const token = await rt.token({ subject: "alice" }, APP);
+  void verifyRuntimeToken(token, options);
+  assert.equal((await verifyRuntimeToken(token, options)).user, "alice");
+  assert.equal(calls, 2);
+});
+
+test("JWKS failures are sanitized, retryable and never cached as keys", async () => {
+  const rt = await testRuntime();
+  const failures = [
+    () => { throw new Error("private network details"); },
+    () => new Response("private", { status: 502 }),
+    () => new Response("not json"),
+    () => Response.json({}),
+    () => Response.json({ keys: [{ ...rt.jwk, x: "bad" }] }),
+  ];
+  const options = { ...rt.options, fetch: async () => failures.shift()?.() ?? Response.json({ keys: [rt.jwk] }) };
+  const handler = serveTools({}, options);
+  const request = () => rt.request(APP, { jsonrpc: "2.0", id: 1, method: "tools/list" }, {});
+  while (failures.length) {
+    const response = await handler(await request());
+    assert.equal(response.status, 503);
+    assert.equal(response.headers.get("retry-after"), "10");
+    assert.deepEqual(await response.json(), { error: "Runtime keys unavailable" });
+  }
+  assert.equal((await handler(await request())).status, 200);
+  await assert.rejects(runtimeAuth(await request(), { ...options, fetch: async () => { throw Error("private"); } }),
+    error => error instanceof RuntimeTokenError && error.toResponse().status === 503);
+});
+
+test("malformed signatures return JSON and cannot escape verification", async () => {
+  const rt = await testRuntime();
+  const handler = serveTools({}, rt.options);
+  const request = await rt.request(APP, {}, {});
+  request.headers.set("Authorization", request.headers.get("Authorization")!.replace(/\.[^.]+$/, ".!"));
+  const response = await handler(request);
+  assert.equal(response.status, 401);
+  assert.deepEqual(await response.json(), { error: "Token signature does not verify" });
+});
+
+test("rotation probes are throttled across concurrent misses and failures never renew stale keys", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const rt = await testRuntime();
+  let calls = 0;
+  const options = { ...rt.options, audience: APP, fetch: async () => {
+    if (++calls > 1) throw Error("offline");
+    return Response.json({ keys: [rt.jwk] });
+  } };
+  const known = await rt.token({}, APP, { expiresIn: 600 });
+  const unknown = await rt.token({}, APP, { header: { kid: "rotated" }, expiresIn: 600 });
+  await verifyRuntimeToken(known, options);
+  t.mock.timers.tick(10_000);
+  await assert.rejects(verifyRuntimeToken(unknown, options), /does not publish/);
+  assert.equal(calls, 1);
+  t.mock.timers.tick(1);
+  const miss = () => assert.rejects(verifyRuntimeToken(unknown, options), /unavailable/);
+  await Promise.all([miss(), miss()]);
+  await miss();
+  assert.equal(calls, 2);
+  t.mock.timers.tick(290_000);
+  await assert.rejects(verifyRuntimeToken(known, options), /unavailable/);
+  assert.equal(calls, 3);
+});
+
+test("unexpected verification errors fail closed without exposing the exception", async () => {
+  const rt = await testRuntime();
+  const handler = serveTools({}, {
+    ...rt.options,
+    get audience(): string { throw new Error("private configuration"); },
+  });
+  const response = await handler(await rt.request(APP, {}, {}));
+  assert.equal(response.status, 401);
+  assert.deepEqual(await response.json(), { error: "Token verification failed" });
+});

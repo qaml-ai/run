@@ -30,9 +30,22 @@ export interface VerifyOptions {
   clockTolerance?: number;
 }
 
-/** A token that is missing, malformed, unsigned by the runtime, for another server, or expired. */
+/** Verification failed. Invalid tokens give 401 and unavailable runtime keys give 503. */
 export class RuntimeTokenError extends Error {
-  constructor(message: string) { super(message); this.name = "RuntimeTokenError"; }
+  readonly status: 401 | 503;
+  constructor(message: string, status: 401 | 503 = 401) {
+    super(message);
+    this.name = "RuntimeTokenError";
+    this.status = status;
+  }
+
+  /** For HTTP handlers using runtimeAuth, verifyRuntimeToken or verifyFileUrl directly. */
+  toResponse(challenge = 'Bearer error="invalid_token"'): Response {
+    const headers = new Headers();
+    if (this.status === 503) headers.set("Retry-After", "10");
+    else headers.set("WWW-Authenticate", challenge);
+    return Response.json({ error: this.message }, { status: this.status, headers });
+  }
 }
 
 const trim = (url: string) => url.replace(/\/+$/, "");
@@ -57,30 +70,50 @@ const part = (text: string) => { try { return JSON.parse(decoder.decode(base64ur
  * The runtime's public keys, per fetch function and JWKS URL: kept five minutes, and fetched again for a
  * key id not seen (a rotated key), at most every 10 seconds so a stream of bad tokens cannot flood the runtime.
  */
-type KeySet = { keys: Map<string, CryptoKey>; fetched: number; loading?: Promise<void> };
+type KeySet = { keys: Map<string, CryptoKey>; fetched: number; lastMiss: number };
 const keySets = new WeakMap<typeof globalThis.fetch, Map<string, KeySet>>();
+
+async function fetchKeys(url: string, fetcher: typeof globalThis.fetch) {
+  try {
+    const response = await fetcher(url, { headers: { Accept: "application/json" }, signal: AbortSignal.timeout(10_000) });
+    if (response.status !== 200) throw new Error();
+    const body = await response.json() as { keys?: JsonWebKey[] };
+    if (!Array.isArray(body.keys)) throw new Error();
+    const keys = new Map<string, CryptoKey>();
+    for (const jwk of body.keys) {
+      if (jwk.kty !== "OKP" || jwk.crv !== "Ed25519" || !("kid" in jwk) || typeof jwk.kid !== "string") continue;
+      keys.set(jwk.kid, await crypto.subtle.importKey("jwk", { kty: "OKP", crv: "Ed25519", x: jwk.x }, { name: "Ed25519" }, false, ["verify"]));
+    }
+    return keys;
+  } catch {
+    throw new RuntimeTokenError("Runtime keys unavailable", 503);
+  }
+}
+
 async function publicKey(url: string, kid: string, fetcher: typeof globalThis.fetch): Promise<CryptoKey> {
   let sets = keySets.get(fetcher);
   if (!sets) keySets.set(fetcher, sets = new Map());
   let set = sets.get(url);
-  if (!set) sets.set(url, set = { keys: new Map(), fetched: 0 });
-  const age = Date.now() - set.fetched;
-  if (age > 300_000 || (!set.keys.has(kid) && age > 10_000)) {
-    set.loading ??= (async () => {
-      const response = await fetcher(url, { headers: { Accept: "application/json" }, signal: AbortSignal.timeout(10_000) });
-      if (!response.ok) throw new RuntimeTokenError(`Could not read the runtime's keys (${url}: HTTP ${response.status})`);
-      const body = await response.json() as { keys?: Record<string, any>[] };
-      const keys = new Map<string, CryptoKey>();
-      for (const jwk of body.keys ?? []) {
-        if (jwk.kty !== "OKP" || jwk.crv !== "Ed25519" || typeof jwk.kid !== "string") continue;
-        keys.set(jwk.kid, await crypto.subtle.importKey("jwk", { kty: "OKP", crv: "Ed25519", x: jwk.x }, { name: "Ed25519" }, false, ["verify"]));
-      }
-      set!.keys = keys;
-      set!.fetched = Date.now();
-    })().finally(() => { set!.loading = undefined; });
-    await set.loading;
+  const now = Date.now();
+  const missing = set && !set.keys.has(kid);
+  if (!set || now - set.fetched > 300_000 || (missing && now - set.fetched > 10_000)) {
+    // Throttle rotation probes even during a slow or failed refresh. Never extend key freshness.
+    if (set && missing) {
+      if (now - set.lastMiss < 10_000) throw new RuntimeTokenError("Runtime keys unavailable", 503);
+      set.lastMiss = now;
+    }
+    // Workers can abandon a request's pending fetch forever. Share only completed snapshots.
+    const keys = await fetchKeys(url, fetcher);
+    const current = sets.get(url);
+    if (current === set) {
+      set = { keys, fetched: Date.now(), lastMiss: 0 };
+      sets.set(url, set);
+    } else {
+      // Another request already refreshed this snapshot. Don't overwrite it with a late response.
+      set = current;
+    }
   }
-  const key = set.keys.get(kid);
+  const key = set?.keys.get(kid);
   if (!key) throw new RuntimeTokenError("Token signed with a key the runtime does not publish");
   return key;
 }
@@ -111,14 +144,19 @@ async function signedClaims(token: string, options: { runtime: string; issuer?: 
   const pieces = token.split(".");
   if (pieces.length !== 3) throw new RuntimeTokenError("Malformed token");
   const header = part(pieces[0]);
-  if (header.alg !== "EdDSA" || typeof header.kid !== "string") throw new RuntimeTokenError("Token is not an EdDSA token with a key id");
+  if (header?.alg !== "EdDSA" || typeof header.kid !== "string") throw new RuntimeTokenError("Token is not an EdDSA token with a key id");
   const runtime = trim(options.runtime);
   const key = await publicKey(`${runtime}/.well-known/jwks.json`, header.kid, options.fetch ?? globalThis.fetch);
-  const valid = await crypto.subtle.verify({ name: "Ed25519" }, key, base64url(pieces[2]), new TextEncoder().encode(`${pieces[0]}.${pieces[1]}`));
+  let valid: boolean;
+  try {
+    valid = await crypto.subtle.verify({ name: "Ed25519" }, key, base64url(pieces[2]), new TextEncoder().encode(`${pieces[0]}.${pieces[1]}`));
+  } catch {
+    throw new RuntimeTokenError("Token signature does not verify");
+  }
   if (!valid) throw new RuntimeTokenError("Token signature does not verify");
   const claims = part(pieces[1]);
   const now = Math.floor(Date.now() / 1000), skew = options.clockTolerance ?? 30;
-  if (claims.iss !== issuerOf(options)) throw new RuntimeTokenError("Token is from another issuer");
+  if (claims?.iss !== issuerOf(options)) throw new RuntimeTokenError("Token is from another issuer");
   if (typeof claims.exp !== "number" || claims.exp + skew < now) throw new RuntimeTokenError("Token has expired");
   if (typeof claims.nbf === "number" && claims.nbf - skew > now) throw new RuntimeTokenError("Token is not valid yet");
   if (typeof claims.iat === "number" && claims.iat - skew > now) throw new RuntimeTokenError("Token is issued in the future");
@@ -163,7 +201,9 @@ export async function verifyFileUrl(url: string, options: FileUrlOptions): Promi
   if (!origins.some(origin => new URL(origin).origin === parsed.origin)) throw new RuntimeTokenError("The URL is not at the runtime");
   const match = /^\/v1\/files\/([^/]+)\/[^/]*$/.exec(parsed.pathname);
   if (!match) throw new RuntimeTokenError("Not a file URL");
-  const claims = await signedClaims(decodeURIComponent(match[1]), options);
+  let token: string;
+  try { token = decodeURIComponent(match[1]); } catch { throw new RuntimeTokenError("Malformed file token"); }
+  const claims = await signedClaims(token, options);
   if (claims.aud !== "camelrun:file") throw new RuntimeTokenError("Token is not for a file");
   if (options.tenant !== undefined && ![options.tenant].flat().includes(claims.tenant)) throw new RuntimeTokenError("Token is for another tenant's agent");
   if (options.agent !== undefined && ![options.agent].flat().includes(claims.agent)) throw new RuntimeTokenError("Token is for another agent");
@@ -237,9 +277,9 @@ export function serveTools(tools: Tools | ToolServer | ((identity: RuntimeIdenti
       const { claims: _claims, ...verified } = await verifyRuntimeToken(token, { ...options, audience: options.audience ?? requestAudience(request) });
       identity = verified;
     } catch (error) {
-      if (!(error instanceof RuntimeTokenError)) throw error;
+      if (!(error instanceof RuntimeTokenError)) return new RuntimeTokenError("Token verification failed").toResponse();
       const metadata = options.metadata !== false ? `, resource_metadata="${url.origin}${WELL_KNOWN}${url.pathname === "/" ? "" : url.pathname}"` : "";
-      return json(401, { error: error.message }, { "WWW-Authenticate": `Bearer error="invalid_token"${metadata}` });
+      return error.toResponse(`Bearer error="invalid_token"${metadata}`);
     }
     let body: unknown;
     try { body = await request.json(); }
