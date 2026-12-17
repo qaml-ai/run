@@ -273,9 +273,9 @@ async function perform(c: Ctx, op: V3Operation, core: Core): Promise<Response> {
     if (op === "list_models") {
       return c.json(readMetadata(op, c.req, await listV2ModelsPage(c.env, auth.tenantId, modelListOptions(c.req.query()))));
     }
-    const id = c.req.param("id");
-    const models = await listV2Models(c.env, auth.tenantId, { keyScope: c.req.query("keyScope") });
-    const model = models.find(m => m.id === id);
+    const [model] = await listV2Models(c.env, auth.tenantId, {
+      exactId: c.req.param("id")!, keyScope: c.req.query("keyScope"),
+    });
     if (!model) throw apiError("not_found", "Model not found");
     return c.json(readMetadata(op, c.req, model));
   }

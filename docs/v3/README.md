@@ -53,7 +53,8 @@ Filter by `provider`, search IDs and aliases with `q`, or set `reasoning=true` o
 
 `GET /v3/models/azure%2Fgpt-6-luna` returns one full model with read metadata,
 even when unavailable. Encode the entire catalog ID as one path parameter.
-It accepts `keyScope` and returns 404 for an unknown ID. Pass the unescaped ID
+It accepts `keyScope` and returns 404 for an unknown ID. Use the row's `id` for
+lookup. Names in `aliases` are searchable with `q`. Pass the unescaped ID
 to the CLI or the hosted MCP tool `get_model`. The `list_models` tool accepts
 the same selectors as REST.
 

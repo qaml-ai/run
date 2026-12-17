@@ -61,6 +61,8 @@ export function modelListOptions(query: Record<string, string | undefined>) {
 }
 
 export interface V2ModelFilters {
+  /** Exact catalog ID, including tenant-defined entries. */
+  exactId?: string;
   provider?: string | null;
   availableOnly?: boolean;
   keyScope?: string | null;
@@ -75,6 +77,7 @@ export async function listV2Models(
   tenantId: string,
   options?: V2ModelFilters,
 ): Promise<V2ModelView[]> {
+  const exactId = options?.exactId;
   const rawFilter = options?.provider?.trim().toLowerCase() || null;
   const providerFilter = rawFilter === "google" ? "gemini" : rawFilter === "openai-responses" ? "openai" : rawFilter;
   const availableOnly = Boolean(options?.availableOnly);
@@ -84,7 +87,8 @@ export async function listV2Models(
   const [tenantProviders] = await Promise.all([
     getTenantStub(env, tenantId).listProviders(keyScope),
     // OpenRouter's live list (cached 6h, never throws) marks ids OpenRouter no longer serves.
-    !providerFilter || providerFilter === "openrouter" ? ensureOpenRouterPrices() : Promise.resolve(),
+    (exactId ? exactId.startsWith("openrouter/") : !providerFilter || providerFilter === "openrouter")
+      ? ensureOpenRouterPrices() : Promise.resolve(),
   ]);
   const configured = new Set(tenantProviders.map((p) => p.provider.toLowerCase()));
 
@@ -94,7 +98,9 @@ export async function listV2Models(
     if (!id.startsWith("camelrun/") || id === "camelrun/default") continue;
     aliases.set(target, [...(aliases.get(target) ?? []), id]);
   }
-  const models: V2ModelView[] = v2ModelCatalog().map((m) => {
+  const catalog = v2ModelCatalog();
+  const entries = exactId ? catalog.filter(m => m.id === exactId) : catalog;
+  const models: V2ModelView[] = entries.map((m) => {
     const names = aliases.get(m.id);
     const reason = modelUnavailableReason(m, env, configured, keyScope);
     const retirement = reason === "model_retired" ? modelRetirement(m.id) : undefined;
@@ -111,7 +117,7 @@ export async function listV2Models(
   for (const tp of tenantProviders) {
     for (const alias of Object.keys(tp.modelAliases ?? {})) {
       const id = `${tp.provider}/${alias}`;
-      if (seen.has(id)) continue;
+      if ((exactId && id !== exactId) || seen.has(id)) continue;
       seen.add(id);
       // A tenant's own alias: listed with what the tenant declared about it (`models`), nothing guessed. Without a
       // declaration it cannot run (model_context_unknown), so it is listed as unavailable.

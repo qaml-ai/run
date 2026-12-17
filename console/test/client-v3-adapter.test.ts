@@ -928,6 +928,39 @@ it("lists models across v3 pages, keeping only the product fields", async () => 
   expect(Object.fromEntries(target.searchParams)).toEqual({ q: "son", limit: "100", detail: "false", cursor: "1" });
 });
 
+it("loads scoped catalog offsets concurrently in order, keeps first occurrences and follows growth", async () => {
+  const rows = Array.from({ length: 701 }, (_, i) => ({ id: "lab/" + i, available: false, input: ["text"] }));
+  const delayed = Promise.withResolvers<Response>();
+  reply({ models: rows.slice(0, 100), total: 601, nextCursor: "100" });
+  fetcher.mockReturnValueOnce(delayed.promise);
+  for (let offset = 200; offset <= 600; offset += 100) {
+    const models = rows.slice(offset - 1, offset + 99);
+    if (offset === 200) models[0] = { ...models[0], available: true };
+    reply({ models, nextCursor: String(offset + 100) });
+  }
+  reply({ models: rows.slice(699), nextCursor: null });
+  const { signal } = new AbortController();
+  const pending = api.modelCatalog({ keyScope: "research", include: "unavailable" }, signal);
+  await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(6));
+  delayed.resolve(Response.json({ models: rows.slice(100, 200), nextCursor: "200" }));
+  expect(await pending).toEqual(rows);
+  expect(fetcher.mock.calls.map(([url, init]) => {
+    expect(init.signal).toBe(signal);
+    const params = new URL(url, location.origin).searchParams;
+    const cursor = params.get("cursor");
+    params.delete("cursor");
+    expect(Object.fromEntries(params)).toEqual({ keyScope: "research", include: "unavailable", limit: "100" });
+    return cursor;
+  })).toEqual([null, "100", "200", "300", "400", "500", "600", "700"]);
+});
+
+it.each(["1", "0"])("stops on a non-advancing model cursor %s without a total", async nextCursor => {
+  reply({ models: [{ id: "a" }], nextCursor: "1" });
+  reply({ models: [{ id: "b" }], nextCursor });
+  expect(await api.modelCatalog({})).toEqual([{ id: "a" }, { id: "b" }]);
+  expect(fetcher).toHaveBeenCalledTimes(2);
+});
+
 it("keeps the v3 session list page size equal to the shell index's head size", () => {
   expect(INDEX_LIMIT).toBe(HEAD_LIMIT);
 });

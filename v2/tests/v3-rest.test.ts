@@ -660,6 +660,12 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
     assert.doesNotMatch(JSON.stringify(result), /fixture-provider-secret|private-deployment/);
     assert.deepEqual((await owner.api(path)).models, []);
     assert.deepEqual((await other.api(scoped)).models, []);
+    const detail = "/v3/models/openai%2Fresearch-only?keyScope=research";
+    const single = await owner.api(detail);
+    assert.equal(single.id, "openai/research-only");
+    assert.doesNotMatch(JSON.stringify(single), /fixture-provider-secret|private-deployment/);
+    await other.rejects(404, "not_found", detail);
+    await owner.rejects(404, "not_found", "/v3/models/camelrun%2Ffast");
   });
 
   await t.test("session tokens and legacy scopes retain their boundaries across versions", async () => {

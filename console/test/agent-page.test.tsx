@@ -109,7 +109,7 @@ const schedules: ScheduleRecord[] = [
 
 const json = (body: unknown) => new Response(JSON.stringify(body), { headers: { "Content-Type": "application/json" } });
 
-function renderAgentPage(suffix = "", status: AgentDetail["status"] = "idle", overrides: Partial<AgentDetail> = {}) {
+function renderAgentPage(suffix = "", status: AgentDetail["status"] = "idle", overrides: Partial<AgentDetail> = {}, scopedRead?: Promise<Response>) {
   history.replaceState(null, "", agentUrl + suffix);
   const writes: string[] = [];
   vi.stubGlobal("fetch", vi.fn(async (path: string, init?: RequestInit) => {
@@ -126,6 +126,7 @@ function renderAgentPage(suffix = "", status: AgentDetail["status"] = "idle", ov
     if (path === "/console/v2/me") return json({ defaultModel: "azure/gpt-6.1-terra" });
     // The research model key set holds no Azure key: it can't run the account default.
     if (path === "/console/v3/models?include=unavailable&keyScope=research&limit=100") {
+      if (scopedRead) return scopedRead;
       return json({ models: [{ id: "azure/gpt-6.1-terra", provider: "azure", modelId: "gpt-6.1-terra", input: ["text"], cost: { input: 1, output: 2 }, available: false, unavailableReason: "scope_excludes_platform" }], nextCursor: null });
     }
     return json({});
@@ -368,6 +369,20 @@ describe("AgentPage", () => {
     // The header names the model it runs on, not the alias.
     expect(screen.getAllByText("azure/gpt-6.1-terra").length).toBeGreaterThan(0);
     expect(screen.queryByText("camelrun/default")).toBeNull();
+  });
+
+  it("never fetches account models while the scoped catalog is pending or failed", async () => {
+    const scoped = Promise.withResolvers<Response>();
+    renderAgentPage("/settings", "idle", { keyScope: "research" }, scoped.promise);
+    const modelReads = () => vi.mocked(fetch).mock.calls.map(([path]) => String(path))
+      .filter(path => path.startsWith("/console/v3/models"));
+    const expected = ["/console/v3/models?include=unavailable&keyScope=research&limit=100"];
+    await screen.findByText("Loading models…");
+    expect(modelReads()).toEqual(expected);
+    scoped.resolve(Response.json({ error: { message: "Denied" } }, { status: 403 }));
+    await screen.findByText("Could not load models for research.");
+    expect(modelReads()).toEqual(expected);
+    expect(screen.queryByRole("button", { name: /^Use account default/ })).toBeNull();
   });
 
   it("doesn't offer the account default to an agent whose model key set can't run it, and says why", async () => {

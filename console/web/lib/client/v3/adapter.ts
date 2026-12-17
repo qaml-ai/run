@@ -565,16 +565,41 @@ async function getBudget(_query?: undefined, signal?: AbortSignal): Promise<Budg
   };
 }
 
-async function modelPages<T>(query: Record<string, string | boolean | undefined>, signal?: AbortSignal): Promise<T[]> {
-  const models: T[] = [];
-  let cursor: string | undefined;
-  do {
-    const path = withQuery(API.models, { ...query, limit: 100, cursor });
-    const page = await request<{ models: T[]; nextCursor: string | null }>(path, signal);
-    models.push(...page.models);
-    cursor = page.nextCursor ?? undefined;
-  } while (cursor);
-  return models;
+async function modelPages<T extends { id: string }>(query: Record<string, string | boolean | undefined>, signal?: AbortSignal): Promise<T[]> {
+  const limit = 100;
+  const batchSize = 5;
+  const load = (offset: number) => {
+    signal?.throwIfAborted();
+    const path = withQuery(API.models, { ...query, limit, cursor: offset || undefined });
+    return request<{ models: T[]; total?: number; nextCursor: string | null }>(path, signal);
+  };
+  const models = new Map<string, T>();
+  const collect = (rows: T[]) => {
+    for (const row of rows) if (!models.has(row.id)) models.set(row.id, row);
+  };
+  let page = await load(0);
+  collect(page.models);
+  const total = page.total;
+  let offset = 0;
+  // Catalog cursors are offsets. Promise.all keeps catalog order even when pages finish out of order.
+  if (page.nextCursor === String(limit) && total !== undefined && Number.isSafeInteger(total)) {
+    while (offset + limit < total) {
+      const count = Math.min(batchSize, Math.ceil((total - offset) / limit) - 1);
+      const pages = await Promise.all(Array.from({ length: count }, (_, i) => load(offset + (i + 1) * limit)));
+      for (const result of pages) collect(result.models);
+      offset += count * limit;
+      page = pages[count - 1];
+    }
+  }
+  // Follow growth past the original total, or walk sequentially without a total.
+  while (page.nextCursor) {
+    const next = Number(page.nextCursor);
+    if (!Number.isSafeInteger(next) || next <= offset) break;
+    offset = next;
+    page = await load(offset);
+    collect(page.models);
+  }
+  return [...models.values()];
 }
 
 async function listModels(query: ModelsQuery = {}, signal?: AbortSignal): Promise<Model[]> {
