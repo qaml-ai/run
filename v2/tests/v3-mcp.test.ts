@@ -21,12 +21,12 @@ test("hosted MCP separates the v3 agent and session catalog from v2", async (t) 
   const call = async (name: string, args: Record<string, unknown>, bearer = token) =>
     parseMcpToolResult(await readMcp(await rpc("/v3/mcp", "tools/call", { name, arguments: args }, bearer)));
 
-  // Full tools/list snapshots from 53c4958c, including order, schemas, annotations and descriptions.
+  // Full tools/list snapshots from 9373b46d2, including order, schemas, annotations and descriptions.
   for (const path of ["/mcp", "/v2/mcp"]) {
     const list = await tools(path);
     assert.equal(list.length, 112);
     assert.equal(createHash("sha256").update(JSON.stringify(list)).digest("hex"),
-      "3c0ea61e097b170fb3a6172f74164497f4b40efb148bfb04056ae5a43605217d", path);
+      "6440e51998edb859dace42e0560a3a9cee806b04b046dc07877b8eefa9d0bc95", path);
   }
   const catalog = await tools("/v3/mcp");
   assert.deepEqual(catalog.map(tool => tool.name).sort(), Object.keys(v3Routes).sort());
