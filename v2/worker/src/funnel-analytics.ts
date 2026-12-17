@@ -1,5 +1,7 @@
-// New-account funnel points (camelrun_runs_prod): signup, signup refusal, OAuth token issuance and hosted MCP
+// New-account funnel points (camelrun_runs_prod): signup, signup refusal, first API key run, OAuth token issuance and hosted MCP
 // messages. Counts, IDs, codes and our own method and tool names only: never an email, a token, a prompt or arguments.
+// The TenantDO script imports this file (first_api_key_run, team joins): keep Zod and other heavy imports out of it
+// (tests/do-script-split.test.ts). The console's onboarding events are parsed in onboarding-analytics.ts.
 import { recordCamelRunAnalytics, type AnalyticsTarget } from "./analytics.ts";
 import { isSensitiveMcpTool, SENSITIVE_MCP_TOOLS } from "./lib/sensitive-mcp.ts";
 import { ApiError } from "./types.ts";
@@ -29,6 +31,23 @@ export function recordTeamMemberJoined(env: AnalyticsTarget,
   input: { tenantId: string; accountId: string; newAccount: boolean; method: string }) {
   recordCamelRunAnalytics(env, { event: "team_member_joined", tenantId: input.tenantId, agentId: input.accountId,
     model: input.method, itemCount: Number(input.newAccount) });
+}
+
+/** Ms from the tenant's creation to `at`, or -1 when the creation time is unknown. */
+export function ageSinceSignup(at: number, createdAt?: number | null): number {
+  return createdAt != null && Number.isFinite(createdAt) ? Math.max(0, at - createdAt) : -1;
+}
+
+export function recordFirstApiKeyRunAnalytics(
+  env: AnalyticsTarget,
+  input: { tenantId: string; credential: "api_key" | "agent_token"; at: number; createdAt?: number | null },
+): void {
+  recordCamelRunAnalytics(env, {
+    event: "first_api_key_run",
+    tenantId: input.tenantId,
+    agentId: `credential:${input.credential}`,
+    durationMs: ageSinceSignup(input.at, input.createdAt),
+  });
 }
 
 /** A console signup refused before an account existed: no tenant, the API error's code and HTTP status. */

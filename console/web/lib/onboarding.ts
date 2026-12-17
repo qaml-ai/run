@@ -1,5 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { pollWhileVisible, useApi, type AgentSummary, type ApiToken, type UsageResponse } from "@/lib/api";
+import { trackOnboarding } from "./onboarding-events";
+import { GET_STARTED_FLOW, onboardingEventsEnabled, onboardingProgress } from "./onboarding-progress";
 
 export type Start = "code";
 
@@ -84,7 +86,7 @@ export function useOnboarding(poll?: number, enabled = true) {
   const usage = useApi<UsageResponse>(enabled ? "/v2/usage?days=90" : undefined);
   const tokenList = tokens.data?.tokens;
   const agentList = agents.data?.agents;
-  const code = codeSteps({ tokens: tokenList, agents: agentList, usage: usage.data });
+  const code = useMemo(() => codeSteps({ tokens: tokenList, agents: agentList, usage: usage.data }), [tokenList, agentList, usage.data]);
   const [tryStep, keyStep, codeStep] = code;
   const needsTokens = !tokenList || !keyStep.done;
   const needsRun = !agentList || !usage.data || !tryStep.done || !codeStep.done;
@@ -98,6 +100,13 @@ export function useOnboarding(poll?: number, enabled = true) {
   const loaded = !!tokenList && !!agentList && !!usage.data;
   const failed = !loaded && !!(tokens.error || agents.error || usage.error);
   const old = loaded && established(agentList);
+  // The shell's progress must be current before the page's view and step-open effects run.
+  useLayoutEffect(() => {
+    if (!enabled || !loaded || !onboardingEventsEnabled()) return;
+    const done = code.filter(step => step.done);
+    onboardingProgress.set(GET_STARTED_FLOW, done.length);
+    if (!old) reportProgress(done);
+  }, [enabled, loaded, old, code]);
   useEffect(() => {
     if (old) finishSetup();
   }, [old]);
@@ -153,6 +162,7 @@ export function usePoll(callback: () => unknown, ms: number, enabled: boolean) {
 type SetupState = "skipped" | "done";
 const SETUP_EVENT = "camelrun:setup";
 const memory = new Map<string, SetupState>();
+const reported = new Map<string, Set<string>>();
 let account = "";
 
 /** The shell names the signed-in account, so a skip on a shared browser applies to that account only. */
@@ -161,6 +171,31 @@ export function setSetupAccount(id: string) {
 }
 
 const storageKey = () => `camelrun:setup:${account}`;
+
+/** First observation on this page load, including when no steps are done yet, distinguishes load from live. */
+function reportProgress(done: Step[]) {
+  const key = `camelrun:setup-reported:${account}`;
+  const option = reported.has(key) ? "live" : "load";
+  const seen = reported.get(key) ?? new Set<string>();
+  reported.set(key, seen);
+  if (done.every(step => seen.has(step.id))) return;
+  try {
+    // Another tab may have reported a step since our last poll.
+    for (const id of localStorage.getItem(key)?.split(",") ?? []) seen.add(id);
+  } catch {
+    // Blocked storage keeps the reported steps in memory only.
+  }
+  const previous = seen.size;
+  for (const { id } of done) {
+    if (!seen.has(id) && trackOnboarding({ type: "step_done", step: id, option })) seen.add(id);
+  }
+  if (seen.size === previous) return;
+  try {
+    localStorage.setItem(key, [...seen].join(","));
+  } catch {
+    // As for skip and finish, the in-memory copy still works.
+  }
+}
 
 function readSetup(): SetupState | undefined {
   const remembered = memory.get(storageKey());
@@ -235,5 +270,6 @@ export function setupLiveHere(): boolean {
 /** For tests: forget remembered choices kept in memory. */
 export const resetSetupMemory = () => {
   memory.clear();
+  reported.clear();
   liveHere.clear();
 };

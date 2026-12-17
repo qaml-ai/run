@@ -625,11 +625,18 @@ test("a mark #1510's TenantDO kept in KV moves into the column once at the next 
   await first.initTenant({ tenantId: "tnt_a", name: "a", keyId: "k", keyPrefix: "k", keyHash: "h" });
   // What an object on #1510's code alone wrote.
   state.storage.kv.put("first_api_run", { at: NOW - DAY, credential: "agent_token", runId: "run_old" });
-  const restarted = new TenantDO(state, {} as Env);
+  let firstRuns = 0;
+  const analytics: AnalyticsEngineDataset = {
+    writeDataPoint(point) {
+      if (point?.blobs?.[0] === "first_api_key_run") firstRuns++;
+    },
+  };
+  const restarted = new TenantDO(state, { ANALYTICS: analytics } as Env);
   assert.deepEqual(await restarted.getFirstApiRun(), { at: NOW - DAY, credential: "agent_token" });
   assert.equal(state.storage.kv.get("first_api_run"), undefined, "read once, then gone: nothing writes it twice");
   recordFirstApiKeyRun(restarted as unknown as Tenant, apiKey);
   assert.deepEqual(profileColumn(state), { at: NOW - DAY, credential: "agent_token" }, "the migrated mark is the first run");
+  assert.equal(firstRuns, 0, "a no-op update after migration must not report a new first run");
 
   const both = objectState(t);
   const a = new TenantDO(both, {} as Env);

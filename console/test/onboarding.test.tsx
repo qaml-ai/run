@@ -1,7 +1,9 @@
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
+import { StrictMode } from "react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentSummary, ApiToken, Billing, RunRecord, UsageResponse } from "../web/lib/api";
+import { flushOnboardingEvents, resetOnboardingEventsForTest } from "../web/lib/onboarding-events";
 import {
   codeAgent,
   codeSteps,
@@ -48,9 +50,30 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  resetOnboardingEventsForTest();
   vi.unstubAllGlobals();
   vi.useRealTimers();
 });
+
+/** Install after any API stub so these tests exercise the real batching and wire format. */
+function captureOnboarding() {
+  resetOnboardingEventsForTest(true);
+  const request = globalThis.fetch;
+  const events: { type: string; target: string; option?: string; progress: number; value?: number }[] = [];
+  vi.stubGlobal("fetch", async (path: string, init?: RequestInit) => {
+    if (path !== "/console/v2/onboarding/events") return request(path, init);
+    const batch = JSON.parse(String(init?.body));
+    events.push(...batch.events);
+    return Response.json({ recorded: batch.events.length }, { status: 202 });
+  });
+  return {
+    events,
+    actions: (name: string) => {
+      flushOnboardingEvents();
+      return events.filter(event => event.type === "action" && event.target === name).map(event => event.option);
+    },
+  };
+}
 
 describe("onboarding and the home rule", () => {
   it("routes home to Get started until setup is done or skipped", () => {
@@ -241,6 +264,104 @@ describe("useOnboarding: the code step finishing in this session", () => {
     }));
   }
 
+  it.each([
+    { account: "new", agents: [], completions: [["step_done", "key", 1]] },
+    { account: "established", agents: [agent("old", NOW - 48 * HOUR)], completions: [] },
+  ])("queues progress before the first view for a $account account and keeps it on leave", async ({ agents, completions }) => {
+    setSetupAccount("tnt_shell");
+    history.replaceState(null, "", "/console/start");
+    stubSetup({ agents, usage: { days: [] } });
+    const { events } = captureOnboarding();
+    function Shell() {
+      const onboarding = useOnboarding();
+      return <GetStartedPage onboarding={onboarding} />;
+    }
+    render(<StrictMode><Shell /></StrictMode>);
+    await screen.findByRole("textbox", { name: "Message" });
+    window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+    expect(events.map(e => [e.type, e.target, e.progress])).toEqual([
+      ...completions, ["view", "get_started", 1], ["step_open", "try", 1],
+    ]);
+    window.dispatchEvent(new Event("pagehide"));
+    expect(events.at(-1)).toMatchObject({ target: "leave", option: "close", progress: 1 });
+  });
+
+  it("only remembers a completed step once it can be queued", async () => {
+    setSetupAccount("tnt_retry");
+    stubSetup({ agents: [], usage: { days: [] } });
+    const { events } = captureOnboarding();
+    const random = vi.spyOn(crypto, "getRandomValues").mockImplementation(() => { throw new Error("unavailable"); });
+    const hook = renderHook(() => useOnboarding());
+    try {
+      await waitFor(() => expect(hook.result.current.loaded).toBe(true));
+      expect(localStorage.getItem("camelrun:setup-reported:tnt_retry")).toBeNull();
+    } finally {
+      random.mockRestore();
+    }
+    await act(() => hook.result.current.reload());
+    flushOnboardingEvents();
+    expect(events.map(e => e.target)).toEqual(["key"]);
+    expect(localStorage.getItem("camelrun:setup-reported:tnt_retry")).toBe("key");
+  });
+
+  it("reports steps on load and live once per browser and account, even off the setup page", async () => {
+    setSetupAccount("tnt_one");
+    const state = { agents: [agent("playground")], usage: { days: [turn] } };
+    stubSetup(state, []);
+    const { events } = captureOnboarding();
+    const first = renderHook(() => useOnboarding());
+    await waitFor(() => expect(first.result.current.loaded).toBe(true));
+    state.agents.push(ranAgent);
+    await act(() => first.result.current.reload());
+    await act(() => first.result.current.reload());
+    first.unmount();
+    resetSetupMemory();
+    const second = renderHook(() => useOnboarding());
+    await waitFor(() => expect(second.result.current.loaded).toBe(true));
+    second.unmount();
+    flushOnboardingEvents();
+    expect(events.map(e => [e.type, e.target, e.option, e.progress])).toEqual([
+      ["step_done", "try", "load", 1], ["step_done", "key", "live", 3], ["step_done", "code", "live", 3],
+    ]);
+    expect(localStorage.getItem("camelrun:setup-reported:tnt_one")).toContain("code");
+    setSetupAccount("tnt_two");
+    const third = renderHook(() => useOnboarding());
+    await waitFor(() => expect(third.result.current.loaded).toBe(true));
+    flushOnboardingEvents();
+    expect(events.slice(3).map(e => [e.target, e.option])).toEqual([["try", "load"], ["key", "load"], ["code", "load"]]);
+  });
+
+  it("remembers reports in memory when storage is blocked", async () => {
+    setSetupAccount("tnt_blocked");
+    stubSetup({ agents: [], usage: { days: [] } });
+    const { events } = captureOnboarding();
+    const storage = vi.spyOn(window, "localStorage", "get").mockImplementation(() => { throw new Error("blocked"); });
+    try {
+      for (let i = 0; i < 2; i++) {
+        const hook = renderHook(() => useOnboarding());
+        await waitFor(() => expect(hook.result.current.loaded).toBe(true));
+        hook.unmount();
+      }
+      flushOnboardingEvents();
+      expect(events.map(e => e.target)).toEqual(["key"]);
+    } finally {
+      storage.mockRestore();
+    }
+  });
+
+  it("skips reporting for established accounts and disabled setup", async () => {
+    setSetupAccount("tnt_established");
+    stubSetup({ agents: [agent("old", NOW - 48 * HOUR, NOW)], usage: { days: [turn] } });
+    const { events } = captureOnboarding();
+    const hook = renderHook(({ enabled }) => useOnboarding(undefined, enabled), { initialProps: { enabled: false } });
+    expect(hook.result.current.loaded).toBe(false);
+    hook.rerender({ enabled: true });
+    await waitFor(() => expect(hook.result.current.established).toBe(true));
+    flushOnboardingEvents();
+    expect(events).toEqual([]);
+    expect(localStorage.getItem("camelrun:setup-reported:tnt_established")).toBeNull();
+  });
+
   it("goes live when an MCP run finishes setup without a key, and remembers it for the browser session", async () => {
     setSetupAccount("tnt_live");
     const state = { agents: [agent("playground", NOW - 10_000, NOW)], usage: { days: [turn] } as UsageResponse };
@@ -332,7 +453,8 @@ describe("Get started page", () => {
 
   function renderGetStarted(
     path: string,
-    { doneSteps = [], agentList = [], balanceUsd = 5, live = false, billing = {}, tokenList = [] }: {
+    { doneSteps = [], agentList = [], balanceUsd = 5, live = false, billing = {}, tokenList = [], loaded = true }: {
+      loaded?: boolean;
       doneSteps?: string[];
       agentList?: AgentSummary[];
       balanceUsd?: number;
@@ -346,9 +468,9 @@ describe("Get started page", () => {
     history.replaceState(null, "", path);
     const reload = vi.fn(async () => {});
     const reloadBilling = vi.fn(async () => {});
-    const onboardingWith = (done: string[]) => ({
+    const onboardingWith = (done: string[], loaded: boolean) => ({
       code: codeSteps({}).map(step => ({ ...step, done: done.includes(step.id) })),
-      loaded: true,
+      loaded,
       failed: false,
       agentList,
       live,
@@ -358,18 +480,71 @@ describe("Get started page", () => {
       usage: { error: undefined },
       reload,
     } as unknown as ReturnType<typeof useOnboarding>);
-    const page = (done: string[]) => (
+    const page = (done: string[], ready = true) => (
       <GetStartedPage
-        onboarding={onboardingWith(done)}
+        onboarding={onboardingWith(done, ready)}
         billing={{ balanceUsd, monthlyCapUsd: 25, busyAgents: { busy: 0, limit: 2 }, usage: [], ...billing }}
         reloadBilling={reloadBilling}
       />
     );
-    const view = render(page(doneSteps));
+    const view = render(page(doneSteps, loaded));
     /** The account's steps changed (a poll landed). */
     const update = (done: string[]) => view.rerender(page(done));
     return { ...view, reload, reloadBilling, update };
   }
+
+  it("queues a single view before an early skip and waits for setup before opening a step", () => {
+    const { events } = captureOnboarding();
+    const view = renderGetStarted("/console/start", { loaded: false });
+    fireEvent.click(screen.getByRole("button", { name: "Skip setup" }));
+    expect(events.map(e => [e.type, e.target, e.progress])).toEqual([
+      ["view", "get_started", -1], ["action", "skip", -1],
+    ]);
+    view.update([]);
+    flushOnboardingEvents();
+    expect(events.map(e => e.target)).toEqual(["get_started", "skip", "try"]);
+  });
+
+  it.each(["navigate", "close"])("queues a view before leave on %s while setup is loading", async option => {
+    const { events } = captureOnboarding();
+    const view = renderGetStarted("/console/?start=code", { loaded: false });
+    if (option === "close") window.dispatchEvent(new Event("pagehide"));
+    await act(async () => view.unmount());
+    flushOnboardingEvents();
+    expect(events.map(e => [e.type, e.target, e.option])).toEqual([
+      ["view", "get_started", "start_code"], ["action", "leave", option],
+    ]);
+  });
+
+  it("records the original home entry, user opens, skip before navigation and one leave on unmount", async () => {
+    const { events } = captureOnboarding();
+    const view = renderGetStarted("/console/");
+    expect(location.pathname).toBe("/console/start");
+    view.update([]);
+    const key = screen.getByRole("button", { name: /^Create an API key/ });
+    fireEvent.click(key);
+    fireEvent.click(key);
+    fireEvent.click(screen.getByRole("button", { name: "Skip setup" }));
+    expect(events.map(e => [e.type, e.target, e.option])).toEqual([
+      ["view", "get_started", "home"], ["step_open", "try", "auto"], ["step_open", "key", "user"],
+      ["action", "skip", undefined],
+    ]);
+    await act(async () => view.unmount());
+    window.dispatchEvent(new Event("pagehide"));
+    expect(events.slice(4)).toEqual([expect.objectContaining({ type: "action", target: "leave", option: "navigate" })]);
+  });
+
+  it("includes close in the pagehide batch with a direct code entry and no duplicate leave", async () => {
+    const { events } = captureOnboarding();
+    const view = renderGetStarted("/console/?start=code");
+    window.dispatchEvent(new Event("pagehide"));
+    expect(events.map(e => [e.type, e.target, e.option])).toEqual([
+      ["view", "get_started", "start_code"], ["step_open", "code", "auto"], ["action", "leave", "close"],
+    ]);
+    await act(async () => view.unmount());
+    flushOnboardingEvents();
+    expect(events).toHaveLength(3);
+  });
 
   it("opens the playground for a fresh account", () => {
     renderGetStarted("/console/");
@@ -543,6 +718,30 @@ describe("Get started page", () => {
     expect(JSON.parse(String(runCall?.[1]?.body))).toEqual({ prompt: firstMessage, wait: true });
   });
 
+  it("records message kinds, ordinals and reply codes without any conversation or error text", async () => {
+    const runs = [
+      json({ status: "completed", text: "Private reply" }),
+      json({ status: "failed", error: { code: "insufficient_credits", message: "Private failure" } }),
+      json({ error: { code: "Not an ID", message: "Private failure" } }, 500),
+    ];
+    vi.stubGlobal("fetch", async (path: string) => path.endsWith("/runs") ? runs.shift() : json({ id: "agt_play" }));
+    const { events, actions } = captureOnboarding();
+    renderGetStarted("/console/start");
+    fireEvent.click(screen.getByRole("button", { name: firstMessage }));
+    vi.setSystemTime(NOW + 1000);
+    fireEvent.click(await screen.findByRole("button", { name: "What did I just ask you?" }));
+    await screen.findByText(/out of credit/);
+    vi.setSystemTime(NOW + 2000);
+    const box = screen.getByRole("textbox", { name: "Message" });
+    fireEvent.change(box, { target: { value: "Private question" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+    await screen.findByText(/Private failure/);
+    expect(actions("playground_message")).toEqual(["starter_1", "follow_up", "typed"]);
+    expect(events.filter(e => e.target === "playground_message").map(e => e.value)).toEqual([1, 2, 3]);
+    expect(actions("playground_reply")).toEqual(["ok", "insufficient_credits", "error"]);
+    expect(JSON.stringify(events)).not.toMatch(/Private|Not an ID|Explain what|What did I/);
+  });
+
   it("sends to an existing playground the agent list missed, without replacing its setup (#1453)", async () => {
     // The list holds the 200 most recently active agents: a customized playground older than them isn't in it.
     const newer = Array.from({ length: 200 }, (_, i) => agent(`agent-${i}`, NOW - 1_000, NOW - i));
@@ -602,11 +801,13 @@ describe("Get started page", () => {
   });
 
   it("creates the Quickstart key in one click and fills it into the curl snippet", async () => {
+    const user = userEvent.setup();
     const fetchMock = vi.fn(async (path: string, init?: RequestInit) => {
       if (path === "/console/v2/tokens" && init?.method === "POST") return json({ token: quickstartKey });
       throw new Error(`Unexpected request: ${init?.method} ${path}`);
     });
     vi.stubGlobal("fetch", fetchMock);
+    const { events, actions } = captureOnboarding();
     renderGetStarted("/console/start", { doneSteps: ["try"] });
 
     expect(screen.getByRole("button", { name: /^Create an API key/, expanded: true })).toBeTruthy();
@@ -634,9 +835,26 @@ describe("Get started page", () => {
     expect(code).toContain(`export CAMELRUN_API_KEY=${quickstartKey}`);
     expect(code).toContain("my-first-agent");
     expect(screen.getByText("Waiting for a run from your code…")).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Copy code" }));
+    expect(actions("snippet_copied")).toEqual(["curl"]);
+    expect(events.map(e => [e.target, e.option])).toEqual([
+      ["get_started", "start"], ["key", "auto"], ["api_key_created", undefined], ["code", "next"], ["snippet_copied", "curl"],
+    ]);
+    expect(JSON.stringify(events)).not.toContain(quickstartKey);
+  });
+
+  it("reports only a valid error code on key creation failure", async () => {
+    vi.stubGlobal("fetch", async () => json({ error: { code: "scope_denied", message: "No access" } }, 403));
+    const { actions, events } = captureOnboarding();
+    renderGetStarted("/console/start", { doneSteps: ["try"] });
+    fireEvent.click(screen.getByRole("button", { name: "Create API key" }));
+    await screen.findByText("No access");
+    expect(actions("api_key_error")).toEqual(["scope_denied"]);
+    expect(JSON.stringify(events)).not.toContain("No access");
   });
 
   it("keeps Use a key I already have at the pixel button's height", () => {
+    const { actions } = captureOnboarding();
     renderGetStarted("/console/start", {
       doneSteps: ["try"],
       tokenList: [{ id: "tok_1", name: "Production", prefix: "cr_live_x", createdAt: NOW } as ApiToken],
@@ -647,11 +865,13 @@ describe("Get started page", () => {
     expect(create.className).toContain("h-10");
     expect(existing.getAttribute("data-size")).toBe("lg");
     fireEvent.click(existing);
+    expect(actions("use_existing_key")).toHaveLength(1);
     expect(screen.getByRole("button", { name: /^Call an agent from code or MCP/, expanded: true })).toBeTruthy();
   });
 
   it("opens the MCP tab from the key step and copies each client's command or URL", async () => {
     const user = userEvent.setup();
+    const { actions } = captureOnboarding();
     renderGetStarted("/console/start", { doneSteps: ["try"] });
     expect(screen.getByRole("button", { name: /^Create an API key/, expanded: true })).toBeTruthy();
     await user.click(screen.getByRole("button", { name: "Connect MCP instead" }));
@@ -679,11 +899,14 @@ describe("Get started page", () => {
       .toBe("Then open Claude Code and run /mcp to sign in.");
     expect(screen.queryByRole("button", { name: /^Advanced/, hidden: true })).toBeNull();
     expect(within(screen.getByRole("status")).getByText("Waiting for a run over MCP…")).toBeTruthy();
+    expect(actions("mcp_opened")).toEqual(["key_step"]);
+    expect(actions("snippet_copied")).toEqual(["mcp_claude_code", "mcp_codex", "mcp_url"]);
   });
 
   it("shows the active tab's troubleshooting hint after 45 seconds without a run", () => {
     vi.useRealTimers();
     vi.useFakeTimers();
+    const { actions } = captureOnboarding();
     render(<CallFromCode hasKeys done={false} />);
     expect(screen.getByRole("tab", { name: "curl", selected: true })).toBeTruthy();
     fireEvent.click(screen.getByRole("tab", { name: "MCP" }));
@@ -697,10 +920,14 @@ describe("Get started page", () => {
     fireEvent.click(screen.getByRole("tab", { name: "Python" }));
     expect(screen.getByText(/Put one of your keys/)).toBeTruthy();
     expect(status.getByText("Nothing yet? Check your terminal for an error. If it says the key is invalid, create a new one in step 2.")).toBeTruthy();
+    expect(actions("code_tab")).toEqual(["mcp", "python"]);
+    expect(actions("mcp_opened")).toEqual(["tab"]);
+    expect(actions("run_wait_hint")).toEqual(["mcp"]);
   });
 
   it("groups drop-in SDK URLs and webhook replies under Advanced, and names each language's SDK under its code", async () => {
     const user = userEvent.setup();
+    const { actions } = captureOnboarding();
     renderGetStarted("/console/start?start=code");
 
     const line = "With \"wait\": false the call returns at once, and the reply comes by webhook or when you read the run.";
@@ -726,9 +953,16 @@ describe("Get started page", () => {
     expect(screen.queryByText(/There's an SDK too/)).toBeNull();
     fireEvent.click(screen.getByRole("tab", { name: "TypeScript" }));
     expect(sdkLine().textContent).toContain("There's an SDK too: npm install @camelai/run@^2.");
+    await user.click(screen.getByRole("button", { name: "Copy agent.mts" }));
+    await user.click(screen.getByRole("button", { name: "Copy command" }));
     expect(within(sdkLine()).getByRole("link", { name: /^Quickstart docs\b/ }).getAttribute("href")).toBe("https://camelai.com/docs/camelrun/quickstart");
     fireEvent.click(screen.getByRole("tab", { name: "Python" }));
     expect(sdkLine().textContent).toContain("There's an SDK too: pip install camelai-run.");
+    await user.click(screen.getByRole("button", { name: "Copy agent.py" }));
+    await user.click(screen.getByRole("button", { name: "Copy command" }));
+    expect(actions("snippet_copied")).toEqual([
+      "anthropic_base_url", "openai_base_url", "typescript", "typescript_command", "python", "python_command",
+    ]);
     // The snippets themselves stay dependency-free.
     for (const code of Object.values(snippets(location.origin))) {
       expect(JSON.stringify(code)).not.toMatch(/@camelai\/run|camelai_run|camelai-run/);
@@ -793,6 +1027,7 @@ describe("Get started page", () => {
         messages: [{ seq: 2, runId: "run_1", role: "assistant", content: { text: "Hello there." }, tokensEst: 1, createdAt: 1 }],
       });
     }));
+    const { actions, events } = captureOnboarding();
     renderGetStarted("/console/start", { doneSteps: ["try", "key", "code"], agentList: [firstAgent], live: true });
 
     expect(screen.getByText("YOU'RE SET UP")).toBeTruthy();
@@ -815,6 +1050,11 @@ describe("Get started page", () => {
     expect(screen.queryByRole("link", { name: "Go to Overview" })).toBeNull();
     expect(screen.getAllByRole("link").filter(link => link.className.includes("bg-primary"))).toHaveLength(1);
     expect(screen.queryByRole("button", { name: "Skip setup" })).toBeNull();
+    for (const name of ["Give it tools", "Connect Telegram, Slack or email", "Watch it run", "Open agent"]) {
+      fireEvent.click(screen.getByRole("link", { name }));
+    }
+    expect(actions("next_link")).toEqual(["tools", "channels", "overview", "open_agent"]);
+    expect(events.filter(e => e.type === "view").map(e => e.target)).toEqual(["get_started", "setup_done"]);
   });
 
   it("reads the credit again when step 3 goes from waiting to done, and not before", () => {

@@ -175,6 +175,7 @@ import {
 } from "./ops-metadata.ts";
 import { requestsDefaultModel, SELF_SERVE_STARTER_CREDIT_USD } from "./starter-credit.ts";
 import { recordAccountSignedUp, recordSignupRefused, type SignupCreditOutcome } from "./funnel-analytics.ts";
+import { parseOnboardingEvents, recordOnboardingEvents } from "./onboarding-analytics.ts";
 import { executeStatelessRun, parseStatelessRunImages, runStateless, withStatelessRunAdmission } from "./stateless-run.ts";
 import { handleScanLogin, handleScanLoginAdmin, SCAN_LOGIN_ADMIN_PATH } from "./scan-login.ts";
 import { eventSchema, v3Record } from "./event-schema.ts";
@@ -335,8 +336,8 @@ function param(c: Context, name: string): string {
   return c.req.param(name) ?? "";
 }
 
-async function readOptionalJson<T extends object = Record<string, unknown>>(c: Context, required = false): Promise<T> {
-  const text = await c.req.text();
+async function readOptionalJson<T extends object = Record<string, unknown>>(c: Context, required = false, maxBytes?: number): Promise<T> {
+  const text = maxBytes === undefined ? await c.req.text() : await readBoundedRequestText(c.req.raw, maxBytes);
   if (!required && !text.trim()) return {} as T;
   let parsed: unknown;
   try {
@@ -574,6 +575,17 @@ registerTeamRoutes(app, tenantRoute);
 app.get("/v2/me", tenantRoute("tenant:read", { disallowOAuth: true }, async (c, auth) =>
   c.json(await readMeView(c.env, auth)),
 ));
+
+const MAX_ONBOARDING_EVENTS_BYTES = 16 * 1024;
+app.post("/v2/onboarding/events", tenantRoute("tenant:read", { disallowOAuth: true }, async (c, auth) => {
+  const batch = parseOnboardingEvents(await readOptionalJson(c, true, MAX_ONBOARDING_EVENTS_BYTES));
+  // A missing or slow profile costs us only the time since signup.
+  const profile = await withTimeout(
+    () => getTenantStub(c.env, auth.tenantId).getProfile(), 2_000, "onboarding profile",
+  ).catch(() => null);
+  recordOnboardingEvents(c.env, auth, batch, profile?.createdAt);
+  return c.json({ recorded: batch.events.length }, 202);
+}));
 
 app.get("/v2/settings", tenantRoute("tenant:read", { disallowOAuth: true }, async (c, auth) =>
   c.json(await getAccountSettings(c.env, auth.tenantId)),

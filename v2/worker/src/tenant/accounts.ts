@@ -6,6 +6,7 @@ import type { Tenant } from "./context.ts";
 import { createConsoleSessionCookie, type ConsoleProvider } from "../../../shared/console-session.ts";
 import { SCAN_LOGIN_TTL_SECONDS } from "../../../shared/scan-login.ts";
 import { constantTimeEqual, mintTenantApiKey, openSecret, randomId, vaultKeys } from "../crypto.ts";
+import { recordFirstApiKeyRunAnalytics } from "../funnel-analytics.ts";
 import { STARTER_CREDIT_MODEL, isStarterCreditModel, type PlatformBilling } from "../starter-credit.ts";
 import { assertModelNotRetired, getProviderLookupCandidates } from "../model-ids.ts";
 import { BROWSER_TENANT_SESSION_LIMIT_DEFAULT } from "../lib/browser-defaults.ts";
@@ -116,12 +117,21 @@ export function recordFirstApiKeyRun(t: Tenant, credential: "agent_token" | Veri
       if (kind === "self_serve") return;
     }
   }
-  t.ctx.storage.sql.exec(
+  const at = Date.now();
+  const credentialKind = credential === "agent_token" ? "agent_token" : "api_key";
+  const updated = t.ctx.storage.sql.exec<{ tenant_id: string; created_at: number | null }>(
     `UPDATE tenant_profile SET first_api_key_run_at = ?1, first_api_key_run_credential = ?2
-       WHERE id = 1 AND first_api_key_run_at IS NULL`,
-    Date.now(), credential === "agent_token" ? "agent_token" : "api_key",
-  );
+       WHERE id = 1 AND first_api_key_run_at IS NULL RETURNING tenant_id, created_at`,
+    at, credentialKind,
+  ).toArray()[0];
   t.firstApiKeyRunKnown = true;
+  if (updated) {
+    try {
+      recordFirstApiKeyRunAnalytics(t.env, { tenantId: updated.tenant_id, credential: credentialKind, at, createdAt: updated.created_at });
+    } catch {
+      // Analytics never decides whether a run is authorized.
+    }
+  }
 }
 
 // ---- 1. Tenant Lifecycle & Auth ----

@@ -68,10 +68,12 @@ export function useCopyFeedback(resetMs = 1500) {
 }
 
 /** Copies `value`; the icon turns into a check for 1.5s and screen readers hear "Copied". */
-export function CopyButton({ value, label = "Copy", className }: { value: string; label?: string; className?: string }) {
+export function CopyButton({ value, label = "Copy", className, onCopy }: {
+  value: string; label?: string; className?: string; onCopy?: () => void;
+}) {
   const { copied, copy } = useCopyFeedback();
   return (
-    <Button variant="ghost" size="icon-sm" aria-label={label} className={cn("text-muted-foreground hover:text-foreground", className)} onClick={() => void copy(value)}>
+    <Button variant="ghost" size="icon-sm" aria-label={label} className={cn("text-muted-foreground hover:text-foreground", className)} onClick={() => void copy(value).then(onCopy)}>
       {copied ? <Check /> : <Copy />}
       <span className="sr-only" aria-live="polite">{copied ? "Copied" : ""}</span>
     </Button>
@@ -86,8 +88,9 @@ const PIXEL_LABEL = "text-muted-foreground shrink-0 text-[10px] leading-none tra
  * Code scrolls sideways; nothing else on a page does. Its width never depends on its longest line, so it can't push a
  * grid or flex layout wider than the screen.
  */
-export function CodeBlock({ code, language, filename, maxHeight = 320, defaultExpanded = false, className }: {
+export function CodeBlock({ code, language, filename, maxHeight = 320, defaultExpanded = false, className, onCopy }: {
   code: string;
+  onCopy?: () => void;
   language?: string;
   /** Shown instead of the language, in its own case: "agent.ts". */
   filename?: string;
@@ -113,7 +116,7 @@ export function CodeBlock({ code, language, filename, maxHeight = 320, defaultEx
           : language && <span className={PIXEL_LABEL} style={PIXEL_STYLE}>{language}</span>}
         <span className="flex-1" />
         {filename && language && <span className={PIXEL_LABEL} style={PIXEL_STYLE}>{language}</span>}
-        <CopyButton value={code} label={filename ? `Copy ${filename}` : "Copy code"} className="hover:bg-accent" />
+        <CopyButton value={code} label={filename ? `Copy ${filename}` : "Copy code"} className="hover:bg-accent" onCopy={onCopy} />
       </div>
       <div className="relative">
         <pre

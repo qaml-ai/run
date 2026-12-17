@@ -5,11 +5,13 @@ import {
   mcpCredentialOf,
   mcpProtocolVersionOf,
   recordAccountSignedUp,
+  recordFirstApiKeyRunAnalytics,
   recordMcpAnswer,
   recordMcpRequest,
   recordOAuthTokenIssued,
   recordSignupRefused,
 } from "../worker/src/funnel-analytics.ts";
+import { parseOnboardingEvents, recordOnboardingEvents } from "../worker/src/onboarding-analytics.ts";
 import { ApiError } from "../worker/src/types.ts";
 
 /**
@@ -33,6 +35,46 @@ test("account_signed_up: provider, credit outcome and ref slug", () => {
   assert.equal(points.length, 1);
   assert.deepEqual(points[0]!.indexes, ["tnt_1"]);
   assert.deepEqual(blobs(points[0]), ["account_signed_up", "tnt_1", "signup:google", "", "created", "", "starter_credit", "", "run/telegram", ""]);
+});
+
+test("first_api_key_run: missing signup time records unknown age", () => {
+  const { analytics, points } = collector();
+  recordFirstApiKeyRunAnalytics(analytics, { tenantId: "tnt_1", credential: "agent_token", at: Date.now() });
+  assert.equal(points[0]!.doubles![0], -1);
+});
+
+test("onboarding_event: verified identity, visit, IDs, account age and bounded measurements only", () => {
+  const { analytics, points } = collector();
+  const visit = "a1b2c3d4";
+  const flow = "get_started_v1";
+  const createdAt = Date.now() - 9000;
+  const batch = parseOnboardingEvents({
+    visit, accountId: "ignored", tenantId: "ignored",
+    events: [
+      { flow, type: "action", target: "snippet_copied", option: "curl", value: 1.6, ms: 12.5, progress: 2,
+        agentId: "ignored", model: "ignored", errorSummary: "secret prompt", costUsd: 99 },
+      { flow, type: "text", target: "notes", value: 1e9, ms: 1e9, text: "user@example.com" },
+      { flow, type: "step_done", target: "try", value: -1, ms: -50, progress: 0 },
+    ],
+  });
+  recordOnboardingEvents(analytics, { tenantId: "tnt_1", accountId: "acct_2" }, batch, createdAt);
+  assert.equal(points.length, 3);
+  const age = points[0]!.doubles![0];
+  assert.ok(age >= 9000 && age <= Date.now() - createdAt);
+  assert.deepEqual(points[0], {
+    indexes: ["tnt_1"],
+    blobs: ["onboarding_event", "tnt_1", "acct_2", visit, "action", "snippet_copied", "curl", "", flow, ""],
+    doubles: [age, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 12.5, 2],
+  });
+  assert.equal(points[1]!.doubles![0], age);
+  assert.deepEqual(points[1]!.doubles!.slice(11), [1_000_000, 604_800_000, -1]);
+  assert.deepEqual(points[2]!.doubles!.slice(11), [0, 0, 0]);
+  assert.doesNotMatch(JSON.stringify(points), /ignored|secret prompt|example.com/);
+
+  recordOnboardingEvents(analytics, { tenantId: "tnt_3" }, { visit, events: [{ flow, type: "view", target: "get_started" }] });
+  assert.deepEqual(blobs(points[3]), ["onboarding_event", "tnt_3", "", visit, "view", "get_started", "", "", flow, ""]);
+  assert.equal(points[3]!.doubles![0], -1);
+  assert.deepEqual(points[3]!.doubles!.slice(11), [0, 0, -1]);
 });
 
 test("signup_refused: no tenant, the API error's code and status", () => {

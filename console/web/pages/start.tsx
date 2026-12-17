@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { Check } from "lucide-react";
 import { Accordion, AccordionContent, AccordionItem, AccordionTrigger } from "@/components/ui/accordion";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -10,6 +10,7 @@ import { AGENT_IS, AGENT_PATTERNS_SHORT } from "@/lib/agents";
 import { type AgentSummary, type Billing } from "@/lib/api";
 import { type DocsPage } from "@/lib/docs";
 import { codeAgent, FIRST_AGENT_KEY, skipSetup, startFrom, usePoll, userTokens, type useOnboarding } from "@/lib/onboarding";
+import { flushOnboardingEvents, trackOnboarding } from "@/lib/onboarding-events";
 import { usePreview } from "@/lib/preview";
 import { Link, navigate } from "@/lib/router";
 import { cn } from "@/lib/utils";
@@ -40,6 +41,7 @@ export function GetStartedPage({ billing, onboarding, reloadBilling }: {
 }) {
   const preview = usePreview();
   // Home shows this page at /console/; its own address is /console/start (?start=code opens step 3).
+  const [entry] = useState(() => startFrom(location.search) ? "start_code" : location.pathname === "/console/" ? "home" : "start");
   useEffect(() => {
     if (location.pathname !== "/console/") return;
     history.replaceState(history.state, "", `/console/start${location.search}`);
@@ -68,10 +70,58 @@ export function GetStartedPage({ billing, onboarding, reloadBilling }: {
 
   // Only the current step is open at first (step 3 for ?start=code, none once all are done); people can open any step.
   const [open, setOpen] = useState<string[]>();
+  const viewed = useRef(false);
+  const opened = useRef(false);
+  const viewedDone = useRef(false);
+  const ensureView = useCallback(() => {
+    viewed.current ||= trackOnboarding({ type: "view", screen: "get_started", option: entry });
+    return viewed.current;
+  }, [entry]);
   useEffect(() => {
-    if (ready && !open) setOpen(startFrom(location.search) ? ["code"] : current ? [current] : []);
-  }, [ready, open, current]);
-  const goTo = (id: StepId) => setOpen([id]);
+    if (!ready || opened.current) return;
+    opened.current = true;
+    ensureView();
+    const initial = startFrom(location.search) ? "code" : current;
+    if (initial && !(finished && live)) trackOnboarding({ type: "step_open", step: initial, option: "auto" });
+    setOpen(initial ? [initial] : []);
+  }, [ready, ensureView, current, finished, live]);
+  useEffect(() => {
+    if (finished && live && !viewedDone.current) {
+      viewedDone.current = true;
+      trackOnboarding({ type: "view", screen: "setup_done" });
+    }
+  }, [finished, live]);
+
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    let closed = false;
+    const close = (event: PageTransitionEvent) => {
+      // A page in the back/forward cache can resume the same visit.
+      if (event.persisted || closed) return;
+      closed = true;
+      if (ensureView()) trackOnboarding({ type: "action", action: "leave", option: "close" });
+      flushOnboardingEvents();
+    };
+    // Queue the close before the helper's pagehide flush, even if it was installed by the shell.
+    window.addEventListener("pagehide", close, true);
+    return () => {
+      window.removeEventListener("pagehide", close, true);
+      mounted.current = false;
+      // StrictMode immediately remounts effects in development.
+      queueMicrotask(() => {
+        if (mounted.current || closed) return;
+        if (ensureView()) trackOnboarding({ type: "action", action: "leave", option: "navigate" });
+      });
+    };
+  }, [ensureView]);
+  const openSteps = (ids: string[], option: "user" | "next") => {
+    for (const step of ids) {
+      if (!open?.includes(step)) trackOnboarding({ type: "step_open", step, option });
+    }
+    setOpen(ids);
+  };
+  const goTo = (id: StepId) => openSteps([id], "next");
   // Step 3 waits on agents and usage only: the key step is done or doesn't matter to it.
   usePoll(
     () => Promise.all([onboarding.agents.reload(), onboarding.usage.reload()]),
@@ -175,7 +225,7 @@ export function GetStartedPage({ billing, onboarding, reloadBilling }: {
           ))}
         </div>
       ) : (
-        <Accordion value={open ?? []} onValueChange={value => setOpen(value as string[])} className="bg-card border">
+        <Accordion value={open ?? []} onValueChange={value => openSteps(value as string[], "user")} className="bg-card border">
           {items.map((item, at) => {
             const state = done[item.id] ? "done" : item.id === current ? "current" : "later";
             return (
@@ -196,6 +246,8 @@ export function GetStartedPage({ billing, onboarding, reloadBilling }: {
             type="button"
             className="text-muted-foreground hover:text-foreground decoration-muted-foreground/40 hover:decoration-foreground focus-visible:ring-ring cursor-pointer text-[13px]/5 font-medium underline underline-offset-4 outline-none transition-colors focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-background"
             onClick={() => {
+              if (ensureView()) trackOnboarding({ type: "action", action: "skip" });
+              flushOnboardingEvents();
               skipSetup();
               navigate("");
             }}
@@ -245,8 +297,9 @@ function StepHeading({ n, title, line, state }: { n: number; title: string; line
  * Tools: the console turns on built-ins in the agent's Settings tab; MCP servers and tools that call your own API are
  * set from code (the Settings tab lists them under "Also connected"), so that line names where each kind is added.
  */
-const next = (agent?: AgentSummary, preview = false): { title: string; text: string; to: string; docs?: DocsPage }[] => [
+const next = (agent?: AgentSummary, preview = false): { id: string; title: string; text: string; to: string; docs?: DocsPage }[] => [
   {
+    id: "tools",
     title: "Give it tools",
     text: preview
       ? "web search and other built-ins in its session's settings, or your own API and MCP servers from code"
@@ -254,8 +307,8 @@ const next = (agent?: AgentSummary, preview = false): { title: string; text: str
     to: agent ? `${preview ? "sessions" : "agents"}/${agent.id}/settings` : "agents",
     docs: "tools",
   },
-  { title: "Connect Telegram, Slack or email", text: "people message your agent where they already are", to: "integrations/channels" },
-  { title: "Watch it run", text: "what's running, what each run did, and what it cost", to: "overview" },
+  { id: "channels", title: "Connect Telegram, Slack or email", text: "people message your agent where they already are", to: "integrations/channels" },
+  { id: "overview", title: "Watch it run", text: "what's running, what each run did, and what it cost", to: "overview" },
 ];
 
 /**
@@ -264,6 +317,7 @@ const next = (agent?: AgentSummary, preview = false): { title: string; text: str
  */
 function SetupDone({ agent }: { agent?: AgentSummary }) {
   const preview = usePreview();
+  const nextLink = (option: string) => trackOnboarding({ type: "action", action: "next_link", option });
   return (
     <div className="animate-in fade-in flex flex-col gap-6 duration-150 motion-reduce:animate-none">
       <SetupBand eyebrow="YOU'RE SET UP" title="Your agent is live">
@@ -271,7 +325,7 @@ function SetupDone({ agent }: { agent?: AgentSummary }) {
       </SetupBand>
       {agent && (
         <div role="status" className="bg-card border px-4 py-4 sm:px-5">
-          <RunResult agent={agent} primary />
+          <RunResult agent={agent} primary onOpen={() => nextLink("open_agent")} />
         </div>
       )}
       <section aria-labelledby="setup-next" className="flex flex-col gap-2">
@@ -281,6 +335,7 @@ function SetupDone({ agent }: { agent?: AgentSummary }) {
             <li key={item.title} className="text-sm/5 text-pretty">
               <Link
                 to={item.to}
+                onClick={() => nextLink(item.id)}
                 className="text-foreground decoration-foreground/30 hover:decoration-foreground focus-visible:ring-ring font-medium underline underline-offset-4 outline-none transition-colors focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-background"
               >
                 {item.title}

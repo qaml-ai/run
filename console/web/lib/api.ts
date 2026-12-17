@@ -44,7 +44,7 @@ export function fetchConsole(target: string, init: RequestInit) {
 export async function api<T = any>(
   path: string,
   init: {
-    method?: string; body?: unknown; headers?: Record<string, string>; signal?: AbortSignal;
+    method?: string; body?: unknown; headers?: Record<string, string>; signal?: AbortSignal; keepalive?: boolean;
     /** A single-use challenge or a submission that may already have started paid work needs a fresh submit. */
     manualRetry?: boolean;
   } = {},
@@ -56,6 +56,7 @@ export async function api<T = any>(
     method,
     credentials: "same-origin",
     signal: init.signal,
+    keepalive: init.keepalive,
     headers: {
       ...(init.body !== undefined ? { "Content-Type": "application/json" } : {}),
       // Required for any cookie-authenticated write; cross-site pages cannot send it.

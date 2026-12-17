@@ -61,6 +61,9 @@ export const MCP_ROUTE_PARITY: Record<string, RouteParityEntry> = {
 
   // ---- Account & Settings (5) ----
   "GET /v2/me": "whoami",
+  "POST /v2/onboarding/events": {
+    allow: "N/A: the console reports its own onboarding screens; there is no agent action to mirror.", category: "na",
+  },
   // Both account settings actions include webProviders and runLimits. Agent overrides use the agent config actions.
   "GET /v2/settings": "account_read/get_settings",
   "PATCH /v2/settings": "account_settings_write/update_settings",
@@ -683,6 +686,12 @@ export const MCP_ROUTE_PARITY: Record<string, RouteParityEntry> = {
 
 };
 
+/**
+ * Public tenant routes the console calls to report its own use, not to act on the account. They take tenant keys like
+ * any /v2 route, but an agent has nothing to report through them, so their MCP entry is "na". Keep this list short.
+ */
+export const CONSOLE_TELEMETRY_ROUTES: ReadonlySet<string> = new Set(["POST /v2/onboarding/events"]);
+
 /** Maximum currently allowlisted console-only endpoints; PRs lower these as gaps close. */
 export const CONSOLE_ALLOWLIST_RATCHET = {
   console_only_bug: 0,
@@ -721,6 +730,7 @@ export const CONSOLE_ACTION_PARITY: Record<string, ConsoleParityEntry> = {
   "DELETE /openai/v1/vaults/:id/credentials/:cid": "DELETE /openai/v1/vaults/:id/credentials/:cid",
   // ---- Public /v2 REST endpoints called by console/web ----
   "GET /v2/me": "GET /v2/me",
+  "POST /v2/onboarding/events": "POST /v2/onboarding/events",
   "GET /v2/settings": "GET /v2/settings",
   "PATCH /v2/settings": "PATCH /v2/settings",
   "GET /v2/me/v1-migration": "GET /v2/me/v1-migration",

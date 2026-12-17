@@ -114,6 +114,9 @@ Vendor facade requests (from 2026-12-05): `compat_request`, one per request to `
 run found not ready, `blob6` `item:<kind>`/`tool:<kind>`/`model:<name>`, `blob5` `needs_action`/`dropped`,
 `double12` count. Never bodies or raw paths. Details: `v2/docs/MONITORING.md#vendor-facade-requests`.
 
+For `onboarding_event` (Get started) and `first_api_key_run` (an account's first run with its own API key or an agent
+token), see the column tables and queries in `v2/docs/MONITORING.md#get-started-onboarding`.
+
 Speed columns: AgentDOs pick up new code up to 24 h after a deploy, so select `blob15 != ''` to read only rows that
 have them, and filter `double14 >= 0` / `double15 >= 0` for runs that reached a tool or a token. The ops `speed`
 report (`v2/worker/src/speed.ts`, `v2/docs/MONITORING.md#speed`) runs these as p50/p90/p99 over 1 h, 24 h and 7 d.
@@ -182,6 +185,40 @@ A mirrored error can appear in both observability and errors datasets; do not ad
 ## Ready-to-run product queries
 
 These examples use UTC day boundaries and weighted event estimates. The rolling seven-day window includes partial first/current days. Each block is one independent query.
+
+### Get started funnel (30d)
+
+New accounts (first event within 7 days of sign-up) with a `get_started_v1` event, each counted once.
+`viewed` saw the page, `one_done`..`three_done` checklist steps done in any order, `ran_from_code` a first run request
+with the account's own API key or an agent token (`first_api_key_run`; MCP runs are not in it). Tenant counts are of
+observed tenants; `max_sample_interval` above 1 means sampling dropped rows. Columns, more queries (per step, actions,
+time from sign-up) and caveats: `v2/docs/MONITORING.md#get-started-onboarding`.
+
+```bash
+node .agents/skills/cloudflare-analytics-engine/scripts/query.mjs <<'SQL'
+SELECT count() AS tenants, countIf(viewed = 1) AS viewed, countIf(reached >= 1) AS one_done,
+  countIf(reached >= 2) AS two_done, countIf(reached >= 3) AS three_done,
+  countIf(ran_from_code = 1) AS ran_from_code, countIf(did_skip = 1) AS skipped,
+  if(count() > 0, 100.0 * countIf(reached < 1) / count(), 0) AS drop_before_one_pct,
+  if(countIf(reached >= 1) > 0, 100.0 * countIf(reached = 1) / countIf(reached >= 1), 0) AS drop_after_one_pct,
+  if(countIf(reached >= 2) > 0, 100.0 * countIf(reached = 2) / countIf(reached >= 2), 0) AS drop_after_two_pct,
+  max(w) AS max_sample_interval
+FROM (
+  SELECT index1, max(_sample_interval) AS w,
+    max(if(blob1 = 'onboarding_event', double14, -1)) AS reached,
+    max(if(blob1 = 'onboarding_event' AND blob5 = 'view' AND blob6 = 'get_started', 1, 0)) AS viewed,
+    max(if(blob1 = 'onboarding_event' AND blob5 = 'action' AND blob6 = 'skip', 1, 0)) AS did_skip,
+    max(if(blob1 = 'first_api_key_run', 1, 0)) AS ran_from_code,
+    min(if(double1 >= 0, double1, 604800000)) AS first_ms
+  FROM camelrun_runs_prod
+  WHERE timestamp >= NOW() - INTERVAL '30' DAY
+    AND ((blob1 = 'onboarding_event' AND blob9 = 'get_started_v1') OR blob1 = 'first_api_key_run')
+  GROUP BY index1
+  HAVING first_ms < 604800000 AND reached >= 0
+)
+LIMIT 1
+SQL
+```
 
 ### CamelRun runs and failure rate by model (24h)
 

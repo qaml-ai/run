@@ -87,6 +87,14 @@ export type CamelRunAnalyticsEventName =
   | "credential_injection"
   | "account_signed_up"
   | "signup_refused"
+  /** First run with the tenant's own key: agentId `credential:api_key` or `credential:agent_token`, durationMs since signup (-1 if unknown). */
+  | "first_api_key_run"
+  /**
+   * Console onboarding: tenantId and agentId (member account id or "") from auth, runId the visit, status the
+   * event type, model the target, errorCode the option, definitionSlug the flow. durationMs since signup (-1 if
+   * unknown), phaseMs (double12..14) the numeric value, ms since the first event in the visit and progress.
+   */
+  | "onboarding_event"
   /** Tokens issued at /oauth/token: agentId `mcp_client:<kind>`, runId the grant ID, errorCode the grant_type. */
   | "oauth_token_issued"
   /**
@@ -106,6 +114,7 @@ export type CamelRunAnalyticsEventName =
   | "codemode_resume_incompatible_total";
 
 export type CamelRunAnalyticsStatus =
+  | (typeof import("../../shared/onboarding-events.ts").ONBOARDING_TYPES)[number]
   | import("./admission-events.ts").AdmissionKind | "recorded" | "hit"
   | "completed" | "failed" | "cancelled" | "error" | "quarantined" | "created"
   | "cold" | "limited" | "environment" | "blocked"
@@ -237,6 +246,8 @@ const STATUS_BY_EVENT: Record<CamelRunAnalyticsEventName, CamelRunAnalyticsStatu
   team_member_joined: "accepted",
   credential_injection: "injected",
   account_signed_up: "created",
+  first_api_key_run: "created",
+  onboarding_event: "view",
   signup_refused: "blocked",
   oauth_token_issued: "created",
   mcp_request: "200",

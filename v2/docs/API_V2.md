@@ -118,6 +118,11 @@ where you are a member by leaving credential access unchecked.
   `defaultModel` is what an agent that follows the default runs on now (V2-L15): the account default, else the
   starter credit's model while the account has only starter credit, else the platform default. `accountDefaultModel`
   is the account default as set (`null` when none), `platformDefaultModel` the platform's.
+- `POST /v2/onboarding/events` (scope `tenant:read`, no OAuth, agent or repository tokens) accepts
+  `{ visit, events: [{ flow, type, target, option?, value?, progress?, ms? }] }` with 1–20 events per batch.
+  Use a random visit ID per page load (8–32 lowercase letters or digits), fixed IDs and numeric measurements
+  only. Send the length of free text. Returns `202 { recorded: n }` or `400 invalid_request` naming the invalid
+  field. See [Get started onboarding](MONITORING.md#get-started-onboarding) for event types and fields.
 - `GET /v2/settings` (scope `tenant:read`) / `PATCH /v2/settings` (full access): account settings, OAuth refused as on
   `/v2/me`. Includes the default model (V2-L15), setup state (V2-L20) and `webProviders`.
   PATCH accepts `{"webProviders":{"enabled":true,"order":["context","firecrawl"]}}` or `{"webProviders":null}`.

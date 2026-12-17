@@ -16,6 +16,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { useMcpConnect } from "@/components/mcp-connect";
 import { AccountMark, accountDetail, accountName } from "@/components/signed-in-as";
 import { api, type Me } from "@/lib/api";
+import { stopOnboardingEvents } from "@/lib/onboarding-events";
 import { setPreview, usePreviewOptedOut } from "@/lib/preview";
 import { SETTINGS_ITEM } from "@/lib/nav";
 import { navigate } from "@/lib/router";
@@ -70,6 +71,8 @@ export function AccountMenu({ me, preview }: { me: Me; preview?: boolean }) {
     setSwitching(teamId);
     setSwitchError(undefined);
     try {
+      // The switch replaces the session cookie: this page's onboarding events belong to the team it was in.
+      stopOnboardingEvents();
       await switchTeam(teamId);
       // Everything on screen belongs to the team you were in: start the console over in the new one.
       location.assign("/console/");
