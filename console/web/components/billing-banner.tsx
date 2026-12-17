@@ -26,10 +26,10 @@ const DAY_MS = 86_400_000;
 const infraCredit = (billing: Billing) => Math.max(0, billing.infraCreditUsd ?? 0);
 
 /** A new account's starter credit: it pays for agents on one model only (`starterCreditModel`). */
-export const starterCredit = (billing: Billing) => Math.max(0, billing.starterCreditUsd ?? 0);
+export const starterCredit = (billing: Pick<Billing, "starterCreditUsd">) => Math.max(0, billing.starterCreditUsd ?? 0);
 
 /** No credit of its own yet, but starter credit left: agents on the starter model still run, and that's the figure to show. */
-export const onStarterCredit = (billing: Billing) => billing.balanceUsd <= 0 && starterCredit(billing) > 0;
+export const onStarterCredit = (billing: Pick<Billing, "balanceUsd" | "starterCreditUsd">) => billing.balanceUsd <= 0 && starterCredit(billing) > 0;
 
 /**
  * How fast credit is going, from the day-by-model spend GET /v2/billing already returns (`usage`, its last 30 days), so
@@ -46,7 +46,7 @@ export type SpendRate =
   | { kind: "quiet"; days: number }
   | { kind: "rate"; days: number; perDayUsd: number };
 
-export function spendRate(usage: Billing["usage"] | undefined, now = Date.now()): SpendRate {
+export function spendRate(usage: Pick<Billing["usage"][number], "day" | "costUsd">[] | undefined, now = Date.now()): SpendRate {
   const spent = (usage ?? []).filter(row => row.costUsd > 0);
   if (!spent.length) return { kind: "none" };
   const today = utcDay(now);
@@ -74,7 +74,7 @@ export function lasts(days: number): string {
  * The spend that comes out of the credit shown. Starter credit pays for its one model first: on starter credit only
  * that model's spend counts, and with credit of your own and starter credit left, that model's spend doesn't.
  */
-export function creditUsage(billing: Billing): Billing["usage"] {
+export function creditUsage(billing: Pick<Billing, "balanceUsd" | "starterCreditUsd" | "starterCreditModel" | "usage">): Billing["usage"] {
   const left = starterCredit(billing);
   if (!left) return billing.usage;
   const model = billing.starterCreditModel ?? STARTER_MODEL;

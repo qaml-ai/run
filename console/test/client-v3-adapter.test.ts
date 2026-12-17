@@ -1,7 +1,8 @@
 import { createRequire } from "node:module";
-import { cleanup, renderHook, waitFor } from "@testing-library/react";
+import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { useAgentIndex, useAgentSearch } from "@/lib/agent-index";
+import { useSessionEvents } from "@/lib/client/sessions";
 import { selectApi } from "@/lib/client/api";
 import type {
   Admission, AdmissionSummary, Events, ExperimentDetail, ExperimentResults, Limits, Me, People, PersonDetail,
@@ -642,7 +643,7 @@ it("reads the budget with minimum recent activity and sums models by UTC day", a
     locked: false, revision: 2, pending: null, capReached: false, offReason: null };
   const amounts = { monthSpendUsd: 42, balanceUsd: 28, starterCreditUsd: 5 };
   const counters = { runsCount: 1, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, vmMs: 0, activeMs: 0 };
-  reply({ ...amounts, monthlyCapUsd: 100, autoTopUp, usage: [
+  reply({ ...amounts, monthlyCapUsd: 100, starterCreditModel: "a", autoTopUp, usage: [
     { ...counters, day: "2026-12-14", model: "a", costUsd: 2 },
     { ...counters, day: "2026-12-13", model: "a", costUsd: 3 },
     { ...counters, day: "2026-12-14", model: "b", costUsd: 1.25 },
@@ -650,7 +651,7 @@ it("reads the budget with minimum recent activity and sums models by UTC day", a
   const controller = new AbortController();
   expect(await getBudget(undefined, controller.signal)).toEqual({
     ...amounts, monthlyCapUsd: 100, autoTopUp: { thresholdUsd: 20, amountUsd: 50 },
-    days: [{ day: "2026-12-13", spendUsd: 3 }, { day: "2026-12-14", spendUsd: 3.25 }],
+    days: [{ day: "2026-12-13", spendUsd: 3, creditSpendUsd: 0 }, { day: "2026-12-14", spendUsd: 3.25, creditSpendUsd: 1.25 }],
   });
   expect(last("billing")).toMatchObject({ query: { detail: "true", limit: "1" } });
   expect(last("billing").signal).toBe(controller.signal);
@@ -791,7 +792,7 @@ const recorded = {
   ts: timed.since, duration_ms: 200, cost_usd: .03, model: "m", config_hash: "hash", error_code: "timeout", error_summary: "Timed out",
 } satisfies Wire.RecordedRunRow;
 
-it("scopes each SQL source to the same window and cross-filters status and agent counts", async () => {
+it("scopes issue events and calls to the window and cross-filters status and agent counts", async () => {
   sqlReply([recorded]);
   sqlReply([
     { status: "completed", agent: "support", runs: 11 },
@@ -806,7 +807,7 @@ it("scopes each SQL source to the same window and cross-filters status and agent
     ...window, ids: ["r'1", "r2"], issue: "tool:'timeout", calledTool: "get'order", agent: "support",
     session: "a", personId: "p", status: ["failed", "cancelled"], limit: 2, offset: 1,
   }, controller.signal);
-  const common = " FROM runs WHERE " + timeSql + " AND run_id IN ('r''1', 'r2')" +
+  const common = " FROM runs WHERE run_id IN ('r''1', 'r2')" +
     " AND run_id IN (SELECT run_id FROM errors WHERE issue_key = 'tool:''timeout' AND " + timeSql + ")" +
     " AND run_id IN (SELECT run_id FROM calls WHERE call_kind = 'tool' AND tool_name = 'get''order' AND " + timeSql + ")" +
     " AND session_id = 'a' AND user_id = 'p'";
@@ -828,6 +829,43 @@ it("scopes each SQL source to the same window and cross-filters status and agent
     total: 4, byStatus: { completed: 11, failed: 3, cancelled: 1 }, byAgent: { support: 4, other: 7 },
     truncated: true, coverage: { source: "iceberg", pipelineConfigured: { steps: false } },
   });
+});
+
+it("includes a run ending at 00:01 for a 23:59 error in both issue rows and counts", async () => {
+  const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite");
+  const db = new DatabaseSync(":memory:");
+  try {
+    db.exec(`CREATE TABLE runs (run_id, session_id, agent, user_id, actor, status, ts, duration_ms, cost_usd, model, config_hash, error_code, error_summary);
+      CREATE TABLE errors (run_id, issue_key, ts);
+      CREATE TABLE calls (run_id, tool_name, error_category, started_at, call_kind, ok, ts);
+      INSERT INTO runs (run_id, session_id, agent, status, ts) VALUES
+        ('late', 's', 'a', 'failed', '2026-12-15T00:01:00.000Z'), ('outside', 's', 'a', 'failed', '2026-12-14T23:59:00.000Z');
+      INSERT INTO errors VALUES ('late', 'timeout', '2026-12-14T23:59:00.000Z'), ('outside', 'timeout', '2026-12-07T23:59:00.000Z');`);
+    fetcher.mockImplementation(async (_, init) => {
+      const rows = db.prepare(JSON.parse(String(init.body)).sql).all();
+      return Response.json({ rows, scope: { tables: [] }, coverage, cut: false, truncated: false });
+    });
+    const page = await findRuns({ ...window, issue: "timeout", limit: 25 });
+    expect(page.runs.map(r => r.id)).toEqual(["late"]);
+    expect(page.total).toBe(1);
+    expect(page.byAgent).toEqual({ a: 1 });
+  } finally {
+    db.close();
+  }
+});
+
+it("reads unzoned warehouse run and error timestamps as UTC across local midnight", async () => {
+  const ts = "2026-12-17 02:00:00";
+  const at = Date.UTC(2026, 11, 17, 2);
+  sqlReply([{ ...recorded, ts, duration_ms: 1500 }]);
+  sqlReply([{ status: "failed", agent: "support", runs: 1 }]);
+  sqlReply([]);
+  const { runs } = await findRuns({ limit: 1 });
+  expect(runs[0]).toMatchObject({ startedAt: at - 1500, endedAt: at });
+  expect(new Intl.DateTimeFormat("en-US", { timeZone: "America/Chicago", dateStyle: "short", timeStyle: "short" })
+    .format(runs[0].endedAt)).toMatch(/12\/16\/26, 8:00\sPM/);
+  sqlReply([{ ts }, { ts: "2026-12-16T20:00:00-06:00" }]);
+  expect((await listRunErrors({ runId: recorded.run_id })).map(error => error.at)).toEqual([at, at]);
 });
 
 it("locates runs without imposing a time window and preserves missing values", async () => {
@@ -880,8 +918,7 @@ it("keeps one page-scoped calls query when the run IDs would exceed the SQL leng
   sqlReply([{ run_id: page[349].run_id, tool_name: "refund", error_category: "timeout", started_at: timed.since }]);
   const { runs } = await findRuns({ ...window, issue: "timeout", status: ["failed"], limit: 350, offset: 25 });
   expect(fetcher).toHaveBeenCalledTimes(3);
-  const pageIds = "SELECT run_id FROM runs WHERE " + timeSql +
-    " AND run_id IN (SELECT run_id FROM errors WHERE issue_key = 'timeout' AND " + timeSql + ")" +
+  const pageIds = "SELECT run_id FROM runs WHERE run_id IN (SELECT run_id FROM errors WHERE issue_key = 'timeout' AND " + timeSql + ")" +
     " AND status IN ('failed') ORDER BY ts DESC, run_id DESC LIMIT 350 OFFSET 25";
   expect(JSON.parse(String(last("analytics/sql").body)).sql).toBe(failedCalls + "(" + pageIds + ") AND " + timeSql + " ORDER BY started_at");
   expect(runs.at(-1)).toMatchObject({ failedTools: ["refund"], errorCategory: "timeout" });
@@ -1134,6 +1171,24 @@ it.each(["509", null])("uses nextAfter to find a pause after 500 deltas with nex
   expectSessionGet("events", signal, { after: "509", runId: event.runId });
   expect(events).toHaveLength(501);
   expect(events.at(-1)).toEqual({ ...mappedEvent, seq: 510 });
+});
+
+it("refreshes a 5,000-event run in one read without losing earlier events or rewalking the run", async () => {
+  for (let start = 0; start < 5000; start += 500) {
+    reply({ events: Array.from({ length: 500 }, (_, i) => ({ ...event, seq: start + i + 1 })), nextAfter: start + 500 });
+  }
+  reply({ events: [], nextAfter: 5000 });
+  const { result } = renderHook(() => useSessionEvents(sessionKey, event.runId));
+  await waitFor(() => expect(result.current.data).toHaveLength(5000));
+  expect(fetcher).toHaveBeenCalledTimes(11);
+  reply({ events: [{ ...event, seq: 5003 }], nextAfter: 5003 });
+  await act(() => result.current.reload());
+  expect(fetcher).toHaveBeenCalledTimes(12);
+  expect(last("sessions/" + encodeURIComponent(sessionKey) + "/events").query.after).toBe("5000");
+  expect(result.current.data).toHaveLength(5001);
+  reply({ events: [], nextAfter: 5003 });
+  await act(() => result.current.reload());
+  expect(last("sessions/" + encodeURIComponent(sessionKey) + "/events").query.after).toBe("5003");
 });
 
 it("follows on v2 from the latest cursor, skipping heartbeats and parsing split SSE frames", async () => {

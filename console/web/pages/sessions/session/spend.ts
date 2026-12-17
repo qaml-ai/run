@@ -18,8 +18,9 @@ export function spendSoFar(
   }
   let total = indexTotal;
   for (const [id, cost] of latest) {
-    const indexed = index.get(id)?.costUsd;
-    total += indexed === undefined || !Number.isFinite(indexed) ? cost : Math.max(0, cost - indexed);
+    const indexed = index.get(id);
+    if (indexed && !Number.isFinite(indexed.costUsd)) return indexTotal;
+    total += indexed ? Math.max(0, cost - indexed.costUsd) : cost;
   }
   return total;
 }

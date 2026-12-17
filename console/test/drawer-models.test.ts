@@ -150,6 +150,14 @@ const messages: HistoryMessage[] = [
   { role: "assistant", text: run.text },
 ].map((message, i) => ({ ...message, runId: run.id, seq: 19 + i, at: startedAt + i } as HistoryMessage));
 
+it("orders zoned and unzoned steps by UTC and measures offsets from the same instant", () => {
+  const { rows } = buildRunSteps({ run, messages: [], steps: [
+    step("later", 2000, 100, { startedAt: "2026-12-09T18:00:02-0600" }),
+    step("first", 1000, 100, { startedAt: "2026-12-10 00:00:01" }),
+  ] });
+  expect(rows.slice(1, 3)).toMatchObject([{ key: "first", offsetMs: 1000 }, { key: "later", offsetMs: 2000 }]);
+});
+
 it("links the sample's timed steps to history by id, keeping both failed attempts and reconciling spend", () => {
   const result = buildRunSteps({ run, actor: "web", messages, steps: [...steps].reverse() });
   expect(result).toMatchObject({

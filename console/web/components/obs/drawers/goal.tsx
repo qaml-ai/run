@@ -56,7 +56,7 @@ export function GoalDrawer({ value }: { value: string }) {
   const when = periodWords(state);
   const dates = state.day ? "" : ` (${formatDayRange(window.days[0], window.days.at(-1)!)}, ${window.days.at(-1)!.slice(0, 4)})`;
   const openRuns = (filters: Omit<RunFilters, "since" | "until">) =>
-    openDrawer("runs", runsValue({ since: window.since, until: window.until, agent, ...filters }));
+    openDrawer("runs", runsValue({ ...current, session: goal.data?.session ?? undefined, ...filters }));
 
   if (goal.error && !goal.data) {
     const gone = goal.error.status === 404;
@@ -71,7 +71,8 @@ export function GoalDrawer({ value }: { value: string }) {
   }
   const g = goal.data;
   const d = detail.data;
-  const change = d && rateChangeWords(d.current.rate, d.previous.rate, thenWords(state));
+  const change = d?.previous.truncated ? "The change can't be measured for this range."
+    : d && rateChangeWords(d.current.rate, d.previous.rate, thenWords(state));
   const sample = (title: string, data: RunSample, filters: Omit<RunFilters, "since" | "until">, note?: ReactNode) => (
     <Part title={title} note={note}>
       <RunList runs={data.runs} now={now} total={data.count} onAll={() => openRuns(filters)} />
@@ -84,7 +85,7 @@ export function GoalDrawer({ value }: { value: string }) {
       status={<span className="text-muted-foreground text-[13px]/5">
         Goal · <GoalWords words={goalHow(g)} />{g.session && <> · only session <code className="font-mono text-xs">{g.session}</code></>}
       </span>}
-      meta={d ? (
+      meta={d?.current.truncated ? "This goal's rate can't be measured for this range." : d ? (
         <>
           <span className="text-foreground block text-[15px]/[22px]">
             {d.current.reachedRuns
@@ -102,7 +103,7 @@ export function GoalDrawer({ value }: { value: string }) {
       ) : detail.error ? undefined : <><Bone className="mt-1 h-5 w-3/4" /><Bone className="mt-1.5 h-4 w-1/2" /></>}
       actions={<>
         <CopyAsPrompt variant="default" prompt={agent && !named ? undefined : goalPrompt(g, me.data?.name, when + dates, named)} />
-        {!!d?.current.reachedRuns && (
+        {!d?.current.truncated && !!d?.current.reachedRuns && (
           <Button variant="outline" onClick={() => openRuns({ goal: g.slug, goalHit: true })}>
             <List /> See the {formatCount(d.current.reachedRuns)} {d.current.reachedRuns === 1 ? "run" : "runs"}
           </Button>
@@ -111,6 +112,8 @@ export function GoalDrawer({ value }: { value: string }) {
     >
       {detail.error && !d ? <LoadError what="this goal's runs" onRetry={detail.reload} /> : !d ? (
         <div className="flex flex-col gap-3"><Bone className="h-5 w-1/3" /><Bone className="h-40 w-full" /></div>
+      ) : d.current.truncated || d.stuck?.truncated || d.misses?.truncated ? (
+        <p className="text-muted-foreground text-[13px]/5">The number of runs can't be measured for this range.</p>
       ) : tool ? (
         d.stuck && d.stuck.count > 0 ? sample(`When ${tool} failed`, d.stuck, { goal: g.slug, goalHit: false, tool }, (
           <>

@@ -9,7 +9,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { api } from "@/lib/client/api";
 import { useRead } from "@/lib/client/request";
 import {
-  getSessionHistory, listSessionEvents, listSessionSchedules, usePausedAt, usePendingInputs, useSession, useSessionLive,
+  getSessionHistory, listSessionSchedules, sessionUnavailable, usePendingInputs, useSession, useSessionEvents, useSessionLive,
   useSessionRuns, useTypicalRunTime,
 } from "@/lib/client/sessions";
 import { usePageName } from "@/lib/nav";
@@ -47,7 +47,7 @@ const HISTORY = { before: "latest" as const, limit: 40 };
  */
 export function SessionPage({ id, tab }: { id: string; tab?: string }) {
   const session = useSession(id);
-  const data = session.data;
+  const data = sessionUnavailable(session.error) ? undefined : session.data;
   // The tab is named by the session's id until its name arrives (and when it's gone).
   usePageName(data?.key || id);
   const pending = usePendingInputs(id);
@@ -68,13 +68,14 @@ export function SessionPage({ id, tab }: { id: string; tab?: string }) {
   // Inputs someone else answered first: this page stops offering them at once, whatever a slower read still says.
   const [gone, setGone] = useState<ReadonlySet<string>>(() => new Set());
   const live: Live = data ? liveState(data, pending.inputs.filter(input => !gone.has(input.id))) : { kind: "idle" };
-  const runEvents = useRead(listSessionEvents, { id, runId: live.kind === "running" ? live.runId : "" }, {}, live.kind === "running");
+  const liveId = liveRunId(live);
+  const runEvents = useSessionEvents(id, live.kind === "queued" ? undefined : liveId);
 
   const { reload: reloadSession } = session;
   const { reload: reloadInputs } = pending;
   const { reload: reloadHistory } = history;
   const { reload: reloadRecords } = records;
-  const { reload: reloadEvents } = runEvents;
+  const { reload: reloadEvents, pausedAt } = runEvents;
   const readAgain = useCallback(() => {
     bump();
     return Promise.all([reloadSession(), reloadInputs(), reloadHistory(), reloadRecords(), reloadEvents()]);
@@ -86,7 +87,7 @@ export function SessionPage({ id, tab }: { id: string; tab?: string }) {
   const shownLive = live.kind !== "idle" ? live : lastLive.current;
   const mine = !!shownLive && sent.has(liveRunId(shownLive) ?? "");
 
-  useSessionLive(id, () => void readAgain(), { active: live.kind !== "idle" });
+  useSessionLive(id, () => void readAgain(), { enabled: !!data, active: live.kind !== "idle" });
   const onGone = useCallback((inputId: string) => setGone(old => new Set(old).add(inputId)), []);
   const answer = useAnswer({
     sessionId: id, agent: data?.agent ?? null, toast, onSettled: readAgain, onGone,
@@ -94,14 +95,12 @@ export function SessionPage({ id, tab }: { id: string; tab?: string }) {
     current: shownLive?.kind === "waiting" ? shownLive.input.id : undefined,
   });
   const stopping = useStopRun({ sessionId: id, toast, onSettled: readAgain });
-  const pausedAt = usePausedAt(id, live.kind === "waiting" ? live.input.runId : undefined);
   const typical = useTypicalRunTime(live.kind === "running" ? data?.agent ?? undefined : undefined);
   const { data: limits } = useRead(api.getLimits, undefined, {}, live.kind === "queued");
 
   // "See it live", under a message you sent: up to the live panel, its title focused. When the page's top holds the
   // whole panel, go to the top, as the page opens while a run is live.
   const panel = useRef<HTMLDivElement>(null);
-  const liveId = liveRunId(live);
   const seeLive = useCallback(() => {
     const element = panel.current;
     if (!element) return;

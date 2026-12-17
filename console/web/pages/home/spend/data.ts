@@ -1,3 +1,4 @@
+import { spendRate } from "@/components/billing-banner";
 import { columns, sql } from "@/lib/client/analytics";
 import { useBudget } from "@/lib/client/budget";
 import type { Budget } from "@/lib/client/types";
@@ -210,9 +211,14 @@ export const useCostNotes = (state: HomeState): Read<CostNotes> => useAnalytics(
 const utcDay = 86_400_000;
 const dateKey = (ms: number) => new Date(ms).toISOString().slice(0, 10);
 
-export function capView({ days, ...amounts }: Budget, now: number): CapView {
+export function capView({ days: ledger, ...amounts }: Budget, now: number): CapView {
+  if (!Number.isFinite(+new Date(now))) now = Date.now();
   const date = new Date(now);
   const monthEndsAt = Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 1);
+  const days = ledger.filter(({ day }) => {
+    const ms = Date.parse(day);
+    return Number.isFinite(ms) && dateKey(ms) === day;
+  });
   const today = Date.parse(dateKey(now));
   const first = days.length ? Math.max(Date.parse(days[0].day), today - 7 * utcDay) : today;
   const count = (today - first) / utcDay;
@@ -224,7 +230,9 @@ export function capView({ days, ...amounts }: Budget, now: number): CapView {
     perDayUsd: sum / count, days: count, firstDay: dateKey(first), lastDay: dateKey(today - utcDay),
   };
   const projectedUsd = pace ? amounts.monthSpendUsd + pace.perDayUsd * (monthEndsAt - now) / utcDay : null;
-  return { ...amounts, monthEndsAt, pace, projectedUsd };
+  const rate = spendRate(days.map(({ day, creditSpendUsd, spendUsd }) => ({ day, costUsd: creditSpendUsd ?? spendUsd })), now);
+  const creditDays = rate.kind === "rate" && amounts.balanceUsd > 0 ? amounts.balanceUsd / rate.perDayUsd : null;
+  return { ...amounts, monthEndsAt, pace, projectedUsd, creditDays };
 }
 
 export function useCap(now = Date.now()): Read<CapView> {

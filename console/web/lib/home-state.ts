@@ -16,12 +16,9 @@ export function rangeWindow(range: Range, now: number | Date, day?: string) {
   const days = Array.from({ length }, (_, i) => ymd(midnight(first, i)));
   const picked = day ? days.indexOf(day) : -1;
   const period = { days, label: labels[range], dates: formatDayRange(days[0], days[length - 1]) };
-  if (picked < 0 && range !== "today") {
-    return { ...period, since: +first, until: +today, prevSince: +midnight(first, -length), prevUntil: +first };
-  }
   // A picked day compares with the same weekday, even when the range itself is Today.
-  const start = picked < 0 ? today : midnight(first, picked);
-  const offset = picked < 0 ? -1 : -7;
+  const start = picked < 0 ? first : midnight(first, picked);
+  const offset = picked < 0 ? -length : -7;
   const isToday = picked < 0 || picked === length - 1;
   const prevUntil = isToday ? new Date(today).setDate(today.getDate() + offset) : +midnight(start, offset + 1);
   return {

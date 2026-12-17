@@ -18,3 +18,32 @@ it("exports the selected issue read and keeps the v2 fallback local", async () =
     vi.unstubAllGlobals();
   }
 });
+
+it("caps shared reads at four, drops canceled work and lets writes through immediately", async () => {
+  const release = Promise.withResolvers<void>();
+  const controller = new AbortController();
+  const fetcher = vi.fn(async (url: string, init: RequestInit) => {
+    if (init.method === "PATCH") return Response.json({ state: "resolved" });
+    await release.promise;
+    return Response.json({ agents: [] });
+  });
+  vi.stubGlobal("fetch", fetcher);
+  try {
+    const client = selectApi(true).api;
+    const first = Array.from({ length: 4 }, () => client.listAgents());
+    const canceled = client.listAgents(undefined, controller.signal);
+    const last = client.listAgents();
+    expect(fetcher).toHaveBeenCalledTimes(4);
+    controller.abort();
+    await expect(client.setIssueState("test", "resolved")).resolves.toMatchObject({ state: "resolved" });
+    expect(fetcher).toHaveBeenCalledTimes(5);
+    release.resolve();
+    await expect(canceled).rejects.toMatchObject({ name: "AbortError" });
+    await Promise.all([...first, last]);
+    expect(fetcher).toHaveBeenCalledTimes(6);
+  } finally {
+    release.resolve();
+    selectApi();
+    vi.unstubAllGlobals();
+  }
+});

@@ -7,13 +7,14 @@ import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent } from "@/components/ui/collapsible";
 import { Skeleton } from "@/components/ui/skeleton";
 import { isAnalyticsUnavailable, listSteps } from "@/lib/client/analytics";
-import { listIssues } from "@/lib/client/issues";
+import { useIssueList } from "@/lib/client/issues";
 import { useMe } from "@/lib/client/me";
 import { useRead } from "@/lib/client/request";
-import { knownRun, locateRun, useRun, useRunErrors, useRunMessages } from "@/lib/client/runs";
+import { knownRun, locateRun, requiresRunSession, useRun, useRunErrors, useRunMessages } from "@/lib/client/runs";
 import { getSession } from "@/lib/client/sessions";
 import type { RunStepError, SessionRun } from "@/lib/client/types";
 import { openDrawer } from "@/lib/drawers";
+import { useHomeState } from "@/lib/home-state";
 import { routeFor } from "@/lib/nav";
 import { Link, usePath } from "@/lib/router";
 import { formatClock, formatCount, formatDayLabel, formatPercent, formatRunCost } from "@/lib/time-words";
@@ -22,7 +23,7 @@ import { formatStepTook, formatTook, fromRun, runReason } from "./run-list";
 import { buildRunSteps, type RunSteps, type StepRow } from "./run-steps";
 import { RunStatusWord } from "./run-table";
 import {
-  ActionsSkeleton, Code, DrawerMessage, DrawerSkeleton, Dots, MetaSkeleton, promptLead, RetryButton, useDrawerWindow, whenPhrase,
+  ActionsSkeleton, Code, DrawerMessage, DrawerSkeleton, Dots, MetaSkeleton, promptLead, RetryButton, whenPhrase,
 } from "./shared";
 
 const OPEN = new Set(["queued", "running", "input_required"]);
@@ -38,13 +39,16 @@ export function RunDrawer({ value: runId }: { value: string }) {
   const route = routeFor(path, { preview: true });
   const onSession = route.page === "session" ? route.id : undefined;
   const known = knownRun(runId);
-  const direct = known?.sessionId ?? onSession;
-  const located = useRead(locateRun, runId, {}, !direct);
-  const session = direct ?? located.data?.sessionId;
+  // Quick find can open a run from another session over the current one.
+  const direct = known?.sessionId ?? (requiresRunSession ? onSession : undefined);
+  const located = useRead(locateRun, runId, {}, !!requiresRunSession && !direct);
+  const owner = direct ?? located.data?.sessionId;
+  const query = owner ? { session: owner, run: runId } : requiresRunSession ? undefined : { run: runId };
 
   const [live, setLive] = useState(false);
-  const read = useRun(session ? { session, run: runId } : undefined, { pollMs: live ? LIVE_MS : undefined });
+  const read = useRun(query, { pollMs: live ? LIVE_MS : undefined });
   const run = read.data;
+  const session = run?.sessionId ?? owner;
   if (run && OPEN.has(run.status) !== live) setLive(OPEN.has(run.status));
   const detail = useRead(getSession, session ?? "", {}, !!session);
   const messages = useRunMessages(run && session ? { session, run: runId, historyAfter: run.historyAfter } : undefined,
@@ -53,14 +57,13 @@ export function RunDrawer({ value: runId }: { value: string }) {
   const bounds = run?.endedAt ? { since: run.startedAt - 60_000, until: run.endedAt + 15 * 60_000 } : undefined;
   const steps = useRead(listSteps, { runId, limit: 200, since: bounds?.since ?? 0, until: bounds?.until ?? 0 }, {}, !!bounds);
   const errors = useRunErrors(bounds ? { runId, ...bounds } : undefined);
-  // The issue's size in the range the reader came from, as Issues counts it.
-  const homeWindow = useDrawerWindow();
-  const issueList = useRead(listIssues, { ...homeWindow, limit: 200 }, {}, !!errors.data?.some(error => error.issueKey));
   const me = useMe();
 
+  // A partial price list would attribute the missing calls to running time.
+  const partial = !!(steps.data?.cut || steps.data?.truncated || steps.data?.coverage.truncated);
   const model = useMemo(() => run && buildRunSteps({
-    run, actor: run.actor, steps: steps.data?.steps, messages: messages.data ?? [],
-  }), [run, steps.data, messages.data]);
+    run, actor: run.actor, steps: partial ? undefined : steps.data?.steps, messages: messages.data ?? [],
+  }), [run, steps.data, partial, messages.data]);
 
   const notFound = (!direct && located.data === null) || read.error?.status === 404;
   if (notFound) {
@@ -110,12 +113,6 @@ export function RunDrawer({ value: runId }: { value: string }) {
   const prompt = `${promptLead(me.data?.name)} run ${runId}${session ? ` in session ${session}` : ""}${person ? ` for ${person}` : ""}. `
     + "Walk me through each step, say where it went wrong and why, and what it cost.";
   const issues = uniqueIssues(errors.data);
-  const issueSize = (key: string) => {
-    const found = issueList.data?.issues.find(i => i.key === key);
-    if (!found) return undefined;
-    const n = found.failedRunCount + found.recoveredCount;
-    return `${formatCount(n)} ${n === 1 ? "run" : "runs"} ${whenPhrase(homeWindow)}`;
-  };
   // The same words the lists use for this run.
   const reason = runReason({
     ...(known?.run ? fromRun(known.run) : {
@@ -172,8 +169,8 @@ export function RunDrawer({ value: runId }: { value: string }) {
           This run is paused until someone answers it. Answer it from its session.
         </p>
       )}
-      {issues.length > 0 && <div className="mb-8 space-y-2">{issues.map(issue => <PartOf key={issue.issueKey} issue={issue} size={issueSize(issue.issueKey)} />)}</div>}
-      <Steps model={model} run={run} stepsError={steps.error} stepsLoading={steps.loading} live={live}
+      {issues.length > 0 && <RunIssues issues={issues} />}
+      <Steps model={model} run={run} stepsError={steps.error} partial={partial} stepsLoading={steps.loading} live={live}
         quote={!!model.title && model.title.length > TITLE_MAX} />
     </ObsDrawer>
   );
@@ -193,6 +190,23 @@ function uniqueIssues(errors?: RunStepError[]) {
   return [...seen.values()];
 }
 
+// Subscribe only for runs that have issues. The shared list also holds
+// one-offs and the distinct count for the day picked on Home.
+function RunIssues({ issues }: { issues: RunStepError[] }) {
+  const { window, agent, day } = useHomeState();
+  const { data } = useIssueList({ days: window.days, agent, pickedDay: day });
+  const sizes = new Map(data && [...data.issues, ...data.oneOffs].map(issue => [issue.key, issue.runsShown]));
+  return (
+    <div className="mb-8 space-y-2">
+      {issues.map(issue => {
+        const n = sizes.get(issue.issueKey);
+        const size = n === undefined ? undefined : `${formatCount(n)} ${n === 1 ? "run" : "runs"} ${whenPhrase(window)}`;
+        return <PartOf key={issue.issueKey} issue={issue} size={size} />;
+      })}
+    </div>
+  );
+}
+
 /** The one issue this run counts toward. Issues are raised only in Issues; a run links to its issue. */
 function PartOf({ issue, size }: { issue: RunStepError; size?: string }) {
   return (
@@ -210,8 +224,8 @@ function PartOf({ issue, size }: { issue: RunStepError; size?: string }) {
 
 const GRID = "grid grid-cols-[minmax(0,1fr)_minmax(0,168px)_56px_72px] items-start gap-x-4";
 
-function Steps({ model, run, stepsError, stepsLoading, live, quote }: {
-  model: RunSteps; run: SessionRun; stepsError?: unknown; stepsLoading: boolean; live: boolean; quote: boolean;
+function Steps({ model, run, stepsError, partial, stepsLoading, live, quote }: {
+  model: RunSteps; run: SessionRun; stepsError?: unknown; partial: boolean; stepsLoading: boolean; live: boolean; quote: boolean;
 }) {
   const timed = model.timed;
   // Only the first failure opens by itself; a retry that failed the same way stays one click away.
@@ -220,7 +234,7 @@ function Steps({ model, run, stepsError, stepsLoading, live, quote }: {
   const ended = run.endedAt ?? Date.now();
   const note = live ? "Step times and costs appear a few minutes after the run ends."
     : stepsLoading ? undefined
-    : stepsError && isAnalyticsUnavailable(stepsError) ? "Step times and costs aren't available right now. These steps are from the conversation."
+    : partial || isAnalyticsUnavailable(stepsError) ? "Step times and costs aren't available right now. These steps are from the conversation."
     : stepsError ? "Step times and costs couldn't load. These steps are from the conversation."
     : !timed && Date.now() - ended < 15 * 60_000 ? "Step times and costs appear a few minutes after a run ends."
     : !timed ? "No step times were recorded for this run. These steps are from the conversation." : undefined;

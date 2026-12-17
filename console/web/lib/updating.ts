@@ -43,8 +43,9 @@ function wait(ms: number | undefined, signal?: AbortSignal | null) {
 
 // Keep the caller pending, including a form submission, so pages never see a temporary rollout as an error.
 // Only an explicit updating 503 can replay a request. Network failures and other 503s pass through as usual.
-export async function withUpdateRetry(send: () => Promise<Response>, signal?: AbortSignal | null): Promise<Response> {
-  const request = { signal };
+export async function withUpdateRetry(send: () => Promise<Response>, signal?: AbortSignal | null, caller = signal): Promise<Response> {
+  // Polls identify their own pending request even if the fetch also has an account-wide abort signal.
+  const request = { signal: caller };
   let deadline: number | undefined;
   try {
     for (;;) {

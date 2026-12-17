@@ -121,7 +121,7 @@ export function GoalsReached({ daily, dailyState, totals, totalsState, then, now
   else if (!known) {
     chart = (
       <p role="status" className="text-muted-foreground py-6 text-[13px]/5">
-        {daily.unavailable ? "Day-by-day numbers aren't available right now. The totals beside this are current." : "These days couldn't be counted."}
+        {daily.unavailable ? "Day-by-day numbers aren't available right now." : "Daily shares can't be measured for this range."}
       </p>
     );
   }
@@ -130,12 +130,14 @@ export function GoalsReached({ daily, dailyState, totals, totalsState, then, now
   let figures: ReactNode;
   if (totalsState.failed) figures = <LoadError what="these figures" onRetry={totalsState.retry} />;
   else if (!totals) figures = <div className="flex w-full flex-col gap-4"><Bone className="h-11 w-3/4" /><Bone className="h-11 w-1/2" /></div>;
-  else {
+  else if (totals.current.truncated) {
+    figures = <p className="text-muted-foreground text-[13px]/5">Goal results can't be measured for this range.</p>;
+  } else {
     const { current: c, previous: p } = totals;
     figures = (
       <dl className="w-full divide-y">
-        <Fig label="Share of runs" value={formatRate(c.rate)} note={rateChangeWords(c.rate, p.rate, then)} />
-        <Fig label="Goals reached" value={formatCount(c.goalHits)} note={countChangeWords(c.goalHits, p.goalHits, then)} />
+        <Fig label="Share of runs" value={formatRate(c.rate)} note={p.truncated ? "The change can't be measured for this range." : rateChangeWords(c.rate, p.rate, then)} />
+        <Fig label="Goals reached" value={formatCount(c.goalHits)} note={p.truncated ? undefined : countChangeWords(c.goalHits, p.goalHits, then)} />
       </dl>
     );
   }

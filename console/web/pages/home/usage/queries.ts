@@ -1,3 +1,4 @@
+import { requireWarehouseTime } from "@/lib/client/warehouse-time";
 import { columns, isAnalyticsUnavailable, literal, sql } from "@/lib/client/analytics";
 import { useRead } from "@/lib/client/request";
 import type { HomeState } from "@/lib/home-state";
@@ -81,6 +82,6 @@ export async function warehouseTotals({ window, agent }: Scope, signal?: AbortSi
   };
   return {
     current: totals("current"), previous: totals("previous"), source: "warehouse",
-    comparable: !coverage.dataStartAt || Date.parse(coverage.dataStartAt) < firstDayEnd(window.prevSince),
+    comparable: !coverage.dataStartAt || requireWarehouseTime(coverage.dataStartAt) < firstDayEnd(window.prevSince),
   };
 }

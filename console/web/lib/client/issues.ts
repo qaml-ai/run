@@ -1,3 +1,4 @@
+import { accountMap } from "@/lib/account-session";
 import { useCallback, useMemo, useSyncExternalStore } from "react";
 import { pollWhileVisible } from "../api";
 import { buildIssueList, type IssueList } from "../issue-model";
@@ -43,7 +44,7 @@ type RangeResult = {
   error?: ApiError;
   expires: number;
 };
-const cache = new Map<string, RangeResult>();
+const cache = accountMap<string, RangeResult>();
 const listeners = new Map<string, Set<() => void>>();
 
 // Each read belongs to the range. Subscribers can leave, change day or reload independently.

@@ -68,8 +68,8 @@ afterEach(() => {
   history.replaceState(null, "", "/console/");
 });
 
-function start(path: string, { noGoals, failTotalsOnce, issues }: {
-  noGoals?: boolean; failTotalsOnce?: boolean; issues?: () => Promise<Response>;
+function start(path: string, { noGoals, failTotalsOnce, issues, truncated }: {
+  truncated?: "current" | "previous"; noGoals?: boolean; failTotalsOnce?: boolean; issues?: () => Promise<Response>;
 } = {}) {
   vi.stubGlobal("fetch", vi.fn(async (url: string) => {
     const target = new URL(url, location.origin);
@@ -82,16 +82,24 @@ function start(path: string, { noGoals, failTotalsOnce, issues }: {
       return goal ? Response.json(goal) : Response.json({ error: { code: "goal_not_found" } }, { status: 404 });
     }
     if (route === "runs/summary") {
-      if (failTotalsOnce && q.groupBy === "model" && !q.goal && !q.goalHit) {
+      if (failTotalsOnce && q.groupBy === "agent" && !q.goal && !q.goalHit) {
         failTotalsOnce = false;
         return Response.json({ error: { message: "Summary failed" } }, { status: 500 });
       }
+      if (truncated === (+q.until === now - 1 ? "current" : "previous")) {
+        const page = summary(q);
+        return Response.json({ ...page, truncated: true, counts: { matchedRuns: 20_000 },
+          totals: { ...page.totals, runs: 20_000, completed: 20_000, goalHits: 20_000,
+            conversion: { goal: q.goal, eligibleRuns: 20_000, convertedRuns: 20_000 } } });
+      }
       return Response.json(summary(q));
     }
+    if (route === "analytics/sql") return Response.json({ rows: [], scope: { tables: [] }, coverage: {} });
     if (route === "runs") {
       const stuck = q.goalHit === "false";
       const run = {
         runId: stuck ? "miss" : "hit", userId: stuck ? "Jo" : "Sam", status: stuck ? "failed" : "completed",
+        agentId: "store", failedTools: stuck ? ["checkout"] : [],
         startedAt: now - 60_000, durationMs: 500, costUsd: 0.02,
       };
       return Response.json({ scope: { filters: {} }, runs: [run], count: 1 });
@@ -175,6 +183,19 @@ it("shows the goal's reach, failed tool attempts and related issue in the drawer
   expect(within(part).getByRole("button", { name: "Payment timed out" })).toBeTruthy();
 });
 
+it.each([["See all 3", "false"], ["See the 4 runs", "true"]])("keeps the goal session in %s", async (name, hit) => {
+  start("outcomes?goal=purchase");
+  const drawer = within(await screen.findByRole("dialog", { name: "Order paid" }));
+  await userEvent.click(await drawer.findByRole("button", { name }));
+  const filter = new URLSearchParams(new URLSearchParams(location.search).get("runs")!);
+  expect(Object.fromEntries(filter)).toMatchObject({ session: "store", goal: "purchase", goalHit: hit });
+  const table = within(await screen.findByRole("table"));
+  expect(await table.findByRole("button", { name: hit === "true" ? "Sam" : "Jo" })).toBeTruthy();
+  const requests = vi.mocked(fetch).mock.calls.map(([url]) => new URL(String(url), location.origin));
+  const list = requests.findLast(url => url.pathname === "/console/v2/runs");
+  expect(Object.fromEntries(list!.searchParams)).toMatchObject({ agent: "store", goal: "purchase", goalHit: hit });
+});
+
 it("keeps the failed tool section without an issue line when analytics is unavailable", async () => {
   const pending = Promise.withResolvers<Response>();
   const issues = vi.fn(() => pending.promise);
@@ -193,4 +214,23 @@ it("explains a missing goal in the drawer", async () => {
   start("outcomes?goal=deleted");
   const drawer = within(await screen.findByRole("dialog", { name: "Goal" }));
   await drawer.findByText("This goal no longer exists.");
+});
+
+it("withholds clipped 20,000-of-25,000 rates in the cards, table and goal drawer", async () => {
+  start("outcomes?goal=purchase", { truncated: "current" });
+  await screen.findByText("How runs ended can't be measured for this range.");
+  await screen.findByText("Goal results can't be measured for this range.");
+  const drawer = within(await screen.findByRole("dialog", { name: "Order paid" }));
+  await drawer.findByText("This goal's rate can't be measured for this range.");
+  expect(screen.getByRole("table", { hidden: true }).textContent).not.toMatch(/%|Same|20,000/);
+  expect(document.body.textContent).not.toMatch(/100\.0%|20,000|up from|down from/);
+});
+
+it("keeps complete current figures but compares neither rates nor counts against a clipped period", async () => {
+  start("outcomes", { truncated: "previous" });
+  await screen.findByText("The change can't be measured for this range.");
+  expect(screen.getByText("50.0%")).toBeTruthy();
+  expect(screen.getByRole("table").textContent).toContain("33.3%");
+  expect(screen.getByRole("table").textContent).not.toMatch(/Same|pts|↓|↑/);
+  expect(document.body.textContent).not.toMatch(/20,000|up from|down from/);
 });
