@@ -29,6 +29,11 @@ import { findSealedProviderRow, openProviderCredentials, verifyAgentTokenSync, v
 import { starterModelSettings } from "./ledger.ts";
 import { readAgentFailures24h, readAgentStatusCounts } from "./ops.ts";
 import { ensureSql, neverInitialized } from "./runtime.ts";
+import { isAgentId, isInlineSession, newAgentId, UNTITLED_AGENT } from "../v3/model.ts";
+import { systemKeySql } from "./v3-schema.ts";
+import type { V3SessionOptions } from "./v3.ts";
+import { assertNoStoredCredentials } from "../v3/credential-guard.ts";
+export type { V3AgentOptions, V3SessionOptions, V3ListOptions } from "./v3.ts";
 
 export const MAX_SLOT_RENEW_TTL_MS = 30 * 60_000;
 
@@ -378,16 +383,19 @@ export async function upsertDefinition(t: Tenant, slug: string, config: AgentUps
   // Stored with its header values sealed; the result carries them as given.
   const stored = await sealConfigHeaders(t.env, tenantId, normalizedConfig);
   const now = Date.now();
-  t.ctx.storage.sql.exec(
-    `INSERT INTO definitions (slug, config_json, created_at, updated_at, headers_sealed_by)
-       VALUES (?1, ?2, ?3, ?3, ?4)
+  const saved = t.ctx.storage.sql.exec(
+    `INSERT INTO definitions (slug, config_json, created_at, updated_at, headers_sealed_by, v3_id)
+       VALUES (?1, ?2, ?3, ?3, ?4, ?5)
        ON CONFLICT(slug) DO UPDATE SET config_json = excluded.config_json, updated_at = excluded.updated_at,
-         headers_sealed_by = excluded.headers_sealed_by`,
+         headers_sealed_by = excluded.headers_sealed_by WHERE definitions.v3_inline_session IS NULL
+       RETURNING slug`,
     slug,
     JSON.stringify(stored),
     now,
     headerSealState(stored),
-  );
+    newAgentId(),
+  ).toArray();
+  if (!saved.length) throw new ApiError(412, "definition_exists", `Definition '${slug}' already exists`);
   return { slug, config: await openConfigHeaders(t.env, tenantId, stored), updatedAt: now };
 }
 
@@ -396,7 +404,7 @@ export async function upsertDefinition(t: Tenant, slug: string, config: AgentUps
  * AgentDO still on code from before sealing could not open one). A row from before sealing is sealed in place
  * first (lazy migration, V2-L16), unless a write changed it meanwhile.
  */
-async function definitionForRpc(t: Tenant, tenantId: string, row: { slug: string; config_json: string; updated_at: number }): Promise<AgentUpsertInput> {
+export async function definitionForRpc(t: Tenant, tenantId: string, row: { slug: string; config_json: string; updated_at: number }): Promise<AgentUpsertInput> {
   const config = JSON.parse(row.config_json) as AgentUpsertInput;
   normalizeStoredToolLists(config);
   if (needsHeaderSealing(t.env, config)) {
@@ -422,26 +430,30 @@ export async function createDefinition(t: Tenant, slug: string, config: AgentUps
   if (existing.length) throw new ApiError(412, "definition_exists", `Definition '${slug}' already exists`);
   const now = Date.now();
   t.ctx.storage.sql.exec(
-    `INSERT INTO definitions (slug, config_json, created_at, updated_at, headers_sealed_by) VALUES (?1, ?2, ?3, ?3, ?4)`,
+    `INSERT INTO definitions (slug, config_json, created_at, updated_at, headers_sealed_by, v3_id) VALUES (?1, ?2, ?3, ?3, ?4, ?5)`,
     slug,
     JSON.stringify(stored),
     now,
     headerSealState(stored),
+    newAgentId(),
   );
   return { slug, config: await openConfigHeaders(t.env, tenantId, stored), updatedAt: now };
 }
 
-export async function getDefinition(t: Tenant, slug: string): Promise<{
+export type DefinitionBinding = { id: string; slug: string; name: string; revision: number };
+
+export async function getDefinition(t: Tenant, slug: string, includeBinding = false): Promise<{
     slug: string;
     config: AgentUpsertInput;
     createdAt: number;
     updatedAt: number;
+    binding?: DefinitionBinding;
   } | null> {
   const profile = readProfileOrNull(t);
   if (!profile) return null;
   const row = t.ctx.storage.sql
-    .exec<{ slug: string; config_json: string; created_at: number; updated_at: number }>(
-      `SELECT slug, config_json, created_at, updated_at FROM definitions WHERE slug = ?1 LIMIT 1`,
+    .exec<{ slug: string; config_json: string; created_at: number; updated_at: number; v3_id: string; v3_name: string | null }>(
+      `SELECT slug, config_json, created_at, updated_at, v3_id, v3_name FROM definitions WHERE slug = ?1 AND v3_inline_session IS NULL LIMIT 1`,
       slug,
     )
     .toArray()[0];
@@ -451,6 +463,7 @@ export async function getDefinition(t: Tenant, slug: string): Promise<{
     config: await definitionForRpc(t, profile.id, row),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
+    ...(includeBinding ? { binding: { id: row.v3_id, slug: row.slug, name: row.v3_name ?? row.slug, revision: row.updated_at } } : {}),
   };
 }
 
@@ -460,7 +473,7 @@ export async function listDefinitions(t: Tenant): Promise<
   const tenantId = requireProfile(t).id;
   const rows = t.ctx.storage.sql
     .exec<{ slug: string; config_json: string; created_at: number; updated_at: number }>(
-      `SELECT slug, config_json, created_at, updated_at FROM definitions ORDER BY slug ASC`,
+      `SELECT slug, config_json, created_at, updated_at FROM definitions WHERE v3_inline_session IS NULL ORDER BY slug ASC`,
     )
     .toArray();
   return Promise.all(rows.map(async (r) => ({
@@ -474,7 +487,7 @@ export async function listDefinitions(t: Tenant): Promise<
 export async function deleteDefinition(t: Tenant, slug: string): Promise<boolean> {
   requireProfile(t);
   return t.ctx.storage.sql
-    .exec<{ slug: string }>(`DELETE FROM definitions WHERE slug = ?1 RETURNING slug`, slug)
+    .exec<{ slug: string }>(`DELETE FROM definitions WHERE slug = ?1 AND v3_inline_session IS NULL RETURNING slug`, slug)
     .toArray().length > 0;
 }
 
@@ -538,7 +551,7 @@ export async function authorizeAndPrepareNewAgent(t: Tenant, params: PrepareAgen
   return prepareAgentUpsert(t, params, true);
 }
 
-export async function prepareAgentUpsert(t: Tenant, params: PrepareAgentParams, createOnly: boolean): Promise<PreparedAgent> {
+export async function prepareAgentUpsert(t: Tenant, params: PrepareAgentParams, createOnly: boolean, v3?: V3SessionOptions): Promise<PreparedAgent> {
   const profile = neverInitialized(t) ? null : readProfileOrNull(t);
   if (!profile) {
     throw new ApiError(401, "unauthorized", "Invalid API key");
@@ -568,6 +581,7 @@ export async function prepareAgentUpsert(t: Tenant, params: PrepareAgentParams, 
     }
     const callerAuth: AuthContext = tenantKeyAuth(verifiedKey.auth);
     assertScope(callerAuth, "agent:admin");
+    if (v3 && isInlineSession(v3.agentId)) assertScope(callerAuth, "*");
     if (params.preacquireRunId || typeof params.input.prompt === "string") {
       assertScope(callerAuth, "agent:run");
     }
@@ -580,29 +594,35 @@ export async function prepareAgentUpsert(t: Tenant, params: PrepareAgentParams, 
     allowAgentToken = canReceiveAgentToken(callerAuth);
   }
 
+  // Seal the inline defaults before claiming the key. The actual insert shares the index transaction.
+  const inline = v3 && isInlineSession(v3.agentId) ? await import("./v3.ts") : null;
+  const defaults = inline ? await inline.inlineDefaults(t, profile.id, params.input) : null;
   const settings = starterModelSettings(t, profile, params.defaultModel);
   let resolvedAgentId: string | undefined;
   const txResult = (() => {
     try {
       return t.ctx.storage.transactionSync(() => {
     let defCfg: AgentUpsertInput | null = null;
-    if (params.input.definition) {
+    let parent: { v3_id: string; slug: string; v3_name: string | null; updated_at: number } | undefined;
+    if (params.input.definition || v3?.agentId) {
       const defRow = t.ctx.storage.sql
-        .exec<{ config_json: string }>(
-          `SELECT config_json FROM definitions WHERE slug = ?1 LIMIT 1`,
-          params.input.definition,
+        .exec<{ config_json: string; v3_id: string; slug: string; v3_name: string | null; updated_at: number; v3_inline_session: string | null }>(
+          `SELECT config_json, v3_id, slug, v3_name, updated_at, v3_inline_session FROM definitions WHERE slug = ?1 LIMIT 1`,
+          params.input.definition ?? null,
         )
         .toArray()[0];
-      if (!defRow) {
+      if (!defRow || (v3 ? defRow.v3_id !== v3.agentId : defRow.v3_inline_session)) {
         throw new ApiError(
           404,
           "definition_not_found",
           `Definition '${params.input.definition}' not found`,
         );
       }
+      parent = defRow;
       defCfg = JSON.parse(defRow.config_json) as AgentUpsertInput;
       normalizeStoredToolLists(defCfg);
-      if (verifiedKey && referencesMcpCredential(defCfg)) assertCredentialConfig(tenantKeyAuth(verifiedKey.auth), defCfg);
+      if (v3?.withoutCredentials) assertNoStoredCredentials(defCfg);
+      if (verifiedKey && (v3 || referencesMcpCredential(defCfg))) assertCredentialConfig(tenantKeyAuth(verifiedKey.auth), defCfg);
     }
 
     const existing = resolveAgentSync(t, profile, params.key);
@@ -669,9 +689,12 @@ export async function prepareAgentUpsert(t: Tenant, params: PrepareAgentParams, 
       : null;
 
     const now = Date.now();
+    if (inline && defaults) parent = inline.createInlineAgent(t, agentId, defaults, now);
+    // The v3 binding is insert-only. A later PUT in v2 may change the applied definition but never ownership.
     t.ctx.storage.sql.exec(
-      `INSERT INTO agents_index (id, agent_key, token_hash, sealed_token, model, key_scope, repo_id, branch, definition_slug, features_json, created_at, updated_at, agent_key_lc)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12)
+      `INSERT INTO agents_index (id, agent_key, token_hash, sealed_token, model, key_scope, repo_id, branch, definition_slug, features_json, created_at, updated_at, agent_key_lc,
+           v3_agent_id, v3_slug, v3_name, v3_revision, v3_system, v3_request_hash, v3_pending)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12, ?13, ?14, ?15, ?16, COALESCE(?17, ${systemKeySql("?2")}), ?18, CASE WHEN ?18 IS NOT NULL THEN 1 END)
          ON CONFLICT(id) DO UPDATE SET
            key_scope = excluded.key_scope,
            repo_id = excluded.repo_id,
@@ -691,6 +714,12 @@ export async function prepareAgentUpsert(t: Tenant, params: PrepareAgentParams, 
       featuresJson,
       now,
       foldAgentKey(params.key),
+      parent?.v3_id ?? null,
+      parent?.slug ?? null,
+      parent?.v3_name ?? null,
+      parent?.updated_at ?? null,
+      v3 ? 0 : params.compatPut ? 1 : null,
+      v3?.requestHash ?? null,
     );
 
     if (params.compatPut) {
@@ -744,53 +773,64 @@ export async function prepareAgentUpsert(t: Tenant, params: PrepareAgentParams, 
       recordRefusalOnThrow(t, err, { origin: params.origin, runId: params.preacquireRunId, agentId: resolvedAgentId, entryKind: "agent" });
     }
   })();
-  if (txResult.slotAcquired && verifiedKey) recordFirstApiKeyRun(t, verifiedKey);
+  let openingProvider = false;
+  try {
+    if (txResult.slotAcquired && verifiedKey) recordFirstApiKeyRun(t, verifiedKey);
 
-  let prefetchedProvider: { model: string; keyScope?: string | null; credentials: ProviderCredentials | null } | undefined;
-  if (params.preacquireRunId || typeof params.input.prompt === "string") {
-    const row = txResult.sealedProviderRow;
-    try {
+    let prefetchedProvider: { model: string; keyScope?: string | null; credentials: ProviderCredentials | null } | undefined;
+    if (params.preacquireRunId || typeof params.input.prompt === "string") {
+      const row = txResult.sealedProviderRow;
+      openingProvider = true;
       prefetchedProvider = {
         model: txResult.concrete,
         keyScope: txResult.keyScope,
         credentials: row && await openProviderCredentials(t, row),
       };
-    } catch (err) {
-      if (txResult.slotAcquired && params.preacquireRunId) {
-        refundRunTokenSync(t);
-        await releaseSlot(t, params.preacquireRunId).catch(() => {});
-      }
-      throw err;
+      openingProvider = false;
     }
-  }
 
-  return {
-    tenantId: profile.id,
-    balanceUsd: profile.balanceUsd,
-    ...(typeof params.input.prompt === "string" ? { billing: billingSnapshot(t, profile, settings.starterCreditUsd, txResult.agentId) } : {}),
-    created: txResult.created,
-    agentId: txResult.agentId,
-    canReceiveAgentToken: allowAgentToken,
-    ...(allowAgentToken ? { sealedToken: txResult.sealedToken } : {}),
-    effectiveModel: txResult.concrete,
-    defaultModel: settings.defaultModel,
-    model: txResult.model,
-    ...(txResult.followsDefault && { followsDefault: true }),
-    keyScope: txResult.keyScope,
-    repoId: txResult.repoId,
-    lineage: txResult.lineage,
-    branch: txResult.branch,
-    definitionSlug: txResult.definitionSlug,
-    // Opened for the AgentDO it is copied into, which seals it again.
-    definitionConfig: txResult.defCfg && await openConfigHeaders(t.env, profile.id, txResult.defCfg),
-    slotAcquired: txResult.slotAcquired,
-    ...(txResult.activeBusyAgents !== undefined ? { activeBusyAgents: txResult.activeBusyAgents } : {}),
-    prefetchedProvider,
-    ...(verifiedKey ? { keyId: verifiedKey.auth.keyId } : {}),
-    credentialScopeChecked: true,
-    mcpCredentialScopeChecked: true,
-    githubCredentialScopeChecked: true,
-  };
+    return {
+      tenantId: profile.id,
+      balanceUsd: profile.balanceUsd,
+      ...(typeof params.input.prompt === "string" ? { billing: billingSnapshot(t, profile, settings.starterCreditUsd, txResult.agentId) } : {}),
+      created: txResult.created,
+      agentId: txResult.agentId,
+      canReceiveAgentToken: allowAgentToken,
+      ...(allowAgentToken ? { sealedToken: txResult.sealedToken } : {}),
+      effectiveModel: txResult.concrete,
+      defaultModel: settings.defaultModel,
+      model: txResult.model,
+      ...(txResult.followsDefault && { followsDefault: true }),
+      keyScope: txResult.keyScope,
+      repoId: txResult.repoId,
+      lineage: txResult.lineage,
+      branch: txResult.branch,
+      definitionSlug: txResult.definitionSlug,
+      // Opened for the AgentDO it is copied into, which seals it again.
+      definitionConfig: txResult.defCfg && await openConfigHeaders(t.env, profile.id, txResult.defCfg),
+      slotAcquired: txResult.slotAcquired,
+      ...(txResult.activeBusyAgents !== undefined ? { activeBusyAgents: txResult.activeBusyAgents } : {}),
+      prefetchedProvider,
+      ...(verifiedKey ? { keyId: verifiedKey.auth.keyId } : {}),
+      credentialScopeChecked: true,
+      mcpCredentialScopeChecked: true,
+      githubCredentialScopeChecked: true,
+    };
+  } catch (err) {
+    // The caller has no claim to clean up until this RPC returns. Only undo this
+    // unpublished creation, including its private inline parent, never a replacement.
+    if (v3) t.ctx.storage.transactionSync(() => {
+      const sql = t.ctx.storage.sql;
+      const claim = sql.exec("DELETE FROM agents_index WHERE id=? AND v3_request_hash=? AND v3_pending=1",
+        txResult.agentId, v3.requestHash);
+      if (claim.rowsWritten) sql.exec("DELETE FROM definitions WHERE v3_inline_session=?", txResult.agentId);
+    });
+    if ((v3 || openingProvider) && txResult.slotAcquired && params.preacquireRunId) {
+      refundRunTokenSync(t);
+      await releaseSlot(t, params.preacquireRunId).catch(() => {});
+    }
+    throw err;
+  }
 }
 
 /**
@@ -948,6 +988,8 @@ export async function prefetchProvider(t: Tenant, model: string, keyScope: strin
 }
 
 export async function upsertAgentIndex(t: Tenant, entry: {
+    system?: boolean;
+    binding?: DefinitionBinding;
     id: string;
     key: string;
     tokenHash: string;
@@ -960,9 +1002,14 @@ export async function upsertAgentIndex(t: Tenant, entry: {
   }): Promise<void> {
   requireProfile(t);
   const now = Date.now();
+  // Only trust the identity read with the config. A slug can be reused between the two RPCs.
+  // During a deferred rollout old AgentDOs also send untagged forks with the source's slug.
+  const binding = entry.system === false && entry.binding && entry.binding.slug === entry.definitionSlug && isAgentId(entry.binding.id)
+    ? entry.binding : undefined;
   t.ctx.storage.sql.exec(
-    `INSERT INTO agents_index (id, agent_key, token_hash, sealed_token, model, key_scope, repo_id, branch, definition_slug, created_at, updated_at, agent_key_lc)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?12)
+    `INSERT INTO agents_index (id, agent_key, token_hash, sealed_token, model, key_scope, repo_id, branch, definition_slug, created_at, updated_at, agent_key_lc,
+         v3_agent_id, v3_slug, v3_name, v3_revision, v3_system)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?12, ?13, ?14, ?15, ?16, COALESCE(?17, ${systemKeySql("?2")}))
        ON CONFLICT(id) DO UPDATE SET
          model = excluded.model,
          key_scope = CASE WHEN ?11 THEN excluded.key_scope ELSE agents_index.key_scope END,
@@ -982,6 +1029,11 @@ export async function upsertAgentIndex(t: Tenant, entry: {
     now,
     entry.keyScope === undefined ? 0 : 1,
     foldAgentKey(entry.key),
+    binding?.id ?? null,
+    binding?.slug ?? null,
+    binding?.name ?? null,
+    binding?.revision ?? null,
+    entry.system === false ? null : 1,
   );
 }
 
@@ -1186,6 +1238,8 @@ export async function listAgentsView(t: Tenant) {
  */
 export async function disableAgentChannels(t: Tenant, agentId: string): Promise<void> {
   if (!readProfileOrNull(t)) return;
+  // The deletion workflow has durably marked this session and will remove the row on completion.
+  t.ctx.storage.sql.exec("UPDATE agents_index SET v3_deleting=1 WHERE id=? AND v3_deleting IS NULL", agentId);
   disableAgentChannelsSync(t, agentId);
 }
 
@@ -1205,13 +1259,24 @@ export async function detachAgentHistoryStores(t: Tenant, agentId: string): Prom
   detachAgentHistoryStoresSync(t, agentId);
 }
 
-export async function deleteAgentIndex(t: Tenant, agentId: string): Promise<void> {
+export async function deleteAgentIndex(t: Tenant, agentId: string, cleanupInline = false): Promise<void> {
   if (!readProfileOrNull(t)) return;
   let drainPlan: DrainPlan | null = null;
   t.ctx.storage.transactionSync(() => {
     const sql = t.ctx.storage.sql;
     // Like usage and ledger records, runs_index (~250 B/row) survives deletion. Tenant purge is deferred to M10.
+    // Keep one binding for the remaining runs. Only a user purge can remove the newest
+    // indexed run while older ones survive, so check the last run by primary key first.
+    sql.exec(`INSERT INTO v3_deleted_sessions (session_id, agent_id, slug, name)
+      SELECT id, v3_agent_id, v3_slug, v3_name FROM agents_index a
+      WHERE id=? AND v3_agent_id IS NOT NULL AND last_run_id IS NOT NULL
+        AND (EXISTS (SELECT 1 FROM runs_index WHERE run_id=a.last_run_id AND agent_id=a.id)
+          OR EXISTS (SELECT 1 FROM runs_index WHERE agent_id=a.id))`, agentId);
     sql.exec("DELETE FROM agents_index WHERE id = ?", agentId);
+    // Failed create-only claim. Never remove an inline agent someone has already edited or reused.
+    if (cleanupInline) sql.exec(
+      `DELETE FROM definitions WHERE v3_inline_session=? AND v3_name=? AND created_at=updated_at
+       AND NOT EXISTS (SELECT 1 FROM agents_index WHERE v3_agent_id=definitions.v3_id)`, agentId, UNTITLED_AGENT);
     deleteDestination(sql, agentId);
     // The outbox reads calls from the agent. Its account deliveries can no longer be retried.
     const lost = sql.exec("DELETE FROM otel_outbox WHERE agent_id=?", agentId).rowsWritten;

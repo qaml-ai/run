@@ -768,6 +768,8 @@ describe("repo-scoped tokens E2E on Cloudflare camelFS backend", () => {
       "GET /.well-known/oauth-protected-resource/ops/mcp",
       "GET /.well-known/oauth-protected-resource/v2/mcp",
       "GET /v2/.well-known/oauth-protected-resource/mcp",
+      "GET /.well-known/oauth-protected-resource/v3/mcp",
+      "GET /v3/.well-known/oauth-protected-resource/mcp",
       "GET /.well-known/oauth-protected-resource/v2/agents/:idOrKey/mcp",
       "GET /v2/.well-known/oauth-protected-resource/agents/:idOrKey/mcp",
       "GET /v2/issuers/:id/.well-known/openid-configuration",
@@ -857,6 +859,11 @@ describe("repo-scoped tokens E2E on Cloudflare camelFS backend", () => {
       if (probe.method === "OPTIONS" || PUBLIC_METADATA_ROUTES.has(probe.routeKey)) {
         const unauthed = await req(probe.method, probe.path, null, hasBody ? {} : undefined);
         assert.equal(authed.status, unauthed.status, `${probe.routeKey}: repo token changed status (${authed.status} vs ${unauthed.status})`);
+        if (probe.method === "GET" && probe.path.includes("/v3/")) {
+          assert.equal(unauthed.status, 200);
+          assert.equal(authed.text, unauthed.text, "repo token changed public OAuth metadata");
+          assert.equal(new URL(JSON.parse(authed.text).resource).pathname, "/v3/mcp");
+        }
         continue;
       }
       assert.ok(

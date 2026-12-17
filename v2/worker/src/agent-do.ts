@@ -1,3 +1,5 @@
+import { getTenantStub } from "./tenant-rpc.ts";
+import { readSessionStatus } from "./v3/status.ts";
 import { DurableObject } from "cloudflare:workers";
 import { AlarmJobs } from "./lib/alarm-jobs.ts";
 import { singleFlight } from "./lib/reliable.ts";
@@ -170,6 +172,40 @@ export class AgentDO extends DurableObject<Env> {
   }
   undoApply(tenantId: string, id: string) { return lifecycle.undoApply(agent(this), tenantId, id); }
   initAgent(incoming: lifecycle.InitAgentIncoming, initialRun?: { input: StartRunInput; hints?: StartRunHints }): ReturnType<typeof lifecycle.initAgent> { return lifecycle.initAgent(agent(this), incoming, initialRun); }
+
+  // A create can lose the final TenantDO acknowledgement. Persist proof only after
+  // initialization (including any prompt) and the same credential checks as the Worker.
+  private initializingV3?: boolean;
+  async initV3Session(requestHash: string, ...args: Parameters<AgentDO["initAgent"]>) {
+    this.initializingV3 = true;
+    try {
+      const [incoming, initialRun] = args;
+      const result = await lifecycle.initAgent(agent(this), incoming, initialRun, undefined, async config => {
+        // Finish required attachments before executing a prompt. If the reply is
+        // lost, recovery must not need to replay either the prompt or attachment.
+        if (incoming.egressSecrets !== undefined || incoming.credentials !== undefined) {
+          const { assertCredentialsConfirmed } = await import("./credentials/native.ts");
+          assertCredentialsConfirmed(config, incoming.egressSecrets ?? [], incoming.credentials);
+        }
+        if (config.historyStores?.length) {
+          const { syncAgentHistoryStores } = await import("./agent/config-upsert.ts");
+          await syncAgentHistoryStores(this.env, config.tenantId, getTenantStub(this.env, config.tenantId),
+            config.id, config.key, undefined, config.historyStores);
+        }
+      });
+      this.ctx.storage.kv.put("v3:created", requestHash);
+      return result;
+    } finally {
+      this.initializingV3 = false;
+    }
+  }
+
+  // A lost RPC reply can arrive while init is still running. Neither publish nor roll back then.
+  async hasV3SessionReceipt(requestHash: string): Promise<boolean | null> {
+    if (this.initializingV3) return null;
+    return !this.destroying && this.ctx.storage.kv.get("v3:created") === requestHash;
+  }
+
   updateModelIfIdle(concreteModel: string, expectedModel: string, keyScope?: string | null, followsDefault?: boolean): Promise<{ model: string; keyScope?: string | null; changed: boolean }> { return lifecycle.updateModelIfIdle(agent(this), concreteModel, expectedModel, keyScope, followsDefault); }
   updateSpendLimitIfIdle(scope: { tenantId: string; agentId: string }, spendLimitUsd: number, expectedSpendLimitUsd: number) { return lifecycle.updateSpendLimitIfIdle(agent(this), scope, spendLimitUsd, expectedSpendLimitUsd); }
   seedFork(payload: Parameters<typeof lifecycle.seedFork>[1]): Promise<{ seeded: true }> { return lifecycle.seedFork(agent(this), payload); }
@@ -227,6 +263,7 @@ export class AgentDO extends DurableObject<Env> {
     return prepareRecordedCase(agent(this), tenantId, runId, cut, overrides);
   }
   getRun(runId: string, byIdempotencyKey = false, responseOffset?: number): Promise<RunRecord> { return runs.getRun(agent(this), runId, byIdempotencyKey, responseOffset); }
+  async getSessionStatus() { return readSessionStatus(agent(this)); }
   getRunState(opts?: { since?: string }): Promise<runs.RunStateRead> { return runs.getRunState(agent(this), opts); }
   getRunRepoCommits(runIds: string[]): Promise<Record<string, string>> { return runs.getRunRepoCommits(agent(this), runIds); }
   getRunsWithPendingInputs(): Promise<RunRecord[]> { return runs.getRunsWithPendingInputs(agent(this)); }
@@ -251,6 +288,8 @@ export class AgentDO extends DurableObject<Env> {
   compactHistory(body?: Parameters<typeof history.compactHistory>[1]): ReturnType<typeof history.compactHistory> { return history.compactHistory(agent(this), body); }
   resetContext(body?: Parameters<typeof history.resetContext>[1]): ReturnType<typeof history.resetContext> { return history.resetContext(agent(this), body); }
   forkAgent(body?: Parameters<typeof history.forkAgent>[1]): ReturnType<typeof history.forkAgent> { return history.forkAgent(agent(this), body); }
+  // A separate RPC makes an older, deferred AgentDO fail closed instead of ignoring an extra argument.
+  forkSessionWithoutCredentials(body?: Parameters<typeof history.forkAgent>[1]) { return history.forkAgent(agent(this), body, true); }
   respondToInput(inputId: string, body?: { approved?: boolean; answer?: unknown; wait?: boolean; actor?: string; message?: string }, trustedResponder = false, onBehalfOf?: string): Promise<RunRecord> { return runs.respondToInput(agent(this), inputId, body, trustedResponder, onBehalfOf); }
   listSchedules(): Promise<{ schedules: ScheduleRecord[] }> { return schedules.listSchedules(agent(this)); }
   createSchedule(body: Parameters<typeof schedules.createSchedule>[1]): Promise<ScheduleRecord> { return schedules.createSchedule(agent(this), body); }

@@ -1,0 +1,268 @@
+import type { Context } from "hono";
+import { startAgentRun } from "../agent-run-start.ts";
+import { getAgentStub } from "../agent/shared.ts";
+import { readAgentView } from "../agent/view.ts";
+import { assertTenantScope, authenticateRequest, parseRequestCredentials } from "../auth.ts";
+import { assertCredentialConfig } from "../credentials/native.ts";
+import { randomId, sha256Hex } from "../crypto.ts";
+import { upsertDefinitionFor } from "../definitions.ts";
+import type { upsertKeyedAgent } from "../index.ts";
+import { toApiErrorResponse } from "../lib/api-error-response.ts";
+import { canonicalJson } from "../lib/config-hash.ts";
+import { apiError } from "../lib/error-codes.ts";
+import { referencesGitHubCredential } from "../lib/github-repos.ts";
+import { mapWithConcurrency } from "../lib/reliable.ts";
+import { publicRunRecord, redactDefinition } from "../lib/redact.ts";
+import { assertScope, hasScope } from "../lib/scopes.ts";
+import { queryRuns, summarizeRuns } from "../runs-observability.ts";
+import { getTenantStub } from "../tenant-rpc.ts";
+import { extractApiError, type AgentUpsertInput, type AuthContext, type Env, type StartRunInput } from "../types.ts";
+import { v3Routes, type V3Operation } from "../v3-routes.ts";
+import { AGENT_PREFIX, isAgentId, isInlineSession, STATUS, storedErrorCode, UNASSIGNED, V3_SEGMENT } from "./model.ts";
+import { liveSessionStatus } from "./status-rpc.ts";
+import { project, projectResponse } from "./wire.ts";
+
+type Ctx = Context<{ Bindings: Env }>;
+type Tenant = ReturnType<typeof getTenantStub>;
+type Core = {
+  upsertKeyedAgent: typeof upsertKeyedAgent;
+  readOptionalJson<T extends object>(c: Context, required?: boolean): Promise<T>;
+  assertPublicAgentConfig(config: AgentUpsertInput): void;
+  dispatch(request: Request, oauth?: AuthContext): Response | Promise<Response>;
+};
+
+function invalid(message: string): never { throw apiError("invalid_request", message); }
+
+function nonempty(value: unknown, field: string) {
+  if (typeof value !== "string" || !value.trim()) invalid(`${field} must be a nonempty string`);
+  return value.trim();
+}
+
+function segment(value: string) {
+  if (!V3_SEGMENT.test(value)) invalid("Invalid path parameter");
+  return encodeURIComponent(value);
+}
+
+function agentPermission(auth: AuthContext) {
+  // The stored agent:* namespace always acts on a session. Never reinterpret it as definition rights.
+  assertTenantScope(auth, auth.kind === "oauth" ? "agents" : "*");
+}
+
+function withoutCredentials(auth: AuthContext) {
+  return auth.kind === "oauth" && !hasScope(auth, "credential:write");
+}
+
+async function findAgent(tenant: Tenant, ref: string) {
+  const agent = await tenant.getV3Agent(ref);
+  if (!agent) throw apiError("definition_not_found", "Definition not found");
+  return agent;
+}
+
+async function agents(c: Ctx, op: V3Operation, auth: AuthContext, tenant: Tenant, core: Core) {
+  agentPermission(auth);
+  const ref = c.req.param("agent");
+  if (op === "list_agents") return c.json({ agents: (await tenant.listV3Agents()).map(redactDefinition) });
+  if (op === "get_agent") return c.json(redactDefinition(await findAgent(tenant, ref!)));
+  if (op === "delete_agent") {
+    if (!await tenant.deleteV3Agent(ref!, withoutCredentials(auth))) throw apiError("definition_not_found", "Definition not found");
+    return c.json({ deleted: true });
+  }
+  const { slug: alias, name, id, config, ...fields } = await core.readOptionalJson<Record<string, unknown>>(c, true);
+  const previous = ref ? await findAgent(tenant, ref) : null;
+  const slug = previous?.slug ?? nonempty(alias, "slug");
+  if (typeof alias === "string" && alias.trim() !== alias) invalid("Slug cannot start or end with whitespace");
+  segment(slug);
+  if (!previous && (slug.startsWith(AGENT_PREFIX) || slug === UNASSIGNED)) invalid("Reserved slug");
+  if (id !== undefined || (alias !== undefined && alias !== slug)) invalid("ID and slug are immutable");
+  if (config !== undefined && (!config || typeof config !== "object" || Array.isArray(config) || Object.keys(fields).length)) {
+    invalid("Supply defaults either as config or as top-level fields");
+  }
+  if (op === "update_agent" && previous && name !== undefined && !config && !Object.keys(fields).length) {
+    return c.json(redactDefinition(await tenant.renameV3Agent(previous.id, nonempty(name, "name"))));
+  }
+  const input: AgentUpsertInput = {
+    ...(op === "update_agent" ? previous?.config : {}),
+    ...(config ?? fields),
+  };
+  if (input.definition !== undefined) invalid("Nested definitions are unsupported");
+  core.assertPublicAgentConfig(input);
+  const saved = await upsertDefinitionFor(c.env, auth, slug, input, {
+    v3: {
+      id: previous?.id, updatedAt: previous?.updatedAt, withoutCredentials: withoutCredentials(auth),
+      name: name === undefined ? undefined : nonempty(name, "name"),
+    },
+  });
+  return c.json(saved, previous ? 200 : 201);
+}
+
+async function listSessions(c: Ctx, auth: AuthContext, tenant: Tenant) {
+  assertTenantScope(auth, "agent:read");
+  const { limit, agent, cursor, includeSystem, state, status } = c.req.query();
+  if (limit !== undefined && (!/^\d+$/.test(limit) || !Number.isSafeInteger(+limit) || +limit < 1)) invalid("Invalid limit");
+  if (includeSystem !== undefined && !["true", "false", "1", "0"].includes(includeSystem)) invalid("Invalid includeSystem");
+  if (status !== undefined) invalid("Use state to filter sessions");
+  if (state !== undefined && !Object.values(STATUS).some(value => value === state)) invalid("Invalid state");
+  const page = await tenant.listV3Sessions({
+    agent, cursor, limit: limit ? Number(limit) : undefined, includeSystem: includeSystem === "true" || includeSystem === "1",
+  });
+  // Filter within the cursor window. Sparse matches can yield an empty page with a continuation.
+  const sessions = await mapWithConcurrency(page.sessions, 6, async ({ live, ...session }) => ({
+    ...session, state: live ? await liveSessionStatus(getAgentStub(c.env, session.id)) : STATUS.idle,
+  }));
+  return c.json({ sessions: sessions.filter(s => !state || s.state === state), nextCursor: page.nextCursor });
+}
+
+async function boundSession(tenant: Tenant, auth: AuthContext, ref: string) {
+  // Resolve only the bearer's own row. A foreign key and a nonexistent key give the same answer.
+  const row = await tenant.getV3Session(auth.kind === "agent" ? auth.agentId! : ref);
+  if (auth.kind === "agent" && (row?.id !== auth.agentId || (row?.id !== ref && row?.key !== ref))) {
+    throw apiError("forbidden", "Token is scoped to a different session");
+  }
+  if (!row) throw apiError("agent_not_found", "Agent not found");
+  return row;
+}
+
+async function getSession(c: Ctx, auth: AuthContext, tenant: Tenant) {
+  assertScope(auth, "agent:read");
+  const row = await boundSession(tenant, auth, c.req.param("session")!);
+  const { requestHash: _, ...session } = row;
+  const stub = getAgentStub(c.env, row.id);
+  const state = await liveSessionStatus(stub);
+  if (state === STATUS.deleting) return c.json({ ...session, state });
+  const profile = await tenant.getProfile(row.id);
+  const { definition: _slug, ...view } = await readAgentView(c.env, stub, {
+    defaultModel: profile?.effectiveDefaultModel ?? profile?.defaultModel,
+  });
+  return c.json({ ...session, ...project(view, session), state });
+}
+
+async function createSession(c: Ctx, auth: AuthContext, tenant: Tenant, core: Core) {
+  assertTenantScope(auth, "agent:admin");
+  const body = await core.readOptionalJson<AgentUpsertInput & { key?: string; agent?: string }>(c);
+  const { key: supplied, agent, ...input } = body;
+  if (input.definition !== undefined) invalid("Specify a reusable configuration with the definition reference");
+  if (isInlineSession(agent)) agentPermission(auth);
+  if (input.prompt !== undefined) assertScope(auth, "agent:run");
+  core.assertPublicAgentConfig(input);
+  if (auth.kind === "oauth") {
+    assertCredentialConfig(auth, input);
+    if (referencesGitHubCredential(input.githubRepos)) assertTenantScope(auth, "credential:write");
+  }
+  const retryKey = c.req.header("Idempotency-Key") ?? input.idempotencyKey;
+  if (retryKey !== undefined) nonempty(retryKey, "Idempotency-Key");
+  const key = supplied !== undefined ? nonempty(supplied, "key") :
+    retryKey ? "session-" + await sha256Hex(retryKey) : randomId("session", 12);
+  segment(key);
+  const requestHash = await sha256Hex(canonicalJson(body));
+  const parent = isInlineSession(agent) ? null : await findAgent(tenant, nonempty(agent, "agent"));
+  if (parent) input.definition = parent.slug;
+  const creds = auth.kind === "oauth"
+    ? { kind: "oauth" as const, tenantId: auth.tenantId, grantId: auth.keyId! }
+    : await parseRequestCredentials(c.env, c.req.raw);
+  let created;
+  try {
+    created = await core.upsertKeyedAgent(c.env, c.executionCtx, creds, key, input, {
+      createOnly: true, v3: { agentId: parent?.id, requestHash, withoutCredentials: withoutCredentials(auth) },
+    });
+  } catch (err) {
+    // The claim and the inline parent are one TenantDO transaction. Never replay a prompt, mutate
+    // a session, or re-export its token on a retry.
+    if (extractApiError(err)?.code !== "agent_exists") throw err;
+    const row = await tenant.getV3Session(key);
+    if (!row || row.key !== key || row.requestHash !== requestHash || (parent && row.agentId !== parent.id)) {
+      throw apiError("idempotency_conflict", "Key already used for another creation request");
+    }
+    const { requestHash: _, ...session } = row;
+    return c.json({ ...session, state: await liveSessionStatus(getAgentStub(c.env, row.id)), created: false });
+  }
+  const row = await tenant.getV3Session(created.body.id);
+  if (!row) throw apiError("agent_not_found", "Agent not found");
+  const { requestHash: _, ...session } = row;
+  const state = await liveSessionStatus(getAgentStub(c.env, row.id));
+  return c.json({ ...session, ...project(created.body, session), state }, created.status);
+}
+
+async function indexedRuns(c: Ctx, auth: AuthContext, summary: boolean) {
+  assertTenantScope(auth, "agent:read");
+  const { session, agent, agentSlug, agentId, ...filters } = c.req.query();
+  if (filters.definitionSlug !== undefined || filters.groupBy === "agent") invalid("Use session for a run's owner and agent for the slug");
+  if (agent !== undefined && agentSlug !== undefined && agent !== agentSlug) invalid("Conflicting slug filters");
+  if (agentId !== undefined && !isAgentId(agentId)) invalid("Invalid agent ID");
+  if (session !== undefined) filters.agent = session;
+  if (agent !== undefined || agentSlug !== undefined) filters.definitionSlug = agent ?? agentSlug!;
+  if (filters.errorCode) filters.errorCode = storedErrorCode(filters.errorCode);
+  if (filters.groupBy === "session") filters.groupBy = "agent";
+  const read = summary ? summarizeRuns : queryRuns;
+  return c.json(project(await read(c.env, auth.tenantId, filters, { publicOrigin: c.req.url, v3: { agentId } })));
+}
+
+async function perform(c: Ctx, op: V3Operation, core: Core): Promise<Response> {
+  const auth = await authenticateRequest(c.env, c.req.raw);
+  // v2 tenant keys scoped to agent:* have no session binding. They cannot select an
+  // arbitrary session in v3. OAuth's explicit team grant and verified team keys retain access.
+  if (auth.kind === "repo") throw apiError("forbidden", "Repository tokens cannot access this endpoint");
+  if (auth.kind === "tenant" && op !== "run_stateless" && !hasScope(auth, "*")) {
+    throw apiError("forbidden", "Use a team key or a token bound to the requested session");
+  }
+  const tenant = getTenantStub(c.env, auth.tenantId);
+  const [method, template] = v3Routes[op];
+  if (template.startsWith("/v3/agents")) return agents(c, op, auth, tenant, core);
+  if (op === "list_sessions") return listSessions(c, auth, tenant);
+  if (op === "get_session") return getSession(c, auth, tenant);
+  if (op === "create_session") return createSession(c, auth, tenant, core);
+
+  if (op === "list_runs" || op === "summarize_runs") return indexedRuns(c, auth, op === "summarize_runs");
+
+  let session = c.req.param("session");
+  const runId = c.req.param("runId");
+  if (!session && runId) {
+    assertScope(auth, method === "GET" ? "agent:read" : "agent:run");
+    // A session bearer never uses the tenant-wide index, even to discover a sibling's run.
+    session = (auth.kind === "agent" ? auth.agentId : await tenant.v3RunSession(runId)) ?? undefined;
+    if (!session) throw apiError("run_not_found", "Run not found");
+  }
+  const returnsRun = op === "start_run" || op === "send_message" || op === "list_session_runs"
+    || op === "get_run" || op === "get_session_run" || op === "cancel_run" || op === "cancel_session_run"
+    || op === "list_inputs" || op === "answer_input";
+  const owner = session && (returnsRun || (auth.kind === "agent" && session !== auth.agentId))
+    ? await boundSession(tenant, auth, session) : undefined;
+  if (owner) session = owner.id;
+  if (op === "start_run" || op === "send_message") {
+    assertScope(auth, "agent:run");
+    const input = await core.readOptionalJson<StartRunInput>(c, true);
+    if (input.origin !== undefined || input.channelWatch !== undefined) invalid("Channel fields are internal");
+    const creds = auth.kind === "oauth"
+      ? { kind: "oauth" as const, tenantId: auth.tenantId, grantId: auth.keyId! }
+      : await parseRequestCredentials(c.env, c.req.raw);
+    if (creds.kind === "admin" || creds.kind === "repo") throw apiError("forbidden", "A session or tenant bearer is required");
+    const run = await startAgentRun(c.env, c.executionCtx, creds, session!, input);
+    return c.json(project(publicRunRecord(run), owner), run.status === "queued" && run.queuedAt !== undefined ? 202 : 200);
+  }
+
+  // Reuse the v2 handlers with a fixed route template and the original bearer. Never forward
+  // arbitrary paths, operator headers, query tokens, or stream negotiation to the inner request.
+  const url = new URL(c.req.url);
+  const calls = op === "list_calls" || op === "list_session_calls";
+  const path = template.replace("/v3/sessions/:session", "/v2/agents/:session")
+    .replace("/v3/runs/:runId", "/v2/agents/:session/runs/:runId")
+    .replace("/v3/runs", "/v2/runs");
+  url.pathname = (calls ? path.slice(0, -"/calls".length) : path)
+    .replace(/:(\w+)/g, (_, name) => segment(name === "session" ? session! : c.req.param(name)!));
+  const q = url.searchParams;
+  q.delete("token");
+  if (calls) q.set("include", "responses");
+  const headers = { authorization: c.req.header("authorization")!, "content-type": "application/json" };
+  const response = await core.dispatch(new Request(url, {
+    method, headers, signal: c.req.raw.signal, body: method === "GET" ? undefined : c.req.raw.body,
+  }), auth.kind === "oauth" ? auth : undefined);
+  return projectResponse(response, calls ? Number(q.get("responseOffset")) : undefined, auth.kind === "oauth", owner);
+}
+
+export async function handleV3(c: Ctx, op: V3Operation, core: Core) {
+  try {
+    return await perform(c, op, core);
+  } catch (error) {
+    if (!(error instanceof Error)) throw error;
+    return projectResponse(toApiErrorResponse(error));
+  }
+}

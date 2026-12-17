@@ -39,10 +39,10 @@ function resolveRedirectTarget(configured: string | undefined, requestUrl: strin
   }
   return fallback;
 }
-const v2PathPrefixes = ["/v2", "/anthropic/v1", "/openai/v1", "/agentcore"];
+const apiPathPrefixes = ["/v2", "/v3", "/anthropic/v1", "/openai/v1", "/agentcore"];
 
-function isV2Path(pathname: string): boolean {
-  return v2PathPrefixes.some((prefix) => pathname === prefix || pathname.startsWith(prefix + "/"));
+function isApiPath(pathname: string): boolean {
+  return apiPathPrefixes.some((prefix) => pathname === prefix || pathname.startsWith(prefix + "/"));
 }
 
 function parseTenantIdFromApiKey(apiKey: string | undefined): string | undefined {
@@ -205,10 +205,10 @@ export default {
     if (hostname === primary && pathname === SCAN_LOGIN_MCP_PATH) {
       return handleScanLoginMcpRequest(request, env);
     }
-    // The v2 API and its compatibility APIs (Claude Managed Agents, OpenAI Agents, AWS Bedrock AgentCore) on every
+    // Native v2 and v3 and the compatibility APIs (Claude Managed Agents, OpenAI Agents, AWS Bedrock AgentCore) on every
     // public hostname. Forward with the host, path and body unchanged (SigV4-signed AgentCore requests keep verifying),
     // minus the internal headers only the ingress may set.
-    if (isApiHost(hostname) && isV2Path(pathname)) {
+    if (isApiHost(hostname) && isApiPath(pathname)) {
       return env.V2.fetch(withoutInternalHeaders(request));
     }
     // V2-L1: keep existing external webhook URLs usable after migration.

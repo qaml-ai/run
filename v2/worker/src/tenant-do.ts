@@ -33,7 +33,7 @@ import * as admissionQueue from "./tenant/admission-queue.ts";
 import type * as users from "./tenant/users.ts";
 import type * as goals from "./tenant/goals.ts";
 import * as agents from "./tenant/agents.ts";
-import * as channels from "./tenant/channels.ts";
+import type * as channels from "./tenant/channels.ts";
 import * as cmaEndpoints from "./tenant/cma-webhooks.ts";
 import * as compat from "./tenant/compat.ts";
 import * as invites from "./tenant/team-invites.ts";
@@ -49,6 +49,11 @@ import * as runtime from "./tenant/runtime.ts";
 import * as swarms from "./tenant/swarms.ts";
 import * as taskControl from "./tenant/task-control.ts";
 import * as voice from "./tenant/voice.ts";
+import type * as v3 from "./tenant/v3.ts";
+
+// Neither channel delivery nor v3 projections belong on the tenant signup path.
+const loadChannels = () => import("./tenant/channels.ts");
+const loadV3 = () => import("./tenant/v3.ts");
 
 export { getTenantStub } from "./tenant-rpc.ts";
 export { type TenantProfile, type BillingMode, type OpsAuditEntry, type ApiKeyView, type AgentIndexEntry, type RepoRecord, type RepoTokenView, type VerifiedRepoToken, type CreateRepoTokenInput, type RevokeRepoTokenResult, type WebhookView, type WebhookCreateResult, type WebhookDelivery, type WebhookDeliveryResult, type WebhookPatch, type WebhookTargetRecord, type ChannelView, type ChannelInternalRecord, type ChannelCreateInput, type ChannelAdapterRecord, type V1MigrationClaim, type V1MigrationNoticeEntry, type V1MigrationNotice, CONSOLE_ACCOUNTS_DO_NAME, type FirstApiRun, type OpsRegisteredTenant, type TenantOpsSnapshot, type OpsWindowStats, type OpsRollupWindow, type OpsRollupCapture, platformCreditReserve, assertByokInfraFunds, isScanLoginTenantId, TENANT_ABUSE_JOB, TENANT_PENDING_COSTS_JOB, TENANT_COMPAT_TIMERS_JOB, TENANT_WEBHOOK_OUTBOX_JOB, TENANT_ADMISSION_QUEUE_JOB, TENANT_REPO_DELETIONS_JOB, TENANT_ALARM_JOBS, type TenantAlarmJobId } from "./tenant/shared.ts";
@@ -357,9 +362,23 @@ export class TenantDO extends DurableObject<Env> {
     const { changeDefinition } = await import("./tenant/definition-improvement.ts");
     return changeDefinition(tenant(this), slug, id);
   }
+  async getV3Agent(ref: string) { return (await loadV3()).getV3Agent(tenant(this), ref); }
+  async listV3Agents() { return (await loadV3()).listV3Agents(tenant(this)); }
+  async renameV3Agent(id: string, name: string) { return (await loadV3()).renameV3Agent(tenant(this), id, name); }
+  async saveV3Agent(slug: string, config: AgentUpsertInput, opts: v3.V3AgentOptions) { return (await loadV3()).saveV3Agent(tenant(this), slug, config, opts); }
+  async deleteV3Agent(ref: string, withoutCredentials = true) { return (await loadV3()).deleteV3Agent(tenant(this), ref, withoutCredentials); }
+  async completeV3Session(id: string, requestHash: string) {
+    return (await loadV3()).completeV3Session(tenant(this), id, requestHash);
+  }
+  async getV3Session(idOrKey: string) { return (await loadV3()).getV3Session(tenant(this), idOrKey); }
+  async listV3Sessions(opts: v3.V3ListOptions) { return (await loadV3()).listV3Sessions(tenant(this), opts); }
+  async v3RunSession(runId: string) { return (await loadV3()).v3RunSession(tenant(this), runId); }
+  authorizeAndPrepareSession(params: PrepareAgentParams, opts: v3.V3SessionOptions): Promise<PreparedAgent> {
+    return agents.prepareAgentUpsert(tenant(this), params, true, opts);
+  }
   upsertDefinition(slug: string, config: AgentUpsertInput): Promise<{ slug: string; config: AgentUpsertInput; updatedAt: number }> { return agents.upsertDefinition(tenant(this), slug, config); }
   createDefinition(slug: string, config: AgentUpsertInput): Promise<{ slug: string; config: AgentUpsertInput; updatedAt: number }> { return agents.createDefinition(tenant(this), slug, config); }
-  getDefinition(slug: string): ReturnType<typeof agents.getDefinition> { return agents.getDefinition(tenant(this), slug); }
+  getDefinition(slug: string, includeBinding = false): ReturnType<typeof agents.getDefinition> { return agents.getDefinition(tenant(this), slug, includeBinding); }
   listDefinitions(): ReturnType<typeof agents.listDefinitions> { return agents.listDefinitions(tenant(this)); }
   deleteDefinition(slug: string): Promise<boolean> { return agents.deleteDefinition(tenant(this), slug); }
   compatPut(namespace: string, id: string, doc: Record<string, unknown>, parent?: string | null, opts?: { ifAbsent?: boolean; createdAt?: number }): Promise<{ createdAt: number; updatedAt: number; written: boolean }> { return compat.compatPut(tenant(this), namespace, id, doc, parent, opts); }
@@ -399,7 +418,14 @@ export class TenantDO extends DurableObject<Env> {
   deleteSwarmIndex(swarmId: string): ReturnType<typeof swarms.deleteSwarmIndex> { return swarms.deleteSwarmIndex(tenant(this), swarmId); }
   /** Running and queued runs' agents and running swarms, for the `cancel_all` kill switch (task-control.ts). */
   listActiveWork(opts?: { afterAgentId?: string }): Promise<taskControl.ActiveWork> { return taskControl.listActiveWork(tenant(this), opts); }
-  async markWorkflowAgent(agentId: string): Promise<void> { taskControl.markWorkflowAgent(tenant(this), agentId); }
+  async markWorkflowAgent(agentId: string, mark?: string): Promise<void> {
+    this.ensureSql();
+    taskControl.markWorkflowAgent(tenant(this), agentId, mark);
+  }
+  async workflowsIdle(agentId: string, mark: string): Promise<void> {
+    this.ensureSql();
+    taskControl.workflowsIdle(tenant(this), agentId, mark);
+  }
   async clearWorkflowAgents(agentIds: string[], listedAt: number): Promise<void> { taskControl.clearWorkflowAgents(tenant(this), agentIds, listedAt); }
   /** The sealed task notification secret (lib/task-notify.ts), created on first use. */
   getTaskNotifySecret(): Promise<string> { return taskControl.getTaskNotifySecret(tenant(this)); }
@@ -484,6 +510,14 @@ export class TenantDO extends DurableObject<Env> {
     const { summarize } = await import("./tenant/runs-index.ts");
     return summarize(this.ctx.storage.sql, query);
   }
+  async v3QueryRuns(query: RunsListQuery) {
+    accounts.requireProfile(tenant(this));
+    return (await import("./tenant/runs-index.ts")).listRuns(this.ctx.storage.sql, query, true);
+  }
+  async v3SummarizeRuns(query: RunsSummaryQuery) {
+    accounts.requireProfile(tenant(this));
+    return (await import("./tenant/runs-index.ts")).summarize(this.ctx.storage.sql, query, true);
+  }
   async otelExport(action: "get" | "set" | "delete" | "test", agentId?: string, input?: unknown) {
     return (await import("./tenant/otel.ts")).otelExport(tenant(this), action, agentId, input);
   }
@@ -495,7 +529,7 @@ export class TenantDO extends DurableObject<Env> {
   listAgentsView() { return agents.listAgentsView(tenant(this)); }
   disableAgentChannels(agentId: string): Promise<void> { return agents.disableAgentChannels(tenant(this), agentId); }
   detachAgentHistoryStores(agentId: string): Promise<void> { return agents.detachAgentHistoryStores(tenant(this), agentId); }
-  deleteAgentIndex(agentId: string): Promise<void> { return agents.deleteAgentIndex(tenant(this), agentId); }
+  deleteAgentIndex(agentId: string, cleanupInline?: boolean): Promise<void> { return agents.deleteAgentIndex(tenant(this), agentId, cleanupInline); }
   async cleanupEphemeralAgent(agentId: string): Promise<ReturnType<typeof repos.deleteAgentOwnedRepos>> {
     await agents.deleteAgentIndex(tenant(this), agentId);
     return repos.deleteAgentOwnedRepos(tenant(this), agentId);
@@ -540,22 +574,22 @@ export class TenantDO extends DurableObject<Env> {
   }
   // An older TenantDO would silently create a v2 subscription.
   createVersionedWebhook(input: Parameters<typeof channels.createWebhook>[1]): Promise<WebhookCreateResult> { return this.createWebhook(input); }
-  createWebhook(input: Parameters<typeof channels.createWebhook>[1]): Promise<WebhookCreateResult> { return channels.createWebhook(tenant(this), input); }
-  listWebhooks(): Promise<WebhookView[]> { return channels.listWebhooks(tenant(this)); }
-  updateWebhook(webhookId: string, patch: WebhookPatch): Promise<WebhookView | null> { return channels.updateWebhook(tenant(this), webhookId, patch); }
-  recordWebhookDeliveries(results: WebhookDeliveryResult[]): Promise<void> { return channels.recordWebhookDeliveries(tenant(this), results); }
+  async createWebhook(input: Parameters<typeof channels.createWebhook>[1]): Promise<WebhookCreateResult> { return (await loadChannels()).createWebhook(tenant(this), input); }
+  async listWebhooks(): Promise<WebhookView[]> { return (await loadChannels()).listWebhooks(tenant(this)); }
+  async updateWebhook(webhookId: string, patch: WebhookPatch): Promise<WebhookView | null> { return (await loadChannels()).updateWebhook(tenant(this), webhookId, patch); }
+  async recordWebhookDeliveries(results: WebhookDeliveryResult[]): Promise<void> { return (await loadChannels()).recordWebhookDeliveries(tenant(this), results); }
   // Old outbox consumers must retry instead of sending v2 bodies or acknowledging a skipped v3 delivery.
   async listEnabledWebhookTargets(supports?: "v3"): Promise<WebhookTargetRecord[]> {
-    const hooks = await channels.listEnabledWebhookTargets(tenant(this));
+    const hooks = await (await loadChannels()).listEnabledWebhookTargets(tenant(this));
     if (!supports && hooks.some(h => h.schemaVersion === "v3")) throw apiError("do_update_pending", "Webhook sender is updating");
     return hooks;
   }
   async getWebhookTarget(webhookId: string, supports?: "v3"): Promise<(WebhookTargetRecord & { enabled: boolean }) | null> {
-    const hook = await channels.getWebhookTarget(tenant(this), webhookId);
+    const hook = await (await loadChannels()).getWebhookTarget(tenant(this), webhookId);
     if (!supports && hook?.schemaVersion === "v3") throw apiError("do_update_pending", "Webhook sender is updating");
     return hook;
   }
-  deleteWebhook(webhookId: string): Promise<boolean> { return channels.deleteWebhook(tenant(this), webhookId); }
+  async deleteWebhook(webhookId: string): Promise<boolean> { return (await loadChannels()).deleteWebhook(tenant(this), webhookId); }
   createCmaWebhookEndpoint(input: Parameters<typeof cmaEndpoints.createCmaWebhookEndpoint>[1]) { return cmaEndpoints.createCmaWebhookEndpoint(tenant(this), input); }
   listCmaWebhookEndpoints(): Promise<cmaWebhooks.CmaWebhookEndpointView[]> { return cmaEndpoints.listCmaWebhookEndpoints(tenant(this)); }
   getCmaWebhookEndpoint(id: string): Promise<cmaWebhooks.CmaWebhookEndpointView | null> { return cmaEndpoints.getCmaWebhookEndpoint(tenant(this), id); }
@@ -569,21 +603,21 @@ export class TenantDO extends DurableObject<Env> {
     return (await import("./tenant/repo-events.ts")).emitRepoEvents(tenant(this), events, runtime.neverInitialized, accounts.readProfileOrNull, cmaEndpoints.kickTenantWebhookOutbox);
   }
   enqueueWebhookDelivery(message: Extract<QueueMessagePayload, { kind: "webhook" }>, required: boolean | "server_errors" = "server_errors"): Promise<{ id: string }> { return cmaEndpoints.enqueueWebhookDelivery(tenant(this), message, required); }
-  createRoutedChannel(input: ChannelCreateInput): Promise<ChannelView> { return channels.createRoutedChannel(tenant(this), input); }
-  deleteRoutedChannel(channelId: string): Promise<boolean> { return channels.deleteRoutedChannel(tenant(this), channelId); }
-  createChannel(input: ChannelCreateInput): Promise<ChannelView> { return channels.createChannel(tenant(this), input); }
-  listChannels(): Promise<ChannelView[]> { return channels.listChannels(tenant(this)); }
-  getChannel(channelId: string): Promise<ChannelView | null> { return channels.getChannel(tenant(this), channelId); }
-  getChannelInternal(channelId: string): Promise<ChannelInternalRecord | null> { return channels.getChannelInternal(tenant(this), channelId); }
-  getChannelRuntime(channelId: string): Promise<ChannelRuntimeConfig | null> { return channels.getChannelRuntime(tenant(this), channelId); }
-  updateChannel(channelId: string, patch: Parameters<typeof channels.updateChannel>[2]): ReturnType<typeof channels.updateChannel> { return channels.updateChannel(tenant(this), channelId, patch); }
-  replaceChannelSecret(channelId: string, sealedSecret: string): Promise<{ view: ChannelView; runtime: ChannelRuntimeConfig } | null> { return channels.replaceChannelSecret(tenant(this), channelId, sealedSecret); }
-  setChannelOwner(channelId: string, owner: string | null): Promise<void> { return channels.setChannelOwner(tenant(this), channelId, owner); }
-  setChannelStatus(channelId: string, status: ChannelRuntimeConfig["status"], reason: string | null): Promise<void> { return channels.setChannelStatus(tenant(this), channelId, status, reason); }
-  setChannelAgent(channelId: string, agentId: string | null, definition?: string | null): Promise<{ view: ChannelView; runtime: ChannelRuntimeConfig } | null> { return channels.setChannelAgent(tenant(this), channelId, agentId, definition); }
-  deleteChannel(channelId: string): Promise<boolean> { return channels.deleteChannel(tenant(this), channelId); }
-  claimChannelDelivery(channelId: string, deliveryKey: string): Promise<boolean> { return channels.claimChannelDelivery(tenant(this), channelId, deliveryKey); }
-  releaseChannelDelivery(channelId: string, deliveryKey: string): Promise<void> { return channels.releaseChannelDelivery(tenant(this), channelId, deliveryKey); }
+  async createRoutedChannel(input: ChannelCreateInput): Promise<ChannelView> { return (await loadChannels()).createRoutedChannel(tenant(this), input); }
+  async deleteRoutedChannel(channelId: string): Promise<boolean> { return (await loadChannels()).deleteRoutedChannel(tenant(this), channelId); }
+  async createChannel(input: ChannelCreateInput): Promise<ChannelView> { return (await loadChannels()).createChannel(tenant(this), input); }
+  async listChannels(): Promise<ChannelView[]> { return (await loadChannels()).listChannels(tenant(this)); }
+  async getChannel(channelId: string): Promise<ChannelView | null> { return (await loadChannels()).getChannel(tenant(this), channelId); }
+  async getChannelInternal(channelId: string): Promise<ChannelInternalRecord | null> { return (await loadChannels()).getChannelInternal(tenant(this), channelId); }
+  async getChannelRuntime(channelId: string): Promise<ChannelRuntimeConfig | null> { return (await loadChannels()).getChannelRuntime(tenant(this), channelId); }
+  async updateChannel(channelId: string, patch: Parameters<typeof channels.updateChannel>[2]): ReturnType<typeof channels.updateChannel> { return (await loadChannels()).updateChannel(tenant(this), channelId, patch); }
+  async replaceChannelSecret(channelId: string, sealedSecret: string): Promise<{ view: ChannelView; runtime: ChannelRuntimeConfig } | null> { return (await loadChannels()).replaceChannelSecret(tenant(this), channelId, sealedSecret); }
+  async setChannelOwner(channelId: string, owner: string | null): Promise<void> { return (await loadChannels()).setChannelOwner(tenant(this), channelId, owner); }
+  async setChannelStatus(channelId: string, status: ChannelRuntimeConfig["status"], reason: string | null): Promise<void> { return (await loadChannels()).setChannelStatus(tenant(this), channelId, status, reason); }
+  async setChannelAgent(channelId: string, agentId: string | null, definition?: string | null): Promise<{ view: ChannelView; runtime: ChannelRuntimeConfig } | null> { return (await loadChannels()).setChannelAgent(tenant(this), channelId, agentId, definition); }
+  async deleteChannel(channelId: string): Promise<boolean> { return (await loadChannels()).deleteChannel(tenant(this), channelId); }
+  async claimChannelDelivery(channelId: string, deliveryKey: string): Promise<boolean> { return (await loadChannels()).claimChannelDelivery(tenant(this), channelId, deliveryKey); }
+  async releaseChannelDelivery(channelId: string, deliveryKey: string): Promise<void> { return (await loadChannels()).releaseChannelDelivery(tenant(this), channelId, deliveryKey); }
   reserveVoiceCall(input: Parameters<typeof voice.reserveVoiceCall>[1]): ReturnType<typeof voice.reserveVoiceCall> { return voice.reserveVoiceCall(tenant(this), input); }
   updateVoiceCallIndex(input: Parameters<typeof voice.updateVoiceCallIndex>[1]): Promise<void> { return voice.updateVoiceCallIndex(tenant(this), input); }
   listVoiceCallIds(input: { state?: "live" | "ended" | null; limit: number }): Promise<string[]> { return voice.listVoiceCallIds(tenant(this), input); }
@@ -608,12 +642,12 @@ export class TenantDO extends DurableObject<Env> {
   completeV1Migration(input: Parameters<typeof accounts.completeV1Migration>[1]): Promise<boolean> { return accounts.completeV1Migration(tenant(this), input); }
   releaseV1MigrationLease(input: Parameters<typeof accounts.releaseV1MigrationLease>[1]): Promise<void> { return accounts.releaseV1MigrationLease(tenant(this), input); }
   getV1Migration(v1Tenant: string): Promise<(V1MigrationClaim & { matchedBy: string | null; summary: unknown }) | null> { return accounts.getV1Migration(tenant(this), v1Tenant); }
-  registerChannelRoute(channelId: string, tenantId: string): Promise<{ created: boolean }> { return channels.registerChannelRoute(tenant(this), channelId, tenantId); }
-  resolveChannelRoute(channelId: string): Promise<string | null> { return channels.resolveChannelRoute(tenant(this), channelId); }
-  registerChannelEmailRoute(address: string, channelId: string, tenantId: string): Promise<void> { return channels.registerChannelEmailRoute(tenant(this), address, channelId, tenantId); }
-  resolveChannelEmailRoute(address: string): Promise<{ channelId: string; tenantId: string } | null> { return channels.resolveChannelEmailRoute(tenant(this), address); }
-  deleteChannelEmailRoutes(channelId: string, tenantId: string): Promise<number> { return channels.deleteChannelEmailRoutes(tenant(this), channelId, tenantId); }
-  deleteChannelRoute(channelId: string, tenantId?: string): Promise<boolean> { return channels.deleteChannelRoute(tenant(this), channelId, tenantId); }
+  async registerChannelRoute(channelId: string, tenantId: string): Promise<{ created: boolean }> { return (await loadChannels()).registerChannelRoute(tenant(this), channelId, tenantId); }
+  async resolveChannelRoute(channelId: string): Promise<string | null> { return (await loadChannels()).resolveChannelRoute(tenant(this), channelId); }
+  async registerChannelEmailRoute(address: string, channelId: string, tenantId: string): Promise<void> { return (await loadChannels()).registerChannelEmailRoute(tenant(this), address, channelId, tenantId); }
+  async resolveChannelEmailRoute(address: string): Promise<{ channelId: string; tenantId: string } | null> { return (await loadChannels()).resolveChannelEmailRoute(tenant(this), address); }
+  async deleteChannelEmailRoutes(channelId: string, tenantId: string): Promise<number> { return (await loadChannels()).deleteChannelEmailRoutes(tenant(this), channelId, tenantId); }
+  async deleteChannelRoute(channelId: string, tenantId?: string): Promise<boolean> { return (await loadChannels()).deleteChannelRoute(tenant(this), channelId, tenantId); }
   consoleIdentityInventory(): Promise<{ githubAliasOnlyAccounts: number }> { return accounts.consoleIdentityInventory(tenant(this)); }
   async lookupAccountEmail(email: string) { return accountEmail.lookupAccountEmail(tenant(this), email); }
   async accountEmailStatus(input: Parameters<typeof accountEmail.accountEmailStatus>[1]) { return accountEmail.accountEmailStatus(tenant(this), input); }

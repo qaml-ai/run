@@ -1,0 +1,87 @@
+import { apiError } from "../../worker/src/lib/error-codes.ts";
+import worker, { AgentDO as BaseAgent, TenantDO as BaseTenant } from "./obs-errors-calls-worker.ts";
+export * from "./obs-errors-calls-worker.ts";
+
+export class AgentDO extends BaseAgent {
+  override async initV3Session(...args: Parameters<BaseAgent["initV3Session"]>) {
+    const result = await super.initV3Session(...args);
+    if (args[1].key === "lost-init") throw apiError("do_update_pending", "Fixture lost init reply");
+    return result;
+  }
+
+  async evict() { this.ctx.abort("fixture restart"); }
+}
+
+export class TenantDO extends BaseTenant {
+  private waiting = false;
+  private readonly barrier = Promise.withResolvers<void>();
+
+  override async compatGet(namespace: string, id: string) {
+    if (id === "hist_delayed") {
+      this.waiting = true;
+      await this.barrier.promise;
+    }
+    return super.compatGet(namespace, id);
+  }
+
+  override async completeV3Session(...args: Parameters<BaseTenant["completeV3Session"]>) {
+    if (this.ctx.storage.kv.get("fixture:completion-outage")) throw apiError("do_update_pending", "Fixture outage");
+    return super.completeV3Session(...args);
+  }
+
+  async evict() { this.ctx.abort("fixture restart"); }
+
+  async control(action: string) {
+    const { sql, kv } = this.ctx.storage;
+    if (action === "break-provider") {
+      // This synthetic key id is absent from the fixture's vault. No provider request can run.
+      sql.exec("UPDATE tenant_profile SET default_model='fixture/model'");
+      sql.exec(`INSERT INTO provider_keys(provider,sealed_api_key,updated_at)
+        VALUES ('fixture','v2.0000000000000000.iv.ciphertext',1)`);
+    }
+    if (action === "restore-provider") {
+      sql.exec("DELETE FROM provider_keys WHERE provider='fixture'");
+      sql.exec("UPDATE tenant_profile SET default_model=NULL");
+    }
+    if (action === "drop-completion") kv.put("fixture:completion-outage", true);
+    if (action === "release") this.barrier.resolve();
+    if (action === "seed") {
+      for (const code of ["browser_session_limit", "voice_session_limit", "workspace_session_dir_unsupported",
+        "agent_not_found", "definition_not_found"]) {
+        this.ctx.storage.sql.exec(`INSERT INTO runs_index(run_id,agent_id,status,started_at,last_seq,updated_at,error_code,definition_slug)
+          VALUES (?, 'test', 'failed', ?, 1, ?, ?, ?)`, "run_" + code, Date.now(), Date.now(), code,
+          code === "agent_not_found" ? "retired" : "");
+      }
+    }
+    const saved = action === "headers" ? (await this.getV3Agent("legacy"))?.config : null;
+    return {
+      counts: sql.exec<{ sessions: number; agents: number; leases: number }>(
+        `SELECT (SELECT COUNT(*) FROM agents_index) AS sessions,
+                (SELECT COUNT(*) FROM definitions) AS agents,
+                (SELECT COUNT(*) FROM active_leases) AS leases`).one(),
+      claim: sql.exec<{ id: string; agentId: string; pending: number | null }>(
+        "SELECT id,v3_agent_id AS agentId,v3_pending AS pending FROM agents_index WHERE agent_key IN ('interrupted','lost-init')",
+      ).toArray()[0],
+      waiting: this.waiting,
+      restored: saved?.mcpServers?.[0]?.headers?.Authorization === "fixture" &&
+        saved.tools?.[0]?.headers?.["X-Signature"] === "fixture",
+    };
+  }
+}
+
+export default {
+  async fetch(...args: Parameters<typeof worker.fetch>) {
+    const [request, env] = args;
+    if (new URL(request.url).pathname !== "/__v3-test") return worker.fetch(...args);
+    const { tenantId, action } = await request.json<{ tenantId: string; action: string }>();
+    const tenant = env.TENANT_DO.getByName(tenantId) as unknown as TenantDO;
+    const result = await tenant.control(action);
+    if (action !== "restart" || !result.claim) return Response.json(result);
+    const agent = env.AGENT_DO.getByName(result.claim.id) as unknown as AgentDO;
+    const runs = (await agent.getRunState()).runs.map(({ id, status }) => ({ id, status }));
+    // ctx.abort rejects the current RPC. The next request reads both objects from durable storage.
+    await agent.evict().catch(() => {});
+    await tenant.evict().catch(() => {});
+    return Response.json({ ...result, runs });
+  },
+};

@@ -9,6 +9,9 @@ export function ensureAliasesSchema(sql: SqlStorage) {
 export function ensureUsersSchema(sql: SqlStorage) {
   ensureAliasesSchema(sql);
   sql.exec(`
+    CREATE TABLE IF NOT EXISTS v3_deleted_sessions (
+      session_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, slug TEXT NOT NULL, name TEXT
+    ) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS obs_users (
       user_id TEXT PRIMARY KEY, first_seen INTEGER, last_seen INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
     ) WITHOUT ROWID;

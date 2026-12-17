@@ -1,0 +1,188 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { test } from "node:test";
+import { approveConsent, mcpPost, ORIGIN, pkce, readMcp, registerConsentRequest, startOnboardingStack, teamBrowser, tokenRequest } from "./helpers/onboarding.ts";
+import { parseMcpToolResult } from "./helpers/mcp-client.ts";
+import { until } from "./helpers/run-report.ts";
+import { v3Routes } from "../worker/src/v3-routes.ts";
+import { AGENT_PREFIX, STATUS, v3ErrorCode } from "../worker/src/v3/model.ts";
+
+test("hosted MCP separates the v3 agent and session catalog from v2", async (t) => {
+  const stack = await startOnboardingStack(t);
+  const browser = teamBrowser(stack);
+  assert.equal((await browser.password("signup", "mcp-v3@example.org")).status, 201);
+  const minted = await browser.call("/console/v2/tokens", { name: "catalog" });
+  assert.equal(minted.status, 201);
+  const { token } = await minted.json<{ token: string }>();
+  const rpc = (path: string, method: string, params = {}, bearer = token) =>
+    mcpPost(stack, bearer, { jsonrpc: "2.0", id: 1, method, params }, { path });
+  const tools = async (path: string) => (await readMcp(await rpc(path, "tools/list"))).result.tools as
+    { name: string; inputSchema: { required?: string[]; properties: Record<string, unknown> } }[];
+  const call = async (name: string, args: Record<string, unknown>, bearer = token) =>
+    parseMcpToolResult(await readMcp(await rpc("/v3/mcp", "tools/call", { name, arguments: args }, bearer)));
+
+  // Full tools/list snapshots from 9373b46d2, including order, schemas, annotations and descriptions.
+  for (const path of ["/mcp", "/v2/mcp"]) {
+    const list = await tools(path);
+    assert.equal(list.length, 112);
+    assert.equal(createHash("sha256").update(JSON.stringify(list)).digest("hex"),
+      "6440e51998edb859dace42e0560a3a9cee806b04b046dc07877b8eefa9d0bc95", path);
+  }
+  const catalog = await tools("/v3/mcp");
+  assert.deepEqual(catalog.map(tool => tool.name).sort(), Object.keys(v3Routes).sort());
+  for (const [name, [, path]] of Object.entries(v3Routes)) {
+    const tool = catalog.find(item => item.name === name)!;
+    for (const [, param] of path.matchAll(/:(\w+)/g)) {
+      assert.ok(tool.inputSchema.required?.includes(param!), `${name} must accept ${param}`);
+    }
+    const fields = tool.inputSchema.properties;
+    if (name === "list_sessions") assert.ok("state" in fields && !("status" in fields));
+    if (name === "list_runs" || name === "summarize_runs") {
+      for (const field of ["agent", "agentId", "agentSlug", "status"]) assert.ok(field in fields, name + "." + field);
+    }
+  }
+
+  const resource = `${ORIGIN}/v3/mcp`;
+  const denied = await stack.ingress("/v3/mcp", { method: "POST" });
+  assert.equal(denied.status, 401);
+  const path = "/.well-known/oauth-protected-resource/v3/mcp";
+  assert.ok(denied.headers.get("www-authenticate")?.includes(`resource_metadata="${ORIGIN}${path}"`));
+  assert.equal((await (await stack.ingress(path)).json<{ resource: string }>()).resource, resource);
+
+  async function grant(target: string, allowCredentials = false) {
+    const url = new URL(await registerConsentRequest(stack), ORIGIN);
+    const { verifier, challenge } = pkce();
+    url.searchParams.set("code_challenge", challenge);
+    url.searchParams.set("resource", target);
+    if (allowCredentials) url.searchParams.set("scope", "agents credential:write");
+    const callback = await approveConsent(stack, browser.jar, url.pathname + url.search, { allowCredentials });
+    const exchanged = await tokenRequest(stack, {
+      grant_type: "authorization_code", client_id: url.searchParams.get("client_id")!,
+      code: callback.searchParams.get("code")!, redirect_uri: url.searchParams.get("redirect_uri")!,
+      code_verifier: verifier, resource: target,
+    });
+    assert.equal(exchanged.status, 200);
+    assert.equal(exchanged.body.scope.split(" ").includes("credential:write"), allowCredentials);
+    return exchanged.body.access_token as string;
+  }
+  const oauth = await grant(resource);
+  // Default consent covers plain configurations, including literal percent signs in slugs and keys.
+  const slug = "50%off";
+  const plain = await call("create_agent", { slug }, oauth);
+  assert.equal(plain.isError, false, plain.json.error?.code);
+  assert.equal((await call("get_agent", { agent: slug }, oauth)).json.id, plain.json.id);
+  assert.equal((await call("update_agent", { agent: slug, name: "Sale" }, oauth)).json.name, "Sale");
+  assert.equal((await call("replace_agent", { agent: slug, instructions: "Hello" }, oauth)).json.id, plain.json.id);
+  const inline = await call("create_session", { key: slug }, oauth);
+  assert.equal(inline.isError, false, inline.json.error?.code);
+  assert.ok(!inline.text.includes("agt_tok_"));
+  assert.equal((await call("get_session", { session: slug }, oauth)).json.id, inline.json.id);
+  assert.equal((await call("delete_agent", { agent: slug }, oauth)).json.deleted, true);
+  const scoped = await browser.call("/console/v2/tokens", { name: "session-only", scopes: ["mcp", "agent:*"] });
+  assert.equal(scoped.status, 201);
+  const key = (await scoped.json<{ token: string }>()).token;
+  assert.equal((await call("create_agent", { slug: "forbidden" }, key)).json.error.code, "forbidden");
+  const agent = await call("create_agent", { slug: "helper", name: "Support", instructions: "Answer briefly." });
+  assert.equal(agent.isError, false, agent.json.error?.code);
+  assert.ok(agent.json.id.startsWith(AGENT_PREFIX));
+  function checkAgent(record: Record<string, unknown>) {
+    assert.equal(record.agent, "helper");
+    assert.equal(record.agentId, agent.json.id);
+    assert.equal(record.agentName, "Support");
+  }
+  const creation = { key: "help", agent: agent.json.id };
+  const session = await call("create_session", creation, oauth);
+  assert.equal(session.isError, false, session.json.error?.code);
+  assert.match(session.json.id, /^agt_/);
+  assert.ok(!session.text.includes("agt_tok_"));
+  const retry = await call("create_session", creation, oauth);
+  assert.equal(retry.json.id, session.json.id);
+  const read = await call("get_session", { session: session.json.id }, oauth);
+  assert.equal(read.json.id, session.json.id, read.json.error?.code);
+  assert.equal(read.json.status, "idle");
+  const page = await call("list_sessions", { agent: "helper", state: STATUS.idle, cursor: null, limit: null }, oauth);
+  assert.equal(page.json.sessions[0].id, session.json.id);
+  for (const record of [session.json, retry.json, read.json, page.json.sessions[0]]) {
+    assert.equal(record.state, STATUS.idle);
+    checkAgent(record);
+  }
+  assert.deepEqual((await call("list_sessions", { state: STATUS.waiting }, oauth)).json.sessions, []);
+  assert.equal((await call("list_sessions", { agent: "helper" })).json.sessions[0].id, session.json.id);
+  for (const [name, args] of [
+    ["list_sessions", { agent: "helper" }], ["get_session", { session: "help" }],
+    ["send_message", { session: inline.json.id, prompt: "denied" }], ["list_runs", {}],
+  ] as const) assert.equal((await call(name, args, key)).json.error.code, "forbidden", name);
+  const sent = await call("send_message", { session: "help", prompt: "Hello", wait: true }, oauth);
+  assert.equal(sent.json.status, "completed", sent.json.error?.code);
+  const run = await call("get_session_run", { session: "help", runId: sent.json.id, include: "responses" }, oauth);
+  assert.equal(run.json.sessionId, session.json.id, run.json.error?.code);
+  checkAgent(sent.json);
+  checkAgent(run.json);
+  assert.equal(typeof run.json.usage.activeMs, "number");
+  assert.equal(typeof run.json.totals.activeTimeUsd, "number");
+  assert.ok(!("sessionMs" in run.json.usage) && !("sessionTimeUsd" in run.json.totals));
+  const recent = await call("list_session_runs", { session: "help" }, oauth);
+  checkAgent(recent.json.runs[0]);
+  assert.equal(recent.json.runs[0].id, sent.json.id);
+  assert.equal(recent.json.runs[0].runId, sent.json.id);
+  const indexed = await until<Record<string, unknown>>(async () => {
+    const result = await call("list_runs", { agentId: agent.json.id, status: "completed" }, oauth);
+    assert.equal(result.isError, false, result.json.error?.code);
+    return result.json.runs[0];
+  }, Boolean, "completed run indexed by agent ID");
+  checkAgent(indexed);
+  assert.equal(indexed.id, sent.json.id);
+  assert.equal(indexed.runId, indexed.id);
+  assert.equal(indexed.activeMs, run.json.usage.activeMs);
+  for (const filter of [{ agent: "helper" }, { agentSlug: "helper" }, { agentId: agent.json.id }]) {
+    const summary = await call("summarize_runs", { ...filter, groupBy: "session" }, oauth);
+    assert.equal(summary.json.groups[0].sessionKey, "help");
+  }
+  const oauthFork = await call("fork_session", { session: "help", key: "oauth-copy", forkRepo: false }, oauth);
+  assert.equal(oauthFork.isError, false, oauthFork.json.error?.code);
+  assert.ok(!oauthFork.text.includes("agt_tok_"));
+  const fork = await call("fork_session", { session: "help", key: "copy", forkRepo: false });
+  assert.equal(fork.isError, false, fork.json.error?.code);
+  assert.ok(!fork.text.includes("agt_tok_"));
+  // Attaching, copying, replacing or deleting a credential binding takes explicit consent.
+  const credential = "catalog-credential";
+  assert.equal((await stack.api(token, "/v2/credentials/" + credential, {
+    method: "PUT", body: { value: crypto.randomUUID(), envName: "CATALOG_KEY", allowedHosts: ["api.example.com"] },
+  })).status, 201);
+  const credentials = [{ credential }];
+  const mcpServers = [{ name: "catalog", url: "https://api.example.com/mcp", auth: { type: "credential", credential } }];
+  const writer = await grant(resource, true);
+  const forbidden = async (name: string, args: Record<string, unknown>) => {
+    const result = await call(name, args, oauth);
+    assert.equal(result.json.error?.code, "forbidden", name);
+  };
+  await forbidden("create_agent", { slug: "restricted", credentials });
+  await forbidden("create_session", { credentials });
+  await forbidden("create_session", { agent: "helper", mcpServers });
+  await forbidden("create_session", { githubRepos: [{ repo: "owner/name", credential }] });
+  const secured = await call("create_agent", { slug: "restricted", credentials }, writer);
+  assert.equal(secured.isError, false, secured.json.error?.code);
+  const ref = { agent: secured.json.id };
+  assert.equal((await call("create_session", ref, key)).json.error.code, "forbidden");
+  await forbidden("create_session", ref);
+  await forbidden("delete_agent", ref);
+  await forbidden("update_agent", { ...ref, credentials: [] });
+  const attached = await call("create_session", { ...ref, key: "attached" }, writer);
+  assert.equal(attached.isError, false, attached.json.error?.code);
+  assert.ok(!attached.text.includes("agt_tok_"));
+  await forbidden("fork_session", { session: attached.json.id });
+  const copied = await call("fork_session", { session: attached.json.id, forkRepo: false }, writer);
+  assert.equal(copied.isError, false, copied.json.error?.code);
+  assert.ok(!copied.text.includes("agt_tok_"));
+  assert.equal((await call("replace_agent", { ...ref, mcpServers }, writer)).isError, false);
+  await forbidden("create_session", ref);
+  await forbidden("replace_agent", { ...ref, instructions: "Omit the MCP binding" });
+  await forbidden("delete_agent", ref);
+  assert.equal((await call("delete_agent", ref, writer)).json.deleted, true);
+  const bySession = await grant(`${ORIGIN}/v2/agents/help/mcp`);
+  assert.equal((await rpc("/v3/mcp", "tools/list", {}, bySession)).status, 401);
+  assert.equal((await call("get_agent", { agent: ".." })).isError, true);
+  assert.equal((await call("get_agent", { agent: "../sessions/help" })).isError, true);
+  assert.equal((await call("get_session", { session: "absent" })).json.error.code, v3ErrorCode("agent_not_found"));
+  assert.deepEqual(stack.unexpectedOutbound, []);
+});

@@ -622,7 +622,7 @@ export async function signUpWithProvider(stack: Stack, jar: CookieJar, identity:
 }
 
 /** The consent page for an authorize URL, approved. Returns the client callback URL (code or error). */
-export async function approveConsent(stack: Pick<Stack, "ingress">, jar: CookieJar, authorizePath: string, opts: { origin?: string; decision?: "allow" | "deny"; teams?: string[] | "all" } = {}): Promise<URL> {
+export async function approveConsent(stack: Pick<Stack, "ingress">, jar: CookieJar, authorizePath: string, opts: { origin?: string; decision?: "allow" | "deny"; teams?: string[] | "all"; allowCredentials?: boolean } = {}): Promise<URL> {
   const origin = opts.origin ?? ORIGIN;
   const consent = jar.take(await stack.ingress(authorizePath, { origin, headers: { Cookie: jar.header() } }));
   const html = await consent.text();
@@ -633,6 +633,10 @@ export async function approveConsent(stack: Pick<Stack, "ingress">, jar: CookieJ
   const checked = [...html.matchAll(/name="team_id" value="([^"]+)" checked/g)].map(match => match[1]!);
   if (opts.teams === "all") form.set("all_teams", "yes");
   else for (const id of opts.teams ?? checked) form.append("team_id", id);
+  if (opts.allowCredentials) {
+    assert.ok(html.includes('name="allow_credentials" value="yes"'));
+    form.set("allow_credentials", "yes");
+  }
   form.set("decision", opts.decision ?? "allow");
   form.set("csrf_token", csrf);
   const decided = jar.take(await stack.ingress("/oauth/authorize", {

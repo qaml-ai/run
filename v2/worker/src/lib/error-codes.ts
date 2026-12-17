@@ -425,6 +425,7 @@ export const API_ERROR_CODES = {
   sandbox_policy_unconfirmed: { status: 503, retryable: true },
   sandbox_update_pending: { status: 503, retryable: true },
   services_unsupported: { status: 501 },
+  session_creation_pending: { status: 409, retryable: true },
   settlement_failed: { status: 503, retryable: true },
   settlement_pending: { status: 503, retryable: true },
   shallow_fork_unsupported: { status: 501 },

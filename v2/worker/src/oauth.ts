@@ -742,6 +742,8 @@ async function validateAuthorizationParams(
         resourceParam === `${orig}/mcp/` ||
         resourceParam === `${orig}/v2/mcp` ||
         resourceParam === `${orig}/v2/mcp/` ||
+        resourceParam === `${orig}/v3/mcp` ||
+        resourceParam === `${orig}/v3/mcp/` ||
         resourceParam === `${orig}/ops/mcp` ||
         (resourceParam.startsWith(`${orig}/v2/agents/`) && /^\/v2\/agents\/[^/]+\/mcp\/?$/.test(resourceParam.slice(orig.length))),
     );
@@ -848,6 +850,15 @@ export type OAuthExpectedAudience =
       matchesAgent: (tenantId: string, agentRef: string) => Promise<boolean> | boolean;
     };
 
+// V3 tools dispatch to tenant REST endpoints. A bearer must identify one team.
+function isV3McpResource(resource: string | null): boolean {
+  try {
+    return !!resource && /^\/v3\/mcp\/*$/.test(new URL(resource).pathname);
+  } catch {
+    return false;
+  }
+}
+
 function isOpsMcpResource(resource: string | null | undefined): boolean {
   if (!resource) return false;
   try {
@@ -864,7 +875,7 @@ export function parseOAuthResourceTarget(resource: string | null | undefined, en
     const path = url.pathname.replace(/\/+$/, "") || "/";
     const origin = normalizeHostedOrigin(url.origin, env);
     if (path === "/ops/mcp") return { kind: "ops", origin };
-    if (path === "/" || path === "/mcp" || path === "/v2/mcp") return { kind: "tenant", origin };
+    if (path === "/" || path === "/mcp" || path === "/v2/mcp" || path === "/v3/mcp") return { kind: "tenant", origin };
     const agentMatch = /^\/v2\/agents\/([^/]+)\/mcp$/.exec(path);
     if (agentMatch?.[1]) {
       return { kind: "agent", origin, agentRef: decodeURIComponent(agentMatch[1]) };
@@ -990,7 +1001,7 @@ export async function resolveOAuthAccessToken(
     }
     const expectedOrigin = expectedResource?.origin ? normalizeHostedOrigin(expectedResource.origin, env) : null;
     if (!expectedResource || expectedResource.kind === "tenant") {
-      // Tenant-wide routes (REST API and /mcp, /v2/mcp) reject per-agent OAuth tokens.
+      // Tenant-wide routes (REST API and tenant MCP catalogs) reject per-agent OAuth tokens.
       if (target.kind === "agent") return null;
       if (target.kind === "tenant" && expectedOrigin && target.origin !== expectedOrigin) return null;
     } else if (expectedResource.kind === "agent") {
@@ -1309,8 +1320,8 @@ export function registerOAuthRoutes(app: Hono<{ Bindings: Env }>): void {
       if (!profile) return c.redirect(signIn, 302);
       teamName = [...profile.name].slice(0, 60).join("");
       if (csrfBinding.offeredTeams) {
-        // The installed ChatGPT plugin uses reviewed schemas without teamId.
-        const singleTeam = authReq.client.clientKind === "chatgpt";
+        // The installed ChatGPT plugin and the v3 REST-backed tools have no teamId.
+        const singleTeam = authReq.client.clientKind === "chatgpt" || isV3McpResource(authReq.resource);
         const inputType = singleTeam ? "radio" : "checkbox";
         const choices = await mapWithConcurrency(csrfBinding.offeredTeams, 6, async id => {
           const active = id === session.tenantId;
@@ -1322,7 +1333,7 @@ export function registerOAuthRoutes(app: Hono<{ Bindings: Env }>): void {
         if (choices.includes(null)) return c.redirect(signIn, 302);
         const allTeams = singleTeam ? "" : `<label><input type="checkbox" name="all_teams" value="yes"> All ${choices.length} teams listed below</label>`;
         const guidance = singleTeam
-          ? "ChatGPT connects to one team at a time. Reconnect to switch teams."
+          ? `${isV3McpResource(authReq.resource) ? "camelRun v3" : "ChatGPT"} connects to one team at a time. Reconnect to switch teams.`
           : "Choose one or more teams. Switching teams in the console won’t change this connection. Reconnect to add a team or if you lose access to one you selected.";
         teamLines = `<fieldset><legend>${singleTeam ? "Team to connect" : "Teams to connect"}</legend>
 ${allTeams}
@@ -1346,6 +1357,7 @@ ${allTeams}
     ].join("; ");
     const permission = isOpsMcpResource(authReq.resource)
       ? "read operational data across camelRun accounts using your operator access"
+      : baseScope && isV3McpResource(authReq.resource) ? "manage your camelRun agents, sessions and MCP tools"
       : baseScope ? "manage your camelRun agents and MCP tools" : "access credentials as selected below";
     const credentialConsent = baseScope === authReq.scope ? "" :
       `<p><label><input type="checkbox" name="allow_credentials" value="yes"> Allow this app to read credential and vault metadata${scopes.includes("credential:write")
@@ -1427,6 +1439,9 @@ ${credentialConsent}
     const teams = offered ? offered.filter(id => all || selected.includes(id)) : [session.tenantId];
     if (!teams.length || (all && !offered) || selected.some(id => !offered?.includes(id))) {
       return c.html(renderHtmlPage("Choose teams", "<h1>Choose at least one listed team</h1><p>Go back and check your selection.</p>"), 400, PAGE_HEADERS);
+    }
+    if (isV3McpResource(authReq.resource) && (all || teams.length !== 1)) {
+      return c.html(renderHtmlPage("Choose one team", "<h1>Choose one team for camelRun v3</h1><p>Go back and select a single team.</p>"), 400, PAGE_HEADERS);
     }
     if (authReq.client.clientKind === "chatgpt" && (all || teams.length !== 1)) {
       return c.html(renderHtmlPage("Choose one team", "<h1>Choose one team for ChatGPT</h1><p>Go back and select a single team.</p>"), 400, PAGE_HEADERS);

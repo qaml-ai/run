@@ -376,12 +376,27 @@ function waitForWorkflowSettlement(t: Agent, workflowId: string): Promise<Workfl
 }
 
 const workflowCancelEpoch = new WeakMap<Agent, number>();
+const workflowMarks = new WeakMap<Agent, string>();
 
 async function markAgentWorkflow(t: Agent): Promise<void> {
   const cfg = t.requireConfig();
-  await getTenantStub(t.env, cfg.tenantId).markWorkflowAgent(cfg.id).catch((err: unknown) => {
+  const mark = crypto.randomUUID();
+  await getTenantStub(t.env, cfg.tenantId).markWorkflowAgent(cfg.id, mark).catch((err: unknown) => {
     if (!isMissingRpcMethod(err, "markWorkflowAgent")) throw err;
   });
+  workflowMarks.set(t, mark);
+}
+
+// Best effort after commit. A lost notification or eviction leaves a conservative live check
+// on the next list. The tenant ignores a notification for a superseded mark.
+async function reportWorkflowIdle(t: Agent, mark: string): Promise<void> {
+  await Promise.resolve();
+  if (t.destroying || workflowMarks.get(t) !== mark || t.ctx.storage.sql.exec(
+    "SELECT 1 FROM workflow_runs WHERE status IN ('running','parked','idle') LIMIT 1",
+  ).toArray().length) return;
+  const cfg = t.requireConfig();
+  workflowMarks.delete(t);
+  await getTenantStub(t.env, cfg.tenantId).workflowsIdle(cfg.id, mark);
 }
 
 /**
@@ -1502,6 +1517,8 @@ export function writeWorkflowRecord(
     record.resumeCount,
     record.resumedAt,
   );
+  const mark = !keepCode && workflowMarks.get(t);
+  if (mark) t.ctx.waitUntil(reportWorkflowIdle(t, mark).catch(() => {}));
   return stored;
 }
 

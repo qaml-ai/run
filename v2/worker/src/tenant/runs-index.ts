@@ -51,7 +51,7 @@ function runFilters(sql: SqlStorage, q: IndexFilters & { tool?: string }, scan?:
 }
 
 // A left join keeps deleted agents visible without loading every live agent key into memory.
-function* matching(sql: SqlStorage, q: RunsListQuery, limit: number, scan?: ScanState): Generator<RunIndexItem> {
+function* matching(sql: SqlStorage, q: RunsListQuery, limit: number, v3: boolean, scan?: ScanState): Generator<RunIndexItem> {
   const predicates = runFilters(sql, q, scan);
   if (!predicates) return;
   const { where, values, filter } = predicates;
@@ -66,7 +66,12 @@ function* matching(sql: SqlStorage, q: RunsListQuery, limit: number, scan?: Scan
   }
   if (q.status) filter("r.status IN (SELECT value FROM json_each(?))", JSON.stringify(q.status));
   if (q.configHash) filter("r.config_hash = ?", q.configHash);
-  if (q.definitionSlug) filter("r.definition_slug = ?", q.definitionSlug);
+  // Only the immutable session binding identifies an owner. A legacy recorded slug is a label
+  // even when another definition now uses it. Inline sessions have no v2 recorded slug.
+  const id = "COALESCE(a.v3_agent_id,h.agent_id)";
+  const slug = v3 ? "COALESCE(a.v3_slug,h.slug,r.definition_slug)" : "r.definition_slug";
+  if (v3 && q.definitionId !== undefined) filter(`${id} = ?`, q.definitionId);
+  if (q.definitionSlug) filter(`${slug} = ?`, q.definitionSlug);
   if (q.userFirstSeenSince !== undefined) filter("u.first_seen >= ?", q.userFirstSeenSince);
   if (q.userFirstSeenUntil !== undefined) filter("u.first_seen <= ?", q.userFirstSeenUntil);
   // A selective status/model must not turn a summary into an unbounded table scan. For summaries
@@ -87,7 +92,8 @@ function* matching(sql: SqlStorage, q: RunsListQuery, limit: number, scan?: Scan
         u.first_seen AS firstSeen, u.last_seen AS lastSeen` :
         "'' AS actor, '' AS userId, '[]' AS goalHitsJson, NULL AS firstSeen, NULL AS lastSeen"},
       a.id IS NULL AS agentDeleted, r.status, r.started_at AS startedAt, r.ended_at AS endedAt,
-      r.duration_ms AS durationMs, r.model, r.definition_slug AS definitionSlug, r.config_hash AS configHash,
+      r.duration_ms AS durationMs, r.model, ${slug} AS definitionSlug, r.config_hash AS configHash,
+      ${v3 ? `${id} AS definitionId, COALESCE(d.v3_name,a.v3_name,h.name,a.v3_slug,h.slug) AS definitionName,` : ""}
       r.billing_mode AS billingMode, r.error_code AS errorCode, r.provider_error AS providerError,
       r.cost_usd AS costUsd, r.input_tokens AS inputTokens, r.output_tokens AS outputTokens,
       r.cache_read_tokens AS cacheReadTokens, r.cache_write_tokens AS cacheWriteTokens,
@@ -95,6 +101,8 @@ function* matching(sql: SqlStorage, q: RunsListQuery, limit: number, scan?: Scan
       r.tool_call_count AS toolCallCount, r.tool_error_count AS toolErrorCount,
       r.failed_tools_json AS failedToolsJson, r.files_changed_count AS filesChangedCount
     FROM runs_index r LEFT JOIN agents_index a ON a.id = r.agent_id
+    ${v3 ? `LEFT JOIN v3_deleted_sessions h ON a.id IS NULL AND h.session_id = r.agent_id
+      LEFT JOIN definitions d ON d.v3_id = ${id}` : ""}
     ${identities ? `${aliases}
       LEFT JOIN obs_users u ON u.user_id = ${resolvedUser}` : ""}
     ${where.length ? "WHERE " + where.join(" AND ") : ""}
@@ -123,8 +131,8 @@ function* matching(sql: SqlStorage, q: RunsListQuery, limit: number, scan?: Scan
   }
 }
 
-export function listRuns(sql: SqlStorage, q: RunsListQuery): RunsListResponse {
-  const runs = [...matching(sql, q, q.limit + 1)];
+export function listRuns(sql: SqlStorage, q: RunsListQuery, v3 = false): RunsListResponse {
+  const runs = [...matching(sql, q, q.limit + 1, v3)];
   const more = runs.length > q.limit;
   if (more) runs.pop();
   return { runs, count: runs.length, truncated: more, scope: queryScope(q), nextCursor: more ? encodeRunsCursor(runs.at(-1)!) : null };
@@ -188,7 +196,7 @@ function finish({ durations, tokens, users, actors, conversion, ...counts }: Buc
   return entry;
 }
 
-export function summarize(sql: SqlStorage, q: RunsSummaryQuery): RunsSummaryResponse {
+export function summarize(sql: SqlStorage, q: RunsSummaryQuery, v3 = false): RunsSummaryResponse {
   const { since, until, groupBy } = q;
   const goal = q.goalHit === undefined ? q.goal : undefined;
   const scope = goal ? sql.exec<{ agent_scope: string | null }>("SELECT agent_scope FROM obs_goals WHERE slug = ?1", goal)
@@ -196,7 +204,7 @@ export function summarize(sql: SqlStorage, q: RunsSummaryQuery): RunsSummaryResp
   const all = bucket("all", goal);
   const groups = new Map<string, Bucket>();
   const scan: ScanState = { truncated: false, rows: 0, oldestStartedAt: until };
-  for (const run of matching(sql, q, SUMMARY_MAX_ROWS + 1, scan)) {
+  for (const run of matching(sql, q, SUMMARY_MAX_ROWS + 1, v3, scan)) {
     const key = groupBy === "agent" ? run.agentId : groupBy === "day"
       ? new Date(run.startedAt).toISOString().slice(0, 10) : run[groupBy] ?? "";
     let group = groups.get(key);

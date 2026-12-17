@@ -21,6 +21,7 @@ import {
   upsertMcpAgent,
   upsertMcpDefinition,
 } from "./hosted-mcp-agent-config.ts";
+import { createV3McpServer } from "./v3-mcp.ts";
 import { followSwarmTask, registerSwarmTools, SWARM_MCP_INSTRUCTIONS } from "./hosted-mcp-swarm.ts";
 import { registerAccountTools } from "./hosted-mcp-account.ts";
 import { registerIntegrationTools } from "./hosted-mcp-integrations.ts";
@@ -444,13 +445,13 @@ export function mcpMethodNotAllowed(): Response {
   );
 }
 
-export function mcpUnauthorized(request: Request, resourceOrigin: string, agentIdOrKey?: string): Response {
+export function mcpUnauthorized(request: Request, resourceOrigin: string, agentIdOrKey?: string, v3 = false): Response {
   const invalid = Boolean(request.headers.get("Authorization"));
   const reqPath = new URL(request.url).pathname;
   const origPath = request.headers.get("x-camelrun-original-path");
   const resourcePath = agentIdOrKey
     ? `/v2/agents/${encodeURIComponent(agentIdOrKey)}/mcp`
-    : reqPath === "/mcp" || origPath === "/mcp" ? "/mcp" : "/v2/mcp";
+    : v3 ? "/v3/mcp" : reqPath === "/mcp" || origPath === "/mcp" ? "/mcp" : "/v2/mcp";
   const metadata = `${resourceOrigin}/.well-known/oauth-protected-resource${resourcePath}`;
   return mcpJsonResponse(
     {
@@ -473,7 +474,7 @@ export function mcpProtectedResourceMetadata(request: Request, env: Env, resourc
   if (request.method === "OPTIONS") return mcpPreflight();
   const resourceOrigin = oauthResourceOriginFor(request, env);
   return mcpJsonResponse(
-    oauthProtectedResourceDocument(`${resourceOrigin}${resourcePath}`, oauthIssuerFor(request, env), resourcePath === "/v2/mcp"),
+    oauthProtectedResourceDocument(`${resourceOrigin}${resourcePath}`, oauthIssuerFor(request, env), resourcePath === "/v2/mcp" || resourcePath === "/v3/mcp"),
     200,
     { "Cache-Control": "public, max-age=300" },
   );
@@ -509,6 +510,7 @@ async function authenticateMcpRequest(
   env: Env,
   ctx: Pick<ExecutionContext, "waitUntil">,
   agentIdOrKey?: string,
+  v3 = false,
 ): Promise<{ ok: false; response: Response } | ({ ok: true } & AuthenticatedMcpRequest)> {
   if (request.method === "OPTIONS") return { ok: false, response: mcpPreflight() };
 
@@ -517,7 +519,7 @@ async function authenticateMcpRequest(
   const authHeader = request.headers.get("authorization");
   const rawBearer = authHeader?.match(/^Bearer\s+(.+)$/i)?.[1]?.trim() || null;
   const fail = (response: Response) => ({ ok: false as const, response });
-  const unauthorized = () => fail(mcpUnauthorized(request, resourceOrigin, agentIdOrKey));
+  const unauthorized = () => fail(mcpUnauthorized(request, resourceOrigin, agentIdOrKey, v3));
   const forbidden = (error_description: string) =>
     fail(mcpJsonResponse({ error: "forbidden", error_description }, 403));
 
@@ -552,6 +554,8 @@ async function authenticateMcpRequest(
           : { kind: "tenant", origin: publicOrigin },
       );
       if (!oauth) return unauthorized();
+      // REST rechecks the grant and cannot select a team in a multi-team grant.
+      if (v3 && oauth.teamIds) return forbidden("Connect one team at a time to /v3/mcp");
       teamIds = oauth.teamIds;
       if (agentIdOrKey === undefined && oauth.clientKind === "chatgpt" && !teamIds) chatgptProfileId = oauth.chatgptProfileId;
       const tenantStub = getTenantStub(env, oauth.tenantId);
@@ -583,6 +587,7 @@ async function authenticateMcpRequest(
       }
       credential = creds.kind === "agent" ? "agent_token" : "api_key";
       if (creds.kind === "agent" && agentIdOrKey === undefined) {
+        if (v3) return forbidden("Session tokens cannot access the tenant MCP server");
         return forbidden("Agent-scoped tokens cannot access the tenant MCP server; connect to /v2/agents/<agent>/mcp instead");
       }
       if (creds.kind !== "tenant" && (agentIdOrKey === undefined || creds.kind !== "agent")) {
@@ -1262,15 +1267,18 @@ export async function serveHostedTenantMcp(
   env: Env,
   ctx: Pick<ExecutionContext, "waitUntil">,
   dispatch?: (request: Request) => Promise<Response>,
+  v3 = false,
 ): Promise<Response> {
-  const authed = await authenticateMcpRequest(request, env, ctx);
+  const authed = await authenticateMcpRequest(request, env, ctx, undefined, v3);
   if (!authed.ok) {
     recordMcpRefusal(env, ctx, request, "tenant", authed.response);
     return authed.response;
   }
   const shouldStream = authed.messages.some((m) => m?.method === "tools/call" && m?.params?._meta?.progressToken !== undefined);
   const sensitiveTools = new Set<string>();
-  const server = createTenantMcpServer(env, ctx, authed, dispatch, sensitiveTools);
+  const server = v3
+    ? createV3McpServer(authed, dispatch, sensitiveTools, cappedResultText)
+    : createTenantMcpServer(env, ctx, authed, dispatch, sensitiveTools);
   const hasSensitiveCall = authed.messages.some(
     (m) => m?.method === "tools/call" && typeof m?.params?.name === "string" && isSensitiveMcpTool(m.params.name, sensitiveTools),
   );

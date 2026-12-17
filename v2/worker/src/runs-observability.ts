@@ -37,6 +37,7 @@ export type SummarizeRunsInput = ToolFilters & { days?: number; groupBy?: RunsSu
 type Cursor = { startedAt: number; runId: string };
 type ParsedFilters = Omit<ToolFilters, "status" | "since" | "until" | "limit"> & {
   userFirstSeenSince?: number; userFirstSeenUntil?: number;
+  definitionId?: string;
   status?: RunStatus[]; since?: number; until?: number; limit: number;
 };
 export type RunsListQuery = ParsedFilters & { cursor?: Cursor };
@@ -228,12 +229,17 @@ function runsScope(tenantId: string, query: RunsListQuery) {
   };
 }
 
+type RunQueryOptions = { publicOrigin?: string; v3?: { agentId?: string } };
+
 export async function queryRuns(
-  env: Env, tenantId: string, raw: Raw, opts: { publicOrigin?: string } = {},
+  env: Env, tenantId: string, raw: Raw, opts: RunQueryOptions = {},
 ): Promise<RunsListResponse> {
   const query = parseRunsList(raw);
+  if (opts.v3) query.definitionId = opts.v3.agentId;
+  // An older TenantDO must never silently ignore an identity filter during a deferred update.
+  const method = opts.v3 ? "v3QueryRuns" : "queryRuns";
   const [res, delivery] = await Promise.all([
-    callTenantRpcOrPending("queryRuns", () => getTenantStub(env, tenantId).queryRuns(query)),
+    callTenantRpcOrPending(method, () => getTenantStub(env, tenantId)[method](query)),
     readTenantObsDelivery(env, tenantId),
   ]);
   const agents = `${normalizeHostedOrigin(opts.publicOrigin ?? "", env)}/console/agents`;
@@ -255,11 +261,13 @@ export async function queryRuns(
 }
 
 export async function summarizeRuns(
-  env: Env, tenantId: string, raw: Raw, opts: { publicOrigin?: string } = {},
+  env: Env, tenantId: string, raw: Raw, opts: RunQueryOptions = {},
 ): Promise<RunsSummaryResponse> {
   const query = parseRunsSummary(raw);
+  if (opts.v3) query.definitionId = opts.v3.agentId;
+  const method = opts.v3 ? "v3SummarizeRuns" : "summarizeRuns";
   const [res, delivery] = await Promise.all([
-    callTenantRpcOrPending("summarizeRuns", () => getTenantStub(env, tenantId).summarizeRuns(query)),
+    callTenantRpcOrPending(method, () => getTenantStub(env, tenantId)[method](query)),
     readTenantObsDelivery(env, tenantId),
   ]);
   const agents = `${normalizeHostedOrigin(opts.publicOrigin ?? "", env)}/console/agents`;

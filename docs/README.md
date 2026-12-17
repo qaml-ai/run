@@ -11,6 +11,7 @@ model-written code in a sandbox, and wakes agents when there is work.
    run, and people in the loop.
 3. **[v2 API reference](../v2/docs/API_V2.md)** and **[TypeScript SDK](../v2/sdk/README.md)**.
 4. **[Published v2 documentation](https://camelai.com/docs/camelrun/overview)**, including [pricing](https://camelai.com/docs/camelrun/pricing) and the [v1-to-v2 migration guide](https://camelai.com/docs/camelrun/v1-to-v2).
+5. **[v3 REST and hosted MCP](v3/README.md)**, [OpenAPI](v3/openapi.json) and [moving from v2 to v3](v3/migration.md).
 
 ## Additional repository guides
 
