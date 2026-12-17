@@ -53,5 +53,7 @@ export function ensureSlotLedger(sql: SqlStorage) {
         (SELECT id FROM slot_history WHERE end<NEW.end-${SLOT_RETENTION_MS} ORDER BY end LIMIT 512);
     END;
   `);
-  sql.exec("INSERT OR IGNORE INTO tenant_kv(k,v) VALUES ('slot_history_since', ?)", String(Date.now()));
+  // Store the last unavailable millisecond. After a trim this is the latest
+  // discarded end, including the transition at that instant.
+  sql.exec("INSERT OR IGNORE INTO tenant_kv(k,v) VALUES ('slot_history_since', ?)", String(Date.now() - 1));
 }

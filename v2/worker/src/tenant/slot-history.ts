@@ -109,8 +109,8 @@ export function slotHistory(t: Tenant, q: SlotHistoryQuery) {
   if (cursor !== undefined && (groupBy !== "agent" || agent !== undefined || !isAgentId(cursor))) invalid("cursor");
   const owner = agent === undefined || agent === UNASSIGNED ? null :
     isAgentId(agent) ? agent : findAgent(t, agent)?.v3_id ?? invalid("agent");
-  const recorded = sql.exec<{ v: string }>("SELECT v FROM tenant_kv WHERE k='slot_history_since'").one();
-  const availableSince = Math.max(profile.createdAt, Number(recorded.v), now - SLOT_RETENTION_MS);
+  const missingThrough = sql.exec<{ v: string }>("SELECT v FROM tenant_kv WHERE k='slot_history_since'").one();
+  const availableSince = Math.max(profile.createdAt, Number(missingThrough.v) + 1, now - SLOT_RETENTION_MS);
   const from = Math.max(since, availableSince), to = Math.min(untilExclusive, now + 1);
   const scope = { tenantId: profile.id, filters: { agent }, groupBy, bucketMs, timeRange: { since, untilExclusive } };
   const coverage = { source: "slot_history", sampled: false, availableSince, untilExclusive: now + 1,

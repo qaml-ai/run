@@ -10,6 +10,8 @@ import type { Tenant } from "../worker/src/tenant/context.ts";
 const hooks = workerHooks();
 const { TenantDO } = await import("../worker/src/tenant-do.ts");
 const { upsertActiveLeaseSync } = await import("../worker/src/tenant/agents.ts");
+const { ADMISSION_QUEUE_DISPATCH_RETRY_MS, ADMISSION_QUEUE_MAX_DISPATCH_ATTEMPTS, claimAndScheduleAdmissionDrainSync } =
+  await import("../worker/src/tenant/admission-queue.ts");
 hooks.deregister();
 
 async function fixture(t: TestContext) {
@@ -21,7 +23,7 @@ async function fixture(t: TestContext) {
   const sql = ctx.storage.sql;
   const base = Date.now() - 100_000;
   sql.exec("UPDATE tenant_profile SET created_at=?", base);
-  sql.exec("UPDATE tenant_kv SET v=? WHERE k='slot_history_since'", base);
+  sql.exec("UPDATE tenant_kv SET v=? WHERE k='slot_history_since'", base - 1);
   const hold = (run: string, session: string, start: number, end: number) =>
     upsertActiveLeaseSync(tenant as unknown as Tenant, run, session, base + start, base + end);
   const enqueue = (run: string, session: string, start: number, end: number, cause = "concurrency") =>
@@ -31,7 +33,9 @@ async function fixture(t: TestContext) {
     since: String(base + since), until: String(base + until), bucketMs: "100", ...options,
   });
   const setLimit = (at: number, n: number) => sql.exec("UPDATE tenant_profile SET concurrency_limit=?,limits_updated_at=?", n, base + at);
-  return { sql, base, hold, enqueue, read, setLimit };
+  const drain = (at: number) => ctx.storage.transactionSync(() =>
+    claimAndScheduleAdmissionDrainSync(tenant as unknown as Tenant, base + at));
+  return { sql, base, hold, enqueue, read, setLimit, drain };
 }
 
 test("buckets replay the same instant, carry prior state, and split saturation at boundaries and cap changes", async t => {
@@ -67,6 +71,33 @@ test("buckets replay the same instant, carry prior state, and split saturation a
   sql.exec("UPDATE admission_queue SET state='failing',last_dispatch_at=? WHERE run_id='e'", base + 400);
   sql.exec("DELETE FROM admission_queue");
   assert.deepEqual((await read(0, 399)).buckets, result.buckets);
+});
+
+test("one drain closes exhausted dispatches and abandoned waits at the instant it admits a successor", async t => {
+  const { sql, base, hold, enqueue, drain, read } = await fixture(t);
+  // Use a drain time well before the SQLite clock. Both deadlines are still live at deletion.
+  const at = 100 + ADMISSION_QUEUE_DISPATCH_RETRY_MS;
+  enqueue("stuck", "one", 0, 600_000);
+  sql.exec(`UPDATE admission_queue SET state='dispatching', last_dispatch_at=?, dispatch_attempts=? WHERE run_id='stuck'`,
+    base + 100, ADMISSION_QUEUE_MAX_DISPATCH_ATTEMPTS);
+  hold("stuck", "one", 100, 600_000);
+  enqueue("gone", "two", 200, 600_000, "rate_limit");
+  sql.exec("UPDATE admission_queue SET kind='stateless', waiter_expires_at=? WHERE run_id='gone'", base + at);
+  enqueue("next", "three", 300, 600_000, "rate_limit");
+  sql.exec("UPDATE admission_queue SET model='mock/default' WHERE run_id='next'");
+
+  const plan = drain(at);
+  assert.deepEqual(plan.toFail.map(f => f.row.run_id), ["stuck"]);
+  assert.deepEqual(plan.toWakeStateless.map(w => [w.row.run_id, w.outcome.status]), [["gone", "failed"]]);
+  assert.deepEqual(plan.toDispatch.map(row => row.run_id), ["next"]);
+  const history = () => read(at - 1, at, { bucketMs: "1" });
+  const { buckets } = await history();
+  assert.deepEqual(buckets.map(b => [b.peakAt, b.running, b.queued, b.atLimitMs, b.transitions]), [
+    [base + at - 1, 1, 2, 0, 0],
+    [base + at, 1, 0, 0, 1],
+  ]);
+  sql.exec("DELETE FROM admission_queue; DELETE FROM active_leases");
+  assert.deepEqual((await history()).buckets, buckets);
 });
 
 test("agent series use stable ownership and compare their own busy sessions with the shared tenant limit", async t => {
@@ -121,12 +152,17 @@ test("trim advances coverage without losing long occupancy or inventing unrecord
   sql.exec("INSERT INTO slot_history(id,start,end,session) VALUES(127,?,?,'later')", base, base + 40);
   sql.exec("INSERT INTO slot_history(start,end,session) VALUES(?,?,'last')", base + 20, base + 30);
   assert.equal(sql.exec("SELECT count(*) n FROM slot_history WHERE session='old'").one().n, 0);
+  assert.equal((await read(40, 40)).buckets[0].transitions, 1);
+  const retained = await read(41, 41);
   const nextTrim = Math.ceil((SLOT_HISTORY_ROWS + 128) / 128) * 128;
   sql.exec("INSERT INTO slot_history(id,start,end,session) VALUES(?,?,?,'new')", nextTrim, base + 170, base + 200);
+  // The discarded decrement at +40 can no longer be reported. Coverage resumes at +41.
+  assert.deepEqual((await read(40, 40)).buckets, []);
+  assert.deepEqual((await read(41, 41)).buckets, retained.buckets);
   const clipped = await read(0, 149);
-  assert.equal(clipped.coverage.availableSince, base + 40);
+  assert.equal(clipped.coverage.availableSince, base + 41);
   assert.equal(clipped.coverage.truncated, true);
-  assert.deepEqual(clipped.buckets.map(b => [b.start - base, b.end - base, b.running]), [[40, 100, 1], [100, 150, 1]]);
+  assert.deepEqual(clipped.buckets.map(b => [b.start - base, b.end - base, b.running]), [[41, 100, 1], [100, 150, 1]]);
   assert.deepEqual((await read(0, 39)).buckets, []);
   assert.equal((await read(500, 599)).buckets[0].running, 0);
 });

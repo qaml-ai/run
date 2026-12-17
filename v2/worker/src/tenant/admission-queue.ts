@@ -793,7 +793,12 @@ export function claimAndScheduleAdmissionDrainSync(t: Tenant, now = Date.now()):
   }
 
   function recordQueueFailure(row: QueueRow, failure: { code: string; message: string }) {
-    if (row.state === "dispatching") sql.exec("DELETE FROM active_leases WHERE run_id = ?1", row.run_id);
+    // The delete triggers close intervals at the earlier of expiry and SQLite
+    // statement time. End failed work at the same instant we claim its successor.
+    if (row.state === "dispatching") {
+      sql.exec("UPDATE active_leases SET expires_at = ?1 WHERE run_id = ?2 AND expires_at > ?1", now, row.run_id);
+      sql.exec("DELETE FROM active_leases WHERE run_id = ?1", row.run_id);
+    }
     if (row.kind === "agent") {
       // Keep the failure durable until AgentDO acknowledges it, even across TenantDO restarts.
       sql.exec(
@@ -803,6 +808,9 @@ export function claimAndScheduleAdmissionDrainSync(t: Tenant, now = Date.now()):
       );
       toFail.push({ row, ...failure });
       return;
+    }
+    if (row.state === "queued" && row.expires_at > now) {
+      sql.exec("UPDATE admission_queue SET expires_at = ?1 WHERE run_id = ?2", now, row.run_id);
     }
     sql.exec("DELETE FROM admission_queue WHERE run_id = ?1", row.run_id);
     const failures = t.statelessAdmissionFailures;

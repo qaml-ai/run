@@ -7,12 +7,13 @@ import { after, before, describe, it } from "node:test";
 import { main } from "../src/cli.ts";
 
 describe("camelrun v3", () => {
+  const agentId = "agent_" + "b".repeat(32);
   const slots = {
     buckets: [{
-      start: 0, end: 60_000, agentId: "agent_help", peakAt: 5_000, running: 2, queued: 3,
+      start: 0, end: 60_000, agentId, peakAt: 5_000, running: 2, queued: 3,
       queuedByCause: { concurrency: 1, rate_limit: 2 }, limit: 2, limitScope: "tenant", atLimitMs: 55_000, transitions: 5,
     }],
-    scope: { groupBy: "agent" }, coverage: { truncated: false }, nextCursor: "next",
+    scope: { groupBy: "agent" }, coverage: { truncated: false }, nextCursor: null,
   };
   const server = createServer(async (req, res) => {
     let text = "";
@@ -24,7 +25,9 @@ describe("camelrun v3", () => {
     } else if (req.headers.authorization !== "Bearer stub") {
       res.writeHead(401).end();
     } else if (req.method === "GET" && pathname === "/v3/slots/history") {
-      const page = searchParams.size ? slots : { ...slots, buckets: [], coverage: { truncated: true }, nextCursor: null };
+      const page = !searchParams.size ? { ...slots, buckets: [], coverage: { truncated: true } }
+        : searchParams.has("agent") || searchParams.has("cursor") ? slots
+        : { ...slots, coverage: { truncated: true }, nextCursor: agentId };
       res.end(JSON.stringify({ ...page, scope: { ...page.scope, filters: Object.fromEntries(searchParams) } }));
     } else if (req.url === "/v3/webhooks" && req.method === "POST") {
       res.end(JSON.stringify({ id: "hook", secret: "omitted" }));
@@ -124,12 +127,15 @@ describe("camelrun v3", () => {
   });
 
   it("passes slot history flags and preserves the full envelope for JSON and pipes", async () => {
-    const args = ["slots", "history", "--since", "0", "--until", "1970-01-01T00:01:00Z",
-      "--bucket-ms", "60000", "--agent", "help", "--group-by", "agent", "--cursor", "a/b"];
-    const filters = { since: "0", until: "1970-01-01T00:01:00Z", bucketMs: "60000", agent: "help", groupBy: "agent", cursor: "a/b" };
-    const expected = { ...slots, scope: { ...slots.scope, filters } };
-    assert.deepEqual(await json(...args, "--json"), expected);
-    assert.deepEqual(JSON.parse((await invoke(false, ...args)).out), expected);
+    const args = ["slots", "history", "--since", "0", "--until", "1970-01-01T00:00:59.999Z",
+      "--bucket-ms", "60000", "--group-by", "agent"];
+    const range = { since: "0", until: "1970-01-01T00:00:59.999Z", bucketMs: "60000", groupBy: "agent" };
+    const cursor = "agent_" + "a".repeat(32);
+    for (const [flag, value] of [["agent", "help"], ["cursor", cursor]] as const) {
+      const expected = { ...slots, scope: { ...slots.scope, filters: { ...range, [flag]: value } } };
+      assert.deepEqual(await json(...args, `--${flag}`, value, "--json"), expected);
+      assert.deepEqual(JSON.parse((await invoke(false, ...args, `--${flag}`, value)).out), expected);
+    }
     assert.match((await cli(...args, "--query", "bucketMs=1000")).err, /only once/);
     assert.match((await cli("sessions", "list", "--bucket-ms", "123")).err, /This command does not support --bucket-ms/);
   });
@@ -138,8 +144,8 @@ describe("camelrun v3", () => {
     const { out, code, err } = await cli("slots", "history", "--group-by", "agent");
     assert.equal(code, 0, err);
     assert.match(out, /running\s+queued\s+concurrency\s+rate_limit\s+limit\s+atLimitMs/);
-    assert.match(out, /agent_help\s+1970-01-01T00:00:05\.000Z\s+2\s+3\s+1\s+2\s+2\s+55000/);
-    assert.match(out, /--cursor "next"/);
+    assert.match(out, /agent_b{32}\s+1970-01-01T00:00:05\.000Z\s+2\s+3\s+1\s+2\s+2\s+55000/);
+    assert.ok(out.includes(`--cursor "${agentId}"`));
     assert.match((await cli("slots", "history")).out, /Partial coverage.*\nNo slot history/);
     assert.match((await cli("slots", "history", "--help")).out, /slots history .*--bucket-ms .*--group-by/);
   });
