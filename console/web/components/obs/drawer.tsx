@@ -3,22 +3,31 @@ import { ArrowLeft, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetBody, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import { closeDrawer } from "@/lib/drawers";
+import { drawerLabels, useDrawerKind } from "./drawer-kind";
 import { inlineLinkStyle } from "./inline-link";
 
 export type ObsDrawerProps = {
-  title: string;
+  /** Plain text, or rich content such as a mono tool name. */
+  title: ReactNode;
+  /** The title as plain text, for the next drawer's back link. Needed when `title` isn't a string. */
+  titleText?: string;
+  /** What the top bar says when there's no back link. Defaults to the drawer's kind: "Run", "Runs", "Person"… */
+  label?: ReactNode;
   status?: ReactNode;
   meta?: ReactNode;
   actions?: ReactNode;
   children: ReactNode;
 };
 
-export function ObsDrawer({ title, status, meta, actions, children }: ObsDrawerProps) {
+export function ObsDrawer({ title, titleText, label, status, meta, actions, children }: ObsDrawerProps) {
   const body = useRef<HTMLDivElement>(null);
+  const kind = useDrawerKind();
   const previous = history.state?.previousDrawerTitle;
+  const plainTitle = titleText ?? (typeof title === "string" ? title : undefined);
+  const topLabel = label ?? (kind && drawerLabels[kind]);
   useLayoutEffect(() => {
-    history.replaceState({ ...history.state, drawerTitle: title }, "");
-  }, [title]);
+    history.replaceState({ ...history.state, drawerTitle: plainTitle ?? (kind && drawerLabels[kind]) }, "");
+  }, [plainTitle, kind]);
   useEffect(() => () => {
     // Give the sheet a chance to restore its opener. A pasted drawer link has none, so focus lands on the page's main
     // region instead of <body>. The sheet can finish restoring a frame or two late, so check again shortly after.
@@ -47,6 +56,9 @@ export function ObsDrawer({ title, status, meta, actions, children }: ObsDrawerP
               <ArrowLeft className="size-3.5 shrink-0" />
               <span className={inlineLinkStyle + " group-hover:decoration-foreground truncate"}>{previous}</span>
             </button>
+          )}
+          {!previous && topLabel && (
+            <div className="text-muted-foreground flex min-w-0 items-center gap-2 truncate text-[13px]/5">{topLabel}</div>
           )}
           <Button className="ml-auto shrink-0" variant="ghost" size="icon-sm" aria-label="Close" onClick={closeDrawer}><X /></Button>
         </div>
