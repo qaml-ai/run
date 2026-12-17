@@ -24,7 +24,8 @@ test("a mixed page probes only possible live work, even with pre-v3 AgentDOs", a
   assert.equal(data.sessions.length, 200);
   assert.deepEqual(probes, ["admitted", "approval", "deleting", "human", "queued", "stale", "timer"]);
   for (const session of data.sessions) {
-    const expected = ["queued", "admitted", "timer"].includes(session.id) ? STATUS.active
+    const expected = ["admitted", "timer"].includes(session.id) ? STATUS.active
+      : session.id === "queued" ? STATUS.queued
       : ["human", "approval"].includes(session.id) ? STATUS.waiting
       : session.id === "deleting" ? STATUS.deleting : STATUS.idle;
     assert.equal(session.state, expected, session.id);

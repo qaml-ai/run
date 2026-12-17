@@ -87,7 +87,7 @@ export async function listV2Models(
   const [tenantProviders] = await Promise.all([
     getTenantStub(env, tenantId).listProviders(keyScope),
     // OpenRouter's live list (cached 6h, never throws) marks ids OpenRouter no longer serves.
-    (exactId ? exactId.startsWith("openrouter/") : !providerFilter || providerFilter === "openrouter")
+    (exactId !== undefined ? exactId.startsWith("openrouter/") : !providerFilter || providerFilter === "openrouter")
       ? ensureOpenRouterPrices() : Promise.resolve(),
   ]);
   const configured = new Set(tenantProviders.map((p) => p.provider.toLowerCase()));
@@ -99,7 +99,7 @@ export async function listV2Models(
     aliases.set(target, [...(aliases.get(target) ?? []), id]);
   }
   const catalog = v2ModelCatalog();
-  const entries = exactId ? catalog.filter(m => m.id === exactId) : catalog;
+  const entries = exactId !== undefined ? catalog.filter(m => m.id === exactId) : catalog;
   const models: V2ModelView[] = entries.map((m) => {
     const names = aliases.get(m.id);
     const reason = modelUnavailableReason(m, env, configured, keyScope);
@@ -117,7 +117,7 @@ export async function listV2Models(
   for (const tp of tenantProviders) {
     for (const alias of Object.keys(tp.modelAliases ?? {})) {
       const id = `${tp.provider}/${alias}`;
-      if ((exactId && id !== exactId) || seen.has(id)) continue;
+      if ((exactId !== undefined && id !== exactId) || seen.has(id)) continue;
       seen.add(id);
       // A tenant's own alias: listed with what the tenant declared about it (`models`), nothing guessed. Without a
       // declaration it cannot run (model_context_unknown), so it is listed as unavailable.

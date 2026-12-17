@@ -9,7 +9,7 @@ import { ORIGIN } from "./helpers/onboarding.ts";
 const secret = "v3-console-test";
 const assets = { fetch: async () => new Response("console") };
 
-test("console cookies proxy v3 REST reads, SQL and issue updates", async () => {
+test("console proxy enforces the v3 route allowlist and mutation checks", async () => {
   const apiKey = "cr_live_" + crypto.randomUUID();
   const cookie = "cr_console=" + await sealConsoleSession({ apiKey, exp: Date.now() + 60_000 }, secret);
   const forwarded: string[] = [];
@@ -40,6 +40,21 @@ test("console cookies proxy v3 REST reads, SQL and issue updates", async () => {
     ["GET", "mcp"], ["POST", "mcp"], ["GET", "unknown"], ["POST", "sessions"],
     ["DELETE", "sessions/a"], ["PATCH", "issues"], ["PATCH", "issues/one/history"], ["POST", "issues/one"], ["PATCH", "webhooks/one"], ["POST", "webhooks/one/test"],
   ] as const) assert.equal((await send(method, path)).status, 405);
+  const writes = new Set(["send_message", "start_run", "answer_input", "cancel_session_run", "cancel_run"]);
+  for (const [name, [method, template]] of Object.entries(v3Routes)) {
+    if (method === "GET" || name === "query_sql" || name === "update_issue") continue;
+    const path = template.slice(4).replace(/:\w+/g, "id");
+    if (!writes.has(name)) {
+      assert.equal((await send(method, path)).status, 405, name);
+      continue;
+    }
+    assert.equal((await send(method, path, { ...headers, cookie: "" })).status, 401, name);
+    const stale = await send(method, path, { ...headers, cookie: "cr_console=invalid" });
+    assert.equal(stale.status, 401, name);
+    assert.match(stale.headers.get("set-cookie") ?? "", /cr_console=;.*Max-Age=0/i, name);
+    assert.equal((await send(method, path, { cookie, origin: ORIGIN })).status, 403, name);
+    assert.equal((await send(method, path, { ...headers, origin: "https://other.example" })).status, 403, name);
+  }
   assert.equal((await send("GET", "sessions/a%2Fb")).status, 400);
   assert.equal((await send("GET", "models", {})).status, 401);
   assert.equal((await send("POST", "models")).status, 405);
@@ -49,17 +64,23 @@ test("console cookies proxy v3 REST reads, SQL and issue updates", async () => {
     assert.equal((await send("GET", path)).status, 200);
     assert.equal(forwarded.pop(), "GET " + ORIGIN + "/v3/" + path);
   }
+  // Like v2 and issue PATCH, a bearer can authenticate when no valid cookie is available.
+  assert.equal((await send("POST", "sessions/id/messages", {
+    ...headers, cookie: "cr_console=invalid", authorization: "Bearer " + apiKey,
+  })).status, 200);
   for (const [method, template] of Object.values(v3Routes)) {
     if (method !== "GET") continue;
     const path = template.slice("/v3/".length).replace(/:\w+/g, "id");
     assert.equal((await send("GET", path)).status, 200, path);
   }
   forwarded.length = 0;
+  assert.equal((await send("GET", "sessions?state=queued")).status, 200);
   const read = await send("GET", "sessions/50%25off/runs?limit=2", { cookie });
   assert.equal(read.headers.get("cache-control"), "no-store");
   assert.equal((await send("HEAD", "people")).status, 200);
   assert.equal((await send("POST", "analytics/sql")).status, 200);
   assert.deepEqual(forwarded, [
+    "GET " + ORIGIN + "/v3/sessions?state=queued",
     "GET " + ORIGIN + "/v3/sessions/50%25off/runs?limit=2", "HEAD " + ORIGIN + "/v3/people", "POST " + ORIGIN + "/v3/analytics/sql",
   ]);
 });

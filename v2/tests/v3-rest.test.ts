@@ -10,6 +10,10 @@ import { project, projectResponse } from "../worker/src/v3/wire.ts";
 import type { TenantDO as FixtureTenant } from "./fixtures/v3-rest-worker.ts";
 import { CamelRun } from "../sdk/src/index.ts";
 import { CamelRunV3 } from "../sdk/src/v3.ts";
+import { sealConsoleSession } from "../ingress/console.ts";
+import ingress from "../ingress/index.ts";
+import { CAMELAI_INGRESS } from "./helpers/public-hosts.ts";
+import { ORIGIN } from "./helpers/onboarding.ts";
 import { agentBindings } from "./helpers/agent-bindings.ts";
 import { until } from "./helpers/run-report.ts";
 import { startAgentWorker } from "./helpers/test-worker.ts";
@@ -27,13 +31,16 @@ test("v3 resource names, lifecycle and error vocabulary", () => {
   assert.equal(AGENT_PREFIX, "agent_");
   assert.equal(UNTITLED_AGENT, "Untitled agent");
   assert.equal(UNASSIGNED, "unassigned");
-  assert.deepEqual(STATUS, { active: "active", waiting: "waiting", idle: "idle", deleting: "deleting" });
+  assert.deepEqual(STATUS, { active: "active", waiting: "waiting", queued: "queued", idle: "idle", deleting: "deleting" });
   assert.equal(v3ErrorCode("definition_not_found"), "agent_not_found");
   assert.equal(v3ErrorCode("agent_not_found"), "session_not_found");
   assert.equal(v3ErrorCode("agent_busy"), "session_busy");
   assert.equal(v3ErrorCode("run_not_found"), "run_not_found");
   for (const stored of Object.keys(API_ERROR_CODES)) assert.equal(storedErrorCode(v3ErrorCode(stored)), stored);
-  assert.equal(sessionStatus({ running: false, queued: true, waiting: false }), STATUS.active);
+  assert.equal(sessionStatus({ running: false, queued: false, waiting: false }), STATUS.idle);
+  assert.equal(sessionStatus({ running: false, queued: true, waiting: false }), STATUS.queued);
+  assert.equal(sessionStatus({ running: false, queued: true, waiting: true }), STATUS.waiting);
+  assert.equal(sessionStatus({ running: true, queued: true, waiting: true }), STATUS.active);
   assert.equal(sessionStatus({ running: true, queued: false, waiting: true }), STATUS.active);
   const output = { agentId: "customer", error: { code: "definition_not_found" } };
   assert.deepEqual(project({ run: { agentId: "a", output }, groupBy: "errorCode", groups: [{ key: "agent_busy" }] }),
@@ -120,11 +127,116 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
       const res = await fetch(origin + "/__v3-test", { method: "POST", body: JSON.stringify({ action, tenantId }) });
       assert.equal(res.status, 200);
       return await res.json() as Awaited<ReturnType<FixtureTenant["control"]>> & {
+        apiKey?: string;
         runs?: Array<{ id: string; status: string }>;
       };
     }
     return { ...client(apiKey), control };
   }
+
+  await t.test("console session writes and live v3 event streams", async () => {
+    const { api, request, rejects, control } = await tenant();
+    const session = await api("/v3/sessions", "POST", { key: "console", builtins: ["human"], model: "mock/default" });
+    const path = "/v3/sessions/" + session.id;
+    const secret = "console-test";
+    const cookieFor = async (apiKey: string) => "cr_console=" + await sealConsoleSession({
+      apiKey, accountId: "acct_member", exp: Date.now() + 60_000,
+    }, secret);
+    const cookie = await cookieFor((await control("add-member")).apiKey!);
+    const reader = await cookieFor((await api("/v2/tokens", "POST", { name: "reader", scopes: ["agent:read"] })).token);
+    const proxy = (route: string, body?: object, headers = {}) =>
+      ingress.fetch(new Request(ORIGIN + "/console" + route, {
+        method: body ? "POST" : "GET", body: JSON.stringify(body),
+        headers: { cookie, ...(body && { origin: ORIGIN, "x-agent-runtime-console": "1" }), ...headers },
+      }), {
+        ...CAMELAI_INGRESS, CONSOLE_SESSION_SECRET: secret, ASSETS: { fetch: async () => new Response(null) },
+        V2: { async fetch(req: Request) {
+          const url = new URL(req.url);
+          return fetch(origin + url.pathname + url.search, {
+            method: req.method, headers: req.headers, body: req.body ? await req.text() : undefined,
+            signal: AbortSignal.timeout(15_000),
+          });
+        } },
+      });
+    const post = async (route: string, body = {}) => {
+      assert.equal((await proxy(route, body, { cookie: reader })).status, 403, route);
+      const response = await proxy(route, body);
+      const run = await response.json<Record<string, any>>();
+      assert.ok(response.ok, route + " " + response.status + " " + run.error?.code);
+      return run;
+    };
+    const events = path + "/events";
+    const accept = { accept: "text/event-stream" };
+    await rejects(400, "invalid_request", events + "?after=-1", "GET", undefined, accept);
+    await rejects(400, "invalid_request", events + "?after=latest", "GET", undefined, accept);
+    // Browser EventSource sends the cookie and Accept without console mutation headers.
+    const followSession = (sessionCookie: string) => proxy(events + "?follow=1", undefined, { ...accept, cookie: sessionCookie });
+    assert.equal((await followSession("")).status, 401);
+    const live = await followSession(cookie);
+    assert.match(live.headers.get("content-type")!, /^text\/event-stream/);
+    assert.equal(live.headers.get("x-accel-buffering"), "no");
+    const stream = live.body!.getReader();
+    const decoder = new TextDecoder();
+    const read = async () => {
+      const chunk = await stream.read();
+      assert.ok(!chunk.done);
+      return decoder.decode(chunk.value, { stream: true });
+    };
+    let text = await read();
+    await control("event:" + session.id);
+    const waiting = await post(path + "/messages", {
+      prompt: 'Choose [CALL:ask_human {"question":"A or B?"}]', wait: true,
+    });
+    assert.equal(waiting.actor, undefined);
+    while (!text.includes("event: input_required")) text += await read();
+    await stream.cancel();
+    assert.match(text, /id: \d+\nevent: session\.updated\ndata: .*"sessionId":"agt_fixture"/);
+    assert.equal(waiting.status, "input_required");
+    // Queuing behind a paused run keeps cancellation deterministic, even on slow CI workers.
+    for (const flat of [false, true]) {
+      const run = await post(path + "/runs", { prompt: "next", supersedeInputs: false, wait: false });
+      assert.equal(run.status, "queued");
+      assert.equal(run.actor, undefined);
+      const route = (flat ? "/v3" : path) + "/runs/" + run.id + "/cancel";
+      if (flat) await until(() => request("/v3/runs/" + run.id), r => r.ok, "run indexed");
+      const follow = await request(events + "?follow=1&runId=" + run.id, "GET", undefined, accept);
+      assert.match(follow.headers.get("content-type")!, /^text\/event-stream/);
+      assert.equal((await post(route)).status, "cancelled");
+      const frames = await follow.text();
+      assert.match(frames, /event: run_cancelled/);
+      assert.ok(!frames.includes(waiting.id));
+    }
+    const answered = await post(path + "/inputs/" + waiting.inputs[0].id, { answer: "A", wait: true });
+    assert.equal(answered.status, "completed");
+    const direct = await request(events + "?after=0&schema=v2", "GET", undefined, accept);
+    assert.match(await direct.text(), /event: session\.updated\ndata: .*"sessionId":"agt_fixture"/);
+    const page = await api(events + "?runId=" + waiting.id);
+    const after = page.events[0].seq;
+    const resumed = await request(events + "?runId=" + waiting.id + "&after=" + after, "GET", undefined, { ...accept, "last-event-id": "" });
+    const replay = await proxy(events + "?runId=" + waiting.id + "&after=999999&schema=v2", undefined,
+      { ...accept, "last-event-id": String(after) });
+    for (const response of [resumed, replay]) {
+      const records = (await response.text()).split("\n").filter(line => line.startsWith("data: ")).map(line => JSON.parse(line.slice(6)));
+      assert.deepEqual(records, page.events.slice(1));
+    }
+
+    const actor = "channel:email:Me+Help@example.org";
+    const external = await api(path + "/messages", "POST", {
+      prompt: 'Choose [CALL:ask_human {"question":"Continue?"}]', actor, wait: true,
+    });
+    assert.equal(external.status, "input_required");
+    const input = path + "/inputs/" + external.inputs[0].id;
+    const mismatch = await proxy(input, { answer: "yes", actor: "acct_member" });
+    assert.equal(mismatch.status, 403);
+    assert.equal((await mismatch.json<{ error: { code: string } }>()).error.code, "input_actor_mismatch");
+    const resumedRun = await post(input, { answer: "yes", actor, wait: true });
+    assert.equal(resumedRun.actor, actor);
+    assert.equal(resumedRun.status, "completed");
+
+    await control("remove-member");
+    assert.equal((await followSession(cookie)).status, 401);
+    assert.equal((await proxy(path + "/messages", { prompt: "denied" })).status, 401);
+  });
 
   await t.test("the opt-in SDK and the default SDK address the same history", async () => {
     const init = await fetch(origin + "/__obs-test/init", { method: "POST" });

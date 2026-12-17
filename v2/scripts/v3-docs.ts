@@ -226,7 +226,9 @@ const operations: Record<V3Operation, Operation> = {
   list_session_calls: calls, get_session_run_artifacts: artifacts, cancel_session_run: cancel,
   replay_run: { summary: "Replay a recorded run", body: object({ turn: int, atSeq: int, overrides: object(), trials: int }) },
   abort_session: { summary: "Stop work in this session", body: object({ keepQueued: flag, supersedeInputs: flag }) },
-  list_events: { summary: "Read a JSON event page", query: { runId: text, after: text } },
+  list_events: { summary: "Read a JSON event page or stream SSE over HTTP", query: {
+    runId: text, after: text, follow: { ...text, enum: ["1"], description: "Keep an idle session SSE stream open." },
+  } },
   get_history: { summary: "Read messages", query: { before: text, after: int, limit: int } },
   import_history: { summary: "Import messages", body: object({ messages: list(object()), append: flag }) },
   compact_session: { summary: "Summarize earlier messages", body: context },
@@ -276,11 +278,16 @@ for (const operationId of Object.keys(v3Routes) as V3Operation[]) {
   });
   for (const [name, schema] of Object.entries(query ?? {})) parameters.push({ in: "query", name, schema });
   if (operationId === "create_session") parameters.push({ in: "header", name: "Idempotency-Key", schema: text });
+  const response = content(success);
+  if (operationId === "list_events") {
+    parameters.push({ in: "header", name: "Last-Event-ID", schema: { ...int, minimum: 0 }, description: "Overrides after for SSE." });
+    Object.assign(response.content, { "text/event-stream": { schema: text } });
+  }
   (paths[path] ??= {})[method.toLowerCase()] = {
     operationId, summary, parameters,
     ...(body && { requestBody: { required: !!body.required || body === defaults, ...content(body) } }),
     responses: {
-      "2XX": { description: "Success", ...content(success) },
+      "2XX": { description: "Success", ...response },
       default: { description: "Request failed", ...content(ref("Error")) },
     },
   };

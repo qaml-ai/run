@@ -228,6 +228,16 @@ describe("camelrun v3 streaming", () => {
     assert.match(result.err, /503/);
   });
 
+  it("resumes --follow from the session cursor and preserves v3 event fields in JSONL", async () => {
+    const event = { seq: 4, runId: null, type: "session.updated", data: { sessionId: run.sessionId } };
+    const result = await cli(["sessions", "events", "ticket", "--follow", "--after", "3", "--json"], [
+      { events: [end, event], nextAfter: 4, nextCursor: "4" },
+    ]);
+    assert.deepEqual(result.out.map(line => JSON.parse(line)), [event]);
+    assert.deepEqual(result.requests.map(r => r.url.searchParams.get("after")), ["3", "4"]);
+    assert.match(result.err, /503/);
+  });
+
   it("rejects stalled page cursors", async () => {
     const result = await cli(["sessions", "events", "ticket", "--follow", "--after", "3"], [
       { events: [], nextAfter: 3, nextCursor: "3" },

@@ -1,15 +1,17 @@
 import json
 import re
 from pathlib import Path
+from typing import get_args
 
 import httpx
 import pytest
 
-from camelai_run.v3 import AsyncCamelRun, CamelRun, CamelRunError
+from camelai_run.v3 import AsyncCamelRun, CamelRun, CamelRunError, SessionState
 from conftest import API_KEY, BASE_URL, json_response
 
 
 def test_openapi_routes(api):
+    assert "queued" in get_args(SessionState)
     spec = Path(__file__).with_name("v3-openapi.json")
     if not spec.exists():
         spec = Path(__file__).resolve().parents[3] / "docs/v3/openapi.json"

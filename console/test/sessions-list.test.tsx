@@ -105,6 +105,13 @@ it("lists waiting and running sessions first, counts failures separately and ope
   expect(location.pathname).toBe("/console/sessions/s_8147");
 });
 
+it("shows queued sessions separately from idle sessions", () => {
+  openList("?show=queued", [created, { ...running, state: "queued" }]);
+  expect(names()).toEqual(["Jordan Lee"]);
+  expect(screen.getByRole("cell", { name: "Queued" })).toBeTruthy();
+  expect(button("Queued 1")).toBeTruthy();
+});
+
 it("marks waiting and running in the status gutter and leaves idle unmarked", () => {
   openList();
   for (const [row, label, tone] of [

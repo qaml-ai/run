@@ -1,3 +1,4 @@
+import type { Agent } from "../../worker/src/agent/context.ts";
 import { extractApiError } from "../../worker/src/types.ts";
 import { apiError } from "../../worker/src/lib/error-codes.ts";
 import worker, { AgentDO as BaseAgent, TenantDO as BaseTenant } from "./obs-errors-calls-worker.ts";
@@ -20,6 +21,10 @@ export class AgentDO extends BaseAgent {
     const result = await super.initV3Session(...args);
     if (args[1].key === "lost-init") throw apiError("do_update_pending", "Fixture lost init reply");
     return result;
+  }
+
+  async emitSessionEvent() {
+    (this as unknown as Agent).recordAndBroadcastEvent(null, "agent.updated", { agentId: "agt_fixture" });
   }
 
   async failGrade() {
@@ -135,6 +140,11 @@ export default {
         return (env.AGENT_DO.getByName(id) as unknown as AgentDO).raceLegacyInit(tenantId, id, late);
       };
       return Response.json({ during: await race(false), late: await race(true) });
+    }
+    if (action.startsWith("event:")) {
+      const agent = env.AGENT_DO.getByName(action.slice(6)) as unknown as AgentDO;
+      await agent.emitSessionEvent();
+      return Response.json({});
     }
     if (action.startsWith("grader-error:")) {
       const agent = env.AGENT_DO.getByName(action.split(":")[1]!) as unknown as AgentDO;

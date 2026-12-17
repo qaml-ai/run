@@ -8,7 +8,7 @@ export const AGENT_ID_SQL = `?1 || lower(hex(randomblob(${idBytes})))`;
 export const UNTITLED_AGENT = "Untitled agent";
 export const UNASSIGNED = "unassigned";
 export const V3_SEGMENT = /^(?!\.{1,2}$)[^/\\\x00-\x1f]+$/;
-export const STATUS = { active: "active", waiting: "waiting", idle: "idle", deleting: "deleting" } as const;
+export const STATUS = { active: "active", waiting: "waiting", queued: "queued", idle: "idle", deleting: "deleting" } as const;
 export type SessionStatus = typeof STATUS[keyof typeof STATUS];
 
 export const isAgentId = (ref: string) => ref.startsWith(AGENT_PREFIX)
@@ -21,7 +21,7 @@ export const isInlineSession = (agent?: string) => agent === undefined;
 export function sessionStatus(work: { running: boolean; queued: boolean; waiting: boolean }): SessionStatus {
   if (work.running) return STATUS.active;
   if (work.waiting) return STATUS.waiting;
-  return work.queued ? STATUS.active : STATUS.idle;
+  return work.queued ? STATUS.queued : STATUS.idle;
 }
 
 // One pass in either direction so a definition never becomes a session.

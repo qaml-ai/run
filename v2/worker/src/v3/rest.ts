@@ -351,7 +351,7 @@ async function perform(c: Ctx, op: V3Operation, core: Core): Promise<Response> {
   }
 
   // Reuse the v2 handlers with a fixed route template and the original bearer. Never forward
-  // arbitrary paths, operator headers, query tokens, or stream negotiation to the inner request.
+  // arbitrary paths, query tokens, or unlisted headers to the inner request.
   const url = new URL(c.req.url);
   const account = Object.hasOwn(accountRoutes, op);
   const obs = Object.hasOwn(observabilityRoutes, op);
@@ -373,7 +373,15 @@ async function perform(c: Ctx, op: V3Operation, core: Core): Promise<Response> {
   if (obs) observabilityQuery(op, q);
   if (account) accountQuery(op, q);
   if (op === "get_limits") url.search = "?detail=false";
-  const headers = { authorization: c.req.header("authorization")!, "content-type": "application/json" };
+  const headers = new Headers({ authorization: c.req.header("authorization")!, "content-type": "application/json" });
+  if (op === "list_events") {
+    q.set("schema", "v3");
+    if (c.req.header("accept")?.includes("text/event-stream")) {
+      headers.set("accept", "text/event-stream");
+      const last = c.req.header("last-event-id");
+      if (last) headers.set("last-event-id", last);
+    }
+  }
   const dispatch = () => core.dispatch(new Request(url, {
     method, headers, signal: c.req.raw.signal, body: method === "GET" ? undefined : c.req.raw.body,
   }), auth.kind === "oauth" ? auth : undefined);

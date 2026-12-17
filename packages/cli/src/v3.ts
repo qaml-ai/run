@@ -94,7 +94,7 @@ const examples: Partial<Record<V3Operation, string>> = {
   update_agent: '--name "Support"', replace_agent: '--config defaults.json',
   create_session: "--agent help --key ticket-41 --idempotency-key ticket-41",
   list_models: "--include unavailable --provider azure --all",
-  list_sessions: "--agent help --state waiting --limit 20 --all",
+  list_sessions: "--agent help --state queued --limit 20 --all",
   update_session_model: "--model azure/gpt-6-luna --expected-model camelrun/default",
   update_session_spend_limit: "--spend-limit-usd 5 --expected-spend-limit-usd 2",
   send_message: '"Continue" --wait', start_run: '"Hello" --stream', run_stateless: '"Translate hello into Greek"',

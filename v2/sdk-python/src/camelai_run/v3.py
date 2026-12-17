@@ -11,7 +11,7 @@ from ._async_client import AsyncCamelRun as _AsyncTransport
 from ._client import CamelRun as _Transport
 from ._errors import CamelRunError as CamelRunError
 
-SessionState = Literal["active", "waiting", "idle", "deleting"]
+SessionState = Literal["active", "waiting", "queued", "idle", "deleting"]
 _Json = dict[str, Any]
 _Result = TypeVar("_Result")
 

@@ -118,6 +118,37 @@ async function pollUntilTerminal(
   throw new Error(`Timed out waiting for ${path}`);
 }
 
+test("v3 session state follows a run waiting for a concurrency slot across REST and MCP", async t => {
+  const { worker, origin, admin } = await startQueueWorker(t);
+  const { fetcher, api, fixture } = makeHelpers(worker, origin);
+  const { apiKey, tenantId } = await CamelRun.createTenant({
+    baseUrl: origin, fetch: fetcher, adminKey: admin, name: "queue-state", initialCreditsUsd: 10,
+  });
+  assert.equal((await fixture(tenantId, "limit", { limit: 1 })).status, 200);
+  const blocker = { runId: "hold", agentId: "agt-blocker", ttlMs: 60_000 };
+  assert.equal((await fixture(tenantId, "acquire", blocker)).status, 200);
+  const path = "/v3/sessions/chat";
+  const session = await api(apiKey, "/v3/sessions", { body: { key: "chat", model: "mock/default" } });
+  assert.equal(session.json.state, "idle");
+  const run = await api(apiKey, path + "/runs", { body: { prompt: "hello", wait: false } });
+  assert.equal(run.status, 202);
+  assert.equal((await api(apiKey, path)).json.state, "queued");
+  assert.equal((await api(apiKey, "/v3/sessions")).json.sessions[0].state, "queued");
+  assert.equal((await api(apiKey, "/v3/sessions?state=queued")).json.sessions[0].id, session.json.id);
+  for (const state of ["idle", "active", "waiting"]) {
+    assert.deepEqual((await api(apiKey, "/v3/sessions?state=" + state)).json.sessions, []);
+  }
+  const mcp = createMcpClient({
+    defaultBearer: apiKey, send: init => fetcher(origin + "/v3/mcp", { ...init, method: "POST" }),
+  });
+  assert.equal((await mcp.call("list_sessions", { state: "queued" })).json.sessions[0].state, "queued");
+  assert.equal((await mcp.call("get_session", { session: "chat" })).json.state, "queued");
+  assert.equal((await fixture(tenantId, "release", { runId: blocker.runId })).status, 200);
+  await pollUntilTerminal(api, apiKey, path + "/runs/" + run.json.id);
+  assert.equal((await api(apiKey, path)).json.state, "idle");
+  assert.deepEqual((await api(apiKey, "/v3/sessions?state=queued")).json.sessions, []);
+});
+
 test("admission queue: 21 queued runs with limit=3 never fail, respect concurrency cap, preserve FIFO order, and explicit reject still gets 429", { timeout: 120_000 }, async (t) => {
   const { worker, origin, admin } = await startQueueWorker(t);
   const { fetcher, api, fixture } = makeHelpers(worker, origin);

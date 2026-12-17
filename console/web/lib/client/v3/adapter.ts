@@ -583,7 +583,7 @@ async function modelPages<T extends { id: string }>(query: Record<string, string
   let offset = 0;
   // Catalog cursors are offsets. Promise.all keeps catalog order even when pages finish out of order.
   if (page.nextCursor === String(limit) && total !== undefined && Number.isSafeInteger(total)) {
-    while (offset + limit < total) {
+    while (page.nextCursor && offset + limit < total) {
       const count = Math.min(batchSize, Math.ceil((total - offset) / limit) - 1);
       const pages = await Promise.all(Array.from({ length: count }, (_, i) => load(offset + (i + 1) * limit)));
       for (const result of pages) collect(result.models);
@@ -593,6 +593,7 @@ async function modelPages<T extends { id: string }>(query: Record<string, string
   }
   // Follow growth past the original total, or walk sequentially without a total.
   while (page.nextCursor) {
+    if (!/^\d+$/.test(page.nextCursor)) break;
     const next = Number(page.nextCursor);
     if (!Number.isSafeInteger(next) || next <= offset) break;
     offset = next;

@@ -128,6 +128,9 @@ it("translates session filters, failure details, history and the last run", asyn
   expect(next.complete).toBe(false);
   expect(next.nextCursor).toBeUndefined();
   expect(next.sessions[0].state).toBeUndefined();
+  reply({ ...sessionPage, sessions: [{ ...session, state: "queued" }] });
+  expect((await listSessions({ state: "queued" })).sessions[0].state).toBe("queued");
+  expect(last("sessions").query.state).toBe("queued");
   const detail = {
     ...binding, kind: "customer", state: "waiting", handedOff: false, agentRevision: 3, handoffTools: [],
     id: session.id, key: session.key, model: "example", tenantId: "tenant", engine: "pi",
@@ -954,7 +957,14 @@ it("loads scoped catalog offsets concurrently in order, keeps first occurrences 
   })).toEqual([null, "100", "200", "300", "400", "500", "600", "700"]);
 });
 
-it.each(["1", "0"])("stops on a non-advancing model cursor %s without a total", async nextCursor => {
+it("skips remaining batches when the catalog shrinks", async () => {
+  reply({ models: [{ id: "first" }], total: 1002, nextCursor: "100" });
+  for (let i = 0; i < 5; i++) reply({ models: [], nextCursor: null });
+  expect(await api.modelCatalog({})).toEqual([{ id: "first" }]);
+  expect(fetcher).toHaveBeenCalledTimes(6);
+});
+
+it.each(["1", "0", "1e2", "0x10"])("stops on a repeated, backward or invalid model cursor %s without a total", async nextCursor => {
   reply({ models: [{ id: "a" }], nextCursor: "1" });
   reply({ models: [{ id: "b" }], nextCursor });
   expect(await api.modelCatalog({})).toEqual([{ id: "a" }, { id: "b" }]);
