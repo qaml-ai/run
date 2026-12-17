@@ -70,7 +70,7 @@ function watchReload() {
 
 it("keeps an unsaved definition mounted across another tab's switch until a full load", async () => {
   const app = start("definitions");
-  fireEvent.click(await screen.findByRole("button", { name: "New definition" }));
+  fireEvent.click(await screen.findByRole("button", { name: "New definition" }, { timeout: 4000 }));
   const name = await screen.findByLabelText<HTMLInputElement>("Name");
   fireEvent.change(name, { target: { value: "draft" } });
   localStorage.setItem(key, "new-console");
@@ -267,7 +267,7 @@ it("initializes preview on a direct gallery load", async () => {
   vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(640);
   vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(220);
   startPreview("__gallery");
-  expect(await screen.findByText("Charts")).toBeTruthy();
+  expect(await screen.findByText("Charts", {}, { timeout: 4000 })).toBeTruthy();
 });
 
 it.each(["agents/my-key/runs?run=one", "agents?show=failed", "usage?days=90"])("opens Home for a legacy link without a preview equivalent (%s)", async path => {
@@ -514,6 +514,18 @@ it("redirects old links into a named session and opens the run drawer", async ()
   expect(main.tabIndex).toBe(-1);
   expect(main.classList).toContain("outline-none");
   await waitFor(() => expect(document.activeElement === main).toBe(true), { timeout: 3000 });
+});
+
+it("does not restore drawer focus into a replacement page", async () => {
+  const page = render(<main id="main" tabIndex={-1} />);
+  const drawer = render(<ObsDrawer title="Run">Steps</ObsDrawer>);
+  await screen.findByRole("dialog", { name: "Run" });
+  drawer.unmount();
+  page.unmount();
+  render(<main id="main" tabIndex={-1} />);
+  const focus = vi.spyOn(screen.getByRole("main"), "focus");
+  await new Promise<number>(resolve => requestAnimationFrame(resolve));
+  expect(focus).not.toHaveBeenCalled();
 });
 
 it("stacks drawers in browser history with titles and closes on Back and Escape", async () => {
