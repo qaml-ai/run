@@ -54,7 +54,7 @@ function runningSub({ busy, agent, active: mine, lastRunAt, now }: LiveSessions)
   const { active, limit, queued } = busy;
   const waiting = queued ? <span className="text-foreground">{formatCount(queued)} queued</span> : null;
   if (limit <= 0) return <>No limit on sessions at the same time{waiting && <> · {waiting}</>}</>;
-  if (agent) return `${agent} · ${formatCount(active)} of ${formatCount(limit)} slots in use across all agents`;
+  if (agent) return `${agent} · all agents: ${formatCount(active)} of ${formatCount(limit)}`;
   // Nothing running: say when something last ran, so a quiet account still reads as alive.
   if (!mine && !queued && lastRunAt) return `Last run ${formatAgo(lastRunAt, now)}`;
   const free = Math.max(0, limit - active);
@@ -63,7 +63,8 @@ function runningSub({ busy, agent, active: mine, lastRunAt, now }: LiveSessions)
 }
 
 function waitingSub({ waiting, split, oldestWaitingAt, now }: LiveSessions) {
-  if (waiting === 0) return "Runs paused on an approval or a question show up here.";
+  // What belongs here is in the name's tooltip; an empty list just says so.
+  if (waiting === 0) return "None right now";
   if (!split) return;
   const { approval, question } = split;
   return [
@@ -189,7 +190,9 @@ function Upgrade({ live, now, queuedInRange, isLive }: {
     const limit = live.queue.limit ?? busy?.limit;
     // A one-day range already names the day.
     const when = now === "today" || now.startsWith("on ") ? "at " + formatClock(at) : `${day} at ${formatClock(at)}`;
-    sentence = `Some runs had to wait ${now} because ${limit ? `all ${formatCount(limit)} slots were` : "every slot was"} busy, most recently ${when}.`;
+    // After a raise, the slots that were full are the old limit's.
+    const then = limit && busy && busy.limit > 0 && busy.limit !== limit ? " (your limit then)" : "";
+    sentence = `Some runs had to wait ${now} because ${limit ? `all ${formatCount(limit)} slots were` : "every slot was"} busy${then}, most recently ${when}.`;
   }
   return (
     <div className="flex min-h-12 flex-wrap items-center justify-between gap-x-6 gap-y-2 border-t px-[18px] py-2.5 text-[13px]/[18px]">
@@ -224,7 +227,7 @@ function SessionPanel({ state, latest }: { state: HomeState; latest: LiveSession
       onFocus={() => hold("focus", true)} onBlur={event => {
         if (!event.currentTarget.contains(event.relatedTarget)) hold("focus", false);
       }}>
-      <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_minmax(260px,300px)]">
+      <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_minmax(280px,320px)]">
         <SlotsChart state={state} slots={slots} live={nowBar} limit={live.busy && live.busy.limit > 0 ? live.busy.limit : undefined} />
         <div className="flex flex-col border-t lg:border-t-0 lg:border-l">
           <LiveFigures live={live} />

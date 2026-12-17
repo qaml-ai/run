@@ -171,10 +171,10 @@ export function slotTooltip(row: SlotRow, span: SlotSpan, current: number | null
   const limit = row.kind === "past" && row.limit != null && current != null && row.limit !== current
     ? ` · limit ${formatCount(row.limit)} then` : "";
   const mine = row.kind === "now" ? row.nowMine : row.mine;
-  const share = agent && mine != null ? ` · ${formatCount(mine)} from ${agent}` : "";
+  const share = agent && mine != null ? ` (${formatCount(mine)} ${agent})` : "";
   // A past bar is one moment, the busiest in its stretch: not a total over it.
-  const busiest = row.kind === "past" ? "busiest: " : "";
-  return `${when} · ${busiest}${formatCount(running)} running${queued ? ` · ${formatCount(queued)} queued` : ""}${share}${limit}`;
+  const busiest = row.kind === "past" ? "at its busiest, " : "";
+  return `${when} · ${busiest}${formatCount(running)} running${share}${queued ? ` · ${formatCount(queued)} queued` : ""}${limit}`;
 }
 
 /** What the title's hover says the bars are. */

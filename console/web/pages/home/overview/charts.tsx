@@ -1,6 +1,6 @@
 import { Bar, BarChart, CartesianGrid, Line, LineChart, XAxis, YAxis, type BarRectangleItem, type DotItemDotProps } from "recharts";
 import {
-  ChartKey, ChartTooltipLine, ObsChart, TONES, UsualBand, barProps, gridProps, lineProps, niceTicks, squarePoint, xAxisProps, yAxisProps,
+  ChartKey, ChartTooltipLine, ObsChart, TONES, UsualBand, activePoint, barProps, gridProps, lineProps, niceTicks, squarePoint, xAxisProps, yAxisProps,
 } from "@/components/obs/chart";
 import { ChartTooltip } from "@/components/ui/chart";
 import type { HomeState } from "@/lib/home-state";
@@ -19,7 +19,7 @@ const fields = { usage: "runs", spend: "spend", issues: "failed" } as const;
 function tooltip(tab: Tab, row: Day, usual?: UsualRange) {
   const date = formatDayLabel(row.date);
   const format = tab === "spend" ? wholeDollars : tab === "outcomes" ? formatPercent : formatCount;
-  const day = date === "Today" ? "Today so far" : date;
+  const day = date;
   let value: string;
   switch (tab) {
     case "usage": value = runsText(row.runs); break;
@@ -93,6 +93,8 @@ export function GoalLine({ state, daily: { days, usual } }: ChartProps) {
     if (cx == null || cy == null || day.rate == null) return null;
     const picked = day.date === highlight;
     if (!picked && !active && days.length > 7) return null;
+    // The hovered point lifts off the line like the picked one.
+    if (active && !picked) return <g {...(today ? {} : { cursor: "pointer", onClick: () => pick(state, "outcomes", day.date) })}>{activePoint({ cx, cy })}</g>;
     const action = today ? {} : { cursor: "pointer", onClick: () => pick(state, "outcomes", day.date) };
     return (
       <g {...action}>
