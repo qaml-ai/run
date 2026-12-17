@@ -28,11 +28,17 @@ test("TenantDO backfills identities once without adopting older sessions or crea
   const get = (key: string) => sessions.find(s => s.key === key)!;
   assert.equal(get("bound").agent, "support");
   assert.equal(get("bound").agentId, agents[1].id);
-  assert.equal(get("bound").agentRevision, null);
-  for (const key of ["older", "tied"]) {
+  assert.equal(get("bound").agentRevision, 12);
+  const ambiguous = [
+    "legacy", "older", "tied", "oauth", "ch_slack_thread_1234567890",
+    "custom-copy", "edited-copy", "manual-fork-z1b2c3",
+  ];
+  for (const key of ambiguous) {
+    assert.equal(get(key).kind, "customer", key);
     assert.equal(get(key).agent, "support");
-    assert.equal(get(key).agentId, null);
+    assert.equal(get(key).agentId, null, key);
     assert.equal(get(key).agentName, null);
+    assert.equal(get(key).agentRevision, null);
   }
   assert.equal(get("inline").agent, null);
   assert.equal(get("inline").agentId, null);
@@ -42,9 +48,11 @@ test("TenantDO backfills identities once without adopting older sessions or crea
   assert.equal(result.alias?.name, "Edited");
   assert.equal(result.original?.slug, agents[1].id);
   assert.deepEqual(Object.keys(result.original!).sort(), ["config", "createdAt", "slug", "updatedAt"]);
+  assert.deepEqual(result.before, ["bound"]);
   assert.deepEqual(result.retained, ["bound"]);
-  for (const key of ["bound-fork-a1b2c3", "custom-copy", "old-client-copy"]) {
+  for (const key of ["older-fork-a1b2c3", "old-client-copy"]) {
     assert.equal(get(key).kind, "system");
+    assert.equal(get(key).agent, "support");
     assert.equal(get(key).agentId, null);
   }
   assert.equal(get("snapshot").agent, "support");
@@ -53,6 +61,8 @@ test("TenantDO backfills identities once without adopting older sessions or crea
   assert.equal(get("snapshot").agentRevision, 12);
   assert.equal(get("mismatch").agentId, null);
   assert.equal(get("missing-proof").agentId, null);
-  assert.deepEqual(result.visible, ["bound", "inline", "mismatch", "missing-proof", "older", "snapshot", "tied"]);
+  const unassigned = [...ambiguous, "inline", "mismatch", "missing-proof"];
+  assert.deepEqual(result.unassigned, unassigned.sort());
+  assert.deepEqual(result.visible, [...unassigned, "bound", "snapshot"].sort());
   assert.deepEqual(result.adopted, []);
 });

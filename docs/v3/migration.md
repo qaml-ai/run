@@ -22,13 +22,21 @@ agents and sessions. A simple path prefix replacement would target the wrong obj
 
 1. Read the agent by slug, then store its `agent_` ID. Changing the name preserves
    both identifiers. Reuse of a deleted slug creates a different agent.
-2. Keep using existing session keys and IDs. Legacy inline sessions stay unassigned
-   (`agent: null`). A legacy record can retain its slug with `agentId: null` if
-   its original parent is unknown. Only new inline v3 sessions create an Untitled agent.
+2. Keep using existing session keys and IDs. Sessions created before stable agent
+   IDs remain unassigned. A slug can be reused, so v3 keeps the recorded slug in
+   `agent` and leaves `agentId`, `agentName` and `agentRevision` null. Legacy
+   inline sessions also have `agent: null`. Find these sessions with
+   `GET /v3/sessions?agent=unassigned`. Only new inline v3 sessions create an
+   Untitled agent.
 3. Send prompts to the session. Check the run's `status` for success or failure.
    Use session `state` for current work and filter lists with `?state=waiting`
    to find sessions that need an answer. Session detail keeps the runtime
    `status` field (`running` or `idle`) where available.
+
+Channel and hosted MCP conversations remain visible by default. Legacy forks
+with custom keys can also appear because v2 recorded no way to distinguish them
+from ordinary sessions. Use `includeSystem=true` to see forks with generated
+keys and other recognized system sessions.
 
 Existing tool identity JWT claims (`agent`, `definition`, `client_id`),
 `X-CamelRun-Agent`, scope names, workflow and codemode builtins retain their

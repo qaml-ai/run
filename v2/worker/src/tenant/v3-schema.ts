@@ -21,17 +21,11 @@ export function ensureIdentities(t: Tenant): void {
     UNION ALL SELECT 1 FROM agents_index WHERE v3_system IS NULL LIMIT 1`).toArray().length) return;
   t.ctx.storage.transactionSync(() => {
     sql.exec(`UPDATE definitions SET v3_id=${AGENT_ID_SQL} WHERE v3_id IS NULL`, AGENT_PREFIX);
-    // Regular v2 creates wrote features_json even for empty feature sets. Legacy direct index
-    // writes did not, so a named row without it could be a custom-key fork carrying a stale slug.
-    // A default fork key remains recognizable even if a later edit populated features_json.
-    const system = `${systemKeySql("agent_key")}
-      OR (substr(agent_key,-12,6)='-fork-' AND substr(agent_key,-6) NOT GLOB '*[^0-9a-f]*')
-      OR (definition_slug IS NOT NULL AND features_json IS NULL)`;
-    // A replacement cannot own an older session. Equal timestamps cannot establish order either.
-    sql.exec(`UPDATE agents_index SET v3_system=(${system}),
-      (v3_agent_id, v3_slug, v3_name) = (SELECT v3_id, slug, v3_name FROM definitions
-        WHERE slug=agents_index.definition_slug AND created_at<agents_index.created_at AND v3_inline_session IS NULL
-          AND NOT (${system}))
+    // Legacy rows only recorded a slug. A fork can copy it after reuse and a later PUT can
+    // populate features_json. Neither timestamps nor features identify the original parent.
+    // Keep the label, leave ownership unknown and hide only recognizable system keys.
+    sql.exec(`UPDATE agents_index SET v3_system=(${systemKeySql("agent_key")}
+      OR (substr(agent_key,-12,6)='-fork-' AND substr(agent_key,-6) NOT GLOB '*[^0-9a-f]*'))
       WHERE v3_system IS NULL`);
   });
 }
