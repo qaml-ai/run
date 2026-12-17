@@ -637,6 +637,7 @@ ID first, then uses the time of the error relative to completed tool rounds.
 #### POST /v2/analytics/sql
 
 Send a single read-only query such as `{"sql":"SELECT model, COUNT(*) AS run_count FROM runs GROUP BY 1","limit":25}`.
+Set `schemaVersion` to `"v3"` for `session_id`, `agent` and `session_ms`. The default is `"v2"`.
 A tenant API key needs `agent:read`. SQL reads R2 Iceberg through Basin SQL and always filters each table
 by the authenticated tenant. The response includes `columns`, `rows`, `countName: "rows"`, `count`,
 `scope` with the submitted SQL, `limit`, `cut`, `truncated` and `coverage`. The default is 100 rows, with

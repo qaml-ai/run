@@ -88,6 +88,7 @@ issue to inspect it.
   complete. Compare `failedRunCount` with `recoveredCount` and inspect `exampleRuns`.
 - `query_sql({ sql, limit })` runs a single `SELECT` over terminal `runs`, `calls`, `errors`,
   `admission_events`, `outcomes` (goal hits) and `events` in Iceberg (default 100 rows, maximum 1,000).
+  Set `schemaVersion` to `"v3"` for `session_id`, `agent` and `session_ms`. The default is `"v2"`.
   SQL returns the raw `actor` and the linked `user_id` at write time. Check `coverage` for each query.
   With a join, `SELECT *` returns keys like `runs.status` or `r.status` for `runs AS r`.
   See [Analytics SQL](../../v2/docs/ANALYTICS_SQL.md) for columns and example queries.

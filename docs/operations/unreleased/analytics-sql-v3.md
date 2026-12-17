@@ -1,0 +1,1 @@
+Tenant analytics SQL now accepts `schemaVersion: "v3"` on `POST /v2/analytics/sql` and MCP `query_sql`. Use `session_id`, `agent` (slug) and `session_ms`. Existing queries default to v2. See `v2/docs/ANALYTICS_SQL.md`.

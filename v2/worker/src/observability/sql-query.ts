@@ -5,7 +5,7 @@ import type { Env } from "../types.ts";
 import { executeBasinSql, type BasinSqlColumn, type BasinSqlEnv } from "./basin-sql.ts";
 import { buildObsCoverage, readIcebergCoverage, readTenantObsDelivery, type ObsCoverage, type ObsUnavailableTableNote } from "./coverage.ts";
 import { guardAndRewriteSql, type GuardedSqlOptions, type GuardedSqlResult, SQL_MAX_LIMIT, SQL_MAX_QUERY_CHARS } from "./sql-guard.ts";
-import { SQL_TABLE_SPECS, type LogicalSqlTableName } from "./sql-tables.ts";
+import { SESSION_ID_PREFIX, SQL_TABLE_SPECS, type LogicalSqlTableName, type SqlSchemaVersion } from "./sql-tables.ts";
 
 export const SQL_MCP_MAX_BYTES = 40_000;
 export const SQL_HTTP_MAX_BYTES = 256 * 1024;
@@ -13,6 +13,7 @@ export const SQL_HTTP_MAX_BYTES = 256 * 1024;
 export type SqlQueryInput = {
   sql: string;
   limit?: number;
+  schemaVersion?: SqlSchemaVersion;
 };
 
 export type SqlQueryResponse = {
@@ -36,14 +37,15 @@ export type SqlQueryResponse = {
 type SqlQueryEnv = BasinSqlEnv & PublicHostsEnv & Partial<Pick<Env, "TENANT_DO">>;
 
 /** Validate and rewrite without reading any data. Ops must audit the resulting scope before execution. */
-export function prepareAnalyticsSql(raw: unknown, tenantId: GuardedSqlOptions["tenantId"], oauth = false) {
+export function prepareAnalyticsSql(raw: unknown, tenantId: GuardedSqlOptions["tenantId"], oauth = false, defaultSchemaVersion?: SqlSchemaVersion) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     throw apiError("invalid_request", "Expected a JSON object with sql");
   }
   const obj = raw as Record<string, unknown>;
   for (const key of Object.keys(obj)) {
-    if (key !== "sql" && key !== "limit") {
-      throw apiError("invalid_request", "Only sql and limit are supported");
+    if (key !== "sql" && key !== "limit" && !(defaultSchemaVersion && key === "schemaVersion")) {
+      const versioned = defaultSchemaVersion === "v3" || (defaultSchemaVersion && Object.hasOwn(obj, "schemaVersion"));
+      throw apiError("invalid_request", versioned ? "Only sql, limit and schemaVersion are supported" : "Only sql and limit are supported");
     }
   }
   if (typeof obj.sql !== "string" || !obj.sql.trim() || obj.sql.length > SQL_MAX_QUERY_CHARS) {
@@ -56,14 +58,19 @@ export function prepareAnalyticsSql(raw: unknown, tenantId: GuardedSqlOptions["t
     }
     limit = obj.limit;
   }
-  const guarded = guardAndRewriteSql(obj.sql, { tenantId, defaultLimit: limit, maxLimit: limit, oauth });
-  return { sql: obj.sql, guarded };
+  const schemaVersion = obj.schemaVersion === undefined ? defaultSchemaVersion : obj.schemaVersion;
+  if (schemaVersion !== undefined && schemaVersion !== "v2" && schemaVersion !== "v3") {
+    throw apiError("invalid_request", "schemaVersion must be v2 or v3");
+  }
+  const guarded = guardAndRewriteSql(obj.sql, { tenantId, defaultLimit: limit, maxLimit: limit, oauth, schemaVersion });
+  return { sql: obj.sql, guarded, schemaVersion } as const;
 }
 
-function attachConsoleUrls(rows: Array<Record<string, unknown>>, origin: string): Array<Record<string, unknown>> {
+function attachConsoleUrls(rows: Array<Record<string, unknown>>, origin: string, version?: SqlSchemaVersion): Array<Record<string, unknown>> {
   const agents = `${origin}/console/agents`;
   return rows.map((row) => {
-    const agentId = typeof row.agent_id === "string" && row.agent_id ? row.agent_id : "";
+    const id = version === "v3" ? row.session_id : row.agent_id;
+    const agentId = typeof id === "string" && (version !== "v3" || (id.startsWith(SESSION_ID_PREFIX) && id.length > SESSION_ID_PREFIX.length)) ? id : "";
     const runId = typeof row.run_id === "string" && row.run_id ? row.run_id : "";
     if (!agentId && !runId && !row.user_id && !row.actor && !row.issue_key) return row;
     const consoleUrl = agentId && runId
@@ -115,9 +122,9 @@ export async function executeAnalyticsSql(
   env: SqlQueryEnv,
   tenantId: string,
   raw: unknown,
-  opts: { publicOrigin?: string; oauth?: boolean; maxBytes?: number } = {},
+  opts: { publicOrigin?: string; oauth?: boolean; maxBytes?: number; defaultSchemaVersion?: SqlSchemaVersion } = {},
 ): Promise<SqlQueryResponse> {
-  const { sql, guarded } = prepareAnalyticsSql(raw, tenantId, opts.oauth);
+  const { sql, guarded, schemaVersion } = prepareAnalyticsSql(raw, tenantId, opts.oauth, opts.defaultSchemaVersion ?? "v2");
 
   const scope = {
     tenantId,
@@ -164,7 +171,7 @@ export async function executeAnalyticsSql(
   ]);
   const rowTruncated = basin.rows.length > guarded.limit;
   const origin = normalizeHostedOrigin(opts.publicOrigin ?? "", env);
-  const rows = attachConsoleUrls(basin.rows.slice(0, guarded.limit), origin);
+  const rows = attachConsoleUrls(basin.rows.slice(0, guarded.limit), origin, schemaVersion);
   const missingStreams = new Set(guarded.referencedTables.map(t => SQL_TABLE_SPECS[t].stream)
     .filter(stream => delivery && !delivery.pipelineConfigured[stream]));
   const note = missingStreams.size

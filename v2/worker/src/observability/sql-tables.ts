@@ -26,9 +26,17 @@ function table(logicalName: LogicalSqlTableName, columns: string, event?: string
 // Missing or malformed tenant IDs must never opt a caller into cross-tenant reads.
 export const ALL_TENANTS = Symbol("ops");
 
+export const SESSION_ID_PREFIX = "agt_";
+export type SqlSchemaVersion = "v2" | "v3";
+
+export function sqlColumn(name: string, version: SqlSchemaVersion = "v2") {
+  if (version === "v2") return name;
+  return name === "agent_id" ? "session_id" : name === "definition_slug" ? "agent" : name === "agent_ms" ? "session_ms" : name;
+}
+
 // The physical runs stream also carries internal telemetry (including credential and billing events).
 // Use the same leaf for user queries and server-side coverage.
-export function tenantLeaf(spec: SqlTableSpec, columns: readonly string[], tenantId: string | typeof ALL_TENANTS) {
+export function tenantLeaf(spec: SqlTableSpec, columns: readonly string[], tenantId: string | typeof ALL_TENANTS, version?: SqlSchemaVersion) {
   const all = tenantId === ALL_TENANTS;
   if (!all && (!tenantId || /[\\\0]/.test(tenantId))) throw apiError("sql_query_rejected", "Invalid tenant. Sign in again or use a valid tenant API key.");
   const tenant = all ? "TRUE" : "tenant_id = '" + tenantId.replaceAll("'", "''") + "'";
@@ -36,8 +44,23 @@ export function tenantLeaf(spec: SqlTableSpec, columns: readonly string[], tenan
     : spec.event ? ` AND event = '${spec.event}'` : "";
   const leaf = (cols: readonly string[]) =>
     `(SELECT ${cols.join(", ")} FROM ${spec.physicalName} WHERE ${tenant}${filter})`;
+  // Alias only the final projection so the snapshot join keeps its physical keys.
+  function project(c: string, prefix = "") {
+    const name = sqlColumn(c, version);
+    // Delivery failures copy event-specific labels (e.g. run_followup's live/backfill)
+    // into definition_slug even when the session ID is real.
+    if (name === "agent" && spec.logicalName === "errors") {
+      return "CASE WHEN raw_code = 'analytics_pipeline_failed' THEN NULL ELSE definition_slug END AS agent";
+    }
+    // Pipeline delivery errors can carry a vendor or funding surface in agent_id.
+    // Customer events may supply a key, and admission may precede a session.
+    if (name === "session_id" && ["errors", "events", "admission_events"].includes(spec.logicalName)) {
+      return `CASE WHEN SUBSTR(agent_id, 1, ${SESSION_ID_PREFIX.length}) = '${SESSION_ID_PREFIX}' AND LENGTH(agent_id) > ${SESSION_ID_PREFIX.length} THEN agent_id END AS session_id`;
+    }
+    return prefix + c + (name === c ? "" : " AS " + name);
+  }
   const indexed = (col: string) => col === "user_id" || col === "goal_hits";
-  if (spec.logicalName !== "runs" || !columns.some(indexed)) return leaf(columns);
+  if (spec.logicalName !== "runs" || !columns.some(indexed)) return leaf(columns.map(c => project(c)));
 
   // AgentDO emits terminal metrics. TenantDO emits the resolved identity and
   // goals separately. Keep older terminals and never multiply spend on retry.
@@ -45,7 +68,7 @@ export function tenantLeaf(spec: SqlTableSpec, columns: readonly string[], tenan
   // Agent and run IDs can coincide across accounts. Scope both deduplication and the join.
   const keys = all ? "tenant_id, agent_id, run_id" : "agent_id, run_id";
   const snapshots = `(SELECT ${keys}, user_id, goal_hits FROM ${spec.physicalName} WHERE ${tenant} AND event = 'run_indexed')`;
-  return `(SELECT ${columns.map(c => (indexed(c) ? "i." : "r.") + c).join(", ")} FROM ${terminal} AS r
+  return `(SELECT ${columns.map(c => project(c, indexed(c) ? "i." : "r.")).join(", ")} FROM ${terminal} AS r
     LEFT JOIN (SELECT ${keys}, MAX(user_id) AS user_id, MAX(goal_hits) AS goal_hits
                FROM ${snapshots} AS snapshots GROUP BY ${keys}) AS i
     ON ${all ? "r.tenant_id = i.tenant_id AND " : ""}r.agent_id = i.agent_id AND r.run_id = i.run_id)`;
