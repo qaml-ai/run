@@ -1,3 +1,4 @@
+import { eventSchema, v3Event, type EventSchema } from "./event-schema.ts";
 import { EGRESS_DEADLINES, withDeadline } from "./lib/egress.ts";
 import { fetchWithoutRedirects, UnexpectedRedirect } from "./lib/no-redirect.ts";
 import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
@@ -56,11 +57,12 @@ export function parseRetryAfterMs(headerValue: string | null, now = Date.now()):
 export async function createWebhookRecord(
   env: Env,
   tenantId: string,
-  input: { url: string; events?: unknown; secret?: unknown },
+  input: { url: string; events?: unknown; secret?: unknown; schemaVersion?: unknown },
+  defaultSchema: EventSchema = "v2",
 ): Promise<WebhookCreateResult> {
   assertSafeWebhookUrl(input.url, env);
   const events = parseWebhookEvents(input.events);
-  return getTenantStub(env, tenantId).createWebhook({ ...input, events });
+  return getTenantStub(env, tenantId).createWebhook({ ...input, events, schemaVersion: eventSchema(input.schemaVersion, defaultSchema) });
 }
 
 export async function listWebhookRecords(env: Env, tenantId: string): Promise<WebhookView[]> {
@@ -72,6 +74,7 @@ export async function updateWebhookRecord(env: Env, tenantId: string, webhookId:
     throw new ApiError(400, "invalid_request", "Send a JSON object with url, events or enabled");
   }
   const input = body as Record<string, unknown>;
+  if ("schemaVersion" in input) throw new ApiError(400, "invalid_request", "Webhook schemaVersion is immutable");
   if ("secret" in input) {
     throw new ApiError(400, "invalid_request", "A webhook's secret can't be changed. Delete the webhook and add it again for a new secret.");
   }
@@ -233,16 +236,23 @@ export function storedWebhookEvents(value: unknown): string[] | null {
 }
 
 /** Whether an endpoint subscribed to `events` gets `eventType` (`agent.run.completed` and `run_completed` name `run.completed`). */
-export function webhookSubscribes(events: unknown, eventType: string): boolean {
+export function webhookSubscribes(events: unknown, eventType: string, schema: EventSchema = "v2"): boolean {
   const list = events === undefined ? [] : storedWebhookEvents(events);
   if (list === null) return false;
   const subscribed = list.length ? list : ["*"];
-  const norm = (s: string) => s.replace(/^agent\./, "").replaceAll(".", "_");
+  // Legacy v2 alias only. In v3 agent.* is a separate namespace.
+  const norm = (s: string) => (schema === "v2" ? s.replace(/^agent\./, "") : s).replaceAll(".", "_");
   if (subscribed.some((s) => s === eventType || norm(s) === norm(eventType))) return true;
   return !OPT_IN_WEBHOOK_EVENTS.has(eventType) && subscribed.includes("*");
 }
 
 type WebhookMessage = Extract<QueueMessagePayload, { kind: "webhook" }>;
+
+function projectWebhook(item: WebhookMessage, schema: EventSchema = "v2"): WebhookMessage {
+  if (schema === "v2") return item;
+  const { type, data } = v3Event(item.eventType, item.payload);
+  return { ...item, eventType: type, payload: data };
+}
 
 function webhookEnvelope(item: WebhookMessage): string {
   return JSON.stringify({
@@ -339,7 +349,8 @@ export async function sendWebhookTest(env: Env, tenantId: string, webhookId: str
     kind: "webhook", tenantId, eventType: "webhook.test", eventId: randomId("evt", 16),
     createdAt: Date.now(), payload: { webhookId },
   };
-  const { delivery } = await sendToWebhook(env, hook, item, webhookEnvelope(item), 1);
+  const projected = projectWebhook(item, hook.schemaVersion);
+  const { delivery } = await sendToWebhook(env, hook, projected, webhookEnvelope(projected), 1);
   await recordDeliveries(tenant, item, [{ ...delivery, webhookId, url: hook.url }]);
   return delivery;
 }
@@ -384,14 +395,15 @@ export async function deliverWebhookMessage(
   const tenant = getTenantStub(env, item.tenantId);
   // Re-read on every attempt: a webhook paused since the event was raised gets neither it nor its retries (V2-L19).
   const hooks = await tenant.listEnabledWebhookTargets();
-  if (ops && !email?.opsEmailConfigured(env, recipients) && !hooks.some((hook) => webhookSubscribes(hook.events, item.eventType))) {
+  if (ops && !email?.opsEmailConfigured(env, recipients) && !hooks.some((hook) => webhookSubscribes(hook.events, item.eventType, hook.schemaVersion))) {
     console.error(JSON.stringify({ event: "ops_alert_undelivered", eventType: item.eventType, eventId: item.eventId, reason: OPS_ALERT_NO_RECEIVER }));
     if (item.eventType === "ops.test" && !email) throw new Error(OPS_ALERT_NO_RECEIVER);
   }
   const inlineEmail = item.opsDelivery ? null : email;
   if (!hooks.length && !inlineEmail) return;
 
-  const envelope = webhookEnvelope(item);
+  let v2Envelope: string | undefined;
+  let v3Envelope: string | undefined;
   const results: WebhookDeliveryResult[] = [];
   // The error thrown is the first to happen, as with Promise.all before delivery results were recorded: it decides the
   // retry (a 429's Retry-After). Every send is awaited, so each result is recorded.
@@ -403,8 +415,12 @@ export async function deliverWebhookMessage(
         tenantId: item.tenantId, eventId: item.eventId, eventType: item.eventType });
       return;
     }
-    if (!webhookSubscribes(events, item.eventType)) return;
-    const sent = await sendToWebhook(env, hook, item, envelope, attempt);
+    const projected = projectWebhook(item, hook.schemaVersion);
+    if (!webhookSubscribes(events, projected.eventType, hook.schemaVersion)) return;
+    const envelope = hook.schemaVersion === "v3"
+      ? v3Envelope ??= webhookEnvelope(projected)
+      : v2Envelope ??= webhookEnvelope(projected);
+    const sent = await sendToWebhook(env, hook, projected, envelope, attempt);
     // The URL it went to: a result for a URL changed since is not recorded (V2-L19).
     results.push({ ...sent.delivery, webhookId: hook.id, url: hook.url });
     if ("error" in sent) throw sent.error;

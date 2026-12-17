@@ -339,6 +339,7 @@ The tenant Hosted MCP server (`/mcp`, `/v2/mcp`) also exposes channels and webho
 
 Security and bounding rules:
 
+- **Webhook schemas.** Use `webhooks_write` with `action: "create"` and `schemaVersion: "v3"` for session events and fields such as `sessionId`. The default is `"v2"`. Create and `webhooks_read` omit the field for v2. Each schema has its own subscription even with identical URLs and events.
 - **Channel and webhook tools take references.** `channels_write` refuses raw `credentials` and `secret`, and `webhooks_write` refuses raw `secret`. Store bot or signing secrets in [Credentials and vaults](#credentials-and-vaults) or via `PUT /v2/credentials/<key>` (with `allowedHosts` matching `api.telegram.org`, `slack.com`, or your webhook domain) and pass `credentialRefs` (for Telegram/Slack) or `secretCredential` (for HTTP/legacy channels or webhooks). Webhook signing secrets are never returned by `webhooks_write` (`create`) or `webhooks_read`.
 - **OAuth credential boundaries.** Non-admin team members' OAuth grants cannot resolve `credentialRefs` or `secretCredential`. Channel writes over OAuth cannot attach definitions or `agentConfig` that bind native credentials.
 - **Explicit confirmation.** `confirm: true` is required for `channels_write` `delete`, `access.mode: "anyone"` (open channel access), and `outboundUrl`, as well as `webhooks_write` `create`, `delete`, and `update` when changing `url` or `events` (toggling `enabled` alone does not require `confirm`).

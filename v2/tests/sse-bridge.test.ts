@@ -367,3 +367,28 @@ test("bridgeEvents emits retry: 100, closes cleanly at maxMs lease, and resumes 
   ]);
   assert.ok(observedAfters.includes(2));
 });
+
+test("v3 projects replay and buffered live events while retaining the run cursor", async () => {
+  const socket = new FakeSocket();
+  const queries: unknown[] = [];
+  const stub = {
+    async fetch() { return { status: 101, webSocket: socket }; },
+    async getRun() { return { status: "running" }; },
+    async getEvents(query: { after: number | string }) {
+      queries.push(query);
+      if (query.after === "latest") return { nextAfter: 8 };
+      socket.emitEvent(makeEvent(9, "agent.created", "other"));
+      socket.emitEvent({ ...makeEvent(10, "workflow_agent_started"), data: { childAgentId: "agt_1" } });
+      socket.emitEvent(makeEvent(11, "run_completed"));
+      return { events: [{ ...makeEvent(8, "definition.updated"), data: { definition: "writer" } }] };
+    },
+  } as unknown as RpcStub<AgentDO>;
+  const response = await bridgeEvents(stub, { after: 7, runId: "run_1", follow: true, schema: "v3" }, new AbortController().signal);
+  const text = await response.text();
+  assert.deepEqual(queries, [{ after: "latest", runId: "run_1" }, { after: 7, runId: "run_1" }]);
+  assert.deepEqual(parseSseIds(text), [
+    { seq: 8, type: "agent.updated" }, { seq: 10, type: "workflow_session_started" }, { seq: 11, type: "run_completed" },
+  ]);
+  assert.match(text, /"agent":"writer"/);
+  assert.match(text, /"childSessionId":"agt_1"/);
+});

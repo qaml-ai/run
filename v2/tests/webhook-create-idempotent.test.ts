@@ -54,6 +54,25 @@ test("POST /v2/webhooks: retries return the same endpoint, and a tenant's endpoi
     return { request, fixture, create, list };
   };
 
+  await t.test("the same URL and filters can receive both schemas", async () => {
+    const { create, request } = await newTenant("Webhook schemas");
+    const body = { url: "https://hooks.example.com/schema", events: ["run.completed"] };
+    const old = await create(body);
+    assert.equal(old.status, 201);
+    assert.equal("schemaVersion" in old.body, false);
+    assert.equal((await create({ ...body, schemaVersion: "v2" })).body.id, old.body.id);
+    const modern = { ...body, schemaVersion: "v3" };
+    const next = await create(modern);
+    assert.equal(next.status, 201);
+    assert.notEqual(next.body.id, old.body.id);
+    assert.equal(next.body.schemaVersion, "v3");
+    assert.equal((await create(modern)).body.id, next.body.id);
+    assert.equal((await create({ ...body, schemaVersion: "other" })).status, 400);
+    await request(`/v2/webhooks/${next.body.id}`, "PATCH", { schemaVersion: "v2", enabled: false }, 400);
+    const { webhooks } = await request("/v2/webhooks");
+    assert.deepEqual(webhooks.map((w: any) => w.schemaVersion ?? "v2").sort(), ["v2", "v3"]);
+  });
+
   await t.test("a retried create returns the same endpoint without its secret; a different URL or event set is new", async () => {
     const { create, list } = await newTenant("Webhook retries");
     const url = "https://hooks.example.com/zap/1";

@@ -319,6 +319,7 @@ export function ensureSql(t: Tenant): void {
   // The directory also runs ensureSql (e.g. on an alarm). Its team_members has a different primary key.
   if (sql.exec("SELECT 1 FROM tenant_profile LIMIT 1").toArray().length) ensureMemberMirror(sql);
   ensureColumns(sql, "webhooks", [
+    ["schema_version", "TEXT NOT NULL DEFAULT 'v2'"],
     ["last_delivery_json", "TEXT"],
     ["last_delivery_at", "INTEGER"],
     ["last_success_at", "INTEGER"],

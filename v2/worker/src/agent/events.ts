@@ -1,3 +1,4 @@
+import { v3Event } from "../event-schema.ts";
 // AgentDO event log and live broadcast, WebSocket tools and the fetch (WebSocket upgrade) handler.
 // Moved verbatim from the AgentDO class: each function takes the instance as `t` (see ./context.ts).
 import type { Agent } from "./context.ts";
@@ -20,6 +21,7 @@ const COMPAT_WATCH_TAG = "compat-watch";
 const COMPAT_WATCH_PAYLOAD = JSON.stringify({ type: "notice", notice: "compat_changed" });
 
 interface WsAttachment {
+  v3?: boolean;
   tools: string[];
   /** Stable for the life of the connection; a parked tool call remembers the socket it went to. */
   id?: string;
@@ -95,20 +97,22 @@ function dispatchLiveEvent(t: Agent, record: AgentEventRecord): void {
   const sockets = typeof t.ctx?.getWebSockets === "function" ? t.ctx.getWebSockets() : [];
   if (sockets.length === 0) return;
 
-  const wsPayload = JSON.stringify({
+  const encode = (event: Pick<AgentEventRecord, "type" | "data">) => JSON.stringify({
     type: "event",
     seq: record.seq,
     runId: record.runId,
     event: {
-      type: record.type,
-      data: record.data,
+      type: event.type,
+      data: event.data,
       createdAt: record.createdAt,
     },
   });
 
+  let v2: string | undefined;
+  let v3: string | undefined;
   for (const ws of sockets) {
     try {
-      ws.send(wsPayload);
+      ws.send(readWsAttachment(ws)?.v3 ? v3 ??= encode(v3Event(record.type, record.data)) : v2 ??= encode(record));
     } catch {
       // Closed socket
     }
@@ -463,8 +467,8 @@ export async function webSocketMessage(t: Agent, ws: WebSocket, message: string 
     const tools = Array.isArray(parsed.tools)
       ? parsed.tools.filter((t): t is string => typeof t === "string")
       : [];
-    const id = readWsAttachment(ws)?.id;
-    ws.serializeAttachment({ tools, id: id ?? randomId("ws", 6) } satisfies WsAttachment);
+    const attachment = readWsAttachment(ws);
+    ws.serializeAttachment({ ...attachment, tools, id: attachment?.id ?? randomId("ws", 6) } satisfies WsAttachment);
     ws.send(JSON.stringify({ type: "tools_registered", tools }));
     return;
   }
@@ -679,6 +683,7 @@ export async function fetch(t: Agent, request: Request): Promise<Response> {
       // the facade changes its session document (`notifyCompatWatchers`). Other sockets never get them.
       t.ctx.acceptWebSocket(server, url.searchParams.get("notices") === "compat" ? [COMPAT_WATCH_TAG] : []);
       server.serializeAttachment({
+        v3: url.searchParams.get("schema") === "v3",
         tools: [],
       } satisfies WsAttachment);
       ensureWatchingActiveRun(t);

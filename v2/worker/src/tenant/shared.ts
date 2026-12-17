@@ -224,6 +224,7 @@ export interface RevokeRepoTokenResult {
 }
 
 export interface WebhookView {
+  schemaVersion?: import("../event-schema.ts").EventSchema;
   id: string;
   url: string;
   events: string[] | null;
@@ -263,6 +264,7 @@ export interface WebhookDeliveryResult extends WebhookDelivery {
 export type WebhookPatch = Partial<Pick<WebhookView, "url" | "events" | "enabled">>;
 
 export type WebhookViewRow = {
+  schema_version: import("../event-schema.ts").EventSchema;
   id: string;
   url: string;
   events_json: string;
@@ -274,6 +276,7 @@ export type WebhookViewRow = {
 };
 
 export type WebhookTargetRow = {
+  schema_version: import("../event-schema.ts").EventSchema;
   id: string;
   url: string;
   events_json: string;
@@ -283,6 +286,7 @@ export type WebhookTargetRow = {
 };
 
 export interface WebhookTargetRecord {
+  schemaVersion?: import("../event-schema.ts").EventSchema;
   id: string;
   url: string;
   events: string[];

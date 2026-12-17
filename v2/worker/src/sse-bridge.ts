@@ -1,3 +1,4 @@
+import { v3Record, type EventSchema } from "./event-schema.ts";
 import type { AgentDO } from "./agent-do.ts";
 import { ApiError, extractApiError, type AgentEventRecord, type RpcStub } from "./types.ts";
 
@@ -10,6 +11,7 @@ const terminalEvents = new Set(["run_completed", "run_failed", "run_cancelled", 
 export const SSE_LEASE_MAX_MS = 240_000;
 
 export interface EventStreamOptions {
+  schema?: EventSchema;
   after: number;
   runId: string | null;
   follow: boolean;
@@ -18,7 +20,7 @@ export interface EventStreamOptions {
 }
 
 /** Keep the SSE response and heartbeat in the front Worker. Use RPC and a hibernatable socket to read the agent. */
-export async function bridgeEvents(stub: RpcStub<AgentDO>, { after, runId, follow, maxMs }: EventStreamOptions, signal: AbortSignal): Promise<Response> {
+export async function bridgeEvents(stub: RpcStub<AgentDO>, { after, runId, follow, maxMs, schema }: EventStreamOptions, signal: AbortSignal): Promise<Response> {
   const upstream = await stub.fetch("https://agent.internal/ws", { headers: { Upgrade: "websocket" } });
   if (!upstream.ok && upstream.status !== 101) return upstream;
   const socket = upstream.webSocket;
@@ -43,7 +45,10 @@ export async function bridgeEvents(stub: RpcStub<AgentDO>, { after, runId, follo
     try { socket.close(1000, "Stream closed"); } catch {}
   };
   const abort = () => finish();
-  const encode = (event: AgentEventRecord) => encoder.encode(`id: ${event.seq}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+  const encode = (record: AgentEventRecord) => {
+    const event = schema === "v3" ? v3Record(record) : record;
+    return encoder.encode(`id: ${event.seq}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+  };
 
   function writeLive(event: AgentEventRecord, bytes: Uint8Array) {
     if (ended) return;

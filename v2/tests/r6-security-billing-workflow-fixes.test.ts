@@ -1521,6 +1521,37 @@ describe("B8: HTTP 429 webhook retries, Slack v0:ts:body signatures, and async c
     return { env, item, tenant, targets, batches, updates, secret };
   }
 
+  it("signs each schema over the same event ID on initial delivery and retry", async t => {
+    const { env, item, targets, secret, batches } = await webhookFixture();
+    targets.push({ ...targets[0]!, id: "wh_2", schemaVersion: "v3", events: ["session.dream_completed"] });
+    targets.push({ ...targets[0]!, id: "wh_3", schemaVersion: "v3", events: ["agent.dream_completed"] });
+    const send = t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 204 }));
+    const payload = { agentId: "agt_1", definition: "writer", metadata: { agentId: "opaque" } };
+    const event = { ...item, payload, eventType: "agent.dream_completed" };
+    for (const attempt of [1, 2]) {
+      send.mock.resetCalls();
+      await deliverWebhookMessage(env, event, true, attempt);
+      assert.deepEqual(batches.at(-1)!.map(r => r.webhookId).sort(), ["wh_1", "wh_2"]);
+      assert.equal(send.mock.callCount(), 2);
+      for (const call of send.mock.calls) {
+        const init = call.arguments[1];
+        const headers = new Headers(init?.headers);
+        const raw = init?.body;
+        assert.ok(typeof raw === "string");
+        const envelope = await verifyWebhook({ payload: raw, signature: headers.get("X-CamelRun-Signature"), secret });
+        assert.equal(headers.get("X-CamelRun-Event"), envelope.type);
+        assert.equal(headers.get("X-CamelRun-Delivery"), item.eventId);
+        assert.equal(envelope.id, item.eventId);
+        if (envelope.type === event.eventType) {
+          assert.equal(raw, JSON.stringify({ id: item.eventId, type: event.eventType, tenantId: item.tenantId, createdAt: item.createdAt, data: payload }));
+        } else {
+          assert.equal(envelope.type, "session.dream_completed");
+          assert.deepEqual(envelope.data, { sessionId: "agt_1", agent: "writer", metadata: payload.metadata });
+        }
+      }
+    }
+  });
+
   it("delivers matching webhooks when an old TenantDO returns malformed events", async t => {
     const { env, item, targets, batches } = await webhookFixture();
     const { url, sealedSecret } = targets[0]!;
@@ -2248,5 +2279,37 @@ describe("B8: HTTP 429 webhook retries, Slack v0:ts:body signatures, and async c
     // Idempotent second call enqueues nothing
     assert.equal(internal.reconcilePendingChannelReplies(true, 1_700_000_000_000), 0);
     assert.equal(deliveries.length, 2);
+  });
+});
+
+it("projects WebSocket event frames per connection and keeps the original log", async () => {
+  const { broadcastEphemeralEvent } = await import("../worker/src/agent/events.ts");
+  const frames: string[] = [];
+  const sockets = [false, true].map(v3 => ({
+    deserializeAttachment: () => ({ v3 }), send: (frame: string) => frames.push(frame),
+  }));
+  const agent = {
+    ctx: { storage: {}, getWebSockets: () => sockets }, eventSeqLoaded: true, lastEventSeq: 4,
+    eventSeqReservedUntil: 10, ephemeralEvents: [],
+  };
+  const data = { agent_id: "agt_1", definition: "writer" };
+  const record = broadcastEphemeralEvent(agent as unknown as Parameters<typeof broadcastEphemeralEvent>[0], null, "agent.created", data);
+  assert.deepEqual(agent.ephemeralEvents, [record]);
+  assert.equal(record.type, "agent.created");
+  const base = { type: "event", seq: 5, runId: null };
+  assert.deepEqual(frames.map(frame => JSON.parse(frame)), [
+    { ...base, event: { type: "agent.created", data, createdAt: record.createdAt } },
+    { ...base, event: { type: "session.created", data: { session_id: "agt_1", agent: "writer" }, createdAt: record.createdAt } },
+  ]);
+});
+
+it("keeps the v2 prefix alias separate from v3 agent events and voice calls", async () => {
+  const { webhookSubscribes } = await import("../worker/src/webhooks.ts");
+  const { v3Event } = await import("../worker/src/event-schema.ts");
+  assert.ok(webhookSubscribes(["agent.run.completed"], "run.completed"));
+  assert.equal(webhookSubscribes(["agent.run.completed"], "run.completed", "v3"), false);
+  assert.equal(webhookSubscribes(["created"], "agent.created", "v3"), false);
+  assert.deepEqual(v3Event("voice.session.started", { session: "vc_1", agent: "agt_1" }), {
+    type: "voice.call.started", data: { callId: "vc_1", sessionId: "agt_1" },
   });
 });

@@ -1,3 +1,4 @@
+import { eventSchema } from "../event-schema.ts";
 // TenantDO webhooks and channels (routes, deliveries, email routes).
 // Moved verbatim from the TenantDO class: each function takes the instance as `t` (see ./context.ts).
 import type { Tenant } from "./context.ts";
@@ -22,9 +23,9 @@ export function readWebhookEvents(json: string): string[] | null {
   }
 }
 
-export const webhookViewColumns = "id, url, events_json, enabled, created_at, last_delivery_json, last_success_at, consecutive_failures";
+export const webhookViewColumns = "id, url, schema_version, events_json, enabled, created_at, last_delivery_json, last_success_at, consecutive_failures";
 
-export const webhookTargetColumns = "id, url, events_json, sealed_secret, last_delivery_at, last_success_at";
+export const webhookTargetColumns = "id, url, schema_version, events_json, sealed_secret, last_delivery_at, last_success_at";
 
 export function channelViewOf(row: ChannelRow): ChannelView {
   const base: ChannelView = {
@@ -89,7 +90,7 @@ export function channelRuntimeOf(row: ChannelRow, tenantId: string): ChannelRunt
  * `POST /v2/webhooks`: a create, or the endpoint an identical earlier create made.
  *
  * A create is a retry when the tenant already has an enabled endpoint with the same URL (see `webhookUrlKey`) and the
- * same event set (order and repeats aside). Then nothing is added and the existing endpoint comes back with
+ * same schema and event set (order and repeats aside). Then nothing is added and the existing endpoint comes back with
  * `created: false` (the route answers 200, not 201), so a client whose first 201 was lost does not end up with two
  * endpoints and every event twice. The stored secret is never rotated and never disclosed to a caller that does not
  * already know it:
@@ -103,12 +104,16 @@ export function channelRuntimeOf(row: ChannelRow, tenantId: string): ChannelRunt
  * block (no await between them), so concurrent creates in this Durable Object cannot both insert.
  */
 export async function createWebhook(t: Tenant, input: {
+    schemaVersion?: unknown;
     url: string;
     events?: unknown;
     secret?: unknown;
   }): Promise<WebhookCreateResult> {
   requireProfile(t);
   const events = parseWebhookEvents(input.events);
+  const schemaVersion = eventSchema(input.schemaVersion);
+  // Omission means v2, including on responses to old clients.
+  const schema = schemaVersion === "v3" ? { schemaVersion } as const : {};
   if (input.secret != null && typeof input.secret !== "string") {
     throw new ApiError(400, "invalid_request", "secret must be a string. Leave it out to have one generated.");
   }
@@ -123,10 +128,10 @@ export async function createWebhook(t: Tenant, input: {
 
   const outcome = t.ctx.storage.transactionSync((): { existing: WebhookExistingRow } | { created: WebhookCreateResult } => {
     const rows = sql.exec<WebhookExistingRow>(
-      "SELECT id, url, events_json, sealed_secret, enabled, created_at FROM webhooks ORDER BY created_at DESC, id DESC",
+      "SELECT id, url, schema_version, events_json, sealed_secret, enabled, created_at FROM webhooks ORDER BY created_at DESC, id DESC",
     ).toArray();
     const existing = rows.find((row) => {
-      if (!row.enabled || webhookUrlKey(row.url) !== urlKey) return false;
+      if (!row.enabled || row.schema_version !== schemaVersion || webhookUrlKey(row.url) !== urlKey) return false;
       const stored = readWebhookEvents(row.events_json);
       return stored !== null && webhookEventsKey(stored) === eventsKey;
     });
@@ -141,20 +146,22 @@ export async function createWebhook(t: Tenant, input: {
     const id = randomId("wh", 8);
     const createdAt = Date.now();
     sql.exec(
-      `INSERT INTO webhooks (id, url, events_json, sealed_secret, enabled, created_at)
-         VALUES (?1, ?2, ?3, ?4, 1, ?5)`,
+      `INSERT INTO webhooks (id, url, schema_version, events_json, sealed_secret, enabled, created_at)
+         VALUES (?1, ?2, ?6, ?3, ?4, 1, ?5)`,
       id,
       input.url,
       JSON.stringify(events),
       sealedSecret,
       createdAt,
+      schemaVersion,
     );
-    return { created: { id, url: input.url, events, enabled: true, createdAt, secret, created: true } };
+    return { created: { ...schema, id, url: input.url, events, enabled: true, createdAt, secret, created: true } };
   });
   if ("created" in outcome) return outcome.created;
 
   const row = outcome.existing;
   const base: WebhookCreateResult = {
+    ...schema,
     id: row.id,
     url: row.url,
     events: readWebhookEvents(row.events_json),
@@ -176,6 +183,7 @@ export async function createWebhook(t: Tenant, input: {
 }
 
 type WebhookExistingRow = {
+  schema_version: string;
   id: string;
   url: string;
   events_json: string;
@@ -208,6 +216,7 @@ export function webhookEventsKey(events: readonly string[]): string {
 
 function webhookView(r: WebhookViewRow): WebhookView {
   return {
+    ...(r.schema_version === "v3" && { schemaVersion: r.schema_version }),
     id: r.id,
     url: r.url,
     events: readWebhookEvents(r.events_json),
@@ -292,6 +301,7 @@ export async function recordWebhookDeliveries(t: Tenant, results: WebhookDeliver
 
 function webhookTarget(r: WebhookTargetRow, events: string[]): WebhookTargetRecord {
   return {
+    ...(r.schema_version === "v3" && { schemaVersion: r.schema_version }),
     id: r.id,
     url: r.url,
     events,

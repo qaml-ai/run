@@ -439,6 +439,7 @@ const integrationToolSchemas = lazy(() => {
       cursor: z.string().min(1).optional().describe("Previous nextCursor"),
     }),
     webhooksWrite: z.object({
+      schemaVersion: z.enum(["v2", "v3"]).optional().describe("Create only. Defaults to v2."),
       action: z.enum(["create", "update", "delete", "test", "test_ops_alert"]),
       webhookId: z.string().min(1).optional().describe("Webhook ID (wh_...); required for update, delete, and test"),
       url: z.string().min(1).optional().describe("HTTPS webhook destination URL (SSRF-checked)"),
@@ -829,6 +830,7 @@ export function registerIntegrationTools(d: IntegrationsToolDeps): void {
           : undefined;
         const { secret: _redactedSecret, ...safeHook } = await createWebhookRecord(d.env, tenantId, {
           url: args.url,
+          schemaVersion: args.schemaVersion,
           events,
           ...(secret !== undefined ? { secret } : {}),
         });

@@ -675,11 +675,13 @@ describe("Hosted MCP channels & webhooks (hosted-mcp-integrations.ts)", { timeou
     const whLoopback = await call("webhooks_write", {
       action: "create",
       url: `${stubOrigin}/webhook`,
+      schemaVersion: "v3",
       events: ["run.failed"],
       secretCredential: "wh-cred",
       confirm: true,
     });
     assert.ok(!whLoopback.isError, whLoopback.text);
+    assert.equal(whLoopback.json.schemaVersion, "v3");
     const wh2Id = whLoopback.json.webhookId as string;
 
     // Auto-generated secret create (no secretCredential)
@@ -703,6 +705,8 @@ describe("Hosted MCP channels & webhooks (hosted-mcp-integrations.ts)", { timeou
 
     const list2 = await call("webhooks_read", { limit: 2, cursor: list1.json.nextCursor });
     assert.ok(!list2.isError, list2.text);
+    const hooks = [...list1.json.webhooks, ...list2.json.webhooks];
+    assert.equal(hooks.find(h => h.id === wh2Id)?.schemaVersion, "v3");
     assert.equal(list2.json.returned, 1);
     assert.equal(list2.json.nextCursor, undefined);
 
