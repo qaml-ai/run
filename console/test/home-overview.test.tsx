@@ -12,6 +12,11 @@ import { summarizeAll } from "@/pages/home/overview/data";
 import { compareRates, issuePhrase, monthlyPace, rangePhrases, replyTime, trend } from "@/pages/home/overview/words";
 
 vi.mock("react-dom/client", () => ({ createRoot: () => ({ render: vi.fn() }) }));
+// Open issues and the shell's Issues count have their own tests (issues-ui, issues-hooks); keep these reads to Overview's own.
+vi.mock("@/components/obs/open-issues", () => ({ OpenIssuesSection: () => null }));
+vi.mock("@/lib/client/issues", async importOriginal => ({
+  ...await importOriginal<typeof import("@/lib/client/issues")>(), useIssueCount: () => ({ data: undefined }),
+}));
 
 const now = +new Date(2026, 11, 14, 15, 5);
 const midnight = (day: number) => +new Date(2026, 11, day);

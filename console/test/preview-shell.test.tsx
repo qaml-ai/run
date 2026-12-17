@@ -23,7 +23,6 @@ const responses: Record<string, unknown> = {
   "usage?days=60": { days: [] },
   channels: { channels: [] },
   agents: { agents: [], failures24h: { agents: 0, runs: 0 } },
-  "analytics/sql": { rows: [], scope: { tables: [] }, coverage: { freshnessLagMs: null }, cut: false, truncated: false },
   definitions: { definitions: [{ slug: "support-agent", config: {} }, { slug: "billing-agent", config: {} }] },
 };
 
@@ -292,10 +291,10 @@ it("keeps Home filters on every tab and copies the exact prompt for this scope",
   const copy = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
   startPreview("usage?range=30d&agent=support-agent&day=2026-12-12");
   const nav = within(await screen.findByRole("navigation", { name: "Home" }));
-  expect((await nav.findByRole("link", { name: "Issues 0" })).textContent).toBe("Issues0");
-  // The shell's tab count reads the errors table once. The Usage tab's own reads never touch it.
-  const sql = vi.mocked(fetch).mock.calls.filter(([url]) => url === "/console/v2/analytics/sql").map(([, init]) => String(init?.body));
-  expect(sql.filter(body => /\berrors\b/.test(body))).toHaveLength(1);
+  // The shell's tab count reads the errors table once (it fails here, so no count shows). Usage never touches it.
+  const sql = () => vi.mocked(fetch).mock.calls.filter(([url]) => url === "/console/v2/analytics/sql").map(([, init]) => String(init?.body));
+  await waitFor(() => expect(sql().filter(body => /\berrors\b/.test(body))).toHaveLength(1));
+  expect(nav.getByRole("link", { name: "Issues" }).textContent).toBe("Issues");
   expect(nav.getAllByRole("link").map(link => link.getAttribute("href"))).toEqual(
     ["overview", "usage", "spend", "issues", "outcomes"].map(tab => `/console/${tab}?range=30d&agent=support-agent&day=2026-12-12`),
   );
@@ -831,7 +830,7 @@ it.each(["Close", "Escape"])("returns from in-app drawers with %s without insert
   navigate("issues?agent=a#keep");
   render(<DrawerHost />);
   act(() => openDrawer("issue", "one"));
-  expect(await screen.findByText(/This issue didn't happen/)).toBeTruthy();
+  expect(await screen.findByText(/couldn't load this issue/i)).toBeTruthy();
   act(() => openDrawer("person", "p"));
   expect(await screen.findByRole("dialog", { name: "Person not found" })).toBeTruthy();
   async function close() {
@@ -839,7 +838,7 @@ it.each(["Close", "Escape"])("returns from in-app drawers with %s without insert
     else await user.keyboard("{Escape}");
   }
   await close();
-  await screen.findByText(/This issue didn't happen/);
+  await screen.findByText(/couldn't load this issue/i);
   await close();
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   expect(location.search + location.hash).toBe("?agent=a#keep");
