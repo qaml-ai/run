@@ -174,9 +174,8 @@ import {
   recordSignupSourceOnce,
 } from "./ops-metadata.ts";
 import { requestsDefaultModel, SELF_SERVE_STARTER_CREDIT_USD } from "./starter-credit.ts";
-import {
-  parseOnboardingEvents, recordAccountSignedUp, recordOnboardingEvents, recordSignupRefused, type SignupCreditOutcome,
-} from "./funnel-analytics.ts";
+import { recordAccountSignedUp, recordSignupRefused, type SignupCreditOutcome } from "./funnel-analytics.ts";
+import { parseOnboardingEvents, recordOnboardingEvents } from "./onboarding-analytics.ts";
 import { executeStatelessRun, parseStatelessRunImages, runStateless, withStatelessRunAdmission } from "./stateless-run.ts";
 import { handleScanLogin, handleScanLoginAdmin, SCAN_LOGIN_ADMIN_PATH } from "./scan-login.ts";
 import { eventSchema, v3Record } from "./event-schema.ts";

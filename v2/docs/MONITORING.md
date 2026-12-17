@@ -613,7 +613,7 @@ GROUP BY tenant, client, tool, detail ORDER BY tenant, calls DESC LIMIT 200
 ## Get started onboarding
 
 The console batches up to 20 events per `POST /v2/onboarding/events`. The Worker writes one `onboarding_event`
-point per event to `camelrun_runs_prod` (`worker/src/funnel-analytics.ts`). The current flow is `get_started_v1`.
+point per event to `camelrun_runs_prod` (`worker/src/onboarding-analytics.ts`). The current flow is `get_started_v1`.
 
 | Column | `onboarding_event` |
 | --- | --- |

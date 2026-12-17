@@ -4,15 +4,14 @@ import {
   mcpAnswerDetails,
   mcpCredentialOf,
   mcpProtocolVersionOf,
-  parseOnboardingEvents,
   recordAccountSignedUp,
   recordFirstApiKeyRunAnalytics,
   recordMcpAnswer,
   recordMcpRequest,
   recordOAuthTokenIssued,
-  recordOnboardingEvents,
   recordSignupRefused,
 } from "../worker/src/funnel-analytics.ts";
+import { parseOnboardingEvents, recordOnboardingEvents } from "../worker/src/onboarding-analytics.ts";
 import { ApiError } from "../worker/src/types.ts";
 
 /**

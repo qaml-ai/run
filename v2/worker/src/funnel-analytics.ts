@@ -1,14 +1,10 @@
-// New-account funnel points (camelrun_runs_prod): signup, signup refusal, onboarding, OAuth token issuance and hosted MCP
+// New-account funnel points (camelrun_runs_prod): signup, signup refusal, first API key run, OAuth token issuance and hosted MCP
 // messages. Counts, IDs, codes and our own method and tool names only: never an email, a token, a prompt or arguments.
-import * as z from "zod";
-import {
-  MAX_ONBOARDING_EVENTS, ONBOARDING_FLOW, ONBOARDING_OPTION, ONBOARDING_TARGET, ONBOARDING_TYPES, ONBOARDING_VISIT,
-} from "../../shared/onboarding-events.ts";
+// The TenantDO script imports this file (first_api_key_run, team joins): keep Zod and other heavy imports out of it
+// (tests/do-script-split.test.ts). The console's onboarding events are parsed in onboarding-analytics.ts.
 import { recordCamelRunAnalytics, type AnalyticsTarget } from "./analytics.ts";
-import { lazy } from "./lib/lazy.ts";
-import { apiError } from "./lib/reliable.ts";
 import { isSensitiveMcpTool, SENSITIVE_MCP_TOOLS } from "./lib/sensitive-mcp.ts";
-import { ApiError, type AuthContext } from "./types.ts";
+import { ApiError } from "./types.ts";
 
 export type SignupProvider = "google" | "github" | "email";
 
@@ -37,7 +33,8 @@ export function recordTeamMemberJoined(env: AnalyticsTarget,
     model: input.method, itemCount: Number(input.newAccount) });
 }
 
-function ageSinceSignup(at: number, createdAt?: number | null): number {
+/** Ms from the tenant's creation to `at`, or -1 when the creation time is unknown. */
+export function ageSinceSignup(at: number, createdAt?: number | null): number {
   return createdAt != null && Number.isFinite(createdAt) ? Math.max(0, at - createdAt) : -1;
 }
 
@@ -51,60 +48,6 @@ export function recordFirstApiKeyRunAnalytics(
     agentId: `credential:${input.credential}`,
     durationMs: ageSinceSignup(input.at, input.createdAt),
   });
-}
-
-const onboardingEvent = lazy(() => z.object({
-  flow: z.string().regex(ONBOARDING_FLOW),
-  type: z.enum(ONBOARDING_TYPES),
-  target: z.string().regex(ONBOARDING_TARGET),
-  option: z.string().regex(ONBOARDING_OPTION).optional(),
-  value: z.number().finite().optional(),
-  progress: z.int().min(-1).max(100).optional(),
-  ms: z.number().finite().optional(),
-}).refine(event => event.type !== "text" || event.option === undefined, { path: ["option"] }));
-
-/** Validate the whole batch before writing any points. Never echo a rejected value in an error. */
-export function parseOnboardingEvents({ visit, events }: Record<string, unknown>) {
-  if (typeof visit !== "string" || !ONBOARDING_VISIT.test(visit)) throw apiError("invalid_request", "Invalid visit");
-  if (!Array.isArray(events) || events.length < 1 || events.length > MAX_ONBOARDING_EVENTS) {
-    throw apiError("invalid_request", `events must contain 1 to ${MAX_ONBOARDING_EVENTS} entries`);
-  }
-  return {
-    visit,
-    events: events.map((event, i) => {
-      const parsed = onboardingEvent().safeParse(event);
-      if (!parsed.success) {
-        const field = parsed.error.issues[0].path[0];
-        throw apiError("invalid_request", `Invalid events[${i}]${field ? "." + String(field) : ""}`);
-      }
-      return parsed.data;
-    }),
-  };
-}
-
-export function recordOnboardingEvents(
-  env: AnalyticsTarget,
-  auth: Pick<AuthContext, "tenantId" | "accountId">,
-  { visit, events }: ReturnType<typeof parseOnboardingEvents>,
-  createdAt?: number,
-): void {
-  const durationMs = ageSinceSignup(Date.now(), createdAt);
-  for (const [index, { flow, type, target, option, value = 0, ms = 0, progress = -1 }] of events.entries()) {
-    recordCamelRunAnalytics(env, {
-      event: "onboarding_event",
-      tenantId: auth.tenantId,
-      agentId: auth.accountId ?? "",
-      runId: visit,
-      status: type,
-      model: target,
-      errorCode: option ?? "",
-      definitionSlug: flow,
-      durationMs,
-      // A batch shares visit, event and millisecond: the pipeline fallback's dedupe key needs one per event.
-      eventId: `${visit}:${Math.round(ms)}:${index}`,
-      phaseMs: [Math.round(Math.min(1_000_000, Math.max(0, value))), Math.min(7 * 86_400_000, Math.max(0, ms)), progress],
-    });
-  }
 }
 
 /** A console signup refused before an account existed: no tenant, the API error's code and HTTP status. */
