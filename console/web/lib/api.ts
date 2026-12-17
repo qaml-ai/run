@@ -308,6 +308,9 @@ export interface AgentSummary {
   branch: string;
   definition: string | null;
   running?: boolean;
+  /** Available on the v3 session index. */
+  state?: string;
+  handedOff?: boolean;
   createdAt: number;
   updatedAt: number;
   /** Null until the agent reports a run (its next run after the update that added this); missing from older servers. */

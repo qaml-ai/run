@@ -2,7 +2,7 @@ import { fromRecordedRun, fromRun, type ListRun } from "@/components/obs/drawers
 import { api } from "./api";
 import { useRead } from "./request";
 import type {
-  HistoryMessage, Poll, RecordedRuns, RecordedRunsQuery, Run, RunErrorsQuery, RunFilters, RunQuery,
+  HistoryMessage, Poll, RecordedRuns, RecordedRunsQuery, Run, RunErrorsQuery, RunFilters, RunLookup, RunQuery,
   Runs, RunsQuery, SummaryQuery,
 } from "./types";
 
@@ -101,7 +101,7 @@ async function readTitles(sessions: string[], signal?: AbortSignal) {
 
 export const useRuns = (query: RunsQuery, options?: Poll) => useRead(listRuns, query, options);
 export const useRunsSummary = (query: SummaryQuery, options?: Poll) => useRead(summarizeRuns, query, options);
-export const useRun = (query: RunQuery | undefined, options?: Poll) => useRead(getRun, query!, options, !!query);
+export const useRun = (query: RunLookup | undefined, options?: Poll) => useRead(getRun, query!, options, !!query);
 export const useRunMessages = (query: RunMessagesQuery | undefined, options?: Poll) =>
   useRead(readRunMessages, query!, options, !!query);
 export const useRunErrors = (query: RunErrorsQuery | undefined, options?: Poll) =>

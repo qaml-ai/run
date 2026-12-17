@@ -1,3 +1,4 @@
+import "./use-v2-client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { api } from "@/lib/client/api";
 import type { IssueRef } from "@/lib/client/types";

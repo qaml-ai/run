@@ -1,5 +1,8 @@
 import { afterEach } from "vitest";
-import { resetAgentIndex } from "@/lib/agent-index";
+import { resetAgentIndex, setAgentIndexSource } from "@/lib/agent-index";
+
+// Page fixtures return v2 wire responses, and selectApi(true) picks the v3 session list for v3 tests.
+setAgentIndexSource();
 
 // jsdom lacks the browser APIs the console's animated motifs use.
 window.matchMedia ??= (query: string) => ({

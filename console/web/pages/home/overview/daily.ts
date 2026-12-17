@@ -1,4 +1,4 @@
-import { literal, sql, timeFilter } from "@/lib/client/analytics";
+import { columns, literal, sql, timeFilter } from "@/lib/client/analytics";
 import type { Bounds } from "@/lib/client/types";
 import { midnight, ymd } from "@/lib/local-day";
 import { usualRange } from "@/lib/usual-range";
@@ -30,8 +30,8 @@ export async function readDaily({ since, until, length, agent, sessions }: Daily
   const dates = Array.from({ length: historyDays + length }, (_, i) => midnight(first, i));
   const buckets = dates.map((date, i) => `WHEN ts < '${midnight(date, 1).toISOString()}' THEN ${i}`);
   const eligibleColumn = sessions?.length
-    ? `, COUNT(CASE WHEN agent_id IN (${sessions.map(literal).join(", ")}) THEN 1 END) AS eligible` : "";
-  const filter = agent ? ` AND definition_slug = ${literal(agent)}` : "";
+    ? `, COUNT(CASE WHEN ${columns.sessionId} IN (${sessions.map(literal).join(", ")}) THEN 1 END) AS eligible` : "";
+  const filter = agent ? ` AND ${columns.agent} = ${literal(agent)}` : "";
   // Collapse outcomes before joining so a run that reaches several goals only counts once.
   const statement = `SELECT CASE ${buckets.join(" ")} END AS idx, COUNT(*) AS runs,
     COUNT(CASE WHEN status = 'failed' THEN 1 END) AS failed,

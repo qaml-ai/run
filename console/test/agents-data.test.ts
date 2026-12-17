@@ -13,15 +13,16 @@ import {
 import { openDrawer } from "@/lib/drawers";
 
 vi.mock("@/lib/client/api", async importOriginal => {
-  const { api } = await importOriginal<typeof import("@/lib/client/api")>();
-  return { api: { ...api, sql: vi.fn() } };
+  const { selectApi } = await importOriginal<typeof import("@/lib/client/api")>();
+  const { api, columns } = selectApi(true);
+  return { columns, api: { ...api, sql: vi.fn() } };
 });
 vi.mock("@/lib/drawers", () => ({ openDrawer: vi.fn() }));
 
 // As in agent-cron.test.ts, keep Worker-only types out of the console typecheck.
 const guardPath = "../../v2/worker/src/observability/sql-guard.ts";
 const { guardAndRewriteSql } = await import(guardPath);
-const guard = (query: string) => guardAndRewriteSql(query, { tenantId: "tenant", oauth: true, defaultLimit: 1000 });
+const guard = (query: string) => guardAndRewriteSql(query, { tenantId: "tenant", schemaVersion: "v3", oauth: true, defaultLimit: 1000 });
 const sql = vi.mocked(api.sql);
 
 afterEach(() => {
@@ -70,13 +71,13 @@ const first = "2026-12-11T23:59:59Z";
 const second = "2026-12-12 01:02:03.456";
 const last = "2026-12-13T02:03:04";
 const versions = [
-  { definition_slug: "support", config_hash: "aaaa", first_at: first, last_at: last, runs: "3" },
-  { definition_slug: "support", config_hash: "bbbb", first_at: second, last_at: second, runs: 1 },
+  { agent: "support", config_hash: "aaaa", first_at: first, last_at: last, runs: "3" },
+  { agent: "support", config_hash: "bbbb", first_at: second, last_at: second, runs: 1 },
 ];
 
 it("reads all versions once in slug and newest-first order, treating zone-less timestamps as UTC", async () => {
   vi.stubEnv("TZ", "Asia/Kolkata");
-  sql.mockResolvedValueOnce(page([...versions, { ...versions[0], definition_slug: "agent" }], "2026-12-01 00:00:00"));
+  sql.mockResolvedValueOnce(page([...versions, { ...versions[0], agent: "agent" }], "2026-12-01 00:00:00"));
   const result = await listAgentVersions({});
   const base = { agent: "support", hash: "aaaa", firstAt: Date.parse(first), lastAt: Date.UTC(2026, 11, 13, 2, 3, 4), runs: 3 };
   const at = Date.UTC(2026, 11, 12, 1, 2, 3, 456);
@@ -87,8 +88,8 @@ it("reads all versions once in slug and newest-first order, treating zone-less t
   expect(sql).toHaveBeenCalledTimes(1);
   const [query, limit] = sql.mock.calls[0];
   expect(limit).toBe(1000);
-  expect(query).toContain("WHERE definition_slug <> '' AND config_hash <> ''");
-  expect(query).not.toContain("definition_slug =");
+  expect(query).toContain("WHERE agent <> '' AND config_hash <> ''");
+  expect(query).not.toContain("agent =");
   expect(guard(query)).toMatchObject({ referencedTables: ["runs"], hasAggregate: true });
 });
 
@@ -112,7 +113,7 @@ it("shares one in-flight read between charts, even when the first unmounts", asy
   firstChart.unmount();
   expect(sql).toHaveBeenCalledTimes(1);
   const [query, , signal] = sql.mock.calls[0];
-  expect(query).toContain("AND definition_slug = 'support'");
+  expect(query).toContain("AND agent = 'support'");
   expect(signal?.aborted).not.toBe(true);
   await act(async () => pending.resolve(page(versions)));
   expect(secondChart.result.current.data).toEqual([{
@@ -152,7 +153,7 @@ it.each([
   const since = +new Date(2026, 0, 1), until = +new Date(2027, 0, 1);
   expect(midnightSplits(since, until)).toEqual(splits);
   const query = activitySql({ since, until, agent: "test.agent-1", session: "a'b" }, splits, 1000);
-  expect(query).toContain("definition_slug = 'test.agent-1' AND agent_id = 'a''b'");
+  expect(query).toContain("agent = 'test.agent-1' AND session_id = 'a''b'");
   expect(query).toContain(`ts >= '${new Date(since).toISOString()}' AND ts < '${new Date(until).toISOString()}'`);
   expect(query).toContain("SUBSTR(CAST(ts AS VARCHAR), 1, 10) AS utc_day");
   expect(query).toContain("SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed");

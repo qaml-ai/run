@@ -1,4 +1,4 @@
-import { literal, sql, timeFilter } from "./analytics";
+import { columns, literal, sql, timeFilter } from "./analytics";
 import { api } from "./api";
 import { useRead } from "./request";
 import type { Bounds, Poll, SqlResult } from "./types";
@@ -27,13 +27,13 @@ function count(value: number | string) {
 }
 
 type VersionRow = {
-  definition_slug: string; config_hash: string; first_at: string; last_at: string; runs: number | string;
+  agent: string; config_hash: string; first_at: string; last_at: string; runs: number | string;
 };
 
 async function readVersions(agent?: string): Promise<AgentVersions> {
-  const filter = agent === undefined ? "" : ` AND definition_slug = ${literal(agent)}`;
-  const page = await sql<VersionRow>(`SELECT definition_slug, config_hash, MIN(ts) AS first_at, MAX(ts) AS last_at, COUNT(*) AS runs
-    FROM runs WHERE definition_slug <> '' AND config_hash <> ''${filter}
+  const filter = agent === undefined ? "" : ` AND ${columns.agent} = ${literal(agent)}`;
+  const page = await sql<VersionRow>(`SELECT ${columns.agent} AS agent, config_hash, MIN(ts) AS first_at, MAX(ts) AS last_at, COUNT(*) AS runs
+    FROM runs WHERE ${columns.agent} <> '' AND config_hash <> ''${filter}
     GROUP BY 1, 2 ORDER BY 1, 3`, pageSize);
   let complete = pageComplete(page);
   const versions: AgentVersion[] = [];
@@ -43,7 +43,7 @@ async function readVersions(agent?: string): Promise<AgentVersions> {
       complete = false;
       continue;
     }
-    versions.push({ agent: row.definition_slug, hash: row.config_hash, firstAt, lastAt, runs });
+    versions.push({ agent: row.agent, hash: row.config_hash, firstAt, lastAt, runs });
   }
   versions.sort((a, b) => a.agent === b.agent ? b.firstAt - a.firstAt : a.agent < b.agent ? -1 : 1);
   return { versions, recordedSince: timestamp(page.coverage.dataStartAt), complete };
@@ -121,8 +121,8 @@ export function activitySql(query: ActivityQuery, splits: readonly string[], off
   const conditions = splits.map((time, i) => `WHEN SUBSTR(CAST(ts AS VARCHAR), 12, 5) < ${literal(time)} THEN ${i}`);
   const part = splits.length ? `CASE ${conditions.join(" ")} ELSE ${splits.length} END` : "0";
   const filters = [timeFilter(query)];
-  if (query.agent !== undefined) filters.push(`definition_slug = ${literal(query.agent)}`);
-  if (query.session !== undefined) filters.push(`agent_id = ${literal(query.session)}`);
+  if (query.agent !== undefined) filters.push(`${columns.agent} = ${literal(query.agent)}`);
+  if (query.session !== undefined) filters.push(`${columns.sessionId} = ${literal(query.session)}`);
   return `SELECT SUBSTR(CAST(ts AS VARCHAR), 1, 10) AS utc_day, ${part} AS part,
     COUNT(*) AS runs, SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed
     FROM runs WHERE ${filters.join(" AND ")}

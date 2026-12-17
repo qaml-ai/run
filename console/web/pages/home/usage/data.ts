@@ -1,4 +1,4 @@
-import { isAnalyticsUnavailable, literal, sql } from "@/lib/client/analytics";
+import { columns, isAnalyticsUnavailable, literal, sql } from "@/lib/client/analytics";
 import { getPerson } from "@/lib/client/people";
 import { summarizeRuns } from "@/lib/client/runs";
 import type { RunsSummary } from "@/lib/client/types";
@@ -85,7 +85,7 @@ type Duration = Bucket & { label: string };
 
 function durations(query: Scope, kind: "agent" | "tool", signal?: AbortSignal) {
   const tool = kind === "tool";
-  const label = tool ? "COALESCE(c.tool_name, '')" : "COALESCE(r.definition_slug, '')";
+  const label = tool ? "COALESCE(c.tool_name, '')" : `COALESCE(r.${columns.agent}, '')`;
   const col = tool ? "c.duration_ms" : "r.duration_ms";
   const from = tool ? `${calls} WHERE c.call_kind = 'tool' AND` : "runs r WHERE";
   return readRows<Duration>(after => {
@@ -111,7 +111,7 @@ async function readAgentRows(query: Scope, signal?: AbortSignal): Promise<AgentR
   const period = periodCase("r.ts", query.window);
   const [counts, histogram, { current }] = await Promise.all([
     readRows<AgentCounts>(`WITH activity AS (
-      SELECT COALESCE(r.definition_slug, '') AS agent, r.user_id, r.status, r.cost_usd, ${period.expression} AS period
+      SELECT COALESCE(r.${columns.agent}, '') AS agent, r.user_id, r.status, r.cost_usd, ${period.expression} AS period
       FROM runs r WHERE ${period.where}${agentFilter(query.agent)}
     ) SELECT agent, COUNT(CASE WHEN period = 'current' THEN 1 END) AS runs,
       COUNT(CASE WHEN period = 'previous' THEN 1 END) AS previous_runs,
@@ -146,7 +146,7 @@ type PersonCounts = {
 async function goalHits(query: Scope, rows: PersonCounts[], signal?: AbortSignal) {
   const hits = new Map<string, number>();
   const prefix = `SELECT o.user_id AS id, COUNT(*) AS hits
-    FROM outcomes o JOIN runs r ON o.run_id = r.run_id AND o.agent_id = r.agent_id
+    FROM outcomes o JOIN runs r ON o.run_id = r.run_id AND o.${columns.sessionId} = r.${columns.sessionId}
     WHERE ${currentFilter(query)} AND ${timeClause("o.ts", query.window)} AND o.user_id IN (`;
   // Usually one IN list. Split long ids before the guard's 8,192-character cap.
   const fetchBatch = async (list: string) => {
@@ -171,7 +171,7 @@ async function readPeople(query: Scope & PeopleOptions, signal?: AbortSignal): P
   const order = { runs: "runs", spend: "spend", lastSeen: "last_seen" }[sort];
   const [ranked, newPeople] = await Promise.all([
     readRows<PersonCounts>(`SELECT r.user_id AS id, COUNT(*) AS runs, SUM(r.cost_usd) AS spend, MAX(r.ts) AS last_seen,
-      MIN(NULLIF(r.definition_slug, '')) AS agent, COUNT(DISTINCT NULLIF(r.definition_slug, '')) AS agents
+      MIN(NULLIF(r.${columns.agent}, '')) AS agent, COUNT(DISTINCT NULLIF(r.${columns.agent}, '')) AS agents
       FROM runs r WHERE ${currentFilter(query)} AND r.user_id <> ''
       GROUP BY 1 ORDER BY ${order} DESC, id`, signal, limit + 1),
     summarizeRuns({ since, until, agent, personFirstSeenSince: since, personFirstSeenUntil: until, groupBy: "personId", limit: 1 }, signal)

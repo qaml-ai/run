@@ -1,6 +1,6 @@
 import { useMemo } from "react";
 import { listAdmissionEvents } from "@/lib/client/admission";
-import { literal, sql, timeFilter } from "@/lib/client/analytics";
+import { columns, literal, sql, timeFilter } from "@/lib/client/analytics";
 import { useGoals } from "@/lib/client/goals";
 import { useIssues } from "@/lib/client/issues";
 import { useBudget } from "@/lib/client/budget";
@@ -64,7 +64,7 @@ export async function summarizeAll(query: SummaryQuery, signal?: AbortSignal,
 type WindowQuery = Bounds & { agent?: string };
 
 async function distinctPeople(query: WindowQuery & { failed?: boolean }, signal?: AbortSignal) {
-  const agent = query.agent ? ` AND definition_slug = ${literal(query.agent)}` : "";
+  const agent = query.agent ? ` AND ${columns.agent} = ${literal(query.agent)}` : "";
   const failed = query.failed ? " AND status = 'failed'" : "";
   const statement = `SELECT COUNT(DISTINCT NULLIF(user_id, '')) AS people FROM runs WHERE ${timeFilter(query)}${agent}${failed}`;
   const { rows } = await sql<{ people: number | string }>(statement, 1, signal);
