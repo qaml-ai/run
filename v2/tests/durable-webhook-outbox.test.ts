@@ -859,3 +859,107 @@ describe("Durable CMA webhooks (AgentDO + TenantDO outbox)", () => {
     assert.equal(fx.sql.exec<{ n: number }>("SELECT count(*) AS n FROM tenant_webhook_deliveries").one().n, 0);
   });
 });
+
+describe("deferred webhook sender rollout", () => {
+  it("keeps legacy target lookups delivering v2 until v3 creation and resumption are enabled", async t => {
+    const { TenantDO } = await import("../worker/src/tenant-do.ts");
+    const { createWebhook, updateWebhook } = await import("../worker/src/tenant/channels.ts");
+    const { tenant } = makeTenant();
+    const legacyLookup = () => TenantDO.prototype.listEnabledWebhookTargets.call(tenant as unknown as InstanceType<typeof TenantDO>);
+    const url = "https://hooks.example.com/run";
+    const old = await createWebhook(tenant, { url, events: ["run.completed"] });
+    const modern = { url, events: ["session.dream_completed"], schemaVersion: "v3" };
+    await assert.rejects(createWebhook(tenant, modern), { status: 503, code: "do_update_pending" });
+    tenant.env.WEBHOOK_V3_SENDERS_READY = "true";
+    const next = await createWebhook(tenant, modern);
+    await updateWebhook(tenant, next.id, { enabled: false });
+    delete tenant.env.WEBHOOK_V3_SENDERS_READY;
+    await assert.rejects(updateWebhook(tenant, next.id, { enabled: true }), { status: 503, code: "do_update_pending" });
+    assert.deepEqual((await legacyLookup()).map(h => h.id), [old.id]);
+
+    // A legacy sender supplies no capability argument. Even the last allowed attempt must reach v2.
+    const { agent, sql } = makeAgent({ env: { TENANT_DO: {
+      idFromName: (n: string) => n, get: () => ({ listEnabledWebhookTargets: legacyLookup, recordWebhookDeliveries: async () => {} }),
+    } as unknown as Env["TENANT_DO"] } });
+    const sent = t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 204 }));
+    const event = { kind: "webhook", tenantId: TENANT_ID, eventType: "run.completed", eventId: "evt_old", createdAt: 1, payload: {} };
+    sql.exec("INSERT INTO app_webhook_deliveries VALUES (?, ?, 0, ?, 0)", event.eventId, JSON.stringify(event), delivery.APP_WEBHOOK_MAX_ATTEMPTS - 1);
+    await delivery.deliverDueAppWebhooks(agent, Date.now(), () => false);
+    assert.equal(sent.mock.callCount(), 1);
+    assert.equal(new Headers(sent.mock.calls[0]!.arguments[1]?.headers).get("x-camelrun-delivery"), event.eventId);
+    assert.equal(sql.exec("SELECT * FROM app_webhook_deliveries").toArray().length, 0);
+    tenant.env.WEBHOOK_V3_SENDERS_READY = "true";
+    assert.equal((await updateWebhook(tenant, next.id, { enabled: true }))?.enabled, true);
+  });
+
+  for (const owner of ["agent", "tenant"] as const) {
+    it(`${owner} outbox retains non-required deliveries beyond the retry cap during an update`, async t => {
+      const start = Date.now();
+      t.mock.timers.enable({ apis: ["Date"], now: start });
+      const { apiError } = await import("../worker/src/lib/error-codes.ts");
+      const { createWebhook, listEnabledWebhookTargets } = await import("../worker/src/tenant/channels.ts");
+      const fx = makeTenant({ env: { WEBHOOK_V3_SENDERS_READY: "true" } });
+      const url = "https://hooks.example.com/run";
+      await createWebhook(fx.tenant, { url });
+      await createWebhook(fx.tenant, { url, schemaVersion: "v3" });
+      let pending = true;
+      Object.assign(fx.tenant, { listEnabledWebhookTargets: async () => {
+        if (pending) throw apiError("do_update_pending", "Updating");
+        return listEnabledWebhookTargets(fx.tenant);
+      } });
+      const sent = t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 204 }));
+      const app = makeAgent({ env: fx.tenant.env });
+      const event = { kind: "webhook" as const, tenantId: TENANT_ID, eventType: "run.completed", eventId: "evt_retry",
+        createdAt: 1, payload: { agentId: "agt_1" } };
+      const table = owner === "agent" ? "app_webhook_deliveries" : "tenant_webhook_deliveries";
+      const sql = owner === "agent" ? app.sql : fx.sql;
+      const cap = owner === "agent" ? delivery.APP_WEBHOOK_MAX_ATTEMPTS : tenantCma.TENANT_WEBHOOK_MAX_ATTEMPTS;
+      const drain = (now: number) => owner === "agent"
+        ? delivery.deliverDueAppWebhooks(app.agent, now, () => false)
+        : tenantCma.drainTenantWebhookOutbox(fx.tenant, now);
+      if (owner === "agent") {
+        delivery.enqueueAppWebhook(app.agent, TENANT_ID, event.eventType, event.payload, false, false, event.eventId);
+        await app.flushWaitUntil();
+      } else {
+        await tenantCma.enqueueWebhookDelivery(fx.tenant, event, false);
+        await fx.flushWaitUntil();
+      }
+      const row = () => sql.exec<{ attempts: number; next_attempt_at: number }>(`SELECT attempts, next_attempt_at FROM ${table}`).one();
+      assert.equal(row().attempts, 0);
+      assert.ok(row().next_attempt_at > Date.now());
+      sql.exec(`UPDATE ${table} SET attempts = ?`, cap - 1);
+      let polls = 0;
+      while (Date.now() < start + 24 * 60 * 60 * 1000) {
+        const due = row().next_attempt_at;
+        assert.ok(due > Date.now());
+        t.mock.timers.setTime(due);
+        await drain(due);
+        assert.equal(row().attempts, cap - 1);
+        polls++;
+      }
+      assert.ok(polls > cap);
+      assert.equal(sent.mock.callCount(), 0);
+      pending = false;
+      t.mock.timers.setTime(row().next_attempt_at);
+      await drain(Date.now());
+      assert.equal(sql.exec(`SELECT * FROM ${table}`).toArray().length, 0);
+      const data = sent.mock.calls.map(({ arguments: [, init] }) => {
+        assert.equal(new Headers(init?.headers).get("x-camelrun-delivery"), event.eventId);
+        return JSON.parse(String(init?.body)).data;
+      });
+      assert.deepEqual(data.sort((a, b) => Number(!!a.sessionId) - Number(!!b.sessionId)), [{ agentId: "agt_1" }, { sessionId: "agt_1" }]);
+
+      // A receiver's HTTP 503 still consumes the last attempt.
+      sent.mock.mockImplementation(async () => new Response(null, { status: 503 }));
+      const dropped = t.mock.method(console, "error", () => {});
+      const columns = owner === "agent" ? "" : ", created_at";
+      const values = owner === "agent" ? "" : ", 1";
+      sql.exec(`INSERT INTO ${table} (id, message_json, next_attempt_at, attempts, required${columns})
+        VALUES (?, ?, 0, ?, 0${values})`, event.eventId, JSON.stringify(event), cap - 1);
+      await drain(Date.now());
+      assert.equal(sent.mock.callCount(), 4);
+      assert.equal(sql.exec(`SELECT * FROM ${table}`).toArray().length, 0);
+      assert.match(JSON.stringify(dropped.mock.calls.map(c => c.arguments)), /dropped after retries/);
+    });
+  }
+});

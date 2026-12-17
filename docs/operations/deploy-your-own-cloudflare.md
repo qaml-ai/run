@@ -614,6 +614,15 @@ daemon applies it at mount, so the container image must be the one built from th
 mounting on it. Like network policies, every component confirms the policy it applied, and a
 boot without that confirmation fails with `503 sandbox_policy_unconfirmed` (expected only during a rollout).
 
+### Webhook schema rollout
+
+Leave `WEBHOOK_V3_SENDERS_READY` unset (default `false`) on the first deploy. This installs readers
+that can deliver both schemas while v2 creation and delivery continue. Wait at least 24 hours after
+the last sender deployment to cover deferred Durable Object updates. Confirm all senders support
+v3, then set `WEBHOOK_V3_SENDERS_READY=true` on the API Worker and the separate tenant Worker.
+Until then, creating or resuming a v3 endpoint returns HTTP 503. The flag does not pause existing
+endpoints. Once v3 is active, keep schema-aware senders on rollback.
+
 ### Sign-up and abuse controls
 
 `v2/docs/SIGNUP_ABUSE.md` explains each control. All are vars on the API Worker unless noted.

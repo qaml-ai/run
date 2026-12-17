@@ -96,8 +96,11 @@ export async function drainTenantWebhookOutbox(t: Tenant, now = Date.now()): Pro
         await deliverChannelReplyMessage(t.env, message);
       }
     },
-    onFailure: ({ id, attempts, required }, attempt, error) => {
+    onFailure: ({ id, attempts, required, message_json }, attempt, error) => {
       const delivery = { id, attempt, code: extractApiError(error)?.code };
+      if (delivery.code === "do_update_pending" && JSON.parse(message_json).kind === "webhook") {
+        return { deferUntil: Date.now() + 256_000 };
+      }
       // required: 1 retries any non-2xx without a cap; 2 (server_errors) retries 5xx/429/transport without a cap
       // (its other 4xx were final in deliverWebhookMessage); 0 retries up to TENANT_WEBHOOK_MAX_ATTEMPTS.
       if (required === 0 && attempt >= TENANT_WEBHOOK_MAX_ATTEMPTS) {

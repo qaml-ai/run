@@ -1761,8 +1761,9 @@ See [Evals and offline A/B tests](EVALS.md) for request and response examples, g
     even when a call starts by key. Older queued messages with only a key use `sessionKey` instead.
     Stream event names such as
     `workflow_agent_started` become `workflow_session_started`.
-  - During an update, retry v3 creates and v3 WebSocket connections that return `503 updating` (legacy code `do_update_pending`).
-    Older senders retry delivery when the account has enabled v3 endpoints.
+  - During a rollout, creating or resuming a v3 endpoint returns `503 updating` until all senders support v3
+    and the operator enables subscriptions. A v3 WebSocket can also return `503 updating` while its object updates.
+    Retry after the indicated delay. Existing v2 subscriptions continue to receive events.
   - Each endpoint signs its own serialized body. `X-CamelRun-Event` matches the body type.
     The same event keeps its ID across schemas and retries. During migration, deduplicate per subscription
     if processing both versions. The signed `webhook.test` has the same fields in both schemas.

@@ -18,7 +18,7 @@ test("POST /v2/webhooks: retries return the same endpoint, and a tenant's endpoi
     main: fileURLToPath(new URL("./fixtures/webhook-create-idempotent-worker.ts", import.meta.url)),
     compatibility_date: "2026-11-05",
     compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
-    vars: { ADMIN_SECRET: "fixture-admin", VAULT_SECRET: "fixture-vault" },
+    vars: { WEBHOOK_V3_SENDERS_READY: "true", ADMIN_SECRET: "fixture-admin", VAULT_SECRET: "fixture-vault" },
     durable_objects: { bindings: [
       { name: "TENANT_DO", class_name: "TenantDO" }, { name: "AGENT_DO", class_name: "AgentDO" },
       { name: "CHANNEL_DO", class_name: "ChannelDO" }, { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },

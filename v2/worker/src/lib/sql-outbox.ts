@@ -23,9 +23,9 @@ export interface SqlOutboxOptions<Row extends { attempts: number }> {
   deliver: (row: Row, attempt: number) => Promise<void>;
   /**
    * Decide what to do when `deliver` throws: return `"drop"` to delete the row, or a future `nextAttemptAt`
-   * timestamp to reschedule it. Defaults to `Date.now() + outboxBackoffMs(attempt)`.
+   * timestamp to reschedule it, or deferUntil to release the claim without charging an attempt. Defaults to `Date.now() + outboxBackoffMs(attempt)`.
    */
-  onFailure?: (row: Row, attempt: number, error: unknown) => "drop" | number;
+  onFailure?: (row: Row, attempt: number, error: unknown) => "drop" | number | { deferUntil: number };
 }
 
 export async function drainSqlOutbox<Row extends { attempts: number }>(opts: SqlOutboxOptions<Row>): Promise<void> {
@@ -51,6 +51,12 @@ export async function drainSqlOutbox<Row extends { attempts: number }>(opts: Sql
         const outcome = opts.onFailure ? opts.onFailure(row, attempt, error) : Date.now() + outboxBackoffMs(attempt);
         if (outcome === "drop") {
           remove(row);
+          return;
+        }
+        if (typeof outcome === "object") {
+          // Only refund this claim. A reclaimed delivery belongs to the newer attempt.
+          sql.exec(`UPDATE ${table} SET next_attempt_at = ?, attempts = ? WHERE ${keyWhere} AND attempts = ?`,
+            outcome.deferUntil, row.attempts, ...keyParams(row), opts.claimedOnInsert ? row.attempts : attempt);
           return;
         }
         const count = opts.claimedOnInsert ? ", attempts = 1" : "";

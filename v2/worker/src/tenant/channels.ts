@@ -1,3 +1,4 @@
+import { apiError } from "../lib/error-codes.ts";
 import { eventSchema } from "../event-schema.ts";
 // TenantDO webhooks and channels (routes, deliveries, email routes).
 // Moved verbatim from the TenantDO class: each function takes the instance as `t` (see ./context.ts).
@@ -86,6 +87,14 @@ export function channelRuntimeOf(row: ChannelRow, tenantId: string): ChannelRunt
 
 // ---- 7. Webhooks & Channels ----
 
+// Old outboxes can exhaust their delivery retries before deferred code updates finish.
+// Deploy readers first. Keep existing subscriptions readable even if the flag is later unset.
+function requireWebhookSenders(t: Tenant, schema: string): void {
+  if (schema === "v3" && t.env.WEBHOOK_V3_SENDERS_READY !== "true") {
+    throw apiError("do_update_pending", "Webhook senders are updating");
+  }
+}
+
 /**
  * `POST /v2/webhooks`: a create, or the endpoint an identical earlier create made.
  *
@@ -112,6 +121,7 @@ export async function createWebhook(t: Tenant, input: {
   requireProfile(t);
   const events = parseWebhookEvents(input.events);
   const schemaVersion = eventSchema(input.schemaVersion);
+  requireWebhookSenders(t, schemaVersion);
   // Omission means v2, including on responses to old clients.
   const schema = schemaVersion === "v3" ? { schemaVersion } as const : {};
   if (input.secret != null && typeof input.secret !== "string") {
@@ -261,8 +271,11 @@ export async function updateWebhook(t: Tenant, webhookId: string, patch: Webhook
   if (!updates.length) throw new ApiError(400, "invalid_request", "Send at least one of url, events or enabled");
 
   const sql = t.ctx.storage.sql;
-  const existing = sql.exec<{ url: string }>("SELECT url FROM webhooks WHERE id = ?", webhookId).toArray()[0];
+  const existing = sql.exec<{ url: string; schema_version: string }>(
+    "SELECT url, schema_version FROM webhooks WHERE id = ?", webhookId,
+  ).toArray()[0];
   if (!existing) return null;
+  if (patch.enabled === true) requireWebhookSenders(t, existing.schema_version);
   if (patch.url !== undefined && patch.url !== existing.url) {
     updates.push("last_delivery_json = NULL", "last_delivery_at = NULL", "last_success_at = NULL", "consecutive_failures = 0");
   }

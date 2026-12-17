@@ -226,6 +226,7 @@ describe("Hosted MCP channels & webhooks (hosted-mcp-integrations.ts)", { timeou
       compatibility_date: "2026-11-05",
       compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
       vars: {
+        WEBHOOK_V3_SENDERS_READY: "true",
         ADMIN_SECRET: ADMIN,
         VAULT_SECRET: VAULT,
         DEFAULT_MODEL: "mock/echo",

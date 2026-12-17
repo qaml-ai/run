@@ -1373,6 +1373,19 @@
       "note": "Tests only; ignored in production"
     },
     {
+      "name": "WEBHOOK_V3_SENDERS_READY",
+      "kind": "var",
+      "workers": [
+        "api",
+        "tenant"
+      ],
+      "required": "optional",
+      "feature": "webhooks",
+      "default": "false",
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#webhook-schema-rollout",
+      "note": "Enable v3 subscriptions only after all senders understand both schemas"
+    },
+    {
       "name": "TEAMS_ENABLED",
       "kind": "var",
       "workers": [
