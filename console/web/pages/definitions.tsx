@@ -32,6 +32,7 @@ import {
 } from "@/lib/api";
 import { revealSoon } from "@/lib/focus";
 import { plural } from "@/lib/format";
+import { usePreview } from "@/lib/preview";
 import { navigate, useSearch } from "@/lib/router";
 import { useAccountDefault } from "@/lib/default-model";
 import { DEFAULT_TOOLS } from "@/lib/tools";
@@ -206,6 +207,9 @@ export function DefinitionSheet({
   onEdit: (definition: Definition) => void;
 }) {
   const { mode } = editing;
+  // In the new console's preview a definition is called an agent, and an agent a session.
+  const preview = usePreview();
+  const thing = preview ? "agent" : "definition";
   const source = mode === "new" ? undefined : editing.definition;
   const cfg: DefinitionConfig = source?.config ?? {};
   const startSlug = mode === "copy" ? `${source!.slug}-copy` : source?.slug ?? "";
@@ -252,7 +256,7 @@ export function DefinitionSheet({
   const guard = useSheetGuard(
     dirty,
     onClose,
-    mode === "edit" ? `Your edits to ${source!.slug} haven't been saved.` : "Your new definition hasn't been created.",
+    mode === "edit" ? `Your edits to ${source!.slug} haven't been saved.` : `Your new ${thing} hasn't been created.`,
     { busy },
   );
 
@@ -365,20 +369,22 @@ export function DefinitionSheet({
         {guard.prompt}
         <form onSubmit={save} noValidate className="flex min-h-0 flex-1 flex-col">
           <SheetHeader>
-            <SheetTitle className="break-words">{mode === "edit" ? source!.slug : "New definition"}</SheetTitle>
+            <SheetTitle className="break-words">{mode === "edit" ? source!.slug : `New ${thing}`}</SheetTitle>
             <SheetDescription>
               {mode === "edit"
-                ? <>{usedByText(usedBy)} Agents already made from it keep their setup; new agents and channel conversations get your changes.</>
+                ? preview
+                  ? <>{usedByText(usedBy)} Sessions already started from it keep their setup; new sessions and channel conversations get your changes.</>
+                  : <>{usedByText(usedBy)} Agents already made from it keep their setup; new agents and channel conversations get your changes.</>
                 : mode === "copy"
                   ? <>Starts as a copy of <span className="text-foreground font-mono">{source!.slug}</span>, including settings this form doesn't show.</>
-                  : "Save a model, instructions and tools once, then start any number of agents from it."}
+                  : `Save a model, instructions and tools once, then start any number of ${preview ? "sessions" : "agents"} from it.`}
             </SheetDescription>
           </SheetHeader>
           <SheetBody>
             <ErrorAlert error={error} className="mb-0" />
             {startable.length > 0 && (
               <div className="grid gap-2">
-                <Label htmlFor="definition-from" optional>Start from an agent</Label>
+                <Label htmlFor="definition-from" optional>{preview ? "Start from a session" : "Start from an agent"}</Label>
                 <div className="flex items-center gap-2">
                   <Select value={fromAgent} onValueChange={value => void startFrom(value)} disabled={copying}>
                     <SelectTrigger id="definition-from" className="w-full min-w-0 flex-1"><SelectValue /></SelectTrigger>
@@ -392,7 +398,9 @@ export function DefinitionSheet({
                 <p className="text-muted-foreground text-xs/4">
                   {skipped.length
                     ? `Copied its model, instructions and tools. Its ${skipped.join(" and ")} weren't copied, because their keys can't be read back: add them under Advanced.`
-                    : "Copies an agent's model, instructions, tools and limits. Later changes to that agent won't apply here."}
+                    : preview
+                      ? "Copies a session's model, instructions, tools and limits. Later changes to that session won't apply here."
+                      : "Copies an agent's model, instructions, tools and limits. Later changes to that agent won't apply here."}
                 </p>
               </div>
             )}
@@ -413,7 +421,7 @@ export function DefinitionSheet({
               />
               {conflict ? (
                 <p id="definition-name-help" role="alert" className="text-destructive text-xs/4">
-                  A definition named {conflict.slug} already exists.{" "}
+                  {preview ? "An agent" : "A definition"} named {conflict.slug} already exists.{" "}
                   <button type="button" className="text-foreground cursor-pointer underline underline-offset-4" onClick={() => (edited ? guard.confirm(() => onEdit(conflict)) : onEdit(conflict))}>Edit it</button>
                 </p>
               ) : checked && !name ? (
@@ -421,8 +429,8 @@ export function DefinitionSheet({
               ) : (
                 <p id="definition-name-help" className="text-muted-foreground text-xs/4">
                   {mode === "edit"
-                    ? "Names can't change. Duplicate it to save it under another name."
-                    : <>Your code and channels pick a definition by this name (<code className="font-mono">definition</code> in the API).</>}
+                    ? preview ? "Names can't change." : "Names can't change. Duplicate it to save it under another name."
+                    : <>Your code and channels pick {preview ? "an agent" : "a definition"} by this name (<code className="font-mono">definition</code> in the API).</>}
                 </p>
               )}
             </div>
@@ -507,7 +515,7 @@ export function DefinitionSheet({
           <SheetFooter>
             <Button type="button" variant="outline" onClick={() => guard.confirm(onClose)}>Cancel</Button>
             <Button type="submit" disabled={busy || !!conflict}>
-              {busy && <Loader2 className="animate-spin" />}{mode === "edit" ? "Save" : "Create definition"}
+              {busy && <Loader2 className="animate-spin" />}{mode === "edit" ? "Save" : `Create ${thing}`}
             </Button>
           </SheetFooter>
         </form>
