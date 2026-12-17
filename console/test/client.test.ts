@@ -15,6 +15,7 @@ vi.mock("@/lib/client/api", () => ({
   api: {
     listAgents: vi.fn(), listRuns: vi.fn(), listIssues: vi.fn(), listSessions: vi.fn(), useSessionIndex: vi.fn(), getLimits: vi.fn(),
     getRun: vi.fn(), listRunErrors: vi.fn(), findRuns: vi.fn(), listHistory: vi.fn(), summarizeRuns: vi.fn(),
+    listIssueGroups: vi.fn(), getIssueDetail: vi.fn(), listIssueRuns: vi.fn(), isAnalyticsUnavailable: () => false,
   },
 }));
 
@@ -27,9 +28,13 @@ afterEach(() => {
 
 const window = { since: Date.UTC(2026, 11, 8), until: Date.UTC(2026, 11, 15) };
 
-it("leaves the tab count undefined without a request", () => {
+it("leaves the tab count undefined until the range read settles", async () => {
+  vi.mocked(api.listIssueGroups).mockResolvedValue({ groups: [], truncated: false, freshnessLagMs: null });
   const { result } = renderHook(() => useIssueCount(window, "support"));
-  expect(result.current).toEqual({ data: undefined });
+  expect(result.current.data).toBeUndefined();
+  await waitFor(() => expect(result.current.data).toBe(0));
+  expect(api.listIssueGroups).toHaveBeenCalledTimes(1);
+  expect(vi.mocked(api.listIssueGroups).mock.calls[0][0].agent).toBe("support");
   expect(api.listIssues).not.toHaveBeenCalled();
 });
 

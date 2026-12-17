@@ -23,6 +23,7 @@ const responses: Record<string, unknown> = {
   "usage?days=60": { days: [] },
   channels: { channels: [] },
   agents: { agents: [], failures24h: { agents: 0, runs: 0 } },
+  "analytics/sql": { rows: [], scope: { tables: [] }, coverage: { freshnessLagMs: null }, cut: false, truncated: false },
   definitions: { definitions: [{ slug: "support-agent", config: {} }, { slug: "billing-agent", config: {} }] },
 };
 
@@ -291,10 +292,10 @@ it("keeps Home filters on every tab and copies the exact prompt for this scope",
   const copy = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
   startPreview("usage?range=30d&agent=support-agent&day=2026-12-12");
   const nav = within(await screen.findByRole("navigation", { name: "Home" }));
-  expect(nav.getByRole("link", { name: "Issues" }).textContent).toBe("Issues");
-  // The shell counts no issues through SQL. The Usage tab's own reads never touch the errors table.
+  expect((await nav.findByRole("link", { name: "Issues 0" })).textContent).toBe("Issues0");
+  // The shell's tab count reads the errors table once. The Usage tab's own reads never touch it.
   const sql = vi.mocked(fetch).mock.calls.filter(([url]) => url === "/console/v2/analytics/sql").map(([, init]) => String(init?.body));
-  expect(sql.filter(body => /\berrors\b/.test(body))).toEqual([]);
+  expect(sql.filter(body => /\berrors\b/.test(body))).toHaveLength(1);
   expect(nav.getAllByRole("link").map(link => link.getAttribute("href"))).toEqual(
     ["overview", "usage", "spend", "issues", "outcomes"].map(tab => `/console/${tab}?range=30d&agent=support-agent&day=2026-12-12`),
   );
@@ -565,6 +566,8 @@ it("stacks drawers in browser history with titles and closes on Back and Escape"
 });
 
 it("keeps the Home header usable without analytics or a definition list and opens the existing connect dialog", async () => {
+  // Let the previous Home read expire so this test exercises the 503.
+  vi.mocked(Date.now).mockReturnValue(+new Date(2026, 11, 14, 13, 7));
   const user = userEvent.setup();
   const copy = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
   vi.mocked(fetch).mockImplementation(async url => {
