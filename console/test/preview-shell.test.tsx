@@ -698,7 +698,7 @@ it("cancels a brief hover before the prompt preview appears", async () => {
 it("remembers range and agent in the sidebar and both logo links, omitting day and other params", async () => {
   const user = userEvent.setup();
   const app = startPreview("issues?range=30d&agent=support-agent&day=2026-12-12&extra=1");
-  await screen.findByText("The Issues tab is being built");
+  await screen.findByText("Failed runs a day");
   function links(suffix: string) {
     const home = screen.getByRole("link", { name: "Home" });
     const logos = screen.getAllByRole("link", { name: "camelRun home" });
@@ -831,7 +831,7 @@ it.each(["Close", "Escape"])("returns from in-app drawers with %s without insert
   navigate("issues?agent=a#keep");
   render(<DrawerHost />);
   act(() => openDrawer("issue", "one"));
-  expect(await screen.findByText("The issue drawer is being built")).toBeTruthy();
+  expect(await screen.findByText(/This issue didn't happen/)).toBeTruthy();
   act(() => openDrawer("person", "p"));
   expect(await screen.findByRole("dialog", { name: "Person not found" })).toBeTruthy();
   async function close() {
@@ -839,7 +839,7 @@ it.each(["Close", "Escape"])("returns from in-app drawers with %s without insert
     else await user.keyboard("{Escape}");
   }
   await close();
-  await screen.findByText("The issue drawer is being built");
+  await screen.findByText(/This issue didn't happen/);
   await close();
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   expect(location.search + location.hash).toBe("?agent=a#keep");
