@@ -24,9 +24,13 @@ import { RelativeTime } from "@/components/relative-time";
 import { RowMenu } from "@/components/row-menu";
 import { SettingsEmpty, SettingsSection, SettingsSections } from "@/components/settings-section";
 import { Tag } from "@/components/status";
+import { UsedByAgentsCell } from "@/components/used-by";
 import { api, useApi, type Model, type ProviderEntry } from "@/lib/api";
+import { useAgents } from "@/lib/client/agents";
+import { followsDefault, useAccountDefault } from "@/lib/default-model";
 import { revealFirstInvalid } from "@/lib/focus";
 import { formatPricePerMillion, formatTokens } from "@/lib/format";
+import { usePreview } from "@/lib/preview";
 import { keyProviders, PROVIDERS, providerName, secretLabel } from "@/lib/providers";
 import { cn } from "@/lib/utils";
 import { DefaultModelSection } from "./default-model";
@@ -61,7 +65,7 @@ const UNAVAILABLE_WHY: Partial<Record<NonNullable<Model["unavailableReason"]>, s
 };
 
 /** Included (your credit), your key, or why not. Matches the model picker's words. */
-function accessOf(model: Model, own: Set<string>): Access {
+function accessOf(model: Model, own: Set<string>, preview = false): Access {
   if (model.available) {
     const mine = keyProviders(model.provider).some(provider => own.has(provider)) || (model.cost === null && !model.pricingNote);
     return { kind: mine ? "own" : "included" };
@@ -76,7 +80,7 @@ function accessOf(model: Model, own: Set<string>): Access {
     case "model_retired":
       return {
         kind: "retired",
-        why: `Its provider retired it${model.retiredOn ? ` on ${model.retiredOn}` : ""}, so agents on it fail.${model.replacement ? ` Use ${model.replacement}.` : ""} Past usage keeps its price.`,
+        why: `Its provider retired it${model.retiredOn ? ` on ${model.retiredOn}` : ""}, so ${preview ? "runs" : "agents"} on it fail.${model.replacement ? ` Use ${model.replacement}.` : ""} Past usage keeps its price.`,
       };
     default:
       return { kind: "unavailable", why: UNAVAILABLE_WHY[model.unavailableReason] ?? "Agents can't use it right now." };
@@ -256,6 +260,7 @@ function KeyDialog({ target, keySet, configured, onClose, onSaved }: {
   onClose: () => void;
   onSaved: (keySet: string) => void;
 }) {
+  const preview = usePreview();
   const replacing = target.replacing;
   const [provider, setProvider] = useState(replacing?.provider ?? target.provider ?? "");
   const [apiKey, setApiKey] = useState("");
@@ -399,15 +404,15 @@ function KeyDialog({ target, keySet, configured, onClose, onSaved }: {
               <div className="flex items-center gap-1">
                 <Label htmlFor={`${fieldId}-set`} optional>Model key set</Label>
                 <InfoTip label="About model key sets" docs="models-and-keys">
-                  <p>A model key set holds separate provider keys for one group of agents, such as one customer's.</p>
-                  <p>Agents that use the set (<code>keyScope</code> in the API) call providers with its keys only, never the included ones.</p>
+                  <p>A model key set holds separate provider keys for one group of {preview ? "sessions" : "agents"}, such as one customer's.</p>
+                  <p>{preview ? "Sessions" : "Agents"} that use the set (<code>keyScope</code> in the API) call providers with its keys only, never the included ones.</p>
                 </InfoTip>
               </div>
               <Input
                 id={`${fieldId}-set`}
                 className="font-mono placeholder:font-sans"
                 autoComplete="off"
-                placeholder="Leave empty for every agent"
+                placeholder={preview ? "Leave empty for every session" : "Leave empty for every agent"}
                 disabled={!!replacing}
                 value={set}
                 onChange={event => setSet(event.target.value)}
@@ -428,6 +433,7 @@ function KeyDialog({ target, keySet, configured, onClose, onSaved }: {
 
 /** Open the keys of one model key set. There's no list of sets, so you name it. */
 function KeySetDialog({ onOpen, onClose }: { onOpen: (keySet: string) => void; onClose: () => void }) {
+  const preview = usePreview();
   const [value, setValue] = useState("");
   const [checked, setChecked] = useState(false);
   const id = useId();
@@ -452,7 +458,7 @@ function KeySetDialog({ onOpen, onClose }: { onOpen: (keySet: string) => void; o
           <DialogHeader>
             <DialogTitle>Open a model key set</DialogTitle>
             <DialogDescription>
-              A model key set holds separate provider keys for one group of agents, such as one customer's. See its keys and the models its agents can use.
+              A model key set holds separate provider keys for one group of {preview ? "sessions" : "agents"}, such as one customer's. See its keys and the models its {preview ? "sessions" : "agents"} can use.
             </DialogDescription>
           </DialogHeader>
           <div className="grid gap-2">
@@ -488,6 +494,7 @@ function OwnKeys({ providers, keySet, onAdd, onReplace, onRemove, onKeySet }: {
   onRemove: (entry: ProviderEntry) => void;
   onKeySet: (keySet: string) => void;
 }) {
+  const preview = usePreview();
   const [opening, setOpening] = useState(false);
   return (
     <SettingsSection
@@ -498,7 +505,7 @@ function OwnKeys({ providers, keySet, onAdd, onReplace, onRemove, onKeySet }: {
         </span>
       }
       description={keySet
-        ? `Agents in model key set ${keySet} call providers with these keys only.`
+        ? `${preview ? "Sessions" : "Agents"} in model key set ${keySet} call providers with these keys only.`
         : "Use your own provider account: calls bill to it instead of your credit, and models that need your key become available."}
       actions={<>
         <Button variant="outline" onClick={onAdd}><Plus data-icon="inline-start" />Add provider key</Button>
@@ -506,8 +513,8 @@ function OwnKeys({ providers, keySet, onAdd, onReplace, onRemove, onKeySet }: {
           size="icon"
           label="More for your own model keys"
           items={[keySet
-            ? { label: "Back to keys for every agent", description: `Leave model key set ${keySet}.`, onSelect: () => onKeySet("") }
-            : { label: "Open a model key set", description: "Keys kept for one group of agents.", onSelect: () => setOpening(true) }]}
+            ? { label: preview ? "Back to keys for every session" : "Back to keys for every agent", description: `Leave model key set ${keySet}.`, onSelect: () => onKeySet("") }
+            : { label: "Open a model key set", description: preview ? "Keys kept for one group of sessions." : "Keys kept for one group of agents.", onSelect: () => setOpening(true) }]}
         />
       </>}
     >
@@ -578,12 +585,45 @@ function PriceCell({ model }: { model: Model }) {
   );
 }
 
-function ModelList({ models, own, keySet, onAddKey }: {
+interface ModelListProps {
   models?: Model[];
+  savedDefault?: string;
   own: Set<string>;
   keySet: string;
   onAddKey: (provider: string) => void;
+}
+
+// Mount only in preview so the current console never requests definitions for this table.
+function PreviewModelList(props: ModelListProps) {
+  const agents = useAgents();
+  const initialDefault = useAccountDefault();
+  const accountDefault = props.savedDefault ?? initialDefault;
+  const byModel = useMemo(() => {
+    if (!agents.data) return;
+    const index = new Map<string, string[]>();
+    for (const { slug, config } of agents.data) {
+      const id = followsDefault(config.model) ? accountDefault : config.model?.trim();
+      if (!id) return; // Still waiting for the account default.
+      const names = index.get(id);
+      if (names) names.push(slug);
+      else index.set(id, [slug]);
+    }
+    return index;
+  }, [agents.data, accountDefault]);
+
+  function agentsFor(model: Model) {
+    if (!byModel) return;
+    const names = [model.id, ...(model.aliases ?? [])].flatMap(id => byModel.get(id) ?? []);
+    return [...new Set(names)].sort((a, b) => a.localeCompare(b));
+  }
+
+  return <ModelList {...props} agentsFor={agents.error && !agents.data ? undefined : agentsFor} />;
+}
+
+function ModelList({ models, own, keySet, onAddKey, agentsFor }: ModelListProps & {
+  agentsFor?: (model: Model) => string[] | undefined;
 }) {
+  const preview = usePreview();
   const [provider, setProvider] = useState("all");
   const [query, setQuery] = useState("");
   const [show, setShow] = useState<"available" | "all">("available");
@@ -611,7 +651,7 @@ function ModelList({ models, own, keySet, onAddKey }: {
   return (
     <SettingsSection
       title="Prices and access"
-      description={`${keySet ? `As agents in model key set ${keySet} see them. ` : ""}Included models bill your credit at these prices per million tokens, input / output. On your own key, your provider bills you instead.`}
+      description={`${keySet ? `As ${preview ? "sessions" : "agents"} in model key set ${keySet} see them. ` : ""}Included models bill your credit at these prices per million tokens, input / output. On your own key, your provider bills you instead.`}
     >
       <div className="flex flex-wrap items-center gap-2">
         <div className="relative w-full sm:w-64">
@@ -638,6 +678,17 @@ function ModelList({ models, own, keySet, onAddKey }: {
             <TableHeader className="hidden sm:table-header-group">
               <TableRow className="hover:bg-transparent">
                 <TableHead>Model</TableHead>
+                {agentsFor && (
+                  <TableHead className="hidden w-60 md:table-cell">
+                    <span className="inline-flex items-center gap-1">
+                      Used by
+                      <InfoTip label="About used by">
+                        <p>The agents set to this model. Agents that don't name a model are listed under the account default.</p>
+                        <p>A session can have a model of its own. Those aren't listed here.</p>
+                      </InfoTip>
+                    </span>
+                  </TableHead>
+                )}
                 <TableHead numeric className="hidden w-24 lg:table-cell">Max output</TableHead>
                 <TableHead numeric className="w-36">Per 1M tokens</TableHead>
                 <TableHead className="w-44">
@@ -653,7 +704,7 @@ function ModelList({ models, own, keySet, onAddKey }: {
             </TableHeader>
             <TableBody>
               {visible.map(model => {
-                const access = accessOf(model, own);
+                const access = accessOf(model, own, preview);
                 const muted = access.kind === "retired" || access.kind === "unavailable";
                 return (
                   <TableRow key={model.id} lines={2} className="group/row max-sm:h-auto">
@@ -683,6 +734,11 @@ function ModelList({ models, own, keySet, onAddKey }: {
                         <AccessCell access={access} onAddKey={() => onAddKey(model.provider)} />
                       </div>
                     </TableCell>
+                    {agentsFor && (
+                      <TableCell className="hidden w-60 md:table-cell">
+                        <UsedByAgentsCell agents={agentsFor(model)} />
+                      </TableCell>
+                    )}
                     <TableCell numeric className="text-muted-foreground hidden font-mono text-xs lg:table-cell">
                       {model.maxTokens ? formatTokens(model.maxTokens) : <EmptyCell className="font-sans" />}
                     </TableCell>
@@ -693,7 +749,7 @@ function ModelList({ models, own, keySet, onAddKey }: {
               })}
               {visible.length === 0 && (
                 <TableRow className="hover:bg-transparent">
-                  <TableCell colSpan={4} className="text-muted-foreground py-10 text-center whitespace-normal">
+                  <TableCell colSpan={agentsFor ? 5 : 4} className="text-muted-foreground py-10 text-center whitespace-normal">
                     {show === "available" ? "No available model matches. Try All, or another provider." : "No model matches. Try another search or provider."}
                   </TableCell>
                 </TableRow>
@@ -770,6 +826,8 @@ function ContextConnection({ hasKey }: { hasKey: boolean }) {
 }
 
 export function ModelsPage() {
+  const preview = usePreview();
+  const [savedDefault, setSavedDefault] = useState<string>();
   const [keySet, setKeySet] = useState("");
   const providersPath = keySet ? `/v2/key-scopes/${encodeURIComponent(keySet)}/providers` : "/v2/providers";
   const modelsPath = keySet
@@ -823,6 +881,7 @@ export function ModelsPage() {
     }
   }
 
+  const List = preview ? PreviewModelList : ModelList;
   const removingName = removing ? providerName(removing.provider) : "";
 
   return (
@@ -839,7 +898,7 @@ export function ModelsPage() {
       <ErrorAlert error={providersRes.error ?? modelsRes.error ?? error} />
       <SettingsSections>
         {/* Account-wide, so not while a model key set is open. */}
-        {!keySet && <DefaultModelSection onAddKey={provider => setDialog({ provider })} />}
+        {!keySet && <DefaultModelSection onAddKey={provider => setDialog({ provider })} onSaved={preview ? setSavedDefault : undefined} />}
         <OwnKeys
           providers={providers}
           keySet={keySet}
@@ -849,7 +908,7 @@ export function ModelsPage() {
           onKeySet={setKeySet}
         />
         {!keySet && <SettingsSection title="Default run limits"
-          description="Agents and individual runs can override these defaults. Leave a field blank for the platform default or type unlimited to disable that limit.">
+          description={`${preview ? "Agents, sessions" : "Agents"} and individual runs can override these defaults. Leave a field blank for the platform default or type unlimited to disable that limit.`}>
           <form onSubmit={saveLimits} className="grid gap-4">
             <RunLimitFields saved={settings.data?.runLimits} draft={limitDraft} errors={limits.errors}
               disabled={savingLimits || !settings.data} onChange={setLimitDraft} />
@@ -877,7 +936,7 @@ export function ModelsPage() {
           <ErrorAlert error={settings.error} />
         </SettingsSection>}
         {!keySet && <ContextConnection hasKey={own.has("context")} />}
-        <ModelList models={modelsRes.data} own={own} keySet={keySet} onAddKey={provider => setDialog({ provider })} />
+        <List models={modelsRes.data} savedDefault={savedDefault} own={own} keySet={keySet} onAddKey={provider => setDialog({ provider })} />
       </SettingsSections>
       {dialog && (
         <KeyDialog
@@ -899,7 +958,7 @@ export function ModelsPage() {
               {removing?.provider === "context" || removing?.provider === "firecrawl"
                 ? `web_fetch will skip this ${removingName} key and use the next available option.`
                 : keySet
-                ? `Agents in model key set ${keySet} can't use ${removingName} models until you add a key again.`
+                ? `${preview ? "Sessions" : "Agents"} in model key set ${keySet} can't use ${removingName} models until you add a key again.`
                 : `${removingName} models that are included go back to billing your credit. Models that need your key stop working.`}
             </AlertDialogDescription>
           </AlertDialogHeader>

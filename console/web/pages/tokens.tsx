@@ -26,17 +26,24 @@ import { api, useApi, type ApiToken } from "@/lib/api";
 import { revealFirstInvalid } from "@/lib/focus";
 import { formatDate, joinWords } from "@/lib/format";
 import { userTokens } from "@/lib/onboarding";
+import { usePreview } from "@/lib/preview";
 
 /** What a limited key can be allowed to do. The API takes any of these in `scopes` (POST /v2/tokens). */
-const SCOPES: { scope: string; label: string; description: string }[] = [
-  { scope: "agent:admin", label: "Manage agents", description: "Create, change and delete agents." },
+const scopeOptions = (preview = false) => [
+  preview
+    ? { scope: "agent:admin", label: "Manage sessions", description: "Create, change and delete sessions." }
+    : { scope: "agent:admin", label: "Manage agents", description: "Create, change and delete agents." },
   { scope: "agent:run", label: "Send runs", description: "Start runs and send messages." },
-  { scope: "agent:read", label: "Read agents", description: "See agents, their runs and replies." },
-  { scope: "agent:input", label: "Answer agents", description: "Reply when an agent asks for input or approval." },
-  { scope: "repo:read", label: "Read repositories", description: "Read the files agents keep." },
+  preview
+    ? { scope: "agent:read", label: "Read sessions", description: "See sessions, their runs and replies." }
+    : { scope: "agent:read", label: "Read agents", description: "See agents, their runs and replies." },
+  { scope: "agent:input", label: preview ? "Answer questions" : "Answer agents", description: "Reply when an agent asks for input or approval." },
+  { scope: "repo:read", label: "Read repositories", description: preview ? "Read the files sessions keep." : "Read the files agents keep." },
   { scope: "repo:write", label: "Change repositories", description: "Write and delete those files." },
   { scope: "billing:read", label: "See usage", description: "Read credit, usage and spend." },
 ];
+const SCOPES = scopeOptions();
+const PREVIEW_SCOPES = scopeOptions(true);
 
 /** Every key the API makes is `cr_live_`: there are no test keys. */
 const NO_TEST_MODE = "Every key is live: there's no test mode.";
@@ -69,11 +76,12 @@ function keyHint(prefix: string) {
 }
 
 /** What a new key can do, as the end of a sentence. */
-function accessSentence(scopes: string[]) {
+function accessSentence(scopes: string[], preview = false) {
   if (fullAccess(scopes)) return "It can do everything your account can.";
   if (memberKey(scopes)) return "It can do everything a member can, including making keys. Not people or billing.";
-  const known = SCOPES.filter(entry => scopes.includes(entry.scope)).map(entry => entry.label.toLowerCase());
-  const other = scopes.filter(scope => !SCOPES.some(entry => entry.scope === scope));
+  const options = preview ? PREVIEW_SCOPES : SCOPES;
+  const known = options.filter(entry => scopes.includes(entry.scope)).map(entry => entry.label.toLowerCase());
+  const other = scopes.filter(scope => !options.some(entry => entry.scope === scope));
   return `It can only ${joinWords([...known, ...other])}.`;
 }
 
@@ -120,6 +128,7 @@ function CreateKeyDialog({ rotating, onClose, onCreated, onRevoke, member = fals
   /** A team member makes keys that can do what they can, which leaves out people and billing. */
   member?: boolean;
 }) {
+  const preview = usePreview();
   // A member's first choice is Member access (as much as they have). So is an admin's when they rotate a member key:
   // Full access would give the new key more than the old one had.
   const memberRotation = !member && !!rotating && memberKey(rotating.scopes);
@@ -141,10 +150,11 @@ function CreateKeyDialog({ rotating, onClose, onCreated, onRevoke, member = fals
   const scopesError = checked && limited && scopes.length === 0;
 
   // A rotated key keeps every scope it had, including ones set through the API that this list doesn't name.
+  const known = preview ? PREVIEW_SCOPES : SCOPES;
   const options = [
-    ...SCOPES,
+    ...known,
     ...(limitedBefore ? rotating.scopes : [])
-      .filter(scope => !SCOPES.some(entry => entry.scope === scope))
+      .filter(scope => !known.some(entry => entry.scope === scope))
       .map(scope => ({ scope, label: scope, description: `Kept from ${rotating?.name}.` })),
   ];
 
@@ -197,7 +207,7 @@ function CreateKeyDialog({ rotating, onClose, onCreated, onRevoke, member = fals
           <>
             <DialogHeader>
               <DialogTitle>Copy your key now</DialogTitle>
-              <DialogDescription>You won't see it again. {accessSentence(created.scopes)}</DialogDescription>
+              <DialogDescription>You won't see it again. {accessSentence(created.scopes, preview)}</DialogDescription>
             </DialogHeader>
             <SecretReveal value={created.token} docs="authentication" docsLabel="API keys docs">
               Keep it on your server, for example as <code className="text-foreground font-mono text-xs">CAMELRUN_API_KEY</code>,
@@ -404,6 +414,7 @@ function PhoneLine({ children }: { children: ReactNode }) {
 }
 
 function Access({ scopes }: { scopes: string[] }) {
+  const preview = usePreview();
   if (fullAccess(scopes)) return <span>Full access</span>;
   if (memberKey(scopes)) {
     return (
@@ -415,7 +426,8 @@ function Access({ scopes }: { scopes: string[] }) {
       </Tooltip>
     );
   }
-  return <ScopeTags scopes={scopes} />;
+  const labels = preview ? scopes.map(scope => PREVIEW_SCOPES.find(entry => entry.scope === scope)?.label ?? scope) : scopes;
+  return <ScopeTags scopes={labels} />;
 }
 
 /** The key's hint in full (never cut short), with the stored beginning in a tooltip. */
@@ -431,6 +443,7 @@ function KeyHint({ prefix }: { prefix: string }) {
 }
 
 export function TokensPage({ role, you }: { tenant?: string; role?: "admin" | "member"; you?: string }) {
+  const preview = usePreview();
   const tokensRes = useApi<{ tokens: ApiToken[] }>("/v2/tokens");
   const [creating, setCreating] = useState<Creating>();
   const [revoking, setRevoking] = useState<ApiToken>();
@@ -467,7 +480,7 @@ export function TokensPage({ role, you }: { tenant?: string; role?: "admin" | "m
         // spend real credit), and what a browser or app uses instead (PUT /v2/agents/:key returns the agent's token).
         info={<>
           <p>{NO_TEST_MODE}</p>
-          <p>A browser or phone app uses an agent token (<code>agt_tok_…</code>) instead: your server gets one when it creates an agent, and it reaches only that agent.</p>
+          <p>A browser or phone app uses {preview ? "a token for one session" : "an agent token"} (<code>agt_tok_…</code>) instead: your server gets one when it creates {preview ? "a session, and it reaches only that session." : "an agent, and it reaches only that agent."}</p>
         </>}
         docs="authentication"
         // The first-key panel says what a key is; the sentence would say it twice.
@@ -483,7 +496,7 @@ export function TokensPage({ role, you }: { tenant?: string; role?: "admin" | "m
           title="Create your first key"
           action={<PixelButton size="hero" onClick={() => setCreating({})}>Create API key</PixelButton>}
         >
-          Your server uses a key to start agents and send them runs. {NO_TEST_MODE}
+          Your server uses a key to start {preview ? "sessions" : "agents"} and send them runs. {NO_TEST_MODE}
         </FirstRunPanel>
       ) : (
         <SettingsSections>

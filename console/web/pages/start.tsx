@@ -10,6 +10,7 @@ import { AGENT_IS, AGENT_PATTERNS_SHORT } from "@/lib/agents";
 import { type AgentSummary, type Billing } from "@/lib/api";
 import { type DocsPage } from "@/lib/docs";
 import { codeAgent, FIRST_AGENT_KEY, skipSetup, startFrom, usePoll, userTokens, type useOnboarding } from "@/lib/onboarding";
+import { usePreview } from "@/lib/preview";
 import { Link, navigate } from "@/lib/router";
 import { cn } from "@/lib/utils";
 import { CallFromCode, CreateKey, Playground, RunResult, usePlayground, type CodeTab } from "./start-code";
@@ -21,6 +22,7 @@ const ORDER: StepId[] = ["try", "key", "code"];
  * form so the band stays two lines.
  */
 const AGENT_LINE = `${AGENT_IS} ${AGENT_PATTERNS_SHORT}`;
+const SESSION_LINE = "An agent is a model with your instructions and tools. Each session is one conversation with it, with its own memory and files.";
 /** While step 3 is open and waiting, its steps refresh this often. */
 const WAIT_POLL_MS = 3_000;
 
@@ -36,6 +38,7 @@ export function GetStartedPage({ billing, onboarding, reloadBilling }: {
   /** Reads the credit again (the sidebar's and the playground's cost line), once a playground run has settled. */
   reloadBilling?: () => unknown;
 }) {
+  const preview = usePreview();
   // Home shows this page at /console/; its own address is /console/start (?start=code opens step 3).
   useEffect(() => {
     if (location.pathname !== "/console/") return;
@@ -105,7 +108,7 @@ export function GetStartedPage({ billing, onboarding, reloadBilling }: {
       todo: billing && onStarterCredit(billing)
         ? <>Send it a message. It runs on <span className="font-mono">{billing.starterCreditModel ?? STARTER_MODEL}</span>, paid from your starter credit.</>
         : "Send it a message. No code or setup needed.",
-      summary: <>You talked to an agent called <span className="font-mono">playground</span>.</>,
+      summary: <>You talked to an agent{preview && " in a session"} called <span className="font-mono">playground</span>.</>,
       body: <Playground chat={chat} billing={billing} onContinue={() => goTo(done.key ? "code" : "key")} />,
     },
     {
@@ -134,7 +137,7 @@ export function GetStartedPage({ billing, onboarding, reloadBilling }: {
         ? "Your code ran an agent."
         : fromCode
           ? <>Your code ran <span className="font-mono">{agent.key}</span>.</>
-          : <>Your agents have run, most recently <span className="font-mono">{agent.key}</span>.</>,
+          : <>Your {preview ? "sessions" : "agents"} have run, most recently <span className="font-mono">{agent.key}</span>.</>,
       body: (
         <CallFromCode
           apiKey={apiKey} hasKeys={tokenCount > 0} done={done.code} agent={agent} fromCode={fromCode} billing={billing}
@@ -153,7 +156,7 @@ export function GetStartedPage({ billing, onboarding, reloadBilling }: {
         </SetupBand>
       ) : (
         <SetupBand eyebrow={index ? `GET STARTED · STEP ${index} OF 3` : "GET STARTED"} title="Run your first agent">
-          {AGENT_LINE}
+          {preview ? SESSION_LINE : AGENT_LINE}
         </SetupBand>
       )}
 
@@ -242,11 +245,11 @@ function StepHeading({ n, title, line, state }: { n: number; title: string; line
  * Tools: the console turns on built-ins in the agent's Settings tab; MCP servers and tools that call your own API are
  * set from code (the Settings tab lists them under "Also connected"), so that line names where each kind is added.
  */
-const next = (agent?: AgentSummary): { title: string; text: string; to: string; docs?: DocsPage }[] => [
+const next = (agent?: AgentSummary, preview = false): { title: string; text: string; to: string; docs?: DocsPage }[] => [
   {
     title: "Give it tools",
     text: "web search and other built-ins in its Settings, or your own API and MCP servers from code",
-    to: agent ? `agents/${agent.id}/settings` : "agents",
+    to: agent ? `${preview ? "sessions" : "agents"}/${agent.id}/settings` : "agents",
     docs: "tools",
   },
   { title: "Connect Telegram, Slack or email", text: "people message your agent where they already are", to: "integrations/channels" },
@@ -258,10 +261,11 @@ const next = (agent?: AgentSummary): { title: string; text: string; to: string; 
  * ran with the page's one primary action, Open agent, and "Next" lists three ways on as plain links.
  */
 function SetupDone({ agent }: { agent?: AgentSummary }) {
+  const preview = usePreview();
   return (
     <div className="animate-in fade-in flex flex-col gap-6 duration-150 motion-reduce:animate-none">
       <SetupBand eyebrow="YOU'RE SET UP" title="Your agent is live">
-        It keeps its memory and files, so the next run picks up where this one left off.
+        {preview ? "Its session" : "It"} keeps its memory and files, so the next run picks up where this one left off.
       </SetupBand>
       {agent && (
         <div role="status" className="bg-card border px-4 py-4 sm:px-5">
@@ -271,7 +275,7 @@ function SetupDone({ agent }: { agent?: AgentSummary }) {
       <section aria-labelledby="setup-next" className="flex flex-col gap-2">
         <h2 id="setup-next" className="text-muted-foreground text-[13px]/5 font-medium">Next</h2>
         <ul className="flex flex-col gap-2">
-          {next(agent).map(item => (
+          {next(agent, preview).map(item => (
             <li key={item.title} className="text-sm/5 text-pretty">
               <Link
                 to={item.to}

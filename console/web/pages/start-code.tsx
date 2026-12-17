@@ -14,6 +14,7 @@ import { api, ApiError, canonicalApiOrigin, type AgentSummary, type Billing, typ
 import { formatUsd, formatUsdPrecise } from "@/lib/format";
 import { claudeCodeCommand } from "@/lib/mcp-nudge";
 import { FIRST_AGENT_KEY, PLAYGROUND_KEY } from "@/lib/onboarding";
+import { usePreview } from "@/lib/preview";
 import { Link } from "@/lib/router";
 import { cn } from "@/lib/utils";
 
@@ -215,6 +216,7 @@ export function Playground({ chat, billing, onContinue }: {
   /** Shown once the agent has replied here: closes this step and opens the next. */
   onContinue?: () => void;
 }) {
+  const preview = usePreview();
   const { draft, setDraft, exchanges, busy, agentId, send, loadLast } = chat;
   const replied = exchanges.some(exchange => exchange.reply !== undefined);
   const followedUp = exchanges.some(exchange => exchange.prompt === FOLLOW_UP);
@@ -276,7 +278,9 @@ export function Playground({ chat, billing, onContinue }: {
       {suggestions.length > 0 && (
         <div className="flex flex-col gap-2">
           <p className="text-muted-foreground text-[13px]/5">
-            {replied ? "Agents remember. Try a follow-up." : "Send one of these, or write your own."}
+            {replied
+              ? preview ? "This session remembers. Try a follow-up." : "Agents remember. Try a follow-up."
+              : "Send one of these, or write your own."}
           </p>
           <div className="flex flex-wrap gap-2">
             {suggestions.map(prompt => (
@@ -340,7 +344,7 @@ export function Playground({ chat, billing, onContinue }: {
       {replied && (agentId || onContinue) && (
         <div className="flex flex-wrap items-center justify-between gap-3">
           {agentId ? (
-            <Link className="text-muted-foreground hover:text-foreground text-[13px]/5 underline underline-offset-4" to={`agents/${agentId}`}>
+            <Link className="text-muted-foreground hover:text-foreground text-[13px]/5 underline underline-offset-4" to={`${preview ? "sessions" : "agents"}/${agentId}`}>
               Open the full chat
             </Link>
           ) : <span />}
@@ -557,6 +561,7 @@ export function CallFromCode({ apiKey, hasKeys, done, agent, fromCode = true, bi
   tab?: CodeTab;
   onTabChange?: (tab: CodeTab) => void;
 }) {
+  const preview = usePreview();
   const [internalTab, setInternalTab] = useState<CodeTab>("curl");
   const activeTab = tab ?? internalTab;
   const setActiveTab = (value: CodeTab) => {
@@ -577,8 +582,8 @@ export function CallFromCode({ apiKey, hasKeys, done, agent, fromCode = true, bi
         ) : (
           <>
             <p>
-              It creates an agent named <code className="font-mono text-xs">{FIRST_AGENT_KEY}</code> and sends it a message. Run it
-              again and the agent still remembers the first time.
+              It {preview ? "starts a session" : "creates an agent"} named <code className="font-mono text-xs">{FIRST_AGENT_KEY}</code> and sends it a message. Run it
+              again and the {preview ? "session" : "agent"} still remembers the first time.
             </p>
             {!apiKey && (
               <p className="text-muted-foreground mt-1">
@@ -693,6 +698,7 @@ function RunListener({ done, agent, fromCode, mcp }: { done: boolean; agent?: Ag
  * `primary` makes Open agent the view's one primary action, as on the finished page.
  */
 export function RunResult({ agent, fromCode = true, primary = false }: { agent: AgentSummary; fromCode?: boolean; primary?: boolean }) {
+  const preview = usePreview();
   const previews = useAgentPreviews([agent]);
   const reply = previews[agent.id];
   return (
@@ -710,9 +716,9 @@ export function RunResult({ agent, fromCode = true, primary = false }: { agent: 
         variant={primary ? "default" : "outline"}
         size={primary ? "default" : "sm"}
         className="max-sm:ml-6"
-        render={<Link to={`agents/${agent.id}`} />}
+        render={<Link to={`${preview ? "sessions" : "agents"}/${agent.id}`} />}
       >
-        Open agent
+        {preview ? "Open session" : "Open agent"}
       </Button>
     </div>
   );

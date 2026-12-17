@@ -15,8 +15,9 @@ import { api, isLegacyChannel, useApi, type Channel, type ChannelPairing, type C
 import { slackChannelMessageSeen, slackRejectingSignature } from "@/lib/channel-activity";
 import { revealSoon } from "@/lib/focus";
 import { formatDateTime } from "@/lib/format";
+import { usePreview } from "@/lib/preview";
 import {
-  channelPath, kindOf, kindLabel, platformOf, DAY_MS, KindIcon, inboundUrl, emailAddress, accountLine, botLink,
+  channelPath, definitionPath, kindOf, kindLabel, platformOf, DAY_MS, KindIcon, inboundUrl, emailAddress, accountLine, botLink,
   pairs, ownerNeeded, pairingOptional, needsPairing, cantReply, disconnected, switchable, channelStatus,
   emailReachHelp, slackReachLine, offSentence, ownerDomain, extraAllowed, accessSummary, scopeLabel, limitsLine,
   CREDENTIAL_LABEL, howItWorks, CopyField, DoneLine, useTabVisible, readFlag, writeFlag, readNumber, writeNumber, copyLinkItem,
@@ -65,6 +66,7 @@ export function ChannelView({ listed, pairing, onPairing, created, intent, notic
   /** Something changed here: the list reads again. */
   onChanged: () => void;
 }) {
+  const preview = usePreview();
   const [local, setLocal] = useState<Channel>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
@@ -484,8 +486,8 @@ export function ChannelView({ listed, pairing, onPairing, created, intent, notic
       <dd className="min-w-0">
         {channel.definition
           // Wrapped, not cut off: on a phone a long name would otherwise end in "…" with no way to read the rest.
-          ? <RefLink to={`definitions?edit=${encodeURIComponent(channel.definition)}`} className="whitespace-normal [overflow-wrap:anywhere]">{channel.definition}</RefLink>
-          : <span>No definition <span className="text-muted-foreground">(default model, no instructions)</span></span>}
+          ? <RefLink to={definitionPath(channel.definition, preview)} className="whitespace-normal [overflow-wrap:anywhere]">{channel.definition}</RefLink>
+          : <span>{preview ? "Default model only" : "No definition"} <span className="text-muted-foreground">{preview ? "(no instructions or tools)" : "(default model, no instructions)"}</span></span>}
       </dd>
       {channel.access && kind !== "http" && !legacy && (
         <>
@@ -521,7 +523,7 @@ export function ChannelView({ listed, pairing, onPairing, created, intent, notic
         <>
           <dt className="text-muted-foreground">Conversations</dt>
           <dd className="min-w-0">
-            {scopeLabel(channel.scope, kind)}
+            {scopeLabel(channel.scope, kind, preview)}
             {summary && (
               <span className="text-muted-foreground"> · {summary.conversations ? `${summary.conversations.toLocaleString("en-US")} so far` : "none yet"}</span>
             )}
@@ -588,7 +590,7 @@ export function ChannelView({ listed, pairing, onPairing, created, intent, notic
   else if (channel.adapter === "email" && address) menu.push({ label: "Copy address", icon: <Copy />, onSelect: () => void navigator.clipboard?.writeText(address) });
   else if (channel.adapter === "http" || legacy) menu.push({ label: "Copy URL", icon: <Copy />, onSelect: () => void navigator.clipboard?.writeText(url) });
   menu.push(copyLinkItem(channel));
-  menu.push({ label: "Delete channel", description: "Stops it for good; its agents keep their conversations.", icon: <Trash2 />, destructive: true, onSelect: () => onDelete(channel) });
+  menu.push({ label: "Delete channel", description: `Stops it for good; its ${preview ? "sessions" : "agents"} keep their conversations.`, icon: <Trash2 />, destructive: true, onSelect: () => onDelete(channel) });
 
   const description = [kindLabel(channel), accountLine(channel), legacy ? "legacy" : undefined].filter(Boolean).join(" · ");
   const howTo = kind === "http" || legacy;
@@ -606,7 +608,7 @@ export function ChannelView({ listed, pairing, onPairing, created, intent, notic
         </div>
         <div className="flex min-w-0 items-center gap-1">
           <SheetDescription className="min-w-0 truncate">{description}</SheetDescription>
-          <InfoTip label={`How ${kindLabel(channel)} channels work`} docs="channels">{howItWorks(channel)}</InfoTip>
+          <InfoTip label={`How ${kindLabel(channel)} channels work`} docs="channels">{howItWorks(channel, preview)}</InfoTip>
         </div>
       </SheetHeader>
       <SheetBody>
@@ -667,8 +669,9 @@ export function ChannelView({ listed, pairing, onPairing, created, intent, notic
         )}
         {created?.copied && (
           <p className="text-muted-foreground text-[13px]/5 text-pretty">
-            The agent's setup is saved as the definition <RefLink to={`definitions?edit=${encodeURIComponent(created.copied.slug)}`}>{created.copied.slug}</RefLink>; edit it to change how this channel answers.
-            {created.copied.skipped.length ? ` Its ${created.copied.skipped.join(" and ")} weren't copied, because their keys can't be read back: add them to the definition.` : ""}
+            {preview ? "The session's setup is saved as the agent" : "The agent's setup is saved as the definition"}{" "}
+            <RefLink to={definitionPath(created.copied.slug, preview)}>{created.copied.slug}</RefLink>; edit it to change how this channel answers.
+            {created.copied.skipped.length ? ` Its ${created.copied.skipped.join(" and ")} weren't copied, because their keys can't be read back: add them to the ${preview ? "agent" : "definition"}.` : ""}
           </p>
         )}
         {created?.replaces && (

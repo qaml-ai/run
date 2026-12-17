@@ -1,7 +1,8 @@
 import { CodeBlock } from "@/components/common";
 import { Disclosure } from "@/components/disclosure";
 import { isLegacyChannel, type Channel } from "@/lib/api";
-import { LIMITS, Steps, Step } from "./shared";
+import { usePreview } from "@/lib/preview";
+import { LIMITS, PREVIEW_LIMITS, Steps, Step } from "./shared";
 
 // ---- how to use an HTTP channel (or an older webhook row)
 
@@ -29,6 +30,7 @@ await fetch("${url}", {
 
 /** How to send an HTTP channel (or an older email webhook) messages: three steps. */
 export function HttpSteps({ channel, url }: { channel: Channel; url: string }) {
+  const preview = usePreview();
   const email = channel.kind === "email";
   const perUser = channel.scope === "user";
   const reply = channel.outboundUrl;
@@ -60,11 +62,11 @@ curl -X POST "$URL" \\
         <Step n={2}>
           <p>
             {perUser
-              ? <>Each <code>endUser</code> gets an agent of their own, which remembers them.</>
-              : <>Messages with the same <code>threadId</code> go to the same agent, which remembers the conversation.</>}
+              ? <>Each <code>endUser</code> gets {preview ? "a session" : "an agent"} of their own, which remembers them.</>
+              : <>Messages with the same <code>threadId</code> go to the same {preview ? "session" : "agent"}, which remembers the conversation.</>}
             {email
               ? " Use one per email thread, such as the first message's Message-ID."
-              : perUser ? "" : " Leave it out and every message goes to one shared agent."}
+              : perUser ? "" : ` Leave it out and every message goes to one shared ${preview ? "session" : "agent"}.`}
           </p>
         </Step>
         <Step n={3}>
@@ -100,8 +102,9 @@ export function SlackWebhookSteps() {
 }
 
 export function CantDoYet({ channel }: { channel: Channel }) {
+  const preview = usePreview();
   const key = isLegacyChannel(channel) ? `legacy-${channel.kind}` : channel.adapter!;
-  const limits = LIMITS[key];
+  const limits = (preview ? PREVIEW_LIMITS : LIMITS)[key];
   if (!limits) return null;
   return (
     <Disclosure title="What this channel can't do yet" reveal>

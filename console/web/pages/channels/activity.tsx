@@ -19,6 +19,7 @@ import {
 import { activityRows, rowAgentKey, type ActivityRow } from "@/lib/channel-activity";
 import { revealSoon } from "@/lib/focus";
 import { formatDateTime, formatDuration, formatUsdPrecise } from "@/lib/format";
+import { usePreview } from "@/lib/preview";
 import { Link } from "@/lib/router";
 import { runStatus } from "@/lib/status";
 import { cn } from "@/lib/utils";
@@ -27,6 +28,7 @@ import { channelPath, kindOf, platformOf, thingOf, DoneLine } from "./shared";
 // ---- test it
 
 export function TestPanel({ channel, onTested }: { channel: Channel; onTested: () => void }) {
+  const preview = usePreview();
   const [text, setText] = useState("");
   const [result, setResult] = useState<ChannelTestResult>();
   const [busy, setBusy] = useState(false);
@@ -84,7 +86,7 @@ export function TestPanel({ channel, onTested }: { channel: Channel; onTested: (
             {result.agentId && (
               <>
                 <span aria-hidden="true">·</span>
-                <Link to={`agents/${encodeURIComponent(result.agentId)}/runs?run=${encodeURIComponent(result.runId)}`} className="text-foreground underline-offset-4 hover:underline">
+                <Link to={`${preview ? "sessions" : "agents"}/${encodeURIComponent(result.agentId)}/runs?run=${encodeURIComponent(result.runId)}`} className="text-foreground underline-offset-4 hover:underline">
                   Open run
                 </Link>
               </>
@@ -259,6 +261,7 @@ export function ActivityList({ channel, refresh, showUndelivered, onChanged }: {
   showUndelivered: number;
   onChanged: () => void;
 }) {
+  const preview = usePreview();
   // Re-read every 10 seconds while it's open (this list unmounts when the section closes), and right after a test.
   const res = useApi<EventsResponse>(eventsPath(channel), 10_000);
   const [shown, setShown] = useState(20);
@@ -356,7 +359,7 @@ export function ActivityList({ channel, refresh, showUndelivered, onChanged }: {
     if (!agent) return null;
     const runId = row.kind === "message" || row.kind === "test" ? row.runId : null;
     if (!runId && !(row.kind === "message" && (row.outcome === "answered" || row.outcome === "run_failed" || row.outcome === "no_reply" || row.outcome === "running" || row.outcome === "started"))) return null;
-    const to = `agents/${encodeURIComponent(agent)}/runs${runId ? `?run=${encodeURIComponent(runId)}` : ""}`;
+    const to = `${preview ? "sessions" : "agents"}/${encodeURIComponent(agent)}/runs${runId ? `?run=${encodeURIComponent(runId)}` : ""}`;
     return (
       <Link to={to} className="text-foreground inline-flex shrink-0 items-center gap-0.5 underline-offset-4 hover:underline">
         {runId ? "Open run" : "Open conversation"}<ArrowRight className="size-3" aria-hidden="true" />
