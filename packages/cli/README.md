@@ -56,6 +56,8 @@ camelrun v3 people list --seen first --since 2026-12-01 --limit 20
 camelrun v3 goals list --enabled
 camelrun v3 events list --person-id "$PERSON_ID" --all --json
 camelrun v3 admission-events summary --group-by day --days 7
+camelrun v3 slots history --bucket-ms 3600000 --group-by agent
+camelrun v3 slots history --agent help --since 2026-12-17T00:00:00Z --until 2026-12-17T23:59:59.999Z --json
 camelrun v3 issues list --state open
 camelrun v3 analytics sql 'SELECT session_id, run_id FROM runs LIMIT 10'
 camelrun v3 webhooks create --webhook-url https://example.org/hook --events run.completed --yes
@@ -81,6 +83,14 @@ reflects the latest indexed run.
 **Usage.** `camelrun v3 usage get --by session` shows each session's cost, response
 count, input and output tokens, VM and active time in milliseconds, and model
 breakdown. Use `--session <key>` for daily usage from one session.
+
+**Slot history.** `camelrun v3 slots history` shows the team total by default.
+Use `--group-by agent` for one series per agent. Filtering with `--agent` implies
+`--group-by agent`. The terminal table shows busy sessions, queued runs by cause
+and the shared limit when running plus queued peaked in each bucket. It also
+shows milliseconds at the limit. Use `--json` or pipe the output for the full
+response. To page through agents, pass `nextCursor` to `--cursor` with the same
+filters and fixed `--since` and `--until` timestamps.
 
 **Pages.** Reads show `scope`, `coverage` and `nextCursor`. Where supported, use
 `--limit` for page size and `--cursor` to resume with the same filters. For

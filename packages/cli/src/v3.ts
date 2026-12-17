@@ -1,4 +1,4 @@
-import { CamelRunError, CamelRunV3, v3Routes, type V3Operation } from "@camelai/run/v3";
+import { CamelRunError, CamelRunV3, v3Routes, type SlotHistory, type V3Operation } from "@camelai/run/v3";
 import { contentText, table, type Io } from "./cli.ts";
 import { optionHelp, pageCursor, parseV3, positional, requestOptions } from "./v3-options.ts";
 import { eventLine, plain, streamV3 } from "./v3-stream.ts";
@@ -8,6 +8,7 @@ import { resolve } from "./config.ts";
 export const commands = {
   get_me: "me get",
   get_limits: "limits get",
+  get_slot_history: "slots history",
   get_billing: "billing get",
   get_usage: "usage get",
   list_experiments: "experiments list",
@@ -86,6 +87,7 @@ function usage(op: V3Operation) {
 }
 
 const examples: Partial<Record<V3Operation, string>> = {
+  get_slot_history: "--since 24h --bucket-ms 300000 --group-by agent",
   create_agent: '--slug help --instructions "Be brief" --builtins web_search',
   update_agent: '--name "Support"', replace_agent: '--config defaults.json',
   create_session: "--agent help --key ticket-41 --idempotency-key ticket-41",
@@ -156,7 +158,25 @@ function tableColumns(op: V3Operation, key: string, rows: Result[]) {
   return columns[key];
 }
 
+function slotTable({ buckets, coverage, scope, nextCursor }: SlotHistory) {
+  const rows = buckets.map(b => ({
+    start: new Date(b.start).toISOString(),
+    agent: b.agentId ?? (scope.groupBy === "agent" ? "unassigned" : "tenant"),
+    peakAt: new Date(b.peakAt).toISOString(),
+    running: String(b.running), queued: String(b.queued),
+    concurrency: String(b.queuedByCause.concurrency), rate_limit: String(b.queuedByCause.rate_limit),
+    limit: String(b.limit ?? "unlimited"), atLimitMs: String(b.atLimitMs),
+  }));
+  const output = rows.length ? table(rows, Object.keys(rows[0])) : "No slot history for this range.";
+  return [
+    coverage.truncated && "Partial coverage. Use --json for details.",
+    output,
+    nextCursor && `For the next page, repeat with --cursor ${JSON.stringify(nextCursor)}`,
+  ].filter(Boolean).join("\n");
+}
+
 function human(op: V3Operation, result: Result) {
+  if (op === "get_slot_history" && Array.isArray(result.buckets)) return plain(slotTable(result as Result & SlotHistory));
   const lines: string[] = [];
   const cell = (value: unknown) => typeof value === "string" ? value : JSON.stringify(value);
   for (const [key, value] of Object.entries(result)) {

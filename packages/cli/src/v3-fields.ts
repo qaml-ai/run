@@ -29,6 +29,7 @@ const detail: Fields = { ...calls, include: "text" };
 const artifacts: Fields = { kind: "text", branch: "text", base: "text", mountPath: "text", offset: "integer", limit: "integer" };
 const context: Fields = { summary: "text", keepLast: "integer" };
 export const fields: Partial<Record<string, Fields>> = {
+  get_slot_history: { since: "text", until: "text", bucketMs: "integer", groupBy: "text", agent: "text", cursor: "text" },
   get_billing: { ...page, detail: "boolean" },
   get_usage: { days: "integer", by: "text", session: "text", limit: "integer" },
   list_people: {

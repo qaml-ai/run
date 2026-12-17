@@ -53,6 +53,20 @@ def test_sessions_and_runs(api):
         assert not http.is_closed
 
 
+async def test_slot_history(api):
+    page = {"buckets": [], "scope": {"groupBy": "agent"}, "coverage": {"truncated": True}, "nextCursor": None}
+    api.add("GET", "/v3/slots/history", json_response(page))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(api.handler)) as http:
+        async with AsyncCamelRun(API_KEY, BASE_URL, http_client=http) as client:
+            for selector in ({"agent": "help"}, {"cursor": "agent_" + "a" * 32}):
+                assert await client.get_slot_history(
+                    since=0, until="1970-01-01T02:00:00Z", bucket_ms=3_600_000, group_by="agent", **selector,
+                ) == page
+                assert dict(api.requests[-1].url.params) == {
+                    "since": "0", "until": "1970-01-01T02:00:00Z", "bucketMs": "3600000", "groupBy": "agent", **selector,
+                }
+
+
 async def test_async_console_reads_and_webhooks(api):
     page = {"events": [], "scope": {}, "coverage": {}, "nextCursor": None}
     api.add("GET", "/v3/events", json_response(page))

@@ -88,6 +88,40 @@ export type Issue = IssueTransition & JsonObject & { id: string; key: string; co
 export type IssueDetail = Issue & { history: IssueTransition[] };
 type IssueReadMetadata = { scope: JsonObject; coverage: JsonObject; nextCursor: string | null };
 
+export interface SlotHistoryBucket {
+  start: number;
+  end: number;
+  agentId: AgentId | null;
+  /** Counts and limit at the same peak of running + queued. */
+  peakAt: number;
+  running: number;
+  queued: number;
+  queuedByCause: { concurrency: number; rate_limit: number };
+  limit: number | null;
+  limitScope: "tenant";
+  atLimitMs: number;
+  transitions: number;
+}
+
+export interface SlotHistory {
+  buckets: SlotHistoryBucket[];
+  scope: {
+    tenantId: string;
+    groupBy: "tenant" | "agent";
+    bucketMs: number;
+    filters: { agent?: string };
+    timeRange: { since: number; untilExclusive: number };
+  };
+  coverage: {
+    source: "slot_history";
+    sampled: false;
+    truncated: boolean;
+    availableSince: number;
+    untilExclusive: number;
+  };
+  nextCursor: string | null;
+}
+
 type Query = Record<string, string | number | boolean | undefined>;
 type JsonObject = Record<string, unknown>;
 export interface RequestOptions {
@@ -173,6 +207,13 @@ export class CamelRunV3 {
     get: (id: string) => this.request<IssueDetail & IssueReadMetadata>("get_issue", { params: { id } }),
     update: (id: string, body: { state: Exclude<Issue["state"], "regressed"> }) =>
       this.request<IssueDetail>("update_issue", { params: { id }, body }),
+  };
+
+  readonly slots = {
+    /** Absolute bounds are inclusive. An agent filter implies groupBy="agent". */
+    history: (query?: { since?: number | string; until?: number | string; bucketMs?: number;
+      agent?: string; groupBy?: "tenant" | "agent"; cursor?: string }) =>
+      this.request<SlotHistory>("get_slot_history", { query }),
   };
 
   readonly runs = {

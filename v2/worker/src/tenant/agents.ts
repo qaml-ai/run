@@ -29,6 +29,7 @@ import { findSealedProviderRow, openProviderCredentials, verifyAgentTokenSync, v
 import { starterModelSettings } from "./ledger.ts";
 import { readAgentFailures24h, readAgentStatusCounts } from "./ops.ts";
 import { ensureSql, neverInitialized } from "./runtime.ts";
+import { SLOT_NOW_SQL } from "./slot-ledger.ts";
 import { isAgentId, isInlineSession, newAgentId, UNTITLED_AGENT } from "../v3/model.ts";
 import { systemKeySql } from "./v3-schema.ts";
 import type { V3SessionOptions } from "./v3.ts";
@@ -60,7 +61,9 @@ export function upsertActiveLeaseSync(t: Tenant, runId: string, agentId: string,
   t.ctx.storage.sql.exec(
     `INSERT INTO active_leases (run_id, agent_id, acquired_at, expires_at)
        VALUES (?1, ?2, ?3, ?4)
-       ON CONFLICT(run_id) DO UPDATE SET expires_at = excluded.expires_at`,
+       ON CONFLICT(run_id) DO UPDATE SET expires_at = excluded.expires_at,
+         acquired_at = CASE WHEN active_leases.expires_at <= excluded.acquired_at
+                            THEN excluded.acquired_at ELSE active_leases.acquired_at END`,
     runId,
     agentId,
     now,
@@ -199,8 +202,13 @@ export async function releaseSlot(
   let reportAckSeq: number | undefined;
   let drainPlan: DrainPlan | null = null;
   t.ctx.storage.transactionSync(() => {
-    t.ctx.storage.sql.exec(`DELETE FROM active_leases WHERE run_id = ?1`, runId);
-    t.ctx.storage.sql.exec(`DELETE FROM admission_queue WHERE run_id = ?1`, runId);
+    // The trigger and RETURNING share SQLite's statement clock. Use that
+    // instant for a FIFO handoff even if the transaction crosses a millisecond.
+    const sql = t.ctx.storage.sql;
+    const released = sql.exec<{ at: number }>(
+      `DELETE FROM active_leases WHERE run_id = ?1 RETURNING ${SLOT_NOW_SQL} AS at`, runId).toArray()[0];
+    const cancelled = sql.exec<{ at: number }>(
+      `DELETE FROM admission_queue WHERE run_id = ?1 RETURNING ${SLOT_NOW_SQL} AS at`, runId).toArray()[0];
     t.ctx.storage.kv.put(`slot_released:${runId}`, now + SLOT_RELEASE_TOMBSTONE_MS);
     // V2-L71, V2-L75. Admission checks expiry itself. Scan one page per
     // release until the end, even if an entire page still has live leases.
@@ -217,7 +225,7 @@ export async function releaseSlot(
       reportAckSeq = reportOpts.report.seq;
     }
     if (hasPendingAdmissionQueueSync(t)) {
-      drainPlan = claimAndScheduleAdmissionDrainSync(t, now);
+      drainPlan = claimAndScheduleAdmissionDrainSync(t, released?.at ?? cancelled?.at ?? now);
     }
   });
   if (sweep) {
@@ -826,6 +834,11 @@ export async function prepareAgentUpsert(t: Tenant, params: PrepareAgentParams, 
     // unpublished creation, including its private inline parent, never a replacement.
     if (v3) t.ctx.storage.transactionSync(() => {
       const sql = t.ctx.storage.sql;
+      // Archive the initial lease before removing its owner. The release below
+      // still sets the tombstone and drains the queue.
+      if (txResult.slotAcquired && params.preacquireRunId) {
+        sql.exec("DELETE FROM active_leases WHERE run_id=? AND agent_id=?", params.preacquireRunId, txResult.agentId);
+      }
       const claim = sql.exec("DELETE FROM agents_index WHERE id=? AND v3_request_hash=? AND v3_pending=1",
         txResult.agentId, v3.requestHash);
       if (claim.rowsWritten) sql.exec("DELETE FROM definitions WHERE v3_inline_session=?", txResult.agentId);
@@ -1284,6 +1297,10 @@ export async function deleteAgentIndex(t: Tenant, agentId: string, cleanupInline
       WHERE id=? AND v3_agent_id IS NOT NULL AND last_run_id IS NOT NULL
         AND (EXISTS (SELECT 1 FROM runs_index WHERE run_id=a.last_run_id AND agent_id=a.id)
           OR EXISTS (SELECT 1 FROM runs_index WHERE agent_id=a.id))`, agentId);
+    // Close occupancy while the immutable v3 binding is still available to the ledger.
+    sql.exec("DELETE FROM admission_queue WHERE agent_id = ?", agentId);
+    const freed = sql.exec<{ at: number }>(
+      `DELETE FROM active_leases WHERE agent_id = ? RETURNING ${SLOT_NOW_SQL} AS at`, agentId).toArray()[0];
     sql.exec("DELETE FROM agents_index WHERE id = ?", agentId);
     // Failed create-only claim. Never remove an inline agent someone has already edited or reused.
     if (cleanupInline) sql.exec(
@@ -1300,11 +1317,8 @@ export async function deleteAgentIndex(t: Tenant, agentId: string, cleanupInline
     detachAgentHistoryStoresSync(t, agentId);
     // The agent's browser sessions were closed. Drop any lease whose release never arrived.
     sql.exec("DELETE FROM browser_session_leases WHERE agent_id = ?", agentId);
-    // Drop any queued admission entries and active leases for the deleted agent and drain freed slots.
-    sql.exec("DELETE FROM admission_queue WHERE agent_id = ?", agentId);
-    const freed = sql.exec("DELETE FROM active_leases WHERE agent_id = ?", agentId).rowsWritten > 0;
     if (freed && hasPendingAdmissionQueueSync(t)) {
-      drainPlan = claimAndScheduleAdmissionDrainSync(t, Date.now());
+      drainPlan = claimAndScheduleAdmissionDrainSync(t, freed.at);
     }
   });
   if (drainPlan) {

@@ -38,6 +38,11 @@ const transition = { state: issueState, actor: text, at: int, version: int };
 const schemaVersion = { ...text, enum: ["v2", "v3"], default: "v3" };
 const nullableInt = { type: ["integer", "null"] };
 const occupancy = object({ busy: int, limit: nullableInt, queued: int }, "busy", "limit", "queued");
+const count = { ...int, minimum: 0 };
+const timestamp = { type: ["integer", "string"], minimum: 0 };
+const bucketMs = { ...int, minimum: 1, maximum: Number.MAX_SAFE_INTEGER, default: 3_600_000,
+  description: "Width in milliseconds, starting at since. Request at most 288 time buckets." };
+const slotGroup = { ...text, enum: ["tenant", "agent"] };
 const webhookEvents = { ...list(text), type: ["array", "null"] };
 const schemas = {
   ReadMetadata: object({
@@ -45,6 +50,20 @@ const schemas = {
     coverage: object({ source: text, sampled: flag, truncated: flag, note: text }),
     nextCursor: { ...cursor, description: "Continuation for this read, or null. Native offsets and sequence fields are unchanged." },
   }, "scope", "coverage", "nextCursor"),
+  SlotBucket: object({
+    start: { ...int, description: "Inclusive start in epoch milliseconds." },
+    end: { ...int, description: "Exclusive end in epoch milliseconds." },
+    agentId: { ...parent.agentId, description: "Agent ID, or null for the team total or unassigned work." },
+    peakAt: { ...int, description: "First epoch millisecond when running + queued peaked in this bucket." },
+    running: { ...count, description: "Slots held at peakAt." },
+    queued: { ...count, description: "Runs waiting for admission at peakAt." },
+    queuedByCause: { ...object({ concurrency: count, rate_limit: count }, "concurrency", "rate_limit"),
+      description: "Runs waiting at peakAt, grouped by the reason they entered the admission queue." },
+    limit: { ...nullableInt, description: "Concurrency limit at peakAt, or null if unlimited." },
+    limitScope: { ...text, const: "tenant", description: "All agents share the tenant limit." },
+    atLimitMs: { ...count, description: "Milliseconds when this group's running count reached or exceeded the limit then in force." },
+    transitions: { ...count, description: "Distinct milliseconds when the counts or limit changed." },
+  }, "start", "end", "agentId", "peakAt", "running", "queued", "queuedByCause", "limit", "limitScope", "atLimitMs", "transitions"),
   Person: object({ id: text, aliases: list(text), firstSeen: nullableInt, lastSeen: nullableInt,
     converted: flag, firstConvertedAt: nullableInt, resolvedFromAlias: cursor, runsCount: int, failedRunsCount: int, goalHitsCount: int }, "id"),
   Goal: object({ slug: text, name: text, session: cursor, enabled: flag, matcher: object() }, "slug", "matcher"),
@@ -114,6 +133,24 @@ const operations: Record<V3Operation, Operation> = {
     result: object({ tenantId: text, busySessions: object({ active: int, limit: int, queued: int }) }) },
   get_limits: { summary: "Read current rate and concurrency limits",
     result: object({ tier: text, rateLimitRpm: int, concurrentSessions: occupancy }) },
+  get_slot_history: {
+    summary: "Read slot and queue counts at peak demand and time at the limit",
+    query: {
+      since: { ...timestamp, description: "Inclusive start in epoch milliseconds or ISO 8601. A duration such as 24h counts back from the end of the current millisecond. Defaults to the last 24 hours." },
+      until: { ...timestamp, description: "Inclusive end in epoch milliseconds or ISO 8601. Relative bounds count back from the same instant, so since=6h&until=1h covers five hours. Defaults to now." },
+      bucketMs,
+      agent: { ...text, description: `Agent ID, current slug or ${UNASSIGNED}. An unknown slug returns 404 agent_not_found. Use the ID for a deleted agent.` },
+      groupBy: { ...slotGroup, description: "Defaults to tenant. The agent filter implies groupBy=agent and conflicts with groupBy=tenant (400 invalid_request)." },
+      cursor: { ...text, description: "Pass nextCursor for the next page when grouping by agent without an agent filter." },
+    },
+    result: object({
+      buckets: { ...list(ref("SlotBucket")), maxItems: 288 },
+      scope: object({ tenantId: text, filters: object({ agent: text }), groupBy: slotGroup, bucketMs }),
+      coverage: object({ source: { ...text, const: "slot_history" }, sampled: { ...flag, const: false },
+        availableSince: { ...int, description: "First retained instant in epoch milliseconds." },
+        untilExclusive: { ...int, description: "Exclusive end of observation in epoch milliseconds." } }),
+    }, "buckets"),
+  },
   get_billing: { summary: "Read billing and ledger activity", query: { detail: flag, limit: int, cursor: text },
     result: object({ busySessions: occupancy, concurrentSessions: occupancy, recent: list(object()), usage: list(object()) }) },
   get_usage: { summary: "Read daily usage or group by session", query: { days: int, by: { ...text, enum: ["session"] }, session: text, limit: int },

@@ -69,6 +69,23 @@ test("v3 preserves inline creation, nested and indexed reads, cursors and JSON e
   ]);
 });
 
+test("v3 slots history forwards agent filters and grouped continuations separately", async () => {
+  const page = { buckets: [], scope: { groupBy: "agent" }, coverage: { truncated: true }, nextCursor: null };
+  const requests: Record<string, string>[] = [];
+  const client = new CamelRunV3({ apiKey: "test", fetch: async (url, init) => {
+    assert.equal(init?.method, "GET");
+    assert.equal(new URL(url).pathname, "/v3/slots/history");
+    requests.push(Object.fromEntries(new URL(url).searchParams));
+    return Response.json(page);
+  } });
+  const range = { since: 0, until: "1970-01-01T02:00:00Z", bucketMs: 3_600_000, groupBy: "agent" } as const;
+  const cursor = "agent_" + "a".repeat(32);
+  assert.deepEqual(await client.slots.history({ ...range, agent: "help" }), page);
+  assert.deepEqual(await client.slots.history({ ...range, cursor }), page);
+  const query = { since: "0", until: "1970-01-01T02:00:00Z", bucketMs: "3600000", groupBy: "agent" };
+  assert.deepEqual(requests, [{ ...query, agent: "help" }, { ...query, cursor }]);
+});
+
 test("v3 returns distinct not-found codes on the shared CamelRunError", async () => {
   const client = new CamelRunV3({ apiKey: "test", baseUrl: "https://example.test", fetch: async url => {
     const code: NotFoundCode = url.includes("/agents/") ? "agent_not_found" : "session_not_found";
