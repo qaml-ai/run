@@ -20,10 +20,11 @@ import { SheetEditsProvider, useSheetGuard } from "@/components/sheet-guard";
 import { Status, StatusBadge } from "@/components/status";
 import { api, isLegacyChannel, useApi, type AgentSummary, type Channel, type Definition } from "@/lib/api";
 import { revealSoon } from "@/lib/focus";
+import { usePreview } from "@/lib/preview";
 import { useSearch } from "@/lib/router";
 import { cn } from "@/lib/utils";
 import {
-  KINDS, KIND_ORDER, channelPath, kindOf, kindLabel, platformOf, KindIcon, inboundUrl, emailAddress, accountLine,
+  KINDS, KIND_ORDER, channelPath, definitionPath, kindOf, kindLabel, platformOf, KindIcon, inboundUrl, emailAddress, accountLine,
   botLink, switchable, channelStatus, attentionRank, offSentence, accessSummary, disconnected, DoneLine, copyLinkItem,
 } from "./shared";
 import { type HeldCode, heldCode } from "./pairing";
@@ -43,6 +44,7 @@ function setChannelParam(id: string | undefined) {
 }
 
 export function ChannelsPage() {
+  const preview = usePreview();
   const search = useSearch();
   const channelsRes = useApi<{ channels: Channel[] }>("/v2/channels");
   const defsRes = useApi<{ definitions: Definition[] }>("/v2/definitions");
@@ -178,7 +180,7 @@ export function ChannelsPage() {
       items.push({ label: "Copy URL", icon: <Copy />, onSelect: () => void navigator.clipboard?.writeText(url) });
     }
     items.push(copyLinkItem(channel));
-    items.push({ label: "Delete channel", description: "Stops it for good; its agents keep their conversations.", icon: <Trash2 />, destructive: true, onSelect: () => setDeleting(channel) });
+    items.push({ label: "Delete channel", description: `Stops it for good; its ${preview ? "sessions" : "agents"} keep their conversations.`, icon: <Trash2 />, destructive: true, onSelect: () => setDeleting(channel) });
     return items;
   }
 
@@ -223,7 +225,7 @@ export function ChannelsPage() {
           docs="channels"
           docsLabel="Channels docs"
         >
-          Connect Telegram, Slack, email or your own app. Each conversation gets an agent that remembers it.
+          Connect Telegram, Slack, email or your own app. Each conversation gets {preview ? "a session" : "an agent"} that remembers it.
         </EmptyState>
       ) : (
         <TableFrame>
@@ -286,8 +288,8 @@ export function ChannelsPage() {
                     </TableCell>
                     <TableCell className="max-sm:hidden">
                       {channel.definition
-                        ? <RefLink to={`definitions?edit=${encodeURIComponent(channel.definition)}`}>{channel.definition}</RefLink>
-                        : <EmptyCell label="No definition" />}
+                        ? <RefLink to={definitionPath(channel.definition, preview)}>{channel.definition}</RefLink>
+                        : <EmptyCell label={preview ? "Default model only" : "No definition"} />}
                     </TableCell>
                     <TableCell numeric className="text-muted-foreground max-sm:hidden"><RelativeTime value={channel.createdAt} /></TableCell>
                     <TableCell className="text-right max-sm:align-top max-sm:pt-2.5">
@@ -363,7 +365,7 @@ export function ChannelsPage() {
           <AlertDialogHeader>
             <AlertDialogTitle>Delete {deleting?.name}?</AlertDialogTitle>
             <AlertDialogDescription>
-              {deleting && deleteSentence(deleting)} The agents it made keep their conversations.
+              {deleting && deleteSentence(deleting)} The {preview ? "sessions" : "agents"} it made keep their conversations.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

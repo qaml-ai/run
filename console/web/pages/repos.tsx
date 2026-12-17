@@ -21,10 +21,12 @@ import { useAgentIndex } from "@/lib/agent-index";
 import { listedAgents } from "@/lib/agents";
 import { api, useApi, type RepoCommit, type RepoRecord } from "@/lib/api";
 import { routeFor, usePageName } from "@/lib/nav";
+import { usePreview } from "@/lib/preview";
 import { Link, navigate, usePath } from "@/lib/router";
 import { branchName } from "@/lib/utils";
 
 const ABOUT = "A repository is a folder of files that keeps every version. Agents read and write it as their workspace, and you can bring back any earlier version.";
+const PREVIEW_ABOUT = "A repository is a folder of files that keeps every version. Sessions read and write it as their workspace, and you can bring back any earlier version.";
 
 const shortCommit = (commit: string) => commit.slice(0, 7);
 const copy = (value: string) => void navigator.clipboard?.writeText(value);
@@ -93,7 +95,7 @@ function useRepoUsers() {
     const agents = listedAgents(index.agents);
     const byRepo = new Map<string, UsedByAgent[]>();
     for (const agent of agents) {
-      if (agent.repoId) byRepo.set(agent.repoId, [...(byRepo.get(agent.repoId) ?? []), { id: agent.id, key: agent.key }]);
+      if (agent.repoId) byRepo.set(agent.repoId, [...(byRepo.get(agent.repoId) ?? []), agent]);
     }
     return {
       byRepo,
@@ -103,12 +105,21 @@ function useRepoUsers() {
   }, [index.agents, index.walking, index.complete, index.total]);
 }
 
+const repoUsersLabel = (users: UsedByAgent[], preview = false) =>
+  users.length === 1 ? users[0].key : `${users.length} ${preview ? "sessions" : "agents"}`;
+
+function repoAgentSlugs(users: UsedByAgent[]) {
+  const slugs = users.map(user => user.definition).filter(slug => slug != null);
+  return [...new Set(slugs)].sort((a, b) => a.localeCompare(b));
+}
+
 function DeleteRepoDialog({ repo, users, onClose, onConfirm }: {
   repo?: RepoRecord;
   users?: UsedByAgent[];
   onClose: () => void;
   onConfirm: (repo: RepoRecord) => void;
 }) {
+  const preview = usePreview();
   return (
     <AlertDialog open={!!repo} onOpenChange={open => { if (!open) onClose(); }}>
       <AlertDialogContent>
@@ -117,7 +128,7 @@ function DeleteRepoDialog({ repo, users, onClose, onConfirm }: {
           <AlertDialogDescription>
             Its files and history are deleted for good.
             {users?.length
-              ? ` ${users.length === 1 ? users[0].key : `${users.length} agents`} use${users.length === 1 ? "s" : ""} it and won't be able to read or write files.`
+              ? ` ${repoUsersLabel(users, preview)} use${users.length === 1 ? "s" : ""} it and won't be able to read or write files.`
               : ""}
           </AlertDialogDescription>
         </AlertDialogHeader>
@@ -133,6 +144,7 @@ function DeleteRepoDialog({ repo, users, onClose, onConfirm }: {
 const forkDescription = "Makes a copy with the same files and history. Changes to one don't touch the other.";
 
 export function ReposPage() {
+  const preview = usePreview();
   const reposRes = useApi<{ repos: RepoRecord[] }>("/v2/repos");
   const users = useRepoUsers();
   const [creating, setCreating] = useState(false);
@@ -157,10 +169,12 @@ export function ReposPage() {
     <>
       <PageHeader
         title="Repositories"
-        info={ABOUT}
+        info={preview ? PREVIEW_ABOUT : ABOUT}
         docs="files"
         docsLabel="Repositories docs"
-        description="File storage for your agents, with version history. Several agents can share one."
+        description={preview
+          ? "File storage for your sessions, with version history. Several sessions can share one."
+          : "File storage for your agents, with version history. Several agents can share one."}
         actions={repos?.length ? newButton : undefined}
       />
       <ErrorAlert error={reposRes.error ?? error} />
@@ -168,7 +182,9 @@ export function ReposPage() {
         reposRes.error ? null : <Skeleton className="h-48 w-full" />
       ) : repos.length === 0 ? (
         <EmptyState icon={<FolderGit2 />} title="No repositories yet" action={newButton} docs="files" docsLabel="Repositories docs">
-          Agents get one automatically the first time they save a file. Create one here to share files across agents.
+          {preview
+            ? "Sessions get one automatically the first time they save a file. Create one here to share files across sessions."
+            : "Agents get one automatically the first time they save a file. Create one here to share files across agents."}
         </EmptyState>
       ) : (
         <TableFrame>
@@ -194,10 +210,16 @@ export function ReposPage() {
                         <TableName to={to}>{repo.name || repo.repoId}</TableName>
                       </span>
                       <TableMeta className="sm:hidden">
-                        {agents?.length ? `Used by ${agents.length === 1 ? agents[0].key : `${agents.length} agents`}` : "Not used by an agent"}
+                        {agents?.length
+                          ? `Used by ${repoUsersLabel(agents, preview)}`
+                          : preview ? "Not used by a session" : "Not used by an agent"}
                       </TableMeta>
                     </TableCell>
-                    <TableCell className="max-sm:hidden">{agents ? <UsedByCell agents={agents} /> : <Skeleton className="h-4 w-16" />}</TableCell>
+                    <TableCell className="max-sm:hidden">
+                      {agents
+                        ? <UsedByCell agents={agents} agentSlugs={preview ? repoAgentSlugs(agents) : undefined} />
+                        : <Skeleton className="h-4 w-16" />}
+                    </TableCell>
                     <TableCell numeric className="text-muted-foreground max-sm:hidden"><RelativeTime value={repo.createdAt} /></TableCell>
                     <TableCell className="text-right">
                       <RowMenu
@@ -218,14 +240,16 @@ export function ReposPage() {
       )}
       {users?.partial && !!repos?.length && (
         <p className="text-muted-foreground mt-3 text-[13px]/5">
-          Used by counts your {users.partial.loaded.toLocaleString("en-US")} most recently active agents, of{" "}
+          Used by counts your {users.partial.loaded.toLocaleString("en-US")} most recently active {preview ? "sessions" : "agents"}, of{" "}
           {users.partial.total.toLocaleString("en-US")}.
         </p>
       )}
       {creating && (
         <NameDialog
           title="New repository"
-          description="Agents can read and write files here. Attach it when you create an agent."
+          description={preview
+            ? "Sessions can read and write files here. Attach it when you create a session."
+            : "Agents can read and write files here. Attach it when you create an agent."}
           action="Create repository"
           onClose={() => setCreating(false)}
           onSubmit={async name => {
@@ -261,27 +285,35 @@ const TABS = [
 
 /** Who made a commit: you (the console or an API key) in words, an agent as a link to it. */
 function Author({ author, keyById }: { author: string; keyById?: Map<string, string> }) {
+  const preview = usePreview();
   if (!author) return <EmptyCell label="Unknown" />;
   if (author.startsWith("tenant:")) return <span>You</span>;
   if (author.startsWith("agent:")) {
     const id = author.slice("agent:".length);
-    return <RefLink to={`agents/${encodeURIComponent(id)}`}>{keyById?.get(id) ?? id}</RefLink>;
+    return (
+      <>
+        {preview && <span className="text-muted-foreground">Session </span>}
+        <RefLink to={`${preview ? "sessions" : "agents"}/${encodeURIComponent(id)}`}>{keyById?.get(id) ?? id}</RefLink>
+      </>
+    );
   }
   return <span className="font-mono text-xs">{author}</span>;
 }
 
 /** The same, as plain words, for a phone's second line. */
-function authorText(author: string, keyById?: Map<string, string>) {
+function authorText(author: string, keyById?: Map<string, string>, preview = false) {
   if (!author) return "–";
   if (author.startsWith("tenant:")) return "You";
   if (author.startsWith("agent:")) {
     const id = author.slice("agent:".length);
-    return keyById?.get(id) ?? id;
+    const key = keyById?.get(id) ?? id;
+    return preview ? `session ${key}` : key;
   }
   return author;
 }
 
 function HistoryTab({ id, onRestored, keyById }: { id: string; onRestored: () => void; keyById?: Map<string, string> }) {
+  const preview = usePreview();
   const history = useApi<{ commits: RepoCommit[] }>(`/v2/repos/${encodeURIComponent(id)}/history?limit=50`);
   const [restoring, setRestoring] = useState<RepoCommit>();
   const [error, setError] = useState<string>();
@@ -307,7 +339,9 @@ function HistoryTab({ id, onRestored, keyById }: { id: string; onRestored: () =>
       {!commits ? (
         history.error ? null : <Skeleton className="h-48 w-full" />
       ) : commits.length === 0 ? (
-        <EmptyState icon={<RotateCcw />} title="No history yet" docs="files" docsLabel="Repositories docs">Each upload, delete or agent save adds a version here.</EmptyState>
+        <EmptyState icon={<RotateCcw />} title="No history yet" docs="files" docsLabel="Repositories docs">
+          {preview ? "Each upload, delete or save from a session adds a version here." : "Each upload, delete or agent save adds a version here."}
+        </EmptyState>
       ) : (
         <TableFrame>
           <Table>
@@ -328,7 +362,7 @@ function HistoryTab({ id, onRestored, keyById }: { id: string; onRestored: () =>
                       ? <TableName>{commit.message}</TableName>
                       : <span className="text-muted-foreground block text-sm/5">No message</span>}
                     <TableMeta className="sm:hidden">
-                      <span className="font-mono text-xs">{shortCommit(commit.commit)}</span>{index === 0 && " (current)"} · {authorText(commit.author, keyById)} · <RelativeTime value={commit.createdAt} />
+                      <span className="font-mono text-xs">{shortCommit(commit.commit)}</span>{index === 0 && " (current)"} · {authorText(commit.author, keyById, preview)} · <RelativeTime value={commit.createdAt} />
                     </TableMeta>
                   </TableCell>
                   <TableCell className="max-sm:hidden">
@@ -381,15 +415,21 @@ function HistoryTab({ id, onRestored, keyById }: { id: string; onRestored: () =>
 
 /** "Used by support-triage, billing-agent and 2 more": the first few as links to the agents. */
 function UsedByLine({ agents }: { agents: UsedByAgent[] }) {
+  const preview = usePreview();
   const shown = agents.slice(0, 3);
   const more = agents.length - shown.length;
+  const slug = preview && agents.length >= 2 ? agents[0].definition : null;
   return (
     <span className="min-w-0 truncate">
       Used by{" "}
+      {preview && (agents.length === 1 ? "the session "
+        : slug != null && agents.every(agent => agent.definition === slug)
+          ? <>{agents.length} sessions of <RefLink to={`agents/${encodeURIComponent(slug)}`}>{slug}</RefLink>:{" "}</>
+          : `${agents.length} sessions: `)}
       {shown.map((agent, at) => (
         <span key={agent.id}>
           {at > 0 && (at === shown.length - 1 && !more ? " and " : ", ")}
-          <RefLink to={`agents/${encodeURIComponent(agent.id)}`}>{agent.key}</RefLink>
+          <RefLink to={`${preview ? "sessions" : "agents"}/${encodeURIComponent(agent.id)}`}>{agent.key}</RefLink>
         </span>
       ))}
       {more > 0 && ` and ${more} more`}
@@ -398,6 +438,7 @@ function UsedByLine({ agents }: { agents: UsedByAgent[] }) {
 }
 
 export function RepoPage({ id }: { id: string }) {
+  const preview = usePreview();
   const path = usePath();
   const tab = routeFor(path).tab === "history" ? "history" : "files";
   const repo = useApi<RepoRecord>(`/v2/repos/${encodeURIComponent(id)}`);
@@ -465,7 +506,7 @@ export function RepoPage({ id }: { id: string }) {
       <DetailHeader
         breadcrumb={breadcrumb(name)}
         title={name}
-        info={ABOUT}
+        info={preview ? PREVIEW_ABOUT : ABOUT}
         infoLabel="About repositories"
         docs="files"
         docsLabel="Repositories docs"
@@ -501,7 +542,7 @@ export function RepoPage({ id }: { id: string }) {
           key={`${id}:${epoch}`}
           repoId={id}
           refName={data.defaultRef}
-          intro="Files your agents read and write. Each upload or delete saves a new version."
+          intro={`Files your ${preview ? "sessions" : "agents"} read and write. Each upload or delete saves a new version.`}
           onChange={() => void repo.reload()}
         />
       )}

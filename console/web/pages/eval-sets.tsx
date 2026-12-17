@@ -14,6 +14,7 @@ import { RefLink, TableFrame } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
 import { api, pollWhileVisible, useApi } from "@/lib/api";
 import { formatDateTime, formatUsdPrecise, plural } from "@/lib/format";
+import { usePreview } from "@/lib/preview";
 import { Link, navigate, runPath } from "@/lib/router";
 import type { EvalCase, EvalRunView, EvalSet, EvalSetSummary } from "../../../v2/worker/src/evals/types";
 
@@ -63,6 +64,7 @@ export function EvalSets({ query }: { query: URLSearchParams }) {
 }
 
 function EditSet({ set, close, saved }: { set?: EvalSet; close: () => void; saved: (slug: string) => void }) {
+  const preview = usePreview();
   const initial = JSON.stringify(set
     ? { name: set.name, description: set.description, defaults: set.defaults, cases: set.cases }
     : { cases: [{ id: "example", input: { prompt: "Say hello" }, graders: [{ type: "contains", value: "hello" }] }] }, null, 2);
@@ -96,7 +98,7 @@ function EditSet({ set, close, saved }: { set?: EvalSet; close: () => void; save
         {guard.prompt}
         <DialogHeader>
           <DialogTitle>{set ? `Edit ${set.slug} v${set.version}` : "New eval set"}</DialogTitle>
-          <DialogDescription>Save writes the complete set. Test runs separately. Neither action changes agent settings.</DialogDescription>
+          <DialogDescription>Save writes the complete set. Test runs separately. {preview ? "Neither changes any agent or session." : "Neither action changes agent settings."}</DialogDescription>
         </DialogHeader>
         <form className="grid gap-3" onSubmit={save}>
           {!set && <><Label htmlFor="set-slug">Set slug</Label>
