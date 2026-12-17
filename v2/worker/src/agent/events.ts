@@ -671,7 +671,7 @@ export async function fetch(t: Agent, request: Request): Promise<Response> {
     const path = url.pathname;
     const method = request.method;
 
-    if (method === "GET" && path === "/ws") {
+    if (method === "GET" && (path === "/ws" || path === "/ws/v3")) {
       const upgrade = request.headers.get("upgrade") ?? "";
       if (upgrade.toLowerCase() !== "websocket") {
         throw new ApiError(426, "upgrade_required", "Expected WebSocket Upgrade header");
@@ -683,7 +683,7 @@ export async function fetch(t: Agent, request: Request): Promise<Response> {
       // the facade changes its session document (`notifyCompatWatchers`). Other sockets never get them.
       t.ctx.acceptWebSocket(server, url.searchParams.get("notices") === "compat" ? [COMPAT_WATCH_TAG] : []);
       server.serializeAttachment({
-        v3: url.searchParams.get("schema") === "v3",
+        v3: path === "/ws/v3",
         tools: [],
       } satisfies WsAttachment);
       ensureWatchingActiveRun(t);

@@ -1753,6 +1753,7 @@ app.post("/v2/agents/:idOrKey/abort", agentRoute("run", async (c, { stub }) =>
 ));
 
 app.get("/v2/agents/:idOrKey/events", agentRoute("read", async (c, { stub }) => {
+  const schema = eventSchema(c.req.query("schema"));
   const accept = c.req.header("Accept") ?? "";
   if (accept.includes("text/event-stream")) {
     const url = new URL(c.req.url);
@@ -1761,7 +1762,7 @@ app.get("/v2/agents/:idOrKey/events", agentRoute("read", async (c, { stub }) => 
       throw new ApiError(400, "invalid_request", "The event cursor must be a non-negative integer");
     }
     return bridgeEvents(stub, {
-      schema: eventSchema(c.req.query("schema")),
+      schema,
       after,
       runId: url.searchParams.get("runId") || null,
       follow: url.searchParams.get("follow") === "1",
@@ -1771,12 +1772,15 @@ app.get("/v2/agents/:idOrKey/events", agentRoute("read", async (c, { stub }) => 
   const after = cursor === "latest" ? "latest" : cursor ? Number(cursor) : 0;
   const runId = c.req.query("runId") || null;
   const page = await stub.getEvents({ after, runId });
-  return c.json(eventSchema(c.req.query("schema")) === "v3" ? { ...page, events: page.events.map(v3Record) } : page);
+  return c.json(schema === "v3" ? { ...page, events: page.events.map(v3Record) } : page);
 }, { allowQueryToken: true }));
 
-app.get("/v2/agents/:idOrKey/ws", agentRoute("run", (c, { stub }) =>
-  stub.fetch(new Request(`https://agent.internal/ws?schema=${eventSchema(c.req.query("schema"))}`, c.req.raw)),
-{ allowQueryToken: true }));
+app.get("/v2/agents/:idOrKey/ws", agentRoute("run", async (c, { stub }) => {
+  const v3 = eventSchema(c.req.query("schema")) === "v3";
+  const response = await stub.fetch(new Request(v3 ? "https://agent.internal/ws/v3" : "https://agent.internal/ws", c.req.raw));
+  if (v3 && response.status === 404) throw apiError("do_update_pending", "Agent is updating. Retry shortly.");
+  return response;
+}, { allowQueryToken: true }));
 
 app.get("/v2/agents/:idOrKey/history", agentRoute("read", async (c, { stub }) => {
   const afterParam = c.req.query("after");

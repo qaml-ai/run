@@ -1751,13 +1751,18 @@ See [Evals and offline A/B tests](EVALS.md) for request and response examples, g
   `POST /v2/webhooks/:id/test` (HMAC-SHA256 `X-CamelRun-Signature` via Cloudflare Queue). An endpoint's `events` lists the types it gets; none (the default, or `null`, or `[]`) is `["*"]`, every type except opt-in ones.
   - Set `schemaVersion` on create to `"v2"` (default) or `"v3"`. For example,
     `{"url":"https://example.org/hooks","events":["run.completed","session.dream_completed"],"schemaVersion":"v3"}`.
-    Create and list omit the field for v2. To change schemas, create another endpoint. Each endpoint counts toward the limit.
+    Create and list omit the field for v2. PATCH and MCP update reject `schemaVersion`. To change schemas, create another endpoint. Each endpoint counts toward the limit.
     Subscribe using the names delivered to that endpoint. Only v2 treats `agent.run.completed` as an alias for `run.completed`.
   - In v3, `agent.*` becomes `session.*`, `definition.*` becomes `agent.*` and `run.*` stays the same.
     Top-level data fields such as `agentId`, `agentKey`, `agent_id`, `childAgentId` and `definition` become
     `sessionId`, `sessionKey`, `session_id`, `childSessionId` and `agent`. Values (including slugs) and user JSON stay intact.
-    `voice.session.*` becomes `voice.call.*` with `callId` and `sessionId`. Stream event names such as
+    `voice.session.*` becomes `voice.call.*` and `voice.agent.replied` becomes `voice.session.replied`.
+    These events, `voice.utterance` and speech `usage.recorded` carry `callId` and the resolved `sessionId`
+    even when a call starts by key. Older queued messages with only a key use `sessionKey` instead.
+    Stream event names such as
     `workflow_agent_started` become `workflow_session_started`.
+  - During an update, retry v3 creates and v3 WebSocket connections that return `503 updating` (legacy code `do_update_pending`).
+    Older senders retry delivery when the account has enabled v3 endpoints.
   - Each endpoint signs its own serialized body. `X-CamelRun-Event` matches the body type.
     The same event keeps its ID across schemas and retries. During migration, deduplicate per subscription
     if processing both versions. The signed `webhook.test` has the same fields in both schemas.

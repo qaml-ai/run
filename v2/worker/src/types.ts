@@ -1173,6 +1173,8 @@ export interface LlmToolSchema {
 export type QueueMessagePayload =
   | {
       kind: "webhook";
+      /** Voice calls may have been opened by key. Keep the resolved ID outside the v2 envelope. */
+      voiceSessionId?: string;
       /** Separate queue messages let ops email and webhooks retry independently. Omitted for inline delivery. */
       opsDelivery?: "email" | "webhooks";
       tenantId: string;

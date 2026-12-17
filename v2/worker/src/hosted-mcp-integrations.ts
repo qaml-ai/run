@@ -883,6 +883,7 @@ export function registerIntegrationTools(d: IntegrationsToolDeps): void {
         );
       }
       const updated = await updateWebhookRecord(d.env, tenantId, id, {
+        ...(args.schemaVersion !== undefined ? { schemaVersion: args.schemaVersion } : {}),
         ...(args.url !== undefined ? { url: args.url } : {}),
         ...(args.events !== undefined ? { events: args.events } : {}),
         ...(args.enabled !== undefined ? { enabled: args.enabled } : {}),

@@ -9,19 +9,24 @@ export function eventSchema(value: unknown, fallback: EventSchema = "v2"): Event
 }
 
 // Translate only protocol fields. Metadata, tool arguments, results and other user JSON are opaque.
-export function v3Event(type: string, data: Record<string, unknown>) {
-  const voice = type.startsWith("voice.session.");
+export function v3Event(type: string, data: Record<string, unknown>, voiceSessionId?: string) {
+  if (type.startsWith("voice.") || (type === "usage.recorded" && typeof data.session === "string" && data.session.startsWith("vc_"))) {
+    const { session, agent, agentId, ...rest } = data;
+    // Pre-upgrade queue entries may only carry the caller's key.
+    const sessionId = voiceSessionId ?? agentId ?? (typeof agent === "string" && agent.startsWith("agt_") ? agent : undefined);
+    return {
+      type: type.replace(/^voice\.session\./, "voice.call.").replace(/^voice\.agent\./, "voice.session."),
+      data: { ...rest, callId: session, ...(sessionId ? { sessionId } : { sessionKey: agent }) },
+    };
+  }
   const fields = Object.entries(data).map(([key, value]) => {
-    if (voice && key === "session") return ["callId", value];
-    if (voice && key === "agent") return ["sessionId", value];
     return [key.replace(/^agent(?=$|_|[A-Z])/, "session")
       .replace(/Agent(Id|Key)$/, "Session$1")
       .replace(/_agent_(id|key)$/, "_session_$1")
       .replace(/^definition(?=$|_|[A-Z])/, "agent"), value];
   });
   return {
-    type: type.replace(/^voice\.session\./, "voice.call.")
-      .replace(/^(workflow_)?agent([._])/, "$1session$2")
+    type: type.replace(/^(workflow_)?agent([._])/, "$1session$2")
       .replace(/^(workflow_)?definition([._])/, "$1agent$2"),
     data: Object.fromEntries(fields),
   };

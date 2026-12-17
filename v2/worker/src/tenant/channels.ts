@@ -4,7 +4,7 @@ import { eventSchema } from "../event-schema.ts";
 import type { Tenant } from "./context.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
 import { DEFAULT_LIMITS, type ChannelRuntimeConfig } from "../channels/types.ts";
-import { MAX_WEBHOOKS_PER_TENANT, parseWebhookEvents, storedWebhookEvents } from "../webhooks.ts";
+import { MAX_WEBHOOKS_PER_TENANT, parseWebhookEvents, storedWebhookEvents } from "../webhook-subscriptions.ts";
 import { constantTimeEqual, mintChannelId, openSecret, parseChannelTenantId, randomId, sealSecret, vaultKeys } from "../crypto.ts";
 import { configJsonNeedsSealing, configJsonSealState, sealConfigJson } from "../lib/tool-header-seal.ts";
 import { ApiError, type AgentUpsertInput, type ChannelWebhookSettings } from "../types.ts";

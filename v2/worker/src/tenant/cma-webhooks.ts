@@ -1,7 +1,6 @@
 // TenantDO Managed Agents (CMA) webhook endpoints and durable webhook outbox.
 // Moved verbatim from the TenantDO class: each function takes the instance as `t` (see ./context.ts).
 import type { Tenant } from "./context.ts";
-import { deliverChannelReplyMessage, deliverCmaWebhookMessage, deliverWebhookMessage, WebhookRetryableError } from "../webhooks.ts";
 import * as cmaWebhooks from "../compat/anthropic/webhook-store.ts";
 import type { CmaWebhookEvent } from "../compat/anthropic/webhook-events.ts";
 import { vaultKeys } from "../crypto.ts";
@@ -67,6 +66,9 @@ function drainTenantWebhookOutboxNow(t: Tenant): Promise<void> {
 }
 
 export async function drainTenantWebhookOutbox(t: Tenant, now = Date.now()): Promise<number | null> {
+  // Load delivery code before selecting rows. Selection and the synchronous outbox claim must stay together.
+  const { deliverChannelReplyMessage, deliverCmaWebhookMessage, deliverWebhookMessage, WebhookRetryableError } =
+    await import("../webhooks.ts");
   const profile = readProfileOrNull(t);
   if (!profile) return null;
   const sql = t.ctx.storage.sql;

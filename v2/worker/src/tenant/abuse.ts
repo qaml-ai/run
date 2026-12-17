@@ -5,7 +5,6 @@ import type { AdmissionOrigin } from "../admission-events.ts";
 import type { OAuthAccess } from "../teams.ts";
 import type { Tenant } from "./context.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
-import { dispatchOpsAlert } from "../webhooks.ts";
 import { QuotaRefusal, TenantAbuseControls, assertNotManuallySuspended, isSuspensionEnforced, type AbuseIdentity, type AbuseQuotas, type AbuseStatus, type AbuseSuspendResult, type AbuseUnsuspendResult, type AbuseWorkflowRef } from "../abuse-controls.ts";
 import type { AbuseStopParams, AbuseUnsuspendParams, AbuseVmOutcome, AbuseWorkflowRecord, AbuseWorkflowVm } from "../abuse-workflow-record.ts";
 import { durableTask, durableTaskEngine, durableTaskId, isDurableTaskEngine } from "../lib/durable-task.ts";
@@ -434,7 +433,7 @@ export async function deliverAbuseAlerts(t: Tenant): Promise<boolean> {
   for(const event of pending) {
     try {
       const message={kind:"webhook" as const,tenantId:destination,eventType:types[event.kind]??"tenant.suspended",eventId:event.id,createdAt:event.at,payload:{tenantId,reason:event.reason}};
-      await dispatchOpsAlert(t.env,message);
+      await (await import("../webhooks.ts")).dispatchOpsAlert(t.env,message);
       t.ctx.storage.sql.exec("INSERT OR IGNORE INTO abuse_alert_deliveries(id) VALUES(?)",event.id);
     } catch {
       anyFailed=true;

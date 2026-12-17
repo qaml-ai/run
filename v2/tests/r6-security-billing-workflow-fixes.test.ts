@@ -1521,6 +1521,44 @@ describe("B8: HTTP 429 webhook retries, Slack v0:ts:body signatures, and async c
     return { env, item, tenant, targets, batches, updates, secret };
   }
 
+  it("preserves signed voice call IDs and resolves a caller-supplied session key across the queue", async t => {
+    const { env, item, targets, secret } = await webhookFixture();
+    targets.push({ ...targets[0]!, id: "wh_2", schemaVersion: "v3" });
+    const queued: typeof item[] = [];
+    const voice = new VoiceCallDO({} as DurableObjectState, {
+      ...env, EVENTS_QUEUE: { send: async (message: typeof item) => { queued.push(structuredClone(message)); } },
+    } as unknown as Env) as unknown as { emitEvent(row: unknown, type: string, data: object): Promise<void> };
+    const row = { tenant: item.tenantId, v2AgentId: "agt_1", call: { id: "vc_1", agent: "writer", provider: "openai" } };
+    const send = t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 204 }));
+    for (const [type, projected] of Object.entries({
+      "voice.session.started": "voice.call.started", "voice.session.ended": "voice.call.ended",
+      "voice.utterance": "voice.utterance", "voice.agent.replied": "voice.session.replied", "usage.recorded": "usage.recorded",
+    })) {
+      const extra = type === "usage.recorded" ? { agentId: row.v2AgentId } : {};
+      await voice.emitEvent(row, type, extra);
+      const event = queued.shift()!;
+      send.mock.resetCalls();
+      await deliverWebhookMessage(env, event);
+      const bodies = [];
+      for (const call of send.mock.calls) {
+        const init = call.arguments[1];
+        const payload = init?.body;
+        assert.ok(typeof payload === "string");
+        const headers = new Headers(init?.headers);
+        const verified = await verifyWebhook({ payload, signature: headers.get("X-CamelRun-Signature"), secret });
+        assert.equal(headers.get("X-CamelRun-Event"), verified.type);
+        bodies.push(payload);
+      }
+      const body = (type: string, data: object) => JSON.stringify({
+        id: event.eventId, type, tenantId: item.tenantId, createdAt: event.createdAt, data,
+      });
+      assert.deepEqual(bodies.sort(), [
+        body(type, { provider: "openai", session: "vc_1", agent: "writer", ...extra }),
+        body(projected, { provider: "openai", callId: "vc_1", sessionId: "agt_1" }),
+      ].sort());
+    }
+  });
+
   it("signs each schema over the same event ID on initial delivery and retry", async t => {
     const { env, item, targets, secret, batches } = await webhookFixture();
     targets.push({ ...targets[0]!, id: "wh_2", schemaVersion: "v3", events: ["session.dream_completed"] });
@@ -1597,6 +1635,39 @@ describe("B8: HTTP 429 webhook retries, Slack v0:ts:body signatures, and async c
         err instanceof ApiError && err.status === 400 && err.code === "invalid_request" &&
         err.message === 'events must be an array of event type strings, such as ["run.completed"]. Leave it out to get every event.');
     }
+  });
+
+  it("rejects v3 on deferred objects before legacy create or WebSocket upgrade", async () => {
+    const tenantId = "tnt_old";
+    const key = await mintTenantApiKey(tenantId);
+    const headers = { Authorization: `Bearer ${key.token}` };
+    const paths: string[] = [];
+    let writes = 0;
+    const tenant = {
+      verifyApiKey: () => ({ tenantId, keyId: key.id, scopes: ["*"] }),
+      authorizeAndPrepareRun: () => ({ agentId: "agt_old", auth: { kind: "tenant", tenantId } }),
+      createWebhook() { writes++; },
+      createVersionedWebhook() { throw new Error('RPC receiver does not implement the method "createVersionedWebhook"'); },
+    };
+    const agent = { fetch(req: Request) {
+      paths.push(new URL(req.url).pathname);
+      return new Response(null, { status: 404 });
+    } };
+    const env = {
+      TENANT_DO: mockDoNamespace(new Map([[tenantId, tenant]])),
+      AGENT_DO: mockDoNamespace(new Map([["agt_old", agent]])),
+    } as unknown as Env;
+    for (const req of [
+      new Request("https://fixture.test/v2/webhooks", { method: "POST", headers,
+        body: JSON.stringify({ url: "https://hooks.example.com/events", schemaVersion: "v3" }) }),
+      new Request("https://fixture.test/v2/agents/agt_old/ws?schema=v3", { headers: { ...headers, Upgrade: "websocket" } }),
+    ]) {
+      const res = await app.fetch(req, env, {} as ExecutionContext);
+      assert.equal(res.status, 503);
+      assert.match(await res.text(), /do_update_pending/);
+    }
+    assert.equal(writes, 0);
+    assert.deepEqual(paths, ["/ws/v3"]);
   });
 
   it("passes only validated events to an old TenantDO on webhook creation", async () => {
@@ -2312,4 +2383,48 @@ it("keeps the v2 prefix alias separate from v3 agent events and voice calls", as
   assert.deepEqual(v3Event("voice.session.started", { session: "vc_1", agent: "agt_1" }), {
     type: "voice.call.started", data: { callId: "vc_1", sessionId: "agt_1" },
   });
+});
+
+it("retains v3 in the socket attachment when registering tools", async () => {
+  const { webSocketMessage } = await import("../worker/src/agent/events.ts");
+  const agent = { ensureSql() {} } as unknown as Parameters<typeof webSocketMessage>[0];
+  let attachment = { id: "ws_1", tools: [] as string[], v3: true };
+  const socket = {
+    deserializeAttachment: () => structuredClone(attachment),
+    serializeAttachment: (updated: typeof attachment) => { attachment = structuredClone(updated); },
+    send() {},
+  } as unknown as WebSocket;
+  await webSocketMessage(agent, socket, JSON.stringify({ type: "register_tools", tools: ["lookup"] }));
+  assert.deepEqual(attachment, { id: "ws_1", tools: ["lookup"], v3: true });
+});
+
+it("projects paged and SSE responses at the HTTP boundary and honors Last-Event-ID", async () => {
+  const tenantId = "tnt_stream";
+  const key = await mintTenantApiKey(tenantId);
+  const tenant = { authorizeAndPrepareRun: () => ({ agentId: "agt_stream", auth: { kind: "tenant", tenantId } }) };
+  const queries: unknown[] = [];
+  const event = { seq: 4, runId: "run_1", type: "agent.created", data: { agentId: "agt_stream" }, createdAt: 42 };
+  const agent = {
+    getRun: async () => ({ status: "completed" }),
+    fetch: async () => ({ status: 101, webSocket: Object.assign(new EventTarget(), { accept() {}, close() {} }) }),
+    getEvents(query: { after: number | string }) {
+      queries.push(query);
+      return { events: query.after === "latest" ? [] : [event], nextAfter: 4 };
+    },
+  };
+  const env = {
+    TENANT_DO: mockDoNamespace(new Map([[tenantId, tenant]])),
+    AGENT_DO: mockDoNamespace(new Map([["agt_stream", agent]])),
+  } as unknown as Env;
+  const read = (schema: string, accept = "application/json") => app.fetch(
+    new Request(`https://fixture.test/v2/agents/agt_stream/events?schema=${schema}&after=1&runId=run_1`, {
+      headers: { Authorization: `Bearer ${key.token}`, Accept: accept, "Last-Event-ID": "3" },
+    }), env, {} as ExecutionContext);
+  assert.equal((await read("invalid")).status, 400);
+  assert.deepEqual(await (await read("v3")).json(), {
+    events: [{ ...event, type: "session.created", data: { sessionId: "agt_stream" } }], nextAfter: 4,
+  });
+  const sse = await (await read("v3", "text/event-stream")).text();
+  assert.match(sse, /id: 4\nevent: session\.created\ndata: .*"sessionId":"agt_stream"/);
+  assert.deepEqual(queries, [1, "latest", 3].map(after => ({ after, runId: "run_1" })));
 });

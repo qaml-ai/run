@@ -710,6 +710,12 @@ describe("Hosted MCP channels & webhooks (hosted-mcp-integrations.ts)", { timeou
     assert.equal(list2.json.returned, 1);
     assert.equal(list2.json.nextCursor, undefined);
 
+    const immutable = await call("webhooks_write", {
+      action: "update", webhookId: wh2Id, schemaVersion: "v2", enabled: false,
+    });
+    assert.ok(immutable.isError);
+    assert.match(immutable.text, /schemaVersion is immutable/);
+
     // update: enabled toggle does NOT require confirm; url/events DO require confirm
     const paused = await call("webhooks_write", { action: "update", webhookId: wh1Id, enabled: false });
     assert.ok(!paused.isError, paused.text);

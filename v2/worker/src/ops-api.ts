@@ -1341,7 +1341,7 @@ function fundingCheck(f: FundingHeadroom): AdminCheck {
  * What the ops alert tenant can receive: whether it exists, and the `events` of each of its enabled webhooks. Null when
  * `OPS_ABUSE_ALERT_TENANT_ID` is not set; `{ error }` when its TenantDO could not be read.
  */
-export type OpsAlertReceivers = { tenantExists: boolean; webhookEvents: Array<string[] | undefined> } | { error: string } | null;
+export type OpsAlertReceivers = { tenantExists: boolean; webhookEvents: Array<string[] | undefined | { events: string[]; schemaVersion: "v3" }> } | { error: string } | null;
 
 export async function probeOpsAlertReceivers(env: Env): Promise<OpsAlertReceivers> {
   const tenantId = opsAlertDestination(env);
@@ -1349,7 +1349,8 @@ export async function probeOpsAlertReceivers(env: Env): Promise<OpsAlertReceiver
   try {
     const tenant = getTenantStub(env, tenantId);
     if (!(await tenant.getProfile())) return { tenantExists: false, webhookEvents: [] };
-    return { tenantExists: true, webhookEvents: (await tenant.listEnabledWebhookTargets()).map((hook) => hook.events) };
+    return { tenantExists: true, webhookEvents: (await tenant.listEnabledWebhookTargets("v3")).map(({ events, schemaVersion }) =>
+      schemaVersion === "v3" ? { events, schemaVersion } : events) };
   } catch (error) {
     return { error: error instanceof Error ? error.message : String(error) };
   }
@@ -1383,7 +1384,8 @@ export function opsAlertCheck(env: Partial<Env>, receivers: OpsAlertReceivers): 
     return { key: "ops_alerts", label, status: "ok", value: "Configured",
       detail: `Email is configured for every ops alert type for tenant ${destination}.` };
   }
-  const missing = OPS_ALERT_EVENT_TYPES.filter((type) => !receivers.webhookEvents.some((events) => webhookSubscribes(events, type)));
+  const missing = OPS_ALERT_EVENT_TYPES.filter((type) => !receivers.webhookEvents.some((entry) =>
+    entry && !Array.isArray(entry) ? webhookSubscribes(entry.events, type, entry.schemaVersion) : webhookSubscribes(entry, type)));
   if (missing.length === OPS_ALERT_EVENT_TYPES.length) {
     return { key: "ops_alerts", label, status: "bad", value: "No webhook",
       detail: `The ops alert tenant ${destination} has no enabled webhook that subscribes to ops alerts: every ops alert logs ops_alert_undelivered. ${setup}` };

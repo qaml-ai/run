@@ -371,6 +371,9 @@ test("the ops alert check fails until the configured tenant exists and its webho
   assert.equal(opsAlertCheck(env, noHooks).value, "No webhook");
   assert.equal(opsAlertCheck(env, { tenantExists: true, webhookEvents: [["run.completed"]] }).status, "bad", "a webhook for other events is no receiver");
 
+  assert.equal(opsAlertCheck(env, { tenantExists: true, webhookEvents: [
+    { events: ["agent.ops.canary_failed"], schemaVersion: "v3" },
+  ] }).value, "No webhook");
   const partial = opsAlertCheck(env, { tenantExists: true, webhookEvents: [["ops.new_customer", "ops.customer_attention"]] });
   assert.equal(partial.status, "warn");
   assert.equal(partial.value, `2 / ${OPS_ALERT_EVENT_TYPES.length} types`);

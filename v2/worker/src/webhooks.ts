@@ -1,3 +1,4 @@
+import { parseWebhookEvents, storedWebhookEvents } from "./webhook-subscriptions.ts";
 import { eventSchema, v3Event, type EventSchema } from "./event-schema.ts";
 import { EGRESS_DEADLINES, withDeadline } from "./lib/egress.ts";
 import { fetchWithoutRedirects, UnexpectedRedirect } from "./lib/no-redirect.ts";
@@ -6,7 +7,7 @@ import { openSecret, randomId, signStandardWebhook, signWebhookPayload, vaultKey
 import { CMA_WEBHOOK_TEST_EVENT, cmaWebhookData, cmaWebhookEnvelope } from "./compat/anthropic/webhook-events.ts";
 import { DISABLED_INVALID_ADDRESS, DISABLED_REDIRECT } from "./compat/anthropic/webhook-store.ts";
 import type { WebhookCreateResult, WebhookDelivery, WebhookDeliveryResult, WebhookPatch, WebhookTargetRecord, WebhookView } from "./tenant-do.ts";
-import { getTenantStub } from "./tenant-rpc.ts";
+import { callTenantRpcOrPending, getTenantStub } from "./tenant-rpc.ts";
 import { ApiError, type Env, type QueueMessagePayload } from "./types.ts";
 import { recordCriticalSignal } from "./critical-signal.ts";
 import { apiError } from "./lib/error-codes.ts";
@@ -17,17 +18,7 @@ export type { WebhookCreateResult, WebhookView };
 
 export const MAX_WEBHOOK_RETRY_AFTER_MS = 300_000;
 
-/**
- * Webhook endpoints per tenant, enabled or paused; `POST /v2/webhooks` past it is `409 webhook_limit_reached`, and a
- * tenant already above it keeps its endpoints. Chosen from our delivery costs, not copied from v1's 16: every event is
- * POSTed to every matching endpoint, all started at once in one invocation (`deliverWebhookMessage`), and a failure
- * retries the whole message to all of them, so each endpoint adds a POST to every event and every retry. Past 6 the
- * sends also queue behind Workers' 6 open connections while their 10 s deadlines run, so slow receivers can time out
- * healthy ones (a delivery-code issue no cap fully fixes: the outboxes drain 10 events at once). One endpoint takes any
- * number of event types, so 12 covers one per receiver (production, staging, a few Zaps or workflows); raising it later
- * breaks no one, lowering it would. See docs/operations/unreleased/webhook-create-idempotent.md.
- */
-export const MAX_WEBHOOKS_PER_TENANT = 12;
+export { MAX_WEBHOOKS_PER_TENANT, parseWebhookEvents, storedWebhookEvents } from "./webhook-subscriptions.ts";
 
 export class WebhookRetryableError extends Error {
   readonly status: number;
@@ -62,7 +53,12 @@ export async function createWebhookRecord(
 ): Promise<WebhookCreateResult> {
   assertSafeWebhookUrl(input.url, env);
   const events = parseWebhookEvents(input.events);
-  return getTenantStub(env, tenantId).createWebhook({ ...input, events, schemaVersion: eventSchema(input.schemaVersion, defaultSchema) });
+  const tenant = getTenantStub(env, tenantId);
+  if (eventSchema(input.schemaVersion, defaultSchema) === "v3") {
+    return callTenantRpcOrPending("createVersionedWebhook", () =>
+      tenant.createVersionedWebhook({ ...input, events, schemaVersion: "v3" }));
+  }
+  return tenant.createWebhook({ ...input, events });
 }
 
 export async function listWebhookRecords(env: Env, tenantId: string): Promise<WebhookView[]> {
@@ -109,6 +105,7 @@ export async function enqueueWebhookEvent(
   tenantId: string,
   eventType: string,
   payload: Record<string, unknown>,
+  voiceSessionId?: string,
 ): Promise<void> {
   try {
     const msg: Extract<QueueMessagePayload, { kind: "webhook" }> = {
@@ -118,6 +115,7 @@ export async function enqueueWebhookEvent(
       eventId: randomId("evt", 8),
       createdAt: Date.now(),
       payload,
+      voiceSessionId,
     };
     if (env.EVENTS_QUEUE) {
       await env.EVENTS_QUEUE.send(msg);
@@ -208,33 +206,6 @@ export const OPT_IN_WEBHOOK_EVENTS: ReadonlySet<string> = new Set([
   "repo.restored",
 ]);
 
-const INVALID_EVENTS = 'events must be an array of event type strings, such as ["run.completed"]. Leave it out to get every event.';
-
-function isEventType(value: unknown): value is string {
-  return typeof value === "string" && value.trim().length > 0;
-}
-
-/** `events` as POST /v2/webhooks takes it (V2-L20): absent, null or [] is every event; else non-empty strings, kept as sent. */
-export function parseWebhookEvents(value: unknown): string[] {
-  if (value == null) return ["*"];
-  if (!Array.isArray(value)) throw new ApiError(400, "invalid_request", INVALID_EVENTS);
-  for (const entry of value) {
-    if (!isEventType(entry)) throw new ApiError(400, "invalid_request", INVALID_EVENTS);
-  }
-  return value.length ? value : ["*"];
-}
-
-/**
- * A stored `events` as delivery reads it. Rows from before V2-L20 can hold anything: a string is the one type it names,
- * an array keeps its non-empty strings, and anything else (or an array with none) is null: that webhook gets nothing.
- */
-export function storedWebhookEvents(value: unknown): string[] | null {
-  if (isEventType(value)) return [value];
-  if (!Array.isArray(value)) return null;
-  const events = value.filter(isEventType);
-  return events.length || !value.length ? events : null;
-}
-
 /** Whether an endpoint subscribed to `events` gets `eventType` (`agent.run.completed` and `run_completed` name `run.completed`). */
 export function webhookSubscribes(events: unknown, eventType: string, schema: EventSchema = "v2"): boolean {
   const list = events === undefined ? [] : storedWebhookEvents(events);
@@ -250,7 +221,7 @@ type WebhookMessage = Extract<QueueMessagePayload, { kind: "webhook" }>;
 
 function projectWebhook(item: WebhookMessage, schema: EventSchema = "v2"): WebhookMessage {
   if (schema === "v2") return item;
-  const { type, data } = v3Event(item.eventType, item.payload);
+  const { type, data } = v3Event(item.eventType, item.payload, item.voiceSessionId);
   return { ...item, eventType: type, payload: data };
 }
 
@@ -342,7 +313,7 @@ async function recordDeliveries(
 /** `POST /v2/webhooks/:id/test` (V2-L19): one signed `webhook.test` event to that webhook only, paused or not. */
 export async function sendWebhookTest(env: Env, tenantId: string, webhookId: string): Promise<WebhookDelivery> {
   const tenant = getTenantStub(env, tenantId);
-  const hook = await tenant.getWebhookTarget(webhookId);
+  const hook = await tenant.getWebhookTarget(webhookId, "v3");
   if (!hook) throw new ApiError(404, "not_found", "Webhook not found");
 
   const item: WebhookMessage = {
@@ -394,7 +365,7 @@ export async function deliverWebhookMessage(
   }
   const tenant = getTenantStub(env, item.tenantId);
   // Re-read on every attempt: a webhook paused since the event was raised gets neither it nor its retries (V2-L19).
-  const hooks = await tenant.listEnabledWebhookTargets();
+  const hooks = await tenant.listEnabledWebhookTargets("v3");
   if (ops && !email?.opsEmailConfigured(env, recipients) && !hooks.some((hook) => webhookSubscribes(hook.events, item.eventType, hook.schemaVersion))) {
     console.error(JSON.stringify({ event: "ops_alert_undelivered", eventType: item.eventType, eventId: item.eventId, reason: OPS_ALERT_NO_RECEIVER }));
     if (item.eventType === "ops.test" && !email) throw new Error(OPS_ALERT_NO_RECEIVER);

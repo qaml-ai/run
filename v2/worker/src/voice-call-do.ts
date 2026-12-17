@@ -289,7 +289,7 @@ export class VoiceCallDO extends DurableObject<Env> {
       subject: row.call.subject,
       metadata: row.call.metadata,
       ...data,
-    });
+    }, row.v2AgentId);
   }
 
   private async activateLiveCall(row: Row, providerCall: string, providerAgent?: string): Promise<void> {
