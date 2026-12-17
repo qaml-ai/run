@@ -16,10 +16,9 @@ export function WarehouseDown({ what, kept, onRetry, height }: {
 }) {
   return (
     <div role="status" className="flex flex-col items-start justify-center gap-1 border border-dashed px-5 py-6" style={{ minHeight: height }}>
-      <p className="text-sm/5 font-medium">{what} aren't available right now</p>
+      <p className="text-sm/5 font-medium">{what} can't load right now</p>
       <p className="text-muted-foreground max-w-xl text-[13px]/5 text-pretty">
-        They come from camelRun's analytics store, which isn't answering. Your agents keep running as usual.
-        {kept ? " " + kept : ""}
+        Your agents are running normally; only this view is affected.{kept ? " " + kept : ""} Try again in a few minutes.
       </p>
       <Button variant="outline" size="sm" className="mt-3 font-normal" onClick={onRetry}>
         <RotateCw className="size-3.5" />Try again

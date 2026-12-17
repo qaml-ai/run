@@ -113,7 +113,7 @@ export const DEFINITIONS = {
   runs: "A run is one message in and one reply out.",
   sessions: "A session is one agent working with one person or job over time.",
   people: "Everyone with at least one run in this range, counted once.",
-  typical: "The middle run: half took less time, half took more.",
+  typical: "The middle run: half took less time, half took more. The total is the middle of every run together, not an average of the agents.",
   slowest: "1 run in 20 took at least this long.",
   failedRuns: "Runs that ended with an error.",
   goals: "How many times their runs reached one of your goals in this range.",

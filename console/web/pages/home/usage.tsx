@@ -19,7 +19,7 @@ import { CoverageNotes, EmptyLine, LoadError, Loading, TableSkeleton, WarehouseD
 import { dayBounds, rangeWords, runsFilter, SectionHead } from "./usage/shared";
 import { ToolsView } from "./usage/tools-view";
 import { DEFINITIONS, Defined } from "./usage/obs-table";
-import { periodWords, spanLabel, usualWords, useUrlOption } from "./usage/words";
+import { periodWords, spanLabel, spikes, usualWords, useUrlOption } from "./usage/words";
 
 const VIEWS = ["agents", "people", "tools"] as const;
 type View = typeof VIEWS[number];
@@ -27,15 +27,21 @@ const titles: Record<View, string> = { agents: "By agent", people: "By person", 
 const CHART_HEIGHT = 96;
 
 /**
- * Days clearly outside the usual range, consecutive ones merged. Today can only be unusually busy, never quiet. Nothing
- * when most of the range is outside it: then the range itself has moved, and the headline says by how much.
+ * Days clearly outside the usual range, consecutive ones merged. Today can only be unusually busy, never quiet. When
+ * most of the range is outside it, the range itself has moved (the headline says by how much), so only days far above
+ * the rest of the range get a row.
  */
 export function unusualRuns(days: ChartDay[], usual: UsualRange | undefined, pick: (day: string) => void): WorthALookRow[] {
   if (!usual) return [];
   const range = days.filter(day => day.inRange);
   const odd = range.filter(day => isUnusual(day.runs, usual) && !(day.isToday && day.runs < usual.low));
-  const high = odd.filter(day => day.runs > usual.high).length;
-  if (Math.max(high, odd.length - high) > range.length / 2) return [];
+  if (odd.length > range.length / 2) {
+    return spikes(range, day => day.runs).map(({ day, times }) => ({
+      key: day.day, when: formatDayLabel(day.day), days: [day.day],
+      text: `${formatCount(day.runs)} runs, ${times}× a typical day in this range.`,
+      action: { label: `Show ${formatDayLabel(day.day)}`, onClick: () => pick(day.day) },
+    }));
+  }
   const groups: ChartDay[][] = [];
   for (const day of odd) {
     const last = groups.at(-1)?.at(-1);
@@ -93,6 +99,8 @@ function RunsCard({ state, daily, totals }: { state: HomeState; daily: Read<Dail
   ];
   const rows = (days ?? []).map(day => ({ ...day, before: day.inRange ? 0 : day.runs, during: day.inRange ? day.runs : 0 }));
   const usual = daily.data?.usual.runs;
+  // The usual range draws only while a Worth a look row is hovered, and the key names it then.
+  if (hover && usual) keyItems.push({ label: `Usually ${usualWords(usual, "count")}`, shape: "band" });
   const worth = !state.day && days ? unusualRuns(days, usual, state.setDay) : [];
   const nothing = !!totals.data && !totals.data.current.runs && !totals.data.previous.runs;
   // A scheduled agent's runs have no person: say so rather than show a lonely zero.

@@ -58,7 +58,10 @@ export function usualWords(range: UsualRange, kind: "count" | "money") {
   if (kind === "money") {
     const whole = (n: number) => formatSpend(n).replace(/\.00$/, "");
     const low = Math.ceil(range.low);
-    return `${whole(low)}–${whole(Math.max(low, Math.floor(range.high)))}`;
+    const high = Math.floor(range.high);
+    // A band narrower than a dollar keeps its cents rather than collapse to one figure.
+    if (low >= high) return `${formatSpend(range.low)}–${formatSpend(range.high)}`;
+    return `${whole(low)}–${whole(high)}`;
   }
   return `${formatCount(range.low)}–${formatCount(range.high)}`;
 }
@@ -100,4 +103,29 @@ export function useUrlOption<T extends string>(name: string, values: readonly T[
     navigate(path + (query.size ? "?" + query : "") + location.hash, { replace: true });
   };
   return [value, set] as const;
+}
+
+type Day = { day: string; inRange: boolean; isToday: boolean };
+
+/** "Dec 12", "Dec 12–Today" for consecutive days, "Dec 12 and Today" for two apart, else first–last. */
+export function daysLabel(days: Day[], all: Day[]) {
+  const label = (d: Day) => formatDayLabel(d.day);
+  if (days.length === 1) return label(days[0]);
+  const consecutive = days.every((d, i) => i === 0 || all.indexOf(d) === all.indexOf(days[i - 1]) + 1);
+  if (!consecutive && days.length === 2) return `${label(days[0])} and ${label(days[1])}`;
+  return `${label(days[0])}–${label(days.at(-1)!)}`;
+}
+
+/**
+ * When most of a range sits outside the usual range, the range itself has moved and the headline says by how much.
+ * Days far above the rest of the range still stand out: at least 1.5 times its middle full day.
+ */
+export function spikes<T extends Day>(days: T[], value: (day: T) => number) {
+  const full = days.filter(day => day.inRange && !day.isToday);
+  const sorted = full.map(value).sort((a, b) => a - b);
+  const middle = sorted[Math.ceil(sorted.length / 2) - 1] ?? 0;
+  if (middle <= 0) return [];
+  return full.filter(day => value(day) >= middle * 1.5)
+    .sort((a, b) => value(b) - value(a)).slice(0, 3)
+    .map(day => ({ day, times: Math.round((value(day) / middle) * 10) / 10 }));
 }

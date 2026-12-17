@@ -105,15 +105,16 @@ export function DailyChart<Row extends DayRow>({
   );
 }
 
-export type KeyItem = { label: string; tone?: Tone; opacity?: number; shape?: "square" | "diamond" };
+export type KeyItem = { label: string; tone?: Tone; opacity?: number; shape?: "square" | "band" | "diamond" };
 
-/** The chart's key: squares for bars, a diamond for config changes. */
+/** The chart's key: squares for bars, a pale block for the usual range while it shows, a diamond for config changes. */
 export function Key({ items }: { items: KeyItem[] }) {
   return (
     <div className="text-muted-foreground flex flex-wrap items-center justify-end gap-x-4 gap-y-1 text-xs/4">
       {items.map(({ label, tone = "ink", opacity, shape = "square" }) => (
         <span key={label} className="inline-flex items-center gap-1.5 whitespace-nowrap">
           {shape === "square" && <span aria-hidden="true" className="size-2" style={{ background: TONES[tone], opacity }} />}
+          {shape === "band" && <span aria-hidden="true" className="h-2.5 w-3 bg-[var(--foreground)] opacity-[0.12]" />}
           {shape === "diamond" && <span aria-hidden="true" className="size-2 rotate-45 border border-current" />}
           {label}
         </span>

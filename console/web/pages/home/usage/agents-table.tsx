@@ -11,7 +11,7 @@ function Failed({ row }: { row: AgentRow }) {
   return (
     <>
       <span className="block tabular-nums">{formatCount(row.failedRuns)}</span>
-      <TableMeta className="tabular-nums">{row.runs ? formatPercent(row.failedRuns / row.runs, 1) : "0%"} of runs</TableMeta>
+      {row.failedRuns > 0 && <TableMeta className="tabular-nums">{formatPercent(row.failedRuns / row.runs, 1)} of runs</TableMeta>}
     </>
   );
 }
@@ -24,7 +24,7 @@ export function AgentsTable({ data, column, comparable }: { data: AgentRows; col
     <>
       <Cell numeric>{formatCount(row.runs)}</Cell>
       <Cell numeric><Change current={row.runs} previous={row.previousRuns} comparable={comparable} /></Cell>
-      <Cell numeric>{row.people || !row.runs ? formatCount(row.people) : <EmptyCell label="Not tied to a person" />}</Cell>
+      <Cell numeric>{row.people || !row.runs ? formatCount(row.people) : <span className="text-muted-foreground">No person</span>}</Cell>
       <Cell numeric className="py-2"><Failed row={row} /></Cell>
       <Cell numeric>{duration(row.p50Ms)}</Cell>
       <Cell numeric>{duration(row.p95Ms)}</Cell>

@@ -126,27 +126,34 @@ export function CapCard({ cap, agent, now = Date.now() }: { cap: Read<CapView>; 
         <>
           <Meter used={spent / limit} projected={projectedUsd != null ? projectedUsd / limit : null} />
           <div className="text-muted-foreground mt-1.5 flex justify-between text-xs/4 tabular-nums"><span>$0</span><span>{dollars(limit)}</span></div>
-          <div className="text-muted-foreground mt-3 flex flex-col gap-1 text-xs/4">
-            <span className="inline-flex items-center gap-1.5"><span aria-hidden="true" className="bg-foreground size-2" />Used by {localDate.format(now)}</span>
-            {projectedUsd != null && (
-              <span className="inline-flex items-center gap-1.5">
-                <span aria-hidden="true" className="size-2 border border-[var(--muted-foreground)]" style={{ backgroundImage: "repeating-linear-gradient(135deg, var(--muted-foreground) 0 1px, transparent 1px 3px)" }} />
-                Expected by {lastDay} at this pace
-              </span>
-            )}
-          </div>
+          {(spent > 0 || projectedUsd != null) && (
+            <div className="text-muted-foreground mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs/4">
+              <span className="inline-flex items-center gap-1.5"><span aria-hidden="true" className="bg-foreground size-2" />Used by {localDate.format(now)}</span>
+              {projectedUsd != null && !reached && (
+                <span className="inline-flex items-center gap-1.5">
+                  <span aria-hidden="true" className="size-2 border border-[var(--muted-foreground)]" style={{ backgroundImage: "repeating-linear-gradient(135deg, var(--muted-foreground) 0 1px, transparent 1px 3px)" }} />
+                  Expected by {lastDay}
+                </span>
+              )}
+            </div>
+          )}
         </>
       )}
+      {(reached || (pace && projectedUsd != null)) && (
+        <p className="mt-4 text-[13px]/5 text-pretty">
+          {reached ? <>
+            <span className="font-medium">You've reached your cap.</span> New runs can't start until {utcDate.format(monthEndsAt)}.
+          </> : overPace ? <>
+            At {paceDays}'s pace of {dollars(pace!.perDayUsd)} a day, <span className="font-medium">spend reaches your cap
+            around {localDate.format(now + reachesIn! * day)}</span>. New runs then stop until {utcDate.format(monthEndsAt)}.
+          </> : <>
+            At {paceDays}'s pace of {dollars(pace!.perDayUsd)} a day, spend reaches about {aboutTen(projectedUsd!)} by {lastDay}
+            {close ? <>, <span className="font-medium">just under your cap</span>. If it reaches the cap, new runs stop until {utcDate.format(monthEndsAt)}.</> : "."}
+          </>}
+        </p>
+      )}
       <div className="mt-3">
-        {limit != null && (
-          <Fact label="Left this month" value={reached ? "None" : dollars(limit - used)}
-            note={reached ? `New runs can't start until ${utcDate.format(monthEndsAt)}` : undefined} />
-        )}
-        {pace && projectedUsd != null && !reached && (
-          <Fact label={`At ${paceDays}'s pace`} sub={`${dollars(pace.perDayUsd)} a day`}
-            value={overPace ? `Reaches the cap around ${localDate.format(now + reachesIn! * day)}` : `About ${aboutTen(projectedUsd)} by ${lastDay}`}
-            note={overPace ? "New runs stop there" : close ? "Close to your cap" : undefined} />
-        )}
+        {limit != null && !reached && <Fact label="Left under the cap" value={dollars(limit - used)} />}
         <Fact label={onStarter ? "Starter credit" : "Prepaid credit"} sub={dollars(credit)}
           value={autoTopUp && !onStarter ? "Tops up automatically" : lasts != null ? `Lasts to about ${localDate.format(now + lasts * day)}` : undefined}
           note={autoTopUp && !onStarter

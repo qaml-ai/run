@@ -15,9 +15,9 @@ export function FailedSpendTable({ data }: { data: FailedSpend }) {
         <TableHeader>
           <TableRow className="hover:bg-transparent">
             <Head>Cause</Head>
-            <Head numeric>Failed runs</Head>
-            <Head numeric><Defined tip="Its part of what failed runs cost, so the column adds up to 100%.">Share</Defined></Head>
-            <Head numeric>Spend</Head>
+            <Head numeric className="w-[14%]">Failed runs</Head>
+            <Head numeric className="w-[18%]"><Defined tip="Its part of what failed runs cost, so the column adds up to 100%.">Share</Defined></Head>
+            <Head numeric className="w-[16%]">Spend</Head>
           </TableRow>
         </TableHeader>
         <TableBody>
@@ -26,7 +26,7 @@ export function FailedSpendTable({ data }: { data: FailedSpend }) {
             const open = () => openDrawer("issue", cause.key);
             return (
               <LinkRow key={cause.key} lines={2} onOpen={open}>
-                <Cell className="max-w-0 w-full">
+                <Cell className="max-w-0">
                   <RowButton onClick={open}>
                     {tool && <span className="font-mono text-xs/5">{tool}</span>}{tool ? " " + words : words}
                   </RowButton>
@@ -40,7 +40,7 @@ export function FailedSpendTable({ data }: { data: FailedSpend }) {
           })}
           {other.failedRuns > 0 && (
             <TableRow lines={2}>
-              <Cell className="max-w-0 w-full">
+              <Cell className="max-w-0">
                 <span className="block text-sm/5 font-medium">Not part of an issue</span>
                 <TableMeta>One-off failures, or no recorded cause</TableMeta>
               </Cell>

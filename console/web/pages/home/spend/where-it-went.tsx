@@ -101,7 +101,9 @@ export function WhereItWent({ state, data, setBy, shown, onMore, onFewer, compar
   const positive = rows.filter(row => row.spend > 0).sort((a, b) => b.spend - a.spend);
   const top = positive.slice(0, positive.length > 6 ? 5 : 6);
   const rest = positive.filter(row => !top.includes(row));
-  const shades = new Map(top.map((row, i) => [row.key, i < 5 ? i : undefined]));
+  // Groups of many (everyone else, no person) wear the light Other shade, so ink goes to the named rows.
+  const group = (row: BreakdownRow) => row.kind === "everyoneElse" || row.kind === "noPerson";
+  const shades = new Map(top.filter(row => !group(row)).map((row, i) => [row.key, i < 5 ? i : undefined]));
   const lines = new Map(rows.map(row => [row.key, line(row, state, setBy, onMore)]));
   // Segments follow the table's order, so the bar reads like the rows under it. Shades follow size.
   const segments: { keys: string[]; label: string; spend: number; shade?: number }[] = [
@@ -123,9 +125,9 @@ export function WhereItWent({ state, data, setBy, shown, onMore, onFewer, compar
           <TableHeader>
             <TableRow className="hover:bg-transparent">
               <Head>{columnName[by]}</Head>
-              <Head numeric>Share</Head>
-              <Head numeric>{words.column}</Head>
-              <Head numeric>Spend</Head>
+              <Head numeric className="w-[14%]">Share</Head>
+              <Head numeric className="w-[18%]">{words.column}</Head>
+              <Head numeric className="w-[16%]">Spend</Head>
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -140,7 +142,7 @@ export function WhereItWent({ state, data, setBy, shown, onMore, onFewer, compar
                 <LinkRow key={row.key} lines={meta ? 2 : 1} onOpen={to ? () => navigate(to) : open}
                   onMouseEnter={() => setLit(row.key)} onMouseLeave={() => setLit(undefined)}
                   className={cn(lit && segmentOf(lit) === segment && segment && "bg-muted/50")}>
-                  <Cell className="max-w-0 w-full">
+                  <Cell className="max-w-0">
                     <span className="flex min-w-0 items-start gap-2.5">
                       <span aria-hidden="true" className="mt-1.5 size-2 shrink-0" style={{ background: swatch, outline: segment ? undefined : "1px solid var(--border)" }} />
                       <span className="min-w-0">

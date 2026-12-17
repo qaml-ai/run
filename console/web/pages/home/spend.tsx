@@ -20,29 +20,36 @@ import { useDaily, usePeriodTotals } from "./usage/data";
 import type { BreakdownBy, Daily, PeriodTotals, Read } from "./usage/model";
 import { dayBounds, rangeWords, SectionHead } from "./usage/shared";
 import { CoverageNotes, EmptyLine, LoadError, Loading, TableSkeleton, WarehouseDown } from "./usage/states";
-import { periodWords, shareWords, spanLabel, usualWords, useUrlOption } from "./usage/words";
+import { daysLabel, periodWords, shareWords, spanLabel, spikes, usualWords, useUrlOption } from "./usage/words";
 
 const VIEWS = ["model", "agent", "person", "tool"] as const;
 const CHART_HEIGHT = 240;
 
 /**
  * Days in the range with spend clearly outside the usual range, as one row, with what moved it: more runs, or a higher
- * cost a run. Nothing when most days are outside it: then the range itself has moved, and the headline says by how much.
+ * cost a run. When most days are outside it, the range itself has moved (the headline says by how much), so only days
+ * far above the rest of the range get a row.
  */
 export function unusualSpend(daily: Daily | undefined, totals: PeriodTotals | undefined, then: string,
-  show: (by: BreakdownBy) => void, agent?: string): WorthALookRow[] {
+  show: (by: BreakdownBy) => void, agent?: string, pickDay: (day: string) => void = () => {}): WorthALookRow[] {
   const usual = daily?.usual.spend;
   if (!daily || !usual) return [];
   const range = daily.days.filter(day => day.inRange);
   const odd = range.filter(day => isUnusual(day.spend, usual) && !(day.isToday && day.spend < usual.low));
   if (!odd.length) return [];
+  if (odd.length > range.length / 2) {
+    return spikes(range, day => day.spend).map(({ day, times }) => ({
+      key: day.day, when: formatDayLabel(day.day), days: [day.day],
+      text: `Spend was ${formatSpend(day.spend)}, ${times}× a typical day in this range.`,
+      action: { label: `Show ${formatDayLabel(day.day)}`, onClick: () => pickDay(day.day) },
+    }));
+  }
   const above = odd.filter(day => day.spend > usual.high);
   const below = odd.filter(day => day.spend < usual.low);
   const days = above.length >= below.length ? above : below;
-  if (days.length > range.length / 2) return [];
   const high = days === above;
   const usually = usualWords(usual, "money");
-  const when = days.length === 1 ? formatDayLabel(days[0].day) : `${formatDayLabel(days[0].day)}–${formatDayLabel(days.at(-1)!.day)}`;
+  const when = daysLabel(days, daily.days);
   let why = "";
   let by: BreakdownBy = agent ? "person" : "agent";
   if (high && totals?.comparable && totals.previous.runs && totals.current.runs && totals.previous.spend) {
@@ -74,7 +81,6 @@ function SpendCard({ state, daily, totals, hover }: {
   }).data ?? [];
   const current = totals.data?.current;
   const multiDay = during.length > 1 && !state.day && !!current?.spend;
-  const average = multiDay && current ? current.spend / during.length : undefined;
   const usual = daily.data?.usual.spend;
   const nothing = !!totals.data && !totals.data.current.runs && !totals.data.previous.runs;
   const peak = multiDay ? during.reduce((a, b) => (b.spend > a.spend ? b : a), during[0]) : undefined;
@@ -84,6 +90,7 @@ function SpendCard({ state, daily, totals, hover }: {
     { label: "Failed runs", tone: "error" },
     ...(changes.length ? [{ label: "Config changed", shape: "diamond" as const }] : []),
   ];
+  if (hover && usual) keyItems.push({ label: `Usually ${usualWords(usual, "money")}`, shape: "band" });
   const rows = (days ?? []).map(day => ({
     ...day,
     beforeOk: day.inRange ? 0 : day.spend - day.failedSpend, beforeFailed: day.inRange ? 0 : day.failedSpend,
@@ -104,10 +111,9 @@ function SpendCard({ state, daily, totals, hover }: {
           )}
         </span>
       </div>
-      {peak && average !== undefined && days && (
+      {peak && days && (
         <div className="text-muted-foreground flex gap-5 text-[13px]/5">
           <span>Peak <span className="text-foreground font-medium tabular-nums">{formatSpend(peak.spend)}</span> {peak.isToday ? "today" : "on " + formatDayLabel(peak.day)}</span>
-          <span>Average <span className="text-foreground font-medium tabular-nums">{formatSpend(average)}</span> a day</span>
         </div>
       )}
     </div>
@@ -175,7 +181,7 @@ export function SpendTab({ state }: { state: HomeState }) {
     changeBy(next);
     where.current?.scrollIntoView({ behavior: "smooth", block: "start" });
   };
-  const worth = !state.day ? unusualSpend(daily.data, totals.data, periodWords(state).then, showBy, state.agent) : [];
+  const worth = !state.day ? unusualSpend(daily.data, totals.data, periodWords(state).then, showBy, state.agent, state.setDay) : [];
   const current = totals.data?.current;
   const changeBy = (next: BreakdownBy) => { setBy(next); setShown(5); };
   const includesToday = state.window.days.at(-1) === daily.data?.days.at(-1)?.day && (!state.day || state.day === state.window.days.at(-1));

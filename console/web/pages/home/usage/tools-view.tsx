@@ -41,7 +41,8 @@ function Lane({ p50, p95 }: { p50: number | null; p95: number | null }) {
 function Failed({ row }: { row: ToolRow }) {
   if (!row.failed) return <span className="text-muted-foreground">0</span>;
   const rate = row.failed / row.calls;
-  return <>{formatCount(row.failed)} <span className="text-muted-foreground">· {formatPercent(rate, rate < 0.1 ? 1 : 0)}</span></>;
+  const share = rate < 0.001 ? "<0.1%" : formatPercent(rate, rate < 0.1 ? 1 : 0);
+  return <>{formatCount(row.failed)} <span className="text-muted-foreground">· {share}</span></>;
 }
 
 /** By tool: calls a day with failures in red, then every tool the agents called. Rows open the runs that called it. */
@@ -115,7 +116,7 @@ export function ToolsView({ state, data, comparable, issues }: {
                       <RowButton onClick={open} className="font-mono text-xs/5">{row.tool}</RowButton>
                       {issue && (
                         <MetaLink onClick={() => openDrawer("issue", issue.key)}>
-                          Part of: {issue.tool} {causeName(issue).words}
+                          Issue: {issue.tool} {causeName(issue).words}
                         </MetaLink>
                       )}
                     </Cell>
