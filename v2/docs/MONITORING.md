@@ -610,6 +610,140 @@ WHERE timestamp >= NOW() - INTERVAL '7' DAY AND blob1 = 'mcp_request' AND blob4 
 GROUP BY tenant, client, tool, detail ORDER BY tenant, calls DESC LIMIT 200
 ```
 
+## Get started onboarding
+
+The console batches up to 20 events per `POST /v2/onboarding/events`. The Worker writes one `onboarding_event`
+point per event to `camelrun_runs_prod` (`worker/src/funnel-analytics.ts`). The current flow is `get_started_v1`.
+
+| Column | `onboarding_event` |
+| --- | --- |
+| `index1`, `blob2` | tenant ID from authentication |
+| `blob3` | member account ID from authentication, `""` for a personal key |
+| `blob4` | visit, a fresh random ID per console page load |
+| `blob5` | type (`view`, `step_open`, `step_done`, `choice`, `text`, `action`) |
+| `blob6` | target ID of the screen, step, question or action |
+| `blob7` | option ID, e.g. `home`, `curl` or an error code, else `""` |
+| `blob9` | flow ID |
+| `double1` | ms from tenant creation to receipt of the batch on the server, `-1` if unknown |
+| `double12` | numeric value (answer length or message ordinal), rounded and clamped to 0–1,000,000, default 0 |
+| `double13` | client ms since the visit's first event, clamped to 0–7 days, default 0 |
+| `double14` | progress at the event, `-1` if unknown. In v1, the number of steps done (0–3) |
+
+Use fixed IDs only. Flow, target and option allow lowercase ASCII letters, digits and underscores. Flow and
+target start with a letter, option with a letter or digit. Never use a prompt, answer, name, email address,
+key, snippet or error message as an ID. A single lowercase word can still match the pattern. For a new flow,
+pass its ID to `trackOnboarding` and `setOnboardingProgress` in `console/web/lib/onboarding-events.ts`. Send
+one `view` per screen, a `choice` with the question and option IDs for a pick, and only the length for text.
+
+```ts
+const flow = "get_started_v2";
+setOnboardingProgress(0, flow);
+trackOnboarding({ type: "view", screen: "welcome" }, flow);
+trackOnboarding({ type: "choice", question: "where_ai", option: "claude_code" }, flow);
+trackOnboarding({ type: "text", question: "goal", length: answer.length }, flow);
+```
+
+The shell reports `step_done` once per browser per account while setup is enabled, even on other console pages.
+It skips accounts with a non-playground agent older than a day. A step observed becoming done is `live`. If
+an account finishes with the console closed, its next eligible console visit reports it as `load`. Blocked
+storage remembers reports only until reload. Delivery is best effort: a batch that fails is lost. Switching team
+sends what the page queued and stops recording on that page, so nothing lands on the new team.
+
+`step_done` `code` is the checklist's code step, which counts an agent changed after it was created as having run.
+The firmer signal is a separate point, `first_api_key_run`, written by the Worker once per account ever, when the
+account's setup marker `first_api_key_run_at` is set (`recordFirstApiKeyRun`): the first run request with the
+account's own API key or an agent token (not the console's sign-in key) that passes authorization, before the run
+itself is validated and started. `index1`/`blob2` the tenant, `blob3` `credential:api_key` or `credential:agent_token`,
+`double1` ms since the tenant was created (`-1` if unknown). Runs from Claude Code, Codex or ChatGPT over Hosted MCP
+are not in it: read them from the `mcp_request` points (`blob4 = 'tools/call'`, `blob7 = 'oauth'`, `blob6` the tool).
+
+The queries below count the tenants they observe, each once, and use `SUM(_sample_interval)` only for event totals.
+`max_sample_interval` is a sampling indicator: above `1`, Analytics Engine dropped rows and the tenant counts can be
+low. At `1`, the surviving rows were not sampled, though a tenant whose rows were all dropped would be missing.
+
+**Funnel over 30 days.** New accounts only: tenants whose first event in the window came within 7 days of sign-up
+(events with an unknown age are kept when another event dates the tenant), with known progress. `tenants` is anyone
+with a `get_started_v1` event, `viewed` those who saw the Get started page (a step can also be reported from another
+console page), `one_done` to `three_done` how many checklist steps were done in any order, `ran_from_code` those with
+a `first_api_key_run`. Skips can overlap completions. Each drop percentage uses the preceding stage as its
+denominator and is 0 for an empty stage.
+
+```sql
+SELECT count() AS tenants, countIf(viewed = 1) AS viewed, countIf(reached >= 1) AS one_done,
+  countIf(reached >= 2) AS two_done, countIf(reached >= 3) AS three_done,
+  countIf(ran_from_code = 1) AS ran_from_code, countIf(did_skip = 1) AS skipped,
+  if(count() > 0, 100.0 * countIf(reached < 1) / count(), 0) AS drop_before_one_pct,
+  if(countIf(reached >= 1) > 0, 100.0 * countIf(reached = 1) / countIf(reached >= 1), 0) AS drop_after_one_pct,
+  if(countIf(reached >= 2) > 0, 100.0 * countIf(reached = 2) / countIf(reached >= 2), 0) AS drop_after_two_pct,
+  max(w) AS max_sample_interval
+FROM (
+  SELECT index1, max(_sample_interval) AS w,
+    max(if(blob1 = 'onboarding_event', double14, -1)) AS reached,
+    max(if(blob1 = 'onboarding_event' AND blob5 = 'view' AND blob6 = 'get_started', 1, 0)) AS viewed,
+    max(if(blob1 = 'onboarding_event' AND blob5 = 'action' AND blob6 = 'skip', 1, 0)) AS did_skip,
+    max(if(blob1 = 'first_api_key_run', 1, 0)) AS ran_from_code,
+    min(if(double1 >= 0, double1, 604800000)) AS first_ms
+  FROM camelrun_runs_prod
+  WHERE timestamp >= NOW() - INTERVAL '30' DAY
+    AND ((blob1 = 'onboarding_event' AND blob9 = 'get_started_v1') OR blob1 = 'first_api_key_run')
+  GROUP BY index1
+  HAVING first_ms < 604800000 AND reached >= 0
+)
+LIMIT 1
+```
+
+**Steps opened and completed.** A tenant can finish `try`, `key` or `code` without opening that step in the window.
+For example, a run over MCP can complete the key step too.
+
+```sql
+SELECT step, countIf(opened_step = 1) AS opened, countIf(done_step = 1) AS done,
+  countIf(done_step = 1 AND opened_step = 0) AS done_without_opening, max(w) AS max_sample_interval
+FROM (
+  SELECT index1, blob6 AS step, max(_sample_interval) AS w,
+    max(if(blob5 = 'step_open', 1, 0)) AS opened_step, max(if(blob5 = 'step_done', 1, 0)) AS done_step
+  FROM camelrun_runs_prod
+  WHERE timestamp >= NOW() - INTERVAL '30' DAY
+    AND blob1 = 'onboarding_event' AND blob9 = 'get_started_v1' AND blob5 IN ('step_open', 'step_done')
+  GROUP BY index1, step
+)
+GROUP BY step ORDER BY opened DESC LIMIT 20
+```
+
+**What people do.** Each action and option: how many tenants did it, and how many times in all. `leave` marks a
+navigation or page close, including after a successful setup.
+
+```sql
+SELECT action_id, option_id, count() AS tenants, sum(event_count) AS events
+FROM (
+  SELECT index1, blob6 AS action_id, blob7 AS option_id, sum(_sample_interval) AS event_count
+  FROM camelrun_runs_prod
+  WHERE timestamp >= NOW() - INTERVAL '30' DAY
+    AND blob1 = 'onboarding_event' AND blob9 = 'get_started_v1' AND blob5 = 'action'
+  GROUP BY index1, action_id, option_id
+)
+GROUP BY action_id, option_id ORDER BY tenants DESC, events DESC LIMIT 100
+```
+
+**Minutes from sign-up to each step.** The earliest observed completion per tenant and step, across browsers, and the
+first run from code. A `load` can include time spent away from the console. Each tenant weighs its largest sampling
+interval, which is 1 unless Analytics Engine sampled.
+
+```sql
+SELECT step, count() AS tenants, quantileExactWeighted(0.5)(minutes, w) AS p50_minutes,
+  quantileExactWeighted(0.9)(minutes, w) AS p90_minutes
+FROM (
+  SELECT index1, if(blob1 = 'first_api_key_run', 'first_api_key_run', blob6) AS step,
+    max(_sample_interval) AS w, min(double1 / 60000) AS minutes
+  FROM camelrun_runs_prod
+  WHERE timestamp >= NOW() - INTERVAL '30' DAY AND double1 >= 0
+    AND ((blob1 = 'onboarding_event' AND blob9 = 'get_started_v1' AND blob5 = 'step_done'
+        AND blob6 IN ('try', 'key', 'code'))
+      OR blob1 = 'first_api_key_run')
+  GROUP BY index1, step
+)
+GROUP BY step ORDER BY step LIMIT 20
+```
+
 ## Vendor facade requests
 
 Every request to the Claude Managed Agents facade (`/anthropic`) and the OpenAI Agents facade (`/openai/v1`) writes

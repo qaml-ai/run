@@ -69,8 +69,14 @@ async function account(t: TestContext, { Tenant = TenantDO, concurrencyLimit, id
 } = {}) {
   const { db, ctx, statements } = objectState(t);
   const defaultModel = "mock/test";
+  const firstRunPoints: NonNullable<Parameters<AnalyticsEngineDataset["writeDataPoint"]>[0]>[] = [];
   const env = {
     DEFAULT_MODEL: defaultModel,
+    ANALYTICS: {
+      writeDataPoint(point) {
+        if (point?.blobs?.[0] === "first_api_key_run") firstRunPoints.push(point);
+      },
+    } satisfies AnalyticsEngineDataset,
     TENANT_DO: { idFromName: (name: string) => name, get: () => tenant },
   } as unknown as Env;
   const tenant = new Tenant(ctx, env);
@@ -97,7 +103,7 @@ async function account(t: TestContext, { Tenant = TenantDO, concurrencyLimit, id
     assert.equal(res.status, status);
     return await res.json() as Record<string, unknown>;
   };
-  return { db, ctx, env, key, tenant, statements, upsert, run, createKey, request };
+  return { db, ctx, env, key, tenant, statements, upsert, run, createKey, request, firstRunPoints };
 }
 
 async function legacyAccount(t: TestContext, identityKind: FixtureIdentityKind) {
@@ -109,7 +115,7 @@ async function legacyAccount(t: TestContext, identityKind: FixtureIdentityKind) 
 }
 
 test("console sign-in, admin and operations other than run starts leave the first API-key run unset", async t => {
-  const { key, tenant, upsert, run, createKey } = await account(t);
+  const { key, tenant, upsert, run, createKey, firstRunPoints } = await account(t);
   await tenant.authorizeAndPrepareAgent(upsert);
   for (const name of ["console-session", "scan-login-session"]) {
     const session = await createKey(name);
@@ -123,15 +129,22 @@ test("console sign-in, admin and operations other than run starts leave the firs
   await tenant.authorizeAndPrepareRun(run);
   assert.deepEqual(await tenant.verifyApiKey(key.keyHash), { tenantId: "test", keyId: key.id, scopes: ["*"] });
   assert.equal((await tenant.getSettings()).firstApiKeyRunAt, null);
+  assert.deepEqual(firstRunPoints, []);
 });
 
-test("a tenant API-key run records one row, with no timestamp SQL on later runs even after eviction", async t => {
-  const { tenant, ctx, env, statements, upsert, run } = await account(t);
+test("a tenant API-key run records one row and one point, with no timestamp SQL on later runs even after eviction", async t => {
+  const { tenant, ctx, env, statements, upsert, run, firstRunPoints, db } = await account(t);
+  const createdAt = Date.now() - 9000;
+  db.prepare("UPDATE tenant_profile SET created_at = ?").run(createdAt);
   await tenant.authorizeAndPrepareAgent(upsert);
   const before = Date.now();
   await tenant.authorizeAndPrepareRun({ ...run, preacquireRunId: "first" });
   const first = (await tenant.getSettings()).firstApiKeyRunAt;
   assert.ok(typeof first === "number" && first >= before && first <= Date.now());
+  assert.equal(firstRunPoints.length, 1);
+  assert.deepEqual(firstRunPoints[0].indexes, ["test"]);
+  assert.deepEqual(firstRunPoints[0].blobs, ["first_api_key_run", "test", "credential:api_key", "", "created", "", "", "", "", ""]);
+  assert.equal(firstRunPoints[0].doubles![0], first - createdAt);
 
   const touchesTimestamp = (statement: { sql: string }) => statement.sql.includes("first_api_key_run_at");
   for (const [instance, runId] of [[tenant, "second"], [new TenantDO(ctx, env), "after-eviction"]] as const) {
@@ -141,6 +154,15 @@ test("a tenant API-key run records one row, with no timestamp SQL on later runs 
     assert.equal((await instance.getSettings()).firstApiKeyRunAt, first);
   }
   assert.equal(statements.filter(touchesTimestamp).reduce((sum, s) => sum + s.rowsWritten, 0), 1);
+  assert.equal(firstRunPoints.length, 1);
+});
+
+test("a failed analytics write cannot interrupt the first API-key run", async t => {
+  const { tenant, env, upsert, run } = await account(t);
+  await tenant.authorizeAndPrepareAgent(upsert);
+  env.ANALYTICS = { writeDataPoint() { throw new Error("unavailable"); } };
+  await tenant.authorizeAndPrepareRun({ ...run, preacquireRunId: "first" });
+  assert.equal(typeof (await tenant.getSettings()).firstApiKeyRunAt, "number");
 });
 
 test("a legacy self-serve account's initial default key is a console sign-in key on both run paths", async t => {
@@ -193,11 +215,12 @@ test("a default key created later on a legacy self-serve account counts", async 
 });
 
 test("an agent token's admitted run records the first API-key run", async t => {
-  const { tenant, upsert, run } = await account(t);
+  const { tenant, upsert, run, firstRunPoints } = await account(t);
   const { agentId } = await tenant.authorizeAndPrepareAgent(upsert);
   assert.equal((await tenant.getSettings()).firstApiKeyRunAt, null);
   await tenant.authorizeAndPrepareRun({ ...run, credKind: "agent", tokenHash: upsert.candidateTokenHash, agentIdFromToken: agentId, preacquireRunId: "first" });
   assert.equal(typeof (await tenant.getSettings()).firstApiKeyRunAt, "number");
+  assert.deepEqual(firstRunPoints.map(point => point.blobs![2]), ["credential:agent_token"]);
 });
 
 test("upsert records an API-key run only when a tenant API key takes a slot", async t => {

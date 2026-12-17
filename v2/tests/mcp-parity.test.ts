@@ -17,6 +17,7 @@ import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/
 import {
   CONSOLE_ACTION_PARITY,
   CONSOLE_ALLOWLIST_RATCHET,
+  CONSOLE_TELEMETRY_ROUTES,
   MCP_ALLOWLIST_RATCHET,
   MCP_ROUTE_PARITY,
   type McpToolRef,
@@ -1140,6 +1141,13 @@ test("every console/web API call maps to a public REST route or ratcheted CONSOL
   let bugCount = 0;
   let policyCount = 0;
 
+  for (const route of CONSOLE_TELEMETRY_ROUTES) {
+    const parityEntry = MCP_ROUTE_PARITY[route];
+    if (!parityEntry || isToolMapping(parityEntry) || parityEntry.category !== "na" || CONSOLE_ACTION_PARITY[route] !== route) {
+      problems.push(`CONSOLE_TELEMETRY_ROUTES has "${route}": it must be an "na" route in MCP_ROUTE_PARITY that the console calls.`);
+    }
+  }
+
   for (const [endpoint, entry] of Object.entries(CONSOLE_ACTION_PARITY)) {
     if (!discoveredEndpoints.has(endpoint)) {
       problems.push(`Stale entry in CONSOLE_ACTION_PARITY: "${endpoint}" is no longer called by console/web/**. Remove it from v2/worker/src/mcp-parity.ts.`);
@@ -1152,7 +1160,9 @@ test("every console/web API call maps to a public REST route or ratcheted CONSOL
         problems.push(`CONSOLE_ACTION_PARITY["${endpoint}"] points to unknown route "${entry}".`);
         continue;
       }
-      if (!isToolMapping(parityEntry) && parityEntry.category === "na") {
+      // The console's own telemetry takes tenant keys (onboarding-events.test.ts) but has no MCP action.
+      const telemetry = CONSOLE_TELEMETRY_ROUTES.has(entry) && entry === endpoint;
+      if (!isToolMapping(parityEntry) && parityEntry.category === "na" && !telemetry) {
         problems.push(`CONSOLE_ACTION_PARITY["${endpoint}"] points to N/A route "${entry}"; console actions must map to public tenant REST routes.`);
       }
       if (consoleOnlyV2Routes.has(entry)) {

@@ -14,13 +14,20 @@ import { api, ApiError, canonicalApiOrigin, type AgentSummary, type Billing, typ
 import { formatUsd, formatUsdPrecise } from "@/lib/format";
 import { claudeCodeCommand } from "@/lib/mcp-nudge";
 import { FIRST_AGENT_KEY, PLAYGROUND_KEY } from "@/lib/onboarding";
+import { trackOnboarding } from "@/lib/onboarding-events";
 import { usePreview } from "@/lib/preview";
 import { Link } from "@/lib/router";
 import { cn } from "@/lib/utils";
+import { ONBOARDING_OPTION } from "../../../v2/shared/onboarding-events";
 
 /** Get started's three step bodies: talk to the playground agent, create a key, call an agent from code. */
 
 const LINK = "text-foreground underline underline-offset-4";
+
+function errorOption(error: unknown) {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === "string" && ONBOARDING_OPTION.test(code) ? code : undefined;
+}
 
 /** "Add credit or use your own model key to run models.", with both ways out as links. */
 function CreditWays() {
@@ -68,6 +75,7 @@ function runError(error: unknown): ReactNode {
 /** Suggestions for the first message: the composer starts empty, and a click on one sends it. */
 export const STARTERS = ["Explain what you are in two sentences", "Write a haiku about agents that remember", "Tell me a fun fact about camels"];
 export const FOLLOW_UP = "What did I just ask you?";
+type MessageKind = `starter_${number}` | "follow_up" | "typed";
 
 interface Exchange {
   id: number;
@@ -144,6 +152,7 @@ export function usePlayground({ agents, billing, onRan, onSettled }: {
   const [agentId, setAgentId] = useState<string>();
   const playgroundId = agentId ?? agents?.find(agent => agent.key === PLAYGROUND_KEY)?.id;
   const said = useRef(0);
+  const sent = useRef(0);
   said.current = exchanges.length;
   const read = useRef<string | undefined>(undefined);
 
@@ -165,9 +174,10 @@ export function usePlayground({ agents, billing, onRan, onSettled }: {
     })();
   }, [playgroundId]);
 
-  async function send(text: string) {
+  async function send(text: string, kind: MessageKind = "typed") {
     const prompt = text.trim();
     if (!prompt || busy) return;
+    trackOnboarding({ type: "action", action: "playground_message", option: kind, value: ++sent.current });
     const id = Date.now();
     const update = (patch: Partial<Exchange>) =>
       setExchanges(list => list.map(exchange => (exchange.id === id ? { ...exchange, ...patch } : exchange)));
@@ -185,6 +195,10 @@ export function usePlayground({ agents, billing, onRan, onSettled }: {
         await new Promise(resolve => setTimeout(resolve, 1000));
         record = await api<RunRecord>(`${runs}/${encodeURIComponent(record.id)}`);
       }
+      trackOnboarding({
+        type: "action", action: "playground_reply",
+        option: record.error || record.status !== "completed" ? errorOption(record.error) ?? "error" : "ok",
+      });
       update({
         reply: record.error && !record.text ? undefined : record.text ?? "",
         error: record.error ? runError(record.error) : undefined,
@@ -194,6 +208,7 @@ export function usePlayground({ agents, billing, onRan, onSettled }: {
       onRan();
       onSettled?.();
     } catch (caught) {
+      trackOnboarding({ type: "action", action: "playground_reply", option: errorOption(caught) ?? "error" });
       update({ error: runError(caught) });
       setDraft(current => current || prompt);
     } finally {
@@ -228,8 +243,8 @@ export function Playground({ chat, billing, onContinue }: {
   // Opening the step (again, or after a reload) shows the last thing said to the playground.
   useEffect(() => loadLast(), [loadLast]);
 
-  const submit = (text: string) => {
-    if (!blocked) void send(text);
+  const submit = (text: string, kind?: MessageKind) => {
+    if (!blocked) void send(text, kind);
   };
   // The starters until something is said, then the follow-up once there's a reply to follow.
   const suggestions = exchanges.length === 0 ? STARTERS : replied && !followedUp ? [FOLLOW_UP] : [];
@@ -283,7 +298,7 @@ export function Playground({ chat, billing, onContinue }: {
               : "Send one of these, or write your own."}
           </p>
           <div className="flex flex-wrap gap-2">
-            {suggestions.map(prompt => (
+            {suggestions.map((prompt, index) => (
               <Button
                 key={prompt}
                 type="button"
@@ -291,7 +306,7 @@ export function Playground({ chat, billing, onContinue }: {
                 className="h-auto max-w-full py-1.5 text-left whitespace-normal"
                 disabled={busy || blocked}
                 aria-describedby={blocked ? reason : undefined}
-                onClick={() => submit(prompt)}
+                onClick={() => submit(prompt, prompt === FOLLOW_UP ? "follow_up" : `starter_${index + 1}`)}
               >
                 {prompt}
               </Button>
@@ -380,8 +395,10 @@ export function CreateKey({ count, created, onCreated, onContinue, onUseMcp }: {
     setError(undefined);
     try {
       const res = await api<{ token: string }>("/v2/tokens", { method: "POST", body: { name: "Quickstart" } });
+      trackOnboarding({ type: "action", action: "api_key_created" });
       onCreated(res.token);
     } catch (caught) {
+      trackOnboarding({ type: "action", action: "api_key_error", option: errorOption(caught) });
       setError((caught as Error).message);
     } finally {
       setBusy(false);
@@ -423,7 +440,10 @@ export function CreateKey({ count, created, onCreated, onContinue, onUseMcp }: {
           Create API key
         </PixelButton>
         {count > 0 && (
-          <Button type="button" size="lg" variant="outline" onClick={onContinue}>Use a key I already have</Button>
+          <Button type="button" size="lg" variant="outline" onClick={() => {
+            trackOnboarding({ type: "action", action: "use_existing_key" });
+            onContinue();
+          }}>Use a key I already have</Button>
         )}
       </div>
       <p className="text-muted-foreground text-[13px]/5">
@@ -435,7 +455,10 @@ export function CreateKey({ count, created, onCreated, onContinue, onUseMcp }: {
           Using Claude Code or Codex over MCP? No API key needed —{" "}
           <button
             type="button"
-            onClick={onUseMcp}
+            onClick={() => {
+              trackOnboarding({ type: "action", action: "mcp_opened", option: "key_step" });
+              onUseMcp();
+            }}
             className="text-foreground cursor-pointer underline underline-offset-4 outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
           >
             Connect MCP instead
@@ -515,7 +538,7 @@ export function snippets(origin: string, key?: string) {
 /**
  * One copyable terminal line to run a saved file or connect an MCP client. Long commands wrap to fit the column.
  */
-function RunCommand({ file, client, command, copyLabel }: { command: string; copyLabel?: string } & (
+function RunCommand({ file, client, command, copyLabel, onCopy }: { command: string; copyLabel?: string; onCopy?: () => void } & (
   | { file: string; client?: never }
   | { client: string; file?: never }
 )) {
@@ -526,7 +549,7 @@ function RunCommand({ file, client, command, copyLabel }: { command: string; cop
       </p>
       <div className="bg-muted flex min-h-9 w-full max-w-full min-w-0 items-start gap-2 border py-0.5 pr-0.5 pl-3.5 [contain:inline-size]">
         <code className="min-w-0 flex-1 py-1.5 font-mono text-xs/5 [overflow-wrap:anywhere]">{command}</code>
-        <CopyButton value={command} label={copyLabel ?? (client ? `Copy ${client} command` : "Copy command")} className="hover:bg-accent" />
+        <CopyButton value={command} label={copyLabel ?? (client ? `Copy ${client} command` : "Copy command")} className="hover:bg-accent" onCopy={onCopy} />
       </div>
     </div>
   );
@@ -565,9 +588,14 @@ export function CallFromCode({ apiKey, hasKeys, done, agent, fromCode = true, bi
   const [internalTab, setInternalTab] = useState<CodeTab>("curl");
   const activeTab = tab ?? internalTab;
   const setActiveTab = (value: CodeTab) => {
+    if (value !== activeTab) {
+      trackOnboarding({ type: "action", action: "code_tab", option: value });
+      if (value === "mcp") trackOnboarding({ type: "action", action: "mcp_opened", option: "tab" });
+    }
     if (tab === undefined) setInternalTab(value);
     onTabChange?.(value);
   };
+  const copied = (option: string) => () => trackOnboarding({ type: "action", action: "snippet_copied", option });
   const origin = canonicalApiOrigin();
   const mcpUrl = `${origin}/mcp`;
   const code = snippets(origin, apiKey);
@@ -603,28 +631,28 @@ export function CallFromCode({ apiKey, hasKeys, done, agent, fromCode = true, bi
           <TabsTrigger value="mcp">MCP</TabsTrigger>
         </TabsList>
         <TabsContent value="curl" className="flex min-w-0 flex-col gap-3">
-          <CodeBlock code={code.curl} language="terminal" className={SNIPPET} />
+          <CodeBlock code={code.curl} language="terminal" className={SNIPPET} onCopy={copied("curl")} />
           <p className="text-muted-foreground text-[13px]/5">
             Paste it into a terminal — nothing to install.
           </p>
         </TabsContent>
         <TabsContent value="typescript" className="flex min-w-0 flex-col gap-3">
-          <CodeBlock code={code.typescript} filename="agent.mts" language="typescript" className={SNIPPET} />
-          <RunCommand file="agent.mts" command={code.commands.typescript} />
+          <CodeBlock code={code.typescript} filename="agent.mts" language="typescript" className={SNIPPET} onCopy={copied("typescript")} />
+          <RunCommand file="agent.mts" command={code.commands.typescript} onCopy={copied("typescript_command")} />
           <SdkLine install="npm install @camelai/run@^2" />
         </TabsContent>
         <TabsContent value="python" className="flex min-w-0 flex-col gap-3">
-          <CodeBlock code={code.python} filename="agent.py" language="python" className={SNIPPET} />
-          <RunCommand file="agent.py" command={code.commands.python} />
+          <CodeBlock code={code.python} filename="agent.py" language="python" className={SNIPPET} onCopy={copied("python")} />
+          <RunCommand file="agent.py" command={code.commands.python} onCopy={copied("python_command")} />
           <SdkLine install="pip install camelai-run" />
         </TabsContent>
         <TabsContent value="mcp" className="flex min-w-0 flex-col gap-3">
           <div className="flex flex-col gap-1.5">
-            <RunCommand client="Claude Code" command={claudeCodeCommand(mcpUrl)} />
+            <RunCommand client="Claude Code" command={claudeCodeCommand(mcpUrl)} onCopy={copied("mcp_claude_code")} />
             <p className="text-muted-foreground text-[13px]/5">Then open Claude Code and run <code className={MONO}>/mcp</code> to sign in.</p>
           </div>
-          <RunCommand client="Codex" command={`codex mcp add camelrun --url ${mcpUrl} && codex mcp login camelrun`} />
-          <RunCommand client="ChatGPT & Cursor" command={mcpUrl} copyLabel="Copy MCP URL" />
+          <RunCommand client="Codex" command={`codex mcp add camelrun --url ${mcpUrl} && codex mcp login camelrun`} onCopy={copied("mcp_codex")} />
+          <RunCommand client="ChatGPT & Cursor" command={mcpUrl} copyLabel="Copy MCP URL" onCopy={copied("mcp_url")} />
         </TabsContent>
       </Tabs>
       {activeTab !== "mcp" && (
@@ -638,12 +666,12 @@ export function CallFromCode({ apiKey, hasKeys, done, agent, fromCode = true, bi
                 <div className="flex items-center gap-2">
                   <span className="w-20 shrink-0 text-muted-foreground text-[13px]/5">Anthropic</span>
                   <code className={cn(MONO, "min-w-0 flex-1 [overflow-wrap:anywhere]")}>{`${origin}/anthropic`}</code>
-                  <CopyButton value={`${origin}/anthropic`} label="Copy Anthropic baseURL" className="hover:bg-accent shrink-0" />
+                  <CopyButton value={`${origin}/anthropic`} label="Copy Anthropic baseURL" className="hover:bg-accent shrink-0" onCopy={copied("anthropic_base_url")} />
                 </div>
                 <div className="flex items-center gap-2">
                   <span className="w-20 shrink-0 text-muted-foreground text-[13px]/5">OpenAI</span>
                   <code className={cn(MONO, "min-w-0 flex-1 [overflow-wrap:anywhere]")}>{`${origin}/openai/v1`}</code>
-                  <CopyButton value={`${origin}/openai/v1`} label="Copy OpenAI baseURL" className="hover:bg-accent shrink-0" />
+                  <CopyButton value={`${origin}/openai/v1`} label="Copy OpenAI baseURL" className="hover:bg-accent shrink-0" onCopy={copied("openai_base_url")} />
                 </div>
               </div>
             </div>
@@ -664,6 +692,13 @@ const STUCK_MS = 45_000;
 
 function RunListener({ done, agent, fromCode, mcp }: { done: boolean; agent?: AgentSummary; fromCode: boolean; mcp: boolean }) {
   const [stuck, setStuck] = useState(false);
+  const hinted = useRef(false);
+  useEffect(() => {
+    if (stuck && !done && !hinted.current) {
+      hinted.current = true;
+      trackOnboarding({ type: "action", action: "run_wait_hint", option: mcp ? "mcp" : "code" });
+    }
+  }, [stuck, done, mcp]);
   useEffect(() => {
     if (done) return;
     const timer = setTimeout(() => setStuck(true), STUCK_MS);
@@ -697,7 +732,9 @@ function RunListener({ done, agent, fromCode, mcp }: { done: boolean; agent?: Ag
  * `fromCode` (no run was seen arriving, and it isn't the snippet's agent) it only claims the agent ran most recently.
  * `primary` makes Open agent the view's one primary action, as on the finished page.
  */
-export function RunResult({ agent, fromCode = true, primary = false }: { agent: AgentSummary; fromCode?: boolean; primary?: boolean }) {
+export function RunResult({ agent, fromCode = true, primary = false, onOpen }: {
+  agent: AgentSummary; fromCode?: boolean; primary?: boolean; onOpen?: () => void;
+}) {
   const preview = usePreview();
   const previews = useAgentPreviews([agent]);
   const reply = previews[agent.id];
@@ -716,7 +753,7 @@ export function RunResult({ agent, fromCode = true, primary = false }: { agent: 
         variant={primary ? "default" : "outline"}
         size={primary ? "default" : "sm"}
         className="max-sm:ml-6"
-        render={<Link to={`${preview ? "sessions" : "agents"}/${agent.id}`} />}
+        render={<Link to={`${preview ? "sessions" : "agents"}/${agent.id}`} onClick={onOpen} />}
       >
         {preview ? "Open session" : "Open agent"}
       </Button>

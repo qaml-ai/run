@@ -12,8 +12,9 @@ it("keeps console and ops entry JavaScript and module preloads within main's bud
       cwd: dirname(dirname(expect.getState().testPath!)),
       env: { ...process.env, NODE_ENV: "production", AGENT_RELEASE: "build-2056test" },
     });
-    // main at 53c4958c2. Gzip each response separately.
-    for (const [entry, maxFiles, maxGzip] of [["index", 11, 200_310], ["admin", 9, 155_022]] as const) {
+    // main at 53c4958c2, plus Get started tracking in the shell (2026-12-17: a lazy chunk there could reload the page
+    // after a deploy). Gzip each response separately.
+    for (const [entry, maxFiles, maxGzip] of [["index", 11, 200_700], ["admin", 9, 155_022]] as const) {
       const html = readFileSync(join(out, entry + ".html"), "utf8");
       const files = [...html.matchAll(/(?:src|href)="\/console\/(assets\/[^"]+\.js)"/g)].map(match => readFileSync(join(out, match[1])));
       expect(files.length, entry).toBeGreaterThan(0);
