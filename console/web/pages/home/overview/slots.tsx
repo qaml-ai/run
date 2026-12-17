@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   Bar, BarChart, CartesianGrid, DefaultZIndexes, ReferenceArea, ReferenceLine, Text, XAxis, YAxis, ZIndexLayer,
   useActiveTooltipDataPoints, usePlotArea, useXAxisScale, useYAxisScale,
@@ -162,15 +162,29 @@ function Plot({ rows, span, limit, live, agent, label, queueIssue }: {
 }) {
   const [activeKey, setActive] = useState<number>();
   const active = activeKey == null ? undefined : rows.find(row => row.i === activeKey);
-  const data = useMemo(() => rows.map(stack), [rows]);
   const opens = (row?: SlotRow) => !!queueIssue && queuedRow(row);
   const open = (row?: SlotRow) => { if (opens(row)) openDrawer("issue", queueIssue!); };
-  const { max, ticks, cut } = slotScale(rows, limit, span);
-  const labels = slotTicksX(rows, span, Date.now());
-  const now = rows.find(row => row.kind === "now");
-  const unrecorded = rows.filter(row => row.kind === "unrecorded");
-  const dividers = span === "week" ? dayStarts(rows) : [];
-  const grid = ticks.filter(value => value !== limit);
+  // Everything the chart is drawn from keeps its identity until the data changes. Recharts redraws its bars when an
+  // axis or its callbacks change, and a bar redrawn between pointer down and up never gets the click.
+  const latest = useRef({ rows, open });
+  latest.current = { rows, open };
+  const drawn = useMemo(() => {
+    const scale = slotScale(rows, limit, span);
+    const labels = slotTicksX(rows, span, Date.now());
+    return {
+      ...scale, data: rows.map(stack), labels, xTicks: [...labels.keys()],
+      grid: scale.ticks.filter(value => value !== limit), now: rows.find(row => row.kind === "now"),
+      unrecorded: rows.filter(row => row.kind === "unrecorded"), dividers: span === "week" ? dayStarts(rows) : [],
+      margin: { top: TOOLTIP_BAND + (scale.cut ? CUT_ROW : 0), right: 0, bottom: 0, left: 0 },
+    };
+  }, [rows, limit, span]);
+  const { max, ticks, cut, data, labels, xTicks, grid, now, unrecorded, dividers, margin } = drawn;
+  const xTick = useCallback((props: Omit<Parameters<typeof XTick>[0], "label">) => <XTick {...props} label={i => labels.get(i) ?? ""} />, [labels]);
+  const yTick = useCallback((props: Omit<Parameters<typeof AxisTick>[0], "limit">) => <AxisTick {...props} limit={limit} />, [limit]);
+  const click = useCallback((state: { activeLabel?: unknown }) => {
+    const { rows, open } = latest.current;
+    open(rows.find(row => String(row.i) === String(state.activeLabel)));
+  }, []);
   return (
     <div className={cn(opens(active) && "[&_.recharts-surface]:cursor-pointer")}
       onKeyDown={event => {
@@ -180,13 +194,11 @@ function Plot({ rows, span, limit, live, agent, label, queueIssue }: {
         }
       }}>
     <ObsChart config={config} height={HEIGHT} ariaLabel={label} hover="strengthen" lift={cut ? CUT_ROW : 0}>
-      <BarChart data={data} barCategoryGap={GAPS[span]} margin={{ top: TOOLTIP_BAND + (cut ? CUT_ROW : 0), right: 0, bottom: 0, left: 0 }}
-        onClick={state => open(rows.find(row => String(row.i) === String(state.activeLabel)))}>
+      <BarChart data={data} barCategoryGap={GAPS[span]} margin={margin} onClick={click}>
         <CartesianGrid {...gridProps} syncWithTicks={false} horizontalValues={grid.length ? grid : [max * 2]} />
-        <XAxis {...xAxisProps()} dataKey="i" ticks={[...labels.keys()]} interval={0}
-          tick={props => <XTick {...props} label={i => labels.get(i) ?? ""} />} />
+        <XAxis {...xAxisProps()} dataKey="i" ticks={xTicks} interval={0} tick={xTick} />
         <YAxis {...yAxisProps()} width={66} domain={[0, max]} ticks={ticks} interval={0} allowDataOverflow
-          tick={props => <AxisTick {...props} limit={limit} />} />
+          tick={yTick} />
         {dividers.map(i => <ReferenceLine key={i} x={i} position="start" stroke="var(--border)" strokeWidth={1} />)}
         {unrecorded.length > 0 && (
           <ReferenceArea x1={unrecorded[0].i} x2={unrecorded.at(-1)!.i} fill="var(--foreground)" fillOpacity={0.035} stroke="none"

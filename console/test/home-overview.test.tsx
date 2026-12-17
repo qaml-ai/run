@@ -214,11 +214,14 @@ const isPeopleOnly = ({ sql }: SqlRequest) => sql.includes("AS people FROM runs"
 
 const sqlPage = (rows: object[]) => ({ rows, coverage: {}, scope: { tables: ["runs", "outcomes"] } });
 
+function issueImpact(sql: string) {
+  const daily = Object.fromEntries([...sql.matchAll(/AS (d\d+)\b/g)].map(([, day]) => [day, 1]));
+  return { first_ts: new Date(midnight(8)).toISOString(), last_ts: new Date(now - 1).toISOString(), ...daily };
+}
+
 // The Issues list ranks the provider issue first. Overview needs the title matching the failed-run leader's key.
 function issueRows(sql: string) {
-  const daily = Object.fromEntries([...sql.matchAll(/AS (d\d+)\b/g)].map(([, day]) => [day, 1]));
-  const common = { first_ts: new Date(midnight(8)).toISOString(), last_ts: new Date(now - 1).toISOString(),
-    errors: 141, runs: 141, failed_runs: 141, finished_runs: 0, ...daily };
+  const common = { ...issueImpact(sql), errors: 141, runs: 141, failed_runs: 141, finished_runs: 0 };
   return [
     { ...common, issue_key: "model/provider", layer: "model", category: "provider_error", tool_name: "", people: 95 },
     { ...common, issue_key: "refund/timeout", layer: "tool", category: "timeout", tool_name: "create_refund", people: 61 },
@@ -260,6 +263,7 @@ function start(search = "", override?: Override) {
     if (path === "analytics/sql") {
       const { sql } = sqlRequest(init);
       if (sql.startsWith("SELECT issue_key, layer")) return Response.json(sqlPage(issueRows(sql)));
+      if (sql.startsWith("SELECT MIN(a.ts) AS first_ts")) return Response.json(sqlPage([{ ...issueImpact(sql), runs: 7, people: 5 }]));
       if (sql.includes("FROM admission_events AS a") || sql.includes("FROM errors WHERE") || sql.includes("FROM calls WHERE")) {
         return Response.json(sqlPage([]));
       }
@@ -474,8 +478,9 @@ it("renders the 7-day status, cards and live figures and opens the leading issue
   expect(meter().children).toHaveLength(10);
   await waiting.findByText("2 approvals · 1 question · oldest 2 days", {}, followup);
   expect(waiting.getByText("3")).toBeTruthy();
-  const note = await screen.findByText("Some runs had to wait in the last 7 days because all 8 slots were busy, most recently today at 10:59 AM.", {}, followup);
+  const note = await screen.findByText("Some runs had to wait in the last 7 days because all 8 slots were busy (your limit then), most recently today at 10:59 AM.", {}, followup);
   const row = note.parentElement!;
+  expect(row.previousElementSibling?.classList).toContain("lg:grid-cols-[minmax(0,1fr)_minmax(280px,320px)]");
   expect(row.previousElementSibling?.contains(figures)).toBe(true);
   expect(row.previousElementSibling?.contains(screen.getByText("Slots in use"))).toBe(true);
   expect(within(row).getByRole("link", { name: "Raise your limit" }).getAttribute("href")).toBe("/console/settings/billing?from=limit");
@@ -573,7 +578,7 @@ it("filters the two live figures, omits account issues and spend pace, and ignor
   expect(status().textContent).not.toContain("failed runs were one issue");
   expect(requests("issues")).toHaveLength(0);
   expect(card("Running now").getByText("2").textContent).toBe("2");
-  expect(card("Running now").getByText("support-agent · 4 of 10 slots in use across all agents")).toBeTruthy();
+  expect(card("Running now").getByText("support-agent · all agents: 4 of 10")).toBeTruthy();
   expect(await screen.findByText("2 now", {}, followup)).toBeTruthy();
   expect(screen.getByText("Other agents")).toBeTruthy();
   expect(meter().querySelectorAll(".bg-chart-1")).toHaveLength(2);
@@ -603,7 +608,7 @@ it("switches from a picked day to Today with independent comparison bounds and c
   expect(status().textContent).toContain("22 of the 27 failed runs hit create_refund timeouts.");
   expect(status().textContent).not.toContain("61 people hit");
   await card("Spend").findByText("Spend on failed runs", {}, followup);
-  await screen.findByText("Some runs had to wait on Dec 12 because all 8 slots were busy, most recently at 10:59 AM.", {}, followup);
+  await screen.findByText("Some runs had to wait on Dec 12 because all 8 slots were busy (your limit then), most recently at 10:59 AM.", {}, followup);
   expect(screen.queryByText(/Runs are waiting for a free slot now/)).toBeNull();
   expect(linkFor("Runs").getAttribute("href")).toBe("/console/usage?day=2026-12-12");
   const windows = () => summaryReads(requests).filter(({ params }) => !params.has("status") && !params.has("goalHit"))
@@ -717,8 +722,7 @@ it("deduplicates scoped sessions and counts eligible people in one query per win
   await waitFor(() => expect(chart.querySelectorAll(".recharts-line-dots rect")).toHaveLength(6), followup);
   expect(chart.querySelector(".recharts-line-curve")?.getAttribute("d")?.match(/M/g)).toHaveLength(2);
   fireEvent.focus(chart);
-  const first = await card("Goals reached").findByText("Dec 8 · 14% · 70 of 500 people", {}, followup);
-  expect(first.nextElementSibling?.textContent).toBe("usually 10%–30%");
+  await expectDailyTooltip(chart, "Dec 8 · 14% · 70 of 500 people", "usually 10%–30%");
   expect(summaryReads(requests).some(({ params }) => params.has("agent"))).toBe(false);
 });
 
@@ -767,6 +771,16 @@ const opacities = (chart: Element) => bars(chart).map(bar => bar.getAttribute("o
 const dots = (chart: Element) => [...chart.querySelectorAll(".recharts-line-dots rect")];
 const usualBand = (chart: Element) => chart.querySelector('[fill-opacity="0.065"]');
 
+function expectDailyTooltip(chart: Element, first: string, usual?: string) {
+  const wrapper = chart.closest(".recharts-wrapper")!;
+  return waitFor(() => {
+    const lines = wrapper.querySelectorAll("[data-tooltip-above] > div > div");
+    expect(Array.from(lines, line => line.textContent)).toEqual(usual ? [first, usual] : [first]);
+    expect(Array.from(lines[0].querySelectorAll("span.whitespace-nowrap"), part => part.textContent)).toEqual(first.split(" · "));
+    if (usual) expect(lines[1].classList).toContain("text-muted-foreground");
+  }, followup);
+}
+
 it("keeps the 30-day chart context, highlights the picked day and includes each usual band", async () => {
   const requests = start("&range=30d&agent=support-agent&day=2026-12-12");
   for (const title of metrics) {
@@ -790,8 +804,12 @@ it("keeps the 30-day chart context, highlights the picked day and includes each 
   expect(dailySql(requests)[0].sql).toContain("definition_slug = 'support-agent'");
   const goal = screen.getByLabelText("Goals reached");
   fireEvent.mouseMove(goal.closest(".recharts-wrapper")!, { clientX: 234, clientY: 75 });
-  await screen.findByText("Today so far · 11% · 70 of 640 people", {}, followup);
-  fireEvent.click(goal.querySelector(".recharts-active-dot rect")!);
+  await expectDailyTooltip(goal, "Today · 11% · 70 of 640 people");
+  const active = [...goal.querySelectorAll(".recharts-active-dot rect")];
+  expect(active.map(rect => ["width", "height", "fill"].map(key => rect.getAttribute(key)))).toEqual([
+    ["12", "12", "var(--card)"], ["8", "8", "var(--foreground)"],
+  ]);
+  fireEvent.click(active[1]);
   expect(location.pathname + location.search).toBe("/console/outcomes?range=30d&agent=support-agent&day=2026-12-14");
 }, 20_000);
 
@@ -807,10 +825,7 @@ it("shows usual ranges in all four tooltips, draws the goal rate on two ticks an
     const chart = await screen.findByLabelText(title, {}, followup);
     expect(usualBand(chart)).toBeNull();
     fireEvent.focus(chart);
-    const first = await card(title).findByText("Dec 8 · " + tip, {}, followup);
-    expect(first.parentElement?.childElementCount).toBe(2);
-    expect(first.nextElementSibling?.textContent).toBe(usual);
-    expect(first.nextElementSibling?.classList).toContain("text-muted-foreground");
+    await expectDailyTooltip(chart, "Dec 8 · " + tip, usual);
     fireEvent.blur(chart);
   }
   const goal = screen.getByLabelText("Goals reached");
@@ -824,7 +839,7 @@ it("shows usual ranges in all four tooltips, draws the goal rate on two ticks an
 
 it("keeps Today full, mutes the six context days and excludes usual ranges from partial-day tooltips", async () => {
   const requests = start("&range=today");
-  await screen.findByText("Some runs had to wait today because all 8 slots were busy, most recently at 10:59 AM.", {}, followup);
+  await screen.findByText("Some runs had to wait today because all 8 slots were busy (your limit then), most recently at 10:59 AM.", {}, followup);
   const tips = {
     "Runs": "1,344 runs",
     "Spend": "$171.43 · $1.71 failed",
@@ -851,8 +866,7 @@ it("keeps Today full, mutes the six context days and excludes usual ranges from 
       await waitFor(() => expect(opacities(chart)).toEqual(highlighted(0)), followup);
     }
     fireEvent.mouseMove(wrapper, { clientX: 225, clientY: 88 });
-    const line = await screen.findByText("Today so far · " + tip, {}, followup);
-    expect(line.nextElementSibling).toBeNull();
+    await expectDailyTooltip(chart, "Today · " + tip);
     expect(tooltip.style.transform).toMatch(/, 26px\)$/);
     fireEvent.mouseLeave(wrapper);
     if (!goals) await waitFor(() => expect(opacities(chart)).toEqual(highlighted(6)), followup);
@@ -873,13 +887,11 @@ it("omits usual ranges for short history, formats fractional ticks and picks a S
   });
   const goal = await screen.findByLabelText("Goals reached", {}, followup);
   fireEvent.focus(goal);
-  const goalLine = await screen.findByText("Dec 8 · 0% · 1 of 640 people", {}, followup);
-  expect(goalLine.nextElementSibling).toBeNull();
+  await expectDailyTooltip(goal, "Dec 8 · 0% · 1 of 640 people");
   expect(Array.from(goal.querySelectorAll(".recharts-yAxis-tick-labels text"), el => el.textContent)).toEqual(["0.5%", "1%"]);
   const spend = await screen.findByLabelText("Spend", {}, followup);
   fireEvent.focus(spend);
-  const spendLine = await screen.findByText("Dec 8 · $171.43 · $1.71 failed", {}, followup);
-  expect(spendLine.nextElementSibling).toBeNull();
+  await expectDailyTooltip(spend, "Dec 8 · $171.43 · $1.71 failed");
   fireEvent.click(bars(spend)[5]);
   expect(location.pathname + location.search).toBe("/console/spend?agent=support-agent&day=2026-12-13");
 });
@@ -914,6 +926,31 @@ it("keeps a live team queue visible under an agent filter even without a histori
   await screen.findByText("2 now", {}, followup);
   expect(screen.getByText("Runs are waiting for a free slot now: all 10 slots are busy.")).toBeTruthy();
   expect(screen.getByRole("link", { name: "Raise your limit" }).getAttribute("href")).toBe("/console/settings/billing?from=limit");
+});
+
+it.each(["before pointer down", "between pointer down and up"])("opens the queue issue when the chart takes focus %s", async when => {
+  vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(1032);
+  vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(252);
+  start();
+  const nowLabel = await screen.findByText("4 now", {}, followup);
+  const chart = nowLabel.closest('[role="application"]')!;
+  const queued = () => chart.querySelector<SVGPathElement>('.recharts-bar-rectangle path[fill="var(--color-queued)"]')!;
+  const centre = (axis: string, size: string) => Number(queued().getAttribute(axis)) + Number(queued().getAttribute(size)) / 2;
+  const point = { clientX: centre("x", "width"), clientY: centre("y", "height"), pointerType: "mouse" };
+  if (when === "before pointer down") fireEvent.focus(chart);
+  fireEvent.pointerOver(queued(), point);
+  fireEvent.mouseMove(chart.closest(".recharts-wrapper")!, point);
+  await screen.findByText("Opens the queue issue", {}, followup);
+  // Keep the original event target. Finding the bar again after focus would mask a lost click.
+  const bar = queued();
+  fireEvent.pointerDown(bar, point);
+  expect(bar.isConnected).toBe(true);
+  if (when === "between pointer down and up") fireEvent.focus(chart);
+  expect.soft(bar.isConnected, "The pressed bar must survive focus").toBe(true);
+  fireEvent.pointerUp(bar, point);
+  fireEvent.click(bar, point);
+  await expect.poll(() => new URLSearchParams(location.search).get("issue")).toBe("admission:queued");
+  await screen.findByRole("dialog", { name: "5 people waited for a free slot" }, followup);
 });
 
 it("freezes through overlapping hover and focus without polling unchanged waiting sessions", async () => {
@@ -1105,7 +1142,8 @@ it("shows the large-capacity meter and empty waiting copy, then holds neither va
   expect(queued.parentElement?.textContent).toBe("45 slots free · 2 queued");
   expect(queued.classList).toContain("text-foreground");
   expect(meter().querySelector<HTMLElement>(".bg-chart-1")?.style.width).toBe("25%");
-  expect(screen.getByText("Runs paused on an approval or a question show up here.")).toBeTruthy();
+  expect(card("Waiting for an answer").getByText("None right now")).toBeTruthy();
+  expect(screen.queryByText(/Runs are waiting for a free slot now/)).toBeNull();
   fail = true;
   await act(() => refreshAgentIndex());
   for (const name of ["Running now", "Waiting for an answer"]) {

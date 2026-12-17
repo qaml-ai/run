@@ -1,6 +1,6 @@
 import { cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { TONES } from "@/components/obs/chart";
+import { TONES, TOOLTIP_BAND } from "@/components/obs/chart";
 import { rangeWindow, type HomeState } from "@/lib/home-state";
 import { SlotsChart, useSlots } from "@/pages/home/overview/slots";
 import {
@@ -83,7 +83,7 @@ it.each([
   expect(rows[count - 1]).toMatchObject({ kind: "past", soFar: true, running: 7, start, end: now });
   expect(rows[count]).toMatchObject({ kind: "now", at: now, start: now, end: now, nowRunning: 10, nowQueued: 3, top: 13 });
   expect(rows[count].barScale).toBe(barScale);
-  if (span === "month") expect(slotTooltip(rows[count - 1], span, 10)).toBe("Today so far · busiest: 7 running");
+  if (span === "month") expect(slotTooltip(rows[count - 1], span, 10)).toBe("Today so far · at its busiest, 7 running");
 });
 
 it("aligns agent shares on the team grid, caps each share at running and keeps the team's queue", () => {
@@ -93,8 +93,8 @@ it("aligns agent shares on the team grid, caps each share at running and keeps t
   expect(rows.slice(0, 3).map(row => row.mine)).toEqual([3, 2, 0]);
   expect(rows[1]).toMatchObject({ running: 10, queued: 6, top: 16 });
   expect(rows[3]).toMatchObject({ nowRunning: 4, nowMine: 4, top: 4 });
-  expect(slotTooltip(rows[1], "week", 10, agent)).toBe("Dec 8, 1–2 AM · busiest: 10 running · 6 queued · 2 from support-agent");
-  expect(slotTooltip(rows[3], "week", 10, agent)).toBe("Now, 3:00 AM · 4 running · 4 from support-agent");
+  expect(slotTooltip(rows[1], "week", 10, agent)).toBe("Dec 8, 1–2 AM · at its busiest, 10 running (2 support-agent) · 6 queued");
+  expect(slotTooltip(rows[3], "week", 10, agent)).toBe("Now, 3:00 AM · 4 running (4 support-agent)");
 });
 
 it("leaves headroom above the limit and shows the full queue even on a single very busy day", () => {
@@ -154,8 +154,8 @@ it("formats past, unrecorded, now and ahead rows and distinguishes the limit at 
   const rows = slotRows({ span: "day", since: dec(14), until: now, live, buckets: [
     bucket(dec(14, 10), 8, { end: dec(14, 10, 15), queued: 3, limit: 8 }),
   ] });
-  expect(slotTooltip(rows[40], "day", 10)).toBe("Today, 10:00–10:15 AM · busiest: 8 running · 3 queued · limit 8 then");
-  expect(slotTooltip(rows[40], "day", 8)).toBe("Today, 10:00–10:15 AM · busiest: 8 running · 3 queued");
+  expect(slotTooltip(rows[40], "day", 10)).toBe("Today, 10:00–10:15 AM · at its busiest, 8 running · 3 queued · limit 8 then");
+  expect(slotTooltip(rows[40], "day", 8)).toBe("Today, 10:00–10:15 AM · at its busiest, 8 running · 3 queued");
   expect(slotTooltip(rows[41], "day", 10)).toBe("Today, 10:15–10:30 AM · not recorded");
   expect(slotTooltip(rows[60], "day", 10)).toBe("Now, 3:05 PM · 4 running");
   expect(slotTooltip(rows[61], "day", 10)).toBe("");
@@ -227,7 +227,7 @@ function history(buckets: SlotBucket[], availableSince = dec(8), untilExclusive 
 
 function mockHistory(reply: (params: URLSearchParams) => Response | Promise<Response>) {
   vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(1032);
-  vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(236);
+  vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(252);
   const match = window.matchMedia;
   vi.spyOn(window, "matchMedia").mockImplementation(query => ({ ...match(query), matches: query.includes("reduced-motion") }));
   const requests: URLSearchParams[] = [];
@@ -256,7 +256,9 @@ it.each(["concurrency", "rate_limit"] as const)("checks the team's %s queue for 
 it("reserves space for the headline and chart while slot history is loading", () => {
   mockHistory(() => new Promise<Response>(() => {}));
   const { container } = render(<Chart state={state()} live={live} />);
-  expect(screen.getByRole("heading", { name: "Slots in use" })).toBeTruthy();
+  const title = screen.getByRole("heading", { name: "Slots in use" });
+  expect(title.classList).toContain("text-[14px]/5");
+  expect(title.classList).toContain("font-medium");
   expect(container.querySelectorAll('[data-slot="skeleton"]')).toHaveLength(2);
   expect(screen.queryByRole("application")).toBeNull();
   expect(screen.queryByText("Try again")).toBeNull();
@@ -302,6 +304,11 @@ function hover(chart: Element, bar: SVGPathElement) {
 
 const pointer = (chart: Element) => chart.closest('[class~="[&_.recharts-surface]:cursor-pointer"]');
 
+function expectTooltip(chart: Element, text: string) {
+  const wrapper = chart.closest(".recharts-wrapper")!;
+  return waitFor(() => expect(wrapper.querySelector("[data-tooltip-above]")?.textContent).toBe(text));
+}
+
 it("marks uncovered time, labels now, and shows the queue key and the hovered hour's figures", async () => {
   const start = dec(14, 14);
   mockHistory(() => history([
@@ -311,21 +318,25 @@ it("marks uncovered time, labels now, and shows the queue key and the hovered ho
   render(<Chart state={state()} live={live} limit={10} />);
   await screen.findByText("4 now");
   const chart = screen.getByRole("application");
+  expect(chart.closest<HTMLElement>('[data-slot="chart"]')?.style.height).toBe("252px");
+  expect(Number(chart.querySelector("clipPath rect")!.getAttribute("y"))).toBe(TOOLTIP_BAND);
   expect(screen.getByText("Running")).toBeTruthy();
   expect(screen.getByText("Queued")).toBeTruthy();
   expect(screen.getByText("Not recorded")).toBeTruthy();
   expect(chart.querySelector('.recharts-reference-area path[fill-opacity="0.035"]')).toBeTruthy();
   const point = hover(chart, segment(chart, "queued"));
-  const line = await screen.findByText("Today, 2–3 PM · busiest: 8 running · 3 queued · limit 8 then");
-  expect(line.closest("[data-tooltip-above]")).toBeTruthy();
-  expect(chart.querySelector(".recharts-tooltip-cursor")).toBeNull();
-  expect(line.textContent).not.toContain("Click to open");
+  await expectTooltip(chart, "Today, 2–3 PM · at its busiest, 8 running · 3 queued · limit 8 then");
+  const cursor = chart.querySelector(".recharts-tooltip-cursor")!;
+  expect(cursor.getAttribute("fill")).toBe(TONES.ink);
+  expect(cursor.getAttribute("fill-opacity")).toBe("0.04");
+  const centre = Number(cursor.getAttribute("x")) + Number(cursor.getAttribute("width")) / 2;
+  expect(centre).toBeCloseTo(point.clientX, 0);
   expect(pointer(chart)).toBeNull();
   fireEvent.click(segment(chart, "queued"), point);
   fireEvent.keyDown(chart, { key: "Enter" });
   expect(openDrawer).not.toHaveBeenCalled();
   hover(chart, segment(chart, "nowRest"));
-  await screen.findByText("Now, 3:05 PM · 4 running");
+  await expectTooltip(chart, "Now, 3:05 PM · 4 running");
 });
 
 it("opens the queue issue by clicking a queued bar, including now, and leaves other bars alone", async () => {
@@ -335,25 +346,48 @@ it("opens the queue issue by clicking a queued bar, including now, and leaves ot
   render(<Chart state={state()} live={{ running: 10, queued: 2 }} />);
   const chart = await screen.findByRole("application");
   const point = hover(chart, segment(chart, "rest"));
-  await screen.findByText("Dec 8, 12–1 AM · busiest: 5 running");
+  await expectTooltip(chart, "Dec 8, 12–1 AM · at its busiest, 5 running");
   expect(pointer(chart)).toBeNull();
-  expect(screen.queryByText(/Click to open/)).toBeNull();
+  expect(screen.queryByText(/Opens the queue issue/)).toBeNull();
   fireEvent.click(chart, point);
   expect(openDrawer).not.toHaveBeenCalled();
 
   for (const [key, text] of [
-    ["queued", "Dec 8, 1–2 AM · busiest: 10 running · 3 queued"],
+    ["queued", "Dec 8, 1–2 AM · at its busiest, 10 running · 3 queued"],
     ["nowQueued", "Now, 3:05 PM · 10 running · 2 queued"],
   ]) {
     const position = hover(chart, segment(chart, key));
-    const line = await screen.findByText(text);
-    expect(line.textContent).toBe(text + " · Click to open the queue issue");
+    await expectTooltip(chart, text + " · Opens the queue issue");
     await waitFor(() => expect(pointer(chart)).toBeTruthy());
     fireEvent.click(segment(chart, key), position);
     await waitFor(() => expect(openDrawer).toHaveBeenCalledWith("issue", queue.key));
     expect(openDrawer).toHaveBeenCalledTimes(1);
     openDrawer.mockClear();
   }
+});
+
+it("keeps the past and live bar nodes when a parent supplies equal live values again", async () => {
+  const requests = mockHistory(params => history(params.has("agent")
+    ? [bucket(dec(8), 2)] : [{ ...full(dec(8)), queued: 3 }]));
+  const values = { running: 10, queued: 2, mine: 4 };
+  const home = state("7d", agent);
+  const view = render(<Chart state={home} live={values} />);
+  await screen.findByText("4 now");
+  const paths = () => view.container.querySelectorAll(".recharts-bar-rectangle path");
+  const before = paths();
+  expect(before).toHaveLength(6);
+  view.rerender(<Chart state={home} live={{ ...values }} />);
+  const after = paths();
+  expect(after).toHaveLength(before.length);
+  expect(requests).toHaveLength(2);
+  const replaced = Array.from(before).filter((path, i) => after[i] !== path);
+  expect.soft(replaced.map(path => path.getAttribute("fill"))).toEqual([]);
+
+  view.rerender(<Chart state={home} live={{ ...values, mine: 5 }} />);
+  await screen.findByText("5 now");
+  const chart = screen.getByRole("application");
+  hover(chart, segment(chart, "nowMine"));
+  await expectTooltip(chart, "Now, 3:05 PM · 10 running (5 support-agent) · 2 queued");
 });
 
 it("opens a one-off queue issue with Enter only while the queued category is focused", async () => {
@@ -363,16 +397,16 @@ it("opens a one-off queue issue with Enter only while the queued category is foc
   render(<Chart state={state()} live={live} />);
   const chart = await screen.findByRole("application");
   fireEvent.focus(chart);
-  await screen.findByText("Dec 8, 12–1 AM · busiest: 5 running");
+  await expectTooltip(chart, "Dec 8, 12–1 AM · at its busiest, 5 running");
   fireEvent.keyDown(chart, { key: "Enter" });
   expect(openDrawer).not.toHaveBeenCalled();
   fireEvent.keyDown(chart, { key: "ArrowRight" });
-  await screen.findByText(/Click to open the queue issue/);
+  await screen.findByText(/Opens the queue issue/);
   fireEvent.keyDown(chart, { key: "Enter" });
   expect(openDrawer).toHaveBeenCalledWith("issue", queue.key);
   fireEvent.keyDown(chart, { key: "ArrowLeft" });
-  await screen.findByText("Dec 8, 12–1 AM · busiest: 5 running");
-  expect(screen.queryByText(/Click to open/)).toBeNull();
+  await expectTooltip(chart, "Dec 8, 12–1 AM · at its busiest, 5 running");
+  expect(screen.queryByText(/Opens the queue issue/)).toBeNull();
   fireEvent.keyDown(chart, { key: "Enter" });
   expect(openDrawer).toHaveBeenCalledTimes(1);
 });
@@ -399,14 +433,14 @@ it("reads team and agent history separately and stacks the agent's share within 
   expect(height("nowRest")).toBeCloseTo(6 * unit);
   expect(height("nowQueued")).toBeCloseTo(2 * unit);
   hover(chart, segment(chart, "mine"));
-  await screen.findByText("Dec 8, 12–1 AM · busiest: 10 running · 3 queued · 2 from support-agent");
+  await expectTooltip(chart, "Dec 8, 12–1 AM · at its busiest, 10 running (2 support-agent) · 3 queued");
   const fills = Array.from(chart.querySelectorAll(".recharts-bar-rectangle path"), bar => bar.getAttribute("fill"));
   expect(fills).toEqual([
     TONES.strong, TONES.mid, "var(--color-queued)", "var(--color-nowMine)", "var(--color-nowRest)", "var(--color-nowQueued)",
   ]);
   expect(chart.querySelector('.recharts-bar-rectangle path[opacity="0.35"]')).toBeNull();
   hover(chart, segment(chart, "nowRest"));
-  await screen.findByText("Now, 3:05 PM · 10 running · 2 queued · 4 from support-agent");
+  await expectTooltip(chart, "Now, 3:05 PM · 10 running (4 support-agent) · 2 queued");
 });
 
 it("fetches a picked past day in quarters without adding the live bar", async () => {
@@ -417,6 +451,37 @@ it("fetches a picked past day in quarters without adding the live bar", async ()
     { since: String(dec(12)), until: String(dec(13) - 1), bucketMs: String(quarter) },
   ]);
   expect(screen.queryByText("4 now")).toBeNull();
+});
+
+it("leaves a 16px row for a cut queue label below the lifted tooltip", async () => {
+  mockHistory(() => history([
+    bucket(dec(10, 10), 4), bucket(dec(11, 10), 5), bucket(dec(12, 10), 10, { queued: 44 }),
+  ]));
+  render(<Chart state={state()} live={live} />);
+  const chart = await screen.findByRole("application");
+  const plotY = Number(chart.querySelector("clipPath rect")!.getAttribute("y"));
+  expect(plotY).toBe(TOOLTIP_BAND + 16);
+  const label = await screen.findByText("44");
+  expect(Number(label.closest("text")?.getAttribute("y"))).toBe(plotY - 3);
+  const tooltip = chart.closest(".recharts-wrapper")!.querySelector<HTMLElement>(".recharts-tooltip-wrapper")!;
+  vi.spyOn(tooltip, "offsetWidth", "get").mockReturnValue(320);
+  vi.spyOn(tooltip, "offsetHeight", "get").mockReturnValue(26);
+  hover(chart, segment(chart, "queued"));
+  await expectTooltip(chart, "Dec 12, 10–11 AM · at its busiest, 10 running · 44 queued");
+  expect(tooltip.style.transform).toContain(`, ${plotY - 4 - 16}px)`);
+});
+
+it("leaves 18% on either side of month bars and makes the live bar half as wide", async () => {
+  mockHistory(() => history([bucket(nov15, 6, { end: nov15 + day })], nov15));
+  render(<Chart state={state("30d")} live={live} />);
+  const chart = await screen.findByRole("application");
+  const plot = chart.querySelector("clipPath rect")!;
+  const band = Number(plot.getAttribute("width")) / 31;
+  const past = segment(chart, "rest");
+  expect(Number(past.getAttribute("x")) - Number(plot.getAttribute("x"))).toBeCloseTo(band * .18);
+  const width = Math.round(band * (1 - 2 * .18));
+  expect(Number(past.getAttribute("width"))).toBe(width);
+  expect(Number(segment(chart, "nowRest").getAttribute("width"))).toBe(width / 2);
 });
 
 it("reads the month's hours in adjacent pages for the most frequent hour at the limit", async () => {
