@@ -9,7 +9,7 @@ import { shortHash, versionWindow, type AgentVersion, type AgentVersions } from 
 import { isAnalyticsUnavailable, useRead, type ApiError } from "@/lib/client/request";
 import { summarizeRuns } from "@/lib/client/runs";
 import type { RunsSummary } from "@/lib/client/types";
-import { compareRates, describeChange, openConfigChange, useChangeDetail, type Moved } from "@/lib/config-changes";
+import { compareRates, describeChange, openConfigChange, perDayText, useChangeDetail, type Moved } from "@/lib/config-changes";
 import { formatAgo, formatCount, formatDayLabel, formatPercent, formatRunCost } from "@/lib/time-words";
 import { cn } from "@/lib/utils";
 import { dayInSentence, formatReply, Head, Section, Unavailable } from "./parts";
@@ -92,7 +92,7 @@ function Row({ version, index, previous, stat, before, moved, loading, names, ea
         </TableCell>
       ) : (
         <>
-          <TableCell numeric>{formatCount(Math.round(totals.runs / stat!.days))}</TableCell>
+          <TableCell numeric>{perDayText(totals.runs / stat!.days)}</TableCell>
           <TableCell numeric><FailureRate value={rate(stat)} before={before} moved={moved} /></TableCell>
           <TableCell numeric>{formatReply(totals.durationMs.p50) ?? <EmptyCell />}</TableCell>
           <TableCell numeric>{formatRunCost(totals.costUsd / totals.runs)}</TableCell>

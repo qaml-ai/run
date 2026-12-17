@@ -137,7 +137,8 @@ export function useChangeDetail(agent: string, next?: AgentVersion, previous?: A
 }
 
 const pct = (n: number) => formatPercent(n, 1);
-const perDayText = (n: number) => (n < 10 ? n.toFixed(1).replace(/\.0$/, "") : formatCount(Math.round(n)));
+/** A count a day: one decimal under ten ("5.7"), whole numbers above ("921"). The table and drawer share it. */
+export const perDayText = (n: number) => (n < 10 ? n.toFixed(1).replace(/\.0$/, "") : formatCount(Math.round(n)));
 
 /**
  * One plain sentence on the failure rate, then what drove it: the same words on the agent page and in Compare runs.

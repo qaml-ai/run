@@ -99,12 +99,17 @@ function useCells({ days, span, recordedSince, today }: Pick<ActivityGridProps, 
   }, [days, span, recordedSince, today]);
 }
 
-/** Above the day, kept inside the grid's frame: it hangs left near the right edge and right near the left edge. */
-function Tooltip({ text, at }: { text: string; at: { x: number; y: number; width: number } }) {
-  const edge = at.x > at.width - 140 ? "-translate-x-[calc(100%-12px)]" : at.x < 140 ? "-translate-x-3" : "-translate-x-1/2";
+/**
+ * Above the day, kept inside the grid's frame: near the right edge its right side lines up with the day's, near the
+ * left edge its left side does, and elsewhere it centres on the day.
+ */
+function Tooltip({ text, at }: { text: string; at: { x: number; y: number; width: number; half: number } }) {
+  const style = at.x > at.width - 140 ? { right: at.width - at.x - at.half, top: at.y }
+    : at.x < 140 ? { left: at.x - at.half, top: at.y } : { left: at.x, top: at.y };
   return (
-    <div role="tooltip" style={{ left: at.x, top: at.y }}
-      className={cn("border-border bg-popover text-popover-foreground pointer-events-none absolute z-10 w-max -translate-y-full border px-2 py-1 text-xs/4 whitespace-nowrap shadow-md dark:border-strong/40", edge)}>
+    <div role="tooltip" style={style}
+      className={cn("border-border bg-popover text-popover-foreground pointer-events-none absolute z-10 w-max -translate-y-full border px-2 py-1 text-xs/4 whitespace-nowrap shadow-md dark:border-strong/40",
+        "left" in style && at.x >= 140 && "-translate-x-1/2")}>
       {text}
     </div>
   );
@@ -116,7 +121,7 @@ export function ActivityGrid({ days, span, onPickDay, label, recordedSince, pick
   const { cells, weeks, start } = useCells({ days, span, recordedSince, today });
   const shape = useMemo(() => activityShape(days), [days]);
   const frame = useRef<HTMLDivElement>(null);
-  const [hover, setHover] = useState<{ text: string; at: { x: number; y: number; width: number } }>();
+  const [hover, setHover] = useState<{ text: string; at: { x: number; y: number; width: number; half: number } }>();
   const firstFocus = cells.findIndex(c => c.date === (picked ?? today));
   const [focus, setFocus] = useState(firstFocus);
   const year = span === "year";
@@ -127,7 +132,7 @@ export function ActivityGrid({ days, span, onPickDay, label, recordedSince, pick
     if (!box) return;
     setHover({
       text: tip(cells[index], today, marks?.[cells[index].date]),
-      at: { x: rect.left - box.left + rect.width / 2, y: rect.top - box.top - 6, width: box.width },
+      at: { x: rect.left - box.left + rect.width / 2, y: rect.top - box.top - 6, width: box.width, half: rect.width / 2 },
     });
   }
 

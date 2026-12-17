@@ -4,7 +4,7 @@ import { EmptyCell, Table, TableBody, TableCell, TableMeta, TableRow } from "@/c
 import { localDay, shortHash, useAgentVersions } from "@/lib/client/agents";
 import { isAnalyticsUnavailable } from "@/lib/client/request";
 import type { Bounds, SummaryEntry } from "@/lib/client/types";
-import { agentPath, describeChange, errorWords, parseChangeKey, useChangeDetail, versionSide, type ChangeDetail, type VersionSide } from "@/lib/config-changes";
+import { agentPath, describeChange, perDayText, errorWords, parseChangeKey, useChangeDetail, versionSide, type ChangeDetail, type VersionSide } from "@/lib/config-changes";
 import { openDrawer } from "@/lib/drawers";
 import { formatClock, formatCount, formatDayLabel, formatDayRange, formatRunCost } from "@/lib/time-words";
 import { CopyAsPrompt } from "../copy-as-prompt";
@@ -13,10 +13,7 @@ import { InlineLink } from "../inline-link";
 
 const HOUR = 3_600_000;
 const reply = (ms: number | null | undefined) => ms == null ? undefined : ms < 60_000 ? `${(ms / 1000).toFixed(1)}s` : `${(ms / 60_000).toFixed(1)} min`;
-const perDay = (n: number, days: number) => {
-  const value = n / days;
-  return value < 10 ? value.toFixed(1).replace(/\.0$/, "") : formatCount(Math.round(value));
-};
+const perDay = (n: number, days: number) => perDayText(n / days);
 const plural = (n: number, one: string) => `${formatCount(Math.round(n))} ${Math.round(n) === 1 ? one : one + "s"}`;
 const capital = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
 
