@@ -24,7 +24,7 @@ import { formatClock, formatCount, formatDayLabel, formatPercent, formatRunCost 
 import { cn } from "@/lib/utils";
 import { formatStepTook, formatTook, fromRun, isHandedOff, runReason } from "./run-list";
 import { buildRunSteps, type RunSteps, type StepRow } from "./run-steps";
-import { RunStatusWord } from "./run-table";
+import { RunReason, RunStatusWord } from "./run-table";
 import {
   ActionsSkeleton, Code, DrawerMessage, DrawerSkeleton, Dots, MetaSkeleton, promptLead, RetryButton, whenPhrase,
 } from "./shared";
@@ -76,7 +76,10 @@ export function RunDrawer({ value: runId }: { value: string }) {
   if (notFound) {
     return (
       <ObsDrawer title="Run not found">
-        <DrawerMessage>
+        <DrawerMessage action={!direct && <RetryButton onClick={() => {
+          void byId.reload();
+          void located.reload();
+        }} />}>
           {direct ? <>No run <Code>{runId}</Code> in this session. It may have been deleted with its session.</>
             : <>No run has the ID <Code>{runId}</Code>. Check the link: a run that just started can take a moment to show up.</>}
         </DrawerMessage>
@@ -110,34 +113,38 @@ export function RunDrawer({ value: runId }: { value: string }) {
   const person = run.actor || known?.run?.personId;
   const personValue = known?.run?.personId || run.actor;
   const handedOff = run.handedOff ?? known?.run?.handedOff;
-  // Named by what the person asked; without a message, by the person.
+  const handed = isHandedOff({ status: run.status, handedOff });
+  // Named by what the person asked, in their quotes; without a message, by the person.
   const message = run.title || model.title;
-  const title = message ? cut(message, TITLE_MAX)
-    : person ? `Run for ${person}` : `Run on ${agent || "an agent"}, ${when(run.startedAt)}`;
+  const said = message && cut(message, TITLE_MAX);
+  const titleText = said ? `“${said}”` : person ? `Run for ${person}` : `Run on ${agent || "an agent"}, ${when(run.startedAt)}`;
+  const title = said ? <><span aria-hidden="true" className="-ml-[0.36em]">“</span>{said}<span aria-hidden="true">”</span></> : titleText;
   const { inputTokens, outputTokens, cacheReadTokens = 0 } = run.usage;
   const cached = inputTokens > 0 && cacheReadTokens > 0 ? ` (${formatPercent(cacheReadTokens / inputTokens)} cached)` : "";
   const prompt = `${promptLead(me.data?.name)} run ${runId}${session ? ` in session ${session}` : ""}${person ? ` for ${person}` : ""}. `
-    + "Walk me through each step, say where it went wrong and why, and what it cost.";
+    + (handed
+      ? "It ended with the agent handing the person to our team. Walk me through each step, say why it handed off, whether it should have, and what it cost."
+      : "Walk me through each step, say where it went wrong and why, and what it cost.");
   const issues = [...new Set((errors.data ?? []).map(error => error.issueKey).filter(Boolean))];
-  // The same words the lists use for this run.
-  const reason = runReason({
-    ...(known?.run ? fromRun(known.run) : {
-      id: runId, sessionId: session ?? "", agent: agent ?? "", personId: "", actor: run.actor ?? "", startedAt: run.startedAt,
-      durationMs: model.durationMs, costUsd: run.usage.costUsd, errorCode: run.error?.code ?? null,
-      errorCategory: steps.data?.steps.find(step => step.kind === "tool" && !step.ok)?.errorCategory || null,
-      errorSummary: run.error?.message ?? null,
-      failedTools: [...new Set(run.toolSteps.filter(step => !step.ok).map(step => step.name))],
-    }),
-    status: run.status, handedOff,
-  });
+  // The same words the lists use for this run. A pasted link learns its failed tools from analytics.
+  const failedSteps = steps.data?.steps.filter(step => step.kind === "tool" && !step.ok);
+  const listed = known?.run ? fromRun(known.run) : {
+    id: runId, sessionId: session ?? "", agent: agent ?? "", personId: "", actor: run.actor ?? "", startedAt: run.startedAt,
+    durationMs: model.durationMs, costUsd: run.usage.costUsd, errorCode: run.error?.code ?? null,
+    errorCategory: failedSteps?.[0]?.errorCategory || null, errorSummary: run.error?.message || null,
+    failedTools: [...new Set(run.toolSteps.length ? run.toolSteps.filter(step => !step.ok).map(step => step.name) : failedSteps?.map(step => step.toolName))],
+  };
+  const reasonRun = { ...listed, status: run.status, handedOff };
+  const reason = runReason(reasonRun);
 
   return (
     <ObsDrawer
       title={title}
+      titleText={titleText}
       status={(
         <span className="inline-flex flex-wrap items-center text-[13px]/5">
           <RunStatusWord status={run.status} handedOff={handedOff} />
-          {reason && <><span aria-hidden="true" className="text-muted-foreground/60 px-1.5">·</span><span className="text-muted-foreground">{reason}</span></>}
+          {reason && <><span aria-hidden="true" className="text-muted-foreground/60 px-1.5">·</span><span className="text-muted-foreground"><RunReason run={reasonRun} /></span></>}
         </span>
       )}
       meta={(
@@ -177,7 +184,7 @@ export function RunDrawer({ value: runId }: { value: string }) {
       )}
       {issues.length > 0 && <RunIssues keys={issues} at={run.startedAt} agent={agent} />}
       <Steps model={model} run={run} stepsError={steps.error} partial={partial} stepsLoading={steps.loading} live={live}
-        handedOff={isHandedOff({ status: run.status, handedOff })} quote={!!message && message.length > TITLE_MAX} />
+        handedOff={handed} quote={!!message && message.length > TITLE_MAX} onRetry={() => void steps.reload()} />
     </ObsDrawer>
   );
 }
@@ -232,26 +239,36 @@ function PartOf({ issue }: { issue: RunIssue }) {
 
 const GRID = "grid grid-cols-[minmax(0,1fr)_minmax(0,168px)_56px_72px] items-start gap-x-4";
 
-function Steps({ model, run, stepsError, partial, stepsLoading, live, handedOff, quote }: {
+function Steps({ model, run, stepsError, partial, stepsLoading, live, handedOff, quote, onRetry }: {
   model: RunSteps; run: SessionRun; stepsError?: unknown; partial: boolean; stepsLoading: boolean; live: boolean; handedOff: boolean;
-  quote: boolean;
+  quote: boolean; onRetry: () => void;
 }) {
   const timed = model.timed;
   // Only the first failure opens by itself; a retry that failed the same way stays one click away.
   const firstFailure = model.rows.find(row => row.failed && row.kind === "tool")?.key;
-  // The call that handed the person over, by its ID, or else the last call to the handoff tool.
+  // The call that handed the person over, by its ID, or else the last call to the handoff tool. It opens by itself too.
   const handoff = handedOff && run.handoff
     ? (model.rows.find(row => row.key === run.handoff!.callId) ?? model.rows.findLast(row => row.kind === "tool" && row.name === run.handoff!.tool))?.key
     : undefined;
   const span = model.durationMs ?? Math.max(1, Date.now() - run.startedAt);
   const ended = run.endedAt ?? Date.now();
-  // Only the run's summary is kept when its session, or the run's place in it, is gone.
-  const summaryOnly = !!run.indexedOnly;
+  // A cut step list would put the missing calls' costs on running time, so it reads as unavailable.
+  const unavailable = partial || (!!stepsError && isAnalyticsUnavailable(stepsError));
+  // An indexed-only run keeps its first message and summary; its conversation went with its session.
+  const kept = run.title ? "Only its first message and summary are kept, usually because its session was deleted."
+    : "Only its summary is kept, usually because its session was deleted.";
+  if (run.indexedOnly && !timed && !stepsLoading) {
+    return (
+      <DrawerMessage action={stepsError ? <RetryButton onClick={onRetry} /> : undefined}>
+        {kept} {unavailable ? "Its steps come from analytics, which isn't available right now."
+          : stepsError ? "Its steps couldn't load." : "Analytics has no steps for it."}
+      </DrawerMessage>
+    );
+  }
   const note = live ? "Step times and costs appear a few minutes after the run ends."
     : stepsLoading ? undefined
-    : summaryOnly && timed ? "Its messages are no longer kept, usually because its session was deleted. These steps are from analytics."
-    : summaryOnly ? "Its steps and messages are no longer kept, usually because its session was deleted. The summary above is all that's left."
-    : partial || isAnalyticsUnavailable(stepsError) ? "Step times and costs aren't available right now. These steps are from the conversation."
+    : run.indexedOnly ? `${kept} These steps are from analytics.`
+    : unavailable ? "Step times and costs aren't available right now. These steps are from the conversation."
     : stepsError ? "Step times and costs couldn't load. These steps are from the conversation."
     : !timed && Date.now() - ended < 15 * 60_000 ? "Step times and costs appear a few minutes after a run ends."
     : !timed ? "No step times were recorded for this run. These steps are from the conversation." : undefined;
@@ -261,8 +278,12 @@ function Steps({ model, run, stepsError, partial, stepsLoading, live, handedOff,
         <h3 id="run-steps" className="text-[15px]/[22px] font-semibold">Steps</h3>
         {handedOff && <span className="text-muted-foreground text-[13px]/5">Ended by handing off to your team</span>}
       </div>
-      {note && <p className="text-muted-foreground -mt-1 mb-3 text-[13px]/5">{note}</p>}
-      {summaryOnly && !timed && !stepsLoading ? null : <div className="bg-card border">
+      {note && (
+        <p className="text-muted-foreground -mt-1 mb-3 text-[13px]/5">
+          {note}{!!stepsError && !run.indexedOnly && <> <InlineLink onClick={onRetry}>Try again</InlineLink></>}
+        </p>
+      )}
+      <div className="bg-card border">
         {timed && (
           <div className={cn(GRID, "text-muted-foreground bg-muted/40 h-10 items-center border-b px-3 text-xs/4")}>
             <span>Step</span>
@@ -274,7 +295,7 @@ function Steps({ model, run, stepsError, partial, stepsLoading, live, handedOff,
         <ol>
           {model.rows.map(row => (
             <Step key={row.key} row={row.kind === "person" && !quote ? { ...row, text: undefined } : row}
-              span={span} timed={timed} open={row.key === firstFailure} handoff={row.key === handoff} />
+              span={span} timed={timed} open={row.key === firstFailure || row.key === handoff} handoff={row.key === handoff} />
           ))}
         </ol>
         {timed && (
@@ -291,7 +312,7 @@ function Steps({ model, run, stepsError, partial, stepsLoading, live, handedOff,
             <span className="text-right font-medium tabular-nums">{formatRunCost(model.totalCostUsd)}</span>
           </div>
         )}
-      </div>}
+      </div>
     </section>
   );
 }

@@ -16,7 +16,7 @@ import { Link, useSearch } from "@/lib/router";
 import { formatAgo, formatCount, formatDayLabel, formatSpend } from "@/lib/time-words";
 import { usePersonRuns } from "./person-runs";
 import { fromRun, isHandedOff, runTitle } from "./run-list";
-import { quoted, RunStatusWord, RunTable } from "./run-table";
+import { Quoted, RunTable } from "./run-table";
 import {
   ActionsSkeleton, Code, DrawerMessage, DrawerSkeleton, Dots, localDay, MetaSkeleton, promptDates, promptLead, RetryButton, shortWhen,
   useDrawerWindow, useReturnToPlace, whenPhrase,
@@ -75,7 +75,7 @@ export function PersonDrawer({ value }: { value: string }) {
             <Dots>{[
               data.firstSeen !== null && `First seen ${formatDayLabel(data.firstSeen)}`,
               summary && `${formatSpend(summary.spend)} ${when}`,
-              <span key="id" className="font-mono text-xs/5 select-all">{data.id}</span>,
+              name !== data.id && <span key="id" className="font-mono text-xs/5 select-all">{data.id}</span>,
             ]}</Dots>
           </div>
           {others.length > 0 && <div className="mt-0.5">Also {others.join(", ")}</div>}
@@ -170,33 +170,36 @@ function SessionRow({ session, when }: { session: PersonSession; when?: string }
   const last = state?.lastRun;
   const running = state?.state ? state.state === "active" : state?.status === "running";
   const waiting = state?.state ? state.state === "waiting" : last?.status === "input_required";
-  const word = !state ? undefined
-    : running ? <StatusDot tone="live">Running</StatusDot>
-    : waiting ? <StatusDot tone="ink">Waiting for an answer</StatusDot>
-    : "Idle";
+  const word = running ? <StatusDot tone="live">Running</StatusDot>
+    : waiting ? <StatusDot tone="ink">Waiting for an answer</StatusDot> : <span className="text-muted-foreground">Idle</span>;
   // What the conversation is about: its latest message, as the Sessions list shows it.
   const latest = runTitle(last ? last.title : session.latest.title);
-  // The last run's result beside its time, only when it's worth a marker.
-  const result = last && !running && !waiting && (last.status === "failed" || isHandedOff({ status: last.status, handedOff: last.handedOff ?? state?.handedOff }))
-    ? <RunStatusWord status={last.status} handedOff={last.handedOff ?? state?.handedOff} /> : undefined;
+  // How its last run ended, as something that happened then, not a state now.
+  const lastHandedOff = last && isHandedOff({ status: last.status, handedOff: last.handedOff ?? state?.handedOff });
+  const lastRun = !last ? undefined
+    : lastHandedOff ? <StatusDot tone="handedOff">Handed off {formatAgo(last.startedAt)}</StatusDot>
+    : last.status === "failed" ? <StatusDot tone="error">Failed {formatAgo(last.startedAt)}</StatusDot>
+    : `Last run ${formatAgo(last.startedAt)}`;
   return (
     <li className="flex min-h-15 items-center gap-4 border-b px-3 py-2.5 last:border-0">
       <span className="min-w-0 flex-1">
-        <span className="block truncate text-sm/5 font-medium">{session.agent || "Session"}</span>
-        <span className="text-muted-foreground flex min-w-0 items-center text-[13px]/5">
-          {state ? (
-            <>
-              {latest && <span className="min-w-0 truncate">{quoted(latest)}</span>}
-              <span className="shrink-0 whitespace-nowrap">
-                {latest && <span aria-hidden="true" className="text-muted-foreground/60 px-1.5">·</span>}
-                <Dots>{[word, last && `last run ${formatAgo(last.startedAt)}`, result]}</Dots>
-              </span>
-            </>
-          ) : detail.loading ? <Skeleton className="h-2.5 w-32 rounded-none" /> : session.runs === undefined ? null : `${formatCount(session.runs)} ${session.runs === 1 ? "run" : "runs"}`}
+        <span className="flex min-w-0 items-baseline gap-2 text-sm/5">
+          <span className="truncate font-medium">{session.agent || "Session"}</span>
+          {/* With one session its spend is the header's; it's repeated only to tell several apart. */}
+          {when && session.spend !== undefined && <span className="text-muted-foreground shrink-0 text-[13px]/5 tabular-nums">{formatSpend(session.spend)} {when}</span>}
+        </span>
+        <span className="text-muted-foreground flex min-w-0 text-[13px]/5">
+          {latest ? <Quoted text={latest} /> : session.runs === undefined ? null : `${formatCount(session.runs)} ${session.runs === 1 ? "run" : "runs"}`}
         </span>
       </span>
-      {/* With one session its spend is the header's; it's repeated only to tell several apart. */}
-      {when && session.spend !== undefined && <span className="shrink-0 text-[13px]/5 tabular-nums">{formatSpend(session.spend)} <span className="text-muted-foreground">{when}</span></span>}
+      <span className="shrink-0 text-right text-[13px]/5">
+        {state ? (
+          <>
+            <span className="block">{word}</span>
+            {lastRun && <span className="text-muted-foreground block">{lastRun}</span>}
+          </>
+        ) : detail.loading ? <Skeleton aria-hidden="true" className="h-2.5 w-24 rounded-none" /> : null}
+      </span>
       <Button variant="outline" size="sm" className="shrink-0" render={<Link to={`sessions/${encodeURIComponent(session.id)}`} />}>
         Open session <ArrowRight />
       </Button>

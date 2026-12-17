@@ -35,7 +35,8 @@ export function whenPhrase({ since, until }: Bounds, now = Date.now()) {
   const today = midnight(now);
   if (recent && since === today) return "today so far";
   const lastDay = localDay(until - 1);
-  if (localDay(since) === lastDay) return `on ${formatDayLabel(since, now)}`;
+  // Part of today, from a link made earlier: "earlier today", never "on Today".
+  if (localDay(since) === lastDay) return lastDay === localDay(now) ? "earlier today" : `on ${formatDayLabel(since, now)}`;
   const days = Math.round((midnight(until - 1) - since) / dayMs) + 1;
   if (recent && since === midnight(now, 1 - days)) return `in the last ${days} days`;
   return `on ${formatDayRange(localDay(since), lastDay)}`;

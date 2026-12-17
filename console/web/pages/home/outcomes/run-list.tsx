@@ -1,32 +1,20 @@
 import { formatTook, runTitle } from "@/components/obs/drawers/run-list";
-import { quoted, runPerson, RunStatusWord } from "@/components/obs/drawers/run-table";
-import { InlineLink } from "@/components/obs/inline-link";
+import { Quoted, runPerson, RunStatusWord } from "@/components/obs/drawers/run-table";
+import { InlineLink, inlineLinkStyle } from "@/components/obs/inline-link";
 import {
-  EmptyCell, Table, TableBody, TableCell, TableFrame, TableHead, TableHeader, TableMeta, TableName, TableRow,
+  EmptyCell, Table, TableBody, TableCell, TableFrame, TableHead, TableHeader, TableMeta, TableRow,
 } from "@/components/ui/table";
 import type { Run } from "@/lib/client/types";
 import { openDrawer } from "@/lib/drawers";
 import { formatClock, formatCount, formatDayLabel, formatRunCost } from "@/lib/time-words";
+import { cn } from "@/lib/utils";
 
 function started(at: number, now: number) {
   const day = formatDayLabel(at, now);
   return day === "Today" ? formatClock(at) : `${day}, ${formatClock(at)}`;
 }
 
-/** The person, as a link to their drawer. Clicks stay off the row, which opens the run. */
-function Person({ run }: { run: Run }) {
-  const who = runPerson(run);
-  if (!who) return <span className="text-muted-foreground font-normal">No person</span>;
-  if (!run.personId) return <>{who}</>;
-  return (
-    <span onClick={event => event.stopPropagation()}>
-      <InlineLink onClick={() => openDrawer("person", run.personId)}>{who}</InlineLink>
-    </span>
-  );
-}
-
-/** A few runs, newest first. A row is named by what the person asked, or by the person when there's no message; it
- *  opens its run, and the person opens their drawer. */
+/** A few runs, newest first, named by what the person asked or else by the person. A row opens its run. */
 export function RunList({ runs, now, total, onAll }: { runs: Run[]; now: number; total: number; onAll: () => void }) {
   return (
     <TableFrame>
@@ -42,17 +30,13 @@ export function RunList({ runs, now, total, onAll }: { runs: Run[]; now: number;
           {runs.map(run => (
             <TableRow key={run.id} lines={2} className="cursor-pointer" onClick={() => openDrawer("run", run.id)}>
               <TableCell className="max-w-0">
-                {run.title ? (
-                  <>
-                    <TableName>{quoted(runTitle(run.title)!)}</TableName>
-                    <TableMeta>{runPerson(run) ? <><Person run={run} /> · {run.agent}</> : run.agent}</TableMeta>
-                  </>
-                ) : (
-                  <>
-                    <TableName><Person run={run} /></TableName>
-                    <TableMeta>{[run.agent, run.sessionKey !== runPerson(run) && run.sessionKey].filter(Boolean).join(" · ")}</TableMeta>
-                  </>
-                )}
+                {/* As in every runs list: what the person asked is the run's link; who and which agent sit under it. */}
+                <button type="button" onClick={event => { event.stopPropagation(); openDrawer("run", run.id); }}
+                  className={cn("focus-visible:ring-ring flex max-w-full cursor-pointer text-left text-sm/5 font-medium outline-none focus-visible:ring-2",
+                    run.title || runPerson(run) ? inlineLinkStyle : "text-muted-foreground font-normal")}>
+                  {run.title ? <Quoted text={runTitle(run.title)!} /> : <span className="truncate">{runPerson(run) || "Untitled run"}</span>}
+                </button>
+                <TableMeta>{[run.title && runPerson(run), run.agent].filter(Boolean).join(" · ")}</TableMeta>
               </TableCell>
               <TableCell><RunStatusWord status={run.status} handedOff={run.handedOff} align /></TableCell>
               <TableCell numeric>{started(run.startedAt, now)}</TableCell>

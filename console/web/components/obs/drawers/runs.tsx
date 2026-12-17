@@ -4,6 +4,7 @@ import { CopyAsPrompt } from "@/components/obs/copy-as-prompt";
 import { ObsDrawer } from "@/components/obs/drawer";
 import { FilterRadioItem } from "@/components/obs/filter-radio-item";
 import { InlineLink } from "@/components/obs/inline-link";
+import { StatusMark } from "@/components/obs/status-dot";
 import { Parts } from "@/components/obs/issue-table";
 import { Button } from "@/components/ui/button";
 import {
@@ -30,9 +31,9 @@ import {
 /** The status menu's choices. "In progress" covers every run that hasn't ended. A handed-off run is a completed run a
  *  handoff ended, so Completed leaves those out wherever the list can tell them apart. */
 const STATUSES = {
-  failed: { label: "Failed", statuses: ["failed"] },
   completed: { label: "Completed", statuses: ["completed"] },
   handedOff: { label: "Handed off", statuses: ["completed"] },
+  failed: { label: "Failed", statuses: ["failed"] },
   cancelled: { label: "Stopped", statuses: ["cancelled"] },
   active: { label: "In progress", statuses: ["queued", "running", "input_required"] },
 } as const satisfies Record<string, { label: string; statuses: readonly RunStatus[] }>;
@@ -112,9 +113,8 @@ export function RunsDrawer({ value }: { value: string }) {
   }
 
   // A handoff list says what a handoff is; other lists break their runs down by how they ended.
-  const meta = base.handedOff === true ? (allTotal === 0
-    ? "A run is handed off when the agent calls its handoff tool to pass the person to your team."
-    : "Each ended with the agent's handoff tool, which passed the person to your team.")
+  const handoffTool = useHandoffTool(base.agent);
+  const meta = base.handedOff === true ? handoffWords(allTotal, all.people, handoffTool)
     : base.status ? undefined : all.data ? breakdown(all.data) : all.loading ? <MetaSkeleton /> : undefined;
   return (
     <ObsDrawer title={title}
@@ -157,7 +157,7 @@ function useCounts(filter: RunsFilter & Bounds, recorded: boolean, extra: { agen
       total: Object.values(w.byStatus).reduce((a, b) => a + b, 0), failed: w.byStatus.failed, cancelled: w.byStatus.cancelled,
       completed: w.byStatus.completed - (handedOff ?? 0), handedOff,
     } satisfies Counts;
-    return { data, loading: warehouse.loading, truncated: !!w?.truncated };
+    return { data, people: undefined, loading: warehouse.loading, truncated: !!w?.truncated };
   }
   const t = summary.data?.totals;
   const echoed = handoffs.data?.scope.filters.handedOff === true;
@@ -166,14 +166,38 @@ function useCounts(filter: RunsFilter & Bounds, recorded: boolean, extra: { agen
   const data = t && {
     total: t.runs, failed: t.failed, completed: t.completed - (handedOff ?? 0), handedOff, cancelled: t.cancelled, active: t.active,
   } satisfies Counts;
-  return { data, loading: summary.loading || handoffs.loading, truncated: !!summary.data?.truncated || !!(echoed && handoffs.data?.truncated) };
+  // Distinct people are known only when the summary read every run.
+  const people = summary.data && !summary.data.truncated ? summary.data.counts.distinctPeople : undefined;
+  return {
+    data, people, loading: summary.loading || handoffs.loading,
+    truncated: !!summary.data?.truncated || !!(echoed && handoffs.data?.truncated),
+  };
 }
 
-/** "141 failed · 2 handed off", or "All 143 failed", always in the menu's order. */
+/** The one handoff tool the agents in scope share, to name it; undefined when there are none or several. */
+function useHandoffTool(agent?: string) {
+  const agents = useAgents();
+  const tools = new Set((agents.data ?? []).filter(a => !agent || a.slug === agent).flatMap(a => a.config.handoffTools ?? []));
+  return tools.size === 1 ? [...tools][0] : undefined;
+}
+
+/** What a handoff list holds: who was passed to the team, and how. */
+function handoffWords(total: number | undefined, people: number | undefined, tool: string | undefined) {
+  const how = tool ? <>a call to <code className="font-mono text-xs/5">{tool}</code></> : "the agent's handoff tool";
+  if (total === 0) return <>A run is handed off when it ends with {how}, which passes the person to your team.</>;
+  if (people) return <>{formatCount(people)} {people === 1 ? "person was" : "people were"} passed to your team with {how}.</>;
+  return <>Each ended with {how}, which passed the person to your team.</>;
+}
+
+/** Statuses with the most runs first, as mock F's "141 failed · 2 handed off"; ties keep How runs ended's order. */
+function byCount(counts?: Counts): StatusKey[] {
+  const keys = Object.keys(STATUSES) as StatusKey[];
+  return counts ? keys.toSorted((a, b) => (counts[b] ?? 0) - (counts[a] ?? 0)) : keys;
+}
+
+/** "141 failed · 2 handed off", or "All 143 failed", in the status menu's order. */
 function breakdown(counts: Counts) {
-  const parts = (Object.keys(STATUSES) as StatusKey[])
-    .map(key => [key, counts[key] ?? 0] as const)
-    .filter(([, n]) => n > 0);
+  const parts = byCount(counts).map(key => [key, counts[key] ?? 0] as const).filter(([, n]) => n > 0);
   if (!parts.length) return undefined;
   const word = (key: StatusKey) => STATUSES[key].label.toLowerCase();
   if (parts.length === 1) return counts.total === 1 ? `It ${word(parts[0][0]) === "in progress" ? "is in progress" : word(parts[0][0])}` : `All ${formatCount(counts.total)} ${word(parts[0][0])}`;
@@ -249,7 +273,7 @@ function StatusMenu({ value, counts, recorded, onChange }: {
   const label = (key: StatusKey) => key !== "completed" || !merged ? STATUSES[key].label
     : counts!.completed ? "Completed or handed off" : STATUSES.handedOff.label;
   const count = (key: StatusKey) => key === "completed" && merged ? (counts!.completed ?? 0) + counts!.handedOff! : counts?.[key];
-  const keys = (Object.keys(STATUSES) as StatusKey[])
+  const keys = byCount(counts)
     .filter(key => !(recorded && key === "handedOff"))
     .filter(key => key === value || !counts || (count(key) ?? 0) > 0);
   // A menu with one choice filters nothing.
@@ -259,10 +283,16 @@ function StatusMenu({ value, counts, recorded, onChange }: {
       <MenuButton label={value ? label(value) : "All statuses"} set={!!value} />
       <DropdownMenuContent align="end" className="min-w-48">
         <DropdownMenuRadioGroup value={value ?? ""} onValueChange={next => onChange((next as StatusKey) || undefined)}>
-          <FilterRadioItem value=""><span className="flex w-full">All statuses<Count n={counts?.total} /></span></FilterRadioItem>
+          <FilterRadioItem value=""><span className="flex w-full items-center gap-2"><StatusMark tone="none" />All statuses<Count n={counts?.total} /></span></FilterRadioItem>
           <DropdownMenuSeparator />
           {keys.map(key => (
-            <FilterRadioItem key={key} value={key}><span className="flex w-full">{label(key)}<Count n={count(key)} /></span></FilterRadioItem>
+            <FilterRadioItem key={key} value={key}>
+              <span className="flex w-full items-center gap-2">
+                {/* The same squares as the list, so the menu teaches them. */}
+                <StatusMark tone={key === "failed" ? "error" : key === "handedOff" ? "handedOff" : "none"} />
+                {label(key)}<Count n={count(key)} />
+              </span>
+            </FilterRadioItem>
           ))}
         </DropdownMenuRadioGroup>
       </DropdownMenuContent>

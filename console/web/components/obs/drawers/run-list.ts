@@ -90,7 +90,8 @@ export function runReason(run: ListRun): string | undefined {
   if (run.status !== "failed") return;
   const category = run.errorCategory ?? "";
   if (tool) return `${tool} ${toolVerb[category] ?? "failed"}`;
-  return categoryWords[category] || run.errorSummary || run.errorCode || "Failed";
+  // Plain words only: a raw error code never stands in for a reason.
+  return categoryWords[category] || run.errorSummary || undefined;
 }
 
 export function formatTook(ms: number | null): string {
