@@ -10,6 +10,7 @@ import { summarizeRuns } from "@/lib/client/runs";
 import { getSession, useSessions } from "@/lib/client/sessions";
 import type { Bounds, Goal, RunsSummary, Session, SummaryEntry, SummaryQuery } from "@/lib/client/types";
 import { rangeWindow, type HomeState } from "@/lib/home-state";
+import { completeSessions } from "../goal-sessions";
 import { goalRate, readDaily } from "./daily";
 
 const additive = [
@@ -90,7 +91,18 @@ function goalScope(goals: Goal[]) {
 }
 
 async function scopedRuns({ query, sessions }: { query: SummaryQuery; sessions: string[] }, signal?: AbortSignal) {
-  return Promise.all(sessions.map(session => summarizeAll({ ...query, session }, signal)));
+  const page = await summarizeRuns({ ...query, groupBy: "session", limit: 200 }, signal);
+  if (page.truncated) return;
+  const groups = completeSessions(page);
+  if (groups) {
+    // Naming one session by both ID and key still counts it once.
+    const matches = groups.filter(group => sessions.includes(group.key) || (group.sessionKey && sessions.includes(group.sessionKey)));
+    return matches.reduce((sum, group) => sum + group.runs, 0);
+  }
+  // More than 200 sessions. Ask for just the named scopes, without repeating
+  // the account-wide scan walk for every goal.
+  const parts = await Promise.all(sessions.map(session => summarizeRuns({ ...query, session }, signal)));
+  if (parts.every(part => !part.truncated)) return parts.reduce((sum, part) => sum + part.totals.runs, 0);
 }
 
 type RunRead = ReturnType<typeof useRead<SummaryQuery, Summary>>;
@@ -100,9 +112,7 @@ function useGoalWindow(query: SummaryQuery, all: RunRead, sessions: string[] | u
   const scoped = useRead(scopedRuns, { query, sessions: sessions ?? [] }, {}, enabled && !!sessions?.length);
   const unscoped = sessions?.length === 0;
   const loading = enabled && (goals.loading || (unscoped ? all.loading : scoped.loading));
-  const summaries = unscoped && all.data ? [all.data] : scoped.data;
-  const eligible = summaries?.every(row => row.complete) ? summaries : undefined;
-  const count = eligible?.reduce((sum, row) => sum + row.totals.runs, 0);
+  const count = unscoped && all.data?.complete ? all.data.totals.runs : scoped.data;
   const hits = goals.data?.totals.runs;
   const rate = hits != null && goals.data?.complete ? goalRate(hits, count) : undefined;
   const stats = loading || hits == null ? undefined : { hits, eligible: count, rate };
@@ -126,8 +136,8 @@ export function useOverview({ range, day, agent, window }: HomeState) {
   const billing = useBudget();
   const goals = useGoals({ enabled: true });
   const enabled = goals.data?.filter(goal => goal.enabled) ?? [];
-  const sessions = goalScope(enabled);
   const hasGoals = enabled.length > 0;
+  const sessions = hasGoals ? goalScope(enabled) : undefined;
   const goalCurrent = useGoalWindow(now, current, sessions, hasGoals);
   const goalPrevious = useGoalWindow(then, previous, sessions, hasGoals);
   // Wait for goal scope so even scoped goals share one daily query with the other three cards.

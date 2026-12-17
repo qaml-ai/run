@@ -22,12 +22,24 @@ type Stats = { slug: string; summary?: RunsSummary; failed?: true };
 // Today's agent form is large; it loads when it opens.
 const AgentSheet = lazyNamed(() => import("./agent-sheet"), "AgentSheet");
 
-// One summary per agent: v2 can't group runs by definition. Agents are few, and the read settles each one on its own.
+// Only four summaries can be in flight. Feed the queue incrementally so a
+// large list never queues hundreds of requests ahead of other cards.
 async function readStats({ slugs, since, until }: Bounds & { slugs: string[] }, signal?: AbortSignal) {
-  const settled = await Promise.allSettled(slugs.map(agent => summarizeRuns({ agent, since, until, groupBy: "session", limit: 1 }, signal)));
-  return settled.map((result, i): Stats => result.status === "fulfilled"
-    ? { slug: slugs[i], summary: result.value }
-    : { slug: slugs[i], failed: true });
+  const pending = slugs.entries();
+  const stats: Stats[] = [];
+  async function worker() {
+    for (const [i, slug] of pending) {
+      signal?.throwIfAborted();
+      try {
+        const summary = await summarizeRuns({ agent: slug, since, until, groupBy: "session", limit: 1 }, signal);
+        stats[i] = { slug, summary };
+      } catch {
+        stats[i] = { slug, failed: true };
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: 4 }, worker));
+  return stats;
 }
 
 const NOTE_KEY = "camelrun.agents-sessions-note";

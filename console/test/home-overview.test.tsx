@@ -556,7 +556,7 @@ it("switches from a picked day to Today with independent comparison bounds and c
 });
 
 it("shows the no-runs message, leaves zero comparisons blank and replaces the goal figures when there are no goals", async () => {
-  start("", (path, params) => {
+  const requests = start("", (path, params) => {
     if (path === "analytics/sql") return sqlPage([]);
     if (path === "goals") return { goals: [] };
     if (path === "runs/summary") {
@@ -572,6 +572,8 @@ it("shows the no-runs message, leaves zero comparisons blank and replaces the go
   expect(card("Spend").queryByText("Spend on failed runs")).toBeNull();
   expect(card("Goals reached").getByText("A goal marks a run that did what you wanted, like an order tracked.")).toBeTruthy();
   expect(cardElement("Goals reached").querySelector('[data-slot="chart"]')).toBeNull();
+  expect(dailySql(requests)[0].sql).not.toContain("FROM outcomes");
+  expect(requests("runs/summary").some(({ params }) => params.has("goalHit"))).toBe(false);
 });
 
 it("keeps a known zero goal rate and shows daily failed spend even when the failed people read fails", async () => {
@@ -602,6 +604,23 @@ it("replaces the cards with Get started when the account has neither sessions no
   expect(link.getAttribute("href")).toBe("/console/start");
   for (const title of metrics) expect(screen.queryByText(title, { selector: "a span" })).toBeNull();
   expect(screen.getByRole("heading", { name: "Sessions" })).toBeTruthy();
+});
+
+it("uses one grouped read per period for ten goals and counts a session named by key and ID once", async () => {
+  const requests = start("", (path, params) => {
+    if (path === "goals") return {
+      goals: ["s", "ticket", ...Array.from({ length: 8 }, (_, i) => "s" + i)].map(agent => ({ agent, enabled: true, matcher: {} })),
+    };
+    if (path === "runs/summary" && params.get("groupBy") === "agent") {
+      const page = summary(params);
+      return { ...page, counts: { ...page.counts, groupsTotal: 2 }, groups: [
+        { key: "s", agentKey: "ticket", runs: 5370 }, { key: "unrelated", runs: page.totals.runs - 5370 },
+      ] };
+    }
+  });
+  await screen.findByText("· 20% of the runs a goal applies to", {}, followup);
+  expect(requests("runs/summary").filter(({ params }) => params.get("groupBy") === "agent")).toHaveLength(2);
+  expect(requests("runs/summary").some(({ params }) => params.has("agent"))).toBe(false);
 });
 
 it("deduplicates scoped sessions, sums denominators and compares counts even with zero previous eligible runs", async () => {

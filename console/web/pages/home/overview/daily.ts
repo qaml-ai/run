@@ -34,12 +34,13 @@ export async function readDaily({ since, until, length, agent, sessions }: Daily
     ? `, COUNT(CASE WHEN ${columns.sessionId} IN (${sessions.map(literal).join(", ")}) THEN 1 END) AS eligible` : "";
   const filter = agent ? ` AND ${columns.agent} = ${literal(agent)}` : "";
   // Collapse outcomes before joining so a run that reaches several goals only counts once.
+  const join = sessions ? "LEFT JOIN (SELECT run_id AS hit_run FROM outcomes GROUP BY 1) AS goals ON run_id = hit_run" : "";
   const statement = `SELECT CASE ${buckets.join(" ")} END AS idx, COUNT(*) AS runs,
     COUNT(CASE WHEN status = 'failed' THEN 1 END) AS failed,
     SUM(cost_usd) AS spend,
     SUM(CASE WHEN status = 'failed' THEN cost_usd ELSE 0 END) AS failed_spend,
-    COUNT(hit_run) AS goal_runs${eligibleColumn}
-    FROM runs LEFT JOIN (SELECT run_id AS hit_run FROM outcomes GROUP BY 1) AS goals ON run_id = hit_run
+    ${sessions ? "COUNT(hit_run)" : "0"} AS goal_runs${eligibleColumn}
+    FROM runs ${join}
     WHERE ${timeFilter({ since: +first, until })}${filter} GROUP BY 1`;
   if (statement.length > SQL_MAX_QUERY_CHARS) throw new Error("Daily query exceeds the SQL length limit");
   const { rows, cut, truncated, coverage } = await sql<Row>(statement, dates.length, signal);

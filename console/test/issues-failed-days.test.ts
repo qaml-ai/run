@@ -1,44 +1,43 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { api } from "@/lib/client/api";
-import type { RunsSummary, SummaryQuery } from "@/lib/client/types";
+import type { SqlResult } from "@/lib/client/types";
 import { readDays } from "@/pages/home/issues/failed-runs";
 
-vi.mock("@/lib/client/api", () => ({ api: { summarizeRuns: vi.fn() } }));
+vi.mock("@/lib/client/api", async importOriginal => {
+  const { api, columns } = await importOriginal<typeof import("@/lib/client/api")>();
+  return { columns, api: { ...api, summarizeRuns: vi.fn(), sql: vi.fn() } };
+});
 afterEach(() => vi.resetAllMocks());
 
 const day = (d: number) => +new Date(2026, 11, d);
-function page(runs: number, groups: [string, number][], truncated = false) {
-  return {
-    truncated, totals: { runs }, groups: groups.map(([key, n]) => ({ key, runs: n })),
-    scannedWindow: { since: 0, until: 0 },
-  } as unknown as RunsSummary;
-}
 
-it("splits a window the runs index cut short at a local midnight and adds the halves", async () => {
-  vi.mocked(api.summarizeRuns).mockImplementation(async (q: SummaryQuery) => {
-    if (q.until - q.since > 2 * 86_400_000) return page(20_001, [], true);
-    const first = new Date(q.since).getDate();
-    return page(3, [[`2026-12-${String(first).padStart(2, "0")}`, 3]]);
+it("reads 60 days with a run every two seconds in one guarded query, independent of the index cap", async () => {
+  const guard = await vi.importActual<{
+    guardAndRewriteSql: (sql: string, options: { tenantId: string; schemaVersion: "v3" }) => unknown;
+  }>("../../v2/worker/src/observability/sql-guard.ts");
+  const rows = Array.from({ length: 60 }, (_, i) => ({ day: new Date(day(i)).toISOString().slice(0, 10), runs: 43_200 }));
+  vi.mocked(api.sql).mockImplementation(async (sql, limit) => {
+    guard.guardAndRewriteSql(sql, { tenantId: "test", schemaVersion: "v3" });
+    expect(limit).toBe(60);
+    expect(sql).toContain("status = 'failed'");
+    expect(sql).toContain("agent = 'a''b'");
+    for (let i = 0; i <= 60; i++) expect(sql).toContain(new Date(day(i)).toISOString());
+    return { rows, coverage: {} } as unknown as SqlResult<never>;
   });
-  const days = await readDays({ since: day(8), until: day(12), status: "failed" });
-  expect(days && Object.fromEntries(days)).toEqual({ "2026-12-08": 3, "2026-12-10": 3 });
-  for (const [q] of vi.mocked(api.summarizeRuns).mock.calls) {
-    expect(new Date(q.since).getHours()).toBe(0);
-    expect(q.status).toBe("failed");
-  }
+  const days = await readDays({ since: day(0), until: day(60), agent: "a'b" });
+  expect(days?.size).toBe(60);
+  expect(days?.get(rows[0].day)).toBe(43_200);
+  expect(api.sql).toHaveBeenCalledTimes(1);
+  expect(api.summarizeRuns).not.toHaveBeenCalled();
 });
 
-it("never turns a missing day split into zeros", async () => {
-  vi.mocked(api.summarizeRuns).mockResolvedValue(page(226, []));
+it.each([{ cut: true }, { truncated: true }, { coverage: { truncated: true } },
+  { coverage: { unavailableTables: [{}] } }])("never turns a partial split into zeros for %o", async flags => {
+  vi.mocked(api.sql).mockResolvedValue({ rows: [{ day: "2026-12-08", runs: 10 }], coverage: {}, ...flags } as unknown as SqlResult<never>);
   expect(await readDays({ since: day(8), until: day(15) })).toBeNull();
 });
 
 it("keeps an empty window empty", async () => {
-  vi.mocked(api.summarizeRuns).mockResolvedValue(page(0, []));
+  vi.mocked(api.sql).mockResolvedValue({ rows: [], coverage: {} } as unknown as SqlResult<never>);
   expect(await readDays({ since: day(8), until: day(15) })).toEqual(new Map());
-});
-
-it("gives up on a single day the index can't read in full", async () => {
-  vi.mocked(api.summarizeRuns).mockResolvedValue(page(20_001, [], true));
-  expect(await readDays({ since: day(8), until: day(9) })).toBeNull();
 });

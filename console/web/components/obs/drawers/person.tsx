@@ -32,8 +32,10 @@ export function PersonDrawer({ value }: { value: string }) {
   const runs = usePersonRuns({ personId: person.data?.id ?? "", agent, ...window }, shown);
   const { list, summary } = runs;
   const visible = useMemo(() => list?.slice(0, shown) ?? [], [list, shown]);
-  const sessions = useMemo(() => sessionsOf(list ?? [], summary?.groups, runs.hasMore).slice(0, shown),
-    [list, summary, runs.hasMore, shown]);
+  const sessions = useMemo(() => {
+    const ids = new Set(visible.map(run => run.sessionId));
+    return sessionsOf(list ?? [], summary?.groups, runs.hasMore).filter(session => ids.has(session.id));
+  }, [list, summary, runs.hasMore, visible]);
   const titles = useRunTitles([...new Set(visible.filter(run => !run.title).map(run => run.sessionId))]);
   const messages = new Map(titles.data);
   for (const run of visible) if (run.title) messages.set(run.id, run.title);

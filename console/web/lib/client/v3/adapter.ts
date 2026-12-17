@@ -1,6 +1,7 @@
 import { requireWarehouseTime } from "../warehouse-time";
 import { ApiError } from "../../api";
 import { SQL_MAX_LIMIT, SQL_MAX_QUERY_CHARS } from "../../../../../v2/shared/observability";
+import { request } from "../adapter-request";
 import type { ConsoleApi } from "../adapter";
 import { budgetDays } from "../budget-days";
 import type {
@@ -14,7 +15,6 @@ import type {
 import { admissionDay, admissionDays, literal, runDay, runDays, timeFilter } from "./daily";
 import { issueReads, queueIssueKey } from "./issues";
 import { API, detail, experimentResults, runPath, sessionPath, withQuery } from "./paths";
-import { request } from "./request";
 import { sessionPage, sessionsPath, sessionState } from "./session-index";
 import { runLimits, sessionEvent, useSessionIndex } from "./sessions";
 import { answerInput, cancelRun, followSession, sendMessage } from "./v2-writes";

@@ -1,92 +1,50 @@
 import { isAnalyticsUnavailable } from "@/lib/client/analytics";
-import { listGoals } from "@/lib/client/goals";
+import { listGoals, useGoals } from "@/lib/client/goals";
 import { listIssues } from "@/lib/client/issues";
-import { useRead, type ApiError } from "@/lib/client/request";
+import { useRead } from "@/lib/client/request";
 import { listRuns, summarizeRuns } from "@/lib/client/runs";
 import type { Goal, Run, RunFilters, RunsSummary } from "@/lib/client/types";
 import { usualRange, type UsualRange } from "@/lib/usual-range";
+import { completeSessions } from "../goal-sessions";
+import { runDays } from "../run-days";
 
 export type Scope = { since: number; until: number; agent?: string };
 type Comparison = { current: Scope; previous: Scope };
 
-export type Period = {
-  runs: number; completed: number; failed: number; stopped: number; active: number;
-  goalHits: number; reachedRuns: number; rate: number | null; truncated: boolean;
-};
+export type Period = Endings & { reachedRuns: number; rate: number | null };
 export type Totals = { current: Period; previous: Period };
 
 function summary(filters: RunFilters, signal?: AbortSignal) {
-  return summarizeRuns({ ...filters, groupBy: "day" }, signal);
-}
-
-// A single run can hit several goals. Count it only once in the numerator.
-function allAndReached(filters: RunFilters, signal?: AbortSignal) {
-  return Promise.all([summary(filters, signal), summary({ ...filters, goalHit: true }, signal)]);
+  return summarizeRuns({ ...filters, groupBy: "model" }, signal);
 }
 
 function rate(reachedRuns: number, runs: number) {
   return runs === 0 ? null : reachedRuns / runs;
 }
 
-// A summary reads at most 20,000 runs, so ask one week at a time.
-const CHUNK_DAYS = 7;
+function ended({ totals, truncated }: RunsSummary) {
+  const { runs, completed, failed, cancelled, active, goalHits } = totals;
+  return { runs, completed, failed, stopped: cancelled, active, goalHits, truncated };
+}
 
-/** [since, until) split at local midnights into pieces of at most a week. */
-export function weeks(since: number, until: number): [number, number][] {
-  const pieces: [number, number][] = [];
-  for (let start = since; start < until;) {
-    const date = new Date(start);
-    const end = Math.min(until, new Date(date.getFullYear(), date.getMonth(), date.getDate() + CHUNK_DAYS).getTime());
-    pieces.push([start, end]);
-    start = end;
+export type Endings = ReturnType<typeof ended>;
+type TotalsQuery = Comparison & { endings?: { current: Endings; previous: Endings } };
+
+// A single run can hit several goals. Count it only once in the numerator.
+// Either side of a fraction can be clipped independently by the run index.
+export async function readTotals(q: TotalsQuery, signal?: AbortSignal): Promise<Totals> {
+  async function period(key: keyof Comparison): Promise<Period> {
+    const [all, reached] = await Promise.all([
+      q.endings?.[key] ?? summary(q[key], signal).then(ended),
+      summary({ ...q[key], goalHit: true }, signal),
+    ]);
+    const reachedRuns = reached.counts.matchedRuns;
+    const truncated = all.truncated || reached.truncated;
+    return { ...all, reachedRuns, truncated, rate: truncated ? null : rate(reachedRuns, all.runs) };
   }
-  return pieces;
-}
-
-type Sum = {
-  runs: number; completed: number; failed: number; cancelled: number; active: number; goalHits: number;
-  matchedRuns: number; eligibleRuns: number; convertedRuns: number;
-  /** Distinct people don't add up across weeks: only known when the window is one piece. */
-  people: number | null; conversion: boolean; truncated: boolean;
-};
-
-/** Counts that add up across disjoint windows, summed over weekly summaries. */
-async function summed(filters: RunFilters, signal?: AbortSignal): Promise<Sum> {
-  const parts = await Promise.all(weeks(filters.since, filters.until).map(([since, until]) =>
-    summarizeRuns({ ...filters, since, until, groupBy: "model" }, signal)));
-  const sum: Sum = {
-    runs: 0, completed: 0, failed: 0, cancelled: 0, active: 0, goalHits: 0, matchedRuns: 0, eligibleRuns: 0,
-    convertedRuns: 0, people: parts.length === 1 ? parts[0].counts.distinctPeople : null,
-    conversion: parts.length > 0 && parts.every(part => !!part.totals.conversion), truncated: false,
-  };
-  for (const { totals, counts, truncated } of parts) {
-    for (const key of ["runs", "completed", "failed", "cancelled", "active", "goalHits"] as const) sum[key] += totals[key];
-    sum.matchedRuns += counts.matchedRuns;
-    sum.eligibleRuns += totals.conversion?.eligibleRuns ?? 0;
-    sum.convertedRuns += totals.conversion?.convertedRuns ?? 0;
-    sum.truncated ||= truncated;
-  }
-  return sum;
-}
-
-async function readPeriod(scope: Scope, signal?: AbortSignal): Promise<Period> {
-  const [all, reached] = await Promise.all([summed(scope, signal), summed({ ...scope, goalHit: true }, signal)]);
-  const { runs, completed, failed, cancelled, active, goalHits } = all;
-  const reachedRuns = reached.matchedRuns;
-  return {
-    runs, completed, failed, stopped: cancelled, active, goalHits, reachedRuns,
-    rate: rate(reachedRuns, runs), truncated: all.truncated || reached.truncated,
-  };
-}
-
-export async function readTotals(q: Comparison, signal?: AbortSignal): Promise<Totals> {
-  const [current, previous] = await Promise.all([readPeriod(q.current, signal), readPeriod(q.previous, signal)]);
+  const [current, previous] = await Promise.all([period("current"), period("previous")]);
   return { current, previous };
 }
-
-export const useTotals = (q: Comparison): {
-  data?: Totals; error?: ApiError; loading: boolean; reload: () => Promise<void>;
-} => useRead(readTotals, q);
 
 export type ChartDay = {
   day: string; runs: number | null; reachedRuns: number | null; rate: number | null; inRange: boolean;
@@ -97,106 +55,107 @@ export type DailyQuery = {
   days: string[]; inRange: string[]; until: number; usualDays: string[]; agent?: string;
 };
 
-function midnight(day: string, offset = 0) {
-  const [y, m, d] = day.split("-").map(Number);
-  return new Date(y, m - 1, d + offset).getTime();
-}
-
-function runsByDay(summary: RunsSummary) {
-  return new Map(summary.groups.map(group => [group.key, group.runs]));
-}
-
 export async function readDaily(q: DailyQuery, signal?: AbortSignal): Promise<Daily> {
+  const first = q.usualDays[0] ?? q.days[0];
+  const [year, month, date] = first.split("-").map(Number);
+  const { rows, truncated, unavailable } = await runDays({
+    since: +new Date(year, month - 1, date), until: q.until, agent: q.agent,
+  }, signal);
+  const counts = new Map(rows.map(row => [row.day, row]));
   const selected = new Set(q.inRange);
-  async function chunk(days: string[], until: number): Promise<Daily> {
-    const [all, reached] = await allAndReached({ since: midnight(days[0]), until, agent: q.agent }, signal);
-    // Days come from analytics, totals from the run index. With no days for runs the index has, the days are unknown,
-    // never zero: analytics was unavailable, or the two sources disagreed.
-    const unavailable = [all, reached].some(s => !!s.coverage?.unavailableTables?.length);
-    if (unavailable || [all, reached].some(s => s.totals.runs > 0 && !s.groups.length)) {
-      const unknown = days.map(day => ({ day, inRange: selected.has(day), runs: null, reachedRuns: null, rate: null }));
-      return { days: unknown, truncated: all.truncated || reached.truncated, unavailable };
-    }
-    const totals = runsByDay(all);
-    const hits = runsByDay(reached);
-    const rows = days.map(day => {
-      const inRange = selected.has(day);
-      const start = midnight(day);
-      // Discard even a nonempty group if the scan stopped partway through its day.
-      if ([all, reached].some(s => s.truncated && start < s.scannedWindow.since)) {
-        return { day, inRange, runs: null, reachedRuns: null, rate: null };
-      }
-      const runs = totals.get(day) ?? 0;
-      const reachedRuns = hits.get(day) ?? 0;
-      return { day, inRange, runs, reachedRuns, rate: rate(reachedRuns, runs) };
-    });
-    return { days: rows, truncated: all.truncated || reached.truncated, unavailable: false };
+  function dayCounts(day: string) {
+    const inRange = selected.has(day);
+    if (unavailable || truncated) return { day, inRange, runs: null, reachedRuns: null, rate: null };
+    const row = counts.get(day);
+    const runs = Number(row?.runs ?? 0);
+    const reachedRuns = Number(row?.reached ?? 0);
+    return { day, inRange, runs, reachedRuns, rate: rate(reachedRuns, runs) };
   }
-  async function span(days: string[], until?: number): Promise<Daily> {
-    const chunks: string[][] = [];
-    // Weeks from the end, so the last one stops at `until`.
-    for (let end = days.length; end > 0; end -= CHUNK_DAYS) chunks.unshift(days.slice(Math.max(0, end - CHUNK_DAYS), end));
-    const parts = await Promise.all(chunks.map((part, i) =>
-      chunk(part, i === chunks.length - 1 && until !== undefined ? until : midnight(part[part.length - 1], 1))));
-    return {
-      days: parts.flatMap(part => part.days), truncated: parts.some(part => part.truncated),
-      unavailable: parts.some(part => part.unavailable),
-    };
-  }
-
-  const [chart, usual] = await Promise.all([span(q.days, q.until), span(q.usualDays)]);
-  const rates = usual.days.map(day => day.rate).filter(value => value !== null);
-  return { ...chart, usual: usualRange(rates) };
+  const usual = usualRange(q.usualDays.flatMap(day => dayCounts(day).rate ?? []));
+  return { days: q.days.map(dayCounts), usual, truncated, unavailable };
 }
 
-export const useDaily = (q: DailyQuery) => useRead(readDaily, q);
+export const useDaily = (q: DailyQuery, enabled: boolean) => useRead(readDaily, q, {}, enabled);
 
-export type Conversion = { eligibleRuns: number; reachedRuns: number; rate: number | null };
+export type Conversion = { eligibleRuns: number; reachedRuns: number; rate: number | null; truncated: boolean };
 export type GoalRow = { goal: Goal; current: Conversion; previous: Conversion };
 
-async function readConversion(scope: Scope, goal: string, signal?: AbortSignal) {
-  const sum = await summed({ ...scope, goal }, signal);
-  if (!sum.conversion && sum.runs) throw new Error("Missing conversion for goal " + goal);
-  const { eligibleRuns, convertedRuns: reachedRuns } = sum;
-  return { conversion: { eligibleRuns, reachedRuns, rate: rate(reachedRuns, eligibleRuns) }, truncated: sum.truncated };
+async function readConversion(scope: Scope, goal: string, signal?: AbortSignal): Promise<Conversion> {
+  const { totals, truncated } = await summary({ ...scope, goal }, signal);
+  if (!totals.conversion && totals.runs && !truncated) throw new Error("Missing conversion for goal " + goal);
+  const eligibleRuns = totals.conversion?.eligibleRuns ?? 0;
+  const reachedRuns = totals.conversion?.convertedRuns ?? 0;
+  return { eligibleRuns, reachedRuns, rate: truncated ? null : rate(reachedRuns, eligibleRuns), truncated };
 }
 
 async function readConversions(q: Comparison, goal: string, signal?: AbortSignal) {
   const [current, previous] = await Promise.all([
     readConversion(q.current, goal, signal), readConversion(q.previous, goal, signal),
   ]);
-  return { current: current.conversion, previous: previous.conversion, truncated: current.truncated || previous.truncated };
+  return { current, previous };
 }
 
-export async function readGoalRows(q: Comparison, signal?: AbortSignal): Promise<GoalRow[]> {
-  const goals = await listGoals({ enabled: true }, signal);
-  const rows = await Promise.all(goals.map(async goal => {
-    const { current, previous } = await readConversions(q, goal.slug, signal);
-    return { goal, current, previous };
-  }));
-  return rows.filter(row => row.current.eligibleRuns > 0 || row.previous.eligibleRuns > 0);
+export function activeGoal(row: GoalRow, agent?: string) {
+  return !agent || row.current.truncated || row.previous.truncated || !!(row.current.reachedRuns || row.previous.reachedRuns);
 }
 
-export const useGoalRows = (q: Comparison) => useRead(readGoalRows, q);
+export async function readGoalRows(q: Comparison & { goals?: Goal[] }, signal?: AbortSignal): Promise<GoalRow[]> {
+  const goals = q.goals ?? await listGoals({ enabled: true }, signal);
+  const rows = await Promise.all(goals.filter(goal => goal.enabled).map(async goal => ({
+    goal, ...await readConversions(q, goal.slug, signal),
+  })));
+  return rows.filter(({ current, previous }) =>
+    current.truncated || previous.truncated || current.eligibleRuns > 0 || previous.eligibleRuns > 0);
+}
+
+function bySession(scope: Scope, signal?: AbortSignal) {
+  return summarizeRuns({ ...scope, groupBy: "session", limit: 200 }, signal);
+}
+
+// How runs ended needs just the current summary. Reuse both periods' session
+// groups to skip goals outside this filter, without guessing from a cut list.
+export function useOutcomes(q: Comparison) {
+  const list = useGoals({ enabled: true });
+  const enabled = list.data?.filter(goal => goal.enabled) ?? [];
+  const current = useRead(bySession, q.current);
+  const previous = useRead(bySession, q.previous, {}, enabled.length > 0);
+  const now = current.data && completeSessions(current.data);
+  const then = previous.data && completeSessions(previous.data);
+  const sessions = now && then && new Set([...now, ...then].flatMap(group => [group.key, group.sessionKey]));
+  const goals = enabled.filter(goal => !sessions || (goal.session ? sessions.has(goal.session) : sessions.size > 0));
+  const waiting = list.loading || (enabled.length > 0 && (current.loading || previous.loading));
+  const rows = useRead(readGoalRows, { ...q, goals }, {}, !waiting && !list.error);
+  const active = rows.data?.filter(row => activeGoal(row, q.current.agent)) ?? [];
+  const endings = current.data && previous.data && { current: ended(current.data), previous: ended(previous.data) };
+  const totals = useRead(readTotals, { ...q, endings }, {}, !!active.length && !!endings);
+  return {
+    ended: { ...current, data: current.data && ended(current.data) },
+    goals: { ...rows, loading: waiting || rows.loading, error: list.error ?? rows.error, reload: list.error ? list.reload : rows.reload },
+    active,
+    totals: {
+      ...totals, error: current.error ?? previous.error ?? totals.error,
+      reload: current.error ? current.reload : previous.error ? previous.reload : totals.reload,
+    },
+  };
+}
 
 /** `truncated`: the summary stopped before reading every run, so the people can't be counted exactly. */
 export type NewPeople = { people: number; reached: number; truncated: boolean };
 
 export async function readNewPeople(q: Scope, signal?: AbortSignal): Promise<NewPeople> {
-  // Distinct people don't add up across weeks, so this is one summary from the run index.
   const filters: RunFilters = { ...q, personFirstSeenSince: q.since, personFirstSeenUntil: q.until };
   const [all, reached] = await Promise.all([
-    summarizeRuns({ ...filters, groupBy: "model" }, signal), summarizeRuns({ ...filters, goalHit: true, groupBy: "model" }, signal),
+    summary(filters, signal), summary({ ...filters, goalHit: true }, signal),
   ]);
   return {
     people: all.counts.distinctPeople, reached: reached.counts.distinctPeople, truncated: all.truncated || reached.truncated,
   };
 }
 
-export const useNewPeople = (q: Scope) => useRead(readNewPeople, q);
+export const useNewPeople = (q: Scope, enabled: boolean) => useRead(readNewPeople, q, {}, enabled);
 
-/** `people` is null when the window spans more than one weekly summary. */
-export type RunSample = { runs: Run[]; count: number; people: number | null };
+/** The conversion counts runs, without a separate people count for the sample. */
+export type RunSample = { runs: Run[]; count: number; people: number | null; truncated?: boolean };
 /** `session` is the goal's own scope, if it has one: a miss only counts inside it. */
 export type GoalDetailQuery = {
   slug: string; current: Scope; previous: Scope; tool?: string; missesAreTries: boolean; session?: string;
@@ -206,8 +165,8 @@ export type GoalDetail = {
 };
 
 async function readMisses(filters: RunFilters, signal?: AbortSignal): Promise<RunSample> {
-  const [sum, { runs }] = await Promise.all([summed(filters, signal), listRuns({ ...filters, limit: 5 }, signal)]);
-  return { runs, count: sum.matchedRuns, people: sum.people };
+  const [sum, { runs }] = await Promise.all([summary(filters, signal), listRuns({ ...filters, limit: 5 }, signal)]);
+  return { runs, count: sum.counts.matchedRuns, people: sum.counts.distinctPeople, truncated: sum.truncated };
 }
 
 export async function readGoalDetail(q: GoalDetailQuery, signal?: AbortSignal): Promise<GoalDetail> {
@@ -221,7 +180,7 @@ export async function readGoalDetail(q: GoalDetailQuery, signal?: AbortSignal): 
     q.missesAreTries ? readMisses(missed, signal) : undefined,
   ]);
   return {
-    current, previous, reached: { runs, count: current.reachedRuns, people: null },
+    current, previous, reached: { runs, count: current.reachedRuns, people: null, truncated: current.truncated },
     ...(stuck && { stuck }), ...(misses && { misses }),
   };
 }

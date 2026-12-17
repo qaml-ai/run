@@ -195,7 +195,7 @@ function stubApi(id = sample) {
   const api = {
     run: record(id), rows: indexRows, unavailable: false, requests: [] as string[], title: question,
     countsReady: undefined as Promise<void> | undefined,
-    truncatedSummary: false, runQueries: [] as URLSearchParams[],
+    issueRuns: 143, longRun: false, truncatedSummary: false, runQueries: [] as URLSearchParams[],
   };
   vi.stubGlobal("fetch", vi.fn(async (url: string, init: RequestInit) => {
     const { pathname, searchParams: params } = new URL(url, location.origin);
@@ -204,6 +204,23 @@ function stubApi(id = sample) {
       const query: SqlQuery = JSON.parse(String(init.body));
       api.requests.push(query.sql);
       if (api.unavailable) return Response.json({ error: { code: "analytics_backend_unavailable" } }, { status: 503 });
+      if (query.sql.includes("FROM admission_events")) return sqlPage(query, "admission_events", []);
+      if (query.sql.includes("FROM errors WHERE") && query.sql.includes("AS failed_runs")) {
+        return sqlPage(query, "errors", [{
+          issue_key: issue, layer: "tool", category: "timeout", tool_name: "create_refund",
+          summary: "Timed out after 30s", first_ts: iso(since), last_ts: iso(startedAt),
+          errors: api.issueRuns === 1 ? 2 : 143, runs: api.issueRuns, finished_runs: 1, failed_runs: api.issueRuns - 1, people: 1,
+        }]);
+      }
+      if (api.issueRuns === 1 && query.sql.includes("FROM errors WHERE")) {
+        const row = (await analytics(query, id).json()).rows[0];
+        return sqlPage(query, "errors", [row, { ...row, call_id: "t2" }]);
+      }
+      if (api.longRun && query.sql.includes("FROM calls WHERE")) {
+        const all = Array.from({ length: 250 }, (_, i) => ({ ...calls(id)[0], call_id: "m" + i, cost_usd: 0.001 }));
+        const page = await sqlPage(query, "calls", all.slice(0, query.limit)).json();
+        return Response.json({ ...page, cut: query.limit < all.length });
+      }
       return analytics(query, id);
     }
     api.requests.push(path);
@@ -342,7 +359,8 @@ it("opens an indexed run, shows its steps and spend, and links to the session, p
   act(() => history.back());
   await user.click(await screen.findByRole("button", { name: "Part of Timed out after 30s 143 runs in the last 7 days" }));
   expect(new URLSearchParams(location.search).get("issue")).toBe(issue);
-  await screen.findByRole("dialog", { name: "Issue" });
+  await screen.findByRole("dialog", { name: "1 person hit create_refund timeouts" });
+  expect(api.requests.filter(sql => sql.includes("AS failed_runs"))).toHaveLength(1);
 });
 
 it("uses the session in the path without a run lookup or an Open session link", async () => {
@@ -372,6 +390,29 @@ it("looks up a pasted run ID in analytics before reading the run in its session"
   expect(api.requests.indexOf(runPath("run_pasted"))).toBeGreaterThan(lookup);
   expect(screen.getByRole("link", { name: "Open session" }).getAttribute("href"))
     .toBe(`/console/sessions/${session}#run_pasted`);
+});
+
+it("counts one affected run for two recovered errors, including one-offs in the filtered Issues list", async () => {
+  const api = stubApi("run_recovered_twice");
+  api.issueRuns = 1;
+  start(`sessions/${session}?agent=support&run=run_recovered_twice`);
+  const issue = await screen.findByRole("button", { name: "Part of Timed out after 30s 1 run in the last 7 days" });
+  expect(issue).toBeTruthy();
+  const grouped = api.requests.find(sql => sql.includes("AS failed_runs"));
+  expect(grouped).toContain("COUNT(DISTINCT CASE");
+  expect(grouped).toContain("definition_slug = 'support'");
+  expect(api.requests).not.toContain("issues");
+});
+
+it("never assigns the missing 50 of 250 model calls to running time", async () => {
+  const api = stubApi("run_cut_steps");
+  api.longRun = true;
+  api.run.usage.costUsd = 0.25;
+  start(`sessions/${session}?run=run_cut_steps`);
+  await screen.findByText("Step times and costs aren't available right now. These steps are from the conversation.");
+  expect(screen.getByRole("heading", { name: question }).nextElementSibling?.textContent).toContain("$0.25");
+  expect(steps().queryByText("Cost")).toBeNull();
+  expect(document.body.textContent).not.toMatch(/200 model calls|running time|other charges/);
 });
 
 it("uses conversation steps without timings or prices when analytics is unavailable", async () => {

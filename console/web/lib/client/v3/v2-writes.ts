@@ -1,7 +1,7 @@
 import type { AgentEventRecord, RunLimitsConfig } from "../../api";
+import { request } from "../adapter-request";
 import type { InputAnswer, SessionEvent, SessionRun } from "../types";
 import { detail, withQuery } from "./paths";
-import { request } from "./request";
 import { runLimits, sessionEvent } from "./sessions";
 
 // The v2 fallback uses the durable agent ID for the session.

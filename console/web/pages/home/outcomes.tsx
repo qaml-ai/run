@@ -9,7 +9,7 @@ import { formatCount, formatDayLabel } from "@/lib/time-words";
 import type { UsualRange } from "@/lib/usual-range";
 import { useHomePromptAsk } from "./home";
 import { chartQuery } from "./outcomes/chart-days";
-import { useDaily, useGoalRows, useNewPeople, useTotals, type Daily } from "./outcomes/data";
+import { useDaily, useNewPeople, useOutcomes, type Daily } from "./outcomes/data";
 import { GoalsReached } from "./outcomes/goals-reached";
 import { GoalsTable, NoGoals } from "./outcomes/goals-table";
 import { NewPeople } from "./outcomes/new-people";
@@ -63,23 +63,22 @@ export function OutcomesTab({ state }: { state: HomeState }) {
   const now = useMemo(() => Date.now(), [range, agent]);
   const current = { since: window.since, until: window.until, agent };
   const previous = { since: window.prevSince, until: window.prevUntil, agent };
-  const totals = useTotals({ current, previous });
-  const goals = useGoalRows({ current, previous });
-  const daily = useDaily(chartQuery(range, now, agent));
-  const people = useNewPeople(current);
+  const { ended, goals, active, totals } = useOutcomes({ current, previous });
+  const daily = useDaily(chartQuery(range, now, agent), !!active.length);
+  const people = useNewPeople(current, !!active.length);
   const [hovered, setHovered] = useState<string[]>();
   const hasGoals = !!goals.data?.length;
-  // Under an agent filter, goals it never reached in either period say nothing about it: no chart for those alone.
-  const active = goals.data?.filter(r => !agent || r.current.reachedRuns || r.previous.reachedRuns) ?? [];
   useHomePromptAsk(goals.data && !goals.data.length && !agent ? NO_GOALS_ASK : ASK);
 
   const when = periodWords(state);
   // Until the API records tries, a rate's denominator is every run the goal applies to. Say so, so a low rate isn't
   // read as failure.
   const counted = [...new Set(active.map(r => r.current.eligibleRuns))];
-  const goalsNote = counted.length === 1
-    ? `Each share is out of all ${formatCount(counted[0])} runs, including runs that never tried for that goal, so compare it with its change.`
-    : "Each rate is out of the runs a goal applies to, including runs that never tried for it, so compare it with its change.";
+  const goalsNote = active.some(r => r.current.truncated || r.previous.truncated)
+    ? "Some goal rates or changes can't be measured for this range."
+    : counted.length === 1
+      ? `Each share is out of all ${formatCount(counted[0])} runs, including runs that never tried for that goal, so compare it with its change.`
+      : "Each rate is out of the runs a goal applies to, including runs that never tried for it, so compare it with its change.";
   const then = thenWords(state);
   const openRuns = (filters: Omit<RunFilters, "since" | "until">) =>
     openDrawer("runs", runsValue({ since: window.since, until: window.until, agent, ...filters }));
@@ -90,8 +89,8 @@ export function OutcomesTab({ state }: { state: HomeState }) {
 
   return (
     <div className="pb-16">
-      <RunsEnded period={totals.data?.current} loading={totals.loading} failed={!!totals.error && !totals.data}
-        onRetry={totals.reload} when={when} onOpen={status => openRuns({ status })} />
+      <RunsEnded period={ended.data} loading={ended.loading} failed={!!ended.error && !ended.data}
+        onRetry={ended.reload} when={when} onOpen={status => openRuns({ status })} />
 
       {goals.error && !goals.data ? (
         <Section title="Goals"><GoalsTable loading={false} failed onRetry={goals.reload} vs="" when={when} onOpen={() => {}} /></Section>

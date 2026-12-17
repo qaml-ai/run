@@ -1,3 +1,4 @@
+import { useMemo } from "react";
 import { requireWarehouseTime } from "@/lib/client/warehouse-time";
 import { columns, isAnalyticsUnavailable, literal, sql } from "@/lib/client/analytics";
 import { getPerson } from "@/lib/client/people";
@@ -167,7 +168,7 @@ async function goalHits(query: Scope, rows: PersonCounts[], signal?: AbortSignal
   return hits;
 }
 
-async function readPeople(query: Scope & PeopleOptions, signal?: AbortSignal): Promise<People> {
+async function readPeople(cache: Map<string, number | null>, query: Scope & PeopleOptions, signal?: AbortSignal): Promise<People> {
   const { window: { since, until }, agent, sort, limit } = query;
   const order = { runs: "runs", spend: "spend", lastSeen: "last_seen" }[sort];
   const [ranked, newPeople] = await Promise.all([
@@ -181,7 +182,16 @@ async function readPeople(query: Scope & PeopleOptions, signal?: AbortSignal): P
   const shown = ranked.slice(0, limit);
   const [hits, firstSeen] = await Promise.all([
     goalHits(query, shown, signal),
-    Promise.all(shown.map(({ id }) => getPerson(id, signal).then(person => person.firstSeen).catch(() => null))),
+    Promise.all(shown.map(async ({ id }) => {
+      if (cache.has(id)) return cache.get(id)!;
+      try {
+        const { firstSeen } = await getPerson(id, signal);
+        if (!signal?.aborted) cache.set(id, firstSeen);
+        return firstSeen;
+      } catch {
+        return null;
+      }
+    })),
   ]);
   return {
     rows: shown.map(({ id, runs, spend, last_seen, agent, agents }, i) => ({
@@ -192,8 +202,11 @@ async function readPeople(query: Scope & PeopleOptions, signal?: AbortSignal): P
   };
 }
 
-export const usePeople = (state: HomeState, options: PeopleOptions): Read<People> =>
-  useAnalytics(readPeople, { ...scope(state), ...options });
+export function usePeople(state: HomeState, options: PeopleOptions): Read<People> {
+  // First seen belongs to a person, independent of the displayed order and range.
+  const read = useMemo(() => readPeople.bind(null, new Map()), []);
+  return useAnalytics(read, { ...scope(state), ...options });
+}
 
 const toolMetrics = "COUNT(*) AS calls, COUNT(CASE WHEN c.ok = FALSE THEN 1 END) AS failed";
 type ToolCounts = Tools["current"] & { tool: string; duration: number | null; period: "current" | "previous" };

@@ -1,3 +1,4 @@
+import { useMemo } from "react";
 import { accountMap } from "@/lib/account-session";
 import { fromRecordedRun, fromRun, type ListRun } from "@/components/obs/drawers/run-list";
 import { api } from "./api";
@@ -87,13 +88,16 @@ export async function readRunTitles(session: string, signal?: AbortSignal): Prom
   return titles;
 }
 
-async function readTitles(sessions: string[], signal?: AbortSignal) {
+async function readTitles(cache: Map<string, Map<string, string>>, sessions: string[], signal?: AbortSignal) {
   const titles = new Map<string, string>();
   const pending = new Set(sessions).values();
   async function worker() {
     for (const session of pending) {
       if (signal?.aborted) return;
-      for (const [id, text] of await readRunTitles(session, signal)) titles.set(id, text);
+      const entries = cache.get(session) ?? await readRunTitles(session, signal);
+      signal?.throwIfAborted();
+      cache.set(session, entries);
+      for (const [id, text] of entries) titles.set(id, text);
     }
   }
   await Promise.all([worker(), worker(), worker()]);
@@ -109,7 +113,10 @@ export const useRunErrors = (query: RunErrorsQuery | undefined, options?: Poll) 
   useRead(listRunErrors, query!, options, !!query);
 export const useRecordedRuns = (query: RecordedRunsQuery | undefined, options?: Poll) =>
   useRead(findRuns, query!, options, !!query);
-export const useRunTitles = (sessions: string[]) => useRead(readTitles, sessions);
+export function useRunTitles(sessions: string[]) {
+  const read = useMemo(() => readTitles.bind(null, new Map()), []);
+  return useRead(read, sessions);
+}
 
 export type RunListSource =
   | { kind: "index"; query: RunFilters }

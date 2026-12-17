@@ -205,10 +205,25 @@ it("enriches the shown people only, keeps optional reads optional and changes so
   expect(api.getPerson).toHaveBeenCalledTimes(1);
   rerender("lastSeen");
   expect(result.current.data).toBeUndefined();
-  await waitFor(() => expect(result.current.data?.rows[0].firstSeen).toBeNull());
+  await waitFor(() => expect(result.current.data?.rows[0].firstSeen).toBe(100));
+  expect(api.getPerson).toHaveBeenCalledTimes(1);
   const filtered = await read(() => usePeople({ ...state, agent: "alpha" }, { sort: "spend", limit: 1 }));
   expect(filtered.rows[0]).toMatchObject({ id: "one", goalHits: 1, agentCount: 1 });
   expect(filtered.newPeople).toBeUndefined();
+});
+
+it("reads each person once when expanding People from 5 to 105 in steps of 25", async () => {
+  for (let i = 0; i < 103; i++) {
+    db.exec(`INSERT INTO runs VALUES ('run${i}', 's1', 'alpha', 'person${i}', '${iso(since)}', 'completed', 1, 100)`);
+  }
+  vi.mocked(api.getPerson).mockResolvedValue({ firstSeen: 100 } as PersonDetail);
+  const { result, rerender } = renderHook((limit: number) => usePeople(state, { sort: "runs", limit }), { initialProps: 5 });
+  for (const n of [5, 30, 55, 80, 105]) {
+    rerender(n);
+    await waitFor(() => expect(result.current.data?.rows).toHaveLength(n));
+    expect(api.getPerson).toHaveBeenCalledTimes(n);
+    expect(new Set(vi.mocked(api.getPerson).mock.calls.map(([id]) => id)).size).toBe(n);
+  }
 });
 
 it("attributes each step to the terminal day and gates tool reads", async () => {

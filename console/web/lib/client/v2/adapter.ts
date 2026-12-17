@@ -1,7 +1,8 @@
 import { requireWarehouseTime } from "../warehouse-time";
 import { HEAD_LIMIT, useAgentIndex, type AgentIndexState } from "../../agent-index";
-import { api as fetchApi, ApiError, type RunLimitsConfig } from "../../api";
+import { ApiError, type RunLimitsConfig } from "../../api";
 import { SQL_MAX_LIMIT, SQL_MAX_QUERY_CHARS } from "../../../../../v2/shared/observability";
+import { request } from "../adapter-request";
 import type { ConsoleApi } from "../adapter";
 import { budgetDays } from "../budget-days";
 import type {
@@ -19,15 +20,6 @@ import { API, agentHistory, agentPath, agentRun, cancelPath, detail, experimentR
 import type * as Wire from "./wire";
 
 const sqlLimit = SQL_MAX_LIMIT;
-
-async function request<T>(path: string, signal?: AbortSignal, options?: Parameters<typeof fetchApi<T>>[1]) {
-  try {
-    return await fetchApi<T>(path, { ...options, signal });
-  } catch (error) {
-    if (error instanceof ApiError || signal?.aborted) throw error;
-    throw new ApiError(0, String(error));
-  }
-}
 
 // SQLite indexes use <= until. Analytics SQL and issues already use < until.
 const inclusive = ({ since, until }: Bounds) => ({ since, until: until - 1 });
