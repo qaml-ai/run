@@ -1,4 +1,4 @@
-import { Component, Suspense, useRef, type ReactNode } from "react";
+import { Component, Suspense, type ReactNode } from "react";
 import { ArrowRight, Menu, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent } from "@/components/ui/collapsible";
@@ -9,7 +9,7 @@ import { CreditChip, CreditRow } from "@/components/billing-banner";
 import { FootNav, MainNav, SettingsNav } from "@/components/console-nav";
 import type { Billing, Me } from "@/lib/api";
 import type { Route } from "@/lib/nav";
-import type { Step } from "@/lib/onboarding";
+import { useSetupNext } from "@/lib/setup-runs";
 import { Link } from "@/lib/router";
 import { cn, lazyNamed } from "@/lib/utils";
 
@@ -32,8 +32,7 @@ export interface SidebarProps {
   /** The `to` of the current main or settings item, if any. */
   current?: string;
   overviewTo: string;
-  /** Get started's steps while setup is open and they have loaded; undefined hides the card. */
-  setup?: Step[];
+  setup?: boolean;
   /** Get started is the page shown. */
   starting: boolean;
   /** Agents whose latest run failed (not those waiting for a reply); undefined while unknown. */
@@ -44,16 +43,10 @@ export interface SidebarProps {
  * Get started's progress, above the nav while setup is open. It appears once the steps have loaded (opening, never
  * reserving space) and closes when they're done or skipped.
  */
-function SetupCard({ steps, active }: { steps?: Step[]; active: boolean }) {
-  const open = !!steps?.some(step => !step.done);
-  // While it closes, the card keeps showing the last open state instead of emptying mid-animation.
-  const shown = useRef(steps);
-  if (open) shown.current = steps;
-  const done = shown.current?.filter(step => step.done).length ?? 0;
-  const total = shown.current?.length ?? 3;
-  const next = shown.current?.find(step => !step.done);
+function SetupCard({ open, active }: { open?: boolean; active: boolean }) {
+  const nextLabel = useSetupNext();
   return (
-    <Collapsible open={open}>
+    <Collapsible open={!!open}>
       <CollapsibleContent>
         <div className="pb-4">
           <Link
@@ -64,25 +57,14 @@ function SetupCard({ steps, active }: { steps?: Step[]; active: boolean }) {
               active ? "border-foreground" : "border-sidebar-border hover:border-strong",
             )}
           >
-            <span className="flex items-baseline justify-between gap-2">
-              <span className="text-[13px] font-medium">Get started</span>
-              <span aria-hidden="true" className="text-muted-foreground font-mono preview:font-sans text-xs tabular-nums">
-                {done}/{total}
-              </span>
-              <span className="sr-only">{`${done} of ${total} steps done.`}</span>
+            <span className="block text-[13px] font-medium">Get started</span>
+            <span className="text-muted-foreground mt-1 flex items-center gap-2 text-xs">
+              <span className="truncate">{nextLabel}</span>
+              <ArrowRight
+                aria-hidden="true"
+                className="ml-auto size-3.5 shrink-0 transition-transform group-hover:translate-x-0.5 motion-reduce:transition-none"
+              />
             </span>
-            <span aria-hidden="true" className="bg-sidebar-border mt-2 block h-0.5">
-              <span className="bg-foreground block h-full transition-[width] duration-300" style={{ width: `${(done / total) * 100}%` }} />
-            </span>
-            {next && (
-              <span className="text-muted-foreground mt-2 flex items-center gap-2 text-xs">
-                <span className="truncate">Next: {next.label}</span>
-                <ArrowRight
-                  aria-hidden="true"
-                  className="ml-auto size-3.5 shrink-0 transition-transform group-hover:translate-x-0.5 motion-reduce:transition-none"
-                />
-              </span>
-            )}
           </Link>
         </div>
       </CollapsibleContent>
@@ -109,7 +91,7 @@ export function SidebarContent({ route, me, billing, current, overviewTo, setup,
           )} />
         ) : (
           <>
-            <SetupCard steps={setup} active={starting} />
+            <SetupCard open={setup} active={starting} />
             {preview
               ? <PreviewNavBoundary>
                   <Suspense fallback={null}><PreviewNav current={current} overviewTo={overviewTo} /></Suspense>

@@ -2,7 +2,7 @@ import type { ApiError } from "./request";
 import type {
   Admission, AdmissionQuery, AdmissionSummary, AdmissionSummaryQuery, Agent, Bounds, Budget, Events, EventsQuery,
   Experiment, ExperimentDetail, ExperimentResults, Goal, GoalsQuery, History, HistoryQuery, Issue, IssueDetail,
-  IssueDetailQuery, IssueGroups, IssueGroupsQuery, IssueRuns, IssueRunsQuery, Issues, IssuesQuery, Limits, Me, Model,
+  IssueDetailQuery, IssueGroups, IssueGroupsQuery, IssueRuns, IssueRunsQuery, Issues, IssuesQuery, Limits, Me, Model, MessageOptions,
   ModelsQuery, People, PeopleQuery, PersonDetail, Poll, RecordedRuns, RecordedRunsQuery, RunErrorsQuery, RunLookup,
   Runs, RunsQuery, RunsSummary, RunStepError, ResetSessionModels, SessionDetail, SessionModelResult, SessionQuery, SessionRun, Sessions, SqlResult, Steps,
   SlotHistory, SlotHistoryQuery, StepsQuery, SummaryQuery,
@@ -57,7 +57,7 @@ export interface ConsoleApi {
   listPendingInputs(id: string, signal?: AbortSignal): Promise<PendingInput[]>;
   answerInput(sessionId: string, inputId: string, answer: InputAnswer, options?: { keepalive?: boolean }): Promise<SessionRun>;
   cancelRun(sessionId: string, runId: string): Promise<SessionRun>;
-  sendMessage(sessionId: string, text: string, files?: AttachedFile[]): Promise<SessionRun>;
+  sendMessage(sessionId: string, text: string, options?: MessageOptions | AttachedFile[]): Promise<SessionRun>;
   followSession(sessionId: string, onEvent: (event: SessionEvent) => void, signal: AbortSignal): Promise<void>;
   listSessionEvents(query: { id: string; runId: string; after?: number }, signal?: AbortSignal): Promise<SessionEvent[]>;
   listSessionSchedules(id: string, signal?: AbortSignal): Promise<SessionSchedule[]>;
@@ -75,4 +75,10 @@ export interface ConsoleApi {
   modelCatalog(query: { include?: "unavailable"; keyScope?: string }, signal?: AbortSignal): Promise<import("../api").Model[]>;
   /** Models the account can call now, matching `q` in the id or an alias when given. */
   listModels(query?: ModelsQuery, signal?: AbortSignal): Promise<Model[]>;
+}
+
+/** The composer passes uploaded files directly. Both adapters omit empty attachment lists. */
+export function messageBody(text: string, options: MessageOptions | AttachedFile[] = {}) {
+  const { files, ...rest } = Array.isArray(options) ? { files: options } : options;
+  return { ...rest, prompt: text, wait: false as const, ...(files?.length && { files }) };
 }
