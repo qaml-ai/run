@@ -9,7 +9,6 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { MobileTopBar, NavSheet, SidebarContent, type SidebarProps } from "@/components/app-sidebar";
 import { AutoTopUpAlert } from "@/components/auto-top-up";
 import { BalanceAlert, balanceNoticeShows } from "@/components/billing-banner";
-import { V1MigrationBanner } from "@/components/v1-migration";
 import { consumePreview, usePreview } from "@/lib/preview";
 import { useHomeSearch } from "@/lib/home-filters";
 import { PageSpinner } from "@/components/page-spinner";
@@ -55,11 +54,13 @@ const StatusPanel = lazy(() =>
   ),
 );
 const HomePage = lazyNamed(() => import("@/pages/home/home"), "HomePage");
+const SqlPage = lazyNamed(() => import("@/pages/home/sql"), "SqlPage");
 const AgentsListPage = lazyNamed(() => import("@/pages/agents-next/list"), "AgentsListPage");
 const AgentDetailPage = lazyNamed(() => import("@/pages/agents-next/agent"), "AgentDetailPage");
 const SessionsListPage = lazyNamed(() => import("@/pages/sessions/list"), "SessionsListPage");
 const SessionPage = lazyNamed(() => import("@/pages/sessions/session"), "SessionPage");
 const DrawerHost = lazyNamed(() => import("@/components/obs/drawer-host"), "DrawerHost");
+const V1MigrationBanner = lazyNamed(() => import("@/components/v1-migration"), "V1MigrationBanner");
 const McpNudge = lazyNamed(() => import("@/components/mcp-nudge"), "McpNudge");
 const NotFound = lazyNamed(() => import("@/components/not-found"), "NotFound");
 const AccountPage = lazyNamed(() => import("@/pages/account"), "AccountPage");
@@ -352,6 +353,8 @@ function Console({ me }: { me: Me }) {
     <GetStartedPage billing={billing.data} onboarding={onboarding} reloadBilling={billing.reload} />
   ) : route.page === "home" ? (
     <HomePage team={me.name} />
+  ) : route.page === "sql" ? (
+    <SqlPage />
   ) : route.page === "agents-next" ? (
     <AgentsListPage />
   ) : route.page === "agent-next" ? (
@@ -448,7 +451,7 @@ function Console({ me }: { me: Me }) {
                 {/* One notice at a time: out of credit already says Add credit, and Billing explains why auto top-up is off.
                     Members can't change auto top-up, so the notice is for admins. */}
                 <AutoTopUpAlert billing={billing.data} hide={!admin || route.page === "billing" || (!!billing.data && balanceNoticeShows(billing.data))} onChanged={billing.reload} />
-                <V1MigrationBanner />
+                <McpNudgeBoundary><Suspense fallback={null}><V1MigrationBanner /></Suspense></McpNudgeBoundary>
                 {/* Account shows the email's status itself; Get started keeps the first session to its steps. */}
                 <AccountEmailNotices me={me} hideVerify={starting || route.page === "account"} />
                 {route.tabs === "integrations" && !starting && <IntegrationsHeader active={path} />}

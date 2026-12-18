@@ -1,3 +1,4 @@
+import { createRequire } from "node:module";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { selectApi } from "@/lib/client/api";
 import type { IssueRef } from "@/lib/client/types";
@@ -135,6 +136,43 @@ it("stays within the SQL guard for 30 days and marks a full page incomplete", as
   expect(page.truncated).toBe(true);
   for (const { sql } of statements()) {
     expect(sql.match(/ AS d\d+\b/g)).toHaveLength(30);
+  }
+});
+
+it.each([2, 10])("counts 90 local days across month %i, including both sides of midnight", async month => {
+  const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite");
+  const db = new DatabaseSync(":memory:");
+  const starts = Array.from({ length: 90 }, (_, i) => +new Date(2026, month, i - 40));
+  const end = +new Date(2026, month, 49, 12);
+  const agent = "a".repeat(512);
+  try {
+    db.exec(`CREATE TABLE errors (ts, issue_key, layer, category, tool_name, run_id, run_status, user_id, error_summary, model, agent);
+      CREATE TABLE admission_events (ts, status, run_id, user_id);
+      CREATE TABLE runs (run_id, agent);`);
+    const add = (time: number, id: number) => {
+      const ts = new Date(time).toISOString();
+      db.prepare("INSERT INTO errors VALUES (?, 'k', 'tool', 'error', 't', ?, 'failed', 'u', '', '', ?)").run(ts, id, agent);
+      db.prepare("INSERT INTO admission_events VALUES (?, 'queued', ?, 'u')").run(ts, id);
+      db.prepare("INSERT INTO runs VALUES (?, ?)").run(id, agent);
+    };
+    for (const [i, start] of starts.entries()) {
+      add(start - 1, i);
+      add(start, i);
+      if (i % 3 === 0) add(start, i); // Repeated errors count once per run per day.
+    }
+    add(end, 100);
+    fetcher.mockImplementation(async (_, init) => {
+      const { sql } = JSON.parse(String(init.body));
+      return Response.json({ rows: db.prepare(sql).all(), scope: { tables: [] }, coverage: {} });
+    });
+    const { groups } = await api.listIssueGroups({ since: starts[0], until: end, buckets: starts, agent });
+    expect(statements()).toHaveLength(2);
+    expect(groups[0].firstSeen).toBe(starts[0] - 1);
+    expect(groups[0].runs).toBe(90);
+    expect(groups[0].daily).toEqual(starts.map((_, i) => i === 89 ? 1 : 2));
+    expect(groups[1].daily).toEqual(starts.map((_, i) => i === 89 ? 1 : i % 3 === 0 ? 3 : 2));
+  } finally {
+    db.close();
   }
 });
 

@@ -10,6 +10,8 @@ import type {
   AttachedFile, InputAnswer, PendingInput, SessionEvent, SessionHistory, SessionHistoryQuery, SessionSchedule,
 } from "./types";
 
+export type UsageQuery = { days: number; by?: "session" };
+
 /**
  * Reads are standalone functions so hooks can pass them straight to useRead.
  * For runs and admissions, groupBy "day" uses one analytics SQL query per series.

@@ -3,7 +3,7 @@ import { useEffect } from "react";
 export function homeFilters(params: URLSearchParams) {
   const range = params.get("range");
   return {
-    range: range === "30d" || range === "today" ? range : "7d",
+    range: range === "30d" || range === "90d" || range === "today" ? range : "7d",
     agent: params.get("agent") || undefined,
   } as const;
 }

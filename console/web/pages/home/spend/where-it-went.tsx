@@ -4,6 +4,7 @@ import { InlineLink } from "@/components/obs/inline-link";
 import { Table, TableBody, TableFrame, TableHead, TableHeader, TableMeta, TableRow } from "@/components/ui/table";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { agentPath } from "@/lib/config-changes";
+import { useAgentIndex } from "@/lib/agent-index";
 import { openDrawer } from "@/lib/drawers";
 import type { HomeState } from "@/lib/home-state";
 import { navigate } from "@/lib/router";
@@ -13,18 +14,34 @@ import type { Breakdown, BreakdownBy, BreakdownRow } from "../usage/model";
 import { Cell, Change, LinkRow, RowButton, RowLink, TableFooter, TotalRow } from "../usage/obs-table";
 import { periodWords, plural, shareWords } from "../usage/words";
 
-const columnName: Record<BreakdownBy, string> = { model: "Model", agent: "Agent", person: "Person", tool: "Tool" };
+const columnName: Record<BreakdownBy, string> = { model: "Model", agent: "Agent", person: "Person", tool: "Tool", session: "Session" };
 // Ink down to light grey: the five biggest rows, then Other. Red stays for failures only.
 const SHADES = [100, 76, 58, 44, 32];
 const shade = (i: number | undefined) => `color-mix(in oklab, var(--foreground) ${i === undefined ? 18 : SHADES[i]}%, var(--card))`;
 
 type Line = { name: ReactNode; meta?: ReactNode; plain: string; open?: () => void; to?: string; mono?: boolean };
 
-function line(row: BreakdownRow, state: HomeState, setBy: (by: BreakdownBy) => void, more?: () => void): Line {
+type Sessions = Map<string, { key: string; definition: string | null }>;
+
+function line(row: BreakdownRow, state: HomeState, setBy: (by: BreakdownBy) => void, sessions: Sessions, more?: () => void): Line {
   const { window, agent } = state;
   const agents = row.agents && (row.agents.count > 1
     ? `${row.agents.first} and ${plural(row.agents.count - 1, "other agent", "other agents")}` : row.agents.first);
   switch (row.kind) {
+    case "session": {
+      const found = sessions.get(row.key);
+      const name = found?.key ?? row.name;
+      return {
+        name, plain: name, mono: /^agt_/.test(name), to: `sessions/${encodeURIComponent(row.key)}`,
+        meta: [found?.definition, row.runs ? `${plural(row.runs, "run", "runs")} · ${formatRunCost(row.spend / row.runs)} a run` : undefined]
+          .filter(Boolean).join(" · ") || undefined,
+      };
+    }
+    case "otherSessions":
+      return {
+        name: "Other sessions", plain: "Other sessions", open: more,
+        meta: [row.sessions !== undefined && plural(row.sessions, "session", "sessions"), row.runs !== undefined && plural(row.runs, "run", "runs")].filter(Boolean).join(" · "),
+      };
     case "model":
       return {
         name: row.name, plain: row.name, mono: true,
@@ -102,20 +119,26 @@ export function WhereItWent({ state, data, setBy, shown, onMore, onFewer, compar
 }) {
   const [lit, setLit] = useState<string>();
   const words = periodWords(state);
-  const { rows, total, by } = data;
+  const { total, by } = data;
+  // A session's name and agent come from the sessions list the console already holds, so no extra request.
+  const index = useAgentIndex({ enabled: by === "session" });
+  const sessions: Sessions = new Map(index.agents?.map(a => [a.id, { key: a.key, definition: a.definition }]));
+  // When every session with spend is listed, there is no remainder to show.
+  const rows = data.rows.filter(row => row.kind !== "otherSessions" || row.spend || row.previous || row.sessions);
   const positive = rows.filter(row => row.spend > 0).sort((a, b) => b.spend - a.spend);
   const top = positive.slice(0, positive.length > 6 ? 5 : 6);
   const rest = positive.filter(row => !top.includes(row));
   // Groups of many (everyone else, no person) wear the light Other shade, so ink goes to the named rows.
-  const group = (row: BreakdownRow) => row.kind === "everyoneElse" || row.kind === "noPerson";
+  const group = (row: BreakdownRow) => row.kind === "everyoneElse" || row.kind === "noPerson" || row.kind === "otherSessions";
   const shades = new Map(top.filter(row => !group(row)).map((row, i) => [row.key, i < 5 ? i : undefined]));
-  const lines = new Map(rows.map(row => [row.key, line(row, state, setBy, onMore)]));
+  const lines = new Map(rows.map(row => [row.key, line(row, state, setBy, sessions, onMore)]));
   // Segments follow the table's order, so the bar reads like the rows under it. Shades follow size.
   const segments: { keys: string[]; label: string; spend: number; shade?: number }[] = [
     ...rows.filter(row => top.includes(row)).map(row => ({ keys: [row.key], label: lines.get(row.key)!.plain, spend: row.spend, shade: shades.get(row.key) })),
     ...(rest.length ? [{ keys: rest.map(row => row.key), label: "Other", spend: rest.reduce((sum, row) => sum + row.spend, 0) }] : []),
   ];
   const people = Math.min(shown, rows.filter(row => row.kind === "person").length);
+  const listed = Math.min(shown, rows.filter(row => row.kind === "session").length);
   const segmentOf = (key: string) => segments.find(segment => segment.keys.includes(key));
   return (
     <>
@@ -131,7 +154,7 @@ export function WhereItWent({ state, data, setBy, shown, onMore, onFewer, compar
             <TableRow className="hover:bg-transparent">
               <TableHead>{columnName[by]}</TableHead>
               <TableHead numeric className="w-[14%]">Share</TableHead>
-              <TableHead numeric className="w-[18%]">{words.column}</TableHead>
+              {comparable && <TableHead numeric className="w-[18%]">{words.column}</TableHead>}
               <TableHead numeric className="w-[16%]">Spend</TableHead>
             </TableRow>
           </TableHeader>
@@ -140,7 +163,7 @@ export function WhereItWent({ state, data, setBy, shown, onMore, onFewer, compar
               const { name, meta, open, to, mono } = lines.get(row.key)!;
               const segment = segmentOf(row.key);
               const swatch = segment ? shade(segment.shade) : "transparent";
-              const label = to ? <RowLink to={to}>{name}</RowLink>
+              const label = to ? <RowLink to={to} className={cn(mono && "font-mono text-xs/5")}>{name}</RowLink>
                 : open ? <RowButton onClick={open} className={cn(mono && "font-mono text-xs/5")}>{name}</RowButton>
                 : <span className={cn("block truncate text-sm/5 font-medium", mono && "font-mono text-xs/5")}>{name}</span>;
               return (
@@ -157,7 +180,7 @@ export function WhereItWent({ state, data, setBy, shown, onMore, onFewer, compar
                     </span>
                   </Cell>
                   <Cell numeric>{shareWords(row.spend, total.spend)}</Cell>
-                  <Cell numeric><Change current={row.spend} previous={row.previous} comparable={comparable} /></Cell>
+                  {comparable && <Cell numeric><Change current={row.spend} previous={row.previous} comparable={comparable} /></Cell>}
                   <Cell numeric>{row.estimatedCalls ? "≈ " : ""}{formatSpend(row.spend)}</Cell>
                 </LinkRow>
               );
@@ -165,19 +188,21 @@ export function WhereItWent({ state, data, setBy, shown, onMore, onFewer, compar
             <TotalRow>
               <Cell>Total</Cell>
               <Cell numeric>100%</Cell>
-              <Cell numeric><Change current={total.spend} previous={total.previous} comparable={comparable} /></Cell>
+              {comparable && <Cell numeric><Change current={total.spend} previous={total.previous} comparable={comparable} /></Cell>}
               <Cell numeric>{formatSpend(total.spend)}</Cell>
             </TotalRow>
           </TableBody>
         </Table>
-        {by === "person" && (
+        {(by === "person" || by === "session") && (
           <TableFooter links={(onMore || onFewer) && (
             <>
               {onFewer && <InlineLink onClick={onFewer}>Show fewer</InlineLink>}
               {onMore && <InlineLink onClick={onMore}>Show 25 more</InlineLink>}
             </>
           )}>
-            {plural(people + (rows.find(row => row.kind === "everyoneElse")?.people ?? 0), "person", "people")} · top {formatCount(people)} by spend
+            {by === "person"
+              ? <>{plural(people + (rows.find(row => row.kind === "everyoneElse")?.people ?? 0), "person", "people")} · top {formatCount(people)} by spend</>
+              : <>{plural(listed + (rows.find(row => row.kind === "otherSessions")?.sessions ?? 0), "session", "sessions")} · top {formatCount(listed)} by spend</>}
           </TableFooter>
         )}
         {by === "tool" && (

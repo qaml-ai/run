@@ -53,9 +53,9 @@ const tick = { fill: "var(--muted-foreground)", fontSize: 12, fontFamily: "inher
 
 type Query = Bounds & { bucketMs: number; agent?: string };
 
-// 30 days of hours is 720 buckets: read them in three pages for "most often".
+// Each page holds 288 buckets. The retained 30 days fit in three, even with a partial first hour.
 async function readHours({ since, until }: Bounds, signal?: AbortSignal) {
-  const step = 240 * BUCKET_MS.week;
+  const step = 288 * BUCKET_MS.week;
   const pages: Promise<{ buckets: SlotBucket[] }>[] = [];
   for (let start = since; start < until; start += step) {
     pages.push(getSlotHistory({ since: start, until: Math.min(until, start + step), bucketMs: BUCKET_MS.week }, signal));
@@ -269,7 +269,11 @@ export function useSlots({ window, agent, day }: HomeState) {
   const own = useRead(getSlotHistory, { since: window.since, until: window.until, bucketMs, agent } as Query, {}, !!agent);
   const buckets = history.data?.buckets;
   const total = buckets?.reduce((sum, bucket) => sum + bucket.atLimitMs, 0) ?? 0;
-  const hours = useRead(readHours, { since: window.since, until: window.until }, {}, span === "month" && !agent && total > 0);
+  // The ledger retains at most 30 days. Start on the hour containing the first
+  // covered instant, keeping the original grid when coverage starts mid-hour.
+  const first = Math.max(window.since, history.data?.coverage.availableSince ?? window.since);
+  const since = first - (first - window.since) % BUCKET_MS.week;
+  const hours = useRead(readHours, { since, until: window.until }, {}, span === "month" && !agent && total > 0);
   // A queue for a slot, not one held back by the rate limit, as the queue line under the chart means.
   const queuedInRange = buckets && buckets.some(bucket => bucket.queuedByCause.concurrency > 0);
   return { span, isLive, history, own, hours, queuedInRange };

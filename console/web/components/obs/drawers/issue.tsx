@@ -515,7 +515,7 @@ export function IssueDrawer({ value }: { value: string }) {
     body = (
       <>
         This issue didn't happen {rangeWords(state.range)}.
-        {state.range !== "30d" && <> <InlineLink onClick={() => state.setRange("30d")}>Show the last 30 days</InlineLink></>}
+        {state.range !== "30d" && state.range !== "90d" && <> <InlineLink onClick={() => state.setRange("30d")}>Show the last 30 days</InlineLink></>}
       </>
     );
   }

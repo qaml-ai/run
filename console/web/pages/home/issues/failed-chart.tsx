@@ -53,9 +53,10 @@ function keyItems({ range, window }: HomeState, days: string[]) {
 export function dayLabels(count: number, { crowded = false, picked = -1 }: { crowded?: boolean; picked?: number } = {}) {
   const last = count - 1;
   const month = count > 14;
+  const quarter = count > 45;
   // How many days apart two labels sit at the least.
-  const room = month ? 3 : crowded ? 2 : 1;
-  const regular = (i: number) => (month ? i % 5 === 0 : !crowded || (last - i) % 2 === 0);
+  const room = quarter ? 5 : month ? 3 : crowded ? 2 : 1;
+  const regular = (i: number) => (quarter ? i % 14 === 0 : month ? i % 5 === 0 : !crowded || (last - i) % 2 === 0);
   return (i: number) => i === last || i === picked || (regular(i) && (picked < 0 || Math.abs(i - picked) >= room));
 }
 

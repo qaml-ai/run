@@ -5,13 +5,15 @@ import { routeFor, type HomeTab } from "./nav";
 import { navigate, usePath, useSearch } from "./router";
 import { formatDayRange } from "./time-words";
 
-export const ranges = ["today", "7d", "30d"] as const;
+export const ranges = ["today", "7d", "30d", "90d"] as const;
 export type Range = typeof ranges[number];
-const labels = { today: "Today", "7d": "Last 7 days", "30d": "Last 30 days" };
+const labels = { today: "Today", "7d": "Last 7 days", "30d": "Last 30 days", "90d": "Last 90 days" };
+/** How many days each range covers. */
+export const rangeLength: Record<Range, number> = { today: 1, "7d": 7, "30d": 30, "90d": 90 };
 
 export function rangeWindow(range: Range, now: number | Date, day?: string) {
   const today = new Date(now);
-  const length = range === "30d" ? 30 : range === "7d" ? 7 : 1;
+  const length = rangeLength[range];
   const first = midnight(today, 1 - length);
   const days = Array.from({ length }, (_, i) => ymd(midnight(first, i)));
   const picked = day ? days.indexOf(day) : -1;

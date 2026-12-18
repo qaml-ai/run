@@ -23,7 +23,7 @@ export function AgentsTable({ data, column, comparable }: { data: AgentRows; col
   const cells = (row: AgentRow) => (
     <>
       <Cell numeric>{formatCount(row.runs)}</Cell>
-      <Cell numeric><Change current={row.runs} previous={row.previousRuns} comparable={comparable} /></Cell>
+      {comparable && <Cell numeric><Change current={row.runs} previous={row.previousRuns} comparable={comparable} /></Cell>}
       <Cell numeric>{row.people || !row.runs ? formatCount(row.people) : <span className="text-muted-foreground">No person</span>}</Cell>
       <Cell numeric className="py-2"><Failed row={row} /></Cell>
       <Cell numeric>{duration(row.p50Ms)}</Cell>
@@ -38,7 +38,7 @@ export function AgentsTable({ data, column, comparable }: { data: AgentRows; col
           <TableRow className="hover:bg-transparent">
             <TableHead>Agent</TableHead>
             <TableHead numeric><Defined tip={DEFINITIONS.runs}>Runs</Defined></TableHead>
-            <TableHead numeric>{column}</TableHead>
+            {comparable && <TableHead numeric>{column}</TableHead>}
             <TableHead numeric>People</TableHead>
             <TableHead numeric><Defined tip={DEFINITIONS.failedRuns}>Failed</Defined></TableHead>
             <TableHead numeric><Defined tip={DEFINITIONS.typical}>Typical reply</Defined></TableHead>

@@ -11,6 +11,7 @@ const {
   listAdmissionEvents, summarizeAdmission, getPerson, listPeople, getGoal, listGoals, listEvents,
   getExperiment, getExperimentResults, listExperiments, getMe, getLimits, getBudget, listModels,
 } = v2Api;
+import { getUsage } from "@/lib/client/v2/usage";
 
 const fetcher = vi.fn<(url: string, init: RequestInit) => Promise<Response>>();
 const reply = (data: unknown, status = 200) => fetcher.mockResolvedValueOnce(Response.json(data, { status }));
@@ -576,6 +577,26 @@ it.each([10, null])("combines occupancy with compact billing for concurrency lim
   expect(fetcher.mock.calls.map(([url]) => url)).toEqual(["/console/v2/me", "/console/v2/billing?detail=false"]);
   expect(fetcher.mock.calls[0][1].signal).toBe(controller.signal);
   expect(fetcher.mock.calls[1][1].signal).toBe(controller.signal);
+});
+
+it("maps usage by agent to sessions including nested model and remainder totals", async () => {
+  const totals = { responses: 3, input: 10, output: 2, cost: 0.05 };
+  const model = { ...totals, model: "m", kind: "turn" };
+  const days = [{ ...model, day: "2026-12-14" }];
+  const { signal } = new AbortController();
+  reply({ days });
+  expect(await getUsage({ days: 7 }, signal)).toEqual({ days });
+  expect(last("usage")).toMatchObject({ method: "GET", query: { days: "7" }, signal });
+  reply({
+    days, agents: [{ ...totals, agentId: "agt_1", agentKey: "test", deleted: false, models: [{ ...model, agentMs: 12 }] }],
+    otherAgents: { ...totals, count: 5, agentMs: 6 }, unattributed: totals,
+  });
+  expect(await getUsage({ days: 90, by: "session" }, signal)).toEqual({
+    days, sessions: [{ ...totals, sessionId: "agt_1", sessionKey: "test", sessionDeleted: false, models: [{ ...model, activeMs: 12 }] }],
+    otherSessions: { ...totals, count: 5, activeMs: 6 }, unattributed: totals,
+  });
+  expect(last("usage")).toMatchObject({ method: "GET", query: { days: "90", by: "agent", limit: "1000" }, signal });
+  expect(fetcher).toHaveBeenCalledTimes(2);
 });
 
 it("reads the budget with minimum recent activity and sums models by UTC day", async () => {

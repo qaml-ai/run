@@ -67,6 +67,8 @@ export async function readDaily({ since, until, length, agent, sessions, hasGoal
   const start = coverage.dataStartAt ? requireWarehouseTime(coverage.dataStartAt) : -Infinity;
   const history = days.slice(0, historyDays).filter((_, i) => +dates[i + 1] > start);
   return {
+    // When recording began (ms), or undefined when the warehouse reports no start.
+    dataStart: coverage.dataStartAt ? start : undefined,
     days: days.slice(historyDays),
     usual: {
       runs: usualRange(history.map(day => day.runs)),

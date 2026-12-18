@@ -1,4 +1,4 @@
-import type { HomeState } from "@/lib/home-state";
+import { rangeLength, type HomeState } from "@/lib/home-state";
 import { navigate, usePath, useSearch } from "@/lib/router";
 import { formatCount, formatDayLabel, formatPercent, formatSpend } from "@/lib/time-words";
 import type { UsualRange } from "@/lib/usual-range";
@@ -25,8 +25,8 @@ export function periodWords({ range, day, window }: HomeState) {
     };
   }
   if (range === "today") return { label: "Today so far", then: "yesterday by this time", column: "vs yesterday by now" };
-  if (range === "30d") return { label: "Last 30 days", then: "in the previous 30 days", column: "vs previous 30 days" };
-  return { label: "Last 7 days", then: "in the previous 7 days", column: "vs previous 7 days" };
+  const days = rangeLength[range];
+  return { label: `Last ${days} days`, then: `in the previous ${days} days`, column: `vs previous ${days} days` };
 }
 
 /** "Dec 1–7" for the chart key. */
