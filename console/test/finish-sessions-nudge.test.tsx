@@ -18,7 +18,8 @@ const caret = () => quote().querySelector("span:empty");
 
 async function showCard(path: string, { preview = true, agents = [failed] } = {}) {
   history.replaceState(null, "", "/console/" + path);
-  if (preview) localStorage.setItem("camelrun.preview:test", "new-console");
+  // The new console is the default, so the old one is the opt-out.
+  localStorage.setItem("camelrun.preview:test", preview ? "new-console" : "off");
   consumePreview({ tenantId: account });
   setAgentIndexAccount(account);
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
