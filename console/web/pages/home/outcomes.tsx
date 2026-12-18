@@ -136,7 +136,7 @@ export function OutcomesTab({ state }: { state: HomeState }) {
               {people.data.truncated ? (
                 <Card className="px-5 py-4 text-[13px]/5">
                   <p>
-                    {range === "30d" && !day
+                    {(range === "30d" || range === "90d") && !day
                       ? <>New people are counted over 7 days or less. <InlineLink onClick={() => state.setRange("7d")}>Show the last 7 days</InlineLink></>
                       : `There were too many runs ${when} to count new people.`}
                   </p>

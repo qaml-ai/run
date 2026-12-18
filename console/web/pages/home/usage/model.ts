@@ -118,11 +118,11 @@ export type Tools = {
 };
 
 /** Spend › Where it went. Every view's rows add up to `total.spend` (and `total.previous`) exactly. */
-export type BreakdownBy = "model" | "agent" | "person" | "tool";
+export type BreakdownBy = "model" | "agent" | "person" | "session" | "tool";
 export type BreakdownRow = {
   key: string;
   kind:
-    | "model" | "agent" | "person" | "tool"
+    | BreakdownBy
     /** Model view: everything that isn't a model call (tool fees and running time). */
     | "notModelCalls"
     /** Tool view: what every model call charged. */
@@ -135,9 +135,11 @@ export type BreakdownRow = {
     | "untitledAgents"
     /** Person view: everyone not shown above. */
     | "everyoneElse"
+    /** Session view: sessions outside the current ranking, including previous-only spend. */
+    | "otherSessions"
     /** Person view: runs with no person on them. */
     | "noPerson";
-  /** The model id (short form), agent slug, person id or tool name. Empty for the group kinds. */
+  /** The model id (short form), agent slug, person id, session id or tool name. Empty for the group kinds. */
   name: string;
   spend: number;
   /** Null when there's nothing to compare: the row first appears in this period. */
@@ -145,6 +147,7 @@ export type BreakdownRow = {
   runs?: number;
   calls?: number;
   people?: number;
+  sessions?: number;
   /** Agents behind the row (person and no-person rows): the first by name and how many. */
   agents?: { first: string; count: number };
   /** Calls in the row priced from token counts rather than billed. */
@@ -156,7 +159,7 @@ export type Breakdown = {
   total: { spend: number; previous: number };
   /** Person view: per-person spend in the range, people only. */
   typical?: { medianUnder: number; topFivePercentOver: number };
-  /** Person view: more people beyond the rows shown. */
+  /** More people or sessions beyond the rows shown. */
   more?: boolean;
 };
 

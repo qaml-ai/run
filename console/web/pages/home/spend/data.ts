@@ -57,6 +57,16 @@ function readPersonGroups({ window, agent, limit }: Query, anonymous: boolean, s
     ORDER BY spend DESC, label`, signal, anonymous ? 1 : limit + 1);
 }
 
+function readSessionGroups({ window, agent, limit }: Query, signal?: AbortSignal) {
+  const period = periodCase("r.ts", window);
+  return readRows<Group & { previous_runs: number }>(`WITH charges AS (
+    SELECT r.${columns.sessionId} AS label, r.cost_usd, ${period.expression} AS period
+    FROM runs r WHERE ${period.where}${agentFilter(agent)}
+  ) SELECT label, ${amounts}, COUNT(CASE WHEN period = 'previous' THEN 1 END) AS previous_runs
+    FROM charges GROUP BY 1 HAVING COUNT(CASE WHEN period = 'current' THEN 1 END) > 0
+    ORDER BY spend DESC, label`, signal, limit + 1);
+}
+
 function upperBound(lower: number) {
   // Both the bucket and its width are whole cents, including across tier boundaries.
   return Math.round((lower + bucketWidth(lower, "money")) * 100) / 100;
@@ -127,6 +137,19 @@ function amountsOf({ current, previous }: PeriodTotals): Amounts {
 async function readBreakdown(query: Query, signal?: AbortSignal): Promise<Breakdown> {
   const { by, limit } = query;
   const periods = warehouseTotals(query, signal);
+  if (by === "session") {
+    const [totals, ranked] = await Promise.all([periods, readSessionGroups(query, signal)]);
+    const total = amountsOf(totals);
+    const shown = ranked.slice(0, limit).map(({ label, n, spend, previous, previous_runs }) => ({
+      kind: "session" as const, key: label, name: label, runs: n, spend, previous: previous_runs ? previous : null,
+    }));
+    // Even with all current sessions shown, previous-only sessions can carry spend.
+    const other = {
+      ...row("otherSessions", residual(total, shown)), sessions: totals.current.sessions - shown.length,
+      runs: totals.current.runs - shown.reduce((sum, r) => sum + r.runs, 0),
+    };
+    return { by, total, rows: [...shown, other], more: ranked.length > limit };
+  }
   if (by === "person") {
     const [totals, ranked, anonymous, typical] = await Promise.all([
       periods, readPersonGroups(query, false, signal), readPersonGroups(query, true, signal), readTypical(query, signal),

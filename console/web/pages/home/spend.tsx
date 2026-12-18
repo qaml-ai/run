@@ -22,7 +22,7 @@ import { dayBounds, rangeWords, SectionHead } from "./usage/shared";
 import { CoverageNotes, EmptyLine, LoadError, Loading, TableSkeleton, WarehouseDown } from "./usage/states";
 import { daysLabel, periodWords, shareWords, spanLabel, spikes, usualWords, useUrlOption } from "./usage/words";
 
-const VIEWS = ["model", "agent", "person", "tool"] as const;
+const VIEWS = ["model", "agent", "person", "session", "tool"] as const;
 const CHART_HEIGHT = 240;
 
 /**
@@ -215,6 +215,7 @@ export function SpendTab({ state }: { state: HomeState }) {
                 <ToggleGroupItem value="model">Model</ToggleGroupItem>
                 <ToggleGroupItem value="agent">Agent</ToggleGroupItem>
                 <ToggleGroupItem value="person">Person</ToggleGroupItem>
+                <ToggleGroupItem value="session">Session</ToggleGroupItem>
                 <ToggleGroupItem value="tool">Tool</ToggleGroupItem>
               </ToggleGroup>
             </SectionHead>
@@ -224,8 +225,8 @@ export function SpendTab({ state }: { state: HomeState }) {
               : !breakdown.data.total.spend && !breakdown.data.total.previous ? <EmptyLine>No spend {rangeWords(state)}.</EmptyLine>
               : (
                 <WhereItWent state={state} data={breakdown.data} setBy={changeBy} shown={shown} comparable={totals.data?.comparable ?? true}
-                  onMore={by === "person" && breakdown.data.more ? () => setShown(shown + 25) : undefined}
-                  onFewer={by === "person" && shown > 5 ? () => setShown(5) : undefined} />
+                  onMore={(by === "person" || by === "session") && breakdown.data.more ? () => setShown(shown + 25) : undefined}
+                  onFewer={(by === "person" || by === "session") && shown > 5 ? () => setShown(5) : undefined} />
               )}
           </section>
           <section className="mt-8" aria-label="Spend on failed runs">

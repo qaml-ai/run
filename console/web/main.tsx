@@ -55,6 +55,7 @@ const StatusPanel = lazy(() =>
   ),
 );
 const HomePage = lazyNamed(() => import("@/pages/home/home"), "HomePage");
+const SqlPage = lazyNamed(() => import("@/pages/home/sql"), "SqlPage");
 const AgentsListPage = lazyNamed(() => import("@/pages/agents-next/list"), "AgentsListPage");
 const AgentDetailPage = lazyNamed(() => import("@/pages/agents-next/agent"), "AgentDetailPage");
 const SessionsListPage = lazyNamed(() => import("@/pages/sessions/list"), "SessionsListPage");
@@ -352,6 +353,8 @@ function Console({ me }: { me: Me }) {
     <GetStartedPage billing={billing.data} onboarding={onboarding} reloadBilling={billing.reload} />
   ) : route.page === "home" ? (
     <HomePage team={me.name} />
+  ) : route.page === "sql" ? (
+    <SqlPage />
   ) : route.page === "agents-next" ? (
     <AgentsListPage />
   ) : route.page === "agent-next" ? (

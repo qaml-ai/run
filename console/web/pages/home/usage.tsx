@@ -10,6 +10,7 @@ import { navigate } from "@/lib/router";
 import { formatChange, formatCount, formatDayLabel } from "@/lib/time-words";
 import { isUnusual, type UsualRange } from "@/lib/usual-range";
 import { AgentsTable } from "./usage/agents-table";
+import { ExportCsv } from "./usage/export-csv";
 import { ChartCard, DailyChart, type KeyItem } from "./usage/daily-chart";
 import { useAgentRows, useDaily, usePeople, usePeriodTotals, useTools } from "./usage/data";
 import type { ChartDay, Daily, PeopleSort, PeriodTotals, Read } from "./usage/model";
@@ -223,11 +224,14 @@ export function UsageTab({ state }: { state: HomeState }) {
       {!daily.unavailable && (!nothing || view === "tools") && (
         <section className="mt-8" aria-label={titles[view]}>
           <SectionHead title={titles[view]}>
-            <ToggleGroup aria-label="Break down by" value={[view]} onValueChange={value => setView(value[0] as View)}>
-              <ToggleGroupItem value="agents">Agents</ToggleGroupItem>
-              <ToggleGroupItem value="people">People</ToggleGroupItem>
-              <ToggleGroupItem value="tools">Tools</ToggleGroupItem>
-            </ToggleGroup>
+            <div className="flex flex-wrap items-center gap-3">
+              <ExportCsv state={state} />
+              <ToggleGroup aria-label="Break down by" value={[view]} onValueChange={value => setView(value[0] as View)}>
+                <ToggleGroupItem value="agents">Agents</ToggleGroupItem>
+                <ToggleGroupItem value="people">People</ToggleGroupItem>
+                <ToggleGroupItem value="tools">Tools</ToggleGroupItem>
+              </ToggleGroup>
+            </div>
           </SectionHead>
           {view === "agents" && <AgentsView state={state} comparable={comparable} />}
           {view === "people" && <PeopleView state={state} totals={totals.data} />}

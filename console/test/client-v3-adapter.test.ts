@@ -2,6 +2,8 @@ import { createRequire } from "node:module";
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { useAgentIndex, useAgentSearch } from "@/lib/agent-index";
+import { getUsage } from "@/lib/client/usage";
+import { ymd } from "@/lib/local-day";
 import { useSessionEvents } from "@/lib/client/sessions";
 import { selectApi } from "@/lib/client/api";
 import type {
@@ -449,18 +451,20 @@ it.each([
   }
 });
 
-it("uses one summary and one SQL request each for 30 local days, with no UTC groups", async () => {
-  const bounds = { since: +new Date(2026, 11, 1), until: +new Date(2026, 11, 31) };
-  const times = [+new Date(2026, 11, 14, 21)];
+it.each([[30, 0], [90, 0], [90, -90]])("reads all %i local days at offset %i in one SQL request per series", async (days, offset) => {
+  const start = 31 + offset - days;
+  const bounds = { since: +new Date(2026, 11, start), until: +new Date(2026, 11, 31 + offset) };
+  const times = Array.from({ length: days }, (_, i) => +new Date(2026, 11, start + i, 21));
   fetcher.mockImplementation(async (url, init) => {
-    if (!url.endsWith("/analytics/sql")) return Response.json(dailySummary(bounds, 1));
+    if (!url.endsWith("/analytics/sql")) return Response.json(dailySummary(bounds, days));
     return Response.json(dailySql(await executeDays(JSON.parse(String(init.body)).sql, times)));
   });
-  const q = { ...bounds, groupBy: "day" } as const;
+  const q = { ...bounds, groupBy: "day", limit: days } as const;
+  const keys = times.map(ms => ymd(new Date(ms)));
   expect(await summarizeRuns(q)).toMatchObject({
-    cut: false, groups: [{ key: "2026-12-14", runs: 1, goalHits: 1, toolErrors: 1 }],
+    cut: false, groups: keys.map(key => ({ key, runs: 1, goalHits: 1, toolErrors: 1 })),
   });
-  expect(await summarizeAdmission(q)).toMatchObject({ cut: false, groups: [{ key: "2026-12-14", events: 1 }] });
+  expect(await summarizeAdmission(q)).toMatchObject({ cut: false, groups: keys.map(key => ({ key, events: 1 })) });
   expect(fetcher.mock.calls.map(([url]) => url.split("?")[0])).toEqual([
     "/console/v3/runs/summary", "/console/v3/analytics/sql",
     "/console/v3/admission-events/summary", "/console/v3/analytics/sql",
@@ -581,6 +585,27 @@ it("sends typed SQL through the cookie proxy, keeps its envelope and recognizes 
   expect(isAnalyticsUnavailable(error)).toBe(true);
   expect(isAnalyticsUnavailable(new ApiError(503, "unexpected", "other"))).toBe(false);
   expect(isAnalyticsUnavailable(new ApiError(400, "bad", "analytics_backend_unavailable"))).toBe(false);
+});
+
+it("keeps SQL columns in projection order even with no rows", async () => {
+  const statement = "SELECT ts, model FROM runs WHERE 1 = 0";
+  const columns = [{ name: "ts", type: "TIMESTAMP" }, { name: "model", type: "VARCHAR" }];
+  reply({ ...dailySql([]), columns, scope: { ...timed, tables: ["runs"], sql: statement } });
+  const result = await sql<{ ts: string; model: string }>(statement, 10);
+  expect(result.rows).toEqual([]);
+  expect(result.columns).toEqual(columns);
+});
+
+it("surfaces a rejected SQL query as an ApiError with the guard's message", async () => {
+  const guardPath = "../../v2/worker/src/observability/sql-guard.ts";
+  const { guardAndRewriteSql } = await import(guardPath);
+  const statement = "SELECT 1";
+  const error = { status: 400, code: "sql_query_rejected", message: "Expected FROM at the end of the query." };
+  expect(() => guardAndRewriteSql(statement, { tenantId: "tenant", schemaVersion: "v3" })).toThrow(expect.objectContaining(error));
+  reply({ error: { code: error.code, message: error.message } }, error.status);
+  const rejected = sql(statement, 10);
+  await expect(rejected).rejects.toBeInstanceOf(ApiError);
+  await expect(rejected).rejects.toMatchObject(error);
 });
 
 it("maps admission event and summary queries, scopes, wait statistics and coverage", async () => {
@@ -713,6 +738,24 @@ it.each([10, null])("reads occupancy and concurrency limit %s directly from limi
   expect(await getLimits(undefined, controller.signal)).toEqual(limits);
   expect(fetcher.mock.calls.map(([url]) => url)).toEqual(["/console/v3/limits"]);
   expect(fetcher.mock.calls[0][1].signal).toBe(controller.signal);
+});
+
+it("reads UTC days or the session split in one GET and normalizes the deletion flag", async () => {
+  const totals = { responses: 4, input: 10, output: 8, cost: 0.5 };
+  const model = { ...totals, model: "m", kind: "turn" };
+  const days = [{ ...model, day: "2026-12-14" }];
+  const { signal } = new AbortController();
+  reply({ ...meta, days });
+  expect(await getUsage({ days: 90 }, signal)).toEqual({ days });
+  expect(last("usage")).toMatchObject({ method: "GET", query: { days: "90" }, signal });
+  const session = { ...totals, sessionId: "agt_1", sessionKey: null, models: [model] };
+  const rest = { days, otherSessions: { ...totals, count: 3 }, unattributed: totals };
+  reply({ ...meta, ...rest, sessions: [{ ...session, deleted: true }] });
+  expect(await getUsage({ days: 30, by: "session" }, signal)).toEqual({
+    ...rest, sessions: [{ ...session, sessionDeleted: true }],
+  });
+  expect(last("usage")).toMatchObject({ method: "GET", query: { days: "30", by: "session", limit: "1000" }, signal });
+  expect(fetcher).toHaveBeenCalledTimes(2);
 });
 
 it("reads the budget with minimum recent activity and sums models by UTC day", async () => {

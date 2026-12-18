@@ -72,9 +72,20 @@ export async function readGoalPeople(
 ): Promise<GoalPeople> {
   const sessions = "goals" in q ? goalScope(q.goals) : q.sessions;
   const enabled = "goals" in q ? [...q.goals.entries()].filter(([, goal]) => goal.enabled) : [];
-  const rows = await readPeople(`SELECT ${goalPeopleSql({ ...q, sessions }, enabled)}`, 1, signal);
-  if (rows.length !== 1) throw incomplete();
-  const [row] = rows;
+  // Fifty scoped goals can exceed the SQL guard. Split only the per-goal
+  // columns, keeping their original indices and the whole window's scope.
+  async function readBatch(batch: typeof enabled): Promise<Row> {
+    const statement = `SELECT ${goalPeopleSql({ ...q, sessions }, batch)}`;
+    if (statement.length > SQL_MAX_QUERY_CHARS && batch.length > 1) {
+      const mid = Math.ceil(batch.length / 2);
+      const [left, right] = await Promise.all([readBatch(batch.slice(0, mid)), readBatch(batch.slice(mid))]);
+      return { ...left, ...right };
+    }
+    const rows = await readPeople(statement, 1, signal);
+    if (rows.length !== 1) throw incomplete();
+    return rows[0];
+  }
+  const row = await readBatch(enabled);
   const totals = parseGoalHeadline(row, sessions);
   const goals = Object.fromEntries(enabled.map(([i, goal]) => {
     const eligible = goal.session == null ? totals.people : parseCount(row[`eligible_${i}`]);

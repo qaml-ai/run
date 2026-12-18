@@ -30,7 +30,7 @@ it("uses local day boundaries for the range and comparison", () => {
   });
 });
 
-it.each([7, 30] as const)("compares %s days through local noon on both final days", days => {
+it.each([7, 30, 90] as const)("compares %s days through local noon on both final days", days => {
   const { since, until, prevSince, prevUntil } = rangeWindow(`${days}d`, dec(17, 12));
   expect([since, until]).toEqual([dec(18 - days), dec(17, 12)]);
   expect([prevSince, prevUntil]).toEqual([dec(18 - 2 * days), dec(17 - days, 12)]);
@@ -38,6 +38,10 @@ it.each([7, 30] as const)("compares %s days through local noon on both final day
 
 it.each([[2, 8], [10, 1]])("walks local midnights across DST in month %s", (month, day) => {
   const date = (offset: number) => +new Date(2026, month, day + offset);
+  const long = rangeWindow("90d", date(44));
+  expect(long.days).toHaveLength(90);
+  expect(long.days.map(day => +new Date(day + "T00:00:00"))).toEqual(Array.from({ length: 90 }, (_, i) => date(i - 45)));
+  expect(long).toMatchObject({ since: date(-45), until: date(44), prevSince: date(-135), prevUntil: date(-46) });
   const window = rangeWindow("7d", date(3), month === 2 ? "2026-03-08" : "2026-11-01");
   expect(window.days).toHaveLength(7);
   expect(new Set(window.days).size).toBe(7);

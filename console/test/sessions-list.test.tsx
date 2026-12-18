@@ -425,6 +425,17 @@ it.each(["truncated", "cut"])("reports a lower bound for missing sessions when t
   expect(statusLine()).toBe("2 returns-agent sessions ran on Dec 12");
 });
 
+it("shows and clears the last 90 days chip from Home", async () => {
+  const user = userEvent.setup();
+  vi.mocked(api.listRuns).mockResolvedValue(runs([running.id, failed.id]));
+  openList("?range=90d");
+  await screen.findByRole("link", { name: "Jordan Lee" });
+  expect(statusLine()).toBe("2 sessions ran in the last 90 days");
+  await user.click(screen.getByRole("button", { name: /Showing last 90 days/ }));
+  expect(location.search).toBe("");
+  expect(screen.queryByText("Showing last 90 days")).toBeNull();
+});
+
 it("counts the sessions listed in a range and reports missing sessions separately", async () => {
   vi.mocked(api.listRuns).mockResolvedValue(runs([running.id, question.id, ...missing]));
   openList("?range=7d");

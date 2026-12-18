@@ -60,7 +60,8 @@ export function useFailedRuns({ range, agent, window, day }: HomeState) {
   const rangeDays = window.days;
   const first = rangeDays[0], last = rangeDays[rangeDays.length - 1], length = rangeDays.length;
   const daily = useMemo(() => {
-    const back = Math.max(28, length);
+    // The daily series needs only the usual 28 days. readFigures compares the full previous period.
+    const back = 28;
     const all = Array.from({ length: back + length }, (_, i) => ymd(dayStart(first, i - back)));
     const shown = range === "7d" ? 14 : range === "today" ? 7 : length;
     return {

@@ -3,7 +3,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableFrame, TableRow } from "@/components/ui/table";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { openDrawer } from "@/lib/drawers";
-import type { Range } from "@/lib/home-state";
+import { rangeLength, type Range } from "@/lib/home-state";
 import { shownStatus, STATUS_TIPS, type IssueStatus, type IssueView, type TitlePart } from "@/lib/issue-model";
 import { formatAgo, formatCount, formatDayLabel } from "@/lib/time-words";
 import { cn } from "@/lib/utils";
@@ -16,10 +16,10 @@ export function rangeWords(range: Range, day?: string) {
     const label = formatDayLabel(day);
     return label === "Today" ? "today" : `on ${label}`;
   }
-  return range === "today" ? "today" : range === "30d" ? "in the last 30 days" : "in the last 7 days";
+  return range === "today" ? "today" : `in the last ${rangeLength[range]} days`;
 }
 
-export const periodLabel = (range: Range) => (range === "30d" ? "Last 30 days" : "Last 7 days");
+export const periodLabel = (range: Range) => `Last ${rangeLength[range]} days`;
 export const runsLabel = (day?: string) => (day ? `Runs, ${formatDayLabel(day)}` : "Runs");
 
 /** Local midnight of a `YYYY-MM-DD` day, `offset` days later. Calendar arithmetic, never multiples of 24 hours. */

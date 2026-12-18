@@ -1,4 +1,4 @@
-import type { HomeState } from "@/lib/home-state";
+import { rangeLength, type HomeState } from "@/lib/home-state";
 import { formatCount, formatDayLabel, formatElapsed, formatPercent } from "@/lib/time-words";
 
 export function rangePhrases({ range, day, window }: Pick<HomeState, "range" | "day" | "window">) {
@@ -12,7 +12,7 @@ export function rangePhrases({ range, day, window }: Pick<HomeState, "range" | "
     const then = day ? "this time last " + weekday : "this time yesterday";
     return { now: "today", then, thenCard: "by " + then };
   }
-  const days = range === "7d" ? 7 : 30;
+  const days = rangeLength[range];
   const then = `the previous ${days} days`;
   return { now: `in the last ${days} days`, then, thenCard: "in " + then };
 }
