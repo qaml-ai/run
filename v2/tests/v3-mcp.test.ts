@@ -179,7 +179,12 @@ test("hosted MCP separates the v3 agent and session catalog from v2", async (t) 
     ["list_sessions", { agent: "helper" }], ["get_session", { session: "help" }],
     ["send_message", { session: inline.json.id, prompt: "denied" }], ["list_runs", {}],
   ] as const) assert.equal((await call(name, args, key)).json.error.code, "forbidden", name);
-  const sent = await call("send_message", { session: "help", prompt: "Hello", wait: true }, oauth);
+  const upload = { session: "help", files: [{ name: "a.csv", text: "one,two", contentType: "text/csv" }] };
+  assert.equal((await call("upload_files", upload, key)).json.error.code, "forbidden");
+  const uploaded = await call("upload_files", upload, oauth);
+  assert.equal(uploaded.isError, false, uploaded.json.error?.code);
+  assert.equal(uploaded.json.files[0].contentType, "text/csv");
+  const sent = await call("send_message", { session: "help", prompt: "Hello", files: uploaded.json.files, wait: true }, oauth);
   assert.equal(sent.json.status, "completed", sent.json.error?.code);
   const run = await call("get_session_run", { session: "help", runId: sent.json.id, include: "responses" }, oauth);
   assert.equal(run.json.sessionId, session.json.id, run.json.error?.code);

@@ -1,6 +1,6 @@
 # Hosted v3 MCP and the CLI
 
-All 72 hosted v3 MCP tools have a distinct CLI command.
+All 73 hosted v3 MCP tools have a distinct CLI command.
 The CLI now offers command-specific help, named flags, readable terminal output
 and JSON for scripts. No tool is excluded.
 
@@ -62,6 +62,7 @@ Keep the source outside the JSON supplied with `--data` or `--config`.
 | `update_session_model` | `camelrun v3 sessions model <session>` | Body | `--model`, `--expected-model`, `--key-scope` |
 | `update_session_spend_limit` | `camelrun v3 sessions spend-limit <session>` | Body | `--spend-limit-usd`, `--expected-spend-limit-usd` |
 | `ensure_session_repo` | `camelrun v3 sessions repo <session>` | Direct | Repository details |
+| `upload_files` | `camelrun v3 sessions upload <session> <file>...` | New | Local paths or `--files` JSON. Reuse `--json` output with `sessions run --config`. |
 | `send_message` | `camelrun v3 sessions message <session> <prompt>` | Body + retry key | `--files`, `--actor`, `--wait` or `--stream` |
 | `start_run` | `camelrun v3 sessions run <session> <prompt>` | Body + retry key | `--files`, `--output-schema`, `--no-wait`, `--stream` |
 | `list_session_runs` | `camelrun v3 sessions runs <session>` | Direct | Open and recent runs with handoff receipts |
@@ -165,7 +166,7 @@ The top-level CLI still uses v2. It covers login, models, agents, runs, streamin
 history, keys, task handoff, GitHub credentials and repository transfers.
 A v2 agent key identifies a v3 session. Top-level `stream` uses the v2 event stream.
 V3 follows JSON event pages. The separate `/mcp` and `/v2/mcp` catalogs include
-standalone skill management and secret value rotation. Repository file operations and vendor
+standalone skill management and secret value rotation. General repository operations and vendor
 environment APIs are separate too. These have no standalone `/v3/mcp` tools.
 See [What still needs v2](migration.md#what-still-needs-v2) for routes by job
 and the [v2 parity map](../../v2/worker/src/mcp-parity.ts) for that boundary.

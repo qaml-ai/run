@@ -2,7 +2,7 @@ import { buildQuery } from "./agent.ts";
 import { DEFAULT_BASE_URL, readEnv, throwHttpError } from "./client.ts";
 import {
   CamelRunError, type AgentEvent, type CamelRunOptions, type DefinitionConfig, type FetchLike,
-  type HistoryMessage, type RunOptions, type RunRecord, type RunResponseUsage, type RunResponseTotals, type RunToolCall,
+  type HistoryMessage, type RunFile, type RunOptions, type RunRecord, type RunResponseUsage, type RunResponseTotals, type RunToolCall,
   type RunUsage, type StatelessRunOptions,
 } from "./types.ts";
 import { v3Routes, type V3Operation } from "./v3-routes.ts";
@@ -63,6 +63,9 @@ export type CreateSession = Omit<DefinitionConfig, "name"> & {
   prompt?: string;
   idempotencyKey?: string;
 };
+export type UploadFile = { name: string; contentType?: string } & (
+  { text: string; base64?: never } | { base64: string; text?: never }
+);
 export type StartRun = Omit<RunOptions, "throwOnError" | "signal"> & { prompt: string };
 export type Run = Omit<RunRecord, "agentId" | "children" | "usage" | "totals"> & AgentReference & {
   sessionId: SessionId;
@@ -208,6 +211,8 @@ export class CamelRunV3 {
     get: (session: string) => this.request<Session & JsonObject>("get_session", { params: { session } }),
     delete: (session: string, query?: Query) => this.request<Deletion>("delete_session", { params: { session }, query }),
     deletion: (session: string) => this.request<Deletion>("get_session_deletion", { params: { session } }),
+    uploadFiles: (session: string, files: UploadFile[]) =>
+      this.request<{ files: RunFile[] }>("upload_files", { params: { session }, body: { files } }),
     send: (session: string, body: StartRun) => this.request<Run>("send_message", { params: { session }, body }),
     events: (session: string, query?: { after?: number | "latest"; runId?: string }) =>
       this.request<{ events: AgentEvent[]; nextAfter: number }>("list_events", { params: { session }, query }),

@@ -266,6 +266,42 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
     return { ...client(apiKey), control };
   }
 
+  await t.test("uploads validate the batch and return pinned files for the same session", async () => {
+    const { api, rejects } = await tenant();
+    const session = await api("/v3/sessions", "POST", { key: "attachments", model: "mock/default", builtins: [] });
+    const path = "/v3/sessions/attachments/files";
+    const note = { name: "a.txt", text: "héllo" };
+    for (const invalid of [
+      ...["", ".", "..", "../a", "a/b", "a\\b", "a\n", "a\0", "é".repeat(128)].map(name => ({ name, text: "" })),
+      { name: "missing" }, { ...note, base64: "YQ==" }, { name: "bad", base64: "YQ==!" },
+      { ...note, contentType: "text/plain\r" },
+    ]) await rejects(400, "invalid_attachments", path, "POST", { files: [note, invalid] });
+    await rejects(413, "attachment_count", path, "POST", { files: Array(21).fill(note) });
+    await rejects(413, "attachment_size", path, "POST", { files: [note, { name: "big", text: "é".repeat(2 ** 21) }] });
+    const scoped = client(session.sessionToken);
+    const other = await api("/v3/sessions", "POST", { key: "other", workspace: { readOnlyPaths: ["uploads"] } });
+    for (const ref of [other.key, other.id]) {
+      await scoped.rejects(403, "forbidden", `/v3/sessions/${ref}/files`, "POST", { files: [note] });
+    }
+    await rejects(403, "workspace_read_only", "/v3/sessions/other/files", "POST", { files: [note] });
+    const reader = await api("/v2/tokens", "POST", { name: "reader", scopes: ["agent:read"] });
+    await client(reader.token).rejects(403, "forbidden", path, "POST", { files: [note] });
+    const { files } = await scoped.api(path, "POST", { files: [note, { name: note.name, base64: "AP8=" }] });
+    assert.equal(files.length, 2);
+    assert.match(files[0].path, /^uploads\/[^/]+\/a\.txt$/);
+    assert.notEqual(files[0].path, files[1].path);
+    assert.equal(files[0].commit, files[1].commit);
+    assert.equal(files[0].contentType, "text/plain");
+    assert.equal(files[1].contentType, "application/octet-stream");
+    assert.deepEqual(Object.keys(files[0]).sort(), ["commit", "contentType", "path"]);
+    const { repoId } = await api(`/v2/agents/${session.id}/repo`, "PUT", {});
+    const read = (i: number) => api(`/v2/repos/${repoId}/files?at=${files[i].commit}&path=${encodeURIComponent(files[i].path)}`);
+    assert.equal((await read(0)).content, note.text);
+    assert.equal((await read(1)).base64, "AP8=");
+    const run = await api("/v3/sessions/attachments/runs", "POST", { prompt: "Read these", files, wait: true });
+    assert.equal(run.status, "completed");
+  });
+
   await t.test("console session writes and live v3 event streams", async () => {
     const { api, request, rejects, control } = await tenant();
     const session = await api("/v3/sessions", "POST", { key: "console", builtins: ["human"], model: "mock/default" });

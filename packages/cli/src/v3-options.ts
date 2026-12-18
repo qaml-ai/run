@@ -1,11 +1,30 @@
-import { readFileSync } from "node:fs";
+import { basename, extname } from "node:path";
+import { readFileSync, statSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { v3Routes, type V3Operation } from "@camelai/run/v3";
 import { fields, type Fields } from "./v3-fields.ts";
 
 export const positional: Partial<Record<V3Operation, string>> = {
+  upload_files: "files",
   send_message: "prompt", start_run: "prompt", run_stateless: "input", query_sql: "sql",
 };
+
+const mediaTypes: Record<string, string> = {
+  ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif",
+  ".txt": "text/plain", ".csv": "text/csv", ".md": "text/markdown", ".json": "application/json", ".pdf": "application/pdf",
+};
+
+function localFiles(paths: string[]) {
+  let bytes = 0;
+  if (paths.length > 20) throw new Error("Upload at most 20 files at a time");
+  return paths.map(path => {
+    const stat = statSync(path);
+    if (!stat.isFile()) throw new Error(`Expected a regular file: ${path}`);
+    bytes += stat.size;
+    if (bytes > 4 * 1024 * 1024) throw new Error("Upload at most 4 MiB in total");
+    return { name: basename(path), base64: readFileSync(path, "base64"), contentType: mediaTypes[extname(path).toLowerCase()] };
+  });
+}
 
 export function flagName(field: string) {
   // --url always selects the API origin, including when configuring a webhook.
@@ -57,6 +76,7 @@ export function optionHelp(op: V3Operation) {
     "Use --group-by tenant or agent. --agent accepts an ID, slug or unassigned.",
     "--agent implies --group-by agent and cannot be used with --group-by tenant.",
   );
+  if (op === "upload_files") lines.push("Upload up to 20 local files (4 MiB total). Save --json output for sessions run --config.");
   if (op === "start_run" || op === "send_message") lines.push("Use --stream to submit once and follow the run to completion or input.");
   if (op === "list_events") lines.push("-f, --follow polls for new events. With --run-id it stops when the run ends.");
   if (op === "get_run" || op === "get_session_run") lines.push("-f, --follow replays events and follows the run to completion or input.");
@@ -170,8 +190,9 @@ export function requestOptions(op: V3Operation, flags: Flags, words: string[]) {
   const field = positional[op];
   if (field && words.length) {
     if (field in body) throw new Error(`Provide ${field} only once`);
-    body[field] = words.join(" ");
+    body[field] = op === "upload_files" ? localFiles(words) : words.join(" ");
   }
+  if (op === "upload_files" && !body.files) throw new Error("Provide one or more file paths or --files JSON");
   if (field && body[field] === undefined) throw new Error(`Provide ${field} as text or with --${field}`);
   // The legacy --data/--config forms are explicit REST bodies. Named destination
   // and subscription flags use the same confirmation as hosted MCP.

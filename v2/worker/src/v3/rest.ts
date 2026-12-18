@@ -34,7 +34,7 @@ type Ctx = Context<{ Bindings: Env }>;
 type Tenant = ReturnType<typeof getTenantStub>;
 type Core = {
   upsertKeyedAgent: typeof upsertKeyedAgent;
-  readOptionalJson<T extends object>(c: Context, required?: boolean): Promise<T>;
+  readOptionalJson<T extends object>(c: Context, required?: boolean, maxBytes?: number): Promise<T>;
   assertPublicAgentConfig(config: AgentUpsertInput): void;
   dispatch(request: Request, oauth?: AuthContext): Response | Promise<Response>;
 };
@@ -333,6 +333,14 @@ async function perform(c: Ctx, op: V3Operation, core: Core): Promise<Response> {
   if (op === "list_runs" || op === "summarize_runs") return indexedRuns(c, auth, op === "summarize_runs");
 
   let session = c.req.param("session");
+  if (op === "upload_files") {
+    assertScope(auth, "agent:run");
+    const owner = await boundSession(tenant, auth, session!);
+    const { REPO_WRITE_JSON_MAX_BYTES } = await import("../camelfs/repo-ops.ts");
+    const { files } = await core.readOptionalJson<{ files?: unknown }>(c, true, REPO_WRITE_JSON_MAX_BYTES);
+    const { uploadFiles } = await import("./upload.ts");
+    return c.json(await uploadFiles(c.env, tenant, auth, owner.id, files));
+  }
   const runId = c.req.param("runId");
   const calls = op === "list_calls" || op === "list_session_calls";
   const flat = op === "get_run" || op === "list_calls";

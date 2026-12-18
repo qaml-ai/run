@@ -51,6 +51,19 @@ def test_approval_person(api):
         assert client.list_inputs("review")["runs"][0]["inputs"][0]["prompt"] == prompt
 
 
+def test_upload_files(api):
+    files = [{"name": "a", "base64": "AA==", "contentType": "application/octet-stream"}]
+    refs = [{"path": "uploads/id/a", "commit": "a" * 64, "contentType": "application/octet-stream"}]
+    api.add("POST", "/v3/sessions/ticket/files", json_response({"files": refs}))
+    api.add("POST", "/v3/sessions/ticket/messages", json_response({"id": "run"}))
+    with httpx.Client(transport=httpx.MockTransport(api.handler)) as http:
+        client = CamelRun(API_KEY, BASE_URL, http_client=http)
+        uploaded = client.upload_files("ticket", files)
+        assert api.body(api.requests[-1]) == {"files": files}
+        client.send_message("ticket", "Read", **uploaded)
+        assert api.body(api.requests[-1]) == {"prompt": "Read", "files": refs}
+
+
 def test_aws_role_credential(api):
     api.add("PUT", "/v3/credentials/monitor", json_response({"key": "monitor"}, 201))
     arn = "arn:aws:iam::123456789012:role/Monitor"
