@@ -118,6 +118,7 @@ it("shows queued sessions separately from idle sessions", async () => {
   openList("?show=queued", [created, { ...running, state: "queued" }]);
   expect(names()).toEqual(["Jordan Lee"]);
   expect(screen.getByRole("cell", { name: "Queued" })).toBeTruthy();
+  expect(screen.getByText(/^Queued \d+ \w+$/)).toBeTruthy();
   const more = button("More statuses: Queued");
   expect(more.textContent).toMatch(/^Queued\s*1$/);
   await user.click(more);

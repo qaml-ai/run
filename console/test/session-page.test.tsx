@@ -833,18 +833,43 @@ describe("Running and queued runs", () => {
     expect(toast().getByText("Stopped. The run stays in this session, with its steps so far.")).toBeTruthy();
   });
 
+  const queuedBecause = (detail?: string) => vi.mocked(api.listAdmissionEvents).mockResolvedValue({
+    events: detail ? [{ id: 1, at: now, tenantId: "t", kind: "queued", origin: "api", runId: running.id, detail }] : [],
+  } as never);
+
   it.each([
-    [10, "It starts on its own when one of your 10 slots frees up."],
-    [null, "It starts on its own when a slot frees up."],
-  ] as const)("only explains when an unnamed run starts with slot limit %s", async (limit, sentence) => {
+    [10, "All 10 slots are busy. It starts when one frees up."],
+    [null, "Every slot is busy. It starts when one frees up."],
+  ] as const)("says every slot is busy and offers a higher limit when it waited for a slot (limit %s)", async (limit, sentence) => {
     vi.mocked(api.getSession).mockResolvedValue({
       ...session, key: "ticket-123", lastRun: { ...running, status: "queued", actor: "usr_8812" },
     });
     vi.mocked(api.getLimits).mockResolvedValue({
       concurrentSessions: { limit, busy: 10, queued: 1 }, tier: "x", rateLimitRpm: 1,
     });
+    queuedBecause("concurrency");
     await renderPage();
+    await tick(0);
     expect(screen.getByText(sentence).textContent).toBe(sentence);
+    expect(screen.getByRole("link", { name: "Raise your limit" }).getAttribute("href")).toContain("settings/billing?from=limit");
+  });
+
+  it("names a rate-limit wait and offers no higher limit", async () => {
+    vi.mocked(api.getSession).mockResolvedValue({ ...session, key: "ticket-123", lastRun: { ...running, status: "queued", actor: "usr_8812" } });
+    queuedBecause("rate_limit");
+    await renderPage();
+    await tick(0);
+    expect(screen.getByText("Waiting out a rate limit. It starts on its own in a moment.")).toBeTruthy();
+    expect(screen.queryByRole("link", { name: "Raise your limit" })).toBeNull();
+  });
+
+  it("gives no reason when the cause is unknown", async () => {
+    vi.mocked(api.getSession).mockResolvedValue({ ...session, key: "ticket-123", lastRun: { ...running, status: "queued", actor: "usr_8812" } });
+    queuedBecause();
+    await renderPage();
+    await tick(0);
+    expect(screen.getByText("It starts on its own.")).toBeTruthy();
+    expect(screen.queryByRole("link", { name: "Raise your limit" })).toBeNull();
   });
 
   const stopped = "Stopped. The run stays in this session, with its steps so far.";
@@ -874,13 +899,15 @@ describe("Running and queued runs", () => {
     vi.mocked(api.getLimits).mockResolvedValue({
       concurrentSessions: { limit: 10, busy: 10, queued: 1 }, tier: "x", rateLimitRpm: 1,
     });
+    queuedBecause("concurrency");
     await renderPage();
     expect(screen.getByText("Queued")).toBeTruthy();
     expect(screen.getByRole("heading", { name: "returns-agent is queued" })).toBeTruthy();
     expect(screen.getByText("Queued 2 min")).toBeTruthy();
     expect(screen.getByText("3rd in line")).toBeTruthy();
+    await tick(0);
     expect(screen.getByText(
-      "It starts on its own when one of your 10 slots frees up. Clara sees a slower first reply, not an error.",
+      "All 10 slots are busy. It starts when one frees up. Clara sees a slower first reply, not an error.",
     )).toBeTruthy();
     expect(screen.getByLabelText(/^Talk to this agent/)).toBeTruthy();
     fireEvent.click(button("Cancel run"));
