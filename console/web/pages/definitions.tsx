@@ -16,7 +16,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { Advanced } from "@/components/advanced";
 import { EmptyState, ErrorAlert, PageHeader } from "@/components/common";
 import { InfoTip } from "@/components/info-tip";
-import { ModelCombobox } from "@/components/model-combobox";
+import { ModelCombobox, StarterModelNote } from "@/components/model-combobox";
 import { RelativeTime } from "@/components/relative-time";
 import { RowMenu } from "@/components/row-menu";
 import { useSheetGuard } from "@/components/sheet-guard";
@@ -30,6 +30,7 @@ import {
   api, ApiError, useApi,
   type AgentDetail, type AgentSummary, type BuiltinSuite, type Channel, type Definition, type DefinitionConfig, type McpServerSpec,
 } from "@/lib/api";
+import { useBillingContext } from "@/lib/billing-context";
 import { revealSoon } from "@/lib/focus";
 import { plural } from "@/lib/format";
 import { usePreview } from "@/lib/preview";
@@ -220,6 +221,7 @@ export function DefinitionSheet({
   // A definition with this name that the list didn't show, found by the check right before creating.
   const [taken, setTaken] = useState<Definition>();
   const [model, setModel] = useState(cfg.model ?? "");
+  const { billing, canAddCredit } = useBillingContext();
   const accountDefault = useAccountDefault();
   const [instructions, setInstructions] = useState(cfg.instructions ?? "");
   const [builtins, setBuiltins] = useState<BuiltinSuite[]>(startTools);
@@ -438,6 +440,8 @@ export function DefinitionSheet({
               <Label htmlFor="definition-model">Model</Label>
               <ModelCombobox
                 id="definition-model"
+                keyScoped={!!keySet.trim()}
+                uncoveredNote={<StarterModelNote billing={billing} canAddCredit={canAddCredit} after="saving" />}
                 value={model}
                 onChange={setModel}
                 defaultOption={{ label: "Account default", model: accountDefault, value: "" }}

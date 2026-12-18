@@ -5,7 +5,7 @@ import { AgentCode } from "@/components/agent-code";
 import { ErrorAlert } from "@/components/common";
 import { Disclosure } from "@/components/disclosure";
 import { InfoTip } from "@/components/info-tip";
-import { ModelCombobox } from "@/components/model-combobox";
+import { ModelCombobox, StarterModelNote } from "@/components/model-combobox";
 import { useSheetGuard } from "@/components/sheet-guard";
 import { ToolPicker } from "@/components/tool-picker";
 import { Button } from "@/components/ui/button";
@@ -17,8 +17,9 @@ import { Textarea } from "@/components/ui/textarea";
 import { createAgentSnippets, newAgentBody } from "@/lib/agent-code";
 import { AGENT_IS, AGENT_PATTERNS } from "@/lib/agents";
 import {
-  api, ApiError, canonicalApiOrigin, useApi, type AgentSummary, type BuiltinSuite, type Definition, type RepoRecord,
+  api, ApiError, canonicalApiOrigin, useApi, type AgentSummary, type Billing, type BuiltinSuite, type Definition, type RepoRecord,
 } from "@/lib/api";
+import { useBillingContext } from "@/lib/billing-context";
 import { Link, navigate } from "@/lib/router";
 import { useAccountDefault } from "@/lib/default-model";
 import { usePreview } from "@/lib/preview";
@@ -66,12 +67,15 @@ type Words = typeof WORDS.off;
  * step with the form. A name that's taken never overwrites: the agents already loaded are checked as you type, and the
  * API is asked once more right before creating. On success it opens the new agent's chat.
  */
-export function NewAgentSheet({ open, onOpenChange, agents }: {
+export function NewAgentSheet({ open, onOpenChange, agents, billing, canAddCredit }: {
+  billing?: Billing;
+  canAddCredit?: boolean;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   /** The agents the page already loaded, to catch a taken name while typing. */
   agents?: Pick<AgentSummary, "id" | "key">[];
 }) {
+  const context = useBillingContext();
   const words = WORDS[usePreview() ? "on" : "off"];
   // The form says whether it holds edits: every way out but Create then asks before dropping them.
   const [form, setForm] = useState<FormState>(IDLE);
@@ -84,11 +88,20 @@ export function NewAgentSheet({ open, onOpenChange, agents }: {
           <SheetTitle>{words.title}</SheetTitle>
           <SheetDescription>{words.about}</SheetDescription>
         </SheetHeader>
-        <NewAgentForm words={words} agents={agents} onState={setForm} onLeave={guard.release} onCancel={() => guard.confirm(close)} onCreated={id => {
-          guard.release();
-          close();
-          navigate(`${words.path}/${id}`);
-        }} />
+        <NewAgentForm
+          words={words}
+          agents={agents}
+          billing={billing ?? context.billing}
+          canAddCredit={canAddCredit ?? context.canAddCredit}
+          onState={setForm}
+          onLeave={guard.release}
+          onCancel={() => guard.confirm(close)}
+          onCreated={id => {
+            guard.release();
+            close();
+            navigate(`${words.path}/${id}`);
+          }}
+        />
         {guard.prompt}
       </SheetContent>
     </Sheet>
@@ -98,8 +111,10 @@ export function NewAgentSheet({ open, onOpenChange, agents }: {
 type FormState = { dirty: boolean; busy: boolean };
 const IDLE: FormState = { dirty: false, busy: false };
 
-function NewAgentForm({ words, agents, onState, onLeave, onCancel, onCreated }: {
+function NewAgentForm({ words, billing, canAddCredit, agents, onState, onLeave, onCancel, onCreated }: {
   words: Words;
+  billing?: Billing;
+  canAddCredit: boolean;
   agents?: Pick<AgentSummary, "id" | "key">[];
   /** Whether it holds edits, and whether creating is on its way. */
   onState: (state: FormState) => void;
@@ -297,6 +312,9 @@ function NewAgentForm({ words, agents, onState, onLeave, onCancel, onCreated }: 
               <Label htmlFor="agent-model">Model</Label>
               <ModelCombobox
                 id="agent-model"
+                billing={billing}
+                canAddCredit={canAddCredit}
+                uncoveredNote={<StarterModelNote billing={billing} canAddCredit={canAddCredit} after="creating" />}
                 value={model}
                 onChange={setModel}
                 defaultOption={{ label: "Account default", model: accountDefault, value: "" }}

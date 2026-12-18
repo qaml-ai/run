@@ -25,6 +25,7 @@ export function errorLabel(code: string | undefined): string {
       return "Spend limit reached";
     case "insufficient_balance":
     case "insufficient_credit":
+    case "insufficient_credits":
       return "Out of credit";
     case "cancelled":
       return "Stopped";
@@ -43,4 +44,25 @@ export function errorLabel(code: string | undefined): string {
       return words.charAt(0).toUpperCase() + words.slice(1);
     }
   }
+}
+
+export function isCreditErrorCode(code?: string): boolean {
+  return code === "insufficient_credits" || code === "insufficient_credit" || code === "insufficient_balance";
+}
+
+/** A short version for Chat. The run retains the original error. */
+export function sanitizeErrorSummary(raw?: string): string | undefined {
+  const summary = raw
+    ?.replace(/\(?https:\/\/run\.camelai\.com\/\S*/gi, "")
+    .replace(/\bTenant\b/g, "Account")
+    .replace(/\btenant\b/g, "account")
+    .replace(/\bprovider key\b/gi, "model key")
+    .replace(/\bBYOK\b/g, "your own model key")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/(?:[\s,:;—–-]+\.*)$/, "");
+  if (!summary) return undefined;
+  if (summary.length <= 180) return summary;
+  const boundary = summary.lastIndexOf(" ", 179);
+  return summary.slice(0, boundary > 0 ? boundary : 179) + "…";
 }

@@ -7,7 +7,7 @@ import type { Held, Poll, Preview, Run, Session, SessionEvent, SessionHistory, S
 export type { Held, Preview } from "./types";
 export const {
   listSessions, getSession, getSessionHistory, listSessionRuns, listPendingInputs,
-  answerInput, cancelRun, sendMessage, followSession, listSessionEvents, listSessionSchedules,
+  answerInput, cancelRun, sendMessage, setSessionModel, followSession, listSessionEvents, listSessionSchedules,
 } = api;
 // The default list shares the shell's polling. Explicit queries read one page.
 export function useSessions(query?: SessionQuery, options?: Poll) {

@@ -23,6 +23,7 @@ import {
 } from "../web/lib/onboarding";
 import { utcDay } from "../web/lib/usage";
 import { GetStartedPage } from "../web/pages/start";
+import { BillingContext } from "../web/lib/billing-context";
 import { CallFromCode, lastExchange, PLAYGROUND_INSTRUCTIONS, resolvePlayground, snippets } from "../web/pages/start-code";
 
 const NOW = Date.parse("2026-11-21T12:00:00Z");
@@ -588,6 +589,15 @@ describe("Get started page", () => {
     expect(screen.getAllByRole("link", { name: "Add credit" })).toHaveLength(1);
   });
 
+  it("directs members to an admin instead of checkout in the code step", () => {
+    const billing: Billing = { balanceUsd: 0, monthlyCapUsd: 25, busyAgents: { busy: 0, limit: 2 }, usage: [] };
+    render(<BillingContext value={{ billing, canAddCredit: false }}>
+      <CallFromCode hasKeys done={false} billing={billing} />
+    </BillingContext>);
+    expect(screen.getByText(/Ask an admin to add credit/)).toBeTruthy();
+    expect(screen.queryByRole("link", { name: "Add credit" })).toBeNull();
+  });
+
   it("turns Send and the suggestions off at $0, with the credit note as the reason", () => {
     const fetchMock = vi.fn(async () => json({}));
     vi.stubGlobal("fetch", fetchMock);
@@ -897,7 +907,7 @@ describe("Get started page", () => {
       expect(await navigator.clipboard.readText()).toBe(command);
     }
     expect(panel.getByText("Claude Code").parentElement?.nextElementSibling?.textContent)
-      .toBe("Then open Claude Code and run /mcp to sign in.");
+      .toBe("Then open or restart Claude Code and run /mcp to sign in.");
     expect(screen.queryByRole("button", { name: /^Advanced/, hidden: true })).toBeNull();
     expect(within(screen.getByRole("status")).getByText("Waiting for a run over MCP…")).toBeTruthy();
     expect(actions("mcp_opened")).toEqual(["key_step"]);
@@ -935,13 +945,17 @@ describe("Get started page", () => {
     const isLine = (_: string, element: Element | null) => element?.tagName === "P" && element.textContent === line;
     expect(screen.queryByText(isLine)).toBeNull();
     expect(screen.queryByText("baseURL")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Advanced · Anthropic or OpenAI SDK, async runs and webhooks", expanded: false }));
+    fireEvent.click(screen.getByRole("button", { name: "Advanced · Anthropic or OpenAI Agents, webhooks", expanded: false }));
     const asyncLine = await screen.findByText(isLine);
     expect(within(asyncLine).getByRole("link", { name: "webhook" }).getAttribute("href")).toBe("/console/integrations/webhooks");
-    expect(screen.getByText(/Already using/).textContent)
-      .toBe("Already using @anthropic-ai/sdk or openai? Point baseURL at camelRun with your API key:");
+    const warning = screen.getByText(/Agent session endpoints only/);
+    expect(warning.textContent).toBe(
+      "Drop-in baseURL for Anthropic Managed Agents (@anthropic-ai/sdk) and OpenAI's beta Agents API (openai). Agent session endpoints only — not /v1/messages, /chat/completions, or /responses.",
+    );
     for (const [name, path] of [["Anthropic", "/anthropic"], ["OpenAI", "/openai/v1"]]) {
-      const row = within(screen.getByText(name).parentElement!);
+      const label = screen.getByText(`${name} Agents`);
+      expect(warning.compareDocumentPosition(label) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      const row = within(label.parentElement!);
       const url = `${location.origin}${path}`;
       expect(row.getByText(url, { selector: "code" })).toBeTruthy();
       await user.click(row.getByRole("button", { name: `Copy ${name} baseURL` }));

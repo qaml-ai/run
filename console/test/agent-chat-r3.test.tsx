@@ -1,8 +1,11 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { AgentDetail, RunRecord, StoredMessage } from "@/lib/api";
+import type { AgentDetail, Billing, RunRecord, StoredMessage } from "@/lib/api";
+import { BillingContext } from "@/lib/billing-context";
+import { FOLLOW_DEFAULT } from "@/lib/default-model";
 import { AgentPage } from "@/pages/agent";
 import { CHAT_STARTERS, ConsoleAgentChat } from "@/pages/agent-chat";
+import { errorLabel, isCreditErrorCode, sanitizeErrorSummary } from "@/pages/agent/errors";
 
 const agentApi = "/console/v2/agents/agt_1";
 const json = (body: unknown) => new Response(JSON.stringify(body), { headers: { "Content-Type": "application/json" } });
@@ -220,6 +223,7 @@ describe("each finished reply's cost and run (O11)", () => {
     const { container } = render(<ConsoleAgentChat agentId="agt_1" repoId={null} branch="refs/heads/main" />);
 
     expect(await screen.findByText(/The last run failed/)).toBeTruthy();
+    expect(screen.getByText("Model error: overloaded")).toBeTruthy();
     expect([...container.querySelectorAll("[data-run-line]")].map(line => line.getAttribute("data-run-line"))).toStrictEqual(["run_1"]);
     expect(screen.getAllByRole("link", { name: "Open run" }).map(link => link.getAttribute("href"))).toStrictEqual([
       "/console/agents/agt_1/runs?run=run_1",
@@ -290,5 +294,262 @@ describe("each finished reply's cost and run (O11)", () => {
     expect(textbox.value).toBe("hello");
     expect(stringify.mock.calls.filter(([arg]) => (arg as { path?: string } | undefined)?.path === "rules.json")).toHaveLength(0);
     stringify.mockRestore();
+  });
+});
+
+describe("chat failure recovery", () => {
+  const starter: Billing = {
+    balanceUsd: 0, starterCreditUsd: 1, starterCreditModel: "azure/gpt-6-luna",
+    monthlyCapUsd: 10, busyAgents: { busy: 0, limit: 2 }, usage: [],
+  };
+  const chat = { agentId: "agt_1", agentModel: "anthropic/claude-sonnet", repoId: "repo_1", branch: "refs/heads/main" };
+  const creditError = { code: "insufficient_credits", message: "Tenant has no credit. Try BYOK." };
+  const failed = run("run_failed", { status: "failed", error: creditError });
+  const attachment = { path: "uploads/ticket.txt", commit: "commit_1", contentType: "text/plain", size: 6 };
+  const prompt = "Review the ticket";
+  const textbox = () => screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Message" });
+  const send = (text = prompt) => {
+    fireEvent.change(textbox(), { target: { value: text } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+  };
+  const reject = (status: number, error: object) => Response.json({ error }, { status });
+
+  function mockChat({ runs = [], messages = [], sendResponses = [], switchResponse }: {
+    runs?: RunRecord[];
+    messages?: StoredMessage[];
+    sendResponses?: Response[];
+    switchResponse?: Response;
+  } = {}) {
+    const calls: string[] = [];
+    const sent: unknown[] = [];
+    const changed = vi.fn(async () => { await Promise.resolve(); calls.push("reload"); });
+    let events: ReadableStreamDefaultController<Uint8Array>;
+    const fetch = vi.fn(async (path: string, init?: RequestInit) => {
+      if (path === `${agentApi}/runs` && init?.method === "POST") {
+        calls.push("send");
+        sent.push(JSON.parse(String(init.body)));
+        return sendResponses.shift() ?? json(run("run_new", { status: "running" }));
+      }
+      if (path === `${agentApi}/model` && init?.method === "PATCH") {
+        calls.push("patch");
+        return switchResponse ?? json({});
+      }
+      if (path === "/console/v2/repos/repo_1/write") {
+        calls.push("upload");
+        return json({ commit: "commit_1" });
+      }
+      if (path === `${agentApi}/runs`) return json({ cursor: 1, activeRunId: null, runs });
+      if (path.startsWith(`${agentApi}/history?`)) return json({ messages, compaction: null });
+      if (path === `${agentApi}/inputs`) return json({ runs: [] });
+      if (path.startsWith(`${agentApi}/events?`)) {
+        return new Response(new ReadableStream<Uint8Array>({ start(controller) { events = controller; } }));
+      }
+      throw new Error(`Unexpected request: ${init?.method} ${path}`);
+    });
+    vi.stubGlobal("fetch", fetch);
+    const push = (type: string) => events.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ type, seq: 2, runId: "run_new", data: {} })}\n\n`));
+    return { fetch, calls, sent, changed, push };
+  }
+
+  it("switches a failed default-following agent, waits for the reload and retries its transcript with attachments", async () => {
+    const { fetch, calls, sent, changed } = mockChat({
+      runs: [failed],
+      messages: [message(1, "old", "user", { text: "Earlier" }), message(2, failed.id, "user", { text: prompt, files: [attachment] })],
+    });
+    render(<BillingContext value={{ billing: starter, canAddCredit: true }}>
+      <ConsoleAgentChat {...chat} agentModel={FOLLOW_DEFAULT} effectiveModel={chat.agentModel} onAgentChanged={changed} />
+    </BillingContext>);
+    const alert = await screen.findByRole("alert");
+    expect(alert.querySelector("[data-slot=alert-title]")?.textContent).toBe("anthropic/claude-sonnet needs paid credit or your own model key");
+    expect(alert.querySelector("[data-slot=alert-description]")?.textContent).toBe(
+      "Your starter credit only covers azure/gpt-6-luna. Switch this agent to it, add credit, or add an Anthropic key.",
+    );
+    expect(screen.getByRole("link", { name: "add an Anthropic key" }).getAttribute("href")).toBe("/console/models?addKey=anthropic");
+    expect(screen.getByRole("link", { name: "Add credit" }).getAttribute("href")).toBe("/console/settings/billing?add=credit");
+    expect(screen.getByRole("link", { name: "Open run" }).getAttribute("href")).toBe("/console/agents/agt_1/runs?run=run_failed");
+    fireEvent.click(screen.getByRole("button", { name: "Switch & retry" }));
+    await waitFor(() => expect(calls).toEqual(["patch", "reload", "send"]));
+    expect(fetch).toHaveBeenCalledWith(`${agentApi}/model`, expect.objectContaining({
+      method: "PATCH", body: JSON.stringify({ model: "azure/gpt-6-luna", expectedModel: FOLLOW_DEFAULT }),
+    }));
+    expect(sent).toEqual([{ prompt, whileRunning: "queue", wait: false, files: [attachment] }]);
+    expect(await screen.findByText("Switched this agent to azure/gpt-6-luna.")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByText(/^Switched this agent/)).toBeNull();
+  });
+
+  it("restores a rejected draft and retries its existing upload once using the 402's starter model without a billing read", async () => {
+    const { fetch, calls, sent, changed } = mockChat({
+      runs: [run("old", { status: "failed", error: { code: "model_error", message: "Earlier problem" } })],
+      messages: [message(1, "old", "user", { text: "Previous prompt", files: [attachment] })],
+      sendResponses: [reject(402, { ...creditError, starterCreditModel: "azure/custom" })],
+    });
+    const { container } = render(<ConsoleAgentChat {...chat} onAgentChanged={changed} />);
+    await screen.findByText(/The last run failed/);
+    fireEvent.change(container.querySelector('input[type="file"]')!, { target: { files: [new File(["report"], "report.txt", { type: "text/plain" })] } });
+    send();
+    const retry = await screen.findByRole("button", { name: "Switch & retry" });
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+    expect(textbox().value).toBe(prompt);
+    expect(screen.getByRole("button", { name: "Remove report.txt" })).toBeTruthy();
+    expect(screen.getByRole("alert").textContent).toContain("Your starter credit only covers azure/custom.");
+    fireEvent.click(retry);
+    await waitFor(() => expect(calls).toEqual(["upload", "send", "patch", "reload", "send"]));
+    expect(fetch).toHaveBeenCalledWith(`${agentApi}/model`, expect.objectContaining({
+      method: "PATCH", body: JSON.stringify({ model: "azure/custom", expectedModel: chat.agentModel }),
+    }));
+    expect(sent[0]).toEqual({ prompt, whileRunning: "queue", wait: false, files: [
+      { path: expect.stringMatching(/^uploads\/\d+-report\.txt$/), commit: "commit_1", contentType: "text/plain" },
+    ] });
+    expect(sent[1]).toEqual(sent[0]);
+    expect(textbox().value).toBe("");
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(fetch.mock.calls.some(([path]) => path === "/console/v2/billing")).toBe(false);
+  });
+
+  it("uses the server's starter hint while the account default and billing are loading", async () => {
+    mockChat({ sendResponses: [reject(402, { ...creditError, starterCreditModel: "azure/gpt-6-luna" })] });
+    render(<ConsoleAgentChat {...chat} agentModel={FOLLOW_DEFAULT} />);
+    await screen.findByText("Start a conversation");
+    send();
+    const alert = await screen.findByRole("alert");
+    expect(within(alert).getByText("This model needs paid credit or your own model key")).toBeTruthy();
+    expect(within(alert).getByRole("link", { name: "add a model key" }).getAttribute("href")).toBe("/console/models");
+    expect(within(alert).getByRole("button", { name: "Switch & retry" })).toBeTruthy();
+  });
+
+  it("uses the last submitted prompt when the failed run hasn't written its history yet", async () => {
+    const runs: RunRecord[] = [];
+    const { sent, push } = mockChat({ runs });
+    render(<ConsoleAgentChat {...chat} billing={starter} />);
+    await screen.findByText("Start a conversation");
+    send();
+    await waitFor(() => expect(textbox().disabled).toBe(false));
+    runs.push({ ...failed, id: "run_new" });
+    push("run_failed");
+    fireEvent.click(await screen.findByRole("button", { name: "Switch & retry" }));
+    await waitFor(() => expect(sent).toHaveLength(2));
+    expect(sent[1]).toEqual({ prompt, whileRunning: "queue", wait: false });
+  });
+
+  it("keeps the alert and draft after a failed switch, without reloading or resending", async () => {
+    const { changed, calls } = mockChat({
+      sendResponses: [reject(402, creditError)],
+      switchResponse: reject(409, { code: "agent_busy", message: "A run is in progress." }),
+    });
+    render(<ConsoleAgentChat {...chat} billing={starter} onAgentChanged={changed} />);
+    await screen.findByText("Start a conversation");
+    send();
+    fireEvent.click(await screen.findByRole("button", { name: "Switch & retry" }));
+    expect(await screen.findByText("Couldn't switch model: A run is in progress.")).toBeTruthy();
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Switch & retry" }).disabled).toBe(false);
+    expect(textbox().value).toBe(prompt);
+    expect(calls).toEqual(["send", "patch"]);
+  });
+
+  it("lets a member retry a rejected Google model with the starter model and links to Gemini", async () => {
+    const { calls, sent, changed } = mockChat({ sendResponses: [reject(402, creditError)] });
+    const reloadBilling = vi.fn();
+    render(<BillingContext value={{ billing: starter, canAddCredit: false, reloadBilling }}>
+      <ConsoleAgentChat {...chat} agentModel="google/gemini-3.5-pro" onAgentChanged={changed} />
+    </BillingContext>);
+    await screen.findByText("Start a conversation");
+    send();
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("ask an admin to add credit, or add a Google Gemini key.");
+    expect(within(alert).getByRole("link").getAttribute("href")).toBe("/console/models?addKey=gemini");
+    fireEvent.click(screen.getByRole("button", { name: "Switch & retry" }));
+    await waitFor(() => expect(calls).toEqual(["send", "patch", "reload", "send"]));
+    expect(reloadBilling).toHaveBeenCalledOnce();
+    expect(sent[1]).toEqual(sent[0]);
+  });
+
+  it.each([
+    { code: "insufficient_balance", billing: { ...starter, starterCreditUsd: 0 }, keyScope: undefined },
+    { code: "insufficient_credit", billing: starter, keyScope: "customer" },
+  ])("offers credit and keys with the run link for $code when switching cannot help", async ({ code, billing, keyScope }) => {
+    mockChat({ runs: [{ ...failed, error: { ...creditError, code } }] });
+    render(<ConsoleAgentChat {...chat} billing={billing} keyScope={keyScope} />);
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("Out of credit");
+    expect(alert.textContent).toContain("Add credit or add an Anthropic key to keep running.");
+    expect(alert.textContent).not.toMatch(/Tenant|BYOK|Switch/);
+    expect(within(alert).getByRole("link", { name: "Add credit" }).getAttribute("href")).toBe("/console/settings/billing?add=credit");
+    expect(within(alert).getByRole("link", { name: "add an Anthropic key" }).getAttribute("href")).toBe("/console/models?addKey=anthropic");
+    expect(within(alert).getByRole("link", { name: "Open run" }).getAttribute("href")).toBe("/console/agents/agt_1/runs?run=run_failed");
+  });
+
+  it("offers only the model key link on a member's synchronous out-of-credit error on the starter model", async () => {
+    mockChat({ sendResponses: [reject(402, creditError)] });
+    render(<BillingContext value={{ billing: starter, canAddCredit: false }}>
+      <ConsoleAgentChat {...chat} agentModel=" AZURE/GPT-6-LUNA " />
+    </BillingContext>);
+    await screen.findByText("Start a conversation");
+    send();
+    const alert = await screen.findByRole("alert");
+    expect(within(alert).getByText("Out of credit")).toBeTruthy();
+    expect(alert.textContent).toContain("Ask an admin to add credit, or add an Azure key to keep running.");
+    expect(alert.textContent).not.toMatch(/Tenant|BYOK|Switch/);
+    expect(within(alert).getByRole("link").getAttribute("href")).toBe("/console/models?addKey=azure");
+    expect(textbox().value).toBe(prompt);
+  });
+
+  it("cleans up the last error and keeps the link to the original run", async () => {
+    const error = { code: "tool_error", message: "  Tenant\n needs  BYOK: https://run.camelai.com/console/models  " };
+    mockChat({ runs: [{ ...failed, error }] });
+    render(<ConsoleAgentChat {...chat} />);
+    const alert = await screen.findByRole("alert");
+    expect(within(alert).getByText("Tool error: Account needs your own model key")).toBeTruthy();
+    expect(within(alert).getByRole("link", { name: "Open run" })).toBeTruthy();
+  });
+
+  it("dismisses other send errors on request, editing or a new run, keeping the draft intact", async () => {
+    const error = { code: "model_error", message: " Tenant   needs BYOK " };
+    const { push } = mockChat({ sendResponses: [reject(400, error), reject(400, error), reject(400, error)] });
+    render(<ConsoleAgentChat {...chat} />);
+    await screen.findByText("Start a conversation");
+    send();
+    const alert = await screen.findByRole("alert");
+    expect(within(alert).getByText("Couldn't send message")).toBeTruthy();
+    expect(within(alert).getByText("Account needs your own model key")).toBeTruthy();
+    fireEvent.click(within(alert).getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(textbox().value).toBe(prompt);
+    send();
+    await screen.findByRole("alert");
+    fireEvent.change(textbox(), { target: { value: "Revised" } });
+    expect(screen.queryByRole("alert")).toBeNull();
+    send("Revised");
+    await screen.findByRole("alert");
+    push("run_started");
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    expect(textbox().value).toBe("Revised");
+  });
+
+  it("keeps uploaded attachments through a draft edit after a rejected send", async () => {
+    const { calls, sent } = mockChat({ sendResponses: [reject(400, { code: "tool_error", message: "Tool error." })] });
+    const { container } = render(<ConsoleAgentChat {...chat} />);
+    await screen.findByText("Start a conversation");
+    fireEvent.change(container.querySelector('input[type="file"]')!, { target: { files: [new File(["text"], "example.txt")] } });
+    send();
+    expect(within(await screen.findByRole("alert")).getByText("Tool error")).toBeTruthy();
+    send("Updated prompt");
+    await waitFor(() => expect(sent).toHaveLength(2));
+    expect(calls).toEqual(["upload", "send", "send"]);
+    expect(sent[0]).toMatchObject({ prompt, files: [{ commit: "commit_1" }] });
+    expect(sent[1]).toEqual({ ...(sent[0] as object), prompt: "Updated prompt" });
+  });
+
+  it("recognizes credit codes, sanitizes jargon and truncates at a word boundary", () => {
+    for (const code of ["insufficient_credits", "insufficient_credit", "insufficient_balance"]) {
+      expect(errorLabel(code)).toBe("Out of credit");
+      expect(isCreditErrorCode(code)).toBe(true);
+    }
+    expect(isCreditErrorCode("spend_limit_exceeded")).toBe(false);
+    expect(sanitizeErrorSummary("Tenant needs a Provider Key. Try BYOK for this tenant."))
+      .toBe("Account needs a model key. Try your own model key for this account.");
+    expect(sanitizeErrorSummary(" https://run.camelai.com/console/ ")).toBeUndefined();
+    expect(sanitizeErrorSummary("word ".repeat(40))).toBe("word ".repeat(36).trimEnd() + "…");
   });
 });

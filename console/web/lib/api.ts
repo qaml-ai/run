@@ -444,7 +444,7 @@ export interface RunRecord {
   filesChangedHidden?: number;
   filesChangedTruncated?: boolean;
   usage: RunUsage;
-  error: { code: string; message: string } | null;
+  error: { code: string; message: string; starterCreditModel?: string } | null;
 }
 
 export interface AgentDetail {

@@ -1,6 +1,7 @@
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { AlertTriangle, ArrowUp, Check, ChevronRight, Loader2, Paperclip, X } from "lucide-react";
 import { AgentMarkdown } from "@/components/agent-markdown";
+import { creditRecovery, CreditRecoveryAlert } from "@/components/credit-recovery-alert";
 import { DocsLink, InfoTip } from "@/components/info-tip";
 import { PreciseMoney } from "@/components/money";
 import { RelativeTime } from "@/components/relative-time";
@@ -17,15 +18,19 @@ import {
   fetchConsole,
   v2Path,
   type AgentEventRecord,
+  type Billing,
   type PendingInputView,
   type RunRecord,
   type StoredMessage,
 } from "@/lib/api";
+import { useBillingContext } from "@/lib/billing-context";
+import { followsDefault } from "@/lib/default-model";
 import { formatDateTime } from "@/lib/format";
 import { answerableHere, inputOptions, inputText, replyFrom, type ReplyFrom } from "@/lib/inputs";
 import { Link } from "@/lib/router";
 import { cn, fileToBase64 } from "@/lib/utils";
-import { errorLabel } from "./agent/errors";
+import { errorLabel, isCreditErrorCode, sanitizeErrorSummary } from "./agent/errors";
+import { transcriptsByRun, type RunAttachment } from "./agent/run-history";
 
 interface LiveToolCall {
   id: string;
@@ -548,8 +553,19 @@ const ChatTranscript = memo(function ChatTranscript({
   );
 });
 
+interface SendFailure {
+  error: ApiError;
+  prompt: string;
+  attachedFiles?: RunAttachment[];
+}
+
 export function ConsoleAgentChat({
   agentId,
+  agentModel,
+  effectiveModel,
+  keyScope,
+  billing,
+  canAddCredit,
   agentName = "The agent",
   channelName,
   repoId,
@@ -557,6 +573,11 @@ export function ConsoleAgentChat({
   onAgentChanged,
 }: {
   agentId: string;
+  agentModel?: string;
+  effectiveModel?: string;
+  keyScope?: string | null;
+  billing?: Billing;
+  canAddCredit?: boolean;
   /** How the transcript names the agent: "pr-reviewer wants to run …". */
   agentName?: string;
   /** For an agent a channel made, the channel's name: a question there is its person's to answer. */
@@ -564,8 +585,12 @@ export function ConsoleAgentChat({
   repoId: string | null;
   branch: string;
   /** Called when the agent's state may have changed (a run started or ended, an answer went in), so its header reloads. */
-  onAgentChanged?: () => void;
+  onAgentChanged?: () => void | Promise<unknown>;
 }) {
+  const context = useBillingContext();
+  const effectiveBilling = billing ?? context.billing;
+  const allowAddCredit = canAddCredit ?? context.canAddCredit;
+  const currentModel = effectiveModel ?? (followsDefault(agentModel) ? effectiveBilling?.defaultModel : agentModel);
   const frame = useRef<HTMLDivElement>(null);
   const scroller = useRef<HTMLDivElement>(null);
 
@@ -611,9 +636,13 @@ export function ConsoleAgentChat({
   const [loading, setLoading] = useState(true);
 
   const [draft, setDraft] = useState("");
-  const [files, setFiles] = useState<File[]>([]);
+  const [files, setFiles] = useState<(File | RunAttachment)[]>([]);
   const [sending, setSending] = useState(false);
-  const [sendError, setSendError] = useState<string>();
+  const [sendError, setSendError] = useState<SendFailure>();
+  const [submitted, setSubmitted] = useState<{ runId: string; prompt: string; attachedFiles?: RunAttachment[] }>();
+  const [switching, setSwitching] = useState(false);
+  const [switchError, setSwitchError] = useState<string>();
+  const [switchNotice, setSwitchNotice] = useState<string>();
   const [mode, setMode] = useState<"queue" | "steer">("queue");
   const fileInput = useRef<HTMLInputElement>(null);
 
@@ -680,6 +709,9 @@ export function ConsoleAgentChat({
       switch (ev.type) {
         case "run_started":
         case "run_resumed":
+          setSendError(undefined);
+          setLastFailed(null);
+          setSwitchError(undefined);
           if (ev.type === "run_started") setQueuedCount(c => Math.max(0, c - 1));
           setIsRunning(true);
           setStreamingText("");
@@ -726,6 +758,10 @@ export function ConsoleAgentChat({
         case "input_resolved":
         case "context_compacted":
         case "context_reset":
+          if (ev.type.startsWith("run_")) {
+            setSendError(undefined);
+            setSwitchError(undefined);
+          }
           setStreamingText("");
           setLiveTools([]);
           void loadSnapshot();
@@ -771,16 +807,23 @@ export function ConsoleAgentChat({
   useEffect(() => {
     const el = scroller.current;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [messages.length, streamingText, liveTools.length, pendingInputs.length]);
+  }, [messages.length, streamingText, liveTools.length, pendingInputs.length, lastFailed?.id]);
 
-  async function sendPrompt(textToSend = draft, whileRunning = mode) {
-    const clean = textToSend.trim();
-    if (sending || !clean) return;
+  async function sendPrompt(textToSend = draft, whileRunning = mode, retryAttachments?: RunAttachment[]) {
+    const retrying = retryAttachments !== undefined;
+    const clean = retrying ? textToSend : textToSend.trim();
+    if (sending || (switching && !retrying) || !clean.trim()) return;
     setSending(true);
     setSendError(undefined);
+    setSwitchError(undefined);
+    const keepDraft = retrying && !sendError && (!!draft || files.length > 0);
+    if (!retrying) setSwitchNotice(undefined);
+    // A failed send can leave uploaded files in the draft. Only upload new selections.
+    const uploads = retrying ? [] : files.filter((file): file is File => !("commit" in file));
+    const uploaded = retryAttachments ?? files.filter((file): file is RunAttachment => "commit" in file);
+    let attachedFiles: RunAttachment[] | undefined;
     try {
-      let attachedFiles: { path: string; commit: string; contentType: string }[] | undefined;
-      if (files.length > 0) {
+      if (uploads.length > 0) {
         let targetRepoId = repoId;
         let targetRef = branch || "refs/heads/main";
         if (!targetRepoId) {
@@ -793,7 +836,7 @@ export function ConsoleAgentChat({
           agentChanged.current?.();
         }
         const puts = await Promise.all(
-          files.map(async file => ({
+          uploads.map(async file => ({
             path: `uploads/${Date.now()}-${file.name}`,
             base64: await fileToBase64(file),
           })),
@@ -802,12 +845,13 @@ export function ConsoleAgentChat({
           method: "POST",
           body: { ref: targetRef, message: "console attachment upload", puts },
         });
-        attachedFiles = files.map((file, i) => ({
+        uploaded.push(...uploads.map((file, i) => ({
           path: puts[i]!.path,
           commit: written.commit,
           contentType: file.type || "application/octet-stream",
-        }));
+        })));
       }
+      attachedFiles = uploaded.length ? uploaded : undefined;
 
       // Optimistic user bubble until history reload catches up
       const optimisticSeq = (messages.at(-1)?.seq ?? 0) + 0.5;
@@ -822,9 +866,11 @@ export function ConsoleAgentChat({
           createdAt: Date.now(),
         },
       ]);
-      setDraft("");
-      setFiles([]);
-      setMode("queue");
+      if (!keepDraft) {
+        setDraft("");
+        setFiles([]);
+        setMode("queue");
+      }
       const wasRunning = isRunning;
       setIsRunning(true);
 
@@ -837,28 +883,117 @@ export function ConsoleAgentChat({
           ...(attachedFiles ? { files: attachedFiles } : {}),
         },
       });
-      if (created.status === "queued" && created.queuedAt !== undefined) {
+      setSubmitted({ runId: created.id, prompt: clean, attachedFiles });
+      if (created.status === "failed") {
+        setIsRunning(false);
+        setLastFailed(created);
+        void loadSnapshot();
+      } else if (created.status === "queued" && created.queuedAt !== undefined) {
         setIsRunning(wasRunning);
         setQueuedCount(c => Math.max(1, c));
         void loadSnapshot();
       }
     } catch (caught) {
-      setSendError((caught as Error).message);
+      const error = caught instanceof ApiError ? caught : new ApiError(0, String(caught));
+      setSendError({ error, prompt: clean, attachedFiles });
+      if (!keepDraft) {
+        setDraft(prev => prev || clean);
+        if (attachedFiles) setFiles(attachedFiles);
+      }
       void loadSnapshot();
     } finally {
       setSending(false);
     }
   }
 
-
-
   const hasVisibleMessages = useMemo(
     () => messages.some(m => m.role === "user" || m.role === "assistant"),
     [messages],
   );
   const working = isRunning && pendingInputs.length === 0;
-  // The failed-run alert below links its run, so that run's reply doesn't link it again.
-  const alerted = lastFailed && !isRunning && !streamingText ? lastFailed.id : undefined;
+  // A rejected send takes precedence over the older run in the refreshed snapshot.
+  const failedRun = !sendError && !isRunning && !streamingText ? lastFailed : null;
+  const failure = sendError?.error ?? failedRun?.error;
+  const creditError = sendError?.error.status === 402 || isCreditErrorCode(failure?.code);
+  const recovery = creditRecovery(currentModel, effectiveBilling, failure?.starterCreditModel, keyScope);
+  const transcript = useMemo(() => creditError && failedRun ? transcriptsByRun(messages).get(failedRun.id) : undefined,
+    [creditError, failedRun, messages]);
+  // A run can fail before its prompt reaches history. Never retry a different run's message.
+  const fallback = submitted?.runId === failedRun?.id ? submitted : undefined;
+  const retryPrompt = sendError?.prompt ?? transcript?.prompt ?? fallback?.prompt;
+  const retryAttachments = sendError ? sendError.attachedFiles
+    : transcript?.attachments.length ? transcript.attachments : fallback?.attachedFiles;
+
+  async function switchToStarterAndRetry() {
+    const { starterModel } = recovery;
+    if (switching || sending || !starterModel || !retryPrompt) return;
+    setSwitching(true);
+    setSwitchError(undefined);
+    try {
+      await api(`/v2/agents/${encodeURIComponent(agentId)}/model`, {
+        method: "PATCH",
+        body: { model: starterModel, expectedModel: agentModel },
+      });
+      await agentChanged.current?.();
+      context.reloadBilling?.();
+      setLastFailed(null);
+      setSwitchNotice(`Switched this agent to ${starterModel}.`);
+      await sendPrompt(retryPrompt, "queue", retryAttachments ?? []);
+    } catch (err) {
+      setSwitchError(`Couldn't switch model: ${sanitizeErrorSummary((err as Error).message) ?? "Try again."}`);
+    } finally {
+      setSwitching(false);
+    }
+  }
+
+  function failureAlert() {
+    const runHref = failedRun ? `agents/${agentId}/runs?run=${encodeURIComponent(failedRun.id)}` : undefined;
+    if (creditError) {
+      return (
+        <CreditRecoveryAlert
+          {...recovery}
+          noun="agent"
+          canAddCredit={allowAddCredit}
+          switching={switching || sending}
+          switchError={switchError}
+          fallbackMessage={failure?.message}
+          onSwitchAndRetry={retryPrompt ? switchToStarterAndRetry : undefined}
+          runHref={runHref}
+          className={sendError ? "mb-2" : undefined}
+        />
+      );
+    }
+    const label = errorLabel(failure?.code);
+    const clean = sanitizeErrorSummary(failure?.message);
+    const summary = clean?.replace(/\.+$/, "").toLowerCase() === label.toLowerCase() ? undefined : clean;
+    if (sendError) {
+      return (
+        <Alert variant="destructive" className="mb-2">
+          <AlertTriangle />
+          <AlertTitle>Couldn&apos;t send message</AlertTitle>
+          <AlertDescription>{summary ?? label}</AlertDescription>
+          <AlertAction>
+            <Button type="button" size="sm" variant="ghost" onClick={() => setSendError(undefined)}>Dismiss</Button>
+          </AlertAction>
+        </Alert>
+      );
+    }
+    if (!failedRun || !runHref) return null;
+    return (
+      <Alert variant="destructive">
+        <AlertTriangle />
+        <AlertTitle>The last run failed · {formatDateTime(failedRun.startedAt)}</AlertTitle>
+        <AlertDescription className="break-words">
+          {summary ? `${label}: ${summary}` : `${label}. The run shows the full error and what led to it.`}
+        </AlertDescription>
+        <AlertAction>
+          <Link to={runHref} className="text-foreground text-[13px]/5 font-medium whitespace-nowrap underline underline-offset-4">
+            Open run
+          </Link>
+        </AlertAction>
+      </Alert>
+    );
+  }
 
   return (
     <div ref={frame} className="console-agent-chat flex min-h-0 flex-col">
@@ -915,7 +1050,7 @@ export function ConsoleAgentChat({
             decided={decided}
             justDecided={justDecided}
             runs={runs}
-            alertedRunId={alerted}
+            alertedRunId={failedRun?.id}
           />
 
           {(streamingText || liveTools.length > 0) && (
@@ -960,21 +1095,7 @@ export function ConsoleAgentChat({
             />
           ))}
 
-          {lastFailed && !isRunning && !streamingText && (
-            <Alert variant="destructive">
-              <AlertTriangle />
-              <AlertTitle>The last run failed · {formatDateTime(lastFailed.startedAt)}</AlertTitle>
-              <AlertDescription>{errorLabel(lastFailed.error?.code)}. The run shows the full error and what led to it.</AlertDescription>
-              <AlertAction>
-                <Link
-                  to={`agents/${agentId}/runs?run=${encodeURIComponent(lastFailed.id)}`}
-                  className="text-foreground text-[13px]/5 font-medium whitespace-nowrap underline underline-offset-4"
-                >
-                  Open run
-                </Link>
-              </AlertAction>
-            </Alert>
-          )}
+          {failedRun && failureAlert()}
 
           {working && (
             <p role="status" className="text-muted-foreground flex items-center gap-2 text-[13px]/5">
@@ -1001,7 +1122,13 @@ export function ConsoleAgentChat({
           void sendPrompt();
         }}
       >
-        {sendError && <p role="alert" className="text-destructive mb-2 text-[13px]/5">{sendError}</p>}
+        {sendError && failureAlert()}
+        {switchNotice && (
+          <div className="text-muted-foreground mb-2 flex items-center gap-1 text-xs/4">
+            <span role="status">{switchNotice}</span>
+            <Button type="button" variant="ghost" size="icon-sm" aria-label="Dismiss" onClick={() => setSwitchNotice(undefined)}><X /></Button>
+          </div>
+        )}
         {/* A new message supersedes an open question (v2 engine-runs): said once there's one to send, and kept while typing. */}
         {pendingInputs.length > 0 && draft.trim() && (
           <p role="status" className="text-muted-foreground mb-2 text-[13px]/5">
@@ -1011,30 +1138,40 @@ export function ConsoleAgentChat({
         <div className="focus-within:border-ring focus-within:ring-1 focus-within:ring-ring bg-card border p-2 transition-shadow">
           {files.length > 0 && (
             <div className="mb-1 flex flex-wrap gap-1 px-1">
-              {files.map((file, index) => (
-                <button
-                  type="button"
-                  key={`${file.name}-${index}`}
-                  disabled={sending}
-                  className="bg-muted hover:bg-accent inline-flex h-6 cursor-pointer items-center gap-1 border px-2 font-mono text-xs transition-colors"
-                  aria-label={`Remove ${file.name}`}
-                  onClick={() => setFiles(curr => curr.filter((_, at) => at !== index))}
-                >
-                  {file.name}
-                  <X className="size-3" aria-hidden="true" />
-                </button>
-              ))}
+              {files.map((file, index) => {
+                const name = "name" in file ? file.name : file.path.replace(/^uploads\/\d+-/, "");
+                return (
+                  <button
+                    type="button"
+                    key={`${name}-${index}`}
+                    disabled={sending || switching}
+                    className="bg-muted hover:bg-accent inline-flex h-6 cursor-pointer items-center gap-1 border px-2 font-mono text-xs transition-colors"
+                    aria-label={`Remove ${name}`}
+                    onClick={() => {
+                      setSendError(undefined);
+                      setFiles(curr => curr.filter((_, at) => at !== index));
+                    }}
+                  >
+                    {name}
+                    <X className="size-3" aria-hidden="true" />
+                  </button>
+                );
+              })}
             </div>
           )}
           <textarea
             ref={composer}
             disabled={sending}
+            readOnly={switching}
             aria-label="Message"
             rows={2}
             className="placeholder:text-placeholder max-h-48 min-h-14 w-full resize-none bg-transparent px-2 py-1 text-base/6 outline-none md:text-sm/6"
             placeholder="Message the agent…"
             value={draft}
-            onChange={event => setDraft(event.target.value)}
+            onChange={event => {
+              setDraft(event.target.value);
+              setSendError(undefined);
+            }}
             onKeyDown={event => {
               if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
                 event.preventDefault();
@@ -1048,7 +1185,9 @@ export function ConsoleAgentChat({
             hidden
             ref={fileInput}
             onChange={event => {
-              setFiles(curr => [...curr, ...(event.target.files ?? [])]);
+              const picked = Array.from(event.target.files ?? []);
+              setSendError(undefined);
+              setFiles(curr => [...curr, ...picked]);
               event.target.value = "";
             }}
           />
@@ -1059,7 +1198,7 @@ export function ConsoleAgentChat({
               size="icon-sm"
               aria-label="Attach files"
               className="text-muted-foreground hover:text-foreground"
-              disabled={sending}
+              disabled={sending || switching}
               onClick={() => fileInput.current?.click()}
             >
               <Paperclip />
@@ -1077,7 +1216,7 @@ export function ConsoleAgentChat({
                 </InfoTip>
               </div>
             )}
-            <Button type="submit" size="sm" disabled={sending || !draft.trim()} className={cn(sending && "cursor-progress")}>
+            <Button type="submit" size="sm" disabled={sending || switching || !draft.trim()} className={cn(sending && "cursor-progress")}>
               {sending ? <Loader2 className="animate-spin" data-icon="inline-start" /> : <ArrowUp data-icon="inline-start" />}
               Send
             </Button>

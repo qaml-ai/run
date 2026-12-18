@@ -218,6 +218,16 @@ async function firstSession(stack: Stack, token: string, label: string, mcpOrigi
   assert.match(String(me.next_step), /create_default_agent.*run_agent/, "with no agents, whoami says what to do next");
   const before = await callTool(stack, token, "list_agents", {}, { origin: mcpOrigin });
   assert.deepEqual(before.agents, [], "a brand-new account has no agents");
+  assert.equal(before.total, 0);
+  assert.equal(before.next_step, me.next_step, "list_agents gives the same guidance as whoami");
+  const blankFilters = await callTool(stack, token, "list_agents", { prefix: "  ", definitionId: "\t" }, { origin: mcpOrigin });
+  assert.equal(blankFilters.next_step, me.next_step, "blank filters are treated as unfiltered");
+  for (const filter of [{ prefix: "missing" }, { definitionId: "missing" }]) {
+    const filtered = await callTool(stack, token, "list_agents", filter, { origin: mcpOrigin });
+    assert.deepEqual(filtered.agents, []);
+    assert.equal(filtered.total, 0);
+    assert.ok(!Object.hasOwn(filtered, "next_step"), "filtered lists omit first-agent guidance");
+  }
 
   // The first agent: what an assistant does when told "make me an agent". No model: the account default.
   const key = `${label.toLowerCase().replace(/[^a-z0-9]+/g, "-")}-first`;
@@ -296,6 +306,7 @@ async function firstSession(stack: Stack, token: string, label: string, mcpOrigi
   }
   const after = await callTool(stack, token, "list_agents", {}, { origin: mcpOrigin });
   assert.deepEqual(after.agents.map((a: { key: string }) => a.key), [key]);
+  assert.ok(!Object.hasOwn(after, "next_step"), "list_agents omits guidance once an agent exists");
   const meAfter = await callTool(stack, token, "whoami", {}, { origin: mcpOrigin });
   assert.equal(meAfter.agentCount, 1);
   assert.equal(meAfter.next_step, undefined, "no next_step once the account has an agent");

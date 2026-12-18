@@ -424,7 +424,7 @@ Track spend and manage durable agents, definitions, skills, schedules, and Camel
 - Use list_schedules, add_schedule, and delete_schedule to manage cron, interval, or one-shot wake-ups.
 - Use list_repos (paginated), list_files, read_file, write_file, and grep_files to inspect and edit versioned CamelFS repositories, and read_docs for concise API/MCP reference.`;
 
-/** whoami's `next_step` while the account has no agents. */
+/** First-agent guidance for whoami and unfiltered list_agents (V2-L86). */
 const FIRST_AGENT_NEXT_STEP =
   "No agents yet. Use create_default_agent({ key: \"my-first-agent\" }) if available, or create an agent in the console. To run a prompt separately, use run_agent.";
 
@@ -1707,7 +1707,11 @@ export function createTenantMcpServer(
       order: listAgentsOrderField,
       prefix: z.string().optional().describe("Key or ID prefix (case-insensitive)"),
       definitionId: z.string().optional().describe("Filter agents by definition slug"),
-    }, readAnn, (args) => listMcpAgentsPage(tenantStub, args, parseMcpCursor), { scope: "agent:read", skipCap: true });
+    }, readAnn, async (args) => {
+      const page = await listMcpAgentsPage(tenantStub, args, parseMcpCursor);
+      const filtered = Boolean(args.prefix?.trim() || args.definitionId?.trim());
+      return !filtered && page.total === 0 ? { ...page, next_step: FIRST_AGENT_NEXT_STEP } : page;
+    }, { scope: "agent:read", skipCap: true });
 
   registerAgent("get_agent", "Get agent",
     "Get an agent's configuration, sandbox defaults/status, active/last run, and pending inputs (credentials redacted).",

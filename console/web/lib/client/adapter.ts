@@ -56,6 +56,7 @@ export interface ConsoleApi {
   listPendingInputs(id: string, signal?: AbortSignal): Promise<PendingInput[]>;
   answerInput(sessionId: string, inputId: string, answer: InputAnswer, options?: { keepalive?: boolean }): Promise<SessionRun>;
   cancelRun(sessionId: string, runId: string): Promise<SessionRun>;
+  setSessionModel(sessionId: string, model: string, expectedModel?: string): Promise<{ model: string; changed?: boolean }>;
   sendMessage(sessionId: string, text: string): Promise<SessionRun>;
   followSession(sessionId: string, onEvent: (event: SessionEvent) => void, signal: AbortSignal): Promise<void>;
   listSessionEvents(query: { id: string; runId: string; after?: number }, signal?: AbortSignal): Promise<SessionEvent[]>;

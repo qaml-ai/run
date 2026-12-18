@@ -18,6 +18,9 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { EmptyCell, Table, TableBody, TableCell, TableFrame, TableHead, TableHeader, TableMeta, TableName, TableRow } from "@/components/ui/table";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { balanceNoticeShows, isStarterModel, onStarterCredit, starterCredit, starterModelOf } from "@/components/billing-banner";
+import { isOwnModel } from "@/components/model-combobox";
 import { Advanced } from "@/components/advanced";
 import { CopyButton, ErrorAlert, PageHeader } from "@/components/common";
 import { InfoTip } from "@/components/info-tip";
@@ -26,13 +29,15 @@ import { RowMenu } from "@/components/row-menu";
 import { SettingsEmpty, SettingsSection, SettingsSections } from "@/components/settings-section";
 import { Tag } from "@/components/status";
 import { UsedByAgentsCell, type AgentModelUse } from "@/components/used-by";
-import { api, useApi, type Model, type ProviderEntry } from "@/lib/api";
+import { api, useApi, type Billing, type Model, type ProviderEntry } from "@/lib/api";
+import { useBillingContext } from "@/lib/billing-context";
 import { useAgents } from "@/lib/client/agents";
 import { followsDefault, useAccountDefault } from "@/lib/default-model";
 import { revealFirstInvalid } from "@/lib/focus";
-import { formatPricePerMillion, formatTokens } from "@/lib/format";
+import { formatPricePerMillion, formatTokens, formatUsd } from "@/lib/format";
 import { usePreview } from "@/lib/preview";
-import { keyProviders, PROVIDERS, providerName, secretLabel } from "@/lib/providers";
+import { Link, useSearch } from "@/lib/router";
+import { canonicalKeyProvider, configurable, PROVIDERS, providerName, secretLabel } from "@/lib/providers";
 import { cn } from "@/lib/utils";
 import { DefaultModelSection } from "./default-model";
 
@@ -53,7 +58,7 @@ const providerPath = (provider: string, keySet: string) => keySet
   : `/v2/providers/${encodeURIComponent(provider)}`;
 
 type Access =
-  | { kind: "included" | "own" | "needs-key" }
+  | { kind: "included" | "starter" | "paid-credit" | "own" | "needs-key" }
   | { kind: "retired" | "unavailable"; why: string };
 
 /** Why a model can't run, in plain words, for the tooltip on "Unavailable". */
@@ -66,10 +71,11 @@ const UNAVAILABLE_WHY: Partial<Record<NonNullable<Model["unavailableReason"]>, s
 };
 
 /** Included (your credit), your key, or why not. Matches the model picker's words. */
-function accessOf(model: Model, own: Set<string>, preview = false): Access {
+function accessOf(model: Model, own: Set<string>, preview: boolean, starter?: Billing): Access {
   if (model.available) {
-    const mine = keyProviders(model.provider).some(provider => own.has(provider)) || (model.cost === null && !model.pricingNote);
-    return { kind: mine ? "own" : "included" };
+    if (isOwnModel(model, own)) return { kind: "own" };
+    if (starter && isStarterModel(model.id, starter)) return { kind: "starter" };
+    return { kind: starter ? "paid-credit" : "included" };
   }
   switch (model.unavailableReason) {
     case undefined:
@@ -94,23 +100,28 @@ function price(cost: NonNullable<Model["cost"]>) {
   return formatPricePerMillion(cost).replace(/ per 1M$/, "");
 }
 
-function AccessCell({ access, onAddKey }: { access: Access; onAddKey: () => void }) {
+function AccessCell({ access, showStarterUi, onAddKey }: { access: Access; showStarterUi: boolean; onAddKey?: () => void }) {
   switch (access.kind) {
     case "included":
       return <span className="text-muted-foreground">Included</span>;
+    case "starter":
+      return <span className="text-foreground font-medium">Starter credit</span>;
     case "own":
-      return <span className="text-muted-foreground">Your key</span>;
+      return <span className={showStarterUi ? "text-foreground font-medium" : "text-muted-foreground"}>Your key</span>;
+    case "paid-credit":
     case "needs-key":
       return (
         <span className="text-muted-foreground">
-          Needs your key ·{" "}
-          <button
-            type="button"
-            onClick={onAddKey}
-            className="text-foreground decoration-foreground/30 hover:decoration-foreground focus-visible:ring-ring cursor-pointer font-medium underline underline-offset-4 outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-background"
-          >
-            Add key
-          </button>
+          {access.kind === "paid-credit" ? "Paid credit or key" : "Needs your key"}
+          {onAddKey && <> ·{" "}
+            <button
+              type="button"
+              onClick={onAddKey}
+              className="text-foreground decoration-foreground/30 hover:decoration-foreground focus-visible:ring-ring cursor-pointer font-medium underline underline-offset-4 outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-background"
+            >
+              Add key
+            </button>
+          </>}
         </span>
       );
     default:
@@ -487,7 +498,8 @@ function KeySetDialog({ onOpen, onClose }: { onOpen: (keySet: string) => void; o
   );
 }
 
-function OwnKeys({ providers, keySet, onAdd, onReplace, onRemove, onKeySet }: {
+function OwnKeys({ providers, keySet, showStarterUi, onAdd, onReplace, onRemove, onKeySet }: {
+  showStarterUi: boolean;
   providers?: ProviderEntry[];
   keySet: string;
   onAdd: () => void;
@@ -522,7 +534,7 @@ function OwnKeys({ providers, keySet, onAdd, onReplace, onRemove, onKeySet }: {
       {!providers ? (
         <Skeleton className="h-11 w-full" />
       ) : providers.length === 0 ? (
-        <SettingsEmpty>{keySet ? `No keys in model key set ${keySet} yet.` : "No keys yet. Included models bill your credit."}</SettingsEmpty>
+        <SettingsEmpty>{keySet ? `No keys in model key set ${keySet} yet.` : showStarterUi ? "No keys yet." : "No keys yet. Included models bill your credit."}</SettingsEmpty>
       ) : (
         <TableFrame>
           <Table>
@@ -587,6 +599,7 @@ function PriceCell({ model }: { model: Model }) {
 }
 
 interface ModelListProps {
+  starter?: Billing;
   models?: Model[];
   savedDefault?: string;
   own: Set<string>;
@@ -627,14 +640,16 @@ function PreviewModelList(props: ModelListProps) {
   return <ModelList {...props} accountDefault={accountDefault} agentsFor={agents.error && !agents.data ? undefined : agentsFor} />;
 }
 
-function ModelList({ models, own, keySet, onAddKey, accountDefault, agentsFor }: ModelListProps & {
+function ModelList({ models, own, keySet, onAddKey, accountDefault, agentsFor, starter }: ModelListProps & {
   accountDefault?: string;
   agentsFor?: (model: Model) => AgentModelUse[] | undefined;
 }) {
   const preview = usePreview();
   const [provider, setProvider] = useState("all");
   const [query, setQuery] = useState("");
-  const [show, setShow] = useState<"available" | "all">("available");
+  const showStarterUi = !!starter;
+  const [filter, setFilter] = useState<"ready" | "available" | "all">("available");
+  const show = !showStarterUi && filter === "ready" ? "available" : filter;
   const [everything, setEverything] = useState(false);
 
   const providers = useMemo(
@@ -648,9 +663,16 @@ function ModelList({ models, own, keySet, onAddKey, accountDefault, agentsFor }:
         (provider === "all" || model.provider === provider) &&
         (show === "all" || model.available) &&
         (!search || `${model.id} ${model.aliases?.join(" ") ?? ""} ${providerName(model.provider)}`.toLowerCase().includes(search)))
-      // Usable models first; otherwise the API's order. (Array.sort is stable.)
-      .sort((a, b) => Number(b.available) - Number(a.available)),
-    [models, provider, show, search],
+      .map(model => {
+        const access = accessOf(model, own, preview, starter);
+        const rank = !starter ? Number(!model.available)
+          : access.kind === "starter" ? 0 : access.kind === "own" ? 1 : access.kind === "paid-credit" ? 2 : 3;
+        return { model, access, rank };
+      })
+      .filter(({ rank }) => show !== "ready" || rank < 2)
+      // Keep the catalog's order within each access group.
+      .sort((a, b) => a.rank - b.rank),
+    [models, provider, show, search, own, preview, starter],
   );
   const filtered = provider !== "all" || search !== "";
   const visible = filtered || everything ? shown : shown.slice(0, FIRST_PAGE);
@@ -659,7 +681,9 @@ function ModelList({ models, own, keySet, onAddKey, accountDefault, agentsFor }:
   return (
     <SettingsSection
       title="Prices and access"
-      description={`${keySet ? `As ${preview ? "sessions" : "agents"} in model key set ${keySet} see them. ` : ""}Included models bill your credit at these prices per million tokens, input / output. On your own key, your provider bills you instead.`}
+      description={showStarterUi
+        ? "Prices per million tokens, input / output. Paid credit covers offered models, or add a provider key to have your provider bill you instead."
+        : `${keySet ? `As ${preview ? "sessions" : "agents"} in model key set ${keySet} see them. ` : ""}Included models bill your credit at these prices per million tokens, input / output. On your own key, your provider bills you instead.`}
     >
       <div className="flex flex-wrap items-center gap-2">
         <div className="relative w-full sm:w-64">
@@ -673,8 +697,9 @@ function ModelList({ models, own, keySet, onAddKey, accountDefault, agentsFor }:
             {providers.map(id => <SelectItem key={id} value={id}>{providerName(id)}</SelectItem>)}
           </SelectContent>
         </Select>
-        <ToggleGroup value={[show]} onValueChange={value => setShow(value[0] as "available" | "all")} aria-label="Which models" className="sm:ml-auto">
-          <ToggleGroupItem value="available">Available</ToggleGroupItem>
+        <ToggleGroup value={[show]} onValueChange={value => setFilter(value[0] as typeof filter)} aria-label="Which models" className="sm:ml-auto">
+          {showStarterUi && <ToggleGroupItem value="ready">Ready now</ToggleGroupItem>}
+          <ToggleGroupItem value="available">{showStarterUi ? "With credit" : "Available"}</ToggleGroupItem>
           <ToggleGroupItem value="all">All</ToggleGroupItem>
         </ToggleGroup>
       </div>
@@ -699,11 +724,13 @@ function ModelList({ models, own, keySet, onAddKey, accountDefault, agentsFor }:
                 )}
                 <TableHead numeric className="hidden w-24 lg:table-cell">Max output</TableHead>
                 <TableHead numeric className="w-36">Per 1M tokens</TableHead>
-                <TableHead className="w-44">
+                <TableHead className={showStarterUi ? "w-52" : "w-44"}>
                   <span className="inline-flex items-center gap-1">
                     Access
                     <InfoTip label="About access" docs="models-and-keys">
-                      <p>Included models run on camelRun's provider keys and bill your credit at the provider's price.</p>
+                      {starter
+                        ? <p>Starter credit covers <span className="font-mono text-xs">{starterModelOf(starter)}</span>. Other models need paid credit or a provider key.</p>
+                        : <p>Included models run on camelRun's provider keys and bill your credit at the provider's price.</p>}
                       <p>Your key: your provider bills you, and your credit pays only for running time.</p>
                     </InfoTip>
                   </span>
@@ -711,8 +738,10 @@ function ModelList({ models, own, keySet, onAddKey, accountDefault, agentsFor }:
               </TableRow>
             </TableHeader>
             <TableBody>
-              {visible.map(model => {
-                const access = accessOf(model, own, preview);
+              {visible.map(({ model, access }) => {
+                const keyProvider = canonicalKeyProvider(model.provider);
+                const addKey = configurable(keyProvider) ? () => onAddKey(keyProvider) : undefined;
+                const cell = <AccessCell access={access} showStarterUi={showStarterUi} onAddKey={addKey} />;
                 const muted = access.kind === "retired" || access.kind === "unavailable";
                 return (
                   <TableRow key={model.id} lines={2} className="group/row max-sm:h-auto">
@@ -741,7 +770,7 @@ function ModelList({ models, own, keySet, onAddKey, accountDefault, agentsFor }:
                             <span className="font-mono text-xs">{price(model.cost)}</span>{price(model.cost) === "Free" ? "" : " per 1M"} ·{" "}
                           </span>
                         ) : null}
-                        <AccessCell access={access} onAddKey={() => onAddKey(model.provider)} />
+                        {cell}
                       </div>
                     </TableCell>
                     {agentsFor && (
@@ -753,14 +782,17 @@ function ModelList({ models, own, keySet, onAddKey, accountDefault, agentsFor }:
                       {model.maxTokens ? formatTokens(model.maxTokens) : <EmptyCell className="font-sans" />}
                     </TableCell>
                     <TableCell numeric className="hidden font-mono text-xs sm:table-cell"><PriceCell model={model} /></TableCell>
-                    <TableCell className="hidden sm:table-cell"><AccessCell access={access} onAddKey={() => onAddKey(model.provider)} /></TableCell>
+                    <TableCell className="hidden sm:table-cell">{cell}</TableCell>
                   </TableRow>
                 );
               })}
               {visible.length === 0 && (
                 <TableRow className="hover:bg-transparent">
                   <TableCell colSpan={agentsFor ? 5 : 4} className="text-muted-foreground py-10 text-center whitespace-normal">
-                    {show === "available" ? "No available model matches. Try All, or another provider." : "No model matches. Try another search or provider."}
+                    {show === "all" ? "No model matches. Try another search or provider."
+                      : show === "ready" ? "No model ready right now matches. Try With credit or All, or add a provider key."
+                      : showStarterUi ? "No model matching With credit. Try All, or another provider."
+                      : "No available model matches. Try All, or another provider."}
                   </TableCell>
                 </TableRow>
               )}
@@ -835,10 +867,15 @@ function ContextConnection({ hasKey }: { hasKey: boolean }) {
   );
 }
 
-export function ModelsPage() {
+export function ModelsPage({ billing, canAddCredit }: { billing?: Billing; canAddCredit?: boolean } = {}) {
+  const context = useBillingContext();
+  const effectiveBilling = billing ?? context.billing;
+  const allowAddCredit = canAddCredit ?? context.canAddCredit;
+  const search = useSearch();
   const preview = usePreview();
   const [savedDefault, setSavedDefault] = useState<string>();
   const [keySet, setKeySet] = useState("");
+  const showStarterUi = !!effectiveBilling && onStarterCredit(effectiveBilling) && !keySet;
   const providersPath = keySet ? `/v2/key-scopes/${encodeURIComponent(keySet)}/providers` : "/v2/providers";
   const settings = useApi<import("@/lib/api").AccountSettings>("/v2/settings");
   const [limitDraft, setLimitDraft] = useState<LimitDraft>({});
@@ -852,6 +889,20 @@ export function ModelsPage() {
   const [removing, setRemoving] = useState<ProviderEntry>();
   const [confirming, setConfirming] = useState(false);
   const [error, setError] = useState<string>();
+
+  useEffect(() => {
+    const params = new URLSearchParams(search);
+    const raw = params.get("addKey");
+    if (raw === null) return;
+    const provider = canonicalKeyProvider(raw);
+    if (configurable(provider)) {
+      setKeySet("");
+      setDialog({ provider });
+    }
+    params.delete("addKey");
+    history.replaceState(history.state, "", location.pathname + (params.size ? "?" + params : "") + location.hash);
+    dispatchEvent(new PopStateEvent("popstate"));
+  }, [search]);
 
   // While another key set loads, show nothing rather than the last set's keys (their menus would act on the new set).
   const providers = providersRes.loading ? undefined : providersRes.data?.providers;
@@ -902,11 +953,39 @@ export function ModelsPage() {
         docs="models-and-keys"
         description="The model your agents use by default, every model they can use, and what each costs."
       />
+      {showStarterUi && !balanceNoticeShows(effectiveBilling) && (
+        <Alert variant="default" className="mb-6">
+          <AlertTitle>
+            Starter credit covers <span className="font-mono text-xs wrap-anywhere sm:whitespace-nowrap">{starterModelOf(effectiveBilling)}</span>
+          </AlertTitle>
+          <AlertDescription>
+            <span className="font-mono text-xs">{formatUsd(starterCredit(effectiveBilling))}</span> left.{" "}
+            {allowAddCredit
+              ? "Add credit for other models, or add a provider key below."
+              : "Ask an admin to add credit for other models, or add a provider key below."}
+          </AlertDescription>
+          {allowAddCredit && (
+            <AlertAction>
+              <Button variant="outline" size="sm" render={<Link to="settings/billing?add=credit" />}>Add credit</Button>
+            </AlertAction>
+          )}
+        </Alert>
+      )}
       <ErrorAlert error={providersRes.error ?? modelsRes.error ?? error} />
       <SettingsSections>
         {/* Account-wide, so not while a model key set is open. */}
-        {!keySet && <DefaultModelSection onAddKey={provider => setDialog({ provider })} onSaved={preview ? setSavedDefault : undefined} />}
+        {!keySet && (
+          <DefaultModelSection
+            billing={effectiveBilling}
+            canAddCredit={allowAddCredit}
+            ownProviders={own}
+            creditNotice={showStarterUi || (!!effectiveBilling && balanceNoticeShows(effectiveBilling))}
+            onAddKey={provider => setDialog({ provider })}
+            onSaved={preview ? setSavedDefault : undefined}
+          />
+        )}
         <OwnKeys
+          showStarterUi={showStarterUi}
           providers={providers}
           keySet={keySet}
           onAdd={() => setDialog({})}
@@ -943,7 +1022,14 @@ export function ModelsPage() {
           <ErrorAlert error={settings.error} />
         </SettingsSection>}
         {!keySet && <ContextConnection hasKey={own.has("context")} />}
-        <List models={modelsRes.data} savedDefault={savedDefault} own={own} keySet={keySet} onAddKey={provider => setDialog({ provider })} />
+        <List
+          starter={showStarterUi ? effectiveBilling : undefined}
+          models={modelsRes.data}
+          savedDefault={savedDefault}
+          own={own}
+          keySet={keySet}
+          onAddKey={provider => setDialog({ provider })}
+        />
       </SettingsSections>
       {dialog && (
         <KeyDialog
