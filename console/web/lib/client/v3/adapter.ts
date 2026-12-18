@@ -5,7 +5,7 @@ import { request } from "../adapter-request";
 import type { ConsoleApi } from "../adapter";
 import { budgetDays } from "../budget-days";
 import type {
-  Admission, AdmissionQuery, AdmissionSummary, AdmissionSummaryQuery, Agent, Bounds, Budget, Coverage,
+  Admission, AdmissionQuery, AttachedFile, AdmissionSummary, AdmissionSummaryQuery, Agent, Bounds, Budget, Coverage,
   Events, EventsQuery, Experiment, ExperimentDetail, ExperimentResults, Goal, GoalsQuery, History, HistoryQuery, InputAnswer,
   Issue, Issues, IssuesQuery, Limits, Me, Message, Model, ModelsQuery, PendingInput, People, PeopleQuery, PersonDetail,
   RecordedRun, RecordedRuns, RecordedRunsQuery, Run, RunErrorsQuery, RunFilters, RunLookup, Runs, RunsQuery, RunsSummary,
@@ -600,8 +600,8 @@ async function cancelRun(sessionId: string, runId: string) {
   return sessionRun(await request<Wire.RunRecord>(cancelPath(sessionId, runId), undefined, { method: "POST" }));
 }
 
-async function sendMessage(sessionId: string, text: string) {
-  const body: Wire.SendMessage = { prompt: text, wait: false };
+async function sendMessage(sessionId: string, text: string, files?: AttachedFile[]) {
+  const body: Wire.SendMessage = { prompt: text, wait: false, ...(files?.length && { files }) };
   return sessionRun(await request<Wire.RunRecord>(sessionPath(sessionId, "messages"), undefined, { body }));
 }
 

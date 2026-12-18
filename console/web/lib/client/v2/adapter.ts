@@ -9,7 +9,7 @@ import type {
   Admission, AdmissionEvent, AdmissionKind, AdmissionQuery, AdmissionSummary, AdmissionSummaryQuery,
   Agent, Bounds, Budget, Coverage, CustomerEvent, Events, EventsQuery, Experiment, ExperimentDetail, ExperimentResults,
   Goal, GoalsQuery, History, HistoryQuery, Issue, Issues, IssuesQuery, Limits, Me, Model, ModelsQuery, People, PeopleQuery, Person, PersonDetail, Poll,
-  InputAnswer, Message, PendingInput, SessionEvent, SessionHistory, SessionHistoryQuery, SessionSchedule,
+  AttachedFile, InputAnswer, Message, PendingInput, SessionEvent, SessionHistory, SessionHistoryQuery, SessionSchedule,
   RecordedRun, RecordedRuns, RecordedRunsQuery, Run, RunErrorsQuery, RunFilters, RunGroup, RunQuery, Runs, RunsQuery,
   RunsSummary, RunStepError, Session, SessionDetail, SessionQuery, SessionRun,
   Sessions, SqlResult, SqlTable, Step, Steps, StepsQuery, SummaryEntry, SummaryQuery,
@@ -612,8 +612,8 @@ async function cancelRun(sessionId: string, runId: string) {
   return sparseSessionRun(await request<Wire.RunRecord>(cancelPath(sessionId, runId), undefined, { method: "POST" }));
 }
 
-async function sendMessage(sessionId: string, text: string) {
-  const body: Wire.StartRun = { prompt: text, wait: false };
+async function sendMessage(sessionId: string, text: string, files?: AttachedFile[]) {
+  const body: Wire.StartRun = { prompt: text, wait: false, ...(files?.length && { files }) };
   return sparseSessionRun(await request<Wire.RunRecord>(agentPath(sessionId, "runs"), undefined, { body }));
 }
 

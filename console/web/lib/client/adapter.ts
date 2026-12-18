@@ -6,7 +6,7 @@ import type {
   ModelsQuery, People, PeopleQuery, PersonDetail, Poll, RecordedRuns, RecordedRunsQuery, RunErrorsQuery, RunLookup,
   Runs, RunsQuery, RunsSummary, RunStepError, SessionDetail, SessionQuery, SessionRun, Sessions, SqlResult, Steps,
   SlotHistory, SlotHistoryQuery, StepsQuery, SummaryQuery,
-  InputAnswer, PendingInput, SessionEvent, SessionHistory, SessionHistoryQuery, SessionSchedule,
+  AttachedFile, InputAnswer, PendingInput, SessionEvent, SessionHistory, SessionHistoryQuery, SessionSchedule,
 } from "./types";
 
 /**
@@ -56,7 +56,7 @@ export interface ConsoleApi {
   listPendingInputs(id: string, signal?: AbortSignal): Promise<PendingInput[]>;
   answerInput(sessionId: string, inputId: string, answer: InputAnswer, options?: { keepalive?: boolean }): Promise<SessionRun>;
   cancelRun(sessionId: string, runId: string): Promise<SessionRun>;
-  sendMessage(sessionId: string, text: string): Promise<SessionRun>;
+  sendMessage(sessionId: string, text: string, files?: AttachedFile[]): Promise<SessionRun>;
   followSession(sessionId: string, onEvent: (event: SessionEvent) => void, signal: AbortSignal): Promise<void>;
   listSessionEvents(query: { id: string; runId: string; after?: number }, signal?: AbortSignal): Promise<SessionEvent[]>;
   listSessionSchedules(id: string, signal?: AbortSignal): Promise<SessionSchedule[]>;

@@ -1,8 +1,9 @@
-import { ArrowRight, Loader2 } from "lucide-react";
+import { ArrowRight, Loader2, Paperclip, X } from "lucide-react";
 import { useContext, useId, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { sendMessage } from "@/lib/client/sessions";
 import { cn } from "@/lib/utils";
+import { uploadAttachments } from "./attach";
 import { rememberSentRun, SentRunScope } from "../sent-runs";
 
 /** A message the composer sent: its run, its words, and when the run started. */
@@ -22,6 +23,8 @@ export function Composer({ sessionId, intro, onSent }: {
   const id = useId();
   const field = useRef<HTMLTextAreaElement>(null);
   const [draft, setDraft] = useState("");
+  const picker = useRef<HTMLInputElement>(null);
+  const [files, setFiles] = useState<globalThis.File[]>([]);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string>();
 
@@ -35,9 +38,12 @@ export function Composer({ sessionId, intro, onSent }: {
     setSending(true);
     setError(undefined);
     try {
-      const run = await sendMessage(sessionId, text);
+      const run = files.length
+        ? await sendMessage(sessionId, text, await uploadAttachments(sessionId, files))
+        : await sendMessage(sessionId, text);
       rememberSentRun(scope, sessionId, run.id);
       setDraft("");
+      setFiles([]);
       onSent({ runId: run.id, text, at: run.startedAt });
     } catch (caught) {
       setError(`Your message wasn't sent: ${caught instanceof Error ? caught.message : String(caught)}`);
@@ -56,32 +62,75 @@ export function Composer({ sessionId, intro, onSent }: {
       }}
     >
       <label htmlFor={id}>{intro}</label>
-      <div className="focus-within:border-ring focus-within:ring-ring hover:border-strong mt-1.5 flex items-end gap-3 border p-2.5 transition-[border-color,box-shadow] focus-within:ring-1">
-        <textarea
-          ref={field}
-          id={id}
-          rows={2}
-          readOnly={sending}
-          value={draft}
-          placeholder="Ask why it did something, or tell it what to try next"
-          className={cn(
-            "placeholder:text-placeholder field-sizing-content max-h-60 min-h-10 flex-1 resize-none bg-transparent pl-0.5 text-base/5 outline-none md:text-sm/5",
-            sending && "text-muted-foreground",
-          )}
-          onChange={event => {
-            setDraft(event.target.value);
-            setError(undefined);
-          }}
-          onKeyDown={event => {
-            if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
-              event.preventDefault();
-              void send();
-            }
-          }}
-        />
-        <Button type="submit" size="icon" aria-label="Send to the agent" className={cn(sending && "cursor-progress")}>
-          {sending ? <Loader2 className="animate-spin" /> : <ArrowRight />}
-        </Button>
+      <div className="focus-within:border-ring focus-within:ring-ring hover:border-strong mt-1.5 flex flex-col gap-2 border p-2.5 transition-[border-color,box-shadow] focus-within:ring-1">
+        {files.length > 0 && (
+          <ul aria-label="Attached files" className="flex flex-wrap gap-1.5">
+            {files.map((file, index) => (
+              <li key={`${index}:${file.name}`} className="bg-muted flex max-w-full items-center gap-1 border py-0.5 pr-0.5 pl-2 text-xs/5">
+                <span className="truncate font-mono">{file.name}</span>
+                <button
+                  type="button"
+                  aria-label={`Remove ${file.name}`}
+                  disabled={sending}
+                  className="text-muted-foreground hover:text-foreground focus-visible:ring-ring grid size-5 shrink-0 place-items-center outline-none focus-visible:ring-1"
+                  onClick={() => setFiles(current => current.filter((_, i) => i !== index))}
+                >
+                  <X className="size-3.5" aria-hidden="true" />
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+        <div className="flex items-end gap-3">
+          <textarea
+            ref={field}
+            id={id}
+            rows={2}
+            readOnly={sending}
+            value={draft}
+            placeholder="Ask why it did something, or tell it what to try next"
+            className={cn(
+              "placeholder:text-placeholder field-sizing-content max-h-60 min-h-10 flex-1 resize-none bg-transparent pl-0.5 text-base/5 outline-none md:text-sm/5",
+              sending && "text-muted-foreground",
+            )}
+            onChange={event => {
+              setDraft(event.target.value);
+              setError(undefined);
+            }}
+            onKeyDown={event => {
+              if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+                event.preventDefault();
+                void send();
+              }
+            }}
+          />
+          <input
+            ref={picker}
+            type="file"
+            multiple
+            hidden
+            onChange={event => {
+              const chosen = [...(event.target.files ?? [])];
+              event.target.value = "";
+              if (chosen.length) setFiles(current => [...current, ...chosen]);
+              setError(undefined);
+            }}
+          />
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            aria-label="Attach files"
+            className="text-muted-foreground hover:text-foreground"
+            disabled={sending}
+            onClick={() => picker.current?.click()}
+          >
+            <Paperclip />
+          </Button>
+          <Button type="submit" size="icon" aria-label="Send to the agent" className={cn(sending && "cursor-progress")}>
+            {sending ? <Loader2 className="animate-spin" /> : <ArrowRight />}
+          </Button>
+        </div>
       </div>
       {error && <p role="alert" className="text-destructive mt-2">{error}</p>}
     </form>
