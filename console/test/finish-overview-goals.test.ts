@@ -25,15 +25,17 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it.each([true, false])("ranks the first five errors by failed runs with a queue present = %s", async queued => {
-  const errors = [1, 2, 3, 4, 10, 20].map((failedRunCount, i) => ({ key: "error-" + i, failedRunCount }));
-  const rows = queued ? [{ key: "admission:queued", failedRunCount: 0 }, ...errors] : errors;
-  vi.stubGlobal("fetch", async (url: string) => {
-    const limit = Number(new URL(url, location.origin).searchParams.get("limit"));
-    return Response.json({ issues: rows.slice(0, limit), coverage: {} });
+it("ranks the leading error among runs that ended in the window, never the queue issue", async () => {
+  const seen: string[] = [];
+  vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => {
+    const { sql } = JSON.parse(String(init.body));
+    seen.push(sql);
+    return Response.json(page([{ issue_key: "error-4", n: 20 }]));
   });
   const { result } = renderHook(() => useTopIssue(bounds, 30));
-  await waitFor(() => expect(result.current?.key).toBe("error-4"));
+  await waitFor(() => expect(result.current).toEqual({ key: "error-4", failedRunCount: 20 }));
+  expect(seen[0]).toContain("'failed'");
+  expect(seen[0]).not.toContain("admission");
 });
 
 function respondSql(answer: (sql: string) => object) {

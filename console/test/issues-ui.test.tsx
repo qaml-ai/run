@@ -5,7 +5,7 @@ import { IssueDrawer } from "@/components/obs/drawers/issue";
 import { OpenIssuesSection } from "@/components/obs/open-issues";
 import { api } from "@/lib/client/api";
 import { ApiError } from "@/lib/client/request";
-import type { IssueDetail, IssueGroup, IssueGroups, SqlResult } from "@/lib/client/types";
+import type { IssueDetail, IssueGroup, IssueGroups, Issues, SqlResult } from "@/lib/client/types";
 import { useHomeState } from "@/lib/home-state";
 import { buildIssueList } from "@/lib/issue-model";
 import { IssuesTab } from "@/pages/home/issues";
