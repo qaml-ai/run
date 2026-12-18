@@ -15,7 +15,8 @@ were JSON, one request at a time. The **Now** column highlights examples of the
 available options. Run any command with `--help` for the full list. Every command
 accepts `--json`. Raw `--query`, `--config` and `--data` still work.
 
-For agent writes, `--query secretsFrom=help` is equivalent to `--secrets-from help`.
+For agent creation, replacement and updates, `--query secretsFrom=help` is equivalent to `--secrets-from help`.
+OpenAPI declares `secretsFrom` as a query parameter on all three operations.
 Keep the source outside the JSON supplied with `--data` or `--config`.
 
 | MCP tool | CLI command | Before | Now |
@@ -97,15 +98,20 @@ Keep the source outside the JSON supplied with `--data` or `--config`.
 
 ## Inputs missing from OpenAPI
 
-The CLI and server accept these request body fields even though the
-[generated OpenAPI](openapi.json) omits them on the indicated operations.
+The [generated OpenAPI](openapi.json) omits some request body fields that the
+CLI and server accept. Examples include the following.
 
+- Agent writes and `sessions create` accept configuration such as `--skills`,
+  `--sandbox` and `--workspace`. `sessions create` also accepts `--prompt`.
 - `sessions message` and `sessions run` take `--files` as a JSON array of
   workspace references with `path`, `commit` (64 lowercase hex digits) and `contentType`.
-  [Write new content first](migration.md#what-still-needs-v2).
+  [Write new content first](migration.md#what-still-needs-v2). Both commands also
+  accept `--max-steps` to limit the number of steps in a run.
+- `sessions import-history` accepts `--compaction` as JSON.
 - `runs stateless` takes `--images` as a JSON array with `mediaType` and base64 `data` per image.
 - `sessions schedule` takes `--run-at` (`runAt`) as an ISO timestamp or Unix milliseconds.
-  Omit cron and interval for a one-time schedule.
+  Omit cron and interval for a one-time schedule. Use `--workflow` with a JSON
+  workflow instead of `--prompt` to schedule a workflow.
 - `sessions replay` requires a positive spending cap, for example `--budget '{"maxSpendUsd":1}'`.
 - `sessions model` accepts `--key-scope` (`keyScope`) to change the session's provider
   key set alongside `--model` and `--expected-model`. OpenAPI **does** declare the
