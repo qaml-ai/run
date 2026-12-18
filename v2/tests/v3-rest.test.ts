@@ -58,7 +58,7 @@ test("run titles use only plain prompt text and reject credentials before clippi
 
 test("titles reject channel credentials before clipping and only fall back for empty subjects", () => {
   const suffix = "A_1-b".repeat(7);
-  for (const value of ["xoxb-", "xoxp-", "xapp-"].map(prefix => prefix + "1234567890-abcdef").concat("123456789:" + suffix)) {
+  for (const value of ["xoxb-", "xoxp-", "xoxe-", "xapp-"].map(prefix => prefix + "1234567890-abcdef").concat("123456789:" + suffix)) {
     assert.equal(runTitle("a".repeat(115) + " " + value), null);
     assert.equal(runTitle("a".repeat(4095) + " " + value + "x".repeat(500)), null);
     assert.equal(emailRunTitle(value, "Clean body"), null);
@@ -70,6 +70,37 @@ test("titles reject channel credentials before clipping and only fall back for e
   for (const kind of ["slack", "telegram"]) {
     assert.equal(runTitle("Contact me@example.org", kind), null);
     assert.equal(runTitle("<@U123> 123456789:" + suffix, kind), null);
+  }
+});
+
+test("titles never use a partial credential scan", () => {
+  for (const length of [4300, 9000]) {
+    const part = "a".repeat(length);
+    for (const input of [`https://user:${part}@example.org`, `eyJ${part}.payload.signature`, `Bearer${" ".repeat(length)}value`]) {
+      assert.equal(runTitle(input), null);
+      assert.equal(emailRunTitle(input, "Clean body"), null);
+    }
+  }
+  const spaces = " ".repeat(4300);
+  assert.equal(runTitle("Invoice question" + spaces + "details"), "Invoice question details");
+  assert.equal(emailRunTitle(spaces, "Clean body"), "Clean body");
+  assert.equal(runTitle("a".repeat(8192)), "a".repeat(120));
+  assert.equal(runTitle("a".repeat(8193)), null);
+});
+
+test("channel titles survive AgentDO validation and distinguish bot credentials from ordinary text", () => {
+  const digest = "a".repeat(64);
+  for (const text of ["TaxApp-2026", "Check sha256:" + digest]) assert.equal(runTitle(text), text);
+  assert.equal(runTitle("https://api.telegram.org/bot123456:" + digest + "/getMe"), null);
+  for (const [channel, message, expected] of [
+    ["slack", "<@U123|> Check <#C123|> billing", "Check billing"],
+    ["slack", "Basic <@U123> plan", null],
+    ["telegram", "@alice, please help", "please help"],
+    ["telegram", "https://user:pass@alice.example", null],
+  ] as const) {
+    const title = runTitle(message, channel);
+    assert.equal(title, expected);
+    assert.equal(runTitle(title), title);
   }
 });
 

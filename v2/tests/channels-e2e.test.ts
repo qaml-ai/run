@@ -310,6 +310,14 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
       assert.ok(log.events.every((e: any) => !String(e.detail ?? "").includes("hello agent")), "the event log never holds bodies");
     });
 
+    await t.test("telegram: an explicit null title never falls back to the cleaned prompt", async () => {
+      const id = ++updateId;
+      await tgUpdate(tg.id, tgSecret, tgText(42, 42, "https://user:pass@camel_test_bot.example"), id);
+      const started = await waitFor("Telegram URL run", async () => (await events(tg.id)).events.find(
+        (e: any) => e.outcome === "run_started" && e.eventId === `tg:${id}`));
+      await checkTitle(started.detail.split(":")[0], null);
+    });
+
     await t.test("telegram: ask_human renders buttons only the asker can answer, and the answer resumes the run", async () => {
       await tgUpdate(tg.id, tgSecret, tgText(42, 42, '[CALL:ask_human {"question":"Ship it?","options":["yes","no"]}]'));
       const card = await waitFor("question card", () => callsOf("tg:sendMessage").find(call => String(call.body.chat_id) === "42" && call.body.reply_markup?.inline_keyboard));

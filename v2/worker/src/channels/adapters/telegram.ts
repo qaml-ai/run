@@ -1,3 +1,4 @@
+import { runTitle } from "../../agent/run-title.ts";
 import { constantTimeEqual } from "../../crypto.ts";
 import {
   CHANNEL_CONTRACT,
@@ -205,6 +206,8 @@ function parseUpdate(update: any, account: Record<string, string>): InboundEvent
       ...(name ? { name } : {}), isBot: Boolean(message.from.is_bot), verified: true,
     },
     mentionsBot,
+    // cleanText can remove the @ and hostname from URL credentials.
+    runTitle: runTitle(text, "telegram"),
     text: cleanText,
     files,
     ...(command ? { command } : {}),

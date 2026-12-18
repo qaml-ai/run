@@ -1057,6 +1057,9 @@ export class ChannelDO extends DurableObject<Env> {
         public: cfg.adapter === "email",
       };
       this.throwIfOff();
+      // Older email and Telegram inbox rows only have framed or mention-stripped text.
+      const channelTitle = event.runTitle !== undefined ? event.runTitle
+        : cfg.adapter === "email" || cfg.adapter === "telegram" ? null : runTitle(event.text, cfg.adapter);
       const run: RunRecord = await agentStub.startRun({
         admission: "queue",
         prompt: framePrompt(event, origin, notes, trigger, this.threadOf(cfg, event, target)),
@@ -1068,7 +1071,7 @@ export class ChannelDO extends DurableObject<Env> {
         ...(files.length ? { files } : {}),
         // Nor may an unaddressed turn, queued before a run asks something, supersede that question.
         ...(waitsOnOthers || signInOpen || !event.mentionsBot ? { supersedeInputs: false } : {}),
-      }, { origin: "channel", channelTitle: cfg.adapter === "email" ? event.runTitle ?? null : runTitle(event.text, cfg.adapter) });
+      }, { origin: "channel", channelTitle });
       const now = Date.now();
       const inserted = this.sql().exec(
         `INSERT INTO turns (run_id, agent_id, target_key, asker, asker_handle, asker_verified, status, started_at, typing_at, ack_ref, quiet_ok)
