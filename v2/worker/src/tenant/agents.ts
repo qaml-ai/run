@@ -10,7 +10,7 @@ import { normalizeStoredToolLists } from "../lib/agent-tool-lists.ts";
 import { headerSealState, needsHeaderSealing, openConfigHeaders, sealConfigHeaders } from "../lib/tool-header-seal.ts";
 import { languageInput } from "../lib/language.ts";
 import { tenantKeyAuth, assertScope, canReceiveAgentToken, CREDENTIAL_SCOPES } from "../lib/scopes.ts";
-import { assertCredentialConfig, referencesMcpCredential } from "../credentials/native.ts";
+import { assertCredentialConfig, referencesMcpCredential } from "../credentials/native-shared.ts";
 import { requestsDefaultModel, type PlatformBilling } from "../starter-credit.ts";
 import { assertModelNotRetired, concreteModelId, getProviderLookupCandidates } from "../model-ids.ts";
 import { foldAgentKey, prefixRangeEnd } from "../lib/agent-key-prefix.ts";
