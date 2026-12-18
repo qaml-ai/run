@@ -671,9 +671,11 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
   if (unsealed && needsHeaderSealing(t.env, unsealed)) await sealStoredHeaders(t);
   let cfg = t.requireConfig();
   const prompt = String(body.prompt ?? "");
-  const title = cfg.history?.enabled !== false && !body.origin && !hints?.backgroundInputId
-    && (!hints?.origin || hints.origin === "api" || hints.origin === "mcp")
-    ? runTitle(body.prompt) : null;
+  let title: string | null = null;
+  if (cfg.history?.enabled !== false && !hints?.backgroundInputId) {
+    if (hints?.origin === "channel") title = hints.channelTitle ?? null;
+    else if (!body.origin && (!hints?.origin || hints.origin === "api" || hints.origin === "mcp")) title = runTitle(body.prompt);
+  }
   const whileRunning = body.whileRunning === "steer" ? "steer" : "queue";
   const admission = parseAdmissionMode(body.admission);
   const wait = !hints?.waitOnlyForSteer && (body.wait !== undefined ? Boolean(body.wait) : true);

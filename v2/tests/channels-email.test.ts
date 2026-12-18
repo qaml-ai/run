@@ -40,6 +40,9 @@ describe("email adapter", () => {
     assert.equal(event.conversation.id, "root@example.com", "the thread is its root Message-ID");
     assert.equal(event.sender.verified, true);
     assert.equal(event.text, "Subject: Help\n\nHello agent");
+    assert.equal(event.runTitle, "Help");
+    stored.set("no-subject", raw(["From: maya@example.com", "Message-ID: <m3@example.com>"]));
+    assert.equal((await emailAdapter.parse(ctx, request("no-subject"))).events[0]!.runTitle, "Hello agent");
     assert.equal(event.meta!.references, "root@example.com r1@agents.example m2@example.com");
     assert.deepEqual((await emailAdapter.parse(ctx, request("k2"))).events, []);
     assert.equal(await emailAdapter.verify(ctx, { ...request("k1"), transport: "webhook" }, ""), false, "an HTTP request is never an email");

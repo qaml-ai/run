@@ -47,6 +47,7 @@ test("approval summaries stay on one line without altering tool arguments", () =
 
 test("run titles use only plain prompt text and reject credentials before clipping", () => {
   assert.equal(runTitle("  Hello\n \tworld  "), "Hello world");
+  assert.equal(runTitle("Pay\u202e\x85now\u2069"), "Pay now");
   assert.equal(runTitle("a".repeat(119) + "🌵more"), "a".repeat(119) + "🌵");
   for (const input of [undefined, "  ", { text: "tool result" }, ["file"], "password=example",
     "a".repeat(115) + " Bearer example", "data:image/png;base64,example"]) {
@@ -296,6 +297,8 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
     const indexed = await until(() => v3.runs.list({ agentId: agent.id }),
       page => page.runs.some(row => row.id === run.id && row.status === "completed"), "SDK indexed run");
     assert.equal(indexed.runs[0].runId, run.id);
+    assert.equal(detail.title, "Hello");
+    assert.equal(indexed.runs[0].title, detail.title);
     assert.equal(indexed.runs[0].activeMs, run.usage.activeMs);
     assert.equal((await v3.runs.listForSession(session.id)).runs[0].runId, run.id);
     assert.equal(run.status, "completed");

@@ -225,6 +225,17 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
   }, auth));
   const events = async (channelId: string) => (await json(await request(`/v2/channels/${channelId}/events?limit=500`, "GET", undefined, auth)));
 
+  const checkTitle = async (runId: string, title: string | null) => {
+    const get = async (path: string) => json(await request(path, "GET", undefined, auth));
+    const row = await waitFor("channel run indexed", async () =>
+      (await get("/v3/runs?limit=100")).runs.find((run: any) => run.id === runId));
+    assert.equal(row.title, title);
+    assert.equal((await get("/v3/runs/" + runId)).title, title);
+    const session = await get("/v3/sessions/" + row.sessionId + "/runs");
+    assert.equal(session.runs.find((run: any) => run.id === runId)?.title, title);
+  };
+  const startedId = (log: any) => log.events.find((e: any) => e.outcome === "run_started").detail.split(":")[0];
+
   let updateId = 1000;
   const tgUpdate = async (channelId: string, secret: string, update: Record<string, unknown>, id = ++updateId) =>
     request(`/v2/channels/${channelId}/inbound`, "POST", { update_id: id, ...update }, { "x-telegram-bot-api-secret-token": secret });
@@ -294,6 +305,7 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
       await new Promise(resolve => setTimeout(resolve, 1500));
       assert.equal(sentTexts(42).filter(text => text.includes("hello agent")).length, 1, "one turn per update_id");
       const log = await events(tg.id);
+      await checkTitle(startedId(log), "hello agent");
       assert.ok(log.events.some((e: any) => e.outcome === "duplicate" && e.eventId === `tg:${id}`));
       assert.ok(log.events.every((e: any) => !String(e.detail ?? "").includes("hello agent")), "the event log never holds bodies");
     });
@@ -1001,6 +1013,7 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
       assert.ok(real.status < 500);
       await waitFor("email reply sent", async () => (await events(email.id)).events.some((e: any) => e.type === "outbound" && e.outcome === "sent"), 20_000);
       const log = await events(email.id);
+      await checkTitle(startedId(log), "Invoice question");
       assert.deepEqual(log.events.find((e: any) => e.outcome === "access_denied")?.sender, { id: sender });
       const started = log.events.find((e: any) => e.outcome === "run_started");
       assert.deepEqual(started?.sender, { id: sender, name: "Fixture Sender" });
@@ -1060,6 +1073,16 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
       assert.ok(out.runId);
     });
 
+    await t.test("email: history opt-out suppresses the subject and body on v3 reads", async () => {
+      const channel = await json(await request("/v2/channels", "POST", {
+        kind: "email", agentConfig: { history: { enabled: false } },
+      }, auth), 201);
+      const run = await json(await request(`/v2/channels/${channel.id}/inbound`, "POST", {
+        subject: "Private invoice", text: "Private question",
+      }, auth), 202);
+      await checkTitle(run.runId, null);
+    });
+
     await t.test("http: legacy webhook channels keep their behaviour on the core; end users get their own agents and streams", async () => {
       const legacy = await json(await request("/v2/channels", "POST", { kind: "http", agentConfig: { keyScope: "channel-keys" } }, auth), 201);
       assert.equal(legacy.adapter, undefined, "a plain http channel stays the legacy shape");
@@ -1084,6 +1107,7 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
       const a = await json(await request(`/v2/channels/${embed.id}/inbound`, "POST", { text: "from a", endUser: "user-a" }, auth), 202);
       const b = await json(await request(`/v2/channels/${embed.id}/inbound`, "POST", { text: "from b", endUser: "user-b" }, auth), 202);
       assert.notEqual(a.agentKey, b.agentKey);
+      await checkTitle(a.runId, "from a");
       const chan = embed.id.replace(/[^a-zA-Z0-9_-]/g, "_");
       // End user ids that differ only in punctuation, or past 62 characters, get agents of their own.
       const dotted = await json(await request(`/v2/channels/${embed.id}/inbound`, "POST", { text: "from a.b", endUser: "a.b" }, auth), 202);
@@ -1185,6 +1209,7 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
     await slackEvent(sl.id, { type: "app_mention", channel: "C1", user: "U1", ts: "1700000010.000100", text: "<@UBOT> what's up" });
     await waitFor("threaded reply", () => inThread("C1", "1700000010.000100").length > 0 && (callsOf("slack:chat.stopStream").some(call => call.body.channel === "C1") || posts("C1").length > 0));
     assert.ok(callsOf("slack:assistant.threads.setStatus").some(call => call.body.thread_ts === "1700000010.000100"), "progress shown with setStatus");
+    await checkTitle(startedId(await events(sl.id)), "what's up");
     const before = posts("C1").length + callsOf("slack:chat.startStream").length;
     await slackEvent(sl.id, { type: "message", channel: "C1", user: "U2", ts: "1700000011.000100", thread_ts: "1700000010.000100", text: "FYI the build is green" });
     await waitFor("context note", async () => (await events(sl.id)).events.some((e: any) => e.outcome === "context_note"));

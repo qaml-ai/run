@@ -1,3 +1,4 @@
+import { runTitle } from "../agent/run-title.ts";
 import { forwardAdmission } from "../admission-events.ts";
 import { createHash } from "node:crypto";
 import { DurableObject } from "cloudflare:workers";
@@ -1067,7 +1068,7 @@ export class ChannelDO extends DurableObject<Env> {
         ...(files.length ? { files } : {}),
         // Nor may an unaddressed turn, queued before a run asks something, supersede that question.
         ...(waitsOnOthers || signInOpen || !event.mentionsBot ? { supersedeInputs: false } : {}),
-      }, { origin: "channel" });
+      }, { origin: "channel", channelTitle: event.runTitle === undefined ? runTitle(event.text) : event.runTitle });
       const now = Date.now();
       const inserted = this.sql().exec(
         `INSERT INTO turns (run_id, agent_id, target_key, asker, asker_handle, asker_verified, status, started_at, typing_at, ack_ref, quiet_ok)

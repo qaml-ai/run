@@ -40,6 +40,8 @@ export interface InboundEvent {
   thread?: { id: Ref; isNew: boolean };
   sender: InboundSender;
   mentionsBot: boolean;
+  /** Precomputed when text includes adapter framing, e.g. an email subject line. */
+  runTitle?: string | null;
   /** Normalised Markdown. */
   text: string;
   files: InboundFile[];
