@@ -116,7 +116,7 @@ export function groupKey(row: Record<string, unknown>): string {
   return JSON.stringify([row.issue_key, row.layer, row.category, row.tool_name]);
 }
 
-// Measure each tenant table before filtering. Empty inputs yield unknown bounds.
+// Measure each tenant table before filtering.
 function issueBounds(tenantId: string, v3: boolean) {
   const tables = v3 ? ["errors", "admission_events"] as const : ["errors"] as const;
   return tables.map(table => {
@@ -133,19 +133,19 @@ async function coverage(
     readTenantObsDelivery(env, tenantId),
     first ?? executeBasinSql(env, "SELECT " + issueBounds(tenantId, v3)).then(result => result.rows[0]),
   ]);
-  const start = Date.parse(String(bounds?.errors_start));
-  const end = Date.parse(String(bounds?.errors_end));
-  const missing = cov && (["errors", "runs"] as const).filter(stream =>
-    (v3 || stream === "errors") && !cov.pipelineConfigured[stream]);
+  // Admissions are optional. They can narrow the errors interval but never supply it.
+  let start = Date.parse(String(bounds?.errors_start));
+  let end = Date.parse(String(bounds?.errors_end));
+  if (bounds?.admission_events_start != null) {
+    start = Math.max(start, Date.parse(String(bounds.admission_events_start)));
+    end = Math.min(end, Date.parse(String(bounds.admission_events_end)));
+  }
   return buildObsCoverage({
     source: "iceberg",
     truncated,
     delivery: cov,
-    iceberg: {
-      dataStartAt: new Date(v3 ? Math.max(start, Date.parse(String(bounds?.admission_events_start))) : start).toJSON(),
-      latest: v3 ? Math.min(end, Date.parse(String(bounds?.admission_events_end))) : end,
-    },
-    note: missing?.length ? missing.map(stream => `camelrun.${stream} stream binding is not configured yet in this environment.`).join(" ") : undefined,
+    iceberg: { dataStartAt: new Date(start).toJSON(), latest: end },
+    note: cov && !cov.pipelineConfigured.errors ? "camelrun.errors stream binding is not configured yet in this environment." : undefined,
   });
 }
 
