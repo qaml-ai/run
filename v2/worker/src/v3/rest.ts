@@ -7,6 +7,7 @@ import { putCredentialResponse } from "../credential-routes.ts";
 import { assertCredentialConfig } from "../credentials/native.ts";
 import { randomId, sha256Hex } from "../crypto.ts";
 import { parseIfNoneMatch, upsertDefinitionFor } from "../definitions.ts";
+import { cancelEvalRunForTenant, evalRunQuery, getEvalRunForTenant } from "../evals/routes.ts";
 import type { upsertKeyedAgent } from "../index.ts";
 import { toApiErrorResponse } from "../lib/api-error-response.ts";
 import { canonicalJson } from "../lib/config-hash.ts";
@@ -264,6 +265,17 @@ async function indexedFallback(c: Ctx, tenant: Tenant, runId: string, session: s
 
 async function perform(c: Ctx, op: V3Operation, core: Core): Promise<Response> {
   const auth = await authenticateRequest(c.env, c.req.raw);
+  // Like v2 evals, these are tenant resources with explicit read/run scopes.
+  if (op === "get_replay" || op === "cancel_replay") {
+    const cancel = op === "cancel_replay";
+    assertTenantScope(auth, cancel ? "agent:run" : "agent:read");
+    const id = c.req.param("id")!;
+    const run = await getEvalRunForTenant(c.env, auth.tenantId, id, cancel ? { results: false } : evalRunQuery(c.req.query()));
+    // Eval IDs and set membership are immutable. Check before any cancellation.
+    if (run.evalSet !== "@replay") throw apiError("eval_run_not_found", `Eval run '${id.slice(0, 80)}' not found`);
+    if (cancel) return c.json(await cancelEvalRunForTenant(c.env, auth.tenantId, id));
+    return c.json(readMetadata(op, c.req, { ...run, nextCursor: run.resultsNextCursor ?? null }));
+  }
   // v2 tenant keys scoped to agent:* have no session binding. They cannot select an
   // arbitrary session in v3. OAuth's explicit team grant and verified team keys retain access.
   if (auth.kind === "repo") throw apiError("forbidden", "Repository tokens cannot access this endpoint");

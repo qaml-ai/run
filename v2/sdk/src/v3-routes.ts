@@ -62,6 +62,8 @@ export const v3Routes = {
   list_session_calls: ["GET", `${run}/calls`],
   get_session_run_artifacts: ["GET", `${run}/artifacts`],
   cancel_session_run: ["POST", `${run}/cancel`],
+  get_replay: ["GET", "/v3/replays/:id"],
+  cancel_replay: ["POST", "/v3/replays/:id/cancel"],
   replay_run: ["POST", `${run}/replay`],
   abort_session: ["POST", `${session}/abort`],
   list_events: ["GET", `${session}/events`],

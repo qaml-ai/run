@@ -20,3 +20,35 @@ test("v3 reference and OpenAPI match every REST method and hosted MCP tool", () 
     }
   }
 });
+
+test("v3 OpenAPI distinguishes session creation, session runs and stateless runs", () => {
+  const { paths, components: { schemas } } = JSON.parse(openapi);
+  const body = (path: string) => paths["/v3/" + path].post.requestBody.content["application/json"].schema;
+  const session = body("sessions").properties;
+  const start = body("sessions/{session}/runs");
+  assert.deepEqual(body("sessions/{session}/messages"), start);
+  assert.deepEqual(start.required, ["prompt"]);
+  assert.deepEqual(start.properties.files.items.required, ["path", "commit", "contentType"]);
+  const once = body("runs");
+  assert.deepEqual(once.required, ["input"]);
+  for (const field of ["maxSteps", "admission", "outputSchema", "spendLimitUsd", "runLimits"]) {
+    assert.ok(session[field] && start.properties[field] && once.properties[field], field);
+  }
+  for (const field of ["files", "whileRunning", "notify", "verify", "outcome", "browserCredentials", "outputSchemaRetries"]) {
+    assert.ok(start.properties[field] && !once.properties[field], field);
+  }
+  for (const field of ["definition", "modelNeedsChoosing", "outputSchemaRetries", "egressSecrets"]) assert.ok(!session[field], field);
+  for (const field of ["origin", "channelWatch", "images"]) assert.ok(!start.properties[field], field);
+  assert.ok(once.properties.images);
+  for (const field of ["output", "error", "queuedAt", "queuePosition", "startedAt", "endedAt", "replayPoints"]) {
+    assert.ok(schemas.Run.properties[field], field);
+  }
+  for (const field of ["firstToolMs", "firstTokenMs", "activeMs", "vmMs"]) {
+    assert.ok(schemas.Run.properties.usage.properties[field] && schemas.IndexedRun.properties[field], field);
+  }
+  const replay = body("sessions/{session}/runs/{runId}/replay");
+  assert.deepEqual(replay.required, ["budget"]);
+  assert.deepEqual(replay.properties.budget.required, ["maxSpendUsd"]);
+  assert.equal(replay.properties.budget.properties.maxSpendUsd.exclusiveMinimum, 0);
+  assert.deepEqual(replay.oneOf, [{ required: ["turn"] }, { required: ["atSeq"] }]);
+});

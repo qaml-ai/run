@@ -63,9 +63,17 @@ export type CreateSession = Omit<DefinitionConfig, "name"> & {
   prompt?: string;
   idempotencyKey?: string;
 };
-export type StartRun = Omit<RunOptions, "throwOnError" | "signal"> & { prompt: string };
+export type StartRun = Omit<RunOptions, "throwOnError" | "signal" | "outputSchema" | "outputSchemaRetries"> & {
+  prompt: string;
+  keyScope?: string | null;
+  outputSchema?: JsonObject | null;
+  outputSchemaRetries?: number | null;
+  notify?: { webhook: string } | null;
+  outcome?: { id: string; description: string; rubric: string; maxIterations?: number } | null;
+};
 export type Run = Omit<RunRecord, "agentId" | "children" | "usage" | "totals"> & AgentReference & {
   sessionId: SessionId;
+  replayPoints?: Array<{ turn: number; atSeq: number; after: string }>;
   title?: string | null;
   usage: Omit<RunUsage, "agentMs"> & { activeMs?: number; activeTimeUsd?: number };
   totals?: (Omit<RunResponseTotals, "agentTimeUsd"> & { activeTimeUsd: number }) | null;
@@ -131,6 +139,19 @@ export interface RequestOptions {
   body?: unknown;
   idempotencyKey?: string;
   signal?: AbortSignal;
+}
+
+export type ReplayRequest = ({ turn: number; atSeq?: never } | { atSeq: number; turn?: never }) & {
+  budget: { maxSpendUsd: number }; tools?: "recorded"; trials?: number; overrides?: JsonObject;
+};
+export interface Replay extends JsonObject {
+  id: string;
+  evalSet: "@replay";
+  status: "queued" | "running" | "completed" | "completed_with_errors" | "budget_exhausted" | "cancelled" | "failed";
+  cancelling?: boolean;
+  replay?: { agentId: string; runId: string; turn: number; atSeq: number; original: { text: string; calls: string[] } };
+  results?: Array<JsonObject & { trial: number; status: string; outputExcerpt: string | null }>;
+  resultsNextCursor?: string | null;
 }
 
 export type ResetSessionModels = ({ ids: string[]; modelDiffers?: never; agent?: never }
@@ -226,8 +247,16 @@ export class CamelRunV3 {
       this.request<SlotHistory>("get_slot_history", { query }),
   };
 
+  readonly replays = {
+    start: (session: string, runId: string, body: ReplayRequest) =>
+      this.request<{ id: string }>("replay_run", { params: { session, runId }, body }),
+    get: (id: string, query?: { results?: boolean; resultsLimit?: number; resultsCursor?: string }) =>
+      this.request<Replay & { nextCursor: string | null }>("get_replay", { params: { id }, query }),
+    cancel: (id: string) => this.request<Replay>("cancel_replay", { params: { id } }),
+  };
+
   readonly runs = {
-    create: (body: StatelessRunOptions) => this.request<Omit<Run, "sessionId" | keyof AgentReference | "startedAt" | "idempotencyKey"> & { sessionId: null }>("run_stateless", { body }),
+    create: (body: StatelessRunOptions & { images?: Array<{ mediaType: string; data: string }> }) => this.request<Omit<Run, "sessionId" | keyof AgentReference | "startedAt" | "idempotencyKey"> & { sessionId: null }>("run_stateless", { body }),
     start: (session: string, body: StartRun) => this.request<Run>("start_run", { params: { session }, body }),
     list: (query?: Query) => this.request<{ runs: Array<JsonObject & AgentReference & { id: string; runId: string; sessionId: SessionId; title: string | null; activeMs: number; status: Run["status"] }>;
       count: number; nextCursor: string | null; truncated: boolean }>("list_runs", { query }),

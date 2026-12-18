@@ -17,12 +17,12 @@ function cursorField(op: V3Operation, query: Record<string, string> = {}) {
   if (op === "list_events") return "after";
   if (op === "list_issues" && query.offset !== undefined) return "offset";
   const spec = fields[op] ?? {};
-  return ["cursor", "responseOffset", "offset"].find(key => key in spec);
+  return ["cursor", "resultsCursor", "responseOffset", "offset"].find(key => key in spec);
 }
 
 export function pageCursor(op: V3Operation, field: string, text: string, source: "--cursor" | "nextCursor") {
   // Issues accepts a cursor on the wire, but uses it as a numeric offset.
-  if (field === "cursor" && op !== "list_issues") return text;
+  if (field === "resultsCursor" || (field === "cursor" && op !== "list_issues")) return text;
   if (!/^\d+$/.test(text) || !Number.isSafeInteger(Number(text)) || (field === "before" && Number(text) === 0)) {
     throw new Error(`Invalid ${source}: expected ${field === "before" ? "a positive" : "a non-negative"} integer for ${field}`);
   }

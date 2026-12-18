@@ -11,6 +11,7 @@ const selectors: Partial<Record<V3Operation, string[]>> = {
   get_usage: ["days", "by", "session", "limit"],
   get_billing: ["detail", "limit"],
   list_events: ["runId", "after"],
+  get_replay: ["results", "resultsLimit", "resultsCursor"],
   get_history: ["before", "after", "limit"],
   get_session_run: ["by", "include", "responseOffset"],
   get_run: ["include", "responseOffset"],

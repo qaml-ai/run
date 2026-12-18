@@ -66,7 +66,9 @@ accepts `--json`. Raw `--query`, `--config` and `--data` still work.
 | `list_session_calls` | `camelrun v3 sessions calls <session> <runId>` | Query | `--response-offset`, `--all` |
 | `get_session_run_artifacts` | `camelrun v3 sessions artifacts <session> <runId>` | Query | `--kind`, `--branch`, `--offset`, `--all` |
 | `cancel_session_run` | `camelrun v3 sessions cancel-run <session> <runId>` | Direct | Run status |
-| `replay_run` | `camelrun v3 sessions replay <session> <runId>` | Body | `--turn`, `--at-seq`, `--overrides`, `--trials`, `--budget` |
+| `replay_run` | `camelrun v3 sessions replay <session> <runId>` | Body | `--turn`, `--at-seq`, `--overrides`, `--trials`, `--tools recorded`, `--budget` |
+| `get_replay` | `camelrun v3 replays get <id>` | New | `--no-results`, `--results-limit`, `--results-cursor`, `--cursor`, `--all` |
+| `cancel_replay` | `camelrun v3 replays cancel <id>` | New | Replay status |
 | `abort_session` | `camelrun v3 sessions abort <session>` | Body | `--keep-queued`, `--supersede-inputs` |
 | `list_events` | `camelrun v3 sessions events <session>` | Query | `--run-id`, `--after`, `--all` or `--follow` |
 | `get_history` | `camelrun v3 sessions history <session>` | Query | `--before` or `--after`, `--limit`, `--all` |
