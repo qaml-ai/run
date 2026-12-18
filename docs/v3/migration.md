@@ -43,11 +43,69 @@ Existing tool identity JWT claims (`agent`, `definition`, `client_id`),
 existing meaning. Anthropic, OpenAI and AgentCore contracts stay unchanged.
 See the [v3 reference](README.md) for pagination, permissions and every MCP tool.
 
+## What still needs v2
+
+These jobs have no standalone v3 REST route or `/v3/mcp` tool. Keep the calls
+below alongside your v3 client. In `/v2/agents/{key}`, use the **session key**.
+For hosted tools on `/mcp` or `/v2/mcp`, see the [v2 parity map](../../v2/worker/src/mcp-parity.ts).
+Some administrative calls require a tenant key.
+
+### Sessions, files and automation
+
+| Job | Where to do it |
+| --- | --- |
+| Change an existing session's instructions, tools or MCP servers | `PUT /v2/agents/{key}`. V3 can edit agent defaults and change a session's model or spend limit. |
+| Duplicate an agent with its secret values | Send the copied configuration to `PUT /v2/definitions/{newSlug}?secretsFrom={sourceSlug}` to restore redacted values. |
+| Upload new content for a run | Ensure the session repo in v3, then `POST /v2/repos/{repoId}/write`. For large files, first `PUT /v2/repos/{repoId}/blobs/{hash}`. Pass the committed path, commit hash and content type in v3 `files`. |
+| Manage repos and camelFS files | `/v2/repos` and `/v2/repos/{repoId}` with `/ls`, `/files`, `/grep`, `/write`, `/refs`, `/history`, `/diff`, `/restore` or `/fork`. |
+| Start, list, inspect, resume or cancel workflows | POST or GET `/v2/agents/{key}/workflows`, GET `/v2/agents/{key}/workflows/{id}`, POST to its `/resume` or `/cancel`. Use `POST /v2/workflows/validate` for validation. V3 schedules can still target workflows. |
+| Delegate coding tasks, fan out work or cancel tenant-wide work | `POST /v2/coding-tasks`, `POST /v2/swarms`, `POST /v2/cancel-all`. V3 can cancel individual runs. |
+| Manage skills and browse presets | List skills at `GET /v2/skills`, read, write or delete at `/v2/skills/{slug}`. Browse `GET /v2/presets`. V3 can reference skills. |
+| Manage memory and history stores | `/v2/memory-stores` and `/v2/memory-stores/{id}/memories` or `/versions`. Use `/v2/history-stores` and `/v2/history-stores/{id}/agents`, `/read` or `/search` for membership and shared history. |
+| Manage dream jobs | GET or POST `/v2/dreams`, GET `/v2/dreams/{id}`, POST to its `/cancel` or `/archive`. V3 can trigger a single session's dream. |
+| Configure, pair or test channels and read channel events | `/v2/channels`, `/v2/channels/{id}` and its `/pair`, `/test` and `/events` routes. |
+| Use a live WebSocket or session-specific MCP endpoint | `/v2/agents/{key}/ws` or `/v2/agents/{key}/mcp`. V3 supports JSON event pages. |
+| Manage voice calls and transcripts | `/v2/voice/calls`, `/v2/voice/calls/{id}` and its `/transcript` and `/end` routes. |
+| Upload or retrieve media, generate images, synthesize speech or transcribe audio | `POST /v2/media`, `GET /v2/media/{id}`, `POST /v2/images`, `POST /v2/speech`, `POST /v2/transcriptions`. |
+
+For vendor-specific resources, use the compatibility APIs. Anthropic environments
+and vaults live at `/anthropic/v1/environments` and `/anthropic/v1/vaults`.
+OpenAI environments live at `/openai/v1/agents/environments`.
+Upload vendor files at `POST /anthropic/v1/files` or `POST /openai/v1/files`.
+Native session runs use the workspace references above.
+
+### Keys, settings and administration
+
+| Job | Where to do it |
+| --- | --- |
+| Issue, list or revoke API and repo tokens | POST or GET `/v2/tokens` or `/v2/repos/{repoId}/tokens`. Append `/{tokenId}` for DELETE. |
+| Manage provider keys and key scopes | GET `/v2/providers` or `/v2/key-scopes/{scope}/providers`. Append `/{provider}` for PUT or DELETE. Remove a scope with `DELETE /v2/key-scopes/{scope}`. V3 can select a scope. |
+| List or audit credentials and rotate secret values | `GET /v2/credentials`, `GET /v2/credentials/{key}/audit`, `PUT /v2/credentials/{key}`. V3 can get or delete a credential and write AWS role credentials. |
+| Read or rotate the notification secret | `GET /v2/webhooks/notify-secret`, `POST /v2/webhooks/notify-secret/rotate`. V3 manages webhook subscriptions. |
+| Read or change tenant settings | GET or PATCH `/v2/settings`. |
+| Manage the team, invitations and members | `/v2/team`, `/v2/team/invites`, `/v2/team/members/{accountId}`. |
+| Change billing or start checkout | `PATCH /v2/billing`, `POST /v2/billing/checkout`. V3 reads billing and usage. |
+| Configure or test OpenTelemetry export | GET, PUT or DELETE `/v2/otel`, POST `/v2/otel/test`. |
+
+### Evals and analytics
+
+| Job | Where to do it |
+| --- | --- |
+| Manage eval sets and runs | `/v2/evals/sets`, `/v2/evals/sets/{slug}`, `/v2/evals/runs`, `/v2/evals/runs/{id}` and its `/cancel` route. V3 can start a replay. Read its result as an eval run. |
+| Review suggestions and compare results | `/v2/evals/suggestions` and `/v2/evals/suggestions/{id}` with `/accept`, `/dismiss` or `/save`. Use `POST /v2/evals/compare` or `GET /v2/evals/runs/{id}/comparison`. |
+| Generate or save improvements | `POST /v2/improvements/generate`, `POST /v2/improvements/{id}/save`. |
+| Write goals and experiments | PUT or DELETE `/v2/goals/{slug}`. POST `/v2/experiments` to create, then POST to `/v2/experiments/{id}/start`, `/stop`, `/promote` or `/discard`. V3 reads goals, experiments and results. |
+| Record events, manage aliases or delete a person | `POST /v2/events`, `POST /v2/users/{userId}/aliases`, `DELETE /v2/users/{userId}/aliases/{alias}`, `DELETE /v2/users/{userId}`. |
+
 ## Switch one client at a time
 
-These entry points require packages built from this branch. The default TypeScript
-and Python clients and existing CLI commands keep their v2 behavior. Each example
-below resumes the same session by key. Set `CAMELRUN_API_KEY` and point
+These entry points require packages built from this branch. Until 2.1.0 is
+published, `npm install` gets v2-only `@camelai/run` and `@camelai/camelrun`
+(2.0.1), and `pip install camelai-run` gets v2-only 2.0.0.
+
+The default TypeScript and Python clients and existing CLI commands keep their
+v2 behavior. Each example resumes the same session by key.
+Set `CAMELRUN_API_KEY` and point
 `CAMELRUN_URL` at a server that supports v3.
 
 ### [TypeScript](../../v2/sdk/README.md)

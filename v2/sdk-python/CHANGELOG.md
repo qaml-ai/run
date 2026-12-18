@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## 2.1.0 (unreleased)
 
-- Opt in to v3 with `camelai_run.v3.CamelRun` or `AsyncCamelRun`. Both expose all 42 REST
+- Opt in to v3 with `camelai_run.v3.CamelRun` or `AsyncCamelRun`. Both expose all 72 REST
   operations, including inline session creation, runs, calls, JSON events and history.
   Existing imports still use v2.
 

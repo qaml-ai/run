@@ -1,8 +1,6 @@
 # Hosted v3 MCP and the CLI
 
-All hosted tools have a distinct CLI command. Of the 65 tools at `c619818e3`,
-20 used raw queries for filters or pagination,
-21 used JSON bodies for inputs, and 24 needed only path arguments or confirmation.
+All 72 hosted v3 MCP tools have a distinct CLI command.
 The CLI now offers command-specific help, named flags, readable terminal output
 and JSON for scripts. No tool is excluded.
 
@@ -11,6 +9,7 @@ and JSON for scripts. No tool is excluded.
 ## Audit
 
 The **Before** column describes how to supply inputs beyond the path arguments.
+It records the CLI at `c619818e3`. “New” marks later additions.
 “Direct” means the operation already took just the listed arguments. All responses
 were JSON, one request at a time. The **Now** column highlights examples of the
 available options. Run any command with `--help` for the full list. Every command
@@ -55,12 +54,12 @@ accepts `--json`. Raw `--query`, `--config` and `--data` still work.
 | `get_session` | `camelrun v3 sessions get <session>` | Direct | Settings, state and latest indexed `handedOff` |
 | `delete_session` | `camelrun v3 sessions delete <session> --yes` | Query | `--keep-repo` |
 | `get_session_deletion` | `camelrun v3 sessions deletion <session>` | Direct | Deletion progress |
-| `reset_session_models` | `camelrun v3 sessions reset-models` | Body | `--ids` or `--model-differs`, `--agent`, `--dry-run`, `--cursor`, `--all` |
+| `reset_session_models` | `camelrun v3 sessions reset-models` | New | `--ids` or `--model-differs`, `--agent`, `--dry-run`, `--cursor`, `--all` |
 | `update_session_model` | `camelrun v3 sessions model <session>` | Body | `--model`, `--expected-model`, `--key-scope` |
 | `update_session_spend_limit` | `camelrun v3 sessions spend-limit <session>` | Body | `--spend-limit-usd`, `--expected-spend-limit-usd` |
 | `ensure_session_repo` | `camelrun v3 sessions repo <session>` | Direct | Repository details |
 | `send_message` | `camelrun v3 sessions message <session> <prompt>` | Body + retry key | `--files`, `--actor`, `--wait` or `--stream` |
-| `start_run` | `camelrun v3 sessions run <session> <prompt>` | Body + retry key | `--output-schema`, `--no-wait`, `--stream` |
+| `start_run` | `camelrun v3 sessions run <session> <prompt>` | Body + retry key | `--files`, `--output-schema`, `--no-wait`, `--stream` |
 | `list_session_runs` | `camelrun v3 sessions runs <session>` | Direct | Open and recent runs with handoff receipts |
 | `get_session_run` | `camelrun v3 sessions get-run <session> <runId>` | Query | `--by`, `--include`, `--response-offset`, `--all` or `--follow` |
 | `list_session_calls` | `camelrun v3 sessions calls <session> <runId>` | Query | `--response-offset`, `--all` |
@@ -92,6 +91,22 @@ accepts `--json`. Raw `--query`, `--config` and `--data` still work.
 | `list_calls` | `camelrun v3 runs calls <runId>` | Query | `--response-offset`, `--all` |
 | `get_run_artifacts` | `camelrun v3 runs artifacts <runId>` | Query | `--kind`, `--mount-path`, `--offset`, `--limit`, `--all` |
 | `cancel_run` | `camelrun v3 runs cancel <runId>` | Direct | Run status |
+
+## Inputs missing from OpenAPI
+
+The CLI and server accept these request body fields even though the
+[generated OpenAPI](openapi.json) omits them on the indicated operations.
+
+- `sessions message` and `sessions run` take `--files` as a JSON array of
+  workspace references with `path`, `commit` (64 lowercase hex digits) and `contentType`.
+  [Write new content first](migration.md#what-still-needs-v2).
+- `runs stateless` takes `--images` as a JSON array with `mediaType` and base64 `data` per image.
+- `sessions schedule` takes `--run-at` (`runAt`) as an ISO timestamp or Unix milliseconds.
+  Omit cron and interval for a one-time schedule.
+- `sessions replay` requires a positive spending cap, for example `--budget '{"maxSpendUsd":1}'`.
+- `sessions model` accepts `--key-scope` (`keyScope`) to change the session's provider
+  key set alongside `--model` and `--expected-model`. OpenAPI **does** declare the
+  `keyScope` query parameter for `models list` and `models get`, where it checks availability.
 
 ## Tool handoffs
 
@@ -145,4 +160,5 @@ A v2 agent key identifies a v3 session. Top-level `stream` uses the v2 event str
 V3 follows JSON event pages. The separate `/mcp` and `/v2/mcp` catalogs include
 standalone skill management and secret value rotation. Repository file operations and vendor
 environment APIs are separate too. These have no standalone `/v3/mcp` tools.
-See the [v2 parity map](../../v2/worker/src/mcp-parity.ts) for that boundary.
+See [What still needs v2](migration.md#what-still-needs-v2) for routes by job
+and the [v2 parity map](../../v2/worker/src/mcp-parity.ts) for that boundary.
