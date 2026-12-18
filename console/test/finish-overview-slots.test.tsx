@@ -339,6 +339,14 @@ it("marks uncovered time, labels now, and shows the queue key and the hovered ho
   expect(openDrawer).not.toHaveBeenCalled();
   hover(chart, segment(chart, "nowRest"));
   await expectTooltip(chart, "Now, 3:05 PM · 4 running");
+  // Home and End jump to the first and last bar.
+  fireEvent.mouseLeave(chart.closest(".recharts-wrapper")!);
+  fireEvent.focus(chart);
+  fireEvent.keyDown(chart, { key: "Home" });
+  const wrapper = chart.closest(".recharts-wrapper")!;
+  await waitFor(() => expect(wrapper.querySelector("[data-tooltip-above]")?.textContent).toMatch(/^(?!Now)/));
+  fireEvent.keyDown(chart, { key: "End" });
+  await expectTooltip(chart, "Now, 3:05 PM · 4 running");
 });
 
 it("opens the queue issue by clicking a queued bar, including now, and leaves other bars alone", async () => {

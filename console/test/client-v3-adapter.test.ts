@@ -1097,9 +1097,8 @@ const {
   getSessionHistory, listSessionRuns, listPendingInputs, answerInput, cancelRun, sendMessage,
   followSession, listSessionEvents, listSessionSchedules,
 } = v3Api;
-const sessionKey = "case/50%2F";
-const sessionPath = "sessions/case%2F50%252F";
-const fallbackPath = "/console/v2/agents/case%2F50%252F";
+const sessionKey = "case+50%25";
+const sessionPath = "sessions/case%2B50%2525";
 
 function sessionMeta(resource: string, filters: Record<string, string> = {}, nextCursor: string | null = null) {
   return {
@@ -1115,12 +1114,6 @@ function expectSessionGet(resource: string, signal: AbortSignal, query: Record<s
   expect(request.query).toStrictEqual(query);
 }
 
-function lastFallback(path: string) {
-  const [url, init] = fetcher.mock.calls.at(-1)!;
-  expect(url).toBe(fallbackPath + path);
-  return init;
-}
-
 const runFields = {
   id: "r", actor: "channel:email:Me+Help@example.org", startedAt: since, status: "input_required" as const,
   idempotencyKey: null, text: "", output: null, batchedInto: null, filesChanged: [], error: null,
@@ -1132,13 +1125,14 @@ const calls = {
     { id: "q", runId: "r", toolCallId: "b", kind: "question", prompt: { question: "When?" }, status: "pending", expiresAt: until },
   ],
 } satisfies Pick<Wire.RunRecord, "toolCalls" | "inputs">;
-const paused = {
-  ...runFields, ...calls, ...binding, sessionId: session.id, runId: "r", title: "Check", handedOff: false,
+const sessionRun = {
+  ...runFields, ...calls, ...binding, sessionId: session.id, handedOff: false,
   runLimits: { maxIdenticalToolCalls: 3 }, usage: { ...usage, vmMs: 0, activeMs: 50, browserCalls: 2 },
-} satisfies Wire.RunState["runs"][number];
-const v2Run = { ...runFields, ...calls, agentId: session.id, usage: { ...usage, vmMs: 0, agentMs: 50 } };
+} satisfies Wire.RunRecord;
+const paused = { ...sessionRun, runId: "r", title: "Check" } satisfies Wire.RunState["runs"][number];
 const mappedRun = {
-  ...runFields, sessionId: session.id, usage: { ...usage, vmMs: 0, activeMs: 50 }, toolSteps: calls.toolCalls,
+  ...runFields, sessionId: session.id, agent: binding.agent, handedOff: false, runLimits: { maxIdenticalToolSteps: 3 },
+  usage: { ...usage, vmMs: 0, activeMs: 50, browserSteps: 2 }, toolSteps: calls.toolCalls,
   inputs: [
     { id: "old", runId: "r", stepId: "a", kind: "approval", prompt: {}, status: "answered", expiresAt: until },
     { id: "q", runId: "r", stepId: "b", kind: "question", prompt: { question: "When?" }, status: "pending", expiresAt: until },
@@ -1195,10 +1189,7 @@ it("returns newest session runs and only pending inputs, ordered by oldest pause
       usage: { ...usage, vmMs: 0 }, toolSteps: calls.toolCalls, runLimits: null, totals: null,
       inputs: [{ id: "p", runId: "r2", kind: "approval", prompt: { tool: "read" }, stepId: "b", status: "pending", expiresAt: until }],
     },
-    {
-      ...mappedRun, title: "Check", handedOff: false, agent: binding.agent, runLimits: { maxIdenticalToolSteps: 3 },
-      usage: { ...mappedRun.usage, browserSteps: 2 },
-    },
+    { ...mappedRun, title: "Check" },
   ]);
   expectSessionGet("runs", signal);
   reply({ ...sessionMeta("inputs"), runs: [other, { ...paused, title: null }], workflowWaits: [{ id: "wait" }] });
@@ -1214,55 +1205,85 @@ it("keeps a session run's handoff receipt without adding absent limits or totals
   const toolCalls = [{ id: "c", name: "escalate", ok: true }];
   const completed = { ...paused, status: "completed", endedAt: until, inputs: [], toolCalls, handedOff: true, handoff, runLimits: undefined };
   reply({ ...sessionMeta("runs"), runs: [completed] });
+  const { runLimits, ...withoutLimits } = mappedRun;
   expect(await listSessionRuns(sessionKey)).toStrictEqual([{
-    ...mappedRun, status: "completed", endedAt: until, inputs: [], toolSteps: toolCalls, agent: binding.agent,
-    title: "Check", handedOff: true, handoff, usage: { ...mappedRun.usage, browserSteps: 2 },
+    ...withoutLimits, status: "completed", endedAt: until, inputs: [], toolSteps: toolCalls,
+    title: "Check", handedOff: true, handoff,
   }]);
 });
 
-it("answers on v2 with the paused actor verbatim, keeps only declines' messages and supports unload", async () => {
-  reply(v2Run);
-  expect(await answerInput(sessionKey, "q/a%", {
+it("answers with the paused actor verbatim and supports unload", async () => {
+  const input = { ...calls.inputs[1], id: "q+a%", status: "answered" as const };
+  reply({ ...sessionRun, status: "running", inputs: [input] } satisfies Wire.RunRecord);
+  expect(await answerInput(sessionKey, input.id, {
     approved: true, answer: "Now", message: "omit", actor: paused.actor,
-  }, { keepalive: true })).toStrictEqual(mappedRun);
-  const posted = lastFallback("/inputs/q%2Fa%25");
+  }, { keepalive: true })).toStrictEqual({
+    ...mappedRun, status: "running", inputs: [{ ...mappedRun.inputs[1], id: input.id, status: "answered" }],
+  });
+  const posted = last(sessionPath + "/inputs/q%2Ba%25");
   expect(posted).toMatchObject({
     method: "POST", credentials: "same-origin", keepalive: true,
     headers: { "Content-Type": "application/json", "X-Agent-Runtime-Console": "1" },
   });
   expect(JSON.parse(String(posted.body))).toStrictEqual({ approved: true, answer: "Now", actor: paused.actor, wait: false });
-  reply({ ...v2Run, runLimits: null, totals: null });
-  expect(await answerInput(sessionKey, "q", { approved: false, message: "Later" })).toStrictEqual({
-    ...mappedRun, runLimits: null, totals: null,
-  });
-  const decline = lastFallback("/inputs/q");
-  expect(decline.keepalive).toBeFalsy();
-  expect(JSON.parse(String(decline.body))).toStrictEqual({ approved: false, message: "Later", wait: false });
 });
 
-it("starts an asynchronous run on v2 and cancels an encoded run with a bodyless POST", async () => {
-  reply({ ...v2Run, status: "queued", usage: { ...usage, vmMs: 0 } }, 202);
-  expect(await sendMessage(sessionKey, "Hi")).toStrictEqual({ ...mappedRun, status: "queued", usage: { ...usage, vmMs: 0 } });
-  const start = lastFallback("/runs");
+it.each([true, false])("sends a message only for denied approvals (approved=%s)", async approved => {
+  const status = approved ? "answered" : "denied";
+  reply({
+    ...sessionRun, status: "running", inputs: [{ ...calls.inputs[0], status }], runLimits: null, totals: null,
+  } satisfies Wire.RunRecord);
+  expect(await answerInput(sessionKey, "old", { approved, message: "Later", actor: paused.actor })).toStrictEqual({
+    ...mappedRun, status: "running", inputs: [{ ...mappedRun.inputs[0], status }], runLimits: null, totals: null,
+  });
+  const posted = last(sessionPath + "/inputs/old");
+  expect(posted.method).toBe("POST");
+  expect(posted.keepalive).toBeFalsy();
+  expect(JSON.parse(String(posted.body))).toStrictEqual({
+    approved, actor: paused.actor, wait: false, ...(!approved && { message: "Later" }),
+  });
+});
+
+it("sends a message without waiting and returns the queued run", async () => {
+  const queued = {
+    id: "new", sessionId: session.id, handedOff: false, startedAt: since, status: "queued" as const, queuedAt: since, queuePosition: 2,
+    idempotencyKey: null, text: "", output: null, batchedInto: null, filesChanged: [], error: null, inputs: [],
+    usage: { inputTokens: 0, outputTokens: 0, costUsd: 0, vmMs: 0 },
+  };
+  reply({ ...queued, ...binding, toolCalls: [] } satisfies Wire.RunRecord, 202);
+  expect(await sendMessage(sessionKey, "Hi")).toStrictEqual({ ...queued, agent: binding.agent, toolSteps: [] });
+  const start = last(sessionPath + "/messages");
   expect(start).toMatchObject({
     method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json", "X-Agent-Runtime-Console": "1" },
   });
   expect(JSON.parse(String(start.body))).toStrictEqual({ prompt: "Hi", wait: false });
+});
+
+it("cancels by session and run with a bodyless POST", async () => {
   const totals = {
     inputTokens: 100, cachedInputTokens: 10, uncachedInputTokens: 90, cacheWriteTokens: 0, outputTokens: 15,
-    reasoningTokens: 0, modelTokensCostUsd: .05, vmUsd: 0, toolCostUsd: 0, costUsd: .0812, reconciles: true,
+    reasoningTokens: 0, modelTokensCostUsd: .05, vmUsd: 0, toolCostUsd: 0, costUsd: .0812, reconciles: true, activeTimeUsd: .0312,
   };
   reply({
-    ...v2Run, status: "cancelled", usage: { ...v2Run.usage, browserCalls: 0 },
-    runLimits: { maxIdenticalToolCalls: 3 }, totals: { ...totals, agentTimeUsd: .0312 },
+    ...sessionRun, id: "r+1%", status: "cancelled", inputs: [], usage: { ...sessionRun.usage, browserCalls: 0 }, totals,
+  } satisfies Wire.RunRecord);
+  expect(await cancelRun(sessionKey, "r+1%")).toStrictEqual({
+    ...mappedRun, id: "r+1%", status: "cancelled", inputs: [], usage: { ...mappedRun.usage, browserSteps: 0 }, totals,
   });
-  expect(await cancelRun(sessionKey, "r/1%")).toStrictEqual({
-    ...mappedRun, status: "cancelled", usage: { ...mappedRun.usage, browserSteps: 0 },
-    runLimits: { maxIdenticalToolSteps: 3 }, totals: { ...totals, activeTimeUsd: .0312 },
-  });
-  const cancel = lastFallback("/runs/r%2F1%25/cancel");
+  const cancel = last(sessionPath + "/runs/r%2B1%25/cancel");
   expect(cancel).toMatchObject({ method: "POST", credentials: "same-origin", body: undefined });
   expect(cancel.headers).toStrictEqual({ "X-Agent-Runtime-Console": "1" });
+});
+
+it("preserves v3 write errors without retrying through a different route", async () => {
+  reply({ error: { code: "input_actor_mismatch", message: "Mismatch" } }, 403);
+  await expect(answerInput(sessionKey, "q", { approved: true })).rejects.toMatchObject({ status: 403, code: "input_actor_mismatch" });
+  expect(JSON.parse(String(last(sessionPath + "/inputs/q").body))).toStrictEqual({ approved: true, wait: false });
+  reply({ error: { code: "session_busy", message: "Busy" } }, 409);
+  await expect(sendMessage(sessionKey, "Hi")).rejects.toMatchObject({ status: 409, code: "session_busy" });
+  reply({ error: { code: "run_changed", message: "Ended" } }, 409);
+  await expect(cancelRun(sessionKey, "r")).rejects.toMatchObject({ status: 409, code: "run_changed" });
+  expect(fetcher).toHaveBeenCalledTimes(3);
 });
 
 const event = { seq: 12, runId: "r/a%", type: "input_required", createdAt: until, data: { text: "Hi!" } };
@@ -1305,42 +1326,62 @@ it("refreshes a 5,000-event run in one read without losing earlier events or rew
   expect(last("sessions/" + encodeURIComponent(sessionKey) + "/events").query.after).toBe("5003");
 });
 
-it("follows on v2 from the latest cursor, skipping heartbeats and parsing split SSE frames", async () => {
+const eventsPath = "/console/v3/" + sessionPath + "/events";
+function replyCursor(nextAfter: number) {
+  reply({
+    ...sessionMeta("events", { after: "latest" }), events: [], nextAfter,
+  } satisfies Wire.SessionEvents & Wire.ReadMetadata);
+}
+
+it("follows from the latest JSON cursor, skipping heartbeats and parsing split v3 SSE frames", async () => {
   const signal = new AbortController().signal;
   const onEvent = vi.fn();
-  reply({ nextAfter: 11, events: [] });
+  replyCursor(11);
+  const update = { seq: 13, runId: null, type: "session.updated", data: { sessionId: session.id, text: "😊" } };
   const bytes = new TextEncoder().encode(
     ': connected\r\n\r\ndata: invalid\n\nid: 12\r\nevent: input_required\r\ndata: ' +
     JSON.stringify(event).replace(',"data"', ',\r\ndata: "data"') + '\r\n\r\n: heartbeat\n\n' +
-    'data: ' + JSON.stringify({ ...event, seq: 13, runId: null, data: { text: "😊" } }) + '\n\n',
+    'id: 13\nevent: session.updated\ndata: ' + JSON.stringify({ ...update, createdAt: until + 1 }) + '\n\n',
   );
   fetcher.mockResolvedValueOnce(new Response(new ReadableStream({
     start(controller) {
       for (const byte of bytes) controller.enqueue(Uint8Array.of(byte));
       controller.close();
     },
-  })));
+  }), { headers: { "Content-Type": "text/event-stream" } }));
   await followSession(sessionKey, onEvent, signal);
-  expect(fetcher.mock.calls[0]).toEqual([
-    fallbackPath + "/events?after=latest", expect.objectContaining({ method: "GET", signal, credentials: "same-origin" }),
+  const get = { method: "GET", signal, credentials: "same-origin" };
+  expect(fetcher.mock.calls).toEqual([
+    [eventsPath + "?after=latest", expect.objectContaining({ ...get, headers: {} })],
+    [eventsPath + "?after=11&follow=1", expect.objectContaining({ ...get, headers: { Accept: "text/event-stream" } })],
   ]);
-  expect(lastFallback("/events?after=11&follow=1")).toMatchObject({
-    method: "GET", signal, headers: { Accept: "text/event-stream" }, credentials: "same-origin",
+  expect(onEvent.mock.calls).toStrictEqual([[mappedEvent], [{ ...update, at: until + 1 }]]);
+});
+
+it("never opens SSE if aborted during the cursor lookup", async () => {
+  const controller = new AbortController();
+  fetcher.mockImplementationOnce(async () => {
+    controller.abort();
+    return Response.json({ nextAfter: 0, events: [] });
   });
-  expect(onEvent.mock.calls).toStrictEqual([[mappedEvent], [{ ...mappedEvent, seq: 13, runId: null, data: { text: "😊" } }]]);
+  await expect(followSession(sessionKey, vi.fn(), controller.signal)).rejects.toMatchObject({ name: "AbortError" });
+  expect(fetcher).toHaveBeenCalledTimes(1);
 });
 
 it("rejects stream HTTP errors and cancels an open reader on abort", async () => {
   const controller = new AbortController();
-  reply({ nextAfter: 0, events: [] });
+  replyCursor(0);
   reply({ error: { code: "denied", message: "Denied" } }, 403);
   await expect(followSession(sessionKey, vi.fn(), controller.signal)).rejects.toMatchObject({ status: 403, code: "denied" });
+  expect(last(sessionPath + "/events").query).toStrictEqual({ after: "0", follow: "1" });
   const cancel = vi.fn();
-  reply({ nextAfter: 0, events: [] });
+  const onEvent = vi.fn(() => controller.abort());
+  replyCursor(0);
   fetcher.mockResolvedValueOnce(new Response(new ReadableStream({
-    start(stream) { stream.enqueue(new TextEncoder().encode("data: " + JSON.stringify(event) + "\n\n")); }, cancel,
+    start(stream) { stream.enqueue(new TextEncoder().encode(("data: " + JSON.stringify(event) + "\n\n").repeat(2))); }, cancel,
   })));
-  await followSession(sessionKey, () => controller.abort(), controller.signal);
+  await followSession(sessionKey, onEvent, controller.signal);
+  expect(onEvent).toHaveBeenCalledOnce();
   expect(cancel).toHaveBeenCalledOnce();
 });
 

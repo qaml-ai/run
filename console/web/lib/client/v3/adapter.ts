@@ -1,12 +1,12 @@
 import { requireWarehouseTime } from "../warehouse-time";
 import { ApiError } from "../../api";
-import { SQL_MAX_LIMIT, SQL_MAX_QUERY_CHARS } from "../../../../../v2/shared/observability";
+import { SQL_MAX_LIMIT, SQL_MAX_QUERY_CHARS } from "../sql-limits";
 import { request } from "../adapter-request";
 import type { ConsoleApi } from "../adapter";
 import { budgetDays } from "../budget-days";
 import type {
   Admission, AdmissionQuery, AdmissionSummary, AdmissionSummaryQuery, Agent, Bounds, Budget, Coverage,
-  Events, EventsQuery, Experiment, ExperimentDetail, ExperimentResults, Goal, GoalsQuery, History, HistoryQuery,
+  Events, EventsQuery, Experiment, ExperimentDetail, ExperimentResults, Goal, GoalsQuery, History, HistoryQuery, InputAnswer,
   Issue, Issues, IssuesQuery, Limits, Me, Message, Model, ModelsQuery, PendingInput, People, PeopleQuery, PersonDetail,
   RecordedRun, RecordedRuns, RecordedRunsQuery, Run, RunErrorsQuery, RunFilters, RunLookup, Runs, RunsQuery, RunsSummary,
   RunStepError, SessionDetail, SessionEvent, SessionHistory, SessionHistoryQuery, SessionQuery, SessionRun, SessionSchedule,
@@ -15,10 +15,9 @@ import type {
 import { admissionDay, admissionDays, literal, runDay, runDays, timeFilter } from "./daily";
 import { inQueries } from "./in-queries";
 import { issueReads, queueIssueKey } from "./issues";
-import { API, detail, experimentResults, runPath, sessionPath, withQuery } from "./paths";
+import { API, cancelPath, detail, experimentResults, runPath, sessionPath, withQuery } from "./paths";
 import { sessionPage, sessionsPath, sessionState } from "./session-index";
-import { runLimits, sessionEvent, useSessionIndex } from "./sessions";
-import { answerInput, cancelRun, followSession, sendMessage } from "./v2-writes";
+import { consumeEvents, runLimits, sessionEvent, useSessionIndex } from "./sessions";
 import type * as Wire from "./wire";
 
 // Raw aggregate queries in the console share these identifiers with the selected adapter.
@@ -476,9 +475,9 @@ function sessionRun(record: Wire.RunRecord): SessionRun {
   const { agentId, agentName, indexedOnly, runLimits: limits, inputs, toolCalls, usage, ...run } = record;
   const { browserCalls, ...metrics } = usage;
   return {
-    ...run, runLimits: limits && runLimits(limits),
+    ...run, ...(limits !== undefined && { runLimits: limits && runLimits(limits) }),
     inputs: inputs.map(({ toolCallId, ...input }) => ({ ...input, stepId: toolCallId })),
-    toolSteps: toolCalls, usage: { ...metrics, browserSteps: browserCalls },
+    toolSteps: toolCalls, usage: { ...metrics, ...(browserCalls !== undefined && { browserSteps: browserCalls }) },
   };
 }
 
@@ -578,18 +577,10 @@ async function getSessionHistory({ id, before = "latest", limit = 100 }: Session
   return { messages: messages.map(message).sort((a, b) => a.seq - b.seq), earlier: nextBefore ?? null };
 }
 
-// Session lists preserve absent fields as well as explicit nulls.
-function sparseSessionRun({ runId, ...record }: Wire.RunState["runs"][number]): SessionRun {
-  const run = sessionRun(record);
-  if (run.runLimits === undefined) delete run.runLimits;
-  if (run.usage.browserSteps === undefined) delete run.usage.browserSteps;
-  return run;
-}
-
 async function listSessionRuns(id: string, signal?: AbortSignal) {
   const { runs } = await readDetail<Wire.RunState>(sessionPath(id, "runs"), signal);
   // The worker groups open runs separately from recent terminal runs.
-  return runs.map(sparseSessionRun).sort((a, b) => b.startedAt - a.startedAt);
+  return runs.map(({ runId, ...record }) => sessionRun(record)).sort((a, b) => b.startedAt - a.startedAt);
 }
 
 async function listPendingInputs(id: string, signal?: AbortSignal): Promise<PendingInput[]> {
@@ -598,6 +589,23 @@ async function listPendingInputs(id: string, signal?: AbortSignal): Promise<Pend
     .map(({ id, runId, kind, prompt, expiresAt }) => ({
       id, runId, kind, prompt, expiresAt, runStartedAt: startedAt, ...(actor !== undefined && { actor }),
     }))).sort((a, b) => a.runStartedAt - b.runStartedAt);
+}
+
+async function answerInput(sessionId: string, inputId: string, { approved, answer, message, actor }: InputAnswer,
+  { keepalive }: { keepalive?: boolean } = {}) {
+  const path = detail(sessionPath(sessionId, "inputs"), inputId);
+  // The actor belongs to the paused run, even when a console member answers.
+  const body: Wire.InputResponse = { approved, answer, actor, ...(!approved && { message }), wait: false };
+  return sessionRun(await request<Wire.RunRecord>(path, undefined, { body, keepalive }));
+}
+
+async function cancelRun(sessionId: string, runId: string) {
+  return sessionRun(await request<Wire.RunRecord>(cancelPath(sessionId, runId), undefined, { method: "POST" }));
+}
+
+async function sendMessage(sessionId: string, text: string) {
+  const body: Wire.SendMessage = { prompt: text, wait: false };
+  return sessionRun(await request<Wire.RunRecord>(sessionPath(sessionId, "messages"), undefined, { body }));
 }
 
 async function listSessionEvents({ id, runId, after = 0 }: { id: string; runId: string; after?: number }, signal?: AbortSignal) {
@@ -610,6 +618,17 @@ async function listSessionEvents({ id, runId, after = 0 }: { id: string; runId: 
     if (events.length < 500 || nextAfter <= after) return result;
     after = nextAfter;
   }
+}
+
+async function followSession(sessionId: string, onEvent: (event: SessionEvent) => void, signal: AbortSignal) {
+  const path = sessionPath(sessionId, "events");
+  // Only JSON accepts after=latest. SSE resumes from the numeric sequence.
+  const { nextAfter } = await readDetail<Wire.SessionEvents>(withQuery(path, { after: "latest" }), signal);
+  signal.throwIfAborted();
+  return request<void>(withQuery(path, { after: nextAfter, follow: 1 }), signal, {
+    headers: { Accept: "text/event-stream" },
+    read: response => consumeEvents(response, onEvent, signal),
+  });
 }
 
 async function listSessionSchedules(id: string, signal?: AbortSignal): Promise<SessionSchedule[]> {

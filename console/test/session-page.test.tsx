@@ -167,7 +167,9 @@ describe("Approval", () => {
     const summary = "$240.00 refund on order #51302";
     vi.mocked(api.listPendingInputs).mockResolvedValue([{ ...approval, prompt: { ...approval.prompt, summary } }]);
     await renderPage();
-    expect(screen.getByText(summary)).toBeTruthy();
+    // The summary is the headline; the tool and its arguments sit under it.
+    expect(screen.getByRole("heading", { name: summary })).toBeTruthy();
+    expect(screen.getByText("returns-agent wants to run")).toBeTruthy();
     expect(screen.getByLabelText("Arguments for create_refund", { selector: "dl" })).toBeTruthy();
   });
 

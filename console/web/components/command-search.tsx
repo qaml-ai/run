@@ -14,6 +14,7 @@ import { navigate } from "@/lib/router";
 import { formatAgo } from "@/lib/time-words";
 import { cn } from "@/lib/utils";
 import { agentLabel, isUntitledAgent } from "@/pages/agents-next/untitled";
+import { sessionStatus } from "@/pages/sessions/model";
 
 export type FindKind = "Run" | "Agent" | "Session" | "Model" | "Page";
 type Field = readonly [label: string, value: string];
@@ -79,8 +80,10 @@ export function rankFind(items: FindItem[], query: string, max = 9): FindHit[] {
 const shortModel = (id: string) => id.split("/").pop() ?? id;
 
 function sessionState(session: Session, now: number) {
-  if (session.isRunning) return "Running";
-  if (session.waitingForAnswer) return "Waiting for an answer";
+  const state = sessionStatus(session);
+  if (state === "running") return "Running";
+  if (state === "queued") return "Queued";
+  if (state === "waiting") return "Waiting for an answer";
   const last = session.lastRun;
   if (last) return `${last.status === "failed" ? "Last run failed" : "Last run"} ${formatAgo(last.at, now)}`;
   return `Started ${formatAgo(session.createdAt, now)}`;

@@ -2,7 +2,7 @@
 import type { AgentEventRecord, AutoTopUp, RunLimitsConfig, ScheduleRecord, StoredMessage } from "../../api";
 import type {
   AdmissionQuery as AdmissionFilters, Agent, AgentConfig, Budget, Coverage as ProductCoverage, Experiment,
-  Goal, Issue, Issues as ProductIssues, People, QueryScope, RecordedRunStatus, Run, RunFilters, Runs as ProductRuns,
+  Goal, InputAnswer, Issue, Issues as ProductIssues, People, QueryScope, RecordedRunStatus, Run, RunFilters, Runs as ProductRuns,
   RunsSummary, Session, SessionDetail, SessionRun, Sessions, SlotBucket, SlotHistory as ProductSlotHistory,
   SqlResult, SqlTable as ProductTable, SummaryEntry, TimeScope,
 } from "../types";
@@ -43,6 +43,8 @@ export type SessionPage = Required<Omit<Sessions, "sessions" | "nextCursor">> & 
 };
 export type History = { messages: StoredMessage[]; nextAfter: number | null; nextBefore?: number | null };
 export type SessionEvents = { events: AgentEventRecord[]; nextAfter: number };
+export type InputResponse = InputAnswer & { wait: false };
+export type SendMessage = { prompt: string; wait: false };
 export type Schedules = { schedules: ScheduleRecord[] };
 // Both the runs and inputs lists repeat the run's id as runId.
 export type RunState = { runs: (RunRecord & { runId: string })[] };

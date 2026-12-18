@@ -1147,7 +1147,8 @@ it("shows the large-capacity meter and empty waiting copy, then holds neither va
     if (path === "me") return { tenant: "test", tenantId: "test", name: "Maya", busyAgents: { active: 15, limit: 60, queued: 2 } };
     if (path === "agents") return fail ? new Response(null, { status: 500 }) : index([]);
   });
-  const queued = await screen.findByText("2 queued", { selector: "span" }, followup);
+  const queued = await screen.findByText("2 queued", { selector: "a" }, followup);
+  expect(queued.getAttribute("href")).toBe("/console/sessions?show=queued");
   expect(cardElement("Running now").contains(queued)).toBe(true);
   expect(queued.parentElement?.textContent).toBe("45 slots free · 2 queued");
   expect(queued.classList).toContain("text-foreground");

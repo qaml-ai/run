@@ -1,8 +1,11 @@
+import { ChevronRight } from "lucide-react";
 import { InlineLink } from "@/components/obs/inline-link";
 import { StatusDot } from "@/components/obs/status-dot";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Skeleton } from "@/components/ui/skeleton";
 import { EmptyCell, TableCell, TableHead, TableName, TableRow } from "@/components/ui/table";
-import { useSessions } from "@/lib/client/sessions";
+import { useRead } from "@/lib/client/request";
+import { listSessions, useSessions } from "@/lib/client/sessions";
 import type { Session } from "@/lib/client/types";
 import { navigate } from "@/lib/router";
 import { formatAgo, formatCount, formatDayLabel, formatElapsed } from "@/lib/time-words";
@@ -19,7 +22,8 @@ function state(session: Session) {
 function Status({ session }: { session: Session }) {
   const now = state(session);
   if (now === "running") return <StatusDot tone="live">Running</StatusDot>;
-  return <span className="text-muted-foreground">{now === "waiting" ? "Waiting for an answer" : now === "queued" ? "Queued" : "Idle"}</span>;
+  if (now === "queued") return <StatusDot tone="hollow">Queued</StatusDot>;
+  return <span className="text-muted-foreground">{now === "waiting" ? "Waiting for an answer" : "Idle"}</span>;
 }
 
 function LastActivity({ session, now }: { session: Session; now: number }) {
@@ -33,6 +37,45 @@ function LastActivity({ session, now }: { session: Session; now: number }) {
       {formatAgo(at, now)}
       {last?.status === "failed" && <><span className="text-muted-foreground">·</span><StatusDot tone="error">Failed</StatusDot></>}
     </span>
+  );
+}
+
+const OTHER_SHOWN = 8;
+
+/**
+ * Sessions on a model other than the agent's, as the API counts them: after the agent's model changes, sessions it
+ * already started keep theirs, and this says how many and which. Nothing when none differ (or the API can't say).
+ */
+function OtherModel({ agent }: { agent: string }) {
+  const found = useRead(listSessions, { agent, modelDiffers: true, limit: OTHER_SHOWN }, { pollMs: 30_000 });
+  const total = found.data?.total ?? 0;
+  const list = found.data?.sessions ?? [];
+  if (!total || !list.length) return null;
+  return (
+    <Collapsible className="mt-3">
+      <CollapsibleTrigger className="group/fold text-muted-foreground hover:text-foreground focus-visible:ring-ring flex cursor-pointer items-center gap-1 text-[13px]/5 outline-none focus-visible:ring-2">
+        <ChevronRight className="size-3.5 transition-transform duration-150 group-data-panel-open/fold:rotate-90 motion-reduce:transition-none" aria-hidden="true" />
+        {total === 1 ? "1 session uses" : `${formatCount(total)} sessions use`} a different model than this agent
+      </CollapsibleTrigger>
+      <CollapsibleContent>
+        <p className="text-muted-foreground mt-1 pl-4.5 text-[13px]/5 text-pretty">
+          A session keeps the model it started on when the agent's changes.
+        </p>
+        <ul className="bg-card mt-2 max-h-52 divide-y overflow-y-auto overscroll-contain border text-[13px]/5">
+          {list.map(session => (
+            <li key={session.id} className="flex min-w-0 justify-between gap-x-3 px-3 py-2 max-sm:flex-col">
+              <InlineLink to={`sessions/${encodeURIComponent(session.id)}`}>{session.key}</InlineLink>
+              <span className="text-muted-foreground min-w-0 truncate font-mono text-xs/5">{session.effectiveModel ?? session.model}</span>
+            </li>
+          ))}
+          {total > list.length && (
+            <li className="text-muted-foreground px-3 py-2">
+              and {formatCount(total - list.length)} more · <InlineLink to={`sessions?${new URLSearchParams({ agent })}`}>Open Sessions</InlineLink>
+            </li>
+          )}
+        </ul>
+      </CollapsibleContent>
+    </Collapsible>
   );
 }
 
@@ -77,6 +120,7 @@ export function RecentSessions({ agent, now }: { agent: string; now: number }) {
           </table>
         </div>
       )}
+      <OtherModel agent={agent} />
     </Section>
   );
 }

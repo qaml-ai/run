@@ -40,6 +40,8 @@ export function liveState(session: SessionDetail, inputs: readonly PendingInput[
 const text = (value: unknown) => typeof value === "string" ? value.trim() : "";
 
 export const approvalTool = (input: PendingInput) => text(input.prompt.tool) || undefined;
+/** The short line the API may carry on an approval ("$240.00 refund on order #51302"): what is being approved, in words. */
+export const approvalSummary = (input: PendingInput) => text(input.prompt.summary) || undefined;
 export const questionText = (input: PendingInput) => text(input.prompt.question) || text(input.prompt.message);
 export function suggestedAnswers(input: PendingInput): string[] {
   const options = input.prompt.options;

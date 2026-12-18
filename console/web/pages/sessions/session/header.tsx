@@ -77,7 +77,7 @@ function StatusWord({ live }: { live: Live }) {
     case "running": return <StatusDot tone="live">Running</StatusDot>;
     // Ink: it needs you.
     case "waiting": return <StatusDot tone="ink">Waiting for an answer</StatusDot>;
-    case "queued": return <>Queued</>;
+    case "queued": return <StatusDot tone="hollow">Queued</StatusDot>;
     case "idle": return <>Idle</>;
   }
 }

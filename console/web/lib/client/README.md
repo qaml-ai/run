@@ -41,10 +41,10 @@ coverage alone. `listModels` walks the compact pages of `/v3/models`. Settings a
 `listSessionSchedules` read from `/v3/sessions/{id}`. History pages go back with `nextBefore`.
 Run events page forward with `nextAfter`.
 
-The console proxy supports v3 session writes and SSE. The client still uses
-`/v2/agents/{id}` in `v3/v2-writes.ts` for `answerInput`, `cancelRun`, `sendMessage`
-and `followSession`. An answer keeps the paused person's `actor`. The stream starts
-at the latest cursor.
+`answerInput`, `cancelRun` and `sendMessage` post under `/v3/sessions/{id}` and use
+the same run mapping as `getRun`. Answers keep the paused person's `actor`.
+`followSession` reads `events?after=latest` as JSON, then opens the SSE stream
+with `after` set to `nextAfter` and `follow=1`.
 
 The Issues page reads groups, detail and runs through v3 SQL. The `admission:queued` group and
 its runs filter use queued admission events. Issue IDs and state come from `listIssues`, and

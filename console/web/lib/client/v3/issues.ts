@@ -1,5 +1,5 @@
 import { requireWarehouseTime } from "../warehouse-time";
-import { SQL_MAX_LIMIT } from "../../../../../v2/shared/observability";
+import { SQL_MAX_LIMIT } from "../sql-limits";
 import type { ConsoleApi } from "../adapter";
 import type {
   Bounds, IssueDetail, IssueDetailQuery, IssueExample, IssueGroup, IssueGroups, IssueGroupsQuery, IssueRun, IssueRuns, IssueRunsQuery,
