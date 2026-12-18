@@ -47,7 +47,7 @@ afterEach(() => {
 it("looks up the first five open issues in the selected window and links only titles on Issues", async () => {
   setup("support");
   vi.mocked(api.listIssues).mockResolvedValue({ issues: [
-    issue("done", "resolved"), issue("lookup", "open"), issue("muted", "ignored"), issue("refund", "regressed"),
+    { key: "admission:queued", state: "open" }, issue("done", "resolved"), issue("lookup", "open"), issue("muted", "ignored"), issue("refund", "regressed"),
     issue("legacy"), issue("missing", "open"), issue("single", "open"), issue("sixth", "open"),
   ] } as Issues);
   vi.mocked(api.listIssueGroups).mockResolvedValue({
@@ -62,7 +62,7 @@ it("looks up the first five open issues in the selected window and links only ti
   await waitFor(() => expect(result.current.size).toBe(3));
   const bounds = { session: session.id, since, until: now };
   // The shared Issues list also reads the team's issue states; the session's own read is the one scoped to it.
-  expect(vi.mocked(api.listIssues).mock.calls.find(([query]) => query.session)?.[0]).toEqual({ ...bounds, limit: 50 });
+  expect(vi.mocked(api.listIssues).mock.calls.find(([query]) => query.session)?.[0]).toEqual({ ...bounds, limit: 51 });
   expect(vi.mocked(api.listIssueGroups).mock.calls[0][0]).toMatchObject({ since, until: now, agent: "support" });
   expect(vi.mocked(api.findRuns).mock.calls.map(([query]) => query)).toEqual(
     ["lookup", "refund", "legacy", "missing", "single"].map(tool => ({ ...bounds, issue: key(tool), limit: 200 })),

@@ -64,10 +64,10 @@ it("Recommended puts a regression ahead of an ongoing issue with more people and
   expect(sortIssues(issues, "Most people").map(issue => issue.key)).toEqual([model.key, tool.key]);
 });
 
-it("leaves the queue open even with a matching state", () => {
+it("uses the matching state for queued admissions", () => {
   const { issues } = list([queue], new Map([[groupKey(queue), resolved]]));
-  expect(issues[0].bucket).toBe("open");
-  expect(issues[0].change).toBeUndefined();
+  expect(issues[0].bucket).toBe("resolved");
+  expect(issues[0].change).toEqual(resolved);
 });
 
 it("keeps every group open without a state read, including one-offs", () => {

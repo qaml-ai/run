@@ -343,7 +343,7 @@ const DOC_ALIASES: Partial<Record<CamelRunDocTopic, string[]>> = {
   observability: ["otel", "users", "goals", "customer-events"],
   evals: ["experiments"],
   schedules: ["monitors", "triggers"],
-  auth: ["vault", "github-apps", "models-and-keys", "proxied-credentials", "workload-authorization-grants"],
+  auth: ["vault", "github-apps", "models-and-keys", "proxied-credentials", "aws-role-credentials", "workload-authorization-grants"],
   workflows: ["camelrun-workflows/skill"],
   skills: ["skill"],
 };

@@ -273,7 +273,7 @@ const operations: Record<V3Operation, Operation> = {
     body: object({ input: text, instructions: text, model: text, tools: list(object()), outputSchema: object() }, "input"),
   },
   list_issues: {
-    summary: "List error groups by state and agent",
+    summary: "List issues by state and agent",
     query: { agent: agentRef, state: issueState, session: text, personId: text, actor: text, layer: text, category: text,
       model: text, tool: text, recovered: { ...text, enum: ["true", "false", "all"] }, since: text, until: text, limit: int, offset: int, cursor: text },
     result: object({ issues: list(ref("Issue")), countName: text, count: int, totalErrors: int, scope: object(), coverage: object(),

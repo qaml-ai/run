@@ -732,7 +732,8 @@
       "name": "WAG_ISSUER_BASE_URL",
       "kind": "var",
       "workers": [
-        "api"
+        "api",
+        "tenant"
       ],
       "required": "feature",
       "feature": "wag",
@@ -744,7 +745,8 @@
       "name": "WAG_ISSUER_MODE",
       "kind": "var",
       "workers": [
-        "api"
+        "api",
+        "tenant"
       ],
       "required": "optional",
       "feature": "wag",

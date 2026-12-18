@@ -1,5 +1,5 @@
 import { useMemo } from "react";
-import { listIssues, useIssueList } from "@/lib/client/issues";
+import { listErrorIssues, useIssueList } from "@/lib/client/issues";
 import { useRead } from "@/lib/client/request";
 import { findRuns } from "@/lib/client/runs";
 import type { Bounds, Issue } from "@/lib/client/types";
@@ -17,7 +17,7 @@ const isOpen = ({ state }: Issue) => state === undefined || state === "open" || 
 
 /** Which of the session's runs hit each of its open issues, in the window: run ID → issue key. */
 async function readOpenIssueRuns({ session, since, until }: Bounds & { session: string }, signal?: AbortSignal) {
-  const { issues } = await listIssues({ session, since, until, limit: 50 }, signal);
+  const issues = await listErrorIssues({ session, since, until, limit: 50 }, signal);
   const open = issues.filter(isOpen).slice(0, MAX_ISSUES);
   const matches = await Promise.all(open.map(async issue => {
     const { runs } = await findRuns({ session, issue: issue.key, since, until, limit: 200 }, signal);

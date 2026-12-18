@@ -49,8 +49,8 @@ function apply(row: IssueStateRow, next: Settable, name: string) {
 
 /**
  * Mark as resolved and Ignore (under ⋯) for an open issue, Reopen or Stop ignoring for the others. An issue seen in the
- * last hour will likely come back, so resolving it asks first, and only the question's own button goes ahead. The queue
- * issue says why it has neither; nothing shows when issue states couldn't load.
+ * last hour will likely come back, so resolving it asks first, and only the question's own button goes ahead.
+ * Nothing shows when issue states couldn't load.
  */
 export function IssueStateActions({ issue }: { issue: IssueView }) {
   const [confirming, setConfirming] = useState(false);
@@ -65,14 +65,7 @@ export function IssueStateActions({ issue }: { issue: IssueView }) {
     asked.current ||= confirming;
   }, [confirming]);
   const row = issue.change;
-  if (!row) {
-    if (issue.source !== "queue") return null;
-    return (
-      <p className="text-muted-foreground basis-full pt-1 text-[13px]/5">
-        Waiting for a free slot can’t be resolved or ignored. It clears once runs stop waiting.
-      </p>
-    );
-  }
+  if (!row) return null;
   const go = (next: Settable) => {
     closeDrawer();
     apply(row, next, issue.titleText);

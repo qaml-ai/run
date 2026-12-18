@@ -4,7 +4,7 @@ import { normalizeHostedOrigin, type PublicHostsEnv } from "../../../shared/publ
 import { apiError } from "../lib/error-codes.ts";
 import type { Env } from "../types.ts";
 import { executeBasinSql, type BasinSqlEnv } from "./basin-sql.ts";
-import { buildObsCoverage, readIcebergCoverage, readTenantObsDelivery, type ObsCoverage } from "./coverage.ts";
+import { buildObsCoverage, readTenantObsDelivery, type ObsCoverage } from "./coverage.ts";
 import type { ErrorLayer } from "./error-normalizer.ts";
 import { SQL_TABLE_SPECS, tenantLeaf } from "./sql-tables.ts";
 
@@ -116,20 +116,35 @@ export function groupKey(row: Record<string, unknown>): string {
   return JSON.stringify([row.issue_key, row.layer, row.category, row.tool_name]);
 }
 
+// Measure each tenant table before filtering.
+function issueBounds(tenantId: string, v3: boolean) {
+  const tables = v3 ? ["errors", "admission_events"] as const : ["errors"] as const;
+  return tables.map(table => {
+    const leaf = tenantLeaf(SQL_TABLE_SPECS[table], ["ts"], tenantId);
+    return `(SELECT MIN(ts) FROM ${leaf} AS observations) AS ${table}_start,
+      (SELECT MAX(ts) FROM ${leaf} AS observations) AS ${table}_end`;
+  }).join(", ");
+}
+
 async function coverage(
-  env: IssuesEnv, tenantId: string, truncated: boolean, first: Record<string, unknown> | undefined,
+  env: IssuesEnv, tenantId: string, truncated: boolean, v3: boolean, first?: Group,
 ): Promise<IssuesCoverage> {
-  const [cov, iceberg] = await Promise.all([
+  const [cov, bounds] = await Promise.all([
     readTenantObsDelivery(env, tenantId),
-    // Empty pages need no examples, leaving the second query for the stream bounds.
-    first ? { dataStartAt: new Date(String(first.stream_start)).toJSON(), latest: Date.parse(String(first.stream_end)) }
-      : readIcebergCoverage(env, tenantId, ["errors"]),
+    first ?? executeBasinSql(env, "SELECT " + issueBounds(tenantId, v3)).then(result => result.rows[0]),
   ]);
+  // Admissions are optional. They can narrow the errors interval but never supply it.
+  let start = Date.parse(String(bounds?.errors_start));
+  let end = Date.parse(String(bounds?.errors_end));
+  if (bounds?.admission_events_start != null) {
+    start = Math.max(start, Date.parse(String(bounds.admission_events_start)));
+    end = Math.min(end, Date.parse(String(bounds.admission_events_end)));
+  }
   return buildObsCoverage({
     source: "iceberg",
     truncated,
     delivery: cov,
-    iceberg,
+    iceberg: start <= end ? { dataStartAt: new Date(start).toJSON(), latest: end } : undefined,
     note: cov && !cov.pipelineConfigured.errors ? "camelrun.errors stream binding is not configured yet in this environment." : undefined,
   });
 }
@@ -154,8 +169,26 @@ async function issueGroups(env: IssuesEnv, q: ParsedIssuesQuery,
   const spec = SQL_TABLE_SPECS.errors;
   const hideSummary = !scope.ops && scope.oauth;
   const cols = hideSummary ? spec.columns.filter(c => !spec.restricted.includes(c)) : spec.columns;
-  const source = scope.ops ? spec.physicalName : tenantLeaf(spec, cols, scope.tenantId) + " AS errors";
-  if (v3?.slug) where += ` AND definition_slug = ${sqlLit(v3.slug)} AND COALESCE(raw_code, '') <> 'analytics_pipeline_failed'`;
+  let source = scope.ops ? spec.physicalName : tenantLeaf(spec, cols, scope.tenantId) + " AS errors";
+  if (v3 && !scope.ops) {
+    // Queue arrivals live in the runs stream. Project them before grouping so filters,
+    // examples, pagination and tenant-wide regression detection all see the same events.
+    const common = ["ts", "agent_id", "run_id", "actor", "user_id"];
+    const queue = tenantLeaf(SQL_TABLE_SPECS.admission_events, [...common, "status"], scope.tenantId);
+    const absent = "CAST(NULL AS VARCHAR)";
+    source = `(SELECT ${common}, issue_key, layer, category, tool_name, run_status, recovered, raw_code,
+      call_id, model, definition_slug${hideSummary ? "" : ", error_summary"} FROM ${source}
+      UNION ALL SELECT ${common}, 'admission:queued', 'admission', 'queued', '', status, false,
+      ${absent}, ${absent}, ${absent}, ${absent}${hideSummary ? "" : ", " + absent}
+      FROM ${queue} AS admissions WHERE status = 'queued' AND run_id <> '') AS issues`;
+    if (v3.slug) {
+      // Admissions have no slug. Match the console's terminal run lookup without multiplying arrivals.
+      const runs = tenantLeaf(SQL_TABLE_SPECS.runs, ["run_id", "definition_slug"], scope.tenantId);
+      const slug = sqlLit(v3.slug);
+      where += ` AND ((definition_slug = ${slug} AND COALESCE(raw_code, '') <> 'analytics_pipeline_failed')
+        OR (issue_key = 'admission:queued' AND run_id <> '' AND run_id IN (SELECT run_id FROM ${runs} AS runs WHERE definition_slug = ${slug})))`;
+    }
+  }
   if (v3?.sessions) where += v3.sessions.length ? ` AND agent_id IN (${v3.sessions.map(sqlLit).join(",")})` : " AND FALSE";
   if (v3?.group) {
     const tuple = JSON.parse(v3.group);
@@ -175,11 +208,8 @@ async function issueGroups(env: IssuesEnv, q: ParsedIssuesQuery,
     where += ` AND recovered = ${q.recovered}`;
   }
 
-  // Scalar aggregates cover the whole tenant, even if the page is filtered.
-  // Keep customer reads to two requests (groups and examples) and keep ops unchanged.
-  const bounds = scope.ops ? "" : `
-      (SELECT MIN(ts) FROM ${source}) AS stream_start,
-      (SELECT MAX(ts) FROM ${source}) AS stream_end,`;
+  // Reuse the first raw page for coverage even when no groups match the state.
+  const bounds = scope.ops ? "" : issueBounds(scope.tenantId, !!v3) + ",";
   // State is tenant-wide even when the visible counts cover just one agent or time window.
   const partition = "PARTITION BY issue_key, layer, category, tool_name";
   const groupedSource = v3 ? `(SELECT *, MAX(ts) OVER (${partition}) AS group_latest,
@@ -285,8 +315,8 @@ export async function queryIssues(
     };
   });
   return {
-    countName: "issues", count: issues.length, totalErrors: issues.reduce((sum, issue) => sum + issue.count, 0),
+    countName: "issues", count: issues.length, totalErrors: issues.reduce((sum, issue) => sum + (v3 && issue.issueKey === "admission:queued" ? 0 : issue.count), 0),
     scope: { tenantId, since, until, halfOpen: true, groupBy: ["issueKey", "layer", "category", "tool"], filters },
-    limit: q.limit, offset: q.offset, truncated, cut: truncated, issues, coverage: await coverage(env, tenantId, truncated, page[0]),
+    limit: q.limit, offset: q.offset, truncated, cut: truncated, issues, coverage: await coverage(env, tenantId, truncated, !!v3, result.rows[0]),
   };
 }

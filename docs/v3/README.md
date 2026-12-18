@@ -548,7 +548,9 @@ HTTP errors have `error.code` and `error.message`. A missing agent returns
 
 ## Issues
 
-`GET /v3/issues` groups the last seven days of errors by key, layer, category and tool.
+`GET /v3/issues` groups the last seven days of errors and queue arrivals by key, layer, category and tool.
+Each queued admission counts once toward the team's `admission:queued` issue.
+Leaving the queue does not change its state.
 Filter by `state`, `agent` (recorded slug or exact agent ID), `session` (ID) or `personId`.
 A slug includes earlier agents with that slug. Counts and examples reflect the filters.
 The issue ID and state belong to the whole tenant group.
@@ -558,7 +560,7 @@ The issue ID and state belong to the whole tenant group.
 and `at` (Unix milliseconds). The same fields on the issue describe its latest transition.
 Use a team key or OAuth grant with write access to `PATCH /v3/issues/{id}` with
 `{"state":"resolved"}`, `ignored` or `open`. Session tokens cannot manage issues.
-Reads detect a regression when the group has an error dated strictly after resolution.
+Reads detect a regression when the group has an error or queue arrival dated strictly after resolution.
 Ignored issues stay ignored. Repeating the current state adds no history.
 
 ## All operations
@@ -636,7 +638,7 @@ MCP omits session tokens. The OpenAPI operation IDs match the tool names.
 | `DELETE /v3/sessions/{session}/schedules/{scheduleId}` | `delete_schedule` | Remove a schedule |
 | `POST /v3/sessions/{session}/dream` | `dream` | Consolidate memory |
 | `POST /v3/runs` | `run_stateless` | Run once without a session |
-| `GET /v3/issues` | `list_issues` | List error groups by state and agent |
+| `GET /v3/issues` | `list_issues` | List issues by state and agent |
 | `GET /v3/issues/{id}` | `get_issue` | Read an issue and its state history |
 | `PATCH /v3/issues/{id}` | `update_issue` | Resolve, ignore or reopen an issue |
 | `GET /v3/runs` | `list_runs` | List indexed runs |

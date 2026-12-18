@@ -2,7 +2,7 @@ import { useMemo } from "react";
 import { listAdmissionEvents } from "@/lib/client/admission";
 import { columns, literal, sql, timeFilter } from "@/lib/client/analytics";
 import { useGoals } from "@/lib/client/goals";
-import { useIssues } from "@/lib/client/issues";
+import { listErrorIssues } from "@/lib/client/issues";
 import { useBudget } from "@/lib/client/budget";
 import { useMe } from "@/lib/client/me";
 import { useRead } from "@/lib/client/request";
@@ -76,9 +76,9 @@ async function distinctPeople(query: WindowQuery & { failed?: boolean }, signal?
 }
 
 export function useTopIssue({ since, until }: Bounds, failed: number) {
-  const { data, error } = useIssues({ since, until, limit: 5 });
+  const { data, error } = useRead(listErrorIssues, { since, until, limit: 5 });
   if (error || !data) return;
-  const top = data.issues.toSorted((a, b) => b.failedRunCount - a.failedRunCount)[0];
+  const top = data.toSorted((a, b) => b.failedRunCount - a.failedRunCount)[0];
   if (top && top.failedRunCount >= 5 && top.failedRunCount >= failed * 0.25) return top;
 }
 

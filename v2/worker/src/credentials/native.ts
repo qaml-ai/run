@@ -34,18 +34,16 @@ import {
 import { hostMatches, isDenylist, normalizeHostPattern, sandboxAllowedHosts, type NetworkPolicy } from "../lib/network-policy.ts";
 import { credentialHostRuleProblem } from "../lib/public-suffix.ts";
 import type { getTenantStub } from "../tenant-do.ts";
-import { assertScope, CREDENTIAL_SCOPES } from "../lib/scopes.ts";
-import { ApiError, type AgentUpsertInput, type AuthContext, type Env } from "../types.ts";
+import { ApiError, type AuthContext, type Env } from "../types.ts";
 import { awsEndpoint } from "./aws-sign.ts";
 import { awsOidc, newAwsRole, type AwsRole } from "./aws-role.ts";
+import { NS_CREDENTIAL, NS_CREDENTIAL_KEY, NS_CREDENTIAL_TOMBSTONE, NS_CREDENTIAL_AUDIT } from "./native-shared.ts";
 import { sealCredentialValue } from "./store.ts";
 
 type TenantStub = ReturnType<typeof getTenantStub>;
 
-export const NS_CREDENTIAL = "v2.credential";
-export const NS_CREDENTIAL_KEY = "v2.credential_key";
-export const NS_CREDENTIAL_TOMBSTONE = "v2.credential_tombstone";
-export const NS_CREDENTIAL_AUDIT = "v2.credential_audit";
+export { NS_CREDENTIAL, NS_CREDENTIAL_KEY, NS_CREDENTIAL_TOMBSTONE, NS_CREDENTIAL_AUDIT };
+export { assertCredentialConfig, referencesMcpCredential } from "./native-shared.ts";
 
 /** A native credential's value: 8 to 8192 characters. */
 export const MIN_VALUE_CHARS = 8;
@@ -663,22 +661,6 @@ export function combineBindings(base: readonly EgressSecretBinding[], native: re
 /** True when `list` attaches at least one credential (a `{ credential: null }` removal does not). */
 export function attachesCredential(list: readonly CredentialAttachment[] | null | undefined): boolean {
   return Boolean(list?.some((a) => a.credential !== null));
-}
-
-export function referencesMcpCredential(input: AgentUpsertInput): boolean {
-  return Boolean(input.mcpServers?.some(s => s?.auth?.type === "credential"));
-}
-
-/** OAuth read is metadata only. Keep the existing API-key attachment grant. */
-export function assertCredentialConfig(auth: AuthContext, input: AgentUpsertInput, definition?: string): void {
-  if (input.credentials === undefined && !referencesMcpCredential(input)) return;
-  if (auth.kind === "oauth") {
-    assertScope(auth, "credential:write", definition
-      ? `Definition '${definition}' attaches credentials: request credential:write`
-      : "OAuth sessions cannot manage native credentials without credential:write");
-  } else {
-    assertScope(auth, CREDENTIAL_SCOPES);
-  }
 }
 
 /** The 503 of an object on code from before native credentials: retry once the rollout is through. */

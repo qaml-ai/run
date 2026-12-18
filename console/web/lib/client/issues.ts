@@ -5,13 +5,18 @@ import { buildIssueList, groupKey, type IssueList, type IssueStateRow } from "..
 import { TEAM_PATH, type Team } from "../team";
 import { api } from "./api";
 import { ApiError, isAnalyticsUnavailable, useRead } from "./request";
-import type { Bounds, Issue, IssueDetail, IssueDetailQuery, IssueRuns, IssueRunsQuery, IssuesQuery, Poll } from "./types";
+import type { Bounds, Issue, IssueDetail, IssueDetailQuery, IssueGroups, IssueRuns, IssueRunsQuery, Poll } from "./types";
 import { USE_V3 } from "./version";
 
 export const { listIssues, getIssue, setIssueState, listIssueGroups, getIssueDetail, listIssueRuns } = api;
 /** One issue with its full state history. Reads nothing without an ID. */
 export const useIssue = (id: string | undefined, options?: Poll) => useRead(getIssue, id ?? "", options, !!id);
-export const useIssues = (query: IssuesQuery, options?: Poll) => useRead(listIssues, query, options);
+
+/** Keep the first N error groups when the single queue issue ranks ahead of them. */
+export async function listErrorIssues(query: Bounds & { session?: string; limit: number }, signal?: AbortSignal) {
+  const { issues } = await listIssues({ ...query, limit: query.limit + (USE_V3 ? 1 : 0) }, signal);
+  return issues.filter(issue => issue.key !== "admission:queued").slice(0, query.limit);
+}
 
 const two = (n: number) => String(n).padStart(2, "0");
 const ymd = (d: Date) => `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}`;
@@ -36,21 +41,26 @@ function localDays({ since, until }: Bounds) {
 const rowOf = ({ id, state, actor, at, version }: Issue): IssueStateRow | undefined =>
   id && state && actor !== undefined && at !== undefined && version !== undefined ? { id, state, actor, at, version } : undefined;
 
-/**
- * The state of every error group with errors in the window, by `groupKey`. `GET /v3/issues` lists the same groups as
- * the SQL read, and reading it is also how the API notices a resolved issue that happened again. At most 5 pages of 200,
- * past the SQL read's 500 groups.
- */
-async function readStates(window: Bounds) {
+/** Read team issue states alongside the SQL groups. Reading also detects regressions. */
+async function readStates(window: Bounds, groups: Promise<IssueGroups>) {
   const states = new Map<string, IssueStateRow>();
-  for (let offset = 0, page = 0; page < 5; page++) {
-    const { issues, truncated } = await listIssues({ ...window, limit: 200, offset });
+  function collect(issues: Issue[]) {
     for (const issue of issues) {
       const row = rowOf(issue);
       if (row) states.set(groupKey(issue), row);
     }
-    if (!truncated || !issues.length) break;
+  }
+  for (let offset = 0, page = 0; page < 5; page++) {
+    const { issues, truncated } = await listIssues({ ...window, limit: 200, offset });
+    collect(issues);
+    if (!truncated) return states;
+    if (!issues.length) break;
     offset += issues.length;
+  }
+  // SQL appends the queue independently of its error group limit, even for a single arrival.
+  const queue = (await groups).groups.find(group => group.source === "queue");
+  if (queue && !states.has(groupKey(queue))) {
+    collect((await listIssues({ ...window, layer: "admission", category: "queued" })).issues);
   }
   return states;
 }
@@ -232,9 +242,10 @@ async function readRange(rangeDays: string[], agent?: string) {
   const window = { since: midnight(rangeDays[0]), until: Math.min(now, midnight(last, 1)) };
   // States are the whole team's, so they're read for every agent: the list keeps the ones it shows. Without them the
   // list still loads, with every issue open.
+  const pending = listIssueGroups({ ...window, buckets, agent });
   const [groups, states] = await Promise.all([
-    listIssueGroups({ ...window, buckets, agent }),
-    USE_V3 ? readStates(window).catch(() => "failed" as const) : "unsupported" as const,
+    pending,
+    USE_V3 ? readStates(window, pending).catch(() => "failed" as const) : "unsupported" as const,
   ]);
   return { groups, states, ctx: { rangeDays, bucketDays: buckets.map(ms => ymd(new Date(ms))), now } };
 }

@@ -70,6 +70,19 @@ it("caps state reads at five pages even if the fifth is truncated", async () => 
   expect(api.listIssues).toHaveBeenCalledTimes(5);
 });
 
+it("fetches the queue state separately when 1,000 error groups outrank it", async () => {
+  const queue: IssueGroup = { ...tool, key: "admission:queued", layer: "admission", category: "queued", toolName: "", source: "queue" };
+  api.listIssueGroups.mockResolvedValue(groups(tool, queue));
+  api.listIssues.mockImplementation(async ({ offset = 0, category }: IssuesQuery) => category === "queued"
+    ? page(ignored, queue)
+    : { issues: Array.from({ length: 200 }, (_, i) => ({ ...tool, ...open, key: "tool:" + (offset + i) })), truncated: true });
+  const { result } = renderHook(() => client.useIssueList({ days, agent: "support" }));
+  await waitFor(() => expect(result.current.data?.issues.find(issue => issue.source === "queue"))
+    .toMatchObject({ bucket: "ignored", change: ignored }));
+  expect(api.listIssues).toHaveBeenCalledTimes(6);
+  expect(api.listIssues).toHaveBeenLastCalledWith({ ...bounds, layer: "admission", category: "queued" });
+});
+
 it("keeps the groups open and discards partial states if a later page fails", async () => {
   api.listIssues.mockResolvedValueOnce(page(resolved, tool, true)).mockRejectedValueOnce(new Error("offline"));
   const { result } = renderHook(() => client.useIssueList({ days }));
