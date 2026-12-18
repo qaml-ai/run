@@ -1118,6 +1118,13 @@ it("previews a session model reset in one POST", async () => {
   expect(JSON.parse(String(request.body))).toEqual(body);
 });
 
+it("deletes an agent with a DELETE on its encoded slug", async () => {
+  reply({ deleted: true });
+  await v3Api.deleteAgent("support/triage");
+  const request = last("agents/support%2Ftriage");
+  expect(request.method).toBe("DELETE");
+});
+
 it("changes an issue's state with a PATCH and returns the updated issue", async () => {
   const updated = { id: "iss_1", state: "resolved", actor: "key_1", at: since, version: 2, key: "tool:timeout:lookup" };
   reply(updated);

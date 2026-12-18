@@ -12,6 +12,11 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Input } from "@/components/ui/input";
+import { InlineLink } from "@/components/obs/inline-link";
+import { getAgent } from "@/lib/client/agents";
+import { useRead } from "@/lib/client/request";
+import { agentPath } from "@/lib/config-changes";
+import { usePreview } from "@/lib/preview";
 import { EmptyCell, RefLink } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
 import { ApiError, useApi, type AccountSettings, type AgentDetail } from "@/lib/api";
@@ -28,6 +33,21 @@ import {
 
 const amountText = (value: number) => (Number.isInteger(value) ? String(value) : value.toFixed(2));
 
+/** Where the session's setup came from. The new console links the agent's page, or says plainly that it's gone. */
+function StartedFrom({ slug, preview }: { slug: string; preview: boolean }) {
+  const source = useRead(getAgent, slug, undefined, preview);
+  const gone = preview && source.error?.status === 404;
+  const name = <span className="font-mono">{slug}</span>;
+  return (
+    <p className="text-muted-foreground text-[13px]/5">
+      Started from the{" "}
+      {gone ? name : <InlineLink to={preview ? agentPath(slug) : `definitions?edit=${encodeURIComponent(slug)}`}>{name}</InlineLink>}{" "}
+      {gone ? "agent (deleted). Changes here apply to this session only."
+        : preview ? "agent. Changes here apply to this session only." : "definition. Changes here apply to this agent only."}
+    </p>
+  );
+}
+
 /**
  * The agent's own settings: what it's told, which model answers, what tools it has and how much its helper agents
  * may spend. One Save bar for all of them. Then the facts that don't change here, and the Danger zone.
@@ -41,6 +61,7 @@ export function AgentSettings({ agent, draft, onDraftChange, onSaved, onClear, o
   onClear: () => void;
   onDelete: () => void;
 }) {
+  const preview = usePreview();
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string>();
   const [saved, setSaved] = useState(false);
@@ -112,12 +133,7 @@ export function AgentSettings({ agent, draft, onDraftChange, onSaved, onClear, o
             void save();
           }}
         >
-          {agent.definition && (
-            <p className="text-muted-foreground text-[13px]/5">
-              Started from the <RefLink to={`definitions?edit=${encodeURIComponent(agent.definition)}`}>{agent.definition}</RefLink> definition.
-              Changes here apply to this agent only.
-            </p>
-          )}
+          {agent.definition && <StartedFrom slug={agent.definition} preview={preview} />}
 
           <Section title="Instructions" description="What the agent is told before every run: its job, its tone, what to avoid." htmlFor="settings-instructions">
             <Textarea
