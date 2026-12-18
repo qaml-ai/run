@@ -29,10 +29,21 @@ def test_openapi_routes(api):
                 assert api.requests[-1].headers["authorization"] == f"Bearer {API_KEY}"
 
 
+def test_model_id(api):
+    api.add("GET", "/v3/models/mock/default", json_response({"id": "mock/default"}))
+    with httpx.Client(transport=httpx.MockTransport(api.handler)) as http:
+        client = CamelRun(API_KEY, BASE_URL, http_client=http)
+        assert client.get_model("mock/default")["id"] == "mock/default"
+        assert api.requests[-1].url.raw_path == b"/v3/models/mock%2Fdefault"
+        with pytest.raises(CamelRunError):
+            client.get_model("mock/../default")
+
+
 def test_sessions_and_runs(api):
     api.add("POST", "/v3/agents", json_response({"id": "agent_123"}))
     api.add("POST", "/v3/sessions", json_response({"id": "agt_a", "agent": "support", "agentId": "agent_123", "agentName": "Support", "state": "idle"}), json_response({"id": "agt_b"}))
     api.add("GET", "/v3/sessions", json_response({"sessions": [], "nextCursor": "more"}))
+    api.add("POST", "/v3/sessions/reset-models", json_response({"wouldSwitch": 1}))
     api.add("POST", "/v3/sessions/agt_a/runs", json_response({"id": "run_1", "sessionId": "agt_a"}, 202))
     api.add("GET", "/v3/runs/run_1/calls", json_response({"calls": [{"kind": "model"}]}))
     with httpx.Client(transport=httpx.MockTransport(api.handler)) as http:
@@ -48,6 +59,8 @@ def test_sessions_and_runs(api):
             assert api.requests[-1].headers["idempotency-key"] == "inline"
             assert client.list_sessions(state="waiting", include_system=True)["nextCursor"] == "more"
             assert dict(api.requests[-1].url.params) == {"includeSystem": "true", "state": "waiting"}
+            assert client.reset_session_models(model_differs=True, dry_run=True)["wouldSwitch"] == 1
+            assert api.body(api.requests[-1]) == {"modelDiffers": True, "dryRun": True}
             run = client.start_run(session["id"], "Hi", wait=False, idempotency_key="retry")
             assert api.body(api.requests[-1]) == {"prompt": "Hi", "wait": False, "idempotencyKey": "retry"}
             assert client.list_calls(run["id"], response_offset=3)["calls"][0]["kind"] == "model"

@@ -16,6 +16,7 @@ const descriptions: Partial<Record<V3Operation, string>> = {
   replace_agent: "Replace the defaults for future sessions. Omitted settings are cleared.",
   delete_agent: "Delete the agent. Its existing sessions keep their snapshots.",
   create_session: "Snapshot an agent's settings in a new session with its own history. Use idempotencyKey on retries.",
+  reset_session_models: "Switch idle sessions to current agent defaults. Supply ids or modelDiffers=true with optional agent. dryRun previews candidates. Repeat with nextCursor as cursor.",
   send_message: "Start a run in a session. This uses account credits and may invoke configured tools.",
   list_inputs: "List pending inputs and workflow waits. Approvals may include prompt.summary. Verify the tool and arguments before approving.",
   answer_input: "Resume a blocked run with an answer, tool result or approval.",
@@ -95,6 +96,7 @@ function fields(): Partial<Record<V3Operation, z.ZodRawShape>> {
       prefix: text, channel: text, personId: text, person: text, email: text,
     },
     delete_session: { keepRepo: flag },
+    reset_session_models: { ids: z.array(z.string().min(1)).min(1).optional(), modelDiffers: z.literal(true).optional(), agent: text, dryRun: flag, cursor: text },
     update_session_model: { model: z.string(), expectedModel: z.string(), keyScope: text.nullable() },
     update_session_spend_limit: { spendLimitUsd: z.number(), expectedSpendLimitUsd: z.number() },
     send_message: run,
@@ -159,11 +161,12 @@ export function createV3McpServer(
     if (sensitive) sensitiveTools.add(name);
     server.registerTool(name, {
       description: `${descriptions[name] ?? name.replaceAll("_", " ")} (${method} ${template})`,
-      inputSchema: webhook ? z.strictObject(shape) : z.object(shape).catchall(query ? z.union([z.string(), z.number(), z.boolean(), z.null()]) : z.unknown()),
+      inputSchema: webhook || name === "reset_session_models" ? z.strictObject(shape) : z.object(shape).catchall(query ? z.union([z.string(), z.number(), z.boolean(), z.null()]) : z.unknown()),
       annotations: {
         readOnlyHint: read,
         destructiveHint: !read && !/^(create_|send_message|start_run|run_stateless|fork_session)/.test(name),
-        openWorldHint: method === "POST" && !read,
+        openWorldHint: method === "POST" && !read && name !== "reset_session_models",
+        ...(name === "reset_session_models" && { idempotentHint: true }),
       },
       ...(sensitive ? { _meta: { [SENSITIVE_MCP_META_KEY]: true } } : {}),
     }, async (args) => {

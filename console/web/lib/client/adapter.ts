@@ -4,7 +4,7 @@ import type {
   Experiment, ExperimentDetail, ExperimentResults, Goal, GoalsQuery, History, HistoryQuery, Issue, IssueDetail,
   IssueDetailQuery, IssueGroups, IssueGroupsQuery, IssueRuns, IssueRunsQuery, Issues, IssuesQuery, Limits, Me, Model,
   ModelsQuery, People, PeopleQuery, PersonDetail, Poll, RecordedRuns, RecordedRunsQuery, RunErrorsQuery, RunLookup,
-  Runs, RunsQuery, RunsSummary, RunStepError, SessionDetail, SessionQuery, SessionRun, Sessions, SqlResult, Steps,
+  Runs, RunsQuery, RunsSummary, RunStepError, ResetSessionModels, SessionDetail, SessionModelResult, SessionQuery, SessionRun, Sessions, SqlResult, Steps,
   SlotHistory, SlotHistoryQuery, StepsQuery, SummaryQuery,
   InputAnswer, PendingInput, SessionEvent, SessionHistory, SessionHistoryQuery, SessionSchedule,
 } from "./types";
@@ -49,6 +49,7 @@ export interface ConsoleApi {
   listEvents(query: EventsQuery, signal?: AbortSignal): Promise<Events>;
   listAgents(query?: undefined, signal?: AbortSignal): Promise<Agent[]>;
   getAgent(slug: string, signal?: AbortSignal): Promise<Agent>;
+  resetSessionModels(body: ResetSessionModels, signal?: AbortSignal): Promise<SessionModelResult>;
   listSessions(query?: SessionQuery, signal?: AbortSignal): Promise<Sessions>;
   getSession(id: string, signal?: AbortSignal): Promise<SessionDetail>;
   getSessionHistory(query: SessionHistoryQuery, signal?: AbortSignal): Promise<SessionHistory>;

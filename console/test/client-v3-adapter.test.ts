@@ -1109,6 +1109,15 @@ it("keeps the v3 session list page size equal to the shell index's head size", (
   expect(INDEX_LIMIT).toBe(HEAD_LIMIT);
 });
 
+it("previews a session model reset in one POST", async () => {
+  reply({ wouldSwitch: 2 });
+  const body = { modelDiffers: true, agent: "support", dryRun: true } as const;
+  expect(await api.resetSessionModels(body)).toEqual({ wouldSwitch: 2 });
+  const request = last("sessions/reset-models");
+  expect(request.method).toBe("POST");
+  expect(JSON.parse(String(request.body))).toEqual(body);
+});
+
 it("changes an issue's state with a PATCH and returns the updated issue", async () => {
   const updated = { id: "iss_1", state: "resolved", actor: "key_1", at: since, version: 2, key: "tool:timeout:lookup" };
   reply(updated);

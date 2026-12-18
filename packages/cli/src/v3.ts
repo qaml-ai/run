@@ -40,6 +40,7 @@ export const commands = {
   get_session: "sessions get",
   delete_session: "sessions delete",
   get_session_deletion: "sessions deletion",
+  reset_session_models: "sessions reset-models",
   update_session_model: "sessions model",
   update_session_spend_limit: "sessions spend-limit",
   ensure_session_repo: "sessions repo",
@@ -95,6 +96,7 @@ const examples: Partial<Record<V3Operation, string>> = {
   create_session: "--agent help --key ticket-41 --idempotency-key ticket-41",
   list_models: "--include unavailable --provider azure --all",
   list_sessions: "--agent help --state queued --model-differs --limit 20 --all",
+  reset_session_models: "--model-differs --agent help --dry-run",
   update_session_model: "--model azure/gpt-6-luna --expected-model camelrun/default",
   update_session_spend_limit: "--spend-limit-usd 5 --expected-spend-limit-usd 2",
   send_message: '"Continue" --wait', start_run: '"Hello" --stream', run_stateless: '"Translate hello into Greek"',
@@ -232,7 +234,8 @@ export async function v3Command(argv: string[], io: Io): Promise<number> {
 
     // Keep page envelopes intact. Empty filtered pages can still have a continuation.
     const seen = new Set<string>();
-    if (cursor && query[cursor] !== undefined) seen.add(query[cursor]);
+    const page = body ?? query;
+    if (cursor && page[cursor] !== undefined) seen.add(String(page[cursor]));
     for (;;) {
       const { sessionToken: _, ...result } = await client.request(op, { params, query, body, idempotencyKey });
       if (op === "create_webhook") delete result.secret;
@@ -249,7 +252,7 @@ export async function v3Command(argv: string[], io: Io): Promise<number> {
       const next = pageCursor(op, cursor, String(result.nextCursor), "nextCursor");
       if (!next || seen.has(next)) throw new Error("Invalid or repeated nextCursor returned by camelRun");
       seen.add(next);
-      query[cursor] = next;
+      page[cursor] = next;
     }
     return 0;
   } catch (error) {

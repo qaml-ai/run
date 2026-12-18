@@ -169,8 +169,6 @@ For “Switch to the default model”, request
 the console count or `total` for all matching rows including channel tests.
 Use `list_sessions({ agent: "help", modelDiffers: true })` on hosted MCP or
 `camelrun v3 sessions list --agent help --model-differs --all`.
-Collect every page before changing models. Updates shrink the result set and
-can shift offset cursors. Use each row's stored `model` as `expectedModel`.
 
 The filter compares the session snapshot with its agent's current default by
 immutable agent ID, resolving aliases and account defaults on both sides.
@@ -178,6 +176,64 @@ Inherited and explicitly equal models match the default until the effective
 models diverge. Sessions without a surviving agent never qualify. Normal list
 visibility applies, including sessions being deleted until they leave the index.
 Run completion does not remove a session. Omit the flag or pass false for all models.
+
+### Switch sessions to their agents' default models
+
+Send one JSON body to `POST /v3/sessions/reset-models`. Choose either distinct
+session IDs (duplicates are counted once, keys aren't accepted) or
+`modelDiffers: true` with an optional agent ID or slug. The filter covers the
+same rows as the list's `total`, including channel tests. Both modes exclude
+system and pending sessions. Unknown fields and mixed selections return 400.
+
+```json
+{"ids":["agt_a","agt_b"]}
+```
+
+```json
+{"modelDiffers":true,"agent":"help","dryRun":true}
+```
+
+A preview reads the index only. `wouldSwitch` counts candidates before live
+checks. Omit `dryRun` to apply. A page with one change and one busy session returns
+
+```json
+{"requested":2,"matched":2,"switched":1,"wouldSwitch":0,"skipped":1,"failed":0,"skips":[{"id":"agt_b","reason":"session_busy"}],"failures":[],"nextCursor":null}
+```
+
+`requested` counts IDs examined on this page. `matched` counts differing sessions
+with a surviving agent. Each page snapshots current agent defaults. An omitted
+or `camelrun/default` model follows the account default. A later agent edit
+can make the session differ again. Equal effective models keep their stored value.
+The same idle check as PATCH skips running, queued and input-blocked sessions.
+A concurrent model change skips as `model_changed` and a session being deleted
+skips as `session_deleting`. If a migrated agent still has `modelNeedsChoosing`,
+its sessions skip as `model_required` even after PATCH sets a model. This matches
+session creation without an override. Malformed non-string models also skip,
+while null or omitted models normally follow the account default. These `model_required`
+sessions keep their overrides and do not count toward `wouldSwitch` in previews.
+The reserved filter `agent: "unassigned"` matches nothing. Use the immutable ID
+to target a legacy agent with that slug. History, key scope
+and other settings stay intact. Each write is independent. Check `failures`
+for errors such as `model_unavailable` and retry after resolving them.
+
+Team write access is required even for previews. Session tokens get 403.
+Missing, hidden and other teams' IDs all skip as `session_not_found`.
+Missing parents skip as `agent_not_found`, including after slug reuse.
+Repeating a successful reset skips `already_default` or finds no filter match.
+
+Each page examines up to 200 IDs to bound session calls and index writes.
+Repeat the same body with `cursor` set to `nextCursor` until null. This walks
+by ID as the filter shrinks. Start again without a cursor to revisit skips
+or apply a preview. List offsets are separate.
+
+Hosted MCP uses `reset_session_models` with the same body. TypeScript has
+`client.sessions.resetModels({ modelDiffers: true })` and Python has
+`client.reset_session_models(model_differs=True, dry_run=True)`.
+
+```sh
+camelrun v3 sessions reset-models --ids agt_a,agt_b --json
+camelrun v3 sessions reset-models --model-differs --agent help --dry-run --all --json
+```
 
 ## Runs and calls
 
@@ -504,6 +560,7 @@ MCP omits session tokens. The OpenAPI operation IDs match the tool names.
 | `GET /v3/sessions/{session}` | `get_session` | Get current settings and state |
 | `DELETE /v3/sessions/{session}` | `delete_session` | Start deletion |
 | `GET /v3/sessions/{session}/deletion` | `get_session_deletion` | Check deletion progress |
+| `POST /v3/sessions/reset-models` | `reset_session_models` | Switch idle sessions to their current agent models |
 | `PATCH /v3/sessions/{session}/model` | `update_session_model` | Change the model while idle |
 | `PATCH /v3/sessions/{session}/spend-limit` | `update_session_spend_limit` | Change the spend limit while idle |
 | `PUT /v3/sessions/{session}/repo` | `ensure_session_repo` | Ensure a repository exists |
