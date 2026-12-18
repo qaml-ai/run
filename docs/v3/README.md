@@ -4,7 +4,7 @@ An **agent** holds reusable instructions, a model, tools and other defaults. A *
 keeps the history and files for one person or job. Each prompt starts a **run** in that
 session. A run can make model and tool **calls**.
 
-[Moving from v2](migration.md) · [OpenAPI 3.1](openapi.json) · [All operations](#all-operations) · [MCP tools and CLI commands](cli-parity.md)
+[Moving from v2](migration.md) · [What still needs v2](migration.md#what-still-needs-v2) · [OpenAPI 3.1](openapi.json) · [All operations](#all-operations) · [MCP tools and CLI commands](cli-parity.md)
 
 ## Start a conversation
 
