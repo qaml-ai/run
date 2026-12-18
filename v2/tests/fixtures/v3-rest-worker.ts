@@ -7,6 +7,17 @@ import worker, { AgentDO as BaseAgent, TenantDO as BaseTenant } from "./obs-erro
 export * from "./obs-errors-calls-worker.ts";
 
 export class AgentDO extends BaseAgent {
+  async deleteOnEnsure() { this.ctx.storage.kv.put("fixture:delete-on-ensure", true); }
+
+  override async ensureAgentRepository() {
+    const repo = await super.ensureAgentRepository();
+    if (this.ctx.storage.kv.get("fixture:delete-on-ensure")) {
+      const { id, tenantId } = (this as unknown as Agent).requireConfig();
+      await this.beginDeletion({ v: 1, tenantId, agentId: id, instanceId: crypto.randomUUID(), requestedAt: Date.now(), keepRepo: true });
+    }
+    return repo;
+  }
+
   async raceLegacyInit(tenantId: string, id: string, late: boolean) {
     const init = () => this.initAgent({ id, tenantId, key: id, model: "mock/default" });
     if (late) {
@@ -181,6 +192,10 @@ export default {
     }
     if (action === "suspend") {
       await tenant.suspendAbuse("upload regression test", "fixture");
+      return Response.json({});
+    }
+    if (action.startsWith("delete-on-ensure:")) {
+      await (env.AGENT_DO.getByName(action.split(":")[1]!) as unknown as AgentDO).deleteOnEnsure();
       return Response.json({});
     }
     if (action.startsWith("deleting:")) {

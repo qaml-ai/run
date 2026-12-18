@@ -95,6 +95,10 @@ Keep the source outside the JSON supplied with `--data` or `--config`.
 | `get_run_artifacts` | `camelrun v3 runs artifacts <runId>` | Query | `--kind`, `--mount-path`, `--offset`, `--limit`, `--all` |
 | `cancel_run` | `camelrun v3 runs cancel <runId>` | Direct | Run status |
 
+`sessions message` and `sessions run` take `--files` as a JSON array of
+workspace references with `path`, `commit` (64 lowercase hex digits) and `contentType`.
+[Upload new content first](README.md#attach-files).
+
 ## Inputs missing from OpenAPI
 
 The [generated OpenAPI](openapi.json) omits some request body fields that the
@@ -102,10 +106,7 @@ CLI and server accept. Examples include the following.
 
 - Agent writes and `sessions create` accept configuration such as `--skills`,
   `--sandbox` and `--workspace`. `sessions create` also accepts `--prompt`.
-- `sessions message` and `sessions run` take `--files` as a JSON array of
-  workspace references with `path`, `commit` (64 lowercase hex digits) and `contentType`.
-  [Write new content first](migration.md#what-still-needs-v2). Both commands also
-  accept `--max-steps` to limit the number of steps in a run.
+- `sessions message` and `sessions run` accept `--max-steps` to limit the number of steps in a run.
 - `sessions import-history` accepts `--compaction` as JSON.
 - `runs stateless` takes `--images` as a JSON array with `mediaType` and base64 `data` per image.
 - `sessions schedule` takes `--run-at` (`runAt`) as an ISO timestamp or Unix milliseconds.

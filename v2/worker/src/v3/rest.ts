@@ -339,7 +339,7 @@ async function perform(c: Ctx, op: V3Operation, core: Core): Promise<Response> {
     const { REPO_WRITE_JSON_MAX_BYTES } = await import("../camelfs/write-size.ts");
     const { files } = await core.readOptionalJson<{ files?: unknown }>(c, true, REPO_WRITE_JSON_MAX_BYTES);
     const { uploadFiles } = await import("./upload.ts");
-    return c.json(await uploadFiles(c.env, tenant, auth, owner.id, files));
+    return c.json(await uploadFiles(c.env, owner.id, files));
   }
   const runId = c.req.param("runId");
   const calls = op === "list_calls" || op === "list_session_calls";
@@ -455,7 +455,6 @@ export async function handleV3(c: Ctx, op: V3Operation, core: Core) {
     return await perform(c, op, core);
   } catch (error) {
     if (!(error instanceof Error)) throw error;
-    if (op === "upload_files" && extractApiError(error)?.code === "agent_deleting") return toApiErrorResponse(error);
     return projectResponse(toApiErrorResponse(error));
   }
 }

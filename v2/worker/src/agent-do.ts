@@ -138,6 +138,9 @@ export class AgentDO extends DurableObject<Env> {
 
   private setupChain: Promise<unknown> = Promise.resolve();
   ensureAgentRepository(): ReturnType<typeof workspace.ensureAgentRepository> { return workspace.ensureAgentRepository(agent(this)); }
+  commitSessionUpload(puts: Parameters<typeof workspace.commitSessionUpload>[1]): Promise<string> {
+    return workspace.commitSessionUpload(agent(this), puts);
+  }
   protected createReservedLineage(): Promise<{ lineage: string; defaultRef: string; commit: string }> { return workspace.createReservedLineage(agent(this)); }
   ensureAgentLineage(): Promise<{ lineage: string; branch: string }> { return workspace.ensureAgentLineage(agent(this)); }
   private syncWorkspaceAccess(lineage: string): Promise<void> { return workspace.syncWorkspaceAccess(agent(this), lineage); }

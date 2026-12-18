@@ -34,11 +34,16 @@ test("approval names normalize channel text without treating an ID as a display 
 });
 
 test("the 32 MiB repository write limit includes metadata, JSON escaping and UTF-8 bytes", () => {
-  const put = { path: "uploads/id/test.txt", content: "é\n" };
+  const put = { path: "uploads/id/test.txt", content: "é" + "\n".repeat(512) };
   const write = { ref: "refs/heads/main", holder: "agt_test", author: "tenant:test", puts: [put] };
   put.content += "x".repeat(REPO_WRITE_JSON_MAX_BYTES - Buffer.byteLength(JSON.stringify(write)));
   assertRepoWriteSize(write);
   put.content += "x";
+  assert.throws(() => assertRepoWriteSize(write), { status: 413, code: "request_too_large" });
+});
+
+test("the RPC guard counts both bytes of each code unit of a mixed-width string", () => {
+  const write = { ref: "main", puts: [{ path: "uploads/id/a", content: "x".repeat(16 * 1024 * 1024) + "界" }] };
   assert.throws(() => assertRepoWriteSize(write), { status: 413, code: "request_too_large" });
 });
 
@@ -283,6 +288,7 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
     const note = { name: "a.txt", text: "héllo" };
     for (const invalid of [
       ...["", ".", "..", "../a", "a/b", "a\\b", "a\n", "a\0", "é".repeat(128)].map(name => ({ name, text: "" })),
+      ...["A===", "YR==", "YWJ=", "YW=J", "YQ", "YW-_"].map(base64 => ({ name: "bad", base64 })),
       { name: "missing" }, { ...note, base64: "YQ==" }, { name: "bad", base64: "YQ==!" },
       { ...note, text: "\ud800" }, { ...note, text: "\udfff" }, { ...note, contentType: "a/" + "b".repeat(254) },
       { ...note, contentType: "text/plain\r" },
@@ -324,6 +330,35 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
     await scoped.rejects(403, "tenant_suspended", path, "POST", { files: [note] });
   });
 
+  await t.test("mixed Unicode crosses the Worker and lineage RPCs without widening a whole large file", async () => {
+    const { api, rejects } = await tenant();
+    const session = await api("/v3/sessions", "POST", { key: "mixed-width" });
+    const path = `/v3/sessions/${session.id}/files`;
+    const batch = (bytes: number) => ({ files: [{ name: "mixed.txt", text: "x".repeat(bytes) + "界" }] });
+    const offset = 20 * 1024 * 1024;
+    const { files: [ref] } = await api(path, "POST", batch(offset));
+    const { repoId } = await api(`/v2/agents/${session.id}/repo`, "PUT", {});
+    const query = new URLSearchParams({ at: ref.commit, path: ref.path, offset: String(offset - 1), limit: "4" });
+    const read = await api(`/v2/repos/${repoId}/files?${query}`);
+    assert.equal(read.size, offset + 3);
+    assert.equal(read.content, "x界");
+    // The HTTP JSON still fits. Both UTF-16 and UTF-8 base64 would overflow the RPC.
+    await rejects(413, "request_too_large", path, "POST", batch(24 * 1024 * 1024));
+    assert.equal((await api(`/v2/repos/${repoId}`)).commit, ref.commit);
+  });
+
+  await t.test("deletion during repository resolution wins before the write is dispatched", async () => {
+    const { api, rejects, control } = await tenant();
+    const session = await api("/v3/sessions", "POST", { key: "race-upload" });
+    const path = `/v3/sessions/${session.id}/files`;
+    const body = { files: [{ name: "note.txt", text: "test" }] };
+    const { files: [first] } = await api(path, "POST", body);
+    const { repoId } = await api(`/v2/agents/${session.id}/repo`, "PUT", {});
+    await control(`delete-on-ensure:${session.id}`);
+    await rejects(409, "session_deleting", path, "POST", body);
+    assert.equal((await api(`/v2/repos/${repoId}`)).commit, first.commit);
+  });
+
   await t.test("deletion stops uploads to an existing repository even with keepRepo", async () => {
     const { api, rejects, control } = await tenant();
     for (const keepRepo of [false, true]) {
@@ -332,7 +367,7 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
       const body = { files: [{ name: "note.txt", text: "test" }] };
       await api(path, "POST", body);
       await control(`deleting:${session.id}:${keepRepo}`);
-      await rejects(409, "agent_deleting", path, "POST", body);
+      await rejects(409, "session_deleting", path, "POST", body);
     }
   });
 

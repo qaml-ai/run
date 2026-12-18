@@ -275,7 +275,9 @@ for pictures. Media types can be up to 255 characters.
 
 Send 1–20 files. Both the REST request and the repository write must fit in
 32 MiB of JSON each, including generated paths and commit metadata in the write.
-Text stays UTF-8. Base64 expands binary files by about a third, so a CLI batch
+The serialized write must also fit in one 32 MiB RPC. Mixed Unicode text uses
+UTF-8 base64 when that is smaller than sending a two-byte string.
+Base64 expands binary files by about a third, so a CLI batch
 must be smaller than 24 MiB before encoding. Hosted MCP also limits the entire
 JSON-RPC message to 8 MiB. Uploads require the same permission as starting a run and
 respect the session's read-only workspace paths.
