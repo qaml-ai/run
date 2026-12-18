@@ -54,6 +54,7 @@ export const fields: Partial<Record<string, Fields>> = {
     channel: "text", personId: "text", person: "text", email: "text",
   },
   delete_session: { keepRepo: "boolean" },
+  reset_session_models: { ids: "list", modelDiffers: "boolean", agent: "text", dryRun: "boolean", cursor: "text" },
   update_session_model: { model: "text", expectedModel: "text", keyScope: "text" },
   update_session_spend_limit: { spendLimitUsd: "number", expectedSpendLimitUsd: "number" },
   send_message: run, start_run: run,

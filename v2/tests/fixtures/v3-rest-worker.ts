@@ -23,6 +23,11 @@ export class AgentDO extends BaseAgent {
     return result;
   }
 
+  override async updateModelIfIdle(...args: Parameters<BaseAgent["updateModelIfIdle"]>) {
+    if (args[1] === "mock/refuse-reset") throw apiError("model_unavailable", "Fixture refused model");
+    return super.updateModelIfIdle(...args);
+  }
+
   async emitSessionEvent() {
     (this as unknown as Agent).recordAndBroadcastEvent(null, "agent.updated", { agentId: "agt_fixture" });
   }

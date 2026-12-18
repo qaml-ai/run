@@ -40,6 +40,14 @@ class _Operations(Generic[_Result]):
                 headers["Idempotency-Key"] = retry_key
         return self._request(method, path, json=options, headers=headers)
 
+    def list_models(self, **options: Any) -> _Result:
+        return self._send("GET", "/v3/models", options)
+
+    def get_model(self, model_id: str, **options: Any) -> _Result:
+        for part in model_id.split("/"):
+            _segment(part)
+        return self._send("GET", f"/v3/models/{b.seg(model_id)}", options)
+
     def create_agent(self, slug: str, **options: Any) -> _Result:
         return self._send("POST", "/v3/agents", dict(options, slug=slug))
 
@@ -77,6 +85,10 @@ class _Operations(Generic[_Result]):
 
     def get_session_deletion(self, session: str) -> _Result:
         return self._send("GET", f"/v3/sessions/{_segment(session)}/deletion", {})
+
+    def reset_session_models(self, **options: Any) -> _Result:
+        """Pass ids or model_differs=True with optional agent. Use dry_run=True to preview."""
+        return self._send("POST", "/v3/sessions/reset-models", options)
 
     def update_session_model(self, session: str, **options: Any) -> _Result:
         return self._send("PATCH", f"/v3/sessions/{_segment(session)}/model", options)

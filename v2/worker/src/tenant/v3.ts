@@ -191,6 +191,45 @@ export async function getV3Session(t: Tenant, idOrKey: string) {
   return row ? { ...session(row), requestHash: row.v3_request_hash } : null;
 }
 
+function effectiveModelSql(args: string[], defaultModel: string) {
+  const fallback = args.push(defaultModel);
+  const aliases = Object.entries({ ...VIRTUAL_MODEL_ALIASES, "camelrun/default": defaultModel })
+    .map(([key, value]) => `WHEN ?${args.push(key)} THEN ?${args.push(value)}`).join(" ");
+  return (column: string) => {
+    const model = `trim(${column}, ${whitespace})`;
+    return `CASE ${model} ${aliases} ELSE COALESCE(NULLIF(${model}, ''), ?${fallback}) END`;
+  };
+}
+
+// Snapshot the current parent by immutable ID and the raw session model for the idle CAS.
+// Page by ID, since every successful write removes a row from the filter.
+export function sessionModelTargets(t: Tenant, opts: { ids?: string[]; agent?: string; cursor?: string }) {
+  const { defaultModel } = starterModelSettings(t, requireProfile(t));
+  const args = [opts.cursor ?? ""];
+  const effective = effectiveModelSql(args, defaultModel);
+  const model = "json_extract(d.config_json, '$.model')";
+  const differs = `${effective("s.model")} <> ${effective(model)}`;
+  const visibleSession = "s.v3_pending IS NULL AND s.v3_system=0";
+  const id = opts.ids ? "i.value" : "s.id";
+  const source = opts.ids
+    ? `FROM json_each(?${args.push(JSON.stringify(opts.ids))}) i LEFT JOIN agents_index s ON s.id=i.value AND ${visibleSession}
+       LEFT JOIN definitions d ON s.v3_agent_id=d.v3_id`
+    : sessionSource;
+  const where = [`${id}>?1`];
+  if (!opts.ids) {
+    where.push(visibleSession, "d.v3_id IS NOT NULL", differs);
+    if (opts.agent) where.push(`d.v3_id=?${args.push(findAgent(t, opts.agent)?.v3_id ?? "")}`);
+  }
+  // One AgentDO call per candidate plus index sync. Use the directory page size to bound fan-out.
+  const rows = t.ctx.storage.sql.exec<{
+    id: string; model: string | null; target: string | null; parent: string | null; differs: number;
+  }>(`SELECT ${id} AS id, s.model, ${model} AS target, d.v3_id AS parent, ${differs} AS differs
+      ${source} WHERE ${where.join(" AND ")} ORDER BY ${id} LIMIT 201`, ...args).toArray();
+  const more = rows.length > 200;
+  if (more) rows.pop();
+  return { rows, defaultModel, nextCursor: more ? rows.at(-1)!.id : null };
+}
+
 export async function listV3Sessions(t: Tenant, opts: V3ListOptions) {
   const { defaultModel } = starterModelSettings(t, requireProfile(t));
   const now = Date.now();
@@ -243,13 +282,7 @@ export async function listV3Sessions(t: Tenant, opts: V3ListOptions) {
   // Compare the snapshot with the current parent by immutable ID. Resolve both sides
   // like agentListMapper, including the tenant default and virtual aliases.
   if (opts.modelDiffers) {
-    const fallback = args.push(defaultModel);
-    const aliases = Object.entries({ ...VIRTUAL_MODEL_ALIASES, "camelrun/default": defaultModel })
-      .map(([key, value]) => `WHEN ?${args.push(key)} THEN ?${args.push(value)}`).join(" ");
-    const effective = (column: string) => {
-      const model = `trim(${column}, ${whitespace})`;
-      return `CASE ${model} ${aliases} ELSE COALESCE(NULLIF(${model}, ''), ?${fallback}) END`;
-    };
+    const effective = effectiveModelSql(args, defaultModel);
     if (parent) {
       const { model } = JSON.parse(parent.config_json) as AgentUpsertInput;
       const current = requestsDefaultModel(model) ? defaultModel : concreteModelId(model, t.env);

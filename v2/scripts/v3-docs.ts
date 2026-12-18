@@ -44,6 +44,7 @@ const bucketMs = { ...int, minimum: 1, maximum: Number.MAX_SAFE_INTEGER, default
   description: "Width in milliseconds, starting at since. Request at most 288 time buckets." };
 const slotGroup = { ...text, enum: ["tenant", "agent"] };
 const webhookEvents = { ...list(text), type: ["array", "null"] };
+const modelOutcome = list(object({ id: text, reason: text }, "id", "reason"));
 const schemas = {
   Model: object({
     id: text, provider: text, modelId: text, aliases: list(text), reasoning: flag, contextWindow: nullableInt,
@@ -214,6 +215,16 @@ const operations: Record<V3Operation, Operation> = {
   get_session: { summary: "Get current settings and state", result: ref("Session") },
   delete_session: { summary: "Start deletion", query: { keepRepo: flag }, result: ref("Deletion") },
   get_session_deletion: { summary: "Check deletion progress", result: ref("Deletion") },
+  reset_session_models: {
+    summary: "Switch idle sessions to their current agent models",
+    body: { oneOf: [
+      { ...object({ ids: { ...list(text), minItems: 1 }, dryRun: flag, cursor: text }, "ids"), additionalProperties: false },
+      { ...object({ modelDiffers: { const: true }, agent: agentRef, dryRun: flag, cursor: text }, "modelDiffers"), additionalProperties: false },
+    ] },
+    result: object({ requested: count, matched: count, switched: count, wouldSwitch: count, skipped: count, failed: count,
+      skips: modelOutcome, failures: modelOutcome, nextCursor: cursor },
+      "requested", "matched", "switched", "wouldSwitch", "skipped", "failed", "skips", "failures", "nextCursor"),
+  },
   update_session_model: { summary: "Change the model while idle", body: object({ model: text, expectedModel: text }, "model", "expectedModel") },
   update_session_spend_limit: {
     summary: "Change the spend limit while idle",
@@ -285,7 +296,7 @@ for (const operationId of Object.keys(v3Routes) as V3Operation[]) {
   }
   (paths[path] ??= {})[method.toLowerCase()] = {
     operationId, summary, parameters,
-    ...(body && { requestBody: { required: !!body.required || body === defaults, ...content(body) } }),
+    ...(body && { requestBody: { required: !!body.required || !!body.oneOf || body === defaults, ...content(body) } }),
     responses: {
       "2XX": { description: "Success", ...response },
       default: { description: "Request failed", ...content(ref("Error")) },

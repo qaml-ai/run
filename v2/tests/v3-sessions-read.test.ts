@@ -177,6 +177,40 @@ test("v3 session search, counts and last run agree with the tenant directory", {
   assert.equal(changed.total, 4);
   assert.equal(changed.counts.total, 3);
 
+  const reset = (body: object, status = 200) => api("/v3/sessions/reset-models", "POST", body, status);
+  for (const body of [{}, { ids: [] }, { ids: [1] }, { ids: [" "] }, { ids: [a.id], agent: "support" },
+    { ids: [a.id], modelDiffers: true }, { modelDiffers: false }, { modelDiffers: true, dryRun: "true" },
+    { modelDiffers: true, extra: true }, { modelDiffers: true, agent: "" }]) await reset(body, 400);
+  await api("/v3/sessions/reset-models?agent=models", "POST", { modelDiffers: true }, 400);
+  const preview = await reset({ modelDiffers: true, agent: "models", dryRun: true });
+  assert.equal(preview.wouldSwitch, 3);
+  assert.equal(preview.switched, 0);
+  assert.equal((await list(differing)).total, 3);
+  const bulk = await mcp.call("reset_session_models", { modelDiffers: true, agent: "models" });
+  assert.equal(bulk.json.switched, 3);
+  assert.equal((await list(differing)).total, 0);
+  assert.equal((await reset({ modelDiffers: true, agent: "models" })).requested, 0);
+  const deleted = first.sessions[0].id;
+  const ids = [a.id, b.id, a.id, deleted, "unknown"];
+  const mixed = await reset({ ids });
+  assert.equal(mixed.requested, 4);
+  assert.equal(mixed.matched, 2);
+  assert.equal(mixed.switched, 1);
+  assert.equal(mixed.skipped, 3);
+  assert.deepEqual(Object.fromEntries(mixed.skips.map((x: any) => [x.id, x.reason])), {
+    [deleted]: "agent_not_found", [b.id]: "session_busy", unknown: "session_not_found",
+  });
+  assert.equal((await reset({ ids: [a.id] })).skips[0].reason, "already_default");
+  const missing = Array.from({ length: 201 }, (_, i) => "unknown-" + i);
+  const chunk = await reset({ ids: missing });
+  assert.equal(chunk.skipped, 200);
+  assert.ok(chunk.nextCursor);
+  assert.equal((await reset({ ids: missing, cursor: chunk.nextCursor })).requested, 1);
+  await api("/v3/agents/models", "PATCH", { model: "camelrun/default" });
+  const all = await reset({ modelDiffers: true });
+  assert.ok(all.switched >= 5);
+  assert.deepEqual((await list("modelDiffers=true")).sessions.map((s: any) => s.id), [b.id]);
+
   await api("/v2/users/customer", "DELETE");
   assert.equal((await list("email=one@example.org")).total, 0);
   assert.equal((await list("personId=customer")).total, 0);
