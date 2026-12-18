@@ -24,20 +24,22 @@ export async function resetSessionModels(env: Env, tenant: ReturnType<typeof get
   const skips: { id: string; reason: string }[] = [];
   const failures: typeof skips = [];
   let switched = 0, wouldSwitch = 0;
-  await mapWithConcurrency(rows, 6, async ({ id, model, target, parent, differs }) => {
-    if (model === null || !parent || !differs) {
-      skips.push({ id, reason: model === null ? "session_not_found" : !parent ? "agent_not_found" : "already_default" });
-      return;
-    }
+  await mapWithConcurrency(rows, 6, async ({ id, model, target, parent, differs, needsChoice }) => {
+    const selected = typeof target === "string" ? target.trim() : "";
+    // A migrated definition with no replacement model cannot inherit the account default.
+    if (model === null) return skips.push({ id, reason: "session_not_found" });
+    if (!parent) return skips.push({ id, reason: "agent_not_found" });
+    if (needsChoice && !selected) return skips.push({ id, reason: "model_required" });
+    if (!differs) return skips.push({ id, reason: "already_default" });
     if (dryRun) { wouldSwitch++; return; }
     try {
-      const follow = requestsDefaultModel(target);
-      const result = await getAgentStub(env, id).updateModelIfIdle(follow ? defaultModel : target!.trim(), model, undefined, follow);
+      const follow = requestsDefaultModel(selected);
+      const result = await getAgentStub(env, id).updateModelIfIdle(follow ? defaultModel : selected, model, undefined, follow);
       if (result.changed) switched++;
       else skips.push({ id, reason: "already_default" });
     } catch (error) {
       const reason = v3ErrorCode(extractApiError(error)?.code ?? "internal_error");
-      (reason === "session_busy" || reason === "model_changed" ? skips : failures).push({ id, reason });
+      (["session_busy", "session_deleting", "model_changed"].includes(reason) ? skips : failures).push({ id, reason });
     }
   });
   return { requested: rows.length, matched: rows.filter(r => r.parent && r.differs).length,

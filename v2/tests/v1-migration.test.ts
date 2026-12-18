@@ -161,6 +161,31 @@ test("v1 account migration: claims once at sign-in, merges, links, caps grants, 
     assert.equal(await notice(first.apiKey), null, "the banner shows once");
   });
 
+  await t.test("bulk resets preserve overrides on migrated definitions awaiting a model choice", async () => {
+    const { apiKey, tenantId } = await json<Login>(await login({
+      provider: "google", externalId: "g-alice", email: "alice@example.com", login: "alice@example.com",
+    }));
+    const headers = { Authorization: `Bearer ${apiKey}` };
+    const post = async (path: string, body: object, status = 200) =>
+      json<Record<string, any>>(await call("/v3/" + path, { headers, body }), status);
+    await post("agents", { slug: "ordinary" }, 201);
+    const model = "anthropic/claude-haiku-5-5";
+    const migrated = await post("sessions", { agent: "old-model", model }, 201);
+    for (const filter of [false, true]) {
+      const normal = await post("sessions", { agent: "ordinary", model }, 201);
+      const selection = filter ? { modelDiffers: true } : { ids: [migrated.id, normal.id] };
+      for (const dryRun of [true, false]) {
+        const result = await post("sessions/reset-models", { ...selection, dryRun });
+        assert.deepEqual(result.skips, [{ id: migrated.id, reason: "model_required" }]);
+        assert.equal(result.wouldSwitch, dryRun ? 1 : 0);
+        assert.equal(result.switched, dryRun ? 0 : 1);
+        const { agents } = await state(tenantId);
+        assert.equal(agents.find(a => a.id === migrated.id)?.model, model);
+        assert.equal(agents.find(a => a.id === normal.id)?.model, dryRun ? model : "camelrun/default");
+      }
+    }
+  });
+
   await t.test("merges into an existing v2 tenant without overwriting its agents; GitHub starter credit blocks the v1 grant", async () => {
     const existing = await json<Login>(await login({ provider: "github", externalId: "777", email: "dave@example.com", login: "dave-gh" }, "off"));
     assert.equal(existing.created, true);

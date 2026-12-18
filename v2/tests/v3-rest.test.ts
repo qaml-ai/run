@@ -851,11 +851,13 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
     const { api } = await tenant();
     const agent = await api("/v3/agents", "POST", { slug: "bulk", model: "mock/default" });
     const create = (model: string) => api("/v3/sessions", "POST", { agent: agent.id, model });
+    const deleting = await create("mock/deleting");
     const refused = await create("mock/refuse-reset");
     await create("mock/other");
     const result = await api("/v3/sessions/reset-models", "POST", { modelDiffers: true, agent: agent.id });
     assert.equal(result.switched, 1);
     assert.equal(result.failed, 1);
+    assert.deepEqual(result.skips, [{ id: deleting.id, reason: "session_deleting" }]);
     assert.deepEqual(result.failures, [{ id: refused.id, reason: "model_unavailable" }]);
   });
 

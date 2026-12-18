@@ -2,13 +2,13 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { agentBindings } from "./helpers/agent-bindings.ts";
 import { createMcpClient } from "./helpers/mcp-client.ts";
 import { until } from "./helpers/run-report.ts";
 import { startAgentWorker } from "./helpers/test-worker.ts";
 
-test("v3 session search, counts and last run agree with the tenant directory", { timeout: 90_000 }, async t => {
+async function sessionClient(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), "v3-session-reads-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const worker = await startAgentWorker(dir, {
@@ -34,6 +34,11 @@ test("v3 session search, counts and last run agree with the tenant directory", {
     return result;
   }
   const list = (q = "") => api("/v3/sessions?" + q);
+  return { api, list, mcp };
+}
+
+test("v3 session search, counts and last run agree with the tenant directory", { timeout: 90_000 }, async t => {
+  const { api, list, mcp } = await sessionClient(t);
   await api("/v3/agents", "POST", { slug: "support", model: "mock/default", builtins: ["human"] });
   const open = (key: string) => api("/v3/sessions", "POST", { key, agent: "support" });
   const a = await open("case_11");
@@ -214,4 +219,48 @@ test("v3 session search, counts and last run agree with the tenant directory", {
   await api("/v2/users/customer", "DELETE");
   assert.equal((await list("email=one@example.org")).total, 0);
   assert.equal((await list("personId=customer")).total, 0);
+});
+
+test("the reserved unassigned filter never resolves a legacy definition slug", async t => {
+  const { api, list } = await sessionClient(t);
+  await api("/v2/definitions/unassigned", "PUT", { model: "mock/default" });
+  const { id, agentId } = await api("/v3/sessions", "POST", { agent: "unassigned", model: "mock/other" });
+  const reset = (agent: string) => api("/v3/sessions/reset-models", "POST", { modelDiffers: true, agent });
+  assert.equal((await list("agent=unassigned&modelDiffers=true")).total, 0);
+  assert.equal((await reset("unassigned")).requested, 0);
+  assert.equal((await api("/v3/sessions/" + id)).model, "mock/other");
+  assert.equal((await reset(agentId)).switched, 1);
+  assert.equal((await api("/v3/sessions/" + id)).model, "mock/default");
+});
+
+test("model reset walks a shrinking filter past a busy first-page session", { timeout: 120_000 }, async t => {
+  const { api, list } = await sessionClient(t);
+  const { id: agent } = await api("/v3/agents", "POST", { slug: "paged", builtins: ["human"] });
+  const ids: string[] = [];
+  for (let batch = 0; batch < 34; batch++) {
+    const sessions = await Promise.all(Array.from({ length: 6 }, () =>
+      api("/v3/sessions", "POST", { agent, model: "mock/other" })));
+    ids.push(...sessions.map(s => s.id));
+  }
+  ids.sort();
+  const busy = ids[0]!;
+  const run = await api("/v3/sessions/" + busy + "/runs", "POST", {
+    prompt: 'Choose [CALL:ask_human {"question":"A or B?"}]', wait: true,
+  });
+  assert.equal(run.status, "input_required");
+  const filter = "agent=" + agent + "&modelDiffers=true&order=id&limit=200";
+  const matches = async () => (await list(filter)).sessions.map((s: { id: string }) => s.id);
+  const reset = (cursor?: string) => api("/v3/sessions/reset-models", "POST", { agent, modelDiffers: true, cursor });
+  assert.equal((await list(filter)).total, ids.length);
+  const first = await reset();
+  assert.deepEqual(first.skips, [{ id: busy, reason: "session_busy" }]);
+  assert.equal(first.switched, 199);
+  assert.equal(first.nextCursor, ids[199]);
+  assert.deepEqual(await matches(), [busy, ...ids.slice(200)]);
+  const last = await reset(first.nextCursor);
+  assert.equal(last.switched, 4);
+  assert.equal(last.requested, 4);
+  assert.equal(last.nextCursor, null);
+  assert.deepEqual(await matches(), [busy]);
+  assert.equal((await reset()).switched, 0);
 });

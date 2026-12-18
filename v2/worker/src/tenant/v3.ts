@@ -205,6 +205,8 @@ function effectiveModelSql(args: string[], defaultModel: string) {
 // Page by ID, since every successful write removes a row from the filter.
 export function sessionModelTargets(t: Tenant, opts: { ids?: string[]; agent?: string; cursor?: string }) {
   const { defaultModel } = starterModelSettings(t, requireProfile(t));
+  // Unassigned sessions have no parent to differ from, even if a v2 slug shadows the filter.
+  if (opts.agent === UNASSIGNED) return { rows: [], defaultModel, nextCursor: null };
   const args = [opts.cursor ?? ""];
   const effective = effectiveModelSql(args, defaultModel);
   const model = "json_extract(d.config_json, '$.model')";
@@ -222,8 +224,11 @@ export function sessionModelTargets(t: Tenant, opts: { ids?: string[]; agent?: s
   }
   // One AgentDO call per candidate plus index sync. Use the directory page size to bound fan-out.
   const rows = t.ctx.storage.sql.exec<{
-    id: string; model: string | null; target: string | null; parent: string | null; differs: number;
-  }>(`SELECT ${id} AS id, s.model, ${model} AS target, d.v3_id AS parent, ${differs} AS differs
+    id: string; model: string | null; target: string | null; parent: string | null; differs: number; needsChoice: number;
+  }>(`SELECT ${id} AS id, s.model, d.v3_id AS parent, ${differs} AS differs,
+      CASE WHEN json_type(d.config_json, '$.model')='text' THEN ${model} END AS target,
+      (length(json_extract(d.config_json, '$.modelNeedsChoosing')) > 0
+        OR json_type(d.config_json, '$.model') NOT IN ('null','text')) IS TRUE AS needsChoice
       ${source} WHERE ${where.join(" AND ")} ORDER BY ${id} LIMIT 201`, ...args).toArray();
   const more = rows.length > 200;
   if (more) rows.pop();

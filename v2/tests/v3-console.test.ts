@@ -18,7 +18,8 @@ test("console proxy enforces the v3 route allowlist and mutation checks", async 
     V2: { async fetch(req: Request) {
       assert.ok(req.headers.get("Authorization") === "Bearer " + apiKey);
       assert.ok(!req.headers.has("Cookie") && !req.headers.has("X-Admin-Key"));
-      if (req.method === "POST") assert.deepEqual(await req.json(), { sql: "SELECT 1" });
+      if (req.method === "POST") assert.deepEqual(await req.json(),
+        req.url.endsWith("/sessions/reset-models") ? { modelDiffers: true } : { sql: "SELECT 1" });
       forwarded.push(req.method + " " + req.url);
       return new Response(null);
     } },
@@ -61,6 +62,12 @@ test("console proxy enforces the v3 route allowlist and mutation checks", async 
   assert.equal((await send("POST", "models")).status, 405);
   assert.equal((await send("GET", "models/a%2F..%2Fb")).status, 400);
   assert.deepEqual(forwarded, []);
+  const reset = "/v3/sessions/reset-models";
+  const response = await ingress.fetch(new Request(ORIGIN + "/console" + reset, {
+    method: "POST", headers, body: JSON.stringify({ modelDiffers: true }),
+  }), env);
+  assert.equal(response.status, 200);
+  assert.equal(forwarded.pop(), "POST " + ORIGIN + reset);
   for (const path of ["models?q=hello&keyScope=research", "models/azure%2Fgpt-6-luna"]) {
     assert.equal((await send("GET", path)).status, 200);
     assert.equal(forwarded.pop(), "GET " + ORIGIN + "/v3/" + path);

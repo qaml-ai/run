@@ -205,7 +205,12 @@ with a surviving agent. Each page snapshots current agent defaults. An omitted
 or `camelrun/default` model follows the account default. A later agent edit
 can make the session differ again. Equal effective models keep their stored value.
 The same idle check as PATCH skips running, queued and input-blocked sessions.
-A concurrent session model change yields `model_changed`. History, key scope
+A concurrent model change skips as `model_changed` and a session being deleted
+skips as `session_deleting`. Migrated agents awaiting a model choice have no
+usable default. Their sessions keep their overrides and skip as `model_required`
+even in previews, where they do not count toward `wouldSwitch`.
+The reserved filter `agent: "unassigned"` matches nothing. Use the immutable ID
+to target a legacy agent with that slug. History, key scope
 and other settings stay intact. Each write is independent. Check `failures`
 for errors such as `model_unavailable` and retry after resolving them.
 

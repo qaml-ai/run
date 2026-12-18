@@ -24,6 +24,7 @@ export class AgentDO extends BaseAgent {
   }
 
   override async updateModelIfIdle(...args: Parameters<BaseAgent["updateModelIfIdle"]>) {
+    if (args[1] === "mock/deleting") throw apiError("agent_deleting", "Fixture deleting session");
     if (args[1] === "mock/refuse-reset") throw apiError("model_unavailable", "Fixture refused model");
     return super.updateModelIfIdle(...args);
   }
