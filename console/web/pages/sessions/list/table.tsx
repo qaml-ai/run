@@ -10,12 +10,13 @@ import { useSessionPreviews } from "@/lib/client/sessions";
 import { navigate } from "@/lib/router";
 import { formatAgo, formatElapsed } from "@/lib/time-words";
 import { cn } from "@/lib/utils";
+import { HandedOffDot } from "../handed-off";
 import { sessionHref } from "../links";
 import { readSentRuns, SentRunScope } from "../session/sent-runs";
-import { lastActivity, lastRunFailed, sessionStatus } from "../model";
+import { lastActivity, lastRunFailed, lastRunHandedOff, sessionStatus } from "../model";
 
 /** Mock F's heads: Figtree 12/16, muted, sentence case, over the console's Silkscreen (set inline, hence !important). */
-function Head({ className, ...props }: ComponentProps<typeof TableHead>) {
+export function Head({ className, ...props }: ComponentProps<typeof TableHead>) {
   return <TableHead className={cn("!font-sans text-xs/4 font-medium tracking-normal normal-case", className)} {...props} />;
 }
 
@@ -56,6 +57,12 @@ function LastActivityCell({ session, now }: { session: Session; now: number }) {
         <>
           <span aria-hidden="true" className="text-placeholder mx-1.5">·</span>
           <StatusDot tone="error"><span className="sr-only">Latest run </span>Failed</StatusDot>
+        </>
+      )}
+      {lastRunHandedOff(session) && (
+        <>
+          <span aria-hidden="true" className="text-placeholder mx-1.5">·</span>
+          <HandedOffDot><span className="sr-only">Latest run </span>Handed off</HandedOffDot>
         </>
       )}
     </span>
@@ -143,7 +150,7 @@ export function SessionsTable({ sessions, previews, now, footer }: {
       {/*
         Fixed layout: the columns keep their widths whatever the rows hold, so a filter never shifts them. From 1100 wide,
         Session takes half the table; the others take a share of it, which at 1100 is just their longest words ("Waiting
-        for an answer", the longest agent name, "59 min ago · Failed"), and below that they keep those widths. The words
+        for an answer", the longest agent name, "59 min ago · Handed off"), and below that they keep those widths. The words
         carry their own gap, so their right padding is small.
       */}
       <Table className="table-fixed">
@@ -152,7 +159,7 @@ export function SessionsTable({ sessions, previews, now, footer }: {
             <Head>Session</Head>
             <Head className="hidden w-[142px] pr-1 sm:table-cell min-[1100px]:w-[17.5%]">Status</Head>
             <Head className="hidden w-[102px] pr-1 lg:table-cell min-[1100px]:w-[12.5%]">Agent</Head>
-            <Head numeric className="w-[163px] min-[1100px]:w-[20%]">Last activity</Head>
+            <Head numeric className="w-[190px] min-[1100px]:w-[20%]">Last activity</Head>
           </TableRow>
         </TableHeader>
         <TableBody>

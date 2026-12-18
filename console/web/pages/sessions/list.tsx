@@ -10,7 +10,7 @@ import type { Session } from "@/lib/client/types";
 import { navigate, useSearch } from "@/lib/router";
 import { formatCount } from "@/lib/time-words";
 import { cn } from "@/lib/utils";
-import { countShows, filterSessions, sessionStatus, type Show } from "./model";
+import { countShows, filterSessions, knowsHandoffs, knowsStates, lastRunHandedOff, sessionStatus, type Show } from "./model";
 import { countSessions, listHref, listWindow, readParams, type ListParams, type ListWindow } from "./list/params";
 import { useFilteredSessions, useWindowSessions } from "./list/reads";
 import { sessionHref } from "./links";
@@ -26,6 +26,7 @@ const STATUS_EMPTY: Record<Exclude<Show, "all">, string> = {
   waiting: "Nothing is waiting for an answer.",
   queued: "Nothing is queued right now.",
   failed: "No session's latest run failed.",
+  "handed-off": "No session's latest run ended in a handoff.",
   idle: "Every session is busy right now.",
 };
 /** The same, when an agent, a window or a search already narrowed the list: it's these sessions, not every one. */
@@ -34,6 +35,7 @@ const STATUS_EMPTY_SCOPED: Record<Exclude<Show, "all">, string> = {
   waiting: "None of these sessions are waiting for an answer.",
   queued: "None of these sessions are queued.",
   failed: "None of these sessions had a failed latest run.",
+  "handed-off": "None of these sessions were handed off.",
   idle: "None of these sessions are idle.",
 };
 
@@ -156,7 +158,13 @@ export function SessionsListPage() {
       {!!all?.length && <RenamedNote onDismiss={() => searchRef.current?.focus()} />}
       <SearchBox value={text} onChange={type} inputRef={searchRef} />
       <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
-        <StatusTabs show={show} counts={counts} onChange={value => set({ show: value })} />
+        <StatusTabs
+          show={show}
+          counts={counts}
+          handoffs={!!all && knowsHandoffs(all)}
+          states={!!all && knowsStates(all)}
+          onChange={value => set({ show: value })}
+        />
         <AgentMenu agent={agent} slugs={slugs} onChange={value => set({ agent: value })} />
       </div>
       <div className="text-muted-foreground mt-1.5 flex min-h-10 flex-wrap items-center gap-y-1 py-1.5 text-[13px]/5">
@@ -257,6 +265,11 @@ function statusLine({ rows, needle, remoteSearch, show, agent, period }: {
       ? "1 session waiting for an answer. Its run is paused on an approval or a question. Open it to answer it here."
       : `${formatCount(n)} sessions waiting for an answer, oldest first. Each run is paused on an approval or a question. Open one to answer it here.`;
   }
+  if (show === "handed-off" && n) {
+    return n === 1
+      ? "1 session handed off. Its latest run passed the conversation to your team."
+      : `${formatCount(n)} sessions handed off, most recent first. Each one's latest run passed the conversation to your team.`;
+  }
   if (!n) return "";
   if (show === "running") return "Longest running first";
   return show === "all" ? "Waiting and running sessions first, then most recent" : "Most recent first";
@@ -306,7 +319,7 @@ function emptyResult({ base, pool, needle, remoteSearch, show, agent, period, id
       const [hit] = pool;
       return {
         text: pool.length === 1
-          ? <><InlineLink to={sessionHref(hit.id)}>{hit.key}</InlineLink> is {STATUS_IN_SENTENCE[sessionStatus(hit)]}.</>
+          ? <><InlineLink to={sessionHref(hit.id)}>{hit.key}</InlineLink> is {lastRunHandedOff(hit) ? "handed off" : STATUS_IN_SENTENCE[sessionStatus(hit)]}.</>
           : many(pool, "in other statuses"),
         action: <InlineLink onClick={() => onShow({ show: "all" })}>Show all statuses</InlineLink>,
       };

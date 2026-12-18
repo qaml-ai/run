@@ -1,13 +1,18 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { ErrorAlert } from "@/components/common";
 import { InlineLink } from "@/components/obs/inline-link";
 import { usePersonSessions, useSessionHistory, useSessionRuns, useSessionTotals } from "@/lib/client/sessions";
 import type { Message, Run, RunStatus, SessionDetail, SessionRun, SessionSchedule } from "@/lib/client/types";
+import { navigate } from "@/lib/router";
 import { formatDayLabel } from "@/lib/time-words";
+import { cn } from "@/lib/utils";
+import { runAnchor } from "@/pages/sessions/links";
 import { groupConversation, personFullName, personName, type Block } from "@/pages/sessions/model";
+import { RunsCalendar } from "./conversation/calendar";
 import { Composer, type SentMessage } from "./conversation/composer";
 import { useKeepEndInView, useOpeningPosition } from "./conversation/opening";
 import { Rail } from "./conversation/rail";
+import { useRunIssues, type RunIssue } from "./conversation/issues";
 import { usePersonDetail } from "./conversation/reads";
 import {
   DayDivider, RunView, TranscriptSkeleton, type Figures, type LiveKind, type Row, type ToolDetail,
@@ -52,6 +57,7 @@ export function SessionConversation({
   const history = useSessionHistory(session.id);
   const index = useSessionRuns(session.id, session.createdAt);
   const totals = useSessionTotals(session.id, session.createdAt);
+  const issues = useRunIssues(session.id);
 
   // The page says when something changed; every read here follows (the page reads the records itself).
   const seenKey = useRef(refreshKey);
@@ -138,6 +144,7 @@ export function SessionConversation({
     channel: session.channel?.kind ? channelWord(session.channel.kind) : undefined,
     runs: index.byId,
     records: recordById,
+    issues,
     mine,
     statusOf,
     liveOf,
@@ -192,6 +199,23 @@ export function SessionConversation({
   const person = usePersonDetail(personId);
   const sessions = usePersonSessions(personId);
   const runCount = new Set(rows.flatMap(row => row.kind === "run" ? [row.block.runId] : [])).size;
+  // A day in the calendar: its first run, as a link to it would open it (Back returns to where you were).
+  const pickDay = (date: string) => {
+    const [y, m, d] = date.split("-").map(Number);
+    const since = +new Date(y, m - 1, d), until = +new Date(y, m - 1, d + 1);
+    const first = index.runs.filter(run => run.startedAt >= since && run.startedAt < until)
+      .reduce<Run | undefined>((earliest, run) => (!earliest || run.startedAt < earliest.startedAt ? run : earliest), undefined);
+    const anchor = first && runAnchor(first.id);
+    if (!anchor) return;
+    if (location.hash === `#${anchor}`) {
+      document.getElementById(anchor)?.scrollIntoView({ block: "center", behavior: "smooth" });
+      return;
+    }
+    navigate(`${location.pathname.replace(/^\/console\//, "")}${location.search}#${anchor}`);
+  };
+  const side = useRef<HTMLDivElement>(null);
+  const sideFits = useFitsViewport(side);
+
   const intro = job ? "Talk to this agent."
     : name ? `Talk to this agent. ${name} won't see this.` : "Talk to this agent. Only your team sees this.";
 
@@ -237,16 +261,39 @@ export function SessionConversation({
         )}
         <div ref={end} />
       </div>
-      <Rail
-        className="max-w-[720px] xl:sticky xl:top-6"
-        sessionId={session.id}
-        last7={totals.last7}
-        {...job
-          ? { job: true, schedules }
-          : { job: false, title: fullName ?? session.key, name, personId, person: person.data, sessions, startedAt: session.createdAt }}
-      />
+      {/* Beside the conversation, and staying in view while it scrolls, as long as the whole column fits the window. */}
+      <div ref={side} className={cn("grid max-w-[720px] gap-3", sideFits && "xl:sticky xl:top-6")}>
+        {/* Below the two columns the cards run the conversation's width; the calendar keeps the rail's. */}
+        {!job && <RunsCalendar className="max-xl:max-w-[300px]" sessionId={session.id} createdAt={session.createdAt} onPickDay={pickDay} />}
+        <Rail
+          sessionId={session.id}
+          last7={totals.last7}
+          {...job
+            ? { job: true, schedules }
+            : { job: false, title: fullName ?? session.key, name, personId, person: person.data, sessions, startedAt: session.createdAt }}
+        />
+      </div>
     </div>
   );
+}
+
+/** Whether the element, with the page's margins, is no taller than the window. */
+function useFitsViewport(element: RefObject<HTMLElement | null>) {
+  const [fits, setFits] = useState(true);
+  useLayoutEffect(() => {
+    const node = element.current;
+    if (!node) return;
+    const check = () => setFits(node.offsetHeight + 48 <= innerHeight);
+    check();
+    const observer = typeof ResizeObserver === "function" ? new ResizeObserver(check) : undefined;
+    observer?.observe(node);
+    addEventListener("resize", check);
+    return () => {
+      observer?.disconnect();
+      removeEventListener("resize", check);
+    };
+  }, [element]);
+  return fits;
 }
 
 function fromRunStart(messages: Message[], hasEarlier: boolean) {
@@ -282,10 +329,11 @@ function toolDetails(messages: Message[]) {
  * Rows to render: days with their channel, and runs with stable keys (counted from the newest, so reading further
  * back keeps them) and each run's ending on its last block.
  */
-function buildRows(blocks: Block[], { channel, runs, records, mine, statusOf, liveOf, personOf }: {
+function buildRows(blocks: Block[], { channel, runs, records, issues, mine, statusOf, liveOf, personOf }: {
   channel?: string;
   runs: Map<string, Run>;
   records: Map<string, SessionRun>;
+  issues: Map<string, RunIssue>;
   mine: ReadonlySet<string>;
   statusOf: (runId: string) => RunStatus | undefined;
   liveOf: (runId: string) => LiveKind | undefined;
@@ -328,7 +376,7 @@ function buildRows(blocks: Block[], { channel, runs, records, mine, statusOf, li
       person: personOf(block),
       ...(runId && {
         figures: figuresOf(runs.get(runId), records.get(runId), denied.get(runId)), status: statusOf(runId),
-        handedOff: runs.get(runId)?.handedOff,
+        handedOff: runs.get(runId)?.handedOff, issue: issues.get(runId),
         mine: mine.has(runId), live: liveOf(runId),
         paused: paused.has(runId) || !!records.get(runId)?.inputs.length,
       }),

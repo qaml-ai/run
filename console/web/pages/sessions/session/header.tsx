@@ -12,6 +12,7 @@ import type { SessionDetail, SessionRun, SessionSchedule } from "@/lib/client/ty
 import { agentPath } from "@/lib/config-changes";
 import { formatSpend } from "@/lib/time-words";
 import { cn } from "@/lib/utils";
+import { HandedOffDot } from "../handed-off";
 import { sessionMenu, type Dialog } from "./kept-tabs";
 import { channelWord, elapsedSince, nextRunMeta, scheduleWords, sessionPrompt, useNow, type Live } from "./live";
 import { spendSoFar } from "./spend";
@@ -56,6 +57,10 @@ export function SessionHeader({ session, live, job, schedules, since, records, o
         job && scheduleWords(schedules),
         job && nextRunMeta(schedules, now),
         <StatusWord key="status" live={live} />,
+        // With nothing live, a handoff is the last thing that happened: the list marks it, and so does the header.
+        live.kind === "idle" && session.handedOff === true && session.lastRun?.status === "completed" && (
+          <HandedOffDot key="handed-off">Latest run handed off</HandedOffDot>
+        ),
         spend !== undefined && (
           // It's summed after the page shows, so it fades in rather than pops.
           <span key="spend" className="tabular-nums motion-safe:animate-in motion-safe:fade-in-0 motion-safe:duration-200">
