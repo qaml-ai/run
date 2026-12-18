@@ -1,4 +1,3 @@
-import { runTitle } from "../agent/run-title.ts";
 import { forwardAdmission } from "../admission-events.ts";
 import { createHash } from "node:crypto";
 import { DurableObject } from "cloudflare:workers";
@@ -1057,10 +1056,8 @@ export class ChannelDO extends DurableObject<Env> {
         public: cfg.adapter === "email",
       };
       this.throwIfOff();
-      // Older email and Telegram inbox rows only have framed or mention-stripped text.
-      // An unmatched pairing code can still be valid for a different channel.
-      const channelTitle = code ? null : event.runTitle !== undefined ? event.runTitle
-        : cfg.adapter === "email" || cfg.adapter === "telegram" ? null : runTitle(event.text, cfg.adapter);
+      // Legacy inbox rows lack the original text. Never reconstruct a title from the framed or cleaned prompt.
+      const channelTitle = code && /^[a-f0-9]{18}$/i.test(code) ? null : event.runTitle ?? null;
       const run: RunRecord = await agentStub.startRun({
         admission: "queue",
         prompt: framePrompt(event, origin, notes, trigger, this.threadOf(cfg, event, target)),

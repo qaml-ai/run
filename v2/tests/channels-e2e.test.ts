@@ -276,7 +276,7 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
       assert.equal(tg.credentials.botToken, "123456:…QQQ".replace("QQQ", TG_TOKEN.slice(-4)));
       assert.ok(!JSON.stringify(tg).includes(TG_TOKEN), "the token never comes back");
       assert.equal(tg.webhookUrl, `https://run.example/v2/channels/${tg.id}/inbound`);
-      assert.match(tg.pairUrl, /^https:\/\/t\.me\/camel_test_bot\?start=[A-Za-z0-9_-]+$/);
+      assert.match(tg.pairUrl, /^https:\/\/t\.me\/camel_test_bot\?start=[a-f0-9]{18}$/);
       const setWebhook = callsOf("tg:setWebhook").find(call => call.body.url === tg.webhookUrl)!;
       assert.equal(setWebhook.body.url, tg.webhookUrl);
       tgSecret = setWebhook.body.secret_token;
@@ -320,11 +320,19 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
 
     await t.test("telegram: an authorized sender's unmatched pairing attempt starts an untitled run", async () => {
       const id = ++updateId;
-      await tgUpdate(tg.id, tgSecret, tgText(42, 42, "/start@camel_test_bot Example123"), id);
+      await tgUpdate(tg.id, tgSecret, tgText(42, 42, "/start@camel_test_bot 0123456789abcdef01"), id);
       const started = await waitFor("unmatched Telegram pairing run", async () => (await events(tg.id)).events.find(
         (e: any) => e.outcome === "run_started" && e.eventId === `tg:${id}`));
       assert.ok((await events(tg.id)).events.some((e: any) => e.outcome === "no_match" && e.eventId === `tg:${id}`));
       await checkTitle(started.detail.split(":")[0], null);
+    });
+
+    await t.test("telegram: ordinary start requests keep their title", async () => {
+      const id = ++updateId;
+      await tgUpdate(tg.id, tgSecret, tgText(42, 42, "start onboarding"), id);
+      const started = await waitFor("ordinary Telegram run", async () => (await events(tg.id)).events.find(
+        (e: any) => e.outcome === "run_started" && e.eventId === `tg:${id}`));
+      await checkTitle(started.detail.split(":")[0], "start onboarding");
     });
 
     await t.test("telegram: ask_human renders buttons only the asker can answer, and the answer resumes the run", async () => {
@@ -1064,7 +1072,7 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
         }));
       };
       const pairId = "unmatched@example.com";
-      await write(pairId, "pair Example123", "Hello");
+      await write(pairId, "pair 0123456789abcdef01", "Hello");
       const eventId = `mail:${email.address}:${pairId}`;
       const unpaired = await waitFor("unmatched email pairing run", async () => (await events(email.id)).events.find(
         (e: any) => e.outcome === "run_started" && e.eventId === eventId));
@@ -1123,6 +1131,10 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
       assert.equal(page.agents[0].keyScope, "channel-keys");
       const dup = await json(await request(`/v2/channels/${legacy.id}/inbound`, "POST", { text: "legacy hello" }, { "idempotency-key": "k1" }), 202);
       assert.equal(dup.duplicate, true);
+      const copied = await json(await request(`/v2/channels/${legacy.id}/inbound`, "POST", {
+        text: "Please check https://t.me/supportbot?start=0123456789abcdef01",
+      }), 202);
+      await checkTitle(copied.runId, null);
       const embed = await json(await request("/v2/channels", "POST", { kind: "http", definition: "asker", scope: "user" }, auth), 201);
       assert.equal(embed.adapter, "http");
       // Without a secret the channel takes only the tenant's API key: a bare request starts nothing.

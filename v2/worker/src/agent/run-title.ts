@@ -1,4 +1,3 @@
-import { pairingCodeIn } from "../channels/channel-do-pure.ts";
 import { redactSecretPatterns } from "../lib/secret-patterns.ts";
 
 // Fail closed instead of scanning a prefix. URL userinfo and JWT segments
@@ -12,15 +11,18 @@ export function emailRunTitle(subject: unknown, body: unknown): string | null {
   return runTitle(empty ? body : subject, "email");
 }
 
+// ChannelDO.newPairingCode issues nine bytes as hex. Unlike pairing authorization,
+// titles must catch quoted commands, mailto subjects and Telegram link parameters anywhere.
+const PAIRING_REFERENCE = /\b(?:pair|start(?:app|group)?)(?:@\w{1,32})?(?:[\s=:+>"'`*]|%20|%3d)+[a-f0-9]{18}/i;
+
 function suspicious(text: string): boolean {
-  return redactSecretPatterns(text) !== text ||
+  return PAIRING_REFERENCE.test(text) || redactSecretPatterns(text) !== text ||
     /(?:password|secret|token|api[_ -]?key|authorization|private key|data:|\beyJ[\w-]+\.|xox[abceprs]-|\bxapp-|\b(?:bot)?\d{1,20}:[\w-]{20})/i.test(text);
 }
 
 // Check the original message before stripping mentions or clipping a title.
 export function runTitle(prompt: unknown, channel?: string | null): string | null {
   if (typeof prompt !== "string" || prompt.length > MAX_INPUT) return null;
-  if (channel && pairingCodeIn({ text: prompt })) return null;
   const original = prompt.replace(SPACE, " ").trim();
   if (!original || suspicious(original)) return null;
   let text = original;
@@ -33,7 +35,6 @@ export function runTitle(prompt: unknown, channel?: string | null): string | nul
   // Mention removal can create a credential-like phrase. Apply the same
   // checks here and in AgentDO so a stored title survives revalidation.
   if (!text || text.includes("@") || (text !== original && suspicious(text))) return null;
-  if (channel && text !== prompt && pairingCodeIn({ text })) return null;
   const title = text.match(/^.{1,120}/u)![0].trimEnd();
   return title !== text && suspicious(title) ? null : title;
 }

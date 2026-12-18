@@ -73,6 +73,23 @@ test("titles reject channel credentials before clipping and only fall back for e
   }
 });
 
+test("titles suppress copied pairing commands and links even without a channel hint", () => {
+  const code = "0123456789abcdef01";
+  const link = `https://t.me/supportbot?start=${code}`;
+  for (const channel of [undefined, "telegram", "slack", "http", "email", "console-test"]) {
+    for (const message of [
+      link, `<${link}|Pair here>`, `tg://resolve?domain=supportbot&start=${code}`,
+      `t.me/supportbot/app?startapp=${code}`, `?subject=pair%20${code}`,
+      `hello\npair ${code}`, `Re: pair ${code}`, `PaIr\n${code}\nhello`,
+      `Subject: Fwd: > /start ${code}`, `> pair\n> ${code}`, `"/pair ${code}"`,
+      `/start@supportbot ${code}`, "a".repeat(110) + " pair " + code,
+    ]) assert.equal(runTitle(message, channel), null);
+    for (const message of ["start onboarding", "Pair bluetooth"]) assert.equal(runTitle(message, channel), message);
+  }
+  assert.equal(emailRunTitle("Re: pair " + code, "Clean reply"), null);
+  assert.equal(emailRunTitle("", "Reply\n> " + link), null);
+});
+
 test("titles never use a partial credential scan", () => {
   for (const length of [4300, 9000]) {
     const part = "a".repeat(length);

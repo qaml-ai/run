@@ -63,7 +63,8 @@ describe("http adapter (v2's webhookSettings, unchanged)", () => {
   it("titles only customer text, never webhook framing or serialized inputs", () => {
     const row = { kind: "http", outboundUrl: null, webhookSettings: { promptPrefix: "Internal instructions" } };
     for (const [text, expected] of [["Hello\n there", "Hello there"], [{ file: "attachment" }, null], ["password=example", null],
-      ["pair Example123\nnext line", null], ["/start Example123", null]] as const) {
+      ["pair 0123456789abcdef01\nnext line", null], ["/start 0123456789abcdef01", null],
+      ["https://t.me/supportbot?start=0123456789abcdef01", null], ["start onboarding", "start onboarding"]] as const) {
       const parsed = parseHttpInbound({} as never, row, JSON.stringify({ text }), { text }, false);
       assert.match(parsed.promptText, /Internal instructions/);
       assert.equal(parsed.title, expected);
