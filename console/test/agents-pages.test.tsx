@@ -45,7 +45,7 @@ beforeEach(() => {
   writes.failWith = undefined;
   vi.setSystemTime(now);
   responses = {
-    definitions: { definitions: [] }, agents: { agents: [] }, experiments: { experiments: [] },
+    definitions: { definitions: [] }, channels: { channels: [] }, agents: { agents: [] }, experiments: { experiments: [] },
     "analytics/sql": sqlPage([]),
   };
   vi.stubGlobal("fetch", vi.fn(async (url: string, init: RequestInit) => {
@@ -292,11 +292,41 @@ describe("AgentDetailPage", () => {
     const dialog = await screen.findByRole("alertdialog");
     expect(within(dialog).getByRole("heading").textContent).toBe("Delete billing?");
     expect(dialog.textContent).toContain("Its sessions stay and keep their setup");
-    expect(dialog.textContent).toContain("Channels that use it reply with the default model, no instructions and no tools.");
+    // No channel uses it, so the dialog doesn't mention channels at all.
+    expect(dialog.textContent).not.toContain("hannel");
     expect(writes).toEqual([]);
     await userEvent.click(within(dialog).getByRole("button", { name: "Delete agent" }));
     await waitFor(() => expect(location.pathname).toBe("/console/agents"));
     expect(writes).toEqual([{ method: "DELETE", path: "definitions/billing", search: "", body: undefined }]);
+  });
+
+  const channel = (name: string, definition: string) => ({ name, definition });
+  const openDelete = async () => {
+    await openMenu("billing");
+    await userEvent.click(screen.getByRole("menuitem", { name: "Delete agent" }));
+    return screen.findByRole("alertdialog");
+  };
+
+  it("names the channels that answer with the agent, up to three", async () => {
+    responses.channels = { channels: [channel("Support email", "billing"), channel("Web chat", "billing"), channel("Other", "sales")] };
+    const dialog = await openDelete();
+    await within(dialog).findByText(/2 channels use it: Support email and Web chat\. They'll reply with the default model, no instructions and no tools\./);
+  });
+
+  it("says 'and N more' past three channels and uses the singular for one", async () => {
+    responses.channels = { channels: ["a", "b", "c", "d", "e"].map(name => channel("Channel " + name, "billing")) };
+    let dialog = await openDelete();
+    await within(dialog).findByText(/5 channels use it: Channel a, Channel b, Channel c and 2 more\./);
+    cleanup();
+    responses.channels = { channels: [channel("Web chat", "billing")] };
+    dialog = await openDelete();
+    await within(dialog).findByText(/1 channel uses it: Web chat\. It'll reply/);
+  });
+
+  it("keeps the general channel sentence when the channels can't be read", async () => {
+    responses.channels = new Response(null, { status: 500 });
+    const dialog = await openDelete();
+    await within(dialog).findByText(/Channels that use it reply with the default model, no instructions and no tools\./);
   });
 
   it("deletes nothing when the confirmation is cancelled", async () => {
