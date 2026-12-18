@@ -1,4 +1,3 @@
-import type { Issue } from "@/lib/client/types";
 import type { HomeState } from "@/lib/home-state";
 import { formatCount, formatDayLabel, formatElapsed, formatPercent } from "@/lib/time-words";
 
@@ -37,12 +36,6 @@ export function compareRates(rate: number, previous: number | undefined, then: s
   const from = formatPercent(previous, digits);
   if (formatPercent(rate, digits) === from) return ", the same as " + then;
   return `, ${rate > previous ? "up" : "down"} from ${from}`;
-}
-
-export function issuePhrase({ layer, category, toolName }: Pick<Issue, "layer" | "category" | "toolName">) {
-  const word = category === "timeout" ? "timeout" : category === "rate_limit" ? "rate limit" :
-    ["provider_error", "upstream_unavailable", "model_unavailable"].includes(category) ? "provider error" : "error";
-  return { subject: toolName || (layer === "api" ? "API" : layer), category: word };
 }
 
 export function monthlyPace(monthSpend: number, now: number) {

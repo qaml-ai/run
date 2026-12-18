@@ -1,17 +1,21 @@
-import { Children, cloneElement, isValidElement, type ReactElement, type ReactNode } from "react";
 import {
-  Bar, CartesianGrid, getNiceTickValues, Line, Rectangle, ReferenceArea, ReferenceLine, Text, Tooltip, XAxis, YAxis,
-  useActiveTooltipDataPoints, useActiveTooltipLabel, usePlotArea, useXAxisScale,
-  type BarShapeProps, type LabelProps, type XAxisTickContentProps,
+  Children, cloneElement, isValidElement, useLayoutEffect, useRef, useState, type ReactElement, type ReactNode,
+} from "react";
+import {
+  Bar, CartesianGrid, DefaultTooltipContent, getNiceTickValues, Line, Rectangle, ReferenceArea, ReferenceLine, Text, Tooltip,
+  XAxis, YAxis, useActiveTooltipDataPoints, useChartWidth, usePlotArea,
+  type BarShapeProps, type LabelProps, type TooltipContentProps, type XAxisTickContentProps,
 } from "recharts";
 import { ChartContainer, type ChartConfig } from "@/components/ui/chart";
 import type { UsualRange } from "@/lib/usual-range";
 import { cn } from "@/lib/utils";
 
 export type { ChartConfig };
+/** A series may name the colour its hovered bar takes when the chart strengthens instead of fading (`hover="strengthen"`). */
+export type ObsChartConfig = Record<string, ChartConfig[string] & { activeColor?: string }>;
 
 export const TONES = {
-  ink: "var(--foreground)", muted: "var(--chart-4)", strong: "var(--chart-3)", faint: "var(--border)",
+  ink: "var(--foreground)", muted: "var(--chart-4)", mid: "var(--chart-2)", strong: "var(--chart-3)", faint: "var(--border)",
   live: "var(--chart-1)", error: "var(--destructive)",
 };
 export type Tone = keyof typeof TONES;
@@ -58,27 +62,67 @@ export function LiveLabel({ x, y, value }: LabelProps) {
 export const gridProps = { horizontal: true, vertical: false, syncWithTicks: true, stroke: "var(--border)", strokeWidth: 1 };
 // Recharts 3's auto subscribes to prefers-reduced-motion, including changes while mounted.
 const motion = { isAnimationActive: "auto", animationDuration: 200, animationBegin: 0 } as const;
-export const tooltipProps = { ...motion, cursor: false, position: { y: 8 } };
-const bars = { ...motion, radius: 0, maxBarSize: 48, activeBar: { fill: TONES.ink } };
+// A one-line tooltip (26px) and its gap fit in the band every chart with a tooltip keeps above its plot.
+export const TOOLTIP_BAND = 30;
+const TOOLTIP_GAP = 4;
+export const tooltipProps = { ...motion, cursor: false, offset: 0, allowEscapeViewBox: { x: true, y: true } };
+const bars = { ...motion, radius: 0, maxBarSize: 48, activeBar: false };
 
-function PlotTooltip({ tooltip }: { tooltip: ReactElement<Record<string, unknown>> }) {
+/** Centred over the active category, kept inside the chart's width, its bottom edge just above the plot. */
+function AboveThePlot({ x, children }: { x?: number; children: ReactNode }) {
+  const chartWidth = useChartWidth();
+  const box = useRef<HTMLDivElement>(null);
+  const [width, setWidth] = useState(0);
+  useLayoutEffect(() => {
+    const measured = box.current?.offsetWidth ?? 0;
+    if (measured !== width) setWidth(measured);
+  });
+  const left = x == null ? 0 : Math.max(0, Math.min((chartWidth ?? Infinity) - width, x - width / 2));
+  // Never wider than the chart: a long line wraps instead of running past the card or the window.
+  return (
+    <div ref={box} data-tooltip-above="" className="w-max"
+      style={{ maxWidth: chartWidth || undefined, transform: `translate(${left - (x ?? 0)}px, -100%)` }}>
+      {children}
+    </div>
+  );
+}
+
+type TipContent = ReactElement<Record<string, unknown>> | ((props: TooltipContentProps) => ReactNode) | undefined;
+function tipContent(content: TipContent, props: TooltipContentProps) {
+  if (isValidElement(content)) return cloneElement(content, props as unknown as Record<string, unknown>);
+  if (typeof content === "function") return content(props);
+  return <DefaultTooltipContent {...props} />;
+}
+
+/**
+ * Tooltips sit in the band above the plot, centred on the bar or point they describe, so they never cover the bars.
+ * The wrapper owns placement: a chart's own position or offset is ignored.
+ */
+function PlotTooltip({ tooltip, lift = 0 }: { tooltip: ReactElement<Record<string, unknown>>; lift?: number }) {
   const plot = usePlotArea();
-  const scale = useXAxisScale();
-  const label = useActiveTooltipLabel();
-  const start = scale?.(label, { position: "start" });
-  const end = scale?.(label, { position: "end" });
-  const width = start == null || end == null ? 0 : Math.min(Math.abs(end - start), bars.maxBarSize);
-  // Recharts tracks the active category's centre and flips the tooltip when it reaches the right edge.
+  const content = tooltip.props.content as TipContent;
   return cloneElement(tooltip, {
-    ...tooltipProps, position: { y: (plot?.y ?? 0) + 4 }, offset: width / 2 + 6, ...tooltip.props,
+    ...tooltipProps, ...tooltip.props,
+    position: { y: (plot?.y ?? TOOLTIP_BAND) - TOOLTIP_GAP - lift }, offset: 0, allowEscapeViewBox: { x: true, y: true },
+    content: (props: TooltipContentProps) => <AboveThePlot x={props.coordinate?.x}>{tipContent(content, props)}</AboveThePlot>,
   });
 }
 
-function highlightShape(matches: (bar: BarShapeProps) => boolean) {
-  return (props: BarShapeProps) => (
-    <Rectangle {...props} className="motion-safe:transition-opacity motion-safe:duration-[120ms]"
-      opacity={matches(props) ? 1 : 0.35} />
-  );
+/** A row may narrow its own bar with `barScale` (0–1, centred), like the Slots chart's bar for now beside a day. */
+function geometry({ x, width, payload }: BarShapeProps) {
+  const scale = (payload as { barScale?: unknown } | undefined)?.barScale;
+  if (typeof scale !== "number" || !(scale > 0 && scale < 1) || x == null || width == null) return {};
+  return { x: x + width * (1 - scale) / 2, width: width * scale };
+}
+
+function highlightShape(matches: (bar: BarShapeProps) => boolean, color?: string) {
+  return (props: BarShapeProps) => {
+    const on = matches(props);
+    return (
+      <Rectangle {...props} {...geometry(props)} className="motion-safe:transition-opacity motion-safe:duration-[120ms]"
+        fill={on && color ? color : props.fill} opacity={on ? 1 : 0.35} />
+    );
+  };
 }
 
 /** Match the XAxis dataKey, before formatting. Keep the same shape on mouse leave so bars fade both ways. */
@@ -93,54 +137,109 @@ export function barProps(options?: { highlight?: string[]; xKey?: string }) {
 
 const allBars = highlightShape(() => true);
 
-function StackedBar({ bar }: { bar: ReactElement<Record<string, unknown>> }) {
-  // The tooltip points at the original row for both keyboard and pointer interaction.
-  // Keep every segment's colour, and restore any external highlight on leave.
-  const active = useActiveTooltipDataPoints();
-  return cloneElement(bar, {
-    ...bars, ...bar.props, activeBar: false,
-    shape: active?.length ? highlightShape(props => active.includes(props.payload)) : bar.props.shape ?? allBars,
-  });
+export type Hover = "fade" | "strengthen";
+
+function strengthenShape(matches: (bar: BarShapeProps) => boolean, color?: string) {
+  return (props: BarShapeProps) => (
+    <Rectangle {...props} {...geometry(props)} fill={color && matches(props) ? color : props.fill} />
+  );
+}
+
+function HoverBar({ bar, keys, hover, color }: {
+  bar: ReactElement<Record<string, unknown>>; keys: unknown[]; hover: Hover; color?: string;
+}) {
+  // The hovered category (pointer or keyboard) keeps full strength and every other bar fades, stacked or not, so the
+  // hovered bar always reads stronger than the rest. Colours stay as they are. Leaving restores any outside highlight.
+  // Dense, pale charts strengthen instead: nothing fades and the hovered bar takes its series' darker colour.
+  // An empty category (no bar to show) changes nothing.
+  const active = useActiveTooltipDataPoints()?.filter(row =>
+    keys.some(key => typeof key === "string" && typeof (row as Record<string, unknown> | undefined)?.[key] === "number"));
+  const matches = (props: BarShapeProps) => !!active?.includes(props.payload);
+  const shape = !active?.length ? bar.props.shape ?? allBars
+    : hover === "strengthen" ? strengthenShape(matches, color) : highlightShape(matches, color);
+  return cloneElement(bar, { ...bars, ...bar.props, activeBar: false, shape });
 }
 
 export function squarePoint({ cx, cy }: { cx?: number; cy?: number }) {
   if (cx == null || cy == null) return null;
   return <rect x={cx - 3} y={cy - 3} width={6} height={6} fill={TONES.ink} />;
 }
+/** The hovered point: larger, with a card-coloured ring so it lifts off the line. */
+export function activePoint({ cx, cy, fill = TONES.ink }: { cx?: number; cy?: number; fill?: string }) {
+  if (cx == null || cy == null) return null;
+  return (
+    <g>
+      <rect x={cx - 6} y={cy - 6} width={12} height={12} fill="var(--card)" />
+      <rect x={cx - 4} y={cy - 4} width={8} height={8} fill={fill} />
+    </g>
+  );
+}
 export const lineProps = {
-  ...motion, stroke: TONES.ink, strokeWidth: 2, dot: false, activeDot: squarePoint,
+  ...motion, stroke: TONES.ink, strokeWidth: 2, dot: false, activeDot: activePoint,
 };
 
 // Apply presets to direct chart children as well as exporting them for nested compositions.
-function defaults(child: ReactNode) {
+function defaults(child: ReactNode, keys: unknown[], hover: Hover, config: ObsChartConfig, lift: number) {
   if (!isValidElement<Record<string, unknown>>(child)) return child;
-  if (child.type === Tooltip) return <PlotTooltip tooltip={child} />;
-  if (child.type === Bar && child.props.stackId != null) return <StackedBar bar={child} />;
-  const preset = child.type === Bar ? barProps() : child.type === Line ? lineProps :
+  if (child.type === Tooltip) return <PlotTooltip tooltip={child} lift={lift} />;
+  if (child.type === Bar) {
+    const key = child.props.dataKey;
+    const series = typeof key === "string" ? config[key] : undefined;
+    // A pale series steps up one tone when hovered, so it never reads weaker than darker bars faded around it.
+    const color = series?.activeColor ?? (series?.color === TONES.muted ? TONES.mid : undefined);
+    return <HoverBar bar={child} keys={keys} hover={hover} color={color} />;
+  }
+  const preset = child.type === Line ? lineProps :
     child.type === XAxis ? xAxisProps() : child.type === YAxis ? yAxisProps() :
     child.type === CartesianGrid ? gridProps : undefined;
   return preset ? cloneElement(child, { ...preset, ...child.props }) : child;
 }
 
-export function ObsChart({ config, height, ariaLabel, className, children }: {
-  config: ChartConfig; height: number; ariaLabel: string; className?: string;
-  children: ReactElement<{ children?: ReactNode; accessibilityLayer?: boolean; "aria-label"?: string }>;
+export function ObsChart({ config, height, ariaLabel, className, hover = "fade", lift = 0, children }: {
+  config: ObsChartConfig; height: number; ariaLabel: string; className?: string; hover?: Hover;
+  /** Room kept between the tooltip and the plot, for labels the chart writes just above its bars. */
+  lift?: number;
+  children: ReactElement<{
+    children?: ReactNode; accessibilityLayer?: boolean; "aria-label"?: string; margin?: Partial<Record<"top" | "right" | "bottom" | "left", number>>;
+  }>;
 }) {
+  const parts = Children.toArray(children.props.children);
+  const tooltip = parts.some(part => isValidElement(part) && part.type === Tooltip);
+  const keys = parts.flatMap(part => isValidElement<{ dataKey?: unknown }>(part) && part.type === Bar ? [part.props.dataKey] : []);
+  const { margin } = children.props;
+  // Keep the band the tooltip sits in, above the plot.
+  const room = tooltip && (margin?.top ?? 5) < TOOLTIP_BAND + lift ? { margin: { ...margin, top: TOOLTIP_BAND + lift } } : {};
   return (
     <ChartContainer config={config} className={cn("aspect-auto w-full", className)} style={{ height }}>
-      {cloneElement(children, { accessibilityLayer: true, "aria-label": ariaLabel }, Children.map(children.props.children, defaults))}
+      {cloneElement(children, { accessibilityLayer: true, "aria-label": ariaLabel, ...room }, Children.map(children.props.children, child => defaults(child, keys, hover, config, lift)))}
     </ChartContainer>
   );
 }
 
-export function ChartTooltipLine<Row>({ active, payload, format }: {
-  active?: boolean; payload?: readonly { payload?: Row }[]; format: (row: Row) => string;
+/** A narrow chart's tooltip wraps between its " · " parts, never inside one ("114 of / 305 people"). */
+function Parts({ text }: { text: string }) {
+  return text.split(" · ").map((part, i) => (
+    <span key={i}>{i > 0 && " · "}<span className="whitespace-nowrap">{part}</span></span>
+  ));
+}
+
+/**
+ * One line about the hovered row, or a few: lines after the first are secondary. `hint` adds a quiet "what a click
+ * does" after the first line, on the same line.
+ */
+export function ChartTooltipLine<Row>({ active, payload, format, hint }: {
+  active?: boolean; payload?: readonly { payload?: Row }[]; format: (row: Row) => string | string[];
+  hint?: (row: Row) => string | undefined;
 }) {
   const row = payload?.[0]?.payload;
-  if (!active || row == null) return null;
+  const text = active && row != null ? format(row) : "";
+  const [first, ...more] = typeof text === "string" ? [text] : text;
+  if (!first) return null;
+  const note = hint?.(row!);
   return (
-    <div className="border-border bg-popover text-popover-foreground w-fit border px-2 py-1 font-sans text-xs/4 whitespace-nowrap shadow-md dark:border-strong/40">
-      {format(row)}
+    <div className="border-border bg-popover text-popover-foreground w-fit border px-2 py-1 font-sans text-xs/4 shadow-md dark:border-strong/40">
+      <div><Parts text={first} />{note && <span className="text-muted-foreground"> · <Parts text={note} /></span>}</div>
+      {more.map(line => <div key={line} className="text-muted-foreground"><Parts text={line} /></div>)}
     </div>
   );
 }

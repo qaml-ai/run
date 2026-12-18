@@ -17,8 +17,9 @@ afterEach(() => {
 // Tab reads before this change, with 0 / 10 enabled goals, were
 // Overview 11 / 33, Usage 9 / 9, Spend 11 / 11, Issues 14 / 14 and Outcomes 62 / 162.
 // Each tab reads the team's issue states once, for the Issues count. Outcomes' How runs ended adds one
-// handed-off summary and the agents list (which agents can hand off).
-const counts = { overview: [12, 16], usage: [10, 10], spend: [12, 12], issues: [10, 10], outcomes: [11, 13] };
+// handed-off summary and the agents list (which agents can hand off). Overview's Sessions section adds slot
+// history and two Handed off summaries; its goals are one SQL read per period.
+const counts = { overview: [15, 17], usage: [10, 10], spend: [12, 12], issues: [10, 10], outcomes: [11, 13] };
 const tabs = Object.keys(counts) as (keyof typeof counts)[];
 const shell = ["v2/me", "v2/me/v1-migration", "v2/billing", "v3/sessions"];
 const coverage = { truncated: false, pipelineConfigured: null };
@@ -75,6 +76,9 @@ for (const goalCount of [0, 10]) {
         case "v3/issues": return Response.json({ scope, coverage, issues: [] });
         case "v3/admission-events": return Response.json({ scope, coverage, events: [] });
         case "v3/admission-events/summary": return Response.json({ scope, coverage, window, groups: [], totals: { events: 0 } });
+        case "v3/slots/history": return Response.json({ buckets: [], nextCursor: null,
+          scope: { ...scope, tenantId: "test", groupBy: "tenant", bucketMs: Number(searchParams.get("bucketMs")) },
+          coverage: { source: "slot_history", sampled: false, availableSince: window.since, untilExclusive: window.until + 1, truncated: false } });
         default: unexpected.push(path); throw new Error(path);
       }
     }));
@@ -86,6 +90,10 @@ for (const goalCount of [0, 10]) {
     expect(home).toHaveLength(counts[tab][goalCount ? 1 : 0]);
     expect(peak).toBeLessThanOrEqual(4);
     expect(summaries.some(q => q.get("groupBy") === "day")).toBe(false);
+    if (tab === "overview") {
+      const handedOff = summaries.filter(q => q.has("handedOff"));
+      expect(handedOff.map(q => [q.get("handedOff"), q.get("groupBy")])).toEqual([["true", "model"], ["true", "model"]]);
+    }
     if (tab === "outcomes") {
       // People are counted in SQL, so no goal has its own summaries on this tab.
       expect(summaries.filter(q => q.has("goal"))).toHaveLength(0);

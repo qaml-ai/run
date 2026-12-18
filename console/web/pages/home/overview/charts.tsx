@@ -1,6 +1,6 @@
 import { Bar, BarChart, CartesianGrid, Line, LineChart, XAxis, YAxis, type BarRectangleItem, type DotItemDotProps } from "recharts";
 import {
-  ChartKey, ChartTooltipLine, ObsChart, TONES, UsualBand, barProps, gridProps, lineProps, niceTicks, squarePoint, xAxisProps, yAxisProps,
+  ChartKey, ChartTooltipLine, ObsChart, TONES, UsualBand, activePoint, barProps, gridProps, lineProps, niceTicks, squarePoint, xAxisProps, yAxisProps,
 } from "@/components/obs/chart";
 import { ChartTooltip } from "@/components/ui/chart";
 import type { HomeState } from "@/lib/home-state";
@@ -8,31 +8,32 @@ import { navigate } from "@/lib/router";
 import { formatCount, formatDayLabel, formatPercent, formatSpend } from "@/lib/time-words";
 import { formatUsual, type UsualRange } from "@/lib/usual-range";
 import type { Daily } from "./daily";
-import { runsText } from "./words";
+import { peopleText, runsText, wholeDollars } from "./words";
 
 export const titles = { usage: "Runs", spend: "Spend", issues: "Failed runs", outcomes: "Goals reached" };
 export type Tab = keyof typeof titles;
 type Day = Daily["days"][number];
 const fields = { usage: "runs", spend: "spend", issues: "failed" } as const;
 
+/** The day and its value; the usual range on a second, quieter line, so the tooltip fits a small card. */
 function tooltip(tab: Tab, row: Day, usual?: UsualRange) {
   const date = formatDayLabel(row.date);
-  const format = tab === "spend" ? formatSpend : tab === "outcomes" ? formatPercent : formatCount;
-  const suffix = usual && date !== "Today" ? " · " + formatUsual(usual, format) : "";
-  const day = date === "Today" ? "Today so far" : date;
+  const format = tab === "spend" ? wholeDollars : tab === "outcomes" ? formatPercent : formatCount;
+  const day = date;
   let value: string;
   switch (tab) {
     case "usage": value = runsText(row.runs); break;
     case "issues": value = formatCount(row.failed) + " failed"; break;
     case "spend":
-      value = formatSpend(row.spend) + (row.failedSpend > 0 ? ` · ${formatSpend(row.failedSpend)} on failed runs` : "");
+      value = formatSpend(row.spend) + (row.failedSpend > 0 ? ` · ${formatSpend(row.failedSpend)} failed` : "");
       break;
     case "outcomes":
-      if (row.rate == null || row.eligible == null) return "";
-      value = `${formatPercent(row.rate)} · ${formatCount(row.goalRuns)} of ${runsText(row.eligible)}`;
+      if (row.rate == null || row.eligiblePeople == null) return "";
+      value = `${formatPercent(row.rate)} · ${formatCount(row.reachedPeople)} of ${peopleText(row.eligiblePeople)}`;
       break;
   }
-  return day + " · " + value + suffix;
+  const line = day + " · " + value;
+  return usual && date !== "Today" ? [line, formatUsual(usual, format)] : line;
 }
 
 function pick(state: HomeState, tab: Tab, date: string) {
@@ -67,7 +68,7 @@ export function Bars({ state, tab, daily: { days, usual } }: ChartProps & { tab:
           <XAxis {...xAxisProps({ ends: true })} dataKey="date" tickFormatter={date => formatDayLabel(date)} />
           <YAxis hide domain={[0, max]} />
           <UsualBand range={band} />
-          <ChartTooltip position={{ y: 0 }} content={<ChartTooltipLine<Day> format={row => tooltip(tab, row, usual[key])} />} />
+          <ChartTooltip content={<ChartTooltipLine<Day> format={row => tooltip(tab, row, usual[key])} />} />
           <Bar {...props} dataKey={spend ? "other" : key} fill={TONES.strong} />
           {spend && <Bar {...props} dataKey="failedSpend" fill={TONES.error} />}
         </BarChart>
@@ -92,6 +93,8 @@ export function GoalLine({ state, daily: { days, usual } }: ChartProps) {
     if (cx == null || cy == null || day.rate == null) return null;
     const picked = day.date === highlight;
     if (!picked && !active && days.length > 7) return null;
+    // The hovered point lifts off the line like the picked one.
+    if (active && !picked) return <g {...(today ? {} : { cursor: "pointer", onClick: () => pick(state, "outcomes", day.date) })}>{activePoint({ cx, cy })}</g>;
     const action = today ? {} : { cursor: "pointer", onClick: () => pick(state, "outcomes", day.date) };
     return (
       <g {...action}>
@@ -111,7 +114,7 @@ export function GoalLine({ state, daily: { days, usual } }: ChartProps) {
         <XAxis {...xAxisProps({ ends: true })} dataKey="date" tickFormatter={date => formatDayLabel(date)} />
         <YAxis {...yAxisProps({ side: "left" })} domain={[0, ticks.at(-1)!]} ticks={ticks} interval={0} tickFormatter={rateTick} />
         <UsualBand range={band} />
-        <ChartTooltip position={{ y: 0 }} content={<ChartTooltipLine<Day> format={row => tooltip("outcomes", row, usual.rate)} />} />
+        <ChartTooltip content={<ChartTooltipLine<Day> format={row => tooltip("outcomes", row, usual.rate)} />} />
         <Line {...lineProps} dataKey="rate" dot={point} activeDot={props => point(props, true)} />
       </LineChart>
     </ObsChart>

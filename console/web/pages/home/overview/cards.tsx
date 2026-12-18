@@ -10,22 +10,22 @@ import type { Overview } from "./data";
 import { peopleText, rangePhrases } from "./words";
 
 type MetricProps = {
-  state: HomeState; tab: Tab; data: Overview; value?: number; small?: ReactNode; change?: string;
+  state: HomeState; tab: Tab; data: Overview; value?: number; format?: (n: number) => string; small?: ReactNode; change?: string;
 };
 
 function DailyChart({ state, tab, data }: Pick<MetricProps, "state" | "tab" | "data">) {
   const daily = data.series.data;
-  if (!daily || (tab === "outcomes" && daily.days.every(day => day.eligible == null))) {
+  if (!daily || (tab === "outcomes" && daily.days.every(day => day.eligiblePeople == null))) {
     return (
-      <div className="text-muted-foreground flex h-full items-center justify-center text-[13px]/[18px]">
-        Daily chart unavailable right now.
+      <div className="text-muted-foreground flex h-full items-center justify-center text-center text-[13px]/[18px] text-pretty">
+        {titles[tab]} by day can't load right now.
       </div>
     );
   }
   return tab === "outcomes" ? <GoalLine state={state} daily={daily} /> : <Bars state={state} tab={tab} daily={daily} />;
 }
 
-function Metric({ state, tab, data, value, small, change }: MetricProps) {
+function Metric({ state, tab, data, value, format, small, change }: MetricProps) {
   const goals = tab === "outcomes";
   const { current } = data;
   const loading = current.loading || (goals && data.goalLoading);
@@ -42,7 +42,7 @@ function Metric({ state, tab, data, value, small, change }: MetricProps) {
         </div>
       ) : (
         <>
-          <Figure loading={loading && !error} value={error ? undefined : value} format={tab === "spend" ? formatSpend : formatCount}
+          <Figure loading={loading && !error} value={error ? undefined : value} format={format ?? (tab === "spend" ? formatSpend : formatCount)}
             small={small && <>· {small}</>} sub={current.error ? undefined : error ? "Couldn't load." : change} />
           {!current.error && (
             <div className="mt-auto h-[142px]">
@@ -63,10 +63,10 @@ const change = (current: number, previous: number, options: Parameters<typeof fo
 
 function goalChange({ goal, previousGoal }: Overview, then: string) {
   if (!goal || !previousGoal) return;
-  if (goal.rate == null || previousGoal.rate == null) return change(goal.hits, previousGoal.hits, { then, kind: "count" });
+  if (goal.rate == null || previousGoal.rate == null) return change(goal.reached, previousGoal.reached, { then, kind: "count" });
   const from = formatPercent(previousGoal.rate);
   if (formatPercent(goal.rate) === from) return "same share as " + then;
-  return `${goal.rate > previousGoal.rate ? "up" : "down"} from ${from} of runs ${then}`;
+  return `${goal.rate > previousGoal.rate ? "up" : "down"} from ${from} ${then}`;
 }
 
 export function Cards({ state, data }: { state: HomeState; data: Overview }) {
@@ -90,9 +90,10 @@ export function Cards({ state, data }: { state: HomeState; data: Overview }) {
       <Metric {...shared} tab="issues" value={totals?.failed}
         small={totals?.failed && failedPeople != null ? peopleText(failedPeople) : undefined}
         change={totals && previous && change(totals.failed, previous.failed, { then, kind: "count" })} />
-      <Metric {...shared} tab="outcomes" value={goal?.hits}
-        small={goal?.rate != null && `${formatPercent(goal.rate)} of ${goal.eligible === totals?.runs ? "runs" : "the runs a goal applies to"}`}
-        change={goalChange(data, then)} />
+      <Metric {...shared} tab="outcomes" value={goal?.rate ?? goal?.reached}
+        format={goal?.rate != null ? formatPercent : formatCount}
+        small={goal && peopleText(goal.reached)}
+        change={goal?.eligible === 0 ? "No people recorded on these runs" : goalChange(data, then)} />
     </div>
   );
 }

@@ -10,7 +10,7 @@ import { rangeWindow } from "@/lib/home-state";
 import { navigate } from "@/lib/router";
 import { readDaily } from "@/pages/home/overview/daily";
 import { summarizeAll } from "@/pages/home/overview/data";
-import { compareRates, issuePhrase, monthlyPace, rangePhrases, replyTime, trend } from "@/pages/home/overview/words";
+import { compareRates, monthlyPace, rangePhrases, replyTime, trend } from "@/pages/home/overview/words";
 
 vi.mock("react-dom/client", () => ({ createRoot: () => ({ render: vi.fn() }) }));
 // Open issues and the shell's Issues count have their own tests (issues-ui, issues-hooks); keep these reads to Overview's own.
@@ -18,6 +18,13 @@ vi.mock("@/components/obs/open-issues", () => ({ OpenIssuesSection: () => null }
 vi.mock("@/lib/client/issues", async importOriginal => ({
   ...await importOriginal<typeof import("@/lib/client/issues")>(), useIssueCount: () => ({ data: undefined }),
 }));
+// Slot history is v3-only, so these v2 fixtures read it through the console's own (v3) client, served below as /v3/slots/history.
+vi.mock("@/lib/client/slots", async () => {
+  const { api } = await vi.importActual<typeof import("@/lib/client/api")>("@/lib/client/api");
+  const { useRead } = await import("@/lib/client/request");
+  const { getSlotHistory } = api;
+  return { getSlotHistory, useSlotHistory: (query: Parameters<typeof getSlotHistory>[0]) => useRead(getSlotHistory, query) };
+});
 
 const now = +new Date(2026, 11, 14, 15, 5);
 const midnight = (day: number) => +new Date(2026, 11, day);
@@ -158,11 +165,6 @@ it("uses the picked weekday, local dates and displayed precision in comparisons"
   expect(trend(104, 100, "this time last Monday", "from")).toBe(", up 4% from this time last Monday");
   expect(compareRates(.0244, .0239, "then", 1)).toBe(", the same as then");
   expect(compareRates(.022, .0239, "then", 1)).toBe(", down from 2.4%");
-  for (const category of ["provider_error", "upstream_unavailable", "model_unavailable"]) {
-    expect(issuePhrase({ layer: "model", toolName: "", category })).toEqual({ subject: "model", category: "provider error" });
-  }
-  expect(issuePhrase({ layer: "api", toolName: "", category: "rate_limit" })).toEqual({ subject: "API", category: "rate limit" });
-  expect(issuePhrase({ layer: "tool", toolName: "refund", category: "other" })).toEqual({ subject: "refund", category: "error" });
 });
 
 it("starts pace on the third UTC day and follows the length of the billing month", () => {
@@ -174,7 +176,7 @@ it("starts pace on the third UTC day and follows the length of the billing month
 const agents = Array.from({ length: 7 }, (_, i) => ({
   id: "session-" + i, key: "ticket-" + i, definition: i % 2 ? "billing-agent" : "support-agent",
   running: i < 4, needsInput: i >= 4, updatedAt: now + i,
-  latestRun: { id: "run-" + i, status: i < 4 ? "running" : "input_required", at: now - (10 - i) * 1000 },
+  latestRun: { id: "run-" + i, status: i < 4 ? "running" : "input_required", at: now - (i === 5 ? 2 * 86_400_000 : (10 - i) * 1000) },
 }));
 
 function summary(params: URLSearchParams, counts?: { runs?: number; distinctUsers?: number }) {
@@ -182,14 +184,13 @@ function summary(params: URLSearchParams, counts?: { runs?: number; distinctUser
   const until = Number(params.get("until"));
   const previous = until < midnight(8);
   const failedOnly = params.get("status") === "failed";
-  const goal = params.get("goalHit") === "true";
   const failed = previous ? 136 : 226;
-  const runs = counts?.runs ?? (failedOnly ? failed : goal ? (previous ? 1018 : 1074) : previous ? 8480 : 9412);
+  const runs = counts?.runs ?? (failedOnly ? failed : previous ? 8480 : 9412);
   const window = { since, until };
   const totals = {
     key: "all", runs, failed: failedOnly ? runs : failed, distinctUsers: counts?.distinctUsers ?? (failedOnly ? 193 : 1284),
     costUsd: failedOnly ? 12 : previous ? 1100 : 1200, durationMs: { p50: 6200, p90: 7500 },
-    completed: failedOnly ? 0 : runs - failed, cancelled: 0, active: 0, toolCalls: 2, toolErrors: 0, goalHits: goal ? runs : 0,
+    completed: failedOnly ? 0 : runs - failed, cancelled: 0, active: 0, toolCalls: 2, toolErrors: 0, goalHits: 0,
     inputTokens: 100, outputTokens: 60, cacheReadTokens: 25, cacheWriteTokens: 10,
   };
   return {
@@ -201,7 +202,8 @@ function summary(params: URLSearchParams, counts?: { runs?: number; distinctUser
 const issues = {
   scope: { filters: {} }, coverage: {},
   issues: [28, 141, 13].map(failedRunCount => ({
-    issueKey: "refund/timeout", category: "timeout", layer: "tool", toolName: "create_refund", exampleRuns: [], failedRunCount,
+    issueKey: failedRunCount === 141 ? "refund/timeout" : "other/" + failedRunCount,
+    category: "timeout", layer: "tool", toolName: "create_refund", exampleRuns: [], failedRunCount,
   })),
 };
 
@@ -214,15 +216,48 @@ const index = (rows = agents) => ({
 type SqlRequest = { sql: string; limit: number };
 const sqlRequest = (init: RequestInit): SqlRequest => JSON.parse(String(init.body));
 const isDaily = ({ sql }: SqlRequest) => sql.includes("END AS idx");
+const isGoalWindow = (request: SqlRequest) => !isDaily(request) && request.sql.includes("AS reached");
+const isPeopleOnly = ({ sql }: SqlRequest) => sql.includes("AS people FROM runs");
 
 const sqlPage = (rows: object[]) => ({ rows, coverage: {}, scope: { tables: ["runs", "outcomes"] } });
+
+function issueImpact(sql: string) {
+  const daily = Object.fromEntries([...sql.matchAll(/AS (d\d+)\b/g)].map(([, day]) => [day, 1]));
+  return { first_ts: new Date(midnight(8)).toISOString(), last_ts: new Date(now - 1).toISOString(), ...daily };
+}
+
+// The Issues list ranks the provider issue first. Overview needs the title matching the failed-run leader's key.
+function issueRows(sql: string) {
+  const common = { ...issueImpact(sql), errors: 141, runs: 141, failed_runs: 141, finished_runs: 0 };
+  return [
+    { ...common, issue_key: "model/provider", layer: "model", category: "provider_error", tool_name: "", people: 95 },
+    { ...common, issue_key: "refund/timeout", layer: "tool", category: "timeout", tool_name: "create_refund", people: 61 },
+  ];
+}
+
+function slotHistory(params: URLSearchParams, cause: "concurrency" | "rate_limit" | null = "concurrency") {
+  const since = Number(params.get("since"));
+  const untilExclusive = Number(params.get("until")) + 1;
+  const size = Number(params.get("bucketMs"));
+  const count = Math.ceil((untilExclusive - since) / size);
+  const peaks = params.has("agent") ? [1, 2, 1] : [2, cause === "concurrency" ? 10 : 5, 3];
+  const buckets = peaks.map((running, i) => {
+    const start = since + (count - 3 + i) * size;
+    const queued = !params.has("agent") && i === 1 && cause ? 1 : 0;
+    const queuedByCause = { concurrency: cause === "concurrency" ? queued : 0, rate_limit: cause === "rate_limit" ? queued : 0 };
+    return { start, end: Math.min(start + size, untilExclusive), peakAt: start, running, queued, limit: 10,
+      queuedByCause, limitScope: "tenant", atLimitMs: 0, transitions: 1 };
+  });
+  return { buckets, coverage: { source: "slot_history", sampled: false, availableSince: buckets[0].start,
+    untilExclusive, truncated: false }, nextCursor: null };
+}
 
 // Independent of the index. Two weeks each at the low and high ends of the usual range.
 function dailyRows(length = 35) {
   return Array.from({ length }, (_, idx) => {
-    const row = idx < 14 ? { runs: 1000, failed: 10, spend: 100, goal_runs: 100 } :
-      idx < 28 ? { runs: 2000, failed: 40, spend: 200, goal_runs: 300 } :
-      { runs: 1344, failed: 32, spend: 171.43, goal_runs: 150 };
+    const row = idx < 14 ? { runs: 1000, failed: 10, spend: 100.32, people: 500, reached: 50 } :
+      idx < 28 ? { runs: 2000, failed: 40, spend: 199.76, people: 1000, reached: 150 } :
+      { runs: 1344, failed: 32, spend: 171.43, people: 640, reached: 70 };
     return { idx: String(idx), ...row, failed_spend: "1.71" };
   });
 }
@@ -231,11 +266,20 @@ type Override = (path: string, params: URLSearchParams, init: RequestInit) => un
 function start(search = "", override?: Override) {
   const fetcher = vi.fn(async (url: string, init: RequestInit) => {
     const { pathname, searchParams: params } = new URL(url, location.origin);
-    const path = pathname.replace("/console/v2/", "");
+    const path = pathname === "/console/v3/slots/history" ? "slots/history" : pathname.replace("/console/v2/", "");
+    if (path === "analytics/sql") {
+      const { sql } = sqlRequest(init);
+      if (sql.startsWith("SELECT issue_key, layer")) return Response.json(sqlPage(issueRows(sql)));
+      if (sql.startsWith("SELECT MIN(a.ts) AS first_ts")) return Response.json(sqlPage([{ ...issueImpact(sql), runs: 7, people: 5 }]));
+      if (sql.includes("FROM admission_events AS a") || sql.includes("FROM errors WHERE") || sql.includes("FROM calls WHERE")) {
+        return Response.json(sqlPage([]));
+      }
+    }
     const custom = override?.(path, params, init);
     if (custom instanceof Response) return custom;
     if (custom !== undefined) return Response.json(custom);
     switch (path) {
+      case "slots/history": return Response.json(slotHistory(params));
       case "me": return Response.json({ tenant: "test", tenantId: "test", name: "Maya", busyAgents: { active: 4, limit: 10, queued: 0 } });
       case "me/v1-migration": return Response.json({ notice: null });
       case "billing": return Response.json({ balanceUsd: 12, monthSpendUsd, monthlyCapUsd: 8000 });
@@ -245,6 +289,11 @@ function start(search = "", override?: Override) {
       case "analytics/sql": {
         const request = sqlRequest(init);
         if (isDaily(request)) return Response.json(sqlPage(dailyRows(request.limit)));
+        if (isGoalWindow(request)) {
+          const current = request.sql.includes(`ts < '${new Date(now).toISOString()}'`);
+          const totals = current ? { people: 1284, reached: 801 } : { people: 1000, reached: 660 };
+          return Response.json(sqlPage([request.sql.includes("AS eligible") ? { ...totals, eligible: totals.people } : totals]));
+        }
         throw new Error("Unexpected SQL " + request.sql);
       }
       case "goals": return Response.json({ goals: [{ enabled: true, agent: null, matcher: { kind: "run_status" } }] });
@@ -270,11 +319,20 @@ function start(search = "", override?: Override) {
     .map(([url, init]) => ({ params: new URL(url, location.origin).searchParams, init }));
 }
 
+// Until the client sends handedOff, the two figures request identical summary URLs.
+function summaryReads(requests: ReturnType<typeof start>) {
+  const reads = requests("runs/summary").filter(({ params }) => !params.has("handedOff"));
+  return [...new Map(reads.map(read => [read.params.toString(), read])).values()];
+}
+
 const dailySql = (requests: ReturnType<typeof start>) =>
   requests("analytics/sql").map(({ init }) => sqlRequest(init)).filter(isDaily);
 
-const nonDailySql = (requests: ReturnType<typeof start>) =>
-  requests("analytics/sql").map(({ init }) => sqlRequest(init)).filter(request => !isDaily(request));
+const goalSql = (requests: ReturnType<typeof start>) =>
+  requests("analytics/sql").map(({ init }) => sqlRequest(init)).filter(isGoalWindow);
+
+const peopleSql = (requests: ReturnType<typeof start>) =>
+  requests("analytics/sql").map(({ init }) => sqlRequest(init)).filter(isPeopleOnly);
 
 const status = () => screen.getByText(/Typical reply/).closest("p")!;
 const linkFor = (name: string) => screen.getByText(name, { selector: "a span" }).closest("a")!;
@@ -285,7 +343,7 @@ const meter = () => cardElement("Running now").querySelector("[data-slot-meter]"
 function expectEmptyChart(title: string, value: string, sub = "") {
   const metric = card(title).getByText(value);
   expect(metric.classList).toContain("text-placeholder");
-  expect(metric.parentElement?.nextElementSibling?.textContent).toBe(sub);
+  expect(metric.parentElement?.nextElementSibling?.textContent).toEqual(sub);
   const block = cardElement(title).lastElementChild!;
   expect(block.classList).toContain("h-[142px]");
   expect(block.childElementCount).toBe(0);
@@ -301,16 +359,16 @@ it.each([[2, 8], [10, 1]])("buckets runs across the local DST boundary (%i/%i) w
   const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite");
   const db = new DatabaseSync(":memory:");
   try {
-    db.exec(`CREATE TABLE runs(ts TEXT, run_id TEXT, agent_id TEXT, definition_slug TEXT, status TEXT, cost_usd REAL);
+    db.exec(`CREATE TABLE runs(ts TEXT, run_id TEXT, agent_id TEXT, definition_slug TEXT, status TEXT, cost_usd REAL, user_id TEXT);
       CREATE TABLE outcomes(run_id TEXT);
       INSERT INTO outcomes VALUES ('hit'), ('hit');`);
-    const insert = db.prepare("INSERT INTO runs VALUES (?, ?, ?, ?, ?, ?)");
+    const insert = db.prepare("INSERT INTO runs VALUES (?, ?, ?, ?, ?, ?, ?)");
     const iso = (ms: number) => new Date(ms).toISOString();
-    insert.run(iso(local(0)), "hit", "s'1", "a'b", "completed", 3);
-    insert.run(iso(local(1) - 1), "failed", "s2", "a'b", "failed", 0.25);
-    insert.run(iso(local(1)), "other", "s3", "a'b", "completed", 1);
-    insert.run(iso(local(1)), "excluded", "s2", "other", "completed", 1);
-    insert.run(iso(until), "too-late", "s2", "a'b", "failed", 1);
+    insert.run(iso(local(0)), "hit", "s'1", "a'b", "completed", 3, "person-1");
+    insert.run(iso(local(1) - 1), "failed", "s2", "a'b", "failed", 0.25, "person-1");
+    insert.run(iso(local(1)), "other", "s3", "a'b", "completed", 1, "person-2");
+    insert.run(iso(local(1)), "excluded", "s2", "other", "completed", 1, "person-3");
+    insert.run(iso(until), "too-late", "s2", "a'b", "failed", 1, "person-4");
     const fetcher = vi.fn(async (_url: string, init: RequestInit) => {
       const { sql } = sqlRequest(init);
       guard.guardAndRewriteSql(sql, { tenantId: "tenant" });
@@ -324,9 +382,9 @@ it.each([[2, 8], [10, 1]])("buckets runs across the local DST boundary (%i/%i) w
     expect(sql).toContain(timeFilter({ since: local(-29), until }));
     for (let i = 0; i < limit; i++) expect(sql).toContain(`WHEN ts < '${iso(local(i - 28))}' THEN ${i}`);
     expect(days).toMatchObject([
-      { runs: 0, failed: 0, spend: 0, failedSpend: 0, goalRuns: 0, eligible: 0, rate: null },
-      { runs: 2, failed: 1, spend: 3.25, failedSpend: 0.25, goalRuns: 1, eligible: 2, rate: 0.5 },
-      { runs: 1, failed: 0, spend: 1, failedSpend: 0, goalRuns: 0, eligible: 0, rate: null },
+      { runs: 0, failed: 0, spend: 0, failedSpend: 0, reachedPeople: 0, eligiblePeople: 0, rate: null },
+      { runs: 2, failed: 1, spend: 3.25, failedSpend: 0.25, reachedPeople: 1, eligiblePeople: 1, rate: 1 },
+      { runs: 1, failed: 0, spend: 1, failedSpend: 0, reachedPeople: 0, eligiblePeople: 0, rate: null },
     ]);
     expect(usual.runs).toEqual({ low: 0, high: 0 });
     expect(usual.rate).toBeUndefined();
@@ -337,36 +395,38 @@ it.each([[2, 8], [10, 1]])("buckets runs across the local DST boundary (%i/%i) w
 
 it.each(["503", "cut", "truncated", "coverage", "invalid", "too long"])(
   "keeps headlines and marks all daily charts unavailable for %s results", async reason => {
-    const requests = start("", path => {
-      if (reason === "too long" && path === "goals") return { goals: [{ enabled: true, agent: "s".repeat(8192), matcher: {} }] };
-      if (path !== "analytics/sql") return;
+    const requests = start("", (path, _, init) => {
+      // Leave room for the two window queries, but not the daily buckets.
+      if (reason === "too long" && path === "goals") return { goals: [{ enabled: true, agent: "s".repeat(6800), matcher: {} }] };
+      if (path !== "analytics/sql" || !isDaily(sqlRequest(init))) return;
       if (reason === "503") return Response.json({ error: { code: "analytics_backend_unavailable" } }, { status: 503 });
       if (reason === "invalid") return sqlPage([{ idx: 28, runs: "unreadable" }]);
       const partial = sqlPage([dailyRows()[28]]);
       if (reason === "coverage") return { ...partial, coverage: { truncated: true } };
       return { ...partial, [reason]: true };
     });
-    await screen.findByText("· 11% of runs", {}, followup);
-    const values = ["9,412", "$1,200.00", "226", "1,074"];
+    await screen.findByText("Goals reached", {}, followup);
+    const values = ["9,412", "$1,200.00", "226", "62%"];
     for (const [i, title] of metrics.entries()) {
-      const message = await card(title).findByText("Daily chart unavailable right now.", {}, followup);
+      const message = await card(title).findByText(title + " by day can't load right now.", {}, followup);
       expect(message.parentElement?.classList).toContain("h-[142px]");
       expect(card(title).getByText(values[i])).toBeTruthy();
       expect(card(title).queryByLabelText(title)).toBeNull();
     }
     expect(screen.queryByText("Try again")).toBeNull();
-    expect(requests("analytics/sql")).toHaveLength(reason === "too long" ? 0 : 1);
+    expect(dailySql(requests)).toHaveLength(reason === "too long" ? 0 : 1);
+    expect(goalSql(requests)).toHaveLength(2);
   }, 15_000,
 );
 
 it("renders the 7-day status, cards and live figures and opens the leading issue", async () => {
   const requests = start();
-  const issue = await screen.findByRole("button", { name: "the same create_refund timeout" }, followup);
-  await card("Goals reached").findByText("down from 12% of runs in the previous 7 days", {}, followup);
+  const issue = await screen.findByRole("button", { name: "61 people hit create_refund timeouts" }, followup);
+  await card("Goals reached").findByText("down from 66% in the previous 7 days", {}, followup);
   await screen.findByRole("link", { name: monthSpend }, followup);
-  expect(status().textContent).toBe("9,412 runs for 1,284 people in the last 7 days, up 11% on the previous 7 days. " +
-    "2.4% failed, up from 1.6%. 141 of the 226 failed runs hit the same create_refund timeout. Typical reply 6.2\u00a0sec. " +
-    `1,074 runs reached a goal, 11% of all runs, down from 12%. Spend this month is ${monthSpend}, on pace for $7,939, close to your monthly cap of $8,000.`);
+  expect(status().textContent).toContain("9,412 runs for 1,284 people in the last 7 days, up 11% on the previous 7 days. " +
+    "2.4% failed, up from 1.6%. 141 of the 226 failed runs were one issue: 61 people hit create_refund timeouts. Typical reply 6.2\u00a0sec.");
+  expect(status().textContent).toContain(`Spend this month is ${monthSpend}, on pace for $7,939, close to your monthly cap of $8,000.`);
   expect(issue.querySelector("code")?.classList).toContain("text-[14px]");
   expect(issue.querySelector("code")?.textContent).toBe("create_refund");
   expect([...status().querySelectorAll("a")].map(a => a.pathname)).toEqual(
@@ -376,7 +436,8 @@ it("renders the 7-day status, cards and live figures and opens the leading issue
   expect(card("Runs").getByText("up from 8,480 in the previous 7 days")).toBeTruthy();
   expect(card("Failed runs").getByText("226").textContent).toContain("· 193 people");
   expect(card("Failed runs").getByText("up from 136 in the previous 7 days")).toBeTruthy();
-  expect(card("Goals reached").getByText("1,074").textContent).toBe("1,074· 11% of runs");
+  expect(status().textContent).toContain("62% of people reached a goal, down from 66%.");
+  expect(card("Goals reached").getByText("62%").textContent).toBe("62%· 801 people");
   expect(card("Spend").getByText("$1,200.00")).toBeTruthy();
   const failedSpendKey = await card("Spend").findByText("Spend on failed runs", {}, followup);
   expect(failedSpendKey.querySelector<HTMLElement>("[aria-hidden=true]")?.style.background).toBe("var(--destructive)");
@@ -389,49 +450,58 @@ it("renders the 7-day status, cards and live figures and opens the leading issue
     expect([...card(title).getByText(/^· /).classList]).toEqual(expect.arrayContaining(["whitespace-nowrap", "hidden", "@[200px]:inline"]));
     expect(card(title).getByText(/from .* in the previous 7 days/).classList).toContain("text-pretty");
   }
-  expect(document.querySelectorAll('[data-slot="chart"]')).toHaveLength(4);
-  const reads = requests("runs/summary").filter(({ params }) => Number(params.get("since")) === query.since &&
+  expect(await screen.findByText("4 now", {}, followup)).toBeTruthy();
+  expect(document.querySelectorAll('[data-slot="chart"]')).toHaveLength(5);
+  const reads = summaryReads(requests).filter(({ params }) => Number(params.get("since")) === query.since &&
     Number(params.get("until")) === now - 1);
-  expect(reads).toHaveLength(3);
-  expect(requests("runs/summary")).toHaveLength(5);
-  for (const { params } of requests("runs/summary")) {
+  expect(reads).toHaveLength(2);
+  expect(summaryReads(requests)).toHaveLength(3);
+  for (const { params } of summaryReads(requests)) {
     expect([params.get("groupBy"), params.get("limit")]).toEqual(["model", "1"]);
+    expect(params.has("goalHit")).toBe(false);
   }
-  expect(requests("analytics/sql")).toHaveLength(1);
+  expect(dailySql(requests)).toHaveLength(1);
+  expect(peopleSql(requests)).toHaveLength(0);
   expect(dailySql(requests)[0].limit).toBe(35);
   expect(dailySql(requests)[0].sql).toContain(timeFilter({ since: midnight(8 - 28), until: now }));
   expect(dailySql(requests)[0].sql).not.toContain("AS eligible");
-  expect(nonDailySql(requests)).toHaveLength(0);
+  expect(goalSql(requests).map(request => request.sql)).toEqual([
+    expect.stringContaining(timeFilter({ since: midnight(8), until: now })),
+    // The previous 7 days end at the same local time a week earlier.
+    expect.stringContaining(timeFilter({ since: midnight(1), until: +new Date(2026, 11, 7, 15, 5) })),
+  ]);
   const running = card("Running now");
   const waiting = card("Waiting for an answer");
   await running.findByText("6 slots free · No queue", {}, followup);
   expect(within(running.getByText("4")).getByText("of 10").classList).toContain("whitespace-nowrap");
   expect(linkFor("Running now").getAttribute("href")).toBe("/console/sessions?show=running");
   expect(linkFor("Waiting for an answer").getAttribute("href")).toBe("/console/sessions?show=waiting");
+  const figures = cardElement("Running now").parentElement!;
+  expect(within(figures).getByText("Live").tabIndex).toBe(0);
   for (const title of ["Running now", "Waiting for an answer"]) {
-    expect(cardElement(title).className).toBe(cardElement("Runs").className);
+    expect(cardElement(title).parentElement).toBe(figures);
     expect(linkFor(title).textContent).toBe(title + "›");
     expect(screen.getByText(title).tabIndex).toBe(-1);
-    expect(card(title).getByText("Live").tabIndex).toBe(0);
   }
   expect(meter().children).toHaveLength(10);
-  await waiting.findByText("2 approvals · 1 question", {}, followup);
+  await waiting.findByText("2 approvals · 1 question · oldest 2 days", {}, followup);
   expect(waiting.getByText("3")).toBeTruthy();
-  const note = await screen.findByText("Some runs had to wait in the last 7 days because all 8 slots were busy, most recently today at 10:59 AM.", {}, followup);
+  const note = await screen.findByText("Some runs had to wait in the last 7 days because all 8 slots were busy (your limit then), most recently today at 10:59 AM.", {}, followup);
   const row = note.parentElement!;
-  expect(row.previousElementSibling).toBe(cardElement("Running now").parentElement);
-  expect(row.previousElementSibling).toBe(cardElement("Waiting for an answer").parentElement);
-  expect(within(row).getByRole("link", { name: "Raise your limit" }).getAttribute("href")).toBe("/console/settings/billing");
+  expect(row.previousElementSibling?.classList).toContain("lg:grid-cols-[minmax(0,1fr)_minmax(280px,320px)]");
+  expect(row.previousElementSibling?.contains(figures)).toBe(true);
+  expect(row.previousElementSibling?.contains(screen.getByText("Slots in use"))).toBe(true);
+  expect(within(row).getByRole("link", { name: "Raise your limit" }).getAttribute("href")).toBe("/console/settings/billing?from=limit");
   expect(within(row).getByRole("link", { name: "Need more? Contact us" }).getAttribute("href")).toBe("mailto:support@camelai.com");
   fireEvent.click(issue);
   expect(new URLSearchParams(location.search).get("issue")).toBe("refund/timeout");
-  expect(await screen.findByRole("dialog", { name: "Issue" }, followup)).toBeTruthy();
+  expect(await screen.findByRole("dialog", { name: "61 people hit create_refund timeouts" }, followup)).toBeTruthy();
 }, 20_000);
 
 it.each([true, false])("continues at the scanned boundary and counts unique people only via SQL (available=%s)", async available => {
   const split = midnight(11);
   const requests = start("&agent=support-agent", (path, params, init) => {
-    if (path === "analytics/sql" && !isDaily(sqlRequest(init))) return available
+    if (path === "analytics/sql" && isPeopleOnly(sqlRequest(init))) return available
       ? { rows: [{ people: 1900 }], coverage: {}, scope: { tables: ["runs"] } }
       : Response.json({ error: { code: "analytics_backend_unavailable" } }, { status: 503 });
     if (path !== "runs/summary" || params.has("status") || params.has("goalHit")) return;
@@ -444,15 +514,15 @@ it.each([true, false])("continues at the scanned boundary and counts unique peop
     if (since === query.since && until === split) return summary(params, { runs: 9_413 });
   });
   const link = await screen.findByText(available ? "29,412 runs for 1,900 people" : "29,412 runs", {}, followup);
-  await waitFor(() => expect(nonDailySql(requests)).toHaveLength(1), followup);
+  await waitFor(() => expect(peopleSql(requests)).toHaveLength(1), followup);
   expect(link.closest("p")!.textContent).not.toContain("Typical reply");
   expect(card("Runs").getByText("29,412").textContent).toBe(available ? "29,412· 1,900 people" : "29,412");
-  expect(requests("runs/summary").filter(({ params }) => !params.has("status") && !params.has("goalHit") &&
+  expect(summaryReads(requests).filter(({ params }) => !params.has("status") && !params.has("goalHit") &&
     Number(params.get("since")) >= query.since)
     .map(({ params }) => [Number(params.get("since")), Number(params.get("until")), params.get("definitionSlug")])).toEqual([
     [query.since, now - 1, "support-agent"], [split + 1, now - 1, "support-agent"], [query.since, split, "support-agent"],
   ]);
-  expect(nonDailySql(requests)[0]).toEqual({
+  expect(peopleSql(requests)[0]).toEqual({
     sql: `SELECT COUNT(DISTINCT NULLIF(user_id, '')) AS people FROM runs WHERE ts >= '${new Date(query.since).toISOString()}' AND ts < '${new Date(now).toISOString()}' AND definition_slug = 'support-agent'`,
     limit: 1,
   });
@@ -462,7 +532,7 @@ it("keeps all 30 daily bars and the spend stack when a timestamp tie splits the 
   const split = midnight(3) + 500;
   const { since } = rangeWindow("30d", now);
   const requests = start("&range=30d", (path, params, init) => {
-    if (path === "analytics/sql" && !isDaily(sqlRequest(init))) return sqlPage([{ people: "2300" }]);
+    if (path === "analytics/sql" && isPeopleOnly(sqlRequest(init))) return sqlPage([{ people: "2300" }]);
     if (path !== "runs/summary" || params.has("status") || params.has("goalHit")) return;
     const start = Number(params.get("since"));
     const until = Number(params.get("until"));
@@ -480,13 +550,13 @@ it("keeps all 30 daily bars and the spend stack when a timestamp tie splits the 
   }
   expect(dailySql(requests)).toHaveLength(1);
   expect(dailySql(requests)[0].sql).toContain(timeFilter({ since: midnight(14 - 29 - 28), until: now }));
-  expect(requests("runs/summary").every(({ params }) => params.get("groupBy") === "model" && params.get("limit") === "1")).toBe(true);
+  expect(summaryReads(requests).every(({ params }) => params.get("groupBy") === "model" && params.get("limit") === "1")).toBe(true);
 });
 
 it("counts distinct people on failed runs via SQL after splitting the failed-only summary", async () => {
   const split = midnight(11);
   const requests = start("&agent=support-agent", (path, params, init) => {
-    if (path === "analytics/sql" && !isDaily(sqlRequest(init))) {
+    if (path === "analytics/sql" && isPeopleOnly(sqlRequest(init))) {
       return { rows: [{ people: "190" }], coverage: {}, scope: { tables: ["runs"] } };
     }
     if (path !== "runs/summary" || params.get("status") !== "failed") return;
@@ -501,7 +571,7 @@ it("counts distinct people on failed runs via SQL after splitting the failed-onl
   await screen.findByText("· 190 people", {}, followup);
   expect(card("Failed runs").getByText("226").textContent).toBe("226· 190 people");
   expect(card("Runs").getByText("9,412").textContent).toBe("9,412· 1,284 people");
-  expect(nonDailySql(requests)).toEqual([{
+  expect(peopleSql(requests)).toEqual([{
     sql: `SELECT COUNT(DISTINCT NULLIF(user_id, '')) AS people FROM runs WHERE ts >= '${new Date(query.since).toISOString()}' AND ts < '${new Date(now).toISOString()}' AND definition_slug = 'support-agent' AND status = 'failed'`,
     limit: 1,
   }]);
@@ -511,12 +581,14 @@ it("filters the two live figures, omits account issues and spend pace, and ignor
   const requests = start("&agent=support-agent", path => {
     if (path === "admission-events") return admission([{ detail: "rate_limit", limitValue: 99 }]);
   });
-  await screen.findByText("2 approvals", {}, followup);
+  await screen.findByText("2 approvals · oldest 6 sec", {}, followup);
   expect(status().textContent).toContain("support-agent spent $1,200.00 in the last 7 days.");
-  expect(status().textContent).not.toContain("failed runs hit");
+  expect(status().textContent).not.toContain("failed runs were one issue");
   expect(requests("issues")).toHaveLength(0);
-  expect(within(card("Running now").getByText("2")).getByText("support-agent")).toBeTruthy();
-  expect(cardElement("Running now").textContent).toContain("4 of 10 slots in use across all agents");
+  expect(card("Running now").getByText("2").textContent).toBe("2");
+  expect(card("Running now").getByText("support-agent · all agents: 4 of 10")).toBeTruthy();
+  expect(await screen.findByText("2 now", {}, followup)).toBeTruthy();
+  expect(screen.getByText("Other agents")).toBeTruthy();
   expect(meter().querySelectorAll(".bg-chart-1")).toHaveLength(2);
   expect(meter().querySelectorAll(".bg-chart-4")).toHaveLength(2);
   expect(card("Waiting for an answer").getByText("2")).toBeTruthy();
@@ -525,30 +597,44 @@ it("filters the two live figures, omits account issues and spend pace, and ignor
 
 it("switches from a picked day to Today with independent comparison bounds and chart context", async () => {
   const requests = start("&day=2026-12-12", (path, params) => {
+    if (path === "me") return { tenant: "test", tenantId: "test", busyAgents: { active: 10, limit: 10, queued: 2 } };
+    if (path === "issues") return { ...issues, issues: [{ ...issues.issues[1], failedRunCount: 22 }] };
     if (path === "admission-events") return admission([{ at: +new Date(2026, 11, 12, 10, 59), limitValue: 8 }]);
     if (path !== "runs/summary") return;
     if (params.has("status")) return summary(params, { runs: 0 });
-    if (Number(params.get("since")) === midnight(13)) return summary(params, { runs: params.has("goalHit") ? 744 : 6200 });
+    if (Number(params.get("since")) === midnight(12)) {
+      const page = summary(params);
+      return { ...page, totals: { ...page.totals, failed: 27 } };
+    }
+    if (Number(params.get("since")) === midnight(13)) return summary(params, { runs: 6200 });
   });
   await screen.findByText(/Typical reply/, {}, followup);
   await card("Runs").findByText("up from 8,480 on Sat Dec 5", {}, followup);
   expect(status().textContent).toContain("on Dec 12, up 11% from Sat Dec 5.");
   expect(status().textContent).toContain("Spend was $1,200.00 on Dec 12.");
+  await within(status()).findByText("create_refund", { selector: "code" }, followup);
+  expect(status().textContent).toContain("22 of the 27 failed runs hit create_refund timeouts.");
+  expect(status().textContent).not.toContain("61 people hit");
   await card("Spend").findByText("Spend on failed runs", {}, followup);
-  await screen.findByText("Some runs had to wait on Dec 12 because all 8 slots were busy, most recently at 10:59 AM.", {}, followup);
+  await screen.findByText("Some runs had to wait on Dec 12 because all 8 slots were busy (your limit then), most recently at 10:59 AM.", {}, followup);
+  expect(screen.queryByText(/Runs are waiting for a free slot now/)).toBeNull();
   expect(linkFor("Runs").getAttribute("href")).toBe("/console/usage?day=2026-12-12");
-  const windows = () => requests("runs/summary").filter(({ params }) => !params.has("status") && !params.has("goalHit"))
+  const windows = () => summaryReads(requests).filter(({ params }) => !params.has("status") && !params.has("goalHit"))
     .map(({ params }) => [Number(params.get("since")), Number(params.get("until")) + 1]);
   expect(windows()).toEqual([[midnight(12), midnight(13)], [midnight(5), midnight(6)]]);
   expect(dailySql(requests)).toHaveLength(1);
   expect(dailySql(requests)[0].limit).toBe(35);
   act(() => navigate("overview?range=today"));
   await card("Runs").findByText("up from 6,200 by this time yesterday", {}, followup);
-  await card("Goals reached").findByText("down from 12% of runs by this time yesterday", {}, followup);
+  await card("Goals reached").findByText("down from 66% by this time yesterday", {}, followup);
+  await screen.findByText("Runs are waiting for a free slot now: all 10 slots are busy.", {}, followup);
+  expect(screen.queryByText(/Some runs had to wait/)).toBeNull();
   expect(status().textContent).toContain("today, up 52% from this time yesterday.");
   expect(windows()).toContainEqual([midnight(13), +new Date(2026, 11, 13, 15, 5)]);
   expect(windows()).toContainEqual([midnight(14), now]);
-  expect(requests("runs/summary")).toHaveLength(10);
+  expect(summaryReads(requests)).toHaveLength(6);
+  expect(goalSql(requests).map(request => request.sql)).toEqual(windows().map(([since, until]) =>
+    expect.stringContaining(timeFilter({ since, until }))));
   for (const title of metrics) expect(card(title).getByText("Today so far")).toBeTruthy();
   act(() => navigate("overview?day=2026-12-14"));
   await card("Runs").findByText("up from 8,480 by this time last Monday", {}, followup);
@@ -565,27 +651,29 @@ it("shows the no-runs message, leaves zero comparisons blank and replaces the go
     }
   });
   expect((await screen.findByText("No runs in the last 7 days. Runs show up here as soon as they start.", {}, followup)).tagName).toBe("P");
-  await card("Goals reached").findByText("No goals yet.", {}, followup);
+  await waitFor(() => expect(dailySql(requests)).toHaveLength(1), followup);
   expectEmptyChart("Runs", "0");
   expectEmptyChart("Spend", "$0.00");
   expectEmptyChart("Failed runs", "0");
   expect(card("Spend").queryByText("Spend on failed runs")).toBeNull();
+  expect(card("Goals reached").getByText("No goals yet.")).toBeTruthy();
   expect(card("Goals reached").getByText("A goal marks a run that did what you wanted, like an order tracked.")).toBeTruthy();
   expect(cardElement("Goals reached").querySelector('[data-slot="chart"]')).toBeNull();
-  expect(dailySql(requests)[0].sql).not.toContain("FROM outcomes");
+  expect(goalSql(requests)).toHaveLength(0);
+  expect(dailySql(requests)[0].sql).not.toContain("outcomes");
   expect(requests("runs/summary").some(({ params }) => params.has("goalHit"))).toBe(false);
 });
 
 it("keeps a known zero goal rate and shows daily failed spend even when the failed people read fails", async () => {
-  start("", (path, params) => {
-    if (path === "analytics/sql") return sqlPage(dailyRows().map(row => ({ ...row, goal_runs: 0 })));
-    if (path !== "runs/summary") return;
-    if (params.has("status")) return new Response(null, { status: 500 });
-    if (params.has("goalHit")) return summary(params, { runs: 0 });
+  start("", (path, params, init) => {
+    if (path === "analytics/sql") return sqlPage(isDaily(sqlRequest(init))
+      ? dailyRows().map(row => ({ ...row, reached: 0 })) : [{ people: 1284, reached: 0 }]);
+    if (path === "runs/summary" && params.has("status")) return new Response(null, { status: 500 });
   });
-  await screen.findByText("· 0% of runs", {}, followup);
+  await screen.findByText("0% of people reached a goal", {}, followup);
   await card("Spend").findByText("Spend on failed runs", {}, followup);
-  expectEmptyChart("Goals reached", "0", "same share as in the previous 7 days");
+  expectEmptyChart("Goals reached", "0%", "same share as in the previous 7 days");
+  expect(card("Goals reached").getByText("· 0 people")).toBeTruthy();
   expect(card("Spend").getByText("$1,200.00")).toBeTruthy();
 });
 
@@ -606,83 +694,84 @@ it("replaces the cards with Get started when the account has neither sessions no
   expect(screen.getByRole("heading", { name: "Sessions" })).toBeTruthy();
 });
 
-it("uses one grouped read per period for ten goals and counts a session named by key and ID once", async () => {
-  const requests = start("", (path, params) => {
+it("uses one read per period for ten goals, with no per-session summaries", async () => {
+  const requests = start("", (path, _, init) => {
     if (path === "goals") return {
       goals: ["s", "ticket", ...Array.from({ length: 8 }, (_, i) => "s" + i)].map(agent => ({ agent, enabled: true, matcher: {} })),
     };
-    if (path === "runs/summary" && params.get("groupBy") === "agent") {
-      const page = summary(params);
-      return { ...page, counts: { ...page.counts, groupsTotal: 2 }, groups: [
-        { key: "s", agentKey: "ticket", runs: 5370 }, { key: "unrelated", runs: page.totals.runs - 5370 },
-      ] };
-    }
+    if (path === "analytics/sql" && isDaily(sqlRequest(init))) return sqlPage(dailyRows().map(row => ({ ...row, eligible: row.people })));
   });
-  await screen.findByText("· 20% of the runs a goal applies to", {}, followup);
-  expect(requests("runs/summary").filter(({ params }) => params.get("groupBy") === "agent")).toHaveLength(2);
+  await screen.findByLabelText("Goals reached", {}, followup);
+  expect(goalSql(requests)).toHaveLength(2);
+  expect(dailySql(requests)).toHaveLength(1);
+  expect(requests("runs/summary").some(({ params }) => params.has("goalHit") || params.get("groupBy") === "agent")).toBe(false);
   expect(requests("runs/summary").some(({ params }) => params.has("agent"))).toBe(false);
 });
 
-it("deduplicates scoped sessions, sums denominators and compares counts even with zero previous eligible runs", async () => {
-  const requests = start("", (path, params) => {
-    if (path === "analytics/sql") return sqlPage(dailyRows().map(row => ({
-      ...row, eligible: row.idx === "31" ? "0" : "1000", goal_runs: row.idx === "31" ? 0 : row.goal_runs,
-    })));
+it("deduplicates scoped sessions and counts eligible people in one query per window", async () => {
+  const requests = start("", (path, _, init) => {
     if (path === "goals") return { goals: ["a", "a", "b"].map(agent => ({ enabled: true, agent, matcher: {} })) };
-    if (path === "runs/summary" && params.has("agent")) {
-      return summary(params, { runs: Number(params.get("until")) < midnight(8) ? 0 : 4500 });
-    }
+    if (path !== "analytics/sql") return;
+    const request = sqlRequest(init);
+    if (isDaily(request)) return sqlPage(dailyRows().map(row => ({
+      ...row, eligible: row.idx === "31" ? "0" : "500", reached: row.idx === "31" ? 0 : row.reached,
+    })));
+    if (request.sql.includes(timeFilter(query))) return sqlPage([{ people: 1284, eligible: 1000, reached: 620 }]);
+    return sqlPage([{ people: 900, eligible: 0, reached: 0 }]);
   });
-  const link = await screen.findByRole("link", { name: "1,074 runs reached a goal" }, followup);
-  expect(link.closest("p")!.textContent).toContain("1,074 runs reached a goal, 12% of the runs a goal applies to.");
-  expect(card("Goals reached").getByText("· 12% of the runs a goal applies to")).toBeTruthy();
-  await card("Goals reached").findByText("up from 1,018 in the previous 7 days", {}, followup);
   const chart = await screen.findByLabelText("Goals reached", {}, followup);
+  expect(card("Goals reached").getByText("62%").textContent).toBe("62%· 620 people");
+  expect(status().textContent).toContain("62% of the people your goals apply to reached a goal.");
+  expect(card("Goals reached").getByText("up from 0 in the previous 7 days")).toBeTruthy();
   expect(dailySql(requests)).toHaveLength(1);
-  expect(dailySql(requests)[0].sql).toContain("COUNT(CASE WHEN agent_id IN ('a', 'b') THEN 1 END) AS eligible");
+  expect(goalSql(requests)).toHaveLength(2);
+  for (const { sql } of [...dailySql(requests), ...goalSql(requests)]) {
+    expect(sql).toContain("COUNT(DISTINCT CASE WHEN agent_id IN ('a', 'b') THEN NULLIF(user_id, '') END) AS eligible");
+  }
   await waitFor(() => expect(chart.querySelectorAll(".recharts-line-dots rect")).toHaveLength(6), followup);
   expect(chart.querySelector(".recharts-line-curve")?.getAttribute("d")?.match(/M/g)).toHaveLength(2);
   fireEvent.focus(chart);
-  await card("Goals reached").findByText("Dec 8 · 15% · 150 of 1,000 runs · usually 10%–30%", {}, followup);
-  expect(requests("runs/summary").filter(({ params }) => params.has("agent") && Number(params.get("until")) === now - 1 &&
-    Number(params.get("since")) === query.since).map(({ params }) => params.get("agent"))).toEqual(["a", "b"]);
+  await expectDailyTooltip(chart, "Dec 8 · 14% · 70 of 500 people", "usually 10%–30%");
+  expect(summaryReads(requests).some(({ params }) => params.has("agent"))).toBe(false);
 });
 
 it("keeps the goal count without inventing a rate beyond ten scopes", async () => {
   const requests = start("", path => {
     if (path === "goals") return { goals: Array.from({ length: 11 }, (_, i) => ({ enabled: true, agent: "s" + i, matcher: {} })) };
   });
-  await screen.findByText("1,074 runs reached a goal", {}, followup);
-  expect(status().textContent).toContain("1,074 runs reached a goal.");
-  expect(card("Goals reached").getByText("1,074").textContent).toBe("1,074");
-  await card("Goals reached").findByText("up from 1,018 in the previous 7 days", {}, followup);
-  await card("Goals reached").findByText("Daily chart unavailable right now.", {}, followup);
-  expect(dailySql(requests)[0].sql).not.toContain("AS eligible");
-  expect(requests("runs/summary").some(({ params }) => params.has("agent"))).toBe(false);
-});
-
-it("compares rising shares when the goal count falls", async () => {
-  start("", (path, params) => {
-    if (path !== "runs/summary" || params.has("status")) return;
-    const previous = Number(params.get("until")) < query.since;
-    return summary(params, { runs: params.has("goalHit") ? (previous ? 1200 : 1000) : previous ? 10000 : 5000 });
-  });
-  await screen.findByText("up from 12% of runs in the previous 7 days", {}, followup);
-  expect(status().textContent).toContain("1,000 runs reached a goal, 20% of all runs, up from 12%.");
-});
-
-it("compares the displayed goal shares even when the counts change", async () => {
-  start("", (path, params) => {
-    if (path !== "runs/summary" || params.has("status")) return;
-    const previous = Number(params.get("until")) < query.since;
-    const runs = params.has("goalHit") ? (previous ? 1_210 : 1_180) : 10_000;
-    return summary(params, { runs });
-  });
   await screen.findByText("Goals reached", {}, followup);
-  const goals = card("Goals reached");
-  await goals.findByText("same share as in the previous 7 days", {}, followup);
-  expect(goals.getByText("1,180").textContent).toBe("1,180· 12% of runs");
-  expect(status().textContent).toContain("1,180 runs reached a goal, 12% of all runs, the same as the previous 7 days.");
+  await card("Goals reached").findByText("up from 660 in the previous 7 days", {}, followup);
+  expect(status().textContent).toContain("801 people reached a goal.");
+  expect(card("Goals reached").getByText("801").textContent).not.toContain("%");
+  await card("Goals reached").findByText("Goals reached by day can't load right now.", {}, followup);
+  expect(dailySql(requests)[0].sql).not.toContain("AS eligible");
+  expect(goalSql(requests)).toHaveLength(2);
+  for (const { sql } of goalSql(requests)) expect(sql).not.toContain("AS eligible");
+  expect(summaryReads(requests).some(({ params }) => params.has("agent"))).toBe(false);
+});
+
+it("omits the goal sentence and explains when no people were recorded", async () => {
+  start("", (path, _, init) => {
+    if (path === "analytics/sql" && isGoalWindow(sqlRequest(init))) return sqlPage([{ people: 0, reached: 0 }]);
+  });
+  await screen.findByText("No people recorded on these runs", {}, followup);
+  expect(card("Goals reached").getByText("0")).toBeTruthy();
+  expect(status().querySelector('a[href="/console/outcomes"]')).toBeNull();
+});
+
+it.each([
+  { people: 500, reached: 100, previous: 120, percent: "20%", comparison: "up from 12%", change: "up from 12% in the previous 7 days" },
+  { people: 1000, reached: 118, previous: 121, percent: "12%", comparison: "the same as the previous 7 days", change: "same share as in the previous 7 days" },
+])("compares displayed shares when fewer people reach a goal ($comparison)", async ({ people, reached, previous, percent, comparison, change }) => {
+  start("", (path, _, init) => {
+    if (path !== "analytics/sql") return;
+    const request = sqlRequest(init);
+    if (isGoalWindow(request)) return sqlPage([request.sql.includes(timeFilter(query))
+      ? { people, reached } : { people: 1000, reached: previous }]);
+  });
+  await screen.findByText(change, {}, followup);
+  expect(card("Goals reached").getByText(percent, { selector: "div" }).textContent).toBe(percent + "· " + reached + " people");
+  expect(status().textContent).toContain(percent + " of people reached a goal, " + comparison + ".");
 });
 
 const bars = (chart: Element) => [...chart.querySelectorAll(".recharts-bar-rectangle path")];
@@ -690,6 +779,16 @@ const opacities = (chart: Element) => bars(chart).map(bar => bar.getAttribute("o
 
 const dots = (chart: Element) => [...chart.querySelectorAll(".recharts-line-dots rect")];
 const usualBand = (chart: Element) => chart.querySelector('[fill-opacity="0.065"]');
+
+function expectDailyTooltip(chart: Element, first: string, usual?: string) {
+  const wrapper = chart.closest(".recharts-wrapper")!;
+  return waitFor(() => {
+    const lines = wrapper.querySelectorAll("[data-tooltip-above] > div > div");
+    expect(Array.from(lines, line => line.textContent)).toEqual(usual ? [first, usual] : [first]);
+    expect(Array.from(lines[0].querySelectorAll("span.whitespace-nowrap"), part => part.textContent)).toEqual(first.split(" · "));
+    if (usual) expect(lines[1].classList).toContain("text-muted-foreground");
+  }, followup);
+}
 
 it("keeps the 30-day chart context, highlights the picked day and includes each usual band", async () => {
   const requests = start("&range=30d&agent=support-agent&day=2026-12-12");
@@ -714,24 +813,28 @@ it("keeps the 30-day chart context, highlights the picked day and includes each 
   expect(dailySql(requests)[0].sql).toContain("definition_slug = 'support-agent'");
   const goal = screen.getByLabelText("Goals reached");
   fireEvent.mouseMove(goal.closest(".recharts-wrapper")!, { clientX: 234, clientY: 75 });
-  await screen.findByText("Today so far · 11% · 150 of 1,344 runs", {}, followup);
-  fireEvent.click(goal.querySelector(".recharts-active-dot rect")!);
+  await expectDailyTooltip(goal, "Today · 11% · 70 of 640 people");
+  const active = [...goal.querySelectorAll(".recharts-active-dot rect")];
+  expect(active.map(rect => ["width", "height", "fill"].map(key => rect.getAttribute(key)))).toEqual([
+    ["12", "12", "var(--card)"], ["8", "8", "var(--foreground)"],
+  ]);
+  fireEvent.click(active[1]);
   expect(location.pathname + location.search).toBe("/console/outcomes?range=30d&agent=support-agent&day=2026-12-14");
 }, 20_000);
 
 it("shows usual ranges in all four tooltips, draws the goal rate on two ticks and opens Outcomes from a point", async () => {
   start("&agent=support-agent");
   const tips = {
-    "Runs": "1,344 runs · usually 1,000–2,000",
-    "Spend": "$171.43 · $1.71 on failed runs · usually $100.00–$200.00",
-    "Failed runs": "32 failed · usually 10–40",
-    "Goals reached": "11% · 150 of 1,344 runs · usually 10%–15%",
+    "Runs": ["1,344 runs", "usually 1,000–2,000"],
+    "Spend": ["$171.43 · $1.71 failed", "usually $100–$200"],
+    "Failed runs": ["32 failed", "usually 10–40"],
+    "Goals reached": ["11% · 70 of 640 people", "usually 10%–15%"],
   };
-  for (const [title, tip] of Object.entries(tips)) {
+  for (const [title, [tip, usual]] of Object.entries(tips)) {
     const chart = await screen.findByLabelText(title, {}, followup);
     expect(usualBand(chart)).toBeNull();
     fireEvent.focus(chart);
-    await screen.findByText("Dec 8 · " + tip, {}, followup);
+    await expectDailyTooltip(chart, "Dec 8 · " + tip, usual);
     fireEvent.blur(chart);
   }
   const goal = screen.getByLabelText("Goals reached");
@@ -745,12 +848,12 @@ it("shows usual ranges in all four tooltips, draws the goal rate on two ticks an
 
 it("keeps Today full, mutes the six context days and excludes usual ranges from partial-day tooltips", async () => {
   const requests = start("&range=today");
-  await screen.findByText("Some runs had to wait today because all 8 slots were busy, most recently at 10:59 AM.", {}, followup);
+  await screen.findByText("Some runs had to wait today because all 8 slots were busy (your limit then), most recently at 10:59 AM.", {}, followup);
   const tips = {
     "Runs": "1,344 runs",
-    "Spend": "$171.43 · $1.71 on failed runs",
+    "Spend": "$171.43 · $1.71 failed",
     "Failed runs": "32 failed",
-    "Goals reached": "11% · 150 of 1,344 runs",
+    "Goals reached": "11% · 70 of 640 people",
   };
   for (const [title, tip] of Object.entries(tips)) {
     const chart = await screen.findByLabelText(title, {}, followup);
@@ -772,40 +875,97 @@ it("keeps Today full, mutes the six context days and excludes usual ranges from 
       await waitFor(() => expect(opacities(chart)).toEqual(highlighted(0)), followup);
     }
     fireEvent.mouseMove(wrapper, { clientX: 225, clientY: 88 });
-    await screen.findByText("Today so far · " + tip, {}, followup);
-    expect(tooltip.style.transform).toMatch(/, 0px\)$/);
+    await expectDailyTooltip(chart, "Today · " + tip);
+    expect(tooltip.style.transform).toMatch(/, 26px\)$/);
     fireEvent.mouseLeave(wrapper);
     if (!goals) await waitFor(() => expect(opacities(chart)).toEqual(highlighted(6)), followup);
     fireEvent.click(goals ? dots(chart)[7] : bars(chart)[6]);
     expect(location.pathname + location.search).toBe("/console/?range=today");
   }
-  expect(requests("runs/summary")).toHaveLength(5);
+  expect(summaryReads(requests)).toHaveLength(3);
   expect(dailySql(requests)).toHaveLength(1);
   expect(dailySql(requests)[0].sql).toContain(timeFilter({ since: midnight(8 - 28), until: now }));
 }, 20_000);
 
 it("omits usual ranges for short history, formats fractional ticks and picks a Spend day with the current filters", async () => {
-  start("&agent=support-agent", path => {
-    if (path === "analytics/sql") return {
-      ...sqlPage(dailyRows().map(row => ({ ...row, goal_runs: 1 }))),
+  start("&agent=support-agent", (path, _, init) => {
+    if (path === "analytics/sql" && isDaily(sqlRequest(init))) return {
+      ...sqlPage(dailyRows().map(row => ({ ...row, reached: 1 }))),
       coverage: { dataStartAt: new Date(midnight(8 - 13)).toISOString() },
     };
   });
   const goal = await screen.findByLabelText("Goals reached", {}, followup);
   fireEvent.focus(goal);
-  await screen.findByText("Dec 8 · 0% · 1 of 1,344 runs", {}, followup);
+  await expectDailyTooltip(goal, "Dec 8 · 0% · 1 of 640 people");
   expect(Array.from(goal.querySelectorAll(".recharts-yAxis-tick-labels text"), el => el.textContent)).toEqual(["0.5%", "1%"]);
   const spend = await screen.findByLabelText("Spend", {}, followup);
   fireEvent.focus(spend);
-  await screen.findByText("Dec 8 · $171.43 · $1.71 on failed runs", {}, followup);
+  await expectDailyTooltip(spend, "Dec 8 · $171.43 · $1.71 failed");
   fireEvent.click(bars(spend)[5]);
   expect(location.pathname + location.search).toBe("/console/spend?agent=support-agent&day=2026-12-13");
+});
+
+it("shows the newest last run when no slots are in use and nothing is queued", async () => {
+  start("", path => {
+    if (path === "me") return { tenant: "test", tenantId: "test", busyAgents: { active: 0, limit: 10, queued: 0 } };
+    if (path === "agents") return index([30, 8, 15].map((minutes, i) => ({
+      ...agents[i], running: false, latestRun: { ...agents[i].latestRun, status: "completed", at: now - minutes * 60_000 },
+    })));
+  });
+  await screen.findByText("Last run 8 min ago", {}, followup);
+  expect(card("Running now").getByText("0")).toBeTruthy();
+});
+
+it.each([null, "rate_limit"] as const)("hides the past queue footer when history has no slot queue (cause %s)", async cause => {
+  const requests = start("", (path, params) => {
+    if (path === "slots/history") return slotHistory(params, cause);
+  });
+  await screen.findByText("4 now", {}, followup);
+  expect(requests("admission-events")).toHaveLength(1);
+  expect(screen.queryByText(/Some runs had to wait/)).toBeNull();
+  expect(screen.queryByText("Raise your limit")).toBeNull();
+});
+
+it("keeps a live team queue visible under an agent filter even without a historical queue", async () => {
+  start("&agent=support-agent", (path, params) => {
+    if (path === "me") return { tenant: "test", tenantId: "test", busyAgents: { active: 10, limit: 10, queued: 2 } };
+    if (path === "slots/history") return slotHistory(params, null);
+    if (path === "admission-events") return admission([]);
+  });
+  await screen.findByText("2 now", {}, followup);
+  expect(screen.getByText("Runs are waiting for a free slot now: all 10 slots are busy.")).toBeTruthy();
+  expect(screen.getByRole("link", { name: "Raise your limit" }).getAttribute("href")).toBe("/console/settings/billing?from=limit");
+});
+
+it.each(["before pointer down", "between pointer down and up"])("opens the queue issue when the chart takes focus %s", async when => {
+  vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(1032);
+  vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(252);
+  start();
+  const nowLabel = await screen.findByText("4 now", {}, followup);
+  const chart = nowLabel.closest('[role="application"]')!;
+  const queued = () => chart.querySelector<SVGPathElement>('.recharts-bar-rectangle path[fill="var(--color-queued)"]')!;
+  const centre = (axis: string, size: string) => Number(queued().getAttribute(axis)) + Number(queued().getAttribute(size)) / 2;
+  const point = { clientX: centre("x", "width"), clientY: centre("y", "height"), pointerType: "mouse" };
+  if (when === "before pointer down") fireEvent.focus(chart);
+  fireEvent.pointerOver(queued(), point);
+  fireEvent.mouseMove(chart.closest(".recharts-wrapper")!, point);
+  await screen.findByText("Opens the queue issue", {}, followup);
+  // Keep the original event target. Finding the bar again after focus would mask a lost click.
+  const bar = queued();
+  fireEvent.pointerDown(bar, point);
+  expect(bar.isConnected).toBe(true);
+  if (when === "between pointer down and up") fireEvent.focus(chart);
+  expect.soft(bar.isConnected, "The pressed bar must survive focus").toBe(true);
+  fireEvent.pointerUp(bar, point);
+  fireEvent.click(bar, point);
+  await expect.poll(() => new URLSearchParams(location.search).get("issue")).toBe("admission:queued");
+  await screen.findByRole("dialog", { name: "5 people waited for a free slot" }, followup);
 });
 
 it("freezes through overlapping hover and focus without polling unchanged waiting sessions", async () => {
   let rows = agents;
   const requests = start("", path => path === "agents" ? index(rows) : undefined);
-  const sub = await screen.findByText("2 approvals · 1 question", {}, followup);
+  const sub = await screen.findByText("2 approvals · 1 question · oldest 2 days", {}, followup);
   const waiting = linkFor("Waiting for an answer");
   const running = linkFor("Running now");
   fireEvent.pointerOver(waiting);
@@ -817,12 +977,12 @@ it("freezes through overlapping hover and focus without polling unchanged waitin
   await act(() => refreshAgentIndex());
   expect(requests("agents/session-4")).toHaveLength(2);
   expect(requests("agents/session-6")).toHaveLength(1);
-  expect(sub.textContent).toBe("2 approvals · 1 question");
+  expect(sub.textContent).toBe("2 approvals · 1 question · oldest 2 days");
   fireEvent.pointerOut(waiting);
   act(() => waiting.focus());
-  expect(sub.textContent).toBe("2 approvals · 1 question");
+  expect(sub.textContent).toBe("2 approvals · 1 question · oldest 2 days");
   act(() => waiting.blur());
-  expect(sub.textContent).toBe("1 approval · 1 question");
+  expect(sub.textContent).toBe("1 approval · 1 question · oldest 2 days");
 });
 
 it("leaves the split blank if a session has no pending input and falls back to the current limit for mixed events", async () => {
@@ -843,11 +1003,11 @@ it("names provider errors and uses the queue fallback without a slot limit", asy
     if (path === "me") return { tenant: "test", tenantId: "test", busyAgents: { active: 0, limit: 0, queued: 0 } };
     if (path === "admission-events") return admission([{ at: +new Date(2026, 11, 12, 10, 59) }]);
     if (path === "issues") return { ...issues, issues: [
-      { ...issues.issues[1], layer: "model", category: "provider_error", toolName: "" },
+      { ...issues.issues[1], issueKey: "model/provider", layer: "model", category: "provider_error", toolName: "" },
     ] };
   });
-  await screen.findByRole("button", { name: "the same model provider error" }, followup);
-  expect(status().textContent).toContain("141 of the 226 failed runs hit the same model provider error.");
+  await screen.findByRole("button", { name: "95 people hit model provider errors" }, followup);
+  expect(status().textContent).toContain("141 of the 226 failed runs were one issue: 95 people hit model provider errors.");
   await screen.findByText("Some runs had to wait in the last 30 days because every slot was busy, most recently Dec 12 at 10:59 AM.", {}, followup);
   expect(card("Running now").getByText("0").classList).toContain("text-placeholder");
 });
@@ -888,7 +1048,7 @@ it("stops after five pages of rate limits, hides minor issues and uses plain spe
   await screen.findByRole("link", { name: "$1,200.00" }, followup);
   await waitFor(() => expect(requests("admission-events")).toHaveLength(5), followup);
   expect(screen.queryByText("Raise your limit")).toBeNull();
-  expect(status().textContent).not.toContain("failed runs hit");
+  expect(status().textContent).not.toContain("failed runs were one issue");
   expect(status().textContent).toContain("Spend was $1,200.00 in the last 7 days.");
 });
 
@@ -901,8 +1061,8 @@ it("retries a failed current read and leaves the issue clause out on a warehouse
   });
   const retry = await screen.findByRole("button", { name: "Try again" }, followup);
   expect(retry.closest("p")!.textContent).toBe("Couldn't load this summary. Try again");
-  expect(screen.queryByText("Couldn't load.")).toBeNull();
   for (const title of metrics) {
+    expect(card(title).queryByText("Couldn't load.")).toBeNull();
     expect(card(title).getByText("–")).toBeTruthy();
     expect(card(title).getByText("Last 7 days")).toBeTruthy();
     expect(cardElement(title).querySelector('[class~="h-[142px]"]')).toBeNull();
@@ -910,19 +1070,20 @@ it("retries a failed current read and leaves the issue clause out on a warehouse
   fail = false;
   fireEvent.click(retry);
   await screen.findByText(/Typical reply/, {}, followup);
-  expect(status().textContent).not.toContain("failed runs hit");
+  expect(status().textContent).not.toContain("failed runs were one issue");
 });
 
-it.each(["goals", "goalHit"])("shows only a Goals error when the %s read fails", async read => {
-  start("", (path, params) => {
-    if (read === "goals" ? path === "goals" : path === "runs/summary" && params.has("goalHit")) {
+it.each(["goals", "goal window"])("shows only a Goals error when the %s read fails", async read => {
+  start("", (path, _, init) => {
+    if (read === "goals" ? path === "goals" : path === "analytics/sql" && isGoalWindow(sqlRequest(init))) {
       return new Response(null, { status: 500 });
     }
   });
-  await screen.findByText("Couldn't load.", {}, followup);
+  // Under these v2 fixtures Handed off can't load either (its filter needs v3), so wait on the Goals card itself.
+  await waitFor(() => expect(card("Goals reached").getByText("Couldn't load.")).toBeTruthy(), followup);
   expectEmptyChart("Goals reached", "–", "Couldn't load.");
   await screen.findByLabelText("Runs", {}, followup);
-  expect(status().textContent).not.toContain("reached a goal");
+  expect(status().querySelector('a[href="/console/outcomes"]')).toBeNull();
 });
 
 it("labels the newest runs if the continuation is still truncated after 21 reads", async () => {
@@ -939,14 +1100,14 @@ it("labels the newest runs if the continuation is still truncated after 21 reads
   const note = await screen.findByText("These figures cover the newest 199,990 runs in this range.", {}, followup);
   expect(note.classList).toContain("text-muted-foreground");
   expect(note.closest("p")!.textContent).not.toContain("Typical reply");
-  expect(requests("runs/summary").filter(({ params }) => Number(params.get("since")) >= query.since &&
+  expect(summaryReads(requests).filter(({ params }) => Number(params.get("since")) >= query.since &&
     !params.has("status"))).toHaveLength(21);
 });
 
 it("handles one person, no failures, no comparison and a forecast over the monthly cap", async () => {
   start("", (path, params) => {
     if (path === "billing" && params.has("detail")) return { monthSpendUsd, monthlyCapUsd: 7000 };
-    if (path === "analytics/sql") return sqlPage([{ idx: 34, runs: 1, failed: 0, spend: 1200, failed_spend: 0, goal_runs: 0 }]);
+    if (path === "analytics/sql") return sqlPage([{ idx: 34, runs: 1, failed: 0, spend: 1200, failed_spend: 0, people: 1, reached: 0 }]);
     if (path === "goals") return { goals: [] };
     if (path === "runs/summary") {
       const page = summary(params);
@@ -986,9 +1147,13 @@ it("shows the large-capacity meter and empty waiting copy, then holds neither va
     if (path === "me") return { tenant: "test", tenantId: "test", name: "Maya", busyAgents: { active: 15, limit: 60, queued: 2 } };
     if (path === "agents") return fail ? new Response(null, { status: 500 }) : index([]);
   });
-  await screen.findByText("45 slots free · 2 queued", {}, followup);
+  const queued = await screen.findByText("2 queued", { selector: "span" }, followup);
+  expect(cardElement("Running now").contains(queued)).toBe(true);
+  expect(queued.parentElement?.textContent).toBe("45 slots free · 2 queued");
+  expect(queued.classList).toContain("text-foreground");
   expect(meter().querySelector<HTMLElement>(".bg-chart-1")?.style.width).toBe("25%");
-  expect(screen.getByText("Runs paused on an approval or a question show up here.")).toBeTruthy();
+  expect(card("Waiting for an answer").getByText("None right now")).toBeTruthy();
+  expect(screen.queryByText(/Runs are waiting for a free slot now/)).toBeNull();
   fail = true;
   await act(() => refreshAgentIndex());
   for (const name of ["Running now", "Waiting for an answer"]) {
@@ -1019,7 +1184,7 @@ it("keeps the Home prompt and Connect dialog usable when Overview reads fail", a
     if (path === "analytics/sql" || path === "issues") return new Response(null, { status: 503 });
   });
   await screen.findByText("Couldn't load this summary.", {}, followup);
-  expect(screen.queryByText("Couldn't load.")).toBeNull();
+  for (const title of metrics) expect(card(title).queryByText("Couldn't load.")).toBeNull();
   expect(screen.getByRole("button", { name: "Copy as prompt" })).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "Connect" }));
   const dialog = await screen.findByRole("dialog", { name: "Add camelRun to your coding tool" }, followup);

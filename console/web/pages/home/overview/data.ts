@@ -10,8 +10,7 @@ import { summarizeRuns } from "@/lib/client/runs";
 import { getSession, useSessions } from "@/lib/client/sessions";
 import type { Bounds, Goal, RunsSummary, Session, SummaryEntry, SummaryQuery } from "@/lib/client/types";
 import { rangeWindow, type HomeState } from "@/lib/home-state";
-import { completeSessions } from "../goal-sessions";
-import { goalRate, readDaily } from "./daily";
+import { readDaily, readGoalWindow } from "./daily";
 
 const additive = [
   "runs", "completed", "failed", "cancelled", "active", "costUsd", "inputTokens", "outputTokens",
@@ -90,35 +89,6 @@ function goalScope(goals: Goal[]) {
   return sessions.size <= 10 ? [...sessions] : undefined;
 }
 
-async function scopedRuns({ query, sessions }: { query: SummaryQuery; sessions: string[] }, signal?: AbortSignal) {
-  const page = await summarizeRuns({ ...query, groupBy: "session", limit: 200 }, signal);
-  if (page.truncated) return;
-  const groups = completeSessions(page);
-  if (groups) {
-    // Naming one session by both ID and key still counts it once.
-    const matches = groups.filter(group => sessions.includes(group.key) || (group.sessionKey && sessions.includes(group.sessionKey)));
-    return matches.reduce((sum, group) => sum + group.runs, 0);
-  }
-  // More than 200 sessions. Ask for just the named scopes, without repeating
-  // the account-wide scan walk for every goal.
-  const parts = await Promise.all(sessions.map(session => summarizeRuns({ ...query, session }, signal)));
-  if (parts.every(part => !part.truncated)) return parts.reduce((sum, part) => sum + part.totals.runs, 0);
-}
-
-type RunRead = ReturnType<typeof useRead<SummaryQuery, Summary>>;
-
-function useGoalWindow(query: SummaryQuery, all: RunRead, sessions: string[] | undefined, enabled: boolean) {
-  const goals = useRead(summarizeAll, { ...query, goalHit: true }, {}, enabled);
-  const scoped = useRead(scopedRuns, { query, sessions: sessions ?? [] }, {}, enabled && !!sessions?.length);
-  const unscoped = sessions?.length === 0;
-  const loading = enabled && (goals.loading || (unscoped ? all.loading : scoped.loading));
-  const count = unscoped && all.data?.complete ? all.data.totals.runs : scoped.data;
-  const hits = goals.data?.totals.runs;
-  const rate = hits != null && goals.data?.complete ? goalRate(hits, count) : undefined;
-  const stats = loading || hits == null ? undefined : { hits, eligible: count, rate };
-  return { goals, loading, stats };
-}
-
 export function useOverview({ range, day, agent, window }: HomeState) {
   // The picked window ends on the chosen day. Anchor its context to today, once per filter change.
   const context = useMemo(() => range === "today" ? rangeWindow("7d", window.until)
@@ -138,11 +108,11 @@ export function useOverview({ range, day, agent, window }: HomeState) {
   const enabled = goals.data?.filter(goal => goal.enabled) ?? [];
   const hasGoals = enabled.length > 0;
   const sessions = hasGoals ? goalScope(enabled) : undefined;
-  const goalCurrent = useGoalWindow(now, current, sessions, hasGoals);
-  const goalPrevious = useGoalWindow(then, previous, sessions, hasGoals);
+  const goalCurrent = useRead(readGoalWindow, { since: now.since, until: now.until, agent, sessions }, {}, hasGoals);
+  const goalPrevious = useRead(readGoalWindow, { since: then.since, until: then.until, agent, sessions }, {}, hasGoals);
   // Wait for goal scope so even scoped goals share one daily query with the other three cards.
   const series = useRead(readDaily, {
-    since: context.since, until: context.until, length: context.days.length, agent, sessions,
+    since: context.since, until: context.until, length: context.days.length, agent, sessions, hasGoals,
   }, {}, !goals.loading);
   const index = useSessions(undefined, { pollMs: 15_000 });
 
@@ -153,9 +123,11 @@ export function useOverview({ range, day, agent, window }: HomeState) {
     people: current.data?.totals.distinctPeople ?? people.data,
     failedPeople: failedCurrent.data?.totals.distinctPeople ?? failedPeople.data,
     billing: billing.data, hasGoals,
+    // Some goal applies to only some sessions, so its people are a subset of everyone's.
+    goalScoped: sessions === undefined || sessions.length > 0,
     goalLoading: goals.loading || goalCurrent.loading,
-    goalError: !!goals.error || !!goalCurrent.goals.error,
-    goal: goalCurrent.stats, previousGoal: goalPrevious.goals.data?.complete ? goalPrevious.stats : undefined,
+    goalError: !!goals.error || !!goalCurrent.error,
+    goal: goalCurrent.data, previousGoal: goalPrevious.data,
     series, seriesLoading: goals.loading || series.loading,
   };
 }
@@ -205,21 +177,34 @@ function splitWaiting(waiting: Session[], count: number | undefined, agent?: str
   return result;
 }
 
+export function isActive(session: Session) {
+  return session.state === undefined ? !!session.isRunning : session.state === "active";
+}
+
+export function isWaiting(session: Session) {
+  return session.state === undefined ? !!session.waitingForAnswer : session.state === "waiting";
+}
+
 export function useLiveSessions({ agent, window: { since, until } }: HomeState, index: Overview["index"]) {
   const me = useMe({ pollMs: 15_000 });
   const queue = useRead(queuedAtLimit, { since, until });
   const sessions = index.data?.sessions ?? [];
   const filter = index.data?.complete ? agent : undefined;
-  const running = sessions.filter(row => row.isRunning).sort(oldestFirst);
+  const running = sessions.filter(isActive).sort(oldestFirst);
   const mine = filter ? running.filter(row => row.agent === filter) : [];
-  const waiting = sessions.filter(row => row.waitingForAnswer).sort(oldestFirst);
+  const waiting = sessions.filter(isWaiting).sort(oldestFirst);
   const ids = waiting.slice(0, 12).map(row => row.id);
   // Keep the request order oldest first, but changing timestamps alone shouldn't poll the details.
   const idSet = JSON.stringify([...ids].sort());
   const requestIds = useMemo(() => ids, [idSet]);
   const kinds = useRead(waitingKinds, requestIds, {}, ids.length > 0);
-  const count = index.data?.counts?.waitingForAnswer;
+  const count = index.data?.complete ? waiting.length : index.data?.counts?.waitingForAnswer;
   const busy = me.data?.busySessions;
+  const shown = filter ? waiting.filter(row => row.agent === filter) : waiting;
+  // Only when every waiting session is in hand can the oldest be named.
+  const oldest = waiting.length === count ? shown[0]?.lastRun?.at : undefined;
+  // The index lists the most recent sessions first, so the newest run is on this page.
+  const lastRun = Math.max(0, ...sessions.filter(row => !filter || row.agent === filter).map(row => row.lastRun?.at ?? 0));
   return {
     loading: me.loading || index.loading,
     error: !!me.error || !!index.error || (!me.loading && !busy),
@@ -229,6 +214,7 @@ export function useLiveSessions({ agent, window: { since, until } }: HomeState, 
     waiting: filter ? waiting.filter(row => row.agent === filter).length : count,
     split: splitWaiting(waiting, count, filter, kinds.data),
     queue: queue.data, now: Date.now(),
+    oldestWaitingAt: oldest, lastRunAt: lastRun || undefined,
   };
 }
 
