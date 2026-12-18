@@ -38,8 +38,11 @@ function failedRuns(...tools: string[][]) {
   }));
 }
 
+const writes: { method: string; path: string; search: string; body?: unknown }[] & { failWith?: () => Response } = [];
 let responses: Record<string, unknown>;
 beforeEach(() => {
+  writes.length = 0;
+  writes.failWith = undefined;
   vi.setSystemTime(now);
   responses = {
     definitions: { definitions: [] }, agents: { agents: [] }, experiments: { experiments: [] },
@@ -48,6 +51,12 @@ beforeEach(() => {
   vi.stubGlobal("fetch", vi.fn(async (url: string, init: RequestInit) => {
     const { pathname, searchParams } = new URL(url, location.origin);
     const path = pathname.replace("/console/v2/", "");
+    const method = (init?.method ?? "GET").toUpperCase();
+    // Warehouse reads are POSTs; any other non-GET is a write.
+    if (method !== "GET" && path !== "analytics/sql") {
+      writes.push({ method, path, search: searchParams.toString(), body: init.body ? JSON.parse(String(init.body)) : undefined });
+      return writes.failWith ? writes.failWith() : json({});
+    }
     if (path === "runs/summary") return summarize(Object.fromEntries(searchParams));
     if (path === "runs") return listRuns(Object.fromEntries(searchParams));
     if (path === "analytics/sql" && String(init.body).includes("config_hash") && responses.versions) {
@@ -262,7 +271,71 @@ describe("AgentDetailPage", () => {
     const home = await header.findByRole("link", { name: "See on Home" });
     expect(home.getAttribute("href")).toBe("/console/overview?agent=billing");
     expect(home.closest("p")?.textContent).toBe("Created Dec 1 · edited Dec 12 · See on Home");
-    expect(header.getAllByRole("button")).toEqual([header.getByRole("button", { name: "Copy as prompt" })]);
+    expect(header.getAllByRole("button")).toEqual([
+      header.getByRole("button", { name: "Copy as prompt" }), header.getByRole("button", { name: "Actions for billing" }),
+    ]);
+  });
+
+  async function openMenu(slug: string) {
+    responses["definitions/" + slug] = definition(slug);
+    render(<AgentDetailPage slug={slug} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Actions for " + slug }));
+    await screen.findByRole("menu");
+  }
+
+  it("deletes an agent after a confirmation that names it and says its sessions stay", async () => {
+    await openMenu("billing");
+    expect(screen.getAllByRole("menuitem").map(item => item.textContent)).toEqual([
+      "DuplicateCopy this agent, with its saved secrets, under a new name.", "Delete agent",
+    ]);
+    await userEvent.click(screen.getByRole("menuitem", { name: "Delete agent" }));
+    const dialog = await screen.findByRole("alertdialog");
+    expect(within(dialog).getByRole("heading").textContent).toBe("Delete billing?");
+    expect(dialog.textContent).toContain("Its sessions stay, each with the setup it already has.");
+    expect(dialog.textContent).toContain("channels that use it fall back to the default model with no tools");
+    expect(writes).toEqual([]);
+    await userEvent.click(within(dialog).getByRole("button", { name: "Delete agent" }));
+    await waitFor(() => expect(location.pathname).toBe("/console/agents"));
+    expect(writes).toEqual([{ method: "DELETE", path: "definitions/billing", search: "", body: undefined }]);
+  });
+
+  it("deletes nothing when the confirmation is cancelled", async () => {
+    await openMenu("billing");
+    await userEvent.click(screen.getByRole("menuitem", { name: "Delete agent" }));
+    await userEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(writes).toEqual([]);
+    expect(location.pathname).not.toBe("/console/agents");
+  });
+
+  it("keeps the confirmation open with the reason when the delete fails", async () => {
+    await openMenu("billing");
+    writes.failWith = () => Response.json({ error: { code: "boom", message: "Try again later" } }, { status: 500 });
+    await userEvent.click(screen.getByRole("menuitem", { name: "Delete agent" }));
+    const dialog = await screen.findByRole("alertdialog");
+    await userEvent.click(within(dialog).getByRole("button", { name: "Delete agent" }));
+    expect((await within(dialog).findByRole("alert")).textContent).toContain("Couldn't delete it: ");
+    expect(location.pathname).not.toBe("/console/agents");
+    expect(within(dialog).getByRole("button", { name: "Delete agent" }).hasAttribute("disabled")).toBe(false);
+  });
+
+  it("treats an agent that is already gone as deleted", async () => {
+    await openMenu("billing");
+    writes.failWith = () => new Response(null, { status: 404 });
+    await userEvent.click(screen.getByRole("menuitem", { name: "Delete agent" }));
+    await userEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Delete agent" }));
+    await waitFor(() => expect(location.pathname).toBe("/console/agents"));
+  });
+
+  it("duplicates an agent with its saved secrets and lands on the copy's page", async () => {
+    responses["definitions/billing-copy"] = new Response(null, { status: 404 });
+    await openMenu("billing");
+    await userEvent.click(screen.getByRole("menuitem", { name: /^Duplicate/ }));
+    const name = await screen.findByDisplayValue("billing-copy");
+    expect(name).toBeTruthy();
+    await userEvent.click(screen.getByRole("button", { name: /^(Save|Create|Duplicate)/ }));
+    await waitFor(() => expect(location.pathname).toBe("/console/agents/billing-copy"));
+    expect(writes).toEqual([expect.objectContaining({ method: "PUT", path: "definitions/billing-copy", search: "secretsFrom=billing" })]);
   });
 
   it("counts tools including MCP servers separately from built-ins and quotes the first instruction", async () => {

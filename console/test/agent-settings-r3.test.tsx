@@ -86,6 +86,15 @@ describe("Settings › Details (O15)", () => {
     expect(links.length).toBe(2);
     expect(screen.getByText(/^Started from the/)).toBeTruthy();
   });
+
+  it("opens the agent a session started from, in the new words", async () => {
+    renderSettings();
+
+    await screen.findByText("Details");
+    const intro = screen.getByText(/^Started from the/);
+    expect(intro.textContent).toBe("Started from the support-agent agent. Changes here apply to this session only.");
+    expect(within(intro).getByRole("link", { name: "support-agent" }).getAttribute("href")).toBe("/console/agents/support-agent");
+  });
 });
 
 describe("queueText (O75)", () => {

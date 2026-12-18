@@ -49,6 +49,8 @@ export interface ConsoleApi {
   listEvents(query: EventsQuery, signal?: AbortSignal): Promise<Events>;
   listAgents(query?: undefined, signal?: AbortSignal): Promise<Agent[]>;
   getAgent(slug: string, signal?: AbortSignal): Promise<Agent>;
+  /** Delete the agent. Its sessions stay. */
+  deleteAgent(slug: string): Promise<void>;
   resetSessionModels(body: ResetSessionModels, signal?: AbortSignal): Promise<SessionModelResult>;
   listSessions(query?: SessionQuery, signal?: AbortSignal): Promise<Sessions>;
   getSession(id: string, signal?: AbortSignal): Promise<SessionDetail>;

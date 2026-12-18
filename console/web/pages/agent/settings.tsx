@@ -12,6 +12,8 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Input } from "@/components/ui/input";
+import { agentPath } from "@/lib/config-changes";
+import { usePreview } from "@/lib/preview";
 import { EmptyCell, RefLink } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
 import { ApiError, useApi, type AccountSettings, type AgentDetail } from "@/lib/api";
@@ -41,6 +43,7 @@ export function AgentSettings({ agent, draft, onDraftChange, onSaved, onClear, o
   onClear: () => void;
   onDelete: () => void;
 }) {
+  const preview = usePreview();
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string>();
   const [saved, setSaved] = useState(false);
@@ -114,8 +117,8 @@ export function AgentSettings({ agent, draft, onDraftChange, onSaved, onClear, o
         >
           {agent.definition && (
             <p className="text-muted-foreground text-[13px]/5">
-              Started from the <RefLink to={`definitions?edit=${encodeURIComponent(agent.definition)}`}>{agent.definition}</RefLink> definition.
-              Changes here apply to this agent only.
+              Started from the <RefLink to={preview ? agentPath(agent.definition) : `definitions?edit=${encodeURIComponent(agent.definition)}`}>{agent.definition}</RefLink>{" "}
+              {preview ? "agent. Changes here apply to this session only." : "definition. Changes here apply to this agent only."}
             </p>
           )}
 
