@@ -271,8 +271,13 @@ On hosted MCP, call `upload_files` with the same fields and `"session": "ticket-
 Use a plain filename (up to 255 UTF-8 bytes) and exactly one of UTF-8 `text`
 or standard padded `base64`. The optional `contentType` defaults to `text/plain`
 for text and `application/octet-stream` for binary data. Supply the image type
-for pictures. A batch accepts 1–20 files, up to 4 MiB decoded in total and
-32 MiB of JSON. Uploads require the same permission as starting a run and
+for pictures. Media types can be up to 255 characters.
+
+Send 1–20 files. Both the REST request and the repository write must fit in
+32 MiB of JSON each, including generated paths and commit metadata in the write.
+Text stays UTF-8. Base64 expands binary files by about a third, so a CLI batch
+must be smaller than 24 MiB before encoding. Hosted MCP also limits the entire
+JSON-RPC message to 8 MiB. Uploads require the same permission as starting a run and
 respect the session's read-only workspace paths.
 
 The session saves the batch in one commit. Each file gets its own

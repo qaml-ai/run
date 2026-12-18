@@ -2,6 +2,7 @@
 // Worker with the caller's bearer. REST checks scopes and validates the complete input.
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as z from "zod";
+import { FILE_LIMITS } from "./lib/limits.ts";
 import { sharedAgentConfigFields } from "./hosted-mcp-agent-config.ts";
 import { collectSensitiveStrings, scrubSecretsFromText, SENSITIVE_MCP_META_KEY } from "./lib/sensitive-mcp.ts";
 import { boundSqlReply, SQL_MCP_MAX_BYTES, type SqlQueryResponse } from "./observability/sql-query.ts";
@@ -17,7 +18,7 @@ const descriptions: Partial<Record<V3Operation, string>> = {
   delete_agent: "Delete the agent. Its existing sessions keep their snapshots.",
   create_session: "Snapshot an agent's settings in a new session with its own history. Use idempotencyKey on retries.",
   reset_session_models: "Switch idle sessions to current agent defaults. Supply ids or modelDiffers=true with optional agent. dryRun previews candidates. Repeat with nextCursor as cursor.",
-  upload_files: "Save up to 20 files (4 MiB total) in this session. Supply text or standard base64 per name. Pass the returned files to send_message or start_run.",
+  upload_files: "Save 1–20 files in this session. The full MCP message must fit in 8 MiB. Supply either UTF-8 text or padded standard base64. Pass the returned files to send_message or start_run.",
   send_message: "Start a run in a session. This uses account credits and may invoke configured tools.",
   list_inputs: "List pending inputs and workflow waits. Approvals may include prompt.person and prompt.summary. Verify the tool and arguments before approving.",
   answer_input: "Resume a blocked run with an answer, tool result or approval.",
@@ -47,6 +48,10 @@ function fields(): Partial<Record<V3Operation, z.ZodRawShape>> {
   const defaults = {
     name: text, ...config,
     secretsFrom: text.describe("Source agent ID or slug for matching *** placeholders. Requires credential:write for OAuth."),
+  };
+  const upload = {
+    name: z.string().min(1).describe("Plain filename up to 255 UTF-8 bytes. No surrounding whitespace, separators, control characters, . or .."),
+    contentType: z.string().max(255).optional(),
   };
   const run = { prompt: z.string(), wait: flag, idempotencyKey: text, actor: text, spendLimitUsd: num, outputSchema: any, files: any };
   const timestamp = z.union([z.number(), z.string()]).optional();
@@ -111,7 +116,10 @@ function fields(): Partial<Record<V3Operation, z.ZodRawShape>> {
     reset_session_models: { ids: z.array(z.string().min(1)).min(1).optional(), modelDiffers: z.literal(true).optional(), agent: text, dryRun: flag, cursor: text },
     update_session_model: { model: z.string(), expectedModel: z.string(), keyScope: text.nullable() },
     update_session_spend_limit: { spendLimitUsd: z.number(), expectedSpendLimitUsd: z.number() },
-    upload_files: { files: z.array(z.object({ name: z.string(), text, base64: text, contentType: text })) },
+    upload_files: { files: z.array(z.union([
+      z.strictObject({ ...upload, text: z.string() }),
+      z.strictObject({ ...upload, base64: z.string().describe("Padded standard base64") }),
+    ])).min(1).max(FILE_LIMITS.attachments) },
     send_message: run,
     start_run: run,
     get_session_run: detail,

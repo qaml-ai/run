@@ -1,7 +1,7 @@
 import { Buffer } from "node:buffer";
 import { getAgentStub } from "../agent/shared.ts";
 import { CamelFsClient } from "../camelfs.ts";
-import { writeRepoBatch } from "../camelfs/repo-ops.ts";
+import { assertRepoWriteSize, writeRepoBatch } from "../camelfs/repo-ops.ts";
 import { apiError } from "../lib/error-codes.ts";
 import { FILE_LIMITS } from "../lib/limits.ts";
 import { runFileContentType } from "../run-files.ts";
@@ -18,7 +18,6 @@ export async function uploadFiles(env: Env, tenant: ReturnType<typeof getTenantS
     throw apiError("attachment_count", `Upload at most ${FILE_LIMITS.attachments} files`);
   }
   // Validate the whole batch before creating a repository. Separate paths allow repeated basenames.
-  let remaining: number = FILE_LIMITS.inlineBytes;
   const puts = files.map(file => {
     if (!file || typeof file !== "object") invalid();
     const { name, text, base64, contentType } = file;
@@ -29,20 +28,25 @@ export async function uploadFiles(env: Env, tenant: ReturnType<typeof getTenantS
     if ((text === undefined) === (base64 === undefined) || typeof (text ?? base64) !== "string") invalid();
     const fallback = text === undefined ? "application/octet-stream" : "text/plain";
     const type = runFileContentType().safeParse(contentType === undefined ? fallback : contentType);
-    if (!type.success) invalid();
-    const encoding = text === undefined ? "base64" : "utf8";
-    remaining -= Buffer.byteLength(text ?? base64, encoding);
-    if (remaining < 0) throw apiError("attachment_size", `Upload at most ${FILE_LIMITS.inlineBytes} decoded bytes`);
-    const encoded = Buffer.from(text ?? base64, encoding).toString("base64");
-    if (base64 !== undefined && encoded !== base64) invalid();
-    return { path: `uploads/${crypto.randomUUID()}/${name}`, base64: encoded, contentType: type.data };
+    if (!type.success || type.data.length > 255) invalid();
+    const path = `uploads/${crypto.randomUUID()}/${name}`;
+    if (text !== undefined) {
+      if (!text.isWellFormed()) invalid();
+      return { path, content: text, contentType: type.data };
+    }
+    // Buffer accepts whitespace, URL-safe characters and missing padding. Require canonical base64.
+    if (Buffer.from(base64, "base64").toString("base64") !== base64) invalid();
+    return { path, base64, contentType: type.data };
   });
-  const { repoId, branch } = await getAgentStub(env, session).ensureAgentRepository();
+  const stub = getAgentStub(env, session);
+  const { repoId, branch } = await stub.ensureAgentRepository();
   const repo = await tenant.getRepo(repoId);
+  // An existing repository can outlive its session, including when keepRepo is set.
+  if (await stub.getDeletion()) throw apiError("agent_deleting", "Session deletion is in progress");
   const { commit } = await writeRepoBatch(auth, tenant, new CamelFsClient(env, auth.tenantId), repo, {
     // The lineage enforces the session's read-only policy by holder.
     ref: branch, holder: session, message: "Session attachment upload",
-    puts: puts.map(({ path, base64 }) => ({ path, base64 })),
-  });
+    puts: puts.map(({ contentType: _, ...put }) => put),
+  }, assertRepoWriteSize);
   return { files: puts.map(({ path, contentType }) => ({ path, commit, contentType })) };
 }

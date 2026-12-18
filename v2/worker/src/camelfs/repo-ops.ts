@@ -2,6 +2,7 @@
  * Response-free core operations for camelFS repositories, shared 1:1 by `/v2/repos/*` REST routes (`index.ts`)
  * and Hosted MCP (`hosted-mcp-repos.ts`).
  */
+import { Buffer } from "node:buffer";
 import { forkTrackedRepo, type CamelFsClient, type CamelFsCommitInfo, type CamelFsRefInfo, type CamelFsWriteRequest, type CamelFsWriteResponse } from "../camelfs.ts";
 import type { RepoEventSource } from "./repo-events.ts";
 import {
@@ -368,15 +369,23 @@ export interface RepoBatchWriteInput {
   eventSource?: RepoEventSource;
 }
 
+/** Uploads expand into generated paths and commit metadata. Check the actual RPC argument. */
+export function assertRepoWriteSize(request: CamelFsWriteRequest): void {
+  if (Buffer.byteLength(JSON.stringify(request)) > REPO_WRITE_JSON_MAX_BYTES) {
+    throw new ApiError(413, "request_too_large", `Repository write exceeds ${REPO_WRITE_JSON_MAX_BYTES} JSON bytes`);
+  }
+}
+
 export async function writeRepoBatch(
   auth: AuthContext,
   tenantStub: TenantStub,
   cfs: CamelFsClient,
   repo: RepoRecord,
   input: RepoBatchWriteInput,
+  beforeWrite?: (request: CamelFsWriteRequest) => void,
 ): Promise<CamelFsWriteResponse> {
   const rawHolder = typeof input.holder === "string" && input.holder.trim() ? input.holder.trim() : undefined;
-  const out = await cfs.write(repo.lineage, {
+  const request: CamelFsWriteRequest = {
     ref: input.ref || repo.defaultRef,
     expectedCommit: input.expectedCommit,
     holder: scopedRepoHolder(auth, rawHolder),
@@ -386,7 +395,9 @@ export async function writeRepoBatch(
     deletes: input.deletes,
     moves: input.moves,
     eventSource: input.eventSource ?? "api",
-  });
+  };
+  beforeWrite?.(request);
+  const out = await cfs.write(repo.lineage, request);
   await tenantStub.updateRepoCommit(repo.repoId, out.commit);
   return out;
 }

@@ -15,14 +15,17 @@ const mediaTypes: Record<string, string> = {
 };
 
 function localFiles(paths: string[]) {
-  let bytes = 0;
+  let bytes = Buffer.byteLength('{"files":[]}');
   if (paths.length > 20) throw new Error("Upload at most 20 files at a time");
   return paths.map(path => {
     const stat = statSync(path);
     if (!stat.isFile()) throw new Error(`Expected a regular file: ${path}`);
-    bytes += stat.size;
-    if (bytes > 4 * 1024 * 1024) throw new Error("Upload at most 4 MiB in total");
-    return { name: basename(path), base64: readFileSync(path, "base64"), contentType: mediaTypes[extname(path).toLowerCase()] };
+    const name = basename(path);
+    const contentType = mediaTypes[extname(path).toLowerCase()];
+    bytes += Buffer.byteLength(JSON.stringify({ name, base64: "", contentType })) + 4 * Math.ceil(stat.size / 3);
+    if (bytes > 32 * 1024 * 1024) throw new Error("Upload exceeds 32 MiB of JSON including base64");
+    bytes++; // Comma before the next file.
+    return { name, base64: readFileSync(path, "base64"), contentType };
   });
 }
 
@@ -76,7 +79,7 @@ export function optionHelp(op: V3Operation) {
     "Use --group-by tenant or agent. --agent accepts an ID, slug or unassigned.",
     "--agent implies --group-by agent and cannot be used with --group-by tenant.",
   );
-  if (op === "upload_files") lines.push("Upload up to 20 local files (4 MiB total). Save --json output for sessions run --config.");
+  if (op === "upload_files") lines.push("Upload up to 20 local files (32 MiB JSON including base64 and repository metadata). Save --json output for sessions run --config.");
   if (op === "start_run" || op === "send_message") lines.push("Use --stream to submit once and follow the run to completion or input.");
   if (op === "list_events") lines.push("-f, --follow polls for new events. With --run-id it stops when the run ends.");
   if (op === "get_run" || op === "get_session_run") lines.push("-f, --follow replays events and follows the run to completion or input.");

@@ -256,10 +256,13 @@ const operations: Record<V3Operation, Operation> = {
     summary: "Upload session files for a message or run",
     body: object({ files: {
       ...list({
-        ...object({ name: text, text, base64: { ...text, contentEncoding: "base64" }, contentType: text }, "name"),
+        ...object({
+          name: { ...text, description: "Plain filename up to 255 UTF-8 bytes" },
+          text, base64: { ...text, contentEncoding: "base64" }, contentType: { ...text, maxLength: 255 },
+        }, "name"),
         oneOf: [{ required: ["text"] }, { required: ["base64"] }],
       }),
-      minItems: 1, maxItems: 20, description: "Simple filenames only. Up to 4 MiB decoded in total.",
+      minItems: 1, maxItems: 20, description: "Both request and repository write must fit in 32 MiB of JSON each.",
     } }, "files"),
     result: object({ files }, "files"),
   },

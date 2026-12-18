@@ -455,6 +455,7 @@ export async function handleV3(c: Ctx, op: V3Operation, core: Core) {
     return await perform(c, op, core);
   } catch (error) {
     if (!(error instanceof Error)) throw error;
+    if (op === "upload_files" && extractApiError(error)?.code === "agent_deleting") return toApiErrorResponse(error);
     return projectResponse(toApiErrorResponse(error));
   }
 }

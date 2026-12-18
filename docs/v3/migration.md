@@ -12,7 +12,7 @@ agents and sessions. A simple path prefix replacement would target the wrong obj
 | Copy a definition with its secrets | Pass `secretsFrom` on agent creation, replacement or update. See [Copy an agent with its secrets](README.md#copy-an-agent-with-its-secrets). |
 | `PUT /v2/agents/ticket-41` with `definition: "help"` | `POST /v3/sessions` with `{"key":"ticket-41","agent":"help"}` to create |
 | `POST /v2/agents/ticket-41/runs` | `POST /v3/sessions/ticket-41/runs` or `/messages` |
-| Ensure an agent repo and write attachments with v2 | `POST /v3/sessions/ticket-41/files` or `upload_files` for up to 4 MiB per batch. Pass the returned `files` to the run. |
+| Ensure an agent repo and write attachments with v2 | `POST /v3/sessions/ticket-41/files` or `upload_files` (32 MiB REST and repository JSON limits, 8 MiB MCP message limit). Pass the returned `files` to the run. |
 | Run's `agentId` | `sessionId` with the same `agt_` ID |
 | Agent's `definition` or run's `definitionSlug` | Session or run's `agent` (slug), `agentId` (stable ID) and `agentName` (display name) |
 | Indexed run's `runId` | `id` and `runId` carry the same value |

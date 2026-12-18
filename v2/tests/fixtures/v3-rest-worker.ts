@@ -179,6 +179,18 @@ export default {
       await (env.AGENT_DO.getByName(id) as unknown as AgentDO).approvalBeforeReattach();
       return Response.json({});
     }
+    if (action === "suspend") {
+      await tenant.suspendAbuse("upload regression test", "fixture");
+      return Response.json({});
+    }
+    if (action.startsWith("deleting:")) {
+      // Persist the real marker without scheduling the workflow that would remove the session.
+      const [, agentId, keep] = action.split(":");
+      const agent = env.AGENT_DO.getByName(agentId!) as unknown as AgentDO;
+      return Response.json(await agent.beginDeletion({
+        v: 1, tenantId, agentId: agentId!, instanceId: crypto.randomUUID(), requestedAt: Date.now(), keepRepo: keep === "true",
+      }));
+    }
     if (action.startsWith("event:")) {
       const agent = env.AGENT_DO.getByName(action.slice(6)) as unknown as AgentDO;
       await agent.emitSessionEvent();
