@@ -24,6 +24,7 @@ import { formatClock, formatCount, formatDayLabel, formatPercent, formatRunCost 
 import { cn } from "@/lib/utils";
 import { formatStepTook, formatTook, fromRun, isHandedOff, runReason } from "./run-list";
 import { buildRunSteps, type RunSteps, type StepRow } from "./run-steps";
+import { RunAgain, RunMenu } from "./run-actions";
 import { RunReason, RunStatusWord } from "./run-table";
 import {
   ActionsSkeleton, Code, DrawerMessage, DrawerSkeleton, Dots, MetaSkeleton, promptLead, RetryButton, whenPhrase,
@@ -63,7 +64,7 @@ export function RunDrawer({ value: runId }: { value: string }) {
   if (run && OPEN.has(run.status) !== live) setLive(OPEN.has(run.status));
   // An indexed-only run is its summary alone: its session or its place in it is gone.
   const kept = !run?.indexedOnly;
-  const detail = useRead(getSession, session ?? "", {}, !!session && kept);
+  const detail = useRead(getSession, session ?? "", poll, !!session && kept);
   const messages = useRunMessages(run && session && kept ? { session, run: runId, historyAfter: run.historyAfter } : undefined, poll);
   // Steps and errors reach analytics after a run ends; their window stays fixed so reads don't repeat.
   const bounds = run?.endedAt ? { since: run.startedAt - 60_000, until: run.endedAt + 15 * 60_000 } : undefined;
@@ -133,6 +134,11 @@ export function RunDrawer({ value: runId }: { value: string }) {
     + (handed
       ? "It ended with the agent handing the person to our team. Walk me through each step, say why it handed off, whether it should have, and what it cost."
       : "Walk me through each step, say where it went wrong and why, and what it cost.");
+  // What "Run again" sends: the words and files of the messages this run answered, as the agent read them.
+  const asked = (messages.data ?? []).filter(message => message.role === "user" && message.runId === runId);
+  const again = { prompt: asked.map(message => message.text?.trim()).filter(Boolean).join("\n\n"), files: asked.flatMap(message => message.files ?? []) };
+  const settled = run.status === "completed" || run.status === "failed" || run.status === "cancelled";
+  const replayable = settled && kept && !detail.error ? detail.data : undefined;
   const issues = [...new Set((errors.data ?? []).map(error => error.issueKey).filter(Boolean))];
   // The same words the lists use for this run. A pasted link learns its failed tools from analytics.
   const failedSteps = steps.data?.steps.filter(step => step.kind === "tool" && !step.ok);
@@ -183,6 +189,16 @@ export function RunDrawer({ value: runId }: { value: string }) {
             </Button>
           )}
           {!kept && <span className="text-muted-foreground self-center text-[13px]/5">Its conversation is gone</span>}
+          {replayable && again.prompt && (
+            <RunAgain session={replayable.id} sessionKey={replayable.key} prompt={again.prompt} files={again.files}
+              waiting={replayable.lastRun?.status === "input_required"} />
+          )}
+          {replayable && !again.prompt && (
+            <span className="text-muted-foreground order-last basis-full text-[13px]/5">
+              This run's prompt is no longer in the conversation's recent messages, so it can't be sent again from here.
+            </span>
+          )}
+          {replayable && <RunMenu session={replayable} runId={runId} />}
         </>
       )}
     >

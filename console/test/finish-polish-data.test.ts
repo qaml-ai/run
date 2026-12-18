@@ -108,18 +108,12 @@ it("treats complete empty Usage and Tools groups as zero", async () => {
   for (const day of result.current.tools.data!.days) expect(day).toMatchObject({ calls: 0, failed: 0 });
 });
 
-it("falls back to both index windows on an incomplete warehouse answer", async () => {
+it("never switches to start times on an incomplete warehouse answer", async () => {
   sql.mockResolvedValue(page([{ period: "current", runs: 1 }], missingTable));
-  summarize.mockImplementation(async q => ({
-    totals: { runs: q.since === since ? 42 : 33, failed: 4, costUsd: 5 }, counts: { groupsTotal: 9, distinctPeople: 8 },
-    truncated: false,
-  } as RunsSummary));
   const { result } = renderHook(() => usePeriodTotals(state));
-  await waitFor(() => expect(result.current.data).toMatchObject({
-    source: "runIndex", current: { runs: 42, people: 8, failedSpend: null }, previous: { runs: 33 },
-  }));
-  expect(result.current.unavailable).toBe(false);
-  expect(summarize.mock.calls.map(([q]) => q)).toEqual([current, previous].map(q => ({ ...q, groupBy: "session", limit: 1 })));
+  await waitFor(() => expect(result.current.unavailable).toBe(true));
+  expect(result.current.data).toBeUndefined();
+  expect(summarize).not.toHaveBeenCalled();
 });
 
 function goal(slug: string, session: string | null = null, enabled = true): Goal {

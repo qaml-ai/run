@@ -1,101 +1,54 @@
 import { useMemo } from "react";
 import { listAdmissionEvents } from "@/lib/client/admission";
-import { columns, literal, sql, timeFilter } from "@/lib/client/analytics";
+import { columns, sql } from "@/lib/client/analytics";
 import { useGoals } from "@/lib/client/goals";
-import { listErrorIssues } from "@/lib/client/issues";
 import { useBudget } from "@/lib/client/budget";
 import { useMe } from "@/lib/client/me";
 import { useRead } from "@/lib/client/request";
-import { summarizeRuns } from "@/lib/client/runs";
 import { getSession, useSessions } from "@/lib/client/sessions";
-import type { Bounds, RunsSummary, Session, SummaryEntry, SummaryQuery } from "@/lib/client/types";
+import type { Bounds, Session } from "@/lib/client/types";
 import { rangeWindow, type HomeState } from "@/lib/home-state";
 import { requester } from "@/lib/requester";
 import { personFullName } from "../../sessions/model";
+import { endedTotals, endedWhere } from "../ended";
+import { nearestRank, type Bucket } from "../usage/percentiles";
+import { readRows } from "../usage/queries";
 import { goalScope } from "../outcomes/people";
 import { readDaily, readGoalWindow } from "./daily";
 
-const additive = [
-  "runs", "completed", "failed", "cancelled", "active", "costUsd", "inputTokens", "outputTokens",
-  "cacheReadTokens", "cacheWriteTokens", "goalHits", "toolSteps", "toolErrors",
-] as const;
-type Entry = Pick<SummaryEntry, "key" | typeof additive[number]> &
-  Partial<Pick<SummaryEntry, "distinctPeople" | "durationMs" | "firstTokenMs" | "conversion">>;
-type Chunk = Pick<RunsSummary, "totals" | "truncated" | "scannedWindow">;
-type Summary = { totals: Entry; complete: boolean; chunks: number };
-
-// Percentiles and unique counts from individual chunks cannot be added.
-function add(previous: Entry | undefined, row: SummaryEntry): Entry {
-  const { distinctActors, failureRate, ...fields } = row;
-  const sum: Entry = { ...fields, distinctPeople: undefined, durationMs: undefined, firstTokenMs: undefined, conversion: undefined };
-  if (previous) for (const field of additive) sum[field] += previous[field];
-  return sum;
-}
-
-export async function summarizeAll(query: SummaryQuery, signal?: AbortSignal,
-  read: (q: SummaryQuery, signal?: AbortSignal) => Promise<Chunk> = summarizeRuns): Promise<Summary> {
-  const first = await read(query, signal);
-  if (!first.truncated) return { totals: first.totals, complete: true, chunks: 1 };
-  // A truncated scan covers every run that started after its oldest start, but maybe not all the runs that share
-  // that millisecond. So count the newer slice on its own (it fits in one scan), then continue from the boundary
-  // millisecond inclusive: no run is counted twice or skipped.
-  let totals: Entry | undefined;
-  let page = first;
-  let until = query.until;
-  let chunks = 1;
-  let complete = false;
-  while (chunks < 21) {
-    const boundary = page.scannedWindow.since;
-    if (boundary + 1 >= until) break;
-    signal?.throwIfAborted();
-    const newer = await read({ ...query, since: boundary + 1, until }, signal);
-    chunks++;
-    if (newer.truncated) break;
-    totals = add(totals, newer.totals);
-    until = boundary + 1;
-    page = await read({ ...query, until }, signal);
-    chunks++;
-    if (!page.truncated) {
-      totals = add(totals, page.totals);
-      complete = true;
-      break;
-    }
-  }
-  return { totals: totals ?? add(undefined, first.totals), complete, chunks };
-}
-
 type WindowQuery = Bounds & { agent?: string };
 
-async function distinctPeople(query: WindowQuery & { failed?: boolean }, signal?: AbortSignal) {
-  const agent = query.agent ? ` AND ${columns.agent} = ${literal(query.agent)}` : "";
-  const failed = query.failed ? " AND status = 'failed'" : "";
-  const statement = `SELECT COUNT(DISTINCT NULLIF(user_id, '')) AS people FROM runs WHERE ${timeFilter(query)}${agent}${failed}`;
-  const { rows } = await sql<{ people: number | string }>(statement, 1, signal);
-  const value = rows[0]?.people;
-  if (value != null && /^\d+$/.test(String(value)) && Number.isSafeInteger(Number(value))) return Number(value);
+async function typicalReply(query: WindowQuery, signal?: AbortSignal) {
+  const histogram = await readRows<Bucket>(after => `SELECT r.duration_ms AS value, COUNT(*) AS n
+    FROM runs r WHERE ${endedWhere(query)} AND r.duration_ms IS NOT NULL
+    ${after ? "AND r.duration_ms > " + Number(after.value) : ""} GROUP BY 1 ORDER BY 1`, signal);
+  return nearestRank(histogram, .5);
+}
+
+async function leadingIssue(query: Bounds, signal?: AbortSignal) {
+  // The denominator is failed runs ending in this window. Count each such
+  // run once per issue, wherever in the run the error happened.
+  const page = await sql<{ issue_key: string; n: number }>(`SELECT e.issue_key, COUNT(DISTINCT r.run_id) AS n
+    FROM runs r JOIN errors e ON e.run_id = r.run_id AND e.${columns.sessionId} = r.${columns.sessionId}
+    WHERE ${endedWhere({ ...query, status: "failed" })} GROUP BY 1 ORDER BY n DESC, 1 LIMIT 1`, 1, signal);
+  const top = page.rows[0];
+  if (top && !page.coverage.sampled && !page.coverage.unavailableTables?.length) return { key: top.issue_key, failedRunCount: Number(top.n) };
 }
 
 export function useTopIssue({ since, until }: Bounds, failed: number) {
-  const { data, error } = useRead(listErrorIssues, { since, until, limit: 5 });
-  if (error || !data) return;
-  const top = data.toSorted((a, b) => b.failedRunCount - a.failedRunCount)[0];
-  if (top && top.failedRunCount >= 5 && top.failedRunCount >= failed * 0.25) return top;
+  const { data } = useRead(leadingIssue, { since, until }, {}, failed >= 5);
+  if (data && data.failedRunCount >= 5 && data.failedRunCount >= failed * 0.25) return data;
 }
 
 export function useOverview({ range, day, agent, window }: HomeState) {
   // The picked window ends on the chosen day. Anchor its context to today, once per filter change.
   const context = useMemo(() => range === "today" ? rangeWindow("7d", window.until)
-    : day ? rangeWindow(range, Date.now()) : window, [range, day, window]);
-  const query = ({ since, until }: Bounds): SummaryQuery => ({ since, until, agent, groupBy: "model", limit: 1 });
-  const now = query(window);
-  const then = query({ since: window.prevSince, until: window.prevUntil });
-
-  const current = useRead(summarizeAll, now);
-  const previous = useRead(summarizeAll, then);
-  const failedCurrent = useRead(summarizeAll, { ...now, status: "failed" });
-  const people = useRead(distinctPeople, { since: now.since, until: now.until, agent }, {}, (current.data?.chunks ?? 0) > 1);
-  const failedPeople = useRead(distinctPeople, { since: now.since, until: now.until, agent, failed: true }, {},
-    (failedCurrent.data?.chunks ?? 0) > 1);
+    : day && day !== window.days.at(-1) ? rangeWindow(range, Date.now()) : window, [range, day, window]);
+  const now = { since: window.since, until: window.until, agent };
+  const then = { since: window.prevSince, until: window.prevUntil, agent };
+  const current = useRead(endedTotals, now);
+  const previous = useRead(endedTotals, then);
+  const typical = useRead(typicalReply, now);
   const billing = useBudget();
   const goals = useGoals({ enabled: true });
   const hasGoals = goals.data?.some(goal => goal.enabled) ?? false;
@@ -110,10 +63,9 @@ export function useOverview({ range, day, agent, window }: HomeState) {
 
   return {
     index,
-    newAccount: !current.error && current.data?.totals.runs === 0 && !index.error && index.data?.total === 0,
-    current, previous: previous.data?.complete ? previous.data.totals : undefined,
-    people: current.data?.totals.distinctPeople ?? people.data,
-    failedPeople: failedCurrent.data?.totals.distinctPeople ?? failedPeople.data,
+    newAccount: !current.error && current.data?.runs === 0 && !index.error && index.data?.total === 0,
+    current, previous: previous.data, p50: typical.data,
+    people: current.data?.people, failedPeople: current.data?.failedPeople,
     billing: billing.data, hasGoals,
     // Some goal applies to only some sessions, so its people are a subset of everyone's.
     goalScoped: sessions === undefined || sessions.length > 0,

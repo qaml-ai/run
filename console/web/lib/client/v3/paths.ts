@@ -32,3 +32,4 @@ export const sessionPath = (id: string, resource: "history" | "runs" | "inputs" 
   detail(API.sessions, id) + "/" + resource;
 export const runPath = (id: string, run: string) => detail(sessionPath(id, "runs"), run);
 export const cancelPath = (id: string, run: string) => runPath(id, run) + "/cancel";
+export const replayPath = (id: string, run: string) => runPath(id, run) + "/replay";

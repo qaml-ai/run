@@ -1,18 +1,17 @@
 import { Requester } from "@/lib/requester";
 import { useState, type ReactNode } from "react";
-import { openRuns } from "@/components/obs/drawers/runs-filter";
+import { openEndedRuns as openRuns } from "@/components/obs/drawers/runs-filter";
 import { InlineLink, inlineLinkStyle } from "@/components/obs/inline-link";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { useRead } from "@/lib/client/request";
-import type { Session, SummaryQuery } from "@/lib/client/types";
+import type { Session } from "@/lib/client/types";
 import type { HomeState } from "@/lib/home-state";
 import { midnight } from "@/lib/local-day";
 import { Link } from "@/lib/router";
 import { formatAgo, formatChange, formatClock, formatCount, formatDayLabel, formatElapsed } from "@/lib/time-words";
 import { cn } from "@/lib/utils";
-import { summarizeAll, useLiveSessions, type LiveSessions, type Overview } from "./data";
+import { useLiveSessions, type LiveSessions, type Overview } from "./data";
 import { SlotsChart, useSlots } from "./slots";
 import { rangePhrases } from "./words";
 
@@ -163,19 +162,18 @@ function LiveFigures({ live }: { live: LiveSessions }) {
   );
 }
 
-type Window = { since: number; until: number; agent?: string };
-// A non-day summary: the handoff index has no daily breakdown.
-const handedOffQuery = ({ since, until, agent }: Window): SummaryQuery =>
-  ({ since, until, agent, handedOff: true, groupBy: "model", limit: 1 });
+type SessionProps = { state: HomeState; data: Pick<Overview, "current" | "previous"> };
 
-export function HandedOff({ state }: { state: HomeState }) {
+export function HandedOff({ state, data }: {
+  state: HomeState;
+  data: { current: { loading: boolean; error?: unknown; data?: { handedOff?: number } }; previous?: { handedOff?: number } };
+}) {
   const { window, agent } = state;
-  const now = useRead(summarizeAll, handedOffQuery({ since: window.since, until: window.until, agent }));
-  const then = useRead(summarizeAll, handedOffQuery({ since: window.prevSince, until: window.prevUntil, agent }));
+  const now = data.current;
   const { now: phrase, thenCard } = rangePhrases(state);
   const caption = state.day ? (state.day === window.days.at(-1) ? "Today so far" : formatDayLabel(state.day)) : window.label;
-  const value = now.data?.complete ? now.data.totals.runs : undefined;
-  const previous = then.data?.complete ? then.data.totals.runs : undefined;
+  const value = now.data?.handedOff;
+  const previous = data.previous?.handedOff;
   const sub = now.error ? "Couldn't load." : value == null ? "" : previous == null || (!value && !previous) ? undefined
     : formatChange(value, previous, { then: thenCard, kind: "count" });
   return (
@@ -222,7 +220,7 @@ function Upgrade({ live, now, queuedInRange, isLive }: {
   );
 }
 
-function SessionPanel({ state, latest }: { state: HomeState; latest: LiveSessions }) {
+function SessionPanel({ state, latest, data }: SessionProps & { latest: LiveSessions }) {
   const [held, setHeld] = useState<{ snapshot: LiveSessions; pointer?: boolean; focus?: boolean }>();
   function hold(source: "pointer" | "focus", inside: boolean) {
     const entered = Date.now();
@@ -248,7 +246,7 @@ function SessionPanel({ state, latest }: { state: HomeState; latest: LiveSession
         <SlotsChart state={state} slots={slots} live={nowBar} limit={live.busy && live.busy.limit > 0 ? live.busy.limit : undefined} />
         <div className="flex flex-col border-t lg:border-t-0 lg:border-l">
           <LiveFigures live={live} />
-          <div className="mt-auto"><HandedOff state={state} /></div>
+          <div className="mt-auto"><HandedOff state={state} data={data} /></div>
         </div>
       </div>
       <Upgrade live={live} now={rangePhrases(state).now} queuedInRange={slots.queuedInRange} isLive={slots.isLive} />
@@ -256,15 +254,15 @@ function SessionPanel({ state, latest }: { state: HomeState; latest: LiveSession
   );
 }
 
-export function SessionsSection({ state, index }: { state: HomeState; index: Overview["index"] }) {
-  const latest = useLiveSessions(state, index);
+export function SessionsSection({ state, data }: { state: HomeState; data: Overview }) {
+  const latest = useLiveSessions(state, data.index);
   return (
     <section>
       <div className="mb-3 flex items-end justify-between gap-4">
         <h2 className="text-base/6 font-semibold">Sessions</h2>
         <span className="text-[13px]/[18px]"><InlineLink to="sessions">All sessions</InlineLink></span>
       </div>
-      <SessionPanel key={JSON.stringify([state.agent, state.window.since, state.window.until])} state={state} latest={latest} />
+      <SessionPanel key={JSON.stringify([state.agent, state.window.since, state.window.until])} state={state} latest={latest} data={data} />
     </section>
   );
 }
