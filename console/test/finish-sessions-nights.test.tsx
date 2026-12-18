@@ -3,6 +3,8 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { parseRunsFilter } from "@/components/obs/drawers/runs-filter";
 import { api } from "@/lib/client/api";
 import type { Run, SessionDetail, SessionSchedule } from "@/lib/client/types";
+import { routeFor } from "@/lib/nav";
+import { usePath } from "@/lib/router";
 import { SessionPage } from "@/pages/sessions/session";
 import { batchLabel, groupBatches, runsDaily, withMissedDays } from "@/pages/sessions/session/nights";
 import { now, run, session, stubRuns } from "./finish-sessions-fixtures";
@@ -85,7 +87,7 @@ afterEach(() => {
   history.replaceState(null, "", "/");
 });
 
-function openJob(schedule: SessionSchedule, runs: Run[], live?: { id: string; startedAt: number; status: "running" | "input_required" }) {
+function stubJob(schedule: SessionSchedule, runs: Run[], live?: { id: string; startedAt: number; status: "running" | "input_required" }) {
   const job: SessionDetail = {
     ...session, key: "Inventory", createdAt: +new Date(2026, 10, 1),
     status: live ? "running" : "idle", activeRunId: live?.id ?? null,
@@ -94,7 +96,6 @@ function openJob(schedule: SessionSchedule, runs: Run[], live?: { id: string; st
       inputs: [], toolSteps: [], filesChanged: [], error: null, usage: { inputTokens: 0, outputTokens: 0, costUsd: 0, vmMs: 0 },
     } : null,
   };
-  history.replaceState(null, "", "/console/sessions/s1/runs");
   vi.mocked(api.getSession).mockResolvedValue(job);
   vi.mocked(api.listSessionSchedules).mockResolvedValue([schedule]);
   vi.mocked(api.listPendingInputs).mockResolvedValue(live?.status === "input_required" ? [{
@@ -107,9 +108,10 @@ function openJob(schedule: SessionSchedule, runs: Run[], live?: { id: string; st
   vi.mocked(api.followSession).mockImplementation(() => new Promise(() => {}));
   stubRuns(runs);
 
-  // The kept tab still reads the agent record, history and individual runs through the original API.
+  // The Runs and Evals tabs still read through the original API.
   vi.stubGlobal("fetch", vi.fn(async (path: string) => {
     const base = "/console/v2/agents/s1";
+    if (path === "/console/v2/evals/suggestions?agent=s1") return Response.json({ suggestions: [], nextCursor: null });
     if (path === base) return Response.json({ ...job, definition: null });
     if (path.startsWith(base + "/history")) return Response.json({ messages: [] });
     if (path === base + "/runs") return Response.json({
@@ -117,8 +119,43 @@ function openJob(schedule: SessionSchedule, runs: Run[], live?: { id: string; st
     });
     throw new Error(`Unexpected request: ${path}`);
   }));
-  render(<SessionPage id={job.id} tab="runs" />);
 }
+
+function openJob(...args: Parameters<typeof stubJob>) {
+  history.replaceState(null, "", "/console/sessions/s1/runs");
+  stubJob(...args);
+  render(<SessionPage id={session.id} tab="runs" />);
+}
+
+it("opens a daily job on its nights and follows the Conversation and Evals links", async () => {
+  function RoutedSession() {
+    const route = routeFor(usePath(), { preview: true });
+    return route.page === "session" && route.id ? <SessionPage id={route.id} tab={route.tab} /> : null;
+  }
+  history.replaceState(null, "", "/console/sessions/s1");
+  vi.stubGlobal("scrollTo", vi.fn());
+  stubJob(daily, [run("r1", at(17, 2))]);
+  render(<RoutedSession />);
+  const tabs = within(await screen.findByRole("navigation", { name: "Session" }));
+  const current = () => tabs.getByRole("link", { current: "page" }).textContent;
+  expect(current()).toBe("Runs");
+  expect(screen.getByRole("columnheader", { name: "Night" })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Send to the agent" })).toBeNull();
+
+  fireEvent.click(tabs.getByRole("link", { name: "Conversation" }));
+  expect(location.pathname).toBe("/console/sessions/s1/conversation");
+  expect(current()).toBe("Conversation");
+  expect(await screen.findByRole("textbox", { name: "Talk to this agent." })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Send to the agent" })).toBeTruthy();
+  expect(screen.queryByRole("columnheader", { name: "Night" })).toBeNull();
+
+  fireEvent.click(tabs.getByRole("link", { name: "Evals" }));
+  expect(location.pathname).toBe("/console/sessions/s1/evals");
+  expect(current()).toBe("Evals");
+  expect(await screen.findByText("Suggested evals")).toBeTruthy();
+  expect(fetch).toHaveBeenCalledWith("/console/v2/evals/suggestions?agent=s1", expect.anything());
+  expect(screen.queryByRole("button", { name: "Send to the agent" })).toBeNull();
+});
 
 it("pages nights on a daily job and opens the session's runs for just the clicked batch", async () => {
   const runs = Array.from({ length: 28 }, (_, day) =>
@@ -243,6 +280,6 @@ it("keeps the individual Runs tab for a job that fires every six hours", async (
   openJob({ ...daily, cron: "0 */6 * * *" }, [run("r1", at(17, 6))]);
   expect(await screen.findByText("1 recent run")).toBeTruthy();
   expect(screen.getByRole("row", { name: "Open run: Inventory checked" })).toBeTruthy();
-  expect(screen.queryByRole("link", { name: "Conversation" })).toBeNull();
+  expect(screen.getByRole("link", { name: "Conversation" }).getAttribute("href")).toBe("/console/sessions/s1/conversation");
   expect(screen.queryByRole("columnheader", { name: "Night" })).toBeNull();
 });

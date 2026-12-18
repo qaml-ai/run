@@ -190,8 +190,10 @@ it("reads agents by slug and maps inherited agents and rosters", async () => {
 it("translates session filters, failure details, history and the last run", async () => {
   const row = { ...session, state: "active", isRunning: true, handedOff: true } as const;
   reply({ ...sessionPage, sessions: [row], nextCursor: "1", total: 3, complete: false } satisfies Wire.SessionPage);
-  const page = await listSessions({ agent: "support", prefix: "ticket", modelDiffers: true, limit: 1 });
-  expect(last("sessions").query).toEqual({ agent: "support", order: "recent", prefix: "ticket", modelDiffers: "true", limit: "1" });
+  const page = await listSessions({ agent: "support", channel: "inbox+sales", prefix: "ticket", modelDiffers: true, limit: 1 });
+  expect(last("sessions").query).toEqual({
+    agent: "support", channel: "inbox+sales", order: "recent", prefix: "ticket", modelDiffers: "true", limit: "1",
+  });
   expect(page).toMatchObject({
     sessions: [{ agent: "support", key: "ticket-1", lastRun: session.lastRun, waitingForAnswer: false, isRunning: true,
       failedRuns24h: 2, state: "active", handedOff: true }],
@@ -1239,6 +1241,15 @@ it("maps history in sequence order and uses the supplied older cursor even with 
   expect(last(sessionPath + "/history").query).toEqual({ before: "12", limit: "1" });
 });
 
+it("returns the history summary and omits a null compaction", async () => {
+  const compaction = { id: "cmp_9", upToSeq: 8, summary: "Checked the order." };
+  const history = { ...sessionMeta("history"), messages: [], nextAfter: 9, nextBefore: null };
+  reply({ ...history, compaction } satisfies Wire.History & Wire.ReadMetadata);
+  expect(await getSessionHistory({ id: sessionKey })).toStrictEqual({ messages: [], earlier: null, compaction });
+  reply({ ...history, compaction: null } satisfies Wire.History & Wire.ReadMetadata);
+  expect(await getSessionHistory({ id: sessionKey })).toStrictEqual({ messages: [], earlier: null });
+});
+
 it("returns newest session runs and only pending inputs, ordered by oldest paused run", async () => {
   const signal = new AbortController().signal;
   const other = {
@@ -1323,6 +1334,12 @@ it("sends a message without waiting and returns the queued run", async () => {
     method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json", "X-Agent-Runtime-Console": "1" },
   });
   expect(JSON.parse(String(start.body))).toStrictEqual({ prompt: "Hi", wait: false });
+});
+
+it.each(["queue", "steer"] as const)("sends whileRunning=%s when requested", async whileRunning => {
+  reply(sessionRun);
+  await sendMessage(sessionKey, "Update", undefined, { whileRunning });
+  expect(JSON.parse(String(last(sessionPath + "/messages").body))).toStrictEqual({ prompt: "Update", wait: false, whileRunning });
 });
 
 it("sends attached files with a message to the same v3 route", async () => {

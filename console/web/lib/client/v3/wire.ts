@@ -3,7 +3,7 @@ import type { AgentEventRecord, AutoTopUp, RunLimitsConfig, ScheduleRecord, Stor
 import type {
   AttachedFile, AdmissionQuery as AdmissionFilters, Agent, AgentConfig, Budget, Coverage as ProductCoverage, Experiment,
   Goal, InputAnswer, Issue, Issues as ProductIssues, People, QueryScope, RecordedRunStatus, Run, RunFilters, Runs as ProductRuns,
-  RunsSummary, Session, SessionDetail, SessionRun, Sessions, SlotBucket, SlotHistory as ProductSlotHistory,
+  RunsSummary, SendMessageOptions, Session, SessionDetail, SessionHistory, SessionRun, Sessions, SlotBucket, SlotHistory as ProductSlotHistory,
   SqlResult, SqlTable as ProductTable, SummaryEntry, TimeScope,
 } from "../types";
 
@@ -41,10 +41,13 @@ export type SessionRow = Omit<Session, "state"> & SessionBinding;
 export type SessionPage = Required<Omit<Sessions, "sessions" | "nextCursor">> & {
   sessions: SessionRow[]; nextCursor: string | null;
 };
-export type History = { messages: StoredMessage[]; nextAfter: number | null; nextBefore?: number | null };
+export type History = {
+  messages: StoredMessage[]; nextAfter: number | null; nextBefore?: number | null;
+  compaction?: SessionHistory["compaction"] | null;
+};
 export type SessionEvents = { events: AgentEventRecord[]; nextAfter: number };
 export type InputResponse = InputAnswer & { wait: false };
-export type SendMessage = { prompt: string; wait: false; files?: AttachedFile[] };
+export type SendMessage = SendMessageOptions & { prompt: string; wait: false; files?: AttachedFile[] };
 export type Schedules = { schedules: ScheduleRecord[] };
 // Both the runs and inputs lists repeat the run's id as runId.
 export type RunState = { runs: (RunRecord & { runId: string })[] };

@@ -10,7 +10,7 @@ import type {
   Admission, AdmissionEvent, AdmissionKind, AdmissionQuery, AdmissionSummary, AdmissionSummaryQuery,
   Agent, Bounds, Budget, Coverage, CustomerEvent, Events, EventsQuery, Experiment, ExperimentDetail, ExperimentResults,
   Goal, GoalsQuery, History, HistoryQuery, Issue, Issues, IssuesQuery, Limits, Me, Model, ModelsQuery, People, PeopleQuery, Person, PersonDetail, Poll,
-  AttachedFile, InputAnswer, Message, PendingInput, SessionEvent, SessionHistory, SessionHistoryQuery, SessionSchedule,
+  AttachedFile, InputAnswer, Message, PendingInput, SendMessageOptions, SessionEvent, SessionHistory, SessionHistoryQuery, SessionSchedule,
   RecordedRun, RecordedRuns, RecordedRunsQuery, ReplayPoint, Run, RunErrorsQuery, RunFilters, RunGroup, RunQuery, Runs, RunsQuery,
   RunsSummary, RunStepError, Session, SessionDetail, SessionQuery, SessionRun,
   Sessions, SqlResult, SqlTable, Step, Steps, StepsQuery, SummaryEntry, SummaryQuery,
@@ -481,6 +481,7 @@ function sessions({ agents, counts, failures24h, total, nextCursor }: SessionLis
 
 async function listSessions(query: SessionQuery = {}, signal?: AbortSignal) {
   if (query.modelDiffers) throw new Error("Filtering by model difference requires v3.");
+  // The v2 agents list has no channel filter. Keep the other filters.
   const { agent: definitionId, prefix, order = "recent", limit = HEAD_LIMIT, cursor } = query;
   const params: Wire.AgentQuery = { limit, order, prefix, definitionId, cursor };
   const page = await request<Wire.AgentPage>(withQuery(API.agents, params), signal);
@@ -585,8 +586,8 @@ function message({ seq, runId, role, createdAt, content }: Wire.History["message
 
 async function getSessionHistory({ id, before = "latest", limit = 100 }: SessionHistoryQuery, signal?: AbortSignal): Promise<SessionHistory> {
   const path = withQuery(agentHistory(id), { before, limit });
-  const { messages, nextBefore } = await request<Wire.History>(path, signal);
-  return { messages: messages.map(message).sort((a, b) => a.seq - b.seq), earlier: nextBefore ?? null };
+  const { messages, nextBefore, compaction } = await request<Wire.History>(path, signal);
+  return { messages: messages.map(message).sort((a, b) => a.seq - b.seq), earlier: nextBefore ?? null, ...(compaction && { compaction }) };
 }
 
 // Session lists and action responses preserve absent fields as well as explicit nulls.
@@ -624,8 +625,8 @@ async function cancelRun(sessionId: string, runId: string) {
   return sparseSessionRun(await request<Wire.RunRecord>(cancelPath(sessionId, runId), undefined, { method: "POST" }));
 }
 
-async function sendMessage(sessionId: string, text: string, files?: AttachedFile[]) {
-  const body: Wire.StartRun = { prompt: text, wait: false, ...(files?.length && { files }) };
+async function sendMessage(sessionId: string, text: string, files?: AttachedFile[], { whileRunning }: SendMessageOptions = {}) {
+  const body: Wire.StartRun = { prompt: text, wait: false, ...(files?.length && { files }), ...(whileRunning && { whileRunning }) };
   return sparseSessionRun(await request<Wire.RunRecord>(agentPath(sessionId, "runs"), undefined, { body }));
 }
 

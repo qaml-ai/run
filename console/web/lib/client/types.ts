@@ -168,7 +168,9 @@ export type SessionModelResult = {
   skips: { id: string; reason: string }[]; failures: { id: string; reason: string }[]; nextCursor: string | null;
 };
 
-export type SessionQuery = Page & { modelDiffers?: boolean; state?: Session["state"]; prefix?: string; agent?: string; order?: "id" | "recent" };
+export type SessionQuery = Page & {
+  modelDiffers?: boolean; state?: Session["state"]; prefix?: string; agent?: string; channel?: string; order?: "id" | "recent";
+};
 export type { Message, SessionHistory } from "./transcript";
 export type SessionHistoryQuery = { id: string; before?: number | "latest"; limit?: number };
 export type PendingInput = {
@@ -240,6 +242,7 @@ type RunMetadata = {
 };
 /** A file a message carries: written to the session's repository first, then named by its path and commit. */
 export type AttachedFile = { path: string; commit: string; contentType: string };
+export type SendMessageOptions = { whileRunning?: "queue" | "steer" };
 
 export type SessionRun = RunMetadata & {
   /** Recorded agent slug from v3. */

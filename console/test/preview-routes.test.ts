@@ -40,7 +40,7 @@ it("keeps Home active and titles each tab", () => {
   expect(routeFor("issues/x", on).page).toBe("not-found");
 });
 
-it("splits Agents and Sessions and preserves all five session tabs", () => {
+it("splits Agents and Sessions and preserves legacy tab links", () => {
   expect(routeFor("agents", on)).toMatchObject({ page: "agents-next", nav: "agents" });
   expect(routeFor("agents/support", on)).toMatchObject({ page: "agent-next", id: "support", nav: "agents" });
   expect(documentTitle("agents/support", false, "support", on)).toBe("support · Agents · camelRun");
@@ -56,6 +56,12 @@ it("splits Agents and Sessions and preserves all five session tabs", () => {
   }
   expect(routeFor("sessions/agt_42/no", on).page).toBe("not-found");
   expect(redirectFor("agents/support", "", "", on)).toBeUndefined();
+});
+
+it("recognizes the Conversation tab only on a session", () => {
+  expect(routeFor("sessions/agt_42/conversation", on)).toMatchObject({ page: "session", id: "agt_42", tab: "conversation" });
+  expect(routeFor("agents/agt_42/conversation", on).page).toBe("not-found");
+  expect(redirectFor("agents/agt_42/conversation", "", "", on)).toBeUndefined();
 });
 
 it.each([
