@@ -140,7 +140,7 @@ describe("the corner card", () => {
     const { App } = await import("../web/main");
     history.replaceState(null, "", `/console/${path}`);
     localStorage.setItem(`camelrun:setup:${account}`, "skipped");
-    if (preview) localStorage.setItem(`camelrun.preview:${account}`, "new-console");
+    if (!preview) localStorage.setItem(`camelrun.preview:${account}`, "off");
     vi.stubGlobal("fetch", vi.fn(async (path: string) => {
       switch (path) {
         case "/console/v2/me": return Response.json({ tenantId: account, name: "Maya", tenant: "test" });

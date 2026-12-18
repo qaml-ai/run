@@ -1,3 +1,4 @@
+import "./use-old-console";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { AgentsPage } from "../web/pages/agents";

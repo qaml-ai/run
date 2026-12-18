@@ -1,3 +1,4 @@
+import "./use-old-console";
 import { cleanup, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { BalanceAlert } from "../web/components/billing-banner";

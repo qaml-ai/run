@@ -1,3 +1,4 @@
+import "./use-old-console";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { V1MigrationBanner } from "../web/components/v1-migration";

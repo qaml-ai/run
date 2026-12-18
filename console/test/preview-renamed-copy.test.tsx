@@ -17,11 +17,10 @@ import { agent, HOUR, json, now, slack, stubAccount } from "./agent-fixtures";
 
 const previousUrl = location.href;
 
-// The preview is read once per document, after sign-in, from the account's own key.
 const previewKey = "camelrun.preview:test";
 function setPreviewForTest(on: boolean) {
-  if (on) localStorage.setItem(previewKey, "new-console");
-  else localStorage.removeItem(previewKey);
+  if (on) localStorage.removeItem(previewKey);
+  else localStorage.setItem(previewKey, "off");
   consumePreview({ tenantId: "test" });
 }
 
@@ -32,7 +31,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
-  setPreviewForTest(false);
+  localStorage.removeItem(previewKey);
   history.replaceState(null, "", previousUrl);
 });
 

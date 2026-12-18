@@ -1,3 +1,4 @@
+import "./use-old-console";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BalanceAlert, CreditChip, CreditRow, creditState, lasts, spendRate } from "../web/components/billing-banner";

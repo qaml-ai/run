@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { useAgentIndex } from "@/lib/agent-index";
 import { selectApi } from "@/lib/client/api";
 import { knownRun, listRuns } from "@/lib/client/runs";
+import { nudgeAccount } from "@/lib/mcp-nudge";
 import { switchTeam } from "@/lib/team";
 import { App } from "@/main";
 
@@ -31,6 +32,8 @@ beforeEach(() => {
   vi.useFakeTimers();
   history.replaceState(null, "", "/console/agents");
   localStorage.setItem("camelrun:setup:team-a", "skipped");
+  // This is about the shell's sign-in and polling around the old console's pages, which it mocks.
+  localStorage.setItem(`camelrun.preview:${nudgeAccount(me)}`, "off");
   vi.stubGlobal("location", Object.assign(new URL(location.href), { reload }));
   vi.stubGlobal("BroadcastChannel", Channel);
 });

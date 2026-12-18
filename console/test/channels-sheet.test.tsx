@@ -1,3 +1,4 @@
+import "./use-old-console";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import type { Channel, ChannelEvent, ChannelSummary, ChannelUndeliveredPart } from "../web/lib/api";
