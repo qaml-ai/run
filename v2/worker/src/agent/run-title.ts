@@ -11,12 +11,32 @@ export function emailRunTitle(subject: unknown, body: unknown): string | null {
   return runTitle(empty ? body : subject, "email");
 }
 
-// ChannelDO.newPairingCode issues nine bytes as hex. Unlike pairing authorization,
-// titles must catch quoted commands, mailto subjects and Telegram link parameters anywhere.
-const PAIRING_REFERENCE = /\b(?:pair|start(?:app|group)?)(?:@\w{1,32})?(?:[\s=:+>"'`*]|%20|%3d)+[a-f0-9]{18}/i;
+// ChannelDO.newPairingCode issues nine bytes as hex. A copied code can appear
+// without a label, including on AgentDO's second pass without a channel hint.
+const PAIRING_CODE = /(?:^|[^a-f0-9])[a-f0-9]{18}(?![a-f0-9])/i;
+
+function containsPairingCode(text: string): boolean {
+  if (PAIRING_CODE.test(text)) return true;
+  if (!text.includes("%")) return false;
+  // Count decoded hex runs in one pass without allocating a second copy.
+  // Invalid escapes stay literal so they cannot hide a valid escape later.
+  const hex = /[a-f0-9]/i;
+  let digits = 0;
+  for (let i = 0; i < text.length; i++) {
+    let char = text[i]!;
+    if (char === "%" && i + 2 < text.length && hex.test(text[i + 1]!) && hex.test(text[i + 2]!)) {
+      char = String.fromCharCode(parseInt(text.slice(i + 1, i + 3), 16));
+      i += 2;
+    }
+    if (hex.test(char)) digits++;
+    else if (digits === 18) return true;
+    else digits = 0;
+  }
+  return digits === 18;
+}
 
 function suspicious(text: string): boolean {
-  return PAIRING_REFERENCE.test(text) || redactSecretPatterns(text) !== text ||
+  return containsPairingCode(text) || redactSecretPatterns(text) !== text ||
     /(?:password|secret|token|api[_ -]?key|authorization|private key|data:|\beyJ[\w-]+\.|xox[abceprs]-|\bxapp-|\b(?:bot)?\d{1,20}:[\w-]{20})/i.test(text);
 }
 

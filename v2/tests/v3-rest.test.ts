@@ -90,6 +90,25 @@ test("titles suppress copied pairing commands and links even without a channel h
   assert.equal(emailRunTitle("", "Reply\n> " + link), null);
 });
 
+test("titles suppress standalone, labeled, quoted and URL-encoded pairing codes across sources", () => {
+  const code = "0123456789abcdef01";
+  const link = `https://t.me/supportbot?start=${code}`;
+  for (const message of [
+    code, code.toUpperCase(), `Pairing code: ${code}`, JSON.stringify({ pairingCode: code }),
+    `%3D${code}%26`, encodeURIComponent(link), link.replace(/./g, c => "%" + c.charCodeAt(0).toString(16)),
+    `bad %ZZ then pair%20${code}`, `&gt; pair &gt; ${code}`, `“${code}”`, `_${code}_`,
+    `pair - ${code}`, `pair(${code})`, "x".repeat(115) + " " + code,
+  ]) {
+    for (const channel of [undefined, "telegram", "slack", "http", "email", "console-test"]) {
+      assert.equal(runTitle(message, channel), null);
+    }
+    assert.equal(emailRunTitle(message, "Clean reply"), null);
+  }
+  for (const ordinary of ["start onboarding", "Pair bluetooth", code.slice(1), "a" + code, code + "f", "%61".repeat(19)]) {
+    assert.equal(runTitle(ordinary), ordinary);
+  }
+});
+
 test("titles never use a partial credential scan", () => {
   for (const length of [4300, 9000]) {
     const part = "a".repeat(length);
@@ -787,6 +806,17 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
       assert.equal(result.agentId, session.agentId);
       await client(session.sessionToken).rejects(404, "run_not_found", path);
     }
+  });
+
+  await t.test("copied pairing JSON is untitled in both the tenant index and session", async () => {
+    const { api } = await tenant();
+    await api("/v3/sessions", "POST", { key: "pairing", model: "mock/default" });
+    const path = "/v3/sessions/pairing/runs";
+    const run = await api(path, "POST", { prompt: JSON.stringify({ pairingCode: "0123456789abcdef01" }), wait: true });
+    const page = await until(() => api("/v3/runs"), p => p.runs.length === 1, "pairing run indexed");
+    assert.equal(page.runs[0].title, null);
+    assert.equal((await api(path)).runs[0].title, null);
+    assert.equal((await api("/v3/runs/" + run.id)).title, null);
   });
 
   await t.test("history opt-out keeps titles out of local and tenant rows", async () => {
