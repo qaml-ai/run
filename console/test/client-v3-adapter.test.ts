@@ -848,7 +848,7 @@ const recorded = {
 
 const endRange = { first_end: new Date(since + 200).toISOString(), last_end: new Date(until - 1).toISOString(), longest_ms: 200 };
 
-it("scopes issue events and calls to the window and cross-filters status and agent counts", async () => {
+it("windows both event sources and cross-filters status and agent counts", async () => {
   sqlReply([recorded]);
   sqlReply([
     { ...endRange, status: "completed", agent: "support", runs: 11 },
@@ -1349,6 +1349,53 @@ const handoffPage = (ids: string[], nextCursor: string | null = null) => ({
   runs: ids.map(id => ({ ...run, id, runId: id, handedOff: true, status: "completed" })),
 });
 const completedGroup = { ...endRange, agent: "support", status: "completed", runs: 3 } satisfies Wire.RunCount;
+
+it.each([
+  { filter: { calledTool: "lookup" }, insert: "calls (run_id, ts, call_kind, tool_name, ok) VALUES (?, ?, 'tool', 'lookup', TRUE)", start: since - 10 },
+  { filter: { issue: "tool:timeout" }, insert: "errors VALUES (?, ?, 'tool:timeout')", start: since - 10 },
+  { filter: { issue: "admission:queued" }, insert: "admission_events VALUES (?, ?, 'queued')", start: until + 10 },
+])("finds a run ending after the window by its in-window event for $filter", async ({ filter, insert, start }) => {
+  const guardPath = "../../v2/worker/src/observability/sql-guard.ts";
+  const { guardAndRewriteSql } = await import(guardPath);
+  const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite");
+  const db = new DatabaseSync(":memory:");
+  const iso = (at: number) => new Date(at).toISOString();
+  try {
+    db.exec(`CREATE TABLE runs (run_id TEXT, session_id TEXT, agent TEXT, user_id TEXT, actor TEXT, status TEXT,
+      ts TEXT, duration_ms INTEGER, cost_usd REAL, model TEXT, config_hash TEXT, error_code TEXT, error_summary TEXT);
+      CREATE TABLE calls (run_id TEXT, ts TEXT, call_kind TEXT, tool_name TEXT, ok INTEGER, error_category TEXT, started_at TEXT);
+      CREATE TABLE errors (run_id TEXT, ts TEXT, issue_key TEXT);
+      CREATE TABLE admission_events (run_id TEXT, ts TEXT, status TEXT);`);
+    const addRun = db.prepare("INSERT INTO runs (run_id, agent, status, ts, duration_ms) VALUES (?, 'support', 'completed', ?, ?)");
+    const addEvent = db.prepare("INSERT INTO " + insert);
+    addRun.run("match", iso(until + 100), until + 100 - start);
+    addEvent.run("match", iso(since));
+    addRun.run("before", iso(since + 100), 200);
+    addEvent.run("before", iso(since - 1));
+    addRun.run("after", iso(until + 100), 200);
+    addEvent.run("after", iso(until));
+
+    fetcher.mockImplementation(async (url, init) => {
+      if (url.startsWith("/console/v3/runs?")) {
+        const q = new URL(url, location.origin).searchParams;
+        const found = start >= Number(q.get("since")) && start <= Number(q.get("until"));
+        return Response.json(handoffPage(found ? ["match"] : []));
+      }
+      const { sql } = JSON.parse(String(init.body));
+      guardAndRewriteSql(sql, { tenantId: "tenant", schemaVersion: "v3" });
+      return Response.json(dailySql(db.prepare(sql).all()));
+    });
+    const query = { ...window, ...filter, limit: 1 };
+    const totals = { total: 1, byStatus: { completed: 1, failed: 0, cancelled: 0 }, byAgent: { support: 1 }, handedOff: 1 };
+    expect(await findRuns(query)).toMatchObject({
+      ...totals, runs: [{ id: "match", startedAt: start, endedAt: until + 100, handedOff: true }],
+    });
+    expect(await findRuns({ ...query, offset: 1 })).toMatchObject({ ...totals, runs: [] });
+    expect(await findRuns({ ...window, limit: 1 })).toMatchObject({ total: 1, runs: [{ id: "before" }] });
+  } finally {
+    db.close();
+  }
+});
 
 it("walks the filtered handoff index and counts the SQL intersection across pages", async () => {
   const guardPath = "../../v2/worker/src/observability/sql-guard.ts";

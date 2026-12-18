@@ -217,16 +217,19 @@ async function recordedHandoffs(
   const completed = groups.rows.filter(r => r.status === "completed" && (agent === undefined || agent === r.agent));
   if (!completed.length) return { ids, count: 0 };
 
-  // SQL selects by end time, the index by start time. The earliest end less the
-  // longest duration bounds even a run that crossed the left edge. A missing
-  // duration means the start could be anywhere, so the same cap applies back to epoch.
+  // The index selects by start time. Bound all possible starts using the matching
+  // runs' end times and durations. Missing durations require looking back to epoch.
   const first = Math.max(0, Math.min(...completed.map(r =>
     r.longest_ms === null ? 0 : Date.parse(r.first_end) - Number(r.longest_ms))));
   const last = Math.max(...completed.map(r => Date.parse(r.last_end))) + 1;
   if (!Number.isFinite(first) || !Number.isFinite(last)) return;
   if (!bounded) {
     if (!await collect(first, last)) return;
-  } else if (first < since && !await collect(first, since)) return;
+  } else {
+    if (first < since && !await collect(first, since)) return;
+    // A queued admission can be in the window even if the run starts after it.
+    if (last > until && !await collect(until, last)) return;
+  }
   if (!ids.size) return { ids, count: 0 };
 
   const rows = (await page).rows;
@@ -253,8 +256,8 @@ async function recordedHandoffs(
 async function findRuns(q: RecordedRunsQuery, signal?: AbortSignal): Promise<RecordedRuns> {
   const time = partialTime(q);
   const andTime = time ? " AND " + time : "";
-  // Issues are dated by the event. Its run can finish after the window closes.
-  const common = time && q.issue === undefined ? [time] : [];
+  // Tool and issue windows select events. Their runs may finish after the window.
+  const common = time && q.calledTool === undefined && q.issue === undefined ? [time] : [];
   if (q.ids) common.push(inList("run_id", q.ids));
   if (q.issue !== undefined) {
     const source = q.issue === queueIssueKey ? "admission_events WHERE status = 'queued'" : `errors WHERE issue_key = ${literal(q.issue)}`;
