@@ -211,13 +211,14 @@ function readTeam() {
  * Names for the accounts that changed an issue's state: "you", a teammate's name, or undefined for the system, an API
  * key or someone who has left the team.
  */
-export function useActorNames(): (actor: string) => string | undefined {
+export function useActorNames(enabled = true): (actor: string) => string | undefined {
   const [names, setNames] = useState<Map<string, string>>();
   useEffect(() => {
+    if (!enabled) return;
     let live = true;
     void readTeam().then(map => { if (live) setNames(map); });
     return () => { live = false; };
-  }, []);
+  }, [enabled]);
   return useCallback((actor: string) => (actor === "" ? "you" : names?.get(actor) || undefined), [names]);
 }
 

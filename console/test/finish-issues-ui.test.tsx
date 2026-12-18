@@ -9,10 +9,10 @@ import type { IssueStateRow } from "@/lib/issue-model";
 import { navigate, useSearch } from "@/lib/router";
 
 const api = vi.hoisted(() => ({
-  listIssueGroups: vi.fn(), listIssues: vi.fn(), getIssue: vi.fn(), getIssueDetail: vi.fn(),
+  listIssueGroups: vi.fn(), listIssues: vi.fn(), sql: vi.fn(), literal: (value: string) => `'${value}'`, timeFilter: () => "1 = 1", getIssue: vi.fn(), getIssueDetail: vi.fn(),
   setIssueState: vi.fn(), summarizeRuns: vi.fn(), isAnalyticsUnavailable: () => false,
 }));
-vi.mock("@/lib/client/api", () => ({ api }));
+vi.mock("@/lib/client/api", () => ({ api, columns: { agent: "definition_slug", sessionId: "agent_id", activeMs: "agent_ms" } }));
 vi.mock("@/lib/api", async importOriginal => ({
   ...await importOriginal<typeof import("@/lib/api")>(), api: vi.fn(),
 }));
@@ -81,6 +81,8 @@ beforeEach(async () => {
   vi.spyOn(Date, "now").mockReturnValue(now);
   vi.mocked(consoleApi).mockResolvedValue({ members: [{ accountId: "ken", name: "Ken Ito", you: false }] });
   api.summarizeRuns.mockResolvedValue({ totals: { runs: 5, costUsd: 0 }, groups: [], truncated: false });
+  // The failed-runs chart's daily read: nothing failed on any day.
+  api.sql.mockResolvedValue({ rows: [], cut: false, truncated: false, coverage: { truncated: false } });
   api.getIssueDetail.mockResolvedValue({ agents: [], models: [], first: null, latest: null, calls: null, waits: null, failedRunSpend: null });
 });
 afterEach(() => {

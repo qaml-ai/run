@@ -84,11 +84,12 @@ const newestChange = (list: IssueView[]) => list.toSorted((a, b) => (b.change?.a
 /** `hold` keeps the loading rows up while the rest of the tab decides whether there were any runs at all. */
 function IssueList({ state, hold }: { state: HomeState; hold?: boolean }) {
   const list = useIssueList({ days: state.window.days, agent: state.agent, pickedDay: state.day });
-  const nameOf = useActorNames();
+  // Names appear only on Resolved and Ignored, so the Open tab doesn't read the team.
+  const [bucket, setBucket] = useState<IssueBucket>("open");
+  const nameOf = useActorNames(bucket !== "open");
   // Filters belong to a range and agent; switching either starts over. The tab stays put.
   const scope = `${state.range} ${state.agent ?? ""}`;
   const [saved, setSaved] = useState({ scope, ...defaults });
-  const [bucket, setBucket] = useState<IssueBucket>("open");
   // An issue opened by a link (Worth a look, another page, a pasted URL) brings its own tab along, so a resolved issue's
   // drawer doesn't sit over the Open list. Only when it opens: resolving from the drawer doesn't switch the tab.
   const opened = new URLSearchParams(useSearch()).get("issue") ?? undefined;
