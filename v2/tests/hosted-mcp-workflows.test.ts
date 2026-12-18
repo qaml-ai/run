@@ -41,6 +41,7 @@ it("resolves every public guide and reference page to a hosted docs topic", () =
     }
   }
   assert.equal(resolveCamelRunDocTopic("guides/missing.md"), undefined);
+  assert.equal(resolveCamelRunDocTopic("guides/aws-role-credentials.md"), "auth");
   assert.equal(resolveCamelRunDocTopic("guides/definitions.md"), "agents");
   assert.equal(resolveCamelRunDocTopic("reference/cli.md"), "mcp");
 });

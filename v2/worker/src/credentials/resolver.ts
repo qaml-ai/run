@@ -9,7 +9,8 @@ import { recordCamelRunAnalytics } from "../analytics.ts";
 import type { EgressCredentialState, EgressSecretBinding, EgressUsage } from "../lib/egress-secrets.ts";
 import type { getTenantStub } from "../tenant-do.ts";
 import type { Env } from "../types.ts";
-import { NS_CREDENTIAL, NS_CREDENTIAL_TOMBSTONE, type NativeCredentialRecord } from "./native.ts";
+import { NS_CREDENTIAL, NS_CREDENTIAL_TOMBSTONE } from "./native-shared.ts";
+import type { NativeCredentialRecord } from "./native.ts";
 import { isEnvCredential, openCredentialValue, type CredentialRecord } from "./store.ts";
 
 type TenantStub = ReturnType<typeof getTenantStub>;

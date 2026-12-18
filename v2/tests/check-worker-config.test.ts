@@ -7,6 +7,14 @@ import { WELCOME_EMAIL_FROM } from "../worker/src/email/templates/welcome.ts";
 const read = (name: string) => parseJsonc(readFileSync(new URL(`../worker/${name}`, import.meta.url), "utf8"));
 
 describe("check-worker-config", () => {
+  it("uses the same per-tenant AWS OIDC issuer settings for production discovery and signing", () => {
+    for (const name of ["wrangler.production.jsonc", "wrangler.production-tenant.jsonc"]) {
+      const vars = read(name).vars as Record<string, string>;
+      assert.equal(vars.WAG_ISSUER_BASE_URL, "https://run.camelai.com/v2");
+      assert.equal(vars.WAG_ISSUER_MODE, "tenant");
+    }
+  });
+
   it("requires a sender allowlist for a production EMAIL binding", () => {
     const prod = read("wrangler.production.jsonc");
     const tenant = read("wrangler.production-tenant.jsonc");

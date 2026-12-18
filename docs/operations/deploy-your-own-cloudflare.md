@@ -334,9 +334,10 @@ fixed, rather than publish an ambiguous key set. Check the JWKS right after sett
 
 ### Rotating the WAG signing key
 
-AWS role credentials use the same ES256 key and discovery endpoints. Set `WAG_ISSUER_BASE_URL` to
-`https://<host>/v2` on the API Worker and use the same signing key on the API and tenant scripts.
-Use `WAG_ISSUER_MODE=tenant` on shared installations. IAM must be able to fetch the discovery
+AWS role credentials use the same ES256 key and discovery endpoints. For split deployments, provision the
+same `WAG_SIGNING_PRIVATE_JWK` on the API and tenant scripts before enabling the issuer. Set
+`WAG_ISSUER_BASE_URL=https://<host>/v2` and the same `WAG_ISSUER_MODE` on both scripts.
+Use `tenant` on shared installations. IAM must be able to fetch the discovery
 document and JWKS over public HTTPS on port 443. The tenant script needs outbound HTTPS to
 `sts.us-east-1.amazonaws.com`. No AWS keys are needed on any Worker.
 

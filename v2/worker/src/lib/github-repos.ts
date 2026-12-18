@@ -34,7 +34,8 @@ import {
 } from "./egress-secrets.ts";
 import { hostAllowed, hostMatches, isDenylist, sandboxAllowedHosts, type NetworkPolicy } from "./network-policy.ts";
 import type { getTenantStub } from "../tenant-do.ts";
-import { NS_CREDENTIAL, NS_CREDENTIAL_KEY as NS_CREDENTIAL_KEY_NS, type NativeCredentialRecord } from "../credentials/native.ts";
+import { NS_CREDENTIAL, NS_CREDENTIAL_KEY as NS_CREDENTIAL_KEY_NS } from "../credentials/native-shared.ts";
+import type { NativeCredentialRecord } from "../credentials/native.ts";
 import { openCredentialValue } from "../credentials/store.ts";
 
 type Json = Record<string, unknown>;
