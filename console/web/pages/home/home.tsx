@@ -17,6 +17,7 @@ import { HOME_TABS, type HomeTab } from "@/lib/nav";
 import { formatDayLabel, formatDayRange } from "@/lib/time-words";
 import { cn, lazyNamed } from "@/lib/utils";
 import { isUntitledAgent } from "@/pages/agents-next/untitled";
+import { RenamedUntitled } from "./usage/queries";
 
 const tabs = {
   overview: lazyNamed(() => import("./overview"), "OverviewTab"),
@@ -172,7 +173,7 @@ export function HomePage({ team }: { team?: string }) {
         </div>
       )}
       <AskContext value={setAsk}>
-        <Suspense fallback={<PageSpinner />}><Tab state={state} /></Suspense>
+        <RenamedUntitled agents={agents.data}><Suspense fallback={<PageSpinner />}><Tab state={state} /></Suspense></RenamedUntitled>
       </AskContext>
     </>
   );

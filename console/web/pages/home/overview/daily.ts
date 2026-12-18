@@ -1,22 +1,19 @@
 import { requireWarehouseTime } from "@/lib/client/warehouse-time";
-import { columns, literal, sql, timeFilter } from "@/lib/client/analytics";
+import { sql } from "@/lib/client/analytics";
 import type { Bounds } from "@/lib/client/types";
 import { midnight, ymd } from "@/lib/local-day";
 import { usualRange } from "@/lib/usual-range";
 import { SQL_MAX_QUERY_CHARS } from "../../../../../v2/shared/observability";
+import { goalPeopleSql, parseGoalHeadline, readGoalPeople } from "../outcomes/people";
+import { requireComplete } from "../usage/queries";
 
 type GoalQuery = Bounds & { agent?: string; sessions?: string[] };
 type DailyQuery = GoalQuery & { length: number; hasGoals?: boolean };
 type Numeric = number | string;
-type GoalRow = { people: Numeric; reached: Numeric; eligible?: Numeric };
-type Row = GoalRow & {
+type Row = {
+  people: Numeric; reached: Numeric; eligible?: Numeric;
   idx: Numeric; runs: Numeric; failed: Numeric; spend: Numeric; failed_spend: Numeric;
 };
-
-// The same share as Outcomes' people.ts, so "Goals reached" means one thing on both screens.
-export function goalRate(reached: number, eligible?: number) {
-  return eligible ? reached / eligible : undefined;
-}
 
 const historyDays = 28;
 const noRuns = { runs: 0, failed: 0, spend: 0, failed_spend: 0, people: 0, reached: 0, eligible: 0 };
@@ -29,44 +26,9 @@ function numeric(value: Numeric | undefined) {
   return n;
 }
 
-function count(value: Numeric | undefined) {
-  const n = typeof value === "string" && /^\d+$/.test(value) ? Number(value) : value;
-  if (typeof n !== "number" || !Number.isSafeInteger(n) || n < 0) throw new Error("Invalid person count");
-  return n;
-}
-
-function goalStats(row: GoalRow, sessions?: string[]) {
-  const people = count(row.people);
-  const reached = count(row.reached);
-  const eligible = !sessions ? undefined : sessions.length ? count(row.eligible) : people;
-  return { reached, eligible, rate: goalRate(reached, eligible) };
-}
-
-// Collapse outcomes before joining so a run that reaches several goals only counts once.
-function goalSql(query: GoalQuery, hasGoals = true) {
-  const { agent, sessions } = query;
-  const filter = agent ? ` AND ${columns.agent} = ${literal(agent)}` : "";
-  const eligible = sessions?.length
-    ? `, COUNT(DISTINCT CASE WHEN ${columns.sessionId} IN (${sessions.map(literal).join(", ")}) THEN NULLIF(user_id, '') END) AS eligible` : "";
-  const reached = hasGoals ? "COUNT(DISTINCT CASE WHEN hit_run IS NOT NULL THEN NULLIF(user_id, '') END)" : "0";
-  const join = hasGoals ? " LEFT JOIN (SELECT run_id AS hit_run FROM outcomes GROUP BY 1) AS goals ON run_id = hit_run" : "";
-  return `COUNT(DISTINCT NULLIF(user_id, '')) AS people, ${reached} AS reached${eligible}
-    FROM runs${join} WHERE ${timeFilter(query)}${filter}`;
-}
-
-async function readComplete<T>(statement: string, limit: number, signal?: AbortSignal) {
-  if (statement.length > SQL_MAX_QUERY_CHARS) throw new Error("Overview query exceeds the SQL length limit");
-  const { rows, cut, truncated, coverage } = await sql<T>(statement, limit, signal);
-  if (cut || truncated || coverage.truncated || coverage.unavailableTables?.length) {
-    throw new Error("Incomplete overview results");
-  }
-  return { rows, coverage };
-}
-
-export async function readGoalWindow(query: GoalQuery, signal?: AbortSignal) {
-  const { rows } = await readComplete<GoalRow>(`SELECT ${goalSql(query)}`, 1, signal);
-  if (rows.length !== 1) throw new Error("Invalid goal totals");
-  return goalStats(rows[0], query.sessions);
+export async function readGoalWindow({ since, until, agent, sessions }: GoalQuery, signal?: AbortSignal) {
+  const { reached, eligible, rate } = await readGoalPeople({ since, until, agent, sessions }, signal);
+  return { reached, eligible, rate };
 }
 
 export async function readDaily({ since, until, length, agent, sessions, hasGoals }: DailyQuery, signal?: AbortSignal) {
@@ -77,8 +39,11 @@ export async function readDaily({ since, until, length, agent, sessions, hasGoal
     COUNT(CASE WHEN status = 'failed' THEN 1 END) AS failed,
     SUM(cost_usd) AS spend,
     SUM(CASE WHEN status = 'failed' THEN cost_usd ELSE 0 END) AS failed_spend,
-    ${goalSql({ since: +first, until, agent, sessions }, hasGoals)} GROUP BY 1`;
-  const { rows, coverage } = await readComplete<Row>(statement, dates.length, signal);
+    ${goalPeopleSql({ since: +first, until, agent, sessions, hasGoals })} GROUP BY 1`;
+  if (statement.length > SQL_MAX_QUERY_CHARS) throw new Error("Overview query exceeds the SQL length limit");
+  const page = await sql<Row>(statement, dates.length, signal);
+  requireComplete(page);
+  const { rows, coverage } = page;
 
   // Only an absent bucket in a complete result means zero runs.
   const byIndex = new Map<number, Row>();
@@ -93,7 +58,7 @@ export async function readDaily({ since, until, length, agent, sessions, hasGoal
     const failed = numeric(row.failed);
     const spend = numeric(row.spend);
     const failedSpend = numeric(row.failed_spend);
-    const { reached, eligible, rate } = goalStats(row, sessions);
+    const { reached, eligible, rate } = parseGoalHeadline(row, sessions);
     return {
       date: ymd(date), runs, failed, spend, failedSpend, other: Math.max(0, spend - failedSpend),
       reachedPeople: reached, eligiblePeople: eligible, rate: rate ?? null,

@@ -220,6 +220,8 @@ export type SessionRun = RunMetadata & {
   agent?: string | null;
   /** v3 could only retrieve the index row. The transcript and step lists are empty. */
   indexedOnly?: true;
+  sessionDeleted?: boolean;
+  failedTools?: string[];
   id: string; sessionId: string; actor?: string; idempotencyKey: string | null; runLimits?: RunLimits | null;
   experimentId?: string; experimentArm?: "control" | "candidate"; configHash?: string;
   startedAt: number; endedAt?: number; queuedAt?: number; queuePosition?: number; historyAfter?: number;
@@ -256,7 +258,7 @@ export type SessionRun = RunMetadata & {
     modelTokensCostUsd: number; vmUsd: number; activeTimeUsd: number; toolCostUsd: number; reconciles: boolean;
   }) | null;
   nextResponseOffset?: number;
-  error: { code: string; message: string; providerError?: string } | null;
+  error: { code: string; message: string; providerError?: string; category?: ErrorCategory } | null;
 };
 export type SessionDetail = SessionLifecycle & {
   id: string; key: string; tenantId: string; agent: string | null; configHash: string;
@@ -436,6 +438,8 @@ export type IssueRef = {
 export type IssueGroup = IssueRef & {
   /** A sample error message, "" when hidden or absent. */
   summary: string;
+  /** The one model every error in the range came from, when the API says so. Unset when there were several or it's unknown. */
+  model?: string;
   /** All time, up to `until`. Epoch ms. */
   firstSeen: number; lastSeen: number;
   /** Inside [since, until). */

@@ -62,7 +62,10 @@ export type PeriodTotals = {
   countedSince?: number;
 };
 
-/** Agents view on Usage. `agent` is "" for runs from sessions that weren't made from an agent. */
+/**
+ * Agents view on Usage. `agent` is "" for runs from sessions that weren't made from an agent, and `UNTITLED` for the one
+ * row all untitled agents share.
+ */
 export type AgentRow = {
   agent: string;
   runs: number;
@@ -131,6 +134,8 @@ export type BreakdownRow = {
     | "runningTime"
     /** Agent view: runs from sessions not made from an agent. */
     | "noAgent"
+    /** Agent view: the agents v3 makes for sessions started without one, folded into a single row. */
+    | "untitledAgents"
     /** Person view: everyone not shown above. */
     | "everyoneElse"
     /** Person view: runs with no person on them. */

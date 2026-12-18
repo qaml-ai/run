@@ -2,8 +2,9 @@ import { createRequire } from "node:module";
 import { cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { timeFilter } from "@/lib/client/analytics";
-import type { Session } from "@/lib/client/types";
+import type { Goal, Session } from "@/lib/client/types";
 import { rangeWindow, type HomeState } from "@/lib/home-state";
+import { readGoalPeople, readGoalPeopleDaily } from "@/pages/home/outcomes/people";
 import { readDaily, readGoalWindow } from "@/pages/home/overview/daily";
 import { isActive, isWaiting, useLiveSessions, useOverview, type Overview } from "@/pages/home/overview/data";
 import { SQL_MAX_QUERY_CHARS } from "../../v2/shared/observability";
@@ -41,7 +42,7 @@ it("counts each identified person once per window or local day across multiple g
   const db = new DatabaseSync(":memory:");
   try {
     db.exec(`CREATE TABLE runs(run_id, session_id, agent, user_id, ts, status, cost_usd);
-      CREATE TABLE outcomes(run_id);
+      CREATE TABLE outcomes(run_id, goal_slug);
       INSERT INTO runs VALUES
         ('a', 's''1', 'a''b', 'one', '${iso(since)}', 'completed', 1),
         ('b', 's2', 'a''b', 'one', '${iso(since)}', 'completed', 2),
@@ -52,7 +53,8 @@ it("counts each identified person once per window or local day across multiple g
         ('g', 's2', 'a''b', 'one', '${iso(until - 1)}', 'completed', 1),
         ('h', 's2', 'other', 'four', '${iso(since)}', 'completed', 1),
         ('i', 's2', 'a''b', 'late', '${iso(until)}', 'completed', 1);
-      INSERT INTO outcomes VALUES ('a'), ('a'), ('b'), ('e'), ('f'), ('g'), ('h'), ('i');`);
+      INSERT INTO outcomes VALUES ('a', 'g0'), ('a', 'other'), ('b', 'g1'), ('e', 'g1'),
+        ('f', 'g1'), ('g', 'g1'), ('h', 'g1'), ('i', 'g1');`);
     const read = respondSql(sql => {
       guardAndRewriteSql(sql, { tenantId: "tenant", schemaVersion: "v3" });
       return page(db.prepare(sql).all());
@@ -60,7 +62,8 @@ it("counts each identified person once per window or local day across multiple g
     const scoped = { ...bounds, sessions: ["s'1", "s2"], agent: "a'b" };
     const { signal } = new AbortController();
     expect(await readGoalWindow({ ...bounds, sessions: [] }, signal)).toEqual({ reached: 2, eligible: 4, rate: .5 });
-    expect(await readGoalWindow(scoped)).toEqual({ reached: 1, eligible: 2, rate: .5 });
+    const overview = await readGoalWindow(scoped);
+    expect(overview).toEqual({ reached: 1, eligible: 2, rate: .5 });
     expect(await readGoalWindow({ ...scoped, sessions: undefined })).toStrictEqual({
       reached: 1, eligible: undefined, rate: undefined,
     });
@@ -85,6 +88,17 @@ it("counts each identified person once per window or local day across multiple g
     });
     expect(days[1]).toMatchObject({ reachedPeople: 0, eligiblePeople: 0, rate: null });
     expect(days[6]).toMatchObject({ reachedPeople: 1, eligiblePeople: 1, rate: 1 });
+
+    const goals = scoped.sessions.map((session, i): Goal => ({
+      slug: "g" + i, name: "g" + i, session, enabled: true, description: "", source: "runtime",
+      matcher: { kind: "run_status", status: "completed" }, createdAt: 0, updatedAt: 0,
+    }));
+    const outcomes = await readGoalPeople({ ...bounds, agent: scoped.agent, goals });
+    expect(outcomes).toMatchObject(overview);
+    const daily = await readGoalPeopleDaily({ days: state.window.days, until, agent: scoped.agent, goals });
+    expect(daily).toMatchObject(days.map(({ date, reachedPeople, eligiblePeople, rate }) => ({
+      day: date, reached: reachedPeople, eligible: eligiblePeople, rate,
+    })));
   } finally {
     db.close();
   }
@@ -107,8 +121,8 @@ it.each([
 it("requires a valid scoped count for each returned bucket and the whole window", async () => {
   respondSql(() => page([{ idx: 28, runs: 20, failed: 1, spend: 1, failed_spend: 0, people: 10, reached: 2 }]));
   const query = { ...bounds, sessions: ["s"] };
-  await expect(readGoalWindow(query)).rejects.toThrow(/person count/);
-  await expect(readDaily({ ...query, length: 7 })).rejects.toThrow(/person count/);
+  await expect(readGoalWindow(query)).rejects.toThrow("Invalid analytics count");
+  await expect(readDaily({ ...query, length: 7 })).rejects.toThrow("Invalid analytics count");
 });
 
 it.each([
@@ -117,8 +131,9 @@ it.each([
 ])("rejects incomplete window and daily results %j", async partial => {
   respondSql(() => ({ ...page([{ people: 0, reached: 0 }]), ...partial }));
   const query = { ...bounds, sessions: [] };
-  await expect(readGoalWindow(query)).rejects.toThrow(/Incomplete/);
-  await expect(readDaily({ ...query, length: 7 })).rejects.toThrow(/Incomplete/);
+  const incomplete = { status: 503, code: "analytics_backend_unavailable" };
+  await expect(readGoalWindow(query)).rejects.toMatchObject(incomplete);
+  await expect(readDaily({ ...query, length: 7 })).rejects.toMatchObject(incomplete);
 });
 
 it("checks both SQL lengths before sending the request", async () => {

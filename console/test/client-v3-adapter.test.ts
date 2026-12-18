@@ -777,10 +777,11 @@ it("uses the indexed fields for a deleted session and leaves missing detail empt
   reply({ ...meta, ...run, indexedOnly: true, sessionDeleted: true, errorCode: "session_busy", providerError: "busy" });
   expect(await getRun({ run: run.id })).toMatchObject({
     indexedOnly: true, id: run.id, sessionId: run.sessionId, agent: "support", status: "failed", actor: "web",
+    sessionDeleted: true, failedTools: ["lookup"],
     startedAt: since, endedAt: since + 1500, title: run.title, handedOff: false,
     text: "", inputs: [], output: null, filesChanged: [], toolSteps: [], filesChangedCount: 4,
     usage: { ...usage, vmMs: 42, activeMs: 1000, firstTokenMs: 123, firstToolMs: 456 },
-    error: { code: "session_busy", providerError: "busy" },
+    error: { code: "session_busy", providerError: "busy", category: "timeout" },
   });
   expect(last("runs/run_1")).toMatchObject({ method: "GET", query: {} });
   reply({
@@ -788,7 +789,7 @@ it("uses the indexed fields for a deleted session and leaves missing detail empt
     handedOff: true, handoff: { tool: "escalate", callId: "step", at: until },
   });
   expect(await getRun({ run: "old" })).toMatchObject({
-    indexedOnly: true, agent: null, title: null, error: null,
+    indexedOnly: true, agent: null, title: null, sessionDeleted: false, failedTools: [], error: null,
     handedOff: true, handoff: { tool: "escalate", callId: "step", at: until },
     usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, vmMs: 0, activeMs: 0, costUsd: 0 },
   });
@@ -796,6 +797,20 @@ it("uses the indexed fields for a deleted session and leaves missing detail empt
   const error = await getRun({ run: "missing" }).catch(e => e);
   expect(error).toBeInstanceOf(ApiError);
   expect(error).toMatchObject({ status: 404, code: "run_not_found" });
+});
+
+it("keeps the indexed error category without a top-level code and leaves an unclassified code alone", async () => {
+  reply({ ...meta, ...run, indexedOnly: true, errorCode: null, failedTools: ["lookup", "refund"] });
+  const classified = await getRun({ run: run.id });
+  expect(classified.sessionDeleted).toBe(false);
+  expect(classified.failedTools).toEqual(["lookup", "refund"]);
+  expect(classified.error).toMatchObject({ code: run.error.rawCode, category: run.error.category });
+
+  reply({ ...meta, ...run, indexedOnly: true, error: null, failedTools: [] });
+  const unclassified = await getRun({ run: run.id });
+  expect(unclassified.failedTools).toEqual([]);
+  expect(unclassified.error?.code).toBe(run.errorCode);
+  expect(unclassified.error?.category).toBeUndefined();
 });
 
 it("reads history in both directions and keeps only the permitted message fields", async () => {

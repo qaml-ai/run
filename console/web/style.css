@@ -176,6 +176,8 @@
 	--chart-2: #8a888f;
 	--chart-3: #3f3f45;
 	--chart-4: #c6c3ba;
+	/* The Slots chart's running bars: the same grey as --chart-4 on paper, a step up on the dark ground, where --chart-4 is a hairline. */
+	--chart-running: var(--chart-4);
 	--chart-5: #111113;
 	--sidebar: #f6f4ee;
 	--sidebar-foreground: #111113;
@@ -215,6 +217,7 @@
 	--chart-2: #6e6e77;
 	--chart-3: #b3b1aa;
 	--chart-4: #2c2c31;
+	--chart-running: #66666f;
 	--chart-5: #f4f2ea;
 	--sidebar: #0b0b0c;
 	--sidebar-foreground: #f4f2ea;

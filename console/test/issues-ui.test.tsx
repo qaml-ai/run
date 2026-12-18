@@ -16,7 +16,7 @@ vi.mock("@/lib/client/api", async importOriginal => {
   const { api, columns } = await importOriginal<typeof import("@/lib/client/api")>();
   return {
     columns, api: {
-      ...api, sql: vi.fn(), listIssueGroups: vi.fn(), getIssueDetail: vi.fn(), listIssueRuns: vi.fn(), summarizeRuns: vi.fn(), getLimits: vi.fn(),
+      ...api, sql: vi.fn(), listIssueGroups: vi.fn(), getIssueDetail: vi.fn(), listIssueRuns: vi.fn(), summarizeRuns: vi.fn(), getLimits: vi.fn(), findRuns: vi.fn(async () => { throw new Error("no handoff index"); }),
       // Issue states load and say nothing: every issue is open.
       listIssues: vi.fn(async () => ({ issues: [], truncated: false })),
     },
@@ -293,6 +293,26 @@ it("shows the queue's limit and what helps", async () => {
   expect(screen.getByRole("link", { name: "Raise your limit" }).getAttribute("href")).toBe("/console/settings/billing?from=limit");
   expect(screen.queryByText("Examples")).toBeNull();
   expect(screen.queryByText("What failed")).toBeNull();
+});
+
+it("counts the runs a handoff ended as handed off, not as finished", async () => {
+  const recorded = (handedOff?: number) => ({
+    handedOff, runs: [], total: 143, byStatus: { completed: 2, failed: 141, cancelled: 0 }, byAgent: {}, truncated: false,
+    coverage: { truncated: false },
+  }) as unknown as Awaited<ReturnType<typeof api.findRuns>>;
+  vi.mocked(api.findRuns).mockResolvedValue(recorded(2));
+  at("issues?agent=drawer-handoff&issue=tool%3Atimeout%3Acreate_refund");
+  const first = render(<IssueDrawer value="tool:timeout:create_refund" />);
+  expect(await screen.findByText("143 runs in the last 7 days: 141 failed, 2 handed off · $35.24 on failed runs")).toBeTruthy();
+  expect(screen.queryByText(/finished anyway/)).toBeNull();
+  expect(vi.mocked(api.findRuns)).toHaveBeenCalledWith(expect.objectContaining({ issue: "tool:timeout:create_refund", limit: 1 }), expect.anything());
+  first.unmount();
+
+  // One of the two completed on its own.
+  vi.mocked(api.findRuns).mockResolvedValue(recorded(1));
+  at("issues?agent=drawer-handoff-some&issue=tool%3Atimeout%3Acreate_refund");
+  render(<IssueDrawer value="tool:timeout:create_refund" />);
+  expect(await screen.findByText("143 runs in the last 7 days: 141 failed, 1 finished anyway, 1 handed off · $35.24 on failed runs")).toBeTruthy();
 });
 
 it("explains a failing tool call without timing bars", async () => {

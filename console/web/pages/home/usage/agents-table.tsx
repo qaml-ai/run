@@ -4,6 +4,7 @@ import { navigate } from "@/lib/router";
 import { formatCount, formatPercent, formatSpend } from "@/lib/time-words";
 import type { AgentRow, AgentRows } from "./model";
 import { Cell, Change, DEFINITIONS, Defined, LinkRow, RowLink, TotalRow } from "./obs-table";
+import { UNTITLED } from "./queries";
 import { formatDurationShort } from "./words";
 
 function Failed({ row }: { row: AgentRow }) {
@@ -46,16 +47,16 @@ export function AgentsTable({ data, column, comparable }: { data: AgentRows; col
           </TableRow>
         </TableHeader>
         <TableBody>
-          {data.rows.map(row => row.agent ? (
+          {data.rows.map(row => row.agent && row.agent !== UNTITLED ? (
             <LinkRow key={row.agent} lines={2} onOpen={() => navigate(agentPath(row.agent))}>
               <Cell className="max-w-64"><RowLink to={agentPath(row.agent)}>{row.agent}</RowLink></Cell>
               {cells(row)}
             </LinkRow>
           ) : (
-            <TableRow key="" lines={2}>
+            <TableRow key={row.agent} lines={2}>
               <Cell className="max-w-64">
-                <span className="block text-sm/5 font-medium">No agent</span>
-                <TableMeta>Sessions not made from an agent</TableMeta>
+                <span className="block text-sm/5 font-medium">{row.agent ? "Untitled agents" : "No agent"}</span>
+                <TableMeta>{row.agent ? "One for each session started without an agent" : "Sessions not made from an agent"}</TableMeta>
               </Cell>
               {cells(row)}
             </TableRow>

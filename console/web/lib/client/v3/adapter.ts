@@ -483,8 +483,10 @@ function sessionRun(record: Wire.RunRecord): SessionRun {
 }
 
 function indexedRun(r: Wire.RunRow): SessionRun {
+  const code = r.errorCode || r.error?.rawCode || r.error?.category;
   return {
     indexedOnly: true, id: r.id, sessionId: r.sessionId, agent: r.agent, actor: r.actor,
+    sessionDeleted: r.sessionDeleted ?? false, failedTools: r.failedTools ?? [],
     status: r.status, startedAt: r.startedAt, endedAt: r.endedAt ?? undefined, title: r.title,
     handedOff: r.handedOff, handoff: r.handoff, configHash: r.configHash,
     experimentId: r.experimentId ?? undefined, experimentArm: r.experimentArm ?? undefined,
@@ -495,7 +497,9 @@ function indexedRun(r: Wire.RunRow): SessionRun {
       cacheWriteTokens: r.cacheWriteTokens ?? 0, costUsd: r.costUsd ?? 0, vmMs: r.vmMs ?? 0, activeMs: r.activeMs ?? 0,
       firstTokenMs: r.firstTokenMs ?? undefined, firstToolMs: r.firstToolMs ?? undefined,
     },
-    error: r.errorCode ? { code: r.errorCode, message: "", providerError: r.providerError ?? undefined } : null,
+    error: code ? {
+      code, message: "", providerError: r.providerError ?? r.error?.providerError, category: r.error?.category,
+    } : null,
   };
 }
 

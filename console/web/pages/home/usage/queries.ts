@@ -1,9 +1,11 @@
 import { requireWarehouseTime } from "@/lib/client/warehouse-time";
+import { createContext, createElement, useContext, useMemo, type ReactNode } from "react";
 import { ApiError } from "@/lib/api";
 import { columns, isAnalyticsUnavailable, literal, sql } from "@/lib/client/analytics";
 import { useRead } from "@/lib/client/request";
-import type { SqlResult } from "@/lib/client/types";
+import type { Agent, SqlResult } from "@/lib/client/types";
 import type { HomeState } from "@/lib/home-state";
+import { renamedUntitledSlugs } from "@/pages/agents-next/untitled";
 import type { PeriodTotals, Read, Totals } from "./model";
 import { periodCase, timeClause } from "./period";
 
@@ -12,6 +14,34 @@ export type Scope = Pick<HomeState, "window" | "agent" | "day" | "range">;
 export function scope({ window, agent, day, range }: HomeState): Scope {
   return { window, agent, day, range };
 }
+
+/** The label every untitled agent's runs share in a "by agent" read. Not a valid slug, so it can't be an agent's own. */
+export const UNTITLED = "untitled-*";
+
+/**
+ * A run's agent for a "by agent" read: its slug, "" with no agent, or `UNTITLED` for the agents v3 makes for every session
+ * started without one, as the Agents list folds them. `renamed` are the generated slugs of agents someone renamed.
+ */
+export const agentGroup = (renamed: string[]) => {
+  const slug = `r.${columns.agent}`;
+  const except = renamed.length ? ` AND ${slug} NOT IN (${renamed.map(literal).join(", ")})` : "";
+  return `CASE WHEN ${slug} LIKE 'untitled-%'${except} THEN ${literal(UNTITLED)} ELSE COALESCE(${slug}, '') END`;
+};
+
+const UntitledContext = createContext<string[]>([]);
+
+/**
+ * Which agents keep their own row though their slug looks generated, from the Agents list Home already reads. Home
+ * provides it so Usage and Spend don't ask for the list again, and they don't wait for it: a Usage or Spend read that
+ * started before the list arrived repeats once if the list names a renamed one. Without a provider every untitled-looking
+ * slug folds.
+ */
+export function RenamedUntitled({ agents, children }: { agents?: Agent[]; children: ReactNode }) {
+  const renamed = useMemo(() => (agents ? renamedUntitledSlugs(agents) : []), [agents]);
+  return createElement(UntitledContext.Provider, { value: renamed }, children);
+}
+
+export const useRenamedUntitled = () => useContext(UntitledContext);
 
 export function useAnalytics<Q, T>(
   read: (query: Q, signal?: AbortSignal) => Promise<T>, query: Q, enabled = true,

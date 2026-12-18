@@ -156,3 +156,46 @@ it("sorts by weighted impact, then runs and recency, and keeps ties stable witho
   expect(order("Last seen")).toBe("bcead");
   expect(rows.map(i => i.key).join("")).toBe("abcde");
 });
+
+const modelGroup = (changes: Partial<IssueGroup>) => group({
+  layer: "model", category: "provider_error", toolName: "", key: "model:provider_error", people: 23, runs: 23, errors: 23, ...changes,
+});
+
+it("names a model issue's model in code, as a tool issue names its tool", () => {
+  const issue = view(modelGroup({ model: "anthropic/claude-sonnet-4-5" }));
+  expect(issue.title).toEqual([{ text: "23 people hit " }, { text: "claude-sonnet-4-5", code: true }, { text: " errors" }]);
+  expect(issue.titleText).toBe("23 people hit claude-sonnet-4-5 errors");
+  expect(issue.shortName).toEqual([{ text: "claude-sonnet-4-5", code: true }, { text: " errors" }]);
+  // Several models, or none known: the title stays general.
+  expect(view(modelGroup({})).titleText).toBe("23 people hit model provider errors");
+  // Categories with their own words keep them.
+  expect(view(modelGroup({ category: "context_length", model: "x/claude-sonnet-4-5" })).titleText).toBe("23 people hit the model's context limit");
+});
+
+it("never gives two model issues of one model the same title", () => {
+  const groups = [
+    modelGroup({ key: "a", model: "anthropic/claude-sonnet-4-5", summary: "claude-sonnet-4-5 returned 529: the provider was overloaded" }),
+    modelGroup({ key: "b", model: "anthropic/claude-sonnet-4-5", summary: "The provider returned 500 while streaming" }),
+    modelGroup({ key: "c", model: "anthropic/claude-sonnet-4-5", summary: "" }),
+    modelGroup({ key: "d", model: "anthropic/claude-sonnet-4-5", summary: "" }),
+    modelGroup({ key: "e", model: "openai/gpt-5-mini", summary: "" }),
+  ];
+  const { issues } = list(groups);
+  const titles = Object.fromEntries(issues.map(i => [i.key, i.titleText]));
+  expect(titles).toEqual({
+    a: "23 people hit claude-sonnet-4-5 errors",
+    b: "23 people hit claude-sonnet-4-5 errors (500)",
+    c: "23 people hit claude-sonnet-4-5 errors (c)",
+    d: "23 people hit claude-sonnet-4-5 errors (d)",
+    e: "23 people hit gpt-5-mini errors",
+  });
+  expect(new Set(Object.values(titles)).size).toBe(5);
+  // The later issue's short name carries the same words, and picking a day never renames anyone.
+  expect(issues.find(i => i.key === "b")!.shortName.map(p => p.text).join("")).toBe("claude-sonnet-4-5 errors (500)");
+  const day = list(groups, days[6]);
+  expect(Object.fromEntries(day.issues.map(i => [i.key, i.titleText]))).toEqual(titles);
+  const overloaded = list([groups[0], modelGroup({ key: "z", model: groups[0].model, summary: groups[0].summary })]).issues;
+  expect(overloaded.map(i => i.titleText)).toEqual([
+    "23 people hit claude-sonnet-4-5 errors", "23 people hit claude-sonnet-4-5 errors (529 overloaded)",
+  ]);
+});

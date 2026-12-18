@@ -48,6 +48,11 @@ function line(row: BreakdownRow, state: HomeState, setBy: (by: BreakdownBy) => v
         name: row.name, plain: row.name, to: agentPath(row.name),
         meta: row.runs ? `${plural(row.runs, "run", "runs")} · ${formatRunCost(row.spend / row.runs)} a run` : undefined,
       };
+    case "untitledAgents":
+      return {
+        name: "Untitled agents", plain: "Untitled agents",
+        meta: ["One for each session started without an agent", row.runs && plural(row.runs, "run", "runs")].filter(Boolean).join(" · "),
+      };
     case "noAgent":
       return { name: "No agent", plain: "No agent", meta: ["Sessions not made from an agent", row.runs && plural(row.runs, "run", "runs")].filter(Boolean).join(" · ") };
     case "person":

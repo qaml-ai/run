@@ -1,10 +1,12 @@
+import { createElement, type ReactNode } from "react";
 import { cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { api } from "@/lib/client/api";
 import { ApiError } from "@/lib/client/request";
-import type { Budget, PersonDetail, RunsSummary, SqlResult } from "@/lib/client/types";
+import type { Agent, Budget, PersonDetail, RunsSummary, SqlResult } from "@/lib/client/types";
 import { rangeWindow, type HomeState } from "@/lib/home-state";
 import { capView, useBreakdown, useCap, useCostNotes, useFailedSpend } from "@/pages/home/spend/data";
+import { RenamedUntitled } from "@/pages/home/usage/queries";
 import { useAgentRows, useDaily, usePeople, usePeriodTotals, useTools } from "@/pages/home/usage/data";
 import type { Read } from "@/pages/home/usage/model";
 import { bucketWidth, durationBucket, moneyBucket, nearestRank } from "@/pages/home/usage/percentiles";
@@ -78,8 +80,11 @@ afterEach(() => {
   vi.resetAllMocks();
 });
 
-async function read<T>(hook: () => Read<T>) {
-  const { result } = renderHook(hook);
+async function read<T>(hook: () => Read<T>, agents?: Agent[]) {
+  // Home reads the Agents list once and hands the renamed untitled ones to Usage and Spend.
+  const wrapper = agents && (({ children }: { children: ReactNode }) =>
+    createElement(RenamedUntitled, { agents, children }));
+  const { result } = renderHook(hook, { wrapper });
   await waitFor(() => expect(result.current.loading).toBe(false));
   expect(result.current.error).toBeUndefined();
   expect(result.current.data).toBeDefined();
@@ -163,6 +168,32 @@ it("pages duration histograms, counts distinct people once, and keeps previous-o
   expect(agents.rows.map(r => r.agent)).toEqual(["", "alpha", "beta", "before"]);
   expect(agents.rows.at(-1)).toMatchObject({ runs: 0, previousRuns: 1, p50Ms: null });
   expect(vi.mocked(api.sql).mock.calls.some(([s]) => s.endsWith("OFFSET 4"))).toBe(true);
+});
+
+const uuid = (n: number) => `untitled-0000000${n}-0000-4000-8000-00000000000${n}`;
+
+it("folds untitled agents into one row on Usage and Spend, but not the ones someone renamed", async () => {
+  db.exec(`INSERT INTO runs VALUES
+    ('u1','s6','${uuid(1)}','one','${iso(since + 500)}','failed',2,3000),
+    ('u2','s7','${uuid(2)}','two','${iso(since + 600)}','completed',1,5000),
+    ('u3','s8','${uuid(3)}','two','${iso(since + 700)}','completed',0.5,7000),
+    ('u4','s9','${uuid(4)}','three','${iso(prevUntil - 1)}','completed',4,1000)`);
+  const agent = (slug: string, name: string | null) => ({ slug, name }) as Agent;
+  const listed = [agent("alpha", "alpha"), agent(uuid(1), "Untitled agent"), agent(uuid(2), null), agent(uuid(3), "Refund helper")];
+  const usage = await read(() => useAgentRows(state), listed);
+  expect(usage.rows.map(r => r.agent).sort()).toEqual(["", "alpha", "beta", "before", uuid(3), "untitled-*"].sort());
+  expect(usage.rows.filter(r => r.agent === "untitled-*")).toEqual([
+    expect.objectContaining({ runs: 2, previousRuns: 1, people: 2, failedRuns: 1, spend: 3, p50Ms: 3000, p95Ms: 5000 }),
+  ]);
+  expect(usage.rows.find(r => r.agent === uuid(3))).toMatchObject({ runs: 1, spend: 0.5 });
+  expect(usage.rows.some(r => r.agent === uuid(1) || r.agent === uuid(2))).toBe(false);
+  expect(usage.total).toMatchObject({ runs: 8, previousRuns: 4 });
+  const spend = await read(() => useBreakdown(state, "agent", { limit: 5 }), listed);
+  expect(spend.rows.filter(r => r.kind === "untitledAgents")).toEqual([
+    expect.objectContaining({ key: "untitledAgents", name: "", spend: 3, previous: 4, runs: 2 }),
+  ]);
+  expect(spend.rows.filter(r => r.name === uuid(3))).toHaveLength(1);
+  expect(spend.rows.reduce((sum, r) => sum + r.spend, 0)).toBeCloseTo(spend.total.spend);
 });
 
 it("carries the last bucket forward when the histogram exceeds the SQL offset ceiling", async () => {
