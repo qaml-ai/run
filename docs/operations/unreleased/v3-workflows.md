@@ -10,3 +10,5 @@ tools recognize `validateOnly` and `requestId`. Workflow lists support
 `cursor`, and the SDKs keep failed start records on `CamelRunError.workflow`.
 Managed MCP waits report progress on request. Workflows continue after
 disconnect. Shortened MCP reads mark their coverage as truncated.
+The TypeScript SDK and v3 REST starts reject unknown top-level fields so a
+misspelled validation flag cannot start paid work.

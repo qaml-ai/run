@@ -87,8 +87,19 @@ test("workflow starts distinguish validation from execution and forward retry al
     return Response.json(body.validateOnly ? { valid: true } : { workflowId: "wf", taskId: "task" });
   } });
   const body = { code: "return 1", requestId: "retry" };
-  const check = await workflows.start("work", { ...body, validateOnly: true });
-  const preflight = await workflows.startEntry({ ...body, validateOnly: true });
+  if (false) {
+    // @ts-expect-error A misspelled validation flag could start paid session work.
+    workflows.start("work", { code: "return 1", budgetUsd: 1, validateOny: true });
+    // @ts-expect-error Managed starts must catch the same typo.
+    workflows.startEntry({ code: "return 1", budgetUsd: 1, validateOny: true });
+    const typo = { ...body, validateOny: true };
+    // @ts-expect-error Inferred variables must also reject excess keys.
+    workflows.start("work", typo);
+    // @ts-expect-error Inferred variables must also reject excess keys.
+    workflows.startEntry(typo);
+  }
+  const check = await workflows.start("work", { ...body, validateOnly: true, pauseOnBudget: false });
+  const preflight = await workflows.startEntry({ ...body, validateOnly: true, waitSeconds: 1 });
   const valid: boolean[] = [check.valid, preflight.valid];
   assert.deepEqual(valid, [true, true]);
   const ids: string[] = [

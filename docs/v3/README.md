@@ -694,6 +694,8 @@ a new ID can reuse finished steps under the same `replayScope`. Reads use
 Pass `nextCursor` as `cursor` for older workflows, or use `workflows list --all`.
 If a start fails with HTTP 422, both SDKs keep the record on `CamelRunError.workflow`.
 
+Both REST starts reject unknown top-level fields with HTTP 400 before execution.
+You can still pass arbitrary JSON inside `input`.
 Both start operations accept `requestId` as an alias for `idempotencyKey`. If you
 send both, they must match. Set `validateOnly: true` to run the managed validator
 without starting work or creating a host. This checks the script and managed

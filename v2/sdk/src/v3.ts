@@ -176,6 +176,9 @@ export type StartWorkflow = {
   phases?: { id?: string; name: string; description?: string | null }[]; budgetUsd?: number | null;
   timeoutSeconds?: number; maxChildren?: number; actor?: string; notify?: { webhook: string } | null;
 };
+type SessionStart = StartWorkflow & { spendLimitUsd?: number | null; pauseOnBudget?: boolean };
+// Inference preserves literal validateOnly, but a bare generic constraint also accepts misspelled flags.
+type CheckedStart<T, Allowed> = T & Record<Exclude<keyof T, keyof Allowed>, never>;
 export type StartWorkflowEntry = StartWorkflow & { repo?: string; credential?: string; model?: string; waitSeconds?: number };
 export type Workflow = JsonObject & {
   workflowId: string; replayScope: string; status: "running" | "idle" | "parked" | "completed" | "stopped" | "failed";
@@ -263,7 +266,7 @@ export class CamelRunV3 {
   };
 
   readonly workflows = {
-    start: <T extends StartWorkflow & { spendLimitUsd?: number | null; pauseOnBudget?: boolean }>(session: string, body: T) =>
+    start: <T extends SessionStart>(session: string, body: CheckedStart<T, SessionStart>) =>
       this.request<StartResult<T, Workflow>>("start_workflow", { params: { session }, body }),
     list: (session: string, query?: { status?: Workflow["status"]; cursor?: string; limit?: number }) =>
       this.request<{ workflows: Workflow[]; nextCursor: string | null }>("list_workflows", { params: { session }, query }),
@@ -271,7 +274,7 @@ export class CamelRunV3 {
     resume: (session: string, workflowId: string, body?: { budgetUsd?: number | null }) =>
       this.request<Workflow>("resume_workflow", { params: { session, workflowId }, body }),
     cancel: (session: string, workflowId: string) => this.request<Workflow>("cancel_workflow", { params: { session, workflowId } }),
-    startEntry: <T extends StartWorkflowEntry>(body: T) =>
+    startEntry: <T extends StartWorkflowEntry>(body: CheckedStart<T, StartWorkflowEntry>) =>
       this.request<StartResult<T, WorkflowEntry>>("start_workflow_entry", { body }),
     getEntry: (handle: string, query?: { cursor?: number; waitSeconds?: number }) =>
       this.request<WorkflowEntry>("get_workflow_entry", { params: { handle }, query }),

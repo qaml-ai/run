@@ -1392,7 +1392,7 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
       assert.equal(result.valid, true);
       assert.equal(result.workflowId, undefined);
       await scoped.rejects(403, "forbidden", route, "POST", check);
-      for (const flags of [{ validateOnly: "true" }, { validateOnly: null }, { requestId: 42 },
+      for (const flags of [{ validateOny: true }, { unexpected: 1 }, { validateOnly: "true" }, { validateOnly: null }, { requestId: 42 },
         { requestId: " " }, { requestId: "first", idempotencyKey: "second" }]) {
         await rejects(400, "invalid_request", route, "POST", { ...body, ...flags });
       }
@@ -1401,6 +1401,12 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
     await rejects(404, "session_not_found", "/v3/sessions/workflow-host");
     await scoped.rejects(403, "forbidden", "/v3/workflows", "POST", body);
     for (const [route, start] of [[path, scoped.api], ["/v3/workflows", api]] as const) {
+      const input = { validateOny: true, nested: { unexpected: 1 } };
+      const compatible = await start(route, "POST", {
+        ...body, code: "return input", input, notifyOnComplete: false,
+        allowInteractivePark: true, codeHash: "ignored", preludeHash: "ignored", runnerAuth: {},
+      });
+      assert.deepEqual(compatible.result, input);
       const first = await start(route, "POST", { ...body, requestId: "retry", validateOnly: false });
       assert.ok(first.workflowId);
       assert.equal(first.result, 42);
