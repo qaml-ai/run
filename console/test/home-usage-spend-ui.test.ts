@@ -83,6 +83,7 @@ describe("Usage and Spend wording", () => {
   it.each([
     ["7d", undefined, "Last 7 days", "in the previous 7 days", "vs previous 7 days"],
     ["30d", undefined, "Last 30 days", "in the previous 30 days", "vs previous 30 days"],
+    ["90d", undefined, "Last 90 days", "in the previous 90 days", "vs previous 90 days"],
     ["today", undefined, "Today so far", "yesterday by this time", "vs yesterday by now"],
     ["7d", "2026-12-08", "Tue Dec 8", "on Tue Dec 1", "vs Tue Dec 1"],
     ["7d", "2026-12-14", "Today so far", "on Mon Dec 7 by this time", "vs Mon Dec 7"],

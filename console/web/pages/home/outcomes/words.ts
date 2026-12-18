@@ -44,7 +44,7 @@ export function wordsText(words: Words): string {
 }
 
 type PeriodState = Pick<HomeState, "range" | "day">;
-const days = { "7d": "7 days", "30d": "30 days" };
+const days = { "7d": "7 days", "30d": "30 days", "90d": "90 days" };
 
 export function periodWords({ range, day }: PeriodState, now = Date.now()): string {
   if (!day) return range === "today" ? "today" : "in the last " + days[range];

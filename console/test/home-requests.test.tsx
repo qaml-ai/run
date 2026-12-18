@@ -2,6 +2,10 @@ import { act, cleanup, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { App } from "@/main";
 import { selectApi } from "@/lib/client/api";
+import { SQL_MAX_QUERY_CHARS } from "@/lib/client/sql-limits";
+
+const guardPath = "../../v2/worker/src/observability/sql-guard.ts";
+const { guardAndRewriteSql } = await import(guardPath);
 
 vi.mock("react-dom/client", () => ({ createRoot: () => ({ render: vi.fn() }) }));
 
@@ -26,14 +30,15 @@ let clock = +new Date(2026, 11, 17, 12);
 // Count at fetch so a summary followed by a second warehouse request counts twice.
 // One session per enabled goal, no waiting sessions, no retries or polls.
 for (const goalCount of [0, 10]) {
-  it.each(tabs)("counts 30-day %s requests with " + goalCount + " goals", async tab => {
+  const cases = [30, 90].flatMap(days => tabs.map(tab => ({ days, tab })));
+  it.each(cases)("counts $days-day $tab requests with " + goalCount + " goals", async ({ days, tab }) => {
     selectApi(true);
     vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(640);
     vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(176);
     vi.spyOn(Date, "now").mockReturnValue(clock += 120_000);
     localStorage.setItem("camelrun:setup:test", "skipped");
     localStorage.setItem("camelrun.preview:test", "new-console");
-    history.replaceState(null, "", "/console/" + tab + "?range=30d");
+    history.replaceState(null, "", "/console/" + tab + "?range=" + days + "d");
     const goals = Array.from({ length: goalCount }, (_, i) => ({
       slug: "goal-" + i, name: "Goal " + i, session: "agt_" + i, enabled: true, matcher: { kind: "tool_call", tool: "test" },
     }));
@@ -41,6 +46,7 @@ for (const goalCount of [0, 10]) {
     const requests: string[] = [];
     const unexpected: string[] = [];
     const summaries: URLSearchParams[] = [];
+    const statements: string[] = [];
     let pending = 0, peak = 0;
     vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
       const { pathname, searchParams } = new URL(url, location.origin);
@@ -81,7 +87,13 @@ for (const goalCount of [0, 10]) {
     await screen.findByRole("heading", { name: "Home" }, { timeout: 4000 });
     await act(async () => { await vi.dynamicImportSettled(); });
     const home = requests.filter(path => !shell.includes(path));
-    console.log(tab, goalCount, home.length, requests.length, "peak", peak);
+    console.log(tab, days, goalCount, home.length, requests.length, "peak", peak);
+    // Every chart includes the 28-day baseline. A missing query can also mean a client-side guard fired.
+    expect(statements.some(sql => sql.match(/WHEN (?:r\.)?ts </g)?.length === days + 28)).toBe(true);
+    for (const sql of statements) {
+      expect(sql.length).toBeLessThanOrEqual(SQL_MAX_QUERY_CHARS);
+      guardAndRewriteSql(sql, { tenantId: "test", schemaVersion: "v3" });
+    }
     expect(home).toHaveLength(counts[tab][goalCount ? 1 : 0]);
     expect(peak).toBeLessThanOrEqual(4);
     expect(summaries).toHaveLength(0);

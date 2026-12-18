@@ -507,9 +507,24 @@ it("reads the month's hours in adjacent pages for the most frequent hour at the 
   await screen.findByText("At your limit for 1 hr in the last 30 days, most often 10–11 AM.");
   expect(requests.map(q => ["since", "until", "bucketMs"].map(key => Number(q.get(key))))).toEqual([
     [since, now - 1, day],
-    [since, since + 10 * day - 1, hour],
-    [since + 10 * day, since + 20 * day - 1, hour],
-    [since + 20 * day, now - 1, hour],
+    [since, since + 12 * day - 1, hour],
+    [since + 12 * day, since + 24 * day - 1, hour],
+    [since + 24 * day, now - 1, hour],
+  ]);
+});
+
+it("reads only retained hours on the original grid for 90 days at the limit", async () => {
+  const available = now - 30 * day;
+  const home = state("90d");
+  const start = available - (available - home.window.since) % hour;
+  const requests = mockHistory(params => history(Number(params.get("bucketMs")) === day ? [full(available)] : [], available));
+  const { result } = renderHook(() => useSlots(home));
+  await waitFor(() => expect(result.current.hours.data).toEqual([]));
+  expect(requests.map(q => ["since", "until", "bucketMs"].map(key => Number(q.get(key))))).toEqual([
+    [home.window.since, now - 1, day],
+    [start, start + 12 * day - 1, hour],
+    [start + 12 * day, start + 24 * day - 1, hour],
+    [start + 24 * day, now - 1, hour],
   ]);
 });
 

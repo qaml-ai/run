@@ -121,6 +121,21 @@ it("fits all 58 days, including history, into a single guarded statement", () =>
   expect(expression).toContain("THEN 57");
 });
 
+it("keeps 90 days of agent-filtered runs, tools and session spend within the v3 SQL guard", async () => {
+  const guardPath = "../../v2/worker/src/observability/sql-guard.ts";
+  const { guardAndRewriteSql } = await import(guardPath);
+  const home: HomeState = { ...state, range: "90d", window: rangeWindow("90d", now), agent: "alpha" };
+  const daily = await read(() => useDaily(home));
+  const tools = await read(() => useTools(home, true));
+  const sessions = await read(() => useBreakdown(home, "session", { limit: 5 }));
+  expect(daily.days.map(row => row.day)).toEqual(home.window.days);
+  expect(tools.days.map(row => row.day)).toEqual(home.window.days);
+  expect(sessions.rows[0]).toMatchObject({ key: "s1", runs: 3, spend: 9.25 });
+  for (const [sql] of vi.mocked(api.sql).mock.calls) {
+    guardAndRewriteSql(sql, { tenantId: "tenant", schemaVersion: "v3" });
+  }
+});
+
 it("takes exact nearest ranks over a weighted unsorted histogram", () => {
   const histogram = [{ value: 8, n: 1 }, { value: 4, n: 10 }, { value: 6, n: 9 }];
   expect(nearestRank([], 0.5)).toBeNull();
@@ -269,7 +284,7 @@ it("attributes each step to the call day and gates tool reads", async () => {
   expect(await read(() => useCostNotes(state))).toEqual({ estimatedCalls: 1, pendingCalls: 1 });
 });
 
-it.each(["model", "tool", "agent", "person"] as const)("reconciles both periods for %s, including unassigned runs", async by => {
+it.each(["model", "tool", "agent", "person", "session"] as const)("reconciles both periods for %s, including unassigned runs", async by => {
   const { rows, total, typical, more } = await read(() => useBreakdown(state, by, { limit: 1 }));
   expect(total).toEqual({ spend: 8, previous: 9 });
   expect(rows.reduce((n, r) => n + r.spend, 0)).toBe(total.spend);
@@ -283,6 +298,15 @@ it.each(["model", "tool", "agent", "person"] as const)("reconciles both periods 
     expect(rows.find(r => r.name === "read")).toMatchObject({ spend: 0, calls: 0, previous: 2 });
   } else if (by === "agent") {
     expect(rows.find(r => r.kind === "noAgent")).toMatchObject({ runs: 2, spend: 0.75 });
+  } else if (by === "session") {
+    expect(more).toBe(true);
+    expect(rows).toEqual([
+      { kind: "session", key: "s1", name: "s1", runs: 2, spend: 6.25, previous: 3 },
+      { kind: "otherSessions", key: "otherSessions", name: "", sessions: 3, runs: 3, spend: 1.75, previous: 6 },
+    ]);
+    const calls = vi.mocked(api.sql).mock.calls;
+    expect(calls).toHaveLength(2);
+    expect(calls[1][0]).toContain("ORDER BY spend DESC, label LIMIT 2");
   } else {
     expect(more).toBe(true);
     expect(typical).toEqual({ medianUnder: 2.01, topFivePercentOver: 5.25 });
@@ -292,6 +316,35 @@ it.each(["model", "tool", "agent", "person"] as const)("reconciles both periods 
       { kind: "noPerson", runs: 2, spend: 0.75, previous: 1, agents: { first: "", count: 0 } },
     ]);
   }
+});
+
+it("ranks only current sessions, breaks ties by id and reconciles previous-only sessions", async () => {
+  db.exec("UPDATE runs SET cost_usd = 1 WHERE session_id = 's3'");
+  const { rows, total, more } = await read(() => useBreakdown(state, "session", { limit: 4 }));
+  expect(more).toBe(false);
+  expect(rows.map(row => row.key)).toEqual(["s1", "s2", "s3", "s4", "otherSessions"]);
+  expect(rows[2]).toMatchObject({ name: "s3", runs: 1, spend: 1, previous: null });
+  expect(rows.at(-1)).toMatchObject({ sessions: 0, runs: 0, spend: 0, previous: 5 });
+  expect(rows.reduce((sum, row) => sum + row.spend, 0)).toBe(total.spend);
+  expect(rows.reduce((sum, row) => sum + (row.previous ?? 0), 0)).toBe(total.previous);
+});
+
+it("distinguishes a new free session from one with previous runs at zero cost", async () => {
+  db.exec("UPDATE runs SET cost_usd = 0 WHERE session_id IN ('s2', 's3')");
+  const { rows } = await read(() => useBreakdown(state, "session", { limit: 5 }));
+  expect(rows.find(row => row.key === "s2")?.previous).toBe(0);
+  expect(rows.find(row => row.key === "s3")?.previous).toBeNull();
+});
+
+it("applies the agent filter to session rankings, run counts and both periods", async () => {
+  const filtered = { ...state, agent: "beta" };
+  const { rows, total, more } = await read(() => useBreakdown(filtered, "session", { limit: 1 }));
+  expect(more).toBe(false);
+  expect(total).toEqual({ spend: 1, previous: 1 });
+  expect(rows).toMatchObject([
+    { kind: "session", key: "s2", runs: 1, spend: 1, previous: 1 },
+    { kind: "otherSessions", sessions: 0, runs: 0, spend: 0, previous: 0 },
+  ]);
 });
 
 it("chooses the last error once per run, breaking ties by issue key before summing costs", async () => {

@@ -1,5 +1,6 @@
 // Private HTTP contracts. Share fields that have the same names and units on both sides.
 import type { AgentSummary, AutoTopUp, LedgerEntry, MonthlyCapControl, RunLimitsConfig, RunStatus, StoredMessage } from "../../api";
+import type { UsageModel, UsageRow, UsageTotals } from "../../usage-export";
 import type {
   AttachedFile, AdmissionCounts, AdmissionEvent, AdmissionKind as Kind, AdmissionMetadata, Agent, AgentConfig, Bounds, Coverage as ProductCoverage, CursorPage,
   CustomerEvent, ExperimentDetail, Goal, Issue, Issues as ProductIssues, Layer, Limits, Me as Account, Origin as ProductOrigin, Page, People, Person,
@@ -53,6 +54,15 @@ export type AgentView = Omit<SessionDetail, "agent" | "delegateRoster" | "lastRu
   runLimits?: RunLimitsConfig; lastRun: RunRecord | null;
 };
 export type Me = Omit<Account, "busySessions"> & { busyAgents: Account["busySessions"] };
+type UsageTime = { agentMs?: number };
+export type Usage = { days: (UsageRow & UsageTime)[] };
+export type AgentUsage = Usage & {
+  agents: (UsageTotals & UsageTime & {
+    agentId: string; agentKey: string | null; deleted?: boolean; models: (UsageModel & UsageTime)[];
+  })[];
+  otherAgents: (UsageTotals & UsageTime & { count: number }) | null;
+  unattributed: UsageTotals & UsageTime;
+};
 export type BillingQuery = Page & { detail?: boolean };
 export type Billing = Pick<Me, "balanceUsd" | "starterCreditUsd" | "starterCreditModel" | "defaultModel" |
   "accountDefaultModel" | "platformDefaultModel" | "tier"> & {

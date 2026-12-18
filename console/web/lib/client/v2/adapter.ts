@@ -3,7 +3,8 @@ import { HEAD_LIMIT, useAgentIndex, type AgentIndexState } from "../../agent-ind
 import { ApiError, type RunLimitsConfig } from "../../api";
 import { SQL_MAX_LIMIT, SQL_MAX_QUERY_CHARS } from "../../../../../v2/shared/observability";
 import { request } from "../adapter-request";
-import type { ConsoleApi } from "../adapter";
+import type { ConsoleApi, UsageQuery } from "../adapter";
+import type { UsageBySession, UsageResponse } from "../../usage-export";
 import { budgetDays } from "../budget-days";
 import { cancelReplay, getReplay, postReplay } from "../replay-view";
 import type {
@@ -726,6 +727,30 @@ async function getLimits(_query?: undefined, signal?: AbortSignal): Promise<Limi
   return { tier, rateLimitRpm, concurrentSessions: { busy, queued, limit: busyAgents.limit === null ? null : limit } };
 }
 
+function getUsage(query: UsageQuery & { by: "session" }, signal?: AbortSignal): Promise<UsageResponse & UsageBySession>;
+function getUsage(query: UsageQuery, signal?: AbortSignal): Promise<UsageResponse>;
+async function getUsage({ days, by }: UsageQuery, signal?: AbortSignal) {
+  if (!by) {
+    const data = await request<Wire.Usage>(withQuery(API.usage, { days }), signal);
+    return { days: data.days.map(usageFields) };
+  }
+  const path = withQuery(API.usage, { days, by: "agent", limit: 1000 });
+  const data = await request<Wire.AgentUsage>(path, signal);
+  return {
+    days: data.days.map(usageFields),
+    sessions: data.agents.map(({ agentId, agentKey, deleted, models, ...row }) => ({
+      ...usageFields(row), sessionId: agentId, sessionKey: agentKey,
+      ...(deleted !== undefined && { sessionDeleted: deleted }), models: models.map(usageFields),
+    })),
+    otherSessions: data.otherAgents && usageFields(data.otherAgents),
+    unattributed: usageFields(data.unattributed),
+  };
+}
+
+function usageFields<T extends { agentMs?: number }>({ agentMs, ...row }: T) {
+  return { ...row, ...(agentMs !== undefined && { activeMs: agentMs }) };
+}
+
 async function getBudget(_query?: undefined, signal?: AbortSignal): Promise<Budget> {
   const params: Wire.BillingQuery = { detail: true, limit: 1 };
   const { monthSpendUsd, monthlyCapUsd, balanceUsd, starterCreditUsd, starterCreditModel, autoTopUp, usage } =
@@ -759,6 +784,6 @@ export const v2Api: ConsoleApi = {
   async resetSessionModels() { throw new ApiError(0, "Resetting session models requires v3."); },
   getSessionHistory, listSessionRuns, listPendingInputs, answerInput, cancelRun, sendMessage,
   followSession, listSessionEvents, listSessionSchedules,
-  listExperiments, getExperiment, getExperimentResults, getMe, getLimits, getBudget, listModels,
+  listExperiments, getExperiment, getExperimentResults, getMe, getLimits, getBudget, getUsage, listModels,
   modelCatalog: (query, signal) => request(withQuery(API.models, query), signal),
 };

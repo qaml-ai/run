@@ -40,6 +40,12 @@ it("keeps Home active and titles each tab", () => {
   expect(routeFor("issues/x", on).page).toBe("not-found");
 });
 
+it("keeps Home active on the SQL page without redirecting", () => {
+  expect(routeFor("sql", on)).toMatchObject({ page: "sql", title: "Query with SQL", nav: "" });
+  expect(redirectFor("sql", "", "", on)).toBeUndefined();
+  expect(documentTitle("sql", false, undefined, on)).toBe("Query with SQL · camelRun");
+});
+
 it("splits Agents and Sessions and preserves legacy tab links", () => {
   expect(routeFor("agents", on)).toMatchObject({ page: "agents-next", nav: "agents" });
   expect(routeFor("agents/support", on)).toMatchObject({ page: "agent-next", id: "support", nav: "agents" });
