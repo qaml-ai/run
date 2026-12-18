@@ -187,7 +187,7 @@ it("says where goals are set and links to how they work when there are no enable
   start("outcomes", { noGoals: true });
   await screen.findByText("No goals yet. Goals are set with the API or your coding tool");
   const link = screen.getByRole("link", { name: "How goals work (opens in a new tab)" });
-  expect(link.getAttribute("href")).toBe("https://github.com/qaml-ai/run/blob/main/docs/guides/mcp-server.md#end-users-goals-and-customer-events");
+  expect(link.getAttribute("href")).toBe("https://camelai.com/docs/camelrun/mcp-server#end-users-goals-and-customer-events");
   expect(link.getAttribute("target")).toBe("_blank");
 });
 
