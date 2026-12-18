@@ -75,7 +75,7 @@ export interface WorkflowEntryBody {
   waitSeconds?: unknown;
 }
 
-async function readBody(c: C): Promise<WorkflowEntryBody> {
+export async function readWorkflowBody(c: C): Promise<WorkflowEntryBody> {
   const raw = await c.req.json().catch(() => {
     throw new ApiError(400, "invalid_json", "Request body must be valid JSON");
   });
@@ -124,6 +124,17 @@ function workflowHandle(c: C): { agentKey: string; workflowId: string; taskId: s
     throw new ApiError(400, "invalid_task_id", "Expected a workflow handle: workflow:<agentKey>:<workflowId>, as POST /v2/workflows returns it");
   }
   return { agentKey: handle.agentKey, workflowId: handle.workflowId, taskId: raw };
+}
+
+export function workflowFilters(c: C): { limit?: number; status?: WorkflowRecord["status"] } {
+  const limitRaw = c.req.query("limit");
+  const statusRaw = c.req.query("status");
+  const limit = limitRaw !== undefined ? Number(limitRaw) : undefined;
+  const status =
+    statusRaw === "running" || statusRaw === "idle" || statusRaw === "parked" || statusRaw === "completed" || statusRaw === "stopped" || statusRaw === "failed"
+      ? statusRaw
+      : undefined;
+  return { ...(Number.isFinite(limit) ? { limit } : {}), ...(status ? { status } : {}) };
 }
 
 export const workflowStatusCode = (status: WorkflowRecord["status"]): 200 | 202 | 422 =>
@@ -421,21 +432,24 @@ export function registerWorkflowRoutes(app: Hono<{ Bindings: Env }>, deps: Workf
   const route = (scope: string, fn: (c: C, auth: AuthContext) => Promise<Response>) =>
     deps.tenantRoute(scope, { disallowOAuth: true }, fn);
 
-  app.post("/v2/workflows/validate", route("agent:run", async (c, auth) =>
-    c.json(await validateWorkflowEntry(entryDeps(c, auth), auth, await readBody(c)))));
+  app.post("/v2/workflows/validate", route("agent:run", (c, auth) => workflowEntryResponse(c, "validate", entryDeps(c, auth), auth)));
+  app.post("/v2/workflows", route("agent:run", (c, auth) => workflowEntryResponse(c, "start", entryDeps(c, auth), auth)));
+  app.get("/v2/workflows/:handle", route("agent:read", (c, auth) => workflowEntryResponse(c, "get", entryDeps(c, auth), auth)));
+  app.post("/v2/workflows/:handle/cancel", route("agent:run", (c, auth) => workflowEntryResponse(c, "cancel", entryDeps(c, auth), auth)));
+}
 
-  app.post("/v2/workflows", route("agent:run", async (c, auth) => {
-    const { record, view } = await startWorkflowEntry(entryDeps(c, auth), auth, await readBody(c));
+export async function workflowEntryResponse(
+  c: C, action: "validate" | "start" | "get" | "cancel", deps: WorkflowEntryDeps, auth: AuthContext, policy?: WorkflowBudgetPolicy,
+  body?: WorkflowEntryBody,
+) {
+  if (action === "validate") return c.json(await validateWorkflowEntry(deps, auth, body ?? await readWorkflowBody(c), policy));
+  if (action === "start") {
+    const { record, view } = await startWorkflowEntry(deps, auth, body ?? await readWorkflowBody(c), policy);
     return c.json(view, workflowStatusCode(record.status));
-  }));
-
-  app.get("/v2/workflows/:handle", route("agent:read", async (c, auth) => {
-    const handle = workflowHandle(c);
-    const cursor = queryInt(c, "cursor", 0, Number.MAX_SAFE_INTEGER);
-    const waitSeconds = queryInt(c, "waitSeconds", 0, MAX_WAIT_SECONDS);
-    return c.json((await readWorkflowEntry(entryDeps(c, auth), handle, cursor, (waitSeconds ?? 0) * 1000)).view);
-  }));
-
-  app.post("/v2/workflows/:handle/cancel", route("agent:run", async (c, auth) =>
-    c.json((await cancelWorkflowEntry(entryDeps(c, auth), workflowHandle(c))).view)));
+  }
+  const handle = workflowHandle(c);
+  if (action === "cancel") return c.json((await cancelWorkflowEntry(deps, handle)).view);
+  const cursor = queryInt(c, "cursor", 0, Number.MAX_SAFE_INTEGER);
+  const waitSeconds = queryInt(c, "waitSeconds", 0, MAX_WAIT_SECONDS);
+  return c.json((await readWorkflowEntry(deps, handle, cursor, (waitSeconds ?? 0) * 1000)).view);
 }

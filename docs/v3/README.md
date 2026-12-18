@@ -690,6 +690,13 @@ Use the returned `workflowId` for session operations. A start returns 202 while
 running, parked or idle, 422 on failure and 200 otherwise. Pass `idempotencyKey`
 to retry a start. The record's `replayScope` identifies cached steps. Reads use
 `scope` for selection metadata. Lists return the newest 50 by default, up to 200.
+Pass `nextCursor` as `cursor` for older workflows, or use `workflows list --all`.
+If a start fails with HTTP 422, both SDKs keep the record on `CamelRunError.workflow`.
+
+Both start operations accept `requestId` as an alias for `idempotencyKey`. If you
+send both, they must match. Set `validateOnly: true` to run the managed validator
+without starting work or creating a host. This checks the script and managed
+host options, even when supplied to a session start.
 
 For a budget pause (`idle`), use `camelrun v3 workflows resume ticket-41 "$workflowId" --budget-usd 2`.
 Omitting the budget keeps it. Only a full-access team key can remove it with
@@ -700,7 +707,12 @@ running it. `POST /v3/workflows` chooses a managed host. Pass the returned `task
 as the handle to `get_workflow_entry` or `cancel_workflow_entry`. Poll from
 `cursor=0` for events, then pass the returned `cursor` and optionally
 `waitSeconds` (0–45). Use `sessionKey` and `workflowId` to resume on the host.
-Hosted MCP starts require a positive `budgetUsd` of at most $50.
+Managed REST routes require a team API key. Connected apps can use the four
+managed tools through hosted MCP with a single-team grant. MCP workflow tools
+reject unknown arguments. Starts and validation require a positive `budgetUsd`
+of at most $50. MCP resumes can omit the budget or supply a positive amount
+up to $50. Use REST with a full-access team key to remove it. Large MCP replies
+retain identifiers and cursors. Read the record through REST for full output.
 
 ## Issues
 

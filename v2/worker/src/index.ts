@@ -75,7 +75,7 @@ import { readRunArtifact } from "./lib/run-artifacts.ts";
 import { resolveAgentPolicy } from "./lib/agent-policy.ts";
 import { registerDreamRoutes } from "./dream-routes.ts";
 import { registerSwarmRoutes } from "./swarm/routes.ts";
-import { registerWorkflowRoutes, saveAgentSchedule, startAgentWorkflow, workflowStatusCode } from "./workflow-routes.ts";
+import { registerWorkflowRoutes, saveAgentSchedule, startAgentWorkflow, workflowFilters, workflowStatusCode } from "./workflow-routes.ts";
 import { workflowBudgetRequired } from "./lib/workflow-host.ts";
 import { isInteractiveWorkflowWait } from "./lib/codemode-park-policy.ts";
 import { workflowRunnerAuth } from "./swarm/workflow-step.ts";
@@ -1962,14 +1962,7 @@ app.post("/v2/agents/:idOrKey/workflows", agentRoute("run", async (c, { auth, st
 }));
 
 app.get("/v2/agents/:idOrKey/workflows", agentRoute("read", async (c, { stub }) => {
-  const limitRaw = c.req.query("limit");
-  const statusRaw = c.req.query("status");
-  const limit = limitRaw !== undefined ? Number(limitRaw) : undefined;
-  const status =
-    statusRaw === "running" || statusRaw === "idle" || statusRaw === "parked" || statusRaw === "completed" || statusRaw === "stopped" || statusRaw === "failed"
-      ? statusRaw
-      : undefined;
-  return c.json(await stub.listWorkflows({ ...(Number.isFinite(limit) ? { limit } : {}), ...(status ? { status } : {}) }));
+  return c.json(await stub.listWorkflows(workflowFilters(c)));
 }));
 
 app.get("/v2/agents/:idOrKey/workflows/:workflowId", agentRoute("read", async (c, { stub }) =>

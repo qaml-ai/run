@@ -29,7 +29,7 @@ import { registerIntegrationTools } from "./hosted-mcp-integrations.ts";
 import { DECIDE_DOC } from "./decision-docs.ts";
 import { saveAgentSchedule } from "./workflow-routes.ts";
 import { workflowTaskId } from "./lib/workflow-notify.ts";
-import { MCP_BUDGET_POLICY, followWorkflowTask, registerWorkflowTools, WORKFLOW_MCP_INSTRUCTIONS, RUN_WORKFLOW_DOC } from "./hosted-mcp-workflows.ts";
+import { mcpWorkflowDeps, MCP_BUDGET_POLICY, followWorkflowTask, registerWorkflowTools, WORKFLOW_MCP_INSTRUCTIONS, RUN_WORKFLOW_DOC } from "./hosted-mcp-workflows.ts";
 import { boundReplayPointsReply, fitPrefix, prettyBytes, EVALS_MCP_DOC, EVALS_MCP_INSTRUCTIONS, registerEvalTools } from "./hosted-mcp-evals.ts";
 import { startReplay } from "./evals/routes.ts";
 import { EVAL_MAX_TRIALS } from "./evals/types.ts";
@@ -1289,7 +1289,12 @@ export async function serveHostedTenantMcp(
   const shouldStream = authed.messages.some((m) => m?.method === "tools/call" && m?.params?._meta?.progressToken !== undefined);
   const sensitiveTools = new Set<string>();
   const server = v3
-    ? createV3McpServer(authed, dispatch, sensitiveTools, cappedResultText)
+    ? createV3McpServer(authed, dispatch, sensitiveTools, cappedResultText, () => {
+        const { auth, publicOrigin, runCreds } = authed;
+        const tenantStub = getTenantStub(env, auth.tenantId);
+        const deps = { env, auth, publicOrigin, runCreds, tenantStub };
+        return { deps: mcpWorkflowDeps({ ...deps, upsertAgent: args => upsertMcpAgent(deps, args) }), policy: MCP_BUDGET_POLICY };
+      })
     : createTenantMcpServer(env, ctx, authed, dispatch, sensitiveTools);
   const hasSensitiveCall = authed.messages.some(
     (m) => m?.method === "tools/call" && typeof m?.params?.name === "string" && isSensitiveMcpTool(m.params.name, sensitiveTools),

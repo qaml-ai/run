@@ -142,14 +142,18 @@ export interface WorkflowToolDeps {
   upsertAgent: (input: { key: string } & Record<string, unknown>) => Promise<{ id: string }>;
 }
 
-export function registerWorkflowTools(d: WorkflowToolDeps): void {
-  const deps: WorkflowEntryDeps = {
+export function mcpWorkflowDeps(d: Omit<WorkflowToolDeps, "register">): WorkflowEntryDeps {
+  return {
     env: d.env,
     tenantStub: d.tenantStub,
     publicOrigin: d.publicOrigin,
     upsertAgent: (key: string, input: AgentUpsertInput) => d.upsertAgent({ ...(input as Record<string, unknown>), key }),
     agentStub: agentStubOf(d.env, d.tenantStub),
   };
+}
+
+export function registerWorkflowTools(d: WorkflowToolDeps): void {
+  const deps = mcpWorkflowDeps(d);
   d.register("run_workflow", "Run a workflow in the cloud", RUN_WORKFLOW_DOC,
     {
       code: z.string().min(1).describe("Body of an async function with camelrun (alias wf) in scope"),

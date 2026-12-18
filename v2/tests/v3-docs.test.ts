@@ -14,6 +14,10 @@ test("v3 reference and OpenAPI match every REST method and hosted MCP tool", () 
     const path = route.replace(/:(\w+)/g, "{$1}");
     const operation = paths[path][method.toLowerCase()];
     assert.equal(operation.operationId, name);
+    if (name === "start_workflow" || name === "start_workflow_entry") {
+      const type = name === "start_workflow" ? "Workflow" : "WorkflowEntry";
+      assert.equal(operation.responses["422"].content["application/json"].schema.$ref, "#/components/schemas/" + type);
+    }
     if (method === "GET" || name === "query_sql") {
       const { schema } = operation.responses["2XX"].content["application/json"];
       assert.ok(schema.allOf.some((part: { $ref?: string }) => part.$ref === "#/components/schemas/ReadMetadata"), name);

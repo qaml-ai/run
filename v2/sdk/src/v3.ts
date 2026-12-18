@@ -260,7 +260,7 @@ export class CamelRunV3 {
   readonly workflows = {
     start: (session: string, body: StartWorkflow & { spendLimitUsd?: number | null; pauseOnBudget?: boolean }) =>
       this.request<Workflow>("start_workflow", { params: { session }, body }),
-    list: (session: string, query?: { status?: Workflow["status"]; limit?: number }) =>
+    list: (session: string, query?: { status?: Workflow["status"]; cursor?: string; limit?: number }) =>
       this.request<{ workflows: Workflow[]; nextCursor: string | null }>("list_workflows", { params: { session }, query }),
     get: (session: string, workflowId: string) => this.request<Workflow>("get_workflow", { params: { session, workflowId } }),
     resume: (session: string, workflowId: string, body?: { budgetUsd?: number | null }) =>

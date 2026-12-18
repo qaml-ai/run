@@ -5,7 +5,6 @@ type Row = Record<string, unknown>;
 
 // Only echo selectors used by the handler. Never reflect arbitrary query strings (including tokens).
 const selectors: Partial<Record<V3Operation, string[]>> = {
-  list_workflows: ["status", "limit"],
   get_workflow_entry: ["cursor", "waitSeconds"],
   list_models: ["provider", "available", "include", "q", "reasoning", "detail", "keyScope", "limit"],
   get_model: ["keyScope"],

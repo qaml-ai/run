@@ -100,6 +100,9 @@ describe("camelrun v3", () => {
     assert.equal(start.method, "POST");
     assert.equal(start.path, path);
     assert.deepEqual(start.body, { code: "return input", input: false, wait: false });
+    const nullable = await send("start", "work", "--description", "null", "--spend-limit-usd", "null");
+    assert.deepEqual(nullable.body, { description: null, spendLimitUsd: null });
+    assert.equal((await send("list", "work", "--cursor", "wf_2")).path, path + "?cursor=wf_2");
     const page = await send("list", "work", "--limit", "2", "--status", "idle");
     assert.equal(page.path, path + "?limit=2&status=idle");
     assert.equal((await send("get", "work", "wf_1")).path, path + "/wf_1");

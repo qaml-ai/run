@@ -83,12 +83,12 @@ Keep the source outside the JSON supplied with `--data` or `--config`.
 | `fork_session` | `camelrun v3 sessions fork <session>` | Body | `--key`, `--at-seq`, `--at-commit`, `--fork-repo` |
 | `list_inputs` | `camelrun v3 sessions inputs <session>` | Direct | Pending runs and workflow waits |
 | `answer_input` | `camelrun v3 sessions answer <session> <inputId>` | Body | `--answer`, `--approved`, `--no-approved`, `--wait` |
-| `start_workflow` | `camelrun v3 workflows start <session>` | New | `--code` |
-| `list_workflows` | `camelrun v3 workflows list <session>` | New | `--limit`, `--status` |
+| `start_workflow` | `camelrun v3 workflows start <session>` | New | `--code`, `--request-id`, `--validate-only` |
+| `list_workflows` | `camelrun v3 workflows list <session>` | New | `--limit`, `--status`, `--cursor`, `--all` |
 | `get_workflow` | `camelrun v3 workflows get <session> <workflowId>` | New | Record and result |
 | `resume_workflow` | `camelrun v3 workflows resume <session> <workflowId>` | New | `--budget-usd` |
 | `cancel_workflow` | `camelrun v3 workflows cancel <session> <workflowId>` | New | Stop work |
-| `start_workflow_entry` | `camelrun v3 workflows start-entry` | New | `--code`, `--repo` |
+| `start_workflow_entry` | `camelrun v3 workflows start-entry` | New | `--code`, `--repo`, `--request-id`, `--validate-only` |
 | `get_workflow_entry` | `camelrun v3 workflows get-entry <handle>` | New | `--cursor`, `--wait-seconds` |
 | `cancel_workflow_entry` | `camelrun v3 workflows cancel-entry <handle>` | New | Stop by handle |
 | `validate_workflow` | `camelrun v3 workflows validate` | New | `--code`, `--budget-usd` |

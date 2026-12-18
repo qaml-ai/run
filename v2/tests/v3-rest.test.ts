@@ -1416,6 +1416,39 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
     assert.equal((await api(old)).status, "stopped");
   });
 
+  await t.test("workflow pages and failed starts preserve script errors and ignore unsupported filters", async () => {
+    const { request, api } = await tenant();
+    await api("/v3/sessions", "POST", { key: "errors" });
+    const path = "/v3/sessions/errors/workflows";
+    const message = "agent definition Agent Definition";
+    const body = { code: `throw new Error("${message}")`, wait: true };
+    const ids = [];
+    for (const route of [path, path, "/v3/workflows"]) {
+      const failed = await request(route, "POST", body);
+      assert.equal(failed.status, 422);
+      const record = await failed.json() as Record<string, any>;
+      assert.ok(record.workflowId);
+      assert.ok(record.error.message.includes(message));
+      const key = record.sessionKey ?? "errors";
+      const original = await api(`/v2/agents/${key}/workflows/${record.workflowId}`);
+      assert.deepEqual(record.error, original.error);
+      assert.deepEqual((await api(`/v3/sessions/${key}/workflows/${record.workflowId}`)).error, original.error);
+      if (route === path) ids.push(record.workflowId);
+      else assert.ok(record.taskId);
+    }
+    const page = await api(path + "?limit=1&status=unknown");
+    assert.equal(page.scope.filters.status, undefined);
+    assert.equal(page.workflows[0].workflowId, ids[1]);
+    assert.ok(page.workflows[0].error.message.includes(message));
+    assert.equal(page.nextCursor, ids[1]);
+    assert.equal(page.coverage.truncated, true);
+    const next = await api(path + "?limit=1&status=failed&cursor=" + page.nextCursor);
+    assert.equal(next.workflows[0].workflowId, ids[0]);
+    assert.equal(next.coverage.truncated, false);
+    assert.equal(next.nextCursor, null);
+    assert.equal((await api("/v2/agents/errors/workflows?limit=1&cursor=" + page.nextCursor)).workflows[0].workflowId, ids[1]);
+  });
+
   await t.test("managed handles work across versions and resume a real budget pause", async () => {
     const { api } = await tenant();
     const body = {

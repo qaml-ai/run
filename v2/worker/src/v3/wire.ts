@@ -41,6 +41,7 @@ export function project(value: object, owner?: Owner): Record<string, unknown> {
     let item: unknown = raw;
     // Workflow replay scope is a string. Reserve scope for the v3 read envelope.
     if (key === "scope" && "workflowId" in value) return ["replayScope", raw];
+    if (key === "error" && "workflowId" in value) return [key, raw];
     if (key === "hint" && "taskId" in value && typeof raw === "string") {
       item = raw.replace("/v2/agents/", "/v3/sessions/").replace("/v2/workflows/", "/v3/workflows/");
     }

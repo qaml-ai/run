@@ -71,6 +71,20 @@ def test_upload_files(api):
         client.send_message("ticket", "Read", **uploaded)
         assert api.body(api.requests[-1]) == {"prompt": "Read", "files": refs}
 
+def test_workflow_cursor_and_failed_start(api):
+    record = {"workflowId": "wf_1", "taskId": "workflow:work:wf_1", "status": "failed",
+              "error": {"message": "agent definition", "code": "script_failed"}}
+    api.add("POST", "/v3/workflows", json_response(record, 422))
+    api.add("GET", "/v3/sessions/work/workflows", json_response({"workflows": []}))
+    with httpx.Client(transport=httpx.MockTransport(api.handler)) as http:
+        client = CamelRun(API_KEY, BASE_URL, http_client=http)
+        with pytest.raises(CamelRunError) as caught:
+            client.start_workflow_entry("throw Error()")
+        assert caught.value.status == 422
+        assert caught.value.workflow == record
+        client.list_workflows("work", cursor="wf_1")
+        assert api.requests[-1].url.params["cursor"] == "wf_1"
+
 
 def test_aws_role_credential(api):
     api.add("PUT", "/v3/credentials/monitor", json_response({"key": "monitor"}, 201))

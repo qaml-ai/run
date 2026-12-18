@@ -62,7 +62,7 @@ test("workflow methods preserve IDs, null budgets and event cursors", async () =
   const body = { code: "return input", input: false };
   const handle = "workflow:work:wf_1";
   await workflows.start("work", body);
-  await workflows.list("work", { status: "idle" });
+  await workflows.list("work", { status: "idle", cursor: "wf_2" });
   await workflows.get("work", "wf_1");
   await workflows.resume("work", "wf_1", { budgetUsd: null });
   await workflows.cancel("work", "wf_1");
@@ -73,11 +73,19 @@ test("workflow methods preserve IDs, null budgets and event cursors", async () =
   const path = "/v3/sessions/work/workflows";
   const entry = "/v3/workflows/workflow%3Awork%3Awf_1";
   assert.deepEqual(requests, [
-    ["POST", path, body], ["GET", path + "?status=idle", undefined], ["GET", path + "/wf_1", undefined],
+    ["POST", path, body], ["GET", path + "?status=idle&cursor=wf_2", undefined], ["GET", path + "/wf_1", undefined],
     ["POST", path + "/wf_1/resume", { budgetUsd: null }], ["POST", path + "/wf_1/cancel", undefined],
     ["POST", "/v3/workflows/validate", body], ["POST", "/v3/workflows", body],
     ["GET", entry + "?cursor=0", undefined], ["POST", entry + "/cancel", undefined],
   ]);
+});
+
+test("422 workflow errors retain the failed record", async () => {
+  const record = { workflowId: "wf_1", status: "failed", error: { message: "agent definition", code: "script_failed" } };
+  const client = new CamelRunV3({ apiKey: "test", fetch: async () => Response.json(record, { status: 422 }) });
+  await assert.rejects(client.workflows.start("work", { code: "throw Error()" }), {
+    status: 422, code: record.error.code, message: record.error.message, workflow: record,
+  });
 });
 
 test("v3 preserves inline creation, nested and indexed reads, cursors and JSON envelopes", async () => {
