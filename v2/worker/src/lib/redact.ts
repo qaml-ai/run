@@ -276,6 +276,7 @@ export function restoreVerifySpec<T>(
 export function restoreRedactedSecrets(
   incoming: AgentUpsertInput,
   sources: ReadonlyArray<AgentUpsertInput | null | undefined>,
+  options?: { onlyMaskedFields?: boolean },
 ): AgentUpsertInput {
   const errors: string[] = [];
   const named = (items: unknown, name: string) =>
@@ -303,6 +304,10 @@ export function restoreRedactedSecrets(
       const isHeader = path.at(-2) === "headers" && typeof key === "string";
       const isMaskedUrl = !isHeader && key === "url" && typeof value === "string" && value.includes(REDACTED);
       if (!isMaskedUrl && value !== REDACTED) return value;
+      // Session patches can contain literal "***" in tool descriptions and JSON Schema defaults.
+      // Only interpret placeholders in fields that redactSecretObject masks on read.
+      if (options?.onlyMaskedFields && !isMaskedUrl && !isHeader && key !== "headers" &&
+        !(typeof key === "string" && SECRET_KEY_RE.test(key))) return value;
 
       for (const match of matches) {
         const saved = savedValueAt(match, path);

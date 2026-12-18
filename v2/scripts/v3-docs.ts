@@ -246,6 +246,14 @@ const operations: Record<V3Operation, Operation> = {
       skips: modelOutcome, failures: modelOutcome, nextCursor: cursor },
       "requested", "matched", "switched", "wouldSwitch", "skipped", "failed", "skips", "failures", "nextCursor"),
   },
+  update_session_config: {
+    summary: "Replace selected settings on an existing session", result: ref("Session"),
+    body: { ...object({
+      instructions: text, systemPrompt: { ...text, description: "Alias for instructions" },
+      tools: config.tools, mcpServers: config.mcpServers, builtins: config.builtins,
+      builtinTools: { ...list(text), type: ["array", "null"] }, skills: list(text), approvalRequired: list(text),
+    }), minProperties: 1, additionalProperties: false, description: "Omitted settings stay unchanged. Empty arrays clear tools and MCP servers." },
+  },
   update_session_model: { summary: "Change the model while idle", body: object({ model: text, expectedModel: text }, "model", "expectedModel") },
   update_session_spend_limit: {
     summary: "Change the spend limit while idle",
@@ -331,7 +339,7 @@ for (const operationId of Object.keys(v3Routes) as V3Operation[]) {
   }
   (paths[path] ??= {})[method.toLowerCase()] = {
     operationId, summary, parameters,
-    ...(body && { requestBody: { required: !!body.required || !!body.oneOf || body === defaults, ...content(body) } }),
+    ...(body && { requestBody: { required: !!body.required || !!body.minProperties || !!body.oneOf || body === defaults, ...content(body) } }),
     responses: {
       "2XX": { description: "Success", ...response },
       default: { description: "Request failed", ...content(ref("Error")) },
