@@ -1,7 +1,6 @@
-import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
+import { useCallback, useSyncExternalStore } from "react";
 import { agentIndexSource } from "./client/index-source";
 import { api, ApiError, type AgentList, type AgentPage, type AgentSummary } from "./api";
-import { isWaiting } from "./status";
 
 export const HEAD_LIMIT = 200;
 export const WALK_LIMIT = 2_000;
@@ -22,13 +21,6 @@ export interface AgentIndexState {
   failures24h?: { runs: number; agents: number };
   /** Head errors take precedence over walk errors. */
   error?: ApiError;
-}
-
-/** Count the rows the console lists unless the index is still loading or stopped at the walk limit. */
-export function waitingCount(index: AgentIndexState, listed: AgentSummary[] | undefined): number | undefined {
-  if (!index.complete && index.counts) return index.counts.needsInput;
-  if (!index.counts && !index.failures24h) return undefined;
-  return listed?.filter(isWaiting).length;
 }
 
 const emptyState: AgentIndexState = { complete: false, walking: false };
@@ -62,13 +54,6 @@ const byRecent = (a: AgentSummary, b: AgentSummary) =>
 
 const subscribers = new Map<() => void, number | undefined>();
 const notify = () => subscribers.forEach((_, listener) => listener());
-
-// Unchanged polls skip publish(). Rows whose own reads failed still need a chance to retry on that poll.
-const readListeners = new Set<() => void>();
-export function onAgentIndexRead(listener: () => void) {
-  readListeners.add(listener);
-  return () => { readListeners.delete(listener); };
-}
 
 class AgentIndex {
   state = emptyState;
@@ -152,7 +137,6 @@ class AgentIndex {
     this.head = head;
     this.lastHeadJson = headJson;
     this.lastHeadAt = Date.now();
-    readListeners.forEach(listener => listener());
     // A failed walk's error stays until a walk succeeds.
     this.headError = undefined;
     const pruned = head.agents.length >= HEAD_LIMIT ? this.pruneDeleted(head.agents) : false;
@@ -301,85 +285,22 @@ export function reloadAgentIndex(): Promise<void> {
   return index.read(true);
 }
 
-/**
- * Reads the head again now, without forcing a walk: for a page that saw one agent change (an answered approval, a run
- * that ended), so the sidebar's count and the lists follow it before their next poll.
- */
-export function refreshAgentIndex(): Promise<void> {
-  return subscribers.size ? index.read() : Promise.resolve();
-}
-
-// Searches follow account changes without subscribing to the head or its polling interval.
-const accountListeners = new Set<(restart: boolean) => void>();
-
-function clearIndex(restart: boolean) {
+function clearIndex() {
   index.dispose();
   index = new AgentIndex();
   notify();
-  accountListeners.forEach(listener => listener(restart));
 }
 
 export function setAgentIndexAccount(tenantId: string): void {
   if (accountId === tenantId) return;
   accountId = tenantId;
-  clearIndex(true);
+  clearIndex();
   if (subscribers.size) void index.read();
 }
 
 export function resetAgentIndex(): void {
   accountId = undefined;
-  clearIndex(false);
+  clearIndex();
   subscribers.clear();
-  readListeners.clear();
-  accountListeners.clear();
   updatePolling();
-}
-
-interface AgentSearchState {
-  agents?: AgentSummary[];
-  total?: number;
-  loading: boolean;
-  error?: ApiError;
-}
-
-export function useAgentSearch(prefix: string, enabled: boolean): AgentSearchState {
-  const query = enabled ? prefix.trim() : "";
-  const [result, setResult] = useState<{ query: string; account: AgentIndex; state: AgentSearchState }>();
-  useEffect(() => {
-    if (!query) {
-      setResult(undefined);
-      return;
-    }
-    let controller: AbortController | undefined;
-    let timer: number | undefined;
-    function cancel() {
-      window.clearTimeout(timer);
-      controller?.abort();
-    }
-    function search(restart: boolean) {
-      cancel();
-      const account = index;
-      setResult({ query, account, state: { loading: restart } });
-      if (!restart) return;
-      controller = new AbortController();
-      const { signal } = controller;
-      timer = window.setTimeout(async () => {
-        let state: AgentSearchState;
-        try {
-          const { agents, total } = await readPage(`${source.pagePath}&prefix=${encodeURIComponent(query)}`, signal);
-          state = { agents, total, loading: false };
-        } catch (error) {
-          state = { error: asApiError(error), loading: false };
-        }
-        if (!signal.aborted) setResult({ query, account, state });
-      }, 250);
-    }
-    search(true);
-    accountListeners.add(search);
-    return () => {
-      cancel();
-      accountListeners.delete(search);
-    };
-  }, [query]);
-  return query && result?.query === query && result.account === index ? result.state : { loading: !!query };
 }

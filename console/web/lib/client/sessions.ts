@@ -2,7 +2,7 @@ import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } fro
 import { api } from "./api";
 import { ApiError, useRead } from "./request";
 import { listRuns, summarizeRuns } from "./runs";
-import type { AttachedFile, Held, Poll, Preview, Run, Session, SessionEvent, SessionHistory, SessionQuery } from "./types";
+import type { Held, Poll, Preview, Run, Session, SessionEvent, SessionHistory, SessionQuery } from "./types";
 
 export type { AttachedFile, Held, Preview } from "./types";
 export const {

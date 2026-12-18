@@ -1,13 +1,13 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import { DefinitionsPage } from "../web/pages/definitions";
+import { renderDefinitionSheet } from "./definition-sheet";
 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 
 const listed = {
   slug: "support",
-  config: { model: "openai/gpt-5", instructions: "Original", builtins: ["files"], spendLimitUsd: 10 },
+  config: { model: "openai/gpt-5", instructions: "Original", builtins: ["files" as const], spendLimitUsd: 10 },
   createdAt: 1,
   updatedAt: 2,
 };
@@ -39,8 +39,7 @@ async function editDefinition(detail = json(fresh)) {
     }
     throw new Error(`Unexpected ${init.method} ${path}`);
   }));
-  render(<DefinitionsPage />);
-  fireEvent.click(await screen.findByRole("button", { name: listed.slug }));
+  renderDefinitionSheet(listed);
   return requests;
 }
 
@@ -64,7 +63,7 @@ it("omits cleared fields and keeps the migration marker when saving without a mo
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   expect(requests.map(request => request.method)).toEqual(["GET", "PUT"]);
   expect(JSON.parse(String(requests[1].body))).toEqual({
-    instructions: "Original", builtins: ["files"], modelNeedsChoosing: "legacy-model", ...unshown,
+    instructions: "Original", builtins: ["files" as const], modelNeedsChoosing: "legacy-model", ...unshown,
   });
 });
 

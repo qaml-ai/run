@@ -15,56 +15,36 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Sheet, SheetBody, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Textarea } from "@/components/ui/textarea";
 import { createAgentSnippets, newAgentBody } from "@/lib/agent-code";
-import { AGENT_IS, AGENT_PATTERNS } from "@/lib/agents";
 import {
   api, ApiError, canonicalApiOrigin, useApi, type AgentSummary, type BuiltinSuite, type Definition, type RepoRecord,
 } from "@/lib/api";
 import { Link, navigate } from "@/lib/router";
 import { useAccountDefault } from "@/lib/default-model";
-import { usePreview } from "@/lib/preview";
 import { DEFAULT_TOOLS } from "@/lib/tools";
 import { cn, sameItems } from "@/lib/utils";
 
 const NONE = "none";
 
-/**
- * Under the new console preview an instance is a session and a definition is an agent, so the sheet makes a session.
- * With the preview off every word stays as it was.
- */
-const WORDS = {
-  off: {
-    title: "New agent", about: `${AGENT_IS} ${AGENT_PATTERNS}`, unsaved: "Your new agent hasn't been created.",
-    path: "agents", nameTip: "Your code uses this name to find the agent. In the API it's the agent's", docs: "Agents docs",
-    taken: "An agent named", missing: "Give the agent a name.", startFrom: "Start from a definition",
-    uses: "Uses this definition's model, instructions and tools.", edit: "Edit definition",
-    editHref: (slug: string) => `/console/definitions?edit=${encodeURIComponent(slug)}`,
-    customized: "Your changes apply to this agent only.", asIs: "Use the definition as it is",
-    repo: "Where the agent keeps its files. Pick an existing one to share files with other agents.",
-    noName: "Give the agent a name, and the request that makes it shows here.",
-    request: "One request that makes this agent, as the form stands.", prints: "the agent's ID", create: "Create agent",
-  },
-  on: {
-    title: "New session",
-    about: "A session is one ongoing conversation with its own memory and files. Make one per job, or one per user or ticket when each needs its own memory.",
-    unsaved: "Your new session hasn't been created.",
-    path: "sessions", nameTip: "Your code uses this name to find the session. In the API it's the session's", docs: "Sessions docs",
-    taken: "A session named", missing: "Give the session a name.", startFrom: "Start from an agent",
-    uses: "Uses this agent's model, instructions and tools.", edit: "Edit agent",
-    editHref: (slug: string) => `/console/agents/${encodeURIComponent(slug)}`,
-    customized: "Your changes apply to this session only.", asIs: "Use the agent as it is",
-    repo: "Where the session keeps its files. Pick an existing one to share files with other sessions.",
-    noName: "Give the session a name, and the request that makes it shows here.",
-    request: "One request that makes this session, as the form stands.", prints: "the session's ID", create: "Create session",
-  },
+const words = {
+  title: "New session",
+  about: "A session is one ongoing conversation with its own memory and files. Make one per job, or one per user or ticket when each needs its own memory.",
+  unsaved: "Your new session hasn't been created.",
+  path: "sessions", nameTip: "Your code uses this name to find the session. In the API it's the session's", docs: "Sessions docs",
+  taken: "A session named", missing: "Give the session a name.", startFrom: "Start from an agent",
+  uses: "Uses this agent's model, instructions and tools.", edit: "Edit agent",
+  editHref: (slug: string) => `/console/agents/${encodeURIComponent(slug)}`,
+  customized: "Your changes apply to this session only.", asIs: "Use the agent as it is",
+  repo: "Where the session keeps its files. Pick an existing one to share files with other sessions.",
+  noName: "Give the session a name, and the request that makes it shows here.",
+  request: "One request that makes this session, as the form stands.", prints: "the session's ID", create: "Create session",
 };
-type Words = typeof WORDS.off;
 
 /**
- * New agent, in a right sheet (a bottom sheet on phones): Name, an optional definition to start from ("Start blank"
+ * New session, in a right sheet (a bottom sheet on phones): Name, an optional definition to start from ("Start blank"
  * without one), then Model, Instructions and Tools (files and web_fetch to begin with), with the repository under
- * "Advanced · repository", and "Create from code" closed at the foot: the request that makes this same agent, kept in
+ * "Advanced · repository", and "Create from code" closed at the foot: the request that makes this same session, kept in
  * step with the form. A name that's taken never overwrites: the agents already loaded are checked as you type, and the
- * API is asked once more right before creating. On success it opens the new agent's chat.
+ * API is asked once more right before creating. On success it opens the new session.
  */
 export function NewAgentSheet({ open, onOpenChange, agents }: {
   open: boolean;
@@ -72,7 +52,6 @@ export function NewAgentSheet({ open, onOpenChange, agents }: {
   /** The agents the page already loaded, to catch a taken name while typing. */
   agents?: Pick<AgentSummary, "id" | "key">[];
 }) {
-  const words = WORDS[usePreview() ? "on" : "off"];
   // The form says whether it holds edits: every way out but Create then asks before dropping them.
   const [form, setForm] = useState<FormState>(IDLE);
   const close = () => onOpenChange(false);
@@ -84,7 +63,7 @@ export function NewAgentSheet({ open, onOpenChange, agents }: {
           <SheetTitle>{words.title}</SheetTitle>
           <SheetDescription>{words.about}</SheetDescription>
         </SheetHeader>
-        <NewAgentForm words={words} agents={agents} onState={setForm} onLeave={guard.release} onCancel={() => guard.confirm(close)} onCreated={id => {
+        <NewAgentForm agents={agents} onState={setForm} onLeave={guard.release} onCancel={() => guard.confirm(close)} onCreated={id => {
           guard.release();
           close();
           navigate(`${words.path}/${id}`);
@@ -98,8 +77,7 @@ export function NewAgentSheet({ open, onOpenChange, agents }: {
 type FormState = { dirty: boolean; busy: boolean };
 const IDLE: FormState = { dirty: false, busy: false };
 
-function NewAgentForm({ words, agents, onState, onLeave, onCancel, onCreated }: {
-  words: Words;
+function NewAgentForm({ agents, onState, onLeave, onCancel, onCreated }: {
   agents?: Pick<AgentSummary, "id" | "key">[];
   /** Whether it holds edits, and whether creating is on its way. */
   onState: (state: FormState) => void;

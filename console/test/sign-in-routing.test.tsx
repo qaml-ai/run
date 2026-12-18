@@ -10,12 +10,10 @@ vi.mock("react-dom/client", () => ({ createRoot: () => ({ render: vi.fn() }) }))
 vi.mock("../web/components/auth-layout", () => ({
   AuthLayout: ({ children }: { children: ReactNode }) => <div>{children}</div>,
 }));
-vi.mock("../web/pages/overview", () => ({ OverviewPage: () => <div>OVERVIEW_PAGE</div> }));
+vi.mock("../web/pages/home/home", () => ({ HomePage: () => <div>HOME_PAGE</div> }));
 vi.mock("../web/pages/start", () => ({ GetStartedPage: () => <div>GET_STARTED_PAGE</div> }));
-vi.mock("../web/pages/agents", () => ({ AgentsPage: () => <div>AGENTS_PAGE</div> }));
-vi.mock("../web/pages/agent", () => ({ AgentPage: ({ id }: { id: string }) => <div>AGENT_PAGE {id}</div> }));
-vi.mock("../web/pages/usage", () => ({ UsagePage: () => <div>USAGE_PAGE</div> }));
-vi.mock("../web/pages/definitions", () => ({ DefinitionsPage: () => <div>DEFINITIONS_PAGE</div> }));
+vi.mock("../web/pages/agents-next/list", () => ({ AgentsListPage: () => <div>AGENTS_PAGE</div> }));
+vi.mock("../web/pages/sessions/session", () => ({ SessionPage: ({ id }: { id: string }) => <div>SESSION_PAGE {id}</div> }));
 vi.mock("../web/pages/repos", () => ({
   ReposPage: () => <div>REPOS_PAGE</div>,
   RepoPage: ({ id }: { id: string }) => <div>REPO_PAGE {id}</div>,
@@ -57,16 +55,14 @@ describe("console sign-in routing", () => {
 
   it.each([
     ["/console/api-keys", "/console/api-keys"],
-    ["/console/issues?preview=on&range=today", "/console/issues?preview=on&range=today"],
-    ["/console/sign-in?preview=on&next=%2Fconsole%2Fissues", "/console/issues?preview=on"],
-    ["/console/sign-in?preview=off&next=%2Fconsole%2Fusage%3Fdays%3D30%26preview%3Don%23a", "/console/usage?days=30&preview=off#a"],
+    ["/console/sign-in?preview=off", undefined],
+    ["/console/issues?preview=on&range=today", undefined],
+    ["/console/sign-in?preview=on&next=%2Fconsole%2Fissues", "/console/issues"],
+    ["/console/sign-in?preview=off&next=%2Fconsole%2Fusage%3Frange%3D30d%23a", "/console/usage?range=30d#a"],
     ["/console/sign-in?preview=on&next=" + encodeURIComponent(next), next],
-    ["/console/sign-in?preview=on&next=%2Fconsole%2F..%2Fops", "/console/?preview=on"],
-    ["/console/sign-in?preview=on&next=%2F%2Fevil.example", "/console/?preview=on"],
-    ["/console/sign-in?preview=off", "/console/?preview=off"],
-    ["/console/?start=code&preview=on", "/console/?start=code&preview=on"],
+    ["/console/?start=code&preview=on", "/console/?start=code"],
     ["/console/settings#models", "/console/models"],
-  ])("keeps %s through provider sign-in", async (url, destination) => {
+  ])("uses only the sign-in destination for %s", async (url, destination) => {
     history.replaceState(null, "", url);
     vi.stubGlobal("fetch", vi.fn(async (path: string) => {
       if (path === "/console/v2/me") return json({}, 401);
@@ -76,7 +72,7 @@ describe("console sign-in routing", () => {
     render(<App />);
 
     expect((await screen.findByRole("link", { name: "Continue with GitHub" })).getAttribute("href"))
-      .toBe(`/console/auth/github?next=${encodeURIComponent(destination)}`);
+      .toBe(destination ? `/console/auth/github?next=${encodeURIComponent(destination)}` : "/console/auth/github");
   });
 
   it.each([
@@ -173,7 +169,6 @@ describe("console shell routing", () => {
     keys?: ApiToken[];
   }) {
     const done = setup === "done";
-    localStorage.setItem(`camelrun.preview:${accountId ?? (teams ? teamMe().tenantId : "tnt_1")}`, "off");
     const tokens: ApiToken[] = keys ?? (done ? [
       { id: "key_1", name: "Backend", prefix: "cr_live_x", scopes: ["*"], createdAt: 1, lastUsedAt: null },
     ] : []);
@@ -250,10 +245,10 @@ describe("console shell routing", () => {
     localStorage.setItem("camelrun:setup:tnt_1", "skipped");
     renderAt("/console/");
 
-    expect(await screen.findByText("OVERVIEW_PAGE")).toBeTruthy();
-    await waitFor(() => expect(document.title).toBe("Overview · camelRun"));
+    expect(await screen.findByText("HOME_PAGE")).toBeTruthy();
+    await waitFor(() => expect(document.title).toBe("Home · camelRun"));
     expect(screen.queryByText("Next: Talk to an agent")).toBeNull();
-    const link = screen.getByRole("link", { name: "Overview" });
+    const link = screen.getByRole("link", { name: "Home" });
     expect(link.getAttribute("href")).toBe("/console/");
     expect(link.getAttribute("aria-current")).toBe("page");
   });
@@ -262,21 +257,21 @@ describe("console shell routing", () => {
     mockSession({ setup: "done" });
     renderAt("/console/");
 
-    expect(await screen.findByText("OVERVIEW_PAGE")).toBeTruthy();
+    expect(await screen.findByText("HOME_PAGE")).toBeTruthy();
     await waitFor(() => expect(localStorage.getItem("camelrun:setup:tnt_1")).toBe("done"));
   });
 
-  it("Overview in the nav opens the real Overview during setup", async () => {
+  it("Home in the nav opens the real Overview during setup", async () => {
     mockSession({ setup: "new" });
     renderAt("/console/agents");
 
     expect(await screen.findByText("AGENTS_PAGE")).toBeTruthy();
-    expect(screen.getByRole("link", { name: "Overview" }).getAttribute("href")).toBe("/console/overview");
+    expect(screen.getByRole("link", { name: "Home" }).getAttribute("href")).toBe("/console/overview");
     expect(screen.getByRole("link", { name: "Agents" }).getAttribute("aria-current")).toBe("page");
 
     cleanup();
     renderAt("/console/overview");
-    expect(await screen.findByText("OVERVIEW_PAGE")).toBeTruthy();
+    expect(await screen.findByText("HOME_PAGE")).toBeTruthy();
     expect(screen.queryByText("GET_STARTED_PAGE")).toBeNull();
   });
 
@@ -326,7 +321,7 @@ describe("console shell routing", () => {
 
     expect(await screen.findByText("MODELS_PAGE")).toBeTruthy();
     expect(location.pathname + location.search + location.hash).toBe("/console/models?from=guide#providers");
-    const main = within(screen.getByRole("navigation", { name: "Main" }));
+    const main = within(screen.getByRole("navigation", { name: "Setup" }));
     expect(main.getByRole("link", { name: "Models", current: "page" }).getAttribute("href")).toBe("/console/models");
 
     await user.click(screen.getByRole("button", { name: "Open navigation" }));
@@ -368,14 +363,15 @@ describe("console shell routing", () => {
     expect(otherRow.queryByText("Made by you")).toBeNull();
   });
 
-  it("renders the agent page for each agent tab", async () => {
+  it("redirects each runtime agent tab to its session", async () => {
     mockSession({ setup: "done" });
 
-    for (const tab of ["runs", "files", "schedules", "settings"]) {
+    for (const tab of ["runs", "evals", "files", "schedules", "settings"]) {
       renderAt(`/console/agents/agt_1/${tab}`);
-      expect(await screen.findByText("AGENT_PAGE agt_1")).toBeTruthy();
-      expect(screen.getByRole("link", { name: "Agents" }).getAttribute("aria-current")).toBe("page");
-      await waitFor(() => expect(document.title).toBe("Agents · camelRun"));
+      expect(await screen.findByText("SESSION_PAGE agt_1")).toBeTruthy();
+      expect(location.pathname).toBe("/console/sessions/agt_1/" + tab);
+      expect((await screen.findByRole("link", { name: "Sessions" })).getAttribute("aria-current")).toBe("page");
+      await waitFor(() => expect(document.title).toBe("Sessions · camelRun"));
       cleanup();
     }
   });

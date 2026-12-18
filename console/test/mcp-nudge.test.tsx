@@ -136,21 +136,20 @@ describe("the corner card", () => {
   }
 
   /** The whole console, signed in with Get started closed, on API keys unless `path` says otherwise. */
-  async function mountConsole({ path = "api-keys", preview = false } = {}) {
+  async function mountConsole({ path = "api-keys" } = {}) {
     const { App } = await import("../web/main");
     history.replaceState(null, "", `/console/${path}`);
     localStorage.setItem(`camelrun:setup:${account}`, "skipped");
-    if (!preview) localStorage.setItem(`camelrun.preview:${account}`, "off");
-    vi.stubGlobal("fetch", vi.fn(async (path: string) => {
-      switch (path) {
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      switch (url) {
         case "/console/v2/me": return Response.json({ tenantId: account, name: "Maya", tenant: "test" });
         case "/console/v2/me/v1-migration": return Response.json({ notice: null });
         case "/console/v2/billing": return Response.json({ balanceUsd: 5 });
         case "/console/v2/agents": return Response.json({ agents: [] });
         case "/console/v2/tokens": return Response.json({ tokens: [samKey] });
         default:
-          // The preview's Home reads its data as it likes. The card doesn't depend on any of it.
-          if (preview) return Response.json({});
+          // Home reads its data as it likes. The card doesn't depend on any of it.
+          if (!path) return Response.json({});
           throw new Error(`Unexpected request: ${path}`);
       }
     }));
@@ -380,9 +379,9 @@ describe("the corner card", () => {
     else expect(scroll).not.toHaveBeenCalled();
   });
 
-  it.each([false, true])("ends on the page column's right edge, its frame repeating the shell's columns (preview: %s)", async preview => {
+  it("ends on the page column's right edge, its frame repeating the shell's columns", async () => {
     stubScreen();
-    const page = await mountConsole({ preview });
+    const page = await mountConsole();
     await tick(2500);
     const card = screen.getByRole("region", { name: /Ask Claude Code/ });
     const frame = card.closest<HTMLElement>('[data-slot="mcp-nudge-frame"]')!;
@@ -395,14 +394,14 @@ describe("the corner card", () => {
     expect(widths(sidebar)).toEqual(widths(document.querySelector("aside")!));
     expect(paddings(gutters)).toEqual(paddings(page));
     expect(card.parentElement!.className).toContain(page.firstElementChild!.className);
-    // The preview's sidebar and gutters are narrower up to 1370px; the card follows them there.
-    expect(widths(sidebar).includes("lg:max-[1370px]:w-[220px]")).toBe(preview);
-    expect(paddings(gutters).includes("lg:max-[1370px]:px-8")).toBe(preview);
+    // The sidebar and gutters are narrower up to 1370px; the card follows them there.
+    expect(widths(sidebar).includes("lg:max-[1370px]:w-[220px]")).toBe(true);
+    expect(paddings(gutters).includes("lg:max-[1370px]:px-8")).toBe(true);
   });
 
-  it("sits out the preview's Home, which offers the same beside its tabs, and comes in on the next page", async () => {
+  it("sits out Home, which offers the same beside its tabs, and comes in on the next page", async () => {
     stubScreen();
-    const page = await mountConsole({ path: "", preview: true });
+    const page = await mountConsole({ path: "" });
     await tick(3000);
     expect(screen.getByText("Ask about this data from Claude Code, Codex or another tool")).toBeTruthy();
     expect(screen.queryByRole("region", { name: /Ask Claude Code/, hidden: true })).toBeNull();

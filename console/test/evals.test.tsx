@@ -1,4 +1,3 @@
-import "./use-old-console";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
@@ -92,7 +91,7 @@ it("opens the turn and grader editor and keeps the default destination optional"
 });
 
 it("only scans on request and accepts the saved edit at the reviewed draft and set versions", async () => {
-  expect(routeFor("agents/agt_1/evals").tab).toBe("evals");
+  expect(routeFor("sessions/agt_1/evals").tab).toBe("evals");
   const writes = serve({ agent: "agt_1" });
   render(<SuggestedEvals agent="agt_1" />);
   await screen.findByText("No drafts to review");
@@ -334,7 +333,7 @@ it("requires explicit generation, testing and confirmed apply of the reviewed re
     }
     throw new Error(`Unexpected ${init.method} ${path}`);
   }));
-  history.replaceState(null, "", "/console/agents/agt_1/evals");
+  history.replaceState(null, "", "/console/sessions/agt_1/evals");
   render(<SuggestedEvals {...target} />);
   fireEvent.click(await screen.findByText("Improve"));
   await screen.findByText("No changes to review");
@@ -369,14 +368,14 @@ it("requires explicit generation, testing and confirmed apply of the reviewed re
   expect(screen.getByText("Live A/B draft")).toBeTruthy();
   fireEvent.click(screen.getByText("Live A/B draft"));
   fireEvent.click(await screen.findByText("New experiment"));
-  const candidate = await screen.findByLabelText("Candidate changes (JSON)") as HTMLTextAreaElement;
+  const candidate = await screen.findByLabelText("The change (JSON)") as HTMLTextAreaElement;
   expect(JSON.parse(candidate.value)).toEqual(patch);
   fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
   fireEvent.click(screen.getByText("Apply"));
   expect(writes).toHaveLength(3);
   const dialog = within(await screen.findByRole("alertdialog"));
-  expect(dialog.getByText(/Apply for agent agt_1/)).toBeTruthy();
-  expect(dialog.getByText(/all users of this agent/)).toBeTruthy();
+  expect(dialog.getByText(/Apply for session agt_1/)).toBeTruthy();
+  expect(dialog.getByText(/this session's future runs/)).toBeTruthy();
   expect(dialog.getByText(/Explain a failed order lookup/)).toBeTruthy();
   fireEvent.click(dialog.getByRole("button", { name: "Apply" }));
   await screen.findByText(/Configuration changed/);
@@ -473,17 +472,17 @@ it("offers Undo immediately after applying a definition and confirms the reviewe
   fireEvent.click(await screen.findByText("Order lookup failed"));
   fireEvent.click(await screen.findByRole("button", { name: "Apply" }));
   const review = within(await screen.findByRole("alertdialog"));
-  expect(review.getByText(/Apply for definition shop/)).toBeTruthy();
-  expect(review.getByText(/Existing agents keep their settings/)).toBeTruthy();
+  expect(review.getByText(/Apply for agent shop/)).toBeTruthy();
+  expect(review.getByText(/Other sessions keep their settings/)).toBeTruthy();
   expect(writes).toEqual([]);
   fireEvent.click(review.getByRole("button", { name: "Apply" }));
-  await screen.findByText("Applied · definition shop");
+  await screen.findByText("Applied · agent shop");
   fireEvent.click(await screen.findByRole("button", { name: "Undo" }));
   const dialog = within(await screen.findByRole("alertdialog"));
-  expect(dialog.getByText(/Undo for definition shop/)).toBeTruthy();
-  expect(dialog.getByText(/Existing agents keep their settings/)).toBeTruthy();
+  expect(dialog.getByText(/Undo for agent shop/)).toBeTruthy();
+  expect(dialog.getByText(/Other sessions keep their settings/)).toBeTruthy();
   expect(writes).toEqual([["POST", item + "/apply", { revision: 3, evalRunId: "evr_1", confirm: "review-3" }]]);
   fireEvent.click(dialog.getByRole("button", { name: "Undo" }));
-  await screen.findByText("Restored the previous settings for definition shop.");
+  await screen.findByText("Restored the previous settings for agent shop.");
   expect(writes.at(-1)).toEqual(["POST", item + "/undo", { revision: 4, evalRunId: "evr_1", confirm: "review-4" }]);
 });

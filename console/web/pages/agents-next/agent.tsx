@@ -1,7 +1,7 @@
 import { Suspense, useMemo, useState } from "react";
 import { CopyAsPrompt } from "@/components/obs/copy-as-prompt";
 import { InlineLink } from "@/components/obs/inline-link";
-import { PreviewBreadcrumb } from "@/components/obs/placeholder";
+import { PageBreadcrumb } from "@/components/obs/page-breadcrumb";
 import { ErrorAlert } from "@/components/common";
 import { PageHeader } from "@/components/page-header";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -42,7 +42,7 @@ export function AgentDetailPage({ slug }: { slug: string }) {
   const versions = useAgentVersions(slug);
   const [now] = useState(() => Date.now());
   const [editing, setEditing] = useState(false);
-  const breadcrumb = <PreviewBreadcrumb to="agents" label="Agents" />;
+  const breadcrumb = <PageBreadcrumb to="agents" label="Agents" />;
   const [retries, setRetries] = useState(0);
   const list = versions.data?.versions.filter(v => v.agent === slug);
   // The day each newer setup first ran, marked on the calendar.

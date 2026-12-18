@@ -42,10 +42,10 @@ it("reads only visible sessions and missing titles as 200 runs in 200 sessions e
   for (const n of [25, 50]) {
     if (n > 25) fireEvent.click(screen.getByText("Show 25 more"));
     // Session rows quote their latest message too, so the run is found in the runs table.
-    const table = () => within(screen.getByRole("table"));
-    await waitFor(() => expect(table().getByText(new RegExp("History s" + (n - 5)))).toBeTruthy());
+    const table = within(await screen.findByRole("table"));
+    expect(await table.findByText(new RegExp("History s" + (n - 5)))).toBeTruthy();
     await waitFor(() => expect(screen.getAllByText("Idle")).toHaveLength(n));
-    expect(table().getByText(new RegExp("Indexed title " + (n - 1)))).toBeTruthy();
+    expect(table.getByText(new RegExp("Indexed title " + (n - 1)))).toBeTruthy();
     const visible = runs.slice(0, n);
     expect(details.sort()).toEqual(visible.map(run => run.sessionId).sort());
     expect(histories.sort()).toEqual(visible.filter(run => !run.title).map(run => run.sessionId).sort());

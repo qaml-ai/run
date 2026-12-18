@@ -1,9 +1,8 @@
-import "./use-old-console";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import { CredentialsPage } from "@/pages/credential-store";
-import { DefinitionsPage } from "@/pages/definitions";
+import { renderDefinitionSheet } from "./definition-sheet";
 import { routeFor } from "@/lib/nav";
 import { json } from "./agent-fixtures";
 
@@ -73,7 +72,7 @@ it("shows credential metadata, rotates only the value and confirms deletion", as
   render(<CredentialsPage />);
   await click("audit");
   await screen.findByText("Injection in header");
-  await screen.findByText(/agent:bot/);
+  await screen.findByText(/session bot/);
   await click("Close");
   const rotate = await action("audit", "Rotate");
   fill("Secret value", secret);
@@ -107,11 +106,10 @@ it.each([["Anthropic", "display_name"], ["OpenAI", "name"]])("saves %s vaults an
 
 it("attaches by name on a definition, removes a prior attachment, and saves the MCP reference", async () => {
   const server = { name: "reports", url: "https://audit.example.com/mcp", headers: { "X-Workspace": "***" } };
-  const def = { slug: "reporter", config: { credentials: [{ credential: "old" }], mcpServers: [server] } };
+  const def = { slug: "reporter", createdAt: 1, updatedAt: 2, config: { credentials: [{ credential: "old" }], mcpServers: [server] } };
   const writes = stub(url => url === "/console/v2/definitions" ? { definitions: [def] } : url === "/console/v2/definitions/reporter" ? def
     : url === path + "?limit=100" ? { credentials: [credential] } : url.endsWith("models") ? [] : { agents: [], channels: [] });
-  render(<DefinitionsPage />);
-  await click("reporter");
+  renderDefinitionSheet(def);
   fireEvent.click(screen.getByRole("button", { name: /^Advanced/ }));
   await click("Detach old");
   await click("Attach credential");

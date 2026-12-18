@@ -3,7 +3,7 @@ import { FOLLOW_DEFAULT } from "@/lib/default-model";
 
 /**
  * Ready-to-paste code for one agent: the request that creates it (New agent's "Create from code") and the one that
- * runs it and waits for the reply (the agent page's "Call from code"). Both follow Get started's snippets
+ * runs it and waits for the reply (the session page's "Call from code"). Both follow Get started's snippets
  * (`snippets()` in pages/start-code.tsx and docs/quickstart.md): `CAMELRUN_API_KEY`, `canonicalApiOrigin()`, curl with
  * `jq`, TypeScript run with tsx, Python on the standard library, and no comment lines (pasted into zsh, `# …` prints
  * "command not found"). Neither prints the create answer whole: it holds the new agent's own token.

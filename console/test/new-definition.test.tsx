@@ -1,19 +1,21 @@
-import "./use-old-console";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import { DefinitionsPage } from "../web/pages/definitions";
+import { renderDefinitionSheet } from "./definition-sheet";
 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 
 const listed = {
   slug: "support",
-  config: { model: "openai/gpt-5", instructions: "Original", builtins: ["files"] },
+  config: { model: "openai/gpt-5", instructions: "Original", builtins: ["files" as const] },
   createdAt: 1,
   updatedAt: 2,
 };
 
+const previousUrl = location.href;
+
 afterEach(() => {
+  history.replaceState(null, "", previousUrl);
   cleanup();
   vi.unstubAllGlobals();
 });
@@ -21,9 +23,7 @@ afterEach(() => {
 function renderDefinitions(slug: string, lookup = json(listed)) {
   const requests: { path: string; init: RequestInit }[] = [];
   vi.stubGlobal("fetch", vi.fn(async (path: string, init: RequestInit) => {
-    if (path === "/console/v2/definitions") return json({ definitions: [listed] });
     if (path === "/console/v2/agents") return json({ agents: [] });
-    if (path === "/console/v2/channels") return json({ channels: [] });
     if (path === "/console/v2/me") return json({ defaultModel: "azure/gpt-6.1-terra" });
     if (path === "/console/v3/models?limit=100") {
       return json({ models: [{ id: "openai/gpt-5", provider: "openai", modelId: "gpt-5", available: true, input: ["text"], cost: { input: 1, output: 2 } }], nextCursor: null });
@@ -36,42 +36,47 @@ function renderDefinitions(slug: string, lookup = json(listed)) {
     throw new Error(`Unexpected ${init.method} ${path}`);
   }));
 
-  render(<DefinitionsPage />);
+  history.replaceState(null, "", "/console/agents");
+  renderDefinitionSheet(undefined, [listed]);
   return requests;
 }
 
 async function openNewDefinition(slug: string, lookup?: Response) {
   const requests = renderDefinitions(slug, lookup);
-  fireEvent.click(await screen.findByRole("button", { name: "New definition" }));
   fireEvent.change(screen.getByLabelText("Name"), { target: { value: slug } });
-  return { requests, create: screen.getByRole<HTMLButtonElement>("button", { name: "Create definition" }) };
+  return { requests, create: screen.getByRole<HTMLButtonElement>("button", { name: "Create agent" }) };
 }
 
-it("blocks a listed slug even when the form is submitted directly and opens its edit dialog", async () => {
+it("blocks a listed slug even when the form is submitted directly and links to that agent", async () => {
   const { requests, create } = await openNewDefinition("support");
-  expect(screen.getByText("A definition named support already exists.")).toBeTruthy();
+  expect(screen.getByText("An agent named support already exists.")).toBeTruthy();
   const edit = screen.getByRole("button", { name: "Edit it" });
   expect(create.disabled).toBe(true);
   fireEvent.submit(create.form!);
   expect(requests).toEqual([]);
 
   fireEvent.click(edit);
-  expect(screen.getByRole("dialog", { name: "support" })).toBeTruthy();
-  expect(screen.getByLabelText<HTMLTextAreaElement>("Instructions").value).toBe("Original");
-  expect(screen.queryByRole("heading", { name: "New definition" })).toBeNull();
+  await screen.findByRole("alertdialog", { name: "Discard unsaved changes?" });
+  expect(location.pathname).toBe("/console/agents");
+  fireEvent.click(screen.getByRole("button", { name: "Discard" }));
+  await waitFor(() => expect(location.pathname).toBe("/console/agents/support"));
+  expect(requests).toEqual([]);
 });
 
-it("opens the edit dialog for an unlisted slug found by the pre-create lookup", async () => {
+it("links to the agent for an unlisted slug found by the pre-create lookup", async () => {
   const existing = { ...listed, slug: "old-def", config: { ...listed.config, instructions: "Unlisted instructions" } };
   const { requests, create } = await openNewDefinition("old-def", json(existing));
   fireEvent.click(create);
-  expect(await screen.findByText("A definition named old-def already exists.")).toBeTruthy();
+  expect(await screen.findByText("An agent named old-def already exists.")).toBeTruthy();
   expect(create.disabled).toBe(true);
   expect(requests.map(({ path, init }) => `${init.method} ${path}`)).toEqual(["GET /console/v2/definitions/old-def"]);
 
   fireEvent.click(screen.getByRole("button", { name: "Edit it" }));
-  expect(screen.getByRole("dialog", { name: "old-def" })).toBeTruthy();
-  expect(screen.getByLabelText<HTMLTextAreaElement>("Instructions").value).toBe("Unlisted instructions");
+  await screen.findByRole("alertdialog", { name: "Discard unsaved changes?" });
+  expect(location.pathname).toBe("/console/agents");
+  fireEvent.click(screen.getByRole("button", { name: "Discard" }));
+  await waitFor(() => expect(location.pathname).toBe("/console/agents/old-def"));
+  expect(requests).toHaveLength(1);
 });
 
 it("saves the dialog body and closes the dialog after a 404", async () => {
@@ -92,7 +97,7 @@ it("saves the dialog body and closes the dialog after a 404", async () => {
     "PUT /console/v2/definitions/new-def",
   ]);
   expect(JSON.parse(String(requests[1].init.body))).toEqual({
-    model: "openai/gpt-5", instructions: "New instructions", builtins: ["files"],
+    model: "openai/gpt-5", instructions: "New instructions", builtins: ["files" as const],
   });
 });
 
@@ -106,10 +111,9 @@ it("shows a failed lookup and allows a retry without sending a PUT", async () =>
 });
 
 it("allows editing a listed definition without showing a slug conflict", async () => {
-  renderDefinitions("support");
-  fireEvent.click(await screen.findByRole("button", { name: "support" }));
-
-  expect(screen.getByRole("dialog", { name: "support" })).toBeTruthy();
+  renderDefinitionSheet(listed, [listed]);
+  expect(screen.getByRole("dialog", { name: "Edit support" })).toBeTruthy();
+  expect(screen.getByLabelText<HTMLTextAreaElement>("Instructions").value).toBe("Original");
   expect(screen.queryByText(/already exists/)).toBeNull();
   expect(screen.getByRole<HTMLButtonElement>("button", { name: "Save" }).disabled).toBe(false);
 });

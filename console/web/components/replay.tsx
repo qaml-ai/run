@@ -22,7 +22,7 @@ export function ReplayTurnPicker({ points, value, onChange, disabled }: {
   );
 }
 
-export const callNames = (calls: string[]) => calls.join(" → ") || "No calls";
+const callNames = (calls: string[]) => calls.join(" → ") || "No calls";
 
 export function failedTurn(trial: CaseResult) {
   if (trial.status === "pass" || trial.status === "completed") return;

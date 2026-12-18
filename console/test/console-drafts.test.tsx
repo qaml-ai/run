@@ -1,4 +1,3 @@
-import "./use-old-console";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -8,7 +7,7 @@ import { useSheetGuard } from "@/components/sheet-guard";
 import { createAgentSnippets, newAgentBody } from "@/lib/agent-code";
 import type { AgentDetail } from "@/lib/api";
 import { navigate, useNavigationGuard } from "@/lib/router";
-import { AgentPage } from "@/pages/agent";
+import { SessionPage } from "@/pages/sessions/session";
 
 // #1453: agent settings and drafts survive creating, saving and moving around the console.
 
@@ -34,7 +33,7 @@ const agent: AgentDetail = {
 
 describe("Settings save", () => {
   it("keeps edits typed while a save is on its way: visible, unsaved and guarded", async () => {
-    history.replaceState(null, "", "/console/agents/agt_1/settings");
+    history.replaceState(null, "", "/console/sessions/agt_1/settings");
     let stored = { ...agent };
     let release!: () => void;
     const held = new Promise<void>(resolve => { release = resolve; });
@@ -42,6 +41,8 @@ describe("Settings save", () => {
     let reads = 0;
     vi.stubGlobal("fetch", vi.fn(async (path: string, init: RequestInit = {}) => {
       const method = init.method ?? "GET";
+      if (path === "/console/v3/sessions/agt_1") return json(stored);
+      if (path === "/console/v3/sessions/agt_1/schedules") return json({ schedules: [] });
       if (method === "GET" && path === "/console/v2/agents/agt_1") { reads++; return json(stored); }
       if (method === "GET" && path === `/console/v2/agents/${agent.id}`) return json(stored);
       if (method === "PUT" && path === `/console/v2/agents/${agent.key}`) {
@@ -54,7 +55,7 @@ describe("Settings save", () => {
       if (path === "/console/v3/models?limit=100") return json({ models: [], nextCursor: null });
       return json({});
     }));
-    render(<AgentPage id="agt_1" />);
+    render(<SessionPage id="agt_1" tab="settings" />);
 
     const field = await screen.findByLabelText<HTMLTextAreaElement>("Instructions");
     fireEvent.change(field, { target: { value: "First." } });
@@ -77,7 +78,7 @@ describe("Settings save", () => {
     expect(screen.getByRole<HTMLButtonElement>("button", { name: "Save changes" }).disabled).toBe(false);
     // Still unsaved: leaving the agent asks first.
     navigate("billing");
-    expect(location.pathname).toBe("/console/agents/agt_1/settings");
+    expect(location.pathname).toBe("/console/sessions/agt_1/settings");
   });
 });
 
@@ -110,9 +111,9 @@ describe("Definition overrides", () => {
   it("sends Account default and cleared instructions for a customized definition, in the PUT and its code", async () => {
     const writes = stubSheetApi("custom-bot", async () => notFound("custom-bot"));
     render(<NewAgentSheet open onOpenChange={() => {}} />);
-    const sheet = within(screen.getByRole("dialog", { name: "New agent" }));
+    const sheet = within(screen.getByRole("dialog", { name: "New session" }));
     fireEvent.change(sheet.getByLabelText("Name"), { target: { value: "custom-bot" } });
-    await userEvent.click(await sheet.findByLabelText(/^Start from a definition/));
+    await userEvent.click(await sheet.findByLabelText(/^Start from an agent/));
     await userEvent.click(await screen.findByRole("option", { name: "support-agent" }));
     fireEvent.click(sheet.getByRole("button", { name: "Customize" }));
 
@@ -124,7 +125,7 @@ describe("Definition overrides", () => {
     expect(curl).toContain(`"model": "camelrun/default"`);
     expect(curl).toContain(`"instructions": ""`);
 
-    fireEvent.click(sheet.getByRole("button", { name: "Create agent" }));
+    fireEvent.click(sheet.getByRole("button", { name: "Create session" }));
     await waitFor(() => expect(writes).toHaveLength(1));
     expect(writes[0]!.body).toEqual({
       definition: "support-agent", model: "camelrun/default", instructions: "", builtins: ["files", "bash", "web_fetch"],
@@ -157,9 +158,9 @@ describe("Discard during create", () => {
     const writes = stubSheetApi("held-bot", () => new Promise(resolve => { answer = resolve; }));
     const onOpenChange = vi.fn();
     render(<NewAgentSheet open onOpenChange={onOpenChange} />);
-    const sheet = within(screen.getByRole("dialog", { name: "New agent" }));
+    const sheet = within(screen.getByRole("dialog", { name: "New session" }));
     fireEvent.change(sheet.getByLabelText("Name"), { target: { value: "held-bot" } });
-    fireEvent.click(sheet.getByRole("button", { name: "Create agent" }));
+    fireEvent.click(sheet.getByRole("button", { name: "Create session" }));
 
     const cancel = sheet.getByRole<HTMLButtonElement>("button", { name: "Cancel" });
     await waitFor(() => expect(cancel.disabled).toBe(true));
@@ -169,7 +170,7 @@ describe("Discard during create", () => {
     expect(onOpenChange).not.toHaveBeenCalled();
 
     await act(async () => { answer(notFound("held-bot")); });
-    await waitFor(() => expect(location.pathname).toBe("/console/agents/agt_new"));
+    await waitFor(() => expect(location.pathname).toBe("/console/sessions/agt_new"));
     expect(writes.map(write => write.method)).toEqual(["PUT"]);
     expect(onOpenChange.mock.calls).toEqual([[false]]);
   });

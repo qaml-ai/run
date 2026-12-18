@@ -10,7 +10,6 @@ import { MobileTopBar, NavSheet, SidebarContent, type SidebarProps } from "@/com
 import { AutoTopUpAlert } from "@/components/auto-top-up";
 import { BalanceAlert, balanceNoticeShows } from "@/components/billing-banner";
 import { V1MigrationBanner } from "@/components/v1-migration";
-import { consumePreview, usePreview } from "@/lib/preview";
 import { useHomeSearch } from "@/lib/home-filters";
 import { PageSpinner } from "@/components/page-spinner";
 import { ErrorAlert } from "@/components/common";
@@ -23,8 +22,6 @@ import { accountKey, watchAccount } from "@/lib/account-session";
 import { stopOnboardingEvents } from "@/lib/onboarding-events";
 import { retryUpdates, useUpdateStatus } from "@/lib/updating";
 import { resetAgentIndex, setAgentIndexAccount, useAgentIndex } from "@/lib/agent-index";
-import { listedAgents } from "@/lib/agents";
-import { latestRunFailed } from "@/lib/status";
 import { documentTitle, inviteToken, ownsDrawers, PageNameContext, redirectFor, routeFor, type Route } from "@/lib/nav";
 import { finishSetup, homePage, setSetupAccount, startFrom, useOnboarding, useSetupClosed } from "@/lib/onboarding";
 import { navigate, usePath, useSearch } from "@/lib/router";
@@ -64,24 +61,19 @@ const McpNudge = lazyNamed(() => import("@/components/mcp-nudge"), "McpNudge");
 const NotFound = lazyNamed(() => import("@/components/not-found"), "NotFound");
 const AccountPage = lazyNamed(() => import("@/pages/account"), "AccountPage");
 const AccountEmailRoute = lazyNamed(() => import("@/pages/account-email"), "AccountEmailRoute");
-const AgentPage = lazyNamed(() => import("@/pages/agent"), "AgentPage");
-const AgentsPage = lazyNamed(() => import("@/pages/agents"), "AgentsPage");
 const BillingPage = lazyNamed(() => import("@/pages/billing"), "BillingPage");
 const ChannelsPage = lazyNamed(() => import("@/pages/channels"), "ChannelsPage");
-const DefinitionsPage = lazyNamed(() => import("@/pages/definitions"), "DefinitionsPage");
 const EvalsPage = lazyNamed(() => import("@/pages/evals"), "EvalsPage");
 const ExperimentsPage = lazyNamed(() => import("@/pages/experiments"), "ExperimentsPage");
 const DevGallery = lazyNamed(() => import("@/pages/dev-gallery"), "DevGallery");
 const InvitePage = lazyNamed(() => import("@/pages/invite"), "InvitePage");
 const ModelsPage = lazyNamed(() => import("@/pages/models"), "ModelsPage");
-const OverviewPage = lazyNamed(() => import("@/pages/overview"), "OverviewPage");
 const RepoPage = lazyNamed(() => import("@/pages/repos"), "RepoPage");
 const ReposPage = lazyNamed(() => import("@/pages/repos"), "ReposPage");
 const SignIn = lazyNamed(() => import("@/pages/sign-in"), "SignIn");
 const GetStartedPage = lazyNamed(() => import("@/pages/start"), "GetStartedPage");
 const TeamPage = lazyNamed(() => import("@/pages/team"), "TeamPage");
 const TokensPage = lazyNamed(() => import("@/pages/tokens"), "TokensPage");
-const UsagePage = lazyNamed(() => import("@/pages/usage"), "UsagePage");
 const WebhooksPage = lazyNamed(() => import("@/pages/webhooks"), "WebhooksPage");
 const CredentialsPage = lazyNamed(() => import("@/pages/credential-store"), "CredentialsPage");
 
@@ -182,8 +174,6 @@ function Session() {
 }
 
 function SignedIn({ me, path }: { me: Me; path: string }) {
-  const initialized = useRef(false);
-  const [ready, setReady] = useState(false);
   const [stale, setStale] = useState(false);
   useEffect(discardUnscopedSentRuns, []);
   useLayoutEffect(() => watchAccount(me, () => api<Me>("/v2/me", { manualRetry: true }), () => {
@@ -191,12 +181,7 @@ function SignedIn({ me, path }: { me: Me; path: string }) {
     resetAgentIndex();
     setStale(true);
   }), [me]);
-  useLayoutEffect(() => {
-    if (initialized.current) return;
-    initialized.current = true;
-    consumePreview(me, () => setReady(true));
-  }, [me]);
-  if (stale || !ready) return <Spinner />;
+  if (stale) return <Spinner />;
   // The component gallery: a design reference for the team, loaded only when opened.
   if (path === "__gallery") {
     return (
@@ -237,17 +222,15 @@ const pageWidth = (route: Route, starting: boolean) =>
 
 /**
  * The shell's columns: the desktop sidebar's width, the page's gutters and its centred column. The coding-tool card's
- * frame repeats them, so the card ends on the page's right edge at every width, in the preview too.
+ * frame repeats them, so the card ends on the page's right edge at every width.
  */
-const shellColumns = (preview: boolean) => ({
-  sidebar: cn("w-60 shrink-0", preview && "lg:max-[1370px]:w-[220px]"),
-  gutters: cn("px-4 sm:px-6 lg:px-10", preview && "lg:max-[1370px]:px-8"),
+const shell = {
+  sidebar: "w-60 shrink-0 lg:max-[1370px]:w-[220px]",
+  gutters: "px-4 sm:px-6 lg:px-10 lg:max-[1370px]:px-8",
   column: "mx-auto max-w-6xl",
-});
+};
 
 function Console({ me }: { me: Me }) {
-  const preview = usePreview();
-  const shell = shellColumns(preview);
   setSetupAccount(me.tenantId);
   setAgentIndexAccount(accountKey(me));
   const path = usePath();
@@ -292,22 +275,15 @@ function Console({ me }: { me: Me }) {
     dispatchEvent(new PopStateEvent("popstate"));
   }, [search]);
 
-  const target = redirectFor(path, search, location.hash, { preview });
-  // An empty target means Home in preview. Main ignores empty shorthand redirects.
-  const redirect = preview ? target : target || undefined;
+  const redirect = redirectFor(path, search, location.hash);
   useLayoutEffect(() => {
     if (redirect !== undefined) navigate(redirect, { replace: true });
   }, [redirect]);
 
-  const route = routeFor(path, { preview });
+  const route = routeFor(path);
   const billing = useApi<Billing>("/v2/billing", 30_000);
-  // The Agents item's count of agents whose latest run failed, from the console's one agent list. Agents waiting for a
-  // reply don't count: that reply is mostly someone else's to give. The shell reads it once a minute; pages that show
-  // agents read it faster, and nothing ever polls it twice. A server from before run status can't tell: no count.
-  const agentIndex = useAgentIndex({ pollMs: 60_000 });
-  const attention = agentIndex.agents && agentIndex.failures24h !== undefined
-    ? listedAgents(agentIndex.agents).filter(latestRunFailed).length
-    : undefined;
+  // Keep the shared session list fresh while the console is open.
+  useAgentIndex({ pollMs: 60_000 });
 
   // Home is Get started until its steps are done or skipped. `/start` (and `?start=code`) always open it.
   const closed = useSetupClosed();
@@ -321,7 +297,7 @@ function Console({ me }: { me: Me }) {
   const starting = opened || home === "start";
   const showingHome = route.page === "home" && redirect === undefined && (!atHome || home === "overview");
   const account = nudgeAccount(me);
-  const homeSearch = useHomeSearch(`${account}:${me.tenantId}`, preview, showingHome ? search : undefined);
+  const homeSearch = useHomeSearch(`${account}:${me.tenantId}`, showingHome ? search : undefined);
   useEffect(() => {
     if (onboarding.complete) finishSetup();
   }, [onboarding.complete]);
@@ -341,7 +317,7 @@ function Console({ me }: { me: Me }) {
     setNamedPage(name ? { key: pageKey, name } : undefined);
   }, [pageKey]);
   const name = namedPage?.key === pageKey ? namedPage.name : undefined;
-  const title = atHome && !home ? "camelRun" : documentTitle(path, home === "start", name, { preview });
+  const title = atHome && !home ? "camelRun" : documentTitle(path, home === "start", name);
   useEffect(() => {
     document.title = title;
   }, [title]);
@@ -360,20 +336,10 @@ function Console({ me }: { me: Me }) {
     <SessionsListPage />
   ) : route.page === "session" ? (
     <SessionPage id={route.id!} tab={route.tab} />
-  ) : route.page === "overview" ? (
-    <OverviewPage billing={billing.data} />
-  ) : route.page === "agents" ? (
-    <AgentsPage />
-  ) : route.page === "agent" ? (
-    <AgentPage id={route.id!} />
   ) : route.page === "evals" ? (
     <EvalsPage />
   ) : route.page === "experiments" ? (
     <ExperimentsPage />
-  ) : route.page === "usage" ? (
-    <UsagePage />
-  ) : route.page === "definitions" ? (
-    <DefinitionsPage />
   ) : route.page === "repos" ? (
     <ReposPage />
   ) : route.page === "repo" ? (
@@ -407,8 +373,6 @@ function Console({ me }: { me: Me }) {
     overviewTo: (closed ? "" : "overview") + homeSearch,
     setup: !closed && onboarding.loaded ? onboarding.code : undefined,
     starting,
-    preview,
-    needsYou: preview ? undefined : attention,
   };
 
   return (
@@ -428,7 +392,7 @@ function Console({ me }: { me: Me }) {
         <aside className={cn("bg-sidebar text-sidebar-foreground border-sidebar-border sticky top-0 hidden h-dvh border-r lg:block", shell.sidebar)}>
           <SidebarContent {...sidebar} />
         </aside>
-        <MobileTopBar billing={billing.data} needsYou={sidebar.needsYou} homeTo={preview ? sidebar.overviewTo : ""} onOpenNav={() => setNavOpen(true)} />
+        <MobileTopBar billing={billing.data} homeTo={sidebar.overviewTo} onOpenNav={() => setNavOpen(true)} />
         <NavSheet {...sidebar} open={navOpen} onOpenChange={setNavOpen} />
         <main id="main" tabIndex={-1} className="min-w-0 flex-1 outline-none">
           {/* While the card shows, `--nudge-room` is its room, for a bar stuck to the window's foot to rise above it. */}
@@ -452,7 +416,7 @@ function Console({ me }: { me: Me }) {
                 {/* Account shows the email's status itself; Get started keeps the first session to its steps. */}
                 <AccountEmailNotices me={me} hideVerify={starting || route.page === "account"} />
                 {route.tabs === "integrations" && !starting && <IntegrationsHeader active={path} />}
-                {/* Tabs inside one agent or repository keep the page mounted. */}
+                {/* Tabs inside one session or repository keep the page mounted. */}
                 <PageErrorBoundary key={pageKey}>
                   {route.page !== "billing" && billing.error && !billing.data && <ErrorAlert error={billing.error} />}
                   <PageNameContext value={setPageName}>
@@ -465,8 +429,8 @@ function Console({ me }: { me: Me }) {
         </main>
         {/* Once Get started is closed: use camelRun from a coding tool. Over the page's bottom-right corner, on desktop
             only; the page keeps room at its foot so nothing stays under it. Its frame lays out like the page, so the card
-            ends where the page's column does, and lets clicks through to the page everywhere but the card. The
-            preview's Home sits it out: that page already offers the same beside its tabs. */}
+            ends where the page's column does, and lets clicks through to the page everywhere but the card.
+            Home sits it out: that page already offers the same beside its tabs. */}
         <div data-slot="mcp-nudge-frame" className="pointer-events-none fixed inset-x-0 bottom-6 z-40 hidden lg:flex">
           <div className={shell.sidebar} />
           <div className={cn("min-w-0 flex-1", shell.gutters)}>

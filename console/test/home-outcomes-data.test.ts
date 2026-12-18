@@ -1,6 +1,5 @@
 import "./use-v2-client";
-import { createRequire } from "node:module";
-import { cleanup, renderHook, waitFor } from "@testing-library/react";
+import { cleanup, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { Goal } from "@/lib/client/types";
 import { rangeWindow } from "@/lib/home-state";

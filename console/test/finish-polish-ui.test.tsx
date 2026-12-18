@@ -1,12 +1,11 @@
 import "./use-v2-client";
 import { createRequire } from "node:module";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterAll, afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import { CreditRow } from "@/components/billing-banner";
 import { Money } from "@/components/money";
 import { TableHead } from "@/components/ui/table";
-import { consumePreview } from "@/lib/preview";
 import { App } from "@/main";
 import { waitForDrawerFocus } from "./drawer-fixtures";
 
@@ -16,7 +15,6 @@ const me = {
   accountId: "maya", tenantId: "shop", tenant: "shop", name: "Maya", email: "maya@example.com",
   team: { id: "shop", name: "North Store", role: "admin" }, tier: "pro", busyAgents: { active: 2, limit: 25 },
 };
-const previewKey = "camelrun.preview:maya";
 const billing = {
   balanceUsd: 42, monthlyCapUsd: 100, monthSpendUsd: 12, busyAgents: { busy: 2, limit: 25 }, usage: [], recent: [],
 };
@@ -37,47 +35,27 @@ afterEach(() => {
   localStorage.clear();
   sessionStorage.clear();
   history.replaceState(null, "", "/console/");
-  consumePreview(me);
 });
 afterAll(waitForDrawerFocus);
 
-it.each([false, true])("keeps both table head faces and marks the document for preview=%s", preview => {
-  localStorage.setItem(previewKey, preview ? "new-console" : "off");
-  document.documentElement.toggleAttribute("data-preview", !preview);
-  consumePreview(me);
-  expect(document.documentElement.hasAttribute("data-preview")).toBe(preview);
+it("uses sentence-case Figtree for column headings", () => {
   render(<table><thead><tr><TableHead>Failed runs</TableHead></tr></thead></table>);
   const head = screen.getByRole("columnheader", { name: "Failed runs" });
-  expect(head.style.fontFamily).toMatch(/^"?Silkscreen"?, monospace$/);
+  expect(head.style.fontFamily).toBe("");
   expect([...head.classList]).toEqual(expect.arrayContaining([
-    "uppercase", "preview:!font-sans", "preview:text-xs/4", "preview:font-medium",
-    "preview:normal-case", "preview:tracking-normal",
+    "font-sans", "text-xs/4", "font-medium", "normal-case", "tracking-normal",
   ]));
-});
-
-it.each(["on", "off"])("updates the document when saving preview=%s fails", async value => {
-  const saved = value === "on" ? "off" : "new-console";
-  localStorage.setItem(previewKey, saved);
-  consumePreview(me);
-  expect(document.documentElement.hasAttribute("data-preview")).toBe(value === "off");
-  vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new Error("Storage blocked"); });
-  history.replaceState(null, "", "/console/usage?preview=" + value);
-  const ready = vi.fn();
-  consumePreview(me, ready);
-  await waitFor(() => expect(ready).toHaveBeenCalledOnce());
-  expect(document.documentElement.hasAttribute("data-preview")).toBe(value === "on");
-  expect(localStorage.getItem(previewKey)).toBe(saved);
 });
 
 it("uses the same tabular money face for inline amounts and the sidebar credit", () => {
   render(<><Money usd={3.5} /><CreditRow billing={billing} /></>);
   const credit = screen.getByRole("link", { name: "Credit $42.00" });
   for (const amount of [screen.getByText("$3.50"), within(credit).getByText("$42.00")]) {
-    expect([...amount.classList]).toEqual(expect.arrayContaining(["font-mono", "preview:font-sans", "tabular-nums"]));
+    expect([...amount.classList]).toEqual(expect.arrayContaining(["font-sans", "tabular-nums"]));
   }
 });
 
-function start(path: string, preview = true, query?: (sql: string) => object[]) {
+function start(path: string, query?: (sql: string) => object[]) {
   const responses: Record<string, unknown> = {
     me, billing, "me/v1-migration": { notice: null },
     agents: { agents: [], failures24h: { agents: 0, runs: 0 } },
@@ -96,7 +74,6 @@ function start(path: string, preview = true, query?: (sql: string) => object[]) 
     }
     throw new Error("Unexpected request " + url);
   }));
-  localStorage.setItem(previewKey, preview ? "new-console" : "off");
   history.replaceState({ consoleIndex: 0 }, "", "/console/" + path);
   render(<App />);
 }
@@ -113,22 +90,14 @@ it.each(["account", "billing"])("places Search above Back to console and opens Q
   expect(dialog.getByRole("combobox")).toBeTruthy();
 });
 
-it.each(["Account", "Billing"])("leaves Search out of %s settings outside the preview", async title => {
-  start("settings/" + title.toLowerCase(), false);
-  await screen.findByRole("heading", { name: title, level: 1 }, loaded);
-  const sidebar = within(screen.getByRole("complementary"));
-  expect(sidebar.getByRole("link", { name: "Back to console" })).toBeTruthy();
-  expect(sidebar.queryByRole("button", { name: /^Search/ })).toBeNull();
-});
-
-it.each([true, false])("identifies the signed-in person and team in Profile for preview=%s", async preview => {
-  start("settings/account", preview);
+it("identifies the signed-in person and team in Profile", async () => {
+  start("settings/account");
   const profile = within(await screen.findByRole("region", { name: "Profile" }, loaded));
   const labels = profile.getAllByRole("term").map(term => term.textContent);
-  expect(labels.slice(0, 2)).toEqual(preview ? ["Email", "Team"] : ["Name", "Email"]);
-  expect(labels).not.toContain(preview ? "Name" : "Team");
+  expect(labels.slice(0, 2)).toEqual(["Email", "Team"]);
+  expect(labels).not.toContain("Name");
   expect(profile.getByText("Email").nextElementSibling?.textContent).toContain(me.email);
-  expect(profile.getByText(preview ? "Team" : "Name").nextElementSibling?.textContent).toBe(preview ? me.team.name : me.name);
+  expect(profile.getByText("Team").nextElementSibling?.textContent).toBe(me.team.name);
 });
 
 const issueKey = "tool:timeout:create_refund";
@@ -173,7 +142,7 @@ function startHome(path: string) {
   record("k", "Lee", "lookup", "not_found", "failed");
   // These runs ended in range, but their last errors predate the Issues window.
   for (const id of ["l", "m"]) record(id, id, "send_email", "rate_limit", "failed", new Date(dec(10, 23)).toISOString());
-  start(path, true, sql => db.prepare(sql).all());
+  start(path, sql => db.prepare(sql).all());
 }
 
 const drawer = (key: string) => new URLSearchParams(location.search).get(key);

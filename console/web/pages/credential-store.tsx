@@ -10,7 +10,6 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Table, TableBody, TableCell, TableFrame, TableHead, TableHeader, TableMeta, TableName, TableRow } from "@/components/ui/table";
 import { api, ApiError, useApi } from "@/lib/api";
 import { formatDateTime } from "@/lib/format";
-import { usePreview } from "@/lib/preview";
 
 // The public metadata shared by the native credential and vendor vault lists and detail views.
 interface Entry {
@@ -58,7 +57,6 @@ export function CredentialsPage() {
 }
 
 function Collection({ store, vault, openVault }: Target & { openVault: (row: Entry) => void }) {
-  const preview = usePreview();
   const native = store === "native";
   const anthropic = store === "anthropic";
   const kind = native || vault ? "credential" : "vault";
@@ -72,9 +70,7 @@ function Collection({ store, vault, openVault }: Target & { openVault: (row: Ent
   const next = data?.next ?? data?.next_page ?? (data?.has_more ? data.last_id : undefined);
   return <>
     <TabIntro action={<Button onClick={() => edit({ action: "Create" })}><Plus />Create {kind}</Button>}>
-      {native ? preview
-        ? "Attach these by name to an agent or a session. Values stay hidden after saving."
-        : "Attach these by name in agent settings or in a definition. Values stay hidden after saving."
+      {native ? "Attach these by name to an agent or a session. Values stay hidden after saving."
         : vault ? "Sessions using this vault can use its credentials." : "Use a vault ID to share credentials with sessions."}
     </TabIntro>
     <ErrorAlert error={error} />
@@ -121,16 +117,15 @@ function Collection({ store, vault, openVault }: Target & { openVault: (row: Ent
   </>;
 }
 
-function auditScope(scope?: string, preview = false) {
-  if (preview && scope?.startsWith("agent:")) return `session ${scope.slice("agent:".length)}`;
-  if (preview && scope?.startsWith("definition:")) return `agent ${scope.slice("definition:".length)}`;
+function auditScope(scope?: string) {
+  if (scope?.startsWith("agent:")) return `session ${scope.slice("agent:".length)}`;
+  if (scope?.startsWith("definition:")) return `agent ${scope.slice("definition:".length)}`;
   return scope;
 }
 
 function Editor({ store, vault, row, action, close, saved }: Target & {
   row?: Entry; action: Action; close: () => void; saved: () => void;
 }) {
-  const preview = usePreview();
   const native = store === "native";
   const anthropic = store === "anthropic";
   const kind = native || vault ? "credential" : "vault";
@@ -221,7 +216,7 @@ function Editor({ store, vault, row, action, close, saved }: Target & {
           {detail.data.rotatedAt && <p>Last rotated {formatDateTime(detail.data.rotatedAt)}</p>}
         </div>}
         {audit.data && <div><p className="font-medium">Recent activity</p>
-          {audit.data.events.map(e => <p key={e.id}>{formatDateTime(e.at)} · {e.action} {auditScope(e.scope, preview)}</p>)}
+          {audit.data.events.map(e => <p key={e.id}>{formatDateTime(e.at)} · {e.action} {auditScope(e.scope)}</p>)}
         </div>}
       </> : <form onSubmit={submit} className="grid gap-3">
         {destructive && <p>Anything using this {kind} will lose access. This cannot be undone.</p>}

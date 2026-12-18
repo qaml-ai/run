@@ -1,7 +1,7 @@
 import { createRequire } from "node:module";
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { useAgentIndex, useAgentSearch } from "@/lib/agent-index";
+import { useAgentIndex } from "@/lib/agent-index";
 import { useSessionEvents } from "@/lib/client/sessions";
 import { selectApi } from "@/lib/client/api";
 import type {
@@ -269,7 +269,7 @@ it("shares the shell index and its account counts across session subscribers", a
   expect(fetcher.mock.calls[0][0]).toBe("/console/v3/sessions?limit=200&order=recent");
 });
 
-it("walks the shared index and normalizes cursors and search results", async () => {
+it("walks the shared index and normalizes cursors and session fields", async () => {
   const head = {
     ...sessionPage, sessions: Array.from({ length: 200 }, (_, i) => ({ ...session, id: "s" + i })),
     total: 201, nextCursor: "pg+/=", complete: false,
@@ -281,13 +281,9 @@ it("walks the shared index and normalizes cursors and search results", async () 
   const { result } = renderHook(() => useSessionIndex({ enabled: true }));
   await waitFor(() => expect(result.current.data?.complete).toBe(true));
   expect(result.current.data?.sessions).toHaveLength(201);
-  expect(result.current.data?.sessions.at(-1)).toMatchObject({ state: "idle", handedOff: true });
+  expect(result.current.data?.sessions.at(-1)).toMatchObject({ agent: "support", state: "idle", handedOff: true });
   const path = "/console/v3/sessions?limit=200&order=recent";
   expect(fetcher.mock.calls.map(([url]) => url)).toEqual([path, path, path + "&cursor=pg%2B%2F%3D"]);
-  reply(tail);
-  const search = renderHook(() => useAgentSearch(" ticket/1 ", true));
-  await waitFor(() => expect(search.result.current.agents?.[0]).toMatchObject({ definition: "support", handedOff: true }));
-  expect(fetcher.mock.calls.at(-1)?.[0]).toBe(path + "&prefix=ticket%2F1");
 });
 
 it("maps run filters and scope, including false, and passes opaque cursors intact", async () => {

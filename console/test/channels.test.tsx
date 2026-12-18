@@ -1,4 +1,3 @@
-import "./use-old-console";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
@@ -78,7 +77,7 @@ async function openTelegramForm(options?: Options) {
   fireEvent.change(sheet.getByLabelText("Bot token"), { target: { value: "123456789:AAbbccddeeffgghhiijj" } });
   // This account has a definition, so the person chooses what answers.
   await userEvent.click(sheet.getByLabelText("Answers with"));
-  await userEvent.click(await screen.findByRole("option", { name: /^No definition/ }));
+  await userEvent.click(await screen.findByRole("option", { name: /^Default model only/ }));
   return { requests, sheet, create: sheet.getByRole<HTMLButtonElement>("button", { name: "Add channel" }) };
 }
 

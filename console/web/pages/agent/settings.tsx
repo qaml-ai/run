@@ -15,6 +15,7 @@ import { Input } from "@/components/ui/input";
 import { EmptyCell, RefLink } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
 import { ApiError, useApi, type AccountSettings, type AgentDetail } from "@/lib/api";
+import { agentPath } from "@/lib/config-changes";
 import { FOLLOW_DEFAULT, useAccountDefault } from "@/lib/default-model";
 import { formatDate } from "@/lib/format";
 import { providerName } from "@/lib/providers";
@@ -35,7 +36,7 @@ const amountText = (value: number) => (Number.isInteger(value) ? String(value) :
 export function AgentSettings({ agent, draft, onDraftChange, onSaved, onClear, onDelete }: {
   agent: AgentDetail;
   draft: SettingsDraft;
-  /** The agent page's state setter: saves reconcile against the latest draft, not the one they started from. */
+  /** The session page's state setter: saves reconcile against the latest draft, not the one they started from. */
   onDraftChange: Dispatch<SetStateAction<SettingsDraft>>;
   onSaved: () => Promise<unknown>;
   onClear: () => void;
@@ -114,7 +115,7 @@ export function AgentSettings({ agent, draft, onDraftChange, onSaved, onClear, o
         >
           {agent.definition && (
             <p className="text-muted-foreground text-[13px]/5">
-              Started from the <RefLink to={`definitions?edit=${encodeURIComponent(agent.definition)}`}>{agent.definition}</RefLink> definition.
+              Started from the <RefLink to={agentPath(agent.definition)}>{agent.definition}</RefLink> definition.
               Changes here apply to this agent only.
             </p>
           )}
@@ -294,7 +295,7 @@ export function AgentSettings({ agent, draft, onDraftChange, onSaved, onClear, o
                   {error
                     ?? (waitForRun
                       ? waiting
-                        ? <>The model and helper agent spend limit can only change between runs. Save comes back when this run ends. It's waiting for your {waitsOn} in <Link to={`agents/${agent.id}`} className="font-medium underline underline-offset-4">Chat</Link>.</>
+                        ? <>The model and helper agent spend limit can only change between runs. Save comes back when this run ends. It's waiting for your {waitsOn} in <Link to={`sessions/${agent.id}`} className="font-medium underline underline-offset-4">Chat</Link>.</>
                         : `${agent.key} is running. The model and helper agent spend limit can only change between runs; Save comes back when this run ends.`
                       : invalid
                         ? "Fix the field marked above to save."
@@ -343,7 +344,7 @@ export function AgentSettings({ agent, draft, onDraftChange, onSaved, onClear, o
               <Detail label="Repository">
                 {agent.repoId ? (
                   <span className="flex min-w-0 flex-wrap items-baseline gap-x-1.5">
-                    <Link to={`agents/${agent.id}/files`} className="underline underline-offset-4">Open files</Link>
+                    <Link to={`sessions/${agent.id}/files`} className="underline underline-offset-4">Open files</Link>
                     <span className="text-muted-foreground font-mono text-xs/5">{branchName(agent.branch || "refs/heads/main")}</span>
                   </span>
                 ) : <EmptyCell label="None yet" />}

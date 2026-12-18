@@ -48,7 +48,6 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import type { BuiltinSuite, Model } from "@/lib/api";
 import { formatTokens, formatUsd, formatUsdPrecise } from "@/lib/format";
 import { STATUS, agentStatus, planLabel, runStatus } from "@/lib/status";
-import { usePreview } from "@/lib/preview";
 import { cn, lazyNamed, PIXEL_STYLE } from "@/lib/utils";
 
 const GalleryCharts = lazyNamed(() => import("./dev-gallery-charts"), "GalleryCharts");
@@ -58,7 +57,6 @@ const GalleryCharts = lazyNamed(() => import("./dev-gallery-charts"), "GalleryCh
  * It follows the system color scheme like the console, with a switch to force light or dark.
  */
 export function DevGallery() {
-  const preview = usePreview();
   const [theme, setTheme] = useState<"system" | "light" | "dark">("system");
   useEffect(() => {
     if (theme === "system") {
@@ -92,11 +90,9 @@ export function DevGallery() {
           <HelpSection />
           <HeaderSection />
           <SurfaceSection />
-          {preview && (
-            <Section id="charts" title="Charts">
-              <Suspense fallback={null}><GalleryCharts /></Suspense>
-            </Section>
-          )}
+          <Section id="charts" title="Charts">
+            <Suspense fallback={null}><GalleryCharts /></Suspense>
+          </Section>
           <SettingsGallerySection />
           <EmptySection />
           <SecretSection />
@@ -507,7 +503,7 @@ function HeaderSection() {
           }
           meta={[
             <span key="model" className="font-mono text-xs/5">anthropic/claude-sonnet-4-5</span>,
-            <span key="def">from <RefLink to="definitions?edit=support-agent">support-agent</RefLink></span>,
+            <span key="def">from <RefLink to="agents/support-agent">support-agent</RefLink></span>,
           ]}
           tabs={
             <LinkTabs
@@ -610,7 +606,7 @@ function SurfaceSection() {
                 </TableCell>
                 <TableCell><Status status={agentStatus(agent)} /></TableCell>
                 <TableCell className="text-muted-foreground font-mono text-xs">{agent.model}</TableCell>
-                <TableCell>{agent.definition ? <RefLink to={`definitions?edit=${agent.definition}`}>{agent.definition}</RefLink> : <EmptyCell />}</TableCell>
+                <TableCell>{agent.definition ? <RefLink to={`agents/${agent.definition}`}>{agent.definition}</RefLink> : <EmptyCell />}</TableCell>
                 <TableCell numeric className="text-muted-foreground"><RelativeTime value={Date.now() - agent.ago} /></TableCell>
                 <TableCell className="text-right">
                   <RowMenu label={`Actions for ${agent.key}`} items={[

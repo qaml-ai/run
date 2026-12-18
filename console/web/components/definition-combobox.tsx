@@ -1,7 +1,6 @@
 import { useMemo, useState } from "react";
 import { Combobox } from "@base-ui/react/combobox";
 import { Check, ChevronsUpDown, Search } from "lucide-react";
-import { usePreview } from "@/lib/preview";
 import { cn, PIXEL_STYLE } from "@/lib/utils";
 
 /** One row of a `DefinitionCombobox`. */
@@ -62,10 +61,8 @@ export function DefinitionCombobox({
   "aria-invalid"?: boolean;
   "aria-describedby"?: string;
 }) {
-  // The new console's preview calls definitions agents.
-  const preview = usePreview();
-  searchPlaceholder ??= preview ? "Search agents" : "Search definitions";
-  label ??= preview ? "Agents" : "Definitions";
+  searchPlaceholder ??= "Search agents";
+  label ??= "Agents";
   const [query, setQuery] = useState("");
   const groups = useMemo<OptionGroup[]>(() => {
     const out: OptionGroup[] = [];

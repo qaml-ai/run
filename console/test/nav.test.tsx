@@ -1,21 +1,22 @@
 import { cleanup, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import { SidebarContent } from "../web/components/app-sidebar";
-import { MainNav, SettingsNav } from "../web/components/console-nav";
-import { BUILD_NAV, SETTINGS_ITEM, SETTINGS_NAV, WATCH_NAV, documentTitle, inviteToken, redirectFor, routeFor, type Route } from "../web/lib/nav";
+import { MainNav, MAIN_NAV } from "../web/components/main-nav";
+import { SettingsNav } from "../web/components/console-nav";
+import { BUILD_NAV, SETTINGS_ITEM, SETTINGS_NAV, documentTitle, inviteToken, redirectFor, routeFor, type Route } from "../web/lib/nav";
 import { codeSteps } from "../web/lib/onboarding";
 
 afterEach(() => cleanup());
 
 describe("v2 console navigation", () => {
   it("lists the main nav in two fixed groups", () => {
-    expect(WATCH_NAV.map(item => item.label)).toEqual(["Overview", "Agents", "Usage", "Experiments"]);
-    expect(BUILD_NAV.map(item => item.label)).toEqual(["API keys", "Models", "Definitions", "Repositories", "Integrations"]);
+    expect(MAIN_NAV.map(item => item.label)).toEqual(["Home", "Agents", "Sessions", "Experiments"]);
+    expect(BUILD_NAV.map(item => item.label)).toEqual(["API keys", "Models", "Repositories", "Integrations"]);
     expect(SETTINGS_NAV.map(item => item.label)).toEqual(["Billing", "Team", "Account"]);
     expect(SETTINGS_ITEM.label).toBe("Settings");
 
-    expect(WATCH_NAV.map(item => item.to)).toEqual(["", "agents", "usage", "experiments"]);
-    expect(BUILD_NAV.map(item => item.to)).toEqual(["api-keys", "models", "definitions", "repos", "integrations/channels"]);
+    expect(MAIN_NAV.map(item => item.to)).toEqual(["", "agents", "sessions", "experiments"]);
+    expect(BUILD_NAV.map(item => item.to)).toEqual(["api-keys", "models", "repos", "integrations/channels"]);
     expect(SETTINGS_NAV.map(item => item.to)).toEqual(["settings/billing", "settings/team", "settings/account"]);
     expect(SETTINGS_ITEM.to).toBe("settings/billing");
   });
@@ -23,20 +24,19 @@ describe("v2 console navigation", () => {
   it("routes every place, and unknown paths to not found", () => {
     const notFound = { page: "not-found", area: "console" } as const;
     const routes: Record<string, Omit<Route, "title">> = {
-      "": { page: "overview", area: "console", nav: "" },
-      overview: { page: "overview", area: "console", nav: "" },
+      "": { page: "home", area: "console", nav: "" },
+      overview: { page: "home", area: "console", nav: "" },
       start: { page: "start", area: "console", nav: undefined },
-      agents: { page: "agents", area: "console", nav: "agents" },
-      "agents/agt_1": { page: "agent", area: "console", nav: "agents", id: "agt_1", tab: undefined },
-      "agents/agt_1/runs": { page: "agent", area: "console", nav: "agents", id: "agt_1", tab: "runs" },
-      "agents/agt_1/files": { page: "agent", area: "console", nav: "agents", id: "agt_1", tab: "files" },
-      "agents/agt_1/schedules": { page: "agent", area: "console", nav: "agents", id: "agt_1", tab: "schedules" },
-      "agents/agt_1/settings": { page: "agent", area: "console", nav: "agents", id: "agt_1", tab: "settings" },
-      "agents/agt_1/nope": notFound,
-      "agents/agt_1/runs/x": notFound,
-      usage: { page: "usage", area: "console", nav: "usage" },
+      agents: { page: "agents-next", area: "console", nav: "agents" },
+      "sessions/agt_1": { page: "session", area: "console", nav: "sessions", id: "agt_1", tab: undefined },
+      "sessions/agt_1/runs": { page: "session", area: "console", nav: "sessions", id: "agt_1", tab: "runs" },
+      "sessions/agt_1/files": { page: "session", area: "console", nav: "sessions", id: "agt_1", tab: "files" },
+      "sessions/agt_1/schedules": { page: "session", area: "console", nav: "sessions", id: "agt_1", tab: "schedules" },
+      "sessions/agt_1/settings": { page: "session", area: "console", nav: "sessions", id: "agt_1", tab: "settings" },
+      "sessions/agt_1/nope": notFound,
+      "sessions/agt_1/runs/x": notFound,
+      usage: { page: "home", area: "console", nav: "" },
       experiments: { page: "experiments", area: "console", nav: "experiments" },
-      definitions: { page: "definitions", area: "console", nav: "definitions" },
       repos: { page: "repos", area: "console", nav: "repos" },
       "repos/repo_1": { page: "repo", area: "console", nav: "repos", id: "repo_1" },
       "repos/repo_1/history": { page: "repo", area: "console", nav: "repos", id: "repo_1", tab: "history" },
@@ -85,7 +85,7 @@ describe("v2 console navigation", () => {
       ["volumes/repo_123", "", "repos/repo_123"],
       ["inbox", "", "agents"],
       ["agents", "?show=needs-you", "agents?show=waiting"],
-      ["agents", "?show=needs-you&new=1", "agents?show=waiting&new=1"],
+      ["agents", "?show=needs-you&new=1", ""],
       ["workspaces", "", ""],
       ["computers", "", ""],
     ];
@@ -99,14 +99,14 @@ describe("v2 console navigation", () => {
 
     const currentPaths = [
       "models", "api-keys", "settings/models/extra",
-      "", "overview", "agents", "agents/agt_1/runs", "settings/billing", "settings/team",
+      "", "overview", "agents", "sessions/agt_1/runs", "settings/billing", "settings/team",
       "integrations/channels", "start", "nope", "constructor", "toString",
     ];
     for (const path of currentPaths) {
       expect(redirectFor(path, ""), `/console/${path}`).toBeUndefined();
     }
-    expect(redirectFor("agents", "?show=waiting")).toBeUndefined();
-    expect(redirectFor("agents/agt_1", "?show=needs-you")).toBeUndefined();
+    expect(redirectFor("agents", "?show=waiting")).toBe("");
+    expect(redirectFor("sessions/agt_1", "?show=needs-you")).toBeUndefined();
   });
 
   it("extracts and decodes a token from a single invite path segment", () => {
@@ -126,15 +126,14 @@ describe("v2 console navigation", () => {
     expect(documentTitle("agents")).toBe("Agents · camelRun");
     expect(documentTitle("repos")).toBe("Repositories · camelRun");
     expect(documentTitle("", true)).toBe("Get started · camelRun");
-    expect(documentTitle("")).toBe("Overview · camelRun");
+    expect(documentTitle("")).toBe("Home · camelRun");
     expect(documentTitle("api-keys")).toBe("API keys · camelRun");
     expect(documentTitle("models")).toBe("Models · camelRun");
     expect(documentTitle("settings/billing")).toBe("Billing · Settings · camelRun");
     expect(documentTitle("integrations/webhooks")).toBe("Webhooks · Integrations · camelRun");
-    expect(documentTitle("agents/agt_1/runs")).toBe("Agents · camelRun");
-    // Once the page has its name, a tab other than the first leads.
-    expect(documentTitle("agents/agt_1/runs", false, "support-triage")).toBe("Runs · support-triage · Agents · camelRun");
-    expect(documentTitle("agents/agt_1", false, "support-triage")).toBe("support-triage · Agents · camelRun");
+    expect(documentTitle("sessions/agt_1/runs")).toBe("Sessions · camelRun");
+    expect(documentTitle("sessions/agt_1/runs", false, "support-triage")).toBe("support-triage · Sessions · camelRun");
+    expect(documentTitle("sessions/agt_1", false, "support-triage")).toBe("support-triage · Sessions · camelRun");
     expect(documentTitle("repos/repo_1/history", false, "docs")).toBe("History · docs · Repositories · camelRun");
     expect(documentTitle("nope")).toBe("Page not found · camelRun");
   });
@@ -143,20 +142,19 @@ describe("v2 console navigation", () => {
     const link = (name: string) => screen.getByRole("link", { name: accessibleName => accessibleName === name });
 
     const main = render(<MainNav current="agents" overviewTo="" />);
-    expect(link("Overview").getAttribute("href")).toBe("/console/");
+    expect(link("Home").getAttribute("href")).toBe("/console/");
     expect(link("Agents").getAttribute("href")).toBe("/console/agents");
     expect(link("Agents").getAttribute("aria-current")).toBe("page");
-    expect(link("Usage").getAttribute("href")).toBe("/console/usage");
+    expect(link("Sessions").getAttribute("href")).toBe("/console/sessions");
     expect(link("Experiments").getAttribute("href")).toBe("/console/experiments");
-    expect(link("Usage").hasAttribute("aria-current")).toBe(false);
-    expect(link("Definitions").getAttribute("href")).toBe("/console/definitions");
+    expect(link("Sessions").hasAttribute("aria-current")).toBe(false);
     expect(link("Repositories").getAttribute("href")).toBe("/console/repos");
     expect(link("Integrations").getAttribute("href")).toBe("/console/integrations/channels");
     main.unmount();
 
     const overview = render(<MainNav current="" overviewTo="overview" />);
-    expect(link("Overview").getAttribute("href")).toBe("/console/overview");
-    expect(link("Overview").getAttribute("aria-current")).toBe("page");
+    expect(link("Home").getAttribute("href")).toBe("/console/overview");
+    expect(link("Home").getAttribute("aria-current")).toBe("page");
     overview.unmount();
 
     render(<SettingsNav current="settings/billing" teams />);

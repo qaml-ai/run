@@ -1,4 +1,3 @@
-import "./use-old-console";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { RepoBrowser } from "../web/components/repo-browser";
@@ -208,7 +207,7 @@ it("heads a repository with its ID and links the agents that use it", async () =
   expect(screen.getByText(repo.repoId)).toBeTruthy();
   expect(screen.getByRole("button", { name: "About repositories" })).toBeTruthy();
   const used = await screen.findByRole("link", { name: "support-agent" });
-  expect(used.getAttribute("href")).toMatch(/agents\/agt_1$/);
+  expect(used.getAttribute("href")).toMatch(/sessions\/agt_1$/);
 });
 
 it("uploads an agent's first files into the repository it makes for them", async () => {

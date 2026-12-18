@@ -7,7 +7,7 @@ import { navigate } from "@/lib/router";
 import { DefinitionSheet } from "@/pages/definitions";
 
 /**
- * Today's definition form, for making or editing an agent. The form reads the saved definition again before it saves,
+ * The form for creating or editing an agent reads the saved definition again before it saves,
  * so the agent here only fills its fields (model, instructions, tools, limits), which keep their names in the client.
  */
 const asDefinition = (agent: Agent) => agent as unknown as Definition;

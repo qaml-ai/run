@@ -35,7 +35,6 @@ for (const goalCount of [0, 10]) {
     vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(176);
     vi.spyOn(Date, "now").mockReturnValue(clock += 120_000);
     localStorage.setItem("camelrun:setup:test", "skipped");
-    localStorage.setItem("camelrun.preview:test", "new-console");
     history.replaceState(null, "", "/console/" + tab + "?range=30d");
     const goals = Array.from({ length: goalCount }, (_, i) => ({
       slug: "goal-" + i, name: "Goal " + i, session: "agt_" + i, enabled: true, matcher: { kind: "tool_call", tool: "test" },
