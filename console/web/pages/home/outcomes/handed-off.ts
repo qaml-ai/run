@@ -6,8 +6,7 @@ import type { Scope } from "./data";
 export type HandedOff = { runs: number; truncated: boolean };
 
 /** Runs a handoff ended, from one summary over the same scope as How runs ended's totals. Null when the API can't
- *  filter by handoff: it has to echo the filter back, so a count of every run is never passed off as handoffs. There is
- *  no daily split: analytics SQL has no handoff column. */
+ *  filter by handoff. Require the echoed filter so an unfiltered total never passes for a handoff count. */
 export async function readHandedOff(scope: Scope, signal?: AbortSignal): Promise<HandedOff | null> {
   const summary = await summarizeRuns({ ...scope, handedOff: true, groupBy: "model" }, signal);
   if (summary.scope.filters.handedOff !== true) return null;

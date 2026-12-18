@@ -30,7 +30,7 @@ Each record names the Analytics Engine fields and adds optional Iceberg-only str
 | `extra` | `double12`..`double20` | list of float64 (run_report_flush: `[itemCount]`; vm_boot: the phase ms; run events: `[vmBootMs, environmentWaitMs, firstToolMs, firstTokenMs]`) |
 | `actor`, `user_id` | (none) | Original actor and resolved end user at write time |
 | `goal_slug`, `goal_source`, `goal_hits` | (none) | Goal identity and source on a hit, JSON summary on an indexed run (1,024 UTF-8 bytes) |
-| `event_name`, `event_id`, `event_properties` | (none) | Customer event name, stored ID and JSON properties (2,048 UTF-8 bytes) |
+| `event_name`, `event_id`, `event_properties` | (none) | Customer event name, stored ID and JSON properties (2,048 UTF-8 bytes). On `run_indexed`, the name holds the handoff marker and properties hold the plain-text title. |
 
 The Worker redacts recognized credentials and email addresses and scrubs control characters from properties
 before clipping. Clipped JSON may be incomplete. Use opaque identifiers and keep sensitive data out of events.

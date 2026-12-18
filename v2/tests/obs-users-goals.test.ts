@@ -83,11 +83,11 @@ test("run_indexed sends the stored title and only session-approved handoffs once
   const report = { runId: "r", status: "completed" as const, at: 2, endedAt: 2, seq: 2,
     terminalHandoff: { tool: "transfer", callId: "c", at: 2 } };
   applyRunReportsSync(tenant, "ours", "a", [
-    { runId: "r", status: "running", at: 1, seq: 1, title: "Help\nme@example.org" },
+    { runId: "r", status: "running", at: 1, seq: 1, title: "Help\nme@example.org \u009bA\u202eB\u2066C\u2067D\u2068E\u2069F cr_live_dummy" },
     report, report, { ...report, runId: "other", terminalHandoff: { ...report.terminalHandoff, tool: "other" } },
   ], undefined)();
   assert.deepEqual(records.map(r => [r.event, r.event_name, r.event_properties]), [
-    ["run_indexed", "handoff", "Help [redacted]"], ["run_indexed", "standard", ""],
+    ["run_indexed", "handoff", "Help [redacted]  A B C D E F [redacted]"], ["run_indexed", "standard", ""],
   ]);
 });
 

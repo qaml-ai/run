@@ -16,6 +16,10 @@ FROM runs WHERE handoff GROUP BY 1 ORDER BY 1
 false when the indexed run had none. `runs.title` is the scrubbed title or NULL
 if missing. Both come from the first terminal index snapshot. Older rows and
 runs awaiting that snapshot have NULL for both. Counts exclude unknowns.
+A confirmed handoff wins if duplicate snapshots disagree. Unknown markers
+alone yield NULL. The console's daily `handedOff=false` filter selects only
+known non-handoffs. It excludes NULL, so daily counts can fall below index
+totals for older runs or while snapshots arrive.
 The date comes from the terminal event, whose original `status` is unchanged.
 
 ## Count failures
@@ -108,9 +112,9 @@ for recent decisions with current aliases.
 
 `actor` is the raw identity. `user_id` is the tenant's linked `userId` at write time, or the actor itself
 when unlinked. Iceberg history survives alias changes, user purges and agent deletion. Use `query_runs`
-for current aliases. In `runs`, `user_id` and `goal_hits` come from the first terminal `run_indexed`
+for current aliases. In `runs`, `user_id`, `goal_hits`, `title` and `handoff` come from the first terminal `run_indexed`
 snapshot. They can be null on older runs or while indexing catches up. Later hits appear in `outcomes`.
-JSON strings in `goal_hits` and `event_properties` may be clipped. See [long-term analytics](ANALYTICS_LONG_TERM.md).
+JSON strings in `runs.goal_hits` and `events.event_properties` may be clipped. See [long-term analytics](ANALYTICS_LONG_TERM.md).
 
 ## Limits and SQL subset
 

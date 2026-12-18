@@ -340,6 +340,22 @@ test("guardAndRewriteSql allows OAuth spend expressions while keeping free-form 
 
 const dailyHandoffs = { sql: "SELECT DATE_TRUNC('day', ts) AS day, COUNT(*) AS handoffs FROM runs WHERE handoff GROUP BY 1 ORDER BY 1" };
 
+test("a confirmed handoff wins across snapshots and unrecognized markers stay unknown", async t => {
+  const authToken = crypto.randomUUID();
+  const basin = await startBasinSqlStandin({ authToken });
+  t.after(() => basin.close());
+  const env = { BASIN_SQL_ENDPOINT: basin.url, BASIN_SQL_WAREHOUSE: basin.warehouse, BASIN_SQL_AUTH_TOKEN: authToken };
+  const markers = [["handoff", "standard"], ["", "handoff"], ["", "standard"], ["unknown"], [null]];
+  basin.ingestRuns(markers.flatMap((names, i) => {
+    const run = { tenant_id: "ours", agent_id: "agt_1", run_id: String(i), ts: "2026-12-18T12:00:00.000Z" };
+    return [{ ...run, event: "run_completed" }, ...names.map(event_name => ({ ...run, event: "run_indexed", event_name }))];
+  }));
+  const result = await executeAnalyticsSql(env, "ours", { sql: "SELECT handoff FROM runs ORDER BY run_id" },
+    { defaultSchemaVersion: "v3" });
+  // SQLite returns 1 and 0 for boolean expressions.
+  assert.deepEqual(result.rows.map(row => row.handoff), [1, 1, 0, null, null]);
+});
+
 test("v3 counts handoffs beyond the console index walk and leaves old snapshots unknown", async t => {
   const authToken = crypto.randomUUID();
   const basin = await startBasinSqlStandin({ authToken });

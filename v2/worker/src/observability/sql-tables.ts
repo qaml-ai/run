@@ -71,7 +71,8 @@ export function tenantLeaf(spec: SqlTableSpec, columns: readonly string[], tenan
   const snapshots = `(SELECT ${keys}, user_id, goal_hits, event_properties, event_name FROM ${spec.physicalName} WHERE ${tenant} AND event = 'run_indexed')`;
   return `(SELECT ${columns.map(c => project(c, indexedColumn(c) ? "i." : "r.")).join(", ")} FROM ${terminal} AS r
     LEFT JOIN (SELECT ${keys}, MAX(user_id) AS user_id, MAX(goal_hits) AS goal_hits,
-                      NULLIF(MAX(event_properties), '') AS title, NULLIF(MAX(event_name), '') = 'handoff' AS handoff
+                      NULLIF(MAX(event_properties), '') AS title,
+                      MAX(CASE WHEN event_name = 'handoff' THEN 1 WHEN event_name = 'standard' THEN 0 END) = 1 AS handoff
                FROM ${snapshots} AS snapshots GROUP BY ${keys}) AS i
     ON ${all ? "r.tenant_id = i.tenant_id AND " : ""}r.agent_id = i.agent_id AND r.run_id = i.run_id)`;
 }

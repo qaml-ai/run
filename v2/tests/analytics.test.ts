@@ -346,4 +346,7 @@ test("pipeline alone scrubs event properties before clipping complete UTF-8 char
     eventProperties: "😀".repeat(510) + " a@example.org" });
   assert.equal(p.sent[1]!.goal_hits, "x" + "😀".repeat(255));
   assert.equal(p.sent[1]!.event_properties, "😀".repeat(510) + " [redact");
+  const json = JSON.stringify({ text: "keep\u009b\u202e" });
+  recordCamelRunAnalytics(env, { ...input, eventProperties: json });
+  assert.equal(p.sent[2]!.event_properties, json);
 });

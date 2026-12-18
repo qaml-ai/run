@@ -45,7 +45,8 @@ export function runDays(q: Wire.RunQuery) {
   const day = dayCase(window);
   if (!day) return;
   // A confirmed handoff counts as completed even if the terminal event recorded a failure.
-  const status = q.handedOff ? "'completed'" : "status";
+  const status = q.handedOff === undefined ? "CASE WHEN handoff = TRUE THEN 'completed' ELSE status END"
+    : q.handedOff ? "'completed'" : "status";
   const filters = where(window, {
     session_id: q.session, agent: q.agent, user_id: q.personId, actor: q.actor,
     model: q.model, config_hash: q.configHash, error_code: q.errorCode,
@@ -69,6 +70,7 @@ export function runDays(q: Wire.RunQuery) {
     WHERE ${filters}
     ${q.handedOff === undefined ? "" : q.handedOff ? "AND handoff = TRUE" : "AND handoff = FALSE"}
     ${q.handedOff && q.errorCode ? "AND 1 = 0" : ""}
+    ${q.handedOff === undefined && q.errorCode ? "AND (handoff IS NULL OR handoff = FALSE)" : ""}
     ${q.goalHit === undefined ? "" : q.goalHit ? "AND hits IS NOT NULL" : "AND hits IS NULL"}
     ${q.tool ? "AND matched > 0" : ""}
     GROUP BY 1`;
