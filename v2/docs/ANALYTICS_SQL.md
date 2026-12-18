@@ -5,6 +5,19 @@ Hosted MCP `query_sql` and `POST /v2/analytics/sql` accept the same JSON object.
 A tenant API key needs `agent:read`. OAuth sessions can read spend within their tenant.
 Prefer `query_runs` for live run metadata and `query_issues` for the grouped inbox.
 
+## Count handoffs by UTC day
+
+```sql
+SELECT DATE_TRUNC('day', ts) AS day, COUNT(*) AS handoffs
+FROM runs WHERE handoff GROUP BY 1 ORDER BY 1
+```
+
+`runs.handoff` is true when the session accepted a terminal handoff receipt,
+false when the indexed run had none. `runs.title` is the scrubbed title or NULL
+if missing. Both come from the first terminal index snapshot. Older rows and
+runs awaiting that snapshot have NULL for both. Counts exclude unknowns.
+The date comes from the terminal event, whose original `status` is unchanged.
+
 ## Count failures
 
 This request counts failed tool calls by tool, including retries and failures the run recovered from.
@@ -81,7 +94,7 @@ authenticated tenant ID. Each reference has its own filter, including references
 
 | Table | What one row means | Columns |
 | --- | --- | --- |
-| `runs` | A terminal run event (`run_completed`, `run_failed`, `run_cancelled`) | `schema_version`, `ts`, `event`, `tenant_id`, `agent_id`, `run_id`, `status`, `model`, `error_code`, `error_summary`, `definition_slug`, `billing_mode`, `boot_source`, `sandbox_size`, `isolate_first`, `object_first`, `config_hash`, `duration_ms`, `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `cost_usd`, `vm_ms`, `tool_call_count`, `files_changed_count`, `image_count`, `agent_ms`, `extra`, `actor`, `user_id`, `goal_hits` |
+| `runs` | A terminal run event (`run_completed`, `run_failed`, `run_cancelled`) | `schema_version`, `ts`, `event`, `tenant_id`, `agent_id`, `run_id`, `status`, `model`, `error_code`, `error_summary`, `definition_slug`, `billing_mode`, `boot_source`, `sandbox_size`, `isolate_first`, `object_first`, `config_hash`, `duration_ms`, `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `cost_usd`, `vm_ms`, `tool_call_count`, `files_changed_count`, `image_count`, `agent_ms`, `extra`, `actor`, `user_id`, `goal_hits`, `title`, `handoff` |
 | `calls` | A model attempt or tool call, with retries linked by `retry_of` | `schema_version`, `record_id`, `ts`, `tenant_id`, `agent_id`, `run_id`, `call_id`, `parent_call_id`, `retry_of`, `attempt`, `call_kind`, `provider`, `model`, `tool_name`, `started_at`, `ended_at`, `duration_ms`, `ok`, `error_layer`, `error_category`, `error_retryable`, `error_raw_code`, `error_summary`, `stop_reason`, `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `cost_usd`, `cost_estimate_usd`, `cost_status`, `billing_mode`, `actor`, `user_id`, `config_hash`, `definition_slug` |
 | `errors` | A recorded failure in the API, admission, model, tool, harness or delivery layer | `schema_version`, `record_id`, `ts`, `tenant_id`, `agent_id`, `run_id`, `call_id`, `issue_key`, `layer`, `category`, `retryable`, `raw_code`, `provider_error`, `error_summary`, `tool_name`, `provider`, `model`, `recovered`, `run_status`, `actor`, `user_id`, `config_hash`, `definition_slug` |
 | `admission_events` | An admission decision or queue event | `schema_version`, `ts`, `event`, `tenant_id`, `agent_id`, `run_id`, `status`, `actor`, `user_id`, `model`, `error_code`, `error_summary`, `duration_ms`, `extra` |

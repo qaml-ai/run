@@ -20,12 +20,12 @@ function dayCase({ since, until }: Bounds) {
   return expression + " END AS day";
 }
 
-function where(window: Bounds, fields: Record<string, string | undefined>, statuses?: string) {
+function where(window: Bounds, fields: Record<string, string | undefined>, statuses?: string, status = "status") {
   const clauses = [timeFilter(window)];
   for (const [column, value] of Object.entries(fields)) {
     if (value !== undefined) clauses.push(column + " = " + literal(value));
   }
-  if (statuses) clauses.push("status IN (" + statuses.split(",").map(literal).join(", ") + ")");
+  if (statuses) clauses.push(status + " IN (" + statuses.split(",").map(literal).join(", ") + ")");
   return clauses.join(" AND ");
 }
 
@@ -44,16 +44,18 @@ export function runDays(q: Wire.RunQuery) {
   const window = { since: q.since, until: q.until + 1 };
   const day = dayCase(window);
   if (!day) return;
+  // A confirmed handoff counts as completed even if the terminal event recorded a failure.
+  const status = q.handedOff ? "'completed'" : "status";
   const filters = where(window, {
     session_id: q.session, agent: q.agent, user_id: q.personId, actor: q.actor,
     model: q.model, config_hash: q.configHash, error_code: q.errorCode,
-  }, q.status);
+  }, q.status, status);
   // Aggregate before joining so multiple calls or goals cannot multiply the run counts or spend.
   const toolMatch = q.tool ? `, COUNT(CASE WHEN tool_name = ${literal(q.tool)} THEN 1 END) AS matched` : "";
   return `SELECT ${day}, COUNT(*) AS runs,
-    COUNT(CASE WHEN status = 'completed' THEN 1 END) AS completed,
-    COUNT(CASE WHEN status = 'failed' THEN 1 END) AS failed,
-    COUNT(CASE WHEN status = 'cancelled' THEN 1 END) AS cancelled,
+    COUNT(CASE WHEN ${status} = 'completed' THEN 1 END) AS completed,
+    COUNT(CASE WHEN ${status} = 'failed' THEN 1 END) AS failed,
+    COUNT(CASE WHEN ${status} = 'cancelled' THEN 1 END) AS cancelled,
     COUNT(DISTINCT NULLIF(user_id, '')) AS people, COUNT(DISTINCT NULLIF(actor, '')) AS actors,
     COALESCE(SUM(hits), 0) AS goal_hits_count,
     COALESCE(SUM(failures), 0) AS tool_errors, SUM(tool_call_count) AS tool_steps,
@@ -65,6 +67,8 @@ export function runDays(q: Wire.RunQuery) {
     LEFT JOIN (SELECT session_id AS tool_session, run_id AS tool_run, COUNT(*) AS failures${toolMatch} FROM calls
       WHERE call_kind = 'tool' AND ok = FALSE GROUP BY 1, 2) AS tools ON session_id = tool_session AND run_id = tool_run
     WHERE ${filters}
+    ${q.handedOff === undefined ? "" : q.handedOff ? "AND handoff = TRUE" : "AND handoff = FALSE"}
+    ${q.handedOff && q.errorCode ? "AND 1 = 0" : ""}
     ${q.goalHit === undefined ? "" : q.goalHit ? "AND hits IS NOT NULL" : "AND hits IS NULL"}
     ${q.tool ? "AND matched > 0" : ""}
     GROUP BY 1`;

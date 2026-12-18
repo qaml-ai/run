@@ -34,6 +34,8 @@ export function sqlColumn(name: string, version: SqlSchemaVersion = "v2") {
   return name === "agent_id" ? "session_id" : name === "definition_slug" ? "agent" : name === "agent_ms" ? "session_ms" : name;
 }
 
+export const indexedColumn = (col: string) => ["user_id", "goal_hits", "title", "handoff"].includes(col);
+
 // The physical runs stream also carries internal telemetry (including credential and billing events).
 // Use the same leaf for user queries and server-side coverage.
 export function tenantLeaf(spec: SqlTableSpec, columns: readonly string[], tenantId: string | typeof ALL_TENANTS, version?: SqlSchemaVersion) {
@@ -59,17 +61,17 @@ export function tenantLeaf(spec: SqlTableSpec, columns: readonly string[], tenan
     }
     return prefix + c + (name === c ? "" : " AS " + name);
   }
-  const indexed = (col: string) => col === "user_id" || col === "goal_hits";
-  if (spec.logicalName !== "runs" || !columns.some(indexed)) return leaf(columns.map(c => project(c)));
+  if (spec.logicalName !== "runs" || !columns.some(indexedColumn)) return leaf(columns.map(c => project(c)));
 
   // AgentDO emits terminal metrics. TenantDO emits the resolved identity and
   // goals separately. Keep older terminals and never multiply spend on retry.
-  const terminal = leaf(columns.filter(c => !indexed(c)));
+  const terminal = leaf(columns.filter(c => !indexedColumn(c)));
   // Agent and run IDs can coincide across accounts. Scope both deduplication and the join.
   const keys = all ? "tenant_id, agent_id, run_id" : "agent_id, run_id";
-  const snapshots = `(SELECT ${keys}, user_id, goal_hits FROM ${spec.physicalName} WHERE ${tenant} AND event = 'run_indexed')`;
-  return `(SELECT ${columns.map(c => project(c, indexed(c) ? "i." : "r.")).join(", ")} FROM ${terminal} AS r
-    LEFT JOIN (SELECT ${keys}, MAX(user_id) AS user_id, MAX(goal_hits) AS goal_hits
+  const snapshots = `(SELECT ${keys}, user_id, goal_hits, event_properties, event_name FROM ${spec.physicalName} WHERE ${tenant} AND event = 'run_indexed')`;
+  return `(SELECT ${columns.map(c => project(c, indexedColumn(c) ? "i." : "r.")).join(", ")} FROM ${terminal} AS r
+    LEFT JOIN (SELECT ${keys}, MAX(user_id) AS user_id, MAX(goal_hits) AS goal_hits,
+                      NULLIF(MAX(event_properties), '') AS title, NULLIF(MAX(event_name), '') = 'handoff' AS handoff
                FROM ${snapshots} AS snapshots GROUP BY ${keys}) AS i
     ON ${all ? "r.tenant_id = i.tenant_id AND " : ""}r.agent_id = i.agent_id AND r.run_id = i.run_id)`;
 }
@@ -80,7 +82,7 @@ const record = "schema_version,record_id,ts,tenant_id,agent_id,run_id,call_id";
 const actor = "actor,user_id,config_hash,definition_slug";
 export const SQL_TABLE_SPECS: Record<LogicalSqlTableName, SqlTableSpec> = {
   runs: table("runs",
-    "schema_version,ts,event,tenant_id,agent_id,run_id,status,model,error_code,error_summary,definition_slug,billing_mode,boot_source,sandbox_size,isolate_first,object_first,config_hash,duration_ms," + usage + ",vm_ms,tool_call_count,files_changed_count,image_count,agent_ms,extra,actor,user_id,goal_hits"),
+    "schema_version,ts,event,tenant_id,agent_id,run_id,status,model,error_code,error_summary,definition_slug,billing_mode,boot_source,sandbox_size,isolate_first,object_first,config_hash,duration_ms," + usage + ",vm_ms,tool_call_count,files_changed_count,image_count,agent_ms,extra,actor,user_id,goal_hits,title,handoff"),
   calls: table("calls",
     record + ",parent_call_id,retry_of,attempt,call_kind,provider,model,tool_name,started_at,ended_at,duration_ms,ok,error_layer,error_category,error_retryable,error_raw_code,error_summary,stop_reason," + usage + ",cost_estimate_usd,cost_status,billing_mode," + actor),
   errors: table("errors",

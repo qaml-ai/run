@@ -79,7 +79,7 @@ const sessionPage = {
 } satisfies Wire.SessionPage;
 const meta = { scope: { filters: {} }, coverage: { source: "tenant", truncated: false, sampled: false }, nextCursor: null };
 
-it.each([true, false])("passes handedOff=%s to both index reads and rejects the SQL day series", async handedOff => {
+it.each([true, false])("passes handedOff=%s to both index reads and filters the SQL day series", async handedOff => {
   const filters = { handedOff };
   const scope = { ...runPage.scope, filters };
   reply({ ...runPage, scope });
@@ -88,10 +88,14 @@ it.each([true, false])("passes handedOff=%s to both index reads and rejects the 
   reply({ ...dailySummary(window, 1), groupBy: "model", scope });
   expect((await summarizeRuns({ ...window, handedOff, groupBy: "model" })).scope.filters).toEqual(filters);
   expect(last("runs/summary").query).toEqual({ ...wireWindow, handedOff: String(handedOff), groupBy: "model" });
-  await expect(summarizeRuns({ ...window, handedOff, groupBy: "day" })).rejects.toMatchObject({
-    status: 0, message: expect.stringContaining("Daily handed-off counts"),
+  reply({ ...dailySummary(window, 1), scope });
+  fetcher.mockImplementationOnce(async (_, init) => {
+    const { sql } = JSON.parse(String(init.body));
+    return Response.json(dailySql(await executeDays(sql, [since, since + 1, since + 2])));
   });
-  expect(fetcher).toHaveBeenCalledTimes(2);
+  const result = await summarizeRuns({ ...window, handedOff, groupBy: "day" });
+  expect(result.groups).toMatchObject([{ runs: 1, completed: Number(handedOff), failed: Number(!handedOff) }]);
+  expect(last("analytics/sql").method).toBe("POST");
 });
 
 it("reads one slot series with an inclusive wire end and preserves coverage and nullable limits", async () => {
@@ -363,14 +367,14 @@ async function executeDays(statement: string, times: number[]) {
   try {
     db.exec(`CREATE TABLE runs (ts TEXT, session_id TEXT, run_id TEXT, agent TEXT, status TEXT,
       actor TEXT, user_id TEXT, cost_usd REAL, tool_call_count INTEGER, input_tokens INTEGER,
-      output_tokens INTEGER, cache_read_tokens INTEGER, cache_write_tokens INTEGER);
+      output_tokens INTEGER, cache_read_tokens INTEGER, cache_write_tokens INTEGER, handoff BOOLEAN);
       CREATE TABLE admission_events (ts TEXT, session_id TEXT, status TEXT, model TEXT, actor TEXT, duration_ms INTEGER);
       CREATE TABLE outcomes (session_id TEXT, run_id TEXT, goal_slug TEXT);
       CREATE TABLE calls (session_id TEXT, run_id TEXT, call_kind TEXT, tool_name TEXT, ok INTEGER);`);
     for (const [i, time] of times.entries()) {
       const ts = new Date(time).toISOString();
-      db.prepare("INSERT INTO runs VALUES (?, 'agt_1', ?, 'support', 'failed', ?, 'u', .1, 2, 1, 2, 3, 4)")
-        .run(ts, String(i), "O'Brien");
+      db.prepare("INSERT INTO runs VALUES (?, 'agt_1', ?, 'support', 'failed', ?, 'u', .1, 2, 1, 2, 3, 4, ?)")
+        .run(ts, String(i), "O'Brien", i < 2 ? i : null);
       db.prepare("INSERT INTO admission_events VALUES (?, 'agt_1', 'queue_expired', 'agent', ?, 40)").run(ts, "O'Brien");
       db.prepare("INSERT INTO calls VALUES ('agt_1', ?, 'tool', 'lookup', FALSE)").run(String(i));
       db.prepare("INSERT INTO outcomes VALUES ('agt_1', ?, 'resolved')").run(String(i));

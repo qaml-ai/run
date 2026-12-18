@@ -37,7 +37,12 @@ before clipping. Clipped JSON may be incomplete. Use opaque identifiers and keep
 Alias changes and user purges in TenantDO do not rewrite Iceberg history.
 
 - AgentDO terminal events carry `actor`. TenantDO sends `run_indexed` on the first terminal transition with
-  the run status, usage, resolved user and hits known then. Select one event family when counting runs or spend.
+  the run status, usage, resolved user and hits known then. On these rows only,
+  `event_name` is `handoff` or `standard` according to the indexed receipt, and
+  `event_properties` holds the scrubbed run title as plain text. Empty strings
+  on older snapshots map to SQL NULL. These fields share the v7 stream with
+  customer events, which have a separate event type.
+  Select one event family when counting runs or spend.
 - `goal_hit` (status `hit`) records each new goal/run pair, including later tool checks and customer events.
   Use these rows for outcomes that arrive after indexing. A customer hit carries the triggering `event_id`.
 - `customer_event` (status `recorded`) records each new customer event. Deduplicated retries add no points.

@@ -395,9 +395,23 @@ part of the range falls outside the window or more agents remain to page.
 ### Analytics and webhooks
 
 `POST /v3/analytics/sql` and `query_sql` default to the [v3 SQL schema](../../v2/docs/ANALYTICS_SQL.md).
-For example, send `{"sql":"SELECT session_id, run_id, agent FROM runs LIMIT 10"}`.
+For example, send `{"sql":"SELECT session_id, run_id, title, handoff FROM runs LIMIT 10"}`.
 The tables are `runs`, `calls`, `errors`, `admission_events`, `outcomes` and
 `events`. SQL column names and values pass through unchanged.
+
+Count handoffs by UTC day across retained terminal runs. The query uses the
+terminal event time. The row limit applies to days after grouping.
+
+```sh
+camelrun v3 analytics sql "SELECT DATE_TRUNC('day', ts) AS day, COUNT(*) AS handoffs FROM runs WHERE handoff GROUP BY 1 ORDER BY 1"
+```
+
+Add `--json` for structured output. `handoff` is the boolean `handedOff` flag
+from the first terminal index snapshot. A confirmed handoff counts even when
+the underlying terminal event recorded a failure. `title` is the stored run
+title after analytics redaction, or NULL when unavailable. Both columns are
+NULL for older snapshots and while indexing catches up. There is no backfill.
+Use `handoff IS NULL` to measure unknowns separately.
 
 `POST /v3/webhooks` takes `url`, optional `events` and an optional REST-only
 `secret`. The default delivery schema is v3. During the sender rollout,
@@ -470,7 +484,7 @@ MCP omits session tokens. The OpenAPI operation IDs match the tool names.
 | `GET /v3/events` | `list_customer_events` | List customer events |
 | `GET /v3/admission-events` | `list_admission_events` | List admission events |
 | `GET /v3/admission-events/summary` | `summarize_admission` | Group admission events |
-| `POST /v3/analytics/sql` | `query_sql` | Run a read-only analytics query |
+| `POST /v3/analytics/sql` | `query_sql` | Run a read-only analytics query including runs.title (nullable text) and runs.handoff (nullable boolean) |
 | `GET /v3/webhooks` | `list_webhooks` | List webhook subscriptions and delivery health |
 | `POST /v3/webhooks` | `create_webhook` | Subscribe a URL to team events |
 | `PATCH /v3/webhooks/{id}` | `update_webhook` | Change or pause a subscription |
