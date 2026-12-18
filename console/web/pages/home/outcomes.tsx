@@ -108,7 +108,7 @@ export function OutcomesTab({ state }: { state: HomeState }) {
         <Section title="Goals">
           <TableFrame className="flex min-h-14 items-center px-5 py-3 text-sm/5">
             <span>
-              {totals.data?.current.runs
+              {ended.data?.runs
                 ? `${agent ? `${agent}'s runs` : "Runs"} ${when} aren't tied to a person, so there's no one to count toward goals.`
                 : `No runs ${when}, so there's no one to count toward goals yet.`}
             </span>
