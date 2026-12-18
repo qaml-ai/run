@@ -38,6 +38,20 @@ test("agent writes keep secretsFrom out of the defaults", async () => {
   await client.agents.update("copy", {}, options);
 });
 
+test("session uploads return references ready to send", async () => {
+  const files = [{ path: "uploads/id/a", commit: "a".repeat(64), contentType: "text/plain" }];
+  const input = [{ name: "a", text: "hello" }];
+  const client = new CamelRunV3({ apiKey: "test", fetch: async (url, init) => {
+    assert.equal(init?.method, "POST");
+    const upload = url.endsWith("/v3/sessions/ticket/files");
+    assert.deepEqual(JSON.parse(String(init?.body)), upload ? { files: input } : { prompt: "Read", files });
+    return Response.json(upload ? { files } : { id: "run" });
+  } });
+  const uploaded = await client.sessions.uploadFiles("ticket", input);
+  assert.deepEqual(uploaded.files, files);
+  assert.equal((await client.sessions.send("ticket", { prompt: "Read", ...uploaded })).id, "run");
+});
+
 test("v3 preserves inline creation, nested and indexed reads, cursors and JSON envelopes", async () => {
   const requests: unknown[] = [];
   const client = new CamelRunV3({ apiKey: "test", baseUrl: "https://example.test", fetch: async (url, init) => {

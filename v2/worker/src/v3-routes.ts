@@ -56,6 +56,7 @@ export const v3Routes = {
   update_session_model: ["PATCH", `${session}/model`],
   update_session_spend_limit: ["PATCH", `${session}/spend-limit`],
   ensure_session_repo: ["PUT", `${session}/repo`],
+  upload_files: ["POST", `${session}/files`],
   send_message: ["POST", `${session}/messages`],
   start_run: ["POST", `${session}/runs`],
   list_session_runs: ["GET", `${session}/runs`],

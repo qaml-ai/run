@@ -281,6 +281,42 @@ camelrun v3 sessions reset-models --ids agt_a,agt_b --json
 camelrun v3 sessions reset-models --model-differs --agent help --dry-run --all --json
 ```
 
+### Attach files
+
+Send `POST /v3/sessions/ticket-41/files` with a JSON body like this one.
+On hosted MCP, call `upload_files` with the same fields and `"session": "ticket-41"`.
+
+```json
+{"files":[{"name":"notes.txt","text":"Hello"},{"name":"data.bin","base64":"AP8="}]}
+```
+
+Use a plain filename (up to 255 UTF-8 bytes) and exactly one of UTF-8 `text`
+or standard padded `base64`. The optional `contentType` defaults to `text/plain`
+for text and `application/octet-stream` for binary data. Supply the image type
+for pictures. Media types can be up to 255 characters.
+
+Send 1–20 files. Both the REST request and the repository write must fit in
+32 MiB of JSON each, including generated paths and commit metadata in the write.
+The serialized write must also fit in one 32 MiB RPC. Mixed Unicode text uses
+UTF-8 base64 when that is smaller than sending a two-byte string.
+Base64 expands binary files by about a third, so a CLI batch
+must be smaller than 24 MiB before encoding. Hosted MCP also limits the entire
+JSON-RPC message to 8 MiB. Uploads require the same permission as starting a run and
+respect the session's read-only workspace paths.
+
+The session saves the batch in one commit. Each file gets its own
+`uploads/<id>/<name>` path. Pass the returned `files` array of
+`{path, commit, contentType}` objects unchanged to `send_message` or
+`start_run` in that session. Uploading alone starts no run.
+
+```sh
+camelrun v3 sessions upload ticket-41 notes.txt data.bin --json > refs.json
+camelrun v3 sessions run ticket-41 "Summarize these" --config refs.json
+```
+
+TypeScript exposes `client.sessions.uploadFiles(session, files)` and Python
+exposes `client.upload_files(session, files)`. Both return the REST envelope.
+
 ## Runs and calls
 
 - `POST /v3/sessions/{session}/messages` and `POST /v3/sessions/{session}/runs`
@@ -663,6 +699,7 @@ MCP omits session tokens. The OpenAPI operation IDs match the tool names.
 | `PATCH /v3/sessions/{session}/model` | `update_session_model` | Change the model while idle |
 | `PATCH /v3/sessions/{session}/spend-limit` | `update_session_spend_limit` | Change the spend limit while idle |
 | `PUT /v3/sessions/{session}/repo` | `ensure_session_repo` | Ensure a repository exists |
+| `POST /v3/sessions/{session}/files` | `upload_files` | Upload session files for a message or run |
 | `POST /v3/sessions/{session}/messages` | `send_message` | Start a run in this session |
 | `POST /v3/sessions/{session}/runs` | `start_run` | Start a run in this session |
 | `GET /v3/sessions/{session}/runs` | `list_session_runs` | Read recent session runs |

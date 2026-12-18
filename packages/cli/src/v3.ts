@@ -48,6 +48,7 @@ export const commands = {
   update_session_model: "sessions model",
   update_session_spend_limit: "sessions spend-limit",
   ensure_session_repo: "sessions repo",
+  upload_files: "sessions upload",
   send_message: "sessions message",
   start_run: "sessions run",
   list_session_runs: "sessions runs",
@@ -90,7 +91,8 @@ const requiresYes = (op: V3Operation) => v3Routes[op][0] === "DELETE" || op === 
 
 function usage(op: V3Operation) {
   const args = parameters(op).map(name => `<${name}>`);
-  if (positional[op]) args.push(`[${positional[op]}…]`);
+  if (op === "upload_files") args.push("<file>...");
+  else if (positional[op]) args.push(`[${positional[op]}…]`);
   if (requiresYes(op)) args.push("--yes");
   return [commands[op], ...args].join(" ");
 }
@@ -106,6 +108,7 @@ const examples: Partial<Record<V3Operation, string>> = {
   update_session_config: "--instructions \"Answer briefly\" --tools '[]'",
   update_session_model: "--model azure/gpt-6-luna --expected-model camelrun/default",
   update_session_spend_limit: "--spend-limit-usd 5 --expected-spend-limit-usd 2",
+  upload_files: "report.csv chart.png",
   send_message: '"Continue" --wait', start_run: '"Hello" --stream', run_stateless: '"Translate hello into Greek"',
   list_events: "--after latest --follow", get_history: "--before latest --limit 20",
   import_history: "--config history.json", answer_input: '--answer "Yes"',
@@ -150,6 +153,7 @@ function help(op?: V3Operation, resource?: string) {
 }
 
 const columns: Record<string, string[]> = {
+  files: ["path", "commit", "contentType"],
   models: ["id", "provider", "aliases", "reasoning", "contextWindow", "available", "unavailableReason"],
   people: ["id", "aliases", "runsCount", "failedRunsCount", "goalHitsCount"],
   goals: ["slug", "name", "session", "enabled"],

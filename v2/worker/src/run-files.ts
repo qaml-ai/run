@@ -11,12 +11,14 @@ import { FILE_LIMITS } from "./lib/limits.ts";
 import { CamelFsClient, normalizeRepoPath } from "./camelfs.ts";
 import { ApiError, type Env, type RunFile, type StoredRunFile } from "./types.ts";
 
+export const runFileContentType = lazy(() => z.string().toLowerCase().regex(/^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/));
+
 const runFilesSchema = lazy(() => z.array(z.object({
   path: z.string().transform(normalizeRepoPath).refine(
     (path) => path.split("/").every((part) => part && part !== "." && part !== ".." && !/[\\\x00-\x1f]/.test(part)),
   ),
   commit: z.string().regex(/^[a-f0-9]{64}$/),
-  contentType: z.string().toLowerCase().regex(/^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/),
+  contentType: runFileContentType(),
 })).max(FILE_LIMITS.attachments));
 
 export function parseRunFiles(input: unknown): RunFile[] {

@@ -20,6 +20,7 @@ import {
 import type { WorkspaceSetupResult, WorkspaceSetupStep } from "./shared.ts";
 import { randomId } from "../crypto.ts";
 import { logEvent } from "../lib/reliable.ts";
+import { assertNotDeleting } from "./deletion.ts";
 import { trackAuxiliaryWork } from "./maintenance.ts";
 import { gitArtifactCommand, type GitArtifactInput } from "../lib/run-artifacts.ts";
 import { recordAndBroadcastEvent } from "./events.ts";
@@ -303,6 +304,25 @@ export async function prepareGitHubRepos(t: Agent, runId: string): Promise<boole
 export function readSetupDone(t: Agent): Set<string> {
   const row = t.ctx.storage.sql.exec<{ v: string }>(`SELECT v FROM runtime_kv WHERE k = 'workspace_setup_done' LIMIT 1`).toArray()[0];
   return new Set(row ? (JSON.parse(row.v) as string[]) : []);
+}
+
+/** Commit an already validated v3 upload on this session's branch, under its workspace policy. */
+export async function commitSessionUpload(t: Agent, puts: { path: string; content?: string; base64?: string }[]): Promise<string> {
+  assertNotDeleting(t);
+  const { tenantId, id } = t.requireConfig();
+  const { repoId, branch } = await t.ensureAgentRepository();
+  const tenant = getTenantStub(t.env, tenantId);
+  const repo = await tenant.getRepo(repoId);
+  const { writeRepoBatch } = await import("../camelfs/repo-ops.ts");
+  const { assertRepoWriteSize } = await import("../camelfs/write-size.ts");
+  // No await between admission and dispatch. Deletion drains auxiliary work before wiping the
+  // session or releasing its repository, including when the caller requests keepRepo.
+  assertNotDeleting(t);
+  const { commit } = await trackAuxiliaryWork(t, () => writeRepoBatch(
+    { kind: "agent", agentId: id, tenantId, scopes: [] }, tenant, new CamelFsClient(t.env, tenantId), repo,
+    { ref: branch, holder: id, message: "Session attachment upload", puts }, assertRepoWriteSize,
+  ));
+  return commit;
 }
 
 /**

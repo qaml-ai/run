@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -25,6 +25,17 @@ describe("v3 command options", () => {
       const { flags } = parseV3(["--builtin-tools", value, "--builtins", "[]"]);
       assert.deepEqual(requestOptions("update_session_config", flags, []).body, { builtinTools: JSON.parse(value), builtins: [] });
     }
+  });
+
+  it("accounts for base64 expansion and JSON overhead for local uploads", t => {
+    const dir = mkdtempSync(join(tmpdir(), "v3-upload-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const path = join(dir, "large.bin");
+    writeFileSync(path, Buffer.alloc(4 * 1024 * 1024 + 1));
+    const upload = () => requestOptions("upload_files", parseV3([]).flags, [path]);
+    assert.ok(upload().body?.files);
+    truncateSync(path, 24 * 1024 * 1024);
+    assert.throws(upload, /32 MiB/);
   });
 
   it("sends approval templates through --tools", () => {
