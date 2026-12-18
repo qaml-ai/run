@@ -11,7 +11,6 @@ export const API = {
   sessions: "/v3/sessions",
   agents: "/v3/agents",
   experiments: "/v3/experiments",
-  usage: "/v3/usage",
   billing: "/v3/billing",
   limits: "/v3/limits",
   slotHistory: "/v3/slots/history",

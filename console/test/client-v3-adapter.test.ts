@@ -2,7 +2,7 @@ import { createRequire } from "node:module";
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { useAgentIndex, useAgentSearch } from "@/lib/agent-index";
-import { getUsage } from "@/lib/client/usage";
+import { getUsage } from "@/lib/client/v3/usage";
 import { ymd } from "@/lib/local-day";
 import { useSessionEvents } from "@/lib/client/sessions";
 import { selectApi } from "@/lib/client/api";

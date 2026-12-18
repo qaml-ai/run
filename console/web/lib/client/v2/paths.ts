@@ -11,7 +11,6 @@ export const API = {
   definitions: "/v2/definitions",
   agents: "/v2/agents",
   experiments: "/v2/experiments",
-  usage: "/v2/usage",
   billing: "/v2/billing",
   me: "/v2/me",
   models: "/v2/models",

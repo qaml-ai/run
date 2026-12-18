@@ -2,8 +2,7 @@ import { requireWarehouseTime } from "../warehouse-time";
 import { ApiError } from "../../api";
 import { SQL_MAX_LIMIT, SQL_MAX_QUERY_CHARS } from "../sql-limits";
 import { request } from "../adapter-request";
-import type { ConsoleApi, UsageQuery } from "../adapter";
-import type { UsageBySession, UsageResponse } from "../../usage-export";
+import type { ConsoleApi } from "../adapter";
 import { budgetDays } from "../budget-days";
 import { cancelReplay, getReplay, postReplay } from "../replay-view";
 import type {
@@ -685,21 +684,6 @@ async function getSlotHistory(query: SlotHistoryQuery, signal?: AbortSignal): Pr
   return { ...page, buckets: buckets.map(({ agentId, ...bucket }) => bucket) };
 }
 
-function getUsage(query: UsageQuery & { by: "session" }, signal?: AbortSignal): Promise<UsageResponse & UsageBySession>;
-function getUsage(query: UsageQuery, signal?: AbortSignal): Promise<UsageResponse>;
-async function getUsage({ days, by }: UsageQuery, signal?: AbortSignal) {
-  if (!by) return readDetail<UsageResponse>(withQuery(API.usage, { days }), signal);
-  const path = withQuery(API.usage, { days, by, limit: 1000 });
-  const data = await request<Wire.UsageBySessionResponse>(path, signal);
-  return {
-    days: data.days, otherSessions: data.otherSessions, unattributed: data.unattributed,
-    // The usage ledger calls this field deleted on both versions of the API.
-    sessions: data.sessions.map(({ deleted, ...row }) => ({
-      ...row, ...(deleted !== undefined && { sessionDeleted: deleted }),
-    })),
-  };
-}
-
 async function getBudget(_query?: undefined, signal?: AbortSignal): Promise<Budget> {
   const params = { detail: true, limit: 1 };
   const { monthSpendUsd, monthlyCapUsd, balanceUsd, starterCreditUsd, starterCreditModel, autoTopUp, usage } =
@@ -767,6 +751,6 @@ export const v3Api: ConsoleApi = {
   resetSessionModels: (body, signal) => request(API.sessions + "/reset-models", signal, { method: "POST", body }),
   getSessionHistory, listSessionRuns, listPendingInputs, answerInput, cancelRun, sendMessage,
   followSession, listSessionEvents, listSessionSchedules,
-  listExperiments, getExperiment, getExperimentResults, getMe, getLimits, getSlotHistory, getBudget, getUsage, listModels,
+  listExperiments, getExperiment, getExperimentResults, getMe, getLimits, getSlotHistory, getBudget, listModels,
   modelCatalog: modelPages,
 };

@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import { selectApi } from "@/lib/client/api";
@@ -163,6 +163,7 @@ it.each(["day", "model", "session"] as const)("exports Usage by %s for the Home 
   expect(menu.getAllByRole("menuitem")).toHaveLength(3);
   for (const label of ["By day", "By model", "By session"]) expect(menu.getByText(label)).toBeTruthy();
   await user.click(menu.getByRole("menuitem", { name: new RegExp("^By " + by) }));
+  await waitFor(() => expect(files).toHaveLength(1));
   const query = "days=91" + (by === "session" ? "&by=session&limit=1000" : "");
   const reads = fetcher.mock.calls.filter(([url]) => url.startsWith("/console/v3/usage"));
   expect(reads).toEqual([["/console/v3/usage?" + query, expect.objectContaining({ method: "GET" })]]);
