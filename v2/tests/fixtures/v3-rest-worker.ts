@@ -1,3 +1,5 @@
+import { handleInputRequired } from "../../worker/src/pi/engine-runs.ts";
+import type { Engine } from "../../worker/src/pi/engine-context.ts";
 import type { Agent } from "../../worker/src/agent/context.ts";
 import { extractApiError } from "../../worker/src/types.ts";
 import { apiError } from "../../worker/src/lib/error-codes.ts";
@@ -21,6 +23,15 @@ export class AgentDO extends BaseAgent {
     const result = await super.initV3Session(...args);
     if (args[1].key === "lost-init") throw apiError("do_update_pending", "Fixture lost init reply");
     return result;
+  }
+
+  async approvalBeforeReattach() {
+    const engine = (this as unknown as Agent).ensurePiEngine() as unknown as Engine;
+    // Deliver the pi callback in the wake window before tracker reattachment.
+    await handleInputRequired({ ...engine, activeTracker: null } as Engine, {
+      taskId: 1, conversationId: 1, inputId: "inp_wake", toolCallId: "wake", toolName: "refund",
+      kind: "approval", prompt: { tool: "refund" }, expiresAt: Date.now() + 60_000,
+    });
   }
 
   async emitSessionEvent() {
@@ -146,6 +157,12 @@ export default {
         return (env.AGENT_DO.getByName(id) as unknown as AgentDO).raceLegacyInit(tenantId, id, late);
       };
       return Response.json({ during: await race(false), late: await race(true) });
+    }
+    if (action.startsWith("wake-approval:")) {
+      const id = action.split(":")[1]!;
+      await (env.AGENT_DO.getByName(id) as unknown as AgentDO).evict().catch(() => {});
+      await (env.AGENT_DO.getByName(id) as unknown as AgentDO).approvalBeforeReattach();
+      return Response.json({});
     }
     if (action.startsWith("event:")) {
       const agent = env.AGENT_DO.getByName(action.slice(6)) as unknown as AgentDO;

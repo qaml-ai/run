@@ -35,8 +35,6 @@ export interface Session extends AgentReference {
   model: string;
   agentRevision: number | null;
   state: SessionState;
-  pendingInputs?: RunRecord["inputs"];
-  workflowWaits?: Array<{ waitId: string; workflowId: string; kind: string; prompt?: RunRecord["inputs"][number]["prompt"] }>;
   status?: "running" | "idle";
   createdAt: number;
   updatedAt: number;

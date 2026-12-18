@@ -220,7 +220,7 @@ describe("v3 CLI and HTTP", () => {
     const args = ["sessions", "inputs", "review"];
     const human = (await cli(args)).out;
     assert.match(human, /Refund \$240/);
-    assert.match(human, /Clara Moss/);
+    assert.match(human, /Requested by Clara Moss \(42\)/);
     const { prompt } = JSON.parse((await cli([...args, "--json"])).out).runs[0].inputs[0];
     assert.equal(prompt.summary, "Refund $240");
     assert.deepEqual(prompt.person, { id: "42", name: "Clara Moss" });

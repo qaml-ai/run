@@ -46,13 +46,9 @@ export function normalizeApprovalSummary(value: unknown): string | undefined {
 
 /** Snapshot the requesting actor (a v3 person ID or alias), never a later participant or approver. */
 export function approvalPerson(actor: string | null, senderName?: unknown) {
-  const id = actor?.trim();
-  if (!id || normalizeApprovalSummary(id) !== id) return;
-  // API actors may themselves be full names. Match the console's personFullName convention,
-  // without treating an email, session key or opaque identifier as a name.
-  const fullName = /^\p{Lu}[\p{L}\p{M}'’-]*(?: \p{Lu}[\p{L}\p{M}'’-]*){1,2}$/u.test(id);
-  const name = normalizeApprovalSummary(senderName ?? (fullName ? id : undefined));
-  return name ? { id, name } : { id };
+  if (!actor?.trim() || /[\p{Cc}\p{Bidi_Control}\u2028\u2029]/u.test(actor)) return;
+  const name = normalizeApprovalSummary(senderName);
+  return name ? { id: actor, name } : { id: actor };
 }
 
 /** Only interpolate explicitly named, own scalar arguments. Never show a partial amount or identifier. */

@@ -1,4 +1,4 @@
-import { normalizeApprovalSummary } from "./lib/approval.ts";
+import { approvalPerson, normalizeApprovalSummary } from "./lib/approval.ts";
 import { parseOffsetCursor as parseMcpCursor } from "./lib/mcp-repos-bound.ts";
 import { apiError } from "./lib/error-codes.ts";
 import { OBSERVABILITY_MCP_DOC, OBSERVABILITY_MCP_INSTRUCTIONS, registerObservabilityTools } from "./hosted-mcp-observability.ts";
@@ -1207,7 +1207,12 @@ function buildElicitationParams(input: PendingInputView, can: { form: boolean; u
 function approvalMessage(prompt: Record<string, unknown>): string {
   const message = String(prompt.message ?? `Approve execution of tool '${String(prompt.tool ?? "tool")}'?`);
   const summary = normalizeApprovalSummary(prompt.summary);
-  return summary ? `${message} ${summary}` : message;
+  const text = summary ? `${message} ${summary}` : message;
+  const raw = prompt.person as { id?: unknown; name?: unknown } | undefined;
+  const person = typeof raw?.id === "string" && approvalPerson(raw.id, raw.name);
+  if (!person) return text;
+  const { id, name } = person;
+  return text + " Requested by " + (name && name !== id ? name + " (" + id + ")" : id);
 }
 
 async function settleElicitationReply(

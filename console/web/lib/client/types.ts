@@ -178,7 +178,7 @@ export type SessionSchedule = {
 };
 export type Preview =
   | { kind: "asked"; text: string }
-  | { kind: "wants"; tool: string; summary?: string; person?: string }
+  | { kind: "wants"; tool: string; summary?: string; person?: PendingInput["prompt"]["person"] }
   | { kind: "said"; who: "person" | "agent"; text: string };
 export type Held = { key: string; endsAt: number };
 export type Sessions = {

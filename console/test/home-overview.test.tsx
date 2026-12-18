@@ -962,6 +962,15 @@ it.each(["before pointer down", "between pointer down and up"])("opens the queue
   await screen.findByRole("dialog", { name: "5 people waited for a free slot" }, followup);
 });
 
+it("pairs the oldest summary with that approval's requester", async () => {
+  start("", path => path === "agents/session-5" ? { id: "session-5", lastRun: { toolCalls: [], usage: {}, inputs: [
+    { status: "pending", kind: "approval", prompt: { person: { id: "other" } } },
+    { status: "pending", kind: "approval", prompt: { summary: "Refund order", person: { id: "42", name: "Ada" } } },
+  ] } } : undefined);
+  await screen.findByText("Refund order", {}, followup);
+  expect(cardElement("Waiting for an answer").textContent).toContain("Requested by Ada (42)");
+});
+
 it("freezes through overlapping hover and focus without polling unchanged waiting sessions", async () => {
   let rows = agents;
   const requests = start("", path => path === "agents" ? index(rows) : undefined);

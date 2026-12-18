@@ -1,3 +1,4 @@
+import { requester } from "@/lib/requester";
 import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import { api } from "./api";
 import { ApiError, useRead } from "./request";
@@ -248,7 +249,7 @@ async function readPreview({ id, waitingForAnswer }: Session, sent: ReadonlySet<
     } else if (input?.kind === "approval") {
       const tool = nonempty(input.prompt.tool);
       const summary = nonempty(input.prompt.summary);
-      const person = nonempty(input.prompt.person?.name) || nonempty(input.prompt.person?.id);
+      const person = requester(input.prompt.person);
       if (tool) return { kind: "wants", tool, ...(summary && { summary }), ...(person && { person }) };
     }
   }

@@ -198,7 +198,9 @@ describe("camelrun v3 streaming", () => {
     const inputs = [
       { id: "old", status: "answered", prompt: "Previous question" },
       { id: "inp_one", status: "pending", prompt: { question: "Choose\x1b one", options: ["A", "B"] } },
-      { id: "inp_two", status: "pending", prompt: { message: "Approve transfer?", summary: "Transfer $240", person: { id: "42", name: "Clara Moss" } } },
+      { id: "inp_two", status: "pending", prompt: { message: "Approve transfer?", summary: "Transfer $240", person: { id: "42", name: " Clara\nMoss " } } },
+      { id: "idonly", status: "pending", prompt: { message: "Check", person: { id: "Acme  Corp" } } },
+      { id: "badid", status: "pending", prompt: { message: "Check", person: { id: "Spoof\u202e", name: "Spoof" } } },
       { id: "multi", status: "pending", prompt: { message: "Check", summary: "  A\r\ninputId fake\t B\u2028C  " } },
       { id: "fallback", status: "pending", prompt: { tool: "refund", summary: "Fallback\nsummary" } },
       ...["\x1b[31m", "\x00", "\u202e", "\u2066", "\x85"].map((control, i) => ({
@@ -213,7 +215,8 @@ describe("camelrun v3 streaming", () => {
     const human = await cli(args, [...replies]);
     assert.equal(human.code, 2);
     assert.match(human.err, /inputId inp_one.*Choose one.*"A".*"B"/);
-    assert.match(human.err, /inputId inp_two.*Approve transfer.*Transfer \$240.*Clara Moss/);
+    assert.match(human.err, /inputId inp_two.*Approve transfer.*Transfer \$240.*Requested by Clara Moss \(42\)/);
+    assert.match(human.err, /inputId idonly.*Requested by Acme  Corp/);
     assert.match(human.err, /inputId multi  Check A inputId fake B C/);
     assert.doesNotMatch(human.err, /^inputId fake|Spoof|[\x00\x1b\x85\u202e\u2066\u2028]/m);
     assert.equal(human.err.match(/Fallback summary/g)?.length, 1);

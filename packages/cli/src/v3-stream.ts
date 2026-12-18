@@ -33,8 +33,19 @@ type Prompt = Run["inputs"][number]["prompt"];
 function displayPrompt(prompt: Prompt): Prompt {
   if (!prompt || typeof prompt !== "object") return prompt;
   const { summary, person, ...rest } = prompt;
-  const id = displayLine(person?.id);
-  return { ...rest, summary: displayLine(summary), person: id ? { id, name: displayLine(person?.name) } : undefined };
+  const id = person?.id;
+  if (typeof id !== "string" || !id.trim() || /[\p{Cc}\p{Bidi_Control}\u2028\u2029]/u.test(id)) {
+    return { ...rest, summary: displayLine(summary) };
+  }
+  return { ...rest, summary: displayLine(summary), person: { id, name: displayLine(person?.name) } };
+}
+
+export function requesterLabel(raw: Prompt) {
+  const prompt = displayPrompt(raw);
+  const person = typeof prompt === "object" ? prompt.person : undefined;
+  if (!person) return "";
+  const { id, name } = person;
+  return "  Requested by " + (name && name !== id ? name + " (" + id + ")" : id);
 }
 
 export function eventLine(event: AgentEvent) {
@@ -123,9 +134,8 @@ export async function streamV3(client: CamelRunV3, session: string, options: {
         const text = typeof prompt === "string" ? prompt : prompt?.question ?? prompt?.message;
         const summary = text && typeof prompt === "object" && typeof prompt?.summary === "string" && prompt.summary
           ? " " + prompt.summary : "";
-        const person = text && typeof prompt === "object" ? prompt.person : undefined;
         const choices = text && typeof prompt === "object" && prompt?.options ? " " + JSON.stringify(prompt.options) : "";
-        io.err(plain(`inputId ${id}  ${text ?? JSON.stringify(prompt ?? {})}${summary}${person ? " (for " + (person.name ?? person.id) + ")" : ""}${choices}`));
+        io.err(plain(`inputId ${id}  ${text ?? JSON.stringify(prompt ?? {})}${summary}${choices}${requesterLabel(prompt)}`));
       }
     }
   }

@@ -36,6 +36,14 @@ export function boundedJson(value: unknown, max = TASK_NOTIFY_JSON_MAX): unknown
   }
 }
 
+/** Preserve a previously fitting prompt if only the optional requester pushed it over the limit. */
+export function boundedNotifyPrompt(value: unknown) {
+  const full = boundedJson(value, 4_000);
+  if (full !== undefined || !value || typeof value !== "object" || !("person" in value)) return full;
+  const { person: _, ...original } = value;
+  return boundedJson(original, 4_000);
+}
+
 const NOTIFY_SHAPE = "notify must be an object { webhook: \"https://...\" } (or null for none)";
 
 /**
@@ -98,7 +106,7 @@ export function runNotifyPayload(input: {
 function runNotifyInput(data: Record<string, unknown>): Record<string, unknown> | undefined {
   const inputId = typeof data.inputId === "string" ? data.inputId : (data.input as { id?: unknown } | undefined)?.id;
   if (typeof inputId !== "string") return undefined;
-  const prompt = boundedJson(data.prompt, 4_000);
+  const prompt = boundedNotifyPrompt(data.prompt);
   return {
     inputId,
     ...(typeof data.kind === "string" ? { kind: data.kind } : {}),

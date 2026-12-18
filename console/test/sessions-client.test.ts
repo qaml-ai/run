@@ -169,7 +169,7 @@ it("previews a pending question or approval before falling back to the newest sp
   expect(result.current.a).toBeUndefined();
   await waitFor(() => expect(result.current.f).toBeNull());
   expect(result.current).toEqual({
-    a: { kind: "asked", text: "When?" }, b: { kind: "asked", text: "Say when" }, c: { kind: "wants", tool: "write", summary: "Save draft", person: "Ada Lovelace" },
+    a: { kind: "asked", text: "When?" }, b: { kind: "asked", text: "Say when" }, c: { kind: "wants", tool: "write", summary: "Save draft", person: { id: "42", name: "Ada Lovelace" } },
     d: { kind: "said", who: "agent", text: "OK" }, e: { kind: "said", who: "person", text: "7" }, f: null,
   });
   rerender();

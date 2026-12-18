@@ -844,7 +844,7 @@ test("workflow Class A parking & interactive waits (workerd E2E)", { timeout: 18
     const w1 = (await waitParked("wf-approval", s1.json.workflowId)).waiting[0].waitId as string;
     const pending = await api("GET", "/v2/agents/wf-approval/inputs");
     assert.equal(pending.json.workflowWaits[0].prompt.summary, "Check appr_ok");
-    assert.deepEqual(pending.json.workflowWaits[0].prompt.person, { id: "Clara Moss", name: "Clara Moss" });
+    assert.deepEqual(pending.json.workflowWaits[0].prompt.person, { id: "Clara Moss" });
     const missingApproved = await api("POST", `/v2/agents/wf-approval/inputs/${w1}`, { actor: "Clara Moss", answer: "implicit" });
     assert.equal(missingApproved.status, 400);
     assert.equal(missingApproved.json.error?.code, "invalid_approval");

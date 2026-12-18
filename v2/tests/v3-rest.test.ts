@@ -26,6 +26,9 @@ test("approval names normalize channel text without treating an ID as a display 
     assert.deepEqual(approvalPerson(id, name), { id });
   }
   assert.equal(approvalPerson(null, "Jean Dupont"), undefined);
+  assert.deepEqual(approvalPerson("Acme Corp"), { id: "Acme Corp" });
+  assert.deepEqual(approvalPerson(id, "山田 太郎"), { id, name: "山田 太郎" });
+  for (const unsafe of ["a\nb", "a\tb", "a\u202eb", "a\u2028b"]) assert.equal(approvalPerson(unsafe), undefined);
 });
 
 test("approval substitutions preserve complete values and never expand argument text twice", () => {
@@ -339,7 +342,7 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
     }
     const cases = [
       ["  ${{amount}} refund  ", "$240.00 refund"], ["{{summary}}", "Refund order #51302"],
-      [undefined, undefined], ["  ", undefined], ["{{missing}}", undefined],
+      [undefined, undefined], ["Anonymous summary", "Anonymous summary"], ["  ", undefined], ["{{missing}}", undefined],
       ["{{summary}}" + "x".repeat(489), undefined],
     ] as const;
     for (const [i, [approvalSummary, expected]] of cases.entries()) {
@@ -347,20 +350,36 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
       await api("/v3/sessions", "POST", { key, model: "mock/default", tools: [{ ...tool, approvalSummary }] });
       const path = "/v3/sessions/" + key;
       const args = { amount: "240.00", summary: " Refund\n\torder #51302 " };
-      const actor = ["Clara Moss", "acct-42", "Clara\u202e Moss"][i];
+      const actor = ["Acme Corp", "  acct  42  ", "Clara\u202e Moss"][i];
       const run = await api(path + "/runs", "POST", { actor, prompt: `Refund [CALL:refund ${JSON.stringify(args)}]`, wait: true });
       assert.equal(run.status, "input_required");
       const events = (await api(path + "/events?runId=" + run.id)).events;
       const event = events.find((e: { type: string }) => e.type === "input_required").data;
-      for (const input of [run.inputs[0], event, event.input, (await api(path)).pendingInputs[0],
+      for (const input of [run.inputs[0], event, event.input, (await api(path)).lastRun.inputs[0],
         (await api(path + "/runs/" + run.id)).inputs[0], (await api(path + "/inputs")).runs[0].inputs[0],
         (await api("/v2/agents/" + key + "/inputs")).runs[0].inputs[0]]) {
         assert.equal(input.kind, "approval");
         assert.deepEqual(input.prompt, { tool: "refund", args, message: "Approve execution of tool 'refund'?",
-          ...(i === 0 && { person: { id: actor, name: actor } }), ...(i === 1 && { person: { id: actor } }),
+          ...(i < 2 && { person: { id: actor } }),
           ...(expected && { summary: expected }) });
       }
     }
+  });
+
+  await t.test("after wake a newer queued speaker cannot take the active approval", async () => {
+    const { api, control } = await tenant();
+    const session = await api("/v3/sessions", "POST", { key: "waking", model: "mock/default", builtins: ["human"] });
+    const path = "/v3/sessions/waking";
+    const active = await api(path + "/runs", "POST", {
+      actor: "first", prompt: 'Choose [CALL:ask_human {"question":"Continue?"}]', wait: true,
+    });
+    assert.equal(active.status, "input_required");
+    const queued = await api(path + "/runs", "POST", { actor: "second", prompt: "Later", wait: false });
+    assert.equal(queued.status, "queued");
+    await control("wake-approval:" + session.id);
+    const run = await api(path + "/runs/" + active.id);
+    assert.deepEqual(run.inputs.find((i: { id: string }) => i.id === "inp_wake").prompt.person, { id: "first" });
+    assert.equal((await api(path + "/runs/" + queued.id)).status, "queued");
   });
 
   await t.test("a tagged success cannot hide a subsequent grader failure", async () => {
@@ -938,7 +957,6 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
       assert.equal((await api(`/v3/sessions?state=${state}`)).sessions[0].id, s.id);
       const { workflowWaits } = await api(path + "/inputs");
       assert.equal(workflowWaits.length, kind === "human" ? 1 : 0);
-      assert.deepEqual(detail.workflowWaits ?? [], workflowWaits);
       await api(workflow + "/cancel", "POST");
       await until(() => api(path), session => session.state === STATUS.idle, "workflow cancellation");
     }

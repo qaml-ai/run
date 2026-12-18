@@ -45,7 +45,7 @@ export async function handleInputRequired(t: Engine, ev: HumanInputRequiredEvent
     t.standaloneInputCaptures.get(ev.toolCallId)?.(ev);
     return;
   }
-  const tracker = t.activeTracker;
+  const tracker = t.activeTracker?.settled ? null : t.activeTracker;
   const runId = tracker?.runId ?? findMostRecentActiveRunId(t);
   if (!runId) return;
 
@@ -60,10 +60,12 @@ export async function handleInputRequired(t: Engine, ev: HumanInputRequiredEvent
   let prompt = ev.prompt;
   if (ev.kind === "approval") {
     // Read both from the same persisted run, including after a wake or a change of speaker.
-    const { actor, name } = t.host.ctx.storage.sql.exec<{ actor: string | null; name: string | null }>(
-      "SELECT actor, json_extract(origin_json, '$.from.name') AS name FROM runs WHERE id = ?1", runId,
-    ).one();
-    const person = approvalPerson(actor, name);
+    const row = t.host.ctx.storage.sql.exec<{ actor: string | null; name: string | null }>(
+      `SELECT actor, CASE WHEN json_extract(origin_json, '$.from.verified') = 1
+                          THEN json_extract(origin_json, '$.from.name') END AS name
+         FROM runs WHERE id = ?1`, runId,
+    ).toArray()[0];
+    const person = row && approvalPerson(row.actor, row.name);
     if (person) prompt = { ...prompt, person };
   }
   const background = ev.prompt.clientTool === true && ev.prompt.background === true;
@@ -171,7 +173,7 @@ export async function handleInputExpired(t: Engine, inputId: string): Promise<vo
 function findMostRecentActiveRunId(t: Engine): string | null {
   const row = t.host.ctx.storage.sql
     .exec<{ id: string }>(
-      `SELECT id FROM runs WHERE status IN ('running', 'queued', 'input_required') ORDER BY started_at DESC LIMIT 1`,
+      `SELECT id FROM runs WHERE status IN ('running', 'input_required') AND batched_into IS NULL ORDER BY started_at DESC LIMIT 1`,
     )
     .toArray()[0];
   return row?.id ?? null;

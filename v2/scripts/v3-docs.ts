@@ -90,7 +90,6 @@ const schemas = {
     })] },
   }),
   Session: object({
-    pendingInputs: list(ref("Input")), workflowWaits: list(ref("Input")),
     id: { ...text, pattern: "^agt_" }, key: text, state, kind: { ...text, enum: ["customer", "system"] },
     status: { ...text, enum: ["running", "idle"], description: "Runtime activity on session detail. Use state for the lifecycle." },
     ...parent,

@@ -1,3 +1,4 @@
+import { Requester, requester } from "@/lib/requester";
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { AlertTriangle, ArrowUp, Check, ChevronRight, Loader2, Paperclip, X } from "lucide-react";
 import { AgentMarkdown } from "@/components/agent-markdown";
@@ -266,6 +267,7 @@ function PendingInputCard({
   const prompt = input.prompt ?? {};
   const tool = typeof prompt.tool === "string" ? prompt.tool : undefined;
   const approval = input.kind === "approval";
+  const person = approval && requester(prompt.person);
   const options = inputOptions(input);
   const from = replyFrom(run, input);
   const here = answerableHere(from, input);
@@ -336,7 +338,7 @@ function PendingInputCard({
         <p className="font-medium break-words">{asked}</p>
       </div>
       {approval && typeof prompt.summary === "string" && <p className="break-words"><bdi>{prompt.summary}</bdi></p>}
-      {approval && prompt.person && <p className="break-words">For <bdi>{prompt.person.name ?? prompt.person.id}</bdi></p>}
+      {person && <Requester person={person} />}
       {approval && prompt.args !== undefined && <ToolArgs args={prompt.args} />}
       {here && from.kind === "anyone" && controls}
       <p className="text-muted-foreground text-[13px]/5">

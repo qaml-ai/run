@@ -1,7 +1,7 @@
 import { CamelRunError, CamelRunV3, v3Routes, type SlotHistory, type V3Operation } from "@camelai/run/v3";
 import { contentText, table, type Io } from "./cli.ts";
 import { optionHelp, pageCursor, parseV3, positional, requestOptions } from "./v3-options.ts";
-import { eventLine, plain, streamV3 } from "./v3-stream.ts";
+import { eventLine, plain, requesterLabel, streamV3 } from "./v3-stream.ts";
 import { resolve } from "./config.ts";
 
 // CLI spellings only. The SDK manifest supplies verbs, paths and positional arguments.
@@ -184,6 +184,16 @@ function human(op: V3Operation, result: Result) {
   const lines: string[] = [];
   const cell = (value: unknown) => typeof value === "string" ? value : JSON.stringify(value);
   for (const [key, value] of Object.entries(result)) {
+    if (op === "list_inputs" && (key === "runs" || key === "workflowWaits") && Array.isArray(value)) {
+      for (const row of value) {
+        const inputs = key === "runs" ? row?.inputs : [row];
+        if (!Array.isArray(inputs)) continue;
+        for (const input of inputs) {
+          const label = requesterLabel(input?.prompt);
+          if (label) lines.push(`${input.id ?? input.waitId ?? "Approval"}${label}`);
+        }
+      }
+    }
     if (key === "messages" && Array.isArray(value)) {
       if (!value.length) lines.push("No messages");
       for (const row of value) lines.push(`#${row.seq ?? "?"} ${row.role}  ${contentText(row.content) || cell(row.content)}`);

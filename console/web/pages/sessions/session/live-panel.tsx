@@ -1,3 +1,4 @@
+import { Requester, requester } from "@/lib/requester";
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { Loader2 } from "lucide-react";
 import { DocsLink } from "@/components/info-tip";
@@ -439,6 +440,7 @@ function WaitingPanel({ live, session, job, who, mine, messages, pausedAt, answe
   const approval = input.kind === "approval" || (!!tool && input.prompt.clientTool === true);
   const question = questionText(input);
   const summary = approval ? approvalSummary(input) : undefined;
+  const person = approval && requester(input.prompt.person);
   const options = suggestedAnswers(input);
   const busy = answer.phase !== "ready";
   const quote = messages && quoteBeforePause(messages, input.runId, job);
@@ -457,9 +459,7 @@ function WaitingPanel({ live, session, job, who, mine, messages, pausedAt, answe
         {summary ? <bdi>{summary}</bdi>
           : approval && tool ? <>{agent} wants to run <Mono>{tool}</Mono></> : `${agent} asked a question`}
       </Title>
-      {approval && input.prompt.person && (
-        <p className="break-words">For <bdi>{input.prompt.person.name ?? input.prompt.person.id}</bdi></p>
-      )}
+      {person && <p><Requester person={person} /></p>}
       {summary && (
         <p className="text-muted-foreground mt-0.5 text-[13px]/[18px] break-words">
           {agent} wants to run {tool ? <Mono>{tool}</Mono> : "a tool"}
