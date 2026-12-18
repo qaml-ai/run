@@ -193,8 +193,8 @@ it("never gives two model issues of one model the same title", () => {
   expect(titles).toEqual({
     a: "23 people hit claude-sonnet-4-5 errors",
     b: "23 people hit claude-sonnet-4-5 errors (500)",
-    c: "23 people hit claude-sonnet-4-5 errors (c)",
-    d: "23 people hit claude-sonnet-4-5 errors (d)",
+    c: "23 people hit claude-sonnet-4-5 errors (2)",
+    d: "23 people hit claude-sonnet-4-5 errors (3)",
     e: "23 people hit gpt-5-mini errors",
   });
   expect(new Set(Object.values(titles)).size).toBe(5);

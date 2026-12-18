@@ -197,7 +197,7 @@ function tellApart(noun: TitlePart[], { summary, key }: IssueGroup, taken: Set<s
     taken.add(name);
     return [];
   }
-  for (const detail of [shortErrorOf(summary), key]) {
+  for (const detail of [shortErrorOf(summary)]) {
     if (!detail) continue;
     const text = ` (${detail})`;
     if (!taken.has(name + text)) {

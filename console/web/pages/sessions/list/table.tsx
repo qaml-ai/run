@@ -96,7 +96,7 @@ function PreviewLine({ preview }: { preview: Preview | null | undefined }) {
   }
   if (!preview) return <span className="block h-[18px]" aria-hidden="true" />;
   const text = preview.kind === "asked" ? `Asked: ${preview.text}`
-    : preview.kind === "wants" ? (preview.summary ? `${preview.summary} · wants to run ${preview.tool}` : `Wants to run ${preview.tool}`)
+    : preview.kind === "wants" ? (preview.summary ?? `Wants to run ${preview.tool}`)
       : preview.who === "agent" ? `Agent: ${preview.text}` : preview.text;
   return <TableMeta className="mt-px">{text}</TableMeta>;
 }

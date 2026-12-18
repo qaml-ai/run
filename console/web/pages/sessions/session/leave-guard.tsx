@@ -8,7 +8,7 @@ import { Button } from "@/components/ui/button";
 import { navigate, useNavigationGuard } from "@/lib/router";
 import { sessionHref } from "../links";
 import type { Answering, Choice } from "./answer";
-import { approvalTool } from "./live";
+import { approvalSummary, approvalTool } from "./live";
 
 const BASE = "/console/";
 /** The console path the address shows, as the router compares it ("sessions/agt_1"). */
@@ -20,7 +20,8 @@ const placeOf = (state: unknown) => {
 
 function holdWords(choice: Choice) {
   const tool = approvalTool(choice.input);
-  const named = tool ? <code className="font-mono text-[0.92em]">{tool}</code> : "the tool";
+  const summary = approvalSummary(choice.input);
+  const named = summary ? <bdi>{summary}</bdi> : tool ? <code className="font-mono text-[0.92em]">{tool}</code> : "the tool";
   const what = choice.kind === "approve" ? <>Approving {named} is</> : choice.kind === "deny" ? <>Denying {named} is</> : <>Your answer is</>;
   return <>{what} still in its 5-second hold. Leaving sends it now.</>;
 }

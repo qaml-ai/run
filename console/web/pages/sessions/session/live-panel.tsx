@@ -213,7 +213,8 @@ const holdsRow = (answer: Answering) => answer.phase === "holding" || answer.pha
 
 function decisionWords(choice: Choice, agent: string | null) {
   const tool = approvalTool(choice.input);
-  const named = tool ? <Mono>{tool}</Mono> : "the tool";
+  const summary = approvalSummary(choice.input);
+  const named = summary ? <bdi>{summary}</bdi> : tool ? <Mono>{tool}</Mono> : "the tool";
   const who = agentSubject(agent);
   switch (choice.kind) {
     case "approve": return { doing: <>Approving {named}</>, done: <>Approved. {who} is running {named}.</> };

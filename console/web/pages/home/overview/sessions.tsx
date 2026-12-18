@@ -77,7 +77,7 @@ function waitingSub({ waiting, split, oldestWaitingAt, oldestSummary, now }: Liv
   return (
     <>
       {counts}
-      <span className="text-foreground mt-0.5 block truncate" title={oldestSummary}>Oldest: <bdi>{oldestSummary}</bdi></span>
+      <span className="text-foreground mt-0.5 line-clamp-2">Oldest: <bdi>{oldestSummary}</bdi></span>
     </>
   );
 }
