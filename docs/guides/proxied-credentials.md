@@ -7,6 +7,12 @@ that VM's gateway.
 
 Reference: [`v2/docs/API_V2.md`](../../v2/docs/API_V2.md) ("Proxied credentials").
 
+## AWS roles
+
+For [AWS monitoring with an IAM role](aws-role-credentials.md), supply `awsRoleArn` instead of `value` and
+omit `inject`. The gateway uses OIDC federation and SigV4. Use the same attachment rules below.
+The AWS guide includes the IAM trust and permissions policies, CLI commands and supported hosts.
+
 ## Store a credential
 
 In the console, open **Integrations → Credentials** and select **camelRun credentials**. You can also
@@ -98,7 +104,7 @@ $ curl -s https://api.stripe.com/v1/balance -H "Authorization: Bearer $STRIPE_AP
 
 ## What you get back
 
-The gateway does not mask or rewrite responses, as in Claude Managed Agents. Whatever the upstream sends reaches the
+For stored values the gateway does not mask or rewrite responses, as in Claude Managed Agents. Whatever the upstream sends reaches the
 sandbox unchanged: status, headers, and body. If a service echoes the value back (httpbin-style echo endpoints, an API
 that returns the key it was called with, a redirect that copies it into `Location`), the sandbox sees the value.
 Choose `allowedHosts` accordingly. The boundary is which hosts get the value and where in the request it goes, not
@@ -111,7 +117,8 @@ what comes back.
 | HTTPS headers, query parameter values, bodies, `Authorization: Basic` | Covered (`inject`) |
 | git over HTTPS (GitHub, GitLab, Bitbucket, self-hosted) | Covered (`git` helper or `http.extraHeader`) |
 | Plain HTTP, IP addresses, ports other than 443, URLs with userinfo | Never substituted, on any network policy |
-| AWS SigV4, HMAC request signing, GCP service-account JWTs, OAuth2 client credentials, mTLS | Not possible: the client signs with the secret itself |
+| AWS SigV4 | [AWS role credentials](aws-role-credentials.md) for CloudTrail, GuardDuty, CloudWatch alarms and S3. AWS errors return status only. |
+| Other HMAC request signing, GCP service-account JWTs, OAuth2 client credentials, mTLS | Outside the scope of value substitution |
 | SSH (`git@…`), Postgres, MySQL, raw TCP | Not covered. These need an SSH agent served from the Worker or a terminating database proxy. The sandbox has no reverse channel for the first, limited egress allows only ports 80 and 443, and Hyperdrive bindings are fixed per deploy. |
 
 ## Audit

@@ -27,10 +27,16 @@ export const webhookRoutes = {
   test_webhook: ["POST", "/v3/webhooks/:id/test"],
   delete_webhook: ["DELETE", "/v3/webhooks/:id"],
 } as const;
+export const credentialRoutes = {
+  get_credential: ["GET", "/v3/credentials/:key"],
+  put_credential: ["PUT", "/v3/credentials/:key"],
+  delete_credential: ["DELETE", "/v3/credentials/:key"],
+} as const;
 export const v3Routes = {
   ...accountRoutes,
   ...observabilityRoutes,
   ...webhookRoutes,
+  ...credentialRoutes,
   get_slot_history: ["GET", "/v3/slots/history"],
   list_models: ["GET", "/v3/models"],
   get_model: ["GET", "/v3/models/:id"],

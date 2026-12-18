@@ -27,6 +27,9 @@ export const commands = {
   update_webhook: "webhooks update",
   test_webhook: "webhooks test",
   delete_webhook: "webhooks delete",
+  get_credential: "credentials get",
+  put_credential: "credentials put",
+  delete_credential: "credentials delete",
   create_agent: "agents create",
   list_models: "models list",
   get_model: "models get",
@@ -81,10 +84,12 @@ function parameters(op: V3Operation) {
   return Array.from(v3Routes[op][1].matchAll(/:(\w+)/g), match => match[1]);
 }
 
+const requiresYes = (op: V3Operation) => v3Routes[op][0] === "DELETE" || op === "put_credential";
+
 function usage(op: V3Operation) {
   const args = parameters(op).map(name => `<${name}>`);
   if (positional[op]) args.push(`[${positional[op]}…]`);
-  if (v3Routes[op][0] === "DELETE") args.push("--yes");
+  if (requiresYes(op)) args.push("--yes");
   return [commands[op], ...args].join(" ");
 }
 
@@ -108,6 +113,7 @@ const examples: Partial<Record<V3Operation, string>> = {
   summarize_admission: "--group-by day --days 7", get_usage: "--by session --days 7", get_billing: "--no-detail",
   query_sql: '"SELECT session_id, run_id FROM runs LIMIT 5"',
   create_webhook: "--webhook-url https://example.org/events --events run.completed --yes",
+  put_credential: "--aws-role-arn arn:aws:iam::123456789012:role/Monitor --env-name AWS_ACCESS_KEY_ID --allowed-hosts cloudtrail.us-east-1.amazonaws.com --yes",
   update_webhook: "--no-enabled", list_issues: "--state open", update_issue: "--state resolved",
 };
 
@@ -217,11 +223,14 @@ export async function v3Command(argv: string[], io: Io): Promise<number> {
   }
   if (!op) throw new Error("Unknown v3 command. Run camelrun v3 --help for usage.");
   const names = parameters(op);
-  if (args.length < names.length || (!positional[op] && args.length > names.length) || (v3Routes[op][0] === "DELETE" && !flags.yes)) {
+  if (args.length < names.length || (!positional[op] && args.length > names.length) || (requiresYes(op) && !flags.yes)) {
     throw new Error(`Usage: camelrun v3 ${usage(op)}`);
   }
   const params = Object.fromEntries(names.map((name, index) => [name, args[index]]));
   const { query, body, idempotencyKey, cursor } = requestOptions(op, flags, args.slice(names.length));
+  if (op === "put_credential" && (!body?.awsRoleArn || "value" in body || "inject" in body)) {
+    throw new Error("Provide --aws-role-arn. AWS role credentials do not accept value or inject.");
+  }
   const credentials = resolve({ apiKey: flags["api-key"], url: flags.url }, io.env);
   const json = !!flags.json || !io.tty;
   let arrayOpen = false;

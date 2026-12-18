@@ -11,7 +11,7 @@
  * a delete followed by a create of the same key never revives the old binding.
  */
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, generateKeyPairSync } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -84,7 +84,10 @@ describe("native proxied credentials (/v2/credentials) through the real Worker a
       compatibility_date: "2026-11-05",
       compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
       // A durable-task engine: a failed new-agent upsert deletes the half-made agent through it (#1783).
-      vars: { ADMIN_SECRET, VAULT_SECRET, CAMELFS_URL: "http://127.0.0.1:9", DEFAULT_MODEL: "mock/default", DURABLE_TASK_ENGINE: "durable_object" },
+      vars: { ADMIN_SECRET, VAULT_SECRET,
+        WAG_ISSUER_BASE_URL: "https://run.example.test/v2",
+        WAG_SIGNING_PRIVATE_JWK: JSON.stringify({ ...generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey.export({ format: "jwk" }), kid: "test" }),
+        CAMELFS_URL: "http://127.0.0.1:9", DEFAULT_MODEL: "mock/default", DURABLE_TASK_ENGINE: "durable_object" },
       durable_objects: {
         bindings: [
           { name: "TENANT_DO", class_name: "TenantDO" },
@@ -595,6 +598,60 @@ describe("native proxied credentials (/v2/credentials) through the real Worker a
     const bindings = (await operatorBindings("old-child")) as Array<Binding & { kind?: string; ghEnv?: boolean }>;
     assert.equal(bindings.filter((b) => b.ghEnv).length, 1, JSON.stringify(bindings.map((b) => [b.name, b.ghEnv])));
     assert.notEqual(bindings.find((b) => b.ghEnv)!.credentialId, inherited.credentialId, "the agent's own repo has GH_TOKEN");
+  });
+
+  it("signs only for the current tenant role and host policy and never forwards STS or AWS diagnostics", async () => {
+    const path = "/v2/credentials/monitor";
+    const host = "cloudtrail.us-east-1.amazonaws.com";
+    const other = "monitoring.us-east-1.amazonaws.com";
+    const role = { awsRoleArn: "arn:aws:iam::123456789012:role/audit/Monitor", envName: "AWS_ACCESS_KEY_ID", allowedHosts: [host] };
+    for (const patch of [{ value: CANARY }, { inject: ["header"] }, { awsRoleArn: "arn:aws:iam::123456789012:user/Other" },
+      { allowedHosts: [host, OTHER] }, { allowedHosts: ["*.s3.us-east-1.amazonaws.com"] }]) {
+      assert.equal((await api("PUT", path, { ...role, ...patch })).status, 400);
+    }
+    const created = await api("PUT", path, role);
+    assert.equal(created.status, 201, created.text);
+    const oidc = created.json.awsOidc as Record<string, string>;
+    assert.match(oidc.issuer!, /^https:\/\/run\.example\.test\/v2\/issuers\/iss_[a-z0-9]{26}$/);
+    assert.equal(oidc.subject, `aws:credential:${created.json.id}`);
+    assert.equal(oidc.audience, "sts.amazonaws.com");
+    assert.deepEqual(created.json.inject, []);
+    const second = await api("PUT", path, role, otherKey);
+    assert.notEqual((second.json.awsOidc as typeof oidc).issuer, oidc.issuer);
+    for (const patch of [{ value: CANARY }, { inject: ["basic"] }, { allowedHosts: [OTHER] }, { awsRoleArn: role.awsRoleArn + "2" }]) {
+      assert.equal((await api("PUT", path, patch)).status, 400);
+    }
+    const agent = "/v2/agents/aws-monitor";
+    assert.equal((await api("PUT", agent, { credentials: [{ credential: "monitor", git: { username: "aws" } }] })).status, 400);
+    const attach = async () => {
+      const put = await api("PUT", agent, { credentials: ["monitor"], network: { allowedHosts: [host, other] } });
+      assert.ok(put.status < 300, put.text);
+      return operatorBindings("aws-monitor");
+    };
+    const bound = await attach();
+    const send = (destination: string, bindings = bound, suffix = "/") => gateway(bindings, {
+      url: "https://" + destination + suffix, method: "POST", headers: { authorization: "Bearer " + bindings[0]!.placeholder }, body: "{}",
+    }, [host, other]);
+    assert.deepEqual(JSON.parse((await send(other)).body), { signed: false, exchanges: 0 });
+    const expected = { signed: true, exchanges: 1, claims: { ...oidc, role: role.awsRoleArn } };
+    for (const res of await Promise.all([send(host), send(host)])) {
+      assert.equal(res.status, 200, res.body);
+      assert.deepEqual(JSON.parse(res.body), expected);
+    }
+    const error = await send(host, bound, "/error");
+    assert.equal(error.status, 403);
+    assert.equal(error.body, "");
+    assert.equal((await api("PUT", path, { allowedHosts: [other] })).status, 200);
+    assert.equal(JSON.parse((await send(host)).body).signed, false);
+    assert.deepEqual(JSON.parse((await send(other)).body), expected);
+    assert.equal((await api("DELETE", path)).status, 200);
+    assert.equal((await send(other)).status, 502);
+    const denied = await api("PUT", path, { ...role, awsRoleArn: "arn:aws:iam::123456789012:role/Denied" });
+    assert.notEqual((denied.json.awsOidc as typeof oidc).subject, oidc.subject);
+    assert.equal((await send(other)).status, 502);
+    const refused = await send(host, await attach());
+    assert.equal(refused.status, 502);
+    assert.ok(!refused.body.includes("private-sts-diagnostic"));
   });
 
   it("no API response of this test held a value", () => {

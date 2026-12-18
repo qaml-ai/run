@@ -423,6 +423,21 @@ For MCP, pass `confirm: true` when creating or deleting a webhook or changing it
 destination or event filters. Signing secrets are never accepted or returned
 over MCP. Use REST to obtain a generated secret at creation.
 
+## AWS role credentials
+
+`PUT /v3/credentials/{key}` creates an AWS role credential with `awsRoleArn`,
+`envName` and exact AWS endpoints in `allowedHosts`. The same key and role ARN
+update its settings. Use `If-None-Match: *` for create only. The hosted MCP
+tool `put_credential` takes the same fields plus `key` and `confirm: true`.
+The reply includes `awsOidc.issuer`, `awsOidc.subject` and `awsOidc.audience`
+for your role's trust policy. See [proxied credentials](../guides/proxied-credentials.md).
+
+`GET` and `DELETE` on that path work for any native credential. The corresponding
+MCP tools are `get_credential` and `delete_credential`. Deletion requires
+`confirm: true` over MCP. For OAuth, reads require `credential:read` or
+`credential:write`, and writes require `credential:write`. Only a team key
+can change an existing role's allowed hosts.
+
 ## Access and errors
 
 A full-access team key works on both versions. The stored scopes are unchanged.
@@ -490,6 +505,9 @@ MCP omits session tokens. The OpenAPI operation IDs match the tool names.
 | `PATCH /v3/webhooks/{id}` | `update_webhook` | Change or pause a subscription |
 | `POST /v3/webhooks/{id}/test` | `test_webhook` | Send a webhook test |
 | `DELETE /v3/webhooks/{id}` | `delete_webhook` | Delete a subscription |
+| `GET /v3/credentials/{key}` | `get_credential` | Read native credential metadata |
+| `PUT /v3/credentials/{key}` | `put_credential` | Create or update an AWS role credential |
+| `DELETE /v3/credentials/{key}` | `delete_credential` | Delete a native credential |
 | `GET /v3/slots/history` | `get_slot_history` | Read slot and queue counts at peak demand and time at the limit |
 | `GET /v3/models` | `list_models` | List usable models or include unavailable models |
 | `GET /v3/models/{id}` | `get_model` | Read a model by URL-encoded catalog ID |

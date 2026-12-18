@@ -3,9 +3,10 @@ import { startAgentRun } from "../agent-run-start.ts";
 import { getAgentStub } from "../agent/shared.ts";
 import { readAgentView } from "../agent/view.ts";
 import { assertTenantScope, authenticateRequest, parseRequestCredentials } from "../auth.ts";
+import { putCredentialResponse } from "../credential-routes.ts";
 import { assertCredentialConfig } from "../credentials/native.ts";
 import { randomId, sha256Hex } from "../crypto.ts";
-import { upsertDefinitionFor } from "../definitions.ts";
+import { parseIfNoneMatch, upsertDefinitionFor } from "../definitions.ts";
 import type { upsertKeyedAgent } from "../index.ts";
 import { toApiErrorResponse } from "../lib/api-error-response.ts";
 import { canonicalJson } from "../lib/config-hash.ts";
@@ -19,7 +20,7 @@ import { executeAnalyticsSql, SQL_HTTP_MAX_BYTES } from "../observability/sql-qu
 import { queryRuns, summarizeRuns } from "../runs-observability.ts";
 import { callTenantRpcOrPending, getTenantStub, isMissingRpcMethod } from "../tenant-rpc.ts";
 import { extractApiError, type AgentUpsertInput, type AuthContext, type Env, type StartRunInput } from "../types.ts";
-import { accountRoutes, observabilityRoutes, v3Routes, webhookRoutes, type V3Operation } from "../v3-routes.ts";
+import { accountRoutes, credentialRoutes, observabilityRoutes, v3Routes, webhookRoutes, type V3Operation } from "../v3-routes.ts";
 import { createWebhookRecord } from "../webhooks.ts";
 import { accountQuery, accountView } from "./account.ts";
 import { observabilityQuery, observabilityView } from "./observability.ts";
@@ -270,6 +271,10 @@ async function perform(c: Ctx, op: V3Operation, core: Core): Promise<Response> {
   }
   const tenant = getTenantStub(c.env, auth.tenantId);
   const [method, template] = v3Routes[op];
+  if (op === "put_credential") {
+    assertTenantScope(auth, "credential:write");
+    return putCredentialResponse(c, auth, "v3", parseIfNoneMatch(c.req.header("if-none-match")));
+  }
   if (op === "list_models" || op === "get_model") {
     assertTenantScope(auth, ["models:read", "agent:read"]);
     if (op === "list_models") {
@@ -358,7 +363,7 @@ async function perform(c: Ctx, op: V3Operation, core: Core): Promise<Response> {
   const account = Object.hasOwn(accountRoutes, op);
   const obs = Object.hasOwn(observabilityRoutes, op);
   const webhook = Object.hasOwn(webhookRoutes, op);
-  const tenantOnly = account || obs || webhook;
+  const tenantOnly = account || obs || webhook || Object.hasOwn(credentialRoutes, op);
   if (tenantOnly && auth.kind === "agent") throw apiError("forbidden", "A tenant token is required");
   const path = tenantOnly
     ? template.replace("/v3/people", "/v2/users").replace("/v3/limits", "/v2/billing").replace("/v3/", "/v2/")

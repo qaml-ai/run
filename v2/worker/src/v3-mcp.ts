@@ -5,7 +5,7 @@ import * as z from "zod";
 import { sharedAgentConfigFields } from "./hosted-mcp-agent-config.ts";
 import { collectSensitiveStrings, scrubSecretsFromText, SENSITIVE_MCP_META_KEY } from "./lib/sensitive-mcp.ts";
 import { boundSqlReply, SQL_MCP_MAX_BYTES, type SqlQueryResponse } from "./observability/sql-query.ts";
-import { v3Routes, webhookRoutes, type V3Operation } from "./v3-routes.ts";
+import { credentialRoutes, v3Routes, webhookRoutes, type V3Operation } from "./v3-routes.ts";
 import { STATUS, UNASSIGNED, UNTITLED_AGENT, V3_SEGMENT } from "./v3/model.ts";
 
 const descriptions: Partial<Record<V3Operation, string>> = {
@@ -25,6 +25,9 @@ const descriptions: Partial<Record<V3Operation, string>> = {
   update_webhook: "Change a subscription. Confirm URL or event changes with confirm=true.",
   delete_webhook: "Remove a subscription with confirm=true.",
   test_webhook: "Send a test event to a webhook.",
+  get_credential: "Read credential metadata, including AWS OIDC trust settings for an IAM role.",
+  put_credential: "Configure AWS SigV4 signing with an IAM role. Supply envName and exact regional allowedHosts on create. Confirm with confirm=true. Never send AWS keys.",
+  delete_credential: "Remove a stored credential by key with confirm=true.",
   list_calls: "List model and tool calls for a run.",
 };
 
@@ -80,6 +83,11 @@ function fields(): Partial<Record<V3Operation, z.ZodRawShape>> {
     create_webhook: { url: z.string(), events, schemaVersion, confirm: z.literal(true) },
     update_webhook: { url: text, events, enabled: flag, confirm: flag },
     delete_webhook: { confirm: z.literal(true) },
+    put_credential: {
+      awsRoleArn: z.string(), envName: text, allowedHosts: z.array(z.string()).optional(),
+      description: text.nullable(), metadata: z.record(z.string(), z.string()).optional(), confirm: z.literal(true),
+    },
+    delete_credential: { confirm: z.literal(true) },
     create_agent: { slug: z.string(), ...defaults },
     replace_agent: defaults,
     update_agent: defaults,
@@ -155,11 +163,12 @@ export function createV3McpServer(
     }
     const read = method === "GET" || name === "query_sql";
     const webhook = Object.hasOwn(webhookRoutes, name);
-    const sensitive = !query;
+    const credential = Object.hasOwn(credentialRoutes, name);
+    const sensitive = credential || !query;
     if (sensitive) sensitiveTools.add(name);
     server.registerTool(name, {
       description: `${descriptions[name] ?? name.replaceAll("_", " ")} (${method} ${template})`,
-      inputSchema: webhook ? z.strictObject(shape) : z.object(shape).catchall(query ? z.union([z.string(), z.number(), z.boolean(), z.null()]) : z.unknown()),
+      inputSchema: webhook || credential ? z.strictObject(shape) : z.object(shape).catchall(query ? z.union([z.string(), z.number(), z.boolean(), z.null()]) : z.unknown()),
       annotations: {
         readOnlyHint: read,
         destructiveHint: !read && !/^(create_|send_message|start_run|run_stateless|fork_session)/.test(name),
@@ -169,7 +178,7 @@ export function createV3McpServer(
     }, async (args) => {
       if (!dispatch || !rawBearer) throw new Error("Authenticated dispatcher unavailable");
       const body: Record<string, unknown> = { ...args };
-      if (webhook) {
+      if (webhook || credential) {
         if (name === "update_webhook" && ("url" in body || "events" in body) && body.confirm !== true) {
           throw new Error("Changing a webhook URL or event subscription requires confirm=true");
         }

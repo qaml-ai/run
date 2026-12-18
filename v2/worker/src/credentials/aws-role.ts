@@ -43,7 +43,7 @@ async function exchange(env: Env, role: AwsRole, id: string): Promise<Session> {
   });
   const response = await fetchChecked("https://sts.us-east-1.amazonaws.com/", {
     label: "AWS web identity", timeoutMs: 10_000, maxBytes: 64 * 1024, errorBodyBytes: 0,
-    init: { method: "POST", redirect: "error", body: body.toString(), headers: { "content-type": "application/x-www-form-urlencoded" } },
+    init: { method: "POST", redirect: "manual", body: body.toString(), headers: { "content-type": "application/x-www-form-urlencoded" } },
   });
   const xml = /<Credentials>([\s\S]*?)<\/Credentials>/.exec(response.text())?.[1] ?? "";
   const field = (tag: string) => new RegExp(`<${tag}>([^<\\s]+)</${tag}>`).exec(xml)?.[1];

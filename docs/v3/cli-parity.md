@@ -38,6 +38,9 @@ accepts `--json`. Raw `--query`, `--config` and `--data` still work.
 | `update_webhook` | `camelrun v3 webhooks update <id>` | Body | `--no-enabled` or `--events` / `--webhook-url` with `--yes` |
 | `test_webhook` | `camelrun v3 webhooks test <id>` | Direct | Send a test delivery |
 | `delete_webhook` | `camelrun v3 webhooks delete <id> --yes` | Direct | Confirmed deletion |
+| `get_credential` | `camelrun v3 credentials get <key>` | New | Metadata including AWS trust settings |
+| `put_credential` | `camelrun v3 credentials put <key> --yes` | New | `--aws-role-arn`, `--env-name`, `--allowed-hosts` |
+| `delete_credential` | `camelrun v3 credentials delete <key> --yes` | New | Confirmed deletion |
 | `get_slot_history` | `camelrun v3 slots history` | New | `--since`, `--until`, `--bucket-ms`, `--group-by`, `--agent`, `--cursor` |
 | `create_agent` | `camelrun v3 agents create` | Body | `--slug`, `--name`, `--instructions`, `--model`, `--handoff-tools` |
 | `list_models` | `camelrun v3 models list` | New | `--include unavailable --key-scope work --all` |
@@ -137,6 +140,6 @@ The top-level CLI still uses v2. It covers login, models, agents, runs, streamin
 history, keys, task handoff, GitHub credentials and repository transfers.
 A v2 agent key identifies a v3 session. Top-level `stream` uses the v2 event stream.
 V3 follows JSON event pages. The separate `/mcp` and `/v2/mcp` catalogs include
-standalone skill and credential management. Repository file operations and vendor
+standalone skill management and secret value rotation. Repository file operations and vendor
 environment APIs are separate too. These have no standalone `/v3/mcp` tools.
 See the [v2 parity map](../../v2/worker/src/mcp-parity.ts) for that boundary.

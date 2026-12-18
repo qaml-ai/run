@@ -13,13 +13,13 @@ test("all v3 operations match the worker manifest", async () => {
     return Response.json({});
   } });
   const params = { agent: "help", session: "ticket #1", runId: "run_1", inputId: "in", scheduleId: "sched",
-    personId: "person@example.org", slug: "signup", id: "obj_1" };
+    personId: "person@example.org", slug: "signup", id: "obj_1", key: "monitor" };
   for (const operation of Object.keys(manifest) as V3Operation[]) {
     const [method, template] = manifest[operation];
     await client.request(operation, { params });
     const path = template.replace(":agent", "help").replace(":session", "ticket%20%231")
       .replace(":runId", "run_1").replace(":inputId", "in").replace(":scheduleId", "sched")
-      .replace(":personId", "person%40example.org").replace(":slug", "signup").replace(":id", "obj_1");
+      .replace(":personId", "person%40example.org").replace(":slug", "signup").replace(":id", "obj_1").replace(":key", "monitor");
     assert.equal(sent.pop(), `${method} https://example.test${path}`);
   }
   await assert.rejects(client.sessions.get(".."), { code: "invalid_request" });

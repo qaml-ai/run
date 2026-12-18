@@ -6,7 +6,8 @@
  * (`lib/egress-secrets.ts`); the response is passed on unmodified.
  *
  * Storage (the tenant's TenantDO `compat_docs`):
- * - `v2.credential` / `crd_…`: the record, its value sealed with VAULT_SECRET bound to
+ * - `v2.credential` / `crd_…`: the record. AWS roles store only ARN and issuer in place of a secret.
+ *   Other credentials have a value sealed with VAULT_SECRET bound to
  *   `vault-credential:<tenant>:v2:<crd id>` (`credentialAad`). The id is minted at create and never reused, so a
  *   DELETE followed by a PUT of the same key is a new credential: VMs bound to the old one keep getting a 502.
  * - `v2.credential_key` / `<key>`: the key's claim (`ifAbsent`), naming the record id.

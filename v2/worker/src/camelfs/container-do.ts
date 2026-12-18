@@ -354,7 +354,7 @@ export class CamelfsEgressGateway extends WorkerEntrypoint<Env, EgressProps> {
    * A request of a VM with bound credentials (`lib/egress-secrets.ts`): each placeholder is replaced by its
    * credential's secret, read from the tenant now, only where the credential allows (host, headers, query, Basic or
    * body). When a placeholder must be replaced and cannot be, the request is not sent: the sandbox gets a 502. The
-   * response is passed on unmodified (not masked, as in Claude Managed Agents); each use is counted in Analytics
+   * response is passed on unmodified except for signed AWS errors. Each use is counted in Analytics
    * Engine (never a value, never the URL's query).
    */
   private async egressWithSecrets(request: Request, secrets: EgressSecretsProps): Promise<Response> {
@@ -364,7 +364,13 @@ export class CamelfsEgressGateway extends WorkerEntrypoint<Env, EgressProps> {
     if (out instanceof Response) return out;
     if (out.usage.length) recordCredentialUsage(this.env, secrets.tenantId, request.method, new URL(request.url).hostname, out.usage);
     try {
-      return withoutHopByHop(await fetch(out.request, { redirect: "manual" }));
+      const response = await fetch(out.request, { redirect: "manual" });
+      // AWS error diagnostics can echo the canonical request, including the STS security token.
+      if (response.status >= 400 && out.usage.some(u => u.location === "sigv4")) {
+        await response.body?.cancel().catch(() => {});
+        return new Response(null, { status: response.status, headers: { "Cache-Control": "no-store" } });
+      }
+      return withoutHopByHop(response);
     } catch (err) {
       // A streamed body stops at a placeholder whose credential is gone (EgressSubstitutionError): not sent whole.
       if (err instanceof Error && err.name === "EgressSubstitutionError") return egressSubstitutionFailed(err.message);

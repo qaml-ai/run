@@ -44,7 +44,12 @@ const bucketMs = { ...int, minimum: 1, maximum: Number.MAX_SAFE_INTEGER, default
   description: "Width in milliseconds, starting at since. Request at most 288 time buckets." };
 const slotGroup = { ...text, enum: ["tenant", "agent"] };
 const webhookEvents = { ...list(text), type: ["array", "null"] };
+const credential = { awsRoleArn: text, envName: text, allowedHosts: list(text), description: cursor, metadata: object() };
 const schemas = {
+  Credential: object({
+    id: text, key: text, ...credential, inject: list(text),
+    awsOidc: object({ issuer: text, audience: text, subject: text }, "issuer", "audience", "subject"),
+  }, "id", "key", "envName", "allowedHosts"),
   Model: object({
     id: text, provider: text, modelId: text, aliases: list(text), reasoning: flag, contextWindow: nullableInt,
     maxTokens: nullableInt, input: list(text), cost: { type: ["object", "null"] }, pricingNote: text, pricingUrl: text,
@@ -179,6 +184,10 @@ const operations: Record<V3Operation, Operation> = {
   query_sql: { summary: "Run a read-only analytics query including runs.title (nullable text) and runs.handoff (nullable boolean)", body: object({ sql: text, limit: int, schemaVersion }, "sql"),
     result: object({ rows: list(object()), columns: list(object()), count: int, cut: flag, truncated: flag }) },
   list_webhooks: { summary: "List webhook subscriptions and delivery health", result: object({ webhooks: list(ref("Webhook")) }) },
+  get_credential: { summary: "Read native credential metadata", result: ref("Credential") },
+  put_credential: { summary: "Create or update an AWS role credential",
+    body: object(credential, "awsRoleArn"), result: ref("Credential") },
+  delete_credential: { summary: "Delete a native credential", result: object({ key: text, deleted: flag }) },
   create_webhook: { summary: "Subscribe a URL to team events",
     body: object({ url: text, events: webhookEvents, schemaVersion, secret: { ...text, writeOnly: true } }, "url"),
     result: { allOf: [ref("Webhook"), object({ secret: { ...text, readOnly: true, description: "REST creation only. Keep private." } })] } },

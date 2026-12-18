@@ -296,6 +296,7 @@ const adminToolSchemas = lazy(() => {
     key: z.string().min(1).optional(),
     createOnly: z.boolean().optional(),
     value: z.string().optional(),
+    awsRoleArn: z.string().optional().describe("IAM role for AWS SigV4. Omit value and inject. Use exact regional AWS hosts."),
     envName: z.string().optional(),
     allowedHosts: z.array(z.string()).optional(),
     inject: z.array(z.enum(["header", "query", "body", "basic"])).optional(),
@@ -565,6 +566,7 @@ export function registerAdminTools(m: AdminMcpContext): void {
         const input = parseCredentialPut(
           pickDefined({
             value: args.value,
+            awsRoleArn: args.awsRoleArn,
             envName: args.envName,
             allowedHosts: args.allowedHosts,
             inject: args.inject,
@@ -679,7 +681,7 @@ export function registerAdminTools(m: AdminMcpContext): void {
   );
   if (hasScope(auth, "credential:write")) reg(
     "credentials_write", "Manage credentials and vaults",
-    "Requires confirm: true. put_credential creates (key, value, envName, allowedHosts) or rotates (key, value). Use secure input, never paste secrets in chat. Vault credentials use vendor auth. Returns metadata only.",
+    "Requires confirm: true. put_credential creates (key, value or awsRoleArn, envName, allowedHosts) or rotates (key, value). Use secure input, never paste secrets in chat. Vault credentials use vendor auth. Returns metadata only, including awsOidc for an IAM role.",
     schemas.credentialsWrite, WRITE_OPEN_ANN, (args) => writeCredentials(args),
     { scope: "credential:write", sensitive: true, credential: true },
   );
