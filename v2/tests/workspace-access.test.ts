@@ -40,6 +40,13 @@ describe("read-only workspace policy (unit)", () => {
       assert.equal(deniesWrite(a, p), true, p);
     }
     for (const p of ["refs/a", "scratch/x", "vendor/other", "vendor"]) assert.equal(deniesWrite(a, p), false, p);
+    // Traversal spellings are canonicalized before matching; escaping the workspace root fails closed.
+    assert.equal(deniesWrite(a, "scratch/../ref/a"), true);
+    assert.equal(deniesWrite(a, "a/b/../../ref"), true);
+    assert.equal(deniesWrite(a, "../ref/a"), true);
+    assert.equal(deniesWrite(a, "ref/../scratch"), false);
+    assert.equal(deniesRemove(a, "scratch/../vendor"), true);
+    assert.equal(deniesRemove(a, "../vendor"), true);
     assert.equal(deniesRemove(a, "vendor"), true);
     assert.equal(deniesRemove(a, ""), true);
     assert.equal(deniesRemove(a, "vendor/other"), false);
@@ -61,6 +68,17 @@ describe("read-only workspace policy (unit)", () => {
     assert.deepEqual(accessFromKey(workspaceAccessKey(p)), p);
     assert.deepEqual(accessFromKey("ro"), { readOnly: true });
     assert.deepEqual(accessFromKey(""), {});
+    // Paths with newlines or `|` round-trip without colliding with other path lists or sandbox key separators.
+    for (const readOnlyPaths of [["a\nb"], ["a|b"], ["a\nb", "c"], ["a", "b/c"]]) {
+      const policy = { readOnlyPaths };
+      const key = workspaceAccessKey(policy);
+      assert.doesNotMatch(key, /[\n|]/, key);
+      assert.deepEqual(accessFromKey(key), policy);
+      assert.equal(deniesWrite(accessFromKey(key), readOnlyPaths[0]!), true);
+    }
+    assert.notEqual(workspaceAccessKey({ readOnlyPaths: ["a\nb"] }), workspaceAccessKey({ readOnlyPaths: ["a", "b"] }));
+    assert.deepEqual(accessFromKey("rp;%5B%22a%22%5D"), { readOnlyPaths: ["a"] });
+    assert.deepEqual(accessFromKey("rp;not-json"), { readOnly: true });
   });
 
   it("carries sessionDir in the policy and its key, apart from any restriction", () => {
