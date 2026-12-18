@@ -26,6 +26,18 @@ test("all v3 operations match the worker manifest", async () => {
   assert.deepEqual(sent, []);
 });
 
+test("agent writes keep secretsFrom out of the defaults", async () => {
+  const client = new CamelRunV3({ apiKey: "test", baseUrl: "https://example.test", fetch: async (url, init) => {
+    assert.equal(new URL(url).searchParams.get("secretsFrom"), "source");
+    assert.ok(!("secretsFrom" in JSON.parse(String(init?.body))));
+    return Response.json({});
+  } });
+  const options = { secretsFrom: "source" };
+  await client.agents.create({ slug: "copy" }, options);
+  await client.agents.replace("copy", {}, options);
+  await client.agents.update("copy", {}, options);
+});
+
 test("v3 preserves inline creation, nested and indexed reads, cursors and JSON envelopes", async () => {
   const requests: unknown[] = [];
   const client = new CamelRunV3({ apiKey: "test", baseUrl: "https://example.test", fetch: async (url, init) => {

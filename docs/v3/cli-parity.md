@@ -15,6 +15,9 @@ were JSON, one request at a time. The **Now** column highlights examples of the
 available options. Run any command with `--help` for the full list. Every command
 accepts `--json`. Raw `--query`, `--config` and `--data` still work.
 
+For agent writes, `--query secretsFrom=help` is equivalent to `--secrets-from help`.
+Keep the source outside the JSON supplied with `--data` or `--config`.
+
 | MCP tool | CLI command | Before | Now |
 | --- | --- | --- | --- |
 | `get_me` | `camelrun v3 me get` | Direct | Team and busy sessions |
@@ -41,13 +44,13 @@ accepts `--json`. Raw `--query`, `--config` and `--data` still work.
 | `put_credential` | `camelrun v3 credentials put <key> --yes` | New | `--aws-role-arn`, `--env-name`, `--allowed-hosts` |
 | `delete_credential` | `camelrun v3 credentials delete <key> --yes` | New | Confirmed deletion |
 | `get_slot_history` | `camelrun v3 slots history` | New | `--since`, `--until`, `--bucket-ms`, `--group-by`, `--agent`, `--cursor` |
-| `create_agent` | `camelrun v3 agents create` | Body | `--slug`, `--name`, `--instructions`, `--model`, `--handoff-tools` |
+| `create_agent` | `camelrun v3 agents create` | Body | `--slug`, `--name`, `--instructions`, `--model`, `--handoff-tools`, `--secrets-from` |
 | `list_models` | `camelrun v3 models list` | New | `--include unavailable --key-scope work --all` |
 | `get_model` | `camelrun v3 models get <id>` | New | Full ID and optional `--key-scope` |
 | `list_agents` | `camelrun v3 agents list` | Direct | Agent table with configured handoff tools |
 | `get_agent` | `camelrun v3 agents get <agent>` | Direct | Defaults and revision |
-| `replace_agent` | `camelrun v3 agents replace <agent>` | Body | Full defaults including `--handoff-tools` |
-| `update_agent` | `camelrun v3 agents update <agent>` | Body | Selected defaults, `--name`, `--handoff-tools '[]'` to clear |
+| `replace_agent` | `camelrun v3 agents replace <agent>` | Body | Full defaults including `--handoff-tools`, `--secrets-from` |
+| `update_agent` | `camelrun v3 agents update <agent>` | Body | Selected defaults, `--name`, `--handoff-tools '[]'` to clear, `--secrets-from` |
 | `delete_agent` | `camelrun v3 agents delete <agent> --yes` | Direct | Confirmed deletion, sessions kept |
 | `create_session` | `camelrun v3 sessions create` | Body + retry key | `--agent`, `--key`, `--handoff-tools`, `--idempotency-key` |
 | `list_sessions` | `camelrun v3 sessions list` | Query | `--agent`, `--state`, `--person`, `--include-system`, `--model-differs`, `--all` |
