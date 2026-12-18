@@ -9,7 +9,7 @@ export function CredentialFields({ value, onChange }: {
   onChange: (next: CredentialAttachment[]) => void;
 }) {
   const [cursor, setCursor] = useState<string>();
-  const choices = useApi<{ credentials: { key: string; envName: string }[]; next: string | null }>(
+  const choices = useApi<{ credentials: { key: string; envName: string; awsRoleArn?: string }[]; next: string | null }>(
     cursor === undefined ? undefined : `/v2/credentials?limit=100${cursor ? "&cursor=" + encodeURIComponent(cursor) : ""}`,
   );
   const next = choices.data?.next;
@@ -17,7 +17,7 @@ export function CredentialFields({ value, onChange }: {
     <div className="grid gap-2 text-[13px]/5">
       <p className="text-muted-foreground">
         Attach a saved <Link className="text-foreground underline" to="integrations/credentials">credential</Link> by name.
-        The sandbox gets a placeholder. Only allowed hosts receive the value.
+        The sandbox gets a placeholder. The gateway inserts secrets or signs AWS requests only for allowed hosts.
       </p>
       {value.map((item, i) => item.credential && (
         <div className="flex items-center justify-between gap-2" key={i}>
@@ -37,7 +37,7 @@ export function CredentialFields({ value, onChange }: {
             <SelectContent>
               <SelectItem value="">{choices.loading ? "Loading…" : !choices.data?.credentials.length ? "No saved credentials" : "Choose credential"}</SelectItem>
               {choices.data?.credentials.map(c => (
-                <SelectItem key={c.key} value={c.key} disabled={value.some(v => v.credential === c.key)}>{c.key} · {c.envName}</SelectItem>
+                <SelectItem key={c.key} value={c.key} disabled={value.some(v => v.credential === c.key)}>{c.key} · {c.envName}{c.awsRoleArn && " · AWS role"}</SelectItem>
               ))}
             </SelectContent>
           </Select>

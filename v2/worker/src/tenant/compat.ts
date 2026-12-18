@@ -299,6 +299,22 @@ export async function vaultWagToken(t: Tenant, req: VaultWagTokenRequest): Promi
   return t.wagBroker.token({ env: t.env, get: (ns, id) => compatGetSync(t, ns, id), workspace: workspaceIdFor(profile.id) }, req);
 }
 
+/** Internal to the egress gateway. Recheck the record in this tenant even on session hits.
+ * Never transfer STS errors (which can include the identity token) across the RPC boundary. */
+export async function awsRoleSession(t: Tenant, sessions: import("../credentials/aws-role.ts").AwsSessions, tenantId: string, id: string, host: string) {
+  if (requireProfile(t).id !== tenantId) return null;
+  const read = () => compatGetSync(t, "v2.credential", id)?.credential as import("../credentials/native.ts").NativeCredentialRecord | undefined;
+  const record = read();
+  if (!record?.aws || record.id !== id || !record.allowed_hosts.includes(host)) return null;
+  try {
+    const session = await sessions.get(t.env, record.aws, id);
+    // The policy can change or the credential can disappear during the exchange.
+    return read()?.allowed_hosts.includes(host) ? session : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function compatGet(t: Tenant, namespace: string, id: string): Promise<Record<string, unknown> | null> {
   if (!readProfileOrNull(t)) return null;
   return compatGetSync(t, namespace, id);

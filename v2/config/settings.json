@@ -648,7 +648,7 @@
       "feature": "wag",
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#secrets",
-      "note": "EC P-256 private JWK (with kid) that signs workload authorization grants (ES256); separate from the tool identity key. The API Worker publishes issuers' keys; the TenantDO signs: set it on both (with the split DO scripts, on the tenant script too)"
+      "note": "EC P-256 private JWK (with kid) that signs workload authorization grants and AWS identity tokens (ES256); separate from the tool identity key. The API Worker publishes issuers' keys; the TenantDO signs: set it on both (with the split DO scripts, on the tenant script too)"
     },
     {
       "name": "WAG_SIGNING_NEXT_PUBLIC_JWK",
@@ -738,7 +738,7 @@
       "feature": "wag",
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#core-settings",
-      "note": "https://<host>/v2: the base of workload authorization grant issuers (<base>/issuers/<id>); unset, wag credentials are refused"
+      "note": "https://<host>/v2: the base of workload grant and AWS OIDC issuers (<base>/issuers/<id>); unset, wag credentials are refused"
     },
     {
       "name": "WAG_ISSUER_MODE",

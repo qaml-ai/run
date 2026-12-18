@@ -284,7 +284,7 @@ Put each secret on every Worker the table names, with the same value.
 | `TOOL_IDENTITY_NEXT_PUBLIC_JWK` | Worker | Only while rotating the tool identity key | The public half (no `d`) of the key that will sign next, with its own `kid`: published in `/v2/.well-known/jwks.json` beside the signing key before the switch. See [Rotating the tool identity key](#rotating-the-tool-identity-key) | The public half of a new key |
 | `MCP_AUDIENCE_POLICY` | Worker | Only while checking the MCP audience rule | A plain var. `observe`: MCP runtime tokens keep the entry's `audience` as given, and each call the tenant-bound rule would change or refuse logs `mcp_runtime_audience_change` (tenant, server name, origin, old and new `aud`). Unset: the rule is enforced | `observe` for a short scan before enforcing |
 | `TOOL_IDENTITY_PREVIOUS_PUBLIC_JWK` | Worker | Only right after a planned rotation | The public half of the key that signed until the switch: still published, and its callback tokens still accepted, while they live. Never set it to a leaked key | The old key's public half |
-| `WAG_SIGNING_PRIVATE_JWK` | Worker (and the tenant script, same value) | `wag` vault credentials | EC P-256 private JWK with a `kid`, separate from the tool identity key; signs workload authorization grants (ES256, `typ: oauth-wag+jwt`). Its public key is served at `<issuer>/jwks.json`. Needs the plain vars `WAG_ISSUER_BASE_URL` (`https://<host>/v2`) and `WAG_ISSUER_MODE` (`deployment` on self-host). Missing or malformed: `wag_unavailable`. See [Workload authorization grants](../guides/workload-authorization-grants.md) | The second `node` command above |
+| `WAG_SIGNING_PRIVATE_JWK` | Worker (and the tenant script, same value) | `wag` vault credentials and [AWS roles](../guides/aws-role-credentials.md) | EC P-256 private JWK with a `kid`, separate from the tool identity key; signs workload authorization grants (ES256, `typ: oauth-wag+jwt`). Its public key is served at `<issuer>/jwks.json`. Needs the plain vars `WAG_ISSUER_BASE_URL` (`https://<host>/v2`) and `WAG_ISSUER_MODE` (`deployment` on self-host). Missing or malformed: `wag_unavailable`. See [Workload authorization grants](../guides/workload-authorization-grants.md) | The second `node` command above |
 | `WAG_SIGNING_NEXT_PUBLIC_JWK`, `WAG_SIGNING_PREVIOUS_PUBLIC_JWK` | Worker | Only while rotating the WAG key | Public halves (no `d`) of the next and previous grant signing keys, published beside the signing key. See [Rotating the WAG signing key](#rotating-the-wag-signing-key) | The public half of a key |
 | `CAMELFS_SIGNING_KEY` | Worker | Only with `CAMELFS_BACKEND=http` | Signs tokens to an external camelfsd. Not used on Cloudflare (`CAMELFS_BACKEND=cloudflare`) | `openssl rand -hex 32` (an Ed25519 seed) |
 | `TURNSTILE_SECRET` | Worker, ingress | Public sign-up | Turnstile Siteverify. See [Sign-up](#sign-up-and-abuse-controls) | The Turnstile widget |
@@ -333,6 +333,12 @@ signing key still signs MCP and webhook-tool tokens. It breaks verification on o
 fixed, rather than publish an ambiguous key set. Check the JWKS right after setting a slot.
 
 ### Rotating the WAG signing key
+
+AWS role credentials use the same ES256 key and discovery endpoints. Set `WAG_ISSUER_BASE_URL` to
+`https://<host>/v2` on the API Worker and use the same signing key on the API and tenant scripts.
+Use `WAG_ISSUER_MODE=tenant` on shared installations. IAM must be able to fetch the discovery
+document and JWKS over public HTTPS on port 443. The tenant script needs outbound HTTPS to
+`sts.us-east-1.amazonaws.com`. No AWS keys are needed on any Worker.
 
 `WAG_SIGNING_PRIVATE_JWK` signs workload authorization grants; authorization servers that trust your issuer fetch its
 keys from `<issuer>/jwks.json` (`max-age=60`; they also refetch when a grant names a `kid` they don't hold). Rotate it

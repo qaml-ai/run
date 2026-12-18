@@ -86,6 +86,39 @@ it("shows credential metadata, rotates only the value and confirms deletion", as
   await waitFor(() => expect(writes[1]).toMatchObject({ path: path + "/audit", method: "DELETE" }));
 });
 
+it("creates a secretless AWS role, displays its trust conditions and edits hosts without rotating", async () => {
+  const awsRoleArn = "arn:aws:iam::123456789012:role/Monitor";
+  const awsOidc = { issuer: "https://run.camelai.com/v2/issuers/iss_a", audience: "sts.amazonaws.com", subject: "credential:crd_a" };
+  const input = { awsRoleArn, envName: "AWS_ACCESS_KEY_ID", allowedHosts: ["cloudtrail.us-east-1.amazonaws.com"] };
+  const row = { ...credential, ...input, awsOidc, inject: [] };
+  let created = false;
+  const writes = stub(url => url.includes("/audit?limit=10") ? { events: [] }
+    : url === path + "/audit" ? row : { credentials: created ? [row] : [] }, () => {
+    created = true;
+    return json(row);
+  });
+  render(<CredentialsPage />);
+  await click("Create credential");
+  const dialog = within(await screen.findByRole("dialog"));
+  fill("Name", row.key);
+  await choose("Credential type", "AWS IAM role (OIDC)");
+  expect(dialog.queryByLabelText("Secret value")).toBeNull();
+  fill("Role ARN", awsRoleArn);
+  fill("Allowed hosts", input.allowedHosts[0]);
+  fireEvent.click(dialog.getByRole("button", { name: "Create credential" }));
+  for (const value of [awsRoleArn, ...Object.values(awsOidc)]) await screen.findByText(value);
+  expect(writes[0]).toMatchObject({ path: path + "/audit", method: "PUT" });
+  expect(writes[0].body).toEqual(input);
+  expect(writes[0].headers.get("If-None-Match")).toBe("*");
+  await click("Close");
+  const edit = await action(row.key, "Edit");
+  expect(edit.getByLabelText<HTMLInputElement>("Role ARN").readOnly).toBe(true);
+  const hosts = [...input.allowedHosts, "monitoring.us-east-1.amazonaws.com"];
+  fill("Allowed hosts", hosts.join(", "));
+  fireEvent.click(edit.getByRole("button", { name: "Edit credential" }));
+  await waitFor(() => expect(writes[1]?.body).toEqual({ ...input, allowedHosts: hosts }));
+});
+
 it.each([["Anthropic", "display_name"], ["OpenAI", "name"]])("saves %s vaults and write-only bearer credentials", async (service, field) => {
   const base = `/console/${service.toLowerCase()}/v1/vaults`;
   const writes = stub(url => url.startsWith(path) ? { credentials: [] } : { data: url.startsWith(base + "?") ? [{ id: "vlt", [field]: "Demo" }] : [] });

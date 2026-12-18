@@ -12,6 +12,7 @@
  * The internet is faked: `fetch` to `*.proxied-example.com` / `*.proxied-example.net` is answered here like httpbin
  * (an echo of the request), and every request that reached "upstream" is recorded (`GET /__sandbox/upstream`).
  */
+import { decodeJwt } from "jose";
 import worker from "../../worker/src/index.ts";
 import { egressSecretsShellEnv, githubTokenAliasEnv, type EgressSecretBinding } from "../../worker/src/lib/egress-secrets.ts";
 import { ensureChannelAgent, type ChannelAgentSource } from "../../worker/src/channels/agents.ts";
@@ -23,6 +24,28 @@ export * from "../../worker/src/index.ts";
 type Seen = { url: string; method: string; headers: Record<string, string>; body: string; responseSha256?: string };
 const upstream: Seen[] = [];
 const realFetch = globalThis.fetch;
+let exchanges = 0;
+let claims: unknown;
+// Only public trust details and counts go back to the test. Never echo the JWT or signed headers.
+async function fakeAws(request: Request, url: URL): Promise<Response> {
+  if (url.hostname === "sts.us-east-1.amazonaws.com") {
+    const form = new URLSearchParams(await request.text());
+    if (request.method !== "POST" || form.get("Action") !== "AssumeRoleWithWebIdentity" ||
+        form.get("DurationSeconds") !== "900" || request.headers.has("authorization")) return new Response(null, { status: 400 });
+    const { iss, sub, aud } = decodeJwt(form.get("WebIdentityToken")!);
+    claims = { issuer: iss, subject: sub, audience: aud, role: form.get("RoleArn") };
+    exchanges++;
+    if (form.get("RoleArn")?.endsWith("/Denied")) return new Response("private-sts-diagnostic", { status: 403 });
+    return new Response(`<AssumeRoleWithWebIdentityResponse><AssumeRoleWithWebIdentityResult><Credentials>
+      <AccessKeyId>FAKEID</AccessKeyId><SecretAccessKey>test-only</SecretAccessKey>
+      <SessionToken>test-session</SessionToken><Expiration>${new Date(Date.now() + 900_000).toISOString()}</Expiration>
+      </Credentials></AssumeRoleWithWebIdentityResult></AssumeRoleWithWebIdentityResponse>`);
+  }
+  const signed = request.headers.get("authorization")?.startsWith("AWS4-HMAC-SHA256 Credential=FAKEID/") &&
+    request.headers.get("x-amz-security-token") === "test-session";
+  if (signed && url.pathname === "/error") return new Response("private-aws-diagnostic", { status: 403 });
+  return Response.json({ signed: !!signed, exchanges, claims });
+}
 
 async function echo(request: Request): Promise<Response> {
   const url = new URL(request.url);
@@ -81,6 +104,7 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   const request = new Request(input as RequestInfo, init);
   const url = new URL(request.url);
   const host = url.hostname.toLowerCase();
+  if (host.endsWith(".amazonaws.com")) return fakeAws(request, url);
   // A connection failure whose message holds the URL (as runtime fetch errors can): the gateway must not pass it on.
   if (host === "down.proxied-example.com") throw new TypeError(`fetch failed: ${request.url}`);
   if (host === "github.com" || host === "api.github.com") {

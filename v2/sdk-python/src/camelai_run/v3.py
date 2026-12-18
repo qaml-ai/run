@@ -266,6 +266,16 @@ class _Operations(Generic[_Result]):
     def delete_webhook(self, webhook_id: str) -> _Result:
         return self._send("DELETE", f"/v3/webhooks/{_segment(webhook_id)}", {})
 
+    def get_credential(self, key: str) -> _Result:
+        return self._send("GET", f"/v3/credentials/{_segment(key)}", {})
+
+    def put_credential(self, key: str, **options: Any) -> _Result:
+        """Configure an AWS role using aws_role_arn, env_name and allowed_hosts."""
+        return self._send("PUT", f"/v3/credentials/{_segment(key)}", options)
+
+    def delete_credential(self, key: str) -> _Result:
+        return self._send("DELETE", f"/v3/credentials/{_segment(key)}", {})
+
 
 class CamelRun(_Operations[_Json]):
     """Synchronous v3 client. Defaults to CAMELRUN_API_KEY."""

@@ -288,6 +288,7 @@ async function resolveChannelCredentialRefs(
         `Credential '${credKey}' allowedHosts (${rec.allowed_hosts.join(", ")}) must include '${requiredHost}'`,
       );
     }
+    if (!rec.sealed) throw new ApiError(400, "invalid_request", "An AWS role cannot supply a stored secret");
     resolved[secretName] = await openCredentialValue(env, tenantId, "v2", rec.id, rec.sealed);
   }
   return resolved;
@@ -329,6 +330,7 @@ async function resolveSecretCredential(
       `Credential '${credKey}' allowedHosts (${rec.allowed_hosts.join(", ")}) must include '${targetHost}'`,
     );
   }
+  if (!rec.sealed) throw new ApiError(400, "invalid_request", "An AWS role cannot supply a stored secret");
   return openCredentialValue(env, tenantId, "v2", rec.id, rec.sealed);
 }
 

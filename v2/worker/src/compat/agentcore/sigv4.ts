@@ -1,13 +1,13 @@
 /**
  * AWS Signature Version 4 (header form), both directions:
  *  - `verifySigV4` checks a request an AWS SDK signed with a camelRun-issued access key (we hold the secret);
- *  - `signSigV4` signs the importer's calls to *.amazonaws.com with the customer's temporary credentials.
+ *  - `signSigV4` signs importer and egress requests to AWS with temporary credentials.
  *
  * Canonicalization follows the AWS spec for non-S3 services
  * (https://docs.aws.amazon.com/IAM/latest/UserGuide/create-signed-request.html): the canonical URI is the
  * wire path with every segment URI-encoded again (so `%3A` becomes `%253A`), the query is decoded and re-encoded
  * per RFC 3986 and sorted, header values are trimmed with inner whitespace collapsed. botocore and the JS v3
- * SDK both sign that way. Presigned (query-string) signatures, unsigned and streaming payloads and session tokens are
+ * SDK both sign that way. On ingress, presigned signatures, unsigned and streaming payloads and session tokens are
  * not accepted.
  */
 
@@ -234,12 +234,12 @@ export interface AwsCredentials {
   sessionToken?: string;
 }
 
-/** Sign an outbound request (importer). Returns the headers to send, including Authorization. */
+/** Sign an outbound request. Returns the headers to send, including Authorization. */
 export async function signSigV4(input: {
   method: string;
   url: URL;
   headers?: Record<string, string>;
-  body?: string;
+  body?: string | Uint8Array;
   credentials: AwsCredentials;
   region: string;
   service: string;
@@ -259,7 +259,8 @@ export async function signSigV4(input: {
   const names = Object.keys(headers).sort();
   const canonicalRequest = [
     input.method.toUpperCase(),
-    canonicalUri(input.url.pathname),
+    // S3 signs the encoded wire path verbatim. Double slashes and encoded bytes belong to the object key.
+    input.service === "s3" ? input.url.pathname : canonicalUri(input.url.pathname),
     canonicalQuery(input.url.search),
     `${names.map((n) => `${n}:${canonicalHeaderValue(headers[n]!)}`).join("\n")}\n`,
     names.join(";"),

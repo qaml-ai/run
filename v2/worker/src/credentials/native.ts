@@ -6,7 +6,8 @@
  * (`lib/egress-secrets.ts`); the response is passed on unmodified.
  *
  * Storage (the tenant's TenantDO `compat_docs`):
- * - `v2.credential` / `crd_…`: the record, its value sealed with VAULT_SECRET bound to
+ * - `v2.credential` / `crd_…`: the record. AWS roles store only ARN and issuer in place of a secret.
+ *   Other credentials have a value sealed with VAULT_SECRET bound to
  *   `vault-credential:<tenant>:v2:<crd id>` (`credentialAad`). The id is minted at create and never reused, so a
  *   DELETE followed by a PUT of the same key is a new credential: VMs bound to the old one keep getting a 502.
  * - `v2.credential_key` / `<key>`: the key's claim (`ifAbsent`), naming the record id.
@@ -35,6 +36,8 @@ import { credentialHostRuleProblem } from "../lib/public-suffix.ts";
 import type { getTenantStub } from "../tenant-do.ts";
 import { assertScope, CREDENTIAL_SCOPES } from "../lib/scopes.ts";
 import { ApiError, type AgentUpsertInput, type AuthContext, type Env } from "../types.ts";
+import { awsEndpoint } from "./aws-sign.ts";
+import { awsOidc, newAwsRole, type AwsRole } from "./aws-role.ts";
 import { sealCredentialValue } from "./store.ts";
 
 type TenantStub = ReturnType<typeof getTenantStub>;
@@ -76,8 +79,9 @@ export interface NativeCredentialRecord {
   updated_at: number;
   /** When the value last changed. */
   rotated_at: number;
-  /** The sealed value. Never rendered. */
-  sealed: string;
+  /** AWS role records store no secret. The role and issuer are immutable. */
+  aws?: AwsRole;
+  sealed: string | null;
 }
 
 export interface NativeCtx {
@@ -204,6 +208,7 @@ function parseMetadata(raw: unknown): Record<string, string> {
 }
 
 export interface CredentialPutInput {
+  awsRoleArn?: string;
   value?: string;
   envName?: string;
   allowedHosts?: string[];
@@ -214,9 +219,16 @@ export interface CredentialPutInput {
 
 /** The body of `PUT /v2/credentials/:key`. Unknown fields are refused (a typo must not drop a policy). */
 export function parseCredentialPut(body: Record<string, unknown>): CredentialPutInput {
-  const known = new Set(["value", "envName", "allowedHosts", "inject", "description", "metadata"]);
+  const known = new Set(["value", "awsRoleArn", "envName", "allowedHosts", "inject", "description", "metadata"]);
   for (const k of Object.keys(body)) if (!known.has(k)) throw invalid(`\`${k.slice(0, 64)}\` is not a credential field`);
   const out: CredentialPutInput = {};
+  if (body.awsRoleArn !== undefined) {
+    const arn = body.awsRoleArn;
+    if (typeof arn !== "string" || arn.length > 2048 || !/^arn:aws:iam::[0-9]{12}:role\/(?:[A-Za-z0-9+=,.@_-]+\/)*[A-Za-z0-9+=,.@_-]{1,64}$/.test(arn)) {
+      throw invalid("awsRoleArn must be an AWS IAM role ARN");
+    }
+    out.awsRoleArn = arn;
+  }
   if (body.value !== undefined) out.value = parseValue(body.value);
   if (body.envName !== undefined) out.envName = parseEnvName(body.envName, "envName");
   if (body.allowedHosts !== undefined) out.allowedHosts = parseAllowedHosts(body.allowedHosts);
@@ -239,6 +251,7 @@ export function renderCredential(c: NativeCredentialRecord): Record<string, unkn
     envName: c.env_name,
     allowedHosts: c.allowed_hosts,
     inject: injectList(c.inject),
+    ...(c.aws && { awsRoleArn: c.aws.arn, awsOidc: awsOidc(c.aws, c.id) }),
     description: c.description,
     metadata: c.metadata,
     createdAt: c.created_at,
@@ -326,7 +339,7 @@ async function cas(ctx: NativeCtx, expected: NativeCredentialRecord, next: Nativ
 }
 
 /**
- * Creates or updates `key`. A new key needs `value`, `envName` and `allowedHosts`; an existing one changes only what
+ * Creates or updates `key`. A new key needs `value` or `awsRoleArn`, `envName` and `allowedHosts`; an existing one changes only what
  * the body names (`value` rotates). Returns the record and what changed.
  */
 export async function putCredential(
@@ -338,8 +351,18 @@ export async function putCredential(
 ): Promise<{ record: NativeCredentialRecord; created: boolean }> {
   for (let attempt = 0; attempt < CAS_ATTEMPTS; attempt++) {
     const existing = await findCredential(ctx, key);
+    if (existing && opts.createOnly) throw new ApiError(409, "credential_exists", `Credential '${key}' already exists`);
+    if (existing && input.awsRoleArn !== undefined && input.awsRoleArn !== existing.aws?.arn) {
+      throw invalid("Cannot change credential kind or AWS role. Create a new credential");
+    }
+    if (existing?.aws || input.awsRoleArn) {
+      if (input.value !== undefined || input.inject !== undefined) throw invalid("AWS roles cannot have value or inject");
+      if (input.allowedHosts?.some(h => !awsEndpoint(h))) {
+        throw invalid("AWS roles require exact CloudTrail, GuardDuty, CloudWatch (monitoring) or S3 API hosts");
+      }
+    }
     if (!existing) {
-      if (input.value === undefined) throw new ApiError(400, "credential_value_required", `Credential '${key}' does not exist: a new credential needs \`value\``);
+      if (input.value === undefined && !input.awsRoleArn) throw new ApiError(400, "credential_value_required", `Credential '${key}' does not exist: a new credential needs \`value\` or \`awsRoleArn\``);
       if (input.envName === undefined) throw invalid("A new credential needs `envName` (the sandbox variable that holds its placeholder)");
       if (input.allowedHosts === undefined) throw invalid("A new credential needs `allowedHosts` (where its value may go)");
       if ((await countCredentials(ctx)) >= MAX_CREDENTIALS_PER_TENANT) {
@@ -352,13 +375,15 @@ export async function putCredential(
         key,
         env_name: input.envName,
         allowed_hosts: input.allowedHosts,
-        inject: input.inject ?? parseInject(undefined),
+        inject: input.awsRoleArn ? { header: false, query: false, body: false, basic: false } : input.inject ?? parseInject(undefined),
         description: input.description ?? null,
         metadata: input.metadata ?? {},
         created_at: now,
         updated_at: now,
         rotated_at: now,
-        sealed: await sealCredentialValue(ctx.env, ctx.tenantId, "v2", id, input.value),
+        ...(input.awsRoleArn
+          ? { aws: await newAwsRole(ctx.env, ctx.tenant, input.awsRoleArn), sealed: null }
+          : { sealed: await sealCredentialValue(ctx.env, ctx.tenantId, "v2", id, input.value!) }),
       };
       // The key's claim and the record in one transaction (a claim left without its record is taken over).
       const created = await atomic(() => (ctx.tenant as unknown as AtomicTenant).nativeCredentialCreate(key, record as unknown as Record<string, unknown> & { id: string }));
@@ -366,7 +391,6 @@ export async function putCredential(
       await recordAudit(ctx, { actor, action: "create", credential: key, credentialId: id });
       return { record, created: true };
     }
-    if (opts.createOnly) throw new ApiError(409, "credential_exists", `Credential '${key}' already exists`);
     const fields: string[] = [];
     const next: NativeCredentialRecord = { ...existing, updated_at: Math.max(Date.now(), existing.updated_at + 1) };
     if (input.envName !== undefined && input.envName !== existing.env_name) (next.env_name = input.envName, fields.push("envName"));
@@ -381,6 +405,7 @@ export async function putCredential(
     }
     // A connected app can rotate but may not redirect the existing value to a new destination or location.
     if (opts.oauth && input.value === undefined && (fields.includes("allowedHosts") || fields.includes("inject"))) {
+      if (existing.aws) throw invalid("Changing AWS allowedHosts requires a tenant API key");
       throw invalid("Changing allowedHosts or inject over OAuth requires a replacement value");
     }
     if (fields.length === 0) return { record: existing, created: false };
@@ -542,6 +567,7 @@ export async function resolveNativeBindings(
     }
     let git: EgressSecretBinding["git"];
     if (e.git) {
+      if (e.record.aws) throw invalid("An AWS role cannot be a git credential");
       const hosts = e.record.allowed_hosts.filter((h) => !h.startsWith("*.")).filter((h) => credentialHostReachable(h, opts.network));
       if (hosts.length === 0 || hosts.length > MAX_GIT_HOSTS) {
         throw new ApiError(400, "credential_git_hosts", `Credential '${e.record.key}': a git helper needs 1 to ${MAX_GIT_HOSTS} exact (non-wildcard) reachable allowedHosts (it has ${hosts.length})`);

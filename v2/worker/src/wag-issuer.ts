@@ -176,8 +176,28 @@ export const wagTenantClaim = (issuer: string) => issuer.replace(/\/+$/, "").spl
  * `workspace`, `agent_id`, plus `scope` and `aud_tenant` when set. Never log the result.
  */
 export async function signWagGrant(env: Env, input: WagGrantInput, nowMs = Date.now()): Promise<string> {
-  const { privateKey } = signingKey(env);
   assertGrantInput(input);
+  return signIdentity(env, input, WAG_TYP, {
+    tenant: wagTenantClaim(input.issuer),
+    workspace: input.workspace,
+    agent_id: input.agentId,
+    ...(input.scope ? { scope: input.scope } : {}),
+    ...(input.audTenant ? { aud_tenant: input.audTenant } : {}),
+  }, nowMs);
+}
+
+type Identity = Pick<WagGrantInput, "issuer" | "subject" | "audience">;
+
+/** AWS receives a JWT with a distinct subject namespace and a fixed audience, never a WAG. */
+export function signAwsIdentity(env: Env, input: Identity): Promise<string> {
+  if (input.audience !== "sts.amazonaws.com" || !/^aws:credential:crd_[A-Za-z0-9]{24}$/.test(input.subject)) {
+    unavailable("Invalid AWS identity");
+  }
+  return signIdentity(env, input, "JWT", {}, Date.now());
+}
+
+async function signIdentity(env: Env, input: Identity, typ: string, claims: Record<string, string>, nowMs: number) {
+  const { privateKey } = signingKey(env);
   await usableWagJwks(env);
   let key: Awaited<ReturnType<typeof importJWK>>;
   try {
@@ -186,17 +206,10 @@ export async function signWagGrant(env: Env, input: WagGrantInput, nowMs = Date.
     unavailable("WAG_SIGNING_PRIVATE_JWK is not a usable P-256 key pair");
   }
   const iat = Math.floor(nowMs / 1000);
-  return new SignJWT({
-    tenant: wagTenantClaim(input.issuer),
-    workspace: input.workspace,
-    agent_id: input.agentId,
-    ...(input.scope ? { scope: input.scope } : {}),
-    ...(input.audTenant ? { aud_tenant: input.audTenant } : {}),
-  })
-    .setProtectedHeader({ alg: WAG_ALG, typ: WAG_TYP, kid: privateKey.kid })
+  return new SignJWT(claims)
+    .setProtectedHeader({ alg: WAG_ALG, typ, kid: privateKey.kid })
     .setIssuer(input.issuer)
     .setSubject(input.subject)
-    // A single string, not an array: the authorization server's issuer identifier (draft-02 §5.1).
     .setAudience(input.audience)
     .setIssuedAt(iat)
     .setNotBefore(iat - NBF_SKEW_S)
@@ -229,10 +242,13 @@ export function issuerForPath(env: Env, issuerId: string): string | null {
 /** Where an issuer's JWK set is: `<issuer>/jwks.json`. */
 export const wagJwksUri = (issuer: string) => `${issuer}/jwks.json`;
 
-/**
- * An issuer's metadata: `issuer` exactly as grants name it, and `jwks_uri` (all an authorization server reads, draft
- * §6.1). Nothing else: camelRun is not an OpenID provider or an authorization server for this issuer.
- */
+/** AWS IAM also reads the ID token profile from the workload issuer's discovery document. */
 export function wagIssuerMetadata(issuer: string): Record<string, unknown> {
-  return { issuer, jwks_uri: wagJwksUri(issuer) };
+  return {
+    issuer, jwks_uri: wagJwksUri(issuer),
+    claims_supported: ["iss", "sub", "aud", "iat", "nbf", "exp", "jti"],
+    response_types_supported: ["id_token"],
+    subject_types_supported: ["public"],
+    id_token_signing_alg_values_supported: [WAG_ALG],
+  };
 }

@@ -63,6 +63,21 @@ describe("camelrun v3", () => {
     return JSON.parse(out);
   }
 
+  it("configures AWS credentials by role and requires confirmation for writes", async () => {
+    const awsRoleArn = "arn:aws:iam::123456789012:role/Monitor";
+    const allowedHosts = ["cloudtrail.us-east-1.amazonaws.com", "monitoring.us-east-1.amazonaws.com"];
+    const args = ["credentials", "put", "monitor", "--aws-role-arn", awsRoleArn, "--allowed-hosts", allowedHosts.join(","), "--env-name", "AWS_ACCESS_KEY_ID"];
+    assert.match((await cli(...args)).err, /--yes/);
+    assert.match((await cli(...args, "--data", '{"value":"invalid"}', "--yes")).err, /do not accept value/);
+    const path = "/v3/credentials/monitor";
+    assert.deepEqual(await json(...args, "--yes", "--json"), {
+      path, method: "PUT", body: { awsRoleArn, allowedHosts, envName: "AWS_ACCESS_KEY_ID" },
+    });
+    assert.equal((await json("credentials", "get", "monitor")).path, path);
+    assert.match((await cli("credentials", "delete", "monitor")).err, /--yes/);
+    assert.equal((await json("credentials", "delete", "monitor", "--yes")).method, "DELETE");
+  });
+
   it("passes model selectors and encodes a complete model ID", async () => {
     const list = await json("models", "list", "--key-scope", "work", "--no-available", "--no-detail", "--json");
     const url = new URL(list.path, "http://localhost");

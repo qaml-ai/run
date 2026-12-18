@@ -174,7 +174,12 @@ describe("wag grants", () => {
     assert.equal(issuerForPath(deployment, "deployment"), "https://run.example.com/v2/issuers/deployment");
     assert.equal(issuerForPath(deployment, "iss_0123456789abcdefghijklmnop"), null);
     assert.equal(issuerForPath({} as Env, "deployment"), null, "no issuers without WAG_ISSUER_BASE_URL");
-    assert.deepEqual(wagIssuerMetadata(ISSUER), { issuer: ISSUER, jwks_uri: `${ISSUER}/jwks.json` });
+    assert.deepEqual(wagIssuerMetadata(ISSUER), {
+      issuer: ISSUER, jwks_uri: `${ISSUER}/jwks.json`,
+      claims_supported: ["iss", "sub", "aud", "iat", "nbf", "exp", "jti"],
+      response_types_supported: ["id_token"], subject_types_supported: ["public"],
+      id_token_signing_alg_values_supported: ["ES256"],
+    });
   });
 });
 
@@ -260,7 +265,7 @@ describe("wag issuer discovery on a running Worker", () => {
       const res = await fetch(url);
       assert.equal(res.status, 200, url);
       assert.match(res.headers.get("cache-control") ?? "", /max-age=60/);
-      assert.deepEqual(await res.json(), { issuer, jwks_uri: `${issuer}/jwks.json` }, url);
+      assert.deepEqual(await res.json(), wagIssuerMetadata(issuer), url);
     }
     // The AS's whole path: metadata (issuer checked) → jwks_uri → verify a grant this deployment's key signed.
     const meta = await (await fetch(urls[0]!)).json() as { issuer: string; jwks_uri: string };
