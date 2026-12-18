@@ -89,7 +89,8 @@ agent a different ID.
 ### Copy an agent with its secrets
 
 Submit the redacted `config` from a read and specify the source agent ID or slug in
-the `secretsFrom` query parameter. For example, use `POST /v3/agents?secretsFrom=help`
+the `secretsFrom` query parameter. REST rejects `secretsFrom` in the JSON body,
+including inside `config`. For example, use `POST /v3/agents?secretsFrom=help`
 with a new slug and the copied defaults. The CLI equivalent is
 
 ```sh

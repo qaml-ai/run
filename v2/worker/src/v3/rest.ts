@@ -92,6 +92,7 @@ async function agents(c: Ctx, op: V3Operation, auth: AuthContext, tenant: Tenant
   if (config !== undefined && (!config || typeof config !== "object" || Array.isArray(config) || Object.keys(fields).length)) {
     invalid("Supply defaults either as config or as top-level fields");
   }
+  if (Object.hasOwn(config ?? fields, "secretsFrom")) invalid("Pass secretsFrom as a query parameter");
   if (op === "update_agent" && previous && name !== undefined && !config && !Object.keys(fields).length) {
     return c.json(redactV3Agent(await tenant.renameV3Agent(previous.id, nonempty(name, "name"))));
   }

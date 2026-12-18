@@ -237,6 +237,15 @@ test("hosted MCP separates the v3 agent and session catalog from v2", async (t) 
   assert.ok(!source.text.includes(secret));
   const copy = { secretsFrom: source.json.id, mcpServers: source.json.config.mcpServers };
   assert.equal(copy.mcpServers[0].headers.Authorization, "***");
+  // Ordinary edits may retain this agent's inline headers without cross-agent copy consent.
+  const edit = { agent: "original", mcpServers: copy.mcpServers };
+  const retained = await call("update_agent", edit, oauth);
+  assert.equal(retained.isError, false, retained.json.error?.code);
+  assert.ok(!retained.text.includes(secret));
+  assert.deepEqual(retained.json.config.mcpServers, copy.mcpServers);
+  await forbidden("update_agent", { ...edit, secretsFrom: "original" });
+  const unrelated = await call("create_agent", { slug: "duplicate", mcpServers: copy.mcpServers }, oauth);
+  assert.equal(unrelated.json.error.code, "redacted_value_unmatched");
   await forbidden("create_agent", { ...copy, slug: "duplicate" });
   const duplicate = await call("create_agent", { ...copy, slug: "duplicate" }, writer);
   assert.ok(!duplicate.text.includes(secret));

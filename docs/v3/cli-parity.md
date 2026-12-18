@@ -16,6 +16,9 @@ were JSON, one request at a time. The **Now** column highlights examples of the
 available options. Run any command with `--help` for the full list. Every command
 accepts `--json`. Raw `--query`, `--config` and `--data` still work.
 
+For agent writes, `--query secretsFrom=help` is equivalent to `--secrets-from help`.
+Keep the source outside the JSON supplied with `--data` or `--config`.
+
 | MCP tool | CLI command | Before | Now |
 | --- | --- | --- | --- |
 | `get_me` | `camelrun v3 me get` | Direct | Team and busy sessions |

@@ -627,6 +627,9 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
     const { config } = await api("/v3/agents/source");
     assert.ok(!JSON.stringify(config).includes("fixture"));
     const path = "/v3/agents/legacy";
+    for (const body of [{ secretsFrom: "source" }, { config: { secretsFrom: "source" } }]) {
+      await rejects(400, "invalid_request", "/v3/agents", "POST", { slug: "legacy", ...body });
+    }
     const copy = await api("/v3/agents?secretsFrom=source", "POST", { slug: "legacy", config });
     assert.deepEqual(copy.config, config);
     assert.equal((await control("headers")).restored, true);
@@ -648,6 +651,11 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
         slug: "copy", mcpServers: [{ ...config.mcpServers[0], ...edit }],
       });
     }
+    await rejects(400, "invalid_request", path, "PATCH", { secretsFrom: "source" });
+    await rejects(400, "invalid_request", path, "PUT", { config: { secretsFrom: "source" } });
+    assert.equal("secretsFrom" in (await api(path)).config, false);
+    const session = await api("/v3/sessions", "POST", { key: "limited", model: "mock/default" });
+    await client(session.sessionToken).rejects(403, "forbidden", "/v3/agents?secretsFrom=source", "POST", { slug: "copy", config });
     const scoped = await api("/v2/tokens", "POST", { name: "limited", scopes: ["agent:*"] });
     await client(scoped.token).rejects(403, "forbidden", path + "?secretsFrom=source", "PATCH", config);
   });

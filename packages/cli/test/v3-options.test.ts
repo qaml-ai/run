@@ -178,6 +178,19 @@ describe("v3 CLI and HTTP", () => {
     return { code, out: out.join("\n"), err: err.join("\n") };
   }
 
+  it("accepts a raw secretsFrom query and rejects sources inside JSON defaults", () => {
+    for (const op of ["create_agent", "replace_agent", "update_agent"] as const) {
+      const options = (...args: string[]) => requestOptions(op, parseV3(args).flags, []);
+      const defaults = { instructions: "Copy" };
+      const sent = options("--query", "secretsFrom=original", "--data", JSON.stringify(defaults));
+      assert.deepEqual(sent.query, { secretsFrom: "original" });
+      assert.deepEqual(sent.body, defaults);
+      for (const body of [{ secretsFrom: "original" }, { config: { secretsFrom: "original" } }]) {
+        assert.throws(() => options("--data", JSON.stringify(body)), /--secrets-from/);
+      }
+    }
+  });
+
   it("sends the source separately from redacted defaults and surfaces copy errors", async () => {
     const body = { slug: "copy", mcpServers: [{ name: "crm", url: "https://crm.example", headers: { Authorization: "***" } }] };
     const copy = (source: string) => cli(["agents", "create", "--data", JSON.stringify(body), "--secrets-from", source, "--json"]);
