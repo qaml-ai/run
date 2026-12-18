@@ -10,7 +10,6 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { InfoTip } from "@/components/info-tip";
 import { CHANNEL_ACCESS, CHANNEL_SCOPES, type ChannelAccessMode, type ChannelLimits, type ChannelScope } from "@/lib/api";
 import { revealSoon } from "@/lib/focus";
-import { usePreview } from "@/lib/preview";
 import {
   type Kind, thingOf, splitEntries, accessLabel, accessHelp, ALLOW_HELP, ALLOW_PLACEHOLDER, type AccessState,
   scopeLabel, scopeLine, limitFields, type LimitInputs, badLimit, errorId, invalidProps, Field,
@@ -159,9 +158,8 @@ export function AccessField({ kind, value, onChange, error, idPrefix, created, d
 }
 
 export function ScopeField({ kind, value, onChange, id }: { kind: Kind; value: ChannelScope; onChange: (scope: ChannelScope) => void; id: string }) {
-  const preview = usePreview();
   const scopes = CHANNEL_SCOPES[kind].includes(value) ? CHANNEL_SCOPES[kind] : [...CHANNEL_SCOPES[kind], value];
-  const items = scopes.map(scope => ({ value: scope, label: scopeLabel(scope, kind, preview) }));
+  const items = scopes.map(scope => ({ value: scope, label: scopeLabel(scope, kind) }));
   return (
     <Field
       id={id}
@@ -169,15 +167,11 @@ export function ScopeField({ kind, value, onChange, id }: { kind: Kind; value: C
       info={
         <InfoTip label="About conversations" docs="channels">
           {kind === "http"
-            ? preview
-              ? "Send a threadId with each message to keep a conversation together, or an endUser for one session per person. Each conversation is a session of its own, listed in Sessions."
-              : "Send a threadId with each message to keep a conversation together, or an endUser for one agent per person. Each conversation is an agent of its own, listed in Agents."
-            : preview
-              ? "Each conversation gets a session of its own, so it remembers what was said there. They're listed in Sessions, with names that start with ch_."
-              : "Each conversation gets an agent of its own, so it remembers what was said there. They're listed in Agents, with names that start with ch_."}
+            ? "Send a threadId with each message to keep a conversation together, or an endUser for one session per person. Each conversation is a session of its own, listed in Sessions."
+            : "Each conversation gets a session of its own, so it remembers what was said there. They're listed in Sessions, with names that start with ch_."}
         </InfoTip>
       }
-      help={scopeLine(kind, value, preview)}
+      help={scopeLine(kind, value)}
     >
       <Select value={value} onValueChange={next => onChange(next as ChannelScope)} items={items}>
         <SelectTrigger id={id} className="w-full"><SelectValue /></SelectTrigger>

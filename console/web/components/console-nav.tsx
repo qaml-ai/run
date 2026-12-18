@@ -1,9 +1,8 @@
 import type { ReactNode } from "react";
 import { ArrowLeft, ArrowUpRight, BookOpen } from "lucide-react";
-import { Eyebrow } from "@/components/ui/eyebrow";
 import { LinkTabs, PageHeader } from "@/components/page-header";
 import { DOCS } from "@/lib/docs";
-import { BUILD_NAV, SETTINGS_ITEM, SETTINGS_NAV, TABS, WATCH_NAV, type NavItem } from "@/lib/nav";
+import { SETTINGS_ITEM, SETTINGS_NAV, TABS, type NavItem } from "@/lib/nav";
 import { Link } from "@/lib/router";
 import { cn } from "@/lib/utils";
 
@@ -11,7 +10,7 @@ import { cn } from "@/lib/utils";
  * A sidebar row: 32px, 13px medium. The current place has the accent ground, ink text and a 2px ink rule
  * on its left edge, so it reads in both themes without colour.
  */
-export const navItem = (active: boolean) =>
+const navItem = (active: boolean) =>
   cn(
     "relative flex h-8 shrink-0 items-center gap-2.5 px-2.5 text-[13px] font-medium outline-none transition-colors",
     "focus-visible:ring-ring focus-visible:ring-2 focus-visible:ring-inset",
@@ -20,51 +19,12 @@ export const navItem = (active: boolean) =>
       : "text-muted-foreground hover:bg-muted hover:text-foreground",
   );
 
-export function NavLink({ item, to = item.to, active, needsYou }: { item: NavItem; to?: string; active: boolean; needsYou?: number }) {
+export function NavLink({ item, to = item.to, active }: { item: NavItem; to?: string; active: boolean; }) {
   return (
     <Link to={to} aria-current={active ? "page" : undefined} className={navItem(active)}>
       <item.icon aria-hidden="true" className="size-4 shrink-0" />
       {item.label}
-      {!!needsYou && <NeedsYouCount count={needsYou} />}
     </Link>
-  );
-}
-
-/**
- * How many agents' latest run failed, at the end of the Agents item: an ink square, then the number. Agents waiting
- * for a reply aren't counted. Nothing while none failed.
- */
-export function NeedsYouCount({ count }: { count: number }) {
-  return (
-    <span className="text-foreground ml-auto flex shrink-0 items-center gap-1.5 font-mono text-xs tabular-nums">
-      <span aria-hidden="true" className="bg-foreground size-1.5" />
-      {count}
-      <span className="sr-only">{count === 1 ? " agent's latest run failed" : " agents' latest run failed"}</span>
-    </span>
-  );
-}
-
-/**
- * The main nav: what you watch (Overview, Agents, Usage), a rule, then the building blocks (API keys, Models, Definitions,
- * Repositories, Integrations). `current` is the `to` of the place shown; `overviewTo` is where Overview goes
- * ("overview" while home is still Get started, so the item always opens the real Overview). Agents carries how many
- * agents' latest run failed.
- */
-export function MainNav({ current, overviewTo = "", needsYou }: { current?: string; overviewTo?: string; needsYou?: number }) {
-  return (
-    <nav aria-label="Main" className="flex flex-col gap-0.5">
-      {WATCH_NAV.map(item => (
-        <NavLink
-          key={item.to}
-          item={item}
-          to={item.to === "" ? overviewTo : item.to}
-          active={current === item.to}
-          needsYou={item.to === "agents" ? needsYou : undefined}
-        />
-      ))}
-      <div aria-hidden="true" className="bg-sidebar-border mx-2.5 my-2.5 h-px" />
-      {BUILD_NAV.map(item => <NavLink key={item.to} item={item} active={current === item.to} />)}
-    </nav>
   );
 }
 
@@ -83,13 +43,9 @@ export function FootNav() {
   );
 }
 
-/**
- * The Settings area's sidebar: the search (in the preview, so ⌘K works here as everywhere else), the way back, the
- * group's label, then its pages. In the preview the label reads like the main sidebar's "Setup"; outside it, the pixel
- * eyebrow it always had. With teams off (no `team` on `/v2/me`) there is no Team page.
- */
-export function SettingsNav({ current, teams = true, search, preview = false }: {
-  current?: string; teams?: boolean; search?: ReactNode; preview?: boolean;
+/** Settings shares search with the main sidebar. Hide Team when /v2/me has no team. */
+export function SettingsNav({ current, teams = true, search }: {
+  current?: string; teams?: boolean; search?: ReactNode;
 }) {
   return (
     <div className="flex flex-col">
@@ -98,9 +54,7 @@ export function SettingsNav({ current, teams = true, search, preview = false }: 
         <ArrowLeft aria-hidden="true" className="size-4 shrink-0" />
         Back to console
       </Link>
-      {preview
-        ? <div className="text-muted-foreground px-2.5 pt-5 pb-1 text-xs/4 font-medium">Settings</div>
-        : <div className="px-2.5 pt-5 pb-2"><Eyebrow>Settings</Eyebrow></div>}
+      <div className="text-muted-foreground px-2.5 pt-5 pb-1 text-xs/4 font-medium">Settings</div>
       <nav aria-label="Settings" className="flex flex-col gap-0.5">
         {SETTINGS_NAV.filter(item => teams || item.to !== "settings/team").map(item => <NavLink key={item.to} item={item} active={current === item.to} />)}
       </nav>
@@ -109,7 +63,7 @@ export function SettingsNav({ current, teams = true, search, preview = false }: 
 }
 
 /** Underlined link tabs for a place made of several pages; each tab has its own URL. */
-export function SectionTabs({ group, active, label }: { group: keyof typeof TABS; active: string; label: string }) {
+function SectionTabs({ group, active, label }: { group: keyof typeof TABS; active: string; label: string }) {
   return <LinkTabs label={label} items={TABS[group].map(tab => ({ to: tab.to, label: tab.label, active: tab.to === active }))} />;
 }
 

@@ -10,7 +10,7 @@ import { isAnalyticsUnavailable, useRead, type ApiError } from "@/lib/client/req
 import { summarizeRuns } from "@/lib/client/runs";
 import type { RunsSummary } from "@/lib/client/types";
 import { compareRates, describeChange, openConfigChange, perDayText, useChangeDetail, type Moved } from "@/lib/config-changes";
-import { formatAgo, formatCount, formatDayLabel, formatPercent, formatRunCost } from "@/lib/time-words";
+import { formatAgo, formatDayLabel, formatPercent, formatRunCost } from "@/lib/time-words";
 import { cn } from "@/lib/utils";
 import { dayInSentence, formatReply, Section, Unavailable } from "./parts";
 

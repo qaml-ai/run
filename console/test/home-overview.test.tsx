@@ -3,7 +3,7 @@ import { createRequire } from "node:module";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { App } from "@/main";
-import { refreshAgentIndex } from "@/lib/agent-index";
+import { reloadAgentIndex } from "@/lib/agent-index";
 import { timeFilter } from "@/lib/client/analytics";
 import type { SummaryEntry, SummaryQuery } from "@/lib/client/types";
 import { rangeWindow } from "@/lib/home-state";
@@ -312,7 +312,6 @@ function start(search = "", override?: Override) {
   });
   vi.stubGlobal("fetch", fetcher);
   const query = search.replace(/^&/, "");
-  localStorage.setItem("camelrun.preview:test", "new-console");
   history.replaceState({ consoleIndex: 0 }, "", "/console/" + (query ? "?" + query : ""));
   render(<App />);
   return (path: string) => fetcher.mock.calls.filter(([url]) => url.split("?")[0] === "/console/v2/" + path)
@@ -971,10 +970,10 @@ it("freezes through overlapping hover and focus without polling unchanged waitin
   fireEvent.pointerOver(waiting);
   act(() => running.focus());
   rows = [...agents].reverse();
-  await act(() => refreshAgentIndex());
+  await act(() => reloadAgentIndex());
   expect(requests("agents/session-4")).toHaveLength(1);
   rows = agents.filter(row => row.id !== "session-6");
-  await act(() => refreshAgentIndex());
+  await act(() => reloadAgentIndex());
   expect(requests("agents/session-4")).toHaveLength(2);
   expect(requests("agents/session-6")).toHaveLength(1);
   expect(sub.textContent).toBe("2 approvals · 1 question · oldest 2 days");
@@ -1156,7 +1155,7 @@ it("shows the large-capacity meter and empty waiting copy, then holds neither va
   expect(card("Waiting for an answer").getByText("None right now")).toBeTruthy();
   expect(screen.queryByText(/Runs are waiting for a free slot now/)).toBeNull();
   fail = true;
-  await act(() => refreshAgentIndex());
+  await act(() => reloadAgentIndex());
   for (const name of ["Running now", "Waiting for an answer"]) {
     expect(card(name).getByText("–")).toBeTruthy();
     expect(card(name).getByText("Couldn't load.")).toBeTruthy();

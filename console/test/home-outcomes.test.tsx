@@ -142,7 +142,6 @@ function start(path: string, { noGoals, failTotalsOnce, issues, truncated }: {
     throw new Error("Unexpected request " + url);
   }));
   history.replaceState({ consoleIndex: 0 }, "", "/console/" + path);
-  localStorage.setItem("camelrun.preview:test", "new-console");
   return render(<App />);
 }
 

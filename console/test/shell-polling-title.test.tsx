@@ -1,3 +1,4 @@
+import "./use-v2-client";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { navigate } from "../web/lib/router";
@@ -19,7 +20,6 @@ function mockSession(respond: (path: string) => Response | Promise<Response>) {
 
 beforeEach(() => {
   localStorage.setItem("camelrun:setup:tnt_test", "skipped");
-  localStorage.setItem("camelrun.preview:tnt_test", "off");
 });
 afterEach(() => {
   cleanup();
@@ -68,11 +68,11 @@ it("titles the active detail page once its name loads and clears it on navigatio
       default: throw new Error(`Unexpected request: ${path}`);
     }
   });
-  history.replaceState(null, "", "/console/agents/agt_1/files");
+  history.replaceState(null, "", "/console/sessions/agt_1/files");
   render(<App />);
-  await waitFor(() => expect(document.title).toBe("Agents · camelRun"));
+  await waitFor(() => expect(document.title).toBe("Sessions · camelRun"));
   await act(async () => agent.resolve(Response.json({ id: "agt_1", key: "support", model: "test", repoId: null })));
-  await waitFor(() => expect(document.title).toBe("Files · support · Agents · camelRun"));
+  await waitFor(() => expect(document.title).toBe("support · Sessions · camelRun"));
   act(() => navigate("repos/repo_1/history"));
   expect(document.title).toBe("Repositories · camelRun");
   await act(async () => repo.resolve(Response.json({ repoId: "repo_1", name: "Support files", defaultRef: "refs/heads/main" })));

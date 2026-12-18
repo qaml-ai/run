@@ -1,4 +1,3 @@
-import "./use-old-console";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { waitFor } from "@testing-library/react";
@@ -155,10 +154,10 @@ describe("API key settings", () => {
     const dialog = within(await screen.findByRole("dialog", { name: "Rotate ci-pr-reviewer" }));
     expect(dialog.getByRole<HTMLInputElement>("textbox", { name: "Name" }).value).toBe("ci-pr-reviewer (new)");
     expect(dialog.getByRole("radio", { name: /^Limited/, checked: true })).toBeTruthy();
-    expect(dialog.getByRole("checkbox", { name: /^Manage agents/, checked: true })).toBeTruthy();
+    expect(dialog.getByRole("checkbox", { name: /^Manage sessions/, checked: true })).toBeTruthy();
     expect(dialog.getByRole("checkbox", { name: /^Send runs/, checked: true })).toBeTruthy();
-    expect(dialog.getByRole("checkbox", { name: /^Read agents/, checked: true })).toBeTruthy();
-    expect(dialog.getByRole("checkbox", { name: /^Answer agents/, checked: false })).toBeTruthy();
+    expect(dialog.getByRole("checkbox", { name: /^Read sessions/, checked: true })).toBeTruthy();
+    expect(dialog.getByRole("checkbox", { name: /^Answer and approve/, checked: false })).toBeTruthy();
     // A scope set through the API, which the list doesn't name, is kept too.
     expect(dialog.getByRole("checkbox", { name: /^tokens:read/, checked: true })).toBeTruthy();
     fireEvent.click(dialog.getByRole("button", { name: "Create key" }));
@@ -211,7 +210,7 @@ describe("API key settings", () => {
     fireEvent.change(dialog.getByRole("textbox", { name: "Name" }), { target: { value: name } });
     fireEvent.click(dialog.getByRole("radio", { name: new RegExp(`^${access}`) }));
     if (access === "Limited") {
-      fireEvent.click(dialog.getByRole("checkbox", { name: /^Manage agents/, checked: true }));
+      fireEvent.click(dialog.getByRole("checkbox", { name: /^Manage sessions/, checked: true }));
     }
     fireEvent.click(dialog.getByRole("button", { name: "Create key" }));
 
@@ -349,7 +348,7 @@ describe("billing settings", () => {
   it("says at $0 with no free credit that included models can't run, as the app's credit alert does", () => {
     renderBilling({ balanceUsd: 0 });
 
-    expect(screen.getByRole("status").textContent).toBe("Your credit is $0.00. Agents on included models can't run until you add credit.");
+    expect(screen.getByRole("status").textContent).toBe("Your credit is $0.00. Sessions on included models can't run until you add credit.");
     expect(screen.getByRole("link", { name: "or use your own model key" })).toBeTruthy();
     expect(screen.getAllByRole("button", { name: "Add credit" })).toHaveLength(1);
   });
@@ -359,14 +358,14 @@ describe("billing settings", () => {
       recent: [{ id: "led_1", refId: "initial_grant", amountUsd: 25, kind: "grant", note: "Initial credits", createdAt: Date.UTC(2026, 10, 30, 12) }],
     });
 
-    expect(screen.getAllByRole("heading", { level: 2 }).map(heading => heading.textContent)).toEqual(["Credit", "Plan and limits", "Activity"]);
+    expect(screen.getAllByRole("heading", { level: 2 }).map(heading => heading.textContent)).toEqual(["Credit", "Limits", "Activity"]);
     expect(within(screen.getByRole("region", { name: "Credit" })).getByText(/running time/)).toBeTruthy();
 
     expect(screen.getByText("$25.00")).toBeTruthy();
     expect(screen.getByText("Initial credits")).toBeTruthy();
     expect(screen.queryByText("Credit grant")).toBeNull();
-    expect(screen.getByText("Running at once")).toBeTruthy();
-    expect(screen.getByText("Up to 25")).toBeTruthy();
+    expect(screen.getByText("Sessions at the same time")).toBeTruthy();
+    expect(screen.getByText("25")).toBeTruthy();
     expect(screen.getByText("600 a minute")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Add credit" })).toBeTruthy();
   });
@@ -379,8 +378,8 @@ describe("billing settings", () => {
       ],
     });
 
-    const row = within(screen.getByRole("row", { name: /Agent usage/ }));
-    expect(row.getByText("Agent usage")).toBeTruthy();
+    const row = within(screen.getByRole("row", { name: /Usage/ }));
+    expect(row.getByText("Usage")).toBeTruthy();
     expect(row.getByText(/2 charges/)).toBeTruthy();
     expect(row.getByRole("cell", { name: "−$3.00" })).toBeTruthy();
   });
@@ -399,10 +398,10 @@ describe("billing settings", () => {
   it("says at $0 that included models need credit, and shows the free credit for own keys", () => {
     renderBilling({ balanceUsd: 0, infraCreditUsd: 5 });
 
-    expect(screen.getByRole("status").textContent).toBe("Included models need credit. Agents on your own model key still run.");
+    expect(screen.getByRole("status").textContent).toBe("Included models need credit. Sessions on your own model key still run.");
     expect(screen.getByRole("link", { name: "or add a model key" }).getAttribute("href")).toBe("/console/models");
     expect(screen.getByText("+$5.00")).toBeTruthy();
-    expect(screen.getByText("for agents using your own model key")).toBeTruthy();
+    expect(screen.getByText("for sessions using your own model key")).toBeTruthy();
   });
 });
 
@@ -466,25 +465,25 @@ describe("default model", () => {
     });
 
     // The line says why the key-set agent keeps its model; the button counts the rest.
-    expect(await screen.findByText("452 agents have a model of their own. 1 uses a model key set, so it keeps its model.")).toBeTruthy();
+    expect(await screen.findByText("452 sessions are set to a model, so they don't follow the default. 1 uses a model key set, so it keeps its model.")).toBeTruthy();
     expect(picker()?.textContent).toBe("Platform default (azure/gpt-6.1-terra)");
-    fireEvent.click(screen.getByRole("button", { name: "Switch 451 to the default" }));
+    fireEvent.click(screen.getByRole("button", { name: "Switch 451 sessions to the default" }));
 
-    const dialog = within(await screen.findByRole("alertdialog", { name: "Switch 451 agents to the account default?" }));
-    expect(await dialog.findByRole("button", { name: "Show the 451 agents" })).toBeTruthy();
+    const dialog = within(await screen.findByRole("alertdialog", { name: "Switch 451 sessions to the account default?" }));
+    expect(await dialog.findByRole("button", { name: "Show the 451 sessions" })).toBeTruthy();
     expect(pages).toEqual([
       "/console/v2/agents?limit=200&order=id",
       "/console/v2/agents?limit=200&order=id&cursor=200",
       "/console/v2/agents?limit=200&order=id&cursor=400",
     ]);
     expect(dialog.getByText("scoped").closest("p")?.textContent).toBe("scoped keeps its model: it uses a model key set, whose keys may not cover the default. Switch it from its settings.");
-    fireEvent.click(dialog.getByRole("button", { name: "Switch 451 agents" }));
+    fireEvent.click(dialog.getByRole("button", { name: "Switch 451 sessions" }));
 
-    const done = await screen.findByText("Switched 449 agents to the default.");
+    const done = await screen.findByText("Switched 449 sessions to the default.");
     const block = within(done.closest("[role=status]") as HTMLElement);
     expect(block.getByText(/is busy: switch it when its run ends\.$/).textContent).toBe("beta is busy: switch it when its run ends.");
     expect(block.getByText(/can't follow the default/).textContent).toBe("bot-7 can't follow the default: its model key set has no key for azure/gpt-6.1-terra.");
-    expect(block.getByRole("link", { name: "bot-7" }).getAttribute("href")).toBe("/console/agents/agt_007/settings");
+    expect(block.getByRole("link", { name: "bot-7" }).getAttribute("href")).toBe("/console/sessions/agt_007/settings");
     expect(writes.filter(write => write.method === "PATCH")).toHaveLength(451);
     expect(writes.find(write => write.path === "/console/v2/agents/agt_000/model")?.body).toEqual({ model: "camelrun/default", expectedModel: "openai/gpt-5" });
   });
@@ -494,10 +493,10 @@ describe("default model", () => {
       agents: [agent("agt_a", "alpha", "openai/gpt-5"), agent("agt_s1", "scoped-one", "gemini/gemini-2.5-pro", "research"), agent("agt_s2", "scoped-two", "gemini/gemini-2.5-pro", "sales")],
     });
 
-    expect(await screen.findByText("3 agents have a model of their own. 2 use model key sets, so they keep theirs.")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Switch 1 to the default" }));
+    expect(await screen.findByText("3 sessions are set to a model, so they don't follow the default. 2 use model key sets, so they keep theirs.")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Switch 1 session to the default" }));
     const dialog = within(await screen.findByRole("alertdialog", { name: "Switch alpha to the account default?" }));
-    expect(await dialog.findByText("2 agents in model key sets keep their model: those keys may not cover the default. Switch them from their settings.")).toBeTruthy();
+    expect(await dialog.findByText("2 sessions in model key sets keep their model: those keys may not cover the default. Switch them from their settings.")).toBeTruthy();
     fireEvent.click(dialog.getByRole("button", { name: "Show the 2 in model key sets" }));
     expect(dialog.getByRole("link", { name: "scoped-one" })).toBeTruthy();
     expect(dialog.getByRole("link", { name: "scoped-two" })).toBeTruthy();
@@ -509,10 +508,10 @@ describe("default model", () => {
     await waitFor(() => expect(picker()?.textContent).toBe("openai/gpt-5"));
     fireEvent.click(picker()!);
     fireEvent.click(await screen.findByRole("option", { name: /^Platform default/ }));
-    expect(screen.getByRole("status").textContent).toBe("3 agents that follow the default switch to azure/gpt-6.1-terra at their next run.");
+    expect(screen.getByRole("status").textContent).toBe("3 sessions that follow the default switch to azure/gpt-6.1-terra at their next run.");
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
 
-    expect(await screen.findByText("Saved. Agents that follow the default use it from their next run.")).toBeTruthy();
+    expect(await screen.findByText("Saved. Sessions that follow the default use it from their next run.")).toBeTruthy();
     expect(writes).toEqual([{ method: "PATCH", path: "/console/v2/settings", body: { defaultModel: null } }]);
     expect(picker()?.textContent).toBe("Platform default (azure/gpt-6.1-terra)");
     // Nothing to switch: every agent follows the default.
@@ -523,7 +522,7 @@ describe("default model", () => {
     renderDefault({ ...platform, defaultModel: "xai/grok", effectiveDefaultModel: "xai/grok", defaultModelAvailable: false, defaultModelUnavailableReason: "no_tenant_key", agents: counts(0, 4) });
 
     const warning = await screen.findByText(/needs your xAI key/);
-    expect(warning.closest("p")?.textContent).toBe("xai/grok needs your xAI key, so agents that follow the default can't run. Add your xAI key or pick another model.");
+    expect(warning.closest("p")?.textContent).toBe("xai/grok needs your xAI key, so sessions that follow the default can't run. Add your xAI key or pick another model.");
     expect(screen.queryByRole("button", { name: /to the default$/ })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Add xAI key" }));
     expect(await screen.findByRole("dialog", { name: "Add xAI key" })).toBeTruthy();
@@ -532,7 +531,7 @@ describe("default model", () => {
   it("on starter credit: names the model agents really run on, and the server's reason a default can't run", async () => {
     renderDefault({ ...platform, effectiveDefaultModel: "azure/gpt-6-luna", starterCreditModel: "azure/gpt-6-luna" });
     await waitFor(() => expect(picker()?.textContent).toBe("Starter credit's model (azure/gpt-6-luna)"));
-    expect(screen.getByRole("status").textContent).toBe("Your starter credit pays for azure/gpt-6-luna, so that's what agents that follow the default run on. Once you add credit, they move to azure/gpt-6.1-terra.");
+    expect(screen.getByRole("status").textContent).toBe("Your starter credit pays for azure/gpt-6-luna, so that's what sessions that follow the default run on. Once you add credit, they move to azure/gpt-6.1-terra.");
     cleanup();
 
     renderDefault({ ...platform, platformDefaultModel: "azure/gpt-6-luna", effectiveDefaultModel: "azure/gpt-6-luna", starterCreditModel: "azure/gpt-6-luna" });
@@ -542,7 +541,7 @@ describe("default model", () => {
 
     renderDefault({ ...platform, defaultModel: "openai/gpt-5", effectiveDefaultModel: "openai/gpt-5", starterCreditModel: "azure/gpt-6-luna", defaultModelAvailable: false, defaultModelUnavailableReason: "starter_credit_only" });
     const warning = await screen.findByText(/only pays for/);
-    expect(warning.closest("p")?.textContent).toBe("Your starter credit only pays for azure/gpt-6-luna. Agents that follow the default can't run on openai/gpt-5 until you add credit or a key.");
+    expect(warning.closest("p")?.textContent).toBe("Your starter credit only pays for azure/gpt-6-luna. Sessions that follow the default can't run on openai/gpt-5 until you add credit or a key.");
     expect(screen.getByRole("link", { name: "Add credit" }).getAttribute("href")).toBe("/console/settings/billing");
   });
 
@@ -556,7 +555,7 @@ describe("default model", () => {
     updating = false;
     await act(() => vi.advanceTimersByTimeAsync(1));
     const note = screen.getByText(/^You can choose one here once your account finishes updating, within a day\./);
-    expect(note.textContent).toContain("Until then, agents that follow the default use azure/gpt-6.1-terra.");
+    expect(note.textContent).toContain("Until then, sessions that follow the default use azure/gpt-6.1-terra.");
     expect(picker()).toBeUndefined();
   });
 });

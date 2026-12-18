@@ -1,4 +1,3 @@
-import "./use-old-console";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ApiToken, Model, ProviderEntry } from "../web/lib/api";
@@ -208,13 +207,13 @@ describe("New key", () => {
     const dialog = within(screen.getByRole("dialog", { name: "New API key" }));
     fireEvent.change(dialog.getByRole("textbox", { name: "Name" }), { target: { value: "Deploys" } });
     fireEvent.click(dialog.getByRole("radio", { name: /^Limited/ }));
-    for (const scope of [/^Manage agents/, /^Send runs/, /^Read agents/]) {
+    for (const scope of [/^Manage sessions/, /^Send runs/, /^Read sessions/]) {
       fireEvent.click(dialog.getByRole("checkbox", { name: scope, checked: true }));
     }
     fireEvent.click(dialog.getByRole("button", { name: "Create key" }));
 
     expect(dialog.getByRole("alert").textContent).toBe("Choose at least one.");
-    const first = dialog.getByRole("checkbox", { name: /^Manage agents/ });
+    const first = dialog.getByRole("checkbox", { name: /^Manage sessions/ });
     expect(first.getAttribute("aria-invalid")).toBe("true");
     await waitFor(() => expect(document.activeElement).toBe(first));
     expect(writes(fetch)).toEqual([]);
@@ -227,16 +226,16 @@ describe("API keys page copy", () => {
     expect(await screen.findByText("Your server sends a key with every request. Keep it there, never in a browser or app.")).toBeTruthy();
     cleanup();
     renderTokens([]);
-    expect(await screen.findByText(/Your server uses a key to start agents and send them runs\. Every key is live: there's no test mode\./)).toBeTruthy();
+    expect(await screen.findByText(/Your server uses a key to start sessions and send them runs\. Every key is live: there's no test mode\./)).toBeTruthy();
   });
 
   it("says in two sentences that there's no test mode and how a browser or app gets an agent token, with the docs", async () => {
     renderTokens([backendKey]);
     fireEvent.click(await screen.findByRole("button", { name: "About api keys" }));
     expect(await screen.findByText("Every key is live: there's no test mode.")).toBeTruthy();
-    const tip = await screen.findByText(/uses an agent token/);
+    const tip = await screen.findByText(/uses a token for one session/);
     expect(tip.textContent).toBe(
-      "A browser or phone app uses an agent token (agt_tok_…) instead: your server gets one when it creates an agent, and it reaches only that agent.",
+      "A browser or phone app uses a token for one session (agt_tok_…) instead: your server gets one when it creates a session, and it reaches only that session.",
     );
     expect(screen.getByRole("link", { name: /API keys docs/ }).getAttribute("href")).toBe("https://camelai.com/docs/camelrun/authentication");
   });

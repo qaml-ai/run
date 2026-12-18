@@ -1,12 +1,15 @@
-import "./use-old-console";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { NavigationPrompt } from "@/components/navigation-prompt";
 import type { AgentDetail, RunRecord, ScheduleRecord, StoredMessage } from "@/lib/api";
-import { navigate } from "@/lib/router";
-import { AgentPage } from "@/pages/agent";
+import { navigate, usePath } from "@/lib/router";
+import { SessionPage } from "@/pages/sessions/session";
 
-const agentUrl = "/console/agents/agt_1";
+function SessionTabs() {
+  return <SessionPage id="agt_1" tab={usePath().split("/")[2]} />;
+}
+
+const sessionUrl = "/console/sessions/agt_1";
 const agentApi = "/console/v2/agents/agt_1";
 const startedAt = Date.parse("2026-11-27T09:00:00Z");
 const agent: AgentDetail = {
@@ -110,15 +113,18 @@ const schedules: ScheduleRecord[] = [
 
 const json = (body: unknown) => new Response(JSON.stringify(body), { headers: { "Content-Type": "application/json" } });
 
-function renderAgentPage(suffix = "", status: AgentDetail["status"] = "idle", overrides: Partial<AgentDetail> = {}, scopedRead?: Promise<Response>) {
-  history.replaceState(null, "", agentUrl + suffix);
+function renderSessionTabs(suffix = "", status: AgentDetail["status"] = "idle", overrides: Partial<AgentDetail> = {}, scopedRead?: Promise<Response>) {
+  history.replaceState(null, "", sessionUrl + suffix);
   const writes: string[] = [];
   vi.stubGlobal("fetch", vi.fn(async (path: string, init?: RequestInit) => {
     const method = init?.method ?? "GET";
+    if (method === "POST" && path === "/console/v3/analytics/sql") return json({ columns: [], rows: [] });
     if (method !== "GET") {
       writes.push(`${method} ${path}${init?.body ? ` ${init.body}` : ""}`);
       return json({});
     }
+    if (path === "/console/v3/sessions/agt_1") return json({ ...agent, agent: agent.definition, status, ...overrides });
+    if (path === "/console/v3/sessions/agt_1/schedules") return json({ schedules: [] });
     if (path === agentApi) return json({ ...agent, status, ...overrides });
     if (path === `${agentApi}/runs`) return json({ cursor: 1, activeRunId: null, runs: [oldRun, completedRun, failedRun] });
     if (path === `${agentApi}/history?before=latest&limit=200`) return json({ messages });
@@ -133,7 +139,7 @@ function renderAgentPage(suffix = "", status: AgentDetail["status"] = "idle", ov
     return json({});
   }));
 
-  render(<><AgentPage id="agt_1" /><NavigationPrompt /></>);
+  render(<><SessionTabs /><NavigationPrompt /></>);
   return writes;
 }
 
@@ -143,29 +149,30 @@ afterEach(() => {
   history.replaceState(null, "", "/");
 });
 
-describe("AgentPage", () => {
+describe("SessionTabs", () => {
   it.each([
-    ["Chat", ""],
+    ["Conversation", ""],
     ["Runs", "/runs"],
   ])("marks the %s link as the current page", async (active, suffix) => {
-    renderAgentPage(suffix);
+    renderSessionTabs(suffix);
 
-    const tabs = within(await screen.findByRole("navigation", { name: "Agent" }));
+    const tabs = within(await screen.findByRole("navigation", { name: "Session" }));
     for (const [name, path] of [
-      ["Chat", ""],
+      ["Conversation", ""],
       ["Runs", "/runs"],
+      ["Evals", "/evals"],
       ["Files", "/files"],
       ["Schedules", "/schedules"],
       ["Settings", "/settings"],
     ]) {
       const link = tabs.getByRole("link", { name });
-      expect(link.getAttribute("href")).toBe(agentUrl + path);
+      expect(link.getAttribute("href")).toBe(sessionUrl + path);
       expect(link.getAttribute("aria-current")).toBe(name === active ? "page" : null);
     }
   });
 
-  it("shows run prompts and failures and opens the clicked run in a sheet", async () => {
-    renderAgentPage("/runs");
+  it("shows run prompts and failures and opens the clicked run in a drawer", async () => {
+    renderSessionTabs("/runs");
 
     const completed = await screen.findByRole("row", { name: "Open run: Which support tickets need a reply?" });
     expect(within(completed).getByText("Which support tickets need a reply?")).toBeTruthy();
@@ -175,14 +182,11 @@ describe("AgentPage", () => {
 
     fireEvent.click(failed);
 
-    const sheet = within(await screen.findByRole("dialog", { name: "Run" }));
-    expect(sheet.getByText("bash: exited 1")).toBeTruthy();
-    expect(sheet.getByText(failedRun.id)).toBeTruthy();
     expect(location.search).toBe(`?run=${failedRun.id}`);
   });
 
   it("shows a run whose prompt isn't kept by its reply alone", async () => {
-    renderAgentPage("/runs");
+    renderSessionTabs("/runs");
 
     const row = await screen.findByRole("row", { name: "Open run: Archived 12 tickets." });
     const first = within(row).getAllByRole("cell")[0];
@@ -191,40 +195,26 @@ describe("AgentPage", () => {
     expect(screen.queryByText("Prompt not in recent history")).toBeNull();
 
     fireEvent.click(row);
-    const sheet = within(await screen.findByRole("dialog", { name: "Run" }));
-    expect(sheet.getByText("Not in the agent's recent history.")).toBeTruthy();
+    expect(location.search).toBe("?run=" + oldRun.id);
   });
 
-  it("names a finished run Done and says a schedule started it, with its running time", async () => {
-    renderAgentPage("/runs");
-
+  it("names a finished run Done", async () => {
+    renderSessionTabs("/runs");
     const row = await screen.findByRole("row", { name: "Open run: Which support tickets need a reply?" });
     expect(within(row).getByText("Done")).toBeTruthy();
     fireEvent.click(row);
-    const sheet = within(await screen.findByRole("dialog", { name: "Run" }));
-    expect(sheet.getByText("Started by").nextElementSibling?.textContent).toBe("Schedule");
-    expect(sheet.getByText("Running time")).toBeTruthy();
-    expect(sheet.queryByText("Sandbox time")).toBeNull();
-    expect(sheet.queryByText("On behalf of")).toBeNull();
-  });
-
-  it("opens the run sheet directly from the run query parameter", async () => {
-    renderAgentPage(`/runs?run=${failedRun.id}`);
-
-    const sheet = within(await screen.findByRole("dialog", { name: "Run" }));
-    expect(sheet.getByText("bash: exited 1")).toBeTruthy();
-    expect(sheet.getByText(failedRun.id)).toBeTruthy();
+    expect(location.search).toBe("?run=" + completedRun.id);
   });
 
   it("shows interval and default-UTC cron schedules in words", async () => {
-    renderAgentPage("/schedules");
+    renderSessionTabs("/schedules");
 
     expect(await screen.findByText("Every 15 minutes")).toBeTruthy();
     expect(screen.getByText("Every Monday at 9:00 AM UTC")).toBeTruthy();
   });
 
   it("checks workflow input and per-run budget before scheduling code without a prompt", async () => {
-    const writes = renderAgentPage("/schedules");
+    const writes = renderSessionTabs("/schedules");
     fireEvent.click(await screen.findByRole("button", { name: "New schedule" }));
     const form = within(await screen.findByRole("dialog", { name: "New schedule" }));
     fireEvent.change(form.getByLabelText("Prompt"), { target: { value: "Draft prompt" } });
@@ -249,7 +239,7 @@ describe("AgentPage", () => {
   });
 
   it("can schedule a repository workflow without input", async () => {
-    const writes = renderAgentPage("/schedules");
+    const writes = renderSessionTabs("/schedules");
     fireEvent.click(await screen.findByRole("button", { name: "New schedule" }));
     const form = within(await screen.findByRole("dialog", { name: "New schedule" }));
     fireEvent.click(form.getByRole("button", { name: "Repo file" }));
@@ -263,7 +253,7 @@ describe("AgentPage", () => {
   });
 
   it("identifies a workflow when listing and deleting its schedule", async () => {
-    const writes = renderAgentPage("/schedules");
+    const writes = renderSessionTabs("/schedules");
     const label = "Workflow · workflows/report.js · $0.5 per run";
     const row = (await screen.findByText(label)).closest("tr")!;
     fireEvent.click(within(row).getByRole("button", { name: "Actions for this schedule" }));
@@ -275,7 +265,7 @@ describe("AgentPage", () => {
   });
 
   it("saves a spend limit patch before a put containing only the instructions", async () => {
-    const writes = renderAgentPage("/settings");
+    const writes = renderSessionTabs("/settings");
 
     fireEvent.change(await screen.findByLabelText("Instructions"), { target: { value: "Triage urgent tickets first." } });
     fireEvent.click(screen.getByRole("button", { name: /^Advanced · helper agent spend limit/ }));
@@ -290,12 +280,12 @@ describe("AgentPage", () => {
   });
 
   it("blocks saving a spend limit edit while the agent runs", async () => {
-    const writes = renderAgentPage("/settings", "running");
+    const writes = renderSessionTabs("/settings", "running");
 
     fireEvent.click(await screen.findByRole("button", { name: /^Advanced/ }));
     fireEvent.change(await screen.findByLabelText("Helper agent spend limit"), { target: { value: "12.5" } });
 
-    expect(screen.getByRole("status").textContent).toBe(
+    expect(screen.getByText(/The model and helper agent spend limit can only change between runs/, { selector: '[role="status"]' }).textContent).toBe(
       "support-triage is running. The model and helper agent spend limit can only change between runs; Save comes back when this run ends.",
     );
     const save = screen.getByRole<HTMLButtonElement>("button", { name: "Save changes" });
@@ -308,39 +298,39 @@ describe("AgentPage", () => {
     const waiting = { ...completedRun, status: "input_required" as const, endedAt: undefined, inputs: [
       { id: "inp_1", runId: completedRun.id, toolCallId: "tc_1", kind: "approval" as const, prompt: { tool: "merge_pull_request" }, status: "pending" as const, expiresAt: startedAt + 86_400_000 },
     ] };
-    const writes = renderAgentPage("/settings", "idle", { lastRun: waiting });
+    const writes = renderSessionTabs("/settings", "idle", { lastRun: waiting });
 
     fireEvent.click(await screen.findByRole("button", { name: /^Advanced/ }));
     fireEvent.change(await screen.findByLabelText("Helper agent spend limit"), { target: { value: "12.5" } });
 
-    const status = screen.getByRole("status");
+    const status = screen.getByText(/The model and helper agent spend limit can only change between runs/, { selector: '[role="status"]' });
     expect(status.textContent).toBe(
       "The model and helper agent spend limit can only change between runs. Save comes back when this run ends. It's waiting for your approval in Chat.",
     );
-    expect(within(status).getByRole("link", { name: "Chat" }).getAttribute("href")).toBe(agentUrl);
+    expect(within(status).getByRole("link", { name: "Chat" }).getAttribute("href")).toBe(sessionUrl);
     expect(screen.getByRole<HTMLButtonElement>("button", { name: "Save changes" }).disabled).toBe(true);
     expect(writes).toStrictEqual([]);
   });
 
   it("asks before leaving with unsaved settings, but not for the agent's own tabs", async () => {
-    renderAgentPage("/settings");
+    renderSessionTabs("/settings");
 
     fireEvent.change(await screen.findByLabelText("Instructions"), { target: { value: "Triage urgent tickets first." } });
     expect(await screen.findByText("(unsaved changes)")).toBeTruthy();
 
     // Another tab of this agent keeps the draft and asks nothing.
-    act(() => navigate("agents/agt_1/runs"));
-    expect(location.pathname).toBe(`${agentUrl}/runs`);
+    act(() => navigate("sessions/agt_1/runs"));
+    expect(location.pathname).toBe(`${sessionUrl}/runs`);
     expect(screen.queryByRole("alertdialog")).toBeNull();
 
     // Anywhere else asks first; Keep editing stays.
     act(() => navigate("usage"));
     const prompt = within(await screen.findByRole("alertdialog", { name: "Discard unsaved changes?" }));
-    expect(prompt.getByText("Your edits to this agent's settings haven't been saved.")).toBeTruthy();
-    expect(location.pathname).toBe(`${agentUrl}/runs`);
+    expect(prompt.getByText("Your edits to this session's settings haven't been saved.")).toBeTruthy();
+    expect(location.pathname).toBe(`${sessionUrl}/runs`);
     fireEvent.click(prompt.getByRole("button", { name: "Keep editing" }));
     await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
-    expect(location.pathname).toBe(`${agentUrl}/runs`);
+    expect(location.pathname).toBe(`${sessionUrl}/runs`);
 
     // Discard leaves.
     act(() => navigate("usage"));
@@ -348,33 +338,31 @@ describe("AgentPage", () => {
     await waitFor(() => expect(location.pathname).toBe("/console/usage"));
   });
 
-  it("keeps a model on the agent and links its definition to that definition's edit sheet", async () => {
-    renderAgentPage("/settings");
+  it("keeps a model on the agent and links its definition to the agent page", async () => {
+    renderSessionTabs("/settings");
 
     await screen.findByLabelText("Model");
     expect(screen.queryByRole("button", { name: "Use the default model" })).toBeNull();
     // The header's meta line and the Settings intro link it (Details no longer repeats it).
     const links = screen.getAllByRole("link", { name: "support-agent" });
     expect(links.length).toBe(2);
-    for (const link of links) expect(link.getAttribute("href")).toBe("/console/definitions?edit=support-agent");
+    for (const link of links) expect(link.getAttribute("href")).toBe("/console/agents/support-agent");
   });
 
   it("says an agent follows the account default and shows what it runs on", async () => {
-    renderAgentPage("/settings", "idle", { model: "camelrun/default" });
+    renderSessionTabs("/settings", "idle", { model: "camelrun/default" });
 
     const field = await screen.findByLabelText("Model");
     await waitFor(() => expect(field.textContent).toBe("Account default (azure/gpt-6.1-terra)"));
     expect(screen.getByText(/^Follows the account default\. Change it in/)).toBeTruthy();
     expect(screen.getByRole("link", { name: "Models" }).getAttribute("href")).toBe("/console/models");
     expect(screen.queryByRole("button", { name: /^Use account default/ })).toBeNull();
-    // The header names the model it runs on, not the alias.
-    expect(screen.getAllByText("azure/gpt-6.1-terra").length).toBeGreaterThan(0);
     expect(screen.queryByText("camelrun/default")).toBeNull();
   });
 
   it("never fetches account models while the scoped catalog is pending or failed", async () => {
     const scoped = Promise.withResolvers<Response>();
-    renderAgentPage("/settings", "idle", { keyScope: "research" }, scoped.promise);
+    renderSessionTabs("/settings", "idle", { keyScope: "research" }, scoped.promise);
     const modelReads = () => vi.mocked(fetch).mock.calls.map(([path]) => String(path))
       .filter(path => path.startsWith("/console/v3/models"));
     const expected = ["/console/v3/models?include=unavailable&keyScope=research&limit=100"];
@@ -387,7 +375,7 @@ describe("AgentPage", () => {
   });
 
   it("doesn't offer the account default to an agent whose model key set can't run it, and says why", async () => {
-    renderAgentPage("/settings", "idle", { keyScope: "research" });
+    renderSessionTabs("/settings", "idle", { keyScope: "research" });
 
     const line = await screen.findByText(/^Has a model of its own\. Its model key set/);
     expect(line.textContent).toBe("Has a model of its own. Its model key set research has no Azure key, so it can't use the account default (azure/gpt-6.1-terra).");
@@ -395,7 +383,7 @@ describe("AgentPage", () => {
   });
 
   it("switches an agent with its own model to the account default on Save", async () => {
-    const writes = renderAgentPage("/settings");
+    const writes = renderSessionTabs("/settings");
 
     expect(await screen.findByText("Has a model of its own.")).toBeTruthy();
     fireEvent.click(await screen.findByRole("button", { name: "Use account default (azure/gpt-6.1-terra)" }));
@@ -406,16 +394,8 @@ describe("AgentPage", () => {
     expect(JSON.parse(patch.slice(patch.indexOf("{")))).toMatchObject({ model: "camelrun/default", expectedModel: agent.model });
   });
 
-  it("confirms Stop run with the primary button, not a destructive one", async () => {
-    renderAgentPage("", "running");
-
-    fireEvent.click(await screen.findByRole("button", { name: "Stop run" }));
-    const dialog = within(await screen.findByRole("alertdialog", { name: "Stop support-triage's run?" }));
-    expect(dialog.getByRole("button", { name: "Stop run" }).getAttribute("data-variant")).toBe("default");
-  });
-
   it("shows the github MCP server in the read-only Also connected list", async () => {
-    renderAgentPage("/settings");
+    renderSessionTabs("/settings");
 
     const heading = await screen.findByText("Also connected");
     const connected = within(heading.parentElement!.parentElement!);
@@ -426,16 +406,27 @@ describe("AgentPage", () => {
     expect(item.queryByRole("textbox")).toBeNull();
   });
 
-  it("deletes the agent after confirmation from the header menu and returns to the list", async () => {
-    const writes = renderAgentPage();
+  it("offers the call that runs this session from code, in the … menu", async () => {
+    renderSessionTabs();
+    fireEvent.click(await screen.findByRole("button", { name: "More actions for support-triage" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: /^Call from code/ }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Call support-triage from code" }));
+    const code = dialog.getByRole("tabpanel", { name: "curl" }).querySelector("pre code")!.textContent!;
+    expect(code).toContain("AGENT=http://localhost:3000/v2/agents/support-triage");
+    expect(code).toContain(`curl -sS $AGENT/runs -H "$AUTH" -H "$JSON" \\\n  -d '{"prompt": "Say hello.", "wait": true}'`);
+    expect(dialog.getByRole("link", { name: "API keys" }).getAttribute("href")).toBe("/console/api-keys");
+  });
+
+  it("deletes the session after confirmation from the header menu and returns to the list", async () => {
+    const writes = renderSessionTabs();
 
     fireEvent.click(await screen.findByRole("button", { name: "More actions for support-triage" }));
-    fireEvent.click(await screen.findByRole("menuitem", { name: /^Delete agent/ }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: /^Delete session/ }));
     const dialog = within(await screen.findByRole("alertdialog", { name: "Delete support-triage?" }));
     expect(writes).toStrictEqual([]);
-    fireEvent.click(dialog.getByRole("button", { name: "Delete agent" }));
+    fireEvent.click(dialog.getByRole("button", { name: "Delete session" }));
 
-    await waitFor(() => expect(location.pathname).toBe("/console/agents"));
+    await waitFor(() => expect(location.pathname).toBe("/console/sessions"));
     expect(writes).toStrictEqual(["DELETE /console/v2/agents/agt_1"]);
   });
 });

@@ -1,4 +1,3 @@
-import "./use-old-console";
 import { cleanup, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { BalanceAlert } from "../web/components/billing-banner";
@@ -47,8 +46,9 @@ it("shows billing to members with the admins to ask and without payment controls
   renderBilling("member");
   expect(screen.getByText("Admins manage billing")).toBeTruthy();
   expect(await screen.findByText(/ask Maya Okafor or Jo Park\./)).toBeTruthy();
-  const plan = within(screen.getByRole("region", { name: "Plan and limits" }));
-  expect(plan.getByText(/^What the team can run\./)).toBeTruthy();
+  const limits = within(screen.getByRole("region", { name: "Limits" }));
+  expect(limits.getByText("Sessions at the same time")).toBeTruthy();
+  expect(limits.getByText("25")).toBeTruthy();
   expect(screen.queryByRole("button", { name: "Add credit" })).toBeNull();
   expect(screen.queryByRole("dialog", { name: "Add credit" })).toBeNull();
 

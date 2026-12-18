@@ -53,32 +53,14 @@ export function SignInNotice({ code, error, title }: { code?: string | null; err
 type Mode = "signin" | "signup";
 const MODE_PATHS: Record<Mode, string> = { signin: "/console/", signup: "/console/signup" };
 
-function withPreview(next: string | undefined, preview: string) {
-  const home = `/console/?preview=${preview}`;
-  if (!next) return home;
-  // OAuth consent and ops destinations must travel unchanged.
-  if (/^\/(oauth\/authorize\?|ops(?:\/|$))/.test(next)) return next;
-  if (!/^\/console(?:\/(?!\/)[^\s\\]*)?$/.test(next)) return home;
-  const url = new URL(next, location.origin);
-  if (url.pathname === "/console") url.pathname = "/console/";
-  if (!url.pathname.startsWith("/console/") || url.pathname.startsWith("/console//")) return home;
-  url.searchParams.set("preview", preview);
-  return url.pathname + url.search + url.hash;
-}
-
 export function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
   const query = new URLSearchParams(location.search);
   // Keep direct links from docs and old Settings bookmarks through provider sign-in.
   const path = usePath();
   const destination = redirectFor(path, location.search, location.hash) ?? path + location.search + location.hash;
-  // Carry a pending preview switch through sign-in without storing anything before we know the person.
-  const preview = query.get("preview");
-  const switching = preview === "on" || preview === "off";
-  const pageNext = switching && path === "sign-in" ? `/console/?preview=${preview}`
-    : switching || /^(api-keys|models)(?:[?#]|$)/.test(destination) ? `/console/${destination}` : undefined;
+  const pageNext = /^(api-keys|models)(?:[?#]|$)/.test(destination) ? `/console/${destination}` : undefined;
   const start = startNext(location.pathname, location.search);
-  const destinationNext = start || query.get("next") || pageNext;
-  const next = switching ? withPreview(destinationNext, preview) : destinationNext;
+  const next = start || query.get("next") || pageNext;
   const source = signupSource(location.search, document.referrer, location.origin);
   const methods = useApi<{
     github?: boolean;

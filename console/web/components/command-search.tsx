@@ -30,7 +30,7 @@ export type FindHit = FindItem & { score: number; why?: Field };
 const page = (title: string, to: string, detail?: string, about?: string): FindItem =>
   ({ kind: "Page", title, to, ...(detail && { detail }), ...(about && { fields: [["About", about]] }) });
 
-/** Pages of the preview console, in sidebar order. `about` holds the words people search for to reach them. */
+/** Console pages, in sidebar order. `about` holds the words people search for to reach them. */
 export const FIND_PAGES: FindItem[] = [
   page("Overview", "", "Home", "home, dashboard"),
   page("Usage", "usage", "Home", "runs, people, tools"),
@@ -131,7 +131,7 @@ function Kbd({ children, className }: { children: ReactNode; className?: string 
   );
 }
 
-/** The sidebar's search control, and ⌘K (Ctrl K) from anywhere in the preview. */
+/** The sidebar's search control, and ⌘K (Ctrl K) from anywhere in the console. */
 export function SidebarSearch() {
   const [open, setOpen] = useState(false);
   useEffect(() => {
@@ -231,7 +231,7 @@ function QuickFind({ close }: { close: () => void }) {
     if (row.kind !== "Run") return navigate(row.to);
     // Drawers open only on pages that hold them. Elsewhere, Home holds the run.
     const path = location.pathname.slice("/console/".length).replace(/\/+$/, "");
-    if (!ownsDrawers(routeFor(path, { preview: true }))) navigate("");
+    if (!ownsDrawers(routeFor(path))) navigate("");
     openDrawer("run", row.title);
   }
 

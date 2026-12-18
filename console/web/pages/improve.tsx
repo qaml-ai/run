@@ -13,7 +13,6 @@ import { Textarea } from "@/components/ui/textarea";
 import { waitingForUpdate } from "@/lib/updating";
 import { api, ApiError, pollWhileVisible, useApi } from "@/lib/api";
 import { formatDuration, formatUsd, plural } from "@/lib/format";
-import { usePreview } from "@/lib/preview";
 import { CreateExperiment } from "./experiments";
 
 export interface ChangeSummary {
@@ -73,7 +72,6 @@ function SourceCase({ id }: { id: string }) {
 }
 
 function Comparison({ change }: { change: Improvement }) {
-  const preview = usePreview();
   const { result, evalRunId, id } = change;
   const [creating, setCreating] = useState(false);
   if (!evalRunId) return null;
@@ -94,7 +92,7 @@ function Comparison({ change }: { change: Improvement }) {
         <p>Small samples, mixed results or incomplete data can leave a comparison inconclusive.</p>}
       {result?.experimentDraft != null && change.lifecycle === "Tested" && (
         <Disclosure title="Live A/B draft" reveal>
-          <p>Choose {preview ? "a session" : "an agent key"} and Save this candidate as an experiment. Only Go live assigns traffic.</p>
+          <p>Choose a session and Save this candidate as an experiment. Only Go live assigns traffic.</p>
           <Button variant="outline" onClick={() => setCreating(true)}>New experiment</Button>
           {creating && <CreateExperiment initialPatch={pretty(change.patch)} close={() => setCreating(false)} />}
           <CodeBlock code={pretty(result.experimentDraft)} language="json" />
@@ -111,7 +109,6 @@ export function ImprovementSheet({ draft, candidates, onTest, onClose, onDone }:
   onClose: () => void;
   onDone: (message: string) => void;
 }) {
-  const preview = usePreview();
   const [change, setChange] = useState(draft);
   const [patch, setPatch] = useState(() => pretty(draft.patch));
   const [slug, setSlug] = useState("");
@@ -127,12 +124,11 @@ export function ImprovementSheet({ draft, candidates, onTest, onClose, onDone }:
   const { target, configHash, revision, result, evalRunId } = change;
   const id = encodeURIComponent(change.id);
   const subject = target.agent
-    ? `${preview ? "session" : "agent"} ${target.agent}`
-    : `${preview ? "agent" : "definition"} ${target.definitionSlug}`;
+    ? `session ${target.agent}`
+    : `agent ${target.definitionSlug}`;
   const audience = target.agent
-    ? preview ? "This affects this session's future runs." : "This affects future runs for all users of this agent."
-    : preview ? "This affects new sessions of this agent, and channel sessions from their next message. Other sessions keep their settings."
-      : "This affects agents created from this definition. Existing agents keep their settings.";
+    ? "This affects this session's future runs."
+    : "This affects new sessions of this agent, and channel sessions from their next message. Other sessions keep their settings.";
   const alternatives = candidates.filter(c => c.id !== change.id && c.state === "draft" && c.configHash === configHash
     && c.target.agent === target.agent && c.target.definitionSlug === target.definitionSlug);
   const running = result?.status === "queued" || result?.status === "running";
@@ -277,7 +273,7 @@ export function ImprovementSheet({ draft, candidates, onTest, onClose, onDone }:
                   <Input id="improve-budget" type="number" step="any" required min={0} disabled={busy} value={budget} onChange={e => setBudget(e.target.value)} />
                 </div>
               </div>
-              <p className="text-muted-foreground">Test leaves {preview ? "settings" : "agent settings"} and live traffic unchanged. New calls are billed. Ordinary evals can invoke live tools and code graders. Cases tagged <code>protected</code> must not regress.</p>
+              <p className="text-muted-foreground">Test leaves settings and live traffic unchanged. New calls are billed. Ordinary evals can invoke live tools and code graders. Cases tagged <code>protected</code> must not regress.</p>
               <div className="flex flex-wrap gap-2">
                 <Button disabled={busy || !sets.data?.sets.length} type="submit">Test</Button>
                 {configuring && <Button type="button" variant="outline" disabled={busy} onClick={clearSettings}>Reset test settings</Button>}

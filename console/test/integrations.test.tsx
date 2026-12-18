@@ -1,4 +1,3 @@
-import "./use-old-console";
 import { createHash, webcrypto } from "node:crypto";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -134,11 +133,11 @@ describe("channels", () => {
     const create = sheet.getByRole("button", { name: "Add channel" });
     fireEvent.click(create);
     expect(sheet.getByText("Give the channel a name.")).toBeTruthy();
-    expect(sheet.getByText("Pick what answers its messages: a definition, an agent's setup, or no definition.")).toBeTruthy();
+    expect(sheet.getByText("Pick what answers its messages: an agent, a session's setup, or the default model only.")).toBeTruthy();
     expect(writes).toEqual([]);
 
     fireEvent.change(sheet.getByLabelText("Name"), { target: { value: slackApp.name } });
-    await answerWith(sheet, /^No definition/);
+    await answerWith(sheet, /^Default model only/);
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "requestAnimationFrame", "cancelAnimationFrame"] });
     fireEvent.click(create);
     const setup = within(await screen.findByRole("dialog", { name: slackApp.name }));
@@ -182,7 +181,7 @@ describe("channels", () => {
     const sheet = await openNew("Add channel", "Add channel");
     fireEvent.click(sheet.getByRole("radio", { name: /^HTTP/ }));
     fireEvent.change(sheet.getByLabelText("Name"), { target: { value: http.name } });
-    await answerWith(sheet, /^No definition/);
+    await answerWith(sheet, /^Default model only/);
     // The secret sits under Advanced, which names what's inside.
     fireEvent.click(sheet.getByRole("button", { name: "Advanced · conversations, limits, reply URL, signing secret" }));
     expect(sheet.getByLabelText<HTMLInputElement>("Messages per sender per minute").value).toBe("10");
@@ -215,7 +214,7 @@ describe("channels", () => {
     const writes = renderChannels([], http);
     const sheet = await addChannel("HTTP");
     fireEvent.change(sheet.getByLabelText("Name"), { target: { value: http.name } });
-    expect(sheet.getByLabelText("Answers with").textContent).toBe("No definition");
+    expect(sheet.getByLabelText("Answers with").textContent).toBe("Default model only");
     fireEvent.click(sheet.getByRole("button", { name: /^Advanced/ }));
     const warning = "Without a secret, only requests with your API key get in: you can't sign requests to this URL.";
     expect(sheet.queryByText(warning)).toBeNull();
@@ -238,7 +237,7 @@ describe("channels", () => {
       "Forwarded mail keeps the customer as its sender, so choose Anyone below to answer your customers. " +
       "Gmail and Google Workspace forwarding can't be confirmed yet: if you use them, give out this address instead.")).toBeTruthy();
     fireEvent.change(sheet.getByLabelText("Name"), { target: { value: email.name } });
-    await answerWith(sheet, /^No definition/);
+    await answerWith(sheet, /^Default model only/);
     fireEvent.change(sheet.getByLabelText(/^Address/), { target: { value: "support" } });
     fireEvent.change(sheet.getByLabelText(/^Sender name/), { target: { value: "Support" } });
     // Email starts on an allowlist, which needs someone on it.
@@ -325,7 +324,7 @@ describe("channels", () => {
     await answerWith(sheet, /^support-triage · a copy that won't follow its changes$/);
     expect(sheet.getByLabelText("Answers with").textContent).toBe("support-triage · a copy");
     expect(sheet.getByText((_, node) => node?.tagName === "P" && node.textContent ===
-      "Saves a copy of support-triage's setup as the definition support-triage-slack. Later changes to the agent won't apply to this channel.")).toBeTruthy();
+      "Saves a copy of support-triage's setup as the agent support-triage-slack. Later changes to the session won't apply to this channel.")).toBeTruthy();
     fireEvent.click(sheet.getByRole("button", { name: "Add channel" }));
 
     await screen.findByRole("dialog", { name: "slack" });
@@ -343,15 +342,15 @@ describe("channels", () => {
       "GET /console/v2/definitions": { definitions: [{ slug: agent.definition }] },
     });
     const sheet = await addChannel("Slack");
-    const help = "Each conversation gets its own agent, made from a definition: a saved model, instructions and tools. A channel can't answer as an agent you already have.";
+    const help = "Each conversation gets its own session of the agent you pick, with its model, instructions and tools.";
     expect(sheet.getByText(help)).toBeTruthy();
     fireEvent.change(sheet.getByLabelText("Name"), { target: { value: slackApp.name } });
     await userEvent.click(sheet.getByLabelText("Answers with"));
-    expect(await screen.findByRole("option", { name: "support · triage runs on it" })).toBeTruthy();
+    expect(await screen.findByRole("option", { name: "support · 1 session" })).toBeTruthy();
     await userEvent.click(screen.getByRole("option", { name: "triage · a copy that won't follow its changes" }));
     const use = sheet.getByRole("button", { name: "Use support" });
     expect(use.getAttribute("data-variant")).toBe("outline");
-    expect(sheet.getByText(/runs on the definition/).textContent).toBe("triage runs on the definition support. Use it, and later edits reach this channel too.");
+    expect(sheet.getByText(/is a session of/).textContent).toBe("triage is a session of support. Use the agent, and later edits reach this channel too.");
     fireEvent.click(use);
     expect(sheet.getByLabelText("Answers with").textContent).toBe("support");
     expect(sheet.getByText(help)).toBeTruthy();
@@ -377,7 +376,7 @@ describe("channels", () => {
     fireEvent.change(sheet.getByLabelText("Name"), { target: { value: "Slack" } });
     await answerWith(sheet, /^support-triage · a copy that won't follow its changes$/);
     expect(sheet.getByText(/^Saves a copy of/).textContent).toContain(
-      `as the definition ${when === "when the sheet opens" ? "support-triage-slack-2" : "support-triage-slack"}.`,
+      `as the agent ${when === "when the sheet opens" ? "support-triage-slack-2" : "support-triage-slack"}.`,
     );
     definitions = [{ slug: "support-triage-slack" }];
     fireEvent.click(sheet.getByRole("button", { name: "Add channel" }));
@@ -758,7 +757,7 @@ describe("channels", () => {
     expect(send.disabled).toBe(false);
     fireEvent.click(send);
     expect(await panel.findByText("Hello from the agent.")).toBeTruthy();
-    expect(panel.getByRole("link", { name: "Open run" }).getAttribute("href")).toBe("/console/agents/agt_test/runs?run=run_1");
+    expect(panel.getByRole("link", { name: "Open run" }).getAttribute("href")).toBe("/console/sessions/agt_test/runs?run=run_1");
     expect(writes).toEqual([{ method: "POST", path: `${path}/test`, body: { text: "Hi" } }]);
 
     expect(sheet.getByText("1 reply not delivered")).toBeTruthy();
@@ -777,7 +776,7 @@ describe("channels", () => {
     expect(row.getByRole("time").getAttribute("datetime")).toBe(new Date(1000).toISOString());
     const digest = createHash("sha256").update("t:42:-").digest("hex").slice(0, 10);
     const link = await row.findByRole("link", { name: "Open run" });
-    expect(link.getAttribute("href")).toBe(`/console/agents/ch_ch_tg_t_42_-_${digest}/runs?run=run_0`);
+    expect(link.getAttribute("href")).toBe(`/console/sessions/ch_ch_tg_t_42_-_${digest}/runs?run=run_0`);
   });
 
   it("describes an HTTP run_started as Started and explains where to find its reply", async () => {

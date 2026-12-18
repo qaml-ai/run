@@ -28,7 +28,6 @@ afterEach(() => {
   localStorage.clear();
   sessionStorage.clear();
   history.replaceState(null, "", "/console/");
-  document.documentElement.removeAttribute("data-preview");
 });
 afterAll(waitForDrawerFocus);
 
@@ -37,7 +36,6 @@ type Rates = { current: number; previous: number; truncated?: boolean };
 function start(agents: ReturnType<typeof agent>[], rates: Record<string, Rates> = {}, path = "agents") {
   vi.setSystemTime(now);
   localStorage.setItem("camelrun:setup:shop", "skipped");
-  localStorage.setItem("camelrun.preview:maya", "new-console");
   history.replaceState({ consoleIndex: 0 }, "", "/console/" + path);
   const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite");
   const db = new DatabaseSync(":memory:");

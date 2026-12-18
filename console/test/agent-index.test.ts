@@ -2,7 +2,7 @@ import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
   HEAD_LIMIT, WALK_LIMIT, WALK_REFRESH_MS, reloadAgentIndex, resetAgentIndex,
-  setAgentIndexAccount, useAgentIndex, useAgentSearch,
+  setAgentIndexAccount, useAgentIndex,
 } from "@/lib/agent-index";
 import type { AgentSummary } from "@/lib/api";
 
@@ -248,60 +248,13 @@ it("clears on account changes and ignores the previous account's late head and p
   expect(fetch).toHaveBeenCalledTimes(4);
 });
 
-it("debounces and encodes searches, ignores stale responses, and clears on empty or disabled input", async () => {
-  const stale = pending();
-  const fetch = stubFetch(() => stale.promise);
-  const { result, rerender } = renderHook(({ prefix, enabled }) => useAgentSearch(prefix, enabled), {
-    initialProps: { prefix: "f", enabled: true },
-  });
-  await advance(249);
-  rerender({ prefix: " fl ", enabled: true });
-  await advance(249);
-  expect(fetch).not.toHaveBeenCalled();
-  await advance(1);
-  expect(fetch.mock.calls[0][0]).toBe(pagePath + "&prefix=fl");
-  fetch.mockImplementationOnce(() => json({ agents: [agent(2)], total: 99, nextCursor: "more" }));
-  rerender({ prefix: " a /&+ ", enabled: true });
-  expect(result.current).toEqual({ loading: true });
-  await advance(250);
-  expect(fetch.mock.calls[1][0]).toBe(pagePath + "&prefix=a%20%2F%26%2B");
-  await act(async () => { stale.resolve(json({ agents: [agent(1)], total: 1 })); });
-  expect(result.current).toEqual({ loading: false, agents: [agent(2)], total: 99 });
-  rerender({ prefix: "next", enabled: true });
-  expect(result.current).toEqual({ loading: true });
-  rerender({ prefix: "next", enabled: false });
-  expect(result.current).toEqual({ loading: false });
-  await advance(1_000);
-  rerender({ prefix: "  ", enabled: true });
-  expect(result.current).toEqual({ loading: false });
-  await advance(WALK_REFRESH_MS);
-  expect(fetch).toHaveBeenCalledTimes(2);
-});
-
-it("discards an old account's search even when the prefix stays the same", async () => {
-  setAgentIndexAccount("first");
-  const previous = pending();
-  const fetch = stubFetch(() => previous.promise);
-  const { result } = renderHook(() => useAgentSearch("fleet", true));
-  await advance(250);
-  act(() => setAgentIndexAccount("second"));
-  await act(async () => { previous.resolve(json({ agents: [agent(1)], total: 1 })); });
-  expect(result.current).toEqual({ loading: true });
-  fetch.mockImplementationOnce(() => json({ agents: [], total: 0 }));
-  await advance(250);
-  expect(result.current).toEqual({ agents: [], total: 0, loading: false });
-  expect(fetch.mock.calls.map(([path]) => path)).toEqual([pagePath + "&prefix=fleet", pagePath + "&prefix=fleet"]);
-});
-
-it("reset clears mounted results and stops both polling and a pending debounce", async () => {
+it("reset clears mounted results and stops polling", async () => {
   const fetch = stubFetch(() => json({ agents: [agent(0)] }));
   const listing = renderHook(() => useAgentIndex({ pollMs: 10_000 }));
-  const search = renderHook(() => useAgentSearch("fleet", true));
   await settle();
   expect(listing.result.current.total).toBe(1);
   act(resetAgentIndex);
   expect(listing.result.current.agents).toBeUndefined();
-  expect(search.result.current).toEqual({ loading: false });
   await advance(30_000);
   expect(fetch).toHaveBeenCalledTimes(1);
 });

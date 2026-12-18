@@ -1,4 +1,3 @@
-import "./use-old-console";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BalanceAlert, CreditChip, CreditRow, creditState, lasts, spendRate } from "../web/components/billing-banner";
@@ -105,7 +104,7 @@ describe("credit checkout", () => {
     expect(screen.getAllByText("$1.00").length).toBeGreaterThanOrEqual(2);
     expect(screen.getByText("azure/gpt-6-luna")).toBeTruthy();
     expect(screen.getByText("+$5.00")).toBeTruthy();
-    expect(screen.getByText((_, node) => node?.tagName === "SPAN" && node.textContent === "+$5.00 for agents using your own model key")).toBeTruthy();
+    expect(screen.getByText((_, node) => node?.tagName === "SPAN" && node.textContent === "+$5.00 for sessions using your own model key")).toBeTruthy();
     expect(screen.getByText("$4.25")).toBeTruthy();
   });
 
@@ -226,7 +225,7 @@ describe("credit on Billing and in the sidebar", () => {
     expect(screen.queryByText("Running low")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "About how long credit lasts" }));
     expect((await screen.findByText(/a day on average over the last 7 full days/)).textContent)
-      .toBe("Your agents spent $2.00 a day on average over the last 7 full days. Busier days use it faster.");
+      .toBe("You spent $2.00 a day on average over the last 7 full days. Busier days use it faster.");
   });
 
   it("marks credit that lasts under a week as running low, even well over $2", () => {

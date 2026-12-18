@@ -37,8 +37,8 @@ export const KIND_ORDER: Kind[] = ["telegram", "slack", "email", "http"];
 const LEGACY_LABEL: Record<string, string> = { slack: "Slack webhook", email: "Email webhook", http: "HTTP" };
 
 export const channelPath = (id: string) => `/v2/channels/${encodeURIComponent(id)}`;
-export const definitionPath = (slug: string, preview = false) =>
-  preview ? `agents/${encodeURIComponent(slug)}` : `definitions?edit=${encodeURIComponent(slug)}`;
+export const definitionPath = (slug: string) =>
+  `agents/${encodeURIComponent(slug)}`;
 
 export const kindOf = (channel: Channel) => channel.adapter ?? channel.kind;
 
@@ -286,20 +286,6 @@ export function accessProblem(state: AccessState): string | undefined {
 }
 
 const SCOPE_LABEL: Record<ChannelScope, string> = {
-  thread: "One agent per thread",
-  chat: "One agent per chat",
-  user: "One agent per person",
-  shared: "One agent for everyone",
-  key: "Your own rule",
-};
-
-/** Telegram has no threads: a direct message is one chat, and a group's topics are what split it. */
-const TELEGRAM_SCOPE_LABEL: Partial<Record<ChannelScope, string>> = {
-  thread: "One agent per chat or topic",
-  chat: "One agent per chat, across topics",
-};
-
-const PREVIEW_SCOPE_LABEL: Record<ChannelScope, string> = {
   thread: "One session per thread",
   chat: "One session per chat",
   user: "One session per person",
@@ -307,43 +293,37 @@ const PREVIEW_SCOPE_LABEL: Record<ChannelScope, string> = {
   key: "Your own rule",
 };
 
-const PREVIEW_TELEGRAM_SCOPE_LABEL: Partial<Record<ChannelScope, string>> = {
+const TELEGRAM_SCOPE_LABEL: Partial<Record<ChannelScope, string>> = {
   thread: "One session per chat or topic",
   chat: "One session per chat, across topics",
 };
 
 /** A scope's name. Pass the channel's kind: Telegram names its own. */
-export function scopeLabel(scope: ChannelScope, kind?: string, preview = false) {
-  const labels = preview ? PREVIEW_SCOPE_LABEL : SCOPE_LABEL;
-  const telegram = preview ? PREVIEW_TELEGRAM_SCOPE_LABEL : TELEGRAM_SCOPE_LABEL;
-  return (kind === "telegram" ? telegram[scope] : undefined) ?? labels[scope] ?? scope;
+export function scopeLabel(scope: ChannelScope, kind?: string) {
+  return (kind === "telegram" ? TELEGRAM_SCOPE_LABEL[scope] : undefined) ?? SCOPE_LABEL[scope] ?? scope;
 }
 
 /** What a scope means for whoever writes in, in one sentence, in the platform's own words. */
-export function scopeLine(kind: string, scope: ChannelScope, preview = false) {
-  const noun = preview ? "session" : "agent";
-  const one = preview ? "a session" : "an agent";
+export function scopeLine(kind: string, scope: ChannelScope) {
   switch (scope) {
     case "thread":
-      if (kind === "telegram") return `Each chat gets its own ${noun}, and so does each topic in a group with topics, so it remembers that conversation.`;
-      if (kind === "slack") return `Each thread gets its own ${noun}: an @mention starts a thread, and the ${noun} remembers it.`;
-      if (kind === "email") return `Each email thread gets its own ${noun}, which remembers it.`;
-      return `Messages with the same threadId share ${one}, which remembers the conversation.`;
+      if (kind === "telegram") return `Each chat gets its own session, and so does each topic in a group with topics, so it remembers that conversation.`;
+      if (kind === "slack") return `Each thread gets its own session: an @mention starts a thread, and the session remembers it.`;
+      if (kind === "email") return `Each email thread gets its own session, which remembers it.`;
+      return `Messages with the same threadId share a session, which remembers the conversation.`;
     case "chat":
-      if (kind === "telegram") return `Each chat gets one ${noun}, which remembers everything said there, in every topic.`;
+      if (kind === "telegram") return `Each chat gets one session, which remembers everything said there, in every topic.`;
       return kind === "slack"
-        ? `Each Slack channel or direct message gets one ${noun}, which remembers everything said there.`
-        : `Each chat gets one ${noun}, which remembers everything said there.`;
+        ? `Each Slack channel or direct message gets one session, which remembers everything said there.`
+        : `Each chat gets one session, which remembers everything said there.`;
     case "user":
       return kind === "http"
-        ? `Each endUser gets ${one} of their own, which remembers them.`
-        : `Each person gets ${one} of their own, which remembers them across chats.`;
+        ? `Each endUser gets a session of their own, which remembers them.`
+        : `Each person gets a session of their own, which remembers them across chats.`;
     case "shared":
-      return preview
-        ? "Everyone shares one session, which answers in the right place and remembers every conversation."
-        : "One agent answers everyone, in the right place, and remembers every conversation.";
+      return "Everyone shares one session, which answers in the right place and remembers every conversation.";
     case "key":
-      return `Your key template decides which ${noun} answers.`;
+      return `Your key template decides which session answers.`;
   }
 }
 
@@ -522,39 +502,38 @@ export function SecretInput({ label = "bot token", className, ...props }: Omit<C
 }
 
 /** How each kind works, in two sentences: the header's InfoTip. */
-export function howItWorks(channel: Channel, preview = false): string {
-  const noun = preview ? "session" : "agent";
+export function howItWorks(channel: Channel): string {
   if (isLegacyChannel(channel)) {
     if (channel.kind === "slack") return "An older Slack channel: Slack posts @mentions to its URL, and replies go to its incoming webhook. It keeps working, but new features need a new Slack channel.";
     if (channel.kind === "email") return "An older email channel with no address: your mail service posts each email to its URL, and you send the replies.";
     return "An older HTTP channel: your server posts each message to its URL and gets the reply in the response. It keeps working, but it can't be limited; a new HTTP channel can.";
   }
   switch (channel.adapter) {
-    case "telegram": return `In a direct message it answers everything. In a group it answers when someone mentions it or replies to it, and photos, documents and voice notes up to 20 MB are saved to the ${noun}'s files.`;
-    case "slack": return `It answers when someone @mentions it in a channel it's in, in a thread under that message, and when someone messages it directly. Files people share are saved to the ${noun}'s files.`;
-    case "email": return `Each email thread is one conversation, and replies come from its address in the same thread. Attachments are saved to the ${noun}'s files.`;
-    default: return `Your server posts each message to its URL and gets the reply in the response. Messages with the same threadId share ${preview ? "a session" : "an agent"} that remembers them.`;
+    case "telegram": return `In a direct message it answers everything. In a group it answers when someone mentions it or replies to it, and photos, documents and voice notes up to 20 MB are saved to the session's files.`;
+    case "slack": return `It answers when someone @mentions it in a channel it's in, in a thread under that message, and when someone messages it directly. Files people share are saved to the session's files.`;
+    case "email": return `Each email thread is one conversation, and replies come from its address in the same thread. Attachments are saved to the session's files.`;
+    default: return `Your server posts each message to its URL and gets the reply in the response. Messages with the same threadId share a session that remembers them.`;
   }
 }
 
-const channelLimits = (answer: string): Record<string, string[]> => ({
+export const LIMITS: Record<string, string[]> = {
   telegram: [
     "In groups it only answers mentions and replies to it.",
     "Files over 20 MB don't reach the agent.",
-    `It can't answer ${answer} you already have: each conversation gets its own.`,
+    `It can't answer in a session you already have: each conversation gets its own.`,
   ],
   slack: [
     "There's no Add to Slack button yet: you make the Slack app yourself, for one workspace.",
     "In a channel it answers @mentions only; the rest of a thread is context.",
-    `It can't answer ${answer} you already have: each conversation gets its own.`,
+    `It can't answer in a session you already have: each conversation gets its own.`,
   ],
   email: [
     "Replies come from this address, not your own domain.",
     "Automatic mail (auto-replies, bounces, mailing lists) is dropped.",
-    `It can't answer ${answer} you already have: each email thread gets its own.`,
+    `It can't answer in a session you already have: each email thread gets its own.`,
   ],
   http: [
-    `It can't answer ${answer} you already have: each threadId or endUser gets its own.`,
+    `It can't answer in a session you already have: each threadId or endUser gets its own.`,
     "Its URL, reply URL and signing secret can't be changed: add a new channel for new ones.",
     "It can't be turned off: it takes requests until you delete it.",
   ],
@@ -570,10 +549,7 @@ const channelLimits = (answer: string): Record<string, string[]> => ({
     "Its URL, reply URL and signing secret can't be changed.",
     "It can't be turned off, limited, or answer one person at a time. A new HTTP channel can.",
   ],
-});
-
-export const LIMITS = channelLimits("as an agent");
-export const PREVIEW_LIMITS = channelLimits("in a session");
+};
 
 // ---- small pieces
 
