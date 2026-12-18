@@ -967,7 +967,7 @@ it("pairs the oldest summary with that approval's requester", async () => {
     { status: "pending", kind: "approval", prompt: { person: { id: "other" } } },
     { status: "pending", kind: "approval", prompt: { summary: "Refund order", person: { id: "42", name: "Ada" } } },
   ] } } : undefined);
-  await screen.findByText("Refund order", {}, followup);
+  await screen.findByRole("link", { name: /Oldest: Refund order, 2 days/ }, followup);
   expect(cardElement("Waiting for an answer").textContent).toContain("Requested by Ada (42)");
 });
 
