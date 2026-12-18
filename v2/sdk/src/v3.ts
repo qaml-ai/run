@@ -228,6 +228,9 @@ export class CamelRunV3 {
       this.request<{ sessions: SessionListItem[]; total: number; complete: boolean; nextCursor: string | null;
         counts: { total: number; waitingForAnswer: number; lastRunFailed: number };
         failures24h: { runs: number; sessions: number }; scope: JsonObject; coverage: JsonObject }>("list_sessions", { query }),
+    updateConfig: (session: string, body: Pick<DefinitionConfig, "instructions" | "tools" | "mcpServers" | "builtins" | "builtinTools" | "skills">
+      & { systemPrompt?: string; approvalRequired?: string[] }) =>
+      this.request<Session & JsonObject>("update_session_config", { params: { session }, body }),
     resetModels: (body: ResetSessionModels) => this.request<SessionModelResult>("reset_session_models", { body }),
     get: (session: string) => this.request<Session & JsonObject>("get_session", { params: { session } }),
     delete: (session: string, query?: Query) => this.request<Deletion>("delete_session", { params: { session }, query }),

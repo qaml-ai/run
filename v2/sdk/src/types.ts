@@ -169,6 +169,7 @@ export interface McpServerConfig {
   auth?: { type: "runtime"; tokenFormat?: "legacy" | "rfc9068" } | { type: "credential"; credential: string };
   audience?: string;
   allowTools?: string[];
+  denyTools?: string[];
   mutatingTools?: string[];
   idempotentTools?: string[];
   readOnlyTools?: string[];
@@ -191,6 +192,8 @@ export interface ToolDefinition {
   callbackTimeoutMs?: number;
   /** The caller runs the tool via `inputs` (or a connected WebSocket client). */
   client?: boolean;
+  /** Deliver the client result in a follow-up turn while the model continues. */
+  background?: boolean;
   /** Owner-asserted mutating marker for `wf.tool` so mid-call crashes fail closed rather than retrying. */
   mutating?: boolean;
   /** Owner-asserted idempotent marker for `wf.tool`: safe to retry on cold-start recovery if not mutating. */

@@ -52,6 +52,7 @@ export const v3Routes = {
   delete_session: ["DELETE", session],
   get_session_deletion: ["GET", `${session}/deletion`],
   reset_session_models: ["POST", "/v3/sessions/reset-models"],
+  update_session_config: ["PATCH", `${session}/config`],
   update_session_model: ["PATCH", `${session}/model`],
   update_session_spend_limit: ["PATCH", `${session}/spend-limit`],
   ensure_session_repo: ["PUT", `${session}/repo`],

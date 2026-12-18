@@ -154,7 +154,7 @@ export const configureAgentFields = {
 
 export const listAgentsOrderField = z.enum(["id", "recent"]).optional().describe("Order: recent or id");
 
-const mcpCustomToolRuntimeSchema = z.object({
+export const mcpCustomToolRuntimeSchema = z.object({
   name: z.string().min(1),
   description: z.string().optional(),
   parameters: z.record(z.string(), z.unknown()).optional(),
@@ -590,16 +590,18 @@ export async function upsertMcpAgent(
 
 /** Patches an existing keyed agent's configuration (including CAS `expectedModel` / `expectedSpendLimitUsd`). */
 export async function configureMcpAgent(
-  deps: McpAgentConfigDeps,
+  deps: Omit<McpAgentConfigDeps, "runCreds">,
   target: {
-    entry: NonNullable<Awaited<ReturnType<TenantStub["resolveAgent"]>>>;
+    entry: Pick<NonNullable<Awaited<ReturnType<TenantStub["resolveAgent"]>>>, "id" | "key" | "model">;
     stub: RpcStub<AgentDO>;
   },
   rawPatch: Record<string, unknown>,
+  // v3 validates its extended tool schema and resolves masked values before this write.
+  sessionTools?: AgentUpsertInput["tools"],
 ) {
   const { env, auth, tenantStub, publicOrigin } = deps;
   const { entry, stub } = target;
-  if (Object.values(rawPatch).every((v) => v === undefined)) {
+  if (sessionTools === undefined && Object.values(rawPatch).every((v) => v === undefined)) {
     throw new ApiError(400, "invalid_request", "Provide at least one configuration field to update");
   }
 
@@ -614,6 +616,7 @@ export async function configureMcpAgent(
     rest.instructions = systemPrompt;
   }
   const input = sanitizeMcpConfigInput(rest);
+  if (sessionTools !== undefined) input.tools = sessionTools;
   if (expectedModel !== undefined) {
     if (typeof expectedModel !== "string" || !expectedModel.trim() || typeof input.model !== "string" || !input.model.trim()) {
       throw new ApiError(400, "invalid_request", "`model` and `expectedModel` must be non-empty strings when using expectedModel");

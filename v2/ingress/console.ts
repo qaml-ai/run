@@ -497,7 +497,7 @@ function isSameOriginMutation(request: Request, url: URL): boolean {
 // Keep the REST + MCP catalog out of the ingress bundle.
 // SQL is a read with a body. Keep session-wide abort and stateless runs out of the console.
 function isAllowedV3ConsoleRequest(method: string, path: string) {
-  if (method === "PATCH") return /^\/v3\/issues\/[^/]+$/.test(path);
+  if (method === "PATCH") return /^\/v3\/(?:issues\/[^/]+|sessions\/[^/]+\/config)$/.test(path);
   if (method === "POST") return path === "/v3/analytics/sql" || path === "/v3/sessions/reset-models" ||
     /^\/v3\/(?:sessions\/[^/]+\/(?:files|messages|runs|inputs\/[^/]+|runs\/[^/]+\/cancel)|runs\/[^/]+\/cancel)$/.test(path);
   return (method === "GET" || method === "HEAD") &&

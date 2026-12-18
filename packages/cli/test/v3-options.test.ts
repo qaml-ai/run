@@ -13,6 +13,20 @@ import { main } from "../src/cli.ts";
 import { parseV3, requestOptions } from "../src/v3-options.ts";
 
 describe("v3 command options", () => {
+  it("patches session settings and clears tools without sending other settings", () => {
+    const { flags } = parseV3(["--instructions", "Brief", "--tools", "[]", "--mcp-servers", "[]"]);
+    assert.deepEqual(requestOptions("update_session_config", flags, []).body, {
+      instructions: "Brief", tools: [], mcpServers: [],
+    });
+  });
+
+  it("distinguishes clearing a builtin allowlist from disabling all builtins", () => {
+    for (const value of ["null", "[]"]) {
+      const { flags } = parseV3(["--builtin-tools", value, "--builtins", "[]"]);
+      assert.deepEqual(requestOptions("update_session_config", flags, []).body, { builtinTools: JSON.parse(value), builtins: [] });
+    }
+  });
+
   it("accounts for base64 expansion and JSON overhead for local uploads", t => {
     const dir = mkdtempSync(join(tmpdir(), "v3-upload-"));
     t.after(() => rmSync(dir, { recursive: true, force: true }));

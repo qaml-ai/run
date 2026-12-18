@@ -1,6 +1,6 @@
 # Hosted v3 MCP and the CLI
 
-All 75 hosted v3 MCP tools have a distinct CLI command.
+All 76 hosted v3 MCP tools have a distinct CLI command.
 The CLI now offers command-specific help, named flags, readable terminal output
 and JSON for scripts. No tool is excluded.
 
@@ -59,6 +59,7 @@ Keep the source outside the JSON supplied with `--data` or `--config`.
 | `delete_session` | `camelrun v3 sessions delete <session> --yes` | Query | `--keep-repo` |
 | `get_session_deletion` | `camelrun v3 sessions deletion <session>` | Direct | Deletion progress |
 | `reset_session_models` | `camelrun v3 sessions reset-models` | New | `--ids` or `--model-differs`, `--agent`, `--dry-run`, `--cursor`, `--all` |
+| `update_session_config` | `camelrun v3 sessions config <session>` | New | `--instructions`, `--system-prompt`, `--tools`, `--mcp-servers`, `--builtins`, `--builtin-tools`, `--skills`, `--approval-required` |
 | `update_session_model` | `camelrun v3 sessions model <session>` | Body | `--model`, `--expected-model`, `--key-scope` |
 | `update_session_spend_limit` | `camelrun v3 sessions spend-limit <session>` | Body | `--spend-limit-usd`, `--expected-spend-limit-usd` |
 | `ensure_session_repo` | `camelrun v3 sessions repo <session>` | Direct | Repository details |
