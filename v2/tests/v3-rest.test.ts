@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { AGENT_PREFIX, STATUS, UNASSIGNED, UNTITLED_AGENT, sessionStatus, storedErrorCode, v3ErrorCode } from "../worker/src/v3/model.ts";
 import { approvalPerson, approvalPrompt } from "../worker/src/lib/approval.ts";
+import { assertRepoWriteSize, REPO_WRITE_JSON_MAX_BYTES } from "../worker/src/camelfs/write-size.ts";
 import { redactSecretPatterns } from "../worker/src/lib/secret-patterns.ts";
 import { emailRunTitle, runTitle } from "../worker/src/agent/run-title.ts";
 import { API_ERROR_CODES } from "../worker/src/lib/error-codes.ts";
@@ -30,6 +31,20 @@ test("approval names normalize channel text without treating an ID as a display 
   assert.deepEqual(approvalPerson("Acme Corp"), { id: "Acme Corp" });
   assert.deepEqual(approvalPerson(id, "山田 太郎"), { id, name: "山田 太郎" });
   for (const unsafe of ["a\nb", "a\tb", "a\u202eb", "a\u2028b"]) assert.equal(approvalPerson(unsafe), undefined);
+});
+
+test("the 32 MiB repository write limit includes metadata, JSON escaping and UTF-8 bytes", () => {
+  const put = { path: "uploads/id/test.txt", content: "é" + "\n".repeat(512) };
+  const write = { ref: "refs/heads/main", holder: "agt_test", author: "tenant:test", puts: [put] };
+  put.content += "x".repeat(REPO_WRITE_JSON_MAX_BYTES - Buffer.byteLength(JSON.stringify(write)));
+  assertRepoWriteSize(write);
+  put.content += "x";
+  assert.throws(() => assertRepoWriteSize(write), { status: 413, code: "request_too_large" });
+});
+
+test("the RPC guard counts both bytes of each code unit of a mixed-width string", () => {
+  const write = { ref: "main", puts: [{ path: "uploads/id/a", content: "x".repeat(16 * 1024 * 1024) + "界" }] };
+  assert.throws(() => assertRepoWriteSize(write), { status: 413, code: "request_too_large" });
 });
 
 test("approval substitutions preserve complete values and never expand argument text twice", () => {
@@ -265,6 +280,96 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
     }
     return { ...client(apiKey), control };
   }
+
+  await t.test("uploads validate the batch and return pinned files for the same session", async () => {
+    const { api, rejects, control } = await tenant();
+    const session = await api("/v3/sessions", "POST", { key: "attachments", model: "mock/default", builtins: [] });
+    const path = "/v3/sessions/attachments/files";
+    const note = { name: "a.txt", text: "héllo" };
+    for (const invalid of [
+      ...["", ".", "..", "../a", "a/b", "a\\b", "a\n", "a\0", "é".repeat(128)].map(name => ({ name, text: "" })),
+      ...["A===", "YR==", "YWJ=", "YW=J", "YQ", "YW-_"].map(base64 => ({ name: "bad", base64 })),
+      { name: "missing" }, { ...note, base64: "YQ==" }, { name: "bad", base64: "YQ==!" },
+      { ...note, text: "\ud800" }, { ...note, text: "\udfff" }, { ...note, contentType: "a/" + "b".repeat(254) },
+      { ...note, contentType: "text/plain\r" },
+    ]) await rejects(400, "invalid_attachments", path, "POST", { files: [note, invalid] });
+    await rejects(413, "attachment_count", path, "POST", { files: Array(21).fill(note) });
+    const large = await api(path, "POST", { files: [note, { name: "big", text: "é".repeat(2 ** 21) }] });
+    assert.equal(large.files.length, 2);
+    const scoped = client(session.sessionToken);
+    const other = await api("/v3/sessions", "POST", { key: "other", workspace: { readOnlyPaths: ["uploads"] } });
+    for (const ref of [other.key, other.id]) {
+      await scoped.rejects(403, "forbidden", `/v3/sessions/${ref}/files`, "POST", { files: [note] });
+    }
+    await rejects(403, "workspace_read_only", "/v3/sessions/other/files", "POST", { files: [note] });
+    const reader = await api("/v2/tokens", "POST", { name: "reader", scopes: ["agent:read"] });
+    await client(reader.token).rejects(403, "forbidden", path, "POST", { files: [note] });
+    const { files } = await scoped.api(path, "POST", { files: [note, { name: note.name, base64: "AP8=" }] });
+    assert.equal(files.length, 2);
+    assert.match(files[0].path, /^uploads\/[^/]+\/a\.txt$/);
+    assert.notEqual(files[0].path, files[1].path);
+    assert.equal(files[0].commit, files[1].commit);
+    assert.equal(files[0].contentType, "text/plain");
+    assert.equal(files[1].contentType, "application/octet-stream");
+    assert.deepEqual(Object.keys(files[0]).sort(), ["commit", "contentType", "path"]);
+    const { repoId } = await api(`/v2/agents/${session.id}/repo`, "PUT", {});
+    const repoToken = await api(`/v2/repos/${repoId}/tokens`, "POST", { mode: "write", label: "upload" });
+    await client(repoToken.token).rejects(403, "forbidden", path, "POST", { files: [note] });
+    const read = (i: number) => api(`/v2/repos/${repoId}/files?at=${files[i].commit}&path=${encodeURIComponent(files[i].path)}`);
+    assert.equal((await read(0)).content, note.text);
+    assert.equal((await read(1)).base64, "AP8=");
+    const run = await api("/v3/sessions/attachments/runs", "POST", { prompt: "Read these", files, wait: true });
+    assert.equal(run.status, "completed");
+    const binary = Buffer.from(Array.from({ length: 256 }, (_, i) => i)).toString("base64");
+    const uploaded = await api(path, "POST", { files: [{ name: "bytes.bin", base64: binary }] });
+    const [ref] = uploaded.files;
+    const stored = await api(`/v2/repos/${repoId}/files?at=${ref.commit}&path=${encodeURIComponent(ref.path)}`);
+    assert.equal(stored.base64, binary);
+    await control("suspend");
+    await rejects(403, "tenant_suspended", path, "POST", { files: [note] });
+    await scoped.rejects(403, "tenant_suspended", path, "POST", { files: [note] });
+  });
+
+  await t.test("mixed Unicode crosses the Worker and lineage RPCs without widening a whole large file", async () => {
+    const { api, rejects } = await tenant();
+    const session = await api("/v3/sessions", "POST", { key: "mixed-width" });
+    const path = `/v3/sessions/${session.id}/files`;
+    const batch = (bytes: number) => ({ files: [{ name: "mixed.txt", text: "x".repeat(bytes) + "界" }] });
+    const offset = 20 * 1024 * 1024;
+    const { files: [ref] } = await api(path, "POST", batch(offset));
+    const { repoId } = await api(`/v2/agents/${session.id}/repo`, "PUT", {});
+    const query = new URLSearchParams({ at: ref.commit, path: ref.path, offset: String(offset - 1), limit: "4" });
+    const read = await api(`/v2/repos/${repoId}/files?${query}`);
+    assert.equal(read.size, offset + 3);
+    assert.equal(read.content, "x界");
+    // The HTTP JSON still fits. Both UTF-16 and UTF-8 base64 would overflow the RPC.
+    await rejects(413, "request_too_large", path, "POST", batch(24 * 1024 * 1024));
+    assert.equal((await api(`/v2/repos/${repoId}`)).commit, ref.commit);
+  });
+
+  await t.test("deletion during repository resolution wins before the write is dispatched", async () => {
+    const { api, rejects, control } = await tenant();
+    const session = await api("/v3/sessions", "POST", { key: "race-upload" });
+    const path = `/v3/sessions/${session.id}/files`;
+    const body = { files: [{ name: "note.txt", text: "test" }] };
+    const { files: [first] } = await api(path, "POST", body);
+    const { repoId } = await api(`/v2/agents/${session.id}/repo`, "PUT", {});
+    await control(`delete-on-ensure:${session.id}`);
+    await rejects(409, "session_deleting", path, "POST", body);
+    assert.equal((await api(`/v2/repos/${repoId}`)).commit, first.commit);
+  });
+
+  await t.test("deletion stops uploads to an existing repository even with keepRepo", async () => {
+    const { api, rejects, control } = await tenant();
+    for (const keepRepo of [false, true]) {
+      const session = await api("/v3/sessions", "POST", { key: "deleting-" + keepRepo });
+      const path = `/v3/sessions/${session.id}/files`;
+      const body = { files: [{ name: "note.txt", text: "test" }] };
+      await api(path, "POST", body);
+      await control(`deleting:${session.id}:${keepRepo}`);
+      await rejects(409, "session_deleting", path, "POST", body);
+    }
+  });
 
   await t.test("console session writes and live v3 event streams", async () => {
     const { api, request, rejects, control } = await tenant();

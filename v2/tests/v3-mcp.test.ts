@@ -109,12 +109,12 @@ test("hosted MCP separates the v3 agent and session catalog from v2", async (t) 
   assert.ok(denied.headers.get("www-authenticate")?.includes(`resource_metadata="${ORIGIN}${path}"`));
   assert.equal((await (await stack.ingress(path)).json<{ resource: string }>()).resource, resource);
 
-  async function grant(target: string, allowCredentials = false) {
+  async function grant(target: string, allowCredentials = false, scope = "agents") {
     const url = new URL(await registerConsentRequest(stack), ORIGIN);
     const { verifier, challenge } = pkce();
     url.searchParams.set("code_challenge", challenge);
     url.searchParams.set("resource", target);
-    if (allowCredentials) url.searchParams.set("scope", "agents credential:write");
+    url.searchParams.set("scope", allowCredentials ? "agents credential:write" : scope);
     const callback = await approveConsent(stack, browser.jar, url.pathname + url.search, { allowCredentials });
     const exchanged = await tokenRequest(stack, {
       grant_type: "authorization_code", client_id: url.searchParams.get("client_id")!,
@@ -179,7 +179,17 @@ test("hosted MCP separates the v3 agent and session catalog from v2", async (t) 
     ["list_sessions", { agent: "helper" }], ["get_session", { session: "help" }],
     ["send_message", { session: inline.json.id, prompt: "denied" }], ["list_runs", {}],
   ] as const) assert.equal((await call(name, args, key)).json.error.code, "forbidden", name);
-  const sent = await call("send_message", { session: "help", prompt: "Hello", wait: true }, oauth);
+  const upload = { session: "help", files: [{ name: "a.csv", text: "one,two", contentType: "text/csv" }] };
+  assert.equal((await call("upload_files", upload, key)).json.error.code, "forbidden");
+  const mcpOnly = await grant(resource, false, "mcp");
+  assert.equal((await call("upload_files", upload, mcpOnly)).json.error.code, "forbidden");
+  for (const files of [[], Array(21).fill(upload.files[0]), [{ name: "empty" }], [{ ...upload.files[0], base64: "YQ==" }]]) {
+    assert.equal((await call("upload_files", { ...upload, files }, oauth)).isError, true);
+  }
+  const uploaded = await call("upload_files", upload, oauth);
+  assert.equal(uploaded.isError, false, uploaded.json.error?.code);
+  assert.equal(uploaded.json.files[0].contentType, "text/csv");
+  const sent = await call("send_message", { session: "help", prompt: "Hello", files: uploaded.json.files, wait: true }, oauth);
   assert.equal(sent.json.status, "completed", sent.json.error?.code);
   const run = await call("get_session_run", { session: "help", runId: sent.json.id, include: "responses" }, oauth);
   assert.equal(run.json.sessionId, session.json.id, run.json.error?.code);

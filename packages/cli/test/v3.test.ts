@@ -68,6 +68,18 @@ describe("camelrun v3", () => {
     return JSON.parse(out);
   }
 
+  it("uploads local files by basename in one request", async () => {
+    const paths = [import.meta.filename, new URL("../package.json", import.meta.url).pathname];
+    assert.deepEqual(await json("sessions", "upload", "ticket", ...paths, "--json"), {
+      path: "/v3/sessions/ticket/files", method: "POST", body: { files: [
+        { name: "v3.test.ts", base64: readFileSync(paths[0]!, "base64") },
+        { name: "package.json", contentType: "application/json", base64: readFileSync(paths[1]!, "base64") },
+      ] },
+    });
+    assert.match((await cli("sessions", "upload", "ticket")).err, /file paths/);
+    assert.match((await cli("sessions", "upload", "ticket", ".")).err, /regular file/);
+  });
+
   it("configures AWS credentials by role and requires confirmation for writes", async () => {
     const awsRoleArn = "arn:aws:iam::123456789012:role/Monitor";
     const allowedHosts = ["cloudtrail.us-east-1.amazonaws.com", "monitoring.us-east-1.amazonaws.com"];
