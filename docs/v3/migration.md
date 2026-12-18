@@ -13,6 +13,8 @@ agents and sessions. A simple path prefix replacement would target the wrong obj
 | `PUT /v2/agents/ticket-41` with `definition: "help"` | `POST /v3/sessions` with `{"key":"ticket-41","agent":"help"}` to create |
 | `POST /v2/agents/ticket-41/runs` | `POST /v3/sessions/ticket-41/runs` or `/messages` |
 | Ensure an agent repo and write attachments with v2 | `POST /v3/sessions/ticket-41/files` or `upload_files` (32 MiB REST and repository JSON limits, 8 MiB MCP message limit). Pass the returned `files` to the run. |
+| `/v2/agents/{idOrKey}/workflows` and its subpaths | `/v3/sessions/{session}/workflows` with the same workflow IDs. Start, list, inspect, resume and cancel [workflows](README.md#workflows) here. V3 schedules can also target workflows. |
+| `/v2/workflows` and its subpaths | `/v3/workflows` with the same handles. Validate with `POST /v3/workflows/validate`. Read `sessionKey` for `agentKey` and `replayScope` for workflow `scope`. |
 | Run's `agentId` | `sessionId` with the same `agt_` ID |
 | Agent's `definition` or run's `definitionSlug` | Session or run's `agent` (slug), `agentId` (stable ID) and `agentName` (display name) |
 | Indexed run's `runId` | `id` and `runId` carry the same value |
@@ -59,7 +61,6 @@ Some administrative calls require a tenant key.
 | Change an existing session's instructions, tools or MCP servers | `PUT /v2/agents/{key}`. V3 can edit agent defaults and change a session's model or spend limit. |
 | Upload a file larger than the [v3 attachment limits](README.md#attach-files) | Ensure the session repo in v3, upload with `PUT /v2/repos/{repoId}/blobs/{hash}`, then commit with `POST /v2/repos/{repoId}/write`. Pass the committed path, commit hash and content type in v3 `files`. |
 | Manage repos and camelFS files | `/v2/repos` and `/v2/repos/{repoId}` with `/ls`, `/files`, `/grep`, `/write`, `/refs`, `/history`, `/diff`, `/restore` or `/fork`. |
-| Start, list, inspect, resume or cancel workflows | POST or GET `/v2/agents/{key}/workflows`, GET `/v2/agents/{key}/workflows/{id}`, POST to its `/resume` or `/cancel`. Use `POST /v2/workflows/validate` for validation. V3 schedules can still target workflows. |
 | Delegate coding tasks, fan out work or cancel tenant-wide work | `POST /v2/coding-tasks`, `POST /v2/swarms`, `POST /v2/cancel-all`. V3 can cancel individual runs. |
 | Manage skills and browse presets | List skills at `GET /v2/skills`, read, write or delete at `/v2/skills/{slug}`. Browse `GET /v2/presets`. V3 can reference skills. |
 | Manage memory and history stores | `/v2/memory-stores` and `/v2/memory-stores/{id}/memories` or `/versions`. Use `/v2/history-stores` and `/v2/history-stores/{id}/agents`, `/read` or `/search` for membership and shared history. |

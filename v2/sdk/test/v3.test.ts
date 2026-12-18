@@ -12,13 +12,14 @@ test("all v3 operations match the worker manifest", async () => {
     sent.push(`${init?.method} ${url}`);
     return Response.json({});
   } });
-  const params = { agent: "help", session: "ticket #1", runId: "run_1", inputId: "in", scheduleId: "sched",
+  const params = { agent: "help", session: "ticket #1", runId: "run_1", inputId: "in", scheduleId: "sched", workflowId: "wf_1", handle: "workflow:a:wf_1",
     personId: "person@example.org", slug: "signup", id: "obj_1", key: "monitor" };
   for (const operation of Object.keys(manifest) as V3Operation[]) {
     const [method, template] = manifest[operation];
     await client.request(operation, { params });
     const path = template.replace(":agent", "help").replace(":session", "ticket%20%231")
       .replace(":runId", "run_1").replace(":inputId", "in").replace(":scheduleId", "sched")
+      .replace(":workflowId", "wf_1").replace(":handle", "workflow%3Aa%3Awf_1")
       .replace(":personId", "person%40example.org").replace(":slug", "signup").replace(":id", "obj_1").replace(":key", "monitor");
     assert.equal(sent.pop(), `${method} https://example.test${path}`);
   }
@@ -50,6 +51,33 @@ test("session uploads return references ready to send", async () => {
   const uploaded = await client.sessions.uploadFiles("ticket", input);
   assert.deepEqual(uploaded.files, files);
   assert.equal((await client.sessions.send("ticket", { prompt: "Read", ...uploaded })).id, "run");
+});
+
+test("workflow methods preserve IDs, null budgets and event cursors", async () => {
+  const requests: unknown[] = [];
+  const { workflows } = new CamelRunV3({ apiKey: "test", baseUrl: "https://example.test", fetch: async (url, init) => {
+    requests.push([init?.method, new URL(url).pathname + new URL(url).search, init?.body && JSON.parse(String(init.body))]);
+    return Response.json({});
+  } });
+  const body = { code: "return input", input: false };
+  const handle = "workflow:work:wf_1";
+  await workflows.start("work", body);
+  await workflows.list("work", { status: "idle" });
+  await workflows.get("work", "wf_1");
+  await workflows.resume("work", "wf_1", { budgetUsd: null });
+  await workflows.cancel("work", "wf_1");
+  await workflows.validate(body);
+  await workflows.startEntry(body);
+  await workflows.getEntry(handle, { cursor: 0 });
+  await workflows.cancelEntry(handle);
+  const path = "/v3/sessions/work/workflows";
+  const entry = "/v3/workflows/workflow%3Awork%3Awf_1";
+  assert.deepEqual(requests, [
+    ["POST", path, body], ["GET", path + "?status=idle", undefined], ["GET", path + "/wf_1", undefined],
+    ["POST", path + "/wf_1/resume", { budgetUsd: null }], ["POST", path + "/wf_1/cancel", undefined],
+    ["POST", "/v3/workflows/validate", body], ["POST", "/v3/workflows", body],
+    ["GET", entry + "?cursor=0", undefined], ["POST", entry + "/cancel", undefined],
+  ]);
 });
 
 test("v3 preserves inline creation, nested and indexed reads, cursors and JSON envelopes", async () => {

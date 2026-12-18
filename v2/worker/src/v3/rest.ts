@@ -420,7 +420,8 @@ async function perform(c: Ctx, op: V3Operation, core: Core): Promise<Response> {
     ? template.replace("/v3/people", "/v2/users").replace("/v3/limits", "/v2/billing").replace("/v3/", "/v2/")
     : template.replace("/v3/sessions/:session", "/v2/agents/:session")
     .replace("/v3/runs/:runId", "/v2/agents/:session/runs/:runId")
-    .replace("/v3/runs", "/v2/runs");
+    .replace("/v3/runs", "/v2/runs")
+    .replace("/v3/workflows", "/v2/workflows");
   url.pathname = (calls ? path.slice(0, -"/calls".length) : path)
     .replace(/:(\w+)/g, (_, name) => segment(name === "session" ? session! : c.req.param(name)!));
   const q = url.searchParams;

@@ -121,7 +121,7 @@ export function parseV3(args: string[]) {
 type Flags = ReturnType<typeof parseV3>["flags"];
 
 function parseValue(name: string, kind: Fields[string], text: string): unknown {
-  if (text === "null" && ["key-scope", "language", "repo-id"].includes(name)) return null;
+  if (text === "null" && ["budget-usd", "key-scope", "language", "repo-id"].includes(name)) return null;
   if (kind === "text") return text;
   if (kind === "list" && !text.trimStart().startsWith("[") && text.trim() !== "null") {
     return text.split(",").map(v => v.trim()).filter(Boolean);

@@ -1,6 +1,6 @@
 # Hosted v3 MCP and the CLI
 
-All 76 hosted v3 MCP tools have a distinct CLI command.
+All 85 hosted v3 MCP tools have a distinct CLI command.
 The CLI now offers command-specific help, named flags, readable terminal output
 and JSON for scripts. No tool is excluded.
 
@@ -83,6 +83,15 @@ Keep the source outside the JSON supplied with `--data` or `--config`.
 | `fork_session` | `camelrun v3 sessions fork <session>` | Body | `--key`, `--at-seq`, `--at-commit`, `--fork-repo` |
 | `list_inputs` | `camelrun v3 sessions inputs <session>` | Direct | Pending runs and workflow waits |
 | `answer_input` | `camelrun v3 sessions answer <session> <inputId>` | Body | `--answer`, `--approved`, `--no-approved`, `--wait` |
+| `start_workflow` | `camelrun v3 workflows start <session>` | New | `--code` |
+| `list_workflows` | `camelrun v3 workflows list <session>` | New | `--limit`, `--status` |
+| `get_workflow` | `camelrun v3 workflows get <session> <workflowId>` | New | Record and result |
+| `resume_workflow` | `camelrun v3 workflows resume <session> <workflowId>` | New | `--budget-usd` |
+| `cancel_workflow` | `camelrun v3 workflows cancel <session> <workflowId>` | New | Stop work |
+| `start_workflow_entry` | `camelrun v3 workflows start-entry` | New | `--code`, `--repo` |
+| `get_workflow_entry` | `camelrun v3 workflows get-entry <handle>` | New | `--cursor`, `--wait-seconds` |
+| `cancel_workflow_entry` | `camelrun v3 workflows cancel-entry <handle>` | New | Stop by handle |
+| `validate_workflow` | `camelrun v3 workflows validate` | New | `--code`, `--budget-usd` |
 | `create_schedule` | `camelrun v3 sessions schedule <session>` | Body | `--prompt`, `--cron`, `--interval-seconds`, `--run-at` |
 | `list_schedules` | `camelrun v3 sessions schedules <session>` | Direct | Session schedules |
 | `delete_schedule` | `camelrun v3 sessions delete-schedule <session> <scheduleId> --yes` | Direct | Confirmed deletion |

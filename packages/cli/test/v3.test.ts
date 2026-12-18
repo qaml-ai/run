@@ -93,6 +93,26 @@ describe("camelrun v3", () => {
     assert.match((await cli("sessions", "upload", "ticket", ".")).err, /regular file/);
   });
 
+  it("sends session workflow commands and preserves explicit null and false", async () => {
+    const send = (...args: string[]) => json("workflows", ...args, "--json");
+    const path = "/v3/sessions/work/workflows";
+    const start = await send("start", "work", "--code", "return input", "--input", "false", "--no-wait");
+    assert.equal(start.method, "POST");
+    assert.equal(start.path, path);
+    assert.deepEqual(start.body, { code: "return input", input: false, wait: false });
+    const page = await send("list", "work", "--limit", "2", "--status", "idle");
+    assert.equal(page.path, path + "?limit=2&status=idle");
+    assert.equal((await send("get", "work", "wf_1")).path, path + "/wf_1");
+    for (const budgetUsd of [null, 1.5]) {
+      const resume = await send("resume", "work", "wf_1", "--budget-usd", String(budgetUsd));
+      assert.equal(resume.path, path + "/wf_1/resume");
+      assert.deepEqual(resume.body, { budgetUsd });
+    }
+    assert.equal((await send("cancel", "work", "wf_1")).path, path + "/wf_1/cancel");
+    assert.equal((await send("get-entry", "workflow:work:wf_1", "--cursor", "0")).path,
+      "/v3/workflows/workflow%3Awork%3Awf_1?cursor=0");
+  });
+
   it("configures AWS credentials by role and requires confirmation for writes", async () => {
     const awsRoleArn = "arn:aws:iam::123456789012:role/Monitor";
     const allowedHosts = ["cloudtrail.us-east-1.amazonaws.com", "monitoring.us-east-1.amazonaws.com"];

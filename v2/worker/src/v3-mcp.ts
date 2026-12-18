@@ -3,6 +3,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as z from "zod";
 import { FILE_LIMITS } from "./lib/limits.ts";
+import { FAN_OUT_MAX_BUDGET_USD } from "./lib/fan-out.ts";
 import { sharedAgentConfigFields } from "./hosted-mcp-agent-config.ts";
 import { collectSensitiveStrings, scrubSecretsFromText, SENSITIVE_MCP_META_KEY } from "./lib/sensitive-mcp.ts";
 import { boundSqlReply, SQL_MCP_MAX_BYTES, type SqlQueryResponse } from "./observability/sql-query.ts";
@@ -11,6 +12,10 @@ import { sessionConfigFields } from "./v3/session-config.ts";
 import { STATUS, UNASSIGNED, UNTITLED_AGENT, V3_SEGMENT } from "./v3/model.ts";
 
 const descriptions: Partial<Record<V3Operation, string>> = {
+  start_workflow: "Run JavaScript with wf and input on this session. Use wait=false for background work.",
+  resume_workflow: "Resume a paused workflow. Set budgetUsd above spend so far.",
+  start_workflow_entry: "Run JavaScript on a managed host. Poll get_workflow_entry with handle=taskId.",
+  validate_workflow: "Check a managed workflow without creating a host or spending credits.",
   list_models: "List usable models. Set include=unavailable for all models or detail=false for compact rows.",
   get_model: "Read a catalog model by full ID, including availability.",
   create_agent: "Create reusable defaults under an immutable slug. This does not start a run.",
@@ -59,6 +64,12 @@ function fields(): Partial<Record<V3Operation, z.ZodRawShape>> {
     contentType: z.string().max(255).optional(),
   };
   const run = { prompt: z.string(), wait: flag, idempotencyKey: text, actor: text, spendLimitUsd: num, outputSchema: any, files: any };
+  const workflow = {
+    code: z.string(), input: any, wait: flag, idempotencyKey: text, name: text, description: text.nullable(),
+    phases: any, timeoutSeconds: num, maxChildren: num, actor: text, notify: any,
+  };
+  const budgetUsd = z.number().positive().max(FAN_OUT_MAX_BUDGET_USD);
+  const entry = { ...workflow, repo: text, credential: text, model: text, waitSeconds: num, budgetUsd };
   const timestamp = z.union([z.number(), z.string()]).optional();
   const range = { since: timestamp, until: timestamp, limit: num };
   const goal = { goal: text, goalHit: flag };
@@ -145,6 +156,11 @@ function fields(): Partial<Record<V3Operation, z.ZodRawShape>> {
     reset_context: context,
     fork_session: { key: text, atSeq: num, atCommit: text, forkRepo: flag, instructions: text },
     answer_input: { approved: flag, answer: any, wait: flag, message: text, actor: text },
+    start_workflow: { ...workflow, budgetUsd, pauseOnBudget: flag, spendLimitUsd: num.nullable() },
+    list_workflows: { limit: num, status: text },
+    resume_workflow: { budgetUsd: num.nullable() },
+    start_workflow_entry: entry, validate_workflow: entry,
+    get_workflow_entry: { cursor: num, waitSeconds: num },
     create_schedule: { prompt: text, workflow: any, intervalSeconds: num, cron: text, runAt: any, timeZone: text, enabled: flag },
     run_stateless: { input: z.string(), instructions: text, model: text, images: any, tools: any, outputSchema: any },
     list_issues: {

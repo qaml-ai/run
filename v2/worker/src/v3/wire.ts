@@ -8,7 +8,7 @@ const names = new Map(Object.entries({
   sourceAgentId: "sourceSessionId", agentMs: "activeMs", agentTimeUsd: "activeTimeUsd",
   agent: "session", definition: "agent", definitionSlug: "agent", definitionId: "agentId", definitionName: "agentName",
 }));
-const records = new Set(["runs", "run", "lastRun", "children", "groups", "scope", "filters", "events", "usage", "totals", "counts", "conversion", "forkedFrom"]);
+const records = new Set(["workflows", "runs", "run", "lastRun", "children", "groups", "scope", "filters", "events", "usage", "totals", "counts", "conversion", "forkedFrom"]);
 const people = {
   userId: "personId", userFirstSeenSince: "personFirstSeenSince", userFirstSeenUntil: "personFirstSeenUntil",
   distinctUsers: "distinctPeople", eligibleUsers: "eligiblePeople", convertedUsers: "convertedPeople",
@@ -39,7 +39,12 @@ type Owner = { receipts?: Map<string, Receipt>; handoffTools?: string[]; id: str
 export function project(value: object, owner?: Owner): Record<string, unknown> {
   const view: Record<string, unknown> = Object.fromEntries(Object.entries(value).map(([key, raw]) => {
     let item: unknown = raw;
-    if (key === "error" && raw && typeof raw === "object") item = errorView(raw);
+    // Workflow replay scope is a string. Reserve scope for the v3 read envelope.
+    if (key === "scope" && "workflowId" in value) return ["replayScope", raw];
+    if (key === "hint" && "taskId" in value && typeof raw === "string") {
+      item = raw.replace("/v2/agents/", "/v3/sessions/").replace("/v2/workflows/", "/v3/workflows/");
+    }
+    else if (key === "error" && raw && typeof raw === "object") item = errorView(raw);
     else if (key === "definitionSlug" && raw === "") item = null;
     else if (key === "errorCode" && typeof raw === "string") item = v3ErrorCode(raw);
     else if (key === "statusUrl" && typeof raw === "string") item = sessionUrl(raw);
