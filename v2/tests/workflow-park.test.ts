@@ -838,17 +838,18 @@ test("workflow Class A parking & interactive waits (workerd E2E)", { timeout: 18
 
     // Approve path
     const s1 = await api("POST", "/v2/agents/wf-approval/workflows", {
-      wait: false,
+      wait: false, actor: "Clara Moss",
       code: `return await wf.tool("danger_op", { tag: "appr_ok" });`,
     });
     const w1 = (await waitParked("wf-approval", s1.json.workflowId)).waiting[0].waitId as string;
     const pending = await api("GET", "/v2/agents/wf-approval/inputs");
     assert.equal(pending.json.workflowWaits[0].prompt.summary, "Check appr_ok");
-    const missingApproved = await api("POST", `/v2/agents/wf-approval/inputs/${w1}`, { answer: "implicit" });
+    assert.deepEqual(pending.json.workflowWaits[0].prompt.person, { id: "Clara Moss" });
+    const missingApproved = await api("POST", `/v2/agents/wf-approval/inputs/${w1}`, { actor: "Clara Moss", answer: "implicit" });
     assert.equal(missingApproved.status, 400);
     assert.equal(missingApproved.json.error?.code, "invalid_approval");
 
-    await api("POST", `/v2/agents/wf-approval/inputs/${w1}`, { approved: true });
+    await api("POST", `/v2/agents/wf-approval/inputs/${w1}`, { actor: "Clara Moss", approved: true });
     const d1 = await waitTerminal("wf-approval", s1.json.workflowId);
     assert.equal(d1.status, "completed", JSON.stringify(d1));
     assert.deepEqual(d1.result, { tag: "appr_ok", count: 1 });

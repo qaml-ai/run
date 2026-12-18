@@ -6,6 +6,7 @@ from typing import get_args
 import httpx
 import pytest
 
+from camelai_run import ApprovalPrompt
 from camelai_run.v3 import AsyncCamelRun, CamelRun, CamelRunError, SessionState
 from conftest import API_KEY, BASE_URL, json_response
 
@@ -39,6 +40,15 @@ def test_agent_secret_source(api):
             request = api.requests[-1]
             assert request.url.params["secretsFrom"] == "original"
             assert "secretsFrom" not in api.body(request)
+
+
+def test_approval_person(api):
+    prompt: ApprovalPrompt = {"summary": "Refund $240", "person": {"id": "42", "name": "Clara Moss"}}
+    approval = {"kind": "approval", "prompt": prompt}
+    api.add("GET", "/v3/sessions/review/inputs", json_response({"runs": [{"inputs": [approval]}]}))
+    with httpx.Client(transport=httpx.MockTransport(api.handler)) as http:
+        client = CamelRun(API_KEY, BASE_URL, http_client=http)
+        assert client.list_inputs("review")["runs"][0]["inputs"][0]["prompt"] == prompt
 
 
 def test_aws_role_credential(api):

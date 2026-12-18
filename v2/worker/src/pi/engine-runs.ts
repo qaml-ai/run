@@ -1,3 +1,4 @@
+import { approvalPerson } from "../lib/approval.ts";
 import { resolveRunLimits, type RunLimitsConfig } from "../lib/run-limits.ts";
 // PiAgentEngine run execution, pending inputs, resume after input, abort.
 // Moved verbatim from the PiAgentEngine class: each function takes the instance as `t` (see ./engine-context.ts).
@@ -44,7 +45,7 @@ export async function handleInputRequired(t: Engine, ev: HumanInputRequiredEvent
     t.standaloneInputCaptures.get(ev.toolCallId)?.(ev);
     return;
   }
-  const tracker = t.activeTracker;
+  const tracker = t.activeTracker?.settled ? null : t.activeTracker;
   const runId = tracker?.runId ?? findMostRecentActiveRunId(t);
   if (!runId) return;
 
@@ -56,6 +57,17 @@ export async function handleInputRequired(t: Engine, ev: HumanInputRequiredEvent
     ...(ev.mcpInput ? { mcpInput: ev.mcpInput } : {}),
   };
 
+  let prompt = ev.prompt;
+  if (ev.kind === "approval") {
+    // Read both from the same persisted run, including after a wake or a change of speaker.
+    const row = t.host.ctx.storage.sql.exec<{ actor: string | null; name: string | null }>(
+      `SELECT actor, CASE WHEN json_extract(origin_json, '$.from.verified') = 1
+                          THEN json_extract(origin_json, '$.from.name') END AS name
+         FROM runs WHERE id = ?1`, runId,
+    ).toArray()[0];
+    const person = row && approvalPerson(row.actor, row.name);
+    if (person) prompt = { ...prompt, person };
+  }
   const background = ev.prompt.clientTool === true && ev.prompt.background === true;
   const inserted = t.host.ctx.storage.sql.exec(
     `INSERT OR IGNORE INTO inputs (id, run_id, tool_call_id, kind, prompt_json, status, answer_json, pending_turn_json, expires_at)
@@ -64,7 +76,7 @@ export async function handleInputRequired(t: Engine, ev: HumanInputRequiredEvent
     runId,
     ev.toolCallId,
     ev.kind,
-    JSON.stringify(ev.prompt),
+    JSON.stringify(prompt),
     background ? null : JSON.stringify(meta),
     ev.expiresAt,
   );
@@ -102,14 +114,14 @@ export async function handleInputRequired(t: Engine, ev: HumanInputRequiredEvent
     inputId: ev.inputId,
     kind: ev.kind,
     toolCallId: ev.toolCallId,
-    prompt: ev.prompt,
+    prompt,
     expiresAt: ev.expiresAt,
     input: {
       id: ev.inputId,
       runId,
       toolCallId: ev.toolCallId,
       kind: ev.kind,
-      prompt: ev.prompt,
+      prompt,
       status: "pending",
       expiresAt: ev.expiresAt,
     },
@@ -161,7 +173,7 @@ export async function handleInputExpired(t: Engine, inputId: string): Promise<vo
 function findMostRecentActiveRunId(t: Engine): string | null {
   const row = t.host.ctx.storage.sql
     .exec<{ id: string }>(
-      `SELECT id FROM runs WHERE status IN ('running', 'queued', 'input_required') ORDER BY started_at DESC LIMIT 1`,
+      `SELECT id FROM runs WHERE status IN ('running', 'input_required') AND batched_into IS NULL ORDER BY started_at DESC LIMIT 1`,
     )
     .toArray()[0];
   return row?.id ?? null;

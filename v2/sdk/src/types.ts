@@ -609,7 +609,7 @@ export interface HumanInput {
   toolCallId?: string;
   kind?: "approval" | "question" | (string & {});
   type?: "approval" | "question" | (string & {});
-  prompt?: (Record<string, unknown> & { summary?: string }) | string;
+  prompt?: (Record<string, unknown> & { summary?: string; person?: { id: string; name?: string } }) | string;
   status?: "pending" | "answered" | "denied" | "expired" | "superseded" | "cancelled" | (string & {});
   expiresAt?: number;
   approved?: boolean;

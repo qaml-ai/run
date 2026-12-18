@@ -338,6 +338,34 @@ An approval can include `prompt.summary` alongside `tool`, `args` and `message`.
 on `input_required` events and in webhooks that include the prompt. Check the actual
 arguments before approving. The summary can come from the model.
 
+The optional `prompt.person` identifies who requested the run or workflow.
+Check the tool arguments for the actual recipient. The console and CLI show
+“Requested by” with the actor ID alongside any distinct name. For example,
+a Telegram approval might include
+
+```json
+{"tool":"refund","summary":"Refund $240","person":{"id":"channel:telegram:3131","name":"Clara Moss"}}
+```
+
+`id` is the exact actor on the run or workflow. Anonymous runs and actors with
+unsafe control characters omit `person`. API actors and HTTP web chat end users
+have an ID only. Telegram, Slack and verified email can supply a display name.
+Names follow the summary text rules below and can be chosen by the sender.
+Unverified email omits the From name.
+
+Read the prompt on `lastRun.inputs[]` when the session's latest run is the
+one you want. For all pending requests use `GET /v3/sessions/{session}/inputs`,
+MCP `list_inputs` or `camelrun v3 sessions inputs SESSION --json`.
+Match `runs[].id` to the run ID and read `inputs[].prompt`. Workflow approvals
+appear in `workflowWaits[].prompt`.
+
+Account `run.input_required` webhooks for runs with an actor contain metadata
+only. Use the session and run IDs to fetch the prompt as above. This keeps
+tool arguments and display text out of those deliveries. Per-task
+`task.input_required` webhooks include the prompt when it fits in 4,000 JSON
+characters. The webhook drops `person` first if needed, then marks
+`promptTruncated` if the original prompt still exceeds the limit.
+
 Set `tools[].approvalSummary` on an agent or session through REST, MCP or the CLI.
 For example, pass this tool in the `--tools` JSON array.
 

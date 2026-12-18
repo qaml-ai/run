@@ -44,6 +44,13 @@ export function normalizeApprovalSummary(value: unknown): string | undefined {
   return line.length <= 500 ? line : undefined;
 }
 
+/** Snapshot the requesting actor (a v3 person ID or alias), never a later participant or approver. */
+export function approvalPerson(actor: string | null, senderName?: unknown) {
+  if (!actor?.trim() || /[\p{Cc}\p{Bidi_Control}\u2028\u2029]/u.test(actor)) return;
+  const name = normalizeApprovalSummary(senderName);
+  return name ? { id: actor, name } : { id: actor };
+}
+
 /** Only interpolate explicitly named, own scalar arguments. Never show a partial amount or identifier. */
 export function approvalPrompt(tool: string, args: unknown, template?: string) {
   const prompt = { tool, args, message: `Approve execution of tool '${tool}'?` };

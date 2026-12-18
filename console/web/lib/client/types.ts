@@ -172,7 +172,7 @@ export type SessionQuery = Page & { modelDiffers?: boolean; state?: Session["sta
 export type { Message, SessionHistory } from "./transcript";
 export type SessionHistoryQuery = { id: string; before?: number | "latest"; limit?: number };
 export type PendingInput = {
-  id: string; runId: string; kind: "approval" | "question"; prompt: Record<string, unknown>;
+  id: string; runId: string; kind: "approval" | "question"; prompt: Record<string, unknown> & { person?: { id: string; name?: string } };
   expiresAt: number; actor?: string; runStartedAt: number;
 };
 export type InputAnswer = { approved: boolean; answer?: string; message?: string; actor?: string };
@@ -185,7 +185,7 @@ export type SessionSchedule = {
 };
 export type Preview =
   | { kind: "asked"; text: string }
-  | { kind: "wants"; tool: string; summary?: string }
+  | { kind: "wants"; tool: string; summary?: string; person?: PendingInput["prompt"]["person"] }
   | { kind: "said"; who: "person" | "agent"; text: string };
 export type Held = { key: string; endsAt: number };
 export type Sessions = {
