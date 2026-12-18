@@ -497,11 +497,12 @@ function isSameOriginMutation(request: Request, url: URL): boolean {
 // Keep the REST + MCP catalog out of the ingress bundle.
 // SQL is a read with a body. Keep session-wide abort and stateless runs out of the console.
 // DELETE is only the agent itself (the agent page's Delete agent); its sessions keep their snapshots.
+// Replay is the run drawer's Replay from a turn; it needs a spend limit (budget.maxSpendUsd).
 function isAllowedV3ConsoleRequest(method: string, path: string) {
   if (method === "PATCH") return /^\/v3\/issues\/[^/]+$/.test(path);
   if (method === "DELETE") return /^\/v3\/agents\/[^/]+$/.test(path);
   if (method === "POST") return path === "/v3/analytics/sql" || path === "/v3/sessions/reset-models" ||
-    /^\/v3\/(?:sessions\/[^/]+\/(?:messages|runs|inputs\/[^/]+|runs\/[^/]+\/cancel)|runs\/[^/]+\/cancel)$/.test(path);
+    /^\/v3\/(?:sessions\/[^/]+\/(?:messages|runs|inputs\/[^/]+|runs\/[^/]+\/(?:cancel|replay))|runs\/[^/]+\/cancel)$/.test(path);
   return (method === "GET" || method === "HEAD") &&
     /^\/v3\/(?:models|agents|sessions|runs|people|goals|events|admission-events|slots|me|limits|billing|usage|experiments|webhooks|credentials|issues)(?:\/|$)/.test(path);
 }
