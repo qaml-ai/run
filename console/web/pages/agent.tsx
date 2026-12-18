@@ -15,7 +15,8 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { RefLink } from "@/components/ui/table";
 import { refreshAgentIndex, reloadAgentIndex } from "@/lib/agent-index";
 import { AGENT_IS, channelAgentName, channelConversation, isChannelTestAgent } from "@/lib/agents";
-import { api, useApi, type AgentDetail, type Channel } from "@/lib/api";
+import { api, useApi, type AgentDetail, type Billing, type Channel } from "@/lib/api";
+import { useBillingContext } from "@/lib/billing-context";
 import { followsDefault, useAccountDefault } from "@/lib/default-model";
 import { routeFor, usePageName } from "@/lib/nav";
 import { Link, navigate, useNavigationGuard, usePath } from "@/lib/router";
@@ -47,7 +48,10 @@ type Dialog = "code" | "duplicate" | "summarize" | "clear" | "delete" | "stop";
  * whether it's running, and holds the actions: Stop run while it runs, the rest in the `…` menu, Call from code first.
  * An agent a channel made is named by its channel and conversation; a channel's test agent says so, with the way back.
  */
-export function AgentPage({ id }: { id: string }) {
+export function AgentPage({ id, billing, canAddCredit }: { id: string; billing?: Billing; canAddCredit?: boolean }) {
+  const context = useBillingContext();
+  const effectiveBilling = billing ?? context.billing;
+  const allowAddCredit = canAddCredit ?? context.canAddCredit;
   const current = routeFor(usePath()).tab;
   const [running, setRunning] = useState(false);
   // One agent, polled while you look at it: often while it runs, so the badge and Stop run go when it finishes.
@@ -256,6 +260,8 @@ export function AgentPage({ id }: { id: string }) {
         <Suspense fallback={<Skeleton className="h-64 w-full" />}>
           <AgentSettings
             agent={data}
+            billing={effectiveBilling}
+            canAddCredit={allowAddCredit}
             draft={draft}
             onDraftChange={setDraft}
             onSaved={() => agent.reload()}
@@ -267,6 +273,11 @@ export function AgentPage({ id }: { id: string }) {
         <ConsoleAgentChat
           key={`${data.id}:${chatEpoch}`}
           agentId={data.id}
+          agentModel={data.model}
+          effectiveModel={followsDefault(data.model) ? accountDefault : data.model}
+          keyScope={data.keyScope}
+          billing={effectiveBilling}
+          canAddCredit={allowAddCredit}
           agentName={named?.channel ?? data.key}
           channelName={named?.channel}
           repoId={data.repoId}

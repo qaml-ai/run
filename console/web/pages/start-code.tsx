@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { Fragment, useCallback, useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { AlertCircle, ArrowRight, ArrowUp, Check, Info, Loader2, TriangleAlert } from "lucide-react";
 import { Advanced } from "@/components/advanced";
 import { AgentMarkdown } from "@/components/agent-markdown";
@@ -11,6 +11,7 @@ import { SecretReveal } from "@/components/secret-reveal";
 import { useAgentPreviews } from "@/lib/agent-previews";
 import { onStarterCredit, STARTER_MODEL, starterCredit } from "@/components/billing-banner";
 import { api, ApiError, canonicalApiOrigin, type AgentSummary, type Billing, type RunRecord, type StoredMessage } from "@/lib/api";
+import { useBillingContext, useLocalCreditNotice } from "@/lib/billing-context";
 import { formatUsd, formatUsdPrecise } from "@/lib/format";
 import { claudeCodeCommand } from "@/lib/mcp-nudge";
 import { FIRST_AGENT_KEY, PLAYGROUND_KEY } from "@/lib/onboarding";
@@ -18,6 +19,7 @@ import { trackOnboarding } from "@/lib/onboarding-events";
 import { usePreview } from "@/lib/preview";
 import { Link } from "@/lib/router";
 import { cn } from "@/lib/utils";
+import { isCreditErrorCode, sanitizeErrorSummary } from "@/pages/agent/errors";
 import { ONBOARDING_OPTION } from "../../../v2/shared/onboarding-events";
 
 /** Get started's three step bodies: talk to the playground agent, create a key, call an agent from code. */
@@ -30,10 +32,13 @@ function errorOption(error: unknown) {
 }
 
 /** "Add credit or use your own model key to run models.", with both ways out as links. */
-function CreditWays() {
+function CreditWays({ canAddCredit }: { canAddCredit: boolean }) {
+  useLocalCreditNotice();
   return (
     <>
-      <Link className={LINK} to="settings/billing?add=credit">Add credit</Link> or{" "}
+      {canAddCredit
+        ? <Link className={LINK} to="settings/billing?add=credit">Add credit</Link>
+        : "Ask an admin to add credit,"} or{" "}
       <Link className={LINK} to="models">use your own model key</Link> to run models.
     </>
   );
@@ -49,25 +54,27 @@ function creditCheck(billing?: Billing) {
 }
 
 /** Out of credit, beside what it stops (step 1's Send, step 3's run): what to do about it. */
-function OutOfCredit({ id, blocked }: { id?: string; blocked: boolean }) {
+function OutOfCredit({ id, blocked, canAddCredit }: { id?: string; blocked: boolean; canAddCredit: boolean }) {
   return (
     <p id={id} className="flex items-start gap-2 text-[13px]/5">
       {blocked
         ? <TriangleAlert aria-hidden="true" className="text-destructive mt-0.5 size-4 shrink-0" />
         : <Info aria-hidden="true" className="text-muted-foreground mt-0.5 size-4 shrink-0" />}
-      <span className={cn(!blocked && "text-muted-foreground")}>{blocked && <>You&apos;re out of credit. </>}<CreditWays /></span>
+      <span className={cn(!blocked && "text-muted-foreground")}>{blocked && <>You&apos;re out of credit. </>}<CreditWays canAddCredit={canAddCredit} /></span>
     </p>
   );
 }
 
-function runError(error: unknown): ReactNode {
-  const code = error instanceof ApiError ? error.code : (error as { code?: string } | null)?.code;
-  const starterModel = error instanceof ApiError ? error.starterCreditModel : (error as { starterCreditModel?: string } | null)?.starterCreditModel;
-  const message = (error as { message?: string } | null)?.message;
-  if (code === "insufficient_credits") {
-    return starterModel && message ? <>{message} <CreditWays /></> : <>You&apos;re out of credit. <CreditWays /></>;
+function runError(error: unknown): Pick<Exchange, "error" | "creditError"> {
+  const { code, message, starterCreditModel } = (error ?? {}) as Partial<ApiError>;
+  if (isCreditErrorCode(code) || (error instanceof ApiError && error.status === 402)) {
+    return {
+      creditError: true,
+      error: starterCreditModel ? `Your starter credit only covers ${starterCreditModel}.` : "You're out of credit.",
+    };
   }
-  return message ? `The agent couldn't answer: ${message}` : "The agent couldn't answer. Try again.";
+  const summary = sanitizeErrorSummary(message);
+  return { error: summary ? `The agent couldn't answer: ${summary}` : "The agent couldn't answer. Try again." };
 }
 
 // ---- Step 1: talk to an agent
@@ -81,7 +88,8 @@ interface Exchange {
   id: number;
   prompt: string;
   reply?: string;
-  error?: ReactNode;
+  error?: string;
+  creditError?: boolean;
   costUsd?: number;
 }
 
@@ -201,7 +209,7 @@ export function usePlayground({ agents, billing, onRan, onSettled }: {
       });
       update({
         reply: record.error && !record.text ? undefined : record.text ?? "",
-        error: record.error ? runError(record.error) : undefined,
+        ...(record.error && runError(record.error)),
         costUsd: record.usage?.costUsd,
       });
       if (record.error) setDraft(current => current || prompt);
@@ -209,7 +217,7 @@ export function usePlayground({ agents, billing, onRan, onSettled }: {
       onSettled?.();
     } catch (caught) {
       trackOnboarding({ type: "action", action: "playground_reply", option: errorOption(caught) ?? "error" });
-      update({ error: runError(caught) });
+      update(runError(caught));
       setDraft(current => current || prompt);
     } finally {
       setBusy(false);
@@ -237,6 +245,7 @@ export function Playground({ chat, billing, onContinue }: {
   const followedUp = exchanges.some(exchange => exchange.prompt === FOLLOW_UP);
   // Starter credit still pays for the playground's model.
   const onStarter = !!billing && onStarterCredit(billing);
+  const { canAddCredit } = useBillingContext();
   const { outOfCredit, blocked } = creditCheck(billing);
   const reason = useId();
   const last = exchanges.at(-1);
@@ -275,7 +284,10 @@ export function Playground({ chat, billing, onContinue }: {
               ) : exchange.error ? (
                 <p role="alert" className="text-destructive flex items-start gap-2 text-[13px]/5">
                   <AlertCircle aria-hidden="true" className="mt-0.5 size-4 shrink-0" />
-                  <span>{exchange.error}</span>
+                  <span>
+                    {exchange.error}
+                    {exchange === last && exchange.creditError && !outOfCredit && <> <CreditWays canAddCredit={canAddCredit} /></>}
+                  </span>
                 </p>
               ) : (
                 <p className="text-muted-foreground flex items-center gap-2 text-[13px]/5">
@@ -288,7 +300,7 @@ export function Playground({ chat, billing, onContinue }: {
         </div>
       )}
 
-      {outOfCredit && <OutOfCredit id={reason} blocked={blocked} />}
+      {outOfCredit && <OutOfCredit id={reason} blocked={blocked} canAddCredit={canAddCredit} />}
 
       {suggestions.length > 0 && (
         <div className="flex flex-col gap-2">
@@ -329,7 +341,7 @@ export function Playground({ chat, billing, onContinue }: {
             disabled={blocked}
             aria-describedby={blocked ? reason : undefined}
             className="placeholder:text-placeholder max-h-48 min-h-14 w-full resize-none bg-transparent px-2 py-1 text-base/6 outline-none disabled:cursor-not-allowed md:text-sm/6"
-            placeholder={blocked ? "Add credit to send a message" : "Message the agent…"}
+            placeholder={blocked ? (canAddCredit ? "Add credit to send a message" : "Ask an admin to add credit") : "Message the agent…"}
             value={draft}
             onChange={event => setDraft(event.target.value)}
             onKeyDown={event => {
@@ -599,6 +611,7 @@ export function CallFromCode({ apiKey, hasKeys, done, agent, fromCode = true, bi
   const origin = canonicalApiOrigin();
   const mcpUrl = `${origin}/mcp`;
   const code = snippets(origin, apiKey);
+  const { canAddCredit } = useBillingContext();
   const { outOfCredit, blocked } = creditCheck(billing);
   return (
     <div className="flex flex-col gap-3">
@@ -649,29 +662,33 @@ export function CallFromCode({ apiKey, hasKeys, done, agent, fromCode = true, bi
         <TabsContent value="mcp" className="flex min-w-0 flex-col gap-3">
           <div className="flex flex-col gap-1.5">
             <RunCommand client="Claude Code" command={claudeCodeCommand(mcpUrl)} onCopy={copied("mcp_claude_code")} />
-            <p className="text-muted-foreground text-[13px]/5">Then open Claude Code and run <code className={MONO}>/mcp</code> to sign in.</p>
+            <p className="text-muted-foreground text-[13px]/5">Then open or restart Claude Code and run <code className={MONO}>/mcp</code> to sign in.</p>
           </div>
           <RunCommand client="Codex" command={`codex mcp add camelrun --url ${mcpUrl} && codex mcp login camelrun`} onCopy={copied("mcp_codex")} />
           <RunCommand client="ChatGPT & Cursor" command={mcpUrl} copyLabel="Copy MCP URL" onCopy={copied("mcp_url")} />
         </TabsContent>
       </Tabs>
       {activeTab !== "mcp" && (
-        <Advanced contents="Anthropic or OpenAI SDK, async runs and webhooks">
+        <Advanced contents="Anthropic or OpenAI Agents, webhooks">
           <div className="border-l pl-3.5 ml-1.5 grid gap-4 pt-1">
             <div className="grid gap-2">
               <p className="text-muted-foreground text-[13px]/5 text-pretty">
-                Already using <code className={MONO}>@anthropic-ai/sdk</code> or <code className={MONO}>openai</code>? Point <code className={MONO}>baseURL</code> at camelRun with your API key:
+                Drop-in <code className={MONO}>baseURL</code> for Anthropic Managed Agents (<code className={MONO}>@anthropic-ai/sdk</code>) and OpenAI&apos;s beta Agents API (<code className={MONO}>openai</code>). Agent session endpoints only — not <code className={MONO}>/v1/messages</code>, <code className={MONO}>/chat/completions</code>, or <code className={MONO}>/responses</code>.
               </p>
               <div className="grid gap-1.5">
-                <div className="flex items-center gap-2">
-                  <span className="w-20 shrink-0 text-muted-foreground text-[13px]/5">Anthropic</span>
-                  <code className={cn(MONO, "min-w-0 flex-1 [overflow-wrap:anywhere]")}>{`${origin}/anthropic`}</code>
-                  <CopyButton value={`${origin}/anthropic`} label="Copy Anthropic baseURL" className="hover:bg-accent shrink-0" onCopy={copied("anthropic_base_url")} />
+                <div className="flex flex-col gap-0.5 sm:flex-row sm:items-center sm:gap-2">
+                  <span className="text-muted-foreground shrink-0 text-[13px]/5 sm:w-32">Anthropic Agents</span>
+                  <div className="flex min-w-0 flex-1 items-center gap-2">
+                    <code className={cn(MONO, "min-w-0 flex-1 [overflow-wrap:anywhere]")}>{`${origin}/anthropic`}</code>
+                    <CopyButton value={`${origin}/anthropic`} label="Copy Anthropic baseURL" className="hover:bg-accent shrink-0" onCopy={copied("anthropic_base_url")} />
+                  </div>
                 </div>
-                <div className="flex items-center gap-2">
-                  <span className="w-20 shrink-0 text-muted-foreground text-[13px]/5">OpenAI</span>
-                  <code className={cn(MONO, "min-w-0 flex-1 [overflow-wrap:anywhere]")}>{`${origin}/openai/v1`}</code>
-                  <CopyButton value={`${origin}/openai/v1`} label="Copy OpenAI baseURL" className="hover:bg-accent shrink-0" onCopy={copied("openai_base_url")} />
+                <div className="flex flex-col gap-0.5 sm:flex-row sm:items-center sm:gap-2">
+                  <span className="text-muted-foreground shrink-0 text-[13px]/5 sm:w-32">OpenAI Agents</span>
+                  <div className="flex min-w-0 flex-1 items-center gap-2">
+                    <code className={cn(MONO, "min-w-0 flex-1 [overflow-wrap:anywhere]")}>{`${origin}/openai/v1`}</code>
+                    <CopyButton value={`${origin}/openai/v1`} label="Copy OpenAI baseURL" className="hover:bg-accent shrink-0" onCopy={copied("openai_base_url")} />
+                  </div>
                 </div>
               </div>
             </div>
@@ -681,7 +698,7 @@ export function CallFromCode({ apiKey, hasKeys, done, agent, fromCode = true, bi
           </div>
         </Advanced>
       )}
-      {outOfCredit && <OutOfCredit blocked={blocked} />}
+      {outOfCredit && <OutOfCredit blocked={blocked} canAddCredit={canAddCredit} />}
       <RunListener done={done} agent={agent} fromCode={fromCode} mcp={activeTab === "mcp"} />
     </div>
   );

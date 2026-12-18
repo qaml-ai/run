@@ -12,7 +12,7 @@ vi.mock("@/lib/client/api", () => ({
   api: {
     useSessionIndex: vi.fn(), listSessions: vi.fn(), getSession: vi.fn(), getSessionHistory: vi.fn(),
     listSessionRuns: vi.fn(), listPendingInputs: vi.fn(), answerInput: vi.fn(), cancelRun: vi.fn(),
-    sendMessage: vi.fn(), followSession: vi.fn(), listSessionEvents: vi.fn(), listSessionSchedules: vi.fn(),
+    sendMessage: vi.fn(), setSessionModel: vi.fn(), followSession: vi.fn(), listSessionEvents: vi.fn(), listSessionSchedules: vi.fn(),
     listRuns: vi.fn(), summarizeRuns: vi.fn(), isAnalyticsUnavailable: vi.fn(),
   },
 }));

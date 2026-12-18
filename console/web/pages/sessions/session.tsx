@@ -225,6 +225,7 @@ export function SessionPage({ id, tab }: { id: string; tab?: string }) {
           records={records}
           sent={sent}
           refreshKey={refreshKey}
+          onModelSwitched={reloadSession}
           onSent={() => void readAgain()}
         />
       ) : shownTab === "runs" && job && runsDaily(schedules.data ?? []) ? (

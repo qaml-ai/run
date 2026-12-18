@@ -13,34 +13,43 @@ test("console proxy enforces the v3 route allowlist and mutation checks", async 
   const apiKey = "cr_live_" + crypto.randomUUID();
   const cookie = "cr_console=" + await sealConsoleSession({ apiKey, exp: Date.now() + 60_000 }, secret);
   const forwarded: string[] = [];
+  const sqlBody = { sql: "SELECT 1" };
+  const modelPatch = { model: "azure/gpt-6-luna", expectedModel: "mock/default" };
   const env = {
     ...CAMELAI_INGRESS, ASSETS: assets, CONSOLE_SESSION_SECRET: secret,
     V2: { async fetch(req: Request) {
       assert.ok(req.headers.get("Authorization") === "Bearer " + apiKey);
       assert.ok(!req.headers.has("Cookie") && !req.headers.has("X-Admin-Key"));
-      if (req.method === "POST") assert.deepEqual(await req.json(), { sql: "SELECT 1" });
+      if (req.method === "POST") assert.deepEqual(await req.json(), sqlBody);
+      if (req.method === "PATCH" && new URL(req.url).pathname === "/v3/sessions/id/model") {
+        assert.equal(req.headers.get("Content-Type"), "application/json");
+        assert.deepEqual(await req.json(), modelPatch);
+      }
       forwarded.push(req.method + " " + req.url);
       return new Response(null);
     } },
   };
-  const headers = { cookie, origin: ORIGIN, "x-agent-runtime-console": "1" };
-  const send = (method: string, path: string, h: Record<string, string> = headers) =>
-    ingress.fetch(new Request(ORIGIN + "/console/v3/" + path, {
-      method, headers: h, body: method === "POST" ? JSON.stringify({ sql: "SELECT 1" }) : undefined,
-    }), env);
+  const headers = { cookie, origin: ORIGIN, "x-agent-runtime-console": "1", "content-type": "application/json" };
+  const send = (method: string, path: string, h: Record<string, string> = headers) => {
+    let body: string | undefined;
+    if (method === "POST") body = JSON.stringify(sqlBody);
+    if (method === "PATCH" && path.endsWith("/model")) body = JSON.stringify(modelPatch);
+    return ingress.fetch(new Request(ORIGIN + "/console/v3/" + path, { method, headers: h, body }), env);
+  };
   assert.equal((await send("GET", "people", {})).status, 401);
   assert.equal((await send("PATCH", "issues/one", { ...headers, cookie: "" })).status, 401);
   assert.equal((await send("PATCH", "issues/one", { ...headers, cookie: "cr_console=invalid" })).status, 401);
   assert.equal((await send("PATCH", "issues/one", { cookie, origin: ORIGIN })).status, 403);
   assert.equal((await send("PATCH", "issues/one", { ...headers, origin: "https://other.example" })).status, 403);
   assert.equal((await send("PATCH", "issues/a%2Fb")).status, 400);
+  assert.equal((await send("PATCH", "sessions/a%2Fb/model")).status, 400);
   assert.equal((await send("POST", "analytics/sql", { cookie, origin: ORIGIN })).status, 403);
   assert.equal((await send("POST", "analytics/sql", { ...headers, origin: "https://other.example" })).status, 403);
   for (const [method, path] of [
     ["GET", "mcp"], ["POST", "mcp"], ["GET", "unknown"], ["POST", "sessions"],
     ["DELETE", "sessions/a"], ["PATCH", "issues"], ["PATCH", "issues/one/history"], ["POST", "issues/one"], ["PATCH", "webhooks/one"], ["POST", "webhooks/one/test"],
   ] as const) assert.equal((await send(method, path)).status, 405);
-  const writes = new Set(["send_message", "start_run", "answer_input", "cancel_session_run", "cancel_run"]);
+  const writes = new Set(["update_session_model", "send_message", "start_run", "answer_input", "cancel_session_run", "cancel_run"]);
   for (const [name, [method, template]] of Object.entries(v3Routes)) {
     if (method === "GET" || name === "query_sql" || name === "update_issue") continue;
     const path = template.slice(4).replace(/:\w+/g, "id");
@@ -80,10 +89,13 @@ test("console proxy enforces the v3 route allowlist and mutation checks", async 
   assert.equal(read.headers.get("cache-control"), "no-store");
   assert.equal((await send("HEAD", "people")).status, 200);
   assert.equal((await send("POST", "analytics/sql")).status, 200);
+  assert.equal((await send("PATCH", "issues/one")).status, 200);
+  assert.equal((await send("PATCH", "sessions/id/model")).status, 200);
   assert.deepEqual(forwarded, [
     "GET " + ORIGIN + "/v3/sessions?state=queued",
     "GET " + ORIGIN + "/v3/sessions?agent=help&modelDiffers=true&limit=1",
     "GET " + ORIGIN + "/v3/sessions/50%25off/runs?limit=2", "HEAD " + ORIGIN + "/v3/people", "POST " + ORIGIN + "/v3/analytics/sql",
+    "PATCH " + ORIGIN + "/v3/issues/one", "PATCH " + ORIGIN + "/v3/sessions/id/model",
   ]);
 });
 

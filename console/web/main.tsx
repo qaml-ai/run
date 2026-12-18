@@ -8,6 +8,7 @@ import { RunLogo } from "@/components/ui/logo";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { MobileTopBar, NavSheet, SidebarContent, type SidebarProps } from "@/components/app-sidebar";
 import { AutoTopUpAlert } from "@/components/auto-top-up";
+import { BillingContext, CreditNoticeContext } from "@/lib/billing-context";
 import { BalanceAlert, balanceNoticeShows } from "@/components/billing-banner";
 import { V1MigrationBanner } from "@/components/v1-migration";
 import { consumePreview, usePreview } from "@/lib/preview";
@@ -300,6 +301,7 @@ function Console({ me }: { me: Me }) {
   }, [redirect]);
 
   const route = routeFor(path, { preview });
+  const [localCreditNotices, setLocalCreditNotices] = useState(0);
   const billing = useApi<Billing>("/v2/billing", 30_000);
   // The Agents item's count of agents whose latest run failed, from the console's one agent list. Agents waiting for a
   // reply don't count: that reply is mostly someone else's to give. The shell reads it once a minute; pages that show
@@ -441,7 +443,7 @@ function Console({ me }: { me: Me }) {
                 {joined && <JoinedNotice team={teamLabel(me.team?.name)} onDismiss={() => setJoined(undefined)} />}
                 <BalanceAlert
                   billing={billing.data}
-                  hide={route.page === "billing" && !starting}
+                  hide={localCreditNotices > 0 || (route.page === "billing" && !starting)}
                   hideEmpty={starting && !onboarding.code[0].done}
                   canAddCredit={admin}
                 />
@@ -456,7 +458,11 @@ function Console({ me }: { me: Me }) {
                 <PageErrorBoundary key={pageKey}>
                   {route.page !== "billing" && billing.error && !billing.data && <ErrorAlert error={billing.error} />}
                   <PageNameContext value={setPageName}>
-                    <Suspense fallback={<PageSpinner />}>{page}</Suspense>
+                    <BillingContext value={{ billing: billing.data, canAddCredit: admin, reloadBilling: () => void billing.reload() }}>
+                      <CreditNoticeContext value={setLocalCreditNotices}>
+                        <Suspense fallback={<PageSpinner />}>{page}</Suspense>
+                      </CreditNoticeContext>
+                    </BillingContext>
                   </PageNameContext>
                 </PageErrorBoundary>
               </div>

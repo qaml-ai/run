@@ -19,6 +19,8 @@ import { SettingsRow, SettingsRows, SettingsSection, SettingsSections } from "@/
 import { Status, StatusBadge, Tag } from "@/components/status";
 import { ToolPicker } from "@/components/tool-picker";
 import { Accordion, AccordionContent, AccordionItem, AccordionTrigger } from "@/components/ui/accordion";
+import { CreditRecoveryAlert } from "@/components/credit-recovery-alert";
+import { useBillingContext } from "@/lib/billing-context";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Avatar, AvatarFallback, initials } from "@/components/ui/avatar";
 import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb";
@@ -752,6 +754,7 @@ function ToolSection() {
 }
 
 function AlertSection() {
+  const { canAddCredit } = useBillingContext();
   return (
     <Section id="alerts" title="Alerts" note="One component, three tones, on the card ground: no washes, ink words, a 3px rule for warning (ink) and destructive (red).">
       <div className="grid grid-cols-1 gap-3">
@@ -765,15 +768,11 @@ function AlertSection() {
           <AlertTitle>Saved, but not everything will work yet</AlertTitle>
           <AlertDescription>web_search needs a provider key before this agent can use it.</AlertDescription>
         </Alert>
-        <Alert variant="destructive">
-          <AlertTriangle />
-          <AlertTitle>You're out of credit</AlertTitle>
-          <AlertDescription>Agents on included models can't run until you add more.</AlertDescription>
-          <AlertAction>
-            <Button size="sm">Add credit</Button>
-            <Button size="sm" variant="outline">Use your own model key</Button>
-          </AlertAction>
-        </Alert>
+        <CreditRecoveryAlert
+          noun="session" model="anthropic/claude-fable-5-2" starterModel="azure/gpt-6-luna"
+          canAddCredit={canAddCredit} onStarterOnly onSwitchAndRetry={() => undefined} runHref="sessions/example#run"
+        />
+        <CreditRecoveryAlert noun="agent" model="google/gemini-3.5-pro" canAddCredit={false} onStarterOnly={false} />
         <ErrorAlert error="The agent name is already taken." className="mb-0" />
       </div>
     </Section>

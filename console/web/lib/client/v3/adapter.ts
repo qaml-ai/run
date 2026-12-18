@@ -600,6 +600,11 @@ async function cancelRun(sessionId: string, runId: string) {
   return sessionRun(await request<Wire.RunRecord>(cancelPath(sessionId, runId), undefined, { method: "POST" }));
 }
 
+function setSessionModel(sessionId: string, model: string, expectedModel?: string) {
+  const body = { model, ...(expectedModel ? { expectedModel } : {}) };
+  return request<{ model: string; changed?: boolean }>(sessionPath(sessionId, "model"), undefined, { method: "PATCH", body });
+}
+
 async function sendMessage(sessionId: string, text: string) {
   const body: Wire.SendMessage = { prompt: text, wait: false };
   return sessionRun(await request<Wire.RunRecord>(sessionPath(sessionId, "messages"), undefined, { body }));
@@ -732,7 +737,7 @@ export const v3Api: ConsoleApi = {
   listIssues, getIssue, setIssueState, sql, literal, timeFilter, listSteps, isAnalyticsUnavailable,
   listAdmissionEvents, summarizeAdmission,
   listPeople, getPerson, listGoals, getGoal, listEvents, listAgents, getAgent, listSessions, getSession, useSessionIndex,
-  getSessionHistory, listSessionRuns, listPendingInputs, answerInput, cancelRun, sendMessage,
+  getSessionHistory, listSessionRuns, listPendingInputs, answerInput, cancelRun, sendMessage, setSessionModel,
   followSession, listSessionEvents, listSessionSchedules,
   listExperiments, getExperiment, getExperimentResults, getMe, getLimits, getSlotHistory, getBudget, listModels,
   modelCatalog: modelPages,

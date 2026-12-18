@@ -1,12 +1,27 @@
 import { useModelCatalog } from "@/lib/client/models";
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { Combobox } from "@base-ui/react/combobox";
 import { Check, ChevronsUpDown, Search, X } from "lucide-react";
-import type { Model } from "@/lib/api";
+import { isStarterModel, onStarterCredit, starterModelOf } from "@/components/billing-banner";
+import { useApi, type Billing, type Model, type ProviderEntry } from "@/lib/api";
+import { useBillingContext, useLocalCreditNotice } from "@/lib/billing-context";
+import { followsDefault } from "@/lib/default-model";
 import { formatPricePerMillion } from "@/lib/format";
 import { Link } from "@/lib/router";
-import { providerName } from "@/lib/providers";
+import { keyProviders, providerName } from "@/lib/providers";
 import { cn, PIXEL_STYLE } from "@/lib/utils";
+
+/** Both creation sheets offer the same way back to the account default. */
+export function StarterModelNote({ billing, canAddCredit, after }: {
+  billing?: Billing; canAddCredit: boolean; after: "creating" | "saving";
+}) {
+  return (
+    <p className="text-muted-foreground text-xs/4">
+      Won't run on starter credit — {canAddCredit ? "add credit or a model key" : "ask an admin to add credit or add a model key"} after {after},
+      or use Account default (<span className="font-mono whitespace-nowrap">{starterModelOf(billing)}</span>).
+    </p>
+  );
+}
 
 interface ModelGroup {
   value: string;
@@ -21,6 +36,14 @@ function typedModel(id: string): Model {
 
 const TYPED = "__typed__";
 const DEFAULT = "__default__";
+const FOOTER_LINK = "text-foreground underline underline-offset-4 outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background";
+
+/** A null price without an OpenRouter pricing note is an alias on the account's own key. */
+export const isOwnModel = (model: Model, own: ReadonlySet<string>) =>
+  (model.cost === null && !model.pricingNote) || keyProviders(model.provider).some(provider => own.has(provider));
+
+type StarterStatus = "Starter credit" | "Your key" | "Paid credit or key";
+const statusClass = (status: StarterStatus) => status === "Paid credit or key" ? "text-muted-foreground" : "text-foreground font-medium";
 
 /** The default the field can stand for, shown as "Account default (azure/gpt-6-luna)". */
 export interface DefaultOption {
@@ -50,10 +73,18 @@ const DEFAULT_ITEM: Model = { id: DEFAULT, provider: "", modelId: "", input: [],
  *
  * It loads the model catalog itself; pass `models` when the page already has them.
  */
-export function ModelCombobox({ value, onChange, models: given, defaultOption, id, placeholder = "Default model", clearable = true, disabled, className, ...aria }: {
+export function ModelCombobox({
+  value, onChange, models: given, defaultOption, id, placeholder = "Default model", clearable = true, disabled, className,
+  billing, canAddCredit, ownProviders, keyScoped, uncoveredNote, ...aria
+}: {
   value: string;
   onChange: (value: string) => void;
   models?: Model[];
+  billing?: Billing;
+  canAddCredit?: boolean;
+  ownProviders?: ReadonlySet<string>;
+  keyScoped?: boolean;
+  uncoveredNote?: ReactNode;
   defaultOption?: DefaultOption;
   id?: string;
   placeholder?: string;
@@ -65,6 +96,13 @@ export function ModelCombobox({ value, onChange, models: given, defaultOption, i
   "aria-labelledby"?: string;
   "aria-invalid"?: boolean;
 }) {
+  const context = useBillingContext();
+  const effectiveBilling = billing ?? context.billing;
+  const allowAddCredit = canAddCredit ?? context.canAddCredit;
+  const starterOnly = !!effectiveBilling && onStarterCredit(effectiveBilling) && !keyScoped;
+  const starterModel = starterModelOf(effectiveBilling);
+  const providers = useApi<{ providers: ProviderEntry[] }>(starterOnly && !ownProviders ? "/v2/providers" : undefined);
+  const own = useMemo(() => ownProviders ?? new Set(providers.data?.providers?.map(entry => entry.provider.toLowerCase())), [ownProviders, providers.data]);
   const loaded = useModelCatalog({}, !given);
   // Keep the name selected by the user, including aliases that can change targets.
   const catalog = given ?? loaded.data;
@@ -75,6 +113,13 @@ export function ModelCombobox({ value, onChange, models: given, defaultOption, i
   const [query, setQuery] = useState("");
 
   const groups = useMemo<ModelGroup[]>(() => {
+    function rank(model: Model) {
+      if (!model.available) return 3;
+      if (starterOnly && isOwnModel(model, own)) return 1;
+      if (starterOnly && isStarterModel(model.id, effectiveBilling)) return 0;
+      return 2;
+    }
+    const groupRank = (group: ModelGroup) => rank(group.items[0]);
     const byProvider = new Map<string, Model[]>();
     for (const model of models ?? []) {
       const name = providerName(model.provider);
@@ -83,11 +128,11 @@ export function ModelCombobox({ value, onChange, models: given, defaultOption, i
     return [...byProvider.entries()]
       .map(([name, items]) => ({
         value: name,
-        items: items.sort((a, b) => Number(b.available) - Number(a.available) || a.id.localeCompare(b.id)),
+        items: items.sort((a, b) => rank(a) - rank(b) || a.id.localeCompare(b.id)),
       }))
       // Providers the account can use come first.
-      .sort((a, b) => Number(b.items[0].available) - Number(a.items[0].available) || a.value.localeCompare(b.value));
-  }, [models]);
+      .sort((a, b) => groupRank(a) - groupRank(b) || a.value.localeCompare(b.value));
+  }, [models, starterOnly, effectiveBilling, own]);
 
   const byId = useMemo(() => new Map((models ?? []).map(model => [model.id, model])), [models]);
   const typed = query.trim();
@@ -99,6 +144,14 @@ export function ModelCombobox({ value, onChange, models: given, defaultOption, i
   ];
   const isDefault = !!defaultOption && value === defaultOption.value;
   const selected = isDefault ? DEFAULT_ITEM : value ? (byId.get(value) ?? typedModel(value)) : null;
+  const defaultModel = defaultOption?.model;
+  const defaultStatus = starterOnly && defaultModel && !defaultOption?.note
+    ? isStarterModel(defaultModel, effectiveBilling) ? "Starter credit"
+      : isOwnModel(byId.get(defaultModel) ?? typedModel(defaultModel), own) ? "Your key" : "Paid credit or key"
+    : undefined;
+  const uncovered = starterOnly && !providers.loading && selected && !isDefault && !followsDefault(value)
+    && !isStarterModel(value, effectiveBilling) && !isOwnModel(selected, own);
+  useLocalCreditNotice(!!uncovered && !!uncoveredNote);
   // The default row is found by its words and by the model it runs on.
   const label = (model: Model) => (model.id === DEFAULT ? `${defaultOption?.label ?? ""} ${defaultOption?.model ?? ""}` : model.id);
 
@@ -148,14 +201,15 @@ export function ModelCombobox({ value, onChange, models: given, defaultOption, i
           </Combobox.Clear>
         )}
       </div>
+      {uncovered && uncoveredNote}
       <Combobox.Portal>
         <Combobox.Positioner className="z-50 outline-none" sideOffset={4} align="start" collisionPadding={8}>
           <Combobox.Popup
             data-slot="combobox-content"
             aria-label="Models"
-            className="bg-popover text-popover-foreground data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95 data-[side=bottom]:slide-in-from-top-2 data-[side=top]:slide-in-from-bottom-2 flex w-(--anchor-width) max-w-(--available-width) min-w-80 origin-(--transform-origin) flex-col border shadow-md outline-none duration-100 dark:border-strong/40"
+            className="bg-popover text-popover-foreground data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95 data-[side=bottom]:slide-in-from-top-2 data-[side=top]:slide-in-from-bottom-2 flex max-h-(--available-height) w-(--anchor-width) max-w-(--available-width) min-w-80 origin-(--transform-origin) flex-col border shadow-md outline-none duration-100 dark:border-strong/40"
           >
-            <div className="flex items-center gap-2 border-b px-2.5">
+            <div className="flex shrink-0 items-center gap-2 border-b px-2.5">
               <Search className="text-muted-foreground size-3.5 shrink-0" aria-hidden="true" />
               <Combobox.Input
                 placeholder="Search, or paste a model id"
@@ -173,7 +227,7 @@ export function ModelCombobox({ value, onChange, models: given, defaultOption, i
               {(group: ModelGroup) => group.value === DEFAULT && defaultOption ? (
                 <Combobox.Group key={DEFAULT} items={group.items} className="mb-1 border-b pb-1 last:mb-0 last:border-b-0 last:pb-0">
                   <Combobox.Collection>
-                    {() => <DefaultRow key={DEFAULT} option={defaultOption} />}
+                    {() => <DefaultRow key={DEFAULT} option={defaultOption} status={defaultStatus} />}
                   </Combobox.Collection>
                 </Combobox.Group>
               ) : (
@@ -185,15 +239,25 @@ export function ModelCombobox({ value, onChange, models: given, defaultOption, i
                     {group.value === TYPED ? "Your id" : group.value}
                   </Combobox.GroupLabel>
                   <Combobox.Collection>
-                    {(model: Model) => <ModelRow key={model.id} model={model} typed={group.value === TYPED} />}
+                    {(model: Model) => {
+                      const typed = group.value === TYPED;
+                      const status = starterOnly && !typed && model.available
+                        ? isOwnModel(model, own) ? "Your key" : isStarterModel(model.id, effectiveBilling) ? "Starter credit" : "Paid credit or key"
+                        : undefined;
+                      return <ModelRow key={model.id} model={model} typed={typed} status={status} />;
+                    }}
                   </Combobox.Collection>
                 </Combobox.Group>
               )}
             </Combobox.List>
-            <div className="text-muted-foreground border-t px-3 py-2 text-xs/4">
-              Starter credit covers <span className="font-mono">azure/gpt-6-luna</span>; other models need credit or your own key.{" "}
-              <Link to="models" className="text-foreground underline underline-offset-4 whitespace-nowrap">Add a key</Link>
-            </div>
+            {starterOnly && (
+              <div className="text-muted-foreground shrink-0 border-t px-3 py-2 text-xs/4">
+                Starter credit covers <span className="text-foreground font-mono wrap-anywhere">{starterModel}</span>.{" "}
+                {allowAddCredit
+                  ? <><Link to="settings/billing?add=credit" className={FOOTER_LINK}>Add credit</Link> or <Link to="models" className={FOOTER_LINK}>add a model key</Link> for others.</>
+                  : <>Ask an admin to add credit, or <Link to="models" className={FOOTER_LINK}>add a model key</Link> for others.</>}
+              </div>
+            )}
           </Combobox.Popup>
         </Combobox.Positioner>
       </Combobox.Portal>
@@ -202,23 +266,33 @@ export function ModelCombobox({ value, onChange, models: given, defaultOption, i
 }
 
 /** "Account default" and, in mono on the right, the model it runs on today. */
-function DefaultRow({ option }: { option: DefaultOption }) {
+function DefaultRow({ option, status }: { option: DefaultOption; status?: StarterStatus }) {
   return (
     <Combobox.Item
       value={DEFAULT_ITEM}
       disabled={option.disabled}
-      className="data-disabled:text-muted-foreground data-disabled:cursor-not-allowed data-highlighted:bg-accent data-highlighted:text-accent-foreground grid min-h-8 cursor-default grid-cols-[0.875rem_minmax(0,1fr)] items-center gap-x-2 gap-y-0.5 px-2 py-1.5 text-[13px]/5 outline-none select-none sm:grid-cols-[0.875rem_minmax(0,1fr)_auto] sm:gap-y-2"
+      className={cn(
+        "data-disabled:text-muted-foreground data-disabled:cursor-not-allowed data-highlighted:bg-accent data-highlighted:text-accent-foreground grid min-h-8 cursor-default items-center gap-x-2 gap-y-0.5 px-2 py-1.5 text-[13px]/5 outline-none select-none",
+        status ? "grid-cols-[0.875rem_auto_minmax(0,1fr)]" : "grid-cols-[0.875rem_minmax(0,1fr)] sm:grid-cols-[0.875rem_minmax(0,1fr)_auto]",
+      )}
     >
       <Combobox.ItemIndicator className="flex items-center">
         <Check className="size-3.5" aria-hidden="true" />
       </Combobox.ItemIndicator>
       <span className="col-start-2 truncate">{option.label}</span>
-      <span className={cn("text-muted-foreground col-start-3 max-w-48 truncate text-xs/4 max-sm:col-start-2 max-sm:max-w-none", !option.note && "font-mono")}>{option.note ?? option.model}</span>
+      <span className={cn(
+        "text-muted-foreground col-start-3 truncate text-xs/4",
+        status ? "text-right" : "max-w-48 max-sm:col-start-2 max-sm:max-w-none",
+        !option.note && "font-mono",
+      )}>
+        {option.note ?? option.model}
+      </span>
+      {status && <span className={cn("col-start-2 col-span-2 text-xs/4", statusClass(status))}>{status}</span>}
     </Combobox.Item>
   );
 }
 
-function ModelRow({ model, typed }: { model: Model; typed: boolean }) {
+function ModelRow({ model, typed, status }: { model: Model; typed: boolean; status?: StarterStatus }) {
   // A null cost is either an OpenRouter pass-through model (which has pricingNote) or the account's own alias.
   const price = model.pricingNote ?? (model.cost ? formatPricePerMillion(model.cost) : "Your key");
   const prefix = model.modelId && model.id.endsWith(model.modelId) ? model.id.slice(0, model.id.length - model.modelId.length) : "";
@@ -231,12 +305,11 @@ function ModelRow({ model, typed }: { model: Model; typed: boolean }) {
       <Combobox.ItemIndicator className="flex items-center">
         <Check className="size-3.5" aria-hidden="true" />
       </Combobox.ItemIndicator>
-      <span className={cn("col-start-2 truncate font-mono", !model.available && "text-muted-foreground")}>
-        {prefix && <span className="text-muted-foreground">{prefix}</span>}
-        {model.modelId || model.id}
+      <span className={cn("col-start-2 truncate font-mono", !model.available || status === "Paid credit or key" ? "text-muted-foreground" : status && "text-foreground")}>
+        {status ? model.id : <>{prefix && <span className="text-muted-foreground">{prefix}</span>}{model.modelId || model.id}</>}
       </span>
       <span className="text-muted-foreground col-start-3 text-xs/4 whitespace-nowrap max-sm:col-start-2">
-        {typed ? "Use this id" : model.available ? price : unavailableLabel(model)}
+        {status ? <span className={statusClass(status)}>{status}</span> : typed ? "Use this id" : model.available ? price : unavailableLabel(model)}
       </span>
     </Combobox.Item>
   );

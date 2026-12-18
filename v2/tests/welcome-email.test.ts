@@ -23,11 +23,32 @@ import { cookieJar, ORIGIN, signUpWithProvider, startOnboardingStack, teamBrowse
 const EXPECTED_TEXT = [
   "Hey,",
   "",
-  "Thanks for signing up for camelRun. Here are the docs to get started: https://run.camelai.com/docs (or jump straight into the quickstart: https://camelai.com/docs/camelrun/quickstart).",
+  "Thanks for signing up for camelRun. Your account starts with $1 in starter credit on azure/gpt-6-luna, plus $5 for running time (~100 hours) when you use your own model key.",
   "",
-  "If you run into anything or want to talk through what you're building, just reply to this email. You can also grab time with me here: https://calendar.app.google/VhZUfhtgwCQg5RRC8.",
+  "Three quick ways to build your first agent in the console (https://run.camelai.com/console/):",
+  "- Browser: chat with an agent in Get started.",
+  "- Code or MCP: call it from curl, TypeScript, or Python, or connect Claude Code, Codex, or ChatGPT over MCP.",
+  "- Channels: connect Telegram, Slack, or email so an agent replies there.",
+  "",
+  "Prefer a walkthrough? Start with the quickstart (https://camelai.com/docs/camelrun/quickstart) or browse the docs (https://run.camelai.com/docs).",
+  "",
+  "What are you trying to build? If anything felt confusing or got in your way, just reply to this email — I read every one. You can also grab time on my calendar (https://calendar.app.google/VhZUfhtgwCQg5RRC8).",
   "",
   "Miguel",
+].join("\n");
+
+const EXPECTED_HTML = [
+  "<p>Hey,</p>",
+  "<p>Thanks for signing up for camelRun. Your account starts with $1 in starter credit on <code>azure/gpt-6-luna</code>, plus $5 for running time (~100 hours) when you use your own model key.</p>",
+  '<p>Three quick ways to build your first agent in <a href="https://run.camelai.com/console/">the console</a>:</p>',
+  "<ul>",
+  "<li><strong>Browser:</strong> chat with an agent in Get started.</li>",
+  "<li><strong>Code or MCP:</strong> call it from curl, TypeScript, or Python, or connect Claude Code, Codex, or ChatGPT over MCP.</li>",
+  "<li><strong>Channels:</strong> connect Telegram, Slack, or email so an agent replies there.</li>",
+  "</ul>",
+  '<p>Prefer a walkthrough? Start with the <a href="https://camelai.com/docs/camelrun/quickstart">quickstart</a> or browse the <a href="https://run.camelai.com/docs">docs</a>.</p>',
+  '<p>What are you trying to build? If anything felt confusing or got in your way, just reply to this email — I read every one. You can also <a href="https://calendar.app.google/VhZUfhtgwCQg5RRC8">grab time on my calendar</a>.</p>',
+  "<p>Miguel</p>",
 ].join("\n");
 
 test("welcome email constants and rendering match Miguel's approved copy", () => {
@@ -36,6 +57,7 @@ test("welcome email constants and rendering match Miguel's approved copy", () =>
   assert.deepEqual(WELCOME_EMAIL_FROM, { name: "Miguel Salinas", email: "miguel@mail.camelai.com" });
   assert.equal(WELCOME_EMAIL_REPLY_TO, "miguel@camelai.com");
   assert.deepEqual(WELCOME_EMAIL_LINKS, {
+    console: "https://run.camelai.com/console/",
     docs: "https://run.camelai.com/docs",
     quickstart: "https://camelai.com/docs/camelrun/quickstart",
     calendar: "https://calendar.app.google/VhZUfhtgwCQg5RRC8",
@@ -44,13 +66,9 @@ test("welcome email constants and rendering match Miguel's approved copy", () =>
   const rendered = renderWelcomeEmail();
   assert.equal(rendered.subject, "Welcome to camelRun");
   assert.equal(rendered.text, EXPECTED_TEXT);
-  assert.ok(!/<img\b/i.test(rendered.html), "no tracking images");
-  assert.ok(!/unsubscribe/i.test(rendered.html), "personal note without marketing boilerplate");
-  for (const url of Object.values(WELCOME_EMAIL_LINKS)) {
-    assert.ok(rendered.html.includes(`<a href="${url}">${url}</a>`), `expected clickable link for ${url}`);
-  }
-  assert.ok(rendered.html.includes("<p>Hey,</p>"));
-  assert.ok(rendered.html.includes("<p>Miguel</p>"));
+  assert.equal(rendered.html, EXPECTED_HTML, "plain personal HTML with no shared layout card");
+  assert.doesNotMatch(rendered.html, /<img\b|unsubscribe|discord/i);
+  assert.doesNotMatch(rendered.text, /unsubscribe|discord/i);
 
   const msg = welcomeEmailMessage("new.user@example.com");
   assert.equal(msg.to, "new.user@example.com");
@@ -59,6 +77,7 @@ test("welcome email constants and rendering match Miguel's approved copy", () =>
   assert.equal(msg.replyTo, "miguel@camelai.com");
   assert.equal(msg.subject, "Welcome to camelRun");
   assert.equal(msg.text, EXPECTED_TEXT);
+  assert.equal(msg.html, EXPECTED_HTML);
   assert.equal(msg.fromName, undefined);
 });
 
@@ -309,10 +328,7 @@ test("welcome email lifecycle in workerd (OAuth, password verify/reset, invites,
     assert.equal(msg.replyTo, "miguel@camelai.com");
     assert.equal(msg.fromName, undefined);
     assert.equal(msg.text, EXPECTED_TEXT);
-    for (const url of Object.values(WELCOME_EMAIL_LINKS)) {
-      assert.ok(msg.text.includes(url));
-      assert.ok(msg.html.includes(`href="${url}"`));
-    }
+    assert.equal(msg.html, EXPECTED_HTML);
   };
   const password = crypto.randomUUID();
   const teams = { "x-test-teams": "1" };

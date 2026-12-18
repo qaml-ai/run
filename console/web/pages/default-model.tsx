@@ -12,12 +12,13 @@ import { RefLink } from "@/components/ui/table";
 import { InfoTip } from "@/components/info-tip";
 import { ModelCombobox } from "@/components/model-combobox";
 import { SettingsSection } from "@/components/settings-section";
-import { api, ApiError, useApi, type AccountSettings, type AgentPage, type AgentSummary, type Me } from "@/lib/api";
+import { api, ApiError, useApi, type AccountSettings, type AgentPage, type AgentSummary, type Billing, type Me } from "@/lib/api";
+import { useBillingContext } from "@/lib/billing-context";
 import { FOLLOW_DEFAULT, followsDefault } from "@/lib/default-model";
 import { formatCount } from "@/lib/format";
 import { usePreview } from "@/lib/preview";
 import { Link } from "@/lib/router";
-import { providerName } from "@/lib/providers";
+import { canonicalKeyProvider, providerName } from "@/lib/providers";
 import { cn } from "@/lib/utils";
 
 /** Agents switched at once by the bulk switch. */
@@ -69,11 +70,17 @@ async function everyAgent(onProgress: (loaded: number, total: number) => void): 
  * for. A change applies from each agent's next run. A default that can't run says why and what fixes it, and nothing
  * offers to move more agents onto it. An account whose runtime hasn't updated yet can't set one, and says so.
  */
-export function DefaultModelSection({ onAddKey, onSaved }: {
+export function DefaultModelSection({ onAddKey, onSaved, billing, canAddCredit, ownProviders, creditNotice }: {
+  billing?: Billing;
+  canAddCredit?: boolean;
+  ownProviders?: ReadonlySet<string>;
+  creditNotice?: boolean;
   onAddKey: (provider: string) => void;
   onSaved?: (model: string) => void;
 }) {
   const preview = usePreview();
+  const context = useBillingContext();
+  const allowAddCredit = canAddCredit ?? context.canAddCredit;
   const settingsRes = useApi<AccountSettings>("/v2/settings");
   const me = useApi<Me>("/v2/me").data;
   const [draft, setDraft] = useState<string>();
@@ -152,6 +159,9 @@ export function DefaultModelSection({ onAddKey, onSaved }: {
                 <ModelCombobox
                   className="sm:max-w-md"
                   aria-label="Account default"
+                  billing={billing ?? context.billing}
+                  canAddCredit={allowAddCredit}
+                  ownProviders={ownProviders}
                   value={value}
                   clearable={false}
                   onChange={next => {
@@ -178,19 +188,19 @@ export function DefaultModelSection({ onAddKey, onSaved }: {
                 )}
                 {(error || dirty || saved || (!value && settings.starterCreditModel)) && (
                   <p role={error ? "alert" : "status"} className={cn("text-xs/4 sm:order-last sm:basis-full", error ? "text-destructive" : "text-muted-foreground")}>
-                    {statusText({ error, dirty, saved, following: counts?.followDefault ?? 0, target, starter: !value ? settings : undefined }, preview)}
+                    {statusText({ error, dirty, saved, following: counts?.followDefault ?? 0, target, starter: !value ? settings : undefined }, preview, allowAddCredit, creditNotice)}
                   </p>
                 )}
               </div>
               {cannotRun && (
                 <Warning action={
                   settings.defaultModelUnavailableReason === "starter_credit_only"
-                    ? <Button variant="outline" size="sm" render={<Link to="settings/billing" />}>Add credit</Button>
+                    ? allowAddCredit && !creditNotice && <Button variant="outline" size="sm" render={<Link to="settings/billing?add=credit" />}>Add credit</Button>
                     : needsKey(settings.defaultModelUnavailableReason)
-                      ? <Button variant="outline" size="sm" onClick={() => onAddKey(providerOf(current || settings.effectiveDefaultModel))}>Add {providerName(providerOf(current || settings.effectiveDefaultModel))} key</Button>
+                      ? <Button variant="outline" size="sm" onClick={() => onAddKey(canonicalKeyProvider(providerOf(current || settings.effectiveDefaultModel)))}>Add {providerName(providerOf(current || settings.effectiveDefaultModel))} key</Button>
                       : undefined
                 }>
-                  {unavailableText(current || settings.effectiveDefaultModel, settings.defaultModelUnavailableReason, settings.starterCreditModel, preview)}
+                  {unavailableText(current || settings.effectiveDefaultModel, settings.defaultModelUnavailableReason, settings.starterCreditModel, preview, allowAddCredit)}
                 </Warning>
               )}
             </div>
@@ -232,10 +242,10 @@ export function DefaultModelSection({ onAddKey, onSaved }: {
 const needsKey = (reason: Reason) => reason === undefined || reason === "no_tenant_key" || reason === "scope_excludes_platform";
 
 /** Why the default can't run and what fixes it, for the warning under the picker. */
-function unavailableText(model: string, reason: Reason, starterModel?: string, preview = false): ReactNode {
+function unavailableText(model: string, reason: Reason, starterModel?: string, preview = false, canAddCredit = true): ReactNode {
   const id = <Id>{model}</Id>;
   if (reason === "starter_credit_only") {
-    return <>Your starter credit only pays for {starterModel ? <Id>{starterModel}</Id> : "one model"}. {preview ? "Sessions" : "Agents"} that follow the default can't run on {id} until you add credit or a key.</>;
+    return <>Your starter credit only pays for {starterModel ? <Id>{starterModel}</Id> : "one model"}. {preview ? "Sessions" : "Agents"} that follow the default can't run on {id} until you {canAddCredit ? "add credit or a key" : "ask an admin to add credit or add a key"}.</>;
   }
   if (needsKey(reason)) {
     const name = providerName(providerOf(model));
@@ -251,7 +261,7 @@ function unavailableText(model: string, reason: Reason, starterModel?: string, p
 /** What a change does (with how many agents it moves), that it saved, why it didn't, or what starter credit means. */
 function statusText({ error, dirty, saved, following, target, starter }: {
   error?: string; dirty: boolean; saved: boolean; following: number; target: string; starter?: AccountSettings;
-}, preview = false): ReactNode {
+}, preview = false, canAddCredit = true, creditNotice = false): ReactNode {
   if (error) return error;
   if (dirty) {
     return following > 0
@@ -261,9 +271,11 @@ function statusText({ error, dirty, saved, following, target, starter }: {
   if (saved) return <span className="inline-flex items-center gap-1"><Check className="size-3.5" aria-hidden="true" />Saved. {preview ? "Sessions" : "Agents"} that follow the default use it from their next run.</span>;
   if (starter?.starterCreditModel) {
     if (starter.platformDefaultModel && starter.platformDefaultModel !== starter.starterCreditModel) {
-      return <>Your starter credit pays for <Id>{starter.starterCreditModel}</Id>, so that's what {preview ? "sessions" : "agents"} that follow the default run on. Once you add credit, they move to <Id>{starter.platformDefaultModel}</Id>.</>;
+      return <>Your starter credit pays for <Id>{starter.starterCreditModel}</Id>, so that's what {preview ? "sessions" : "agents"} that follow the default run on. Once {canAddCredit ? "you add" : "an admin adds"} credit, they move to <Id>{starter.platformDefaultModel}</Id>.</>;
     }
-    return <>Your starter credit pays for <Id>{starter.starterCreditModel}</Id>, which is the platform default. Add credit or a provider key to run other models.</>;
+    return <>Your starter credit pays for <Id>{starter.starterCreditModel}</Id>, which is the platform default.{!creditNotice && (canAddCredit
+      ? " Add credit or a provider key to run other models."
+      : " Ask an admin to add credit or add a provider key to run other models.")}</>;
   }
   return null;
 }

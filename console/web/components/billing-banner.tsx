@@ -17,6 +17,10 @@ export const LOW_DAYS = 7;
 /** The one model starter credit pays for when the API doesn't name it. */
 export const STARTER_MODEL = "azure/gpt-6-luna";
 
+export const starterModelOf = (billing?: Billing) => billing?.starterCreditModel ?? STARTER_MODEL;
+export const isStarterModel = (modelId: string | undefined, billing?: Billing) =>
+  modelId?.trim().toLowerCase() === starterModelOf(billing).toLowerCase();
+
 /** The recent spend is the average over at most this many full UTC days before today... */
 const RATE_DAYS = 7;
 /** ...and only once spending began at least this many full days ago: before that, it's too early to tell. */
@@ -198,7 +202,7 @@ export function BalanceAlert({ billing, hide, hideEmpty, canAddCredit = true }: 
         <AlertTitle>Your starter credit is running low</AlertTitle>
         <AlertDescription>
           <Money usd={starterCredit(billing)} /> left for agents on{" "}
-          <span className="font-mono">{billing.starterCreditModel ?? STARTER_MODEL}</span>
+          <span className="font-mono">{starterModelOf(billing)}</span>
           {days !== undefined && <>, {lasts(days)} at your recent spend</>}.{" "}
           {canAddCredit
             ? "Add credit to keep them running and use every included model."

@@ -258,7 +258,7 @@ export type SessionRun = RunMetadata & {
     modelTokensCostUsd: number; vmUsd: number; activeTimeUsd: number; toolCostUsd: number; reconciles: boolean;
   }) | null;
   nextResponseOffset?: number;
-  error: { code: string; message: string; providerError?: string; category?: ErrorCategory } | null;
+  error: { code: string; message: string; providerError?: string; category?: ErrorCategory; starterCreditModel?: string } | null;
 };
 export type SessionDetail = SessionLifecycle & {
   id: string; key: string; tenantId: string; agent: string | null; configHash: string;

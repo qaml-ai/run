@@ -420,7 +420,7 @@ describe("default model", () => {
   const picker = () => screen.queryAllByLabelText("Account default").find(element => element.tagName === "BUTTON");
 
   function renderDefault(settings: AccountSettings | (() => Response), options: {
-    agents?: AgentSummary[]; me?: Partial<Me>; refuse?: Record<string, string>; pageSize?: number;
+    agents?: AgentSummary[]; me?: Partial<Me>; canAddCredit?: boolean; refuse?: Record<string, string>; pageSize?: number;
   } = {}) {
     const writes: { method: string; path: string; body: unknown }[] = [];
     const pages: string[] = [];
@@ -454,7 +454,7 @@ describe("default model", () => {
       }
       throw new Error(`Unexpected request: ${method} ${path}`);
     }));
-    render(<ModelsPage />);
+    render(<ModelsPage canAddCredit={options.canAddCredit} />);
     return { writes, pages };
   }
 
@@ -543,7 +543,17 @@ describe("default model", () => {
     renderDefault({ ...platform, defaultModel: "openai/gpt-5", effectiveDefaultModel: "openai/gpt-5", starterCreditModel: "azure/gpt-6-luna", defaultModelAvailable: false, defaultModelUnavailableReason: "starter_credit_only" });
     const warning = await screen.findByText(/only pays for/);
     expect(warning.closest("p")?.textContent).toBe("Your starter credit only pays for azure/gpt-6-luna. Agents that follow the default can't run on openai/gpt-5 until you add credit or a key.");
-    expect(screen.getByRole("link", { name: "Add credit" }).getAttribute("href")).toBe("/console/settings/billing");
+    expect(screen.getByRole("link", { name: "Add credit" }).getAttribute("href")).toBe("/console/settings/billing?add=credit");
+  });
+
+  it("offers members an admin or key when the default needs paid credit", async () => {
+    renderDefault({
+      ...platform, defaultModel: "openai/gpt-5", effectiveDefaultModel: "openai/gpt-5", starterCreditModel: "azure/gpt-6-luna",
+      defaultModelAvailable: false, defaultModelUnavailableReason: "starter_credit_only",
+    }, { canAddCredit: false });
+    const warning = await screen.findByText(/only pays for/);
+    expect(warning.closest("p")?.textContent).toContain("ask an admin to add credit or add a key");
+    expect(screen.queryByRole("link", { name: "Add credit" })).toBeNull();
   });
 
   it("explains, without a picker, when the account can't set one yet", async () => {

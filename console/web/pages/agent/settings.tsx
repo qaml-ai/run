@@ -14,10 +14,11 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/component
 import { Input } from "@/components/ui/input";
 import { EmptyCell, RefLink } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
-import { ApiError, useApi, type AccountSettings, type AgentDetail } from "@/lib/api";
+import { ApiError, useApi, type AccountSettings, type AgentDetail, type Billing } from "@/lib/api";
+import { useBillingContext } from "@/lib/billing-context";
 import { FOLLOW_DEFAULT, useAccountDefault } from "@/lib/default-model";
 import { formatDate } from "@/lib/format";
-import { providerName } from "@/lib/providers";
+import { modelKeyLink, providerName } from "@/lib/providers";
 import { Link } from "@/lib/router";
 import { unlistedTools } from "@/lib/tools";
 import { branchName, cn } from "@/lib/utils";
@@ -32,8 +33,10 @@ const amountText = (value: number) => (Number.isInteger(value) ? String(value) :
  * The agent's own settings: what it's told, which model answers, what tools it has and how much its helper agents
  * may spend. One Save bar for all of them. Then the facts that don't change here, and the Danger zone.
  */
-export function AgentSettings({ agent, draft, onDraftChange, onSaved, onClear, onDelete }: {
+export function AgentSettings({ agent, billing, canAddCredit, draft, onDraftChange, onSaved, onClear, onDelete }: {
   agent: AgentDetail;
+  billing?: Billing;
+  canAddCredit?: boolean;
   draft: SettingsDraft;
   /** The agent page's state setter: saves reconcile against the latest draft, not the one they started from. */
   onDraftChange: Dispatch<SetStateAction<SettingsDraft>>;
@@ -41,6 +44,8 @@ export function AgentSettings({ agent, draft, onDraftChange, onSaved, onClear, o
   onClear: () => void;
   onDelete: () => void;
 }) {
+  const context = useBillingContext();
+  const allowAddCredit = canAddCredit ?? context.canAddCredit;
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string>();
   const [saved, setSaved] = useState(false);
@@ -69,6 +74,7 @@ export function AgentSettings({ agent, draft, onDraftChange, onSaved, onClear, o
 
   const instructions = draft.instructions ?? agent.instructions;
   const model = draft.model ?? agent.model;
+  const { href: addKeyHref } = modelKeyLink(model);
   const builtins = draft.builtins ?? agent.builtins;
   const spendLimit = draft.spendLimit ?? amountText(agent.spendLimitUsd);
 
@@ -134,6 +140,17 @@ export function AgentSettings({ agent, draft, onDraftChange, onSaved, onClear, o
             <div className="max-w-md">
               <ModelCombobox
                 id="settings-model"
+                billing={billing ?? context.billing}
+                canAddCredit={allowAddCredit}
+                keyScoped={!!scope}
+                uncoveredNote={
+                  <p className="text-muted-foreground mt-2 text-xs/4">
+                    Won't run on starter credit — {allowAddCredit
+                      ? <Link to="settings/billing?add=credit" className="text-foreground underline underline-offset-4">add credit</Link>
+                      : "ask an admin to add credit,"} or{" "}
+                    <Link to={addKeyHref} className="text-foreground whitespace-nowrap underline underline-offset-4">add a model key</Link>.
+                  </p>
+                }
                 value={model}
                 onChange={value => set({ model: value })}
                 models={scope ? scopedModels ?? [] : undefined}

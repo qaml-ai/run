@@ -1,10 +1,16 @@
 import "./use-old-console";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { ApiToken, Model, ProviderEntry } from "../web/lib/api";
+import type { AgentDetail, Billing, ApiToken, Model, ProviderEntry } from "../web/lib/api";
+import { BillingContext } from "../web/lib/billing-context";
+import { FOLLOW_DEFAULT } from "../web/lib/default-model";
+import { NewAgentSheet } from "../web/components/agent-new-sheet";
+import { BalanceAlert } from "../web/components/billing-banner";
+import { AgentSettings } from "../web/pages/agent/settings";
 import type { Role } from "../web/lib/team";
-import { PROVIDERS, providerName, secretLabel } from "../web/lib/providers";
+import { canonicalKeyProvider, keyProviders, PROVIDERS, providerName, secretLabel } from "../web/lib/providers";
 import { ModelCombobox } from "../web/components/model-combobox";
+import { DefinitionSheet } from "../web/pages/definitions";
 import { ModelsPage } from "../web/pages/models";
 import { tagsThatFit, TokensPage } from "../web/pages/tokens";
 import { samKey } from "./team-fixtures";
@@ -34,8 +40,13 @@ function renderTokens(tokens: ApiToken[], role: Role = "admin") {
   return fetch;
 }
 
-function renderModels(models: Model[], providers: ProviderEntry[] = [], connected = false, status = "") {
+function mockModels(models: Model[], providers: ProviderEntry[] = [], connected = false, status = "") {
   const fetch = vi.fn(async (path: string, init?: RequestInit) => {
+    if (path === "/console/v2/me") return json({ defaultModel: "azure/gpt-6-luna" });
+    if (path === "/console/v2/settings") return json({ platformDefaultModel: "azure/gpt-6-luna", defaultModelAvailable: true });
+    if (path === "/console/v2/definitions") return json({ definitions: [] });
+    if (path === "/console/v2/repos") return json({ repos: [] });
+    if (path === "/console/v3/models?limit=100" || path.startsWith("/console/v3/models?include=unavailable&keyScope=")) return json({ models, nextCursor: null });
     if (path === "/console/v2/providers") return json({ providers });
     if (path === "/console/v2/providers/context" && init?.method !== "PUT") return json({ oauth: { configured: true, connected, status } });
     if (path === "/console/v2/providers/context/oauth" && init?.method === "DELETE") {
@@ -47,6 +58,11 @@ function renderModels(models: Model[], providers: ProviderEntry[] = [], connecte
     throw new Error(`Unexpected request: ${init?.method} ${path}`);
   });
   vi.stubGlobal("fetch", fetch);
+  return fetch;
+}
+
+function renderModels(models: Model[], providers: ProviderEntry[] = [], connected = false, status = "") {
+  const fetch = mockModels(models, providers, connected, status);
   render(<ModelsPage />);
   return fetch;
 }
@@ -56,6 +72,7 @@ const writes = (fetch: ReturnType<typeof vi.fn>) =>
 
 afterEach(() => {
   cleanup();
+  history.replaceState(null, "", "/");
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -243,6 +260,15 @@ describe("API keys page copy", () => {
 });
 
 describe("provider keys", () => {
+  it("uses canonical dialog ids and matches both key aliases in either direction", () => {
+    expect(canonicalKeyProvider("google")).toBe("gemini");
+    expect(canonicalKeyProvider("openai-responses")).toBe("openai");
+    expect(canonicalKeyProvider(" Anthropic ")).toBe("anthropic");
+    for (const name of ["google", "gemini"]) expect(keyProviders(name)).toEqual(["gemini", "google"]);
+    for (const name of ["openai", "openai-responses"]) expect(keyProviders(name)).toEqual(["openai", "openai-responses"]);
+    expect(keyProviders("XAI")).toEqual(["xai"]);
+  });
+
   it("offers to reconnect Context.dev", async () => {
     renderModels([], [], false, "reconnect_required");
     expect(await screen.findByText(/Reconnect required/)).toBeTruthy();
@@ -374,5 +400,281 @@ describe("provider keys", () => {
     expect(within(alias).getByText("At cost via OpenRouter")).toBeTruthy();
     fireEvent.click(alias);
     expect(pick).toHaveBeenCalledWith("camelrun/deepseek-flash");
+  });
+});
+
+describe("starter credit on Models", () => {
+  const starter: Billing = {
+    balanceUsd: 0, starterCreditUsd: 0.75, starterCreditModel: "azure/gpt-6-luna",
+    monthlyCapUsd: 10, busyAgents: { busy: 0, limit: 2 }, usage: [],
+  };
+  const model = (provider: string, modelId: string, extra: Partial<Model> = {}): Model => ({
+    id: `${provider}/${modelId}`, provider, modelId, available: true, input: ["text"], cost: { input: 1, output: 2 }, ...extra,
+  });
+  const luna = model("azure", "gpt-6-luna");
+  const paid = model("anthropic", "claude-sonnet");
+  const free = model("openrouter", "example:free", { cost: { input: 0, output: 0 } });
+  const own = model("openai", "gpt-5");
+  const unavailable = model("xai", "grok", { available: false, unavailableReason: "no_tenant_key" });
+  const catalog = [unavailable, paid, free, own, luna];
+  const key: ProviderEntry = { provider: "openai", baseUrl: null, apiStyle: null, updatedAt: 1 };
+
+  it("uses the shell's balance, labels the empty key list and explains access in two paragraphs", async () => {
+    const fetch = mockModels(catalog);
+    render(<BillingContext value={{ billing: starter, canAddCredit: true }}><ModelsPage /></BillingContext>);
+    const notice = screen.getByRole("alert");
+    expect(notice.querySelector("[data-slot=alert-title]")?.textContent).toBe("Starter credit covers azure/gpt-6-luna");
+    expect(notice.querySelector("[data-slot=alert-description]")?.textContent)
+      .toBe("$0.75 left. Add credit for other models, or add a provider key below.");
+    expect(within(notice).getByRole("link", { name: "Add credit" }).getAttribute("href")).toBe("/console/settings/billing?add=credit");
+    expect((await screen.findByText(/^No keys yet/)).textContent).toBe("No keys yet.");
+    fireEvent.click(screen.getByRole("button", { name: "About access" }));
+    const first = await screen.findByText(/Other models need/);
+    expect([...first.parentElement!.querySelectorAll("p")].map(p => p.textContent)).toEqual([
+      "Starter credit covers azure/gpt-6-luna. Other models need paid credit or a provider key.",
+      "Your key: your provider bills you, and your credit pays only for running time.",
+    ]);
+    expect(fetch.mock.calls.filter(([path]) => path === "/console/v2/providers")).toHaveLength(1);
+    expect(fetch.mock.calls.some(([path]) => path === "/console/v2/billing")).toBe(false);
+  });
+
+  it("respects member and model overrides and leaves low credit to the balance notice", async () => {
+    mockModels(catalog);
+    const custom = { ...starter, starterCreditModel: paid.id };
+    const { rerender } = render(
+      <BillingContext value={{ billing: starter, canAddCredit: true }}>
+        <ModelsPage billing={custom} canAddCredit={false} />
+      </BillingContext>,
+    );
+    expect(screen.getByRole("alert").textContent).toContain("Starter credit covers anthropic/claude-sonnet");
+    expect(screen.getByRole("alert").textContent).toContain("$0.75 left. Ask an admin to add credit for other models, or add a provider key below.");
+    expect(screen.queryByRole("link", { name: "Add credit" })).toBeNull();
+    expect(within(await screen.findByRole("row", { name: /claude-sonnet/ })).getByRole("cell", { name: "Starter credit" })).toBeTruthy();
+    const low = { ...starter, starterCreditUsd: 0.1 };
+    rerender(<><BalanceAlert billing={low} /><ModelsPage billing={low} /></>);
+    await screen.findByText(/^No keys yet/);
+    expect(screen.getByRole("alert").textContent).toContain("Your starter credit is running low");
+    expect(screen.getAllByRole("link", { name: "Add credit" })).toHaveLength(1);
+  });
+
+  it("orders and filters ready, paid (including free OpenRouter), and unavailable models and opens the right key dialog", async () => {
+    mockModels(catalog, [key]);
+    render(<ModelsPage billing={starter} />);
+    const list = within(screen.getByRole("region", { name: "Prices and access" }));
+    await list.findByText(own.id);
+    const ids = () => list.getAllByRole("button", { name: /^Copy / }).map(button => button.getAttribute("aria-label")?.slice(5));
+    expect(list.getByRole("button", { name: "With credit", pressed: true })).toBeTruthy();
+    expect(ids()).toEqual([luna.id, own.id, paid.id, free.id]);
+    const access = (id: string) => within(list.getByText(id).closest("tr")!).getAllByRole("cell").at(-1)!;
+    expect(access(luna.id).textContent).toBe("Starter credit");
+    expect(access(own.id).textContent).toBe("Your key");
+    expect(access(free.id).textContent).toBe("Paid credit or key · Add key");
+    fireEvent.click(list.getByRole("button", { name: "Ready now" }));
+    expect(ids()).toEqual([luna.id, own.id]);
+    fireEvent.click(list.getByRole("button", { name: "All" }));
+    expect(ids()).toEqual([luna.id, own.id, paid.id, free.id, unavailable.id]);
+    expect(access(unavailable.id).textContent).toContain("Needs your key");
+    fireEvent.click(list.getByRole("button", { name: "With credit" }));
+    expect(access(paid.id).textContent).toBe("Paid credit or key · Add key");
+    fireEvent.click(within(access(paid.id)).getByRole("button", { name: "Add key" }));
+    expect(await screen.findByRole("dialog", { name: "Add Anthropic key" })).toBeTruthy();
+  });
+
+  const google = model("google", "gemini-3.5-pro");
+
+  it.each([true, false])("opens Google Gemini from a Google row (available %s)", async available => {
+    mockModels([{ ...google, available }]);
+    render(<ModelsPage billing={starter} />);
+    if (!available) fireEvent.click(screen.getByRole("button", { name: "All" }));
+    const row = within((await screen.findByText(google.id)).closest("tr")!);
+    const access = row.getAllByRole("cell").at(-1)!;
+    expect(access.textContent).toBe((available ? "Paid credit or key" : "Needs your key") + " · Add key");
+    fireEvent.click(within(access).getByRole("button", { name: "Add key" }));
+    expect(await screen.findByRole("dialog", { name: "Add Google Gemini key" })).toBeTruthy();
+  });
+
+  it("canonicalizes ?addKey=google and keeps unrelated URL state", async () => {
+    history.replaceState(null, "", "/console/models?addKey=google&source=chat#keys");
+    renderModels([google]);
+    expect(await screen.findByRole("dialog", { name: "Add Google Gemini key" })).toBeTruthy();
+    expect(location.search + location.hash).toBe("?source=chat#keys");
+  });
+
+  it("recognizes a Gemini key on Google rows and removes starter UI when the balance is funded", async () => {
+    mockModels([google, luna], [{ ...key, provider: "gemini" }]);
+    const view = render(<ModelsPage billing={starter} />);
+    fireEvent.click(screen.getByRole("button", { name: "Ready now" }));
+    const row = within((await screen.findByText(google.id)).closest("tr")!);
+    expect(row.getByRole("cell", { name: "Your key" })).toBeTruthy();
+    expect(row.queryByRole("button", { name: "Add key" })).toBeNull();
+    view.rerender(<ModelsPage billing={{ ...starter, balanceUsd: 1 }} />);
+    expect(screen.queryByText(/Starter credit/)).toBeNull();
+    expect(screen.getByRole("button", { name: "Available", pressed: true })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Ready now" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "With credit" })).toBeNull();
+    expect(screen.queryByRole("link", { name: "Add credit" })).toBeNull();
+  });
+
+  it("uses a Gemini key for google models in the picker too", async () => {
+    render(<ModelCombobox value={google.id} onChange={vi.fn()} models={[google]} billing={starter}
+      ownProviders={new Set(["gemini"])} aria-label="Model" uncoveredNote={<p>Uncovered</p>} />);
+    expect(screen.queryByText("Uncovered")).toBeNull();
+    fireEvent.click(screen.getByRole("combobox", { name: "Model" }));
+    expect((await screen.findByRole("option")).textContent).toBe(google.id + "Your key");
+  });
+
+  it("gives the next filter to try for each empty search", async () => {
+    mockModels(catalog);
+    render(<ModelsPage billing={starter} />);
+    await screen.findByText(paid.id);
+    fireEvent.change(screen.getByLabelText("Search models"), { target: { value: "no-such-model" } });
+    expect(screen.getByText("No model matching With credit. Try All, or another provider.")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Ready now" }));
+    expect(screen.getByText("No model ready right now matches. Try With credit or All, or add a provider key.")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "All" }));
+    expect(screen.getByText("No model matches. Try another search or provider.")).toBeTruthy();
+  });
+
+  it("consumes only addKey on mount and on navigation, ignoring unknown providers", async () => {
+    history.replaceState({ consoleIndex: 2 }, "", "/console/models?addKey=anthropic&keep=1#keys");
+    renderModels(catalog);
+    expect(await screen.findByRole("dialog", { name: "Add Anthropic key" })).toBeTruthy();
+    expect(location.search + location.hash).toBe("?keep=1#keys");
+    expect(history.state).toEqual({ consoleIndex: 2 });
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    history.replaceState(null, "", "/console/models?addKey=unknown");
+    act(() => { dispatchEvent(new PopStateEvent("popstate")); });
+    await waitFor(() => expect(location.search).toBe(""));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    history.replaceState(null, "", "/console/models?addKey=openai");
+    act(() => { dispatchEvent(new PopStateEvent("popstate")); });
+    expect(await screen.findByRole("dialog", { name: "Add OpenAI key" })).toBeTruthy();
+    expect(location.search).toBe("");
+  });
+
+  it("keeps the default and ready providers first, and lets an admin select a paid model", async () => {
+    const fetch = mockModels(catalog);
+    const pick = vi.fn();
+    render(<ModelCombobox value="" onChange={pick} models={[...catalog, model("azure", "another")]} billing={starter}
+      ownProviders={new Set(["openai"])} defaultOption={{ label: "Account default", model: luna.id, value: "" }} aria-label="Model" />);
+    fireEvent.click(screen.getByRole("combobox", { name: "Model" }));
+    const options = await screen.findAllByRole("option");
+    expect(options[0].textContent).toContain("Account default");
+    expect(options[0].textContent).toContain(luna.id);
+    expect(within(options[0]).getByText("Starter credit")).toBeTruthy();
+    expect(options.slice(1).map(option => option.textContent)).toEqual([
+      luna.id + "Starter credit", "azure/anotherPaid credit or key", own.id + "Your key",
+      paid.id + "Paid credit or key", free.id + "Paid credit or key", unavailable.id + "Needs your key",
+    ]);
+    const link = screen.getByRole("link", { name: "Add credit" });
+    expect(link.getAttribute("href")).toBe("/console/settings/billing?add=credit");
+    expect(link.parentElement?.textContent).toBe("Starter credit covers azure/gpt-6-luna. Add credit or add a model key for others.");
+    expect(screen.getByRole("link", { name: "add a model key" }).getAttribute("href")).toBe("/console/models");
+    fireEvent.click(options[4]);
+    expect(pick).toHaveBeenCalledWith(paid.id);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("looks up keys only for starter accounts and gives members the model key link", async () => {
+    const fetch = mockModels(catalog, [key]);
+    render(<BillingContext value={{ billing: starter, canAddCredit: false }}>
+      <ModelCombobox value="" onChange={vi.fn()} models={catalog} aria-label="Model"
+        defaultOption={{ label: "Account default", model: own.id, value: "" }} />
+    </BillingContext>);
+    fireEvent.click(screen.getByRole("combobox", { name: "Model" }));
+    const option = await screen.findByRole("option", { name: /^Account default/ });
+    expect(await within(option).findByText("Your key")).toBeTruthy();
+    expect(option.textContent).toContain(own.id);
+    expect(screen.getByRole("link", { name: "add a model key" }).parentElement?.textContent)
+      .toBe("Starter credit covers azure/gpt-6-luna. Ask an admin to add credit, or add a model key for others.");
+    expect(screen.queryByRole("link", { name: "Add credit" })).toBeNull();
+    expect(fetch.mock.calls.map(([path]) => path)).toEqual(["/console/v2/providers"]);
+  });
+
+  it("distinguishes an own alias from an OpenRouter pass-through and marks an uncovered account default", async () => {
+    const alias = model("custom", "house", { cost: null });
+    const passThrough = model("openrouter", "test/model", { cost: null, pricingNote: "At cost via OpenRouter" });
+    render(<ModelCombobox value="" onChange={vi.fn()} models={[alias, passThrough]} billing={starter}
+      ownProviders={new Set<string>()} defaultOption={{ label: "Account default", model: passThrough.id, value: "" }} aria-label="Model" />);
+    fireEvent.click(screen.getByRole("combobox", { name: "Model" }));
+    const options = await screen.findAllByRole("option");
+    expect(within(options[0]).getByText("Paid credit or key")).toBeTruthy();
+    expect(within(options[1]).getByText("Your key")).toBeTruthy();
+    expect(within(options[2]).getByText("Paid credit or key")).toBeTruthy();
+  });
+
+  it.each([
+    { name: "outside Console", billing: undefined, keyScoped: false },
+    { name: "funded", billing: { ...starter, balanceUsd: 5 }, keyScoped: false },
+    { name: "in a model key set", billing: starter, keyScoped: true },
+  ])("keeps prices and skips the footer and provider request when $name", async ({ billing, keyScoped }) => {
+    const fetch = mockModels(catalog);
+    render(<ModelCombobox value="" onChange={vi.fn()} models={[paid]} aria-label="Model" billing={billing} keyScoped={keyScoped} />);
+    fireEvent.click(screen.getByRole("combobox", { name: "Model" }));
+    expect((await screen.findByRole("option")).textContent).toContain("$1 / $2 per 1M");
+    expect(screen.queryByText(/Starter credit covers/)).toBeNull();
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("warns under the new agent picker only for an explicit uncovered choice, without blocking creation", async () => {
+    mockModels(catalog, [key]);
+    render(<NewAgentSheet open onOpenChange={vi.fn()} billing={starter} />);
+    const picker = screen.getByLabelText("Model");
+    const warning = /^Won't run on starter credit/;
+    expect(screen.queryByText(warning)).toBeNull();
+    fireEvent.click(picker);
+    fireEvent.click(await screen.findByRole("option", { name: /claude-sonnet/ }));
+    expect((await screen.findByText(warning)).textContent)
+      .toBe("Won't run on starter credit — add credit or a model key after creating, or use Account default (azure/gpt-6-luna).");
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Create agent" }).disabled).toBe(false);
+    fireEvent.click(picker);
+    fireEvent.click(await screen.findByRole("option", { name: /gpt-5/ }));
+    expect(screen.queryByText(warning)).toBeNull();
+  });
+
+  it.each(["creating", "saving"])("gives a member the admin instruction after %s", async after => {
+    mockModels(catalog);
+    render(
+      <BillingContext value={{ billing: starter, canAddCredit: false }}>
+        {after === "creating"
+          ? <NewAgentSheet open onOpenChange={vi.fn()} />
+          : <DefinitionSheet editing={{ mode: "new" }} definitions={[]} onEdit={vi.fn()} onClose={vi.fn()} onSaved={vi.fn()} />}
+      </BillingContext>,
+    );
+    fireEvent.click(screen.getByLabelText("Model"));
+    fireEvent.click(await screen.findByRole("option", { name: /claude-sonnet/ }));
+    const warning = await screen.findByText(/^Won't run on starter credit/);
+    expect(warning.textContent).toBe(
+      `Won't run on starter credit — ask an admin to add credit or add a model key after ${after}, or use Account default (azure/gpt-6-luna).`,
+    );
+    expect(within(warning).getByText(luna.id).className).toContain("whitespace-nowrap");
+    expect(screen.queryByRole("link", { name: "Add credit" })).toBeNull();
+  });
+
+  it("warns for an uncovered model in agent settings and skips the warning in a model key set", async () => {
+    mockModels(catalog, [key]);
+    const agent: AgentDetail = {
+      id: "agt_1", key: "example", tenantId: "t", model: FOLLOW_DEFAULT, instructions: "", tools: [], mcpServers: [], builtins: [],
+      queue: { mode: "each", windowMs: 0 }, repoId: null, lineage: null, branch: "refs/heads/main", spendLimitUsd: 5,
+      idleTtlSeconds: 60, dreaming: { enabled: false, idleSeconds: 600 }, status: "idle", activeRunId: null, messageCount: 0,
+      lastRun: null, createdAt: 1, updatedAt: 1,
+    };
+    const props = { billing: starter, onDraftChange: vi.fn(), onClear: vi.fn(), onDelete: vi.fn(), onSaved: async () => {} };
+    const { rerender } = render(<AgentSettings {...props} agent={agent} draft={{ model: paid.id }} />);
+    const warning = /^Won't run on starter credit/;
+    expect((await screen.findByText(warning)).textContent)
+      .toBe("Won't run on starter credit — add credit or add a model key.");
+    const note = within(screen.getByText(warning));
+    expect(note.getByRole("link", { name: "add credit" }).getAttribute("href")).toBe("/console/settings/billing?add=credit");
+    expect(note.getByRole("link", { name: "add a model key" }).getAttribute("href")).toBe("/console/models?addKey=anthropic");
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Save changes" }).disabled).toBe(false);
+    rerender(<AgentSettings {...props} agent={agent} canAddCredit={false} draft={{ model: google.id }} />);
+    const member = screen.getByText(warning);
+    expect(member.textContent).toBe("Won't run on starter credit — ask an admin to add credit, or add a model key.");
+    expect(within(member).getByRole("link").getAttribute("href")).toBe("/console/models?addKey=gemini");
+    rerender(<AgentSettings {...props} agent={agent} draft={{ model: own.id }} />);
+    expect(screen.queryByText(warning)).toBeNull();
+    rerender(<AgentSettings {...props} agent={{ ...agent, keyScope: "customer" }} draft={{ model: paid.id }} />);
+    expect(screen.queryByText(warning)).toBeNull();
   });
 });

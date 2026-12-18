@@ -612,6 +612,11 @@ async function cancelRun(sessionId: string, runId: string) {
   return sparseSessionRun(await request<Wire.RunRecord>(cancelPath(sessionId, runId), undefined, { method: "POST" }));
 }
 
+function setSessionModel(sessionId: string, model: string, expectedModel?: string) {
+  const body = { model, ...(expectedModel ? { expectedModel } : {}) };
+  return request<{ model: string; changed?: boolean }>(agentPath(sessionId, "model"), undefined, { method: "PATCH", body });
+}
+
 async function sendMessage(sessionId: string, text: string) {
   const body: Wire.StartRun = { prompt: text, wait: false };
   return sparseSessionRun(await request<Wire.RunRecord>(agentPath(sessionId, "runs"), undefined, { body }));
@@ -740,7 +745,7 @@ export const v2Api: ConsoleApi = {
   listIssues, sql, literal, timeFilter, listSteps, isAnalyticsUnavailable,
   listAdmissionEvents, summarizeAdmission,
   listPeople, getPerson, listGoals, getGoal, listEvents, listAgents, getAgent, listSessions, getSession, useSessionIndex,
-  getSessionHistory, listSessionRuns, listPendingInputs, answerInput, cancelRun, sendMessage,
+  getSessionHistory, listSessionRuns, listPendingInputs, answerInput, cancelRun, sendMessage, setSessionModel,
   followSession, listSessionEvents, listSessionSchedules,
   listExperiments, getExperiment, getExperimentResults, getMe, getLimits, getBudget, listModels,
   modelCatalog: (query, signal) => request(withQuery(API.models, query), signal),

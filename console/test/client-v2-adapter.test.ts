@@ -840,9 +840,18 @@ it("lists models by text, keeping only the product fields", async () => {
 });
 
 const {
-  getSessionHistory, listSessionRuns, listPendingInputs, answerInput, cancelRun, sendMessage,
+  getSessionHistory, listSessionRuns, listPendingInputs, answerInput, cancelRun, sendMessage, setSessionModel,
   followSession, listSessionEvents, listSessionSchedules,
 } = v2Api;
+it.each([undefined, "camelrun/default"])("changes the session model with expected model %s", async expectedModel => {
+  const model = "azure/gpt-6-luna";
+  reply({ model, changed: true });
+  expect(await setSessionModel(sessionKey, model, expectedModel)).toEqual({ model, changed: true });
+  const patch = last(sessionPath + "/model");
+  expect(patch.method).toBe("PATCH");
+  expect(JSON.parse(String(patch.body))).toStrictEqual(expectedModel ? { model, expectedModel } : { model });
+});
+
 const sessionKey = "case/50%2F";
 const sessionPath = "agents/case%2F50%252F";
 const paused = {

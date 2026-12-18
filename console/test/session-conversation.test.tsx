@@ -1,6 +1,8 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { BillingContext } from "@/lib/billing-context";
+import { ApiError } from "@/lib/client/request";
 import type { Message, PersonDetail, Run, SessionDetail, SessionRun, SessionSchedule } from "@/lib/client/types";
 import { navigate } from "@/lib/router";
 import { SentRunScope, sentRunScope } from "@/pages/sessions/session/sent-runs";
@@ -18,12 +20,14 @@ const state = vi.hoisted(() => ({
   last7: undefined as { runs: number; spend: number } | undefined,
   calls: { loadEarlier: 0, reloadHistory: 0, reloadRuns: 0, person: [] as (string | undefined)[] },
 }));
+const setSessionModel = vi.hoisted(() => vi.fn());
+const getSession = vi.hoisted(() => vi.fn());
 const sendMessage = vi.hoisted(() => vi.fn());
 const openDrawer = vi.hoisted(() => vi.fn());
 
 vi.mock("@/lib/client/api", () => import("./finish-sessions-api"));
 vi.mock("@/lib/client/sessions", () => ({
-  sendMessage,
+  sendMessage, setSessionModel, getSession,
   useSessionHistory: () => ({
     messages: state.history.messages, loading: state.history.loading, hasEarlier: state.history.hasEarlier,
     error: state.history.error,
@@ -106,6 +110,8 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   sendMessage.mockReset();
+  setSessionModel.mockReset();
+  getSession.mockReset();
   localStorage.removeItem(storageKey);
   openDrawer.mockReset();
   history.replaceState(null, "", "/console/");
@@ -527,4 +533,127 @@ it("describes a job's schedule instead of a person", () => {
   expect(rail.getByText("Every day at 2:00 AM UTC")).toBeTruthy();
   expect(within(runSection("r1")).queryByText("Ben")).toBeNull();
   expect(state.calls.person.every(id => id === undefined)).toBe(true);
+});
+
+const starterModel = "azure/gpt-6-luna";
+const starter = {
+  balanceUsd: 0, starterCreditUsd: 1, starterCreditModel: starterModel,
+  monthlyCapUsd: 10, busyAgents: { busy: 0, limit: 2 }, usage: [],
+};
+const creditError = { code: "insufficient_credits", message: "Tenant needs BYOK or a provider key." };
+const failedCreditRun: SessionRun = { ...records[0], status: "failed", error: creditError };
+
+function showCredit({ model = "anthropic/claude-fable-5-2", billing = starter, canAddCredit = true } = {}) {
+  const onSent = vi.fn(), onModelSwitched = vi.fn(), reloadBilling = vi.fn();
+  render(
+    <BillingContext value={{ billing, canAddCredit, reloadBilling }}>
+      <SentRunScope value={scope}>
+        {conversation({ session: { ...session, model }, onSent, onModelSwitched })}
+      </SentRunScope>
+    </BillingContext>,
+  );
+  const box = screen.getByRole<HTMLTextAreaElement>("textbox");
+  return { box, onSent, onModelSwitched, reloadBilling };
+}
+
+it("switches a rejected message to the starter model and resends it once, remembering its new run", async () => {
+  sendMessage.mockRejectedValueOnce(new ApiError(402, creditError.message, creditError.code))
+    .mockResolvedValueOnce({ id: "r3", startedAt: today });
+  setSessionModel.mockResolvedValue({ model: starterModel, changed: true });
+  const { box, onSent, onModelSwitched, reloadBilling } = showCredit();
+  const prompt = "Check my order.\nThen tell me when it arrives.";
+  fireEvent.change(box, { target: { value: prompt } });
+  fireEvent.submit(box.closest("form")!);
+  const alert = await screen.findByRole("alert");
+  expect(box.value).toBe(prompt);
+  expect(alert.textContent).toContain("anthropic/claude-fable-5-2 needs paid credit or your own model key");
+  expect(alert.textContent).toContain("Switch this session to it, add credit, or add an Anthropic key.");
+  expect(within(alert).getByRole("link", { name: "add an Anthropic key" }).getAttribute("href")).toBe("/console/models?addKey=anthropic");
+  expect(within(alert).getByRole("link", { name: "Add credit" }).getAttribute("href")).toBe("/console/settings/billing?add=credit");
+  expect(within(alert).queryByRole("link", { name: "Open run" })).toBeNull();
+  fireEvent.click(within(alert).getByRole("button", { name: "Switch & retry" }));
+  await waitFor(() => expect(onSent).toHaveBeenCalledWith("r3"));
+  expect(setSessionModel.mock.calls).toEqual([["s1", starterModel, "anthropic/claude-fable-5-2"]]);
+  expect(sendMessage.mock.calls).toEqual([["s1", prompt], ["s1", prompt]]);
+  expect(setSessionModel.mock.invocationCallOrder[0]).toBeLessThan(sendMessage.mock.invocationCallOrder[1]);
+  expect(localStorage.getItem(storageKey)).toBe('["r3"]');
+  expect(box.value).toBe("");
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(onModelSwitched).toHaveBeenCalledOnce();
+  expect(reloadBilling).toHaveBeenCalledOnce();
+});
+
+it("retries the persisted failed run's prompt for a member, leaving a different draft alone", async () => {
+  state.records = [failedCreditRun];
+  state.history.messages = [...messages, msg(12, "other", "user", today + 70_000, { text: "Later question" })];
+  const { box, onSent } = showCredit({ model: "google/gemini-3.5-pro", canAddCredit: false });
+  const alert = screen.getByRole("alert");
+  // The v3 turn footer above the alert already renders "Open run", so the alert omits a duplicate button.
+  expect(within(alert).queryByRole("link", { name: "Open run" })).toBeNull();
+  expect(within(alert).getByRole("link", { name: "add a Google Gemini key" }).getAttribute("href")).toBe("/console/models?addKey=gemini");
+  expect(within(alert).queryByRole("link", { name: "Add credit" })).toBeNull();
+  expect(alert.textContent).toContain("ask an admin to add credit");
+  fireEvent.change(box, { target: { value: "A new draft" } });
+  sendMessage.mockResolvedValue({ id: "r3", startedAt: today });
+  fireEvent.click(within(alert).getByRole("button", { name: "Switch & retry" }));
+  await waitFor(() => expect(onSent).toHaveBeenCalledWith("r3"));
+  expect(setSessionModel).toHaveBeenCalledWith("s1", starterModel, "google/gemini-3.5-pro");
+  expect(sendMessage.mock.calls).toEqual([["s1", "Any news?"]]);
+  expect(box.value).toBe("A new draft");
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+it("prioritizes a synchronous 402 and its starter hint over the previous failed run", async () => {
+  state.records = [failedCreditRun];
+  sendMessage.mockRejectedValueOnce(new ApiError(402, "Out of credit", undefined, undefined, undefined, "azure/custom"))
+    .mockResolvedValueOnce({ id: "retry", startedAt: today });
+  const { box, onSent } = showCredit({ model: "camelrun/default" });
+  fireEvent.change(box, { target: { value: "New prompt" } });
+  fireEvent.submit(box.closest("form")!);
+  await screen.findByText("azure/custom");
+  expect(screen.getAllByRole("alert")).toHaveLength(1);
+  fireEvent.click(screen.getByRole("button", { name: "Switch & retry" }));
+  await waitFor(() => expect(onSent).toHaveBeenCalledWith("retry"));
+  expect(setSessionModel).toHaveBeenCalledWith("s1", "azure/custom", "camelrun/default");
+  expect(sendMessage).toHaveBeenLastCalledWith("s1", "New prompt");
+});
+
+it.each([starterModel, "openai/gpt-5"])("checks the model after a conflict before resending on %s", async current => {
+  state.records = [failedCreditRun];
+  setSessionModel.mockRejectedValueOnce(new ApiError(409, "Changed", "model_changed"));
+  getSession.mockResolvedValueOnce({ model: current });
+  sendMessage.mockResolvedValueOnce({ id: "new", startedAt: today });
+  const { onModelSwitched } = showCredit();
+  fireEvent.click(screen.getByRole("button", { name: "Switch & retry" }));
+  await waitFor(() => expect(onModelSwitched).toHaveBeenCalledOnce());
+  expect(getSession).toHaveBeenCalledWith("s1");
+  if (current === starterModel) {
+    expect(sendMessage).toHaveBeenCalledWith("s1", "Any news?");
+  } else {
+    expect(screen.getByText(/The session changed/)).toBeTruthy();
+    expect(sendMessage).not.toHaveBeenCalled();
+  }
+});
+
+it("keeps the draft on a generic 402 and replaces duplicate checkout instructions for a member", async () => {
+  sendMessage.mockRejectedValueOnce(new ApiError(402, "Out of credit. Please add credit to continue."));
+  const { box } = showCredit({ model: "openai-responses/gpt-5", billing: { ...starter, balanceUsd: 1 }, canAddCredit: false });
+  fireEvent.change(box, { target: { value: "Do not lose this" } });
+  fireEvent.submit(box.closest("form")!);
+  const alert = await screen.findByRole("alert");
+  expect(alert.textContent).toBe("Out of creditAsk an admin to add credit, or add an OpenAI key to keep running.");
+  expect(within(alert).getByRole("link").getAttribute("href")).toBe("/console/models?addKey=openai");
+  expect(box.value).toBe("Do not lose this");
+  expect(setSessionModel).not.toHaveBeenCalled();
+});
+
+it("sanitizes the summary without a switch when starter credit cannot help", () => {
+  state.records = [failedCreditRun];
+  showCredit({ model: starterModel, canAddCredit: false });
+  const alert = screen.getByRole("alert");
+  expect(within(alert).getByText("Out of credit")).toBeTruthy();
+  expect(alert.textContent).toContain("Account needs your own model key or a model key.");
+  expect(alert.textContent).toContain("Ask an admin to add credit, or add an Azure key to keep running.");
+  expect(within(alert).queryByRole("button")).toBeNull();
+  expect(screen.queryByRole("link", { name: "Add credit" })).toBeNull();
 });

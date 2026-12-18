@@ -58,5 +58,25 @@ export const secretLabel = (id: string) =>
  * The providers whose key a model of `provider` runs on: its own, plus the older names the worker still reads for it
  * (a `google` key for Gemini, an `openai-responses` key for OpenAI).
  */
-export const keyProviders = (provider: string): string[] =>
-  provider === "gemini" ? ["gemini", "google"] : provider === "openai" ? ["openai", "openai-responses"] : [provider];
+export function keyProviders(provider: string): string[] {
+  switch (canonicalKeyProvider(provider)) {
+    case "gemini": return ["gemini", "google"];
+    case "openai": return ["openai", "openai-responses"];
+    default: return [provider.toLowerCase()];
+  }
+}
+
+/** The provider id the Add key dialog accepts for a model's provider. */
+export function canonicalKeyProvider(provider: string): string {
+  const id = provider.trim().toLowerCase();
+  return id === "google" ? "gemini" : id === "openai-responses" ? "openai" : id;
+}
+
+export const configurable = (provider: string) => PROVIDERS.some(entry => entry.id === provider);
+
+export function modelKeyLink(model?: string) {
+  const provider = canonicalKeyProvider(model?.split("/")[0] ?? "");
+  return configurable(provider)
+    ? { href: `models?addKey=${encodeURIComponent(provider)}`, name: providerName(provider) }
+    : { href: "models" };
+}

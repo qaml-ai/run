@@ -1,11 +1,13 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { ErrorAlert } from "@/components/common";
 import { InlineLink } from "@/components/obs/inline-link";
+import { useBillingContext } from "@/lib/billing-context";
 import { usePersonSessions, useSessionHistory, useSessionRuns, useSessionTotals } from "@/lib/client/sessions";
 import type { Message, Run, RunStatus, SessionDetail, SessionRun, SessionSchedule } from "@/lib/client/types";
 import { navigate } from "@/lib/router";
 import { formatDayLabel } from "@/lib/time-words";
 import { cn } from "@/lib/utils";
+import { isCreditErrorCode } from "@/pages/agent/errors";
 import { runAnchor } from "@/pages/sessions/links";
 import { groupConversation, personFullName, personName, type Block } from "@/pages/sessions/model";
 import { RunsCalendar } from "./conversation/calendar";
@@ -46,14 +48,16 @@ export type SessionConversationProps = {
   refreshKey: number;
   /** The composer started a run: the page reads its live state again. */
   onSent: (runId: string) => void;
+  onModelSwitched?: () => void;
 };
 
 const ENDED = new Set<RunStatus>(["completed", "failed", "cancelled"]);
 type GroupRun = Run & { inputs?: SessionRun["inputs"] };
 
 export function SessionConversation({
-  session, job, schedules, liveRunId, liveKind = "running", waiting, onSeeLive, records, sent: mine, refreshKey, onSent,
+  session, job, schedules, liveRunId, liveKind = "running", waiting, onSeeLive, records, sent: mine, refreshKey, onSent, onModelSwitched,
 }: SessionConversationProps) {
+  const billingContext = useBillingContext();
   const history = useSessionHistory(session.id);
   const index = useSessionRuns(session.id, session.createdAt);
   const totals = useSessionTotals(session.id, session.createdAt);
@@ -97,6 +101,12 @@ export function SessionConversation({
     const { runId, text, at } = justSent;
     return [...read, { seq: Number.MAX_SAFE_INTEGER, runId, role: "user" as const, at, text }];
   }, [history.messages, history.hasEarlier, justSent, sentInHistory]);
+  const latest = records.data?.[0];
+  const failed = !liveRunId && latest?.status === "failed" && isCreditErrorCode(latest.error?.code) ? latest : undefined;
+  // A just-sent message can precede history. Older histories may omit the run id.
+  const prompt = failed && (shown.findLast(message => message.role === "user" && message.runId === failed.id)?.text
+    ?? shown.findLast(message => message.role === "user")?.text);
+
   const { blocks, liveOmitted } = useMemo(
     () => groupConversation(shown, groupRuns, hiddenRun),
     [shown, groupRuns, hiddenRun],
@@ -251,7 +261,12 @@ export function SessionConversation({
         {/* While the run above waits for an answer, the answer goes there: a message here would cancel it. */}
         {!waiting && (
           <Composer
-            sessionId={session.id}
+            key={session.id}
+            session={session}
+            billingContext={billingContext}
+            failed={failed}
+            failedPrompt={prompt}
+            onModelSwitched={onModelSwitched}
             intro={intro}
             onSent={message => {
               setJustSent(message);

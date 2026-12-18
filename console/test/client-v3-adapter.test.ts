@@ -1119,9 +1119,18 @@ it("changes an issue's state with a PATCH and returns the updated issue", async 
 });
 
 const {
-  getSessionHistory, listSessionRuns, listPendingInputs, answerInput, cancelRun, sendMessage,
+  getSessionHistory, listSessionRuns, listPendingInputs, answerInput, cancelRun, sendMessage, setSessionModel,
   followSession, listSessionEvents, listSessionSchedules,
 } = v3Api;
+it.each([undefined, "camelrun/default"])("changes the session model with expected model %s", async expectedModel => {
+  const model = "azure/gpt-6-luna";
+  reply({ model, changed: true });
+  expect(await setSessionModel(sessionKey, model, expectedModel)).toEqual({ model, changed: true });
+  const patch = last(sessionPath + "/model");
+  expect(patch.method).toBe("PATCH");
+  expect(JSON.parse(String(patch.body))).toStrictEqual(expectedModel ? { model, expectedModel } : { model });
+});
+
 const sessionKey = "case+50%25";
 const sessionPath = "sessions/case%2B50%2525";
 
@@ -1267,6 +1276,12 @@ it.each([true, false])("sends a message only for denied approvals (approved=%s)"
   expect(JSON.parse(String(posted.body))).toStrictEqual({
     approved, actor: paused.actor, wait: false, ...(!approved && { message: "Later" }),
   });
+});
+
+it("keeps the server's starter model on a rejected message", async () => {
+  const error = { code: "insufficient_credits", message: "Out of credit", starterCreditModel: "azure/custom" };
+  reply({ error }, 402);
+  await expect(sendMessage(sessionKey, "Hi")).rejects.toMatchObject({ status: 402, ...error });
 });
 
 it("sends a message without waiting and returns the queued run", async () => {
