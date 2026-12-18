@@ -10,7 +10,6 @@ import { useSessionPreviews } from "@/lib/client/sessions";
 import { navigate } from "@/lib/router";
 import { formatAgo, formatElapsed } from "@/lib/time-words";
 import { cn } from "@/lib/utils";
-import { HandedOffDot } from "../handed-off";
 import { sessionHref } from "../links";
 import { readSentRuns, SentRunScope } from "../session/sent-runs";
 import { lastActivity, lastRunFailed, lastRunHandedOff, sessionStatus } from "../model";
@@ -62,7 +61,7 @@ function LastActivityCell({ session, now }: { session: Session; now: number }) {
       {lastRunHandedOff(session) && (
         <>
           <span aria-hidden="true" className="text-placeholder mx-1.5">·</span>
-          <HandedOffDot><span className="sr-only">Latest run </span>Handed off</HandedOffDot>
+          <StatusDot tone="handedOff"><span className="sr-only">Latest run </span>Handed off</StatusDot>
         </>
       )}
     </span>

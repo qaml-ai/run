@@ -11,7 +11,6 @@ import { openDrawer } from "@/lib/drawers";
 import { formatClock, formatRunCost } from "@/lib/time-words";
 import { cn } from "@/lib/utils";
 import { errorLabel } from "@/pages/agent/errors";
-import { HandedOffDot } from "@/pages/sessions/handed-off";
 import { runAnchor } from "@/pages/sessions/links";
 import type { Block, ConversationStep } from "@/pages/sessions/model";
 import type { RunIssue } from "./issues";
@@ -301,7 +300,7 @@ function RunFooter({ runId, figures, status, handedOff, paused, issue }: {
   if (handedOff) {
     // Like "Completed after 2 failed steps": what it got past before it passed the conversation on (mock F).
     const after = failedSteps > 0 ? ` after ${plural(failedSteps, "failed step", "failed steps")}` : "";
-    parts.push(<span className="[&>span]:text-xs/4"><HandedOffDot>Handed off{after}</HandedOffDot></span>);
+    parts.push(<span className="[&>span]:text-xs/4"><StatusDot tone="handedOff">Handed off{after}</StatusDot></span>);
   }
   else if (status === "failed") parts.push(<span className="[&>span]:text-xs/4"><StatusDot tone="error">Failed</StatusDot></span>);
   else if (status === "completed") {

@@ -61,7 +61,8 @@ it("looks up the first five open issues in the selected window and links only ti
   const { result } = renderHook(() => useRunIssues(session.id));
   await waitFor(() => expect(result.current.size).toBe(3));
   const bounds = { session: session.id, since, until: now };
-  expect(vi.mocked(api.listIssues).mock.calls[0][0]).toEqual({ ...bounds, limit: 50 });
+  // The shared Issues list also reads the team's issue states; the session's own read is the one scoped to it.
+  expect(vi.mocked(api.listIssues).mock.calls.find(([query]) => query.session)?.[0]).toEqual({ ...bounds, limit: 50 });
   expect(vi.mocked(api.listIssueGroups).mock.calls[0][0]).toMatchObject({ since, until: now, agent: "support" });
   expect(vi.mocked(api.findRuns).mock.calls.map(([query]) => query)).toEqual(
     ["lookup", "refund", "legacy", "missing", "single"].map(tool => ({ ...bounds, issue: key(tool), limit: 200 })),
@@ -77,9 +78,17 @@ it("looks up the first five open issues in the selected window and links only ti
 it.each(["listIssues", "listIssueGroups", "findRuns"] as const)("leaves every run unlinked when %s fails", async read => {
   setup(read);
   const pending = Promise.withResolvers<never>();
-  vi.mocked(api[read]).mockReturnValueOnce(pending.promise);
+  if (read === "listIssues") {
+    // Only the session's own read hangs and fails; the shared Issues list's team read still answers.
+    vi.mocked(api.listIssues).mockImplementation(async query =>
+      query.session ? pending.promise : { issues: [issue("lookup", "open")] } as Issues);
+  } else {
+    vi.mocked(api[read]).mockReturnValueOnce(pending.promise);
+  }
   const { result } = renderHook(() => useRunIssues(session.id));
-  await waitFor(() => expect(api[read]).toHaveBeenCalledOnce());
+  await waitFor(() => expect(read === "listIssues"
+    ? vi.mocked(api.listIssues).mock.calls.filter(([query]) => query.session)
+    : vi.mocked(api[read]).mock.calls).toHaveLength(1));
   expect(result.current.size).toBe(0);
   await act(async () => pending.reject(new ApiError(503, "Unavailable", "analytics_backend_unavailable")));
   expect(result.current.size).toBe(0);
