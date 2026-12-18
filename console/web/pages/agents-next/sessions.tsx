@@ -3,7 +3,7 @@ import { InlineLink } from "@/components/obs/inline-link";
 import { StatusDot } from "@/components/obs/status-dot";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Skeleton } from "@/components/ui/skeleton";
-import { EmptyCell, TableCell, TableHead, TableName, TableRow } from "@/components/ui/table";
+import { EmptyCell, Table, TableBody, TableCell, TableFrame, TableHead, TableHeader, TableName, TableRow } from "@/components/ui/table";
 import { useRead } from "@/lib/client/request";
 import { listSessions, useSessions } from "@/lib/client/sessions";
 import type { Session } from "@/lib/client/types";
@@ -33,6 +33,7 @@ function LastActivity({ session, now }: { session: Session; now: number }) {
   const current = state(session);
   if (current === "running") return <>Working {formatElapsed(now - at)}</>;
   if (current === "waiting") return <>Paused {formatElapsed(now - at)}</>;
+  if (current === "queued") return <>Queued {formatElapsed(now - at)}</>;
   return (
     <span className="inline-flex items-center gap-2">
       {formatAgo(at, now)}
@@ -62,19 +63,33 @@ function OtherModel({ agent }: { agent: string }) {
         <p className="text-muted-foreground mt-1 pl-4.5 text-[13px]/5 text-pretty">
           A session keeps the model it started on when the agent's changes.
         </p>
-        <ul className="bg-card mt-2 max-h-52 divide-y overflow-y-auto overscroll-contain border text-[13px]/5">
-          {list.map(session => (
-            <li key={session.id} className="flex min-w-0 justify-between gap-x-3 px-3 py-2 max-sm:flex-col">
-              <InlineLink to={`sessions/${encodeURIComponent(session.id)}`}>{session.key}</InlineLink>
-              <span className="text-muted-foreground min-w-0 truncate font-mono text-xs/5">{session.effectiveModel ?? session.model}</span>
-            </li>
-          ))}
+        <TableFrame className="mt-2">
+          <Table>
+            <TableHeader>
+              <tr className="bg-muted/40 border-b">
+                <TableHead>Session</TableHead><TableHead>Model</TableHead>
+              </tr>
+            </TableHeader>
+            <TableBody>
+              {list.map(session => (
+                <TableRow key={session.id} className="cursor-pointer"
+                  onClick={event => { if (!(event.target as Element).closest("a")) navigate(`sessions/${encodeURIComponent(session.id)}`); }}>
+                  <TableCell className="max-w-80">
+                    <TableName to={`sessions/${encodeURIComponent(session.id)}`} className="w-fit underline decoration-dashed decoration-muted-foreground underline-offset-[3px] hover:underline hover:decoration-foreground">
+                      {session.key}
+                    </TableName>
+                  </TableCell>
+                  <TableCell className="text-muted-foreground font-mono text-xs/5">{session.effectiveModel ?? session.model}</TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
           {total > list.length && (
-            <li className="text-muted-foreground px-3 py-2">
+            <div className="text-muted-foreground flex h-11 items-center border-t px-3 text-[13px]/5">
               and {formatCount(total - list.length)} more · <InlineLink to={`sessions?${new URLSearchParams({ agent })}`}>Open Sessions</InlineLink>
-            </li>
+            </div>
           )}
-        </ul>
+        </TableFrame>
       </CollapsibleContent>
     </Collapsible>
   );

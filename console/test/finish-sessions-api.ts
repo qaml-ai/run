@@ -10,6 +10,7 @@ export const api = {
   getSession: vi.fn(), listPendingInputs: vi.fn(), getSessionHistory: vi.fn(), listSessionSchedules: vi.fn(),
   listSessionEvents: vi.fn(), followSession: vi.fn(), answerInput: vi.fn(), cancelRun: vi.fn(),
   listSessionRuns: vi.fn(), sendMessage: vi.fn(), listRuns: vi.fn(), summarizeRuns: vi.fn(), getLimits: vi.fn(),
+  listAdmissionEvents: vi.fn(async () => ({ events: [] })),
   sql: vi.fn(async () => ({ rows: [], coverage: { dataStartAt: null, truncated: false }, truncated: false, cut: false })),
   listIssues: vi.fn(async () => ({ issues: [] })),
   listIssueGroups: vi.fn(async () => ({ groups: [], truncated: false, freshnessLagMs: null })),

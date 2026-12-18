@@ -10,6 +10,7 @@ import { summarizeRuns } from "@/lib/client/runs";
 import { getSession, useSessions } from "@/lib/client/sessions";
 import type { Bounds, RunsSummary, Session, SummaryEntry, SummaryQuery } from "@/lib/client/types";
 import { rangeWindow, type HomeState } from "@/lib/home-state";
+import { personFullName } from "../../sessions/model";
 import { goalScope } from "../outcomes/people";
 import { readDaily, readGoalWindow } from "./daily";
 
@@ -139,7 +140,14 @@ async function queuedAtLimit({ since, until }: Bounds, signal?: AbortSignal) {
 }
 
 const oldestFirst = (a: Session, b: Session) => (a.lastRun?.at ?? Infinity) - (b.lastRun?.at ?? Infinity);
-type Kinds = { approval: number; question: number; summary?: string };
+type Kinds = { approval: number; question: number; summary?: string; question_text?: string; actor?: string };
+
+/** The oldest waiting request: its session, the person, and the approval's summary or else the question. */
+function oldestRequest(session: Session, kinds?: Kinds) {
+  const text = kinds?.summary ?? kinds?.question_text;
+  if (!text) return;
+  return { id: session.id, person: personFullName(kinds?.actor, session.key), text };
+}
 
 async function waitingKinds(ids: string[], signal?: AbortSignal) {
   const details = await Promise.all(ids.map(id => getSession(id, signal)));
@@ -149,8 +157,10 @@ async function waitingKinds(ids: string[], signal?: AbortSignal) {
     if (!pending?.length) return;
     const counts = { approval: 0, question: 0 };
     for (const input of pending) counts[input.kind]++;
+    const asked = pending.map(input => input.kind === "question" && typeof (input.prompt?.question ?? input.prompt?.message) === "string" ? String(input.prompt?.question ?? input.prompt?.message).trim() : "").find(Boolean);
+    const actor = lastRun?.actor;
     const summary = pending.map(input => input.kind === "approval" && typeof input.prompt?.summary === "string" ? input.prompt.summary.trim() : "").find(Boolean);
-    kinds.set(id, summary ? { ...counts, summary } : counts);
+    kinds.set(id, { ...counts, ...(summary && { summary }), ...(asked && { question_text: asked }), ...(actor && { actor }) });
   }
   return kinds;
 }
@@ -207,7 +217,7 @@ export function useLiveSessions({ agent, window: { since, until } }: HomeState, 
     queue: queue.data, now: Date.now(),
     oldestWaitingAt: oldest, lastRunAt: lastRun || undefined,
     // What the oldest one wants approved, in the words its tool gave it.
-    oldestSummary: oldest !== undefined && shown[0] ? kinds.data?.get(shown[0].id)?.summary : undefined,
+    oldest: oldest !== undefined && shown[0] ? oldestRequest(shown[0], kinds.data?.get(shown[0].id)) : undefined,
   };
 }
 

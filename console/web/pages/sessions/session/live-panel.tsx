@@ -15,8 +15,10 @@ import {
   agentSubject, approvalSummary, approvalTool, argumentRows, argumentsJson, elapsedSince, expiryWords, liveSince, liveSteps, modelName,
   ordinal, quoteBeforePause, questionText, suggestedAnswers, useNow, type Live, type LiveStep,
 } from "./live";
+import { Link } from "@/lib/router";
 import type { Toaster } from "./toast";
 
+type QueueCause = "concurrency" | "rate_limit";
 type Who = { first?: string; full?: string };
 type Ref = RefObject<HTMLDivElement | null>;
 
@@ -589,20 +591,30 @@ function Steps({ steps, working, elapsed }: { steps: LiveStep[]; working: LiveSt
   );
 }
 
-function QueuedPanel({ live, session, job, who, slots, stopping, titleId, actionsRef }: {
+function QueuedPanel({ live, session, job, who, slots, queueCause, stopping, titleId, actionsRef }: {
   live: Extract<Live, { kind: "queued" }>; session: SessionDetail; job: boolean; who: Who; slots?: number | null;
+  queueCause?: QueueCause;
   stopping: Stopping; titleId: string; actionsRef?: Ref;
 }) {
   const now = useNow(1_000);
   const elapsed = elapsedSince(liveSince(live), now);
   const place = live.run.queuePosition;
-  const when = slots ? `when one of your ${slots} slots frees up` : "when a slot frees up";
+  // Only a cause the run's own admission event names is said; otherwise it's just queued.
+  const why = queueCause === "concurrency"
+    ? `${slots ? `All ${slots} slots are` : "Every slot is"} busy. It starts when one frees up.`
+    : queueCause === "rate_limit" ? "Waiting out a rate limit. It starts on its own in a moment."
+    : "It starts on its own.";
   const after = !job && who.first ? ` ${who.first} sees a slower first reply, not an error.` : "";
   return (
     <>
       <Title id={titleId}>{agentSubject(session.agent)} is queued</Title>
       <Meta parts={[elapsed && `Queued ${elapsed}`, !!place && `${ordinal(place)} in line`]} />
-      <p className="mt-3 text-sm/5 text-pretty">It starts on its own {when}.{after}</p>
+      <p className="mt-3 text-sm/5 text-pretty">{why}{after}</p>
+      {queueCause === "concurrency" && (
+        <div className="mt-3">
+          <Button variant="outline" size="sm" render={<Link to="settings/billing?from=limit" />}>Raise your limit</Button>
+        </div>
+      )}
       <StopControls
         runId={live.run.id}
         queued
@@ -632,6 +644,8 @@ export type LivePanelProps = {
   typical?: number;
   /** The account's limit on sessions running at once, when it has one. */
   slots?: number | null;
+  /** Why the live run is queued, when its admission event says. */
+  queueCause?: QueueCause;
   answer: Answering;
   stopping: Stopping;
   /** The panel's actions, which the toast never covers. */
