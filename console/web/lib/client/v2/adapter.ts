@@ -458,6 +458,10 @@ async function getAgent(slug: string, signal?: AbortSignal): Promise<Agent> {
   return mapAgent(await request<Wire.Definition>(detail(API.definitions, slug), signal));
 }
 
+async function deleteAgent(slug: string): Promise<void> {
+  await request<unknown>(detail(API.definitions, slug), undefined, { method: "DELETE" });
+}
+
 type SessionList = Pick<AgentIndexState, "counts" | "failures24h" | "total"> & {
   agents: NonNullable<AgentIndexState["agents"]>; nextCursor?: string;
 };
@@ -739,7 +743,7 @@ export const v2Api: ConsoleApi = {
   async getSlotHistory() { throw new ApiError(0, "Slot history needs the v3 API"); },
   listIssues, sql, literal, timeFilter, listSteps, isAnalyticsUnavailable,
   listAdmissionEvents, summarizeAdmission,
-  listPeople, getPerson, listGoals, getGoal, listEvents, listAgents, getAgent, listSessions, getSession, useSessionIndex,
+  listPeople, getPerson, listGoals, getGoal, listEvents, listAgents, getAgent, deleteAgent, listSessions, getSession, useSessionIndex,
   async resetSessionModels() { throw new ApiError(0, "Resetting session models requires v3."); },
   getSessionHistory, listSessionRuns, listPendingInputs, answerInput, cancelRun, sendMessage,
   followSession, listSessionEvents, listSessionSchedules,

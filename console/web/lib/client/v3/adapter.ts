@@ -463,6 +463,10 @@ async function getAgent(slug: string, signal?: AbortSignal): Promise<Agent> {
   return mapAgent(await readDetail<Wire.AgentRow>(detail(API.agents, slug), signal));
 }
 
+async function deleteAgent(slug: string): Promise<void> {
+  await request<unknown>(detail(API.agents, slug), undefined, { method: "DELETE" });
+}
+
 async function listSessions(query: SessionQuery = {}, signal?: AbortSignal) {
   const page = await request<Wire.SessionPage>(sessionsPath(query), signal);
   return sessionPage(page, query.cursor);
@@ -731,7 +735,7 @@ export const v3Api: ConsoleApi = {
   listRuns, summarizeRuns, getRun, listHistory, findRuns, listRunErrors,
   listIssues, getIssue, setIssueState, sql, literal, timeFilter, listSteps, isAnalyticsUnavailable,
   listAdmissionEvents, summarizeAdmission,
-  listPeople, getPerson, listGoals, getGoal, listEvents, listAgents, getAgent, listSessions, getSession, useSessionIndex,
+  listPeople, getPerson, listGoals, getGoal, listEvents, listAgents, getAgent, deleteAgent, listSessions, getSession, useSessionIndex,
   resetSessionModels: (body, signal) => request(API.sessions + "/reset-models", signal, { method: "POST", body }),
   getSessionHistory, listSessionRuns, listPendingInputs, answerInput, cancelRun, sendMessage,
   followSession, listSessionEvents, listSessionSchedules,
