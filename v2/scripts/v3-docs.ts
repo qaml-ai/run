@@ -43,7 +43,6 @@ const agentRef = { ...text, description: "Agent ID or slug" };
 const agentWrite = {
   secretsFrom: { ...text, description: "Source agent ID or slug for matching *** placeholders. OAuth requires agents and credential:write." },
 };
-const defaults = object({ name: text, ...config });
 const writable = ["open", "resolved", "ignored"];
 const issueState = { ...text, enum: [...writable, "regressed"] };
 const transition = { state: issueState, actor: text, at: int, version: int };
@@ -131,11 +130,10 @@ const sandbox = {
   layout: object({ paths: object(), workdir: text }), dockerfile: text, dockerfileStrict: flag, buildContext: stringMap,
 } satisfies Fields<Omit<NonNullable<AgentUpsertInput["sandbox"]>, "dockerfileUnmapped"> & { buildContext: unknown }>;
 const domains = { allowedDomains: list(text), blockedDomains: list(text) };
-// createSession resolves agent itself. modelNeedsChoosing is migration metadata.
-// upsertKeyedAgent forwards only the initial options above to the first run.
-const createSession = {
-  key: text, agent: { ...text, description: `Agent ID or slug. Omit to create an ${UNTITLED_AGENT}.` },
-  ...config, ...initial, tools: list(object(sessionTool, "name")), mcpServers: list(object(mcpServer, "name", "url")),
+// Definitions reject GitHub attachments. Only session creation starts an initial run.
+type PublicConfig = Omit<AgentUpsertInput, "definition" | "modelNeedsChoosing" | "outputSchemaRetries">;
+const agentDefaults = {
+  ...config, tools: list(object(sessionTool, "name")), mcpServers: list(object(mcpServer, "name", "url")),
   runLimits: { ...nullableObject({ ...limitFields, maxCostUsd: { type: ["number", "null"], exclusiveMinimum: 0 } }), additionalProperties: false },
   engine: { const: "pi" }, credentials: nullableList({ anyOf: [text, object({ credential: cursor, env: text, git: object({ username: text }) }, "credential")] }),
   thinkingLevel: text, keyScope: cursor, language: cursor,
@@ -146,8 +144,6 @@ const createSession = {
     fetch: object({ ...domains, maxContentTokens: positive }),
   }), approvalRequired: list(text), skills: list(text),
   memoryStores: stores({ instructions: cursor }), historyStores: stores(),
-  githubRepos: nullableList(object({ url: text, credential: cursor, token: { ...cursor, writeOnly: true }, mountPath: cursor,
-    checkout: nullableObject({ type: text, name: text, sha: text }), readOnly: flag }, "url")),
   queue: object({ mode: { ...text, enum: ["each", "batch"] }, windowMs: int }),
   repoId: cursor, branch: text, idleTtlSeconds: int, compactThresholdTokens: positive,
   compactOnIdle: nullableObject({ enabled: flag, idleSeconds: int, minTokens: int, keepRecentTokens: int }),
@@ -161,7 +157,25 @@ const createSession = {
   delegate: nullableObject({
     maxParallel: { ...nullableInt, minimum: 1, maximum: 100 }, defaultBranch: { enum: ["new", "shared", null] },
   } satisfies Fields<NonNullable<AgentUpsertInput["delegate"]>>),
-} satisfies Fields<Omit<AgentUpsertInput, "definition" | "modelNeedsChoosing" | "outputSchemaRetries"> & { key: string; agent: string }>;
+} satisfies Fields<Omit<PublicConfig, keyof typeof initial | "githubRepos">>;
+const createSession = {
+  key: text, agent: { ...text, description: `Agent ID or slug. Omit to create an ${UNTITLED_AGENT}.` },
+  ...agentDefaults, ...initial,
+  githubRepos: nullableList(object({ url: text, credential: cursor, token: { ...cursor, writeOnly: true }, mountPath: cursor,
+    checkout: nullableObject({ type: text, name: text, sha: text }), readOnly: flag }, "url")),
+} satisfies Fields<PublicConfig & { key: string; agent: string }>;
+
+function agentBody(action: "create" | "replace" | "update") {
+  const slug = action === "create" ? text : { ...text, description: "If supplied, must match the existing slug." };
+  const change = action === "update" ? "PATCH replaces only the supplied fields. "
+    : action === "replace" ? "PUT replaces all defaults. " : "";
+  return {
+    ...object({ slug, name: text, ...agentDefaults, config: ref("AgentConfig") }, ...(action === "create" ? ["slug"] : [])),
+    description: change + "Supply defaults at the top level or inside config. Keep slug and name at the top level.",
+    if: { required: ["config"] }, then: { propertyNames: { enum: ["slug", "name", "config"] } },
+    additionalProperties: false,
+  };
+}
 
 const tokens = { inputTokens: int, outputTokens: int, cacheReadTokens: int, cacheWriteTokens: int, costUsd: usd };
 const usage = {
@@ -277,7 +291,8 @@ const schemas = {
     firstSeen: text, lastSeen: text, consoleUrl: text, sampleSummary: text,
     exampleRuns: list(object({ sessionId: text, runId, stepId: text, ts: text, recovered: flag, runStatus: text, consoleUrl: text })),
   }, "id", "key", "state", "actor", "at", "version"),
-  Agent: object({ ...identity, config: object(config), createdAt: int, updatedAt: int }, "id", "slug", "name", "config"),
+  AgentConfig: { ...object(agentDefaults), additionalProperties: false },
+  Agent: object({ ...identity, config: ref("AgentConfig"), createdAt: int, updatedAt: int }, "id", "slug", "name", "config"),
   Input: object({
     id: text, runId: text, toolCallId: text, waitId: text, workflowId: text, kind: text, status: text, expiresAt: int,
     prompt: { oneOf: [text, object({
@@ -338,7 +353,11 @@ const filters = {
   handedOff: flag, session: sessionRef, agent: { ...text, description: "Recorded slug, including earlier agents with the same slug." },
   agentId: { ...agentId, description: "Exact agent ID." }, agentSlug: { ...text, description: "Alias of agent." },
   ...range, ...goal, status: text, actor: text, userId: text, model: text, personId: text, personFirstSeenSince: text,
-  personFirstSeenUntil: text, tool: text, errorCode: text, errorLayer: text, errorCategory: text, configHash: text,
+  personFirstSeenUntil: text,
+  user: { ...text, description: "Alias of userId. Do not combine with userId or personId." },
+  userFirstSeenSince: { ...text, description: "Alias of personFirstSeenSince." },
+  userFirstSeenUntil: { ...text, description: "Alias of personFirstSeenUntil." },
+  tool: text, errorCode: text, errorLayer: text, errorCategory: text, configHash: text,
 };
 const context = object({ summary: text, keepLast: int });
 const operations: Record<V3Operation, Operation> = {
@@ -378,7 +397,8 @@ const operations: Record<V3Operation, Operation> = {
   get_person: { summary: "Read a person by ID or alias", result: ref("Person") },
   list_goals: { summary: "List goals", query: { session: text, enabled: flag }, result: object({ goals: list(ref("Goal")) }) },
   get_goal: { summary: "Read a goal and its matcher", result: ref("Goal") },
-  list_customer_events: { summary: "List customer events", query: { ...range, cursor: text, name: text, actor: text, personId: text, session: text, runId: text },
+  list_customer_events: { summary: "List customer events", query: { ...range, cursor: text, name: text, actor: text, personId: text,
+      userId: { ...text, description: "Alias of personId. Supply only one." }, session: text, runId: text },
     result: object({ count: int, truncated: flag, events: list(object({ name: text, personId: text, session: cursor, properties: object() })) }) },
   list_admission_events: { summary: "List admission events", query: { ...admission, cursor: text, errorCode: text },
     result: object({ count: int, events: list(object({ kind: text, sessionId: text, personId: text, origin: text })) }) },
@@ -397,7 +417,7 @@ const operations: Record<V3Operation, Operation> = {
   update_webhook: { summary: "Change or pause a subscription", body: object({ url: text, events: webhookEvents, enabled: flag }), result: ref("Webhook") },
   test_webhook: { summary: "Send a webhook test", result: object({ delivery: object() }) },
   delete_webhook: { summary: "Delete a subscription", result: object({ deleted: flag }) },
-  create_agent: { query: agentWrite, summary: "Create an agent", body: object({ slug: text, name: text, ...config }, "slug"), result: ref("Agent") },
+  create_agent: { query: agentWrite, summary: "Create an agent", body: agentBody("create"), result: ref("Agent") },
   list_models: {
     summary: "List usable models or include unavailable models",
     query: { provider: text, q: text, available: flag, include: text, keyScope: text, reasoning: flag,
@@ -407,8 +427,8 @@ const operations: Record<V3Operation, Operation> = {
   get_model: { summary: "Read a model by URL-encoded catalog ID", query: { keyScope: text }, result: ref("Model") },
   list_agents: { summary: "List agents", result: object({ agents: list(ref("Agent")) }, "agents") },
   get_agent: { summary: "Read defaults", result: ref("Agent") },
-  replace_agent: { query: agentWrite, summary: "Replace defaults", body: defaults, result: ref("Agent") },
-  update_agent: { query: agentWrite, summary: "Edit name or defaults", body: defaults, result: ref("Agent") },
+  replace_agent: { query: agentWrite, summary: "Replace defaults", body: agentBody("replace"), result: ref("Agent") },
+  update_agent: { query: agentWrite, summary: "Edit name or defaults", body: agentBody("update"), result: ref("Agent") },
   delete_agent: { summary: "Delete the agent and keep its sessions", result: object({ deleted: flag }) },
   create_session: {
     summary: "Create a session", result: ref("Session"),
@@ -444,7 +464,12 @@ const operations: Record<V3Operation, Operation> = {
       builtinTools: { ...list(text), type: ["array", "null"] }, skills: list(text), approvalRequired: list(text),
     }), minProperties: 1, additionalProperties: false, description: "Omitted settings stay unchanged. Empty arrays clear tools and MCP servers." },
   },
-  update_session_model: { summary: "Change the model while idle", body: object({ model: text, expectedModel: text }, "model", "expectedModel") },
+  update_session_model: {
+    summary: "Change the model while idle",
+    body: object({
+      model: text, expectedModel: text, keyScope: { ...cursor, description: "Omit to keep the current scope. Null clears it." },
+    }, "model", "expectedModel"),
+  },
   update_session_spend_limit: {
     summary: "Change the spend limit while idle",
     body: object({ spendLimitUsd: usd, expectedSpendLimitUsd: usd }, "spendLimitUsd", "expectedSpendLimitUsd"),
@@ -467,7 +492,8 @@ const operations: Record<V3Operation, Operation> = {
   send_message: run, start_run: run,
   list_session_runs: { summary: "Read recent session runs", result: object({ runs: list(ref("Run")), cursor: int, activeRunId: cursor, version: text }) },
   get_session_run: { ...detail, query: { ...detail.query, by: text } },
-  list_session_calls: calls, get_session_run_artifacts: artifacts, cancel_session_run: cancel,
+  list_session_calls: { ...calls, query: { ...calls.query, by: { const: "idempotency-key" } } },
+  get_session_run_artifacts: artifacts, cancel_session_run: cancel,
   replay_run: {
     summary: "Replay a recorded run", result: object({ id: text }, "id"),
     body: { ...object({
@@ -499,10 +525,16 @@ const operations: Record<V3Operation, Operation> = {
   },
   compact_session: { summary: "Summarize earlier messages", body: context },
   reset_context: { summary: "Reset the model context", body: context },
-  fork_session: { summary: "Fork session history", body: object({ key: text, atSeq: int, atCommit: text, forkRepo: flag, instructions: text }) },
+  fork_session: { summary: "Fork session history", body: object({ key: text, atSeq: int, atCommit: text, forkRepo: flag, instructions: text, toolIdentity: agentDefaults.toolIdentity }) },
   list_inputs: { summary: "List pending inputs", result: object({ runs: list(ref("Run")), workflowWaits: list(ref("Input")) }) },
   answer_input: { summary: "Respond to an input", body: object({ answer: {}, approved: flag, message: text, wait: flag, actor: text }) },
-  start_workflow: { summary: "Start a workflow on this session", body: object({ ...workflow, ...startAliases, spendLimitUsd: workflowBudget, pauseOnBudget: flag }, "code"), result: ref("Workflow") },
+  start_workflow: {
+    summary: "Start a workflow on this session", result: ref("Workflow"),
+    body: object({
+      ...workflow, ...startAliases, spendLimitUsd: workflowBudget, pauseOnBudget: flag,
+      notifyOnComplete: { ...flag, description: "Wake the session when the workflow finishes." },
+    }, "code"),
+  },
   list_workflows: { summary: "List workflows newest first", query: { limit: int, status: workflowStatus, cursor: text }, result: object({ workflows: list(ref("Workflow")) }) },
   get_workflow: { summary: "Read a workflow record", result: ref("Workflow") },
   resume_workflow: { summary: "Resume with an optional new budget", body: object({ budgetUsd: workflowBudget }), result: ref("Workflow") },
@@ -574,6 +606,7 @@ for (const operationId of Object.keys(v3Routes) as V3Operation[]) {
     return "{" + name + "}";
   });
   for (const [name, schema] of Object.entries(query ?? {})) parameters.push({ in: "query", name, schema });
+  if (operationId === "put_credential") parameters.push({ in: "header", name: "If-None-Match", schema: { const: "*" }, description: "Create only." });
   if (operationId === "create_session") parameters.push({ in: "header", name: "Idempotency-Key", schema: text });
   const response = content(success);
   if (operationId === "list_events") {
@@ -582,7 +615,7 @@ for (const operationId of Object.keys(v3Routes) as V3Operation[]) {
   }
   (paths[path] ??= {})[method.toLowerCase()] = {
     operationId, summary, parameters,
-    ...(body && { requestBody: { required: !!body.required || !!body.minProperties || !!body.oneOf || body === defaults, ...content(body) } }),
+    ...(body && { requestBody: { required: !!body.required || !!body.minProperties || !!body.oneOf || query === agentWrite, ...content(body) } }),
     responses: {
       "2XX": { description: "Success", ...response },
       ...(workflowStart && {

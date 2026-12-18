@@ -111,15 +111,18 @@ Keep the source outside the JSON supplied with `--data` or `--config`.
 workspace references with `path`, `commit` (64 lowercase hex digits) and `contentType`.
 [Upload new content first](README.md#attach-files).
 
-## Inputs missing from OpenAPI
+## Agent and model inputs in OpenAPI
 
-The [generated OpenAPI](openapi.json) omits some request body fields that the
-CLI and server accept. Examples include the following.
+The [generated OpenAPI](openapi.json) describes agent defaults such as `--skills`,
+`--sandbox` and `--workspace`. REST accepts defaults at the top level or inside
+`config`. Choose one form per request. Keep `name` and `slug` at the top level
+and pass `secretsFrom` in the query. PATCH changes only the supplied fields.
+PUT replaces all defaults.
 
-- Agent writes accept configuration such as `--skills`, `--sandbox` and `--workspace`.
-- `sessions model` accepts `--key-scope` (`keyScope`) to change the session's provider
-  key set alongside `--model` and `--expected-model`. OpenAPI **does** declare the
-  `keyScope` query parameter for `models list` and `models get`, where it checks availability.
+`sessions model` accepts `--key-scope` (`keyScope`) alongside `--model` and
+`--expected-model`. Omit it to keep the current scope or send JSON `null` over
+REST to clear it. On `models list` and `models get`, `keyScope` is a query
+parameter for checking availability.
 
 ## Session and run inputs in OpenAPI
 
@@ -174,9 +177,10 @@ and looks up the run by ID.
 
 Tools, skills, sandbox environments and vault references are **configuration** in
 v3. Use `--tools`, `--builtin-tools`, `--mcp-servers`, `--skills`, `--sandbox`,
-`--workspace`, `--network`, `--credentials` and `--github-repos` on agents or new
-sessions. Use stored credential names. Attach files to runs with `--files`, read
-changes with `artifacts`, and inspect tool calls with `calls`.
+`--workspace`, `--network` and `--credentials` on agents or new sessions.
+Use `--github-repos` when creating a session. Agent writes reject repository
+attachments even though the CLI parses the flag. Use stored credential names.
+Attach files to runs with `--files`, read changes with `artifacts`, and inspect tool calls with `calls`.
 
 The top-level CLI still uses v2. It covers login, models, agents, runs, streaming,
 history, keys, task handoff, GitHub credentials and repository transfers.
