@@ -5,11 +5,11 @@ import { localDay, shortHash, useAgentVersions } from "@/lib/client/agents";
 import { isAnalyticsUnavailable } from "@/lib/client/request";
 import type { Bounds, SummaryEntry } from "@/lib/client/types";
 import { agentPath, describeChange, perDayText, errorWords, parseChangeKey, useChangeDetail, versionSide, type ChangeDetail, type VersionSide } from "@/lib/config-changes";
-import { openDrawer } from "@/lib/drawers";
 import { formatClock, formatCount, formatDayLabel, formatDayRange, formatRunCost } from "@/lib/time-words";
 import { CopyAsPrompt } from "../copy-as-prompt";
 import { ObsDrawer } from "../drawer";
 import { InlineLink } from "../inline-link";
+import { openRuns } from "./runs-filter";
 
 const HOUR = 3_600_000;
 const reply = (ms: number | null | undefined) => ms == null ? undefined : ms < 60_000 ? `${(ms / 1000).toFixed(1)}s` : `${(ms / 60_000).toFixed(1)} min`;
@@ -35,10 +35,9 @@ function Errors({ rows, detail }: { rows: Row[]; detail: ChangeDetail }) {
   const move = (key: string) => Math.abs(count(after, key) / after.side.days - count(before, key) / before.side.days);
   const keys = [...new Set([...before.errors, ...after.errors].map(g => g.key))].sort((x, y) => move(y) - move(x)).slice(0, 5);
   if (!keys.length) return null;
-  const failed = ({ side }: Row, key: string) => new URLSearchParams({
-    agent: side.version.agent, configHash: side.version.hash, status: "failed", errorCode: key,
-    since: String(side.window.since), until: String(side.window.until),
-  }).toString();
+  const failed = ({ side }: Row, key: string) => openRuns({
+    agent: side.version.agent, configHash: side.version.hash, status: ["failed"], errorCode: key, ...side.window,
+  });
   return (
     <section className="mt-8">
       <h3 className="mb-2 text-base/6 font-semibold">Failed runs a day, by error</h3>
@@ -64,7 +63,7 @@ function Errors({ rows, detail }: { rows: Row[]; detail: ChangeDetail }) {
                     const n = count(row, key);
                     return (
                       <TableCell key={i} numeric>
-                        {n ? <InlineLink onClick={() => openDrawer("runs", failed(row, key))}>{perDay(n, row.side.days)}</InlineLink>
+                        {n ? <InlineLink onClick={() => failed(row, key)}>{perDay(n, row.side.days)}</InlineLink>
                           : <span className="text-muted-foreground">0</span>}
                       </TableCell>
                     );
@@ -120,10 +119,9 @@ export function ChangeDrawer({ value }: { value: string }) {
   const prompt = previous
     ? `Use the camelRun MCP server to compare the ${agent} agent's runs on config ${previous.hash} (${span(first.side.window, now)}) with its runs on config ${next.hash} (${span(last.side.window, now)}). Tell me what changed in its failed runs and replies, and whether the new setup caused it.`
     : `Use the camelRun MCP server to look at the ${agent} agent's runs on config ${next.hash} (${span(last.side.window, now)}) and tell me how that setup is doing.`;
-  const runsOf = ({ side }: Row, failedOnly = false) => new URLSearchParams({
-    agent, configHash: side.version.hash, ...(failedOnly && { status: "failed" }),
-    since: String(side.window.since), until: String(side.window.until),
-  }).toString();
+  const runsOf = ({ side }: Row, failedOnly = false) => () => openRuns({
+    agent, configHash: side.version.hash, ...(failedOnly && { status: ["failed"] }), ...side.window,
+  });
   return (
     <ObsDrawer
       title={title}
@@ -150,7 +148,7 @@ export function ChangeDrawer({ value }: { value: string }) {
             <TableBody>
               {rows.map(row => {
                 const { side, totals } = row;
-                const open = () => openDrawer("runs", runsOf(row));
+                const open = runsOf(row);
                 return (
                   <TableRow key={side.version.hash} lines={2} className="cursor-pointer"
                     onClick={event => { if (!(event.target as Element).closest("button")) open(); }}>
@@ -172,7 +170,7 @@ export function ChangeDrawer({ value }: { value: string }) {
                       <>
                         <TableCell numeric>{perDay(totals.runs, side.days)}</TableCell>
                         <TableCell numeric>
-                          {totals.failed ? <InlineLink onClick={() => openDrawer("runs", runsOf(row, true))}>{perDay(totals.failed, side.days)}</InlineLink> : "0"}
+                          {totals.failed ? <InlineLink onClick={runsOf(row, true)}>{perDay(totals.failed, side.days)}</InlineLink> : "0"}
                         </TableCell>
                         <TableCell numeric>{reply(totals.durationMs.p50) ?? <EmptyCell />}</TableCell>
                         <TableCell numeric>{formatRunCost(totals.costUsd / totals.runs)}</TableCell>

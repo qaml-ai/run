@@ -4,6 +4,10 @@ export type ListRun = {
   id: string; sessionId: string; sessionKey?: string; agent: string; personId: string; actor: string;
   status: RunStatus; startedAt: number; durationMs: number | null; costUsd: number;
   failedTools: string[]; errorCategory: string | null; errorCode: string | null; errorSummary: string | null;
+  /** The first customer message, null when the run has none, undefined when the source doesn't say. */
+  title?: string | null;
+  /** A handoff tool ended the run. Undefined means unknown: never shown as either. */
+  handedOff?: boolean;
 };
 
 function common(run: Run | RecordedRun) {
@@ -12,11 +16,14 @@ function common(run: Run | RecordedRun) {
 }
 
 export function fromRun(run: Run): ListRun {
-  return { ...common(run), sessionKey: run.sessionKey, errorCategory: run.error?.category ?? null, errorSummary: null };
+  return {
+    ...common(run), sessionKey: run.sessionKey, errorCategory: run.error?.category ?? null, errorSummary: null,
+    title: run.title, handedOff: run.handedOff,
+  };
 }
 
 export function fromRecordedRun(run: RecordedRun): ListRun {
-  return { ...common(run), errorCategory: run.errorCategory, errorSummary: run.errorSummary };
+  return { ...common(run), errorCategory: run.errorCategory, errorSummary: run.errorSummary, handedOff: run.handedOff };
 }
 
 export function byLocalDay(runs: ListRun[]): { day: string; runs: ListRun[] }[] {
@@ -66,14 +73,25 @@ export const categoryWords: Record<string, string> = Object.assign(Object.create
   unknown: "Failed",
 });
 
+/** v3 keeps the first 120 characters of a run's first message. A title that long may have been cut, so it says so. */
+export function runTitle(title: string | null | undefined): string | undefined {
+  if (!title) return undefined;
+  return [...title].length >= 120 ? title.trimEnd() + "…" : title;
+}
+
+/** Only a completed run can be handed off, and only when the API says so. */
+export const isHandedOff = (run: { status: RunStatus; handedOff?: boolean }) => run.status === "completed" && run.handedOff === true;
+
 export function runReason(run: ListRun): string | undefined {
   const tool = run.failedTools[0];
   // One wording everywhere a run is shown: lists, the run's own header and the person's runs.
+  if (isHandedOff(run)) return tool ? `${tool} failed before the handoff` : undefined;
   if (run.status === "completed" && tool) return `${tool} failed along the way`;
   if (run.status !== "failed") return;
   const category = run.errorCategory ?? "";
   if (tool) return `${tool} ${toolVerb[category] ?? "failed"}`;
-  return categoryWords[category] || run.errorSummary || run.errorCode || "Failed";
+  // Plain words only: a raw error code never stands in for a reason.
+  return categoryWords[category] || run.errorSummary || undefined;
 }
 
 export function formatTook(ms: number | null): string {

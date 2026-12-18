@@ -75,15 +75,15 @@ it("gives the same run one reason from the index and the warehouse, including af
   expect(runReason({ ...failed, status: "completed" })).toBeUndefined();
 });
 
-it("prefers category words, falling back to the recorded summary, code or generic failure", () => {
+it("uses category words or the recorded summary and omits reasons with only a raw code or no detail", () => {
   expect(failed).toMatchObject({ failedTools: [], errorCategory: null });
   expect(failed).not.toHaveProperty("sessionKey");
   expect(runReason({ ...failed, errorCategory: "auth" })).toBe("Couldn't authenticate");
   expect(runReason({ ...failed, errorCategory: "unknown" })).toBe("Failed");
   expect(runReason({ ...failed, errorCategory: "constructor" })).toBe("Timed out");
   expect(runReason(failed)).toBe("Timed out");
-  expect(runReason({ ...failed, errorSummary: null })).toBe("timeout");
-  expect(runReason({ ...failed, errorSummary: null, errorCode: null })).toBe("Failed");
+  expect(runReason({ ...failed, errorSummary: null })).toBeUndefined();
+  expect(runReason({ ...failed, errorSummary: null, errorCode: null })).toBeUndefined();
 });
 
 it("groups by local midnight newest day first without reordering a day's runs", () => {
@@ -145,7 +145,7 @@ const messages: HistoryMessage[] = [
   ] },
   { role: "tool", stepId: "t2", text: "Timeout 1", isError: true },
   { role: "tool", stepId: "t3", text: "Timeout 2", isError: true },
-  { role: "assistant", stepCalls: [{ id: "t4", name: "handoff_to_human" }] },
+  { role: "assistant", stepCalls: [{ id: "t4", name: "handoff_to_human", args: "[]" }] },
   { role: "tool", stepId: "t4", text: "Sent" },
   { role: "assistant", text: run.text },
 ].map((message, i) => ({ ...message, runId: run.id, seq: 19 + i, at: startedAt + i } as HistoryMessage));
@@ -169,14 +169,14 @@ it("links the sample's timed steps to history by id, keeping both failed attempt
     { kind: "person", name: "web", text: "“Please refund this.”", textTone: "ink" },
     { name: "claude-haiku-4-5", offsetMs: 100, durationMs: 300, costUsd: .0009, costStatus: "billed" },
     { name: "sonnet", text: "Called get_order_status" },
-    { name: "get_order_status", input: "{}", result: "Paid\nDetails", text: "Paid", textTone: "muted", failed: false },
+    { name: "get_order_status", input: undefined, result: "Paid\nDetails", text: "Paid", textTone: "muted", failed: false },
     { name: "sonnet", text: "Called create_refund", tokens: { input: 1234, cached: 800, output: 50 } },
     { name: "create_refund", input: "first", failed: true, retry: false, text: "Timed out", textTone: "ink",
       errorDetail: "ETIMEDOUT · timeout · can be retried" },
     { name: "create_refund", input: "again", failed: true, retry: true, offsetMs: 34_200, durationMs: 30_000, error: "Timed out",
       errorDetail: "ETIMEDOUT · timeout · not retryable" },
     { name: "sonnet", text: "Called handoff_to_human" },
-    { name: "handoff_to_human", result: "Sent", durationMs: 400, costUsd: 0 },
+    { name: "handoff_to_human", input: undefined, result: "Sent", durationMs: 400, costUsd: 0 },
     { key: "reply", kind: "reply", name: "", text: "“Handed off. Done.”", textTone: "ink" },
   ]);
   expect(result.rows[1].text).toBeUndefined();
@@ -188,15 +188,15 @@ it("uses the sample history alone when SQL is absent, without guessing timings, 
     timed: false, modelCalls: null, modelCostUsd: null, toolCostUsd: null, runningCostUsd: null, totalCostUsd: .0812,
   });
   expect(result.rows).toMatchObject([
-    { name: "Person", text: "“Please refund this.”" },
+    { kind: "person", name: "", text: "Please refund this." },
     { kind: "model", name: "", text: "Called get_order_status" },
-    { name: "get_order_status", input: "{}", text: "Paid", result: "Paid\nDetails" },
+    { name: "get_order_status", input: undefined, text: "Paid", result: "Paid\nDetails" },
     { text: "Called create_refund twice" },
     { name: "create_refund", input: "first", failed: true, error: "Timeout 1", textTone: "ink" },
     { name: "create_refund", input: "again", failed: true, error: "Timeout 2", retry: false },
     { text: "Called handoff_to_human" },
-    { name: "handoff_to_human", text: "Sent" },
-    { kind: "model", name: "", text: undefined },
+    { name: "handoff_to_human", input: undefined, text: "Sent" },
+    { kind: "model", name: "", text: "Wrote the reply" },
     { key: "reply", kind: "reply", name: "", text: "“Handed off. Done.”", textTone: "ink" },
   ]);
   for (const row of result.rows) {
@@ -220,6 +220,7 @@ it("omits the reply row for a completed run with no reply text", () => {
   for (const source of [steps, undefined]) {
     const result = buildRunSteps({ run: { ...run, text: "  " }, messages, steps: source });
     expect(result.rows.some(row => row.kind === "reply")).toBe(false);
+    expect(result.rows.some(row => row.text === "Wrote the reply")).toBe(false);
   }
 });
 

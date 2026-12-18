@@ -3,6 +3,8 @@ import { ArrowRight, ChevronDown, ChevronRight } from "lucide-react";
 import { CopyAsPrompt } from "@/components/obs/copy-as-prompt";
 import { ObsDrawer } from "@/components/obs/drawer";
 import { inlineLinkStyle, InlineLink } from "@/components/obs/inline-link";
+import { Parts } from "@/components/obs/issue-table";
+import { StatusMark } from "@/components/obs/status-dot";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent } from "@/components/ui/collapsible";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -12,16 +14,17 @@ import { useMe } from "@/lib/client/me";
 import { useRead } from "@/lib/client/request";
 import { knownRun, locateRun, requiresRunSession, useRun, useRunErrors, useRunMessages } from "@/lib/client/runs";
 import { getSession } from "@/lib/client/sessions";
-import type { RunStepError, SessionRun } from "@/lib/client/types";
+import type { SessionRun } from "@/lib/client/types";
 import { openDrawer } from "@/lib/drawers";
-import { useHomeState } from "@/lib/home-state";
+import { rangeWindow, useHomeState } from "@/lib/home-state";
+import type { TitlePart } from "@/lib/issue-model";
 import { routeFor } from "@/lib/nav";
 import { Link, usePath } from "@/lib/router";
 import { formatClock, formatCount, formatDayLabel, formatPercent, formatRunCost } from "@/lib/time-words";
 import { cn } from "@/lib/utils";
-import { formatStepTook, formatTook, fromRun, runReason } from "./run-list";
+import { formatStepTook, formatTook, fromRun, isHandedOff, runReason } from "./run-list";
 import { buildRunSteps, type RunSteps, type StepRow } from "./run-steps";
-import { RunStatusWord } from "./run-table";
+import { RunReason, RunStatusWord } from "./run-table";
 import {
   ActionsSkeleton, Code, DrawerMessage, DrawerSkeleton, Dots, MetaSkeleton, promptLead, RetryButton, whenPhrase,
 } from "./shared";
@@ -29,30 +32,39 @@ import {
 const OPEN = new Set(["queued", "running", "input_required"]);
 const TITLE_MAX = 90;
 const LIVE_MS = 5_000;
-const cut = (text: string, max: number) => text.length > max ? text.slice(0, max - 1).trimEnd() + "…" : text;
-const layerWords: Record<string, string> = {
-  api: "API error", admission: "Queued", model: "Model error", tool: "Tool error", harness: "Run error", delivery: "Delivery error",
-};
+/** Cut at the last whole word that fits. */
+function cut(text: string, max: number) {
+  if (text.length <= max) return text;
+  // A word that ends right at the limit still fits before the "…".
+  const space = text.lastIndexOf(" ", max - 1);
+  return (space > max / 2 ? text.slice(0, space) : text.slice(0, max - 1)).replace(/[\s,;:.\-–—]+$/u, "") + "…";
+}
 
 export function RunDrawer({ value: runId }: { value: string }) {
   const path = usePath();
   const route = routeFor(path, { preview: true });
   const onSession = route.page === "session" ? route.id : undefined;
   const known = knownRun(runId);
-  // Quick find can open a run from another session over the current one.
+  // Quick find can open a run from another session over the current one. Only the legacy API, which can't look a run
+  // up by its ID, takes the session on screen as the run's.
   const direct = known?.sessionId ?? (requiresRunSession ? onSession : undefined);
-  const located = useRead(locateRun, runId, {}, !!requiresRunSession && !direct);
-  const owner = direct ?? located.data?.sessionId;
-  const query = owner ? { session: owner, run: runId } : requiresRunSession ? undefined : { run: runId };
 
   const [live, setLive] = useState(false);
-  const read = useRun(query, { pollMs: live ? LIVE_MS : undefined });
+  const poll = { pollMs: live ? LIVE_MS : undefined };
+  // A pasted link has only the run ID, and v3 finds its session. Only if that fails does analytics look the run up.
+  const byId = useRun(direct || requiresRunSession ? undefined : { run: runId }, poll);
+  const byIdFailed = !direct && (!!requiresRunSession || (!!byId.error && !byId.data));
+  const located = useRead(locateRun, runId, {}, byIdFailed);
+  const owner = direct ?? byId.data?.sessionId ?? located.data?.sessionId;
+  const inSession = useRun(direct || located.data ? { session: owner!, run: runId } : undefined, poll);
+  const read = direct || byIdFailed ? inSession : byId;
   const run = read.data;
   const session = run?.sessionId ?? owner;
   if (run && OPEN.has(run.status) !== live) setLive(OPEN.has(run.status));
-  const detail = useRead(getSession, session ?? "", {}, !!session);
-  const messages = useRunMessages(run && session ? { session, run: runId, historyAfter: run.historyAfter } : undefined,
-    { pollMs: live ? LIVE_MS : undefined });
+  // An indexed-only run is its summary alone: its session or its place in it is gone.
+  const kept = !run?.indexedOnly;
+  const detail = useRead(getSession, session ?? "", {}, !!session && kept);
+  const messages = useRunMessages(run && session && kept ? { session, run: runId, historyAfter: run.historyAfter } : undefined, poll);
   // Steps and errors reach analytics after a run ends; their window stays fixed so reads don't repeat.
   const bounds = run?.endedAt ? { since: run.startedAt - 60_000, until: run.endedAt + 15 * 60_000 } : undefined;
   const steps = useRead(listSteps, { runId, limit: 200, since: bounds?.since ?? 0, until: bounds?.until ?? 0 }, {}, !!bounds);
@@ -65,32 +77,31 @@ export function RunDrawer({ value: runId }: { value: string }) {
     run, actor: run.actor, steps: partial ? undefined : steps.data?.steps, messages: messages.data ?? [],
   }), [run, steps.data, partial, messages.data]);
 
-  const notFound = (!direct && located.data === null) || read.error?.status === 404;
+  const notFound = read.error?.status === 404 || (byIdFailed && located.data === null)
+    || (byId.error?.status === 404 && !!located.error && isAnalyticsUnavailable(located.error));
   if (notFound) {
     return (
       <ObsDrawer title="Run not found">
-        <DrawerMessage>
+        <DrawerMessage action={!direct && <RetryButton onClick={() => {
+          void byId.reload();
+          void located.reload();
+        }} />}>
           {direct ? <>No run <Code>{runId}</Code> in this session. It may have been deleted with its session.</>
-            : <>No finished run has the ID <Code>{runId}</Code>. A run shows up here a few minutes after it ends.</>}
+            : <>No run has the ID <Code>{runId}</Code>. Check the link: a run that just started can take a moment to show up.</>}
         </DrawerMessage>
       </ObsDrawer>
     );
   }
-  if (located.error && isAnalyticsUnavailable(located.error)) {
-    return (
-      <ObsDrawer title="Can't open this run right now">
-        <DrawerMessage action={<RetryButton onClick={() => void located.reload()} />}>
-          A link with only a run ID, like <Code>{runId}</Code>, needs analytics to find the run, and analytics isn't available
-          right now. Opening the run from its session or its customer still works.
-        </DrawerMessage>
-      </ObsDrawer>
-    );
-  }
-  const failed = read.error ?? (located.error && !located.data ? located.error : undefined);
+  const failed = read.error ?? (byIdFailed && located.error ? located.error : undefined);
   if (failed) {
     return (
       <ObsDrawer title="Couldn't load this run">
-        <DrawerMessage action={<RetryButton onClick={() => void (read.error ? read.reload() : located.reload())} />}>
+        <DrawerMessage action={<RetryButton onClick={() => {
+          // A pasted link retries both ways of finding the run.
+          if (!byIdFailed) return void read.reload();
+          void byId.reload();
+          void (located.error ? located.reload() : read.reload());
+        }} />}>
           Something went wrong on our side. Try again in a moment.
         </DrawerMessage>
       </ObsDrawer>
@@ -104,34 +115,44 @@ export function RunDrawer({ value: runId }: { value: string }) {
     );
   }
 
-  const agent = detail.data?.agent ?? known?.run?.agent;
+  const agent = run.agent || detail.data?.agent || known?.run?.agent;
   const person = run.actor || known?.run?.personId;
   const personValue = known?.run?.personId || run.actor;
-  const title = model.title ? cut(model.title, TITLE_MAX) : `Run on ${agent ?? "an agent"}, ${when(run.startedAt)}`;
+  const handedOff = run.handedOff ?? known?.run?.handedOff;
+  const handed = isHandedOff({ status: run.status, handedOff });
+  // Named by what the person asked, in their quotes; without a message, by the person.
+  const message = run.title || model.title;
+  const said = message && cut(message, TITLE_MAX);
+  // A person's words are quoted; a schedule's prompt isn't anyone's.
+  const quoted = !!said && !!(run.actor || known?.run?.personId);
+  const titleText = said ? (quoted ? `“${said}”` : said) : person ? `Run for ${person}` : `Run on ${agent || "an agent"}, ${when(run.startedAt)}`;
+  const title = quoted ? <><span aria-hidden="true" className="-ml-[0.36em]">“</span>{said}<span aria-hidden="true">”</span></> : titleText;
   const { inputTokens, outputTokens, cacheReadTokens = 0 } = run.usage;
   const cached = inputTokens > 0 && cacheReadTokens > 0 ? ` (${formatPercent(cacheReadTokens / inputTokens)} cached)` : "";
   const prompt = `${promptLead(me.data?.name)} run ${runId}${session ? ` in session ${session}` : ""}${person ? ` for ${person}` : ""}. `
-    + "Walk me through each step, say where it went wrong and why, and what it cost.";
-  const issues = uniqueIssues(errors.data);
-  // The same words the lists use for this run.
-  const reason = runReason({
-    ...(known?.run ? fromRun(known.run) : {
-      id: runId, sessionId: session ?? "", agent: agent ?? "", personId: "", actor: run.actor ?? "", startedAt: run.startedAt,
-      durationMs: model.durationMs, costUsd: run.usage.costUsd, errorCode: run.error?.code ?? null,
-      errorCategory: steps.data?.steps.find(step => step.kind === "tool" && !step.ok)?.errorCategory || null,
-      errorSummary: run.error?.message ?? null,
-      failedTools: [...new Set(run.toolSteps.filter(step => !step.ok).map(step => step.name))],
-    }),
-    status: run.status,
-  });
+    + (handed
+      ? "It ended with the agent handing the person to our team. Walk me through each step, say why it handed off, whether it should have, and what it cost."
+      : "Walk me through each step, say where it went wrong and why, and what it cost.");
+  const issues = [...new Set((errors.data ?? []).map(error => error.issueKey).filter(Boolean))];
+  // The same words the lists use for this run. A pasted link learns its failed tools from analytics.
+  const failedSteps = steps.data?.steps.filter(step => step.kind === "tool" && !step.ok);
+  const listed = known?.run ? fromRun(known.run) : {
+    id: runId, sessionId: session ?? "", agent: agent ?? "", personId: "", actor: run.actor ?? "", startedAt: run.startedAt,
+    durationMs: model.durationMs, costUsd: run.usage.costUsd, errorCode: run.error?.code ?? null,
+    errorCategory: failedSteps?.[0]?.errorCategory || null, errorSummary: run.error?.message || null,
+    failedTools: [...new Set(run.toolSteps.length ? run.toolSteps.filter(step => !step.ok).map(step => step.name) : failedSteps?.map(step => step.toolName))],
+  };
+  const reasonRun = { ...listed, status: run.status, handedOff };
+  const reason = runReason(reasonRun);
 
   return (
     <ObsDrawer
       title={title}
+      titleText={titleText}
       status={(
         <span className="inline-flex flex-wrap items-center text-[13px]/5">
-          <RunStatusWord status={run.status} />
-          {reason && <><span aria-hidden="true" className="text-muted-foreground/60 px-1.5">·</span><span className="text-muted-foreground">{reason}</span></>}
+          <RunStatusWord status={run.status} handedOff={handedOff} />
+          {reason && <><span aria-hidden="true" className="text-muted-foreground/60 px-1.5">·</span><span className="text-muted-foreground"><RunReason run={reasonRun} /></span></>}
         </span>
       )}
       meta={(
@@ -156,11 +177,12 @@ export function RunDrawer({ value: runId }: { value: string }) {
       actions={(
         <>
           <CopyAsPrompt prompt={prompt} variant="default" />
-          {session && session !== onSession && (
+          {session && session !== onSession && kept && !detail.error && (
             <Button variant="outline" render={<Link to={`sessions/${encodeURIComponent(session)}#${encodeURIComponent(runId)}`} />}>
               Open session <ArrowRight />
             </Button>
           )}
+          {!kept && <span className="text-muted-foreground self-center text-[13px]/5">Its conversation is gone</span>}
         </>
       )}
     >
@@ -169,9 +191,9 @@ export function RunDrawer({ value: runId }: { value: string }) {
           This run is paused until someone answers it. Answer it from its session.
         </p>
       )}
-      {issues.length > 0 && <RunIssues issues={issues} />}
+      {issues.length > 0 && <RunIssues keys={issues} at={run.startedAt} agent={agent} />}
       <Steps model={model} run={run} stepsError={steps.error} partial={partial} stepsLoading={steps.loading} live={live}
-        quote={!!model.title && model.title.length > TITLE_MAX} />
+        handedOff={handed} quote={!!message && (message.length > TITLE_MAX || !quoted)} onRetry={() => void steps.reload()} />
     </ObsDrawer>
   );
 }
@@ -184,39 +206,41 @@ function when(ts: number) {
   return `${formatDayLabel(ts)}, ${formatClock(ts)}`;
 }
 
-function uniqueIssues(errors?: RunStepError[]) {
-  const seen = new Map<string, RunStepError>();
-  for (const error of errors ?? []) if (error.issueKey && !seen.has(error.issueKey)) seen.set(error.issueKey, error);
-  return [...seen.values()];
-}
+type RunIssue = { key: string; title?: TitlePart[]; size?: string };
 
-// Subscribe only for runs that have issues. The shared list also holds
-// one-offs and the distinct count for the day picked on Home.
-function RunIssues({ issues }: { issues: RunStepError[] }) {
-  const { window, agent, day } = useHomeState();
-  const { data } = useIssueList({ days: window.days, agent, pickedDay: day });
-  const sizes = new Map(data && [...data.issues, ...data.oneOffs].map(issue => [issue.key, issue.runsShown]));
-  return (
-    <div className="mb-8 space-y-2">
-      {issues.map(issue => {
-        const n = sizes.get(issue.issueKey);
-        const size = n === undefined ? undefined : `${formatCount(n)} ${n === 1 ? "run" : "runs"} ${whenPhrase(window)}`;
-        return <PartOf key={issue.issueKey} issue={issue} size={size} />;
-      })}
-    </div>
-  );
+/** The issues this run counts toward, named as Issues names them: in Home's range when the run falls in it, otherwise
+ *  over the last 30 days. Only a run with issues subscribes to the shared list, which also holds one-offs and the
+ *  distinct count for the day picked on Home. */
+function RunIssues({ keys, at, agent }: { keys: string[]; at: number; agent?: string }) {
+  const state = useHomeState();
+  // Only a run outside Home's range reads the longer list.
+  const inRange = at >= state.window.since && at < state.window.until;
+  const window = useMemo(() => inRange ? state.window : rangeWindow("30d", Date.now()), [inRange, state.window]);
+  // Home's agent filter names issues by that agent's runs; a run on another agent counts account-wide.
+  const list = useIssueList({
+    days: window.days, agent: state.agent && state.agent === agent ? state.agent : undefined, pickedDay: inRange ? state.day : undefined,
+  });
+  const issues = keys.map((key): RunIssue => {
+    const issue = list.data && (list.data.issues.find(i => i.key === key) ?? list.data.oneOffs.find(i => i.key === key));
+    if (!issue) return { key };
+    const n = issue.runsShown;
+    return { key, title: issue.title, size: `${formatCount(n)} ${n === 1 ? "run" : "runs"} ${whenPhrase(window)}` };
+  });
+  return <div className="mb-8 space-y-2">{issues.map(issue => <PartOf key={issue.key} issue={issue} />)}</div>;
 }
 
 /** The one issue this run counts toward. Issues are raised only in Issues; a run links to its issue. */
-function PartOf({ issue, size }: { issue: RunStepError; size?: string }) {
+function PartOf({ issue }: { issue: RunIssue }) {
   return (
-    <button type="button" onClick={() => openDrawer("issue", issue.issueKey)}
+    <button type="button" onClick={() => openDrawer("issue", issue.key)}
       className="group bg-card hover:bg-muted/60 focus-visible:ring-ring flex min-h-11 w-full cursor-pointer items-center gap-3 border px-3 py-2.5 text-left text-[13px]/5 outline-none focus-visible:ring-2">
       <span className="min-w-0 flex-1 truncate">
-        <span className="text-muted-foreground">Part of </span>
-        <span className={cn(inlineLinkStyle, "group-hover:decoration-foreground text-sm/5 font-medium")}>{issue.summary || layerWords[issue.layer] || "an issue"}</span>
+        <span className="text-muted-foreground">Part of{issue.title ? ": " : " "}</span>
+        <span className={cn(inlineLinkStyle, "group-hover:decoration-foreground text-sm/5 font-medium")}>
+          {issue.title ? <Parts parts={issue.title} /> : "an issue"}
+        </span>
       </span>
-      {size && <span className="text-muted-foreground shrink-0">{size}</span>}
+      {issue.size && <span className="text-muted-foreground shrink-0">{issue.size}</span>}
       <ChevronRight className="text-muted-foreground size-4 shrink-0" />
     </button>
   );
@@ -224,24 +248,53 @@ function PartOf({ issue, size }: { issue: RunStepError; size?: string }) {
 
 const GRID = "grid grid-cols-[minmax(0,1fr)_minmax(0,168px)_56px_72px] items-start gap-x-4";
 
-function Steps({ model, run, stepsError, partial, stepsLoading, live, quote }: {
-  model: RunSteps; run: SessionRun; stepsError?: unknown; partial: boolean; stepsLoading: boolean; live: boolean; quote: boolean;
+function Steps({ model, run, stepsError, partial, stepsLoading, live, handedOff, quote, onRetry }: {
+  model: RunSteps; run: SessionRun; stepsError?: unknown; partial: boolean; stepsLoading: boolean; live: boolean; handedOff: boolean;
+  quote: boolean; onRetry: () => void;
 }) {
   const timed = model.timed;
   // Only the first failure opens by itself; a retry that failed the same way stays one click away.
   const firstFailure = model.rows.find(row => row.failed && row.kind === "tool")?.key;
+  // The call that handed the person over, by its ID, or else the last call to the handoff tool. It opens by itself too.
+  const handoff = handedOff && run.handoff
+    ? (model.rows.find(row => row.key === run.handoff!.callId) ?? model.rows.findLast(row => row.kind === "tool" && row.name === run.handoff!.tool))?.key
+    : undefined;
   const span = model.durationMs ?? Math.max(1, Date.now() - run.startedAt);
   const ended = run.endedAt ?? Date.now();
+  // A cut step list would put the missing calls' costs on running time, so it reads as unavailable.
+  const unavailable = partial || (!!stepsError && isAnalyticsUnavailable(stepsError));
+  // An indexed-only run keeps its record; what the agent and the person said went with its session.
+  const gone = "Its conversation is gone, usually because its session was deleted.";
+  if (run.indexedOnly && !timed && !stepsLoading) {
+    return (
+      <DrawerMessage action={stepsError ? <RetryButton onClick={onRetry} /> : undefined}>
+        {gone} {unavailable ? "Its steps come from analytics, which isn't available right now."
+          : stepsError ? "Its steps couldn't load." : "Analytics has no steps for it either."}
+      </DrawerMessage>
+    );
+  }
   const note = live ? "Step times and costs appear a few minutes after the run ends."
     : stepsLoading ? undefined
-    : partial || isAnalyticsUnavailable(stepsError) ? "Step times and costs aren't available right now. These steps are from the conversation."
+    : run.indexedOnly ? `${gone} Steps, times and costs come from analytics.`
+    : unavailable ? "Step times and costs aren't available right now. These steps are from the conversation."
     : stepsError ? "Step times and costs couldn't load. These steps are from the conversation."
     : !timed && Date.now() - ended < 15 * 60_000 ? "Step times and costs appear a few minutes after a run ends."
     : !timed ? "No step times were recorded for this run. These steps are from the conversation." : undefined;
   return (
     <section aria-labelledby="run-steps">
-      <h3 id="run-steps" className="mb-3 text-[15px]/[22px] font-semibold">Steps</h3>
-      {note && <p className="text-muted-foreground -mt-1 mb-3 text-[13px]/5">{note}</p>}
+      <div className="mb-3 flex items-baseline justify-between gap-4">
+        <h3 id="run-steps" className="text-[15px]/[22px] font-semibold">Steps</h3>
+        {handedOff && (
+          <span className="text-muted-foreground text-[13px]/5">
+            Ended by handing off to your team{run.handoff?.tool && <> with <code className="text-foreground font-mono text-xs/5">{run.handoff.tool}</code></>}
+          </span>
+        )}
+      </div>
+      {note && (
+        <p className="text-muted-foreground -mt-1 mb-3 text-[13px]/5">
+          {note}{!!stepsError && !run.indexedOnly && <> <InlineLink onClick={onRetry}>Try again</InlineLink></>}
+        </p>
+      )}
       <div className="bg-card border">
         {timed && (
           <div className={cn(GRID, "text-muted-foreground bg-muted/40 h-10 items-center border-b px-3 text-xs/4")}>
@@ -254,7 +307,7 @@ function Steps({ model, run, stepsError, partial, stepsLoading, live, quote }: {
         <ol>
           {model.rows.map(row => (
             <Step key={row.key} row={row.kind === "person" && !quote ? { ...row, text: undefined } : row}
-              span={span} timed={timed} open={row.key === firstFailure} />
+              span={span} timed={timed} open={row.key === firstFailure || row.key === handoff} handoff={row.key === handoff} />
           ))}
         </ol>
         {timed && (
@@ -278,7 +331,7 @@ function Steps({ model, run, stepsError, partial, stepsLoading, live, quote }: {
 
 const kindWords = { person: "Person", model: "Model call", tool: "Tool", reply: "Reply" } as const;
 
-function Step({ row, span, timed, open: openAtFirst }: { row: StepRow; span: number; timed: boolean; open: boolean }) {
+function Step({ row, span, timed, open: openAtFirst, handoff }: { row: StepRow; span: number; timed: boolean; open: boolean; handoff: boolean }) {
   // Details add only what the line above doesn't already say.
   const error = row.error && row.error !== row.text ? row.error : undefined;
   const result = !row.failed && row.result && row.result.split(/\r?\n/, 1)[0] !== row.text?.replace(/…$/, "") ? row.result : undefined;
@@ -287,8 +340,8 @@ function Step({ row, span, timed, open: openAtFirst }: { row: StepRow; span: num
   const [open, setOpen] = useState(openAtFirst);
   const name = (
     <span className="flex min-w-0 items-baseline gap-2 text-[13px]/5">
-      <span aria-hidden="true" className={cn("size-2 shrink-0 translate-y-px", row.failed ? "bg-destructive" : row.kind === "person" || row.kind === "reply" ? "bg-foreground" : "bg-muted-foreground")} />
-      <span className="text-muted-foreground shrink-0">{row.retry ? "Retry" : kindWords[row.kind]}</span>
+      <StatusMark className="translate-y-px" tone={row.failed ? "error" : handoff ? "handedOff" : row.kind === "person" || row.kind === "reply" ? "ink" : "muted"} />
+      <span className="text-muted-foreground shrink-0">{row.retry ? "Retry" : row.kind === "person" && !row.name ? "Prompt" : kindWords[row.kind]}</span>
       {row.name && <span className={cn("min-w-0 truncate", row.kind === "person" ? "" : "font-mono text-xs/5")}>{row.name}</span>}
       {details && <ChevronDown aria-hidden="true" className={cn("text-muted-foreground ml-auto size-3.5 shrink-0 self-center transition-transform duration-150 motion-reduce:transition-none", open && "rotate-180")} />}
     </span>

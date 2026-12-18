@@ -42,7 +42,19 @@ function replyRow(run: SessionRun): StepRow[] {
   return [];
 }
 
-function toolRow(id: string, name: string, input: string | undefined, answer?: HistoryMessage, step?: Step): StepRow {
+/** "{}" or "[]" says nothing, so it isn't shown. */
+function emptyJson(text?: string) {
+  if (!text?.trim()) return true;
+  try {
+    const value = JSON.parse(text);
+    return typeof value === "object" && value !== null && Object.keys(value).length === 0;
+  } catch {
+    return false;
+  }
+}
+
+function toolRow(id: string, name: string, args: string | undefined, answer?: HistoryMessage, step?: Step): StepRow {
+  const input = emptyJson(args) ? undefined : args;
   const failed = step ? !step.ok : !!answer?.isError;
   const result = answer?.text;
   const error = failed ? step?.errorSummary || result : undefined;
@@ -57,8 +69,9 @@ type Input = { run: SessionRun; actor?: string; steps?: Step[]; messages: Histor
 export function buildRunSteps({ run, actor, steps, messages }: Input): RunSteps {
   const title = collapse(messages.find(m => m.role === "user")?.text);
   const rows: StepRow[] = [{
-    key: "person", kind: "person", name: actor || "Person", retry: false, failed: false,
-    text: title && `“${title}”`, textTone: "ink",
+    key: "person", kind: "person", name: actor || "", retry: false, failed: false,
+    // A person's words are quoted; a schedule's prompt isn't anyone's.
+    text: title && (actor ? `“${title}”` : title), textTone: "ink",
   }];
   const answers = new Map<string, HistoryMessage>();
   const inputs = new Map<string, string>();
@@ -76,10 +89,13 @@ export function buildRunSteps({ run, actor, steps, messages }: Input): RunSteps 
   if (!steps?.length) {
     const responses = run.responses?.filter(r => r.kind === "response");
     let index = 0;
+    const lastAssistant = messages.findLast(m => m.role === "assistant" && (m.stepCalls?.length || m.text?.trim()));
     for (const message of messages) {
       if (message.role !== "assistant") continue;
       const calls = message.stepCalls ?? [];
-      const text = calls.length ? called(calls.map(c => c.name)) : undefined;
+      // As with timed steps, the last call with no tools wrote the reply.
+      const text = calls.length ? called(calls.map(c => c.name))
+        : message === lastAssistant && collapse(run.text) ? "Wrote the reply" : undefined;
       if (!text && !message.text?.trim()) continue;
       rows.push({
         key: `model-${message.seq}`, kind: "model", name: modelName(responses?.[index++]?.model),

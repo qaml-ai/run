@@ -1,5 +1,6 @@
 import { Fragment, type ReactNode } from "react";
 import { InlineLink, inlineLinkStyle } from "@/components/obs/inline-link";
+import { markTool, Parts } from "@/components/obs/issue-table";
 import { StatusDot } from "@/components/obs/status-dot";
 import {
   EmptyCell, Table, TableBody, TableCell, TableFrame, TableHeader, TableMeta, TableRow,
@@ -8,18 +9,27 @@ import type { RunStatus } from "@/lib/client/types";
 import { openDrawer } from "@/lib/drawers";
 import { cn } from "@/lib/utils";
 import { formatClock, formatCount, formatDayLabel, formatRunCost } from "@/lib/time-words";
-import { byLocalDay, formatTook, runReason, type ListRun } from "./run-list";
+import { byLocalDay, formatTook, isHandedOff, runReason, runTitle, type ListRun } from "./run-list";
 
-/** One vocabulary: red failed, blue working now, ink waiting for someone; everything else a plain word. */
-export function RunStatusWord({ status, align }: { status: RunStatus; align?: boolean }) {
+/** One vocabulary (mock F, round 4): red failed, blue working now, ink waiting for someone, half-filled grey handed off;
+ *  Completed, Stopped and Queued are a muted word. A completed run reads Handed off only when the API says a handoff
+ *  ended it. */
+export function RunStatusWord({ status, handedOff, align }: { status: RunStatus; handedOff?: boolean; align?: boolean }) {
+  if (isHandedOff({ status, handedOff })) return <StatusDot tone="handedOff">Handed off</StatusDot>;
   if (status === "failed") return <StatusDot tone="error">Failed</StatusDot>;
   if (status === "running") return <StatusDot tone="live">Running</StatusDot>;
   if (status === "input_required") return <StatusDot tone="ink">Waiting</StatusDot>;
   const word = status === "completed" ? "Completed" : status === "cancelled" ? "Stopped" : "Queued";
   // In a column, a plain word keeps the marker's room so every status starts at the same x.
   return align
-    ? <span className="inline-flex items-center gap-2 text-[13px]/5"><span aria-hidden="true" className="size-2 shrink-0" />{word}</span>
-    : <span className="text-[13px]/5">{word}</span>;
+    ? <span className="text-muted-foreground inline-flex items-center gap-2 text-[13px]/5"><span aria-hidden="true" className="size-2 shrink-0" />{word}</span>
+    : <span className="text-muted-foreground text-[13px]/5">{word}</span>;
+}
+
+/** A run's reason in words, its tool name in Geist Mono. */
+export function RunReason({ run }: { run: ListRun }) {
+  const reason = runReason(run);
+  return reason ? <Parts parts={markTool(reason, run.failedTools[0])} /> : null;
 }
 
 /** Where a drawer list left off, so Back from a run returns to the same row. */
@@ -28,16 +38,30 @@ export function rememberPlace(run: string) {
   history.replaceState({ ...history.state, drawerPlace: { run, scroll: body?.scrollTop ?? 0 } }, "");
 }
 
-const quoted = (text: string) => `“${text}”`;
+export const quoted = (text: string) => `“${text}”`;
+
+/** A customer's words in curly quotes, cut with an ellipsis as one piece. The opening quote hangs left so the words
+ *  line up with the line under them. Words nobody said (a schedule's prompt) go unquoted. */
+export function Quoted({ text, said = true }: { text: string; said?: boolean }) {
+  return said
+    ? <span className="-ml-[0.36em] block min-w-0 truncate">“{text}”</span>
+    : <span className="block min-w-0 truncate">{text}</span>;
+}
+
+/** Who a run was for, as lists and headers name them. */
+export const runPerson = (run: Pick<ListRun, "actor" | "personId" | "sessionKey">) => run.actor || run.personId || run.sessionKey || "";
 
 type Props = {
   runs: ListRun[];
-  /** The runs list names each run by its person; a person's own list names it by what they asked. */
+  /** Runs are named by what the person asked. Across people, a run without a message is named by its person, and the
+   *  person sits under the message; a person's own list never repeats them. */
   name: "person" | "message";
+  /** Messages read from conversations, for runs whose source has no title. */
   titles?: Map<string, string>;
   /** An issue's own list names the reason only on runs that didn't fail: for the rest, the issue is the reason. */
   reason?: "all" | "unfailed";
-  /** Columns that would repeat the list's own filter stay out, decided by the filter so they never jump. */
+  /** Names the agent under each run when the list spans agents. Status stays out when the filter fixes it. Both are
+   *  decided by the filter so the layout never jumps. */
   agentColumn?: boolean; statusColumn?: boolean;
   /** A one-day range doesn't need a header for its day. */
   dayHeaders?: boolean;
@@ -52,15 +76,13 @@ function Head({ children, numeric }: { children: ReactNode; numeric?: boolean })
 
 export function RunTable({ runs, name, titles, reason = "all", total, onMore, agentColumn = true, statusColumn = true, dayHeaders = true }: Props) {
   const more = total !== undefined && total > runs.length && onMore;
-  const agents = agentColumn;
-  const columns = 4 + (agents ? 1 : 0) + (statusColumn ? 1 : 0);
+  const columns = 4 + (statusColumn ? 1 : 0);
   return (
     <TableFrame>
       <Table className="table-fixed">
         <colgroup>
           <col />
-          {agents && <col className="w-[118px]" />}
-          {statusColumn && <col className="w-[104px]" />}
+          {statusColumn && <col className="w-[112px]" />}
           <col className="w-[84px]" />
           <col className="w-[52px]" />
           <col className="w-[76px]" />
@@ -68,7 +90,6 @@ export function RunTable({ runs, name, titles, reason = "all", total, onMore, ag
         <TableHeader>
           <tr className="bg-muted/40 border-b">
             <Head>Run</Head>
-            {agents && <Head>Agent</Head>}
             {statusColumn && <Head>Status</Head>}
             <Head numeric>Started</Head>
             <Head numeric>Took</Head>
@@ -83,7 +104,7 @@ export function RunTable({ runs, name, titles, reason = "all", total, onMore, ag
                   {formatDayLabel(day)}
                 </th>
               </tr>}
-              {list.map(run => <RunRow key={run.id} run={run} name={name} title={titles?.get(run.id)} reason={reason} agents={agents} status={statusColumn} />)}
+              {list.map(run => <RunRow key={run.id} run={run} name={name} title={titles?.get(run.id)} reason={reason} agent={agentColumn} status={statusColumn} />)}
             </Fragment>
           ))}
         </TableBody>
@@ -98,31 +119,35 @@ export function RunTable({ runs, name, titles, reason = "all", total, onMore, ag
   );
 }
 
-function RunRow({ run, name, title, reason, agents, status }: {
-  run: ListRun; name: Props["name"]; title?: string; reason: NonNullable<Props["reason"]>; agents: boolean; status: boolean;
+function RunRow({ run, name, title, reason, agent, status }: {
+  run: ListRun; name: Props["name"]; title?: string; reason: NonNullable<Props["reason"]>; agent: boolean; status: boolean;
 }) {
-  const why = reason === "all" || run.status !== "failed" ? runReason(run) : undefined;
-  const label: ReactNode = name === "person"
-    ? run.actor || run.personId || run.sessionKey || "Run at " + formatClock(run.startedAt)
-    : title ? quoted(title) : "Run at " + formatClock(run.startedAt);
+  const reasonText = reason === "all" || run.status !== "failed" ? runReason(run) : undefined;
+  const why = reasonText && <Parts parts={markTool(reasonText, run.failedTools[0])} />;
+  const message = runTitle(run.title) ?? (title?.replace(/\s+/g, " ").trim() || undefined);
+  const who = name === "person" ? runPerson(run) : "";
+  // Under the run's name: who it was for (when the name is their message), what went wrong, then the agent.
+  const meta = [message && who, why, agent && run.agent].filter(Boolean) as ReactNode[];
   const open = () => {
     rememberPlace(run.id);
     openDrawer("run", run.id);
   };
   return (
-    // Every row is the two-line height, so rows with and without a reason keep one rhythm.
+    // Every row is the two-line height, so rows with and without a second line keep one rhythm.
     <TableRow lines={2} className="hover:bg-muted/60 cursor-pointer" onClick={open}>
       <TableCell className="max-w-0">
         {/* The row opens the run; this button is the row's one keyboard target. */}
         <button type="button" onClick={event => { event.stopPropagation(); open(); }}
           data-run={run.id}
-          className={inlineLinkStyle + " focus-visible:ring-ring block max-w-full cursor-pointer truncate text-left text-sm/5 font-medium outline-none focus-visible:ring-2"}>
-          {label}
+          className={cn("focus-visible:ring-ring flex max-w-full cursor-pointer text-left text-sm/5 font-medium outline-none focus-visible:ring-2",
+            message || who ? inlineLinkStyle : "text-muted-foreground font-normal")}>
+          {message ? <Quoted text={message} said={!!(run.actor || run.personId)} /> : <span className="truncate">{who || "Untitled run"}</span>}
         </button>
-        {why && <TableMeta>{why}</TableMeta>}
+        {meta.length > 0 && (
+          <TableMeta>{meta.map((part, i) => <Fragment key={i}>{i > 0 && <span aria-hidden="true" className="px-1">·</span>}{part}</Fragment>)}</TableMeta>
+        )}
       </TableCell>
-      {agents && <TableCell className="max-w-0 truncate text-[13px]/5">{run.agent || <EmptyCell />}</TableCell>}
-      {status && <TableCell><RunStatusWord status={run.status} align /></TableCell>}
+      {status && <TableCell><RunStatusWord status={run.status} handedOff={run.handedOff} align /></TableCell>}
       <TableCell numeric>{formatClock(run.startedAt)}</TableCell>
       <TableCell numeric>{run.durationMs === null ? <EmptyCell /> : formatTook(run.durationMs)}</TableCell>
       <TableCell numeric>{formatRunCost(run.costUsd)}</TableCell>

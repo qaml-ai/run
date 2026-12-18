@@ -16,8 +16,9 @@ afterEach(() => {
 
 // Tab reads before this change, with 0 / 10 enabled goals, were
 // Overview 11 / 33, Usage 9 / 9, Spend 11 / 11, Issues 14 / 14 and Outcomes 62 / 162.
-// Each tab reads the team's issue states once, for the Issues count.
-const counts = { overview: [12, 16], usage: [10, 10], spend: [12, 12], issues: [10, 10], outcomes: [9, 11] };
+// Each tab reads the team's issue states once, for the Issues count. Outcomes' How runs ended adds one
+// handed-off summary and the agents list (which agents can hand off).
+const counts = { overview: [12, 16], usage: [10, 10], spend: [12, 12], issues: [10, 10], outcomes: [11, 13] };
 const tabs = Object.keys(counts) as (keyof typeof counts)[];
 const shell = ["v2/me", "v2/me/v1-migration", "v2/billing", "v3/sessions"];
 const coverage = { truncated: false, pipelineConfigured: null };
@@ -88,9 +89,11 @@ for (const goalCount of [0, 10]) {
     if (tab === "outcomes") {
       // People are counted in SQL, so no goal has its own summaries on this tab.
       expect(summaries.filter(q => q.has("goal"))).toHaveLength(0);
+      expect(summaries.filter(q => q.has("handedOff"))).toHaveLength(1);
       if (!goalCount) {
-        expect(summaries).toHaveLength(1);
-        expect(summaries[0].has("goalHit")).toBe(false);
+        const totals = summaries.filter(q => !q.has("handedOff"));
+        expect(totals).toHaveLength(1);
+        expect(totals[0].has("goalHit")).toBe(false);
       }
     }
     expect(unexpected).toEqual([]);
