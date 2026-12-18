@@ -86,7 +86,7 @@ export function usageCsv(usage: readonly UsageRow[], by: "model" | "day"): strin
       ...modelLines(usage).map(line => [line.label, line.responses, line.input, line.output, line.cost.toFixed(6)]),
     ]
     : [
-      ["day_utc", "model", "kind", "responses", "input", "output", "cost_usd"],
+      ["day", "model", "kind", "responses", "input", "output", "cost_usd"],
       ...usage.toSorted((a, b) => b.day.localeCompare(a.day) || b.cost - a.cost).map(row => [
         row.day, row.model, row.kind ?? "", row.responses, row.input, row.output, row.cost.toFixed(6),
       ]),

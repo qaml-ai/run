@@ -14,6 +14,7 @@ import { endedTotals, endedWhere } from "../ended";
 import { nearestRank, type Bucket } from "../usage/percentiles";
 import { readRows } from "../usage/queries";
 import { goalScope } from "../outcomes/people";
+import { firstDayEnd } from "../usage/queries";
 import { readDaily, readGoalWindow } from "./daily";
 
 type WindowQuery = Bounds & { agent?: string };
@@ -60,18 +61,24 @@ export function useOverview({ range, day, agent, window }: HomeState) {
     since: context.since, until: context.until, length: context.days.length, agent, sessions, hasGoals,
   }, {}, !goals.loading);
   const index = useSessions(undefined, { pollMs: 15_000 });
+  // The previous period is only a fair comparison when recording began by its first day. Until the daily read says so,
+  // no comparison shows, so a claim is never made and then taken back.
+  const start = series.data?.dataStart;
+  const known = series.data !== undefined;
+  const compare = known && (start === undefined || start < firstDayEnd(window.prevSince));
+  const recordedSince = known && start !== undefined && !compare ? start : undefined;
 
   return {
     index,
     newAccount: !current.error && current.data?.runs === 0 && !index.error && index.data?.total === 0,
-    current, previous: previous.data, p50: typical.data,
+    current, previous: compare ? previous.data : undefined, compare, recordedSince, p50: typical.data,
     people: current.data?.people, failedPeople: current.data?.failedPeople,
     billing: billing.data, hasGoals,
     // Some goal applies to only some sessions, so its people are a subset of everyone's.
     goalScoped: sessions === undefined || sessions.length > 0,
     goalLoading: goals.loading || goalCurrent.loading,
     goalError: !!goals.error || !!goalCurrent.error,
-    goal: goalCurrent.data, previousGoal: goalPrevious.data,
+    goal: goalCurrent.data, previousGoal: compare ? goalPrevious.data : undefined,
     series, seriesLoading: goals.loading || series.loading,
   };
 }
