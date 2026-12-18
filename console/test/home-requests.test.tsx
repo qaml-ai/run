@@ -69,6 +69,7 @@ for (const goalCount of [0, 10]) {
         case "v3/runs/summary": summaries.push(searchParams); throw new Error(path);
         case "v3/analytics/sql": {
           const { sql } = JSON.parse(String(init?.body));
+          statements.push(sql);
           const row = { runs: 10, failed: 0, cancelled: 0, people: 1, failed_people: 0, spend: 1, failed_spend: 0,
             handed: 0, handed_people: 0, known: 10, sessions: 10, period: "current", reached: 0 };
           const rows = sql.includes("AS failed_people") || sql.includes("AS period") ? [row] : [];
