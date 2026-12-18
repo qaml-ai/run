@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "camelai-run"
-version = "2.0.0"
-description = "Python SDK for the camelRun v2 API: durable keyed agents, runs, streaming events, decisions and webhooks."
+version = "2.1.0"
+description = "Python SDK for the camelRun v2 and v3 APIs with sync and async clients for agents, sessions and runs."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"

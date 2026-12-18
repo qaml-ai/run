@@ -51,6 +51,11 @@ describe("pending input previews", () => {
     const input = { kind: "approval", prompt: { tool: "merge", options: ["Yes"] } } as const;
     expect(inputText(input)).toBe("Wants to run merge");
     expect(inputText({ ...input, prompt: { ...input.prompt, summary: "Merge #42" } })).toBe("Merge #42");
+    const by = (id: string, name?: string) => inputText({ ...input, prompt: { ...input.prompt, person: { id, name } } });
+    expect(by("42", "Ada")).toBe("Wants to run merge · Requested by Ada (42)");
+    expect(by("43", "Ada")).toContain("Ada (43)");
+    for (const name of [undefined, "", "   ", "42", "Bad\u202e"]) expect(by("42", name)).toMatch(/Requested by 42$/);
+    expect(by("bad\u202e", "Ada")).toBe("Wants to run merge");
     expect(inputOptions(input)).toEqual([]);
     expect(inputText({ kind: "approval", prompt: {} })).toBe("Wants an approval to go on");
     expect(inputText({ kind: "question", prompt: { question: " " } })).toBe("Asked a question");

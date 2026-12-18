@@ -13,7 +13,7 @@
  */
 import type { Agent } from "../agent/context.ts";
 import type { WorkflowRecord } from "../workflows.ts";
-import { boundedJson, taskNotifyMessage, TASK_NOTIFY_TEXT_MAX } from "./task-notify.ts";
+import { boundedJson, boundedNotifyPrompt, taskNotifyMessage, TASK_NOTIFY_TEXT_MAX } from "./task-notify.ts";
 
 export const workflowTaskId = (agentKey: string, workflowId: string): string => `workflow:${agentKey}:${workflowId}`;
 
@@ -172,7 +172,7 @@ export function queueWorkflowInputRequiredOutbox(
   if (!cfg) return false;
   const state = readNotifyState(t, workflowId);
   if (!state || typeof state.notifyWebhook !== "string" || !state.notifyWebhook) return false;
-  const prompt = wait.prompt ? boundedJson(wait.prompt, 4_000) : undefined;
+  const prompt = boundedNotifyPrompt(wait.prompt);
   const payload: Record<string, unknown> = {
     taskId: workflowTaskId(cfg.key, workflowId),
     kind: "workflow",

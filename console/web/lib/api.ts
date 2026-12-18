@@ -405,7 +405,7 @@ export interface PendingInputView {
   runId: string;
   toolCallId: string;
   kind: "approval" | "question";
-  prompt: Record<string, unknown>;
+  prompt: Record<string, unknown> & { person?: { id: string; name?: string } };
   status: "pending" | "answered" | "denied" | "expired";
   expiresAt: number;
 }

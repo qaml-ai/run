@@ -165,8 +165,9 @@ it.each(["503", "truncated", "missing a run"] as const)("uses only indexed spend
 describe("Approval", () => {
   it("shows the summary alongside the actual arguments", async () => {
     const summary = "$240.00 refund on order #51302";
-    vi.mocked(api.listPendingInputs).mockResolvedValue([{ ...approval, prompt: { ...approval.prompt, summary } }]);
+    vi.mocked(api.listPendingInputs).mockResolvedValue([{ ...approval, prompt: { ...approval.prompt, summary, person: { id: "42", name: "Ada Lovelace" } } }]);
     await renderPage();
+    expect(screen.getByText("Ada Lovelace").parentElement?.textContent).toBe("Requested by Ada Lovelace (42)");
     // The summary is the headline; the tool and its arguments sit under it.
     expect(screen.getByRole("heading", { name: summary })).toBeTruthy();
     expect(screen.getByText("returns-agent wants to run")).toBeTruthy();

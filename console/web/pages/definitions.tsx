@@ -203,7 +203,8 @@ export function DefinitionSheet({
   /** How many agents and channels use it, when editing. */
   usedBy?: { agents: number; channels: number };
   onClose: () => void;
-  onSaved: () => void;
+  /** Called with the name it was saved under. */
+  onSaved: (slug: string) => void;
   onEdit: (definition: Definition) => void;
 }) {
   const { mode } = editing;
@@ -351,10 +352,11 @@ export function DefinitionSheet({
           if (!(caught instanceof ApiError && caught.status === 404)) throw caught;
         }
       }
+      // v2 until v3 has a copy that keeps secret values (`secretsFrom`); v3 reads redact them.
       // A copy's hidden saved values ("***") are kept from the definition it copies.
       const secretsFrom = mode === "copy" ? `?secretsFrom=${encodeURIComponent(source!.slug)}` : "";
       await api(path + secretsFrom, { method: "PUT", body: config });
-      onSaved();
+      onSaved(name);
       onClose();
     } catch (caught) {
       setError((caught as Error).message);

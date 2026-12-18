@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { AGENT_PREFIX, STATUS, UNASSIGNED, UNTITLED_AGENT, sessionStatus, storedErrorCode, v3ErrorCode } from "../worker/src/v3/model.ts";
-import { approvalPrompt } from "../worker/src/lib/approval.ts";
+import { approvalPerson, approvalPrompt } from "../worker/src/lib/approval.ts";
 import { redactSecretPatterns } from "../worker/src/lib/secret-patterns.ts";
 import { emailRunTitle, runTitle } from "../worker/src/agent/run-title.ts";
 import { API_ERROR_CODES } from "../worker/src/lib/error-codes.ts";
@@ -19,6 +19,18 @@ import { ORIGIN } from "./helpers/onboarding.ts";
 import { agentBindings } from "./helpers/agent-bindings.ts";
 import { until } from "./helpers/run-report.ts";
 import { startAgentWorker } from "./helpers/test-worker.ts";
+
+test("approval names normalize channel text without treating an ID as a display name", () => {
+  const id = "channel:email:buyer@example.org";
+  assert.deepEqual(approvalPerson(id, " Jean\r\n  Dupont "), { id, name: "Jean Dupont" });
+  for (const name of ["", " ", "A\u202eB", "A\x00B", "a".repeat(501), undefined]) {
+    assert.deepEqual(approvalPerson(id, name), { id });
+  }
+  assert.equal(approvalPerson(null, "Jean Dupont"), undefined);
+  assert.deepEqual(approvalPerson("Acme Corp"), { id: "Acme Corp" });
+  assert.deepEqual(approvalPerson(id, "山田 太郎"), { id, name: "山田 太郎" });
+  for (const unsafe of ["a\nb", "a\tb", "a\u202eb", "a\u2028b"]) assert.equal(approvalPerson(unsafe), undefined);
+});
 
 test("approval substitutions preserve complete values and never expand argument text twice", () => {
   const format = (value: unknown) => approvalPrompt("refund", { value }, "{{value}}");
@@ -481,7 +493,7 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
     }
     const cases = [
       ["  ${{amount}} refund  ", "$240.00 refund"], ["{{summary}}", "Refund order #51302"],
-      [undefined, undefined], ["  ", undefined], ["{{missing}}", undefined],
+      [undefined, undefined], ["Anonymous summary", "Anonymous summary"], ["  ", undefined], ["{{missing}}", undefined],
       ["{{summary}}" + "x".repeat(489), undefined],
     ] as const;
     for (const [i, [approvalSummary, expected]] of cases.entries()) {
@@ -489,17 +501,36 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
       await api("/v3/sessions", "POST", { key, model: "mock/default", tools: [{ ...tool, approvalSummary }] });
       const path = "/v3/sessions/" + key;
       const args = { amount: "240.00", summary: " Refund\n\torder #51302 " };
-      const run = await api(path + "/runs", "POST", { prompt: `Refund [CALL:refund ${JSON.stringify(args)}]`, wait: true });
+      const actor = ["Acme Corp", "  acct  42  ", "Clara\u202e Moss"][i];
+      const run = await api(path + "/runs", "POST", { actor, prompt: `Refund [CALL:refund ${JSON.stringify(args)}]`, wait: true });
       assert.equal(run.status, "input_required");
       const events = (await api(path + "/events?runId=" + run.id)).events;
       const event = events.find((e: { type: string }) => e.type === "input_required").data;
-      for (const input of [run.inputs[0], event, event.input, (await api(path + "/inputs")).runs[0].inputs[0],
+      for (const input of [run.inputs[0], event, event.input, (await api(path)).lastRun.inputs[0],
+        (await api(path + "/runs/" + run.id)).inputs[0], (await api(path + "/inputs")).runs[0].inputs[0],
         (await api("/v2/agents/" + key + "/inputs")).runs[0].inputs[0]]) {
         assert.equal(input.kind, "approval");
         assert.deepEqual(input.prompt, { tool: "refund", args, message: "Approve execution of tool 'refund'?",
+          ...(i < 2 && { person: { id: actor } }),
           ...(expected && { summary: expected }) });
       }
     }
+  });
+
+  await t.test("after wake a newer queued speaker cannot take the active approval", async () => {
+    const { api, control } = await tenant();
+    const session = await api("/v3/sessions", "POST", { key: "waking", model: "mock/default", builtins: ["human"] });
+    const path = "/v3/sessions/waking";
+    const active = await api(path + "/runs", "POST", {
+      actor: "first", prompt: 'Choose [CALL:ask_human {"question":"Continue?"}]', wait: true,
+    });
+    assert.equal(active.status, "input_required");
+    const queued = await api(path + "/runs", "POST", { actor: "second", prompt: "Later", wait: false });
+    assert.equal(queued.status, "queued");
+    await control("wake-approval:" + session.id);
+    const run = await api(path + "/runs/" + active.id);
+    assert.deepEqual(run.inputs.find((i: { id: string }) => i.id === "inp_wake").prompt.person, { id: "first" });
+    assert.equal((await api(path + "/runs/" + queued.id)).status, "queued");
   });
 
   await t.test("a tagged success cannot hide a subsequent grader failure", async () => {

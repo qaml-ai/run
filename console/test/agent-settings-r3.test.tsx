@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ToolPicker } from "@/components/tool-picker";
 import type { AgentDetail } from "@/lib/api";
@@ -86,6 +86,34 @@ describe("Settings › Details (O15)", () => {
     expect(links.length).toBe(2);
     expect(screen.getByText(/^Started from the/)).toBeTruthy();
   });
+
+  it("opens the agent a session started from, in the new words", async () => {
+    renderSettings();
+
+    await screen.findByText("Details");
+    const intro = screen.getByText(/^Started from the/);
+    expect(intro.textContent).toBe("Started from the support-agent agent. Changes here apply to this session only.");
+    expect(within(intro).getByRole("link", { name: "support-agent" }).getAttribute("href")).toBe("/console/agents/support-agent");
+  });
+});
+
+it("says 'deleted' in plain text when the agent a session started from is gone", async () => {
+  const gone = vi.fn(async (path: string) => String(path).includes("/agents/support-agent") && !String(path).includes("agt_")
+    ? new Response(JSON.stringify({ error: { code: "definition_not_found", message: "gone" } }), { status: 404, headers: { "Content-Type": "application/json" } })
+    : undefined);
+  history.replaceState(null, "", `${agentUrl}/settings`);
+  vi.stubGlobal("fetch", vi.fn(async (path: string) => {
+    const missing = await gone(path);
+    if (missing) return missing;
+    if (path === agentApi) return json(agent);
+    if (path === "/console/v2/me") return json({ defaultModel: "azure/gpt-6.1-terra" });
+    if (path === "/console/v3/models?limit=100") return json({ models: [], nextCursor: null });
+    return json({});
+  }));
+  render(<AgentPage id="agt_1" />);
+  const intro = await screen.findByText(/^Started from the/);
+  await waitFor(() => expect(intro.textContent).toBe("Started from the support-agent agent (deleted). Changes here apply to this session only."));
+  expect(within(intro).queryByRole("link")).toBeNull();
 });
 
 describe("queueText (O75)", () => {

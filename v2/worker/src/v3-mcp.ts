@@ -20,7 +20,7 @@ const descriptions: Partial<Record<V3Operation, string>> = {
   update_session_config: "Patch one existing session without resetting history. Omit fields to keep them. Send [] to clear tools or MCP servers.",
   reset_session_models: "Switch idle sessions to current agent defaults. Supply ids or modelDiffers=true with optional agent. dryRun previews candidates. Repeat with nextCursor as cursor.",
   send_message: "Start a run in a session. This uses account credits and may invoke configured tools.",
-  list_inputs: "List pending inputs and workflow waits. Approvals may include prompt.summary. Verify the tool and arguments before approving.",
+  list_inputs: "List pending inputs and workflow waits. Approvals may include prompt.person and prompt.summary. Verify the tool and arguments before approving.",
   answer_input: "Resume a blocked run with an answer, tool result or approval.",
   get_slot_history: "Read peak busy sessions plus queued runs and milliseconds at the shared tenant limit. Defaults to hourly buckets over the last day.",
   query_sql: "Read tenant runs, calls, errors, admission_events, outcomes or events with SELECT. Use runs.title and runs.handoff for the stored title and confirmed handoff flag. Defaults to v3 (session_id, agent, session_ms).",

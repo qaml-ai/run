@@ -77,6 +77,9 @@ test("every /v3/mcp tool has a distinct CLI command on the same SDK route", asyn
 
 test("the v3 CLI audit documents each tool and its command", () => {
   const audit = readFileSync(new URL("../../../docs/v3/cli-parity.md", import.meta.url), "utf8");
+  const count = Object.keys(v3Routes).length;
+  assert.equal(audit.match(/^All (\d+) hosted v3 MCP tools/m)?.[1], String(count), "CLI intro tool count");
+  assert.equal(audit.match(/^\| `/gm)?.length, count, "CLI audit row count");
   for (const [tool, command] of Object.entries(commands)) {
     const prefix = `| \`${tool}\` | \`camelrun v3 ${command}`;
     assert.ok(audit.includes(prefix + "`") || audit.includes(prefix + " "), `Missing audit row for ${tool}`);

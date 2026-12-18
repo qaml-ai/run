@@ -1,17 +1,22 @@
+import { Copy, Trash2 } from "lucide-react";
 import { Suspense, useMemo, useState } from "react";
 import { CopyAsPrompt } from "@/components/obs/copy-as-prompt";
 import { InlineLink } from "@/components/obs/inline-link";
 import { PreviewBreadcrumb } from "@/components/obs/placeholder";
 import { ErrorAlert } from "@/components/common";
+import { RowMenu } from "@/components/row-menu";
 import { PageHeader } from "@/components/page-header";
 import { Skeleton } from "@/components/ui/skeleton";
 import { localDay, shortHash, useAgent, useAgentVersions, type AgentVersion } from "@/lib/client/agents";
 import { isAnalyticsUnavailable } from "@/lib/client/request";
 import type { Agent } from "@/lib/client/types";
+import { agentPath } from "@/lib/config-changes";
 import { usePageName } from "@/lib/nav";
+import { navigate } from "@/lib/router";
 import { formatDayLabel } from "@/lib/time-words";
 import { lazyNamed } from "@/lib/utils";
 import { ActivityCard } from "./activity";
+import { DeleteAgentDialog } from "./delete-agent";
 import { ExperimentNote } from "./experiment-note";
 import { dayInSentence, Section } from "./parts";
 import { RecentSessions } from "./sessions";
@@ -41,7 +46,8 @@ export function AgentDetailPage({ slug }: { slug: string }) {
   const agent = useAgent(slug);
   const versions = useAgentVersions(slug);
   const [now] = useState(() => Date.now());
-  const [editing, setEditing] = useState(false);
+  const [editing, setEditing] = useState<"edit" | "copy" | false>(false);
+  const [deleting, setDeleting] = useState(false);
   const breadcrumb = <PreviewBreadcrumb to="agents" label="Agents" />;
   const [retries, setRetries] = useState(0);
   const list = versions.data?.versions.filter(v => v.agent === slug);
@@ -73,7 +79,15 @@ export function AgentDetailPage({ slug }: { slug: string }) {
         title={slug}
         breadcrumb={breadcrumb}
         description={agent.data ? <>{when && <>{when} · </>}<InlineLink to={home}>See on Home</InlineLink></> : "\u00a0"}
-        actions={agent.data && <CopyAsPrompt prompt={prompt(slug, list, now)} />}
+        actions={agent.data && (
+          <>
+            <CopyAsPrompt prompt={prompt(slug, list, now)} />
+            <RowMenu label={`Actions for ${slug}`} items={[
+              { label: "Duplicate agent", description: "Copy this agent, with its saved secrets, under a new name.", icon: <Copy />, onSelect: () => setEditing("copy") },
+              { label: "Delete agent", icon: <Trash2 />, destructive: true, onSelect: () => setDeleting(true) },
+            ]} />
+          </>
+        )}
       />
       <ErrorAlert error={agent.error} />
       {agent.loading ? (
@@ -87,7 +101,7 @@ export function AgentDetailPage({ slug }: { slug: string }) {
         <>
           <div className="grid grid-cols-[minmax(0,1fr)] gap-4">
             <ExperimentNote agent={slug} />
-            <SetupCard agent={agent.data} onEdit={() => setEditing(true)} />
+            <SetupCard agent={agent.data} onEdit={() => setEditing("edit")} />
           </div>
           <Versions agent={slug} createdAt={agent.data.createdAt} versions={versions.data} error={versions.error} now={now}
             onRetry={() => { setRetries(n => n + 1); void versions.reload(); }} />
@@ -95,10 +109,13 @@ export function AgentDetailPage({ slug }: { slug: string }) {
           <RecentSessions agent={slug} now={now} />
           {editing && (
             <Suspense>
-              <AgentSheet editing={{ mode: "edit", agent: agent.data }} onClose={() => setEditing(false)}
-                onSaved={() => void agent.reload()} />
+              <AgentSheet editing={{ mode: editing, agent: agent.data }} onClose={() => setEditing(false)}
+                // A copy lands on the new agent's own page.
+                onSaved={saved => { if (editing === "copy") navigate(agentPath(saved)); else void agent.reload(); }} />
             </Suspense>
           )}
+          <DeleteAgentDialog slug={slug} open={deleting} onClose={() => setDeleting(false)}
+            onDeleted={() => navigate("agents")} />
         </>
       )}
     </>

@@ -157,7 +157,7 @@ const session = (id: string, waitingForAnswer = false, updatedAt = 10): Session 
 it("previews a pending question or approval before falling back to the newest spoken text", async () => {
   const inputs = vi.mocked(api.listPendingInputs).mockResolvedValueOnce([input])
     .mockResolvedValueOnce([{ ...input, prompt: { question: " ", message: " Say when " } }])
-    .mockResolvedValueOnce([input, { ...input, id: "p", kind: "approval", prompt: { tool: "write", summary: " Save draft " } }])
+    .mockResolvedValueOnce([input, { ...input, id: "p", kind: "approval", prompt: { tool: "write", summary: " Save draft ", person: { id: "42", name: "Ada Lovelace" } } }])
     .mockResolvedValueOnce([]);
   const history = vi.mocked(api.getSessionHistory).mockResolvedValueOnce({
     earlier: null, messages: [
@@ -169,7 +169,7 @@ it("previews a pending question or approval before falling back to the newest sp
   expect(result.current.a).toBeUndefined();
   await waitFor(() => expect(result.current.f).toBeNull());
   expect(result.current).toEqual({
-    a: { kind: "asked", text: "When?" }, b: { kind: "asked", text: "Say when" }, c: { kind: "wants", tool: "write", summary: "Save draft" },
+    a: { kind: "asked", text: "When?" }, b: { kind: "asked", text: "Say when" }, c: { kind: "wants", tool: "write", summary: "Save draft", person: { id: "42", name: "Ada Lovelace" } },
     d: { kind: "said", who: "agent", text: "OK" }, e: { kind: "said", who: "person", text: "7" }, f: null,
   });
   rerender();
