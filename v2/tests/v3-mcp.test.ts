@@ -262,12 +262,21 @@ test("hosted MCP separates the v3 agent and session catalog from v2", async (t) 
     }],
   });
   assert.equal(review.isError, false, review.json.error?.code);
+  const text = 'Refund [CALL:refund {"summary":" Refund $240 "}]';
+  const requestId = "review_refund";
   const blocked = await call("send_message", {
-    session: "review", actor: "Clara Moss", wait: true, prompt: 'Refund [CALL:refund {"summary":" Refund $240 "}]',
+    session: "review", actor: "Clara Moss", wait: true, prompt: text, idempotencyKey: requestId,
   });
   assert.equal(blocked.json.status, "input_required", blocked.json.error?.code);
   const prompt = (await call("list_inputs", { session: "review" })).json.runs[0].inputs[0].prompt;
   assert.equal(prompt.summary, "Refund $240");
   assert.deepEqual(prompt.person, { id: "Clara Moss" });
   assert.deepEqual((await call("get_session", { session: "review" })).json.lastRun.inputs[0].prompt, prompt);
+
+  // Retry the same attributed run through hosted per-agent MCP without elicitation.
+  const hosted = parseMcpToolResult(await readMcp(await rpc("/v2/agents/review/mcp", "tools/call", {
+    name: "message", arguments: { text, requestId },
+  })));
+  assert.equal(hosted.isError, false, hosted.text);
+  assert.match(hosted.text, /Refund \$240 Requested by Clara Moss/);
 });

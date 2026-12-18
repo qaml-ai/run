@@ -189,6 +189,7 @@ function human(op: V3Operation, result: Result) {
         const inputs = key === "runs" ? row?.inputs : [row];
         if (!Array.isArray(inputs)) continue;
         for (const input of inputs) {
+          if (key === "runs" && input?.status && input.status !== "pending") continue;
           const label = requesterLabel(input?.prompt);
           if (label) lines.push(`${input.id ?? input.waitId ?? "Approval"}${label}`);
         }

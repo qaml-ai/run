@@ -115,7 +115,10 @@ describe("v3 CLI and HTTP", () => {
       return;
     }
     if (path === "/v3/sessions/review/inputs") {
-      res.end(JSON.stringify({ runs: [{ id: "r", inputs: [{ kind: "approval", prompt: { tool: "refund", summary: "Refund $240", person: { id: "42", name: "Clara Moss" } } }] }] }));
+      res.end(JSON.stringify({ runs: [{ id: "r", inputs: [
+        { id: "current", status: "pending", kind: "approval", prompt: { tool: "refund", summary: "Refund $240", person: { id: "42", name: "Clara Moss" } } },
+        { id: "previous", status: "answered", kind: "approval", prompt: { tool: "refund", person: { id: "42" } } },
+      ] }] }));
       return;
     }
     if (path === "/v3/sessions") {
@@ -230,7 +233,11 @@ describe("v3 CLI and HTTP", () => {
     const human = (await cli(args)).out;
     assert.match(human, /Refund \$240/);
     assert.match(human, /Requested by Clara Moss \(42\)/);
-    const { prompt } = JSON.parse((await cli([...args, "--json"])).out).runs[0].inputs[0];
+    assert.doesNotMatch(human, /previous +Requested by/);
+    assert.match(human, /previous.*answered/);
+    const [{ prompt }, previous] = JSON.parse((await cli([...args, "--json"])).out).runs[0].inputs;
+    assert.equal(previous.status, "answered");
+    assert.deepEqual(previous.prompt.person, { id: "42" });
     assert.equal(prompt.summary, "Refund $240");
     assert.deepEqual(prompt.person, { id: "42", name: "Clara Moss" });
   });

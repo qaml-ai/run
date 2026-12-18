@@ -1063,9 +1063,10 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
       const requester = async (id: string) => {
         const prefix = "ch_" + id.replace(/[^a-zA-Z0-9_-]/g, "_") + "_";
         return waitFor("channel approval", async () => {
-          const { agents } = await json(await request("/v2/agents?prefix=" + prefix, "GET", undefined, auth));
-          if (!agents.length) return;
-          const { runs } = await json(await request(`/v2/agents/${agents[0].key}/inputs`, "GET", undefined, auth));
+          const { agents } = await json(await request(`/v2/agents?limit=10&prefix=${prefix}`, "GET", undefined, auth));
+          const agent = agents.find((a: { key: string }) => a.key.startsWith(prefix));
+          if (!agent) return;
+          const { runs } = await json(await request(`/v2/agents/${agent.key}/inputs`, "GET", undefined, auth));
           return runs[0]?.inputs[0]?.prompt.person;
         });
       };
