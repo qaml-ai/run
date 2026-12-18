@@ -180,7 +180,7 @@ export function requestOptions(op: V3Operation, flags: Flags, words: string[]) {
     body.wait = false;
   }
   const cursor = cursorField(op, query);
-  if (cursor && flags.cursor !== undefined) {
+  if (!write && cursor && flags.cursor !== undefined) {
     if (cursor !== "cursor" && query[cursor] !== undefined) throw new Error(`Choose either --cursor or --${flagName(cursor)}`);
     query[cursor] = pageCursor(op, cursor, String(flags.cursor), "--cursor");
   }

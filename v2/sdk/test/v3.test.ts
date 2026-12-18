@@ -43,6 +43,7 @@ test("v3 preserves inline creation, nested and indexed reads, cursors and JSON e
   await client.sessions.list({ state: "queued" });
   const page = await client.sessions.list({ state: "waiting", includeSystem: false, modelDiffers: true });
   assert.equal(page.nextCursor, "a/b");
+  await client.sessions.resetModels({ ids: [session.id], dryRun: true });
   const run = await client.runs.start(session.id, { prompt: "Hello", wait: false });
   assert.equal(run.sessionId, session.id);
   await client.runs.getForSession(session.id, run.id);
@@ -59,6 +60,7 @@ test("v3 preserves inline creation, nested and indexed reads, cursors and JSON e
     ["POST", "/v3/sessions", { instructions: "Help" }, "retry"],
     ["GET", "/v3/sessions?state=queued", undefined, undefined],
     ["GET", "/v3/sessions?state=waiting&includeSystem=false&modelDiffers=true", undefined, undefined],
+    ["POST", "/v3/sessions/reset-models", { ids: ["agt_1"], dryRun: true }, undefined],
     ["POST", "/v3/sessions/agt_1/runs", { prompt: "Hello", wait: false }, undefined],
     ["GET", "/v3/sessions/agt_1/runs/run_1", undefined, undefined],
     ["GET", "/v3/runs/run_1/calls?responseOffset=0", undefined, undefined],

@@ -732,6 +732,7 @@ export const v3Api: ConsoleApi = {
   listIssues, getIssue, setIssueState, sql, literal, timeFilter, listSteps, isAnalyticsUnavailable,
   listAdmissionEvents, summarizeAdmission,
   listPeople, getPerson, listGoals, getGoal, listEvents, listAgents, getAgent, listSessions, getSession, useSessionIndex,
+  resetSessionModels: (body, signal) => request(API.sessions + "/reset-models", signal, { method: "POST", body }),
   getSessionHistory, listSessionRuns, listPendingInputs, answerInput, cancelRun, sendMessage,
   followSession, listSessionEvents, listSessionSchedules,
   listExperiments, getExperiment, getExperimentResults, getMe, getLimits, getSlotHistory, getBudget, listModels,

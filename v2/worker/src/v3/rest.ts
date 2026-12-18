@@ -26,6 +26,7 @@ import { accountQuery, accountView } from "./account.ts";
 import { observabilityQuery, observabilityView } from "./observability.ts";
 import { personFilters, readMetadata } from "./reads.ts";
 import { AGENT_PREFIX, isAgentId, isInlineSession, STATUS, storedErrorCode, UNASSIGNED, V3_SEGMENT } from "./model.ts";
+import { resetSessionModels } from "./reset-models.ts";
 import { liveSessionStatus } from "./status-rpc.ts";
 import { project, projectLocal, projectResponse } from "./wire.ts";
 
@@ -309,6 +310,11 @@ async function perform(c: Ctx, op: V3Operation, core: Core): Promise<Response> {
     return c.json({ schemaVersion: "v2", ...hook }, created === false ? 200 : 201);
   }
   if (template.startsWith("/v3/agents")) return agents(c, op, auth, tenant, core);
+  if (op === "reset_session_models") {
+    agentPermission(auth);
+    if (new URL(c.req.url).search) invalid("Put reset options in the JSON body");
+    return c.json(await resetSessionModels(c.env, tenant, await core.readOptionalJson(c, true)));
+  }
   if (op === "list_sessions") return listSessions(c, auth, tenant);
   if (op === "get_session") return getSession(c, auth, tenant);
   if (op === "create_session") return createSession(c, auth, tenant, core);

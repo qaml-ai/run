@@ -161,6 +161,13 @@ export type Session = SessionLifecycle & {
   isRunning?: boolean; waitingForAnswer?: boolean; failedRuns24h?: number;
   lastRun?: { id: string; status: StartedStatus; at: number; error?: { code: string; providerError?: string } } | null;
 };
+export type ResetSessionModels = ({ ids: string[]; modelDiffers?: never; agent?: never }
+  | { modelDiffers: true; agent?: string; ids?: never }) & { dryRun?: boolean; cursor?: string };
+export type SessionModelResult = {
+  requested: number; matched: number; switched: number; wouldSwitch: number; skipped: number; failed: number;
+  skips: { id: string; reason: string }[]; failures: { id: string; reason: string }[]; nextCursor: string | null;
+};
+
 export type SessionQuery = Page & { modelDiffers?: boolean; state?: Session["state"]; prefix?: string; agent?: string; order?: "id" | "recent" };
 export type { Message, SessionHistory } from "./transcript";
 export type SessionHistoryQuery = { id: string; before?: number | "latest"; limit?: number };

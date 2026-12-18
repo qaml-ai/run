@@ -164,6 +164,8 @@ test("hosted MCP separates the v3 agent and session catalog from v2", async (t) 
   const read = await call("get_session", { session: session.json.id }, oauth);
   assert.equal(read.json.id, session.json.id, read.json.error?.code);
   assert.equal(read.json.status, "idle");
+  const preview = await call("reset_session_models", { ids: [session.json.id], dryRun: true }, oauth);
+  assert.equal(preview.json.skips[0].reason, "already_default");
   const page = await call("list_sessions", { agent: "helper", state: STATUS.idle, cursor: null, limit: null }, oauth);
   assert.equal(page.json.sessions[0].id, session.json.id);
   for (const record of [session.json, retry.json, read.json, page.json.sessions[0]]) {
@@ -173,6 +175,7 @@ test("hosted MCP separates the v3 agent and session catalog from v2", async (t) 
   assert.deepEqual((await call("list_sessions", { state: STATUS.waiting }, oauth)).json.sessions, []);
   assert.equal((await call("list_sessions", { agent: "helper" })).json.sessions[0].id, session.json.id);
   for (const [name, args] of [
+    ["reset_session_models", { modelDiffers: true }],
     ["list_sessions", { agent: "helper" }], ["get_session", { session: "help" }],
     ["send_message", { session: inline.json.id, prompt: "denied" }], ["list_runs", {}],
   ] as const) assert.equal((await call(name, args, key)).json.error.code, "forbidden", name);
