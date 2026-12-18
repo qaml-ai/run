@@ -18,7 +18,7 @@ export type IssueView = IssueGroup & {
    */
   title: TitlePart[]; titleText: string; detail: TitlePart[]; shortName: TitlePart[];
   runsShown: number; score: number;
-  /** Which Issues tab it's in. Open when the API keeps no state for it (the queue issue, or no v3). */
+  /** Which Issues tab it's in. Open when the API keeps no state for it. */
   bucket: IssueBucket;
   /** The v3 issue and its latest state change. Undefined when the API keeps no state for it. */
   change?: IssueStateRow;
@@ -56,7 +56,7 @@ export const STATUS_TIPS: Record<IssueStatus | "Resolved" | "Ignored", string> =
 export const shownStatus = (issue: IssueView): IssueStatus | "Resolved" | "Ignored" =>
   issue.bucket === "resolved" ? "Resolved" : issue.bucket === "ignored" ? "Ignored" : issue.status;
 
-/** How `GET /v3/issues` names an error group: its key, layer, category and tool. */
+/** How `GET /v3/issues` names an issue group: its key, layer, category and tool. */
 export const groupKey = ({ key, layer, category, toolName }: Omit<IssueRef, "source">) =>
   JSON.stringify([key, layer, category, toolName ?? ""]);
 
@@ -245,8 +245,7 @@ export function sortIssues(list: IssueView[], sort: IssueSort): IssueView[] {
 }
 
 /**
- * `states` maps `groupKey` to each issue's latest state change; undefined when they couldn't load. The queue issue never
- * has one: the API keeps state only for error groups.
+ * `states` maps `groupKey` to each issue's latest state change; undefined when they couldn't load.
  */
 export function buildIssueList(
   { groups, truncated, freshnessLagMs }: IssueGroups,
@@ -268,7 +267,7 @@ export function buildIssueList(
 
     const kind = group.source === "queue" ? "Queued" : layer.kind;
     const title = titleOf(group, noun);
-    const change = group.source === "errors" ? states?.get(groupKey(group)) : undefined;
+    const change = states?.get(groupKey(group));
     const status = statusOf(group, now, change?.state);
     const view: IssueView = {
       ...group, kind, status, runsShown, score: group.people * weight[status], bucket: bucketOf(change?.state), change,

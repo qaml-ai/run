@@ -6,7 +6,7 @@ import type { Goal, Session } from "@/lib/client/types";
 import { rangeWindow, type HomeState } from "@/lib/home-state";
 import { readGoalPeople, readGoalPeopleDaily } from "@/pages/home/outcomes/people";
 import { readDaily, readGoalWindow } from "@/pages/home/overview/daily";
-import { isActive, isWaiting, useLiveSessions, useOverview, type Overview } from "@/pages/home/overview/data";
+import { isActive, isWaiting, useLiveSessions, useOverview, useTopIssue, type Overview } from "@/pages/home/overview/data";
 import { SQL_MAX_QUERY_CHARS } from "../../v2/shared/observability";
 
 vi.mock("@/lib/client/api", async importOriginal => {
@@ -23,6 +23,17 @@ const page = (rows: object[]) => ({ rows, coverage: {}, scope: { tables: ["runs"
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+});
+
+it.each([true, false])("ranks the first five errors by failed runs with a queue present = %s", async queued => {
+  const errors = [1, 2, 3, 4, 10, 20].map((failedRunCount, i) => ({ key: "error-" + i, failedRunCount }));
+  const rows = queued ? [{ key: "admission:queued", failedRunCount: 0 }, ...errors] : errors;
+  vi.stubGlobal("fetch", async (url: string) => {
+    const limit = Number(new URL(url, location.origin).searchParams.get("limit"));
+    return Response.json({ issues: rows.slice(0, limit), coverage: {} });
+  });
+  const { result } = renderHook(() => useTopIssue(bounds, 30));
+  await waitFor(() => expect(result.current?.key).toBe("error-4"));
 });
 
 function respondSql(answer: (sql: string) => object) {

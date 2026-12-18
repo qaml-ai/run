@@ -5,7 +5,7 @@ import { IssueDrawer } from "@/components/obs/drawers/issue";
 import { OpenIssuesSection } from "@/components/obs/open-issues";
 import { api } from "@/lib/client/api";
 import { ApiError } from "@/lib/client/request";
-import type { IssueDetail, IssueGroup, IssueGroups, RunsSummary, SqlResult } from "@/lib/client/types";
+import type { IssueDetail, IssueGroup, IssueGroups, Issues, RunsSummary, SqlResult } from "@/lib/client/types";
 import { useHomeState } from "@/lib/home-state";
 import { buildIssueList } from "@/lib/issue-model";
 import { IssuesTab } from "@/pages/home/issues";
@@ -282,12 +282,16 @@ it("shows the queue's limit and what helps", async () => {
   vi.mocked(api.getIssueDetail).mockResolvedValue({
     ...detail, first: null, latest: null, calls: null, failedRunSpend: null, waits: { averageMs: 41_000, longestMs: 54_000 },
   });
+  vi.mocked(api.listIssues).mockResolvedValueOnce({
+    issues: [{ ...groups.groups[1], id: "iss_queue", state: "open", actor: "system", at: day(1), version: 1 }],
+    truncated: false,
+  } as unknown as Issues);
   at("issues?agent=drawer-queue&issue=admission%3Aqueued");
   render(<IssueDrawer value="admission:queued" />);
   expect(await screen.findByRole("heading", { name: "74 people waited for a free slot" })).toBeTruthy();
   expect(await screen.findByText("More sessions were busy than your limit of 10, so new runs waited for a free slot.")).toBeTruthy();
-  expect(screen.getByText("Waiting for a free slot can’t be resolved or ignored. It clears once runs stop waiting.")).toBeTruthy();
-  expect(screen.queryByRole("button", { name: /Mark as resolved|More actions/ })).toBeNull();
+  expect(screen.getByRole("button", { name: "Mark as resolved" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "More actions" })).toBeTruthy();
   expect(await screen.findByText(/412 runs waited in the last 7 days · average wait 41 sec · longest 54 sec/)).toBeTruthy();
   expect(screen.getByText("Raising your limit lets these runs start right away.")).toBeTruthy();
   expect(screen.getByRole("link", { name: "Raise your limit" }).getAttribute("href")).toBe("/console/settings/billing?from=limit");

@@ -9,7 +9,7 @@ import type { IssueStateRow } from "@/lib/issue-model";
 import { navigate, useSearch } from "@/lib/router";
 
 const api = vi.hoisted(() => ({
-  listIssueGroups: vi.fn(), listIssues: vi.fn(), sql: vi.fn(), literal: (value: string) => `'${value}'`, timeFilter: () => "1 = 1", getIssue: vi.fn(), getIssueDetail: vi.fn(),
+  getLimits: vi.fn(), listIssueGroups: vi.fn(), listIssues: vi.fn(), sql: vi.fn(), literal: (value: string) => `'${value}'`, timeFilter: () => "1 = 1", getIssue: vi.fn(), getIssueDetail: vi.fn(),
   setIssueState: vi.fn(), summarizeRuns: vi.fn(), isAnalyticsUnavailable: () => false,
 }));
 vi.mock("@/lib/client/api", () => ({ api, columns: { agent: "definition_slug", sessionId: "agent_id", activeMs: "agent_ms" } }));
@@ -80,6 +80,7 @@ beforeEach(async () => {
   ({ showToast } = await import("@/pages/home/issues/toast"));
   vi.spyOn(Date, "now").mockReturnValue(now);
   vi.mocked(consoleApi).mockResolvedValue({ members: [{ accountId: "ken", name: "Ken Ito", you: false }] });
+  api.getLimits.mockResolvedValue({ concurrentSessions: { limit: 10 } });
   api.summarizeRuns.mockResolvedValue({ totals: { runs: 5, costUsd: 0 }, groups: [], truncated: false });
   // The failed-runs chart's daily read: nothing failed on any day.
   api.sql.mockResolvedValue({ rows: [], cut: false, truncated: false, coverage: { truncated: false } });
@@ -379,6 +380,30 @@ it.each(["a second click", "Escape", "Cancel"])("folds the last-hour question wi
   expect(screen.queryByRole("button", { name: "Undo" })).toBeNull();
   expect(closeDrawer).not.toHaveBeenCalled();
   expect(api.setIssueState).not.toHaveBeenCalled();
+});
+
+it.each(["resolved", "ignored", "open"] as const)("PATCHes the listed queue ID to %s", async state => {
+  const queue: Fixture = {
+    group: { ...regressed.group, source: "queue", key: "admission:queued", layer: "admission", category: "queued", toolName: "" },
+    change: { ...(state === "open" ? resolved : regressed).change, id: "iss_queue" },
+  };
+  const { api: client } = await vi.importActual<typeof import("@/lib/client/api")>("@/lib/client/api");
+  api.setIssueState.mockImplementation(client.setIssueState);
+  const user = await showIssues([queue], queue);
+  if (state === "resolved") {
+    await user.click(await mark());
+    const question = await screen.findByRole("group", { name: /already came back once/ });
+    expect(api.setIssueState).not.toHaveBeenCalled();
+    await user.click(within(question).getByRole("button", { name: "Mark as resolved" }));
+  } else if (state === "ignored") {
+    await user.click(await screen.findByRole("button", { name: "More actions" }));
+    await user.click(await screen.findByRole("menuitem", { name: /^Ignore / }));
+  } else {
+    await user.click(await screen.findByRole("button", { name: "Reopen" }));
+  }
+  vi.mocked(consoleApi).mockResolvedValueOnce({ ...queue.change, state, version: queue.change.version + 1 });
+  await replaceToast();
+  expect(consoleApi).toHaveBeenCalledWith("/v3/issues/iss_queue", expect.objectContaining({ method: "PATCH", body: { state } }));
 });
 
 it("warns about another regression and commits the confirmed resolution only when Undo expires", async () => {

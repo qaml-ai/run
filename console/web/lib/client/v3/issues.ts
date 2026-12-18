@@ -77,7 +77,7 @@ export function issueReads({ sql, literal, timeFilter }: Pick<ConsoleApi, "sql" 
       sql<GroupRow>(`SELECT MIN(a.ts) AS first_ts, MAX(a.ts) AS last_ts,
         COUNT(CASE WHEN a.ts >= ${since} THEN 1 END) AS runs,
         COUNT(DISTINCT CASE WHEN a.ts >= ${since} THEN NULLIF(a.user_id, '') END) AS people${daily(true)}
-        FROM admission_events AS a WHERE a.status = 'queued' AND a.ts < ${until}${admissionFilter(q.agent)}`, 1, signal),
+        FROM admission_events AS a WHERE a.status = 'queued' AND a.ts < ${until} AND a.run_id <> ''${admissionFilter(q.agent)}`, 1, signal),
     ]);
 
     const impact = (row: GroupRow) => ({
