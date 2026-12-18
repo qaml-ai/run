@@ -160,7 +160,7 @@ async function readRunList(previous: RunList | undefined, { source, shown }: { s
   return { runs, total, byStatus: { completed, failed, cancelled, active }, truncated: summary.truncated };
 }
 
-export function useRunList(source: RunListSource, shown: number) {
+export function useRunList(source: RunListSource, shown: number, enabled = true) {
   const read = useMemo(() => {
     let previous: RunList | undefined;
     return async (query: { source: RunListSource; shown: number }, signal?: AbortSignal) => {
@@ -169,7 +169,7 @@ export function useRunList(source: RunListSource, shown: number) {
       return page;
     };
   }, [JSON.stringify(source)]);
-  const { data, loading, error, reload } = useRead(read, { source, shown });
+  const { data, loading, error, reload } = useRead(read, { source, shown }, {}, enabled);
   return {
     runs: data?.runs ?? [], total: data?.total, byStatus: data?.byStatus, byAgent: data?.byAgent,
     truncated: data?.truncated ?? false, loading, error, reload,

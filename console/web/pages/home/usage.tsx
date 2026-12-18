@@ -220,7 +220,7 @@ export function UsageTab({ state }: { state: HomeState }) {
   return (
     <div className="flex flex-col">
       <RunsCard state={state} daily={daily} totals={totals} />
-      {!daily.unavailable && !nothing && (
+      {!daily.unavailable && (!nothing || view === "tools") && (
         <section className="mt-8" aria-label={titles[view]}>
           <SectionHead title={titles[view]}>
             <ToggleGroup aria-label="Break down by" value={[view]} onValueChange={value => setView(value[0] as View)}>

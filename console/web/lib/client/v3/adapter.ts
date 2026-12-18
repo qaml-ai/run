@@ -13,7 +13,7 @@ import type {
   SlotHistory, SlotHistoryQuery, SqlResult, SqlTable, Step, Steps, StepsQuery, SummaryEntry, SummaryQuery,
 } from "../types";
 import { admissionDay, admissionDays, literal, runDay, runDays, timeFilter } from "./daily";
-import { inQueries } from "./in-queries";
+import { inQueries } from "../in-queries";
 import { issueReads, queueIssueKey } from "./issues";
 import { API, cancelPath, detail, experimentResults, runPath, sessionPath, withQuery } from "./paths";
 import { sessionPage, sessionsPath, sessionState } from "./session-index";

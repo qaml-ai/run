@@ -5,11 +5,9 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { App } from "@/main";
 import { refreshAgentIndex } from "@/lib/agent-index";
 import { timeFilter } from "@/lib/client/analytics";
-import type { SummaryEntry, SummaryQuery } from "@/lib/client/types";
 import { rangeWindow } from "@/lib/home-state";
 import { navigate } from "@/lib/router";
 import { readDaily } from "@/pages/home/overview/daily";
-import { summarizeAll } from "@/pages/home/overview/data";
 import { compareRates, monthlyPace, rangePhrases, replyTime, trend } from "@/pages/home/overview/words";
 
 vi.mock("react-dom/client", () => ({ createRoot: () => ({ render: vi.fn() }) }));
@@ -30,7 +28,7 @@ const now = +new Date(2026, 11, 14, 15, 5);
 const midnight = (day: number) => +new Date(2026, 11, day);
 const monthSpendUsd = 7939 * (now - Date.UTC(2026, 11, 1)) / (31 * 86_400_000);
 const monthSpend = "$" + Math.round(monthSpendUsd).toLocaleString("en-US");
-const query: SummaryQuery = { since: midnight(8), until: now, groupBy: "model", limit: 1, agent: "support-agent" };
+const query = { since: midnight(8), until: now };
 const followup = { timeout: 8_000 };
 const metrics = ["Runs", "Spend", "Failed runs", "Goals reached"];
 
@@ -50,105 +48,6 @@ afterEach(() => {
   localStorage.clear();
   sessionStorage.clear();
   history.replaceState(null, "", "/console/");
-});
-
-function entry(key: string, runs: number): SummaryEntry {
-  return {
-    key, runs, completed: runs - 2, failed: 1, cancelled: 1, active: 0, failureRate: 1 / runs, costUsd: 1.5,
-    inputTokens: 100, outputTokens: 60, cacheReadTokens: 25, cacheWriteTokens: 10, goalHits: 2,
-    distinctPeople: 3, distinctActors: 1, durationMs: { p50: 6200, p90: 7500 }, firstTokenMs: { p50: 100, p90: 200 },
-    toolSteps: 2, toolErrors: 1,
-    conversion: { goal: "resolved", eligibleRuns: runs, convertedRuns: 2, runConversionRate: 2 / runs,
-      eligiblePeople: 3, convertedPeople: 1, personConversionRate: 1 / 3,
-      hitsBySource: { runtime: 2, customer: 0, model: 0, unknown: 0 } },
-  };
-}
-
-it("merges exact slices across a split day and keeps the filters and signal on every read", async () => {
-  const filters = { ...query, session: "session-1", goalHit: true };
-  const boundary = midnight(12) + 500;
-  const first = { truncated: true, scannedWindow: { since: boundary, until: now },
-    totals: entry("all", 20_000), groups: [entry("model-a", 10_000)] };
-  const newer = { truncated: false, scannedWindow: { since: boundary + 1, until: now },
-    totals: entry("all", 19_999), groups: [entry("model-a", 10_000)] };
-  const older = { truncated: false, scannedWindow: { since: query.since, until: boundary + 1 },
-    totals: entry("all", 11), groups: [entry("model-b", 6)] };
-  const read = vi.fn().mockResolvedValueOnce(first).mockResolvedValueOnce(newer).mockResolvedValueOnce(older);
-  const { signal } = new AbortController();
-  const result = await summarizeAll(filters, signal, read);
-  expect(read.mock.calls).toEqual([
-    [filters, signal],
-    [{ ...filters, since: boundary + 1 }, signal],
-    [{ ...filters, until: boundary + 1 }, signal],
-  ]);
-  expect(result).toMatchObject({ complete: true, chunks: 3 });
-  const sums = { failed: 2, cancelled: 2, active: 0, costUsd: 3, goalHits: 4, toolSteps: 4, toolErrors: 2,
-    inputTokens: 200, outputTokens: 120, cacheReadTokens: 50, cacheWriteTokens: 20 };
-  expect(result.totals).toMatchObject({ ...sums, runs: 20_010, completed: 20_006 });
-  expect(result).not.toHaveProperty("groups");
-  const { distinctPeople, durationMs, firstTokenMs, conversion } = result.totals;
-  expect([distinctPeople, durationMs, firstTokenMs, conversion]).toEqual(Array(4).fill(undefined));
-  expect(result.totals).not.toHaveProperty("distinctActors");
-  expect(result.totals).not.toHaveProperty("failureRate");
-});
-
-it("preserves the totals of an untruncated first read and ignores its groups", async () => {
-  const totals = entry("all", 11);
-  const groups = [entry("model-b", 6)];
-  const read = vi.fn(async () => ({ truncated: false, scannedWindow: query, totals, groups }));
-  expect(await summarizeAll(query, undefined, read)).toEqual({ totals, complete: true, chunks: 1 });
-  expect(read).toHaveBeenCalledTimes(1);
-});
-
-it("stops after 21 reads and counts only the ten complete newer slices", async () => {
-  const read = vi.fn(async ({ since, until }: SummaryQuery) => {
-    const truncated = since === query.since;
-    return {
-      truncated, scannedWindow: { since: truncated ? until - 1000 : since, until },
-      totals: entry("all", truncated ? 20_000 : 19_999), groups: [],
-    };
-  });
-  expect(await summarizeAll(query, undefined, read)).toMatchObject({ chunks: 21, complete: false, totals: { runs: 199_990 } });
-  expect(read.mock.calls.map(([{ since, until }]) => [since, until])).toEqual([
-    [query.since, now],
-    ...Array.from({ length: 10 }, (_, i) => {
-      const until = now - i * 999;
-      return [[until - 999, until], [query.since, until - 999]];
-    }).flat(),
-  ]);
-});
-
-it("stops when the boundary leaves no newer slice to read", async () => {
-  const read = vi.fn(async () => ({
-    truncated: true, scannedWindow: { since: now - 1, until: now }, totals: entry("all", 20_000), groups: [],
-  }));
-  expect(await summarizeAll(query, undefined, read))
-    .toMatchObject({ complete: false, chunks: 1 });
-  expect(read).toHaveBeenCalledTimes(1);
-});
-
-it("stops without merging a truncated newer slice", async () => {
-  const boundary = midnight(12);
-  const olderBoundary = midnight(11);
-  const newerTotal = entry("all", 19_999);
-  const read = vi.fn().mockResolvedValueOnce({
-    truncated: true, scannedWindow: { since: boundary, until: now }, totals: entry("all", 20_000), groups: [],
-  }).mockResolvedValueOnce({
-    truncated: false, scannedWindow: { since: boundary + 1, until: now }, totals: newerTotal,
-  }).mockResolvedValueOnce({
-    truncated: true, scannedWindow: { since: olderBoundary, until: boundary + 1 }, totals: entry("all", 20_000), groups: [],
-  }).mockResolvedValueOnce({
-    truncated: true, scannedWindow: { since: olderBoundary + 1, until: boundary + 1 }, totals: entry("all", 19_000),
-  });
-  expect(await summarizeAll(query, undefined, read)).toMatchObject({
-    complete: false, chunks: 4, totals: { runs: 19_999 },
-  });
-  expect(read.mock.calls).toEqual([
-    [query, undefined],
-    [{ ...query, since: boundary + 1 }, undefined],
-    [{ ...query, until: boundary + 1 }, undefined],
-    [{ ...query, since: olderBoundary + 1, until: boundary + 1 }, undefined],
-  ]);
 });
 
 it("uses the picked weekday, local dates and displayed precision in comparisons", () => {
@@ -179,24 +78,14 @@ const agents = Array.from({ length: 7 }, (_, i) => ({
   latestRun: { id: "run-" + i, status: i < 4 ? "running" : "input_required", at: now - (i === 5 ? 2 * 86_400_000 : (10 - i) * 1000) },
 }));
 
-function summary(params: URLSearchParams, counts?: { runs?: number; distinctUsers?: number }) {
-  const since = Number(params.get("since"));
-  const until = Number(params.get("until"));
+const emptyTotals = { runs: 0, failed: 0, spend: 0, failed_people: 0, people: 0, cancelled: 0,
+  handed: 0, known: 0, handed_people: 0, sessions: 0 };
+function totals(sql: string) {
+  const since = Date.parse(/r.ts >= '([^']+)'/.exec(sql)![1]);
+  const until = Date.parse(/r.ts < '([^']+)'/.exec(sql)![1]);
   const previous = until < midnight(8);
-  const failedOnly = params.get("status") === "failed";
-  const failed = previous ? 136 : 226;
-  const runs = counts?.runs ?? (failedOnly ? failed : previous ? 8480 : 9412);
-  const window = { since, until };
-  const totals = {
-    key: "all", runs, failed: failedOnly ? runs : failed, distinctUsers: counts?.distinctUsers ?? (failedOnly ? 193 : 1284),
-    costUsd: failedOnly ? 12 : previous ? 1100 : 1200, durationMs: { p50: 6200, p90: 7500 },
-    completed: failedOnly ? 0 : runs - failed, cancelled: 0, active: 0, toolCalls: 2, toolErrors: 0, goalHits: 0,
-    inputTokens: 100, outputTokens: 60, cacheReadTokens: 25, cacheWriteTokens: 10,
-  };
-  return {
-    window, scannedWindow: window, scope: { filters: {} }, counts: { distinctUsers: totals.distinctUsers },
-    groupBy: "model", truncated: false, totals, groups: [{ ...totals, key: "model-a" }],
-  };
+  return { since, until, row: { ...emptyTotals, runs: previous ? 8480 : 9412, failed: previous ? 136 : 226,
+    people: 1284, failed_people: 193, spend: previous ? 1100 : 1200 } };
 }
 
 const issues = {
@@ -217,7 +106,6 @@ type SqlRequest = { sql: string; limit: number };
 const sqlRequest = (init: RequestInit): SqlRequest => JSON.parse(String(init.body));
 const isDaily = ({ sql }: SqlRequest) => sql.includes("END AS idx");
 const isGoalWindow = (request: SqlRequest) => !isDaily(request) && request.sql.includes("AS reached");
-const isPeopleOnly = ({ sql }: SqlRequest) => sql.includes("AS people FROM runs");
 
 const sqlPage = (rows: object[]) => ({ rows, coverage: {}, scope: { tables: ["runs", "outcomes"] } });
 
@@ -269,6 +157,14 @@ function start(search = "", override?: Override) {
     const path = pathname === "/console/v3/slots/history" ? "slots/history" : pathname.replace("/console/v2/", "");
     if (path === "analytics/sql") {
       const { sql } = sqlRequest(init);
+      if (sql.includes("AS failed_people") || sql.includes("r.duration_ms AS value") || sql.startsWith("SELECT e.issue_key")) {
+        const kind = sql.includes("AS failed_people") ? "totals" : sql.includes("AS value") ? "duration" : "leading";
+        const { since, until, row } = totals(sql);
+        const custom = override?.(kind, new URLSearchParams({ since: String(since), until: String(until) }), init);
+        if (custom instanceof Response) return custom;
+        return Response.json(custom ?? sqlPage(kind === "totals" ? [row] : kind === "duration" ? [{ value: 6200, n: 1 }]
+          : [{ issue_key: "refund/timeout", n: 141 }]));
+      }
       if (sql.startsWith("SELECT issue_key, layer")) return Response.json(sqlPage(issueRows(sql)));
       if (sql.startsWith("SELECT MIN(a.ts) AS first_ts")) return Response.json(sqlPage([{ ...issueImpact(sql), runs: 7, people: 5 }]));
       if (sql.includes("FROM admission_events AS a") || sql.includes("FROM errors WHERE") || sql.includes("FROM calls WHERE")) {
@@ -285,7 +181,6 @@ function start(search = "", override?: Override) {
       case "billing": return Response.json({ balanceUsd: 12, monthSpendUsd, monthlyCapUsd: 8000 });
       case "definitions": return Response.json({ definitions: [{ slug: "support-agent", config: {} }] });
       case "agents": return Response.json(index());
-      case "runs/summary": return Response.json(summary(params));
       case "analytics/sql": {
         const request = sqlRequest(init);
         if (isDaily(request)) return Response.json(sqlPage(dailyRows(request.limit)));
@@ -319,10 +214,8 @@ function start(search = "", override?: Override) {
     .map(([url, init]) => ({ params: new URL(url, location.origin).searchParams, init }));
 }
 
-// Until the client sends handedOff, the two figures request identical summary URLs.
 function summaryReads(requests: ReturnType<typeof start>) {
-  const reads = requests("runs/summary").filter(({ params }) => !params.has("handedOff"));
-  return [...new Map(reads.map(read => [read.params.toString(), read])).values()];
+  return requests("analytics/sql").map(({ init }) => sqlRequest(init).sql).filter(sql => sql.includes("AS failed_people"));
 }
 
 const dailySql = (requests: ReturnType<typeof start>) =>
@@ -330,9 +223,6 @@ const dailySql = (requests: ReturnType<typeof start>) =>
 
 const goalSql = (requests: ReturnType<typeof start>) =>
   requests("analytics/sql").map(({ init }) => sqlRequest(init)).filter(isGoalWindow);
-
-const peopleSql = (requests: ReturnType<typeof start>) =>
-  requests("analytics/sql").map(({ init }) => sqlRequest(init)).filter(isPeopleOnly);
 
 const status = () => screen.getByText(/Typical reply/).closest("p")!;
 const linkFor = (name: string) => screen.getByText(name, { selector: "a span" }).closest("a")!;
@@ -452,16 +342,10 @@ it("renders the 7-day status, cards and live figures and opens the leading issue
   }
   expect(await screen.findByText("4 now", {}, followup)).toBeTruthy();
   expect(document.querySelectorAll('[data-slot="chart"]')).toHaveLength(5);
-  const reads = summaryReads(requests).filter(({ params }) => Number(params.get("since")) === query.since &&
-    Number(params.get("until")) === now - 1);
-  expect(reads).toHaveLength(2);
-  expect(summaryReads(requests)).toHaveLength(3);
-  for (const { params } of summaryReads(requests)) {
-    expect([params.get("groupBy"), params.get("limit")]).toEqual(["model", "1"]);
-    expect(params.has("goalHit")).toBe(false);
-  }
+  expect(requests("runs/summary")).toHaveLength(0);
+  expect(summaryReads(requests)).toHaveLength(2);
+  expect(summaryReads(requests)[0]).toContain("r.ts >= '" + new Date(query.since).toISOString() + "'");
   expect(dailySql(requests)).toHaveLength(1);
-  expect(peopleSql(requests)).toHaveLength(0);
   expect(dailySql(requests)[0].limit).toBe(35);
   expect(dailySql(requests)[0].sql).toContain(timeFilter({ since: midnight(8 - 28), until: now }));
   expect(dailySql(requests)[0].sql).not.toContain("AS eligible");
@@ -498,49 +382,9 @@ it("renders the 7-day status, cards and live figures and opens the leading issue
   expect(await screen.findByRole("dialog", { name: "61 people hit create_refund timeouts" }, followup)).toBeTruthy();
 }, 20_000);
 
-it.each([true, false])("continues at the scanned boundary and counts unique people only via SQL (available=%s)", async available => {
-  const split = midnight(11);
-  const requests = start("&agent=support-agent", (path, params, init) => {
-    if (path === "analytics/sql" && isPeopleOnly(sqlRequest(init))) return available
-      ? { rows: [{ people: 1900 }], coverage: {}, scope: { tables: ["runs"] } }
-      : Response.json({ error: { code: "analytics_backend_unavailable" } }, { status: 503 });
-    if (path !== "runs/summary" || params.has("status") || params.has("goalHit")) return;
-    const since = Number(params.get("since"));
-    const until = Number(params.get("until"));
-    if (since === query.since && until === now - 1) {
-      return { ...summary(params, { runs: 20_000 }), scannedWindow: { since: split, until }, truncated: true };
-    }
-    if (since === split + 1 && until === now - 1) return summary(params, { runs: 19_999 });
-    if (since === query.since && until === split) return summary(params, { runs: 9_413 });
-  });
-  const link = await screen.findByText(available ? "29,412 runs for 1,900 people" : "29,412 runs", {}, followup);
-  await waitFor(() => expect(peopleSql(requests)).toHaveLength(1), followup);
-  expect(link.closest("p")!.textContent).not.toContain("Typical reply");
-  expect(card("Runs").getByText("29,412").textContent).toBe(available ? "29,412· 1,900 people" : "29,412");
-  expect(summaryReads(requests).filter(({ params }) => !params.has("status") && !params.has("goalHit") &&
-    Number(params.get("since")) >= query.since)
-    .map(({ params }) => [Number(params.get("since")), Number(params.get("until")), params.get("definitionSlug")])).toEqual([
-    [query.since, now - 1, "support-agent"], [split + 1, now - 1, "support-agent"], [query.since, split, "support-agent"],
-  ]);
-  expect(peopleSql(requests)[0]).toEqual({
-    sql: `SELECT COUNT(DISTINCT NULLIF(user_id, '')) AS people FROM runs WHERE ts >= '${new Date(query.since).toISOString()}' AND ts < '${new Date(now).toISOString()}' AND definition_slug = 'support-agent'`,
-    limit: 1,
-  });
-});
-
-it("keeps all 30 daily bars and the spend stack when a timestamp tie splits the index scan", async () => {
-  const split = midnight(3) + 500;
-  const { since } = rangeWindow("30d", now);
-  const requests = start("&range=30d", (path, params, init) => {
-    if (path === "analytics/sql" && isPeopleOnly(sqlRequest(init))) return sqlPage([{ people: "2300" }]);
-    if (path !== "runs/summary" || params.has("status") || params.has("goalHit")) return;
-    const start = Number(params.get("since"));
-    const until = Number(params.get("until"));
-    if (start === since && until === now - 1) {
-      return { ...summary(params, { runs: 20_000 }), scannedWindow: { since: split, until }, truncated: true };
-    }
-    if (start === split + 1) return summary(params, { runs: 19_999 });
-    if (until === split) return summary(params, { runs: 20_000 });
+it("keeps all 30 daily bars and the spend stack above the index scan limit", async () => {
+  const requests = start("&range=30d", (path, _, init) => {
+    if (path === "totals") return sqlPage([{ ...totals(sqlRequest(init).sql).row, runs: 39999, people: 2300 }]);
   });
   await screen.findByText("39,999 runs for 2,300 people", {}, followup);
   for (const [title, count] of [["Runs", 30], ["Spend", 60]] as const) {
@@ -550,31 +394,7 @@ it("keeps all 30 daily bars and the spend stack when a timestamp tie splits the 
   }
   expect(dailySql(requests)).toHaveLength(1);
   expect(dailySql(requests)[0].sql).toContain(timeFilter({ since: midnight(14 - 29 - 28), until: now }));
-  expect(summaryReads(requests).every(({ params }) => params.get("groupBy") === "model" && params.get("limit") === "1")).toBe(true);
-});
-
-it("counts distinct people on failed runs via SQL after splitting the failed-only summary", async () => {
-  const split = midnight(11);
-  const requests = start("&agent=support-agent", (path, params, init) => {
-    if (path === "analytics/sql" && isPeopleOnly(sqlRequest(init))) {
-      return { rows: [{ people: "190" }], coverage: {}, scope: { tables: ["runs"] } };
-    }
-    if (path !== "runs/summary" || params.get("status") !== "failed") return;
-    const since = Number(params.get("since"));
-    const until = Number(params.get("until"));
-    if (since === query.since && until === now - 1) {
-      return { ...summary(params, { runs: 225 }), scannedWindow: { since: split, until }, truncated: true };
-    }
-    if (since === split + 1 && until === now - 1) return summary(params, { runs: 140, distinctUsers: 130 });
-    if (since === query.since && until === split) return summary(params, { runs: 86, distinctUsers: 77 });
-  });
-  await screen.findByText("· 190 people", {}, followup);
-  expect(card("Failed runs").getByText("226").textContent).toBe("226· 190 people");
-  expect(card("Runs").getByText("9,412").textContent).toBe("9,412· 1,284 people");
-  expect(peopleSql(requests)).toEqual([{
-    sql: `SELECT COUNT(DISTINCT NULLIF(user_id, '')) AS people FROM runs WHERE ts >= '${new Date(query.since).toISOString()}' AND ts < '${new Date(now).toISOString()}' AND definition_slug = 'support-agent' AND status = 'failed'`,
-    limit: 1,
-  }]);
+  expect(requests("runs/summary")).toHaveLength(0);
 });
 
 it("filters the two live figures, omits account issues and spend pace, and ignores rate-limit queues", async () => {
@@ -584,7 +404,7 @@ it("filters the two live figures, omits account issues and spend pace, and ignor
   await screen.findByText("2 approvals · oldest 6 sec", {}, followup);
   expect(status().textContent).toContain("support-agent spent $1,200.00 in the last 7 days.");
   expect(status().textContent).not.toContain("failed runs were one issue");
-  expect(requests("issues")).toHaveLength(0);
+  expect(requests("analytics/sql").some(({ init }) => sqlRequest(init).sql.includes("JOIN errors e"))).toBe(false);
   expect(card("Running now").getByText("2").textContent).toBe("2");
   expect(card("Running now").getByText("support-agent · all agents: 4 of 10")).toBeTruthy();
   expect(await screen.findByText("2 now", {}, followup)).toBeTruthy();
@@ -598,15 +418,11 @@ it("filters the two live figures, omits account issues and spend pace, and ignor
 it("switches from a picked day to Today with independent comparison bounds and chart context", async () => {
   const requests = start("&day=2026-12-12", (path, params) => {
     if (path === "me") return { tenant: "test", tenantId: "test", busyAgents: { active: 10, limit: 10, queued: 2 } };
-    if (path === "issues") return { ...issues, issues: [{ ...issues.issues[1], failedRunCount: 22 }] };
+    if (path === "leading") return sqlPage([{ issue_key: "refund/timeout", n: 22 }]);
     if (path === "admission-events") return admission([{ at: +new Date(2026, 11, 12, 10, 59), limitValue: 8 }]);
-    if (path !== "runs/summary") return;
-    if (params.has("status")) return summary(params, { runs: 0 });
-    if (Number(params.get("since")) === midnight(12)) {
-      const page = summary(params);
-      return { ...page, totals: { ...page.totals, failed: 27 } };
-    }
-    if (Number(params.get("since")) === midnight(13)) return summary(params, { runs: 6200 });
+    if (path !== "totals") return;
+    if (Number(params.get("since")) === midnight(12)) return sqlPage([{ ...emptyTotals, runs: 9412, failed: 27, spend: 1200 }]);
+    if (Number(params.get("since")) === midnight(13)) return sqlPage([{ ...emptyTotals, runs: 6200 }]);
   });
   await screen.findByText(/Typical reply/, {}, followup);
   await card("Runs").findByText("up from 8,480 on Sat Dec 5", {}, followup);
@@ -619,8 +435,7 @@ it("switches from a picked day to Today with independent comparison bounds and c
   await screen.findByText("Some runs had to wait on Dec 12 because all 8 slots were busy (your limit then), most recently at 10:59 AM.", {}, followup);
   expect(screen.queryByText(/Runs are waiting for a free slot now/)).toBeNull();
   expect(linkFor("Runs").getAttribute("href")).toBe("/console/usage?day=2026-12-12");
-  const windows = () => summaryReads(requests).filter(({ params }) => !params.has("status") && !params.has("goalHit"))
-    .map(({ params }) => [Number(params.get("since")), Number(params.get("until")) + 1]);
+  const windows = () => summaryReads(requests).map(totals).map(({ since, until }) => [since, until]);
   expect(windows()).toEqual([[midnight(12), midnight(13)], [midnight(5), midnight(6)]]);
   expect(dailySql(requests)).toHaveLength(1);
   expect(dailySql(requests)[0].limit).toBe(35);
@@ -632,7 +447,7 @@ it("switches from a picked day to Today with independent comparison bounds and c
   expect(status().textContent).toContain("today, up 52% from this time yesterday.");
   expect(windows()).toContainEqual([midnight(13), +new Date(2026, 11, 13, 15, 5)]);
   expect(windows()).toContainEqual([midnight(14), now]);
-  expect(summaryReads(requests)).toHaveLength(6);
+  expect(summaryReads(requests)).toHaveLength(4);
   expect(goalSql(requests).map(request => request.sql)).toEqual(windows().map(([since, until]) =>
     expect.stringContaining(timeFilter({ since, until }))));
   for (const title of metrics) expect(card(title).getByText("Today so far")).toBeTruthy();
@@ -645,10 +460,7 @@ it("shows the no-runs message, leaves zero comparisons blank and replaces the go
   const requests = start("", (path, params) => {
     if (path === "analytics/sql") return sqlPage([]);
     if (path === "goals") return { goals: [] };
-    if (path === "runs/summary") {
-      const page = summary(params);
-      return { ...page, groups: [], totals: { ...page.totals, runs: 0, failed: 0, distinctUsers: 0, costUsd: 0 } };
-    }
+    if (path === "totals") return sqlPage([emptyTotals]);
   });
   expect((await screen.findByText("No runs in the last 7 days. Runs show up here as soon as they start.", {}, followup)).tagName).toBe("P");
   await waitFor(() => expect(dailySql(requests)).toHaveLength(1), followup);
@@ -664,11 +476,10 @@ it("shows the no-runs message, leaves zero comparisons blank and replaces the go
   expect(requests("runs/summary").some(({ params }) => params.has("goalHit"))).toBe(false);
 });
 
-it("keeps a known zero goal rate and shows daily failed spend even when the failed people read fails", async () => {
+it("keeps a known zero goal rate and shows daily failed spend with one aggregate per period", async () => {
   start("", (path, params, init) => {
     if (path === "analytics/sql") return sqlPage(isDaily(sqlRequest(init))
       ? dailyRows().map(row => ({ ...row, reached: 0 })) : [{ people: 1284, reached: 0 }]);
-    if (path === "runs/summary" && params.has("status")) return new Response(null, { status: 500 });
   });
   await screen.findByText("0% of people reached a goal", {}, followup);
   await card("Spend").findByText("Spend on failed runs", {}, followup);
@@ -680,10 +491,7 @@ it("keeps a known zero goal rate and shows daily failed spend even when the fail
 it("replaces the cards with Get started when the account has neither sessions nor runs", async () => {
   start("", (path, params) => {
     if (path === "agents") return index([]);
-    if (path === "runs/summary") {
-      const page = summary(params, { runs: 0, distinctUsers: 0 });
-      return { ...page, groups: [], totals: { ...page.totals, failed: 0, costUsd: 0 } };
-    }
+    if (path === "totals") return sqlPage([emptyTotals]);
   });
   const message = await screen.findByText(/^No runs yet\./, {}, followup);
   expect(message.textContent).toBe("No runs yet.");
@@ -732,7 +540,7 @@ it("deduplicates scoped sessions and counts eligible people in one query per win
   expect(chart.querySelector(".recharts-line-curve")?.getAttribute("d")?.match(/M/g)).toHaveLength(2);
   fireEvent.focus(chart);
   await expectDailyTooltip(chart, "Dec 8 · 14% · 70 of 500 people", "usually 10%–30%");
-  expect(summaryReads(requests).some(({ params }) => params.has("agent"))).toBe(false);
+  expect(summaryReads(requests).some(sql => sql.includes("r.definition_slug ="))).toBe(false);
 });
 
 it("keeps the goal count without inventing a rate beyond ten scopes", async () => {
@@ -747,7 +555,7 @@ it("keeps the goal count without inventing a rate beyond ten scopes", async () =
   expect(dailySql(requests)[0].sql).not.toContain("AS eligible");
   expect(goalSql(requests)).toHaveLength(2);
   for (const { sql } of goalSql(requests)) expect(sql).not.toContain("AS eligible");
-  expect(summaryReads(requests).some(({ params }) => params.has("agent"))).toBe(false);
+  expect(summaryReads(requests).some(sql => sql.includes("r.definition_slug ="))).toBe(false);
 });
 
 it("omits the goal sentence and explains when no people were recorded", async () => {
@@ -882,7 +690,7 @@ it("keeps Today full, mutes the six context days and excludes usual ranges from 
     fireEvent.click(goals ? dots(chart)[7] : bars(chart)[6]);
     expect(location.pathname + location.search).toBe("/console/?range=today");
   }
-  expect(summaryReads(requests)).toHaveLength(3);
+  expect(summaryReads(requests)).toHaveLength(2);
   expect(dailySql(requests)).toHaveLength(1);
   expect(dailySql(requests)[0].sql).toContain(timeFilter({ since: midnight(8 - 28), until: now }));
 }, 20_000);
@@ -1011,9 +819,7 @@ it("names provider errors and uses the queue fallback without a slot limit", asy
   start("&range=30d", path => {
     if (path === "me") return { tenant: "test", tenantId: "test", busyAgents: { active: 0, limit: 0, queued: 0 } };
     if (path === "admission-events") return admission([{ at: +new Date(2026, 11, 12, 10, 59) }]);
-    if (path === "issues") return { ...issues, issues: [
-      { ...issues.issues[1], issueKey: "model/provider", layer: "model", category: "provider_error", toolName: "" },
-    ] };
+    if (path === "leading") return sqlPage([{ issue_key: "model/provider", n: 141 }]);
   });
   await screen.findByRole("button", { name: "95 people hit model provider errors" }, followup);
   expect(status().textContent).toContain("141 of the 226 failed runs were one issue: 95 people hit model provider errors.");
@@ -1051,7 +857,7 @@ it.each([7200, 8000])("includes the close-to-cap threshold at a pace of %i", asy
 it("stops after five pages of rate limits, hides minor issues and uses plain spend without a monthly cap", async () => {
   const requests = start("", (path, params) => {
     if (path === "admission-events") return admission([{ detail: "rate_limit" }], "next");
-    if (path === "issues") return { ...issues, issues: [issues.issues[0]] };
+    if (path === "leading") return sqlPage([{ issue_key: "other/28", n: 28 }]);
     if (path === "billing" && params.has("detail")) return { monthlyCapUsd: 0 };
   });
   await screen.findByRole("link", { name: "$1,200.00" }, followup);
@@ -1064,9 +870,8 @@ it("stops after five pages of rate limits, hides minor issues and uses plain spe
 it("retries a failed current read and leaves the issue clause out on a warehouse error", async () => {
   let fail = true;
   start("", (path, params) => {
-    if (path === "issues") return new Response(null, { status: 503 });
-    if (path === "runs/summary" && !params.has("goalHit") && !params.has("status") &&
-      Number(params.get("since")) === query.since && fail) return new Response(null, { status: 500 });
+    if (path === "leading") return new Response(null, { status: 503 });
+    if (path === "totals" && Number(params.get("since")) === query.since && fail) return new Response(null, { status: 500 });
   });
   const retry = await screen.findByRole("button", { name: "Try again" }, followup);
   expect(retry.closest("p")!.textContent).toBe("Couldn't load this summary. Try again");
@@ -1095,22 +900,12 @@ it.each(["goals", "goal window"])("shows only a Goals error when the %s read fai
   expect(status().querySelector('a[href="/console/outcomes"]')).toBeNull();
 });
 
-it("labels the newest runs if the continuation is still truncated after 21 reads", async () => {
-  const requests = start("", (path, params) => {
-    if (path === "analytics/sql") return new Response(null, { status: 503 });
-    if (path === "goals") return { goals: [] };
-    if (path !== "runs/summary" || params.has("status") || Number(params.get("since")) < query.since) return;
-    if (Number(params.get("since")) === query.since) {
-      const page = summary(params, { runs: 20_000 });
-      return { ...page, scannedWindow: { ...page.window, since: page.window.until - 999 }, truncated: true };
-    }
-    return summary(params, { runs: 19_999 });
+it("withholds a partial aggregate without asking the start-time index", async () => {
+  const requests = start("", path => {
+    if (path === "totals") return { ...sqlPage([emptyTotals]), truncated: true };
   });
-  const note = await screen.findByText("These figures cover the newest 199,990 runs in this range.", {}, followup);
-  expect(note.classList).toContain("text-muted-foreground");
-  expect(note.closest("p")!.textContent).not.toContain("Typical reply");
-  expect(summaryReads(requests).filter(({ params }) => Number(params.get("since")) >= query.since &&
-    !params.has("status"))).toHaveLength(21);
+  await screen.findByText(/Couldn't load this summary/, {}, followup);
+  expect(requests("runs/summary")).toHaveLength(0);
 });
 
 it("handles one person, no failures, no comparison and a forecast over the monthly cap", async () => {
@@ -1118,13 +913,9 @@ it("handles one person, no failures, no comparison and a forecast over the month
     if (path === "billing" && params.has("detail")) return { monthSpendUsd, monthlyCapUsd: 7000 };
     if (path === "analytics/sql") return sqlPage([{ idx: 34, runs: 1, failed: 0, spend: 1200, failed_spend: 0, people: 1, reached: 0 }]);
     if (path === "goals") return { goals: [] };
-    if (path === "runs/summary") {
-      const page = summary(params);
-      if (params.has("status")) return { ...page, groups: [], totals: { ...page.totals, runs: 0, failed: 0, distinctUsers: 0, costUsd: 0 } };
-      const runs = page.window.until < midnight(8) ? 0 : 1;
-      const totals = { ...page.totals, failed: 0, runs, completed: runs, distinctUsers: runs, durationMs: { p50: null } };
-      return { ...page, totals };
-    }
+    if (path === "duration") return sqlPage([]);
+    if (path === "totals") return sqlPage([Number(params.get("until")) < midnight(8)
+      ? emptyTotals : { ...emptyTotals, runs: 1, people: 1, spend: 1200 }]);
   });
   const link = await screen.findByText("1 run for 1 person", {}, followup);
   await screen.findByRole("link", { name: monthSpend }, followup);
@@ -1190,7 +981,7 @@ it("opens Sessions and returns through Home with just the agent and range retain
 
 it("keeps the Home prompt and Connect dialog usable when Overview reads fail", async () => {
   start("", path => {
-    if (path === "definitions" || path === "runs/summary") return new Response(null, { status: 500 });
+    if (path === "definitions" || path === "totals") return new Response(null, { status: 500 });
     if (path === "analytics/sql" || path === "issues") return new Response(null, { status: 503 });
   });
   await screen.findByText("Couldn't load this summary.", {}, followup);
