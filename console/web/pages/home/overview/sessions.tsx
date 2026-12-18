@@ -52,7 +52,7 @@ function Meter({ live }: { live: LiveSessions }) {
 function runningSub({ busy, agent, active: mine, lastRunAt, now }: LiveSessions): ReactNode {
   if (!busy) return;
   const { active, limit, queued } = busy;
-  const waiting = queued ? <span className="text-foreground">{formatCount(queued)} queued</span> : null;
+  const waiting = queued ? <Link to="sessions?show=queued" className={inlineLinkStyle}>{formatCount(queued)} queued</Link> : null;
   if (limit <= 0) return <>No limit on sessions at the same time{waiting && <> · {waiting}</>}</>;
   if (agent) return `${agent} · all agents: ${formatCount(active)} of ${formatCount(limit)}`;
   // Nothing running: say when something last ran, so a quiet account still reads as alive.
@@ -62,16 +62,24 @@ function runningSub({ busy, agent, active: mine, lastRunAt, now }: LiveSessions)
   return `${formatCount(free)} ${free === 1 ? "slot" : "slots"} free · No queue`;
 }
 
-function waitingSub({ waiting, split, oldestWaitingAt, now }: LiveSessions) {
+function waitingSub({ waiting, split, oldestWaitingAt, oldestSummary, now }: LiveSessions): ReactNode {
   // What belongs here is in the name's tooltip; an empty list just says so.
   if (waiting === 0) return "None right now";
   if (!split) return;
   const { approval, question } = split;
-  return [
+  const counts = [
     approval && formatCount(approval) + (approval === 1 ? " approval" : " approvals"),
     question && formatCount(question) + (question === 1 ? " question" : " questions"),
     oldestWaitingAt && "oldest " + formatElapsed(Math.max(0, now - oldestWaitingAt)),
   ].filter(Boolean).join(" · ");
+  if (!oldestSummary) return counts;
+  // The oldest approval's own words, so it can be judged without opening it.
+  return (
+    <>
+      {counts}
+      <span className="text-foreground mt-0.5 line-clamp-2">Oldest: <bdi>{oldestSummary}</bdi></span>
+    </>
+  );
 }
 
 function LiveCaption() {

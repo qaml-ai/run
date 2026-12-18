@@ -131,13 +131,15 @@ edited; motifs pause offscreen and paint a still frame under reduced motion.
   2,000 most recently active. No list stops silently: one that holds only part of an account says so with both counts,
   and Agents' search then asks the server, which finds any agent by the start of its name.
 
-## New console preview
+## The new console
 
-Open any console URL with `?preview=on` to try it in this browser. Use `?preview=off` or **Turn off the preview**
-in the account menu to go back. Either switch opens Home. The preference belongs to the signed-in person.
-Other tabs pick it up on their next load. From 1024px through 1369px the
-preview uses a 220px sidebar and 32px gutters. Home keeps its range, agent and day across Overview, Usage,
-Spend, Issues and Outcomes. The logo and Home link remember the range and agent for this team in this browser tab.
+The new console is the default for everyone. Open any console URL with `?preview=off` to see the old one in this
+browser, and `?preview=on` to come back; either opens Home. The old console has no menu item: the address is the
+only way. The choice belongs to the signed-in person and account, and other tabs pick it
+up on their next load. Until an explicit "off" is read, the new console shows, so nothing needs to be set.
+From 1024px through 1369px the new console uses a 220px sidebar and 32px gutters. Home keeps its range, agent and day
+across Overview, Usage, Spend, Issues and Outcomes. The logo and Home link remember the range and agent for this team
+in this browser tab.
 `agents/:slug` opens an agent (the API's definition), `sessions/:id` a session (the API's agent).
 Pages use `web/lib/client/` for reads and `web/components/obs/` for shared controls and the detail drawer.
 Charts use `ObsChart` and its presets in `components/obs/chart.tsx`. See Charts in the gallery.

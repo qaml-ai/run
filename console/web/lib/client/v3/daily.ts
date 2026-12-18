@@ -1,4 +1,4 @@
-import { SQL_MAX_QUERY_CHARS } from "../../../../../v2/shared/observability";
+import { SQL_MAX_QUERY_CHARS } from "../sql-limits";
 import { midnight, ymd } from "../../local-day";
 import type { AdmissionCounts, Bounds, SummaryEntry } from "../types";
 import type * as Wire from "./wire";

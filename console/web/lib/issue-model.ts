@@ -164,16 +164,27 @@ function titleOf({ source, people, runs, errors }: IssueGroup, noun: TitlePart[]
 const gaps = [
   [/overload/i, "overloaded"], [/time[sd]?[- ]?out/i, "timed out"], [/rate[- ]?limit/i, "rate limited"],
   [/unavailable/i, "unavailable"], [/bad gateway/i, "bad gateway"],
+  [/output limit|max[_ ]?tokens|cut off|truncat/i, "cut off at its output limit"],
+  [/context (?:length|window)|too long/i, "context too long"],
+  [/content (?:filter|policy)|safety|refus/i, "blocked by a filter"],
+  [/quota|insufficient (?:credit|funds)|billing/i, "out of quota"],
 ] as const;
 
-/** What tells two errors of one model apart, in a few words: "529 overloaded", "500", "cut off at its output limit". */
+/** A fallback clause is used only whole, and short enough to sit in a title's brackets. */
+const WHOLE_CLAUSE = 32;
+
+/**
+ * What tells two errors of one model apart, in a few words: "529 overloaded", "500", "cut off at its output limit". It
+ * is a status code, a known cause, or the summary's first clause when that is short enough to read whole. Otherwise it
+ * is empty, and the title falls back to the issue's key and then to a number: never a clause cut off mid-sentence.
+ */
 export function shortErrorOf(summary: string): string {
   const status = summary.match(/\b([45]\d\d)\b/)?.[1];
   const word = gaps.find(([pattern]) => pattern.test(summary))?.[1];
   if (status || word) return [status, word].filter(Boolean).join(" ");
   const clause = summary.trim().split(/[.:;\n]/)[0].trim();
-  if (clause.length <= 40) return clause;
-  return clause.slice(0, 36).replace(/\s+\S*$/, "") + "…";
+  // A clause that only opens a longer thought ("The triage model, claude-haiku-4-5, …") doesn't name the error.
+  return clause.length <= WHOLE_CLAUSE && !/[,(—–-]$|^\W|,/.test(clause) ? clause : "";
 }
 
 /**
@@ -186,7 +197,7 @@ function tellApart(noun: TitlePart[], { summary, key }: IssueGroup, taken: Set<s
     taken.add(name);
     return [];
   }
-  for (const detail of [shortErrorOf(summary), key]) {
+  for (const detail of [shortErrorOf(summary)]) {
     if (!detail) continue;
     const text = ` (${detail})`;
     if (!taken.has(name + text)) {

@@ -23,16 +23,19 @@ export function Head({ className, ...props }: ComponentProps<typeof TableHead>) 
 export const STATUS_WORDS = { running: "Running", waiting: "Waiting for an answer", queued: "Queued", idle: "Idle" } as const;
 export const STATUS_IN_SENTENCE = { running: "running", waiting: "waiting for an answer", queued: "queued", idle: "idle" } as const;
 
+const STATUS_TONES = { running: "live", waiting: "ink", queued: "hollow" } as const;
+
 /**
- * Running has the live square; Waiting the ink one (it needs you); Idle is a muted word with none. The squares hang in
+ * Running has the live square; Waiting the ink one (it needs you); Queued a hollow one (it's in line for a slot); Idle
+ * is a muted word with none. The squares hang in
  * the cell's left gutter, so every status word starts in line with the "Status" heading.
  */
 function StatusCell({ session }: { session: Session }) {
   const status = sessionStatus(session);
-  if (status === "idle" || status === "queued") return <span className="text-muted-foreground text-[13px]/5">{STATUS_WORDS[status]}</span>;
+  if (status === "idle") return <span className="text-muted-foreground text-[13px]/5">{STATUS_WORDS[status]}</span>;
   return (
     <span className="-ml-4 inline-flex">
-      <StatusDot tone={status === "running" ? "live" : "ink"}>{STATUS_WORDS[status]}</StatusDot>
+      <StatusDot tone={STATUS_TONES[status]}>{STATUS_WORDS[status]}</StatusDot>
     </span>
   );
 }
@@ -93,7 +96,7 @@ function PreviewLine({ preview }: { preview: Preview | null | undefined }) {
   }
   if (!preview) return <span className="block h-[18px]" aria-hidden="true" />;
   const text = preview.kind === "asked" ? `Asked: ${preview.text}`
-    : preview.kind === "wants" ? `Wants to run ${preview.tool}${preview.summary ? " — " + preview.summary : ""}`
+    : preview.kind === "wants" ? (preview.summary ?? `Wants to run ${preview.tool}`)
       : preview.who === "agent" ? `Agent: ${preview.text}` : preview.text;
   return <TableMeta className="mt-px">{text}</TableMeta>;
 }

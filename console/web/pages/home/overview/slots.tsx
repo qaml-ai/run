@@ -191,6 +191,12 @@ function Plot({ rows, span, limit, live, agent, label, queueIssue }: {
         if (event.key === "Enter" && opens(active)) {
           event.preventDefault();
           open(active);
+        } else if ((event.key === "Home" || event.key === "End") && event.target instanceof Element && !event.altKey && !event.ctrlKey && !event.metaKey) {
+          // Recharts moves one bar per arrow key and stops at the ends (the first press from nowhere lands on the first
+          // bar, or on the last going left), so Home and End are that many presses of the arrow that goes there.
+          event.preventDefault();
+          const key = event.key === "Home" ? "ArrowLeft" : "ArrowRight";
+          for (let press = 0; press < rows.length; press++) event.target.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
         }
       }}>
     <ObsChart config={config} height={HEIGHT} ariaLabel={label} hover="strengthen" lift={cut ? CUT_ROW : 0}>

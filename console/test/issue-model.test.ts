@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { buildIssueList, issueRef, SORTS, sortIssues, type IssueSort } from "@/lib/issue-model";
+import { buildIssueList, issueRef, shortErrorOf, SORTS, sortIssues, type IssueSort } from "@/lib/issue-model";
 import type { IssueGroup } from "@/lib/client/types";
 
 const hour = 3_600_000;
@@ -172,6 +172,14 @@ it("names a model issue's model in code, as a tool issue names its tool", () => 
   expect(view(modelGroup({ category: "context_length", model: "x/claude-sonnet-4-5" })).titleText).toBe("23 people hit the model's context limit");
 });
 
+it("names a suffix whole, or not at all", () => {
+  expect(shortErrorOf("claude-sonnet-4-5 returned 529: the provider was overloaded")).toBe("529 overloaded");
+  expect(shortErrorOf("The reply was cut off at the output limit")).toBe("cut off at its output limit");
+  expect(shortErrorOf("Stream closed early")).toBe("Stream closed early");
+  // A long or unfinished clause is never cut short: it gives way to the key.
+  expect(shortErrorOf("The triage model, claude-haiku-4-5, returned an error the provider described at length")).toBe("");
+});
+
 it("never gives two model issues of one model the same title", () => {
   const groups = [
     modelGroup({ key: "a", model: "anthropic/claude-sonnet-4-5", summary: "claude-sonnet-4-5 returned 529: the provider was overloaded" }),
@@ -185,8 +193,8 @@ it("never gives two model issues of one model the same title", () => {
   expect(titles).toEqual({
     a: "23 people hit claude-sonnet-4-5 errors",
     b: "23 people hit claude-sonnet-4-5 errors (500)",
-    c: "23 people hit claude-sonnet-4-5 errors (c)",
-    d: "23 people hit claude-sonnet-4-5 errors (d)",
+    c: "23 people hit claude-sonnet-4-5 errors (2)",
+    d: "23 people hit claude-sonnet-4-5 errors (3)",
     e: "23 people hit gpt-5-mini errors",
   });
   expect(new Set(Object.values(titles)).size).toBe(5);

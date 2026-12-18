@@ -139,7 +139,7 @@ async function queuedAtLimit({ since, until }: Bounds, signal?: AbortSignal) {
 }
 
 const oldestFirst = (a: Session, b: Session) => (a.lastRun?.at ?? Infinity) - (b.lastRun?.at ?? Infinity);
-type Kinds = { approval: number; question: number };
+type Kinds = { approval: number; question: number; summary?: string };
 
 async function waitingKinds(ids: string[], signal?: AbortSignal) {
   const details = await Promise.all(ids.map(id => getSession(id, signal)));
@@ -149,7 +149,8 @@ async function waitingKinds(ids: string[], signal?: AbortSignal) {
     if (!pending?.length) return;
     const counts = { approval: 0, question: 0 };
     for (const input of pending) counts[input.kind]++;
-    kinds.set(id, counts);
+    const summary = pending.map(input => input.kind === "approval" && typeof input.prompt?.summary === "string" ? input.prompt.summary.trim() : "").find(Boolean);
+    kinds.set(id, summary ? { ...counts, summary } : counts);
   }
   return kinds;
 }
@@ -205,6 +206,8 @@ export function useLiveSessions({ agent, window: { since, until } }: HomeState, 
     split: splitWaiting(waiting, count, filter, kinds.data),
     queue: queue.data, now: Date.now(),
     oldestWaitingAt: oldest, lastRunAt: lastRun || undefined,
+    // What the oldest one wants approved, in the words its tool gave it.
+    oldestSummary: oldest !== undefined && shown[0] ? kinds.data?.get(shown[0].id)?.summary : undefined,
   };
 }
 

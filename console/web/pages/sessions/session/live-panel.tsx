@@ -12,7 +12,7 @@ import { formatAgo, formatElapsed, formatRunCost } from "@/lib/time-words";
 import { cn } from "@/lib/utils";
 import { CONTROL, HOLD_ROW, secondsLeft, type Answering, type Choice } from "./answer";
 import {
-  agentSubject, approvalTool, argumentRows, argumentsJson, elapsedSince, expiryWords, liveSince, liveSteps, modelName,
+  agentSubject, approvalSummary, approvalTool, argumentRows, argumentsJson, elapsedSince, expiryWords, liveSince, liveSteps, modelName,
   ordinal, quoteBeforePause, questionText, suggestedAnswers, useNow, type Live, type LiveStep,
 } from "./live";
 import type { Toaster } from "./toast";
@@ -213,7 +213,8 @@ const holdsRow = (answer: Answering) => answer.phase === "holding" || answer.pha
 
 function decisionWords(choice: Choice, agent: string | null) {
   const tool = approvalTool(choice.input);
-  const named = tool ? <Mono>{tool}</Mono> : "the tool";
+  const summary = approvalSummary(choice.input);
+  const named = summary ? <bdi>{summary}</bdi> : tool ? <Mono>{tool}</Mono> : "the tool";
   const who = agentSubject(agent);
   switch (choice.kind) {
     case "approve": return { doing: <>Approving {named}</>, done: <>Approved. {who} is running {named}.</> };
@@ -437,6 +438,7 @@ function WaitingPanel({ live, session, job, who, mine, messages, pausedAt, answe
   const tool = approvalTool(input);
   const approval = input.kind === "approval" || (!!tool && input.prompt.clientTool === true);
   const question = questionText(input);
+  const summary = approval ? approvalSummary(input) : undefined;
   const options = suggestedAnswers(input);
   const busy = answer.phase !== "ready";
   const quote = messages && quoteBeforePause(messages, input.runId, job);
@@ -450,17 +452,21 @@ function WaitingPanel({ live, session, job, who, mine, messages, pausedAt, answe
           {more === 1 ? "1 more is waiting after this one." : `${more} more are waiting after this one.`}
         </p>
       )}
+      {/* A summary says what's being approved in the person's words; the tool and its arguments sit under it. */}
       <Title id={titleId}>
-        {approval && tool ? <>{agent} wants to run <Mono>{tool}</Mono></> : `${agent} asked a question`}
+        {summary ? <bdi>{summary}</bdi>
+          : approval && tool ? <>{agent} wants to run <Mono>{tool}</Mono></> : `${agent} asked a question`}
       </Title>
+      {summary && (
+        <p className="text-muted-foreground mt-0.5 text-[13px]/[18px] break-words">
+          {agent} wants to run {tool ? <Mono>{tool}</Mono> : "a tool"}
+        </p>
+      )}
       <Meta parts={[
         pausedAt !== undefined && `paused ${formatAgo(pausedAt, now)}`,
         `expires ${expiryWords(input.expiresAt, now)} if no one answers`,
       ]} />
 
-      {input.kind === "approval" && typeof input.prompt.summary === "string" && (
-        <p className="mt-4 break-words"><bdi>{input.prompt.summary}</bdi></p>
-      )}
       {!answerable ? (
         <p className="text-muted-foreground mt-4 text-[13px]/5">
           Your app answers this one through the API, so it can't be answered here.{" "}

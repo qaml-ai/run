@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { answerInput, useHeldDecision } from "@/lib/client/sessions";
 import type { PendingInput } from "@/lib/client/types";
-import { agentObject, agentSubject, approvalTool, useNow } from "./live";
+import { agentObject, agentSubject, approvalSummary, approvalTool, useNow } from "./live";
 import type { Toaster } from "./toast";
 
 export type Choice = {
@@ -19,7 +19,8 @@ export type AnswerPhase = "ready" | "holding" | "sending" | "sent";
 export type AnswerProblem = { inputId: string; text: string; expired?: true; retry?: Choice };
 
 function words(choice: Choice, agent: string | null) {
-  const tool = approvalTool(choice.input) ?? "the tool";
+  // What was approved, in the request's own words when it has them.
+  const tool = approvalSummary(choice.input) ?? approvalTool(choice.input) ?? "the tool";
   const to = agentObject(agent);
   const who = agentSubject(agent);
   switch (choice.kind) {

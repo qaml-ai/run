@@ -1,4 +1,4 @@
-import { SQL_MAX_QUERY_CHARS } from "../../../../../v2/shared/observability";
+import { SQL_MAX_QUERY_CHARS } from "../sql-limits";
 import { literal } from "./daily";
 
 // Size batches after quoting, including any pagination appended later.

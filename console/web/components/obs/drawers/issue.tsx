@@ -6,7 +6,7 @@ import { ChartTooltip } from "@/components/ui/chart";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useActorNames, useIssue, useIssueDetail, useIssueList } from "@/lib/client/issues";
 import { useLimits } from "@/lib/client/limits";
-import { useRecordedRuns } from "@/lib/client/runs";
+import { useRecordedRuns, useRun } from "@/lib/client/runs";
 import type { Issue, IssueDetail, IssueExample, IssueState } from "@/lib/client/types";
 import { openDrawer } from "@/lib/drawers";
 import { useHomeState, type HomeState } from "@/lib/home-state";
@@ -221,15 +221,22 @@ const statusWords: Record<string, string> = {
   failed: "Failed", completed: "Finished", cancelled: "Stopped", input_required: "Waiting",
 };
 
-/** "■ Failed · Today, 2:58 PM": only a failed run gets the red square. */
-function RunEnded({ status, at }: { status: string; at: number }) {
-  const word = statusWords[status] ?? status.charAt(0).toUpperCase() + status.slice(1).replaceAll("_", " ");
+/**
+ * "■ Failed · Today, 2:58 PM": only a failed run gets the red square. A finished run the API says was handed off reads
+ * "Handed off", with its own half-filled square, as everywhere else.
+ */
+function RunEnded({ status, at, handedOff }: { status: string; at: number; handedOff?: boolean }) {
+  const handed = status === "completed" && handedOff === true;
+  const word = handed ? "Handed off" : statusWords[status] ?? status.charAt(0).toUpperCase() + status.slice(1).replaceAll("_", " ");
   const words = <span className="text-muted-foreground"><span className="text-foreground">{word}</span> · {formatDayLabel(at)}, {formatClock(at)}</span>;
+  if (handed) return <StatusDot tone="handedOff">{words}</StatusDot>;
   return status === "failed" ? <StatusDot tone="error">{words}</StatusDot> : <span className="text-[13px]/5">{words}</span>;
 }
 
 /** One example run as a row like the one-offs: which one, who and where, how it ended and when. */
 function ExampleRow({ label, issue, example }: { label: string; issue: IssueView; example: IssueExample }) {
+  // Whether a finished example was handed off is on its run's record, not in the error rows the examples come from.
+  const run = useRun(example.status === "completed" ? { run: example.runId } : undefined);
   // The issue's own detail sits at the top of the drawer: repeat only a summary that says something else.
   const summary = example.summary && example.summary !== issue.detail.map(part => part.text).join("")
     ? markTool(example.summary, issue.toolName) : undefined;
@@ -243,7 +250,7 @@ function ExampleRow({ label, issue, example }: { label: string; issue: IssueView
           <span className={cn(inlineLinkStyle, "group-hover:decoration-foreground block truncate")}>{who}</span>
           {summary && <span className="text-muted-foreground mt-0.5 line-clamp-2 [&_code]:text-foreground"><Parts parts={summary} /></span>}
         </span>
-        <span className="whitespace-nowrap"><RunEnded status={example.status} at={example.at} /></span>
+        <span className="whitespace-nowrap"><RunEnded status={example.status} at={example.at} handedOff={run.data?.handedOff} /></span>
         <ChevronRight aria-hidden="true" className="text-muted-foreground group-hover:text-foreground mt-[3px] size-3.5" />
       </button>
     </li>
