@@ -702,6 +702,47 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
     await rejects(404, "definition_not_found", "/v2/agents/missing", "PUT", { definition: "absent" });
   });
 
+  await t.test("secretsFrom restores redacted agent defaults by slug or ID within the tenant", async () => {
+    const { api, request, rejects, control } = await tenant();
+    const server = { name: "crm", url: "https://crm.example/mcp", headers: { Authorization: "fixture" } };
+    const tool = { name: "notify", url: "https://help.example/notify", headers: { "X-Signature": "fixture" } };
+    const source = await api("/v3/agents", "POST", { slug: "source", mcpServers: [server], tools: [tool] });
+    const { config } = await api("/v3/agents/source");
+    assert.ok(!JSON.stringify(config).includes("fixture"));
+    const path = "/v3/agents/legacy";
+    for (const body of [{ secretsFrom: "source" }, { config: { secretsFrom: "source" } }]) {
+      await rejects(400, "invalid_request", "/v3/agents", "POST", { slug: "legacy", ...body });
+    }
+    const copy = await api("/v3/agents?secretsFrom=source", "POST", { slug: "legacy", config });
+    assert.deepEqual(copy.config, config);
+    assert.equal((await control("headers")).restored, true);
+    for (const method of ["PUT", "PATCH"]) {
+      await api(path, "PUT", { instructions: "empty" });
+      const saved = await api(path + "?secretsFrom=" + source.id, method, config);
+      assert.ok(!JSON.stringify(saved).includes("fixture"));
+      assert.equal((await control("headers")).restored, true);
+    }
+    const missing = await request(path + "?secretsFrom=absent", "PUT", config);
+    assert.equal(missing.status, 404);
+    const { error } = await missing.json() as { error: { code: string; message: string } };
+    assert.equal(error.code, "agent_not_found");
+    assert.match(error.message, /Agent 'absent' .*secretsFrom/);
+    const other = await tenant();
+    await other.rejects(404, "agent_not_found", "/v3/agents?secretsFrom=" + source.id, "POST", { slug: "copy", config });
+    for (const edit of [{ name: "other" }, { url: "https://other.example/mcp" }]) {
+      await rejects(400, "redacted_value_unmatched", "/v3/agents?secretsFrom=source", "POST", {
+        slug: "copy", mcpServers: [{ ...config.mcpServers[0], ...edit }],
+      });
+    }
+    await rejects(400, "invalid_request", path, "PATCH", { secretsFrom: "source" });
+    await rejects(400, "invalid_request", path, "PUT", { config: { secretsFrom: "source" } });
+    assert.equal("secretsFrom" in (await api(path)).config, false);
+    const session = await api("/v3/sessions", "POST", { key: "limited", model: "mock/default" });
+    await client(session.sessionToken).rejects(403, "forbidden", "/v3/agents?secretsFrom=source", "POST", { slug: "copy", config });
+    const scoped = await api("/v2/tokens", "POST", { name: "limited", scopes: ["agent:*"] });
+    await client(scoped.token).rejects(403, "forbidden", path + "?secretsFrom=source", "PATCH", config);
+  });
+
   await t.test("v2-created definitions acquire an ID stable across writes and distinct after v2 deletion", async () => {
     const { api, control } = await tenant();
     const path = "/v2/definitions/legacy";

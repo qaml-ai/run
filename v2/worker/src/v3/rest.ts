@@ -82,6 +82,8 @@ async function agents(c: Ctx, op: V3Operation, auth: AuthContext, tenant: Tenant
     if (!await tenant.deleteV3Agent(ref!, withoutCredentials(auth))) throw apiError("definition_not_found", "Definition not found");
     return c.json({ deleted: true });
   }
+  const secretsFrom = c.req.query("secretsFrom");
+  if (secretsFrom !== undefined && auth.kind === "oauth") assertTenantScope(auth, "credential:write");
   const { slug: alias, name, id, config, ...fields } = await core.readOptionalJson<Record<string, unknown>>(c, true);
   const previous = ref ? await findAgent(tenant, ref) : null;
   const slug = previous?.slug ?? nonempty(alias, "slug");
@@ -92,6 +94,7 @@ async function agents(c: Ctx, op: V3Operation, auth: AuthContext, tenant: Tenant
   if (config !== undefined && (!config || typeof config !== "object" || Array.isArray(config) || Object.keys(fields).length)) {
     invalid("Supply defaults either as config or as top-level fields");
   }
+  if (Object.hasOwn(config ?? fields, "secretsFrom")) invalid("Pass secretsFrom as a query parameter");
   if (op === "update_agent" && previous && name !== undefined && !config && !Object.keys(fields).length) {
     return c.json(redactV3Agent(await tenant.renameV3Agent(previous.id, nonempty(name, "name"))));
   }
@@ -103,6 +106,7 @@ async function agents(c: Ctx, op: V3Operation, auth: AuthContext, tenant: Tenant
   validateHandoff(input);
   core.assertPublicAgentConfig(input);
   const saved = await upsertDefinitionFor(c.env, auth, slug, input, {
+    secretsFrom,
     v3: {
       id: previous?.id, updatedAt: previous?.updatedAt, withoutCredentials: withoutCredentials(auth),
       name: name === undefined ? undefined : nonempty(name, "name"),

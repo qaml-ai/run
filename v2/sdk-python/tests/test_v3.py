@@ -38,6 +38,18 @@ def test_update_session_config(api):
         assert api.body(api.requests[-1]) == {"instructions": "Brief", "mcpServers": [], "tools": [], "builtinTools": None}
 
 
+def test_agent_secret_source(api):
+    with httpx.Client(transport=httpx.MockTransport(api.handler)) as http:
+        client = CamelRun(API_KEY, BASE_URL, http_client=http)
+        for method, write in [("POST", client.create_agent), ("PUT", client.replace_agent), ("PATCH", client.update_agent)]:
+            path = "/v3/agents" if method == "POST" else "/v3/agents/copy"
+            api.add(method, path, json_response({}))
+            write("copy", secrets_from="original")
+            request = api.requests[-1]
+            assert request.url.params["secretsFrom"] == "original"
+            assert "secretsFrom" not in api.body(request)
+
+
 def test_approval_person(api):
     prompt: ApprovalPrompt = {"summary": "Refund $240", "person": {"id": "42", "name": "Clara Moss"}}
     approval = {"kind": "approval", "prompt": prompt}

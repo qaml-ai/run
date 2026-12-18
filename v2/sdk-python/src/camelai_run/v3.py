@@ -38,7 +38,12 @@ class _Operations(Generic[_Result]):
             retry_key = options.pop("idempotencyKey")
             if retry_key is not None:
                 headers["Idempotency-Key"] = retry_key
-        return self._request(method, path, json=options, headers=headers)
+        params = {}
+        if path == "/v3/agents" or path.startswith("/v3/agents/"):
+            source = options.pop("secretsFrom", None)
+            if source is not None:
+                params["secretsFrom"] = source
+        return self._request(method, path, params=params, json=options, headers=headers)
 
     def list_models(self, **options: Any) -> _Result:
         return self._send("GET", "/v3/models", options)

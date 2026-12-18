@@ -231,6 +231,38 @@ test("hosted MCP separates the v3 agent and session catalog from v2", async (t) 
     const result = await call(name, args, oauth);
     assert.equal(result.json.error?.code, "forbidden", name);
   };
+  const secret = crypto.randomUUID();
+  const source = await call("create_agent", { slug: "original", mcpServers: [
+    { name: "crm", url: "https://crm.example/mcp", headers: { Authorization: secret } },
+  ] }, writer);
+  assert.ok(!source.text.includes(secret));
+  const copy = { secretsFrom: source.json.id, mcpServers: source.json.config.mcpServers };
+  assert.equal(copy.mcpServers[0].headers.Authorization, "***");
+  // Ordinary edits may retain this agent's inline headers without cross-agent copy consent.
+  const edit = { agent: "original", mcpServers: copy.mcpServers };
+  const retained = await call("update_agent", edit, oauth);
+  assert.equal(retained.isError, false, retained.json.error?.code);
+  assert.ok(!retained.text.includes(secret));
+  assert.deepEqual(retained.json.config.mcpServers, copy.mcpServers);
+  await forbidden("update_agent", { ...edit, secretsFrom: "original" });
+  const unrelated = await call("create_agent", { slug: "duplicate", mcpServers: copy.mcpServers }, oauth);
+  assert.equal(unrelated.json.error.code, "redacted_value_unmatched");
+  await forbidden("create_agent", { ...copy, slug: "duplicate" });
+  const duplicate = await call("create_agent", { ...copy, slug: "duplicate" }, writer);
+  assert.ok(!duplicate.text.includes(secret));
+  assert.deepEqual(duplicate.json.config.mcpServers, copy.mcpServers);
+  for (const name of ["replace_agent", "update_agent"]) {
+    await forbidden(name, { ...copy, agent: "duplicate" });
+    const saved = await call(name, { ...copy, agent: "duplicate", secretsFrom: "original" }, writer);
+    assert.deepEqual(saved.json.config.mcpServers, copy.mcpServers);
+    assert.ok(!saved.text.includes(secret));
+  }
+  await forbidden("update_agent", { agent: "duplicate", name: "Rename", secretsFrom: "original" });
+  const missing = await call("create_agent", { ...copy, slug: "missing", secretsFrom: "absent" }, writer);
+  assert.equal(missing.json.error.code, "agent_not_found");
+  const unmatched = await call("create_agent", { ...copy, slug: "unmatched", secretsFrom: "helper" }, writer);
+  assert.equal(unmatched.json.error.code, "redacted_value_unmatched");
+
   for (const name of ["get_me", "get_billing", "get_limits", "get_usage", "list_people", "list_webhooks"]) {
     await forbidden(name, {});
   }
