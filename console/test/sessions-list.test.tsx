@@ -82,15 +82,22 @@ const search = () => screen.getByRole<HTMLInputElement>("searchbox", { name: "Se
 const names = () => within(screen.getByRole("table")).getAllByRole("link").map(link => link.textContent);
 const statusLine = () => document.querySelector('span[aria-live="polite"]')!.textContent;
 
+async function expectIdleOption(user: ReturnType<typeof userEvent.setup>, name: string) {
+  await user.click(button("More statuses"));
+  expect(await screen.findByRole("menuitemradio", { name })).toBeTruthy();
+  await user.keyboard("{Escape}");
+}
+
 it("lists waiting and running sessions first, counts failures separately and opens a session from its status cell", async () => {
   const user = userEvent.setup();
   openList();
   expect(screen.queryByText("Most recent first")).toBeNull();
   expect(names()).toEqual(["Refund review", "Pickup time", "Jordan Lee", "Invoice sync", "Invoice export"]);
-  for (const label of ["All 5", "Running 1", "Waiting for an answer 2", "Latest run failed 1", "Idle 2"]) {
+  for (const label of ["All 5", "Running 1", "Waiting for an answer 2", "Latest run failed 1"]) {
     expect(button(label)).toBeTruthy();
   }
 
+  await expectIdleOption(user, "Idle 2");
   const jordan = within(screen.getByRole("row", { name: /Jordan Lee/ }));
   expect(jordan.getByText("Working 6 min")).toBeTruthy();
   expect(jordan.getByRole("link").getAttribute("href")).toBe("/console/sessions/s_8147");
@@ -106,11 +113,16 @@ it("lists waiting and running sessions first, counts failures separately and ope
   expect(location.pathname).toBe("/console/sessions/s_8147");
 });
 
-it("shows queued sessions separately from idle sessions", () => {
+it("shows queued sessions separately from idle sessions", async () => {
+  const user = userEvent.setup();
   openList("?show=queued", [created, { ...running, state: "queued" }]);
   expect(names()).toEqual(["Jordan Lee"]);
   expect(screen.getByRole("cell", { name: "Queued" })).toBeTruthy();
-  expect(button("Queued 1")).toBeTruthy();
+  const more = button("More statuses: Queued");
+  expect(more.textContent).toMatch(/^Queued\s*1$/);
+  await user.click(more);
+  expect(await screen.findByRole("menuitemradio", { name: "Queued 1", checked: true })).toBeTruthy();
+  expect(screen.getByRole("menuitemradio", { name: "Idle 1", checked: false })).toBeTruthy();
 });
 
 it("marks waiting and running in the status gutter and leaves idle unmarked", () => {
@@ -231,7 +243,7 @@ it("focuses search with /, replaces the URL while typing and matches inside name
   expect(names()).toEqual(["Invoice sync", "Invoice export"]);
   expect(button("All 2")).toBeTruthy();
   expect(button("Running 0")).toBeTruthy();
-  expect(button("Idle 2")).toBeTruthy();
+  await expectIdleOption(user, "Idle 2");
   expect(location.search).toBe("?q=voi");
   expect(replace).toHaveBeenCalled();
   expect(push).not.toHaveBeenCalled();
@@ -501,12 +513,13 @@ it("searches by prefix on the server when the local index is incomplete", async 
   expect(names()).toEqual(["x-ray"]);
 });
 
-it("keeps counts off the tabs while the table is busy", () => {
+it("keeps counts off the tabs while the table is busy", async () => {
   index.mockReturnValue({ loading: true, reload });
   renderPage();
-  for (const label of ["All", "Running", "Waiting for an answer", "Latest run failed", "Idle"]) {
+  for (const label of ["All", "Running", "Waiting for an answer", "Latest run failed"]) {
     expect(button(label)).toBeTruthy();
   }
+  await expectIdleOption(userEvent.setup(), "Idle");
   expect(screen.getByRole("table").closest('[aria-busy="true"]')).not.toBeNull();
   expect(screen.getAllByRole("row")).toHaveLength(9); // Header and eight loading rows.
 });

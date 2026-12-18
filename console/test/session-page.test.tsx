@@ -13,13 +13,7 @@ import { SentRunScope, sentRunScope } from "@/pages/sessions/session/sent-runs";
 const scope = sentRunScope({ tenantId: "tenant_1", accountId: "me" });
 const storageKey = `camelrun.sent-runs.v2:${scope}:agt_1`;
 
-vi.mock("@/lib/client/api", () => ({
-  api: {
-    getSession: vi.fn(), listPendingInputs: vi.fn(), getSessionHistory: vi.fn(), listSessionSchedules: vi.fn(),
-    listSessionEvents: vi.fn(), followSession: vi.fn(), answerInput: vi.fn(), cancelRun: vi.fn(),
-    listSessionRuns: vi.fn(), sendMessage: vi.fn(), listRuns: vi.fn(), summarizeRuns: vi.fn(), getLimits: vi.fn(),
-  },
-}));
+vi.mock("@/lib/client/api", () => import("./finish-sessions-api"));
 
 const now = +new Date(2026, 11, 14, 15, 5);
 const minute = 60_000;
@@ -1113,6 +1107,30 @@ describe("Session header and tabs", () => {
     expect(screen.queryByRole("button", { name: "Send to the agent" })).toBeNull();
   });
 
+  it("marks a completed handoff with a half-filled square after Idle in the header", async () => {
+    vi.mocked(api.getSession).mockResolvedValue({
+      ...session, state: "idle", handedOff: true, lastRun: { ...paused, status: "completed", endedAt: now - minute },
+    });
+    vi.mocked(api.listPendingInputs).mockResolvedValue([]);
+    await renderPage();
+    const meta = document.querySelector<HTMLElement>('[data-slot="detail-meta"]')!;
+    expect(meta.textContent).toContain("Idle·Latest run handed off");
+    const handoff = within(meta).getByText("Latest run handed off");
+    expect(handoff.querySelector('[aria-hidden="true"]')!.className).toContain("transparent_50%");
+  });
+
+  it.each([
+    { status: "failed", handedOff: true, waiting: false },
+    { status: "completed", handedOff: false, waiting: false },
+    { status: "completed", handedOff: true, waiting: true },
+  ] as const)("omits the header handoff for $status, handedOff=$handedOff, waiting=$waiting", async ({ status, handedOff, waiting }) => {
+    vi.mocked(api.getSession).mockResolvedValue({ ...session, handedOff, lastRun: { ...paused, status } });
+    vi.mocked(api.listPendingInputs).mockResolvedValue(waiting ? [{ ...approval, runId: "another-run" }] : []);
+    await renderPage();
+    expect(screen.getByText(waiting ? "Waiting for an answer" : "Idle")).toBeTruthy();
+    expect(screen.queryByText("Latest run handed off")).toBeNull();
+  });
+
   it("marks Runs current when opened directly on an idle person's session", async () => {
     vi.mocked(api.getSession).mockResolvedValue({ ...session, lastRun: null });
     vi.mocked(api.listPendingInputs).mockResolvedValue([]);
@@ -1136,7 +1154,8 @@ describe("Session header and tabs", () => {
       nextDueAt: +new Date(2026, 11, 15, 2), prompt: "Review returns",
     }]);
     vi.mocked(api.listRuns).mockResolvedValue({
-      count: 1, runs: [{ id: "run_1", personId: "" } as Run], truncated: false, nextCursor: null,
+      count: 1, truncated: false, nextCursor: null,
+      runs: [{ id: "run_1", personId: "", startedAt: pausedAt, status: "input_required", costUsd: 0 } as Run],
       scope: { filters: {}, timeRange: { since: session.createdAt, untilExclusive: now } },
     });
     await renderPage();

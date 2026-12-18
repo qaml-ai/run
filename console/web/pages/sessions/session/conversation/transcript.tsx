@@ -13,6 +13,7 @@ import { cn } from "@/lib/utils";
 import { errorLabel } from "@/pages/agent/errors";
 import { runAnchor } from "@/pages/sessions/links";
 import type { Block, ConversationStep } from "@/pages/sessions/model";
+import type { RunIssue } from "./issues";
 import { lowerFirst, plural, runDuration } from "./words";
 
 export type RunBlock = Extract<Block, { kind: "run" }>;
@@ -46,6 +47,8 @@ export type Row =
     /** The run paused for an answer (a question, an approval) before it ended. */
     paused?: boolean;
     figures?: Figures; status?: RunStatus; handedOff?: boolean;
+    /** The open issue this run is part of, named as the Issues list names it. */
+    issue?: RunIssue;
   };
 
 /** A day between hairlines: "Dec 12", "Today · Slack". */
@@ -100,7 +103,10 @@ export function RunView({ row, agent, details, flash, onSeeLive }: {
             </p>
           )}
           {last && block.runId && (
-            <RunFooter runId={block.runId} figures={row.figures} status={status} handedOff={row.handedOff} paused={row.paused} />
+            <RunFooter
+              runId={block.runId} figures={row.figures} status={status} handedOff={row.handedOff} paused={row.paused}
+              issue={row.issue}
+            />
           )}
         </>
       )}
@@ -285,13 +291,17 @@ function Step({ step, detail }: { step: ConversationStep; detail?: ToolDetail })
  * run that paused for an answer, its working time and its wait), what it cost, and the way into it. A run cancelled
  * before it started has no time or cost to show; a cost of nothing is left out.
  */
-function RunFooter({ runId, figures, status, handedOff, paused }: {
-  runId: string; figures?: Figures; status?: RunStatus; handedOff?: boolean; paused?: boolean;
+function RunFooter({ runId, figures, status, handedOff, paused, issue }: {
+  runId: string; figures?: Figures; status?: RunStatus; handedOff?: boolean; paused?: boolean; issue?: RunIssue;
 }) {
   const parts: ReactNode[] = [];
   const neverStarted = status === "cancelled" && figures?.started === false;
   const failedSteps = figures?.failedSteps ?? 0;
-  if (handedOff) parts.push(<span className="inline-flex items-center gap-2"><HalfSquare />Handed off</span>);
+  if (handedOff) {
+    // Like "Completed after 2 failed steps": what it got past before it passed the conversation on (mock F).
+    const after = failedSteps > 0 ? ` after ${plural(failedSteps, "failed step", "failed steps")}` : "";
+    parts.push(<span className="[&>span]:text-xs/4"><StatusDot tone="handedOff">Handed off{after}</StatusDot></span>);
+  }
   else if (status === "failed") parts.push(<span className="[&>span]:text-xs/4"><StatusDot tone="error">Failed</StatusDot></span>);
   else if (status === "completed") {
     parts.push(failedSteps > 0 ? `Completed after ${plural(failedSteps, "failed step", "failed steps")}` : "Completed");
@@ -310,18 +320,31 @@ function RunFooter({ runId, figures, status, handedOff, paused }: {
   }
   return (
     <div className="text-muted-foreground mt-1 mb-1 flex flex-wrap items-center justify-end gap-x-2 gap-y-1 text-xs/4">
-      {parts.map((part, at) => (
-        <span key={at} className="inline-flex items-center gap-2">{part}<span aria-hidden="true">·</span></span>
-      ))}
-      <InlineLink onClick={() => openDrawer("run", runId)}>Open run</InlineLink>
+      {issue && <IssueLink issue={issue} />}
+      {/* One piece: when the issue's name leaves no room beside it, the whole line moves under it, not just its end. */}
+      <span className="flex flex-wrap items-center justify-end gap-x-2 gap-y-1">
+        {parts.map((part, at) => (
+          <span key={at} className="inline-flex items-center gap-2">{part}<span aria-hidden="true">·</span></span>
+        ))}
+        <InlineLink onClick={() => openDrawer("run", runId)}>Open run</InlineLink>
+      </span>
     </div>
   );
 }
 
-function HalfSquare() {
+/**
+ * The open issue the run counts toward, at the start of its footer: the Issues list's own name for it, tool names in
+ * mono, opening the issue. The run is one of the issue's runs; the issue itself is raised only on Issues.
+ */
+function IssueLink({ issue }: { issue: RunIssue }) {
   return (
-    <span aria-hidden="true" className="border-foreground flex size-2 shrink-0 border">
-      <span className="bg-foreground w-1/2" />
+    <span className="mr-auto min-w-0 pr-4">
+      Part of an open issue:{" "}
+      <InlineLink onClick={() => openDrawer("issue", issue.key)}>
+        {issue.title.map((part, at) => part.code
+          ? <code key={at} className={mono}>{part.text}</code>
+          : <span key={at}>{part.text}</span>)}
+      </InlineLink>
     </span>
   );
 }

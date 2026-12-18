@@ -1,10 +1,13 @@
-import { useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ArrowRight, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useMcpConnect } from "@/components/mcp-connect";
 import type { AgentSummary } from "@/lib/api";
 import { useAgentIndex } from "@/lib/agent-index";
 import { ASK_TOOLS, askPrompts, askText, endNudge, GENERAL_ASKS, nudgeEnded, type Ask } from "@/lib/mcp-nudge";
+import { routeFor } from "@/lib/nav";
+import { usePreview } from "@/lib/preview";
+import { usePath } from "@/lib/router";
 import { cn } from "@/lib/utils";
 
 /** The page settles before the card comes in, so it never competes with the page loading. */
@@ -65,7 +68,17 @@ function NudgeCard({ account, agents, onEnded, onRoom }: {
   const [leaving, setLeaving] = useState(false);
   const card = useRef<HTMLElement>(null);
   const quote = useRef<HTMLDivElement>(null);
-  const prompts = useFittingPrompts(quote, candidates);
+  const fitting = useFittingPrompts(quote, candidates);
+  // A session page is for reading a conversation and answering it: the card sits still there, on its first ask. That
+  // ask mustn't be about another session (it reads as a mix-up), so one that names a session gives way to a general one.
+  const still = useOnSessionPage();
+  const prompts = useMemo(() => {
+    if (!still || !fitting[0]?.name) return fitting;
+    // The cost question first. If it's already later in the rotation, a general ask not yet in it takes that place.
+    const cost = GENERAL_ASKS[1];
+    const unused = GENERAL_ASKS.find(ask => !fitting.includes(ask));
+    return [cost, ...fitting.slice(1).map(ask => (ask === cost && unused ? unused : ask))];
+  }, [still, fitting]);
   const { visible, reduced } = useCardEnvironment(card);
   const available = visible && !connect.isOpen && !connect.finished && !leaving;
   // Take the agent list once, at entrance. A slow read or a refresh mustn't restart the timer or the typing.
@@ -83,6 +96,7 @@ function NudgeCard({ account, agents, onEnded, onRoom }: {
 
   const loop = useAskLoop(prompts, {
     enabled: !reduced,
+    still,
     held: shown && (hovered || focused || connect.isOpen),
     frozen: !shown || !visible || leaving,
   });
@@ -161,7 +175,7 @@ function NudgeCard({ account, agents, onEnded, onRoom }: {
     >
       <h2 id={titleId} className="flex min-w-0 items-center gap-x-[0.28em] pr-7 text-sm/6 font-semibold">
         <span aria-hidden="true">Ask</span>
-        <WordRoll words={NAMES} index={loop.index} still={reduced} />
+        <WordRoll words={NAMES} index={loop.index} still={reduced || still} />
         <span className="sr-only">Ask Claude Code, Codex or Antigravity</span>
       </h2>
       <div ref={quote} aria-hidden="true" className="pt-1 pb-3">
@@ -193,6 +207,13 @@ function NudgeCard({ account, agents, onEnded, onRoom }: {
       </Button>
     </section>
   );
+}
+
+/** The new console's page for one session, where text typing itself out would pull the eye from the conversation. */
+function useOnSessionPage() {
+  const path = usePath();
+  const preview = usePreview();
+  return preview && routeFor(path, { preview }).page === "session";
 }
 
 /**
@@ -275,10 +296,11 @@ const REST: AskLoop = { index: 0, chars: Infinity, phase: "rest" };
 
 /**
  * Types each ask out, holds it and clears it, once round, then rests on the first. Hover, focus or an open dialog
- * settle the current ask, even mid-fade. A hidden tab or card freezes it.
+ * settle the current ask, even mid-fade. A hidden tab or card freezes it. `still` shows the first ask at rest and
+ * pauses the loop where it is, without counting it as played: it goes on from there on the next page.
  */
-function useAskLoop(prompts: Ask[], { enabled, held, frozen }: {
-  enabled: boolean; held: boolean; frozen: boolean;
+function useAskLoop(prompts: Ask[], { enabled, still = false, held, frozen }: {
+  enabled: boolean; still?: boolean; held: boolean; frozen: boolean;
 }): AskLoop {
   const [state, setState] = useState<AskLoop & { round: number }>(() =>
     enabled && !loopPlayed
@@ -293,7 +315,7 @@ function useAskLoop(prompts: Ask[], { enabled, held, frozen }: {
     setState({ ...state, chars: Infinity, phase: settled });
   }
   useEffect(() => {
-    if (!enabled || held || frozen || state.phase === "rest") return;
+    if (!enabled || still || held || frozen || state.phase === "rest") return;
     const index = (state.index + 1) % prompts.length;
     let delay = 0;
     let next = state;
@@ -318,8 +340,8 @@ function useAskLoop(prompts: Ask[], { enabled, held, frozen }: {
     }
     const timer = setTimeout(() => setState(next), delay);
     return () => clearTimeout(timer);
-  }, [state, prompts, enabled, held, frozen, settled]);
-  return enabled ? state : REST;
+  }, [state, prompts, enabled, still, held, frozen, settled]);
+  return enabled && !still ? state : REST;
 }
 
 /**

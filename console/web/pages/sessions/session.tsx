@@ -25,6 +25,7 @@ import { KeptTab, SessionDialogs, useKept, type Dialog, type KeptTabName } from 
 import { liveRunId, liveSince, liveState, personFullName, type Live } from "./session/live";
 import { LeaveDuringHold } from "./session/leave-guard";
 import { LivePanel, useStopRun } from "./session/live-panel";
+import { NightRuns, runsDaily } from "./session/nights";
 import { useSentRuns } from "./session/sent-runs";
 import { Toast, useToast } from "./session/toast";
 
@@ -216,6 +217,12 @@ export function SessionPage({ id, tab }: { id: string; tab?: string }) {
           sent={sent}
           refreshKey={refreshKey}
           onSent={() => void readAgain()}
+        />
+      ) : shownTab === "runs" && job && runsDaily(schedules.data ?? []) ? (
+        <NightRuns
+          sessionId={data.id} createdAt={data.createdAt} schedules={schedules.data ?? []} index={runs}
+          live={live.kind === "waiting" ? { id: live.input.runId, startedAt: live.input.runStartedAt, waiting: true }
+            : live.kind === "running" && live.run ? { id: live.runId, startedAt: live.run.startedAt, waiting: false } : undefined}
         />
       ) : (
         <KeptTab

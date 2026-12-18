@@ -2,6 +2,10 @@ import type { Message, Run, Session, SessionRun, SessionSchedule } from "@/lib/c
 
 export type SessionStatus = "running" | "waiting" | "queued" | "idle";
 
+/**
+ * The session's own state, as v3 gives it: active (a run working), waiting for an answer, queued (a run that hasn't
+ * started yet) or idle. Only without it (v2, or a session being deleted) is it read from the run flags.
+ */
 export function sessionStatus(s: Session): SessionStatus {
   if (s.state) return s.state === "active" ? "running" : s.state;
   if (s.waitingForAnswer) return "waiting";
@@ -10,7 +14,21 @@ export function sessionStatus(s: Session): SessionStatus {
 
 export const lastRunFailed = (s: Session) => s.lastRun?.status === "failed";
 
-export const SHOWS = ["all", "running", "waiting", "queued", "failed", "idle"] as const;
+/**
+ * The session's latest run passed the conversation to your team, and nothing has run since. v3 says so per session
+ * (`handedOff` follows its latest indexed run); a run that ended since, before the index has it, doesn't count.
+ */
+export const lastRunHandedOff = (s: Session) =>
+  s.handedOff === true && s.lastRun?.status === "completed" && sessionStatus(s) === "idle";
+
+/** Whether the API says which sessions were handed off (v3 does, v2 doesn't): without it there's no such tab. */
+export const knowsHandoffs = (sessions: readonly Session[]) => sessions.some(s => s.handedOff !== undefined);
+
+/** Whether the API gives each session its state (v3 does): only then can a queued session be told from a running one. */
+export const knowsStates = (sessions: readonly Session[]) => sessions.some(s => s.state !== undefined);
+
+/** The tabs, in order. Handed off, Idle and Queued sit under More. */
+export const SHOWS = ["all", "running", "waiting", "failed", "handed-off", "idle", "queued"] as const;
 export type Show = typeof SHOWS[number];
 
 export function parseShow(value: unknown): Show {
@@ -20,14 +38,16 @@ export function parseShow(value: unknown): Show {
 
 export function matchesShow(s: Session, show: Show): boolean {
   if (show === "failed") return lastRunFailed(s);
+  if (show === "handed-off") return lastRunHandedOff(s);
   return show === "all" || sessionStatus(s) === show;
 }
 
 export function countShows(sessions: Session[]): Record<Show, number> {
-  const counts = { all: sessions.length, running: 0, waiting: 0, queued: 0, failed: 0, idle: 0 };
+  const counts = { all: sessions.length, running: 0, waiting: 0, failed: 0, "handed-off": 0, idle: 0, queued: 0 };
   for (const session of sessions) {
     counts[sessionStatus(session)]++;
     if (lastRunFailed(session)) counts.failed++;
+    if (lastRunHandedOff(session)) counts["handed-off"]++;
   }
   return counts;
 }

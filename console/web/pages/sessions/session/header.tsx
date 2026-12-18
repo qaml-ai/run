@@ -56,6 +56,10 @@ export function SessionHeader({ session, live, job, schedules, since, records, o
         job && scheduleWords(schedules),
         job && nextRunMeta(schedules, now),
         <StatusWord key="status" live={live} />,
+        // With nothing live, a handoff is the last thing that happened: the list marks it, and so does the header.
+        live.kind === "idle" && session.handedOff === true && session.lastRun?.status === "completed" && (
+          <StatusDot key="handed-off" tone="handedOff">Latest run handed off</StatusDot>
+        ),
         spend !== undefined && (
           // It's summed after the page shows, so it fades in rather than pops.
           <span key="spend" className="tabular-nums motion-safe:animate-in motion-safe:fade-in-0 motion-safe:duration-200">

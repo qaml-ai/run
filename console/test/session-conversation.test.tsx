@@ -21,6 +21,7 @@ const state = vi.hoisted(() => ({
 const sendMessage = vi.hoisted(() => vi.fn());
 const openDrawer = vi.hoisted(() => vi.fn());
 
+vi.mock("@/lib/client/api", () => import("./finish-sessions-api"));
 vi.mock("@/lib/client/sessions", () => ({
   sendMessage,
   useSessionHistory: () => ({

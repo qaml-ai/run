@@ -67,24 +67,74 @@ export function SearchBox({ value, onChange, inputRef }: {
 }
 
 export const SHOW_LABELS: Record<Show, string> = {
-  all: "All", running: "Running", waiting: "Waiting for an answer", queued: "Queued", failed: "Latest run failed", idle: "Idle",
+  all: "All", running: "Running", waiting: "Waiting for an answer", failed: "Latest run failed", "handed-off": "Handed off",
+  idle: "Idle", queued: "Queued",
 };
 
-/** All · Running · Waiting for an answer · Queued · Latest run failed · Idle, each with its count (none while reading). */
-export function StatusTabs({ show, counts, onChange }: {
+/** The tabs in the row; the rest wait under More, so the row stays on one line. */
+const IN_ROW: Show[] = ["all", "running", "waiting", "failed"];
+
+/**
+ * All · Running · Waiting for an answer · Latest run failed · More ▾ (Handed off, Idle, Queued), each with its count
+ * (none while reading). Picking one under More puts its name and count on the button, picked. More holds Handed off
+ * only when the API says which sessions were (`handoffs`), and Queued only when it gives each session's state
+ * (`states`): without them those counts would be guesses.
+ */
+export function StatusTabs({ show, counts, handoffs, states, onChange }: {
   show: Show;
   counts?: Record<Show, number>;
+  handoffs: boolean;
+  states: boolean;
   onChange: (show: Show) => void;
 }) {
+  const known = { "handed-off": handoffs, queued: states } as Partial<Record<Show, boolean>>;
+  const more = SHOWS.filter(value => !IN_ROW.includes(value) && (known[value] ?? true));
+  const inMore = more.includes(show);
   return (
-    <ToggleGroup value={[show]} onValueChange={value => onChange(value[0] as Show)} aria-label="Status" className="flex-wrap">
-      {SHOWS.map(value => value === "queued" && !counts?.queued && show !== value ? null : (
-        <ToggleGroupItem key={value} value={value} className="text-foreground font-normal">
-          {SHOW_LABELS[value]}
-          {counts && <span className="text-muted-foreground tabular-nums">{formatCount(counts[value])}</span>}
-        </ToggleGroupItem>
-      ))}
-    </ToggleGroup>
+    <div className="flex flex-wrap items-center gap-2">
+      <ToggleGroup
+        value={inMore ? [] : [show]}
+        // A second click on the picked tab leaves it picked.
+        onValueChange={value => { if (value[0]) onChange(value[0] as Show); }}
+        aria-label="Status"
+        className="flex-wrap"
+      >
+        {IN_ROW.map(value => (
+          <ToggleGroupItem key={value} value={value} className="text-foreground font-normal">
+            {SHOW_LABELS[value]}
+            {counts && <span className="text-muted-foreground tabular-nums">{formatCount(counts[value])}</span>}
+          </ToggleGroupItem>
+        ))}
+      </ToggleGroup>
+      <DropdownMenu>
+        <DropdownMenuTrigger
+          render={(
+            <Button
+              variant="outline"
+              aria-label={inMore ? `More statuses: ${SHOW_LABELS[show]}` : "More statuses"}
+              className={cn(
+                "data-popup-open:border-strong hover:border-strong h-8 shrink-0 gap-1.5 bg-transparent px-3 text-[13px]/5 font-normal dark:bg-transparent",
+                inMore && "border-foreground data-popup-open:border-foreground hover:border-foreground bg-muted dark:bg-muted",
+              )}
+            />
+          )}
+        >
+          {inMore ? SHOW_LABELS[show] : "More"}
+          {inMore && counts && <span className="text-muted-foreground tabular-nums">{formatCount(counts[show])}</span>}
+          <ChevronDown className="text-muted-foreground size-3.5" />
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="start" className="min-w-52">
+          <DropdownMenuRadioGroup value={inMore ? show : ""} onValueChange={value => onChange(value as Show)}>
+            {more.map(value => (
+              <FilterRadioItem key={value} value={value}>
+                <span className="flex-1">{SHOW_LABELS[value]}</span>
+                {counts && <span className="text-muted-foreground ml-6 tabular-nums">{formatCount(counts[value])}</span>}
+              </FilterRadioItem>
+            ))}
+          </DropdownMenuRadioGroup>
+        </DropdownMenuContent>
+      </DropdownMenu>
+    </div>
   );
 }
 
