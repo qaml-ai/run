@@ -164,6 +164,34 @@ test("hosted MCP separates the v3 agent and session catalog from v2", async (t) 
   const read = await call("get_session", { session: session.json.id }, oauth);
   assert.equal(read.json.id, session.json.id, read.json.error?.code);
   assert.equal(read.json.status, "idle");
+  await t.test("v3 workflow tools operate on the same session by ID and key", async () => {
+    const input = { session: "help", code: "await wf.sleep(60000)", wait: false, budgetUsd: 1 };
+    assert.equal((await call("start_workflow", input, key)).json.error.code, "forbidden");
+    for (const [name, args] of [["start_workflow", input], ["start_workflow_entry", { code: input.code, budgetUsd: 1 }]] as const) {
+      assert.equal((await call(name, { ...args, validateOny: true })).isError, true);
+      assert.equal((await call(name, { ...args, requestId: "a", idempotencyKey: "b" })).json.error.code, "invalid_request");
+      const check = await call(name, { ...args, validateOnly: true });
+      assert.equal(check.json.valid, true, check.json.error?.code);
+      assert.equal(check.json.plan.budget.required, true);
+      assert.equal(check.json.plan.budget.maxUsd, 50);
+    }
+    assert.equal((await call("get_session", { session: "workflow-host" })).json.error.code, "session_not_found");
+    assert.deepEqual((await call("list_workflows", { session: "help" })).json.workflows, []);
+    const started = await call("start_workflow", { ...input, requestId: "retry" });
+    assert.equal(started.isError, false, started.json.error?.code);
+    const target = { session: session.json.id, workflowId: started.json.workflowId };
+    const read = await until(async () => (await call("get_workflow", target)).json, w => w.status === "parked", "parked");
+    const retried = await call("start_workflow", { ...input, idempotencyKey: "retry" });
+    assert.equal(retried.json.workflowId, target.workflowId);
+    assert.equal((await call("resume_workflow", { ...target, budgetUsd: 51 })).isError, true);
+    assert.equal((await call("resume_workflow", { ...target, budgetUsd: null })).json.error.code, "budget_required");
+    assert.equal((await call("cancel_workflow", { ...target, extra: true })).isError, true);
+    const list = await call("list_workflows", { session: "help", limit: 1, status: "parked" });
+    assert.equal(list.json.workflows[0].workflowId, read.workflowId);
+    assert.equal((await call("resume_workflow", { ...target, budgetUsd: null }, oauth)).json.error.code, "budget_required");
+    assert.equal((await call("resume_workflow", { ...target, budgetUsd: 2 })).json.workflowId, target.workflowId);
+    assert.equal((await call("cancel_workflow", target)).json.status, "stopped");
+  });
   const preview = await call("reset_session_models", { ids: [session.json.id], dryRun: true }, oauth);
   assert.equal(preview.json.skips[0].reason, "already_default");
   const page = await call("list_sessions", { agent: "helper", state: STATUS.idle, cursor: null, limit: null }, oauth);
@@ -347,6 +375,55 @@ test("hosted MCP separates the v3 agent and session catalog from v2", async (t) 
   assert.equal((await call("get_agent", { agent: "../sessions/help" })).isError, true);
   assert.equal((await call("get_session", { session: "absent" })).json.error.code, v3ErrorCode("agent_not_found"));
   assert.deepEqual(stack.unexpectedOutbound, []);
+
+  await t.test("managed workflow tools validate and use the returned handle", async () => {
+    const body = { code: "await wf.sleep(60000)", budgetUsd: 1 };
+    assert.equal((await call("validate_workflow", body)).json.valid, true);
+    assert.equal((await call("start_workflow_entry", { ...body, budgetUsd: 51 })).isError, true);
+    const entry = await call("start_workflow_entry", { ...body, requestId: "retry-managed" }, oauth);
+    assert.equal(entry.json.hostCreated, true, entry.json.error?.code);
+    const retry = await call("start_workflow_entry", { ...body, requestId: "retry-managed", idempotencyKey: "retry-managed" });
+    assert.equal(retry.json.taskId, entry.json.taskId);
+    assert.equal(entry.isError, false, entry.json.error?.code);
+    const handle = entry.json.taskId;
+    const poll = await call("get_workflow_entry", { handle, cursor: 0 });
+    assert.equal(poll.json.workflowId, entry.json.workflowId);
+    assert.equal((await call("cancel_workflow_entry", { handle }, oauth)).json.cancelled, true);
+  });
+
+  await t.test("OAuth can use managed MCP but not managed REST, and large replies keep their handles", async () => {
+    const body = { code: 'return "x".repeat(60000)', budgetUsd: 1, waitSeconds: 10 };
+    const check = await call("validate_workflow", body, oauth);
+    assert.equal(check.json.plan.budget.maxUsd, 50);
+    const entry = await call("start_workflow_entry", body, oauth);
+    assert.equal(entry.json.status, "completed", entry.json.error?.code);
+    assert.ok(entry.json.truncated.result && entry.json.truncated.output);
+    const handle = entry.json.taskId;
+    const poll = await call("get_workflow_entry", { handle, cursor: 0 }, oauth);
+    assert.equal(poll.json.workflowId, entry.json.workflowId);
+    assert.equal(poll.json.taskId, handle);
+    assert.equal(typeof poll.json.cursor, "number");
+    assert.ok(poll.text.length < 40000);
+    const session = entry.json.sessionKey;
+    const detail = await call("get_workflow", { session, workflowId: entry.json.workflowId }, oauth);
+    const only = await call("list_workflows", { session, status: "completed" }, oauth);
+    assert.equal(only.json.workflows.length, 1);
+    for (const read of [poll, detail, only]) {
+      assert.equal(read.json.coverage.truncated, true);
+      assert.equal(read.json.nextCursor, null);
+      assert.ok((read.json.workflows?.[0] ?? read.json).truncated.result);
+    }
+    assert.equal((await call("cancel_workflow_entry", { handle }, oauth)).json.cancelled, false);
+    assert.equal((await stack.api(oauth, "/v3/workflows/" + encodeURIComponent(handle))).status, 403);
+    const list = await call("list_workflows", { session }, oauth);
+    assert.equal(list.json.workflows.length, 1);
+    assert.equal(list.json.workflows[0].workflowId, entry.json.workflowId);
+    assert.ok(list.json.coverage.truncated);
+    const next = await call("list_workflows", { session, cursor: list.json.nextCursor }, oauth);
+    assert.equal(next.json.nextCursor, null);
+    assert.equal(next.json.workflows.length, 1);
+    assert.equal(next.json.workflows[0].status, "stopped");
+  });
 
   const review = await call("create_session", {
     key: "review", model: "mock/default", tools: [{

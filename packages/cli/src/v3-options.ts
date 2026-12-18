@@ -121,7 +121,7 @@ export function parseV3(args: string[]) {
 type Flags = ReturnType<typeof parseV3>["flags"];
 
 function parseValue(name: string, kind: Fields[string], text: string): unknown {
-  if (text === "null" && ["key-scope", "language", "repo-id"].includes(name)) return null;
+  if (text === "null" && ["budget-usd", "key-scope", "language", "repo-id"].includes(name)) return null;
   if (kind === "text") return text;
   if (kind === "list" && !text.trimStart().startsWith("[") && text.trim() !== "null") {
     return text.split(",").map(v => v.trim()).filter(Boolean);
@@ -175,7 +175,9 @@ export function requestOptions(op: V3Operation, flags: Flags, words: string[]) {
     if (raw === undefined && !negative) continue;
     if (op === "get_slot_history" && Object.hasOwn(query, field)) throw new Error(`Specify ${field} only once`);
     if (negative && raw) throw new Error(`Choose either --${name} or --no-${name}`);
-    const value = kind === "boolean" ? !negative : parseValue(name, kind, String(raw));
+    const nullable = (op === "start_workflow" || op === "start_workflow_entry" || op === "validate_workflow")
+      && (field === "description" || field === "spendLimitUsd");
+    const value = nullable && raw === "null" ? null : kind === "boolean" ? !negative : parseValue(name, kind, String(raw));
     if (!write || field === "secretsFrom") query[field] = String(value);
     else body[field] = value;
   }

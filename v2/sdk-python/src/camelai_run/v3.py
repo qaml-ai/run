@@ -168,6 +168,33 @@ class _Operations(Generic[_Result]):
     def answer_input(self, session: str, input_id: str, **options: Any) -> _Result:
         return self._send("POST", f"/v3/sessions/{_segment(session)}/inputs/{_segment(input_id)}", options)
 
+    def start_workflow(self, session: str, code: str, **options: Any) -> _Result:
+        return self._send("POST", f"/v3/sessions/{_segment(session)}/workflows", dict(options, code=code))
+
+    def list_workflows(self, session: str, **options: Any) -> _Result:
+        return self._send("GET", f"/v3/sessions/{_segment(session)}/workflows", options)
+
+    def get_workflow(self, session: str, workflow_id: str) -> _Result:
+        return self._send("GET", f"/v3/sessions/{_segment(session)}/workflows/{_segment(workflow_id)}", {})
+
+    def resume_workflow(self, session: str, workflow_id: str, **options: Any) -> _Result:
+        return self._send("POST", f"/v3/sessions/{_segment(session)}/workflows/{_segment(workflow_id)}/resume", options)
+
+    def cancel_workflow(self, session: str, workflow_id: str) -> _Result:
+        return self._send("POST", f"/v3/sessions/{_segment(session)}/workflows/{_segment(workflow_id)}/cancel", {})
+
+    def start_workflow_entry(self, code: str, **options: Any) -> _Result:
+        return self._send("POST", "/v3/workflows", dict(options, code=code))
+
+    def get_workflow_entry(self, handle: str, **options: Any) -> _Result:
+        return self._send("GET", f"/v3/workflows/{_segment(handle)}", options)
+
+    def cancel_workflow_entry(self, handle: str) -> _Result:
+        return self._send("POST", f"/v3/workflows/{_segment(handle)}/cancel", {})
+
+    def validate_workflow(self, code: str, **options: Any) -> _Result:
+        return self._send("POST", "/v3/workflows/validate", dict(options, code=code))
+
     def create_schedule(self, session: str, **options: Any) -> _Result:
         return self._send("POST", f"/v3/sessions/{_segment(session)}/schedules", options)
 

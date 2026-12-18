@@ -3,6 +3,11 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as z from "zod";
 import { FILE_LIMITS } from "./lib/limits.ts";
+import { managedMcpCalls, type ManagedMcpCall } from "./v3/workflows.ts";
+import { boundRunReply, MAX_RUN_REPLY_BYTES } from "./run-poll.ts";
+import { fitPrefix, prettyBytes } from "./hosted-mcp-evals.ts";
+import type { McpExtraLike } from "./hosted-mcp-swarm.ts";
+import { MCP_BUDGET_POLICY } from "./hosted-mcp-workflows.ts";
 import { sharedAgentConfigFields } from "./hosted-mcp-agent-config.ts";
 import { collectSensitiveStrings, scrubSecretsFromText, SENSITIVE_MCP_META_KEY } from "./lib/sensitive-mcp.ts";
 import { boundSqlReply, SQL_MCP_MAX_BYTES, type SqlQueryResponse } from "./observability/sql-query.ts";
@@ -11,6 +16,10 @@ import { sessionConfigFields } from "./v3/session-config.ts";
 import { STATUS, UNASSIGNED, UNTITLED_AGENT, V3_SEGMENT } from "./v3/model.ts";
 
 const descriptions: Partial<Record<V3Operation, string>> = {
+  start_workflow: "Run JavaScript with wf and input on this session. Use wait=false for background work.",
+  resume_workflow: "Resume a paused workflow. Set budgetUsd above spend so far.",
+  start_workflow_entry: "Run JavaScript on a managed host. Poll get_workflow_entry with handle=taskId.",
+  validate_workflow: "Check a managed workflow without creating a host or spending credits.",
   list_models: "List usable models. Set include=unavailable for all models or detail=false for compact rows.",
   get_model: "Read a catalog model by full ID, including availability.",
   create_agent: "Create reusable defaults under an immutable slug. This does not start a run.",
@@ -59,6 +68,13 @@ function fields(): Partial<Record<V3Operation, z.ZodRawShape>> {
     contentType: z.string().max(255).optional(),
   };
   const run = { prompt: z.string(), wait: flag, idempotencyKey: text, actor: text, spendLimitUsd: num, outputSchema: any, files: any };
+  const workflow = {
+    code: z.string(), input: any, wait: flag, idempotencyKey: text, name: text, description: text.nullable(),
+    phases: any, timeoutSeconds: num, maxChildren: num, actor: text, notify: any,
+  };
+  const aliases = { requestId: text.describe("Alias of idempotencyKey"), validateOnly: flag.describe("Check without starting") };
+  const budgetUsd = z.number().positive().max(MCP_BUDGET_POLICY.maxBudgetUsd);
+  const entry = { ...workflow, repo: text, credential: text, model: text, waitSeconds: num, budgetUsd };
   const timestamp = z.union([z.number(), z.string()]).optional();
   const range = { since: timestamp, until: timestamp, limit: num };
   const goal = { goal: text, goalHit: flag };
@@ -145,6 +161,11 @@ function fields(): Partial<Record<V3Operation, z.ZodRawShape>> {
     reset_context: context,
     fork_session: { key: text, atSeq: num, atCommit: text, forkRepo: flag, instructions: text },
     answer_input: { approved: flag, answer: any, wait: flag, message: text, actor: text },
+    start_workflow: { ...workflow, ...aliases, budgetUsd, pauseOnBudget: flag, spendLimitUsd: num.nullable() },
+    list_workflows: { limit: num, status: text, cursor: text },
+    resume_workflow: { budgetUsd: budgetUsd.nullable().optional() },
+    start_workflow_entry: { ...entry, ...aliases }, validate_workflow: entry,
+    get_workflow_entry: { cursor: num, waitSeconds: num },
     create_schedule: { prompt: text, workflow: any, intervalSeconds: num, cron: text, runAt: any, timeZone: text, enabled: flag },
     run_stateless: { input: z.string(), instructions: text, model: text, images: any, tools: any, outputSchema: any },
     list_issues: {
@@ -159,11 +180,38 @@ function fields(): Partial<Record<V3Operation, z.ZodRawShape>> {
   };
 }
 
+// Keep a complete JSON envelope. Trim oversized records before fitting whole rows to a list page.
+function workflowReply(data: Record<string, unknown>) {
+  if (prettyBytes(data) <= MAX_RUN_REPLY_BYTES) return data;
+  if (data.coverage) data = { ...data, coverage: { ...data.coverage, truncated: true } };
+  const hints = { result: "read the workflow over REST", output: "read the workflow over REST" };
+  if (!Array.isArray(data.workflows)) {
+    // boundRunReply protects taskId and cursor. Keep the workflow ID too, even when the event page alone is large.
+    const { workflowId, coverage, nextCursor, ...record } = data;
+    const wrap = (row: Record<string, unknown>) => ({ ...row, workflowId, coverage, nextCursor });
+    const out: Record<string, unknown> = wrap(boundRunReply(record, MAX_RUN_REPLY_BYTES, wrap, hints));
+    if (out.moreEvents && data.coverage) out.nextCursor = String(out.cursor);
+    return out;
+  }
+  const rows = data.workflows;
+  const page = (n: number) => ({
+    ...data, workflows: rows.slice(0, n),
+    ...(n < rows.length && { nextCursor: rows[n - 1].workflowId }),
+  });
+  if (rows.length && prettyBytes(page(1)) > MAX_RUN_REPLY_BYTES) {
+    const single = page(1);
+    const wrap = (row: Record<string, unknown>) => ({ ...single, workflows: [row] });
+    return wrap(boundRunReply(rows[0], MAX_RUN_REPLY_BYTES, wrap, hints));
+  }
+  return page(fitPrefix(rows, 1, n => prettyBytes(page(n)) <= MAX_RUN_REPLY_BYTES));
+}
+
 export function createV3McpServer(
   { publicOrigin, rawBearer }: { publicOrigin: string; rawBearer: string | null },
   dispatch: ((request: Request) => Promise<Response>) | undefined,
   sensitiveTools: Set<string>,
   cap: (value: string) => string,
+  managed?: (extra: McpExtraLike) => ManagedMcpCall,
 ): McpServer {
   const server = new McpServer({ name: "camelrun", title: "camelRun v3", version: "3.0.0" }, {
     instructions: "An agent is reusable configuration. Create a session to snapshot it. Send a prompt with send_message and check get_run. Each tool accepts its v3 REST path parameters and query or JSON body fields as top-level arguments.",
@@ -187,11 +235,12 @@ export function createV3McpServer(
     const read = method === "GET" || name === "query_sql";
     const webhook = Object.hasOwn(webhookRoutes, name);
     const credential = Object.hasOwn(credentialRoutes, name);
+    const workflow = template.includes("/workflows");
     const sensitive = credential || !query;
     if (sensitive) sensitiveTools.add(name);
     server.registerTool(name, {
       description: `${descriptions[name] ?? name.replaceAll("_", " ")} (${method} ${template})`,
-      inputSchema: webhook || credential || name === "reset_session_models" || name === "update_session_config" ? z.strictObject(shape) : z.object(shape).catchall(query ? z.union([z.string(), z.number(), z.boolean(), z.null()]) : z.unknown()),
+      inputSchema: workflow || webhook || credential || name === "reset_session_models" || name === "update_session_config" ? z.strictObject(shape) : z.object(shape).catchall(query ? z.union([z.string(), z.number(), z.boolean(), z.null()]) : z.unknown()),
       annotations: {
         readOnlyHint: read,
         destructiveHint: !read && !/^(create_|upload_files|send_message|start_run|run_stateless|fork_session)/.test(name),
@@ -199,7 +248,7 @@ export function createV3McpServer(
         ...(name === "reset_session_models" && { idempotentHint: true }),
       },
       ...(sensitive ? { _meta: { [SENSITIVE_MCP_META_KEY]: true } } : {}),
-    }, async (args) => {
+    }, async (args, extra) => {
       if (!dispatch || !rawBearer) throw new Error("Authenticated dispatcher unavailable");
       const body: Record<string, unknown> = { ...args };
       if (webhook || credential) {
@@ -226,14 +275,21 @@ export function createV3McpServer(
       if (query) for (const [key, value] of Object.entries(body)) {
         if (value != null) url.searchParams.set(key, String(value));
       }
-      const response = await dispatch(new Request(url, { method, headers, body: query ? undefined : JSON.stringify(body) }));
+      if (name === "resume_workflow" && body.budgetUsd === null) {
+        return { isError: true, content: [{ type: "text", text: JSON.stringify({
+          error: { code: "budget_required", message: "Hosted MCP cannot remove a workflow budget" },
+        }) }] };
+      }
+      const request = new Request(url, { method, headers, body: query ? undefined : JSON.stringify(body) });
+      if (workflow && managed) managedMcpCalls.set(request, managed(extra));
+      const response = await dispatch(request);
       const data = await response.json<Record<string, unknown>>();
       // A session bearer belongs to the API client and must never enter model context.
       if (name === "create_session" || name === "fork_session") delete data.sessionToken;
       if (name === "create_webhook") delete data.secret;
       const result = name === "query_sql" && response.ok
         ? boundSqlReply(data as unknown as SqlQueryResponse, SQL_MCP_MAX_BYTES) : data;
-      const text = cap(JSON.stringify(result));
+      const text = cap(JSON.stringify(workflow ? workflowReply(result) : result));
       return {
         content: [{ type: "text", text: response.ok ? text : scrubSecretsFromText(text, collectSensitiveStrings(args)) }],
         isError: !response.ok,

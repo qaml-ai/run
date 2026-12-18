@@ -217,7 +217,27 @@ const replay = {
   resultsNextCursor: cursor, error: runError, createdAt: int, endedAt: nullableInt,
 } satisfies Fields<EvalRunView>;
 
+const workflowStatus = { ...text, enum: ["running", "idle", "parked", "completed", "stopped", "failed"] };
+const workflowBudget = { type: ["number", "null"], description: "Null removes the budget only for full-access keys." };
+const workflow = {
+  code: text, input: {}, wait: flag, idempotencyKey: text, name: text, description: cursor, budgetUsd: workflowBudget,
+  phases: list(object({ id: text, name: text, description: cursor }, "name")), timeoutSeconds: usd,
+  maxChildren: int, actor: text, notify: { ...object({ webhook: text }, "webhook"), type: ["object", "null"] },
+};
+const entryFields = { ...workflow, repo: text, credential: text, model: text, waitSeconds: int };
+const startAliases = {
+  requestId: { ...text, description: "Alias of idempotencyKey. Both must agree if supplied." },
+  validateOnly: { ...flag, description: "Run managed validation without starting a workflow or creating a host." },
+};
 const schemas = {
+  Workflow: object({
+    workflowId: text, replayScope: text, status: workflowStatus, result: {}, output: {}, logs: list(text),
+    error: { ...object({ code: text, message: text }, "code", "message"), type: ["object", "null"] },
+    startedAt: int, endedAt: nullableInt, costUsd: usd, waiting: list(object()), resumeCount: int,
+  }, "workflowId", "status", "replayScope"),
+  WorkflowEntry: { allOf: [ref("Workflow"), object({
+    taskId: text, sessionKey: text, cursor: int, newEvents: list(object()), moreEvents: flag, cancelled: flag,
+  }, "taskId", "sessionKey")] },
   Credential: object({
     id: text, key: text, ...credential, inject: list(text),
     awsOidc: object({ issuer: text, audience: text, subject: text }, "issuer", "audience", "subject"),
@@ -482,6 +502,15 @@ const operations: Record<V3Operation, Operation> = {
   fork_session: { summary: "Fork session history", body: object({ key: text, atSeq: int, atCommit: text, forkRepo: flag, instructions: text }) },
   list_inputs: { summary: "List pending inputs", result: object({ runs: list(ref("Run")), workflowWaits: list(ref("Input")) }) },
   answer_input: { summary: "Respond to an input", body: object({ answer: {}, approved: flag, message: text, wait: flag, actor: text }) },
+  start_workflow: { summary: "Start a workflow on this session", body: object({ ...workflow, ...startAliases, spendLimitUsd: workflowBudget, pauseOnBudget: flag }, "code"), result: ref("Workflow") },
+  list_workflows: { summary: "List workflows newest first", query: { limit: int, status: workflowStatus, cursor: text }, result: object({ workflows: list(ref("Workflow")) }) },
+  get_workflow: { summary: "Read a workflow record", result: ref("Workflow") },
+  resume_workflow: { summary: "Resume with an optional new budget", body: object({ budgetUsd: workflowBudget }), result: ref("Workflow") },
+  cancel_workflow: { summary: "Stop a workflow", result: ref("Workflow") },
+  start_workflow_entry: { summary: "Start on a managed host", body: object({ ...entryFields, ...startAliases }, "code"), result: ref("WorkflowEntry") },
+  get_workflow_entry: { summary: "Poll by task handle and page events", query: { cursor: count, waitSeconds: int }, result: ref("WorkflowEntry") },
+  cancel_workflow_entry: { summary: "Stop by task handle", result: ref("WorkflowEntry") },
+  validate_workflow: { summary: "Check a managed workflow without starting it", body: object(entryFields, "code"), result: object({ valid: flag, errors: list(object()), warnings: list(object()), plan: object() }, "valid") },
   create_schedule: {
     summary: "Schedule work",
     body: {
@@ -534,7 +563,9 @@ const table = ["| HTTP | MCP tool | Action |", "| --- | --- | --- |"];
 for (const operationId of Object.keys(v3Routes) as V3Operation[]) {
   const [method, template] = v3Routes[operationId];
   const { summary, body, query, result } = operations[operationId];
-  const success = method === "GET" || operationId === "query_sql"
+  const workflowStart = operationId === "start_workflow" || operationId === "start_workflow_entry";
+  const success = workflowStart ? { oneOf: [result, operations.validate_workflow.result] }
+    : method === "GET" || operationId === "query_sql"
     ? { allOf: [result ?? object(), ref("ReadMetadata")] } : result ?? object();
   const parameters: Schema[] = [];
   const path = template.replace(/:(\w+)/g, (_, name) => {
@@ -554,6 +585,9 @@ for (const operationId of Object.keys(v3Routes) as V3Operation[]) {
     ...(body && { requestBody: { required: !!body.required || !!body.minProperties || !!body.oneOf || body === defaults, ...content(body) } }),
     responses: {
       "2XX": { description: "Success", ...response },
+      ...(workflowStart && {
+        "422": { description: "Workflow failed", ...content(result!) },
+      }),
       default: { description: "Request failed", ...content(ref("Error")) },
     },
   };

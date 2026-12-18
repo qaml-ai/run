@@ -166,6 +166,26 @@ export type SessionModelResult = {
   skips: { id: string; reason: string }[]; failures: { id: string; reason: string }[]; nextCursor: string | null;
 };
 
+export type WorkflowValidation = { valid: boolean; errors: JsonObject[]; warnings: JsonObject[]; plan: JsonObject };
+type StartResult<T extends StartWorkflow, R> = T extends { validateOnly: true } ? WorkflowValidation
+  : "validateOnly" extends keyof T ? true extends T["validateOnly"] ? R | WorkflowValidation : R
+  : R;
+export type StartWorkflow = {
+  requestId?: string; validateOnly?: boolean;
+  code: string; input?: unknown; wait?: boolean; idempotencyKey?: string; name?: string; description?: string | null;
+  phases?: { id?: string; name: string; description?: string | null }[]; budgetUsd?: number | null;
+  timeoutSeconds?: number; maxChildren?: number; actor?: string; notify?: { webhook: string } | null;
+};
+type SessionStart = StartWorkflow & { spendLimitUsd?: number | null; pauseOnBudget?: boolean };
+// Inference preserves literal validateOnly, but a bare generic constraint also accepts misspelled flags.
+type CheckedStart<T, Allowed> = T & Record<Exclude<keyof T, keyof Allowed>, never>;
+export type StartWorkflowEntry = StartWorkflow & { repo?: string; credential?: string; model?: string; waitSeconds?: number };
+export type Workflow = JsonObject & {
+  workflowId: string; replayScope: string; status: "running" | "idle" | "parked" | "completed" | "stopped" | "failed";
+  result: unknown; output: unknown; costUsd?: number; error: { code: string; message: string } | null;
+};
+export type WorkflowEntry = Workflow & { taskId: string; sessionKey: string; cursor?: number; newEvents?: JsonObject[] };
+
 /** Opt-in REST client. Resource methods return the original JSON envelopes, including cursors. */
 export class CamelRunV3 {
   readonly baseUrl: string;
@@ -243,6 +263,24 @@ export class CamelRunV3 {
     history: (session: string, query?: { after?: number; before?: number | "latest"; limit?: number }) =>
       this.request<{ messages: HistoryMessage[]; nextAfter: number; nextBefore?: number | null;
         compaction: { id: string; upToSeq: number; summary: string } | null }>("get_history", { params: { session }, query }),
+  };
+
+  readonly workflows = {
+    start: <T extends SessionStart>(session: string, body: CheckedStart<T, SessionStart>) =>
+      this.request<StartResult<T, Workflow>>("start_workflow", { params: { session }, body }),
+    list: (session: string, query?: { status?: Workflow["status"]; cursor?: string; limit?: number }) =>
+      this.request<{ workflows: Workflow[]; nextCursor: string | null }>("list_workflows", { params: { session }, query }),
+    get: (session: string, workflowId: string) => this.request<Workflow>("get_workflow", { params: { session, workflowId } }),
+    resume: (session: string, workflowId: string, body?: { budgetUsd?: number | null }) =>
+      this.request<Workflow>("resume_workflow", { params: { session, workflowId }, body }),
+    cancel: (session: string, workflowId: string) => this.request<Workflow>("cancel_workflow", { params: { session, workflowId } }),
+    startEntry: <T extends StartWorkflowEntry>(body: CheckedStart<T, StartWorkflowEntry>) =>
+      this.request<StartResult<T, WorkflowEntry>>("start_workflow_entry", { body }),
+    getEntry: (handle: string, query?: { cursor?: number; waitSeconds?: number }) =>
+      this.request<WorkflowEntry>("get_workflow_entry", { params: { handle }, query }),
+    cancelEntry: (handle: string) => this.request<WorkflowEntry & { cancelled: boolean }>("cancel_workflow_entry", { params: { handle } }),
+    validate: (body: StartWorkflowEntry) =>
+      this.request<WorkflowValidation>("validate_workflow", { body }),
   };
 
   readonly issues = {

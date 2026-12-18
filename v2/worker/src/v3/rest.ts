@@ -23,6 +23,8 @@ import { queryRuns, summarizeRuns } from "../runs-observability.ts";
 import { callTenantRpcOrPending, getTenantStub, isMissingRpcMethod } from "../tenant-rpc.ts";
 import { extractApiError, type AgentUpsertInput, type AuthContext, type Env, type StartRunInput } from "../types.ts";
 import { accountRoutes, credentialRoutes, observabilityRoutes, v3Routes, webhookRoutes, type V3Operation } from "../v3-routes.ts";
+import { readWorkflowBody, workflowFilters, workflowEntryResponse, type WorkflowEntryBody } from "../workflow-routes.ts";
+import { managedMcpCalls, workflowStart } from "./workflows.ts";
 import { createWebhookRecord } from "../webhooks.ts";
 import { accountQuery, accountView } from "./account.ts";
 import { observabilityQuery, observabilityView } from "./observability.ts";
@@ -289,7 +291,33 @@ async function perform(c: Ctx, op: V3Operation, core: Core): Promise<Response> {
     throw apiError("forbidden", "Use a team key or a token bound to the requested session");
   }
   const tenant = getTenantStub(c.env, auth.tenantId);
+  // Normalize v2 tool arguments before selecting the route. Never forward a validation request to a paid start.
+  let start: WorkflowEntryBody | undefined;
+  if (op === "start_workflow" || op === "start_workflow_entry") {
+    const { body, validateOnly } = workflowStart(await readWorkflowBody(c));
+    if (validateOnly) op = "validate_workflow";
+    start = body;
+  }
   const [method, template] = v3Routes[op];
+  const managed = managedMcpCalls.get(c.req.raw);
+  if (managed && template.startsWith("/v3/workflows")) {
+    assertTenantScope(auth, auth.kind === "oauth" ? ["agents", "mcp"] : method === "GET" ? "agent:read" : "agent:run");
+    const action = op === "validate_workflow" ? "validate" : op === "start_workflow_entry" ? "start"
+      : op === "cancel_workflow_entry" ? "cancel" : "get";
+    const response = await workflowEntryResponse(c, action, managed.deps, auth, managed.policy, start);
+    return projectResponse(response, undefined, false, undefined,
+      method === "GET" ? async data => readMetadata(op, c.req, data) : undefined);
+  }
+  if (op === "list_workflows") {
+    assertScope(auth, "agent:read");
+    const owner = await boundSession(tenant, auth, c.req.param("session")!);
+    const filters = workflowFilters(c);
+    const cursor = c.req.query("cursor") || undefined;
+    const page = await getAgentStub(c.env, owner.id).listWorkflows({ ...filters, cursor, readOnly: true });
+    return c.json(readMetadata(op, c.req, { ...project(page), scope: {
+      resource: template, filters: { ...c.req.param(), ...filters, ...(cursor && { cursor }) },
+    } }));
+  }
   if (op === "put_credential") {
     assertTenantScope(auth, "credential:write");
     return putCredentialResponse(c, auth, "v3", parseIfNoneMatch(c.req.header("if-none-match")));
@@ -420,7 +448,8 @@ async function perform(c: Ctx, op: V3Operation, core: Core): Promise<Response> {
     ? template.replace("/v3/people", "/v2/users").replace("/v3/limits", "/v2/billing").replace("/v3/", "/v2/")
     : template.replace("/v3/sessions/:session", "/v2/agents/:session")
     .replace("/v3/runs/:runId", "/v2/agents/:session/runs/:runId")
-    .replace("/v3/runs", "/v2/runs");
+    .replace("/v3/runs", "/v2/runs")
+    .replace("/v3/workflows", "/v2/workflows");
   url.pathname = (calls ? path.slice(0, -"/calls".length) : path)
     .replace(/:(\w+)/g, (_, name) => segment(name === "session" ? session! : c.req.param(name)!));
   const q = url.searchParams;
@@ -441,7 +470,7 @@ async function perform(c: Ctx, op: V3Operation, core: Core): Promise<Response> {
     }
   }
   const dispatch = () => core.dispatch(new Request(url, {
-    method, headers, signal: c.req.raw.signal, body: method === "GET" ? undefined : c.req.raw.body,
+    method, headers, signal: c.req.raw.signal, body: method === "GET" ? undefined : start ? JSON.stringify(start) : c.req.raw.body,
   }), auth.kind === "oauth" ? auth : undefined);
   const response = await dispatch();
   if (tenantOnly && response.ok) {

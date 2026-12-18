@@ -15,6 +15,12 @@ const run: Fields = {
   prompt: "text", wait: "boolean", idempotencyKey: "text", actor: "text", spendLimitUsd: "number",
   outputSchema: "json", files: "json", maxSteps: "integer",
 };
+const workflow: Fields = {
+  code: "text", input: "json", wait: "boolean", budgetUsd: "number", idempotencyKey: "text", name: "text",
+  description: "text", phases: "json", timeoutSeconds: "number", maxChildren: "integer", actor: "text", notify: "json",
+};
+const workflowAliases: Fields = { validateOnly: "boolean", requestId: "text" };
+const entry: Fields = { ...workflow, repo: "text", credential: "text", model: "text", waitSeconds: "integer" };
 const page: Fields = { limit: "integer", cursor: "text" };
 const range: Fields = { since: "text", until: "text", limit: "integer" };
 const goal: Fields = { goal: "text", goalHit: "boolean" };
@@ -76,6 +82,11 @@ export const fields: Partial<Record<string, Fields>> = {
   compact_session: context, reset_context: context,
   fork_session: { key: "text", atSeq: "integer", atCommit: "text", forkRepo: "boolean", instructions: "text" },
   answer_input: { approved: "boolean", answer: "answer", wait: "boolean", message: "text", actor: "text" },
+  start_workflow: { ...workflow, ...workflowAliases, pauseOnBudget: "boolean", spendLimitUsd: "number" },
+  list_workflows: { limit: "integer", status: "text", cursor: "text" },
+  resume_workflow: { budgetUsd: "number" },
+  start_workflow_entry: { ...entry, ...workflowAliases }, validate_workflow: entry,
+  get_workflow_entry: { cursor: "integer", waitSeconds: "integer" },
   create_schedule: {
     prompt: "text", workflow: "json", intervalSeconds: "integer", cron: "text", runAt: "answer",
     timeZone: "text", enabled: "boolean",

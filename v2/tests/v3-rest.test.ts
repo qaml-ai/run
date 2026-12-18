@@ -1380,6 +1380,137 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
     assert.equal((await api("/v3/agents")).agents.length, 1);
   });
 
+  await t.test("both REST starts validate without executing and normalize retry keys before dispatch", async () => {
+    const { api, rejects } = await tenant();
+    const session = await api("/v3/sessions", "POST", { key: "aliases" });
+    const scoped = client(session.sessionToken);
+    const path = "/v3/sessions/aliases/workflows";
+    const body = { code: "return 42", budgetUsd: 1, wait: true, notify: null };
+    for (const route of [path, "/v3/workflows"]) {
+      const check = { ...body, validateOnly: true, requestId: "check" };
+      const result = await api(route, "POST", check);
+      assert.equal(result.valid, true);
+      assert.equal(result.workflowId, undefined);
+      await scoped.rejects(403, "forbidden", route, "POST", check);
+      for (const flags of [{ validateOny: true }, { unexpected: 1 }, { validateOnly: "true" }, { validateOnly: null }, { requestId: 42 },
+        { requestId: " " }, { requestId: "first", idempotencyKey: "second" }]) {
+        await rejects(400, "invalid_request", route, "POST", { ...body, ...flags });
+      }
+    }
+    assert.deepEqual((await api(path)).workflows, []);
+    await rejects(404, "session_not_found", "/v3/sessions/workflow-host");
+    await scoped.rejects(403, "forbidden", "/v3/workflows", "POST", body);
+    for (const [route, start] of [[path, scoped.api], ["/v3/workflows", api]] as const) {
+      const input = { validateOny: true, nested: { unexpected: 1 } };
+      const compatible = await start(route, "POST", {
+        ...body, code: "return input", input, notifyOnComplete: false,
+        allowInteractivePark: true, codeHash: "ignored", preludeHash: "ignored", runnerAuth: {},
+      });
+      assert.deepEqual(compatible.result, input);
+      const first = await start(route, "POST", { ...body, requestId: "retry", validateOnly: false });
+      assert.ok(first.workflowId);
+      assert.equal(first.result, 42);
+      const retry = await start(route, "POST", { ...body, idempotencyKey: "retry" });
+      // Finished steps share the replay scope. Only active retries must return the same ID.
+      assert.equal(first.replayScope, "wf:retry");
+      assert.equal(retry.replayScope, first.replayScope);
+      const slow = { ...body, code: "await wf.sleep(60000)", wait: false };
+      const active = await start(route, "POST", { ...slow, requestId: "active" });
+      const attached = await start(route, "POST", { ...slow, idempotencyKey: "active" });
+      assert.equal(attached.workflowId, active.workflowId);
+      const target = active.taskId ? "/v3/workflows/" + encodeURIComponent(active.taskId) : path + "/" + active.workflowId;
+      await start(target + "/cancel", "POST");
+    }
+  });
+
+  await t.test("session workflows share v2 records, access checks and resume budgets", async () => {
+    const { api, rejects, request } = await tenant();
+    const session = await api("/v3/sessions", "POST", { key: "work" });
+    const scoped = client(session.sessionToken);
+    const path = "/v3/sessions/work/workflows";
+    const legacy = "/v2/agents/work/workflows";
+    const res = await request(path, "POST", { code: "await wf.sleep(60000);", wait: false, budgetUsd: 1 });
+    assert.equal(res.status, 202);
+    const { workflowId } = await res.json() as { workflowId: string };
+    const item = path + "/" + workflowId;
+    const old = legacy + "/" + workflowId;
+    const { scope, ...record } = await until(() => api(old), w => w.status === "parked", "workflow parked");
+    const { coverage, scope: selection, nextCursor, ...current } = await scoped.api(item);
+    assert.equal(selection.filters.session, "work");
+    assert.deepEqual(current, { ...record, replayScope: scope });
+    const list = await api(`/v3/sessions/${session.id}/workflows?status=parked&limit=1`);
+    assert.deepEqual(list.workflows, [current]);
+    assert.deepEqual((await api(path + "?status=completed")).workflows, []);
+    for (const route of [legacy, path]) {
+      await scoped.rejects(400, "budget_required", route + "/" + workflowId + "/resume", "POST", { budgetUsd: null });
+      await scoped.rejects(403, "forbidden", route, "POST", { code: "return 1", actor: "other" });
+      await rejects(404, "workflow_not_found", route + "/missing");
+    }
+    assert.equal((await scoped.api(item + "/resume", "POST", { budgetUsd: 2 })).workflowId, workflowId);
+    assert.equal((await api(item + "/resume", "POST", { budgetUsd: null })).workflowId, workflowId);
+    await api("/v3/sessions", "POST", { key: "other" });
+    await scoped.rejects(403, "forbidden", "/v3/sessions/other/workflows");
+    await scoped.rejects(403, "forbidden", "/v3/workflows/validate", "POST", { code: "return 1" });
+    const other = await tenant();
+    await other.api("/v3/sessions", "POST", { key: "work" });
+    await other.rejects(404, "workflow_not_found", item);
+    const stopped = await api(item + "/cancel", "POST");
+    assert.equal(stopped.status, "stopped");
+    assert.equal((await api(old)).status, "stopped");
+  });
+
+  await t.test("workflow pages and failed starts preserve script errors and ignore unsupported filters", async () => {
+    const { request, api } = await tenant();
+    await api("/v3/sessions", "POST", { key: "errors" });
+    const path = "/v3/sessions/errors/workflows";
+    const message = "agent definition Agent Definition";
+    const body = { code: `throw new Error("${message}")`, wait: true };
+    const ids = [];
+    for (const route of [path, path, "/v3/workflows"]) {
+      const failed = await request(route, "POST", body);
+      assert.equal(failed.status, 422);
+      const record = await failed.json() as Record<string, any>;
+      assert.ok(record.workflowId);
+      assert.ok(record.error.message.includes(message));
+      const key = record.sessionKey ?? "errors";
+      const original = await api(`/v2/agents/${key}/workflows/${record.workflowId}`);
+      assert.deepEqual(record.error, original.error);
+      assert.deepEqual((await api(`/v3/sessions/${key}/workflows/${record.workflowId}`)).error, original.error);
+      if (route === path) ids.push(record.workflowId);
+      else assert.ok(record.taskId);
+    }
+    const page = await api(path + "?limit=1&status=unknown");
+    assert.equal(page.scope.filters.status, undefined);
+    assert.equal(page.workflows[0].workflowId, ids[1]);
+    assert.ok(page.workflows[0].error.message.includes(message));
+    assert.equal(page.nextCursor, ids[1]);
+    assert.equal(page.coverage.truncated, true);
+    const next = await api(path + "?limit=1&status=failed&cursor=" + page.nextCursor);
+    assert.equal(next.workflows[0].workflowId, ids[0]);
+    assert.equal(next.coverage.truncated, false);
+    assert.equal(next.nextCursor, null);
+    assert.equal((await api("/v2/agents/errors/workflows?limit=1&cursor=" + page.nextCursor)).workflows[0].workflowId, ids[1]);
+  });
+
+  await t.test("managed handles work across versions and resume a real budget pause", async () => {
+    const { api } = await tenant();
+    const body = {
+      code: "await wf.agent('[COST:0.002] one'); await wf.agent('[COST:0.002] two'); return input;",
+      input: { agentId: "customer data" }, budgetUsd: 0.0015, waitSeconds: 15,
+    };
+    assert.deepEqual(await api("/v3/workflows/validate", "POST", body), await api("/v2/workflows/validate", "POST", body));
+    const entry = await api("/v3/workflows", "POST", body);
+    assert.equal(entry.status, "idle");
+    assert.match(entry.hint, /v3\/sessions/);
+    const handle = "/workflows/" + encodeURIComponent(entry.taskId);
+    assert.equal((await api("/v2" + handle)).workflowId, entry.workflowId);
+    await api(`/v3/sessions/${entry.sessionKey}/workflows/${entry.workflowId}/resume`, "POST", { budgetUsd: 1 });
+    const done = await api("/v3" + handle + "?cursor=0&waitSeconds=15");
+    assert.equal(done.status, "completed");
+    assert.deepEqual(done.result, body.input);
+    assert.equal((await api("/v3" + handle + "/cancel", "POST")).cancelled, false);
+  });
+
   await t.test("a parked workflow stays active on a timer and waits on a person", async () => {
     const { api } = await tenant();
     const s = await api("/v3/sessions", "POST", { key: "work", builtins: ["human"] });

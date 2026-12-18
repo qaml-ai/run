@@ -132,11 +132,15 @@ export async function throwHttpError(res: ResponseLike, fallbackPath: string): P
     ? Math.round(raSecs * 1_000)
     : Number.isFinite(raDate) ? Math.max(0, raDate - Date.now()) : undefined;
   const raw = await res.text().catch(() => "");
+  let workflow: CamelRunError["workflow"];
   let code = `http_${res.status}`;
   let message = raw || `Request to ${fallbackPath} failed with status ${res.status}`;
   if (raw) {
     try {
-      const parsed = JSON.parse(raw) as { error?: { code?: string; message?: string } | string; message?: string };
+      const parsed = JSON.parse(raw) as { workflowId?: string; status?: string; error?: { code?: string; message?: string } | string; message?: string };
+      if (res.status === 422 && parsed.status === "failed" && typeof parsed.workflowId === "string") {
+        workflow = parsed as CamelRunError["workflow"];
+      }
       if (parsed.error && typeof parsed.error === "object") {
         if (parsed.error.code) code = parsed.error.code;
         if (parsed.error.message) message = parsed.error.message;
@@ -144,7 +148,7 @@ export async function throwHttpError(res: ResponseLike, fallbackPath: string): P
       else if (typeof parsed.message === "string") message = parsed.message;
     } catch {}
   }
-  throw new CamelRunError(message, { code, status: res.status, ...(retryAfterMs !== undefined ? { retryAfterMs } : {}) });
+  throw new CamelRunError(message, { code, status: res.status, workflow, ...(retryAfterMs !== undefined ? { retryAfterMs } : {}) });
 }
 
 export class CamelRunAdmin {

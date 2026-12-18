@@ -5,6 +5,7 @@ type Row = Record<string, unknown>;
 
 // Only echo selectors used by the handler. Never reflect arbitrary query strings (including tokens).
 const selectors: Partial<Record<V3Operation, string[]>> = {
+  get_workflow_entry: ["cursor", "waitSeconds"],
   list_models: ["provider", "available", "include", "q", "reasoning", "detail", "keyScope", "limit"],
   get_model: ["keyScope"],
   list_goals: ["session", "enabled"],
@@ -22,6 +23,7 @@ const selectors: Partial<Record<V3Operation, string[]>> = {
 };
 
 function continuation(op: V3Operation, req: Context["req"], data: Row) {
+  if (op === "get_workflow_entry" && data.moreEvents) return data.cursor;
   if ("nextCursor" in data) return data.nextCursor ?? null;
   if ("nextBefore" in data) return data.nextBefore;
   // Forward pages have a resume sequence even on an empty poll. Only a full window
@@ -47,7 +49,7 @@ export function readMetadata(op: V3Operation, req: Context["req"], value: object
     ...data,
     scope: data.scope ?? { resource, filters },
     coverage: data.coverage ?? {
-      source: resource.includes(":session") || resource.includes(":runId") ? "session" : "tenant",
+      source: op === "get_workflow_entry" || resource.includes(":session") || resource.includes(":runId") ? "session" : "tenant",
       sampled: false,
       truncated: !!(data.truncated || data.cut || data.otherSessions || next != null),
       ...(op === "list_session_runs" && { note: "Open runs and up to 64 recent settled runs." }),

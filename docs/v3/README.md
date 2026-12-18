@@ -673,6 +673,53 @@ column restrictions as v2.
 HTTP errors have `error.code` and `error.message`. A missing agent returns
 `404 agent_not_found`, a missing session `404 session_not_found`.
 
+## Workflows
+
+A [workflow](../guides/workflows.md) runs on one session. Use its key or ID, even
+when several sessions share the same agent defaults. For example, start work in
+the session above and inspect it with the CLI.
+
+```sh
+camelrun v3 workflows start ticket-41 --code 'await wf.sleep(60000); return input' --input '{"ok":true}' --no-wait --budget-usd 1
+camelrun v3 workflows list ticket-41 --status parked --limit 10
+camelrun v3 workflows get ticket-41 "$workflowId"
+camelrun v3 workflows cancel ticket-41 "$workflowId"
+```
+
+Use the returned `workflowId` for session operations. A start returns 202 while
+running, parked or idle, 422 on failure and 200 otherwise. Pass `idempotencyKey`
+to retry a start. An active retry returns the same workflow ID. After completion,
+a new ID can reuse finished steps under the same `replayScope`. Reads use
+`scope` for selection metadata. Lists return the newest 50 by default, up to 200.
+Pass `nextCursor` as `cursor` for older workflows, or use `workflows list --all`.
+If a start fails with HTTP 422, both SDKs keep the record on `CamelRunError.workflow`.
+
+Both REST starts reject unknown top-level fields with HTTP 400 before execution.
+You can still pass arbitrary JSON inside `input`.
+Both start operations accept `requestId` as an alias for `idempotencyKey`. If you
+send both, they must match. Set `validateOnly: true` to run the managed validator
+without starting work or creating a host. This checks the script and managed
+host options, even when supplied to a session start.
+
+For a budget pause (`idle`), use `camelrun v3 workflows resume ticket-41 "$workflowId" --budget-usd 2`.
+Omitting the budget keeps it. Only a full-access team key can remove it with
+`budgetUsd: null`. Answer a human wait through the session's inputs endpoint.
+
+With a full-access team key, `POST /v3/workflows/validate` checks a script without
+running it. `POST /v3/workflows` chooses a managed host. Pass the returned `taskId`
+as the handle to `get_workflow_entry` or `cancel_workflow_entry`. Poll from
+`cursor=0` for events, then pass the returned `cursor` and optionally
+`waitSeconds` (0–45). Use `sessionKey` and `workflowId` to resume on the host.
+Managed REST routes require a team API key. Connected apps can use the four
+managed tools through hosted MCP with a single-team grant. MCP workflow tools
+reject unknown arguments. Starts and validation require a positive `budgetUsd`
+of at most $50. MCP resumes can omit the budget or supply a positive amount
+up to $50. Use REST with a full-access team key to remove it. Large MCP replies
+retain identifiers and cursors. A shortened read sets `coverage.truncated` even
+when `nextCursor` is null. Read the record through REST for full output.
+Managed MCP starts and polls send progress during long waits when requested.
+Disconnecting ends the wait and leaves the workflow running.
+
 ## Issues
 
 `GET /v3/issues` groups the last seven days of errors and queue arrivals by key, layer, category and tool.
@@ -764,6 +811,15 @@ MCP omits session tokens. The OpenAPI operation IDs match the tool names.
 | `POST /v3/sessions/{session}/fork` | `fork_session` | Fork session history |
 | `GET /v3/sessions/{session}/inputs` | `list_inputs` | List pending inputs |
 | `POST /v3/sessions/{session}/inputs/{inputId}` | `answer_input` | Respond to an input |
+| `POST /v3/sessions/{session}/workflows` | `start_workflow` | Start a workflow on this session |
+| `GET /v3/sessions/{session}/workflows` | `list_workflows` | List workflows newest first |
+| `GET /v3/sessions/{session}/workflows/{workflowId}` | `get_workflow` | Read a workflow record |
+| `POST /v3/sessions/{session}/workflows/{workflowId}/resume` | `resume_workflow` | Resume with an optional new budget |
+| `POST /v3/sessions/{session}/workflows/{workflowId}/cancel` | `cancel_workflow` | Stop a workflow |
+| `POST /v3/workflows` | `start_workflow_entry` | Start on a managed host |
+| `GET /v3/workflows/{handle}` | `get_workflow_entry` | Poll by task handle and page events |
+| `POST /v3/workflows/{handle}/cancel` | `cancel_workflow_entry` | Stop by task handle |
+| `POST /v3/workflows/validate` | `validate_workflow` | Check a managed workflow without starting it |
 | `POST /v3/sessions/{session}/schedules` | `create_schedule` | Schedule work |
 | `GET /v3/sessions/{session}/schedules` | `list_schedules` | List schedules |
 | `DELETE /v3/sessions/{session}/schedules/{scheduleId}` | `delete_schedule` | Remove a schedule |

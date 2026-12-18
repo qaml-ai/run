@@ -43,7 +43,8 @@ test("console proxy enforces the v3 route allowlist and mutation checks", async 
     ["PATCH", "sessions/reset-models"], ["POST", "sessions/reset-models/extra"],
     ["DELETE", "sessions/a"], ["PATCH", "issues"], ["PATCH", "issues/one/history"], ["POST", "issues/one"], ["PATCH", "webhooks/one"], ["POST", "webhooks/one/test"],
   ] as const) assert.equal((await send(method, path)).status, 405);
-  const writes = new Set(["upload_files", "update_session_config", "reset_session_models", "send_message", "start_run", "answer_input", "cancel_session_run", "cancel_run"]);
+  const writes = new Set(["upload_files", "update_session_config", "reset_session_models", "send_message", "start_run", "answer_input", "cancel_session_run", "cancel_run",
+    "start_workflow", "resume_workflow", "cancel_workflow", "start_workflow_entry", "validate_workflow", "cancel_workflow_entry"]);
   for (const [name, [method, template]] of Object.entries(v3Routes)) {
     if (method === "GET" || name === "query_sql" || name === "update_issue") continue;
     const path = template.slice(4).replace(/:\w+/g, "id");

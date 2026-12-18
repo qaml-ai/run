@@ -1246,14 +1246,17 @@ export class CamelRunError extends Error {
   readonly code: string;
   readonly status?: number;
   readonly run?: RunRecord<unknown>;
+  /** Failed workflow start (HTTP 422), including its polling identifiers. */
+  readonly workflow?: WorkflowRunResult;
   readonly retryAfterMs?: number;
 
-  constructor(message: string, options?: { code?: string; status?: number; run?: RunRecord<unknown>; retryAfterMs?: number; cause?: unknown }) {
+  constructor(message: string, options?: { code?: string; status?: number; run?: RunRecord<unknown>; workflow?: WorkflowRunResult; retryAfterMs?: number; cause?: unknown }) {
     super(message, options?.cause !== undefined ? { cause: options.cause } : undefined);
     this.name = "CamelRunError";
     this.code = options?.code ?? "camelrun_error";
     this.status = options?.status;
     this.run = options?.run;
+    this.workflow = options?.workflow;
     this.retryAfterMs = options?.retryAfterMs;
   }
 }

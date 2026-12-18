@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from typing import Optional
+from typing import Any, Optional
 
 import httpx
 
@@ -14,7 +14,7 @@ class CamelRunError(Exception):
     ``code`` is the API's error code (``{"error": {"code": ...}}``), ``http_<status>`` when the
     body carried none, or one of this client's codes: ``missing_api_key``, ``invalid_response``,
     ``timeout``, ``connection_error``, ``run_failed``. ``status`` is the HTTP status when there was
-    a response. ``run`` is set when a run failed (``throw_on_error``).
+    a response. ``run`` is set when a run failed (``throw_on_error``). ``workflow`` holds a failed start record (422).
     """
 
     def __init__(
@@ -28,6 +28,7 @@ class CamelRunError(Exception):
         self.message = message
         self.code = code
         self.status = status
+        self.workflow: Optional[dict[str, Any]] = None
         self.run = run
 
     def __repr__(self) -> str:
@@ -60,7 +61,10 @@ def error_from_response(response: httpx.Response, raw: bytes) -> CamelRunError:
                 message = err
             elif isinstance(parsed.get("message"), str) and parsed["message"]:
                 message = parsed["message"]
-    return CamelRunError(message, code=code, status=status)
+    error = CamelRunError(message, code=code, status=status)
+    if status == 422 and text and isinstance(parsed, dict) and parsed.get("status") == "failed" and isinstance(parsed.get("workflowId"), str):
+        error.workflow = parsed
+    return error
 
 
 def run_failure(run: RunRecord) -> CamelRunError:
