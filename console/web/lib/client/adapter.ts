@@ -85,3 +85,8 @@ export interface ConsoleApi {
   /** Models the account can call now, matching `q` in the id or an alias when given. */
   listModels(query?: ModelsQuery, signal?: AbortSignal): Promise<Model[]>;
 }
+
+/** Both versions send asynchronously and omit empty attachment lists. */
+export function messageBody(text: string, files?: AttachedFile[], options?: SendMessageOptions) {
+  return { ...options, prompt: text, wait: false as const, ...(files?.length && { files }) };
+}

@@ -48,7 +48,7 @@ describe("onboarding batches", () => {
     vi.advanceTimersByTime(250);
     setOnboardingProgress(2);
     trackOnboarding({ type: "step_open", step: "code", option: "next" });
-    trackOnboarding({ type: "choice", question: "where_ai", option: "claude_code" }, "get_started_v2");
+    trackOnboarding({ type: "choice", question: "where_ai", option: "claude_code" }, "get_started_v1");
     vi.advanceTimersByTime(749);
     expect(send).not.toHaveBeenCalled();
     vi.advanceTimersByTime(1);
@@ -58,7 +58,7 @@ describe("onboarding batches", () => {
     expect(batch().events).toEqual([
       { flow: GET_STARTED_FLOW, type: "view", target: "get_started", option: "home", progress: 1, ms: 0 },
       { flow: GET_STARTED_FLOW, type: "step_open", target: "code", option: "next", progress: 2, ms: 250 },
-      { flow: "get_started_v2", type: "choice", target: "where_ai", option: "claude_code", progress: -1, ms: 250 },
+      { flow: "get_started_v1", type: "choice", target: "where_ai", option: "claude_code", progress: -1, ms: 250 },
     ]);
     view();
     flushOnboardingEvents();

@@ -141,9 +141,9 @@ export function CreditRow({ billing }: { billing?: Billing }) {
       className="hover:bg-muted focus-visible:ring-ring flex h-8 items-center gap-2 pr-1.5 pl-2.5 text-[13px] outline-none transition-colors focus-visible:ring-2 focus-visible:ring-inset"
     >
       <span className="text-muted-foreground">{credit.label}</span>
-      <span className={cn("ml-auto flex items-center gap-1.5", MONEY)}>
+      <span className="ml-auto flex items-center gap-1.5">
         {warns(billing) && <Pixel />}
-        {formatUsd(credit.amount)}
+        <span className={MONEY}>{formatUsd(credit.amount)}</span>
         {state === "low" && <span className="text-muted-foreground font-sans">· low</span>}
       </span>
       <ChevronRight aria-hidden="true" className="text-muted-foreground size-4 shrink-0" />

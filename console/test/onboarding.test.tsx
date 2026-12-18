@@ -2,27 +2,25 @@ import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } 
 import { StrictMode } from "react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { AgentSummary, ApiToken, Billing, RunRecord, UsageResponse } from "../web/lib/api";
+import type { AgentSummary, ApiToken } from "../web/lib/api";
 import { flushOnboardingEvents, resetOnboardingEventsForTest } from "../web/lib/onboarding-events";
 import {
   codeAgent,
-  codeSteps,
-  complete,
   established,
   finishSetup,
   homePage,
   resetSetupMemory,
   setSetupAccount,
   setupClosed,
-  setupLiveHere,
   setupSkipped,
   skipSetup,
   useOnboarding,
   usePoll,
 } from "../web/lib/onboarding";
-import { utcDay } from "../web/lib/format";
+import { choosePath, setupRuns, saveProgress } from "../web/lib/setup-runs";
+import { arrived, recordHelper } from "../web/lib/setup-jobs";
 import { GetStartedPage } from "../web/pages/start";
-import { CallFromCode, lastExchange, PLAYGROUND_INSTRUCTIONS, resolvePlayground, snippets } from "../web/pages/start-code";
+import { CallFromCode, snippets } from "../web/pages/start-code";
 
 const NOW = Date.parse("2026-11-21T12:00:00Z");
 const HOUR = 60 * 60 * 1000;
@@ -46,6 +44,7 @@ beforeEach(() => {
   localStorage.clear();
   sessionStorage.clear();
   resetSetupMemory();
+  setSetupAccount(crypto.randomUUID());
 });
 
 afterEach(() => {
@@ -89,74 +88,6 @@ describe("onboarding and the home rule", () => {
     const setup = { closed: false, loaded: true, complete: false, established: true };
     expect(homePage("", setup)).toBe("overview");
     expect(homePage("?start=code", setup)).toBe("start");
-  });
-
-  it("excludes image:resvg rows from onboarding ran-an-agent steps", () => {
-    const agents = [
-      { id: "agt_1", key: "research-bot", model: "azure/gpt-6.2-sol", repoId: null, branch: "refs/heads/main", definition: null, running: false, createdAt: NOW - 10000, updatedAt: NOW - 1000 },
-    ];
-    const imageOnly = codeSteps({
-      agents,
-      tokens: [],
-      usage: {
-        days: [
-          { day: utcDay(NOW), model: "image:resvg", kind: "image", cost: 0, platformCost: 0, responses: 10, input: 0, output: 0 },
-        ],
-      },
-    });
-    expect(imageOnly.find(step => step.id === "try")?.done).toBe(false);
-    expect(imageOnly.find(step => step.id === "code")?.done).toBe(false);
-
-    const withTurn = codeSteps({
-      agents,
-      tokens: [],
-      usage: {
-        days: [
-          { day: utcDay(NOW), model: "image:resvg", kind: "image", cost: 0, platformCost: 0, responses: 10, input: 0, output: 0 },
-          { day: utcDay(NOW), model: "azure/gpt-6.2-sol", kind: "turn", cost: 0.01, platformCost: 0.01, responses: 1, input: 10, output: 5 },
-        ],
-      },
-    });
-    expect(withTurn.find(step => step.id === "try")?.done).toBe(true);
-    expect(withTurn.find(step => step.id === "code")?.done).toBe(true);
-  });
-
-  it("labels the three steps short enough for the sidebar card", () => {
-    expect(codeSteps({}).map(step => step.label)).toEqual([
-      "Talk to an agent",
-      "Create an API key",
-      "Call it from code",
-    ]);
-  });
-
-  it("requires activity on a non-playground agent for the code step", () => {
-    const playground = agent("playground", NOW - 10_000, NOW);
-    const unused = agent("my-first-agent");
-    const usage: UsageResponse = {
-      days: [
-        { day: utcDay(NOW), model: playground.model, kind: "turn", cost: 0.01, platformCost: 0.01, responses: 1, input: 10, output: 5 },
-      ],
-    };
-    const playgroundOnly = codeSteps({ agents: [playground], usage });
-    expect(playgroundOnly.find(step => step.id === "try")?.done).toBe(true);
-    expect(playgroundOnly.find(step => step.id === "code")?.done).toBe(false);
-
-    const codeDone = (other: AgentSummary) =>
-      codeSteps({ agents: [playground, other], usage }).find(step => step.id === "code")?.done;
-    expect(codeDone(unused)).toBe(false);
-    expect(codeDone({ ...unused, updatedAt: NOW })).toBe(true);
-    expect(codeDone({ ...unused, running: true })).toBe(true);
-  });
-
-  it("completes the key and code steps after an MCP agent runs with zero user API keys", () => {
-    const mcpAgent = agent("mcp-agent", NOW - 10_000, NOW);
-    const usage: UsageResponse = {
-      days: [{ day: utcDay(NOW), model: mcpAgent.model, kind: "turn", cost: 0.01, platformCost: 0.01, responses: 1, input: 10, output: 5 }],
-    };
-    const steps = codeSteps({ agents: [mcpAgent], tokens: [], usage });
-    expect(steps.find(step => step.id === "key")?.done).toBe(true);
-    expect(steps.find(step => step.id === "code")?.done).toBe(true);
-    expect(complete(steps)).toBe(true);
   });
 
   it("credits the snippet's agent after it has run and otherwise credits the latest used agent", () => {
@@ -223,173 +154,121 @@ describe("onboarding and the home rule", () => {
   });
 });
 
-describe("useOnboarding", () => {
-  it.each([
-    { name: "an established account", agents: [agent("support-bot", NOW - 48 * HOUR)], old: true, stored: "done" },
-    { name: "a new account", agents: [], old: false, stored: null },
-  ])("loads and remembers setup for $name", async ({ agents, old, stored }) => {
-    setSetupAccount("tnt_x");
-    const responses: Record<string, unknown> = {
-      "/console/v2/tokens": { tokens: [] },
-      "/console/v2/agents": { agents },
-      "/console/v2/usage?days=90": { days: [] },
-    };
-    vi.stubGlobal("fetch", vi.fn(async (path: string) => {
-      if (!Object.hasOwn(responses, path)) throw new Error(`Unexpected request: ${path}`);
-      return new Response(JSON.stringify(responses[path]), { headers: { "Content-Type": "application/json" } });
-    }));
-
-    const { result } = renderHook(() => useOnboarding());
-
-    await waitFor(() => {
-      expect(result.current.loaded).toBe(true);
-      expect(result.current.established).toBe(old);
-      expect(localStorage.getItem("camelrun:setup:tnt_x")).toBe(stored);
-    });
-  });
-});
-
-describe("useOnboarding: the code step finishing in this session", () => {
-  const ranAgent = agent("my-first-agent", NOW - 10_000, NOW);
-  const turn = { day: utcDay(NOW), model: ranAgent.model, kind: "turn", cost: 0.01, platformCost: 0.01, responses: 1, input: 1, output: 1 };
-
-  function stubSetup(state: { agents: AgentSummary[]; usage: UsageResponse }, tokens = [{ id: "tok_1", name: "Quickstart" }]) {
-    vi.stubGlobal("fetch", vi.fn(async (path: string) => {
-      const body = path === "/console/v2/tokens" ? { tokens }
-        : path === "/console/v2/agents" ? { agents: state.agents }
-        : path === "/console/v2/usage?days=90" ? state.usage
-        : undefined;
-      if (!body) throw new Error(`Unexpected request: ${path}`);
-      return new Response(JSON.stringify(body), { headers: { "Content-Type": "application/json" } });
-    }));
+describe("attributed progress", () => {
+  function stubTokens() {
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ tokens: [{ id: "tok_1" }] })));
   }
 
-  it.each([
-    { account: "new", agents: [], completions: [["step_done", "key", 1]] },
-    { account: "established", agents: [agent("old", NOW - 48 * HOUR)], completions: [] },
-  ])("queues progress before the first view for a $account account and keeps it on leave", async ({ agents, completions }) => {
-    setSetupAccount("tnt_shell");
-    history.replaceState(null, "", "/console/start");
-    stubSetup({ agents, usage: { days: [] } });
-    const { events } = captureOnboarding();
-    function Shell() {
-      const onboarding = useOnboarding();
-      return <GetStartedPage onboarding={onboarding} />;
-    }
-    render(<StrictMode><Shell /></StrictMode>);
-    await screen.findByRole("textbox", { name: "Message" });
-    window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
-    expect(events.map(e => [e.type, e.target, e.progress])).toEqual([
-      ...completions, ["view", "get_started", 1], ["step_open", "try", 1],
-    ]);
-    window.dispatchEvent(new Event("pagehide"));
-    expect(events.at(-1)).toMatchObject({ target: "leave", option: "close", progress: 1 });
+  it.each([true, false])("loads the shared index and closes only established accounts (old=%s)", async old => {
+    stubTokens();
+    const index = { agents: old ? [agent("support", NOW - 48 * HOUR)] : [], reload: vi.fn() };
+    const { result } = renderHook(() => useOnboarding(index));
+    await waitFor(() => expect(result.current.loaded).toBe(true));
+    expect(result.current.established).toBe(old);
+    expect(result.current.complete).toBe(false);
+    expect(setupClosed()).toBe(old);
   });
 
-  it("only remembers a completed step once it can be queued", async () => {
-    setSetupAccount("tnt_retry");
-    stubSetup({ agents: [], usage: { days: [] } });
+  it("never counts helper activity or a key as trying, completing or establishing setup", async () => {
+    stubTokens();
+    const helpers = ["site-reader", "site-reader-2", "example-guide", "sentence-writer"].map(key => agent(key, NOW - 48 * HOUR, NOW));
+    helpers.forEach(row => recordHelper(row.id, row.key.endsWith("guide")));
     const { events } = captureOnboarding();
-    const random = vi.spyOn(crypto, "getRandomValues").mockImplementation(() => { throw new Error("unavailable"); });
-    const hook = renderHook(() => useOnboarding());
-    try {
-      await waitFor(() => expect(hook.result.current.loaded).toBe(true));
-      expect(localStorage.getItem("camelrun:setup-reported:tnt_retry")).toBeNull();
-    } finally {
-      random.mockRestore();
-    }
-    await act(() => hook.result.current.reload());
-    flushOnboardingEvents();
-    expect(events.map(e => e.target)).toEqual(["key"]);
-    expect(localStorage.getItem("camelrun:setup-reported:tnt_retry")).toBe("key");
-  });
-
-  it("reports steps on load and live once per browser and account, even off the setup page", async () => {
-    setSetupAccount("tnt_one");
-    const state = { agents: [agent("playground")], usage: { days: [turn] } };
-    stubSetup(state, []);
-    const { events } = captureOnboarding();
-    const first = renderHook(() => useOnboarding());
-    await waitFor(() => expect(first.result.current.loaded).toBe(true));
-    state.agents.push(ranAgent);
-    await act(() => first.result.current.reload());
-    await act(() => first.result.current.reload());
-    first.unmount();
-    resetSetupMemory();
-    const second = renderHook(() => useOnboarding());
-    await waitFor(() => expect(second.result.current.loaded).toBe(true));
-    second.unmount();
-    flushOnboardingEvents();
-    expect(events.map(e => [e.type, e.target, e.option, e.progress])).toEqual([
-      ["step_done", "try", "load", 1], ["step_done", "key", "live", 3], ["step_done", "code", "live", 3],
-    ]);
-    expect(localStorage.getItem("camelrun:setup-reported:tnt_one")).toContain("code");
-    setSetupAccount("tnt_two");
-    const third = renderHook(() => useOnboarding());
-    await waitFor(() => expect(third.result.current.loaded).toBe(true));
-    flushOnboardingEvents();
-    expect(events.slice(3).map(e => [e.target, e.option])).toEqual([["try", "load"], ["key", "load"], ["code", "load"]]);
-  });
-
-  it("remembers reports in memory when storage is blocked", async () => {
-    setSetupAccount("tnt_blocked");
-    stubSetup({ agents: [], usage: { days: [] } });
-    const { events } = captureOnboarding();
-    const storage = vi.spyOn(window, "localStorage", "get").mockImplementation(() => { throw new Error("blocked"); });
-    try {
-      for (let i = 0; i < 2; i++) {
-        const hook = renderHook(() => useOnboarding());
-        await waitFor(() => expect(hook.result.current.loaded).toBe(true));
-        hook.unmount();
-      }
-      flushOnboardingEvents();
-      expect(events.map(e => e.target)).toEqual(["key"]);
-    } finally {
-      storage.mockRestore();
-    }
-  });
-
-  it("skips reporting for established accounts and disabled setup", async () => {
-    setSetupAccount("tnt_established");
-    stubSetup({ agents: [agent("old", NOW - 48 * HOUR, NOW)], usage: { days: [turn] } });
-    const { events } = captureOnboarding();
-    const hook = renderHook(({ enabled }) => useOnboarding(undefined, enabled), { initialProps: { enabled: false } });
-    expect(hook.result.current.loaded).toBe(false);
-    hook.rerender({ enabled: true });
-    await waitFor(() => expect(hook.result.current.established).toBe(true));
+    const { result } = renderHook(() => useOnboarding({ agents: helpers, reload: vi.fn() }));
+    await waitFor(() => expect(result.current.loaded).toBe(true));
+    expect(codeAgent(helpers)).toBeUndefined();
+    expect(established(helpers)).toBe(false);
+    expect(result.current.complete).toBe(false);
+    expect(setupClosed()).toBe(false);
     flushOnboardingEvents();
     expect(events).toEqual([]);
-    expect(localStorage.getItem("camelrun:setup-reported:tnt_established")).toBeNull();
   });
 
-  it("goes live when an MCP run finishes setup without a key, and remembers it for the browser session", async () => {
-    setSetupAccount("tnt_live");
-    const state = { agents: [agent("playground", NOW - 10_000, NOW)], usage: { days: [turn] } as UsageResponse };
-    stubSetup(state, []);
-    const { result } = renderHook(() => useOnboarding());
-    await waitFor(() => expect(result.current.loaded).toBe(true));
-    expect(result.current.live).toBe(false);
-    expect(result.current.complete).toBe(false);
-
-    state.agents = [...state.agents, agent("mcp-agent", NOW - 10_000, NOW)];
-    await result.current.reload();
-    await waitFor(() => expect(result.current.live).toBe(true));
-    expect(result.current.complete).toBe(true);
-    expect(sessionStorage.getItem("camelrun:setup-live:tnt_live")).toBe("1");
-    expect(setupLiveHere()).toBe(true);
+  it("reports live and restored milestones once per flow and account even off the page", async () => {
+    stubTokens();
+    setSetupAccount("tenant", "member_one");
+    localStorage.setItem("camelrun:setup-runs:get_started_v1:member_one", JSON.stringify({
+      helpers: [], pending: [], chosen: true, arrived: "code", success: { first: true, session: "a", run: "r" },
+    }));
+    expect(setupRuns().success).toBeUndefined();
+    localStorage.setItem("camelrun:setup-reported:tenant", "try,key,code,path_chosen");
+    localStorage.setItem("camelrun:setup-reported:get_started_v1:member_one", "path_chosen,agent_arrived,first_job");
+    const { events } = captureOnboarding();
+    const index = { agents: [], reload: vi.fn() };
+    const hook = renderHook(() => useOnboarding(index));
+    await waitFor(() => expect(hook.result.current.loaded).toBe(true));
+    act(choosePath);
+    act(() => arrived("agt_1", "claude"));
+    act(() => saveProgress({ ...setupRuns(), success: { session: "agt_1", run: "run_1", first: true, origin: "claude" } }));
+    expect(hook.result.current.complete).toBe(true);
+    await act(() => hook.result.current.reload());
+    hook.unmount();
+    resetSetupMemory();
+    const again = renderHook(() => useOnboarding(index));
+    await waitFor(() => expect(again.result.current.complete).toBe(true));
+    again.unmount();
+    flushOnboardingEvents();
+    expect(events.map(e => [e.type, e.target, e.option, e.progress])).toEqual([
+      ["step_done", "path_chosen", "live", 1], ["step_done", "agent_arrived", "claude", 2], ["step_done", "first_job", "claude", 3],
+    ]);
+    setSetupAccount("tenant", "member_two");
+    choosePath();
+    const other = renderHook(() => useOnboarding(index));
+    await waitFor(() => expect(other.result.current.loaded).toBe(true));
+    flushOnboardingEvents();
+    expect(events.at(-1)).toMatchObject({ target: "path_chosen", option: "load", progress: 1 });
+    expect(events).toHaveLength(4);
   });
 
-  it("is not live when the steps were already done on load, unless this session saw it", async () => {
-    setSetupAccount("tnt_done");
-    stubSetup({ agents: [agent("playground", NOW - 10_000, NOW), ranAgent], usage: { days: [turn] } as UsageResponse });
-    const first = renderHook(() => useOnboarding());
-    await waitFor(() => expect(first.result.current.complete).toBe(true));
-    expect(first.result.current.live).toBe(false);
-    first.unmount();
+  it("retries a milestone only if queueing failed, even with blocked storage", async () => {
+    stubTokens();
+    const { events } = captureOnboarding();
+    const get = vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => { throw new Error("blocked"); });
+    const put = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new Error("blocked"); });
+    const random = vi.spyOn(crypto, "getRandomValues").mockImplementation(() => { throw new Error("blocked"); });
+    try {
+      choosePath();
+      const index = { agents: [], reload: vi.fn() };
+      const hook = renderHook(() => useOnboarding(index));
+      await waitFor(() => expect(hook.result.current.loaded).toBe(true));
+      flushOnboardingEvents();
+      expect(events).toEqual([]);
+      random.mockRestore();
+      act(() => arrived("agt_1", "website"));
+      hook.unmount();
+      const again = renderHook(() => useOnboarding(index));
+      await waitFor(() => expect(again.result.current.loaded).toBe(true));
+      flushOnboardingEvents();
+      expect(events.map(e => e.target)).toEqual(["path_chosen", "agent_arrived"]);
+    } finally {
+      random.mockRestore();
+      get.mockRestore();
+      put.mockRestore();
+    }
+  });
 
-    sessionStorage.setItem("camelrun:setup-live:tnt_done", "1");
-    const again = renderHook(() => useOnboarding());
-    await waitFor(() => expect(again.result.current.live).toBe(true));
+  it.each([true, false])("records restored progress before one StrictMode view and one leave (established=%s)", async old => {
+    stubTokens();
+    choosePath();
+    history.replaceState(null, "", "/console/");
+    const { events } = captureOnboarding();
+    const index = { agents: old ? [agent("old", NOW - 48 * HOUR)] : [], reload: vi.fn() };
+    function Shell() {
+      const onboarding = useOnboarding(index);
+      return onboarding.loaded && <GetStartedPage onboarding={onboarding} />;
+    }
+    const view = render(<StrictMode><Shell /></StrictMode>);
+    await screen.findByRole("button", { name: "Skip setup" });
+    window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+    expect(events.map(e => [e.type, e.target, e.progress])).toEqual([
+      ...old ? [] : [["step_done", "path_chosen", 1]], ["view", "get_started", 1], ["view", "first", 1],
+    ]);
+    expect(events.find(e => e.type === "view")?.option).toBe("home");
+    expect(location.pathname).toBe("/console/start");
+    window.dispatchEvent(new Event("pagehide"));
+    await act(async () => view.unmount());
+    flushOnboardingEvents();
+    expect(events.filter(e => e.target === "leave").map(e => e.option)).toEqual(["close"]);
   });
 });
 
@@ -442,380 +321,54 @@ describe("usePoll", () => {
 
 describe("Get started page", () => {
   const quickstartKey = "cr_live_test_123";
-  const firstMessage = "Explain what you are in two sentences";
-  const json = (body: unknown, status = 200) =>
-    new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
-  /** A fresh account: GET /v2/agents/playground answers 404, so the first message sets the playground up. */
-  const noPlayground = (path: string, init?: RequestInit) =>
-    path === "/console/v2/agents/playground" && (init?.method ?? "GET") === "GET"
-      ? json({ error: { code: "agent_not_found", message: "Agent 'playground' not found" } }, 404)
-      : undefined;
-
-  function renderGetStarted(
-    path: string,
-    { doneSteps = [], agentList = [], balanceUsd = 5, live = false, billing = {}, tokenList = [], loaded = true }: {
-      loaded?: boolean;
-      doneSteps?: string[];
-      agentList?: AgentSummary[];
-      balanceUsd?: number;
-      /** The code step finished in this browser session. */
-      live?: boolean;
-      /** More billing fields (starter credit, free credit for your own model key). */
-      billing?: Partial<Billing>;
-      tokenList?: ApiToken[];
-    } = {},
-  ) {
+  const json = (body: unknown, status = 200) => Response.json(body, { status });
+  function renderGetStarted(path: string, tokenList: ApiToken[] = [], loaded = true) {
     history.replaceState(null, "", path);
     const reload = vi.fn(async () => {});
-    const reloadBilling = vi.fn(async () => {});
-    const onboardingWith = (done: string[], loaded: boolean) => ({
-      code: codeSteps({}).map(step => ({ ...step, done: done.includes(step.id) })),
-      loaded,
-      failed: false,
-      agentList,
-      live,
-      tokenList,
-      tokens: { reload: vi.fn(async () => {}), error: undefined },
-      agents: { error: undefined },
-      usage: { error: undefined },
-      reload,
-    } as unknown as ReturnType<typeof useOnboarding>);
-    const page = (done: string[], ready = true) => (
-      <GetStartedPage
-        onboarding={onboardingWith(done, ready)}
-        billing={{ balanceUsd, monthlyCapUsd: 25, busyAgents: { busy: 0, limit: 2 }, usage: [], ...billing }}
-        reloadBilling={reloadBilling}
-      />
-    );
-    const view = render(page(doneSteps, loaded));
-    /** The account's steps changed (a poll landed). */
-    const update = (done: string[]) => view.rerender(page(done));
-    return { ...view, reload, reloadBilling, update };
+    const onboarding = { loaded, failed: false, complete: false, pending: 0, established: false, tokenList, agentList: [], reload,
+      tokens: { data: { tokens: tokenList }, loading: false, error: undefined, reload } };
+    return render(<GetStartedPage onboarding={onboarding} />);
   }
 
-  it("queues a single view before an early skip and waits for setup before opening a step", () => {
+  it("records early skip after a single home view and leaves once on unmount", async () => {
     const { events } = captureOnboarding();
-    const view = renderGetStarted("/console/start", { loaded: false });
+    const view = renderGetStarted("/console/", [], false);
+    expect(location.pathname).toBe("/console/start");
     fireEvent.click(screen.getByRole("button", { name: "Skip setup" }));
-    expect(events.map(e => [e.type, e.target, e.progress])).toEqual([
-      ["view", "get_started", -1], ["action", "skip", -1],
-    ]);
-    view.update([]);
-    flushOnboardingEvents();
-    expect(events.map(e => e.target)).toEqual(["get_started", "skip", "try"]);
+    expect(events.map(e => [e.target, e.option])).toEqual([["get_started", "home"], ["first", undefined], ["skip", undefined]]);
+    await act(async () => view.unmount());
+    window.dispatchEvent(new Event("pagehide"));
+    expect(events.slice(3)).toMatchObject([{ target: "leave", option: "navigate" }]);
+    expect(setupSkipped()).toBe(true);
+    expect(location.pathname).toBe("/console/");
   });
 
-  it.each(["navigate", "close"])("queues a view before leave on %s while setup is loading", async option => {
+  it.each(["navigate", "close"])("queues the direct code entry before leave on %s while loading", async option => {
     const { events } = captureOnboarding();
-    const view = renderGetStarted("/console/?start=code", { loaded: false });
+    const view = renderGetStarted("/console/?start=code", [], false);
     if (option === "close") window.dispatchEvent(new Event("pagehide"));
     await act(async () => view.unmount());
     flushOnboardingEvents();
-    expect(events.map(e => [e.type, e.target, e.option])).toEqual([
-      ["view", "get_started", "start_code"], ["action", "leave", option],
+    expect(events.filter(e => e.target === "get_started" || e.target === "leave").map(e => [e.target, e.option])).toEqual([
+      ["get_started", "start_code"], ["leave", option],
     ]);
-  });
-
-  it("records the original home entry, user opens, skip before navigation and one leave on unmount", async () => {
-    const { events } = captureOnboarding();
-    const view = renderGetStarted("/console/");
-    expect(location.pathname).toBe("/console/start");
-    view.update([]);
-    const key = screen.getByRole("button", { name: /^Create an API key/ });
-    fireEvent.click(key);
-    fireEvent.click(key);
-    fireEvent.click(screen.getByRole("button", { name: "Skip setup" }));
-    expect(events.map(e => [e.type, e.target, e.option])).toEqual([
-      ["view", "get_started", "home"], ["step_open", "try", "auto"], ["step_open", "key", "user"],
-      ["action", "skip", undefined],
-    ]);
-    await act(async () => view.unmount());
-    window.dispatchEvent(new Event("pagehide"));
-    expect(events.slice(4)).toEqual([expect.objectContaining({ type: "action", target: "leave", option: "navigate" })]);
-  });
-
-  it("includes close in the pagehide batch with a direct code entry and no duplicate leave", async () => {
-    const { events } = captureOnboarding();
-    const view = renderGetStarted("/console/?start=code");
-    window.dispatchEvent(new Event("pagehide"));
-    expect(events.map(e => [e.type, e.target, e.option])).toEqual([
-      ["view", "get_started", "start_code"], ["step_open", "code", "auto"], ["action", "leave", "close"],
-    ]);
-    await act(async () => view.unmount());
-    flushOnboardingEvents();
-    expect(events).toHaveLength(3);
-  });
-
-  it("opens the playground for a fresh account", () => {
-    renderGetStarted("/console/");
-
-    expect(location.pathname).toBe("/console/start");
-    expect(screen.getByRole("heading", { level: 1, name: "Run your first agent" })).toBeTruthy();
-    expect(screen.getByText("GET STARTED · STEP 1 OF 3")).toBeTruthy();
-    // What an agent is, in the console's one wording (lib/agents.ts), its patterns in the short form.
-    expect(screen.getByText(
-      "An agent is a model with your instructions and tools. Each session is one conversation with it, with its own memory and files.",
-    )).toBeTruthy();
-    expect(screen.getByRole("button", { name: /^Talk to an agent/, expanded: true })).toBeTruthy();
-    expect(screen.getByRole("button", { name: /^Create an API key/ })).toBeTruthy();
-    expect(screen.getByRole("button", { name: /^Call an agent from code or MCP/ })).toBeTruthy();
-    // The composer starts empty; the starters are suggestions beside it, not something already typed.
-    const box = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Message" });
-    expect(box.value).toBe("");
-    expect(box.placeholder).toBe("Message the agent…");
-    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Send" }).disabled).toBe(true);
-    expect(screen.getByText("Send one of these, or write your own.")).toBeTruthy();
-    for (const starter of [firstMessage, "Write a haiku about agents that remember", "Tell me a fun fact about camels"]) {
-      expect(screen.getByRole<HTMLButtonElement>("button", { name: starter }).disabled).toBe(false);
-    }
-    expect(screen.getByRole("link", { name: /^Quickstart docs\b/ })).toBeTruthy();
-
-    for (const text of ["Durable agents, hosted", "Start building", "All starts", "What's next", "Balance is empty"]) {
-      expect(screen.queryByText(text)).toBeNull();
-    }
-  });
-
-  it("says out of credit in step 3 too, above its waiting line, since the code's run can't go through", () => {
-    renderGetStarted("/console/start?start=code", { balanceUsd: 0 });
-
-    const note = screen.getByText(
-      (_, element) => element?.tagName === "P"
-        && element.textContent === "You're out of credit. Add credit or use your own model key to run models.",
-    );
-    expect(note.compareDocumentPosition(screen.getByText("Waiting for a run from your code…")) & Node.DOCUMENT_POSITION_FOLLOWING)
-      .toBeTruthy();
-    expect(screen.getAllByRole("link", { name: "Add credit" })).toHaveLength(1);
-  });
-
-  it("turns Send and the suggestions off at $0, with the credit note as the reason", () => {
-    const fetchMock = vi.fn(async () => json({}));
-    vi.stubGlobal("fetch", fetchMock);
-    renderGetStarted("/console/start", { balanceUsd: 0 });
-
-    const addCredit = screen.getByRole("link", { name: "Add credit" });
-    const modelKey = screen.getByRole("link", { name: "use your own model key" });
-    expect(addCredit.getAttribute("href")).toBe("/console/settings/billing?add=credit");
-    expect(modelKey.getAttribute("href")).toBe("/console/models");
-    const note = screen.getByText(
-      (_, element) => element?.tagName === "P"
-        && element.textContent === "You're out of credit. Add credit or use your own model key to run models.",
-    );
-    expect(note.contains(addCredit)).toBe(true);
-    expect(note.contains(modelKey)).toBe(true);
-    // Step 1's note is the one place that says it.
-    expect(screen.getAllByRole("link", { name: "Add credit" })).toHaveLength(1);
-
-    // The composer is off too, and says what would turn it on.
-    const box = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Message" });
-    expect(box.disabled).toBe(true);
-    expect(box.placeholder).toBe("Add credit to send a message");
-    expect(box.getAttribute("aria-describedby")).toBe(note.id);
-    fireEvent.change(box, { target: { value: "Hello?" } });
-    const send = screen.getByRole<HTMLButtonElement>("button", { name: "Send" });
-    expect(send.disabled).toBe(true);
-    expect(send.getAttribute("aria-describedby")).toBe(note.id);
-    const starter = screen.getByRole<HTMLButtonElement>("button", { name: firstMessage });
-    expect(starter.disabled).toBe(true);
-    expect(starter.getAttribute("aria-describedby")).toBe(note.id);
-    // Enter can't send into a sure failure either.
-    fireEvent.keyDown(box, { key: "Enter" });
-    expect(fetchMock).not.toHaveBeenCalled();
-    expect(box.value).toBe("Hello?");
-  });
-
-  it.each([
-    { name: "starter credit", billing: { starterCreditUsd: 1, starterCreditModel: "azure/gpt-6-luna" }, note: null },
-    { name: "free credit for your own model key", billing: { infraCreditUsd: 5 }, note: "Add credit or use your own model key to run models." },
-  ])("still sends at $0 with $name", ({ billing, note }) => {
-    renderGetStarted("/console/start", { balanceUsd: 0, billing });
-
-    fireEvent.change(screen.getByRole("textbox", { name: "Message" }), { target: { value: "Hello?" } });
-    const send = screen.getByRole<HTMLButtonElement>("button", { name: "Send" });
-    expect(send.disabled).toBe(false);
-    expect(send.getAttribute("aria-describedby")).toBeNull();
-    expect(screen.getByRole<HTMLButtonElement>("button", { name: firstMessage }).disabled).toBe(false);
-    expect(screen.queryByText(/You're out of credit/)).toBeNull();
-    if (note) expect(screen.getByText((_, element) => element?.tagName === "P" && element.textContent === note)).toBeTruthy();
-    else expect(screen.queryByRole("link", { name: "Add credit" })).toBeNull();
-  });
-
-  it("sends with Enter, keeps Shift+Enter for a new line, and draws messages like the agent's chat", async () => {
-    const runsPath = "/console/v2/agents/agt_play/runs";
-    const fetchMock = vi.fn(async (path: string, init?: RequestInit) => {
-      const missing = noPlayground(path, init);
-      if (missing) return missing;
-      if (path === "/console/v2/agents/playground" && init?.method === "PUT") return json({ id: "agt_play" });
-      if (path === runsPath && init?.method === "POST") {
-        return json({ id: "run_1", status: "completed", text: "Hi.", usage: { costUsd: 0 }, error: null });
-      }
-      throw new Error(`Unexpected request: ${init?.method} ${path}`);
-    });
-    vi.stubGlobal("fetch", fetchMock);
-    renderGetStarted("/console/start");
-
-    const box = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Message" });
-    fireEvent.change(box, { target: { value: "First line" } });
-    fireEvent.keyDown(box, { key: "Enter", shiftKey: true });
-    expect(fetchMock).not.toHaveBeenCalled();
-    fireEvent.keyDown(box, { key: "Enter" });
-
-    expect(await screen.findByText("Hi.")).toBeTruthy();
-    expect(box.value).toBe("");
-    const runCall = fetchMock.mock.calls.find(([path]) => path === runsPath);
-    expect(JSON.parse(String(runCall?.[1]?.body))).toEqual({ prompt: "First line", wait: true });
-    // The user's message is the chat's bubble: no "You" label above it.
-    const bubble = screen.getByText("First line").parentElement!;
-    expect(bubble.className).toContain("bg-muted");
-    expect(bubble.textContent).toBe("First line");
-    expect(screen.queryByText("You")).toBeNull();
-    // Once something is said, the starters give way to the follow-up.
-    expect(screen.queryByRole("button", { name: "Write a haiku about agents that remember" })).toBeNull();
-    expect(screen.getByRole("button", { name: "What did I just ask you?" })).toBeTruthy();
-  });
-
-  it("sends the starter message and shows the formatted reply, cost, and follow-up", async () => {
-    const playgroundPath = "/console/v2/agents/playground";
-    const runsPath = "/console/v2/agents/agt_play/runs";
-    const run: RunRecord = {
-      id: "run_1",
-      agentId: "agt_play",
-      idempotencyKey: null,
-      startedAt: NOW - 100,
-      endedAt: NOW,
-      status: "completed",
-      text: "I'm an **agent**.",
-      output: null,
-      batchedInto: null,
-      inputs: [],
-      toolCalls: [],
-      filesChanged: [],
-      usage: { inputTokens: 1, outputTokens: 1, costUsd: 0.0021, vmMs: 0 },
-      error: null,
-    };
-    const fetchMock = vi.fn(async (path: string, init?: RequestInit) => {
-      const missing = noPlayground(path, init);
-      if (missing) return missing;
-      if (path === playgroundPath && init?.method === "PUT") return json({ id: "agt_play" });
-      if (path === runsPath && init?.method === "POST") return json(run);
-      throw new Error(`Unexpected request: ${init?.method} ${path}`);
-    });
-    vi.stubGlobal("fetch", fetchMock);
-    const { container, reload, reloadBilling } = renderGetStarted("/console/start");
-
-    // One click on a suggestion sends it.
-    fireEvent.click(screen.getByRole("button", { name: firstMessage }));
-
-    expect(await screen.findByText("agent", { selector: "strong" })).toBeTruthy();
-    expect(container.textContent).toContain("This reply cost $0.0021. $5.00 of credit left.");
-    expect(screen.getByRole("button", { name: "What did I just ask you?" })).toBeTruthy();
-    expect(screen.getByText("This session remembers. Try a follow-up.")).toBeTruthy();
-    expect(reload).toHaveBeenCalled();
-    // The reply was charged: the sidebar's credit reads again.
-    expect(reloadBilling).toHaveBeenCalledTimes(1);
-    const createCall = fetchMock.mock.calls.find(([path, init]) => path === playgroundPath && init?.method === "PUT");
-    expect(JSON.parse(String(createCall?.[1]?.body)).builtins).toEqual([]);
-    const runCall = fetchMock.mock.calls.find(([path]) => path === runsPath);
-    expect(JSON.parse(String(runCall?.[1]?.body))).toEqual({ prompt: firstMessage, wait: true });
-  });
-
-  it("records message kinds, ordinals and reply codes without any conversation or error text", async () => {
-    const runs = [
-      json({ status: "completed", text: "Private reply" }),
-      json({ status: "failed", error: { code: "insufficient_credits", message: "Private failure" } }),
-      json({ error: { code: "Not an ID", message: "Private failure" } }, 500),
-    ];
-    vi.stubGlobal("fetch", async (path: string) => path.endsWith("/runs") ? runs.shift() : json({ id: "agt_play" }));
-    const { events, actions } = captureOnboarding();
-    renderGetStarted("/console/start");
-    fireEvent.click(screen.getByRole("button", { name: firstMessage }));
-    vi.setSystemTime(NOW + 1000);
-    fireEvent.click(await screen.findByRole("button", { name: "What did I just ask you?" }));
-    await screen.findByText(/out of credit/);
-    vi.setSystemTime(NOW + 2000);
-    const box = screen.getByRole("textbox", { name: "Message" });
-    fireEvent.change(box, { target: { value: "Private question" } });
-    fireEvent.keyDown(box, { key: "Enter" });
-    await screen.findByText(/Private failure/);
-    expect(actions("playground_message")).toEqual(["starter_1", "follow_up", "typed"]);
-    expect(events.filter(e => e.target === "playground_message").map(e => e.value)).toEqual([1, 2, 3]);
-    expect(actions("playground_reply")).toEqual(["ok", "insufficient_credits", "error"]);
-    expect(JSON.stringify(events)).not.toMatch(/Private|Not an ID|Explain what|What did I/);
-  });
-
-  it("sends to an existing playground the agent list missed, without replacing its setup (#1453)", async () => {
-    // The list holds the 200 most recently active agents: a customized playground older than them isn't in it.
-    const newer = Array.from({ length: 200 }, (_, i) => agent(`agent-${i}`, NOW - 1_000, NOW - i));
-    const runsPath = "/console/v2/agents/agt_custom/runs";
-    const fetchMock = vi.fn(async (path: string, init?: RequestInit) => {
-      if (path === "/console/v2/agents/playground" && (init?.method ?? "GET") === "GET") {
-        return json({ id: "agt_custom", key: "playground", instructions: "Answer as a pirate.", builtins: ["bash"] });
-      }
-      if (path === runsPath && init?.method === "POST") {
-        return json({ id: "run_1", status: "completed", text: "Arr.", usage: { costUsd: 0 }, error: null });
-      }
-      throw new Error(`Unexpected request: ${init?.method} ${path}`);
-    });
-    vi.stubGlobal("fetch", fetchMock);
-    renderGetStarted("/console/start", { agentList: newer });
-
-    fireEvent.click(screen.getByRole("button", { name: firstMessage }));
-    expect(await screen.findByText("Arr.")).toBeTruthy();
-    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "PUT")).toEqual([]);
-    expect(fetchMock.mock.calls.some(([path, init]) => path === runsPath && init?.method === "POST")).toBe(true);
-  });
-
-  it("shows a failed playground lookup instead of setting it up again (#1453)", async () => {
-    const fetchMock = vi.fn(async (path: string, init?: RequestInit) => {
-      if (path === "/console/v2/agents/playground" && (init?.method ?? "GET") === "GET") {
-        return json({ error: { code: "internal_error", message: "Try again" } }, 503);
-      }
-      throw new Error(`Unexpected request: ${init?.method} ${path}`);
-    });
-    vi.stubGlobal("fetch", fetchMock);
-    renderGetStarted("/console/start");
-
-    fireEvent.click(screen.getByRole("button", { name: firstMessage }));
-    expect(await screen.findByText("The agent couldn't answer: Try again")).toBeTruthy();
-    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "PUT")).toEqual([]);
-  });
-
-  it("sets the playground up once when two first messages race (#1453)", async () => {
-    let answer!: () => void;
-    const held = new Promise<void>(resolve => { answer = resolve; });
-    const fetchMock = vi.fn(async (path: string, init?: RequestInit) => {
-      if (path !== "/console/v2/agents/playground") throw new Error(`Unexpected request: ${init?.method} ${path}`);
-      if ((init?.method ?? "GET") === "GET") {
-        await held;
-        return json({ error: { code: "agent_not_found", message: "Agent 'playground' not found" } }, 404);
-      }
-      return json({ id: "agt_play" });
-    });
-    vi.stubGlobal("fetch", fetchMock);
-    const first = resolvePlayground();
-    const second = resolvePlayground();
-    answer();
-    expect(await Promise.all([first, second])).toEqual(["agt_play", "agt_play"]);
-    expect(fetchMock.mock.calls.map(([, init]) => init?.method ?? "GET")).toEqual(["GET", "PUT"]);
-    const put = JSON.parse(String(fetchMock.mock.calls[1]![1]!.body));
-    expect(put).toEqual({ instructions: PLAYGROUND_INSTRUCTIONS, builtins: [] });
   });
 
   it("creates the Quickstart key in one click and fills it into the curl snippet", async () => {
     const user = userEvent.setup();
     const fetchMock = vi.fn(async (path: string, init?: RequestInit) => {
       if (path === "/console/v2/tokens" && init?.method === "POST") return json({ token: quickstartKey });
-      throw new Error(`Unexpected request: ${init?.method} ${path}`);
+      return json({}, 404);
     });
     vi.stubGlobal("fetch", fetchMock);
     const { events, actions } = captureOnboarding();
-    renderGetStarted("/console/start", { doneSteps: ["try"] });
+    renderGetStarted("/console/start?step=code");
+    await screen.findByRole("button", { name: "Create API key" });
 
     expect(screen.getByRole("button", { name: /^Create an API key/, expanded: true })).toBeTruthy();
     expect(screen.queryByRole("textbox")).toBeNull();
-    // The first-key moment wears the brand's pixel button.
     const create = screen.getByRole("button", { name: "Create API key" });
-    expect(create.style.fontFamily).toContain("Silkscreen");
-    expect(create.className).toContain("h-10");
+    expect(create.getAttribute("data-size")).toBe("lg");
     fireEvent.click(create);
 
     expect(await screen.findByText("SHOWN ONCE")).toBeTruthy();
@@ -823,8 +376,9 @@ describe("Get started page", () => {
     expect(screen.getByText(quickstartKey)).toBeTruthy();
     expect(screen.getByRole("button", { name: "Copy" })).toBeTruthy();
     expect(screen.getByText("Keep it on your server, never in a browser or app.", { exact: false })).toBeTruthy();
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({ name: "Quickstart" });
+    const writes = fetchMock.mock.calls.filter(([, init]) => init?.method === "POST");
+    expect(writes).toHaveLength(1);
+    expect(JSON.parse(String(writes[0][1]?.body))).toEqual({ name: "Quickstart" });
 
     // Continue is the secondary action; Copy is the step's one primary.
     const next = screen.getByRole("button", { name: "Continue" });
@@ -838,31 +392,33 @@ describe("Get started page", () => {
     await user.click(screen.getByRole("button", { name: "Copy code" }));
     expect(actions("snippet_copied")).toEqual(["curl"]);
     expect(events.map(e => [e.target, e.option])).toEqual([
-      ["get_started", "start"], ["key", "auto"], ["api_key_created", undefined], ["code", "next"], ["snippet_copied", "curl"],
+      ["get_started", "start"], ["code", undefined], ["key", "auto"], ["api_key_created", undefined], ["code", "next"], ["snippet_copied", "curl"],
     ]);
     expect(JSON.stringify(events)).not.toContain(quickstartKey);
+    expect(setupRuns().success).toBeUndefined();
   });
 
-  it("reports only a valid error code on key creation failure", async () => {
-    vi.stubGlobal("fetch", async () => json({ error: { code: "scope_denied", message: "No access" } }, 403));
-    const { actions, events } = captureOnboarding();
-    renderGetStarted("/console/start", { doneSteps: ["try"] });
-    fireEvent.click(screen.getByRole("button", { name: "Create API key" }));
-    await screen.findByText("No access");
-    expect(actions("api_key_error")).toEqual(["scope_denied"]);
-    expect(JSON.stringify(events)).not.toContain("No access");
-  });
+  it.each([["scope_denied", "scope_denied"], ["private_account", "other"]])(
+    "only reports known codes on key creation failure (%s)", async (code, option) => {
+      vi.stubGlobal("fetch", async () => json({ error: { code, message: "No access" } }, 403));
+      const { actions, events } = captureOnboarding();
+      renderGetStarted("/console/start?step=code");
+      await screen.findByRole("button", { name: "Create API key" });
+      fireEvent.click(screen.getByRole("button", { name: "Create API key" }));
+      await screen.findByText("No access");
+      expect(actions("api_key_error")).toEqual([option]);
+      expect(JSON.stringify(events)).not.toContain("private_account");
+      expect(JSON.stringify(events)).not.toContain("No access");
+    },
+  );
 
-  it("keeps Use a key I already have at the pixel button's height", () => {
+  it("keeps the existing-key action beside key creation and opens code on demand", async () => {
     const { actions } = captureOnboarding();
-    renderGetStarted("/console/start", {
-      doneSteps: ["try"],
-      tokenList: [{ id: "tok_1", name: "Production", prefix: "cr_live_x", createdAt: NOW } as ApiToken],
-    });
-
+    renderGetStarted("/console/start?step=code", [{ id: "tok_1", name: "Production", createdAt: NOW } as ApiToken]);
+    fireEvent.click(await screen.findByRole("button", { name: /^Create an API key/ }));
     const create = screen.getByRole("button", { name: "Create API key" });
     const existing = screen.getByRole("button", { name: "Use a key I already have" });
-    expect(create.className).toContain("h-10");
+    expect(create.getAttribute("data-size")).toBe("lg");
     expect(existing.getAttribute("data-size")).toBe("lg");
     fireEvent.click(existing);
     expect(actions("use_existing_key")).toHaveLength(1);
@@ -872,7 +428,8 @@ describe("Get started page", () => {
   it("opens the MCP tab from the key step and copies each client's command or URL", async () => {
     const user = userEvent.setup();
     const { actions } = captureOnboarding();
-    renderGetStarted("/console/start", { doneSteps: ["try"] });
+    renderGetStarted("/console/start?step=code");
+    await screen.findByRole("button", { name: "Create API key" });
     expect(screen.getByRole("button", { name: /^Create an API key/, expanded: true })).toBeTruthy();
     await user.click(screen.getByRole("button", { name: "Connect MCP instead" }));
 
@@ -929,6 +486,7 @@ describe("Get started page", () => {
     const user = userEvent.setup();
     const { actions } = captureOnboarding();
     renderGetStarted("/console/start?start=code");
+    await screen.findByRole("tab", { name: "curl" });
 
     const line = "With \"wait\": false the call returns at once, and the reply comes by webhook or when you read the run.";
     const isLine = (_: string, element: Element | null) => element?.tagName === "P" && element.textContent === line;
@@ -946,9 +504,6 @@ describe("Get started page", () => {
       await user.click(row.getByRole("button", { name: `Copy ${name} baseURL` }));
       expect(await navigator.clipboard.readText()).toBe(url);
     }
-    const quickstart = screen.getByRole("link", { name: /^Quickstart docs\b/ });
-    expect(quickstart.closest('[data-slot="accordion"]')).toBeNull();
-
     const sdkLine = () => screen.getByText((_, element) => element?.tagName === "P" && !!element.textContent?.startsWith("There's an SDK too"));
     expect(screen.queryByText(/There's an SDK too/)).toBeNull();
     fireEvent.click(screen.getByRole("tab", { name: "TypeScript" }));
@@ -969,10 +524,11 @@ describe("Get started page", () => {
     }
   });
 
-  it("opens the code step directly from ?start=code and shows curl by default", () => {
+  it("opens the code step directly from ?start=code and shows curl by default", async () => {
     renderGetStarted("/console/start?start=code");
+    await screen.findByRole("tab", { name: "curl" });
 
-    expect(screen.getByRole("button", { name: /^Talk to an agent/, expanded: false })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /^Create an API key/, expanded: false })).toBeTruthy();
     expect(screen.getByRole("button", { name: /^Call an agent from code or MCP/, expanded: true })).toBeTruthy();
     expect(screen.getByRole("tab", { name: "curl", selected: true })).toBeTruthy();
     expect(screen.getByRole("tab", { name: "TypeScript" })).toBeTruthy();
@@ -982,7 +538,7 @@ describe("Get started page", () => {
     expect(code).not.toContain("jq");
     expect(code?.endsWith("-w '\\n'")).toBe(true);
     expect(screen.getByText("Paste it into a terminal — nothing to install.")).toBeTruthy();
-    expect(screen.getByText("Create a key in step 2 and it's filled in here.")).toBeTruthy();
+    expect(screen.getByText("Create a key in step 1 and it's filled in here.")).toBeTruthy();
   });
 
   it.each(["curl", "typescript", "python"] as const)("keeps the %s snippet within 12 lines with or without a key", language => {
@@ -1018,127 +574,4 @@ describe("Get started page", () => {
     expect(location.pathname).toBe("/console/");
   });
 
-  it("celebrates a code step finished in this session: the result, one primary action, and three quiet links", async () => {
-    const firstAgent = agent("my-first-agent", NOW - 10_000, NOW);
-    const historyPath = `/console/v2/agents/${firstAgent.id}/history?before=latest&limit=6`;
-    vi.stubGlobal("fetch", vi.fn(async (path: string, init?: RequestInit) => {
-      if (path !== historyPath || init?.method !== "GET") throw new Error(`Unexpected request: ${init?.method} ${path}`);
-      return json({
-        messages: [{ seq: 2, runId: "run_1", role: "assistant", content: { text: "Hello there." }, tokensEst: 1, createdAt: 1 }],
-      });
-    }));
-    const { actions, events } = captureOnboarding();
-    renderGetStarted("/console/start", { doneSteps: ["try", "key", "code"], agentList: [firstAgent], live: true });
-
-    expect(screen.getByText("YOU'RE SET UP")).toBeTruthy();
-    expect(screen.getByRole("heading", { level: 1, name: "Your agent is live" })).toBeTruthy();
-    expect(screen.getByText("Its memory and files stay in the session, so the next run picks up where this one left off.")).toBeTruthy();
-    expect(screen.getByRole("status").textContent).toContain("Your code ran the session my-first-agent");
-    expect(await screen.findByText("Hello there.")).toBeTruthy();
-    const open = screen.getByRole("link", { name: "Open session" });
-    expect(open.getAttribute("href")).toBe(`/console/sessions/${firstAgent.id}`);
-    expect(open.getAttribute("data-variant") ?? open.className).not.toContain("outline");
-
-    const next = within(screen.getByRole("region", { name: "Next" }));
-    // Built-ins are turned on in the agent's own Settings; MCP servers and your own API come from code.
-    expect(next.getByRole("link", { name: "Give it tools" }).getAttribute("href")).toBe(`/console/sessions/${firstAgent.id}/settings`);
-    expect(next.getByText(": web search and other built-ins in its session's settings, or your own API and MCP servers from code")).toBeTruthy();
-    expect(next.getByRole("link", { name: /^Tools docs\b/ }).getAttribute("href")).toBe("https://camelai.com/docs/camelrun/tools");
-    expect(next.queryByRole("link", { name: /definitions/i })).toBeNull();
-    expect(next.getByRole("link", { name: "Connect Telegram, Slack or email" }).getAttribute("href")).toBe("/console/integrations/channels");
-    expect(next.getByRole("link", { name: "Watch it run" }).getAttribute("href")).toBe("/console/overview");
-    expect(screen.queryByRole("link", { name: "Go to Overview" })).toBeNull();
-    expect(screen.getAllByRole("link").filter(link => link.className.includes("bg-primary"))).toHaveLength(1);
-    expect(screen.queryByRole("button", { name: "Skip setup" })).toBeNull();
-    for (const name of ["Give it tools", "Connect Telegram, Slack or email", "Watch it run", "Open session"]) {
-      fireEvent.click(screen.getByRole("link", { name }));
-    }
-    expect(actions("next_link")).toEqual(["tools", "channels", "overview", "open_agent"]);
-    expect(events.filter(e => e.type === "view").map(e => e.target)).toEqual(["get_started", "setup_done"]);
-  });
-
-  it("reads the credit again when step 3 goes from waiting to done, and not before", () => {
-    const firstAgent = agent("my-first-agent", NOW - 10_000, NOW);
-    vi.stubGlobal("fetch", vi.fn(async () => json({ messages: [] })));
-    const { reloadBilling, update } = renderGetStarted("/console/start?start=code", { doneSteps: ["try", "key"], agentList: [firstAgent] });
-
-    expect(reloadBilling).not.toHaveBeenCalled();
-    update(["try", "key"]);
-    expect(reloadBilling).not.toHaveBeenCalled();
-    // The code's run landed: the sidebar's credit is read again, once.
-    update(["try", "key", "code"]);
-    expect(reloadBilling).toHaveBeenCalledTimes(1);
-    update(["try", "key", "code"]);
-    expect(reloadBilling).toHaveBeenCalledTimes(1);
-  });
-
-  it("doesn't read the credit again for steps that were already done", () => {
-    const { reloadBilling, update } = renderGetStarted("/console/start", { doneSteps: ["try", "key", "code"] });
-    update(["try", "key", "code"]);
-    expect(reloadBilling).not.toHaveBeenCalled();
-  });
-
-  it("tells a finished account it's set up in the band, without the celebration or a second line", () => {
-    const supportBot = agent("support-bot", NOW - 48 * HOUR, NOW - HOUR);
-    renderGetStarted("/console/start", { doneSteps: ["try", "key", "code"], agentList: [supportBot] });
-
-    expect(screen.getByText("YOU'RE SET UP")).toBeTruthy();
-    expect(screen.getByRole("heading", { level: 1, name: "Every step is done" })).toBeTruthy();
-    expect(screen.getByText("Open a step to go through it again.")).toBeTruthy();
-    expect(screen.queryByText("Run your first agent")).toBeNull();
-    expect(screen.queryByText(/^GET STARTED/)).toBeNull();
-    expect(screen.queryByRole("status")).toBeNull();
-    expect(screen.queryByText("Your agent is live")).toBeNull();
-    for (const step of ["Talk to an agent", "Create an API key", "Call an agent from code or MCP"]) {
-      expect(screen.getByRole("button", { name: new RegExp(`^${step} \\(done\\)`), expanded: false })).toBeTruthy();
-    }
-    const keyStep = screen.getByRole("button", { name: /^Create an API key/ });
-    expect(within(keyStep).getByText("Not needed — connected over MCP.")).toBeTruthy();
-    expect(screen.getByText("support-bot").parentElement?.textContent).toBe("The latest run was in the session support-bot.");
-    expect(screen.queryByRole("button", { name: "Skip setup" })).toBeNull();
-    expect(screen.getByRole("link", { name: /^Quickstart docs\b/ })).toBeTruthy();
-  });
-
-  it("brings back the playground's last exchange when step 1 opens again", async () => {
-    const playground = agent("playground", NOW - 10_000, NOW);
-    const historyPath = `/console/v2/agents/${playground.id}/history?before=latest&limit=10`;
-    const fetchMock = vi.fn(async (path: string) => {
-      if (path !== historyPath) throw new Error(`Unexpected request: ${path}`);
-      return json({
-        messages: [
-          { seq: 1, runId: "run_1", role: "user", content: { text: "Say hello." }, tokensEst: 1, createdAt: 1 },
-          { seq: 2, runId: "run_1", role: "assistant", content: { text: "Hello from **the playground**." }, tokensEst: 1, createdAt: 2 },
-        ],
-      });
-    });
-    vi.stubGlobal("fetch", fetchMock);
-    renderGetStarted("/console/start", { doneSteps: ["try"], agentList: [playground] });
-
-    // Step 2 is the current one; step 1 opens on request and reads the history once.
-    expect(fetchMock).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: /^Talk to an agent/ }));
-    expect(await screen.findByText("the playground", { selector: "strong" })).toBeTruthy();
-    expect(screen.getByText("Say hello.")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "What did I just ask you?" })).toBeTruthy();
-    expect(screen.getByRole("link", { name: "Open the full chat" }).getAttribute("href")).toBe(`/console/sessions/${playground.id}`);
-    expect(screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Message" }).value).toBe("");
-
-    // Closing and reopening step 1 keeps the conversation without reading it again.
-    fireEvent.click(screen.getByRole("button", { name: /^Talk to an agent/ }));
-    fireEvent.click(screen.getByRole("button", { name: /^Talk to an agent/ }));
-    expect(await screen.findByText("Say hello.")).toBeTruthy();
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-  });
-
-  it("pairs the last reply with the message that asked for it", () => {
-    const message = (seq: number, role: "user" | "assistant" | "tool", text?: string) =>
-      ({ seq, runId: null, role, content: text === undefined ? {} : { text }, tokensEst: 1, createdAt: seq });
-    expect(lastExchange([
-      message(1, "user", "First"), message(2, "assistant", "One"),
-      message(3, "user", "Second"), message(4, "assistant", "Thinking"), message(5, "tool"), message(6, "assistant", "Two"),
-      message(7, "user", "Third, not answered yet"),
-    ])).toEqual({ id: 3, prompt: "Second", reply: "Two" });
-    expect(lastExchange([message(1, "user", "Only a question")])).toBeUndefined();
-    expect(lastExchange([])).toBeUndefined();
-  });
 });

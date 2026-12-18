@@ -1,10 +1,11 @@
-import { cleanup, render, screen, within } from "@testing-library/react";
+import { act, cleanup, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import { SidebarContent } from "../web/components/app-sidebar";
 import { MainNav, MAIN_NAV } from "../web/components/main-nav";
 import { SettingsNav } from "../web/components/console-nav";
 import { BUILD_NAV, SETTINGS_ITEM, SETTINGS_NAV, documentTitle, inviteToken, redirectFor, routeFor, type Route } from "../web/lib/nav";
-import { codeSteps } from "../web/lib/onboarding";
+import { setSetupAccount } from "../web/lib/onboarding";
+import { recordHelper, watchJob } from "../web/lib/setup-jobs";
 
 afterEach(() => cleanup());
 
@@ -173,19 +174,25 @@ describe("v2 console navigation", () => {
     expect(nav.getAllByRole("link").map(link => link.textContent)).toEqual(["Billing", "Account"]);
   });
 
-  it("shows Get started's progress card with the next step's short label, and hides it once every step is done", () => {
+  it("shows the next action before and after a demo, then hides the setup card on completion", () => {
     const me = { tenantId: "tnt_1", tenant: "northwind", name: "Maya Okafor", balanceUsd: 5, tier: "free", busyAgents: { active: 0, limit: 2 } };
-    const steps = (done: string[]) => codeSteps({}).map(step => ({ ...step, done: done.includes(step.id) }));
+    setSetupAccount("nav");
     const props = { route: routeFor("agents"), me, overviewTo: "overview", starting: false };
 
-    const open = render(<SidebarContent {...props} setup={steps(["try", "key"])} />);
+    const open = render(<SidebarContent {...props} setup />);
     const card = screen.getByRole("link", { name: /^Get started/ });
     expect(card.getAttribute("href")).toBe("/console/start");
-    expect(card.textContent).toContain("2/3");
-    expect(card.textContent).toContain("Next: Call it from code");
+    expect(card.textContent).toContain("Next: your first agent");
+    act(() => recordHelper("agt_demo", true));
+    expect(card.textContent).toContain("Next: build your own");
+    act(() => watchJob("agt_demo", "guide", "code"));
+    expect(card.textContent).toContain("Next: build your own");
+    act(() => watchJob("agt_built", "first", "website"));
+    expect(card.textContent).toContain("First job running");
+    expect(card.textContent).not.toContain("Next:");
     open.unmount();
 
-    render(<SidebarContent {...props} setup={steps(["try", "key", "code"])} />);
+    render(<SidebarContent {...props} setup={false} />);
     expect(screen.queryByText(/^Next:/)).toBeNull();
   });
 });

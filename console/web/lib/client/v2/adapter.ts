@@ -3,7 +3,7 @@ import { HEAD_LIMIT, useAgentIndex, type AgentIndexState } from "../../agent-ind
 import { ApiError, type RunLimitsConfig } from "../../api";
 import { SQL_MAX_LIMIT, SQL_MAX_QUERY_CHARS } from "../../../../../v2/shared/observability";
 import { request } from "../adapter-request";
-import type { ConsoleApi } from "../adapter";
+import { messageBody, type ConsoleApi } from "../adapter";
 import { budgetDays } from "../budget-days";
 import { cancelReplay, getReplay, postReplay } from "../replay-view";
 import type {
@@ -625,8 +625,8 @@ async function cancelRun(sessionId: string, runId: string) {
   return sparseSessionRun(await request<Wire.RunRecord>(cancelPath(sessionId, runId), undefined, { method: "POST" }));
 }
 
-async function sendMessage(sessionId: string, text: string, files?: AttachedFile[], { whileRunning }: SendMessageOptions = {}) {
-  const body: Wire.StartRun = { prompt: text, wait: false, ...(files?.length && { files }), ...(whileRunning && { whileRunning }) };
+async function sendMessage(sessionId: string, text: string, files?: AttachedFile[], options?: SendMessageOptions) {
+  const body: Wire.StartRun = messageBody(text, files, options);
   return sparseSessionRun(await request<Wire.RunRecord>(agentPath(sessionId, "runs"), undefined, { body }));
 }
 

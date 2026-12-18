@@ -83,7 +83,8 @@ export async function api<T = any>(
   if (!response.ok) {
     const errObj = value?.error;
     // A rate limit says when to try again in its body (`retryAfterSeconds`, auth routes) or in Retry-After.
-    const retry = Number(errObj?.retryAfterSeconds ?? value?.retryAfterSeconds ?? response.headers.get("Retry-After"));
+    const delay = errObj?.retryAfterSeconds ?? value?.retryAfterSeconds ?? response.headers.get("Retry-After");
+    const retry = Number.isNaN(Number(delay)) ? (Date.parse(delay) - Date.now()) / 1000 : Number(delay);
     const message = typeof errObj === "string"
       ? errObj
       : typeof errObj?.message === "string"

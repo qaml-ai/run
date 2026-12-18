@@ -2,7 +2,7 @@ import { requireWarehouseTime } from "../warehouse-time";
 import { ApiError } from "../../api";
 import { SQL_MAX_LIMIT, SQL_MAX_QUERY_CHARS } from "../sql-limits";
 import { request } from "../adapter-request";
-import type { ConsoleApi } from "../adapter";
+import { messageBody, type ConsoleApi } from "../adapter";
 import { budgetDays } from "../budget-days";
 import { cancelReplay, getReplay, postReplay } from "../replay-view";
 import type {
@@ -612,8 +612,8 @@ async function cancelRun(sessionId: string, runId: string) {
   return sessionRun(await request<Wire.RunRecord>(cancelPath(sessionId, runId), undefined, { method: "POST" }));
 }
 
-async function sendMessage(sessionId: string, text: string, files?: AttachedFile[], { whileRunning }: SendMessageOptions = {}) {
-  const body: Wire.SendMessage = { prompt: text, wait: false, ...(files?.length && { files }), ...(whileRunning && { whileRunning }) };
+async function sendMessage(sessionId: string, text: string, files?: AttachedFile[], options?: SendMessageOptions) {
+  const body: Wire.SendMessage = messageBody(text, files, options);
   return sessionRun(await request<Wire.RunRecord>(sessionPath(sessionId, "messages"), undefined, { body }));
 }
 

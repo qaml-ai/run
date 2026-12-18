@@ -1,7 +1,7 @@
 import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
-  HEAD_LIMIT, WALK_LIMIT, WALK_REFRESH_MS, reloadAgentIndex, resetAgentIndex,
+  HEAD_LIMIT, WALK_LIMIT, WALK_REFRESH_MS, onAgentIndexRead, reloadAgentIndex, resetAgentIndex,
   setAgentIndexAccount, useAgentIndex,
 } from "@/lib/agent-index";
 import type { AgentSummary } from "@/lib/api";
@@ -317,14 +317,19 @@ it("skips redundant notifications on unchanged head polls and still clears head 
   await settle();
   const settledRenders = renders;
   const firstAgentsRef = result.current.agents;
+  const checkJobs = vi.fn();
+  const unsubscribe = onAgentIndexRead(checkJobs);
 
   await advance(30_000);
   expect(fetch).toHaveBeenCalledTimes(4);
+  expect(checkJobs).toHaveBeenCalledTimes(3);
+  unsubscribe();
   expect(renders).toBe(settledRenders);
   expect(result.current.agents).toBe(firstAgentsRef);
 
   fetch.mockImplementationOnce(() => json({ agents: [agent(2), ...stable] }));
   await advance(10_000);
+  expect(checkJobs).toHaveBeenCalledTimes(3);
   expect(renders).toBe(settledRenders + 1);
   expect(result.current.agents?.map(row => row.id)).toEqual(["agt_0000", "agt_0001", "agt_0002"]);
 
