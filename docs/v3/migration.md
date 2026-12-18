@@ -9,6 +9,7 @@ agents and sessions. A simple path prefix replacement would target the wrong obj
 | Definition at `/v2/definitions/{slug}` | Agent at `/v3/agents/{idOrSlug}` |
 | Agent at `/v2/agents/{idOrKey}` | Session at `/v3/sessions/{idOrKey}` |
 | `PUT /v2/definitions/help` | `POST /v3/agents` with `slug: "help"` to create. Use `PUT` to replace or `PATCH` to edit the agent. |
+| Copy a definition with its secrets | Pass `secretsFrom` on agent creation, replacement or update. See [Copy an agent with its secrets](README.md#copy-an-agent-with-its-secrets). |
 | `PUT /v2/agents/ticket-41` with `definition: "help"` | `POST /v3/sessions` with `{"key":"ticket-41","agent":"help"}` to create |
 | `POST /v2/agents/ticket-41/runs` | `POST /v3/sessions/ticket-41/runs` or `/messages` |
 | Run's `agentId` | `sessionId` with the same `agt_` ID |
@@ -55,7 +56,6 @@ Some administrative calls require a tenant key.
 | Job | Where to do it |
 | --- | --- |
 | Change an existing session's instructions, tools or MCP servers | `PUT /v2/agents/{key}`. V3 can edit agent defaults and change a session's model or spend limit. |
-| Duplicate an agent with its secret values | Send the copied configuration to `PUT /v2/definitions/{newSlug}?secretsFrom={sourceSlug}` to restore redacted values. |
 | Upload new content for a run | Ensure the session repo in v3, then `POST /v2/repos/{repoId}/write`. For large files, first `PUT /v2/repos/{repoId}/blobs/{hash}`. Pass the committed path, commit hash and content type in v3 `files`. |
 | Manage repos and camelFS files | `/v2/repos` and `/v2/repos/{repoId}` with `/ls`, `/files`, `/grep`, `/write`, `/refs`, `/history`, `/diff`, `/restore` or `/fork`. |
 | Start, list, inspect, resume or cancel workflows | POST or GET `/v2/agents/{key}/workflows`, GET `/v2/agents/{key}/workflows/{id}`, POST to its `/resume` or `/cancel`. Use `POST /v2/workflows/validate` for validation. V3 schedules can still target workflows. |
@@ -99,7 +99,7 @@ Native session runs use the workspace references above.
 
 ## Switch one client at a time
 
-These entry points require packages built from this branch. Until 2.1.0 is
+These entry points require packages built from source. Until 2.1.0 is
 published, `npm install` gets v2-only `@camelai/run` and `@camelai/camelrun`
 (2.0.1), and `pip install camelai-run` gets v2-only 2.0.0.
 

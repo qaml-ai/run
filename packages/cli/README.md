@@ -24,7 +24,7 @@ Output is JSON when stdout is not a terminal (or with `--json`; `stream --json` 
 
 ## Opt in to v3
 
-Build from this branch for v3. Until 2.1.0 is published,
+Build from source for v3. Until 2.1.0 is published,
 `npm install @camelai/camelrun` installs the v2-only release (2.0.1).
 
 Put `v3` first. Each [hosted v3 MCP tool](https://github.com/qaml-ai/run/blob/main/docs/v3/cli-parity.md)
