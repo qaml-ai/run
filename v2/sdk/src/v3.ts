@@ -125,6 +125,8 @@ export interface SlotHistory {
 
 type Query = Record<string, string | number | boolean | undefined>;
 type JsonObject = Record<string, unknown>;
+type AgentWriteOptions = { secretsFrom?: string };
+
 export interface RequestOptions {
   params?: Record<string, string>;
   query?: Query;
@@ -183,11 +185,14 @@ export class CamelRunV3 {
   }
 
   readonly agents = {
-    create: (body: DefinitionConfig & { slug: string }) => this.request<Agent>("create_agent", { body }),
+    create: (body: DefinitionConfig & { slug: string }, query?: AgentWriteOptions) =>
+      this.request<Agent>("create_agent", { query, body }),
     list: () => this.request<{ agents: Agent[] }>("list_agents"),
     get: (agent: string) => this.request<Agent>("get_agent", { params: { agent } }),
-    replace: (agent: string, body: DefinitionConfig) => this.request<Agent>("replace_agent", { params: { agent }, body }),
-    update: (agent: string, body: DefinitionConfig) => this.request<Agent>("update_agent", { params: { agent }, body }),
+    replace: (agent: string, body: DefinitionConfig, query?: AgentWriteOptions) =>
+      this.request<Agent>("replace_agent", { query, params: { agent }, body }),
+    update: (agent: string, body: DefinitionConfig, query?: AgentWriteOptions) =>
+      this.request<Agent>("update_agent", { query, params: { agent }, body }),
     delete: (agent: string) => this.request<{ deleted: boolean }>("delete_agent", { params: { agent } }),
   };
 

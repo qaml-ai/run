@@ -86,6 +86,30 @@ keeps the ID, slug, defaults and config revision (`updatedAt`). `PUT` replaces t
 keeps its sessions and their original agent ID. Recreating the slug gives the new
 agent a different ID.
 
+### Copy an agent with its secrets
+
+Submit the redacted `config` from a read and specify the source agent ID or slug in
+the `secretsFrom` query parameter. REST rejects `secretsFrom` in the JSON body,
+including inside `config`. For example, use `POST /v3/agents?secretsFrom=help`
+with a new slug and the copied defaults. The CLI equivalent is
+
+```sh
+camelrun v3 agents get help --json | jq '.config' > defaults.json
+camelrun v3 agents create --slug help-copy --config defaults.json --secrets-from help
+```
+
+`PUT` and `PATCH /v3/agents/{agent}` also accept this parameter. Only submitted
+`***` placeholders are filled, first from the destination and then from the source
+in the same tenant. MCP servers and tools must have a unique matching name and the
+same URL origin. Masked URLs must match exactly. Verification environment values
+match by key. Responses stay redacted. An unmatched placeholder returns
+`400 redacted_value_unmatched`. A missing source during restoration returns
+`404 agent_not_found`. OAuth requires both `agents` and `credential:write`.
+
+On hosted MCP, pass `secretsFrom` to `create_agent`, `replace_agent` or `update_agent`.
+In TypeScript, pass `{ secretsFrom: "help" }` after the body to `agents.create`,
+`agents.replace` or `agents.update`. In Python, use `secrets_from="help"`.
+
 ## Sessions
 
 `POST /v3/sessions` takes an optional `key`, an agent ID or slug in `agent`, and

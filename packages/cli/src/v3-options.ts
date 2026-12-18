@@ -140,6 +140,11 @@ export function requestOptions(op: V3Operation, flags: Flags, words: string[]) {
   const body = (data === undefined ? {} : parseValue(flags.config ? "config" : "data", "json", data)) as Record<string, unknown>;
   if (!body || Array.isArray(body) || typeof body !== "object") throw new Error("Expected a JSON object");
 
+  if (fields[op]?.secretsFrom && (Object.hasOwn(body, "secretsFrom") ||
+      (body.config && typeof body.config === "object" && Object.hasOwn(body.config, "secretsFrom")))) {
+    throw new Error("Pass --secrets-from or --query secretsFrom=... outside the JSON body");
+  }
+
   for (const [field, kind] of Object.entries(fields[op] ?? {})) {
     const name = flagName(field);
     const raw = flags[name];
@@ -148,7 +153,7 @@ export function requestOptions(op: V3Operation, flags: Flags, words: string[]) {
     if (op === "get_slot_history" && Object.hasOwn(query, field)) throw new Error(`Specify ${field} only once`);
     if (negative && raw) throw new Error(`Choose either --${name} or --no-${name}`);
     const value = kind === "boolean" ? !negative : parseValue(name, kind, String(raw));
-    if (!write) query[field] = String(value);
+    if (!write || field === "secretsFrom") query[field] = String(value);
     else body[field] = value;
   }
   if (op === "get_slot_history" && query.agent !== undefined) {

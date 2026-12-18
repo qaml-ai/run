@@ -31,6 +31,9 @@ const disposition = { handedOff: flag, handoff: object({ tool: text, callId: tex
 const config = { handoffTools, instructions: text, model: text, tools: list(object()), builtins: list(text), mcpServers: list(object()), spendLimitUsd: usd };
 const sessionRef = { ...text, description: "Session ID or key" };
 const agentRef = { ...text, description: "Agent ID or slug" };
+const agentWrite = {
+  secretsFrom: { ...text, description: "Source agent ID or slug for matching *** placeholders. OAuth requires agents and credential:write." },
+};
 const defaults = object({ name: text, ...config });
 const writable = ["open", "resolved", "ignored"];
 const issueState = { ...text, enum: [...writable, "regressed"] };
@@ -203,7 +206,7 @@ const operations: Record<V3Operation, Operation> = {
   update_webhook: { summary: "Change or pause a subscription", body: object({ url: text, events: webhookEvents, enabled: flag }), result: ref("Webhook") },
   test_webhook: { summary: "Send a webhook test", result: object({ delivery: object() }) },
   delete_webhook: { summary: "Delete a subscription", result: object({ deleted: flag }) },
-  create_agent: { summary: "Create an agent", body: object({ slug: text, name: text, ...config }, "slug"), result: ref("Agent") },
+  create_agent: { query: agentWrite, summary: "Create an agent", body: object({ slug: text, name: text, ...config }, "slug"), result: ref("Agent") },
   list_models: {
     summary: "List usable models or include unavailable models",
     query: { provider: text, q: text, available: flag, include: text, keyScope: text, reasoning: flag,
@@ -213,8 +216,8 @@ const operations: Record<V3Operation, Operation> = {
   get_model: { summary: "Read a model by URL-encoded catalog ID", query: { keyScope: text }, result: ref("Model") },
   list_agents: { summary: "List agents", result: object({ agents: list(ref("Agent")) }, "agents") },
   get_agent: { summary: "Read defaults", result: ref("Agent") },
-  replace_agent: { summary: "Replace defaults", body: defaults, result: ref("Agent") },
-  update_agent: { summary: "Edit name or defaults", body: defaults, result: ref("Agent") },
+  replace_agent: { query: agentWrite, summary: "Replace defaults", body: defaults, result: ref("Agent") },
+  update_agent: { query: agentWrite, summary: "Edit name or defaults", body: defaults, result: ref("Agent") },
   delete_agent: { summary: "Delete the agent and keep its sessions", result: object({ deleted: flag }) },
   create_session: {
     summary: "Create a session", result: ref("Session"),
