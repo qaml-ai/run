@@ -3,6 +3,7 @@
  * grouped by source and read from the agent's TenantDO in one `compatGetMany` per source. Nothing is cached, so a
  * rotation, archive or delete takes effect on the next request.
  */
+import { signAwsRequest } from "./aws-sign.ts";
 import { resolveGitHubTokens } from "../lib/github-repos.ts";
 import { recordCamelRunAnalytics } from "../analytics.ts";
 import type { EgressCredentialState, EgressSecretBinding, EgressUsage } from "../lib/egress-secrets.ts";
@@ -67,7 +68,21 @@ async function resolveNative(env: Env, tenant: TenantStub, tenantId: string, min
         ...(Array.isArray(hosts) ? { networking: { type: "limited" as const, allowed_hosts: hosts } } : {}),
       });
     }
+    if (c.aws) {
+      return out.set(b.placeholder, {
+        ok: true,
+        networking: { type: "limited", allowed_hosts: c.allowed_hosts },
+        injection: { header: false, body: false },
+        open: async () => { throw new Error("AWS roles have no stored value"); },
+        sign: (request, body) => signAwsRequest(request, body, b.placeholder, async () => {
+          const session = await tenant.awsRoleSession(tenantId, c.id, new URL(request.url).hostname);
+          if (!session) throw new Error("AWS session unavailable");
+          return session;
+        }),
+      });
+    }
     const sealed = c.sealed;
+    if (!sealed) return out.set(b.placeholder, { ok: false, reason: "missing credential value" });
     out.set(b.placeholder, {
       ok: true,
       networking: { type: "limited", allowed_hosts: c.allowed_hosts },

@@ -143,6 +143,7 @@ export class TenantDO extends DurableObject<Env> {
   private readonly vaultOAuthInFlight = new Map<string, Promise<VaultOAuthTokenResult>>();
   /** Vault `wag` credentials' access tokens, per (credential, agent), in memory only (credentials/wag-exchange.ts). */
   private wagBroker: WagTokenBroker | null = null;
+  private awsSessions?: import("./credentials/aws-role.ts").AwsSessions;
   private mayHaveAdmissionQueue = true;
   private admissionAlarmDirty = false;
   private readonly statelessAdmissionWaiters = new Map<string, Set<(outcome: admissionQueue.StatelessWaitOutcome) => void>>();
@@ -394,6 +395,11 @@ export class TenantDO extends DurableObject<Env> {
   vaultCredentialCas(namespace: string, id: string, expectedUpdatedAt: number, credential: Record<string, unknown>, parent: string, expectedSealed?: Array<string | null>): Promise<boolean> { return compat.vaultCredentialCas(tenant(this), namespace, id, expectedUpdatedAt, credential, parent, expectedSealed); }
   vaultOAuthToken(req: VaultOAuthTokenRequest): Promise<VaultOAuthTokenResult> { return compat.vaultOAuthToken(tenant(this), req); }
   vaultWagToken(req: VaultWagTokenRequest): Promise<VaultWagTokenResult> { return compat.vaultWagToken(tenant(this), req); }
+  async awsRoleSession(tenantId: string, id: string, host: string) {
+    const { AwsSessions } = await import("./credentials/aws-role.ts");
+    this.awsSessions ??= new AwsSessions();
+    return compat.awsRoleSession(tenant(this), this.awsSessions, tenantId, id, host);
+  }
   compatGet(namespace: string, id: string): Promise<Record<string, unknown> | null> { return compat.compatGet(tenant(this), namespace, id); }
   compatList(namespace: string, opts?: { parent?: string | null; limit?: number; after?: string; afterId?: string | null; order?: "asc" | "desc" }): Promise<{ docs: Array<Record<string, unknown>>; next: string | null }> { return compat.compatList(tenant(this), namespace, opts); }
   compatDelete(namespace: string, id: string): Promise<boolean> { return compat.compatDelete(tenant(this), namespace, id); }
