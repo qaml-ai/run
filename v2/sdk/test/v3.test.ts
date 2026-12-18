@@ -130,3 +130,20 @@ test("rejects invalid bearer values before handing them to fetch", () => {
     assert.throws(() => new CamelRunV3({ apiKey }), { code: "invalid_api_key", message: "Invalid API key format" });
   }
 });
+
+test("v3 replay helpers preserve the cut, budget and opaque results cursor", async () => {
+  const requests: unknown[] = [];
+  const client = new CamelRunV3({ apiKey: "test", baseUrl: "https://example.test", fetch: async (url, init) => {
+    requests.push([init?.method, new URL(url).pathname + new URL(url).search, init?.body && JSON.parse(String(init.body))]);
+    return Response.json({ id: "evr_1" });
+  } });
+  const body = { atSeq: 42, budget: { maxSpendUsd: 0.1 } };
+  const { id } = await client.replays.start("ticket", "run_1", body);
+  await client.replays.get(id, { resultsLimit: 1, resultsCursor: "a/b" });
+  await client.replays.cancel(id);
+  assert.deepEqual(requests, [
+    ["POST", "/v3/sessions/ticket/runs/run_1/replay", body],
+    ["GET", "/v3/replays/evr_1?resultsLimit=1&resultsCursor=a%2Fb", undefined],
+    ["POST", "/v3/replays/evr_1/cancel", undefined],
+  ]);
+});

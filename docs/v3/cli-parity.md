@@ -1,6 +1,6 @@
 # Hosted v3 MCP and the CLI
 
-All 74 hosted v3 MCP tools have a distinct CLI command.
+All 76 hosted v3 MCP tools have a distinct CLI command.
 The CLI now offers command-specific help, named flags, readable terminal output
 and JSON for scripts. No tool is excluded.
 
@@ -71,7 +71,9 @@ Keep the source outside the JSON supplied with `--data` or `--config`.
 | `list_session_calls` | `camelrun v3 sessions calls <session> <runId>` | Query | `--response-offset`, `--all` |
 | `get_session_run_artifacts` | `camelrun v3 sessions artifacts <session> <runId>` | Query | `--kind`, `--branch`, `--offset`, `--all` |
 | `cancel_session_run` | `camelrun v3 sessions cancel-run <session> <runId>` | Direct | Run status |
-| `replay_run` | `camelrun v3 sessions replay <session> <runId>` | Body | `--turn`, `--at-seq`, `--overrides`, `--trials`, `--budget` |
+| `replay_run` | `camelrun v3 sessions replay <session> <runId>` | Body | `--turn`, `--at-seq`, `--overrides`, `--trials`, `--tools recorded`, `--budget` |
+| `get_replay` | `camelrun v3 replays get <id>` | New | `--no-results`, `--results-limit`, `--results-cursor`, `--cursor`, `--all` |
+| `cancel_replay` | `camelrun v3 replays cancel <id>` | New | Replay status |
 | `abort_session` | `camelrun v3 sessions abort <session>` | Body | `--keep-queued`, `--supersede-inputs` |
 | `list_events` | `camelrun v3 sessions events <session>` | Query | `--run-id`, `--after`, `--all` or `--follow` |
 | `get_history` | `camelrun v3 sessions history <session>` | Query | `--before` or `--after`, `--limit`, `--all` |
@@ -105,8 +107,14 @@ workspace references with `path`, `commit` (64 lowercase hex digits) and `conten
 The [generated OpenAPI](openapi.json) omits some request body fields that the
 CLI and server accept. Examples include the following.
 
-- Agent writes and `sessions create` accept configuration such as `--skills`,
-  `--sandbox` and `--workspace`. `sessions create` also accepts `--prompt`.
+- Agent writes accept configuration such as `--skills`, `--sandbox` and `--workspace`.
+- `sessions model` accepts `--key-scope` (`keyScope`) to change the session's provider
+  key set alongside `--model` and `--expected-model`. OpenAPI **does** declare the
+  `keyScope` query parameter for `models list` and `models get`, where it checks availability.
+
+## Session and run inputs in OpenAPI
+
+- `sessions create` accepts `--skills`, `--sandbox`, `--workspace` and `--prompt`.
 - `sessions message` and `sessions run` accept `--max-steps` to limit the number of steps in a run.
 - `sessions import-history` accepts `--compaction` as JSON.
 - `runs stateless` takes `--images` as a JSON array with `mediaType` and base64 `data` per image.
@@ -114,9 +122,6 @@ CLI and server accept. Examples include the following.
   Omit cron and interval for a one-time schedule. Use `--workflow` with a JSON
   workflow instead of `--prompt` to schedule a workflow.
 - `sessions replay` requires a positive spending cap, for example `--budget '{"maxSpendUsd":1}'`.
-- `sessions model` accepts `--key-scope` (`keyScope`) to change the session's provider
-  key set alongside `--model` and `--expected-model`. OpenAPI **does** declare the
-  `keyScope` query parameter for `models list` and `models get`, where it checks availability.
 
 ## Tool handoffs
 

@@ -25,6 +25,8 @@ describe("camelrun v3", () => {
       res.writeHead(401).end(JSON.stringify({ error: { code: "invalid_stub", message: req.headers.authorization } }));
     } else if (req.headers.authorization !== "Bearer stub") {
       res.writeHead(401).end();
+    } else if (pathname === "/v3/replays/evr_1" && req.method === "GET") {
+      res.end(JSON.stringify({ ...Object.fromEntries(searchParams), nextCursor: searchParams.has("resultsCursor") ? null : "a/b+" }));
     } else if (req.url === "/v3/issues?category=queued") {
       res.end(JSON.stringify({ issues: [queue], nextCursor: null }));
     } else if (pathname === "/v3/issues/" + queue.id) {
@@ -67,6 +69,17 @@ describe("camelrun v3", () => {
     assert.equal(code, 0, err);
     return JSON.parse(out);
   }
+
+  it("starts, pages and cancels a replay using the returned eval ID", async () => {
+    const started = await json("sessions", "replay", "help", "run_1", "--turn", "1", "--budget", '{"maxSpendUsd":1}', "--json");
+    assert.deepEqual(started, { path: "/v3/sessions/help/runs/run_1/replay", method: "POST", body: { turn: 1, budget: { maxSpendUsd: 1 } } });
+    assert.deepEqual(await json("replays", "get", "evr_1", "--results-limit", "1", "--all", "--json"), [
+      { resultsLimit: "1", nextCursor: "a/b+" }, { resultsLimit: "1", resultsCursor: "a/b+", nextCursor: null },
+    ]);
+    const cancelled = await json("replays", "cancel", "evr_1", "--json");
+    assert.equal(cancelled.method, "POST");
+    assert.equal(cancelled.path, "/v3/replays/evr_1/cancel");
+  });
 
   it("uploads local files by basename in one request", async () => {
     const paths = [import.meta.filename, new URL("../package.json", import.meta.url).pathname];

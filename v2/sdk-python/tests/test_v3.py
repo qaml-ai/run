@@ -173,3 +173,16 @@ async def test_async_events_history_and_errors(api):
             with pytest.raises(CamelRunError, match="Invalid path"):
                 await client.get_session("..")
         assert not http.is_closed
+
+
+def test_replay_results(api):
+    api.add("POST", "/v3/sessions/help/runs/run_1/replay", json_response({"id": "evr_1"}, 202))
+    api.add("GET", "/v3/replays/evr_1", json_response({"results": []}))
+    api.add("POST", "/v3/replays/evr_1/cancel", json_response({"cancelling": True}))
+    with httpx.Client(transport=httpx.MockTransport(api.handler)) as http:
+        client = CamelRun(API_KEY, BASE_URL, http_client=http)
+        replay = client.replay_run("help", "run_1", at_seq=42, budget={"maxSpendUsd": 1})
+        assert api.body(api.requests[-1]) == {"atSeq": 42, "budget": {"maxSpendUsd": 1}}
+        assert client.get_replay(replay["id"], results_limit=5, results_cursor="a/b")["results"] == []
+        assert dict(api.requests[-1].url.params) == {"resultsLimit": "5", "resultsCursor": "a/b"}
+        assert client.cancel_replay(replay["id"])["cancelling"]

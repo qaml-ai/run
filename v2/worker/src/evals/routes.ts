@@ -30,6 +30,7 @@ import {
   EVAL_MAX_JUDGEMENTS,
   EVAL_MAX_TOTAL_TRIALS,
   EVAL_MAX_TRIALS,
+  REPLAY_FIELDS,
   EVAL_RESULTS_PAGE_MAX,
   EVAL_MAX_VARIANTS,
   type EvalComparison,
@@ -265,7 +266,7 @@ function checkedReplayOverrides(auth: AuthContext, raw: unknown) {
 export async function startReplay(env: Env, auth: AuthContext, agentId: string, runId: string, raw: Record<string, unknown>) {
   const overrides = checkedReplayOverrides(auth, raw.overrides);
   if (raw.tools !== undefined && raw.tools !== "recorded") throw apiError("invalid_request", "Live replay is not supported yet. Use recorded tools.");
-  if (Object.keys(raw).some(k => !["turn", "atSeq", "tools", "overrides", "trials", "budget"].includes(k))) {
+  if (Object.keys(raw).some(k => !REPLAY_FIELDS.some(field => field === k))) {
     throw apiError("invalid_request", "Unknown replay field");
   }
   const trials = intField(raw.trials, "trials", 1, EVAL_MAX_TRIALS, 1);
@@ -483,6 +484,11 @@ export async function listEvalRunsForTenant(
   });
 }
 
+export function evalRunQuery(query: Record<string, string | undefined>) {
+  const limit = intQuery(query.resultsLimit, "resultsLimit", 1, EVAL_RESULTS_PAGE_MAX);
+  return { results: boolQuery(query.results, true), limit, cursor: query.resultsCursor || undefined };
+}
+
 export async function getEvalRunForTenant(
   env: Env,
   tenantId: string,
@@ -612,11 +618,7 @@ export function registerEvalRoutes(app: Hono<{ Bindings: Env }>, tenantRoute: Te
 
   app.get("/v2/evals/runs/:id", tenantRoute("agent:read", async (c, auth) => {
     const id = c.req.param("id") ?? "";
-    const limit = intQuery(c.req.query("resultsLimit"), "resultsLimit", 1, EVAL_RESULTS_PAGE_MAX);
-    const cursor = c.req.query("resultsCursor") || undefined;
-    return c.json(await getEvalRunForTenant(c.env, auth.tenantId, id, {
-      results: boolQuery(c.req.query("results"), true), limit, cursor,
-    }));
+    return c.json(await getEvalRunForTenant(c.env, auth.tenantId, id, evalRunQuery(c.req.query())));
   }));
 
   app.get("/v2/evals/runs/:id/comparison", tenantRoute("agent:read", async (c, auth) => {

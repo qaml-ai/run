@@ -135,6 +135,12 @@ class _Operations(Generic[_Result]):
     def replay_run(self, session: str, run_id: str, **options: Any) -> _Result:
         return self._send("POST", f"/v3/sessions/{_segment(session)}/runs/{_segment(run_id)}/replay", options)
 
+    def get_replay(self, replay_id: str, **options: Any) -> _Result:
+        return self._send("GET", f"/v3/replays/{_segment(replay_id)}", options)
+
+    def cancel_replay(self, replay_id: str) -> _Result:
+        return self._send("POST", f"/v3/replays/{_segment(replay_id)}/cancel", {})
+
     def abort_session(self, session: str, **options: Any) -> _Result:
         return self._send("POST", f"/v3/sessions/{_segment(session)}/abort", options)
 

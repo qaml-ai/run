@@ -199,6 +199,13 @@ test("hosted MCP separates the v3 agent and session catalog from v2", async (t) 
   assert.equal(typeof run.json.usage.activeMs, "number");
   assert.equal(typeof run.json.totals.activeTimeUsd, "number");
   assert.ok(!("sessionMs" in run.json.usage) && !("sessionTimeUsd" in run.json.totals));
+  const replay = await call("replay_run", { session: "help", runId: sent.json.id, turn: 1,
+    budget: { maxSpendUsd: 1 }, overrides: { model: "mock/echo" } });
+  assert.equal(replay.isError, false, replay.json.error?.code);
+  const snapshot = await call("get_replay", { id: replay.json.id, results: false });
+  assert.equal(snapshot.json.replay.runId, sent.json.id);
+  assert.equal(snapshot.json.results, undefined);
+  assert.equal((await call("cancel_replay", { id: replay.json.id })).json.id, replay.json.id);
   const recent = await call("list_session_runs", { session: "help" }, oauth);
   checkAgent(recent.json.runs[0]);
   assert.equal(recent.json.runs[0].id, sent.json.id);

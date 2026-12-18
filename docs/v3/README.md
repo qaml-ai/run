@@ -118,6 +118,12 @@ a separate **Untitled agent** with a generated slug. You can rename it like any
 other agent. The session copies its settings at creation. Editing the agent changes
 the defaults for future sessions.
 
+To start the first run at creation, include `prompt`. Its options are
+`idempotencyKey`, `whileRunning`, `admission`, `wait`, `outputSchema`, `maxSteps`
+and `supersedeInputs`. The response includes `run` on the first creation.
+Settings such as `runLimits`, `spendLimitUsd` and `verify` apply to the session.
+See [OpenAPI](openapi.json) for all configuration fields.
+
 Use a stable key or send the same `Idempotency-Key` header on retries of the same
 request. A retry returns the existing session without creating a second agent.
 If initialization is still in progress, wait for the `Retry-After` interval on
@@ -324,6 +330,15 @@ exposes `client.upload_files(session, files)`. Both return the REST envelope.
   run retries. Set `wait: false` to submit and poll. The run has `id`, `sessionId`
   and its own `status` (`queued`, `running`, `input_required`, `completed`, `failed`
   or `cancelled`).
+- `admission` defaults to `queue`. Use `reject` for an immediate 429 at a team limit.
+  `whileRunning` defaults to `queue`. Use `steer` to redirect active work.
+  Use queue mode for `files` (each needs `path`, `commit` and `contentType`),
+  `verify`, `outcome`, `notify.webhook`, `browserCredentials` and run limits.
+  A tenant key is required to set `actor` or override `keyScope`.
+- Runs return `text`, structured `output` or null, and `error` or null.
+  Session runs report `startedAt` and, once settled, `endedAt` in epoch milliseconds.
+  Admission can add `queuedAt` and a one-based `queuePosition` while queued.
+  Look for `firstTokenMs` and `firstToolMs` inside `usage` or on the indexed row.
 - For `input_required`, read `GET /v3/sessions/{session}/inputs`. Post
   `{"approved":true}` for an approval or `{"answer":"A"}` for a question to
   `/v3/sessions/{session}/inputs/{inputId}`.
@@ -358,6 +373,11 @@ exposes `client.upload_files(session, files)`. Both return the REST envelope.
   or `kind: "tool"`. The first page includes the tool calls. For more model
   receipts, pass `nextResponseOffset` as `responseOffset` until absent.
 - `POST /v3/runs` takes `input` for one stateless run. It creates no session.
+  Supply `images` as objects with `mediaType` and base64 `data`. Optional settings
+  include `model`, `instructions`, `language`, `tools`, `outputSchema` and `admission`.
+  Both stateless and session runs accept `maxSteps`, `spendLimitUsd` and `runLimits`.
+  The six limit fields also work at the top level and override nested values.
+  If supplied together, `maxCostUsd` and `spendLimitUsd` must match.
 - `GET /v3/sessions/{session}/events` returns JSON pages by default. Use
   `after=latest` on a JSON request to get the current `nextAfter`. To stream
   from there, pass that number as `after` when opening SSE. SSE does not
@@ -457,6 +477,31 @@ Empty summaries are omitted. Control characters other than tabs and line breaks,
 and bidirectional formatting controls, invalidate templates and signed MCP summaries.
 Unsafe substitutions omit the summary. Templates and MCP summaries over 500 UTF-16
 code units are rejected. An expansion over that limit is omitted in full.
+
+## Replays
+
+Read a settled run with `?include=replayPoints`. Choose exactly one `turn` or
+`atSeq` from that list. Send it with a positive `budget.maxSpendUsd` to
+`POST /v3/sessions/{session}/runs/{runId}/replay` (`replay_run`). Tools use
+recorded results. The reply contains the replay `id`.
+
+```sh
+camelrun v3 sessions replay ticket-41 run_123 --turn 1 --budget '{"maxSpendUsd":1}'
+camelrun v3 replays get evr_123 --results-limit 5 --all --json
+camelrun v3 replays cancel evr_123
+```
+
+- `GET /v3/replays/{id}` (`get_replay`, tenant scope `agent:read`) returns the
+  eval run with `replay.original` and per-trial `results`. Use `results=false`
+  for status and summary only. Pass `nextCursor` as `resultsCursor` to continue.
+- `POST /v3/replays/{id}/cancel` (`cancel_replay`, tenant scope `agent:run`)
+  requests cancellation. If `cancelling` is true, poll until settled.
+
+Replays are eval runs in `@replay`, separate from experiments. Both routes
+return 404 for another team's ID or any other eval set. Session tokens cannot
+use them. The eval payload keeps v2 field names, including `replay.agentId`
+for the source session. TypeScript exposes `replays.start/get/cancel` and
+Python exposes `replay_run`, `get_replay` and `cancel_replay`.
 
 ## Reading pages
 
@@ -707,6 +752,8 @@ MCP omits session tokens. The OpenAPI operation IDs match the tool names.
 | `GET /v3/sessions/{session}/runs/{runId}/calls` | `list_session_calls` | List model and tool calls |
 | `GET /v3/sessions/{session}/runs/{runId}/artifacts` | `get_session_run_artifacts` | Read a diff or patch |
 | `POST /v3/sessions/{session}/runs/{runId}/cancel` | `cancel_session_run` | Cancel an open run |
+| `GET /v3/replays/{id}` | `get_replay` | Read a replay and its trial results |
+| `POST /v3/replays/{id}/cancel` | `cancel_replay` | Cancel a replay |
 | `POST /v3/sessions/{session}/runs/{runId}/replay` | `replay_run` | Replay a recorded run |
 | `POST /v3/sessions/{session}/abort` | `abort_session` | Stop work in this session |
 | `GET /v3/sessions/{session}/events` | `list_events` | Read a JSON event page or stream SSE over HTTP |

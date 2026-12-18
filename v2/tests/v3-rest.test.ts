@@ -1267,6 +1267,53 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
     assert.deepEqual(result.failures, [{ id: refused.id, reason: "model_unavailable" }]);
   });
 
+  await t.test("replays use eval scopes, tenant isolation and paged trial results", async () => {
+    const { api, rejects } = await tenant();
+    const session = await api("/v3/sessions", "POST", { key: "recorded", model: "mock/echo", builtins: [] });
+    const run = await api("/v3/sessions/recorded/messages", "POST", { prompt: "hello" });
+    const start = `/v3/sessions/recorded/runs/${run.id}/replay`;
+    const budget = { maxSpendUsd: 1 };
+    await rejects(400, "invalid_request", start, "POST", { turn: 1 });
+    const { id } = await api(start, "POST", { turn: 1, budget, trials: 2, tools: "recorded" });
+    const path = "/v3/replays/" + id;
+    const other = await tenant();
+    const reader = client((await api("/v2/tokens", "POST", { name: "read", scopes: ["agent:read"] })).token);
+    const runner = client((await api("/v2/tokens", "POST", { name: "run", scopes: ["agent:run"] })).token);
+    for (const [suffix, method] of [["", "GET"], ["/cancel", "POST"]]) {
+      await other.rejects(404, "eval_run_not_found", path + suffix, method);
+      await client(session.sessionToken).rejects(403, "forbidden", path + suffix, method);
+    }
+    await reader.rejects(403, "forbidden", path + "/cancel", "POST");
+    await runner.rejects(403, "forbidden", path);
+    await rejects(400, "invalid_request", path + "?resultsLimit=0");
+    const first = await until(() => reader.api(path + "?resultsLimit=1"), r => !!r.endedAt, "replay results");
+    assert.equal(first.evalSet, "@replay");
+    assert.equal(first.replay.runId, run.id);
+    assert.equal(first.results.length, 1);
+    assert.ok(first.nextCursor && first.coverage.truncated);
+    assert.equal(first.nextCursor, first.resultsNextCursor);
+    const last = await api(path + "?resultsCursor=" + encodeURIComponent(first.nextCursor));
+    assert.equal(last.nextCursor, null);
+    assert.deepEqual([...first.results, ...last.results], (await api("/v2/evals/runs/" + id)).results);
+    assert.equal((await api(path + "?results=false")).results, undefined);
+
+    const pending = await api(start, "POST", { turn: 1, budget, trials: 10 });
+    const cancelled = await runner.api("/v3/replays/" + pending.id + "/cancel", "POST");
+    assert.ok(cancelled.cancelling || cancelled.status === "cancelled");
+    await until(() => api("/v3/replays/" + pending.id), r => r.status === "cancelled", "cancelled replay");
+
+    await api("/v2/evals/sets/sample", "PUT", {
+      name: "Sample", cases: [{ id: "one", input: { prompt: "hello" }, graders: [{ type: "exact", value: "hello" }] }],
+    });
+    const ordinary = await api("/v2/evals/runs", "POST", {
+      evalSet: "sample", budget, variants: [{ name: "echo", config: { model: "mock/echo" } }],
+    });
+    await rejects(404, "eval_run_not_found", "/v3/replays/" + ordinary.id);
+    await rejects(404, "eval_run_not_found", "/v3/replays/" + ordinary.id + "/cancel", "POST");
+    const untouched = await api("/v2/evals/runs/" + ordinary.id);
+    assert.ok(!untouched.cancelling && untouched.status !== "cancelled");
+  });
+
   await t.test("session tokens and legacy scopes retain their boundaries across versions", async () => {
     const { api, rejects, request } = await tenant();
     const agent = await api("/v3/agents", "POST", { slug: "shared", model: "mock/default", builtins: [] });
