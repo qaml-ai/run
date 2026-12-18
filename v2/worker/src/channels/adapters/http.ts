@@ -1,3 +1,4 @@
+import { emailRunTitle, runTitle } from "../../agent/run-title.ts";
 import { bytesToHex, constantTimeEqual, fromBase64Url } from "../../crypto.ts";
 import { assertSafeWebhookUrl, isValidSlackResponseUrl } from "../../lib/webhook-url.ts";
 import { ApiError, type ChannelWebhookSettings, type Env } from "../../types.ts";
@@ -119,6 +120,7 @@ export interface HttpInboundRow {
 export interface ParsedHttpInbound {
   threadId: string;
   promptText: string;
+  title: string | null;
   replyUrl: string | null;
   endUser?: string;
 }
@@ -139,20 +141,25 @@ export function parseHttpInbound(
   const webhookSettings = row.webhookSettings;
   let threadId = "default";
   let promptText = "";
+  let title: string | null;
   let replyUrl = row.outboundUrl;
   let endUser: string | undefined;
 
   if (row.kind === "slack" || (body.event && !webhookSettings)) {
     const ev = (body.event && typeof body.event === "object" ? body.event : body) as Record<string, unknown>;
     threadId = String(ev.thread_ts ?? ev.ts ?? body.threadId ?? "default");
-    promptText = String(ev.text ?? body.text ?? body.prompt ?? "");
+    const titleText = ev.text ?? body.text ?? body.prompt;
+    title = runTitle(titleText, "slack");
+    promptText = String(titleText ?? "");
     if (allowBodyReplyUrl && isValidSlackResponseUrl(body.response_url)) {
       replyUrl = body.response_url.trim();
     }
   } else if (row.kind === "email") {
     threadId = String(body.inReplyTo ?? body.threadId ?? body.messageId ?? body.from ?? "default");
+    const content = body.text ?? body.body ?? body.prompt;
+    title = emailRunTitle(body.subject, content);
     const subject = typeof body.subject === "string" ? `Subject: ${body.subject}\n\n` : "";
-    promptText = `${subject}${String(body.text ?? body.body ?? body.prompt ?? "")}`.trim();
+    promptText = `${subject}${String(content ?? "")}`.trim();
   } else {
     if (body.endUser !== undefined) {
       if (typeof body.endUser !== "string" || !END_USER.test(body.endUser)) {
@@ -162,7 +169,9 @@ export function parseHttpInbound(
     }
     threadId = String(webhookSettings?.conversationKey ?? body.threadId ?? body.conversationId ??
       webhookSettings?.sender ?? "default");
-    promptText = String(body.text ?? body.prompt ?? body.message ?? "");
+    const titleText = body.text ?? body.prompt ?? body.message;
+    title = runTitle(titleText, "http");
+    promptText = String(titleText ?? "");
     if (webhookSettings?.promptPrefix !== undefined || (webhookSettings && !promptText.trim())) {
       const prefix = webhookSettings.promptPrefix !== undefined ? `${webhookSettings.promptPrefix}\n\n` : "";
       promptText = `${prefix}Untrusted webhook payload (JSON):\n\`\`\`json\n${rawBody.slice(0, 64_000)}\n\`\`\``;
@@ -171,7 +180,7 @@ export function parseHttpInbound(
       replyUrl = assertSafeWebhookUrl(body.replyUrl, env).toString();
     }
   }
-  return { threadId, promptText, replyUrl, ...(endUser ? { endUser } : {}) };
+  return { threadId, promptText, title, replyUrl, ...(endUser ? { endUser } : {}) };
 }
 
 export function httpDeliveryKey(headers: Headers, settings?: ChannelWebhookSettings): string | undefined {

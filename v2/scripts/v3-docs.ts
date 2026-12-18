@@ -22,7 +22,7 @@ const parent = {
   agentName: { type: ["string", "null"] },
 };
 const runStatus = { ...text, enum: ["queued", "running", "input_required", "completed", "failed", "cancelled"] };
-const title = { type: ["string", "null"], maxLength: 120, description: "First prompt text when available, with whitespace collapsed." };
+const title = { type: ["string", "null"], maxLength: 120, description: "First customer text or email subject, with whitespace collapsed. Null when history is disabled." };
 const indexedOnly = { ...flag, description: "Only the tenant index row was available." };
 const runId = { ...text, description: "Same value as id on run lists." };
 const activeMs = { ...int, minimum: 0, description: "Time spent running, in milliseconds." };

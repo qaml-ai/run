@@ -31,9 +31,24 @@ describe("telegram adapter", () => {
     const mention = telegramInternals.parseUpdate({ update_id: 9, message: { message_id: 5, chat: { id: -5, type: "group" }, from: { id: 42 }, text: "@camel_test_bot status?" } }, account)!;
     assert.equal(mention.mentionsBot, true);
     assert.equal(mention.text, "status?");
+    assert.equal(mention.runTitle, "status?");
+    const command = telegramInternals.parseUpdate({
+      update_id: 12, message: { chat: { id: -5, type: "group" }, from: { id: 42 }, text: "/help@supportbot invoice" },
+    }, { id: "999", username: "supportbot" })!;
+    assert.equal(command.runTitle, "/help invoice");
     const press = telegramInternals.parseUpdate({ update_id: 10, callback_query: { id: "cb1", data: "inp:inp_h_1:y", from: { id: 42 }, message: { message_id: 6, chat: { id: 42, type: "private" } } } }, account)!;
     assert.equal(press.kind, "action");
     assert.deepEqual(press.action, { id: "cb1", value: "inp:inp_h_1:y", messageRef: "42:6" });
+  });
+
+  it("checks the original Telegram message and caption before removing the bot username", () => {
+    const url = "https://user:pass@supportbot.example";
+    for (const content of [{ text: url }, { caption: url }]) {
+      const event = telegramInternals.parseUpdate({
+        update_id: 11, message: { message_id: 6, chat: { id: 42, type: "private" }, from: { id: 42 }, ...content },
+      }, { id: "999", username: "supportbot" })!;
+      assert.equal(event.runTitle, null);
+    }
   });
 
   it("verifies secret_token in constant time and registers its webhook on connect", async () => {

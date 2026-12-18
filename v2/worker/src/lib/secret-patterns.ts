@@ -7,6 +7,7 @@ export function redactSecretPatterns(text: string, opts?: { preserveCrLive?: boo
   return text
     .replace(/\b(Bearer|Basic)\s+[^\s,;"'<>]+/gi, "$1 [redacted]")
     .replace(opts?.preserveCrLive ? NON_CR_LIVE_PATTERNS : ALL_TOKEN_PATTERNS, "[redacted]")
-    .replace(/\b(?:postgres(?:ql)?:\/\/|https?:\/\/[^\s/?#]*:[^\s/?#]*@)[^\s"'<>]+/gi, "[redacted]")
+    // Split at the first colon. This avoids retrying every colon in a password as a separator.
+    .replace(/\b(?:postgres(?:ql)?:\/\/|https?:\/\/[^\s/?#:]*:[^\s/?#]*@)[^\s"'<>]+/gi, "[redacted]")
     .replace(/\/console\/invite\/[^\s"'<>#?&]+/g, "/console/invite/[redacted]");
 }

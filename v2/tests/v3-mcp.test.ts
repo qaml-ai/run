@@ -209,6 +209,9 @@ test("hosted MCP separates the v3 agent and session catalog from v2", async (t) 
     const summary = await call("summarize_runs", { ...filter, groupBy: "session" }, oauth);
     assert.equal(summary.json.groups[0].sessionKey, "help");
   }
+  const pasted = await call("send_message", { session: "help", prompt: "0123456789abcdef01", wait: true }, oauth);
+  assert.equal(pasted.json.status, "completed", pasted.json.error?.code);
+  assert.equal((await call("get_run", { runId: pasted.json.id }, oauth)).json.title, null);
   const oauthFork = await call("fork_session", { session: "help", key: "oauth-copy", forkRepo: false }, oauth);
   assert.equal(oauthFork.isError, false, oauthFork.json.error?.code);
   assert.ok(!oauthFork.text.includes("agt_tok_"));

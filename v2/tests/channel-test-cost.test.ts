@@ -96,6 +96,7 @@ test("channel test: the response carries the run record's costUsd", { timeout: 1
   // The same figure the run record holds, not a separate estimate.
   const run = await json(await request(`/v2/agents/${encodeURIComponent(out.agentId)}/runs/${encodeURIComponent(out.runId)}`, "GET", undefined, auth));
   assert.equal(out.costUsd, run.usage.costUsd);
+  assert.equal((await json(await request(`/v3/runs/${out.runId}`, "GET", undefined, auth))).title, "how much?");
   // No other field changed.
   assert.deepEqual(Object.keys(out).sort(), ["agentId", "agentKey", "costUsd", "ms", "reply", "runId", "status"]);
 });

@@ -60,6 +60,17 @@ describe("render", () => {
 });
 
 describe("http adapter (v2's webhookSettings, unchanged)", () => {
+  it("titles only customer text, never webhook framing or serialized inputs", () => {
+    const row = { kind: "http", outboundUrl: null, webhookSettings: { promptPrefix: "Internal instructions" } };
+    for (const [text, expected] of [["Hello\n there", "Hello there"], [{ file: "attachment" }, null], ["password=example", null],
+      ["pair 0123456789abcdef01\nnext line", null], ["/start 0123456789abcdef01", null],
+      ["https://t.me/supportbot?start=0123456789abcdef01", null], ["start onboarding", "start onboarding"]] as const) {
+      const parsed = parseHttpInbound({} as never, row, JSON.stringify({ text }), { text }, false);
+      assert.match(parsed.promptText, /Internal instructions/);
+      assert.equal(parsed.title, expected);
+    }
+  });
+
   it("keeps the legacy signature formats and extraction", async () => {
     const body = JSON.stringify({ text: "hi" });
     const sig = createHmac("sha256", "k").update(body).digest("hex");
@@ -67,7 +78,7 @@ describe("http adapter (v2's webhookSettings, unchanged)", () => {
     await assert.rejects(verifyChannelSignature(body, new Headers({ "x-camelrun-signature": "sha256=00" }), "k"), /mismatch/);
     const env = {} as never;
     const parsed = parseHttpInbound(env, { kind: "http", outboundUrl: null }, body, { text: "hi", threadId: "t1", endUser: "user-9" }, false);
-    assert.deepEqual(parsed, { threadId: "t1", promptText: "hi", replyUrl: null, endUser: "user-9" });
+    assert.deepEqual(parsed, { threadId: "t1", promptText: "hi", title: "hi", replyUrl: null, endUser: "user-9" });
     assert.throws(() => parseHttpInbound(env, { kind: "http", outboundUrl: null }, body, { text: "hi", endUser: "bad id!" }, false), /endUser/);
   });
 });

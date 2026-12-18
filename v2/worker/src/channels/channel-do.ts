@@ -1056,6 +1056,8 @@ export class ChannelDO extends DurableObject<Env> {
         public: cfg.adapter === "email",
       };
       this.throwIfOff();
+      // Legacy inbox rows lack the original text. Never reconstruct a title from the framed or cleaned prompt.
+      const channelTitle = code && /^[a-f0-9]{18}$/i.test(code) ? null : event.runTitle ?? null;
       const run: RunRecord = await agentStub.startRun({
         admission: "queue",
         prompt: framePrompt(event, origin, notes, trigger, this.threadOf(cfg, event, target)),
@@ -1067,7 +1069,7 @@ export class ChannelDO extends DurableObject<Env> {
         ...(files.length ? { files } : {}),
         // Nor may an unaddressed turn, queued before a run asks something, supersede that question.
         ...(waitsOnOthers || signInOpen || !event.mentionsBot ? { supersedeInputs: false } : {}),
-      }, { origin: "channel" });
+      }, { origin: "channel", channelTitle });
       const now = Date.now();
       const inserted = this.sql().exec(
         `INSERT INTO turns (run_id, agent_id, target_key, asker, asker_handle, asker_verified, status, started_at, typing_at, ack_ref, quiet_ok)
