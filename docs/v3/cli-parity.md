@@ -56,6 +56,7 @@ accepts `--json`. Raw `--query`, `--config` and `--data` still work.
 | `delete_session` | `camelrun v3 sessions delete <session> --yes` | Query | `--keep-repo` |
 | `get_session_deletion` | `camelrun v3 sessions deletion <session>` | Direct | Deletion progress |
 | `reset_session_models` | `camelrun v3 sessions reset-models` | Body | `--ids` or `--model-differs`, `--agent`, `--dry-run`, `--cursor`, `--all` |
+| `update_session_config` | `camelrun v3 sessions config <session>` | New | `--instructions`, `--system-prompt`, `--tools`, `--mcp-servers`, `--builtins`, `--builtin-tools`, `--skills`, `--approval-required` |
 | `update_session_model` | `camelrun v3 sessions model <session>` | Body | `--model`, `--expected-model`, `--key-scope` |
 | `update_session_spend_limit` | `camelrun v3 sessions spend-limit <session>` | Body | `--spend-limit-usd`, `--expected-spend-limit-usd` |
 | `ensure_session_repo` | `camelrun v3 sessions repo <session>` | Direct | Repository details |

@@ -7,6 +7,7 @@ import { putCredentialResponse } from "../credential-routes.ts";
 import { assertCredentialConfig } from "../credentials/native.ts";
 import { randomId, sha256Hex } from "../crypto.ts";
 import { parseIfNoneMatch, upsertDefinitionFor } from "../definitions.ts";
+import { configureMcpAgent } from "../hosted-mcp-agent-config.ts";
 import type { upsertKeyedAgent } from "../index.ts";
 import { toApiErrorResponse } from "../lib/api-error-response.ts";
 import { canonicalJson } from "../lib/config-hash.ts";
@@ -27,6 +28,7 @@ import { observabilityQuery, observabilityView } from "./observability.ts";
 import { personFilters, readMetadata } from "./reads.ts";
 import { AGENT_PREFIX, isAgentId, isInlineSession, STATUS, storedErrorCode, UNASSIGNED, V3_SEGMENT } from "./model.ts";
 import { resetSessionModels } from "./reset-models.ts";
+import { sessionConfigPatch } from "./session-config.ts";
 import { liveSessionStatus } from "./status-rpc.ts";
 import { project, projectLocal, projectResponse } from "./wire.ts";
 
@@ -316,6 +318,21 @@ async function perform(c: Ctx, op: V3Operation, core: Core): Promise<Response> {
     return c.json(await resetSessionModels(c.env, tenant, await core.readOptionalJson(c, true)));
   }
   if (op === "list_sessions") return listSessions(c, auth, tenant);
+  if (op === "update_session_config") {
+    // Match PUT's OAuth grants, but never enter its key-claim path.
+    agentPermission(auth);
+    if (auth.kind === "oauth") assertTenantScope(auth, "credential:write");
+    const { requestHash: _, ...session } = await boundSession(tenant, auth, c.req.param("session")!);
+    const patch = sessionConfigPatch.safeParse(await core.readOptionalJson(c, true));
+    if (!patch.success) invalid("Invalid session configuration field or value");
+    core.assertPublicAgentConfig(patch.data as AgentUpsertInput);
+    const stub = getAgentStub(c.env, session.id);
+    const { definition: _slug, ...view } = await configureMcpAgent(
+      { env: c.env, auth, tenantStub: tenant, publicOrigin: new URL(c.req.url).origin },
+      { entry: session, stub }, patch.data,
+    );
+    return c.json({ ...session, ...await projectLocal(c.env, view, session), state: await liveSessionStatus(stub) });
+  }
   if (op === "get_session") return getSession(c, auth, tenant);
   if (op === "create_session") return createSession(c, auth, tenant, core);
 

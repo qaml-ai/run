@@ -193,7 +193,7 @@ export function planAgentSave(agent: AgentForSave, edits: AgentEdits): SaveStep[
 }
 
 /** Run the plan. `call` is the API client (tests pass their own). */
-export async function saveAgentSettings(agent: AgentForSave, edits: AgentEdits, call: typeof defaultApi = defaultApi): Promise<SaveResult> {
+export async function saveAgentSettings(agent: AgentForSave, edits: AgentEdits, call: typeof defaultApi = defaultApi, sessionConfig = false): Promise<SaveResult> {
   const steps = planAgentSave(agent, edits);
   const saved: SettingsField[] = [];
   for (const step of steps) {
@@ -208,7 +208,13 @@ export async function saveAgentSettings(agent: AgentForSave, edits: AgentEdits, 
           }
         }
       }
-      await call(step.path, { method: step.method, body: step.body });
+      // Keep mixed saves atomic when they include settings only the v2 PUT accepts.
+      if (sessionConfig && step.method === "PUT" && step.fields.every(field =>
+        field === "instructions" || field === "builtins" || field === "mcpServers")) {
+        await call(`/v3/sessions/${encodeURIComponent(agent.id)}/config`, { method: "PATCH", body: step.body });
+      } else {
+        await call(step.path, { method: step.method, body: step.body });
+      }
       saved.push(...step.fields);
     } catch (caught) {
       return { saved, failed: { fields: step.fields, error: caught instanceof Error ? caught : new Error(String(caught)) } };

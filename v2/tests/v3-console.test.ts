@@ -42,7 +42,7 @@ test("console proxy enforces the v3 route allowlist and mutation checks", async 
     ["PATCH", "sessions/reset-models"], ["POST", "sessions/reset-models/extra"],
     ["DELETE", "sessions/a"], ["PATCH", "issues"], ["PATCH", "issues/one/history"], ["POST", "issues/one"], ["PATCH", "webhooks/one"], ["POST", "webhooks/one/test"],
   ] as const) assert.equal((await send(method, path)).status, 405);
-  const writes = new Set(["reset_session_models", "send_message", "start_run", "answer_input", "cancel_session_run", "cancel_run"]);
+  const writes = new Set(["update_session_config", "reset_session_models", "send_message", "start_run", "answer_input", "cancel_session_run", "cancel_run"]);
   for (const [name, [method, template]] of Object.entries(v3Routes)) {
     if (method === "GET" || name === "query_sql" || name === "update_issue") continue;
     const path = template.slice(4).replace(/:\w+/g, "id");
@@ -81,6 +81,9 @@ test("console proxy enforces the v3 route allowlist and mutation checks", async 
     const path = template.slice("/v3/".length).replace(/:\w+/g, "id");
     assert.equal((await send("GET", path)).status, 200, path);
   }
+  assert.equal((await send("PATCH", "sessions/id/config")).status, 200);
+  assert.equal(forwarded.at(-1), "PATCH " + ORIGIN + "/v3/sessions/id/config");
+  assert.equal((await send("PATCH", "sessions/id/config/extra")).status, 405);
   forwarded.length = 0;
   assert.equal((await send("GET", "sessions?state=queued")).status, 200);
   assert.equal((await send("GET", "sessions?agent=help&modelDiffers=true&limit=1")).status, 200);

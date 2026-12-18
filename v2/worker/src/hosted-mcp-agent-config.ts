@@ -590,9 +590,9 @@ export async function upsertMcpAgent(
 
 /** Patches an existing keyed agent's configuration (including CAS `expectedModel` / `expectedSpendLimitUsd`). */
 export async function configureMcpAgent(
-  deps: McpAgentConfigDeps,
+  deps: Omit<McpAgentConfigDeps, "runCreds">,
   target: {
-    entry: NonNullable<Awaited<ReturnType<TenantStub["resolveAgent"]>>>;
+    entry: Pick<NonNullable<Awaited<ReturnType<TenantStub["resolveAgent"]>>>, "id" | "key" | "model">;
     stub: RpcStub<AgentDO>;
   },
   rawPatch: Record<string, unknown>,

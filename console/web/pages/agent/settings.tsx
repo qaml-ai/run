@@ -32,8 +32,9 @@ const amountText = (value: number) => (Number.isInteger(value) ? String(value) :
  * The agent's own settings: what it's told, which model answers, what tools it has and how much its helper agents
  * may spend. One Save bar for all of them. Then the facts that don't change here, and the Danger zone.
  */
-export function AgentSettings({ agent, draft, onDraftChange, onSaved, onClear, onDelete }: {
+export function AgentSettings({ agent, sessionConfig, draft, onDraftChange, onSaved, onClear, onDelete }: {
   agent: AgentDetail;
+  sessionConfig?: boolean;
   draft: SettingsDraft;
   /** The agent page's state setter: saves reconcile against the latest draft, not the one they started from. */
   onDraftChange: Dispatch<SetStateAction<SettingsDraft>>;
@@ -89,7 +90,7 @@ export function AgentSettings({ agent, draft, onDraftChange, onSaved, onClear, o
     setError(undefined);
     const submitted = { ...draft };
     try {
-      const result = await saveAgentSettings(agent, changed);
+      const result = await saveAgentSettings(agent, changed, undefined, sessionConfig);
       if (result.saved.length) await onSaved();
       onDraftChange(current => draftAfterSave(current, submitted, result.saved));
       if (result.failed) setError(failureText(agent, result.saved, result.failed.error));
@@ -206,7 +207,8 @@ export function AgentSettings({ agent, draft, onDraftChange, onSaved, onClear, o
                 <div className="flex items-center gap-1">
                   <p className="text-[13px]/5 font-medium">Also connected</p>
                   <InfoTip label="About tools set from code" docs="tools" docsLabel="Tools docs">
-                    These come from the agent's config in the API. You can change MCP bearer credentials below.
+                    {sessionConfig ? "Edit custom tools and MCP servers with camelrun v3 sessions config." : "These come from the agent's config in the API."}
+                    {" "}You can change MCP bearer credentials below.
                   </InfoTip>
                 </div>
                 <ul className="mt-2 divide-y border">

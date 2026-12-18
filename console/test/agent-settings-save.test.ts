@@ -104,13 +104,36 @@ describe("planAgentSave", () => {
   });
 });
 
-function stubSave() {
+function stubSave(sessionConfig = false) {
   const call = vi.fn<(...args: Parameters<typeof api>) => Promise<unknown>>().mockResolvedValue(undefined);
-  const save = (edits: AgentEdits) => saveAgentSettings(agent, edits, <T>(...args: Parameters<typeof api>) => call(...args) as Promise<T>);
+  const save = (edits: AgentEdits) => saveAgentSettings(agent, edits, <T>(...args: Parameters<typeof api>) => call(...args) as Promise<T>, sessionConfig);
   return { call, save };
 }
 
 describe("saveAgentSettings", () => {
+  it("uses the session ID for v3 settings and keeps the connection conflict check", async () => {
+    const { call, save } = stubSave(true);
+    call.mockResolvedValueOnce(agent);
+    const edits = { instructions: "Updated", builtins: agent.builtins.slice(1), mcpServers: [] };
+    await save(edits);
+    expect(call.mock.calls).toStrictEqual([
+      ["/v2/agents/agt_1"], ["/v3/sessions/agt_1/config", { method: "PATCH", body: edits }],
+    ]);
+    call.mockResolvedValueOnce({ ...agent, mcpServers: [] });
+    expect((await save(edits)).failed?.error).toMatchObject({ status: 409 });
+    expect(call).toHaveBeenCalledTimes(3);
+  });
+
+  it("keeps mixed connection edits in one request", async () => {
+    const { call, save } = stubSave(true);
+    call.mockResolvedValueOnce(agent);
+    const edits = { credentials: [{ credential: "desk" }], mcpServers: [] };
+    await save(edits);
+    expect(call.mock.calls).toStrictEqual([
+      ["/v2/agents/agt_1"], ["/v2/agents/team%2Fbot%20one", { method: "PUT", body: edits }],
+    ]);
+  });
+
   it("refuses to put when the current key differs", async () => {
     const { call, save } = stubSave();
     call.mockResolvedValueOnce({ id: agent.id, key: "new-name" });

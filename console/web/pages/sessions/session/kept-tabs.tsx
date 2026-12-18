@@ -7,6 +7,7 @@ import type { RowMenuItem } from "@/components/row-menu";
 import { Skeleton } from "@/components/ui/skeleton";
 import { reloadAgentIndex } from "@/lib/agent-index";
 import { api, useApi, type AgentDetail } from "@/lib/api";
+import { USE_V3 } from "@/lib/client/version";
 import { openDrawer } from "@/lib/drawers";
 import { navigate, useNavigationGuard } from "@/lib/router";
 import { lazyNamed } from "@/lib/utils";
@@ -82,6 +83,7 @@ export function KeptTab({ tab, id, kept, onChanged, onDialog }: {
   } else {
     body = (
       <AgentSettings
+        sessionConfig={USE_V3}
         agent={record.data}
         draft={kept.draft}
         onDraftChange={kept.setDraft}

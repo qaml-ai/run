@@ -162,6 +162,11 @@ export default {
       };
       return Response.json({ during: await race(false), late: await race(true) });
     }
+    if (action.startsWith("session-header:")) {
+      const agent = env.AGENT_DO.getByName(action.split(":")[1]!) as unknown as AgentDO;
+      const state = await agent.getState();
+      return Response.json({ restored: state.mcpServers[0]?.headers?.Authorization === "fixture" });
+    }
     if (action.startsWith("event:")) {
       const agent = env.AGENT_DO.getByName(action.slice(6)) as unknown as AgentDO;
       await agent.emitSessionEvent();

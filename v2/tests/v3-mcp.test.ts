@@ -233,6 +233,13 @@ test("hosted MCP separates the v3 agent and session catalog from v2", async (t) 
   for (const name of ["get_me", "get_billing", "get_limits", "get_usage", "list_people", "list_webhooks"]) {
     await forbidden(name, {});
   }
+  await forbidden("update_session_config", { session: "help", mcpServers });
+  const patched = await call("update_session_config", { session: "help", instructions: "Updated", mcpServers }, writer);
+  assert.equal(patched.isError, false, patched.json.error?.code);
+  assert.equal(patched.json.id, session.json.id);
+  assert.equal(patched.json.instructions, "Updated");
+  assert.equal(patched.json.mcpServers[0].name, "catalog");
+  assert.equal((await call("get_session", { session: session.json.id })).json.instructions, "Updated");
   await forbidden("create_webhook", { confirm: true, url: "https://hooks.example.org/team" });
   const aws = {
     key: "monitor", awsRoleArn: "arn:aws:iam::123456789012:role/Monitor",

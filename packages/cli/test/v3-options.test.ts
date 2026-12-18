@@ -13,6 +13,13 @@ import { main } from "../src/cli.ts";
 import { parseV3, requestOptions } from "../src/v3-options.ts";
 
 describe("v3 command options", () => {
+  it("patches session settings and clears tools without sending other settings", () => {
+    const { flags } = parseV3(["--instructions", "Brief", "--tools", "[]", "--mcp-servers", "[]"]);
+    assert.deepEqual(requestOptions("update_session_config", flags, []).body, {
+      instructions: "Brief", tools: [], mcpServers: [],
+    });
+  });
+
   it("sends approval templates through --tools", () => {
     const tools = [{ name: "refund", requiresApproval: true, approvalSummary: "${{amount}} refund" }];
     for (const op of ["create_agent", "replace_agent", "update_agent", "create_session"] as const) {

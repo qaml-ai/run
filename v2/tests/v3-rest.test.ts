@@ -318,6 +318,9 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
     await stream.cancel();
     assert.match(text, /id: \d+\nevent: session\.updated\ndata: .*"sessionId":"agt_fixture"/);
     assert.equal(waiting.status, "input_required");
+    const edited = await api(path + "/config", "PATCH", { instructions: "Ask before deciding." });
+    assert.equal(edited.state, STATUS.waiting);
+    assert.equal(edited.instructions, "Ask before deciding.");
     // Queuing behind a paused run keeps cancellation deterministic, even on slow CI workers.
     for (const flat of [false, true]) {
       const run = await post(path + "/runs", { prompt: "next", supersedeInputs: false, wait: false });
@@ -364,6 +367,48 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
     assert.equal((await proxy(path + "/messages", { prompt: "denied" })).status, 401);
   });
 
+  await t.test("session config patches merge by ID or key and never claim a new key", async () => {
+    const { api, rejects, control } = await tenant();
+    const path = "/v3/sessions/desk";
+    await rejects(404, "session_not_found", path + "/config", "PATCH", { instructions: "missing" });
+    await rejects(404, "session_not_found", path);
+    const session = await api("/v3/sessions", "POST", { key: "desk", model: "mock/default", instructions: "Before" });
+    const byId = "/v3/sessions/" + session.id + "/config";
+    await client(session.sessionToken).rejects(403, "forbidden", byId, "PATCH", { instructions: "denied" });
+    const server = { name: "desk", url: "https://help.example/mcp" };
+    for (const patch of [{}, { instructions: 1 }, { systemPrompt: "a", instructions: "b" }, { tools: [{}] },
+      { mcpServers: [{ ...server, vaultOAuth: {} }] }, { egressSecrets: [] }, { model: "mock/default" }, { key: "new" }]) {
+      await rejects(400, "invalid_request", byId, "PATCH", patch);
+    }
+    const tool = { name: "lookup", client: true, description: "Find a ticket", parameters: { type: "object" } };
+    const changed = await api(byId, "PATCH", { tools: [tool], builtins: ["human"] });
+    assert.equal(changed.instructions, "Before");
+    assert.equal(changed.key, "desk");
+    const value = "fixture";
+    const saved = await api(path + "/config", "PATCH", {
+      systemPrompt: "After", mcpServers: [{ ...server, headers: { Authorization: value } }],
+    });
+    assert.ok(!JSON.stringify(saved).includes(value));
+    assert.ok(!("sessionToken" in saved));
+    assert.ok(saved.mcpServers[0].headers.Authorization === "***");
+    await api(byId, "PATCH", { mcpServers: saved.mcpServers });
+    assert.equal((await control("session-header:" + session.id)).restored, true);
+    await rejects(400, "redacted_value_unmatched", byId, "PATCH", {
+      mcpServers: [{ ...saved.mcpServers[0], url: "https://other.example/mcp" }],
+    });
+    const current = await api(path);
+    assert.equal(current.id, session.id);
+    assert.equal(current.instructions, "After");
+    assert.deepEqual(current.builtins, ["human"]);
+    assert.deepEqual(current.tools, [tool]);
+    assert.deepEqual(current.mcpServers, saved.mcpServers);
+    await api(byId, "PATCH", { tools: [], mcpServers: [] });
+    const cleared = await api(path);
+    assert.deepEqual(cleared.tools, []);
+    assert.deepEqual(cleared.mcpServers, []);
+    assert.equal(cleared.instructions, "After");
+  });
+
   await t.test("the opt-in SDK and the default SDK address the same history", async () => {
     const init = await fetch(origin + "/__obs-test/init", { method: "POST" });
     assert.equal(init.status, 200);
@@ -395,6 +440,11 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
     assert.equal((await v3.runs.listForSession(session.id)).runs[0].runId, run.id);
     assert.equal(run.status, "completed");
     const history = await v3.sessions.history(session.key);
+    const updated = await v3.sessions.updateConfig(session.id, { instructions: "Keep replies short." });
+    assert.equal(updated.key, session.key);
+    assert.equal(updated.agentId, agent.id);
+    assert.equal(updated.instructions, "Keep replies short.");
+    assert.deepEqual((await v3.sessions.history(session.key)).messages, history.messages);
     assert.deepEqual(history.messages, await handle.history());
     assert.ok(history.messages.length > 0);
     assert.ok((await v3.sessions.events(session.id, { runId: run.id })).events.length > 0);
