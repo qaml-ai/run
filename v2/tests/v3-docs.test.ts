@@ -40,6 +40,16 @@ test("v3 OpenAPI distinguishes session creation, session runs and stateless runs
   for (const field of ["definition", "modelNeedsChoosing", "outputSchemaRetries", "egressSecrets"]) assert.ok(!session[field], field);
   for (const field of ["origin", "channelWatch", "images"]) assert.ok(!start.properties[field], field);
   assert.ok(once.properties.images);
+  assert.ok(once.properties.tools.items.properties.url);
+  assert.ok(session.tools.items.properties.approvalSummary);
+  assert.ok(session.mcpServers.items.properties.auth);
+  assert.ok(!session.mcpServers.items.properties.vaultOAuth && !session.mcpServers.items.properties.vaultWag);
+  assert.ok(session.browser.properties.maxSessions && session.sandbox.properties.buildContext);
+  assert.deepEqual(session.delegate.properties.defaultBranch.enum, ["new", "shared", null]);
+  assert.ok(!session.sandbox.properties.packages.properties.gem);
+  assert.ok(start.properties.browserCredentials.items.properties.cookies.anyOf.some((s: { type: string }) => s.type === "string"));
+  const trial = schemas.Replay.properties.results.items.properties;
+  assert.ok(trial.metrics.properties.durationMs && trial.replay.properties.divergence);
   for (const field of ["output", "error", "queuedAt", "queuePosition", "startedAt", "endedAt", "replayPoints"]) {
     assert.ok(schemas.Run.properties[field], field);
   }

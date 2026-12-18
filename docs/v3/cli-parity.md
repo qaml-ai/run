@@ -1,6 +1,6 @@
 # Hosted v3 MCP and the CLI
 
-All 72 hosted v3 MCP tools have a distinct CLI command.
+All 74 hosted v3 MCP tools have a distinct CLI command.
 The CLI now offers command-specific help, named flags, readable terminal output
 and JSON for scripts. No tool is excluded.
 

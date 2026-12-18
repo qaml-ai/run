@@ -91,7 +91,7 @@ Native session runs use the workspace references above.
 
 | Job | Where to do it |
 | --- | --- |
-| Manage eval sets and runs | `/v2/evals/sets`, `/v2/evals/sets/{slug}`, `/v2/evals/runs`, `/v2/evals/runs/{id}` and its `/cancel` route. V3 can start a replay. Read its result as an eval run. |
+| Manage eval sets and runs | `/v2/evals/sets`, `/v2/evals/sets/{slug}`, `/v2/evals/runs`, `/v2/evals/runs/{id}` and its `/cancel` route. For replays, use `GET /v3/replays/{id}` and `POST /v3/replays/{id}/cancel`. |
 | Review suggestions and compare results | `/v2/evals/suggestions` and `/v2/evals/suggestions/{id}` with `/accept`, `/dismiss` or `/save`. Use `POST /v2/evals/compare` or `GET /v2/evals/runs/{id}/comparison`. |
 | Generate or save improvements | `POST /v2/improvements/generate`, `POST /v2/improvements/{id}/save`. |
 | Write goals and experiments | PUT or DELETE `/v2/goals/{slug}`. POST `/v2/experiments` to create, then POST to `/v2/experiments/{id}/start`, `/stop`, `/promote` or `/discard`. V3 reads goals, experiments and results. |
