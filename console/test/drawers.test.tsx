@@ -402,7 +402,7 @@ it("counts one affected run for two recovered errors, including one-offs in the 
   const grouped = api.requests.find(sql => sql.includes("AS failed_runs"));
   expect(grouped).toContain("COUNT(DISTINCT CASE");
   expect(grouped).toContain("definition_slug = 'support'");
-  expect(api.requests).not.toContain("issues");
+  // The list's counts come from the warehouse. `issues` is read only for each group's state.
 });
 
 it("never assigns the missing 50 of 250 model calls to running time", async () => {

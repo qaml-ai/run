@@ -16,7 +16,8 @@ afterEach(() => {
 
 // Tab reads before this change, with 0 / 10 enabled goals, were
 // Overview 11 / 33, Usage 9 / 9, Spend 11 / 11, Issues 14 / 14 and Outcomes 62 / 162.
-const counts = { overview: [11, 15], usage: [9, 9], spend: [11, 11], issues: [9, 9], outcomes: [8, 10] };
+// Each tab reads the team's issue states once, for the Issues count.
+const counts = { overview: [12, 16], usage: [10, 10], spend: [12, 12], issues: [10, 10], outcomes: [9, 11] };
 const tabs = Object.keys(counts) as (keyof typeof counts)[];
 const shell = ["v2/me", "v2/me/v1-migration", "v2/billing", "v3/sessions"];
 const coverage = { truncated: false, pipelineConfigured: null };

@@ -71,7 +71,7 @@ export function IssuesWorth({ state, failed, list, onHighlight }: {
         </>
       );
       const action = top
-        ? { label: "Open issue", onClick: () => openDrawer("issue", top.key) }
+        ? { label: "See issue", onClick: () => openDrawer("issue", top.key) }
         : {
           label: `See ${formatCount(total)} ${total === 1 ? "run" : "runs"}`,
           onClick: () => openRuns({ ...dayBounds(first, last), status: ["failed"], agent: state.agent }),

@@ -11,10 +11,13 @@ function Note({ children }: { children: ReactNode }) {
   return <p className="bg-card text-muted-foreground flex min-h-11 flex-wrap items-center gap-x-1 border px-3 py-2.5 text-[13px]/[18px]">{children}</p>;
 }
 
-/** The top open issues for this Home filter, by Recommended, and a link to all of them. */
+/**
+ * The top open issues for this Home filter, by Recommended, and a link to all of them. Resolved and ignored issues
+ * leave it; a regressed one is open again and says so.
+ */
 export function OpenIssuesSection({ state, limit = 3 }: OpenIssuesSectionProps) {
   const list = useIssueList({ days: state.window.days, agent: state.agent, pickedDay: state.day });
-  const all = list.data?.issues;
+  const all = list.data?.issues.filter(issue => issue.bucket === "open");
   const open = all?.filter(issue => issue.status !== "Quiet");
   const count = all?.length ?? 0;
   let body: ReactNode;
@@ -33,7 +36,7 @@ export function OpenIssuesSection({ state, limit = 3 }: OpenIssuesSectionProps) 
         <h2 className="text-base/6 font-semibold">Open issues</h2>
         {count > 0 && (
           <span className="text-[13px]/5">
-            <InlineLink to={state.hrefFor("issues")}>{count === 1 ? "1 issue" : `All ${formatCount(count)} issues`}</InlineLink>
+            <InlineLink to={state.hrefFor("issues")}>{count > limit ? `All ${formatCount(count)} open issues` : "Go to Issues"}</InlineLink>
           </span>
         )}
       </div>

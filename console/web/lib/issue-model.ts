@@ -1,43 +1,77 @@
-import type { IssueGroup, IssueGroups, IssueRef } from "./client/types";
+import type { IssueGroup, IssueGroups, IssueRef, IssueState } from "./client/types";
 import { formatCount } from "./time-words";
 
-export type IssueStatus = "Escalating" | "New" | "Ongoing" | "Quiet";
+export type IssueStatus = "Escalating" | "New" | "Ongoing" | "Quiet" | "Regressed";
+/** The Issues tabs. A regressed issue is open again. */
+export type IssueBucket = "open" | "resolved" | "ignored";
+/** An issue's latest state change, as `GET /v3/issues` and `PATCH /v3/issues/{id}` return it. */
+export type IssueStateRow = { id: string; state: IssueState; actor: string; at: number; version: number };
 export type IssueKind = "Tool error" | "Model error" | "Runtime error" | "Delivery error" | "Refused" | "API error" | "Queued";
 export type IssueSort = "Recommended" | "Most people" | "Most runs" | "Newest" | "Last seen";
 export type TitlePart = { text: string; code?: boolean };
 export type IssueView = IssueGroup & {
   kind: IssueKind; silent: boolean; status: IssueStatus;
+  /**
+   * The one name every page uses for this issue: "61 people hit create_refund timeouts". `title` is the same words with
+   * the tool name marked as code.
+   */
   title: TitlePart[]; titleText: string; detail: TitlePart[]; shortName: TitlePart[];
   runsShown: number; score: number;
+  /** Which Issues tab it's in. Open when the API keeps no state for it (the queue issue, or no v3). */
+  bucket: IssueBucket;
+  /** The v3 issue and its latest state change. Undefined when the API keeps no state for it. */
+  change?: IssueStateRow;
 };
 export type IssueList = {
   issues: IssueView[]; oneOffs: IssueView[]; bucketDays: string[]; rangeDays: string[];
   truncated: boolean; freshnessLagMs: number | null;
+  /**
+   * Why there are no issue states: "failed" when they couldn't load, "unsupported" before v3. Every issue then shows as
+   * open and can't be resolved from here.
+   */
+  stateless?: "failed" | "unsupported";
 };
 
 export const SORTS: Record<IssueSort, string> = {
-  Recommended: "people affected, weighted by how fast the issue is growing.",
+  Recommended: "issues that came back or are growing first, then people affected, weighted by how fast each is growing.",
   "Most people": "the most people affected first.",
   "Most runs": "the most affected runs first.",
   Newest: "first seen most recently.",
   "Last seen": "happened most recently.",
 };
 
-export const STATUS_TIPS: Record<IssueStatus, string> = {
-  Escalating: "More runs a day in the last 3 days than in the 4 days before.",
-  New: "First seen in the last 7 days.",
-  Ongoing: "Seen in the last 3 days, at a steady or falling rate.",
-  Quiet: "Not seen in the last 3 days.",
+/** Each status word explained on hover, leading with the word as mock F does. */
+export const STATUS_TIPS: Record<IssueStatus | "Resolved" | "Ignored", string> = {
+  Escalating: "Escalating: more runs a day in the last 3 days than in the 4 days before.",
+  Regressed: "Regressed: it was marked resolved, then happened again, so it reopened.",
+  New: "New: first seen in the last 7 days.",
+  Ongoing: "Ongoing: seen in the last 3 days, at a steady or falling rate.",
+  Quiet: "Quiet: not seen in the last 3 days.",
+  Resolved: "Resolved: marked fixed. If it happens again, it reopens as Regressed.",
+  Ignored: "Ignored: it stays out of Open and the Issues count, even if it happens again.",
 };
+
+/** What the status column says: the API's state for resolved and ignored issues, the issue's activity otherwise. */
+export const shownStatus = (issue: IssueView): IssueStatus | "Resolved" | "Ignored" =>
+  issue.bucket === "resolved" ? "Resolved" : issue.bucket === "ignored" ? "Ignored" : issue.status;
+
+/** How `GET /v3/issues` names an error group: its key, layer, category and tool. */
+export const groupKey = ({ key, layer, category, toolName }: Omit<IssueRef, "source">) =>
+  JSON.stringify([key, layer, category, toolName ?? ""]);
+
+export const bucketOf = (state: IssueState | undefined): IssueBucket =>
+  state === "resolved" || state === "ignored" ? state : "open";
 
 export const issueRef = ({ key, source, layer, category, toolName }: IssueGroup): IssueRef =>
   ({ key, source, layer, category, toolName });
 
-const weight: Record<IssueStatus, number> = { Escalating: 2, New: 1.5, Ongoing: 1, Quiet: 0.25 };
+const weight: Record<IssueStatus, number> = { Escalating: 2, Regressed: 2, New: 1.5, Ongoing: 1, Quiet: 0.25 };
 const sum = (values: number[]) => values.reduce((total, n) => total + n, 0);
 const hour = 3_600_000;
 
-function statusOf({ daily, firstSeen, lastSeen }: IssueGroup, now: number): IssueStatus {
+function statusOf({ daily, firstSeen, lastSeen }: IssueGroup, now: number, state?: IssueState): IssueStatus {
+  // A regression outranks the issue's activity: someone thought it was fixed.
+  if (state === "regressed") return "Regressed";
   if (now - lastSeen > 72 * hour) return "Quiet";
   const recent = sum(daily.slice(-3));
   const earlier = sum(daily.slice(-7, -3));
@@ -138,8 +172,11 @@ function shortNameOf({ source }: IssueGroup, noun: TitlePart[]): TitlePart[] {
   return first.code ? noun : joined([{ text: first.text.replace(/^(?:the|your|an?) /, "") }, ...rest]);
 }
 
+/** A regression is a fix that didn't hold and an escalation is growing: Recommended puts both ahead of the rest. */
+const urgent = (issue: IssueView) => (issue.status === "Regressed" || issue.status === "Escalating" ? 1 : 0);
+
 const compare: Record<IssueSort, (a: IssueView, b: IssueView) => number> = {
-  Recommended: (a, b) => b.score - a.score || b.runs - a.runs || b.lastSeen - a.lastSeen,
+  Recommended: (a, b) => urgent(b) - urgent(a) || b.score - a.score || b.runs - a.runs || b.lastSeen - a.lastSeen,
   "Most people": (a, b) => b.people - a.people || b.runs - a.runs,
   "Most runs": (a, b) => b.runs - a.runs || b.people - a.people,
   Newest: (a, b) => b.firstSeen - a.firstSeen,
@@ -150,9 +187,14 @@ export function sortIssues(list: IssueView[], sort: IssueSort): IssueView[] {
   return list.toSorted(compare[sort]);
 }
 
+/**
+ * `states` maps `groupKey` to each issue's latest state change; undefined when they couldn't load. The queue issue never
+ * has one: the API keeps state only for error groups.
+ */
 export function buildIssueList(
   { groups, truncated, freshnessLagMs }: IssueGroups,
   { rangeDays, bucketDays, now, pickedDay }: { rangeDays: string[]; bucketDays: string[]; now: number; pickedDay?: string },
+  states?: ReadonlyMap<string, IssueStateRow>,
 ): IssueList {
   const issues: IssueView[] = [], oneOffs: IssueView[] = [];
   const picked = pickedDay === undefined ? undefined : bucketDays.indexOf(pickedDay);
@@ -164,9 +206,10 @@ export function buildIssueList(
     const kind = group.source === "queue" ? "Queued" : layer.kind;
     const noun = nounOf(group, layer);
     const title = titleOf(group, noun);
-    const status = statusOf(group, now);
+    const change = group.source === "errors" ? states?.get(groupKey(group)) : undefined;
+    const status = statusOf(group, now, change?.state);
     const view: IssueView = {
-      ...group, kind, status, runsShown, score: group.people * weight[status],
+      ...group, kind, status, runsShown, score: group.people * weight[status], bucket: bucketOf(change?.state), change,
       silent: group.source === "errors" && group.failedRuns === 0 && group.finishedRuns > 0,
       title, titleText: title.map(part => part.text).join(""), detail: detailOf(group), shortName: shortNameOf(group, noun),
     };
