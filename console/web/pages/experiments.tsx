@@ -300,7 +300,7 @@ function Comparison({ control, candidate, significance, preview, live = false }:
         <Table className="max-sm:[&_td]:px-1.5 max-sm:[&_th]:px-1.5">
           <TableHeader>
             {preview
-              ? <TableRow><Head>Metric</Head><Head numeric>Current setup</Head><Head numeric>With the change</Head></TableRow>
+              ? <TableRow><TableHead>Metric</TableHead><TableHead numeric>Current setup</TableHead><TableHead numeric>With the change</TableHead></TableRow>
               : <TableRow><TableHead>Metric</TableHead><TableHead numeric>Control</TableHead><TableHead numeric>Candidate</TableHead></TableRow>}
           </TableHeader>
           <TableBody>
@@ -384,11 +384,6 @@ function write(id: string, action: "go-live" | "stop" | "apply", confirm?: strin
   return api(path, { method: "POST", body: confirm ? { confirm } : undefined });
 }
 
-/** Table heads in the preview read as data: sentence case, muted, the body's face. */
-function Head({ children, numeric, className }: { children: ReactNode; numeric?: boolean; className?: string }) {
-  return <th className={cn("text-muted-foreground h-10 px-3 align-middle text-xs/4 font-medium whitespace-nowrap", numeric ? "text-right" : "text-left", className)}>{children}</th>;
-}
-
 function PreviewStatus({ item }: { item: ListedExperiment }) {
   if (item.lifecycle === "Live") return <StatusDot tone="live">Live</StatusDot>;
   // The other states line up with Live's word, with no dot: only live things are marked.
@@ -435,12 +430,12 @@ function PreviewExperiments() {
             <Table>
               <TableHeader>
                 <TableRow>
-                  <Head className="w-[30%]">Experiment</Head>
-                  <Head>Session</Head>
-                  <Head>Status</Head>
-                  <Head className="hidden w-[36%] md:table-cell">Result</Head>
-                  <Head numeric className="hidden sm:table-cell">Created</Head>
-                  <Head><span className="sr-only">Next step</span></Head>
+                  <TableHead className="w-[30%]">Experiment</TableHead>
+                  <TableHead>Session</TableHead>
+                  <TableHead>Status</TableHead>
+                  <TableHead className="hidden w-[36%] md:table-cell">Result</TableHead>
+                  <TableHead numeric className="hidden sm:table-cell">Created</TableHead>
+                  <TableHead><span className="sr-only">Next step</span></TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>

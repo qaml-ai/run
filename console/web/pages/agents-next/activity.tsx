@@ -1,9 +1,9 @@
 import { useMemo } from "react";
 import { ActivityGrid, ActivityLegend, missedDays, ymd } from "@/components/obs/activity-grid";
+import { openRuns } from "@/components/obs/drawers/runs-filter";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useActivity } from "@/lib/client/agents";
 import { isAnalyticsUnavailable } from "@/lib/client/request";
-import { openDrawer } from "@/lib/drawers";
 import { formatCount, formatDayLabel } from "@/lib/time-words";
 
 const listDates = (dates: string[]) => {
@@ -33,7 +33,7 @@ export function ActivityCard({ agent, now, marks, covered }: {
     const [y, m, d] = date.split("-").map(Number);
     const since = +new Date(y, m - 1, d);
     const until = Math.min(+new Date(y, m - 1, d + 1), now);
-    openDrawer("runs", new URLSearchParams({ agent, since: String(since), until: String(until) }).toString());
+    openRuns({ agent, since, until });
   }
 
   if (covered && activity.error && isAnalyticsUnavailable(activity.error)) return null;

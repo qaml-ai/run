@@ -1,6 +1,7 @@
 import { useState, type ReactNode } from "react";
+import { openRuns } from "@/components/obs/drawers/runs-filter";
 import { InlineLink } from "@/components/obs/inline-link";
-import { Table, TableBody, TableFrame, TableHeader, TableMeta, TableRow } from "@/components/ui/table";
+import { Table, TableBody, TableFrame, TableHead, TableHeader, TableMeta, TableRow } from "@/components/ui/table";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { agentPath } from "@/lib/config-changes";
 import { openDrawer } from "@/lib/drawers";
@@ -9,10 +10,9 @@ import { navigate } from "@/lib/router";
 import { formatCount, formatRunCost, formatSpend } from "@/lib/time-words";
 import { cn } from "@/lib/utils";
 import type { Breakdown, BreakdownBy, BreakdownRow } from "../usage/model";
-import { Cell, Change, Head, LinkRow, RowButton, RowLink, TableFooter, TotalRow } from "../usage/obs-table";
-import { toolRunsFilter } from "../usage/tools-view";
+import { Cell, Change, LinkRow, RowButton, RowLink, TableFooter, TotalRow } from "../usage/obs-table";
+import { openToolRuns } from "../usage/tools-view";
 import { periodWords, plural, shareWords } from "../usage/words";
-import { runsFilter } from "../usage/shared";
 
 const columnName: Record<BreakdownBy, string> = { model: "Model", agent: "Agent", person: "Person", tool: "Tool" };
 // Ink down to light grey: the five biggest rows, then Other. Red stays for failures only.
@@ -30,10 +30,10 @@ function line(row: BreakdownRow, state: HomeState, setBy: (by: BreakdownBy) => v
       return {
         name: row.name, plain: row.name, mono: true,
         meta: row.estimatedCalls ? `≈ ${plural(row.estimatedCalls, "call", "calls")} priced from token counts` : undefined,
-        open: () => openDrawer("runs", runsFilter(window.since, window.until, agent, { model: row.key })),
+        open: () => openRuns({ since: window.since, until: window.until, agent, model: row.key }),
       };
     case "notModelCalls":
-      return { name: "Tools and running time", plain: "Tools and running time", meta: "Tool fees, and time agents spent working", open: () => setBy("tool") };
+      return { name: "Tools and running time", plain: "Tools and running time", meta: "Tool fees and time agents spent working", open: () => setBy("tool") };
     case "modelCalls":
       return { name: "Model calls", plain: "Model calls", meta: "What the models charged for every call", open: () => setBy("model") };
     case "runningTime":
@@ -41,7 +41,7 @@ function line(row: BreakdownRow, state: HomeState, setBy: (by: BreakdownBy) => v
     case "tool":
       return {
         name: row.name, plain: row.name, mono: true, meta: row.calls !== undefined ? plural(row.calls, "call", "calls") : undefined,
-        open: () => openDrawer("runs", toolRunsFilter(row.name, state)),
+        open: () => openToolRuns(row.name, state),
       };
     case "agent":
       return {
@@ -125,10 +125,10 @@ export function WhereItWent({ state, data, setBy, shown, onMore, onFewer, compar
         <Table>
           <TableHeader>
             <TableRow className="hover:bg-transparent">
-              <Head>{columnName[by]}</Head>
-              <Head numeric className="w-[14%]">Share</Head>
-              <Head numeric className="w-[18%]">{words.column}</Head>
-              <Head numeric className="w-[16%]">Spend</Head>
+              <TableHead>{columnName[by]}</TableHead>
+              <TableHead numeric className="w-[14%]">Share</TableHead>
+              <TableHead numeric className="w-[18%]">{words.column}</TableHead>
+              <TableHead numeric className="w-[16%]">Spend</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>

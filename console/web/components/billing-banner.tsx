@@ -1,6 +1,7 @@
 import { ChevronRight, Info, TriangleAlert } from "lucide-react";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { buttonVariants } from "@/components/ui/button";
+import { Money, MONEY } from "@/components/money";
 import { type Billing } from "@/lib/api";
 import { formatUsd } from "@/lib/format";
 import { Link } from "@/lib/router";
@@ -141,7 +142,7 @@ export function CreditRow({ billing }: { billing?: Billing }) {
       className="hover:bg-muted focus-visible:ring-ring flex h-8 items-center gap-2 pr-1.5 pl-2.5 text-[13px] outline-none transition-colors focus-visible:ring-2 focus-visible:ring-inset"
     >
       <span className="text-muted-foreground">{credit.label}</span>
-      <span className="ml-auto flex items-center gap-1.5 font-mono tabular-nums">
+      <span className={cn("ml-auto flex items-center gap-1.5", MONEY)}>
         {warns(billing) && <Pixel />}
         {formatUsd(credit.amount)}
         {state === "low" && <span className="text-muted-foreground font-sans">· low</span>}
@@ -160,7 +161,7 @@ export function CreditChip({ billing }: { billing?: Billing }) {
     <Link
       to="settings/billing"
       aria-label={`${credit.label} ${formatUsd(credit.amount)}${state === "low" ? ", low" : ""}`}
-      className="border-border hover:bg-muted focus-visible:ring-ring flex h-8 items-center gap-1.5 border px-2.5 font-mono text-[13px] tabular-nums outline-none transition-colors focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-background"
+      className={cn("border-border hover:bg-muted focus-visible:ring-ring flex h-8 items-center gap-1.5 border px-2.5 text-[13px] outline-none transition-colors focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-background", MONEY)}
     >
       {warns(billing) && <Pixel />}
       <span className="text-muted-foreground font-sans">{credit.label}</span>
@@ -196,7 +197,7 @@ export function BalanceAlert({ billing, hide, hideEmpty, canAddCredit = true }: 
         <Info />
         <AlertTitle>Your starter credit is running low</AlertTitle>
         <AlertDescription>
-          <span className="font-mono">{formatUsd(starterCredit(billing))}</span> left for agents on{" "}
+          <Money usd={starterCredit(billing)} /> left for agents on{" "}
           <span className="font-mono">{billing.starterCreditModel ?? STARTER_MODEL}</span>
           {days !== undefined && <>, {lasts(days)} at your recent spend</>}.{" "}
           {canAddCredit

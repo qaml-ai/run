@@ -6,28 +6,20 @@ import { Link } from "@/lib/router";
 import { cn } from "@/lib/utils";
 import { changeCell } from "./words";
 
-/**
- * Mock F's table heads: Figtree 12/16, muted, sentence case (the data type decision of 2026-12-14), in place of the
- * console's Silkscreen heads. The shared head sets Silkscreen inline, so the family is overridden with !important.
- */
-export function Head({ className, ...props }: ComponentProps<typeof TableHead>) {
-  return <TableHead className={cn("!font-sans text-xs/4 font-medium tracking-normal normal-case", className)} {...props} />;
-}
-
 /** A sortable head: ↓ on the sorted column, ↕ on the others. Sorting is always biggest first. */
 export function SortHead<T extends string>({ label, value, sort, onSort, numeric = true, className }: {
   label: string; value: T; sort: T; onSort: (value: T) => void; numeric?: boolean; className?: string;
 }) {
   const on = sort === value;
   return (
-    <Head numeric={numeric} className={className} aria-sort={on ? "descending" : undefined}>
+    <TableHead numeric={numeric} className={className} aria-sort={on ? "descending" : undefined}>
       <button type="button" onClick={() => onSort(value)} aria-pressed={on}
         className={cn("hover:text-foreground focus-visible:ring-ring inline-flex cursor-pointer items-center gap-1 outline-none focus-visible:ring-2",
           on && "text-foreground")}>
         {label}
         {on ? <ArrowDown aria-hidden="true" className="size-3" /> : <ChevronsUpDown aria-hidden="true" className="text-placeholder size-3" />}
       </button>
-    </Head>
+    </TableHead>
   );
 }
 

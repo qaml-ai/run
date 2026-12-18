@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { CircleCheck, Info, Plus, TriangleAlert, Users } from "lucide-react";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -14,6 +14,7 @@ import { AutoTopUpSection } from "@/components/auto-top-up";
 import { creditState, creditUsage, lasts, onStarterCredit, spendRate, STARTER_MODEL, starterCredit } from "@/components/billing-banner";
 import { ErrorAlert, PageHeader } from "@/components/common";
 import { InfoTip } from "@/components/info-tip";
+import { Money, MONEY } from "@/components/money";
 import { MonthlyCapSection } from "@/components/monthly-cap";
 import { capReached, nextMonthStart } from "@/lib/billing";
 import { SettingsEmpty, SettingsRow, SettingsRows, SettingsSection, SettingsSections } from "@/components/settings-section";
@@ -93,19 +94,19 @@ function AddCreditDialog({ onClose }: { onClose(): void }) {
             aria-label="Amount"
             className="w-full"
           >
-            {PRESETS.map(value => <ToggleGroupItem key={value} value={value} className="flex-1 font-mono">${value}</ToggleGroupItem>)}
+            {PRESETS.map(value => <ToggleGroupItem key={value} value={value} className={cn("flex-1", MONEY)}>${value}</ToggleGroupItem>)}
           </ToggleGroup>
           <div className="grid gap-2">
             <Label htmlFor="credit-amount">Amount (USD)</Label>
-            <Input id="credit-amount" className="font-mono placeholder:font-sans" disabled={busy} inputMode="decimal" value={choice}
+            <Input id="credit-amount" className={cn(MONEY, "placeholder:font-sans")} disabled={busy} inputMode="decimal" value={choice}
               onChange={event => setChoice(event.target.value.replace(/[^0-9.]/g, ""))} />
             <p className="text-muted-foreground text-xs/4">From $5 to $1,000.</p>
           </div>
           {valid && (
             <dl className="bg-muted grid grid-cols-[1fr_auto] gap-y-1 border p-3 text-[13px]/5 tabular-nums">
-              <dt>Credit</dt><dd className="pl-4 text-right font-mono">{formatUsd(amount)}</dd>
-              <dt className="text-muted-foreground">Processing fee (5.5%)</dt><dd className="text-muted-foreground pl-4 text-right font-mono">{formatUsd(fee)}</dd>
-              <dt className="mt-1 border-t pt-2 font-medium">Total</dt><dd className="mt-1 border-t pt-2 pl-4 text-right font-mono font-medium">{formatUsd(amount + fee)}</dd>
+              <dt>Credit</dt><dd className={cn("pl-4 text-right", MONEY)}>{formatUsd(amount)}</dd>
+              <dt className="text-muted-foreground">Processing fee (5.5%)</dt><dd className={cn("text-muted-foreground pl-4 text-right", MONEY)}>{formatUsd(fee)}</dd>
+              <dt className="mt-1 border-t pt-2 font-medium">Total</dt><dd className={cn("mt-1 border-t pt-2 pl-4 text-right font-medium", MONEY)}>{formatUsd(amount + fee)}</dd>
             </dl>
           )}
           <DialogFooter>
@@ -160,7 +161,7 @@ function activityRows(entries: LedgerEntry[], preview = false): ActivityRow[] {
 
 function Amount({ value }: { value: number }) {
   return (
-    <span className={cn("font-mono tabular-nums", value > 0 ? "text-foreground font-medium" : "text-muted-foreground")}>
+    <span className={cn(MONEY, value > 0 ? "text-foreground font-medium" : "text-muted-foreground")}>
       {value > 0 ? "+" : ""}{formatUsd(value)}
     </span>
   );
@@ -172,7 +173,9 @@ function Activity({ entries }: { entries: LedgerEntry[] }) {
   return (
     <SettingsSection
       title="Activity"
-      description={<>Credit added and spent, newest first. For spend by day and model, see <Link to="usage" className={LINK}>Usage</Link>.</>}
+      description={preview
+        ? <>Credit added and spent, newest first. For spend by day and model, see <Link to="spend" className={LINK}>Spend</Link>.</>
+        : <>Credit added and spent, newest first. For spend by day and model, see <Link to="usage" className={LINK}>Usage</Link>.</>}
     >
       {rows.length === 0 ? (
         <SettingsEmpty>{preview ? "Nothing yet. Credit you add, and what your sessions spend, shows up here." : "Nothing yet. Credit you add, and what your agents spend, shows up here."}</SettingsEmpty>
@@ -180,19 +183,11 @@ function Activity({ entries }: { entries: LedgerEntry[] }) {
         <TableFrame>
           <Table>
             <TableHeader className="hidden sm:table-header-group">
-              {preview ? (
-                <TableRow className="hover:bg-transparent">
-                  <Head>Description</Head>
-                  <Head numeric className="w-44">Date</Head>
-                  <Head numeric className="w-32">Amount</Head>
-                </TableRow>
-              ) : (
-                <TableRow className="hover:bg-transparent">
-                  <TableHead>Description</TableHead>
-                  <TableHead numeric className="w-44">Date</TableHead>
-                  <TableHead numeric className="w-32">Amount</TableHead>
-                </TableRow>
-              )}
+              <TableRow className="hover:bg-transparent">
+                <TableHead>Description</TableHead>
+                <TableHead numeric className="w-44">Date</TableHead>
+                <TableHead numeric className="w-32">Amount</TableHead>
+              </TableRow>
             </TableHeader>
             <TableBody>
               {rows.map(row => (
@@ -251,7 +246,7 @@ function Runway({ billing, amount }: { billing: Billing; amount: number }) {
   const rate = spendRate(creditUsage(billing));
   if (rate.kind === "none") return null;
   const tip = rate.kind === "rate"
-    ? <>{preview ? "You spent" : "Your agents spent"} <span className="font-mono">{formatUsd(rate.perDayUsd)}</span> a day on average over the last {rate.days} full days. Busier days use it faster.</>
+    ? <>{preview ? "You spent" : "Your agents spent"} <Money usd={rate.perDayUsd} /> a day on average over the last {rate.days} full days. Busier days use it faster.</>
     : rate.kind === "early"
       ? "After three full days of use, this says how long your credit lasts at your recent spend."
       : "Nothing was spent, so there's no recent spend to go by.";
@@ -363,7 +358,7 @@ export function BillingPage({ billing, me }: { billing: ReturnType<typeof useApi
               <CardContent className="flex flex-col gap-5 sm:flex-row sm:items-end sm:justify-between">
                 <div className="min-w-0">
                   <p className="text-muted-foreground text-[13px]/[18px]">{onStarter ? "Starter credit" : "Credit balance"}</p>
-                  <p className="mt-1 flex flex-wrap items-baseline gap-x-3 font-mono text-[40px] leading-[48px] font-medium tracking-tight tabular-nums">
+                  <p className={cn("mt-1 flex flex-wrap items-baseline gap-x-3 text-[40px] leading-[48px] font-medium tracking-tight", MONEY)}>
                     {formatUsd(onStarter ? starter : data.balanceUsd)}
                     {low && (
                       <span className="text-muted-foreground flex items-center gap-1.5 self-center font-sans text-[13px]/5 font-normal tracking-normal">
@@ -388,7 +383,7 @@ export function BillingPage({ billing, me }: { billing: ReturnType<typeof useApi
                   {!onStarter && starter > 0 && (
                     <p className="mt-1 flex items-center gap-1 text-[13px]/5">
                       <span>
-                        <span className="font-mono tabular-nums">+{formatUsd(starter)}</span> starter credit for {units} on{" "}
+                        <span className={MONEY}>+{formatUsd(starter)}</span> starter credit for {units} on{" "}
                         <span className="font-mono">{starterModel}</span>
                       </span>
                       <StarterTip model={starterModel} />
@@ -396,7 +391,7 @@ export function BillingPage({ billing, me }: { billing: ReturnType<typeof useApi
                   )}
                   {infra > 0 && (
                     <p className="mt-1 flex items-center gap-1 text-[13px]/5">
-                      <span><span className="font-mono tabular-nums">+{formatUsd(infra)}</span> for {units} using your own model key</span>
+                      <span><span className={MONEY}>+{formatUsd(infra)}</span> for {units} using your own model key</span>
                       <InfoTip label="About free credit">
                         It pays for the running time of {units} that call models with your own provider key. Included models still need credit.
                       </InfoTip>
@@ -419,7 +414,7 @@ export function BillingPage({ billing, me }: { billing: ReturnType<typeof useApi
                     <div className="text-muted-foreground mt-3 flex flex-wrap items-center gap-x-1 text-[13px]/[18px]">
                       {monthSpend !== undefined ? (
                         <>
-                          <span><span className="font-mono tabular-nums">{formatUsd(monthSpend)}</span> spent this month</span>
+                          <span><Money usd={monthSpend} /> spent this month</span>
                           <span aria-hidden="true">·</span>
                         </>
                       ) : !usage.error && (
@@ -430,7 +425,7 @@ export function BillingPage({ billing, me }: { billing: ReturnType<typeof useApi
                       )}
                       {data.monthlyCapUsd > 0 ? (
                         <>
-                          <span>Monthly cap <span className="font-mono tabular-nums">{formatUsd(data.monthlyCapUsd)}</span></span>
+                          <span>Monthly cap <Money usd={data.monthlyCapUsd} /></span>
                           <InfoTip label="About the monthly cap">
                             Once this month's spend reaches the cap, new runs stop until next month. To change it, email <a href={`mailto:${SUPPORT}`} className={LINK}>{SUPPORT}</a>.
                           </InfoTip>
@@ -513,11 +508,6 @@ function SessionLimit({ billing, highlight, account }: { billing: Billing; highl
       </SettingsSection>
     </div>
   );
-}
-
-/** Table heads in the preview read as data: sentence case, muted, the body's face. */
-function Head({ children, numeric, className }: { children: ReactNode; numeric?: boolean; className?: string }) {
-  return <th className={cn("text-muted-foreground h-10 px-3 align-middle text-xs/4 font-medium whitespace-nowrap", numeric ? "text-right" : "text-left", className)}>{children}</th>;
 }
 
 /**

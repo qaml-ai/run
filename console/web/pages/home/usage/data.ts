@@ -12,7 +12,7 @@ import type {
 import { bucketWidth, durationBucket, nearestRank, type Bucket } from "./percentiles";
 import { chartDays, dayCase, historyDays, periodCase, timeClause } from "./period";
 import {
-  agentFilter, calls, currentFilter, readRows, runMetrics, scope, type Scope, useAnalytics, warehouseTotals,
+  agentFilter, calls, currentFilter, readRows, requireComplete, runMetrics, scope, type Scope, useAnalytics, warehouseTotals,
 } from "./queries";
 
 type DayCounts = { idx: number; runs: number; failed: number; spend: number; failed_spend: number };
@@ -34,8 +34,10 @@ async function readDaily(query: Scope, signal?: AbortSignal): Promise<Daily> {
   const history = historyDays(window.days);
   // The chart's context days already occur at the end of history.
   const days = [...history, ...chart.filter(d => d.inRange)];
-  const { rows, coverage } = await sql<DayCounts>(`SELECT ${dayCase("r.ts", days)} AS idx, ${runMetrics}
+  const page = await sql<DayCounts>(`SELECT ${dayCase("r.ts", days)} AS idx, ${runMetrics}
     FROM runs r WHERE ${chartFilter(days, query)} GROUP BY 1`, days.length, signal);
+  requireComplete(page);
+  const { rows, coverage } = page;
   const counts = new Map(rows.map(row => [days[row.idx].day, row]));
   const start = coverage.dataStartAt ? requireWarehouseTime(coverage.dataStartAt) : undefined;
   const samples = history.filter(d => start !== undefined && d.until > start).map(d => counts.get(d.day));
@@ -225,6 +227,7 @@ async function readTools(query: Scope, signal?: AbortSignal): Promise<Tools> {
     durations(query, "tool", signal),
     warehouseTotals(query, signal),
   ]);
+  requireComplete(daily);
   const byDay = new Map(daily.rows.map(row => [row.idx, row]));
   const byTool = Map.groupBy(histogram, row => row.label);
   const duration = totals.current.durationMs;

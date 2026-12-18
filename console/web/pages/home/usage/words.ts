@@ -44,9 +44,9 @@ export function spanLabel(days: string[], now?: number) {
 /** The change in a table cell: "↑ 12%", "↓ 3%", "0%", or "New" when there was nothing before. */
 export function changeCell(current: number, previous: number | null | undefined) {
   if (previous == null || (previous === 0 && current > 0)) return { text: "New", direction: "new" as const };
-  if (previous === 0) return { text: "0%", direction: "same" as const };
+  if (previous === 0) return { text: "Same", direction: "same" as const };
   const percent = Math.round(((current - previous) / previous) * 100);
-  if (percent === 0) return { text: "0%", direction: "same" as const };
+  if (percent === 0) return { text: "Same", direction: "same" as const };
   return { text: `${Math.abs(percent)}%`, direction: percent > 0 ? "up" as const : "down" as const };
 }
 

@@ -82,7 +82,9 @@ export function AccountPage({ me }: { me: Me }) {
       <SettingsSections>
         <SettingsSection title="Profile" description={preview ? "Who you're signed in as, and how much your account can run." : "Who you're signed in as, and your account's plan."}>
           <SettingsRows>
-            <SettingsRow label="Name"><span className="font-medium">{accountName(me)}</span></SettingsRow>
+            {/* `/v2/me` names the team this session acts in, not the person (the API has no person's name), so the
+                preview shows who by their address, then the team by its name. */}
+            {!(preview && me.team) && <SettingsRow label="Name"><span className="font-medium">{accountName(me)}</span></SettingsRow>}
             {address && (
               <SettingsRow label={me.email ? "Email" : "GitHub"}>
                 <span className="break-all">{address}</span>
@@ -91,6 +93,7 @@ export function AccountPage({ me }: { me: Me }) {
                 {me.email && <EmailVerification me={me} />}
               </SettingsRow>
             )}
+            {preview && me.team && <SettingsRow label="Team"><span className="font-medium">{me.team.name}</span></SettingsRow>}
             {/* The plan's limits and the credit live on Billing; this row is the way there. */}
             {preview ? <SessionLimitRow /> : <SettingsRow label="Plan">
               <StatusBadge tone="outline">{planLabel(me.tier)}</StatusBadge>

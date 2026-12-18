@@ -1,9 +1,9 @@
 import { InlineLink } from "@/components/obs/inline-link";
-import { EmptyCell, Table, TableBody, TableFrame, TableHeader, TableMeta, TableRow } from "@/components/ui/table";
+import { EmptyCell, Table, TableBody, TableFrame, TableHead, TableHeader, TableMeta, TableRow } from "@/components/ui/table";
 import { openDrawer } from "@/lib/drawers";
 import { formatAgo, formatCount, formatDayLabel, formatSpend } from "@/lib/time-words";
 import type { People, PeopleSort, PersonRow } from "./model";
-import { Cell, DEFINITIONS, Defined, Head, LinkRow, RowButton, SortHead, TableFooter } from "./obs-table";
+import { Cell, DEFINITIONS, Defined, LinkRow, RowButton, SortHead, TableFooter } from "./obs-table";
 import { plural } from "./words";
 
 const sortWords: Record<PeopleSort, string> = { runs: "by runs", spend: "by spend", lastSeen: "by last seen" };
@@ -31,10 +31,10 @@ export function PeopleTable({ data, sort, onSort, people, shown, onMore, onFewer
       <Table>
         <TableHeader>
           <TableRow className="hover:bg-transparent">
-            <Head>Person</Head>
-            <Head numeric>First seen</Head>
+            <TableHead>Person</TableHead>
+            <TableHead numeric>First seen</TableHead>
             <SortHead label="Runs" value="runs" {...head} />
-            <Head numeric><Defined tip={DEFINITIONS.goals}>Goals reached</Defined></Head>
+            <TableHead numeric><Defined tip={DEFINITIONS.goals}>Goals reached</Defined></TableHead>
             <SortHead label="Spend" value="spend" {...head} />
             <SortHead label="Last seen" value="lastSeen" {...head} />
           </TableRow>

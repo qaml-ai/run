@@ -12,11 +12,11 @@ import { isUnusual, type UsualRange } from "@/lib/usual-range";
 import { AgentsTable } from "./usage/agents-table";
 import { ChartCard, DailyChart, type KeyItem } from "./usage/daily-chart";
 import { useAgentRows, useDaily, usePeople, usePeriodTotals, useTools } from "./usage/data";
-import type { ChartDay, Daily, FailureCause, PeopleSort, PeriodTotals, Read } from "./usage/model";
-import { useFailedSpend } from "./spend/data";
+import type { ChartDay, Daily, PeopleSort, PeriodTotals, Read } from "./usage/model";
+import { useIssueViews } from "./spend/failure-causes";
 import { PeopleTable } from "./usage/people-table";
 import { CoverageNotes, EmptyLine, LoadError, Loading, TableSkeleton, WarehouseDown } from "./usage/states";
-import { dayBounds, rangeWords, runsFilter, SectionHead } from "./usage/shared";
+import { dayBounds, rangeWords, SectionHead } from "./usage/shared";
 import { ToolsView } from "./usage/tools-view";
 import { DEFINITIONS, Defined } from "./usage/obs-table";
 import { periodWords, spanLabel, spikes, usualWords, useUrlOption } from "./usage/words";
@@ -196,12 +196,9 @@ function PeopleView({ state, totals }: { state: HomeState; totals?: PeriodTotals
 
 function ToolsSection({ state, comparable }: { state: HomeState; comparable: boolean }) {
   const tools = useTools(state, true);
-  // Link each tool to the issue most of its failed runs belong to. The Issues tab raises it; this only points there.
-  const failed = useFailedSpend(state);
-  const issues = new Map<string, FailureCause>();
-  for (const cause of [...(failed.data?.causes ?? [])].sort((a, b) => a.failedRuns - b.failedRuns)) {
-    if (cause.tool) issues.set(cause.tool, cause);
-  }
+  // Link each tool to the issue most of its failed runs belong to, by its Issues name. The Issues tab raises it; this
+  // only points there.
+  const issues = useIssueViews(state).byTool;
   if (tools.unavailable) return null;
   if (tools.error) return <LoadError what="By tool" error={tools.error} onRetry={tools.reload} />;
   if (!tools.data) return <><TableSkeleton /><Loading what="tools" /></>;

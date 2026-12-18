@@ -68,21 +68,39 @@ afterEach(() => {
   history.replaceState(null, "", "/console/");
 });
 
+/**
+ * Goals are counted over people with analytics SQL: one row a window for the headline and each goal (in the goals'
+ * order; "Order paid" is scoped to the store session, so it has its own eligible people), and complete, empty daily
+ * buckets for the chart.
+ */
+function people(statement: string) {
+  const page = (rows: object[]) => Response.json({ rows, scope: { tables: ["runs", "outcomes"] }, coverage: { source: "iceberg", truncated: false } });
+  if (statement.includes("CASE WHEN ts <")) return page([]);
+  const current = statement.includes(new Date(now).toISOString());
+  const quiet = statement.includes("'support-agent'");
+  const reached = (n: number) => quiet ? 0 : n;
+  return page([current
+    ? { people: 8, reached: reached(4), reached_0: reached(2), eligible_0: 5, reached_1: reached(3) }
+    : { people: 6, reached: reached(2), reached_0: reached(1), eligible_0: 4, reached_1: reached(1) }]);
+}
+
 function start(path: string, { noGoals, failTotalsOnce, issues, truncated }: {
   truncated?: "current" | "previous"; noGoals?: boolean; failTotalsOnce?: boolean; issues?: () => Promise<Response>;
 } = {}) {
-  vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+  vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
     const target = new URL(url, location.origin);
     const route = target.pathname.replace("/console/v2/", "");
     const q = Object.fromEntries(target.searchParams);
     if (route in responses) return Response.json(responses[route]);
+    const statement = route === "analytics/sql" ? String(JSON.parse(String(init?.body)).sql) : "";
+    if (statement.includes(" AS reached")) return people(statement);
     if (route === "goals") return Response.json({ goals: noGoals ? [] : goals });
     if (route.startsWith("goals/")) {
       const goal = goals.find(g => route === "goals/" + g.slug);
       return goal ? Response.json(goal) : Response.json({ error: { code: "goal_not_found" } }, { status: 404 });
     }
     if (route === "runs/summary") {
-      if (failTotalsOnce && q.groupBy === "agent" && !q.goal && !q.goalHit) {
+      if (failTotalsOnce && q.groupBy === "model" && !q.goal && !q.goalHit) {
         failTotalsOnce = false;
         return Response.json({ error: { message: "Summary failed" } }, { status: 500 });
       }
@@ -132,34 +150,42 @@ it("shows how runs ended and opens the failed runs", async () => {
   expect(new URLSearchParams(runs ?? "").get("status")).toBe("failed");
 });
 
-it("shows each goal's eligible runs, reached runs and rate, and opens the clicked row by slug", async () => {
+it("measures each goal over people, and opens the clicked row by slug", async () => {
   const user = userEvent.setup();
   start("outcomes");
   const table = within(await screen.findByRole("table"));
-  expect(screen.getByRole("heading", { name: "Runs that reached a goal" })).toBeTruthy();
+  expect(screen.getByRole("heading", { name: "People who reached a goal" })).toBeTruthy();
+  // The range's share, with who it's out of and its change, under the range's own name.
+  await screen.findByText("4 of 8 people in the last 7 days, up from 33% in the previous 7 days");
+  expect(screen.getByText("Reached a goal at least once")).toBeTruthy();
+  expect(screen.getByText("50%")).toBeTruthy();
   const headers = table.getAllByRole("columnheader").map(cell => cell.textContent);
   const values = (row: HTMLElement) => Object.fromEntries(
     within(row).getAllByRole("cell").map((cell, i) => [headers[i], cell.textContent]),
   );
   const paid = table.getByRole("row", { name: /Order paid/ });
-  expect(values(paid)).toMatchObject({ Goal: "Order paid", Runs: "12", Reached: "4", Rate: "33.3%" });
+  // The goals apply to different people (one is scoped to a session), so each row names its own.
+  expect(values(paid)).toMatchObject({ Goal: "Order paid", People: "5", Reached: "2", Share: "40%" });
   expect(values(table.getByRole("row", { name: /Signed up/ }))).toMatchObject({
-    Goal: "Signed up", Runs: "20", Reached: "9", Rate: "45.0%",
+    Goal: "Signed up", People: "8", Reached: "3", Share: "38%",
   });
+  expect(screen.getByText(/^Each share is out of the people a goal applies to/)).toBeTruthy();
   await user.click(paid);
   expect(new URLSearchParams(location.search).get("goal")).toBe("purchase");
 });
 
-it("links to Evals when there are no enabled goals", async () => {
+it("says where goals are set and links to how they work when there are no enabled goals", async () => {
   start("outcomes", { noGoals: true });
-  await screen.findByText(/^No goals yet\. A goal marks a run as a success/);
-  expect(screen.getByRole("link", { name: "Open Evals" }).getAttribute("href")).toBe("/console/evals");
+  await screen.findByText("No goals yet. Goals are set with the API or your coding tool");
+  const link = screen.getByRole("link", { name: "How goals work (opens in a new tab)" });
+  expect(link.getAttribute("href")).toBe("https://github.com/qaml-ai/run/blob/main/docs/guides/mcp-server.md#end-users-goals-and-customer-events");
+  expect(link.getAttribute("target")).toBe("_blank");
 });
 
 it("hides the chart when the selected agent reached no goals in either period", async () => {
   start("outcomes?agent=support-agent");
   await screen.findByText(/^support-agent didn't reach any of your \d+ goals in the last 7 days\.$/);
-  expect(screen.queryByRole("heading", { name: "Runs that reached a goal" })).toBeNull();
+  expect(screen.queryByRole("heading", { name: "People who reached a goal" })).toBeNull();
 });
 
 it("keeps the goals table available while retrying a failed runs summary", async () => {
@@ -216,21 +242,18 @@ it("explains a missing goal in the drawer", async () => {
   await drawer.findByText("This goal no longer exists.");
 });
 
-it("withholds clipped 20,000-of-25,000 rates in the cards, table and goal drawer", async () => {
+it("withholds clipped 20,000-of-25,000 rates in runs ended and the goal drawer", async () => {
   start("outcomes?goal=purchase", { truncated: "current" });
   await screen.findByText("How runs ended can't be measured for this range.");
-  await screen.findByText("Goal results can't be measured for this range.");
-  const drawer = within(await screen.findByRole("dialog", { name: "Order paid" }));
-  await drawer.findByText("This goal's rate can't be measured for this range.");
-  expect(screen.getByRole("table", { hidden: true }).textContent).not.toMatch(/%|Same|20,000/);
-  expect(document.body.textContent).not.toMatch(/100\.0%|20,000|up from|down from/);
+  const dialog = await screen.findByRole("dialog", { name: "Order paid" });
+  await within(dialog).findByText("This goal's rate can't be measured for this range.");
+  expect(dialog.textContent).not.toMatch(/100\.0%|20,000|up from|down from/);
+  expect(screen.getByText("How runs ended can't be measured for this range.").textContent).not.toMatch(/20,000/);
 });
 
-it("keeps complete current figures but compares neither rates nor counts against a clipped period", async () => {
-  start("outcomes", { truncated: "previous" });
-  await screen.findByText("The change can't be measured for this range.");
-  expect(screen.getByText("50.0%")).toBeTruthy();
-  expect(screen.getByRole("table").textContent).toContain("33.3%");
-  expect(screen.getByRole("table").textContent).not.toMatch(/Same|pts|↓|↑/);
-  expect(document.body.textContent).not.toMatch(/20,000|up from|down from/);
+it("never compares the goal drawer's figures against a clipped period", async () => {
+  start("outcomes?goal=purchase", { truncated: "previous" });
+  const dialog = await screen.findByRole("dialog", { name: "Order paid" });
+  await within(dialog).findByText(/The change can't be measured for this range/);
+  expect(dialog.textContent).not.toMatch(/20,000|up from|down from/);
 });

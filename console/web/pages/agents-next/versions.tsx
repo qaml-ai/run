@@ -4,7 +4,7 @@ import { InlineLink, inlineLinkStyle } from "@/components/obs/inline-link";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Skeleton } from "@/components/ui/skeleton";
-import { EmptyCell, TableCell, TableMeta, TableRow } from "@/components/ui/table";
+import { EmptyCell, TableCell, TableHead, TableMeta, TableRow } from "@/components/ui/table";
 import { shortHash, versionWindow, type AgentVersion, type AgentVersions } from "@/lib/client/agents";
 import { isAnalyticsUnavailable, useRead, type ApiError } from "@/lib/client/request";
 import { summarizeRuns } from "@/lib/client/runs";
@@ -12,7 +12,7 @@ import type { RunsSummary } from "@/lib/client/types";
 import { compareRates, describeChange, openConfigChange, perDayText, useChangeDetail, type Moved } from "@/lib/config-changes";
 import { formatAgo, formatCount, formatDayLabel, formatPercent, formatRunCost } from "@/lib/time-words";
 import { cn } from "@/lib/utils";
-import { dayInSentence, formatReply, Head, Section, Unavailable } from "./parts";
+import { dayInSentence, formatReply, Section, Unavailable } from "./parts";
 
 const SHOWN = 3;
 const DAY = 86_400_000;
@@ -162,8 +162,8 @@ export function Versions({ agent, createdAt, versions, error, now, onRetry }: {
           <Columns />
           <thead className="border-b">
             <tr>
-              <Head>Version</Head><Head>First run</Head><Head numeric>Runs a day</Head><Head numeric>Failure rate</Head>
-              <Head numeric>Typical reply</Head><Head numeric>Spend a run</Head>
+              <TableHead>Version</TableHead><TableHead>First run</TableHead><TableHead numeric>Runs a day</TableHead><TableHead numeric>Failure rate</TableHead>
+              <TableHead numeric>Typical reply</TableHead><TableHead numeric>Spend a run</TableHead>
             </tr>
           </thead>
           <tbody className="[&_tr:last-child]:border-0">{top.map((v, i) => row(v, i, topStats, 0))}</tbody>

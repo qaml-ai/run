@@ -11,6 +11,8 @@ let identity: Identity;
 let preference: string | null;
 export const isPreview = () => preference === enabled;
 const optedOut = () => preference === "off";
+// <html data-preview> lets shared components take the new console's look in CSS (style.css's `preview:` variant).
+const mark = () => document.documentElement.toggleAttribute("data-preview", isPreview());
 
 // A failed write changes the snapshot in memory. Publish it with the router's move to Home.
 function subscribe(update: () => void) {
@@ -28,6 +30,7 @@ function save(me: Identity, on: boolean) {
   } catch {
     // A reload would lose the switch. Only in this case, open Home in this document.
     preference = value;
+    mark();
     return false;
   }
 }
@@ -51,5 +54,6 @@ export function consumePreview(me: Identity, ready?: () => void) {
     return;
   }
   try { preference = localStorage.getItem(key(me)); } catch { preference = null; }
+  mark();
   ready?.();
 }

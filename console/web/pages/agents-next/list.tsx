@@ -5,42 +5,22 @@ import { EmptyState, ErrorAlert } from "@/components/common";
 import { PageHeader } from "@/components/page-header";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
-import { EmptyCell, Table, TableBody, TableCell, TableFrame, TableMeta, TableName, TableRow } from "@/components/ui/table";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { EmptyCell, Table, TableBody, TableCell, TableFrame, TableHead, TableMeta, TableName, TableRow } from "@/components/ui/table";
 import { useAgents } from "@/lib/client/agents";
 import { useRead } from "@/lib/client/request";
-import { summarizeRuns } from "@/lib/client/runs";
 import { useSessions } from "@/lib/client/sessions";
-import type { Agent, Bounds, RunsSummary } from "@/lib/client/types";
+import type { Agent } from "@/lib/client/types";
 import { agentPath } from "@/lib/config-changes";
 import { navigate } from "@/lib/router";
 import { lazyNamed } from "@/lib/utils";
 import { formatCount, formatDayLabel, formatPercent, formatSpend } from "@/lib/time-words";
-import { dayInSentence, formatReply, Head } from "./parts";
-
-type Stats = { slug: string; summary?: RunsSummary; failed?: true };
+import { agentLabel, failedChange, isUntitledAgent, readAgentStats, readUntitledStats, type AgentStats as Stats, type UntitledStats } from "./list-data";
+import { Defined } from "@/pages/home/usage/obs-table";
+import { dayInSentence, formatReply } from "./parts";
 
 // Today's agent form is large; it loads when it opens.
 const AgentSheet = lazyNamed(() => import("./agent-sheet"), "AgentSheet");
-
-// Only four summaries can be in flight. Feed the queue incrementally so a
-// large list never queues hundreds of requests ahead of other cards.
-async function readStats({ slugs, since, until }: Bounds & { slugs: string[] }, signal?: AbortSignal) {
-  const pending = slugs.entries();
-  const stats: Stats[] = [];
-  async function worker() {
-    for (const [i, slug] of pending) {
-      signal?.throwIfAborted();
-      try {
-        const summary = await summarizeRuns({ agent: slug, since, until, groupBy: "session", limit: 1 }, signal);
-        stats[i] = { slug, summary };
-      } catch {
-        stats[i] = { slug, failed: true };
-      }
-    }
-  }
-  await Promise.all(Array.from({ length: 4 }, worker));
-  return stats;
-}
 
 const NOTE_KEY = "camelrun.agents-sessions-note";
 function useNote() {
@@ -88,6 +68,70 @@ function ModelCell({ agent }: { agent: Agent }) {
 // Typical reply and Spend a session step aside below 1280px, so the table never scrolls sideways.
 const secondary = (i: number) => (i === 3 || i === 4 ? "max-xl:hidden" : undefined);
 
+/**
+ * Failed runs and their share. Against the 7 days before, the share says "up from" or "down from" only when the change
+ * is clear by the agent page's rule (a two-proportion test), so noise never reads as news.
+ */
+function FailedRate({ stats }: { stats: Stats }) {
+  const totals = stats.summary!.totals;
+  const change = failedChange(stats);
+  const rate = formatPercent(totals.failureRate, 1);
+  return (
+    <>
+      {formatCount(totals.failed)}
+      <TableMeta>
+        {rate} of runs{change && <>, <Defined tip="Against the 7 days before. Shown only when the change is clear, not noise.">
+          {change.moved} from {formatPercent(change.previousRate, 1)}
+        </Defined></>}
+      </TableMeta>
+    </>
+  );
+}
+
+/**
+ * Untitled agents, as one row: v3 makes one for every session started without an agent, so a busy account can have
+ * thousands. They stay out of the list (and out of its per-agent reads), counted together here from analytics.
+ */
+function UntitledRow({ count, stats, failed }: { count: number; stats?: UntitledStats; failed: boolean }) {
+  const cells = !stats
+    ? Array.from({ length: 6 }, (_, i) => (
+      <TableCell key={i} numeric className={secondary(i)}>
+        {failed ? <EmptyCell label="Couldn't load" /> : <Skeleton className="ml-auto h-4 w-12" />}
+      </TableCell>
+    ))
+    : <>
+      <TableCell numeric>{formatCount(stats.sessions)}</TableCell>
+      <TableCell numeric>{formatCount(stats.runs)}</TableCell>
+      <TableCell numeric>
+        {formatCount(stats.failed)}
+        {stats.runs > 0 && <TableMeta>{formatPercent(stats.failed / stats.runs, 1)} of runs</TableMeta>}
+      </TableCell>
+      <TableCell numeric className={secondary(3)}><EmptyCell label="Not counted for untitled agents" /></TableCell>
+      <TableCell numeric className={secondary(4)}>{stats.sessions ? formatSpend(stats.spendUsd / stats.sessions) : <EmptyCell />}</TableCell>
+      <TableCell numeric>{formatSpend(stats.spendUsd)}</TableCell>
+    </>;
+  return (
+    <TableRow lines={2} className="hover:bg-transparent">
+      <TableCell className="max-w-72">
+        <TableName className="w-fit max-w-full">
+          <Tooltip>
+            <TooltipTrigger render={<span tabIndex={0} className="decoration-placeholder cursor-help underline decoration-dotted underline-offset-[3px] outline-none focus-visible:ring-2 focus-visible:ring-ring" />}>
+              Untitled agents
+            </TooltipTrigger>
+            <TooltipContent side="right" className="max-w-72 text-pretty">
+              camelRun makes one each time your code starts a session without naming an agent. Name a saved agent when
+              you create sessions to see them under it.
+            </TooltipContent>
+          </Tooltip>
+        </TableName>
+        <TableMeta>Made for {formatCount(count)} {count === 1 ? "session" : "sessions"} without an agent</TableMeta>
+      </TableCell>
+      <TableCell><EmptyCell label="Each has its own" /></TableCell>
+      {cells}
+    </TableRow>
+  );
+}
+
 function Figures({ stats }: { stats?: Stats }) {
   if (!stats) {
     return Array.from({ length: 6 }, (_, i) => (
@@ -109,10 +153,7 @@ function Figures({ stats }: { stats?: Stats }) {
     <>
       <TableCell numeric>{formatCount(sessions ?? 0)}</TableCell>
       <TableCell numeric>{formatCount(totals.runs)}</TableCell>
-      <TableCell numeric>
-        {formatCount(totals.failed)}
-        <TableMeta>{formatPercent(totals.failureRate, 1)} of runs</TableMeta>
-      </TableCell>
+      <TableCell numeric><FailedRate stats={stats} /></TableCell>
       <TableCell numeric className={secondary(3)}>{formatReply(totals.durationMs.p50) ?? <EmptyCell />}</TableCell>
       <TableCell numeric className={secondary(4)}>{sessions ? formatSpend(totals.costUsd / sessions) : <EmptyCell />}</TableCell>
       <TableCell numeric>{formatSpend(totals.costUsd)}</TableCell>
@@ -128,18 +169,26 @@ export function AgentsListPage() {
     const today = new Date(now);
     return { since: +new Date(today.getFullYear(), today.getMonth(), today.getDate() - 6), until: now };
   }, [now]);
-  const slugs = useMemo(() => agents.data?.map(agent => agent.slug).sort() ?? [], [agents.data]);
-  const stats = useRead(readStats, { slugs, since: week.since, until: week.until }, undefined, slugs.length > 0);
+  // Untitled agents (one per session started without an agent) are counted together, never read one by one.
+  const listed = useMemo(() => agents.data?.filter(agent => !isUntitledAgent(agent)) ?? [], [agents.data]);
+  const untitled = (agents.data?.length ?? 0) - listed.length;
+  const slugs = useMemo(() => listed.map(agent => agent.slug).sort(), [listed]);
+  const stats = useRead(readAgentStats, {
+    slugs, since: week.since, until: week.until, prevSince: week.since - (week.until - week.since), prevUntil: week.since,
+  }, undefined, slugs.length > 0);
+  // A listed agent whose slug still looks generated (it was renamed) has its own row, so the untitled row leaves it out.
+  const exclude = useMemo(() => slugs.filter(slug => /^untitled-/i.test(slug)), [slugs]);
+  const untitledStats = useRead(readUntitledStats, { since: week.since, until: week.until, exclude }, undefined, untitled > 0);
   const [creating, setCreating] = useState(false);
 
   const bySlug = new Map(stats.data?.map(row => [row.slug, row]));
   // Busiest first once the figures are in; by name until then, so rows move once at most.
-  const rows = [...(agents.data ?? [])].sort((a, b) => {
+  const rows = [...listed].sort((a, b) => {
     const runs = (slug: string) => bySlug.get(slug)?.summary?.totals.runs ?? -1;
     return runs(b.slug) - runs(a.slug) || a.slug.localeCompare(b.slug, "en-US");
   });
   const partial = stats.data?.some(row => row.summary?.truncated);
-  const unreadable = stats.data?.some(row => row.failed);
+  const unreadable = stats.data?.some(row => row.failed) || !!untitledStats.error;
   const newButton = <Button onClick={() => setCreating(true)}><Plus data-icon="inline-start" />New agent</Button>;
 
   return (
@@ -148,12 +197,12 @@ export function AgentsListPage() {
         title="Agents"
         info="An agent is instructions, a model and tools, saved once. A session is one agent working with one person or job over time, so an agent runs in many sessions."
         infoLabel="About agents"
-        description={agents.loading || rows.length ? "Each agent's sessions, runs, failures and spend over the last 7 days." : undefined}
-        actions={agents.loading || rows.length ? newButton : undefined}
+        description={agents.loading || rows.length || untitled ? "Each agent's sessions, runs, failures and spend over the last 7 days." : undefined}
+        actions={agents.loading || rows.length || untitled ? newButton : undefined}
       />
       <SessionsNote />
       <ErrorAlert error={agents.error} />
-      {agents.error ? null : !agents.loading && !rows.length ? (
+      {agents.error ? null : !agents.loading && !rows.length && !untitled ? (
         <EmptyState icon={<Bot />} title="No agents yet" action={newButton} docs="definitions" docsLabel="Agents docs">
           Save a model, instructions and tools once as an agent, then start any number of sessions from it.
         </EmptyState>
@@ -162,14 +211,14 @@ export function AgentsListPage() {
           <Table>
             <thead className="border-b">
               <tr>
-                <Head>Agent</Head>
-                <Head>Model</Head>
-                <Head numeric>Sessions</Head>
-                <Head numeric>Runs</Head>
-                <Head numeric>Failed</Head>
-                <Head numeric className="max-xl:hidden">Typical reply</Head>
-                <Head numeric className="max-xl:hidden">Spend a session</Head>
-                <Head numeric>Spend</Head>
+                <TableHead>Agent</TableHead>
+                <TableHead>Model</TableHead>
+                <TableHead numeric>Sessions</TableHead>
+                <TableHead numeric>Runs</TableHead>
+                <TableHead numeric>Failed</TableHead>
+                <TableHead numeric className="max-xl:hidden">Typical reply</TableHead>
+                <TableHead numeric className="max-xl:hidden">Spend a session</TableHead>
+                <TableHead numeric>Spend</TableHead>
               </tr>
             </thead>
             <TableBody>
@@ -187,7 +236,7 @@ export function AgentsListPage() {
                     onClick={event => { if (!(event.target as Element).closest("a")) open(); }}>
                     <TableCell className="max-w-72">
                       <TableName to={agentPath(agent.slug)} className="underline decoration-dashed decoration-muted-foreground underline-offset-[3px] hover:decoration-foreground hover:underline">
-                        {agent.slug}
+                        {agentLabel(agent)}
                       </TableName>
                       {Number.isFinite(agent.updatedAt) && <TableMeta>Edited {dayInSentence(formatDayLabel(agent.updatedAt, now))}</TableMeta>}
                     </TableCell>
@@ -196,6 +245,7 @@ export function AgentsListPage() {
                   </TableRow>
                 );
               })}
+              {untitled > 0 && <UntitledRow count={untitled} stats={untitledStats.data} failed={!!untitledStats.error} />}
             </TableBody>
           </Table>
           {(partial || unreadable || stats.error) && (

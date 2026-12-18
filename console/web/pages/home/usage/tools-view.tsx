@@ -1,12 +1,14 @@
 import { useState } from "react";
-import { EmptyCell, Table, TableBody, TableFrame, TableHeader, TableRow } from "@/components/ui/table";
+import { EmptyCell, Table, TableBody, TableFrame, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { Parts } from "@/components/obs/issue-table";
+import { openRuns } from "@/components/obs/drawers/runs-filter";
 import { openDrawer } from "@/lib/drawers";
+import type { IssueView } from "@/lib/issue-model";
 import type { HomeState } from "@/lib/home-state";
 import { formatChange, formatCount, formatPercent, formatSpend } from "@/lib/time-words";
 import { ChartCard, DailyChart, type KeyItem } from "./daily-chart";
-import type { FailureCause, ToolRow, Tools } from "./model";
-import { Cell, DEFINITIONS, Defined, Head, LinkRow, MetaLink, RowButton, SortHead, TableFooter } from "./obs-table";
-import { causeName } from "../spend/failure-causes";
+import type { ToolRow, Tools } from "./model";
+import { Cell, DEFINITIONS, Defined, LinkRow, MetaLink, RowButton, SortHead, TableFooter } from "./obs-table";
 import { formatDurationShort, periodWords, shareWords, spanLabel } from "./words";
 
 type ToolSort = "calls" | "failed" | "slow" | "spend";
@@ -18,11 +20,9 @@ const sorters: Record<ToolSort, (row: ToolRow) => number> = {
   spend: row => row.spend,
 };
 
-/** Runs that called a tool in this range, as the runs list's filter. */
-export function toolRunsFilter(tool: string, { window, agent }: HomeState) {
-  const query = new URLSearchParams({ tool, since: String(window.since), until: String(window.until) });
-  if (agent) query.set("agent", agent);
-  return query.toString();
+/** The runs that called a tool in this range, whatever their outcome. */
+export function openToolRuns(tool: string, { window, agent }: Pick<HomeState, "window" | "agent">) {
+  openRuns({ calledTool: tool, since: window.since, until: window.until, agent });
 }
 
 /** A typical call in ink over the slowest 5% in grey, on one 0–10 s scale. A mark at the end: past the scale. */
@@ -48,8 +48,8 @@ function Failed({ row }: { row: ToolRow }) {
 /** By tool: calls a day with failures in red, then every tool the agents called. Rows open the runs that called it. */
 export function ToolsView({ state, data, comparable, issues }: {
   state: HomeState; data: Tools; comparable: boolean;
-  /** The issue each tool's failed runs mostly belong to, when there is one. */
-  issues?: Map<string, FailureCause>;
+  /** By tool, the issue its failed runs mostly belong to, named as the Issues list names it. */
+  issues?: Map<string, IssueView>;
 }) {
   const [sort, setSort] = useState<ToolSort>("calls");
   const words = periodWords(state);
@@ -98,17 +98,17 @@ export function ToolsView({ state, data, comparable, issues }: {
           <Table>
             <TableHeader>
               <TableRow className="hover:bg-transparent">
-                <Head>Tool</Head>
+                <TableHead>Tool</TableHead>
                 <SortHead label="Calls" value="calls" {...head} />
                 <SortHead label="Failed" value="failed" {...head} />
                 <SortHead label="Typical · slowest 5%" value="slow" {...head} className="w-[260px]" />
-                <Head numeric><Defined tip={DEFINITIONS.toolShare}>Share of run time</Defined></Head>
+                <TableHead numeric><Defined tip={DEFINITIONS.toolShare}>Share of run time</Defined></TableHead>
                 <SortHead label="Spend" value="spend" {...head} />
               </TableRow>
             </TableHeader>
             <TableBody>
               {rows.map(row => {
-                const open = () => openDrawer("runs", toolRunsFilter(row.tool, state));
+                const open = () => openToolRuns(row.tool, state);
                 const issue = issues?.get(row.tool);
                 return (
                   <LinkRow key={row.tool} onOpen={open} lines={issue ? 2 : 1}>
@@ -116,7 +116,7 @@ export function ToolsView({ state, data, comparable, issues }: {
                       <RowButton onClick={open} className="font-mono text-xs/5">{row.tool}</RowButton>
                       {issue && (
                         <MetaLink onClick={() => openDrawer("issue", issue.key)}>
-                          Issue: {issue.tool} {causeName(issue).words}
+                          Issue: <Parts parts={issue.title} />
                         </MetaLink>
                       )}
                     </Cell>
@@ -139,7 +139,7 @@ export function ToolsView({ state, data, comparable, issues }: {
           </Table>
           <TableFooter>
             Bars run from 0 to 10 s: dark is a typical call, light the slowest 5%, and a mark at the end means slower
-            than 10 s. Spend is what a tool charged by itself, like web search fees. A row lists the runs that called it.
+            than 10 s. Spend is what a tool charged by itself, like web search fees. Click a row to see the runs that called it.
           </TableFooter>
         </TableFrame>
       )}

@@ -5,14 +5,10 @@ import { useRead } from "@/lib/client/request";
 import { listRuns, summarizeRuns } from "@/lib/client/runs";
 import type { Goal, Run, RunFilters, RunsSummary } from "@/lib/client/types";
 import { usualRange, type UsualRange } from "@/lib/usual-range";
-import { completeSessions } from "../goal-sessions";
-import { runDays } from "../run-days";
+import { readGoalPeople, readGoalPeopleDaily, type GoalPeople, type PeopleRate } from "./people";
 
 export type Scope = { since: number; until: number; agent?: string };
 type Comparison = { current: Scope; previous: Scope };
-
-export type Period = Endings & { reachedRuns: number; rate: number | null };
-export type Totals = { current: Period; previous: Period };
 
 function summary(filters: RunFilters, signal?: AbortSignal) {
   return summarizeRuns({ ...filters, groupBy: "model" }, signal);
@@ -28,57 +24,67 @@ function ended({ totals, truncated }: RunsSummary) {
 }
 
 export type Endings = ReturnType<typeof ended>;
-type TotalsQuery = Comparison & { endings?: { current: Endings; previous: Endings } };
-
-// A single run can hit several goals. Count it only once in the numerator.
-// Either side of a fraction can be clipped independently by the run index.
-export async function readTotals(q: TotalsQuery, signal?: AbortSignal): Promise<Totals> {
-  async function period(key: keyof Comparison): Promise<Period> {
-    const [all, reached] = await Promise.all([
-      q.endings?.[key] ?? summary(q[key], signal).then(ended),
-      summary({ ...q[key], goalHit: true }, signal),
-    ]);
-    const reachedRuns = reached.counts.matchedRuns;
-    const truncated = all.truncated || reached.truncated;
-    return { ...all, reachedRuns, truncated, rate: truncated ? null : rate(reachedRuns, all.runs) };
-  }
-  const [current, previous] = await Promise.all([period("current"), period("previous")]);
-  return { current, previous };
-}
-
 export type ChartDay = {
-  day: string; runs: number | null; reachedRuns: number | null; rate: number | null; inRange: boolean;
+  day: string; inRange: boolean; people: number | null; reached: number | null; rate: number | null;
 };
-/** `unavailable`: analytics, which splits runs into local days, couldn't answer for some of the days. */
 export type Daily = { days: ChartDay[]; usual?: UsualRange; truncated: boolean; unavailable: boolean };
 export type DailyQuery = {
-  days: string[]; inRange: string[]; until: number; usualDays: string[]; agent?: string;
+  days: string[]; inRange: string[]; until: number; usualDays: string[]; agent?: string; goals?: Goal[];
 };
 
 export async function readDaily(q: DailyQuery, signal?: AbortSignal): Promise<Daily> {
-  const first = q.usualDays[0] ?? q.days[0];
-  const [year, month, date] = first.split("-").map(Number);
-  const { rows, truncated, unavailable } = await runDays({
-    since: +new Date(year, month - 1, date), until: q.until, agent: q.agent,
-  }, signal);
-  const counts = new Map(rows.map(row => [row.day, row]));
   const selected = new Set(q.inRange);
-  function dayCounts(day: string) {
-    const inRange = selected.has(day);
-    if (unavailable || truncated) return { day, inRange, runs: null, reachedRuns: null, rate: null };
-    const row = counts.get(day);
-    const runs = Number(row?.runs ?? 0);
-    const reachedRuns = Number(row?.reached ?? 0);
-    return { day, inRange, runs, reachedRuns, rate: rate(reachedRuns, runs) };
+  // The chart's context days overlap the end of the usual range. Read each local day once.
+  const days = [...new Set([...q.usualDays, ...q.days])].sort();
+  try {
+    const goals = q.goals ?? await listGoals({ enabled: true }, signal);
+    const series = await readGoalPeopleDaily({ days, goals, until: q.until, agent: q.agent }, signal);
+    const byDay = new Map(series.map(row => [row.day, row]));
+    const rates = q.usualDays.map(day => byDay.get(day)!.rate).filter(value => value !== null);
+    return {
+      days: q.days.map(day => {
+        const { people, reached, rate } = byDay.get(day)!;
+        return { day, inRange: selected.has(day), people, reached, rate };
+      }),
+      usual: usualRange(rates), truncated: false, unavailable: false,
+    };
+  } catch (error) {
+    if (!isAnalyticsUnavailable(error)) throw error;
+    return {
+      days: q.days.map(day => ({ day, inRange: selected.has(day), people: null, reached: null, rate: null })),
+      truncated: false, unavailable: true,
+    };
   }
-  const usual = usualRange(q.usualDays.flatMap(day => dayCounts(day).rate ?? []));
-  return { days: q.days.map(dayCounts), usual, truncated, unavailable };
 }
 
-export const useDaily = (q: DailyQuery, enabled: boolean) => useRead(readDaily, q, {}, enabled);
+export const useDaily = (q: DailyQuery, enabled = true) => useRead(readDaily, q, {}, enabled);
+
+export type GoalRow = { goal: Goal; current: PeopleRate; previous: PeopleRate };
+export type GoalRows = { rows: GoalRow[]; current: GoalPeople; previous: GoalPeople };
+
+export async function readGoalRows(q: Comparison & { goals?: Goal[] }, signal?: AbortSignal): Promise<GoalRows> {
+  const goals = q.goals ?? await listGoals({ enabled: true }, signal);
+  const [current, previous] = await Promise.all([
+    readGoalPeople({ ...q.current, goals }, signal), readGoalPeople({ ...q.previous, goals }, signal),
+  ]);
+  const active = (period: PeopleRate) => (period.eligible ?? 0) > 0 || period.reached > 0;
+  const rows = goals.filter(goal => goal.enabled).map(goal => ({
+    goal, current: current.goals[goal.slug], previous: previous.goals[goal.slug],
+  })).filter(row => active(row.current) || active(row.previous));
+  return { rows, current, previous };
+}
+
+export function useGoalRows(q: Comparison) {
+  // The chart needs the full list, even goals without a row in the two selected windows.
+  const goals = useGoals({ enabled: true });
+  const table = useRead(readGoalRows, { ...q, goals: goals.data }, {}, !!goals.data);
+  return {
+    ...table, goals: goals.data, loading: goals.loading || table.loading, error: goals.error ?? table.error,
+    reload: goals.error ? goals.reload : table.reload,
+  };
+}
 
 export type Conversion = { eligibleRuns: number; reachedRuns: number; rate: number | null; truncated: boolean };
-export type GoalRow = { goal: Goal; current: Conversion; previous: Conversion };
 
 async function readConversion(scope: Scope, goal: string, signal?: AbortSignal): Promise<Conversion> {
   const { totals, truncated } = await summary({ ...scope, goal }, signal);
@@ -95,49 +101,9 @@ async function readConversions(q: Comparison, goal: string, signal?: AbortSignal
   return { current, previous };
 }
 
-export function activeGoal(row: GoalRow, agent?: string) {
-  return !agent || row.current.truncated || row.previous.truncated || !!(row.current.reachedRuns || row.previous.reachedRuns);
-}
-
-export async function readGoalRows(q: Comparison & { goals?: Goal[] }, signal?: AbortSignal): Promise<GoalRow[]> {
-  const goals = q.goals ?? await listGoals({ enabled: true }, signal);
-  const rows = await Promise.all(goals.filter(goal => goal.enabled).map(async goal => ({
-    goal, ...await readConversions(q, goal.slug, signal),
-  })));
-  return rows.filter(({ current, previous }) =>
-    current.truncated || previous.truncated || current.eligibleRuns > 0 || previous.eligibleRuns > 0);
-}
-
-function bySession(scope: Scope, signal?: AbortSignal) {
-  return summarizeRuns({ ...scope, groupBy: "session", limit: 200 }, signal);
-}
-
-// How runs ended needs just the current summary. Reuse both periods' session
-// groups to skip goals outside this filter, without guessing from a cut list.
-export function useOutcomes(q: Comparison) {
-  const list = useGoals({ enabled: true });
-  const enabled = list.data?.filter(goal => goal.enabled) ?? [];
-  const current = useRead(bySession, q.current);
-  const previous = useRead(bySession, q.previous, {}, enabled.length > 0);
-  const now = current.data && completeSessions(current.data);
-  const then = previous.data && completeSessions(previous.data);
-  const sessions = now && then && new Set([...now, ...then].flatMap(group => [group.key, group.sessionKey]));
-  const goals = enabled.filter(goal => !sessions || (goal.session ? sessions.has(goal.session) : sessions.size > 0));
-  const waiting = list.loading || (enabled.length > 0 && (current.loading || previous.loading));
-  const rows = useRead(readGoalRows, { ...q, goals }, {}, !waiting && !list.error);
-  const active = rows.data?.filter(row => activeGoal(row, q.current.agent)) ?? [];
-  const endings = current.data && previous.data && { current: ended(current.data), previous: ended(previous.data) };
-  const totals = useRead(readTotals, { ...q, endings }, {}, !!active.length && !!endings);
-  return {
-    ended: { ...current, data: current.data && ended(current.data) },
-    goals: { ...rows, loading: waiting || rows.loading, error: list.error ?? rows.error, reload: list.error ? list.reload : rows.reload },
-    active,
-    totals: {
-      ...totals, error: current.error ?? previous.error ?? totals.error,
-      reload: current.error ? current.reload : previous.error ? previous.reload : totals.reload,
-    },
-  };
-}
+// How runs ended is one summary of the current period.
+export const readEnded = (q: Scope, signal?: AbortSignal) => summary(q, signal).then(ended);
+export const useEnded = (q: Scope) => useRead(readEnded, q);
 
 /** `truncated`: the summary stopped before reading every run, so the people can't be counted exactly. */
 export type NewPeople = { people: number; reached: number; truncated: boolean };

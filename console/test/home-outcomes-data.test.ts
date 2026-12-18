@@ -5,7 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { Goal } from "@/lib/client/types";
 import { rangeWindow } from "@/lib/home-state";
 import {
-  readDaily, readGoalDetail, readGoalRows, readNewPeople, readToolIssues, readTotals, useGoalDetail, useOutcomes, useToolIssues,
+  readDaily, readEnded, readGoalDetail, readGoalRows, readNewPeople, readToolIssues, useGoalDetail, useToolIssues,
 } from "@/pages/home/outcomes/data";
 import {
   countChangeWords, formatRate, goalHow, periodWords, rateChange, rateChangeWords, runsValue, thenWords, vsWords, wordsText,
@@ -46,177 +46,119 @@ function summary(q: Query, runs = 0, distinctUsers = 0) {
   };
 }
 
+function sqlPage(rows: object[]) {
+  return Response.json({ rows, scope: { tables: ["runs", "outcomes"] }, coverage: { source: "iceberg", truncated: false } });
+}
+
 function conversions(q: Query, eligibleRuns: number, convertedRuns: number, convertedUsers = 0) {
   const result = summary(q, 20, 12);
   const conversion = { goal: q.goal, eligibleRuns, convertedRuns, convertedUsers };
   return { ...result, totals: { ...result.totals, conversion } };
 }
 
-it("keeps distinct reached runs separate from hits and withholds an incomplete period's share", async () => {
+it("reads how runs ended in one summary per period and flags a clipped scan", async () => {
   const queries: Query[] = [];
   respond((q, path) => {
-    if (path.endsWith("/goals")) return { goals: [{ slug: "paid", enabled: true, matcher: { kind: "run_status" } }] };
+    expect(path).toBe("/console/v2/runs/summary");
     queries.push(q);
-    if (q.goal) return conversions(q, 10, 3);
-    if (q.since === String(previous.since)) return summary(q);
-    if (q.goalHit === "true") return { ...summary(q, 3), truncated: true };
     const all = summary(q, 10);
-    return { ...all, totals: { ...all.totals, completed: 6, failed: 1, cancelled: 2, active: 1, goalHits: 5 } };
+    return { ...all, truncated: true, totals: { ...all.totals, completed: 6, failed: 1, cancelled: 2, active: 1, goalHits: 5 } };
   });
-  const { result } = renderHook(() => useOutcomes(comparison));
-  await waitFor(() => expect(result.current.totals.data).toBeDefined());
-  expect(result.current.totals.data?.current).toEqual({
-    runs: 10, completed: 6, failed: 1, stopped: 2, active: 1, goalHits: 5, reachedRuns: 3, rate: null, truncated: true,
+  const { signal } = new AbortController();
+  expect(await readEnded(current, signal)).toEqual({
+    runs: 10, completed: 6, failed: 1, stopped: 2, active: 1, goalHits: 5, truncated: true,
   });
-  expect(result.current.totals.data?.previous).toMatchObject({ runs: 0, reachedRuns: 0, rate: null, truncated: false });
-  expect(queries).toHaveLength(6);
-  for (const scope of [current, previous]) {
-    expect(queries).toContainEqual({ ...wire(scope), groupBy: "agent", limit: "200" });
-    expect(queries).toContainEqual({ ...wire(scope), groupBy: "model", goalHit: "true" });
-  }
+  expect(queries).toEqual([{ ...wire(current), groupBy: "model" }]);
+  expect(fetcher.mock.calls[0][1].signal).toBe(signal);
 });
 
-it("reads the two 30-day totals and reached counts in four requests with no day or weekly splits", async () => {
-  const periods = [{ since: dec(1), until: dec(31) }, { since: nov(1), until: dec(1) }];
-  const queries: Query[] = [];
-  respond(q => {
-    queries.push(q);
-    const page = summary(q, q.goalHit ? 2000 : 5000);
-    return { ...page, truncated: !q.goalHit && +q.since === nov(1) };
-  });
-  const { current, previous } = await readTotals({ current: periods[0], previous: periods[1] });
-  expect(current).toMatchObject({ runs: 5000, reachedRuns: 2000, rate: 0.4, truncated: false });
-  expect(previous).toMatchObject({ rate: null, truncated: true });
-  expect(queries).toHaveLength(4);
-  for (const { since, until } of periods) {
-    const query = { since: String(since), until: String(until - 1), groupBy: "model" };
-    expect(queries).toContainEqual(query);
-    expect(queries).toContainEqual({ ...query, goalHit: "true" });
-  }
+it("fills missing days with zero people and skips an empty usual span", async () => {
+  const days = ["2025-12-11", "2025-12-12", "2025-12-13", "2025-12-14"];
+  const until = dec(14, 16);
+  fetcher.mockResolvedValueOnce(Response.json({ goals: [] })).mockResolvedValueOnce(sqlPage([
+    { idx: 2, people: 1, reached: 0 }, { idx: 3, people: 4, reached: 1 },
+  ]));
+  const chart = await readDaily({ days, until, inRange: days.slice(2), usualDays: [], agent: "support" });
+  expect(fetcher).toHaveBeenCalledTimes(2);
+  expect(fetcher.mock.calls[0][0]).toBe("/console/v2/goals?enabled=true");
+  const [url, init] = fetcher.mock.calls[1];
+  expect(url).toBe("/console/v2/analytics/sql");
+  const { sql, limit } = JSON.parse(String(init.body));
+  expect(limit).toBe(4);
+  expect(sql).toContain(`ts >= '${new Date(dec(11)).toISOString()}' AND ts < '${new Date(until).toISOString()}'`);
+  expect(sql).toContain("definition_slug = 'support'");
+  expect(chart.truncated).toBe(false);
+  expect(chart.unavailable).toBe(false);
+  expect(chart.usual).toBeUndefined();
+  expect(chart.days).toEqual([
+    { day: days[0], inRange: false, people: 0, reached: 0, rate: null },
+    { day: days[1], inRange: false, people: 0, reached: 0, rate: null },
+    { day: days[2], inRange: true, people: 1, reached: 0, rate: 0 },
+    { day: days[3], inRange: true, people: 4, reached: 1, rate: 0.25 },
+  ]);
 });
 
-it("reads only enabled goals with eligible sessions in either complete period", async () => {
-  const queried: string[] = [];
-  respond((q, path) => {
-    if (path.endsWith("/goals")) return {
-      goals: ["now", "before", "absent", "disabled"].map(slug => ({
-        slug, agent: slug, enabled: slug !== "disabled", matcher: { kind: "run_status" },
-      })),
-    };
-    if (q.goal) {
-      queried.push(q.goal);
-      return conversions(q, 1, 1);
-    }
-    return { ...summary(q, 1), groups: [{ key: "id", agentKey: +q.since === current.since ? "now" : "before", runs: 1 }],
-      counts: { groupsTotal: 1, matchedRuns: 1 } };
-  });
-  const { result } = renderHook(() => useOutcomes(comparison));
-  await waitFor(() => expect(result.current.active).toHaveLength(2));
-  expect(new Set(queried)).toEqual(new Set(["now", "before"]));
-});
-
-it("never reports 100% from the newest 20,000 of 25,000 eligible runs when the oldest 5,000 missed", async () => {
-  const goal = { slug: "paid", enabled: true } as Goal;
-  respond((q, path) => {
-    if (path.endsWith("/runs")) return { runs: [], scope: { filters: {} } };
-    if (+q.since === previous.since) return conversions(q, 10, 5);
-    return { ...conversions(q, 20_000, 20_000), truncated: true };
-  });
-  const [row] = await readGoalRows({ ...comparison, goals: [goal] });
-  const drawer = await readGoalDetail({ ...comparison, slug: goal.slug, missesAreTries: false });
-  for (const result of [row, drawer]) {
-    expect(result.current).toMatchObject({ truncated: true, rate: null });
-    expect(result.previous).toMatchObject({ truncated: false, rate: 0.5 });
-  }
-});
-
-it.each([[2, 8, 23], [10, 1, 25]])("uses one guarded daily query across local DST in month %i", async (month, date, hours) => {
-  vi.stubEnv("TZ", "America/Chicago");
-  const local = (offset: number) => +new Date(2026, month, date + offset);
-  const until = local(2) - 1000;
-  const days = rangeWindow("30d", until).days;
-  const usualDays = rangeWindow("30d", local(-28) - 1).days.slice(-28);
-  const guard = await vi.importActual<{
-    guardAndRewriteSql: (sql: string, options: { tenantId: string }) => unknown;
-  }>("../../v2/worker/src/observability/sql-guard.ts");
-  const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite");
-  const db = new DatabaseSync(":memory:");
-  try {
-    db.exec(`CREATE TABLE runs(ts TEXT, run_id TEXT, agent_id TEXT, definition_slug TEXT);
-      CREATE TABLE outcomes(run_id TEXT, agent_id TEXT);
-      INSERT INTO outcomes VALUES ('a', 's'), ('a', 's'), ('b', 'other');`);
-    const insert = db.prepare("INSERT INTO runs VALUES (?, ?, 's', ?)");
-    for (const [ms, id, agent] of [[local(0), "a", "support"], [local(1) - 1, "b", "support"],
-      [local(1), "c", "support"], [until, "d", "support"], [local(0), "e", "other"]] as const) {
-      insert.run(new Date(ms).toISOString(), id, agent);
-    }
-    fetcher.mockImplementation(async (url, init) => {
-      expect(url).toBe("/console/v2/analytics/sql");
-      const { sql, limit } = JSON.parse(String(init.body));
-      expect(limit).toBe(58);
-      guard.guardAndRewriteSql(sql, { tenantId: "test" });
-      return Response.json({ scope: { tables: ["runs", "outcomes"] }, coverage: {}, rows: db.prepare(sql).all() });
-    });
-    const daily = await readDaily({ days, inRange: days, until, usualDays, agent: "support" });
-    expect(local(1) - local(0)).toBe(hours * 3_600_000);
-    expect(daily.days.slice(-3)).toMatchObject([
-      { runs: 0, reachedRuns: 0, rate: null }, { runs: 2, reachedRuns: 1, rate: 0.5 }, { runs: 1, reachedRuns: 0, rate: 0 },
-    ]);
-    expect(fetcher).toHaveBeenCalledTimes(1);
-  } finally {
-    db.close();
-  }
-});
-
-it.each([13, 14])("uses %i complete daily rates for the usual range without reading overlapping days twice", async n => {
-  const days = rangeWindow("30d", dec(14)).days;
-  const rows = days.slice(0, n).map(day => ({ day, runs: 10, reached: 7 }));
-  fetcher.mockResolvedValue(Response.json({ scope: { tables: [] }, coverage: {}, rows }));
-  const result = await readDaily({ days: days.slice(-14), inRange: days.slice(-7), until: dec(15), usualDays: days.slice(0, 23) });
-  expect(result.usual).toEqual(n === 14 ? { low: 0.7, high: 0.7 } : undefined);
+it.each([13, 14])("uses %i non-null daily rates before the range, ending at local midnight across DST", async samples => {
+  const days = ["2026-03-09"];
+  const until = +new Date(2026, 2, 9, 10);
+  const usualDays = rangeWindow("30d", new Date(2026, 2, 10)).days.slice(0, 28);
+  const history = Array.from({ length: samples }, (_, i) => ({ idx: 28 - samples + i, people: 20, reached: i }));
+  fetcher.mockResolvedValueOnce(sqlPage([...history, { idx: 28, people: 1, reached: 1 }]));
+  const result = await readDaily({ days, inRange: days, until, usualDays, goals: [] });
+  expect(result.usual).toEqual(samples === 14 ? { low: 0.1, high: 0.55 } : undefined);
   expect(fetcher).toHaveBeenCalledTimes(1);
+  const { sql, limit } = JSON.parse(String(fetcher.mock.calls[0][1].body));
+  expect(limit).toBe(29);
+  expect(sql).toContain(`WHEN ts < '${new Date(2026, 2, 9).toISOString()}' THEN 27`);
 });
 
-it.each(["cut", "coverage", "truncated", "unavailable"])("leaves the chart and usual range blank for %s data", async failure => {
-  const days = rangeWindow("30d", dec(14)).days;
-  const rows = days.map(day => ({ day, runs: 20_000, reached: 20_000 }));
-  fetcher.mockResolvedValue(failure === "unavailable"
-    ? Response.json({ error: { code: "analytics_backend_unavailable" } }, { status: 503 })
-    : Response.json({ scope: { tables: [] }, rows, [failure]: true, coverage: { truncated: failure === "coverage" } }));
-  const result = await readDaily({ days: days.slice(-14), inRange: days.slice(-7), until: dec(15), usualDays: days.slice(0, 23) });
-  expect(result.days.every(day => day.runs === null && day.rate === null)).toBe(true);
-  expect(result.usual).toBeUndefined();
-  expect(result.unavailable).toBe(failure === "unavailable");
-  expect(result.truncated).toBe(failure !== "unavailable");
+it("marks the whole chart unavailable when analytics is down", async () => {
+  const days = rangeWindow("7d", dec(28)).days;
+  const inRange = days.slice(2);
+  fetcher.mockResolvedValueOnce(Response.json({
+    error: { code: "analytics_backend_unavailable", message: "Unavailable" },
+  }, { status: 503 }));
+  const chart = await readDaily({ days, inRange, until: dec(29), usualDays: [], goals: [] });
+  expect(chart).toEqual({
+    unavailable: true, truncated: false,
+    days: days.map(day => ({ day, inRange: inRange.includes(day), people: null, reached: null, rate: null })),
+  });
 });
 
 it("keeps enabled goals in API order when eligible in either period", async () => {
   const slugs = ["shipped", "irrelevant", "paid"];
-  respond((q, path) => {
-    if (path === "/console/v2/goals") {
-      expect(q).toEqual({ enabled: "true" });
-      return { goals: slugs.map(slug => ({ slug, enabled: true, matcher: { kind: "tool_call", tool: slug } })) };
+  fetcher.mockImplementation(async (url, init) => {
+    if (url === "/console/v2/goals?enabled=true") {
+      return Response.json({ goals: slugs.map(slug => ({ slug, enabled: true, agent: slug, matcher: { kind: "tool_call", tool: slug } })) });
     }
-    expect(path).toBe("/console/v2/runs/summary");
-    if (!q.goal) return summary(q);
-    expect(q).toMatchObject({ definitionSlug: "support", groupBy: "model" });
-    expect(q.goalHit).toBeUndefined();
-    if (q.goal === "shipped" && +q.since === previous.since) return conversions(q, 8, 3);
-    if (q.goal === "paid" && +q.since === current.since) return conversions(q, 10, 0);
-    return conversions(q, 0, 0);
+    expect(url).toBe("/console/v2/analytics/sql");
+    const { sql } = JSON.parse(String(init.body));
+    expect(sql).toContain("definition_slug = 'support'");
+    expect(sql).toContain("agent_id IN ('shipped', 'irrelevant', 'paid')");
+    const now = sql.includes(new Date(current.since).toISOString() + "' AND ts <");
+    return sqlPage([{
+      people: 12, eligible: now ? 10 : 8, reached: now ? 0 : 3,
+      eligible_0: now ? 0 : 8, reached_0: now ? 0 : 3, eligible_1: 0, reached_1: 0, eligible_2: now ? 10 : 0, reached_2: 0,
+    }]);
   });
-  const rows = await readGoalRows(comparison);
-  expect(fetcher).toHaveBeenCalledTimes(7);
+  const { rows, current: now, previous: then } = await readGoalRows(comparison);
+  expect(fetcher).toHaveBeenCalledTimes(3);
+  expect(now).toMatchObject({ people: 12, eligible: 10, reached: 0, rate: 0 });
+  expect(then).toMatchObject({ people: 12, eligible: 8, reached: 3, rate: 0.375 });
   expect(rows.map(row => row.goal.slug)).toEqual(["shipped", "paid"]);
-  expect(rows[0].current).toEqual({ truncated: false, eligibleRuns: 0, reachedRuns: 0, rate: null });
-  expect(rows[0].previous).toEqual({ truncated: false, eligibleRuns: 8, reachedRuns: 3, rate: 0.375 });
-  expect(rows[1].current).toEqual({ truncated: false, eligibleRuns: 10, reachedRuns: 0, rate: 0 });
+  expect(rows[0].current).toEqual({ eligible: 0, reached: 0, rate: undefined });
+  expect(rows[0].previous).toEqual({ eligible: 8, reached: 3, rate: 0.375 });
+  expect(rows[1].current).toEqual({ eligible: 10, reached: 0, rate: 0 });
 });
 
-it("skips all goal summaries when no goals are enabled", async () => {
-  respond(() => ({ goals: [] }));
-  expect(await readGoalRows(comparison)).toEqual([]);
-  expect(fetcher).toHaveBeenCalledTimes(1);
+it("keeps the headline for each window when no goals are enabled", async () => {
+  fetcher.mockResolvedValueOnce(Response.json({ goals: [] }))
+    .mockResolvedValueOnce(sqlPage([{ people: 8, reached: 2 }])).mockResolvedValueOnce(sqlPage([{ people: 0, reached: 0 }]));
+  expect(await readGoalRows(comparison)).toEqual({
+    rows: [], current: { people: 8, reached: 2, eligible: 8, rate: 0.25, goals: {} },
+    previous: { people: 0, reached: 0, eligible: 0, rate: undefined, goals: {} },
+  });
+  expect(fetcher).toHaveBeenCalledTimes(3);
 });
 
 it.each(["neither", "all", "reached"])("counts distinct new people with matching bounds (truncated: %s)", async cut => {
@@ -400,11 +342,11 @@ it("compares displayed rates to one decimal and groups counts", () => {
   expect(countChangeWords(2, 2, then)).toBe("same as in the previous 7 days");
 });
 
-it("serializes drawer filters in product order, keeping false and exclusive bounds", () => {
+it("serializes drawer filters through the shared runs filter, keeping false and exclusive bounds", () => {
   expect(runsValue({
     tool: "checkout", personFirstSeenUntil: 100, goalHit: false, goal: "paid", since: 0,
     agent: "support", personFirstSeenSince: 0, status: "failed", until: 100,
-  })).toBe("since=0&until=100&agent=support&status=failed&goal=paid&goalHit=false&tool=checkout&personFirstSeenSince=0&personFirstSeenUntil=100");
+  })).toBe("since=0&until=100&agent=support&status=failed&tool=checkout&goal=paid&goalHit=false&personFirstSeenSince=0&personFirstSeenUntil=100");
   const params = new URLSearchParams(runsValue({
     since: 1, until: 2, status: ["failed", "cancelled"], agent: undefined, goalHit: true, tool: "pay&ship",
   }));

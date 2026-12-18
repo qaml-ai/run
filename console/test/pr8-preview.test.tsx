@@ -346,7 +346,9 @@ describe("Billing", () => {
     const activity = within(screen.getByRole("region", { name: "Activity" }));
     const headers = activity.getAllByRole("columnheader");
     expect(headers.map(header => header.textContent)).toEqual(["Description", "Date", "Amount"]);
-    for (const header of headers) expect(header.classList).not.toContain("uppercase");
+    // The shared head takes the preview's sentence case in CSS, under <html data-preview>.
+    expect(document.documentElement.hasAttribute("data-preview")).toBe(true);
+    for (const header of headers) expect(header.classList).toContain("preview:normal-case");
     expect(activity.getByRole("cell", { name: /^Usage\b/ })).toBeTruthy();
   });
 

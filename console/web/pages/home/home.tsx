@@ -16,6 +16,7 @@ import { ranges, rangeWindow, useHomeState, type HomeState, type Range } from "@
 import { HOME_TABS, type HomeTab } from "@/lib/nav";
 import { formatDayLabel, formatDayRange } from "@/lib/time-words";
 import { cn, lazyNamed } from "@/lib/utils";
+import { isUntitledAgent } from "@/pages/agents-next/untitled";
 
 const tabs = {
   overview: lazyNamed(() => import("./overview"), "OverviewTab"),
@@ -28,16 +29,16 @@ const tabs = {
 const asks: Record<HomeTab, string> = {
   overview: "Summarize what my agents did, who they helped, what it cost and what went wrong, and tell me the one thing to fix first.",
   usage: "Break down runs by agent, person and tool, and point out anything unusual.",
-  spend: "Break down spend by model, agent, person and tool, explain the wasted spend, and tell me whether I'll stay inside my budget.",
+  spend: "Break down spend by model, agent, person and tool, explain the wasted spend, and tell me whether I'll stay under my monthly cap.",
   issues: "Go through the open issues, most important first, with the cause and a fix for each.",
-  outcomes: "Show how often goal tries reached their goal, which goals slipped, and why.",
+  outcomes: "Show what share of people reached a goal, which goals slipped, and why.",
 };
 const agentAsks: Record<HomeTab, string> = {
   overview: "Summarize what it did, who it helped, what it cost and what went wrong, and tell me the one thing to fix first.",
   usage: "Break down its runs by person and tool, and point out anything unusual.",
-  spend: "Break down its spend by model, person and tool, explain the wasted spend, and tell me how much of my budget it uses.",
+  spend: "Break down its spend by model, person and tool, explain the wasted spend, and tell me how much of my monthly cap it uses.",
   issues: "Go through its open issues, most important first, with the cause and a fix for each.",
-  outcomes: "Show how often its goal tries reached their goal, which goals slipped, and why.",
+  outcomes: "Show what share of its people reached a goal, which goals slipped, and why.",
 };
 const AskContext = createContext<((text?: string) => void) | undefined>(undefined);
 
@@ -89,6 +90,7 @@ function RangeMenu({ state, trigger }: MenuProps) {
 }
 
 function AgentMenu({ state, trigger, slugs, missing }: MenuProps & { slugs: string[]; missing: boolean }) {
+  // Untitled agents (one per session started without an agent) would bury the real ones; a link can still name one.
   return (
     <DropdownMenu>
       <DropdownMenuTrigger ref={trigger} render={<Button variant="outline" className="font-normal data-popup-open:border-strong" />}>
@@ -112,6 +114,7 @@ export function HomePage({ team }: { team?: string }) {
   const agents = useAgents();
   const slugs = !agents.loading && !agents.error ? agents.data?.map(a => a.slug).sort((a, b) => a.localeCompare(b, "en-US")) : undefined;
   const missing = !!state.agent && !!slugs && !slugs.includes(state.agent);
+  const menuSlugs = agents.data && slugs ? slugs.filter(slug => !agents.data!.some(a => a.slug === slug && isUntitledAgent(a))) : [];
   const { data: count, error, loading } = useIssueCount(state.window, state.agent);
   const connect = useMcpConnect();
   // Use the v2 definition slug grammar and a successful list read. The URL alone is untrusted.
@@ -130,7 +133,7 @@ export function HomePage({ team }: { team?: string }) {
         className="sm:max-md:flex-col"
         actions={<>
           <RangeMenu state={state} trigger={rangeTrigger} />
-          <AgentMenu state={state} trigger={agentTrigger} slugs={slugs ?? []} missing={missing} />
+          <AgentMenu state={state} trigger={agentTrigger} slugs={menuSlugs} missing={missing} />
           <CopyAsPrompt prompt={prompt} />
         </>}
       />

@@ -1,31 +1,38 @@
-import { inlineLinkStyle, InlineLink } from "@/components/obs/inline-link";
-import { Table, TableBody, TableCell, TableFrame, TableHead, TableHeader, TableName, TableRow } from "@/components/ui/table";
+import { inlineLinkStyle } from "@/components/obs/inline-link";
+import { EmptyCell, Table, TableBody, TableCell, TableFrame, TableHead, TableHeader, TableName, TableRow } from "@/components/ui/table";
+import { GOALS_GUIDE } from "@/lib/docs";
+import { WarehouseDown } from "../usage/states";
 import { formatCount } from "@/lib/time-words";
-import { activeGoal, type GoalRow } from "./data";
+import { type GoalRow } from "./data";
 import { Bone, GoalWords, LoadError } from "./parts";
-import { formatRate, goalHow, rateChange } from "./words";
+import { formatShare, goalHow, shareChange } from "./words";
 
 const yourGoals = (n: number) => n === 1 ? "your goal" : `any of your ${n} goals`;
 const listing = (names: string[]) => names.length < 2 ? names.join("") : names.slice(0, -1).join(", ") + " and " + names.at(-1);
 
-/** One line in place of the table: no goals, or none that apply under the agent filter. */
+/**
+ * One line in place of the table: no goals, or none that apply under the agent filter. The console can't make goals,
+ * so it says where they're made and links to how they work.
+ */
 export function NoGoals({ agent }: { agent?: string }) {
   return (
-    <TableFrame className="flex min-h-14 items-center justify-between gap-4 px-4 py-3 text-sm/5">
-      <span>
-        {agent ? `${agent} has no goals.` : "No goals yet."} A goal marks a run as a success, like a tool call that works.
-        Goals come from your evals.
-      </span>
-      <span className="shrink-0 text-[13px]/5"><InlineLink to="evals">Open Evals</InlineLink></span>
+    <TableFrame className="flex min-h-14 flex-wrap items-center gap-x-1.5 gap-y-1 px-5 py-3 text-sm/5">
+      <span>{agent ? `${agent} has no goals.` : "No goals yet."} Goals are set with the API or your coding tool</span>
+      <span aria-hidden="true" className="text-muted-foreground">·</span>
+      <a href={GOALS_GUIDE} target="_blank" rel="noreferrer" className={inlineLinkStyle + " focus-visible:ring-ring outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-background"}>
+        How goals work<span className="sr-only"> (opens in a new tab)</span>
+      </a>
     </TableFrame>
   );
 }
 
-export function GoalsTable({ rows, loading, failed, onRetry, vs, agent, when, onOpen }: {
-  rows?: GoalRow[]; loading: boolean; failed: boolean; onRetry: () => void;
+/** A goal per row, measured over people until goal tries exist: who it applies to, who reached it, the share. */
+export function GoalsTable({ rows, loading, failed, unavailable, onRetry, vs, agent, when, onOpen }: {
+  rows?: GoalRow[]; loading: boolean; failed: boolean; unavailable?: boolean; onRetry: () => void;
   vs: string; agent?: string; when: string; onOpen: (slug: string) => void;
 }) {
-  if (failed) return <TableFrame className="px-4 py-4"><LoadError what="your goals" onRetry={onRetry} /></TableFrame>;
+  if (unavailable) return <WarehouseDown what="Goals" onRetry={() => void onRetry()} height={120} />;
+  if (failed) return <TableFrame className="px-5 py-4"><LoadError what="your goals" onRetry={onRetry} /></TableFrame>;
   if (loading || !rows) {
     return (
       <TableFrame className="flex flex-col gap-3 px-3 py-4">
@@ -34,37 +41,37 @@ export function GoalsTable({ rows, loading, failed, onRetry, vs, agent, when, on
     );
   }
   // Under an agent filter, a goal this agent never reached in either period is only noise in the table.
-  const quiet = rows.filter(r => !activeGoal(r, agent));
+  const quiet = agent ? rows.filter(r => !r.current.reached && !r.previous.reached) : [];
   const shown = rows.filter(r => !quiet.includes(r));
   if (!shown.length) {
     return (
-      <TableFrame className="flex min-h-14 items-center px-4 py-3 text-sm/5">
+      <TableFrame className="flex min-h-14 items-center px-5 py-3 text-sm/5">
         <span>{agent} didn't reach {yourGoals(rows.length)} {when}.</span>
       </TableFrame>
     );
   }
-  // When every goal counts the same runs, the description names the number once instead of a repeated column.
-  const runsDiffer = new Set(shown.map(r => r.current.eligibleRuns)).size > 1;
+  // When every goal applies to the same people, the description names the number once instead of a repeated column.
+  const peopleDiffer = new Set(shown.map(r => r.current.eligible)).size > 1;
   const late = shown.filter(r => r.goal.matcher.kind === "customer_event");
   return (
     <TableFrame>
       <Table className="table-fixed">
         <colgroup>
-          <col className="w-[22%]" /><col />{runsDiffer && <col className="w-[10%]" />}<col className="w-[10%]" /><col className="w-[9%]" /><col className="w-[18%]" />
+          <col className="w-[22%]" /><col />{peopleDiffer && <col className="w-[10%]" />}<col className="w-[10%]" /><col className="w-[9%]" /><col className="w-[18%]" />
         </colgroup>
         <TableHeader>
           <TableRow>
             <TableHead>Goal</TableHead>
             <TableHead>How it's counted</TableHead>
-            {runsDiffer && <TableHead numeric>Runs</TableHead>}
+            {peopleDiffer && <TableHead numeric>People</TableHead>}
             <TableHead numeric>Reached</TableHead>
-            <TableHead numeric>{runsDiffer ? "Rate" : "Share"}</TableHead>
+            <TableHead numeric>Share</TableHead>
             <TableHead numeric>{vs}</TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>
           {shown.map(({ goal, current, previous }) => {
-            const change = rateChange(current.rate, previous.rate);
+            const change = shareChange(current.rate, previous.rate);
             return (
               <TableRow key={goal.slug} lines={2} className="cursor-pointer" onClick={() => onOpen(goal.slug)}>
                 <TableCell>
@@ -78,9 +85,9 @@ export function GoalsTable({ rows, loading, failed, onRetry, vs, agent, when, on
                 <TableCell className="text-muted-foreground truncate">
                   <GoalWords words={goalHow(goal)} />
                 </TableCell>
-                {runsDiffer && <TableCell numeric>{current.truncated ? "–" : formatCount(current.eligibleRuns)}</TableCell>}
-                <TableCell numeric>{current.truncated ? "–" : formatCount(current.reachedRuns)}</TableCell>
-                <TableCell numeric>{formatRate(current.rate)}</TableCell>
+                {peopleDiffer && <TableCell numeric>{current.eligible === undefined ? <EmptyCell label="Not counted" /> : formatCount(current.eligible)}</TableCell>}
+                <TableCell numeric>{formatCount(current.reached)}</TableCell>
+                <TableCell numeric>{formatShare(current.rate)}</TableCell>
                 <TableCell numeric className="text-muted-foreground">
                   {change ? <>{change.arrow && <span aria-hidden="true" className="mr-1">{change.arrow}</span>}
                     <span className="sr-only">{change.arrow === "↓" ? "down " : change.arrow === "↑" ? "up " : ""}</span>{change.text}</> : "–"}

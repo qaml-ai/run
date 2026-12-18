@@ -16,7 +16,7 @@ afterEach(() => {
 
 // Tab reads before this change, with 0 / 10 enabled goals, were
 // Overview 11 / 33, Usage 9 / 9, Spend 11 / 11, Issues 14 / 14 and Outcomes 62 / 162.
-const counts = { overview: [11, 15], usage: [9, 9], spend: [11, 11], issues: [9, 9], outcomes: [5, 31] };
+const counts = { overview: [11, 15], usage: [9, 9], spend: [11, 11], issues: [9, 9], outcomes: [8, 10] };
 const tabs = Object.keys(counts) as (keyof typeof counts)[];
 const shell = ["v2/me", "v2/me/v1-migration", "v2/billing", "v3/sessions"];
 const coverage = { truncated: false, pipelineConfigured: null };
@@ -85,7 +85,8 @@ for (const goalCount of [0, 10]) {
     expect(peak).toBeLessThanOrEqual(4);
     expect(summaries.some(q => q.get("groupBy") === "day")).toBe(false);
     if (tab === "outcomes") {
-      expect(summaries.filter(q => q.has("goal"))).toHaveLength(goalCount * 2);
+      // People are counted in SQL, so no goal has its own summaries on this tab.
+      expect(summaries.filter(q => q.has("goal"))).toHaveLength(0);
       if (!goalCount) {
         expect(summaries).toHaveLength(1);
         expect(summaries[0].has("goalHit")).toBe(false);

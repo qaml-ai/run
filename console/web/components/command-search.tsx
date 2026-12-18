@@ -13,6 +13,7 @@ import { ownsDrawers, routeFor } from "@/lib/nav";
 import { navigate } from "@/lib/router";
 import { formatAgo } from "@/lib/time-words";
 import { cn } from "@/lib/utils";
+import { agentLabel, isUntitledAgent } from "@/pages/agents-next/untitled";
 
 export type FindKind = "Run" | "Agent" | "Session" | "Model" | "Page";
 type Field = readonly [label: string, value: string];
@@ -32,7 +33,7 @@ const page = (title: string, to: string, detail?: string, about?: string): FindI
 export const FIND_PAGES: FindItem[] = [
   page("Overview", "", "Home", "home, dashboard"),
   page("Usage", "usage", "Home", "runs, people, tools"),
-  page("Spend", "spend", "Home", "cost, budget"),
+  page("Spend", "spend", "Home", "cost, monthly cap, budget"),
   page("Issues", "issues", "Home", "errors, failures"),
   page("Outcomes", "outcomes", "Home", "goals"),
   page("Agents", "agents"),
@@ -96,7 +97,7 @@ export function sessionItem(session: Session, now = Date.now()): FindItem {
 
 export function agentItem(agent: Agent): FindItem {
   const model = agent.config.model;
-  return { kind: "Agent", title: agent.slug, to: agentPath(agent.slug), ...(model && { detail: shortModel(model) }) };
+  return { kind: "Agent", title: agentLabel(agent), to: agentPath(agent.slug), ...(model && { detail: shortModel(model) }) };
 }
 
 /** A whole run ID opens that run's drawer. There is no search by run ID, so only a complete one is offered. */
@@ -204,7 +205,8 @@ function QuickFind({ close }: { close: () => void }) {
     for (const session of fresh ? sessions.data?.sessions ?? [] : []) found.set(session.id, session);
     const items = [
       ...(run ? [run] : []),
-      ...(agents.data ?? []).map(agentItem),
+      // Untitled agents (one per session started without an agent) are found through their sessions, not one by one.
+      ...(agents.data ?? []).filter(agent => !isUntitledAgent(agent)).map(agentItem),
       ...[...found.values()].map(session => sessionItem(session, now)),
       ...(fresh ? models.data ?? [] : []).map(modelItem),
       ...FIND_PAGES,
