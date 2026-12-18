@@ -699,6 +699,8 @@ export const CONSOLE_ALLOWLIST_RATCHET = {
 } as const;
 
 export const CONSOLE_ACTION_PARITY: Record<string, ConsoleParityEntry> = {
+  "POST /v3/sessions/:param/files": "POST /v3/sessions/:session/files",
+
   // Credential metadata and vaults (both public compatibility APIs).
   "PUT /v2/credentials/:key": "PUT /v2/credentials/:key",
   "GET /v2/credentials": "GET /v2/credentials",
