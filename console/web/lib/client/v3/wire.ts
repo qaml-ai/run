@@ -3,13 +3,17 @@ import type { AgentEventRecord, AutoTopUp, RunLimitsConfig, ScheduleRecord, Stor
 import type {
   AdmissionQuery as AdmissionFilters, Agent, AgentConfig, Budget, Coverage as ProductCoverage, Experiment,
   Goal, Issue, Issues as ProductIssues, People, QueryScope, RecordedRunStatus, Run, RunFilters, Runs as ProductRuns,
-  RunsSummary, Session, SessionDetail, SessionRun, Sessions, SqlResult, SqlTable as ProductTable, SummaryEntry, TimeScope,
+  RunsSummary, Session, SessionDetail, SessionRun, Sessions, SlotBucket, SlotHistory as ProductSlotHistory,
+  SqlResult, SqlTable as ProductTable, SummaryEntry, TimeScope,
 } from "../types";
 
 export type ReadMetadata = {
   scope: object;
   coverage: { source: string; sampled: boolean; truncated: boolean; note?: string };
   nextCursor: string | null;
+};
+export type SlotHistory = Omit<ProductSlotHistory, "buckets"> & {
+  buckets: (SlotBucket & { agentId: string | null })[];
 };
 
 export type WebTools = {
@@ -113,7 +117,10 @@ export type RecordedRunRow = {
   status: RecordedRunStatus; ts: string; duration_ms: number | null; cost_usd: number; model: string;
   config_hash: string; error_code: string | null; error_summary: string | null;
 };
-export type RunCount = { status: RecordedRunStatus; agent: string; runs: number };
+export type RunCount = {
+  status: RecordedRunStatus; agent: string; runs: number;
+  first_end: string; last_end: string; longest_ms: number | null;
+};
 export type ErrorRow = {
   issue_key: string; layer: string; category: string; tool_name: string; error_summary: string;
   recovered: boolean; call_id: string; ts: string;

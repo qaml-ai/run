@@ -9,12 +9,13 @@ import {
   useRunList, useRunMessages, useRuns, useRunTitles,
 } from "@/lib/client/runs";
 import { useSessions } from "@/lib/client/sessions";
+import { useSlotHistory } from "@/lib/client/slots";
 import type { History, HistoryMessage, RecordedRun, RecordedRuns, Run, Runs, RunsSummary } from "@/lib/client/types";
 
 vi.mock("@/lib/client/api", () => ({
   api: {
     listAgents: vi.fn(), listRuns: vi.fn(), listIssues: vi.fn(), listSessions: vi.fn(), useSessionIndex: vi.fn(), getLimits: vi.fn(),
-    getRun: vi.fn(), listRunErrors: vi.fn(), findRuns: vi.fn(), listHistory: vi.fn(), summarizeRuns: vi.fn(),
+    getRun: vi.fn(), listRunErrors: vi.fn(), findRuns: vi.fn(), listHistory: vi.fn(), summarizeRuns: vi.fn(), getSlotHistory: vi.fn(),
     listIssueGroups: vi.fn(), getIssueDetail: vi.fn(), listIssueRuns: vi.fn(), isAnalyticsUnavailable: () => false,
   },
 }));
@@ -27,6 +28,24 @@ afterEach(() => {
 });
 
 const window = { since: Date.UTC(2026, 11, 8), until: Date.UTC(2026, 11, 15) };
+
+it("polls slot history with the selected bounds and cancels on unmount", async () => {
+  vi.useFakeTimers();
+  const query = { ...window, bucketMs: 3_600_000 };
+  const read = vi.mocked(api.getSlotHistory).mockResolvedValue({
+    buckets: [], nextCursor: null,
+    scope: { tenantId: "team", groupBy: "tenant", filters: {}, bucketMs: query.bucketMs,
+      timeRange: { since: window.since, untilExclusive: window.until } },
+    coverage: { source: "slot_history", sampled: false, truncated: false, availableSince: window.since, untilExclusive: window.until },
+  });
+  const { result, unmount } = renderHook(() => useSlotHistory(query, { pollMs: 1000 }));
+  await act(() => vi.advanceTimersByTimeAsync(1000));
+  expect(read).toHaveBeenCalledTimes(2);
+  expect(read).toHaveBeenCalledWith(query, expect.any(AbortSignal));
+  expect(result.current.data?.buckets).toEqual([]);
+  unmount();
+  expect(read.mock.calls[1][1]?.aborted).toBe(true);
+});
 
 it("leaves the tab count undefined until the range read settles", async () => {
   vi.mocked(api.listIssueGroups).mockResolvedValue({ groups: [], truncated: false, freshnessLagMs: null });

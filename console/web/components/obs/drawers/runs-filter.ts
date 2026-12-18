@@ -5,6 +5,8 @@ export type RunsFilter = Partial<Bounds> & {
   agent?: string; session?: string; personId?: string; actor?: string; status?: RunStatus[]; model?: string;
   tool?: string; errorCode?: string; errorLayer?: Layer; errorCategory?: string; configHash?: string;
   goal?: string; goalHit?: boolean; personFirstSeenSince?: number; personFirstSeenUntil?: number;
+  /** Index-backed (v3): runs a handoff tool ended (`true`) or runs it didn't (`false`). */
+  handedOff?: boolean;
   /** Warehouse-backed: runs with an error in this issue, or runs that called this tool (any outcome). */
   issue?: string; calledTool?: string;
 };
@@ -12,7 +14,7 @@ export type RunsFilter = Partial<Bounds> & {
 const keys = [
   "since", "until", "agent", "session", "personId", "actor", "status", "model", "tool", "errorCode",
   "errorLayer", "errorCategory", "configHash", "goal", "goalHit", "personFirstSeenSince", "personFirstSeenUntil",
-  "issue", "calledTool",
+  "handedOff", "issue", "calledTool",
 ] as const;
 const statuses: RunStatus[] = ["queued", "running", "input_required", "completed", "failed", "cancelled"];
 const layers: Layer[] = ["api", "admission", "model", "tool", "harness", "delivery"];
@@ -51,8 +53,8 @@ export function parseRunsFilter(value: string): RunsFilter {
     if (key === "since" || key === "until" || key === "personFirstSeenSince" || key === "personFirstSeenUntil") {
       const ms = parseTime(raw);
       if (Number.isFinite(ms)) filter[key] = ms;
-    } else if (key === "goalHit") {
-      if (raw === "true" || raw === "false") filter.goalHit = raw === "true";
+    } else if (key === "goalHit" || key === "handedOff") {
+      if (raw === "true" || raw === "false") filter[key] = raw === "true";
     } else if (key === "errorLayer") {
       const layer = layers.find(layer => layer === raw);
       if (layer) filter.errorLayer = layer;

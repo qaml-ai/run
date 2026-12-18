@@ -22,8 +22,8 @@ function reply(rows: unknown[], extra = {}) {
 function fail(status = 503, code = "analytics_backend_unavailable") {
   fetcher.mockResolvedValueOnce(Response.json({ error: { code, message: code } }, { status }));
 }
-function statements() {
-  return fetcher.mock.calls.map(([url, init]) => {
+function statements(calls = fetcher.mock.calls) {
+  return calls.map(([url, init]) => {
     expect(url).toBe("/console/v3/analytics/sql");
     expect(init.method).toBe("POST");
     const { sql, limit, schemaVersion } = JSON.parse(String(init.body));
@@ -257,8 +257,11 @@ it("keeps queue samples and waits if the agent lookup is unavailable", async () 
 it("filters both the runs drawer and its counts by queued admissions in the window", async () => {
   reply([]);
   reply([]);
+  fetcher.mockResolvedValueOnce(Response.json({ runs: [], nextCursor: null, scope: { filters: {} } }));
   await api.findRuns({ ...window, issue: queue.key, session: "s", limit: 20 });
-  const queries = statements();
+  expect(fetcher.mock.calls).toHaveLength(3);
+  expect(fetcher.mock.calls[2][0]).toContain("handedOff=true");
+  const queries = statements(fetcher.mock.calls.slice(0, 2));
   expect(queries).toHaveLength(2);
   const time = "ts >= '2026-12-08T00:00:00.000Z' AND ts < '2026-12-15T00:00:00.000Z'";
   for (const { sql } of queries) {

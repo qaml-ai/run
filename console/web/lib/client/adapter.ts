@@ -5,7 +5,7 @@ import type {
   IssueDetailQuery, IssueGroups, IssueGroupsQuery, IssueRuns, IssueRunsQuery, Issues, IssuesQuery, Limits, Me, Model,
   ModelsQuery, People, PeopleQuery, PersonDetail, Poll, RecordedRuns, RecordedRunsQuery, RunErrorsQuery, RunLookup,
   Runs, RunsQuery, RunsSummary, RunStepError, SessionDetail, SessionQuery, SessionRun, Sessions, SqlResult, Steps,
-  StepsQuery, SummaryQuery,
+  SlotHistory, SlotHistoryQuery, StepsQuery, SummaryQuery,
   InputAnswer, PendingInput, SessionEvent, SessionHistory, SessionHistoryQuery, SessionSchedule,
 } from "./types";
 
@@ -69,6 +69,7 @@ export interface ConsoleApi {
   getExperimentResults(id: string, signal?: AbortSignal): Promise<ExperimentResults>;
   getMe(query?: undefined, signal?: AbortSignal): Promise<Me>;
   getLimits(query?: undefined, signal?: AbortSignal): Promise<Limits>;
+  getSlotHistory(query: SlotHistoryQuery, signal?: AbortSignal): Promise<SlotHistory>;
   getBudget(query?: undefined, signal?: AbortSignal): Promise<Budget>;
   modelCatalog(query: { include?: "unavailable"; keyScope?: string }, signal?: AbortSignal): Promise<import("../api").Model[]>;
   /** Models the account can call now, matching `q` in the id or an alias when given. */

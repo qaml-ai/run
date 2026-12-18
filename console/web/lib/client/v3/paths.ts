@@ -13,6 +13,7 @@ export const API = {
   experiments: "/v3/experiments",
   billing: "/v3/billing",
   limits: "/v3/limits",
+  slotHistory: "/v3/slots/history",
   me: "/v3/me",
   models: "/v3/models",
 } as const;

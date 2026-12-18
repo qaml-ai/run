@@ -10,9 +10,10 @@ import type {
   Issue, Issues, IssuesQuery, Limits, Me, Message, Model, ModelsQuery, PendingInput, People, PeopleQuery, PersonDetail,
   RecordedRun, RecordedRuns, RecordedRunsQuery, Run, RunErrorsQuery, RunFilters, RunLookup, Runs, RunsQuery, RunsSummary,
   RunStepError, SessionDetail, SessionEvent, SessionHistory, SessionHistoryQuery, SessionQuery, SessionRun, SessionSchedule,
-  SqlResult, SqlTable, Step, Steps, StepsQuery, SummaryEntry, SummaryQuery,
+  SlotHistory, SlotHistoryQuery, SqlResult, SqlTable, Step, Steps, StepsQuery, SummaryEntry, SummaryQuery,
 } from "../types";
 import { admissionDay, admissionDays, literal, runDay, runDays, timeFilter } from "./daily";
+import { inQueries } from "./in-queries";
 import { issueReads, queueIssueKey } from "./issues";
 import { API, detail, experimentResults, runPath, sessionPath, withQuery } from "./paths";
 import { sessionPage, sessionsPath, sessionState } from "./session-index";
@@ -48,7 +49,7 @@ function mapCoverage({ pipelineConfigured, unavailableTables, ...coverage }: Wir
 
 function runFilters(q: RunFilters): Wire.RunQuery {
   return {
-    ...inclusive(q), session: q.session, agent: q.agent, personId: q.personId, actor: q.actor,
+    ...inclusive(q), session: q.session, agent: q.agent, personId: q.personId, actor: q.actor, handedOff: q.handedOff,
     status: Array.isArray(q.status) ? q.status.join(",") : q.status, limit: q.limit, tool: q.tool,
     goal: q.goal, goalHit: q.goalHit, model: q.model, configHash: q.configHash, errorCode: q.errorCode,
     errorLayer: q.errorLayer, errorCategory: q.errorCategory, personFirstSeenSince: q.personFirstSeenSince,
@@ -111,6 +112,9 @@ async function localDays<Row, T extends { key: string }>(
 }
 
 async function summarizeRuns(query: SummaryQuery, signal?: AbortSignal): Promise<RunsSummary> {
+  if (query.groupBy === "day" && query.handedOff !== undefined) {
+    throw new ApiError(0, "Daily handed-off counts are not available in analytics SQL");
+  }
   const params = { ...runFilters(query), groupBy: query.groupBy };
   const { scope, groups, counts: { distinctUsers, ...counts }, totals, coverage, ...summary } =
     await request<Wire.Summary>(withQuery(API.runsSummary, params), signal);
@@ -176,11 +180,84 @@ const where = (filters: string[]) => filters.length ? " WHERE " + filters.join("
 const inList = (column: string, values: string[]) =>
   values.length ? `${column} IN (${values.map(literal).join(", ")})` : "1 = 0";
 
+const handoffLimit = 2_000;
+
+async function recordedHandoffs(
+  q: RecordedRunsQuery, filters: string[], page: Promise<SqlResult<Wire.RecordedRunRow>>,
+  counts: Promise<SqlResult<Wire.RunCount>>, signal?: AbortSignal,
+) {
+  const { agent, session, personId, since, until } = q;
+  const ids = new Set<string>();
+  let read = 0;
+  async function collect(since: number, until: number) {
+    let cursor: string | undefined;
+    do {
+      const result = await listRuns({
+        since, until, agent, session, personId, handedOff: true, limit: Math.min(200, handoffLimit - read), cursor,
+      }, signal);
+      read += result.runs.length;
+      if (read >= handoffLimit) return false;
+      for (const row of result.runs) {
+        if (!row.id || row.handedOff === false) return false;
+        ids.add(row.id);
+      }
+      if (result.nextCursor === null) return !(result.truncated || result.cut || result.coverage?.truncated);
+      if (!result.runs.length || !result.nextCursor || result.nextCursor === cursor) return false;
+      cursor = result.nextCursor;
+    } while (true);
+  }
+
+  // Only completed runs can end in a handoff. One empty filtered page also rules out
+  // handoffs without relying on a summary that may have stopped at its scan limit.
+  if (q.status && !q.status.includes("completed")) return { ids, count: 0 };
+  const bounded = since !== undefined && until !== undefined;
+  if (bounded && !await collect(since, until)) return;
+  const groups = await counts;
+  if (groups.cut || groups.truncated || groups.coverage.truncated || groups.coverage.unavailableTables?.length) return;
+  const completed = groups.rows.filter(r => r.status === "completed" && (agent === undefined || agent === r.agent));
+  if (!completed.length) return { ids, count: 0 };
+
+  // The index selects by start time. Bound all possible starts using the matching
+  // runs' end times and durations. Missing durations require looking back to epoch.
+  const first = Math.max(0, Math.min(...completed.map(r =>
+    r.longest_ms === null ? 0 : Date.parse(r.first_end) - Number(r.longest_ms))));
+  const last = Math.max(...completed.map(r => Date.parse(r.last_end))) + 1;
+  if (!Number.isFinite(first) || !Number.isFinite(last)) return;
+  if (!bounded) {
+    if (!await collect(first, last)) return;
+  } else {
+    if (first < since && !await collect(first, since)) return;
+    // A queued admission can be in the window even if the run starts after it.
+    if (last > until && !await collect(until, last)) return;
+  }
+  if (!ids.size) return { ids, count: 0 };
+
+  const rows = (await page).rows;
+  const total = completed.reduce((sum, r) => sum + Number(r.runs), 0);
+  if (rows.filter(r => r.status === "completed").length === total) {
+    return { ids, count: rows.filter(r => ids.has(r.run_id)).length };
+  }
+  // The SQL page and menu counts start immediately. For off-page matches, intersect
+  // the index with the exact page predicates, without LIMIT/OFFSET, in disjoint batches.
+  const candidates = q.ids ? q.ids.filter(id => ids.has(id)) : [...ids];
+  const queries = inQueries("SELECT COUNT(*) AS matches FROM runs WHERE run_id IN (", candidates,
+    ")" + (filters.length ? " AND " + filters.join(" AND ") : ""));
+  let count = 0;
+  for (const query of queries) {
+    const result = await sql<{ matches: number }>(query, 1, signal);
+    if (result.cut || result.truncated || result.coverage.truncated || result.rows.length !== 1 || result.rows[0].matches == null) return;
+    const matches = Number(result.rows[0].matches);
+    if (!Number.isSafeInteger(matches) || matches < 0) return;
+    count += matches;
+  }
+  return { ids, count };
+}
+
 async function findRuns(q: RecordedRunsQuery, signal?: AbortSignal): Promise<RecordedRuns> {
   const time = partialTime(q);
   const andTime = time ? " AND " + time : "";
-  // Issues are dated by the event. Its run can finish after the window closes.
-  const common = time && q.issue === undefined ? [time] : [];
+  // Tool and issue windows select events. Their runs may finish after the window.
+  const common = time && q.calledTool === undefined && q.issue === undefined ? [time] : [];
   if (q.ids) common.push(inList("run_id", q.ids));
   if (q.issue !== undefined) {
     const source = q.issue === queueIssueKey ? "admission_events WHERE status = 'queued'" : `errors WHERE issue_key = ${literal(q.issue)}`;
@@ -198,13 +275,15 @@ async function findRuns(q: RecordedRunsQuery, signal?: AbortSignal): Promise<Rec
   const limit = Math.min(SQL_MAX_LIMIT, Math.trunc(q.limit));
   const offset = Math.trunc(q.offset ?? 0);
   const pageScope = `FROM runs${where(filters)} ORDER BY ts DESC, run_id DESC LIMIT ${limit} OFFSET ${offset}`;
-  const [page, counts] = await Promise.all([
-    sql<Wire.RecordedRunRow>(
-      "SELECT run_id, session_id, agent, user_id, actor, status, ts, duration_ms, cost_usd, model, " +
-      `config_hash, error_code, error_summary ${pageScope}`, limit, signal),
-    sql<Wire.RunCount>(
-      `SELECT status, agent, COUNT(*) AS runs FROM runs${where(common)} GROUP BY 1, 2`, SQL_MAX_LIMIT, signal),
-  ]);
+  const pageRead = sql<Wire.RecordedRunRow>(
+    "SELECT run_id, session_id, agent, user_id, actor, status, ts, duration_ms, cost_usd, model, " +
+    `config_hash, error_code, error_summary ${pageScope}`, limit, signal);
+  const countRead = sql<Wire.RunCount>(
+    "SELECT status, agent, COUNT(*) AS runs, MIN(ts) AS first_end, MAX(ts) AS last_end, " +
+    "CASE WHEN COUNT(duration_ms) = COUNT(*) THEN MAX(duration_ms) END AS longest_ms " +
+    `FROM runs${where(common)} GROUP BY 1, 2`, SQL_MAX_LIMIT, signal);
+  const handoffs = recordedHandoffs(q, filters, pageRead, countRead, signal).catch(() => undefined);
+  const [page, counts] = await Promise.all([pageRead, countRead]);
 
   const failures = new Map<string, { tools: Set<string>; category: string | null }>();
   if (page.rows.length) {
@@ -232,10 +311,13 @@ async function findRuns(q: RecordedRunsQuery, signal?: AbortSignal): Promise<Rec
     if (matchesStatus) byAgent.set(agent, (byAgent.get(agent) ?? 0) + runs);
     if (matchesAgent && matchesStatus) total += runs;
   }
+  const handed = await handoffs;
+  signal?.throwIfAborted();
   const runs = page.rows.map((r): RecordedRun => {
     const endedAt = requireWarehouseTime(r.ts);
     const failure = failures.get(r.run_id);
     return {
+      handedOff: handed?.ids.has(r.run_id),
       id: r.run_id, sessionId: r.session_id, agent: r.agent, personId: r.user_id ?? "", actor: r.actor,
       status: r.status, startedAt: endedAt - (r.duration_ms ?? 0), endedAt, durationMs: r.duration_ms,
       costUsd: r.cost_usd, model: r.model, configHash: r.config_hash, errorCode: r.error_code || null,
@@ -243,7 +325,7 @@ async function findRuns(q: RecordedRunsQuery, signal?: AbortSignal): Promise<Rec
     };
   });
   return {
-    runs, total, byStatus, byAgent: Object.fromEntries(byAgent), coverage: page.coverage,
+    runs, total, handedOff: handed?.count, byStatus, byAgent: Object.fromEntries(byAgent), coverage: page.coverage,
     // The page stops at its limit by design; only the counts decide whether the totals are whole.
     truncated: counts.cut || counts.truncated,
   };
@@ -554,6 +636,22 @@ function getLimits(_query?: undefined, signal?: AbortSignal): Promise<Limits> {
   return readDetail(API.limits, signal);
 }
 
+async function getSlotHistory(query: SlotHistoryQuery, signal?: AbortSignal): Promise<SlotHistory> {
+  const { since, until, bucketMs, agent } = query;
+  if (!Number.isSafeInteger(bucketMs) || bucketMs < 1) {
+    throw new ApiError(0, "Slot history bucketMs must be a positive integer");
+  }
+  if (!Number.isSafeInteger(since) || !Number.isSafeInteger(until) || since < 0 || until <= since ||
+      Math.ceil((until - since) / bucketMs) > 288) {
+    throw new ApiError(0, "Slot history needs a range of 1 to 288 buckets at the requested bucketMs");
+  }
+  // The API rejects team grouping with an agent filter. Both single series fit on one page.
+  const groupBy = agent === undefined ? "tenant" : "agent";
+  const path = withQuery(API.slotHistory, { ...inclusive(query), bucketMs, groupBy, agent });
+  const { buckets, ...page } = await request<Wire.SlotHistory>(path, signal);
+  return { ...page, buckets: buckets.map(({ agentId, ...bucket }) => bucket) };
+}
+
 async function getBudget(_query?: undefined, signal?: AbortSignal): Promise<Budget> {
   const params = { detail: true, limit: 1 };
   const { monthSpendUsd, monthlyCapUsd, balanceUsd, starterCreditUsd, starterCreditModel, autoTopUp, usage } =
@@ -616,5 +714,6 @@ export const v3Api: ConsoleApi = {
   listPeople, getPerson, listGoals, getGoal, listEvents, listAgents, getAgent, listSessions, getSession, useSessionIndex,
   getSessionHistory, listSessionRuns, listPendingInputs, answerInput, cancelRun, sendMessage,
   followSession, listSessionEvents, listSessionSchedules,
-  listExperiments, getExperiment, getExperimentResults, getMe, getLimits, getBudget, listModels, modelCatalog: modelPages,
+  listExperiments, getExperiment, getExperimentResults, getMe, getLimits, getSlotHistory, getBudget, listModels,
+  modelCatalog: modelPages,
 };

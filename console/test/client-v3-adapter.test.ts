@@ -79,6 +79,58 @@ const sessionPage = {
 } satisfies Wire.SessionPage;
 const meta = { scope: { filters: {} }, coverage: { source: "tenant", truncated: false, sampled: false }, nextCursor: null };
 
+it.each([true, false])("passes handedOff=%s to both index reads and rejects the SQL day series", async handedOff => {
+  const filters = { handedOff };
+  const scope = { ...runPage.scope, filters };
+  reply({ ...runPage, scope });
+  expect((await listRuns({ ...window, handedOff })).scope.filters).toEqual(filters);
+  expect(last("runs").query).toEqual({ ...wireWindow, handedOff: String(handedOff) });
+  reply({ ...dailySummary(window, 1), groupBy: "model", scope });
+  expect((await summarizeRuns({ ...window, handedOff, groupBy: "model" })).scope.filters).toEqual(filters);
+  expect(last("runs/summary").query).toEqual({ ...wireWindow, handedOff: String(handedOff), groupBy: "model" });
+  await expect(summarizeRuns({ ...window, handedOff, groupBy: "day" })).rejects.toMatchObject({
+    status: 0, message: expect.stringContaining("Daily handed-off counts"),
+  });
+  expect(fetcher).toHaveBeenCalledTimes(2);
+});
+
+it("reads one slot series with an inclusive wire end and preserves coverage and nullable limits", async () => {
+  const bucketMs = 3_600_000;
+  const controller = new AbortController();
+  for (const agent of [undefined, "support"]) {
+    const groupBy = agent ? "agent" : "tenant";
+    const filters = agent ? { agent } : {};
+    const bucket = {
+      start: since, end: since + bucketMs, peakAt: since + 600, running: 4, queued: 3,
+      queuedByCause: { concurrency: 2, rate_limit: 1 }, limit: agent ? null : 4, limitScope: "tenant" as const,
+      atLimitMs: agent ? 0 : 20000, transitions: 5,
+    };
+    const page = {
+      scope: { tenantId: "tenant", groupBy, bucketMs, timeRange, filters },
+      coverage: { source: "slot_history", sampled: false, availableSince: since, untilExclusive: since + bucketMs, truncated: true },
+      nextCursor: null,
+    } as const;
+    reply({ ...page, buckets: [{ ...bucket, agentId: agent ? "agent_1" : null }] } satisfies Wire.SlotHistory);
+    const result = await api.getSlotHistory({ ...window, bucketMs, agent }, controller.signal);
+    expect(last("slots/history").query).toEqual({ ...wireWindow, bucketMs: String(bucketMs), groupBy, ...filters });
+    expect(last("slots/history").signal).toBe(controller.signal);
+    expect(result).toEqual({ ...page, buckets: [bucket] });
+  }
+  expect(fetcher).toHaveBeenCalledTimes(2);
+});
+
+it("rejects invalid bucket sizes and a 289th slot bucket without rounding", async () => {
+  const q = { since, until: since + 2880, bucketMs: 10 };
+  for (const bucketMs of [0, -1, 9.5, NaN, Infinity]) {
+    await expect(api.getSlotHistory({ ...q, bucketMs })).rejects.toThrow(/positive integer/);
+  }
+  await expect(api.getSlotHistory({ ...q, until: q.until + 1 })).rejects.toThrow(/288 buckets/);
+  expect(fetcher).not.toHaveBeenCalled();
+  reply({ ...meta, buckets: [] });
+  await api.getSlotHistory(q);
+  expect(last("slots/history").query.bucketMs).toBe("10");
+});
+
 it("reads agents by slug and maps inherited agents and rosters", async () => {
   const agent = {
     id: "agent_1", name: "Support", slug: "support", createdAt: since, updatedAt: until,
@@ -785,6 +837,8 @@ function sqlReply<Row>(rows: Wire.Sql<Row>["rows"], cut = false) {
 }
 
 const runColumns = "run_id, session_id, agent, user_id, actor, status, ts, duration_ms, cost_usd, model, config_hash, error_code, error_summary";
+const countColumns = "SELECT status, agent, COUNT(*) AS runs, MIN(ts) AS first_end, MAX(ts) AS last_end, " +
+  "CASE WHEN COUNT(duration_ms) = COUNT(*) THEN MAX(duration_ms) END AS longest_ms";
 const failedCalls = "SELECT run_id, tool_name, error_category, started_at FROM calls WHERE call_kind = 'tool' AND ok = FALSE AND run_id IN ";
 const timeSql = "ts >= '2026-12-08T00:00:00.000Z' AND ts < '2026-12-15T00:00:00.000Z'";
 const recorded = {
@@ -792,14 +846,16 @@ const recorded = {
   ts: timed.since, duration_ms: 200, cost_usd: .03, model: "m", config_hash: "hash", error_code: "timeout", error_summary: "Timed out",
 } satisfies Wire.RecordedRunRow;
 
-it("scopes issue events and calls to the window and cross-filters status and agent counts", async () => {
+const endRange = { first_end: new Date(since + 200).toISOString(), last_end: new Date(until - 1).toISOString(), longest_ms: 200 };
+
+it("windows both event sources and cross-filters status and agent counts", async () => {
   sqlReply([recorded]);
   sqlReply([
-    { status: "completed", agent: "support", runs: 11 },
-    { status: "failed", agent: "support", runs: 3 },
-    { status: "cancelled", agent: "support", runs: 1 },
-    { status: "failed", agent: "other", runs: 7 },
-    { status: "completed", agent: "other", runs: 9 },
+    { ...endRange, status: "completed", agent: "support", runs: 11 },
+    { ...endRange, status: "failed", agent: "support", runs: 3 },
+    { ...endRange, status: "cancelled", agent: "support", runs: 1 },
+    { ...endRange, status: "failed", agent: "other", runs: 7 },
+    { ...endRange, status: "completed", agent: "other", runs: 9 },
   ] satisfies Wire.RunCount[], true);
   sqlReply([{ run_id: recorded.run_id, tool_name: "create_refund", error_category: "timeout", started_at: timed.since }]);
   const controller = new AbortController();
@@ -819,7 +875,7 @@ it("scopes issue events and calls to the window and cross-filters status and age
   expect(fetcher.mock.calls.map(([, init]) => JSON.parse(String(init.body)))).toEqual([
     { sql: "SELECT " + runColumns + common + " AND agent = 'support' AND status IN ('failed', 'cancelled')" +
       " ORDER BY ts DESC, run_id DESC LIMIT 2 OFFSET 1", limit: 2, schemaVersion: "v3" },
-    { sql: "SELECT status, agent, COUNT(*) AS runs" + common + " GROUP BY 1, 2", limit: 1000, schemaVersion: "v3" },
+    { sql: countColumns + common + " GROUP BY 1, 2", limit: 1000, schemaVersion: "v3" },
     { sql: failedCalls + "('r''1') AND " + timeSql + " ORDER BY started_at", limit: 1000, schemaVersion: "v3" },
   ]);
   expect(result).toMatchObject({
@@ -875,7 +931,7 @@ it("locates runs without imposing a time window and preserves missing values", a
   const result = await findRuns({ ids: ["r'1"], limit: 1 });
   expect(fetcher.mock.calls.map(([, init]) => JSON.parse(String(init.body)).sql)).toEqual([
     "SELECT " + runColumns + " FROM runs WHERE run_id IN ('r''1') ORDER BY ts DESC, run_id DESC LIMIT 1 OFFSET 0",
-    "SELECT status, agent, COUNT(*) AS runs FROM runs WHERE run_id IN ('r''1') GROUP BY 1, 2",
+    countColumns + " FROM runs WHERE run_id IN ('r''1') GROUP BY 1, 2",
     failedCalls + "('r''1') ORDER BY started_at",
   ]);
   expect(result).toMatchObject({
@@ -887,7 +943,8 @@ it("locates runs without imposing a time window and preserves missing values", a
 
 it("groups interleaved failures by run, keeping the first category and distinct tools in call order", async () => {
   sqlReply([recorded, { ...recorded, run_id: "r2", status: "completed" }]);
-  sqlReply([{ status: "failed", agent: "support", runs: 1 }, { status: "completed", agent: "support", runs: 1 }]);
+  sqlReply([{ status: "failed", agent: "support", runs: 1 }, { ...endRange, status: "completed", agent: "support", runs: 1 }]);
+  reply({ ...runPage, runs: [], count: 0 });
   sqlReply([
     { run_id: "r2", tool_name: "lookup", error_category: "" },
     { run_id: "r'1", tool_name: "refund", error_category: "timeout" },
@@ -896,7 +953,7 @@ it("groups interleaved failures by run, keeping the first category and distinct 
     { run_id: "r'1", tool_name: "refund", error_category: "tool_execution" },
   ].map((call, i) => ({ ...call, started_at: new Date(since + i).toISOString() })));
   const { runs } = await findRuns({ limit: 2 });
-  expect(fetcher).toHaveBeenCalledTimes(3);
+  expect(fetcher).toHaveBeenCalledTimes(4);
   expect(JSON.parse(String(last("analytics/sql").body)).sql).toBe(failedCalls + "('r''1', 'r2') ORDER BY started_at");
   expect(runs).toMatchObject([
     { id: "r'1", failedTools: ["refund", "alert"], errorCategory: "timeout" },
@@ -1284,4 +1341,149 @@ it("maps schedules, preserving nullable timing and missing time zones", async ()
     { ...base, id: "b", cron: null, intervalSeconds: 60 },
   ]);
   expectSessionGet("schedules", signal);
+});
+
+const ended = { ...recorded, status: "completed", ts: endRange.first_end } as const;
+const handoffPage = (ids: string[], nextCursor: string | null = null) => ({
+  ...runPage, count: ids.length, nextCursor, truncated: !!nextCursor, cut: !!nextCursor,
+  runs: ids.map(id => ({ ...run, id, runId: id, handedOff: true, status: "completed" })),
+});
+const completedGroup = { ...endRange, agent: "support", status: "completed", runs: 3 } satisfies Wire.RunCount;
+
+it.each([
+  { filter: { calledTool: "lookup" }, insert: "calls (run_id, ts, call_kind, tool_name, ok) VALUES (?, ?, 'tool', 'lookup', TRUE)", start: since - 10 },
+  { filter: { issue: "tool:timeout" }, insert: "errors VALUES (?, ?, 'tool:timeout')", start: since - 10 },
+  { filter: { issue: "admission:queued" }, insert: "admission_events VALUES (?, ?, 'queued')", start: until + 10 },
+])("finds a run ending after the window by its in-window event for $filter", async ({ filter, insert, start }) => {
+  const guardPath = "../../v2/worker/src/observability/sql-guard.ts";
+  const { guardAndRewriteSql } = await import(guardPath);
+  const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite");
+  const db = new DatabaseSync(":memory:");
+  const iso = (at: number) => new Date(at).toISOString();
+  try {
+    db.exec(`CREATE TABLE runs (run_id TEXT, session_id TEXT, agent TEXT, user_id TEXT, actor TEXT, status TEXT,
+      ts TEXT, duration_ms INTEGER, cost_usd REAL, model TEXT, config_hash TEXT, error_code TEXT, error_summary TEXT);
+      CREATE TABLE calls (run_id TEXT, ts TEXT, call_kind TEXT, tool_name TEXT, ok INTEGER, error_category TEXT, started_at TEXT);
+      CREATE TABLE errors (run_id TEXT, ts TEXT, issue_key TEXT);
+      CREATE TABLE admission_events (run_id TEXT, ts TEXT, status TEXT);`);
+    const addRun = db.prepare("INSERT INTO runs (run_id, agent, status, ts, duration_ms) VALUES (?, 'support', 'completed', ?, ?)");
+    const addEvent = db.prepare("INSERT INTO " + insert);
+    addRun.run("match", iso(until + 100), until + 100 - start);
+    addEvent.run("match", iso(since));
+    addRun.run("before", iso(since + 100), 200);
+    addEvent.run("before", iso(since - 1));
+    addRun.run("after", iso(until + 100), 200);
+    addEvent.run("after", iso(until));
+
+    fetcher.mockImplementation(async (url, init) => {
+      if (url.startsWith("/console/v3/runs?")) {
+        const q = new URL(url, location.origin).searchParams;
+        const found = start >= Number(q.get("since")) && start <= Number(q.get("until"));
+        return Response.json(handoffPage(found ? ["match"] : []));
+      }
+      const { sql } = JSON.parse(String(init.body));
+      guardAndRewriteSql(sql, { tenantId: "tenant", schemaVersion: "v3" });
+      return Response.json(dailySql(db.prepare(sql).all()));
+    });
+    const query = { ...window, ...filter, limit: 1 };
+    const totals = { total: 1, byStatus: { completed: 1, failed: 0, cancelled: 0 }, byAgent: { support: 1 }, handedOff: 1 };
+    expect(await findRuns(query)).toMatchObject({
+      ...totals, runs: [{ id: "match", startedAt: start, endedAt: until + 100, handedOff: true }],
+    });
+    expect(await findRuns({ ...query, offset: 1 })).toMatchObject({ ...totals, runs: [] });
+    expect(await findRuns({ ...window, limit: 1 })).toMatchObject({ total: 1, runs: [{ id: "before" }] });
+  } finally {
+    db.close();
+  }
+});
+
+it("walks the filtered handoff index and counts the SQL intersection across pages", async () => {
+  const guardPath = "../../v2/worker/src/observability/sql-guard.ts";
+  const { guardAndRewriteSql } = await import(guardPath);
+  const queries: string[] = [];
+  const index: Record<string, string>[] = [];
+  fetcher.mockImplementation(async (url, init) => {
+    if (url.startsWith("/console/v3/runs?")) {
+      const q = Object.fromEntries(new URL(url, location.origin).searchParams);
+      index.push(q);
+      return Response.json(q.cursor ? handoffPage(["r'1", "other issue"]) : handoffPage(["off-page"], "more+/="));
+    }
+    const { sql } = JSON.parse(String(init.body));
+    queries.push(sql);
+    const rows = sql.startsWith("SELECT status") ? [completedGroup] : sql.startsWith("SELECT COUNT") ? [{ matches: 2 }]
+      : sql.startsWith("SELECT run_id, tool_name") ? [] : [ended, { ...ended, run_id: "r2" }];
+    return Response.json(dailySql(rows));
+  });
+  const controller = new AbortController();
+  const selected = { session: "a", agent: "support", personId: "p" };
+  const page = await findRuns({ ...window, ...selected, limit: 2, offset: 1, status: ["completed"],
+    issue: "tool:'timeout", calledTool: "get'order", ids: ["r'1", "r2", "off-page"] }, controller.signal);
+  const params = { ...wireWindow, ...selected, handedOff: "true", limit: "200" };
+  expect(index).toEqual([params, { ...params, cursor: "more+/=" }]);
+  expect(fetcher.mock.calls.every(([, init]) => init.signal === controller.signal)).toBe(true);
+  expect(page).toMatchObject({ total: 3, handedOff: 2, runs: [{ handedOff: true }, { handedOff: false }] });
+  const count = queries.find(sql => sql.startsWith("SELECT COUNT"))!;
+  const selection = queries[0].split(" FROM runs WHERE ")[1].split(" ORDER BY ")[0];
+  expect(count).toBe("SELECT COUNT(*) AS matches FROM runs WHERE run_id IN ('r''1', 'off-page') AND " + selection);
+  for (const sql of queries) guardAndRewriteSql(sql, { tenantId: "tenant", schemaVersion: "v3" });
+});
+
+it("checks earlier starts for runs that ended just inside the window", async () => {
+  sqlReply([{ ...ended, ts: timed.since }]);
+  sqlReply([{ ...completedGroup, first_end: timed.since, runs: 1 }]);
+  reply(handoffPage([]));
+  sqlReply([]);
+  reply(handoffPage(["r'1"]));
+  const page = await findRuns({ ...window, limit: 1 });
+  expect(page).toMatchObject({ handedOff: 1, runs: [{ handedOff: true }] });
+  expect(last("runs").query).toEqual({ since: String(since - 200), until: String(since - 1), handedOff: "true", limit: "200" });
+});
+
+it("bounds an ID lookup by the matching group's ends and includes missing durations safely", async () => {
+  sqlReply([{ ...ended, duration_ms: null }]);
+  sqlReply([{ ...completedGroup, longest_ms: null, runs: 1 }]);
+  reply(handoffPage(["r'1"]));
+  sqlReply([]);
+  const result = await findRuns({ ids: ["r'1"], limit: 1 });
+  expect(result).toMatchObject({ handedOff: 1, runs: [{ handedOff: true }] });
+  expect(Object.fromEntries(new URL(fetcher.mock.calls[2][0], location.origin).searchParams))
+    .toEqual({ since: "0", until: String(until - 1), handedOff: "true", limit: "200" });
+});
+
+it.each(["empty", "failed", "capped", "incomplete"])("keeps recorded rows when the handoff read is %s", async kind => {
+  sqlReply([ended]);
+  sqlReply([completedGroup]);
+  let start = 0;
+  fetcher.mockImplementation(async url => {
+    if (url.endsWith("/analytics/sql")) return Response.json(dailySql([]));
+    if (kind === "failed") return Response.json({ error: { message: "Offline" } }, { status: 503 });
+    if (kind === "empty") return Response.json(handoffPage([]));
+    if (kind === "incomplete") return Response.json({ ...handoffPage(["r'1"]), truncated: true });
+    const ids = Array.from({ length: 200 }, () => start++ === 0 ? "r'1" : "run_" + start);
+    return Response.json(handoffPage(ids, String(start)));
+  });
+  const result = await findRuns({ ...window, limit: 1 });
+  expect(start).toBe(kind === "capped" ? 2000 : 0);
+  expect(result.total).toBe(3);
+  expect(result.handedOff).toBe(kind === "empty" ? 0 : undefined);
+  expect(result.runs[0].handedOff).toBe(kind === "empty" ? false : undefined);
+  expect(fetcher.mock.calls.filter(([url]) => url.endsWith("/analytics/sql"))).toHaveLength(3);
+});
+
+it("splits large quoted handoff ID lists at the SQL guard limit without losing the total", async () => {
+  sqlReply([]);
+  sqlReply([{ ...completedGroup, runs: 400 }]);
+  const ids = Array.from({ length: 400 }, (_, i) => "run_" + String(i).padStart(24, "0"));
+  reply(handoffPage(ids.slice(0, 200), "next"));
+  reply(handoffPage(ids.slice(200)));
+  const statements: string[] = [];
+  fetcher.mockImplementation(async (_, init) => {
+    const { sql } = JSON.parse(String(init.body));
+    statements.push(sql);
+    return Response.json(dailySql([{ matches: sql.match(/'run_\d+'/g).length }]));
+  });
+  const page = await findRuns({ ...window, limit: 10, offset: 400 });
+  expect(page.handedOff).toBe(400);
+  expect(statements).toHaveLength(2);
+  for (const statement of statements) expect(statement.length).toBeLessThanOrEqual(8192);
 });

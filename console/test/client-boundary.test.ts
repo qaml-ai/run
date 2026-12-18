@@ -49,7 +49,9 @@ it("public types declare product fields without inheriting wire contracts", () =
   // The v3 handoff receipt refers to the original call. Step identifiers elsewhere use product names.
   const withoutHandoff = source.replace(/handoff\?\s*:\s*\{[^}]*\}/g, "");
   expect(withoutHandoff).not.toMatch(/\bcallId\b["']?\s*\??\s*:/);
+  // SlotBucket.running counts occupied slots. The legacy session flag is still forbidden.
+  const withoutSlotCount = source.replace(/(export type SlotBucket = \{[^}]*?)\brunning: number;/, "$1");
   for (const name of wireFields) {
-    expect(source).not.toMatch(new RegExp(`\\b${name}\\b["']?\\s*\\??\\s*:`));
+    expect(withoutSlotCount).not.toMatch(new RegExp(`\\b${name}\\b["']?\\s*\\??\\s*:`));
   }
 });
