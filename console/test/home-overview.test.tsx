@@ -171,7 +171,7 @@ function start(search = "", override?: Override) {
         return Response.json(sqlPage([]));
       }
     }
-    const custom = override?.(path, params, init);
+    const custom = await override?.(path, params, init);
     if (custom instanceof Response) return custom;
     if (custom !== undefined) return Response.json(custom);
     switch (path) {
@@ -281,6 +281,15 @@ it.each([[2, 8], [10, 1]])("buckets runs across the local DST boundary (%i/%i) w
   } finally {
     db.close();
   }
+});
+
+it.each([
+  ["2026-08-13T21:05:12.345Z", Date.UTC(2026, 7, 13, 21, 5, 12, 345)],
+  [null, undefined],
+] as const)("readDaily returns the recording start in milliseconds for dataStartAt=%s", async (dataStartAt, expected) => {
+  vi.stubGlobal("fetch", async () => Response.json({ ...sqlPage([]), coverage: { dataStartAt } }));
+  const daily = await readDaily({ since: midnight(8), until: now, length: 7 });
+  expect(daily.dataStart).toBe(expected);
 });
 
 it.each(["503", "cut", "truncated", "coverage", "invalid", "too long"])(

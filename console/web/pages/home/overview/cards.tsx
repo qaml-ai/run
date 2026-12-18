@@ -2,6 +2,7 @@ import type { ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import type { HomeState } from "@/lib/home-state";
+import { ymd } from "@/lib/local-day";
 import { Link } from "@/lib/router";
 import { formatChange, formatCount, formatDayLabel, formatPercent, formatSpend } from "@/lib/time-words";
 import { Card, Figure } from "./card";
@@ -80,20 +81,22 @@ export function Cards({ state, data }: { state: HomeState; data: Overview }) {
   const totals = current.data;
   const { thenCard: then } = rangePhrases(state);
   const shared = { state, data };
+  // Where the previous period predates the recording, say so instead of comparing with unrecorded time.
+  const noPast = data.recordedSince === undefined ? undefined : "No data before " + formatDayLabel(ymd(new Date(data.recordedSince)));
   return (
     <div className="mt-6 grid grid-cols-2 gap-3.5 lg:grid-cols-4">
       <Metric {...shared} tab="usage" value={totals?.runs}
         small={people != null && totals?.runs ? peopleText(people) : undefined}
-        change={totals && previous && change(totals.runs, previous.runs, { then, kind: "count" })} />
+        change={totals && (previous ? change(totals.runs, previous.runs, { then, kind: "count" }) : noPast)} />
       <Metric {...shared} tab="spend" value={totals?.costUsd}
-        change={totals && previous && change(totals.costUsd, previous.costUsd, { then, kind: "money" })} />
+        change={totals && (previous ? change(totals.costUsd, previous.costUsd, { then, kind: "money" }) : noPast)} />
       <Metric {...shared} tab="issues" value={totals?.failed}
         small={totals?.failed && failedPeople != null ? peopleText(failedPeople) : undefined}
-        change={totals && previous && change(totals.failed, previous.failed, { then, kind: "count" })} />
+        change={totals && (previous ? change(totals.failed, previous.failed, { then, kind: "count" }) : noPast)} />
       <Metric {...shared} tab="outcomes" value={goal?.rate ?? goal?.reached}
         format={goal?.rate != null ? formatPercent : formatCount}
         small={goal && peopleText(goal.reached)}
-        change={goal?.eligible === 0 ? "No people recorded on these runs" : goalChange(data, then)} />
+        change={goal?.eligible === 0 ? "No people recorded on these runs" : goalChange(data, then) ?? noPast} />
     </div>
   );
 }

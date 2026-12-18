@@ -32,7 +32,7 @@ function homeRows(sql: string, limit: number) {
   return [];
 }
 
-function start(path: string, reply?: { sql?: Response; usage?: Response }) {
+function start(path: string, reply?: { sql?: Response | ((sql: string, limit: number) => Response); usage?: Response }) {
   selectApi(true);
   vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(640);
   vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(176);
@@ -49,8 +49,9 @@ function start(path: string, reply?: { sql?: Response; usage?: Response }) {
       case "/console/v3/agents": return Response.json({ agents: [{ slug: "billing-agent", config: {} }] });
       case "/console/v3/issues": return Response.json({ ...meta, issues: [] });
       case "/console/v3/analytics/sql": {
-        if (reply?.sql) return reply.sql;
+        if (reply?.sql instanceof Response) return reply.sql;
         const { sql, limit } = JSON.parse(String(init.body));
+        if (reply?.sql) return reply.sql(sql, limit);
         return Response.json({ ...meta, rows: homeRows(sql, limit), cut: false, truncated: false });
       }
       case "/console/v3/usage": if (reply?.usage) return reply.usage;
@@ -226,4 +227,74 @@ it("changes Spend to the last 90 days and compares against the previous 90 days"
   await user.click(section.getByRole("button", { name: "Session" }));
   expect(new URLSearchParams(location.search).get("by")).toBe("session");
   expect(await section.findByRole("columnheader", { name: "Session" })).toBeTruthy();
+});
+
+// Both starts cover the 28 days used for usual ranges. Only June 1 covers the previous 90 days.
+function comparisonSql(dataStartAt: string) {
+  return (sql: string, limit: number) => {
+    const current = { runs: 1000, sessions: 400, people: 200, spend: 500, failed: 0, failed_spend: 0, duration: 0 };
+    const previous = { ...current, runs: 500, sessions: 200, people: 100, spend: 250 };
+    let rows: object[] = [];
+    if (sql.includes("AS sessions")) {
+      rows = [{ ...current, period: "current" }, { ...previous, period: "previous" }];
+    } else if (sql.includes("END AS idx")) {
+      // Two busy days in the selected range, at the usual cost per run.
+      rows = Array.from({ length: limit }, (_, idx) => {
+        const runs = idx < 14 ? 10 : idx < 28 ? 20 : idx < 30 ? 60 : 10;
+        return { idx, runs, spend: runs / 2, failed: 0, failed_spend: 0 };
+      });
+    } else if (sql.includes("WITH activity AS")) {
+      rows = [{ ...current, agent: "billing-agent", previous_runs: previous.runs }];
+    } else if (sql.includes("SELECT call_kind, label")) {
+      rows = [{ label: "model-a", call_kind: "model", spend: current.spend, previous: previous.spend, n: 1000, estimated: 0 }];
+    }
+    return Response.json({ ...meta, rows, coverage: { ...meta.coverage, dataStartAt } });
+  };
+}
+
+const fullHistory = "2026-06-01T00:00:00Z";
+const partialHistory = "2026-08-01T00:00:00Z";
+
+it.each([true, false])("shows only supported 90-day Usage comparisons (comparable=%s)", async comparable => {
+  start("usage?range=90d", { sql: comparisonSql(comparable ? fullHistory : partialHistory) });
+  const agents = within(await screen.findByRole("region", { name: "By agent" }));
+  const row = await agents.findByRole("row", { name: /billing-agent/ });
+  const headline = screen.getByRole("region", { name: "Runs a day" }).parentElement!;
+  for (const value of ["1,000", "400", "200"]) expect(within(headline).getByText(value)).toBeTruthy();
+  const worth = (await screen.findByRole("heading", { name: "Worth a look" })).closest("section")!;
+  expect(within(worth).getByText("60 and 60 runs (usually 10–20).")).toBeTruthy();
+  const column = agents.queryByRole("columnheader", { name: "vs previous 90 days" });
+  if (comparable) {
+    for (const value of ["500", "200", "100"]) {
+      expect(within(headline).getByText(`up from ${value} in the previous 90 days`)).toBeTruthy();
+    }
+    expect(column).toBeTruthy();
+    expect(row.textContent).toContain("Up 100%");
+  } else {
+    expect(headline.textContent).not.toMatch(/up from|down from|previous 90 days/);
+    expect(row.textContent).not.toMatch(/Up|Down|New|Same|%/);
+    expect(column).toBeNull();
+  }
+});
+
+it.each([true, false])("shows only supported 90-day Spend comparisons (comparable=%s)", async comparable => {
+  start("spend?range=90d", { sql: comparisonSql(comparable ? fullHistory : partialHistory) });
+  const breakdown = within(await screen.findByRole("region", { name: "Where it went" }));
+  const row = await breakdown.findByRole("row", { name: /model-a/ });
+  const headline = screen.getByRole("region", { name: "Spend a day" });
+  expect(within(headline).getByText("$500.00")).toBeTruthy();
+  const worth = (await screen.findByRole("heading", { name: "Worth a look" })).closest("section")!;
+  const column = breakdown.queryByRole("columnheader", { name: "vs previous 90 days" });
+  const usual = "Spend was above your usual $5–$10 on 2 of 90 days";
+  if (comparable) {
+    expect(headline.textContent).toContain("up from $250.00 in the previous 90 days");
+    expect(column).toBeTruthy();
+    expect(row.textContent).toContain("Up 100%");
+    expect(worth.textContent).toContain(usual + ": 100% more runs than in the previous 90 days");
+  } else {
+    expect(headline.textContent).not.toMatch(/up from|down from|previous 90 days/);
+    expect(column).toBeNull();
+    expect(row.textContent).not.toMatch(/Up|Down|New|Same/);
+    expect(within(worth).getByText(usual + ".")).toBeTruthy();
+  }
 });

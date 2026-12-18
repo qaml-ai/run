@@ -5,7 +5,7 @@ import { inWindow, sessionUsageCsv, usageCsv, usageDays, utcSpan, type UsageRow 
 const zero = { responses: 0, input: 0, output: 0, cost: 0 };
 const model = { model: "a", kind: "turn", responses: 1, input: 10, output: 4, cost: 1.25 };
 const row: UsageRow = { ...model, day: "2026-12-14" };
-const dayHeader = "day_utc,model,kind,responses,input,output,cost_usd\n";
+const dayHeader = "day,model,kind,responses,input,output,cost_usd\n";
 const modelHeader = "model,responses,input,output,cost_usd\n";
 const sessionHeader = "session,session_id,model,responses,input,output,cost_usd\n";
 
