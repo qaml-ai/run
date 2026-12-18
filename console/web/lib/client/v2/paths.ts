@@ -32,3 +32,4 @@ export const agentHistory = (id: string) => detail(API.agents, id) + "/history";
 export const agentPath = (id: string, resource: "runs" | "inputs" | "events" | "schedules") =>
   detail(API.agents, id) + "/" + resource;
 export const cancelPath = (id: string, runId: string) => agentRun(id, runId) + "/cancel";
+export const replayPath = (id: string, run: string) => agentRun(id, run) + "/replay";

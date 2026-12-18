@@ -25,6 +25,12 @@ function remember(id: string, sessionId: string, run?: Run) {
   if (recent.size > 2000) recent.delete(recent.keys().next().value!);
 }
 
+/** A run this console just started or reached: its session is known, so the drawer reads it by the session route. The
+ *  flat run lookup can answer 404 for a moment, until the run is indexed. */
+export function rememberRun(id: string, sessionId: string) {
+  remember(id, sessionId);
+}
+
 export async function listRuns(query: RunsQuery, signal?: AbortSignal): Promise<Runs> {
   const page = await api.listRuns(query, signal);
   for (const run of page.runs) remember(run.id, run.sessionId, run);

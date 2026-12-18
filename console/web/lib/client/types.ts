@@ -208,13 +208,29 @@ export type RunQuery = { session: string; run: string };
 export type HistoryQuery = { session: string; after?: number; before?: number | "latest"; limit?: number };
 export type HistoryMessage = {
   seq: number; runId: string | null; role: "system" | "user" | "assistant" | "tool"; at: number;
-  text?: string;
+  text?: string; files?: AttachedFile[];
   /** Steps the agent asked for in this message. Arguments are pretty JSON or the raw string. */
   stepCalls?: { id: string; name: string; args?: string }[];
   /** On a tool message, the step it answers. */
   stepId?: string; toolName?: string; isError?: boolean;
 };
 export type History = { messages: HistoryMessage[]; nextAfter: number | null; nextBefore: number | null };
+export type ReplayPoint = { turn: number; atSeq: number; after: string };
+export type ReplayStart = { turn: number; overrides: Record<string, unknown>; trials: number; maxSpendUsd: number };
+export type ReplayTrial = {
+  trial: number; status: string; costUsd: number; costPending: boolean;
+  calls?: string[]; lastTurn?: number;
+  divergence?: { turn: number; expected: string[]; actual: string[]; reason?: string };
+  error?: string; outputExcerpt?: string;
+  /** The turn to look at when the trial did not pass, following failedTurn in components/replay.tsx. */
+  failedTurn?: number;
+};
+export type Replay = {
+  id: string; status: string; cancelling?: boolean; error?: string;
+  sessionId: string; runId: string; turn: number;
+  original: { text: string; calls: string[] };
+  trials: ReplayTrial[];
+};
 type RunMetadata = {
   /** First prompt text from v3, or null when unknown. */
   title?: string | null;

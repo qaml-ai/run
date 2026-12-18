@@ -3,7 +3,8 @@ import type {
   Admission, AdmissionQuery, AdmissionSummary, AdmissionSummaryQuery, Agent, Bounds, Budget, Events, EventsQuery,
   Experiment, ExperimentDetail, ExperimentResults, Goal, GoalsQuery, History, HistoryQuery, Issue, IssueDetail,
   IssueDetailQuery, IssueGroups, IssueGroupsQuery, IssueRuns, IssueRunsQuery, Issues, IssuesQuery, Limits, Me, Model,
-  ModelsQuery, People, PeopleQuery, PersonDetail, Poll, RecordedRuns, RecordedRunsQuery, RunErrorsQuery, RunLookup,
+  ModelsQuery, People, PeopleQuery, PersonDetail, Poll, RecordedRuns, RecordedRunsQuery, Replay, ReplayPoint, ReplayStart,
+  RunErrorsQuery, RunLookup, RunQuery,
   Runs, RunsQuery, RunsSummary, RunStepError, ResetSessionModels, SessionDetail, SessionModelResult, SessionQuery, SessionRun, Sessions, SqlResult, Steps,
   SlotHistory, SlotHistoryQuery, StepsQuery, SummaryQuery,
   AttachedFile, InputAnswer, PendingInput, SessionEvent, SessionHistory, SessionHistoryQuery, SessionSchedule,
@@ -26,6 +27,10 @@ export interface ConsoleApi {
   requiresRunSession?: boolean;
   getRun(query: RunLookup, signal?: AbortSignal): Promise<SessionRun>;
   listHistory(query: HistoryQuery, signal?: AbortSignal): Promise<History>;
+  listReplayPoints(query: RunQuery, signal?: AbortSignal): Promise<ReplayPoint[]>;
+  startReplay(query: RunQuery, body: ReplayStart): Promise<{ id: string }>;
+  getReplay(id: string, signal?: AbortSignal): Promise<Replay>;
+  cancelReplay(id: string): Promise<void>;
   findRuns(query: RecordedRunsQuery, signal?: AbortSignal): Promise<RecordedRuns>;
   listRunErrors(query: RunErrorsQuery, signal?: AbortSignal): Promise<RunStepError[]>;
   listIssues(query: IssuesQuery, signal?: AbortSignal): Promise<Issues>;

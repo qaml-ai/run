@@ -468,7 +468,7 @@ it("reports a pasted run missing when SQL returns no match", async () => {
   expect(runsLookups(api.requests)).toContainEqual(expect.stringContaining("run_id IN ('missing')"));
 });
 
-it("polls the live run and history once per five seconds, then stops on completion", async () => {
+it("polls the live run, session and history every five seconds, then stops on completion", async () => {
   // jsdom uses an interval for animation frames. Keep both on the same clock.
   vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "requestAnimationFrame", "cancelAnimationFrame"] });
   const api = stubApi("run_live");
@@ -487,13 +487,14 @@ it("polls the live run and history once per five seconds, then stops on completi
   const initial = reads(run);
   expect(initial).toBeGreaterThanOrEqual(1);
   expect(initial).toBeLessThanOrEqual(2);
+  expect(reads(agentPath)).toBe(initial);
   expect(reads(historyPath)).toBe(1);
   for (let i = 1; i <= 3; i++) {
     await tick(i === 1 ? 1 : 5000);
     expect(reads(run)).toBe(initial + i);
+    expect(reads(agentPath)).toBe(initial + i);
     expect(reads(historyPath)).toBe(1 + i);
   }
-  expect(reads(agentPath)).toBe(1);
   expect(sql()).toEqual(initialSql);
   api.run = record("run_live");
   await tick(5000);
