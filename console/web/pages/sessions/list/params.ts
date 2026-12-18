@@ -2,9 +2,9 @@ import { ranges, rangeWindow, type Range } from "@/lib/home-state";
 import { formatCount, formatDayLabel } from "@/lib/time-words";
 import { parseShow, type Show } from "../model";
 
-/** The list's filters, all in the URL: `?q=`, `?show=`, `?agent=`, and a window from `?day=` or `?range=`. */
-export type ListParams = { q: string; show: Show; agent?: string; day?: string; range?: Range };
-export const LIST_KEYS = ["q", "show", "agent", "day", "range"] as const;
+/** The list's filters, all in the URL: `?q=`, `?show=`, `?agent=`, `?channel=`, and a window from `?day=` or `?range=`. */
+export type ListParams = { q: string; show: Show; agent?: string; channel?: string; day?: string; range?: Range };
+export const LIST_KEYS = ["q", "show", "agent", "channel", "day", "range"] as const;
 
 const two = (n: number) => String(n).padStart(2, "0");
 const ymd = (date: Date) => `${date.getFullYear()}-${two(date.getMonth() + 1)}-${two(date.getDate())}`;
@@ -23,6 +23,7 @@ export function readParams(search: string): ListParams {
     q: query.get("q") ?? "",
     show: parseShow(query.get("show")),
     agent: query.get("agent") || undefined,
+    channel: query.get("channel") || undefined,
     day: validDay(query.get("day")),
     range,
   };
@@ -36,6 +37,7 @@ export function listHref(search: string, next: Partial<ListParams>): string {
   if (merged.q) query.set("q", merged.q);
   if (merged.show !== "all") query.set("show", merged.show);
   if (merged.agent) query.set("agent", merged.agent);
+  if (merged.channel) query.set("channel", merged.channel);
   if (merged.day) query.set("day", merged.day);
   else if (merged.range) query.set("range", merged.range);
   return query.size ? `sessions?${query}` : "sessions";

@@ -5,7 +5,7 @@ import { ApiError, useRead } from "./request";
 import { listRuns, summarizeRuns } from "./runs";
 import type { AttachedFile, Held, Poll, Preview, Run, Session, SessionEvent, SessionHistory, SessionQuery } from "./types";
 
-export type { AttachedFile, Held, Preview } from "./types";
+export type { AttachedFile, Held, Preview, SendMessageOptions } from "./types";
 export const {
   listSessions, resetSessionModels, getSession, getSessionHistory, listSessionRuns, listPendingInputs,
   answerInput, cancelRun, sendMessage, followSession, listSessionEvents, listSessionSchedules,
@@ -22,13 +22,15 @@ export const useSession = (id: string, options?: Poll) => useRead(getSession, id
 const asApiError = (error: unknown) => error instanceof ApiError ? error : new ApiError(0, String(error));
 
 function mergeHistory(old: SessionHistory | undefined, page: SessionHistory, older: boolean): SessionHistory {
-  if (!old?.messages.length) return page;
-  if (!page.messages.length) return older ? { ...old, earlier: page.earlier } : old;
+  if (!old) return page;
+  const latest = older ? old : page;
+  const usePageCursor = older || !old.messages.length || (page.messages.length > 0 && page.messages[0].seq <= old.messages[0].seq);
   const merged = new Map(old.messages.map(message => [message.seq, message]));
   for (const message of page.messages) merged.set(message.seq, message);
   return {
+    ...latest,
     messages: [...merged.values()].sort((a, b) => a.seq - b.seq),
-    earlier: older || page.messages[0].seq <= old.messages[0].seq ? page.earlier : old.earlier,
+    earlier: usePageCursor ? page.earlier : old.earlier,
   };
 }
 
@@ -77,7 +79,7 @@ export function useSessionHistory(id: string) {
   }, [read, earlier]);
   return {
     messages: current?.page?.messages ?? [], error: current?.error, loading: current?.loading ?? true,
-    hasEarlier: earlier != null, loadEarlier, reload,
+    compaction: current?.page?.compaction, hasEarlier: earlier != null, loadEarlier, reload,
   };
 }
 

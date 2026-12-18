@@ -40,14 +40,17 @@ async function readOlder({ query, max }: { query: SessionQuery; max: number }, s
   return rows;
 }
 
-/** Start an agent's list at its own most recent sessions, even if none made the account index. */
-export function useFilteredSessions(agent: string | undefined, prefix: string, shown: number, enabled: boolean) {
-  const query = { agent, prefix: prefix || undefined, limit: HEAD_LIMIT };
-  const head = useRead(listSessions, query, { pollMs: agent && !prefix ? 10_000 : undefined }, enabled);
+type SessionFilters = Pick<SessionQuery, "agent" | "channel" | "prefix">;
+
+/** An agent or channel's most recent sessions may be missing from the account index. */
+export function useFilteredSessions({ agent, channel, prefix }: SessionFilters, shown: number, enabled: boolean) {
+  const query = { agent, channel: channel || undefined, prefix: prefix || undefined, limit: HEAD_LIMIT };
+  const scoped = !!(agent || channel);
+  const head = useRead(listSessions, query, { pollMs: scoped && !prefix ? 10_000 : undefined }, enabled);
   const cursor = head.data?.nextCursor;
   // As in the shared index, poll recent activity often and older pages only occasionally.
   const max = Math.max(WALK_LIMIT, Math.ceil((shown + 1) / HEAD_LIMIT) * HEAD_LIMIT) - HEAD_LIMIT;
-  const older = useRead(readOlder, { query: { ...query, cursor }, max }, { pollMs: WALK_REFRESH_MS }, !!agent && !!cursor);
+  const older = useRead(readOlder, { query: { ...query, cursor }, max }, { pollMs: WALK_REFRESH_MS }, scoped && !!cursor);
   const data = useMemo(() => {
     if (!head.data || older.loading) return;
     const rows = new Map(head.data.sessions.map(session => [session.id, session]));

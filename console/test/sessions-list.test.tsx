@@ -1,13 +1,18 @@
 import { act, cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { useApi, type Channel } from "@/lib/api";
 import { api } from "@/lib/client/api";
 import { ApiError } from "@/lib/client/request";
 import type { Message, Run, Runs, Session } from "@/lib/client/types";
 import { consumePreview } from "@/lib/preview";
 import { SessionsListPage } from "@/pages/sessions/list";
+import { listHref, readParams } from "@/pages/sessions/list/params";
 import { rememberSentRun, SentRunScope, sentRunScope } from "@/pages/sessions/session/sent-runs";
 
+vi.mock("@/lib/api", async importOriginal => ({
+  ...await importOriginal<typeof import("@/lib/api")>(), useApi: vi.fn(),
+}));
 vi.mock("@/lib/client/api", () => ({
   api: {
     useSessionIndex: vi.fn(), listSessions: vi.fn(), getSession: vi.fn(), getSessionHistory: vi.fn(),
@@ -46,11 +51,19 @@ const created = session("s_5", "Invoice export", 3 * day, { agent: null });
 const account = [created, question, failed, approval, running];
 const reload = vi.fn();
 const index = vi.mocked(api.useSessionIndex);
+const slack = { id: "ch_1", name: "Support Slack", kind: "slack" };
+
+function stubChannels(channels: Pick<Channel, "id" | "name" | "kind">[]) {
+  vi.mocked(useApi).mockImplementation(path => ({
+    data: path === "/v2/channels" ? { channels } : undefined, loading: false, error: undefined, reload,
+  }));
+}
 
 beforeEach(() => {
   vi.spyOn(Date, "now").mockReturnValue(now);
   localStorage.setItem("camelrun.preview:test", "new-console");
   consumePreview({ tenantId: "test" });
+  stubChannels([]);
   vi.mocked(api.listPendingInputs).mockResolvedValue([]);
   vi.mocked(api.getSessionHistory).mockResolvedValue({ messages: [], earlier: null });
 });
@@ -316,6 +329,54 @@ it("lists each agent once and filters by the chosen slug", async () => {
   expect(button("returns-agent")).toBeTruthy();
   expect(names()).toEqual(["Refund review", "Pickup time", "Jordan Lee"]);
   expect(button("All 3")).toBeTruthy();
+});
+
+it("uses the channel results even with a complete index and returns to the index on All channels", async () => {
+  const user = userEvent.setup();
+  stubChannels([slack]);
+  const remote = session("remote", "Slack ticket", day);
+  vi.mocked(api.listSessions).mockResolvedValue({ sessions: [remote], complete: true });
+  openList("?channel=ch_1", [running]);
+  expect(useApi).toHaveBeenCalledWith("/v2/channels");
+  expect(api.listSessions).toHaveBeenCalledWith({ channel: "ch_1", limit: 200 }, expect.any(AbortSignal));
+  expect(screen.queryByRole("link", { name: running.key })).toBeNull();
+  await screen.findByRole("link", { name: remote.key });
+  expect(names()).toEqual([remote.key]);
+  await user.click(button("Support Slack"));
+  await user.click(await screen.findByRole("menuitemradio", { name: "All channels" }));
+  expect(location.search).toBe("");
+  expect(button("Channel")).toBeTruthy();
+  expect(names()).toEqual([running.key]);
+});
+
+it("sets the channel in the URL from the menu and removes it with Clear filters", async () => {
+  const user = userEvent.setup();
+  stubChannels([slack]);
+  vi.mocked(api.listSessions).mockResolvedValue({ sessions: [running], complete: true });
+  openList();
+  await user.click(button("Channel"));
+  await user.click(await screen.findByRole("menuitemradio", { name: /^Support Slack/ }));
+  expect(location.search).toBe("?channel=ch_1");
+  expect(button("Support Slack")).toBeTruthy();
+  expect(names()).toEqual([running.key]);
+  await user.click(button("Clear filters"));
+  expect(location.search).toBe("");
+  expect(button("Channel")).toBeTruthy();
+  expect(names()).toHaveLength(account.length);
+});
+
+it("hides the channel menu without channels or a channel in the URL", () => {
+  openList();
+  expect(screen.queryByRole("button", { name: "Channel" })).toBeNull();
+});
+
+it("round-trips the channel alongside the other list filters", () => {
+  const href = listHref("?agent=support", { channel: "support+email" });
+  const query = new URL(href, location.href).search;
+  expect(readParams(query)).toMatchObject({ agent: "support", channel: "support+email" });
+  const updated = new URL(listHref(query, { show: "running" }), location.href);
+  expect(readParams(updated.search)).toMatchObject({ show: "running", agent: "support", channel: "support+email" });
+  expect(listHref(query, { channel: undefined })).toBe("sessions?agent=support");
 });
 
 const dayQuery = "?agent=returns-agent&day=2026-12-12";

@@ -7,10 +7,11 @@ import {
   useSessionPreviews, useSessionRuns, useSessionTotals, useTypicalRunTime,
 } from "@/lib/client/sessions";
 import type { PendingInput, Run, Runs, RunsSummary, Session, SessionEvent, SessionHistory } from "@/lib/client/types";
+import { useFilteredSessions } from "@/pages/sessions/list/reads";
 
 vi.mock("@/lib/client/api", () => ({
   api: {
-    getSessionHistory: vi.fn(), listRuns: vi.fn(), summarizeRuns: vi.fn(), listPendingInputs: vi.fn(),
+    getSessionHistory: vi.fn(), listSessions: vi.fn(), listRuns: vi.fn(), summarizeRuns: vi.fn(), listPendingInputs: vi.fn(),
     followSession: vi.fn(), listSessionEvents: vi.fn(),
   },
 }));
@@ -53,6 +54,24 @@ it("prepends earlier history once, refreshes overlapping messages, and stops at 
   expect(result.current.messages.map(m => m.seq)).toEqual([1, 2, 3, 4, 5, 6, 7]);
   await act(() => result.current.loadEarlier());
   expect(read).toHaveBeenCalledTimes(4);
+});
+
+it("keeps the latest compaction when an older page arrives and clears it on a refresh without one", async () => {
+  const first = { id: "cmp_2", upToSeq: 1, summary: "First" };
+  const latest = { id: "cmp_5", upToSeq: 4, summary: "Updated" };
+  const older = Promise.withResolvers<SessionHistory>();
+  vi.mocked(api.getSessionHistory).mockResolvedValueOnce({ ...page(3, 3, 4), compaction: first })
+    .mockReturnValueOnce(older.promise).mockResolvedValueOnce({ ...page(6, 6), compaction: latest })
+    .mockResolvedValueOnce(page(null));
+  const { result } = renderHook(() => useSessionHistory("s"));
+  await waitFor(() => expect(result.current.compaction).toEqual(first));
+  act(() => { void result.current.loadEarlier(); });
+  await act(() => result.current.reload());
+  expect(result.current.compaction).toEqual(latest);
+  await act(async () => { older.resolve({ ...page(null, 1), compaction: first }); });
+  expect(result.current.compaction).toEqual(latest);
+  await act(() => result.current.reload());
+  expect(result.current.compaction).toBeUndefined();
 });
 
 it("keeps both pages when a live refresh arrives during an earlier read", async () => {
@@ -152,6 +171,18 @@ it("polls pending inputs and reads the newest pause only for the selected run", 
 
 const session = (id: string, waitingForAnswer = false, updatedAt = 10): Session => ({
   id, key: id, updatedAt, waitingForAnswer, createdAt: 1, model: "example", agent: null, branch: "main", repoId: null,
+});
+
+it("walks older pages with the channel and prefix even without an agent", async () => {
+  const list = vi.mocked(api.listSessions)
+    .mockResolvedValueOnce({ sessions: [session("a1")], nextCursor: "older", complete: false })
+    .mockResolvedValueOnce({ sessions: [session("a2")], complete: false });
+  const filters = { channel: "email", prefix: "a" };
+  const { result } = renderHook(() => useFilteredSessions(filters, 10, true));
+  await waitFor(() => expect(result.current.data).toEqual([session("a1"), session("a2")]));
+  expect(list.mock.calls.map(([query]) => query)).toEqual([
+    { ...filters, limit: 200 }, { ...filters, limit: 200, cursor: "older" },
+  ]);
 });
 
 it("previews a pending question or approval before falling back to the newest spoken text", async () => {

@@ -3,7 +3,8 @@ import type { AgentSummary, AutoTopUp, LedgerEntry, MonthlyCapControl, RunLimits
 import type {
   AttachedFile, AdmissionCounts, AdmissionEvent, AdmissionKind as Kind, AdmissionMetadata, Agent, AgentConfig, Bounds, Coverage as ProductCoverage, CursorPage,
   CustomerEvent, ExperimentDetail, Goal, Issue, Issues as ProductIssues, Layer, Limits, Me as Account, Origin as ProductOrigin, Page, People, Person,
-  PersonDetail, QueryScope, RecordedRunStatus, Run, RunFilters, RunsSummary, SessionDetail, SessionRun, SqlResult, SqlTable as ProductTable, SummaryEntry, TimeScope,
+  PersonDetail, QueryScope, RecordedRunStatus, Run, RunFilters, RunsSummary, SendMessageOptions, SessionDetail, SessionHistory, SessionRun,
+  SqlResult, SqlTable as ProductTable, SummaryEntry, TimeScope,
 } from "../types";
 
 export type WebTools = {
@@ -25,7 +26,10 @@ export type AgentRow = AgentSummary & Required<Pick<AgentSummary, "running" | "n
 type AgentList = { agents: AgentRow[]; failures24h: { runs: number; agents: number } };
 export type Agents = AgentList & { counts: { total: number; needsInput: number; latestFailed: number } };
 export type AgentPage = AgentList & { total: number; nextCursor?: string };
-export type History = { messages: StoredMessage[]; nextAfter: number | null; nextBefore?: number | null };
+export type History = {
+  messages: StoredMessage[]; nextAfter: number | null; nextBefore?: number | null;
+  compaction?: SessionHistory["compaction"] | null;
+};
 export type AgentEvent = { seq: number; runId: string | null; type: string; data: Record<string, unknown>; createdAt: number };
 export type AgentEvents = { events: AgentEvent[]; nextAfter: number };
 export type Schedules = {
@@ -36,7 +40,7 @@ export type Schedules = {
 };
 export type RunState = { runs: RunRecord[] };
 export type InputResponse = { approved: boolean; answer?: string; message?: string; actor?: string; wait: false };
-export type StartRun = { prompt: string; wait: false; files?: AttachedFile[] };
+export type StartRun = SendMessageOptions & { prompt: string; wait: false; files?: AttachedFile[] };
 export type RunRecord = Omit<SessionRun, "sessionId" | "inputs" | "runLimits" | "toolSteps" | "usage" | "totals"> & {
   agentId: string; runLimits?: RunLimitsConfig | null;
   inputs: (Omit<SessionRun["inputs"][number], "stepId"> & { toolCallId: string })[];

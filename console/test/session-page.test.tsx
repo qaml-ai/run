@@ -5,6 +5,7 @@ import { ApiError } from "@/lib/client/request";
 import type {
   InputAnswer, Message, PendingInput, Run, RunsSummary, SessionDetail, SessionEvent, SessionHistory, SessionRun,
 } from "@/lib/client/types";
+import * as drawers from "@/lib/drawers";
 import { Link, navigate } from "@/lib/router";
 import { formatDayLabel } from "@/lib/time-words";
 import { SessionPage } from "@/pages/sessions/session";
@@ -188,6 +189,7 @@ describe("Approval", () => {
     expect(quote.getByText("Clara Moss")).toBeTruthy();
     expect(quote.getByText(`“${request.text}”`)).toBeTruthy();
     expect(screen.getByText("Approve or deny. The agent continues with your decision.")).toBeTruthy();
+    expect(livePanel().queryByRole("button", { name: "Stop run" })).toBeNull();
   });
 
   it("pairs eight plain argument names with their displayed values", async () => {
@@ -673,13 +675,27 @@ it("keeps Undo visible if a live update brings back the composer and it receives
   expectSent(approved);
 });
 
-it("leaves client tools to the app without offering any answer controls", async () => {
-  vi.mocked(api.listPendingInputs).mockResolvedValue([{
-    ...approval, prompt: { clientTool: true, tool: "lookup_order", args: {} },
-  }]);
+it("leaves client tools to the app but lets the operator stop the waiting run after confirmation", async () => {
+  const input = { ...approval, runId: "run_client", prompt: { clientTool: true, tool: "lookup_order", args: {} } };
+  vi.mocked(api.listPendingInputs).mockResolvedValue([input]);
+  vi.mocked(api.cancelRun).mockResolvedValue({ ...paused, id: input.runId, status: "cancelled" });
   await renderPage();
   expect(screen.getByText("Your app answers this one through the API, so it can't be answered here.")).toBeTruthy();
   expect(screen.queryByRole("button", { name: /^(Approve|Deny|Send)$/ })).toBeNull();
+
+  fireEvent.click(livePanel().getByRole("button", { name: "Stop run" }));
+  const confirm = () => within(livePanel().getByRole("group", { name: "Stop this run" }));
+  expect(confirm().getByText(/^Stop this run now\?/)).toBeTruthy();
+  fireEvent.click(confirm().getByRole("button", { name: "Keep waiting" }));
+  expect(livePanel().queryByRole("group", { name: "Stop this run" })).toBeNull();
+  expect(api.cancelRun).not.toHaveBeenCalled();
+
+  fireEvent.click(button("Stop run"));
+  expect(api.cancelRun).not.toHaveBeenCalled();
+  fireEvent.click(confirm().getByRole("button", { name: "Stop run" }));
+  await tick(0);
+  expect(api.cancelRun).toHaveBeenCalledExactlyOnceWith(session.id, input.runId);
+  expect(api.answerInput).not.toHaveBeenCalled();
 });
 
 it("shows the oldest pause first and moves to the next one after an answer", async () => {
@@ -837,14 +853,30 @@ describe("Running and queued runs", () => {
   const queuedBecause = (detail?: string) => vi.mocked(api.listAdmissionEvents).mockResolvedValue({
     events: detail ? [{ id: 1, at: now, tenantId: "t", kind: "queued", origin: "api", runId: running.id, detail }] : [],
   } as never);
+  const queuedBehind: SessionDetail = {
+    ...session, key: "ticket-123", status: "running", activeRunId: "run_live",
+    lastRun: { ...running, status: "queued", actor: "usr_8812" },
+  };
+
+  it("opens the run a queued message is waiting for when there is no admission cause", async () => {
+    history.replaceState(null, "", "/console/sessions/agt_1");
+    const open = vi.spyOn(drawers, "openDrawer");
+    vi.mocked(api.getSession).mockResolvedValue(queuedBehind);
+    queuedBecause();
+    await renderPage();
+    await tick(0);
+    const current = livePanel().getByRole("button", { name: "the current run" });
+    expect(current.closest("p")!.textContent).toBe("It starts when the current run finishes.");
+    fireEvent.click(current);
+    expect(open).toHaveBeenCalledExactlyOnceWith("run", "run_live");
+    expect(location.search).toBe("?run=run_live");
+  });
 
   it.each([
     [10, "All 10 slots are busy. It starts when one frees up."],
     [null, "Every slot is busy. It starts when one frees up."],
   ] as const)("says every slot is busy and offers a higher limit when it waited for a slot (limit %s)", async (limit, sentence) => {
-    vi.mocked(api.getSession).mockResolvedValue({
-      ...session, key: "ticket-123", lastRun: { ...running, status: "queued", actor: "usr_8812" },
-    });
+    vi.mocked(api.getSession).mockResolvedValue(queuedBehind);
     vi.mocked(api.getLimits).mockResolvedValue({
       concurrentSessions: { limit, busy: 10, queued: 1 }, tier: "x", rateLimitRpm: 1,
     });
@@ -852,6 +884,9 @@ describe("Running and queued runs", () => {
     await renderPage();
     await tick(0);
     expect(screen.getByText(sentence).textContent).toBe(sentence);
+    const panel = screen.getByRole("region", { name: "returns-agent is queued" });
+    expect(panel.textContent).not.toContain("It starts when the current run finishes.");
+    expect(livePanel().queryByRole("button", { name: "the current run" })).toBeNull();
     expect(screen.getByRole("link", { name: "Raise your limit" }).getAttribute("href")).toContain("settings/billing?from=limit");
   });
 
@@ -864,12 +899,13 @@ describe("Running and queued runs", () => {
     expect(screen.queryByRole("link", { name: "Raise your limit" })).toBeNull();
   });
 
-  it("gives no reason when the cause is unknown", async () => {
+  it("gives no reason when the cause is unknown and no other run is active", async () => {
     vi.mocked(api.getSession).mockResolvedValue({ ...session, key: "ticket-123", lastRun: { ...running, status: "queued", actor: "usr_8812" } });
     queuedBecause();
     await renderPage();
     await tick(0);
     expect(screen.getByText("It starts on its own.")).toBeTruthy();
+    expect(livePanel().queryByRole("button", { name: "the current run" })).toBeNull();
     expect(screen.queryByRole("link", { name: "Raise your limit" })).toBeNull();
   });
 
@@ -945,7 +981,7 @@ it.each([
   fireEvent.change(screen.getByLabelText(/^Talk to this agent/), { target: { value: text } });
   fireEvent.click(button("Send to the agent"));
   await tick(0);
-  expect(api.sendMessage).toHaveBeenCalledWith(session.id, text);
+  expect(api.sendMessage).toHaveBeenCalledWith(session.id, text, undefined, { whileRunning: "queue" });
   expect(JSON.parse(localStorage.getItem(storageKey)!)[0]).toBe(run.id);
   const exchange = () => within(document.getElementById(run.id)!);
   expect(exchange().getByText("You, to the agent")).toBeTruthy();
@@ -1137,6 +1173,30 @@ describe("Session header and tabs", () => {
     expect(screen.queryByRole("button", { name: "Send to the agent" })).toBeNull();
   });
 
+  it("opens a person's explicit Conversation tab without a summary when history has none", async () => {
+    vi.mocked(api.getSession).mockResolvedValue({ ...session, lastRun: { ...paused, status: "completed" } });
+    vi.mocked(api.listPendingInputs).mockResolvedValue([]);
+    await renderPage("conversation");
+    expectTabs(["Conversation", "Runs", "Evals", "Files", "Schedules", "Settings"], "Conversation");
+    expect(screen.getByText(request.text!)).toBeTruthy();
+    expect(screen.getByRole("textbox", { name: /^Talk to this agent/ })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Earlier messages were summarized" })).toBeNull();
+  });
+
+  it("keeps the earlier conversation summary collapsed until requested", async () => {
+    const summary = "Clara returned the boots after the deadline.";
+    vi.mocked(api.getSessionHistory).mockResolvedValue({
+      messages: [{ ...request, seq: 12 }], earlier: null, compaction: { id: "cmp_11", upToSeq: 10, summary },
+    });
+    await renderPage();
+    const name = "Earlier messages were summarized";
+    const trigger = screen.getByRole("button", { name, expanded: false });
+    expect(screen.queryByText(summary)).toBeNull();
+    fireEvent.click(trigger);
+    expect(screen.getByRole("button", { name, expanded: true })).toBe(trigger);
+    expect(screen.getByText(summary).closest("[hidden]")).toBeNull();
+  });
+
   it("marks a completed handoff with a half-filled square after Idle in the header", async () => {
     vi.mocked(api.getSession).mockResolvedValue({
       ...session, state: "idle", handedOff: true, lastRun: { ...paused, status: "completed", endedAt: now - minute },
@@ -1189,7 +1249,7 @@ describe("Session header and tabs", () => {
       scope: { filters: {}, timeRange: { since: session.createdAt, untilExclusive: now } },
     });
     await renderPage();
-    expectTabs(["Runs", "Schedules", "Files", "Settings"], "Runs");
+    expectTabs(["Runs", "Conversation", "Evals", "Files", "Schedules", "Settings"], "Runs");
     expect(screen.queryByLabelText(/^Talk to this agent/)).toBeNull();
     expect(screen.getByText("Scheduled")).toBeTruthy();
     expect(screen.getByText("Every day at 2:00 AM UTC")).toBeTruthy();

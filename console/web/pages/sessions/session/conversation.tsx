@@ -12,6 +12,7 @@ import { RunsCalendar } from "./conversation/calendar";
 import { Composer, type SentMessage } from "./conversation/composer";
 import { useKeepEndInView, useOpeningPosition } from "./conversation/opening";
 import { Rail } from "./conversation/rail";
+import { EarlierSummary } from "./conversation/summary";
 import { useRunIssues, type RunIssue } from "./conversation/issues";
 import { usePersonDetail } from "./conversation/reads";
 import {
@@ -230,6 +231,8 @@ export function SessionConversation({
               : <InlineLink onClick={showEarlier}>Show earlier messages</InlineLink>}
           </p>
         )}
+        {/* Only where the messages it replaced aren't on screen: it stands in for them, at the top of what's left. */}
+        {history.compaction?.summary && (history.messages[0]?.seq ?? Infinity) > history.compaction.upToSeq && <EarlierSummary summary={history.compaction.summary} />}
         {firstLoad ? <TranscriptSkeleton /> : rows.map(row => row.kind === "day"
           ? <DayDivider key={row.key} label={row.label} />
           : (
@@ -253,6 +256,7 @@ export function SessionConversation({
           <Composer
             sessionId={session.id}
             intro={intro}
+            working={liveKind === "running" ? liveRunId : undefined}
             onSent={message => {
               setJustSent(message);
               onSent(message.runId);
