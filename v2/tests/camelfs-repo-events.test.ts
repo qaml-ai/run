@@ -1536,8 +1536,10 @@ describe("camelFS repo webhook events (repo.checkpoint, repo.forked, repo.restor
     const hook = await t.req<{ secret: string }>("/v2/webhooks", "POST", { url: `${receiverUrl}${hookPath}`, events: ["repo.checkpoint"] }, 201);
     const repo = await t.req<{ repoId: string; lineage: string }>("/v2/repos", "POST", { name: "f6-repo" }, 201);
     await t.req(`/_test/lineage/${repo.lineage}/coalesce`, "POST", { coalesceMs: 10, maxWaitMs: 20 });
-    await t.req(`/_test/lineage/${repo.lineage}/set-checkpoint-mute`, "POST", { ttlMs: 60 });
-    await t.req(`/_test/tenant/${t.tenantId}/delay-admit-storage`, "POST", { ms: 120 });
+    // The mute must still hold when the commit starts and have expired by the time it emits. Arm the storage delay
+    // first and leave wide margins: with a 60ms TTL a slow CI runner let the mute lapse before the commit began.
+    await t.req(`/_test/tenant/${t.tenantId}/delay-admit-storage`, "POST", { ms: 2_500 });
+    await t.req(`/_test/lineage/${repo.lineage}/set-checkpoint-mute`, "POST", { ttlMs: 1_000 });
     const vmRes = await t.req<{ commit: string }>(`/_test/lineage/${repo.lineage}/commit-vm-delta`, "POST", { holder: "agt_f6", path: "f6.txt", content: "expired", eventSource: "agent" });
     const dF6 = await waitFor(() => deliveriesForPath(hookPath, t.tenantId).find((d) => d.parsed?.data.commit === vmRes.commit), 15_000, "F6 checkpoint");
     assert.equal("changes" in (await verifySignedDelivery(dF6, hook.secret)).data, false);
