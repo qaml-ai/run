@@ -12,6 +12,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Input } from "@/components/ui/input";
+import { InlineLink } from "@/components/obs/inline-link";
 import { agentPath } from "@/lib/config-changes";
 import { usePreview } from "@/lib/preview";
 import { EmptyCell, RefLink } from "@/components/ui/table";
@@ -117,7 +118,7 @@ export function AgentSettings({ agent, draft, onDraftChange, onSaved, onClear, o
         >
           {agent.definition && (
             <p className="text-muted-foreground text-[13px]/5">
-              Started from the <RefLink to={preview ? agentPath(agent.definition) : `definitions?edit=${encodeURIComponent(agent.definition)}`}>{agent.definition}</RefLink>{" "}
+              Started from the <InlineLink to={preview ? agentPath(agent.definition) : `definitions?edit=${encodeURIComponent(agent.definition)}`}><span className="font-mono">{agent.definition}</span></InlineLink>{" "}
               {preview ? "agent. Changes here apply to this session only." : "definition. Changes here apply to this agent only."}
             </p>
           )}

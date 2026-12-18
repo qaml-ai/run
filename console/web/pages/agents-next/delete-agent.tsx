@@ -45,8 +45,9 @@ export function DeleteAgentDialog({ slug, open, onClose, onDeleted }: {
         <AlertDialogHeader>
           <AlertDialogTitle>Delete <span className="font-mono">{slug}</span>?</AlertDialogTitle>
           <AlertDialogDescription>
-            Its sessions stay, each with the setup it already has. New sessions can't start from this agent, and channels
-            that use it fall back to the default model with no tools. This can't be undone.
+            Its sessions stay and keep their setup, and scheduled jobs in them keep running. Channels that use it reply with
+            the default model, no instructions and no tools. Anything that starts work from it by name will fail.
+            This can't be undone.
           </AlertDialogDescription>
         </AlertDialogHeader>
         {error && <p role="alert" className="text-destructive text-[13px]/5">Couldn't delete it: {error}</p>}

@@ -83,7 +83,7 @@ export function AgentDetailPage({ slug }: { slug: string }) {
           <>
             <CopyAsPrompt prompt={prompt(slug, list, now)} />
             <RowMenu label={`Actions for ${slug}`} items={[
-              { label: "Duplicate", description: "Copy this agent, with its saved secrets, under a new name.", icon: <Copy />, onSelect: () => setEditing("copy") },
+              { label: "Duplicate agent", description: "Copy this agent, with its saved secrets, under a new name.", icon: <Copy />, onSelect: () => setEditing("copy") },
               { label: "Delete agent", icon: <Trash2 />, destructive: true, onSelect: () => setDeleting(true) },
             ]} />
           </>

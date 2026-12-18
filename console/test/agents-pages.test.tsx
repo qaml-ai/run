@@ -286,13 +286,13 @@ describe("AgentDetailPage", () => {
   it("deletes an agent after a confirmation that names it and says its sessions stay", async () => {
     await openMenu("billing");
     expect(screen.getAllByRole("menuitem").map(item => item.textContent)).toEqual([
-      "DuplicateCopy this agent, with its saved secrets, under a new name.", "Delete agent",
+      "Duplicate agentCopy this agent, with its saved secrets, under a new name.", "Delete agent",
     ]);
     await userEvent.click(screen.getByRole("menuitem", { name: "Delete agent" }));
     const dialog = await screen.findByRole("alertdialog");
     expect(within(dialog).getByRole("heading").textContent).toBe("Delete billing?");
-    expect(dialog.textContent).toContain("Its sessions stay, each with the setup it already has.");
-    expect(dialog.textContent).toContain("channels that use it fall back to the default model with no tools");
+    expect(dialog.textContent).toContain("Its sessions stay and keep their setup");
+    expect(dialog.textContent).toContain("Channels that use it reply with the default model, no instructions and no tools.");
     expect(writes).toEqual([]);
     await userEvent.click(within(dialog).getByRole("button", { name: "Delete agent" }));
     await waitFor(() => expect(location.pathname).toBe("/console/agents"));
@@ -330,7 +330,7 @@ describe("AgentDetailPage", () => {
   it("duplicates an agent with its saved secrets and lands on the copy's page", async () => {
     responses["definitions/billing-copy"] = new Response(null, { status: 404 });
     await openMenu("billing");
-    await userEvent.click(screen.getByRole("menuitem", { name: /^Duplicate/ }));
+    await userEvent.click(screen.getByRole("menuitem", { name: /^Duplicate agent/ }));
     const name = await screen.findByDisplayValue("billing-copy");
     expect(name).toBeTruthy();
     await userEvent.click(screen.getByRole("button", { name: /^(Save|Create|Duplicate)/ }));
