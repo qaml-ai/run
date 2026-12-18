@@ -98,6 +98,20 @@ it("reads both sources in parallel, keeps first seen outside the range and maps 
   });
 });
 
+it("names a model issue's model only when every error in the range came from one", async () => {
+  const modelGroup = { ...group, layer: "model", category: "provider_error", tool_name: "" };
+  reply([
+    { ...modelGroup, issue_key: "one", models: "1", model: "anthropic/claude-sonnet-4-5" },
+    { ...modelGroup, issue_key: "several", models: 2, model: "openai/gpt-5-mini" },
+    { ...modelGroup, issue_key: "unknown", models: 0, model: null },
+    { ...group, models: 1, model: "ignored/for-tools" },
+  ]);
+  reply([{ runs: "0" }]);
+  const { groups } = await api.listIssueGroups({ ...window, buckets });
+  expect(statements()[0].sql).toContain("COUNT(DISTINCT CASE WHEN ts >= '2026-12-08T00:00:00.000Z' THEN NULLIF(model, '') END) AS models");
+  expect(groups.map(g => g.model)).toEqual(["anthropic/claude-sonnet-4-5", undefined, undefined, undefined]);
+});
+
 it("uses half-open buckets before Today, preserves the partial last day and skips an empty queue", async () => {
   reply([group]);
   reply([{ runs: "0" }]);

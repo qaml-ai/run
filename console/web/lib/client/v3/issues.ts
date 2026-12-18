@@ -16,6 +16,7 @@ type GroupRow = {
 };
 type ErrorGroupRow = GroupRow & {
   issue_key: string; layer: string; category: string; tool_name: string; summary?: string | null;
+  models?: Numeric; model?: string | null;
   errors: Numeric; failed_runs: Numeric; finished_runs: Numeric;
 };
 type ExampleRow = {
@@ -67,7 +68,9 @@ export function issueReads({ sql, literal, timeFilter }: Pick<ConsoleApi, "sql" 
         COUNT(DISTINCT CASE WHEN ts >= ${since} AND run_status = 'failed' THEN NULLIF(run_id, '') END) AS failed_runs,
         COUNT(DISTINCT CASE WHEN ts >= ${since} AND run_status = 'completed' THEN NULLIF(run_id, '') END) AS finished_runs,
         COUNT(DISTINCT CASE WHEN ts >= ${since} THEN NULLIF(user_id, '') END) AS people,
-        MAX(CASE WHEN ts >= ${since} THEN error_summary END) AS summary${daily(false)}
+        MAX(CASE WHEN ts >= ${since} THEN error_summary END) AS summary,
+        COUNT(DISTINCT CASE WHEN ts >= ${since} THEN NULLIF(model, '') END) AS models,
+        MAX(CASE WHEN ts >= ${since} THEN NULLIF(model, '') END) AS model${daily(false)}
         FROM errors WHERE ts < ${until}${filter(q.agent)}
         GROUP BY 1, 2, 3, 4 HAVING MAX(ts) >= ${since}
         ORDER BY runs DESC, last_ts DESC LIMIT ${groupLimit}`, groupLimit, signal),
@@ -83,7 +86,8 @@ export function issueReads({ sql, literal, timeFilter }: Pick<ConsoleApi, "sql" 
     });
     const groups = errors.rows.map((row): IssueGroup => ({
       ...impact(row), key: row.issue_key, source: "errors", layer: row.layer, category: row.category,
-      toolName: row.tool_name ?? "", summary: row.summary ?? "", errors: Number(row.errors),
+      toolName: row.tool_name ?? "", summary: row.summary ?? "",
+      ...(row.layer === "model" && Number(row.models) === 1 && row.model ? { model: row.model } : {}), errors: Number(row.errors),
       failedRuns: Number(row.failed_runs), finishedRuns: Number(row.finished_runs),
     }));
     const waited = queue.rows[0];

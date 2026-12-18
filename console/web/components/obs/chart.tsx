@@ -15,7 +15,7 @@ export type { ChartConfig };
 export type ObsChartConfig = Record<string, ChartConfig[string] & { activeColor?: string }>;
 
 export const TONES = {
-  ink: "var(--foreground)", muted: "var(--chart-4)", mid: "var(--chart-2)", strong: "var(--chart-3)", faint: "var(--border)",
+  ink: "var(--foreground)", muted: "var(--chart-4)", running: "var(--chart-running)", mid: "var(--chart-2)", strong: "var(--chart-3)", faint: "var(--border)",
   live: "var(--chart-1)", error: "var(--destructive)",
 };
 export type Tone = keyof typeof TONES;

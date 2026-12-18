@@ -8,8 +8,9 @@ import { useMe } from "@/lib/client/me";
 import { useRead } from "@/lib/client/request";
 import { summarizeRuns } from "@/lib/client/runs";
 import { getSession, useSessions } from "@/lib/client/sessions";
-import type { Bounds, Goal, RunsSummary, Session, SummaryEntry, SummaryQuery } from "@/lib/client/types";
+import type { Bounds, RunsSummary, Session, SummaryEntry, SummaryQuery } from "@/lib/client/types";
 import { rangeWindow, type HomeState } from "@/lib/home-state";
+import { goalScope } from "../outcomes/people";
 import { readDaily, readGoalWindow } from "./daily";
 
 const additive = [
@@ -79,16 +80,6 @@ export function useTopIssue({ since, until }: Bounds, failed: number) {
   if (top && top.failedRunCount >= 5 && top.failedRunCount >= failed * 0.25) return top;
 }
 
-// An unscoped goal covers every session, including ones with their own goals.
-function goalScope(goals: Goal[]) {
-  const sessions = new Set<string>();
-  for (const goal of goals) {
-    if (goal.session == null) return [];
-    sessions.add(goal.session);
-  }
-  return sessions.size <= 10 ? [...sessions] : undefined;
-}
-
 export function useOverview({ range, day, agent, window }: HomeState) {
   // The picked window ends on the chosen day. Anchor its context to today, once per filter change.
   const context = useMemo(() => range === "today" ? rangeWindow("7d", window.until)
@@ -105,9 +96,8 @@ export function useOverview({ range, day, agent, window }: HomeState) {
     (failedCurrent.data?.chunks ?? 0) > 1);
   const billing = useBudget();
   const goals = useGoals({ enabled: true });
-  const enabled = goals.data?.filter(goal => goal.enabled) ?? [];
-  const hasGoals = enabled.length > 0;
-  const sessions = hasGoals ? goalScope(enabled) : undefined;
+  const hasGoals = goals.data?.some(goal => goal.enabled) ?? false;
+  const sessions = hasGoals ? goalScope(goals.data ?? []) : undefined;
   const goalCurrent = useRead(readGoalWindow, { since: now.since, until: now.until, agent, sessions }, {}, hasGoals);
   const goalPrevious = useRead(readGoalWindow, { since: then.since, until: then.until, agent, sessions }, {}, hasGoals);
   // Wait for goal scope so even scoped goals share one daily query with the other three cards.

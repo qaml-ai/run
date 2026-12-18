@@ -6,6 +6,7 @@ import { ChartTooltip } from "@/components/ui/chart";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useActorNames, useIssue, useIssueDetail, useIssueList } from "@/lib/client/issues";
 import { useLimits } from "@/lib/client/limits";
+import { useRecordedRuns } from "@/lib/client/runs";
 import type { Issue, IssueDetail, IssueExample, IssueState } from "@/lib/client/types";
 import { openDrawer } from "@/lib/drawers";
 import { useHomeState, type HomeState } from "@/lib/home-state";
@@ -179,8 +180,8 @@ function CallBars({ issue, calls, runs, words }: {
   );
 }
 
-function WhatFailed({ issue, detail, loading, runs, words }: {
-  issue: IssueView; detail?: IssueDetail; loading: boolean; runs: number; words: string;
+function WhatFailed({ issue, detail, loading, runs, words, handedOff }: {
+  issue: IssueView; detail?: IssueDetail; loading: boolean; runs: number; words: string; handedOff: number;
 }) {
   const tool = issue.layer === "tool" && !!issue.toolName;
   if (!tool && !issue.silent) return null;
@@ -192,8 +193,10 @@ function WhatFailed({ issue, detail, loading, runs, words }: {
       {calls && <CallBars issue={issue} calls={calls} runs={runs} words={words} />}
       {issue.silent && (
         <p className={cn("text-muted-foreground text-sm/5", calls && "mt-4")}>
-          These runs finished anyway, so they count as successes. Open an example to see what the agent told the person
-          after the step failed.
+          {!handedOff
+            ? "These runs finished anyway, so they count as successes."
+            : handedOff >= issue.finishedRuns ? "These runs were handed off." : "These runs finished anyway or were handed off."}{" "}
+          Open an example to see what the agent told the person after the step failed.
         </p>
       )}
     </Section>
@@ -361,10 +364,22 @@ function QueueLimit() {
     : <>More sessions were busy than your limit, so new runs waited for a free slot.</>;
 }
 
-/** How the range's affected runs ended: ": 141 failed, 2 finished anyway", ": all finished anyway". */
-function ended({ silent, runs, failedRuns, finishedRuns }: IssueView) {
-  if (silent) return finishedRuns === runs ? ": all finished anyway" : `: ${formatCount(finishedRuns)} finished anyway`;
-  return failedRuns && finishedRuns ? `: ${formatCount(failedRuns)} failed, ${formatCount(finishedRuns)} finished anyway` : "";
+/**
+ * How the range's affected runs ended: ": 141 failed, 2 finished anyway", ": 141 failed, 2 handed off", ": all handed off".
+ * Runs a handoff ended are counted as handed off, never as finished: only runs that completed on their own finished.
+ */
+function ended({ silent, runs, failedRuns, finishedRuns }: IssueView, handedOff: number) {
+  const handed = Math.min(handedOff, finishedRuns);
+  const finished = finishedRuns - handed;
+  const parts = [
+    failedRuns && !silent && `${formatCount(failedRuns)} failed`,
+    finished && `${formatCount(finished)} finished anyway`,
+    handed && `${formatCount(handed)} handed off`,
+  ].filter(Boolean);
+  if (silent && finishedRuns === runs && parts.length === 1) {
+    return finished ? ": all finished anyway" : ": all handed off";
+  }
+  return silent || (failedRuns && finishedRuns) ? `: ${parts.join(", ")}` : "";
 }
 
 /** The drawer's title: the Issues list's words, with the tool name in Geist Mono a step smaller so it sits on the line. */
@@ -410,13 +425,16 @@ function Found({ state, list, issue }: { state: HomeState; list: IssueList; issu
   const data = detail.data;
   const loading = detail.loading;
   const queue = issue.source === "queue";
+  // Runs a handoff ended completed too, but they were passed to the team: they are counted apart from the finished ones.
+  const recorded = useRecordedRuns(queue || scope.day ? undefined : { issue: issue.key, since: scope.since, until: scope.until, agent: state.agent, limit: 1 });
+  const handedOff = recorded.data?.handedOff ?? 0;
   // Two lines: how many runs and what they cost, then when it was first and last seen.
   const facts = queue ? [
     `${plural(scope.runs, "run")} waited ${scope.words}`,
     data?.waits?.averageMs != null && `average wait ${formatElapsed(data.waits.averageMs)}`,
     data?.waits?.longestMs != null && `longest ${formatElapsed(data.waits.longestMs)}`,
   ] : [
-    `${plural(scope.runs, "run")} ${scope.words}${scope.day ? "" : ended(issue)}`,
+    `${plural(scope.runs, "run")} ${scope.words}${scope.day ? "" : ended(issue, handedOff)}`,
     (data?.failedRunSpend ?? 0) > 0 && `${formatSpend(data!.failedRunSpend!)} on failed runs`,
   ];
   const seen = seenWords(issue, history, nameOf);
@@ -456,7 +474,7 @@ function Found({ state, list, issue }: { state: HomeState; list: IssueList; issu
       }
     >
       <AffectedRuns issue={issue} list={list} state={state} />
-      {!queue && <WhatFailed issue={issue} detail={data} loading={loading} runs={scope.runs} words={scope.words} />}
+      {!queue && <WhatFailed issue={issue} detail={data} loading={loading} runs={scope.runs} words={scope.words} handedOff={handedOff} />}
       {queue && <WhatHelps />}
       {!queue && <Examples issue={issue} detail={data} loading={loading} />}
       <WhereItShowsUp detail={data} loading={loading} />

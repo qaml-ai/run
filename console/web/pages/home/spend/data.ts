@@ -9,14 +9,15 @@ import type {
 import { bucketWidth, moneyBucket, nearestRank, type Bucket } from "../usage/percentiles";
 import { periodCase } from "../usage/period";
 import {
-  agentFilter, calls, currentFilter, readRows, scope, type Scope, useAnalytics, warehouseTotals,
+  agentFilter, agentGroup, calls, currentFilter, readRows, scope, type Scope, UNTITLED, useAnalytics, useRenamedUntitled,
+  warehouseTotals,
 } from "../usage/queries";
 
 type Amounts = Breakdown["total"];
 type Group = Amounts & { label: string; n: number };
 type CallGroup = Group & { call_kind: string; estimated: number };
 type PersonGroup = Group & { first_agent: string | null; agents: number };
-type Query = Scope & { by: BreakdownBy; limit: number };
+type Query = Scope & { by: BreakdownBy; limit: number; renamed: string[] };
 
 const amounts = `SUM(CASE WHEN period = 'current' THEN cost_usd ELSE 0 END) AS spend,
   SUM(CASE WHEN period = 'previous' THEN cost_usd ELSE 0 END) AS previous,
@@ -34,10 +35,10 @@ function readCalls({ window, agent, by }: Query, signal?: AbortSignal) {
     FROM charges GROUP BY 1, 2 ORDER BY 1, 2`, signal);
 }
 
-function readAgents({ window, agent }: Query, signal?: AbortSignal) {
+function readAgents({ window, agent, renamed }: Query, signal?: AbortSignal) {
   const period = periodCase("r.ts", window);
   return readRows<Group>(`WITH charges AS (
-    SELECT COALESCE(r.${columns.agent}, '') AS label, r.cost_usd, ${period.expression} AS period
+    SELECT ${agentGroup(renamed)} AS label, r.cost_usd, ${period.expression} AS period
     FROM runs r WHERE ${period.where}${agentFilter(agent)}
   ) SELECT label, ${amounts} FROM charges GROUP BY 1 ORDER BY 1`, signal);
 }
@@ -145,7 +146,10 @@ async function readBreakdown(query: Query, signal?: AbortSignal): Promise<Breakd
   if (by === "agent") {
     const [totals, agents] = await Promise.all([periods, readAgents(query, signal)]);
     total = amountsOf(totals);
-    rows = agents.map(group => ({ ...row(group.label ? "agent" : "noAgent", group, group.label), runs: group.n }));
+    rows = agents.map(group => ({
+      ...(group.label === UNTITLED ? row("untitledAgents", group) : row(group.label ? "agent" : "noAgent", group, group.label)),
+      runs: group.n,
+    }));
   } else {
     const [totals, groups] = await Promise.all([periods, readCalls(query, signal)]);
     total = amountsOf(totals);
@@ -155,8 +159,11 @@ async function readBreakdown(query: Query, signal?: AbortSignal): Promise<Breakd
   return { by, total, rows };
 }
 
-export const useBreakdown = (state: HomeState, by: BreakdownBy, { limit }: { limit: number }, enabled = true): Read<Breakdown> =>
-  useAnalytics(readBreakdown, { ...scope(state), by, limit }, enabled);
+export function useBreakdown(state: HomeState, by: BreakdownBy, { limit }: { limit: number }, enabled = true): Read<Breakdown> {
+  // Only the agent view folds untitled agents.
+  const renamed = useRenamedUntitled();
+  return useAnalytics(readBreakdown, { ...scope(state), by, limit, renamed: by === "agent" ? renamed : [] }, enabled);
+}
 
 type Failure = {
   issue: string | null; layer: string; category: string; tool: string | null; failed: number; people: number; spend: number;

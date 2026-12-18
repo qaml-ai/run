@@ -12,7 +12,8 @@ import type {
 import { bucketWidth, durationBucket, nearestRank, type Bucket } from "./percentiles";
 import { chartDays, dayCase, historyDays, periodCase, timeClause } from "./period";
 import {
-  agentFilter, calls, currentFilter, readRows, requireComplete, runMetrics, scope, type Scope, useAnalytics, warehouseTotals,
+  agentFilter, agentGroup, calls, currentFilter, readRows, requireComplete, runMetrics, scope, type Scope, useAnalytics,
+  useRenamedUntitled, warehouseTotals,
 } from "./queries";
 
 type DayCounts = { idx: number; runs: number; failed: number; spend: number; failed_spend: number };
@@ -87,9 +88,9 @@ export const usePeriodTotals = (state: HomeState): Read<PeriodTotals> => useAnal
 
 type Duration = Bucket & { label: string };
 
-function durations(query: Scope, kind: "agent" | "tool", signal?: AbortSignal) {
+function durations(query: Scope & { renamed?: string[] }, kind: "agent" | "tool", signal?: AbortSignal) {
   const tool = kind === "tool";
-  const label = tool ? "COALESCE(c.tool_name, '')" : `COALESCE(r.${columns.agent}, '')`;
+  const label = tool ? "COALESCE(c.tool_name, '')" : agentGroup(query.renamed ?? []);
   const col = tool ? "c.duration_ms" : "r.duration_ms";
   const from = tool ? `${calls} WHERE c.call_kind = 'tool' AND` : "runs r WHERE";
   return readRows<Duration>(after => {
@@ -111,11 +112,11 @@ type AgentCounts = {
   agent: string; runs: number; previous_runs: number; people: number; failed: number; spend: number;
 };
 
-async function readAgentRows(query: Scope, signal?: AbortSignal): Promise<AgentRows> {
+async function readAgentRows(query: Scope & { renamed: string[] }, signal?: AbortSignal): Promise<AgentRows> {
   const period = periodCase("r.ts", query.window);
   const [counts, histogram, { current }] = await Promise.all([
     readRows<AgentCounts>(`WITH activity AS (
-      SELECT COALESCE(r.${columns.agent}, '') AS agent, r.user_id, r.status, r.cost_usd, ${period.expression} AS period
+      SELECT ${agentGroup(query.renamed)} AS agent, r.user_id, r.status, r.cost_usd, ${period.expression} AS period
       FROM runs r WHERE ${period.where}${agentFilter(query.agent)}
     ) SELECT agent, COUNT(CASE WHEN period = 'current' THEN 1 END) AS runs,
       COUNT(CASE WHEN period = 'previous' THEN 1 END) AS previous_runs,
@@ -140,7 +141,9 @@ async function readAgentRows(query: Scope, signal?: AbortSignal): Promise<AgentR
   return { rows, total: { ...total, ...percentiles(total.runs, histogram) } };
 }
 
-export const useAgentRows = (state: HomeState): Read<AgentRows> => useAnalytics(readAgentRows, scope(state));
+export function useAgentRows(state: HomeState): Read<AgentRows> {
+  return useAnalytics(readAgentRows, { ...scope(state), renamed: useRenamedUntitled() });
+}
 
 type PeopleOptions = { sort: PeopleSort; limit: number };
 type PersonCounts = {

@@ -148,12 +148,12 @@ function startHome(path: string) {
     CREATE TABLE calls (run_id, agent_id, definition_slug, ts, call_kind, model, tool_name, ok, cost_usd, cost_status,
       duration_ms, error_category, started_at);
     CREATE TABLE errors (run_id, agent_id, definition_slug, user_id, ts, run_status, layer, tool_name, category,
-      issue_key, error_summary, actor);
+      issue_key, error_summary, actor, model);
     CREATE TABLE admission_events (run_id, user_id, ts, status);
   `);
   const run = db.prepare("INSERT INTO runs VALUES (?, 'session', 'shop-agent', ?, ?, ?, 2, 3500, '', ?, '', NULL, NULL)");
   const call = db.prepare("INSERT INTO calls VALUES (?, 'session', 'shop-agent', ?, ?, ?, ?, ?, 0.5, 'billed', 750, ?, ?)");
-  const error = db.prepare("INSERT INTO errors VALUES (?, 'session', 'shop-agent', ?, ?, ?, 'tool', ?, ?, ?, ?, '')");
+  const error = db.prepare("INSERT INTO errors VALUES (?, 'session', 'shop-agent', ?, ?, ?, 'tool', ?, ?, ?, ?, '', '')");
   const at = new Date(dec(16, 11)).toISOString();
   function record(id: string, person: string, tool: string, category: string, status: string, callAt = at) {
     run.run(id, person, at, status, model);

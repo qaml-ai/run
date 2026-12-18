@@ -31,7 +31,7 @@ const CUT_ROW = 16;
 // Hover strengthens the hovered bar's greys one step; the queue is already ink and now is already blue.
 const config: ObsChartConfig = {
   mine: { label: "This agent", color: TONES.mid, activeColor: TONES.strong },
-  rest: { label: "Running", color: TONES.muted, activeColor: TONES.mid },
+  rest: { label: "Running", color: TONES.running, activeColor: TONES.mid },
   queued: { label: "Queued", color: TONES.ink },
   nowMine: { label: "This agent now", color: TONES.live },
   nowRest: { label: "Now", color: TONES.live },
@@ -226,7 +226,7 @@ function Plot({ rows, span, limit, live, agent, label, queueIssue }: {
   );
 }
 
-type KeyItem = { label: string; tone: "mid" | "muted" | "ink" };
+type KeyItem = { label: string; tone: "mid" | "running" | "ink" };
 
 function Frame({ caption, title, keyed, headline, children }: {
   caption: string; title: ReactNode; keyed?: KeyItem[]; headline: ReactNode; children: ReactNode;
@@ -329,8 +329,8 @@ export function SlotsChart({ state, slots, live, limit: liveLimit }: { state: Ho
   });
   const queued = rows.some(row => (row.queued ?? 0) > 0 || (row.nowQueued ?? 0) > 0);
   const key: KeyItem[] = [
-    ...(agent ? [{ label: agent, tone: "mid" as const }, { label: "Other agents", tone: "muted" as const }]
-      : queued ? [{ label: "Running", tone: "muted" as const }] : []),
+    ...(agent ? [{ label: agent, tone: "mid" as const }, { label: "Other agents", tone: "running" as const }]
+      : queued ? [{ label: "Running", tone: "running" as const }] : []),
     ...(queued ? [{ label: "Queued", tone: "ink" as const }] : []),
   ];
   return (

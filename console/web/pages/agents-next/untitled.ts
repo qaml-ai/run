@@ -15,3 +15,11 @@ export function isUntitledAgent(agent: Agent): boolean {
 export function agentLabel(agent: Agent): string {
   return generatedSlug.test(agent.slug) && agent.name ? agent.name : agent.slug;
 }
+
+/**
+ * Slugs that still look generated but belong to agents someone renamed: they are real agents, so they keep their own rows
+ * wherever untitled agents are folded into one.
+ */
+export function renamedUntitledSlugs(agents: Agent[]): string[] {
+  return agents.filter(agent => /^untitled-/i.test(agent.slug) && !isUntitledAgent(agent)).map(agent => agent.slug).sort();
+}

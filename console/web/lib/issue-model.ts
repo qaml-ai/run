@@ -1,4 +1,5 @@
 import type { IssueGroup, IssueGroups, IssueRef, IssueState } from "./client/types";
+import { modelName } from "./ops";
 import { formatCount } from "./time-words";
 
 export type IssueStatus = "Escalating" | "New" | "Ongoing" | "Quiet" | "Regressed";
@@ -138,9 +139,15 @@ function joined(parts: TitlePart[]): TitlePart[] {
   return out;
 }
 
-/** "create_refund timeouts", "the model's context limit": what the issue's runs hit, tool names as code. */
-function nounOf({ layer, category, toolName }: IssueGroup, known: (typeof layers)[string]): TitlePart[] {
+/**
+ * "create_refund timeouts", "claude-sonnet-4-5 errors", "the model's context limit": what the issue's runs hit, tool and
+ * model names as code. A model issue names its model when every error in the range came from one.
+ */
+function nounOf({ layer, category, toolName, model }: IssueGroup, known: (typeof layers)[string]): TitlePart[] {
   if (layer === "tool" && !toolName) return [{ text: "tool errors" }];
+  if (layer === "model" && model && (category === "provider_error" || !Object.hasOwn(known.nouns, category))) {
+    return [code(modelName(model).name), { text: " errors" }];
+  }
   const words = Object.hasOwn(known.nouns, category) ? known.nouns[category] : known.fallback;
   return joined(words.split("{tool}").flatMap((text, i) => [...(i ? [code(toolName)] : []), { text }]));
 }
@@ -152,6 +159,45 @@ function titleOf({ source, people, runs, errors }: IssueGroup, noun: TitlePart[]
   const subject = people ? count + (n === 1 ? " person" : " people") : count + (n === 1 ? " run" : " runs");
   if (source === "queue") return [{ text: subject + " waited for a free slot" }];
   return joined([{ text: subject + " hit " }, ...noun]);
+}
+
+const gaps = [
+  [/overload/i, "overloaded"], [/time[sd]?[- ]?out/i, "timed out"], [/rate[- ]?limit/i, "rate limited"],
+  [/unavailable/i, "unavailable"], [/bad gateway/i, "bad gateway"],
+] as const;
+
+/** What tells two errors of one model apart, in a few words: "529 overloaded", "500", "cut off at its output limit". */
+export function shortErrorOf(summary: string): string {
+  const status = summary.match(/\b([45]\d\d)\b/)?.[1];
+  const word = gaps.find(([pattern]) => pattern.test(summary))?.[1];
+  if (status || word) return [status, word].filter(Boolean).join(" ");
+  const clause = summary.trim().split(/[.:;\n]/)[0].trim();
+  if (clause.length <= 40) return clause;
+  return clause.slice(0, 36).replace(/\s+\S*$/, "") + "…";
+}
+
+/**
+ * The words that keep a model issue's name its own: " (529 overloaded)" when an earlier issue already has this name, "" when it
+ * is the first. `taken` holds the names handed out so far in this list.
+ */
+function tellApart(noun: TitlePart[], { summary, key }: IssueGroup, taken: Set<string>): TitlePart[] {
+  const name = noun.map(part => part.text).join("");
+  if (!taken.has(name)) {
+    taken.add(name);
+    return [];
+  }
+  for (const detail of [shortErrorOf(summary), key]) {
+    if (!detail) continue;
+    const text = ` (${detail})`;
+    if (!taken.has(name + text)) {
+      taken.add(name + text);
+      return [{ text }];
+    }
+  }
+  let n = 2;
+  while (taken.has(`${name} (${n})`)) n++;
+  taken.add(`${name} (${n})`);
+  return [{ text: ` (${n})` }];
 }
 
 function detailOf({ summary, source, category, toolName }: IssueGroup): TitlePart[] {
@@ -198,13 +244,18 @@ export function buildIssueList(
 ): IssueList {
   const issues: IssueView[] = [], oneOffs: IssueView[] = [];
   const picked = pickedDay === undefined ? undefined : bucketDays.indexOf(pickedDay);
+  // Names are handed out over the whole range, in the API's order, so picking a day never renames an issue.
+  const taken = new Set<string>();
   for (const group of groups) {
+    const layer = Object.hasOwn(layers, group.layer) ? layers[group.layer] : layers.harness;
+    const bare = nounOf(group, layer);
+    const apart = group.layer === "model" && group.source === "errors" ? tellApart(bare, group, taken) : [];
+    const noun = joined([...bare, ...apart]);
+
     const runsShown = picked === undefined ? group.runs : group.daily[picked] ?? 0;
     if (picked !== undefined && !runsShown) continue;
 
-    const layer = Object.hasOwn(layers, group.layer) ? layers[group.layer] : layers.harness;
     const kind = group.source === "queue" ? "Queued" : layer.kind;
-    const noun = nounOf(group, layer);
     const title = titleOf(group, noun);
     const change = group.source === "errors" ? states?.get(groupKey(group)) : undefined;
     const status = statusOf(group, now, change?.state);
