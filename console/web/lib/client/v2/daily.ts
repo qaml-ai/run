@@ -1,10 +1,10 @@
+import { literal } from "../in-queries";
 import { SQL_MAX_QUERY_CHARS } from "../../../../../v2/shared/observability";
 import { midnight, ymd } from "../../local-day";
 import type { AdmissionCounts, Bounds, SummaryEntry } from "../types";
 import type * as Wire from "./wire";
 
-// The SQL guard accepts single-quoted strings with doubled quotes. Keep identifiers static.
-export const literal = (value: string) => "'" + value.replaceAll("'", "''") + "'";
+export { literal };
 export const timeFilter = ({ since, until }: Bounds) =>
   `ts >= '${new Date(since).toISOString()}' AND ts < '${new Date(until).toISOString()}'`;
 

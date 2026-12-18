@@ -14,7 +14,7 @@ export function OverviewTab({ state }: { state: HomeState }) {
         <Cards state={state} data={data} />
       </div>
       <OpenIssuesSection state={state} />
-      <SessionsSection state={state} index={data.index} />
+      <SessionsSection state={state} data={data} />
     </div>
   );
 }

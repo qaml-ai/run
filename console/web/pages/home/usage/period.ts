@@ -27,7 +27,7 @@ export function historyDays(days: string[]) {
   return calendar(days, 28, 28);
 }
 
-const timestamp = (ms: number) => `'${new Date(ms).toISOString().replace(".000Z", "Z")}'`;
+const timestamp = (ms: number) => `'${new Date(ms).toISOString()}'`;
 
 export function timeClause(column: string, { since, until }: Pick<Window, "since" | "until">) {
   return `${column} >= ${timestamp(since)} AND ${column} < ${timestamp(until)}`;

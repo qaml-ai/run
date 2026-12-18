@@ -224,5 +224,5 @@ it.each([
   const breakdown = within(await screen.findByRole("region", { name: "Where it went" }, loaded));
   const target = await breakdown.findByRole("button", { name: label }, loaded);
   fireEvent.click(target.closest("tr")!);
-  expect(runFilters()).toEqual({ ...windowFilters, agent: "shop-agent", ...filter });
+  expect(runFilters()).toEqual({ ...windowFilters, agent: "shop-agent", ended: "true", ...filter });
 });

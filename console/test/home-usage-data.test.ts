@@ -3,7 +3,7 @@ import { cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { api } from "@/lib/client/api";
 import { ApiError } from "@/lib/client/request";
-import type { Agent, Budget, PersonDetail, RunsSummary, SqlResult } from "@/lib/client/types";
+import type { Agent, Budget, PersonDetail, SqlResult } from "@/lib/client/types";
 import { rangeWindow, type HomeState } from "@/lib/home-state";
 import { capView, useBreakdown, useCap, useCostNotes, useFailedSpend } from "@/pages/home/spend/data";
 import { RenamedUntitled } from "@/pages/home/usage/queries";
@@ -15,7 +15,7 @@ import { chartDays, dayCase, historyDays } from "@/pages/home/usage/period";
 vi.mock("@/lib/client/api", async importOriginal => {
   const { selectApi } = await importOriginal<typeof import("@/lib/client/api")>();
   const { api, columns } = selectApi(true);
-  return { columns, api: { ...api, sql: vi.fn(), summarizeRuns: vi.fn(), getPerson: vi.fn(), getBudget: vi.fn() } };
+  return { columns, api: { ...api, sql: vi.fn(), summarizeRuns: vi.fn(), listPeople: vi.fn(), getPerson: vi.fn(), getBudget: vi.fn() } };
 });
 
 // The console still uses Node 20 declarations. The test runner has Node's built-in SQLite.
@@ -36,11 +36,11 @@ beforeEach(() => {
   histogramPage = 1;
   db = new DatabaseSync(":memory:");
   db.exec(`
-    CREATE TABLE runs (run_id, session_id, agent, user_id, ts, status, cost_usd, duration_ms);
+    CREATE TABLE runs (run_id, session_id, agent, user_id, ts, status, cost_usd, duration_ms, handoff);
     CREATE TABLE calls (run_id, session_id, ts, call_kind, model, tool_name, ok, cost_usd, cost_status, duration_ms);
     CREATE TABLE errors (run_id, session_id, ts, issue_key, layer, category, tool_name);
     CREATE TABLE outcomes (run_id, session_id, ts, user_id);
-    INSERT INTO runs VALUES
+    INSERT INTO runs (run_id,session_id,agent,user_id,ts,status,cost_usd,duration_ms) VALUES
       ('a','s1','alpha','one','${iso(since)}','failed',4.25,1100),
       ('b','s1','alpha','two','${iso(since + 100)}','failed',2,9000),
       ('c','s2','beta','one','${iso(until - 1)}','failed',1,20200),
@@ -70,7 +70,7 @@ beforeEach(() => {
     const coverage = { truncated, dataStartAt: iso(prevSince), freshnessLagMs: 601_000 };
     return { rows: rows.slice(0, size), truncated, cut: truncated, coverage } as SqlResult<never>;
   });
-  vi.mocked(api.summarizeRuns).mockRejectedValue(new Error());
+  vi.mocked(api.listPeople).mockRejectedValue(new Error());
   vi.mocked(api.getPerson).mockRejectedValue(new ApiError(404, ""));
 });
 
@@ -173,7 +173,7 @@ it("pages duration histograms, counts distinct people once, and keeps previous-o
 const uuid = (n: number) => `untitled-0000000${n}-0000-4000-8000-00000000000${n}`;
 
 it("folds untitled agents into one row on Usage and Spend, but not the ones someone renamed", async () => {
-  db.exec(`INSERT INTO runs VALUES
+  db.exec(`INSERT INTO runs (run_id,session_id,agent,user_id,ts,status,cost_usd,duration_ms) VALUES
     ('u1','s6','${uuid(1)}','one','${iso(since + 500)}','failed',2,3000),
     ('u2','s7','${uuid(2)}','two','${iso(since + 600)}','completed',1,5000),
     ('u3','s8','${uuid(3)}','two','${iso(since + 700)}','completed',0.5,7000),
@@ -198,8 +198,8 @@ it("folds untitled agents into one row on Usage and Spend, but not the ones some
 
 it("carries the last bucket forward when the histogram exceeds the SQL offset ceiling", async () => {
   histogramPage = 1000;
-  const values = Array.from({ length: 11_001 }, (_, i) => `('c','s2','tool','t''s',TRUE,0,${60_000 * (10 + i)})`);
-  db.exec(`INSERT INTO calls (run_id,session_id,call_kind,tool_name,ok,cost_usd,duration_ms) VALUES ${values.join(",")}`);
+  const values = Array.from({ length: 11_001 }, (_, i) => `('c','s2','${iso(since)}','tool','t''s',TRUE,0,${60_000 * (10 + i)})`);
+  db.exec(`INSERT INTO calls (run_id,session_id,ts,call_kind,tool_name,ok,cost_usd,duration_ms) VALUES ${values.join(",")}`);
   const tools = await read(() => useTools(state, true));
   expect(tools.rows[0]).toMatchObject({ calls: 11_001, p50Ms: 5510 * 60_000, p95Ms: 10460 * 60_000 });
   const statements = vi.mocked(api.sql).mock.calls.map(([s]) => s);
@@ -209,7 +209,7 @@ it("carries the last bucket forward when the histogram exceeds the SQL offset ce
 
 it("withholds percentiles and time shares when durations are incomplete", async () => {
   db.exec("UPDATE runs SET duration_ms = NULL WHERE run_id = 'a'");
-  db.exec("UPDATE calls SET duration_ms = NULL WHERE run_id = 'a'");
+  db.exec("UPDATE calls SET duration_ms = NULL WHERE run_id IN ('a','b')");
   const agents = await read(() => useAgentRows(state));
   expect(agents.total.p50Ms).toBeNull();
   expect(agents.rows.find(r => r.agent === "alpha")?.p95Ms).toBeNull();
@@ -225,12 +225,11 @@ it("treats a person's unzoned last visit as UTC", async () => {
 });
 
 it("enriches the shown people only, keeps optional reads optional and changes sort without stale data", async () => {
-  vi.mocked(api.summarizeRuns).mockResolvedValueOnce({ truncated: true, counts: { distinctPeople: 1 } } as RunsSummary);
   vi.mocked(api.getPerson).mockResolvedValueOnce({ firstSeen: 100 } as PersonDetail);
   const { result, rerender } = renderHook((sort: "runs" | "lastSeen") => usePeople(state, { sort, limit: 1 }),
     { initialProps: "runs" as "runs" | "lastSeen" });
   await waitFor(() => expect(result.current.data?.more).toBe(true));
-  expect(result.current.data?.rows).toEqual([{ id: "one", runs: 2, goalHits: 2, agent: "alpha", agentCount: 2,
+  expect(result.current.data?.rows).toEqual([{ id: "one", runs: 2, goalHits: 3, agent: "alpha", agentCount: 2,
     spend: 5.25, lastSeen: until - 1, firstSeen: 100 }]);
   expect(result.current.data?.newPeople).toBeUndefined();
   expect(api.getPerson).toHaveBeenCalledTimes(1);
@@ -239,13 +238,13 @@ it("enriches the shown people only, keeps optional reads optional and changes so
   await waitFor(() => expect(result.current.data?.rows[0].firstSeen).toBe(100));
   expect(api.getPerson).toHaveBeenCalledTimes(1);
   const filtered = await read(() => usePeople({ ...state, agent: "alpha" }, { sort: "spend", limit: 1 }));
-  expect(filtered.rows[0]).toMatchObject({ id: "one", goalHits: 1, agentCount: 1 });
+  expect(filtered.rows[0]).toMatchObject({ id: "one", goalHits: 2, agentCount: 1 });
   expect(filtered.newPeople).toBeUndefined();
 });
 
 it("reads each person once when expanding People from 5 to 105 in steps of 25", async () => {
   for (let i = 0; i < 103; i++) {
-    db.exec(`INSERT INTO runs VALUES ('run${i}', 's1', 'alpha', 'person${i}', '${iso(since)}', 'completed', 1, 100)`);
+    db.exec(`INSERT INTO runs (run_id,session_id,agent,user_id,ts,status,cost_usd,duration_ms) VALUES ('run${i}', 's1', 'alpha', 'person${i}', '${iso(since)}', 'completed', 1, 100)`);
   }
   vi.mocked(api.getPerson).mockResolvedValue({ firstSeen: 100 } as PersonDetail);
   const { result, rerender } = renderHook((limit: number) => usePeople(state, { sort: "runs", limit }), { initialProps: 5 });
@@ -257,16 +256,16 @@ it("reads each person once when expanding People from 5 to 105 in steps of 25", 
   }
 });
 
-it("attributes each step to the terminal day and gates tool reads", async () => {
+it("attributes each step to the call day and gates tool reads", async () => {
   const { result } = renderHook(() => useTools(state, false));
   expect(result.current.loading).toBe(false);
   renderHook(() => useBreakdown(state, "agent", { limit: 5 }, false));
   expect(api.sql).not.toHaveBeenCalled();
   const tools = await read(() => useTools(state, true));
-  expect(tools.current).toEqual({ calls: 2, failed: 1, spend: 1.5 });
+  expect(tools.current).toEqual({ calls: 1, failed: 0, spend: 0.5 });
   expect(tools.previous.calls).toBe(1);
-  expect(tools.days[7]).toMatchObject({ calls: 2, failed: 1 });
-  expect(tools.rows[0]).toMatchObject({ tool: "write", p50Ms: 500, p95Ms: 1200, shareOfRunTime: 1700 / 31300 });
+  expect(tools.days[7]).toMatchObject({ calls: 1, failed: 0 });
+  expect(tools.rows[0]).toMatchObject({ tool: "write", p50Ms: 1200, p95Ms: 1200, shareOfRunTime: 1700 / 31300 });
   expect(await read(() => useCostNotes(state))).toEqual({ estimatedCalls: 1, pendingCalls: 1 });
 });
 
@@ -308,22 +307,7 @@ it("chooses the last error once per run, breaking ties by issue key before summi
 });
 
 const down = new ApiError(503, "", "analytics_backend_unavailable");
-it("uses both bounded session summaries only on warehouse downtime", async () => {
-  vi.mocked(api.sql).mockRejectedValue(down);
-  vi.mocked(api.summarizeRuns).mockImplementation(async q => ({
-    truncated: true, scannedWindow: { since: q.since + 10 }, totals: { runs: 8, costUsd: 3, failed: 2 },
-    counts: { groupsTotal: 5, distinctPeople: 4 },
-  } as RunsSummary));
-  const totals = await read(() => usePeriodTotals({ ...state, agent: "alpha" }));
-  expect(totals).toMatchObject({ source: "runIndex", comparable: false, countedSince: since + 10,
-    current: { runs: 8, sessions: 5, people: 4, failedRuns: 2, spend: 3, failedSpend: null, durationMs: null } });
-  expect(vi.mocked(api.summarizeRuns).mock.calls.map(([query]) => query)).toEqual([
-    { since, until, agent: "alpha", groupBy: "session", limit: 1 },
-    { since: prevSince, until: prevUntil, agent: "alpha", groupBy: "session", limit: 1 },
-  ]);
-});
-
-it("reports unavailability if the index also fails, and surfaces ordinary SQL errors on reload", async () => {
+it("keeps both periods unavailable during warehouse downtime, and surfaces ordinary SQL errors on reload", async () => {
   vi.mocked(api.sql).mockRejectedValueOnce(down).mockRejectedValueOnce(new ApiError(400, ""));
   const { result } = renderHook(() => usePeriodTotals(state));
   await waitFor(() => expect(result.current.unavailable).toBe(true));
@@ -331,7 +315,7 @@ it("reports unavailability if the index also fails, and surfaces ordinary SQL er
   result.current.reload();
   await waitFor(() => expect(result.current.error?.status).toBe(400));
   expect(result.current.unavailable).toBe(false);
-  expect(api.summarizeRuns).toHaveBeenCalledTimes(2);
+  expect(api.summarizeRuns).not.toHaveBeenCalled();
 });
 
 it("projects only from complete UTC ledger days, including gaps but excluding today", async () => {

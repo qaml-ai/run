@@ -77,7 +77,7 @@ export function Cards({ state, data }: { state: HomeState; data: Overview }) {
     </div>
   );
   const { current, previous, people, failedPeople, goal } = data;
-  const totals = current.data?.totals;
+  const totals = current.data;
   const { thenCard: then } = rangePhrases(state);
   const shared = { state, data };
   return (

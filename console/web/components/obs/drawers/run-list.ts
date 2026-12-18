@@ -2,7 +2,7 @@ import type { RecordedRun, Run, RunStatus } from "@/lib/client/types";
 
 export type ListRun = {
   id: string; sessionId: string; sessionKey?: string; agent: string; personId: string; actor: string;
-  status: RunStatus; startedAt: number; durationMs: number | null; costUsd: number;
+  status: RunStatus; startedAt: number; endedAt?: number | null; durationMs: number | null; costUsd: number;
   failedTools: string[]; errorCategory: string | null; errorCode: string | null; errorSummary: string | null;
   /** The first customer message, null when the run has none, undefined when the source doesn't say. */
   title?: string | null;
@@ -11,8 +11,8 @@ export type ListRun = {
 };
 
 function common(run: Run | RecordedRun) {
-  const { id, sessionId, agent, personId, actor, status, startedAt, durationMs, costUsd, errorCode, failedTools } = run;
-  return { id, sessionId, agent, personId, actor, status, startedAt, durationMs, costUsd, errorCode, failedTools };
+  const { id, sessionId, agent, personId, actor, status, startedAt, endedAt, durationMs, costUsd, errorCode, failedTools } = run;
+  return { id, sessionId, agent, personId, actor, status, startedAt, endedAt, durationMs, costUsd, errorCode, failedTools };
 }
 
 export function fromRun(run: Run): ListRun {
@@ -29,7 +29,7 @@ export function fromRecordedRun(run: RecordedRun): ListRun {
 export function byLocalDay(runs: ListRun[]): { day: string; runs: ListRun[] }[] {
   const groups = new Map<string, ListRun[]>();
   for (const run of runs) {
-    const date = new Date(run.startedAt);
+    const date = new Date(run.endedAt ?? run.startedAt);
     const month = String(date.getMonth() + 1).padStart(2, "0");
     const day = `${date.getFullYear()}-${month}-${String(date.getDate()).padStart(2, "0")}`;
     const group = groups.get(day);
