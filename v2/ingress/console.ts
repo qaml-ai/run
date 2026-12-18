@@ -499,7 +499,7 @@ function isSameOriginMutation(request: Request, url: URL): boolean {
 function isAllowedV3ConsoleRequest(method: string, path: string) {
   if (method === "PATCH") return /^\/v3\/issues\/[^/]+$/.test(path);
   if (method === "POST") return path === "/v3/analytics/sql" || path === "/v3/sessions/reset-models" ||
-    /^\/v3\/(?:sessions\/[^/]+\/(?:messages|runs|inputs\/[^/]+|runs\/[^/]+\/cancel)|runs\/[^/]+\/cancel)$/.test(path);
+    /^\/v3\/(?:sessions\/[^/]+\/(?:files|messages|runs|inputs\/[^/]+|runs\/[^/]+\/cancel)|runs\/[^/]+\/cancel)$/.test(path);
   return (method === "GET" || method === "HEAD") &&
     /^\/v3\/(?:models|agents|sessions|runs|people|goals|events|admission-events|slots|me|limits|billing|usage|experiments|replays|webhooks|credentials|issues)(?:\/|$)/.test(path);
 }

@@ -422,6 +422,20 @@ const operations: Record<V3Operation, Operation> = {
     body: object({ spendLimitUsd: usd, expectedSpendLimitUsd: usd }, "spendLimitUsd", "expectedSpendLimitUsd"),
   },
   ensure_session_repo: { summary: "Ensure a repository exists" },
+  upload_files: {
+    summary: "Upload session files for a message or run",
+    body: object({ files: {
+      ...list({
+        ...object({
+          name: { ...text, description: "Plain filename up to 255 UTF-8 bytes" },
+          text, base64: { ...text, contentEncoding: "base64" }, contentType: { ...text, maxLength: 255 },
+        }, "name"),
+        oneOf: [{ required: ["text"] }, { required: ["base64"] }],
+      }),
+      minItems: 1, maxItems: FILE_LIMITS.attachments, description: "Both request and repository write must fit in 32 MiB of JSON each.",
+    } }, "files"),
+    result: object({ files: sessionRun.files }, "files"),
+  },
   send_message: run, start_run: run,
   list_session_runs: { summary: "Read recent session runs", result: object({ runs: list(ref("Run")), cursor: int, activeRunId: cursor, version: text }) },
   get_session_run: { ...detail, query: { ...detail.query, by: text } },

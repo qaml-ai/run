@@ -104,6 +104,9 @@ class _Operations(Generic[_Result]):
     def ensure_session_repo(self, session: str) -> _Result:
         return self._send("PUT", f"/v3/sessions/{_segment(session)}/repo", {})
 
+    def upload_files(self, session: str, files: list[_Json]) -> _Result:
+        return self._send("POST", f"/v3/sessions/{_segment(session)}/files", {"files": files})
+
     def send_message(self, session: str, prompt: str, **options: Any) -> _Result:
         return self._send("POST", f"/v3/sessions/{_segment(session)}/messages", dict(options, prompt=prompt))
 

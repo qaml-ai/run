@@ -822,8 +822,8 @@ export function DefinitionsPage() {
       <PageHeader
         title="Definitions"
         info="A definition is a saved setup: a model, instructions and tools. Start agents and channels from it instead of repeating the setup in every request."
-        docs="definitions"
-        docsLabel="Definitions docs"
+        docs="agents"
+        docsLabel="Agents docs"
         description="Saved agent setups (model, instructions and tools) that many agents can share."
         actions={list?.length ? newButton : undefined}
       />
@@ -831,7 +831,7 @@ export function DefinitionsPage() {
       {!list ? (
         definitionsRes.error ? null : <Skeleton className="h-48 w-full" />
       ) : list.length === 0 ? (
-        <EmptyState icon={<FileCode />} title="No definitions yet" action={newButton} docs="definitions" docsLabel="Definitions docs">
+        <EmptyState icon={<FileCode />} title="No definitions yet" action={newButton} docs="agents" docsLabel="Agents docs">
           Save a model, instructions and tools once, then start any number of agents from it.
         </EmptyState>
       ) : (

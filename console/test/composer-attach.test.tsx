@@ -20,10 +20,10 @@ beforeEach(() => {
   localStorage.clear();
   sendMessage.mockReset();
   api.mockReset();
-  api.mockImplementation(async (path: string) => path.endsWith("/repo")
-    ? { repoId: "repo_1", branch: "refs/heads/main" }
-    : { commit: "c1" });
-  vi.spyOn(Date, "now").mockReturnValue(1000);
+  api.mockResolvedValue({ files: [
+    { path: "uploads/one/a.csv", commit: "c1", contentType: "text/csv" },
+    { path: "uploads/two/b.bin", commit: "c1", contentType: "application/octet-stream" },
+  ] });
 });
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
@@ -44,7 +44,7 @@ it("shows each attached file as a chip that can be removed, and sends none by de
   expect(api).not.toHaveBeenCalled();
 });
 
-it("uploads attachments to uploads/<time>-<name> in the session's repository and sends them with the message", async () => {
+it("uploads a single v3 batch and sends the returned references with the message", async () => {
   sendMessage.mockResolvedValue({ id: "r2", startedAt: 1 });
   const onSent = vi.fn();
   const { container } = show(onSent);
@@ -52,14 +52,16 @@ it("uploads attachments to uploads/<time>-<name> in the session's repository and
   await userEvent.type(screen.getByRole("textbox"), "Look at these");
   await userEvent.click(screen.getByRole("button", { name: "Send to the agent" }));
   await waitFor(() => expect(sendMessage).toHaveBeenCalled());
-  expect(api).toHaveBeenNthCalledWith(1, "/v2/agents/agt_1/repo", { method: "PUT", body: {} });
-  const [path, init] = api.mock.calls[1];
-  expect(path).toBe("/v2/repos/repo_1/write");
-  expect(init.body.ref).toBe("refs/heads/main");
-  expect(init.body.puts.map((put: { path: string }) => put.path)).toEqual(["uploads/1000-a.csv", "uploads/1000-b.bin"]);
+  expect(api).toHaveBeenCalledTimes(1);
+  expect(api).toHaveBeenCalledWith("/v3/sessions/agt_1/files", {
+    method: "POST", body: { files: [
+      { name: "a.csv", base64: "aGVsbG8=", contentType: "text/csv" },
+      { name: "b.bin", base64: "aGVsbG8=", contentType: "application/octet-stream" },
+    ] },
+  });
   expect(sendMessage).toHaveBeenCalledWith("agt_1", "Look at these", [
-    { path: "uploads/1000-a.csv", commit: "c1", contentType: "text/csv" },
-    { path: "uploads/1000-b.bin", commit: "c1", contentType: "application/octet-stream" },
+    { path: "uploads/one/a.csv", commit: "c1", contentType: "text/csv" },
+    { path: "uploads/two/b.bin", commit: "c1", contentType: "application/octet-stream" },
   ]);
   await waitFor(() => expect(onSent).toHaveBeenCalled());
   expect(screen.queryByRole("list", { name: "Attached files" })).toBeNull();

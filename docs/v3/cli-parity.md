@@ -1,6 +1,6 @@
 # Hosted v3 MCP and the CLI
 
-All 74 hosted v3 MCP tools have a distinct CLI command.
+All 75 hosted v3 MCP tools have a distinct CLI command.
 The CLI now offers command-specific help, named flags, readable terminal output
 and JSON for scripts. No tool is excluded.
 
@@ -62,6 +62,7 @@ Keep the source outside the JSON supplied with `--data` or `--config`.
 | `update_session_model` | `camelrun v3 sessions model <session>` | Body | `--model`, `--expected-model`, `--key-scope` |
 | `update_session_spend_limit` | `camelrun v3 sessions spend-limit <session>` | Body | `--spend-limit-usd`, `--expected-spend-limit-usd` |
 | `ensure_session_repo` | `camelrun v3 sessions repo <session>` | Direct | Repository details |
+| `upload_files` | `camelrun v3 sessions upload <session> <file>...` | New | Local paths or `--files` JSON. Reuse `--json` output with `sessions run --config`. |
 | `send_message` | `camelrun v3 sessions message <session> <prompt>` | Body + retry key | `--files`, `--actor`, `--wait` or `--stream` |
 | `start_run` | `camelrun v3 sessions run <session> <prompt>` | Body + retry key | `--files`, `--output-schema`, `--no-wait`, `--stream` |
 | `list_session_runs` | `camelrun v3 sessions runs <session>` | Direct | Open and recent runs with handoff receipts |
@@ -96,6 +97,10 @@ Keep the source outside the JSON supplied with `--data` or `--config`.
 | `get_run_artifacts` | `camelrun v3 runs artifacts <runId>` | Query | `--kind`, `--mount-path`, `--offset`, `--limit`, `--all` |
 | `cancel_run` | `camelrun v3 runs cancel <runId>` | Direct | Run status |
 
+`sessions message` and `sessions run` take `--files` as a JSON array of
+workspace references with `path`, `commit` (64 lowercase hex digits) and `contentType`.
+[Upload new content first](README.md#attach-files).
+
 ## Inputs missing from OpenAPI
 
 The [generated OpenAPI](openapi.json) omits some request body fields that the
@@ -109,10 +114,7 @@ CLI and server accept. Examples include the following.
 ## Session and run inputs in OpenAPI
 
 - `sessions create` accepts `--skills`, `--sandbox`, `--workspace` and `--prompt`.
-- `sessions message` and `sessions run` take `--files` as a JSON array of
-  workspace references with `path`, `commit` (64 lowercase hex digits) and `contentType`.
-  [Write new content first](migration.md#what-still-needs-v2). Both commands also
-  accept `--max-steps` to limit the number of steps in a run.
+- `sessions message` and `sessions run` accept `--max-steps` to limit the number of steps in a run.
 - `sessions import-history` accepts `--compaction` as JSON.
 - `runs stateless` takes `--images` as a JSON array with `mediaType` and base64 `data` per image.
 - `sessions schedule` takes `--run-at` (`runAt`) as an ISO timestamp or Unix milliseconds.
@@ -170,7 +172,7 @@ The top-level CLI still uses v2. It covers login, models, agents, runs, streamin
 history, keys, task handoff, GitHub credentials and repository transfers.
 A v2 agent key identifies a v3 session. Top-level `stream` uses the v2 event stream.
 V3 follows JSON event pages. The separate `/mcp` and `/v2/mcp` catalogs include
-standalone skill management and secret value rotation. Repository file operations and vendor
+standalone skill management and secret value rotation. General repository operations and vendor
 environment APIs are separate too. These have no standalone `/v3/mcp` tools.
 See [What still needs v2](migration.md#what-still-needs-v2) for routes by job
 and the [v2 parity map](../../v2/worker/src/mcp-parity.ts) for that boundary.

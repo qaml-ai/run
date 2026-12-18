@@ -519,7 +519,7 @@ function HeaderSection() {
         />
       </Specimen>
       <Specimen className="mt-4">
-        <PageHeader title="Definitions" docs="definitions" description="Reusable setups for agents: model, instructions and tools." actions={<Button><Plus data-icon="inline-start" />New definition</Button>} className="pb-0" />
+        <PageHeader title="Definitions" docs="agents" description="Reusable setups for agents: model, instructions and tools." actions={<Button><Plus data-icon="inline-start" />New definition</Button>} className="pb-0" />
       </Specimen>
       <Specimen className="mt-4">
         <Caption>A place with link tabs (Integrations): one title, the tabs, then each tab's TabIntro: a sentence and its add action (the same verb as its empty state). Never a second title.</Caption>

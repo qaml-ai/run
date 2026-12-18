@@ -26,8 +26,7 @@ export const READ_ALL_PAGE_DEFAULT_LIMIT = 50;
 export const READ_ALL_PAGE_MAX_LIMIT = 100;
 export const READ_ALL_PAGE_DEFAULT_BYTES = 32_000;
 export const READ_ALL_PAGE_MAX_BYTES = 48 * 1024;
-// A JSON write reaches the repository's Durable Object in one RPC, whose serialized arguments Workers caps at 32 MiB.
-export const REPO_WRITE_JSON_MAX_BYTES = 32 * 1024 * 1024;
+export { REPO_WRITE_JSON_MAX_BYTES } from "./write-size.ts";
 // One uploaded file (streaming R2 multipart upload limit on run.camelai.com and camelfsd MaxDeltaFileBytes).
 export const REPO_BLOB_MAX_BYTES = 500 * 1024 * 1024;
 // Inline MCP argument cap for `upload_blob` (larger blobs stream via PUT /v2/repos/:repoId/blobs/:hash).
@@ -374,9 +373,10 @@ export async function writeRepoBatch(
   cfs: CamelFsClient,
   repo: RepoRecord,
   input: RepoBatchWriteInput,
+  beforeWrite?: (request: CamelFsWriteRequest) => void,
 ): Promise<CamelFsWriteResponse> {
   const rawHolder = typeof input.holder === "string" && input.holder.trim() ? input.holder.trim() : undefined;
-  const out = await cfs.write(repo.lineage, {
+  const request: CamelFsWriteRequest = {
     ref: input.ref || repo.defaultRef,
     expectedCommit: input.expectedCommit,
     holder: scopedRepoHolder(auth, rawHolder),
@@ -386,7 +386,9 @@ export async function writeRepoBatch(
     deletes: input.deletes,
     moves: input.moves,
     eventSource: input.eventSource ?? "api",
-  });
+  };
+  beforeWrite?.(request);
+  const out = await cfs.write(repo.lineage, request);
   await tenantStub.updateRepoCommit(repo.repoId, out.commit);
   return out;
 }
