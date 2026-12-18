@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { sealConsoleSession } from "../ingress/console.ts";
+import { queryIssues } from "../worker/src/observability/issues.ts";
 import ingress from "../ingress/index.ts";
 import { CAMELAI_INGRESS } from "./helpers/public-hosts.ts";
 import { parseMcpToolResult } from "./helpers/mcp-client.ts";
@@ -11,6 +12,56 @@ import { MCP_ACCEPT, ORIGIN, readMcp } from "./helpers/onboarding.ts";
 import { agentBindings } from "./helpers/agent-bindings.ts";
 import { startBasinSqlStandin } from "./helpers/basin-sql-standin.ts";
 import { startAgentWorker } from "./helpers/test-worker.ts";
+
+test("v3 OAuth issue reads use common source coverage even on empty pages", async t => {
+  const basin = await startBasinSqlStandin();
+  t.after(() => basin.close());
+  const env = { BASIN_SQL_ENDPOINT: basin.url, BASIN_SQL_WAREHOUSE: basin.warehouse, BASIN_SQL_AUTH_TOKEN: "test-token" };
+  const v3 = { select: async (rows: unknown[]) => rows.map(() => true) };
+  const read = (tenant: string, category?: string) =>
+    queryIssues(env, tenant, { since: 0, category }, { v3, oauth: true });
+  const error = {
+    issue_key: "model:timeout", layer: "model", category: "timeout", tool_name: "", error_summary: "private",
+  };
+  const arrival = { event: "admission_event", status: "queued", run_id: "run_wait", error_summary: "private" };
+  const iso = (ms: number) => new Date(ms).toISOString();
+  basin.ingestErrors([
+    { ...error, tenant_id: "both", record_id: "1", ts: iso(2000) },
+    { ...error, tenant_id: "both", record_id: "2", ts: iso(3000) },
+    { ...error, tenant_id: "errors", record_id: "3", ts: iso(4000) },
+  ]);
+  basin.ingestRuns([
+    { ...arrival, tenant_id: "both", ts: iso(1000) }, { ...arrival, tenant_id: "both", ts: iso(5000) },
+    { ...arrival, tenant_id: "queue", ts: iso(5000) },
+  ]);
+  for (const category of [undefined, "missing"]) {
+    const before = Date.now();
+    const page = await read("both", category);
+    assert.equal(page.count, category ? 0 : 2);
+    assert.equal(page.totalErrors, category ? 0 : 2);
+    assert.ok(page.issues.every(issue => !("sampleSummary" in issue)));
+    assert.equal(page.coverage.dataStartAt, iso(2000));
+    const lag = page.coverage.freshnessLagMs;
+    assert.ok(lag !== null && lag >= before - 3000 && lag <= Date.now() - 3000);
+    for (const tenant of ["errors", "queue"]) {
+      const partial = await read(tenant, category);
+      assert.equal(partial.count, category ? 0 : 1);
+      assert.equal(partial.coverage.dataStartAt, null);
+      assert.equal(partial.coverage.freshnessLagMs, null);
+    }
+  }
+  assert.ok(basin.recordedQueries.every(sql => !sql.includes("error_summary")));
+
+  basin.ingestErrors(Array.from({ length: 200 }, (_, i) => ({
+    ...error, tenant_id: "errors", record_id: "extra" + i, tool_name: "tool" + i, ts: iso(4000),
+  })));
+  const start = basin.recordedQueries.length;
+  const empty = await queryIssues(env, "errors", { since: 0 }, {
+    v3: { state: "ignored", select: async rows => rows.map(() => false) },
+  });
+  assert.equal(empty.count, 0);
+  assert.equal(basin.recordedQueries.length - start, 2);
+});
 
 test("tenant issue history, filtered counts, regression and permissions", async t => {
   const basin = await startBasinSqlStandin();
@@ -100,9 +151,14 @@ test("tenant issue history, filtered counts, regression and permissions", async 
     tenant_id: a.tenantId, event: "admission_event", status: "queued", ts: new Date(Date.parse(event.ts) - 1000).toISOString(),
     run_id: "run_queue", agent_id: session.id, actor: "customer", user_id: "person",
   };
-  basin.ingestRuns([arrival, { ...arrival, tenant_id: b.tenantId }, { ...arrival, status: "dequeued" },
+  basin.ingestRuns([arrival, { ...arrival, run_id: "" }, { ...arrival, tenant_id: b.tenantId }, { ...arrival, status: "dequeued" },
     { ...arrival, event: "run_completed", definition_slug: agent.slug }]);
-  const queue = (await api("issues?state=open&category=queued")).issues[0];
+  const queued = await api("issues?state=open&category=queued");
+  assert.equal(queued.totalErrors, 0);
+  assert.match(queued.coverage.note, /camelrun\.runs/);
+  assert.match(queued.coverage.note, /camelrun\.errors/);
+  const queue = queued.issues[0];
+  assert.equal((await api("issues?agent=" + agent.id + "&category=queued")).issues[0].id, queue.id);
   assert.match(queue.id, /^iss_[0-9a-f-]{36}$/);
   assert.equal(queue.key, "admission:queued");
   assert.equal(queue.state, "open");
@@ -119,10 +175,14 @@ test("tenant issue history, filtered counts, regression and permissions", async 
   await api(queuePath, { state: "ignored" }, 403, session.sessionToken);
   const fixed = await api(queuePath, { state: "resolved" });
   assert.equal(fixed.actor, resolved.actor);
+  basin.ingestRuns([{ ...arrival, status: "dequeued", ts: new Date(fixed.at + 1).toISOString() }]);
+  assert.equal((await api(queuePath)).state, "resolved");
   assert.equal((await api("issues?state=resolved")).issues[0].id, queue.id);
+  const beforeEmpty = basin.recordedQueries.length;
   const empty = await api("issues?category=queued&state=open");
+  assert.equal(basin.recordedQueries.length - beforeEmpty, 1);
   assert.equal(empty.count, 0);
-  assert.equal(empty.coverage.dataStartAt, arrival.ts);
+  assert.equal(empty.coverage.dataStartAt, event.ts);
   basin.ingestRuns([{ ...arrival, ts: new Date().toISOString(), agent_id: "agt_other" }]);
   const regression = (await api("issues?state=regressed&session=" + session.id)).issues[0];
   assert.equal(regression.id, queue.id);

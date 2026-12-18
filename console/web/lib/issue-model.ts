@@ -56,7 +56,7 @@ export const STATUS_TIPS: Record<IssueStatus | "Resolved" | "Ignored", string> =
 export const shownStatus = (issue: IssueView): IssueStatus | "Resolved" | "Ignored" =>
   issue.bucket === "resolved" ? "Resolved" : issue.bucket === "ignored" ? "Ignored" : issue.status;
 
-/** How `GET /v3/issues` names an error group: its key, layer, category and tool. */
+/** How `GET /v3/issues` names an issue group: its key, layer, category and tool. */
 export const groupKey = ({ key, layer, category, toolName }: Omit<IssueRef, "source">) =>
   JSON.stringify([key, layer, category, toolName ?? ""]);
 

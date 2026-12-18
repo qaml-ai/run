@@ -116,21 +116,36 @@ export function groupKey(row: Record<string, unknown>): string {
   return JSON.stringify([row.issue_key, row.layer, row.category, row.tool_name]);
 }
 
+// Measure each tenant table before filtering. Empty inputs yield unknown bounds.
+function issueBounds(tenantId: string, v3: boolean) {
+  const tables = v3 ? ["errors", "admission_events"] as const : ["errors"] as const;
+  return tables.map(table => {
+    const leaf = tenantLeaf(SQL_TABLE_SPECS[table], ["ts"], tenantId);
+    return `(SELECT MIN(ts) FROM ${leaf} AS observations) AS ${table}_start,
+      (SELECT MAX(ts) FROM ${leaf} AS observations) AS ${table}_end`;
+  }).join(", ");
+}
+
 async function coverage(
-  env: IssuesEnv, tenantId: string, truncated: boolean, source: string, first?: Group,
+  env: IssuesEnv, tenantId: string, truncated: boolean, v3: boolean, first?: Group,
 ): Promise<IssuesCoverage> {
   const [cov, bounds] = await Promise.all([
     readTenantObsDelivery(env, tenantId),
-    // Empty pages need no examples, leaving the second query for the stream bounds.
-    first ?? executeBasinSql(env, `SELECT MIN(ts) AS stream_start, MAX(ts) AS stream_end FROM ${source}`)
-      .then(result => result.rows[0]),
+    first ?? executeBasinSql(env, "SELECT " + issueBounds(tenantId, v3)).then(result => result.rows[0]),
   ]);
+  const start = Date.parse(String(bounds?.errors_start));
+  const end = Date.parse(String(bounds?.errors_end));
+  const missing = cov && (["errors", "runs"] as const).filter(stream =>
+    (v3 || stream === "errors") && !cov.pipelineConfigured[stream]);
   return buildObsCoverage({
     source: "iceberg",
     truncated,
     delivery: cov,
-    iceberg: { dataStartAt: new Date(String(bounds?.stream_start)).toJSON(), latest: Date.parse(String(bounds?.stream_end)) },
-    note: cov && !cov.pipelineConfigured.errors ? "camelrun.errors stream binding is not configured yet in this environment." : undefined,
+    iceberg: {
+      dataStartAt: new Date(v3 ? Math.max(start, Date.parse(String(bounds?.admission_events_start))) : start).toJSON(),
+      latest: v3 ? Math.min(end, Date.parse(String(bounds?.admission_events_end))) : end,
+    },
+    note: missing?.length ? missing.map(stream => `camelrun.${stream} stream binding is not configured yet in this environment.`).join(" ") : undefined,
   });
 }
 
@@ -160,16 +175,18 @@ async function issueGroups(env: IssuesEnv, q: ParsedIssuesQuery,
     // examples, pagination and tenant-wide regression detection all see the same events.
     const common = ["ts", "agent_id", "run_id", "actor", "user_id"];
     const queue = tenantLeaf(SQL_TABLE_SPECS.admission_events, [...common, "status"], scope.tenantId);
+    const absent = "CAST(NULL AS VARCHAR)";
     source = `(SELECT ${common}, issue_key, layer, category, tool_name, run_status, recovered, raw_code,
       call_id, model, definition_slug${hideSummary ? "" : ", error_summary"} FROM ${source}
-      UNION ALL SELECT ${common}, 'admission:queued', 'admission', 'queued', '', status, false, NULL,
-      NULL, NULL, NULL${hideSummary ? "" : ", NULL"} FROM ${queue} AS admissions WHERE status = 'queued') AS issues`;
+      UNION ALL SELECT ${common}, 'admission:queued', 'admission', 'queued', '', status, false,
+      ${absent}, ${absent}, ${absent}, ${absent}${hideSummary ? "" : ", " + absent}
+      FROM ${queue} AS admissions WHERE status = 'queued' AND run_id <> '') AS issues`;
     if (v3.slug) {
       // Admissions have no slug. Match the console's terminal run lookup without multiplying arrivals.
       const runs = tenantLeaf(SQL_TABLE_SPECS.runs, ["run_id", "definition_slug"], scope.tenantId);
       const slug = sqlLit(v3.slug);
       where += ` AND ((definition_slug = ${slug} AND COALESCE(raw_code, '') <> 'analytics_pipeline_failed')
-        OR (issue_key = 'admission:queued' AND run_id IN (SELECT run_id FROM ${runs} AS runs WHERE definition_slug = ${slug})))`;
+        OR (issue_key = 'admission:queued' AND run_id <> '' AND run_id IN (SELECT run_id FROM ${runs} AS runs WHERE definition_slug = ${slug})))`;
     }
   }
   if (v3?.sessions) where += v3.sessions.length ? ` AND agent_id IN (${v3.sessions.map(sqlLit).join(",")})` : " AND FALSE";
@@ -191,15 +208,11 @@ async function issueGroups(env: IssuesEnv, q: ParsedIssuesQuery,
     where += ` AND recovered = ${q.recovered}`;
   }
 
-  // Stream bounds cover the whole tenant, even if the page is filtered.
-  // Keep customer reads to two requests (groups and examples) and keep ops unchanged.
-  const bounds = scope.ops ? "" : v3 ? " MIN(stream_start) AS stream_start, MAX(stream_end) AS stream_end," : `
-      (SELECT MIN(ts) FROM ${source}) AS stream_start,
-      (SELECT MAX(ts) FROM ${source}) AS stream_end,`;
+  // Reuse the first raw page for coverage even when no groups match the state.
+  const bounds = scope.ops ? "" : issueBounds(scope.tenantId, !!v3) + ",";
   // State is tenant-wide even when the visible counts cover just one agent or time window.
   const partition = "PARTITION BY issue_key, layer, category, tool_name";
-  const groupedSource = v3 ? `(SELECT *, MIN(ts) OVER () AS stream_start, MAX(ts) OVER () AS stream_end,
-    MAX(ts) OVER (${partition}) AS group_latest,
+  const groupedSource = v3 ? `(SELECT *, MAX(ts) OVER (${partition}) AS group_latest,
     MIN(ts) OVER (${partition}) AS group_first FROM ${source}) AS observed` : source;
   const { rows } = await executeBasinSql(env, `
     SELECT issue_key, layer, category, tool_name, COUNT(*) AS error_count,${bounds}${v3 ? " MAX(group_latest) AS latest, MIN(group_first) AS earliest," : ""}
@@ -302,8 +315,8 @@ export async function queryIssues(
     };
   });
   return {
-    countName: "issues", count: issues.length, totalErrors: issues.reduce((sum, issue) => sum + issue.count, 0),
+    countName: "issues", count: issues.length, totalErrors: issues.reduce((sum, issue) => sum + (v3 && issue.issueKey === "admission:queued" ? 0 : issue.count), 0),
     scope: { tenantId, since, until, halfOpen: true, groupBy: ["issueKey", "layer", "category", "tool"], filters },
-    limit: q.limit, offset: q.offset, truncated, cut: truncated, issues, coverage: await coverage(env, tenantId, truncated, source, page[0]),
+    limit: q.limit, offset: q.offset, truncated, cut: truncated, issues, coverage: await coverage(env, tenantId, truncated, !!v3, result.rows[0]),
   };
 }

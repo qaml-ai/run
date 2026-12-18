@@ -70,9 +70,10 @@ function promptFor(issue: IssueView, state: HomeState, day?: string) {
   const when = promptWhen(state, day);
   const only = state.agent ? `, only the ${state.agent} agent` : "";
   const back = issue.status === "Regressed" ? " It was marked resolved and then happened again." : "";
+  const id = issue.change?.id ?? issue.key;
   return issue.source === "queue"
-    ? `Use the camelRun MCP server to look at why runs waited for a free slot in my camelRun account ${when}${only}. Tell me when it happens, which agents it affects, and whether raising my limit would help.`
-    : `Use the camelRun MCP server to look into the issue "${issue.titleText}" (${issue.change?.id ?? issue.key}) in my camelRun account ${when}${only}.${back} Read a few of its runs, tell me why it happens, and suggest a fix.`;
+    ? `Use the camelRun MCP server to look at why runs waited for a free slot (${id}) in my camelRun account ${when}${only}.${back} Tell me when it happens, which agents it affects, and whether raising my limit would help.`
+    : `Use the camelRun MCP server to look into the issue "${issue.titleText}" (${id}) in my camelRun account ${when}${only}.${back} Read a few of its runs, tell me why it happens, and suggest a fix.`;
 }
 
 function Section({ title, children }: { title: string; children: ReactNode }) {
