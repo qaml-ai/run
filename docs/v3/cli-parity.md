@@ -101,8 +101,14 @@ Keep the source outside the JSON supplied with `--data` or `--config`.
 The [generated OpenAPI](openapi.json) omits some request body fields that the
 CLI and server accept. Examples include the following.
 
-- Agent writes and `sessions create` accept configuration such as `--skills`,
-  `--sandbox` and `--workspace`. `sessions create` also accepts `--prompt`.
+- Agent writes accept configuration such as `--skills`, `--sandbox` and `--workspace`.
+- `sessions model` accepts `--key-scope` (`keyScope`) to change the session's provider
+  key set alongside `--model` and `--expected-model`. OpenAPI **does** declare the
+  `keyScope` query parameter for `models list` and `models get`, where it checks availability.
+
+## Session and run inputs in OpenAPI
+
+- `sessions create` accepts `--skills`, `--sandbox`, `--workspace` and `--prompt`.
 - `sessions message` and `sessions run` take `--files` as a JSON array of
   workspace references with `path`, `commit` (64 lowercase hex digits) and `contentType`.
   [Write new content first](migration.md#what-still-needs-v2). Both commands also
@@ -113,9 +119,6 @@ CLI and server accept. Examples include the following.
   Omit cron and interval for a one-time schedule. Use `--workflow` with a JSON
   workflow instead of `--prompt` to schedule a workflow.
 - `sessions replay` requires a positive spending cap, for example `--budget '{"maxSpendUsd":1}'`.
-- `sessions model` accepts `--key-scope` (`keyScope`) to change the session's provider
-  key set alongside `--model` and `--expected-model`. OpenAPI **does** declare the
-  `keyScope` query parameter for `models list` and `models get`, where it checks availability.
 
 ## Tool handoffs
 

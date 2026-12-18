@@ -21,6 +21,17 @@ test("v3 reference and OpenAPI match every REST method and hosted MCP tool", () 
   }
 });
 
+test("v3 OpenAPI describes history compaction and one-time workflow schedules", () => {
+  const { paths } = JSON.parse(openapi);
+  const body = (path: string) => paths["/v3/sessions/{session}/" + path].post.requestBody.content["application/json"].schema;
+  const history = body("import-history").properties;
+  assert.deepEqual(history.compaction.required, ["id", "upToSeq", "summary", "createdAt"]);
+  const schedule = body("schedules");
+  assert.deepEqual(schedule.properties.runAt.oneOf.map((s: { type: string }) => s.type), ["string", "number"]);
+  assert.deepEqual(schedule.oneOf, [{ required: ["prompt"] }, { required: ["workflow"] }]);
+  assert.deepEqual(schedule.properties.workflow.oneOf, [{ required: ["code"] }, { required: ["codeRef"] }]);
+});
+
 test("v3 OpenAPI distinguishes session creation, session runs and stateless runs", () => {
   const { paths, components: { schemas } } = JSON.parse(openapi);
   const body = (path: string) => paths["/v3/" + path].post.requestBody.content["application/json"].schema;

@@ -4,6 +4,8 @@ import { pathToFileURL } from "node:url";
 import { v3Routes, type V3Operation } from "../worker/src/v3-routes.ts";
 import { AGENT_PREFIX, STATUS, UNASSIGNED, UNTITLED_AGENT, v3ErrorCode } from "../worker/src/v3/model.ts";
 import { EVAL_MAX_TRIALS, EVAL_RESULTS_PAGE_MAX, REPLAY_FIELDS, type CaseResult, type EvalRunView, type TrialMetrics } from "../worker/src/evals/types.ts";
+import type { ImportHistoryBody } from "../worker/src/agent/history.ts";
+import type { ScheduleBody } from "../worker/src/agent/schedules.ts";
 import type { ConfigOverrides } from "../worker/src/lib/config-overrides.ts";
 import type { BoundedFilesChanged } from "../worker/src/lib/files-changed.ts";
 import { FILE_LIMITS } from "../worker/src/lib/limits.ts";
@@ -441,13 +443,44 @@ const operations: Record<V3Operation, Operation> = {
     runId: text, after: text, follow: { ...text, enum: ["1"], description: "Keep an idle session SSE stream open." },
   } },
   get_history: { summary: "Read messages", query: { before: text, after: int, limit: int } },
-  import_history: { summary: "Import messages", body: object({ messages: list(object()), append: flag }) },
+  import_history: {
+    summary: "Import messages",
+    body: object({
+      messages: list(object()), append: flag, appendFromAgentId: { ...cursor, description: "Source session key or ID." },
+      compaction: {
+        ...object({
+          id: text, upToSeq: int, summary: text, createdAt: int,
+        } satisfies Fields<NonNullable<ImportHistoryBody["compaction"]>>, "id", "upToSeq", "summary", "createdAt"),
+        type: ["object", "null"],
+      },
+    } satisfies Fields<ImportHistoryBody>),
+  },
   compact_session: { summary: "Summarize earlier messages", body: context },
   reset_context: { summary: "Reset the model context", body: context },
   fork_session: { summary: "Fork session history", body: object({ key: text, atSeq: int, atCommit: text, forkRepo: flag, instructions: text }) },
   list_inputs: { summary: "List pending inputs", result: object({ runs: list(ref("Run")), workflowWaits: list(ref("Input")) }) },
   answer_input: { summary: "Respond to an input", body: object({ answer: {}, approved: flag, message: text, wait: flag, actor: text }) },
-  create_schedule: { summary: "Schedule work", body: object({ prompt: text, intervalSeconds: int, cron: text, timeZone: text, enabled: flag }) },
+  create_schedule: {
+    summary: "Schedule work",
+    body: {
+      ...object({
+        id: text, prompt: text, intervalSeconds: { ...int, minimum: 1 }, cron: text, cronExpr: text, timeZone: text, enabled: flag,
+        runAt: {
+          description: "For a one-time schedule, omit cron, cronExpr and intervalSeconds. Supply an ISO timestamp or Unix milliseconds.",
+          oneOf: [{ ...text, format: "date-time" }, { type: "number", exclusiveMinimum: 0 }],
+        },
+        workflow: {
+          ...object({
+            code: text, codeRef: { ...text, description: "Path in the session repository, resolved when scheduling." },
+            input: {}, budgetUsd: { type: "number", exclusiveMinimum: 0, description: "Required for scoped API keys." },
+          } satisfies Fields<NonNullable<ScheduleBody["workflow"]>>),
+          oneOf: [{ required: ["code"] }, { required: ["codeRef"] }],
+        },
+      } satisfies Fields<ScheduleBody>),
+      oneOf: [{ required: ["prompt"] }, { required: ["workflow"] }],
+      anyOf: [{ required: ["intervalSeconds"] }, { required: ["cron"] }, { required: ["cronExpr"] }, { required: ["runAt"] }],
+    },
+  },
   list_schedules: { summary: "List schedules" },
   delete_schedule: { summary: "Remove a schedule" },
   dream: { summary: "Consolidate memory" },
