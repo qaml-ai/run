@@ -1293,6 +1293,14 @@ it("sends a message without waiting and returns the queued run", async () => {
   expect(JSON.parse(String(start.body))).toStrictEqual({ prompt: "Hi", wait: false });
 });
 
+it("sends attached files with a message to the same v3 route", async () => {
+  const files = [{ path: "uploads/1-a.csv", commit: "c1", contentType: "text/csv" }];
+  reply({ ...sessionRun, ...binding, toolCalls: [], inputs: [], usage: { ...sessionRun.usage, browserCalls: 0 } } satisfies Wire.RunRecord);
+  await sendMessage(sessionKey, "See this", files);
+  const start = last(sessionPath + "/messages");
+  expect(JSON.parse(String(start.body))).toStrictEqual({ prompt: "See this", wait: false, files });
+});
+
 it("cancels by session and run with a bodyless POST", async () => {
   const totals = {
     inputTokens: 100, cachedInputTokens: 10, uncachedInputTokens: 90, cacheWriteTokens: 0, outputTokens: 15,
