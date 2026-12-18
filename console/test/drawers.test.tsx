@@ -212,6 +212,17 @@ function stubApi(id = sample) {
       const query: SqlQuery = JSON.parse(String(init.body));
       api.requests.push(query.sql);
       if (api.unavailable) return Response.json({ error: { code: "analytics_backend_unavailable" } }, { status: 503 });
+      if (query.sql.includes("r.user_id =") && query.sql.includes("FROM runs r")) {
+        const rows = api.rows.filter(r => r.userId === person && r.definitionSlug === "support");
+        if (query.sql.includes("AS tool_failed")) return sqlPage(query, "runs", [
+          { id: session, runs: rows.length, spend: rows.reduce((sum, row) => sum + row.costUsd, 0),
+            failed: 0, tool_failed: 0, handed: 0, known: 0 },
+        ]);
+        return sqlPage(query, "runs", rows.map(r => ({
+          run_id: r.runId, session_id: r.agentId, agent: r.definitionSlug, user_id: r.userId, actor: r.actor, status: r.status,
+          ts: new Date(r.endedAt).toISOString(), duration_ms: r.durationMs, cost_usd: r.costUsd,
+        })));
+      }
       if (query.sql.includes("FROM admission_events")) return sqlPage(query, "admission_events", []);
       // One run that recovered from two errors in the issue counts as one affected run.
       if (api.issueRuns === 1 && query.sql.includes("FROM errors WHERE") && query.sql.includes("AS failed_runs")) {
@@ -630,7 +641,7 @@ it("restores the status, rows, scroll position and opened row's focus on Back fr
   expect(restored.closest("[data-slot=sheet-body]")?.scrollTop).toBe(183);
 });
 
-it("offers indexed failures in the same range when analytics is unavailable", async () => {
+it("keeps the end-time filter when the issue list and failed runs are both unavailable", async () => {
   const api = stubApi();
   api.unavailable = true;
   const start = +new Date(2026, 11, 12);
@@ -640,9 +651,10 @@ it("offers indexed failures in the same range when analytics is unavailable", as
   expect(screen.queryByRole("table")).toBeNull();
   await userEvent.click(screen.getByRole("button", { name: "See failed runs in this range" }));
   const filter = new URLSearchParams(new URLSearchParams(location.search).get("runs")!);
-  expect(Object.fromEntries(filter)).toEqual({ status: "failed", since: String(start), until: String(now) });
-  await screen.findByRole("dialog", { name: "3 failed runs in the last 3 days" });
-  expect(within(await screen.findByRole("table")).getAllByRole("button")).toHaveLength(3);
+  expect(Object.fromEntries(filter)).toEqual({ status: "failed", since: String(start), until: String(now), ended: "true" });
+  await screen.findByText("Couldn't load these runs");
+  expect(api.runQueries).toHaveLength(0);
+  expect(screen.queryByRole("table")).toBeNull();
 });
 
 it("clears an empty filter when the matching runs disappear after the menu opens", async () => {
@@ -707,16 +719,21 @@ it("keeps the Usage agent filter on the person's summary and runs", async () => 
   await screen.findByRole("region", { name: "Their session" });
   const meta = screen.getByRole("heading", { name: email }).nextElementSibling!;
   expect(meta.textContent).toContain("$2.00 in the last 7 days");
-  expect(api.runQueries.map(q => [q.get("userId"), q.get("definitionSlug")])).toEqual([
-    [person, "support"], [person, "support"],
-  ]);
+  expect(api.runQueries).toHaveLength(0);
+  const queries = api.requests.filter(sql => sql.includes("FROM runs r"));
+  expect(queries).toHaveLength(2);
+  for (const sql of queries) {
+    expect(sql).toContain("r.definition_slug = 'support'");
+    expect(sql).toContain(`r.user_id = '${person}'`);
+    expect(sql).toContain("r.ts >=");
+  }
   expect(document.querySelectorAll("[data-run]")).toHaveLength(1);
 });
 
 it("counts all 201 runs before Show more follows the cursor to the oldest failed run", async () => {
   const api = stubApi();
   api.rows = Array.from({ length: 201 }, (_, i) => ({ ...indexed("row_" + i, i === 200, false), costUsd: 1 }));
-  start("usage?agent=support&person=" + person);
+  start("issues?agent=support&person=" + person);
   await screen.findByRole("region", { name: "Their session" });
   expect(screen.getByRole("heading", { name: email }).nextElementSibling!.textContent).toContain("$201.00");
   expect(screen.getAllByRole("term").map(term => term.nextElementSibling?.textContent)).toEqual(["1", "201", "1", "0"]);
@@ -738,7 +755,7 @@ it("recounts a truncated summary from complete pages and counts retries on one r
   api.rows = Array.from({ length: 201 }, (_, i) => ({
     ...indexed("row_" + i, i === 1, i === 1 || i === 200), costUsd: 1, toolErrorCount: i === 200 ? 2 : 0,
   }));
-  start("usage?person=" + person);
+  start("issues?person=" + person);
   await screen.findByRole("region", { name: "Their session" });
   expect(screen.getByRole("heading", { name: email }).nextElementSibling!.textContent).toContain("$201.00");
   expect(screen.getAllByRole("term").map(term => term.nextElementSibling?.textContent)).toEqual(["1", "201", "1", "1"]);

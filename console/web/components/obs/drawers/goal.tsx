@@ -17,7 +17,7 @@ import { CopyAsPrompt } from "../copy-as-prompt";
 import { ObsDrawer } from "../drawer";
 import { InlineLink } from "../inline-link";
 import { Parts } from "../issue-table";
-import { openRuns as openRunsDrawer, type RunsFilter } from "./runs-filter";
+import { openEndedRuns as openRunsDrawer, type RunsFilter } from "./runs-filter";
 
 function Part({ title, note, children }: { title: string; note?: ReactNode; children: ReactNode }) {
   return (

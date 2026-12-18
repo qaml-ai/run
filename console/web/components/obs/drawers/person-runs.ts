@@ -2,7 +2,10 @@ import { useEffect, useState } from "react";
 import { useRead } from "@/lib/client/request";
 import { listRuns, summarizeRuns } from "@/lib/client/runs";
 import type { Bounds, Run, Runs } from "@/lib/client/types";
-import { isHandedOff } from "./run-list";
+import { columns } from "@/lib/client/analytics";
+import { endedRows, endedWhere } from "@/pages/home/ended";
+import { readRows, runStatus } from "@/pages/home/usage/queries";
+import { fromRun, isHandedOff } from "./run-list";
 
 type Filter = Bounds & { personId: string; agent?: string };
 const limit = 200;
@@ -62,8 +65,31 @@ async function readActivity(filter: Filter, signal?: AbortSignal) {
   };
 }
 
-export function usePersonRuns(filter: Filter, shown: number) {
-  const first = useRead(readActivity, filter, {}, !!filter.personId);
+async function endedActivity({ filter, shown }: { filter: Filter; shown: number }, signal?: AbortSignal) {
+  type Group = { id: string; runs: number; spend: number; failed: number; tool_failed: number; handed: number; known: number };
+  const handoff = columns.agent === "agent" ? "r.handoff" : "NULL";
+  const [rows, list] = await Promise.all([
+    readRows<Group>(`SELECT r.${columns.sessionId} AS id, COUNT(*) AS runs, SUM(r.cost_usd) AS spend,
+      COUNT(CASE WHEN ${runStatus} = 'failed' THEN 1 END) AS failed,
+      COUNT(CASE WHEN ${runStatus} <> 'failed' AND r.run_id IN
+        (SELECT run_id FROM calls WHERE call_kind = 'tool' AND ok = FALSE) THEN 1 END) AS tool_failed,
+      COUNT(CASE WHEN ${handoff} = TRUE THEN 1 END) AS handed, COUNT(${handoff}) AS known
+      FROM runs r WHERE ${endedWhere(filter)} GROUP BY 1 ORDER BY 1`, signal),
+    endedRows(filter, shown, signal),
+  ]);
+  const sum = (key: Exclude<keyof Group, "id">) => rows.reduce((n, g) => n + Number(g[key]), 0);
+  const count = sum("runs");
+  const groups = new Map(rows.map(g => [g.id, { runs: g.runs, costUsd: g.spend }]));
+  return {
+    list, groups, count, spend: sum("spend"), sessions: groups.size, failed: sum("failed"), toolFailed: sum("tool_failed"),
+    handedOff: sum("known") === count ? sum("handed") : undefined,
+  };
+}
+
+export function usePersonRuns(filter: Filter, shown: number, ended: boolean) {
+  const take = Math.ceil(shown / limit) * limit;
+  const activity = useRead(endedActivity, { filter, shown: take }, {}, !!filter.personId && ended);
+  const first = useRead(readActivity, filter, {}, !!filter.personId && !ended);
   const [pages, setPages] = useState<{ first: typeof first.data; runs: Run[]; nextCursor: string | null }>();
   const current = pages && pages.first === first.data ? pages : first.data;
   const cursor = current && current.runs.length < shown ? current.nextCursor : null;
@@ -73,8 +99,12 @@ export function usePersonRuns(filter: Filter, shown: number) {
     if (!page || !current) return;
     setPages({ first: first.data, runs: [...current.runs, ...page.runs], nextCursor: page.nextCursor });
   }, [first.data, current, next.data]);
+  if (ended) return {
+    summary: activity.data, list: activity.data?.list, hasMore: (activity.data?.count ?? 0) > take,
+    paging: activity.loading, error: activity.error, reload: activity.reload,
+  };
   return {
-    summary: first.data, list: current?.runs, hasMore: !!current?.nextCursor, paging: !!cursor,
+    summary: first.data, list: current?.runs.map(fromRun), hasMore: !!current?.nextCursor, paging: !!cursor,
     error: first.error ?? next.error, reload: next.error ? next.reload : first.reload,
   };
 }

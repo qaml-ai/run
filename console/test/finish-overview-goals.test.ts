@@ -64,6 +64,7 @@ it("counts each identified person once per window or local day across multiple g
         ('g', 's2', 'a''b', 'one', '${iso(until - 1)}', 'completed', 1),
         ('h', 's2', 'other', 'four', '${iso(since)}', 'completed', 1),
         ('i', 's2', 'a''b', 'late', '${iso(until)}', 'completed', 1);
+      ALTER TABLE runs ADD COLUMN handoff;
       INSERT INTO outcomes VALUES ('a', 'g0'), ('a', 'other'), ('b', 'g1'), ('e', 'g1'),
         ('f', 'g1'), ('g', 'g1'), ('h', 'g1'), ('i', 'g1');`);
     const read = respondSql(sql => {
@@ -182,14 +183,12 @@ function overview(sessions: (string | null)[], current: object[], previous: obje
         ] });
       case "/console/v3/analytics/sql": {
         const { sql } = JSON.parse(String(init.body));
+        if (sql.includes("AS failed_people")) return Response.json(page([{ runs: 5000, people: 2000, spend: 0,
+          failed: 0, failed_people: 0, sessions: 1, cancelled: 0, known: 0, handed: 0, handed_people: 0 }]));
+        if (sql.includes("AS value")) return Response.json(page([]));
         queries.push(sql);
         if (sql.includes("END AS idx")) return Response.json(page([]));
         return Response.json(page(sql.includes(timeFilter(bounds)) ? current : previous));
-      }
-      case "/console/v3/runs/summary": {
-        const window = { since: Number(searchParams.get("since")), until: Number(searchParams.get("until")) };
-        return Response.json({ window, scannedWindow: window, counts: {}, scope: { filters: {} }, groups: [],
-          totals: { runs: 5000, distinctPeople: 2000 } });
       }
       case "/console/v3/billing": return Response.json({});
       case "/console/v3/sessions": return Response.json({ sessions: [] });

@@ -14,12 +14,9 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-// Tab reads before this change, with 0 / 10 enabled goals, were
-// Overview 11 / 33, Usage 9 / 9, Spend 11 / 11, Issues 14 / 14 and Outcomes 62 / 162.
-// Each tab reads the team's issue states once, for the Issues count. Outcomes' How runs ended adds one
-// handed-off summary and the agents list (which agents can hand off). Overview's Sessions section adds slot
-// history and two Handed off summaries; its goals are one SQL read per period.
-const counts = { overview: [15, 17], usage: [10, 10], spend: [12, 12], issues: [10, 10], outcomes: [11, 13] };
+// End-time aggregates include handoffs in the same read. These counts stay within the
+// previous budgets of 15/17, 10/10, 12/12, 10/10 and 11/13.
+const counts = { overview: [13, 15], usage: [10, 10], spend: [12, 12], issues: [7, 7], outcomes: [10, 12] };
 const tabs = Object.keys(counts) as (keyof typeof counts)[];
 const shell = ["v2/me", "v2/me/v1-migration", "v2/billing", "v3/sessions"];
 const coverage = { truncated: false, pipelineConfigured: null };
@@ -45,7 +42,7 @@ for (const goalCount of [0, 10]) {
     const unexpected: string[] = [];
     const summaries: URLSearchParams[] = [];
     let pending = 0, peak = 0;
-    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
       const { pathname, searchParams } = new URL(url, location.origin);
       const path = pathname.slice("/console/".length);
       requests.push(path);
@@ -55,9 +52,6 @@ for (const goalCount of [0, 10]) {
         pending--;
       }
       const window = { since: Number(searchParams.get("since")), until: Number(searchParams.get("until")) };
-      const runs = searchParams.has("status") || searchParams.has("personFirstSeenSince") ? 0 : searchParams.has("session") ? 1 : 10;
-      const totals = { runs, completed: runs, active: 0, failed: 0, cancelled: 0, goalHits: goalCount, distinctPeople: 1,
-        costUsd: 1, durationMs: {}, firstTokenMs: {}, conversion: { eligibleRuns: 1, convertedRuns: 1 } };
       switch (path) {
         case "v2/me": case "v3/me": return Response.json({ tenantId: "test", name: "Test", busySessions: { active: 0, limit: 25 } });
         case "v2/me/v1-migration": return Response.json({ notice: null });
@@ -65,14 +59,15 @@ for (const goalCount of [0, 10]) {
         case "v3/sessions": return Response.json({ sessions, total: 10 });
         case "v3/agents": return Response.json({ agents: [] });
         case "v3/goals": return Response.json({ goals });
-        case "v3/runs/summary": {
-          summaries.push(searchParams);
-          const groups = searchParams.get("groupBy") === "session"
-            ? sessions.map(s => ({ key: s.id, sessionKey: s.key, runs: 1 })) : [];
-          return Response.json({ scope, coverage, totals, window, scannedWindow: window,
-            counts: { matchedRuns: runs, distinctPeople: 0, groupsTotal: groups.length }, groups, truncated: false });
+        case "v3/people": return Response.json({ scope, coverage, people: [], nextCursor: null });
+        case "v3/runs/summary": summaries.push(searchParams); throw new Error(path);
+        case "v3/analytics/sql": {
+          const { sql } = JSON.parse(String(init?.body));
+          const row = { runs: 10, failed: 0, cancelled: 0, people: 1, failed_people: 0, spend: 1, failed_spend: 0,
+            handed: 0, handed_people: 0, known: 10, sessions: 10, period: "current", reached: 0 };
+          const rows = sql.includes("AS failed_people") || sql.includes("AS period") ? [row] : [];
+          return Response.json({ scope, coverage, rows, cut: false, truncated: false });
         }
-        case "v3/analytics/sql": return Response.json({ scope, coverage, rows: [], cut: false, truncated: false });
         case "v3/issues": return Response.json({ scope, coverage, issues: [] });
         case "v3/admission-events": return Response.json({ scope, coverage, events: [] });
         case "v3/admission-events/summary": return Response.json({ scope, coverage, window, groups: [], totals: { events: 0 } });
@@ -89,21 +84,7 @@ for (const goalCount of [0, 10]) {
     console.log(tab, goalCount, home.length, requests.length, "peak", peak);
     expect(home).toHaveLength(counts[tab][goalCount ? 1 : 0]);
     expect(peak).toBeLessThanOrEqual(4);
-    expect(summaries.some(q => q.get("groupBy") === "day")).toBe(false);
-    if (tab === "overview") {
-      const handedOff = summaries.filter(q => q.has("handedOff"));
-      expect(handedOff.map(q => [q.get("handedOff"), q.get("groupBy")])).toEqual([["true", "model"], ["true", "model"]]);
-    }
-    if (tab === "outcomes") {
-      // People are counted in SQL, so no goal has its own summaries on this tab.
-      expect(summaries.filter(q => q.has("goal"))).toHaveLength(0);
-      expect(summaries.filter(q => q.has("handedOff"))).toHaveLength(1);
-      if (!goalCount) {
-        const totals = summaries.filter(q => !q.has("handedOff"));
-        expect(totals).toHaveLength(1);
-        expect(totals[0].has("goalHit")).toBe(false);
-      }
-    }
+    expect(summaries).toHaveLength(0);
     expect(unexpected).toEqual([]);
     expect(requests.filter(p => shell.includes(p)).sort()).toEqual([...shell].sort());
   });

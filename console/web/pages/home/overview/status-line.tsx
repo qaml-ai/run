@@ -70,13 +70,13 @@ export function StatusLine({ state, data }: { state: HomeState; data: Overview }
     </p>
   );
   const { now, then } = rangePhrases(state);
-  const { runs, failed, durationMs, costUsd } = current.data.totals;
+  const { runs, failed, costUsd } = current.data;
   if (data.newAccount) return <p className={style}>No runs yet.</p>;
   if (!runs) return <p className={style}>No runs {now}. Runs show up here as soon as they start.</p>;
   const comparison = state.day || state.range === "today" ? "from" : "on";
   const rate = failed / runs;
   const prevRate = previous?.runs ? previous.failed / previous.runs : undefined;
-  const p50 = durationMs?.p50;
+  const p50 = data.p50;
   return (
     <p className={style}>
       <InlineLink to={state.hrefFor("usage")}>
@@ -91,7 +91,6 @@ export function StatusLine({ state, data }: { state: HomeState; data: Overview }
       {p50 != null && <> <InlineLink to={state.hrefFor("usage")}>Typical reply {replyTime(p50)}</InlineLink>.</>}
       <Goals state={state} data={data} then={then} />
       <Spend state={state} cost={costUsd} billing={billing} now={now} />
-      {!current.data.complete && <> <span className="text-muted-foreground">These figures cover the newest {formatCount(runs)} runs in this range.</span></>}
     </p>
   );
 }

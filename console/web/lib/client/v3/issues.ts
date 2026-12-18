@@ -4,7 +4,7 @@ import type { ConsoleApi } from "../adapter";
 import type {
   Bounds, IssueDetail, IssueDetailQuery, IssueExample, IssueGroup, IssueGroups, IssueGroupsQuery, IssueRun, IssueRuns, IssueRunsQuery,
 } from "../types";
-import { inQueries } from "./in-queries";
+import { inQueries } from "../in-queries";
 
 /** The queue issue: runs that waited for a free slot, from admission events rather than errors. */
 export const queueIssueKey = "admission:queued";

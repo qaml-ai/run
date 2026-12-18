@@ -1,19 +1,4 @@
 import { useAgents } from "@/lib/client/agents";
-import { useRead } from "@/lib/client/request";
-import { summarizeRuns } from "@/lib/client/runs";
-import type { Scope } from "./data";
-
-export type HandedOff = { runs: number; truncated: boolean };
-
-/** Runs a handoff ended, from one summary over the same scope as How runs ended's totals. Null when the API can't
- *  filter by handoff. Require the echoed filter so an unfiltered total never passes for a handoff count. */
-export async function readHandedOff(scope: Scope, signal?: AbortSignal): Promise<HandedOff | null> {
-  const summary = await summarizeRuns({ ...scope, handedOff: true, groupBy: "model" }, signal);
-  if (summary.scope.filters.handedOff !== true) return null;
-  return { runs: summary.totals.runs, truncated: summary.truncated };
-}
-
-export const useHandedOff = (scope: Scope) => useRead(readHandedOff, scope);
 
 /** Whether any agent in scope can hand off: undefined while agents load. */
 export function useCanHandOff(agent?: string): boolean | undefined {

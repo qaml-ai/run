@@ -207,7 +207,7 @@ async function findRuns(q: RecordedRunsQuery, signal?: AbortSignal): Promise<Rec
   const time = partialTime(q);
   const andTime = time ? " AND " + time : "";
   // Issues are dated by the event. Its run can finish after the window closes.
-  const common = time && q.issue === undefined ? [time] : [];
+  const common = time && q.issue === undefined && q.calledTool === undefined ? [time] : [];
   if (q.ids) common.push(inList("run_id", q.ids));
   if (q.issue !== undefined) {
     // Runs that waited for a free slot are an issue from admission events; every other issue is in errors.

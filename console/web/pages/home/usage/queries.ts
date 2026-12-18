@@ -55,8 +55,12 @@ export const calls = `calls c JOIN runs r ON c.run_id = r.run_id AND c.${columns
 export const agentFilter = (agent?: string) => agent ? ` AND r.${columns.agent} = ${literal(agent)}` : "";
 export const currentFilter = ({ window, agent }: Scope) => timeClause("r.ts", window) + agentFilter(agent);
 
-export const runMetrics = `COUNT(*) AS runs, COUNT(CASE WHEN r.status = 'failed' THEN 1 END) AS failed,
-  SUM(r.cost_usd) AS spend, SUM(CASE WHEN r.status = 'failed' THEN r.cost_usd ELSE 0 END) AS failed_spend`;
+// A v3 handoff receipt supersedes the status recorded by the terminal event.
+export const runStatus = columns.agent === "agent" ? "CASE WHEN r.handoff = TRUE THEN 'completed' ELSE r.status END" : "r.status";
+export const failedRun = columns.agent === "agent" ? "status = 'failed' AND COALESCE(handoff, FALSE) = FALSE" : "status = 'failed'";
+
+export const runMetrics = `COUNT(*) AS runs, COUNT(CASE WHEN ${runStatus} = 'failed' THEN 1 END) AS failed,
+  SUM(r.cost_usd) AS spend, SUM(CASE WHEN ${runStatus} = 'failed' THEN r.cost_usd ELSE 0 END) AS failed_spend`;
 
 /** An answer analytics couldn't complete reads like analytics being down: the page says "can't load right now". */
 export function incomplete(message = "Analytics returned an incomplete answer"): ApiError {
@@ -64,7 +68,7 @@ export function incomplete(message = "Analytics returned an incomplete answer"):
 }
 
 export function requireComplete({ cut, truncated, coverage }: SqlResult<unknown>): void {
-  if (cut || truncated || coverage.truncated || coverage.unavailableTables?.length) throw incomplete();
+  if (cut || truncated || coverage.sampled || coverage.truncated || coverage.unavailableTables?.length) throw incomplete();
 }
 
 export function parseCount(value: unknown): number {
@@ -87,7 +91,7 @@ export async function readRows<Row>(
   for (;;) {
     const limit = Math.min(take - rows.length, 1000);
     const page = await sql<Row>(query + ` LIMIT ${limit}` + (offset ? ` OFFSET ${offset}` : ""), limit, signal);
-    if (page.coverage.unavailableTables?.length) throw incomplete();
+    if (page.coverage.sampled || page.coverage.unavailableTables?.length) throw incomplete();
     rows.push(...page.rows);
     if (rows.length >= take || !(page.truncated || page.cut || page.coverage.truncated)) return rows;
     if (!page.rows.length) throw new RangeError();

@@ -1,6 +1,7 @@
 import { columns, isAnalyticsUnavailable, literal, sql, timeFilter } from "@/lib/client/analytics";
 import type { Bounds } from "@/lib/client/types";
 import { midnight, ymd } from "@/lib/local-day";
+import { failedRun } from "./usage/queries";
 
 type Day = { day: string; runs: number; reached: number };
 type Query = Bounds & { agent?: string; failedOnly?: boolean };
@@ -19,7 +20,7 @@ export async function runDays({ since, until, agent, failedOnly }: Query, signal
     SELECT ${columns.sessionId} AS hit_session, run_id AS hit_run FROM outcomes GROUP BY 1, 2
   ) AS goals ON ${columns.sessionId} = hit_session AND run_id = hit_run`;
   const statement = `SELECT CASE ${buckets.join(" ")} END AS day, COUNT(*) AS runs${failedOnly ? "" : ", COUNT(hit_run) AS reached"}
-    FROM runs ${join} WHERE ${timeFilter({ since, until })}${filter}${failedOnly ? " AND status = 'failed'" : ""} GROUP BY 1`;
+    FROM runs ${join} WHERE ${timeFilter({ since, until })}${filter}${failedOnly ? " AND " + failedRun : ""} GROUP BY 1`;
   try {
     const page = await sql<Day>(statement, buckets.length, signal);
     const truncated = !!(page.cut || page.truncated || page.coverage.truncated || page.coverage.sampled);

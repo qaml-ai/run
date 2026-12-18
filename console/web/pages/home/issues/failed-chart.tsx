@@ -7,7 +7,7 @@ import { dayStart, rangeWords } from "@/components/obs/issue-table";
 import { ChartTooltip } from "@/components/ui/chart";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useConfigChanges } from "@/lib/config-changes";
-import { openRuns } from "@/components/obs/drawers/runs-filter";
+import { openEndedRuns as openRuns } from "@/components/obs/drawers/runs-filter";
 import type { HomeState } from "@/lib/home-state";
 import { formatCount, formatDayLabel, formatDayRange, formatPercent, formatSpend } from "@/lib/time-words";
 import { cn } from "@/lib/utils";
