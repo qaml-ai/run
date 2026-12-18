@@ -48,6 +48,12 @@ export function flushOnboardingEvents(): void {
   }).catch(() => {});
 }
 
+/** A later return to Get started in this document starts a fresh visit. Keep the flow's progress. */
+export function endOnboardingVisit() {
+  flushOnboardingEvents();
+  visit = undefined;
+}
+
 /**
  * The session is about to move to another team: send what this page queued, then record nothing more on it, so a
  * `leave` on the way out can't land on the new team.

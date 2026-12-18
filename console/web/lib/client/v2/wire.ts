@@ -1,8 +1,8 @@
 // Private HTTP contracts. Share fields that have the same names and units on both sides.
 import type { AgentSummary, AutoTopUp, LedgerEntry, MonthlyCapControl, RunLimitsConfig, RunStatus, StoredMessage } from "../../api";
 import type {
-  AttachedFile, AdmissionCounts, AdmissionEvent, AdmissionKind as Kind, AdmissionMetadata, Agent, AgentConfig, Bounds, Coverage as ProductCoverage, CursorPage,
-  CustomerEvent, ExperimentDetail, Goal, Issue, Issues as ProductIssues, Layer, Limits, Me as Account, Origin as ProductOrigin, Page, People, Person,
+  AdmissionCounts, AdmissionEvent, AdmissionKind as Kind, AdmissionMetadata, Agent, AgentConfig, Bounds, Coverage as ProductCoverage, CursorPage,
+  CustomerEvent, ExperimentDetail, Goal, Issue, Issues as ProductIssues, Layer, Limits, Me as Account, MessageOptions, Origin as ProductOrigin, Page, People, Person,
   PersonDetail, QueryScope, RecordedRunStatus, Run, RunFilters, RunsSummary, SessionDetail, SessionRun, SqlResult, SqlTable as ProductTable, SummaryEntry, TimeScope,
 } from "../types";
 
@@ -36,7 +36,7 @@ export type Schedules = {
 };
 export type RunState = { runs: RunRecord[] };
 export type InputResponse = { approved: boolean; answer?: string; message?: string; actor?: string; wait: false };
-export type StartRun = { prompt: string; wait: false; files?: AttachedFile[] };
+export type StartRun = MessageOptions & { prompt: string; wait: false };
 export type RunRecord = Omit<SessionRun, "sessionId" | "inputs" | "runLimits" | "toolSteps" | "usage" | "totals"> & {
   agentId: string; runLimits?: RunLimitsConfig | null;
   inputs: (Omit<SessionRun["inputs"][number], "stepId"> & { toolCallId: string })[];

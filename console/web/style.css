@@ -16,14 +16,6 @@
 	font-display: swap;
 }
 
-/* TODO(font-apostrophe): remove once camelCoolFont ships U+0027/U+2019 */
-@font-face {
-	font-family: "CamelCool";
-	src: url("./fonts/silkscreen-latin-400-normal.woff2") format("woff2");
-	unicode-range: U+0027, U+2019;
-	font-display: swap;
-}
-
 @font-face {
 	font-family: "Silkscreen";
 	src: url("./fonts/silkscreen-latin-400-normal.woff2") format("woff2");
@@ -119,6 +111,7 @@
 	--color-input: var(--input);
 	--color-border: var(--border);
 	--color-destructive: var(--destructive);
+	--color-waiting: #f59e0b;
 	--color-accent-foreground: var(--accent-foreground);
 	--color-accent: var(--accent);
 	--color-muted-foreground: var(--muted-foreground);

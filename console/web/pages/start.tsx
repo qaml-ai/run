@@ -1,107 +1,74 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { Check } from "lucide-react";
-import { Accordion, AccordionContent, AccordionItem, AccordionTrigger } from "@/components/ui/accordion";
-import { Skeleton } from "@/components/ui/skeleton";
+import { Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { ArrowRight, ChevronRight } from "lucide-react";
+import { AiLogo } from "@/components/ai-logos";
 import { SetupBand } from "@/components/brand";
-import { ErrorAlert } from "@/components/common";
 import { DocsLink } from "@/components/info-tip";
-import { onStarterCredit, STARTER_MODEL } from "@/components/billing-banner";
-import { AGENT_IS, AGENT_PATTERNS_SHORT } from "@/lib/agents";
-import { type AgentSummary, type Billing } from "@/lib/api";
-import { type DocsPage } from "@/lib/docs";
-import { codeAgent, FIRST_AGENT_KEY, skipSetup, startFrom, usePoll, userTokens, type useOnboarding } from "@/lib/onboarding";
-import { flushOnboardingEvents, trackOnboarding } from "@/lib/onboarding-events";
-import { usePreview } from "@/lib/preview";
-import { Link, navigate } from "@/lib/router";
-import { cn } from "@/lib/utils";
-import { CallFromCode, CreateKey, Playground, RunResult, usePlayground, type CodeTab } from "./start-code";
+import { type Billing } from "@/lib/api";
+import { AI_TOOLS, isChatTool, isCodingTool, readGetStarted, stepFrom, useGetStarted, writeGetStarted, type StepId } from "@/lib/get-started";
+import { skipSetup, startFrom, type useOnboarding } from "@/lib/onboarding";
+import { endOnboardingVisit, trackOnboarding, flushOnboardingEvents } from "@/lib/onboarding-events";
+import { navigate, useSearch } from "@/lib/router";
+import { cn, lazyNamed } from "@/lib/utils";
+import { chosePath, toolId, useScreen } from "./start/tracking";
+import { FundingProvider } from "./start/funding";
+import { goTo, QUIET_LINK, ScreenHeader } from "./start/parts";
 
-type StepId = "try" | "key" | "code";
-const ORDER: StepId[] = ["try", "key", "code"];
-/**
- * The band's sentences on what an agent is, in the console's one wording (`lib/agents.ts`), the patterns in their short
- * form so the band stays two lines.
- */
-const AGENT_LINE = `${AGENT_IS} ${AGENT_PATTERNS_SHORT}`;
-const SESSION_LINE = "An agent is a model with your instructions and tools. Each session is one conversation with it, with its own memory and files.";
-/** While step 3 is open and waiting, its steps refresh this often. */
-const WAIT_POLL_MS = 3_000;
+// Each path is its own chunk, loaded when someone takes it (and warmed while they choose).
+const loadHandoff = () => import("./start/handoff");
+const loadWebsite = () => import("./start/website");
+const loadDemo = () => import("./start/demo");
+const loadCode = () => import("./start/code");
+const Handoff = lazyNamed(loadHandoff, "Handoff");
+const FromWebsite = lazyNamed(loadWebsite, "FromWebsite");
+const Demo = lazyNamed(loadDemo, "Demo");
+const CodeSteps = lazyNamed(loadCode, "CodeSteps");
 
 /**
- * Get started: one task list from "I just signed up" to "my code called an agent". A compact band, then three steps
- * as an accordion with only the current one open. When the code step finishes in this browser session, the page turns
- * into "Your agent is live": what the code ran and three ways on. Any other time a finished account opens the guide,
- * the band says "You're set up" above the three steps, done.
+ * Get started: one important piece of work in camelRun, quickly. Two doors: build my first agent, or a demo on my
+ * website. Where they use AI today picks the path: hand it to their AI or start from their website.
+ * `?step=` names the screen, so Back goes back a screen. Without it, the last screen opens.
  */
-export function GetStartedPage({ billing, onboarding, reloadBilling }: {
+export function GetStartedPage({ billing, onboarding, reloadBilling, admin = true }: {
+  admin?: boolean;
   billing?: Billing;
   onboarding: ReturnType<typeof useOnboarding>;
-  /** Reads the credit again (the sidebar's and the playground's cost line), once a playground run has settled. */
+  /** Reads the credit again once a run has settled. */
   reloadBilling?: () => unknown;
 }) {
-  const preview = usePreview();
-  // Home shows this page at /console/; its own address is /console/start (?start=code opens step 3).
   const [entry] = useState(() => startFrom(location.search) ? "start_code" : location.pathname === "/console/" ? "home" : "start");
+  // Home shows this page at /console/; its own address is /console/start.
   useEffect(() => {
     if (location.pathname !== "/console/") return;
     history.replaceState(history.state, "", `/console/start${location.search}`);
     dispatchEvent(new PopStateEvent("popstate"));
   }, []);
 
-  const [apiKey, setApiKey] = useState<string>();
-  const [codeTab, setCodeTab] = useState<CodeTab>("curl");
-  const steps = onboarding.code;
-  const done: Record<StepId, boolean> = {
-    try: steps[0].done,
-    key: !!apiKey || steps[1].done,
-    code: steps[2].done,
-  };
-  const ready = onboarding.loaded || onboarding.failed;
-  const current = ORDER.find(id => !done[id]);
-  const finished = onboarding.loaded && !current;
-  const agent = codeAgent(onboarding.agentList);
-  // The console's own sign-in key isn't one of the account's keys.
-  const tokenCount = userTokens(onboarding.tokenList).length;
-  // The code step finished while this browser session watched it wait, so that run came from the snippet.
-  const live = !!onboarding.live;
-  const fromCode = live || agent?.key === FIRST_AGENT_KEY;
-  const reload = () => void onboarding.reload();
-  const chat = usePlayground({ agents: onboarding.agentList, billing, onRan: reload, onSettled: () => void reloadBilling?.() });
+  const search = useSearch();
+  const state = useGetStarted();
+  const step: StepId = startFrom(search) ?? stepFrom(search) ?? state.step ?? "first";
+  useEffect(() => {
+    if (readGetStarted().step !== step) writeGetStarted(current => ({ ...current, step }));
+  }, [step]);
 
-  // Only the current step is open at first (step 3 for ?start=code, none once all are done); people can open any step.
-  const [open, setOpen] = useState<string[]>();
   const viewed = useRef(false);
-  const opened = useRef(false);
-  const viewedDone = useRef(false);
   const ensureView = useCallback(() => {
     viewed.current ||= trackOnboarding({ type: "view", screen: "get_started", option: entry });
     return viewed.current;
   }, [entry]);
-  useEffect(() => {
-    if (!ready || opened.current) return;
-    opened.current = true;
-    ensureView();
-    const initial = startFrom(location.search) ? "code" : current;
-    if (initial && !(finished && live)) trackOnboarding({ type: "step_open", step: initial, option: "auto" });
-    setOpen(initial ? [initial] : []);
-  }, [ready, ensureView, current, finished, live]);
-  useEffect(() => {
-    if (finished && live && !viewedDone.current) {
-      viewedDone.current = true;
-      trackOnboarding({ type: "view", screen: "setup_done" });
-    }
-  }, [finished, live]);
-
   const mounted = useRef(false);
+  const left = useRef(false);
   useEffect(() => {
     mounted.current = true;
-    let closed = false;
+    function leave(option: "close" | "navigate") {
+      // Both StrictMode cleanups can be queued if navigation happens in the first tick.
+      if (left.current) return;
+      left.current = true;
+      if (ensureView()) trackOnboarding({ type: "action", action: "leave", option });
+      endOnboardingVisit();
+    }
     const close = (event: PageTransitionEvent) => {
       // A page in the back/forward cache can resume the same visit.
-      if (event.persisted || closed) return;
-      closed = true;
-      if (ensureView()) trackOnboarding({ type: "action", action: "leave", option: "close" });
-      flushOnboardingEvents();
+      if (!event.persisted) leave("close");
     };
     // Queue the close before the helper's pagehide flush, even if it was installed by the shell.
     window.addEventListener("pagehide", close, true);
@@ -110,243 +77,160 @@ export function GetStartedPage({ billing, onboarding, reloadBilling }: {
       mounted.current = false;
       // StrictMode immediately remounts effects in development.
       queueMicrotask(() => {
-        if (mounted.current || closed) return;
-        if (ensureView()) trackOnboarding({ type: "action", action: "leave", option: "navigate" });
+        if (!mounted.current) leave("navigate");
       });
     };
   }, [ensureView]);
-  const openSteps = (ids: string[], option: "user" | "next") => {
-    for (const step of ids) {
-      if (!open?.includes(step)) trackOnboarding({ type: "step_open", step, option });
-    }
-    setOpen(ids);
-  };
-  const goTo = (id: StepId) => openSteps([id], "next");
-  // Step 3 waits on agents and usage only: the key step is done or doesn't matter to it.
-  usePoll(
-    () => Promise.all([onboarding.agents.reload(), onboarding.usage.reload()]),
-    WAIT_POLL_MS,
-    !!open?.includes("code") && !done.code,
-  );
-
-  // The code's first run was charged when step 3 went from waiting to done: read the credit again (the sidebar's figure
-  // would otherwise wait for its next poll).
-  const waited = useRef(false);
-  useEffect(() => {
-    if (!onboarding.loaded) return;
-    if (!done.code) waited.current = true;
-    else if (waited.current) {
-      waited.current = false;
-      void reloadBilling?.();
-    }
-  }, [onboarding.loaded, done.code, reloadBilling]);
-
-  if (finished && live) return <SetupDone agent={agent} />;
-
-  const index = current ? ORDER.indexOf(current) + 1 : undefined;
-  const loadError = onboarding.tokens.error ?? onboarding.agents.error ?? onboarding.usage.error;
-  const keyLine = apiKey
-    ? "You created a key named Quickstart."
-    : tokenCount === 0 && done.code
-      ? "Not needed — connected over MCP."
-      : `You have ${tokenCount} API key${tokenCount === 1 ? "" : "s"}.`;
-
-  const items: { id: StepId; title: string; todo: ReactNode; summary: ReactNode; body: ReactNode }[] = [
-    {
-      id: "try",
-      title: "Talk to an agent",
-      todo: billing && onStarterCredit(billing)
-        ? <>Send it a message. It runs on <span className="font-mono">{billing.starterCreditModel ?? STARTER_MODEL}</span>, paid from your starter credit.</>
-        : "Send it a message. No code or setup needed.",
-      summary: <>You talked to an agent{preview && " in a session"} called <span className="font-mono">playground</span>.</>,
-      body: <Playground chat={chat} billing={billing} onContinue={() => goTo(done.key ? "code" : "key")} />,
-    },
-    {
-      id: "key",
-      title: "Create an API key",
-      todo: "Your code sends this key with every request. You'll see it once.",
-      summary: keyLine,
-      body: (
-        <CreateKey
-          count={tokenCount}
-          created={apiKey}
-          onCreated={token => {
-            setApiKey(token);
-            void onboarding.tokens.reload();
-          }}
-          onContinue={() => goTo("code")}
-          onUseMcp={() => { setCodeTab("mcp"); goTo("code"); }}
-        />
-      ),
-    },
-    {
-      id: "code",
-      title: "Call an agent from code or MCP",
-      todo: "Run a few lines from your terminal, or connect Claude Code or Codex over MCP.",
-      summary: !agent
-        ? "Your code ran an agent."
-        : fromCode
-          ? <>Your code ran <span className="font-mono">{agent.key}</span>.</>
-          : <>{preview ? "The latest run was in the session" : "Your agents have run, most recently"} <span className="font-mono">{agent.key}</span>.</>,
-      body: (
-        <CallFromCode
-          apiKey={apiKey} hasKeys={tokenCount > 0} done={done.code} agent={agent} fromCode={fromCode} billing={billing}
-          tab={codeTab} onTabChange={setCodeTab}
-        />
-      ),
-    },
-  ];
+  function skip() {
+    ensureView();
+    trackOnboarding({ type: "action", action: "skip" });
+    flushOnboardingEvents();
+    skipSetup();
+    navigate("");
+  }
+  const onRan = () => void onboarding.reload();
+  let screen: ReactNode;
+  if (step === "first") screen = <FirstScreen skip={skip} />;
+  else if (step === "where") screen = <WhereScreen />;
+  else if (isCodingTool(step) || isChatTool(step)) {
+    // "Build another" starts a new watch with its own run stream and follow-ups.
+    screen = <Handoff key={step} tool={step} onboarding={onboarding} onRan={onRan} />;
+  } else if (step === "website") screen = <FromWebsite onRan={onRan} />;
+  else if (step === "demo") screen = <Demo />;
+  else screen = <CodeSteps key={search} billing={billing} onboarding={onboarding} />;
 
   return (
-    <div className="flex flex-col gap-6">
-      {finished ? (
-        // CamelCool has no apostrophe of its own, so "You're set up" is the eyebrow, as on "Your agent is live".
-        <SetupBand eyebrow="YOU'RE SET UP" title="Every step is done">
-          Open a step to go through it again.
-        </SetupBand>
-      ) : (
-        <SetupBand eyebrow={index ? `GET STARTED · STEP ${index} OF 3` : "GET STARTED"} title="Run your first agent">
-          {preview ? SESSION_LINE : AGENT_LINE}
-        </SetupBand>
-      )}
+    // Keyed by screen, so each one starts at its own top and fades in.
+    <div key={step} className="animate-in fade-in flex flex-col gap-6 duration-200 motion-reduce:animate-none">
+      <FundingProvider billing={billing} admin={admin} reload={reloadBilling}>
+        <Visit ensureView={ensureView} />
+        <Suspense fallback={null}>{screen}</Suspense>
+      </FundingProvider>
+    </div>
+  );
+}
 
-      {onboarding.failed && <ErrorAlert error={loadError} title="Your progress didn't load" className="mb-0" />}
+// Before any screen's passive effects, after the shell has set progress in its layout effect.
+function Visit({ ensureView }: { ensureView: () => boolean }) {
+  useEffect(() => { ensureView(); }, [ensureView]);
+  return null;
+}
 
-      {!ready ? (
-        <div className="bg-card flex flex-col divide-y border" aria-busy="true">
-          {ORDER.map(id => (
-            <div key={id} className="flex items-start gap-3.5 px-4 py-4 sm:px-5">
-              <Skeleton className="size-6" />
-              <div className="flex flex-1 flex-col gap-2 pt-0.5">
-                <Skeleton className="h-4 w-48" />
-                <Skeleton className="h-3.5 w-72 max-w-full" />
-              </div>
-            </div>
-          ))}
-        </div>
-      ) : (
-        <Accordion value={open ?? []} onValueChange={value => openSteps(value as string[], "user")} className="bg-card border">
-          {items.map((item, at) => {
-            const state = done[item.id] ? "done" : item.id === current ? "current" : "later";
-            return (
-              <AccordionItem key={item.id} value={item.id} className="px-4 sm:px-5">
-                <AccordionTrigger className="py-4">
-                  <StepHeading n={at + 1} title={item.title} state={state} line={state === "done" ? item.summary : item.todo} />
-                </AccordionTrigger>
-                <AccordionContent className="pb-5 sm:pl-[38px]">{item.body}</AccordionContent>
-              </AccordionItem>
-            );
-          })}
-        </Accordion>
-      )}
+// ---- 1. Two doors
 
+function FirstScreen({ skip }: { skip: () => void }) {
+  useScreen("first");
+  function choose(build: boolean) {
+    chosePath();
+    trackOnboarding({ type: "choice", question: "first_choice", option: build ? "build" : "demo" });
+    goTo(build ? "where" : "demo");
+  }
+  return (
+    <>
+      <SetupBand eyebrow="GET STARTED" title="Let's get your first agent working">
+        camelRun runs AI agents in the cloud, each with its own computer, web access and files.
+      </SetupBand>
+      <div className="grid gap-3 sm:grid-cols-2">
+        <Door
+          primary
+          title="Build my first agent"
+          onClick={() => choose(true)}
+        >
+          Set one up for your own work, with help from the AI you already use.
+        </Door>
+        <Door title="Show me a demo" onClick={() => choose(false)}>
+          Skip building for now. Paste any website and watch an agent find what a visitor could trip on.
+        </Door>
+      </div>
       <div className="mt-2 flex flex-wrap items-center justify-between gap-x-6 gap-y-3">
-        {!finished && (
-          <button
-            type="button"
-            className="text-muted-foreground hover:text-foreground decoration-muted-foreground/40 hover:decoration-foreground focus-visible:ring-ring cursor-pointer text-[13px]/5 font-medium underline underline-offset-4 outline-none transition-colors focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-background"
-            onClick={() => {
-              if (ensureView()) trackOnboarding({ type: "action", action: "skip" });
-              flushOnboardingEvents();
-              skipSetup();
-              navigate("");
-            }}
-          >
-            Skip setup
-          </button>
-        )}
+        <button
+          type="button"
+          className={QUIET_LINK}
+          onClick={skip}
+        >
+          Skip setup
+        </button>
         <DocsLink page="quickstart" className="ml-auto" />
       </div>
-    </div>
+    </>
   );
 }
 
-/** A step's row: the numbered box (a check once done), the title, and one line: what to do, or what was done. */
-function StepHeading({ n, title, line, state }: { n: number; title: string; line: ReactNode; state: "done" | "current" | "later" }) {
+/** One of the two doors: the whole card is the button. The main one is ink. */
+function Door({ title, children, primary = false, onClick }: { title: string; children: ReactNode; primary?: boolean; onClick: () => void }) {
   return (
-    <span className="flex min-w-0 flex-1 items-start gap-3.5">
-      <span
+    <button
+      type="button"
+      onPointerEnter={() => !primary && void loadDemo()}
+      onFocus={() => !primary && void loadDemo()}
+      onClick={onClick}
+      className={cn(
+        "group/door focus-visible:ring-ring relative flex cursor-pointer flex-col justify-between gap-5 border p-5 sm:min-h-32 text-left outline-none transition-colors focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-background",
+        primary
+          ? "bg-primary text-primary-foreground border-primary hover:bg-primary/88"
+          : "bg-card hover:border-border-strong hover:bg-muted/40",
+      )}
+    >
+      <span className="flex flex-col gap-1.5">
+        <span className="pr-6 text-[15px]/[22px] font-semibold sm:pr-0">{title}</span>
+        <span className={cn("text-[13px]/5 text-pretty", primary ? "text-primary-foreground/70" : "text-muted-foreground")}>{children}</span>
+      </span>
+      <ArrowRight
         aria-hidden="true"
         className={cn(
-          "flex size-6 shrink-0 items-center justify-center border font-mono text-xs",
-          state === "done" && "border-foreground bg-foreground text-background",
-          state === "current" && "border-foreground",
-          state === "later" && "text-muted-foreground group-data-panel-open/accordion-trigger:border-foreground group-data-panel-open/accordion-trigger:text-foreground",
+          "size-4 self-end max-sm:absolute max-sm:top-[23px] max-sm:right-5 transition-transform duration-150 group-hover/door:translate-x-0.5 motion-reduce:transition-none",
+          primary ? "text-primary-foreground" : "text-muted-foreground group-hover/door:text-foreground",
         )}
-      >
-        {state === "done" ? <Check className="size-3.5" /> : n}
-      </span>
-      <span className="min-w-0">
-        <span
-          className={cn(
-            "block text-[15px]/6 font-semibold",
-            state === "later" && "text-muted-foreground group-data-panel-open/accordion-trigger:text-foreground",
-          )}
-        >
-          {title}
-          {state === "done" && <span className="sr-only"> (done)</span>}
-        </span>
-        <span className="text-muted-foreground block text-[13px]/5 font-normal">{line}</span>
-      </span>
-    </span>
+      />
+    </button>
   );
 }
 
-/**
- * Where to go once an agent runs from code: three quiet links, each with what it's for. No cards: one action leads.
- * Tools: the console turns on built-ins in the agent's Settings tab; MCP servers and tools that call your own API are
- * set from code (the Settings tab lists them under "Also connected"), so that line names where each kind is added.
- */
-const next = (agent?: AgentSummary, preview = false): { id: string; title: string; text: string; to: string; docs?: DocsPage }[] => [
-  {
-    id: "tools",
-    title: "Give it tools",
-    text: preview
-      ? "web search and other built-ins in its session's settings, or your own API and MCP servers from code"
-      : "web search and other built-ins in its Settings, or your own API and MCP servers from code",
-    to: agent ? `${preview ? "sessions" : "agents"}/${agent.id}/settings` : "agents",
-    docs: "tools",
-  },
-  { id: "channels", title: "Connect Telegram, Slack or email", text: "people message your agent where they already are", to: "integrations/channels" },
-  { id: "overview", title: "Watch it run", text: "what's running, what each run did, and what it cost", to: "overview" },
-];
+// ---- 2. Where do you use AI today?
 
-/**
- * The code step finished in this browser session: the band says the agent is live, the result row quotes what the code
- * ran with the page's one primary action, Open agent, and "Next" lists three ways on as plain links.
- */
-function SetupDone({ agent }: { agent?: AgentSummary }) {
-  const preview = usePreview();
-  const nextLink = (option: string) => trackOnboarding({ type: "action", action: "next_link", option });
+function WhereScreen() {
+  useScreen("where");
+  const tiles = AI_TOOLS.filter(tool => tool.id !== "none");
+  const none = AI_TOOLS.find(tool => tool.id === "none")!;
   return (
-    <div className="animate-in fade-in flex flex-col gap-6 duration-150 motion-reduce:animate-none">
-      <SetupBand eyebrow="YOU'RE SET UP" title="Your agent is live">
-        {preview ? "Its memory and files stay in the session" : "It keeps its memory and files"}, so the next run picks up where this one left off.
-      </SetupBand>
-      {agent && (
-        <div role="status" className="bg-card border px-4 py-4 sm:px-5">
-          <RunResult agent={agent} primary onOpen={() => nextLink("open_agent")} />
-        </div>
+    <>
+      <ScreenHeader back={{ step: "first", label: "Back" }} title="Where do you use AI today?">
+        Tap the one you use most.
+      </ScreenHeader>
+      <div className="grid gap-2 sm:grid-cols-3">
+        {tiles.map(tool => <ToolTile key={tool.id} tool={tool} />)}
+        <ToolTile tool={none} className="sm:col-span-3" />
+      </div>
+      <p className="text-muted-foreground mt-2 text-[13px]/5">
+        Just want an API key?{" "}
+        <button type="button" className={cn(QUIET_LINK, "text-foreground")} onPointerEnter={() => void loadCode()} onFocus={() => void loadCode()} onClick={() => goTo("code")}>Skip to code</button>
+      </p>
+    </>
+  );
+}
+
+function ToolTile({ tool, className }: { tool: (typeof AI_TOOLS)[number]; className?: string }) {
+  return (
+    <button
+      type="button"
+      onPointerEnter={() => void (tool.id === "none" ? loadWebsite() : loadHandoff())}
+      onFocus={() => void (tool.id === "none" ? loadWebsite() : loadHandoff())}
+      onClick={() => {
+        trackOnboarding({ type: "choice", question: "where_ai", option: tool.id === "none" ? "none" : toolId(tool.id) });
+        goTo(tool.step);
+      }}
+      className={cn(
+        "group/tile bg-card hover:border-border-strong hover:bg-muted/40 focus-visible:ring-ring flex h-14 cursor-pointer items-center gap-3 border px-4 text-left outline-none transition-colors focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-background",
+        className,
       )}
-      <section aria-labelledby="setup-next" className="flex flex-col gap-2">
-        <h2 id="setup-next" className="text-muted-foreground text-[13px]/5 font-medium">Next</h2>
-        <ul className="flex flex-col gap-2">
-          {next(agent, preview).map(item => (
-            <li key={item.title} className="text-sm/5 text-pretty">
-              <Link
-                to={item.to}
-                onClick={() => nextLink(item.id)}
-                className="text-foreground decoration-foreground/30 hover:decoration-foreground focus-visible:ring-ring font-medium underline underline-offset-4 outline-none transition-colors focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-background"
-              >
-                {item.title}
-              </Link>
-              <span className="text-muted-foreground">: {item.text}</span>
-              {/* The dot stays at the end of the line when the docs link wraps. */}
-              {item.docs && <><span aria-hidden="true" className="text-muted-foreground">{" ·"}</span> <DocsLink page={item.docs} className="align-top" /></>}
-            </li>
-          ))}
-        </ul>
-      </section>
-    </div>
+    >
+      <AiLogo tool={tool.id} className={cn(tool.id === "none" || tool.id === "other" ? "text-muted-foreground" : "text-foreground")} />
+      <span className="min-w-0 flex-1 text-sm/5 font-medium">{tool.name}</span>
+      {tool.id === "none" && <span className="text-muted-foreground text-[13px]/5 max-sm:hidden">We&apos;ll start from your website</span>}
+      <ChevronRight
+        aria-hidden="true"
+        className="text-muted-foreground size-4 shrink-0 opacity-0 transition-[opacity,transform] duration-150 group-hover/tile:translate-x-0.5 group-hover/tile:opacity-100 group-focus-visible/tile:opacity-100 motion-reduce:transition-none"
+      />
+    </button>
   );
 }

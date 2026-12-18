@@ -2,12 +2,12 @@ import { requireWarehouseTime } from "../warehouse-time";
 import { ApiError } from "../../api";
 import { SQL_MAX_LIMIT, SQL_MAX_QUERY_CHARS } from "../sql-limits";
 import { request } from "../adapter-request";
-import type { ConsoleApi } from "../adapter";
+import { messageBody, type ConsoleApi } from "../adapter";
 import { budgetDays } from "../budget-days";
 import type {
   Admission, AdmissionQuery, AttachedFile, AdmissionSummary, AdmissionSummaryQuery, Agent, Bounds, Budget, Coverage,
   Events, EventsQuery, Experiment, ExperimentDetail, ExperimentResults, Goal, GoalsQuery, History, HistoryQuery, InputAnswer,
-  Issue, Issues, IssuesQuery, Limits, Me, Message, Model, ModelsQuery, PendingInput, People, PeopleQuery, PersonDetail,
+  Issue, Issues, IssuesQuery, Limits, Me, Message, MessageOptions, Model, ModelsQuery, PendingInput, People, PeopleQuery, PersonDetail,
   RecordedRun, RecordedRuns, RecordedRunsQuery, Run, RunErrorsQuery, RunFilters, RunLookup, Runs, RunsQuery, RunsSummary,
   RunStepError, SessionDetail, SessionEvent, SessionHistory, SessionHistoryQuery, SessionQuery, SessionRun, SessionSchedule,
   SlotHistory, SlotHistoryQuery, SqlResult, SqlTable, Step, Steps, StepsQuery, SummaryEntry, SummaryQuery,
@@ -600,8 +600,8 @@ async function cancelRun(sessionId: string, runId: string) {
   return sessionRun(await request<Wire.RunRecord>(cancelPath(sessionId, runId), undefined, { method: "POST" }));
 }
 
-async function sendMessage(sessionId: string, text: string, files?: AttachedFile[]) {
-  const body: Wire.SendMessage = { prompt: text, wait: false, ...(files?.length && { files }) };
+async function sendMessage(sessionId: string, text: string, options?: MessageOptions | AttachedFile[]) {
+  const body: Wire.SendMessage = messageBody(text, options);
   return sessionRun(await request<Wire.RunRecord>(sessionPath(sessionId, "messages"), undefined, { body }));
 }
 

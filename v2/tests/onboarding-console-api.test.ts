@@ -19,10 +19,10 @@ async function passwordSignup(stack: Stack, jar: CookieJar, body: Record<string,
   return jar.take(await stack.ingress("/console/auth/signup", { method: "POST", ip, headers: CONSOLE, body: JSON.stringify(body) }));
 }
 
-function consoleCall(stack: Stack, jar: CookieJar, path: string, init: { method?: string; body?: unknown } = {}) {
+function consoleCall(stack: Stack, jar: CookieJar, path: string, init: { method?: string; body?: unknown; createOnly?: boolean } = {}) {
   return stack.ingress(`/console${path}`, {
     method: init.method ?? (init.body !== undefined ? "POST" : "GET"),
-    headers: { ...CONSOLE, Cookie: jar.header() },
+    headers: { ...CONSOLE, Cookie: jar.header(), ...(init.createOnly && { "If-None-Match": "*" }) },
     ...(init.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
   });
 }
@@ -118,6 +118,41 @@ test("onboarding: console and API sign-up for brand-new accounts through a first
     const again = await passwordSignup(stack, cookieJar(), { ...base, turnstileToken: TURNSTILE_PASS }, "203.0.113.12");
     assert.equal(again.status, 409);
     assert.equal((await json(again)).error.code, "email_exists");
+  });
+
+  await t.test("Get started: create a definition and its bound session once through the console, then read both through v3", async () => {
+    const jar = cookieJar();
+    const signup = await passwordSignup(stack, jar, {
+      email: "definition.signup@example.com", password: "a-long-enough-password", turnstileToken: TURNSTILE_PASS,
+    }, "203.0.113.61");
+    assert.equal(signup.status, 201);
+    const slug = "reading-list";
+    const config = {
+      model: "azure/gpt-6-luna", instructions: "Prepare a reading list.", builtins: ["files", "bash", "web_fetch", "web_search"],
+    };
+    const put = (path: string, body: unknown) => consoleCall(stack, jar, path, { method: "PUT", createOnly: true, body });
+    const definitionPath = `/v2/definitions/${slug}`;
+    const sessionPath = `/v2/agents/${slug}`;
+    assert.equal((await put(definitionPath, config)).status, 200);
+    const created = await put(sessionPath, { definition: slug });
+    assert.equal(created.status, 201);
+    const { id } = await json(created);
+    assert.match(id, /^agt_/);
+    assert.equal((await put(definitionPath, { ...config, instructions: "Replacement" })).status, 412);
+    assert.equal((await put(sessionPath, { instructions: "Replacement" })).status, 412);
+
+    const agents = await json(await consoleCall(stack, jar, "/v3/agents"));
+    const agent = agents.agents.find((row: { slug: string }) => row.slug === slug);
+    assert.ok(agent?.id);
+    assert.equal(agent.config.instructions, config.instructions);
+    const sessions = await json(await consoleCall(stack, jar, "/v3/sessions?order=recent&limit=12"));
+    const session = sessions.sessions.find((row: { id: string }) => row.id === id);
+    assert.equal(session.key, slug);
+    assert.equal(session.agent, slug);
+    assert.equal(session.agentId, agent.id);
+    const detail = await json(await consoleCall(stack, jar, `/v3/sessions/${id}`));
+    assert.equal(detail.agent, slug);
+    assert.equal(detail.instructions, config.instructions);
   });
 
   for (const provider of ["google", "github"] as const) {

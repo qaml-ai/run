@@ -85,7 +85,7 @@ const UsagePage = lazyNamed(() => import("@/pages/usage"), "UsagePage");
 const WebhooksPage = lazyNamed(() => import("@/pages/webhooks"), "WebhooksPage");
 const CredentialsPage = lazyNamed(() => import("@/pages/credential-store"), "CredentialsPage");
 
-/** While setup is open, unfinished steps refresh this often. Get started also polls every 3s while step 3 waits. */
+/** While setup is open, refresh missing setup inputs this often. */
 const SETUP_POLL_MS = 30_000;
 
 function Spinner() {
@@ -248,7 +248,7 @@ const shellColumns = (preview: boolean) => ({
 function Console({ me }: { me: Me }) {
   const preview = usePreview();
   const shell = shellColumns(preview);
-  setSetupAccount(me.tenantId);
+  setSetupAccount(me.tenantId, accountKey(me));
   setAgentIndexAccount(accountKey(me));
   const path = usePath();
   const search = useSearch();
@@ -314,11 +314,16 @@ function Console({ me }: { me: Me }) {
   const atHome = path === "";
   const opened = route.page === "start" || (atHome && !!startFrom(search));
   const onboarding = useOnboarding(
-    opened || !closed ? SETUP_POLL_MS : undefined,
-    opened || !closed,
+    agentIndex, SETUP_POLL_MS, opened || !closed,
   );
   const home = atHome ? homePage(search, { closed, ...onboarding }) : undefined;
   const starting = opened || home === "start";
+  useEffect(() => {
+    if (!onboarding.pending) return;
+    const controller = new AbortController();
+    void import("@/lib/setup-jobs").then(({ resumeJobs }) => resumeJobs(controller.signal, billing.reload)).catch(() => {});
+    return () => controller.abort();
+  }, [starting, search, onboarding.pending, billing.reload]);
   const showingHome = route.page === "home" && redirect === undefined && (!atHome || home === "overview");
   const account = nudgeAccount(me);
   const homeSearch = useHomeSearch(`${account}:${me.tenantId}`, preview, showingHome ? search : undefined);
@@ -349,7 +354,7 @@ function Console({ me }: { me: Me }) {
   if (redirect !== undefined || (atHome && !home)) return <Spinner />;
 
   const page = starting ? (
-    <GetStartedPage billing={billing.data} onboarding={onboarding} reloadBilling={billing.reload} />
+    <GetStartedPage admin={admin} billing={billing.data} onboarding={onboarding} reloadBilling={billing.reload} />
   ) : route.page === "home" ? (
     <HomePage team={me.name} />
   ) : route.page === "agents-next" ? (
@@ -405,7 +410,7 @@ function Console({ me }: { me: Me }) {
     current: starting ? undefined : route.nav,
     // While home is still Get started, Overview opens the real Overview at /overview.
     overviewTo: (closed ? "" : "overview") + homeSearch,
-    setup: !closed && onboarding.loaded ? onboarding.code : undefined,
+    setup: !closed && onboarding.loaded && !onboarding.complete,
     starting,
     preview,
     needsYou: preview ? undefined : attention,
@@ -437,12 +442,12 @@ function Console({ me }: { me: Me }) {
             <div className={shell.column}>
               <div className={cn("min-w-0", pageWidth(route, starting))}>
                 {/* Notices sit at the top of the page's own column, the same way on every page. Billing says it in its Credit
-                    panel; Get started, while step 1 is to do, says out of credit there, beside Send. */}
+                    panel; Get started shows its own notice beside paid actions. */}
                 {joined && <JoinedNotice team={teamLabel(me.team?.name)} onDismiss={() => setJoined(undefined)} />}
                 <BalanceAlert
                   billing={billing.data}
                   hide={route.page === "billing" && !starting}
-                  hideEmpty={starting && !onboarding.code[0].done}
+                  hideEmpty={starting}
                   canAddCredit={admin}
                 />
                 {/* One notice at a time: out of credit already says Add credit, and Billing explains why auto top-up is off.

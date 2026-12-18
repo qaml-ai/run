@@ -613,13 +613,13 @@ GROUP BY tenant, client, tool, detail ORDER BY tenant, calls DESC LIMIT 200
 ## Get started onboarding
 
 The console batches up to 20 events per `POST /v2/onboarding/events`. The Worker writes one `onboarding_event`
-point per event to `camelrun_runs_prod` (`worker/src/onboarding-analytics.ts`). The current flow is `get_started_v1`.
+point per event to `camelrun_runs_prod` (`worker/src/onboarding-analytics.ts`). The current flow is `get_started_v2`.
 
 | Column | `onboarding_event` |
 | --- | --- |
 | `index1`, `blob2` | tenant ID from authentication |
 | `blob3` | member account ID from authentication, `""` for a personal key |
-| `blob4` | visit, a fresh random ID per console page load |
+| `blob4` | visit, a fresh random ID on page load or re-entry after leaving the guide |
 | `blob5` | type (`view`, `step_open`, `step_done`, `choice`, `text`, `action`) |
 | `blob6` | target ID of the screen, step, question or action |
 | `blob7` | option ID, e.g. `home`, `curl` or an error code, else `""` |
@@ -627,7 +627,7 @@ point per event to `camelrun_runs_prod` (`worker/src/onboarding-analytics.ts`). 
 | `double1` | ms from tenant creation to receipt of the batch on the server, `-1` if unknown |
 | `double12` | numeric value (answer length or message ordinal), rounded and clamped to 0–1,000,000, default 0 |
 | `double13` | client ms since the visit's first event, clamped to 0–7 days, default 0 |
-| `double14` | progress at the event, `-1` if unknown. In v1, the number of steps done (0–3) |
+| `double14` | progress at the event, `-1` if unknown. In v2, 0 viewed, 1 chose a path, 2 agent exists, 3 first job completed |
 
 Use fixed IDs only. Flow, target and option allow lowercase ASCII letters, digits and underscores. Flow and
 target start with a letter, option with a letter or digit. Never use a prompt, answer, name, email address,
@@ -635,113 +635,216 @@ key, snippet or error message as an ID. A single lowercase word can still match 
 pass its ID to `trackOnboarding` and `setOnboardingProgress` in `console/web/lib/onboarding-events.ts`. Send
 one `view` per screen, a `choice` with the question and option IDs for a pick, and only the length for text.
 
-```ts
-const flow = "get_started_v2";
-setOnboardingProgress(0, flow);
-trackOnboarding({ type: "view", screen: "welcome" }, flow);
-trackOnboarding({ type: "choice", question: "where_ai", option: "claude_code" }, flow);
-trackOnboarding({ type: "text", question: "goal", length: answer.length }, flow);
-```
+The entry view (`get_started`) records `home`, `start` or `start_code`. Screens are `first`, `where`,
+`handoff`, `website`, `suggestions`, `demo`, `code` and `setup_done`. Steps opened are `connect`, `prompt`,
+`website`, `suggestions`, `demo`, `key` and `code`. Tool IDs use underscores, e.g. `claude_code`.
 
-The shell reports `step_done` once per browser per account while setup is enabled, even on other console pages.
-It skips accounts with a non-playground agent older than a day. A step observed becoming done is `live`. If
-an account finishes with the console closed, its next eligible console visit reports it as `load`. Blocked
-storage remembers reports only until reload. Delivery is best effort: a batch that fails is lost. Switching team
-sends what the page queued and stops recording on that page, so nothing lands on the new team.
+The shell reports `step_done` once per browser, account scope and flow, including on other console pages.
+It skips established accounts. `path_chosen` records `load` or `live`. `agent_arrived` and `first_job`
+record the origin when known. Only a successful attributed run on a user-built session counts for `first_job`.
+Blocked storage remembers reports until reload. Failed batches are lost. Changing teams stops recording.
 
-`step_done` `code` is the checklist's code step, which counts an agent changed after it was created as having run.
-The firmer signal is a separate point, `first_api_key_run`, written by the Worker once per account ever, when the
-account's setup marker `first_api_key_run_at` is set (`recordFirstApiKeyRun`): the first run request with the
-account's own API key or an agent token (not the console's sign-in key) that passes authorization, before the run
-itself is validated and started. `index1`/`blob2` the tenant, `blob3` `credential:api_key` or `credential:agent_token`,
-`double1` ms since the tenant was created (`-1` if unknown). Runs from Claude Code, Codex or ChatGPT over Hosted MCP
-are not in it: read them from the `mcp_request` points (`blob4 = 'tools/call'`, `blob7 = 'oauth'`, `blob6` the tool).
+`first_api_key_run` remains an independent Worker signal, once per account when the first request with a
+personal API key or agent token passes authorization, before run validation. It excludes the console sign-in
+key and Hosted MCP. `index1`/`blob2` identify the tenant, `blob3` is `credential:api_key` or
+`credential:agent_token` and `double1` is ms since creation (`-1` if unknown).
 
-The queries below count the tenants they observe, each once, and use `SUM(_sample_interval)` only for event totals.
-`max_sample_interval` is a sampling indicator: above `1`, Analytics Engine dropped rows and the tenant counts can be
-low. At `1`, the surviving rows were not sampled, though a tenant whose rows were all dropped would be missing.
+Each query counts observed tenants once per group. Only event totals use `sum(_sample_interval)`.
+Check `max_sample_interval` in every result. Above 1, sampling can hide a sign-up, step or outcome.
+Even a value of 1 cannot rule out tenants whose points were all dropped.
+Analytics Engine allows one subquery level and requires both branches of if() to share a type (write 0.0 beside a Double).
+Analytics Engine accepts only one subquery level. Keep tenant aggregates in the inner query and
+compute cohort eligibility and the number of distinct run days in the outer query.
 
-**Funnel over 30 days.** New accounts only: tenants whose first event in the window came within 7 days of sign-up
-(events with an unknown age are kept when another event dates the tenant), with known progress. `tenants` is anyone
-with a `get_started_v1` event, `viewed` those who saw the Get started page (a step can also be reported from another
-console page), `one_done` to `three_done` how many checklist steps were done in any order, `ran_from_code` those with
-a `first_api_key_run`. Skips can overlap completions. Each drop percentage uses the preceding stage as its
-denominator and is 0 for an empty stage.
+### Get started v2 funnel (30d)
+
+Count tenants whose first dated v2 event in the window was within seven days of sign-up. Milestones can
+arrive from other console pages. Drops use the preceding progress level. A skip can overlap any stage.
 
 ```sql
-SELECT count() AS tenants, countIf(viewed = 1) AS viewed, countIf(reached >= 1) AS one_done,
-  countIf(reached >= 2) AS two_done, countIf(reached >= 3) AS three_done,
-  countIf(ran_from_code = 1) AS ran_from_code, countIf(did_skip = 1) AS skipped,
-  if(count() > 0, 100.0 * countIf(reached < 1) / count(), 0) AS drop_before_one_pct,
-  if(countIf(reached >= 1) > 0, 100.0 * countIf(reached = 1) / countIf(reached >= 1), 0) AS drop_after_one_pct,
-  if(countIf(reached >= 2) > 0, 100.0 * countIf(reached = 2) / countIf(reached >= 2), 0) AS drop_after_two_pct,
+SELECT count() AS tenants, countIf(viewed = 1) AS viewed,
+  countIf(reached >= 1) AS chose_path, countIf(reached >= 2) AS agent_arrived,
+  countIf(reached >= 3) AS first_job, countIf(did_skip = 1) AS skipped,
+  if(count() > 0, 100.0 * countIf(reached < 1) / count(), 0.0) AS drop_before_path_pct,
+  if(countIf(reached >= 1) > 0, 100.0 * countIf(reached = 1) / countIf(reached >= 1), 0.0) AS drop_before_agent_pct,
+  if(countIf(reached >= 2) > 0, 100.0 * countIf(reached = 2) / countIf(reached >= 2), 0.0) AS drop_before_job_pct,
   max(w) AS max_sample_interval
 FROM (
-  SELECT index1, max(_sample_interval) AS w,
-    max(if(blob1 = 'onboarding_event', double14, -1)) AS reached,
-    max(if(blob1 = 'onboarding_event' AND blob5 = 'view' AND blob6 = 'get_started', 1, 0)) AS viewed,
-    max(if(blob1 = 'onboarding_event' AND blob5 = 'action' AND blob6 = 'skip', 1, 0)) AS did_skip,
-    max(if(blob1 = 'first_api_key_run', 1, 0)) AS ran_from_code,
-    min(if(double1 >= 0, double1, 604800000)) AS first_ms
+  SELECT index1, max(_sample_interval) AS w, max(double14) AS reached,
+    max(if(blob5 = 'view' AND blob6 = 'get_started', 1, 0)) AS viewed,
+    max(if(blob5 = 'action' AND blob6 = 'skip', 1, 0)) AS did_skip,
+    min(if(double1 >= 0, double1, 604800000.0)) AS first_ms
   FROM camelrun_runs_prod
   WHERE timestamp >= NOW() - INTERVAL '30' DAY
-    AND ((blob1 = 'onboarding_event' AND blob9 = 'get_started_v1') OR blob1 = 'first_api_key_run')
+    AND blob1 = 'onboarding_event' AND blob9 = 'get_started_v2'
   GROUP BY index1
   HAVING first_ms < 604800000 AND reached >= 0
 )
 LIMIT 1
 ```
 
-**Steps opened and completed.** A tenant can finish `try`, `key` or `code` without opening that step in the window.
-For example, a run over MCP can complete the key step too.
+### Get started v2 screens and steps (30d)
+
+Count each tenant once per screen, step or milestone and option. A tenant can open several steps.
+The `step_done` IDs describe progress across paths, so they differ from the `step_open` IDs.
 
 ```sql
-SELECT step, countIf(opened_step = 1) AS opened, countIf(done_step = 1) AS done,
-  countIf(done_step = 1 AND opened_step = 0) AS done_without_opening, max(w) AS max_sample_interval
+SELECT event_type, target_id, option_id, count() AS tenants, max(w) AS max_sample_interval
 FROM (
-  SELECT index1, blob6 AS step, max(_sample_interval) AS w,
-    max(if(blob5 = 'step_open', 1, 0)) AS opened_step, max(if(blob5 = 'step_done', 1, 0)) AS done_step
+  SELECT index1, blob5 AS event_type, blob6 AS target_id, blob7 AS option_id, max(_sample_interval) AS w
   FROM camelrun_runs_prod
   WHERE timestamp >= NOW() - INTERVAL '30' DAY
-    AND blob1 = 'onboarding_event' AND blob9 = 'get_started_v1' AND blob5 IN ('step_open', 'step_done')
-  GROUP BY index1, step
+    AND blob1 = 'onboarding_event' AND blob9 = 'get_started_v2'
+    AND blob5 IN ('view', 'step_open', 'step_done')
+  GROUP BY index1, event_type, target_id, option_id
 )
-GROUP BY step ORDER BY opened DESC LIMIT 20
+GROUP BY event_type, target_id, option_id ORDER BY event_type, tenants DESC LIMIT 100
 ```
 
-**What people do.** Each action and option: how many tenants did it, and how many times in all. `leave` marks a
-navigation or page close, including after a successful setup.
+### Get started v2 actions and choices (30d)
+
+Count tenants and total events by option. Split suggestion picks by position. A `leave` can follow success.
 
 ```sql
-SELECT action_id, option_id, count() AS tenants, sum(event_count) AS events
+SELECT event_type, target_id, option_id, position_id, count() AS tenants,
+  sum(event_count) AS events, max(w) AS max_sample_interval
 FROM (
-  SELECT index1, blob6 AS action_id, blob7 AS option_id, sum(_sample_interval) AS event_count
+  SELECT index1, blob5 AS event_type, blob6 AS target_id, blob7 AS option_id,
+    if(blob6 = 'suggestion_picked', double12, 0.0) AS position_id,
+    sum(_sample_interval) AS event_count, max(_sample_interval) AS w
   FROM camelrun_runs_prod
   WHERE timestamp >= NOW() - INTERVAL '30' DAY
-    AND blob1 = 'onboarding_event' AND blob9 = 'get_started_v1' AND blob5 = 'action'
-  GROUP BY index1, action_id, option_id
+    AND blob1 = 'onboarding_event' AND blob9 = 'get_started_v2'
+    AND blob5 IN ('action', 'choice', 'text')
+  GROUP BY index1, event_type, target_id, option_id, position_id
 )
-GROUP BY action_id, option_id ORDER BY tenants DESC, events DESC LIMIT 100
+GROUP BY event_type, target_id, option_id, position_id ORDER BY tenants DESC, events DESC LIMIT 100
 ```
 
-**Minutes from sign-up to each step.** The earliest observed completion per tenant and step, across browsers, and the
-first run from code. A `load` can include time spent away from the console. Each tenant weighs its largest sampling
-interval, which is 1 unless Analytics Engine sampled.
+### Minutes from sign-up to Get started v2 milestones (30d)
+
+Use the earliest observed completion per tenant and milestone across browsers. Each tenant has weight one.
+A milestone first observed on load may include time away from the console.
 
 ```sql
-SELECT step, count() AS tenants, quantileExactWeighted(0.5)(minutes, w) AS p50_minutes,
-  quantileExactWeighted(0.9)(minutes, w) AS p90_minutes
+SELECT milestone, count() AS tenants, quantileExactWeighted(0.5)(minutes, unit_weight) AS p50_minutes,
+  quantileExactWeighted(0.9)(minutes, unit_weight) AS p90_minutes, max(w) AS max_sample_interval
 FROM (
-  SELECT index1, if(blob1 = 'first_api_key_run', 'first_api_key_run', blob6) AS step,
-    max(_sample_interval) AS w, min(double1 / 60000) AS minutes
+  SELECT index1, blob6 AS milestone, min(double1 / 60000) AS minutes,
+    toUInt32(1) AS unit_weight, max(_sample_interval) AS w
   FROM camelrun_runs_prod
   WHERE timestamp >= NOW() - INTERVAL '30' DAY AND double1 >= 0
-    AND ((blob1 = 'onboarding_event' AND blob9 = 'get_started_v1' AND blob5 = 'step_done'
-        AND blob6 IN ('try', 'key', 'code'))
-      OR blob1 = 'first_api_key_run')
-  GROUP BY index1, step
+    AND blob1 = 'onboarding_event' AND blob9 = 'get_started_v2' AND blob5 = 'step_done'
+    AND blob6 IN ('path_chosen', 'agent_arrived', 'first_job')
+  GROUP BY index1, milestone
 )
-GROUP BY step ORDER BY step LIMIT 20
+GROUP BY milestone ORDER BY milestone LIMIT 3
+```
+
+### Conversion by UTC sign-up day (30d)
+
+Both conversion queries start with `account_signed_up` points in the last 30 days, regardless of flow or
+console use. They use the first observed event of each kind for a new tenant. Times are UTC receipt times
+to the second. Windows include sign-up and exclude the exact 24-hour or seven-day boundary. Each percentage
+uses tenants old enough for the full window. Ignore the seven-day percentage when `tenants_7d` is zero.
+The last eligible day can be partial. Token issuance includes refresh grants. MCP counts any `tools/call`
+request, including unsuccessful calls. Helper runs (site reader, sentence writer and demo guide) count as
+completed runs. The in-flow `first_job` milestone is the stricter v2 signal.
+
+Seven elapsed days can touch eight UTC dates. Taking the UTC day number modulo eight (`bitAnd` with 7)
+gives each of those dates a different slot. For each new tenant retain the earliest completion in each
+slot and count only slots inside the window. Later dates cannot displace earlier completions. The sentinel
+4102444800 is 2100-01-01 UTC. This assumes tenant activity starts at sign-up.
+
+```sql
+SELECT formatDateTime(toDateTime(signup_s), '%Y-%m-%d', 'Etc/UTC') AS cohort,
+  count() AS tenants_24h,
+  100.0 * countIf(ran_s >= signup_s AND ran_s < signup_s + 86400) / count() AS completed_24h_pct,
+  100.0 * countIf(token_s >= signup_s AND token_s < signup_s + 86400) / count() AS oauth_24h_pct,
+  100.0 * countIf(call_s >= signup_s AND call_s < signup_s + 86400) / count() AS mcp_call_24h_pct,
+  countIf(signup_s + 604800 <= toUnixTimestamp(now())) AS tenants_7d,
+  if(countIf(signup_s + 604800 <= toUnixTimestamp(now())) > 0,
+    100.0 * countIf(signup_s + 604800 <= toUnixTimestamp(now()) AND (
+      if(d0 >= signup_s AND d0 < signup_s + 604800, 1, 0) +
+      if(d1 >= signup_s AND d1 < signup_s + 604800, 1, 0) +
+      if(d2 >= signup_s AND d2 < signup_s + 604800, 1, 0) +
+      if(d3 >= signup_s AND d3 < signup_s + 604800, 1, 0) +
+      if(d4 >= signup_s AND d4 < signup_s + 604800, 1, 0) +
+      if(d5 >= signup_s AND d5 < signup_s + 604800, 1, 0) +
+      if(d6 >= signup_s AND d6 < signup_s + 604800, 1, 0) +
+      if(d7 >= signup_s AND d7 < signup_s + 604800, 1, 0)
+    ) >= 2) / countIf(signup_s + 604800 <= toUnixTimestamp(now())), 0.0) AS two_run_days_7d_pct,
+  max(w) AS max_sample_interval
+FROM (
+  SELECT index1, max(_sample_interval) AS w,
+    min(if(blob1 = 'account_signed_up', toUnixTimestamp(timestamp), 4102444800)) AS signup_s,
+    min(if(blob1 = 'run_completed', toUnixTimestamp(timestamp), 4102444800)) AS ran_s,
+    min(if(blob1 = 'oauth_token_issued', toUnixTimestamp(timestamp), 4102444800)) AS token_s,
+    min(if(blob1 = 'mcp_request', toUnixTimestamp(timestamp), 4102444800)) AS call_s,
+    min(if(blob1 = 'run_completed' AND bitAnd(intDiv(toUnixTimestamp(timestamp), 86400), 7) = 0, toUnixTimestamp(timestamp), 4102444800)) AS d0,
+    min(if(blob1 = 'run_completed' AND bitAnd(intDiv(toUnixTimestamp(timestamp), 86400), 7) = 1, toUnixTimestamp(timestamp), 4102444800)) AS d1,
+    min(if(blob1 = 'run_completed' AND bitAnd(intDiv(toUnixTimestamp(timestamp), 86400), 7) = 2, toUnixTimestamp(timestamp), 4102444800)) AS d2,
+    min(if(blob1 = 'run_completed' AND bitAnd(intDiv(toUnixTimestamp(timestamp), 86400), 7) = 3, toUnixTimestamp(timestamp), 4102444800)) AS d3,
+    min(if(blob1 = 'run_completed' AND bitAnd(intDiv(toUnixTimestamp(timestamp), 86400), 7) = 4, toUnixTimestamp(timestamp), 4102444800)) AS d4,
+    min(if(blob1 = 'run_completed' AND bitAnd(intDiv(toUnixTimestamp(timestamp), 86400), 7) = 5, toUnixTimestamp(timestamp), 4102444800)) AS d5,
+    min(if(blob1 = 'run_completed' AND bitAnd(intDiv(toUnixTimestamp(timestamp), 86400), 7) = 6, toUnixTimestamp(timestamp), 4102444800)) AS d6,
+    min(if(blob1 = 'run_completed' AND bitAnd(intDiv(toUnixTimestamp(timestamp), 86400), 7) = 7, toUnixTimestamp(timestamp), 4102444800)) AS d7
+  FROM camelrun_runs_prod
+  WHERE timestamp >= NOW() - INTERVAL '30' DAY AND index1 != ''
+    AND (blob1 IN ('account_signed_up', 'run_completed', 'oauth_token_issued')
+      OR (blob1 = 'mcp_request' AND blob4 = 'tools/call'))
+  GROUP BY index1
+  HAVING signup_s + 86400 <= toUnixTimestamp(now())
+)
+GROUP BY cohort ORDER BY cohort LIMIT 32
+```
+
+### Conversion before and after a UTC sign-up cutoff (30d)
+
+Replace the single example timestamp with the UTC rollout time. Sign-ups at the cutoff belong to `after`.
+The same maturity and sampling caveats apply to both groups.
+
+```sql
+SELECT if(signup_s < toUnixTimestamp(toDateTime('2026-12-18 00:00:00', 'Etc/UTC')), 'before', 'after') AS cohort,
+  count() AS tenants_24h,
+  100.0 * countIf(ran_s >= signup_s AND ran_s < signup_s + 86400) / count() AS completed_24h_pct,
+  100.0 * countIf(token_s >= signup_s AND token_s < signup_s + 86400) / count() AS oauth_24h_pct,
+  100.0 * countIf(call_s >= signup_s AND call_s < signup_s + 86400) / count() AS mcp_call_24h_pct,
+  countIf(signup_s + 604800 <= toUnixTimestamp(now())) AS tenants_7d,
+  if(countIf(signup_s + 604800 <= toUnixTimestamp(now())) > 0,
+    100.0 * countIf(signup_s + 604800 <= toUnixTimestamp(now()) AND (
+      if(d0 >= signup_s AND d0 < signup_s + 604800, 1, 0) +
+      if(d1 >= signup_s AND d1 < signup_s + 604800, 1, 0) +
+      if(d2 >= signup_s AND d2 < signup_s + 604800, 1, 0) +
+      if(d3 >= signup_s AND d3 < signup_s + 604800, 1, 0) +
+      if(d4 >= signup_s AND d4 < signup_s + 604800, 1, 0) +
+      if(d5 >= signup_s AND d5 < signup_s + 604800, 1, 0) +
+      if(d6 >= signup_s AND d6 < signup_s + 604800, 1, 0) +
+      if(d7 >= signup_s AND d7 < signup_s + 604800, 1, 0)
+    ) >= 2) / countIf(signup_s + 604800 <= toUnixTimestamp(now())), 0.0) AS two_run_days_7d_pct,
+  max(w) AS max_sample_interval
+FROM (
+  SELECT index1, max(_sample_interval) AS w,
+    min(if(blob1 = 'account_signed_up', toUnixTimestamp(timestamp), 4102444800)) AS signup_s,
+    min(if(blob1 = 'run_completed', toUnixTimestamp(timestamp), 4102444800)) AS ran_s,
+    min(if(blob1 = 'oauth_token_issued', toUnixTimestamp(timestamp), 4102444800)) AS token_s,
+    min(if(blob1 = 'mcp_request', toUnixTimestamp(timestamp), 4102444800)) AS call_s,
+    min(if(blob1 = 'run_completed' AND bitAnd(intDiv(toUnixTimestamp(timestamp), 86400), 7) = 0, toUnixTimestamp(timestamp), 4102444800)) AS d0,
+    min(if(blob1 = 'run_completed' AND bitAnd(intDiv(toUnixTimestamp(timestamp), 86400), 7) = 1, toUnixTimestamp(timestamp), 4102444800)) AS d1,
+    min(if(blob1 = 'run_completed' AND bitAnd(intDiv(toUnixTimestamp(timestamp), 86400), 7) = 2, toUnixTimestamp(timestamp), 4102444800)) AS d2,
+    min(if(blob1 = 'run_completed' AND bitAnd(intDiv(toUnixTimestamp(timestamp), 86400), 7) = 3, toUnixTimestamp(timestamp), 4102444800)) AS d3,
+    min(if(blob1 = 'run_completed' AND bitAnd(intDiv(toUnixTimestamp(timestamp), 86400), 7) = 4, toUnixTimestamp(timestamp), 4102444800)) AS d4,
+    min(if(blob1 = 'run_completed' AND bitAnd(intDiv(toUnixTimestamp(timestamp), 86400), 7) = 5, toUnixTimestamp(timestamp), 4102444800)) AS d5,
+    min(if(blob1 = 'run_completed' AND bitAnd(intDiv(toUnixTimestamp(timestamp), 86400), 7) = 6, toUnixTimestamp(timestamp), 4102444800)) AS d6,
+    min(if(blob1 = 'run_completed' AND bitAnd(intDiv(toUnixTimestamp(timestamp), 86400), 7) = 7, toUnixTimestamp(timestamp), 4102444800)) AS d7
+  FROM camelrun_runs_prod
+  WHERE timestamp >= NOW() - INTERVAL '30' DAY AND index1 != ''
+    AND (blob1 IN ('account_signed_up', 'run_completed', 'oauth_token_issued')
+      OR (blob1 = 'mcp_request' AND blob4 = 'tools/call'))
+  GROUP BY index1
+  HAVING signup_s + 86400 <= toUnixTimestamp(now())
+)
+GROUP BY cohort ORDER BY cohort LIMIT 32
 ```
 
 ## Vendor facade requests

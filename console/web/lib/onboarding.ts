@@ -1,7 +1,9 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { pollWhileVisible, useApi, type AgentSummary, type ApiToken, type UsageResponse } from "@/lib/api";
-import { trackOnboarding } from "./onboarding-events";
-import { GET_STARTED_FLOW, onboardingEventsEnabled, onboardingProgress } from "./onboarding-progress";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { pollWhileVisible, useApi, type AgentSummary, type ApiToken } from "@/lib/api";
+import type { AgentIndexState } from "./agent-index";
+import { isHelper, setSetupScope, setupScope, useSetupRuns } from "./setup-runs";
+import { setOnboardingProgress, trackOnboarding } from "./onboarding-events";
+import { GET_STARTED_FLOW, onboardingEventsEnabled } from "./onboarding-progress";
 
 export type Start = "code";
 
@@ -27,7 +29,7 @@ export const agentHasRun = (agent: AgentSummary) => !!agent.running || agent.upd
 export function codeAgent(agents?: AgentSummary[]): AgentSummary | undefined {
   let latest: AgentSummary | undefined;
   for (const agent of agents ?? []) {
-    if (agent.key === PLAYGROUND_KEY || !agentHasRun(agent)) continue;
+    if (agent.key === PLAYGROUND_KEY || isHelper(agent.id) || !agentHasRun(agent)) continue;
     if (agent.key === FIRST_AGENT_KEY) return agent;
     if (!latest || agent.updatedAt > latest.updatedAt) latest = agent;
   }
@@ -38,13 +40,7 @@ export const SETUP_ESTABLISHED_MS = 24 * 60 * 60 * 1000;
 
 /** An account with an agent of its own older than a day goes straight to Overview. Usage covers only 90 days. */
 export function established(agents?: AgentSummary[], now = Date.now()): boolean {
-  return !!agents?.some(agent => agent.key !== PLAYGROUND_KEY && now - agent.createdAt > SETUP_ESTABLISHED_MS);
-}
-
-export interface Step {
-  id: string;
-  label: string;
-  done: boolean;
+  return !!agents?.some(agent => !isHelper(agent.id) && agent.key !== PLAYGROUND_KEY && now - agent.createdAt > SETUP_ESTABLISHED_MS);
 }
 
 export function isSessionToken(token: ApiToken): boolean {
@@ -55,79 +51,39 @@ export function userTokens(tokens?: ApiToken[]): ApiToken[] {
   return (tokens ?? []).filter(token => !isSessionToken(token));
 }
 
-export function codeSteps({
-  tokens,
-  agents,
-  usage,
-}: {
-  tokens?: ApiToken[];
-  agents?: AgentSummary[];
-  usage?: UsageResponse;
-}): Step[] {
-  const ran = (usage?.days ?? []).some(row => (!row.kind || row.kind === "turn") && row.responses > 0);
-  const codeDone = ran && !!agents?.some(agent => agent.key !== PLAYGROUND_KEY && agentHasRun(agent));
-  // Labels are the sidebar card's "Next: …", short enough not to truncate there.
-  return [
-    { id: "try", label: "Talk to an agent", done: !!agents?.length && ran },
-    { id: "key", label: "Create an API key", done: userTokens(tokens).length > 0 || codeDone },
-    { id: "code", label: "Call it from code", done: codeDone },
-  ];
-}
+type Index = Pick<AgentIndexState, "agents" | "error"> & { reload(): Promise<void> };
 
-export const complete = (steps: Step[]) => steps.every(step => step.done);
-
-/**
- * The Get started checklist, from the account's real state. `enabled: false` fetches nothing
- * (setup was skipped or finished, and Get started isn't open).
- */
-export function useOnboarding(poll?: number, enabled = true) {
+/** The shell owns the session index. Only an attributed successful first job completes setup. */
+export function useOnboarding(index: Index, poll = 0, enabled = true) {
+  const progress = useSetupRuns();
   const tokens = useApi<{ tokens: ApiToken[] }>(enabled ? "/v2/tokens" : undefined);
-  const agents = useApi<{ agents: AgentSummary[] }>(enabled ? "/v2/agents" : undefined);
-  const usage = useApi<UsageResponse>(enabled ? "/v2/usage?days=90" : undefined);
   const tokenList = tokens.data?.tokens;
-  const agentList = agents.data?.agents;
-  const code = useMemo(() => codeSteps({ tokens: tokenList, agents: agentList, usage: usage.data }), [tokenList, agentList, usage.data]);
-  const [tryStep, keyStep, codeStep] = code;
-  const needsTokens = !tokenList || !keyStep.done;
-  const needsRun = !agentList || !usage.data || !tryStep.done || !codeStep.done;
+  const agentList = index.agents;
+  const loaded = !!tokenList && !!agentList;
+  const failed = !loaded && !!(tokens.error || index.error);
+  const old = loaded && established(agentList);
+  const complete = !!progress.success;
+  const needsTokens = !tokenList || (!complete && !userTokens(tokenList).length);
   usePoll(() => {
     if (needsTokens) void tokens.reload();
-    if (needsRun) {
-      void agents.reload();
-      void usage.reload();
-    }
-  }, poll ?? 0, enabled && !!poll && (needsTokens || needsRun));
-  const loaded = !!tokenList && !!agentList && !!usage.data;
-  const failed = !loaded && !!(tokens.error || agents.error || usage.error);
-  const old = loaded && established(agentList);
-  // The shell's progress must be current before the page's view and step-open effects run.
+    if (!agentList) void index.reload();
+  }, poll, enabled && !!poll && (needsTokens || !agentList));
+
+  // Snapshot before child view effects, including restored milestones and changes on other pages.
+  const reached = complete ? 3 : progress.arrived ? 2 : progress.chosen ? 1 : 0;
   useLayoutEffect(() => {
-    if (!enabled || !loaded || !onboardingEventsEnabled()) return;
-    const done = code.filter(step => step.done);
-    onboardingProgress.set(GET_STARTED_FLOW, done.length);
-    if (!old) reportProgress(done);
-  }, [enabled, loaded, old, code]);
+    if (!enabled || !onboardingEventsEnabled()) return;
+    setOnboardingProgress(reached);
+    if (loaded && !old) reportProgress(reached, progress);
+  }, [enabled, loaded, old, progress, reached, tokenList, agentList]);
   useEffect(() => {
     if (old) finishSetup();
   }, [old]);
 
-  // The code step went from waiting to done while this console was open: that run is the "Your agent is live" moment.
-  // Remembered for this browser session, so a reload keeps it and a later visit sees the plain finished steps.
-  const codeDone = codeStep.done;
-  const sawWaiting = useRef(false);
-  const live = loaded && codeDone && (sawWaiting.current || setupLiveHere());
-  useEffect(() => {
-    if (!loaded) return;
-    if (!codeDone) sawWaiting.current = true;
-    else if (sawWaiting.current) markSetupLive();
-  }, [loaded, codeDone]);
-
-  const { reload: reloadTokens } = tokens, { reload: reloadAgents } = agents, { reload: reloadUsage } = usage;
-  const reload = useCallback(
-    async () => void (await Promise.all([reloadTokens(), reloadAgents(), reloadUsage()])),
-    [reloadTokens, reloadAgents, reloadUsage],
-  );
-  return { tokens, agents, usage, tokenList, agentList, code, loaded, failed, established: old, complete: loaded && complete(code), live, reload };
+  const reload = useCallback(async () => {
+    await Promise.all([tokens.reload(), index.reload()]);
+  }, [tokens.reload, index.reload]);
+  return { pending: progress.pending.length, tokens, tokenList, agentList, loaded, failed, established: old, complete: loaded && complete, reload };
 }
 
 /**
@@ -144,7 +100,7 @@ export function homePage(
   return setup.complete ? "overview" : "start";
 }
 
-/** Get started uses this to refresh its steps every 3s while step 3 waits for a run. */
+/** Refresh only missing setup inputs while the console is visible. */
 export function usePoll(callback: () => unknown, ms: number, enabled: boolean) {
   const latest = useRef(callback);
   useEffect(() => {
@@ -166,35 +122,33 @@ const reported = new Map<string, Set<string>>();
 let account = "";
 
 /** The shell names the signed-in account, so a skip on a shared browser applies to that account only. */
-export function setSetupAccount(id: string) {
+export function setSetupAccount(id: string, scope = id) {
+  setSetupScope(scope);
   account = id;
 }
 
 const storageKey = () => `camelrun:setup:${account}`;
 
 /** First observation on this page load, including when no steps are done yet, distinguishes load from live. */
-function reportProgress(done: Step[]) {
-  const key = `camelrun:setup-reported:${account}`;
-  const option = reported.has(key) ? "live" : "load";
+function reportProgress(reached: number, progress: ReturnType<typeof useSetupRuns>) {
+  const key = `camelrun:setup-reported:${GET_STARTED_FLOW}:${setupScope()}`;
+  const observation = reported.has(key) ? "live" : "load";
   const seen = reported.get(key) ?? new Set<string>();
   reported.set(key, seen);
-  if (done.every(step => seen.has(step.id))) return;
+  if (!reached) return;
   try {
-    // Another tab may have reported a step since our last poll.
     for (const id of localStorage.getItem(key)?.split(",") ?? []) seen.add(id);
-  } catch {
-    // Blocked storage keeps the reported steps in memory only.
-  }
+  } catch { /* Keep the in-memory reports. */ }
   const previous = seen.size;
-  for (const { id } of done) {
-    if (!seen.has(id) && trackOnboarding({ type: "step_done", step: id, option })) seen.add(id);
+  const milestones = ["path_chosen", "agent_arrived", "first_job"];
+  const origins = [observation, progress.arrived, progress.success?.origin];
+  for (const [i, step] of milestones.slice(0, reached).entries()) {
+    if (!seen.has(step) && trackOnboarding({ type: "step_done", step, option: origins[i] ?? observation })) seen.add(step);
   }
   if (seen.size === previous) return;
   try {
     localStorage.setItem(key, [...seen].join(","));
-  } catch {
-    // As for skip and finish, the in-memory copy still works.
-  }
+  } catch { /* Keep the in-memory reports. */ }
 }
 
 function readSetup(): SetupState | undefined {
@@ -243,33 +197,8 @@ export function useSetupClosed() {
   return closed;
 }
 
-// ---- The code step finished in this browser session (sessionStorage: a reload keeps it, a new tab doesn't).
-
-const liveHere = new Set<string>();
-const liveKey = () => `camelrun:setup-live:${account}`;
-
-/** Remembers, for this browser session, that the code step finished while the console was open. */
-export function markSetupLive() {
-  liveHere.add(liveKey());
-  try {
-    sessionStorage.setItem(liveKey(), "1");
-  } catch {
-    // Blocked storage keeps it for this page's life only.
-  }
-}
-
-export function setupLiveHere(): boolean {
-  if (liveHere.has(liveKey())) return true;
-  try {
-    return sessionStorage.getItem(liveKey()) === "1";
-  } catch {
-    return false;
-  }
-}
-
 /** For tests: forget remembered choices kept in memory. */
 export const resetSetupMemory = () => {
   memory.clear();
   reported.clear();
-  liveHere.clear();
 };
