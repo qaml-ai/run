@@ -9,7 +9,7 @@ const DOCS_LABELS: Record<DocsPage, string> = {
   quickstart: "Quickstart docs",
   concepts: "Concepts docs",
   tools: "Tools docs",
-  definitions: "Definitions docs",
+  agents: "Agents docs",
   channels: "Channels docs",
   files: "Files docs",
   "models-and-keys": "Models docs",
