@@ -114,6 +114,42 @@ async function consentAcrossReset(stack: Stack, jar: CookieJar) {
   };
 }
 
+test("onboarding: opt-in gates new password tenants' work until mailbox proof", { timeout: 180_000 }, async t => {
+  const stack = await startOnboardingStack(t, { fakeEmail: true, vars: { REQUIRE_NEW_PASSWORD_EMAIL_VERIFICATION: "on" } });
+  const browser = teamBrowser(stack);
+  const email = "verify-before-run@example.org";
+  const signedUp = await browser.password("signup", email);
+  assert.equal(signedUp.status, 201, await signedUp.clone().text());
+  const mailbox = await accountMail(stack, email, "verify-email");
+  const status = await browser.call("/console/auth/email");
+  assert.equal(status.status, 200);
+  assert.equal((await status.json<{ verified: boolean }>()).verified, false);
+  const key = await browser.call("/console/v2/tokens", { name: "verification fixture" });
+  assert.equal(key.status, 201, await key.clone().text());
+  const { token } = await key.json<{ token: string }>();
+  const run = () => stack.api(token, "/v2/runs", { body: { input: "verification smoke" } });
+  const refused = await run();
+  assert.equal(refused.status, 403, await refused.clone().text());
+  assert.match(await refused.text(), /email_verification_required/);
+
+  const created = await stack.api(token, "/v2/agents/verification-smoke", { method: "PUT", body: { instructions: "Reply briefly." } });
+  assert.equal(created.status, 201, await created.clone().text());
+  const durable = () => stack.api(token, "/v2/agents/verification-smoke/runs", { body: { prompt: "verification smoke", wait: true } });
+  const refusedDurable = await durable();
+  assert.equal(refusedDurable.status, 403, await refusedDurable.clone().text());
+  assert.match(await refusedDurable.text(), /email_verification_required/);
+
+  const verified = await browser.call("/console/auth/email/verify", { token: mailbox.token });
+  assert.equal(verified.status, 200, await verified.clone().text());
+  assert.equal((await verified.json<{ status: string }>()).status, "verified");
+  const after = await run();
+  assert.equal(after.status, 200, await after.clone().text());
+  assert.match(await after.text(), /luna ok/);
+  const afterDurable = await durable();
+  assert.equal(afterDurable.status, 200, await afterDurable.clone().text());
+  assert.match(await afterDurable.text(), /luna ok/);
+});
+
 test("onboarding: password account verification and recovery through the console", { timeout: 180_000 }, async t => {
   // The request host is second so a link built from the default hostname would fail this walk.
   const stack = await startOnboardingStack(t, { fakeEmail: true, vars: { PUBLIC_HOSTNAMES: "agents.camelai.dev,run.camelai.com" } });
