@@ -170,7 +170,7 @@ export function parseHttpInbound(
     threadId = String(webhookSettings?.conversationKey ?? body.threadId ?? body.conversationId ??
       webhookSettings?.sender ?? "default");
     const titleText = body.text ?? body.prompt ?? body.message;
-    title = runTitle(titleText);
+    title = runTitle(titleText, "http");
     promptText = String(titleText ?? "");
     if (webhookSettings?.promptPrefix !== undefined || (webhookSettings && !promptText.trim())) {
       const prefix = webhookSettings.promptPrefix !== undefined ? `${webhookSettings.promptPrefix}\n\n` : "";

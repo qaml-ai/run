@@ -1058,7 +1058,8 @@ export class ChannelDO extends DurableObject<Env> {
       };
       this.throwIfOff();
       // Older email and Telegram inbox rows only have framed or mention-stripped text.
-      const channelTitle = event.runTitle !== undefined ? event.runTitle
+      // An unmatched pairing code can still be valid for a different channel.
+      const channelTitle = code ? null : event.runTitle !== undefined ? event.runTitle
         : cfg.adapter === "email" || cfg.adapter === "telegram" ? null : runTitle(event.text, cfg.adapter);
       const run: RunRecord = await agentStub.startRun({
         admission: "queue",

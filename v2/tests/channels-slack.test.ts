@@ -79,6 +79,8 @@ describe("slack adapter", () => {
     const both = parse("<@UBOT> ask <@UALICE|alice> about it");
     assert.equal(both.text, "ask <@UALICE|alice> about it");
     assert.equal(both.mentionsBot, true);
+    assert.equal(both.runTitle, "ask about it");
+    assert.equal(parse("<@UBOT|secret> hello").runTitle, null);
     assert.equal(parse("<@UBOT|camel> hi").text, "hi");
   });
 

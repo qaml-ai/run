@@ -257,8 +257,8 @@ camelrun v3 sessions reset-models --model-differs --agent help --dry-run --all -
   points from the first customer message with whitespace collapsed. Email uses
   the subject when present, otherwise the body. Channel instructions are excluded.
   Titles are null for runs with history disabled, non-text inputs, suspected
-  credentials and source text longer than 8,192 UTF-16 code units. Older runs
-  may have no title.
+  credentials, channel pairing codes and source text longer than 65,536 UTF-16
+  code units. Older runs may have no title.
   An indexed title can remain visible after session deletion.
 - `GET /v3/runs` and `GET /v3/runs/summary` accept `session` (ID or key),
   `agent` (recorded slug, also accepted as `agentSlug`) and `agentId` (exact ID).

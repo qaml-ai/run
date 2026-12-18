@@ -318,6 +318,15 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
       await checkTitle(started.detail.split(":")[0], null);
     });
 
+    await t.test("telegram: an authorized sender's unmatched pairing attempt starts an untitled run", async () => {
+      const id = ++updateId;
+      await tgUpdate(tg.id, tgSecret, tgText(42, 42, "/start@camel_test_bot Example123"), id);
+      const started = await waitFor("unmatched Telegram pairing run", async () => (await events(tg.id)).events.find(
+        (e: any) => e.outcome === "run_started" && e.eventId === `tg:${id}`));
+      assert.ok((await events(tg.id)).events.some((e: any) => e.outcome === "no_match" && e.eventId === `tg:${id}`));
+      await checkTitle(started.detail.split(":")[0], null);
+    });
+
     await t.test("telegram: ask_human renders buttons only the asker can answer, and the answer resumes the run", async () => {
       await tgUpdate(tg.id, tgSecret, tgText(42, 42, '[CALL:ask_human {"question":"Ship it?","options":["yes","no"]}]'));
       const card = await waitFor("question card", () => callsOf("tg:sendMessage").find(call => String(call.body.chat_id) === "42" && call.body.reply_markup?.inline_keyboard));
@@ -1054,6 +1063,14 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
           return detail.result as { messageId: string; text: string };
         }));
       };
+      const pairId = "unmatched@example.com";
+      await write(pairId, "pair Example123", "Hello");
+      const eventId = `mail:${email.address}:${pairId}`;
+      const unpaired = await waitFor("unmatched email pairing run", async () => (await events(email.id)).events.find(
+        (e: any) => e.outcome === "run_started" && e.eventId === eventId));
+      assert.ok((await events(email.id)).events.some((e: any) => e.outcome === "no_match" && e.eventId === eventId));
+      await checkTitle(unpaired.detail.split(":")[0], null);
+
       const root = "approval@example.com";
       await write(root, "Approval needed", '[CALL:send_channel_message {"text":"Email approved"}]');
       const card = await waitFor("emailed approval card", async () => (await sent()).find(m => m.text.includes("Reply yes or no.")));

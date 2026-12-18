@@ -84,8 +84,9 @@ test("titles never use a partial credential scan", () => {
   const spaces = " ".repeat(4300);
   assert.equal(runTitle("Invoice question" + spaces + "details"), "Invoice question details");
   assert.equal(emailRunTitle(spaces, "Clean body"), "Clean body");
-  assert.equal(runTitle("a".repeat(8192)), "a".repeat(120));
-  assert.equal(runTitle("a".repeat(8193)), null);
+  assert.equal(runTitle("a".repeat(65_536)), "a".repeat(120));
+  assert.equal(runTitle("a".repeat(65_537)), null);
+  assert.equal(runTitle("a".repeat(65_520) + " password=demo"), null);
 });
 
 test("channel titles survive AgentDO validation and distinguish bot credentials from ordinary text", () => {

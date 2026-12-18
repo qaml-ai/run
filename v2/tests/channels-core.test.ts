@@ -62,7 +62,8 @@ describe("render", () => {
 describe("http adapter (v2's webhookSettings, unchanged)", () => {
   it("titles only customer text, never webhook framing or serialized inputs", () => {
     const row = { kind: "http", outboundUrl: null, webhookSettings: { promptPrefix: "Internal instructions" } };
-    for (const [text, expected] of [["Hello\n there", "Hello there"], [{ file: "attachment" }, null], ["password=example", null]] as const) {
+    for (const [text, expected] of [["Hello\n there", "Hello there"], [{ file: "attachment" }, null], ["password=example", null],
+      ["pair Example123\nnext line", null], ["/start Example123", null]] as const) {
       const parsed = parseHttpInbound({} as never, row, JSON.stringify({ text }), { text }, false);
       assert.match(parsed.promptText, /Internal instructions/);
       assert.equal(parsed.title, expected);

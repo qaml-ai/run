@@ -41,7 +41,7 @@ export function configChanges(previous: ChannelRuntimeConfig, next: ChannelRunti
 }
 
 /** A pairing code in `/start <code>`, `pair <code>`, or an email subject `pair <code>`. */
-export function pairingCodeIn(event: InboundEvent): string | null {
+export function pairingCodeIn(event: Pick<InboundEvent, "text" | "command">): string | null {
   if (event.command && (event.command.name === "start" || event.command.name === "pair") && /^[A-Za-z0-9_-]{6,64}$/.test(event.command.arg)) {
     return event.command.arg;
   }

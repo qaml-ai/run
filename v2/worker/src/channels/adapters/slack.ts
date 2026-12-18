@@ -1,3 +1,4 @@
+import { runTitle } from "../../agent/run-title.ts";
 import { bytesToHex, constantTimeEqual } from "../../crypto.ts";
 import {
   CHANNEL_CONTRACT,
@@ -272,7 +273,8 @@ function parseEventCallback(payload: any, account: Record<string, string>): Inbo
   // and message.groups for conversations the bot is a member of.
   // Only the bot's own mention goes: "<@UALICE> can you deploy?" must still say it was meant for Alice.
   const ownMention = account.id ? new RegExp(`<@${account.id.replace(/[^A-Z0-9]/gi, "")}(?:\\|[^>]*)?>`, "g") : null;
-  const text = (ownMention ? String(event.text ?? "").replace(ownMention, "") : String(event.text ?? "")).replace(/\s+/g, " ").trim();
+  const rawText = String(event.text ?? "");
+  const text = (ownMention ? rawText.replace(ownMention, "") : rawText).replace(/\s+/g, " ").trim();
   const files = (Array.isArray(event.files) ? event.files : [])
     .filter((file: any) => file && typeof (file.url_private_download ?? file.url_private) === "string")
     .map((file: any) => ({
@@ -291,6 +293,7 @@ function parseEventCallback(payload: any, account: Record<string, string>): Inbo
     ...(isDm && !inThread ? {} : { thread: { id: inThread ? event.thread_ts : event.ts, isNew: !inThread } }),
     sender: senderOf(event.user, team),
     mentionsBot: isDm || isMention,
+    runTitle: runTitle(event.text, "slack"),
     text,
     files,
     messageRef: `${event.channel}:${event.ts}`,

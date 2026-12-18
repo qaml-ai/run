@@ -32,6 +32,10 @@ describe("telegram adapter", () => {
     assert.equal(mention.mentionsBot, true);
     assert.equal(mention.text, "status?");
     assert.equal(mention.runTitle, "status?");
+    const command = telegramInternals.parseUpdate({
+      update_id: 12, message: { chat: { id: -5, type: "group" }, from: { id: 42 }, text: "/help@supportbot invoice" },
+    }, { id: "999", username: "supportbot" })!;
+    assert.equal(command.runTitle, "/help invoice");
     const press = telegramInternals.parseUpdate({ update_id: 10, callback_query: { id: "cb1", data: "inp:inp_h_1:y", from: { id: 42 }, message: { message_id: 6, chat: { id: 42, type: "private" } } } }, account)!;
     assert.equal(press.kind, "action");
     assert.deepEqual(press.action, { id: "cb1", value: "inp:inp_h_1:y", messageRef: "42:6" });
