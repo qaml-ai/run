@@ -431,6 +431,22 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
     assert.equal(cleared.instructions, "After");
   });
 
+  await t.test("literal masks in tool data survive creation and replacement", async () => {
+    const { api } = await tenant();
+    const tool = (value: string) => ({
+      name: "format", client: true, description: "***",
+      parameters: { type: "object", properties: { separator: { type: "string", default: value } } },
+    });
+    await api("/v2/agents/format", "PUT", { tools: [tool("***")] });
+    const path = "/v3/sessions/format";
+    assert.deepEqual((await api(path)).tools, [tool("***")]);
+    for (const value of [",", "***"]) {
+      const tools = [tool(value)];
+      await api(path + "/config", "PATCH", { tools });
+      assert.deepEqual((await api(path)).tools, tools);
+    }
+  });
+
   await t.test("masked webhook headers and URLs survive list edits and cannot move to another tool or host", async () => {
     const { api, rejects, control } = await tenant();
     const { id } = await api("/v3/sessions", "POST", { key: "hooks", tools: [

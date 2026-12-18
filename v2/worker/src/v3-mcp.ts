@@ -6,7 +6,7 @@ import { sharedAgentConfigFields } from "./hosted-mcp-agent-config.ts";
 import { collectSensitiveStrings, scrubSecretsFromText, SENSITIVE_MCP_META_KEY } from "./lib/sensitive-mcp.ts";
 import { boundSqlReply, SQL_MCP_MAX_BYTES, type SqlQueryResponse } from "./observability/sql-query.ts";
 import { credentialRoutes, v3Routes, webhookRoutes, type V3Operation } from "./v3-routes.ts";
-import { sessionConfigPatch } from "./v3/session-config.ts";
+import { sessionConfigFields } from "./v3/session-config.ts";
 import { STATUS, UNASSIGNED, UNTITLED_AGENT, V3_SEGMENT } from "./v3/model.ts";
 
 const descriptions: Partial<Record<V3Operation, string>> = {
@@ -110,7 +110,7 @@ function fields(): Partial<Record<V3Operation, z.ZodRawShape>> {
     },
     delete_session: { keepRepo: flag },
     reset_session_models: { ids: z.array(z.string().min(1)).min(1).optional(), modelDiffers: z.literal(true).optional(), agent: text, dryRun: flag, cursor: text },
-    update_session_config: sessionConfigPatch.shape,
+    update_session_config: sessionConfigFields,
     update_session_model: { model: z.string(), expectedModel: z.string(), keyScope: text.nullable() },
     update_session_spend_limit: { spendLimitUsd: z.number(), expectedSpendLimitUsd: z.number() },
     send_message: run,

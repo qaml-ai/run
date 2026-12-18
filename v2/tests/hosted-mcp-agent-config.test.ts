@@ -471,6 +471,15 @@ test("Hosted MCP agent/definition/whoami parity, OAuth boundaries, and bounded p
     assert.match(tokenRejected.text, /never accepted over MCP/);
   });
 
+  await t.test("v2 tool schema defaults remain literal on upsert and configure", async () => {
+    const agent = "literal-default";
+    const tools = [{ name: "format", client: true, parameters: { type: "string", default: "***" } }];
+    assert.equal((await mcpCall(h.origin, apiKey, "upsert_agent", { key: agent, tools })).isError, false);
+    const result = await mcpCall(h.origin, apiKey, "configure_agent", { agent, tools });
+    assert.equal(result.isError, false);
+    assert.equal(result.json.tools[0].parameters.default, "***");
+  });
+
   await t.test("account and agent run limits round trip and clear independently", async () => {
     const runLimits = { maxCostUsd: 2, maxOutputTokens: null };
     const update = (value: unknown) => mcpCall(h.origin, apiKey, "account_settings_write", { action: "update_settings", confirm: true, runLimits: value });

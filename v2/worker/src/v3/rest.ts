@@ -14,7 +14,7 @@ import { canonicalJson } from "../lib/config-hash.ts";
 import { apiError } from "../lib/error-codes.ts";
 import { referencesGitHubCredential } from "../lib/github-repos.ts";
 import { mapWithConcurrency } from "../lib/reliable.ts";
-import { publicRunRecord, redactV3Agent } from "../lib/redact.ts";
+import { publicRunRecord, REDACTED, redactV3Agent, restoreRedactedSecrets } from "../lib/redact.ts";
 import { assertScope, hasScope } from "../lib/scopes.ts";
 import { listV2Models, listV2ModelsPage, modelListOptions } from "../models.ts";
 import { executeAnalyticsSql, SQL_HTTP_MAX_BYTES } from "../observability/sql-query.ts";
@@ -331,9 +331,13 @@ async function perform(c: Ctx, op: V3Operation, core: Core): Promise<Response> {
     if (!patch.success) invalid("Invalid session configuration field or value");
     core.assertPublicAgentConfig(patch.data as AgentUpsertInput);
     const stub = getAgentStub(c.env, session.id);
+    const { tools, ...fields } = patch.data;
+    const sessionTools = tools && JSON.stringify(tools).includes(REDACTED)
+      ? restoreRedactedSecrets({ tools }, [{ tools: (await stub.getState()).tools }], { onlyMaskedFields: true }).tools
+      : tools;
     const { definition: _slug, ...view } = await configureMcpAgent(
       { env: c.env, auth, tenantStub: tenant, publicOrigin: new URL(c.req.url).origin },
-      { entry: session, stub }, patch.data,
+      { entry: session, stub }, fields, sessionTools,
     );
     return c.json({ ...session, ...await projectLocal(c.env, view, session), state: await liveSessionStatus(stub) });
   }
