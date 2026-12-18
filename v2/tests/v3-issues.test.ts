@@ -38,10 +38,13 @@ test("v3 OAuth issue coverage narrows errors bounds only when admissions exist, 
     { ...error, tenant_id: "errors", record_id: "4", ts: iso(6000) },
     { ...error, tenant_id: "older-queue", record_id: "5", ts: iso(2000) },
     { ...error, tenant_id: "older-queue", record_id: "6", ts: iso(6000) },
+    { ...error, tenant_id: "disjoint", record_id: "7", ts: iso(1000) },
+    { ...error, tenant_id: "disjoint", record_id: "8", ts: iso(2000) },
   ]);
   basin.ingestRuns([
     { ...arrival, tenant_id: "both", ts: iso(2500) }, { ...arrival, tenant_id: "both", ts: iso(5000) },
     { ...arrival, tenant_id: "queue", ts: iso(5000) },
+    { ...arrival, tenant_id: "disjoint", ts: iso(3000) }, { ...arrival, tenant_id: "disjoint", ts: iso(4000) },
     { ...arrival, tenant_id: "older-queue", ts: iso(1000) }, { ...arrival, tenant_id: "older-queue", ts: iso(4000) },
   ]);
   for (const category of [undefined, "missing"]) {
@@ -58,10 +61,12 @@ test("v3 OAuth issue coverage narrows errors bounds only when admissions exist, 
       const lag = page.coverage.freshnessLagMs;
       assert.ok(lag !== null && lag >= before - end && lag <= Date.now() - end);
     }
-    const queue = await read("queue", category);
-    assert.equal(queue.count, category ? 0 : 1);
-    assert.equal(queue.coverage.dataStartAt, null);
-    assert.equal(queue.coverage.freshnessLagMs, null);
+    for (const [tenant, count] of [["queue", 1], ["disjoint", 2]] as const) {
+      const page = await read(tenant, category);
+      assert.equal(page.count, category ? 0 : count);
+      assert.equal(page.coverage.dataStartAt, null);
+      assert.equal(page.coverage.freshnessLagMs, null);
+    }
   }
   assert.ok(basin.recordedQueries.every(sql => !sql.includes("error_summary")));
 
@@ -171,6 +176,10 @@ test("tenant issue history, filtered counts, regression and permissions", async 
   const queued = await api("issues?state=open&category=queued");
   assert.equal(queued.totalErrors, 0);
   assert.equal(queued.coverage.note, detail.coverage.note);
+  // Outcomes ranks the first page for a named tool. A wait cannot take a place on that page.
+  const toolPage = await api("issues?tool=a&limit=50");
+  assert.equal(toolPage.count, 1);
+  assert.equal(toolPage.issues[0].toolName, "a");
   const queue = queued.issues[0];
   assert.equal((await api("issues?agent=" + agent.id + "&category=queued")).issues[0].id, queue.id);
   assert.match(queue.id, /^iss_[0-9a-f-]{36}$/);

@@ -5,13 +5,18 @@ import { buildIssueList, groupKey, type IssueList, type IssueStateRow } from "..
 import { TEAM_PATH, type Team } from "../team";
 import { api } from "./api";
 import { ApiError, isAnalyticsUnavailable, useRead } from "./request";
-import type { Bounds, Issue, IssueDetail, IssueDetailQuery, IssueGroups, IssueRuns, IssueRunsQuery, IssuesQuery, Poll } from "./types";
+import type { Bounds, Issue, IssueDetail, IssueDetailQuery, IssueGroups, IssueRuns, IssueRunsQuery, Poll } from "./types";
 import { USE_V3 } from "./version";
 
 export const { listIssues, getIssue, setIssueState, listIssueGroups, getIssueDetail, listIssueRuns } = api;
 /** One issue with its full state history. Reads nothing without an ID. */
 export const useIssue = (id: string | undefined, options?: Poll) => useRead(getIssue, id ?? "", options, !!id);
-export const useIssues = (query: IssuesQuery, options?: Poll) => useRead(listIssues, query, options);
+
+/** Keep the first N error groups when the single queue issue ranks ahead of them. */
+export async function listErrorIssues(query: Bounds & { session?: string; limit: number }, signal?: AbortSignal) {
+  const { issues } = await listIssues({ ...query, limit: query.limit + (USE_V3 ? 1 : 0) }, signal);
+  return issues.filter(issue => issue.key !== "admission:queued").slice(0, query.limit);
+}
 
 const two = (n: number) => String(n).padStart(2, "0");
 const ymd = (d: Date) => `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}`;

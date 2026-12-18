@@ -144,7 +144,7 @@ async function coverage(
     source: "iceberg",
     truncated,
     delivery: cov,
-    iceberg: { dataStartAt: new Date(start).toJSON(), latest: end },
+    iceberg: start <= end ? { dataStartAt: new Date(start).toJSON(), latest: end } : undefined,
     note: cov && !cov.pipelineConfigured.errors ? "camelrun.errors stream binding is not configured yet in this environment." : undefined,
   });
 }
