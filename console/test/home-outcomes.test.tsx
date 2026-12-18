@@ -19,37 +19,6 @@ const goals = [
   { slug: "signup", name: "Signed up", agent: null, enabled: true, matcher: { kind: "customer_event", event: "signup" } },
 ];
 
-function summary(q: Record<string, string>) {
-  const window = { since: +q.since, until: +q.until };
-  const current = window.until === now - 1;
-  const quiet = q.definitionSlug === "support-agent";
-  const all = current ? { runs: 20, completed: 14 } : { runs: 12, completed: 6 };
-  const conversions: Record<string, { eligibleRuns: number; convertedRuns: number }> = {
-    purchase: { eligibleRuns: 12, convertedRuns: current ? 4 : 2 },
-    signup: { eligibleRuns: all.runs, convertedRuns: current ? 9 : 2 },
-  };
-  const conversion = conversions[q.goal];
-  const goalHits = quiet ? 0 : conversions.purchase.convertedRuns + conversions.signup.convertedRuns;
-  const empty = { runs: 0, completed: 0, failed: 0, cancelled: 0, active: 0, goalHits: 0, distinctUsers: 0 };
-  let totals;
-  if (q.groupBy === "day") {
-    totals = empty;
-  } else if (q.goalHit === "false" && q.tool === "checkout") {
-    totals = { ...empty, runs: 3, failed: 3, distinctUsers: 2 };
-  } else if (q.goalHit === "true") {
-    const runs = conversion?.convertedRuns ?? (current ? 10 : 4);
-    totals = quiet ? empty : { ...empty, runs, completed: runs, goalHits, distinctUsers: 4 };
-  } else {
-    totals = {
-      ...all, failed: 4, cancelled: 2, active: 0, goalHits, distinctUsers: 8,
-      conversion: conversion && { goal: q.goal, ...conversion, convertedRuns: quiet ? 0 : conversion.convertedRuns },
-    };
-  }
-  return {
-    scope: { filters: {}, groupBy: q.groupBy }, window, scannedWindow: window, truncated: false, groups: [], totals,
-    counts: { matchedRuns: totals.runs, distinctUsers: totals.distinctUsers },
-  };
-}
 
 beforeEach(() => {
   localStorage.setItem("camelrun:setup:test", "skipped");
@@ -99,27 +68,29 @@ function start(path: string, { noGoals, failTotalsOnce, issues, truncated }: {
       const goal = goals.find(g => route === "goals/" + g.slug);
       return goal ? Response.json(goal) : Response.json({ error: { code: "goal_not_found" } }, { status: 404 });
     }
-    if (route === "runs/summary") {
-      if (failTotalsOnce && q.groupBy === "model" && !q.goal && !q.goalHit) {
+    if (route === "users") return Response.json({ scope: { filters: {} }, users: [], nextCursor: null });
+    if (statement.includes("AS failed_people") || statement.includes("COUNT(*) AS eligible")) {
+      if (failTotalsOnce && !statement.includes("goal_slug")) {
         failTotalsOnce = false;
         return Response.json({ error: { message: "Summary failed" } }, { status: 500 });
       }
-      if (truncated === (+q.until === now - 1 ? "current" : "previous")) {
-        const page = summary(q);
-        return Response.json({ ...page, truncated: true, counts: { matchedRuns: 20_000 },
-          totals: { ...page.totals, runs: 20_000, completed: 20_000, goalHits: 20_000,
-            conversion: { goal: q.goal, eligibleRuns: 20_000, convertedRuns: 20_000 } } });
-      }
-      return Response.json(summary(q));
+      const current = statement.includes(new Date(now).toISOString());
+      const partial = truncated === (current ? "current" : "previous");
+      const base = { runs: current ? 20 : 12, failed: 4, cancelled: 2, people: 8, failed_people: 3, spend: 5,
+        sessions: 8, handed: 0, known: 0, handed_people: 0 };
+      const hit = current ? 4 : 2;
+      const row = statement.includes("COUNT(*) AS eligible") ? { eligible: 12, hits: hit }
+        : statement.includes("NOT IN") ? { ...base, runs: 3, failed: 3, cancelled: 0, people: 2 }
+        : statement.includes("goal_slug") ? { ...base, runs: hit, failed: 0, cancelled: 0 } : base;
+      return Response.json({ scope: { tables: ["runs"] }, coverage: {}, rows: [row], truncated: partial });
     }
-    if (route === "runs") {
-      const stuck = q.goalHit === "false";
-      const run = {
-        runId: stuck ? "miss" : "hit", userId: stuck ? "Jo" : "Sam", status: stuck ? "failed" : "completed",
-        agentId: "ticket", definitionSlug: "store", failedTools: stuck ? ["checkout"] : [],
-        startedAt: now - 60_000, durationMs: 500, costUsd: 0.02,
+    if (statement.startsWith("SELECT r.run_id,")) {
+      const stuck = statement.includes("NOT IN");
+      const row = {
+        run_id: stuck ? "miss" : "hit", user_id: stuck ? "Jo" : "Sam", status: stuck ? "failed" : "completed",
+        session_id: "ticket", agent: "store", ts: new Date(now - 60_000).toISOString(), duration_ms: 500, cost_usd: 0.02,
       };
-      return Response.json({ scope: { filters: {} }, runs: [run], count: 1 });
+      return Response.json({ scope: { tables: ["runs"] }, coverage: {}, rows: [row] });
     }
     if (route === "analytics/sql") {
       const { sql } = JSON.parse(String(init?.body));
@@ -222,7 +193,7 @@ it("shows the goal's reach, failed tool attempts and related issue in the drawer
   await userEvent.click(drawer.getByRole("button", { name: "See the 4 runs" }));
   const filter = new URLSearchParams(new URLSearchParams(location.search).get("runs")!);
   expect(Object.fromEntries(filter)).toEqual({
-    since: String(+new Date(2026, 11, 8)), until: String(now), session: "store", goal: "purchase", goalHit: "true",
+    since: String(+new Date(2026, 11, 8)), until: String(now), session: "store", goal: "purchase", goalHit: "true", ended: "true",
   });
   await screen.findByRole("dialog", { name: "4 runs reached purchase in the last 7 days" });
 });
@@ -235,9 +206,11 @@ it.each([["See all 3", "false"], ["See the 4 runs", "true"]])("keeps the goal se
   expect(Object.fromEntries(filter)).toMatchObject({ session: "store", goal: "purchase", goalHit: hit });
   const table = within(await screen.findByRole("table"));
   expect(await table.findByRole("button", { name: hit === "true" ? "Sam" : "Jo" })).toBeTruthy();
-  const requests = vi.mocked(fetch).mock.calls.map(([url]) => new URL(String(url), location.origin));
-  const list = requests.findLast(url => url.pathname === "/console/v2/runs");
-  expect(Object.fromEntries(list!.searchParams)).toMatchObject({ agent: "store", goal: "purchase", goalHit: hit });
+  const list = vi.mocked(fetch).mock.calls.map(([, init]) => init?.body && JSON.parse(String(init.body)).sql)
+    .findLast(sql => sql?.startsWith("SELECT r.run_id,"));
+  expect(list).toContain("r.agent_id = 'store'");
+  expect(list).toContain("goal_slug = 'purchase'");
+  expect(list.includes("NOT IN")).toBe(hit === "false");
 });
 
 it("keeps the failed tool section without an issue line when analytics is unavailable", async () => {

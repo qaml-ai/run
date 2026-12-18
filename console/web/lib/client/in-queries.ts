@@ -1,5 +1,7 @@
-import { SQL_MAX_QUERY_CHARS } from "../sql-limits";
-import { literal } from "./daily";
+import { SQL_MAX_QUERY_CHARS } from "./sql-limits";
+
+// The SQL guard accepts single-quoted strings with doubled quotes.
+export const literal = (value: string) => "'" + value.replaceAll("'", "''") + "'";
 
 // Size batches after quoting, including any pagination appended later.
 export function inQueries(start: string, values: string[], end: string, reserve = 0) {

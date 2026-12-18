@@ -3,7 +3,7 @@ import { InlineLink } from "@/components/obs/inline-link";
 import { WorthALook, type WorthALookRow } from "@/components/obs/worth-a-look";
 import { Card } from "@/components/ui/card";
 import { TableFrame } from "@/components/ui/table";
-import { openRuns as openRunsDrawer, type RunsFilter } from "@/components/obs/drawers/runs-filter";
+import { openEndedRuns as openRunsDrawer, type RunsFilter } from "@/components/obs/drawers/runs-filter";
 import { isAnalyticsUnavailable } from "@/lib/client/request";
 import { openDrawer } from "@/lib/drawers";
 import type { HomeState } from "@/lib/home-state";
@@ -63,7 +63,7 @@ function worthRows(daily: Daily | undefined, now: number, pick: (day: string) =>
 export function OutcomesTab({ state }: { state: HomeState }) {
   const { window, agent, day, range } = state;
   // The chart keeps the whole range in view when a day is picked; the figures follow the picked day.
-  const now = useMemo(() => Date.now(), [range, agent]);
+  const now = useMemo(() => day && day !== window.days.at(-1) ? Date.now() : window.until, [day, window]);
   const current = { since: window.since, until: window.until, agent };
   const previous = { since: window.prevSince, until: window.prevUntil, agent };
   const ended = useEnded(current);

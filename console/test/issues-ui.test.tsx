@@ -5,7 +5,7 @@ import { IssueDrawer } from "@/components/obs/drawers/issue";
 import { OpenIssuesSection } from "@/components/obs/open-issues";
 import { api } from "@/lib/client/api";
 import { ApiError } from "@/lib/client/request";
-import type { IssueDetail, IssueGroup, IssueGroups, Issues, RunsSummary, SqlResult } from "@/lib/client/types";
+import type { IssueDetail, IssueGroup, IssueGroups, Issues, SqlResult } from "@/lib/client/types";
 import { useHomeState } from "@/lib/home-state";
 import { buildIssueList } from "@/lib/issue-model";
 import { IssuesTab } from "@/pages/home/issues";
@@ -67,10 +67,6 @@ const detail: IssueDetail = {
   calls: { okCalls: 319, failedCalls: 286, typicalMs: 9000, slowMs: 22000, failedTypicalMs: 30000, failedMinMs: 30000, failedMaxMs: 30100 },
   waits: null,
 };
-const summary = (runs: number, costUsd: number, days: Record<string, number> = {}) => ({
-  totals: { runs, costUsd }, groups: Object.entries(days).map(([key, n]) => ({ key, runs: n, costUsd: 0 })),
-  truncated: false, scannedWindow: { since: 0, until: 0 },
-}) as unknown as RunsSummary;
 const unavailable = () => new ApiError(503, "Unavailable", "analytics_backend_unavailable");
 
 beforeEach(() => {
@@ -345,7 +341,7 @@ it("keeps the slowest tenth out when it reads the same as a typical call", async
 
 it("shows one calm panel when there were no runs at all", async () => {
   vi.mocked(api.listIssueGroups).mockResolvedValue({ ...groups, groups: [] });
-  vi.mocked(api.summarizeRuns).mockResolvedValue(summary(0, 0));
+  failing({}, 0, 0);
   at("issues?agent=no-runs");
   render(<Issues />);
   expect(await screen.findByText("No runs in the last 7 days")).toBeTruthy();
@@ -356,7 +352,7 @@ it("shows one calm panel when there were no runs at all", async () => {
 
 it("leaves the change out when there were no failed runs either time", async () => {
   vi.mocked(api.listIssueGroups).mockResolvedValue({ ...groups, groups: [] });
-  vi.mocked(api.summarizeRuns).mockImplementation(async query => query.status === "failed" ? summary(0, 0) : summary(9412, 1846.2));
+  failing({}, 9412, 0);
   at("issues?agent=no-failed");
   render(<Issues />);
   expect(await screen.findByText("No issues in the last 7 days")).toBeTruthy();
@@ -416,11 +412,12 @@ function failedDays(range: Record<string, number>) {
   }
   return { ...days, ...range };
 }
-function failing(days: Record<string, number>) {
-  vi.mocked(api.sql).mockResolvedValue({
-    rows: Object.entries(days).map(([day, runs]) => ({ day, runs })), coverage: {},
-  } as unknown as SqlResult<never>);
-  vi.mocked(api.summarizeRuns).mockImplementation(async query => query.status === "failed" ? summary(226, 50.34, days) : summary(9412, 1846.2));
+function failing(days: Record<string, number>, runs = 9412, failed = 226) {
+  vi.mocked(api.sql).mockImplementation(async query => ({
+    rows: query.includes(" AS period") ? ["current", "previous"].map(period =>
+      ({ period, runs, failed, spend: runs ? 1846.2 : 0, failed_spend: failed ? 50.34 : 0 }))
+      : Object.entries(days).map(([day, runs]) => ({ day, runs, issue_key: "tool:timeout:create_refund" })), coverage: {},
+  } as unknown as SqlResult<never>));
 }
 
 it("says how to pick a day and how to go back, and names the usual band while it shows", async () => {

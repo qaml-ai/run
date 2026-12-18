@@ -9,7 +9,7 @@ import type {
 import { bucketWidth, moneyBucket, nearestRank, type Bucket } from "../usage/percentiles";
 import { periodCase } from "../usage/period";
 import {
-  agentFilter, agentGroup, calls, currentFilter, readRows, scope, type Scope, UNTITLED, useAnalytics, useRenamedUntitled,
+  agentFilter, agentGroup, calls, currentFilter, readRows, runStatus, scope, type Scope, UNTITLED, useAnalytics, useRenamedUntitled,
   warehouseTotals,
 } from "../usage/queries";
 
@@ -174,7 +174,7 @@ async function readFailedSpend(query: Scope, signal?: AbortSignal): Promise<Fail
   // records before joining any costs. The left join keeps runs without errors.
   const groups = await readRows<Failure>(`WITH failed AS (
     SELECT r.${columns.sessionId}, r.run_id, r.user_id, r.cost_usd FROM runs r
-    WHERE ${currentFilter(query)} AND r.status = 'failed'
+    WHERE ${currentFilter(query)} AND ${runStatus} = 'failed'
   ), latest AS (
     SELECT f.${columns.sessionId}, f.run_id, MAX(e.ts) AS error_time FROM failed f
     JOIN errors e ON e.run_id = f.run_id AND e.${columns.sessionId} = f.${columns.sessionId} GROUP BY 1, 2

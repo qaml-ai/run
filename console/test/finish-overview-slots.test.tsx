@@ -513,30 +513,13 @@ it("reads the month's hours in adjacent pages for the most frequent hour at the 
   ]);
 });
 
-it("counts only handed-off runs, in a non-day summary per period, and opens those runs", async () => {
-  const requests: URLSearchParams[] = [];
-  vi.stubGlobal("fetch", async (url: string) => {
-    const { pathname, searchParams } = new URL(url, location.origin);
-    if (pathname !== "/console/v3/runs/summary") throw new Error("Unexpected path " + pathname);
-    requests.push(searchParams);
-    const runs = searchParams.get("handedOff") !== "true" ? 9_412 : Number(searchParams.get("since")) === dec(8) ? 61 : 48;
-    const window = { since: Number(searchParams.get("since")), until: Number(searchParams.get("until")) };
-    return Response.json({
-      window, scannedWindow: window, scope: { filters: { handedOff: true } }, groupBy: "model", truncated: false,
-      groups: [], counts: { matchedRuns: runs, distinctPeople: 1 }, totals: { key: "all", runs, distinctPeople: 1, toolCalls: 0 },
-      coverage: { source: "runs_index", truncated: false, sampled: false },
-    });
-  });
+it("compares the handoffs from both terminal aggregates and opens those runs", async () => {
   const picked = state("7d", agent);
-  render(<HandedOff state={picked} />);
+  render(<HandedOff state={picked} data={{ current: { loading: false, data: { handedOff: 61 } }, previous: { handedOff: 48 } }} />);
   await screen.findByText("61");
   expect(screen.getByText("up from 48 in the previous 7 days")).toBeTruthy();
-  const { since, until, prevSince, prevUntil } = picked.window;
-  expect(requests.map(q => Object.fromEntries(q))).toEqual([
-    { since: String(since), until: String(until - 1), agent, handedOff: "true", groupBy: "model", limit: "1" },
-    { since: String(prevSince), until: String(prevUntil - 1), agent, handedOff: "true", groupBy: "model", limit: "1" },
-  ]);
+  const { since, until } = picked.window;
   fireEvent.click(screen.getByRole("button", { name: /Handed off/ }));
   expect(openDrawer).toHaveBeenCalledWith("runs", expect.anything());
-  expect(parseRunsFilter(openDrawer.mock.calls[0][1])).toEqual({ handedOff: true, since, until, agent });
+  expect(parseRunsFilter(openDrawer.mock.calls[0][1])).toEqual({ handedOff: true, ended: true, since, until, agent });
 });

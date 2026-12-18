@@ -88,9 +88,9 @@ it("uses category words or the recorded summary and omits reasons with only a ra
 
 it("groups by local midnight newest day first without reordering a day's runs", () => {
   const midnight = +new Date(2026, 0, 1);
-  const first = { ...failed, id: "1", startedAt: midnight };
-  const prior = { ...failed, id: "2", startedAt: midnight - 1 };
-  const second = { ...failed, id: "3", startedAt: midnight + 1000 };
+  const first = { ...failed, id: "1", startedAt: midnight - 1000, endedAt: midnight };
+  const prior = { ...failed, id: "2", startedAt: midnight - 500, endedAt: midnight - 1 };
+  const second = { ...failed, id: "3", startedAt: midnight + 1000, endedAt: midnight + 1500 };
   expect(byLocalDay([prior, first, second])).toEqual([
     { day: "2026-01-01", runs: [first, second] }, { day: "2025-12-31", runs: [prior] },
   ]);

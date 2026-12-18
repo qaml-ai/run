@@ -4,6 +4,7 @@ import { useAgents } from "@/lib/client/agents";
 import { api } from "@/lib/client/api";
 import { useIssueCount } from "@/lib/client/issues";
 import { useLimits } from "@/lib/client/limits";
+import { useReplay, useReplayPoints } from "@/lib/client/replay";
 import {
   findRuns, knownRun, locateRun, readRunMessages, readRunTitles, useRecordedRuns, useRun, useRunErrors,
   useRunList, useRunMessages, useRuns, useRunTitles,
@@ -16,6 +17,7 @@ vi.mock("@/lib/client/api", () => ({
   api: {
     listAgents: vi.fn(), listRuns: vi.fn(), listIssues: vi.fn(), listSessions: vi.fn(), useSessionIndex: vi.fn(), getLimits: vi.fn(),
     getRun: vi.fn(), listRunErrors: vi.fn(), findRuns: vi.fn(), listHistory: vi.fn(), summarizeRuns: vi.fn(), getSlotHistory: vi.fn(),
+    listReplayPoints: vi.fn(), getReplay: vi.fn(),
     listIssueGroups: vi.fn(), getIssueDetail: vi.fn(), listIssueRuns: vi.fn(), isAnalyticsUnavailable: () => false,
   },
 }));
@@ -28,6 +30,33 @@ afterEach(() => {
 });
 
 const window = { since: Date.UTC(2026, 11, 8), until: Date.UTC(2026, 11, 15) };
+
+it("waits for a run and replay ID, then polls only the replay until disabled", async () => {
+  vi.useFakeTimers();
+  const query = { session: "s", run: "r" };
+  const points = vi.mocked(api.listReplayPoints).mockResolvedValue([{ turn: 1, atSeq: 3, after: "User input" }]);
+  const read = vi.mocked(api.getReplay).mockResolvedValue({
+    id: "evr_1", sessionId: "s", runId: "r", turn: 1, status: "running", original: { text: "", calls: [] }, trials: [],
+  });
+  const { result, rerender } = renderHook((enabled: boolean) => ({
+    points: useReplayPoints(enabled ? query : undefined),
+    replay: useReplay(enabled ? "evr_1" : undefined, { pollMs: 1000 }),
+  }), { initialProps: false });
+  expect(points).not.toHaveBeenCalled();
+  expect(read).not.toHaveBeenCalled();
+  rerender(true);
+  await act(() => vi.advanceTimersByTimeAsync(1000));
+  expect(points).toHaveBeenCalledExactlyOnceWith(query, expect.any(AbortSignal));
+  expect(read).toHaveBeenCalledTimes(2);
+  expect(read).toHaveBeenCalledWith("evr_1", expect.any(AbortSignal));
+  expect(result.current.points.data?.[0].turn).toBe(1);
+  expect(result.current.replay.data?.status).toBe("running");
+  rerender(false);
+  await act(() => vi.advanceTimersByTimeAsync(1000));
+  expect(read).toHaveBeenCalledTimes(2);
+  expect(read.mock.calls[1][1]?.aborted).toBe(true);
+  expect(points.mock.calls[0][1]?.aborted).toBe(true);
+});
 
 it("polls slot history with the selected bounds and cancels on unmount", async () => {
   vi.useFakeTimers();

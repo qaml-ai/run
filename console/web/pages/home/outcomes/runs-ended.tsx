@@ -1,6 +1,6 @@
 import type { RunStatus } from "@/lib/client/types";
 import { TONES } from "@/components/obs/chart";
-import { openRuns } from "@/components/obs/drawers/runs-filter";
+import { openEndedRuns as openRuns } from "@/components/obs/drawers/runs-filter";
 import { inlineLinkStyle } from "@/components/obs/inline-link";
 import { StatusDot } from "@/components/obs/status-dot";
 import { Card } from "@/components/ui/card";
@@ -9,7 +9,7 @@ import { useHomeState } from "@/lib/home-state";
 import { formatCount, formatPercent } from "@/lib/time-words";
 import { cn } from "@/lib/utils";
 import type { Endings } from "./data";
-import { useCanHandOff, useHandedOff } from "./handed-off";
+import { useCanHandOff } from "./handed-off";
 import { Bone, LoadError } from "./parts";
 
 type Key = "completed" | "handedOff" | "failed" | "stopped";
@@ -45,13 +45,12 @@ export function RunsEnded({ period, loading, failed, onRetry, when, onOpen }: {
 }) {
   const { window, agent } = useHomeState();
   const scope = { since: window.since, until: window.until, agent };
-  const handed = useHandedOff(scope);
   const canHandOff = useCanHandOff(agent);
   // A failed or unsupported handoff count leaves the three parts the totals know about.
-  const handedOff = handed.data?.runs;
+  const handedOff = period?.handedOff;
   const split = handedOff !== undefined && (handedOff > 0 || canHandOff !== false);
 
-  if (loading || failed || !period || handed.loading) {
+  if (loading || failed || !period) {
     return (
       <Card className="gap-0 py-5">
         <Head />
@@ -69,7 +68,7 @@ export function RunsEnded({ period, loading, failed, onRetry, when, onOpen }: {
     );
   }
   // Parts read from a summary that stopped short wouldn't add up.
-  if (period.truncated || handed.data?.truncated) {
+  if (period.truncated) {
     return (
       <Card className="gap-0 py-5">
         <Head />
@@ -137,7 +136,7 @@ export function RunsEnded({ period, loading, failed, onRetry, when, onOpen }: {
             </button>
           ))}
         </div>
-        {!split && handed.data && canHandOff === false && (
+        {!split && handedOff !== undefined && canHandOff === false && (
           <p className="text-muted-foreground border-t py-2.5 text-xs/4">
             {agent ? `${agent} has no handoff tool` : "None of your agents has a handoff tool"}, so no run counts as handed off.
           </p>
