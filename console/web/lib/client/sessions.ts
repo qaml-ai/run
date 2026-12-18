@@ -248,7 +248,8 @@ async function readPreview({ id, waitingForAnswer }: Session, sent: ReadonlySet<
     } else if (input?.kind === "approval") {
       const tool = nonempty(input.prompt.tool);
       const summary = nonempty(input.prompt.summary);
-      if (tool) return { kind: "wants", tool, ...(summary && { summary }) };
+      const person = nonempty(input.prompt.person?.name) || nonempty(input.prompt.person?.id);
+      if (tool) return { kind: "wants", tool, ...(summary && { summary }), ...(person && { person }) };
     }
   }
   // The newest message from someone else: exchanges this browser sent are skipped, the message and the reply to it.

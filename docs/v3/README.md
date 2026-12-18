@@ -255,6 +255,22 @@ An approval can include `prompt.summary` alongside `tool`, `args` and `message`.
 on `input_required` events and in webhooks that include the prompt. Check the actual
 arguments before approving. The summary can come from the model.
 
+The optional `prompt.person` identifies who requested the run, independently of
+the summary. Read it in the same places or in `pendingInputs[]` on a waiting
+session (`get_session`). Workflow approvals carry the workflow actor in
+`workflowWaits[].prompt.person` and in `task.input_required` webhooks. For example,
+a Telegram approval might include
+
+```json
+{"tool":"refund","summary":"Refund $240","person":{"id":"channel:telegram:3131","name":"Clara Moss"}}
+```
+
+`id` is the run actor, a person ID or alias accepted by `get_person`. It stays
+with the approval even if aliases change. The name comes from the channel sender
+or an API actor written as a full name. ID-only actors have no `name`. Anonymous
+runs omit `person`. Display names are unverified and follow the summary text
+rules below. Check the actual refund recipient in the tool arguments.
+
 Set `tools[].approvalSummary` on an agent or session through REST, MCP or the CLI.
 For example, pass this tool in the `--tools` JSON array.
 

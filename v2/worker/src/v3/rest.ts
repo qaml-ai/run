@@ -1,6 +1,7 @@
 import type { Context } from "hono";
 import { startAgentRun } from "../agent-run-start.ts";
 import { getAgentStub } from "../agent/shared.ts";
+import { isInteractiveWorkflowWait } from "../lib/codemode-park-policy.ts";
 import { readAgentView } from "../agent/view.ts";
 import { assertTenantScope, authenticateRequest, parseRequestCredentials } from "../auth.ts";
 import { assertCredentialConfig } from "../credentials/native.ts";
@@ -168,7 +169,18 @@ async function getSession(c: Ctx, auth: AuthContext, tenant: Tenant) {
   const { definition: _slug, ...view } = await readAgentView(c.env, stub, {
     defaultModel: profile?.effectiveDefaultModel ?? profile?.defaultModel,
   });
-  return c.json(readMetadata("get_session", c.req, { ...session, ...await projectLocal(c.env, view, session), state }));
+  const detail = { ...session, ...await projectLocal(c.env, view, session), state };
+  if (state === STATUS.waiting) {
+    const [runs, waits] = await Promise.all([
+      stub.getRunsWithPendingInputs(), stub.getWorkflowWaits({ status: "waiting", interactiveOnly: true }),
+    ]);
+    const now = Date.now();
+    Object.assign(detail, {
+      pendingInputs: runs.flatMap(run => run.inputs).filter(input => input.status === "pending" && input.expiresAt > now),
+      workflowWaits: waits.filter(isInteractiveWorkflowWait),
+    });
+  }
+  return c.json(readMetadata("get_session", c.req, detail));
 }
 
 async function createSession(c: Ctx, auth: AuthContext, tenant: Tenant, core: Core) {

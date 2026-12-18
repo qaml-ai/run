@@ -263,8 +263,11 @@ test("hosted MCP separates the v3 agent and session catalog from v2", async (t) 
   });
   assert.equal(review.isError, false, review.json.error?.code);
   const blocked = await call("send_message", {
-    session: "review", wait: true, prompt: 'Refund [CALL:refund {"summary":" Refund $240 "}]',
+    session: "review", actor: "Clara Moss", wait: true, prompt: 'Refund [CALL:refund {"summary":" Refund $240 "}]',
   });
   assert.equal(blocked.json.status, "input_required", blocked.json.error?.code);
-  assert.equal((await call("list_inputs", { session: "review" })).json.runs[0].inputs[0].prompt.summary, "Refund $240");
+  const prompt = (await call("list_inputs", { session: "review" })).json.runs[0].inputs[0].prompt;
+  assert.equal(prompt.summary, "Refund $240");
+  assert.deepEqual(prompt.person, { id: "Clara Moss", name: "Clara Moss" });
+  assert.deepEqual((await call("get_session", { session: "review" })).json.pendingInputs[0].prompt, prompt);
 });

@@ -98,7 +98,7 @@ function PreviewLine({ preview }: { preview: Preview | null | undefined }) {
   const text = preview.kind === "asked" ? `Asked: ${preview.text}`
     : preview.kind === "wants" ? (preview.summary ?? `Wants to run ${preview.tool}`)
       : preview.who === "agent" ? `Agent: ${preview.text}` : preview.text;
-  return <TableMeta className="mt-px">{text}</TableMeta>;
+  return <TableMeta className="mt-px">{text}{preview.kind === "wants" && preview.person && <> for <bdi>{preview.person}</bdi></>}</TableMeta>;
 }
 
 function SessionRow({ session, preview, now }: { session: Session; preview: Preview | null | undefined; now: number }) {

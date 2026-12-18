@@ -457,6 +457,9 @@ function WaitingPanel({ live, session, job, who, mine, messages, pausedAt, answe
         {summary ? <bdi>{summary}</bdi>
           : approval && tool ? <>{agent} wants to run <Mono>{tool}</Mono></> : `${agent} asked a question`}
       </Title>
+      {approval && input.prompt.person && (
+        <p className="break-words">For <bdi>{input.prompt.person.name ?? input.prompt.person.id}</bdi></p>
+      )}
       {summary && (
         <p className="text-muted-foreground mt-0.5 text-[13px]/[18px] break-words">
           {agent} wants to run {tool ? <Mono>{tool}</Mono> : "a tool"}

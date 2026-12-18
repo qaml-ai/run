@@ -113,7 +113,7 @@ describe("v3 CLI and HTTP", () => {
       return;
     }
     if (path === "/v3/sessions/review/inputs") {
-      res.end(JSON.stringify({ runs: [{ id: "r", inputs: [{ kind: "approval", prompt: { tool: "refund", summary: "Refund $240" } }] }] }));
+      res.end(JSON.stringify({ runs: [{ id: "r", inputs: [{ kind: "approval", prompt: { tool: "refund", summary: "Refund $240", person: { id: "42", name: "Clara Moss" } } }] }] }));
       return;
     }
     if (path === "/v3/sessions") {
@@ -218,8 +218,12 @@ describe("v3 CLI and HTTP", () => {
 
   it("shows approval summaries in session inputs and preserves JSON", async () => {
     const args = ["sessions", "inputs", "review"];
-    assert.match((await cli(args)).out, /Refund \$240/);
-    assert.equal(JSON.parse((await cli([...args, "--json"])).out).runs[0].inputs[0].prompt.summary, "Refund $240");
+    const human = (await cli(args)).out;
+    assert.match(human, /Refund \$240/);
+    assert.match(human, /Clara Moss/);
+    const { prompt } = JSON.parse((await cli([...args, "--json"])).out).runs[0].inputs[0];
+    assert.equal(prompt.summary, "Refund $240");
+    assert.deepEqual(prompt.person, { id: "42", name: "Clara Moss" });
   });
 
   it("sends handoff settings and filters over HTTP and shows receipts in tables and JSON", async () => {

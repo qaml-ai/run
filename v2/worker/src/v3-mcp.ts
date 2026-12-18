@@ -17,7 +17,7 @@ const descriptions: Partial<Record<V3Operation, string>> = {
   delete_agent: "Delete the agent. Its existing sessions keep their snapshots.",
   create_session: "Snapshot an agent's settings in a new session with its own history. Use idempotencyKey on retries.",
   send_message: "Start a run in a session. This uses account credits and may invoke configured tools.",
-  list_inputs: "List pending inputs and workflow waits. Approvals may include prompt.summary. Verify the tool and arguments before approving.",
+  list_inputs: "List pending inputs and workflow waits. Approvals may include prompt.person and prompt.summary. Verify the tool and arguments before approving.",
   answer_input: "Resume a blocked run with an answer, tool result or approval.",
   get_slot_history: "Read peak busy sessions plus queued runs and milliseconds at the shared tenant limit. Defaults to hourly buckets over the last day.",
   query_sql: "Read tenant runs, calls, errors, admission_events, outcomes or events with SELECT. Defaults to v3 (session_id, agent, session_ms).",

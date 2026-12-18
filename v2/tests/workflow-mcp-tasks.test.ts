@@ -1622,6 +1622,7 @@ describe("MCP Tasks (2026-07-28) workerd E2E", { timeout: 240_000 }, () => {
       // 6b. Approval input via REST POST /inputs/:waitId (!inp fallback):
       const apprStart = await api("POST", "/v2/agents/mcp-tasks-agent/workflows", {
         wait: false,
+        actor: "Clara Moss",
         notify: { webhook: `${serverUrl}/webhook/mcp-task-approval` },
         code: `return await wf.tool("tasks__task_approval_input", { id: 88, polls: 3 });`,
       });
@@ -1635,13 +1636,16 @@ describe("MCP Tasks (2026-07-28) workerd E2E", { timeout: 240_000 }, () => {
       );
       assert.ok(apprWait);
       assert.equal(apprWait.prompt.summary, "Continue task 88");
+      assert.deepEqual(apprWait.prompt.person, { id: "Clara Moss", name: "Clara Moss" });
       const hook = await until(
         async () => webhookDeliveries.find(d => d.path === "/webhook/mcp-task-approval" && d.body.includes("task.input_required")),
         Boolean,
         "approval webhook",
       );
       assert.equal(JSON.parse(hook!.body).data.input.prompt.summary, "Continue task 88");
+      assert.deepEqual(JSON.parse(hook!.body).data.input.prompt.person, apprWait.prompt.person);
       const apprRes = await api("POST", `/v2/agents/mcp-tasks-agent/inputs/${apprWait.waitId}`, {
+        actor: "Clara Moss",
         approved: false,
         message: "no thanks",
       });

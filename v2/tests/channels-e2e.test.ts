@@ -469,7 +469,7 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
           return out.status === "input_required" && out.inputs.length ? out : undefined;
         });
         assert.equal(record.inputs[0].kind, "approval");
-        return { ...run, inputId: record.inputs[0].id as string };
+        return { ...run, inputId: record.inputs[0].id as string, person: record.inputs[0].prompt.person };
       };
       const notes = () => inGroup().filter(call => String(call.body.text).includes("Waiting for approval from the team"));
 
@@ -483,6 +483,7 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
 
       // The customer asks for something that needs approval: a plain note, no buttons.
       const first = await pendingApproval(await say(customer, '[CALL:send_channel_message {"text":"REFUND-1 issued"}]'));
+      assert.deepEqual(first.person, { id: "channel:telegram:3131", name: "User3131" });
       await waitFor("waiting note", () => notes().length === 1);
       assert.ok(!inGroup().some(call => JSON.stringify(call.body.reply_markup ?? {}).includes(first.inputId)), "no approve/deny buttons for the customer");
 

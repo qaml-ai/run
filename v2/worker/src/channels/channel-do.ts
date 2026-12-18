@@ -1046,12 +1046,13 @@ export class ChannelDO extends DurableObject<Env> {
         "SELECT 1 FROM pending_inputs WHERE (agent_id = ?1 OR target_key = ?4) AND asker = ?2 AND kind = ?3 AND state = 'pending' LIMIT 1",
         agentId, event.sender.id, URL_INPUT, tkey,
       ).toArray().length > 0;
+      const senderName = event.sender.name ?? (cfg.adapter === "slack" ? who.sender?.name : undefined);
       const origin: ChannelOrigin = {
         channel: { id: cfg.id, kind: cfg.adapter! },
         conversation: { id: target.conversation, type: event.conversation.type, ...(typeof target.thread === "string" ? { thread: target.thread } : {}) },
         from: {
           id: event.sender.id, ...(event.sender.handle ? { handle: event.sender.handle } : {}),
-          ...(event.sender.name ? { name: event.sender.name } : {}), verified: event.sender.verified,
+          ...(senderName ? { name: senderName } : {}), verified: event.sender.verified,
         },
         public: cfg.adapter === "email",
       };

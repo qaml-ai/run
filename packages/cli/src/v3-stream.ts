@@ -22,13 +22,19 @@ export function plain(text: string) {
   return text.replace(/[\p{Cc}\p{Bidi_Control}]/gu, char => char === "\n" || char === "\t" ? char : "");
 }
 
-// Older servers may return unsafe summaries. Sanitize the JSON fallback too, leaving --json untouched.
-function displayPrompt(prompt: string | Record<string, unknown> | undefined): typeof prompt {
-  if (!prompt || typeof prompt !== "object" || !("summary" in prompt)) return prompt;
-  const { summary, ...rest } = prompt;
-  if (typeof summary !== "string" || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\p{Bidi_Control}]/u.test(summary)) return rest;
-  const line = summary.replace(/\s+/g, " ").trim();
-  return line && line.length <= 500 ? { ...rest, summary: line } : rest;
+function displayLine(value: unknown) {
+  if (typeof value !== "string" || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\p{Bidi_Control}]/u.test(value)) return;
+  const line = value.replace(/\s+/g, " ").trim();
+  return line && line.length <= 500 ? line : undefined;
+}
+
+// Sanitize older servers' display fields, including the JSON fallback. Leave --json untouched.
+type Prompt = Run["inputs"][number]["prompt"];
+function displayPrompt(prompt: Prompt): Prompt {
+  if (!prompt || typeof prompt !== "object") return prompt;
+  const { summary, person, ...rest } = prompt;
+  const id = displayLine(person?.id);
+  return { ...rest, summary: displayLine(summary), person: id ? { id, name: displayLine(person?.name) } : undefined };
 }
 
 export function eventLine(event: AgentEvent) {
@@ -117,8 +123,9 @@ export async function streamV3(client: CamelRunV3, session: string, options: {
         const text = typeof prompt === "string" ? prompt : prompt?.question ?? prompt?.message;
         const summary = text && typeof prompt === "object" && typeof prompt?.summary === "string" && prompt.summary
           ? " " + prompt.summary : "";
+        const person = text && typeof prompt === "object" ? prompt.person : undefined;
         const choices = text && typeof prompt === "object" && prompt?.options ? " " + JSON.stringify(prompt.options) : "";
-        io.err(plain(`inputId ${id}  ${text ?? JSON.stringify(prompt ?? {})}${summary}${choices}`));
+        io.err(plain(`inputId ${id}  ${text ?? JSON.stringify(prompt ?? {})}${summary}${person ? " (for " + (person.name ?? person.id) + ")" : ""}${choices}`));
       }
     }
   }
