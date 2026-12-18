@@ -112,7 +112,6 @@ function start(path: string, { noGoals, failTotalsOnce, issues, truncated }: {
       }
       return Response.json(summary(q));
     }
-    if (route === "analytics/sql") return Response.json({ rows: [], scope: { tables: [] }, coverage: {} });
     if (route === "runs") {
       const stuck = q.goalHit === "false";
       const run = {

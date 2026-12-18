@@ -98,8 +98,13 @@ function index(data = rows, options: Options = {}) {
       if (filter && options.handoffReady) await options.handoffReady;
       const window = { since: +q.since, until: +q.until };
       const count = (status: string) => runs.filter(run => run.status === status).length;
-      const totals = { runs: runs.length, failed: count("failed"), completed: count("completed"), cancelled: count("cancelled"), active: 0 };
-      const counts = { distinctPeople: new Set(runs.map(r => r.personId).filter(Boolean)).size };
+      const totals = {
+        runs: runs.length, failed: count("failed"), completed: count("completed"), cancelled: count("cancelled"), active: 0,
+        costUsd: runs.reduce((sum, run) => sum + run.costUsd, 0), toolErrors: 0,
+      };
+      const counts = {
+        distinctPeople: new Set(runs.map(r => r.personId).filter(Boolean)).size, groupsTotal: new Set(runs.map(r => r.sessionId)).size,
+      };
       return Response.json({ scope, window, scannedWindow: window, counts, groups: [], totals, truncated });
     }
     throw new Error("Unexpected request " + url);

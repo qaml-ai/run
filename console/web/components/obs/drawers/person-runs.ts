@@ -56,9 +56,9 @@ async function readActivity(filter: Filter, signal?: AbortSignal) {
     sessions: truncated ? new Set(runs.map(run => run.sessionId)).size : counts.groupsTotal,
     failed: truncated ? runs.filter(run => run.status === "failed").length : totals.failed,
     toolFailed: runs.filter(run => run.status !== "failed" && run.failedTools.length > 0).length,
-    // Every run was read when the scan stopped: they count only if each says whether a handoff ended it.
-    handedOff: !truncated ? handoffs
-      : runs.every(run => run.status !== "completed" || run.handedOff !== undefined) ? runs.filter(isHandedOff).length : undefined,
+    // Only when every run read says whether a handoff ended it. Every run was read when the scan stopped.
+    handedOff: !runs.every(run => run.status !== "completed" || run.handedOff !== undefined) ? undefined
+      : truncated ? runs.filter(isHandedOff).length : handoffs,
   };
 }
 

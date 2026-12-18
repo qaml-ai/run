@@ -63,18 +63,23 @@ function runsFilter() {
   return Object.fromEntries(new URLSearchParams(new URLSearchParams(location.search).get("runs")!));
 }
 
-it("sums whole weeks and the partial last week, carrying forward any truncation", async () => {
-  const queries = summaries([{ runs: 3 }, { runs: 7, truncated: true }, { runs: 1 }]);
+it("reads one summary over the totals' range and carries its truncation", async () => {
+  const queries = summaries([{ runs: 11, truncated: true }]);
   const input = { since: day(0), until: now, agent: "support" };
   expect(await readHandedOff(input)).toEqual({ runs: 11, truncated: true });
-  expect(queries).toEqual([[day(0), day(7)], [day(7), day(14)], [day(14), now]].map(([since, until]) => ({
-    since: String(since), until: String(until - 1), agent: "support", groupBy: "model", handedOff: "true",
-  })));
+  expect(queries).toEqual([{ since: String(day(0)), until: String(now - 1), agent: "support", groupBy: "model", handedOff: "true" }]);
 });
 
-it("discards the entire handoff count if just one week omits the echo", async () => {
-  summaries([{ runs: 3 }, { runs: 20, echo: false }, { runs: 1 }]);
+it("discards the handoff count when the summary omits the echo", async () => {
+  summaries([{ runs: 20, echo: false }]);
   expect(await readHandedOff({ since: day(0), until: now })).toBeNull();
+});
+
+it("measures nothing from a handoff count that stopped short", async () => {
+  summaries([{ runs: 3, truncated: true }]);
+  show();
+  await screen.findByText("How runs ended can't be measured for this range.");
+  expect(screen.queryByRole("img")).toBeNull();
 });
 
 it("splits the 20 runs into four disjoint counts and opens the matching runs for each", async () => {

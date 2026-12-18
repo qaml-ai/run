@@ -213,12 +213,10 @@ function stubApi(id = sample) {
       api.requests.push(query.sql);
       if (api.unavailable) return Response.json({ error: { code: "analytics_backend_unavailable" } }, { status: 503 });
       if (query.sql.includes("FROM admission_events")) return sqlPage(query, "admission_events", []);
-      if (query.sql.includes("FROM errors WHERE") && query.sql.includes("AS failed_runs")) {
-        return sqlPage(query, "errors", [{
-          issue_key: issue, layer: "tool", category: "timeout", tool_name: "create_refund",
-          summary: "Timed out after 30s", first_ts: iso(since), last_ts: iso(startedAt),
-          errors: api.issueRuns === 1 ? 2 : 143, runs: api.issueRuns, finished_runs: 1, failed_runs: api.issueRuns - 1, people: 1,
-        }]);
+      // One run that recovered from two errors in the issue counts as one affected run.
+      if (api.issueRuns === 1 && query.sql.includes("FROM errors WHERE") && query.sql.includes("AS failed_runs")) {
+        const row = (await analytics(query, id).json()).rows[0];
+        return sqlPage(query, "errors", [{ ...row, people: 1, errors: 2, runs: 1, finished_runs: 1, failed_runs: 0 }]);
       }
       if (api.issueRuns === 1 && query.sql.includes("FROM errors WHERE")) {
         const row = (await analytics(query, id).json()).rows[0];
@@ -410,7 +408,7 @@ it("counts one affected run for two recovered errors, including one-offs in the 
   const api = stubApi("run_recovered_twice");
   api.issueRuns = 1;
   start(`sessions/${session}?agent=support&run=run_recovered_twice`);
-  const issue = await screen.findByRole("button", { name: "Part of Timed out after 30s 1 run in the last 7 days" });
+  const issue = await screen.findByRole("button", { name: "Part of: 1 person hit create_refund timeouts 1 run in the last 7 days" });
   expect(issue).toBeTruthy();
   const grouped = api.requests.find(sql => sql.includes("AS failed_runs"));
   expect(grouped).toContain("COUNT(DISTINCT CASE");

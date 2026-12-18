@@ -94,7 +94,7 @@ function open(run: RunRecord, options: Options = {}) {
         }
         rows = steps;
       }
-      if (table === "errors") rows = issueKeys.map(issue_key => ({ issue_key }));
+      if (table === "errors") rows = issueKeys.map(issue_key => ({ issue_key, ts: new Date(startedAt).toISOString() }));
       return Response.json({ scope: { tables: [table] }, coverage: {}, columns: [], rows });
     }
     requests.push(init.method + " " + pathname);
@@ -188,7 +188,7 @@ it.each([
   { day: 16, age: 9, issueKeys: ["timeout"], days: 30 },
   { day: 17, age: 9, issueKeys: [], days: 7 },
 ])("uses $days days for a run $age days ago with issue keys $issueKeys", async ({ day, age, issueKeys, days }) => {
-  // Each day has a fresh issue cache, so an unnecessary 30-day read is visible.
+  // Each day has a fresh issue cache, so an unnecessary read is visible. A run without issues reads none.
   vi.mocked(Date.now).mockReturnValue(+new Date(2026, 11, day, 13));
   const start = +new Date(2026, 11, day - age, 12);
   open({ ...record("issues_" + day), startedAt: start, endedAt: start + 4000 }, { issueKeys });
@@ -202,14 +202,15 @@ it.each([
     expect(screen.queryByRole("button", { name: /^Part of/ })).toBeNull();
   }
   const ranges = vi.mocked(api.listIssueGroups).mock.calls.map(([query]) => query.buckets.length);
-  expect(ranges).toEqual(days === 30 ? [7, 30] : [7]);
+  expect(ranges).toEqual(issueKeys.length ? [days] : []);
 });
 
-it("uses a session in the URL directly and names a run with no message by its person", async () => {
+it("looks a run up by its ID over a session page and names a run with no message by its person", async () => {
+  // Quick find can open another session's run over this one, so the session in the URL isn't taken as the run's.
   const { requests, flat, nested } = open({ ...record("known"), title: null }, { message: null, onSession: true });
   await screen.findByRole("dialog", { name: "Run for Alex" });
-  expect(requests).toContain(nested);
-  expect(requests).not.toContain(flat);
+  expect(requests).toContain(flat);
+  expect(requests).not.toContain(nested);
   expect(requests.some(r => r.includes("FROM runs"))).toBe(false);
 });
 

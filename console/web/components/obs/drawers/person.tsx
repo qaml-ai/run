@@ -92,7 +92,7 @@ export function PersonDrawer({ value }: { value: string }) {
           <dl className="bg-card grid grid-cols-4 border">
             <Stat label="Sessions" value={formatCount(summary.sessions)} />
             <Stat label="Runs" value={formatCount(summary.count)} />
-            {/* Handed off when the whole filter's count is known; otherwise the runs that finished despite a failed tool. */}
+            {/* Handed off when it's counted for the whole filter; otherwise the runs that finished despite a failed tool. */}
             {summary.handedOff !== undefined ? (
               <>
                 <Stat label="Handed off" value={formatCount(summary.handedOff)} />
