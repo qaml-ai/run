@@ -22,6 +22,14 @@ def _segment(value: str) -> str:
     return b.seg(value)
 
 
+def _model_id(value: str) -> str:
+    """Catalog IDs contain slashes (azure/gpt-6-luna). Check each part, then encode the slashes too."""
+    parts = value.split("/") if value else [""]
+    if any(not p or p in (".", "..") or any(ord(c) < 32 for c in p) or "\\" in p for p in parts):
+        raise CamelRunError("Invalid path parameter", code="invalid_request")
+    return b.seg(value)
+
+
 class _Operations(Generic[_Result]):
     """Share the v3 operation list between synchronous and asynchronous HTTP transports."""
 
@@ -234,6 +242,14 @@ class _Operations(Generic[_Result]):
         return self._send("GET", "/v3/slots/history", dict(
             since=since, until=until, bucket_ms=bucket_ms, agent=agent, group_by=group_by, cursor=cursor,
         ))
+
+    def list_models(self, **options: Any) -> _Result:
+        """Usable models by default. Follow nextCursor with cursor=."""
+        return self._send("GET", "/v3/models", options)
+
+    def get_model(self, model_id: str, **options: Any) -> _Result:
+        """Read one catalog model by its exact ID, e.g. "azure/gpt-6-luna"."""
+        return self._send("GET", f"/v3/models/{_model_id(model_id)}", options)
 
     def query_sql(self, sql: str, **options: Any) -> _Result:
         return self._send("POST", "/v3/analytics/sql", dict(options, sql=sql))

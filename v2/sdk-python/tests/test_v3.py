@@ -69,6 +69,21 @@ async def test_slot_history(api):
                 }
 
 
+def test_models(api):
+    page = {"models": [{"id": "azure/gpt-6-luna"}], "nextCursor": None}
+    api.add("GET", "/v3/models", json_response(page))
+    api.add("GET", "/v3/models/azure/gpt-6-luna", json_response(page["models"][0]))
+    with httpx.Client(transport=httpx.MockTransport(api.handler)) as http:
+        client = CamelRun(API_KEY, BASE_URL, http_client=http)
+        assert client.list_models(provider="azure", key_scope="team", limit=5) == page
+        assert dict(api.requests[-1].url.params) == {"provider": "azure", "keyScope": "team", "limit": "5"}
+        assert client.get_model("azure/gpt-6-luna", key_scope="team")["id"] == "azure/gpt-6-luna"
+        assert api.requests[-1].url.raw_path == b"/v3/models/azure%2Fgpt-6-luna?keyScope=team"
+        for bad in ("", "azure/", "/gpt", "azure/../keys", "a\\b"):
+            with pytest.raises(CamelRunError):
+                client.get_model(bad)
+
+
 async def test_async_console_reads_and_webhooks(api):
     page = {"events": [], "scope": {}, "coverage": {}, "nextCursor": None}
     api.add("GET", "/v3/events", json_response(page))
