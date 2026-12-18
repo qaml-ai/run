@@ -6,6 +6,7 @@ import { FILE_LIMITS } from "./lib/limits.ts";
 import { managedMcpCalls, type ManagedMcpCall } from "./v3/workflows.ts";
 import { boundRunReply, MAX_RUN_REPLY_BYTES } from "./run-poll.ts";
 import { fitPrefix, prettyBytes } from "./hosted-mcp-evals.ts";
+import type { McpExtraLike } from "./hosted-mcp-swarm.ts";
 import { MCP_BUDGET_POLICY } from "./hosted-mcp-workflows.ts";
 import { sharedAgentConfigFields } from "./hosted-mcp-agent-config.ts";
 import { collectSensitiveStrings, scrubSecretsFromText, SENSITIVE_MCP_META_KEY } from "./lib/sensitive-mcp.ts";
@@ -182,22 +183,20 @@ function fields(): Partial<Record<V3Operation, z.ZodRawShape>> {
 // Keep a complete JSON envelope. Trim oversized records before fitting whole rows to a list page.
 function workflowReply(data: Record<string, unknown>) {
   if (prettyBytes(data) <= MAX_RUN_REPLY_BYTES) return data;
+  if (data.coverage) data = { ...data, coverage: { ...data.coverage, truncated: true } };
   const hints = { result: "read the workflow over REST", output: "read the workflow over REST" };
   if (!Array.isArray(data.workflows)) {
     // boundRunReply protects taskId and cursor. Keep the workflow ID too, even when the event page alone is large.
-    const { workflowId, ...record } = data;
-    const wrap = (row: Record<string, unknown>) => ({ ...row, workflowId });
+    const { workflowId, coverage, nextCursor, ...record } = data;
+    const wrap = (row: Record<string, unknown>) => ({ ...row, workflowId, coverage, nextCursor });
     const out: Record<string, unknown> = wrap(boundRunReply(record, MAX_RUN_REPLY_BYTES, wrap, hints));
-    if (out.moreEvents && data.coverage) {
-      out.nextCursor = String(out.cursor);
-      out.coverage = { ...data.coverage, truncated: true };
-    }
+    if (out.moreEvents && data.coverage) out.nextCursor = String(out.cursor);
     return out;
   }
   const rows = data.workflows;
   const page = (n: number) => ({
     ...data, workflows: rows.slice(0, n),
-    ...(n < rows.length && { nextCursor: rows[n - 1].workflowId, coverage: { ...data.coverage as object, truncated: true } }),
+    ...(n < rows.length && { nextCursor: rows[n - 1].workflowId }),
   });
   if (rows.length && prettyBytes(page(1)) > MAX_RUN_REPLY_BYTES) {
     const single = page(1);
@@ -212,7 +211,7 @@ export function createV3McpServer(
   dispatch: ((request: Request) => Promise<Response>) | undefined,
   sensitiveTools: Set<string>,
   cap: (value: string) => string,
-  managed?: () => ManagedMcpCall,
+  managed?: (extra: McpExtraLike) => ManagedMcpCall,
 ): McpServer {
   const server = new McpServer({ name: "camelrun", title: "camelRun v3", version: "3.0.0" }, {
     instructions: "An agent is reusable configuration. Create a session to snapshot it. Send a prompt with send_message and check get_run. Each tool accepts its v3 REST path parameters and query or JSON body fields as top-level arguments.",
@@ -249,7 +248,7 @@ export function createV3McpServer(
         ...(name === "reset_session_models" && { idempotentHint: true }),
       },
       ...(sensitive ? { _meta: { [SENSITIVE_MCP_META_KEY]: true } } : {}),
-    }, async (args) => {
+    }, async (args, extra) => {
       if (!dispatch || !rawBearer) throw new Error("Authenticated dispatcher unavailable");
       const body: Record<string, unknown> = { ...args };
       if (webhook || credential) {
@@ -282,7 +281,7 @@ export function createV3McpServer(
         }) }] };
       }
       const request = new Request(url, { method, headers, body: query ? undefined : JSON.stringify(body) });
-      if (workflow && managed) managedMcpCalls.set(request, managed());
+      if (workflow && managed) managedMcpCalls.set(request, managed(extra));
       const response = await dispatch(request);
       const data = await response.json<Record<string, unknown>>();
       // A session bearer belongs to the API client and must never enter model context.

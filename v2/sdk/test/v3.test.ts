@@ -80,6 +80,34 @@ test("workflow methods preserve IDs, null budgets and event cursors", async () =
   ]);
 });
 
+test("workflow starts distinguish validation from execution and forward retry aliases", async () => {
+  const { workflows } = new CamelRunV3({ apiKey: "test", fetch: async (_, init) => {
+    const body = JSON.parse(String(init?.body));
+    assert.equal(body.requestId, "retry");
+    return Response.json(body.validateOnly ? { valid: true } : { workflowId: "wf", taskId: "task" });
+  } });
+  const body = { code: "return 1", requestId: "retry" };
+  const check = await workflows.start("work", { ...body, validateOnly: true });
+  const preflight = await workflows.startEntry({ ...body, validateOnly: true });
+  const valid: boolean[] = [check.valid, preflight.valid];
+  assert.deepEqual(valid, [true, true]);
+  const ids: string[] = [
+    (await workflows.start("work", body)).workflowId,
+    (await workflows.start("work", { ...body, validateOnly: false })).workflowId,
+    (await workflows.startEntry(body)).taskId,
+    (await workflows.startEntry({ ...body, validateOnly: false })).taskId,
+  ];
+  assert.deepEqual(ids, ["wf", "wf", "task", "task"]);
+  for (const validateOnly of [true, false]) {
+    const session = await workflows.start("work", { ...body, validateOnly });
+    const entry = await workflows.startEntry({ ...body, validateOnly });
+    // @ts-expect-error A dynamic flag can return validation without a workflow ID.
+    assert.equal(session.workflowId, validateOnly ? undefined : "wf");
+    // @ts-expect-error A dynamic flag can return validation without a handle.
+    assert.equal(entry.taskId, validateOnly ? undefined : "task");
+  }
+});
+
 test("422 workflow errors retain the failed record", async () => {
   const record = { workflowId: "wf_1", status: "failed", error: { message: "agent definition", code: "script_failed" } };
   const client = new CamelRunV3({ apiKey: "test", fetch: async () => Response.json(record, { status: 422 }) });

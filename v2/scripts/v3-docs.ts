@@ -222,7 +222,7 @@ const workflowBudget = { type: ["number", "null"], description: "Null removes th
 const workflow = {
   code: text, input: {}, wait: flag, idempotencyKey: text, name: text, description: cursor, budgetUsd: workflowBudget,
   phases: list(object({ id: text, name: text, description: cursor }, "name")), timeoutSeconds: usd,
-  maxChildren: int, actor: text, notify: object({ webhook: text }, "webhook"),
+  maxChildren: int, actor: text, notify: { ...object({ webhook: text }, "webhook"), type: ["object", "null"] },
 };
 const entryFields = { ...workflow, repo: text, credential: text, model: text, waitSeconds: int };
 const startAliases = {
@@ -232,6 +232,7 @@ const startAliases = {
 const schemas = {
   Workflow: object({
     workflowId: text, replayScope: text, status: workflowStatus, result: {}, output: {}, logs: list(text),
+    error: { ...object({ code: text, message: text }, "code", "message"), type: ["object", "null"] },
     startedAt: int, endedAt: nullableInt, costUsd: usd, waiting: list(object()), resumeCount: int,
   }, "workflowId", "status", "replayScope"),
   WorkflowEntry: { allOf: [ref("Workflow"), object({

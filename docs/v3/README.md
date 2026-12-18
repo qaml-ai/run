@@ -688,7 +688,8 @@ camelrun v3 workflows cancel ticket-41 "$workflowId"
 
 Use the returned `workflowId` for session operations. A start returns 202 while
 running, parked or idle, 422 on failure and 200 otherwise. Pass `idempotencyKey`
-to retry a start. The record's `replayScope` identifies cached steps. Reads use
+to retry a start. An active retry returns the same workflow ID. After completion,
+a new ID can reuse finished steps under the same `replayScope`. Reads use
 `scope` for selection metadata. Lists return the newest 50 by default, up to 200.
 Pass `nextCursor` as `cursor` for older workflows, or use `workflows list --all`.
 If a start fails with HTTP 422, both SDKs keep the record on `CamelRunError.workflow`.
@@ -712,7 +713,10 @@ managed tools through hosted MCP with a single-team grant. MCP workflow tools
 reject unknown arguments. Starts and validation require a positive `budgetUsd`
 of at most $50. MCP resumes can omit the budget or supply a positive amount
 up to $50. Use REST with a full-access team key to remove it. Large MCP replies
-retain identifiers and cursors. Read the record through REST for full output.
+retain identifiers and cursors. A shortened read sets `coverage.truncated` even
+when `nextCursor` is null. Read the record through REST for full output.
+Managed MCP starts and polls send progress during long waits when requested.
+Disconnecting ends the wait and leaves the workflow running.
 
 ## Issues
 

@@ -9,11 +9,21 @@ test("v3 reference and OpenAPI match every REST method and hosted MCP tool", () 
   assert.equal(readFileSync(new URL("README.md", docs), "utf8"), reference(), regenerate);
   const spec = readFileSync(new URL("openapi.json", docs), "utf8");
   assert.equal(spec, openapi, regenerate);
-  const { paths } = JSON.parse(spec);
+  const { paths, components } = JSON.parse(spec);
+  const { error } = components.schemas.Workflow.properties;
+  assert.deepEqual(error.type, ["object", "null"]);
+  assert.deepEqual(error.required, ["code", "message"]);
+  for (const key of error.required) assert.equal(error.properties[key].type, "string");
+  assert.equal(components.schemas.WorkflowEntry.allOf[0].$ref, "#/components/schemas/Workflow");
   for (const [name, [method, route]] of Object.entries(v3Routes)) {
     const path = route.replace(/:(\w+)/g, "{$1}");
     const operation = paths[path][method.toLowerCase()];
     assert.equal(operation.operationId, name);
+    if (["start_workflow", "start_workflow_entry", "validate_workflow"].includes(name)) {
+      const { notify } = operation.requestBody.content["application/json"].schema.properties;
+      assert.deepEqual(notify.type, ["object", "null"]);
+      assert.deepEqual(notify.required, ["webhook"]);
+    }
     if (name === "start_workflow" || name === "start_workflow_entry") {
       const type = name === "start_workflow" ? "Workflow" : "WorkflowEntry";
       assert.equal(operation.responses["422"].content["application/json"].schema.$ref, "#/components/schemas/" + type);

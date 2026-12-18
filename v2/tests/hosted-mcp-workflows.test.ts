@@ -540,6 +540,40 @@ describe("run_workflow over Hosted MCP (workerd)", { timeout: 300_000 }, () => {
     await call("task_cancel", { taskId });
   });
 
+  it("v3 managed starts and polls send progress, and disconnects leave the workflow running", async () => {
+    const progress = async (name: string, args: Record<string, unknown>) => {
+      const ac = new AbortController();
+      const res = await fetch(`${base}/v3/mcp`, {
+        method: "POST", signal: ac.signal,
+        headers: { authorization: `Bearer ${key}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: rpcId++, method: "tools/call",
+          params: { name, arguments: { ...args, waitSeconds: 30 }, _meta: { progressToken: name } } }),
+      });
+      assert.equal(res.status, 200);
+      const reader = res.body!.getReader();
+      const decoder = new TextDecoder();
+      let raw = "";
+      while (!raw.includes(name)) {
+        const chunk = await reader.read();
+        assert.ok(!chunk.done, "expected progress before the end of the wait");
+        raw += decoder.decode(chunk.value, { stream: true });
+      }
+      assert.match(raw, /notifications\/progress/);
+      const pending = reader.read();
+      ac.abort();
+      await assert.rejects(pending, { name: "AbortError" });
+    };
+    await progress("start_workflow_entry", { code: "await wf.sleep(60000)", budgetUsd: 1, requestId: "v3-abort" });
+    const list = await api("GET", "/v2/agents/workflow-host/workflows");
+    const wf = list.json.workflows.find((row: { scope: string }) => row.scope === "wf:v3-abort");
+    assert.ok(wf);
+    const handle = `workflow:workflow-host:${wf.workflowId}`;
+    await progress("get_workflow_entry", { handle, cursor: 0 });
+    const still = await call("task_status", { taskId: handle, waitSeconds: 0 });
+    assert.ok(["running", "parked"].includes(still.json.status));
+    await call("task_cancel", { taskId: handle });
+  });
+
   describe("an agent's own background run_workflow wakes it once per outcome", () => {
     const wakes = async (agentId: string) => (await peek(agentId)).runs.filter((r) => r.idempotency_key?.startsWith("wfwake:"));
     const startBg = async (key: string, args: Record<string, unknown>) => {

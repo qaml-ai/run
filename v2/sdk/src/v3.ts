@@ -166,7 +166,12 @@ export type SessionModelResult = {
   skips: { id: string; reason: string }[]; failures: { id: string; reason: string }[]; nextCursor: string | null;
 };
 
+export type WorkflowValidation = { valid: boolean; errors: JsonObject[]; warnings: JsonObject[]; plan: JsonObject };
+type StartResult<T extends StartWorkflow, R> = T extends { validateOnly: true } ? WorkflowValidation
+  : "validateOnly" extends keyof T ? true extends T["validateOnly"] ? R | WorkflowValidation : R
+  : R;
 export type StartWorkflow = {
+  requestId?: string; validateOnly?: boolean;
   code: string; input?: unknown; wait?: boolean; idempotencyKey?: string; name?: string; description?: string | null;
   phases?: { id?: string; name: string; description?: string | null }[]; budgetUsd?: number | null;
   timeoutSeconds?: number; maxChildren?: number; actor?: string; notify?: { webhook: string } | null;
@@ -258,20 +263,21 @@ export class CamelRunV3 {
   };
 
   readonly workflows = {
-    start: (session: string, body: StartWorkflow & { spendLimitUsd?: number | null; pauseOnBudget?: boolean }) =>
-      this.request<Workflow>("start_workflow", { params: { session }, body }),
+    start: <T extends StartWorkflow & { spendLimitUsd?: number | null; pauseOnBudget?: boolean }>(session: string, body: T) =>
+      this.request<StartResult<T, Workflow>>("start_workflow", { params: { session }, body }),
     list: (session: string, query?: { status?: Workflow["status"]; cursor?: string; limit?: number }) =>
       this.request<{ workflows: Workflow[]; nextCursor: string | null }>("list_workflows", { params: { session }, query }),
     get: (session: string, workflowId: string) => this.request<Workflow>("get_workflow", { params: { session, workflowId } }),
     resume: (session: string, workflowId: string, body?: { budgetUsd?: number | null }) =>
       this.request<Workflow>("resume_workflow", { params: { session, workflowId }, body }),
     cancel: (session: string, workflowId: string) => this.request<Workflow>("cancel_workflow", { params: { session, workflowId } }),
-    startEntry: (body: StartWorkflowEntry) => this.request<WorkflowEntry>("start_workflow_entry", { body }),
+    startEntry: <T extends StartWorkflowEntry>(body: T) =>
+      this.request<StartResult<T, WorkflowEntry>>("start_workflow_entry", { body }),
     getEntry: (handle: string, query?: { cursor?: number; waitSeconds?: number }) =>
       this.request<WorkflowEntry>("get_workflow_entry", { params: { handle }, query }),
     cancelEntry: (handle: string) => this.request<WorkflowEntry & { cancelled: boolean }>("cancel_workflow_entry", { params: { handle } }),
     validate: (body: StartWorkflowEntry) =>
-      this.request<{ valid: boolean; errors: JsonObject[]; warnings: JsonObject[]; plan: JsonObject }>("validate_workflow", { body }),
+      this.request<WorkflowValidation>("validate_workflow", { body }),
   };
 
   readonly issues = {

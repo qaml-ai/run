@@ -404,9 +404,17 @@ test("hosted MCP separates the v3 agent and session catalog from v2", async (t) 
     assert.equal(poll.json.taskId, handle);
     assert.equal(typeof poll.json.cursor, "number");
     assert.ok(poll.text.length < 40000);
+    const session = entry.json.sessionKey;
+    const detail = await call("get_workflow", { session, workflowId: entry.json.workflowId }, oauth);
+    const only = await call("list_workflows", { session, status: "completed" }, oauth);
+    assert.equal(only.json.workflows.length, 1);
+    for (const read of [poll, detail, only]) {
+      assert.equal(read.json.coverage.truncated, true);
+      assert.equal(read.json.nextCursor, null);
+      assert.ok((read.json.workflows?.[0] ?? read.json).truncated.result);
+    }
     assert.equal((await call("cancel_workflow_entry", { handle }, oauth)).json.cancelled, false);
     assert.equal((await stack.api(oauth, "/v3/workflows/" + encodeURIComponent(handle))).status, 403);
-    const session = entry.json.sessionKey;
     const list = await call("list_workflows", { session }, oauth);
     assert.equal(list.json.workflows.length, 1);
     assert.equal(list.json.workflows[0].workflowId, entry.json.workflowId);

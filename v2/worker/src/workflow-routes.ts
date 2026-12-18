@@ -183,6 +183,8 @@ function startOptionProblems(body: WorkflowEntryBody): string[] {
 
 /** What the workflow entry core needs from its caller (the REST routes here, Hosted MCP's run_workflow). */
 export interface WorkflowEntryDeps {
+  /** MCP waits can stop following without cancelling the durable workflow. */
+  wait?: WorkflowWaitFn;
   env: Env;
   tenantStub: WorkflowHostDeps["tenantStub"];
   publicOrigin: string;
@@ -321,7 +323,7 @@ export async function validateWorkflowEntry(
 }
 
 export type WorkflowWaitFn = (
-  stub: RpcStub<AgentDO>, workflowId: string, waitMs: number, initial: WorkflowRecord,
+  stub: RpcStub<AgentDO>, workflowId: string, waitMs: number, initial?: WorkflowRecord,
 ) => Promise<WorkflowRecord>;
 
 /** Both schedule adapters already require agent:admin. Starting a workflow also needs run access. */
@@ -342,7 +344,6 @@ export function startAgentWorkflow(stub: RpcStub<AgentDO>, body: RunWorkflowBody
 /** `POST /v2/workflows`: resolve (or create) the host agent, start the workflow, wait up to `waitSeconds`. */
 export async function startWorkflowEntry(
   d: WorkflowEntryDeps, auth: AuthContext, body: WorkflowEntryBody, policy: WorkflowBudgetPolicy = {},
-  wait?: WorkflowWaitFn,
 ): Promise<{ record: WorkflowRecord; view: Record<string, unknown> }> {
   if (typeof body.code !== "string" || !body.code.trim()) throw new ApiError(400, "invalid_request", "`code` is required");
   checkWorkflowInput(body.input);
@@ -384,8 +385,8 @@ export async function startWorkflowEntry(
   });
   if (waitMs > 0 && (record.status === "running" || (record.status === "parked" && !hasInteractiveWait(record.waiting)))) {
     const id = record.workflowId;
-    record = wait
-      ? await wait(stub, id, waitMs, record)
+    record = d.wait
+      ? await d.wait(stub, id, waitMs, record)
       : await newRpc("waitWorkflow", () => stub.waitWorkflow(id, waitMs));
   }
   const id = record.workflowId;
@@ -396,13 +397,13 @@ export async function startWorkflowEntry(
 
 /** `GET /v2/workflows/:handle`: the record after an optional wait, and the events after `cursor` (or the latest cursor). */
 export async function readWorkflowEntry(
-  d: Pick<WorkflowEntryDeps, "agentStub">, handle: { agentKey: string; workflowId: string }, cursor: number | undefined, waitMs: number,
+  d: Pick<WorkflowEntryDeps, "agentStub" | "wait">, handle: { agentKey: string; workflowId: string }, cursor: number | undefined, waitMs: number,
 ): Promise<{ record: WorkflowRecord; view: Record<string, unknown> }> {
   const { agentKey, workflowId } = handle;
   const stub = await d.agentStub(agentKey, "read");
-  const record = waitMs > 0
-    ? await newRpc("waitWorkflow", () => stub.waitWorkflow(workflowId, waitMs))
-    : await stub.getWorkflow(workflowId);
+  const record = waitMs <= 0 ? await stub.getWorkflow(workflowId)
+    : d.wait ? await d.wait(stub, workflowId, waitMs)
+    : await newRpc("waitWorkflow", () => stub.waitWorkflow(workflowId, waitMs));
   const events = await newRpc("getWorkflowEventPage", () => stub.getWorkflowEventPage(workflowId, cursor));
   const page = cursor === undefined ? { cursor: events.latestSeq } : workflowEventsPage(events, cursor);
   return { record, view: workflowEntryView(agentKey, record, page, waitMs) };

@@ -1380,6 +1380,43 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
     assert.equal((await api("/v3/agents")).agents.length, 1);
   });
 
+  await t.test("both REST starts validate without executing and normalize retry keys before dispatch", async () => {
+    const { api, rejects } = await tenant();
+    const session = await api("/v3/sessions", "POST", { key: "aliases" });
+    const scoped = client(session.sessionToken);
+    const path = "/v3/sessions/aliases/workflows";
+    const body = { code: "return 42", budgetUsd: 1, wait: true, notify: null };
+    for (const route of [path, "/v3/workflows"]) {
+      const check = { ...body, validateOnly: true, requestId: "check" };
+      const result = await api(route, "POST", check);
+      assert.equal(result.valid, true);
+      assert.equal(result.workflowId, undefined);
+      await scoped.rejects(403, "forbidden", route, "POST", check);
+      for (const flags of [{ validateOnly: "true" }, { validateOnly: null }, { requestId: 42 },
+        { requestId: " " }, { requestId: "first", idempotencyKey: "second" }]) {
+        await rejects(400, "invalid_request", route, "POST", { ...body, ...flags });
+      }
+    }
+    assert.deepEqual((await api(path)).workflows, []);
+    await rejects(404, "session_not_found", "/v3/sessions/workflow-host");
+    await scoped.rejects(403, "forbidden", "/v3/workflows", "POST", body);
+    for (const [route, start] of [[path, scoped.api], ["/v3/workflows", api]] as const) {
+      const first = await start(route, "POST", { ...body, requestId: "retry", validateOnly: false });
+      assert.ok(first.workflowId);
+      assert.equal(first.result, 42);
+      const retry = await start(route, "POST", { ...body, idempotencyKey: "retry" });
+      // Finished steps share the replay scope. Only active retries must return the same ID.
+      assert.equal(first.replayScope, "wf:retry");
+      assert.equal(retry.replayScope, first.replayScope);
+      const slow = { ...body, code: "await wf.sleep(60000)", wait: false };
+      const active = await start(route, "POST", { ...slow, requestId: "active" });
+      const attached = await start(route, "POST", { ...slow, idempotencyKey: "active" });
+      assert.equal(attached.workflowId, active.workflowId);
+      const target = active.taskId ? "/v3/workflows/" + encodeURIComponent(active.taskId) : path + "/" + active.workflowId;
+      await start(target + "/cancel", "POST");
+    }
+  });
+
   await t.test("session workflows share v2 records, access checks and resume budgets", async () => {
     const { api, rejects, request } = await tenant();
     const session = await api("/v3/sessions", "POST", { key: "work" });

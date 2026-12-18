@@ -8,3 +8,5 @@ existing workflow engine and share records with v2. See `docs/v3/README.md`.
 Connected apps can use managed workflows through hosted MCP. Both start
 tools recognize `validateOnly` and `requestId`. Workflow lists support
 `cursor`, and the SDKs keep failed start records on `CamelRunError.workflow`.
+Managed MCP waits report progress on request. Workflows continue after
+disconnect. Shortened MCP reads mark their coverage as truncated.

@@ -1289,11 +1289,11 @@ export async function serveHostedTenantMcp(
   const shouldStream = authed.messages.some((m) => m?.method === "tools/call" && m?.params?._meta?.progressToken !== undefined);
   const sensitiveTools = new Set<string>();
   const server = v3
-    ? createV3McpServer(authed, dispatch, sensitiveTools, cappedResultText, () => {
+    ? createV3McpServer(authed, dispatch, sensitiveTools, cappedResultText, extra => {
         const { auth, publicOrigin, runCreds } = authed;
         const tenantStub = getTenantStub(env, auth.tenantId);
         const deps = { env, auth, publicOrigin, runCreds, tenantStub };
-        return { deps: mcpWorkflowDeps({ ...deps, upsertAgent: args => upsertMcpAgent(deps, args) }), policy: MCP_BUDGET_POLICY };
+        return { deps: mcpWorkflowDeps({ ...deps, upsertAgent: args => upsertMcpAgent(deps, args) }, extra), policy: MCP_BUDGET_POLICY };
       })
     : createTenantMcpServer(env, ctx, authed, dispatch, sensitiveTools);
   const hasSensitiveCall = authed.messages.some(
