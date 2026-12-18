@@ -9,5 +9,5 @@ export const useDrawerKind = () => useContext(DrawerKindContext);
 
 /** What the drawer's top bar says when there's no back link, as in mock F. */
 export const drawerLabels: Record<DrawerKind, string> = {
-  run: "Run", runs: "Runs", person: "Person", goal: "Goal", issue: "Issue", change: "What changed",
+  run: "Run", runs: "Runs", person: "Person", goal: "Goal", issue: "Issue", change: "What changed", replay: "Replay",
 };
