@@ -112,8 +112,10 @@ Supply at least one of `instructions` (alias `systemPrompt`), `tools`, `mcpServe
 `builtins`, `builtinTools`, `skills` or `approvalRequired`. Omitted fields stay
 unchanged. Each array replaces the entire list. Send `[]` to remove all custom
 tools or MCP servers, or `builtinTools: null` to restore the default allowlist.
-A masked MCP header (`***`) keeps the saved value for the same server name,
-URL origin and header name. Use separate routes for model and spend changes.
+For custom tools and MCP servers, a masked header (`***`) keeps its saved value
+when the name, URL origin and header name match. A masked URL must match the
+saved URL after redaction. Unmatched masks return `400 redacted_value_unmatched`
+without changing the session. Use separate routes for model and spend changes.
 
 ```sh
 camelrun v3 sessions config ticket-41 --instructions "Answer briefly" --tools '[]'

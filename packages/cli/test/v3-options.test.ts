@@ -20,6 +20,13 @@ describe("v3 command options", () => {
     });
   });
 
+  it("distinguishes clearing a builtin allowlist from disabling all builtins", () => {
+    for (const value of ["null", "[]"]) {
+      const { flags } = parseV3(["--builtin-tools", value, "--builtins", "[]"]);
+      assert.deepEqual(requestOptions("update_session_config", flags, []).body, { builtinTools: JSON.parse(value), builtins: [] });
+    }
+  });
+
   it("sends approval templates through --tools", () => {
     const tools = [{ name: "refund", requiresApproval: true, approvalSummary: "${{amount}} refund" }];
     for (const op of ["create_agent", "replace_agent", "update_agent", "create_session"] as const) {

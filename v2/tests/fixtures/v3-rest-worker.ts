@@ -173,6 +173,14 @@ export default {
       };
       return Response.json({ during: await race(false), late: await race(true) });
     }
+    if (action.startsWith("tool-secrets:")) {
+      const agent = env.AGENT_DO.getByName(action.split(":")[1]!) as unknown as AgentDO;
+      const { tools } = await agent.getState();
+      const hook = tools[1];
+      return Response.json({ restored: tools.length === 2 && tools[0]?.name === "next" &&
+        hook?.name === "notify" && hook.description === "Updated" &&
+        hook.headers?.["X-Signature"] === "fixture" && hook.url === "https://help.example/notify?api_key=fixture" });
+    }
     if (action.startsWith("session-header:")) {
       const agent = env.AGENT_DO.getByName(action.split(":")[1]!) as unknown as AgentDO;
       const state = await agent.getState();

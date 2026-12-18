@@ -208,8 +208,10 @@ export async function saveAgentSettings(agent: AgentForSave, edits: AgentEdits, 
           }
         }
       }
-      // Keep mixed saves atomic when they include settings only the v2 PUT accepts.
-      if (sessionConfig && step.method === "PUT" && step.fields.every(field =>
+      // A bearer edit resends every server. Only v2 PUT accepts existing vault bindings.
+      const hasVaultServer = step.fields.includes("mcpServers") &&
+        edits.mcpServers?.some(server => "vaultOAuth" in server || "vaultWag" in server);
+      if (sessionConfig && !hasVaultServer && step.method === "PUT" && step.fields.every(field =>
         field === "instructions" || field === "builtins" || field === "mcpServers")) {
         await call(`/v3/sessions/${encodeURIComponent(agent.id)}/config`, { method: "PATCH", body: step.body });
       } else {

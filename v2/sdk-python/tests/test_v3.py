@@ -34,8 +34,8 @@ def test_update_session_config(api):
     api.add("PATCH", "/v3/sessions/help/config", json_response({"key": "help"}))
     with httpx.Client(transport=httpx.MockTransport(api.handler)) as http:
         client = CamelRun(API_KEY, BASE_URL, http_client=http)
-        client.update_session_config("help", instructions="Brief", mcp_servers=[], tools=[])
-        assert api.body(api.requests[-1]) == {"instructions": "Brief", "mcpServers": [], "tools": []}
+        client.update_session_config("help", instructions="Brief", mcp_servers=[], tools=[], builtin_tools=None)
+        assert api.body(api.requests[-1]) == {"instructions": "Brief", "mcpServers": [], "tools": [], "builtinTools": None}
 
 
 def test_approval_person(api):

@@ -103,7 +103,7 @@ const examples: Partial<Record<V3Operation, string>> = {
   list_models: "--include unavailable --provider azure --all",
   list_sessions: "--agent help --state queued --model-differs --limit 20 --all",
   reset_session_models: "--model-differs --agent help --dry-run",
-  update_session_config: "--instructions \"Answer briefly\" --tools []",
+  update_session_config: "--instructions \"Answer briefly\" --tools '[]'",
   update_session_model: "--model azure/gpt-6-luna --expected-model camelrun/default",
   update_session_spend_limit: "--spend-limit-usd 5 --expected-spend-limit-usd 2",
   send_message: '"Continue" --wait', start_run: '"Hello" --stream', run_stateless: '"Translate hello into Greek"',

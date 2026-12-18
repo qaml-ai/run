@@ -392,7 +392,7 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
       { mcpServers: [{ ...server, vaultOAuth: {} }] }, { egressSecrets: [] }, { model: "mock/default" }, { key: "new" }]) {
       await rejects(400, "invalid_request", byId, "PATCH", patch);
     }
-    const tool = { name: "lookup", client: true, description: "Find a ticket", parameters: { type: "object" } };
+    const tool = { name: "lookup", client: true, background: true, description: "Find a ticket", parameters: { type: "object" } };
     const changed = await api(byId, "PATCH", { tools: [tool], builtins: ["human"] });
     assert.equal(changed.instructions, "Before");
     assert.equal(changed.key, "desk");
@@ -414,11 +414,40 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
     assert.deepEqual(current.builtins, ["human"]);
     assert.deepEqual(current.tools, [tool]);
     assert.deepEqual(current.mcpServers, saved.mcpServers);
-    await api(byId, "PATCH", { tools: [], mcpServers: [] });
+    const limited = await api(byId, "PATCH", { builtinTools: ["ask_human"], skills: ["triage"], approvalRequired: ["lookup"] });
+    assert.deepEqual(limited.builtinTools, ["ask_human"]);
+    assert.deepEqual(limited.skills, ["triage"]);
+    assert.deepEqual(limited.approvalRequired, ["lookup"]);
+    const disabled = await api(byId, "PATCH", { builtinTools: [] });
+    assert.deepEqual(disabled.builtinTools, []);
+    await api(byId, "PATCH", { tools: [], mcpServers: [], builtinTools: null, builtins: [], skills: [], approvalRequired: [] });
     const cleared = await api(path);
     assert.deepEqual(cleared.tools, []);
     assert.deepEqual(cleared.mcpServers, []);
+    assert.ok(!("builtinTools" in cleared));
+    assert.deepEqual(cleared.builtins, []);
+    assert.deepEqual(cleared.skills, []);
+    assert.deepEqual(cleared.approvalRequired, []);
     assert.equal(cleared.instructions, "After");
+  });
+
+  await t.test("masked webhook headers and URLs survive list edits and cannot move to another tool or host", async () => {
+    const { api, rejects, control } = await tenant();
+    const { id } = await api("/v3/sessions", "POST", { key: "hooks", tools: [
+      { name: "notify", url: "https://help.example/notify?api_key=fixture", headers: { "X-Signature": "fixture" } },
+    ] });
+    const path = "/v3/sessions/" + id;
+    const [masked] = (await api(path)).tools;
+    assert.ok(masked.headers["X-Signature"] === "***" && masked.url === "https://help.example/notify?api_key=***");
+    const tools = [{ name: "next", client: true }, { ...masked, description: "Updated" }];
+    const result = await api(path + "/config", "PATCH", { tools });
+    assert.ok(!JSON.stringify(result.tools).includes("fixture"));
+    assert.equal((await control("tool-secrets:" + id)).restored, true);
+    for (const bad of [{ ...masked, name: "other" }, { ...masked, url: "https://other.example/notify" },
+      { name: "notify", url: "https://help.example/changed?api_key=***" }]) {
+      await rejects(400, "redacted_value_unmatched", path + "/config", "PATCH", { tools: [bad] });
+      assert.equal((await control("tool-secrets:" + id)).restored, true);
+    }
   });
 
   await t.test("the opt-in SDK and the default SDK address the same history", async () => {
@@ -452,7 +481,11 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
     assert.equal((await v3.runs.listForSession(session.id)).runs[0].runId, run.id);
     assert.equal(run.status, "completed");
     const history = await v3.sessions.history(session.key);
-    const updated = await v3.sessions.updateConfig(session.id, { instructions: "Keep replies short." });
+    const updated = await v3.sessions.updateConfig(session.id, {
+      instructions: "Keep replies short.",
+      mcpServers: [{ name: "help", url: "https://help.example/mcp", denyTools: ["delete"] }],
+    });
+    assert.deepEqual(updated.mcpServers, [{ name: "help", url: "https://help.example/mcp", denyTools: ["delete"] }]);
     assert.equal(updated.key, session.key);
     assert.equal(updated.agentId, agent.id);
     assert.equal(updated.instructions, "Keep replies short.");

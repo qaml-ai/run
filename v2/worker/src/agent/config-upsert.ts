@@ -348,16 +348,21 @@ export async function resolveAgentNativeCredentials(
     policy: AgentPolicy;
     created: boolean;
     oauthCanAttach?: boolean;
-    existingState: () => Promise<Pick<AgentConfig, "mcpServers" | "definition" | "credentials" | "egressSecrets" | "network" | "sandbox" | "githubRepos"> | null>;
+    existingState: () => Promise<Pick<AgentConfig, "tools" | "mcpServers" | "definition" | "credentials" | "egressSecrets" | "network" | "sandbox" | "githubRepos"> | null>;
     baseEgressSecrets?: EgressSecretBinding[] | null;
     markCredentialStep?: () => void;
   },
 ): Promise<{ previous: EgressSecretBinding[]; next: EgressSecretBinding[] } | undefined> {
   const { input, defCfg, policy, created, existingState, baseEgressSecrets, markCredentialStep } = opts;
-  // Round-tripping a masked MCP header must not overwrite it while changing a bearer reference.
-  if (input.mcpServers && JSON.stringify(input.mcpServers).includes(REDACTED)) {
+  // Restore masked headers and URLs before initAgent seals the replacement lists.
+  const { tools, mcpServers } = input;
+  if ((tools || mcpServers) && JSON.stringify([tools, mcpServers]).includes(REDACTED)) {
     const current = created ? null : await existingState();
-    input.mcpServers = restoreRedactedSecrets({ mcpServers: input.mcpServers }, [{ mcpServers: current?.mcpServers }, defCfg]).mcpServers;
+    const restored = restoreRedactedSecrets({ tools, mcpServers }, [
+      { tools: current?.tools, mcpServers: current?.mcpServers }, defCfg,
+    ]);
+    if (tools) input.tools = restored.tools;
+    if (mcpServers) input.mcpServers = restored.mcpServers;
   }
   const definitionCredentials = defCfg ? (normalizeCredentialAttachments(defCfg.credentials, "definition.credentials") ?? []) : undefined;
   const touchesBindings =

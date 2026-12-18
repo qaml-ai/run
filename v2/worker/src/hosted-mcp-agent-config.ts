@@ -166,6 +166,7 @@ const mcpCustomToolRuntimeSchema = z.object({
   async: z.boolean().optional(),
   callbackTimeoutMs: z.number().int().min(1_000).max(86_400_000).optional(),
   client: z.boolean().optional(),
+  background: z.boolean().optional(),
   mutating: z.boolean().optional(),
   idempotent: z.boolean().optional(),
 });

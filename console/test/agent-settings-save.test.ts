@@ -124,6 +124,18 @@ describe("saveAgentSettings", () => {
     expect(call).toHaveBeenCalledTimes(3);
   });
 
+  it.each(["vaultOAuth", "vaultWag"])("preserves a sibling %s binding when editing an MCP bearer", async field => {
+    const vault = { name: "vault", url: "https://vault.example/mcp", [field]: {} };
+    const current = { ...agent, mcpServers: [...agent.mcpServers, vault] };
+    const edits = { mcpServers: [withBearer(agent.mcpServers[0]!, "desk"), vault] };
+    const call = vi.fn().mockResolvedValue(current);
+    const result = await saveAgentSettings(current, edits, call, true);
+    expect(result.saved).toEqual(["mcpServers"]);
+    expect(call.mock.calls).toStrictEqual([
+      ["/v2/agents/agt_1"], ["/v2/agents/team%2Fbot%20one", { method: "PUT", body: edits }],
+    ]);
+  });
+
   it("keeps mixed connection edits in one request", async () => {
     const { call, save } = stubSave(true);
     call.mockResolvedValueOnce(agent);

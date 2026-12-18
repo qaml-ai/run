@@ -321,7 +321,7 @@ for (const operationId of Object.keys(v3Routes) as V3Operation[]) {
   }
   (paths[path] ??= {})[method.toLowerCase()] = {
     operationId, summary, parameters,
-    ...(body && { requestBody: { required: !!body.required || !!body.oneOf || body === defaults, ...content(body) } }),
+    ...(body && { requestBody: { required: !!body.required || !!body.minProperties || !!body.oneOf || body === defaults, ...content(body) } }),
     responses: {
       "2XX": { description: "Success", ...response },
       default: { description: "Request failed", ...content(ref("Error")) },
