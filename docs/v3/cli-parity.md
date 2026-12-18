@@ -1,8 +1,6 @@
 # Hosted v3 MCP and the CLI
 
-All hosted tools have a distinct CLI command. Of the 65 tools at `c619818e3`,
-20 used raw queries for filters or pagination,
-21 used JSON bodies for inputs, and 24 needed only path arguments or confirmation.
+All 85 hosted v3 MCP tools have a distinct CLI command.
 The CLI now offers command-specific help, named flags, readable terminal output
 and JSON for scripts. No tool is excluded.
 
@@ -11,10 +9,15 @@ and JSON for scripts. No tool is excluded.
 ## Audit
 
 The **Before** column describes how to supply inputs beyond the path arguments.
+It records the CLI at `c619818e3`. “New” marks later additions.
 “Direct” means the operation already took just the listed arguments. All responses
 were JSON, one request at a time. The **Now** column highlights examples of the
 available options. Run any command with `--help` for the full list. Every command
 accepts `--json`. Raw `--query`, `--config` and `--data` still work.
+
+For agent creation, replacement and updates, `--query secretsFrom=help` is equivalent to `--secrets-from help`.
+OpenAPI declares `secretsFrom` as a query parameter on all three operations.
+Keep the source outside the JSON supplied with `--data` or `--config`.
 
 | MCP tool | CLI command | Before | Now |
 | --- | --- | --- | --- |
@@ -42,31 +45,35 @@ accepts `--json`. Raw `--query`, `--config` and `--data` still work.
 | `put_credential` | `camelrun v3 credentials put <key> --yes` | New | `--aws-role-arn`, `--env-name`, `--allowed-hosts` |
 | `delete_credential` | `camelrun v3 credentials delete <key> --yes` | New | Confirmed deletion |
 | `get_slot_history` | `camelrun v3 slots history` | New | `--since`, `--until`, `--bucket-ms`, `--group-by`, `--agent`, `--cursor` |
-| `create_agent` | `camelrun v3 agents create` | Body | `--slug`, `--name`, `--instructions`, `--model`, `--handoff-tools` |
+| `create_agent` | `camelrun v3 agents create` | Body | `--slug`, `--name`, `--instructions`, `--model`, `--handoff-tools`, `--secrets-from` |
 | `list_models` | `camelrun v3 models list` | New | `--include unavailable --key-scope work --all` |
 | `get_model` | `camelrun v3 models get <id>` | New | Full ID and optional `--key-scope` |
 | `list_agents` | `camelrun v3 agents list` | Direct | Agent table with configured handoff tools |
 | `get_agent` | `camelrun v3 agents get <agent>` | Direct | Defaults and revision |
-| `replace_agent` | `camelrun v3 agents replace <agent>` | Body | Full defaults including `--handoff-tools` |
-| `update_agent` | `camelrun v3 agents update <agent>` | Body | Selected defaults, `--name`, `--handoff-tools '[]'` to clear |
+| `replace_agent` | `camelrun v3 agents replace <agent>` | Body | Full defaults including `--handoff-tools`, `--secrets-from` |
+| `update_agent` | `camelrun v3 agents update <agent>` | Body | Selected defaults, `--name`, `--handoff-tools '[]'` to clear, `--secrets-from` |
 | `delete_agent` | `camelrun v3 agents delete <agent> --yes` | Direct | Confirmed deletion, sessions kept |
 | `create_session` | `camelrun v3 sessions create` | Body + retry key | `--agent`, `--key`, `--handoff-tools`, `--idempotency-key` |
 | `list_sessions` | `camelrun v3 sessions list` | Query | `--agent`, `--state`, `--person`, `--include-system`, `--model-differs`, `--all` |
 | `get_session` | `camelrun v3 sessions get <session>` | Direct | Settings, state and latest indexed `handedOff` |
 | `delete_session` | `camelrun v3 sessions delete <session> --yes` | Query | `--keep-repo` |
 | `get_session_deletion` | `camelrun v3 sessions deletion <session>` | Direct | Deletion progress |
-| `reset_session_models` | `camelrun v3 sessions reset-models` | Body | `--ids` or `--model-differs`, `--agent`, `--dry-run`, `--cursor`, `--all` |
+| `reset_session_models` | `camelrun v3 sessions reset-models` | New | `--ids` or `--model-differs`, `--agent`, `--dry-run`, `--cursor`, `--all` |
+| `update_session_config` | `camelrun v3 sessions config <session>` | New | `--instructions`, `--system-prompt`, `--tools`, `--mcp-servers`, `--builtins`, `--builtin-tools`, `--skills`, `--approval-required` |
 | `update_session_model` | `camelrun v3 sessions model <session>` | Body | `--model`, `--expected-model`, `--key-scope` |
 | `update_session_spend_limit` | `camelrun v3 sessions spend-limit <session>` | Body | `--spend-limit-usd`, `--expected-spend-limit-usd` |
 | `ensure_session_repo` | `camelrun v3 sessions repo <session>` | Direct | Repository details |
+| `upload_files` | `camelrun v3 sessions upload <session> <file>...` | New | Local paths or `--files` JSON. Reuse `--json` output with `sessions run --config`. |
 | `send_message` | `camelrun v3 sessions message <session> <prompt>` | Body + retry key | `--files`, `--actor`, `--wait` or `--stream` |
-| `start_run` | `camelrun v3 sessions run <session> <prompt>` | Body + retry key | `--output-schema`, `--no-wait`, `--stream` |
+| `start_run` | `camelrun v3 sessions run <session> <prompt>` | Body + retry key | `--files`, `--output-schema`, `--no-wait`, `--stream` |
 | `list_session_runs` | `camelrun v3 sessions runs <session>` | Direct | Open and recent runs with handoff receipts |
 | `get_session_run` | `camelrun v3 sessions get-run <session> <runId>` | Query | `--by`, `--include`, `--response-offset`, `--all` or `--follow` |
 | `list_session_calls` | `camelrun v3 sessions calls <session> <runId>` | Query | `--response-offset`, `--all` |
 | `get_session_run_artifacts` | `camelrun v3 sessions artifacts <session> <runId>` | Query | `--kind`, `--branch`, `--offset`, `--all` |
 | `cancel_session_run` | `camelrun v3 sessions cancel-run <session> <runId>` | Direct | Run status |
-| `replay_run` | `camelrun v3 sessions replay <session> <runId>` | Body | `--turn`, `--at-seq`, `--overrides`, `--trials`, `--budget` |
+| `replay_run` | `camelrun v3 sessions replay <session> <runId>` | Body | `--turn`, `--at-seq`, `--overrides`, `--trials`, `--tools recorded`, `--budget` |
+| `get_replay` | `camelrun v3 replays get <id>` | New | `--no-results`, `--results-limit`, `--results-cursor`, `--cursor`, `--all` |
+| `cancel_replay` | `camelrun v3 replays cancel <id>` | New | Replay status |
 | `abort_session` | `camelrun v3 sessions abort <session>` | Body | `--keep-queued`, `--supersede-inputs` |
 | `list_events` | `camelrun v3 sessions events <session>` | Query | `--run-id`, `--after`, `--all` or `--follow` |
 | `get_history` | `camelrun v3 sessions history <session>` | Query | `--before` or `--after`, `--limit`, `--all` |
@@ -76,6 +83,15 @@ accepts `--json`. Raw `--query`, `--config` and `--data` still work.
 | `fork_session` | `camelrun v3 sessions fork <session>` | Body | `--key`, `--at-seq`, `--at-commit`, `--fork-repo` |
 | `list_inputs` | `camelrun v3 sessions inputs <session>` | Direct | Pending runs and workflow waits |
 | `answer_input` | `camelrun v3 sessions answer <session> <inputId>` | Body | `--answer`, `--approved`, `--no-approved`, `--wait` |
+| `start_workflow` | `camelrun v3 workflows start <session>` | New | `--code`, `--request-id`, `--validate-only` |
+| `list_workflows` | `camelrun v3 workflows list <session>` | New | `--limit`, `--status`, `--cursor`, `--all` |
+| `get_workflow` | `camelrun v3 workflows get <session> <workflowId>` | New | Record and result |
+| `resume_workflow` | `camelrun v3 workflows resume <session> <workflowId>` | New | `--budget-usd` |
+| `cancel_workflow` | `camelrun v3 workflows cancel <session> <workflowId>` | New | Stop work |
+| `start_workflow_entry` | `camelrun v3 workflows start-entry` | New | `--code`, `--repo`, `--request-id`, `--validate-only` |
+| `get_workflow_entry` | `camelrun v3 workflows get-entry <handle>` | New | `--cursor`, `--wait-seconds` |
+| `cancel_workflow_entry` | `camelrun v3 workflows cancel-entry <handle>` | New | Stop by handle |
+| `validate_workflow` | `camelrun v3 workflows validate` | New | `--code`, `--budget-usd` |
 | `create_schedule` | `camelrun v3 sessions schedule <session>` | Body | `--prompt`, `--cron`, `--interval-seconds`, `--run-at` |
 | `list_schedules` | `camelrun v3 sessions schedules <session>` | Direct | Session schedules |
 | `delete_schedule` | `camelrun v3 sessions delete-schedule <session> <scheduleId> --yes` | Direct | Confirmed deletion |
@@ -90,6 +106,31 @@ accepts `--json`. Raw `--query`, `--config` and `--data` still work.
 | `list_calls` | `camelrun v3 runs calls <runId>` | Query | `--response-offset`, `--all` |
 | `get_run_artifacts` | `camelrun v3 runs artifacts <runId>` | Query | `--kind`, `--mount-path`, `--offset`, `--limit`, `--all` |
 | `cancel_run` | `camelrun v3 runs cancel <runId>` | Direct | Run status |
+
+`sessions message` and `sessions run` take `--files` as a JSON array of
+workspace references with `path`, `commit` (64 lowercase hex digits) and `contentType`.
+[Upload new content first](README.md#attach-files).
+
+## Inputs missing from OpenAPI
+
+The [generated OpenAPI](openapi.json) omits some request body fields that the
+CLI and server accept. Examples include the following.
+
+- Agent writes accept configuration such as `--skills`, `--sandbox` and `--workspace`.
+- `sessions model` accepts `--key-scope` (`keyScope`) to change the session's provider
+  key set alongside `--model` and `--expected-model`. OpenAPI **does** declare the
+  `keyScope` query parameter for `models list` and `models get`, where it checks availability.
+
+## Session and run inputs in OpenAPI
+
+- `sessions create` accepts `--skills`, `--sandbox`, `--workspace` and `--prompt`.
+- `sessions message` and `sessions run` accept `--max-steps` to limit the number of steps in a run.
+- `sessions import-history` accepts `--compaction` as JSON.
+- `runs stateless` takes `--images` as a JSON array with `mediaType` and base64 `data` per image.
+- `sessions schedule` takes `--run-at` (`runAt`) as an ISO timestamp or Unix milliseconds.
+  Omit cron and interval for a one-time schedule. Use `--workflow` with a JSON
+  workflow instead of `--prompt` to schedule a workflow.
+- `sessions replay` requires a positive spending cap, for example `--budget '{"maxSpendUsd":1}'`.
 
 ## Tool handoffs
 
@@ -141,6 +182,7 @@ The top-level CLI still uses v2. It covers login, models, agents, runs, streamin
 history, keys, task handoff, GitHub credentials and repository transfers.
 A v2 agent key identifies a v3 session. Top-level `stream` uses the v2 event stream.
 V3 follows JSON event pages. The separate `/mcp` and `/v2/mcp` catalogs include
-standalone skill management and secret value rotation. Repository file operations and vendor
+standalone skill management and secret value rotation. General repository operations and vendor
 environment APIs are separate too. These have no standalone `/v3/mcp` tools.
-See the [v2 parity map](../../v2/worker/src/mcp-parity.ts) for that boundary.
+See [What still needs v2](migration.md#what-still-needs-v2) for routes by job
+and the [v2 parity map](../../v2/worker/src/mcp-parity.ts) for that boundary.

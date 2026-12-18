@@ -16,6 +16,9 @@ Python 3.10 or newer. The only dependency is [httpx](https://www.python-httpx.or
 
 ## Opt in to v3
 
+Build from source for v3. Until 2.1.0 is published,
+`pip install camelai-run` installs the v2-only release (2.0.0).
+
 Import from `camelai_run.v3` to use reusable agents and durable sessions. Both
 clients read `CAMELRUN_API_KEY`. The default `camelai_run` imports still use v2.
 

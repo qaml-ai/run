@@ -39,10 +39,12 @@ test("console proxy enforces the v3 route allowlist and mutation checks", async 
   assert.equal((await send("POST", "analytics/sql", { ...headers, origin: "https://other.example" })).status, 403);
   for (const [method, path] of [
     ["GET", "mcp"], ["POST", "mcp"], ["GET", "unknown"], ["POST", "sessions"],
+    ["PUT", "sessions/a/files"], ["POST", "sessions/a/files/name"], ["POST", "sessions/a/files/"],
     ["PATCH", "sessions/reset-models"], ["POST", "sessions/reset-models/extra"],
     ["DELETE", "sessions/a"], ["DELETE", "agents"], ["DELETE", "agents/a/versions"], ["PATCH", "issues"], ["PATCH", "issues/one/history"], ["POST", "issues/one"], ["PATCH", "webhooks/one"], ["POST", "webhooks/one/test"],
   ] as const) assert.equal((await send(method, path)).status, 405);
-  const writes = new Set(["reset_session_models", "send_message", "start_run", "answer_input", "cancel_session_run", "cancel_run", "delete_agent", "replay_run"]);
+  const writes = new Set(["upload_files", "update_session_config", "reset_session_models", "send_message", "start_run", "answer_input", "cancel_session_run", "cancel_run",
+    "start_workflow", "resume_workflow", "cancel_workflow", "start_workflow_entry", "validate_workflow", "cancel_workflow_entry", "delete_agent", "replay_run"]);
   for (const [name, [method, template]] of Object.entries(v3Routes)) {
     if (method === "GET" || name === "query_sql" || name === "update_issue") continue;
     const path = template.slice(4).replace(/:\w+/g, "id");
@@ -62,6 +64,8 @@ test("console proxy enforces the v3 route allowlist and mutation checks", async 
   assert.equal((await send("POST", "models")).status, 405);
   assert.equal((await send("GET", "models/a%2F..%2Fb")).status, 400);
   assert.deepEqual(forwarded, []);
+  assert.equal((await send("POST", "sessions/id/files")).status, 200);
+  assert.equal(forwarded.pop(), "POST " + ORIGIN + "/v3/sessions/id/files");
   const reset = "/v3/sessions/reset-models";
   const response = await ingress.fetch(new Request(ORIGIN + "/console" + reset, {
     method: "POST", headers, body: JSON.stringify({ modelDiffers: true }),
@@ -87,6 +91,9 @@ test("console proxy enforces the v3 route allowlist and mutation checks", async 
     const path = template.slice("/v3/".length).replace(/:\w+/g, "id");
     assert.equal((await send("GET", path)).status, 200, path);
   }
+  assert.equal((await send("PATCH", "sessions/id/config")).status, 200);
+  assert.equal(forwarded.at(-1), "PATCH " + ORIGIN + "/v3/sessions/id/config");
+  assert.equal((await send("PATCH", "sessions/id/config/extra")).status, 405);
   forwarded.length = 0;
   assert.equal((await send("GET", "sessions?state=queued")).status, 200);
   assert.equal((await send("GET", "sessions?agent=help&modelDiffers=true&limit=1")).status, 200);

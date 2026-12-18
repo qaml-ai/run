@@ -1,29 +1,32 @@
-import { isAnalyticsUnavailable } from "@/lib/client/analytics";
+import type { ListRun } from "@/components/obs/drawers/run-list";
+import { isAnalyticsUnavailable, literal, sql } from "@/lib/client/analytics";
 import { listGoals, useGoals } from "@/lib/client/goals";
 import { listIssues } from "@/lib/client/issues";
 import { useRead } from "@/lib/client/request";
-import { listRuns, summarizeRuns } from "@/lib/client/runs";
-import type { Goal, Run, RunFilters, RunsSummary } from "@/lib/client/types";
+import type { Goal } from "@/lib/client/types";
 import { usualRange, type UsualRange } from "@/lib/usual-range";
+import { ClippedTotals, endedRows, endedTotals, endedWhere, newPeople, type EndedFilter } from "../ended";
+import { parseCount, requireComplete } from "../usage/queries";
 import { readGoalPeople, readGoalPeopleDaily, type GoalPeople, type PeopleRate } from "./people";
 
 export type Scope = { since: number; until: number; agent?: string };
 type Comparison = { current: Scope; previous: Scope };
 
-function summary(filters: RunFilters, signal?: AbortSignal) {
-  return summarizeRuns({ ...filters, groupBy: "model" }, signal);
-}
-
 function rate(reachedRuns: number, runs: number) {
   return runs === 0 ? null : reachedRuns / runs;
 }
 
-function ended({ totals, truncated }: RunsSummary) {
-  const { runs, completed, failed, cancelled, active, goalHits } = totals;
-  return { runs, completed, failed, stopped: cancelled, active, goalHits, truncated };
+export async function readEnded(q: Scope, signal?: AbortSignal) {
+  try {
+    const { runs, completed, failed, cancelled, handedOff, costUsd } = await endedTotals(q, signal);
+    return { runs, completed, failed, stopped: cancelled, handedOff, costUsd, active: 0, truncated: false };
+  } catch (error) {
+    if (!(error instanceof ClippedTotals)) throw error;
+    return { runs: 0, completed: 0, failed: 0, stopped: 0, active: 0, handedOff: undefined, costUsd: 0, truncated: true };
+  }
 }
 
-export type Endings = ReturnType<typeof ended>;
+export type Endings = Awaited<ReturnType<typeof readEnded>>;
 export type ChartDay = {
   day: string; inRange: boolean; people: number | null; reached: number | null; rate: number | null;
 };
@@ -86,42 +89,26 @@ export function useGoalRows(q: Comparison) {
 
 export type Conversion = { eligibleRuns: number; reachedRuns: number; rate: number | null; truncated: boolean };
 
-async function readConversion(scope: Scope, goal: string, signal?: AbortSignal): Promise<Conversion> {
-  const { totals, truncated } = await summary({ ...scope, goal }, signal);
-  if (!totals.conversion && totals.runs && !truncated) throw new Error("Missing conversion for goal " + goal);
-  const eligibleRuns = totals.conversion?.eligibleRuns ?? 0;
-  const reachedRuns = totals.conversion?.convertedRuns ?? 0;
-  return { eligibleRuns, reachedRuns, rate: truncated ? null : rate(reachedRuns, eligibleRuns), truncated };
+async function readConversion(scope: Scope, goal: string, session?: string, signal?: AbortSignal): Promise<Conversion> {
+  const page = await sql<{ eligible: number; hits: number }>(`SELECT COUNT(*) AS eligible,
+    COUNT(CASE WHEN r.run_id IN (SELECT run_id FROM outcomes WHERE goal_slug = ${literal(goal)}) THEN 1 END) AS hits
+    FROM runs r WHERE ${endedWhere({ ...scope, session })}`, 1, signal);
+  if (page.cut || page.truncated || page.coverage.truncated) {
+    return { eligibleRuns: 0, reachedRuns: 0, rate: null, truncated: true };
+  }
+  requireComplete(page);
+  const eligibleRuns = parseCount(page.rows[0]?.eligible), reachedRuns = parseCount(page.rows[0]?.hits);
+  return { eligibleRuns, reachedRuns, rate: rate(reachedRuns, eligibleRuns), truncated: false };
 }
 
-async function readConversions(q: Comparison, goal: string, signal?: AbortSignal) {
-  const [current, previous] = await Promise.all([
-    readConversion(q.current, goal, signal), readConversion(q.previous, goal, signal),
-  ]);
-  return { current, previous };
-}
-
-// How runs ended is one summary of the current period.
-export const readEnded = (q: Scope, signal?: AbortSignal) => summary(q, signal).then(ended);
 export const useEnded = (q: Scope) => useRead(readEnded, q);
 
-/** `truncated`: the summary stopped before reading every run, so the people can't be counted exactly. */
-export type NewPeople = { people: number; reached: number; truncated: boolean };
-
-export async function readNewPeople(q: Scope, signal?: AbortSignal): Promise<NewPeople> {
-  const filters: RunFilters = { ...q, personFirstSeenSince: q.since, personFirstSeenUntil: q.until };
-  const [all, reached] = await Promise.all([
-    summary(filters, signal), summary({ ...filters, goalHit: true }, signal),
-  ]);
-  return {
-    people: all.counts.distinctPeople, reached: reached.counts.distinctPeople, truncated: all.truncated || reached.truncated,
-  };
-}
-
+export const readNewPeople = newPeople;
+export type NewPeople = Awaited<ReturnType<typeof newPeople>>;
 export const useNewPeople = (q: Scope, enabled: boolean) => useRead(readNewPeople, q, {}, enabled);
 
 /** The conversion counts runs, without a separate people count for the sample. */
-export type RunSample = { runs: Run[]; count: number; people: number | null; truncated?: boolean };
+export type RunSample = { runs: ListRun[]; count: number; people: number | null; truncated?: boolean };
 /** `session` is the goal's own scope, if it has one: a miss only counts inside it. */
 export type GoalDetailQuery = {
   slug: string; current: Scope; previous: Scope; tool?: string; missesAreTries: boolean; session?: string;
@@ -130,18 +117,23 @@ export type GoalDetail = {
   current: Conversion; previous: Conversion; reached: RunSample; stuck?: RunSample; misses?: RunSample;
 };
 
-async function readMisses(filters: RunFilters, signal?: AbortSignal): Promise<RunSample> {
-  const [sum, { runs }] = await Promise.all([summary(filters, signal), listRuns({ ...filters, limit: 5 }, signal)]);
-  return { runs, count: sum.counts.matchedRuns, people: sum.counts.distinctPeople, truncated: sum.truncated };
+async function readMisses(filters: EndedFilter, signal?: AbortSignal): Promise<RunSample> {
+  try {
+    const [sum, runs] = await Promise.all([endedTotals(filters, signal), endedRows(filters, 5, signal)]);
+    return { runs, count: sum.runs, people: sum.people, truncated: false };
+  } catch (error) {
+    if (!(error instanceof ClippedTotals)) throw error;
+    return { runs: [], count: 0, people: null, truncated: true };
+  }
 }
 
 export async function readGoalDetail(q: GoalDetailQuery, signal?: AbortSignal): Promise<GoalDetail> {
-  const goal = { ...q.current, goal: q.slug };
-  // goalHit=false keeps runs outside a scoped goal's session, so name the session.
-  const missed = { ...goal, goalHit: false, ...(q.session && { session: q.session }) };
-  const [{ current, previous }, { runs }, stuck, misses] = await Promise.all([
-    readConversions(q, q.slug, signal),
-    listRuns({ ...goal, goalHit: true, limit: 5 }, signal),
+  const goal = { ...q.current, session: q.session, goal: q.slug };
+  const missed = { ...goal, goalHit: false };
+  const [current, previous, runs, stuck, misses] = await Promise.all([
+    readConversion(q.current, q.slug, q.session, signal),
+    readConversion(q.previous, q.slug, q.session, signal),
+    endedRows({ ...goal, goalHit: true }, 5, signal),
     q.tool ? readMisses({ ...missed, tool: q.tool }, signal) : undefined,
     q.missesAreTries ? readMisses(missed, signal) : undefined,
   ]);

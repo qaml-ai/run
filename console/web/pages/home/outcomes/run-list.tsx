@@ -1,10 +1,9 @@
-import { formatTook, runTitle } from "@/components/obs/drawers/run-list";
+import { formatTook, runTitle, type ListRun } from "@/components/obs/drawers/run-list";
 import { Quoted, runPerson, RunStatusWord } from "@/components/obs/drawers/run-table";
 import { InlineLink, inlineLinkStyle } from "@/components/obs/inline-link";
 import {
   EmptyCell, Table, TableBody, TableCell, TableFrame, TableHead, TableHeader, TableMeta, TableRow,
 } from "@/components/ui/table";
-import type { Run } from "@/lib/client/types";
 import { openDrawer } from "@/lib/drawers";
 import { formatClock, formatCount, formatDayLabel, formatRunCost } from "@/lib/time-words";
 import { cn } from "@/lib/utils";
@@ -14,8 +13,11 @@ function started(at: number, now: number) {
   return day === "Today" ? formatClock(at) : `${day}, ${formatClock(at)}`;
 }
 
+type SampleRun = Pick<ListRun,
+  "id" | "title" | "agent" | "actor" | "personId" | "status" | "handedOff" | "startedAt" | "durationMs" | "costUsd">;
+
 /** A few runs, newest first, named by what the person asked or else by the person. A row opens its run. */
-export function RunList({ runs, now, total, onAll }: { runs: Run[]; now: number; total: number; onAll: () => void }) {
+export function RunList({ runs, now, total, onAll }: { runs: SampleRun[]; now: number; total: number; onAll: () => void }) {
   return (
     <TableFrame>
       <Table className="table-fixed">

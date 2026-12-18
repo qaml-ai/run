@@ -210,6 +210,8 @@ export type EvalRunStatus =
  */
 export type CaseStatus = "pass" | "fail" | "grader_error" | "run_error" | "skipped" | "completed" | "diverged";
 
+export const REPLAY_FIELDS = ["turn", "atSeq", "tools", "overrides", "trials", "budget"] as const;
+
 export interface ReplaySource {
   agentId: string;
   runId: string;

@@ -109,12 +109,12 @@ test("hosted MCP separates the v3 agent and session catalog from v2", async (t) 
   assert.ok(denied.headers.get("www-authenticate")?.includes(`resource_metadata="${ORIGIN}${path}"`));
   assert.equal((await (await stack.ingress(path)).json<{ resource: string }>()).resource, resource);
 
-  async function grant(target: string, allowCredentials = false) {
+  async function grant(target: string, allowCredentials = false, scope = "agents") {
     const url = new URL(await registerConsentRequest(stack), ORIGIN);
     const { verifier, challenge } = pkce();
     url.searchParams.set("code_challenge", challenge);
     url.searchParams.set("resource", target);
-    if (allowCredentials) url.searchParams.set("scope", "agents credential:write");
+    url.searchParams.set("scope", allowCredentials ? "agents credential:write" : scope);
     const callback = await approveConsent(stack, browser.jar, url.pathname + url.search, { allowCredentials });
     const exchanged = await tokenRequest(stack, {
       grant_type: "authorization_code", client_id: url.searchParams.get("client_id")!,
@@ -164,6 +164,34 @@ test("hosted MCP separates the v3 agent and session catalog from v2", async (t) 
   const read = await call("get_session", { session: session.json.id }, oauth);
   assert.equal(read.json.id, session.json.id, read.json.error?.code);
   assert.equal(read.json.status, "idle");
+  await t.test("v3 workflow tools operate on the same session by ID and key", async () => {
+    const input = { session: "help", code: "await wf.sleep(60000)", wait: false, budgetUsd: 1 };
+    assert.equal((await call("start_workflow", input, key)).json.error.code, "forbidden");
+    for (const [name, args] of [["start_workflow", input], ["start_workflow_entry", { code: input.code, budgetUsd: 1 }]] as const) {
+      assert.equal((await call(name, { ...args, validateOny: true })).isError, true);
+      assert.equal((await call(name, { ...args, requestId: "a", idempotencyKey: "b" })).json.error.code, "invalid_request");
+      const check = await call(name, { ...args, validateOnly: true });
+      assert.equal(check.json.valid, true, check.json.error?.code);
+      assert.equal(check.json.plan.budget.required, true);
+      assert.equal(check.json.plan.budget.maxUsd, 50);
+    }
+    assert.equal((await call("get_session", { session: "workflow-host" })).json.error.code, "session_not_found");
+    assert.deepEqual((await call("list_workflows", { session: "help" })).json.workflows, []);
+    const started = await call("start_workflow", { ...input, requestId: "retry" });
+    assert.equal(started.isError, false, started.json.error?.code);
+    const target = { session: session.json.id, workflowId: started.json.workflowId };
+    const read = await until(async () => (await call("get_workflow", target)).json, w => w.status === "parked", "parked");
+    const retried = await call("start_workflow", { ...input, idempotencyKey: "retry" });
+    assert.equal(retried.json.workflowId, target.workflowId);
+    assert.equal((await call("resume_workflow", { ...target, budgetUsd: 51 })).isError, true);
+    assert.equal((await call("resume_workflow", { ...target, budgetUsd: null })).json.error.code, "budget_required");
+    assert.equal((await call("cancel_workflow", { ...target, extra: true })).isError, true);
+    const list = await call("list_workflows", { session: "help", limit: 1, status: "parked" });
+    assert.equal(list.json.workflows[0].workflowId, read.workflowId);
+    assert.equal((await call("resume_workflow", { ...target, budgetUsd: null }, oauth)).json.error.code, "budget_required");
+    assert.equal((await call("resume_workflow", { ...target, budgetUsd: 2 })).json.workflowId, target.workflowId);
+    assert.equal((await call("cancel_workflow", target)).json.status, "stopped");
+  });
   const preview = await call("reset_session_models", { ids: [session.json.id], dryRun: true }, oauth);
   assert.equal(preview.json.skips[0].reason, "already_default");
   const page = await call("list_sessions", { agent: "helper", state: STATUS.idle, cursor: null, limit: null }, oauth);
@@ -176,10 +204,21 @@ test("hosted MCP separates the v3 agent and session catalog from v2", async (t) 
   assert.equal((await call("list_sessions", { agent: "helper" })).json.sessions[0].id, session.json.id);
   for (const [name, args] of [
     ["reset_session_models", { modelDiffers: true }],
+    ["update_session_config", { session: "help", instructions: "Denied" }],
     ["list_sessions", { agent: "helper" }], ["get_session", { session: "help" }],
     ["send_message", { session: inline.json.id, prompt: "denied" }], ["list_runs", {}],
   ] as const) assert.equal((await call(name, args, key)).json.error.code, "forbidden", name);
-  const sent = await call("send_message", { session: "help", prompt: "Hello", wait: true }, oauth);
+  const upload = { session: "help", files: [{ name: "a.csv", text: "one,two", contentType: "text/csv" }] };
+  assert.equal((await call("upload_files", upload, key)).json.error.code, "forbidden");
+  const mcpOnly = await grant(resource, false, "mcp");
+  assert.equal((await call("upload_files", upload, mcpOnly)).json.error.code, "forbidden");
+  for (const files of [[], Array(21).fill(upload.files[0]), [{ name: "empty" }], [{ ...upload.files[0], base64: "YQ==" }]]) {
+    assert.equal((await call("upload_files", { ...upload, files }, oauth)).isError, true);
+  }
+  const uploaded = await call("upload_files", upload, oauth);
+  assert.equal(uploaded.isError, false, uploaded.json.error?.code);
+  assert.equal(uploaded.json.files[0].contentType, "text/csv");
+  const sent = await call("send_message", { session: "help", prompt: "Hello", files: uploaded.json.files, wait: true }, oauth);
   assert.equal(sent.json.status, "completed", sent.json.error?.code);
   const run = await call("get_session_run", { session: "help", runId: sent.json.id, include: "responses" }, oauth);
   assert.equal(run.json.sessionId, session.json.id, run.json.error?.code);
@@ -188,6 +227,13 @@ test("hosted MCP separates the v3 agent and session catalog from v2", async (t) 
   assert.equal(typeof run.json.usage.activeMs, "number");
   assert.equal(typeof run.json.totals.activeTimeUsd, "number");
   assert.ok(!("sessionMs" in run.json.usage) && !("sessionTimeUsd" in run.json.totals));
+  const replay = await call("replay_run", { session: "help", runId: sent.json.id, turn: 1,
+    budget: { maxSpendUsd: 1 }, overrides: { model: "mock/echo" } });
+  assert.equal(replay.isError, false, replay.json.error?.code);
+  const snapshot = await call("get_replay", { id: replay.json.id, results: false });
+  assert.equal(snapshot.json.replay.runId, sent.json.id);
+  assert.equal(snapshot.json.results, undefined);
+  assert.equal((await call("cancel_replay", { id: replay.json.id })).json.id, replay.json.id);
   const recent = await call("list_session_runs", { session: "help" }, oauth);
   checkAgent(recent.json.runs[0]);
   assert.equal(recent.json.runs[0].id, sent.json.id);
@@ -230,9 +276,49 @@ test("hosted MCP separates the v3 agent and session catalog from v2", async (t) 
     const result = await call(name, args, oauth);
     assert.equal(result.json.error?.code, "forbidden", name);
   };
+  const secret = crypto.randomUUID();
+  const source = await call("create_agent", { slug: "original", mcpServers: [
+    { name: "crm", url: "https://crm.example/mcp", headers: { Authorization: secret } },
+  ] }, writer);
+  assert.ok(!source.text.includes(secret));
+  const copy = { secretsFrom: source.json.id, mcpServers: source.json.config.mcpServers };
+  assert.equal(copy.mcpServers[0].headers.Authorization, "***");
+  // Ordinary edits may retain this agent's inline headers without cross-agent copy consent.
+  const edit = { agent: "original", mcpServers: copy.mcpServers };
+  const retained = await call("update_agent", edit, oauth);
+  assert.equal(retained.isError, false, retained.json.error?.code);
+  assert.ok(!retained.text.includes(secret));
+  assert.deepEqual(retained.json.config.mcpServers, copy.mcpServers);
+  await forbidden("update_agent", { ...edit, secretsFrom: "original" });
+  const unrelated = await call("create_agent", { slug: "duplicate", mcpServers: copy.mcpServers }, oauth);
+  assert.equal(unrelated.json.error.code, "redacted_value_unmatched");
+  await forbidden("create_agent", { ...copy, slug: "duplicate" });
+  const duplicate = await call("create_agent", { ...copy, slug: "duplicate" }, writer);
+  assert.ok(!duplicate.text.includes(secret));
+  assert.deepEqual(duplicate.json.config.mcpServers, copy.mcpServers);
+  for (const name of ["replace_agent", "update_agent"]) {
+    await forbidden(name, { ...copy, agent: "duplicate" });
+    const saved = await call(name, { ...copy, agent: "duplicate", secretsFrom: "original" }, writer);
+    assert.deepEqual(saved.json.config.mcpServers, copy.mcpServers);
+    assert.ok(!saved.text.includes(secret));
+  }
+  await forbidden("update_agent", { agent: "duplicate", name: "Rename", secretsFrom: "original" });
+  const missing = await call("create_agent", { ...copy, slug: "missing", secretsFrom: "absent" }, writer);
+  assert.equal(missing.json.error.code, "agent_not_found");
+  const unmatched = await call("create_agent", { ...copy, slug: "unmatched", secretsFrom: "helper" }, writer);
+  assert.equal(unmatched.json.error.code, "redacted_value_unmatched");
+
   for (const name of ["get_me", "get_billing", "get_limits", "get_usage", "list_people", "list_webhooks"]) {
     await forbidden(name, {});
   }
+  await forbidden("update_session_config", { session: "help", instructions: "Denied" });
+  await forbidden("update_session_config", { session: "help", mcpServers });
+  const patched = await call("update_session_config", { session: "help", instructions: "Updated", mcpServers }, writer);
+  assert.equal(patched.isError, false, patched.json.error?.code);
+  assert.equal(patched.json.id, session.json.id);
+  assert.equal(patched.json.instructions, "Updated");
+  assert.equal(patched.json.mcpServers[0].name, "catalog");
+  assert.equal((await call("get_session", { session: session.json.id })).json.instructions, "Updated");
   await forbidden("create_webhook", { confirm: true, url: "https://hooks.example.org/team" });
   const aws = {
     key: "monitor", awsRoleArn: "arn:aws:iam::123456789012:role/Monitor",
@@ -289,6 +375,55 @@ test("hosted MCP separates the v3 agent and session catalog from v2", async (t) 
   assert.equal((await call("get_agent", { agent: "../sessions/help" })).isError, true);
   assert.equal((await call("get_session", { session: "absent" })).json.error.code, v3ErrorCode("agent_not_found"));
   assert.deepEqual(stack.unexpectedOutbound, []);
+
+  await t.test("managed workflow tools validate and use the returned handle", async () => {
+    const body = { code: "await wf.sleep(60000)", budgetUsd: 1 };
+    assert.equal((await call("validate_workflow", body)).json.valid, true);
+    assert.equal((await call("start_workflow_entry", { ...body, budgetUsd: 51 })).isError, true);
+    const entry = await call("start_workflow_entry", { ...body, requestId: "retry-managed" }, oauth);
+    assert.equal(entry.json.hostCreated, true, entry.json.error?.code);
+    const retry = await call("start_workflow_entry", { ...body, requestId: "retry-managed", idempotencyKey: "retry-managed" });
+    assert.equal(retry.json.taskId, entry.json.taskId);
+    assert.equal(entry.isError, false, entry.json.error?.code);
+    const handle = entry.json.taskId;
+    const poll = await call("get_workflow_entry", { handle, cursor: 0 });
+    assert.equal(poll.json.workflowId, entry.json.workflowId);
+    assert.equal((await call("cancel_workflow_entry", { handle }, oauth)).json.cancelled, true);
+  });
+
+  await t.test("OAuth can use managed MCP but not managed REST, and large replies keep their handles", async () => {
+    const body = { code: 'return "x".repeat(60000)', budgetUsd: 1, waitSeconds: 10 };
+    const check = await call("validate_workflow", body, oauth);
+    assert.equal(check.json.plan.budget.maxUsd, 50);
+    const entry = await call("start_workflow_entry", body, oauth);
+    assert.equal(entry.json.status, "completed", entry.json.error?.code);
+    assert.ok(entry.json.truncated.result && entry.json.truncated.output);
+    const handle = entry.json.taskId;
+    const poll = await call("get_workflow_entry", { handle, cursor: 0 }, oauth);
+    assert.equal(poll.json.workflowId, entry.json.workflowId);
+    assert.equal(poll.json.taskId, handle);
+    assert.equal(typeof poll.json.cursor, "number");
+    assert.ok(poll.text.length < 40000);
+    const session = entry.json.sessionKey;
+    const detail = await call("get_workflow", { session, workflowId: entry.json.workflowId }, oauth);
+    const only = await call("list_workflows", { session, status: "completed" }, oauth);
+    assert.equal(only.json.workflows.length, 1);
+    for (const read of [poll, detail, only]) {
+      assert.equal(read.json.coverage.truncated, true);
+      assert.equal(read.json.nextCursor, null);
+      assert.ok((read.json.workflows?.[0] ?? read.json).truncated.result);
+    }
+    assert.equal((await call("cancel_workflow_entry", { handle }, oauth)).json.cancelled, false);
+    assert.equal((await stack.api(oauth, "/v3/workflows/" + encodeURIComponent(handle))).status, 403);
+    const list = await call("list_workflows", { session }, oauth);
+    assert.equal(list.json.workflows.length, 1);
+    assert.equal(list.json.workflows[0].workflowId, entry.json.workflowId);
+    assert.ok(list.json.coverage.truncated);
+    const next = await call("list_workflows", { session, cursor: list.json.nextCursor }, oauth);
+    assert.equal(next.json.nextCursor, null);
+    assert.equal(next.json.workflows.length, 1);
+    assert.equal(next.json.workflows[0].status, "stopped");
+  });
 
   const review = await call("create_session", {
     key: "review", model: "mock/default", tools: [{

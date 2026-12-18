@@ -7,13 +7,15 @@ import { putCredentialResponse } from "../credential-routes.ts";
 import { assertCredentialConfig } from "../credentials/native.ts";
 import { randomId, sha256Hex } from "../crypto.ts";
 import { parseIfNoneMatch, upsertDefinitionFor } from "../definitions.ts";
+import { cancelEvalRunForTenant, evalRunQuery, getEvalRunForTenant } from "../evals/routes.ts";
+import { configureMcpAgent } from "../hosted-mcp-agent-config.ts";
 import type { upsertKeyedAgent } from "../index.ts";
 import { toApiErrorResponse } from "../lib/api-error-response.ts";
 import { canonicalJson } from "../lib/config-hash.ts";
 import { apiError } from "../lib/error-codes.ts";
 import { referencesGitHubCredential } from "../lib/github-repos.ts";
 import { mapWithConcurrency } from "../lib/reliable.ts";
-import { publicRunRecord, redactV3Agent } from "../lib/redact.ts";
+import { publicRunRecord, REDACTED, redactV3Agent, restoreRedactedSecrets } from "../lib/redact.ts";
 import { assertScope, hasScope } from "../lib/scopes.ts";
 import { listV2Models, listV2ModelsPage, modelListOptions } from "../models.ts";
 import { executeAnalyticsSql, SQL_HTTP_MAX_BYTES } from "../observability/sql-query.ts";
@@ -21,12 +23,15 @@ import { queryRuns, summarizeRuns } from "../runs-observability.ts";
 import { callTenantRpcOrPending, getTenantStub, isMissingRpcMethod } from "../tenant-rpc.ts";
 import { extractApiError, type AgentUpsertInput, type AuthContext, type Env, type StartRunInput } from "../types.ts";
 import { accountRoutes, credentialRoutes, observabilityRoutes, v3Routes, webhookRoutes, type V3Operation } from "../v3-routes.ts";
+import { readWorkflowBody, workflowFilters, workflowEntryResponse, type WorkflowEntryBody } from "../workflow-routes.ts";
+import { managedMcpCalls, workflowStart } from "./workflows.ts";
 import { createWebhookRecord } from "../webhooks.ts";
 import { accountQuery, accountView } from "./account.ts";
 import { observabilityQuery, observabilityView } from "./observability.ts";
 import { personFilters, readMetadata } from "./reads.ts";
 import { AGENT_PREFIX, isAgentId, isInlineSession, STATUS, storedErrorCode, UNASSIGNED, V3_SEGMENT } from "./model.ts";
 import { resetSessionModels } from "./reset-models.ts";
+import { sessionConfigPatch } from "./session-config.ts";
 import { liveSessionStatus } from "./status-rpc.ts";
 import { project, projectLocal, projectResponse } from "./wire.ts";
 
@@ -34,7 +39,7 @@ type Ctx = Context<{ Bindings: Env }>;
 type Tenant = ReturnType<typeof getTenantStub>;
 type Core = {
   upsertKeyedAgent: typeof upsertKeyedAgent;
-  readOptionalJson<T extends object>(c: Context, required?: boolean): Promise<T>;
+  readOptionalJson<T extends object>(c: Context, required?: boolean, maxBytes?: number): Promise<T>;
   assertPublicAgentConfig(config: AgentUpsertInput): void;
   dispatch(request: Request, oauth?: AuthContext): Response | Promise<Response>;
 };
@@ -80,6 +85,8 @@ async function agents(c: Ctx, op: V3Operation, auth: AuthContext, tenant: Tenant
     if (!await tenant.deleteV3Agent(ref!, withoutCredentials(auth))) throw apiError("definition_not_found", "Definition not found");
     return c.json({ deleted: true });
   }
+  const secretsFrom = c.req.query("secretsFrom");
+  if (secretsFrom !== undefined && auth.kind === "oauth") assertTenantScope(auth, "credential:write");
   const { slug: alias, name, id, config, ...fields } = await core.readOptionalJson<Record<string, unknown>>(c, true);
   const previous = ref ? await findAgent(tenant, ref) : null;
   const slug = previous?.slug ?? nonempty(alias, "slug");
@@ -90,6 +97,7 @@ async function agents(c: Ctx, op: V3Operation, auth: AuthContext, tenant: Tenant
   if (config !== undefined && (!config || typeof config !== "object" || Array.isArray(config) || Object.keys(fields).length)) {
     invalid("Supply defaults either as config or as top-level fields");
   }
+  if (Object.hasOwn(config ?? fields, "secretsFrom")) invalid("Pass secretsFrom as a query parameter");
   if (op === "update_agent" && previous && name !== undefined && !config && !Object.keys(fields).length) {
     return c.json(redactV3Agent(await tenant.renameV3Agent(previous.id, nonempty(name, "name"))));
   }
@@ -101,6 +109,7 @@ async function agents(c: Ctx, op: V3Operation, auth: AuthContext, tenant: Tenant
   validateHandoff(input);
   core.assertPublicAgentConfig(input);
   const saved = await upsertDefinitionFor(c.env, auth, slug, input, {
+    secretsFrom,
     v3: {
       id: previous?.id, updatedAt: previous?.updatedAt, withoutCredentials: withoutCredentials(auth),
       name: name === undefined ? undefined : nonempty(name, "name"),
@@ -264,6 +273,17 @@ async function indexedFallback(c: Ctx, tenant: Tenant, runId: string, session: s
 
 async function perform(c: Ctx, op: V3Operation, core: Core): Promise<Response> {
   const auth = await authenticateRequest(c.env, c.req.raw);
+  // Like v2 evals, these are tenant resources with explicit read/run scopes.
+  if (op === "get_replay" || op === "cancel_replay") {
+    const cancel = op === "cancel_replay";
+    assertTenantScope(auth, cancel ? "agent:run" : "agent:read");
+    const id = c.req.param("id")!;
+    const run = await getEvalRunForTenant(c.env, auth.tenantId, id, cancel ? { results: false } : evalRunQuery(c.req.query()));
+    // Eval IDs and set membership are immutable. Check before any cancellation.
+    if (run.evalSet !== "@replay") throw apiError("eval_run_not_found", `Eval run '${id.slice(0, 80)}' not found`);
+    if (cancel) return c.json(await cancelEvalRunForTenant(c.env, auth.tenantId, id));
+    return c.json(readMetadata(op, c.req, { ...run, nextCursor: run.resultsNextCursor ?? null }));
+  }
   // v2 tenant keys scoped to agent:* have no session binding. They cannot select an
   // arbitrary session in v3. OAuth's explicit team grant and verified team keys retain access.
   if (auth.kind === "repo") throw apiError("forbidden", "Repository tokens cannot access this endpoint");
@@ -271,7 +291,33 @@ async function perform(c: Ctx, op: V3Operation, core: Core): Promise<Response> {
     throw apiError("forbidden", "Use a team key or a token bound to the requested session");
   }
   const tenant = getTenantStub(c.env, auth.tenantId);
+  // Normalize v2 tool arguments before selecting the route. Never forward a validation request to a paid start.
+  let start: WorkflowEntryBody | undefined;
+  if (op === "start_workflow" || op === "start_workflow_entry") {
+    const { body, validateOnly } = workflowStart(await readWorkflowBody(c));
+    if (validateOnly) op = "validate_workflow";
+    start = body;
+  }
   const [method, template] = v3Routes[op];
+  const managed = managedMcpCalls.get(c.req.raw);
+  if (managed && template.startsWith("/v3/workflows")) {
+    assertTenantScope(auth, auth.kind === "oauth" ? ["agents", "mcp"] : method === "GET" ? "agent:read" : "agent:run");
+    const action = op === "validate_workflow" ? "validate" : op === "start_workflow_entry" ? "start"
+      : op === "cancel_workflow_entry" ? "cancel" : "get";
+    const response = await workflowEntryResponse(c, action, managed.deps, auth, managed.policy, start);
+    return projectResponse(response, undefined, false, undefined,
+      method === "GET" ? async data => readMetadata(op, c.req, data) : undefined);
+  }
+  if (op === "list_workflows") {
+    assertScope(auth, "agent:read");
+    const owner = await boundSession(tenant, auth, c.req.param("session")!);
+    const filters = workflowFilters(c);
+    const cursor = c.req.query("cursor") || undefined;
+    const page = await getAgentStub(c.env, owner.id).listWorkflows({ ...filters, cursor, readOnly: true });
+    return c.json(readMetadata(op, c.req, { ...project(page), scope: {
+      resource: template, filters: { ...c.req.param(), ...filters, ...(cursor && { cursor }) },
+    } }));
+  }
   if (op === "put_credential") {
     assertTenantScope(auth, "credential:write");
     return putCredentialResponse(c, auth, "v3", parseIfNoneMatch(c.req.header("if-none-match")));
@@ -316,6 +362,25 @@ async function perform(c: Ctx, op: V3Operation, core: Core): Promise<Response> {
     return c.json(await resetSessionModels(c.env, tenant, await core.readOptionalJson(c, true)));
   }
   if (op === "list_sessions") return listSessions(c, auth, tenant);
+  if (op === "update_session_config") {
+    // Match PUT's OAuth grants, but never enter its key-claim path.
+    agentPermission(auth);
+    if (auth.kind === "oauth") assertTenantScope(auth, "credential:write");
+    const { requestHash: _, ...session } = await boundSession(tenant, auth, c.req.param("session")!);
+    const patch = sessionConfigPatch.safeParse(await core.readOptionalJson(c, true));
+    if (!patch.success) invalid("Invalid session configuration field or value");
+    core.assertPublicAgentConfig(patch.data as AgentUpsertInput);
+    const stub = getAgentStub(c.env, session.id);
+    const { tools, ...fields } = patch.data;
+    const sessionTools = tools && JSON.stringify(tools).includes(REDACTED)
+      ? restoreRedactedSecrets({ tools }, [{ tools: (await stub.getState()).tools }], { onlyMaskedFields: true }).tools
+      : tools;
+    const { definition: _slug, ...view } = await configureMcpAgent(
+      { env: c.env, auth, tenantStub: tenant, publicOrigin: new URL(c.req.url).origin },
+      { entry: session, stub }, fields, sessionTools,
+    );
+    return c.json({ ...session, ...await projectLocal(c.env, view, session), state: await liveSessionStatus(stub) });
+  }
   if (op === "get_session") return getSession(c, auth, tenant);
   if (op === "create_session") return createSession(c, auth, tenant, core);
 
@@ -329,6 +394,14 @@ async function perform(c: Ctx, op: V3Operation, core: Core): Promise<Response> {
   if (op === "list_runs" || op === "summarize_runs") return indexedRuns(c, auth, op === "summarize_runs");
 
   let session = c.req.param("session");
+  if (op === "upload_files") {
+    assertScope(auth, "agent:run");
+    const owner = await boundSession(tenant, auth, session!);
+    const { REPO_WRITE_JSON_MAX_BYTES } = await import("../camelfs/write-size.ts");
+    const { files } = await core.readOptionalJson<{ files?: unknown }>(c, true, REPO_WRITE_JSON_MAX_BYTES);
+    const { uploadFiles } = await import("./upload.ts");
+    return c.json(await uploadFiles(c.env, owner.id, files));
+  }
   const runId = c.req.param("runId");
   const calls = op === "list_calls" || op === "list_session_calls";
   const flat = op === "get_run" || op === "list_calls";
@@ -375,7 +448,8 @@ async function perform(c: Ctx, op: V3Operation, core: Core): Promise<Response> {
     ? template.replace("/v3/people", "/v2/users").replace("/v3/limits", "/v2/billing").replace("/v3/", "/v2/")
     : template.replace("/v3/sessions/:session", "/v2/agents/:session")
     .replace("/v3/runs/:runId", "/v2/agents/:session/runs/:runId")
-    .replace("/v3/runs", "/v2/runs");
+    .replace("/v3/runs", "/v2/runs")
+    .replace("/v3/workflows", "/v2/workflows");
   url.pathname = (calls ? path.slice(0, -"/calls".length) : path)
     .replace(/:(\w+)/g, (_, name) => segment(name === "session" ? session! : c.req.param(name)!));
   const q = url.searchParams;
@@ -396,7 +470,7 @@ async function perform(c: Ctx, op: V3Operation, core: Core): Promise<Response> {
     }
   }
   const dispatch = () => core.dispatch(new Request(url, {
-    method, headers, signal: c.req.raw.signal, body: method === "GET" ? undefined : c.req.raw.body,
+    method, headers, signal: c.req.raw.signal, body: method === "GET" ? undefined : start ? JSON.stringify(start) : c.req.raw.body,
   }), auth.kind === "oauth" ? auth : undefined);
   const response = await dispatch();
   if (tenantOnly && response.ok) {

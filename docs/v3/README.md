@@ -4,7 +4,7 @@ An **agent** holds reusable instructions, a model, tools and other defaults. A *
 keeps the history and files for one person or job. Each prompt starts a **run** in that
 session. A run can make model and tool **calls**.
 
-[Moving from v2](migration.md) · [OpenAPI 3.1](openapi.json) · [All operations](#all-operations) · [MCP tools and CLI commands](cli-parity.md)
+[Moving from v2](migration.md) · [What still needs v2](migration.md#what-still-needs-v2) · [OpenAPI 3.1](openapi.json) · [All operations](#all-operations) · [MCP tools and CLI commands](cli-parity.md)
 
 ## Start a conversation
 
@@ -86,6 +86,30 @@ keeps the ID, slug, defaults and config revision (`updatedAt`). `PUT` replaces t
 keeps its sessions and their original agent ID. Recreating the slug gives the new
 agent a different ID.
 
+### Copy an agent with its secrets
+
+Submit the redacted `config` from a read and specify the source agent ID or slug in
+the `secretsFrom` query parameter. REST rejects `secretsFrom` in the JSON body,
+including inside `config`. For example, use `POST /v3/agents?secretsFrom=help`
+with a new slug and the copied defaults. The CLI equivalent is
+
+```sh
+camelrun v3 agents get help --json | jq '.config' > defaults.json
+camelrun v3 agents create --slug help-copy --config defaults.json --secrets-from help
+```
+
+`PUT` and `PATCH /v3/agents/{agent}` also accept this parameter. Only submitted
+`***` placeholders are filled, first from the destination and then from the source
+in the same tenant. MCP servers and tools must have a unique matching name and the
+same URL origin. Masked URLs must match exactly. Verification environment values
+match by key. Responses stay redacted. An unmatched placeholder returns
+`400 redacted_value_unmatched`. A missing source during restoration returns
+`404 agent_not_found`. OAuth requires both `agents` and `credential:write`.
+
+On hosted MCP, pass `secretsFrom` to `create_agent`, `replace_agent` or `update_agent`.
+In TypeScript, pass `{ secretsFrom: "help" }` after the body to `agents.create`,
+`agents.replace` or `agents.update`. In Python, use `secrets_from="help"`.
+
 ## Sessions
 
 `POST /v3/sessions` takes an optional `key`, an agent ID or slug in `agent`, and
@@ -94,6 +118,12 @@ a separate **Untitled agent** with a generated slug. You can rename it like any
 other agent. The session copies its settings at creation. Editing the agent changes
 the defaults for future sessions.
 
+To start the first run at creation, include `prompt`. Its options are
+`idempotencyKey`, `whileRunning`, `admission`, `wait`, `outputSchema`, `maxSteps`
+and `supersedeInputs`. The response includes `run` on the first creation.
+Settings such as `runLimits`, `spendLimitUsd` and `verify` apply to the session.
+See [OpenAPI](openapi.json) for all configuration fields.
+
 Use a stable key or send the same `Idempotency-Key` header on retries of the same
 request. A retry returns the existing session without creating a second agent.
 If initialization is still in progress, wait for the `Retry-After` interval on
@@ -101,6 +131,28 @@ If initialization is still in progress, wait for the `Retry-After` interval on
 Reusing a session key with different settings gives `409 idempotency_conflict`.
 Keep the first response's `sessionToken` private if you receive one. A retry does
 not issue a new token.
+
+Change one existing session with `PATCH /v3/sessions/{session}/config`. The response
+is the updated session with masked headers. This works during a run and keeps
+conversation history and agent defaults intact. An unknown ID or key returns
+`404 session_not_found`. Use a full-access team key or grant OAuth both `agents`
+and `credential:write`, as for v2 PUT. Session tokens cannot change settings.
+
+Supply at least one of `instructions` (alias `systemPrompt`), `tools`, `mcpServers`,
+`builtins`, `builtinTools`, `skills` or `approvalRequired`. Omitted fields stay
+unchanged. Each array replaces the entire list. Send `[]` to remove all custom
+tools or MCP servers, or `builtinTools: null` to restore the default allowlist.
+For custom tools and MCP servers, a masked header (`***`) keeps its saved value
+when the name, URL origin and header name match. A masked URL must match the
+saved URL after redaction. Unmatched masks return `400 redacted_value_unmatched`
+without changing the session. Use separate routes for model and spend changes.
+
+```sh
+camelrun v3 sessions config ticket-41 --instructions "Answer briefly" --tools '[]'
+```
+
+Hosted MCP exposes `update_session_config`. Use `client.sessions.updateConfig(key, patch)`
+in TypeScript or `client.update_session_config(key, mcp_servers=[])` in Python.
 
 Use the ID or key in place of `{session}`. A session or run identifies the agent
 with three fields. `agent` is the recorded slug, `agentId` is the stable ID and
@@ -235,6 +287,42 @@ camelrun v3 sessions reset-models --ids agt_a,agt_b --json
 camelrun v3 sessions reset-models --model-differs --agent help --dry-run --all --json
 ```
 
+### Attach files
+
+Send `POST /v3/sessions/ticket-41/files` with a JSON body like this one.
+On hosted MCP, call `upload_files` with the same fields and `"session": "ticket-41"`.
+
+```json
+{"files":[{"name":"notes.txt","text":"Hello"},{"name":"data.bin","base64":"AP8="}]}
+```
+
+Use a plain filename (up to 255 UTF-8 bytes) and exactly one of UTF-8 `text`
+or standard padded `base64`. The optional `contentType` defaults to `text/plain`
+for text and `application/octet-stream` for binary data. Supply the image type
+for pictures. Media types can be up to 255 characters.
+
+Send 1–20 files. Both the REST request and the repository write must fit in
+32 MiB of JSON each, including generated paths and commit metadata in the write.
+The serialized write must also fit in one 32 MiB RPC. Mixed Unicode text uses
+UTF-8 base64 when that is smaller than sending a two-byte string.
+Base64 expands binary files by about a third, so a CLI batch
+must be smaller than 24 MiB before encoding. Hosted MCP also limits the entire
+JSON-RPC message to 8 MiB. Uploads require the same permission as starting a run and
+respect the session's read-only workspace paths.
+
+The session saves the batch in one commit. Each file gets its own
+`uploads/<id>/<name>` path. Pass the returned `files` array of
+`{path, commit, contentType}` objects unchanged to `send_message` or
+`start_run` in that session. Uploading alone starts no run.
+
+```sh
+camelrun v3 sessions upload ticket-41 notes.txt data.bin --json > refs.json
+camelrun v3 sessions run ticket-41 "Summarize these" --config refs.json
+```
+
+TypeScript exposes `client.sessions.uploadFiles(session, files)` and Python
+exposes `client.upload_files(session, files)`. Both return the REST envelope.
+
 ## Runs and calls
 
 - `POST /v3/sessions/{session}/messages` and `POST /v3/sessions/{session}/runs`
@@ -242,6 +330,15 @@ camelrun v3 sessions reset-models --model-differs --agent help --dry-run --all -
   run retries. Set `wait: false` to submit and poll. The run has `id`, `sessionId`
   and its own `status` (`queued`, `running`, `input_required`, `completed`, `failed`
   or `cancelled`).
+- `admission` defaults to `queue`. Use `reject` for an immediate 429 at a team limit.
+  `whileRunning` defaults to `queue`. Use `steer` to redirect active work.
+  Use queue mode for `files` (each needs `path`, `commit` and `contentType`),
+  `verify`, `outcome`, `notify.webhook`, `browserCredentials` and run limits.
+  A tenant key is required to set `actor` or override `keyScope`.
+- Runs return `text`, structured `output` or null, and `error` or null.
+  Session runs report `startedAt` and, once settled, `endedAt` in epoch milliseconds.
+  Admission can add `queuedAt` and a one-based `queuePosition` while queued.
+  Look for `firstTokenMs` and `firstToolMs` inside `usage` or on the indexed row.
 - For `input_required`, read `GET /v3/sessions/{session}/inputs`. Post
   `{"approved":true}` for an approval or `{"answer":"A"}` for a question to
   `/v3/sessions/{session}/inputs/{inputId}`.
@@ -276,6 +373,11 @@ camelrun v3 sessions reset-models --model-differs --agent help --dry-run --all -
   or `kind: "tool"`. The first page includes the tool calls. For more model
   receipts, pass `nextResponseOffset` as `responseOffset` until absent.
 - `POST /v3/runs` takes `input` for one stateless run. It creates no session.
+  Supply `images` as objects with `mediaType` and base64 `data`. Optional settings
+  include `model`, `instructions`, `language`, `tools`, `outputSchema` and `admission`.
+  Both stateless and session runs accept `maxSteps`, `spendLimitUsd` and `runLimits`.
+  The six limit fields also work at the top level and override nested values.
+  If supplied together, `maxCostUsd` and `spendLimitUsd` must match.
 - `GET /v3/sessions/{session}/events` returns JSON pages by default. Use
   `after=latest` on a JSON request to get the current `nextAfter`. To stream
   from there, pass that number as `after` when opening SSE. SSE does not
@@ -375,6 +477,31 @@ Empty summaries are omitted. Control characters other than tabs and line breaks,
 and bidirectional formatting controls, invalidate templates and signed MCP summaries.
 Unsafe substitutions omit the summary. Templates and MCP summaries over 500 UTF-16
 code units are rejected. An expansion over that limit is omitted in full.
+
+## Replays
+
+Read a settled run with `?include=replayPoints`. Choose exactly one `turn` or
+`atSeq` from that list. Send it with a positive `budget.maxSpendUsd` to
+`POST /v3/sessions/{session}/runs/{runId}/replay` (`replay_run`). Tools use
+recorded results. The reply contains the replay `id`.
+
+```sh
+camelrun v3 sessions replay ticket-41 run_123 --turn 1 --budget '{"maxSpendUsd":1}'
+camelrun v3 replays get evr_123 --results-limit 5 --all --json
+camelrun v3 replays cancel evr_123
+```
+
+- `GET /v3/replays/{id}` (`get_replay`, tenant scope `agent:read`) returns the
+  eval run with `replay.original` and per-trial `results`. Use `results=false`
+  for status and summary only. Pass `nextCursor` as `resultsCursor` to continue.
+- `POST /v3/replays/{id}/cancel` (`cancel_replay`, tenant scope `agent:run`)
+  requests cancellation. If `cancelling` is true, poll until settled.
+
+Replays are eval runs in `@replay`, separate from experiments. Both routes
+return 404 for another team's ID or any other eval set. Session tokens cannot
+use them. The eval payload keeps v2 field names, including `replay.agentId`
+for the source session. TypeScript exposes `replays.start/get/cancel` and
+Python exposes `replay_run`, `get_replay` and `cancel_replay`.
 
 ## Reading pages
 
@@ -546,6 +673,53 @@ column restrictions as v2.
 HTTP errors have `error.code` and `error.message`. A missing agent returns
 `404 agent_not_found`, a missing session `404 session_not_found`.
 
+## Workflows
+
+A [workflow](../guides/workflows.md) runs on one session. Use its key or ID, even
+when several sessions share the same agent defaults. For example, start work in
+the session above and inspect it with the CLI.
+
+```sh
+camelrun v3 workflows start ticket-41 --code 'await wf.sleep(60000); return input' --input '{"ok":true}' --no-wait --budget-usd 1
+camelrun v3 workflows list ticket-41 --status parked --limit 10
+camelrun v3 workflows get ticket-41 "$workflowId"
+camelrun v3 workflows cancel ticket-41 "$workflowId"
+```
+
+Use the returned `workflowId` for session operations. A start returns 202 while
+running, parked or idle, 422 on failure and 200 otherwise. Pass `idempotencyKey`
+to retry a start. An active retry returns the same workflow ID. After completion,
+a new ID can reuse finished steps under the same `replayScope`. Reads use
+`scope` for selection metadata. Lists return the newest 50 by default, up to 200.
+Pass `nextCursor` as `cursor` for older workflows, or use `workflows list --all`.
+If a start fails with HTTP 422, both SDKs keep the record on `CamelRunError.workflow`.
+
+Both REST starts reject unknown top-level fields with HTTP 400 before execution.
+You can still pass arbitrary JSON inside `input`.
+Both start operations accept `requestId` as an alias for `idempotencyKey`. If you
+send both, they must match. Set `validateOnly: true` to run the managed validator
+without starting work or creating a host. This checks the script and managed
+host options, even when supplied to a session start.
+
+For a budget pause (`idle`), use `camelrun v3 workflows resume ticket-41 "$workflowId" --budget-usd 2`.
+Omitting the budget keeps it. Only a full-access team key can remove it with
+`budgetUsd: null`. Answer a human wait through the session's inputs endpoint.
+
+With a full-access team key, `POST /v3/workflows/validate` checks a script without
+running it. `POST /v3/workflows` chooses a managed host. Pass the returned `taskId`
+as the handle to `get_workflow_entry` or `cancel_workflow_entry`. Poll from
+`cursor=0` for events, then pass the returned `cursor` and optionally
+`waitSeconds` (0–45). Use `sessionKey` and `workflowId` to resume on the host.
+Managed REST routes require a team API key. Connected apps can use the four
+managed tools through hosted MCP with a single-team grant. MCP workflow tools
+reject unknown arguments. Starts and validation require a positive `budgetUsd`
+of at most $50. MCP resumes can omit the budget or supply a positive amount
+up to $50. Use REST with a full-access team key to remove it. Large MCP replies
+retain identifiers and cursors. A shortened read sets `coverage.truncated` even
+when `nextCursor` is null. Read the record through REST for full output.
+Managed MCP starts and polls send progress during long waits when requested.
+Disconnecting ends the wait and leaves the workflow running.
+
 ## Issues
 
 `GET /v3/issues` groups the last seven days of errors and queue arrivals by key, layer, category and tool.
@@ -613,9 +787,11 @@ MCP omits session tokens. The OpenAPI operation IDs match the tool names.
 | `DELETE /v3/sessions/{session}` | `delete_session` | Start deletion |
 | `GET /v3/sessions/{session}/deletion` | `get_session_deletion` | Check deletion progress |
 | `POST /v3/sessions/reset-models` | `reset_session_models` | Switch idle sessions to their current agent models |
+| `PATCH /v3/sessions/{session}/config` | `update_session_config` | Replace selected settings on an existing session |
 | `PATCH /v3/sessions/{session}/model` | `update_session_model` | Change the model while idle |
 | `PATCH /v3/sessions/{session}/spend-limit` | `update_session_spend_limit` | Change the spend limit while idle |
 | `PUT /v3/sessions/{session}/repo` | `ensure_session_repo` | Ensure a repository exists |
+| `POST /v3/sessions/{session}/files` | `upload_files` | Upload session files for a message or run |
 | `POST /v3/sessions/{session}/messages` | `send_message` | Start a run in this session |
 | `POST /v3/sessions/{session}/runs` | `start_run` | Start a run in this session |
 | `GET /v3/sessions/{session}/runs` | `list_session_runs` | Read recent session runs |
@@ -623,6 +799,8 @@ MCP omits session tokens. The OpenAPI operation IDs match the tool names.
 | `GET /v3/sessions/{session}/runs/{runId}/calls` | `list_session_calls` | List model and tool calls |
 | `GET /v3/sessions/{session}/runs/{runId}/artifacts` | `get_session_run_artifacts` | Read a diff or patch |
 | `POST /v3/sessions/{session}/runs/{runId}/cancel` | `cancel_session_run` | Cancel an open run |
+| `GET /v3/replays/{id}` | `get_replay` | Read a replay and its trial results |
+| `POST /v3/replays/{id}/cancel` | `cancel_replay` | Cancel a replay |
 | `POST /v3/sessions/{session}/runs/{runId}/replay` | `replay_run` | Replay a recorded run |
 | `POST /v3/sessions/{session}/abort` | `abort_session` | Stop work in this session |
 | `GET /v3/sessions/{session}/events` | `list_events` | Read a JSON event page or stream SSE over HTTP |
@@ -633,6 +811,15 @@ MCP omits session tokens. The OpenAPI operation IDs match the tool names.
 | `POST /v3/sessions/{session}/fork` | `fork_session` | Fork session history |
 | `GET /v3/sessions/{session}/inputs` | `list_inputs` | List pending inputs |
 | `POST /v3/sessions/{session}/inputs/{inputId}` | `answer_input` | Respond to an input |
+| `POST /v3/sessions/{session}/workflows` | `start_workflow` | Start a workflow on this session |
+| `GET /v3/sessions/{session}/workflows` | `list_workflows` | List workflows newest first |
+| `GET /v3/sessions/{session}/workflows/{workflowId}` | `get_workflow` | Read a workflow record |
+| `POST /v3/sessions/{session}/workflows/{workflowId}/resume` | `resume_workflow` | Resume with an optional new budget |
+| `POST /v3/sessions/{session}/workflows/{workflowId}/cancel` | `cancel_workflow` | Stop a workflow |
+| `POST /v3/workflows` | `start_workflow_entry` | Start on a managed host |
+| `GET /v3/workflows/{handle}` | `get_workflow_entry` | Poll by task handle and page events |
+| `POST /v3/workflows/{handle}/cancel` | `cancel_workflow_entry` | Stop by task handle |
+| `POST /v3/workflows/validate` | `validate_workflow` | Check a managed workflow without starting it |
 | `POST /v3/sessions/{session}/schedules` | `create_schedule` | Schedule work |
 | `GET /v3/sessions/{session}/schedules` | `list_schedules` | List schedules |
 | `DELETE /v3/sessions/{session}/schedules/{scheduleId}` | `delete_schedule` | Remove a schedule |

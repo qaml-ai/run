@@ -7,6 +7,17 @@ import worker, { AgentDO as BaseAgent, TenantDO as BaseTenant } from "./obs-erro
 export * from "./obs-errors-calls-worker.ts";
 
 export class AgentDO extends BaseAgent {
+  async deleteOnEnsure() { this.ctx.storage.kv.put("fixture:delete-on-ensure", true); }
+
+  override async ensureAgentRepository() {
+    const repo = await super.ensureAgentRepository();
+    if (this.ctx.storage.kv.get("fixture:delete-on-ensure")) {
+      const { id, tenantId } = (this as unknown as Agent).requireConfig();
+      await this.beginDeletion({ v: 1, tenantId, agentId: id, instanceId: crypto.randomUUID(), requestedAt: Date.now(), keepRepo: true });
+    }
+    return repo;
+  }
+
   async raceLegacyInit(tenantId: string, id: string, late: boolean) {
     const init = () => this.initAgent({ id, tenantId, key: id, model: "mock/default" });
     if (late) {
@@ -173,11 +184,40 @@ export default {
       };
       return Response.json({ during: await race(false), late: await race(true) });
     }
+    if (action.startsWith("tool-secrets:")) {
+      const agent = env.AGENT_DO.getByName(action.split(":")[1]!) as unknown as AgentDO;
+      const { tools } = await agent.getState();
+      const hook = tools[1];
+      return Response.json({ restored: tools.length === 2 && tools[0]?.name === "next" &&
+        hook?.name === "notify" && hook.description === "Updated" &&
+        hook.headers?.["X-Signature"] === "fixture" && hook.url === "https://help.example/notify?api_key=fixture" });
+    }
+    if (action.startsWith("session-header:")) {
+      const agent = env.AGENT_DO.getByName(action.split(":")[1]!) as unknown as AgentDO;
+      const state = await agent.getState();
+      return Response.json({ restored: state.mcpServers[0]?.headers?.Authorization === "fixture" });
+    }
     if (action.startsWith("wake-approval:")) {
       const id = action.split(":")[1]!;
       await (env.AGENT_DO.getByName(id) as unknown as AgentDO).evict().catch(() => {});
       await (env.AGENT_DO.getByName(id) as unknown as AgentDO).approvalBeforeReattach();
       return Response.json({});
+    }
+    if (action === "suspend") {
+      await tenant.suspendAbuse("upload regression test", "fixture");
+      return Response.json({});
+    }
+    if (action.startsWith("delete-on-ensure:")) {
+      await (env.AGENT_DO.getByName(action.split(":")[1]!) as unknown as AgentDO).deleteOnEnsure();
+      return Response.json({});
+    }
+    if (action.startsWith("deleting:")) {
+      // Persist the real marker without scheduling the workflow that would remove the session.
+      const [, agentId, keep] = action.split(":");
+      const agent = env.AGENT_DO.getByName(agentId!) as unknown as AgentDO;
+      return Response.json(await agent.beginDeletion({
+        v: 1, tenantId, agentId: agentId!, instanceId: crypto.randomUUID(), requestedAt: Date.now(), keepRepo: keep === "true",
+      }));
     }
     if (action.startsWith("event:")) {
       const agent = env.AGENT_DO.getByName(action.slice(6)) as unknown as AgentDO;

@@ -5,7 +5,7 @@ import { midnight, ymd } from "@/lib/local-day";
 import { usualRange } from "@/lib/usual-range";
 import { SQL_MAX_QUERY_CHARS } from "../../../../../v2/shared/observability";
 import { goalPeopleSql, parseGoalHeadline, readGoalPeople } from "../outcomes/people";
-import { requireComplete } from "../usage/queries";
+import { failedRun, requireComplete } from "../usage/queries";
 
 type GoalQuery = Bounds & { agent?: string; sessions?: string[] };
 type DailyQuery = GoalQuery & { length: number; hasGoals?: boolean };
@@ -36,9 +36,9 @@ export async function readDaily({ since, until, length, agent, sessions, hasGoal
   const dates = Array.from({ length: historyDays + length }, (_, i) => midnight(first, i));
   const buckets = dates.map((date, i) => `WHEN ts < '${midnight(date, 1).toISOString()}' THEN ${i}`);
   const statement = `SELECT CASE ${buckets.join(" ")} END AS idx, COUNT(*) AS runs,
-    COUNT(CASE WHEN status = 'failed' THEN 1 END) AS failed,
+    COUNT(CASE WHEN ${failedRun} THEN 1 END) AS failed,
     SUM(cost_usd) AS spend,
-    SUM(CASE WHEN status = 'failed' THEN cost_usd ELSE 0 END) AS failed_spend,
+    SUM(CASE WHEN ${failedRun} THEN cost_usd ELSE 0 END) AS failed_spend,
     ${goalPeopleSql({ since: +first, until, agent, sessions, hasGoals })} GROUP BY 1`;
   if (statement.length > SQL_MAX_QUERY_CHARS) throw new Error("Overview query exceeds the SQL length limit");
   const page = await sql<Row>(statement, dates.length, signal);

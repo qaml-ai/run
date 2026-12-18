@@ -654,12 +654,35 @@ it("fetches a single run with responses and maps session, steps and reconciled t
   expect(result.totals).not.toHaveProperty("agentTimeUsd");
 });
 
+it("reads replay points and starts recorded trials on the same run", async () => {
+  const query = { session: "ticket/1", run: "run+1%" };
+  const signal = new AbortController().signal;
+  const replayPoints = [{ turn: 2, atSeq: 15, after: "lookup" }];
+  reply({ id: query.run, replayPoints });
+  expect(await v2Api.listReplayPoints(query, signal)).toStrictEqual(replayPoints);
+  expect(fetcher).toHaveBeenLastCalledWith("/console/v2/agents/ticket%2F1/runs/run%2B1%25?include=replayPoints",
+    expect.objectContaining({ method: "GET", signal, body: undefined }));
+  reply({ id: query.run });
+  expect(await v2Api.listReplayPoints(query)).toStrictEqual([]);
+
+  const overrides = { model: "example", builtins: [] };
+  reply({ id: "evr_1" }, 202);
+  expect(await v2Api.startReplay(query, { turn: 2, overrides, trials: 3, maxSpendUsd: 1.25 })).toStrictEqual({ id: "evr_1" });
+  const start = last("agents/ticket%2F1/runs/run%2B1%25/replay");
+  expect(start.method).toBe("POST");
+  expect(start.query).toEqual({});
+  expect(JSON.parse(String(start.body))).toStrictEqual({
+    turn: 2, overrides, tools: "recorded", trials: 3, budget: { maxSpendUsd: 1.25 },
+  });
+});
+
 it("reads history in both directions and keeps only the permitted message fields", async () => {
   const base = { createdAt: since, runId: "r", tokensEst: 1 };
+  const file = { path: "uploads/file.csv", commit: "abc", contentType: "text/csv" };
   reply({
     messages: [
-      { ...base, seq: 1, role: "user", content: { text: "Question", meta: { private: true } } },
-      { ...base, seq: 2, role: "assistant", content: { toolCalls: [
+      { ...base, seq: 1, role: "user", content: { text: "Question", files: [{ ...file, size: 20 }], meta: { private: true } } },
+      { ...base, seq: 2, role: "assistant", content: { files: [], toolCalls: [
         { id: "1", name: "a", argumentsJson: '{"x":1}', args: { x: 2 } },
         { id: "2", name: "b", argumentsJson: "{bad", args: { y: 3 } },
         { id: "3", name: "c", args: { z: false } }, { id: "4", name: "d", args: {} },
@@ -671,7 +694,7 @@ it("reads history in both directions and keeps only the permitted message fields
   expect(last("agents/a%2Fb/history")).toMatchObject({ method: "GET", query: { after: "0", limit: "200" } });
   expect(result).toEqual({
     messages: [
-      { seq: 1, runId: "r", role: "user", at: since, text: "Question" },
+      { seq: 1, runId: "r", role: "user", at: since, text: "Question", files: [file] },
       { seq: 2, runId: "r", role: "assistant", at: since, stepCalls: [
         { id: "1", name: "a", args: '{\n  "x": 1\n}' }, { id: "2", name: "b", args: "{bad" },
         { id: "3", name: "c", args: '{\n  "z": false\n}' }, { id: "4", name: "d" },
@@ -679,6 +702,8 @@ it("reads history in both directions and keeps only the permitted message fields
       { seq: 3, runId: "r", role: "tool", at: since, text: "OK", stepId: "1", toolName: "a", isError: false },
     ], nextAfter: 3, nextBefore: null,
   });
+  expect(result.messages[1]).not.toHaveProperty("files");
+  expect(result.messages[2]).not.toHaveProperty("files");
   reply({ messages: [], nextBefore: 3, nextAfter: 4 });
   expect((await listHistory({ session: "s", before: "latest" })).nextBefore).toBe(3);
   expect(last("agents/s/history").query).toEqual({ before: "latest" });

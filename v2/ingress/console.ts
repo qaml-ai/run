@@ -499,12 +499,14 @@ function isSameOriginMutation(request: Request, url: URL): boolean {
 // DELETE is only the agent itself (the agent page's Delete agent); its sessions keep their snapshots.
 // Replay is the run drawer's Replay from a turn; it needs a spend limit (budget.maxSpendUsd).
 function isAllowedV3ConsoleRequest(method: string, path: string) {
-  if (method === "PATCH") return /^\/v3\/issues\/[^/]+$/.test(path);
+  if (method === "PATCH") return /^\/v3\/(?:issues\/[^/]+|sessions\/[^/]+\/config)$/.test(path);
   if (method === "DELETE") return /^\/v3\/agents\/[^/]+$/.test(path);
   if (method === "POST") return path === "/v3/analytics/sql" || path === "/v3/sessions/reset-models" ||
-    /^\/v3\/(?:sessions\/[^/]+\/(?:messages|runs|inputs\/[^/]+|runs\/[^/]+\/(?:cancel|replay))|runs\/[^/]+\/cancel)$/.test(path);
+    /^\/v3\/workflows(?:\/validate|\/[^/]+\/cancel)?$/.test(path) ||
+    /^\/v3\/sessions\/[^/]+\/workflows(?:\/[^/]+\/(?:cancel|resume))?$/.test(path) ||
+    /^\/v3\/(?:sessions\/[^/]+\/(?:files|messages|runs|inputs\/[^/]+|runs\/[^/]+\/(?:cancel|replay))|runs\/[^/]+\/cancel)$/.test(path);
   return (method === "GET" || method === "HEAD") &&
-    /^\/v3\/(?:models|agents|sessions|runs|people|goals|events|admission-events|slots|me|limits|billing|usage|experiments|webhooks|credentials|issues)(?:\/|$)/.test(path);
+    /^\/v3\/(?:workflows|models|agents|sessions|runs|people|goals|events|admission-events|slots|me|limits|billing|usage|experiments|replays|webhooks|credentials|issues)(?:\/|$)/.test(path);
 }
 
 function jsonError(status: number, code: string, message: string,

@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from "react";
-import { openRuns } from "@/components/obs/drawers/runs-filter";
+import { openEndedRuns as openRuns } from "@/components/obs/drawers/runs-filter";
 import { InlineLink } from "@/components/obs/inline-link";
 import { Table, TableBody, TableFrame, TableHead, TableHeader, TableMeta, TableRow } from "@/components/ui/table";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
@@ -11,7 +11,6 @@ import { formatCount, formatRunCost, formatSpend } from "@/lib/time-words";
 import { cn } from "@/lib/utils";
 import type { Breakdown, BreakdownBy, BreakdownRow } from "../usage/model";
 import { Cell, Change, LinkRow, RowButton, RowLink, TableFooter, TotalRow } from "../usage/obs-table";
-import { openToolRuns } from "../usage/tools-view";
 import { periodWords, plural, shareWords } from "../usage/words";
 
 const columnName: Record<BreakdownBy, string> = { model: "Model", agent: "Agent", person: "Person", tool: "Tool" };
@@ -41,7 +40,7 @@ function line(row: BreakdownRow, state: HomeState, setBy: (by: BreakdownBy) => v
     case "tool":
       return {
         name: row.name, plain: row.name, mono: true, meta: row.calls !== undefined ? plural(row.calls, "call", "calls") : undefined,
-        open: () => openToolRuns(row.name, state),
+        open: () => openRuns({ since: window.since, until: window.until, agent, calledTool: row.name }),
       };
     case "agent":
       return {

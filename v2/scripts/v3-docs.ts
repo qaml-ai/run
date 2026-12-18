@@ -3,6 +3,15 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { v3Routes, type V3Operation } from "../worker/src/v3-routes.ts";
 import { AGENT_PREFIX, STATUS, UNASSIGNED, UNTITLED_AGENT, v3ErrorCode } from "../worker/src/v3/model.ts";
+import { EVAL_MAX_TRIALS, EVAL_RESULTS_PAGE_MAX, REPLAY_FIELDS, type CaseResult, type EvalRunView, type TrialMetrics } from "../worker/src/evals/types.ts";
+import type { ImportHistoryBody } from "../worker/src/agent/history.ts";
+import type { ScheduleBody } from "../worker/src/agent/schedules.ts";
+import type { ConfigOverrides } from "../worker/src/lib/config-overrides.ts";
+import type { BoundedFilesChanged } from "../worker/src/lib/files-changed.ts";
+import { FILE_LIMITS } from "../worker/src/lib/limits.ts";
+import type { RunIndexItem } from "../worker/src/runs-observability.ts";
+import type { StatelessRunInput } from "../worker/src/stateless-run.ts";
+import type { AgentUpsertInput, PendingInputView, RunRecord, RunUsage, StartRunInput } from "../worker/src/types.ts";
 
 type Schema = Record<string, unknown>;
 const text = { type: "string" };
@@ -31,6 +40,9 @@ const disposition = { handedOff: flag, handoff: object({ tool: text, callId: tex
 const config = { handoffTools, instructions: text, model: text, tools: list(object()), builtins: list(text), mcpServers: list(object()), spendLimitUsd: usd };
 const sessionRef = { ...text, description: "Session ID or key" };
 const agentRef = { ...text, description: "Agent ID or slug" };
+const agentWrite = {
+  secretsFrom: { ...text, description: "Source agent ID or slug for matching *** placeholders. OAuth requires agents and credential:write." },
+};
 const defaults = object({ name: text, ...config });
 const writable = ["open", "resolved", "ignored"];
 const issueState = { ...text, enum: [...writable, "regressed"] };
@@ -46,7 +58,186 @@ const slotGroup = { ...text, enum: ["tenant", "agent"] };
 const webhookEvents = { ...list(text), type: ["array", "null"] };
 const credential = { awsRoleArn: text, envName: text, allowedHosts: list(text), description: cursor, metadata: object() };
 const modelOutcome = list(object({ id: text, reason: text }, "id", "reason"));
+// Make additions to the Worker contracts a typecheck failure until their wire fields are documented.
+type Fields<T> = Record<keyof T, Schema>;
+const nullableObject = (properties: Schema = {}, ...required: string[]) =>
+  ({ ...object(properties, ...required), type: ["object", "null"] });
+const nullableList = (items: Schema) => ({ ...list(items), type: ["array", "null"] });
+const positive = { ...int, minimum: 1 };
+const limitFields = {
+  maxCostUsd: { type: ["number", "null"], minimum: 0 },
+  maxOutputTokens: { ...nullableInt, minimum: 1, maximum: 10_000_000 },
+  maxTurnOutputTokens: { ...nullableInt, minimum: 1, maximum: 10_000_000 },
+  streamIdleTimeoutSeconds: { ...nullableInt, minimum: 1, maximum: 3600 },
+  maxTurnDurationSeconds: { ...nullableInt, minimum: 1, maximum: 7200 },
+  maxIdenticalToolCalls: { ...nullableInt, minimum: 2, maximum: 100 },
+};
+const runLimits = { ...nullableObject(limitFields), additionalProperties: false };
+const verifySpec = object({ command: text, timeoutSeconds: { ...positive, maximum: 1170 }, cwd: text,
+  env: { type: "object", additionalProperties: text } }, "command");
+const verify = { anyOf: [cursor, verifySpec] };
+const initial = {
+  prompt: text, idempotencyKey: text, whileRunning: { ...text, enum: ["queue", "steer"] },
+  wait: flag, supersedeInputs: flag, admission: { ...text, enum: ["queue", "reject"] },
+  maxSteps: positive, outputSchema: nullableObject(),
+};
+const limits = { ...limitFields, runLimits, spendLimitUsd: { ...limitFields.maxCostUsd, description: "Alias of maxCostUsd. If both are supplied they must match." } };
+const stringMap = { type: "object", additionalProperties: text };
+const webhookTool = { name: text, description: text, parameters: object(), url: text, headers: stringMap };
+const sessionTool = {
+  ...webhookTool, requiresApproval: flag, approvalSummary: { ...text, maxLength: 500 }, deferred: flag,
+  async: flag, callbackTimeoutMs: int, client: flag, background: flag, mutating: flag, idempotent: flag,
+} satisfies Fields<NonNullable<AgentUpsertInput["tools"]>[number]>;
+const mcpServer = {
+  name: text, url: text, headers: stringMap, audience: text, allowTools: list(text), denyTools: list(text),
+  mutatingTools: list(text), idempotentTools: list(text), readOnlyTools: list(text), deferred: flag,
+  auth: { oneOf: [
+    object({ type: { const: "runtime" }, tokenFormat: { enum: ["legacy", "rfc9068"] } }, "type"),
+    object({ type: { const: "credential" }, credential: text }, "type", "credential"),
+  ] },
+} satisfies Fields<Omit<NonNullable<AgentUpsertInput["mcpServers"]>[number], "vaultOAuth" | "vaultWag">>;
+const sessionRun = {
+  ...initial, ...limits, actor: { ...text, minLength: 1, maxLength: 200 }, keyScope: cursor,
+  files: { ...list(object({ path: text, commit: { ...text, pattern: "^[a-f0-9]{64}$" }, contentType: text },
+    "path", "commit", "contentType")), maxItems: FILE_LIMITS.attachments },
+  outputSchemaRetries: { ...nullableInt, minimum: 0, maximum: 5 }, verify,
+  outcome: nullableObject({ id: text, description: text, rubric: text, maxIterations: { ...positive, maximum: 20 } }, "id", "description", "rubric"),
+  notify: nullableObject({ webhook: { ...text, format: "uri" } }, "webhook"),
+  browserCredentials: { ...nullableList({
+    ...object({ origin: { ...text, format: "uri" }, headers: stringMap, cookies: { anyOf: [text, stringMap] } }, "origin"),
+    anyOf: [{ required: ["headers"] }, { required: ["cookies"] }], additionalProperties: false,
+  }), maxItems: 10, writeOnly: true },
+} satisfies Fields<Omit<StartRunInput, "origin" | "channelWatch">>;
+const stateless = {
+  ...limits, input: text, instructions: text, model: text, language: cursor, tools: list(object(webhookTool, "name")),
+  admission: initial.admission, maxSteps: positive, outputSchema: initial.outputSchema,
+  images: { ...list(object({ mediaType: text, data: { ...text, contentEncoding: "base64" } }, "mediaType", "data")), maxItems: 8 },
+} satisfies Fields<StatelessRunInput>;
+const stores = (extra: Schema = {}) => nullableList({ anyOf: [text, object({ storeId: text,
+  access: { ...text, enum: ["read_only", "read_write"] }, ...extra }, "storeId")] });
+const roster = nullableObject({ definitions: list(text), inline: cursor }, "definitions");
+const browser = {
+  provider: { enum: ["cloudflare", "cdp", "browser-use"] }, engine: { enum: ["kitesurf", "chromium"], description: "Cloudflare only." },
+  proxyCountryCode: { ...cursor, pattern: "^[a-z]{2}$" }, profileId: text, solveCaptchas: flag, enableRecording: flag,
+  timeoutMinutes: { ...positive, maximum: 240 },
+  evaluate: flag, credentials: list(text), maxSessions: { ...positive, maximum: 10 }, idleTimeoutSeconds: { type: "number", minimum: 30, maximum: 1200 },
+} satisfies Fields<NonNullable<AgentUpsertInput["browser"]>>;
+const sandbox = {
+  instanceType: cursor, idleTimeoutSeconds: nullableInt, prewarm: { enum: ["auto", "always", "never", null] },
+  packages: object({ system: list(text), pip: list(text), npm: list(text), cargo: list(text), go: list(text) }),
+  setup: list({ anyOf: [text, object({ command: text, cwd: text }, "command")] }), env: stringMap,
+  files: list(object({ path: text, data: { ...text, contentEncoding: "base64" } }, "path", "data")),
+  services: list(object({ name: text, command: text, cwd: text, env: stringMap, ready: object(), restart: text }, "name", "command")),
+  layout: object({ paths: object(), workdir: text }), dockerfile: text, dockerfileStrict: flag, buildContext: stringMap,
+} satisfies Fields<Omit<NonNullable<AgentUpsertInput["sandbox"]>, "dockerfileUnmapped"> & { buildContext: unknown }>;
+const domains = { allowedDomains: list(text), blockedDomains: list(text) };
+// createSession resolves agent itself. modelNeedsChoosing is migration metadata.
+// upsertKeyedAgent forwards only the initial options above to the first run.
+const createSession = {
+  key: text, agent: { ...text, description: `Agent ID or slug. Omit to create an ${UNTITLED_AGENT}.` },
+  ...config, ...initial, tools: list(object(sessionTool, "name")), mcpServers: list(object(mcpServer, "name", "url")),
+  runLimits: { ...nullableObject({ ...limitFields, maxCostUsd: { type: ["number", "null"], exclusiveMinimum: 0 } }), additionalProperties: false },
+  engine: { const: "pi" }, credentials: nullableList({ anyOf: [text, object({ credential: cursor, env: text, git: object({ username: text }) }, "credential")] }),
+  thinkingLevel: text, keyScope: cursor, language: cursor,
+  toolIdentity: object({ subject: text, context: object() }, "subject"), builtinTools: nullableList(text),
+  network: nullableObject({ allowedHosts: list(text), blockedHosts: list(text), packageManagers: flag }),
+  webTools: nullableObject({
+    search: object({ ...domains, userLocation: object({ city: text, region: text, country: text, timezone: text }) }),
+    fetch: object({ ...domains, maxContentTokens: positive }),
+  }), approvalRequired: list(text), skills: list(text),
+  memoryStores: stores({ instructions: cursor }), historyStores: stores(),
+  githubRepos: nullableList(object({ url: text, credential: cursor, token: { ...cursor, writeOnly: true }, mountPath: cursor,
+    checkout: nullableObject({ type: text, name: text, sha: text }), readOnly: flag }, "url")),
+  queue: object({ mode: { ...text, enum: ["each", "batch"] }, windowMs: int }),
+  repoId: cursor, branch: text, idleTtlSeconds: int, compactThresholdTokens: positive,
+  compactOnIdle: nullableObject({ enabled: flag, idleSeconds: int, minTokens: int, keepRecentTokens: int }),
+  dreaming: object({ enabled: flag, idleSeconds: int, instructions: text, budgetUsd: usd }), history: nullableObject({ enabled: flag }),
+  browser: { ...nullableObject(browser, "provider"), additionalProperties: false,
+    description: "Only browser-use accepts proxyCountryCode, profileId, solveCaptchas, enableRecording and timeoutMinutes." },
+  webProviders: nullableObject({ enabled: flag, order: list(text) }),
+  search: nullableObject({ provider: text, fallback: list(text) }),
+  workspace: nullableObject({ readOnly: flag, readOnlyPaths: list(text), sessionDir: flag, memoryDir: flag, rootUsers: flag }),
+  sandbox: nullableObject(sandbox), delegateRoster: roster, workflowRoster: roster, verify,
+  delegate: nullableObject({
+    maxParallel: { ...nullableInt, minimum: 1, maximum: 100 }, defaultBranch: { enum: ["new", "shared", null] },
+  } satisfies Fields<NonNullable<AgentUpsertInput["delegate"]>>),
+} satisfies Fields<Omit<AgentUpsertInput, "definition" | "modelNeedsChoosing" | "outputSchemaRetries"> & { key: string; agent: string }>;
+
+const tokens = { inputTokens: int, outputTokens: int, cacheReadTokens: int, cacheWriteTokens: int, costUsd: usd };
+const usage = {
+  ...tokens, activeMs, costSource: text, vmMs: int, vmUsd: usd, vmMsByInstanceType: object(), environmentWaitMs: int,
+  vmBootMs: int, vmCommitMs: int, vmCommitPhasesMs: object(), webSearches: int, webFetches: int, webExtracts: int,
+  webScreenshots: int, webSearchUsd: usd, browserCalls: int, browserMs: int, browserUsd: usd, byok: flag,
+  reasoningRetries: int, firstToolMs: int, firstTokenMs: int, vmBootSource: text,
+} satisfies Fields<Omit<RunUsage, "agentMs"> & { activeMs: number }>;
+const responseTokens = { inputTokens: int, cachedInputTokens: int, cacheWriteTokens: int, uncachedInputTokens: int,
+  outputTokens: int, reasoningTokens: int, costUsd: usd, costPending: flag };
+const runError = nullableObject({ code: text, message: text, providerError: text });
+const record = {
+  id: text, sessionId: cursor, status: runStatus, actor: text, idempotencyKey: cursor, startedAt: int, endedAt: int,
+  experimentId: text, experimentArm: text, configHash: text, runLimits, queuedAt: int, queuePosition: positive, historyAfter: int,
+  text, output: { description: "Structured answer, or null." }, error: runError, batchedInto: cursor,
+  outputGrade: object({ status: text, attempts: int, retries: int, maxRetries: int, errors: list(text) }),
+  outcome: object({ id: text, maxIterations: int, evaluations: list(object()) }), verify: verifySpec,
+  verification: object({ status: text, command: text, startedAt: int, durationMs: int, exitCode: int, stdout: text, stderr: text,
+    stdoutBytes: int, stderrBytes: int, stdoutTruncated: flag, stderrTruncated: flag, attempts: int, error: runError }),
+  inputs: list(ref("Input")),
+  toolCalls: list(object({ id: text, name: text, ok: flag })), filesChanged: list(text), filesChangedSource: { const: "sandbox_writes" },
+  filesChangedCount: int, filesChangedHidden: int, filesChangedTruncated: flag, commitPending: flag,
+  skippedFiles: list(object({ path: text, size: int, limit: int })), usage: object(usage),
+  responses: nullableList(object({ ...responseTokens, index: int, kind: text, provider: text, model: text, byok: flag, responseId: text, costSource: text })),
+  totals: nullableObject({ ...responseTokens, modelTokensCostUsd: usd, vmUsd: usd, activeTimeUsd: usd, toolCostUsd: usd, reconciles: flag }),
+  nextResponseOffset: count,
+} satisfies Fields<Omit<RunRecord, "agentId"> & BoundedFilesChanged & { sessionId: string }>;
+const indexed = {
+  runId, sessionId: text, sessionKey: text, sessionDeleted: flag, status: runStatus, activeMs, userId: text, actor: text,
+  experimentId: cursor, experimentArm: cursor, ...tokens, goals: list(object({ goal: text, source: text, at: int })), consoleUrl: cursor,
+  startedAt: int, endedAt: nullableInt, durationMs: nullableInt, model: text, configHash: text, billingMode: text,
+  errorCode: cursor, providerError: cursor, error: nullableObject({ layer: text, category: text, retryable: flag, rawCode: text, providerError: text }),
+  failedTools: list(text), vmMs: int, firstTokenMs: nullableInt, firstToolMs: nullableInt,
+  toolCallCount: int, toolErrorCount: int, filesChangedCount: int, agent: parent.agent,
+} satisfies Fields<Omit<RunIndexItem, "agentId" | "agentKey" | "agentDeleted" | "agentMs" | "definitionSlug">
+  & { sessionId: string; sessionKey: string; sessionDeleted: boolean; activeMs: number; agent: string }>;
+
+const budget = object({ maxSpendUsd: { type: "number", exclusiveMinimum: 0, maximum: 100_000 } }, "maxSpendUsd");
+const trial = {
+  variant: text, caseId: text, trial: int, status: text, score: { type: ["number", "null"] }, outputExcerpt: cursor,
+  metrics: object({ costPending: flag, durationMs: nullableInt, costUsd: usd, inputTokens: int, outputTokens: int,
+    cacheReadTokens: int } satisfies Fields<TrialMetrics>),
+  replay: object({ calls: list(text), lastTurn: int, divergence: object({ turn: int, expected: list(text), actual: list(text), reason: text }) }),
+  graders: list(object()), source: object(), runRef: nullableObject({ agentId: cursor, agentKey: cursor, runId: cursor }), error: runError,
+} satisfies Fields<CaseResult>;
+const replay = {
+  id: text, evalSet: { const: "@replay" }, evalSetVersion: int, lifecycle: text, status: { ...text,
+    enum: ["queued", "running", "completed", "completed_with_errors", "budget_exhausted", "cancelled", "failed"] },
+  cancelling: flag, partial: flag, label: cursor, trials: int, maxConcurrency: int, budget,
+  spend: object({ agentUsd: usd, judgeUsd: usd, totalUsd: usd }), variants: list(object({ name: text, agent: text, model: cursor, swarmId: cursor })), summary: list(object()),
+  comparison: nullableObject(), replay: object({ agentId: text, runId, turn: int, atSeq: int, original: object({ text, calls: list(text) }) }),
+  results: list(object(trial)),
+  resultsNextCursor: cursor, error: runError, createdAt: int, endedAt: nullableInt,
+} satisfies Fields<EvalRunView>;
+
+const workflowStatus = { ...text, enum: ["running", "idle", "parked", "completed", "stopped", "failed"] };
+const workflowBudget = { type: ["number", "null"], description: "Null removes the budget only for full-access keys." };
+const workflow = {
+  code: text, input: {}, wait: flag, idempotencyKey: text, name: text, description: cursor, budgetUsd: workflowBudget,
+  phases: list(object({ id: text, name: text, description: cursor }, "name")), timeoutSeconds: usd,
+  maxChildren: int, actor: text, notify: { ...object({ webhook: text }, "webhook"), type: ["object", "null"] },
+};
+const entryFields = { ...workflow, repo: text, credential: text, model: text, waitSeconds: int };
+const startAliases = {
+  requestId: { ...text, description: "Alias of idempotencyKey. Both must agree if supplied." },
+  validateOnly: { ...flag, description: "Run managed validation without starting a workflow or creating a host." },
+};
 const schemas = {
+  Workflow: object({
+    workflowId: text, replayScope: text, status: workflowStatus, result: {}, output: {}, logs: list(text),
+    error: { ...object({ code: text, message: text }, "code", "message"), type: ["object", "null"] },
+    startedAt: int, endedAt: nullableInt, costUsd: usd, waiting: list(object()), resumeCount: int,
+  }, "workflowId", "status", "replayScope"),
+  WorkflowEntry: { allOf: [ref("Workflow"), object({
+    taskId: text, sessionKey: text, cursor: int, newEvents: list(object()), moreEvents: flag, cancelled: flag,
+  }, "taskId", "sessionKey")] },
   Credential: object({
     id: text, key: text, ...credential, inject: list(text),
     awsOidc: object({ issuer: text, audience: text, subject: text }, "issuer", "audience", "subject"),
@@ -88,13 +279,13 @@ const schemas = {
   }, "id", "key", "state", "actor", "at", "version"),
   Agent: object({ ...identity, config: object(config), createdAt: int, updatedAt: int }, "id", "slug", "name", "config"),
   Input: object({
-    id: text, runId: text, waitId: text, workflowId: text, kind: text, status: text, expiresAt: int,
+    id: text, runId: text, toolCallId: text, waitId: text, workflowId: text, kind: text, status: text, expiresAt: int,
     prompt: { oneOf: [text, object({
       tool: text, args: {}, message: text, summary: text,
       person: { ...object({ id: text, name: text }, "id"),
         description: "Requesting run or workflow actor (person ID or alias) and optional display name. Unverified." },
     })] },
-  }),
+  } satisfies Fields<PendingInputView & { waitId: string; workflowId: string }>),
   Session: object({
     id: { ...text, pattern: "^agt_" }, key: text, state, kind: { ...text, enum: ["customer", "system"] },
     status: { ...text, enum: ["running", "idle"], description: "Runtime activity on session detail. Use state for the lifecycle." },
@@ -103,20 +294,23 @@ const schemas = {
     agentRevision: nullableInt, model: text, effectiveModel: text, keyScope: cursor, repoId: cursor, branch: text,
     createdAt: int, updatedAt: int, isRunning: flag, waitingForAnswer: flag, failedRuns24h: int,
     lastRun: { ...object({ id: text, status: runStatus, at: int, error: object({ code: text, providerError: text }) }), type: ["object", "null"] },
+    created: flag, run: ref("Run"), engine: { const: "pi" }, builtinTools: nullableList(text), language: cursor,
+    sandbox: object(), sandboxStatus: object(),
     sessionToken: { ...text, readOnly: true, description: "Only on authorized creation. Keep private." },
   }, "id", "key", "state", "agent", "agentId", "agentName"),
   Deletion: object({
     sessionId: text, statusUrl: text, status: { ...text, enum: [STATUS.deleting, "deleted", "failed"] },
   }, "sessionId", "statusUrl", "status"),
   Run: object({
-    id: text, runId, title, sessionId: { type: ["string", "null"] }, ...parent, ...disposition, status: runStatus,
-    indexedOnly, responses: list(object()), text, inputs: list(ref("Input")), toolCalls: list(object()), usage: object({ activeMs }),
-    totals: object({ activeTimeUsd: usd }),
+    ...record, runId, title, ...parent, ...disposition, indexedOnly,
+    children: list(object({ sessionId: text, sessionKey: text, runId, status: text, costUsd: { type: ["number", "null"] } })),
+    treeCostUsd: { type: ["number", "null"] },
+    replayPoints: list(object({ turn: positive, atSeq: int, after: text })),
   }, "id", "status"),
   IndexedRun: object({
-    id: text, runId, title, sessionId: text, sessionKey: text,
-    ...parent, ...disposition, status: runStatus, activeMs, userId: text, personId: text,
+    ...indexed, id: text, title, ...parent, ...disposition, personId: text, indexedOnly,
   }, "id", "runId", "sessionId", "agent", "agentId", "agentName", "status"),
+  Replay: object(replay, "id", "evalSet", "status", "budget"),
   Calls: object({ runId: text, sessionId: text, ...parent, indexedOnly, calls: list(object({
     id: text, kind: { ...text, enum: ["model", "tool"] },
   }, "kind")), nextResponseOffset: int }, "calls"),
@@ -128,7 +322,7 @@ const schemas = {
 type Operation = { summary: string; body?: Schema; query?: Schema; result?: Schema };
 const run = {
   summary: "Start a run in this session",
-  body: object({ prompt: text, wait: flag, actor: text, idempotencyKey: text, supersedeInputs: flag, spendLimitUsd: usd, outputSchema: object() }, "prompt"),
+  body: object(sessionRun, "prompt"),
   result: ref("Run"),
 };
 const detail = {
@@ -203,7 +397,7 @@ const operations: Record<V3Operation, Operation> = {
   update_webhook: { summary: "Change or pause a subscription", body: object({ url: text, events: webhookEvents, enabled: flag }), result: ref("Webhook") },
   test_webhook: { summary: "Send a webhook test", result: object({ delivery: object() }) },
   delete_webhook: { summary: "Delete a subscription", result: object({ deleted: flag }) },
-  create_agent: { summary: "Create an agent", body: object({ slug: text, name: text, ...config }, "slug"), result: ref("Agent") },
+  create_agent: { query: agentWrite, summary: "Create an agent", body: object({ slug: text, name: text, ...config }, "slug"), result: ref("Agent") },
   list_models: {
     summary: "List usable models or include unavailable models",
     query: { provider: text, q: text, available: flag, include: text, keyScope: text, reasoning: flag,
@@ -213,12 +407,12 @@ const operations: Record<V3Operation, Operation> = {
   get_model: { summary: "Read a model by URL-encoded catalog ID", query: { keyScope: text }, result: ref("Model") },
   list_agents: { summary: "List agents", result: object({ agents: list(ref("Agent")) }, "agents") },
   get_agent: { summary: "Read defaults", result: ref("Agent") },
-  replace_agent: { summary: "Replace defaults", body: defaults, result: ref("Agent") },
-  update_agent: { summary: "Edit name or defaults", body: defaults, result: ref("Agent") },
+  replace_agent: { query: agentWrite, summary: "Replace defaults", body: defaults, result: ref("Agent") },
+  update_agent: { query: agentWrite, summary: "Edit name or defaults", body: defaults, result: ref("Agent") },
   delete_agent: { summary: "Delete the agent and keep its sessions", result: object({ deleted: flag }) },
   create_session: {
     summary: "Create a session", result: ref("Session"),
-    body: object({ key: text, agent: { ...text, description: `Agent ID or slug. Omit to create an ${UNTITLED_AGENT}.` }, ...config }),
+    body: object(createSession),
   },
   list_sessions: {
     summary: "Filter sessions", result: object({
@@ -242,35 +436,108 @@ const operations: Record<V3Operation, Operation> = {
       skips: modelOutcome, failures: modelOutcome, nextCursor: cursor },
       "requested", "matched", "switched", "wouldSwitch", "skipped", "failed", "skips", "failures", "nextCursor"),
   },
+  update_session_config: {
+    summary: "Replace selected settings on an existing session", result: ref("Session"),
+    body: { ...object({
+      instructions: text, systemPrompt: { ...text, description: "Alias for instructions" },
+      tools: config.tools, mcpServers: config.mcpServers, builtins: config.builtins,
+      builtinTools: { ...list(text), type: ["array", "null"] }, skills: list(text), approvalRequired: list(text),
+    }), minProperties: 1, additionalProperties: false, description: "Omitted settings stay unchanged. Empty arrays clear tools and MCP servers." },
+  },
   update_session_model: { summary: "Change the model while idle", body: object({ model: text, expectedModel: text }, "model", "expectedModel") },
   update_session_spend_limit: {
     summary: "Change the spend limit while idle",
     body: object({ spendLimitUsd: usd, expectedSpendLimitUsd: usd }, "spendLimitUsd", "expectedSpendLimitUsd"),
   },
   ensure_session_repo: { summary: "Ensure a repository exists" },
+  upload_files: {
+    summary: "Upload session files for a message or run",
+    body: object({ files: {
+      ...list({
+        ...object({
+          name: { ...text, description: "Plain filename up to 255 UTF-8 bytes" },
+          text, base64: { ...text, contentEncoding: "base64" }, contentType: { ...text, maxLength: 255 },
+        }, "name"),
+        oneOf: [{ required: ["text"] }, { required: ["base64"] }],
+      }),
+      minItems: 1, maxItems: FILE_LIMITS.attachments, description: "Both request and repository write must fit in 32 MiB of JSON each.",
+    } }, "files"),
+    result: object({ files: sessionRun.files }, "files"),
+  },
   send_message: run, start_run: run,
-  list_session_runs: { summary: "Read recent session runs", result: object({ runs: list(ref("Run")) }) },
+  list_session_runs: { summary: "Read recent session runs", result: object({ runs: list(ref("Run")), cursor: int, activeRunId: cursor, version: text }) },
   get_session_run: { ...detail, query: { ...detail.query, by: text } },
   list_session_calls: calls, get_session_run_artifacts: artifacts, cancel_session_run: cancel,
-  replay_run: { summary: "Replay a recorded run", body: object({ turn: int, atSeq: int, overrides: object(), trials: int }) },
+  replay_run: {
+    summary: "Replay a recorded run", result: object({ id: text }, "id"),
+    body: { ...object({
+      turn: positive, atSeq: int, tools: { const: "recorded" }, trials: { ...positive, maximum: EVAL_MAX_TRIALS }, budget,
+      overrides: { ...object({ instructions: text, model: text, thinkingLevel: text, builtins: list(text), builtinTools: nullableList(text),
+        skills: list(text), tools: list({ ...object({ name: text, description: text, parameters: object() }, "name"), additionalProperties: false }) } satisfies Fields<ConfigOverrides>),
+        additionalProperties: false },
+    } satisfies Record<typeof REPLAY_FIELDS[number], Schema>, "budget"), additionalProperties: false, oneOf: [{ required: ["turn"] }, { required: ["atSeq"] }] },
+  },
+  get_replay: { summary: "Read a replay and its trial results", result: ref("Replay"),
+    query: { results: { ...flag, default: true }, resultsLimit: { ...positive, maximum: EVAL_RESULTS_PAGE_MAX }, resultsCursor: text } },
+  cancel_replay: { summary: "Cancel a replay", result: ref("Replay") },
   abort_session: { summary: "Stop work in this session", body: object({ keepQueued: flag, supersedeInputs: flag }) },
   list_events: { summary: "Read a JSON event page or stream SSE over HTTP", query: {
     runId: text, after: text, follow: { ...text, enum: ["1"], description: "Keep an idle session SSE stream open." },
   } },
   get_history: { summary: "Read messages", query: { before: text, after: int, limit: int } },
-  import_history: { summary: "Import messages", body: object({ messages: list(object()), append: flag }) },
+  import_history: {
+    summary: "Import messages",
+    body: object({
+      messages: list(object()), append: flag, appendFromAgentId: { ...cursor, description: "Source session key or ID." },
+      compaction: {
+        ...object({
+          id: text, upToSeq: int, summary: text, createdAt: int,
+        } satisfies Fields<NonNullable<ImportHistoryBody["compaction"]>>, "id", "upToSeq", "summary", "createdAt"),
+        type: ["object", "null"],
+      },
+    } satisfies Fields<ImportHistoryBody>),
+  },
   compact_session: { summary: "Summarize earlier messages", body: context },
   reset_context: { summary: "Reset the model context", body: context },
   fork_session: { summary: "Fork session history", body: object({ key: text, atSeq: int, atCommit: text, forkRepo: flag, instructions: text }) },
   list_inputs: { summary: "List pending inputs", result: object({ runs: list(ref("Run")), workflowWaits: list(ref("Input")) }) },
   answer_input: { summary: "Respond to an input", body: object({ answer: {}, approved: flag, message: text, wait: flag, actor: text }) },
-  create_schedule: { summary: "Schedule work", body: object({ prompt: text, intervalSeconds: int, cron: text, timeZone: text, enabled: flag }) },
+  start_workflow: { summary: "Start a workflow on this session", body: object({ ...workflow, ...startAliases, spendLimitUsd: workflowBudget, pauseOnBudget: flag }, "code"), result: ref("Workflow") },
+  list_workflows: { summary: "List workflows newest first", query: { limit: int, status: workflowStatus, cursor: text }, result: object({ workflows: list(ref("Workflow")) }) },
+  get_workflow: { summary: "Read a workflow record", result: ref("Workflow") },
+  resume_workflow: { summary: "Resume with an optional new budget", body: object({ budgetUsd: workflowBudget }), result: ref("Workflow") },
+  cancel_workflow: { summary: "Stop a workflow", result: ref("Workflow") },
+  start_workflow_entry: { summary: "Start on a managed host", body: object({ ...entryFields, ...startAliases }, "code"), result: ref("WorkflowEntry") },
+  get_workflow_entry: { summary: "Poll by task handle and page events", query: { cursor: count, waitSeconds: int }, result: ref("WorkflowEntry") },
+  cancel_workflow_entry: { summary: "Stop by task handle", result: ref("WorkflowEntry") },
+  validate_workflow: { summary: "Check a managed workflow without starting it", body: object(entryFields, "code"), result: object({ valid: flag, errors: list(object()), warnings: list(object()), plan: object() }, "valid") },
+  create_schedule: {
+    summary: "Schedule work",
+    body: {
+      ...object({
+        id: text, prompt: text, intervalSeconds: { ...int, minimum: 1 }, cron: text, cronExpr: text, timeZone: text, enabled: flag,
+        runAt: {
+          description: "For a one-time schedule, omit cron, cronExpr and intervalSeconds. Supply an ISO timestamp or Unix milliseconds.",
+          oneOf: [{ ...text, format: "date-time" }, { type: "number", exclusiveMinimum: 0 }],
+        },
+        workflow: {
+          ...object({
+            code: text, codeRef: { ...text, description: "Path in the session repository, resolved when scheduling." },
+            input: {}, budgetUsd: { type: "number", exclusiveMinimum: 0, description: "Required for scoped API keys." },
+          } satisfies Fields<NonNullable<ScheduleBody["workflow"]>>),
+          oneOf: [{ required: ["code"] }, { required: ["codeRef"] }],
+        },
+      } satisfies Fields<ScheduleBody>),
+      oneOf: [{ required: ["prompt"] }, { required: ["workflow"] }],
+      anyOf: [{ required: ["intervalSeconds"] }, { required: ["cron"] }, { required: ["cronExpr"] }, { required: ["runAt"] }],
+    },
+  },
   list_schedules: { summary: "List schedules" },
   delete_schedule: { summary: "Remove a schedule" },
   dream: { summary: "Consolidate memory" },
   run_stateless: {
     summary: "Run once without a session", result: ref("Run"),
-    body: object({ input: text, instructions: text, model: text, tools: list(object()), outputSchema: object() }, "input"),
+    body: object(stateless, "input"),
   },
   list_issues: {
     summary: "List issues by state and agent",
@@ -283,10 +550,10 @@ const operations: Record<V3Operation, Operation> = {
   update_issue: { summary: "Resolve, ignore or reopen an issue", body: object({ state: { ...text, enum: writable } }, "state"), result: ref("Issue") },
   list_runs: {
     summary: "List indexed runs", query: { ...filters, cursor: text },
-    result: object({ runs: list(ref("IndexedRun")), nextCursor: cursor }),
+    result: object({ runs: list(ref("IndexedRun")), count: int, countName: text, truncated: flag, cut: flag, nextCursor: cursor }),
   },
   summarize_runs: { summary: "Group indexed runs", query: { ...filters, groupBy: text, days: int } },
-  get_run: { ...detail, summary: "Open a run by ID with responses or its indexed summary" },
+  get_run: { ...detail, result: { anyOf: [ref("Run"), ref("IndexedRun")] }, summary: "Open a run by ID with responses or its indexed summary" },
   list_calls: { ...calls, summary: "List calls by run ID or return the indexed summary" }, get_run_artifacts: artifacts, cancel_run: cancel,
 };
 
@@ -296,7 +563,9 @@ const table = ["| HTTP | MCP tool | Action |", "| --- | --- | --- |"];
 for (const operationId of Object.keys(v3Routes) as V3Operation[]) {
   const [method, template] = v3Routes[operationId];
   const { summary, body, query, result } = operations[operationId];
-  const success = method === "GET" || operationId === "query_sql"
+  const workflowStart = operationId === "start_workflow" || operationId === "start_workflow_entry";
+  const success = workflowStart ? { oneOf: [result, operations.validate_workflow.result] }
+    : method === "GET" || operationId === "query_sql"
     ? { allOf: [result ?? object(), ref("ReadMetadata")] } : result ?? object();
   const parameters: Schema[] = [];
   const path = template.replace(/:(\w+)/g, (_, name) => {
@@ -313,9 +582,12 @@ for (const operationId of Object.keys(v3Routes) as V3Operation[]) {
   }
   (paths[path] ??= {})[method.toLowerCase()] = {
     operationId, summary, parameters,
-    ...(body && { requestBody: { required: !!body.required || !!body.oneOf || body === defaults, ...content(body) } }),
+    ...(body && { requestBody: { required: !!body.required || !!body.minProperties || !!body.oneOf || body === defaults, ...content(body) } }),
     responses: {
       "2XX": { description: "Success", ...response },
+      ...(workflowStart && {
+        "422": { description: "Workflow failed", ...content(result!) },
+      }),
       default: { description: "Request failed", ...content(ref("Error")) },
     },
   };

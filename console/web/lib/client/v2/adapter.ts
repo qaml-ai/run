@@ -5,18 +5,19 @@ import { SQL_MAX_LIMIT, SQL_MAX_QUERY_CHARS } from "../../../../../v2/shared/obs
 import { request } from "../adapter-request";
 import type { ConsoleApi } from "../adapter";
 import { budgetDays } from "../budget-days";
+import { cancelReplay, getReplay, postReplay } from "../replay-view";
 import type {
   Admission, AdmissionEvent, AdmissionKind, AdmissionQuery, AdmissionSummary, AdmissionSummaryQuery,
   Agent, Bounds, Budget, Coverage, CustomerEvent, Events, EventsQuery, Experiment, ExperimentDetail, ExperimentResults,
   Goal, GoalsQuery, History, HistoryQuery, Issue, Issues, IssuesQuery, Limits, Me, Model, ModelsQuery, People, PeopleQuery, Person, PersonDetail, Poll,
   AttachedFile, InputAnswer, Message, PendingInput, SessionEvent, SessionHistory, SessionHistoryQuery, SessionSchedule,
-  RecordedRun, RecordedRuns, RecordedRunsQuery, Run, RunErrorsQuery, RunFilters, RunGroup, RunQuery, Runs, RunsQuery,
+  RecordedRun, RecordedRuns, RecordedRunsQuery, ReplayPoint, Run, RunErrorsQuery, RunFilters, RunGroup, RunQuery, Runs, RunsQuery,
   RunsSummary, RunStepError, Session, SessionDetail, SessionQuery, SessionRun,
   Sessions, SqlResult, SqlTable, Step, Steps, StepsQuery, SummaryEntry, SummaryQuery,
 } from "../types";
 import { admissionDay, admissionDays, literal, runDay, runDays, timeFilter } from "./daily";
 import { issueReads, queueIssueKey } from "./issues";
-import { API, agentHistory, agentPath, agentRun, cancelPath, detail, experimentResults, withQuery } from "./paths";
+import { API, agentHistory, agentPath, agentRun, cancelPath, detail, experimentResults, replayPath, withQuery } from "./paths";
 import type * as Wire from "./wire";
 
 const sqlLimit = SQL_MAX_LIMIT;
@@ -207,7 +208,7 @@ async function findRuns(q: RecordedRunsQuery, signal?: AbortSignal): Promise<Rec
   const time = partialTime(q);
   const andTime = time ? " AND " + time : "";
   // Issues are dated by the event. Its run can finish after the window closes.
-  const common = time && q.issue === undefined ? [time] : [];
+  const common = time && q.issue === undefined && q.calledTool === undefined ? [time] : [];
   if (q.ids) common.push(inList("run_id", q.ids));
   if (q.issue !== undefined) {
     // Runs that waited for a free slot are an issue from admission events; every other issue is in errors.
@@ -512,6 +513,12 @@ async function getRun({ session, run }: RunQuery, signal?: AbortSignal): Promise
   return sessionRun(await request<Wire.RunRecord>(path, signal));
 }
 
+async function listReplayPoints({ session, run }: RunQuery, signal?: AbortSignal): Promise<ReplayPoint[]> {
+  const path = withQuery(agentRun(session, run), { include: "replayPoints" });
+  const { replayPoints } = await request<{ replayPoints?: ReplayPoint[] }>(path, signal);
+  return replayPoints ?? [];
+}
+
 function prettyArgs(json?: string, args?: Record<string, unknown>) {
   if (json) {
     try {
@@ -530,6 +537,7 @@ async function listHistory({ session, after, before, limit }: HistoryQuery, sign
     nextAfter, nextBefore: nextBefore ?? null,
     messages: messages.map(({ seq, runId, role, createdAt, content }) => ({
       seq, runId, role, at: createdAt, text: content.text,
+      ...(content.files?.length && { files: content.files.map(({ path, commit, contentType }) => ({ path, commit, contentType })) }),
       stepCalls: content.toolCalls?.map(({ id, name, argumentsJson, args }) => ({
         id, name, args: prettyArgs(argumentsJson, args),
       })),
@@ -738,6 +746,9 @@ export const v2Api: ConsoleApi = {
   requiresRunSession: true,
   ...issueReads({ sql, literal, timeFilter }),
   listRuns, summarizeRuns, getRun, listHistory, findRuns, listRunErrors,
+  listReplayPoints,
+  startReplay: ({ session, run }, body) => postReplay(replayPath(session, run), body),
+  getReplay, cancelReplay,
   async getIssue() { throw new ApiError(0, "Issue state needs the v3 API"); },
   async setIssueState() { throw new ApiError(0, "Issue state needs the v3 API"); },
   async getSlotHistory() { throw new ApiError(0, "Slot history needs the v3 API"); },

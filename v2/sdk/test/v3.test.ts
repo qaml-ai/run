@@ -12,18 +12,119 @@ test("all v3 operations match the worker manifest", async () => {
     sent.push(`${init?.method} ${url}`);
     return Response.json({});
   } });
-  const params = { agent: "help", session: "ticket #1", runId: "run_1", inputId: "in", scheduleId: "sched",
+  const params = { agent: "help", session: "ticket #1", runId: "run_1", inputId: "in", scheduleId: "sched", workflowId: "wf_1", handle: "workflow:a:wf_1",
     personId: "person@example.org", slug: "signup", id: "obj_1", key: "monitor" };
   for (const operation of Object.keys(manifest) as V3Operation[]) {
     const [method, template] = manifest[operation];
     await client.request(operation, { params });
     const path = template.replace(":agent", "help").replace(":session", "ticket%20%231")
       .replace(":runId", "run_1").replace(":inputId", "in").replace(":scheduleId", "sched")
+      .replace(":workflowId", "wf_1").replace(":handle", "workflow%3Aa%3Awf_1")
       .replace(":personId", "person%40example.org").replace(":slug", "signup").replace(":id", "obj_1").replace(":key", "monitor");
     assert.equal(sent.pop(), `${method} https://example.test${path}`);
   }
   await assert.rejects(client.sessions.get(".."), { code: "invalid_request" });
   assert.deepEqual(sent, []);
+});
+
+test("agent writes keep secretsFrom out of the defaults", async () => {
+  const client = new CamelRunV3({ apiKey: "test", baseUrl: "https://example.test", fetch: async (url, init) => {
+    assert.equal(new URL(url).searchParams.get("secretsFrom"), "source");
+    assert.ok(!("secretsFrom" in JSON.parse(String(init?.body))));
+    return Response.json({});
+  } });
+  const options = { secretsFrom: "source" };
+  await client.agents.create({ slug: "copy" }, options);
+  await client.agents.replace("copy", {}, options);
+  await client.agents.update("copy", {}, options);
+});
+
+test("session uploads return references ready to send", async () => {
+  const files = [{ path: "uploads/id/a", commit: "a".repeat(64), contentType: "text/plain" }];
+  const input = [{ name: "a", text: "hello" }];
+  const client = new CamelRunV3({ apiKey: "test", fetch: async (url, init) => {
+    assert.equal(init?.method, "POST");
+    const upload = url.endsWith("/v3/sessions/ticket/files");
+    assert.deepEqual(JSON.parse(String(init?.body)), upload ? { files: input } : { prompt: "Read", files });
+    return Response.json(upload ? { files } : { id: "run" });
+  } });
+  const uploaded = await client.sessions.uploadFiles("ticket", input);
+  assert.deepEqual(uploaded.files, files);
+  assert.equal((await client.sessions.send("ticket", { prompt: "Read", ...uploaded })).id, "run");
+});
+
+test("workflow methods preserve IDs, null budgets and event cursors", async () => {
+  const requests: unknown[] = [];
+  const { workflows } = new CamelRunV3({ apiKey: "test", baseUrl: "https://example.test", fetch: async (url, init) => {
+    requests.push([init?.method, new URL(url).pathname + new URL(url).search, init?.body && JSON.parse(String(init.body))]);
+    return Response.json({});
+  } });
+  const body = { code: "return input", input: false };
+  const handle = "workflow:work:wf_1";
+  await workflows.start("work", body);
+  await workflows.list("work", { status: "idle", cursor: "wf_2" });
+  await workflows.get("work", "wf_1");
+  await workflows.resume("work", "wf_1", { budgetUsd: null });
+  await workflows.cancel("work", "wf_1");
+  await workflows.validate(body);
+  await workflows.startEntry(body);
+  await workflows.getEntry(handle, { cursor: 0 });
+  await workflows.cancelEntry(handle);
+  const path = "/v3/sessions/work/workflows";
+  const entry = "/v3/workflows/workflow%3Awork%3Awf_1";
+  assert.deepEqual(requests, [
+    ["POST", path, body], ["GET", path + "?status=idle&cursor=wf_2", undefined], ["GET", path + "/wf_1", undefined],
+    ["POST", path + "/wf_1/resume", { budgetUsd: null }], ["POST", path + "/wf_1/cancel", undefined],
+    ["POST", "/v3/workflows/validate", body], ["POST", "/v3/workflows", body],
+    ["GET", entry + "?cursor=0", undefined], ["POST", entry + "/cancel", undefined],
+  ]);
+});
+
+test("workflow starts distinguish validation from execution and forward retry aliases", async () => {
+  const { workflows } = new CamelRunV3({ apiKey: "test", fetch: async (_, init) => {
+    const body = JSON.parse(String(init?.body));
+    assert.equal(body.requestId, "retry");
+    return Response.json(body.validateOnly ? { valid: true } : { workflowId: "wf", taskId: "task" });
+  } });
+  const body = { code: "return 1", requestId: "retry" };
+  if (false) {
+    // @ts-expect-error A misspelled validation flag could start paid session work.
+    workflows.start("work", { code: "return 1", budgetUsd: 1, validateOny: true });
+    // @ts-expect-error Managed starts must catch the same typo.
+    workflows.startEntry({ code: "return 1", budgetUsd: 1, validateOny: true });
+    const typo = { ...body, validateOny: true };
+    // @ts-expect-error Inferred variables must also reject excess keys.
+    workflows.start("work", typo);
+    // @ts-expect-error Inferred variables must also reject excess keys.
+    workflows.startEntry(typo);
+  }
+  const check = await workflows.start("work", { ...body, validateOnly: true, pauseOnBudget: false });
+  const preflight = await workflows.startEntry({ ...body, validateOnly: true, waitSeconds: 1 });
+  const valid: boolean[] = [check.valid, preflight.valid];
+  assert.deepEqual(valid, [true, true]);
+  const ids: string[] = [
+    (await workflows.start("work", body)).workflowId,
+    (await workflows.start("work", { ...body, validateOnly: false })).workflowId,
+    (await workflows.startEntry(body)).taskId,
+    (await workflows.startEntry({ ...body, validateOnly: false })).taskId,
+  ];
+  assert.deepEqual(ids, ["wf", "wf", "task", "task"]);
+  for (const validateOnly of [true, false]) {
+    const session = await workflows.start("work", { ...body, validateOnly });
+    const entry = await workflows.startEntry({ ...body, validateOnly });
+    // @ts-expect-error A dynamic flag can return validation without a workflow ID.
+    assert.equal(session.workflowId, validateOnly ? undefined : "wf");
+    // @ts-expect-error A dynamic flag can return validation without a handle.
+    assert.equal(entry.taskId, validateOnly ? undefined : "task");
+  }
+});
+
+test("422 workflow errors retain the failed record", async () => {
+  const record = { workflowId: "wf_1", status: "failed", error: { message: "agent definition", code: "script_failed" } };
+  const client = new CamelRunV3({ apiKey: "test", fetch: async () => Response.json(record, { status: 422 }) });
+  await assert.rejects(client.workflows.start("work", { code: "throw Error()" }), {
+    status: 422, code: record.error.code, message: record.error.message, workflow: record,
+  });
 });
 
 test("v3 preserves inline creation, nested and indexed reads, cursors and JSON envelopes", async () => {
@@ -103,4 +204,21 @@ test("rejects invalid bearer values before handing them to fetch", () => {
   for (const apiKey of ["dummy\nvalue", "dummy\rvalue", "dummy value", "dummy\u0100"]) {
     assert.throws(() => new CamelRunV3({ apiKey }), { code: "invalid_api_key", message: "Invalid API key format" });
   }
+});
+
+test("v3 replay helpers preserve the cut, budget and opaque results cursor", async () => {
+  const requests: unknown[] = [];
+  const client = new CamelRunV3({ apiKey: "test", baseUrl: "https://example.test", fetch: async (url, init) => {
+    requests.push([init?.method, new URL(url).pathname + new URL(url).search, init?.body && JSON.parse(String(init.body))]);
+    return Response.json({ id: "evr_1" });
+  } });
+  const body = { atSeq: 42, budget: { maxSpendUsd: 0.1 } };
+  const { id } = await client.replays.start("ticket", "run_1", body);
+  await client.replays.get(id, { resultsLimit: 1, resultsCursor: "a/b" });
+  await client.replays.cancel(id);
+  assert.deepEqual(requests, [
+    ["POST", "/v3/sessions/ticket/runs/run_1/replay", body],
+    ["GET", "/v3/replays/evr_1?resultsLimit=1&resultsCursor=a%2Fb", undefined],
+    ["POST", "/v3/replays/evr_1/cancel", undefined],
+  ]);
 });

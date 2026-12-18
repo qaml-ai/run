@@ -10,12 +10,12 @@ import { usePerson } from "@/lib/client/people";
 import { useRead } from "@/lib/client/request";
 import { useRunTitles } from "@/lib/client/runs";
 import { getSession } from "@/lib/client/sessions";
-import type { Run, SummaryEntry } from "@/lib/client/types";
+import { routeFor } from "@/lib/nav";
 import { homeFilters } from "@/lib/home-filters";
-import { Link, useSearch } from "@/lib/router";
+import { Link, usePath, useSearch } from "@/lib/router";
 import { formatAgo, formatCount, formatDayLabel, formatSpend } from "@/lib/time-words";
 import { usePersonRuns } from "./person-runs";
-import { fromRun, isHandedOff, runTitle } from "./run-list";
+import { type ListRun, isHandedOff, runTitle } from "./run-list";
 import { Quoted, RunTable } from "./run-table";
 import {
   ActionsSkeleton, Code, DrawerMessage, DrawerSkeleton, Dots, localDay, MetaSkeleton, promptDates, promptLead, RetryButton, shortWhen,
@@ -29,7 +29,8 @@ export function PersonDrawer({ value }: { value: string }) {
   const window = useDrawerWindow();
   const { agent } = homeFilters(new URLSearchParams(useSearch()));
   const [shown, setShown] = useState<number>(() => history.state?.personShown ?? PAGE);
-  const runs = usePersonRuns({ personId: person.data?.id ?? "", agent, ...window }, shown);
+  const tab = routeFor(usePath(), { preview: true }).homeTab;
+  const runs = usePersonRuns({ personId: person.data?.id ?? "", agent, ...window }, shown, tab === "usage" || tab === "spend");
   const { list, summary } = runs;
   const visible = useMemo(() => list?.slice(0, shown) ?? [], [list, shown]);
   const sessions = useMemo(() => {
@@ -116,7 +117,7 @@ export function PersonDrawer({ value }: { value: string }) {
           <section className="mt-8" aria-labelledby="person-runs">
             <h3 id="person-runs" className="mb-3 text-[15px]/[22px] font-semibold">Their runs {when}</h3>
             {list.length
-              ? <RunTable runs={visible.map(fromRun)} name="message" titles={titles.data} total={runs.hasMore ? summary.count : list.length}
+              ? <RunTable runs={visible} name="message" titles={titles.data} total={runs.hasMore ? summary.count : list.length}
                   agentColumn={new Set(list.map(run => run.agent)).size > 1}
                   dayHeaders={localDay(window.since) !== localDay(window.until - 1)}
                   onMore={runs.paging ? undefined : () => changeShown(shown + PAGE)} />
@@ -134,13 +135,13 @@ function displayName(aliases: string[], resolvedFrom: string | undefined, id: st
   return aliases.find(alias => alias.includes("@")) ?? aliases[0] ?? id;
 }
 
-type PersonSession = { id: string; key: string; agent: string; runs?: number; spend?: number; last: number; latest: Run };
+type PersonSession = { id: string; key: string; agent: string; runs?: number; spend?: number; last: number; latest: ListRun };
 
 /** Their sessions in this range, most recent first, from their own runs. */
-function sessionsOf(runs: Run[], groups: Map<string, SummaryEntry> | undefined, partial: boolean): PersonSession[] {
+function sessionsOf(runs: ListRun[], groups: Map<string, { runs: number; costUsd: number }> | undefined, partial: boolean): PersonSession[] {
   const byId = new Map<string, PersonSession>();
   for (const run of runs) {
-    const entry = byId.get(run.sessionId) ?? { id: run.sessionId, key: run.sessionKey, agent: run.agent, runs: 0, spend: 0, last: 0, latest: run };
+    const entry = byId.get(run.sessionId) ?? { id: run.sessionId, key: run.sessionKey ?? run.sessionId, agent: run.agent, runs: 0, spend: 0, last: 0, latest: run };
     if (partial) {
       const group = groups?.get(run.sessionId);
       entry.runs = group?.runs;
@@ -149,8 +150,9 @@ function sessionsOf(runs: Run[], groups: Map<string, SummaryEntry> | undefined, 
       entry.runs = (entry.runs ?? 0) + 1;
       entry.spend = (entry.spend ?? 0) + run.costUsd;
     }
-    if (run.startedAt >= entry.last) entry.latest = run;
-    entry.last = Math.max(entry.last, run.startedAt);
+    const at = run.endedAt ?? run.startedAt;
+    if (at >= entry.last) entry.latest = run;
+    entry.last = Math.max(entry.last, at);
     byId.set(run.sessionId, entry);
   }
   return [...byId.values()].sort((a, b) => b.last - a.last);

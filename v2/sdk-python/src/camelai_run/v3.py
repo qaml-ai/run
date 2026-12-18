@@ -38,7 +38,12 @@ class _Operations(Generic[_Result]):
             retry_key = options.pop("idempotencyKey")
             if retry_key is not None:
                 headers["Idempotency-Key"] = retry_key
-        return self._request(method, path, json=options, headers=headers)
+        params = {}
+        if path == "/v3/agents" or path.startswith("/v3/agents/"):
+            source = options.pop("secretsFrom", None)
+            if source is not None:
+                params["secretsFrom"] = source
+        return self._request(method, path, params=params, json=options, headers=headers)
 
     def list_models(self, **options: Any) -> _Result:
         return self._send("GET", "/v3/models", options)
@@ -90,6 +95,10 @@ class _Operations(Generic[_Result]):
         """Pass ids or model_differs=True with optional agent. Use dry_run=True to preview."""
         return self._send("POST", "/v3/sessions/reset-models", options)
 
+    def update_session_config(self, session: str, **options: Any) -> _Result:
+        """Replace supplied settings. Empty tools or mcp_servers lists clear them."""
+        return self._send("PATCH", f"/v3/sessions/{_segment(session)}/config", options)
+
     def update_session_model(self, session: str, **options: Any) -> _Result:
         return self._send("PATCH", f"/v3/sessions/{_segment(session)}/model", options)
 
@@ -98,6 +107,9 @@ class _Operations(Generic[_Result]):
 
     def ensure_session_repo(self, session: str) -> _Result:
         return self._send("PUT", f"/v3/sessions/{_segment(session)}/repo", {})
+
+    def upload_files(self, session: str, files: list[_Json]) -> _Result:
+        return self._send("POST", f"/v3/sessions/{_segment(session)}/files", {"files": files})
 
     def send_message(self, session: str, prompt: str, **options: Any) -> _Result:
         return self._send("POST", f"/v3/sessions/{_segment(session)}/messages", dict(options, prompt=prompt))
@@ -122,6 +134,12 @@ class _Operations(Generic[_Result]):
 
     def replay_run(self, session: str, run_id: str, **options: Any) -> _Result:
         return self._send("POST", f"/v3/sessions/{_segment(session)}/runs/{_segment(run_id)}/replay", options)
+
+    def get_replay(self, replay_id: str, **options: Any) -> _Result:
+        return self._send("GET", f"/v3/replays/{_segment(replay_id)}", options)
+
+    def cancel_replay(self, replay_id: str) -> _Result:
+        return self._send("POST", f"/v3/replays/{_segment(replay_id)}/cancel", {})
 
     def abort_session(self, session: str, **options: Any) -> _Result:
         return self._send("POST", f"/v3/sessions/{_segment(session)}/abort", options)
@@ -149,6 +167,33 @@ class _Operations(Generic[_Result]):
 
     def answer_input(self, session: str, input_id: str, **options: Any) -> _Result:
         return self._send("POST", f"/v3/sessions/{_segment(session)}/inputs/{_segment(input_id)}", options)
+
+    def start_workflow(self, session: str, code: str, **options: Any) -> _Result:
+        return self._send("POST", f"/v3/sessions/{_segment(session)}/workflows", dict(options, code=code))
+
+    def list_workflows(self, session: str, **options: Any) -> _Result:
+        return self._send("GET", f"/v3/sessions/{_segment(session)}/workflows", options)
+
+    def get_workflow(self, session: str, workflow_id: str) -> _Result:
+        return self._send("GET", f"/v3/sessions/{_segment(session)}/workflows/{_segment(workflow_id)}", {})
+
+    def resume_workflow(self, session: str, workflow_id: str, **options: Any) -> _Result:
+        return self._send("POST", f"/v3/sessions/{_segment(session)}/workflows/{_segment(workflow_id)}/resume", options)
+
+    def cancel_workflow(self, session: str, workflow_id: str) -> _Result:
+        return self._send("POST", f"/v3/sessions/{_segment(session)}/workflows/{_segment(workflow_id)}/cancel", {})
+
+    def start_workflow_entry(self, code: str, **options: Any) -> _Result:
+        return self._send("POST", "/v3/workflows", dict(options, code=code))
+
+    def get_workflow_entry(self, handle: str, **options: Any) -> _Result:
+        return self._send("GET", f"/v3/workflows/{_segment(handle)}", options)
+
+    def cancel_workflow_entry(self, handle: str) -> _Result:
+        return self._send("POST", f"/v3/workflows/{_segment(handle)}/cancel", {})
+
+    def validate_workflow(self, code: str, **options: Any) -> _Result:
+        return self._send("POST", "/v3/workflows/validate", dict(options, code=code))
 
     def create_schedule(self, session: str, **options: Any) -> _Result:
         return self._send("POST", f"/v3/sessions/{_segment(session)}/schedules", options)

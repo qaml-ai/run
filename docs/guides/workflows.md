@@ -4,6 +4,12 @@ A workflow is a JavaScript script that orchestrates agent runs, parallel fan-out
 every finished step cached. Running the same script and input again under the same `idempotencyKey` replays finished steps from
 the cache without re-running them. Workflows run in the codemode sandbox Worker (`CODEMODE_SANDBOX` binding).
 
+In [v3](../v3/README.md#workflows), use `/v3/sessions/{session}/workflows` for
+an existing session or `/v3/workflows` for a managed host. The same scripts,
+workflow IDs and task handles work across versions. The v3 MCP tools for a
+session are `start_workflow`, `list_workflows`, `get_workflow`, `resume_workflow`
+and `cancel_workflow`.
+
 ## Pass data to a workflow
 
 Send `input` alongside `code` to `POST /v2/workflows`, `POST /v2/agents/:key/workflows` or Hosted MCP

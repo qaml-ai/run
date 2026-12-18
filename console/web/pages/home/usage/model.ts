@@ -2,10 +2,8 @@ import type { ApiError } from "@/lib/client/request";
 import type { UsualRange } from "@/lib/usual-range";
 
 /**
- * What the Usage and Spend tabs read. Every figure on both tabs comes from one cohort: runs by the time they ended,
- * on the person's local calendar days, read from the analytics warehouse. So a tab's charts, totals and breakdowns
- * add up to each other exactly. The run index (`summarizeRuns`) stands in only for the headline totals while the
- * warehouse isn't answering.
+ * The Usage and Spend run totals and breakdowns use local days of completion.
+ * Tool activity uses the time of the call.
  */
 
 /** One read. `unavailable` is the warehouse's 503: an ordinary state, never an error. */
@@ -46,9 +44,8 @@ export type Totals = {
   people: number;
   failedRuns: number;
   spend: number;
-  /** Null in the run-index fallback, which can't split spend by status. */
-  failedSpend: number | null;
-  /** Sum of run durations, the denominator of a tool's share of run time. Null in the fallback. */
+  failedSpend: number;
+  /** Sum of run durations. Null if any duration is missing. */
   durationMs: number | null;
 };
 

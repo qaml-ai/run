@@ -44,9 +44,11 @@ export const commands = {
   delete_session: "sessions delete",
   get_session_deletion: "sessions deletion",
   reset_session_models: "sessions reset-models",
+  update_session_config: "sessions config",
   update_session_model: "sessions model",
   update_session_spend_limit: "sessions spend-limit",
   ensure_session_repo: "sessions repo",
+  upload_files: "sessions upload",
   send_message: "sessions message",
   start_run: "sessions run",
   list_session_runs: "sessions runs",
@@ -55,6 +57,8 @@ export const commands = {
   get_session_run_artifacts: "sessions artifacts",
   cancel_session_run: "sessions cancel-run",
   replay_run: "sessions replay",
+  get_replay: "replays get",
+  cancel_replay: "replays cancel",
   abort_session: "sessions abort",
   list_events: "sessions events",
   get_history: "sessions history",
@@ -64,6 +68,15 @@ export const commands = {
   fork_session: "sessions fork",
   list_inputs: "sessions inputs",
   answer_input: "sessions answer",
+  start_workflow: "workflows start",
+  list_workflows: "workflows list",
+  get_workflow: "workflows get",
+  resume_workflow: "workflows resume",
+  cancel_workflow: "workflows cancel",
+  start_workflow_entry: "workflows start-entry",
+  get_workflow_entry: "workflows get-entry",
+  cancel_workflow_entry: "workflows cancel-entry",
+  validate_workflow: "workflows validate",
   create_schedule: "sessions schedule",
   list_schedules: "sessions schedules",
   delete_schedule: "sessions delete-schedule",
@@ -89,7 +102,8 @@ const requiresYes = (op: V3Operation) => v3Routes[op][0] === "DELETE" || op === 
 
 function usage(op: V3Operation) {
   const args = parameters(op).map(name => `<${name}>`);
-  if (positional[op]) args.push(`[${positional[op]}…]`);
+  if (op === "upload_files") args.push("<file>...");
+  else if (positional[op]) args.push(`[${positional[op]}…]`);
   if (requiresYes(op)) args.push("--yes");
   return [commands[op], ...args].join(" ");
 }
@@ -102,12 +116,15 @@ const examples: Partial<Record<V3Operation, string>> = {
   list_models: "--include unavailable --provider azure --all",
   list_sessions: "--agent help --state queued --model-differs --limit 20 --all",
   reset_session_models: "--model-differs --agent help --dry-run",
+  update_session_config: "--instructions \"Answer briefly\" --tools '[]'",
   update_session_model: "--model azure/gpt-6-luna --expected-model camelrun/default",
   update_session_spend_limit: "--spend-limit-usd 5 --expected-spend-limit-usd 2",
+  upload_files: "report.csv chart.png",
   send_message: '"Continue" --wait', start_run: '"Hello" --stream', run_stateless: '"Translate hello into Greek"',
   list_events: "--after latest --follow", get_history: "--before latest --limit 20",
   import_history: "--config history.json", answer_input: '--answer "Yes"',
   fork_session: "--key ticket-copy", create_schedule: '--prompt "Check for updates" --interval-seconds 3600',
+  replay_run: `--turn 1 --budget '{"maxSpendUsd":1}'`, get_replay: "--results-limit 5 --all",
   get_run: "--follow", get_session_run: "--include responses --all",
   list_runs: "--status failed --limit 10", summarize_runs: "--group-by session --days 7",
   list_people: "--seen first --limit 10 --all", list_goals: "--enabled",
@@ -148,6 +165,7 @@ function help(op?: V3Operation, resource?: string) {
 }
 
 const columns: Record<string, string[]> = {
+  files: ["path", "commit", "contentType"],
   models: ["id", "provider", "aliases", "reasoning", "contextWindow", "available", "unavailableReason"],
   people: ["id", "aliases", "runsCount", "failedRunsCount", "goalHitsCount"],
   goals: ["slug", "name", "session", "enabled"],

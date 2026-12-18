@@ -17,13 +17,13 @@ import { useMe } from "@/lib/client/me";
 import { useRead } from "@/lib/client/request";
 import { summarizeRuns, useRecordedRuns, useRunList } from "@/lib/client/runs";
 import type { Bounds, RunStatus } from "@/lib/client/types";
-import { openDrawer } from "@/lib/drawers";
 import { useHomeState } from "@/lib/home-state";
 import { formatCount, formatDayLabel } from "@/lib/time-words";
 import { cn } from "@/lib/utils";
+import { endedAgents, endedRows, endedTotals, type EndedFilter } from "@/pages/home/ended";
 import { categoryWords } from "./run-list";
 import { RunTable } from "./run-table";
-import { indexQuery, isRecorded, parseRunsFilter, recordedQuery, runsDrawerValue, type RunsFilter } from "./runs-filter";
+import { indexQuery, isRecorded, openEndedRuns, parseRunsFilter, recordedQuery, type RunsFilter } from "./runs-filter";
 import {
   DrawerMessage, DrawerSkeleton, localDay, MetaSkeleton, promptDates, promptLead, RetryButton, useDrawerWindow, useReturnToPlace, whenPhrase,
 } from "./shared";
@@ -44,6 +44,10 @@ type Ui = { status?: StatusKey; agent?: string; shown: number };
 const PAGE = 25;
 const short = (model: string) => model.replace(/^[^/]+\//, "");
 
+function readEndedList({ query, shown }: { query: EndedFilter; shown: number }, signal?: AbortSignal) {
+  return endedRows(query, shown, signal);
+}
+
 export function RunsDrawer({ value }: { value: string }) {
   const base = useMemo(() => parseRunsFilter(value), [value]);
   const homeWindow = useDrawerWindow();
@@ -56,17 +60,24 @@ export function RunsDrawer({ value }: { value: string }) {
   const [ui, setUi] = useState<Ui>(() => ({ shown: PAGE, ...history.state?.runsUi }));
   useLayoutEffect(() => { history.replaceState({ ...history.state, runsUi: ui }, ""); }, [ui]);
   const status = ui.status ? STATUSES[ui.status].statuses : base.status;
-  // The index tells handed-off runs apart. Where an API has no handoffs, "not handed off" is every run.
-  const handedOff = ui.status === "handedOff" ? true : ui.status === "completed" ? false : base.handedOff;
-  const agent = ui.agent ?? base.agent;
-  const list = useRunList(recorded
-    ? { kind: "recorded", query: { ...recordedQuery(scoped), agent, status: status as ("completed" | "failed" | "cancelled")[] | undefined } }
-    : { kind: "index", query: { ...indexQuery(scoped), agent, status: status ? [...status] : undefined, handedOff } }, ui.shown);
-
   // Whole-list counts for the header, and cross-filtered counts for the menus.
   const all = useCounts(scoped, recorded, {});
+  const agent = ui.agent ?? base.agent;
   const agentOnly = useCounts(scoped, recorded, { agent }, ui.agent !== undefined);
   const byStatus = ui.agent !== undefined ? agentOnly : all;
+  // A merged Completed count also opens the handed-off rows.
+  const split = !base.ended || byStatus.data?.handedOff !== undefined;
+  const handedOff = ui.status === "handedOff" ? true : ui.status === "completed" && split ? false : base.handedOff;
+  const indexed = useRunList(recorded
+    ? { kind: "recorded", query: { ...recordedQuery(scoped), agent, status: status as ("completed" | "failed" | "cancelled")[] | undefined } }
+    : { kind: "index", query: { ...indexQuery(scoped), agent, status: status ? [...status] : undefined, handedOff } }, ui.shown, !base.ended);
+  const ended = useRead(readEndedList, {
+    query: { ...scoped, agent, status: status && [...status], handedOff }, shown: ui.shown,
+  }, {}, !!base.ended);
+  const counts: Counts | undefined = byStatus.data;
+  const list = base.ended ? {
+    ...ended, runs: ended.data ?? [], total: ui.status ? counts?.[ui.status] : counts?.total,
+  } : indexed;
   const team = useMe().data?.name;
 
   const total = list.total;
@@ -90,7 +101,7 @@ export function RunsDrawer({ value }: { value: string }) {
       <DrawerMessage title="This list isn't available right now" action={(
         <span className="flex items-center gap-4">
           <RetryButton onClick={() => void list.reload()} />
-          <InlineLink onClick={() => openDrawer("runs", runsDrawerValue({ status: ["failed"], ...window }))}>See failed runs in this range</InlineLink>
+          <InlineLink onClick={() => openEndedRuns({ status: ["failed"], ...window, agent: base.agent })}>See failed runs in this range</InlineLink>
         </span>
       )}>
         Runs found by {base.issue ? "issue" : "the steps they called"} come from analytics, which isn't available right now.
@@ -156,9 +167,17 @@ export function RunsDrawer({ value }: { value: string }) {
  *  echoes the handoff filter back, so an API that ignores it never passes all its runs off as handed off. */
 function useCounts(filter: RunsFilter & Bounds, recorded: boolean, extra: { agent?: string }, enabled = true) {
   const query = { ...indexQuery({ ...filter, ...extra }), groupBy: "model" as const };
-  const summary = useRead(summarizeRuns, query, {}, enabled && !recorded);
-  const handoffs = useRead(summarizeRuns, { ...query, handedOff: true }, {}, enabled && !recorded && filter.handedOff === undefined);
+  const summary = useRead(summarizeRuns, query, {}, enabled && !recorded && !filter.ended);
+  const handoffs = useRead(summarizeRuns, { ...query, handedOff: true }, {}, enabled && !recorded && !filter.ended && filter.handedOff === undefined);
   const warehouse = useRecordedRuns(enabled && recorded ? { ...recordedQuery({ ...filter, ...extra }), limit: 1 } : undefined);
+  const ended = useRead(endedTotals, { ...filter, ...extra }, {}, enabled && !!filter.ended);
+  if (filter.ended) {
+    const t = ended.data;
+    const data = t && {
+      total: t.runs, failed: t.failed, cancelled: t.cancelled, completed: t.completed - (t.handedOff ?? 0), handedOff: t.handedOff,
+    } satisfies Counts;
+    return { data, people: t?.people, handedOffPeople: t?.handedOffPeople, loading: ended.loading, truncated: false };
+  }
   if (recorded) {
     const w = warehouse.data;
     const handedOff = w?.handedOff;
@@ -345,6 +364,7 @@ function AgentMenu({ value, filter, recorded, status, onChange }: {
 }
 
 async function agentCounts({ filter, status, slugs }: { filter: RunsFilter & Bounds; status?: RunStatus[]; slugs: string[] }, signal?: AbortSignal) {
+  if (filter.ended) return endedAgents({ ...filter, status }, signal);
   const entries = await Promise.all(slugs.map(async slug => {
     const summary = await summarizeRuns({ ...indexQuery({ ...filter, agent: slug }), status, groupBy: "model" }, signal);
     return [slug, summary.totals.runs] as const;

@@ -4,18 +4,19 @@ import { SQL_MAX_LIMIT, SQL_MAX_QUERY_CHARS } from "../sql-limits";
 import { request } from "../adapter-request";
 import type { ConsoleApi } from "../adapter";
 import { budgetDays } from "../budget-days";
+import { cancelReplay, getReplay, postReplay } from "../replay-view";
 import type {
   Admission, AdmissionQuery, AttachedFile, AdmissionSummary, AdmissionSummaryQuery, Agent, Bounds, Budget, Coverage,
   Events, EventsQuery, Experiment, ExperimentDetail, ExperimentResults, Goal, GoalsQuery, History, HistoryQuery, InputAnswer,
   Issue, Issues, IssuesQuery, Limits, Me, Message, Model, ModelsQuery, PendingInput, People, PeopleQuery, PersonDetail,
-  RecordedRun, RecordedRuns, RecordedRunsQuery, Run, RunErrorsQuery, RunFilters, RunLookup, Runs, RunsQuery, RunsSummary,
+  RecordedRun, RecordedRuns, RecordedRunsQuery, ReplayPoint, Run, RunErrorsQuery, RunFilters, RunLookup, RunQuery, Runs, RunsQuery, RunsSummary,
   RunStepError, SessionDetail, SessionEvent, SessionHistory, SessionHistoryQuery, SessionQuery, SessionRun, SessionSchedule,
   SlotHistory, SlotHistoryQuery, SqlResult, SqlTable, Step, Steps, StepsQuery, SummaryEntry, SummaryQuery,
 } from "../types";
 import { admissionDay, admissionDays, literal, runDay, runDays, timeFilter } from "./daily";
-import { inQueries } from "./in-queries";
+import { inQueries } from "../in-queries";
 import { issueReads, queueIssueKey } from "./issues";
-import { API, cancelPath, detail, experimentResults, runPath, sessionPath, withQuery } from "./paths";
+import { API, cancelPath, detail, experimentResults, replayPath, runPath, sessionPath, withQuery } from "./paths";
 import { sessionPage, sessionsPath, sessionState } from "./session-index";
 import { consumeEvents, runLimits, sessionEvent, useSessionIndex } from "./sessions";
 import type * as Wire from "./wire";
@@ -509,6 +510,12 @@ async function getRun({ session, run }: RunLookup, signal?: AbortSignal): Promis
   return record.indexedOnly ? indexedRun(record) : sessionRun(record);
 }
 
+async function listReplayPoints({ session, run }: RunQuery, signal?: AbortSignal): Promise<ReplayPoint[]> {
+  const path = withQuery(runPath(session, run), { include: "replayPoints" });
+  const { replayPoints } = await readDetail<{ replayPoints?: ReplayPoint[] }>(path, signal);
+  return replayPoints ?? [];
+}
+
 function prettyArgs(json?: string, args?: Record<string, unknown>) {
   if (json) {
     try {
@@ -527,6 +534,7 @@ async function listHistory({ session, after, before, limit }: HistoryQuery, sign
     nextAfter, nextBefore: nextBefore ?? null,
     messages: messages.map(({ seq, runId, role, createdAt, content }) => ({
       seq, runId, role, at: createdAt, text: content.text,
+      ...(content.files?.length && { files: content.files.map(({ path, commit, contentType }) => ({ path, commit, contentType })) }),
       stepCalls: content.toolCalls?.map(({ id, name, argumentsJson, args }) => ({
         id, name, args: prettyArgs(argumentsJson, args),
       })),
@@ -733,6 +741,10 @@ async function listModels(query: ModelsQuery = {}, signal?: AbortSignal): Promis
 export const v3Api: ConsoleApi = {
   ...issueReads({ sql, literal, timeFilter }),
   listRuns, summarizeRuns, getRun, listHistory, findRuns, listRunErrors,
+  listReplayPoints,
+  startReplay: ({ session, run }, body) => postReplay(replayPath(session, run), body),
+  getReplay, // v2 until v3 has an eval-run read
+  cancelReplay, // v2 until v3 has an eval-run cancel
   listIssues, getIssue, setIssueState, sql, literal, timeFilter, listSteps, isAnalyticsUnavailable,
   listAdmissionEvents, summarizeAdmission,
   listPeople, getPerson, listGoals, getGoal, listEvents, listAgents, getAgent, deleteAgent, listSessions, getSession, useSessionIndex,

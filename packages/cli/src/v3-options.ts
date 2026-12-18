@@ -1,11 +1,33 @@
-import { readFileSync } from "node:fs";
+import { basename, extname } from "node:path";
+import { readFileSync, statSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { v3Routes, type V3Operation } from "@camelai/run/v3";
 import { fields, type Fields } from "./v3-fields.ts";
 
 export const positional: Partial<Record<V3Operation, string>> = {
+  upload_files: "files",
   send_message: "prompt", start_run: "prompt", run_stateless: "input", query_sql: "sql",
 };
+
+const mediaTypes: Record<string, string> = {
+  ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif",
+  ".txt": "text/plain", ".csv": "text/csv", ".md": "text/markdown", ".json": "application/json", ".pdf": "application/pdf",
+};
+
+function localFiles(paths: string[]) {
+  let bytes = Buffer.byteLength('{"files":[]}');
+  if (paths.length > 20) throw new Error("Upload at most 20 files at a time");
+  return paths.map(path => {
+    const stat = statSync(path);
+    if (!stat.isFile()) throw new Error(`Expected a regular file: ${path}`);
+    const name = basename(path);
+    const contentType = mediaTypes[extname(path).toLowerCase()];
+    bytes += Buffer.byteLength(JSON.stringify({ name, base64: "", contentType })) + 4 * Math.ceil(stat.size / 3);
+    if (bytes > 32 * 1024 * 1024) throw new Error("Upload exceeds 32 MiB of JSON including base64");
+    bytes++; // Comma before the next file.
+    return { name, base64: readFileSync(path, "base64"), contentType };
+  });
+}
 
 export function flagName(field: string) {
   // --url always selects the API origin, including when configuring a webhook.
@@ -17,12 +39,12 @@ function cursorField(op: V3Operation, query: Record<string, string> = {}) {
   if (op === "list_events") return "after";
   if (op === "list_issues" && query.offset !== undefined) return "offset";
   const spec = fields[op] ?? {};
-  return ["cursor", "responseOffset", "offset"].find(key => key in spec);
+  return ["cursor", "resultsCursor", "responseOffset", "offset"].find(key => key in spec);
 }
 
 export function pageCursor(op: V3Operation, field: string, text: string, source: "--cursor" | "nextCursor") {
   // Issues accepts a cursor on the wire, but uses it as a numeric offset.
-  if (field === "cursor" && op !== "list_issues") return text;
+  if (field === "resultsCursor" || (field === "cursor" && op !== "list_issues")) return text;
   if (!/^\d+$/.test(text) || !Number.isSafeInteger(Number(text)) || (field === "before" && Number(text) === 0)) {
     throw new Error(`Invalid ${source}: expected ${field === "before" ? "a positive" : "a non-negative"} integer for ${field}`);
   }
@@ -57,6 +79,7 @@ export function optionHelp(op: V3Operation) {
     "Use --group-by tenant or agent. --agent accepts an ID, slug or unassigned.",
     "--agent implies --group-by agent and cannot be used with --group-by tenant.",
   );
+  if (op === "upload_files") lines.push("Upload up to 20 local files (32 MiB JSON including base64 and repository metadata). Save --json output for sessions run --config.");
   if (op === "start_run" || op === "send_message") lines.push("Use --stream to submit once and follow the run to completion or input.");
   if (op === "list_events") lines.push("-f, --follow polls for new events. With --run-id it stops when the run ends.");
   if (op === "get_run" || op === "get_session_run") lines.push("-f, --follow replays events and follows the run to completion or input.");
@@ -98,7 +121,7 @@ export function parseV3(args: string[]) {
 type Flags = ReturnType<typeof parseV3>["flags"];
 
 function parseValue(name: string, kind: Fields[string], text: string): unknown {
-  if (text === "null" && ["key-scope", "language", "repo-id"].includes(name)) return null;
+  if (text === "null" && ["budget-usd", "key-scope", "language", "repo-id"].includes(name)) return null;
   if (kind === "text") return text;
   if (kind === "list" && !text.trimStart().startsWith("[") && text.trim() !== "null") {
     return text.split(",").map(v => v.trim()).filter(Boolean);
@@ -140,6 +163,11 @@ export function requestOptions(op: V3Operation, flags: Flags, words: string[]) {
   const body = (data === undefined ? {} : parseValue(flags.config ? "config" : "data", "json", data)) as Record<string, unknown>;
   if (!body || Array.isArray(body) || typeof body !== "object") throw new Error("Expected a JSON object");
 
+  if (fields[op]?.secretsFrom && (Object.hasOwn(body, "secretsFrom") ||
+      (body.config && typeof body.config === "object" && Object.hasOwn(body.config, "secretsFrom")))) {
+    throw new Error("Pass --secrets-from or --query secretsFrom=... outside the JSON body");
+  }
+
   for (const [field, kind] of Object.entries(fields[op] ?? {})) {
     const name = flagName(field);
     const raw = flags[name];
@@ -147,8 +175,10 @@ export function requestOptions(op: V3Operation, flags: Flags, words: string[]) {
     if (raw === undefined && !negative) continue;
     if (op === "get_slot_history" && Object.hasOwn(query, field)) throw new Error(`Specify ${field} only once`);
     if (negative && raw) throw new Error(`Choose either --${name} or --no-${name}`);
-    const value = kind === "boolean" ? !negative : parseValue(name, kind, String(raw));
-    if (!write) query[field] = String(value);
+    const nullable = (op === "start_workflow" || op === "start_workflow_entry" || op === "validate_workflow")
+      && (field === "description" || field === "spendLimitUsd");
+    const value = nullable && raw === "null" ? null : kind === "boolean" ? !negative : parseValue(name, kind, String(raw));
+    if (!write || field === "secretsFrom") query[field] = String(value);
     else body[field] = value;
   }
   if (op === "get_slot_history" && query.agent !== undefined) {
@@ -165,8 +195,9 @@ export function requestOptions(op: V3Operation, flags: Flags, words: string[]) {
   const field = positional[op];
   if (field && words.length) {
     if (field in body) throw new Error(`Provide ${field} only once`);
-    body[field] = words.join(" ");
+    body[field] = op === "upload_files" ? localFiles(words) : words.join(" ");
   }
+  if (op === "upload_files" && !body.files) throw new Error("Provide one or more file paths or --files JSON");
   if (field && body[field] === undefined) throw new Error(`Provide ${field} as text or with --${field}`);
   // The legacy --data/--config forms are explicit REST bodies. Named destination
   // and subscription flags use the same confirmation as hosted MCP.

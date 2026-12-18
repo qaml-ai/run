@@ -25,6 +25,8 @@ describe("camelrun v3", () => {
       res.writeHead(401).end(JSON.stringify({ error: { code: "invalid_stub", message: req.headers.authorization } }));
     } else if (req.headers.authorization !== "Bearer stub") {
       res.writeHead(401).end();
+    } else if (pathname === "/v3/replays/evr_1" && req.method === "GET") {
+      res.end(JSON.stringify({ ...Object.fromEntries(searchParams), nextCursor: searchParams.has("resultsCursor") ? null : "a/b+" }));
     } else if (req.url === "/v3/issues?category=queued") {
       res.end(JSON.stringify({ issues: [queue], nextCursor: null }));
     } else if (pathname === "/v3/issues/" + queue.id) {
@@ -67,6 +69,52 @@ describe("camelrun v3", () => {
     assert.equal(code, 0, err);
     return JSON.parse(out);
   }
+
+  it("starts, pages and cancels a replay using the returned eval ID", async () => {
+    const started = await json("sessions", "replay", "help", "run_1", "--turn", "1", "--budget", '{"maxSpendUsd":1}', "--json");
+    assert.deepEqual(started, { path: "/v3/sessions/help/runs/run_1/replay", method: "POST", body: { turn: 1, budget: { maxSpendUsd: 1 } } });
+    assert.deepEqual(await json("replays", "get", "evr_1", "--results-limit", "1", "--all", "--json"), [
+      { resultsLimit: "1", nextCursor: "a/b+" }, { resultsLimit: "1", resultsCursor: "a/b+", nextCursor: null },
+    ]);
+    const cancelled = await json("replays", "cancel", "evr_1", "--json");
+    assert.equal(cancelled.method, "POST");
+    assert.equal(cancelled.path, "/v3/replays/evr_1/cancel");
+  });
+
+  it("uploads local files by basename in one request", async () => {
+    const paths = [import.meta.filename, new URL("../package.json", import.meta.url).pathname];
+    assert.deepEqual(await json("sessions", "upload", "ticket", ...paths, "--json"), {
+      path: "/v3/sessions/ticket/files", method: "POST", body: { files: [
+        { name: "v3.test.ts", base64: readFileSync(paths[0]!, "base64") },
+        { name: "package.json", contentType: "application/json", base64: readFileSync(paths[1]!, "base64") },
+      ] },
+    });
+    assert.match((await cli("sessions", "upload", "ticket")).err, /file paths/);
+    assert.match((await cli("sessions", "upload", "ticket", ".")).err, /regular file/);
+  });
+
+  it("sends session workflow commands and preserves explicit null and false", async () => {
+    const send = (...args: string[]) => json("workflows", ...args, "--json");
+    const path = "/v3/sessions/work/workflows";
+    const start = await send("start", "work", "--code", "return input", "--input", "false", "--no-wait");
+    assert.equal(start.method, "POST");
+    assert.equal(start.path, path);
+    assert.deepEqual(start.body, { code: "return input", input: false, wait: false });
+    const nullable = await send("start", "work", "--description", "null", "--spend-limit-usd", "null");
+    assert.deepEqual(nullable.body, { description: null, spendLimitUsd: null });
+    assert.equal((await send("list", "work", "--cursor", "wf_2")).path, path + "?cursor=wf_2");
+    const page = await send("list", "work", "--limit", "2", "--status", "idle");
+    assert.equal(page.path, path + "?limit=2&status=idle");
+    assert.equal((await send("get", "work", "wf_1")).path, path + "/wf_1");
+    for (const budgetUsd of [null, 1.5]) {
+      const resume = await send("resume", "work", "wf_1", "--budget-usd", String(budgetUsd));
+      assert.equal(resume.path, path + "/wf_1/resume");
+      assert.deepEqual(resume.body, { budgetUsd });
+    }
+    assert.equal((await send("cancel", "work", "wf_1")).path, path + "/wf_1/cancel");
+    assert.equal((await send("get-entry", "workflow:work:wf_1", "--cursor", "0")).path,
+      "/v3/workflows/workflow%3Awork%3Awf_1?cursor=0");
+  });
 
   it("configures AWS credentials by role and requires confirmation for writes", async () => {
     const awsRoleArn = "arn:aws:iam::123456789012:role/Monitor";

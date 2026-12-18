@@ -169,6 +169,7 @@ export interface McpServerConfig {
   auth?: { type: "runtime"; tokenFormat?: "legacy" | "rfc9068" } | { type: "credential"; credential: string };
   audience?: string;
   allowTools?: string[];
+  denyTools?: string[];
   mutatingTools?: string[];
   idempotentTools?: string[];
   readOnlyTools?: string[];
@@ -191,6 +192,8 @@ export interface ToolDefinition {
   callbackTimeoutMs?: number;
   /** The caller runs the tool via `inputs` (or a connected WebSocket client). */
   client?: boolean;
+  /** Deliver the client result in a follow-up turn while the model continues. */
+  background?: boolean;
   /** Owner-asserted mutating marker for `wf.tool` so mid-call crashes fail closed rather than retrying. */
   mutating?: boolean;
   /** Owner-asserted idempotent marker for `wf.tool`: safe to retry on cold-start recovery if not mutating. */
@@ -1243,14 +1246,17 @@ export class CamelRunError extends Error {
   readonly code: string;
   readonly status?: number;
   readonly run?: RunRecord<unknown>;
+  /** Failed workflow start (HTTP 422), including its polling identifiers. */
+  readonly workflow?: WorkflowRunResult;
   readonly retryAfterMs?: number;
 
-  constructor(message: string, options?: { code?: string; status?: number; run?: RunRecord<unknown>; retryAfterMs?: number; cause?: unknown }) {
+  constructor(message: string, options?: { code?: string; status?: number; run?: RunRecord<unknown>; workflow?: WorkflowRunResult; retryAfterMs?: number; cause?: unknown }) {
     super(message, options?.cause !== undefined ? { cause: options.cause } : undefined);
     this.name = "CamelRunError";
     this.code = options?.code ?? "camelrun_error";
     this.status = options?.status;
     this.run = options?.run;
+    this.workflow = options?.workflow;
     this.retryAfterMs = options?.retryAfterMs;
   }
 }

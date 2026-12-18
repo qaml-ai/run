@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -13,6 +13,31 @@ import { main } from "../src/cli.ts";
 import { parseV3, requestOptions } from "../src/v3-options.ts";
 
 describe("v3 command options", () => {
+  it("patches session settings and clears tools without sending other settings", () => {
+    const { flags } = parseV3(["--instructions", "Brief", "--tools", "[]", "--mcp-servers", "[]"]);
+    assert.deepEqual(requestOptions("update_session_config", flags, []).body, {
+      instructions: "Brief", tools: [], mcpServers: [],
+    });
+  });
+
+  it("distinguishes clearing a builtin allowlist from disabling all builtins", () => {
+    for (const value of ["null", "[]"]) {
+      const { flags } = parseV3(["--builtin-tools", value, "--builtins", "[]"]);
+      assert.deepEqual(requestOptions("update_session_config", flags, []).body, { builtinTools: JSON.parse(value), builtins: [] });
+    }
+  });
+
+  it("accounts for base64 expansion and JSON overhead for local uploads", t => {
+    const dir = mkdtempSync(join(tmpdir(), "v3-upload-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const path = join(dir, "large.bin");
+    writeFileSync(path, Buffer.alloc(4 * 1024 * 1024 + 1));
+    const upload = () => requestOptions("upload_files", parseV3([]).flags, [path]);
+    assert.ok(upload().body?.files);
+    truncateSync(path, 24 * 1024 * 1024);
+    assert.throws(upload, /32 MiB/);
+  });
+
   it("sends approval templates through --tools", () => {
     const tools = [{ name: "refund", requiresApproval: true, approvalSummary: "${{amount}} refund" }];
     for (const op of ["create_agent", "replace_agent", "update_agent", "create_session"] as const) {
@@ -135,6 +160,12 @@ describe("v3 CLI and HTTP", () => {
       }));
       return;
     }
+    if (path === "/v3/agents" && query.secretsFrom) {
+      const status = { agent_not_found: 404, redacted_value_unmatched: 400, forbidden: 403 }[query.secretsFrom];
+      if (status) res.writeHead(status).end(JSON.stringify({ error: { code: query.secretsFrom, message: query.secretsFrom } }));
+      else res.end(JSON.stringify(requests.at(-1)!.body));
+      return;
+    }
     if (path === "/v3/agents" && req.method === "GET") {
       res.end(JSON.stringify({ agents: [{ slug: "desk", config: { handoffTools: ["transfer"] } }] }));
       return;
@@ -171,6 +202,33 @@ describe("v3 CLI and HTTP", () => {
     });
     return { code, out: out.join("\n"), err: err.join("\n") };
   }
+
+  it("accepts a raw secretsFrom query and rejects sources inside JSON defaults", () => {
+    for (const op of ["create_agent", "replace_agent", "update_agent"] as const) {
+      const options = (...args: string[]) => requestOptions(op, parseV3(args).flags, []);
+      const defaults = { instructions: "Copy" };
+      const sent = options("--query", "secretsFrom=original", "--data", JSON.stringify(defaults));
+      assert.deepEqual(sent.query, { secretsFrom: "original" });
+      assert.deepEqual(sent.body, defaults);
+      for (const body of [{ secretsFrom: "original" }, { config: { secretsFrom: "original" } }]) {
+        assert.throws(() => options("--data", JSON.stringify(body)), /--secrets-from/);
+      }
+    }
+  });
+
+  it("sends the source separately from redacted defaults and surfaces copy errors", async () => {
+    const body = { slug: "copy", mcpServers: [{ name: "crm", url: "https://crm.example", headers: { Authorization: "***" } }] };
+    const copy = (source: string) => cli(["agents", "create", "--data", JSON.stringify(body), "--secrets-from", source, "--json"]);
+    const result = await copy("original");
+    assert.equal(result.code, 0, result.err);
+    assert.deepEqual(requests.at(-1)?.query, { secretsFrom: "original" });
+    assert.deepEqual(requests.at(-1)?.body, body);
+    for (const code of ["agent_not_found", "redacted_value_unmatched", "forbidden"]) {
+      const failed = await copy(code);
+      assert.notEqual(failed.code, 0);
+      assert.match(failed.err, new RegExp(code));
+    }
+  });
 
   it("resets explicit sessions and pages a filtered preview in the POST body", async () => {
     const args = ["sessions", "reset-models", "--json"];

@@ -2,7 +2,7 @@ import { buildQuery } from "./agent.ts";
 import { DEFAULT_BASE_URL, readEnv, throwHttpError } from "./client.ts";
 import {
   CamelRunError, type AgentEvent, type CamelRunOptions, type DefinitionConfig, type FetchLike,
-  type HistoryMessage, type RunOptions, type RunRecord, type RunResponseUsage, type RunResponseTotals, type RunToolCall,
+  type HistoryMessage, type RunFile, type RunOptions, type RunRecord, type RunResponseUsage, type RunResponseTotals, type RunToolCall,
   type RunUsage, type StatelessRunOptions,
 } from "./types.ts";
 import { v3Routes, type V3Operation } from "./v3-routes.ts";
@@ -63,9 +63,20 @@ export type CreateSession = Omit<DefinitionConfig, "name"> & {
   prompt?: string;
   idempotencyKey?: string;
 };
-export type StartRun = Omit<RunOptions, "throwOnError" | "signal"> & { prompt: string };
+export type UploadFile = { name: string; contentType?: string } & (
+  { text: string; base64?: never } | { base64: string; text?: never }
+);
+export type StartRun = Omit<RunOptions, "throwOnError" | "signal" | "outputSchema" | "outputSchemaRetries"> & {
+  prompt: string;
+  keyScope?: string | null;
+  outputSchema?: JsonObject | null;
+  outputSchemaRetries?: number | null;
+  notify?: { webhook: string } | null;
+  outcome?: { id: string; description: string; rubric: string; maxIterations?: number } | null;
+};
 export type Run = Omit<RunRecord, "agentId" | "children" | "usage" | "totals"> & AgentReference & {
   sessionId: SessionId;
+  replayPoints?: Array<{ turn: number; atSeq: number; after: string }>;
   title?: string | null;
   usage: Omit<RunUsage, "agentMs"> & { activeMs?: number; activeTimeUsd?: number };
   totals?: (Omit<RunResponseTotals, "agentTimeUsd"> & { activeTimeUsd: number }) | null;
@@ -125,6 +136,8 @@ export interface SlotHistory {
 
 type Query = Record<string, string | number | boolean | undefined>;
 type JsonObject = Record<string, unknown>;
+type AgentWriteOptions = { secretsFrom?: string };
+
 export interface RequestOptions {
   params?: Record<string, string>;
   query?: Query;
@@ -133,12 +146,45 @@ export interface RequestOptions {
   signal?: AbortSignal;
 }
 
+export type ReplayRequest = ({ turn: number; atSeq?: never } | { atSeq: number; turn?: never }) & {
+  budget: { maxSpendUsd: number }; tools?: "recorded"; trials?: number; overrides?: JsonObject;
+};
+export interface Replay extends JsonObject {
+  id: string;
+  evalSet: "@replay";
+  status: "queued" | "running" | "completed" | "completed_with_errors" | "budget_exhausted" | "cancelled" | "failed";
+  cancelling?: boolean;
+  replay?: { agentId: string; runId: string; turn: number; atSeq: number; original: { text: string; calls: string[] } };
+  results?: Array<JsonObject & { trial: number; status: string; outputExcerpt: string | null }>;
+  resultsNextCursor?: string | null;
+}
+
 export type ResetSessionModels = ({ ids: string[]; modelDiffers?: never; agent?: never }
   | { modelDiffers: true; agent?: string; ids?: never }) & { dryRun?: boolean; cursor?: string };
 export type SessionModelResult = {
   requested: number; matched: number; switched: number; wouldSwitch: number; skipped: number; failed: number;
   skips: { id: string; reason: string }[]; failures: { id: string; reason: string }[]; nextCursor: string | null;
 };
+
+export type WorkflowValidation = { valid: boolean; errors: JsonObject[]; warnings: JsonObject[]; plan: JsonObject };
+type StartResult<T extends StartWorkflow, R> = T extends { validateOnly: true } ? WorkflowValidation
+  : "validateOnly" extends keyof T ? true extends T["validateOnly"] ? R | WorkflowValidation : R
+  : R;
+export type StartWorkflow = {
+  requestId?: string; validateOnly?: boolean;
+  code: string; input?: unknown; wait?: boolean; idempotencyKey?: string; name?: string; description?: string | null;
+  phases?: { id?: string; name: string; description?: string | null }[]; budgetUsd?: number | null;
+  timeoutSeconds?: number; maxChildren?: number; actor?: string; notify?: { webhook: string } | null;
+};
+type SessionStart = StartWorkflow & { spendLimitUsd?: number | null; pauseOnBudget?: boolean };
+// Inference preserves literal validateOnly, but a bare generic constraint also accepts misspelled flags.
+type CheckedStart<T, Allowed> = T & Record<Exclude<keyof T, keyof Allowed>, never>;
+export type StartWorkflowEntry = StartWorkflow & { repo?: string; credential?: string; model?: string; waitSeconds?: number };
+export type Workflow = JsonObject & {
+  workflowId: string; replayScope: string; status: "running" | "idle" | "parked" | "completed" | "stopped" | "failed";
+  result: unknown; output: unknown; costUsd?: number; error: { code: string; message: string } | null;
+};
+export type WorkflowEntry = Workflow & { taskId: string; sessionKey: string; cursor?: number; newEvents?: JsonObject[] };
 
 /** Opt-in REST client. Resource methods return the original JSON envelopes, including cursors. */
 export class CamelRunV3 {
@@ -183,11 +229,14 @@ export class CamelRunV3 {
   }
 
   readonly agents = {
-    create: (body: DefinitionConfig & { slug: string }) => this.request<Agent>("create_agent", { body }),
+    create: (body: DefinitionConfig & { slug: string }, query?: AgentWriteOptions) =>
+      this.request<Agent>("create_agent", { query, body }),
     list: () => this.request<{ agents: Agent[] }>("list_agents"),
     get: (agent: string) => this.request<Agent>("get_agent", { params: { agent } }),
-    replace: (agent: string, body: DefinitionConfig) => this.request<Agent>("replace_agent", { params: { agent }, body }),
-    update: (agent: string, body: DefinitionConfig) => this.request<Agent>("update_agent", { params: { agent }, body }),
+    replace: (agent: string, body: DefinitionConfig, query?: AgentWriteOptions) =>
+      this.request<Agent>("replace_agent", { query, params: { agent }, body }),
+    update: (agent: string, body: DefinitionConfig, query?: AgentWriteOptions) =>
+      this.request<Agent>("update_agent", { query, params: { agent }, body }),
     delete: (agent: string) => this.request<{ deleted: boolean }>("delete_agent", { params: { agent } }),
   };
 
@@ -199,16 +248,39 @@ export class CamelRunV3 {
       this.request<{ sessions: SessionListItem[]; total: number; complete: boolean; nextCursor: string | null;
         counts: { total: number; waitingForAnswer: number; lastRunFailed: number };
         failures24h: { runs: number; sessions: number }; scope: JsonObject; coverage: JsonObject }>("list_sessions", { query }),
+    updateConfig: (session: string, body: Pick<DefinitionConfig, "instructions" | "tools" | "mcpServers" | "builtins" | "builtinTools" | "skills">
+      & { systemPrompt?: string; approvalRequired?: string[] }) =>
+      this.request<Session & JsonObject>("update_session_config", { params: { session }, body }),
     resetModels: (body: ResetSessionModels) => this.request<SessionModelResult>("reset_session_models", { body }),
     get: (session: string) => this.request<Session & JsonObject>("get_session", { params: { session } }),
     delete: (session: string, query?: Query) => this.request<Deletion>("delete_session", { params: { session }, query }),
     deletion: (session: string) => this.request<Deletion>("get_session_deletion", { params: { session } }),
+    uploadFiles: (session: string, files: UploadFile[]) =>
+      this.request<{ files: RunFile[] }>("upload_files", { params: { session }, body: { files } }),
     send: (session: string, body: StartRun) => this.request<Run>("send_message", { params: { session }, body }),
     events: (session: string, query?: { after?: number | "latest"; runId?: string }) =>
       this.request<{ events: AgentEvent[]; nextAfter: number }>("list_events", { params: { session }, query }),
     history: (session: string, query?: { after?: number; before?: number | "latest"; limit?: number }) =>
       this.request<{ messages: HistoryMessage[]; nextAfter: number; nextBefore?: number | null;
         compaction: { id: string; upToSeq: number; summary: string } | null }>("get_history", { params: { session }, query }),
+  };
+
+  readonly workflows = {
+    start: <T extends SessionStart>(session: string, body: CheckedStart<T, SessionStart>) =>
+      this.request<StartResult<T, Workflow>>("start_workflow", { params: { session }, body }),
+    list: (session: string, query?: { status?: Workflow["status"]; cursor?: string; limit?: number }) =>
+      this.request<{ workflows: Workflow[]; nextCursor: string | null }>("list_workflows", { params: { session }, query }),
+    get: (session: string, workflowId: string) => this.request<Workflow>("get_workflow", { params: { session, workflowId } }),
+    resume: (session: string, workflowId: string, body?: { budgetUsd?: number | null }) =>
+      this.request<Workflow>("resume_workflow", { params: { session, workflowId }, body }),
+    cancel: (session: string, workflowId: string) => this.request<Workflow>("cancel_workflow", { params: { session, workflowId } }),
+    startEntry: <T extends StartWorkflowEntry>(body: CheckedStart<T, StartWorkflowEntry>) =>
+      this.request<StartResult<T, WorkflowEntry>>("start_workflow_entry", { body }),
+    getEntry: (handle: string, query?: { cursor?: number; waitSeconds?: number }) =>
+      this.request<WorkflowEntry>("get_workflow_entry", { params: { handle }, query }),
+    cancelEntry: (handle: string) => this.request<WorkflowEntry & { cancelled: boolean }>("cancel_workflow_entry", { params: { handle } }),
+    validate: (body: StartWorkflowEntry) =>
+      this.request<WorkflowValidation>("validate_workflow", { body }),
   };
 
   readonly issues = {
@@ -226,8 +298,16 @@ export class CamelRunV3 {
       this.request<SlotHistory>("get_slot_history", { query }),
   };
 
+  readonly replays = {
+    start: (session: string, runId: string, body: ReplayRequest) =>
+      this.request<{ id: string }>("replay_run", { params: { session, runId }, body }),
+    get: (id: string, query?: { results?: boolean; resultsLimit?: number; resultsCursor?: string }) =>
+      this.request<Replay & { nextCursor: string | null }>("get_replay", { params: { id }, query }),
+    cancel: (id: string) => this.request<Replay>("cancel_replay", { params: { id } }),
+  };
+
   readonly runs = {
-    create: (body: StatelessRunOptions) => this.request<Omit<Run, "sessionId" | keyof AgentReference | "startedAt" | "idempotencyKey"> & { sessionId: null }>("run_stateless", { body }),
+    create: (body: StatelessRunOptions & { images?: Array<{ mediaType: string; data: string }> }) => this.request<Omit<Run, "sessionId" | keyof AgentReference | "startedAt" | "idempotencyKey"> & { sessionId: null }>("run_stateless", { body }),
     start: (session: string, body: StartRun) => this.request<Run>("start_run", { params: { session }, body }),
     list: (query?: Query) => this.request<{ runs: Array<JsonObject & AgentReference & { id: string; runId: string; sessionId: SessionId; title: string | null; activeMs: number; status: Run["status"] }>;
       count: number; nextCursor: string | null; truncated: boolean }>("list_runs", { query }),

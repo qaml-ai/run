@@ -15,6 +15,12 @@ const run: Fields = {
   prompt: "text", wait: "boolean", idempotencyKey: "text", actor: "text", spendLimitUsd: "number",
   outputSchema: "json", files: "json", maxSteps: "integer",
 };
+const workflow: Fields = {
+  code: "text", input: "json", wait: "boolean", budgetUsd: "number", idempotencyKey: "text", name: "text",
+  description: "text", phases: "json", timeoutSeconds: "number", maxChildren: "integer", actor: "text", notify: "json",
+};
+const workflowAliases: Fields = { validateOnly: "boolean", requestId: "text" };
+const entry: Fields = { ...workflow, repo: "text", credential: "text", model: "text", waitSeconds: "integer" };
 const page: Fields = { limit: "integer", cursor: "text" };
 const range: Fields = { since: "text", until: "text", limit: "integer" };
 const goal: Fields = { goal: "text", goalHit: "boolean" };
@@ -46,9 +52,9 @@ export const fields: Partial<Record<string, Fields>> = {
   create_webhook: { url: "text", events: "list", schemaVersion: "text" },
   update_webhook: { url: "text", events: "list", enabled: "boolean" },
   put_credential: { awsRoleArn: "text", envName: "text", allowedHosts: "list", description: "text", metadata: "json" },
-  create_agent: { slug: "text", name: "text", ...defaults },
-  update_agent: { name: "text", ...defaults },
-  replace_agent: { name: "text", ...defaults },
+  create_agent: { slug: "text", name: "text", secretsFrom: "text", ...defaults },
+  update_agent: { name: "text", secretsFrom: "text", ...defaults },
+  replace_agent: { name: "text", secretsFrom: "text", ...defaults },
   create_session: { key: "text", agent: "text", idempotencyKey: "text", prompt: "text", ...defaults },
   list_sessions: {
     ...page, agent: "text", state: "text", includeSystem: "boolean", modelDiffers: "boolean", order: "text", prefix: "text",
@@ -56,13 +62,19 @@ export const fields: Partial<Record<string, Fields>> = {
   },
   delete_session: { keepRepo: "boolean" },
   reset_session_models: { ids: "list", modelDiffers: "boolean", agent: "text", dryRun: "boolean", cursor: "text" },
+  update_session_config: {
+    instructions: "text", systemPrompt: "text", tools: "json", mcpServers: "json", builtins: "list",
+    builtinTools: "list", skills: "list", approvalRequired: "list",
+  },
   update_session_model: { model: "text", expectedModel: "text", keyScope: "text" },
   update_session_spend_limit: { spendLimitUsd: "number", expectedSpendLimitUsd: "number" },
+  upload_files: { files: "json" },
   send_message: run, start_run: run,
   get_session_run: { ...detail, by: "text" }, get_run: detail,
   list_calls: calls, list_session_calls: calls,
   get_run_artifacts: artifacts, get_session_run_artifacts: artifacts,
-  replay_run: { turn: "integer", atSeq: "integer", overrides: "json", trials: "integer", budget: "json" },
+  get_replay: { results: "boolean", resultsLimit: "integer", resultsCursor: "text" },
+  replay_run: { tools: "text", turn: "integer", atSeq: "integer", overrides: "json", trials: "integer", budget: "json" },
   abort_session: { keepQueued: "boolean", supersedeInputs: "boolean" },
   list_events: { runId: "text", after: "sequence" },
   get_history: { after: "integer", before: "sequence", limit: "integer" },
@@ -70,6 +82,11 @@ export const fields: Partial<Record<string, Fields>> = {
   compact_session: context, reset_context: context,
   fork_session: { key: "text", atSeq: "integer", atCommit: "text", forkRepo: "boolean", instructions: "text" },
   answer_input: { approved: "boolean", answer: "answer", wait: "boolean", message: "text", actor: "text" },
+  start_workflow: { ...workflow, ...workflowAliases, pauseOnBudget: "boolean", spendLimitUsd: "number" },
+  list_workflows: { limit: "integer", status: "text", cursor: "text" },
+  resume_workflow: { budgetUsd: "number" },
+  start_workflow_entry: { ...entry, ...workflowAliases }, validate_workflow: entry,
+  get_workflow_entry: { cursor: "integer", waitSeconds: "integer" },
   create_schedule: {
     prompt: "text", workflow: "json", intervalSeconds: "integer", cron: "text", runAt: "answer",
     timeZone: "text", enabled: "boolean",

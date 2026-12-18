@@ -142,14 +142,22 @@ export interface WorkflowToolDeps {
   upsertAgent: (input: { key: string } & Record<string, unknown>) => Promise<{ id: string }>;
 }
 
-export function registerWorkflowTools(d: WorkflowToolDeps): void {
-  const deps: WorkflowEntryDeps = {
+export function mcpWorkflowDeps(d: Omit<WorkflowToolDeps, "register">, extra: McpExtraLike): WorkflowEntryDeps {
+  return {
+    async wait(stub, id, ms, initial) {
+      const last = await waitWorkflowSliced(stub, id, ms, extra, initial);
+      // Poll from the current record after waiting, just as task_status does.
+      return initial ? last ?? initial : stub.getWorkflow(id);
+    },
     env: d.env,
     tenantStub: d.tenantStub,
     publicOrigin: d.publicOrigin,
     upsertAgent: (key: string, input: AgentUpsertInput) => d.upsertAgent({ ...(input as Record<string, unknown>), key }),
     agentStub: agentStubOf(d.env, d.tenantStub),
   };
+}
+
+export function registerWorkflowTools(d: WorkflowToolDeps): void {
   d.register("run_workflow", "Run a workflow in the cloud", RUN_WORKFLOW_DOC,
     {
       code: z.string().min(1).describe("Body of an async function with camelrun (alias wf) in scope"),
@@ -174,6 +182,7 @@ export function registerWorkflowTools(d: WorkflowToolDeps): void {
     },
     { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
     async (args, extra) => {
+      const deps = mcpWorkflowDeps(d, extra);
       const body = {
         code: args.code,
         input: args.input,
@@ -195,10 +204,7 @@ export function registerWorkflowTools(d: WorkflowToolDeps): void {
         return validateWorkflowEntry(deps, d.auth, body, MCP_BUDGET_POLICY);
       }
       const waitMs = resolveWaitMs({ wait: args.wait, waitSeconds: args.waitSeconds }, 0);
-      const { record, view } = await startWorkflowEntry(
-        deps, d.auth, body, MCP_BUDGET_POLICY,
-        async (stub, workflowId, ms, initial) => (await waitWorkflowSliced(stub, workflowId, ms, extra, initial)) ?? initial,
-      );
+      const { record, view } = await startWorkflowEntry(deps, d.auth, body, MCP_BUDGET_POLICY);
       return mcpView(record, args.notify ? { ...view, notify: "webhook" } : view, waitMs);
     },
     { scope: "agent:run" });

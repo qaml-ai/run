@@ -13,6 +13,9 @@ npm install @camelai/run
 
 ## Opt in to v3
 
+Build from source for v3. Until 2.1.0 is published,
+`npm install @camelai/run` installs the v2-only release (2.0.1).
+
 Import the v3 subpath for reusable agents and durable sessions. The package root still uses v2.
 Set `CAMELRUN_API_KEY`, or pass `apiKey` and optionally `baseUrl` to the constructor.
 

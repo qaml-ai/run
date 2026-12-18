@@ -203,7 +203,7 @@ export function AgentsListPage() {
       <SessionsNote />
       <ErrorAlert error={agents.error} />
       {agents.error ? null : !agents.loading && !rows.length && !untitled ? (
-        <EmptyState icon={<Bot />} title="No agents yet" action={newButton} docs="definitions" docsLabel="Agents docs">
+        <EmptyState icon={<Bot />} title="No agents yet" action={newButton} docs="agents" docsLabel="Agents docs">
           Save a model, instructions and tools once as an agent, then start any number of sessions from it.
         </EmptyState>
       ) : (
