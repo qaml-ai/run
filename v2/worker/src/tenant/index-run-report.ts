@@ -93,10 +93,14 @@ export function applyRunReportsSync(t: Tenant, tenantId: string, agentId: string
       hits.push(...newHits);
       // Equal-sequence retries can refresh the index. Count only the first terminal transition.
       if (analytics && previous?.status !== "completed" && previous?.status !== "failed" && previous?.status !== "cancelled") {
-        const goalHits = t.env.ANALYTICS_PIPELINE && sql.exec<{ goal_hits_json: string }>(
-          "SELECT goal_hits_json FROM runs_index WHERE run_id = ?", runId).one().goal_hits_json;
+        // Reuse the v7 event fields only on run_indexed. Read the accepted receipt
+        // after the session tool check, never the unverified report.
+        const snapshot = t.env.ANALYTICS_PIPELINE && sql.exec<{ goalHits: string; eventName: string; eventProperties: string }>(
+          `SELECT goal_hits_json AS goalHits, COALESCE(title, '') AS eventProperties,
+                  CASE WHEN handoff_json IS NULL THEN 'standard' ELSE 'handoff' END AS eventName
+           FROM runs_index WHERE run_id = ?`, runId).one();
         indexed.push({
-          event: "run_indexed", tenantId, agentId, runId, status, actor: run.actor, userId: owner ?? "", goalHits,
+          event: "run_indexed", tenantId, agentId, runId, status, actor: run.actor, userId: owner ?? "", ...snapshot,
           model: report.model, configHash: report.configHash, definitionSlug: report.definitionSlug,
           billingMode: report.billingMode === "byok" || report.billingMode === "platform" ? report.billingMode : "",
           errorCode: code ?? undefined, durationMs: report.durationMs, costUsd: report.costUsd,

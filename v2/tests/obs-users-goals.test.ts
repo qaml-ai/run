@@ -14,6 +14,8 @@ import { evaluateToolGoals } from "../worker/src/agent/goal-eval.ts";
 import { ensureGoalsSchema, evaluateRunGoalsSync, recordCustomerEventSync, upsertGoal } from "../worker/src/tenant/goals.ts";
 import { ensureUsersSchema, linkUserAliases, listUsers, MAX_REBIND_ROWS, observeActorSync, purgeUser,
   unlinkUserAlias } from "../worker/src/tenant/users.ts";
+import { applyRunReportsSync } from "../worker/src/tenant/index-run-report.ts";
+import type { Tenant } from "../worker/src/tenant/context.ts";
 import { indexRunReport, listRuns, summarize } from "../worker/src/tenant/runs-index.ts";
 import { parseRunsList, parseRunsSummary, type RunIndexItem } from "../worker/src/runs-observability.ts";
 import { nodeSqlStorage } from "./helpers/node-sql.ts";
@@ -62,6 +64,32 @@ function observe(sql: SqlStorage, actor: string, at: number, extra: Partial<RunR
   assert.ok(indexRunReport(sql, "a", report, null, null, at, actor, owner));
   return evaluateRunGoalsSync(sql, "a", "shop", report, actor, owner, at);
 }
+
+test("run_indexed sends the stored title and only session-approved handoffs once", t => {
+  const sql = database(t);
+  sql.db.exec(`ALTER TABLE agents_index ADD COLUMN v3_handoff_tools TEXT DEFAULT '["transfer"]';
+    ALTER TABLE agents_index ADD COLUMN last_run_id TEXT;
+    ALTER TABLE agents_index ADD COLUMN last_run_status TEXT;
+    ALTER TABLE agents_index ADD COLUMN last_run_at INTEGER;
+    ALTER TABLE agents_index ADD COLUMN last_run_error_code TEXT;
+    ALTER TABLE agents_index ADD COLUMN last_run_provider_error TEXT;
+    ALTER TABLE agents_index ADD COLUMN last_run_seq INTEGER DEFAULT 0;
+    ALTER TABLE agents_index ADD COLUMN updated_at INTEGER;`);
+  const records: Record<string, unknown>[] = [];
+  const tenant = { ctx: { storage: { sql } }, env: {
+    ANALYTICS_PIPELINE_ENABLED: "true",
+    ANALYTICS_PIPELINE: { async send(rows: typeof records) { records.push(...rows); } },
+  } } as unknown as Tenant;
+  const report = { runId: "r", status: "completed" as const, at: 2, endedAt: 2, seq: 2,
+    terminalHandoff: { tool: "transfer", callId: "c", at: 2 } };
+  applyRunReportsSync(tenant, "ours", "a", [
+    { runId: "r", status: "running", at: 1, seq: 1, title: "Help\nme@example.org \u009bA\u202eB\u2066C\u2067D\u2068E\u2069F cr_live_dummy" },
+    report, report, { ...report, runId: "other", terminalHandoff: { ...report.terminalHandoff, tool: "other" } },
+  ], undefined)();
+  assert.deepEqual(records.map(r => [r.event, r.event_name, r.event_properties]), [
+    ["run_indexed", "handoff", "Help [redacted]  A B C D E F [redacted]"], ["run_indexed", "standard", ""],
+  ]);
+});
 
 test("terminal outbox preserves typed evidence and evaluates only successful calls and the last verdict", async t => {
   const sql = database(t);
