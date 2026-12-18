@@ -6,7 +6,8 @@ import { test } from "node:test";
 import { sealConsoleSession } from "../ingress/console.ts";
 import ingress from "../ingress/index.ts";
 import { CAMELAI_INGRESS } from "./helpers/public-hosts.ts";
-import { ORIGIN } from "./helpers/onboarding.ts";
+import { parseMcpToolResult } from "./helpers/mcp-client.ts";
+import { MCP_ACCEPT, ORIGIN, readMcp } from "./helpers/onboarding.ts";
 import { agentBindings } from "./helpers/agent-bindings.ts";
 import { startBasinSqlStandin } from "./helpers/basin-sql-standin.ts";
 import { startAgentWorker } from "./helpers/test-worker.ts";
@@ -95,6 +96,56 @@ test("tenant issue history, filtered counts, regression and permissions", async 
   assert.equal((await api("issues/" + second.issues[0].id)).toolName, "b");
   assert.equal((await api(path, { state: "open" })).version, 5);
 
+  const arrival = {
+    tenant_id: a.tenantId, event: "admission_event", status: "queued", ts: new Date(Date.parse(event.ts) - 1000).toISOString(),
+    run_id: "run_queue", agent_id: session.id, actor: "customer", user_id: "person",
+  };
+  basin.ingestRuns([arrival, { ...arrival, tenant_id: b.tenantId }, { ...arrival, status: "dequeued" },
+    { ...arrival, event: "run_completed", definition_slug: agent.slug }]);
+  const queue = (await api("issues?state=open&category=queued")).issues[0];
+  assert.match(queue.id, /^iss_[0-9a-f-]{36}$/);
+  assert.equal(queue.key, "admission:queued");
+  assert.equal(queue.state, "open");
+  assert.equal(queue.count, 1);
+  assert.equal(queue.exampleRuns[0].sessionId, session.id);
+  assert.equal(queue.exampleRuns[0].runStatus, "queued");
+  assert.equal((await api("issues?agent=support&personId=person")).issues[0].id, queue.id);
+  assert.equal((await api("issues?agent=other&category=queued")).count, 0);
+  const queuePath = "issues/" + queue.id;
+  assert.deepEqual((await api(queuePath)).history, [
+    { state: "open", actor: "system", at: Date.parse(arrival.ts), version: 1 },
+  ]);
+  await api(queuePath, undefined, 404, b.apiKey);
+  await api(queuePath, { state: "ignored" }, 403, session.sessionToken);
+  const fixed = await api(queuePath, { state: "resolved" });
+  assert.equal(fixed.actor, resolved.actor);
+  assert.equal((await api("issues?state=resolved")).issues[0].id, queue.id);
+  const empty = await api("issues?category=queued&state=open");
+  assert.equal(empty.count, 0);
+  assert.equal(empty.coverage.dataStartAt, arrival.ts);
+  basin.ingestRuns([{ ...arrival, ts: new Date().toISOString(), agent_id: "agt_other" }]);
+  const regression = (await api("issues?state=regressed&session=" + session.id)).issues[0];
+  assert.equal(regression.id, queue.id);
+  assert.equal(regression.actor, "system");
+  assert.equal((await api(queuePath, { state: "ignored" })).version, 4);
+  basin.ingestRuns([{ ...arrival, ts: new Date().toISOString() }]);
+  assert.equal((await api("issues?state=ignored")).issues[0].id, queue.id);
+  assert.equal((await api(queuePath, { state: "open" })).version, 5);
+  assert.equal((await api("issues?state=open&limit=1&cursor=1")).issues[0].id, queue.id);
+
+  async function tool(name: string, args: object) {
+    const reply = await fetch(origin + "/v3/mcp", {
+      method: "POST", headers: { authorization: "Bearer " + a.apiKey, "content-type": "application/json", accept: MCP_ACCEPT },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
+    });
+    const result = parseMcpToolResult(await readMcp(reply));
+    assert.equal(result.isError, false, result.json.error?.code);
+    return result.json;
+  }
+  assert.equal((await tool("list_issues", { category: "queued", state: "open" })).issues[0].id, queue.id);
+  assert.equal((await tool("update_issue", { id: queue.id, state: "ignored" })).state, "ignored");
+  assert.equal((await tool("get_issue", { id: queue.id })).history[5].actor, fixed.actor);
+
   const membership = async (action: string) => (await fetch(origin + "/__v3-test", {
     method: "POST", body: JSON.stringify({ tenantId: a.tenantId, action }),
   })).json() as Promise<{ apiKey: string | null }>;
@@ -104,28 +155,42 @@ test("tenant issue history, filtered counts, regression and permissions", async 
   const cookie = "cr_console=" + await sealConsoleSession({
     apiKey, tenantId: a.tenantId, accountId: "acct_member", email: "member@example.org", exp: Date.now() + 60_000,
   }, secret);
-  const patch = (state: string) => ingress.fetch(new Request(ORIGIN + "/console/v3/" + path, {
-    method: "PATCH", body: JSON.stringify({ state }),
-    headers: { cookie, origin: ORIGIN, "x-agent-runtime-console": "1", "content-type": "application/json" },
-  }), {
-    ...CAMELAI_INGRESS, CONSOLE_SESSION_SECRET: secret, ASSETS: { fetch: async () => new Response(null) },
-    V2: { async fetch(req: Request) {
-      assert.ok(!req.headers.has("cookie"));
-      return fetch(origin + new URL(req.url).pathname, { method: req.method, headers: req.headers, body: await req.text() });
-    } },
-  });
+  const headers = { cookie, origin: ORIGIN, "x-agent-runtime-console": "1", "content-type": "application/json" };
+  const consoleRequest = (target: string, state?: string, h: Record<string, string> = headers) =>
+    ingress.fetch(new Request(ORIGIN + "/console/v3/" + target, {
+      method: state ? "PATCH" : "GET", body: state ? JSON.stringify({ state }) : undefined, headers: h,
+    }), {
+      ...CAMELAI_INGRESS, CONSOLE_SESSION_SECRET: secret, ASSETS: { fetch: async () => new Response(null) },
+      V2: { async fetch(req: Request) {
+        assert.ok(!req.headers.has("cookie"));
+        const url = new URL(req.url);
+        return fetch(origin + url.pathname + url.search, {
+          method: req.method, headers: req.headers, body: req.body ? await req.text() : undefined,
+        });
+      } },
+    });
+  assert.equal((await consoleRequest(queuePath, "open", { ...headers, cookie: "" })).status, 401);
+  assert.equal((await consoleRequest(queuePath, "open", { cookie, origin: ORIGIN })).status, 403);
+  assert.equal((await consoleRequest(queuePath, "open", { ...headers, origin: "https://other.example" })).status, 403);
+  const listed = await (await consoleRequest("issues?state=ignored")).json<{ issues: { id: string; state: string }[] }>();
+  assert.equal(listed.issues[0].id, queue.id);
+  assert.equal(listed.issues[0].state, "ignored");
   const states = ["resolved", "open", "ignored"];
-  for (const state of states) {
-    const res = await patch(state);
-    assert.equal(res.status, 200);
-    const updated = await res.json<{ state: string; actor: string }>();
-    assert.equal(updated.state, state);
-    assert.equal(updated.actor, "acct_member");
+  for (const [target, version] of [[path, 5], [queuePath, 6]] as const) {
+    for (const state of states) {
+      const res = await consoleRequest(target, state);
+      assert.equal(res.status, 200);
+      const updated = await res.json<{ state: string; actor: string }>();
+      assert.equal(updated.state, state);
+      assert.equal(updated.actor, "acct_member");
+    }
+    const detail = await (await consoleRequest(target)).json<{ id: string; state: string; history: { at: number }[] }>();
+    assert.equal("issues/" + detail.id, target);
+    assert.equal(detail.state, "ignored");
+    assert.deepEqual(detail.history.slice(version), states.map((state, i) => ({
+      state, actor: "acct_member", version: version + i + 1, at: detail.history[version + i].at,
+    })));
   }
   await membership("remove-member");
-  assert.equal((await patch("open")).status, 401);
-  const { history } = await api(path);
-  assert.deepEqual(history.slice(5), states.map((state, i) => ({
-    state, actor: "acct_member", version: i + 6, at: history[i + 5].at,
-  })));
+  for (const target of [path, queuePath]) assert.equal((await consoleRequest(target, "open")).status, 401);
 });

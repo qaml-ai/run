@@ -8,6 +8,7 @@ import { main } from "../src/cli.ts";
 
 describe("camelrun v3", () => {
   const agentId = "agent_" + "b".repeat(32);
+  const queue = { key: "admission:queued", id: "iss_" + crypto.randomUUID(), state: "open" };
   const slots = {
     buckets: [{
       start: 0, end: 60_000, agentId, peakAt: 5_000, running: 2, queued: 3,
@@ -24,6 +25,10 @@ describe("camelrun v3", () => {
       res.writeHead(401).end(JSON.stringify({ error: { code: "invalid_stub", message: req.headers.authorization } }));
     } else if (req.headers.authorization !== "Bearer stub") {
       res.writeHead(401).end();
+    } else if (req.url === "/v3/issues?category=queued") {
+      res.end(JSON.stringify({ issues: [queue], nextCursor: null }));
+    } else if (pathname === "/v3/issues/" + queue.id) {
+      res.end(JSON.stringify({ ...queue, ...(req.method === "PATCH" && JSON.parse(text)) }));
     } else if (req.method === "GET" && pathname === "/v3/slots/history") {
       const page = !searchParams.size ? { ...slots, buckets: [], coverage: { truncated: true } }
         : searchParams.has("agent") || searchParams.has("cursor") ? slots
@@ -115,6 +120,16 @@ describe("camelrun v3", () => {
       path: "/v3/sessions", method: "POST", body: { instructions: "Be brief." }, key: "once",
     });
     assert.equal((await json("sessions", "create", "--data", '{"agent":"help"}')).body.agent, "help");
+  });
+
+  it("uses the listed queue issue ID for reads and state changes", async () => {
+    const { issues } = await json("issues", "list", "--category", "queued", "--json");
+    assert.deepEqual(issues, [queue]);
+    const { id } = issues[0];
+    assert.deepEqual(await json("issues", "get", id, "--json"), queue);
+    for (const state of ["resolved", "ignored", "open"]) {
+      assert.deepEqual(await json("issues", "update", id, "--state", state, "--json"), { ...queue, state });
+    }
   });
 
   it("lists, reads and updates issues", async () => {
