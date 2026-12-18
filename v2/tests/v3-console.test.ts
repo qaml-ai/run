@@ -40,9 +40,9 @@ test("console proxy enforces the v3 route allowlist and mutation checks", async 
   for (const [method, path] of [
     ["GET", "mcp"], ["POST", "mcp"], ["GET", "unknown"], ["POST", "sessions"],
     ["PATCH", "sessions/reset-models"], ["POST", "sessions/reset-models/extra"],
-    ["DELETE", "sessions/a"], ["PATCH", "issues"], ["PATCH", "issues/one/history"], ["POST", "issues/one"], ["PATCH", "webhooks/one"], ["POST", "webhooks/one/test"],
+    ["DELETE", "sessions/a"], ["DELETE", "agents"], ["DELETE", "agents/a/versions"], ["PATCH", "issues"], ["PATCH", "issues/one/history"], ["POST", "issues/one"], ["PATCH", "webhooks/one"], ["POST", "webhooks/one/test"],
   ] as const) assert.equal((await send(method, path)).status, 405);
-  const writes = new Set(["reset_session_models", "send_message", "start_run", "answer_input", "cancel_session_run", "cancel_run"]);
+  const writes = new Set(["reset_session_models", "send_message", "start_run", "answer_input", "cancel_session_run", "cancel_run", "delete_agent"]);
   for (const [name, [method, template]] of Object.entries(v3Routes)) {
     if (method === "GET" || name === "query_sql" || name === "update_issue") continue;
     const path = template.slice(4).replace(/:\w+/g, "id");
@@ -68,6 +68,9 @@ test("console proxy enforces the v3 route allowlist and mutation checks", async 
   }), env);
   assert.equal(response.status, 200);
   assert.equal(forwarded.pop(), "POST " + ORIGIN + reset);
+  // The new console's Delete agent: same-origin, marked, and only the agent itself.
+  assert.equal((await send("DELETE", "agents/help%20desk")).status, 200);
+  assert.equal(forwarded.pop(), "DELETE " + ORIGIN + "/v3/agents/help%20desk");
   for (const path of ["models?q=hello&keyScope=research", "models/azure%2Fgpt-6-luna"]) {
     assert.equal((await send("GET", path)).status, 200);
     assert.equal(forwarded.pop(), "GET " + ORIGIN + "/v3/" + path);
