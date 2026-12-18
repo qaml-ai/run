@@ -22,13 +22,30 @@ export function plain(text: string) {
   return text.replace(/[\p{Cc}\p{Bidi_Control}]/gu, char => char === "\n" || char === "\t" ? char : "");
 }
 
-// Older servers may return unsafe summaries. Sanitize the JSON fallback too, leaving --json untouched.
-function displayPrompt(prompt: string | Record<string, unknown> | undefined): typeof prompt {
-  if (!prompt || typeof prompt !== "object" || !("summary" in prompt)) return prompt;
-  const { summary, ...rest } = prompt;
-  if (typeof summary !== "string" || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\p{Bidi_Control}]/u.test(summary)) return rest;
-  const line = summary.replace(/\s+/g, " ").trim();
-  return line && line.length <= 500 ? { ...rest, summary: line } : rest;
+function displayLine(value: unknown) {
+  if (typeof value !== "string" || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\p{Bidi_Control}]/u.test(value)) return;
+  const line = value.replace(/\s+/g, " ").trim();
+  return line && line.length <= 500 ? line : undefined;
+}
+
+// Sanitize older servers' display fields, including the JSON fallback. Leave --json untouched.
+type Prompt = Run["inputs"][number]["prompt"];
+function displayPrompt(prompt: Prompt): Prompt {
+  if (!prompt || typeof prompt !== "object") return prompt;
+  const { summary, person, ...rest } = prompt;
+  const id = person?.id;
+  if (typeof id !== "string" || !id.trim() || /[\p{Cc}\p{Bidi_Control}\u2028\u2029]/u.test(id)) {
+    return { ...rest, summary: displayLine(summary) };
+  }
+  return { ...rest, summary: displayLine(summary), person: { id, name: displayLine(person?.name) } };
+}
+
+export function requesterLabel(raw: Prompt) {
+  const prompt = displayPrompt(raw);
+  const person = typeof prompt === "object" ? prompt.person : undefined;
+  if (!person) return "";
+  const { id, name } = person;
+  return "  Requested by " + (name && name !== id ? name + " (" + id + ")" : id);
 }
 
 export function eventLine(event: AgentEvent) {
@@ -118,7 +135,7 @@ export async function streamV3(client: CamelRunV3, session: string, options: {
         const summary = text && typeof prompt === "object" && typeof prompt?.summary === "string" && prompt.summary
           ? " " + prompt.summary : "";
         const choices = text && typeof prompt === "object" && prompt?.options ? " " + JSON.stringify(prompt.options) : "";
-        io.err(plain(`inputId ${id}  ${text ?? JSON.stringify(prompt ?? {})}${summary}${choices}`));
+        io.err(plain(`inputId ${id}  ${text ?? JSON.stringify(prompt ?? {})}${summary}${choices}${requesterLabel(prompt)}`));
       }
     }
   }

@@ -1,3 +1,4 @@
+import { requester } from "./requester";
 import { useEffect, useRef, useState } from "react";
 import { onAgentIndexRead } from "./agent-index";
 import { api, type AgentSummary, type PendingInputView, type RunRecord } from "./api";
@@ -56,7 +57,9 @@ export function inputText(input: Pick<PendingInputView, "kind" | "prompt">): str
   if (prompt.clientTool === true && typeof prompt.tool === "string") return `Waiting for the result of ${prompt.tool}`;
   if (input.kind === "approval" && typeof prompt.tool === "string") {
     const summary = typeof prompt.summary === "string" && prompt.summary.trim();
-    return summary || `Wants to run ${prompt.tool}`;
+    const text = summary || `Wants to run ${prompt.tool}`;
+    const person = requester(prompt.person);
+    return person ? `${text} · Requested by ${person.name ? person.name + " (" + person.id + ")" : person.id}` : text;
   }
   if (typeof prompt.message === "string" && prompt.message.trim()) return prompt.message.trim();
   return input.kind === "approval" ? "Wants an approval to go on" : "Asked a question";

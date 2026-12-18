@@ -87,6 +87,14 @@ const schemas = {
     exampleRuns: list(object({ sessionId: text, runId, stepId: text, ts: text, recovered: flag, runStatus: text, consoleUrl: text })),
   }, "id", "key", "state", "actor", "at", "version"),
   Agent: object({ ...identity, config: object(config), createdAt: int, updatedAt: int }, "id", "slug", "name", "config"),
+  Input: object({
+    id: text, runId: text, waitId: text, workflowId: text, kind: text, status: text, expiresAt: int,
+    prompt: { oneOf: [text, object({
+      tool: text, args: {}, message: text, summary: text,
+      person: { ...object({ id: text, name: text }, "id"),
+        description: "Requesting run or workflow actor (person ID or alias) and optional display name. Unverified." },
+    })] },
+  }),
   Session: object({
     id: { ...text, pattern: "^agt_" }, key: text, state, kind: { ...text, enum: ["customer", "system"] },
     status: { ...text, enum: ["running", "idle"], description: "Runtime activity on session detail. Use state for the lifecycle." },
@@ -102,7 +110,7 @@ const schemas = {
   }, "sessionId", "statusUrl", "status"),
   Run: object({
     id: text, runId, title, sessionId: { type: ["string", "null"] }, ...parent, ...disposition, status: runStatus,
-    indexedOnly, responses: list(object()), text, inputs: list(object()), toolCalls: list(object()), usage: object({ activeMs }),
+    indexedOnly, responses: list(object()), text, inputs: list(ref("Input")), toolCalls: list(object()), usage: object({ activeMs }),
     totals: object({ activeTimeUsd: usd }),
   }, "id", "status"),
   IndexedRun: object({
@@ -254,7 +262,7 @@ const operations: Record<V3Operation, Operation> = {
   compact_session: { summary: "Summarize earlier messages", body: context },
   reset_context: { summary: "Reset the model context", body: context },
   fork_session: { summary: "Fork session history", body: object({ key: text, atSeq: int, atCommit: text, forkRepo: flag, instructions: text }) },
-  list_inputs: { summary: "List pending inputs" },
+  list_inputs: { summary: "List pending inputs", result: object({ runs: list(ref("Run")), workflowWaits: list(ref("Input")) }) },
   answer_input: { summary: "Respond to an input", body: object({ answer: {}, approved: flag, message: text, wait: flag, actor: text }) },
   create_schedule: { summary: "Schedule work", body: object({ prompt: text, intervalSeconds: int, cron: text, timeZone: text, enabled: flag }) },
   list_schedules: { summary: "List schedules" },

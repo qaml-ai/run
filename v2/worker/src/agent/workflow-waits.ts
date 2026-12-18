@@ -4,6 +4,7 @@
  */
 import type { CodemodeOutcome } from "@earendil-works/pi-codemode/portable";
 import type { Agent } from "./context.ts";
+import { approvalPerson } from "../lib/approval.ts";
 import { nextBoundary } from "../lib/alarm-jobs.ts";
 import { ChildRunSettled, DelegateSlotAvailable } from "../pi/park-signals.ts";
 import {
@@ -1114,6 +1115,12 @@ export function cancelWorkflowWaitsByIdsTx(
   });
 }
 
+function waitPrompt(wait: ParkedWaitSpec) {
+  const approval = wait.kind === "approval" || wait.meta?.mcpTask?.pendingInputMode === "approval";
+  const person = approval && wait.actor && approvalPerson(wait.actor);
+  return person && wait.prompt ? { ...wait.prompt, person } : wait.prompt;
+}
+
 function writeWaitAndInflightTx(
   t: Agent,
   attempt: LiveWorkflowAttempt,
@@ -1121,6 +1128,7 @@ function writeWaitAndInflightTx(
   now: number,
   allowResumeOrInflightOverwrite = false,
 ): boolean {
+  const prompt = waitPrompt(w);
   const existing = readWorkflowWait(t, w.waitId);
   let insertedWait = false;
   const isSlowFlag = w.isSlow ? 1 : 0;
@@ -1140,7 +1148,7 @@ function writeWaitAndInflightTx(
       isSlowFlag,
       w.actor ?? null,
       w.keyId ?? null,
-      w.prompt ? JSON.stringify(w.prompt) : null,
+      prompt ? JSON.stringify(prompt) : null,
       w.meta ? JSON.stringify(w.meta) : null,
       now,
       w.slowAt ?? null,
@@ -1233,7 +1241,7 @@ function writeWaitAndInflightTx(
           waitId: w.waitId,
           kind: w.kind,
           toolName: w.toolName ?? null,
-          prompt: w.prompt ?? null,
+          prompt: prompt ?? null,
           expiresAt: w.expiresAt,
         },
         eventSuffix ? { eventSuffix } : undefined,
@@ -1338,6 +1346,7 @@ export function replaceSlowCallWithWaitTx(
   spec: ParkedWaitSpec,
   now = Date.now(),
 ): { replaced: boolean; queuedOutbox: boolean; limitError?: ApiError } {
+  const prompt = waitPrompt(spec);
   let replaced = false;
   let queuedOutbox = false;
   let limitError: ApiError | undefined;
@@ -1391,7 +1400,7 @@ export function replaceSlowCallWithWaitTx(
       spec.toolName ?? null,
       spec.actor ?? null,
       spec.keyId ?? null,
-      spec.prompt ? JSON.stringify(spec.prompt) : null,
+      prompt ? JSON.stringify(prompt) : null,
       spec.meta ? JSON.stringify(spec.meta) : null,
       now,
       spec.nextPollAt ?? null,
@@ -1424,7 +1433,7 @@ export function replaceSlowCallWithWaitTx(
             waitId: spec.waitId,
             kind: spec.kind,
             toolName: spec.toolName ?? null,
-            prompt: spec.prompt ?? null,
+            prompt: prompt ?? null,
             expiresAt: spec.expiresAt,
           },
           eventSuffix ? { eventSuffix } : undefined,

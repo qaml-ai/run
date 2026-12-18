@@ -15,7 +15,7 @@ The protocol is in the [v2 API reference](../../v2/docs/API_V2.md) (`POST /v2/ag
 - **Approvals.** A custom tool with `requiresApproval: true`, or any tool named in the agent's `approvalRequired`
   (builtins such as `bash`, `write` or `web_fetch`, custom tools, MCP tools as `server__tool`, a trailing `*` for a
   prefix and `!name` to exempt one tool), waits for an approval before each call. Its input has `kind: "approval"`
-  and `prompt: { tool, args, message, summary? }`. A custom tool can set `approvalSummary` to text such as
+  and `prompt: { tool, args, message, summary?, person? }`. A custom tool can set `approvalSummary` to text such as
   `Refund ${{amount}}` or `{{summary}}` for a string argument supplied by the model. See
   [approval summaries](../v3/README.md#approval-summaries).
 - **Client tools.** A custom tool with `client: true` and no `url`, when no WebSocket client registered it, parks on a

@@ -3,6 +3,7 @@
  * concurrency cap (`32`), batched alarm polling (`tasks/get`), input fulfillment (`tasks/update`),
  * and cooperative cancellation (`tasks/cancel`).
  */
+import { approvalPerson } from "../lib/approval.ts";
 import {
   clampMcpTaskPollIntervalMs,
   normalizeMcpTaskTtlMs,
@@ -648,6 +649,8 @@ export async function pollDueMcpTasks(t: Agent, deps: McpTaskPollerDeps): Promis
       }
 
       const { prompt, mode } = buildMcpTaskPrompt(toolName, meta.taskId, nextEntry.key, nextEntry.input);
+      const person = mode === "approval" && approvalPerson(freshRow.actor);
+      if (person) prompt.person = person;
       const nextMeta: WorkflowMcpTaskMeta = {
         ...meta,
         ...(effectiveSessionId ? { sessionId: effectiveSessionId } : {}),
