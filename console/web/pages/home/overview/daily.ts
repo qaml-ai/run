@@ -13,8 +13,9 @@ type Row = GoalRow & {
   idx: Numeric; runs: Numeric; failed: Numeric; spend: Numeric; failed_spend: Numeric;
 };
 
+// The same share as Outcomes' people.ts, so "Goals reached" means one thing on both screens.
 export function goalRate(reached: number, eligible?: number) {
-  return eligible && reached <= eligible ? reached / eligible : undefined;
+  return eligible ? reached / eligible : undefined;
 }
 
 const historyDays = 28;

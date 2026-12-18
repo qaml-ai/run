@@ -148,10 +148,11 @@ function LiveFigures({ live }: { live: LiveSessions }) {
 }
 
 type Window = { since: number; until: number; agent?: string };
-const handedOffQuery = ({ since, until, agent }: Window) =>
-  ({ since, until, agent, handedOff: true, groupBy: "model", limit: 1 }) as SummaryQuery;
+// A non-day summary: the handoff index has no daily breakdown.
+const handedOffQuery = ({ since, until, agent }: Window): SummaryQuery =>
+  ({ since, until, agent, handedOff: true, groupBy: "model", limit: 1 });
 
-function HandedOff({ state }: { state: HomeState }) {
+export function HandedOff({ state }: { state: HomeState }) {
   const { window, agent } = state;
   const now = useRead(summarizeAll, handedOffQuery({ since: window.since, until: window.until, agent }));
   const then = useRead(summarizeAll, handedOffQuery({ since: window.prevSince, until: window.prevUntil, agent }));

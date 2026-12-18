@@ -1,7 +1,9 @@
 import { cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { TONES, TOOLTIP_BAND } from "@/components/obs/chart";
+import { parseRunsFilter } from "@/components/obs/drawers/runs-filter";
 import { rangeWindow, type HomeState } from "@/lib/home-state";
+import { HandedOff } from "@/pages/home/overview/sessions";
 import { SlotsChart, useSlots } from "@/pages/home/overview/slots";
 import {
   BUCKET_MS, busiestHour, limitSpan, slotHeadline, slotRows, slotScale, slotSpan, slotTicks, slotTooltip, tickLabel,
@@ -274,7 +276,7 @@ it("retries the same inclusive history window after a 503 and leaves the key out
   failed = false;
   fireEvent.click(retry);
   await screen.findByText("4 now");
-  const query = { since: String(dec(8)), until: String(now - 1), bucketMs: String(hour) };
+  const query = { since: String(dec(8)), until: String(now - 1), bucketMs: String(hour), groupBy: "tenant" };
   expect(requests.map(q => Object.fromEntries(q))).toEqual([query, query]);
   expect(screen.queryByText("Try again")).toBeNull();
   expect(screen.queryByText("Running")).toBeNull();
@@ -416,8 +418,8 @@ it("reads team and agent history separately and stacks the agent's share within 
     ? [bucket(dec(8), 2)] : [{ ...full(dec(8)), queued: 3 }]));
   render(<Chart state={state("7d", agent)} live={{ running: 10, queued: 2, mine: 4 }} limit={10} />);
   await screen.findByText("4 now");
-  const team = { since: String(dec(8)), until: String(now - 1), bucketMs: String(hour) };
-  expect(requests.map(q => Object.fromEntries(q))).toEqual([team, { ...team, agent }]);
+  const team = { since: String(dec(8)), until: String(now - 1), bucketMs: String(hour), groupBy: "tenant" };
+  expect(requests.map(q => Object.fromEntries(q))).toEqual([team, { ...team, groupBy: "agent", agent }]);
   expect(screen.getByText("support-agent used up to 4 of your 10 slots in the last 7 days. All agents together were at your limit for 1 hr.")).toBeTruthy();
   expect(TONES.mid).toBe("var(--chart-2)");
   expect(screen.getByText(agent).querySelector<HTMLElement>("[aria-hidden=true]")?.style.background).toBe(TONES.mid);
@@ -448,7 +450,7 @@ it("fetches a picked past day in quarters without adding the live bar", async ()
   render(<Chart state={state("7d", undefined, "2026-12-12")} live={live} />);
   await screen.findByRole("application");
   expect(requests.map(q => Object.fromEntries(q))).toEqual([
-    { since: String(dec(12)), until: String(dec(13) - 1), bucketMs: String(quarter) },
+    { since: String(dec(12)), until: String(dec(13) - 1), bucketMs: String(quarter), groupBy: "tenant" },
   ]);
   expect(screen.queryByText("4 now")).toBeNull();
 });
@@ -501,4 +503,32 @@ it("reads the month's hours in adjacent pages for the most frequent hour at the 
     [since + 10 * day, since + 20 * day - 1, hour],
     [since + 20 * day, now - 1, hour],
   ]);
+});
+
+it("counts only handed-off runs, in a non-day summary per period, and opens those runs", async () => {
+  const requests: URLSearchParams[] = [];
+  vi.stubGlobal("fetch", async (url: string) => {
+    const { pathname, searchParams } = new URL(url, location.origin);
+    if (pathname !== "/console/v3/runs/summary") throw new Error("Unexpected path " + pathname);
+    requests.push(searchParams);
+    const runs = searchParams.get("handedOff") !== "true" ? 9_412 : Number(searchParams.get("since")) === dec(8) ? 61 : 48;
+    const window = { since: Number(searchParams.get("since")), until: Number(searchParams.get("until")) };
+    return Response.json({
+      window, scannedWindow: window, scope: { filters: { handedOff: true } }, groupBy: "model", truncated: false,
+      groups: [], counts: { matchedRuns: runs, distinctPeople: 1 }, totals: { key: "all", runs, distinctPeople: 1, toolCalls: 0 },
+      coverage: { source: "runs_index", truncated: false, sampled: false },
+    });
+  });
+  const picked = state("7d", agent);
+  render(<HandedOff state={picked} />);
+  await screen.findByText("61");
+  expect(screen.getByText("up from 48 in the previous 7 days")).toBeTruthy();
+  const { since, until, prevSince, prevUntil } = picked.window;
+  expect(requests.map(q => Object.fromEntries(q))).toEqual([
+    { since: String(since), until: String(until - 1), agent, handedOff: "true", groupBy: "model", limit: "1" },
+    { since: String(prevSince), until: String(prevUntil - 1), agent, handedOff: "true", groupBy: "model", limit: "1" },
+  ]);
+  fireEvent.click(screen.getByRole("button", { name: /Handed off/ }));
+  expect(openDrawer).toHaveBeenCalledWith("runs", expect.anything());
+  expect(parseRunsFilter(openDrawer.mock.calls[0][1])).toEqual({ handedOff: true, since, until, agent });
 });

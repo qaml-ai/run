@@ -18,6 +18,13 @@ vi.mock("@/components/obs/open-issues", () => ({ OpenIssuesSection: () => null }
 vi.mock("@/lib/client/issues", async importOriginal => ({
   ...await importOriginal<typeof import("@/lib/client/issues")>(), useIssueCount: () => ({ data: undefined }),
 }));
+// Slot history is v3-only, so these v2 fixtures read it through the console's own (v3) client, served below as /v3/slots/history.
+vi.mock("@/lib/client/slots", async () => {
+  const { api } = await vi.importActual<typeof import("@/lib/client/api")>("@/lib/client/api");
+  const { useRead } = await import("@/lib/client/request");
+  const { getSlotHistory } = api;
+  return { getSlotHistory, useSlotHistory: (query: Parameters<typeof getSlotHistory>[0]) => useRead(getSlotHistory, query) };
+});
 
 const now = +new Date(2026, 11, 14, 15, 5);
 const midnight = (day: number) => +new Date(2026, 11, day);
@@ -460,7 +467,8 @@ it("renders the 7-day status, cards and live figures and opens the leading issue
   expect(dailySql(requests)[0].sql).not.toContain("AS eligible");
   expect(goalSql(requests).map(request => request.sql)).toEqual([
     expect.stringContaining(timeFilter({ since: midnight(8), until: now })),
-    expect.stringContaining(timeFilter({ since: midnight(1), until: midnight(8) })),
+    // The previous 7 days end at the same local time a week earlier.
+    expect.stringContaining(timeFilter({ since: midnight(1), until: +new Date(2026, 11, 7, 15, 5) })),
   ]);
   const running = card("Running now");
   const waiting = card("Waiting for an answer");
@@ -687,13 +695,14 @@ it("replaces the cards with Get started when the account has neither sessions no
 });
 
 it("uses one read per period for ten goals, with no per-session summaries", async () => {
-  const requests = start("", path => {
+  const requests = start("", (path, _, init) => {
     if (path === "goals") return {
       goals: ["s", "ticket", ...Array.from({ length: 8 }, (_, i) => "s" + i)].map(agent => ({ agent, enabled: true, matcher: {} })),
     };
+    if (path === "analytics/sql" && isDaily(sqlRequest(init))) return sqlPage(dailyRows().map(row => ({ ...row, eligible: row.people })));
   });
   await screen.findByLabelText("Goals reached", {}, followup);
-  await waitFor(() => expect(goalSql(requests)).toHaveLength(2), followup);
+  expect(goalSql(requests)).toHaveLength(2);
   expect(dailySql(requests)).toHaveLength(1);
   expect(requests("runs/summary").some(({ params }) => params.has("goalHit") || params.get("groupBy") === "agent")).toBe(false);
   expect(requests("runs/summary").some(({ params }) => params.has("agent"))).toBe(false);
@@ -1070,7 +1079,8 @@ it.each(["goals", "goal window"])("shows only a Goals error when the %s read fai
       return new Response(null, { status: 500 });
     }
   });
-  await screen.findByText("Couldn't load.", {}, followup);
+  // Under these v2 fixtures Handed off can't load either (its filter needs v3), so wait on the Goals card itself.
+  await waitFor(() => expect(card("Goals reached").getByText("Couldn't load.")).toBeTruthy(), followup);
   expectEmptyChart("Goals reached", "–", "Couldn't load.");
   await screen.findByLabelText("Runs", {}, followup);
   expect(status().querySelector('a[href="/console/outcomes"]')).toBeNull();
