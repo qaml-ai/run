@@ -204,6 +204,12 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
       assert.ok(response.ok, route + " " + response.status + " " + run.error?.code);
       return run;
     };
+    const reset = "/v3/sessions/reset-models";
+    assert.equal((await post(reset, { ids: [session.id] })).skips[0].reason, "already_default");
+    await client(session.sessionToken).rejects(403, "forbidden", reset, "POST", { modelDiffers: true });
+    const other = await tenant();
+    assert.deepEqual((await other.api(reset, "POST", { ids: [session.id] })).skips,
+      [{ id: session.id, reason: "session_not_found" }]);
     const events = path + "/events";
     const accept = { accept: "text/event-stream" };
     await rejects(400, "invalid_request", events + "?after=-1", "GET", undefined, accept);
@@ -870,6 +876,44 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
     assert.doesNotMatch(JSON.stringify(single), /fixture-provider-secret|private-deployment/);
     await other.rejects(404, "not_found", detail);
     await owner.rejects(404, "not_found", "/v3/models/camelrun%2Ffast");
+  });
+
+  await t.test("bulk reset distinguishes malformed stored models from account defaults", async () => {
+    const { api, control } = await tenant();
+    const invalid = ["numeric", "nested"];
+    const normal = ["nullable", "omitted", "disabled", "zero"];
+    const ids = new Map<string, string>();
+    for (const slug of [...invalid, ...normal]) {
+      await api("/v3/agents", "POST", { slug });
+      const session = await api("/v3/sessions", "POST", { agent: slug, model: "mock/override" });
+      ids.set(slug, session.id);
+    }
+    await control("legacy-models");
+    for (const dryRun of [true, false]) {
+      const result = await api("/v3/sessions/reset-models", "POST", { modelDiffers: true, dryRun });
+      assert.equal(result.failed, 0);
+      assert.deepEqual(result.skips, invalid.map(slug => ids.get(slug)).sort().map(id => ({ id, reason: "model_required" })));
+      assert.equal(result.wouldSwitch, dryRun ? normal.length : 0);
+      assert.equal(result.switched, dryRun ? 0 : normal.length);
+      for (const [slug, id] of ids) {
+        const session = await api("/v3/sessions/" + id);
+        assert.equal(session.model, dryRun || invalid.includes(slug) ? "mock/override" : "camelrun/default", slug);
+      }
+    }
+  });
+
+  await t.test("a refused model does not stop another session from switching", async () => {
+    const { api } = await tenant();
+    const agent = await api("/v3/agents", "POST", { slug: "bulk", model: "mock/default" });
+    const create = (model: string) => api("/v3/sessions", "POST", { agent: agent.id, model });
+    const deleting = await create("mock/deleting");
+    const refused = await create("mock/refuse-reset");
+    await create("mock/other");
+    const result = await api("/v3/sessions/reset-models", "POST", { modelDiffers: true, agent: agent.id });
+    assert.equal(result.switched, 1);
+    assert.equal(result.failed, 1);
+    assert.deepEqual(result.skips, [{ id: deleting.id, reason: "session_deleting" }]);
+    assert.deepEqual(result.failures, [{ id: refused.id, reason: "model_unavailable" }]);
   });
 
   await t.test("session tokens and legacy scopes retain their boundaries across versions", async () => {

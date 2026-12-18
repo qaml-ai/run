@@ -132,6 +132,13 @@ export interface RequestOptions {
   signal?: AbortSignal;
 }
 
+export type ResetSessionModels = ({ ids: string[]; modelDiffers?: never; agent?: never }
+  | { modelDiffers: true; agent?: string; ids?: never }) & { dryRun?: boolean; cursor?: string };
+export type SessionModelResult = {
+  requested: number; matched: number; switched: number; wouldSwitch: number; skipped: number; failed: number;
+  skips: { id: string; reason: string }[]; failures: { id: string; reason: string }[]; nextCursor: string | null;
+};
+
 /** Opt-in REST client. Resource methods return the original JSON envelopes, including cursors. */
 export class CamelRunV3 {
   readonly baseUrl: string;
@@ -191,6 +198,7 @@ export class CamelRunV3 {
       this.request<{ sessions: SessionListItem[]; total: number; complete: boolean; nextCursor: string | null;
         counts: { total: number; waitingForAnswer: number; lastRunFailed: number };
         failures24h: { runs: number; sessions: number }; scope: JsonObject; coverage: JsonObject }>("list_sessions", { query }),
+    resetModels: (body: ResetSessionModels) => this.request<SessionModelResult>("reset_session_models", { body }),
     get: (session: string) => this.request<Session & JsonObject>("get_session", { params: { session } }),
     delete: (session: string, query?: Query) => this.request<Deletion>("delete_session", { params: { session }, query }),
     deletion: (session: string) => this.request<Deletion>("get_session_deletion", { params: { session } }),

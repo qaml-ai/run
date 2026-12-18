@@ -2,13 +2,13 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { agentBindings } from "./helpers/agent-bindings.ts";
 import { createMcpClient } from "./helpers/mcp-client.ts";
 import { until } from "./helpers/run-report.ts";
 import { startAgentWorker } from "./helpers/test-worker.ts";
 
-test("v3 session search, counts and last run agree with the tenant directory", { timeout: 90_000 }, async t => {
+async function sessionClient(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), "v3-session-reads-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const worker = await startAgentWorker(dir, {
@@ -34,6 +34,11 @@ test("v3 session search, counts and last run agree with the tenant directory", {
     return result;
   }
   const list = (q = "") => api("/v3/sessions?" + q);
+  return { api, list, mcp };
+}
+
+test("v3 session search, counts and last run agree with the tenant directory", { timeout: 90_000 }, async t => {
+  const { api, list, mcp } = await sessionClient(t);
   await api("/v3/agents", "POST", { slug: "support", model: "mock/default", builtins: ["human"] });
   const open = (key: string) => api("/v3/sessions", "POST", { key, agent: "support" });
   const a = await open("case_11");
@@ -177,7 +182,85 @@ test("v3 session search, counts and last run agree with the tenant directory", {
   assert.equal(changed.total, 4);
   assert.equal(changed.counts.total, 3);
 
+  const reset = (body: object, status = 200) => api("/v3/sessions/reset-models", "POST", body, status);
+  for (const body of [{}, { ids: [] }, { ids: [1] }, { ids: [" "] }, { ids: [a.id], agent: "support" },
+    { ids: [a.id], modelDiffers: true }, { modelDiffers: false }, { modelDiffers: true, dryRun: "true" },
+    { modelDiffers: true, extra: true }, { modelDiffers: true, agent: "" }]) await reset(body, 400);
+  await api("/v3/sessions/reset-models?agent=models", "POST", { modelDiffers: true }, 400);
+  const preview = await reset({ modelDiffers: true, agent: "models", dryRun: true });
+  assert.equal(preview.wouldSwitch, 3);
+  assert.equal(preview.switched, 0);
+  assert.equal((await list(differing)).total, 3);
+  const bulk = await mcp.call("reset_session_models", { modelDiffers: true, agent: "models" });
+  assert.equal(bulk.json.switched, 3);
+  assert.equal((await list(differing)).total, 0);
+  assert.equal((await reset({ modelDiffers: true, agent: "models" })).requested, 0);
+  const deleted = first.sessions[0].id;
+  const ids = [a.id, b.id, a.id, deleted, "unknown"];
+  const mixed = await reset({ ids });
+  assert.equal(mixed.requested, 4);
+  assert.equal(mixed.matched, 2);
+  assert.equal(mixed.switched, 1);
+  assert.equal(mixed.skipped, 3);
+  assert.deepEqual(Object.fromEntries(mixed.skips.map((x: any) => [x.id, x.reason])), {
+    [deleted]: "agent_not_found", [b.id]: "session_busy", unknown: "session_not_found",
+  });
+  assert.equal((await reset({ ids: [a.id] })).skips[0].reason, "already_default");
+  const missing = Array.from({ length: 201 }, (_, i) => "unknown-" + i);
+  const chunk = await reset({ ids: missing });
+  assert.equal(chunk.skipped, 200);
+  assert.ok(chunk.nextCursor);
+  assert.equal((await reset({ ids: missing, cursor: chunk.nextCursor })).requested, 1);
+  await api("/v3/agents/models", "PATCH", { model: "camelrun/default" });
+  const all = await reset({ modelDiffers: true });
+  assert.ok(all.switched >= 5);
+  assert.deepEqual((await list("modelDiffers=true")).sessions.map((s: any) => s.id), [b.id]);
+
   await api("/v2/users/customer", "DELETE");
   assert.equal((await list("email=one@example.org")).total, 0);
   assert.equal((await list("personId=customer")).total, 0);
+});
+
+test("the reserved unassigned filter never resolves a legacy definition slug", async t => {
+  const { api, list } = await sessionClient(t);
+  await api("/v2/definitions/unassigned", "PUT", { model: "mock/default" });
+  const { id, agentId } = await api("/v3/sessions", "POST", { agent: "unassigned", model: "mock/other" });
+  const reset = (agent: string) => api("/v3/sessions/reset-models", "POST", { modelDiffers: true, agent });
+  assert.equal((await list("agent=unassigned&modelDiffers=true")).total, 0);
+  assert.equal((await reset("unassigned")).requested, 0);
+  assert.equal((await api("/v3/sessions/" + id)).model, "mock/other");
+  assert.equal((await reset(agentId)).switched, 1);
+  assert.equal((await api("/v3/sessions/" + id)).model, "mock/default");
+});
+
+test("model reset walks a shrinking filter past a busy first-page session", { timeout: 120_000 }, async t => {
+  const { api, list } = await sessionClient(t);
+  const { id: agent } = await api("/v3/agents", "POST", { slug: "paged", builtins: ["human"] });
+  const ids: string[] = [];
+  for (let batch = 0; batch < 34; batch++) {
+    const sessions = await Promise.all(Array.from({ length: 6 }, () =>
+      api("/v3/sessions", "POST", { agent, model: "mock/other" })));
+    ids.push(...sessions.map(s => s.id));
+  }
+  ids.sort();
+  const busy = ids[0]!;
+  const run = await api("/v3/sessions/" + busy + "/runs", "POST", {
+    prompt: 'Choose [CALL:ask_human {"question":"A or B?"}]', wait: true,
+  });
+  assert.equal(run.status, "input_required");
+  const filter = "agent=" + agent + "&modelDiffers=true&order=id&limit=200";
+  const matches = async () => (await list(filter)).sessions.map((s: { id: string }) => s.id);
+  const reset = (cursor?: string) => api("/v3/sessions/reset-models", "POST", { agent, modelDiffers: true, cursor });
+  assert.equal((await list(filter)).total, ids.length);
+  const first = await reset();
+  assert.deepEqual(first.skips, [{ id: busy, reason: "session_busy" }]);
+  assert.equal(first.switched, 199);
+  assert.equal(first.nextCursor, ids[199]);
+  assert.deepEqual(await matches(), [busy, ...ids.slice(200)]);
+  const last = await reset(first.nextCursor);
+  assert.equal(last.switched, 4);
+  assert.equal(last.requested, 4);
+  assert.equal(last.nextCursor, null);
+  assert.deepEqual(await matches(), [busy]);
+  assert.equal((await reset()).switched, 0);
 });

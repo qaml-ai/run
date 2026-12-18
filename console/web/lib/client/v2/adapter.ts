@@ -740,6 +740,7 @@ export const v2Api: ConsoleApi = {
   listIssues, sql, literal, timeFilter, listSteps, isAnalyticsUnavailable,
   listAdmissionEvents, summarizeAdmission,
   listPeople, getPerson, listGoals, getGoal, listEvents, listAgents, getAgent, listSessions, getSession, useSessionIndex,
+  async resetSessionModels() { throw new ApiError(0, "Resetting session models requires v3."); },
   getSessionHistory, listSessionRuns, listPendingInputs, answerInput, cancelRun, sendMessage,
   followSession, listSessionEvents, listSessionSchedules,
   listExperiments, getExperiment, getExperimentResults, getMe, getLimits, getBudget, listModels,

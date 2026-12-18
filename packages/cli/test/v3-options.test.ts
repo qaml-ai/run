@@ -121,6 +121,10 @@ describe("v3 CLI and HTTP", () => {
       ] }] }));
       return;
     }
+    if (path === "/v3/sessions/reset-models") {
+      res.end(JSON.stringify({ switched: 1, nextCursor: JSON.parse(text).cursor ? null : "s2" }));
+      return;
+    }
     if (path === "/v3/sessions") {
       if (req.method === "POST") res.end(JSON.stringify({ id: "s", state: "idle", sessionToken: "hidden" }));
       else res.end(JSON.stringify({
@@ -167,6 +171,20 @@ describe("v3 CLI and HTTP", () => {
     });
     return { code, out: out.join("\n"), err: err.join("\n") };
   }
+
+  it("resets explicit sessions and pages a filtered preview in the POST body", async () => {
+    const args = ["sessions", "reset-models", "--json"];
+    const result = await cli([...args, "--ids", "s1,s2"]);
+    assert.equal(result.code, 0, result.err);
+    assert.equal(JSON.parse(result.out).switched, 1);
+    assert.deepEqual(requests.at(-1)?.body, { ids: ["s1", "s2"] });
+    const preview = await cli([...args, "--agent", "help", "--model-differs", "--dry-run", "--all"]);
+    assert.equal(preview.code, 0, preview.err);
+    const body = { agent: "help", modelDiffers: true, dryRun: true };
+    assert.deepEqual(requests.slice(-2).map(r => [r.method, r.query, r.body]), [
+      ["POST", {}, body], ["POST", {}, { ...body, cursor: "s2" }],
+    ]);
+  });
 
   it("runs the executable with env auth and follows an empty first page without dropping filters or metadata", async () => {
     const before = requests.length;
