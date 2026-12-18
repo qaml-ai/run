@@ -9,7 +9,7 @@ it("sends the MCP server guide and the export page to the docs site", () => {
 
 it("keeps every page on the docs site", () => {
   const pages: DocsPage[] = [
-    "overview", "quickstart", "concepts", "tools", "definitions", "channels", "files", "models-and-keys", "authentication",
+    "overview", "quickstart", "concepts", "tools", "agents", "channels", "files", "models-and-keys", "authentication",
     "pricing", "observability", "events", "production", "limits", "human-input", "mcp-server", "export",
   ];
   for (const page of pages) expect(docsUrl(page)).toBe(`${DOCS}/${page}`);
