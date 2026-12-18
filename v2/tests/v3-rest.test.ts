@@ -5,7 +5,8 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { AGENT_PREFIX, STATUS, UNASSIGNED, UNTITLED_AGENT, sessionStatus, storedErrorCode, v3ErrorCode } from "../worker/src/v3/model.ts";
 import { approvalPrompt } from "../worker/src/lib/approval.ts";
-import { runTitle } from "../worker/src/agent/run-title.ts";
+import { redactSecretPatterns } from "../worker/src/lib/secret-patterns.ts";
+import { emailRunTitle, runTitle } from "../worker/src/agent/run-title.ts";
 import { API_ERROR_CODES } from "../worker/src/lib/error-codes.ts";
 import { project, projectResponse } from "../worker/src/v3/wire.ts";
 import type { TenantDO as FixtureTenant } from "./fixtures/v3-rest-worker.ts";
@@ -53,6 +54,29 @@ test("run titles use only plain prompt text and reject credentials before clippi
     "a".repeat(115) + " Bearer example", "data:image/png;base64,example"]) {
     assert.equal(runTitle(input), null);
   }
+});
+
+test("titles reject channel credentials before clipping and only fall back for empty subjects", () => {
+  const suffix = "A_1-b".repeat(7);
+  for (const value of ["xoxb-", "xoxp-", "xapp-"].map(prefix => prefix + "1234567890-abcdef").concat("123456789:" + suffix)) {
+    assert.equal(runTitle("a".repeat(115) + " " + value), null);
+    assert.equal(runTitle("a".repeat(4095) + " " + value + "x".repeat(500)), null);
+    assert.equal(emailRunTitle(value, "Clean body"), null);
+  }
+  assert.equal(emailRunTitle("\u202e\x00 \u2066", "Clean body"), "Clean body");
+  assert.equal(runTitle(" ".repeat(4210) + "123456789:" + suffix), null);
+  assert.equal(runTitle("<@U123> <#C123|help> Billing help", "slack"), "Billing help");
+  assert.equal(runTitle("@alice Please help", "telegram"), "Please help");
+  for (const kind of ["slack", "telegram"]) {
+    assert.equal(runTitle("Contact me@example.org", kind), null);
+    assert.equal(runTitle("<@U123> 123456789:" + suffix, kind), null);
+  }
+});
+
+test("URL redaction accepts colons in passwords and skips ordinary URLs", () => {
+  assert.equal(redactSecretPatterns("https://user:p:a:ss@host/path"), "[redacted]");
+  assert.equal(redactSecretPatterns("https://host:123/a@b"), "https://host:123/a@b");
+  assert.equal(redactSecretPatterns("https://host" + ":".repeat(4096)), "https://host" + ":".repeat(4096));
 });
 
 test("v3 resource names, lifecycle and error vocabulary", () => {

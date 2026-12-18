@@ -1,3 +1,4 @@
+import { runTitle } from "./agent/run-title.ts";
 import { getAgentStub } from "./agent/shared.ts";
 import { mintChannelId, openSecret, parseChannelTenantId, randomId, sealSecret, vaultKeys } from "./crypto.ts";
 import { languageInput } from "./lib/language.ts";
@@ -814,7 +815,7 @@ export async function testChannel(env: Env, tenantId: string, channelId: string,
   const run = await getAgentStub(env, agentId).startRun({
     admission: "queue",
     prompt: `[Channel test message from the console]\n\n${text}`, actor: "channel:console-test", wait: true,
-  }, { waitForQueued: true });
+  }, { origin: "channel", channelTitle: runTitle(text), waitForQueued: true });
   if (env.CHANNEL_DO) await getChannelStub(env, channelId).recordTest({ runId: run.id, status: run.status, ms: Date.now() - started }).catch(() => {});
   // The run record's own cost, written with its status and its charge: final at completed, failed or cancelled, the
   // cost so far at input_required. Left out (unknown, never $0) if the record carries none.

@@ -516,6 +516,8 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
       await waitFor("note edited", () => callsOf("tg:editMessageText").some(call => String(call.body.chat_id) === String(group) && String(call.body.text).includes("Approved by User9001")));
       await waitFor("the customer's queued message ran after", async () => (await getRun(queued)).status === "completed");
 
+      await checkTitle(queued.runId, "yes");
+
       // The owner approves with a text reply in the thread.
       await pendingApproval(await say(customer, '[CALL:send_channel_message {"text":"REFUND-2 issued"}]'));
       await waitFor("second note", () => notes().length === 2);
@@ -1206,7 +1208,7 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
   });
 
   await t.test("slack: a mention opens a thread with status, the reply lands in it, and thread chatter is context", async () => {
-    await slackEvent(sl.id, { type: "app_mention", channel: "C1", user: "U1", ts: "1700000010.000100", text: "<@UBOT> what's up" });
+    await slackEvent(sl.id, { type: "app_mention", channel: "C1", user: "U1", ts: "1700000010.000100", text: "<@UBOT> <@U123> what's up <#C123>" });
     await waitFor("threaded reply", () => inThread("C1", "1700000010.000100").length > 0 && (callsOf("slack:chat.stopStream").some(call => call.body.channel === "C1") || posts("C1").length > 0));
     assert.ok(callsOf("slack:assistant.threads.setStatus").some(call => call.body.thread_ts === "1700000010.000100"), "progress shown with setStatus");
     await checkTitle(startedId(await events(sl.id)), "what's up");

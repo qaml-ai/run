@@ -1,4 +1,4 @@
-import { runTitle } from "../../agent/run-title.ts";
+import { emailRunTitle } from "../../agent/run-title.ts";
 import type { Email } from "postal-mime";
 import { CHANNEL_CONTRACT, SendError, type ChannelAdapter, type Ctx, type InboundEvent, type Target } from "../contract.ts";
 import { cardToMarkdown, markdownToPlainText } from "../render.ts";
@@ -280,7 +280,7 @@ export const emailAdapter: ChannelAdapter = {
         isBot: false, verified, workspace: domainOf(from),
       },
       mentionsBot: true,
-      runTitle: runTitle(message.subject?.trim() || body),
+      runTitle: emailRunTitle(message.subject, body),
       text,
       files,
       at: Date.now(),

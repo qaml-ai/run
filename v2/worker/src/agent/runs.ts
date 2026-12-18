@@ -673,7 +673,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
   const prompt = String(body.prompt ?? "");
   let title: string | null = null;
   if (cfg.history?.enabled !== false && !hints?.backgroundInputId) {
-    if (hints?.origin === "channel") title = hints.channelTitle ?? null;
+    if (hints?.origin === "channel") title = runTitle(hints.channelTitle);
     else if (!body.origin && (!hints?.origin || hints.origin === "api" || hints.origin === "mcp")) title = runTitle(body.prompt);
   }
   const whileRunning = body.whileRunning === "steer" ? "steer" : "queue";
