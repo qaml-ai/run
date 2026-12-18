@@ -33,17 +33,20 @@ function pageParams(c: C): { limit: number; after?: string } {
   return parseCredentialPageParams({ limit: c.req.query("limit"), cursor: c.req.query("cursor") });
 }
 
+/** v3 accepts role credentials only on write. Both versions use the same store and scopes. */
+export async function putCredentialResponse(c: C, auth: AuthContext, version: "v2" | "v3", createOnly: boolean) {
+  const key = parseCredentialKey(c.req.param("key"));
+  const body = await c.req.json().catch(() => null);
+  if (!body || typeof body !== "object" || Array.isArray(body)) throw new ApiError(400, "invalid_request", "The body must be a JSON object");
+  const input = parseCredentialPut(body as Record<string, unknown>);
+  if (version === "v3" && !input.awsRoleArn) throw new ApiError(400, "invalid_request", "An AWS credential requires awsRoleArn");
+  const { record, created } = await putCredential(ctxOf(c, auth), key, input, actorOf(auth), { createOnly, oauth: auth.kind === "oauth" });
+  return c.json(renderCredential(record), created ? 201 : 200);
+}
+
 export function registerCredentialRoutes(app: Hono<{ Bindings: Env }>, tenantRoute: TenantRouteFn, createOnlyRequested: (r: Request) => boolean): void {
-  app.put("/v2/credentials/:key", tenantRoute(WRITE, async (c, auth) => {
-    const key = parseCredentialKey(c.req.param("key"));
-    const body = await c.req.json().catch(() => {
-      throw new ApiError(400, "invalid_request", "The body must be JSON: { value?, envName?, allowedHosts?, inject?, description?, metadata? }");
-    });
-    if (!body || typeof body !== "object" || Array.isArray(body)) throw new ApiError(400, "invalid_request", "The body must be a JSON object");
-    const input = parseCredentialPut(body as Record<string, unknown>);
-    const { record, created } = await putCredential(ctxOf(c, auth), key, input, actorOf(auth), { createOnly: createOnlyRequested(c.req.raw), oauth: auth.kind === "oauth" });
-    return c.json(renderCredential(record), created ? 201 : 200);
-  }));
+  app.put("/v2/credentials/:key", tenantRoute(WRITE, (c, auth) =>
+    putCredentialResponse(c, auth, "v2", createOnlyRequested(c.req.raw))));
 
   app.get("/v2/credentials", tenantRoute(READ, async (c, auth) => {
     const page = await listCredentials(ctxOf(c, auth), pageParams(c));

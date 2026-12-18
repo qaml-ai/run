@@ -5,7 +5,8 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { AGENT_PREFIX, STATUS, UNASSIGNED, UNTITLED_AGENT, sessionStatus, storedErrorCode, v3ErrorCode } from "../worker/src/v3/model.ts";
 import { approvalPerson, approvalPrompt } from "../worker/src/lib/approval.ts";
-import { runTitle } from "../worker/src/agent/run-title.ts";
+import { redactSecretPatterns } from "../worker/src/lib/secret-patterns.ts";
+import { emailRunTitle, runTitle } from "../worker/src/agent/run-title.ts";
 import { API_ERROR_CODES } from "../worker/src/lib/error-codes.ts";
 import { project, projectResponse } from "../worker/src/v3/wire.ts";
 import type { TenantDO as FixtureTenant } from "./fixtures/v3-rest-worker.ts";
@@ -59,11 +60,103 @@ test("approval summaries stay on one line without altering tool arguments", () =
 
 test("run titles use only plain prompt text and reject credentials before clipping", () => {
   assert.equal(runTitle("  Hello\n \tworld  "), "Hello world");
+  assert.equal(runTitle("Pay\u202e\x85now\u2069"), "Pay now");
   assert.equal(runTitle("a".repeat(119) + "🌵more"), "a".repeat(119) + "🌵");
   for (const input of [undefined, "  ", { text: "tool result" }, ["file"], "password=example",
     "a".repeat(115) + " Bearer example", "data:image/png;base64,example"]) {
     assert.equal(runTitle(input), null);
   }
+});
+
+test("titles reject channel credentials before clipping and only fall back for empty subjects", () => {
+  const suffix = "A_1-b".repeat(7);
+  for (const value of ["xoxb-", "xoxp-", "xoxe-", "xapp-"].map(prefix => prefix + "1234567890-abcdef").concat("123456789:" + suffix)) {
+    assert.equal(runTitle("a".repeat(115) + " " + value), null);
+    assert.equal(runTitle("a".repeat(4095) + " " + value + "x".repeat(500)), null);
+    assert.equal(emailRunTitle(value, "Clean body"), null);
+  }
+  assert.equal(emailRunTitle("\u202e\x00 \u2066", "Clean body"), "Clean body");
+  assert.equal(runTitle(" ".repeat(4210) + "123456789:" + suffix), null);
+  assert.equal(runTitle("<@U123> <#C123|help> Billing help", "slack"), "Billing help");
+  assert.equal(runTitle("@alice Please help", "telegram"), "Please help");
+  for (const kind of ["slack", "telegram"]) {
+    assert.equal(runTitle("Contact me@example.org", kind), null);
+    assert.equal(runTitle("<@U123> 123456789:" + suffix, kind), null);
+  }
+});
+
+test("titles suppress copied pairing commands and links even without a channel hint", () => {
+  const code = "0123456789abcdef01";
+  const link = `https://t.me/supportbot?start=${code}`;
+  for (const channel of [undefined, "telegram", "slack", "http", "email", "console-test"]) {
+    for (const message of [
+      link, `<${link}|Pair here>`, `tg://resolve?domain=supportbot&start=${code}`,
+      `t.me/supportbot/app?startapp=${code}`, `?subject=pair%20${code}`,
+      `hello\npair ${code}`, `Re: pair ${code}`, `PaIr\n${code}\nhello`,
+      `Subject: Fwd: > /start ${code}`, `> pair\n> ${code}`, `"/pair ${code}"`,
+      `/start@supportbot ${code}`, "a".repeat(110) + " pair " + code,
+    ]) assert.equal(runTitle(message, channel), null);
+    for (const message of ["start onboarding", "Pair bluetooth"]) assert.equal(runTitle(message, channel), message);
+  }
+  assert.equal(emailRunTitle("Re: pair " + code, "Clean reply"), null);
+  assert.equal(emailRunTitle("", "Reply\n> " + link), null);
+});
+
+test("titles suppress standalone, labeled, quoted and URL-encoded pairing codes across sources", () => {
+  const code = "0123456789abcdef01";
+  const link = `https://t.me/supportbot?start=${code}`;
+  for (const message of [
+    code, code.toUpperCase(), `Pairing code: ${code}`, JSON.stringify({ pairingCode: code }),
+    `%3D${code}%26`, encodeURIComponent(link), link.replace(/./g, c => "%" + c.charCodeAt(0).toString(16)),
+    `bad %ZZ then pair%20${code}`, `&gt; pair &gt; ${code}`, `“${code}”`, `_${code}_`,
+    `pair - ${code}`, `pair(${code})`, "x".repeat(115) + " " + code,
+  ]) {
+    for (const channel of [undefined, "telegram", "slack", "http", "email", "console-test"]) {
+      assert.equal(runTitle(message, channel), null);
+    }
+    assert.equal(emailRunTitle(message, "Clean reply"), null);
+  }
+  for (const ordinary of ["start onboarding", "Pair bluetooth", code.slice(1), "a" + code, code + "f", "%61".repeat(19)]) {
+    assert.equal(runTitle(ordinary), ordinary);
+  }
+});
+
+test("titles never use a partial credential scan", () => {
+  for (const length of [4300, 9000]) {
+    const part = "a".repeat(length);
+    for (const input of [`https://user:${part}@example.org`, `eyJ${part}.payload.signature`, `Bearer${" ".repeat(length)}value`]) {
+      assert.equal(runTitle(input), null);
+      assert.equal(emailRunTitle(input, "Clean body"), null);
+    }
+  }
+  const spaces = " ".repeat(4300);
+  assert.equal(runTitle("Invoice question" + spaces + "details"), "Invoice question details");
+  assert.equal(emailRunTitle(spaces, "Clean body"), "Clean body");
+  assert.equal(runTitle("a".repeat(65_536)), "a".repeat(120));
+  assert.equal(runTitle("a".repeat(65_537)), null);
+  assert.equal(runTitle("a".repeat(65_520) + " password=demo"), null);
+});
+
+test("channel titles survive AgentDO validation and distinguish bot credentials from ordinary text", () => {
+  const digest = "a".repeat(64);
+  for (const text of ["TaxApp-2026", "Check sha256:" + digest]) assert.equal(runTitle(text), text);
+  assert.equal(runTitle("https://api.telegram.org/bot123456:" + digest + "/getMe"), null);
+  for (const [channel, message, expected] of [
+    ["slack", "<@U123|> Check <#C123|> billing", "Check billing"],
+    ["slack", "Basic <@U123> plan", null],
+    ["telegram", "@alice, please help", "please help"],
+    ["telegram", "https://user:pass@alice.example", null],
+  ] as const) {
+    const title = runTitle(message, channel);
+    assert.equal(title, expected);
+    assert.equal(runTitle(title), title);
+  }
+});
+
+test("URL redaction accepts colons in passwords and skips ordinary URLs", () => {
+  assert.equal(redactSecretPatterns("https://user:p:a:ss@host/path"), "[redacted]");
+  assert.equal(redactSecretPatterns("https://host:123/a@b"), "https://host:123/a@b");
+  assert.equal(redactSecretPatterns("https://host" + ":".repeat(4096)), "https://host" + ":".repeat(4096));
 });
 
 test("v3 resource names, lifecycle and error vocabulary", () => {
@@ -308,6 +401,8 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
     const indexed = await until(() => v3.runs.list({ agentId: agent.id }),
       page => page.runs.some(row => row.id === run.id && row.status === "completed"), "SDK indexed run");
     assert.equal(indexed.runs[0].runId, run.id);
+    assert.equal(detail.title, "Hello");
+    assert.equal(indexed.runs[0].title, detail.title);
     assert.equal(indexed.runs[0].activeMs, run.usage.activeMs);
     assert.equal((await v3.runs.listForSession(session.id)).runs[0].runId, run.id);
     assert.equal(run.status, "completed");
@@ -742,6 +837,17 @@ test("v2 and v3 share a tenant, durable sessions and run data", { timeout: 90_00
       assert.equal(result.agentId, session.agentId);
       await client(session.sessionToken).rejects(404, "run_not_found", path);
     }
+  });
+
+  await t.test("copied pairing JSON is untitled in both the tenant index and session", async () => {
+    const { api } = await tenant();
+    await api("/v3/sessions", "POST", { key: "pairing", model: "mock/default" });
+    const path = "/v3/sessions/pairing/runs";
+    const run = await api(path, "POST", { prompt: JSON.stringify({ pairingCode: "0123456789abcdef01" }), wait: true });
+    const page = await until(() => api("/v3/runs"), p => p.runs.length === 1, "pairing run indexed");
+    assert.equal(page.runs[0].title, null);
+    assert.equal((await api(path)).runs[0].title, null);
+    assert.equal((await api("/v3/runs/" + run.id)).title, null);
   });
 
   await t.test("history opt-out keeps titles out of local and tenant rows", async () => {

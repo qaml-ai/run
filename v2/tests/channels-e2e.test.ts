@@ -228,6 +228,17 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
   }, auth));
   const events = async (channelId: string) => (await json(await request(`/v2/channels/${channelId}/events?limit=500`, "GET", undefined, auth)));
 
+  const checkTitle = async (runId: string, title: string | null) => {
+    const get = async (path: string) => json(await request(path, "GET", undefined, auth));
+    const row = await waitFor("channel run indexed", async () =>
+      (await get("/v3/runs?limit=100")).runs.find((run: any) => run.id === runId));
+    assert.equal(row.title, title);
+    assert.equal((await get("/v3/runs/" + runId)).title, title);
+    const session = await get("/v3/sessions/" + row.sessionId + "/runs");
+    assert.equal(session.runs.find((run: any) => run.id === runId)?.title, title);
+  };
+  const startedId = (log: any) => log.events.find((e: any) => e.outcome === "run_started").detail.split(":")[0];
+
   let updateId = 1000;
   const tgUpdate = async (channelId: string, secret: string, update: Record<string, unknown>, id = ++updateId) =>
     request(`/v2/channels/${channelId}/inbound`, "POST", { update_id: id, ...update }, { "x-telegram-bot-api-secret-token": secret });
@@ -268,7 +279,7 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
       assert.equal(tg.credentials.botToken, "123456:…QQQ".replace("QQQ", TG_TOKEN.slice(-4)));
       assert.ok(!JSON.stringify(tg).includes(TG_TOKEN), "the token never comes back");
       assert.equal(tg.webhookUrl, `https://run.example/v2/channels/${tg.id}/inbound`);
-      assert.match(tg.pairUrl, /^https:\/\/t\.me\/camel_test_bot\?start=[A-Za-z0-9_-]+$/);
+      assert.match(tg.pairUrl, /^https:\/\/t\.me\/camel_test_bot\?start=[a-f0-9]{18}$/);
       const setWebhook = callsOf("tg:setWebhook").find(call => call.body.url === tg.webhookUrl)!;
       assert.equal(setWebhook.body.url, tg.webhookUrl);
       tgSecret = setWebhook.body.secret_token;
@@ -297,8 +308,34 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
       await new Promise(resolve => setTimeout(resolve, 1500));
       assert.equal(sentTexts(42).filter(text => text.includes("hello agent")).length, 1, "one turn per update_id");
       const log = await events(tg.id);
+      await checkTitle(startedId(log), "hello agent");
       assert.ok(log.events.some((e: any) => e.outcome === "duplicate" && e.eventId === `tg:${id}`));
       assert.ok(log.events.every((e: any) => !String(e.detail ?? "").includes("hello agent")), "the event log never holds bodies");
+    });
+
+    await t.test("telegram: an explicit null title never falls back to the cleaned prompt", async () => {
+      const id = ++updateId;
+      await tgUpdate(tg.id, tgSecret, tgText(42, 42, "https://user:pass@camel_test_bot.example"), id);
+      const started = await waitFor("Telegram URL run", async () => (await events(tg.id)).events.find(
+        (e: any) => e.outcome === "run_started" && e.eventId === `tg:${id}`));
+      await checkTitle(started.detail.split(":")[0], null);
+    });
+
+    await t.test("telegram: an authorized sender's unmatched pairing attempt starts an untitled run", async () => {
+      const id = ++updateId;
+      await tgUpdate(tg.id, tgSecret, tgText(42, 42, "/start@camel_test_bot 0123456789abcdef01"), id);
+      const started = await waitFor("unmatched Telegram pairing run", async () => (await events(tg.id)).events.find(
+        (e: any) => e.outcome === "run_started" && e.eventId === `tg:${id}`));
+      assert.ok((await events(tg.id)).events.some((e: any) => e.outcome === "no_match" && e.eventId === `tg:${id}`));
+      await checkTitle(started.detail.split(":")[0], null);
+    });
+
+    await t.test("telegram: ordinary start requests keep their title", async () => {
+      const id = ++updateId;
+      await tgUpdate(tg.id, tgSecret, tgText(42, 42, "start onboarding"), id);
+      const started = await waitFor("ordinary Telegram run", async () => (await events(tg.id)).events.find(
+        (e: any) => e.outcome === "run_started" && e.eventId === `tg:${id}`));
+      await checkTitle(started.detail.split(":")[0], "start onboarding");
     });
 
     await t.test("telegram: ask_human renders buttons only the asker can answer, and the answer resumes the run", async () => {
@@ -508,6 +545,8 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
       assert.deepEqual((await getRun(first)).inputs[0].prompt.person, first.person, "the approver is not the requester");
       await waitFor("note edited", () => callsOf("tg:editMessageText").some(call => String(call.body.chat_id) === String(group) && String(call.body.text).includes("Approved by User9001")));
       await waitFor("the customer's queued message ran after", async () => (await getRun(queued)).status === "completed");
+
+      await checkTitle(queued.runId, "yes");
 
       // The owner approves with a text reply in the thread.
       await pendingApproval(await say(customer, '[CALL:send_channel_message {"text":"REFUND-2 issued"}]'));
@@ -1007,6 +1046,7 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
       assert.ok(real.status < 500);
       await waitFor("email reply sent", async () => (await events(email.id)).events.some((e: any) => e.type === "outbound" && e.outcome === "sent"), 20_000);
       const log = await events(email.id);
+      await checkTitle(startedId(log), "Invoice question");
       assert.deepEqual(log.events.find((e: any) => e.outcome === "access_denied")?.sender, { id: sender });
       const started = log.events.find((e: any) => e.outcome === "run_started");
       assert.deepEqual(started?.sender, { id: sender, name: "Fixture Sender" });
@@ -1037,6 +1077,14 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
           return detail.result as { messageId: string; text: string };
         }));
       };
+      const pairId = "unmatched@example.com";
+      await write(pairId, "pair 0123456789abcdef01", "Hello");
+      const eventId = `mail:${email.address}:${pairId}`;
+      const unpaired = await waitFor("unmatched email pairing run", async () => (await events(email.id)).events.find(
+        (e: any) => e.outcome === "run_started" && e.eventId === eventId));
+      assert.ok((await events(email.id)).events.some((e: any) => e.outcome === "no_match" && e.eventId === eventId));
+      await checkTitle(unpaired.detail.split(":")[0], null);
+
       const root = "approval@example.com";
       await write(root, "Approval needed", '[CALL:send_channel_message {"text":"Email approved"}]');
       const card = await waitFor("emailed approval card", async () => (await sent()).find(m => m.text.includes("Reply yes or no.")));
@@ -1107,6 +1155,16 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
       assert.ok(out.runId);
     });
 
+    await t.test("email: history opt-out suppresses the subject and body on v3 reads", async () => {
+      const channel = await json(await request("/v2/channels", "POST", {
+        kind: "email", agentConfig: { history: { enabled: false } },
+      }, auth), 201);
+      const run = await json(await request(`/v2/channels/${channel.id}/inbound`, "POST", {
+        subject: "Private invoice", text: "Private question",
+      }, auth), 202);
+      await checkTitle(run.runId, null);
+    });
+
     await t.test("http: legacy webhook channels keep their behaviour on the core; end users get their own agents and streams", async () => {
       const legacy = await json(await request("/v2/channels", "POST", { kind: "http", agentConfig: { keyScope: "channel-keys" } }, auth), 201);
       assert.equal(legacy.adapter, undefined, "a plain http channel stays the legacy shape");
@@ -1120,6 +1178,10 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
       assert.equal(page.agents[0].keyScope, "channel-keys");
       const dup = await json(await request(`/v2/channels/${legacy.id}/inbound`, "POST", { text: "legacy hello" }, { "idempotency-key": "k1" }), 202);
       assert.equal(dup.duplicate, true);
+      const copied = await json(await request(`/v2/channels/${legacy.id}/inbound`, "POST", {
+        text: "Please check https://t.me/supportbot?start=0123456789abcdef01",
+      }), 202);
+      await checkTitle(copied.runId, null);
       const embed = await json(await request("/v2/channels", "POST", { kind: "http", definition: "asker", scope: "user" }, auth), 201);
       assert.equal(embed.adapter, "http");
       // Without a secret the channel takes only the tenant's API key: a bare request starts nothing.
@@ -1131,6 +1193,7 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
       const a = await json(await request(`/v2/channels/${embed.id}/inbound`, "POST", { text: "from a", endUser: "user-a" }, auth), 202);
       const b = await json(await request(`/v2/channels/${embed.id}/inbound`, "POST", { text: "from b", endUser: "user-b" }, auth), 202);
       assert.notEqual(a.agentKey, b.agentKey);
+      await checkTitle(a.runId, "from a");
       const chan = embed.id.replace(/[^a-zA-Z0-9_-]/g, "_");
       // End user ids that differ only in punctuation, or past 62 characters, get agents of their own.
       const dotted = await json(await request(`/v2/channels/${embed.id}/inbound`, "POST", { text: "from a.b", endUser: "a.b" }, auth), 202);
@@ -1229,9 +1292,10 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
   });
 
   await t.test("slack: a mention opens a thread with status, the reply lands in it, and thread chatter is context", async () => {
-    await slackEvent(sl.id, { type: "app_mention", channel: "C1", user: "U1", ts: "1700000010.000100", text: "<@UBOT> what's up" });
+    await slackEvent(sl.id, { type: "app_mention", channel: "C1", user: "U1", ts: "1700000010.000100", text: "<@UBOT> <@U123> what's up <#C123>" });
     await waitFor("threaded reply", () => inThread("C1", "1700000010.000100").length > 0 && (callsOf("slack:chat.stopStream").some(call => call.body.channel === "C1") || posts("C1").length > 0));
     assert.ok(callsOf("slack:assistant.threads.setStatus").some(call => call.body.thread_ts === "1700000010.000100"), "progress shown with setStatus");
+    await checkTitle(startedId(await events(sl.id)), "what's up");
     const before = posts("C1").length + callsOf("slack:chat.startStream").length;
     await slackEvent(sl.id, { type: "message", channel: "C1", user: "U2", ts: "1700000011.000100", thread_ts: "1700000010.000100", text: "FYI the build is green" });
     await waitFor("context note", async () => (await events(sl.id)).events.some((e: any) => e.outcome === "context_note"));

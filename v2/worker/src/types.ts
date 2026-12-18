@@ -1044,6 +1044,8 @@ export interface StartRunHints {
   waitOnlyForSteer?: boolean;
   /** Claim this client input atomically with its result turn. Only set by the agent itself. */
   backgroundInputId?: string;
+  /** Sanitized by runTitle before channel framing. Never derive it from the framed prompt. */
+  channelTitle?: string | null;
   /** Deferred rollout compatibility. New AgentDOs always wait for queued runs when wait is true. */
   waitForQueued?: boolean;
   origin?: import("./admission-events.ts").AdmissionOrigin;

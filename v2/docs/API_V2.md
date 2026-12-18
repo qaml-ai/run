@@ -467,8 +467,13 @@ credential's `allowedHosts`, and only in the parts of the request its `inject` a
 
 - `PUT /v2/credentials/:key` creates or updates a credential.
   - The key matches `^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`. `If-None-Match: *` makes the request create-only (`409 credential_exists`).
-  - Body: `{ value?, envName?, allowedHosts?, inject?, description?, metadata? }`. Unknown fields are a 400.
-  - A new key needs `value`, `envName` and `allowedHosts`; without `value` the answer is `400 credential_value_required`.
+  - Body: `{ value?, awsRoleArn?, envName?, allowedHosts?, inject?, description?, metadata? }`. Unknown fields are a 400.
+  - A new key needs `envName`, `allowedHosts` and exactly one of `value` or `awsRoleArn`. Omitting both gives `400 credential_value_required`.
+  - `awsRoleArn` selects [AWS web identity and SigV4](../../docs/guides/aws-role-credentials.md). The ARN is immutable.
+    Use exact CloudTrail, GuardDuty, CloudWatch (monitoring) or S3 hosts. Omit `inject`, `value` and git helpers.
+    Reads add `awsRoleArn` and `awsOidc: { issuer, audience, subject }` and return `inject: []`.
+    Only tenant API keys can edit a role's hosts. The sandbox uses its placeholder as an SDK access key ID
+    with a dummy secret or sends it as a bearer value. Signed AWS errors return the status with an empty body.
   - On an existing key, the PUT changes only the fields it names. A `value` rotates the credential. The answer is 201 on create and 200 otherwise.
   - OAuth requests that change `allowedHosts` or `inject` must include a replacement `value` in the same PUT.
 - `GET /v2/credentials?limit=&cursor=` lists credentials (`{ credentials, next }`).
@@ -525,13 +530,13 @@ credential's `allowedHosts`, and only in the parts of the request its `inject` a
 - **Never substituted:** plain HTTP, an IP address, a port other than 443, a URL with userinfo, the URL path, or an encoding of the placeholder. This holds whatever the VM's network policy says.
 - **Host first:** a host the credential does not allow gets the placeholder as it is, even when the credential is deleted (its hosts are kept as a tombstone).
 - **Failure:** on an allowed host, a deleted or undecryptable credential fails the request with a 502 naming the variable. The request is not sent.
-- **Responses:** passed on unmodified (status, headers and body), as in Claude Managed Agents. Nothing is masked: an upstream that echoes the value (in a body, a header or a redirect's `Location`) puts it in the sandbox. The sandbox's `Accept-Encoding` is sent as it is. The boundary is the credential's allowed hosts and injection locations.
+- **Responses for stored values:** passed on unmodified (status, headers and body), as in Claude Managed Agents. Nothing is masked: an upstream that echoes the value (in a body, a header or a redirect's `Location`) puts it in the sandbox. The sandbox's `Accept-Encoding` is sent as it is. The boundary is the credential's allowed hosts and injection locations.
 - **Pre-scan:** a request whose headers, query and body (up to 8 MiB) hold no placeholder skips the credential lookup.
 - **Usage:** each use is an Analytics Engine point (`credential_injection`: key, method, location, result, and the host or `<disallowed>`). It never holds a value or a query string.
 
 **Not covered** (no substitution possible):
 - SSH, database wire protocols and raw TCP;
-- client-side signing: AWS SigV4, HMAC request signing, GCP service-account JWTs, OAuth2 client credentials, mTLS.
+- client-side signing with a stored secret, including arbitrary HMAC signing, GCP service-account JWTs, OAuth2 client credentials, mTLS.
 
 Run-scope credentials and `attachedTo` are deferred until live bindings exist.
 

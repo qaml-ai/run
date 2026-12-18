@@ -39,6 +39,16 @@ def test_approval_person(api):
         assert client.list_inputs("review")["runs"][0]["inputs"][0]["prompt"] == prompt
 
 
+def test_aws_role_credential(api):
+    api.add("PUT", "/v3/credentials/monitor", json_response({"key": "monitor"}, 201))
+    arn = "arn:aws:iam::123456789012:role/Monitor"
+    hosts = ["cloudtrail.us-east-1.amazonaws.com"]
+    with httpx.Client(transport=httpx.MockTransport(api.handler)) as http:
+        client = CamelRun(API_KEY, BASE_URL, http_client=http)
+        client.put_credential("monitor", aws_role_arn=arn, env_name="AWS_ACCESS_KEY_ID", allowed_hosts=hosts)
+        assert api.body(api.requests[-1]) == {"awsRoleArn": arn, "envName": "AWS_ACCESS_KEY_ID", "allowedHosts": hosts}
+
+
 def test_model_id(api):
     api.add("GET", "/v3/models/mock/default", json_response({"id": "mock/default"}))
     with httpx.Client(transport=httpx.MockTransport(api.handler)) as http:

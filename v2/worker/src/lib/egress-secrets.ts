@@ -134,6 +134,7 @@ export type EgressCredentialState =
       networking: CredentialNetworking;
       injection: InjectionLocation;
       open(): Promise<string>;
+      sign?: (request: Request, body: Uint8Array | null) => Promise<Request>;
       /** Optional per-request check (e.g. read-only GitHub clones refusing push/API writes); returns reason to deny or null. */
       requestAllowed?: (request: Request, url: URL) => string | null;
     }
@@ -588,7 +589,7 @@ async function readUpTo(body: ReadableStream<Uint8Array>, max: number): Promise<
 }
 
 /** Where a placeholder was found in a request. */
-export type EgressLocation = "header" | "basic" | "query" | "body";
+export type EgressLocation = "sigv4" | "header" | "basic" | "query" | "body";
 
 /** One credential use on a request (usage analytics; never a value). `host_not_allowed`: its placeholder was sent as it is. */
 export interface EgressUsage {
@@ -707,6 +708,22 @@ export async function substituteEgressRequest(
   const used = (binding: EgressSecretBinding, location: EgressLocation, result: EgressUsage["result"]) => {
     if (!usage.some((u) => u.binding === binding && u.location === location)) usage.push({ binding, location, result });
   };
+  // Signing authenticates the complete wire request. Do not mix it with substitution
+  // (or let another binding rewrite the signed headers, query or payload afterwards).
+  for (const b of inHeaders) {
+    const s = stateOf(b);
+    if (!s.ok || !s.sign || !hostAllowed(s) || !request.headers.get("authorization")?.includes(b.placeholder)) continue;
+    if (streamed || wanted.length !== 1) {
+      return egressSubstitutionFailed(new EgressSubstitutionError(b, "AWS signing requires one credential and a buffered body"));
+    }
+    try {
+      const signed = await s.sign(request, buffered);
+      used(b, "sigv4", "injected");
+      return { request: signed, usage };
+    } catch {
+      return egressSubstitutionFailed(new EgressSubstitutionError(b, "AWS signing failed. Check the request, role and OIDC trust policy"));
+    }
+  }
   const opened = new Map<string, string>();
   const secretFor = async (b: EgressSecretBinding, s: Extract<EgressCredentialState, { ok: true }>): Promise<string> => {
     let v = opened.get(b.placeholder);

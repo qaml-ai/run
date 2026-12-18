@@ -66,6 +66,10 @@ export function optionHelp(op: V3Operation) {
     "Raw webhook bodies supplied through --data or --config bypass this confirmation.",
   );
   if (op === "replace_agent") lines.push("Replacing defaults clears omitted settings. Use agents update for a partial change.");
+  if (op === "put_credential") lines.push(
+    "Supply --aws-role-arn and confirm with --yes. Never pass AWS keys.",
+    "On create, supply --env-name and --allowed-hosts with exact regional AWS hosts.",
+  );
   return lines;
 }
 

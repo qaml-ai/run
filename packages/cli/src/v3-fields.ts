@@ -45,6 +45,7 @@ export const fields: Partial<Record<string, Fields>> = {
   query_sql: { sql: "text", limit: "integer", schemaVersion: "text" },
   create_webhook: { url: "text", events: "list", schemaVersion: "text" },
   update_webhook: { url: "text", events: "list", enabled: "boolean" },
+  put_credential: { awsRoleArn: "text", envName: "text", allowedHosts: "list", description: "text", metadata: "json" },
   create_agent: { slug: "text", name: "text", ...defaults },
   update_agent: { name: "text", ...defaults },
   replace_agent: { name: "text", ...defaults },

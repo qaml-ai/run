@@ -75,6 +75,17 @@ Use `--yes` for deletes and when setting `--webhook-url` or `--events`.
 Webhook changes supplied only through `--data` or `--config` bypass this
 confirmation. The CLI omits session tokens and generated webhook signing secrets.
 
+**AWS roles.** Configure a role without supplying AWS keys. Use the returned
+`awsOidc` fields for the IAM trust policy, then attach the credential to the
+agent for new sessions. The `--credentials` list replaces existing references.
+
+```sh
+camelrun v3 credentials put monitor --aws-role-arn arn:aws:iam::123456789012:role/Monitor \
+  --env-name AWS_ACCESS_KEY_ID --allowed-hosts cloudtrail.us-east-1.amazonaws.com --yes
+camelrun v3 credentials get monitor --json
+camelrun v3 agents update monitor-agent --credentials '["monitor"]'
+```
+
 **Handoffs.** On agent create, update or replace and on session creation,
 `--handoff-tools transfer_to_support,escalate` tags existing tools.
 Use `--handoff-tools '[]'` to clear the list. Filter `runs list` or `runs summary`

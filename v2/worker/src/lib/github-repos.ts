@@ -310,7 +310,7 @@ export async function resolveGitHubTokens(
     if (typeof t.credential_id === "string") {
       const c = refs.get(t.credential_id) ?? null;
       // Gone: GitHub's hosts get a failed request; any other host gets the placeholder as it is (its hosts are known).
-      if (!c || c.id !== t.credential_id) {
+      if (!c?.sealed || c.id !== t.credential_id) {
         return out.set(b.placeholder, { ok: false, reason: `credential '${t.credential_key ?? t.credential_id}' was deleted`, networking: { type: "limited", allowed_hosts: [...GITHUB_TOKEN_HOSTS] } });
       }
       // Only github.com and api.github.com, in the Authorization header, and only those of them the credential allows.

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, generateKeyPairSync } from "node:crypto";
 import { test } from "node:test";
 import { fields as cliFields } from "../../packages/cli/src/v3-fields.ts";
 import { approveConsent, mcpPost, ORIGIN, pkce, readMcp, registerConsentRequest, startOnboardingStack, teamBrowser, tokenRequest } from "./helpers/onboarding.ts";
@@ -16,7 +16,10 @@ function inputTypes(schema: unknown): string[] {
 }
 
 test("hosted MCP separates the v3 agent and session catalog from v2", async (t) => {
-  const stack = await startOnboardingStack(t);
+  const signer = generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey.export({ format: "jwk" });
+  const stack = await startOnboardingStack(t, { vars: {
+    WAG_SIGNING_PRIVATE_JWK: JSON.stringify({ ...signer, kid: "test" }), WAG_ISSUER_BASE_URL: "https://run.example.test/v2",
+  } });
   const browser = teamBrowser(stack);
   assert.equal((await browser.password("signup", "mcp-v3@example.org")).status, 201);
   const minted = await browser.call("/console/v2/tokens", { name: "catalog" });
@@ -29,12 +32,12 @@ test("hosted MCP separates the v3 agent and session catalog from v2", async (t) 
   const call = async (name: string, args: Record<string, unknown>, bearer = token) =>
     parseMcpToolResult(await readMcp(await rpc("/v3/mcp", "tools/call", { name, arguments: args }, bearer)));
 
-  // Full tools/list snapshots from 9373b46d2, including order, schemas, annotations and descriptions.
+  // Full tools/list snapshots, including order, schemas, annotations and descriptions.
   for (const path of ["/mcp", "/v2/mcp"]) {
     const list = await tools(path);
     assert.equal(list.length, 112);
     assert.equal(createHash("sha256").update(JSON.stringify(list)).digest("hex"),
-      "6440e51998edb859dace42e0560a3a9cee806b04b046dc07877b8eefa9d0bc95", path);
+      "16ee1b893b09434c6a2cffb1271b6c7cd47b6978b91bcd2e192da7cba71c09c3", path);
   }
   const catalog = await tools("/v3/mcp");
   assert.deepEqual(catalog.map(tool => tool.name).sort(), Object.keys(v3Routes).sort());
@@ -47,7 +50,7 @@ test("hosted MCP separates the v3 agent and session catalog from v2", async (t) 
     const fields = tool.inputSchema.properties;
     for (const [field, schema] of Object.entries(fields)) {
       if (params.has(field)) continue; // Required positionals in the CLI.
-      if (field === "confirm" && ["create_webhook", "update_webhook", "delete_webhook"].includes(name)) continue; // --yes
+      if (field === "confirm" && ["create_webhook", "update_webhook", "delete_webhook", "put_credential", "delete_credential"].includes(name)) continue; // --yes
       if (name === "get_run" && field === "by") continue; // Flat REST lookups discard by. Use sessions get-run.
       const kind = cliFields[name]?.[field];
       const label = `Missing or incompatible CLI flag for ${name}.${field}`;
@@ -206,6 +209,9 @@ test("hosted MCP separates the v3 agent and session catalog from v2", async (t) 
     const summary = await call("summarize_runs", { ...filter, groupBy: "session" }, oauth);
     assert.equal(summary.json.groups[0].sessionKey, "help");
   }
+  const pasted = await call("send_message", { session: "help", prompt: "0123456789abcdef01", wait: true }, oauth);
+  assert.equal(pasted.json.status, "completed", pasted.json.error?.code);
+  assert.equal((await call("get_run", { runId: pasted.json.id }, oauth)).json.title, null);
   const oauthFork = await call("fork_session", { session: "help", key: "oauth-copy", forkRepo: false }, oauth);
   assert.equal(oauthFork.isError, false, oauthFork.json.error?.code);
   assert.ok(!oauthFork.text.includes("agt_tok_"));
@@ -228,6 +234,32 @@ test("hosted MCP separates the v3 agent and session catalog from v2", async (t) 
     await forbidden(name, {});
   }
   await forbidden("create_webhook", { confirm: true, url: "https://hooks.example.org/team" });
+  const aws = {
+    key: "monitor", awsRoleArn: "arn:aws:iam::123456789012:role/Monitor",
+    envName: "AWS_ACCESS_KEY_ID", allowedHosts: ["cloudtrail.us-east-1.amazonaws.com"],
+  };
+  await forbidden("put_credential", { ...aws, confirm: true });
+  await forbidden("get_credential", { key: aws.key });
+  await forbidden("delete_credential", { key: aws.key, confirm: true });
+  assert.equal((await call("put_credential", aws, writer)).isError, true);
+  assert.equal((await call("put_credential", { ...aws, confirm: true, value: "invalid" }, writer)).isError, true);
+  const role = await call("put_credential", { ...aws, confirm: true }, writer);
+  assert.equal(role.isError, false, role.json.error?.code);
+  assert.equal(role.json.awsRoleArn, aws.awsRoleArn);
+  assert.equal(role.json.awsOidc.audience, "sts.amazonaws.com");
+  assert.ok(role.json.awsOidc.subject && role.json.awsOidc.issuer);
+  assert.ok(!("value" in role.json || "sealed" in role.json));
+  assert.deepEqual((await call("get_credential", { key: aws.key }, writer)).json.awsOidc, role.json.awsOidc);
+  assert.equal((await call("put_credential", { ...aws, allowedHosts: ["guardduty.us-east-1.amazonaws.com"], confirm: true }, writer)).isError, true);
+  assert.equal((await call("delete_credential", { key: aws.key }, writer)).isError, true);
+  assert.equal((await call("delete_credential", { key: aws.key, confirm: true }, writer)).json.deleted, true);
+  // The original hosted credential tool reaches the same store. Recreating the key changes its trust subject.
+  const v2Role = parseMcpToolResult(await readMcp(await rpc("/v2/mcp", "tools/call", {
+    name: "credentials_write", arguments: { action: "put_credential", ...aws, confirm: true },
+  })));
+  assert.equal(v2Role.isError, false, v2Role.json.error?.code);
+  assert.notEqual(v2Role.json.awsOidc.subject, role.json.awsOidc.subject);
+  assert.deepEqual((await call("get_credential", { key: aws.key }, writer)).json.awsOidc, v2Role.json.awsOidc);
   await forbidden("create_agent", { slug: "restricted", credentials });
   await forbidden("create_session", { credentials });
   await forbidden("create_session", { agent: "helper", mcpServers });

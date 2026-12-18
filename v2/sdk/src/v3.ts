@@ -66,6 +66,7 @@ export type CreateSession = Omit<DefinitionConfig, "name"> & {
 export type StartRun = Omit<RunOptions, "throwOnError" | "signal"> & { prompt: string };
 export type Run = Omit<RunRecord, "agentId" | "children" | "usage" | "totals"> & AgentReference & {
   sessionId: SessionId;
+  title?: string | null;
   usage: Omit<RunUsage, "agentMs"> & { activeMs?: number; activeTimeUsd?: number };
   totals?: (Omit<RunResponseTotals, "agentTimeUsd"> & { activeTimeUsd: number }) | null;
   children?: Array<Omit<NonNullable<RunRecord["children"]>[number], "agentId" | "agentKey"> & {
@@ -228,7 +229,7 @@ export class CamelRunV3 {
   readonly runs = {
     create: (body: StatelessRunOptions) => this.request<Omit<Run, "sessionId" | keyof AgentReference | "startedAt" | "idempotencyKey"> & { sessionId: null }>("run_stateless", { body }),
     start: (session: string, body: StartRun) => this.request<Run>("start_run", { params: { session }, body }),
-    list: (query?: Query) => this.request<{ runs: Array<JsonObject & AgentReference & { id: string; runId: string; sessionId: SessionId; activeMs: number; status: Run["status"] }>;
+    list: (query?: Query) => this.request<{ runs: Array<JsonObject & AgentReference & { id: string; runId: string; sessionId: SessionId; title: string | null; activeMs: number; status: Run["status"] }>;
       count: number; nextCursor: string | null; truncated: boolean }>("list_runs", { query }),
     listForSession: (session: string) => this.request<{ runs: Array<Run & { runId: string }> }>("list_session_runs", { params: { session } }),
     summary: (query?: Query) => this.request("summarize_runs", { query }),

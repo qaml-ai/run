@@ -253,6 +253,11 @@ the same action, `key` and a new `value`. OAuth changes to `allowedHosts` or `in
 Replies contain metadata only. **Never paste a secret into chat.** If the client records tool inputs, store
 the value in the console under **Integrations → Credentials** and pass only the key.
 
+For an AWS role, pass `awsRoleArn` instead of `value`, omit `inject` and use exact AWS
+hosts. The `awsOidc` fields in the response give you the issuer, audience and subject
+for the IAM trust policy. Use a team key to change the hosts after creation.
+See [proxied credentials](proxied-credentials.md) for AWS setup.
+
 For example, attach an existing key to a new definition, create an agent from it, then remove its inherited
 variable. The credential stays available to other agents.
 
