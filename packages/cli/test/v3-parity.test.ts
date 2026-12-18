@@ -38,7 +38,7 @@ function checkFlags(tool: V3Operation, help: string) {
       assert.equal(flags[flag.slice(2)], typeof raw === "string" ? raw : true, label);
       const { query, body, idempotencyKey } = requestOptions(tool, flags, words);
       const inHeader = tool === "create_session" && field === "idempotencyKey";
-      const inQuery = method === "GET" || method === "DELETE";
+      const inQuery = method === "GET" || method === "DELETE" || field === "secretsFrom";
       assert.equal(idempotencyKey, inHeader ? expected : undefined, label);
       assert.equal(query[field], inQuery ? String(expected) : undefined, label);
       assert.deepEqual(body?.[field], inHeader || inQuery ? undefined : expected, label);

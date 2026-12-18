@@ -29,6 +29,18 @@ def test_openapi_routes(api):
                 assert api.requests[-1].headers["authorization"] == f"Bearer {API_KEY}"
 
 
+def test_agent_secret_source(api):
+    with httpx.Client(transport=httpx.MockTransport(api.handler)) as http:
+        client = CamelRun(API_KEY, BASE_URL, http_client=http)
+        for method, write in [("POST", client.create_agent), ("PUT", client.replace_agent), ("PATCH", client.update_agent)]:
+            path = "/v3/agents" if method == "POST" else "/v3/agents/copy"
+            api.add(method, path, json_response({}))
+            write("copy", secrets_from="original")
+            request = api.requests[-1]
+            assert request.url.params["secretsFrom"] == "original"
+            assert "secretsFrom" not in api.body(request)
+
+
 def test_aws_role_credential(api):
     api.add("PUT", "/v3/credentials/monitor", json_response({"key": "monitor"}, 201))
     arn = "arn:aws:iam::123456789012:role/Monitor"

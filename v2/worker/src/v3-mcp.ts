@@ -43,7 +43,10 @@ function fields(): Partial<Record<V3Operation, z.ZodRawShape>> {
     tools: sharedAgentConfigFields.tools.describe("Custom tools. Optional approvalSummary text can use {{argument}} placeholders for approval prompts."),
     handoffTools: z.array(z.string()).optional(),
   };
-  const defaults = { name: text, ...config };
+  const defaults = {
+    name: text, ...config,
+    secretsFrom: text.describe("Source agent ID or slug for matching *** placeholders. Requires credential:write for OAuth."),
+  };
   const run = { prompt: z.string(), wait: flag, idempotencyKey: text, actor: text, spendLimitUsd: num, outputSchema: any, files: any };
   const timestamp = z.union([z.number(), z.string()]).optional();
   const range = { since: timestamp, until: timestamp, limit: num };
@@ -194,6 +197,10 @@ export function createV3McpServer(
       });
       const url = new URL(path, publicOrigin);
       const headers = new Headers({ Authorization: `Bearer ${rawBearer}`, "Content-Type": "application/json" });
+      if ("secretsFrom" in shape && typeof body.secretsFrom === "string") {
+        url.searchParams.set("secretsFrom", body.secretsFrom);
+        delete body.secretsFrom;
+      }
       if (name === "create_session" && typeof body.idempotencyKey === "string") {
         headers.set("Idempotency-Key", body.idempotencyKey);
         delete body.idempotencyKey;

@@ -148,7 +148,7 @@ export function requestOptions(op: V3Operation, flags: Flags, words: string[]) {
     if (op === "get_slot_history" && Object.hasOwn(query, field)) throw new Error(`Specify ${field} only once`);
     if (negative && raw) throw new Error(`Choose either --${name} or --no-${name}`);
     const value = kind === "boolean" ? !negative : parseValue(name, kind, String(raw));
-    if (!write) query[field] = String(value);
+    if (!write || field === "secretsFrom") query[field] = String(value);
     else body[field] = value;
   }
   if (op === "get_slot_history" && query.agent !== undefined) {

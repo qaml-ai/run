@@ -132,6 +132,12 @@ describe("v3 CLI and HTTP", () => {
       }));
       return;
     }
+    if (path === "/v3/agents" && query.secretsFrom) {
+      const status = { agent_not_found: 404, redacted_value_unmatched: 400, forbidden: 403 }[query.secretsFrom];
+      if (status) res.writeHead(status).end(JSON.stringify({ error: { code: query.secretsFrom, message: query.secretsFrom } }));
+      else res.end(JSON.stringify(requests.at(-1)!.body));
+      return;
+    }
     if (path === "/v3/agents" && req.method === "GET") {
       res.end(JSON.stringify({ agents: [{ slug: "desk", config: { handoffTools: ["transfer"] } }] }));
       return;
@@ -168,6 +174,20 @@ describe("v3 CLI and HTTP", () => {
     });
     return { code, out: out.join("\n"), err: err.join("\n") };
   }
+
+  it("sends the source separately from redacted defaults and surfaces copy errors", async () => {
+    const body = { slug: "copy", mcpServers: [{ name: "crm", url: "https://crm.example", headers: { Authorization: "***" } }] };
+    const copy = (source: string) => cli(["agents", "create", "--data", JSON.stringify(body), "--secrets-from", source, "--json"]);
+    const result = await copy("original");
+    assert.equal(result.code, 0, result.err);
+    assert.deepEqual(requests.at(-1)?.query, { secretsFrom: "original" });
+    assert.deepEqual(requests.at(-1)?.body, body);
+    for (const code of ["agent_not_found", "redacted_value_unmatched", "forbidden"]) {
+      const failed = await copy(code);
+      assert.notEqual(failed.code, 0);
+      assert.match(failed.err, new RegExp(code));
+    }
+  });
 
   it("resets explicit sessions and pages a filtered preview in the POST body", async () => {
     const args = ["sessions", "reset-models", "--json"];
