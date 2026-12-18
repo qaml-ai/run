@@ -53,13 +53,13 @@ export function countShows(sessions: Session[]): Record<Show, number> {
 }
 
 // The last transition can be a resume, so working time starts there too.
-export function lastActivity(s: Session): { at: number; kind: "working" | "paused" | "ran" | "created" } {
+export function lastActivity(s: Session): { at: number; kind: "working" | "paused" | "queued" | "ran" | "created" } {
   if (!s.lastRun) return { at: s.createdAt, kind: "created" };
   const { at } = s.lastRun;
   switch (sessionStatus(s)) {
     case "running": return { at, kind: "working" };
     case "waiting": return { at, kind: "paused" };
-    case "queued":
+    case "queued": return { at, kind: "queued" };
     case "idle": return { at, kind: "ran" };
   }
 }

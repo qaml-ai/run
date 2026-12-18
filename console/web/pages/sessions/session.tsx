@@ -98,6 +98,14 @@ export function SessionPage({ id, tab }: { id: string; tab?: string }) {
   const stopping = useStopRun({ sessionId: id, toast, onSettled: readAgain });
   const typical = useTypicalRunTime(live.kind === "running" ? data?.agent ?? undefined : undefined);
   const { data: limits } = useRead(api.getLimits, undefined, {}, live.kind === "queued");
+  // Why the live run is queued: its own admission event says whether it waited for a slot or for the rate limit.
+  const queuedRunId = live.kind === "queued" ? live.run.id : undefined;
+  const queuedSince = live.kind === "queued" ? liveSince(live) : undefined;
+  const admission = useRead(api.listAdmissionEvents, {
+    since: (queuedSince ?? 0) - 60_000, until: (queuedSince ?? 0) + 60_000, session: data?.id ?? id, kind: "queued", limit: 50,
+  }, {}, queuedRunId !== undefined && !!data);
+  const queuedEvent = admission.data?.events.find(event => event.runId === queuedRunId);
+  const queueCause = queuedEvent?.detail === "rate_limit" ? "rate_limit" : queuedEvent?.detail === "concurrency" ? "concurrency" : undefined;
 
   // "See it live", under a message you sent: up to the live panel, its title focused. When the page's top holds the
   // whole panel, go to the top, as the page opens while a run is live.
@@ -181,6 +189,7 @@ export function SessionPage({ id, tab }: { id: string; tab?: string }) {
               pausedAt={pausedAt}
               typical={typical}
               slots={limits?.concurrentSessions.limit}
+              queueCause={queueCause}
               answer={answer}
               stopping={stopping}
               actionsRef={actions}

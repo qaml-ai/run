@@ -109,7 +109,9 @@ describe("v3 CLI and HTTP", () => {
       return;
     }
     if (path === "/v3/analytics/sql") {
-      res.end(JSON.stringify({ rows: sqlRows }));
+      const rows = (requests.at(-1)!.body as { sql: string }).sql === "SELECT title, handoff FROM runs"
+        ? [{ title: "Transfer", handoff: true }, { title: null, handoff: false }] : sqlRows;
+      res.end(JSON.stringify({ rows }));
       return;
     }
     if (path === "/v3/sessions/review/inputs") {
@@ -214,6 +216,13 @@ describe("v3 CLI and HTTP", () => {
     assert.equal(lines[0].indexOf("count"), lines[1].indexOf("2"));
     assert.equal(lines[0].indexOf("count"), lines[2].indexOf("1"));
     assert.deepEqual(JSON.parse((await cli([...args, "--json"])).out).rows, sqlRows);
+  });
+
+  it("prints analytics titles and handoff flags in tables and JSON", async () => {
+    const args = ["analytics", "sql", "SELECT title, handoff FROM runs"];
+    assert.match((await cli(args)).out, /title +handoff\nTransfer +true\n.*false/);
+    assert.deepEqual(JSON.parse((await cli([...args, "--json"])).out).rows,
+      [{ title: "Transfer", handoff: true }, { title: null, handoff: false }]);
   });
 
   it("shows approval summaries in session inputs and preserves JSON", async () => {

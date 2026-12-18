@@ -523,6 +523,8 @@ export function analyticsRecordOf(point: { blobs: string[]; doubles: number[] },
   const [event, tenant, agent, run, status, model, code, summary, slug, billing,
     stripeEventId, stripeEventType, stripePaymentIntentId, stripeObjectId, bootSource, sandboxSize, isolateFirst, objectFirst] = point.blobs;
   const d = point.doubles;
+  // Older runs may have stored titles with directional overrides or C1 controls.
+  const properties = input?.eventProperties ? scrubAnalyticsText(input.eventProperties) : "";
   return {
     schema_version: ANALYTICS_RECORD_SCHEMA_VERSION,
     ts: new Date(now).toISOString(),
@@ -564,7 +566,8 @@ export function analyticsRecordOf(point: { blobs: string[]; doubles: number[] },
     goal_hits: clipUtf8(input?.goalHits, 1024),
     event_name: input?.eventName ?? "",
     event_id: input?.eventId ?? "",
-    event_properties: input?.eventProperties ? clipUtf8(scrubAnalyticsText(input.eventProperties), 2048) : "",
+    event_properties: clipUtf8(input?.event === "run_indexed"
+      ? properties.replace(/[\p{Cc}\p{Bidi_Control}]/gu, " ") : properties, 2048),
   };
 }
 

@@ -338,6 +338,44 @@ test("guardAndRewriteSql allows OAuth spend expressions while keeping free-form 
   }
 });
 
+const dailyHandoffs = { sql: "SELECT DATE_TRUNC('day', ts) AS day, COUNT(*) AS handoffs FROM runs WHERE handoff GROUP BY 1 ORDER BY 1" };
+
+test("a confirmed handoff wins across snapshots and unrecognized markers stay unknown", async t => {
+  const authToken = crypto.randomUUID();
+  const basin = await startBasinSqlStandin({ authToken });
+  t.after(() => basin.close());
+  const env = { BASIN_SQL_ENDPOINT: basin.url, BASIN_SQL_WAREHOUSE: basin.warehouse, BASIN_SQL_AUTH_TOKEN: authToken };
+  const markers = [["handoff", "standard"], ["", "handoff"], ["", "standard"], ["unknown"], [null]];
+  basin.ingestRuns(markers.flatMap((names, i) => {
+    const run = { tenant_id: "ours", agent_id: "agt_1", run_id: String(i), ts: "2026-12-18T12:00:00.000Z" };
+    return [{ ...run, event: "run_completed" }, ...names.map(event_name => ({ ...run, event: "run_indexed", event_name }))];
+  }));
+  const result = await executeAnalyticsSql(env, "ours", { sql: "SELECT handoff FROM runs ORDER BY run_id" },
+    { defaultSchemaVersion: "v3" });
+  // SQLite returns 1 and 0 for boolean expressions.
+  assert.deepEqual(result.rows.map(row => row.handoff), [1, 1, 0, null, null]);
+});
+
+test("v3 counts handoffs beyond the console index walk and leaves old snapshots unknown", async t => {
+  const authToken = crypto.randomUUID();
+  const basin = await startBasinSqlStandin({ authToken });
+  t.after(() => basin.close());
+  const env = { BASIN_SQL_ENDPOINT: basin.url, BASIN_SQL_WAREHOUSE: basin.warehouse, BASIN_SQL_AUTH_TOKEN: authToken };
+  const run = { tenant_id: "ours", agent_id: "agt_1", ts: "2026-12-18T12:00:00.000Z" };
+  basin.ingestRuns(Array.from({ length: 2004 }, (_, i) => {
+    const row = { ...run, run_id: String(i) };
+    return [{ ...row, event: "run_completed" }, { ...row, event: "run_indexed",
+      event_name: i < 2001 ? "handoff" : i === 2001 ? "standard" : "", event_properties: "" }];
+  }).flat());
+  const opts = { defaultSchemaVersion: "v3", oauth: true } as const;
+  const result = await executeAnalyticsSql(env, "ours", dailyHandoffs, opts);
+  assert.deepEqual(result.rows, [{ day: "2026-12-18T00:00:00.000Z", handoffs: 2001 }]);
+  const unknown = await executeAnalyticsSql(env, "ours", {
+    sql: "SELECT COUNT(*) AS n FROM runs WHERE title IS NULL AND handoff IS NULL",
+  }, opts);
+  assert.deepEqual(unknown.rows, [{ n: 2 }]);
+});
+
 test("v3 projects tenant columns without exposing internal identities or OAuth diagnostics", async t => {
   const authToken = crypto.randomUUID();
   const basin = await startBasinSqlStandin({ authToken });
@@ -706,8 +744,8 @@ test("E2E Worker -> SQL tenant isolation, v7 event coverage, byte/row caps, and 
     }
     // Duplicate delivery and a second tenant with identical run and agent IDs
     // cannot inflate spend or change the resolved user. A legacy run survives.
-    const snapshot = { ...identity, event: "run_indexed", goal_hits: "[]", cost_usd: 0.25 };
-    standin.ingestRuns([snapshot, snapshot, { ...snapshot, ...foreign, goal_hits: '["paid"]' }]);
+    const snapshot = { ...identity, event: "run_indexed", event_name: "handoff", event_properties: "Alice's request", goal_hits: "[]", cost_usd: 0.25 };
+    standin.ingestRuns([snapshot, snapshot, { ...snapshot, ...foreign, event_name: "standard", event_properties: "zzz private", goal_hits: '["paid"]' }]);
     const runs = await req("POST", "/v2/analytics/sql", {
       sql: "SELECT actor, user_id, goal_hits, cost_usd FROM runs ORDER BY ts",
     });
@@ -798,6 +836,18 @@ test("E2E Worker -> SQL tenant isolation, v7 event coverage, byte/row caps, and 
       assert.equal(result.scope.tenantId, tenantA.tenantId);
       assert.equal(result.coverage.source, "iceberg");
     }
+    const details = { sql: "SELECT title, handoff FROM runs ORDER BY ts" };
+    const rows = (await req("POST", sqlPath, details)).json.rows;
+    // SQLite represents computed booleans as integers in the Basin stand-in.
+    assert.deepEqual(rows, [{ title: "Alice's request", handoff: 1 }, { title: null, handoff: null }]);
+    assert.deepEqual((await native.call("query_sql", details)).json.rows, rows);
+
+    const counts = [{ day: "2026-06-01T00:00:00.000Z", handoffs: 1 }];
+    assert.deepEqual((await req("POST", sqlPath, dailyHandoffs)).json.rows, counts);
+    assert.deepEqual((await native.call("query_sql", dailyHandoffs)).json.rows, counts);
+    assert.deepEqual(await opsSql(details.sql, tenantB.tenantId).then(result => result.find(r => r.title)), {
+      title: "zzz private", handoff: 0,
+    });
     const oldQuery = { sql: "SELECT agent_id FROM runs" };
     assert.equal((await req("POST", sqlPath, oldQuery)).status, 400);
     assert.equal((await req("POST", sqlPath, { ...oldQuery, schemaVersion: "v2" })).status, 200);

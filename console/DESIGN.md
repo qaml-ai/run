@@ -211,7 +211,7 @@ One standard, in `components/ui/table.tsx`, for every table:
 ## Status
 
 `web/lib/status.ts` and `Status` (`components/status.tsx`). A badge (Silkscreen, `StatusBadge`) only for a state that is
-live or needs you: Running (blue pixel), Failed (red), Queued, and plan names. Normal states are muted words, never a
+live or needs you: Running (blue pixel), Failed (red), and plan names. Queued is not a badge: it is a hollow square plus the word, like Running's blue square and Waiting's ink one (`StatusDot` tone `hollow`), and its last activity reads "Queued 9 min". Normal states are muted words, never a
 badge and never blank: an agent reads its latest run (Waiting, then Running, then Failed), and is otherwise "Idle", one
 word everywhere, whether its latest run finished or it has none to report (lists' "Last run" then shows "–"; agents
 report from their next run after the update that added it), a finished run "Done", a cancelled one "Stopped", one

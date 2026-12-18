@@ -1,3 +1,4 @@
+import { StatusDot } from "@/components/obs/status-dot";
 import { Suspense, useEffect, useState, type ReactNode } from "react";
 import { AlertTriangle, Bot, Clock, Copy, Globe, Info, Mail, MessageSquare, Plus, Send, Trash2, Webhook } from "lucide-react";
 import { Advanced } from "@/components/advanced";
@@ -394,14 +395,13 @@ function ChoiceSection() {
 
 function StatusSection() {
   return (
-    <Section id="status" title="Status and data" note="Status draws a badge for live or attention states and muted words for normal ones (Idle, Done, Stopped, Waiting), so a status is never blank. Tag holds data in its own case.">
+    <Section id="status" title="Status and data" note="Status draws a badge for live or attention states (Queued is a hollow square plus the word, StatusDot) and muted words for normal ones (Idle, Done, Stopped, Waiting), so a status is never blank. Tag holds data in its own case.">
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         <Specimen>
           <Caption>StatusBadge</Caption>
           <div className="flex flex-wrap items-center gap-3">
             <StatusBadge status={agentStatus({ running: true })} />
             <StatusBadge status={runStatus("failed")} />
-            <StatusBadge status={runStatus("queued")} />
             <StatusBadge tone="outline">{planLabel("scale")}</StatusBadge>
           </div>
           <Caption><span className="mt-6 block">Status: the same states in a table cell</span></Caption>
@@ -412,6 +412,12 @@ function StatusSection() {
             <Status status={runStatus("cancelled")} />
             <Status status={runStatus("input_required")} />
             <Status status={runStatus("failed")} />
+          </div>
+          <Caption><span className="mt-6 block">StatusDot: a square plus the word, for a session's state</span></Caption>
+          <div className="flex flex-wrap items-center gap-4">
+            <StatusDot tone="live">Running</StatusDot>
+            <StatusDot tone="ink">Waiting for an answer</StatusDot>
+            <StatusDot tone="hollow">Queued</StatusDot>
           </div>
           <Caption><span className="mt-6 block">Avatar: sm, default, lg</span></Caption>
           <div className="flex items-center gap-3">

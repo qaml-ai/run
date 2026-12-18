@@ -111,9 +111,6 @@ async function localDays<Row, T extends { key: string }>(
 }
 
 async function summarizeRuns(query: SummaryQuery, signal?: AbortSignal): Promise<RunsSummary> {
-  if (query.groupBy === "day" && query.handedOff !== undefined) {
-    throw new ApiError(0, "Daily handed-off counts are not available in analytics SQL");
-  }
   const params = { ...runFilters(query), groupBy: query.groupBy };
   const { scope, groups, counts: { distinctUsers, ...counts }, totals, coverage, ...summary } =
     await request<Wire.Summary>(withQuery(API.runsSummary, params), signal);

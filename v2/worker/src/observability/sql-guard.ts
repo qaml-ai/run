@@ -1,7 +1,7 @@
 import { SQL_MAX_LIMIT, SQL_MAX_QUERY_CHARS } from "../../../shared/observability.ts";
 import { apiError } from "../lib/error-codes.ts";
 import { redactSecretPatterns } from "../lib/secret-patterns.ts";
-import { type ALL_TENANTS, getSqlTableSpec, sqlColumn, type SqlSchemaVersion, SQL_TABLE_SPECS, tenantLeaf, type LogicalSqlTableName as Table } from "./sql-tables.ts";
+import { type ALL_TENANTS, getSqlTableSpec, indexedColumn, sqlColumn, type SqlSchemaVersion, SQL_TABLE_SPECS, tenantLeaf, type LogicalSqlTableName as Table } from "./sql-tables.ts";
 
 export const SQL_DEFAULT_LIMIT = 100;
 export { SQL_MAX_LIMIT, SQL_MAX_QUERY_CHARS };
@@ -67,7 +67,7 @@ export function guardAndRewriteSql(rawSql: string, opts: GuardedSqlOptions): Gua
   const ts = tokenize(rawSql), oauth = opts.oauth === true;
   // Avoid reading run_indexed for terminal-only queries. The tokenizer
   // normalizes quoted identifiers and case before any column binding.
-  const needsIndex = ts.some((t, i) => t === "user_id" || t === "goal_hits" || (t === "*" && ts[i - 1] !== "("));
+  const needsIndex = ts.some((t, i) => indexedColumn(t) || (t === "*" && ts[i - 1] !== "("));
   const refs = new Set<Table>(), ctes = new Map<string, { name: string; output: Columns }>();
   const max = Math.min(opts.maxLimit ?? SQL_MAX_LIMIT, SQL_MAX_LIMIT);
   let pos = 0, level = 0, limit = 0, probeLimit = 0, hasAggregate = false;
@@ -330,7 +330,7 @@ export function guardAndRewriteSql(rawSql: string, opts: GuardedSqlOptions): Gua
         refs.add(spec.logicalName);
         cols = new Map(spec.columns.map(c => [sqlColumn(c, opts.schemaVersion), spec.restricted.includes(c)]));
         render = () => tenantLeaf(spec, spec.columns.filter(c => {
-          if (name === "runs" && !needsIndex && (c === "user_id" || c === "goal_hits")) return false;
+          if (name === "runs" && !needsIndex && indexedColumn(c)) return false;
           return !oauth || !spec.restricted.includes(c);
         }), opts.tenantId, opts.schemaVersion);
       }

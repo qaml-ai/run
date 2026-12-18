@@ -184,7 +184,7 @@ const operations: Record<V3Operation, Operation> = {
     result: object({ count: int, events: list(object({ kind: text, sessionId: text, personId: text, origin: text })) }) },
   summarize_admission: { summary: "Group admission events", query: { ...admission, days: int, groupBy: { ...text, enum: ["kind", "session", "day"] } },
     result: object({ groupBy: text, totals: object(), groups: list(object()) }) },
-  query_sql: { summary: "Run a read-only analytics query", body: object({ sql: text, limit: int, schemaVersion }, "sql"),
+  query_sql: { summary: "Run a read-only analytics query including runs.title (nullable text) and runs.handoff (nullable boolean)", body: object({ sql: text, limit: int, schemaVersion }, "sql"),
     result: object({ rows: list(object()), columns: list(object()), count: int, cut: flag, truncated: flag }) },
   list_webhooks: { summary: "List webhook subscriptions and delivery health", result: object({ webhooks: list(ref("Webhook")) }) },
   create_webhook: { summary: "Subscribe a URL to team events",

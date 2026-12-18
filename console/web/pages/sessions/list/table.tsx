@@ -41,12 +41,13 @@ function StatusCell({ session }: { session: Session }) {
   );
 }
 
-/** "Working 6 min", "Paused 2 days", "7 min ago", "Created 3 days ago", then " · Failed" when the latest run failed. */
+/** "Working 6 min", "Paused 2 days", "Queued 9 min", "7 min ago", "Created 3 days ago", then " · Failed" when the latest run failed. */
 export function lastActivityWords(session: Session, now: number) {
   const { at, kind } = lastActivity(session);
   switch (kind) {
     case "working": return `Working ${formatElapsed(now - at)}`;
     case "paused": return `Paused ${formatElapsed(now - at)}`;
+    case "queued": return `Queued ${formatElapsed(now - at)}`;
     case "ran": return formatAgo(at, now);
     case "created": return `Created ${formatAgo(at, now)}`;
   }

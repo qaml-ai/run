@@ -20,7 +20,7 @@ const descriptions: Partial<Record<V3Operation, string>> = {
   list_inputs: "List pending inputs and workflow waits. Approvals may include prompt.person and prompt.summary. Verify the tool and arguments before approving.",
   answer_input: "Resume a blocked run with an answer, tool result or approval.",
   get_slot_history: "Read peak busy sessions plus queued runs and milliseconds at the shared tenant limit. Defaults to hourly buckets over the last day.",
-  query_sql: "Read tenant runs, calls, errors, admission_events, outcomes or events with SELECT. Defaults to v3 (session_id, agent, session_ms).",
+  query_sql: "Read tenant runs, calls, errors, admission_events, outcomes or events with SELECT. Use runs.title and runs.handoff for the stored title and confirmed handoff flag. Defaults to v3 (session_id, agent, session_ms).",
   create_webhook: "Subscribe a URL to team events. Confirm with confirm=true. Defaults to v3. Signing secrets are only available through REST.",
   update_webhook: "Change a subscription. Confirm URL or event changes with confirm=true.",
   delete_webhook: "Remove a subscription with confirm=true.",

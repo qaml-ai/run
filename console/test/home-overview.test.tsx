@@ -1200,3 +1200,18 @@ it("keeps the Home prompt and Connect dialog usable when Overview reads fail", a
   const dialog = await screen.findByRole("dialog", { name: "Add camelRun to your coding tool" }, followup);
   expect(dialog.textContent).toContain("over the last 7 days (Dec 8–14, 2026), all agents. Summarize what my agents did");
 });
+
+it("makes the oldest waiting request a link that names the person, the ask and the wait", async () => {
+  start("", path => {
+    if (path.startsWith("agents/session-")) {
+      return {
+        id: path.slice("agents/".length),
+        lastRun: { actor: "Clara Moss", toolCalls: [], usage: {}, inputs: [
+          { status: "pending", kind: "approval", prompt: { summary: "$240.00 refund on order #51302" } },
+        ] },
+      };
+    }
+  });
+  const link = await screen.findByRole("link", { name: /^Oldest: Clara Moss, \$240\.00 refund on order #51302, 2 days$/ }, followup);
+  expect(link.getAttribute("href")).toMatch(/^\/console\/sessions\/session-\d+$/);
+});

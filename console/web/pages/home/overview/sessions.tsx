@@ -62,7 +62,7 @@ function runningSub({ busy, agent, active: mine, lastRunAt, now }: LiveSessions)
   return `${formatCount(free)} ${free === 1 ? "slot" : "slots"} free · No queue`;
 }
 
-function waitingSub({ waiting, split, oldestWaitingAt, oldestSummary, now }: LiveSessions): ReactNode {
+function waitingSub({ waiting, split, oldestWaitingAt, oldest, now }: LiveSessions): ReactNode {
   // What belongs here is in the name's tooltip; an empty list just says so.
   if (waiting === 0) return "None right now";
   if (!split) return;
@@ -72,12 +72,18 @@ function waitingSub({ waiting, split, oldestWaitingAt, oldestSummary, now }: Liv
     question && formatCount(question) + (question === 1 ? " question" : " questions"),
     oldestWaitingAt && "oldest " + formatElapsed(Math.max(0, now - oldestWaitingAt)),
   ].filter(Boolean).join(" · ");
-  if (!oldestSummary) return counts;
-  // The oldest approval's own words, so it can be judged without opening it.
+  if (!oldest) return counts;
+  // The oldest request, named and linked: who it is, what it wants in its own words, and how long it has waited.
+  const wait = oldestWaitingAt && formatElapsed(Math.max(0, now - oldestWaitingAt));
+  const words = [oldest.person, oldest.text].filter(Boolean).join(", ");
   return (
     <>
       {counts}
-      <span className="text-foreground mt-0.5 line-clamp-2">Oldest: <bdi>{oldestSummary}</bdi></span>
+      <span className="text-foreground mt-0.5 line-clamp-2">
+        <Link to={`sessions/${encodeURIComponent(oldest.id)}`} className={inlineLinkStyle}>
+          Oldest: <bdi>{words}{wait && ", " + wait}</bdi>
+        </Link>
+      </span>
     </>
   );
 }
