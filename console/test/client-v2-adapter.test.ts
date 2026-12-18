@@ -9,8 +9,9 @@ const {
   getRun, listHistory, findRuns, listRunErrors,
   getAgent, listAgents, listSessions, getSession, useSessionIndex, listRuns, summarizeRuns, listIssues, sql, listSteps, isAnalyticsUnavailable,
   listAdmissionEvents, summarizeAdmission, getPerson, listPeople, getGoal, listGoals, listEvents,
-  getExperiment, getExperimentResults, listExperiments, getMe, getLimits, getBudget, getUsage, listModels,
+  getExperiment, getExperimentResults, listExperiments, getMe, getLimits, getBudget, listModels,
 } = v2Api;
+import { getUsage } from "@/lib/client/v2/usage";
 
 const fetcher = vi.fn<(url: string, init: RequestInit) => Promise<Response>>();
 const reply = (data: unknown, status = 200) => fetcher.mockResolvedValueOnce(Response.json(data, { status }));

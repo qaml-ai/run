@@ -1,4 +1,3 @@
-import type { UsageBySession, UsageResponse } from "../usage-export";
 import type { ApiError } from "./request";
 import type {
   Admission, AdmissionQuery, AdmissionSummary, AdmissionSummaryQuery, Agent, Bounds, Budget, Events, EventsQuery,
@@ -81,8 +80,6 @@ export interface ConsoleApi {
   getMe(query?: undefined, signal?: AbortSignal): Promise<Me>;
   getLimits(query?: undefined, signal?: AbortSignal): Promise<Limits>;
   getSlotHistory(query: SlotHistoryQuery, signal?: AbortSignal): Promise<SlotHistory>;
-  getUsage(query: UsageQuery & { by: "session" }, signal?: AbortSignal): Promise<UsageResponse & UsageBySession>;
-  getUsage(query: UsageQuery, signal?: AbortSignal): Promise<UsageResponse>;
   getBudget(query?: undefined, signal?: AbortSignal): Promise<Budget>;
   modelCatalog(query: { include?: "unavailable"; keyScope?: string }, signal?: AbortSignal): Promise<import("../api").Model[]>;
   /** Models the account can call now, matching `q` in the id or an alias when given. */
