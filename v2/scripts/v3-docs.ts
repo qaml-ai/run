@@ -9,7 +9,7 @@ import type { BoundedFilesChanged } from "../worker/src/lib/files-changed.ts";
 import { FILE_LIMITS } from "../worker/src/lib/limits.ts";
 import type { RunIndexItem } from "../worker/src/runs-observability.ts";
 import type { StatelessRunInput } from "../worker/src/stateless-run.ts";
-import type { AgentUpsertInput, RunRecord, RunUsage, StartRunInput } from "../worker/src/types.ts";
+import type { AgentUpsertInput, PendingInputView, RunRecord, RunUsage, StartRunInput } from "../worker/src/types.ts";
 
 type Schema = Record<string, unknown>;
 const text = { type: "string" };
@@ -136,7 +136,7 @@ const record = {
   outcome: object({ id: text, maxIterations: int, evaluations: list(object()) }), verify: verifySpec,
   verification: object({ status: text, command: text, startedAt: int, durationMs: int, exitCode: int, stdout: text, stderr: text,
     stdoutBytes: int, stderrBytes: int, stdoutTruncated: flag, stderrTruncated: flag, attempts: int, error: runError }),
-  inputs: list(object({ id: text, runId, toolCallId: text, kind: text, prompt: object(), status: text, expiresAt: int })),
+  inputs: list(ref("Input")),
   toolCalls: list(object({ id: text, name: text, ok: flag })), filesChanged: list(text), filesChangedSource: { const: "sandbox_writes" },
   filesChangedCount: int, filesChangedHidden: int, filesChangedTruncated: flag, commitPending: flag,
   skippedFiles: list(object({ path: text, size: int, limit: int })), usage: object(usage),
@@ -207,6 +207,14 @@ const schemas = {
     exampleRuns: list(object({ sessionId: text, runId, stepId: text, ts: text, recovered: flag, runStatus: text, consoleUrl: text })),
   }, "id", "key", "state", "actor", "at", "version"),
   Agent: object({ ...identity, config: object(config), createdAt: int, updatedAt: int }, "id", "slug", "name", "config"),
+  Input: object({
+    id: text, runId: text, toolCallId: text, waitId: text, workflowId: text, kind: text, status: text, expiresAt: int,
+    prompt: { oneOf: [text, object({
+      tool: text, args: {}, message: text, summary: text,
+      person: { ...object({ id: text, name: text }, "id"),
+        description: "Requesting run or workflow actor (person ID or alias) and optional display name. Unverified." },
+    })] },
+  } satisfies Fields<PendingInputView & { waitId: string; workflowId: string }>),
   Session: object({
     id: { ...text, pattern: "^agt_" }, key: text, state, kind: { ...text, enum: ["customer", "system"] },
     status: { ...text, enum: ["running", "idle"], description: "Runtime activity on session detail. Use state for the lifecycle." },
@@ -388,7 +396,7 @@ const operations: Record<V3Operation, Operation> = {
   compact_session: { summary: "Summarize earlier messages", body: context },
   reset_context: { summary: "Reset the model context", body: context },
   fork_session: { summary: "Fork session history", body: object({ key: text, atSeq: int, atCommit: text, forkRepo: flag, instructions: text }) },
-  list_inputs: { summary: "List pending inputs" },
+  list_inputs: { summary: "List pending inputs", result: object({ runs: list(ref("Run")), workflowWaits: list(ref("Input")) }) },
   answer_input: { summary: "Respond to an input", body: object({ answer: {}, approved: flag, message: text, wait: flag, actor: text }) },
   create_schedule: { summary: "Schedule work", body: object({ prompt: text, intervalSeconds: int, cron: text, timeZone: text, enabled: flag }) },
   list_schedules: { summary: "List schedules" },

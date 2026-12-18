@@ -22,6 +22,8 @@ import { Link, navigate, useNavigationGuard, usePath } from "@/lib/router";
 import { formatDuration, formatUsd } from "@/lib/format";
 import { agentStatus } from "@/lib/status";
 import { cn, lazyNamed } from "@/lib/utils";
+import { agentPath } from "@/lib/config-changes";
+import { usePreview } from "@/lib/preview";
 import { ConsoleAgentChat } from "./agent-chat";
 import { draftIsDirty, type SettingsDraft } from "./agent/settings-save";
 
@@ -49,6 +51,7 @@ type Dialog = "code" | "duplicate" | "summarize" | "clear" | "delete" | "stop";
  */
 export function AgentPage({ id }: { id: string }) {
   const current = routeFor(usePath()).tab;
+  const preview = usePreview();
   const [running, setRunning] = useState(false);
   // One agent, polled while you look at it: often while it runs, so the badge and Stop run go when it finishes.
   const agent = useApi<AgentDetail>(`/v2/agents/${encodeURIComponent(id)}`, running ? 5_000 : 20_000);
@@ -199,7 +202,7 @@ export function AgentPage({ id }: { id: string }) {
           </RefLink>,
           data.definition && (
             <span key="definition" className="min-w-0">
-              from <RefLink to={`definitions?edit=${encodeURIComponent(data.definition)}`}>{data.definition}</RefLink>
+              from <RefLink to={preview ? agentPath(data.definition) : `definitions?edit=${encodeURIComponent(data.definition)}`}>{data.definition}</RefLink>
               {/* Channels answer with a definition, never with this agent: say which use the same one. */}
               {!fromChannel && channels?.some(channel => channel.definition === data.definition) && (
                 <>

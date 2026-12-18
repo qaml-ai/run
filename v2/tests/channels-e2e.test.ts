@@ -123,6 +123,9 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
         await usersInfoGate.release;
       }
       switch (method) {
+        case "users.info":
+          if (body.user === "UNAMED") return send(res, 200, { ok: true, user: { profile: { display_name: "山田 太郎" } } });
+          return send(res, 200, { ok: true });
         case "auth.test":
           return send(
             res,
@@ -506,7 +509,7 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
           return out.status === "input_required" && out.inputs.length ? out : undefined;
         });
         assert.equal(record.inputs[0].kind, "approval");
-        return { ...run, inputId: record.inputs[0].id as string };
+        return { ...run, inputId: record.inputs[0].id as string, person: record.inputs[0].prompt.person };
       };
       const notes = () => inGroup().filter(call => String(call.body.text).includes("Waiting for approval from the team"));
 
@@ -520,6 +523,7 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
 
       // The customer asks for something that needs approval: a plain note, no buttons.
       const first = await pendingApproval(await say(customer, '[CALL:send_channel_message {"text":"REFUND-1 issued"}]'));
+      assert.deepEqual(first.person, { id: "channel:telegram:3131", name: "User3131" });
       await waitFor("waiting note", () => notes().length === 1);
       assert.ok(!inGroup().some(call => JSON.stringify(call.body.reply_markup ?? {}).includes(first.inputId)), "no approve/deny buttons for the customer");
 
@@ -538,6 +542,7 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
       // An approver's tap approves it; the note says who did.
       assert.equal((await acked(await press(9001, `inp:${first.inputId}:y`))).body.text, "Got it.");
       await waitFor("approved by an approver", () => inGroup().some(call => String(call.body.text).includes("REFUND-1 issued")));
+      assert.deepEqual((await getRun(first)).inputs[0].prompt.person, first.person, "the approver is not the requester");
       await waitFor("note edited", () => callsOf("tg:editMessageText").some(call => String(call.body.chat_id) === String(group) && String(call.body.text).includes("Approved by User9001")));
       await waitFor("the customer's queued message ran after", async () => (await getRun(queued)).status === "completed");
 
@@ -569,6 +574,7 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
       const resumed = await json(await request(`${inputsPath}/${run.inputId}`, "POST", { approved: true }, auth));
       const next = resumed.inputs.find((input: any) => input.status === "pending");
       assert.equal(next?.kind, "approval");
+      assert.deepEqual(next.prompt.person, { id: "channel:telegram:4242", name: "User4242" });
       await buttonFor(next.id);
 
       // The second approval keeps the run open while the owner taps the first, already answered through the API.
@@ -1099,6 +1105,47 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
       assert.ok(log.some((e: any) => e.type === "turn" && e.outcome === "completed" && e.detail === started.detail.split(":")[0]));
     });
 
+
+    await t.test("approval identity comes from the channel sender, including verified email and Slack lookups", async () => {
+      const text = '[CALL:send_channel_message {"text":"Refund for another recipient"}]';
+      const requester = async (id: string) => {
+        const prefix = "ch_" + id.replace(/[^a-zA-Z0-9_-]/g, "_") + "_";
+        return waitFor("channel approval", async () => {
+          const { agents } = await json(await request(`/v2/agents?limit=10&prefix=${prefix}`, "GET", undefined, auth));
+          const agent = agents.find((a: { key: string }) => a.key.startsWith(prefix));
+          if (!agent) return;
+          const { runs } = await json(await request(`/v2/agents/${agent.key}/inputs`, "GET", undefined, auth));
+          return runs[0]?.inputs[0]?.prompt.person;
+        });
+      };
+      for (const verified of [true, false]) {
+        const email = await json(await request("/v2/channels", "POST", {
+          kind: "email", definition: "gated", access: { mode: "anyone", confirm: true },
+        }, auth), 201);
+        const from = "buyer@example.com";
+        const raw = [
+          ...(verified ? ["Authentication-Results: mx.cloudflare.net; dmarc=pass header.from=example.com"] : []),
+          `From: Clara Moss <${from}>`, `To: ${email.address}`, "Subject: Request", `Message-ID: <buyer-${verified}@example.com>`,
+          "Content-Type: text/plain; charset=utf-8", "", text, "",
+        ].join("\r\n");
+        assert.ok((await deliverMail(from, email.address, raw)).ok);
+        assert.deepEqual(await requester(email.id), { id: "channel:email:" + from, ...(verified && { name: "Clara Moss" }) });
+      }
+      for (const user of ["UNAMED", "UUNKNOWN"]) {
+        const slack = await json(await request("/v2/channels", "POST", {
+          kind: "slack", definition: "gated", credentials: { botToken: SLACK_TOKEN, signingSecret: SLACK_SECRET },
+          access: { mode: "workspace" },
+        }, auth), 201);
+        await slackEvent(slack.id, { type: "app_mention", channel: "C77", user, ts: "1700009001.000100", text: "<@UBOT> " + text });
+        assert.deepEqual(await requester(slack.id), { id: "channel:slack:" + user, ...(user === "UNAMED" && { name: "山田 太郎" }) });
+      }
+      const http = await json(await request("/v2/channels", "POST", {
+        kind: "http", definition: "asker", scope: "user",
+        agentConfig: { tools: [{ name: "refund", url: `http://127.0.0.1:${port}/refund`, requiresApproval: true }] },
+      }, auth), 201);
+      await json(await request(`/v2/channels/${http.id}/inbound`, "POST", { text: "[CALL:refund {}]", endUser: "buyer" }, auth), 202);
+      assert.deepEqual(await requester(http.id), { id: "channel:http:buyer" });
+    });
 
     await t.test("a bare slack or email kind keeps v2's legacy JSON channel, and says so", async () => {
       const legacy = await json(await request("/v2/channels", "POST", { kind: "slack" }, auth), 201);

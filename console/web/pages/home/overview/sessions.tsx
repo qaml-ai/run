@@ -1,3 +1,4 @@
+import { Requester } from "@/lib/requester";
 import { useState, type ReactNode } from "react";
 import { openRuns } from "@/components/obs/drawers/runs-filter";
 import { InlineLink, inlineLinkStyle } from "@/components/obs/inline-link";
@@ -84,6 +85,7 @@ function waitingSub({ waiting, split, oldestWaitingAt, oldest, now }: LiveSessio
           Oldest: <bdi>{words}{wait && ", " + wait}</bdi>
         </Link>
       </span>
+      {oldest.requester && <Requester person={oldest.requester} />}
     </>
   );
 }

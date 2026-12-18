@@ -175,6 +175,22 @@ class RunToolCall(TypedDict, total=False):
     ok: bool
 
 
+class _ApprovalIdentity(TypedDict):
+    id: str
+
+
+class ApprovalPerson(_ApprovalIdentity, total=False):
+    name: str
+
+
+class ApprovalPrompt(TypedDict, total=False):
+    tool: str
+    args: Any
+    message: str
+    summary: str
+    person: ApprovalPerson
+
+
 class HumanInput(TypedDict, total=False):
     """A pending approval or question that paused a run (``status: input_required``)."""
 
@@ -183,7 +199,7 @@ class HumanInput(TypedDict, total=False):
     toolCallId: str
     kind: str
     type: str
-    prompt: Union[JSONObject, str]
+    prompt: ApprovalPrompt | JSONObject | str
     status: str
     expiresAt: int
     approved: bool

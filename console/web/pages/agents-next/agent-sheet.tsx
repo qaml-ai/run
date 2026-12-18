@@ -13,17 +13,18 @@ import { DefinitionSheet } from "@/pages/definitions";
 const asDefinition = (agent: Agent) => agent as unknown as Definition;
 
 export function AgentSheet({ editing, agents, onClose, onSaved }: {
-  editing: { mode: "new" } | { mode: "edit"; agent: Agent };
+  editing: { mode: "new" } | { mode: "edit" | "copy"; agent: Agent };
   agents?: Agent[];
   onClose: () => void;
-  onSaved: () => void;
+  /** Called with the name it was saved under. */
+  onSaved: (slug: string) => void;
 }) {
   // "Start from a session" lists the shell's shared session list; nothing new is read.
   const index = useAgentIndex({ enabled: editing.mode === "new" });
   return (
     <DefinitionSheet
-      key={editing.mode === "new" ? "new" : editing.agent.slug}
-      editing={editing.mode === "new" ? editing : { mode: "edit", definition: asDefinition(editing.agent) }}
+      key={editing.mode === "new" ? "new" : `${editing.mode}:${editing.agent.slug}`}
+      editing={editing.mode === "new" ? editing : { mode: editing.mode, definition: asDefinition(editing.agent) }}
       definitions={agents?.map(asDefinition)}
       agents={index.agents && listedAgents(index.agents)}
       onClose={onClose}

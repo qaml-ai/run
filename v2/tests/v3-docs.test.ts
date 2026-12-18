@@ -46,6 +46,10 @@ test("v3 OpenAPI distinguishes session creation, session runs and stateless runs
   for (const field of ["firstToolMs", "firstTokenMs", "activeMs", "vmMs"]) {
     assert.ok(schemas.Run.properties.usage.properties[field] && schemas.IndexedRun.properties[field], field);
   }
+  assert.equal(schemas.Run.properties.inputs.items.$ref, "#/components/schemas/Input");
+  const input = schemas.Input.properties;
+  assert.ok(input.toolCallId && input.waitId && input.workflowId);
+  assert.deepEqual(input.prompt.oneOf[1].properties.person.required, ["id"]);
   const replay = body("sessions/{session}/runs/{runId}/replay");
   assert.deepEqual(replay.required, ["budget"]);
   assert.deepEqual(replay.properties.budget.required, ["maxSpendUsd"]);
