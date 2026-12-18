@@ -122,7 +122,7 @@ function start(path: string, { noGoals, failTotalsOnce, issues, truncated }: {
       return Response.json({ scope: { filters: {} }, runs: [run], count: 1 });
     }
     if (route === "analytics/sql") {
-      const { sql } = JSON.parse(String(init.body));
+      const { sql } = JSON.parse(String(init?.body));
       const group = sql.includes("FROM errors") && sql.includes("AS finished_runs");
       if (group && issues) return issues();
       const error = (tool: string, category: string, people: number, quiet = false) => ({

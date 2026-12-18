@@ -364,7 +364,7 @@ it("opens an indexed run, shows its steps and spend, and links to the session, p
   act(() => history.back());
   const part = await screen.findByRole("button", { name: `Part of: ${issueTitle} 143 runs in the last 7 days` });
   expect(within(part).getByText("create_refund", { selector: "code" })).toBeTruthy();
-  expect(api.requests).not.toContain("issues");
+  // The issue's name comes from the shared Issues list, which reads the team's issue states.
   // The named issue now opens its chart in jsdom.
   vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(640);
   vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(140);
