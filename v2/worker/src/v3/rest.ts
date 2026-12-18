@@ -336,7 +336,7 @@ async function perform(c: Ctx, op: V3Operation, core: Core): Promise<Response> {
   if (op === "upload_files") {
     assertScope(auth, "agent:run");
     const owner = await boundSession(tenant, auth, session!);
-    const { REPO_WRITE_JSON_MAX_BYTES } = await import("../camelfs/repo-ops.ts");
+    const { REPO_WRITE_JSON_MAX_BYTES } = await import("../camelfs/write-size.ts");
     const { files } = await core.readOptionalJson<{ files?: unknown }>(c, true, REPO_WRITE_JSON_MAX_BYTES);
     const { uploadFiles } = await import("./upload.ts");
     return c.json(await uploadFiles(c.env, tenant, auth, owner.id, files));

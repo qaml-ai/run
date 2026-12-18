@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { AGENT_PREFIX, STATUS, UNASSIGNED, UNTITLED_AGENT, sessionStatus, storedErrorCode, v3ErrorCode } from "../worker/src/v3/model.ts";
 import { approvalPerson, approvalPrompt } from "../worker/src/lib/approval.ts";
-import { assertRepoWriteSize, REPO_WRITE_JSON_MAX_BYTES } from "../worker/src/camelfs/repo-ops.ts";
+import { assertRepoWriteSize, REPO_WRITE_JSON_MAX_BYTES } from "../worker/src/camelfs/write-size.ts";
 import { redactSecretPatterns } from "../worker/src/lib/secret-patterns.ts";
 import { emailRunTitle, runTitle } from "../worker/src/agent/run-title.ts";
 import { API_ERROR_CODES } from "../worker/src/lib/error-codes.ts";

@@ -1,7 +1,8 @@
 import { Buffer } from "node:buffer";
 import { getAgentStub } from "../agent/shared.ts";
 import { CamelFsClient } from "../camelfs.ts";
-import { assertRepoWriteSize, writeRepoBatch } from "../camelfs/repo-ops.ts";
+import { assertRepoWriteSize } from "../camelfs/write-size.ts";
+import { writeRepoBatch } from "../camelfs/repo-ops.ts";
 import { apiError } from "../lib/error-codes.ts";
 import { FILE_LIMITS } from "../lib/limits.ts";
 import { runFileContentType } from "../run-files.ts";

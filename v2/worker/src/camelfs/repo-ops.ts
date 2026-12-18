@@ -2,7 +2,6 @@
  * Response-free core operations for camelFS repositories, shared 1:1 by `/v2/repos/*` REST routes (`index.ts`)
  * and Hosted MCP (`hosted-mcp-repos.ts`).
  */
-import { Buffer } from "node:buffer";
 import { forkTrackedRepo, type CamelFsClient, type CamelFsCommitInfo, type CamelFsRefInfo, type CamelFsWriteRequest, type CamelFsWriteResponse } from "../camelfs.ts";
 import type { RepoEventSource } from "./repo-events.ts";
 import {
@@ -27,8 +26,7 @@ export const READ_ALL_PAGE_DEFAULT_LIMIT = 50;
 export const READ_ALL_PAGE_MAX_LIMIT = 100;
 export const READ_ALL_PAGE_DEFAULT_BYTES = 32_000;
 export const READ_ALL_PAGE_MAX_BYTES = 48 * 1024;
-// A JSON write reaches the repository's Durable Object in one RPC, whose serialized arguments Workers caps at 32 MiB.
-export const REPO_WRITE_JSON_MAX_BYTES = 32 * 1024 * 1024;
+export { REPO_WRITE_JSON_MAX_BYTES } from "./write-size.ts";
 // One uploaded file (streaming R2 multipart upload limit on run.camelai.com and camelfsd MaxDeltaFileBytes).
 export const REPO_BLOB_MAX_BYTES = 500 * 1024 * 1024;
 // Inline MCP argument cap for `upload_blob` (larger blobs stream via PUT /v2/repos/:repoId/blobs/:hash).
@@ -367,13 +365,6 @@ export interface RepoBatchWriteInput {
   deletes?: string[];
   moves?: Array<{ from: string; to: string }>;
   eventSource?: RepoEventSource;
-}
-
-/** Uploads expand into generated paths and commit metadata. Check the actual RPC argument. */
-export function assertRepoWriteSize(request: CamelFsWriteRequest): void {
-  if (Buffer.byteLength(JSON.stringify(request)) > REPO_WRITE_JSON_MAX_BYTES) {
-    throw new ApiError(413, "request_too_large", `Repository write exceeds ${REPO_WRITE_JSON_MAX_BYTES} JSON bytes`);
-  }
 }
 
 export async function writeRepoBatch(
