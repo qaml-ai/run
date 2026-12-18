@@ -206,9 +206,11 @@ or `camelrun/default` model follows the account default. A later agent edit
 can make the session differ again. Equal effective models keep their stored value.
 The same idle check as PATCH skips running, queued and input-blocked sessions.
 A concurrent model change skips as `model_changed` and a session being deleted
-skips as `session_deleting`. Migrated agents awaiting a model choice have no
-usable default. Their sessions keep their overrides and skip as `model_required`
-even in previews, where they do not count toward `wouldSwitch`.
+skips as `session_deleting`. If a migrated agent still has `modelNeedsChoosing`,
+its sessions skip as `model_required` even after PATCH sets a model. This matches
+session creation without an override. Malformed non-string models also skip,
+while null or omitted models normally follow the account default. These `model_required`
+sessions keep their overrides and do not count toward `wouldSwitch` in previews.
 The reserved filter `agent: "unassigned"` matches nothing. Use the immutable ID
 to target a legacy agent with that slug. History, key scope
 and other settings stay intact. Each write is independent. Check `failures`

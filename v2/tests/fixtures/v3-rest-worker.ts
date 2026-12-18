@@ -84,6 +84,15 @@ export class TenantDO extends BaseTenant {
 
   async control(action: string) {
     const { sql, kv } = this.ctx.storage;
+    if (action === "legacy-models") {
+      // Reproduce stored values that bypass current definition validation.
+      for (const [slug, config] of Object.entries({
+        numeric: { model: 42 }, nested: { model: { id: "mock/other" } },
+        nullable: { model: null }, omitted: {}, disabled: { modelNeedsChoosing: false }, zero: { modelNeedsChoosing: 0 },
+      })) {
+        sql.exec("UPDATE definitions SET config_json=? WHERE slug=?", JSON.stringify(config), slug);
+      }
+    }
     if (action === "break-provider") {
       // This synthetic key id is absent from the fixture's vault. No provider request can run.
       sql.exec("UPDATE tenant_profile SET default_model='fixture/model'");

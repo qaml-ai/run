@@ -222,12 +222,13 @@ export function sessionModelTargets(t: Tenant, opts: { ids?: string[]; agent?: s
     where.push(visibleSession, "d.v3_id IS NOT NULL", differs);
     if (opts.agent) where.push(`d.v3_id=?${args.push(findAgent(t, opts.agent)?.v3_id ?? "")}`);
   }
+  // Match the creation guard's truthiness. json_extract returns 0 for false and NULL for a missing marker.
   // One AgentDO call per candidate plus index sync. Use the directory page size to bound fan-out.
   const rows = t.ctx.storage.sql.exec<{
     id: string; model: string | null; target: string | null; parent: string | null; differs: number; needsChoice: number;
   }>(`SELECT ${id} AS id, s.model, d.v3_id AS parent, ${differs} AS differs,
       CASE WHEN json_type(d.config_json, '$.model')='text' THEN ${model} END AS target,
-      (length(json_extract(d.config_json, '$.modelNeedsChoosing')) > 0
+      (json_extract(d.config_json, '$.modelNeedsChoosing') NOT IN ('', 0)
         OR json_type(d.config_json, '$.model') NOT IN ('null','text')) IS TRUE AS needsChoice
       ${source} WHERE ${where.join(" AND ")} ORDER BY ${id} LIMIT 201`, ...args).toArray();
   const more = rows.length > 200;

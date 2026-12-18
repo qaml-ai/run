@@ -171,19 +171,31 @@ test("v1 account migration: claims once at sign-in, merges, links, caps grants, 
     await post("agents", { slug: "ordinary" }, 201);
     const model = "anthropic/claude-haiku-5-5";
     const migrated = await post("sessions", { agent: "old-model", model }, 201);
-    for (const filter of [false, true]) {
-      const normal = await post("sessions", { agent: "ordinary", model }, 201);
-      const selection = filter ? { modelDiffers: true } : { ids: [migrated.id, normal.id] };
-      for (const dryRun of [true, false]) {
-        const result = await post("sessions/reset-models", { ...selection, dryRun });
-        assert.deepEqual(result.skips, [{ id: migrated.id, reason: "model_required" }]);
-        assert.equal(result.wouldSwitch, dryRun ? 1 : 0);
-        assert.equal(result.switched, dryRun ? 0 : 1);
-        const { agents } = await state(tenantId);
-        assert.equal(agents.find(a => a.id === migrated.id)?.model, model);
-        assert.equal(agents.find(a => a.id === normal.id)?.model, dryRun ? model : "camelrun/default");
+    async function checkResets() {
+      for (const filter of [false, true]) {
+        const normal = await post("sessions", { agent: "ordinary", model }, 201);
+        const selection = filter ? { modelDiffers: true } : { ids: [migrated.id, normal.id] };
+        for (const dryRun of [true, false]) {
+          const result = await post("sessions/reset-models", { ...selection, dryRun });
+          assert.deepEqual(result.skips, [{ id: migrated.id, reason: "model_required" }]);
+          assert.equal(result.wouldSwitch, dryRun ? 1 : 0);
+          assert.equal(result.switched, dryRun ? 0 : 1);
+          const { agents } = await state(tenantId);
+          assert.equal(agents.find(a => a.id === migrated.id)?.model, model);
+          assert.equal(agents.find(a => a.id === normal.id)?.model, dryRun ? model : "camelrun/default");
+        }
       }
     }
+    await checkResets();
+
+    // PATCH merges the model into the migrated config without clearing its marker.
+    await json(await call("/v3/agents/old-model", { method: "PATCH", headers, body: { model: "camelrun/default" } }));
+    const stored = (await state(tenantId)).definitions.find(d => d.slug === "old-model")!.config;
+    assert.equal(stored.model, "camelrun/default");
+    assert.ok(stored.modelNeedsChoosing);
+    const inherited = await post("sessions", { agent: "old-model" }, 409);
+    assert.equal(inherited.error.code, "model_required");
+    await checkResets();
   });
 
   await t.test("merges into an existing v2 tenant without overwriting its agents; GitHub starter credit blocks the v1 grant", async () => {
