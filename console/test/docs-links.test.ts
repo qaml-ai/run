@@ -4,7 +4,7 @@ import { DOCS, docsUrl, GOALS_GUIDE, type DocsPage } from "@/lib/docs";
 it("sends the MCP server guide and the export page to the docs site", () => {
   expect(docsUrl("mcp-server")).toBe("https://camelai.com/docs/camelrun/mcp-server");
   expect(docsUrl("export")).toBe("https://camelai.com/docs/camelrun/export");
-  expect(GOALS_GUIDE).toBe("https://camelai.com/docs/camelrun/mcp-server#end-users-goals-and-customer-events");
+  expect(GOALS_GUIDE).toBe("https://camelai.com/docs/camelrun/mcp-server#people-goals-customer-events-and-experiments");
 });
 
 it("keeps every page on the docs site", () => {
