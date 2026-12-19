@@ -11,6 +11,7 @@ agents and sessions. A simple path prefix replacement would target the wrong obj
 | `PUT /v2/definitions/help` | `POST /v3/agents` with `slug: "help"` to create. Use `PUT` to replace or `PATCH` to edit the agent. |
 | Copy a definition with its secrets | Pass `secretsFrom` on agent creation, replacement or update. See [Copy an agent with its secrets](README.md#copy-an-agent-with-its-secrets). |
 | `PUT /v2/agents/ticket-41` with `definition: "help"` | `POST /v3/sessions` with `{"key":"ticket-41","agent":"help"}` to create |
+| Edit a session's instructions, tools or MCP servers | `PATCH /v3/sessions/{session}/config`, `update_session_config` or `camelrun v3 sessions config <session>` |
 | `POST /v2/agents/ticket-41/runs` | `POST /v3/sessions/ticket-41/runs` or `/messages` |
 | Ensure an agent repo and write attachments with v2 | `POST /v3/sessions/ticket-41/files` or `upload_files` (32 MiB REST and repository JSON limits, 8 MiB MCP message limit). Pass the returned `files` to the run. |
 | `/v2/agents/{idOrKey}/workflows` and its subpaths | `/v3/sessions/{session}/workflows` with the same workflow IDs. Start, list, inspect, resume and cancel [workflows](README.md#workflows) here. V3 schedules can also target workflows. |
@@ -58,7 +59,6 @@ Some administrative calls require a tenant key.
 
 | Job | Where to do it |
 | --- | --- |
-| Change an existing session's instructions, tools or MCP servers | `PUT /v2/agents/{key}`. V3 can edit agent defaults and change a session's model or spend limit. |
 | Upload a file larger than the [v3 attachment limits](README.md#attach-files) | Ensure the session repo in v3, upload with `PUT /v2/repos/{repoId}/blobs/{hash}`, then commit with `POST /v2/repos/{repoId}/write`. Pass the committed path, commit hash and content type in v3 `files`. |
 | Manage repos and camelFS files | `/v2/repos` and `/v2/repos/{repoId}` with `/ls`, `/files`, `/grep`, `/write`, `/refs`, `/history`, `/diff`, `/restore` or `/fork`. |
 | Delegate coding tasks, fan out work or cancel tenant-wide work | `POST /v2/coding-tasks`, `POST /v2/swarms`, `POST /v2/cancel-all`. V3 can cancel individual runs. |

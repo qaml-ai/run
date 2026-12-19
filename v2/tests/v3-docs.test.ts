@@ -91,3 +91,50 @@ test("v3 OpenAPI distinguishes session creation, session runs and stateless runs
   assert.equal(replay.properties.budget.properties.maxSpendUsd.exclusiveMinimum, 0);
   assert.deepEqual(replay.oneOf, [{ required: ["turn"] }, { required: ["atSeq"] }]);
 });
+
+test("v3 agent writes and reads share defaults and exclude session-only inputs", () => {
+  const { paths, components: { schemas } } = JSON.parse(openapi);
+  const session = paths["/v3/sessions"].post.requestBody.content["application/json"].schema.properties;
+  const config = schemas.AgentConfig.properties;
+  assert.equal(schemas.Agent.properties.config.$ref, "#/components/schemas/AgentConfig");
+  for (const field of ["skills", "sandbox", "workspace", "keyScope", "runLimits", "browser", "credentials"]) {
+    assert.ok(config[field], field);
+    assert.deepEqual(config[field], session[field]);
+  }
+  for (const field of ["githubRepos", "prompt", "idempotencyKey", "maxSteps", "wait"]) {
+    assert.ok(session[field] && !config[field], field);
+  }
+  const agent = paths["/v3/agents/{agent}"];
+  for (const op of [paths["/v3/agents"].post, agent.put, agent.patch]) {
+    const body = op.requestBody.content["application/json"].schema;
+    const { slug, name, config: nested, ...flat } = body.properties;
+    assert.ok(slug && name && op.requestBody.required);
+    assert.deepEqual(body.required, op.operationId === "create_agent" ? ["slug"] : undefined);
+    assert.deepEqual(flat, config);
+    assert.deepEqual(nested, schemas.Agent.properties.config);
+    assert.deepEqual(body.if.required, ["config"]);
+    assert.deepEqual(body.then.propertyNames.enum, ["slug", "name", "config"]);
+    assert.ok(op.parameters.some((p: { name: string; in: string }) => p.name === "secretsFrom" && p.in === "query"));
+  }
+});
+
+test("v3 OpenAPI includes optional REST inputs on the routes that honor them", () => {
+  const { paths } = JSON.parse(openapi);
+  const body = (path: string, method = "post") =>
+    paths["/v3/" + path][method].requestBody.content["application/json"].schema;
+  const model = body("sessions/{session}/model", "patch");
+  assert.deepEqual(model.required, ["model", "expectedModel"]);
+  assert.deepEqual(model.properties.keyScope.type, ["string", "null"]);
+  assert.deepEqual(body("sessions/{session}/fork").properties.toolIdentity.required, ["subject"]);
+  assert.ok(body("sessions/{session}/workflows").properties.notifyOnComplete);
+  assert.ok(!body("workflows").properties.notifyOnComplete);
+  const params = (path: string, method = "get") =>
+    paths["/v3/" + path][method].parameters.map((p: { name: string }) => p.name);
+  assert.ok(params("credentials/{key}", "put").includes("If-None-Match"));
+  assert.ok(params("sessions/{session}/runs/{runId}/calls").includes("by"));
+  assert.ok(!params("runs/{runId}/calls").includes("by"));
+  assert.ok(params("events").includes("userId"));
+  for (const path of ["runs", "runs/summary"]) {
+    for (const name of ["user", "userFirstSeenSince", "userFirstSeenUntil"]) assert.ok(params(path).includes(name));
+  }
+});
