@@ -7,14 +7,11 @@ import { accountName } from "@/components/signed-in-as";
 import { GoogleMark } from "@/components/ui/logo";
 import { SettingsRow, SettingsRows, SettingsSection, SettingsSections } from "@/components/settings-section";
 import { LinkPreviousAccount, LinkPreviousAccountResult } from "@/components/v1-migration";
-import { StatusBadge } from "@/components/status";
 import { EmailVerification } from "@/components/verify-email";
 import { ChangePassword } from "@/components/change-password";
 import { api, canonicalApiOrigin, type Me } from "@/lib/api";
 import { Link } from "@/lib/router";
-import { planLabel } from "@/lib/status";
 import { useLimits } from "@/lib/client/limits";
-import { usePreview } from "@/lib/preview";
 
 const LINK = "text-foreground decoration-foreground/30 hover:decoration-foreground underline underline-offset-4 outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background";
 
@@ -33,7 +30,7 @@ function Copyable({ value, label }: { value: string; label: string }) {
   );
 }
 
-/** The preview has no plans: the account's real concurrency limit, and the way to raise it. */
+/** The account's concurrency limit, and the way to raise it. */
 function SessionLimitRow() {
   const { data, error } = useLimits();
   const limit = data?.concurrentSessions.limit;
@@ -50,7 +47,6 @@ function SessionLimitRow() {
 }
 
 export function AccountPage({ me }: { me: Me }) {
-  const preview = usePreview();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
   const apiBase = `${canonicalApiOrigin()}/v2`;
@@ -80,11 +76,10 @@ export function AccountPage({ me }: { me: Me }) {
       />
       <LinkPreviousAccountResult className="mb-6" />
       <SettingsSections>
-        <SettingsSection title="Profile" description={preview ? "Who you're signed in as, and how much your account can run." : "Who you're signed in as, and your account's plan."}>
+        <SettingsSection title="Profile" description="Who you're signed in as, and how much your account can run.">
           <SettingsRows>
-            {/* `/v2/me` names the team this session acts in, not the person (the API has no person's name), so the
-                preview shows who by their address, then the team by its name. */}
-            {!(preview && me.team) && <SettingsRow label="Name"><span className="font-medium">{accountName(me)}</span></SettingsRow>}
+            {/* /v2/me names the team. The address identifies the person. */}
+            {!me.team && <SettingsRow label="Name"><span className="font-medium">{accountName(me)}</span></SettingsRow>}
             {address && (
               <SettingsRow label={me.email ? "Email" : "GitHub"}>
                 <span className="break-all">{address}</span>
@@ -93,13 +88,8 @@ export function AccountPage({ me }: { me: Me }) {
                 {me.email && <EmailVerification me={me} />}
               </SettingsRow>
             )}
-            {preview && me.team && <SettingsRow label="Team"><span className="font-medium">{me.team.name}</span></SettingsRow>}
-            {/* The plan's limits and the credit live on Billing; this row is the way there. */}
-            {preview ? <SessionLimitRow /> : <SettingsRow label="Plan">
-              <StatusBadge tone="outline">{planLabel(me.tier)}</StatusBadge>
-              <span aria-hidden="true" className="text-muted-foreground">·</span>
-              <Link to="settings/billing" className={LINK}>See limits and credit in Billing</Link>
-            </SettingsRow>}
+            {me.team && <SettingsRow label="Team"><span className="font-medium">{me.team.name}</span></SettingsRow>}
+            <SessionLimitRow />
           </SettingsRows>
         </SettingsSection>
 

@@ -6,7 +6,6 @@ import {
   agentItem, FIND_PAGES, keywordsMatching, modelItem, rankFind, runItem, sessionItem, SidebarSearch, type FindItem,
 } from "@/components/command-search";
 import type { ExperimentDetail, ExperimentResults, Session } from "@/lib/client/types";
-import { consumePreview } from "@/lib/preview";
 import { AccountPage } from "@/pages/account";
 import { BillingPage } from "@/pages/billing";
 import { describeChange, ExperimentsPage, firstNewLine, resultWords } from "@/pages/experiments";
@@ -15,20 +14,15 @@ const me = {
   tenantId: "team", tenant: "team", accountId: "maya", name: "Maya", tier: "pro",
   balanceUsd: 40, busyAgents: { active: 2, limit: 25 },
 };
-const previewKey = `camelrun.preview:${me.accountId}`;
 
-function openConsole(path: string, preview = true) {
+function openConsole(path: string) {
   history.replaceState(null, "", "/console/" + path);
-  localStorage.setItem(previewKey, preview ? "new-console" : "off");
-  consumePreview(me);
 }
 
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
-  localStorage.removeItem(previewKey);
   history.replaceState(null, "", "/");
-  consumePreview(me);
 });
 
 const now = Date.UTC(2026, 11, 15, 12);
@@ -346,9 +340,7 @@ describe("Billing", () => {
     const activity = within(screen.getByRole("region", { name: "Activity" }));
     const headers = activity.getAllByRole("columnheader");
     expect(headers.map(header => header.textContent)).toEqual(["Description", "Date", "Amount"]);
-    // The shared head takes the preview's sentence case in CSS, under <html data-preview>.
-    expect(document.documentElement.hasAttribute("data-preview")).toBe(true);
-    for (const header of headers) expect(header.classList).toContain("preview:normal-case");
+    for (const header of headers) expect(header.classList).toContain("normal-case");
     expect(activity.getByRole("cell", { name: /^Usage\b/ })).toBeTruthy();
   });
 
@@ -361,16 +353,7 @@ describe("Billing", () => {
     expect(limits.querySelector(".bg-accent")).toBeNull();
   });
 
-  it("keeps Plan and limits outside the preview", () => {
-    openConsole("settings/billing?from=limit", false);
-    renderBilling(37);
-    expect(screen.queryByText("Raising your limit")).toBeNull();
-    const plan = within(screen.getByRole("region", { name: "Plan and limits" }));
-    expect(plan.getByText("Plan")).toBeTruthy();
-    expect(plan.getByText("Running at once")).toBeTruthy();
-    expect(plan.getByText("Up to 37")).toBeTruthy();
-    expect(screen.queryByText(limitLabel)).toBeNull();
-  });
+
 });
 
 describe("Account", () => {
@@ -387,19 +370,10 @@ describe("Account", () => {
       .toBe("/console/settings/billing?from=limit");
   });
 
-  it("keeps the plan and the regular Billing link outside the preview", () => {
-    openConsole("settings/account", false);
-    render(<AccountPage me={me} />);
-    const profile = within(screen.getByRole("region", { name: "Profile" }));
-    const plan = within(profile.getByText("Plan").parentElement!);
-    expect(plan.getByText("Pro")).toBeTruthy();
-    expect(plan.getByRole("link", { name: "See limits and credit in Billing" }).getAttribute("href"))
-      .toBe("/console/settings/billing");
-    expect(profile.queryByText(limitLabel)).toBeNull();
-  });
+
 });
 
-describe("preview experiments", () => {
+describe("experiments", () => {
   type Experiment = Omit<ExperimentDetail, "sessionId" | "sessionKey"> & { agentId: string; agentKey: string };
   const base = "/console/v2/experiments";
   const draft: Experiment = {

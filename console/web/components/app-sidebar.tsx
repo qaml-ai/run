@@ -6,19 +6,19 @@ import { RunLogo } from "@/components/ui/logo";
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import { AccountMenu } from "@/components/account-menu";
 import { CreditChip, CreditRow } from "@/components/billing-banner";
-import { FootNav, MainNav, SettingsNav } from "@/components/console-nav";
+import { FootNav, SettingsNav } from "@/components/console-nav";
 import type { Billing, Me } from "@/lib/api";
 import type { Route } from "@/lib/nav";
 import type { Step } from "@/lib/onboarding";
 import { Link } from "@/lib/router";
 import { cn, lazyNamed } from "@/lib/utils";
 
-const PreviewNav = lazyNamed(() => import("@/components/preview-nav"), "PreviewNav");
-// Settings has its own nav, but the same search and ⌘K as the rest of the preview (the same chunk as PreviewNav's).
+const MainNav = lazyNamed(() => import("@/components/main-nav"), "MainNav");
+// Settings has its own nav and shares the same search and ⌘K.
 const SidebarSearch = lazyNamed(() => import("@/components/command-search"), "SidebarSearch");
 
 // The logo and account menu stay usable if this chunk fails.
-class PreviewNavBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
+class MainNavBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
   state = { failed: false };
   static getDerivedStateFromError() { return { failed: true }; }
   render() { return this.state.failed ? null : this.props.children; }
@@ -26,7 +26,6 @@ class PreviewNavBoundary extends Component<{ children: ReactNode }, { failed: bo
 
 export interface SidebarProps {
   route: Route;
-  preview?: boolean;
   me: Me;
   billing?: Billing;
   /** The `to` of the current main or settings item, if any. */
@@ -36,8 +35,6 @@ export interface SidebarProps {
   setup?: Step[];
   /** Get started is the page shown. */
   starting: boolean;
-  /** Agents whose latest run failed (not those waiting for a reply); undefined while unknown. */
-  needsYou?: number;
 }
 
 /**
@@ -66,7 +63,7 @@ function SetupCard({ steps, active }: { steps?: Step[]; active: boolean }) {
           >
             <span className="flex items-baseline justify-between gap-2">
               <span className="text-[13px] font-medium">Get started</span>
-              <span aria-hidden="true" className="text-muted-foreground font-mono preview:font-sans text-xs tabular-nums">
+              <span aria-hidden="true" className="text-muted-foreground font-sans text-xs tabular-nums">
                 {done}/{total}
               </span>
               <span className="sr-only">{`${done} of ${total} steps done.`}</span>
@@ -91,30 +88,28 @@ function SetupCard({ steps, active }: { steps?: Step[]; active: boolean }) {
 }
 
 /** The sidebar's whole column, for the desktop aside and the mobile sheet alike. */
-export function SidebarContent({ route, me, billing, current, overviewTo, setup, starting, needsYou, preview, end }: SidebarProps & { end?: ReactNode }) {
+export function SidebarContent({ route, me, billing, current, overviewTo, setup, starting, end }: SidebarProps & { end?: ReactNode }) {
   return (
     <div className="flex h-full flex-col">
       <div className="flex h-14 shrink-0 items-center px-5">
-        <Link to={preview ? overviewTo : ""} aria-label="camelRun home" className="focus-visible:ring-ring -m-1 p-1 outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-background">
+        <Link to={overviewTo} aria-label="camelRun home" className="focus-visible:ring-ring -m-1 p-1 outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-background">
           <RunLogo />
         </Link>
         {end}
       </div>
       <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-3 pt-1 pb-3">
         {route.area === "settings" ? (
-          <SettingsNav current={current} teams={!!me.team} preview={preview} search={preview && (
-            <PreviewNavBoundary>
+          <SettingsNav current={current} teams={!!me.team} search={(
+            <MainNavBoundary>
               <Suspense fallback={<div aria-hidden="true" className="border-border bg-background mb-2 h-8 shrink-0 border" />}><SidebarSearch /></Suspense>
-            </PreviewNavBoundary>
+            </MainNavBoundary>
           )} />
         ) : (
           <>
             <SetupCard steps={setup} active={starting} />
-            {preview
-              ? <PreviewNavBoundary>
-                  <Suspense fallback={null}><PreviewNav current={current} overviewTo={overviewTo} /></Suspense>
-                </PreviewNavBoundary>
-              : <MainNav current={current} overviewTo={overviewTo} needsYou={needsYou} />}
+            <MainNavBoundary>
+              <Suspense fallback={null}><MainNav current={current} overviewTo={overviewTo} /></Suspense>
+            </MainNavBoundary>
             <div className="min-h-6 flex-1" />
             <FootNav />
           </>
@@ -129,12 +124,9 @@ export function SidebarContent({ route, me, billing, current, overviewTo, setup,
   );
 }
 
-/**
- * Under 1024px: a 56px bar with the menu button, the logo and the credit chip. While agents need you, the menu button
- * wears the nav's ink square, so the count inside isn't a surprise.
- */
-export function MobileTopBar({ billing, needsYou, homeTo = "", onOpenNav }: {
-  billing?: Billing; needsYou?: number; homeTo?: string; onOpenNav: () => void;
+/** Under 1024px the bar holds the menu button, logo and credit chip. */
+export function MobileTopBar({ billing, homeTo, onOpenNav }: {
+  billing?: Billing; homeTo: string; onOpenNav: () => void;
 }) {
   return (
     <header className="bg-sidebar border-sidebar-border sticky top-0 z-30 flex h-14 shrink-0 items-center border-b pr-4 pl-2 sm:pr-6 sm:pl-4 lg:hidden">
@@ -142,11 +134,10 @@ export function MobileTopBar({ billing, needsYou, homeTo = "", onOpenNav }: {
         variant="ghost"
         size="icon"
         className="relative size-10"
-        aria-label={needsYou ? `Open navigation (${needsYou} ${needsYou === 1 ? "agent's" : "agents'"} latest run failed)` : "Open navigation"}
+        aria-label="Open navigation"
         onClick={onOpenNav}
       >
         <Menu className="size-5" />
-        {!!needsYou && <span aria-hidden="true" className="bg-foreground absolute top-2 right-2 size-1.5" />}
       </Button>
       <Link to={homeTo} aria-label="camelRun home" className="focus-visible:ring-ring ml-1 p-1 outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-background">
         <RunLogo />

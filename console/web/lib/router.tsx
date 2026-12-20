@@ -99,20 +99,6 @@ export function navigate(to: string, { replace = false, state }: {
   guarded(to, () => go(to, replace, state));
 }
 
-/** Commit only after the same checks as a Home link. Stay in this document if persistence failed. */
-export function navigateHome(persist: () => boolean | Promise<boolean>, onFallback?: () => void) {
-  guarded("", async () => {
-    if (!await persist()) {
-      go("", true);
-      onFallback?.();
-      return;
-    }
-    // Discard already confirmed this navigation. Don't ask again at unload.
-    for (const guard of guards) removeEventListener("beforeunload", guard.beforeUnload);
-    location.replace(BASE);
-  });
-}
-
 // Back and Forward: this listener is added when the module loads, before any page listens, so a blocked move can be
 // undone (the address put back) before the page under it changes.
 if (typeof window !== "undefined") {
@@ -183,7 +169,7 @@ export function useNavigationGuard(when: boolean, { allows, holds, ...copy }: Gu
       blocks: to => !latest.current.allows?.(to),
       holds: () => !!latest.current.holds?.(),
     };
-    // A page can tidy its address with replaceState (agents?new=1, a filter): a blocked Back puts back this one.
+    // A page can tidy its address with replaceState (sessions?new=1, a filter): a blocked Back puts back this one.
     lastUrl = here();
     guards.add(guard);
     addEventListener("beforeunload", guard.beforeUnload);

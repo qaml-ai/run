@@ -836,7 +836,7 @@ describe("Running and queued runs", () => {
     expect(confirm.getByText(
       "Stop this run now? Clara won't get a reply to this message. The session stays open, so a new message starts a new run.",
     )).toBeTruthy();
-    expect(confirm.getByRole("button", { name: "Stop run" })).toBeTruthy();
+    expect(confirm.getByRole("button", { name: "Stop run" }).getAttribute("data-variant")).toBe("default");
     fireEvent.click(confirm.getByRole("button", { name: "Keep it running" }));
     expect(screen.queryByRole("group", { name: "Stop this run" })).toBeNull();
     expect(api.cancelRun).not.toHaveBeenCalled();

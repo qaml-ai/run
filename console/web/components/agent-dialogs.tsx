@@ -9,7 +9,6 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { api, ApiError } from "@/lib/api";
-import { usePreview } from "@/lib/preview";
 import { navigate } from "@/lib/router";
 
 /**
@@ -64,9 +63,6 @@ export function ConfirmDialog({ open, onOpenChange, title, description, confirm,
   );
 }
 
-/** Under the new console preview these are sessions; with the preview off every word stays as it was. */
-const useNoun = () => (usePreview() ? { noun: "session", named: "A session named", path: "sessions" } : { noun: "agent", named: "An agent named", path: "agents" });
-
 /** Delete an agent, after saying what goes with it. */
 export function DeleteAgentDialog({ agent, open, onOpenChange, onDeleted }: {
   agent: { id: string; key: string };
@@ -74,14 +70,13 @@ export function DeleteAgentDialog({ agent, open, onOpenChange, onDeleted }: {
   onOpenChange: (open: boolean) => void;
   onDeleted: () => void;
 }) {
-  const { noun } = useNoun();
   return (
     <ConfirmDialog
       open={open}
       onOpenChange={onOpenChange}
       title={`Delete ${agent.key}?`}
       description="Its conversation, runs and schedules are deleted for good, and a run in progress stops. Its repository stays under Repositories."
-      confirm={`Delete ${noun}`}
+      confirm="Delete session"
       destructive
       onConfirm={async () => {
         // The deletion finishes in the background (202): wait for it briefly, so the list it returns to no longer has it.
@@ -90,7 +85,7 @@ export function DeleteAgentDialog({ agent, open, onOpenChange, onDeleted }: {
           await new Promise((resolve) => setTimeout(resolve, 500));
           deletion = await api<{ status?: string; statusUrl?: string }>(deletion.statusUrl);
         }
-        if (deletion?.status === "failed") throw new Error(`The ${noun} could not be deleted. Try again.`);
+        if (deletion?.status === "failed") throw new Error("The session could not be deleted. Try again.");
         onDeleted();
       }}
     />
@@ -106,7 +101,6 @@ export function DuplicateAgentDialog({ agent, open, onOpenChange }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }) {
-  const { noun, named, path } = useNoun();
   const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
@@ -128,9 +122,9 @@ export function DuplicateAgentDialog({ agent, open, onOpenChange }: {
     try {
       const copy = await api<{ id: string }>(`/v2/agents/${encodeURIComponent(agent.id)}/fork`, { method: "POST", body: { key } });
       onOpenChange(false);
-      navigate(`${path}/${copy.id}`);
+      navigate(`sessions/${copy.id}`);
     } catch (caught) {
-      setError(caught instanceof ApiError && caught.status === 409 ? `${named} ${key} already exists. Pick another name.` : (caught as Error).message);
+      setError(caught instanceof ApiError && caught.status === 409 ? `A session named ${key} already exists. Pick another name.` : (caught as Error).message);
     } finally {
       setBusy(false);
     }
@@ -143,7 +137,7 @@ export function DuplicateAgentDialog({ agent, open, onOpenChange }: {
           <DialogHeader>
             <DialogTitle>Duplicate {agent.key}</DialogTitle>
             <DialogDescription>
-              The copy starts with this {noun}'s conversation, files and settings. After that, the two change separately.
+              The copy starts with this session's conversation, files and settings. After that, the two change separately.
             </DialogDescription>
           </DialogHeader>
           <div className="grid gap-2">

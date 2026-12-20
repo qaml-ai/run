@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { Table, TableBody, TableCell, OpsTableHead as TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import type { PagesReport } from "@/lib/admin-report-types";
 import { count as number } from "@/lib/ops";
 const percentFormat = new Intl.NumberFormat("en-US", { style: "percent", maximumFractionDigits: 1 });

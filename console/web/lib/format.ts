@@ -121,3 +121,5 @@ export const plural = (count: number, one: string, many = `${one}s`): string =>
 /** "a", "a and b", "a, b and c"; or "a or b" to ask any one of them. */
 export const joinWords = (items: string[], last: "and" | "or" = "and"): string =>
   items.length < 2 ? items.join("") : `${items.slice(0, -1).join(", ")} ${last} ${items.at(-1)}`;
+
+export const utcDay = (now: number) => new Date(now).toISOString().slice(0, 10);

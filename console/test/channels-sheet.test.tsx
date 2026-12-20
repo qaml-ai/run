@@ -1,4 +1,3 @@
-import "./use-old-console";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import type { Channel, ChannelEvent, ChannelSummary, ChannelUndeliveredPart } from "../web/lib/api";
@@ -217,7 +216,7 @@ it("explains credit use in the intro and conversation memory in the empty state"
   expect(screen.getByText("Each Telegram or Slack message, email or HTTP request starts a run, which spends your credit.", {
     selector: '[data-slot="tab-intro"] p',
   })).toBeTruthy();
-  expect(within(empty).getByText("Connect Telegram, Slack, email or your own app. Each conversation gets an agent that remembers it.")).toBeTruthy();
+  expect(within(empty).getByText("Connect Telegram, Slack, email or your own app. Each conversation gets a session that remembers it.")).toBeTruthy();
 });
 
 it("explains how turning off public Telegram and email channels affects customers", async () => {

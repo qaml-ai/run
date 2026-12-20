@@ -6,7 +6,7 @@ export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs))
 }
 
-/** Silkscreen, the pixel face of eyebrows, badges, table heads and brand buttons. */
+/** Silkscreen, the pixel face of eyebrows, badges, ops table heads and brand buttons. */
 export const PIXEL_STYLE = { fontFamily: '"Silkscreen", monospace' } as const
 
 /** Wrap a dynamically imported module's named export for `React.lazy`. */

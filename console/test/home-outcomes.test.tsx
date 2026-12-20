@@ -59,7 +59,6 @@ function start(path: string, { noGoals, failTotalsOnce, issues, truncated }: {
   vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
     const target = new URL(url, location.origin);
     const route = target.pathname.replace("/console/v2/", "");
-    const q = Object.fromEntries(target.searchParams);
     if (route in responses) return Response.json(responses[route]);
     const statement = route === "analytics/sql" ? String(JSON.parse(String(init?.body)).sql) : "";
     if (statement.includes(" AS reached")) return people(statement);
@@ -113,7 +112,6 @@ function start(path: string, { noGoals, failTotalsOnce, issues, truncated }: {
     throw new Error("Unexpected request " + url);
   }));
   history.replaceState({ consoleIndex: 0 }, "", "/console/" + path);
-  localStorage.setItem("camelrun.preview:test", "new-console");
   return render(<App />);
 }
 

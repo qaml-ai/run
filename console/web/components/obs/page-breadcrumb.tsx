@@ -1,7 +1,7 @@
 import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbSeparator } from "@/components/ui/breadcrumb";
 import { Link } from "@/lib/router";
 
-export function PreviewBreadcrumb({ to, label }: { to: string; label: string }) {
+export function PageBreadcrumb({ to, label }: { to: string; label: string }) {
   return (
     <Breadcrumb>
       <BreadcrumbList>

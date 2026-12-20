@@ -1,4 +1,3 @@
-import "./use-old-console";
 import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -112,25 +111,25 @@ describe("Answers with", () => {
     const field = sheet.getByLabelText("Answers with");
     expect(field.textContent).toBe("Pick one");
     await user.click(field);
-    const popup = within(await screen.findByRole("dialog", { name: "Definitions and agents" }));
+    const popup = within(await screen.findByRole("dialog", { name: "Agents and sessions" }));
     expect(optionNames()).toEqual([
-      "No definition · default model, no instructions",
-      "support · support-triage runs on it",
+      "Default model only · no instructions or tools",
+      "support · 1 session",
       "support-triage-telegram",
       "support-triage · a copy that won't follow its changes",
       "weekly-digest · a copy that won't follow its changes",
     ]);
-    expect(within(popup.getByRole("group", { name: "Definitions" })).getAllByRole("option")).toHaveLength(2);
-    expect(within(popup.getByRole("group", { name: "Copy an agent's setup" })).getAllByRole("option")).toHaveLength(2);
+    expect(within(popup.getByRole("group", { name: "Agents" })).getAllByRole("option")).toHaveLength(2);
+    expect(within(popup.getByRole("group", { name: "Copy a session's setup" })).getAllByRole("option")).toHaveLength(2);
 
-    const search = popup.getByPlaceholderText("Search definitions and agents");
+    const search = popup.getByPlaceholderText("Search agents and sessions");
     await user.type(search, "weekly");
     expect(optionNames()).toEqual(["weekly-digest · a copy that won't follow its changes"]);
     // An agent's name also finds the definition it runs on.
     await user.clear(search);
     await user.type(search, "support-triage");
     expect(optionNames()).toEqual([
-      "support · support-triage runs on it",
+      "support · 1 session",
       "support-triage-telegram",
       "support-triage · a copy that won't follow its changes",
     ]);
@@ -145,30 +144,30 @@ describe("Answers with", () => {
     const user = userEvent.setup();
     const sheet = mode === "Add" ? (await openAdd(/^Telegram/, user)).sheet : await openEdit(user, telegram.name);
     await user.click(sheet.getByLabelText("Answers with"));
-    const popup = within(await screen.findByRole("dialog", { name: /^Definitions/ }));
-    expect(popup.getByText("Loading definitions…")).toBeTruthy();
+    const popup = within(await screen.findByRole("dialog", { name: /^Agents/ }));
+    expect(popup.getByText("Loading agents…")).toBeTruthy();
     expect(popup.queryByRole("option", { name: "support-triage-telegram" })).toBeNull();
 
     await act(async () => read.resolve({ definitions }));
     expect(await popup.findByRole("option", { name: "support-triage-telegram" })).toBeTruthy();
-    expect(popup.queryByText("Loading definitions…")).toBeNull();
+    expect(popup.queryByText("Loading agents…")).toBeNull();
   });
 
   it("sums up a chosen definition: its model, its tools, and when edits arrive", async () => {
     renderChannels();
     const { user, sheet } = await openAdd(/^Telegram/);
-    expect(sheet.getByText(/made from a definition: a saved model, instructions and tools\. A channel can't answer as an agent you already have\./)).toBeTruthy();
+    expect(sheet.getByText(/Each conversation gets its own session of the agent you pick, with its model, instructions and tools\./)).toBeTruthy();
     await user.click(sheet.getByLabelText("Answers with"));
     await user.click(await screen.findByRole("option", { name: /^support · / }));
     expect(sheet.getByLabelText("Answers with").textContent).toBe("support");
-    const summary = sheet.getByText("Edits to the definition reach each conversation from its next message.").parentElement!;
-    expect(summary.textContent).toBe("anthropic/claude-sonnet-4-5 · 2 toolsEdits to the definition reach each conversation from its next message.");
+    const summary = sheet.getByText("Edits to the agent reach each conversation from its next message.").parentElement!;
+    expect(summary.textContent).toBe("anthropic/claude-sonnet-4-5 · 2 toolsEdits to the agent reach each conversation from its next message.");
 
-    // No definition keeps its own words, and no summary.
+    // Default model only keeps its own words, and no summary.
     await user.click(sheet.getByLabelText("Answers with"));
-    await user.click(await screen.findByRole("option", { name: /^No definition/ }));
-    expect(sheet.getByLabelText("Answers with").textContent).toBe("No definition");
-    expect(sheet.getByText("Its agents use the default model, with no instructions or tools.")).toBeTruthy();
+    await user.click(await screen.findByRole("option", { name: /^Default model only/ }));
+    expect(sheet.getByLabelText("Answers with").textContent).toBe("Default model only");
+    expect(sheet.getByText("Its sessions use the default model, with no instructions or tools.")).toBeTruthy();
     expect(sheet.queryByText(/2 tools/)).toBeNull();
   });
 
@@ -189,14 +188,14 @@ describe("Answers with", () => {
     await user.click(await screen.findByRole("option", { name: /^weekly-digest/ }));
     expect(sheet.getByLabelText("Answers with").textContent).toBe("weekly-digest · a copy");
     expect(sheet.getByText(/^Saves a copy of/).textContent).toBe(
-      "Saves a copy of weekly-digest's setup as the definition weekly-digest-telegram. Later changes to the agent won't apply to this channel.",
+      "Saves a copy of weekly-digest's setup as the agent weekly-digest-telegram. Later changes to the session won't apply to this channel.",
     );
 
     await user.click(sheet.getByLabelText("Answers with"));
     await user.click(await screen.findByRole("option", { name: /^support-triage · / }));
     // support-triage-telegram is taken: the copy takes -2.
     expect(sheet.getByText(/^Saves a copy of/).textContent).toBe(
-      "Saves a copy of support-triage's setup as the definition support-triage-telegram-2. Later changes to the agent won't apply to this channel.",
+      "Saves a copy of support-triage's setup as the agent support-triage-telegram-2. Later changes to the session won't apply to this channel.",
     );
     expect(sheet.getByRole("button", { name: "Use support" })).toBeTruthy();
 
@@ -229,7 +228,7 @@ describe("Answers with", () => {
     const { user, sheet } = await openAdd(/^Slack/);
     await user.click(sheet.getByLabelText("Answers with"));
     await user.click(await screen.findByRole("option", { name: /^help-slack/ }));
-    expect(sheet.getByText(/^Saves a copy of/).textContent).toContain("as the definition help-slack.");
+    expect(sheet.getByText(/^Saves a copy of/).textContent).toContain("as the agent help-slack.");
     await user.type(sheet.getByLabelText("Name"), created.name);
 
     defs = ["help-slack", "help-slack-2"].map(slug => ({ slug, config: {}, createdAt: 1, updatedAt: 1 }));
@@ -250,7 +249,7 @@ describe("pasted keys", () => {
     const { user, sheet } = await openAdd(/^Telegram/);
     await user.type(sheet.getByLabelText("Name"), "Helper");
     await user.click(sheet.getByLabelText("Answers with"));
-    await user.click(await screen.findByRole("option", { name: /^No definition/ }));
+    await user.click(await screen.findByRole("option", { name: /^Default model only/ }));
     const token = sheet.getByLabelText("Bot token");
     await user.type(token, "123456:short");
     await user.click(sheet.getByRole("button", { name: "Add channel" }));
@@ -494,8 +493,8 @@ describe("Edit", () => {
     const user = userEvent.setup();
     const sheet = await openEdit(user, "Support bot");
     await user.click(sheet.getByRole("button", { name: /^Advanced/ }));
-    expect(sheet.getByLabelText("Conversations").textContent).toBe("One agent per chat or topic");
-    expect(sheet.getByText("Each chat gets its own agent, and so does each topic in a group with topics, so it remembers that conversation.")).toBeTruthy();
+    expect(sheet.getByLabelText("Conversations").textContent).toBe("One session per chat or topic");
+    expect(sheet.getByText("Each chat gets its own session, and so does each topic in a group with topics, so it remembers that conversation.")).toBeTruthy();
   });
 });
 
@@ -515,7 +514,7 @@ describe("Add channel's words", () => {
     const { user, sheet } = await openAdd(/^Email/);
     await user.type(sheet.getByLabelText("Name"), "Inbox");
     await user.click(sheet.getByLabelText("Answers with"));
-    await user.click(await screen.findByRole("option", { name: /^No definition/ }));
+    await user.click(await screen.findByRole("option", { name: /^Default model only/ }));
     await user.type(sheet.getByLabelText("Allowlist"), "me@example.com");
     const address = sheet.getByLabelText(/^Address/);
     await user.type(address, "support");
@@ -536,13 +535,13 @@ describe("Add channel's words", () => {
 
 describe("shared words", () => {
   it("names Telegram's scopes by chat and topic, and leaves the others", () => {
-    expect(scopeLabel("thread", "telegram")).toBe("One agent per chat or topic");
-    expect(scopeLabel("chat", "telegram")).toBe("One agent per chat, across topics");
-    expect(scopeLabel("user", "telegram")).toBe("One agent per person");
-    expect(scopeLabel("thread", "slack")).toBe("One agent per thread");
-    expect(scopeLabel("thread")).toBe("One agent per thread");
-    expect(scopeLine("telegram", "chat")).toBe("Each chat gets one agent, which remembers everything said there, in every topic.");
-    expect(scopeLine("slack", "chat")).toBe("Each Slack channel or direct message gets one agent, which remembers everything said there.");
+    expect(scopeLabel("thread", "telegram")).toBe("One session per chat or topic");
+    expect(scopeLabel("chat", "telegram")).toBe("One session per chat, across topics");
+    expect(scopeLabel("user", "telegram")).toBe("One session per person");
+    expect(scopeLabel("thread", "slack")).toBe("One session per thread");
+    expect(scopeLabel("thread")).toBe("One session per thread");
+    expect(scopeLine("telegram", "chat")).toBe("Each chat gets one session, which remembers everything said there, in every topic.");
+    expect(scopeLine("slack", "chat")).toBe("Each Slack channel or direct message gets one session, which remembers everything said there.");
   });
 
   it("warns that turning off a public channel leaves customers without an answer", () => {

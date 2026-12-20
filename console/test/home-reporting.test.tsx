@@ -38,7 +38,6 @@ function start(path: string, reply?: { sql?: Response | ((sql: string, limit: nu
   vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(176);
   vi.spyOn(Date, "now").mockReturnValue(now);
   localStorage.setItem("camelrun:setup:test", "skipped");
-  localStorage.setItem("camelrun.preview:test", "new-console");
   history.replaceState({ consoleIndex: 0 }, "", "/console/" + path);
   const fetcher = vi.fn(async (url: string, init: RequestInit) => {
     switch (url.split("?")[0]) {

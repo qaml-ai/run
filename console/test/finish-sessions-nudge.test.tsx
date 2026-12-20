@@ -3,7 +3,6 @@ import { afterEach, expect, it, vi } from "vitest";
 import { McpConnectProvider } from "@/components/mcp-connect";
 import { McpNudge } from "@/components/mcp-nudge";
 import { setAgentIndexAccount } from "@/lib/agent-index";
-import { consumePreview } from "@/lib/preview";
 import { navigate } from "@/lib/router";
 import { agent } from "./agent-fixtures";
 
@@ -16,11 +15,8 @@ const sessionAsk = "“Which of my agents cost\nthe most this week?”";
 const quote = () => screen.getByRole("region", { name: /Ask Claude Code/ }).querySelector("div > p")!.lastElementChild!;
 const caret = () => quote().querySelector("span:empty");
 
-async function showCard(path: string, { preview = true, agents = [failed] } = {}) {
+async function showCard(path: string, { agents = [failed] } = {}) {
   history.replaceState(null, "", "/console/" + path);
-  // The new console is the default, so the old one is the opt-out.
-  localStorage.setItem("camelrun.preview:test", preview ? "new-console" : "off");
-  consumePreview({ tenantId: account });
   setAgentIndexAccount(account);
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   vi.stubGlobal("matchMedia", (media: string) => Object.assign(new EventTarget(), {
@@ -39,11 +35,10 @@ afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
-  localStorage.removeItem("camelrun.preview:test");
   history.replaceState(null, "", "/");
 });
 
-it("holds the complete cost question without a caret on a preview session and starts typing when leaving", async () => {
+it("holds the complete cost question without a caret on a session and starts typing when leaving", async () => {
   await showCard("sessions/s1");
   for (const ms of [0, 700, 60, 2_600, 30_000]) {
     await tick(ms);
@@ -92,13 +87,5 @@ it("pauses mid-word on entering a session and resumes at the same character on t
   expect(quote().textContent).toBe("“W");
   await tick(60);
   expect(quote().textContent).toBe("“Wh");
-  expect(caret()).toBeTruthy();
-});
-
-it("does not pause for the same path outside the preview", async () => {
-  await showCard("sessions/s1", { preview: false });
-  await tick(700);
-  await tick(60);
-  expect(quote().textContent).toBe("“W");
   expect(caret()).toBeTruthy();
 });

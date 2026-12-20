@@ -70,7 +70,7 @@ function DropdownMenuRadioItem({ className, children, ...props }: React.Componen
 }
 
 /**
- * A Silkscreen section label, as table heads and eyebrows are set.
+ * A Silkscreen section label, like an eyebrow.
  * Must sit inside a DropdownMenuGroup.
  */
 function DropdownMenuLabel({ className, ...props }: React.ComponentProps<typeof MenuPrimitive.GroupLabel> & { className?: string }) {

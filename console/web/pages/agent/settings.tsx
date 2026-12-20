@@ -15,11 +15,10 @@ import { Input } from "@/components/ui/input";
 import { InlineLink } from "@/components/obs/inline-link";
 import { getAgent } from "@/lib/client/agents";
 import { useRead } from "@/lib/client/request";
-import { agentPath } from "@/lib/config-changes";
-import { usePreview } from "@/lib/preview";
-import { EmptyCell, RefLink } from "@/components/ui/table";
+import { EmptyCell } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
 import { ApiError, useApi, type AccountSettings, type AgentDetail } from "@/lib/api";
+import { agentPath } from "@/lib/config-changes";
 import { FOLLOW_DEFAULT, useAccountDefault } from "@/lib/default-model";
 import { formatDate } from "@/lib/format";
 import { providerName } from "@/lib/providers";
@@ -33,17 +32,17 @@ import {
 
 const amountText = (value: number) => (Number.isInteger(value) ? String(value) : value.toFixed(2));
 
-/** Where the session's setup came from. The new console links the agent's page, or says plainly that it's gone. */
-function StartedFrom({ slug, preview }: { slug: string; preview: boolean }) {
-  const source = useRead(getAgent, slug, undefined, preview);
-  const gone = preview && source.error?.status === 404;
+/** Where the session's setup came from. Link to the agent's page, or say plainly that it's gone. */
+function StartedFrom({ slug }: { slug: string }) {
+  const source = useRead(getAgent, slug);
+  const gone = source.error?.status === 404;
   const name = <span className="font-mono">{slug}</span>;
   return (
     <p className="text-muted-foreground text-[13px]/5">
       Started from the{" "}
-      {gone ? name : <InlineLink to={preview ? agentPath(slug) : `definitions?edit=${encodeURIComponent(slug)}`}>{name}</InlineLink>}{" "}
+      {gone ? name : <InlineLink to={agentPath(slug)}>{name}</InlineLink>}{" "}
       {gone ? "agent (deleted). Changes here apply to this session only."
-        : preview ? "agent. Changes here apply to this session only." : "definition. Changes here apply to this agent only."}
+        : "agent. Changes here apply to this session only."}
     </p>
   );
 }
@@ -62,7 +61,6 @@ export function AgentSettings({ agent, sessionConfig, draft, onDraftChange, onSa
   onClear: () => void;
   onDelete: () => void;
 }) {
-  const preview = usePreview();
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string>();
   const [saved, setSaved] = useState(false);
@@ -134,7 +132,7 @@ export function AgentSettings({ agent, sessionConfig, draft, onDraftChange, onSa
             void save();
           }}
         >
-          {agent.definition && <StartedFrom slug={agent.definition} preview={preview} />}
+          {agent.definition && <StartedFrom slug={agent.definition} />}
 
           <Section title="Instructions" description="What the agent is told before every run: its job, its tone, what to avoid." htmlFor="settings-instructions">
             <Textarea
@@ -312,7 +310,7 @@ export function AgentSettings({ agent, sessionConfig, draft, onDraftChange, onSa
                   {error
                     ?? (waitForRun
                       ? waiting
-                        ? <>The model and helper agent spend limit can only change between runs. Save comes back when this run ends. It's waiting for your {waitsOn} in <Link to={`agents/${agent.id}`} className="font-medium underline underline-offset-4">Chat</Link>.</>
+                        ? <>The model and helper agent spend limit can only change between runs. Save comes back when this run ends. It's waiting for your {waitsOn} in <Link to={`sessions/${agent.id}`} className="font-medium underline underline-offset-4">Chat</Link>.</>
                         : `${agent.key} is running. The model and helper agent spend limit can only change between runs; Save comes back when this run ends.`
                       : invalid
                         ? "Fix the field marked above to save."
@@ -361,7 +359,7 @@ export function AgentSettings({ agent, sessionConfig, draft, onDraftChange, onSa
               <Detail label="Repository">
                 {agent.repoId ? (
                   <span className="flex min-w-0 flex-wrap items-baseline gap-x-1.5">
-                    <Link to={`agents/${agent.id}/files`} className="underline underline-offset-4">Open files</Link>
+                    <Link to={`sessions/${agent.id}/files`} className="underline underline-offset-4">Open files</Link>
                     <span className="text-muted-foreground font-mono text-xs/5">{branchName(agent.branch || "refs/heads/main")}</span>
                   </span>
                 ) : <EmptyCell label="None yet" />}

@@ -1,8 +1,9 @@
+import "./use-v2-client";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { canonicalApiOrigin } from "../web/lib/api";
 import { ChannelsPage } from "../web/pages/channels";
-import { DefinitionsPage } from "../web/pages/definitions";
+import { AgentsListPage } from "../web/pages/agents-next/list";
 import { ReposPage } from "../web/pages/repos";
 import { TokensPage } from "../web/pages/tokens";
 import { WebhooksPage } from "../web/pages/webhooks";
@@ -78,7 +79,7 @@ describe("v2 console resource pages", () => {
     expect(screen.queryByText("console-session")).toBeNull();
   });
 
-  it("renders DefinitionsPage, ReposPage, ChannelsPage, and WebhooksPage", async () => {
+  it("renders AgentsListPage, ReposPage, ChannelsPage, and WebhooksPage", async () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async (path: string) => {
@@ -99,7 +100,7 @@ describe("v2 console resource pages", () => {
       }),
     );
 
-    render(<DefinitionsPage />);
+    render(<AgentsListPage />);
     expect(await screen.findByText("support-v2")).toBeTruthy();
     cleanup();
 

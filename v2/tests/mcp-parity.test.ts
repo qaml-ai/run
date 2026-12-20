@@ -475,6 +475,7 @@ function resolveExprToTemplates(
   if (ts.isBinaryExpression(u)) {
     if (u.operatorToken.kind === ts.SyntaxKind.PlusToken) {
       const l = resolveExprToTemplates(u.left, table, allTables, localScope, paramValues, depth + 1);
+      if (l?.length && l.every(path => path.includes("?"))) return l;
       const r = resolveExprToTemplates(u.right, table, allTables, localScope, paramValues, depth + 1);
       if (!l || !r || !l.length || !r.length) return null;
       return cartesianJoin(l, r);
@@ -513,8 +514,21 @@ function resolveExprToTemplates(
     return null;
   }
 
+  // The v2 client keeps its route prefixes together in the API object in paths.ts.
+  if (ts.isPropertyAccessExpression(u) && ts.isIdentifier(u.expression)) {
+    const init = table.localConsts.get(u.expression.text) ?? table.importedConsts.get(u.expression.text)?.expr;
+    const obj = init && unwrapExpr(init);
+    if (obj && ts.isObjectLiteralExpression(obj)) {
+      for (const prop of obj.properties) {
+        if (ts.isPropertyAssignment(prop) && ts.isIdentifier(prop.name) && prop.name.text === u.name.text &&
+            ts.isStringLiteralLike(prop.initializer)) return [prop.initializer.text];
+      }
+    }
+  }
+
   if (ts.isCallExpression(u) && ts.isIdentifier(u.expression)) {
     const fnName = u.expression.text;
+    if (fnName === "encodeURIComponent") return [":param"];
     if (table.v2PathNames.has(fnName) && u.arguments[0]) {
       return resolveExprToTemplates(u.arguments[0], table, allTables, localScope, paramValues, depth + 1);
     }
@@ -718,7 +732,14 @@ export function scanConsoleSources(files: Array<{ file: string; text: string }>)
         const callee = node.expression.text;
         const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
 
-        if (table.apiNames.has(callee) || apiParamNames.has(callee)) {
+        // Session and reporting actions also go through the v2 client. Its request takes
+        // (path, signal, options). postReplay receives the path from the selected adapter.
+        const v2Client = table.file.startsWith("lib/client/v2/");
+        const replayView = table.file === "lib/client/replay-view.ts";
+        const source = table.importedHelpers.get(callee)?.file;
+        const replay = v2Client && source === "lib/client/replay-view.ts" && callee === "postReplay";
+        const request = (v2Client || replayView) && source === "lib/client/adapter-request.ts" && callee === "request";
+        if (request || replay || table.apiNames.has(callee) || apiParamNames.has(callee)) {
           const arg0 = node.arguments[0];
           if (arg0) {
             const u0 = unwrapExpr(arg0);
@@ -727,8 +748,11 @@ export function scanConsoleSources(files: Array<{ file: string; text: string }>)
               calls.push({ file: table.file, line, method: "GET", rawUrl: "/v2/agents/:idOrKey/deletion" });
             } else if (table.file === "pages/agent/settings-save.ts" && u0.getText(sf) === "step.path") {
               // Covered statically by extractPlanAgentSaveSteps above.
+            } else if (request && replayView && u0.getText(sf) === "path" && inferMethodFromInit(node.arguments[2], "GET") === "POST" &&
+                ts.findAncestor(node, n => ts.isFunctionDeclaration(n) && n.name?.text === "postReplay")) {
+              // The caller in the v2 adapter supplies the replay URL.
             } else {
-              const method = inferMethodFromInit(node.arguments[1], "GET");
+              const method = replay ? "POST" : inferMethodFromInit(node.arguments[request ? 2 : 1], "GET");
               const urls = resolveExprToTemplates(arg0, table, allTables, scope, new Map());
               if (!urls || !urls.length || !urls.every((u) => u.startsWith("/"))) {
                 unresolved.push({ file: table.file, line, sourceText: node.getText(sf).slice(0, 120) });
@@ -1253,6 +1277,31 @@ test("parity scanner and validator self-tests", () => {
   );
   assert.equal(synthetic.unresolved.length, 1);
   assert.match(synthetic.unresolved[0]!.sourceText, /unknownVar/);
+
+  const client = scanConsoleSources([
+    { file: "lib/client/adapter-request.ts", text: "export function request(path, signal, options) {}" },
+    { file: "lib/client/replay-view.ts", text: `
+      import { request } from "./adapter-request";
+      export function postReplay(path, body) { return request(path, undefined, { method: "POST", body }); }
+    ` },
+    { file: "lib/client/v2/paths.ts", text: `
+      export const API = { sql: "/v2/analytics/sql", agents: "/v2/agents" } as const;
+      export const replayPath = id => API.agents + "/" + encodeURIComponent(id) + "/runs/abc/replay";
+    ` },
+    { file: "lib/client/v2/adapter.ts", text: `
+      import { request } from "../adapter-request";
+      import { postReplay } from "../replay-view";
+      import { API, replayPath } from "./paths";
+      request(API.sql, signal, { body });
+      request(API.agents + "?" + query, signal);
+      postReplay(replayPath(id), body);
+      request(unknownPath, signal);
+    ` },
+  ]);
+  assert.deepEqual(client.calls.map(c => `${c.method} ${c.rawUrl}`), [
+    "POST /v2/analytics/sql", "GET /v2/agents", "POST /v2/agents/:param/runs/abc/replay",
+  ]);
+  assert.deepEqual(client.unresolved.map(u => u.sourceText), ["request(unknownPath, signal)"]);
 
   // 3. Tool/action validator
   const tools = new Map<string, HostedToolInfo>([

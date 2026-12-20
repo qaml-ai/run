@@ -18,7 +18,6 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { api, ApiError, useApi } from "@/lib/api";
 import { formatDateTime, formatDuration, plural } from "@/lib/format";
-import { usePreview } from "@/lib/preview";
 import { Link, navigate, usePath, useSearch } from "@/lib/router";
 import { ImprovementSheet, type ChangeSummary, type Improvement } from "./improve";
 import { EvalSets } from "./eval-sets";
@@ -70,14 +69,13 @@ const coverage = (c: Coverage) => [
 ].filter(Boolean).join(" · ");
 
 export function EvalsPage() {
-  const preview = usePreview();
   const query = new URLSearchParams(useSearch());
   const definitionSlug = query.get("definitionSlug") || undefined;
   return (
     <>
       <PageHeader title="Evals" description={query.has("set")
         ? "Review cases and compare variants on the same set version." : definitionSlug
-        ? <>From {preview ? "sessions of" : "agents using"} <code className="break-all">{definitionSlug}</code>.</>
+        ? <>From sessions of <code className="break-all">{definitionSlug}</code>.</>
         : <>Review draft cases and proposed changes from across your account.</>} />
       <SuggestedEvals key={definitionSlug} definitionSlug={definitionSlug} />
     </>
@@ -119,7 +117,6 @@ async function accept({ id, revision }: Summary, destination?: { slug: string; e
 }
 
 function Inbox({ agent, definitionSlug, improve }: Target & { improve: boolean }) {
-  const preview = usePreview();
   const target: Target = agent ? { agent } : definitionSlug ? { definitionSlug } : {};
   const [goal, setGoal] = useState("");
   const [notice, setNotice] = useState<string | SavedSet>();
@@ -178,7 +175,7 @@ function Inbox({ agent, definitionSlug, improve }: Target & { improve: boolean }
         <>
           <TabIntro action={<Link to={improve ? "evals?view=improve" : "evals"} className="text-[13px]/8 underline underline-offset-4">{improve ? "All changes" : "All suggested evals"}</Link>}>
             {improve ? "Suggest changes from recent problems and suggested evals." : "Look for problems to prevent and successes to preserve in up to 50 runs from the last 7 days."}{" "}
-            Scanning makes no model calls and {preview ? "changes no settings." : "leaves agents unchanged."}
+            Scanning makes no model calls and changes no settings.
           </TabIntro>
           <form className="mb-6 flex flex-wrap items-end gap-3" onSubmit={event => { event.preventDefault(); void run(scan); }}>
             <div className="grid min-w-0 flex-1 basis-60 gap-1.5">
@@ -190,12 +187,7 @@ function Inbox({ agent, definitionSlug, improve }: Target & { improve: boolean }
         </>
       ) : (
         <TabIntro>
-          {preview ? (
-            <>To scan recent runs, open a <Link to="sessions" className="underline underline-offset-4">session’s Evals tab</Link></>
-          ) : (
-            <>To scan recent runs, open an <Link to="agents" className="underline underline-offset-4">agent’s Evals tab</Link> or
-            choose Suggested evals from a <Link to="definitions" className="underline underline-offset-4">definition’s menu</Link></>
-          )}{improve && ", then select Improve"}.
+          To scan recent runs, open a <Link to="sessions" className="underline underline-offset-4">session’s Evals tab</Link>{improve && ", then select Improve"}.
         </TabIntro>
       )}
       {notice && <div role="status" className="bg-card mb-4 flex flex-wrap items-center gap-3 border px-3.5 py-2.5 text-[13px]/5">

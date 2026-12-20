@@ -199,7 +199,7 @@ it("computes the usual share from rated history days only and keeps daily counts
 function overview(sessions: (string | null)[], current: object[], previous: object[]) {
   const queries: string[] = [];
   vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
-    const { pathname, searchParams } = new URL(url, location.origin);
+    const { pathname } = new URL(url, location.origin);
     switch (pathname) {
       case "/console/v3/goals":
         return Response.json({ goals: [

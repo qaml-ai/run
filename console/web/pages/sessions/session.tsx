@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useReducer, useRef, useState } from "react";
 import { StatusPanel } from "@/components/brand";
 import { ErrorAlert } from "@/components/common";
-import { PreviewBreadcrumb } from "@/components/obs/placeholder";
+import { PageBreadcrumb } from "@/components/obs/page-breadcrumb";
 import { LinkTabs } from "@/components/page-header";
 import { buttonVariants } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent } from "@/components/ui/collapsible";
@@ -269,7 +269,7 @@ function HeaderSkeleton() {
     <div aria-busy="true" aria-label="Loading session">
       <div className="pb-6">
         {/* The way back is known before the session is. */}
-        <div className="mb-2 flex h-5 items-center"><PreviewBreadcrumb to="sessions" label="Sessions" /></div>
+        <div className="mb-2 flex h-5 items-center"><PageBreadcrumb to="sessions" label="Sessions" /></div>
         <div className="flex h-8 items-center justify-between gap-3">
           <Skeleton className="h-6 w-56" />
           <Skeleton className="h-8 w-36" />

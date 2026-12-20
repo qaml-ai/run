@@ -1,6 +1,6 @@
 import { useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { ErrorAlert } from "@/components/common";
-import { PreviewBreadcrumb } from "@/components/obs/placeholder";
+import { PageBreadcrumb } from "@/components/obs/page-breadcrumb";
 import { PageHeader } from "@/components/page-header";
 import { ChevronRight } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -65,7 +65,7 @@ export function SqlPage() {
   return (
     <>
       <PageHeader
-        breadcrumb={<PreviewBreadcrumb to="" label="Home" />}
+        breadcrumb={<PageBreadcrumb to="" label="Home" />}
         title="Query with SQL"
         description="Read your runs, calls, errors, admission events, outcomes and events. Set the date range in the query."
       />
@@ -100,7 +100,7 @@ export function SqlPage() {
                 <Table aria-label="Query results">
                   <TableHeader>
                     <TableRow className="hover:bg-transparent">
-                      {result.columns.map(({ name }) => <TableHead key={name} className="font-mono text-xs/5 normal-case">{name}</TableHead>)}
+                      {result.columns.map(({ name }) => <TableHead key={name}>{name}</TableHead>)}
                     </TableRow>
                   </TableHeader>
                   <TableBody>

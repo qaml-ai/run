@@ -3,7 +3,7 @@ import { Activity, Users, CreditCard, Play, CalendarDays, RefreshCw, PlugZap, Al
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { Table, TableBody, TableCell, OpsTableHead as TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Dialog as Sheet, DialogContent as SheetContent, DialogHeader as SheetHeader, DialogTitle as SheetTitle, DialogDescription as SheetDescription } from "@/components/ui/dialog";
 import { count, fullDay, opsUrl } from "@/lib/ops";
 import type { AdminSignals } from "../../../shared/ops-types";

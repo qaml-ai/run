@@ -43,7 +43,7 @@ function cut(text: string, max: number) {
 
 export function RunDrawer({ value: runId }: { value: string }) {
   const path = usePath();
-  const route = routeFor(path, { preview: true });
+  const route = routeFor(path);
   const onSession = route.page === "session" ? route.id : undefined;
   const known = knownRun(runId);
   // Quick find can open a run from another session over the current one. Only the legacy API, which can't look a run

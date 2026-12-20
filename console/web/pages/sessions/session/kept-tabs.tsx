@@ -15,11 +15,7 @@ import { draftIsDirty, type SettingsDraft } from "@/pages/agent/settings-save";
 import { sessionHref } from "../links";
 import type { Toaster } from "./toast";
 
-/*
- * The tabs and actions this page keeps from today's agent page. They read today's agent record (`AgentDetail`), so
- * this file is the one place the session page reaches past the client: everything else reads `lib/client`.
- */
-
+// These tabs need the v2 agent record. The rest of the session page reads through lib/client.
 const AgentSchedules = lazyNamed(() => import("@/pages/agent-schedules"), "AgentSchedules");
 const AgentFiles = lazyNamed(() => import("@/pages/agent/files"), "AgentFiles");
 const AgentRuns = lazyNamed(() => import("@/pages/agent/runs"), "AgentRuns");
@@ -33,7 +29,7 @@ const needsRecord = (tab?: string) => tab === "runs" || tab === "files" || tab =
 const agentPath = (id: string) => `/v2/agents/${encodeURIComponent(id)}`;
 
 /**
- * Today's record for the kept tabs, with Settings' unsaved draft. It's read once a tab that needs it opens, then kept,
+ * The session record and the unsaved Settings draft. It's read once a tab that needs it opens, then kept,
  * so the draft and the unsaved-changes guard survive moving between this session's tabs.
  */
 export function useKept(id: string, tab: string | undefined) {
@@ -54,7 +50,7 @@ export function useKept(id: string, tab: string | undefined) {
   });
   useEffect(() => {
     if (!deleted) return;
-    // The lists (and the sidebar's count) drop it now, not at their next read.
+    // Refresh the lists after deletion.
     void reloadAgentIndex();
     navigate("sessions");
   }, [deleted]);
@@ -99,7 +95,6 @@ export function KeptTab({ tab, id, kept, onChanged, onDialog }: {
   return <Suspense fallback={loading}>{body}</Suspense>;
 }
 
-/** The "…" menu's actions, as today's agent page has them, with "session" for the instance. */
 export function sessionMenu(open: (dialog: Dialog) => void): RowMenuItem[] {
   return [
     { label: "Call from code", description: "Code that sends it a message and prints the reply.", icon: <Code />, onSelect: () => open("code") },

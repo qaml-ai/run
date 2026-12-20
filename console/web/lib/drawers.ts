@@ -15,7 +15,7 @@ export type DrawerKind = typeof DRAWER_PARAMS[number];
 
 function drawerPath() {
   const path = location.pathname.slice("/console/".length).replace(/\/+$/, "");
-  return ownsDrawers(routeFor(path, { preview: true })) ? path : undefined;
+  return ownsDrawers(routeFor(path)) ? path : undefined;
 }
 
 export function currentDrawer(query: URLSearchParams) {

@@ -1,39 +1,23 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { AlertTriangle, Copy, FileCode, ListChecks, Loader2, Pencil, Plus, Trash2, X } from "lucide-react";
-import {
-  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
-  AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
-} from "@/components/ui/alert-dialog";
+import { useRef, useState, type FormEvent } from "react";
+import { AlertTriangle, Loader2, Plus, Trash2, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Sheet, SheetBody, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
-import { Skeleton } from "@/components/ui/skeleton";
-import { EmptyCell, Table, TableBody, TableCell, TableFrame, TableHead, TableHeader, TableMeta, TableName, TableRow } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Advanced } from "@/components/advanced";
-import { EmptyState, ErrorAlert, PageHeader } from "@/components/common";
+import { ErrorAlert } from "@/components/common";
 import { InfoTip } from "@/components/info-tip";
 import { ModelCombobox } from "@/components/model-combobox";
-import { RelativeTime } from "@/components/relative-time";
-import { RowMenu } from "@/components/row-menu";
 import { useSheetGuard } from "@/components/sheet-guard";
 import { ToolPicker } from "@/components/tool-picker";
 import { CredentialFields, McpCredential } from "@/components/credential-fields";
-import { agentNameText } from "@/components/agent-name";
-import { UsedByCell, type UsedByAgent } from "@/components/used-by";
-import { useAgentIndex } from "@/lib/agent-index";
-import { isChannelTestAgent, listedAgents } from "@/lib/agents";
 import {
-  api, ApiError, useApi,
-  type AgentDetail, type AgentSummary, type BuiltinSuite, type Channel, type Definition, type DefinitionConfig, type McpServerSpec,
+  api, ApiError,
+  type AgentDetail, type AgentSummary, type BuiltinSuite, type Definition, type DefinitionConfig, type McpServerSpec,
 } from "@/lib/api";
 import { revealSoon } from "@/lib/focus";
-import { plural } from "@/lib/format";
-import { usePreview } from "@/lib/preview";
-import { navigate, useSearch } from "@/lib/router";
 import { useAccountDefault } from "@/lib/default-model";
 import { DEFAULT_TOOLS } from "@/lib/tools";
 import { cn, isHttpUrl, sameItems } from "@/lib/utils";
@@ -185,13 +169,12 @@ const POLICY_FIELDS = [
 
 // ---- the form
 
-type Editing = { mode: "new" } | { mode: "edit"; definition: Definition } | { mode: "copy"; definition: Definition };
+type Editing = { mode: "new" } | { mode: "edit" | "copy"; definition: Definition };
 
 export function DefinitionSheet({
   editing,
   definitions,
   agents,
-  usedBy,
   onClose,
   onSaved,
   onEdit,
@@ -200,17 +183,12 @@ export function DefinitionSheet({
   definitions?: Definition[];
   /** For "start from an agent" in a new definition. */
   agents?: AgentSummary[];
-  /** How many agents and channels use it, when editing. */
-  usedBy?: { agents: number; channels: number };
   onClose: () => void;
   /** Called with the name it was saved under. */
   onSaved: (slug: string) => void;
   onEdit: (definition: Definition) => void;
 }) {
   const { mode } = editing;
-  // In the new console's preview a definition is called an agent, and an agent a session.
-  const preview = usePreview();
-  const thing = preview ? "agent" : "definition";
   const source = mode === "new" ? undefined : editing.definition;
   const cfg: DefinitionConfig = source?.config ?? {};
   const startSlug = mode === "copy" ? `${source!.slug}-copy` : source?.slug ?? "";
@@ -257,7 +235,7 @@ export function DefinitionSheet({
   const guard = useSheetGuard(
     dirty,
     onClose,
-    mode === "edit" ? `Your edits to ${source!.slug} haven't been saved.` : `Your new ${thing} hasn't been created.`,
+    mode === "edit" ? `Your edits to ${source!.slug} haven't been saved.` : `Your new agent hasn't been created.`,
     { busy },
   );
 
@@ -371,22 +349,20 @@ export function DefinitionSheet({
         {guard.prompt}
         <form onSubmit={save} noValidate className="flex min-h-0 flex-1 flex-col">
           <SheetHeader>
-            <SheetTitle className="break-words">{mode === "edit" ? (preview ? `Edit ${source!.slug}` : source!.slug) : `New ${thing}`}</SheetTitle>
+            <SheetTitle className="break-words">{mode === "edit" ? `Edit ${source!.slug}` : "New agent"}</SheetTitle>
             <SheetDescription>
               {mode === "edit"
-                ? preview
-                  ? <>{usedByText(usedBy)} Sessions already started from it keep their setup; new sessions and channel conversations get your changes.</>
-                  : <>{usedByText(usedBy)} Agents already made from it keep their setup; new agents and channel conversations get your changes.</>
+                ? <> Sessions already started from it keep their setup; new sessions and channel conversations get your changes.</>
                 : mode === "copy"
                   ? <>Starts as a copy of <span className="text-foreground font-mono">{source!.slug}</span>, including settings this form doesn't show.</>
-                  : `Save a model, instructions and tools once, then start any number of ${preview ? "sessions" : "agents"} from it.`}
+                  : "Save a model, instructions and tools once, then start any number of sessions from it."}
             </SheetDescription>
           </SheetHeader>
           <SheetBody>
             <ErrorAlert error={error} className="mb-0" />
             {startable.length > 0 && (
               <div className="grid gap-2">
-                <Label htmlFor="definition-from" optional>{preview ? "Start from a session" : "Start from an agent"}</Label>
+                <Label htmlFor="definition-from" optional>Start from a session</Label>
                 <div className="flex items-center gap-2">
                   <Select value={fromAgent} onValueChange={value => void startFrom(value)} disabled={copying}>
                     <SelectTrigger id="definition-from" className="w-full min-w-0 flex-1"><SelectValue /></SelectTrigger>
@@ -400,9 +376,7 @@ export function DefinitionSheet({
                 <p className="text-muted-foreground text-xs/4">
                   {skipped.length
                     ? `Copied its model, instructions and tools. Its ${skipped.join(" and ")} weren't copied, because their keys can't be read back: add them under Advanced.`
-                    : preview
-                      ? "Copies a session's model, instructions, tools and limits. Later changes to that session won't apply here."
-                      : "Copies an agent's model, instructions, tools and limits. Later changes to that agent won't apply here."}
+                    : "Copies a session's model, instructions, tools and limits. Later changes to that session won't apply here."}
                 </p>
               </div>
             )}
@@ -423,7 +397,7 @@ export function DefinitionSheet({
               />
               {conflict ? (
                 <p id="definition-name-help" role="alert" className="text-destructive text-xs/4">
-                  {preview ? "An agent" : "A definition"} named {conflict.slug} already exists.{" "}
+                  An agent named {conflict.slug} already exists.{" "}
                   <button type="button" className="text-foreground cursor-pointer underline underline-offset-4" onClick={() => (edited ? guard.confirm(() => onEdit(conflict)) : onEdit(conflict))}>Edit it</button>
                 </p>
               ) : checked && !name ? (
@@ -431,8 +405,8 @@ export function DefinitionSheet({
               ) : (
                 <p id="definition-name-help" className="text-muted-foreground text-xs/4">
                   {mode === "edit"
-                    ? preview ? "Names can't change." : "Names can't change. Duplicate it to save it under another name."
-                    : <>Your code and channels pick {preview ? "an agent" : "a definition"} by this name (<code className="font-mono">definition</code> in the API).</>}
+                    ? "Names can't change."
+                    : <>Your code and channels pick an agent by this name (<code className="font-mono">definition</code> in the API).</>}
                 </p>
               )}
             </div>
@@ -465,7 +439,7 @@ export function DefinitionSheet({
             <div className="grid gap-2">
               <span className="text-[13px]/5 font-medium">Tools</span>
               <ToolPicker value={builtins} onChange={setBuiltins} />
-              {preview && !!cfg.tools?.length && (
+              {!!cfg.tools?.length && (
                 <p className="text-muted-foreground text-xs/4 text-pretty">
                   Its own tools ({cfg.tools.map(tool => tool.name).join(", ")}) are set from your code. Saving keeps them.
                 </p>
@@ -522,7 +496,7 @@ export function DefinitionSheet({
           <SheetFooter>
             <Button type="button" variant="outline" onClick={() => guard.confirm(onClose)}>Cancel</Button>
             <Button type="submit" disabled={busy || !!conflict}>
-              {busy && <Loader2 className="animate-spin" />}{mode === "edit" ? "Save" : `Create ${thing}`}
+              {busy && <Loader2 className="animate-spin" />}{mode === "edit" ? "Save" : "Create agent"}
             </Button>
           </SheetFooter>
         </form>
@@ -699,236 +673,5 @@ function McpServersField({ rows, attachments, checked, onChange }: {
         <Plus data-icon="inline-start" />Add MCP server
       </Button>
     </div>
-  );
-}
-
-// ---- the page
-
-const count = (using: { agents: unknown[]; channels: unknown[] } | undefined) =>
-  using && { agents: using.agents.length, channels: using.channels.length };
-
-function usedByText(count: { agents: number; channels: number } | undefined) {
-  if (!count) return "";
-  const parts = [count.agents ? plural(count.agents, "agent") : "", count.channels ? plural(count.channels, "channel") : ""].filter(Boolean);
-  return parts.length ? `Used by ${parts.join(" and ")}.` : "Nothing uses it yet.";
-}
-
-/** Built-in tools, then MCP servers and custom tools, as one list of names. */
-function toolNames(config: DefinitionConfig) {
-  return [
-    ...(config.builtins ?? []).map(id => ({ name: id, kind: "" })),
-    ...(config.mcpServers ?? []).map(server => ({ name: server.name, kind: "MCP server" })),
-    ...(config.tools ?? []).map(tool => ({ name: tool.name, kind: "your tool" })),
-  ];
-}
-
-function ModelCell({ config }: { config: DefinitionConfig }) {
-  if (config.model) return <span className="font-mono text-xs">{config.model}</span>;
-  if (config.modelNeedsChoosing) {
-    return (
-      <Tooltip>
-        <TooltipTrigger render={<span />} className="inline-flex cursor-default items-center gap-1">
-          <AlertTriangle className="size-3.5" aria-hidden="true" />Pick a model
-        </TooltipTrigger>
-        <TooltipContent side="top">Its camelRun v1 model, {config.modelNeedsChoosing}, isn't offered now. Until you pick one, agents use the account default.</TooltipContent>
-      </Tooltip>
-    );
-  }
-  return <span className="text-muted-foreground">Account default</span>;
-}
-
-function ToolsCell({ config }: { config: DefinitionConfig }) {
-  const names = toolNames(config);
-  if (!names.length) return <EmptyCell label="No tools" />;
-  return (
-    <Tooltip>
-      <TooltipTrigger render={<span />} className="decoration-muted-foreground/50 cursor-default underline decoration-dotted underline-offset-4">
-        {plural(names.length, "tool")}
-      </TooltipTrigger>
-      <TooltipContent side="top" className="py-1.5">
-        <ul className="grid gap-0.5">
-          {names.map(tool => (
-            <li key={`${tool.kind}:${tool.name}`}>
-              <span className="font-mono">{tool.name}</span>
-              {tool.kind && <span className="text-muted-foreground"> · {tool.kind}</span>}
-            </li>
-          ))}
-        </ul>
-      </TooltipContent>
-    </Tooltip>
-  );
-}
-
-export function DefinitionsPage() {
-  const definitionsRes = useApi<{ definitions: Definition[] }>("/v2/definitions");
-  // Each whole list once (no per-item calls): which agents each definition made, from the console's one agent list,
-  // and which channels answer with it.
-  const index = useAgentIndex();
-  const channelsRes = useApi<{ channels: Channel[] }>("/v2/channels");
-  const [editing, setEditing] = useState<Editing>();
-  const [deleting, setDeleting] = useState<Definition>();
-  const [error, setError] = useState<string>();
-
-  const list = definitionsRes.data?.definitions;
-  const usedBy = useMemo(() => {
-    const agents = new Map<string, UsedByAgent[]>();
-    const named = channelsRes.data?.channels;
-    for (const agent of index.agents ?? []) {
-      // A channel's "Send a test message" makes an agent of its own; it isn't something the definition is used by.
-      if (isChannelTestAgent(agent.key)) continue;
-      // A channel's conversation reads as its channel and conversation, as on the Agents list.
-      const user = { id: agent.id, key: agentNameText(agent.key, named) };
-      if (agent.definition) agents.set(agent.definition, [...(agents.get(agent.definition) ?? []), user]);
-    }
-    const channels = new Map<string, string[]>();
-    for (const channel of channelsRes.data?.channels ?? []) {
-      if (channel.definition) channels.set(channel.definition, [...(channels.get(channel.definition) ?? []), channel.name]);
-    }
-    return { agents, channels };
-  }, [index.agents, channelsRes.data]);
-  // Channels that can't be listed only leave the count out; agents are what "Used by" waits for.
-  // A large account's agents load in pages: the counts wait for the last one, so they never climb while you read.
-  const known = !!index.agents && !index.walking && (!!channelsRes.data || !!channelsRes.error);
-  const partial = known && !index.complete;
-  const users = (slug: string) => (known ? { agents: usedBy.agents.get(slug) ?? [], channels: usedBy.channels.get(slug) ?? [] } : undefined);
-
-  // `?edit=<slug>` (an agent's Details link here) opens that definition's sheet once the list is in, then leaves the URL.
-  const wanted = new URLSearchParams(useSearch()).get("edit");
-  useEffect(() => {
-    if (!wanted || !list) return;
-    const definition = list.find(def => def.slug === wanted);
-    if (definition) setEditing({ mode: "edit", definition });
-    const params = new URLSearchParams(location.search);
-    params.delete("edit");
-    const query = params.toString();
-    history.replaceState(history.state, "", `${location.pathname}${query ? `?${query}` : ""}${location.hash}`);
-    dispatchEvent(new PopStateEvent("popstate"));
-  }, [wanted, list]);
-
-  async function remove(definition: Definition) {
-    setError(undefined);
-    try {
-      await api(`/v2/definitions/${encodeURIComponent(definition.slug)}`, { method: "DELETE" });
-      await definitionsRes.reload();
-    } catch (caught) {
-      setError((caught as Error).message);
-    }
-  }
-
-  const newButton = <Button onClick={() => setEditing({ mode: "new" })}><Plus data-icon="inline-start" />New definition</Button>;
-
-  return (
-    <>
-      <PageHeader
-        title="Definitions"
-        info="A definition is a saved setup: a model, instructions and tools. Start agents and channels from it instead of repeating the setup in every request."
-        docs="agents"
-        docsLabel="Agents docs"
-        description="Saved agent setups (model, instructions and tools) that many agents can share."
-        actions={list?.length ? newButton : undefined}
-      />
-      <ErrorAlert error={definitionsRes.error ?? error} />
-      {!list ? (
-        definitionsRes.error ? null : <Skeleton className="h-48 w-full" />
-      ) : list.length === 0 ? (
-        <EmptyState icon={<FileCode />} title="No definitions yet" action={newButton} docs="agents" docsLabel="Agents docs">
-          Save a model, instructions and tools once, then start any number of agents from it.
-        </EmptyState>
-      ) : (
-        <TableFrame>
-          <Table>
-            <TableHeader className="max-sm:hidden">
-              <TableRow className="hover:bg-transparent">
-                <TableHead>Name</TableHead>
-                <TableHead>Model</TableHead>
-                <TableHead>Tools</TableHead>
-                <TableHead>Used by</TableHead>
-                <TableHead numeric>Updated</TableHead>
-                <TableHead className="w-12"><span className="sr-only">Actions</span></TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {list.map(definition => {
-                const using = users(definition.slug);
-                const tools = toolNames(definition.config).length;
-                const open = () => setEditing({ mode: "edit", definition });
-                return (
-                  <TableRow key={definition.slug} className="cursor-pointer" onClick={open}>
-                    <TableCell className="max-sm:w-full max-sm:max-w-0 sm:max-w-72">
-                      <button
-                        type="button"
-                        className="group/name focus-visible:ring-ring focus-visible:ring-offset-background block max-w-full min-w-0 cursor-pointer text-left outline-none focus-visible:ring-2 focus-visible:ring-offset-2"
-                        onClick={event => {
-                          event.stopPropagation();
-                          open();
-                        }}
-                      >
-                        <TableName className="underline-offset-4 group-hover/name:underline">{definition.slug}</TableName>
-                      </button>
-                      <TableMeta className="sm:hidden">
-                        {[
-                          definition.config.model ?? (definition.config.modelNeedsChoosing ? "Pick a model" : "Account default"),
-                          tools ? plural(tools, "tool") : undefined,
-                        ].filter(Boolean).join(" · ")}
-                      </TableMeta>
-                    </TableCell>
-                    <TableCell className="max-sm:hidden"><ModelCell config={definition.config} /></TableCell>
-                    <TableCell className="max-sm:hidden"><ToolsCell config={definition.config} /></TableCell>
-                    <TableCell className="max-sm:hidden">
-                      {using ? <UsedByCell agents={using.agents} channels={using.channels} /> : <Skeleton className="h-4 w-16" />}
-                    </TableCell>
-                    <TableCell numeric className="text-muted-foreground max-sm:hidden"><RelativeTime value={definition.updatedAt} /></TableCell>
-                    <TableCell className="text-right">
-                      <RowMenu
-                        label={`Actions for ${definition.slug}`}
-                        items={[
-                          { label: "Edit", icon: <Pencil />, onSelect: open },
-                          { label: "Suggested evals", icon: <ListChecks />, onSelect: () => navigate(`evals?definitionSlug=${encodeURIComponent(definition.slug)}`) },
-                          { label: "Duplicate", icon: <Copy />, onSelect: () => setEditing({ mode: "copy", definition }) },
-                          { label: "Delete definition", icon: <Trash2 />, destructive: true, onSelect: () => setDeleting(definition) },
-                        ]}
-                      />
-                    </TableCell>
-                  </TableRow>
-                );
-              })}
-            </TableBody>
-          </Table>
-        </TableFrame>
-      )}
-      {partial && !!list?.length && (
-        <p className="text-muted-foreground mt-3 text-[13px]/5">
-          Used by counts your {listedAgents(index.agents ?? []).length.toLocaleString("en-US")} most recently active agents, of{" "}
-          {(index.total ?? 0).toLocaleString("en-US")}.
-        </p>
-      )}
-      {editing && (
-        <DefinitionSheet
-          // A new key remounts the sheet, so "Edit it" opens the edit form with that definition's values.
-          key={editing.mode === "new" ? "new" : `${editing.mode}:${editing.definition.slug}`}
-          editing={editing}
-          definitions={list}
-          agents={index.agents && listedAgents(index.agents)}
-          usedBy={editing.mode === "edit" ? count(users(editing.definition.slug)) : undefined}
-          onClose={() => setEditing(undefined)}
-          onSaved={() => void definitionsRes.reload()}
-          onEdit={definition => setEditing({ mode: "edit", definition })}
-        />
-      )}
-      <AlertDialog open={!!deleting} onOpenChange={open => { if (!open) setDeleting(undefined); }}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>Delete {deleting?.slug}?</AlertDialogTitle>
-            <AlertDialogDescription>
-              Agents made from it keep their setup. Channels that use it fall back to the default model with no tools.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction variant="destructive" onClick={() => { if (deleting) void remove(deleting); }}>Delete definition</AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
-    </>
   );
 }
