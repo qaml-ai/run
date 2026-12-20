@@ -71,7 +71,7 @@ export type HomeTab = keyof typeof HOME_TABS;
 type Options = { preview?: boolean };
 
 export type Page =
-  | "home" | "agents-next" | "agent-next" | "sessions" | "session"
+  | "home" | "sql" | "agents-next" | "agent-next" | "sessions" | "session"
   | "overview" | "start" | "agents" | "agent" | "evals" | "usage" | "experiments" | "definitions" | "repos" | "repo"
   | "channels" | "webhooks" | "credentials" | "account" | "api-keys" | "models" | "billing" | "team" | "not-found";
 
@@ -122,6 +122,7 @@ export function routeFor(path: string, { preview = false }: Options = {}): Route
       const title = homeTab === "overview" ? "Home" : `${HOME_TABS[homeTab]} · Home`;
       return { page: "home", area: "console", nav: "", homeTab, title };
     }
+    if (path === "sql") return { page: "sql", area: "console", nav: "", title: "Query with SQL" };
     if (path === "agents") return { page: "agents-next", area: "console", nav: "agents", title: "Agents" };
     if (section === "agents" && id && tab === undefined) {
       return { page: "agent-next", area: "console", nav: "agents", id: decodeSegment(id), title: "Agents" };

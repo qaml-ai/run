@@ -113,7 +113,7 @@ type PeriodRow = {
  * The warehouse's first record lands a little after its first day begins. Treat the previous period as complete when
  * the data starts on that period's first local day; a later start means the comparison would be against missing days.
  */
-function firstDayEnd(since: number) {
+export function firstDayEnd(since: number) {
   const start = new Date(since);
   return +new Date(start.getFullYear(), start.getMonth(), start.getDate() + 1);
 }

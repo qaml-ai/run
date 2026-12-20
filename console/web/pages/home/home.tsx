@@ -136,6 +136,7 @@ export function HomePage({ team }: { team?: string }) {
           <RangeMenu state={state} trigger={rangeTrigger} />
           <AgentMenu state={state} trigger={agentTrigger} slugs={menuSlugs} missing={missing} />
           <CopyAsPrompt prompt={prompt} />
+          <span className="px-1 text-[13px]/5 whitespace-nowrap"><InlineLink to="sql">Query with SQL</InlineLink></span>
         </>}
       />
       <LinkTabs label="Home" className={cn("mt-1.5 gap-7", filtered && "mb-4")}

@@ -1,11 +1,16 @@
 // Private HTTP contracts. Share fields whose names and units already match the product.
 import type { AgentEventRecord, AutoTopUp, RunLimitsConfig, ScheduleRecord, StoredMessage } from "../../api";
+import type { SessionUsage, UsageBySession, UsageResponse } from "../../usage-export";
 import type {
   AttachedFile, AdmissionQuery as AdmissionFilters, Agent, AgentConfig, Budget, Coverage as ProductCoverage, Experiment,
   Goal, InputAnswer, Issue, Issues as ProductIssues, People, QueryScope, RecordedRunStatus, Run, RunFilters, Runs as ProductRuns,
   RunsSummary, SendMessageOptions, Session, SessionDetail, SessionHistory, SessionRun, Sessions, SlotBucket, SlotHistory as ProductSlotHistory,
   SqlResult, SqlTable as ProductTable, SummaryEntry, TimeScope,
 } from "../types";
+
+export type UsageBySessionResponse = UsageResponse & Omit<UsageBySession, "sessions"> & {
+  sessions: (SessionUsage & { deleted?: boolean })[];
+};
 
 export type ReadMetadata = {
   scope: object;

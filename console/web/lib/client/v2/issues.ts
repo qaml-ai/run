@@ -1,3 +1,4 @@
+import { issueDays } from "../issue-days";
 import { requireWarehouseTime } from "../warehouse-time";
 import { SQL_MAX_LIMIT, SQL_MAX_QUERY_CHARS } from "../../../../../v2/shared/observability";
 import type { ConsoleApi } from "../adapter";
@@ -52,12 +53,9 @@ export function issueReads({ sql, literal, timeFilter }: Pick<ConsoleApi, "sql" 
 
   async function listIssueGroups(q: IssueGroupsQuery, signal?: AbortSignal): Promise<IssueGroups> {
     const since = instant(q.since), until = instant(q.until);
-    const daily = (queue: boolean) => q.buckets.map((start, i) => {
-      const ts = queue ? "a.ts" : "ts";
-      const day = `${ts} >= ${instant(start)} AND ${ts} < ${instant(q.buckets[i + 1] ?? q.until)}`;
-      return queue ? `, COUNT(CASE WHEN ${day} THEN 1 END) AS d${i}`
-        : `, COUNT(DISTINCT CASE WHEN ${day} THEN NULLIF(run_id, '') END) AS d${i}`;
-    }).join("");
+    const errorDays = issueDays(q, `FROM errors WHERE ts < ${until}${filter(q.agent)}`, false);
+    const queueDays = issueDays(q, `FROM admission_events AS a WHERE a.status = 'queued'
+      AND a.ts < ${until}${admissionFilter(q.agent)}`, true);
 
     // The lower bound applies only to range totals. First seen and the sparkline can predate it.
     const [errors, queue] = await Promise.all([
@@ -70,14 +68,14 @@ export function issueReads({ sql, literal, timeFilter }: Pick<ConsoleApi, "sql" 
         COUNT(DISTINCT CASE WHEN ts >= ${since} THEN NULLIF(user_id, '') END) AS people,
         MAX(CASE WHEN ts >= ${since} THEN error_summary END) AS summary,
         COUNT(DISTINCT CASE WHEN ts >= ${since} THEN NULLIF(model, '') END) AS models,
-        MAX(CASE WHEN ts >= ${since} THEN NULLIF(model, '') END) AS model${daily(false)}
-        FROM errors WHERE ts < ${until}${filter(q.agent)}
+        MAX(CASE WHEN ts >= ${since} THEN NULLIF(model, '') END) AS model${errorDays.fields}
+        ${errorDays.source}
         GROUP BY 1, 2, 3, 4 HAVING MAX(ts) >= ${since}
         ORDER BY runs DESC, last_ts DESC LIMIT ${groupLimit}`, groupLimit, signal),
       sql<GroupRow>(`SELECT MIN(a.ts) AS first_ts, MAX(a.ts) AS last_ts,
         COUNT(CASE WHEN a.ts >= ${since} THEN 1 END) AS runs,
-        COUNT(DISTINCT CASE WHEN a.ts >= ${since} THEN NULLIF(a.user_id, '') END) AS people${daily(true)}
-        FROM admission_events AS a WHERE a.status = 'queued' AND a.ts < ${until}${admissionFilter(q.agent)}`, 1, signal),
+        COUNT(DISTINCT CASE WHEN a.ts >= ${since} THEN NULLIF(a.user_id, '') END) AS people${queueDays.fields}
+        ${queueDays.source}`, 1, signal),
     ]);
 
     const impact = (row: GroupRow) => ({

@@ -1,4 +1,3 @@
-import "./use-v2-client";
 import { createRequire } from "node:module";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -16,12 +15,11 @@ vi.mock("@/components/obs/open-issues", () => ({ OpenIssuesSection: () => null }
 vi.mock("@/lib/client/issues", async importOriginal => ({
   ...await importOriginal<typeof import("@/lib/client/issues")>(), useIssueCount: () => ({ data: undefined }),
 }));
-// Slot history is v3-only, so these v2 fixtures read it through the console's own (v3) client, served below as /v3/slots/history.
-vi.mock("@/lib/client/slots", async () => {
-  const { api } = await vi.importActual<typeof import("@/lib/client/api")>("@/lib/client/api");
-  const { useRead } = await import("@/lib/client/request");
-  const { getSlotHistory } = api;
-  return { getSlotHistory, useSlotHistory: (query: Parameters<typeof getSlotHistory>[0]) => useRead(getSlotHistory, query) };
+// Handoff totals and slot history need v3. Keep the shell and session index on their v2 fixtures.
+vi.mock("@/lib/client/api", async importOriginal => {
+  const { selectApi } = await importOriginal<typeof import("@/lib/client/api")>();
+  const { api: { sql, getSlotHistory }, columns } = selectApi(true);
+  return { columns, api: { ...selectApi(false).api, sql, getSlotHistory } };
 });
 
 const now = +new Date(2026, 11, 14, 15, 5);
@@ -151,16 +149,17 @@ function dailyRows(length = 35) {
 }
 
 type Override = (path: string, params: URLSearchParams, init: RequestInit) => unknown;
+const requestPath = (pathname: string) => pathname.replace(/^\/console\/v[23]\//, "");
 function start(search = "", override?: Override) {
   const fetcher = vi.fn(async (url: string, init: RequestInit) => {
     const { pathname, searchParams: params } = new URL(url, location.origin);
-    const path = pathname === "/console/v3/slots/history" ? "slots/history" : pathname.replace("/console/v2/", "");
+    const path = requestPath(pathname);
     if (path === "analytics/sql") {
       const { sql } = sqlRequest(init);
       if (sql.includes("AS failed_people") || sql.includes("r.duration_ms AS value") || sql.startsWith("SELECT e.issue_key")) {
         const kind = sql.includes("AS failed_people") ? "totals" : sql.includes("AS value") ? "duration" : "leading";
         const { since, until, row } = totals(sql);
-        const custom = override?.(kind, new URLSearchParams({ since: String(since), until: String(until) }), init);
+        const custom = await override?.(kind, new URLSearchParams({ since: String(since), until: String(until) }), init);
         if (custom instanceof Response) return custom;
         return Response.json(custom ?? sqlPage(kind === "totals" ? [row] : kind === "duration" ? [{ value: 6200, n: 1 }]
           : [{ issue_key: "refund/timeout", n: 141 }]));
@@ -171,7 +170,7 @@ function start(search = "", override?: Override) {
         return Response.json(sqlPage([]));
       }
     }
-    const custom = override?.(path, params, init);
+    const custom = await override?.(path, params, init);
     if (custom instanceof Response) return custom;
     if (custom !== undefined) return Response.json(custom);
     switch (path) {
@@ -210,7 +209,7 @@ function start(search = "", override?: Override) {
   localStorage.setItem("camelrun.preview:test", "new-console");
   history.replaceState({ consoleIndex: 0 }, "", "/console/" + (query ? "?" + query : ""));
   render(<App />);
-  return (path: string) => fetcher.mock.calls.filter(([url]) => url.split("?")[0] === "/console/v2/" + path)
+  return (path: string) => fetcher.mock.calls.filter(([url]) => requestPath(url.split("?")[0]) === path)
     .map(([url, init]) => ({ params: new URL(url, location.origin).searchParams, init }));
 }
 
@@ -244,15 +243,15 @@ it.each([[2, 8], [10, 1]])("buckets runs across the local DST boundary (%i/%i) w
   const since = local(-1);
   const until = local(2) - 200;
   const guard = await vi.importActual<{
-    guardAndRewriteSql: (sql: string, options: { tenantId: string }) => unknown;
+    guardAndRewriteSql: (sql: string, options: { tenantId: string; schemaVersion: string }) => unknown;
   }>("../../v2/worker/src/observability/sql-guard.ts");
   const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite");
   const db = new DatabaseSync(":memory:");
   try {
-    db.exec(`CREATE TABLE runs(ts TEXT, run_id TEXT, agent_id TEXT, definition_slug TEXT, status TEXT, cost_usd REAL, user_id TEXT);
+    db.exec(`CREATE TABLE runs(ts TEXT, run_id TEXT, session_id TEXT, agent TEXT, status TEXT, cost_usd REAL, user_id TEXT, handoff BOOLEAN);
       CREATE TABLE outcomes(run_id TEXT);
       INSERT INTO outcomes VALUES ('hit'), ('hit');`);
-    const insert = db.prepare("INSERT INTO runs VALUES (?, ?, ?, ?, ?, ?, ?)");
+    const insert = db.prepare("INSERT INTO runs VALUES (?, ?, ?, ?, ?, ?, ?, FALSE)");
     const iso = (ms: number) => new Date(ms).toISOString();
     insert.run(iso(local(0)), "hit", "s'1", "a'b", "completed", 3, "person-1");
     insert.run(iso(local(1) - 1), "failed", "s2", "a'b", "failed", 0.25, "person-1");
@@ -261,7 +260,7 @@ it.each([[2, 8], [10, 1]])("buckets runs across the local DST boundary (%i/%i) w
     insert.run(iso(until), "too-late", "s2", "a'b", "failed", 1, "person-4");
     const fetcher = vi.fn(async (_url: string, init: RequestInit) => {
       const { sql } = sqlRequest(init);
-      guard.guardAndRewriteSql(sql, { tenantId: "tenant" });
+      guard.guardAndRewriteSql(sql, { tenantId: "tenant", schemaVersion: "v3" });
       return Response.json(sqlPage(db.prepare(sql).all()));
     });
     vi.stubGlobal("fetch", fetcher);
@@ -281,6 +280,15 @@ it.each([[2, 8], [10, 1]])("buckets runs across the local DST boundary (%i/%i) w
   } finally {
     db.close();
   }
+});
+
+it.each([
+  ["2026-08-13T21:05:12.345Z", Date.UTC(2026, 7, 13, 21, 5, 12, 345)],
+  [null, undefined],
+] as const)("readDaily returns the recording start in milliseconds for dataStartAt=%s", async (dataStartAt, expected) => {
+  vi.stubGlobal("fetch", async () => Response.json({ ...sqlPage([]), coverage: { dataStartAt } }));
+  const daily = await readDaily({ since: midnight(8), until: now, length: 7 });
+  expect(daily.dataStart).toBe(expected);
 });
 
 it.each(["503", "cut", "truncated", "coverage", "invalid", "too long"])(
@@ -381,6 +389,77 @@ it("renders the 7-day status, cards and live figures and opens the leading issue
   expect(new URLSearchParams(location.search).get("issue")).toBe("refund/timeout");
   expect(await screen.findByRole("dialog", { name: "61 people hit create_refund timeouts" }, followup)).toBeTruthy();
 }, 20_000);
+
+// The previous 90 days start on June 18.
+async function start90Days(dataStartAt: string | null, pending?: Promise<void>) {
+  const { prevSince, prevUntil } = rangeWindow("90d", now);
+  const requests = start("range=90d", async (path, _, init) => {
+    if (path === "totals") {
+      const { since, until, row } = totals(sqlRequest(init).sql);
+      const previous = since === prevSince && until === prevUntil;
+      return sqlPage([{ ...row, known: row.runs, handed: previous ? 480 : 610 }]);
+    }
+    if (path !== "analytics/sql") return;
+    const request = sqlRequest(init);
+    if (isGoalWindow(request) && request.sql.includes(timeFilter({ since: prevSince, until: prevUntil }))) {
+      return sqlPage([{ people: 1000, reached: 500 }]);
+    }
+    if (isDaily(request)) {
+      await pending;
+      return { ...sqlPage(dailyRows(request.limit)), coverage: { dataStartAt } };
+    }
+  });
+  await screen.findByText("62% of people reached a goal", {}, followup);
+  const handoff = screen.getByRole("button", { name: /Handed off/ }).parentElement!;
+  await within(handoff).findByText("610", {}, followup);
+  expect(dailySql(requests).length).toBeGreaterThan(0);
+  return handoff;
+}
+
+function expectNoComparison(handoff: HTMLElement) {
+  for (const element of [...metrics.map(cardElement), handoff, status()]) {
+    expect(element.textContent).not.toMatch(/up from|down from|vs\b|previous 90 days/i);
+  }
+  expect(status().textContent).toContain("9,412 runs for 1,284 people in the last 90 days. 2.4% failed.");
+  expect(status().textContent).toContain("62% of people reached a goal.");
+}
+
+it.each([
+  [new Date(2026, 5, 19), "Jun 19"],
+  [new Date(2026, 9, 5, 23, 30), "Oct 5"],
+] as const)("omits 90-day comparisons when recording began on %s", async (start, label) => {
+  const handoff = await start90Days(start.toISOString());
+  for (const title of ["Runs", "Spend", "Failed runs"]) {
+    await card(title).findByText("No data before " + label, {}, followup);
+  }
+  expectNoComparison(handoff);
+});
+
+it.each([
+  new Date(2026, 5, 17).toISOString(),
+  new Date(2026, 5, 18, 23, 59, 59, 999).toISOString(),
+  null,
+])("shows 90-day comparisons for dataStartAt=%s", async dataStartAt => {
+  const handoff = await start90Days(dataStartAt);
+  const changes = ["up from 8,480", "up from $1,100.00", "up from 136", "up from 50%"];
+  for (const [i, title] of metrics.entries()) {
+    await card(title).findByText(changes[i] + " in the previous 90 days", {}, followup);
+  }
+  expect(status().textContent).toContain("up 11% on the previous 90 days. 2.4% failed, up from 1.6%.");
+  expect(status().textContent).toContain("62% of people reached a goal, up from 50%.");
+  expect(within(handoff).getByText("up from 480 in the previous 90 days")).toBeTruthy();
+  expect(screen.queryByText(/No data before/)).toBeNull();
+});
+
+it("waits for daily coverage before making any 90-day comparison", async () => {
+  const daily = Promise.withResolvers<void>();
+  const handoff = await start90Days(null, daily.promise);
+  expectNoComparison(handoff);
+  expect(screen.queryByText(/No data before/)).toBeNull();
+  await act(async () => daily.resolve());
+  await card("Runs").findByText("up from 8,480 in the previous 90 days", {}, followup);
+  expect(within(handoff).getByText("up from 480 in the previous 90 days")).toBeTruthy();
+});
 
 it("keeps all 30 daily bars and the spend stack above the index scan limit", async () => {
   const requests = start("&range=30d", (path, _, init) => {
@@ -534,13 +613,13 @@ it("deduplicates scoped sessions and counts eligible people in one query per win
   expect(dailySql(requests)).toHaveLength(1);
   expect(goalSql(requests)).toHaveLength(2);
   for (const { sql } of [...dailySql(requests), ...goalSql(requests)]) {
-    expect(sql).toContain("COUNT(DISTINCT CASE WHEN agent_id IN ('a', 'b') THEN NULLIF(user_id, '') END) AS eligible");
+    expect(sql).toContain("COUNT(DISTINCT CASE WHEN session_id IN ('a', 'b') THEN NULLIF(user_id, '') END) AS eligible");
   }
   await waitFor(() => expect(chart.querySelectorAll(".recharts-line-dots rect")).toHaveLength(6), followup);
   expect(chart.querySelector(".recharts-line-curve")?.getAttribute("d")?.match(/M/g)).toHaveLength(2);
   fireEvent.focus(chart);
   await expectDailyTooltip(chart, "Dec 8 · 14% · 70 of 500 people", "usually 10%–30%");
-  expect(summaryReads(requests).some(sql => sql.includes("r.definition_slug ="))).toBe(false);
+  expect(summaryReads(requests).some(sql => sql.includes("r.agent ="))).toBe(false);
 });
 
 it("keeps the goal count without inventing a rate beyond ten scopes", async () => {
@@ -555,7 +634,7 @@ it("keeps the goal count without inventing a rate beyond ten scopes", async () =
   expect(dailySql(requests)[0].sql).not.toContain("AS eligible");
   expect(goalSql(requests)).toHaveLength(2);
   for (const { sql } of goalSql(requests)) expect(sql).not.toContain("AS eligible");
-  expect(summaryReads(requests).some(sql => sql.includes("r.definition_slug ="))).toBe(false);
+  expect(summaryReads(requests).some(sql => sql.includes("r.agent ="))).toBe(false);
 });
 
 it("omits the goal sentence and explains when no people were recorded", async () => {
@@ -618,7 +697,7 @@ it("keeps the 30-day chart context, highlights the picked day and includes each 
   }
   expect(dailySql(requests)).toHaveLength(1);
   expect(dailySql(requests)[0].limit).toBe(58);
-  expect(dailySql(requests)[0].sql).toContain("definition_slug = 'support-agent'");
+  expect(dailySql(requests)[0].sql).toContain("agent = 'support-agent'");
   const goal = screen.getByLabelText("Goals reached");
   fireEvent.mouseMove(goal.closest(".recharts-wrapper")!, { clientX: 234, clientY: 75 });
   await expectDailyTooltip(goal, "Today · 11% · 70 of 640 people");
@@ -893,7 +972,6 @@ it.each(["goals", "goal window"])("shows only a Goals error when the %s read fai
       return new Response(null, { status: 500 });
     }
   });
-  // Under these v2 fixtures Handed off can't load either (its filter needs v3), so wait on the Goals card itself.
   await waitFor(() => expect(card("Goals reached").getByText("Couldn't load.")).toBeTruthy(), followup);
   expectEmptyChart("Goals reached", "–", "Couldn't load.");
   await screen.findByLabelText("Runs", {}, followup);

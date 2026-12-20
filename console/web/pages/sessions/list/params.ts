@@ -1,4 +1,4 @@
-import { ranges, rangeWindow, type Range } from "@/lib/home-state";
+import { ranges, rangeLength, rangeWindow, type Range } from "@/lib/home-state";
 import { formatCount, formatDayLabel } from "@/lib/time-words";
 import { parseShow, type Show } from "../model";
 
@@ -61,8 +61,8 @@ export function listWindow({ day, range }: Pick<ListParams, "day" | "range">, no
   }
   if (!range) return;
   const { since } = rangeWindow(range, now);
-  const when = { today: "today", "7d": "in the last 7 days", "30d": "in the last 30 days" }[range];
-  const chip = { today: "today", "7d": "last 7 days", "30d": "last 30 days" }[range];
+  const when = range === "today" ? "today" : `in the last ${rangeLength[range]} days`;
+  const chip = range === "today" ? "today" : `last ${rangeLength[range]} days`;
   return { since, until: now, when, chip: `Showing ${chip}`, clears: "range" };
 }
 

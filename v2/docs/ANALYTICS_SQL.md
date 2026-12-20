@@ -1,6 +1,6 @@
 # Analytics SQL
 
-Open **Usage → Analytics SQL** in the console to read your tenant's R2 Iceberg data.
+Open **Home**, then **Query with SQL** in its header, to read your tenant's R2 Iceberg data in the console.
 Hosted MCP `query_sql` and `POST /v2/analytics/sql` accept the same JSON object.
 A tenant API key needs `agent:read`. OAuth sessions can read spend within their tenant.
 Prefer `query_runs` for live run metadata and `query_issues` for the grouped inbox.

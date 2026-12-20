@@ -118,6 +118,29 @@ it("counts each identified person once per window or local day across multiple g
   }
 });
 
+it("keeps the full 90-day scope while batching a tenant's 50 scoped goals", async () => {
+  const guardPath = "../../v2/worker/src/observability/sql-guard.ts";
+  const { guardAndRewriteSql } = await import(guardPath);
+  const goals = Array.from({ length: 50 }, (_, i) => ({
+    slug: "goal-" + i, session: "agt_" + i, enabled: true,
+  } as Goal));
+  const window = rangeWindow("90d", until);
+  const read = respondSql(sql => {
+    guardAndRewriteSql(sql, { tenantId: "tenant", schemaVersion: "v3" });
+    expect(sql).toContain(timeFilter(window));
+    const row: Record<string, number> = { people: 100, reached: 50 };
+    for (const [, index] of sql.matchAll(/AS reached_(\d+)/g)) {
+      row["reached_" + index] = Number(index);
+      row["eligible_" + index] = 50;
+    }
+    return page([row]);
+  });
+  const result = await readGoalPeople({ ...window, goals });
+  expect(read).toHaveBeenCalledTimes(2);
+  expect(result).toMatchObject({ people: 100, reached: 50, eligible: undefined });
+  expect(goals.map(goal => result.goals[goal.slug].reached)).toEqual(goals.map((_, i) => i));
+});
+
 it("parses decimal counts, preserves a zero share and leaves an empty denominator unrated", async () => {
   respondSql(() => page([{ people: "40", reached: "0", eligible: "0" }]));
   expect(await readGoalWindow({ ...bounds, sessions: [] })).toEqual({ reached: 0, eligible: 40, rate: 0 });
