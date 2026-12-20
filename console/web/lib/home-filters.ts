@@ -25,10 +25,10 @@ function filterSearch(source: string) {
 }
 
 /** The URL wins on Home. Elsewhere the Home links remember this tab's last filters for this person and team. */
-export function useHomeSearch(scope: string, preview: boolean, search?: string) {
+export function useHomeSearch(scope: string, search?: string) {
   const key = `camelrun.home:${scope}`;
-  const onHome = preview && search !== undefined;
-  const suffix = preview ? filterSearch(search ?? savedSearch(key)) : "";
+  const onHome = search !== undefined;
+  const suffix = filterSearch(search ?? savedSearch(key));
   useEffect(() => {
     if (!onHome) return;
     try {

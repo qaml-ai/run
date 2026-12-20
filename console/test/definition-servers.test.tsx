@@ -1,9 +1,7 @@
-import "./use-old-console";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import userEvent from "@testing-library/user-event";
+import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import type { McpServerSpec } from "../web/lib/api";
-import { DefinitionsPage } from "../web/pages/definitions";
+import { renderDefinitionSheet } from "./definition-sheet";
 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
@@ -23,15 +21,13 @@ afterEach(() => {
 });
 
 function renderDefinitions({
+  mode = "edit",
   listedServers = [server],
   freshServers = listedServers,
-  agents = [],
-  channels = [],
 }: {
+  mode?: "edit" | "copy";
   listedServers?: McpServerSpec[];
   freshServers?: McpServerSpec[];
-  agents?: { id: string; key: string; definition: string }[];
-  channels?: { id: string; name: string; kind: string; definition: string | null }[];
 } = {}) {
   const listed = {
     slug: "support",
@@ -41,9 +37,6 @@ function renderDefinitions({
   const fresh = { ...listed, config: { ...listed.config, mcpServers: freshServers, skills: ["triage"] } };
   const fetch = vi.fn(async (path: string, init: RequestInit) => {
     if (init.method === "GET") {
-      if (path === definitionsPath) return json({ definitions: [listed] });
-      if (path === "/console/v2/agents") return json({ agents });
-      if (path === "/console/v2/channels") return json({ channels });
       if (path === "/console/v3/models?limit=100") return json({ models: [], nextCursor: null });
       if (path === definitionsPath + "/support") return json(fresh);
       if (path === definitionsPath + "/support-copy") return json({ error: "Definition not found" }, 404);
@@ -54,13 +47,12 @@ function renderDefinitions({
     throw new Error(`Unexpected ${init.method} ${path}`);
   });
   vi.stubGlobal("fetch", fetch);
-  render(<DefinitionsPage />);
+  renderDefinitionSheet(listed, undefined, mode);
   return fetch;
 }
 
 async function openSupport() {
-  fireEvent.click(await screen.findByRole("button", { name: "support" }));
-  return within(screen.getByRole("dialog", { name: "support" }));
+  return within(await screen.findByRole("dialog", { name: "Edit support" }));
 }
 
 async function saveChanges(fetch: ReturnType<typeof renderDefinitions>) {
@@ -131,14 +123,12 @@ it("rejects a new MCP server with an invalid URL before fetching or saving", asy
 });
 
 it("duplicates the fresh source config after checking the copy's prefilled name", async () => {
-  const user = userEvent.setup();
-  const fetch = renderDefinitions();
-  await user.click(await screen.findByRole("button", { name: "Actions for support" }));
-  await user.click(await screen.findByRole("menuitem", { name: "Duplicate" }));
-  const sheet = within(await screen.findByRole("dialog", { name: "New definition" }));
+  const fetch = renderDefinitions({ mode: "copy" });
+  const sheet = within(await screen.findByRole("dialog", { name: "New agent" }));
+  expect(sheet.getByText(/^Starts as a copy of/)).toBeTruthy();
   expect(sheet.getByLabelText<HTMLInputElement>("Name").value).toBe("support-copy");
 
-  await user.click(sheet.getByRole("button", { name: "Create definition" }));
+  fireEvent.click(sheet.getByRole("button", { name: "Create agent" }));
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   const calls = fetch.mock.calls.filter(([path]) => path.startsWith(definitionsPath + "/"));
   expect(calls.map(([path, init]) => `${init.method} ${path}`)).toEqual([
@@ -152,13 +142,22 @@ it("duplicates the fresh source config after checking the copy's prefilled name"
   });
 });
 
-// Reads return "***" for a saved header value and for a secret part of a URL. The API keeps the saved value when the
-// same "***" comes back under the same server and header name, so the form sends it back untouched.
 const hidden: McpServerSpec = {
   ...server,
   url: "https://search.example.com/mcp?token=***",
   headers: { Authorization: "***", "X-Workspace": "support" },
 };
+
+it("duplicates hidden saved values as *** and asks the API to keep them from the original", async () => {
+  const fetch = renderDefinitions({ mode: "copy", listedServers: [hidden] });
+  const sheet = within(await screen.findByRole("dialog", { name: "New agent" }));
+  fireEvent.click(sheet.getByRole("button", { name: "Create agent" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+  const put = fetch.mock.calls.find(([, init]) => init.method === "PUT")!;
+  expect(put[0]).toBe(definitionsPath + "/support-copy?secretsFrom=support");
+  expect(JSON.parse(String(put[1].body)).mcpServers).toEqual([hidden]);
+});
 
 async function openHiddenServer() {
   const fetch = renderDefinitions({ listedServers: [hidden] });
@@ -228,20 +227,6 @@ it("keeps saved header values on a new path of the same host, and asks for them 
   expect((await saveChanges(fetch)).mcpServers).toEqual([{ ...hidden, url }]);
 });
 
-it("duplicates hidden saved values as *** and asks the API to keep them from the original", async () => {
-  const user = userEvent.setup();
-  const fetch = renderDefinitions({ listedServers: [hidden] });
-  await user.click(await screen.findByRole("button", { name: "Actions for support" }));
-  await user.click(await screen.findByRole("menuitem", { name: "Duplicate" }));
-  const sheet = within(await screen.findByRole("dialog", { name: "New definition" }));
-  await user.click(sheet.getByRole("button", { name: "Create definition" }));
-  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-
-  const put = fetch.mock.calls.find(([, init]) => init.method === "PUT")!;
-  expect(put[0]).toBe(definitionsPath + "/support-copy?secretsFrom=support");
-  expect(JSON.parse(String(put[1].body)).mcpServers).toEqual([hidden]);
-});
-
 it("asks for the whole URL again once a URL with a hidden part is edited", async () => {
   const { fetch, sheet } = await openHiddenServer();
   fireEvent.change(sheet.getByLabelText("URL"), { target: { value: "https://search.example.com/v2/mcp?token=***" } });
@@ -250,63 +235,4 @@ it("asks for the whole URL again once a URL with a hidden part is edited", async
   fetch.mockClear();
   fireEvent.click(sheet.getByRole("button", { name: "Save" }));
   expect(fetch).not.toHaveBeenCalled();
-});
-
-it("counts agents that use the definition in its row", async () => {
-  renderDefinitions({ agents: [{ id: "agt_a", key: "a", definition: "support" }, { id: "agt_b", key: "b", definition: "support" }] });
-  const row = await screen.findByRole("row", { name: /support/ });
-  expect(await within(row).findByRole("cell", { name: "2 agents" })).toBeTruthy();
-});
-
-it("omits the channel test agent from Used by while keeping the real conversation and channel", async () => {
-  const conversation = "ch_ch_support_t_42___03b45fe980";
-  renderDefinitions({
-    agents: [
-      { id: "agt_test", key: "ch_ch_support_console-test_012345abcd", definition: "support" },
-      { id: "agt_chat", key: conversation, definition: "support" },
-    ],
-    channels: [{ id: "ch_support", name: "Support bot", kind: "telegram", definition: "support" }],
-  });
-  const row = within(await screen.findByRole("row", { name: /support/ }));
-  // The conversation's agent goes by its channel and conversation (the rest of its key), as on the Agents list.
-  const named = `Support bot · ${conversation.slice("ch_ch_support_t_".length)}`;
-  const cell = await row.findByRole("cell", { name: new RegExp(`${named}.*1 channel`) });
-  expect(within(cell).getByRole("link", { name: named }).getAttribute("href")).toBe("/console/agents/agt_chat");
-});
-
-it("links the one agent that uses it and counts the channels that answer with it, from one list request each", async () => {
-  const fetch = renderDefinitions({
-    agents: [{ id: "agt_a", key: "support-agent", definition: "support" }],
-    channels: [{ id: "ch_1", name: "support-slack", kind: "slack", definition: "support" }, { id: "ch_2", name: "other", kind: "http", definition: null }],
-  });
-  const row = await screen.findByRole("row", { name: /support/ });
-  const cell = await within(row).findByRole("cell", { name: /support-agent.*1 channel/ });
-  expect(within(cell).getByRole("link", { name: "support-agent" }).getAttribute("href")).toMatch(/agents\/agt_a$/);
-  const reads = fetch.mock.calls.map(([path]) => path);
-  expect(reads.filter(path => path === "/console/v2/channels")).toHaveLength(1);
-  expect(reads.filter(path => path.startsWith("/console/v2/channels/"))).toEqual([]);
-});
-
-it("opens the definition named in ?edit= and takes the param out of the address", async () => {
-  history.replaceState(null, "", "/console/definitions?edit=support&from=agent");
-  try {
-    renderDefinitions();
-    const sheet = within(await screen.findByRole("dialog", { name: "support" }));
-    expect(sheet.getByLabelText<HTMLTextAreaElement>("Instructions").value).toBe("Original instructions");
-    expect(location.pathname + location.search).toBe("/console/definitions?from=agent");
-  } finally {
-    history.replaceState(null, "", "/");
-  }
-});
-
-it("ignores ?edit= for a definition that isn't there", async () => {
-  history.replaceState(null, "", "/console/definitions?edit=gone");
-  try {
-    renderDefinitions();
-    await screen.findByRole("button", { name: "support" });
-    await waitFor(() => expect(location.search).toBe(""));
-    expect(screen.queryByRole("dialog")).toBeNull();
-  } finally {
-    history.replaceState(null, "", "/");
-  }
 });

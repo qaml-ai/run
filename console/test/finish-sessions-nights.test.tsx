@@ -129,7 +129,7 @@ function openJob(...args: Parameters<typeof stubJob>) {
 
 it("opens a daily job on its nights and follows the Conversation and Evals links", async () => {
   function RoutedSession() {
-    const route = routeFor(usePath(), { preview: true });
+    const route = routeFor(usePath());
     return route.page === "session" && route.id ? <SessionPage id={route.id} tab={route.tab} /> : null;
   }
   history.replaceState(null, "", "/console/sessions/s1");

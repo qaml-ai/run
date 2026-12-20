@@ -6,7 +6,6 @@ import type { AgentSummary } from "@/lib/api";
 import { useAgentIndex } from "@/lib/agent-index";
 import { ASK_TOOLS, askPrompts, askText, endNudge, GENERAL_ASKS, nudgeEnded, type Ask } from "@/lib/mcp-nudge";
 import { routeFor } from "@/lib/nav";
-import { usePreview } from "@/lib/preview";
 import { usePath } from "@/lib/router";
 import { cn } from "@/lib/utils";
 
@@ -209,11 +208,10 @@ function NudgeCard({ account, agents, onEnded, onRoom }: {
   );
 }
 
-/** The new console's page for one session, where text typing itself out would pull the eye from the conversation. */
+/** The session page, where text typing itself out would pull the eye from the conversation. */
 function useOnSessionPage() {
   const path = usePath();
-  const preview = usePreview();
-  return preview && routeFor(path, { preview }).page === "session";
+  return routeFor(path).page === "session";
 }
 
 /**

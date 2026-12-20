@@ -1,4 +1,3 @@
-import "./use-old-console";
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import { StrictMode } from "react";
 import userEvent from "@testing-library/user-event";
@@ -21,7 +20,7 @@ import {
   useOnboarding,
   usePoll,
 } from "../web/lib/onboarding";
-import { utcDay } from "../web/lib/usage";
+import { utcDay } from "../web/lib/format";
 import { GetStartedPage } from "../web/pages/start";
 import { CallFromCode, lastExchange, PLAYGROUND_INSTRUCTIONS, resolvePlayground, snippets } from "../web/pages/start-code";
 
@@ -101,7 +100,7 @@ describe("onboarding and the home rule", () => {
       tokens: [],
       usage: {
         days: [
-          { day: utcDay(NOW, 0), model: "image:resvg", kind: "image", cost: 0, platformCost: 0, responses: 10, input: 0, output: 0 },
+          { day: utcDay(NOW), model: "image:resvg", kind: "image", cost: 0, platformCost: 0, responses: 10, input: 0, output: 0 },
         ],
       },
     });
@@ -113,8 +112,8 @@ describe("onboarding and the home rule", () => {
       tokens: [],
       usage: {
         days: [
-          { day: utcDay(NOW, 0), model: "image:resvg", kind: "image", cost: 0, platformCost: 0, responses: 10, input: 0, output: 0 },
-          { day: utcDay(NOW, 0), model: "azure/gpt-6.2-sol", kind: "turn", cost: 0.01, platformCost: 0.01, responses: 1, input: 10, output: 5 },
+          { day: utcDay(NOW), model: "image:resvg", kind: "image", cost: 0, platformCost: 0, responses: 10, input: 0, output: 0 },
+          { day: utcDay(NOW), model: "azure/gpt-6.2-sol", kind: "turn", cost: 0.01, platformCost: 0.01, responses: 1, input: 10, output: 5 },
         ],
       },
     });
@@ -135,7 +134,7 @@ describe("onboarding and the home rule", () => {
     const unused = agent("my-first-agent");
     const usage: UsageResponse = {
       days: [
-        { day: utcDay(NOW, 0), model: playground.model, kind: "turn", cost: 0.01, platformCost: 0.01, responses: 1, input: 10, output: 5 },
+        { day: utcDay(NOW), model: playground.model, kind: "turn", cost: 0.01, platformCost: 0.01, responses: 1, input: 10, output: 5 },
       ],
     };
     const playgroundOnly = codeSteps({ agents: [playground], usage });
@@ -152,7 +151,7 @@ describe("onboarding and the home rule", () => {
   it("completes the key and code steps after an MCP agent runs with zero user API keys", () => {
     const mcpAgent = agent("mcp-agent", NOW - 10_000, NOW);
     const usage: UsageResponse = {
-      days: [{ day: utcDay(NOW, 0), model: mcpAgent.model, kind: "turn", cost: 0.01, platformCost: 0.01, responses: 1, input: 10, output: 5 }],
+      days: [{ day: utcDay(NOW), model: mcpAgent.model, kind: "turn", cost: 0.01, platformCost: 0.01, responses: 1, input: 10, output: 5 }],
     };
     const steps = codeSteps({ agents: [mcpAgent], tokens: [], usage });
     expect(steps.find(step => step.id === "key")?.done).toBe(true);
@@ -252,7 +251,7 @@ describe("useOnboarding", () => {
 
 describe("useOnboarding: the code step finishing in this session", () => {
   const ranAgent = agent("my-first-agent", NOW - 10_000, NOW);
-  const turn = { day: utcDay(NOW, 0), model: ranAgent.model, kind: "turn", cost: 0.01, platformCost: 0.01, responses: 1, input: 1, output: 1 };
+  const turn = { day: utcDay(NOW), model: ranAgent.model, kind: "turn", cost: 0.01, platformCost: 0.01, responses: 1, input: 1, output: 1 };
 
   function stubSetup(state: { agents: AgentSummary[]; usage: UsageResponse }, tokens = [{ id: "tok_1", name: "Quickstart" }]) {
     vi.stubGlobal("fetch", vi.fn(async (path: string) => {
@@ -555,7 +554,7 @@ describe("Get started page", () => {
     expect(screen.getByText("GET STARTED · STEP 1 OF 3")).toBeTruthy();
     // What an agent is, in the console's one wording (lib/agents.ts), its patterns in the short form.
     expect(screen.getByText(
-      "An agent is one ongoing conversation with its own memory and files. Make one per job, or one per user or ticket.",
+      "An agent is a model with your instructions and tools. Each session is one conversation with it, with its own memory and files.",
     )).toBeTruthy();
     expect(screen.getByRole("button", { name: /^Talk to an agent/, expanded: true })).toBeTruthy();
     expect(screen.getByRole("button", { name: /^Create an API key/ })).toBeTruthy();
@@ -709,7 +708,7 @@ describe("Get started page", () => {
     expect(await screen.findByText("agent", { selector: "strong" })).toBeTruthy();
     expect(container.textContent).toContain("This reply cost $0.0021. $5.00 of credit left.");
     expect(screen.getByRole("button", { name: "What did I just ask you?" })).toBeTruthy();
-    expect(screen.getByText("Agents remember. Try a follow-up.")).toBeTruthy();
+    expect(screen.getByText("This session remembers. Try a follow-up.")).toBeTruthy();
     expect(reload).toHaveBeenCalled();
     // The reply was charged: the sidebar's credit reads again.
     expect(reloadBilling).toHaveBeenCalledTimes(1);
@@ -1033,17 +1032,17 @@ describe("Get started page", () => {
 
     expect(screen.getByText("YOU'RE SET UP")).toBeTruthy();
     expect(screen.getByRole("heading", { level: 1, name: "Your agent is live" })).toBeTruthy();
-    expect(screen.getByText("It keeps its memory and files, so the next run picks up where this one left off.")).toBeTruthy();
-    expect(screen.getByRole("status").textContent).toContain("Your code ran my-first-agent");
+    expect(screen.getByText("Its memory and files stay in the session, so the next run picks up where this one left off.")).toBeTruthy();
+    expect(screen.getByRole("status").textContent).toContain("Your code ran the session my-first-agent");
     expect(await screen.findByText("Hello there.")).toBeTruthy();
-    const open = screen.getByRole("link", { name: "Open agent" });
-    expect(open.getAttribute("href")).toBe(`/console/agents/${firstAgent.id}`);
+    const open = screen.getByRole("link", { name: "Open session" });
+    expect(open.getAttribute("href")).toBe(`/console/sessions/${firstAgent.id}`);
     expect(open.getAttribute("data-variant") ?? open.className).not.toContain("outline");
 
     const next = within(screen.getByRole("region", { name: "Next" }));
     // Built-ins are turned on in the agent's own Settings; MCP servers and your own API come from code.
-    expect(next.getByRole("link", { name: "Give it tools" }).getAttribute("href")).toBe(`/console/agents/${firstAgent.id}/settings`);
-    expect(next.getByText(": web search and other built-ins in its Settings, or your own API and MCP servers from code")).toBeTruthy();
+    expect(next.getByRole("link", { name: "Give it tools" }).getAttribute("href")).toBe(`/console/sessions/${firstAgent.id}/settings`);
+    expect(next.getByText(": web search and other built-ins in its session's settings, or your own API and MCP servers from code")).toBeTruthy();
     expect(next.getByRole("link", { name: /^Tools docs\b/ }).getAttribute("href")).toBe("https://camelai.com/docs/camelrun/tools");
     expect(next.queryByRole("link", { name: /definitions/i })).toBeNull();
     expect(next.getByRole("link", { name: "Connect Telegram, Slack or email" }).getAttribute("href")).toBe("/console/integrations/channels");
@@ -1051,7 +1050,7 @@ describe("Get started page", () => {
     expect(screen.queryByRole("link", { name: "Go to Overview" })).toBeNull();
     expect(screen.getAllByRole("link").filter(link => link.className.includes("bg-primary"))).toHaveLength(1);
     expect(screen.queryByRole("button", { name: "Skip setup" })).toBeNull();
-    for (const name of ["Give it tools", "Connect Telegram, Slack or email", "Watch it run", "Open agent"]) {
+    for (const name of ["Give it tools", "Connect Telegram, Slack or email", "Watch it run", "Open session"]) {
       fireEvent.click(screen.getByRole("link", { name }));
     }
     expect(actions("next_link")).toEqual(["tools", "channels", "overview", "open_agent"]);
@@ -1095,7 +1094,7 @@ describe("Get started page", () => {
     }
     const keyStep = screen.getByRole("button", { name: /^Create an API key/ });
     expect(within(keyStep).getByText("Not needed — connected over MCP.")).toBeTruthy();
-    expect(screen.getByText("support-bot").parentElement?.textContent).toBe("Your agents have run, most recently support-bot.");
+    expect(screen.getByText("support-bot").parentElement?.textContent).toBe("The latest run was in the session support-bot.");
     expect(screen.queryByRole("button", { name: "Skip setup" })).toBeNull();
     expect(screen.getByRole("link", { name: /^Quickstart docs\b/ })).toBeTruthy();
   });
@@ -1121,7 +1120,7 @@ describe("Get started page", () => {
     expect(await screen.findByText("the playground", { selector: "strong" })).toBeTruthy();
     expect(screen.getByText("Say hello.")).toBeTruthy();
     expect(screen.getByRole("button", { name: "What did I just ask you?" })).toBeTruthy();
-    expect(screen.getByRole("link", { name: "Open the full chat" }).getAttribute("href")).toBe(`/console/agents/${playground.id}`);
+    expect(screen.getByRole("link", { name: "Open the full chat" }).getAttribute("href")).toBe(`/console/sessions/${playground.id}`);
     expect(screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Message" }).value).toBe("");
 
     // Closing and reopening step 1 keeps the conversation without reading it again.

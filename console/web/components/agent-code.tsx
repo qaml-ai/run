@@ -52,7 +52,7 @@ export function AgentCode({ code, prints }: {
 }
 
 /**
- * The agent page's "Call from code" (its `…` menu): a run that sends this agent one message and waits for the reply,
+ * The session page's "Call from code" (its `…` menu): a run that sends this agent one message and waits for the reply,
  * ready to paste. The message joins the agent's conversation like one sent from Chat.
  */
 export function CallFromCodeDialog({ agentKey, name, open, onOpenChange }: {

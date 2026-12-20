@@ -1,7 +1,7 @@
 import * as React from "react"
 
 import { Link } from "@/lib/router"
-import { cn } from "@/lib/utils"
+import { cn, PIXEL_STYLE } from "@/lib/utils"
 
 /**
  * The console's one table standard (console/DESIGN.md), for every collection:
@@ -79,23 +79,24 @@ function TableRow({ className, lines = 1, ...props }: React.ComponentProps<"tr">
   )
 }
 
-/**
- * A column head. `numeric` right-aligns it over a column of numbers or times. In the new console (the preview) it is
- * Figtree 12/16 medium, muted and in sentence case, the data type decision of 2026-12-14; outside it, the pixel face
- * it has always had, so that console looks as it did.
- */
-function TableHead({ className, style, numeric, ...props }: React.ComponentProps<"th"> & { numeric?: boolean }) {
+const headLayout = "text-muted-foreground h-10 px-3 text-left align-middle whitespace-nowrap [&:has([role=checkbox])]:pr-0"
+
+/** The separate ops dashboard uses pixel labels for table headers. */
+function OpsTableHead({ className, ...props }: React.ComponentProps<"th">) {
+  return <th data-slot="table-head" style={PIXEL_STYLE}
+    className={cn(headLayout, "text-[0.625rem] uppercase tracking-[0.18em]", className)} {...props} />
+}
+
+/** Sentence-case Figtree 12/16 medium. Numeric headers align with the figures below. */
+function TableHead({ className, numeric, ...props }: React.ComponentProps<"th"> & { numeric?: boolean }) {
   return (
     <th
       data-slot="table-head"
       className={cn(
-        "text-muted-foreground h-10 px-3 text-left align-middle text-[0.625rem] uppercase tracking-[0.18em] whitespace-nowrap [&:has([role=checkbox])]:pr-0",
-        // Important only to win over the pixel face's inline family.
-        "preview:!font-sans preview:text-xs/4 preview:font-medium preview:normal-case preview:tracking-normal",
+        headLayout, "font-sans text-xs/4 font-medium normal-case tracking-normal",
         numeric && "text-right",
         className
       )}
-      style={{ ...style, fontFamily: '"Silkscreen", monospace' }}
       {...props}
     />
   )
@@ -181,6 +182,7 @@ export {
   TableHeader,
   TableBody,
   TableHead,
+  OpsTableHead,
   TableRow,
   TableCell,
   TableName,

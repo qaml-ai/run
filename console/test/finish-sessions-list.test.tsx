@@ -3,7 +3,6 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { api } from "@/lib/client/api";
 import type { Session } from "@/lib/client/types";
-import { consumePreview } from "@/lib/preview";
 import { SessionsListPage } from "@/pages/sessions/list";
 
 vi.mock("@/lib/client/api", () => ({
@@ -27,8 +26,6 @@ const rest: Session[] = [
 
 beforeEach(() => {
   vi.spyOn(Date, "now").mockReturnValue(now);
-  localStorage.setItem("camelrun.preview:test", "new-console");
-  consumePreview({ tenantId: "test" });
   vi.mocked(api.getSessionHistory).mockResolvedValue({ messages: [], earlier: null });
   vi.mocked(api.listPendingInputs).mockResolvedValue([]);
 });
@@ -37,7 +34,6 @@ afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
   vi.resetAllMocks();
-  localStorage.removeItem("camelrun.preview:test");
   history.replaceState(null, "", "/");
 });
 

@@ -1,5 +1,5 @@
 import type { AdminCheck, AdminHealth, AdminNode, AdminPayer, AdminSpendAccount } from "../../../../shared/ops-types";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { Table, TableBody, TableCell, OpsTableHead as TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { compact, count, dollarTick, month, percent, plural, usd, useOps, type OpsRange } from "@/lib/ops";
 import { ColumnChart, dayColumn, FOCUS, HBars, INK, MID, type BarItem } from "./charts";
 import { DataTable, Empty, KindBadge, Panel, Ready, Section, Stat, Stats, StatusMark, type Column } from "./parts";

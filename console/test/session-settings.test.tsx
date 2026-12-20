@@ -3,13 +3,13 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { ToolPicker } from "@/components/tool-picker";
 import type { AgentDetail } from "@/lib/api";
 import { TOOLS } from "@/lib/tools";
-import { AgentPage } from "@/pages/agent";
+import { SessionPage } from "@/pages/sessions/session";
 import { queueText } from "@/pages/agent/settings";
 
 // Round 3: Settings › Details without what the page already says (O15), and plain words for the queue, the helper
 // agent spend limit and the tools (O75).
 
-const agentUrl = "/console/agents/agt_1";
+const agentUrl = "/console/sessions/agt_1";
 const agentApi = "/console/v2/agents/agt_1";
 const createdAt = Date.parse("2026-11-27T09:00:00Z");
 const agent: AgentDetail = {
@@ -42,12 +42,14 @@ const json = (body: unknown) => new Response(JSON.stringify(body), { headers: { 
 function renderSettings(overrides: Partial<AgentDetail> = {}) {
   history.replaceState(null, "", `${agentUrl}/settings`);
   vi.stubGlobal("fetch", vi.fn(async (path: string) => {
+    if (path === "/console/v3/sessions/agt_1") return json({ ...agent, agent: agent.definition, ...overrides });
+    if (path === "/console/v3/sessions/agt_1/schedules") return json({ schedules: [] });
     if (path === agentApi) return json({ ...agent, ...overrides });
     if (path === "/console/v2/me") return json({ defaultModel: "azure/gpt-6.1-terra" });
     if (path === "/console/v3/models?limit=100") return json({ models: [], nextCursor: null });
     return json({});
   }));
-  render(<AgentPage id="agt_1" />);
+  render(<SessionPage id="agt_1" tab="settings" />);
 }
 
 afterEach(() => {
@@ -105,12 +107,14 @@ it("says 'deleted' in plain text when the agent a session started from is gone",
   vi.stubGlobal("fetch", vi.fn(async (path: string) => {
     const missing = await gone(path);
     if (missing) return missing;
+    if (path === "/console/v3/sessions/agt_1") return json({ ...agent, agent: agent.definition });
+    if (path === "/console/v3/sessions/agt_1/schedules") return json({ schedules: [] });
     if (path === agentApi) return json(agent);
     if (path === "/console/v2/me") return json({ defaultModel: "azure/gpt-6.1-terra" });
     if (path === "/console/v3/models?limit=100") return json({ models: [], nextCursor: null });
     return json({});
   }));
-  render(<AgentPage id="agt_1" />);
+  render(<SessionPage id="agt_1" tab="settings" />);
   const intro = await screen.findByText(/^Started from the/);
   await waitFor(() => expect(intro.textContent).toBe("Started from the support-agent agent (deleted). Changes here apply to this session only."));
   expect(within(intro).queryByRole("link")).toBeNull();

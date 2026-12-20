@@ -29,7 +29,7 @@ export function PersonDrawer({ value }: { value: string }) {
   const window = useDrawerWindow();
   const { agent } = homeFilters(new URLSearchParams(useSearch()));
   const [shown, setShown] = useState<number>(() => history.state?.personShown ?? PAGE);
-  const tab = routeFor(usePath(), { preview: true }).homeTab;
+  const tab = routeFor(usePath()).homeTab;
   const runs = usePersonRuns({ personId: person.data?.id ?? "", agent, ...window }, shown, tab === "usage" || tab === "spend");
   const { list, summary } = runs;
   const visible = useMemo(() => list?.slice(0, shown) ?? [], [list, shown]);

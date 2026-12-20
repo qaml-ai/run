@@ -3,9 +3,8 @@ import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/u
 import { buttonVariants } from "@/components/ui/button";
 import { Money, MONEY } from "@/components/money";
 import { type Billing } from "@/lib/api";
-import { formatUsd } from "@/lib/format";
+import { formatUsd, utcDay } from "@/lib/format";
 import { Link } from "@/lib/router";
-import { utcDay } from "@/lib/usage";
 import { cn } from "@/lib/utils";
 
 /** Under $2 credit is low whatever the spend; at $0 agents on included models stop. */

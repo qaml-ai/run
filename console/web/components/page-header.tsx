@@ -75,7 +75,7 @@ function TitleLine({ title, tip, status }: { title: ReactNode; tip?: ReactNode; 
  *     info="Your code reaches this agent by its name." docs="concepts" docsLabel="Agents docs"
  *     status={<Status status={agentStatus(agent)} />}
  *     actions={<RowMenu size="icon" items={…} />}
- *     meta={[<Link …>claude-sonnet-4-5</Link>, <RefLink to="definitions?edit=support-agent">support-agent</RefLink>]}
+ *     meta={[<Link …>claude-sonnet-4-5</Link>, <RefLink to="agents/support-agent">support-agent</RefLink>]}
  *     tabs={<LinkTabs label="Agent" items={…} />}
  *   />
  */

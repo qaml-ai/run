@@ -5,7 +5,6 @@ import { useApi, type Channel } from "@/lib/api";
 import { api } from "@/lib/client/api";
 import { ApiError } from "@/lib/client/request";
 import type { Message, Run, Runs, Session } from "@/lib/client/types";
-import { consumePreview } from "@/lib/preview";
 import { SessionsListPage } from "@/pages/sessions/list";
 import { listHref, readParams } from "@/pages/sessions/list/params";
 import { rememberSentRun, SentRunScope, sentRunScope } from "@/pages/sessions/session/sent-runs";
@@ -61,8 +60,6 @@ function stubChannels(channels: Pick<Channel, "id" | "name" | "kind">[]) {
 
 beforeEach(() => {
   vi.spyOn(Date, "now").mockReturnValue(now);
-  localStorage.setItem("camelrun.preview:test", "new-console");
-  consumePreview({ tenantId: "test" });
   stubChannels([]);
   vi.mocked(api.listPendingInputs).mockResolvedValue([]);
   vi.mocked(api.getSessionHistory).mockResolvedValue({ messages: [], earlier: null });
@@ -72,7 +69,6 @@ afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
   vi.resetAllMocks();
-  localStorage.removeItem("camelrun.preview:test");
   localStorage.removeItem(noteKey);
   localStorage.removeItem(`camelrun.sent-runs.v2:${scope}:${running.id}`);
   history.replaceState(null, "", "/");

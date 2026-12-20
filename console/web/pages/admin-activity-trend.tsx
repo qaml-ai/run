@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState } from "react";
 import type { AdminTrend } from "../../../shared/ops-types";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { Table, TableBody, TableCell, OpsTableHead as TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { count, day as formatDayLabel, opsUrl } from "@/lib/ops";
 
 /** This chart always covers the most recent 14 UTC days. The calendar controls above apply to the other reports. */

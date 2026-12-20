@@ -8,7 +8,7 @@ export interface WebProviders { enabled?: boolean; order?: ("context" | "firecra
 /** Base prefix proxied by camelrun-v2-ingress to camelrun-v2-prod (/v2/*) using the HttpOnly console session cookie. */
 export const V2_API_BASE = "/console/v2";
 
-export function v2Path(path: string): string {
+function v2Path(path: string): string {
   if (path.startsWith("/console/")) return path;
   if (path.startsWith("/v2/") || path.startsWith("/v3/") || path === "/v3") return `/console${path}`;
   if (path === "/v2") return V2_API_BASE;
@@ -46,10 +46,6 @@ function sendConsole(target: string, init: RequestInit, original?: AbortSignal |
     return fetch(target, init);
   };
   return manualRetry ? send() : withUpdateRetry(send, init.signal, original);
-}
-
-export function fetchConsole(target: string, init: RequestInit) {
-  return sendConsole(target, { ...init, signal: accountSignal(init.signal) }, init.signal);
 }
 
 export async function api<T = any>(
@@ -774,35 +770,6 @@ export interface UsageResponse {
   days: UsageDay[];
 }
 
-/** Spend and calls summed over a range (`GET /v2/usage?by=agent`). */
-export interface UsageTotals {
-  cost: number;
-  responses: number;
-  input: number;
-  output: number;
-  vmMs: number;
-  agentMs: number;
-}
-
-export interface AgentUsage extends UsageTotals {
-  agentId: string;
-  /** Null for an agent that was deleted. */
-  agentKey: string | null;
-  deleted: boolean;
-  models: Array<UsageTotals & { model: string; kind: string }>;
-}
-
-export interface UsageByAgentResponse extends UsageResponse {
-  /** The agents that spent most, up to `limit`. */
-  agents: AgentUsage[];
-  /** Every agent past `limit`, summed; null when there are none. */
-  otherAgents: (UsageTotals & { count: number }) | null;
-  /** Spend with no agent: one-off runs, decisions, images, calls without an agent, and anything before the split. */
-  unattributed: UsageTotals;
-  /** The UTC day spend started being split by agent (`YYYY-MM-DD`). */
-  attributedSince: string | null;
-}
-
 export interface LedgerEntry {
   id: string;
   refId: string;
@@ -881,21 +848,3 @@ export const formatBytes = (value: number) => {
   for (; size >= 1024 && index < units.length - 1; index++) size /= 1024;
   return `${index ? size.toFixed(1) : size} ${units[index]}`;
 };
-
-interface AdmissionCounts {
-  events: number;
-  refused: number;
-  queued: number;
-  expired: number;
-  avgWaitMs: number | null;
-  p90WaitMs: number | null;
-  maxWaitMs: number | null;
-}
-
-export interface AdmissionEventsSummary {
-  window: { since: number; until: number };
-  groupBy: "kind";
-  truncated: boolean;
-  totals: AdmissionCounts;
-  groups: Array<AdmissionCounts & { key: string }>;
-}

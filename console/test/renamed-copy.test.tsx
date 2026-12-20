@@ -1,10 +1,9 @@
 import "./use-v2-client";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import type { Model } from "@/lib/api";
 import { useOnboarding } from "@/lib/onboarding";
-import { consumePreview } from "@/lib/preview";
 import { ChannelsPage } from "@/pages/channels";
 import { TestPanel } from "@/pages/channels/activity";
 import { CredentialsPage } from "@/pages/credential-store";
@@ -17,21 +16,9 @@ import { agent, HOUR, json, now, slack, stubAccount } from "./agent-fixtures";
 
 const previousUrl = location.href;
 
-const previewKey = "camelrun.preview:test";
-function setPreviewForTest(on: boolean) {
-  if (on) localStorage.removeItem(previewKey);
-  else localStorage.setItem(previewKey, "off");
-  consumePreview({ tenantId: "test" });
-}
-
-beforeEach(() => {
-  setPreviewForTest(true);
-});
-
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
-  localStorage.removeItem(previewKey);
   history.replaceState(null, "", previousUrl);
 });
 
@@ -154,16 +141,6 @@ it("removes the loading column when the definitions request fails", async () => 
   await waitFor(() => expect(screen.queryByRole("columnheader", { name: /^Used by/ })).toBeNull());
   expect(row.cells).toHaveLength(4);
   expect(screen.queryByText("No agent uses it")).toBeNull();
-});
-
-it("skips the definitions request and column outside the preview", async () => {
-  setPreviewForTest(false);
-  const fetch = renderModels();
-  await screen.findByText("openai/single");
-  expect(fetch).not.toHaveBeenCalledWith("/console/v2/definitions", expect.anything());
-  expect(screen.queryByRole("columnheader", { name: /^Used by/ })).toBeNull();
-  expect(screen.queryByText(/^Account default · /)).toBeNull();
-  expect(screen.getByRole("button", { name: "Switch 2 to the default" })).toBeTruthy();
 });
 
 it("counts sessions with their own model and links to their settings in the switch dialog", async () => {

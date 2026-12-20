@@ -18,7 +18,6 @@ import {
   type Definition,
 } from "@/lib/api";
 import { revealFirstInvalid, revealRefusal, revealSoon } from "@/lib/focus";
-import { usePreview } from "@/lib/preview";
 import { Link } from "@/lib/router";
 import { cn, isHttpUrl } from "@/lib/utils";
 import { agentSetup, ownAgents } from "@/pages/definitions";
@@ -26,7 +25,7 @@ import {
   type Kind, KINDS, KIND_ORDER, channelPath, kindLabel, NONE, AGENT, KindIcon, emailAddress, accountLine,
   randomSecret, splitEntries, takenName, examplePlaceholder, ownerDomain, type AccessState, accessBody,
   accessProblem, limitFields, DEFAULT_LIMITS, type LimitInputs, limitInputs, badLimit, changedLimits, numericLimits,
-  LIMITS, PREVIEW_LIMITS, botFather, errorId, invalidProps, Field, sheetTitle, isPhone, credentialProblem, credentialRefusal,
+  LIMITS, botFather, errorId, invalidProps, Field, sheetTitle, isPhone, credentialProblem, credentialRefusal,
   type CredentialRefusal, SecretInput,
 } from "./shared";
 import { LimitsFieldset, AccessField, ScopeField } from "./fields";
@@ -39,14 +38,13 @@ const limitsEdited = (limits: LimitInputs, from: LimitInputs) =>
 
 // ---- what answers: a definition, an agent's setup to copy, or no definition
 
-const NO_DEFINITION: DefinitionOption = { value: NONE, label: "No definition", meta: "default model, no instructions" };
 const DEFAULT_ONLY: DefinitionOption = { value: NONE, label: "Default model only", meta: "no instructions or tools" };
 
-const answerLabels = (preview = false) => ({
-  group: preview ? "Agents" : "Definitions",
-  search: preview ? "Search agents" : "Search definitions",
-  loading: preview ? "Loading agents…" : "Loading definitions…",
-});
+const labels = {
+  group: "Agents",
+  search: "Search agents",
+  loading: "Loading agents…",
+};
 
 /** What a copied setup is called: `<agent>-<kind>`, or the agent's own name when it already says the kind ("help-slack"). */
 const copyBase = (agent: string, kind: string) => (agent.split(/[-_.]/).includes(kind) ? agent : `${agent}-${kind}`);
@@ -87,7 +85,6 @@ export function EditChannelSheet({ channel, channels, definitions, onClose, onSa
   /** Saved: the channel as the API returned it (a new token turns it on, and the response can carry a pairing code). */
   onSaved: (updated?: Channel) => void;
 }) {
-  const preview = usePreview();
   const legacy = isLegacyChannel(channel);
   const kind = (channel.adapter ?? "http") as Kind;
   const initialMode = channel.access?.mode ?? CHANNEL_ACCESS[kind][0] ?? "owner";
@@ -133,9 +130,8 @@ export function EditChannelSheet({ channel, channels, definitions, onClose, onSa
   if (channel.definition && !choices.some(def => def.slug === channel.definition)) {
     choices.unshift({ slug: channel.definition } as Definition);
   }
-  const labels = answerLabels(preview);
   const answerOptions: DefinitionOption[] = [
-    preview ? DEFAULT_ONLY : NO_DEFINITION,
+    DEFAULT_ONLY,
     ...choices.map(def => ({ value: def.slug, label: def.slug, mono: true, group: labels.group })),
   ];
 
@@ -224,7 +220,7 @@ export function EditChannelSheet({ channel, channels, definitions, onClose, onSa
             <Field
               id="edit-channel-definition"
               label="Answers with"
-              help={definition === NONE ? `Each conversation's ${preview ? "session" : "agent"} uses the default model, with no instructions or tools, from its next message.` : undefined}
+              help={definition === NONE ? `Each conversation's session uses the default model, with no instructions or tools, from its next message.` : undefined}
             >
               <DefinitionCombobox
                 id="edit-channel-definition"
@@ -238,7 +234,7 @@ export function EditChannelSheet({ channel, channels, definitions, onClose, onSa
               {definition !== NONE && (
                 <DefinitionSummary
                   definition={definitions?.find(def => def.slug === definition)}
-                  note={`Each conversation's ${preview ? "session" : "agent"} uses it from its next message, including conversations already going.`}
+                  note={`Each conversation's session uses it from its next message, including conversations already going.`}
                 />
               )}
             </Field>
@@ -333,7 +329,6 @@ export function NewChannelSheet({ starting, channels, definitions, agents, pairi
   onCreated: (channel: Channel) => void;
   handlers: ViewHandlers;
 }) {
-  const preview = usePreview();
   const initialKind = starting.kind;
   const [kind, setKind] = useState<Kind | undefined>(initialKind);
   // The four cards fold into one line once a kind is picked; Change opens them again.
@@ -374,9 +369,8 @@ export function NewChannelSheet({ starting, channels, definitions, agents, pairi
   }, [startable]);
   // Rows of Answers with: no definition, the definitions (with the agents of yours that run on each), then agents whose
   // setup can be copied.
-  const labels = answerLabels(preview);
   const answerOptions: DefinitionOption[] = [
-    preview ? DEFAULT_ONLY : NO_DEFINITION,
+    DEFAULT_ONLY,
     ...(definitions ?? []).map(def => {
       const users = runsOn.get(def.slug);
       return {
@@ -384,9 +378,7 @@ export function NewChannelSheet({ starting, channels, definitions, agents, pairi
         label: def.slug,
         mono: true,
         group: labels.group,
-        meta: users && (preview
-          ? `${users.length} session${users.length === 1 ? "" : "s"}`
-          : `${users[0]}${users.length > 1 ? ` and ${users.length - 1} more` : ""} ${users.length > 1 ? "run" : "runs"} on it`),
+        meta: users && `${users.length} session${users.length === 1 ? "" : "s"}`,
         keywords: users?.join(" "),
       };
     }),
@@ -398,7 +390,7 @@ export function NewChannelSheet({ starting, channels, definitions, agents, pairi
       value: `${AGENT}${agent.id}`,
       label: agent.key,
       mono: true,
-      group: preview ? "Copy a session's setup" : "Copy an agent's setup",
+      group: "Copy a session's setup",
       meta: "a copy that won't follow its changes",
       chosenMeta: "a copy",
     })),
@@ -423,9 +415,7 @@ export function NewChannelSheet({ starting, channels, definitions, agents, pairi
 
   const clash = name.trim() ? takenName(name, channels) : undefined;
   const nameError = !name.trim() ? "Give the channel a name." : clash ? `A channel named ${clash.name} already exists.` : undefined;
-  const answerError = definition ? undefined : preview
-    ? "Pick what answers its messages: an agent, a session's setup, or the default model only."
-    : "Pick what answers its messages: a definition, an agent's setup, or no definition.";
+  const answerError = definition ? undefined : "Pick what answers its messages: an agent, a session's setup, or the default model only.";
   const tokenProblem = kind === "telegram" ? credentialProblem(kind, "botToken", botToken, "Paste the bot token from @BotFather.") : undefined;
   const tokenError = (checked ? tokenProblem : undefined) ?? (refused?.field === "botToken" ? refused.message : undefined);
   const accessError = kind && !http ? accessProblem(access) : undefined;
@@ -566,9 +556,7 @@ export function NewChannelSheet({ starting, channels, definitions, agents, pairi
     <div className="grid gap-2">
       <Label htmlFor="channel-definition">Answers with</Label>
       <p className="text-muted-foreground -mt-1 text-xs/4 text-pretty">
-        {preview
-          ? "Each conversation gets its own session of the agent you pick, with its model, instructions and tools."
-          : "Each conversation gets its own agent, made from a definition: a saved model, instructions and tools. A channel can't answer as an agent you already have."}
+        Each conversation gets its own session of the agent you pick, with its model, instructions and tools.
       </p>
       <DefinitionCombobox
         id="channel-definition"
@@ -576,9 +564,9 @@ export function NewChannelSheet({ starting, channels, definitions, agents, pairi
         onChange={setDefinition}
         options={answerOptions}
         placeholder="Pick one"
-        searchPlaceholder={startable.length > 0 ? (preview ? "Search agents and sessions" : "Search definitions and agents") : labels.search}
-        label={startable.length > 0 ? (preview ? "Agents and sessions" : "Definitions and agents") : labels.group}
-        loading={!definitions ? labels.loading : !agents ? (preview ? "Loading sessions…" : "Loading agents…") : undefined}
+        searchPlaceholder={startable.length > 0 ? "Search agents and sessions" : labels.search}
+        label={startable.length > 0 ? "Agents and sessions" : labels.group}
+        loading={!definitions ? labels.loading : !agents ? "Loading sessions…" : undefined}
         {...invalidProps(checked && answerError, "channel-definition")}
       />
       {checked && answerError ? (
@@ -588,8 +576,8 @@ export function NewChannelSheet({ starting, channels, definitions, agents, pairi
           {agentDefinition && (
             <div className="bg-card flex flex-wrap items-center justify-between gap-x-3 gap-y-2 border px-3 py-2.5">
               <p className="min-w-0 flex-1 text-[13px]/5 text-pretty">
-                <span className="font-mono text-xs whitespace-nowrap">{pickedAgent.key}</span> {preview ? "is a session of" : "runs on the definition"}{" "}
-                <span className="font-mono text-xs whitespace-nowrap">{agentDefinition}</span>. Use {preview ? "the agent" : "it"}, and later edits reach this channel too.
+                <span className="font-mono text-xs whitespace-nowrap">{pickedAgent.key}</span> is a session of{" "}
+                <span className="font-mono text-xs whitespace-nowrap">{agentDefinition}</span>. Use the agent, and later edits reach this channel too.
               </p>
               <Button type="button" size="sm" variant="outline" onClick={() => setDefinition(agentDefinition)}>
                 Use {agentDefinition}
@@ -597,19 +585,19 @@ export function NewChannelSheet({ starting, channels, definitions, agents, pairi
             </div>
           )}
           <p className="text-muted-foreground text-xs/4 text-pretty">
-            Saves a copy of <span className="text-foreground font-mono">{pickedAgent.key}</span>'s setup as the {preview ? "agent" : "definition"}{" "}
-            <span className="text-foreground font-mono">{copySlug}</span>. Later changes to the {preview ? "session" : "agent"} won't apply to this channel.
+            Saves a copy of <span className="text-foreground font-mono">{pickedAgent.key}</span>'s setup as the agent{" "}
+            <span className="text-foreground font-mono">{copySlug}</span>. Later changes to the session won't apply to this channel.
           </p>
         </div>
       ) : definition === NONE ? (
         <p className="text-muted-foreground text-xs/4">
-          Its {preview ? "sessions" : "agents"} use the default model, with no instructions or tools.
-          {definitions?.length === 0 && <> To give them instructions and tools, <Link to={preview ? "agents" : "definitions"} className="text-foreground underline underline-offset-4">{preview ? "make an agent" : "make a definition"}</Link> first.</>}
+          Its sessions use the default model, with no instructions or tools.
+          {definitions?.length === 0 && <> To give them instructions and tools, <Link to="agents" className="text-foreground underline underline-offset-4">make an agent</Link> first.</>}
         </p>
       ) : definition ? (
         <DefinitionSummary
           definition={definitions?.find(def => def.slug === definition)}
-          note={`Edits to the ${preview ? "agent" : "definition"} reach each conversation from its next message.`}
+          note={`Edits to the agent reach each conversation from its next message.`}
         />
       ) : null}
     </div>
@@ -618,7 +606,7 @@ export function NewChannelSheet({ starting, channels, definitions, agents, pairi
   const picked = kind ? KINDS[kind] : undefined;
   const kindInfo = kind && (
     <InfoTip label={`What ${kind === "email" ? "an" : "a"} ${KINDS[kind].label} channel can't do yet`} docs="channels">
-      {((preview ? PREVIEW_LIMITS : LIMITS)[kind] ?? []).join(" ")}
+      {(LIMITS[kind] ?? []).join(" ")}
     </InfoTip>
   );
 

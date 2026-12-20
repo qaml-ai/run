@@ -1,5 +1,5 @@
 import { Requester } from "@/lib/requester";
-import { useContext, useMemo, type ComponentProps, type ReactNode } from "react";
+import { useContext, useMemo, type ReactNode } from "react";
 import { InlineLink } from "@/components/obs/inline-link";
 import { StatusDot } from "@/components/obs/status-dot";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -10,15 +10,9 @@ import type { Preview, Session } from "@/lib/client/types";
 import { useSessionPreviews } from "@/lib/client/sessions";
 import { navigate } from "@/lib/router";
 import { formatAgo, formatElapsed } from "@/lib/time-words";
-import { cn } from "@/lib/utils";
 import { sessionHref } from "../links";
 import { readSentRuns, SentRunScope } from "../session/sent-runs";
 import { lastActivity, lastRunFailed, lastRunHandedOff, sessionStatus } from "../model";
-
-/** Mock F's heads: Figtree 12/16, muted, sentence case, over the console's Silkscreen (set inline, hence !important). */
-export function Head({ className, ...props }: ComponentProps<typeof TableHead>) {
-  return <TableHead className={cn("!font-sans text-xs/4 font-medium tracking-normal normal-case", className)} {...props} />;
-}
 
 /** The status words, as the Status tabs say them, and inside a sentence ("Clara Moss is waiting for an answer."). */
 export const STATUS_WORDS = { running: "Running", waiting: "Waiting for an answer", queued: "Queued", idle: "Idle" } as const;
@@ -160,10 +154,10 @@ export function SessionsTable({ sessions, previews, now, footer }: {
       <Table className="table-fixed">
         <TableHeader>
           <TableRow className="hover:bg-transparent">
-            <Head>Session</Head>
-            <Head className="hidden w-[142px] pr-1 sm:table-cell min-[1100px]:w-[17.5%]">Status</Head>
-            <Head className="hidden w-[102px] pr-1 lg:table-cell min-[1100px]:w-[12.5%]">Agent</Head>
-            <Head numeric className="w-[190px] min-[1100px]:w-[20%]">Last activity</Head>
+            <TableHead>Session</TableHead>
+            <TableHead className="hidden w-[142px] pr-1 sm:table-cell min-[1100px]:w-[17.5%]">Status</TableHead>
+            <TableHead className="hidden w-[102px] pr-1 lg:table-cell min-[1100px]:w-[12.5%]">Agent</TableHead>
+            <TableHead numeric className="w-[190px] min-[1100px]:w-[20%]">Last activity</TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>

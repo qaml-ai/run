@@ -3,7 +3,7 @@ import { Check, Copy } from "lucide-react";
 import { useCopyFeedback } from "@/components/common";
 import { CopyAsPrompt } from "@/components/obs/copy-as-prompt";
 import { InlineLink, inlineLinkStyle } from "@/components/obs/inline-link";
-import { PreviewBreadcrumb } from "@/components/obs/placeholder";
+import { PageBreadcrumb } from "@/components/obs/page-breadcrumb";
 import { StatusDot } from "@/components/obs/status-dot";
 import { DetailHeader } from "@/components/page-header";
 import { RowMenu } from "@/components/row-menu";
@@ -41,7 +41,7 @@ export function SessionHeader({ session, live, job, schedules, since, records, o
   const now = useNow(60_000, job);
   return (
     <DetailHeader
-      breadcrumb={<PreviewBreadcrumb to="sessions" label="Sessions" />}
+      breadcrumb={<PageBreadcrumb to="sessions" label="Sessions" />}
       title={session.key}
       actions={
         <>

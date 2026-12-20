@@ -42,7 +42,7 @@ export interface AgentEdits extends Connections {
   webProviders?: AgentDetail["webProviders"];
 }
 
-/** What the form holds that differs from the agent, as typed. The agent page keeps it, so it survives a tab switch. */
+/** What the form holds that differs from the agent, as typed. The session page keeps it, so it survives a tab switch. */
 export interface SettingsDraft extends Connections {
   instructions?: string;
   model?: string;

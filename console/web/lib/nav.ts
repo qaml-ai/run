@@ -1,14 +1,9 @@
 import { createContext, useContext, useEffect } from "react";
 import {
-  Bot,
-  ChartColumn,
   Cpu,
   CreditCard,
-  FileCode,
-  FlaskConical,
   FolderGit2,
   KeyRound,
-  LayoutGrid,
   Plug,
   Settings,
   UserRound,
@@ -22,19 +17,10 @@ export interface NavItem {
   icon: LucideIcon;
 }
 
-/** The main sidebar's first group: where you watch what your agents do. Positions never change. */
-export const WATCH_NAV: NavItem[] = [
-  { to: "", label: "Overview", icon: LayoutGrid },
-  { to: "agents", label: "Agents", icon: Bot },
-  { to: "usage", label: "Usage", icon: ChartColumn },
-  { to: "experiments", label: "Experiments", icon: FlaskConical },
-];
-
-/** The second group: the building blocks you attach to agents. */
+/** The Setup group in the main sidebar. */
 export const BUILD_NAV: NavItem[] = [
   { to: "api-keys", label: "API keys", icon: KeyRound },
   { to: "models", label: "Models", icon: Cpu },
-  { to: "definitions", label: "Definitions", icon: FileCode },
   { to: "repos", label: "Repositories", icon: FolderGit2 },
   { to: "integrations/channels", label: "Integrations", icon: Plug },
 ];
@@ -57,22 +43,21 @@ export const TABS = {
   ],
 } satisfies Record<string, { to: string; label: string }[]>;
 
-/** An agent's page has URL tabs; no tab is Chat. The agent page reads its tab from the path. */
+/** Tabs accepted on incoming agents/<id>/<tab> links. */
 export const AGENT_TABS = ["runs", "evals", "files", "schedules", "settings"] as const;
 /** A session's page has the same tabs, and "conversation" for a job session, whose bare URL is its by-night Runs. */
-export const SESSION_TABS = ["conversation", ...AGENT_TABS] as const;
+const SESSION_TABS = ["conversation", ...AGENT_TABS] as const;
 /** A repository's page has URL tabs; no tab is Files. */
-export const REPO_TABS = ["files", "history"] as const;
+const REPO_TABS = ["files", "history"] as const;
 
 export const HOME_TABS = {
   overview: "Overview", usage: "Usage", spend: "Spend", issues: "Issues", outcomes: "Outcomes",
 } as const;
 export type HomeTab = keyof typeof HOME_TABS;
-type Options = { preview?: boolean };
 
 export type Page =
   | "home" | "sql" | "agents-next" | "agent-next" | "sessions" | "session"
-  | "overview" | "start" | "agents" | "agent" | "evals" | "usage" | "experiments" | "definitions" | "repos" | "repo"
+  | "start" | "evals" | "experiments" | "repos" | "repo"
   | "channels" | "webhooks" | "credentials" | "account" | "api-keys" | "models" | "billing" | "team" | "not-found";
 
 export interface Route {
@@ -113,51 +98,36 @@ function decodeSegment(segment: string) {
 }
 
 /** What a path (relative to /console/, no trailing slash) shows. Unknown paths are not found. */
-export function routeFor(path: string, { preview = false }: Options = {}): Route {
+export function routeFor(path: string): Route {
   const [section = "", id, tab, ...extra] = path.split("/");
   if (extra.length) return NOT_FOUND;
-  if (preview) {
-    const homeTab = (path || "overview") as HomeTab;
-    if (Object.hasOwn(HOME_TABS, homeTab)) {
-      const title = homeTab === "overview" ? "Home" : `${HOME_TABS[homeTab]} · Home`;
-      return { page: "home", area: "console", nav: "", homeTab, title };
-    }
-    if (path === "sql") return { page: "sql", area: "console", nav: "", title: "Query with SQL" };
-    if (path === "agents") return { page: "agents-next", area: "console", nav: "agents", title: "Agents" };
-    if (section === "agents" && id && tab === undefined) {
-      return { page: "agent-next", area: "console", nav: "agents", id: decodeSegment(id), title: "Agents" };
-    }
-    if (path === "sessions") return { page: "sessions", area: "console", nav: "sessions", title: "Sessions" };
-    if (section === "sessions" && id && (tab === undefined || (SESSION_TABS as readonly string[]).includes(tab))) {
-      return { page: "session", area: "console", nav: "sessions", id: decodeSegment(id), tab, title: "Sessions" };
-    }
+  const homeTab = (path || "overview") as HomeTab;
+  if (Object.hasOwn(HOME_TABS, homeTab)) {
+    const title = homeTab === "overview" ? "Home" : `${HOME_TABS[homeTab]} · Home`;
+    return { page: "home", area: "console", nav: "", homeTab, title };
+  }
+  if (path === "sql") return { page: "sql", area: "console", nav: "", title: "Query with SQL" };
+  if (path === "agents") return { page: "agents-next", area: "console", nav: "agents", title: "Agents" };
+  if (section === "agents" && id && tab === undefined) {
+    return { page: "agent-next", area: "console", nav: "agents", id: decodeSegment(id), title: "Agents" };
+  }
+  if (path === "sessions") return { page: "sessions", area: "console", nav: "sessions", title: "Sessions" };
+  if (section === "sessions" && id && (tab === undefined || (SESSION_TABS as readonly string[]).includes(tab))) {
+    return { page: "session", area: "console", nav: "sessions", id: decodeSegment(id), tab, title: "Sessions" };
   }
   const one = (page: Page, nav: string | undefined, title: string): Route =>
     id === undefined ? { page, area: "console", nav, title } : NOT_FOUND;
   switch (section) {
-    case "":
-    case "overview":
-      return one("overview", "", "Overview");
     case "start":
       return one("start", undefined, "Get started");
-    case "agents":
-      if (id === undefined) return { page: "agents", area: "console", nav: "agents", title: "Agents" };
-      if (id && (tab === undefined || (AGENT_TABS as readonly string[]).includes(tab))) {
-        return { page: "agent", area: "console", nav: "agents", id, tab, title: "Agents" };
-      }
-      return NOT_FOUND;
     case "evals":
       return one("evals", "agents", "Suggested evals");
-    case "usage":
-      return one("usage", "usage", "Usage");
     case "experiments":
       return one("experiments", "experiments", "Experiments");
     case "api-keys":
       return one("api-keys", "api-keys", "API keys");
     case "models":
       return one("models", "models", "Models");
-    case "definitions":
-      return one("definitions", "definitions", "Definitions");
     case "repos":
       if (id === undefined) return { page: "repos", area: "console", nav: "repos", title: "Repositories" };
       if (id && (tab === undefined || (REPO_TABS as readonly string[]).includes(tab))) {
@@ -206,35 +176,30 @@ function movedSettingsPage(value: string | null) {
  * `path` is relative to /console/, `search` includes its `?`. Legacy shorthand redirects keep the query
  * (Stripe's checkout returns to /console/billing?checkout=…).
  */
-export function redirectFor(path: string, search: string, hash = "", { preview = false }: Options = {}): string | undefined {
-  const [section, id, tab] = path.split("/");
-  if (preview) {
-    const query = new URLSearchParams(search);
-    if (path === "definitions") return "agents";
-    if (path === "agents") return query.has("show") || query.get("new") === "1" ? "" : undefined;
-    if (path === "usage" && (query.has("days") || query.has("tab")) && !query.has("range")) return "";
-    if (section === "agents" && id && routeFor(path).page === "agent") {
-      // A marked definition is a preview link even when its slug looks like a runtime ID.
-      if (decodeSegment(id).startsWith("agt_") && query.get("definition") !== "1") {
-        return "sessions/" + path.slice("agents/".length) + search + hash;
-      }
-      if (tab) return "";
-    }
-  }
-  // Needs you became Waiting: old links open the Waiting filter.
+export function redirectFor(path: string, search: string, hash = ""): string | undefined {
+  const [section, id, tab, ...extra] = path.split("/");
+  const query = new URLSearchParams(search);
+  if (path === "definitions") return "agents";
   if (path === "agents") {
-    const query = new URLSearchParams(search);
-    if (query.get("show") === "needs-you") {
+    if (query.get("show") === "needs-you" && query.get("new") !== "1") {
       query.set("show", "waiting");
       return withQuery(path, query) + hash;
     }
+    return query.has("show") || query.get("new") === "1" ? "" : undefined;
+  }
+  if (path === "usage" && (query.has("days") || query.has("tab")) && !query.has("range")) return "";
+  if (section === "agents" && id && !extra.length && (tab === undefined || (AGENT_TABS as readonly string[]).includes(tab))) {
+    // A marked definition stays an agent even when its slug looks like a runtime ID.
+    if (decodeSegment(id).startsWith("agt_") && query.get("definition") !== "1") {
+      return "sessions/" + path.slice("agents/".length) + search + hash;
+    }
+    if (tab) return `agents/${id}` + search + hash;
   }
   if (section === "settings") {
     if (id) {
       const page = movedSettingsPage(id);
       return page && path === `settings/${id}` ? page + search + hash : undefined;
     }
-    const query = new URLSearchParams(search);
     for (const key of ["tab", "section"]) {
       const page = movedSettingsPage(query.get(key));
       if (page) {
@@ -258,14 +223,13 @@ export function ownsDrawers({ page }: Route) {
 }
 
 /** The browser tab's title: the page's place, then camelRun ("API keys · camelRun"). */
-export function documentTitle(path: string, home = false, name?: string, options?: Options) {
-  const route = routeFor(path, options);
-  // A named page's tab leads, so its browser tabs tell apart: "Runs · support-triage · Agents · camelRun".
-  const tab = name && route.page !== "session" && route.tab ? TAB_TITLES[route.tab] : undefined;
+export function documentTitle(path: string, home = false, name?: string) {
+  const route = routeFor(path);
+  const tab = name && route.page === "repo" && route.tab ? TAB_TITLES[route.tab] : undefined;
   return [tab, name, home ? "Get started" : route.title, "camelRun"].filter(Boolean).join(" · ");
 }
 
-const TAB_TITLES: Record<string, string> = { runs: "Runs", evals: "Evals", files: "Files", schedules: "Schedules", settings: "Settings", history: "History" };
+const TAB_TITLES: Record<string, string> = { files: "Files", history: "History" };
 
 export const PageNameContext = createContext<((name?: string) => void) | undefined>(undefined);
 

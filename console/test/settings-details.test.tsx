@@ -1,4 +1,3 @@
-import "./use-old-console";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { V1MigrationBanner } from "../web/components/v1-migration";
@@ -53,7 +52,8 @@ it("shows the Account ID and GitHub sign-in on the Account page", () => {
   expect(container.textContent).not.toMatch(/\b(?:Tenant|Balance)\b/i);
 });
 
-it("names Account's sections for what's in them, with the previous-account link last", () => {
+it("names Account's sections for what's in them, with the previous-account link last", async () => {
+  vi.stubGlobal("fetch", vi.fn(async () => json({ concurrentSessions: { limit: 25, active: 0, queued: 0 } })));
   render(<AccountPage me={me} />);
 
   // No section repeats the page's name.
@@ -63,11 +63,11 @@ it("names Account's sections for what's in them, with the previous-account link 
   const code = within(screen.getByRole("region", { name: "For your code" }));
   expect(code.getByText("API endpoint")).toBeTruthy();
   expect(code.getByText("Account ID")).toBeTruthy();
-  // The plan is named in Profile, with the way to its limits and the credit on Billing.
+  // Profile links the session limit to Billing.
   const profile = within(screen.getByRole("region", { name: "Profile" }));
-  expect(profile.getAllByRole("term").map(term => term.textContent)).toEqual(["Name", "Email", "Plan"]);
-  expect(profile.getByText("Pro")).toBeTruthy();
-  expect(profile.getByRole("link", { name: "See limits and credit in Billing" }).getAttribute("href")).toBe("/console/settings/billing");
+  expect(profile.getAllByRole("term").map(term => term.textContent)).toEqual(["Name", "Email", "Sessions at the same time"]);
+  expect(await profile.findByText("25")).toBeTruthy();
+  expect(profile.getByRole("link", { name: "Raise your limit" }).getAttribute("href")).toBe("/console/settings/billing?from=limit");
   // Sign out, then the previous account, in one card: their buttons share the right edge.
   const signIn = within(screen.getByRole("region", { name: "Sign-in" }));
   expect(signIn.getAllByRole("term").map(term => term.textContent)).toEqual(["This browser", "Previous account"]);

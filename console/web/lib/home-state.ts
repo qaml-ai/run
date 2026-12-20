@@ -34,7 +34,7 @@ export type HomeState = ReturnType<typeof useHomeState>;
 export function useHomeState() {
   const path = usePath();
   const search = useSearch();
-  const tab = routeFor(path, { preview: true }).homeTab ?? "overview";
+  const tab = routeFor(path).homeTab ?? "overview";
   const params = new URLSearchParams(search);
   const { range, agent } = homeFilters(params);
   const candidate = params.get("day") || undefined;

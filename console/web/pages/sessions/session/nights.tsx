@@ -4,12 +4,12 @@ import { runsDrawerValue } from "@/components/obs/drawers/runs-filter";
 import { InlineLink } from "@/components/obs/inline-link";
 import { StatusDot } from "@/components/obs/status-dot";
 import { Skeleton } from "@/components/ui/skeleton";
-import { Table, TableBody, TableCell, TableFrame, TableHeader, TableMeta, TableRow } from "@/components/ui/table";
+import { Table, TableBody, TableCell, TableFrame, TableHead, TableHeader, TableMeta, TableRow } from "@/components/ui/table";
 import { useSessionTotals, type useSessionRuns } from "@/lib/client/sessions";
 import type { Run, RunStatus, SessionSchedule } from "@/lib/client/types";
 import { openDrawer } from "@/lib/drawers";
 import { formatClock, formatCount, formatPercent, formatSpend } from "@/lib/time-words";
-import { Head, TableFooter } from "../list/table";
+import { TableFooter } from "../list/table";
 import { nextRunWords } from "./conversation/words";
 
 /** Nights at a time. */
@@ -188,10 +188,10 @@ export function NightRuns({ sessionId, createdAt, schedules, index, live }: {
         <Table className="table-fixed">
           <TableHeader>
             <TableRow className="hover:bg-transparent">
-              <Head>{night ? "Night" : "Day"}</Head>
-              <Head numeric className="w-[18%]">Runs</Head>
-              <Head numeric className="w-[18%]">Failed</Head>
-              <Head numeric className="w-[18%]">Spend</Head>
+              <TableHead>{night ? "Night" : "Day"}</TableHead>
+              <TableHead numeric className="w-[18%]">Runs</TableHead>
+              <TableHead numeric className="w-[18%]">Failed</TableHead>
+              <TableHead numeric className="w-[18%]">Spend</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
