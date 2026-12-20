@@ -173,3 +173,56 @@ export function AgentMenu({ agent, slugs, onChange, triggerRef }: {
     </DropdownMenu>
   );
 }
+
+/** What a channel is called in the menu: its name, then its kind in words ("Support · Slack"). */
+const CHANNEL_KINDS: Record<string, string> = { telegram: "Telegram", slack: "Slack", email: "Email", http: "Web chat" };
+/** The kind in words, unless the name already says it ("Email"). */
+const kindOf = (option: { name: string; kind: string }) => {
+  const kind = CHANNEL_KINDS[option.kind];
+  return kind && kind.toLowerCase() !== option.name.trim().toLowerCase() ? kind : undefined;
+};
+export type ChannelOption = { id: string; name: string; kind: string };
+
+/**
+ * "Channel ▾", or the picked channel's name in the picked style. Lists every channel the account has, since the list
+ * can't say which of them have sessions. A channel that's since gone, still named in the address, stays pickable.
+ */
+export function ChannelMenu({ channel, channels, onChange }: {
+  channel?: string;
+  channels: ChannelOption[];
+  onChange: (channel?: string) => void;
+}) {
+  const picked = channels.find(option => option.id === channel);
+  const label = channel ? picked?.name ?? channel : "Channel";
+  const items = channel && !picked ? [...channels, { id: channel, name: channel, kind: "" }] : channels;
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger
+        render={(
+          <Button
+            variant="outline"
+            className={cn(
+              "data-popup-open:border-strong hover:border-strong max-w-60 shrink-0 bg-transparent font-normal dark:bg-transparent",
+              channel && "border-foreground data-popup-open:border-foreground hover:border-foreground bg-muted dark:bg-muted",
+            )}
+          />
+        )}
+      >
+        <span className="truncate">{label}</span>
+        <ChevronDown className="text-muted-foreground size-3.5" />
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className="max-h-[min(20rem,var(--available-height))] max-w-[calc(100vw-2rem)] min-w-48 overflow-y-auto">
+        <DropdownMenuRadioGroup value={channel ?? ""} onValueChange={value => onChange((value as string) || undefined)}>
+          <FilterRadioItem value="">All channels</FilterRadioItem>
+          {items.length > 0 && <DropdownMenuSeparator />}
+          {items.map(option => (
+            <FilterRadioItem key={option.id} value={option.id}>
+              <span className="truncate">{option.name}</span>
+              {kindOf(option) && <span className="text-muted-foreground ml-2 shrink-0">{kindOf(option)}</span>}
+            </FilterRadioItem>
+          ))}
+        </DropdownMenuRadioGroup>
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}

@@ -105,7 +105,7 @@ it("translates session filters, failure details, history and the last run", asyn
   // Extra response properties must never opt the UI into lifecycle or handoff features.
   const unexpected = { ...session, state: "active", handedOff: true };
   reply({ agents: [unexpected], nextCursor: "1", total: 3, failures24h } satisfies Wire.AgentPage);
-  const page = await listSessions({ agent: "support", prefix: "ticket", limit: 1 });
+  const page = await listSessions({ agent: "support", channel: "inbox+sales", prefix: "ticket", limit: 1 });
   expect(last("agents").query).toEqual({ definitionId: "support", order: "recent", prefix: "ticket", limit: "1" });
   expect(page).toMatchObject({
     sessions: [{ agent: "support", key: "ticket-1", lastRun: session.latestRun, waitingForAnswer: false, isRunning: false, failedRuns24h: 2 }],
@@ -913,6 +913,15 @@ it("maps history in sequence order and uses the supplied older cursor even with 
   expect(last(sessionPath + "/history").query).toEqual({ before: "12", limit: "1" });
 });
 
+it("returns the history summary and omits a null compaction", async () => {
+  const compaction = { id: "cmp_9", upToSeq: 8, summary: "Checked the order." };
+  const history = { messages: [], nextAfter: 9, nextBefore: null };
+  reply({ ...history, compaction } satisfies Wire.History);
+  expect(await getSessionHistory({ id: sessionKey })).toStrictEqual({ messages: [], earlier: null, compaction });
+  reply({ ...history, compaction: null } satisfies Wire.History);
+  expect(await getSessionHistory({ id: sessionKey })).toStrictEqual({ messages: [], earlier: null });
+});
+
 it("returns newest session runs and only pending inputs, ordered by oldest paused run", async () => {
   const signal = new AbortController().signal;
   const other = {
@@ -950,6 +959,13 @@ it("answers as the paused actor, keeps only declines' messages and supports unlo
   const decline = last(sessionPath + "/inputs/q");
   expect(decline.keepalive).toBeFalsy();
   expect(JSON.parse(String(decline.body))).toEqual({ approved: false, message: "Later", wait: false });
+});
+
+it.each(["queue", "steer"] as const)("sends whileRunning=%s with attachments when requested", async whileRunning => {
+  const files = [{ path: "uploads/1-a.csv", commit: "c1", contentType: "text/csv" }];
+  reply(paused);
+  await sendMessage(sessionKey, "Update", files, { whileRunning });
+  expect(JSON.parse(String(last(sessionPath + "/runs").body))).toStrictEqual({ prompt: "Update", wait: false, files, whileRunning });
 });
 
 it("starts an asynchronous run and cancels an encoded run with a bodyless POST", async () => {

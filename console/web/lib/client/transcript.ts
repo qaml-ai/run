@@ -7,4 +7,7 @@ export type Message = {
   files?: { path: string }[];
 };
 
-export type SessionHistory = { messages: Message[]; earlier: number | null };
+export type SessionHistory = {
+  messages: Message[]; earlier: number | null;
+  compaction?: { id: string; upToSeq: number; summary: string };
+};

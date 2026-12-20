@@ -10,7 +10,7 @@ import type {
   Events, EventsQuery, Experiment, ExperimentDetail, ExperimentResults, Goal, GoalsQuery, History, HistoryQuery, InputAnswer,
   Issue, Issues, IssuesQuery, Limits, Me, Message, Model, ModelsQuery, PendingInput, People, PeopleQuery, PersonDetail,
   RecordedRun, RecordedRuns, RecordedRunsQuery, ReplayPoint, Run, RunErrorsQuery, RunFilters, RunLookup, RunQuery, Runs, RunsQuery, RunsSummary,
-  RunStepError, SessionDetail, SessionEvent, SessionHistory, SessionHistoryQuery, SessionQuery, SessionRun, SessionSchedule,
+  RunStepError, SendMessageOptions, SessionDetail, SessionEvent, SessionHistory, SessionHistoryQuery, SessionQuery, SessionRun, SessionSchedule,
   SlotHistory, SlotHistoryQuery, SqlResult, SqlTable, Step, Steps, StepsQuery, SummaryEntry, SummaryQuery,
 } from "../types";
 import { admissionDay, admissionDays, literal, runDay, runDays, timeFilter } from "./daily";
@@ -582,8 +582,8 @@ function message({ seq, runId, role, createdAt, content }: Wire.History["message
 
 async function getSessionHistory({ id, before = "latest", limit = 100 }: SessionHistoryQuery, signal?: AbortSignal): Promise<SessionHistory> {
   const path = withQuery(sessionPath(id, "history"), { before, limit });
-  const { messages, nextBefore } = await readDetail<Wire.History>(path, signal);
-  return { messages: messages.map(message).sort((a, b) => a.seq - b.seq), earlier: nextBefore ?? null };
+  const { messages, nextBefore, compaction } = await readDetail<Wire.History>(path, signal);
+  return { messages: messages.map(message).sort((a, b) => a.seq - b.seq), earlier: nextBefore ?? null, ...(compaction && { compaction }) };
 }
 
 async function listSessionRuns(id: string, signal?: AbortSignal) {
@@ -612,8 +612,8 @@ async function cancelRun(sessionId: string, runId: string) {
   return sessionRun(await request<Wire.RunRecord>(cancelPath(sessionId, runId), undefined, { method: "POST" }));
 }
 
-async function sendMessage(sessionId: string, text: string, files?: AttachedFile[]) {
-  const body: Wire.SendMessage = { prompt: text, wait: false, ...(files?.length && { files }) };
+async function sendMessage(sessionId: string, text: string, files?: AttachedFile[], { whileRunning }: SendMessageOptions = {}) {
+  const body: Wire.SendMessage = { prompt: text, wait: false, ...(files?.length && { files }), ...(whileRunning && { whileRunning }) };
   return sessionRun(await request<Wire.RunRecord>(sessionPath(sessionId, "messages"), undefined, { body }));
 }
 

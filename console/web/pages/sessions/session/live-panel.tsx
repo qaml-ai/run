@@ -6,6 +6,7 @@ import { InlineLink } from "@/components/obs/inline-link";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent } from "@/components/ui/collapsible";
 import { Textarea } from "@/components/ui/textarea";
+import { openDrawer } from "@/lib/drawers";
 import { cancelRun } from "@/lib/client/sessions";
 import { ApiError } from "@/lib/client/request";
 import type { Message, PendingInput, SessionDetail, SessionEvent } from "@/lib/client/types";
@@ -431,9 +432,9 @@ function Arguments({ input, tool }: { input: PendingInput; tool?: string }) {
   );
 }
 
-function WaitingPanel({ live, session, job, who, mine, messages, pausedAt, answer, titleId, actionsRef }: {
+function WaitingPanel({ live, session, job, who, mine, messages, pausedAt, answer, stopping, titleId, actionsRef }: {
   live: Extract<Live, { kind: "waiting" }>; session: SessionDetail; job: boolean; who: Who; mine?: boolean; messages?: Message[];
-  pausedAt?: number; answer: Answering; titleId: string; actionsRef?: Ref;
+  pausedAt?: number; answer: Answering; stopping: Stopping; titleId: string; actionsRef?: Ref;
 }) {
   const { input, more, answerable } = live;
   const now = useNow(30_000);
@@ -473,10 +474,22 @@ function WaitingPanel({ live, session, job, who, mine, messages, pausedAt, answe
       ]} />
 
       {!answerable ? (
-        <p className="text-muted-foreground mt-4 text-[13px]/5">
-          Your app answers this one through the API, so it can't be answered here.{" "}
-          <DocsLink page="human-input" className="font-normal" />
-        </p>
+        <>
+          <p className="text-muted-foreground mt-4 text-[13px]/5">
+            Your app answers this one through the API, so it can't be answered here.{" "}
+            <DocsLink page="human-input" className="font-normal" />
+          </p>
+          {/* Nothing here can answer it, so a run that will never be answered has a way out other than waiting to expire. */}
+          <StopControls
+            runId={input.runId}
+            stopping={stopping}
+            question={job || !who.first
+              ? "Stop this run now? It's waiting on an answer this page can't give. The session stays open; a new message starts a new run."
+              : `Stop this run now? It's waiting on an answer this page can't give, so ${who.first} won't get a reply to this message. The session stays open; a new message starts a new run.`}
+            keep="Keep waiting"
+            actionsRef={actionsRef}
+          />
+        </>
       ) : (
         <>
           {approval ? (
@@ -594,9 +607,9 @@ function Steps({ steps, working, elapsed }: { steps: LiveStep[]; working: LiveSt
   );
 }
 
-function QueuedPanel({ live, session, job, who, slots, queueCause, stopping, titleId, actionsRef }: {
+function QueuedPanel({ live, session, job, who, slots, queueCause, behind, stopping, titleId, actionsRef }: {
   live: Extract<Live, { kind: "queued" }>; session: SessionDetail; job: boolean; who: Who; slots?: number | null;
-  queueCause?: QueueCause;
+  queueCause?: QueueCause; behind?: string;
   stopping: Stopping; titleId: string; actionsRef?: Ref;
 }) {
   const now = useNow(1_000);
@@ -606,13 +619,18 @@ function QueuedPanel({ live, session, job, who, slots, queueCause, stopping, tit
   const why = queueCause === "concurrency"
     ? `${slots ? `All ${slots} slots are` : "Every slot is"} busy. It starts when one frees up.`
     : queueCause === "rate_limit" ? "Waiting out a rate limit. It starts on its own in a moment."
-    : "It starts on its own.";
+    : behind ? null : "It starts on its own.";
   const after = !job && who.first ? ` ${who.first} sees a slower first reply, not an error.` : "";
   return (
     <>
       <Title id={titleId}>{agentSubject(session.agent)} is queued</Title>
       <Meta parts={[elapsed && `Queued ${elapsed}`, !!place && `${ordinal(place)} in line`]} />
-      <p className="mt-3 text-sm/5 text-pretty">{why}{after}</p>
+      <p className="mt-3 text-sm/5 text-pretty">
+        {why}
+        {/* No slot or rate limit holds it, but this session's own run is still going: it starts when that one ends. */}
+        {behind && <>It starts when <InlineLink onClick={() => openDrawer("run", behind)}>the current run</InlineLink> finishes.</>}
+        {after}
+      </p>
       {queueCause === "concurrency" && (
         <div className="mt-3">
           <Button variant="outline" size="sm" render={<Link to="settings/billing?from=limit" />}>Raise your limit</Button>
@@ -649,6 +667,8 @@ export type LivePanelProps = {
   slots?: number | null;
   /** Why the live run is queued, when its admission event says. */
   queueCause?: QueueCause;
+  /** A queued run's own session has this other run going: it waits for it. */
+  behind?: string;
   answer: Answering;
   stopping: Stopping;
   /** The panel's actions, which the toast never covers. */

@@ -1,5 +1,6 @@
 import { ArrowRight, Loader2, Paperclip, X } from "lucide-react";
 import { useContext, useId, useRef, useState } from "react";
+import { InlineLink } from "@/components/obs/inline-link";
 import { Button } from "@/components/ui/button";
 import { sendMessage } from "@/lib/client/sessions";
 import { cn } from "@/lib/utils";
@@ -13,14 +14,20 @@ export type SentMessage = { runId: string; text: string; at: number };
  * Talk to the agent from the console. Enter sends, Shift+Enter makes a new line. The message shows at once above the
  * box, and its run live at the top of the page; this box only says when sending failed. This browser remembers the
  * run, so the message reads as yours.
+ *
+ * While a run is working (`working` is its id), Enter queues the message for after it, and Alt+Enter, or the link under
+ * the box, sends it into the run now (`whileRunning: "steer"`). That message joins the run that's already live, so it
+ * isn't a run of its own to remember.
  */
-export function Composer({ sessionId, intro, onSent }: {
+export function Composer({ sessionId, intro, working, onSent }: {
   sessionId: string;
   intro: string;
+  working?: string;
   onSent: (sent: SentMessage) => void;
 }) {
   const scope = useContext(SentRunScope);
   const id = useId();
+  const hintId = `${id}-while-working`;
   const field = useRef<HTMLTextAreaElement>(null);
   const [draft, setDraft] = useState("");
   const picker = useRef<HTMLInputElement>(null);
@@ -28,7 +35,7 @@ export function Composer({ sessionId, intro, onSent }: {
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string>();
 
-  async function send() {
+  async function send(interrupt = false) {
     const text = draft.trim();
     if (sending) return;
     if (!text) {
@@ -38,10 +45,14 @@ export function Composer({ sessionId, intro, onSent }: {
     setSending(true);
     setError(undefined);
     try {
-      const run = files.length
-        ? await sendMessage(sessionId, text, await uploadAttachments(sessionId, files))
-        : await sendMessage(sessionId, text);
-      rememberSentRun(scope, sessionId, run.id);
+      const attached = files.length ? await uploadAttachments(sessionId, files) : undefined;
+      // The server turns away attachments sent into a running run, so with files Enter and Alt+Enter both queue.
+      const steer = interrupt && !attached;
+      const run = working
+        ? await sendMessage(sessionId, text, attached, { whileRunning: steer ? "steer" : "queue" })
+        : attached ? await sendMessage(sessionId, text, attached) : await sendMessage(sessionId, text);
+      // A message sent into the live run is part of that run, not a run of its own to remember.
+      if (!steer) rememberSentRun(scope, sessionId, run.id);
       setDraft("");
       setFiles([]);
       onSent({ runId: run.id, text, at: run.startedAt });
@@ -87,6 +98,8 @@ export function Composer({ sessionId, intro, onSent }: {
             id={id}
             rows={2}
             readOnly={sending}
+            aria-describedby={working ? hintId : undefined}
+            aria-keyshortcuts={working ? "Alt+Enter" : undefined}
             value={draft}
             placeholder="Ask why it did something, or tell it what to try next"
             className={cn(
@@ -100,7 +113,7 @@ export function Composer({ sessionId, intro, onSent }: {
             onKeyDown={event => {
               if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
                 event.preventDefault();
-                void send();
+                void send(event.altKey && !!working);
               }
             }}
           />
@@ -132,6 +145,21 @@ export function Composer({ sessionId, intro, onSent }: {
           </Button>
         </div>
       </div>
+      {working && (
+        <p id={hintId} className="text-muted-foreground mt-2">
+          {files.length
+            ? "A run is working now. Enter queues this, with its files, until it finishes."
+            : (
+              <>
+                A run is working now. Enter queues this until it finishes.{" "}
+                <span className="text-foreground whitespace-nowrap">
+                  <InlineLink disabled={sending} onClick={() => void send(true)}>Interrupt and send now</InlineLink>
+                </span>{" "}
+                <kbd aria-hidden="true" className="border px-1.5 font-sans text-xs/[18px]">Alt+Enter</kbd>
+              </>
+            )}
+        </p>
+      )}
       {error && <p role="alert" className="text-destructive mt-2">{error}</p>}
     </form>
   );

@@ -5,6 +5,7 @@ import { EmptyState, ErrorAlert } from "@/components/common";
 import { InlineLink } from "@/components/obs/inline-link";
 import { PageHeader } from "@/components/page-header";
 import { Button } from "@/components/ui/button";
+import { useApi, type Channel } from "@/lib/api";
 import { useSessions } from "@/lib/client/sessions";
 import type { Session } from "@/lib/client/types";
 import { navigate, useSearch } from "@/lib/router";
@@ -15,7 +16,7 @@ import { countSessions, listHref, listWindow, readParams, type ListParams, type 
 import { useFilteredSessions, useWindowSessions } from "./list/reads";
 import { sessionHref } from "./links";
 import { EmptyPanel, SessionsTable, STATUS_IN_SENTENCE, TableFooter, useSteadyPreviews } from "./list/table";
-import { AgentMenu, SearchBox, StatusTabs } from "./list/toolbar";
+import { AgentMenu, ChannelMenu, SearchBox, StatusTabs } from "./list/toolbar";
 
 /** Rows at a time; each shown row reads what it last asked or said. */
 const PAGE = 30;
@@ -55,7 +56,7 @@ function useNow(everyMs = 10_000) {
 export function SessionsListPage() {
   const search = useSearch();
   const params = readParams(search);
-  const { show, agent, day, range } = params;
+  const { show, agent, channel, day, range } = params;
   const set = (next: Partial<ListParams>) => navigate(listHref(location.search, next), { replace: true });
 
   // Typing keeps the text here and in the URL (replaced, not pushed); Clear filters and Back reset it.
@@ -71,9 +72,12 @@ export function SessionsListPage() {
   const index = useSessions(undefined, { pollMs: 10_000 });
   const all = index.data?.sessions;
   const [limit, setLimit] = useState(PAGE);
-  useEffect(() => setLimit(PAGE), [show, agent, needle, day, range]);
-  const remoteSearch = !!all && !index.data?.complete && !!(needle || agent);
-  const remote = useFilteredSessions(agent, needle, limit, remoteSearch);
+  useEffect(() => setLimit(PAGE), [show, agent, channel, needle, day, range]);
+  // The index doesn't say which channel a session came from, so a channel is always asked of the API.
+  const remoteSearch = !!all && (!!channel || (!index.data?.complete && !!(needle || agent)));
+  const remote = useFilteredSessions({ agent, channel, prefix: needle }, limit, remoteSearch);
+  // v2 until v3 has channels
+  const channels = useApi<{ channels: Channel[] }>("/v2/channels").data?.channels;
 
   const now = useNow();
   // Fixed per period, so the runs read keeps one set of bounds.
@@ -89,7 +93,7 @@ export function SessionsListPage() {
   const rows = useMemo(() => (ready ? filterSessions(base!, { show, ...filters }) : undefined), [ready, base, show, agent, needle, ids]);
   const counts = pool && countShows(pool);
   // Sessions that ran in the window but aren't in the list at all (deleted, or past what the list holds).
-  const missing = period && ids && base
+  const missing = period && ids && base && !channel
     ? Math.max(0, ids.size - base.filter(session => ids.has(session.id) && (!agent || session.agent === agent)).length) : 0;
 
   const visible = useMemo(() => rows?.slice(0, limit), [rows, limit]);
@@ -97,7 +101,7 @@ export function SessionsListPage() {
 
   const slugs = useMemo(() => [...new Set(all?.flatMap(s => s.agent ?? []))].sort((a, b) => a.localeCompare(b, "en-US")), [all]);
   const empty = all?.length === 0 && !remoteSearch;
-  const filtered = !!needle || !!agent || show !== "all" || !!period;
+  const filtered = !!needle || !!agent || !!channel || show !== "all" || !!period;
   const error = (!all && index.error) || (period && ran.error) || (remoteSearch && remote.error) || undefined;
 
   // Other pages (and the switch from Agents › New agent) open New session with ?new=1; the param goes once it has.
@@ -111,9 +115,10 @@ export function SessionsListPage() {
     history.replaceState(history.state, "", `${location.pathname}${rest ? `?${rest}` : ""}`);
   }, [search]);
 
+  const channelName = channel ? channels?.find(option => option.id === channel)?.name ?? channel : undefined;
   const line = rows ? statusLine({ rows, needle, remoteSearch, show, agent, period }) : "";
   const nothing = !error && rows && rows.length === 0 ? emptyResult({
-    base: base!, pool: pool!, needle, remoteSearch, show, agent, period, ids, cut: !!ran.data?.cut,
+    base: base!, pool: pool!, needle, remoteSearch, show, agent, channel: channelName, period, ids, cut: !!ran.data?.cut,
     onShow: value => set(value),
     onClearSearch: () => {
       type("");
@@ -123,7 +128,7 @@ export function SessionsListPage() {
 
   const clearAll = () => {
     setText("");
-    set({ q: "", show: "all", agent: undefined, day: undefined, range: undefined });
+    set({ q: "", show: "all", agent: undefined, channel: undefined, day: undefined, range: undefined });
     searchRef.current?.focus();
   };
 
@@ -165,7 +170,13 @@ export function SessionsListPage() {
           states={!!all && knowsStates(all)}
           onChange={value => set({ show: value })}
         />
-        <AgentMenu agent={agent} slugs={slugs} onChange={value => set({ agent: value })} />
+        <div className="flex flex-wrap items-center gap-2">
+          <AgentMenu agent={agent} slugs={slugs} onChange={value => set({ agent: value })} />
+          {/* Only an account with a channel has this filter, or one already looking at a channel. */}
+          {(!!channels?.length || !!channel) && (
+            <ChannelMenu channel={channel} channels={channels ?? []} onChange={value => set({ channel: value })} />
+          )}
+        </div>
       </div>
       <div className="text-muted-foreground mt-1.5 flex min-h-10 flex-wrap items-center gap-y-1 py-1.5 text-[13px]/5">
         {/* With nothing to say, the line takes no room, so the window's chip lines up with the table. */}
@@ -307,8 +318,8 @@ function notListed(missing: number, cut: boolean, period: ListWindow) {
  * Why nothing is listed, and what to do about it. A search names the one filter that hides its match (the status, then
  * the agent, then the period) and offers to drop it; otherwise it says nothing matches, in words scoped to the filters.
  */
-function emptyResult({ base, pool, needle, remoteSearch, show, agent, period, ids, cut, onShow, onClearSearch }: {
-  base: Session[]; pool: Session[]; needle: string; remoteSearch: boolean; show: Show; agent?: string;
+function emptyResult({ base, pool, needle, remoteSearch, show, agent, channel, period, ids, cut, onShow, onClearSearch }: {
+  base: Session[]; pool: Session[]; needle: string; remoteSearch: boolean; show: Show; agent?: string; channel?: string;
   period?: ListWindow; ids?: Set<string>; cut: boolean; onShow: (next: Partial<ListParams>) => void; onClearSearch: () => void;
 }): { text: ReactNode; action?: ReactNode } {
   const many = (hits: Session[], where: string) => `${formatCount(hits.length)} sessions match ${where}.`;
@@ -342,7 +353,14 @@ function emptyResult({ base, pool, needle, remoteSearch, show, agent, period, id
       action: <InlineLink onClick={onClearSearch}>Clear search</InlineLink>,
     };
   }
-  if (show !== "all") return { text: (agent || period ? STATUS_EMPTY_SCOPED : STATUS_EMPTY)[show] };
+  if (show !== "all") return { text: (agent || channel || period ? STATUS_EMPTY_SCOPED : STATUS_EMPTY)[show] };
+  if (channel) {
+    return {
+      text: period
+        ? `No ${agent ? `${agent} ` : ""}sessions from ${channel} ran ${period.when}.`
+        : `${agent ? `${agent} has` : channel + " has"} no sessions${agent ? ` from ${channel}` : ""}.`,
+    };
+  }
   if (period) {
     // Sessions can run in a window and be gone from the list since (deleted, or past what it holds): say so, rather
     // than that none ran.

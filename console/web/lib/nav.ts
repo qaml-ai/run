@@ -59,6 +59,8 @@ export const TABS = {
 
 /** An agent's page has URL tabs; no tab is Chat. The agent page reads its tab from the path. */
 export const AGENT_TABS = ["runs", "evals", "files", "schedules", "settings"] as const;
+/** A session's page has the same tabs, and "conversation" for a job session, whose bare URL is its by-night Runs. */
+export const SESSION_TABS = ["conversation", ...AGENT_TABS] as const;
 /** A repository's page has URL tabs; no tab is Files. */
 export const REPO_TABS = ["files", "history"] as const;
 
@@ -125,7 +127,7 @@ export function routeFor(path: string, { preview = false }: Options = {}): Route
       return { page: "agent-next", area: "console", nav: "agents", id: decodeSegment(id), title: "Agents" };
     }
     if (path === "sessions") return { page: "sessions", area: "console", nav: "sessions", title: "Sessions" };
-    if (section === "sessions" && id && (tab === undefined || (AGENT_TABS as readonly string[]).includes(tab))) {
+    if (section === "sessions" && id && (tab === undefined || (SESSION_TABS as readonly string[]).includes(tab))) {
       return { page: "session", area: "console", nav: "sessions", id: decodeSegment(id), tab, title: "Sessions" };
     }
   }

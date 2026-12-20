@@ -29,15 +29,16 @@ import { NightRuns, runsDaily } from "./session/nights";
 import { useSentRuns } from "./session/sent-runs";
 import { Toast, useToast } from "./session/toast";
 
-type Tab = { tab?: KeptTabName; label: string };
+type Tab = { tab?: KeptTabName | "conversation"; label: string };
 /** A person's session opens on its conversation. */
 const PERSON_TABS: Tab[] = [
   { label: "Conversation" }, { tab: "runs", label: "Runs" }, { tab: "evals", label: "Evals" }, { tab: "files", label: "Files" },
   { tab: "schedules", label: "Schedules" }, { tab: "settings", label: "Settings" },
 ];
-/** A scheduled job has no one to talk to: it opens on its runs. */
+/** A scheduled job opens on its runs, by night; its Conversation and Evals are one tab away, as for any session. */
 const JOB_TABS: Tab[] = [
-  { label: "Runs" }, { tab: "schedules", label: "Schedules" }, { tab: "files", label: "Files" }, { tab: "settings", label: "Settings" },
+  { label: "Runs" }, { tab: "conversation", label: "Conversation" }, { tab: "evals", label: "Evals" },
+  { tab: "files", label: "Files" }, { tab: "schedules", label: "Schedules" }, { tab: "settings", label: "Settings" },
 ];
 
 const HISTORY = { before: "latest" as const, limit: 40 };
@@ -106,6 +107,8 @@ export function SessionPage({ id, tab }: { id: string; tab?: string }) {
   }, {}, queuedRunId !== undefined && !!data);
   const queuedEvent = admission.data?.events.find(event => event.runId === queuedRunId);
   const queueCause = queuedEvent?.detail === "rate_limit" ? "rate_limit" : queuedEvent?.detail === "concurrency" ? "concurrency" : undefined;
+  // With no slot or rate limit to blame, a queued run may be waiting on this session's own run.
+  const behind = live.kind === "queued" && !queueCause && data?.activeRunId && data.activeRunId !== live.run.id ? data.activeRunId : undefined;
 
   // "See it live", under a message you sent: up to the live panel, its title focused. When the page's top holds the
   // whole panel, go to the top, as the page opens while a run is live.
@@ -120,7 +123,8 @@ export function SessionPage({ id, tab }: { id: string; tab?: string }) {
     element.querySelector<HTMLElement>("h2[tabindex]")?.focus({ preventScroll: true });
   }, []);
 
-  const shownTab = job && tab === undefined ? "runs" : tab;
+  // A job's bare address is its runs; "conversation" is its Conversation. For anyone else the Conversation is the bare address.
+  const shownTab = job ? tab ?? "runs" : tab === "conversation" ? undefined : tab;
   const kept = useKept(id, shownTab);
   const [dialog, setDialog] = useState<Dialog>();
   // Moving to another tab reads the session again, so the header is current where you land.
@@ -159,7 +163,7 @@ export function SessionPage({ id, tab }: { id: string; tab?: string }) {
   const who = job ? {} : { first: personName(actor, data.key), full: personFullName(actor, data.key) };
   const tabs = job ? JOB_TABS : PERSON_TABS;
   const base = sessionHref(id);
-  const isActive = (item: Tab) => item.tab === tab || (job && !item.tab && tab === "runs");
+  const isActive = (item: Tab) => (item.tab ?? (job ? "runs" : undefined)) === shownTab;
 
   return (
     <>
@@ -190,6 +194,7 @@ export function SessionPage({ id, tab }: { id: string; tab?: string }) {
               typical={typical}
               slots={limits?.concurrentSessions.limit}
               queueCause={queueCause}
+              behind={behind}
               answer={answer}
               stopping={stopping}
               actionsRef={actions}
@@ -213,7 +218,7 @@ export function SessionPage({ id, tab }: { id: string; tab?: string }) {
         }))}
       />
 
-      {shownTab === undefined ? (
+      {shownTab === undefined || shownTab === "conversation" ? (
         <SessionConversation
           session={data}
           job={job}
