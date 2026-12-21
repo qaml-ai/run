@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { CamelRun } from "../sdk/src/index.ts";
+import { type AgentHandle, CamelRun } from "../sdk/src/index.ts";
 import { startAgentWorker } from "./helpers/test-worker.ts";
 
 test("native agent tool lists and legacy storage", async (t) => {
@@ -82,6 +82,34 @@ test("native agent tool lists and legacy storage", async (t) => {
     const agent = await seedLegacyAgent("legacy-run", { tools, mcpServers: {} });
     const run = await agent.run("hello");
     assert.equal(run.status, "completed", JSON.stringify(run.error));
+  });
+
+  async function checkClientTool(agent: AgentHandle, name: string) {
+    const run = await agent.run(`Check [CALL:${name} {}]`);
+    assert.equal(run.status, "input_required", JSON.stringify(run));
+    assert.deepEqual(run.inputs[0]!.prompt, { clientTool: true, tool: name, args: {} });
+    const done = await agent.answerInput(run.inputs[0]!.id, {
+      answer: { content: [{ type: "text", text: "from client" }] },
+    });
+    assert.equal(done.status, "completed", JSON.stringify(done));
+  }
+
+  await t.test("a stored web_fetch client tool handles the call even with web builtins disabled", async () => {
+    const agent = await seedLegacyAgent("native-web-fetch", {
+      model: "mock/default", builtins: [],
+      tools: [{ name: "web_fetch", client: true, parameters: { type: "object", properties: {} } }],
+    });
+    await checkClientTool(agent, "web_fetch");
+  });
+
+  await t.test("web and workflow collisions and repeated custom names keep the first custom handler", async () => {
+    const names = ["web_fetch", "web_search", "web_extract", "web_screenshot", "run_workflow", "get_workflow", "stop_workflow", "lookup"];
+    const schema = { description: "Custom lookup", parameters: { type: "object", properties: {} } };
+    const agent = await camel.agents.upsert("custom-collisions", {
+      model: "mock/default", builtins: ["web_fetch", "web_search", "web_extract", "web_screenshot", "workflows"],
+      tools: [...names.map(name => ({ ...schema, name, client: true })), { ...schema, name: "lookup" }],
+    });
+    for (const name of names) await checkClientTool(agent, name);
   });
 
   await t.test("old definitions cannot propagate malformed lists to new agents", async () => {

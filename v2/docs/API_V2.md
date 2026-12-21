@@ -1177,6 +1177,8 @@ with `model_error` and is never executed. Stateless runs fail on the first empty
     when the same name is exempted. It is the same `beforeTool` gate as a custom tool's `requiresApproval`, with
     its deadline memoized at the first gate. `GET /v2/agents/:idOrKey` returns it.
     A rule that gates `write`, `edit` or `delete_file` also gates the entire `apply_patch` call.
+  - A custom tool takes precedence over a web, workflow or coding tool of the same name, even when the builtin
+    is enabled. If the native `tools` array repeats a name, the first declaration supplies the handler and schema.
   - A custom tool with `client: true` and no `url` is run by the caller. When no WebSocket client registered it, the
     call parks on a pending `question` input whose `prompt` is `{ clientTool: true, tool, args }`. The run reads
     `input_required` and releases its concurrency slot. Answer with `POST /v2/agents/:idOrKey/inputs/:inputId`
