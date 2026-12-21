@@ -128,7 +128,7 @@ export function validate(root = PLUGIN_ROOT) {
   // Review cases: five positive, three negative, naming tools the server has.
   const review = openai.review ?? {};
   const hostedMcp = readFileSync(new URL("../../v2/worker/src/hosted-mcp.ts", import.meta.url), "utf8");
-  const names = new Set(Array.from(hostedMcp.matchAll(/^\s*register\(\s*"([^"]+)"/gm), match => match[1]));
+  const names = new Set(Array.from(hostedMcp.matchAll(/^\s*register(?:Agent)?\(\s*"([^"]+)"/gm), match => match[1]));
   const { positive = [], negative = [] } = review.test_cases ?? {};
   if (positive.length !== 5 || negative.length !== 3) errors.push(`review.test_cases: exactly 5 positive and 3 negative (has ${positive.length} and ${negative.length})`);
   for (const [index, test] of positive.entries()) {
