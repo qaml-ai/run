@@ -3,15 +3,15 @@
   "anthropic": {
    "label": "Claude Managed Agents API",
    "sdk": "@anthropic-ai/sdk",
-   "version": "1.20.0",
-   "tag": "sdk-v1.20.0",
-   "commit": "9d82dcc9543ea0772980ba8aa00ded6f878b02f6",
+   "version": "1.23.0",
+   "tag": "sdk-v1.23.0",
+   "commit": "bd0947d98665dabee7932e46e961d84e5fd3ece0",
    "totals": {
-    "pass": 162,
-    "fail": 0,
+    "pass": 156,
+    "fail": 6,
     "unsupported": 38,
     "total": 200,
-    "percent": 81
+    "percent": 78
    },
    "resources": {
     "agents": {
@@ -50,11 +50,11 @@
      "percent": 100
     },
     "environments": {
-     "pass": 10,
-     "fail": 0,
+     "pass": 8,
+     "fail": 2,
      "unsupported": 1,
      "total": 11,
-     "percent": 90.9
+     "percent": 72.7
     },
     "environments.work": {
      "pass": 0,
@@ -120,18 +120,18 @@
      "percent": 100
     },
     "skills": {
-     "pass": 8,
-     "fail": 0,
+     "pass": 6,
+     "fail": 2,
      "unsupported": 0,
      "total": 8,
-     "percent": 100
+     "percent": 75
     },
     "skills.versions": {
-     "pass": 9,
-     "fail": 0,
+     "pass": 7,
+     "fail": 2,
      "unsupported": 0,
      "total": 9,
-     "percent": 100
+     "percent": 77.8
     },
     "tunnels": {
      "pass": 0,
@@ -710,10 +710,11 @@
      "resource": "environments",
      "file": "tests/api-resources/beta/environments/environments.test.ts",
      "test": "delete",
-     "status": "pass",
+     "status": "fail",
      "substitutions": [
       "arg: env_011CZkZ9X2dpNyB7HsEFoRfW → <environment>"
-     ]
+     ],
+     "reason": "response does not decode as the SDK's type: Property 'environment_id' is missing in type '{ id: string; type: \"environment_deleted\"; }' but required in type '{ id: string; type: \"environment_deleted\"; environment_id: string; }'."
     },
     {
      "id": "beta.environments.delete#delete-request-options-and-params-are-passed-correctly",
@@ -721,11 +722,12 @@
      "resource": "environments",
      "file": "tests/api-resources/beta/environments/environments.test.ts",
      "test": "delete: request options and params are passed correctly",
-     "status": "pass",
+     "status": "fail",
      "substitutions": [
       "arg: env_011CZkZ9X2dpNyB7HsEFoRfW → <environment>",
       "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
-     ]
+     ],
+     "reason": "response does not decode as the SDK's type: Property 'environment_id' is missing in type '{ id: string; type: \"environment_deleted\"; }' but required in type '{ id: string; type: \"environment_deleted\"; environment_id: string; }'."
     },
     {
      "id": "beta.environments.archive#archive",
@@ -1891,10 +1893,11 @@
      "resource": "skills",
      "file": "tests/api-resources/beta/skills/skills.test.ts",
      "test": "delete",
-     "status": "pass",
+     "status": "fail",
      "substitutions": [
       "arg: skill_id → <skill>"
-     ]
+     ],
+     "reason": "response does not decode as the SDK's type: Property 'skill_id' is missing in type '{ id: string; type: \"skill_deleted\"; }' but required in type '{ id: string; type: \"skill_deleted\"; skill_id: string; }'."
     },
     {
      "id": "beta.skills.delete#delete-request-options-and-params-are-passed-correctly",
@@ -1902,11 +1905,12 @@
      "resource": "skills",
      "file": "tests/api-resources/beta/skills/skills.test.ts",
      "test": "delete: request options and params are passed correctly",
-     "status": "pass",
+     "status": "fail",
      "substitutions": [
       "arg: skill_id → <skill>",
       "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
-     ]
+     ],
+     "reason": "response does not decode as the SDK's type: Property 'skill_id' is missing in type '{ id: string; type: \"skill_deleted\"; }' but required in type '{ id: string; type: \"skill_deleted\"; skill_id: string; }'."
     },
     {
      "id": "beta.skills.versions.create#create-only-required-params",
@@ -1990,11 +1994,12 @@
      "resource": "skills.versions",
      "file": "tests/api-resources/beta/skills/versions.test.ts",
      "test": "delete: only required params",
-     "status": "pass",
+     "status": "fail",
      "substitutions": [
       "arg: version → <skill_version>",
       "skill_id: skill_id → <skill>"
-     ]
+     ],
+     "reason": "response does not decode as the SDK's type: Property 'skill_version_id' is missing in type '{ id: string; type: \"skill_version_deleted\"; }' but required in type '{ id: string; type: \"skill_version_deleted\"; skill_version_id: string; }'."
     },
     {
      "id": "beta.skills.versions.delete#delete-required-and-optional-params",
@@ -2002,12 +2007,13 @@
      "resource": "skills.versions",
      "file": "tests/api-resources/beta/skills/versions.test.ts",
      "test": "delete: required and optional params",
-     "status": "pass",
+     "status": "fail",
      "substitutions": [
       "arg: version → <skill_version>",
       "skill_id: skill_id → <skill>",
       "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
-     ]
+     ],
+     "reason": "response does not decode as the SDK's type: Property 'skill_version_id' is missing in type '{ id: string; type: \"skill_version_deleted\"; }' but required in type '{ id: string; type: \"skill_version_deleted\"; skill_version_id: string; }'."
     },
     {
      "id": "beta.skills.versions.download#download-required-and-optional-params",
@@ -2492,15 +2498,15 @@
   "openai": {
    "label": "OpenAI Agents API",
    "sdk": "openai",
-   "version": "7.74.0",
-   "tag": "v7.74.0",
-   "commit": "c407729b6b24a1752ff38ab63407c4bd5703be7d",
+   "version": "7.80.0",
+   "tag": "v7.80.0",
+   "commit": "b7d62899bfaf7beb84ce1e595a75d78e67ea0ef1",
    "totals": {
-    "pass": 107,
-    "fail": 0,
+    "pass": 105,
+    "fail": 4,
     "unsupported": 0,
-    "total": 107,
-    "percent": 100
+    "total": 109,
+    "percent": 96.3
    },
    "resources": {
     "agents": {
@@ -2574,11 +2580,11 @@
      "percent": 100
     },
     "sessions": {
-     "pass": 8,
-     "fail": 0,
+     "pass": 6,
+     "fail": 4,
      "unsupported": 0,
-     "total": 8,
-     "percent": 100
+     "total": 10,
+     "percent": 60
     },
     "sessions.artifacts": {
      "pass": 5,
@@ -3345,9 +3351,10 @@
      "file": "tests/api-resources/beta/agents/sessions/events.test.ts",
      "test": "create: only required params",
      "status": "pass",
-     "reason": "refused, as the vendor refuses it: the example answers an approval request (`request_id`) that does not exist (400 invalid_request_error: Unknown approval request: request_id)",
+     "reason": "refused, as the vendor refuses it: the example answers an approval request (`request_id`) that does not exist (400 invalid_request_error: Unknown event type 'agent.session.input.set_outcome'.)",
      "substitutions": [
-      "arg: session_id → <session>"
+      "arg: session_id → <session>",
+      "model: \"model\" → \"gpt-5.5\""
      ]
     },
     {
@@ -3357,9 +3364,10 @@
      "file": "tests/api-resources/beta/agents/sessions/events.test.ts",
      "test": "create: required and optional params",
      "status": "pass",
-     "reason": "refused, as the vendor refuses it: the example answers an approval request (`request_id`) that does not exist (400 invalid_request_error: Unknown approval request: request_id)",
+     "reason": "refused, as the vendor refuses it: the example answers an approval request (`request_id`) that does not exist (400 invalid_request_error: Unknown event type 'agent.session.input.set_outcome'.)",
      "substitutions": [
-      "arg: session_id → <session>"
+      "arg: session_id → <session>",
+      "model: \"model\" → \"gpt-5.5\""
      ]
     },
     {
@@ -3412,26 +3420,50 @@
      ]
     },
     {
-     "id": "beta.agents.sessions.create#create-only-required-params",
-     "method": "beta.agents.sessions.create",
+     "id": "beta.agents.sessions.outcomeEvaluations.retrieve#retrieve-only-required-params",
+     "method": "beta.agents.sessions.outcomeEvaluations.retrieve",
      "resource": "sessions",
-     "file": "tests/api-resources/beta/agents/sessions/sessions.test.ts",
-     "test": "create: only required params",
-     "status": "pass",
-     "reason": "refused, as the vendor refuses it: OpenAI: a session needs `agent_id`, or an inline `agent` with a `model` (400 invalid_request_error: Pass `agent_id` or an inline `agent` with a `model`.)"
+     "file": "tests/api-resources/beta/agents/sessions/outcome-evaluations.test.ts",
+     "test": "retrieve: only required params",
+     "status": "fail",
+     "reason": "404 invalid_request_error: Unknown route: GET /agents/sessions/<id>/outcomes/outcome_id/evaluations/evaluation_id. camelRun serves the OpenAI Agents API (beta agents=v1) here.",
+     "substitutions": [
+      "session_id: session_id → <session>"
+     ]
     },
     {
-     "id": "beta.agents.sessions.create#create-required-and-optional-params",
+     "id": "beta.agents.sessions.outcomeEvaluations.list#list-only-required-params",
+     "method": "beta.agents.sessions.outcomeEvaluations.list",
+     "resource": "sessions",
+     "file": "tests/api-resources/beta/agents/sessions/outcome-evaluations.test.ts",
+     "test": "list: only required params",
+     "status": "fail",
+     "reason": "404 invalid_request_error: Unknown route: GET /agents/sessions/<id>/outcomes/outcome_id/evaluations. camelRun serves the OpenAI Agents API (beta agents=v1) here.",
+     "substitutions": [
+      "session_id: session_id → <session>"
+     ]
+    },
+    {
+     "id": "beta.agents.sessions.outcomeEvaluations.list#list-required-and-optional-params",
+     "method": "beta.agents.sessions.outcomeEvaluations.list",
+     "resource": "sessions",
+     "file": "tests/api-resources/beta/agents/sessions/outcome-evaluations.test.ts",
+     "test": "list: required and optional params",
+     "status": "fail",
+     "reason": "404 invalid_request_error: Unknown route: GET /agents/sessions/<id>/outcomes/outcome_id/evaluations. camelRun serves the OpenAI Agents API (beta agents=v1) here.",
+     "substitutions": [
+      "session_id: session_id → <session>",
+      "after: \"after\" left out"
+     ]
+    },
+    {
+     "id": "beta.agents.sessions.create#create",
      "method": "beta.agents.sessions.create",
      "resource": "sessions",
      "file": "tests/api-resources/beta/agents/sessions/sessions.test.ts",
-     "test": "create: required and optional params",
-     "status": "pass",
-     "substitutions": [
-      "model: \"model\" → \"gpt-5.5\"",
-      "agent_id: agent_id → <agent>",
-      "vault_ids: string → <vault>"
-     ]
+     "test": "create",
+     "status": "fail",
+     "reason": "400 invalid_request_error: `environment` is required: { type: 'none' } or { type: 'openai_hosted', ... }."
     },
     {
      "id": "beta.agents.sessions.retrieve#retrieve",
@@ -3869,7 +3901,7 @@
      "file": "tests/api-resources/beta/agents/vaults/vaults.test.ts",
      "test": "list",
      "status": "pass",
-     "checked": 17
+     "checked": 16
     },
     {
      "id": "beta.agents.vaults.list#list-request-options-and-params-are-passed-correctly",
@@ -3899,23 +3931,23 @@
   "terraform": {
    "label": "Anthropic Terraform provider (acceptance tests)",
    "sdk": "anthropics/anthropic",
-   "version": "0.1.0",
-   "tag": "v0.1.0",
-   "commit": "233e00dea5666a2f6fec5aa607aa6988f7770bcf",
+   "version": "0.4.0",
+   "tag": "v0.4.0",
+   "commit": "bad35bf3eb1e21f4280a6785e147e85743d99ff5",
    "totals": {
-    "pass": 38,
-    "fail": 0,
+    "pass": 41,
+    "fail": 3,
     "unsupported": 10,
-    "total": 48,
-    "percent": 79.2
+    "total": 54,
+    "percent": 75.9
    },
    "resources": {
     "beta_agent": {
-     "pass": 7,
-     "fail": 0,
+     "pass": 9,
+     "fail": 3,
      "unsupported": 0,
-     "total": 7,
-     "percent": 100
+     "total": 12,
+     "percent": 75
     },
     "beta_deployment": {
      "pass": 2,
@@ -3988,11 +4020,11 @@
      "percent": 100
     },
     "skill": {
-     "pass": 5,
+     "pass": 6,
      "fail": 0,
      "unsupported": 1,
-     "total": 6,
-     "percent": 83.3
+     "total": 7,
+     "percent": 85.7
     }
    },
    "cases": [
@@ -4019,6 +4051,33 @@
      "file": "internal/services/beta_agent",
      "test": "TestAccAgent_clearMetadataAndScalars",
      "status": "pass"
+    },
+    {
+     "id": "beta_agent/TestAccAgent_customToolPolicy",
+     "method": "TestAccAgent_customToolPolicy",
+     "resource": "beta_agent",
+     "file": "internal/services/beta_agent",
+     "test": "TestAccAgent_customToolPolicy",
+     "status": "fail",
+     "reason": "After applying this test step, the refresh plan was not empty. - always_allow = {} -> null"
+    },
+    {
+     "id": "beta_agent/TestAccAgent_customToolPolicyDefaults",
+     "method": "TestAccAgent_customToolPolicyDefaults",
+     "resource": "beta_agent",
+     "file": "internal/services/beta_agent",
+     "test": "TestAccAgent_customToolPolicyDefaults",
+     "status": "fail",
+     "reason": "After applying this test step, the refresh plan was not empty. - always_allow = {} -> null"
+    },
+    {
+     "id": "beta_agent/TestAccAgent_customToolPolicySetOutsideTerraform",
+     "method": "TestAccAgent_customToolPolicySetOutsideTerraform",
+     "resource": "beta_agent",
+     "file": "internal/services/beta_agent",
+     "test": "TestAccAgent_customToolPolicySetOutsideTerraform",
+     "status": "fail",
+     "reason": "Pre-apply plan check(s) failed:"
     },
     {
      "id": "beta_agent/TestAccAgent_deletionProtection",
@@ -4050,6 +4109,22 @@
      "resource": "beta_agent",
      "file": "internal/services/beta_agent",
      "test": "TestAccAgent_switchToolArm",
+     "status": "pass"
+    },
+    {
+     "id": "beta_agent/TestAccAgent_toolsetPolicyDefaults",
+     "method": "TestAccAgent_toolsetPolicyDefaults",
+     "resource": "beta_agent",
+     "file": "internal/services/beta_agent",
+     "test": "TestAccAgent_toolsetPolicyDefaults",
+     "status": "pass"
+    },
+    {
+     "id": "beta_agent/TestAccAgent_toolsetPolicySetOutsideTerraform",
+     "method": "TestAccAgent_toolsetPolicySetOutsideTerraform",
+     "resource": "beta_agent",
+     "file": "internal/services/beta_agent",
+     "test": "TestAccAgent_toolsetPolicySetOutsideTerraform",
      "status": "pass"
     },
     {
@@ -4355,6 +4430,14 @@
      "resource": "skill",
      "file": "internal/services/skill",
      "test": "TestAccSkill_destroyAfterOutOfBandDelete",
+     "status": "pass"
+    },
+    {
+     "id": "skill/TestAccSkill_moveFromBeta",
+     "method": "TestAccSkill_moveFromBeta",
+     "resource": "skill",
+     "file": "internal/services/skill",
+     "test": "TestAccSkill_moveFromBeta",
      "status": "pass"
     },
     {
