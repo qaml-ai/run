@@ -12,7 +12,7 @@ splitting replies.
 | `email` | nothing (an address is made for you) | Cloudflare Email Routing to camelRun | an email thread |
 | `http` | optionally a `secret` and `webhookSettings` | your server POSTs to the channel | a `threadId`, or one agent per end user with `scope: "user"` |
 
-Channels are managed with `/v2/channels` (below), the SDK (`camel.channels`) or the console's **Channels** page.
+Channels are managed with `/v2/channels` (below), the SDK (`camel.channels`) or **Integrations → Channels** in the console.
 
 ## Telegram in two minutes
 
@@ -301,8 +301,8 @@ Who can answer:
   behind it instead of cancelling it. The page only ever goes to them directly: on Slack a card only they see
   ([Slack](slack.md)), on Telegram their private chat with the bot (the group gets a line without the link; if they
   never started the bot it can't reach them, and the group is told so, with **Cancel**). Email can't address one
-  person privately (a thread may have several), so an email never carries the page: it says to finish the request in
-  the console or with `POST /v2/agents/:id/inputs/:inputId`.
+  person privately (a thread may have several), so an email never carries the page: answer the request with
+  `POST /v2/agents/:id/inputs/:inputId`.
 - **Approvals** on an owner-only channel (`access.mode` `owner`, no `allow` or `approvers`): the owner, who is the
   only one who can start a turn there.
 - **Approvals** on a channel open beyond its owner (`allowlist`, `workspace`, `anyone`, or `owner` with `allow` or

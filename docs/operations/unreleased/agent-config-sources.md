@@ -10,8 +10,8 @@ every delivery, as it does its other fields.
 A Managed Agents session copied by `POST /anthropic/v1/_camelrun/import` now gets its environment's workspace policy
 (`camelrun.workspace`, `camelrun.read_only_paths`) and session directory, as a new session in that environment does.
 
-The console's "Start from an agent" copies the agent's tool list, approvals, network, workspace and sandbox settings into
-the new definition (shipped separately).
+In the console, **Start from a session** under **Agents → New agent** copies a session's tool list, approvals,
+network, workspace and sandbox settings into the new definition (shipped separately).
 
 #### Config changes
 

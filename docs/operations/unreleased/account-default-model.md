@@ -8,8 +8,9 @@ Agents made from now on without a model store `camelrun/default` and follow the 
 default, so a change of either reaches them at their next run. Agents that already exist keep the model they stored:
 nothing guesses which were "defaulted". `PATCH /v2/agents/:id/model` with `camelrun/default` makes one follow (an
 agent whose model key set has no key for the default's provider is refused with `409 model_unavailable`), and the
-console offers "Use account default" on an agent and a confirmed switch for every agent with a model of its own,
-however many: agents in a model key set keep theirs and are switched on their own page. `GET /v2/settings` counts
+console offers **Use account default** in a session's **Settings** tab and a confirmed switch on **Models** for every
+session with a model of its own, however many: sessions in a model key set keep theirs and are switched from their own
+**Settings**. `GET /v2/settings` counts
 the agents that follow and those that don't, and `GET /v2/agents?limit=&cursor=&order=id` pages through all of them.
 `POST /v2/runs` and `POST /v2/runs/text` without a model use the default; `/v2/decisions` keeps its own.
 

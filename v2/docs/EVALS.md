@@ -42,9 +42,10 @@ also requires `skills:read` on an API key. Errors use this shape.
 
 ## Suggested evals from traffic
 
-Open an agent’s **Evals** tab or choose **Suggested evals** from a definition’s menu. Add a goal if
-you want a judge to check it, then select **Suggest evals**. The Agents page also links to all open
-drafts. Generation and review make no model calls, start no trials and leave your agent unchanged.
+Open an agent’s session in **Sessions** and select its **Evals** tab (for a definition, use the API
+with `definitionSlug` below). Enter an **Agent goal** if you want a judge to check it, then select
+**Suggest evals**. On that tab, **All suggested evals** links to all open drafts across the account.
+Generation and review make no model calls, start no trials and leave your agent unchanged.
 
 For example, scan a support agent with a tenant key that has both `agent:read` and `agent:run`.
 
@@ -120,7 +121,8 @@ returned slug and version to `POST /v2/evals/runs` as `evalSet` and `version`.
 
 ## Improve an agent or definition
 
-Open **Evals → Improve** on an agent, or **Suggested evals → Improve** from a definition.
+Open an agent’s session in **Sessions**, select its **Evals** tab and choose **Improve** (for a
+definition, use the API below).
 Select **Suggest changes**. Review the risk, expected benefit, source runs and patch. Choose **Test**
 to compare saved changes and **Apply** to write a reviewed change.
 
@@ -303,7 +305,8 @@ Use the agent ID and run ID from your tenant. Choose a one-based `turn` from
 }
 ```
 
-In the console open **Evals → Sets and runs**, select the set and choose **Run eval**.
+In the console, open a session in **Sessions**, select its **Evals** tab and choose
+**All suggested evals**. Open **Sets and runs**, select the set and choose **Test**.
 For a self-improvement test, run a control and a proposed change together. The equivalent
 `POST /v2/evals/runs` or hosted MCP `eval_run_start` request is:
 
@@ -756,7 +759,9 @@ agent from claiming the refund succeeded. Choose the turn before the lookup to t
 
 In hosted MCP, use `get_run` with `include: "replayPoints"` and pass any `nextReplayOffset` as `replayOffset`.
 Call `replay_run` with `agent`, `runId` and the same body fields. Read or cancel with `eval_run_get` or
-`eval_run_cancel`. In the console, open the agent's Runs tab, select a settled run and choose **Replay from a turn**.
+`eval_run_cancel`. In the console, open the agent's session in **Sessions**, select its **Runs** tab
+and choose a settled run. In the run panel, open the **…** menu ("More actions for this run") and
+select **Replay from a turn**.
 The resulting link reopens the comparison.
 
 ### What changes in a trial

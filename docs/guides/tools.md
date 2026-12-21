@@ -537,7 +537,8 @@ Parallel credential uses that credential by default.
 
 In **Models → Web tools**, or with `PATCH /v2/settings`, choose the scraper order. For example,
 `{"webProviders":{"order":["firecrawl","context"]}}` puts Firecrawl first. A one-element list
-uses only that scraper. An agent's **Settings → Tools** or `PUT /v2/agents/:key` accepts the same field.
+uses only that scraper. In **Sessions**, an agent's session has the same choice in the **Tools**
+section of its **Settings** tab, and `PUT /v2/agents/:key` accepts the same field.
 The agent order replaces the account order. Send `webProviders: null` to clear a setting.
 `webProviders: { enabled: false }` at either level disables all four tools. An agent cannot undo an
 account disable. The `builtinTools` allowlist still applies. Swarm children and compatibility sessions
