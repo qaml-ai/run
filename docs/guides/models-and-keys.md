@@ -109,8 +109,9 @@ removed, at most 500 characters) and, when it is recognisable, `providerError`: 
   or paused for input keeps its model.
 - An agent made with a model, or from a definition that names one, keeps that model. So does every agent made before
   the account default existed: each stored the default of its day. To have one follow the default, set its model to
-  `camelrun/default` (`PATCH /v2/agents/:id/model`, or "Use account default" in the console; Models
-  switches every agent with a model of its own at once).
+  `camelrun/default` (`PATCH /v2/agents/:id/model`, or **Use account default** under **Model** in the
+  **Settings** tab of the agent's session in **Sessions**; **Models** switches every session with a
+  model of its own to the account default at once).
 - `POST /v2/runs` and `POST /v2/runs/text` without a `model` use the account default. `/v2/decisions` defaults to [Clef 2](decisions.md#in-v2-post-v2decisions).
 - An agent with a model key set calls providers with that set's keys only, so the default it follows needs a key in
   the set for its provider.
@@ -133,7 +134,7 @@ See [pricing](../pricing.md).
 
 Agents name a model as `provider/model-id` from the catalog: `GET /v1/models`
 (`?available=true` for the ones your account can use now), or the console's
-**Models & keys**. For example `anthropic/claude-sonnet-5-5`,
+**Models** page. For example `anthropic/claude-sonnet-5-5`,
 `openai/gpt-5.2`, `openrouter/anthropic/claude-sonnet-5`. Change an agent's model
 between runs with `upsert` (a changed `model`) or `agent.configure({ model })`;
 its history carries over. `?available=true` answers `[]` when your account has
@@ -148,7 +149,7 @@ GPT-6.1 Terra is listed as `openai/gpt-6.1-terra`,
 context window on each. Azure requires an operator-configured deployment.
 
 Each model in the list says whether it streams tool-call arguments as it writes
-them (`toolCallStreaming`; the console's **Tool args** column). With `true`,
+them (`toolCallStreaming`). With `true`,
 `toolcall_delta` events arrive while the model writes a call's arguments, so a
 page that renders what a tool writes (a section, a card, a form) can show it as it
 is written. With `false`, the arguments arrived in one piece when the call was
@@ -257,7 +258,7 @@ the runtime takes for Bedrock: no AWS access keys, no SigV4 signing, and never
 AWS credentials the runtime's own host has.
 
 - For the whole account: `PUT /v1/providers/amazon-bedrock/key` with
-  `{"apiKey": "…", "region": "us-west-2"}`, or the console's Models & keys page. The
+  `{"apiKey": "…", "region": "us-west-2"}`, or the console's **Models** page (choose **Add provider key**). The
   region is required. The key is not checked when saved (Bedrock has no free
   call for it): the first model call is.
 - For one key scope: `PUT /v1/key-scopes/:scope/providers/amazon-bedrock` with

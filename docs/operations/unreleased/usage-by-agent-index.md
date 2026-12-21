@@ -2,8 +2,7 @@
 
 `GET /v2/usage?agent=<name or id>` now reads only that agent's daily rows (V2-L17). Before, it read every agent's rows
 for the days asked and kept that agent's: on an account with 1,000 agents, one agent's 30 days read about 45,000 rows.
-Now it reads about two per row returned, 121 for that agent's 60 rows. The response is unchanged. The console can show
-an agent's spend on every agent page view.
+Now it reads about two per row returned, 121 for that agent's 60 rows. The response is unchanged.
 
 `?by=agent` still ranks agents by reading every agent's rows for the days. Its second read now fetches only the top
 agents' rows. With more agents than `limit` it reads less (the top 100 of 1,000 agents: 103,200 rows instead of

@@ -7,7 +7,7 @@ thinking level, tool sources (built-ins, remote MCP servers and OpenAPI specs),
 run limits (`runLimits`, see [Run limits](models-and-keys.md#run-limits)), its queue (`queue`, see [Batching](../concepts.md#runs)) and mounts. Manage them with the SDKs
 (`agents.runtime.upsertDefinition`, `createDefinition`, `updateDefinition`,
 `definition(s)`, `deleteDefinition`; `upsert_definition` and so on in Python),
-`/v1/definitions`, or the console's Definitions page, and make agents from one.
+`/v1/definitions`, or **Agents** in the console (where definitions are listed), and make agents from one.
 `upsertDefinition(key, …)` (`POST /v1/definitions` with an `Idempotency-Key`) is
 the one to run at every deploy: the same key is the same definition, set to what
 you send (fields left out are cleared), with a new revision only when that
@@ -114,8 +114,8 @@ const definition = await agents.runtime.upsertDefinition("builder", {
 The response's `applied` lists each agent with its `requestId` and `status`:
 `updated` (it has the revision), `queued` (it takes it after its current turn;
 poll `GET /v1/agents/:id/requests/:requestId` for the outcome) or `failed`, with
-an `error`. On the console's Channels page, **Model & prompt** opens a channel's
-definition with apply selected.
+an `error`. In **Integrations → Channels**, a channel's details show **Answers with**,
+a link to its definition under **Agents**. Select **Edit** on that page to change the definition.
 
 `PATCH /v1/agents/:id/configuration` changes one agent's `model`,
 `systemPrompt`, `systemPromptAppend`, `thinkingLevel`, `maxOutputTokens`, `temperature`, `language`, `queue`, `keyScope`, `spendLimit` or `modelHeaders` without touching its definition or history:

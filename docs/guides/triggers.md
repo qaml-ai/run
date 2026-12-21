@@ -7,7 +7,7 @@ support ticket, deployment notification, or other one-way automation. Use
 [channels](channels.md) for conversations and replies to the sending service.
 [Webhooks](webhooks.md) send runtime events out to your application.
 
-Create a trigger in **Manage agent → Triggers**, or use the SDK:
+Create a trigger with the API, or use the SDK:
 
 ```ts
 const trigger = await agent.createTrigger({
@@ -33,7 +33,7 @@ Our application logs do not record hook paths or tokens. Platform request logs
 (such as a proxy, load balancer, or hosting provider) may include the URL. If the
 sender supports custom headers, use the token-less URL `/v1/hooks` and put the
 token in `X-Camelrun-Hook-Token`. Extract it from the one-time URL's final path
-segment, or use **Copy header token** in the console. Configure platform logs to
+segment. Configure platform logs to
 redact that header too. Token rotation invalidates both forms.
 
 DELETE `/v1/agents/{id}/triggers/{triggerId}` disables it.

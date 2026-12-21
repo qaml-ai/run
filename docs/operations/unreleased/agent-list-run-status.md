@@ -1,4 +1,4 @@
-### Agents report their latest run, and the console shows what needs you
+### Agents report their latest run, and the console shows their status
 
 `GET /v2/agents` now reports each agent's latest run (V2-L14): `latestRun` (`{ id, status, at, error? }`, or `null`),
 `needsInput` and `failedRuns24h` per agent, and `failures24h` (`{ runs, agents }`) for the account. Each run's status
@@ -7,11 +7,10 @@ overwrites a newer one. There is no backfill: an agent shows its latest run from
 nothing is woken to report. While a release rolls out, an old account object answers the list as before, without the
 new fields.
 
-In the console, Agents shows each agent's latest run: Needs input, Running and Failed are badges and come first; a
-finished run reads Idle in muted words; an agent that has not reported yet still reads Not running. A failed agent
-says what went wrong and when ("Model error · 2h ago"). A quiet line above the list counts the agents that need you,
-and a Needs you filter shows them. Overview's Agents figure becomes Failed · 24h: the agents with a failed run in the
-last 24 hours, linking to Agents filtered to those.
+In the console, **Sessions** (where each session is an agent) shows a **Status** column: **Running**,
+**Waiting for an answer**, **Queued** or **Idle** (Idle in muted words). When a session's latest run failed,
+**Failed** follows its last activity. Filter the list with **All**, **Running**, **Waiting for an answer** or
+**Latest run failed**, or open **More** for **Handed off**, **Idle** and **Queued**.
 
 Every report call records a `run_report_flush` point in Analytics Engine. After the deploy, compare report calls
 with ending runs on the Camel Bots tenant, and on the pilot read the Durable Objects metrics (it has no Analytics

@@ -3,7 +3,8 @@
 Password accounts can now verify their email address and reset a forgotten password by email.
 
 - Password signup sends a verification email right after the account is created. Signup and sign-in never wait for
-  it. Until the address is verified, the console shows a quiet prompt with "send again", and the Account page shows
+  it. Until the address is verified, the console shows a quiet prompt with **Send link**
+  (**Resend link** after a send), and **Settings → Account** shows
   the status. Google and GitHub accounts are already verified.
 - The link verifies only in the browser that signed up, in a browser signed in to that account, or after the
   account's password. Anywhere else it asks for the password, with "Forgot password?". So if someone signs up with

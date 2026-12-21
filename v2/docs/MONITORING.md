@@ -846,7 +846,7 @@ The `admission_event` point uses blob5 for kind, blob6 for origin, blob7 for cod
 detail, double1 for wait milliseconds and doubles 12 and 13 for limit and observed value.
 
 Pass `tenantId` for a live read of one tenant. `source=live` with no ID reads the registry at concurrency
-10 and lists failed tenant IDs separately. Live reads use the same best-effort records as Usage → Limits.
+10 and lists failed tenant IDs separately. Live reads use the same best-effort records as `GET /v2/admission-events/summary`.
 The tenant rate limiter and queue producers still need to connect to the recorder after transaction commit.
 Queue entries and departures are separate events. Wait measurements include expired runs.
 

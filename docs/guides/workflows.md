@@ -34,7 +34,8 @@ on MCP to catch `input_too_large` without running the script. Keep secrets out o
 
 ## Schedule a workflow
 
-In the console, open **Schedules → New schedule** on the agent. Choose **Workflow code** or **Repo file**,
+In the console, open the agent's session in **Sessions**, select its **Schedules** tab, then
+**New schedule**. Choose **Workflow code** or **Repo file**,
 enter a budget per run and optionally supply JSON input. To do the same through Hosted MCP, call
 `add_schedule` with the following arguments. For REST, send the same body without `agent` to
 `POST /v2/agents/coordinator/schedules`.

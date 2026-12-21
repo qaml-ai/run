@@ -46,7 +46,9 @@ curl -X PUT https://run.camelai.com/v2/credentials/stripe \
 
 ## Attach it
 
-Select a saved key in agent settings or in a definition. The API accepts the same `credentials` list on
+To attach a saved key to an agent, open its session in **Sessions**, select its **Settings** tab and
+choose **Attach credential** under **Credentials**. For a definition, open it under **Agents** and
+choose **Edit**, then **Advanced**, then **Attach credential**. The API accepts the same `credentials` list on
 `PUT /v2/definitions/:slug` and `PUT /v2/agents/:key`. A key alone uses the credential's default variable.
 
 ```json

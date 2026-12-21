@@ -8,11 +8,4 @@ a deleted agent's included. Without these options the response is exactly as bef
 Spend is split by agent from the day this release reaches an account (`attributedSince`); earlier spend is not split
 and counts as not tied to an agent. There is no backfill.
 
-In the console, Usage opens on By agent:
-
-- the five agents that spent most, with model calls, tokens, share of spend and spend, each linking to its page;
-- "Show all" for the rest;
-- a "Not tied to an agent" row;
-- a line that says from which day spend is split by agent, so no agent reads $0 for the days before.
-
-Export CSV follows the tab.
+In the console, the **Export CSV** menu on **Home → Usage** has **By session** ("Spend for each session, with its models"; a session is an agent).

@@ -6,8 +6,9 @@ For an isolated comparison on fixed cases, use [offline evals](../../v2/docs/EVA
 
 ## Save and Test
 
-Choose **New experiment**, enter the agent key, set the candidate percentage and paste a JSON patch.
-Choose **Save**. The **Draft** receives no traffic. On hosted MCP, call `experiments` with
+Choose **New experiment**, enter the agent key in **Session key**, set
+**Share of runs that get the change (%)** and paste a JSON patch into **The change (JSON)**.
+Choose **Save draft**. The **Draft** receives no traffic. On hosted MCP, call `experiments` with
 the same fields and `action: "save"`.
 
 The equivalent REST draft request is `POST /v2/experiments` with this body.
@@ -59,7 +60,8 @@ Your provider bills you separately.
 Latency uses nearest rank on available durations.
 
 Rates use finished runs and show 95% Wilson intervals. Empty samples have no rate or interval.
-“Not significant yet” means completion intervals overlap or an arm has no data. Disjoint intervals
+“Not significant yet” (shown in the console as “Too early to call: the differences could still be
+chance.”) means completion intervals overlap or an arm has no data. Disjoint intervals
 are descriptive too. Repeated actors and shared history can correlate observations.
 Check the sample counts and goals before deciding.
 
@@ -70,7 +72,7 @@ A stopped experiment shows **Tested**. Check the sample counts before deciding w
 ## Apply or Undo
 
 After Stop, **Apply** replaces the listed settings on this agent for all actors on future runs.
-The experiment now shows **Applied**. **Undo** restores the replaced settings and leaves the
+The experiment now shows **Applied**. **Undo apply** restores the replaced settings and leaves the
 experiment stopped. Later edits invalidate Undo. Neither action reverses completed work or tool calls.
 
 Read the experiment again before each action and confirm the exact patch and audience.

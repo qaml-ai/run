@@ -2,9 +2,11 @@
 
 > **Retired v1 API.** This page documents the v1 API (`/v1`) and v1 SDKs, retired on 2026-11-21; production answers `410 V1_OPERATION_RETIRED`. For v2 see the [quickstart](../quickstart.md), [concepts](../concepts.md) and the [v2 API reference](../../v2/docs/API_V2.md).
 
-Open an agent in the console and select **Schedules**. Enter its task, choose
-Daily or Weekdays, set the local time and IANA time zone, and optionally add an
-email recipient and subject. The agent needs no application process to stay
+Open an agent's session in **Sessions**, select its **Schedules** tab, then
+**New schedule**. Write the task in **Prompt**. Under **When**, choose **Daily**
+or **Weekdays** (or **Interval** or **Custom**) and set the time (in your
+browser's time zone). Email delivery is set with the API below. The agent needs
+no application process to stay
 connected when it uses built-in tools. Its instructions and saved files are
 available at every wake-up; each run is recorded in its history.
 
@@ -40,16 +42,16 @@ to match what the agent returns:
   and generates a plain-text alternative. The platform adds no layout or branding.
 - `text`: sends only plain text, without HTML or Markdown conversion.
 
-The format is also selectable in the console. Custom templates belong in the
+Custom templates belong in the
 agent's instructions or saved files; the platform does not require a particular
 report layout. Have the agent
 include its report in that reply, not just a saved-file path. Failed or empty
-runs are not emailed. Delivery state is visible in the Schedules tab and at
+runs are not emailed. Delivery state is visible at
 `GET /v1/agents/{id}/schedule-deliveries`. Delivery waits durably for the run to
 finish and retries transient mail errors. SES delivery is at least once: a lost
 send acknowledgement can cause a duplicate. The email recipient is configured
-by the owner through the API or console, not by the agent's scheduling tool.
-Use your sign-in email or a verified recipient from Billing → email alerts.
+by the owner through the API, not by the agent's scheduling tool. Use your
+sign-in email or a verified recipient.
 Operator-configured tenants can use other recipients. Suppressed addresses are
 refused, and recipient eligibility is checked again before each delivery.
 

@@ -41,8 +41,10 @@ agents over HTTP. See `docs/guides/channels.md` and the Channels section of `v2/
     `auth: runtime` get it as a signed claim; webhook tools get it as a body field.
 - **SDK:** `camel.channels.create | list | get | update | delete | pair | events | test` and
   `camel.channels.http(id).send | stream`.
-- **Console:** a new Channels page. Add a Telegram, Slack, HTTP or email channel, pick a definition and a scope, and
-  set access. It also has a live test panel and the event log.
+- **Console:** open **Integrations → Channels** and choose **Add channel** to add a Telegram, Slack, Email or HTTP
+  channel, pick a definition (shown as an agent) under **Answers with**, set the scope under **Conversations** and
+  set access under **Who can use it**. It also has a live test panel (**Send a test message**) and the event log
+  (**Activity**).
 
 #### Config changes
 

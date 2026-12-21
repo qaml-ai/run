@@ -1453,8 +1453,8 @@ with `model_error` and is never executed. Stateless runs fail on the first empty
     agent's history endpoint or use hosted MCP `get_run` followed by `get_history`. Match messages by
     `runId` and tool results by `toolCallId`.
   - For a replayable run, `?include=replayPoints` or `get_run` with `include: "replayPoints"` lists the
-    one-based turns. Link to `/console/agents/{agentId}/runs?run={runId}&turn={turn}`. Each round of
-    parallel tool calls belongs to one turn. Without a turn the sheet opens at the latest decision.
+    one-based turns. Link to `/console/sessions/{agentId}/runs?run={runId}` to open the run. Each
+    round of parallel tool calls belongs to one turn.
     In eval results (`eval_run_get`), `source.turn` is the start. A recorded trial's `replay.lastTurn`
     is the last turn attempted, and `replay.divergence.turn` identifies a mismatch. Both are absolute
     turn numbers in the source run. When a tool call fails a `tool_call` check, the grader result's

@@ -7,7 +7,7 @@
   thread gets a neutral line without the link. Only that person may press them, and their own messages wait behind
   the sign-in instead of cancelling it.
 - Telegram sends the card to the person's private chat with the bot. Email never carries the page (a thread can have
-  several participants): it says to finish the request in the console or the API.
+  several participants): answer the request with `POST /v2/agents/:id/inputs/:inputId`.
 - The link is shown only for an `https` URL, is never written to the channel's event log, and is dropped from the
   delivery queue once sent, failed, or no longer needed.
 - Core: adapters may declare `capabilities.privateSend` and implement `sendPrivate` (addressed to the user, never the

@@ -15,12 +15,13 @@ One channel is one app in one workspace. For a second workspace, or a second bot
 
 ## Setup
 
-The console's **Channels** page walks through this as a checklist ("Finish setup in Slack"), ticking each step from
+In the console, **Integrations → Channels** walks through this as a checklist ("Finish setup in Slack"), ticking each step from
 what the channel has seen. The same steps with the API:
 
-1. **Create the channel.** In the console, add a Slack channel and pick a definition (or copy an agent's setup into a
-   new definition). Answering as an agent you already have (`"agent": "<id or key>"` instead of `definition`) is
-   API-only. With the API:
+1. **Create the channel.** In **Integrations → Channels**, choose **Add channel**, then under
+   **Where do messages come from?** select **Slack**. Under **Answers with**, pick a definition (shown as an agent),
+   or pick a session to copy its setup into a new definition. Answering as an agent you already have
+   (`"agent": "<id or key>"` instead of `definition`) is API-only. With the API:
 
    ```sh
    curl -H "Authorization: Bearer $CAMELRUN_API_KEY" -H 'Content-Type: application/json' \
@@ -176,7 +177,7 @@ couldn't be read" (`setup.permissionsUnknown`).
 - **Questions and approvals.** Tools that need approval (MCP tool approvals included) show **Approve** / **Deny**
   Block Kit buttons. `ask_human` with options shows one button per option (up to 10); a question without options, and
   an MCP form elicitation, is posted as text with no buttons. A reply in the thread that mentions the bot (`yes`, `no`,
-  or the answer) works too, except for an MCP form elicitation, which needs an object: answer it in the console or with
+  or the answer) works too, except for an MCP form elicitation, which needs an object: answer it with
   `POST /v2/agents/:id/inputs/:inputId` (a text reply gets "That request could not be answered (invalid_approval)").
   The message is edited to say who answered. Who may answer: [Approvals and
   questions](channels.md#approvals-and-questions).
@@ -192,7 +193,7 @@ couldn't be read" (`setup.permissionsUnknown`).
   cancelled. If Slack can't show the card there (the person or the bot isn't in the channel), it goes to their DM with
   the bot; if that fails too, the thread is told so, with a **Cancel** button and still without the link. Ephemeral
   cards are not saved by Slack: they disappear on reload and don't show on the person's other devices; if it is gone,
-  answer in the console or with `POST /v2/agents/:id/inputs/:inputId`. Only an `https` page is shown; the link is
+  answer with `POST /v2/agents/:id/inputs/:inputId`. Only an `https` page is shown; the link is
   never written to the event log, nor kept in the channel's delivery queue once sent.
 - **Proactive messages.** The agent posts to a thread, a known conversation or a new thread with
   `send_channel_message` (default 100 a day).

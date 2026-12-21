@@ -48,7 +48,8 @@ If the person already has a v2 tenant, the v1 account merges into it; otherwise 
 created. A sign-in that matches an excluded v1 account gets nothing, and a new tenant for it gets no starter or infra
 credit. Excluded and operator accounts never show a notice.
 
-"Link a previous camelRun account" (console Settings) signs in with the other provider while signed in. The ingress
+"Link a previous camelRun account" (in **Settings → Account**, choose **Link it** on the
+**Previous account** row) signs in with the other provider while signed in. The ingress
 seals the signed-in tenant into the OAuth state, checks the session again at the callback, and calls
 `/v2/admin/console/v1-link`, which runs the same claim into that tenant. It does not change the console session or add
 a sign-in method.
@@ -64,7 +65,8 @@ The flow is off unless `V1_MIGRATION` is `claim` (production ships `off`). The a
 - Definitions (slug = the v1 name, lowercased), created only when absent. A v1 model maps only to the same provider and
   id in the v2 catalog (v1 `google/` is v2 `gemini/`; `camelrun/default` or none is the platform default). A model with
   no equivalent keeps the definition without a model and with `modelNeedsChoosing: "<v1 provider/id>"`; creating an
-  agent from it without a model is refused with `409 model_required`, and the console shows "Model needs choosing".
+  agent from it without a model is refused with `409 model_required`, and the console shows "Pick a model" for
+  that definition in the **Agents** list and on its page.
 - Live general agents (key = the v1 key), created only when absent, so an agent the person already made in v2 with the
   same key is kept. Agents whose model has no equivalent wait and are listed in the notice.
 - Builtins: `web_fetch`, `web_search`, `delegate`, `ask_user` (as `human`), and `fileTools`/`codeMode` as `files` and
