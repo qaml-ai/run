@@ -6,9 +6,24 @@ import { isParkingCustomTool } from "../worker/src/lib/codemode-park-policy.ts";
 import {
   applyCodemodeCallers,
   DIRECT_MODEL_TOOL_NAMES,
+  directCustomToolNames,
   filterEnabledToolEntries,
   normalizeCheckpointRef,
 } from "../worker/src/pi/workflow-guards.ts";
+
+test("workflow steps select the custom handler even when a coding tool was installed first", () => {
+  const tools = ["bash", "read", "write", "edit"].map(name => ({ name, client: true }));
+  const coding = tools.map(tool => ({ extension: { name: "coding-tools" }, tool }));
+  const custom = tools.map(tool => ({ extension: { name: "camelrun-custom-and-web" }, tool }));
+  assert.deepEqual(filterEnabledToolEntries([...coding, ...custom], {
+    tools, builtins: ["files", "bash"], mcpServers: [],
+  }), custom);
+});
+
+test("a duplicate parking tool cannot make a synchronous webhook directly callable", () => {
+  const tools = [{ name: "lookup", url: "https://example.org" }, { name: "lookup", client: true }];
+  assert.deepEqual([...directCustomToolNames({ tools })], []);
+});
 
 test("filterEnabledToolEntries registers only the builtin tools listed in builtinTools", () => {
   const registered = [

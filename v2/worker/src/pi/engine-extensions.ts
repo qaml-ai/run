@@ -53,8 +53,7 @@ import { readySandboxEnvironment } from "../camelfs/environments.ts";
 import type { VmEnvironment } from "../camelfs/container-do.ts";
 import { executeAsyncWebhookTool, executeClientTool, executeWebSocketTool, type ClientToolInputs, type ParkMarker } from "./custom-tool-parks.ts";
 import { signToolCallbackToken, toolCallbackUrl } from "../tool-identity.ts";
-import { isParkingCustomTool } from "../lib/codemode-park-policy.ts";
-import { applyCodemodeCallers, filterEnabledToolEntries } from "./workflow-guards.ts";
+import { applyCodemodeCallers, directCustomToolNames, filterEnabledToolEntries } from "./workflow-guards.ts";
 import { resolveSearchPlan, webSearch } from "./web/search.ts";
 import { fetchGlobals } from "./codemode-bytes.ts";
 import { createFileWriter, writeRepoCommit } from "./write-repo.ts";
@@ -507,7 +506,7 @@ export const RUN_WORKFLOW_PARAMETERS = obj(
 );
 
 export function buildCustomAndWebExtension(t: Engine, cfg: AgentConfig): Extension {
-  const tools: ToolRegistration[] = [];
+  const web: ToolRegistration[] = [];
 
   async function options(tool: WebTool, callId: string, signal?: AbortSignal): Promise<WebOptions> {
     const config = t.host.getConfig();
@@ -526,14 +525,14 @@ export function buildCustomAndWebExtension(t: Engine, cfg: AgentConfig): Extensi
   }
 
   const textResult = (result: unknown) => ({ output: [{ type: "text" as const, text: JSON.stringify(result) }] });
-  tools.push(defineTool({
+  web.push(defineTool({
     name: "web_extract",
     description: webDescription("web_extract"),
     parameters: webParameters.web_extract,
     execute: async (args, api, context) => textResult(await webExtract(args, await options("web_extract", api.callId, context.abortSignal))),
   }) as ToolRegistration);
 
-  tools.push(defineTool({
+  web.push(defineTool({
     name: "web_screenshot",
     description: webDescription("web_screenshot"),
     parameters: webParameters.web_screenshot,
@@ -560,7 +559,7 @@ export function buildCustomAndWebExtension(t: Engine, cfg: AgentConfig): Extensi
     },
   }) as ToolRegistration);
 
-  tools.push(
+  web.push(
     defineTool({
       name: "web_fetch",
       description: [webDescription("web_fetch"), webToolsNote(cfg.webTools?.fetch)].filter(Boolean).join(" "),
@@ -578,7 +577,7 @@ export function buildCustomAndWebExtension(t: Engine, cfg: AgentConfig): Extensi
     }) as ToolRegistration,
   );
 
-  tools.push(
+  web.push(
     defineTool({
       name: "web_search",
       description: [webDescription("web_search"), webToolsNote(cfg.webTools?.search)].filter(Boolean).join(" "),
@@ -657,9 +656,12 @@ export function buildCustomAndWebExtension(t: Engine, cfg: AgentConfig): Extensi
     signalKey: (inputId) => HumanInputSignal.key(inputId),
   });
   const cancelClientInput = (inputId: string) => handleInputCancelled(t, inputId);
-  for (const custom of cfg.tools ?? []) {
-    const spec = custom;
-    tools.push(
+  // V2-L86: Pi validates the entire extension before enabled-tool filtering.
+  // Match the first declaration used by approval and workflow dispatch.
+  const custom = new Map<string, ToolRegistration>();
+  for (const spec of cfg.tools ?? []) {
+    if (custom.has(spec.name)) continue;
+    custom.set(spec.name,
       defineTool({
         structuredOutputSchema: unknown(),
         name: spec.name,
@@ -730,7 +732,7 @@ export function buildCustomAndWebExtension(t: Engine, cfg: AgentConfig): Extensi
     );
   }
 
-  tools.push(
+  const workflows: ToolRegistration[] = [
     defineTool({
       structuredOutputSchema: unknown(),
       name: "run_workflow",
@@ -786,11 +788,12 @@ export function buildCustomAndWebExtension(t: Engine, cfg: AgentConfig): Extensi
         return structuredToolResult(res);
       },
     }) as unknown as ToolRegistration,
-  );
+  ];
 
+  const unclaimed = (tool: ToolRegistration) => !custom.has(tool.name);
   return defineExtension({
     name: "camelrun-custom-and-web",
-    tools,
+    tools: [...web.filter(unclaimed), ...custom.values(), ...workflows.filter(unclaimed)],
   });
 }
 
@@ -1586,8 +1589,7 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
   // The web tools' descriptions name their domain lists: a change to those reinstalls the extension too.
   const customFp = JSON.stringify([cfg.tools ?? [], cfg.webTools ?? null]);
   if (customFp !== t.installedCustomFingerprint || !snap.extension("camelrun-custom-and-web")) {
-    const directCustomTools = new Set((cfg.tools ?? []).filter(isParkingCustomTool).map((c) => c.name));
-    t.registry.install(applyCodemodeCallers(buildCustomAndWebExtension(t, cfg), directCustomTools));
+    t.registry.install(applyCodemodeCallers(buildCustomAndWebExtension(t, cfg), directCustomToolNames(cfg)));
     t.installedCustomFingerprint = customFp;
   }
 

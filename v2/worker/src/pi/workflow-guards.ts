@@ -69,6 +69,17 @@ export function applyCodemodeCallers(ext: Extension, extraDirectToolNames?: Read
   };
 }
 
+export function directCustomToolNames(cfg: Pick<AgentConfig, "tools">): Set<string> {
+  const seen = new Set<string>();
+  const direct = new Set<string>();
+  for (const tool of cfg.tools ?? []) {
+    if (seen.has(tool.name)) continue;
+    seen.add(tool.name);
+    if (isParkingCustomTool(tool)) direct.add(tool.name);
+  }
+  return direct;
+}
+
 export const FILES_TOOL_NAMES = new Set([
   "read",
   "write",
@@ -107,15 +118,17 @@ export function filterEnabledToolEntries<
   const builtin = (name: string) => !onlyBuiltins || onlyBuiltins.has(name);
   const baseEnabled = registeredTools.filter(
     ({ extension, tool: { name } }) => {
+      if (name === "codemode" || name === TOOL_SEARCH_TOOL_NAME) return false;
+      // Pi composes by name, but workflow steps take the first enabled entry.
+      if (customNames.has(name) && extension.name !== "camelrun-mcp") {
+        return extension.name === "camelrun-custom-and-web";
+      }
       if (extension.name === "camelrun-telemetry") return builtins.has("telemetry") && builtin(name);
       if (name === "apply_patch" && extension.name === "coding-tools") {
-        return !customNames.has(name) && builtins.has("files") &&
+        return builtins.has("files") &&
           (model ? model.applyPatch && (builtin(name) || builtin("edit")) : builtin(name));
       }
-      return name !== "codemode" &&
-      name !== TOOL_SEARCH_TOOL_NAME &&
-      (customNames.has(name) ||
-        (extension.name === "camelrun-mcp" && hasMcp) ||
+      return ((extension.name === "camelrun-mcp" && hasMcp) ||
         ((name === "read_skill" || name === "search_skills") && hasSkills) ||
         // Every agent of an adapter channel can post on its channel (worker/src/channels/agent-tool.ts).
         (extension.name === "camelrun-channel" && Boolean(cfg.channel)) ||
@@ -131,7 +144,7 @@ export function filterEnabledToolEntries<
     builtins.has("codemode") || hasCallableTools
       ? registeredTools.find(({ tool: { name } }) => name === "codemode")
       : undefined;
-  const directCustomNames = new Set((cfg.tools ?? []).filter(isParkingCustomTool).map((t) => t.name));
+  const directCustomNames = directCustomToolNames(cfg);
   const isModelCallable = (tool: { name: string; callers?: readonly ("model" | "tools")[] }) =>
     tool.callers ? tool.callers.includes("model") : DIRECT_MODEL_TOOL_NAMES.has(tool.name) || directCustomNames.has(tool.name);
   const hasDeferredTools = baseEnabled.some(({ tool }) => tool.deferred === true && isModelCallable(tool));

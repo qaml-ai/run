@@ -92,3 +92,4 @@ ledger remains in `docs/design/camel-fs-v0-limitations.md`.
 | V2-L83 | 2026-12-16 | After V2-L81, channel sends returned their routing fields to codemode without the queue receipt that Telegram and email turns echoed. | Include the same receipt in the structured result and text output. |
 | V2-L84 | 2026-12-16 | Hosted MCP clients had no task ID for scheduled workflows. | List workflows by agent and include the latest handle on workflow schedules. |
 | V2-L85 | 2026-12-17 | Run timestamps include admission waits and pauses. Some slot holders have no run, and cancellation can remove a queued run without an admission event. | Preserve the intervals from TenantDO leases, its admission queue and the shared limit for v3 slot history. |
+| V2-L86 | 2026-12-21 | A custom web_fetch or another repeated name in camelrun-custom-and-web stopped Pi before the first model call. | Register the first custom declaration once and omit same-name built-ins. |
