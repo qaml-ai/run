@@ -161,14 +161,31 @@ export async function acquireSlot(
 /**
  * Extends an admitted run's concurrency lease. The 600 s TTL used to be the whole budget: a run
  * past 10 minutes stopped counting towards concurrency_limit and the /ops busy count exactly when
- * it was expensive. Renewal never re-checks the limit (the run was admitted; refusing now would
- * not stop it) and re-inserts a lease the pruner already dropped.
+ * it was expensive. An active lease renews without re-checking the limit. A lease the pruner has
+ * already dropped is a new slot claim: it obeys the limit and FIFO queue, so a late renewal cannot
+ * push busy agents over the concurrency limit after the slot was reassigned.
  */
 export async function renewSlot(t: Tenant, runId: string, agentId: string, ttlMs = 600_000): Promise<{ expiresAt: number }> {
   ensureSql(t);
   const now = Date.now();
   const tomb = t.ctx.storage.kv.get<number>(`slot_released:${runId}`);
   if (tomb !== undefined && tomb > now) return { expiresAt: now }; // released: a late renew must not resurrect it
+  pruneExpiredLeases(t, now);
+  const existingRunLease = t.ctx.storage.sql
+    .exec<{ run_id: string }>(`SELECT run_id FROM active_leases WHERE run_id = ?1 LIMIT 1`, runId)
+    .toArray();
+  if (existingRunLease.length === 0) {
+    const existingAgentLease = t.ctx.storage.sql
+      .exec<{ run_id: string }>(`SELECT run_id FROM active_leases WHERE agent_id = ?1 LIMIT 1`, agentId)
+      .toArray();
+    const profile = readProfileOrNull(t);
+    const limit = profile?.concurrencyLimit ?? 25;
+    const currentActive = countBusyAgentsUnprunedSync(t);
+    const head = admissionHeadSync(t, now);
+    if (existingAgentLease.length === 0 && (currentActive >= limit || head)) {
+      throw new ApiError(429, "concurrency_limit_exceeded", `Busy agent concurrency limit reached (${currentActive}/${limit})`);
+    }
+  }
   const expiresAt = now + Math.min(Math.max(ttlMs, 0), MAX_SLOT_RENEW_TTL_MS);
   upsertActiveLeaseSync(t, runId, agentId, now, expiresAt);
   return { expiresAt };
