@@ -14,7 +14,8 @@ import { type RunCredentials } from "./agent-run-start.ts";
 import { assertTenantScope } from "./auth.ts";
 import { codingTaskExtras, startCodingTask } from "./coding-tasks.ts";
 import { lazy } from "./lib/lazy.ts";
-import { MAX_WAIT_SECONDS, parseTaskId, resolveWaitMs, waitSecondsSchema } from "./run-poll.ts";
+import { withTraceparent } from "./lib/traceparent.ts";
+import { MAX_WAIT_SECONDS, traceparentField, parseTaskId, resolveWaitMs, waitSecondsSchema } from "./run-poll.ts";
 import { normalizeSandboxInput } from "./lib/agent-policy.ts";
 import {
   codingTaskView,
@@ -133,6 +134,7 @@ const WRITE_OPEN_ANN: ToolAnn = { readOnlyHint: false, destructiveHint: false, o
 
 const codingToolSchemas = lazy(() => ({
   delegateTask: z.object({
+    traceparent: traceparentField,
     repo: z.string().min(1).describe("GitHub repository: owner/name or https://github.com/owner/name"),
     task: z.string().min(1).max(100_000).optional().describe("What to do, as you would tell an engineer (the issue, the bug, the acceptance criteria)"),
     prompt: z.string().min(1).max(100_000).optional().describe("Alias for task"),
@@ -191,11 +193,11 @@ export function registerCodingTools(d: CodingToolDeps): void {
     WRITE_OPEN_ANN,
     async (args, extra) => {
       if (d.auth.kind !== "oauth") assertTenantScope(d.auth, "agent:run");
-      const { wait, waitSeconds, ...taskInput } = args;
-      const started = await startCodingTask({
+      const { wait, waitSeconds, traceparent, ...taskInput } = args;
+      const started = await withTraceparent(traceparent, () => startCodingTask({
         env: d.env, ctx: d.ctx, auth: d.auth, runCreds: d.runCreds,
         tenantStub: d.tenantStub, publicOrigin: d.publicOrigin, upsertAgent: d.upsertAgent,
-      }, taskInput);
+      }, taskInput));
       const extras = codingTaskExtras(started);
       const summary = await d.followRun(
         getAgentStub(d.env, started.agentId),

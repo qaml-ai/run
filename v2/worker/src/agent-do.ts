@@ -246,7 +246,7 @@ export class AgentDO extends DurableObject<Env> {
   notifyCompatWatchers(): Promise<number> { return events.notifyCompatWatchers(agent(this)); }
   warm(persist = false): Promise<{ configured: boolean }> { return lifecycle.warm(agent(this), persist); }
   startSessionRun(body: StartRunInput, hints: StartRunHints | undefined, sessionBudgetUsd: number): Promise<RunRecord> { return runs.startSessionRun(agent(this), body, hints, sessionBudgetUsd); }
-  respondToToolCall(toolCallId: string, expect: "client_result" | "approval", body: { approved?: boolean; answer?: unknown; wait?: boolean; message?: string } | null, budgetUsd?: number | null): Promise<{ ok: true; run: RunRecord } | { ok: false; reason: "not_waiting" | "not_client" | "no_confirmation" | "refused" }> { return runs.respondToToolCall(agent(this), toolCallId, expect, body, budgetUsd); }
+  respondToToolCall(toolCallId: string, expect: "client_result" | "approval", body: { approved?: boolean; answer?: unknown; wait?: boolean; message?: string } | null, budgetUsd?: number | null, traceParent?: StartRunHints["traceParent"]): Promise<{ ok: true; run: RunRecord } | { ok: false; reason: "not_waiting" | "not_client" | "no_confirmation" | "refused" }> { return runs.respondToToolCall(agent(this), toolCallId, expect, body, budgetUsd, traceParent); }
   startRun(body: StartRunInput, hints?: StartRunHints, sessionBudgetUsd?: number): Promise<RunRecord> { return runs.startRun(agent(this), body, hints, sessionBudgetUsd); }
   startDelegatedRun(body: StartRunInput, parent: { agentId: string; taskId: number; tenantId: string }): Promise<RunRecord> { return runs.startDelegatedRun(agent(this), body, parent); }
   waitForChildRun(runId: string) { this.ensureSql(); return runs.waitForRunSettlement(agent(this), runId); }
@@ -331,7 +331,7 @@ export class AgentDO extends DurableObject<Env> {
   forkAgent(body?: Parameters<typeof history.forkAgent>[1]): ReturnType<typeof history.forkAgent> { return history.forkAgent(agent(this), body); }
   // A separate RPC makes an older, deferred AgentDO fail closed instead of ignoring an extra argument.
   forkSessionWithoutCredentials(body?: Parameters<typeof history.forkAgent>[1]) { return history.forkAgent(agent(this), body, true); }
-  respondToInput(inputId: string, body?: { approved?: boolean; answer?: unknown; wait?: boolean; actor?: string; message?: string }, trustedResponder = false, onBehalfOf?: string): Promise<RunRecord> { return runs.respondToInput(agent(this), inputId, body, trustedResponder, onBehalfOf); }
+  respondToInput(inputId: string, body?: { approved?: boolean; answer?: unknown; wait?: boolean; actor?: string; message?: string }, trustedResponder = false, onBehalfOf?: string, traceParent?: StartRunHints["traceParent"]): Promise<RunRecord> { return runs.respondToInput(agent(this), inputId, body, trustedResponder, onBehalfOf, undefined, traceParent); }
   listSchedules(): Promise<{ schedules: ScheduleRecord[] }> { return schedules.listSchedules(agent(this)); }
   createSchedule(body: Parameters<typeof schedules.createSchedule>[1]): Promise<ScheduleRecord> { return schedules.createSchedule(agent(this), body); }
   createWorkflowSchedule(body: schedules.ScheduleBody, runner: NonNullable<workflows.RunWorkflowBody["runnerAuth"]>): Promise<ScheduleRecord> {

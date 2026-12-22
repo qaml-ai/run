@@ -113,6 +113,22 @@ Use `[]` to exclude both helpers and all other tools governed by the list, or `n
 
 Errors are `CamelRunError` with the API's `code` and the HTTP `status`.
 
+## Continuing a trace
+
+Pass a W3C version 00 `traceparent` to `agent.run`, `submit`, `steer` or `stream`. The SDK sends it as a header
+on the initial submission. For example, call `await agent.run("Check this order", { traceparent })` with the
+value from your tracer. For the initial prompt on an upsert, use `client.agents.upsert(key, { prompt }, { traceparent })`.
+HTTP channels take `{ text, traceparent }` on `send` and `stream`.
+
+The v3 client takes the same options as a final argument, for example
+`await client.runs.start(session, { prompt }, { traceparent })`. This also works with `sessions.create` and `sessions.send`.
+Pass `{ traceparent }` last on `agent.answerInput` or v3 `client.sessions.answerInput` for a background
+tool result that starts a new run. A paused run keeps its original trace when resumed.
+
+With OTLP export enabled, the run's `invoke_agent` span is a child of the supplied parent. An invalid or
+missing header starts a fresh trace. The run keeps its trace and root span IDs across restarts. Each exported
+run span carries the agent or session ID in `gen_ai.conversation.id`.
+
 ## Verifying webhooks
 
 ```ts

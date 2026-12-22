@@ -2,6 +2,12 @@ openapi: 3.1.0
 info:
   title: camelRun OpenTelemetry export
   version: '2'
+  description: |
+    Manage OTLP/HTTP destinations with an admin API key or camelrun otel get, set, test and delete.
+    On POST /v2/agents/{idOrKey}/runs or PUT /v2/agents/{key} with a prompt, send the optional
+    W3C version 00 traceparent header to parent invoke_agent under the caller's span. A missing
+    or invalid header starts a fresh trace. Run trace and root span IDs persist across restarts.
+    Each run span carries the agent ID in gen_ai.conversation.id.
 servers:
   - url: https://run.camelai.com
 security:

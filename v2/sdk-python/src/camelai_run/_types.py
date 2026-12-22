@@ -63,6 +63,30 @@ class Model(TypedDict, total=False):
     unavailableReason: str
 
 
+class OtelExportStatus(TypedDict):
+    pending: int
+    failed: int
+    dropped: int
+    lastError: Optional[str]
+    lastSuccessAt: Optional[int]
+
+
+class OtelExportTest(TypedDict, total=False):
+    ok: bool
+    error: str
+
+
+class OtelExportView(TypedDict, total=False):
+    """An account destination or an agent override. The server masks all header values."""
+
+    agentId: Optional[str]
+    configured: bool
+    endpoint: Optional[str]
+    headers: Dict[str, str]
+    status: OtelExportStatus
+    test: OtelExportTest
+
+
 # ---- Agents ---------------------------------------------------------------------------------
 
 
@@ -92,6 +116,7 @@ class McpServerConfig(TypedDict, total=False):
 class AgentConfig(TypedDict, total=False):
     """The body of ``PUT /v2/agents/:key`` (camelCase, as on the wire)."""
 
+    prompt: str
     model: str
     instructions: str
     definition: str

@@ -1,6 +1,7 @@
 import { AgentHandle, buildQuery, sleep, unwrapArray, waitForAgentDeletion, type AgentTransport } from "./agent.ts";
 import { isLocalTool, toWireToolDefinition } from "./tools.ts";
 import { createChannelsApi } from "./channels.ts";
+import { otelRequestError, otelView, traceHeaders } from "./trace.ts";
 import { verifyWebhook } from "./webhooks.ts";
 import {
   CamelRunError, type AccountSettings, type AccountSettingsPatch, type AddCreditsInput, type AgentConfig, type AgentDeleteOptions, type AgentDeletion, type AgentDefinition, type AgentListPage, type AgentSummary, type ByteStreamLike, type ListAgentsOptions,
@@ -12,7 +13,7 @@ import {
   type RepoLeaseRefResult, type RepoPutFile, type RepoReadResult, type RepoSyncFileEntry, type RepoSyncOptions, type RepoSyncResult, type RepoTokenCreateInput, type RepoTokenCreated, type RepoTokenRevokeResult, type RepoTokenSummary, type RepoUpdateRefInput, type RepoUpdateRefResult,
   type RepoWriteInput, type RepoWriteResult, type ResponseLike, type RunRecord, type SkillRecord, type SkillSummary, type SkillUpsertInput, type SpeechInput,
   type SpeechResult, type StatelessRunOptions, type SwarmCreateInput, type SwarmDetail, type SwarmGetItemOptions, type SwarmGetOptions, type SwarmIndexEntry, type SwarmItemRecord, type SwarmListOptions, type SwarmSummary, type SwarmWaitOptions, type TenantInfo, type TranscribeInput,
-  type TranscriptionResult, type UpsertOptions, type WebhookEndpoint, type WebhookTestResult, type WebhookUpdateInput, type WebSocketConstructorLike,
+  type TraceOptions, type TranscriptionResult, type UpsertOptions, type WebhookEndpoint, type WebhookTestResult, type WebhookUpdateInput, type WebSocketConstructorLike,
 } from "./types.ts";
 
 export const DEFAULT_BASE_URL = "https://run.camelai.com";
@@ -459,12 +460,12 @@ export class CamelRun {
   }
 
   readonly agents = {
-    upsert: async (key: string, config: AgentConfig, options?: UpsertOptions): Promise<AgentHandle> => {
+    upsert: async (key: string, config: AgentConfig & { prompt?: string }, options?: UpsertOptions & TraceOptions): Promise<AgentHandle> => {
       const localTools = (config.tools ?? []).filter(isLocalTool);
       const wireTools = config.tools?.map(toWireToolDefinition);
       const summary = await this.requestJson<AgentSummary>(
         "PUT", `/v2/agents/${encodeURIComponent(key)}`, { ...config, ...(wireTools ? { tools: wireTools } : {}) },
-        options?.createOnly ? { headers: { "If-None-Match": "*" } } : undefined,
+        { headers: { ...traceHeaders(options?.traceparent), ...(options?.createOnly && { "If-None-Match": "*" }) } },
       );
       const handle = this.registerHandle(summary, localTools);
       if (localTools.length > 0) {
@@ -558,16 +559,21 @@ export class CamelRun {
     requestRaw: (method, path, init) => this.requestRaw(method, path, init),
   });
 
+  private async otelRequest(method: "GET" | "PUT" | "DELETE" | "POST", agentId?: string, input?: OtelExportInput): Promise<OtelExportView> {
+    const path = method === "POST" ? "/v2/otel/test" : "/v2/otel";
+    try {
+      return otelView(await this.requestJson(method, path + buildQuery({ agentId }), input));
+    } catch (error) {
+      throw otelRequestError(error);
+    }
+  }
+
   /** Manage OTLP/HTTP trace export for the account or a single agent override. Requires admin. */
   readonly otel = {
-    get: (agentId?: string): Promise<OtelExportView> =>
-      this.requestJson("GET", `/v2/otel${buildQuery({ agentId })}`),
-    set: (input: OtelExportInput, agentId?: string): Promise<OtelExportView> =>
-      this.requestJson("PUT", `/v2/otel${buildQuery({ agentId })}`, input),
-    delete: (agentId?: string): Promise<OtelExportView> =>
-      this.requestJson("DELETE", `/v2/otel${buildQuery({ agentId })}`),
-    test: (agentId?: string): Promise<OtelExportView> =>
-      this.requestJson("POST", `/v2/otel/test${buildQuery({ agentId })}`),
+    get: (agentId?: string) => this.otelRequest("GET", agentId),
+    set: (input: OtelExportInput, agentId?: string) => this.otelRequest("PUT", agentId, input),
+    delete: (agentId?: string) => this.otelRequest("DELETE", agentId),
+    test: (agentId?: string) => this.otelRequest("POST", agentId),
   };
 
   readonly webhooks = {

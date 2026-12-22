@@ -1,3 +1,4 @@
+import { requestTraceParent, withTraceparent } from "./lib/traceparent.ts";
 import { v3Routes, type V3Operation } from "./v3-routes.ts";
 import { experiment } from "./experiments.ts";
 import { normalizeHostedOrigin } from "../../shared/public-hosts.ts";
@@ -1457,6 +1458,7 @@ export async function upsertKeyedAgent(
               ...(opts.initialRunSpendLimitUsd !== undefined ? { spendLimitUsd: opts.initialRunSpendLimitUsd } : {}),
             },
             hints: {
+              traceParent: requestTraceParent(),
               origin: params.origin,
               runId: preacquireRunId,
               ...(input.whileRunning !== "steer" && input.wait !== false && admission !== "reject" ? { waitForQueued: true } : {}),
@@ -1887,7 +1889,7 @@ app.post("/v2/agents/:idOrKey/inputs/:inputId", agentRoute("input", async (c, { 
     throw new ApiError(403, "forbidden", "A tenant credential is required to set the input actor");
   }
   try {
-    return c.json(publicRunRecord(await stub.respondToInput(inputId, body, auth.kind === "tenant")));
+    return c.json(publicRunRecord(await stub.respondToInput(inputId, body, auth.kind === "tenant", undefined, requestTraceParent())));
   } catch (err) {
     if (extractApiError(err)?.code !== "input_not_found") throw err;
     try {
@@ -3253,7 +3255,7 @@ export default {
       return import("./compat/agentcore/routes.ts").then(({ handleAgentCore }) =>
         handleAgentCore(request, env, ctx, (req, e, c) => app.fetch(req, e, c)) ?? app.fetch(request, env, ctx));
     }
-    return app.fetch(request, env, ctx);
+    return withTraceparent(request.headers.get("traceparent"), () => app.fetch(request, env, ctx));
   },
   /** Email channels: Cloudflare Email Routing hands each message for a channel address to this handler. */
   async email(message: ForwardableEmailMessage, env: Env, _ctx: ExecutionContext): Promise<void> {

@@ -608,6 +608,13 @@ for (const operationId of Object.keys(v3Routes) as V3Operation[]) {
   for (const [name, schema] of Object.entries(query ?? {})) parameters.push({ in: "query", name, schema });
   if (operationId === "put_credential") parameters.push({ in: "header", name: "If-None-Match", schema: { const: "*" }, description: "Create only." });
   if (operationId === "create_session") parameters.push({ in: "header", name: "Idempotency-Key", schema: text });
+  if (["create_session", "send_message", "start_run", "answer_input"].includes(operationId)) {
+    parameters.push({
+      in: "header", name: "traceparent", schema: text,
+      description: "W3C version 00 context for a new session run. Missing or invalid values start a fresh trace.",
+      example: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+    });
+  }
   const response = content(success);
   if (operationId === "list_events") {
     parameters.push({ in: "header", name: "Last-Event-ID", schema: { ...int, minimum: 0 }, description: "Overrides after for SSE." });

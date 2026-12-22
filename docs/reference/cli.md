@@ -2,6 +2,8 @@
 
 For the current CLI, see the [package guide](../../packages/cli/README.md)
 and the [v3 MCP tool and command table](../v3/cli-parity.md).
+Use [`camelrun otel get|set|test|delete`](../../packages/cli/README.md#opentelemetry)
+to manage trace export and `--traceparent` to continue a W3C trace when starting a run.
 
 > **Retired v1 API.** This page documents the v1 API (`/v1`) and v1 SDKs, retired on 2026-11-21; production answers `410 V1_OPERATION_RETIRED`. For v2 see the [quickstart](../quickstart.md), [concepts](../concepts.md) and the [v2 API reference](../../v2/docs/API_V2.md).
 >

@@ -1,3 +1,4 @@
+import { requestTraceParent } from "./lib/traceparent.ts";
 import { getAgentStub } from "./agent/shared.ts";
 import { randomId } from "./crypto.ts";
 import { restoreVerifySpec, verifyHasRedactedValue } from "./lib/redact.ts";
@@ -158,6 +159,7 @@ export async function startPreparedRun(
 
   try {
     return await start!(getAgentStub(env, prep.agentId), {
+      traceParent: requestTraceParent(),
       ...(prep.origin && { origin: prep.origin }),
       runId: preacquireRunId,
       preacquiredSlot: Boolean(prep.slotAcquired),

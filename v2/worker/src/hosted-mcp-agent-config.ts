@@ -50,7 +50,7 @@ import { isPreNativeBindingRejection, type EgressSecretBinding } from "./lib/egr
 import { resolveUpsertLanguage } from "./lib/language.ts";
 import { sandboxBuildSpec } from "./lib/sandbox-env.ts";
 import { assertModelNotRetired, concreteModelId, DEFAULT_MODEL_ID } from "./model-ids.ts";
-import { MAX_RUN_REPLY_BYTES, MAX_WAIT_SECONDS, waitSecondsSchema } from "./run-poll.ts";
+import { MAX_RUN_REPLY_BYTES, MAX_WAIT_SECONDS, traceparentField, waitSecondsSchema } from "./run-poll.ts";
 import { requestsDefaultModel } from "./starter-credit.ts";
 import { getTenantStub } from "./tenant-rpc.ts";
 import type { DefinitionBinding } from "./tenant/agents.ts";
@@ -132,6 +132,7 @@ export const agentUpsertFields = {
 };
 
 export const startAgentFields = {
+  traceparent: traceparentField,
   actor: z.string().min(1).max(200).optional().describe("End-user actor ID (tenant API keys only)"),
   key: z.string().min(1).max(80).describe("Agent key"),
   message: z.string().min(1).describe("First prompt"),

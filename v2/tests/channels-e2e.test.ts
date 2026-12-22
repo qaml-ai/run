@@ -23,6 +23,7 @@ interface PlatformCall { path: string; method: string; body: any; at: number; ts
 
 test("channels: Telegram, Slack, email and http on the channel core", { timeout: 240_000, concurrency: 9 }, async t => {
   const calls: PlatformCall[] = [];
+  const roots: { traceId: string; parentSpanId?: string }[] = [];
   const toggles = { tgRateLimitNext: 0, tgDropText: "" as string, slackNoReactionScope: false, slackDeleteGone: false };
   const heldToolResponses = new Map<string, ServerResponse>();
   /** While set, Slack's users.info waits for it (the name lookup an inbound turn makes first); `seen` fires on arrival. */
@@ -51,6 +52,10 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
     else if (type.includes("x-www-form-urlencoded")) body = Object.fromEntries(new URLSearchParams(raw.toString("utf8")));
     else if (type.includes("multipart")) body = { multipart: true, size: raw.length };
 
+    if (path === "/v1/traces") {
+      roots.push(body.resourceSpans[0].scopeSpans[0].spans[0]);
+      return send(res, 200, {});
+    }
     if (path.startsWith("/hold-for-reply")) {
       const id = new URL(path, "http://stub").searchParams.get("id") ?? "default";
       heldToolResponses.set(id, res);
@@ -1546,6 +1551,21 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
     assert.deepEqual(await dropsOf(gone.id), [], "the uninstall is not a dropped message");
   });
 
+
+  await t.test("Telegram preserves a webhook parent through the durable inbox", async () => {
+    const channel = await json(await request("/v2/channels", "POST", {
+      kind: "telegram", credentials: { botToken: TG_TOKEN }, definition: "asker", access: { mode: "anyone", confirm: true },
+    }, auth), 201);
+    const endpoint = `http://127.0.0.1:${port}`;
+    await json(await request("/v2/otel", "PUT", { endpoint }, auth));
+    const traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    const inbound = await request(`/v2/channels/${channel.id}/inbound`, "POST", {
+      update_id: ++updateId, ...tgText(42, 42, "traced webhook"),
+    }, { "x-telegram-bot-api-secret-token": tgSecretOf(channel), traceparent });
+    assert.equal(inbound.status, 200);
+    const root = await waitFor("Telegram trace", () => roots.find(s => s.traceId === traceparent.split("-")[1]));
+    assert.equal(root.parentSpanId, traceparent.split("-")[2]);
+  });
 
   // Phase 3: final platform teardown check.
   await t.test("delete disconnects the platform and the inbound URL answers 404", async () => {

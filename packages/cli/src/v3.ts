@@ -258,7 +258,7 @@ export async function v3Command(argv: string[], io: Io): Promise<number> {
     throw new Error(`Usage: camelrun v3 ${usage(op)}`);
   }
   const params = Object.fromEntries(names.map((name, index) => [name, args[index]]));
-  const { query, body, idempotencyKey, cursor } = requestOptions(op, flags, args.slice(names.length));
+  const { query, body, idempotencyKey, traceparent, cursor } = requestOptions(op, flags, args.slice(names.length));
   if (op === "put_credential" && (!body?.awsRoleArn || "value" in body || "inject" in body)) {
     throw new Error("Provide --aws-role-arn. AWS role credentials do not accept value or inject.");
   }
@@ -275,7 +275,7 @@ export async function v3Command(argv: string[], io: Io): Promise<number> {
     const page = body ?? query;
     if (cursor && page[cursor] !== undefined) seen.add(String(page[cursor]));
     for (;;) {
-      const { sessionToken: _, ...result } = await client.request(op, { params, query, body, idempotencyKey });
+      const { sessionToken: _, ...result } = await client.request(op, { params, query, body, idempotencyKey, traceparent });
       if (op === "create_webhook") delete result.secret;
       if (flags.stream || flags.follow) {
         const session = params.session ?? result.sessionId;

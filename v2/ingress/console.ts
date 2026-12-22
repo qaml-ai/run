@@ -1414,7 +1414,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
 
     const forwardHeaders = new Headers();
     forwardHeaders.set("Authorization", `Bearer ${bearerToken}`);
-    for (const name of ["accept", "content-type", "last-event-id", "idempotency-key"]) {
+    for (const name of ["accept", "content-type", "last-event-id", "idempotency-key", "traceparent"]) {
       const val = request.headers.get(name);
       if (val) forwardHeaders.set(name, val);
     }

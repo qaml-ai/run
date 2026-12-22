@@ -12,6 +12,7 @@ import httpx
 from . import _base as b
 from ._base import TimeoutTypes, _BaseAgentHandle, _BaseClient, _BaseRunStream
 from ._errors import error_from_response, run_failure
+from ._otel import Otel, otel_request_error, otel_view
 from ._sse import ACTIVE_STATUSES, event_from_message, iter_sse, normalize_event
 from ._types import (
     AgentConfig,
@@ -23,6 +24,7 @@ from ._types import (
     HistoryMessage,
     HistoryPage,
     Model,
+    OtelExportView,
     RunRecord,
     SwarmDetail,
     SwarmIndexEntry,
@@ -63,6 +65,7 @@ class CamelRun(_BaseClient):
         self.runs = Runs(self)
         self.swarms = Swarms(self)
         self.decisions = Decisions(self)
+        self.otel = Otel(self._request_otel)
         self.webhooks = Webhooks(self)
 
     # ---- lifecycle ----
@@ -89,6 +92,12 @@ class CamelRun(_BaseClient):
         return cast(TenantInfo, self._request("GET", "/v2/me"))
 
     # ---- transport ----
+
+    def _request_otel(self, method: str, path: str, **options: Any) -> OtelExportView:
+        try:
+            return otel_view(self._request(method, path, **options))
+        except Exception as error:
+            raise otel_request_error(error) from None
 
     def _request(
         self,
@@ -171,6 +180,7 @@ class Agents:
         /,
         *,
         create_only: bool = False,
+        traceparent: Optional[str] = None,
         **options: Any,
     ) -> "AgentHandle":
         """``PUT /v2/agents/:key``: create or update a keyed agent.
@@ -180,7 +190,9 @@ class Agents:
         With ``create_only=True``, an existing key raises a 412 ``agent_exists`` error.
         """
         body = b.agent_body(config, options)
-        headers = {"If-None-Match": "*"} if create_only else None
+        headers = b.trace_headers(traceparent)
+        if create_only:
+            headers["If-None-Match"] = "*"
         summary = self._client._request("PUT", f"/v2/agents/{b.seg(key)}", json=body, headers=headers)
         return AgentHandle(self._client, cast(AgentSummary, summary))
 
@@ -398,6 +410,7 @@ class AgentHandle(_BaseAgentHandle):
         *,
         wait: bool = True,
         idempotency_key: Optional[str] = None,
+        traceparent: Optional[str] = None,
         while_running: Optional[WhileRunning] = None,
         output_schema: Optional[Mapping[str, Any]] = None,
         output_schema_retries: Optional[int] = None,
@@ -426,7 +439,7 @@ class AgentHandle(_BaseAgentHandle):
             browser_credentials=browser_credentials,
             verify=verify,
         )
-        run = cast(RunRecord, self._client._request("POST", f"{self._path}/runs", json=body))
+        run = cast(RunRecord, self._client._request("POST", f"{self._path}/runs", json=body, headers=b.trace_headers(traceparent)))
         if wait:
             delay = b.POLL_INITIAL_SECONDS
             while run["status"] in ACTIVE_STATUSES:
@@ -442,6 +455,7 @@ class AgentHandle(_BaseAgentHandle):
         prompt: str,
         *,
         idempotency_key: Optional[str] = None,
+        traceparent: Optional[str] = None,
         while_running: Optional[WhileRunning] = None,
         output_schema: Optional[Mapping[str, Any]] = None,
         output_schema_retries: Optional[int] = None,
@@ -465,13 +479,14 @@ class AgentHandle(_BaseAgentHandle):
             browser_credentials=browser_credentials,
             verify=verify,
         )
-        return cast(RunRecord, self._client._request("POST", f"{self._path}/runs", json=body))
+        return cast(RunRecord, self._client._request("POST", f"{self._path}/runs", json=body, headers=b.trace_headers(traceparent)))
 
     def stream(
         self,
         prompt: str,
         *,
         idempotency_key: Optional[str] = None,
+        traceparent: Optional[str] = None,
         while_running: Optional[WhileRunning] = None,
         output_schema: Optional[Mapping[str, Any]] = None,
         output_schema_retries: Optional[int] = None,
@@ -501,7 +516,7 @@ class AgentHandle(_BaseAgentHandle):
             browser_credentials=browser_credentials,
             verify=verify,
         )
-        return RunStream(self, body, throw_on_error)
+        return RunStream(self, body, throw_on_error, traceparent)
 
     def get_run(self, run_id: str) -> RunRecord:
         return cast(RunRecord, self._client._request("GET", f"{self._path}/runs/{b.seg(run_id)}"))
@@ -543,10 +558,14 @@ class AgentHandle(_BaseAgentHandle):
         answer: Any = None,
         message: Optional[str] = None,
         wait: Optional[bool] = None,
+        *,
+        traceparent: Optional[str] = None,
     ) -> RunRecord:
         """``POST /v2/agents/:idOrKey/inputs/:inputId``: approve/deny or answer a paused run's input."""
         body = b.answer_input_body(approved, answer, message, wait)
-        return cast(RunRecord, self._client._request("POST", f"{self._path}/inputs/{b.seg(input_id)}", json=body))
+        return cast(RunRecord, self._client._request(
+            "POST", f"{self._path}/inputs/{b.seg(input_id)}", json=body, headers=b.trace_headers(traceparent),
+        ))
 
     def fork(self, key: Optional[str] = None, at_seq: Optional[int] = None) -> "AgentHandle":
         """``POST /v2/agents/:idOrKey/fork``: a new agent with this one's history (up to ``at_seq``) and files."""
@@ -628,9 +647,11 @@ class AgentHandle(_BaseAgentHandle):
 class RunStream(_BaseRunStream):
     """Events of one run, from ``AgentHandle.stream``. Iterate it, then read ``.result``."""
 
-    def __init__(self, handle: AgentHandle, body: Dict[str, Any], throw_on_error: bool) -> None:
+    def __init__(
+        self, handle: AgentHandle, body: Dict[str, Any], throw_on_error: bool, traceparent: Optional[str] = None,
+    ) -> None:
         self._handle = handle
-        super().__init__(body, throw_on_error)
+        super().__init__(body, throw_on_error, traceparent)
         self._iterator: Optional[Generator[AgentEvent, None, None]] = None
 
     def __iter__(self) -> Iterator[AgentEvent]:
@@ -666,7 +687,7 @@ class RunStream(_BaseRunStream):
     def _events(self) -> Generator[AgentEvent, None, None]:
         handle = self._handle
         client = handle._client
-        run = cast(RunRecord, client._request("POST", f"{handle._path}/runs", json=self._body))
+        run = cast(RunRecord, client._request("POST", f"{handle._path}/runs", json=self._body, headers=self._headers))
         self.submitted = run
         run_id = run["id"]
         cursor = 0

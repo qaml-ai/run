@@ -94,6 +94,9 @@ export class AgentDO extends RuntimeAgentDO {
       run: runId === null ? null : sql.exec<{ status: string; baseline_entry_id: number | null }>(
         "SELECT status, baseline_entry_id FROM runs WHERE id = ?", runId,
       ).one(),
+      trace: runId === null ? null : JSON.parse(sql.exec<{ trace_context_json: string | null }>(
+        "SELECT trace_context_json FROM runs WHERE id = ?", runId,
+      ).one().trace_context_json ?? "null"),
       // Read durable usage, bypassing getRun's in-memory overlay. Each fixture runs one new turn.
       speed: runId === null ? null : sql.exec(
         `SELECT json_extract(usage_json, '$.firstTokenMs') AS firstTokenMs,

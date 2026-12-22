@@ -49,6 +49,11 @@ test("v3 OpenAPI describes history compaction and one-time workflow schedules", 
 test("v3 OpenAPI distinguishes session creation, session runs and stateless runs", () => {
   const { paths, components: { schemas } } = JSON.parse(openapi);
   const body = (path: string) => paths["/v3/" + path].post.requestBody.content["application/json"].schema;
+  for (const path of ["sessions", "sessions/{session}/messages", "sessions/{session}/runs", "sessions/{session}/inputs/{inputId}", "runs"]) {
+    const header = paths["/v3/" + path].post.parameters.find((p: { name: string }) => p.name === "traceparent");
+    assert.equal(header?.in, path === "runs" ? undefined : "header", path);
+    assert.ok(!body(path).properties.traceparent, path);
+  }
   const session = body("sessions").properties;
   const start = body("sessions/{session}/runs");
   assert.deepEqual(body("sessions/{session}/messages"), start);

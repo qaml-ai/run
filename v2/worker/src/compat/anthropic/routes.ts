@@ -36,6 +36,7 @@ import { Hono, type Context } from "hono";
 import { defaultOnError, nextKeepingRouteIndex } from "../../lib/hono-compat.ts";
 import { routePath } from "hono/route";
 import { getAgentStub, type WorkspaceSetupResult } from "../../agent/shared.ts";
+import { requestTraceParent } from "../../lib/traceparent.ts";
 import { releasePreacquiredSlot, startPreparedRun } from "../../agent-run-start.ts";
 import { assertTenantScope, authenticateRequest, parseRequestCredentials } from "../../auth.ts";
 import { randomId } from "../../crypto.ts";
@@ -1673,7 +1674,7 @@ async function sendEventsPrepared(cma: Cma, doc: SessionDoc, events: unknown, ru
         // One agent call finds the pending input and answers it; the checks and their order are the ones the
         // facade made around separate GET inputs and POST inputs/:id calls.
         const answerOrRefusal = async (expect: "client_result" | "approval", body: Checked<{ approved?: boolean; answer?: unknown; wait: false; message?: string }>) => {
-          const res = await stub.respondToToolCall(callId, expect, body.ok ? body.value : null, budgetToUsd(doc.session.budget) ?? null);
+          const res = await stub.respondToToolCall(callId, expect, body.ok ? body.value : null, budgetToUsd(doc.session.budget) ?? null, requestTraceParent());
           timing?.mark("input");
           if (res.ok) return res.run;
           if (res.reason === "not_waiting") throw invalid(`Tool use '${String(ref)}' is not waiting for a ${what}`);

@@ -1,4 +1,5 @@
 import { createHmac } from "node:crypto";
+import { requestTraceParent } from "./lib/traceparent.ts";
 import type { Context } from "hono";
 import { assertScope, assertTenantScope, authenticateRequest, verifyAdminHeader } from "./auth.ts";
 import { getTenantStub } from "./tenant-rpc.ts";
@@ -163,6 +164,7 @@ export async function handleElevenLabsTool(c: Context<{ Bindings: Env }>): Promi
         tool,
         typeof input.request === "string" ? input.request : "",
         secret,
+        requestTraceParent(),
       );
       if (result) return c.json(result, 200, NO_STORE);
     }

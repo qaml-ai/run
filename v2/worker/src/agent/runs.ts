@@ -1,3 +1,4 @@
+import { createRunTrace } from "../lib/traceparent.ts";
 import { assignExperiment, candidateConfig } from "./experiments.ts";
 import { extractRunLimitsOverride, parseStoredRunLimits } from "../lib/run-limits.ts";
 import { forwardAdmission, type AdmissionOrigin } from "../admission-events.ts";
@@ -492,6 +493,7 @@ function insertQueuedRunTx(
     keyScope: string | null;
     origin: unknown;
     admissionOrigin?: AdmissionOrigin;
+    traceParent?: StartRunHints["traceParent"];
     outcome: ReturnType<typeof normalizeRunOutcome>;
     sessionBudgetUsd: number | null;
     supersedeInputs: number;
@@ -509,8 +511,8 @@ function insertQueuedRunTx(
   const verifyJson = params.verify ? JSON.stringify(params.verify) : null;
   t.ctx.storage.transactionSync(() => {
     t.ctx.storage.sql.exec(
-      `INSERT INTO runs (id, idempotency_key, status, while_running, prompt, output_schema_json, text, usage_json, max_steps, started_at, spend_limit_usd, actor, output_schema_retries, billing_key_scope, origin_json, outcome_json, session_budget_usd, supersedes_inputs, verify_json, admission_state, queued_at, config_hash, run_limits_json, admission_origin, records_responses, experiment_id, experiment_arm, experiment_patch, title)
-         VALUES (?1, ?2, 'queued', ?3, ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, 1, ?23, ?24, ?25, ?26)`,
+      `INSERT INTO runs (id, idempotency_key, status, while_running, prompt, output_schema_json, text, usage_json, max_steps, started_at, spend_limit_usd, actor, output_schema_retries, billing_key_scope, origin_json, outcome_json, session_budget_usd, supersedes_inputs, verify_json, admission_state, queued_at, config_hash, run_limits_json, admission_origin, records_responses, experiment_id, experiment_arm, experiment_patch, title, trace_context_json)
+         VALUES (?1, ?2, 'queued', ?3, ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, 1, ?23, ?24, ?25, ?26, ?27)`,
       params.runId,
       params.idempotencyKey,
       params.whileRunning,
@@ -537,6 +539,7 @@ function insertQueuedRunTx(
       params.assignment?.arm ?? null,
       params.assignment?.patch ? JSON.stringify(params.assignment.patch) : null,
       params.title,
+      JSON.stringify(createRunTrace(params.traceParent)),
     );
     if (params.backgroundInputId) {
       const claim = t.ctx.storage.sql.exec(
@@ -800,8 +803,8 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
     const now = Date.now();
 
     t.ctx.storage.sql.exec(
-      `INSERT INTO runs (id, idempotency_key, status, while_running, prompt, batched_into, text, usage_json, max_steps, started_at, ended_at, spend_limit_usd, actor, records_responses)
-         VALUES (?1, ?2, ?3, 'steer', ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11, 1)`,
+      `INSERT INTO runs (id, idempotency_key, status, while_running, prompt, batched_into, text, usage_json, max_steps, started_at, ended_at, spend_limit_usd, actor, records_responses, trace_context_json)
+         VALUES (?1, ?2, ?3, 'steer', ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11, 1, ?12)`,
       steerRunId,
       idempotencyKey,
       waitForReply ? "running" : "completed",
@@ -813,6 +816,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
       waitForReply ? null : now,
       null,
       actor ?? null,
+      JSON.stringify(createRunTrace(hints?.traceParent)),
     );
     logRunLifecycle(t, steerRunId, "run_queued");
 
@@ -867,6 +871,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
       keyScope,
       origin: body.origin,
       admissionOrigin: hints?.origin,
+      traceParent: hints?.traceParent,
       outcome,
       sessionBudgetUsd: sessionBudgetUsd ?? null,
       supersedeInputs: body.supersedeInputs !== false ? 1 : 0,
@@ -1041,6 +1046,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
     keyScope,
     origin: body.origin,
     admissionOrigin: hints?.origin,
+    traceParent: hints?.traceParent,
     outcome,
     sessionBudgetUsd: sessionBudgetUsd ?? null,
     supersedeInputs: body.supersedeInputs !== false ? 1 : 0,
@@ -1613,7 +1619,7 @@ export async function startSessionRun(t: Agent, body: StartRunInput, hints: Star
  * is the caller's own validation failure (an oversized result, a bad confirmation), reported in the order the facade
  * checked it when these were separate calls: after "not waiting", and for a result after "not a custom tool".
  */
-export async function respondToToolCall(t: Agent, toolCallId: string, expect: "client_result" | "approval", body: { approved?: boolean; answer?: unknown; wait?: boolean; message?: string } | null, budgetUsd?: number | null): Promise<{ ok: true; run: RunRecord } | { ok: false; reason: "not_waiting" | "not_client" | "no_confirmation" | "refused" }> {
+export async function respondToToolCall(t: Agent, toolCallId: string, expect: "client_result" | "approval", body: { approved?: boolean; answer?: unknown; wait?: boolean; message?: string } | null, budgetUsd?: number | null, traceParent?: StartRunHints["traceParent"]): Promise<{ ok: true; run: RunRecord } | { ok: false; reason: "not_waiting" | "not_client" | "no_confirmation" | "refused" }> {
   t.ensureSql();
   const pending = (await t.getRunsWithPendingInputs()).flatMap((r) => r.inputs ?? []);
   const input = pending.find((i) => i.toolCallId === toolCallId && i.status === "pending");
@@ -1622,7 +1628,7 @@ export async function respondToToolCall(t: Agent, toolCallId: string, expect: "c
   if (expect === "client_result" && !isClient) return { ok: false, reason: "not_client" };
   if (!body) return { ok: false, reason: "refused" };
   if (expect === "approval" && (isClient || input.kind !== "approval")) return { ok: false, reason: "no_confirmation" };
-  return { ok: true, run: await respondToInput(t, input.id, body, true, undefined, budgetUsd) };
+  return { ok: true, run: await respondToInput(t, input.id, body, true, undefined, budgetUsd, traceParent) };
 }
 
 export async function startRun(t: Agent, body: StartRunInput, hints?: StartRunHints, sessionBudgetUsd?: number): Promise<RunRecord> {
@@ -1910,7 +1916,7 @@ export function ensureWatchingActiveRun(t: Agent): void {
  * - the account, from the console or the API: a tenant credential that names no actor, recorded as `account`. The
  *   people who write to a channel are not the account's app users, and the customer is never recorded as approving.
  */
-export async function respondToInput(t: Agent, inputId: string, body?: { approved?: boolean; answer?: unknown; wait?: boolean; actor?: string; message?: string }, trustedResponder = false, onBehalfOf?: string, budgetUsd?: number | null): Promise<RunRecord> {
+export async function respondToInput(t: Agent, inputId: string, body?: { approved?: boolean; answer?: unknown; wait?: boolean; actor?: string; message?: string }, trustedResponder = false, onBehalfOf?: string, budgetUsd?: number | null, traceParent?: StartRunHints["traceParent"]): Promise<RunRecord> {
   if (t.destroying) {
     throw new ApiError(409, "agent_deleting", "Agent deletion is in progress");
   }
@@ -1977,7 +1983,7 @@ export async function respondToInput(t: Agent, inputId: string, body?: { approve
       result: body?.approved === false ? { is_error: true, error: body.message ?? "Declined" } : body?.answer ?? null,
     });
     if (new TextEncoder().encode(prompt).length > MAX_PARKED_RESULT_BYTES) throw apiError("input_answer_too_large", "Tool result too large");
-    const hints: StartRunHints = { runId: randomId("run_tool"), backgroundInputId: inputId, origin: "compat" };
+    const hints: StartRunHints = { runId: randomId("run_tool"), backgroundInputId: inputId, origin: "compat", traceParent };
     const turn = { prompt, actor, keyScope: row.billing_key_scope ?? undefined, wait: body?.wait, admission: "queue" as const, supersedeInputs: false };
     const budget = budgetUsd === undefined ? row.session_budget_usd : budgetUsd;
     const run = budget == null ? await startRun(t, turn, hints) : await startSessionRun(t, turn, hints, budget);

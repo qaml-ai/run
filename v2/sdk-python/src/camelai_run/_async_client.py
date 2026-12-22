@@ -13,6 +13,7 @@ import httpx
 from . import _base as b
 from ._base import TimeoutTypes, _BaseAgentHandle, _BaseClient, _BaseRunStream
 from ._errors import error_from_response, run_failure
+from ._otel import Otel, otel_request_error, otel_view
 from ._sse import ACTIVE_STATUSES, SSEDecoder, event_from_message, normalize_event
 from ._types import (
     AgentConfig,
@@ -24,6 +25,7 @@ from ._types import (
     HistoryMessage,
     HistoryPage,
     Model,
+    OtelExportView,
     RunRecord,
     SwarmDetail,
     SwarmIndexEntry,
@@ -64,6 +66,7 @@ class AsyncCamelRun(_BaseClient):
         self.runs = AsyncRuns(self)
         self.swarms = AsyncSwarms(self)
         self.decisions = AsyncDecisions(self)
+        self.otel = Otel(self._request_otel)
         self.webhooks = AsyncWebhooks(self)
 
     # ---- lifecycle ----
@@ -90,6 +93,12 @@ class AsyncCamelRun(_BaseClient):
         return cast(TenantInfo, await self._request("GET", "/v2/me"))
 
     # ---- transport ----
+
+    async def _request_otel(self, method: str, path: str, **options: Any) -> OtelExportView:
+        try:
+            return otel_view(await self._request(method, path, **options))
+        except Exception as error:
+            raise otel_request_error(error) from None
 
     async def _request(
         self,
@@ -172,6 +181,7 @@ class AsyncAgents:
         /,
         *,
         create_only: bool = False,
+        traceparent: Optional[str] = None,
         **options: Any,
     ) -> "AsyncAgentHandle":
         """``PUT /v2/agents/:key``: create or update a keyed agent.
@@ -181,7 +191,9 @@ class AsyncAgents:
         With ``create_only=True``, an existing key raises a 412 ``agent_exists`` error.
         """
         body = b.agent_body(config, options)
-        headers = {"If-None-Match": "*"} if create_only else None
+        headers = b.trace_headers(traceparent)
+        if create_only:
+            headers["If-None-Match"] = "*"
         summary = await self._client._request("PUT", f"/v2/agents/{b.seg(key)}", json=body, headers=headers)
         return AsyncAgentHandle(self._client, cast(AgentSummary, summary))
 
@@ -399,6 +411,7 @@ class AsyncAgentHandle(_BaseAgentHandle):
         *,
         wait: bool = True,
         idempotency_key: Optional[str] = None,
+        traceparent: Optional[str] = None,
         while_running: Optional[WhileRunning] = None,
         output_schema: Optional[Mapping[str, Any]] = None,
         output_schema_retries: Optional[int] = None,
@@ -427,7 +440,7 @@ class AsyncAgentHandle(_BaseAgentHandle):
             browser_credentials=browser_credentials,
             verify=verify,
         )
-        run = cast(RunRecord, await self._client._request("POST", f"{self._path}/runs", json=body))
+        run = cast(RunRecord, await self._client._request("POST", f"{self._path}/runs", json=body, headers=b.trace_headers(traceparent)))
         if wait:
             delay = b.POLL_INITIAL_SECONDS
             while run["status"] in ACTIVE_STATUSES:
@@ -443,6 +456,7 @@ class AsyncAgentHandle(_BaseAgentHandle):
         prompt: str,
         *,
         idempotency_key: Optional[str] = None,
+        traceparent: Optional[str] = None,
         while_running: Optional[WhileRunning] = None,
         output_schema: Optional[Mapping[str, Any]] = None,
         output_schema_retries: Optional[int] = None,
@@ -466,13 +480,14 @@ class AsyncAgentHandle(_BaseAgentHandle):
             browser_credentials=browser_credentials,
             verify=verify,
         )
-        return cast(RunRecord, await self._client._request("POST", f"{self._path}/runs", json=body))
+        return cast(RunRecord, await self._client._request("POST", f"{self._path}/runs", json=body, headers=b.trace_headers(traceparent)))
 
     def stream(
         self,
         prompt: str,
         *,
         idempotency_key: Optional[str] = None,
+        traceparent: Optional[str] = None,
         while_running: Optional[WhileRunning] = None,
         output_schema: Optional[Mapping[str, Any]] = None,
         output_schema_retries: Optional[int] = None,
@@ -502,7 +517,7 @@ class AsyncAgentHandle(_BaseAgentHandle):
             browser_credentials=browser_credentials,
             verify=verify,
         )
-        return AsyncRunStream(self, body, throw_on_error)
+        return AsyncRunStream(self, body, throw_on_error, traceparent)
 
     async def get_run(self, run_id: str) -> RunRecord:
         return cast(RunRecord, await self._client._request("GET", f"{self._path}/runs/{b.seg(run_id)}"))
@@ -544,10 +559,14 @@ class AsyncAgentHandle(_BaseAgentHandle):
         answer: Any = None,
         message: Optional[str] = None,
         wait: Optional[bool] = None,
+        *,
+        traceparent: Optional[str] = None,
     ) -> RunRecord:
         """``POST /v2/agents/:idOrKey/inputs/:inputId``: approve/deny or answer a paused run's input."""
         body = b.answer_input_body(approved, answer, message, wait)
-        return cast(RunRecord, await self._client._request("POST", f"{self._path}/inputs/{b.seg(input_id)}", json=body))
+        return cast(RunRecord, await self._client._request(
+            "POST", f"{self._path}/inputs/{b.seg(input_id)}", json=body, headers=b.trace_headers(traceparent),
+        ))
 
     async def fork(self, key: Optional[str] = None, at_seq: Optional[int] = None) -> "AsyncAgentHandle":
         """``POST /v2/agents/:idOrKey/fork``: a new agent with this one's history (up to ``at_seq``) and files."""
@@ -629,9 +648,11 @@ class AsyncAgentHandle(_BaseAgentHandle):
 class AsyncRunStream(_BaseRunStream):
     """Events of one run, from ``AsyncAgentHandle.stream``. ``async for`` over it, then read ``.result``."""
 
-    def __init__(self, handle: AsyncAgentHandle, body: Dict[str, Any], throw_on_error: bool) -> None:
+    def __init__(
+        self, handle: AsyncAgentHandle, body: Dict[str, Any], throw_on_error: bool, traceparent: Optional[str] = None,
+    ) -> None:
         self._handle = handle
-        super().__init__(body, throw_on_error)
+        super().__init__(body, throw_on_error, traceparent)
         self._iterator: Optional[AsyncGenerator[AgentEvent, None]] = None
 
     def _gen(self) -> AsyncGenerator[AgentEvent, None]:
@@ -670,7 +691,7 @@ class AsyncRunStream(_BaseRunStream):
     async def _events(self) -> AsyncGenerator[AgentEvent, None]:
         handle = self._handle
         client = handle._client
-        run = cast(RunRecord, await client._request("POST", f"{handle._path}/runs", json=self._body))
+        run = cast(RunRecord, await client._request("POST", f"{handle._path}/runs", json=self._body, headers=self._headers))
         self.submitted = run
         run_id = run["id"]
         cursor = 0

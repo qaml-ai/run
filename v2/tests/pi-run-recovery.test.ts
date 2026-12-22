@@ -28,6 +28,7 @@ interface RecoveryState {
   syncReads: Array<{ query: string; rowsRead: number }>;
   history: { count: number; tail: number };
   run: { status: string; baseline_entry_id: number | null } | null;
+  trace: import("../worker/src/lib/traceparent.ts").RunTrace | null;
   speed: { firstTokenMs: number | null; firstToolMs: number | null; taskMs: number | null } | null;
 }
 
@@ -240,14 +241,21 @@ test("AgentDO isolates runs from old entries across repeated recovery", { timeou
     };
     let expectedSpeed: RecoveryState["speed"];
     const startTool = async () => {
-      const queued = await agent.submit(turn);
+      const traceId = "a".repeat(32);
+      const parentSpanId = "b".repeat(16);
+      const queued = await agent.submit(turn, name === "reset-on-partial"
+        ? { traceparent: `00-${traceId}-${parentSpanId}-01` } : undefined);
       // The partial call is output, but cannot start a tool until the model finishes it.
       await eventually(async () => (await state(queued.id)).speed?.firstTokenMs != null, "no durable first output during streaming");
-      const partial = (await state(queued.id)).speed!;
+      const { speed: partial, trace } = await state(queued.id);
+      assert.ok(partial && trace);
+      assert.match(trace.rootSpanId, /^[0-9a-f]{16}$/);
       assert.equal(partial.firstToolMs, null);
       if (name === "reset-on-partial") {
+        assert.deepEqual(trace, { traceId, parentSpanId, traceFlags: "01", rootSpanId: trace.rootSpanId });
         await control("reset");
         await wake();
+        assert.deepEqual((await state(queued.id)).trace, trace, "the first response was still streaming at eviction");
         assert.deepEqual((await state(queued.id)).speed, partial, "eviction before the first response lost the stream clock");
       }
       answer.finishCall.resolve();

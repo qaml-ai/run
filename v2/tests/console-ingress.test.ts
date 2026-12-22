@@ -83,12 +83,14 @@ test("serves SPA index.html for console routes and immutable static assets for /
   assert.equal(favicon.status, 200);
 });
 
-test("forwards If-None-Match to v2 only for console writes", async () => {
+test("forwards traceparent and, for console writes, If-None-Match to v2", async () => {
+  const traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
   const forwarded: Array<[string, string, string | null]> = [];
   const env = {
     ...CAMELAI_INGRESS,
     ASSETS: createAssetsStub({}),
     V2: { async fetch(req: Request) {
+      assert.equal(req.headers.get("traceparent"), traceparent);
       forwarded.push([req.method, new URL(req.url).pathname, req.headers.get("if-none-match")]);
       return new Response(null);
     } },
@@ -96,7 +98,7 @@ test("forwards If-None-Match to v2 only for console writes", async () => {
   const origin = "https://run.camelai.com";
   for (const method of ["PUT", "GET", "HEAD"]) {
     const res = await worker.fetch(new Request(origin + "/console/v2/agents/x", {
-      method, headers: { authorization: "Bearer fixture", origin, "x-agent-runtime-console": "1", "If-None-Match": "*" },
+      method, headers: { authorization: "Bearer fixture", origin, "x-agent-runtime-console": "1", "If-None-Match": "*", traceparent },
     }), env);
     assert.equal(res.status, 200);
   }
