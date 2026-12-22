@@ -147,7 +147,7 @@ describe("Run drawer actions", () => {
     const note = screen.getByRole("status");
     expect(again.getAttribute("aria-describedby")).toBe(note.id);
     expect(note.textContent).toBe(
-      `${session.key} is waiting for a reply. Sending a message closes that question without a reply, so reply to it first.`,
+      `${session.key} is waiting for a reply. Sending a message ends that wait without one, so reply to it first.`,
     );
     await userEvent.click(again);
     expect(client.sendMessage).not.toHaveBeenCalled();

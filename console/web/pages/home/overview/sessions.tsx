@@ -66,10 +66,11 @@ function waitingSub({ waiting, split, oldestWaitingAt, oldest, now }: LiveSessio
   // What belongs here is in the name's tooltip; an empty list just says so.
   if (waiting === 0) return "None right now";
   if (!split) return;
-  const { approval, question } = split;
+  const { approval, question, signIn } = split;
   const counts = [
     approval && formatCount(approval) + (approval === 1 ? " approval" : " approvals"),
     question && formatCount(question) + (question === 1 ? " question" : " questions"),
+    signIn && formatCount(signIn) + (signIn === 1 ? " sign-in" : " sign-ins"),
     oldestWaitingAt && "oldest " + formatElapsed(Math.max(0, now - oldestWaitingAt)),
   ].filter(Boolean).join(" · ");
   if (!oldest) return counts;
@@ -156,7 +157,7 @@ function LiveFigures({ live }: { live: LiveSessions }) {
         {!live.error && <Meter live={live} />}
       </Figure>
       <Figure label="Waiting for an answer" to="sessions?show=waiting" loading={loading}
-        tooltip="Sessions whose run is paused on an approval or a question. While they wait they hold no slot. Open one in Sessions to answer it."
+        tooltip="Sessions whose run is paused until someone answers a question, approves a tool or signs in. While they wait they hold no slot. Open one in Sessions to see what it needs."
         value={live.error ? undefined : live.waiting} sub={live.error ? "Couldn't load." : waitingSub(live)} />
     </div>
   );

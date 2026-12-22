@@ -52,6 +52,9 @@ With the SDK: `await agent.answerInput(inputId, { approved: true })`, `{ answer:
 `POST /v2/agents/:idOrKey/inputs/:inputId` also answers a parked workflow wait when no run owns that id. The event
 stream has `input_required` (with the input) when one opens and `input_resolved` (`{ id, status }`) when it closes.
 
+A form's `answer` is an object with the fields its `prompt.elicitation.requestedSchema` names. A sign-in (a URL to open)
+takes `{ "approved": true }` once the person has finished on the page. `{ "approved": false }` declines either.
+
 An input that is no longer pending answers `409 input_already_resolved`, an expired one `410 input_expired`, an
 unknown one `404 input_not_found`.
 
@@ -64,6 +67,27 @@ A channel turn (a message on a Telegram, Slack or email channel) has the sender 
 answer from a tenant credential that sends no `actor`, such as the console, recorded as answered by `account`. On the
 channel itself, the channel decides who may answer ([Approvals and questions](channels.md#approvals-and-questions))
 and records who did: an approval's `by.id` names the owner or approver who gave it, not the person who asked.
+
+## In the console
+
+A waiting run is answered on its session's page:
+
+- **Questions and approvals** by anyone who can open the session.
+- **Forms** by anyone who can open the session. The page draws the fields MCP allows in a form: text (with the email,
+  web address, date and date-time formats), numbers, yes or no, and choosing one or several from a list. A form with
+  anything else, such as a nested object, is answered through the API.
+- **Sign-ins** only by the member who sent the message that started the run, in the browser they sent it from, and only
+  in a session of their own. For every other run (a customer's, a teammate's, a schedule's, one started through the API)
+  the console says who needs to sign in and never shows the page's address. On a channel they finish it there
+  ([Approvals and questions](channels.md#approvals-and-questions)); a run your app started is yours to finish through
+  the API, by showing the page to that person.
+
+Whoever opens a sign-in page connects their own account, and it stays with the session: a signed MCP server gets the
+same `sub` whoever sent the message ([Identity](tools.md#identity-who-a-call-is-for)). So in a session that belongs to
+someone else, the console doesn't show the page even on a run you started, including one from **Run again**. You can
+decline there, and try the sign-in in a session of your own. A session counts as someone else's when it has a
+`toolIdentity`, answers a channel, is named after a person or an email address, or has a run that names an `actor`. Set
+`toolIdentity` or send an `actor` in your customers' sessions, so the console can tell.
 
 ## Waiting, and giving up
 

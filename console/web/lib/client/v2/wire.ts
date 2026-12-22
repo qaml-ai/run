@@ -40,7 +40,7 @@ export type Schedules = {
   }[];
 };
 export type RunState = { runs: RunRecord[] };
-export type InputResponse = { approved: boolean; answer?: string; message?: string; actor?: string; wait: false };
+export type InputResponse = { approved: boolean; answer?: string | Record<string, unknown>; message?: string; actor?: string; wait: false };
 export type StartRun = SendMessageOptions & { prompt: string; wait: false; files?: AttachedFile[] };
 export type RunRecord = Omit<SessionRun, "sessionId" | "inputs" | "runLimits" | "toolSteps" | "usage" | "totals"> & {
   agentId: string; runLimits?: RunLimitsConfig | null;

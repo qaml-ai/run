@@ -12,6 +12,7 @@ import {
   getSessionHistory, listSessionSchedules, sessionUnavailable, usePendingInputs, useSession, useSessionEvents, useSessionLive,
   useSessionRuns, useTypicalRunTime,
 } from "@/lib/client/sessions";
+import type { Run } from "@/lib/client/types";
 import { usePageName } from "@/lib/nav";
 import { Link } from "@/lib/router";
 import { cn } from "@/lib/utils";
@@ -26,6 +27,7 @@ import { liveRunId, liveSince, liveState, personFullName, type Live } from "./se
 import { LeaveDuringHold } from "./session/leave-guard";
 import { LivePanel, useStopRun } from "./session/live-panel";
 import { NightRuns, runsDaily } from "./session/nights";
+import { someoneElses } from "./session/owner";
 import { useSentRuns } from "./session/sent-runs";
 import { Toast, useToast } from "./session/toast";
 
@@ -64,6 +66,9 @@ export function SessionPage({ id, tab }: { id: string; tab?: string }) {
   const records = useSessionRecords(id);
   // Kept by the session's id: the address can name the session by its name instead.
   const sent = useSentRuns(data?.id ?? id);
+
+  // The Conversation's runs reach further back than the records do, so an older one can still say whose session this is.
+  const [indexed, setIndexed] = useState<{ id: string; runs: Run[] }>();
 
   const toast = useToast();
   const [refreshKey, bump] = useReducer((n: number) => n + 1, 0);
@@ -149,7 +154,9 @@ export function SessionPage({ id, tab }: { id: string; tab?: string }) {
     );
   }
   const ready = !!data && !pending.loading && (!!schedules.data || !!schedules.error) && (!scheduled || !runs.loading)
-    && (live.kind === "idle" || !history.loading);
+    && (live.kind === "idle" || !history.loading)
+    // A sign-in's page is only for a session of your own, and the records can say it isn't.
+    && !(live.kind === "waiting" && live.ask === "sign-in" && records.loading);
   if (!data || !ready) {
     return (
       <>
@@ -160,6 +167,10 @@ export function SessionPage({ id, tab }: { id: string; tab?: string }) {
   }
 
   const actor = live.kind === "waiting" ? live.input.actor : data.lastRun?.actor;
+  const owner = someoneElses(data, [
+    ...pending.inputs, ...(data.lastRun ? [data.lastRun] : []), ...(records.data ?? []), ...runs.runs,
+    ...(indexed?.id === data.id ? indexed.runs : []),
+  ]) ?? (records.data ? undefined : "unknown");
   const who = job ? {} : { first: personName(actor, data.key), full: personFullName(actor, data.key) };
   const tabs = job ? JOB_TABS : PERSON_TABS;
   const base = sessionHref(id);
@@ -184,6 +195,8 @@ export function SessionPage({ id, tab }: { id: string; tab?: string }) {
               ref={panel}
               live={shownLive}
               session={data}
+              owner={owner}
+              onCheckAgain={() => void readAgain()}
               job={job}
               // A run sent from this console is between you and the agent: no person's name on it.
               who={mine ? {} : who}
@@ -230,6 +243,7 @@ export function SessionPage({ id, tab }: { id: string; tab?: string }) {
           records={records}
           sent={sent}
           refreshKey={refreshKey}
+          onRuns={setIndexed}
           onSent={() => void readAgain()}
         />
       ) : shownTab === "runs" && job && runsDaily(schedules.data ?? []) ? (

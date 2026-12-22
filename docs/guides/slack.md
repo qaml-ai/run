@@ -177,8 +177,9 @@ couldn't be read" (`setup.permissionsUnknown`).
 - **Questions and approvals.** Tools that need approval (MCP tool approvals included) show **Approve** / **Deny**
   Block Kit buttons. `ask_human` with options shows one button per option (up to 10); a question without options, and
   an MCP form elicitation, is posted as text with no buttons. A reply in the thread that mentions the bot (`yes`, `no`,
-  or the answer) works too, except for an MCP form elicitation, which needs an object: answer it with
-  `POST /v2/agents/:id/inputs/:inputId` (a text reply gets "That request could not be answered (invalid_approval)").
+  or the answer) works too, except for an MCP form elicitation, which needs an object: fill it in on the session's page
+  in the console, or answer it with `POST /v2/agents/:id/inputs/:inputId` (a text reply gets "That request could not be
+  answered (invalid_approval)").
   The message is edited to say who answered. Who may answer: [Approvals and
   questions](channels.md#approvals-and-questions).
 - **Sign-in requests (connect card).** When an MCP server asks the person to open a page (a URL elicitation, usually

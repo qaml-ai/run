@@ -185,6 +185,20 @@ it("walks older pages with the channel and prefix even without an agent", async 
   ]);
 });
 
+it("previews a form's question, and a sign-in without its page's address", async () => {
+  const url = "https://linear.app/connect?state=s3cr3t";
+  vi.mocked(api.listPendingInputs)
+    .mockResolvedValueOnce([{ ...input, prompt: { question: "Where to?", elicitation: { mode: "form", requestedSchema: {} } } }])
+    .mockResolvedValueOnce([{ ...input, prompt: { question: `Connect at ${url}`, elicitation: { mode: "url", url } } }])
+    .mockResolvedValueOnce([{ ...input, prompt: { elicitation: { mode: "url", url } } }]);
+  const sessions = [session("a", true), session("b", true), session("c", true)];
+  const { result } = renderHook(() => useSessionPreviews(sessions));
+  await waitFor(() => expect(result.current.c).toBeTruthy());
+  expect(result.current).toEqual({
+    a: { kind: "asked", text: "Where to?" }, b: { kind: "signIn", text: "Connect at (link hidden)" }, c: { kind: "signIn", text: "" },
+  });
+});
+
 it("previews a pending question or approval before falling back to the newest spoken text", async () => {
   const inputs = vi.mocked(api.listPendingInputs).mockResolvedValueOnce([input])
     .mockResolvedValueOnce([{ ...input, prompt: { question: " ", message: " Say when " } }])

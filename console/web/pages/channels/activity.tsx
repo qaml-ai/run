@@ -203,7 +203,7 @@ function outcomeReason(channel: Channel, row: Extract<ActivityRow, { kind: "mess
   const http = channel.adapter === "http" || isLegacyChannel(channel);
   switch (row.outcome) {
     case "not_delivered": return undeliveredWords(channel, row);
-    case "needs_input": return "The agent asked a question or for an approval, and waits for a reply in the conversation.";
+    case "needs_input": return "The agent asked a question, or for an approval or a sign-in, and waits for it in the conversation.";
     case "no_reply": return "The agent finished without a reply, or the run was stopped.";
     case "started": return "It started a run. The request didn't wait for the reply, so open the conversation to see it.";
     case "run_failed": {

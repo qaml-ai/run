@@ -1,3 +1,4 @@
+import { elicitation, questionOf } from "@/lib/elicitation";
 import { requester } from "@/lib/requester";
 import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import { api } from "./api";
@@ -246,7 +247,9 @@ async function readPreview({ id, waitingForAnswer }: Session, sent: ReadonlySet<
   if (waitingForAnswer) {
     const input = (await listPendingInputs(id, signal)).at(-1);
     if (input?.kind === "question") {
-      const text = nonempty(input.prompt.question) || nonempty(input.prompt.message);
+      const text = questionOf(input.prompt);
+      const asked = elicitation(input.prompt);
+      if (asked && asked.mode !== "form") return { kind: "signIn", text };
       if (text) return { kind: "asked", text };
     } else if (input?.kind === "approval") {
       const tool = nonempty(input.prompt.tool);

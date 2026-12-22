@@ -1,28 +1,35 @@
 import { Requester, requester } from "@/lib/requester";
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
+import { Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { Loader2 } from "lucide-react";
 import { DocsLink } from "@/components/info-tip";
 import { InlineLink } from "@/components/obs/inline-link";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent } from "@/components/ui/collapsible";
+import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
 import { openDrawer } from "@/lib/drawers";
+import { elicitation } from "@/lib/elicitation";
 import { cancelRun } from "@/lib/client/sessions";
 import { ApiError } from "@/lib/client/request";
 import type { Message, PendingInput, SessionDetail, SessionEvent } from "@/lib/client/types";
 import { formatAgo, formatElapsed, formatRunCost } from "@/lib/time-words";
-import { cn } from "@/lib/utils";
-import { CONTROL, HOLD_ROW, secondsLeft, type Answering, type Choice } from "./answer";
+import { cn, lazyNamed } from "@/lib/utils";
+import { CONTROL, type Answering } from "./answer";
 import {
-  agentSubject, approvalSummary, approvalTool, argumentRows, argumentsJson, elapsedSince, expiryWords, liveSince, liveSteps, modelName,
-  ordinal, quoteBeforePause, questionText, suggestedAnswers, useNow, type Live, type LiveStep,
+  agentSubject, approvalSummary, approvalTool, argumentRows, argumentsJson, askedBy, elapsedSince, expiryWords, liveSince, liveSteps,
+  modelName, ordinal, personFullName, quoteBeforePause, questionText, suggestedAnswers, useNow, type Live, type LiveStep,
 } from "./live";
+import { AnswerProblem, Clamped, heldLook, HoldRow, holdsRow, Mono, off, Problem, Section, type Ref } from "./panel-parts";
+import type { SessionOwner } from "./owner";
+import { BlockedSignIn, isYourSignIn, TheirSignIn, YourSignIn } from "./sign-in";
 import { Link } from "@/lib/router";
 import type { Toaster } from "./toast";
 
+/** Few runs wait on a form, so what reads and draws one loads when one does. */
+const RequestForm = lazyNamed(() => import("./request-form"), "RequestForm");
+
 type QueueCause = "concurrency" | "rate_limit";
 type Who = { first?: string; full?: string };
-type Ref = RefObject<HTMLDivElement | null>;
 
 const sentence = (text: string) => /[.!?…]$/.test(text.trim()) ? text.trim() : `${text.trim()}.`;
 
@@ -80,38 +87,6 @@ function Meta({ parts }: { parts: (ReactNode | false | undefined)[] }) {
   );
 }
 
-function Section({ title, children, className }: { title: string; children: ReactNode; className?: string }) {
-  return (
-    <div className={cn("mt-5", className)}>
-      <h3 className="text-sm/5 font-semibold">{title}</h3>
-      <div className="mt-2">{children}</div>
-    </div>
-  );
-}
-
-const Mono = ({ children }: { children: ReactNode }) => <code className="font-mono text-[0.92em]">{children}</code>;
-
-/** Long text shows four lines, then "Show all". */
-function Clamped({ children, className }: { children: ReactNode; className?: string }) {
-  const ref = useRef<HTMLParagraphElement>(null);
-  const [long, setLong] = useState(false);
-  const [open, setOpen] = useState(false);
-  useLayoutEffect(() => {
-    const element = ref.current;
-    if (element && !open) setLong(element.scrollHeight > element.clientHeight + 1);
-  }, [children, open]);
-  return (
-    <>
-      <p ref={ref} className={cn(className, !open && "line-clamp-4")}>{children}</p>
-      {long && (
-        <p className="mt-1.5 text-[13px]/5">
-          <InlineLink onClick={() => setOpen(!open)}>{open ? "Show less" : "Show all"}</InlineLink>
-        </p>
-      )}
-    </>
-  );
-}
-
 function Quote({ who, text }: { who?: string; text: string }) {
   return (
     <blockquote className="border-foreground border-l-2 py-1 pr-2 pl-3.5">
@@ -123,10 +98,6 @@ function Quote({ who, text }: { who?: string; text: string }) {
 
 function Title({ id, children }: { id: string; children: ReactNode }) {
   return <h2 id={id} tabIndex={-1} className="text-base/6 font-semibold break-words outline-none">{children}</h2>;
-}
-
-function Problem({ children }: { children?: ReactNode }) {
-  return children ? <p role="alert" className="text-destructive mt-3 text-[13px]/5">{children}</p> : null;
 }
 
 /** The inline confirm that stands in for the panel's actions. */
@@ -200,81 +171,6 @@ function StopControls({ runId, queued = false, stopping, question, keep, actions
 }
 
 // ---- Waiting ---------------------------------------------------------------------------------------------------------
-
-/**
- * While an answer is held or on its way, the control you pressed keeps its full look, picked with an ink border as
- * the console marks a choice, and everything else in the panel dims. Nothing takes a click; the text you wrote stays.
- */
-const off = "pointer-events-none opacity-50";
-function heldLook(answer: Answering, control: string) {
-  if (answer.phase === "ready") return undefined;
-  return answer.chosen?.pressed === control ? "pointer-events-none border-foreground" : off;
-}
-
-/** During a hold and after it, until the panel moves on, a line stands in for the panel's buttons. */
-const holdsRow = (answer: Answering) => answer.phase === "holding" || answer.phase === "sending"
-  || (answer.phase === "sent" && answer.chosen?.outcome === "sent");
-
-function decisionWords(choice: Choice, agent: string | null) {
-  const tool = approvalTool(choice.input);
-  const summary = approvalSummary(choice.input);
-  const named = summary ? <bdi>{summary}</bdi> : tool ? <Mono>{tool}</Mono> : "the tool";
-  const who = agentSubject(agent);
-  switch (choice.kind) {
-    case "approve": return { doing: <>Approving {named}</>, done: <>Approved. {who} is running {named}.</> };
-    case "deny": return { doing: <>Denying {named}</>, done: <>Denied. {who} carries on without {named}.</> };
-    case "answer": return { doing: <>Sending your answer</>, done: <>Sent. {who} has your answer and is working again.</> };
-  }
-}
-
-function HoldCountdown({ endsAt }: { endsAt: number }) {
-  const now = useNow(200);
-  return <>{secondsLeft(endsAt, now)}</>;
-}
-
-/**
- * Where you clicked, the hold counts down: "Approving create_refund in 4 sec" and Undo, which has the focus. Once it's
- * on its way the line says so, then what happened, until the panel moves on. The toast says the same in a second place.
- */
-function HoldRow({ answer, agent, actionsRef, className }: { answer: Answering; agent: string | null; actionsRef?: Ref; className?: string }) {
-  const undo = useRef<HTMLButtonElement>(null);
-  const lineId = useId();
-  const holding = answer.phase === "holding";
-  useEffect(() => {
-    if (holding) undo.current?.focus({ preventScroll: true });
-  }, [holding]);
-  if (!answer.chosen) return null;
-  const { doing, done } = decisionWords(answer.chosen, agent);
-  return (
-    <div ref={actionsRef} {...{ [HOLD_ROW]: "" }} className={cn("flex min-h-8 flex-wrap items-center gap-x-4 gap-y-2", className)}>
-      {holding && answer.endsAt !== undefined ? (
-        <>
-          <p id={lineId} className="text-sm/5 tabular-nums">{doing} in <HoldCountdown endsAt={answer.endsAt} /> sec</p>
-          <Button ref={undo} variant="outline" aria-describedby={lineId} onClick={answer.undo}>Undo</Button>
-        </>
-      ) : answer.phase === "sending" ? (
-        <p className="text-muted-foreground inline-flex items-center gap-2 text-sm/5">
-          <Loader2 aria-hidden="true" className="size-3.5 animate-spin" />
-          <span>{doing}…</span>
-        </p>
-      ) : (
-        <p className="text-muted-foreground text-sm/5">{done}</p>
-      )}
-    </div>
-  );
-}
-
-/** What went wrong with an answer, and for a send that didn't arrive, Try again (it sends at once). */
-function AnswerProblem({ answer }: { answer: Answering }) {
-  const { problem } = answer;
-  if (!problem) return null;
-  return (
-    <Problem>
-      {problem.text}
-      {problem.retry && <>{" "}<InlineLink onClick={answer.retry}>Try again</InlineLink></>}
-    </Problem>
-  );
-}
 
 function ApprovalControls({ input, answer, agent, actionsRef }: { input: PendingInput; answer: Answering; agent: string | null; actionsRef?: Ref }) {
   const [noting, setNoting] = useState(false);
@@ -432,11 +328,23 @@ function Arguments({ input, tool }: { input: PendingInput; tool?: string }) {
   );
 }
 
-function WaitingPanel({ live, session, job, who, mine, messages, pausedAt, answer, stopping, titleId, actionsRef }: {
-  live: Extract<Live, { kind: "waiting" }>; session: SessionDetail; job: boolean; who: Who; mine?: boolean; messages?: Message[];
+/** The form's shape while its code loads. */
+function FormSkeleton({ schema }: { schema: Record<string, unknown> }) {
+  const count = Math.min(4, Object.keys(schema.properties ?? {}).length);
+  return (
+    <div aria-hidden="true" className="mt-[52px] grid max-w-xl gap-5">
+      {Array.from({ length: count }, (_, at) => <div key={at} className="grid gap-2"><Skeleton className="h-5 w-28" /><Skeleton className="h-8" /></div>)}
+      <Skeleton className="h-8 w-36" />
+    </div>
+  );
+}
+
+function WaitingPanel({ live, session, owner, onCheckAgain, job, who, mine, messages, pausedAt, answer, stopping, titleId, actionsRef }: {
+  live: Extract<Live, { kind: "waiting" }>; session: SessionDetail; owner: SessionOwner | "unknown" | undefined; onCheckAgain: () => void;
+  job: boolean; who: Who; mine?: boolean; messages?: Message[];
   pausedAt?: number; answer: Answering; stopping: Stopping; titleId: string; actionsRef?: Ref;
 }) {
-  const { input, more, answerable } = live;
+  const { input, more, ask } = live;
   const now = useNow(30_000);
   const agent = agentSubject(session.agent);
   const tool = approvalTool(input);
@@ -444,11 +352,44 @@ function WaitingPanel({ live, session, job, who, mine, messages, pausedAt, answe
   const question = questionText(input);
   const summary = approval ? approvalSummary(input) : undefined;
   const person = approval && requester(input.prompt.person);
-  const options = suggestedAnswers(input);
+  const options = ask === "question" ? suggestedAnswers(input) : [];
   const busy = answer.phase !== "ready";
   const quote = messages && quoteBeforePause(messages, input.runId, job);
   const quoteWho = quote?.role === "assistant" ? session.agent ?? "Agent"
     : job ? "Schedule" : mine && quote?.runId === input.runId ? "You" : who.full;
+  const yours = isYourSignIn(input, !!mine);
+  const signInFor = yours ? "you" : personFullName(input.actor) ?? "someone";
+  const from = ask === "form" || ask === "sign-in" ? askedBy(input, session.mcpServers) : {};
+  const asked = elicitation(input.prompt);
+  const stop = (reason: string) => (
+    // Nothing here can answer it, so a run that will never be answered has a way out other than waiting to expire.
+    <StopControls
+      runId={input.runId}
+      stopping={stopping}
+      question={`Stop this run now? ${reason}${job || !who.first ? "" : `, so ${who.first} won't get a reply to this message`}. The session stays open; a new message starts a new run.`}
+      keep="Keep waiting"
+      actionsRef={actionsRef}
+    />
+  );
+  const appAnswers = (
+    <>
+      <p className="text-muted-foreground mt-4 text-[13px]/5">
+        Your app answers this one through the API, so it can't be answered here.{" "}
+        <DocsLink page="human-input" className="font-normal" />
+      </p>
+      {stop("It's waiting on an answer this page can't give")}
+    </>
+  );
+  const words = question && (
+    <Section title="What it asked">
+      <Clamped className="text-base/6 break-words whitespace-pre-line">“{question}”</Clamped>
+    </Section>
+  );
+  const context = quote?.text && (
+    <Section title={job ? "From the session" : "From the conversation"}>
+      <Quote who={quoteWho} text={quote.text} />
+    </Section>
+  );
 
   return (
     <>
@@ -460,7 +401,10 @@ function WaitingPanel({ live, session, job, who, mine, messages, pausedAt, answe
       {/* A summary says what's being approved in the person's words; the tool and its arguments sit under it. */}
       <Title id={titleId}>
         {summary ? <bdi>{summary}</bdi>
-          : approval && tool ? <>{agent} wants to run <Mono>{tool}</Mono></> : `${agent} asked a question`}
+          : approval && tool ? <>{agent} wants to run <Mono>{tool}</Mono></>
+          : ask === "form" ? `${agent} asked for some details`
+          : ask !== "sign-in" ? `${agent} asked a question`
+          : yours && owner ? `${agent} asked for a sign-in` : `${agent} is waiting for ${signInFor} to sign in`}
       </Title>
       {person && <p><Requester person={person} /></p>}
       {summary && (
@@ -468,27 +412,44 @@ function WaitingPanel({ live, session, job, who, mine, messages, pausedAt, answe
           {agent} wants to run {tool ? <Mono>{tool}</Mono> : "a tool"}
         </p>
       )}
+      {from.server && (
+        <p className="text-muted-foreground mt-0.5 text-[13px]/[18px] break-words">
+          Asked by the <Mono>{from.server}</Mono> MCP server{from.tool && <>, for <Mono>{from.tool}</Mono></>}
+        </p>
+      )}
       <Meta parts={[
         pausedAt !== undefined && `paused ${formatAgo(pausedAt, now)}`,
         `expires ${expiryWords(input.expiresAt, now)} if no one answers`,
       ]} />
 
-      {!answerable ? (
+      {ask === "app" ? appAnswers : ask === "sign-in" ? (
+        yours && owner ? (
+          <BlockedSignIn input={input} answer={answer} agent={session.agent} owner={owner} onCheckAgain={onCheckAgain} actionsRef={actionsRef} />
+        ) : yours ? (
+          <YourSignIn key={input.id} input={input} answer={answer} agent={session.agent} actionsRef={actionsRef} />
+        ) : (
+          <>
+            <TheirSignIn input={input} job={job} owner={owner} />
+            {stop("It's waiting on a sign-in this page can't finish")}
+          </>
+        )
+      ) : asked?.mode === "form" ? (
         <>
-          <p className="text-muted-foreground mt-4 text-[13px]/5">
-            Your app answers this one through the API, so it can't be answered here.{" "}
-            <DocsLink page="human-input" className="font-normal" />
-          </p>
-          {/* Nothing here can answer it, so a run that will never be answered has a way out other than waiting to expire. */}
-          <StopControls
-            runId={input.runId}
-            stopping={stopping}
-            question={job || !who.first
-              ? "Stop this run now? It's waiting on an answer this page can't give. The session stays open; a new message starts a new run."
-              : `Stop this run now? It's waiting on an answer this page can't give, so ${who.first} won't get a reply to this message. The session stays open; a new message starts a new run.`}
-            keep="Keep waiting"
-            actionsRef={actionsRef}
-          />
+          {words}
+          {context}
+          <Suspense fallback={<FormSkeleton schema={asked.schema} />}>
+            <RequestForm
+              key={input.id}
+              input={input}
+              schema={asked.schema}
+              server={from.server}
+              asWho={job ? undefined : who.first}
+              answer={answer}
+              agent={session.agent}
+              actionsRef={actionsRef}
+              otherwise={appAnswers}
+            />
+          </Suspense>
         </>
       ) : (
         <>
@@ -517,11 +478,7 @@ function WaitingPanel({ live, session, job, who, mine, messages, pausedAt, answe
               )}
             </Section>
           )}
-          {quote?.text && (
-            <Section title={job ? "From the session" : "From the conversation"}>
-              <Quote who={quoteWho} text={quote.text} />
-            </Section>
-          )}
+          {context}
           {approval
             ? <ApprovalControls key={input.id} input={input} answer={answer} agent={session.agent} actionsRef={actionsRef} />
             : <QuestionControls key={input.id} input={input} answer={answer} agent={session.agent} who={who} job={job} actionsRef={actionsRef} />}
@@ -653,6 +610,10 @@ function QueuedPanel({ live, session, job, who, slots, queueCause, behind, stopp
 export type LivePanelProps = {
   live: Exclude<Live, { kind: "idle" }>;
   session: SessionDetail;
+  /** Whose session it is when it isn't yours, or "unknown" when the page couldn't check: no sign-in page then. */
+  owner: SessionOwner | "unknown" | undefined;
+  /** Read again what says whose session it is. */
+  onCheckAgain: () => void;
   job: boolean;
   who: Who;
   /** The live run was started from this browser's console: its message is yours. */

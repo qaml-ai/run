@@ -204,7 +204,7 @@ export function RunDrawer({ value: runId }: { value: string }) {
     >
       {run.status === "input_required" && (
         <p className="text-muted-foreground -mt-4 mb-6 text-[13px]/5">
-          This run is paused until someone answers it. Answer it from its session.
+          This run is paused until someone answers it. Its session says what it needs.
         </p>
       )}
       {issues.length > 0 && <RunIssues keys={issues} at={run.startedAt} agent={agent} />}

@@ -273,8 +273,8 @@ function statusLine({ rows, needle, remoteSearch, show, agent, period }: {
   if (period) return n ? `${sessionsOf(n, agent)} ran ${period.when}` : "";
   if (show === "waiting" && n) {
     return n === 1
-      ? "1 session waiting for an answer. Its run is paused on an approval or a question. Open it to answer it here."
-      : `${formatCount(n)} sessions waiting for an answer, oldest first. Each run is paused on an approval or a question. Open one to answer it here.`;
+      ? "1 session waiting for an answer. Its run is paused until then. Open it to see what it needs."
+      : `${formatCount(n)} sessions waiting for an answer, oldest first. Each run is paused until then. Open one to see what it needs.`;
   }
   if (show === "handed-off" && n) {
     return n === 1
