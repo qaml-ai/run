@@ -19,6 +19,13 @@ export class AgentDO extends RuntimeAgentDO {
   override async respondToInput(inputId: string, body?: Record<string, unknown>, trustedResponder = false, onBehalfOf?: string): Promise<any> {
     // An input whose id says so has expired on the agent's side (answered elsewhere, or timed out).
     if (inputId.includes("expired")) throw new ApiError(410, "input_expired", "Input expired");
+    // The run ended while the answer was on its way.
+    if (inputId.includes("gone")) throw new ApiError(409, "run_changed", "The run owning this input is no longer active");
+    // At the concurrency limit the first time: the input stays pending, and the same answer goes through the next time.
+    if (inputId.includes("busy") && !(await this.ctx.storage.get(`fixture:tried:${inputId}`))) {
+      await this.ctx.storage.put(`fixture:tried:${inputId}`, true);
+      throw new ApiError(429, "too_many_active_agents", "Too many agents are busy");
+    }
     await this.record("responses", { inputId, body, trustedResponder, onBehalfOf });
     return { id: "run_fixture", status: "running" };
   }

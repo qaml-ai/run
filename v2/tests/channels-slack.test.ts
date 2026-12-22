@@ -179,6 +179,12 @@ describe("slack adapter", () => {
       await slackAdapter.ackAction!(ctx, { ...ephemeral, meta: { responseUrl } }, "x", { replace: true });
     }
     assert.equal(calls.length, 1, "only an https hooks.slack.com URL without credentials");
+    // `tell` leaves the card alone: a message only the person who pressed sees, in the thread it was pressed in.
+    const inThread = pressed({ container: { type: "message", message_ts: "1700.0200", channel_id: "C1", thread_ts: "1700.0100" }, response_url: "https://hooks.slack.com/actions/T1/1/abc" });
+    await slackAdapter.ackAction!(ctx, inThread, "Press Done again.", { tell: true });
+    assert.equal(calls.length, 2);
+    assert.match(calls[1]!.url, /\/chat\.postEphemeral$/);
+    assert.deepEqual(JSON.parse(calls[1]!.body), { channel: "C1", thread_ts: "1700.0100", user: "U1", text: "Press Done again." });
   });
 
   it("reacts with reactions.add/remove, treats already-there as done, and surfaces missing_scope by code", async () => {
@@ -440,6 +446,10 @@ describe("slack adapter", () => {
     const edit = JSON.parse(calls.at(-1)!.body);
     assert.equal(calls.at(-1)!.url.split("/").pop(), "editMessageText");
     assert.deepEqual([String(edit.chat_id), edit.message_id, edit.reply_markup], ["42", 77, undefined]);
+    const beforeTell = calls.length;
+    await telegramAdapter.ackAction!(ctx, press, "Press Done again.", { tell: true });
+    assert.equal(calls.length, beforeTell + 1, "the card keeps its page and buttons");
+    assert.deepEqual(JSON.parse(calls.at(-1)!.body), { callback_query_id: "cb1", text: "Press Done again.", show_alert: true });
     // A callback query too old to answer still gets its card replaced.
     const old = stubFetch(call => call.url.endsWith("/answerCallbackQuery")
       ? json({ ok: false, error_code: 400, description: "Bad Request: query is too old" }, { status: 400 })
@@ -696,6 +706,35 @@ test("channels: a URL-mode input becomes a private connect card", { timeout: 180
     assert.equal(calls.slice(before).filter(call => call.path === "/slack/api/chat.postMessage").length, 0, "no public 'no longer open'");
   });
 
+  await t.test("slack: a Done that didn't go through keeps the card, tells only its person, and works when pressed again", async () => {
+    await fixture("seed", { id: sl.id, seed: { runId: "run_b", agentId: "agent_slack", conversation: "C13", thread: "1700000033.000100", chatType: "channel", asker: "U1" } });
+    await fixture("event", { id: sl.id, event: urlInput("inp_busy", "run_b", "agent_slack", sl.id) });
+    await waitFor("line", () => calls.find(call => call.path === "/slack/api/chat.postMessage" && call.body.channel === "C13"));
+    let before = calls.length;
+    assert.equal((await press("U1", "inp:inp_busy:y", "busy1", "C13", "1700000033.000100")).status, 200);
+    const told = await waitFor("told", () => calls.slice(before).find(call => call.path === "/slack/api/chat.postEphemeral"));
+    assert.deepEqual(told.body, { channel: "C13", thread_ts: "1700000033.000100", user: "U1", text: "That didn't go through. Wait a minute, then press Done again." });
+    await new Promise(resolve => setTimeout(resolve, 300));
+    assert.deepEqual(calls.slice(before).filter(call => /\/hooks\/|postMessage|chat\.update/.test(call.path)), [], "the card isn't replaced and nothing is said in public");
+    assert.equal((await fixture("state", { id: sl.id })).inputs.find((row: any) => row.input_id === "inp_busy").state, "pending");
+    before = calls.length;
+    assert.equal((await press("U1", "inp:inp_busy:y", "busy2", "C13", "1700000033.000100")).status, 200);
+    const replaced = await waitFor("replaced", () => calls.slice(before).find(call => call.path === "/hooks/busy2"));
+    assert.equal(replaced.body.text, "Thanks, continuing.");
+    await waitFor("line edited", () => calls.slice(before).find(call => call.path === "/slack/api/chat.update" && /Account connected by Ada\./.test(call.body.text)));
+  });
+
+  await t.test("slack: a Done the agent can no longer take says so and how to start over", async () => {
+    await fixture("seed", { id: sl.id, seed: { runId: "run_n", agentId: "agent_slack", conversation: "C14", thread: "1700000034.000100", chatType: "channel", asker: "U1" } });
+    await fixture("event", { id: sl.id, event: urlInput("inp_gone", "run_n", "agent_slack", sl.id) });
+    await waitFor("line", () => calls.find(call => call.path === "/slack/api/chat.postMessage" && call.body.channel === "C14"));
+    const before = calls.length;
+    assert.equal((await press("U1", "inp:inp_gone:y", "gone", "C14", "1700000034.000100")).status, 200);
+    const replaced = await waitFor("replaced", () => calls.slice(before).find(call => call.path === "/hooks/gone"));
+    assert.equal(replaced.body.text, "That didn't go through, and this sign-in is now closed. Ask again to get a new one.");
+    assert.equal((await fixture("state", { id: sl.id })).inputs.find((row: any) => row.input_id === "inp_gone").state, "closed", "their next message starts over");
+  });
+
   await t.test("slack: a press on the DM fallback card (not ephemeral) also replaces it", async () => {
     const before = calls.length;
     await fixture("seed", { id: sl.id, seed: { runId: "run_f", agentId: "agent_slack", conversation: "C7", thread: "1700000017.000100", chatType: "channel", asker: "U1" } });
@@ -712,7 +751,7 @@ test("channels: a URL-mode input becomes a private connect card", { timeout: 180
       await fixture("seed", { id: sl.id, seed: { runId: "run_u", agentId: "agent_slack", conversation: "C8", thread: "1700000018.000100", chatType: "channel", asker: "U1" } });
       const before = calls.length;
       await fixture("event", { id: sl.id, event: urlInput("inp_u", "run_u", "agent_slack", sl.id) });
-      const follow = await waitFor("follow-up", () => calls.slice(before).find(call => call.path === "/slack/api/chat.postMessage" && /couldn't be sent privately/.test(call.body.text)));
+      const follow = await waitFor("follow-up", () => calls.slice(before).find(call => call.path === "/slack/api/chat.postMessage" && /couldn't be sent to them privately\. To try again, they can press Cancel here and ask again\./.test(call.body.text)));
       assert.deepEqual(follow.body.blocks.at(-1).elements.map((b: any) => b.value), ["inp:inp_u:n"]);
       await new Promise(resolve => setTimeout(resolve, 300));
       const publicPosts = calls.slice(before).filter(call => call.path === "/slack/api/chat.postMessage" && call.body.channel === "C8");
@@ -737,7 +776,7 @@ test("channels: a URL-mode input becomes a private connect card", { timeout: 180
     const before = calls.length;
     await fixture("interrupted", { id: sl.id, seed: { targetKey: "C9|1700000019.000100", inputId: "inp_i", url: SECRET_URL } });
     // The thread's line already went out: it is edited into the notice, not followed by a second message.
-    await waitFor("notice", () => calls.slice(before).find(call => call.path === "/slack/api/chat.update" && /may not have been sent privately/.test(call.body.text)));
+    await waitFor("notice", () => calls.slice(before).find(call => call.path === "/slack/api/chat.update" && /may not have reached Ada\. If they have it, they can finish there and press Done\./.test(call.body.text)));
     await new Promise(resolve => setTimeout(resolve, 300));
     assert.equal(calls.slice(before).filter(call => call.path === "/slack/api/chat.postMessage" && call.body.channel === "C9").length, 0);
     const state = await fixture("state", { id: sl.id });
@@ -773,7 +812,7 @@ test("channels: a URL-mode input becomes a private connect card", { timeout: 180
       await json(await request(`/v2/channels/${sl.id}`, "PATCH", { status: "disabled" }));
       const off = await fixture("state", { id: sl.id });
       assert.ok(!URL_MARKERS.some(marker => JSON.stringify(off.outbox).includes(marker)), "dropped once the channel is off");
-      assert.match(JSON.stringify(off.outbox), /couldn't be sent privately/);
+      assert.match(JSON.stringify(off.outbox), /couldn't be sent to them privately/);
       assert.ok(!/check your private message/.test(JSON.stringify(off.outbox.filter((row: any) => row.state === "pending"))), "no line pointing at a page that won't come");
     } finally {
       ephemeralRateLimited = false;
@@ -788,6 +827,7 @@ test("channels: a URL-mode input becomes a private connect card", { timeout: 180
     await fixture("event", { id: sl.id, event: bad });
     const notice = await waitFor("notice", () => calls.find(call => call.path === "/slack/api/chat.postMessage" && call.body.channel === "C12"));
     assert.ok(!URL_MARKERS.some(marker => notice.raw.includes(marker)));
+    assert.match(notice.body.text, /the sign-in link can't be used here\. They can press Cancel to go on without it\./);
     const tsOf = (await waitForAsync("ref", async () => (await fixture("state", { id: sl.id })).inputs.find((row: any) => row.input_id === "inp_v")?.message_ref)).split(":")[1];
     const before = calls.length;
     assert.equal((await press("U1", "inp:inp_v:n", "notice", "C12", "1700000032.000100", false, tsOf)).status, 200);
@@ -805,7 +845,8 @@ test("channels: a URL-mode input becomes a private connect card", { timeout: 180
     assert.equal(card.body.blocks.at(-1).elements[0].url, SECRET_URL);
     assert.ok(!URL_MARKERS.some(marker => String(card.body.text).includes(marker)), "not in the notification text");
     await new Promise(resolve => setTimeout(resolve, 300));
-    assert.equal(calls.slice(before).filter(call => call.path === "/slack/api/chat.postMessage").length, 0);
+    // Another case's resumed run may post its Stop control ("Working on it…") in its own channel meanwhile.
+    assert.deepEqual(calls.slice(before).filter(call => call.path === "/slack/api/chat.postMessage" && (call.body.channel === "D1" || /connect an account/.test(call.body.text))), []);
   });
 
   await t.test("telegram: the page goes to the asker's private chat, never the group", async () => {
@@ -836,6 +877,8 @@ test("channels: a URL-mode input becomes a private connect card", { timeout: 180
     const state = await fixture("state", { id: em.id });
     const outbox = JSON.stringify(state.outbox);
     assert.ok(!URL_MARKERS.some(marker => outbox.includes(marker)), "no email part carries the page");
-    assert.match(outbox, /can't be shown here: finish it in the camelRun console/);
+    const notice = state.outbox.map((row: any) => JSON.parse(row.body_json)).find((body: any) => body.op === "send");
+    assert.equal(notice.part.markdown, "**Sign-in needed**\nAda needs to connect an account before the agent can continue, and that can't be done by email. "
+      + "Please contact the team that runs this agent: they can cancel this request or help you another way. The agent won't read replies here until the request is closed.");
   });
 });

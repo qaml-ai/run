@@ -362,7 +362,7 @@ export const telegramAdapter: ChannelAdapter = {
 
   async ackAction(ctx, event, text, options) {
     if (!event.action) return;
-    const answered = call(ctx, "answerCallbackQuery", { callback_query_id: event.action.id, ...(text ? { text: text.slice(0, 200) } : {}) });
+    const answered = call(ctx, "answerCallbackQuery", { callback_query_id: event.action.id, ...(text ? { text: text.slice(0, 200) } : {}), ...(text && options?.tell ? { show_alert: true } : {}) });
     if (!options?.replace || !text) return void await answered;
     // A query too old to answer (the answer took a while) must not keep the card and its link: replace it anyway.
     await answered.catch(() => {});

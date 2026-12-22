@@ -212,6 +212,48 @@ export function signInUrl(input: { kind: string; prompt?: Record<string, unknown
 }
 
 /**
+ * What a conversation reads when a sign-in page didn't go privately to its person (`name`; `direct` when the
+ * conversation is theirs alone), never with the link. It says what they can still do there. `gap`: the page wasn't
+ * sent, may not have been, or its link can't be shown (`signInUrl`). Without buttons (email) nothing on the channel
+ * finishes or cancels it, and messages wait behind it, so the people who run the agent have to step in.
+ */
+export function signInNoticeText(
+  person: { name: string; direct: boolean },
+  gap: "unsent" | "unsure" | "bad_link",
+  channel: { id: string; buttons: boolean; privateSend?: "ephemeral" | "dm" | "none" },
+): string {
+  const { name, direct } = person;
+  if (!channel.buttons) {
+    return `${name} needs to connect an account before the agent can continue, and that can't be done ${channel.id === "email" ? "by email" : "here"}. `
+      + "Please contact the team that runs this agent: they can cancel this request or help you another way. "
+      + "The agent won't read replies here until the request is closed.";
+  }
+  if (gap === "unsure") {
+    return direct
+      ? "The sign-in page may not have reached you. If you have it, finish there and press Done. If not, press Cancel here and ask again."
+      : `The sign-in page may not have reached ${name}. If they have it, they can finish there and press Done. If not, they can press Cancel here and ask again.`;
+  }
+  const needs = `${direct ? "You need" : `${name} needs`} to connect an account before the agent can continue`;
+  if (gap === "bad_link") {
+    return `${needs}, but the sign-in link can't be used here. ${direct ? "Press" : "They can press"} Cancel to go on without it.`;
+  }
+  if (direct) return `${needs}, but the sign-in page couldn't be sent. To try again, press Cancel here and ask again.`;
+  // A Telegram bot can only write to someone who has started it.
+  const start = channel.privateSend === "dm" ? "press Start in a private chat with this bot (if they haven't yet), then " : "";
+  return `${needs}, but the sign-in page couldn't be sent to them privately. To try again, they can ${start}press Cancel here and ask again.`;
+}
+
+/**
+ * Whether an answer that failed can be given again: the agent still holds the request. At the concurrency limit (429)
+ * or out of credit (402) the input stays pending, and so it does when the agent couldn't be reached or restarted
+ * (delivery is idempotent). Any other refusal is final.
+ */
+export function mayAnswerAgain(error: { status: number; code: string } | null): boolean {
+  if (!error || error.code === "input_answer_in_progress") return true;
+  return error.status === 402 || error.status === 429 || (error.status >= 500 && error.code !== "missing_turn_state");
+}
+
+/**
  * Who may answer an agent's question or approval on a channel. The owner and `access.approvers` answer both, as a
  * verified sender only: an unverified email From can name anyone. The person whose message started the turn answers
  * its questions. On a channel shared beyond its owner they never answer its approvals: a customer writing to a support

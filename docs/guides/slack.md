@@ -188,13 +188,16 @@ couldn't be read" (`setup.permissionsUnknown`).
   the card is all there is. **Done** continues the tool call (the elicitation's accept), **Cancel** declines it; once
   the answer is in, the card is replaced by the outcome ("Thanks, continuing.", "Sign-in cancelled.", or "This request
   is no longer open." when it expired or was answered elsewhere) and the thread line edited ("Account connected by
-  <name>."). Only that person may press them, not the owner or an approver. A reply never answers it, and a message
-  from them while it waits doesn't cancel it either: the agent reads that message once the sign-in is finished or
-  cancelled. If Slack can't show the card there (the person or the bot isn't in the channel), it goes to their DM with
-  the bot; if that fails too, the thread is told so, with a **Cancel** button and still without the link. Ephemeral
-  cards are not saved by Slack: they disappear on reload and don't show on the person's other devices; if it is gone,
-  answer with `POST /v2/agents/:id/inputs/:inputId`. Only an `https` page is shown; the link is
-  never written to the event log, nor kept in the channel's delivery queue once sent.
+  <name>."). A press that doesn't go through (the account is at its limit of busy agents, or the agent couldn't be
+  reached) leaves the card as it is and tells them to press again in a minute. Only that person may press them, not
+  the owner or an approver. A reply never answers it, and a message from them while it waits doesn't cancel it either:
+  the agent reads that message once the sign-in is finished or cancelled. If Slack can't show the card there (the
+  person or the bot isn't in the channel), it goes to their DM with the bot; if that fails too, the thread is told so,
+  with a **Cancel** button and still without the link, and they can cancel and ask again. Ephemeral cards are not saved
+  by Slack: they disappear on reload and don't show on the person's other devices. If it is gone, stop the run in the
+  console, or decline the request with `POST /v2/agents/:id/inputs/:inputId` and `{ "approved": false }`; then they can
+  ask again. Only an `https` page is shown; the link is never written to the event log, nor kept in the channel's
+  delivery queue once sent.
 - **Proactive messages.** The agent posts to a thread, a known conversation or a new thread with
   `send_channel_message` (default 100 a day).
 - **What it ignores.** Messages from bots (its own, other apps, Slackbot reminders), edits, deletions and joins.

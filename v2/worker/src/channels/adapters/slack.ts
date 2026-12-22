@@ -473,8 +473,14 @@ export const slackAdapter: ChannelAdapter = {
   },
 
   async ackAction(ctx, event, text, options) {
-    // Only `replace` is answered (a private card, which chat.update can't reach): with the press's response_url.
-    // Elsewhere the core edits the message itself, and Slack shows nothing for a plain acknowledgement.
+    // Slack shows nothing for a plain acknowledgement; `tell` is a message only the person who pressed sees, there.
+    if (options?.tell && text) {
+      const at: Target = { conversation: event.conversation.id, ...(event.thread ? { thread: event.thread.id } : {}) };
+      await call(ctx, "chat.postEphemeral", { ...where(at), user: event.sender.id, text });
+      return;
+    }
+    // `replace` is for a private card, which chat.update can't reach: with the press's response_url. Elsewhere the
+    // core edits the message itself.
     const responseUrl = event.meta?.responseUrl;
     if (!options?.replace || !responseUrl || !text) return;
     let url: URL;
