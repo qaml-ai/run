@@ -79,6 +79,13 @@ def agent_body(config: Optional[Union[AgentConfig, Mapping[str, Any]]], options:
     return compact(body)
 
 
+def trace_headers(traceparent: Optional[str]) -> Dict[str, str]:
+    """Skip malformed input that could break HTTP. The server validates the IDs and version."""
+    if traceparent and re.fullmatch(r"[0-9a-f-]{55}", traceparent):
+        return {"traceparent": traceparent}
+    return {}
+
+
 def run_body(
     prompt: str,
     *,
@@ -332,8 +339,9 @@ class _BaseAgentHandle:
 
 
 class _BaseRunStream:
-    def __init__(self, body: Dict[str, Any], throw_on_error: bool) -> None:
+    def __init__(self, body: Dict[str, Any], throw_on_error: bool, traceparent: Optional[str]) -> None:
         self._body = body
+        self._headers = trace_headers(traceparent)
         self._throw_on_error = throw_on_error
         self._result: Optional[RunRecord] = None
         self._text: List[str] = []

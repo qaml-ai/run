@@ -4,10 +4,11 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as z from "zod";
 import { FILE_LIMITS } from "./lib/limits.ts";
 import { managedMcpCalls, type ManagedMcpCall } from "./v3/workflows.ts";
-import { boundRunReply, MAX_RUN_REPLY_BYTES } from "./run-poll.ts";
+import { boundRunReply, MAX_RUN_REPLY_BYTES, traceparentField } from "./run-poll.ts";
 import { fitPrefix, prettyBytes } from "./hosted-mcp-evals.ts";
 import type { McpExtraLike } from "./hosted-mcp-swarm.ts";
 import { MCP_BUDGET_POLICY } from "./hosted-mcp-workflows.ts";
+import { withTraceparent } from "./lib/traceparent.ts";
 import { sharedAgentConfigFields } from "./hosted-mcp-agent-config.ts";
 import { collectSensitiveStrings, scrubSecretsFromText, SENSITIVE_MCP_META_KEY } from "./lib/sensitive-mcp.ts";
 import { boundSqlReply, SQL_MCP_MAX_BYTES, type SqlQueryResponse } from "./observability/sql-query.ts";
@@ -67,7 +68,7 @@ function fields(): Partial<Record<V3Operation, z.ZodRawShape>> {
     name: z.string().min(1).describe("Plain filename up to 255 UTF-8 bytes. No surrounding whitespace, separators, control characters, . or .."),
     contentType: z.string().max(255).optional(),
   };
-  const run = { prompt: z.string(), wait: flag, idempotencyKey: text, actor: text, spendLimitUsd: num, outputSchema: any, files: any };
+  const run = { traceparent: traceparentField, prompt: z.string(), wait: flag, idempotencyKey: text, actor: text, spendLimitUsd: num, outputSchema: any, files: any };
   const workflow = {
     code: z.string(), input: any, wait: flag, idempotencyKey: text, name: text, description: text.nullable(),
     phases: any, timeoutSeconds: num, maxChildren: num, actor: text, notify: any,
@@ -124,7 +125,7 @@ function fields(): Partial<Record<V3Operation, z.ZodRawShape>> {
     update_agent: defaults,
     create_session: {
       key: text, agent: text.describe(`Agent ID or slug. Omit to create one ${UNTITLED_AGENT}.`),
-      idempotencyKey: text, ...config,
+      idempotencyKey: text, prompt: text, traceparent: traceparentField, ...config,
     },
     list_sessions: {
       ...page, agent: text.describe(`Agent ID, slug or ${UNASSIGNED}.`),
@@ -160,7 +161,7 @@ function fields(): Partial<Record<V3Operation, z.ZodRawShape>> {
     compact_session: context,
     reset_context: context,
     fork_session: { key: text, atSeq: num, atCommit: text, forkRepo: flag, instructions: text },
-    answer_input: { approved: flag, answer: any, wait: flag, message: text, actor: text },
+    answer_input: { approved: flag, answer: any, wait: flag, message: text, actor: text, traceparent: traceparentField },
     start_workflow: { ...workflow, ...aliases, budgetUsd, pauseOnBudget: flag, spendLimitUsd: num.nullable() },
     list_workflows: { limit: num, status: text, cursor: text },
     resume_workflow: { budgetUsd: budgetUsd.nullable().optional() },
@@ -280,9 +281,12 @@ export function createV3McpServer(
           error: { code: "budget_required", message: "Hosted MCP cannot remove a workflow budget" },
         }) }] };
       }
+      // The parent is transport metadata. Keep it out of the session creation idempotency hash.
+      const parent = "traceparent" in shape ? body.traceparent as string | undefined : undefined;
+      if ("traceparent" in shape) delete body.traceparent;
       const request = new Request(url, { method, headers, body: query ? undefined : JSON.stringify(body) });
       if (workflow && managed) managedMcpCalls.set(request, managed(extra));
-      const response = await dispatch(request);
+      const response = await withTraceparent(parent, () => dispatch(request));
       const data = await response.json<Record<string, unknown>>();
       // A session bearer belongs to the API client and must never enter model context.
       if (name === "create_session" || name === "fork_session") delete data.sessionToken;

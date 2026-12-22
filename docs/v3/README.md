@@ -330,6 +330,13 @@ exposes `client.upload_files(session, files)`. Both return the REST envelope.
   run retries. Set `wait: false` to submit and poll. The run has `id`, `sessionId`
   and its own `status` (`queued`, `running`, `input_required`, `completed`, `failed`
   or `cancelled`).
+- To continue a caller's [OpenTelemetry trace](../guides/otel.md), send a W3C
+  version `00` `traceparent` header on either request or on `POST /v3/sessions` with
+  a prompt. Use `--traceparent` in the CLI or the `traceparent` argument on
+  `send_message`, `start_run` or `create_session` in hosted MCP. An `answer_input`
+  request can supply a parent for a new background result run. Resumed runs
+  keep their original trace. Invalid values on new runs
+  start a new trace. Every run span has `gen_ai.conversation.id` set to the session ID.
 - `admission` defaults to `queue`. Use `reject` for an immediate 429 at a team limit.
   `whileRunning` defaults to `queue`. Use `steer` to redirect active work.
   Use queue mode for `files` (each needs `path`, `commit` and `contentType`),

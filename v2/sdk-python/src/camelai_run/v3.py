@@ -28,12 +28,12 @@ class _Operations(Generic[_Result]):
     def __init__(self, request: Callable[..., _Result]) -> None:
         self._request = request
 
-    def _send(self, method: str, path: str, fields: _Json) -> _Result:
+    def _send(self, method: str, path: str, fields: _Json, *, traceparent: str | None = None) -> _Result:
         options = {b.camel(key): value for key, value in fields.items()}
         if method in ("GET", "DELETE"):
             return self._request(method, path, params=b.compact(options))
         # Preserve explicit nulls on writes (e.g. clearing a spend limit).
-        headers = {}
+        headers = b.trace_headers(traceparent)
         if path == "/v3/sessions" and "idempotencyKey" in options:
             retry_key = options.pop("idempotencyKey")
             if retry_key is not None:
@@ -73,11 +73,11 @@ class _Operations(Generic[_Result]):
 
     def create_session(
         self, *, agent: str | None = None, key: str | None = None,
-        idempotency_key: str | None = None, **options: Any,
+        idempotency_key: str | None = None, traceparent: str | None = None, **options: Any,
     ) -> _Result:
         """Omit agent to create a new Untitled agent alongside the session."""
         options.update(b.compact({"agent": agent, "key": key, "idempotencyKey": idempotency_key}))
-        return self._send("POST", "/v3/sessions", options)
+        return self._send("POST", "/v3/sessions", options, traceparent=traceparent)
 
     def list_sessions(self, *, state: SessionState | None = None, **options: Any) -> _Result:
         return self._send("GET", "/v3/sessions", dict(options, state=state))
@@ -111,11 +111,11 @@ class _Operations(Generic[_Result]):
     def upload_files(self, session: str, files: list[_Json]) -> _Result:
         return self._send("POST", f"/v3/sessions/{_segment(session)}/files", {"files": files})
 
-    def send_message(self, session: str, prompt: str, **options: Any) -> _Result:
-        return self._send("POST", f"/v3/sessions/{_segment(session)}/messages", dict(options, prompt=prompt))
+    def send_message(self, session: str, prompt: str, *, traceparent: str | None = None, **options: Any) -> _Result:
+        return self._send("POST", f"/v3/sessions/{_segment(session)}/messages", dict(options, prompt=prompt), traceparent=traceparent)
 
-    def start_run(self, session: str, prompt: str, **options: Any) -> _Result:
-        return self._send("POST", f"/v3/sessions/{_segment(session)}/runs", dict(options, prompt=prompt))
+    def start_run(self, session: str, prompt: str, *, traceparent: str | None = None, **options: Any) -> _Result:
+        return self._send("POST", f"/v3/sessions/{_segment(session)}/runs", dict(options, prompt=prompt), traceparent=traceparent)
 
     def list_session_runs(self, session: str) -> _Result:
         return self._send("GET", f"/v3/sessions/{_segment(session)}/runs", {})
@@ -165,8 +165,8 @@ class _Operations(Generic[_Result]):
     def list_inputs(self, session: str) -> _Result:
         return self._send("GET", f"/v3/sessions/{_segment(session)}/inputs", {})
 
-    def answer_input(self, session: str, input_id: str, **options: Any) -> _Result:
-        return self._send("POST", f"/v3/sessions/{_segment(session)}/inputs/{_segment(input_id)}", options)
+    def answer_input(self, session: str, input_id: str, *, traceparent: str | None = None, **options: Any) -> _Result:
+        return self._send("POST", f"/v3/sessions/{_segment(session)}/inputs/{_segment(input_id)}", options, traceparent=traceparent)
 
     def start_workflow(self, session: str, code: str, **options: Any) -> _Result:
         return self._send("POST", f"/v3/sessions/{_segment(session)}/workflows", dict(options, code=code))

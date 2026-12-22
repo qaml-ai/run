@@ -3,6 +3,7 @@ import { withFundingReport } from "./funding-guard.ts";
 import { DurableObject } from "cloudflare:workers";
 import { testOverrideUrl } from "./lib/runtime-env.ts";
 import { createSerializer } from "./lib/reliable.ts";
+import type { TraceParent } from "./lib/traceparent.ts";
 import { timingSafeEqual } from "node:crypto";
 import { redactDetail } from "./lib/voice-socket.ts";
 import { NO_USAGE, realtimePrice, type RealtimePrice, type RealtimeUsage } from "./lib/realtime-provider.ts";
@@ -229,6 +230,7 @@ function snapshotAskRun(run: { id?: string; status?: string; text?: string; usag
 }
 
 interface AskDriverInput {
+  traceParent?: TraceParent;
   v2AgentId: string;
   callId: string;
   n: number;
@@ -798,7 +800,7 @@ export class VoiceCallDO extends DurableObject<Env> {
   }
 
 
-  async elevenTool(tool: string, request: string, secret: string): Promise<ToolAnswer | undefined> {
+  async elevenTool(tool: string, request: string, secret: string, traceParent?: TraceParent): Promise<ToolAnswer | undefined> {
     const answer = Promise.withResolvers<ToolAnswer>();
     const awaiting = await this.serial(async () => {
       const row = await this.ctx.storage.get<Row>("call");
@@ -810,7 +812,7 @@ export class VoiceCallDO extends DurableObject<Env> {
         return false;
       }
       if (tool === "stay_silent") answer.resolve({ ok: true });
-      else await this.ask(row, request, undefined, answer);
+      else await this.ask(row, request, undefined, answer, traceParent);
       return true;
     });
     if (awaiting) return answer.promise;
@@ -1190,6 +1192,7 @@ export class VoiceCallDO extends DurableObject<Env> {
     request: string,
     tool?: string,
     answer?: PromiseWithResolvers<ToolAnswer>,
+    traceParent?: TraceParent,
   ): Promise<void> {
     const cleaned = request.trim();
     const n = ++row.call.asks;
@@ -1222,6 +1225,7 @@ export class VoiceCallDO extends DurableObject<Env> {
         n,
         started,
         prompt,
+        traceParent,
         actor: row.trustedActor === false ? undefined : row.call.subject,
         keyScope: row.options.keyScope,
         spendLimitUsd: remainingBudget,
@@ -1388,7 +1392,7 @@ export class VoiceCallDO extends DurableObject<Env> {
           wait: false,
           ...(input.spendLimitUsd !== undefined ? { spendLimitUsd: input.spendLimitUsd } : {}),
           ...(input.keyScope ? { keyScope: input.keyScope } : {}),
-        });
+        }, { traceParent: input.traceParent });
         runId = current.id;
       }
     } catch {

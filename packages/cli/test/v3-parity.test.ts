@@ -36,10 +36,12 @@ function checkFlags(tool: V3Operation, help: string) {
       const label = `${tool} ${flag} must send ${field}`;
       const { flags } = parseV3(args);
       assert.equal(flags[flag.slice(2)], typeof raw === "string" ? raw : true, label);
-      const { query, body, idempotencyKey } = requestOptions(tool, flags, words);
-      const inHeader = tool === "create_session" && field === "idempotencyKey";
+      const { query, body, idempotencyKey, traceparent } = requestOptions(tool, flags, words);
+      const retryHeader = tool === "create_session" && field === "idempotencyKey";
+      const inHeader = retryHeader || field === "traceparent";
       const inQuery = method === "GET" || method === "DELETE" || field === "secretsFrom";
-      assert.equal(idempotencyKey, inHeader ? expected : undefined, label);
+      assert.equal(idempotencyKey, retryHeader ? expected : undefined, label);
+      assert.equal(traceparent, field === "traceparent" ? expected : undefined, label);
       assert.equal(query[field], inQuery ? String(expected) : undefined, label);
       assert.deepEqual(body?.[field], inHeader || inQuery ? undefined : expected, label);
     }

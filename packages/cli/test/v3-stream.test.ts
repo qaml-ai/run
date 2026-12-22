@@ -11,11 +11,11 @@ const end = { seq: 3, runId: run.id, type: "run_completed", data: { text: run.te
 const afterEnd = { events: [], nextAfter: end.seq, nextCursor: null };
 
 async function cli(args: string[], replies: object[]) {
-  const requests: { method?: string; url: URL; body: unknown }[] = [];
+  const requests: { method?: string; url: URL; body: unknown; traceparent?: string | string[] }[] = [];
   const server = createServer(async (req, res) => {
     let text = "";
     for await (const chunk of req) text += chunk;
-    requests.push({ method: req.method, url: new URL(req.url!, "http://localhost"), body: text && JSON.parse(text) });
+    requests.push({ method: req.method, url: new URL(req.url!, "http://localhost"), body: text && JSON.parse(text), traceparent: req.headers.traceparent });
     res.setHeader("Content-Type", "application/json");
     const reply = replies.shift();
     if (!reply) res.writeHead(503).end(JSON.stringify({ error: { code: "unavailable", message: "Stream interrupted" } }));
@@ -38,7 +38,8 @@ async function cli(args: string[], replies: object[]) {
 
 describe("camelrun v3 streaming", () => {
   it("submits once, drains event pages and emits the settled run as JSONL", async () => {
-    const result = await cli(["sessions", "run", "ticket", "--stream", "--json", "--prompt", "Hi"], [
+    const traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    const result = await cli(["sessions", "run", "ticket", "--stream", "--json", "--prompt", "Hi", "--traceparent", traceparent], [
       { ...run, status: "running" },
       { events: [delta], nextAfter: 1, nextCursor: "1" },
       { events: [delta, { ...delta, seq: 2, runId: "run_other" }, end], nextAfter: 3, nextCursor: null },
@@ -54,6 +55,7 @@ describe("camelrun v3 streaming", () => {
       ["GET", "/v3/sessions/ticket/events"],
     ]);
     assert.deepEqual(result.requests[0].body, { prompt: "Hi", wait: false });
+    assert.deepEqual(result.requests.map(r => r.traceparent), [traceparent, undefined, undefined, undefined, undefined]);
     assert.deepEqual(result.requests.slice(1, 3).map(r => Object.fromEntries(r.url.searchParams)), [
       { after: "0", runId: run.id }, { after: "1", runId: run.id },
     ]);

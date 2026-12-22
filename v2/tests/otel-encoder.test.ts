@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { recordRunResponses } from "../worker/src/agent/run-responses.ts";
@@ -35,13 +36,13 @@ test("OTLP preserves recorded costs, token subsets, retries, limits and call fai
   const sql = nodeSqlStorage();
   t.after(() => sql.db.close());
   sql.exec(`CREATE TABLE runs(id TEXT PRIMARY KEY, status TEXT, started_at INTEGER, ended_at INTEGER,
-    actor TEXT, billing_model TEXT, usage_json TEXT, error_json TEXT, output_grade_json TEXT)`);
+    actor TEXT, billing_model TEXT, usage_json TEXT, error_json TEXT, output_grade_json TEXT, trace_context_json TEXT)`);
   sql.exec(OTEL_TOOLS_SCHEMA);
   sql.exec(`CREATE TABLE run_responses(run_id TEXT REFERENCES runs(id) ON DELETE CASCADE, usage_json TEXT, trace_json TEXT)`);
   const end = Date.now() + 10_000;
   const start = end - 15_000;
   sql.exec(`INSERT INTO runs VALUES ('r','failed',?,?,'alice','openrouter/vendor/requested',
-    '{"costUsd":1.25,"reasoningRetries":1}', '{"code":"spend_limit_exceeded","message":"private"}','{"retries":2}')`, start, end);
+    '{"costUsd":1.25,"reasoningRetries":1}', '{"code":"spend_limit_exceeded","message":"private"}','{"retries":2}',NULL)`, start, end);
   const usage = {
     conversationId: 1, taskId: 2, provider: "openrouter", model: "vendor/actual",
     startedAt: start + 20, inputTokens: 101, cacheReadTokens: 60, cacheWriteTokens: 1, outputTokens: 20,
@@ -66,6 +67,10 @@ test("OTLP preserves recorded costs, token subsets, retries, limits and call fai
   assert.equal(spans.length, 5);
   const [root, chat, modelError, failed, unfinished] = spans;
   assert.equal(root.parentSpanId, undefined);
+  const digest = createHash("sha256").update(JSON.stringify(["tenant", "agent", "r"])).digest("hex");
+  assert.equal(root.traceId, digest.slice(0, 32));
+  assert.equal(root.spanId, digest.slice(32, 40) + "00000001");
+  assert.equal(chat.spanId, digest.slice(32, 40) + "00000002");
   assert.match(root.traceId, /^[0-9a-f]{32}$/);
   assert.equal(new Set(spans.map(s => s.spanId)).size, spans.length);
   for (const s of spans.slice(1)) {
@@ -118,6 +123,18 @@ test("OTLP preserves recorded costs, token subsets, retries, limits and call fai
   assert.deepEqual(chats.map(s => s.status.code), [2, 1]);
   assert.equal(chats[0].endTimeUnixNano, rejected.endedAt + "000000");
   assert.equal(chats[1].startTimeUnixNano, retry.startedAt + "000000");
+  const context = { traceId: "a".repeat(32), rootSpanId: "f".repeat(16), parentSpanId: "0000000000000001" };
+  sql.exec("UPDATE runs SET trace_context_json=?", JSON.stringify(context));
+  const continued = read(await trace());
+  assert.deepEqual(read(await trace()), continued);
+  assert.equal(continued[0].spanId, context.rootSpanId);
+  assert.equal(continued[0].parentSpanId, context.parentSpanId);
+  assert.equal(continued[1].spanId, "0000000000000002", "skip zero and the caller even on wraparound");
+  for (const s of continued) {
+    assert.equal(s.traceId, context.traceId);
+    assert.deepEqual(fields(s)["gen_ai.conversation.id"], { stringValue: "agent" });
+    if (s !== continued[0]) assert.equal(s.parentSpanId, context.rootSpanId);
+  }
   sql.exec("DELETE FROM runs");
   assert.deepEqual(sql.exec("SELECT * FROM run_responses").toArray(), []);
   assert.deepEqual(sql.exec("SELECT * FROM otel_tools").toArray(), []);

@@ -31,6 +31,8 @@ export const MAX_TOOL_NAME = 100;
 /** `AgentDO.getEvents` returns at most this many events per page; a full page means more may follow. */
 export const EVENT_PAGE_SIZE = 500;
 
+export const traceparentField = z.string().optional().describe("W3C v00 trace parent");
+
 export const waitSecondsSchema = z.number().int().min(0).max(MAX_WAIT_SECONDS)
   .describe(`Seconds to wait for the run to finish (0-${MAX_WAIT_SECONDS}). A run still going at the deadline returns status running with a cursor; call again to keep waiting`);
 export const eventCursorSchema = z.number().int().min(0)

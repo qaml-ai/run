@@ -12,7 +12,7 @@ const defaults: Fields = {
   idleTtlSeconds: "integer", repoId: "text", branch: "text", keyScope: "text",
 };
 const run: Fields = {
-  prompt: "text", wait: "boolean", idempotencyKey: "text", actor: "text", spendLimitUsd: "number",
+  prompt: "text", wait: "boolean", idempotencyKey: "text", traceparent: "text", actor: "text", spendLimitUsd: "number",
   outputSchema: "json", files: "json", maxSteps: "integer",
 };
 const workflow: Fields = {
@@ -55,7 +55,7 @@ export const fields: Partial<Record<string, Fields>> = {
   create_agent: { slug: "text", name: "text", secretsFrom: "text", ...defaults },
   update_agent: { name: "text", secretsFrom: "text", ...defaults },
   replace_agent: { name: "text", secretsFrom: "text", ...defaults },
-  create_session: { key: "text", agent: "text", idempotencyKey: "text", prompt: "text", ...defaults },
+  create_session: { key: "text", agent: "text", idempotencyKey: "text", traceparent: "text", prompt: "text", ...defaults },
   list_sessions: {
     ...page, agent: "text", state: "text", includeSystem: "boolean", modelDiffers: "boolean", order: "text", prefix: "text",
     channel: "text", personId: "text", person: "text", email: "text",
@@ -81,7 +81,7 @@ export const fields: Partial<Record<string, Fields>> = {
   import_history: { messages: "json", append: "boolean", compaction: "json" },
   compact_session: context, reset_context: context,
   fork_session: { key: "text", atSeq: "integer", atCommit: "text", forkRepo: "boolean", instructions: "text" },
-  answer_input: { approved: "boolean", answer: "answer", wait: "boolean", message: "text", actor: "text" },
+  answer_input: { approved: "boolean", answer: "answer", wait: "boolean", message: "text", actor: "text", traceparent: "text" },
   start_workflow: { ...workflow, ...workflowAliases, pauseOnBudget: "boolean", spendLimitUsd: "number" },
   list_workflows: { limit: "integer", status: "text", cursor: "text" },
   resume_workflow: { budgetUsd: "number" },

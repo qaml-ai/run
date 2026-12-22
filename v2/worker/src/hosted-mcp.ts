@@ -1,3 +1,4 @@
+import { requestTraceParent, withTraceparent } from "./lib/traceparent.ts";
 import { approvalPerson, normalizeApprovalSummary } from "./lib/approval.ts";
 import { parseOffsetCursor as parseMcpCursor } from "./lib/mcp-repos-bound.ts";
 import { apiError } from "./lib/error-codes.ts";
@@ -91,7 +92,7 @@ export const AGENT_MCP_CORS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
   "Access-Control-Allow-Headers":
-    "Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version, Last-Event-ID",
+    "Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version, Last-Event-ID, traceparent",
   "Access-Control-Expose-Headers": "WWW-Authenticate, Mcp-Session-Id, MCP-Protocol-Version, Retry-After",
 };
 
@@ -1234,7 +1235,7 @@ async function settleElicitationReply(
           ? { approved: true, answer: content, wait: false }
           : { approved: true, answer: "answer" in content ? content.answer : content, wait: false };
   try {
-    await stub.respondToInput(input.id, body, trustedResponder);
+    await stub.respondToInput(input.id, body, trustedResponder, undefined, requestTraceParent());
   } catch (err) {
     if (extractApiError(err)?.status !== 409) throw err;
   }
@@ -1770,12 +1771,12 @@ export function createTenantMcpServer(
 
   register("start_agent", "Start an agent",
     `Create or update a keyed agent (omit model for account default, azure/gpt-6-luna unless overridden; $1 starter credit covers only azure/gpt-6-luna) and send its first prompt. Waits at most waitSeconds (default ${DEFAULT_WAIT_SECONDS}, max ${MAX_WAIT_SECONDS}); running returns taskId/cursor for task_status.`,
-    startAgentFields, { ...destructiveAnn, openWorldHint: true }, async ({ key, message, actor, wait, waitSeconds, ...config }, extra) => {
+    startAgentFields, { ...destructiveAnn, openWorldHint: true }, async ({ key, message, actor, wait, waitSeconds, traceparent, ...config }, extra) => {
       // Creating needs agent:admin (checked by register) and the first message agent:run; OAuth sessions hold both.
       if (auth.kind !== "oauth") assertTenantScope(auth, "agent:run");
       if (actor !== undefined && runCreds.kind !== "tenant") throw apiError("forbidden", "A tenant credential is required to set the run actor");
       const agent = await upsertAgent({ key, ...config });
-      const run = await startPreparedRun(env, ctx, runCreds, agent.id, { prompt: message, wait: false, ...(actor !== undefined ? { actor } : {}) });
+      const run = await withTraceparent(traceparent, () => startPreparedRun(env, ctx, runCreds, agent.id, { prompt: message, wait: false, ...(actor !== undefined ? { actor } : {}) }));
       const waitMs = resolveWaitMs({ wait, waitSeconds }, DEFAULT_WAIT_SECONDS);
       const wrap = (r: Record<string, unknown>) => ({ agent, run: r });
       return wrap(await followAndSummarizeRun(getAgentStub(env, agent.id), { id: agent.id, key: agent.key }, run, waitMs, extra, undefined, { wrap }));
@@ -1820,16 +1821,17 @@ export function createTenantMcpServer(
     "Send one user prompt to an existing agent and return its reply or run ID. This does not create, configure, or schedule an agent. The run uses account credits and the agent can use its configured tools, subject to its existing approvals. If the result is still running, use get_run to read it.",
     {
       message: z.string().min(1),
+      traceparent: startAgentFields.traceparent,
       requestId: z.string().min(1).max(120).optional().describe("Reuse to retry the same run"),
       wait: runWaitField,
       steer: z.boolean().optional().describe("If true, deliver the prompt to the active run; otherwise queue it"),
       from: z.string().optional().describe("Legacy. Sender is authenticated account"),
       allowDisconnected: z.boolean().optional().describe("Legacy. Cannot bypass tool availability"),
-    }, { ...addAnn, openWorldHint: true }, async ({ message, requestId, wait, steer, allowDisconnected }, { entry, stub }, extra) => {
+    }, { ...addAnn, openWorldHint: true }, async ({ message, requestId, wait, steer, allowDisconnected, traceparent }, { entry, stub }, extra) => {
       if (allowDisconnected) throw new ApiError(400, "invalid_request", "V2 does not support allowDisconnected; reconnect the agent's tools instead.");
-      const run = await startPreparedRun(env, ctx, runCreds, entry.id, {
+      const run = await withTraceparent(traceparent, () => startPreparedRun(env, ctx, runCreds, entry.id, {
         prompt: message, idempotencyKey: requestId, whileRunning: steer ? "steer" : "queue", wait: false,
-      });
+      }));
       return followAndSummarizeRun(stub, entry, run,
         resolveWaitMs({ waitSeconds: legacyWaitSeconds(wait) }, DEFAULT_WAIT_SECONDS), extra);
     }, "agent:run");
@@ -1839,6 +1841,7 @@ export function createTenantMcpServer(
     {
       actor: startAgentFields.actor,
       message: z.string().min(1),
+      traceparent: startAgentFields.traceparent,
       requestId: z.string().min(1).max(120).optional()
         .describe("Reuse to retry the same run"),
       whileRunning: z.enum(["queue", "steer"]).optional()
@@ -1849,12 +1852,12 @@ export function createTenantMcpServer(
       ...runLimitFields,
       outputSchema: z.record(z.string(), z.unknown()).optional(),
     }, { ...addAnn, openWorldHint: true },
-    async ({ message, actor, requestId, whileRunning, wait, waitSeconds, runLimits, ...options }, { entry, stub }, extra) => {
+    async ({ message, actor, requestId, whileRunning, wait, waitSeconds, runLimits, traceparent, ...options }, { entry, stub }, extra) => {
       if (actor !== undefined && runCreds.kind !== "tenant") throw apiError("forbidden", "A tenant credential is required to set the run actor");
-      const run = await startPreparedRun(env, ctx, runCreds, entry.id, {
+      const run = await withTraceparent(traceparent, () => startPreparedRun(env, ctx, runCreds, entry.id, {
         prompt: message, ...(actor !== undefined ? { actor } : {}), idempotencyKey: requestId, whileRunning, wait: false, ...options,
         runLimits: normalizeRunLimitsConfig(runLimits, { allowZeroCost: true }),
-      });
+      }));
       return followAndSummarizeRun(stub, entry, run, resolveWaitMs({ wait, waitSeconds }, DEFAULT_WAIT_SECONDS), extra);
     }, "agent:run");
 
@@ -2018,6 +2021,7 @@ export function createTenantMcpServer(
     `Answer a pending approval, human question, or parked background workflow wait (including MCP task \`input_required\` waits) on an agent and resume its paused run or workflow. Supports both v2 (inputId/waitId, approved, answer, actor, message) and v1/alias (id, value) parameters. Waits for the resumed run/workflow at most waitSeconds (default ${DEFAULT_WAIT_SECONDS}, max ${MAX_WAIT_SECONDS}); a run still going returns status running with taskId and cursor.`,
     {
       inputId: z.string().min(1).optional().describe("Pending input or workflow wait ID (inp_...)"),
+      traceparent: startAgentFields.traceparent,
       waitId: z.string().min(1).optional().describe("Alias for inputId (parked workflow wait ID)"),
       id: z.string().min(1).optional().describe("Alias for inputId"),
       approved: z.boolean().optional()
@@ -2032,7 +2036,7 @@ export function createTenantMcpServer(
       wait: z.boolean().optional().describe(`Wait for the resumed run or workflow to settle (default true, at most ${MAX_WAIT_SECONDS} s)`),
       waitSeconds: waitSecondsSchema.optional(),
     }, { ...destructiveAnn, openWorldHint: true },
-    async ({ inputId, waitId, id, approved, answer, value, message, actor, wait, waitSeconds }, { entry, stub }, extra) => {
+    async ({ inputId, waitId, id, approved, answer, value, message, actor, wait, waitSeconds, traceparent }, { entry, stub }, extra) => {
       if (actor !== undefined && auth.kind !== "tenant") {
         throw new ApiError(403, "forbidden", "A tenant credential is required to set the input actor");
       }
@@ -2050,7 +2054,8 @@ export function createTenantMcpServer(
       const trustedResponder = actor !== undefined ? auth.kind === "tenant" : true;
       // Answer without waiting in the agent, then follow the resumed run or workflow here under the same 45 s cap as send_message.
       try {
-        const run = await stub.respondToInput(resolvedInputId, answerPayload, trustedResponder);
+        const run = await withTraceparent(traceparent, () =>
+          stub.respondToInput(resolvedInputId, answerPayload, trustedResponder, undefined, requestTraceParent()));
         return followAndSummarizeRun(stub, entry, run, followMs, extra);
       } catch (err) {
         if (extractApiError(err)?.code !== "input_not_found") throw err;
@@ -2304,6 +2309,7 @@ export async function servePerAgentMcp(
       ].join("\n\n"),
       inputSchema: {
         text: z.string().min(1),
+        traceparent: startAgentFields.traceparent,
         requestId: z.string().regex(/^[A-Za-z0-9_-]{1,80}$/).optional()
           .describe("Reuse for the same reply without resending"),
       },
@@ -2312,7 +2318,7 @@ export async function servePerAgentMcp(
         readOnlyHint: false, destructiveHint: false, openWorldHint: true,
       },
     },
-    (async ({ text, requestId }: { text: string; requestId?: string }, extra: McpExtra): Promise<CallToolResult> => {
+    (async ({ text, requestId, traceparent }: { text: string; requestId?: string; traceparent?: string }, extra: McpExtra): Promise<CallToolResult> => {
       if (extra.signal.aborted) return toolTextResult("The call was cancelled before the message was sent", true);
       const effectiveRequestId = requestId ?? (sessionId
         ? `mcp_${(await sha256Hex(`${sessionId}:${String(extra.requestId)}`)).slice(0, 40)}`
@@ -2320,7 +2326,7 @@ export async function servePerAgentMcp(
       const askedIds: string[] = [];
       let started = false;
       try {
-        const run = await startPreparedRun(env, ctx, runCreds, agentId, { prompt: text, idempotencyKey: effectiveRequestId, wait: false });
+        const run = await withTraceparent(traceparent, () => startPreparedRun(env, ctx, runCreds, agentId, { prompt: text, idempotencyKey: effectiveRequestId, wait: false }));
         started = true;
         const outcome = await followAgentRun(stub, run, extra, {
           onInputRequired: async (input, { sendProgress, pushReply }) => {

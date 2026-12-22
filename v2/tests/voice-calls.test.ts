@@ -70,6 +70,7 @@ test("v2 VoiceCallDO: OpenAI WebRTC sideband + ask_agent + hangup AND ElevenLabs
   const elevenWebhookSecret = "whsec_test_elevenlabs_secret_123";
   let elevenWebhookRegistered = 0;
   let elevenAgentCreated = 0;
+  let askSpan: { traceId: string; parentSpanId?: string } | undefined;
 
   const mockUpstream = createServer((req, res) => {
     const chunks: Buffer[] = [];
@@ -77,6 +78,12 @@ test("v2 VoiceCallDO: OpenAI WebRTC sideband + ask_agent + hangup AND ElevenLabs
     req.on("end", () => {
       const raw = Buffer.concat(chunks).toString("utf8");
       const url = new URL(req.url ?? "/", "http://127.0.0.1");
+
+      if (url.pathname === "/v1/traces") {
+        askSpan = JSON.parse(raw).resourceSpans[0].scopeSpans[0].spans[0];
+        res.writeHead(200, { "Content-Type": "application/json" }).end("{}");
+        return;
+      }
 
       // OpenAI WebRTC SDP broker
       if (req.method === "POST" && url.pathname === "/v1/realtime/calls") {
@@ -373,14 +380,22 @@ test("v2 VoiceCallDO: OpenAI WebRTC sideband + ask_agent + hangup AND ElevenLabs
   assert.equal(badToolRes.status, 404);
 
   // ElevenLabs inbound tool call with valid secret → executes AgentDO run and returns reply
+  const collector = await worker.fetch(`${origin}/v2/otel`, {
+    method: "PUT", headers, body: JSON.stringify({ endpoint: mockOrigin }),
+  });
+  assert.equal(collector.status, 200);
+  const traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
   const goodToolRes = await worker.fetch(`${origin}/v2/voice/providers/elevenlabs/tools/ask_agent`, {
     method: "POST",
-    headers: { "Content-Type": "application/json", "X-Voice-Tool-Secret": elevenToolSecret },
+    headers: { "Content-Type": "application/json", "X-Voice-Tool-Secret": elevenToolSecret, traceparent },
     body: JSON.stringify({ conversation_id: "conv_el_999", request: "Say hello to Bob" }),
   });
   assert.equal(goodToolRes.status, 200);
   const toolOut = (await goodToolRes.json()) as { reply?: string };
   assert.ok(toolOut.reply && toolOut.reply.length > 0);
+  for (let i = 0; i < 150 && !askSpan; i++) await new Promise(r => setTimeout(r, 100));
+  assert.equal(askSpan?.traceId, traceparent.split("-")[1]);
+  assert.equal(askSpan?.parentSpanId, traceparent.split("-")[2]);
 
   // ElevenLabs post-call with invalid signature → 400
   const postPayload = JSON.stringify({

@@ -32,7 +32,9 @@ OAuth includes tenant spend. Use query_sql to sum cost_usd by definition_slug on
 Read tools require agent:read. Check cut and coverage. Replies fit 40 KB.
 With an admin API key, use get_otel_export for OTLP status, set_otel_export to replace the endpoint and headers,
 test_otel_export to send a test span and delete_otel_export to remove it. Pass agentId for an override.
-Set confirm to true for writes and test sends. Header values are masked on reads.`;
+Set confirm to true for writes and test sends. Header values are masked on reads.
+Use traceparent on start_agent, run_agent or send_message to continue a W3C trace (version 00).
+Run IDs for tracing survive restarts. gen_ai.conversation.id is the agent or session ID.`;
 
 const time = z.union([z.string(), z.number().int()]).optional();
 const text = z.string().optional();

@@ -1,9 +1,10 @@
 import { buildQuery } from "./agent.ts";
+import { traceHeaders } from "./trace.ts";
 import { DEFAULT_BASE_URL, readEnv, throwHttpError } from "./client.ts";
 import {
-  CamelRunError, type AgentEvent, type CamelRunOptions, type DefinitionConfig, type FetchLike,
+  CamelRunError, type AgentEvent, type AnswerInputPayload, type CamelRunOptions, type DefinitionConfig, type FetchLike,
   type HistoryMessage, type RunFile, type RunOptions, type RunRecord, type RunResponseUsage, type RunResponseTotals, type RunToolCall,
-  type RunUsage, type StatelessRunOptions,
+  type RunUsage, type StatelessRunOptions, type TraceOptions,
 } from "./types.ts";
 import { v3Routes, type V3Operation } from "./v3-routes.ts";
 
@@ -66,7 +67,7 @@ export type CreateSession = Omit<DefinitionConfig, "name"> & {
 export type UploadFile = { name: string; contentType?: string } & (
   { text: string; base64?: never } | { base64: string; text?: never }
 );
-export type StartRun = Omit<RunOptions, "throwOnError" | "signal" | "outputSchema" | "outputSchemaRetries"> & {
+export type StartRun = Omit<RunOptions, "traceparent" | "throwOnError" | "signal" | "outputSchema" | "outputSchemaRetries"> & {
   prompt: string;
   keyScope?: string | null;
   outputSchema?: JsonObject | null;
@@ -138,7 +139,7 @@ type Query = Record<string, string | number | boolean | undefined>;
 type JsonObject = Record<string, unknown>;
 type AgentWriteOptions = { secretsFrom?: string };
 
-export interface RequestOptions {
+export interface RequestOptions extends TraceOptions {
   params?: Record<string, string>;
   query?: Query;
   body?: unknown;
@@ -216,7 +217,7 @@ export class CamelRunV3 {
       }
       return encodeURIComponent(value);
     }) + buildQuery(options.query ?? {});
-    const headers: Record<string, string> = { Authorization: `Bearer ${this.apiKey}` };
+    const headers: Record<string, string> = { Authorization: `Bearer ${this.apiKey}`, ...traceHeaders(options.traceparent) };
     if (options.idempotencyKey !== undefined) headers["Idempotency-Key"] = options.idempotencyKey;
     if (options.body !== undefined) headers["Content-Type"] = "application/json";
     const res = await this.fetchImpl(this.baseUrl + path, {
@@ -241,7 +242,7 @@ export class CamelRunV3 {
   };
 
   readonly sessions = {
-    create: (body: CreateSession = {}, options?: { idempotencyKey?: string }) =>
+    create: (body: CreateSession = {}, options?: TraceOptions & { idempotencyKey?: string }) =>
       this.request<Session & { created: boolean; sessionToken?: string; run?: Run }>("create_session", { ...options, body }),
     list: (query?: { agent?: string; state?: SessionState; includeSystem?: boolean; modelDiffers?: boolean; limit?: number; cursor?: string;
       order?: "id" | "recent"; prefix?: string; channel?: string; person?: string; personId?: string; email?: string }) =>
@@ -257,7 +258,9 @@ export class CamelRunV3 {
     deletion: (session: string) => this.request<Deletion>("get_session_deletion", { params: { session } }),
     uploadFiles: (session: string, files: UploadFile[]) =>
       this.request<{ files: RunFile[] }>("upload_files", { params: { session }, body: { files } }),
-    send: (session: string, body: StartRun) => this.request<Run>("send_message", { params: { session }, body }),
+    send: (session: string, body: StartRun, options?: TraceOptions) => this.request<Run>("send_message", { ...options, params: { session }, body }),
+    answerInput: (session: string, inputId: string, body: AnswerInputPayload, options?: TraceOptions) =>
+      this.request("answer_input", { ...options, params: { session, inputId }, body }),
     events: (session: string, query?: { after?: number | "latest"; runId?: string }) =>
       this.request<{ events: AgentEvent[]; nextAfter: number }>("list_events", { params: { session }, query }),
     history: (session: string, query?: { after?: number; before?: number | "latest"; limit?: number }) =>
@@ -308,7 +311,7 @@ export class CamelRunV3 {
 
   readonly runs = {
     create: (body: StatelessRunOptions & { images?: Array<{ mediaType: string; data: string }> }) => this.request<Omit<Run, "sessionId" | keyof AgentReference | "startedAt" | "idempotencyKey"> & { sessionId: null }>("run_stateless", { body }),
-    start: (session: string, body: StartRun) => this.request<Run>("start_run", { params: { session }, body }),
+    start: (session: string, body: StartRun, options?: TraceOptions) => this.request<Run>("start_run", { ...options, params: { session }, body }),
     list: (query?: Query) => this.request<{ runs: Array<JsonObject & AgentReference & { id: string; runId: string; sessionId: SessionId; title: string | null; activeMs: number; status: Run["status"] }>;
       count: number; nextCursor: string | null; truncated: boolean }>("list_runs", { query }),
     listForSession: (session: string) => this.request<{ runs: Array<Run & { runId: string }> }>("list_session_runs", { params: { session } }),

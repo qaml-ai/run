@@ -30,6 +30,9 @@ import { approvalVerdict, configChanges, framePrompt, mayAnswer, pairingCodeIn, 
 import { conversationMode, headerField, isQuietReply, quoteRuntimeMarkers, mayBecomeQuiet, quietAllowed, spansThreads, triggerMode, triggers } from "./channel-do-pure.ts";
 import { outboxBackoffMs } from "../lib/retry-schedules.ts";
 import { createKeyedSerializer } from "../lib/reliable.ts";
+import { parseTraceparent, type TraceParent } from "../lib/traceparent.ts";
+
+type InboxEvent = InboundEvent & { traceParent?: TraceParent };
 
 /**
  * ChannelDO: one per channel (named by the channel id), hibernating between messages.
@@ -533,6 +536,8 @@ export class ChannelDO extends DurableObject<Env> {
       throw new ApiError(401, "invalid_signature", "Channel request signature is invalid");
     }
     const { events, respond } = await adapter.parse(ctx, input.request);
+    // The inbox can drain after eviction. Keep just the parsed webhook parent with the event.
+    const traceParent = input.request.transport === "webhook" ? parseTraceparent(input.request.headers.traceparent) : undefined;
     if (respond && events.length === 0 && respond.status >= 200 && respond.status < 300) this.log("handshake", "answered");
     if (this.turnedOff()) {
       // Read live: the channel may have been turned off during the awaits above. A turned-off channel takes in no work: verified events (messages, button presses) are dropped and logged, but
@@ -559,7 +564,7 @@ export class ChannelDO extends DurableObject<Env> {
         }
         sql.exec(
           "INSERT INTO inbox (event_id, event_json, next_at, created_at) VALUES (?1, ?2, ?3, ?3)",
-          event.id, JSON.stringify(event), now,
+          event.id, JSON.stringify({ ...event, traceParent }), now,
         );
         this.log("inbound", "received", { eventId: event.id, conversation: event.conversation.id, detail: event.kind, who });
         recorded++;
@@ -717,7 +722,7 @@ export class ChannelDO extends DurableObject<Env> {
       if (!row) return;
       const cfg = this.cfg ?? this.readConfig();
       if (!cfg) return;
-      const event = JSON.parse(row.event_json) as InboundEvent;
+      const event = JSON.parse(row.event_json) as InboxEvent;
       if (cfg.status === "disabled") {
         this.dropPendingInbox();
         return;
@@ -910,7 +915,7 @@ export class ChannelDO extends DurableObject<Env> {
     return { over: false, notify: false };
   }
 
-  private async processInbound(cfg: ChannelRuntimeConfig, event: InboundEvent, who: Who): Promise<void> {
+  private async processInbound(cfg: ChannelRuntimeConfig, event: InboxEvent, who: Who): Promise<void> {
     const adapter = getAdapter(cfg.adapter!);
     if (event.kind === "uninstall") {
       await this.disable(cfg, "app_uninstalled");
@@ -1070,7 +1075,7 @@ export class ChannelDO extends DurableObject<Env> {
         ...(files.length ? { files } : {}),
         // Nor may an unaddressed turn, queued before a run asks something, supersede that question.
         ...(waitsOnOthers || signInOpen || !event.mentionsBot ? { supersedeInputs: false } : {}),
-      }, { origin: "channel", channelTitle });
+      }, { origin: "channel", channelTitle, traceParent: event.traceParent });
       const now = Date.now();
       const inserted = this.sql().exec(
         `INSERT INTO turns (run_id, agent_id, target_key, asker, asker_handle, asker_verified, status, started_at, typing_at, ack_ref, quiet_ok)

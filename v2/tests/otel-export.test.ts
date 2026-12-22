@@ -213,6 +213,7 @@ async function exerciseExport(t: TestContext, analytics: boolean) {
   for (const span of spans) {
     assert.match(span.spanId, /^[a-f0-9]{16}$/);
     assert.equal(span.traceId, root.traceId);
+    assert.equal(attr(span, "gen_ai.conversation.id"), agent.id);
     if (span !== root) assert.equal(span.parentSpanId, root.spanId);
     assert.ok(BigInt(span.endTimeUnixNano) >= BigInt(span.startTimeUnixNano));
   }
@@ -251,10 +252,29 @@ async function exerciseExport(t: TestContext, analytics: boolean) {
   assert.deepEqual((await camel.otel.get(agent.id)).headers, masked);
   assert.equal((await mcp("test", scope)).test.ok, true);
   assert.equal(spansAt(2)[0].name, "camelrun.test");
-  const next = await agent.run('another prompt [CALL:lookup {"fail":true}]');
+  const traceId = "4bf92f3577b34da6a3ce929d0e0e4736";
+  const parentSpanId = "00f067aa0ba902b7";
+  const traceparent = `00-${traceId}-${parentSpanId}-01`;
+  const next = await agent.run('another prompt [CALL:lookup {"fail":true}]', { traceparent });
   assert.equal(next.status, "completed");
   assert.equal(next.toolCalls[0].ok, false);
   await eventually(() => received.length >= 4, "agent override delivery");
+  const roots = new Set<string>();
+  function checkContinued(index: number, conversation: string | undefined, parent = parentSpanId) {
+    const [root, ...children] = spansAt(index);
+    assert.equal(root.name, "invoke_agent");
+    assert.equal(root.parentSpanId, parent);
+    assert.equal(root.traceId, traceId);
+    assert.equal(roots.has(root.spanId), false, "each new run gets a distinct root");
+    roots.add(root.spanId);
+    assert.ok(children.length);
+    for (const span of [root, ...children]) {
+      assert.equal(attr(span, "gen_ai.conversation.id"), conversation ?? attr(root, "camelrun.agent.id"));
+      assert.equal(span.traceId, traceId);
+      if (span !== root) assert.equal(span.parentSpanId, root.spanId);
+    }
+  }
+  checkContinued(3, agent.id);
   const failed = spansAt(3).find(s => attr(s, "gen_ai.operation.name") === "execute_tool");
   assert.ok(failed);
   assert.equal(failed.status.code, 2);
@@ -262,10 +282,81 @@ async function exerciseExport(t: TestContext, analytics: boolean) {
   assert.deepEqual(received.slice(2).map(m => m.path), ["/agent/v1/traces", "/agent/v1/traces"]);
 
   assert.equal((await mcp("delete", scope)).configured, false);
-  const fallback = await agent.run("back to the account");
+  const fallback = await agent.run("back to the account", { traceparent: traceparent.replace(parentSpanId, "0".repeat(16)) });
   await eventually(() => received.length >= 5, "account delivery after deleting the override");
   assert.equal(received[4].path, "/account/v1/traces");
   assert.equal(attr(spansAt(4).find(s => !s.parentSpanId)!, "camelrun.run.id"), fallback.id);
+  assert.notEqual(spansAt(4)[0].traceId, traceId);
+  assert.notEqual(spansAt(4)[0].traceId, root.traceId);
+
+  if (!analytics) {
+    const post = async (path: string, body: unknown, parent = traceparent, method = "POST") => {
+      const res = await fetch(baseUrl + path, {
+        method, headers: { authorization: "Bearer " + apiKey, "content-type": "application/json", traceparent: parent },
+        body: JSON.stringify(body),
+      });
+      const raw = await res.text();
+      assertMasked(raw);
+      assert.ok(res.ok, `${path} returned ${res.status}`);
+      return raw ? JSON.parse(raw) : undefined;
+    };
+    async function checkStart<T>(start: () => Promise<T>, conversation?: string, parent?: string): Promise<T> {
+      const index = received.length;
+      const result = await start();
+      await eventually(() => received.length > index, "trace for run start " + index);
+      checkContinued(index, conversation, parent);
+      return result;
+    }
+    const prompt = "trace me";
+    const streamed = await checkStart(async () => {
+      const stream = agent.stream(prompt, { traceparent });
+      for await (const _ of stream) { /* consume the SSE stream to settlement */ }
+      return stream.result;
+    }, agent.id);
+    assert.equal(streamed.status, "completed");
+    await checkStart(() => post("/v2/agents/first", { prompt, builtins: [] }, traceparent, "PUT"));
+    const creation = { key: "session", builtins: [], prompt, idempotencyKey: "initial" };
+    const { id: session } = await checkStart(() => post("/v3/sessions", creation));
+    const replay = await post("/v3/sessions", creation, traceparent.replace(parentSpanId, "e".repeat(16)));
+    assert.equal(replay.created, false);
+    assert.equal(replay.id, session);
+    for (const path of ["runs", "messages"]) {
+      await checkStart(() => post(`/v3/sessions/${session}/${path}`, { prompt }), session);
+    }
+    for (const v3 of [false, true]) {
+      const client = createMcpClient({
+        send: init => fetch(baseUrl + (v3 ? "/v3/mcp" : "/mcp"), {
+          method: "POST", ...init, headers: { ...init.headers, traceparent },
+        }),
+        defaultBearer: apiKey, onRawText: assertMasked,
+      });
+      const input = v3 ? { session, prompt } : { agent: agent.id, message: prompt };
+      for (const override of [undefined, "c".repeat(16)]) {
+        await checkStart(async () => {
+          const result = await client.call("send_message", {
+            ...input, ...(override && { traceparent: traceparent.replace(parentSpanId, override) }),
+          });
+          assert.equal(result.isError, false);
+        }, v3 ? session : agent.id, override);
+      }
+    }
+
+    // Both facade fast paths and the internal HTTP request for a subsequent OpenAI turn.
+    const model = "mock/default";
+    const oa = await post("/openai/v1/agents", { model, name: "test" });
+    const { id: sessionId } = await checkStart(() => post("/openai/v1/agents/sessions", {
+      agent_id: oa.id, environment: { type: "none" }, input: prompt,
+    }));
+    await checkStart(() => post(`/openai/v1/agents/sessions/${sessionId}/events`, {
+      events: [{ type: "agent.session.input.message", input: [{ role: "user", content: [{ type: "input_text", text: prompt }] }] }],
+    }));
+    const env = await post("/anthropic/v1/environments", { name: "test", config: { type: "cloud", networking: { type: "unrestricted" } } });
+    const ma = await post("/anthropic/v1/agents", { name: "test", model });
+    const cma = await post("/anthropic/v1/sessions", { agent: ma.id, environment_id: env.id });
+    await checkStart(() => post(`/anthropic/v1/sessions/${cma.id}/events`, {
+      events: [{ type: "user.message", content: [{ type: "text", text: prompt }] }],
+    }));
+  }
   await camel.otel.set({ endpoint: endpoint + "/reject", headers });
   const rejected = await api("POST", "/v2/otel/test");
   assert.deepEqual(rejected.test, { ok: false, error: "collector rejected spans" });

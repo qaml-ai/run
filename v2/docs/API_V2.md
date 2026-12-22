@@ -546,6 +546,11 @@ Use an account API key with `admin` scope for `GET`, `PUT`, and `DELETE /v2/otel
 Add `?agentId=<id>` for an agent override. PUT takes `{ endpoint, headers? }`. Every response masks header
 values and includes delivery status. See the [guide](../../docs/guides/otel.md) and [OpenAPI](../../docs/reference/otel.openapi.yaml).
 
+Send an optional W3C `traceparent` header on `POST /v2/agents/:idOrKey/runs` or `PUT /v2/agents/:key` with
+a prompt. Use version `00`, lowercase hexadecimal and nonzero trace and parent IDs. Missing or invalid
+headers start a fresh trace. A new run saves its trace ID, caller parent ID (if present) and a new
+`invoke_agent` span ID. Each exported run span includes `gen_ai.conversation.id` equal to the agent ID.
+
 ### Tenant run history
 
 Both reads require `agent:read` on the authenticated tenant. The index follows AgentDO lifecycle reports, so

@@ -46,6 +46,25 @@ describe("@camelai/run against the v2 API stub", () => {
     assert.ok(stub.requests.filter((r) => r.method === "GET" && r.path.includes("/runs/")).length >= 2);
   });
 
+  it("sends traceparent only on creation, including the initial prompt and stream submission", async () => {
+    const traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    const start = stub.requests.length;
+    const agent = await client.agents.upsert("traced", { prompt: "start" }, { createOnly: true, traceparent });
+    await agent.run("wait", { traceparent });
+    await agent.submit("queue", { traceparent });
+    await agent.steer("steer", { traceparent });
+    const stream = agent.stream("stream", { traceparent });
+    for await (const _ of stream) { /* drain */ }
+    assert.equal((await stream.result).status, "completed");
+    const calls = stub.requests.slice(start);
+    assert.equal(calls[0]?.ifNoneMatch, "*");
+    assert.deepEqual(calls.filter(r => r.traceparent === traceparent).map(r => r.body?.prompt),
+      ["start", "wait", "queue", "steer", "stream"]);
+    assert.ok(calls.every(r => !r.body?.traceparent && (r.method !== "GET" || r.traceparent === undefined)));
+    await agent.submit("bad header", { traceparent: traceparent.slice(0, -1) + "\n" });
+    assert.equal(stub.requests.at(-1)?.traceparent, undefined);
+  });
+
   it("streams a run's events to the terminal event and resolves its record", async () => {
     const agent = await client.agents.get("smoke");
     const stream = agent.stream("stream me");
@@ -162,6 +181,63 @@ describe("@camelai/run against the v2 API stub", () => {
     assert.equal((await client.agents.deletion(done.agentId)).status, "deleted");
     await assert.rejects(client.agents.get("smoke"), CamelRunError);
   });
+});
+
+it("sends traceparent in a header when answering a background tool", async () => {
+  const traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+  const client = new CamelRun({ apiKey: "fixture", fetch: async (url, init) => {
+    if (init?.method === "GET") return Response.json({ id: "agt_1", key: "help" });
+    assert.ok(url.endsWith("/v2/agents/agt_1/inputs/inp_1"));
+    assert.equal(init?.headers?.traceparent, traceparent);
+    assert.deepEqual(JSON.parse(String(init?.body)), { answer: "done" });
+    return Response.json({ id: "run_1" });
+  } });
+  const agent = await client.agents.get("help");
+  assert.equal((await agent.answerInput("inp_1", { answer: "done" }, { traceparent })).id, "run_1");
+});
+
+it("sends traceparent alongside channel idempotency headers", async () => {
+  const traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00";
+  const client = new CamelRun({ apiKey: "fixture", fetch: async (url, init) => {
+    assert.equal(init?.headers?.traceparent, traceparent);
+    assert.deepEqual(JSON.parse(String(init?.body)), { text: "hello" });
+    if (!url.endsWith("/test")) assert.equal(init?.headers?.["Idempotency-Key"], "retry");
+    return url.includes("stream=1") ? new Response("") : Response.json({});
+  } });
+  const http = client.channels.http("example");
+  const message = { text: "hello", idempotencyKey: "retry", traceparent };
+  await http.send(message);
+  for await (const _ of http.stream(message)) { /* drain */ }
+  await client.channels.test("example", message.text, { traceparent });
+});
+
+it("never echoes OTLP credentials from a proxy in errors or delivery status", async () => {
+  const marker = crypto.randomUUID();
+  const input = { endpoint: "https://collector.example.com", headers: { Authorization: marker } };
+  const client = new CamelRun({ apiKey: "fixture", fetch: async (url, init) => {
+    if (url.endsWith("/test")) return Response.json({
+      ...input, configured: true, agentId: null, sealed_headers: marker, test: { ok: false, error: marker },
+      status: { pending: 0, failed: 1, dropped: 0, lastError: marker, lastSuccessAt: null },
+    });
+    if (init?.method === "DELETE") return new Response(marker);
+    const code = init?.method === "GET" ? "agent_not_found" : marker;
+    return Response.json({ error: { code, message: marker } }, { status: init?.method === "GET" ? 404 : 400 });
+  } });
+  for (const [action, status, code] of [
+    [() => client.otel.get("missing"), 404, "agent_not_found"],
+    [() => client.otel.set(input), 400, "http_400"],
+    [() => client.otel.delete(), undefined, "otel_request_failed"],
+  ] as const) {
+    const error = await action().then(() => undefined, (e: unknown) => e);
+    assert.ok(error instanceof CamelRunError);
+    assert.ok(!(String(error) + JSON.stringify(error)).includes(marker), "credential leaked in OTLP error");
+    assert.equal(error.status, status);
+    assert.equal(error.code, code);
+  }
+  const view = await client.otel.test();
+  assert.ok(!JSON.stringify(view).includes(marker), "credential leaked in OTLP status");
+  assert.deepEqual(view.headers, { Authorization: "***" });
+  assert.equal(view.test?.error, "export failed");
 });
 
 it("requests only the supplied billing page options and preserves the activity fields", async () => {

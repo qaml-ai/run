@@ -43,7 +43,7 @@ describe("camelrun v3", () => {
     } else {
       res.end(JSON.stringify({
         path: req.url, method: req.method, body: text && JSON.parse(text),
-        key: req.headers["idempotency-key"], sessionToken: "omitted",
+        key: req.headers["idempotency-key"], traceparent: req.headers.traceparent, sessionToken: "omitted",
       }));
     }
   });
@@ -69,6 +69,23 @@ describe("camelrun v3", () => {
     assert.equal(code, 0, err);
     return JSON.parse(out);
   }
+
+  it("sends --traceparent as a header on requests that can start a run", async () => {
+    const traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    for (const args of [
+      ["sessions", "create", "--prompt", "Hi", "--idempotency-key", "hello"],
+      ["sessions", "message", "ticket", "Hi"], ["sessions", "run", "ticket", "Hi"],
+      ["sessions", "answer", "ticket", "input_1", "--answer", '{"result":"done"}'],
+    ]) {
+      const result = await json(...args, "--traceparent", traceparent, "--json");
+      assert.equal(result.traceparent, traceparent);
+      assert.ok(!("traceparent" in result.body));
+      assert.ok(!result.path.includes("traceparent"));
+      if (args[1] === "create") assert.equal(result.key, "hello");
+      if (args[1] === "answer") assert.deepEqual(result.body, { answer: { result: "done" } });
+    }
+    assert.equal((await cli("sessions", "get", "ticket", "--traceparent", traceparent)).code, 1);
+  });
 
   it("starts, pages and cancels a replay using the returned eval ID", async () => {
     const started = await json("sessions", "replay", "help", "run_1", "--turn", "1", "--budget", '{"maxSpendUsd":1}', "--json");

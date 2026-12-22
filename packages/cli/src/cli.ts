@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { dirname } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { parseArgs } from "node:util";
-import { CamelRun, CamelRunError, type AgentConfig, type AgentEvent, type RunOptions, type RunRecord } from "@camelai/run";
+import { CamelRun, CamelRunError, type AgentConfig, type AgentEvent, type OtelExportView, type RunOptions, type RunRecord } from "@camelai/run";
 import { baseUrl, forget, readSaved, resolve, save } from "./config.ts";
 import { checkToken, credentialBody, credentialKey, parseRepo, scrub, tokenWarning } from "./github.ts";
 import { API_KEY_ENV, CLIENTS, hasCodexSection, installPlan, isClient, mergeCodexConfig, renderPlan, shellLine } from "./install.ts";
@@ -31,7 +31,7 @@ Agents (an agent is its key or its id, agt_…)
   agents list
   agents get <agent>
   agents upsert <key> [--model m] [--instructions text] [--builtins a,b] [--config file.json]
-                                   Create the agent, or bring it to this configuration
+      [--prompt text]              Create or update the agent and optionally start a run
   agents delete <agent> --yes      Delete it with its history and files
   run <agent> <prompt…> [--no-wait] [--steer] [--idempotency-key k] [--max-steps n]
       [--spend-limit <usd|none|unlimited>] [--max-output-tokens <n|none|unlimited>]
@@ -40,6 +40,15 @@ Agents (an agent is its key or its id, agt_…)
                                    Run and print the reply
   stream <agent> <prompt…>         Run and print the reply as it is written
   history <agent> [--limit n] [--after seq]
+
+OpenTelemetry (admin API key, account default or one agent ID)
+  otel get [--agent id]            Show the collector and delivery status
+  otel set --endpoint url [--headers-stdin] [--agent id]
+                                   Replace the destination. Pipe a JSON object of headers with
+                                   --headers-stdin. Omitting it clears all stored headers.
+  otel test [--agent id]           Send a test span (exit 1 on failure)
+  otel delete [--agent id] --yes   Remove the destination for this scope
+  --traceparent value              Continue a W3C trace on run, stream, task start or agents upsert with a prompt
 
 Coding agents (Claude Code, Codex, OpenCode)
   install <claude|codex|opencode> [--run] [--with-api-key]
@@ -87,8 +96,9 @@ const OPTIONS = {
   json: { type: "boolean" }, help: { type: "boolean", short: "h" }, version: { type: "boolean", short: "v" },
   "api-key": { type: "string" }, url: { type: "string" }, yes: { type: "boolean", short: "y" },
   all: { type: "boolean" }, provider: { type: "string" },
-  model: { type: "string" }, instructions: { type: "string" }, builtins: { type: "string" }, config: { type: "string" },
+  model: { type: "string" }, instructions: { type: "string" }, builtins: { type: "string" }, config: { type: "string" }, prompt: { type: "string" },
   "no-wait": { type: "boolean" }, steer: { type: "boolean" }, "idempotency-key": { type: "string" },
+  traceparent: { type: "string" }, agent: { type: "string" }, endpoint: { type: "string" }, "headers-stdin": { type: "boolean" },
   "max-output-tokens": { type: "string" }, "max-turn-output-tokens": { type: "string" },
   "stream-idle-timeout": { type: "string" }, "max-turn-duration": { type: "string" },
   "max-identical-tool-calls": { type: "string" },
@@ -122,7 +132,7 @@ export interface Io {
   readSecret?: (prompt: string) => Promise<string>;
   /** Ask a yes/no question on the terminal; default no. */
   confirm?: (question: string) => Promise<boolean>;
-  /** All of stdin (`--token-stdin`). */
+  /** All of stdin (`--token-stdin` or `--headers-stdin`). */
   readStdin?: () => Promise<string>;
   /** Run a program (no shell). `capture` returns its stdout instead of showing it. */
   exec?: (command: string, args: string[], options?: { capture?: boolean }) => Promise<{ code: number; stdout: string }>;
@@ -179,6 +189,15 @@ async function v2Command(argv: string[], io: Io): Promise<number> {
   if (flags.version) { io.out(VERSION); return 0; }
   const [command, ...args] = positionals;
   if (!command || flags.help || command === "help") { io.out(HELP); return 0; }
+  const upsert = command === "agents" && args[0] === "upsert";
+  if (flags.prompt !== undefined && !upsert) throw new UsageError("--prompt requires agents upsert");
+  const startsRun = upsert || command === "run" || command === "stream" || (command === "task" && args[0] === "start");
+  if (flags.traceparent !== undefined && !startsRun) {
+    throw new UsageError("--traceparent requires run, stream, task start or agents upsert with a prompt");
+  }
+  if (command !== "otel" && (flags.agent !== undefined || flags.endpoint !== undefined || flags["headers-stdin"])) {
+    throw new UsageError("--agent, --endpoint and --headers-stdin require camelrun otel");
+  }
   const json = flags.json || !io.tty;
   const print: Print = (value, human) => io.out(json || !human ? JSON.stringify(value, null, 2) : human());
   let client: CamelRun | undefined;
@@ -206,6 +225,7 @@ async function v2Command(argv: string[], io: Io): Promise<number> {
         return 0;
       }
       case "agents": return await agents(args, flags, api, print);
+      case "otel": return await otel(args, flags, io, api, print);
       case "run": {
         const [agent, ...words] = args;
         if (!agent || !words.length) throw new UsageError("Usage: camelrun run <agent> <prompt…>");
@@ -293,12 +313,13 @@ async function agents(args: string[], flags: Flags, api: () => CamelRun, print: 
       return 0;
     }
     case "upsert": {
-      if (!target) throw new UsageError("Usage: camelrun agents upsert <key> [--model m] [--instructions text] [--builtins a,b] [--config file.json]");
-      const config: AgentConfig = flags.config ? JSON.parse(readFileSync(flags.config, "utf8")) as AgentConfig : {};
+      if (!target) throw new UsageError("Usage: camelrun agents upsert <key> [--model m] [--instructions text] [--builtins a,b] [--config file.json] [--prompt text]");
+      const config: AgentConfig & { prompt?: string } = flags.config ? JSON.parse(readFileSync(flags.config, "utf8")) : {};
+      if (flags.prompt !== undefined) config.prompt = flags.prompt;
       if (flags.model) config.model = flags.model;
       if (flags.instructions !== undefined) config.instructions = flags.instructions;
       if (flags.builtins !== undefined) config.builtins = flags.builtins.split(",").map(b => b.trim()).filter(Boolean) as AgentConfig["builtins"];
-      const handle = await api().agents.upsert(target, config);
+      const handle = await api().agents.upsert(target, config, { traceparent: flags.traceparent });
       print(handle.summary, () => `${handle.created ? "Created" : "Updated"} ${handle.key} (${handle.id})${handle.model ? `, model ${handle.model}` : ""}`);
       return 0;
     }
@@ -315,6 +336,77 @@ async function agents(args: string[], flags: Flags, api: () => CamelRun, print: 
     }
     default: throw new UsageError("Usage: camelrun agents list|get|upsert|delete");
   }
+}
+
+// Only display the delivery classifications from tenant/otel-outbox.ts.
+function otelError(value: string | null | undefined) {
+  if (!value) return null;
+  return /^(?:HTTP \d{3}|transport|timeout|aborted|too_large|status|collector rejected spans|queue full)$/.test(value) ? value : "export failed";
+}
+
+async function otel(args: string[], flags: Flags, io: Io, api: () => CamelRun, print: Print) {
+  const [action] = args;
+  if (args.length !== 1 || (action !== "get" && action !== "set" && action !== "test" && action !== "delete")) {
+    throw new UsageError("Usage: camelrun otel get|set|test|delete [--agent id]");
+  }
+  for (const name of Object.keys(flags)) {
+    if (!["agent", "endpoint", "headers-stdin", "json", "yes", "api-key", "url"].includes(name)) {
+      throw new UsageError(`camelrun otel does not support --${name}`);
+    }
+  }
+  if (flags.agent !== undefined && !flags.agent.trim()) throw new UsageError("--agent requires an agent ID");
+  if (action === "delete" && !flags.yes) throw new UsageError("Add --yes to remove this OTLP destination.");
+  if (action === "set" && !flags.endpoint?.trim()) throw new UsageError("Usage: camelrun otel set --endpoint url [--headers-stdin] [--agent id]");
+  if (action !== "set" && (flags.endpoint !== undefined || flags["headers-stdin"])) {
+    throw new UsageError("--endpoint and --headers-stdin require camelrun otel set");
+  }
+  const client = api().otel;
+  let headers: Record<string, string> | undefined;
+  if (flags["headers-stdin"]) {
+    if (io.stdinTty ?? process.stdin.isTTY) throw new UsageError("Pipe the header JSON to --headers-stdin to avoid echoing secrets.");
+    try {
+      const input = JSON.parse(await (io.readStdin ?? defaultReadStdin)());
+      if (!input || typeof input !== "object" || Array.isArray(input) || Object.values(input).some(v => typeof v !== "string")) {
+        throw new Error();
+      }
+      headers = input;
+    } catch {
+      // JSON.parse errors can quote the input.
+      throw new UsageError("--headers-stdin expects a JSON object of HTTP header names and string values");
+    }
+  }
+  let view: OtelExportView;
+  try {
+    view = action === "set" ? await client.set({ endpoint: flags.endpoint!, headers }, flags.agent)
+      : await client[action](flags.agent);
+  } catch (error) {
+    // A proxy error message or code may echo the request body.
+    const status = error instanceof CamelRunError ? error.status : undefined;
+    const hint = status === 400 ? action === "test" ? "Configure an endpoint first." : "Check the endpoint and headers."
+      : status === 404 ? "Check the agent ID." : errorHint(status, undefined);
+    throw new UsageError(`OTLP ${action} failed${status ? ` (HTTP ${status})` : ""}.${hint ? " " + hint : ""}`);
+  }
+
+  // Keep the SDK's masked shape for scripts. Never serialize the raw response.
+  const { agentId, configured, endpoint, status, test } = view;
+  const names = Object.keys(view.headers);
+  const { pending, failed, dropped, lastSuccessAt } = status;
+  const lastError = otelError(status.lastError);
+  const testError = otelError(test?.error);
+  const safe = {
+    agentId, configured, endpoint, headers: Object.fromEntries(names.map(name => [name, "***"])),
+    status: { pending, failed, dropped, lastError, lastSuccessAt },
+    ...(test && { test: { ok: test.ok, error: testError ?? undefined } }),
+  };
+  print(safe, () => [
+    `${agentId ?? "Account"} OTLP destination: ${configured ? endpoint : "not configured"}`,
+    `Headers: ${names.join(", ") || "none"}`,
+    `Pending: ${pending}  Failed: ${failed}  Dropped: ${dropped}`,
+    ...(lastSuccessAt == null ? [] : [`Last success: ${new Date(lastSuccessAt).toISOString()}`]),
+    ...(lastError ? [`Last error: ${lastError}`] : []),
+    ...(test ? [test.ok ? "Test succeeded" : `Test failed: ${testError ?? "export failed"}`] : []),
+  ].join("\n"));
+  return test?.ok === false ? 1 : 0;
 }
 
 async function keys(args: string[], flags: Flags, api: () => CamelRun, print: Print) {
@@ -648,6 +740,7 @@ function runOptions(flags: Flags): RunOptions {
   }
   return {
     ...(flags["idempotency-key"] ? { idempotencyKey: flags["idempotency-key"] } : {}),
+    ...(flags.traceparent ? { traceparent: flags.traceparent } : {}),
     ...(flags["max-steps"] ? { maxSteps: num(flags["max-steps"], "--max-steps") } : {}),
     ...caps,
     ...(spend !== undefined ? { spendLimitUsd: spend } : {}),

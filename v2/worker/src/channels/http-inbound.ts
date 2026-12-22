@@ -1,3 +1,4 @@
+import { parseTraceparent } from "../lib/traceparent.ts";
 import { getAgentStub } from "../agent/shared.ts";
 import { openSecret, vaultKeys } from "../crypto.ts";
 import { ApiError, extractApiError, type ChannelWebhookSettings, type Env, type QueueMessagePayload } from "../types.ts";
@@ -97,7 +98,7 @@ export async function processHttpInbound(
       ...(deliveryKey ? { idempotencyKey: `channel:${record.id}:${deliveryKey}` } : {}),
       ...(origin ? { origin } : {}),
       wait: input.wait,
-    }, { origin: "channel", channelTitle: parsed.title, ...(input.wait !== false ? { waitForQueued: true } : {}) });
+    }, { origin: "channel", traceParent: parseTraceparent(input.headers.get("traceparent")), channelTitle: parsed.title, ...(input.wait !== false ? { waitForQueued: true } : {}) });
     if (parsed.replyUrl) {
       const replyBase: Omit<Extract<QueueMessagePayload, { kind: "channel_reply" }>, "replyText"> = {
         kind: "channel_reply", tenantId: record.tenantId, channelId: record.id, channelKind: record.kind,

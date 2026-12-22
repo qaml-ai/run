@@ -1,5 +1,6 @@
 import { normalizeAgentEvent, parseSSE } from "./sse.ts";
-import type { AgentConfig, AgentEvent, ResponseLike } from "./types.ts";
+import { traceHeaders } from "./trace.ts";
+import type { AgentConfig, AgentEvent, ResponseLike, TraceOptions } from "./types.ts";
 
 /**
  * `camel.channels.*`: Telegram, Slack, email and HTTP channels (docs/guides/channels.md). Kept in its own module so
@@ -130,7 +131,7 @@ export interface HttpChannelReply {
   endUser?: string;
 }
 
-export interface HttpChannelMessage {
+export interface HttpChannelMessage extends TraceOptions {
   text: string;
   /** The tenant's own end-user id; with `scope: "user"` each end user gets an agent of its own. */
   endUser?: string;
@@ -146,16 +147,20 @@ export interface ChannelsTransport {
 
 const path = (id: string, rest = "") => `/v2/channels/${encodeURIComponent(id)}${rest}`;
 
+function messageHeaders({ traceparent, idempotencyKey }: HttpChannelMessage) {
+  return { ...traceHeaders(traceparent), ...(idempotencyKey && { "Idempotency-Key": idempotencyKey }) };
+}
+
 export function createChannelsApi(transport: ChannelsTransport) {
   const http = (id: string) => ({
     /** Send one message and wait for the run's reply. */
     send: (message: HttpChannelMessage): Promise<HttpChannelReply> =>
       transport.requestJson("POST", path(id, "/inbound"), { text: message.text, ...(message.endUser ? { endUser: message.endUser } : {}), ...(message.threadId ? { threadId: message.threadId } : {}) },
-        message.idempotencyKey ? { headers: { "Idempotency-Key": message.idempotencyKey } } : undefined),
+        { headers: messageHeaders(message) }),
     /** Send one message and stream the run's events (text deltas, tool calls, the end of the run). */
     stream: async function* (message: HttpChannelMessage, options?: { signal?: AbortSignal }): AsyncGenerator<AgentEvent, void, void> {
       const res = await transport.requestRaw("POST", path(id, "/inbound?stream=1"), {
-        headers: { "Content-Type": "application/json", Accept: "text/event-stream", ...(message.idempotencyKey ? { "Idempotency-Key": message.idempotencyKey } : {}) },
+        headers: { "Content-Type": "application/json", Accept: "text/event-stream", ...messageHeaders(message) },
         body: JSON.stringify({ text: message.text, ...(message.endUser ? { endUser: message.endUser } : {}), ...(message.threadId ? { threadId: message.threadId } : {}) }),
         ...(options?.signal ? { signal: options.signal } : {}),
       });
@@ -179,8 +184,8 @@ export function createChannelsApi(transport: ChannelsTransport) {
     events: (id: string, options?: { limit?: number; before?: number }): Promise<{ events: ChannelEvent[]; undelivered: Record<string, unknown>[] }> =>
       transport.requestJson("GET", path(id, `/events${options?.limit || options?.before ? `?${new URLSearchParams({ ...(options.limit ? { limit: String(options.limit) } : {}), ...(options.before ? { before: String(options.before) } : {}) })}` : ""}`)),
     /** Run the channel's definition on a private test conversation; nothing reaches the platform. */
-    test: (id: string, text: string): Promise<{ agentKey: string; agentId?: string; runId: string; status: string; reply: string; ms: number; costUsd?: number }> =>
-      transport.requestJson("POST", path(id, "/test"), { text }),
+    test: (id: string, text: string, options?: TraceOptions): Promise<{ agentKey: string; agentId?: string; runId: string; status: string; reply: string; ms: number; costUsd?: number }> =>
+      transport.requestJson("POST", path(id, "/test"), { text }, { headers: traceHeaders(options?.traceparent) }),
     /** The HTTP/SDK channel: send as your own end users and get the reply, or a stream. */
     http,
     /** Kept from 2.0.0: post a raw inbound payload. */

@@ -78,6 +78,25 @@ describe("camelrun against the v2 API stub", () => {
     assert.match(list.out, /cli-agent/);
   });
 
+  it("attaches --traceparent only to the initial submission for runs, streams and tasks", async () => {
+    const traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    const index = stub.requests.length;
+    const upsert = await cli(["agents", "upsert", "traced", "--prompt", "initial", "--traceparent", traceparent]);
+    assert.equal(upsert.code, 0);
+    assert.equal(stub.requests[index].body?.prompt, "initial");
+    for (const args of [["run"], ["run", "--no-wait"], ["run", "--steer"], ["stream"], ["task", "start"]]) {
+      const result = await cli([...args, "traced", "hello", "--traceparent", traceparent]);
+      assert.equal(result.code, 0, result.err);
+    }
+    const requests = stub.requests.slice(index);
+    assert.equal(requests.filter(r => r.traceparent).length, 6);
+    for (const r of requests) {
+      assert.equal(r.traceparent, r.method === "GET" ? undefined : traceparent);
+      assert.equal(r.body?.traceparent, undefined);
+    }
+    assert.equal((await cli(["history", "traced", "--traceparent", traceparent])).code, 1);
+  });
+
   it("stream and task logs replace provisional text across an SSE reconnect", async () => {
     await cli(["agents", "upsert", "reset-agent"]);
     const { taskId } = JSON.parse((await cli(["task", "start", "reset-agent", "[reset]"])).out);

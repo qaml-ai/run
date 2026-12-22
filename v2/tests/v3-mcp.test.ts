@@ -37,7 +37,7 @@ test("hosted MCP separates the v3 agent and session catalog from v2", async (t) 
     const list = await tools(path);
     assert.equal(list.length, 112);
     assert.equal(createHash("sha256").update(JSON.stringify(list)).digest("hex"),
-      "16ee1b893b09434c6a2cffb1271b6c7cd47b6978b91bcd2e192da7cba71c09c3", path);
+      "319e21d7c9b17718f2f91f65db6cf7c5ab1a47d7914ad1dc2d416d27c7f2334f", path);
   }
   const catalog = await tools("/v3/mcp");
   assert.deepEqual(catalog.map(tool => tool.name).sort(), Object.keys(v3Routes).sort());

@@ -571,7 +571,11 @@ export interface RunFile {
   contentType: string;
 }
 
-export interface RunOptions extends RunLimitsConfig {
+export interface TraceOptions {
+  /** W3C traceparent header for the run creation request. */
+  traceparent?: string;
+}
+export interface RunOptions extends RunLimitsConfig, TraceOptions {
   runLimits?: RunLimitsConfig | null;
   actor?: string;
   files?: RunFile[];

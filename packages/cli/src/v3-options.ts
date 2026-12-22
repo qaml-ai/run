@@ -62,7 +62,8 @@ function optionsFor(op: V3Operation) {
 
 export function optionHelp(op: V3Operation) {
   const lines: string[] = [];
-  for (const [name, kind] of Object.entries(optionsFor(op))) {
+  const options = optionsFor(op);
+  for (const [name, kind] of Object.entries(options)) {
     const label = kind === "boolean" ? "" : kind === "list" ? " a,b" : kind === "sequence" ? " n|latest"
       : kind === "answer" ? " text|JSON" : kind === "json" ? " JSON" : kind === "text" ? " value" : " n";
     const flag = "--" + name + label;
@@ -81,6 +82,8 @@ export function optionHelp(op: V3Operation) {
   );
   if (op === "upload_files") lines.push("Upload up to 20 local files (32 MiB JSON including base64 and repository metadata). Save --json output for sessions run --config.");
   if (op === "start_run" || op === "send_message") lines.push("Use --stream to submit once and follow the run to completion or input.");
+  if (op === "answer_input") lines.push("Use --traceparent for a new run started by a background tool result. Resumed runs keep their trace.");
+  else if (options.traceparent) lines.push("Use --traceparent to continue a W3C trace on run creation.");
   if (op === "list_events") lines.push("-f, --follow polls for new events. With --run-id it stops when the run ends.");
   if (op === "get_run" || op === "get_session_run") lines.push("-f, --follow replays events and follows the run to completion or input.");
   if (op === "get_session_run") lines.push("Use --by idempotency-key to look up a run by its retry key.");
@@ -185,8 +188,12 @@ export function requestOptions(op: V3Operation, flags: Flags, words: string[]) {
     if (query.groupBy === "tenant") throw new Error("Cannot combine --agent with --group-by tenant");
     query.groupBy ??= "agent";
   }
-  // A named retry key goes in the header and overrides the file. Otherwise
-  // preserve raw bodies exactly, since retries compare their canonical hash.
+  // Keep transport metadata out of the JSON body and its canonical retry hash.
+  let traceparent: string | undefined;
+  if (fields[op]?.traceparent && typeof body.traceparent === "string") {
+    traceparent = body.traceparent;
+    delete body.traceparent;
+  }
   let idempotencyKey: string | undefined;
   if (op === "create_session" && typeof flags["idempotency-key"] === "string") {
     idempotencyKey = flags["idempotency-key"];
@@ -222,5 +229,5 @@ export function requestOptions(op: V3Operation, flags: Flags, words: string[]) {
     query.include ??= "responses";
     if (query.include !== "responses") throw new Error("Receipt pagination requires --include responses");
   }
-  return { query, body: write ? body : undefined, idempotencyKey, cursor };
+  return { query, body: write ? body : undefined, idempotencyKey, traceparent, cursor };
 }

@@ -1,9 +1,10 @@
 import { isTerminalAgentEvent, normalizeAgentEvent, streamAgentEvents } from "./sse.ts";
 import { ToolSession, type ToolEventSubscriber } from "./tools.ts";
+import { traceHeaders } from "./trace.ts";
 import {
   CamelRunError, type AgentDeleteOptions, type AnswerInputPayload, type AgentDeletion, type AgentEvent, type AgentSchedule, type AgentSummary, type HistoryMessage,
   type LocalTool, type ResponseLike, type RunOptions, type RunReadOptions, type RunRecord, type ScheduleCreateInput,
-  type WebSocketConstructorLike, type WorkflowRunResult,
+  type TraceOptions, type WebSocketConstructorLike, type WorkflowRunResult,
 } from "./types.ts";
 
 export interface AgentTransport {
@@ -51,6 +52,10 @@ function runLimitsBody(options?: RunOptions) {
     maxIdenticalToolCalls: options?.maxIdenticalToolCalls,
     runLimits: options?.runLimits,
   };
+}
+
+function runRequestInit(options?: RunOptions) {
+  return { signal: options?.signal, headers: traceHeaders(options?.traceparent) };
 }
 
 function runRequestBody(prompt: string, wait: boolean, options?: Omit<RunOptions, "wait">): Record<string, unknown> {
@@ -153,7 +158,7 @@ export class AgentHandle {
     let rec = await this.transport.requestJson<RunRecord<TOutput>>(
       "POST", `${this.basePath}/runs`,
       runRequestBody(prompt, wait, options),
-      { signal: options?.signal },
+      runRequestInit(options),
     );
     if (wait) rec = await waitUntilSettled(this, rec.id, options?.signal, rec);
     if (rec.status === "failed" && options?.throwOnError !== false) {
@@ -166,14 +171,14 @@ export class AgentHandle {
 
   async submit<TOutput = unknown>(prompt: string, options?: Omit<RunOptions, "wait">): Promise<RunRecord<TOutput>> {
     await this.ensureToolSession();
-    return this.transport.requestJson("POST", `${this.basePath}/runs`, runRequestBody(prompt, false, options), { signal: options?.signal });
+    return this.transport.requestJson("POST", `${this.basePath}/runs`, runRequestBody(prompt, false, options), runRequestInit(options));
   }
 
   async steer<TOutput = unknown>(prompt: string, options?: Omit<RunOptions, "whileRunning" | "files">): Promise<RunRecord<TOutput>> {
     await this.ensureToolSession();
     return this.transport.requestJson("POST", `${this.basePath}/runs`,
       { prompt, idempotencyKey: options?.idempotencyKey, whileRunning: "steer", ...(options?.wait !== undefined ? { wait: options.wait } : {}), outputSchema: options?.outputSchema, outputSchemaRetries: options?.outputSchemaRetries, maxSteps: options?.maxSteps, ...runLimitsBody(options), actor: options?.actor },
-      { signal: options?.signal });
+      runRequestInit(options));
   }
 
   stream<TOutput = unknown>(prompt: string, options?: RunOptions): AgentRunStream<TOutput> {
@@ -286,9 +291,10 @@ export class AgentHandle {
     return this.transport.requestJson("POST", `${this.basePath}/abort`, { keepQueued: options?.keepQueued, supersedeInputs: options?.supersedeInputs });
   }
 
-  async answerInput<TOutput = unknown>(inputId: string, payload: AnswerInputPayload): Promise<RunRecord<TOutput>> {
+  async answerInput<TOutput = unknown>(inputId: string, payload: AnswerInputPayload, options?: TraceOptions): Promise<RunRecord<TOutput>> {
     await this.ensureToolSession();
-    return this.transport.requestJson("POST", `${this.basePath}/inputs/${encodeURIComponent(inputId)}`, payload);
+    return this.transport.requestJson("POST", `${this.basePath}/inputs/${encodeURIComponent(inputId)}`, payload,
+      { headers: traceHeaders(options?.traceparent) });
   }
 
   async history(options?: { after?: number; before?: number | "latest"; limit?: number }): Promise<HistoryMessage[]> {

@@ -27,6 +27,20 @@ test("all v3 operations match the worker manifest", async () => {
   assert.deepEqual(sent, []);
 });
 
+test("session prompts, messages and starts send traceparent outside the request body", async () => {
+  const traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+  const client = new CamelRunV3({ apiKey: "test", fetch: async (url, init) => {
+    assert.equal(init?.headers?.traceparent, traceparent);
+    if (url.endsWith("/sessions")) assert.equal(init?.headers?.["Idempotency-Key"], "retry");
+    assert.deepEqual(JSON.parse(String(init?.body)), url.endsWith("/inputs/inp_1") ? { answer: "done" } : { prompt: "start" });
+    return Response.json({});
+  } });
+  await client.sessions.create({ prompt: "start" }, { traceparent, idempotencyKey: "retry" });
+  await client.sessions.send("ticket", { prompt: "start" }, { traceparent });
+  await client.runs.start("ticket", { prompt: "start" }, { traceparent });
+  await client.sessions.answerInput("ticket", "inp_1", { answer: "done" }, { traceparent });
+});
+
 test("agent writes keep secretsFrom out of the defaults", async () => {
   const client = new CamelRunV3({ apiKey: "test", baseUrl: "https://example.test", fetch: async (url, init) => {
     assert.equal(new URL(url).searchParams.get("secretsFrom"), "source");

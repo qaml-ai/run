@@ -125,6 +125,24 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
+## OpenTelemetry
+
+Use `client.otel.set(endpoint, headers=headers)` with an admin key to configure OTLP export.
+Omitting `headers` clears any previous headers. Use `client.otel.get()` to read status, `client.otel.test()`
+to send a sample trace and `client.otel.delete()` to remove the destination. Each method accepts
+`agent_id=agent.id` for an override. Responses mask all header values.
+
+To continue a W3C trace, pass the version 00 header value from your tracer, for example
+`agent.run("Check this order", traceparent=traceparent)`. Both sync and async clients support
+the keyword on `run`, `submit`, `stream` and `agents.upsert` with an initial prompt. The v3 client accepts
+it on `create_session`, `send_message` and `start_run`.
+Both versions also accept `traceparent` on `answer_input` when a background tool result starts
+a new run. A paused run keeps its original trace when resumed.
+
+The exported `invoke_agent` span is a child of the supplied parent. An invalid or missing header
+starts a fresh trace. The run keeps its trace and root span IDs across restarts. Each exported run
+span carries the agent or session ID in `gen_ai.conversation.id`.
+
 ## Stateless runs and decisions
 
 The default is `cloudflare/clef-2`. Alternatives include `cloudflare/clef`, `cloudflare/clef-omni`,

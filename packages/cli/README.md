@@ -22,6 +22,35 @@ The default model is `azure/gpt-6-luna` (`agents upsert` without `--model` uses 
 Output is JSON when stdout is not a terminal (or with `--json`; `stream --json` prints one event per line, then
 `{"type":"run","run":…}`). Exit code 2 means the run waits on a person; 3 means a task is still running.
 
+## OpenTelemetry
+
+Use an admin API key to send traces to a public HTTPS collector. The endpoint
+is visible on reads. Supply credentials in a JSON object of HTTP headers via
+standard input to keep them out of command history and process arguments.
+
+```sh
+camelrun otel set --endpoint "$OTEL_ENDPOINT" --headers-stdin < headers.json
+camelrun otel test --json
+camelrun otel get
+camelrun otel get --agent "$AGENT_ID"
+camelrun otel delete --agent "$AGENT_ID" --yes
+```
+
+Each command accepts `--agent <id>` to address an override. Omit it to manage
+the account default. `set` replaces the whole destination and clears previous
+headers when `--headers-stdin` is omitted. The terminal shows header names and
+`--json` masks values. A failed test send exits 1. Deleting an override restores
+inheritance. Deleting the account default leaves explicit overrides in place.
+
+Pass `--traceparent "$TRACEPARENT"` to `run`, `stream`, `task start` or
+`agents upsert --prompt` to continue a W3C version 00 trace. In v3 use the same
+flag on `sessions create --prompt`, `sessions message` or `sessions run` (including `--stream`).
+On `v3 sessions answer`, the flag applies when a background tool result starts a
+new run. Resuming a waiting run preserves its existing trace.
+The runtime ignores malformed parents. It persists trace and root span IDs with
+the run and exports the session ID as `gen_ai.conversation.id`. See the
+[OpenTelemetry guide](https://github.com/qaml-ai/run/blob/main/docs/guides/otel.md).
+
 ## Opt in to v3
 
 Build from source for v3. Until 2.1.0 is published,

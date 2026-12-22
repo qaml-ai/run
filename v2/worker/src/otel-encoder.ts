@@ -1,4 +1,5 @@
 import { sha256Hex } from "../../shared/sha256.ts";
+import type { RunTrace } from "./lib/traceparent.ts";
 import type { RunResponseUsage } from "./types.ts";
 
 type Attributes = Record<string, string | number | boolean | undefined | null>;
@@ -10,6 +11,7 @@ function attributes(fields: Attributes) {
 }
 
 type Run = {
+  trace_context_json: string | null;
   status: string; started_at: number; ended_at: number; actor: string | null; billing_model: string | null;
   cost: number; error: string | null; retries: number | null; corrections: number | null;
 };
@@ -20,7 +22,7 @@ type Chat = Omit<RunResponseUsage, "index"> & {
 type Call = ToolRow | Chat;
 
 export function encodeRunTrace(sql: SqlStorage, tenantId: string, agentId: string, runId: string): Promise<string> {
-  const run = sql.exec<Run>(`SELECT status, started_at, ended_at, actor, billing_model,
+  const run = sql.exec<Run>(`SELECT status, started_at, ended_at, actor, billing_model, trace_context_json,
       json_extract(usage_json, '$.costUsd') cost, json_extract(error_json, '$.code') error,
       json_extract(usage_json, '$.reasoningRetries') retries, json_extract(output_grade_json, '$.retries') corrections
     FROM runs WHERE id=? AND ended_at IS NOT NULL`, runId).one();
@@ -39,24 +41,36 @@ export function encodeTestTrace(tenantId: string, agentId?: string): Promise<str
 }
 
 async function encode(tenantId: string, agentId: string | undefined, runId: string | undefined, run: Run | undefined, calls: Call[]) {
-  // Stable across outbox retries. A single digest seeds the trace and its span ids.
-  const digest = await sha256Hex(JSON.stringify([tenantId, agentId, runId ?? crypto.randomUUID()]));
-  const traceId = digest.slice(0, 32);
+  // Legacy runs can still be in flight or awaiting redelivery. Preserve their exact ID sequence.
+  let trace: RunTrace;
+  if (run?.trace_context_json) {
+    trace = JSON.parse(run.trace_context_json);
+  } else {
+    const digest = await sha256Hex(JSON.stringify([tenantId, agentId, runId ?? crypto.randomUUID()]));
+    trace = { traceId: digest.slice(0, 32), rootSpanId: digest.slice(32, 40) + "00000001" };
+  }
+  const { traceId, rootSpanId } = trace;
   const spans: object[] = [];
-  let parentSpanId: string | undefined;
+  // Number children from the full random root so retries reproduce the same IDs.
+  let spanId = rootSpanId;
   function span(name: string, operation: string | undefined, start: number, end: number, fields: Attributes, error?: string) {
-    const spanId = digest.slice(32, 40) + (spans.length + 1).toString(16).padStart(8, "0");
+    const parentSpanId = spans.length === 0 ? trace.parentSpanId : rootSpanId;
+    if (spans.length) {
+      do {
+        spanId = BigInt.asUintN(64, BigInt("0x" + spanId) + 1n).toString(16).padStart(16, "0");
+      } while (spanId === "0000000000000000" || spanId === trace.parentSpanId);
+    }
     spans.push({
       traceId, spanId, parentSpanId, name, kind: operation === "chat" ? 3 : 1,
       startTimeUnixNano: String(BigInt(start) * 1_000_000n),
       endTimeUnixNano: String(BigInt(Math.max(start, end)) * 1_000_000n),
       attributes: attributes({
         "camelrun.tenant.id": tenantId, "camelrun.actor": run?.actor, "camelrun.agent.id": agentId,
-        "camelrun.run.id": runId, "gen_ai.operation.name": operation, "error.type": error, ...fields,
+        "camelrun.run.id": runId, "gen_ai.conversation.id": agentId,
+        "gen_ai.operation.name": operation, "error.type": error, ...fields,
       }),
       status: { code: error ? 2 : 1 },
     });
-    parentSpanId ??= spanId;
   }
 
   if (!run) {
