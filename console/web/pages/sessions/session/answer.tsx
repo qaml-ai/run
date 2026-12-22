@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { answerInput, useHeldDecision } from "@/lib/client/sessions";
-import type { PendingInput } from "@/lib/client/types";
+import type { FormAnswer, PendingInput } from "@/lib/client/types";
 import { agentObject, agentSubject, approvalSummary, approvalTool, useNow } from "./live";
 import type { Toaster } from "./toast";
 
 export type Choice = {
-  kind: "approve" | "deny" | "answer"; input: PendingInput; text?: string;
+  /** `form`: an MCP form's `fields`. `finished`: you did what a sign-in's page asked. `decline`: no to either. */
+  kind: "approve" | "deny" | "answer" | "form" | "finished" | "decline"; input: PendingInput; text?: string; fields?: FormAnswer;
   /** The control that was pressed ("approve", "deny", "send", "option:<answer>"): it keeps its look while held. */
   pressed: string;
 };
@@ -40,6 +41,24 @@ function words(choice: Choice, agent: string | null) {
       hold: (n: number) => `Sending your answer. It reaches ${to} in ${n} sec.`,
       sending: "Sending your answer…",
       sent: `Sent. ${who} has your answer and is working again.`,
+      failed: `Your answer didn't reach ${to}.`,
+    };
+    case "form": return {
+      hold: (n: number) => `Sending your answers. They reach ${to} in ${n} sec.`,
+      sending: "Sending your answers…",
+      sent: `Sent. ${who} has your answers and is working again.`,
+      failed: `Your answers didn't reach ${to}.`,
+    };
+    case "finished": return {
+      hold: (n: number) => `Telling ${to} you've finished. It carries on in ${n} sec.`,
+      sending: `Telling ${to} you've finished…`,
+      sent: `${who} knows you've finished and is working again.`,
+      failed: `${who} wasn't told that you've finished.`,
+    };
+    case "decline": return {
+      hold: (n: number) => `Declining. It reaches ${to} in ${n} sec.`,
+      sending: "Declining…",
+      sent: `Declined. ${who} carries on without it.`,
       failed: `Your answer didn't reach ${to}.`,
     };
   }
@@ -122,9 +141,11 @@ export function useAnswer({ sessionId, agent, toast, current, onSettled, onGone 
   const send = useCallback((choice: Choice) => {
     const { input, kind } = choice;
     const text = choice.text?.trim();
-    const body = kind === "answer"
-      ? { approved: true, answer: text, actor: input.actor }
-      : { approved: kind === "approve", ...(kind === "deny" && text && { message: text }), actor: input.actor };
+    const answer = kind === "answer" ? text : kind === "form" ? choice.fields ?? {} : undefined;
+    const body = {
+      approved: kind !== "deny" && kind !== "decline", ...(answer !== undefined && { answer }),
+      ...(kind === "deny" && text && { message: text }), actor: input.actor,
+    };
     return async (keepalive: boolean) => { await answerInput(sessionId, input.id, body, { keepalive }); };
   }, [sessionId]);
 
@@ -192,7 +213,8 @@ export function useAnswer({ sessionId, agent, toast, current, onSettled, onGone 
       toast.dismiss(toastId.current);
       // The server's own words are for the console log; the panel says what it means for you.
       console.error("The answer wasn't sent:", error);
-      const retry: Choice = { kind: pending.kind, input: pending.input, text: pending.text, pressed: pending.pressed };
+      const { kind, input, text, fields, pressed } = pending;
+      const retry: Choice = { kind, input, text, fields, pressed };
       setProblem({ inputId: pending.input.id, text: words(pending, agent).failed, retry });
       setPending(undefined);
       focusBack(pending);

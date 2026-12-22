@@ -1,4 +1,5 @@
 import { useMemo } from "react";
+import { elicitation, questionOf } from "@/lib/elicitation";
 import { listAdmissionEvents } from "@/lib/client/admission";
 import { columns, sql } from "@/lib/client/analytics";
 import { useGoals } from "@/lib/client/goals";
@@ -100,7 +101,7 @@ async function queuedAtLimit({ since, until }: Bounds, signal?: AbortSignal) {
 }
 
 const oldestFirst = (a: Session, b: Session) => (a.lastRun?.at ?? Infinity) - (b.lastRun?.at ?? Infinity);
-type Kinds = { approval: number; question: number; summary?: string; question_text?: string; actor?: string; requester?: ReturnType<typeof requester> };
+type Kinds = { approval: number; question: number; signIn: number; summary?: string; question_text?: string; actor?: string; requester?: ReturnType<typeof requester> };
 
 /** The oldest waiting request: its session, the person, and the approval's summary or else the question. */
 function oldestRequest(session: Session, kinds?: Kinds) {
@@ -116,9 +117,9 @@ async function waitingKinds(ids: string[], signal?: AbortSignal) {
   for (const { id, lastRun } of details) {
     const pending = lastRun?.inputs.filter(input => input.status === "pending");
     if (!pending?.length) return;
-    const counts = { approval: 0, question: 0 };
-    for (const input of pending) counts[input.kind]++;
-    const asked = pending.map(input => input.kind === "question" && typeof (input.prompt?.question ?? input.prompt?.message) === "string" ? String(input.prompt?.question ?? input.prompt?.message).trim() : "").find(Boolean);
+    const counts = { approval: 0, question: 0, signIn: 0 };
+    for (const input of pending) counts[elicitation(input.prompt)?.mode === "url" ? "signIn" : input.kind]++;
+    const asked = pending.map(input => input.kind === "question" ? questionOf(input.prompt) : "").find(Boolean);
     const actor = lastRun?.actor;
     const prompt = pending.find(input => input.kind === "approval" &&
       typeof input.prompt?.summary === "string" && input.prompt.summary.trim())?.prompt;
@@ -130,13 +131,14 @@ async function waitingKinds(ids: string[], signal?: AbortSignal) {
 
 function splitWaiting(waiting: Session[], count: number | undefined, agent?: string, kinds?: Map<string, Kinds>) {
   if (!kinds || kinds.size !== count || waiting.length !== count) return;
-  const result = { approval: 0, question: 0 };
+  const result = { approval: 0, question: 0, signIn: 0 };
   for (const session of waiting) {
     const pending = kinds.get(session.id);
     if (!pending) return;
     if (agent && session.agent !== agent) continue;
     result.approval += pending.approval;
     result.question += pending.question;
+    result.signIn += pending.signIn;
   }
   return result;
 }

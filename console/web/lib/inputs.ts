@@ -1,10 +1,11 @@
+import { elicitation, questionOf } from "./elicitation";
 import { requester } from "./requester";
 import type { PendingInputView } from "./api";
 
 /** What an input asks, as one line: the question, or the tool it wants to run. */
 export function inputText(input: Pick<PendingInputView, "kind" | "prompt">): string {
   const prompt = input.prompt ?? {};
-  if (typeof prompt.question === "string" && prompt.question.trim()) return prompt.question.trim();
+  if (input.kind === "question" && prompt.clientTool !== true) return questionOf(prompt) || (elicitation(prompt)?.mode === "url" ? "Asked for a sign-in" : "Asked a question");
   if (prompt.clientTool === true && typeof prompt.tool === "string") return `Waiting for the result of ${prompt.tool}`;
   if (input.kind === "approval" && typeof prompt.tool === "string") {
     const summary = typeof prompt.summary === "string" && prompt.summary.trim();

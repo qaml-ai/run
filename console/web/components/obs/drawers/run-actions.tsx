@@ -66,7 +66,7 @@ export function RunAgain({ session, sessionKey, prompt, files, waiting }: {
                 <InlineLink onClick={() => openDrawer("run", sent.id)}>See the new run</InlineLink>
               </>
             )
-            : `${sessionKey} is waiting for a reply. Sending a message closes that question without a reply, so reply to it first.`}
+            : `${sessionKey} is waiting for a reply. Sending a message ends that wait without one, so reply to it first.`}
         </p>
       )}
     </>

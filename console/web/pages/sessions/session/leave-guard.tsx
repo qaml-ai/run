@@ -22,7 +22,8 @@ function holdWords(choice: Choice) {
   const tool = approvalTool(choice.input);
   const summary = approvalSummary(choice.input);
   const named = summary ? <bdi>{summary}</bdi> : tool ? <code className="font-mono text-[0.92em]">{tool}</code> : "the tool";
-  const what = choice.kind === "approve" ? <>Approving {named} is</> : choice.kind === "deny" ? <>Denying {named} is</> : <>Your answer is</>;
+  const what = choice.kind === "approve" ? <>Approving {named} is</> : choice.kind === "deny" ? <>Denying {named} is</>
+    : choice.kind === "form" ? <>Your answers are</> : <>Your answer is</>;
   return <>{what} still in its 5-second hold. Leaving sends it now.</>;
 }
 

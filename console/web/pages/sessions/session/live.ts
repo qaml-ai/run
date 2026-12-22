@@ -1,14 +1,29 @@
 import { useEffect, useState } from "react";
-import type { Message, PendingInput, SessionDetail, SessionEvent, SessionRun, SessionSchedule } from "@/lib/client/types";
+import { elicitation, questionOf } from "@/lib/elicitation";
+import type { McpServer, Message, PendingInput, SessionDetail, SessionEvent, SessionRun, SessionSchedule } from "@/lib/client/types";
 import { formatClock, formatDayLabel, formatElapsed } from "@/lib/time-words";
 import { describeCron, describeInterval, zoneLabel } from "@/pages/agent/schedule-text";
 
 export { personFullName } from "../model";
 
+/**
+ * What a paused run asks for: a yes or no to a tool, an answer in words, a form's fields, a page to open and finish
+ * (a sign-in), or something only the caller's own app can answer.
+ */
+export type Ask = "approval" | "question" | "form" | "sign-in" | "app";
+
+export function askOf(input: PendingInput): Ask {
+  if (input.prompt.clientTool === true) return "app";
+  const asked = elicitation(input.prompt);
+  if (!asked) return input.kind;
+  if (input.kind !== "question") return "app";
+  return asked.mode === "form" ? "form" : asked.mode === "url" ? "sign-in" : "app";
+}
+
 /** What the live panel shows: at most one live thing, the oldest paused input first. */
 export type Live =
   | { kind: "idle" }
-  | { kind: "waiting"; input: PendingInput; more: number; answerable: boolean }
+  | { kind: "waiting"; input: PendingInput; more: number; ask: Ask }
   | { kind: "running"; runId: string; run?: SessionRun }
   | { kind: "queued"; run: SessionRun };
 
@@ -25,8 +40,7 @@ export function liveState(session: SessionDetail, inputs: readonly PendingInput[
   const open = inputs.filter(input => !(last?.id === input.runId && last.status !== "input_required"));
   if (open.length) {
     const [input] = open;
-    const answerable = input.prompt.clientTool !== true && input.prompt.elicitation === undefined;
-    return { kind: "waiting", input, more: open.length - 1, answerable };
+    return { kind: "waiting", input, more: open.length - 1, ask: askOf(input) };
   }
   if (last?.status === "queued") return { kind: "queued", run: last };
   const runId = session.activeRunId ?? (last?.status === "running" ? last.id : undefined);
@@ -42,7 +56,17 @@ const text = (value: unknown) => typeof value === "string" ? value.trim() : "";
 export const approvalTool = (input: PendingInput) => text(input.prompt.tool) || undefined;
 /** The short line the API may carry on an approval ("$240.00 refund on order #51302"): what is being approved, in words. */
 export const approvalSummary = (input: PendingInput) => text(input.prompt.summary) || undefined;
-export const questionText = (input: PendingInput) => text(input.prompt.question) || text(input.prompt.message);
+/** The question's words. A sign-in's come without its links: the panel shows the page itself, and only to its person. */
+export const questionText = (input: PendingInput) => questionOf(input.prompt);
+
+/** The MCP server behind a request and the tool it was running, from the tool's full name ("linear__create_issue"). */
+export function askedBy(input: PendingInput, servers: readonly McpServer[]): { server?: string; tool?: string } {
+  const tool = approvalTool(input);
+  if (!tool) return {};
+  const known = servers.map(({ name }) => name).filter(name => tool.startsWith(`${name}__`)).sort((a, b) => b.length - a.length)[0];
+  const server = known ?? /^(.+?)__/.exec(tool)?.[1];
+  return server ? { server, tool: tool.slice(server.length + 2) } : { tool };
+}
 export function suggestedAnswers(input: PendingInput): string[] {
   const options = input.prompt.options;
   return Array.isArray(options) ? options.filter((o): o is string => typeof o === "string" && !!o.trim()).map(o => o.trim()) : [];
@@ -235,6 +259,12 @@ export function sessionPrompt({ agent, name, id, live, elapsed }: {
     const question = questionText(live.input);
     if (live.input.kind === "approval" && tool) {
       return `${lead} Its run is paused, waiting for an approval to run ${tool}. Show me the conversation so far and whether this fits our policy.`;
+    }
+    if (live.ask === "sign-in") {
+      return `${lead} Its run is paused until someone signs in${question ? `: “${question}”` : "."} Show me the conversation so far and who it's waiting for.`;
+    }
+    if (live.ask === "form") {
+      return `${lead} Its run is paused on a form${question ? `: “${question}”` : "."} Show me the conversation so far and what I should fill in.`;
     }
     if (live.input.kind === "question" && question) {
       return `${lead} Its run is paused on a question: “${question}” Show me the conversation so far and what the right answer is.`;

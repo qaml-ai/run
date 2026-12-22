@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { Message, PendingInput, SessionDetail, SessionRun, SessionSchedule } from "@/lib/client/types";
 import { formatClock, formatDayLabel } from "@/lib/time-words";
 import {
-  argumentRows, argumentsJson, dayAndTime, deniedNote, expiryWords, liveSince, liveState, liveSteps, modelName,
+  argumentRows, argumentsJson, askOf, dayAndTime, deniedNote, expiryWords, liveSince, liveState, liveSteps, modelName,
   nextRunMeta, ordinal, personFullName, quoteBeforePause, scheduleWords, sessionPrompt, type Live,
 } from "@/pages/sessions/session/live";
 import { spendSoFar } from "@/pages/sessions/session/spend";
@@ -25,7 +25,7 @@ const queued: SessionRun = { ...running, status: "queued", queuedAt: now - 2 * 6
 describe("liveState", () => {
   it("shows a waiting input ahead of a different run at work", () => {
     const session = { ...idle, status: "running" as const, activeRunId: running.id, lastRun: running };
-    expect(liveState(session, [approval])).toEqual({ kind: "waiting", input: approval, more: 0, answerable: true });
+    expect(liveState(session, [approval])).toEqual({ kind: "waiting", input: approval, more: 0, ask: "approval" });
   });
 
   it("drops a stale pause when the session already shows its run working again", () => {
@@ -267,7 +267,7 @@ describe("liveSteps", () => {
 describe("Copy as prompt", () => {
   const session = { agent: "returns-agent", name: "Clara Moss", id: "agt_1" };
   const lead = "Use the camelRun MCP server to look at my returns-agent session “Clara Moss” (agt_1).";
-  const waiting = (input: PendingInput): Live => ({ kind: "waiting", input, more: 0, answerable: true });
+  const waiting = (input: PendingInput): Live => ({ kind: "waiting", input, more: 0, ask: askOf(input) });
 
   it("asks about recent runs for an idle session", () => {
     expect(sessionPrompt({ ...session, live: { kind: "idle" } })).toBe(
@@ -291,6 +291,17 @@ describe("Copy as prompt", () => {
     const input: PendingInput = { ...approval, kind: "question", prompt: { question: "Which order?" } };
     expect(sessionPrompt({ ...session, live: waiting(input) })).toBe(
       `${lead} Its run is paused on a question: “Which order?” Show me the conversation so far and what the right answer is.`,
+    );
+  });
+
+  it("asks for help with a form, and names no page for a sign-in", () => {
+    const url = "https://linear.app/connect?state=s3cr3t";
+    const ask = (question: string, elicitation: unknown): PendingInput => ({ ...approval, kind: "question", prompt: { question, elicitation } });
+    expect(sessionPrompt({ ...session, live: waiting(ask("Where to?", { mode: "form", requestedSchema: {} })) })).toBe(
+      `${lead} Its run is paused on a form: “Where to?” Show me the conversation so far and what I should fill in.`,
+    );
+    expect(sessionPrompt({ ...session, live: waiting(ask(`Connect at ${url}`, { mode: "url", url })) })).toBe(
+      `${lead} Its run is paused until someone signs in: “Connect at (link hidden)” Show me the conversation so far and who it's waiting for.`,
     );
   });
 

@@ -297,7 +297,9 @@ it("uses the account count until the index is complete, then counts and splits t
     if (pathname.endsWith("/admission-events")) return Response.json({ events: [] });
     const id = pathname.split("/").at(-1)!;
     details.push(id);
-    const inputs = [{ status: "pending", kind: id === "two" ? "approval" : "question" }];
+    const page = "https://linear.app/connect?state=s3cr3t";
+    const inputs = [id === "two" ? { status: "pending", kind: "approval" }
+      : { status: "pending", kind: "question", prompt: { question: `Sign in at ${page}`, elicitation: { mode: "url", url: page } } }];
     return Response.json({ id, lastRun: { usage: {}, toolCalls: [], inputs } });
   });
   const index = (complete: boolean, waitingForAnswer = 7): Overview["index"] => ({
@@ -315,12 +317,14 @@ it("uses the account count until the index is complete, then counts and splits t
   rerender({ complete: false, count: 2 });
   expect(result.current.oldestWaitingAt).toBe(100);
   rerender({ complete: true });
-  await waitFor(() => expect(result.current.split).toEqual({ approval: 1, question: 1 }));
+  await waitFor(() => expect(result.current.split).toEqual({ approval: 1, question: 0, signIn: 1 }));
   expect(result.current.waiting).toBe(2);
   expect(result.current.oldestWaitingAt).toBe(100);
   expect(details).toEqual(["four", "two"]);
+  // The page to open is only for the person it's for.
+  expect(result.current.oldest).toMatchObject({ id: "four", text: "Sign in at (link hidden)" });
   rerender({ complete: true, agent: "a" });
   expect(result.current).toMatchObject({
-    active: 1, waiting: 1, split: { approval: 1, question: 0 }, oldestWaitingAt: 200, lastRunAt: 200,
+    active: 1, waiting: 1, split: { approval: 1, question: 0, signIn: 0 }, oldestWaitingAt: 200, lastRunAt: 200,
   });
 });

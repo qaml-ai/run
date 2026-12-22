@@ -211,7 +211,7 @@ it.each(["waiting", "needs-you"])("shows only waiting sessions, oldest first, fo
   expect(names()).toEqual(["Refund review", "Pickup time"]);
   expect(screen.getByRole("button", { name: "Waiting for an answer 2", pressed: true })).toBeTruthy();
   expect(screen.getByText(
-    "2 sessions waiting for an answer, oldest first. Each run is paused on an approval or a question. Open one to answer it here.",
+    "2 sessions waiting for an answer, oldest first. Each run is paused until then. Open one to see what it needs.",
   )).toBeTruthy();
 });
 
@@ -232,7 +232,7 @@ it("explains how to answer a single paused run", () => {
   openList("?show=waiting", [running, question]);
   expect(names()).toEqual(["Pickup time"]);
   expect(screen.getByText(
-    "1 session waiting for an answer. Its run is paused on an approval or a question. Open it to answer it here.",
+    "1 session waiting for an answer. Its run is paused until then. Open it to see what it needs.",
   )).toBeTruthy();
 });
 

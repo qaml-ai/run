@@ -198,7 +198,11 @@ One standard, in `components/ui/table.tsx`, for every table:
 
 Use `StatusDot` for live session state (`pages/sessions/session/header.tsx`). Running has a blue square,
 Waiting for an answer an ink square and Queued a hollow square. Idle is plain text. A session can be waiting
-for a question, approval, sign-in or a result from the caller's app. Show who can answer in the conversation.
+for a question, approval, form, sign-in or a result from the caller's app. Show who can answer in the conversation.
+
+A sign-in's page belongs to the person whose message started the run: whoever opens it connects their own account.
+Show the page or its address only when this browser's member sent that message (`isYourSignIn`). Everywhere else, text
+about a pending input goes through `questionOf` (`web/lib/elicitation.ts`), which takes the links out.
 
 `web/lib/status.ts` and `components/status.tsx` give runs and integrations their labels. A finished run reads
 "Done", a cancelled one "Stopped" and a paused one "Waiting". The run drawer has the failure details.

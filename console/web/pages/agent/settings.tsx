@@ -1,3 +1,4 @@
+import { elicitation } from "@/lib/elicitation";
 import { useModelCatalog } from "@/lib/client/models";
 import { RunLimitFields } from "@/components/run-limits";
 import { WebProviderPicker } from "@/components/web-providers";
@@ -97,9 +98,10 @@ export function AgentSettings({ agent, sessionConfig, draft, onDraftChange, onSa
   const dirty = Object.keys(changed).length > 0 || invalid;
   // The model and spend limit only change between runs; the API refuses while one is active.
   const waiting = agent.lastRun?.status === "input_required";
-  // What the run waits on: an approval unless every open input is a question.
+  // What the run waits on: an approval unless every open input is a question, or a sign-in (perhaps someone else's).
   const asks = agent.lastRun?.inputs?.filter(input => input.status === "pending") ?? [];
-  const waitsOn = asks.length > 0 && asks.every(input => input.kind === "question") ? "answer" : "approval";
+  const waitsOn = asks.length > 0 && asks.every(input => input.kind === "question")
+    ? asks.some(input => elicitation(input.prompt)?.mode === "url") ? "a sign-in" : "your answer" : "your approval";
   const busy = agent.status === "running" || waiting;
   const waitForRun = busy && (changed.model !== undefined || changed.spendLimitUsd !== undefined);
 
@@ -310,7 +312,7 @@ export function AgentSettings({ agent, sessionConfig, draft, onDraftChange, onSa
                   {error
                     ?? (waitForRun
                       ? waiting
-                        ? <>The model and helper agent spend limit can only change between runs. Save comes back when this run ends. It's waiting for your {waitsOn} in <Link to={`sessions/${agent.id}`} className="font-medium underline underline-offset-4">Chat</Link>.</>
+                        ? <>The model and helper agent spend limit can only change between runs. Save comes back when this run ends. It's waiting for {waitsOn} in <Link to={`sessions/${agent.id}`} className="font-medium underline underline-offset-4">Chat</Link>.</>
                         : `${agent.key} is running. The model and helper agent spend limit can only change between runs; Save comes back when this run ends.`
                       : invalid
                         ? "Fix the field marked above to save."

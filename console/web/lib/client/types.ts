@@ -80,7 +80,7 @@ type Tool = ToolSchema & {
   deferred?: boolean; async?: boolean; callbackTimeoutMs?: number; client?: boolean;
   background?: boolean; mutating?: boolean; idempotent?: boolean;
 };
-type McpServer = {
+export type McpServer = {
   name: string; url: string; headers?: Record<string, string>; audience?: string; allowTools?: string[];
   auth?: { type: "runtime"; tokenFormat?: "legacy" | "rfc9068" } | { type: "credential"; credential: string };
   denyTools?: string[]; mutatingTools?: string[]; idempotentTools?: string[]; readOnlyTools?: string[]; deferred?: boolean;
@@ -177,7 +177,9 @@ export type PendingInput = {
   id: string; runId: string; kind: "approval" | "question"; prompt: Record<string, unknown> & { person?: { id: string; name?: string } };
   expiresAt: number; actor?: string; runStartedAt: number;
 };
-export type InputAnswer = { approved: boolean; answer?: string; message?: string; actor?: string };
+/** An MCP form's answers, by the names its server gave the fields. */
+export type FormAnswer = Record<string, string | number | boolean | string[]>;
+export type InputAnswer = { approved: boolean; answer?: string | FormAnswer; message?: string; actor?: string };
 export type SessionEvent = {
   seq: number; runId: string | null; type: string; at: number; data: Record<string, unknown>;
 };
@@ -187,6 +189,8 @@ export type SessionSchedule = {
 };
 export type Preview =
   | { kind: "asked"; text: string }
+  /** A sign-in, in its server's words without the link: the page is only for the person it's for. */
+  | { kind: "signIn"; text: string }
   | { kind: "wants"; tool: string; summary?: string; person?: PendingInput["prompt"]["person"] }
   | { kind: "said"; who: "person" | "agent"; text: string };
 export type Held = { key: string; endsAt: number };
