@@ -76,11 +76,18 @@ A waiting run is answered on its session's page:
 - **Forms** by anyone who can open the session. The page draws the fields MCP allows in a form: text (with the email,
   web address, date and date-time formats), numbers, yes or no, and choosing one or several from a list. A form with
   anything else, such as a nested object, is answered through the API.
-- **Sign-ins** only by the member who sent the message that started the run, in the browser they sent it from. Whoever
-  opens the page connects their own account, so for every other run (a customer's, a teammate's, a schedule's, one
-  started through the API) the console says who needs to sign in and never shows the page's address. On a channel they
-  finish it there ([Approvals and questions](channels.md#approvals-and-questions)); a run your app started is yours to
-  finish through the API, by showing the page to that person.
+- **Sign-ins** only by the member who sent the message that started the run, in the browser they sent it from, and only
+  in a session of their own. For every other run (a customer's, a teammate's, a schedule's, one started through the API)
+  the console says who needs to sign in and never shows the page's address. On a channel they finish it there
+  ([Approvals and questions](channels.md#approvals-and-questions)); a run your app started is yours to finish through
+  the API, by showing the page to that person.
+
+Whoever opens a sign-in page connects their own account, and it stays with the session: a signed MCP server gets the
+same `sub` whoever sent the message ([Identity](tools.md#identity-who-a-call-is-for)). So in a session that belongs to
+someone else, the console doesn't show the page even on a run you started, including one from **Run again**. You can
+decline there, and try the sign-in in a session of your own. A session counts as someone else's when it has a
+`toolIdentity`, answers a channel, is named after a person or an email address, or has a run that names an `actor`. Set
+`toolIdentity` or send an `actor` in your customers' sessions, so the console can tell.
 
 ## Waiting, and giving up
 

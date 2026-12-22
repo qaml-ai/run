@@ -20,7 +20,8 @@ import {
   modelName, ordinal, personFullName, quoteBeforePause, questionText, suggestedAnswers, useNow, type Live, type LiveStep,
 } from "./live";
 import { AnswerProblem, Clamped, heldLook, HoldRow, holdsRow, Mono, off, Problem, Section, type Ref } from "./panel-parts";
-import { isYourSignIn, TheirSignIn, YourSignIn } from "./sign-in";
+import type { SessionOwner } from "./owner";
+import { BlockedSignIn, isYourSignIn, TheirSignIn, YourSignIn } from "./sign-in";
 import { Link } from "@/lib/router";
 import type { Toaster } from "./toast";
 
@@ -338,8 +339,9 @@ function FormSkeleton({ schema }: { schema: Record<string, unknown> }) {
   );
 }
 
-function WaitingPanel({ live, session, job, who, mine, messages, pausedAt, answer, stopping, titleId, actionsRef }: {
-  live: Extract<Live, { kind: "waiting" }>; session: SessionDetail; job: boolean; who: Who; mine?: boolean; messages?: Message[];
+function WaitingPanel({ live, session, owner, onCheckAgain, job, who, mine, messages, pausedAt, answer, stopping, titleId, actionsRef }: {
+  live: Extract<Live, { kind: "waiting" }>; session: SessionDetail; owner: SessionOwner | "unknown" | undefined; onCheckAgain: () => void;
+  job: boolean; who: Who; mine?: boolean; messages?: Message[];
   pausedAt?: number; answer: Answering; stopping: Stopping; titleId: string; actionsRef?: Ref;
 }) {
   const { input, more, ask } = live;
@@ -401,7 +403,8 @@ function WaitingPanel({ live, session, job, who, mine, messages, pausedAt, answe
         {summary ? <bdi>{summary}</bdi>
           : approval && tool ? <>{agent} wants to run <Mono>{tool}</Mono></>
           : ask === "form" ? `${agent} asked for some details`
-          : ask === "sign-in" ? `${agent} is waiting for ${signInFor} to sign in` : `${agent} asked a question`}
+          : ask !== "sign-in" ? `${agent} asked a question`
+          : yours && owner ? `${agent} asked for a sign-in` : `${agent} is waiting for ${signInFor} to sign in`}
       </Title>
       {person && <p><Requester person={person} /></p>}
       {summary && (
@@ -420,11 +423,13 @@ function WaitingPanel({ live, session, job, who, mine, messages, pausedAt, answe
       ]} />
 
       {ask === "app" ? appAnswers : ask === "sign-in" ? (
-        yours ? (
-          <YourSignIn key={input.id} input={input} answer={answer} agent={session.agent} owner={personFullName(undefined, session.key)} actionsRef={actionsRef} />
+        yours && owner ? (
+          <BlockedSignIn input={input} answer={answer} agent={session.agent} owner={owner} onCheckAgain={onCheckAgain} actionsRef={actionsRef} />
+        ) : yours ? (
+          <YourSignIn key={input.id} input={input} answer={answer} agent={session.agent} actionsRef={actionsRef} />
         ) : (
           <>
-            <TheirSignIn input={input} job={job} />
+            <TheirSignIn input={input} job={job} owner={owner} />
             {stop("It's waiting on a sign-in this page can't finish")}
           </>
         )
@@ -605,6 +610,10 @@ function QueuedPanel({ live, session, job, who, slots, queueCause, behind, stopp
 export type LivePanelProps = {
   live: Exclude<Live, { kind: "idle" }>;
   session: SessionDetail;
+  /** Whose session it is when it isn't yours, or "unknown" when the page couldn't check: no sign-in page then. */
+  owner: SessionOwner | "unknown" | undefined;
+  /** Read again what says whose session it is. */
+  onCheckAgain: () => void;
   job: boolean;
   who: Who;
   /** The live run was started from this browser's console: its message is yours. */

@@ -45,6 +45,8 @@ export type SessionConversationProps = {
   sent: ReadonlySet<string>;
   /** Bumped by the page when live events arrive or after answering, stopping or sending: read again. */
   refreshKey: number;
+  /** The session's runs, once read. */
+  onRuns?: (read: { id: string; runs: Run[] }) => void;
   /** The composer started a run: the page reads its live state again. */
   onSent: (runId: string) => void;
 };
@@ -53,7 +55,7 @@ const ENDED = new Set<RunStatus>(["completed", "failed", "cancelled"]);
 type GroupRun = Run & { inputs?: SessionRun["inputs"] };
 
 export function SessionConversation({
-  session, job, schedules, liveRunId, liveKind = "running", waiting, onSeeLive, records, sent: mine, refreshKey, onSent,
+  session, job, schedules, liveRunId, liveKind = "running", waiting, onSeeLive, records, sent: mine, refreshKey, onRuns, onSent,
 }: SessionConversationProps) {
   const history = useSessionHistory(session.id);
   const index = useSessionRuns(session.id, session.createdAt);
@@ -68,6 +70,9 @@ export function SessionConversation({
     void history.reload();
     void index.reload();
   }, [refreshKey]);
+  useEffect(() => {
+    if (index.runs.length) onRuns?.({ id: session.id, runs: index.runs });
+  }, [index.runs, session.id]);
 
   const recordById = useMemo(() => new Map((records.data ?? []).map(record => [record.id, record])), [records.data]);
   const statusOf = (runId: string) => index.byId.get(runId)?.status ?? recordById.get(runId)?.status

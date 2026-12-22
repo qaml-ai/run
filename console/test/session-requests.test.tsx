@@ -2,7 +2,8 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "@/lib/client/api";
 import { ApiError } from "@/lib/client/request";
-import type { Message, PendingInput, SessionDetail, SessionRun } from "@/lib/client/types";
+import type { Message, PendingInput, Run, SessionDetail, SessionRun } from "@/lib/client/types";
+import { RunAgain } from "@/components/obs/drawers/run-actions";
 import { SessionPage } from "@/pages/sessions/session";
 import { rememberSentRun, SentRunScope, sentRunScope } from "@/pages/sessions/session/sent-runs";
 
@@ -229,11 +230,12 @@ describe("a form an MCP server asks for", () => {
   });
 });
 
-/** The page's address, or any part of it that would let someone open it. */
-function expectNoPage() {
+/** The page's address, or any part of it that would let someone open it. On your own run you can still decline. */
+function expectNoPage({ yourRun = false } = {}) {
   const page = document.documentElement.outerHTML + JSON.stringify({ ...localStorage }) + JSON.stringify({ ...sessionStorage });
-  for (const part of [url, "mcp.linear.app/connect", "/connect?", "s3cr3t-state", "state="]) expect(page).not.toContain(part);
-  expect(screen.queryByRole("button", { name: /Open|finished|Decline/i })).toBeNull();
+  for (const part of [url, "linear.app", "/connect?", "s3cr3t-state", "state="]) expect(page).not.toContain(part);
+  expect(screen.queryByRole("button", { name: /Open|finished/i })).toBeNull();
+  expect(screen.queryAllByRole("button", { name: "Decline" })).toHaveLength(yourRun ? 1 : 0);
   expect(screen.queryByRole("link", { name: /sign-in page|again/i })).toBeNull();
 }
 
@@ -265,6 +267,18 @@ describe("your own sign-in", () => {
     sent({ approved: true, actor: undefined });
     expect(screen.getByRole("status").textContent).toContain("ops-agent knows you've finished and is working again.");
     expect(screen.getByRole("status").textContent).not.toContain("linear.app");
+  });
+
+  it("always says the account stays with the session, for one a customer may use and nothing says so", async () => {
+    vi.mocked(api.getSession).mockResolvedValue({ ...session, key: "cus_8831" });
+    vi.mocked(api.listSessionRuns).mockResolvedValue([paused, { ...paused, id: "run_0", status: "completed" }]);
+    await open(signIn());
+    const line = "The account you connect stays with this session, so ops-agent may use it in later runs here.";
+    expect(screen.getByText(line)).toBeTruthy();
+    fireEvent.click(screen.getByRole("link", { name: /^Open sign-in page/ }));
+    await tick(0);
+    expect(button("I've finished")).toBeTruthy();
+    expect(screen.getByText(line)).toBeTruthy();
   });
 
   it("declines", async () => {
@@ -306,6 +320,101 @@ describe("your own sign-in", () => {
     await open(pending({ mode: "url", message: "Sign in", url: "https://lіnear.app/x" }));
     expect(screen.getByText(/^xn--/, { selector: "p.font-semibold" })).toBeTruthy();
     expect(screen.getByText(/letters from another alphabet/)).toBeTruthy();
+  });
+});
+
+describe("your sign-in in a session that's someone else's", () => {
+  beforeEach(() => rememberSentRun(me, "agt_1", "run_1"));
+  const earlier = (actor: string): SessionRun => ({ ...paused, id: "run_0", status: "completed", actor });
+  const reads = (detail: Partial<SessionDetail>, records: SessionRun[] = []) => () => {
+    vi.mocked(api.getSession).mockResolvedValue({ ...session, ...detail });
+    vi.mocked(api.listSessionRuns).mockResolvedValue(records);
+  };
+
+  it.each<[string, () => void, string]>([
+    ["its tools are told it acts as an id", reads({ toolIdentity: { subject: "cus_8831" } }), "This session acts as cus_8831"],
+    ["its tools are told it acts as a person", reads({ toolIdentity: { subject: "clara@example.com" } }), "This is clara@example.com's session"],
+    ["it answers a channel", reads({ channel: { id: "ch_1", kind: "slack" } }), "This session answers people in one of your channels"],
+    ["a channel made it, by its key", reads({ key: "ch_ch_1_visitor-7" }), "This session answers people in one of your channels"],
+    ["it's named after a person", reads({ key: "Clara Moss" }), "This looks like Clara Moss's session"],
+    ["an earlier run names its person", reads({}, [paused, earlier("channel:slack:Clara Moss")]), "This is Clara Moss's session"],
+    ["earlier runs name several people", reads({}, [earlier("Clara Moss"), earlier("Theo Park")]), "Someone else uses this session"],
+    ["an earlier run names an id", reads({}, [earlier("web-42")]), "Someone else uses this session"],
+    ["its last run names its person", reads({ lastRun: { ...paused, actor: "Clara Moss" } }), "This is Clara Moss's session"],
+    ["only the Conversation's older runs name its person", () => {
+      const old = { id: "run_old", sessionId: "agt_1", status: "completed", startedAt: now - day, actor: "Clara Moss", personId: "Clara Moss", failedTools: [] };
+      vi.mocked(api.listRuns).mockResolvedValue({
+        count: 1, truncated: false, nextCursor: null, scope: { filters: {}, timeRange: { since: 0, untilExclusive: now } }, runs: [old as unknown as Run],
+      });
+      vi.mocked(api.summarizeRuns).mockResolvedValue({ totals: { runs: 1, costUsd: 0, durationMs: { p50: null } }, counts: { groupsTotal: 1 }, truncated: false } as never);
+    }, "This is Clara Moss's session"],
+  ])("never shows the page when %s, and still lets you decline", async (_, given, whose) => {
+    given();
+    await open(signIn());
+    expect(screen.getByRole("heading", { name: "ops-agent asked for a sign-in" })).toBeTruthy();
+    expect(screen.getByText(`${whose}, so the sign-in page isn't shown.`)).toBeTruthy();
+    expect(screen.getByRole<HTMLAnchorElement>("link", { name: "a session of your own" }).href).toMatch(/sessions\?new=1$/);
+    expect(screen.queryByText(/account you connect stays/)).toBeNull();
+    expectNoPage({ yourRun: true });
+
+    button("Decline").focus();
+    fireEvent.click(button("Decline"));
+    await tick(1_000);
+    expectNoPage();
+    fireEvent.click(undo());
+    expect(document.activeElement).toBe(button("Decline"));
+    fireEvent.click(button("Decline"));
+    await tick(5_000);
+    sent({ approved: false, actor: undefined });
+    expect(screen.getByRole("status").textContent).toContain("Declined. ops-agent carries on without it.");
+  });
+
+  it("never shows it when someone else's message is waiting too", async () => {
+    const theirs = { ...signIn("Clara Moss"), id: "inp_2", runId: "run_2" };
+    vi.mocked(api.listPendingInputs).mockResolvedValue([signIn(), theirs]);
+    render(<SentRunScope value={me}><SessionPage id="agt_1" /></SentRunScope>);
+    await tick(0);
+    expect(screen.getByText("This is Clara Moss's session, so the sign-in page isn't shown.")).toBeTruthy();
+    expectNoPage({ yourRun: true });
+  });
+
+  it("never shows it for a customer's message you sent again with Run again", async () => {
+    localStorage.clear();
+    vi.mocked(api.sendMessage).mockResolvedValue({ ...paused, id: "run_1", status: "running" });
+    vi.mocked(api.listSessionRuns).mockResolvedValue([paused, earlier("Clara Moss")]);
+    const drawer = render(<SentRunScope value={me}><RunAgain session="agt_1" sessionKey="launch-plan" prompt="File the bugs." files={[]} waiting={false} /></SentRunScope>);
+    fireEvent.click(button("Run again"));
+    await tick(0);
+    drawer.unmount();
+    expect(JSON.stringify({ ...localStorage })).toContain("run_1");
+    await open(signIn());
+    expect(screen.getByText("This is Clara Moss's session, so the sign-in page isn't shown.")).toBeTruthy();
+    expectNoPage({ yourRun: true });
+  });
+
+  it("waits for the session's runs, and shows no page when they can't be read", async () => {
+    let fail = (_: unknown) => {};
+    vi.mocked(api.listSessionRuns).mockImplementation(() => new Promise((_, reject) => { fail = reject; }));
+    await open(signIn());
+    expect(screen.getByLabelText("Loading session")).toBeTruthy();
+    expectNoPage();
+    await act(async () => fail(new ApiError(500, "Server unavailable")));
+    expect(screen.getByText("This page couldn't check whose session this is, so the sign-in page isn't shown.")).toBeTruthy();
+    expectNoPage({ yourRun: true });
+
+    vi.mocked(api.listSessionRuns).mockResolvedValue([paused]);
+    fireEvent.click(button("Check again"));
+    await tick(0);
+    expect(screen.getByRole<HTMLAnchorElement>("link", { name: /^Open sign-in page/ }).href).toBe(url);
+  });
+
+  it("doesn't send you to another browser for a page it wouldn't show there either", async () => {
+    localStorage.clear();
+    vi.mocked(api.getSession).mockResolvedValue({ ...session, key: "Clara Moss" });
+    await open(signIn());
+    expect(screen.getByText(/If your app sent it/)).toBeTruthy();
+    expect(screen.queryByText(/If that's you/)).toBeNull();
+    expectNoPage();
   });
 });
 
