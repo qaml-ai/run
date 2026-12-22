@@ -6,7 +6,7 @@ import { verifyChannelSignature, parseHttpInbound } from "../worker/src/channels
 import { createEgressFetch, EgressBlockedError } from "../worker/src/channels/egress.ts";
 import { splitMarkdown, markdownToTelegramHtml, markdownToSlackMrkdwn } from "../worker/src/channels/render.ts";
 import { CHANNEL_CONTRACT, type ChannelAdapter, type Ctx } from "../worker/src/channels/contract.ts";
-import { approvalVerdict, configChanges, framePrompt, mayAnswer, replyBody, sharedBeyondOwner, signInUrl, URL_INPUT } from "../worker/src/channels/channel-do-pure.ts";
+import { approvalVerdict, configChanges, framePrompt, mayAnswer, mayAnswerAgain, replyBody, sharedBeyondOwner, signInNoticeText, signInUrl, URL_INPUT } from "../worker/src/channels/channel-do-pure.ts";
 import { isQuietReply, mayBecomeQuiet, normalizeDeclaredSettings, quietAllowed, triggerMode, triggers } from "../worker/src/channels/channel-do-pure.ts";
 import { conversationMode, headerField, quoteRuntimeMarkers, spansThreads } from "../worker/src/channels/channel-do-pure.ts";
 import { slackAdapter } from "../worker/src/channels/adapters/slack.ts";
@@ -329,5 +329,38 @@ describe("sign-in requests (URL-mode inputs)", () => {
     assert.equal(mayAnswer(access, input, { id: "5", verified: true }), true);
     for (const id of ["1", "9", "6"]) assert.equal(mayAnswer(access, input, { id, verified: true }), false, id);
     assert.equal(mayAnswer(access, input, { id: "5", verified: false }), false, "an unverified sender is nobody's sign-in");
+  });
+
+  it("the notice without the page says what the person can still do there", () => {
+    const slack = { id: "slack", buttons: true, privateSend: "ephemeral" as const };
+    const telegram = { id: "telegram", buttons: true, privateSend: "dm" as const };
+    const email = { id: "email", buttons: false };
+    const ada = { name: "Ada", direct: false };
+    const you = { name: "Ada", direct: true };
+    const needs = "Ada needs to connect an account before the agent can continue";
+    assert.equal(signInNoticeText(ada, "unsent", slack), `${needs}, but the sign-in page couldn't be sent to them privately. To try again, they can press Cancel here and ask again.`);
+    assert.equal(signInNoticeText(ada, "unsent", telegram), `${needs}, but the sign-in page couldn't be sent to them privately. To try again, they can press Start in a private chat with this bot (if they haven't yet), then press Cancel here and ask again.`);
+    assert.equal(signInNoticeText(ada, "unsure", slack), "The sign-in page may not have reached Ada. If they have it, they can finish there and press Done. If not, they can press Cancel here and ask again.");
+    assert.equal(signInNoticeText(ada, "bad_link", slack), `${needs}, but the sign-in link can't be used here. They can press Cancel to go on without it.`);
+    // Alone with the bot: said to them, and no advice to open the chat they are in.
+    assert.equal(signInNoticeText(you, "unsent", telegram), "You need to connect an account before the agent can continue, but the sign-in page couldn't be sent. To try again, press Cancel here and ask again.");
+    assert.equal(signInNoticeText(you, "unsure", slack), "The sign-in page may not have reached you. If you have it, finish there and press Done. If not, press Cancel here and ask again.");
+    assert.equal(signInNoticeText(you, "bad_link", slack), "You need to connect an account before the agent can continue, but the sign-in link can't be used here. Press Cancel to go on without it.");
+    // Email: no buttons to name, whatever went wrong. A thread can have several people, so it names the one who asked.
+    for (const gap of ["unsent", "bad_link", "unsure"] as const) {
+      for (const direct of [true, false]) {
+        assert.equal(signInNoticeText({ name: "alice@acme.example", direct }, gap, email),
+          "alice@acme.example needs to connect an account before the agent can continue, and that can't be done by email. Please contact the team that runs this agent: they can cancel this request or help you another way. The agent won't read replies here until the request is closed.");
+      }
+    }
+  });
+
+  it("an answer that didn't go through can be given again only while the agent still holds the request", () => {
+    for (const again of [null, { status: 429, code: "too_many_active_agents" }, { status: 402, code: "insufficient_credits" }, { status: 503, code: "unavailable" }, { status: 409, code: "input_answer_in_progress" }]) {
+      assert.equal(mayAnswerAgain(again), true, again?.code ?? "unreachable");
+    }
+    for (const over of [{ status: 409, code: "input_already_resolved" }, { status: 410, code: "input_expired" }, { status: 404, code: "input_not_found" }, { status: 409, code: "run_changed" }, { status: 409, code: "input_closed" }, { status: 500, code: "missing_turn_state" }]) {
+      assert.equal(mayAnswerAgain(over), false, over.code);
+    }
   });
 });

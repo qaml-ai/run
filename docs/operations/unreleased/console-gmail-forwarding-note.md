@@ -1,7 +1,6 @@
-### The console says Gmail forwarding to an email channel can't be confirmed yet
+### The console says where to find Gmail's forwarding code
 
-The console suggested forwarding your own address to an email channel. Gmail and Google Workspace forward only after
-you enter a code they mail to the new address, and an email channel never shows you that mail, so that setup can't be
-finished (https://github.com/qaml-ai/run/issues/1420). Add channel and the channel's Address now say so, and Add
-channel suggests giving out the channel's address instead. The channels guide says the same, and that Email Routing's
-"Send to an email" confirms its destination by mail too.
+Add channel and an email channel's Address said Gmail and Google Workspace forwarding couldn't be confirmed yet. It can:
+the code Gmail mails to the channel's address shows up in the channel's Activity
+(https://github.com/qaml-ai/run/issues/1420). Both now say so, and the channels guide adds the last step in Gmail,
+turning forwarding on once the code is accepted.

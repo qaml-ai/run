@@ -41,7 +41,7 @@ const email: Channel = {
 };
 const webhook: Webhook = { id: "wh_orders", url: "https://example.com/orders", events: ["*"], enabled: true, createdAt: 1 };
 const signingSecret = "test-signing-secret";
-const emailForwarding = "Email it, or forward your own address to it. Gmail and Google Workspace forwarding can't be confirmed yet. Forwarded mail keeps its original sender, and replies go to them from this address";
+const emailForwarding = "Email it, or forward your own address to it. If Gmail or Google Workspace asks for a confirmation code, it's under Activity below. Forwarded mail keeps its original sender, and replies go to them from this address";
 const emptySummary: ChannelSummary = { paired: false, owner: null, pairing: null, conversations: 0, uncertain: 0, failed: 0, pending: 0 };
 
 afterEach(() => {
@@ -235,7 +235,7 @@ describe("channels", () => {
     fireEvent.click(sheet.getByRole("radio", { name: /^Email/ }));
     expect(sheet.getByText("To answer mail sent to your own address (like support@yourcompany.com), forward it here. " +
       "Forwarded mail keeps the customer as its sender, so choose Anyone below to answer your customers. " +
-      "Gmail and Google Workspace forwarding can't be confirmed yet: if you use them, give out this address instead.")).toBeTruthy();
+      "Gmail and Google Workspace send a confirmation code here first: once the channel is added, you'll find it under Activity.")).toBeTruthy();
     fireEvent.change(sheet.getByLabelText("Name"), { target: { value: email.name } });
     await answerWith(sheet, /^Default model only/);
     fireEvent.change(sheet.getByLabelText(/^Address/), { target: { value: "support" } });
@@ -250,6 +250,7 @@ describe("channels", () => {
     const setup = within(await screen.findByRole("dialog", { name: email.name }));
     expect(setup.getByText("Email · support@mail.example.com")).toBeTruthy();
     expect(setup.getByText("support@mail.example.com", { selector: "code" })).toBeTruthy();
+    expect(setup.getByRole("button", { name: /^Activity/ })).toBeTruthy();
     expect(setup.getByText(`${emailForwarding}, but only senders on the allowlist get an answer. To answer your customers, set Who can use it to Anyone under Edit.`)).toBeTruthy();
     expect(writes).toEqual([{
       method: "POST", path: channelsPath,

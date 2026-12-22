@@ -125,10 +125,11 @@ receives mail through Cloudflare Email Routing. Replies go out through Cloudflar
 - **Gmail and Google Workspace forwarding.** Gmail forwards only after you enter a code it mails to the new address.
   Add the channel address under Gmail's **Settings › Forwarding and POP/IMAP › Add a forwarding address**, then open
   the channel's **Activity** in the console (or `GET /v2/channels/:id/events`): "Gmail asks to confirm forwarding from
-  you@gmail.com", with the code. Enter the code in Gmail. No agent sees that mail, and nothing replies to it. camelRun
-  trusts it only when Cloudflare confirms it really came from Google (DMARC for `google.com`), and shows only the
-  numeric code, never a link from the mail. Email Routing's "Send to an email" confirms its destination with a link,
-  which camelRun doesn't show: use a "Send to a Worker" rule, or your provider's forwarding, instead.
+  you@gmail.com", with the code. Enter the code in Gmail, then turn on **Forward a copy of incoming mail to** and save
+  the changes. No agent sees that mail, and nothing replies to it. camelRun trusts it only when Cloudflare confirms it
+  really came from Google (DMARC for `google.com`), and shows only the numeric code, never a link from the mail. Email
+  Routing's "Send to an email" confirms its destination with a link, which camelRun doesn't show: use a "Send to a
+  Worker" rule, or your provider's forwarding, instead.
 
 ## HTTP and the SDK (embedding)
 
@@ -298,11 +299,16 @@ Who can answer:
   `access.approvers` entry. This is how the agent asks the person it is talking to.
 - **Sign-in requests** (an MCP URL elicitation: "open this page", usually to connect an account): only the person
   whose message started the turn, with **Done** / **Cancel**; a text reply never answers one, and their messages wait
-  behind it instead of cancelling it. The page only ever goes to them directly: on Slack a card only they see
-  ([Slack](slack.md)), on Telegram their private chat with the bot (the group gets a line without the link; if they
-  never started the bot it can't reach them, and the group is told so, with **Cancel**). Email can't address one
-  person privately (a thread may have several), so an email never carries the page: answer the request with
-  `POST /v2/agents/:id/inputs/:inputId`.
+  behind it instead of cancelling it. Whoever opens the page connects their own account, so nobody can finish it for
+  them: not the owner, not an approver, and not you in the console. The page only ever goes to them directly: on Slack
+  a card only they see ([Slack](slack.md)), on Telegram their private chat with the bot (the group gets a line without
+  the link). A bot can't write first to someone who never started it: the group is told so, with **Cancel**, and the
+  person can press **Start** in a private chat with the bot, cancel, and ask again.
+- **Sign-in requests on email** can't be finished there: an email can't address one person privately (a thread may
+  have several) and has no buttons. The thread is told who needs to connect an account, never the page, and to contact
+  the team that runs the agent. Messages on the thread wait until you close the request. Stop the run in the console,
+  or decline the request with `POST /v2/agents/:id/inputs/:inputId` and `{ "approved": false }` so the agent goes on
+  without it.
 - **Approvals** on an owner-only channel (`access.mode` `owner`, no `allow` or `approvers`): the owner, who is the
   only one who can start a turn there.
 - **Approvals** on a channel open beyond its owner (`allowlist`, `workspace`, `anyone`, or `owner` with `allow` or

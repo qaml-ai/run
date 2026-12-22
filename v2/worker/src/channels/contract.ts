@@ -187,7 +187,8 @@ export interface AdapterManifest {
      * How the adapter delivers a part only one person may see (`sendPrivate`): `ephemeral` shows it in place, to them
      * alone (Slack chat.postEphemeral); `dm` sends it in a direct conversation with them. Absent or `none`: it can't,
      * and the core never sends private content (a sign-in link) there, not even in a DM: an ordinary send goes to
-     * whoever the conversation names, which can be someone else (an email thread's latest sender).
+     * whoever the conversation names, which can be someone else (an email thread's latest sender). A sign-in also
+     * needs `buttons`: its Done and Cancel are the only way to answer it on a channel.
      */
     privateSend?: "ephemeral" | "dm" | "none";
   };
@@ -305,9 +306,10 @@ export interface ChannelAdapter {
   /**
    * Answer a button press so the platform stops its spinner (Telegram answerCallbackQuery). With `replace`, `text`
    * also replaces the message the button was on and its buttons go, where the platform can (a private card the core
-   * can't edit: Slack's response_url, Telegram's editMessageText).
+   * can't edit: Slack's response_url, Telegram's editMessageText). With `tell`, the message keeps its buttons and
+   * `text` is shown to the person who pressed, and only to them, also where a plain acknowledgement shows nothing.
    */
-  ackAction?(ctx: Ctx, event: InboundEvent, text?: string, options?: { replace?: boolean }): Promise<void>;
+  ackAction?(ctx: Ctx, event: InboundEvent, text?: string, options?: { replace?: boolean; tell?: boolean }): Promise<void>;
   /** A link that opens a DM with the bot and pairs the sender, when the platform has one. */
   pairLink?(account: Record<string, string>, code: string): string | null;
   /** Where the user sets the platform up (Slack's "create app from manifest" link), given the channel's inbound URL. */

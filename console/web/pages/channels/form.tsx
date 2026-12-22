@@ -730,7 +730,7 @@ export function NewChannelSheet({ starting, channels, definitions, agents, pairi
                 <p className="text-muted-foreground text-[13px]/5 text-pretty">
                   To answer mail sent to your own address (like support@yourcompany.com), forward it here. Forwarded mail keeps
                   the customer as its sender, so choose Anyone below to answer your customers. Gmail and Google Workspace
-                  forwarding can't be confirmed yet: if you use them, give out this address instead.
+                  send a confirmation code here first: once the channel is added, you'll find it under Activity.
                 </p>
               </div>
             )}
