@@ -259,6 +259,11 @@ describe("attributed progress", () => {
     }
     const view = render(<StrictMode><Shell /></StrictMode>);
     await screen.findByRole("button", { name: "Skip setup" });
+    // The button can appear before the passive effects record both views.
+    await waitFor(() => {
+      flushOnboardingEvents();
+      expect(events.filter(e => e.type === "view")).toHaveLength(2);
+    });
     window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
     expect(events.map(e => [e.type, e.target, e.progress])).toEqual([
       ...old ? [] : [["step_done", "path_chosen", 1]], ["view", "get_started", 1], ["view", "first", 1],

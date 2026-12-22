@@ -178,7 +178,7 @@ it("builds with schema, collisions, no token and exact job", async () => {
   expect(writes[0].body.builtins).toEqual(["web_fetch", "web_search"]);
   expect(writes.at(-2)!.body.model).toBe("azure/luna");
   expect(writes.at(-1)!.body).toEqual({ definition: "one-3" });
-  expect(setupRuns().success?.run).toBe("run_agt_one-30");
+  await waitFor(() => expect(setupRuns().success?.run).toBe("run_agt_one-30"));
   expect(setupRuns().helpers).toEqual(["agt_site-reader-2"]);
   expect(JSON.stringify(localStorage)).not.toContain("DO_NOT_STORE");
   expect(screen.getByText("Open agent").closest("a")!.pathname).toBe("/console/agents/one-3");
@@ -489,7 +489,7 @@ it("retries the same built session after a refused first run", async () => {
   await click("Try again");
   await screen.findByText("First job done");
   expect(calls.filter((c) => c.method === "PUT")).toHaveLength(3);
-  expect(setupRuns().success?.session).toBe("agt_one");
+  await waitFor(() => expect(setupRuns().success?.session).toBe("agt_one"));
   expect(track("action", "first_run_finished").map((e) => e.option)).toEqual(["failed", "completed"]);
   expect(setupRuns().pending).toHaveLength(0);
 });
@@ -498,11 +498,11 @@ it("shows a cancelled code call and recognizes the later retry on that target", 
   data.agt_retry = [{ ...job("run_cancelled", "agt_retry", "cancelled"), startedAt: Date.now() + 200 }];
   page("start=code&agent=target");
   await screen.findByText("Cancelled");
+  await waitFor(() => expect(track("action", "first_run_finished")).toMatchObject([{ option: "cancelled" }]));
   expect(setupRuns().success).toBeUndefined();
   expect(screen.getByText("This run was stopped before it finished.")).toBeTruthy();
   expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
   expect(screen.getByRole("link", { name: "Open agent" }).getAttribute("href")).toBe("/console/sessions/agt_retry");
-  expect(track("action", "first_run_finished")).toMatchObject([{ option: "cancelled" }]);
   data.agt_retry.push({ ...job("run_second", "agt_retry"), startedAt: Date.now() + 300 });
   await waitFor(() => expect(setupRuns().success?.run).toBe("run_second"), { timeout: 6800 });
   expect(setupRuns().pending).toHaveLength(0);
@@ -536,7 +536,7 @@ it("resumes a lost build response after a different suggestion fails, with one p
   expect(readGetStarted().attempts?.build?.map(row => row.session?.key)).toEqual(["two"]);
   expect(accepted.size).toBe(1);
   expect([...accepted.keys()][0]).toBeTruthy();
-  expect(setupRuns().success?.run).toBe("run_paid");
+  await waitFor(() => expect(setupRuns().success?.run).toBe("run_paid"));
 });
 
 it.each([{ starterCreditUsd: 0 }, { starterCreditUsd: 0, monthSpendUsd: 20 }])(
@@ -583,12 +583,13 @@ it("builds one agent from a sentence across billing changes and remounts", async
     </StrictMode>,
   );
   expect(setupRuns().helpers).toEqual(["agt_sentence-writer"]);
-  expect(setupRuns().success).toMatchObject({ session: "agt_report", run: "run_agt_report0", origin: "sentence" });
+  await waitFor(() => expect(setupRuns().success).toMatchObject({ session: "agt_report", run: "run_agt_report0", origin: "sentence" }));
   expect(track("step_done", "first_job")).toMatchObject([{ option: "sentence" }]);
   expect(track("view", "setup_done")).toMatchObject([{ option: "sentence" }]);
   view.unmount();
   page("step=website&via=chat");
   await screen.findByText("First job done");
+  await waitFor(() => expect(track("view", "setup_done")).toHaveLength(2));
   expect(calls.filter((c) => c.url.includes("definitions"))).toHaveLength(1);
   expect(calls.filter((c) => c.url.endsWith("/messages"))).toHaveLength(2);
   expect(track("step_done", "first_job")).toHaveLength(1);
@@ -668,6 +669,8 @@ it("tracks the coding path, snapshots on copy and shows Nothing yet after four m
   );
   vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
   await user.click(await screen.findByRole("button", { name: "Copy prompt" }));
+  // Wait for the watch's first poll without advancing the fake clock.
+  await vi.waitUntil(() => calls.some(c => c.url.startsWith("/console/v3/sessions?")), { interval: 0 });
   expect(readGetStarted().handoff?.known).toEqual(["agt_existing"]);
   expect(track("choice", "first_choice")).toMatchObject([{ option: "build" }]);
   expect(track("choice", "where_ai")).toMatchObject([{ option: "claude_code" }]);
